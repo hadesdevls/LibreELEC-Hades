@@ -11,8 +11,11 @@
 # settings are in the settings, at the expert level, in the list of the reset that puts them back to their defaults;
 # (2.0) the size the choice takes is the largest drawn lately (CDrawnSize), a picture still interlaced is not upscaled,
 # and an interlaced video of 25 or 29.97 frames counts as 50 or 59.94 whatever its deinterlacing (at half rate it takes
-# the setting above 30 fps: no picture is lost, and only where that setting is not the same as the others).
+# the setting above 30 fps: no picture is lost, and only where that setting is not the same as the others); (2.0)
+# ACNet f8b8, an upscaler for animation: its file, its condition, its value and its file in the bridge, offered for
+# animation alone and not for Dolby Vision, its names and the help, and the defaults of the four settings.
 # Prints FAIL lines and UPSCALER-SRC PASSED or FAILED (n) last.
+import hashlib
 import os
 import re
 import sys
@@ -96,6 +99,84 @@ for sid, kind in (('videoplayer.hadesupscalerfast', 'integer'), ('videoplayer.ha
 ds = read('xbmc/settings/DisplaySettings.cpp')
 need('    "videoplayer.hadesupscalerfast",\n    "videoplayer.hadesupscaleranimefolder",\n' in ds,
      'the reset of the settings of Hades puts both back')
+
+# (2.0) ACNet f8b8, an upscaler for animation: the file of ACNetGLSL v3.2.0 byte for byte, with the licence of its
+# repository beside it; every pass of it with its condition, which ShadersRun() follows (more than 1.2 times); the value 7
+# in UpscalerChoice.h and in the bridge (its name and its file), not among those the bridge takes for Dolby Vision; the
+# settings offer it in the setting for animation alone, by a label with its Spanish in Estuary, and the defaults of the
+# four settings are what they were; the player information offers it for animation alone; the help of the setting names
+# it in the four languages; SOURCES.md and LICENSES/README.md name it.
+ACNET_SHA256 = '619ec147e5d679d806567af1f783f77f22b60066ea866cbab731c94ff1a2c885'  # acnet_f8b8.glsl of v3.2.0
+ACNET_LICENSE_SHA256 = 'e173831b12b2c19404b18b2731829aee745b67b015a8463685f16865c8d1f82d'  # LICENSE of v3.2.0
+
+
+def read_bytes(rel):
+    p = os.path.join(K, rel)
+    return open(p, 'rb').read() if os.path.isfile(p) else b''
+
+
+shader = read_bytes('system/hades/upscalers/acnet_f8b8.glsl')
+need(hashlib.sha256(shader).hexdigest() == ACNET_SHA256,
+     'ACNet: the shader is acnet_f8b8.glsl of ACNetGLSL v3.2.0, byte for byte (SHA256 %s...)' % ACNET_SHA256[:12])
+need(hashlib.sha256(read_bytes('system/hades/upscalers/LICENSE-MIT-ACNetGLSL.txt')).hexdigest() == ACNET_LICENSE_SHA256,
+     "ACNet: LICENSE-MIT-ACNetGLSL.txt is ACNetGLSL's LICENSE of v3.2.0")
+text = shader.decode('ascii', 'replace')
+when = re.findall(r'(?m)^//!WHEN (.*)$', text)
+hooks = re.findall(r'(?m)^//!HOOK (.*)$', text)
+need(len(when) == len(hooks) == 20 and set(hooks) == {'LUMA'} and
+     set(when) == {'OUTPUT.w LUMA.w / 1.2 > OUTPUT.h LUMA.h / 1.2 > *'},
+     'ACNet: its 20 passes hook the luma, each drawn more than 1.2 times its size in width and in height')
+uc = read('xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h')
+sr = re.search(r'inline bool ShadersRun\(.*?\n}\n', uc, re.S)
+cases = re.findall(r'((?:    case \w+:\n)+)      return ([^;]*);', sr.group(0)) if sr else []
+need(re.search(r'(?m)^constexpr int ACNET = 7;', uc) is not None and
+     [ret for labels, ret in cases if 'case ACNET:' in labels] == ['dstWidth / width > 1.2f && dstHeight / height > 1.2f'],
+     'ACNet: the value 7 in UpscalerChoice.h, and ShadersRun() asks for it what its condition says (more than 1.2 times)')
+uh = read('tools/dvbridge/dvbridge_upscale.h')
+uc_ = read('tools/dvbridge/dvbridge_upscale.c')
+dv = re.search(r'static inline bool dvbridge_upscale_for_dolby_vision\(int method\)\n\{\n(.*?)\n\}', uh, re.S)
+dva = re.search(r'static inline bool dvbridge_upscale_for_dolby_vision_animation\(int method\)\n\{\n(.*?)\n\}', uh, re.S)
+need('DVBRIDGE_UPSCALE_ACNET = 7,' in uh and
+     'static const char *const FILES_ACNET[] = {"acnet_f8b8.glsl", NULL};' in uc_ and
+     'case DVBRIDGE_UPSCALE_ACNET: return FILES_ACNET;' in uc_ and
+     'case DVBRIDGE_UPSCALE_ACNET: return "ACNet f8b8";' in uc_,
+     'ACNet: the bridge gives the value 7 its name and the file acnet_f8b8.glsl')
+need(dv is not None and dva is not None and 'ACNET' not in dv.group(1) and 'ACNET' not in dva.group(1),
+     'ACNet: not among the upscalers that the bridge takes for Dolby Vision, nor for Dolby Vision animation')
+offered, defaults = {}, {}
+for sid in ('videoplayer.hadesupscalerhd', 'videoplayer.hadesupscalersd', 'videoplayer.hadesupscalerfast',
+            'videoplayer.hadesupscaleranime'):
+    m = re.search(r'<setting id="%s".*?</setting>' % re.escape(sid), st, re.S)
+    offered[sid] = re.findall(r'<option label="(\d+)">7</option>', m.group(0)) if m else None
+    defaults[sid] = re.findall(r'<default>(-?\d+)</default>', m.group(0)) if m else None
+need(offered == {'videoplayer.hadesupscalerhd': [], 'videoplayer.hadesupscalersd': [],
+                 'videoplayer.hadesupscalerfast': [], 'videoplayer.hadesupscaleranime': ['63964']},
+     'ACNet: the settings offer it (7, label 63964) in the setting for animation alone: %s' % offered)
+need(defaults == {'videoplayer.hadesupscalerhd': ['0'], 'videoplayer.hadesupscalersd': ['0'],
+                  'videoplayer.hadesupscalerfast': ['-1'], 'videoplayer.hadesupscaleranime': ['-1']},
+     'the four settings of the upscalers keep their defaults (off, off, the same as the others): %s' % defaults)
+need(re.search(r'  if \(from == U::From::ANIME\)\n  \{\n    values\.push_back\(U::ARTCNN\);\n'
+               r'    values\.push_back\(U::ACNET\);\n  \}\n', vs) is not None and vs.count('U::ACNET') == 2 and
+     'case U::ACNET:\n      return CGUIUtils::GetHadesString(63964, 57884);' in vs,
+     'ACNet: the list of the player information offers it for animation alone, by its name')
+core = read('addons/resource.language.en_gb/resources/strings.po')
+estuary = {lang: read('addons/skin.estuary/language/resource.language.%s/strings.po' % lang)
+           for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx')}
+need(re.search(r'msgctxt "#63964"\nmsgid "ACNet \(animation\)"\nmsgstr ""', core) is not None and
+     re.search(r'msgctxt "#57884"\nmsgid "ACNet \(animation\)"\nmsgstr ""', estuary['en_gb']) is not None and
+     all(re.search(r'msgctxt "#57884"\nmsgid "ACNet \(animation\)"\nmsgstr "ACNet \(animación\)"', estuary[lang])
+         for lang in ('es_es', 'es_ar', 'es_mx')),
+     'ACNet: its name in the core strings and in Estuary, with its Spanish')
+helps = [re.search(r'msgctxt "#62065"\nmsgid "([^\n]*)"', core)] + \
+        [re.search(r'msgctxt "#54065"\nmsgid "[^\n]*"\nmsgstr "([^\n]*)"' if lang != 'en_gb' else
+                   r'msgctxt "#54065"\nmsgid "([^\n]*)"', estuary[lang]) for lang in estuary]
+need(all(h and 'ACNet' in h.group(1) for h in helps),
+     'ACNet: the help of the setting for animation names it, in the four languages')
+src = read('system/hades/upscalers/SOURCES.md')
+lic = read('LICENSES/README.md')
+need(ACNET_SHA256 in src and 'c7d2d8dbb5364c550e5bfb738860fc9bcc0ea424' in src and 'TianZerL/ACNetGLSL' in src and
+     'LICENSE-MIT-ACNetGLSL.txt' in src and 'LICENSE-MIT-ACNetGLSL.txt' in lic,
+     'ACNet: SOURCES.md gives its origin, commit and SHA256, and its licence; LICENSES/README.md names it')
 
 print('UPSCALER-SRC PASSED' if not fails else 'UPSCALER-SRC FAILED (%d)' % len(fails))
 sys.exit(1 if fails else 0)

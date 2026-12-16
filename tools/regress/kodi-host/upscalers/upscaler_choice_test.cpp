@@ -125,6 +125,9 @@ int main()
   Chose(s, 1920, 1080, true, 59.94f, U::ARTCNN, U::From::ANIME, "an anime of 60 fps keeps the choice for animation");
   Chose(s, 1920, 1080, true, 23.976f, U::ARTCNN, U::From::ANIME, "an anime");
   Chose(s, 1920, 1080, false, 23.976f, U::FSRCNNX16, U::From::HD, "not animation");
+  s.anime = U::ACNET;
+  Chose(s, 1920, 1080, true, 23.976f, U::ACNET, U::From::ANIME, "an anime, with ACNet");
+  Chose(s, 1920, 1080, false, 23.976f, U::FSRCNNX16, U::From::HD, "not animation, with ACNet for animation");
   s.anime = U::SAME_AS_OTHERS;
   Chose(s, 1920, 1080, true, 59.94f, U::OFF, U::From::FAST, "animation left to the others, at 60 fps");
   Chose(s, 1280, 720, true, 23.976f, U::RAVU, U::From::SD, "animation left to the others");
@@ -192,7 +195,7 @@ int main()
          std::string("InFolder(\"") + f.path + "\", \"" + f.folder + "\") is " + (f.in ? "true" : "false"));
 
   // the conditions of the shaders: RAVU below 0.707106 of the output, FSRCNNX and ArtCNN above 1.3 times, AiUpscale
-  // above 1.4 times, in width and in height
+  // above 1.4 times, ACNet above 1.2 times, in width and in height
   struct R
   {
     int method;
@@ -207,6 +210,8 @@ int main()
       {U::ARTCNN, 1920, 1080, 3840, 1080, false},  {U::AIUPSCALE, 1920, 1080, 2700, 1520, true},
       {U::AIUPSCALE_LINEART, 1920, 1080, 2688, 1512, false},
       {U::AIUPSCALE_LINEART, 1920, 1080, 2600, 1500, false},
+      {U::ACNET, 1920, 1080, 2310, 1300, true},      {U::ACNET, 1920, 1080, 2304, 1296, false},
+      {U::ACNET, 1920, 1080, 3840, 1080, false},
       {U::OFF, 1920, 1080, 3840, 2160, false},     {U::FSRCNNX16, 0, 1080, 3840, 2160, false},
   };
   for (const auto& r : runs)

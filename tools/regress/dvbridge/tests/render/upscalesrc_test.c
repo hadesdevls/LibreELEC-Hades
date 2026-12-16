@@ -41,7 +41,7 @@
 //   takes what the first made, dvbridge_render_reused(), so the check reaches that way) is drawn again, then the next
 //   picture directly; each the same bytes as a renderer that had that upscaler from the start draws (the picture, and
 //   the transport with its metadata), in the source transport, upscaled where an upscaler is set, nothing failed.
-// US_IPT=1: the IPT tunnel (dvbridge_render_use_ipt()). US_METHODS: the upscalers (default 1,2,3,4,5,6: all) from
+// US_IPT=1: the IPT tunnel (dvbridge_render_use_ipt()). US_METHODS: the upscalers (default 1,2,3,4,5,6,7: all) from
 // <upscalers dir>; own takes the first that the bridge takes for Dolby Vision. Prints "ok:"/"FAIL:" lines, "deitp:"
 // lines, and "PASSED: 0 failed" or "FAILED: <n> failed".
 // Usage: upscalesrc_test <upscalers dir> <case name> <picture>
@@ -726,7 +726,7 @@ int main(int argc, char** argv)
   const char* dir = argv[1];
   g_case = argv[2];
   const char* spec = argv[3];
-  const char* methods = getenv("US_METHODS") && *getenv("US_METHODS") ? getenv("US_METHODS") : "1,2,3,4,5,6";
+  const char* methods = getenv("US_METHODS") && *getenv("US_METHODS") ? getenv("US_METHODS") : "1,2,3,4,5,6,7";
   const char* shrinks = getenv("US_SHRINKS") && *getenv("US_SHRINKS") ? getenv("US_SHRINKS") : "3/2,2,3";
   const int ipt = envi("US_IPT", 0) != 0;
 

@@ -3321,6 +3321,35 @@ MUTANTS = [
     m('artcnn-tool-takes-any-line', 'tools/dvbridge/artcnn/artcnn_fragment.py',
       [("            fail('%s: a line of an unknown form: %s' % (desc, line.strip()[:120]))\n", '            pass\n')],
       {'artcnn_src': 1}),
+    # ---- (2.0) ACNet f8b8, an upscaler for animation (upscaler_choice_test.cpp, upscaler_src.py): another file, asked
+    # at the size of ArtCNN, offered by size and by rate as well, left out of the list of the player information, given
+    # the file of another model, taken for Dolby Vision, made the default for animation
+    m('acnet-shader-changed', 'system/hades/upscalers/acnet_f8b8.glsl',
+      [('vec4(-6.2188444, 1.0127466,', 'vec4(-6.2188445, 1.0127466,')], {'upscaler_src': 1}),
+    m('acnet-runs-at-artcnn-size', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('    case ARTCNN:\n', '    case ARTCNN:\n    case ACNET:\n'),
+       ('    case ACNET:\n      return dstWidth / width > 1.2f && dstHeight / height > 1.2f;\n', '')],
+      {'upscaler_choice': 2, 'upscaler_src': 1}),
+    m('acnet-offered-for-film', 'system/settings/settings.xml',
+      [('              <option label="62083">5</option> <!-- AiUpscale Fast 2x LineArt -->\n',
+        '              <option label="62083">5</option> <!-- AiUpscale Fast 2x LineArt -->\n'
+        '              <option label="63964">7</option>\n', 4)], {'upscaler_src': 1}),
+    m('acnet-not-in-list', 'xbmc/video/dialogs/GUIDialogVideoSettings.cpp',
+      [('    values.push_back(U::ACNET);\n', '')], {'upscaler_src': 1}),
+    m('acnet-other-model-file', 'tools/dvbridge/dvbridge_upscale.c',
+      [('{"acnet_f8b8.glsl", NULL}', '{"acnet_f8b18.glsl", NULL}')], {'upscaler_src': 1}),
+    m('acnet-for-dolby-vision', 'tools/dvbridge/dvbridge_upscale.h',
+      [('           method == DVBRIDGE_UPSCALE_ARTCNN;\n',
+        '           method == DVBRIDGE_UPSCALE_ARTCNN || method == DVBRIDGE_UPSCALE_ACNET;\n')], {'upscaler_src': 1}),
+    m('acnet-default-for-animation', 'system/settings/settings.xml',
+      [('        <setting id="videoplayer.hadesupscaleranime" type="integer" label="62064" help="62065">\n'
+        '          <requirement>\n            <and>\n              <condition>HAVE_GBM</condition>\n'
+        '              <condition>HAS_GLES</condition>\n            </and>\n          </requirement>\n'
+        '          <level>3</level>\n          <default>-1</default>\n',
+        '        <setting id="videoplayer.hadesupscaleranime" type="integer" label="62064" help="62065">\n'
+        '          <requirement>\n            <and>\n              <condition>HAVE_GBM</condition>\n'
+        '              <condition>HAS_GLES</condition>\n            </and>\n          </requirement>\n'
+        '          <level>3</level>\n          <default>7</default>\n')], {'upscaler_src': 1}),
     # ---- (2.0) the rules of the upscalers (upscaler_choice_test.cpp, upscaler_src.py): a video of 30 frames per
     # second taken as above 30, the rate before animation, the folder of animation compared as a prefix of text, the
     # renderer that does not give the choice the rate, the player that does not read the folder

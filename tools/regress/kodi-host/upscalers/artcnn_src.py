@@ -108,7 +108,7 @@ need(offered == {'videoplayer.hadesupscalerhd': [], 'videoplayer.hadesupscalersd
                  'videoplayer.hadesupscaleranime': ['60000']},
      'the settings offer ArtCNN (6, label 60000) in the setting for animation alone: %s' % offered)
 vs = read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp')
-need(re.search(r'  if \(from == U::From::ANIME\)\n    values\.push_back\(U::ARTCNN\);\n', vs) is not None and
+need(re.search(r'  if \(from == U::From::ANIME\)\n  \{\n    values\.push_back\(U::ARTCNN\);\n', vs) is not None and
      vs.count('U::ARTCNN') == 2 and 'case U::ARTCNN:\n      return CGUIUtils::GetHadesString(60000, 60000);' in vs,
      'the list of the player information offers ArtCNN for animation alone, by its name')
 es = read('addons/skin.estuary/language/resource.language.es_es/strings.po')

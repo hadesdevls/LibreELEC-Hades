@@ -22,7 +22,8 @@
 //   seen), and, on average over the edges (the tenth of the pixels where the intensity I of the whole picture changes
 //   most between its neighbours), nearer than Lanczos 3. Measured with all six, it took RAVU lite, FSRCNNX x2
 //   16-0-4-1 and ArtCNN C4F16 in the nine pictures (three profiles, three mappings), and those are the ones the
-//   bridge takes. Each of the others draws nothing (the bytes of Lanczos 3);
+//   bridge takes. ACNet f8b8 (2.0), offered for animation alone, was not measured so and is not taken. Each of the
+//   others draws nothing (the bytes of Lanczos 3);
 // - legacy: libplacebo's reshaping (dvbridge_render_use_ccm_composer() off): an upscaler set draws nothing, the same
 //   bytes as without one, not said to be upscaled;
 // - uncomposed: the composer refuses the picture (film grain on the base layer, which it does not compose): with an
@@ -30,7 +31,7 @@
 //   bytes as without one.
 // Mappings (UD_MAPS, default 0,1,2): 0 none (the picture rebuilt in PQ, BT.2020), 1 to an HDR10 display of 1000 cd/m2
 // (P3, the spline, the trim pass on, as Kodi sets it by default), 2 to SDR (dvbridge_sdr_mapping()). Upscalers
-// (UD_METHODS, default 1,2,3,4,5,6: all) from <upscalers dir>; native, legacy and uncomposed take the first that the
+// (UD_METHODS, default 1,2,3,4,5,6,7: all) from <upscalers dir>; native, legacy and uncomposed take the first that the
 // bridge takes for Dolby Vision. UD_PLAIN=1 and UD_DOWN=lanczos: measurements for development (below). Prints "ok:"/"FAIL:" lines, "deitp:" lines, and "PASSED: 0 failed" or "FAILED: <n> failed".
 // Usage: upscaledv_test <upscalers dir> <case name> <picture>
 #include <EGL/egl.h>
@@ -530,7 +531,7 @@ int main(int argc, char** argv)
   g_case = argv[2];
   const char* spec = argv[3];
   const char* maps = getenv("UD_MAPS") && *getenv("UD_MAPS") ? getenv("UD_MAPS") : "0,1,2";
-  const char* methods = getenv("UD_METHODS") && *getenv("UD_METHODS") ? getenv("UD_METHODS") : "1,2,3,4,5,6";
+  const char* methods = getenv("UD_METHODS") && *getenv("UD_METHODS") ? getenv("UD_METHODS") : "1,2,3,4,5,6,7";
 
   EGLDisplay dpy = EGL_NO_DISPLAY;
   PFNEGLGETPLATFORMDISPLAYEXTPROC get = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");

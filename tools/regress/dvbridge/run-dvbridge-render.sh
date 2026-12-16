@@ -19,7 +19,8 @@
 # l6static), where brighter than mastered starts and how much of its rise it gives where Hades maps Dolby Vision to the
 # display (stage expandshape), what the luma hook of an upscaler's shader sees in a
 # picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the upscalers
-# with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), what the bridge says of an
+# with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), the upscaler ACNet f8b8 read
+# strictly as text and drawn against its reference (stage acnet), what the bridge says of an
 # HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the player makes the
 # output picture (stage greyramp), the black lifted in the pixels of standard output (stage blacklift), brighter than
 # mastered in standard output, its pixels and its level 1 block (stage brighter), HDR10 mapped scene by scene and the
@@ -46,7 +47,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l6static expandshape upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1888,6 +1889,67 @@ stage_upscalesrc() {
     rg_rm "$O/m-$n" "$RG_W/mut/upscalesrc-$n"
   done
   rg_rm "$O/u"
+}
+
+# ACNet f8b8, the upscaler for animation (2.0). The file that Kodi carries is read strictly as text (acnet_strict.py):
+# every line of a form that the reader knows, every texture bound in its pass and saved before it is read, the pixel
+# shuffle last, and 5116 parameters, as its author publishes; five broken copies must each stop the reader. The
+# reference (ref/render/acnet-f8b8.ref, made once by acnet_ref.py) must have been made from this file. The shader is
+# loaded and drawn by the bridge (upscale_acnet_test.c) against the reference, and two mutants must fail it: the
+# bridge giving the file of another upscaler, and a copy of the shader with one weight changed by 1 %.
+stage_acnet() {
+  local L F K U O v n edit sha
+  L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"; K=$(rg_kodi) || rg_fail "Kodi tree"
+  U=$K/system/hades/upscalers
+  O=$RG_W/acnet; rg_fresh "$O"
+  v=$($RG_PY "$TS/acnet_strict.py" "$U/acnet_f8b8.glsl" 2>&1 | head -n 1)
+  case $v in
+    "OK   acnet_f8b8.glsl ACNet F8B8 passes=20 params=5116 "*) rg_item acnet-strict PASSED "$v" ;;
+    *) rg_item acnet-strict FAILED "$v" ;;
+  esac
+  # (each a copy with one fault: a line of a form the reader does not know, a texture bound before it is saved, the
+  # pixel shuffle not clamped, a number that is not finite, a pass after the pixel shuffle)
+  for edit in "unknown|t.replace(');\n    result += vec4(', ');\n    result *= 2.0;\n    result += vec4(', 1)" \
+              "unsaved|t.replace('//!BIND LUMA\n', '//!BIND TMP2_TEX_0\n//!BIND LUMA\n', 1)" \
+              "unclamped|t.replace('return vec4(clamp(c0, 0.0, 1.0), 0.0, 0.0, 1.0);', 'return vec4(c0, 0.0, 0.0, 1.0);', 1)" \
+              "infinite|t.replace('0.48467752', '1e999', 1)" \
+              "after|t + '\n' + t[:t.index('\n\n')] + '\n'"; do
+    n=${edit%%|*}
+    $RG_PY -c "import sys; t = open(sys.argv[1]).read(); u = ${edit#*|}; assert u != t; open(sys.argv[2], 'w').write(u)" \
+      "$U/acnet_f8b8.glsl" "$O/strict-$n.glsl" > "$O/strict-$n.log" 2>&1 &&
+      $RG_PY "$TS/acnet_strict.py" "$O/strict-$n.glsl" >> "$O/strict-$n.log" 2>&1
+    v=$(grep -a -m1 '^STOP \|^OK \|Error' "$O/strict-$n.log" | cut -c1-200)
+    case $v in "STOP "*) rg_item "acnet-strict-mutant-$n" PASSED "stopped: $v" ;; *) rg_item "acnet-strict-mutant-$n" FAILED "not stopped: $v" ;; esac
+  done
+  sha=$(sha256sum "$U/acnet_f8b8.glsl" | cut -d' ' -f1)
+  if grep -q "^shader-sha256 $sha\$" "$REF/acnet-f8b8.ref"; then
+    rg_item acnet-reference PASSED "made from this file (SHA256 ${sha:0:12}...)"
+  else rg_item acnet-reference FAILED "not made from this file (SHA256 ${sha:0:12}...): make it again with acnet_ref.py"; fi
+  if ! rg_bridge "$K" "$L" "$F" "$TS/upscale_acnet_test.c" "$O/u"; then
+    rg_item acnet-draw FAILED "not built: $(tail -n 3 "$O/u.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1
+  fi
+  grep -q -i 'warning' "$O/u.build.log" && { echo "warnings building upscale_acnet_test:"; grep -i -A3 'warning' "$O/u.build.log" | head -n 20; }
+  rg_log "$O/draw.log" gpu nice -n 19 timeout 1200 "$O/u" "$U" "$REF/acnet-f8b8.ref"
+  v=$(rg_pass "$O/draw.log" '^PASSED: 0 failed$')
+  rg_item acnet-draw "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/draw.log") checks; $(grep -a '^diff: ' "$O/draw.log" | sed 's/^diff: //' | tr '\n' ';' | cut -c1-300)"
+  # the mutants: a copy of the shader with one weight of its first convolution 1 % off; the bridge giving ACNet the
+  # file of ArtCNN
+  mkdir -p "$O/w"
+  cp "$U/FSRCNNX_x2_16-0-4-1.glsl" "$O/w/"
+  $RG_PY -c "import sys; t = open(sys.argv[1]).read(); u = t.replace('vec4(-6.2188444, 1.0127466,', 'vec4(-6.2810328, 1.0127466,', 1); assert u != t; open(sys.argv[2], 'w').write(u)" \
+    "$U/acnet_f8b8.glsl" "$O/w/acnet_f8b8.glsl" > "$O/m-weight.log" 2>&1 &&
+    rg_log "$O/m-weight.log" gpu nice -n 19 timeout 1200 "$O/u" "$O/w" "$REF/acnet-f8b8.ref"
+  if grep -a -q '^FAIL: reference:' "$O/m-weight.log"; then
+    rg_item acnet-mutant-weight PASSED "caught by reference: $(grep -a -m1 '^FAIL: reference:' "$O/m-weight.log" | sed 's/^FAIL: //' | cut -c1-200)"
+  else rg_item acnet-mutant-weight FAILED "NOT CAUGHT by reference: $(rg_last "$O/m-weight.log")"; fi
+  if mutant acnet-file "$TS/mut-acnet-file.py" dvbridge_upscale.c &&
+     rg_bridge "$RG_W/mut/acnet-file" "$L" "$F" "$TS/upscale_acnet_test.c" "$O/m-file"; then
+    rg_log "$O/m-file.log" gpu nice -n 19 timeout 1200 "$O/m-file" "$U" "$REF/acnet-f8b8.ref"
+    if grep -a -q '^FAIL: reference:' "$O/m-file.log"; then
+      rg_item acnet-mutant-file PASSED "caught by reference: $(grep -a -m1 '^FAIL: reference:' "$O/m-file.log" | sed 's/^FAIL: //' | cut -c1-200)"
+    else rg_item acnet-mutant-file FAILED "NOT CAUGHT by reference: $(rg_last "$O/m-file.log")"; fi
+  else rg_item acnet-mutant-file FAILED "not applied or not built: $(cat "$RG_W/mut/acnet-file.edit.log" "$O/m-file.build.log" 2> /dev/null | tail -n 2 | tr '\n' ' ' | cut -c1-200)"; fi
+  rg_rm "$O/u" "$O/m-file" "$O/w" "$RG_W/mut/acnet-file"
 }
 
 # An HDR10+ picture sent as Dolby Vision Low-Latency with the tone curve of its HDR10+ metadata, whose scene the display

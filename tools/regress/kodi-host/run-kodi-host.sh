@@ -280,7 +280,8 @@
 #             know, and the condition, value and file of ArtCNN alike in the settings, UpscalerChoice.h and the
 #             bridge); (2.0) the rules of the upscalers, a setting for videos above 30 frames per second and a
 #             folder of animation: the choice run (upscalers/upscaler_choice_test.cpp) and its readers in the
-#             source (upscalers/upscaler_src.py), with their mutants; (2.0) the upscalers with Dolby Vision rebuilt as
+#             source (upscalers/upscaler_src.py), with their mutants, and in both ACNet f8b8 (2.0) for animation;
+#             (2.0) the upscalers with Dolby Vision rebuilt as
 #             HDR10 or SDR, asked of the bridge only with the composer of CCM 001 and the upscalers it takes for
 #             Dolby Vision, and turned off where a picture was not so composed (upscalers/upscaledv_src.py), with
 #             its mutants
@@ -2133,7 +2134,8 @@ stage_libcec() {
 STAGES="$STAGES libcec"
 
 # (2.0) the upscalers: ArtCNN C4F16 for animation (upscalers/artcnn_src.py), the rules for videos above 30 frames
-# per second and for a folder of animation (upscaler_choice_test.cpp, upscaler_src.py), Dolby Vision rebuilt as
+# per second and for a folder of animation, and ACNet f8b8 for animation (upscaler_choice_test.cpp,
+# upscaler_src.py), Dolby Vision rebuilt as
 # HDR10 or SDR with the upscalers (upscaledv_src.py), and their mutants
 stage_upscalers() {
   check artcnn_src upscaler_choice upscaler_src upscaledv_src
