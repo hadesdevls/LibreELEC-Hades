@@ -50,12 +50,12 @@ enhancement layer of profile 7 ("7FEL", "7MEL", as Kodi writes it).
  xbmc/GUIInfoManager.cpp                       |  21 ++-
  xbmc/cores/VideoPlayer/CMakeLists.txt         |   4 +
  .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  21 +--
- xbmc/cores/VideoPlayer/DVDFileInfo.cpp        |  80 +++++++++-
+ xbmc/cores/VideoPlayer/DVDFileInfo.cpp        |  79 +++++++++-
  xbmc/guilib/guiinfo/GUIInfoLabels.h           |   3 +
  xbmc/guilib/guiinfo/VideoGUIInfo.cpp          |  30 ++++
  xbmc/utils/CMakeLists.txt                     |   1 +
  xbmc/utils/DolbyVisionLibrary.h               | 142 ++++++++++++++++++
- 12 files changed, 368 insertions(+), 22 deletions(-)
+ 12 files changed, 367 insertions(+), 22 deletions(-)
  create mode 100644 xbmc/utils/DolbyVisionLibrary.h
 
 diff --git a/addons/skin.estuary/xml/Includes_InfoViewer.xml b/addons/skin.estuary/xml/Includes_InfoViewer.xml
@@ -292,7 +292,7 @@ index a63bcf4c106c7b04cd1960393fc988d18e618d85..13767db14755385c928cc9358ab54243
  #ifdef HAVE_DVBRIDGE
      // Hades: made from the picture's own HDR10+ metadata (FFmpeg makes none of an RPU there is not)
 diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
-index 36f42560d279721432e84dcca76a9222745948d9..82472b8a91cda07785b9f36eba9574496acd2c5f 100644
+index 48feeed3487930c0461b45b52ebfaf46f3fce3ea..ecc16cfbb348ca21080da63e1d005ee66ea2da9e 100644
 --- a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
 @@ -20,6 +20,7 @@
@@ -303,23 +303,21 @@ index 36f42560d279721432e84dcca76a9222745948d9..82472b8a91cda07785b9f36eba957449
  #include "utils/URIUtils.h"
  #include "utils/log.h"
  #include "video/VideoFileItemClassify.h"
-@@ -38,9 +39,15 @@
- #include "Util.h"
- #include "filesystem/File.h"
- 
-+#include <algorithm>
+@@ -44,8 +45,13 @@
  #include <cstdint>
  #include <memory>
  #include <string>
 +#include <string_view>
-+
+ #include <vector>
+ 
 +#ifdef HAVE_DVBRIDGE
 +#include "dvbridge_probe.h"
 +#endif
- 
++
  extern "C" {
  #include <libavcodec/avcodec.h>
-@@ -503,6 +510,18 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+ #include <libavformat/avformat.h>
+@@ -703,6 +709,18 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
    // num streams * 160 frames, should get a valid frame, if not abort.
    int abort_index = demuxer->GetNrOfStreams() * 160;
  
@@ -338,7 +336,7 @@ index 36f42560d279721432e84dcca76a9222745948d9..82472b8a91cda07785b9f36eba957449
    do
    {
      DemuxPacket* packet = demuxer->Read();
-@@ -516,6 +535,11 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+@@ -716,6 +734,11 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
        continue;
      }
  
@@ -350,7 +348,7 @@ index 36f42560d279721432e84dcca76a9222745948d9..82472b8a91cda07785b9f36eba957449
      videoCodec->AddData(*packet);
      CDVDDemuxUtils::FreeDemuxPacket(packet);
  
-@@ -535,7 +559,59 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+@@ -735,7 +758,59 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
  
    } while (abort_index--);
  
@@ -411,7 +409,7 @@ index 36f42560d279721432e84dcca76a9222745948d9..82472b8a91cda07785b9f36eba957449
    {
      CLog::LogF(LOGERROR, "Decoder couldn't find valid picture");
      return false;
-@@ -543,8 +619,6 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+@@ -743,8 +818,6 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
  
    vDetail.m_strHdrType = CStreamDetails::HdrTypeToString(picture.hdrType);
    vDetail.m_strHdrTypeAlt = CStreamDetails::HdrTypeToString(picture.hdrTypeAlt);
@@ -435,7 +433,7 @@ index 5a814184676f02029a5fdd8d376e39ffce939919..068bc8d8e13ee3b518a310dfdbd10b04
  
  constexpr int      CONDITIONAL_LABEL_START           = LISTITEM_END + 1; // 37501
 diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
-index 61e467d3fd08fdabb3c76b669cc02dfc22765402..0e69276f4f7c7e82e7311ed0564aeb509181f02b 100644
+index c7993d7c5dc7489654deb04460c11fb03cf22e30..dae0f876c3c026981feb6022ab1bc936d6728b69 100644
 --- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
 +++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
 @@ -38,6 +38,7 @@
@@ -446,7 +444,7 @@ index 61e467d3fd08fdabb3c76b669cc02dfc22765402..0e69276f4f7c7e82e7311ed0564aeb50
  #include "utils/StreamDetails.h"
  #include "utils/StringUtils.h"
  #include "utils/URIUtils.h"
-@@ -625,6 +626,35 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+@@ -631,6 +632,35 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
          else
            value = tag->m_streamDetails.GetVideoHdrDetail();
          return true;

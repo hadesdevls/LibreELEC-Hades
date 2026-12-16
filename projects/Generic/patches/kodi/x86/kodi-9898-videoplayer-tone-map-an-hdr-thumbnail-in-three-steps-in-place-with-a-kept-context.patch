@@ -38,15 +38,25 @@ memory and the time, but it averages highlights before they are mapped: on
 three of the four pictures the PSNR against that reference fell by 1 to
 2.8 dB and up to four times as many pixels were more than 10 dE2000 away, at
 bright edges. It is not done.
+
+On Piers f870f7a8bc63: Piers bb6d5191ddac tone maps a PQ or HLG picture
+with BT.2020 primaries before the colour management, at the size of the
+thumbnail: it scales the picture first, maps its luminance with a
+logarithmic curve and clips what falls outside BT.709. Here every PQ and
+HLG picture is tone mapped as measured above, at the size of the picture
+and before the scale, as before. That tone mapping of Piers is kept for
+a BT.2020 picture that the colour management did not convert (an
+swscale older than 9.0.100, or a conversion that failed), which would
+otherwise be converted without any tone mapping.
 ---
- xbmc/cores/VideoPlayer/DVDFileInfo.cpp | 97 ++++++++++++++++++++++++--
- 1 file changed, 92 insertions(+), 5 deletions(-)
+ xbmc/cores/VideoPlayer/DVDFileInfo.cpp | 113 ++++++++++++++++++++++---
+ 1 file changed, 102 insertions(+), 11 deletions(-)
 
 diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
-index f948239dea16aa70058b97fd83482f7e93b4cb16..5007b3805e83943170f2af8644879a0112697595 100644
+index cf700c0dc7ddf8f65917d6bfe2a138ec08130c97..efc94eda6b8377196a973382c2ce7f7fc94af26d 100644
 --- a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
-@@ -263,6 +263,89 @@ int ConvertInOnePass(const AVFrame* picture, AVFrame* thumbnail, bool keep, bool
+@@ -266,6 +266,89 @@ int ConvertInOnePass(const AVFrame* picture, AVFrame* thumbnail, bool keep, bool
      sws.Drop();
    return res;
  }
@@ -135,9 +145,23 @@ index f948239dea16aa70058b97fd83482f7e93b4cb16..5007b3805e83943170f2af8644879a01
 +}
  #endif
  
- //! Convert a decoded picture to a BGRA texture sized for the thumbnail cache.
-@@ -291,6 +374,8 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
+ // The tone curve is ln(1 + k * nits) / ln(1 + k * peak) with
+@@ -461,16 +544,16 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
+ 
+   bool converted = false;
+ 
+-  if (IsBT2020HDR(picture))
+-    converted = ToneMapToTexture(picture, planes, stride, *result);
+-
  #if LIBSWSCALE_BUILD >= AV_VERSION_INT(9, 0, 100)
+-  // Hades: every picture that the tone mapping above did not convert keeps the colour management,
+-  // BT.601 and BT.470 system B/G primaries (DVD, SD) among them: without it they are farther from
+-  // the picture. Its 3D LUT is built once for a run of small pictures (KeptSmallPictureContext()).
++  // Hades: every picture keeps the colour management, BT.601 and BT.470 system B/G primaries (DVD,
++  // SD) among them: without it they are farther from the picture. Its 3D LUT is built once for a
++  // run of small pictures (KeptSmallPictureContext()). A PQ or HLG picture, with BT.2020 primaries
++  // or others, is tone mapped at its own size, before the scale (ToneMapThumbnail()).
+   if (!converted)
    {
      const auto start = std::chrono::steady_clock::now();
 +    const bool hdr = picture.color_transfer == AVCOL_TRC_SMPTE2084 ||
@@ -145,7 +169,7 @@ index f948239dea16aa70058b97fd83482f7e93b4cb16..5007b3805e83943170f2af8644879a01
      AVFrame* srcFrame = av_frame_alloc();
      AVFrame* dstFrame = av_frame_alloc();
      if (srcFrame && dstFrame)
-@@ -333,17 +418,19 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
+@@ -513,17 +596,19 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
        dstFrame->color_trc = AVCOL_TRC_BT709;
  
        bool kept = false;
@@ -170,3 +194,16 @@ index f948239dea16aa70058b97fd83482f7e93b4cb16..5007b3805e83943170f2af8644879a01
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - start)
                         .count());
+@@ -534,6 +619,12 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
+   }
+ #endif
+ 
++  // Hades: a PQ or HLG BT.2020 picture that the colour management did not convert (an swscale
++  // older than 9.0.100, or a conversion that failed) is tone mapped at the size of the thumbnail,
++  // rather than converted below without a tone mapping
++  if (!converted && IsBT2020HDR(picture))
++    converted = ToneMapToTexture(picture, planes, stride, *result);
++
+   if (!converted)
+   {
+     struct SwsContext* context =

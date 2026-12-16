@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:23:16 +0000
+Subject: [PATCH] [Hades][GLES] 3D LUT: a field is told with the shader that
+ drew it
+
+Kodi's GLES renderer draws one field of an interlaced picture with the
+bob shader, and since Piers ceb730cde94c with the progressive shader
+where no bob shader was made: the single-pass filter shader of the fast
+scalers of GLES 3.1 (Lanczos3 fast, Spline36 fast) is made without one,
+and such a field was drawn from a null pointer before.
+
+Lut3dDrawn() named the bob shader for every field. With those scalers it
+found none, took the display's 3D LUT as one this GPU could not draw
+(Lut3dShaderFailed()), and the next picture had the shaders made again
+without it, the player information saying so, although the filter
+shader had applied it.
+
+Both now take the shader from one function, KODI::FIELD_SHADER::Drawing():
+for a field the bob shader where one was made, else the progressive
+shader. TestFieldShader checks it.
+---
+ .../VideoPlayer/VideoRenderers/FieldShader.h  | 26 +++++++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 19 ++++----
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |  1 +
+ .../VideoPlayer/test/TestFieldShader.cpp      | 45 +++++++++++++++++++
+ 4 files changed, 80 insertions(+), 11 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/FieldShader.h
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestFieldShader.cpp
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/FieldShader.h b/xbmc/cores/VideoPlayer/VideoRenderers/FieldShader.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0eea043a5bc441829bbfe4611606f7a3dd9e4f1
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/FieldShader.h
+@@ -0,0 +1,26 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI::FIELD_SHADER
++{
++/*!
++ * \brief The YUV shader of Kodi's GLES renderer that draws a picture in one pass: for one field of
++ * an interlaced picture the bob shader where one was made, else the progressive shader. The
++ * single-pass filter shader of the fast scalers of GLES 3.1 is made without a bob shader and draws
++ * a field as it draws a whole picture.
++ *
++ * \param field True for one field of an interlaced picture, false for a whole picture
++ */
++template<typename Shader>
++Shader* Drawing(bool field, Shader* progressive, Shader* bob)
++{
++  return field && bob ? bob : progressive;
++}
++} // namespace KODI::FIELD_SHADER
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 6eed8d1592702907ba378cf596d773c48b49f444..e01561998cad210d41f922dc0383aa9ca746e7b1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "LinuxRendererGLES.h"
+ 
++#include "FieldShader.h"
+ #include "RenderFactory.h"
+ #include "ServiceBroker.h"
+ #include "VideoShaders/VideoFilterShaderGLES.h"
+@@ -2006,8 +2007,9 @@ void CLinuxRendererGLES::Lut3dDrawn()
+       applied = m_pVideoFilterShader && m_pVideoFilterShader->HasLut3d();
+     else
+     {
+-      const BaseYUV2RGBGLSLShader* shader =
+-          m_currentField == FIELD_FULL ? m_pYUVProgShader : m_pYUVBobShader;
++      // (the shader that RenderSinglePass() drew with)
++      const BaseYUV2RGBGLSLShader* shader = KODI::FIELD_SHADER::Drawing<BaseYUV2RGBGLSLShader>(
++          m_currentField != FIELD_FULL, m_pYUVProgShader, m_pYUVBobShader);
+       applied = shader && shader->HasLut3d();
+     }
+   }
+@@ -3499,15 +3501,10 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+   glActiveTexture(GL_TEXTURE0);
+   VerifyGLState();
+ 
+-  Shaders::GLES::BaseYUV2RGBGLSLShader* pYUVShader;
+-  if (field != FIELD_FULL && m_pYUVBobShader)
+-  {
+-    pYUVShader = m_pYUVBobShader;
+-  }
+-  else
+-  {
+-    pYUVShader = m_pYUVProgShader;
+-  }
++  // (Hades: the shader that Lut3dDrawn() names)
++  Shaders::GLES::BaseYUV2RGBGLSLShader* pYUVShader =
++      KODI::FIELD_SHADER::Drawing<Shaders::GLES::BaseYUV2RGBGLSLShader>(
++          field != FIELD_FULL, m_pYUVProgShader, m_pYUVBobShader);
+ 
+   pYUVShader->SetBlack(m_videoSettings.m_Brightness * 0.01f - 0.5f);
+   pYUVShader->SetContrast(m_videoSettings.m_Contrast * 0.02f);
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index 08e3d75512ab7f1dc8c8916d17e4035791610b58..fb4eb6f8409826e0e6ee3a6120db6b5e71bd8c57 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(SOURCES TestActiveAreaZoom.cpp
+             TestAudioFrameChannels.cpp
+             TestDVDSubtitlesLibass.cpp
++            TestFieldShader.cpp
+             TestFilmMemory.cpp
+             TestOverlayRendererUtil.cpp
+             TestStereoEyeSize.cpp
+diff --git a/xbmc/cores/VideoPlayer/test/TestFieldShader.cpp b/xbmc/cores/VideoPlayer/test/TestFieldShader.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fcc26bdbc1f0659f290f3ba757cb2392a7f5ab3
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestFieldShader.cpp
+@@ -0,0 +1,45 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/VideoRenderers/FieldShader.h"
++
++#include <gtest/gtest.h>
++
++using KODI::FIELD_SHADER::Drawing;
++
++namespace
++{
++struct Shader
++{
++};
++} // namespace
++
++//! A whole picture: the progressive shader, with a bob shader or without one
++TEST(TestFieldShader, AWholePictureIsDrawnByTheProgressiveShader)
++{
++  Shader progressive;
++  Shader bob;
++  EXPECT_EQ(&progressive, Drawing(false, &progressive, &bob));
++  EXPECT_EQ(&progressive, Drawing<Shader>(false, &progressive, nullptr));
++}
++
++//! A field: the bob shader where one was made
++TEST(TestFieldShader, AFieldIsDrawnByTheBobShader)
++{
++  Shader progressive;
++  Shader bob;
++  EXPECT_EQ(&bob, Drawing(true, &progressive, &bob));
++}
++
++//! A field where no bob shader was made (the filter shader of the fast scalers of GLES 3.1): the
++//! progressive shader, never none
++TEST(TestFieldShader, AFieldWithoutABobShaderIsDrawnByTheProgressiveShader)
++{
++  Shader progressive;
++  EXPECT_EQ(&progressive, Drawing<Shader>(true, &progressive, nullptr));
++}

@@ -30,27 +30,37 @@ dE2000 17.4 instead of 14.4).
 The debug line of each conversion says which context was used and how long
 it took. Keeping the context was suggested by Portisch (CoreELEC) and in
 Kodi pull request 30254.
+
+On Piers f870f7a8bc63: Piers a9cee8f00215 converts a picture with BT.709,
+BT.601 (SMPTE 170M, BT.470 system B/G) or SMPTE 240M primaries without
+colour management, to spare its 3D LUT on weak CPUs. Here such a picture
+keeps the colour management, as measured above, and the kept context is
+what makes it cheap; that test of Piers goes. Its other changes to the
+thumbnails stay: the bilinear filter and the check of the result of the
+plain conversion (6e91b6a7bfb9, a927f4f27894), and its tone mapping of
+BT.2020 PQ and HLG pictures, before this.
 ---
- xbmc/cores/VideoPlayer/DVDFileInfo.cpp | 113 +++++++++++++++++++++++--
- 1 file changed, 106 insertions(+), 7 deletions(-)
+ xbmc/cores/VideoPlayer/DVDFileInfo.cpp | 137 ++++++++++++++++++++-----
+ 1 file changed, 110 insertions(+), 27 deletions(-)
 
 diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
-index 8a448f966ac7871e487908d18d81aba7b89e1938..f948239dea16aa70058b97fd83482f7e93b4cb16 100644
+index 08d173736fe4fb0addfa9ffc92e750e3faf369eb..cf700c0dc7ddf8f65917d6bfe2a138ec08130c97 100644
 --- a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
-@@ -40,9 +40,11 @@
- #include "filesystem/File.h"
+@@ -41,10 +41,12 @@
  
  #include <algorithm>
+ #include <array>
 +#include <chrono>
+ #include <cmath>
  #include <cstdint>
  #include <functional>
  #include <memory>
 +#include <mutex>
  #include <string>
  #include <string_view>
- 
-@@ -54,6 +56,7 @@ extern "C" {
+ #include <vector>
+@@ -57,6 +59,7 @@ extern "C" {
  #include <libavcodec/avcodec.h>
  #include <libavformat/avformat.h>
  #include <libavutil/mastering_display_metadata.h>
@@ -58,7 +68,7 @@ index 8a448f966ac7871e487908d18d81aba7b89e1938..f948239dea16aa70058b97fd83482f7e
  #include <libswscale/swscale.h>
  }
  
-@@ -173,6 +176,95 @@ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+@@ -176,6 +179,95 @@ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
  
  namespace
  {
@@ -151,12 +161,37 @@ index 8a448f966ac7871e487908d18d81aba7b89e1938..f948239dea16aa70058b97fd83482f7e
 +}
 +#endif
 +
- //! Convert a decoded picture to a BGRA texture sized for the thumbnail cache.
- std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CDVDStreamInfo& hint)
- {
-@@ -198,10 +290,10 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
+ // The tone curve is ln(1 + k * nits) / ln(1 + k * peak) with
+ // k = TONE_MAP_HIGHLIGHT_COMPRESSION / TONE_MAP_REFERENCE_WHITE. It is almost linear in the shadows
+ // and logarithmic above, so the highlights keep their detail and the peak ends at white.
+@@ -373,31 +465,15 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
+     converted = ToneMapToTexture(picture, planes, stride, *result);
  
  #if LIBSWSCALE_BUILD >= AV_VERSION_INT(9, 0, 100)
+-  // color management builds a 3D LUT per call, which takes seconds on ARM, so keep it for
+-  // PQ, HLG and gamuts other than BT.709 and BT.601 that the tone mapping above did not convert
+-  bool colorManaged = picture.color_transfer == AVCOL_TRC_SMPTE2084 ||
+-                      picture.color_transfer == AVCOL_TRC_ARIB_STD_B67;
+-  switch (picture.color_primaries)
+-  {
+-    case AVCOL_PRI_RESERVED0:
+-    case AVCOL_PRI_BT709:
+-    case AVCOL_PRI_UNSPECIFIED:
+-    case AVCOL_PRI_RESERVED:
+-    case AVCOL_PRI_BT470BG:
+-    case AVCOL_PRI_SMPTE170M:
+-    case AVCOL_PRI_SMPTE240M:
+-      break;
+-    default:
+-      colorManaged = true;
+-      break;
+-  }
+-
+-  if (!converted && colorManaged)
++  // Hades: every picture that the tone mapping above did not convert keeps the colour management,
++  // BT.601 and BT.470 system B/G primaries (DVD, SD) among them: without it they are farther from
++  // the picture. Its 3D LUT is built once for a run of small pictures (KeptSmallPictureContext()).
++  if (!converted)
    {
 +    const auto start = std::chrono::steady_clock::now();
      AVFrame* srcFrame = av_frame_alloc();
@@ -167,7 +202,7 @@ index 8a448f966ac7871e487908d18d81aba7b89e1938..f948239dea16aa70058b97fd83482f7e
      {
        srcFrame->width = static_cast<int>(picture.iWidth);
        srcFrame->height = static_cast<int>(picture.iHeight);
-@@ -240,16 +332,23 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
+@@ -436,16 +512,23 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
        dstFrame->color_primaries = AVCOL_PRI_BT709;
        dstFrame->color_trc = AVCOL_TRC_BT709;
  
