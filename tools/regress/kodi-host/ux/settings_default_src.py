@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades: (2.0) the help of a setting of Hades that is not at its default says its default after it, as its control shows
+# Hades: (2.0) the help of a setting of Hades that is not at its default says its default first, as its control shows
 # a value, so that what was changed, and what to go back to, is known without looking for it
 # (GUIDialogSettingsBase.cpp): only the settings of Hades (".hades" in their ids) and only those that are not at their
 # default; the help where the focus lands and again when the focused setting changes; each type of setting worded as
@@ -67,7 +67,8 @@ check(re.search(r'if \(setting->GetId\(\)\.find\("\.hades"\) == std::string::npo
 check(re.search(r'if \(value\.empty\(\)\)\s+return CVariant\{setting->GetHelp\(\)\};', hh) is not None,
       'a default that cannot be said: the help as before')
 check('CGUIUtils::GetHadesString(64563, 64563)' in hh and 'StringUtils::Replace(line, "%s", value);' in hh and
-      'help + "[CR][CR]" + line' in hh, 'the line 64563 after the help, the default in its %s')
+      'const std::string said = "[B]" + line + "[/B]";' in hh and 'said + "[CR]" + help' in hh,
+      'the line 64563 first, in bold, before the help, the default in its %s')
 
 dt = body(cpp, 'std::string CGUIDialogSettingsBase::HadesDefaultText(')
 check('? 16041' in dt and ': 16039' in dt and 'GetDefault()' in dt, 'a toggle: Kodi\'s On or Off')

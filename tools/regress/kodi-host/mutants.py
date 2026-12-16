@@ -2730,4 +2730,8 @@ MUTANTS = [
     m('default-not-said-again-on-change', 'xbmc/settings/dialogs/GUIDialogSettingsBase.cpp',
       [('    SetDescription(HadesHelp(focused->GetSetting()));\n', '    ;\n')],
       {'settings_default_src': 1}),
+    m('default-said-after-the-help', 'xbmc/settings/dialogs/GUIDialogSettingsBase.cpp',
+      [('return CVariant{help.empty() ? said : said + "[CR]" + help};',
+        'return CVariant{help.empty() ? said : help + "[CR][CR]" + said};')],
+      {'settings_default_src': 1}),
 ]
