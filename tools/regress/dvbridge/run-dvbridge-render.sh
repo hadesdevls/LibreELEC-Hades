@@ -12,7 +12,8 @@
 # stereo3d) and the refreshes that show it again, which draw each view once a picture (stage stereo3drepeat), an
 # 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
 # again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
-# display (stage trims), the curve that Low-Latency takes from its setting (stage llcurve), the black lifted in the
+# display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
+# that Low-Latency takes from its setting (stage llcurve), the black lifted in the
 # pixels of standard output (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can ask for (stage
 # dtm).
 # Host test only.
@@ -1596,28 +1597,47 @@ stage_llcurve() {
 # Which trim block of the Dolby Vision metadata the trim pass takes for a display (trims_test.c, issue #54): a level 2
 # block for the display's peak first; else a level 8 block (content mapping v4.0) for it, its target from the level 10
 # block of its index or from the published predefined targets; a target known neither way, two blocks for one target
-# and another display's block taken by none. Three mutants of dvbridge_trim_select() (level 8 never taken, level 8
-# before level 2, level 10 not read) must each fail some check.
+# and another display's block taken by none; no level 2 block in metadata of content mapping v4.0. What the codes of a
+# block mean (level 2 over the whole of PQ, level 8 with twice the range over black to the target), and the reference
+# of the pass against what a licensed decoder made of the same blocks at 100, 1000 and 1202 cd/m2
+# (trims_core_points.h). Mutants of dvbridge_trim_select() (level 8 never taken, level 8 before level 2, level 10 not
+# read, level 2 taken in content mapping v4.0) and of dvbridge_trims.h (level 8 read as level 2, the reference in
+# linear light) must each fail some check. Then the GLSL of the pass drawn by libplacebo on zink (trims_gpu_test.c)
+# against that reference, HDR10, Low-Latency and SDR, levels 2 and 8; two mutants of the GLSL (the range of level 8
+# left out, chroma weight and saturation gain on an HDR10 output) and one of its variables (chroma weight and
+# saturation gain not on a Low-Latency output) must fail it.
 stage_trims() {
-  local K L F O v m n
+  local K L F O v m n name file test g
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
   O=$RG_W/trims; rg_fresh "$O"
-  rg_bridge "$K" "$L" "$F" "$TS/trims_test.c" "$O/t" ||
+  rg_bridge "$K" "$L" "$F" "$TS/trims_test.c" "$O/t" "$TS" ||
     { rg_item trims FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
   rg_log "$O/trims.log" nice -n 19 timeout 600 "$O/t"
   rg_rm "$O/t"
   v=$(rg_pass "$O/trims.log" '^PASSED: 0 failed$')
   rg_item trims "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/trims.log") checks"
-  for m in no-l8 l8-first no-l10; do
-    if mutant "trims-$m" "$TS/mut-trims-$m.py" dvbridge_placebo.c &&
-      rg_bridge "$RG_W/mut/trims-$m" "$L" "$F" "$TS/trims_test.c" "$O/m-$m"; then
-      rg_log "$O/m-$m.log" nice -n 19 timeout 600 "$O/m-$m"
-      n=$(grep -a -c '^FAIL:' "$O/m-$m.log")
+  if rg_bridge "$K" "$L" "$F" "$TS/trims_gpu_test.c" "$O/g"; then
+    rg_log "$O/trims-gpu.log" gpu nice -n 19 timeout 600 "$O/g"
+    rg_rm "$O/g"
+    v=$(rg_pass "$O/trims-gpu.log" '^PASSED: 0 failed$')
+    rg_item trims-gpu "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/trims-gpu.log") checks"
+  else rg_item trims-gpu FAILED "not built: $(tail -n 3 "$O/g.build.log" | tr '\n' ' ' | cut -c1-200)"; fi
+  # <mutant>:<file under tools/dvbridge>:<test (t: trims_test, g: trims_gpu_test)>
+  for m in no-l8:dvbridge_placebo.c:t l8-first:dvbridge_placebo.c:t no-l10:dvbridge_placebo.c:t \
+           cm40-l2:dvbridge_placebo.c:t l8-as-l2:dvbridge_trims.h:t linear:dvbridge_trims.h:t \
+           glsl-range:dvbridge_trims.h:g glsl-chroma-pq:dvbridge_trims.h:g chroma-sdr-only:dvbridge_trims.h:g; do
+    name=${m%%:*}; file=${m#*:}; test=${file#*:}; file=${file%%:*}
+    g=""; [ "$test" = g ] && g=gpu
+    if mutant "trims-$name" "$TS/mut-trims-$name.py" "$file" &&
+      rg_bridge "$RG_W/mut/trims-$name" "$L" "$F" "$TS/$([ "$test" = g ] && echo trims_gpu_test.c || echo trims_test.c)" \
+        "$O/m-$name" "$TS"; then
+      rg_log "$O/m-$name.log" $g nice -n 19 timeout 600 "$O/m-$name"
+      n=$(grep -a -c '^FAIL:' "$O/m-$name.log")
       if [ "$n" -gt 0 ]; then
-        rg_item "trims-mutant-$m" PASSED "caught: $n checks fail ($(grep -a '^FAIL:' "$O/m-$m.log" | sed 's/^FAIL: //; s/:.*//' | tr '\n' ' ' | sed 's/ $//'))"
-      else rg_item "trims-mutant-$m" FAILED "NOT CAUGHT"; fi
-    else rg_item "trims-mutant-$m" FAILED "the mutant no longer applies or does not build"; fi
-    rg_rm "$RG_W/mut/trims-$m" "$O/m-$m"
+        rg_item "trims-mutant-$name" PASSED "caught: $n checks fail ($(grep -a '^FAIL:' "$O/m-$name.log" | sed 's/^FAIL: //; s/:.*//' | tr '\n' ' ' | sed 's/ $//'))"
+      else rg_item "trims-mutant-$name" FAILED "NOT CAUGHT"; fi
+    else rg_item "trims-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/trims-$name" "$O/m-$name"
   done
 }
 
