@@ -4,20 +4,27 @@
 // Host test of the places of the distribution of maxRGB in the HDR10+ InfoFrame (HDR10PlusVsif.h:
 // VSIF_PERCENTAGES, DistributionFrom(), MakeVsif()) and of the line of the log for metadata that it
 // cannot carry (CGap::Picture() with a reason); and, for the player information, what the display is
-// sent: the payload that the kernel keeps (CHDR10PlusOutput::Sent()) and what it says (Describe()).
+// sent: the payload that the kernel keeps (CHDR10PlusOutput::Sent()) and what it says (Describe()). And
+// a tone curve of more than the nine Bezier curve anchors of the InfoFrame (FitNineAnchors()): sent as
+// the curve of nine closest to it, or not at all; and a curve of nine or fewer as it went before.
 //
 // The InfoFrame has nine places, each of one percentage (1, 5, 10, 25, 50, 75, 90, 95 and 99); the
 // metadata give each entry its percentage. The runner proves the checks with mutants of HDR10PlusVsif.h and
-// HDR10PlusOutput.h: entries taken by their places, and no reading of what is sent; the checks of each fail there.
+// HDR10PlusOutput.h: entries taken by their places, no reading of what is sent, each check of the curve
+// of nine taken out; the checks of each fail there.
 //
 // Usage: hdr10plus_vsif_test (exit 0 when every check passed)
 
 #include "HDR10PlusOutput.h"
 #include "utils/HDR10PlusVsif.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 using KODI::UTILS::HDR10PLUS::CGap;
 using KODI::UTILS::HDR10PLUS::Payload;
@@ -93,18 +100,85 @@ static AVDynamicHDRPlus Distribution(int version, const std::initializer_list<in
   return m;
 }
 
-static std::string Hex(const std::optional<Payload>& p)
+static std::string Hex(const std::optional<Payload>& p, int from = 5, int to = 14)
 {
   if (!p)
     return "(none)";
   std::string s;
   char b[4];
-  for (int i = 5; i < 14; ++i)
+  for (int i = from; i < to; ++i)
   {
     std::snprintf(b, sizeof(b), "%02X ", (*p)[i]);
     s += b;
   }
   return s;
+}
+
+// The FATE metadata in application version 0 (ST 2094-40 allows 15 anchors there) with a tone curve of
+// these anchors, in 10 bits
+static AVDynamicHDRPlus Curve(const std::vector<int>& anchors)
+{
+  AVDynamicHDRPlus m = Fate();
+  m.application_version = 0;
+  AVHDRPlusColorTransformParams& w = m.params[0];
+  w.num_bezier_curve_anchors = static_cast<uint8_t>(anchors.size());
+  for (size_t i = 0; i < anchors.size(); ++i)
+    w.bezier_curve_anchors[i] = {anchors[i], 1023};
+  return m;
+}
+
+// The points of the same Bezier curve one degree up (degree elevation): p from 0 to 1023 with its ends
+static std::vector<double> Raised(const std::vector<double>& p)
+{
+  const size_t n = p.size();
+  std::vector<double> q(n + 1);
+  q[0] = p[0];
+  q[n] = p[n - 1];
+  for (size_t k = 1; k < n; ++k)
+    q[k] = (static_cast<double>(k) * p[k - 1] + static_cast<double>(n - k) * p[k]) / static_cast<double>(n);
+  return q;
+}
+
+// The anchors of a curve of nine (10 bits) raised to a curve of count anchors: rounded, and whether each
+// came out whole
+static std::vector<int> RaisedTo(const std::vector<int>& nine, size_t count, bool& whole)
+{
+  std::vector<double> p{0.0};
+  for (int a : nine)
+    p.push_back(a);
+  p.push_back(1023.0);
+  while (p.size() < count + 2)
+    p = Raised(p);
+  std::vector<int> a;
+  whole = true;
+  for (size_t k = 1; k + 1 < p.size(); ++k)
+  {
+    a.push_back(static_cast<int>(std::lround(p[k])));
+    whole = whole && std::abs(p[k] - std::round(p[k])) < 1e-9;
+  }
+  return a;
+}
+
+static std::string List(const std::vector<int>& v)
+{
+  std::string s;
+  for (int x : v)
+    s += (s.empty() ? "" : " ") + std::to_string(x);
+  return s;
+}
+
+// splitmix64, for the metadata of the digest of curves of nine or fewer
+static uint64_t g_seed = 0x48445231302B2021ull;
+static uint64_t Next()
+{
+  uint64_t z = (g_seed += 0x9E3779B97F4A7C15ull);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+static int Below(uint64_t n)
+{
+  return static_cast<int>(Next() % n);
 }
 
 int main()
@@ -192,19 +266,133 @@ int main()
   }
   {
     // a tone curve of more Bezier curve anchors than the nine places of the InfoFrame (ST 2094-40 allows 15 in
-    // version 0): no InfoFrame, as the first nine are another curve
-    for (int anchors : {10, 15})
+    // version 0): the curve of nine closest to it (its first nine are the anchors of another curve), or none
+    using KODI::UTILS::HDR10PLUS::Describe;
+    // nine anchors, multiples of 11 (so that the curve raised to ten has whole anchors), and their InfoFrame
+    const std::vector<int> curveOfNine = {253, 462, 616, 737, 825, 891, 946, 979, 1012};
+    const char* why = "x";
+    const auto ofNine = Make(Curve(curveOfNine), &why);
+    Check(ofNine && !why && Describe(*ofNine).anchors == 9,
+          "a curve of nine: the InfoFrame, anchors " + Hex(ofNine, 17, 26));
+    bool whole = false;
+    const std::vector<int> ten = RaisedTo(curveOfNine, 10, whole);
+    why = "x";
+    const auto ofTen = Make(Curve(ten), &why);
+    Check(whole && ofTen == ofNine && !why,
+          "the same curve as ten anchors (" + List(ten) + "): the InfoFrame of the nine, byte for byte, anchors " +
+              Hex(ofTen, 17, 26));
+    // the same curve as fifteen anchors, each rounded to 10 bits: the nine of the InfoFrame, within a code
+    const std::vector<int> fifteen = RaisedTo(curveOfNine, 15, whole);
+    why = "x";
+    const auto ofFifteen = Make(Curve(fifteen), &why);
+    bool close = ofFifteen.has_value() && !why;
+    for (int i = 17; close && i < 26; ++i)
+      close = std::abs((*ofFifteen)[i] - (*ofNine)[i]) <= 1 && (i == 17 || (*ofFifteen)[i] >= (*ofFifteen)[i - 1]);
+    for (int i = 0; close && i < 27; ++i)
+      close = (i >= 17 && i < 26) || (*ofFifteen)[i] == (*ofNine)[i];
+    Check(close, "the same curve as fifteen anchors (" + List(fifteen) +
+                     "): the nine anchors within a code of the nine's, never going down, the rest the same: " +
+                     Hex(ofFifteen, 17, 26));
+
+    // each reason not to send the curve of nine, each where only it holds
+    struct
     {
-      AVDynamicHDRPlus m = Fate();
-      m.application_version = 0;
-      m.params[0].num_bezier_curve_anchors = static_cast<uint8_t>(anchors);
-      for (int i = 9; i < anchors; ++i)
-        m.params[0].bezier_curve_anchors[i] = {1000, 1023};
-      const char* why = nullptr;
-      const auto p = Make(m, &why);
-      Check(!p && why && std::strstr(why, "Bezier curve anchors"),
-            std::to_string(anchors) + " anchors: no InfoFrame, and why: " + (why ? why : "(none)"));
+      std::vector<int> anchors;
+      const char* reason;
+      const char* what;
+    } refused[] = {
+        // a step: the closest curve of nine starts below 0
+        {{0, 0, 0, 0, 0, 0, 0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023},
+         "has an anchor out of range",
+         "fifteen anchors, a step from 0 to 1023"},
+        // anchors that go up and down: no curve of nine comes within the bound (3.013 / 1023 at most from it)
+        {{564, 395, 495, 711, 24, 1008, 15, 664, 398, 208, 863, 140, 658, 534},
+         "is further from it than the InfoFrame's own coding moves a curve",
+         "fourteen anchors that go up and down, a curve of nine at best 3.013 / 1023 from it"},
+        // a curve of nine that goes down in its middle, raised to ten: the curve of nine is that one
+        {RaisedTo({660, 660, 660, 330, 330, 330, 660, 803, 902}, 10, whole),
+         "goes down",
+         "ten anchors, a curve of nine that goes down raised"},
+        // a curve that starts steep (a power of 0.3): its curve of nine never goes down, 0.42 / 1023 from it at
+        // most, but its anchors go down and up again
+        {{398, 507, 584, 645, 698, 743, 784, 822, 856, 888, 918, 946, 973, 999},
+         "has anchors that go down",
+         "fourteen anchors of a curve that starts steep"},
+    };
+    for (const auto& c : refused)
+    {
+      why = nullptr;
+      const auto p = Make(Curve(c.anchors), &why);
+      Check(!p && why && std::strstr(why, "Bezier curve anchors") && std::strstr(why, c.reason),
+            std::string(c.what) + " (" + List(c.anchors) + "): no InfoFrame, as its curve of nine " + c.reason +
+                "; why: " + (why ? why : "(none)"));
     }
+    // more anchors than ST 2094-40 allows: none, and nothing read past the 15 of the metadata
+    AVDynamicHDRPlus many = Curve(fifteen);
+    many.params[0].num_bezier_curve_anchors = 16;
+    why = nullptr;
+    const auto ofMany = Make(many, &why);
+    Check(!ofMany && why && std::strstr(why, "than SMPTE ST 2094-40 allows"),
+          std::string("sixteen anchors: no InfoFrame; why: ") + (why ? why : "(none)"));
+
+    // nine anchors or fewer, or no tone curve: the bytes as before (a digest of the InfoFrames of random
+    // metadata, the one that the HDR10PlusVsif.h before the curve of nine gives, Kodi 8d51c87)
+    uint64_t digest = 1469598103934665603ull; // FNV-1a
+    const auto Eat = [&digest](uint8_t b)
+    {
+      digest ^= b;
+      digest *= 1099511628211ull;
+    };
+    int sent = 0, curves = 0;
+    for (int i = 0; i < 20000; ++i)
+    {
+      AVDynamicHDRPlus r = Fate();
+      r.application_version = static_cast<uint8_t>(Below(2));
+      r.targeted_system_display_maximum_luminance = {Below(5000), 1};
+      AVHDRPlusColorTransformParams& w = r.params[0];
+      w.average_maxrgb = {Below(100001), 100000};
+      w.tone_mapping_flag = static_cast<uint8_t>(Below(4) != 0);
+      w.num_bezier_curve_anchors = static_cast<uint8_t>(w.tone_mapping_flag ? Below(10) : Below(16));
+      w.knee_point_x = {Below(4200), 4095};
+      w.knee_point_y = {Below(4200), 4095};
+      for (int k = 0; k < 15; ++k)
+      {
+        const int den = Below(4) ? 1023 : 1 + Below(5000);
+        w.bezier_curve_anchors[k] = {Below(1100) - 20, den};
+      }
+      const auto p = Make(r);
+      Eat(p.has_value());
+      if (p)
+      {
+        ++sent;
+        curves += w.tone_mapping_flag && w.num_bezier_curve_anchors > 0;
+        for (uint8_t b : *p)
+          Eat(b);
+      }
+    }
+    char text[160];
+    std::snprintf(text, sizeof(text),
+                  "nine anchors or fewer, or no curve: 20000 random metadata, %d InfoFrames (%d with a curve), "
+                  "digest %016llX",
+                  sent, curves, static_cast<unsigned long long>(digest));
+    Check(digest == 0x6BFDD1C987667917ull && sent == 20000 && curves > 13000, text);
+
+    // and random curves of nine (multiples of 11, never going down) given as ten anchors: each the
+    // InfoFrame of the nine, byte for byte
+    int same = 0;
+    for (int i = 0; i < 2000; ++i)
+    {
+      std::vector<int> q;
+      for (int k = 0; k < 9; ++k)
+        q.push_back(11 * Below(94));
+      std::sort(q.begin(), q.end());
+      const auto own = Make(Curve(q));
+      const auto asTen = Make(Curve(RaisedTo(q, 10, whole)));
+      same += whole && own && asTen == own;
+    }
+    Check(same == 2000, "2000 random curves of nine given as ten anchors: the InfoFrame of the nine, byte for "
+                        "byte: " + std::to_string(same));
+
     AVDynamicHDRPlus m = Fate();
     m.application_version = 0;
     const auto nine = Make(m);

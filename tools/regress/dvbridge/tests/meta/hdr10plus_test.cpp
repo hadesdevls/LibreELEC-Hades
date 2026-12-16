@@ -174,7 +174,8 @@ int main()
     m.params[0].knee_point_x = {4095, 4095};
     m.params[0].knee_point_y = {4094, 4095};
     m.params[0].bezier_curve_anchors[0] = {1023, 1023};
-    // (nine anchors, the most the InfoFrame carries: a curve of more gets none, hdr10plus_vsif_test)
+    // (nine anchors, the most the InfoFrame carries: a curve of more goes out as the curve of nine closest
+    // to it, or not at all: hdr10plus_vsif_test)
     m.params[0].num_bezier_curve_anchors = 9;
     const auto p = Make(m);
     // knee x (4095 + 2) >> 2 = 1024 -> 1023 = 0x3FF; knee y (4094 + 2) >> 2 = 1024 -> 1023
