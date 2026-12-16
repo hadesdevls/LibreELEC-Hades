@@ -13,6 +13,12 @@ LibreELEC Hades on a drive with the update file of a release (.tar), keeping its
        python3 LibreELEC-Hades-Installer.py list
        python3 LibreELEC-Hades-Installer.py --selftest FOLDER
 
+Every command takes --language LANGUAGE: en, es, de, fr, it, pt_br, pt_pt, nl, pl, ru, tr, zh_cn, zh_tw, ja or ko (a
+locale such as pt_BR.UTF-8 too). Without it the program speaks the language of the system, as gettext reads it
+(LANGUAGE, unless the locale is C; then LC_ALL, LC_MESSAGES, LANG), and English where it has no translation of a text.
+What it did is written to LibreELEC-Hades-Installer.log, next to the program (in the current folder where it cannot
+write there): what it was asked, the file and the drive, and how it ended.
+
 Only Python 3.8 or newer and its standard library; the programs mount, umount and (for an update) the file systems
 ext4, vfat and squashfs of the kernel. Nothing runs in the background and nothing is installed: the program does what
 it is asked, says it, and ends. It goes to the network only for "download", and only to the release page of
@@ -26,14 +32,18 @@ What it checks:
     signatures are Ed25519 (RFC 8032), checked with the public keys of LibreELEC Hades written below, the same that
     the system and the installer for Windows have, or with those of the signed policy of the root keys
     (hades-policy.json), when one is there and a root key below signs it. Something that nothing signed vouches for is
-    written only after a question that needs a word typed;
+    written only after a question that needs a word typed. A release that LibreELEC Hades has withdrawn (its signed
+    list says so) is not written;
   - the drive: only a USB drive or a memory card is written. Never the disk that this Linux system runs from (any
     disk that holds a mounted file system, a swap or a device of the system, other than a drive mounted under /media,
     /run/media, /mnt or /var/media, which is unmounted first), never the disk of the image or of this program, never a disk inside
     the PC (an image written as it is to an internal disk hides that disk from itself at the start: the installer for
     Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, installs to an internal disk). The drive is
     opened exclusively (the kernel refuses it when anything still uses it), its name has to be typed, the first MiB is
-    written last (a write cut short leaves no partition table), and everything written is read back and compared;
+    written last (a write cut short leaves no partition table), and everything written is read back and compared.
+    Each drive gets identifiers of its own: the serial number of its boot partition, the UUID of its storage and the
+    GUIDs of its partition table, put also where the boot menus name them, so that two drives written with the same
+    image are never taken one for the other when the PC starts;
   - an update: the file is copied to the storage of LibreELEC Hades on the drive (.update), where the system
     installs it at its next start, as it does with one put there over the network. The proof that the system needs to
     install it by itself (the signed manifest or list of releases that names the file) is copied next to it; without
@@ -63,31 +73,129 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
 import uuid
 
 PROGRAM_VERSION = '2.0'
 
 # ------------------------------------------------------------------------------------------------------- language
+# Every text that a person reads is written in English here, and that English is the key of its translation in TEXTS
+# (at the end of this file), which tools/hades-installer/texts.py writes from the catalogs of both installers
+# (tools/hades-installer/texts/*.po). A text with no translation, or whose translation was made from another English
+# text, is said in English: it is never left out. A sentence is never made of pieces: what goes into it goes in by its
+# markers ({0}, {1}...: F), and a number with a noun takes the plural forms of the language (P).
 
-ES = False
+LANGUAGES = ('en', 'es', 'de', 'fr', 'it', 'pt_br', 'pt_pt', 'nl', 'pl', 'ru', 'tr', 'zh_cn', 'zh_tw', 'ja', 'ko')
+NAMES = ('English', 'Español', 'Deutsch', 'Français', 'Italiano', 'Português (Brasil)', 'Português (Portugal)',
+         'Nederlands', 'Polski', 'Русский', 'Türkçe', '简体中文', '繁體中文', '日本語', '한국어')
+COMMA = ('es', 'de', 'fr', 'it', 'pt_br', 'pt_pt', 'nl', 'pl', 'ru', 'tr')   # the languages that write a decimal comma
+LANGUAGE = 'en'
 
 
-def T(en, es):
-    '''The text in the language of the person: Spanish when the locale says so, else English.'''
-    return es if ES else en
+def T(en):
+    '''The text in the language of the person.'''
+    form = TEXTS.get(LANGUAGE, {}).get(en) if LANGUAGE != 'en' else None
+    return form if isinstance(form, str) and form else en
+
+
+def F(en, *args):
+    '''A text with what goes into it by its markers ({0}, {1}...).'''
+    return fill(T(en), *args, english=en)
+
+
+def P(count, one, other, *more):
+    '''A text with a number in it, {0}, in the plural form that the number takes in the language; more: what goes into
+    {1}, {2}...'''
+    english = one if count == 1 else other
+    forms = TEXTS.get(LANGUAGE, {}).get((one, other)) if LANGUAGE != 'en' else None
+    text = english
+    if isinstance(forms, tuple) and len(forms) == plurals(LANGUAGE):
+        text = forms[plural(LANGUAGE, count)] or english
+    return fill(text, count, *more, english=english)
+
+
+def fill(text, *args, english=None):
+    '''text with args at its markers; a translation whose markers do not fit (which the checks of the catalogs do not let
+    through) gives way to the English.'''
+    try:
+        return text.format(*args)
+    except (IndexError, KeyError, ValueError):
+        return (english or '{0}').format(*args) if english is not None else ' '.join(str(a) for a in args)
+
+
+def listed(*items):
+    '''The items of a list, each whole, as the language writes a list.'''
+    items = [i for i in items if i]
+    text = items[0] if items else ''
+    for item in items[1:]:
+        # Translators: how the language puts two items of a list one after the other (the first may already be a list)
+        text = F('{0}, {1}', text, item)
+    return text
+
+
+def plurals(language):
+    '''How many plural forms a language has, in the order of its catalog (the Plural-Forms of gettext).'''
+    return 1 if language in ('zh_cn', 'zh_tw', 'ja', 'ko') else 3 if language in ('ru', 'pl') else 2
+
+
+def plural(language, n):
+    '''Which plural form a whole number n takes in a language.'''
+    n = abs(n)
+    if language in ('zh_cn', 'zh_tw', 'ja', 'ko'):
+        return 0
+    if language in ('fr', 'pt_br'):
+        return 1 if n > 1 else 0
+    few = n % 10 in (2, 3, 4) and not 12 <= n % 100 <= 14
+    if language == 'ru':
+        return 0 if n % 10 == 1 and n % 100 != 11 else 1 if few else 2
+    if language == 'pl':
+        return 0 if n == 1 else 1 if few else 2
+    return 0 if n == 1 else 1
+
+
+def sentences(*texts):
+    '''Whole sentences one after the other (an empty one is left out), with a space between them but for the languages
+    that write none.'''
+    return ('' if LANGUAGE in ('zh_cn', 'zh_tw', 'ja') else ' ').join(t for t in texts if t)
+
+
+def number(x, decimals=1):
+    '''x with its decimals, with the decimal comma of the languages that write one.'''
+    text = f'{x:.{decimals}f}'
+    return text.replace('.', ',') if LANGUAGE in COMMA else text
+
+
+def language_of(value):
+    '''The language of a locale (pt_BR.UTF-8, zh_TW, de_DE@euro, es) or of a name of the list, or None.'''
+    v = value.split('.')[0].split('@')[0].replace('-', '_').lower()
+    if v in LANGUAGES:
+        return v
+    head = v.split('_')[0]
+    if head == 'pt':
+        return 'pt_br' if v == 'pt_br' else 'pt_pt'
+    if head == 'zh':
+        return 'zh_tw' if v in ('zh_tw', 'zh_hk', 'zh_mo') or 'hant' in v else 'zh_cn'
+    return head if head in LANGUAGES else None
 
 
 def set_language(choice=None):
-    global ES
-    if choice in ('en', 'es'):
-        ES = choice == 'es'
+    '''The language: the one asked for (--language), else that of the environment as gettext reads it (LANGUAGE, a list,
+    unless the locale is C; then LC_ALL, LC_MESSAGES, LANG), else English.'''
+    global LANGUAGE
+    if choice:
+        found = language_of(choice)
+        if found is None:
+            raise Stop(F('--language: one of {0}, not {1}', ', '.join(LANGUAGES), choice))
+        LANGUAGE = found
         return
-    for name in ('LC_ALL', 'LC_MESSAGES', 'LANG'):
-        value = os.environ.get(name)
-        if value:
-            ES = value.lower().startswith('es')
+    locale = next((os.environ[n] for n in ('LC_ALL', 'LC_MESSAGES', 'LANG') if os.environ.get(n)), '')
+    wanted = [] if locale in ('', 'C', 'POSIX') or locale.startswith('C.') else os.environ.get('LANGUAGE', '').split(':')
+    for value in wanted + [locale]:
+        found = language_of(value) if value else None
+        if found:
+            LANGUAGE = found
             return
-    ES = False
+    LANGUAGE = 'en'
 
 
 class Stop(Exception):
@@ -98,6 +206,49 @@ def say(text=''):
     print(text, flush=True)
 
 
+# The log, as the installer for Windows keeps it (Model.cs, Log): LibreELEC-Hades-Installer.log next to this program, or
+# in the current folder where it cannot be written there; a line, with the time, for each thing done to a drive and each
+# download, in English (it is for a report). Run by root for someone (sudo), a log that root makes is theirs. A name there
+# that is a link, or a file that is not a plain one with one name, is not written: root would write where it leads.
+LOG_NAME = 'LibreELEC-Hades-Installer.log'
+_LOG = []
+
+
+def log_open(folders=None):
+    '''Opens the log in the first of folders (None: the folder of this program, then the current one) where it can be:
+    its path, or None.'''
+    for folder in folders or (os.path.dirname(os.path.abspath(__file__)), os.getcwd()):
+        path = os.path.join(folder, LOG_NAME)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        except OSError:
+            continue
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            os.close(fd)
+            continue
+        user, group = os.environ.get('SUDO_UID', ''), os.environ.get('SUDO_GID', '')
+        if os.geteuid() == 0 and st.st_uid == 0 and st.st_size == 0 and user.isdigit() and group.isdigit():
+            try:
+                os.fchown(fd, int(user), int(group))
+            except OSError:
+                pass
+        for old in _LOG:
+            os.close(old)
+        _LOG[:] = [fd]
+        return path
+    return None
+
+
+def log(text):
+    '''A line in the log, with the time (nothing where no log is open).'''
+    if _LOG:
+        try:
+            os.write(_LOG[0], (time.strftime('%Y-%m-%d %H:%M:%S') + '  ' + text + '\n').encode('utf-8', 'replace'))
+        except OSError:
+            pass
+
+
 def ask(prompt):
     try:
         return input(prompt).strip()
@@ -105,19 +256,37 @@ def ask(prompt):
         return ''
 
 
+def plain(word):
+    '''A word as it is compared with what the person types: without case, accents or extra spaces (a keyboard without
+    them can type it).'''
+    text = ''.join(c for c in unicodedata.normalize('NFKD', word.casefold()) if not unicodedata.combining(c))
+    return ' '.join(text.split())
+
+
 def ask_word(text, words):
-    '''Whether the person types one of words (case does not matter) after text.'''
+    '''Whether the person types one of words (case and accents do not matter) after text.'''
     say(text)
-    answer = ask('> ')
-    return answer.lower() in [w.lower() for w in words]
+    answer = plain(ask('> '))
+    return answer != '' and answer in [plain(w) for w in words]
+
+
+def ask_yes(text):
+    '''Whether the person answers yes: yes or y, or the word of the language for it, or its first letter.'''
+    # Translators: the word for yes that the person can type to answer, in small letters (one word)
+    word = T('yes')
+    return ask_word(text, ('yes', 'y', word, word[:1]))
 
 
 def human(n):
-    '''n bytes as a person reads them (decimal units, as drives are sold).'''
-    for unit, size in (('TB', 10 ** 12), ('GB', 10 ** 9), ('MB', 10 ** 6)):
-        if n >= size:
-            return f'{n / size:.1f} {unit}'
-    return f'{n} B'
+    '''n bytes as a person reads them (decimal units, as drives are sold), with the decimal comma and the units of the
+    language.'''
+    if n >= 10 ** 12:
+        return F('{0} TB', number(n / 10 ** 12))
+    if n >= 10 ** 9:
+        return F('{0} GB', number(n / 10 ** 9))
+    if n >= 10 ** 6:
+        return F('{0} MB', number(n / 10 ** 6))
+    return F('{0} B', n)
 
 
 # ------------------------------------------------------------------------------------------------------- Ed25519
@@ -773,32 +942,25 @@ def vouch_text(v):
     '''What the person is told of a file (in their language), as lines.'''
     lines = []
     if v.sums.result == VERIFIED:
-        lines.append(T(f'Signed by LibreELEC Hades: SHA256SUMS lists it as {v.sums.line} (key {v.sums.key}).',
-                       f'Firmado por LibreELEC Hades: SHA256SUMS lo incluye como {v.sums.line} (clave {v.sums.key}).'))
+        lines.append(F('Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).', v.sums.line, v.sums.key))
     for p, problem in v.proofs:
         if problem is None:
             name = p.entry[p.kind]['name']
-            lines.append(T(f'Signed by LibreELEC Hades: {p.names[0]} names it ({p.entry["version"]}, {name}).',
-                           f'Firmado por LibreELEC Hades: {p.names[0]} lo nombra ({p.entry["version"]}, {name}).'))
+            lines.append(F('Signed by LibreELEC Hades: {0} names it ({1}, {2}).', p.names[0], p.entry["version"], name))
     if not v.signed:
         if v.sums.result == NO_MATCH:
-            lines.append(T(f'The signature next to it does NOT hold: {v.sums.why}. Download it again.',
-                           f'La firma que hay junto a él NO coincide: {v.sums.why}. Vuelve a descargarlo.'))
+            lines.append(F('The signature next to it does NOT hold: {0}. Download it again.', v.sums.why))
         else:
-            lines.append(T('Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its '
-                           f'release next to it, or they do not list it: {v.sums.why}).',
-                           'Nada firmado por LibreELEC Hades lo respalda (no hay junto a él SHA256SUMS y SHA256SUMS.sig '
-                           f'de su versión, o no lo incluyen: {v.sums.why}).'))
+            lines.append(F('Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its '
+                           'release next to it, or they do not list it: {0}).', v.sums.why))
     for p, problem in v.proofs:
         if problem is not None:
-            lines.append(T(f'{p.how}: not taken: {problem}', f'{p.how}: no se acepta: {problem}'))
+            lines.append(F('{0}: not taken: {1}', p.how, problem))
     if v.note:
         lines.append(v.note)
     if v.withdrawn:
-        lines.append(T(f'LibreELEC Hades has WITHDRAWN this release ({v.entry["version"]}): its policy no longer lets it be '
-                       'installed (a security problem, most likely). Use a newer one.',
-                       f'LibreELEC Hades ha RETIRADO esta versión ({v.entry["version"]}): su política ya no deja '
-                       'instalarla (lo más probable, un problema de seguridad). Usa una más nueva.'))
+        lines.append(F('LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be '
+                       'installed (a security problem, most likely). Use a newer one.', v.entry["version"]))
     return lines
 
 
@@ -970,10 +1132,10 @@ class Disk:
         if self.model:
             bits.append(self.model)
         if self.serial:
-            bits.append(T('serial ', 'serie ') + self.serial)
+            bits.append(F('serial {0}', self.serial))
         if self.transport:
             bits.append(self.transport.upper())
-        return ', '.join(bits)
+        return listed(*bits)
 
 
 class Part:
@@ -1165,35 +1327,32 @@ def list_disks(keep_paths=(), sys_root=SYS):
 
 
 def writable_problem(d, need):
-    '''Why the disk d may not be written with an image of need bytes (in the language of the person), or None.'''
+    '''Why the disk d may not be written with an image of need bytes (in the language of the person, a sentence of its own),
+    or None.'''
     if d.system:
-        return T('this Linux system uses it (' + ', '.join(d.system[:3]) + ')',
-                 'este sistema Linux la usa (' + ', '.join(d.system[:3]) + ')')
+        return F('This Linux system uses it ({0}).', listed(*d.system[:3]))
     if d.keep:
-        return T('it holds ' + ', '.join(d.keep), 'contiene ' + ', '.join(d.keep))
+        return F('It holds {0}.', listed(*d.keep))
     # (a memory card: an SD card in a reader of the PC; the eMMC of a laptop is the memory "MMC" soldered inside it)
     if d.transport not in ('usb', 'mmc') or (d.transport == 'mmc' and d.mmc_type != 'SD'):
-        return T('it is a disk inside the PC (' + (d.transport or '?') + '): use the installer for Windows, or the entry '
-                 '"Installer" of a USB drive of LibreELEC Hades, to install there',
-                 'es un disco dentro del PC (' + (d.transport or '?') + '): para instalar ahí, usa el instalador para '
-                 'Windows o la entrada "Installer" de una unidad USB de LibreELEC Hades')
+        return F('It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of '
+                 'LibreELEC Hades, to install there.', d.transport or '?')
     if re.fullmatch(r'mmcblk[0-9]+boot[0-9]+|mmcblk[0-9]+rpmb', d.name):
-        return T('it is a boot area of a memory chip', 'es un área de arranque de un chip de memoria')
+        return T('It is a boot area of a memory chip.')
     if d.readonly:
-        return T('it is read only', 'es de solo lectura')
+        return T('It is read only.')
     if d.size < need:
-        return T(f'it is too small ({human(d.size)}; the image needs {human(need)})',
-                 f'es demasiado pequeña ({human(d.size)}; la imagen necesita {human(need)})')
+        return F('It is too small ({0}; the image needs {1}).',
+                 human(d.size), human(need))
     return None
 
 
 def update_problem(d):
-    '''Why LibreELEC Hades on the disk d may not be updated from here, or None.'''
+    '''Why LibreELEC Hades on the disk d may not be updated from here, or None (a sentence of its own).'''
     if d.system:
-        return T('this Linux system uses it (' + ', '.join(d.system[:3]) + ')',
-                 'este sistema Linux la usa (' + ', '.join(d.system[:3]) + ')')
+        return F('This Linux system uses it ({0}).', listed(*d.system[:3]))
     if d.readonly:
-        return T('it is read only', 'es de solo lectura')
+        return T('It is read only.')
     return None
 
 
@@ -1286,12 +1445,11 @@ class Image:
 
     def problem(self):
         if self.size < HEAD or self.size % SECTOR or len(self.head) < HEAD:
-            return T('it is not an image of a disk (its size)', 'no es una imagen de un disco (su tamaño)')
+            return T('It is not an image of a disk (its size).')
         if self.head[510:512] != b'\x55\xaa' or self.head[512:520] != b'EFI PART':
-            return T('it is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are',
-                     'no es una imagen de un disco con tabla de particiones GPT, como las de LibreELEC Hades')
+            return T('It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.')
         if read_gpt(lambda o, n: self.head[o:o + n]) is None:
-            return T('its partition table cannot be read', 'no se puede leer su tabla de particiones')
+            return T('Its partition table cannot be read.')
         return None
 
 
@@ -1307,8 +1465,9 @@ SWITCH_OFF, SWITCH_ON, SWITCH_START = b'DIAG-OFFTXT', b'DIAG-ON TXT', 'DIAG-ON'
 # room in its log for that (the system sets them itself only from the start after the switch was turned by hand)
 DIAG_WORDS = ((b' initcall_debug=', b''), (b' log_buf_len=', b'M'))
 DIAG_ENTRIES = 8
-# (a word that the end of a piece cuts comes whole with the next one: what is kept of the piece before)
-DIAG_OVERLAP = 64
+# (a word that the end of a piece cuts comes whole with the next one: what is kept of the piece before, more than the
+# longest word looked for with its value, the line of GRUB that looks for the boot partition: 57 and 9)
+SCAN_OVERLAP = 80
 
 
 def _short_name(root, e):
@@ -1410,57 +1569,363 @@ class DiagPlan:
         return out
 
 
-def diag_plan(image, progress=None):
-    '''DiagPlan of an image (Image), read through once: its system partition is the first partition of its GPT that has
-    a Linux partition right after it (within 16 MiB) and is a FAT with the label of LibreELEC Hades (is_hades_system());
-    in it, the switch in the root directory, and the two words of the kernel line of the diagnostics.'''
-    plan = DiagPlan()
-    gpt = read_gpt(lambda o, n: image.head[o:o + n]) or []
-    system = next((a for a, b in zip(gpt, gpt[1:]) if b[0] == LINUX_TYPE and b[1] >= a[1] + a[2] and
-                   b[1] - (a[1] + a[2]) <= 16 * 1024 * 1024), None)
-    if system is None:
-        return plan
-    start, size = system[1], system[2]
-    end = start + size
-    boot, root, where_root = bytearray(), bytearray(), None
-    keep, done = b'', 0
+# ------------------------------------------------------------------------ the identifiers of each drive (write)
+# As the installer for Windows does it (Ids.cs; Image.cs: Table, KeepStorage). An image names its two partitions by
+# identifiers that are the same on every drive written from it: the GUID of the drive and of each partition in its GPT,
+# the serial number of the FAT of its system partition (which its boot menus name, boot=UUID=XXXX-XXXX, and GRUB looks
+# for, search --fs-uuid) and the UUID of the ext4 file system of its storage (disk=UUID=). Two drives written from one
+# image could not be told apart: the system that starts takes its partitions by those identifiers, and where two
+# partitions carry the one it looks for, it stops unless the firmware says which one the PC started from
+# (busybox/scripts/init, hades_flash_choose); the seal is refused while another partition has the PARTUUID of /flash or
+# /storage (linux-9829). So each drive written gets identifiers of its own:
+#   - new GUIDs for the drive and its two partitions, in both copies of the GPT (their checksums made again; the
+#     protective MBR is not touched);
+#   - a new serial number for the boot partition, in its boot sector (and in the copy of it that a FAT32 has), and
+#     wherever the menus name it (8 entries, and the 4 lines of GRUB that look for it);
+#   - a new UUID for the file system of the storage, in each of its superblocks (with their checksums), and in the 4
+#     entries of the menus that name it.
+# What this installer does not know in an image (menus that name the boot partition in other places, a file system whose
+# UUID is not changed by its superblocks alone) is left as the image has it, as everything was before. The system keeps
+# them from then on: its updates copy files to the boot partition and leave its boot sector, and write the menus naming
+# the partition it started from (usr/share/bootloader/update.sh); its first start keeps the UUID of the storage when it
+# makes it as large as the drive (fs-resize).
+BOOT_NAME = b'boot=UUID='
+GRUB_SEARCH = b'search --no-floppy --fs-uuid --set=root --hint="${root}" '
+STORAGE_NAME = b'disk=UUID='
+SERIAL_TEXT, UUID_TEXT, SUPER = 9, 36, 1024
+# (the last bytes of the image that are kept: the backup copy of the GPT is at its very end)
+TAIL = 64 * 1024
+UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
-    def take(into, first, length, piece, at):
-        lo, hi = max(first + len(into), at), min(first + length, at + len(piece))
+
+def serial_text(serial):
+    '''The serial number of a FAT as Linux and the boot menus write it: XXXX-XXXX.'''
+    return f'{serial >> 16:04X}-{serial & 0xFFFF:04X}'
+
+
+def serial_offset(boot):
+    '''(where a FAT boot sector keeps its serial number, from the start of the partition, the sector of the copy of the
+    boot sector or 0), or (-1, 0) when it is not one: a FAT12 or FAT16 at 39, a FAT32 at 67 (and in its copy); with the
+    signature of the extended boot record (0x29) before it.'''
+    if len(boot) < SECTOR or boot[510:512] != b'\x55\xaa' or struct.unpack_from('<H', boot, 11)[0] != SECTOR:
+        return -1, 0
+    if struct.unpack_from('<H', boot, 22)[0]:
+        return (39 if boot[38] == 0x29 else -1), 0
+    backup = struct.unpack_from('<H', boot, 50)[0]
+    return (67 if boot[66] == 0x29 else -1), (0 if backup == 0xFFFF else backup)
+
+
+def _crc32c_table():
+    out = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+        out.append(c)
+    return out
+
+
+_CRC32C = _crc32c_table()
+
+
+def crc32c(data, crc=0xFFFFFFFF):
+    '''CRC-32C (Castagnoli) as ext4 makes it: from crc, and no inversion at the end.'''
+    for b in data:
+        crc = _CRC32C[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc
+
+
+def _u32(b, at):
+    return struct.unpack_from('<I', b, at)[0]
+
+
+def super_ok(sb):
+    '''Whether an ext4 superblock is one whose UUID can be changed by itself: its checksum covers it, and nothing else
+    does (metadata_csum with metadata_csum_seed: the checksums of everything else start from a seed of their own, which
+    tune2fs sets in scripts/mkimage); and its checksum is the one it says.'''
+    if len(sb) < SUPER or sb[0x38:0x3A] != b'\x53\xef':
+        return False
+    if not _u32(sb, 0x64) & 0x400 or not _u32(sb, 0x60) & 0x2000 or sb[0x175] != 1:
+        return False
+    return crc32c(sb[:0x3FC]) == _u32(sb, 0x3FC)
+
+
+def _power(n, base):
+    while n > 1 and n % base == 0:
+        n //= base
+    return n == 1
+
+
+def super_backups(sb, size):
+    '''Where the copies of a superblock are, from the start of its partition (size bytes): the first block of groups 1, 3,
+    5, 7, 9, 25, 27, 49... (sparse_super), the two that sparse_super2 names, or every group; 64 at most.'''
+    if not super_ok(sb):
+        return []
+    first, log, per_group = _u32(sb, 0x14), _u32(sb, 0x18), _u32(sb, 0x20)
+    if log > 6 or not per_group:
+        return []
+    block = 1024 << log
+    blocks = _u32(sb, 4) | ((_u32(sb, 0x150) << 32) if _u32(sb, 0x60) & 0x80 else 0)
+    out, g = [], 1
+    while len(out) < 64 and first + g * per_group < blocks:
+        at = (g * per_group + first) * block
+        if at + SUPER > size:
+            break
+        if _u32(sb, 0x5C) & 0x200:
+            has = g in (_u32(sb, 0x24C), _u32(sb, 0x250))
+        elif _u32(sb, 0x64) & 1:
+            has = g == 1 or _power(g, 3) or _power(g, 5) or _power(g, 7)
+        else:
+            has = True
+        if has:
+            out.append(at)
+        g += 1
+    return out
+
+
+def _gpt_header(buf, at):
+    '''(the header, a bytearray of one sector; where its entries are, in bytes; how many) of the GPT header at buf[at:],
+    when it is one and its checksum is right; None otherwise.'''
+    h = bytearray(buf[at:at + SECTOR])
+    if len(h) != SECTOR or h[:8] != b'EFI PART':
+        return None
+    size = _u32(h, 12)
+    if not 92 <= size <= SECTOR or binascii.crc32(bytes(h[:16]) + bytes(4) + bytes(h[20:size])) != _u32(h, 16):
+        return None
+    entries, count, entry_size = struct.unpack_from('<QII', h, 72)
+    if entry_size != 128 or not 2 <= count <= 256:
+        return None
+    return h, entries * SECTOR, count
+
+
+class _Grab:
+    '''The bytes of an image from offset at, length long, gathered from the pieces of a read as they come.'''
+
+    def __init__(self, at, length):
+        self.at, self.length, self.data = at, length, bytearray()
+
+    def take(self, piece, done):
+        lo, hi = max(self.at + len(self.data), done), min(self.at + self.length, done + len(piece))
         if lo < hi:
-            into += piece[lo - at:hi - at]
+            self.data += piece[lo - done:hi - done]
 
+    def whole(self):
+        return len(self.data) == self.length
+
+
+class IdScan:
+    '''What an image has of the identifiers of its two partitions (scan_image).'''
+
+    def __init__(self):
+        self.system = self.storage = None  # (first byte, size, number) of each, as read_gpt() gives them
+        self.boot = None                   # the boot sector of the system partition
+        self.boot_names, self.searches, self.storage_names = {}, {}, {}  # where the menus name them: {offset: value}
+        self.supers = []                   # [_Grab] the superblocks of the storage, the first the main one
+        self.head, self.tail, self.size = b'', b'', 0  # the first MiB of the image, its last TAIL bytes, its size
+
+    def serial(self):
+        '''(the serial number of the boot partition, [where its boot sector (and the copy) holds it]), or (None, []).'''
+        if self.boot is None:
+            return None, []
+        at, backup = serial_offset(self.boot)
+        if at < 0:
+            return None, []
+        first = self.system[0]
+        return _u32(self.boot, at), [first + at] + ([first + backup * SECTOR + at] if backup else [])
+
+    def knows_serial(self):
+        '''The image names its boot partition as this installer knows it: its 8 entries (4 in each menu) and, in a GRUB
+        menu of 1.2 or later, the 4 lines that look for it, each with the serial number of its FAT (either case).'''
+        serial = self.serial()[0]
+        if serial is None or len(self.boot_names) != 8 or len(self.searches) not in (0, 4):
+            return False
+        return all(v.upper() == serial_text(serial) for v in list(self.boot_names.values()) + list(self.searches.values()))
+
+    def storage_fs(self):
+        '''The UUID of the file system of the storage (its main superblock), as text, or None.'''
+        if not self.supers or not self.supers[0].whole() or self.supers[0].data[0x38:0x3A] != b'\x53\xef':
+            return None
+        return str(uuid.UUID(bytes=bytes(self.supers[0].data[0x68:0x78])))
+
+    def knows_storage(self):
+        '''The storage can be given a UUID of its own: every superblock read whole and as super_ok() says, all with the
+        UUID of the main one, and the menus naming that UUID in their 4 entries.'''
+        fs = self.storage_fs()
+        if fs is None or len(self.storage_names) != 4 or set(self.storage_names.values()) != {fs}:
+            return False
+        return all(g.whole() and super_ok(g.data) and g.data[0x68:0x78] == self.supers[0].data[0x68:0x78]
+                   for g in self.supers)
+
+    def table(self):
+        '''(the main GPT header, its entries, where they are; the backup header, where it is, where its entries are):
+        both copies of the GPT whole, with their checksums right, the backup at the very end of the image and with the
+        same entries; None otherwise.'''
+        main = _gpt_header(self.head, SECTOR)
+        if main is None:
+            return None
+        h, entries_at, count = main
+        entries = bytes(self.head[entries_at:entries_at + count * 128])
+        backup_at = struct.unpack_from('<Q', h, 32)[0] * SECTOR
+        tail_at = self.size - len(self.tail)
+        if (len(entries) != count * 128 or binascii.crc32(entries) != _u32(h, 88) or
+                backup_at + SECTOR != self.size or backup_at < tail_at):
+            return None
+        back = _gpt_header(self.tail, backup_at - tail_at)
+        if back is None or back[2] != count or not tail_at <= back[1] <= back[1] + len(entries) <= backup_at:
+            return None
+        if self.tail[back[1] - tail_at:back[1] - tail_at + len(entries)] != entries:
+            return None
+        return h, entries, entries_at, back[0], backup_at, back[1]
+
+
+class ImageScan:
+    '''What write needs to know of an image, read through once (scan_image): its diagnostics (DiagPlan) and the
+    identifiers of its partitions (IdScan).'''
+
+    def __init__(self):
+        self.diag, self.ids = DiagPlan(), IdScan()
+
+
+def scan_image(image, progress=None):
+    '''ImageScan of an image (Image), read through once, whole. Its system partition is the first partition of its GPT
+    that has a Linux partition right after it (within 16 MiB), and its storage that one. The diagnostics where the system
+    partition is a FAT with the label of LibreELEC Hades (is_hades_system()): the switch in the root directory, and the
+    two words of the kernel line of the diagnostics. The identifiers: the boot sector, where the menus name the boot
+    partition and the storage, the superblocks of the storage, the two copies of the GPT. Raises Stop for an image that
+    is not as long as it says.'''
+    plan = ImageScan()
+    diag, ids = plan.diag, plan.ids
+    gpt = read_gpt(lambda o, n: image.head[o:o + n]) or []
+    pair = next(((a, b) for a, b in zip(gpt, gpt[1:]) if b[0] == LINUX_TYPE and b[1] >= a[1] + a[2] and
+                 b[1] - (a[1] + a[2]) <= 16 * 1024 * 1024), None)
+    if pair is None:
+        return plan
+    ids.system, ids.storage = pair[0][1:], pair[1][1:]
+    start, size = ids.system[0], ids.system[1]
+    end = start + size
+    boot, root = _Grab(start, SECTOR), None
+    ids.supers = [_Grab(ids.storage[0] + 1024, SUPER)]
+    backups, keep, done, tail = False, b'', 0, b''
+    names = ((BOOT_NAME, ids.boot_names, SERIAL_TEXT), (GRUB_SEARCH, ids.searches, SERIAL_TEXT),
+             (STORAGE_NAME, ids.storage_names, UUID_TEXT))
     with image.open() as src:
         while True:
             piece = src.read(CHUNK)
             if not piece:
                 break
-            take(boot, start, SECTOR, piece, done)
-            if where_root is None and len(boot) == SECTOR and is_hades_system(boot, size):
-                r = fat_root(boot, size)
-                where_root = (start + r[0], r[1]) if r else (0, 0)
-            if where_root:
-                take(root, where_root[0], where_root[1], piece, done)
+            boot.take(piece, done)
+            if root is None and boot.whole() and is_hades_system(boot.data, size):
+                r = fat_root(boot.data, size)
+                root = _Grab(start + r[0], r[1]) if r else _Grab(0, 0)
+            if root:
+                root.take(piece, done)
+            for g in ids.supers:
+                g.take(piece, done)
+            # (once the main superblock is whole: where its copies are, which come later in the image, or in this piece)
+            if not backups and ids.supers[0].whole():
+                backups = True
+                for at in super_backups(ids.supers[0].data, ids.storage[1]):
+                    ids.supers.append(_Grab(ids.storage[0] + at, SUPER))
+                    ids.supers[-1].take(piece, done)
             buf, buf_at = keep + piece, done - len(keep)
-            for (word, unit), into in zip(DIAG_WORDS, (plan.line, plan.buffer)):
-                i = buf.find(word)
-                while i >= 0:
-                    value = i + len(word)
-                    where = buf_at + value
-                    if (value + len(unit) + 2 <= len(buf) and start <= where < end and buf[value] in b'01' and
-                            buf[value + 1:value + 1 + len(unit)] == unit and buf[value + 1 + len(unit)] in b' \n'):
-                        into.add(where)
-                    i = buf.find(word, i + 1)
-            keep = buf[-DIAG_OVERLAP:]
+            # (only where the buffer has some of the system partition: that is where the boot menus are)
+            if buf_at < end and done + len(piece) > start:
+                for (word, unit), into in zip(DIAG_WORDS, (diag.line, diag.buffer)):
+                    i = buf.find(word)
+                    while i >= 0:
+                        value = i + len(word)
+                        where = buf_at + value
+                        if (value + len(unit) + 2 <= len(buf) and start <= where < end and buf[value] in b'01' and
+                                buf[value + 1:value + 1 + len(unit)] == unit and buf[value + 1 + len(unit)] in b' \n'):
+                            into.add(where)
+                        i = buf.find(word, i + 1)
+                for word, into, length in names:
+                    i = buf.find(word)
+                    while i >= 0:
+                        value = i + len(word)
+                        where = buf_at + value
+                        if value + length <= len(buf) and buf_at + i >= start and where + length <= end:
+                            text = buf[value:value + length].decode('ascii', 'replace')
+                            if word != STORAGE_NAME or UUID_RE.fullmatch(text):
+                                into[where] = text
+                        i = buf.find(word, i + 1)
+            keep = buf[-SCAN_OVERLAP:]
+            tail = piece[-TAIL:] if len(piece) >= TAIL else (tail + piece)[-TAIL:]
             done += len(piece)
             if progress:
-                progress(T('Reading', 'Leyendo'), done, image.size)
-            if done >= end and (where_root is None or len(root) == where_root[1]):
-                break
-    if where_root and where_root[1] and len(root) == where_root[1]:
-        plan.switch, at = read_switch(root)
-        plan.switch_at = where_root[0] + at if plan.switch else -1
+                progress(T('Reading: {0}% ({1} / {2})'), done, image.size)
+    if done != image.size:
+        raise Stop(F('The image ended after {0} bytes, not {1}: it is not whole.', done, image.size))
+    if boot.whole():
+        ids.boot = bytes(boot.data)
+    ids.head, ids.tail, ids.size = image.head, tail, done
+    if root and root.length and root.whole():
+        diag.switch, at = read_switch(root.data)
+        diag.switch_at = root.at + at if diag.switch else -1
     return plan
+
+
+def diag_plan(image, progress=None):
+    '''DiagPlan of an image (Image): scan_image().diag.'''
+    return scan_image(image, progress).diag
+
+
+class DriveIds:
+    '''The identifiers that a drive written from an image (IdScan) gets: new ones for what this installer knows of it;
+    None for what is written as the image has it.'''
+
+    def __init__(self, scan):
+        self.disk = self.system = self.storage = self.serial = self.storage_fs = None
+        if scan.system is None:
+            return
+        if scan.table() is None:
+            raise Stop(T('Its partition table cannot be read.'))
+        self.disk, self.system, self.storage = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        if scan.knows_serial():
+            image = scan.serial()[0]
+            while self.serial in (None, 0, image):
+                self.serial = _u32(os.urandom(4), 0)
+        if scan.knows_storage():
+            while self.storage_fs in (None, scan.storage_fs()):
+                self.storage_fs = str(uuid.uuid4())
+
+    def summary(self, scan):
+        '''What the drive gets, for the log.'''
+        serial = scan.serial()[0]
+        return (f'disk {self.disk}, partitions {self.system} and {self.storage}' if self.disk else
+                'partition table as it is') + \
+            f'; boot partition {serial_text(self.serial) if self.serial is not None else "as the image has it"}' + \
+            f' (the image: {serial_text(serial) if serial is not None else "?"})' + \
+            f'; storage {self.storage_fs or "as the image has it"} (the image: {scan.storage_fs() or "?"})'
+
+
+def id_patches(scan, ids):
+    '''[(offset in the image, bytes)]: the identifiers ids (DriveIds) in what is written of the image (IdScan).'''
+    out = []
+    if ids.storage_fs:
+        out += [(at, ids.storage_fs.encode()) for at in sorted(scan.storage_names)]
+        new = uuid.UUID(ids.storage_fs).bytes
+        for g in scan.supers:
+            sb = bytearray(g.data)
+            sb[0x68:0x78] = new
+            struct.pack_into('<I', sb, 0x3FC, crc32c(sb[:0x3FC]))
+            out.append((g.at, bytes(sb)))
+    if ids.serial is not None:
+        out += [(at, struct.pack('<I', ids.serial)) for at in scan.serial()[1]]
+        text = serial_text(ids.serial).encode()
+        out += [(at, text) for at in sorted(scan.boot_names) + sorted(scan.searches)]
+    if ids.disk:
+        h, entries, entries_at, back, back_at, back_entries_at = scan.table()
+        entries = bytearray(entries)
+        entries[(scan.system[2] - 1) * 128 + 16:(scan.system[2] - 1) * 128 + 32] = ids.system.bytes_le
+        entries[(scan.storage[2] - 1) * 128 + 16:(scan.storage[2] - 1) * 128 + 32] = ids.storage.bytes_le
+        for header in (h, back):
+            header[56:72] = ids.disk.bytes_le
+            struct.pack_into('<I', header, 88, binascii.crc32(entries))
+            header[16:20] = bytes(4)
+            struct.pack_into('<I', header, 16, binascii.crc32(bytes(header[:_u32(header, 12)])))
+        out += [(entries_at, bytes(entries)), (SECTOR, bytes(h)), (back_entries_at, bytes(entries)), (back_at, bytes(back))]
+    return out
 
 
 def patched(piece, at, patches):
@@ -1487,7 +1952,7 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
     written (write --diagnostics); what is read back is compared with what was written. Returns (SHA-256 written,
     SHA-256 read back, bytes). Raises OSError, Stop or Cancelled.'''
     if image.size > capacity:
-        raise Stop(T('The image does not fit on the drive.', 'La imagen no cabe en la unidad.'))
+        raise Stop(T('The image does not fit on the drive.'))
     zeros = bytes(HEAD)
     os.pwrite(fd, zeros, 0)
     if capacity >= 2 * HEAD:
@@ -1504,8 +1969,7 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
             if not piece:
                 break
             if done + len(piece) > capacity or done + len(piece) > image.size:
-                raise Stop(T('The image is larger than it says, or than the drive.',
-                             'La imagen es más grande de lo que declara, o que la unidad.'))
+                raise Stop(T('The image is larger than it says, or than the drive.'))
             piece = patched(piece, done, patches)
             digest.update(piece)
             at = 0
@@ -1521,10 +1985,9 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
                     view, offset = view[n:], offset + n
             done += len(piece)
             if progress:
-                progress(T('Writing', 'Escribiendo'), done, image.size)
+                progress(T('Writing: {0}% ({1} / {2})'), done, image.size)
     if done != image.size:
-        raise Stop(T(f'The image ended after {done} bytes, not {image.size}: it is not whole.',
-                     f'La imagen terminó a los {done} bytes, no a los {image.size}: no está entera.'))
+        raise Stop(F('The image ended after {0} bytes, not {1}: it is not whole.', done, image.size))
     os.fsync(fd)
     os.pwrite(fd, first, 0)
     os.fsync(fd)
@@ -1546,7 +2009,7 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
         back.update(piece)
         n += len(piece)
         if progress:
-            progress(T('Checking', 'Comprobando'), n, image.size)
+            progress(T('Checking: {0}% ({1} / {2})'), n, image.size)
     return written, back.hexdigest() if n == image.size else 'short', done
 
 
@@ -1556,11 +2019,13 @@ class Progress:
         self.stage = None
 
     def __call__(self, stage, done, total):
+        '''stage: what is being done, with its markers for the percentage, what is done and the whole ({0}, {1}, {2}), in
+        the language of the person (T).'''
         now = time.monotonic()
         if stage != self.stage or done >= total or now - self.last >= (1 if self.tty else 15):
             self.last = now
             pct = 100 * done // total if total else 100
-            line = f'{stage}: {pct}% ({human(done)} / {human(total)})'
+            line = fill(stage, pct, human(done), human(total))
             if self.tty:
                 sys.stdout.write('\r' + line.ljust(60) + ('\n' if done >= total else ''))
                 sys.stdout.flush()
@@ -1574,11 +2039,11 @@ def unmount_all(d):
     system), the deepest first.'''
     for point, source in sorted(d.mounts, key=lambda m: -len(m[0])):
         if not point.startswith(REMOVABLE_MOUNTS):
-            raise Stop(T(f'{point} is mounted from it: unmount it first.', f'{point} está montado desde ella: desmóntalo antes.'))
+            raise Stop(F('{0} is mounted from it: unmount it first.', point))
         r = subprocess.run(['umount', point], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
         if r.returncode != 0:
-            raise Stop(T(f'{point} cannot be unmounted: {r.stdout.strip()}', f'No se puede desmontar {point}: {r.stdout.strip()}'))
-        say(T(f'Unmounted {point}.', f'Desmontado {point}.'))
+            raise Stop(F('{0} cannot be unmounted: {1}', point, r.stdout.strip()))
+        say(F('Unmounted {0}.', point))
 
 
 def same_disk(a, b):
@@ -1587,34 +2052,33 @@ def same_disk(a, b):
 
 def need_root():
     if os.geteuid() != 0:
-        raise Stop(T('This needs the rights of root to write to a drive: run it with sudo.',
-                     'Para escribir en una unidad hacen falta permisos de root: ejecútalo con sudo.'))
+        raise Stop(T('This needs the rights of root to write to a drive: run it with sudo.'))
 
 
-def choose_disk(disks, problem_of, wanted, what):
-    '''The disk named wanted (/dev/sdX or sdX), or the one the person picks from those that problem_of allows.'''
+def choose_disk(disks, problem_of, wanted, refused):
+    '''The disk named wanted (/dev/sdX or sdX), or the one the person picks from those that problem_of allows. refused: what
+    is said of a disk that was named and cannot be used, from its path and why (problem_of).'''
     if wanted:
         name = os.path.basename(os.path.realpath(wanted)) if wanted.startswith('/dev/') else wanted
         for d in disks:
             if d.name == name:
                 p = problem_of(d)
                 if p:
-                    raise Stop(T(f'{d.path} cannot be {what}: {p}.', f'No se puede usar {d.path}: {p}.'))
+                    raise Stop(refused(d.path, p))
                 return d
-        raise Stop(T(f'There is no drive {wanted}.', f'No hay ninguna unidad {wanted}.'))
+        raise Stop(F('There is no drive {0}.', wanted))
     usable = [d for d in disks if not problem_of(d)]
-    say(T('Drives of this PC:', 'Unidades de este PC:'))
+    say(T('Drives of this PC:'))
     for d in disks:
         p = problem_of(d)
         mark = f'  [{usable.index(d) + 1}]' if d in usable else '   - '
-        say(f'{mark} {d.title()}' + (f'\n        {T("not offered", "no se ofrece")}: {p}' if p else ''))
+        say(f'{mark} {d.title()}' + ('\n        ' + F('Not offered: {0}', p) if p else ''))
     if not usable:
         raise Stop(T('No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this '
-                     'again.', 'No hay ninguna unidad que se pueda usar. Conecta la unidad USB o la tarjeta de memoria, '
-                     'espera unos segundos y vuelve a ejecutarlo.'))
-    answer = ask(T('Number of the drive (Enter: cancel): ', 'Número de la unidad (Intro: cancelar): '))
+                     'again.'))
+    answer = ask(T('Number of the drive (Enter: cancel):') + ' ')
     if not answer.isdigit() or not 1 <= int(answer) <= len(usable):
-        raise Stop(T('Cancelled. Nothing was written.', 'Cancelado. No se escribió nada.'))
+        raise Stop(T('Cancelled. Nothing was written.'))
     return usable[int(answer) - 1]
 
 
@@ -1622,15 +2086,15 @@ def show_disk(d):
     say(d.title())
     for p in d.partitions:
         mounted = [m for m, s in d.mounts if s == p.path]
-        say(f'    {p.path}  {human(p.size)}' + (f'  ({", ".join(mounted)})' if mounted else ''))
+        say(f'    {p.path}  {human(p.size)}' + ('  (' + listed(*mounted) + ')' if mounted else ''))
 
 
-def find_file(arg, patterns, what):
+def find_file(arg, patterns, missing):
     '''The file named arg, or the newest file that one of patterns matches in the current folder, the folder of this
-    program or ~/Downloads (asked before it is taken).'''
+    program or ~/Downloads (asked before it is taken). missing: what is said when none is found.'''
     if arg:
         if not os.path.isfile(arg):
-            raise Stop(T(f'There is no file {arg}.', f'No existe el archivo {arg}.'))
+            raise Stop(F('There is no file {0}.', arg))
         return os.path.abspath(arg)
     found = []
     folders = [os.getcwd(), os.path.dirname(os.path.abspath(__file__))]
@@ -1645,122 +2109,119 @@ def find_file(arg, patterns, what):
         except OSError:
             pass
     if not found:
-        raise Stop(T(f'No {what} was found here: give its path, or download one first ("download").',
-                     f'No se encontró ningún archivo de {what} aquí: indica su ruta, o descárgalo antes ("download").'))
+        raise Stop(missing)
     path = max(found, key=os.path.getmtime)
-    if not ask_word(T(f'Use {path}? (yes/no)', f'¿Usar {path}? (sí/no)'), ('yes', 'y', 'si', 'sí', 's')):
-        raise Stop(T('Cancelled: give the path of the file.', 'Cancelado: indica la ruta del archivo.'))
+    if not ask_yes(F('Use {0}? (yes/no)', path)):
+        raise Stop(T('Cancelled: give the path of the file.'))
     return path
 
 
-def check_file(path):
-    '''Vouch of the file, said, and the question when nothing signed vouches for it or its release is withdrawn.'''
-    say(T(f'Checking {os.path.basename(path)}...', f'Comprobando {os.path.basename(path)}...'))
-    v = vouch(path, progress=None)
+def check_file(path, roots=None):
+    '''Vouch of the image, said; a release that LibreELEC Hades has withdrawn is not written (as the installer for
+    Windows, and as the update of the system would not install it), and where nothing signed vouches for it, the person
+    is asked. roots: the root keys (None: those written in this program).'''
+    say(F('Checking {0}...', os.path.basename(path)))
+    v = vouch(path, roots, progress=None)
     for line in vouch_text(v):
         say('  ' + line)
-    if v.signed and not v.withdrawn:
+    if v.withdrawn:
+        raise Stop(T('A release that LibreELEC Hades has withdrawn: it is not written'))
+    if v.signed:
         return v
     if v.bad and not v.signed:
-        raise Stop(T('It is not written: what is signed next to it does not match it.',
-                     'No se escribe: lo firmado que hay junto a él no coincide con él.'))
-    word = T('CONTINUE', 'CONTINUAR')
-    if not ask_word(T(f'Only continue if you know where it comes from (your own build, for one). Type {word} to go on:',
-                      f'Continúa solo si sabes de dónde viene (una compilación tuya, por ejemplo). Escribe {word} para seguir:'),
-                    ('CONTINUE', 'CONTINUAR')):
-        raise Stop(T('Cancelled. Nothing was written.', 'Cancelado. No se escribió nada.'))
+        raise Stop(T('It is not written: what is signed next to it does not match it.'))
+    # Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
+    word = T('CONTINUE')
+    if not ask_word(F('Only continue if you know where it comes from (your own build, for one). Type {0} to go on:', word),
+                    ('CONTINUE', word)):
+        raise Stop(T('Cancelled. Nothing was written.'))
     return v
 
 
 def command_write(args):
     image_arg, to = args.get('file'), args.get('to')
     need_root()
-    path = find_file(image_arg, [r'LibreELEC-Hades-.*\.img\.gz', r'LibreELEC-Hades-.*\.img'], T('an image', 'imagen'))
+    path = find_file(image_arg, [r'LibreELEC-Hades-.*\.img\.gz', r'LibreELEC-Hades-.*\.img'],
+                     T('No image was found here: give its path, or download one first ("download").'))
     try:
         image = Image(path)
     except (OSError, EOFError, struct.error) as e:
-        raise Stop(T(f'{path} cannot be read as an image: {e}', f'{path} no se puede leer como imagen: {e}'))
+        raise Stop(F('{0} cannot be read as an image: {1}', path, e))
     p = image.problem()
     if p:
-        raise Stop(T(f'{path}: {p}.', f'{path}: {p}.'))
-    check_file(path)
-    patches = []
+        raise Stop(F('{0}: {1}', path, p))
+    v = check_file(path)
+    log(f'write: image {path}, {image.size} bytes unpacked; ' +
+        ('signed by LibreELEC Hades' if v.signed else 'nothing signed vouches for it (the person went on)'))
+    plan = scan_image(image, Progress())
+    try:
+        ids = DriveIds(plan.ids)
+    except Stop as e:
+        raise Stop(F('{0}: {1}', path, e))
+    patches = id_patches(plan.ids, ids)
+    diag_on = False
     if args.get('diagnostics'):
-        diag = diag_plan(image, Progress())
+        diag = plan.diag
         if diag.switch is None:
             raise Stop(T('This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing '
-                         'was written.', 'Esta imagen de LibreELEC Hades no tiene diagnóstico que encender: hace falta una '
-                         'más reciente. No se escribió nada.'))
+                         'was written.'))
         if diag.switch == 'on':
-            say(T('This image has its diagnostics on already: what is written from it has them on.',
-                  'Esta imagen ya tiene el diagnóstico encendido: lo que se escriba con ella lo tendrá encendido.'))
+            say(T('This image has its diagnostics on already: what is written from it has them on.'))
         else:
-            patches = diag.patches()
-            say(T('With the diagnostics on: the file DIAG-ON.TXT, and ' +
-                  ('the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very '
-                   'first start.' if diag.kernel_line() else
-                   f'the kernel line of the diagnostics as the image has it ({len(diag.line)} and {len(diag.buffer)} '
-                   'places, 8 of each expected): the system turns it on from the start after the first one.'),
-                  'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y ' +
-                  ('la línea del kernel del diagnóstico en sus 8 entradas (initcall_debug=1 log_buf_len=1M), desde el '
-                   'primer arranque.' if diag.kernel_line() else
-                   f'la línea del kernel del diagnóstico como la tiene la imagen ({len(diag.line)} y {len(diag.buffer)} '
-                   'sitios, 8 de cada uno esperados): el sistema la enciende desde el arranque siguiente al primero.')))
+            patches += diag.patches()
+            diag_on = True
+            say(T('With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries '
+                  '(initcall_debug=1 log_buf_len=1M), from the very first start.') if diag.kernel_line() else
+                F('With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it '
+                  '({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.',
+                  len(diag.line), len(diag.buffer)))
     disks = list_disks((path, os.path.abspath(__file__)))
-    d = choose_disk(disks, lambda d: writable_problem(d, image.size), to, T('written', 'escrita'))
+    d = choose_disk(disks, lambda d: writable_problem(d, image.size), to,
+                    lambda path, p: F('{0} cannot be written. {1}', path, p))
     say()
-    say(T('This drive will be ERASED, whole, and left for LibreELEC Hades alone:', 'Esta unidad se BORRARÁ entera y quedará solo para LibreELEC Hades:'))
+    say(T('This drive will be ERASED, whole, and left for LibreELEC Hades alone:'))
     show_disk(d)
-    if not ask_word(T(f'Everything on it is lost. Type the name of the drive ({d.name}) to erase it and write the image:',
-                      f'Se pierde todo lo que tenga. Escribe el nombre de la unidad ({d.name}) para borrarla y escribir la imagen:'),
+    if not ask_word(F('Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:', d.name),
                     (d.name,)):
-        raise Stop(T('Cancelled. Nothing was written.', 'Cancelado. No se escribió nada.'))
+        raise Stop(T('Cancelled. Nothing was written.'))
     unmount_all(d)
     # (the drive is the same one that was shown, and nothing of this system came to use it in between)
     again = [x for x in list_disks((path, os.path.abspath(__file__))) if x.name == d.name]
     if not again or not same_disk(again[0], d) or writable_problem(again[0], image.size):
-        raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.',
-                     'La unidad cambió mientras se preparaba. No se escribió nada: vuelve a empezar.'))
+        raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
     try:
         fd = os.open(d.path, os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
     except OSError as e:
-        raise Stop(T(f'{d.path} cannot be opened for itself alone ({e.strerror}): something still uses it. Nothing was '
-                     'written.', f'No se puede abrir {d.path} en exclusiva ({e.strerror}): algo la sigue usando. No se '
-                     'escribió nada.'))
+        raise Stop(F('{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was '
+                     'written.', d.path, e.strerror))
     try:
         capacity = struct.unpack('<Q', fcntl.ioctl(fd, BLKGETSIZE64, b'\0' * 8))[0]
         if capacity != d.size:
-            raise Stop(T('The drive gives another size than before. Nothing was written.',
-                         'La unidad da otro tamaño que antes. No se escribió nada.'))
-        say(T('Writing. Do not unplug the drive until this says it is done.',
-              'Escribiendo. No desconectes la unidad hasta que esto diga que ha terminado.'))
+            raise Stop(T('The drive gives another size than before. Nothing was written.'))
+        say(T('Writing. Do not unplug the drive until this says it is done.'))
+        log(f'write: {d.path} ({d.size} bytes, {d.model or "no model"}, serial {d.serial or "none"}, '
+            f'{d.transport or "no transport"}): {ids.summary(plan.ids)}' +
+            (f'; diagnostics on ({len(diag.line)} and {len(diag.buffer)} places of their kernel line)' if diag_on else ''))
         try:
             written, back, n = write_image(image, fd, capacity, Progress(), patches=patches)
         except (KeyboardInterrupt, Cancelled):
-            raise Stop(T('Stopped. The drive is left without a valid system: write it again.',
-                         'Detenido. La unidad queda sin un sistema válido: vuelve a escribirla.'))
+            raise Stop(T('Stopped. The drive is left without a valid system: write it again.'))
         except OSError as e:
-            raise Stop(T(f'Writing failed: {e}. The drive is left without a valid system.',
-                         f'Falló la escritura: {e}. La unidad queda sin un sistema válido.'))
+            raise Stop(F('Writing failed: {0}. The drive is left without a valid system.', e))
     finally:
         os.close(fd)
+    log(f'write: {n} bytes written, SHA-256 {written}; read back {back}')
     reread(d.path)
     if written != back:
         raise Stop(T('What was read back does NOT match the image: the drive may be failing. Do not use it; write it '
-                     'again, or use another drive.', 'Lo que se leyó de vuelta NO coincide con la imagen: puede que la '
-                     'unidad esté fallando. No la uses; vuelve a escribirla o usa otra unidad.'))
-    say(T(f'Done: {human(n)} written and read back, identical (SHA-256 {written[:16]}...).',
-          f'Hecho: {human(n)} escritos y leídos de vuelta, idénticos (SHA-256 {written[:16]}...).'))
-    if patches:
+                     'again, or use another drive.'))
+    say(F('Done: {0} written and read back, identical (SHA-256 {1}...).', human(n), written[:16]))
+    if diag_on:
         say(T('The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the '
               'drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there '
-              'DIAG-OFF.TXT again.', 'El diagnóstico está encendido: LibreELEC Hades guarda lo que encuentra en la '
-              'carpeta hades-diag, en la parte de la unidad llamada LIBREELEC, y no envía nada a ningún sitio. Para '
-              'apagarlo, vuelve a llamar DIAG-OFF.TXT al archivo DIAG-ON.TXT de ahí.'))
+              'DIAG-OFF.TXT again.'))
     say(T('Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the '
-          'maker). The first start makes the storage as large as the drive.',
-          'Desconecta la unidad y arranca el PC desde ella (el menú de arranque del PC: F8, F11, F12 o Esc, según el '
-          'fabricante). El primer arranque hace el almacenamiento tan grande como la unidad.'))
+          'maker). The first start makes the storage as large as the drive.'))
     return 0
 
 
@@ -1773,9 +2234,8 @@ def reread(path):
         finally:
             os.close(fd)
     except OSError as e:
-        say(T(f'(The system did not read the new partitions of the drive yet ({e.strerror}): unplug it and plug it again '
-              'to see them.)', f'(El sistema aún no leyó las particiones nuevas de la unidad ({e.strerror}): '
-              'desconéctala y vuelve a conectarla para verlas.)'))
+        say(F('(The system did not read the new partitions of the drive yet ({0}): unplug it and plug it again '
+              'to see them.)', e.strerror))
 
 
 # ------------------------------------------------------------------------------------------------------- update
@@ -1817,8 +2277,7 @@ def _copy_checked(src, dest, size, sha256):
         os.fsync(out.fileno())
     if digest.hexdigest() != sha256:
         os.remove(part)
-        raise Stop(T('The file changed while it was being copied. Nothing was left.',
-                     'El archivo cambió mientras se copiaba. No se dejó nada.'))
+        raise Stop(T('The file changed while it was being copied. Nothing was left.'))
     fd = os.open(part, os.O_RDONLY)
     try:
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
@@ -1830,8 +2289,7 @@ def _copy_checked(src, dest, size, sha256):
     if n != size or got != sha256:
         os.remove(part)
         raise Stop(T('What was read back from the drive does NOT match the file: the drive may be failing. Nothing was '
-                     'left.', 'Lo que se leyó de vuelta de la unidad NO coincide con el archivo: puede que esté fallando. '
-                     'No se dejó nada.'))
+                     'left.'))
     os.replace(part, dest)
 
 
@@ -1854,20 +2312,18 @@ def place_update(storage, tar, v, remove_others):
     proof = v.proof_for_update()
     name = proof.entry['file']['name'] if proof else os.path.basename(tar)
     if not FILE_NAME.fullmatch(name):
-        raise Stop(T(f'{name} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).',
-                     f'{name} no es un nombre de archivo de actualización (letras, cifras, ".", "_" y "-", terminado en .tar).'))
+        raise Stop(F('{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).', name))
     if os.path.lexists(folder) and (os.path.islink(folder) or not os.path.isdir(folder)):
-        raise Stop(T(f'{folder} is not a folder.', f'{folder} no es una carpeta.'))
+        raise Stop(F('{0} is not a folder.', folder))
     os.makedirs(folder, mode=0o755, exist_ok=True)
     others = other_updates(folder, name)
     if others:
         if not remove_others(others):
-            raise Stop(T('Nothing was copied: the system would install one of those in place of this one.',
-                         'No se copió nada: el sistema instalaría uno de esos en lugar de este.'))
+            raise Stop(T('Nothing was copied: the system would install one of those in place of this one.'))
         for n in others:
             p = os.path.join(folder, n)
             if os.path.isdir(p) and not os.path.islink(p):
-                raise Stop(T(f'{p} is a folder: remove it by hand.', f'{p} es una carpeta: bórrala a mano.'))
+                raise Stop(F('{0} is a folder: remove it by hand.', p))
             os.remove(p)
     dest = os.path.join(folder, name)
     _copy_checked(tar, dest, v.size, v.hash)
@@ -1907,8 +2363,7 @@ class Mounted:
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
         if r.returncode != 0:
             os.rmdir(self.point)
-            raise Stop(T(f'{self.device} cannot be mounted: {r.stdout.strip()}',
-                         f'No se puede montar {self.device}: {r.stdout.strip()}'))
+            raise Stop(F('{0} cannot be mounted: {1}', self.device, r.stdout.strip()))
         self.own = True
         return self
 
@@ -1921,8 +2376,7 @@ class Mounted:
             if r.returncode == 0:
                 os.rmdir(self.point)
             else:
-                say(T(f'{self.point} could not be unmounted: {r.stdout.strip()}. Unmount it before unplugging the drive.',
-                      f'No se pudo desmontar {self.point}: {r.stdout.strip()}. Desmóntalo antes de desconectar la unidad.'))
+                say(F('{0} could not be unmounted: {1}. Unmount it before unplugging the drive.', self.point, r.stdout.strip()))
         return False
 
 
@@ -1977,20 +2431,19 @@ def loop_released(path, wait=10.0):
 def command_update(args):
     tar_arg, to = args.get('file'), args.get('to')
     need_root()
-    tar = find_file(tar_arg, [r'LibreELEC-Hades-.*\.tar'], T('an update', 'actualización'))
+    tar = find_file(tar_arg, [r'LibreELEC-Hades-.*\.tar'],
+                    T('No update file was found here: give its path, or download one first ("download").'))
     if not tar.endswith('.tar'):
-        raise Stop(T('An update is the .tar file of a release.', 'Una actualización es el archivo .tar de una versión.'))
-    say(T(f'Checking {os.path.basename(tar)}...', f'Comprobando {os.path.basename(tar)}...'))
+        raise Stop(T('An update is the .tar file of a release.'))
+    say(F('Checking {0}...', os.path.basename(tar)))
     v = vouch(tar)
     for line in vouch_text(v):
         say('  ' + line)
     if v.bad and not v.signed:
-        raise Stop(T('It is not used: what is signed next to it does not match it.',
-                     'No se usa: lo firmado que hay junto a él no coincide con él.'))
+        raise Stop(T('It is not used: what is signed next to it does not match it.'))
     proof = v.proof_for_update()
     if v.withdrawn:
-        raise Stop(T('It is not copied: LibreELEC Hades would not install a release that has been withdrawn.',
-                     'No se copia: LibreELEC Hades no instalaría una versión retirada.'))
+        raise Stop(T('It is not copied: LibreELEC Hades would not install a release that has been withdrawn.'))
     disks = list_disks((tar, os.path.abspath(__file__)))
     hades = {}
     for d in disks:
@@ -2008,54 +2461,46 @@ def command_update(args):
             hades[d.name] = found
 
     def problem(d):
-        return update_problem(d) or (None if d.name in hades else T('it has no LibreELEC Hades',
-                                                                     'no tiene LibreELEC Hades'))
+        return update_problem(d) or (None if d.name in hades else T('It has no LibreELEC Hades.'))
 
-    d = choose_disk(disks, problem, to, T('updated', 'actualizada'))
+    d = choose_disk(disks, problem, to,
+                    lambda path, p: F('{0} cannot be updated. {1}', path, p))
     system, storage = hades[d.name]
     parts = {p.start: p for p in d.partitions}
     if system[0] not in parts or storage[0] not in parts:
         raise Stop(T('The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it '
-                     'again.', 'El sistema aún no muestra las particiones de LibreELEC Hades de esta unidad: '
-                     'desconéctala y vuelve a conectarla.'))
+                     'again.'))
     sys_part, store_part = parts[system[0]], parts[storage[0]]
     version, serial, running = installed_release(sys_part.path, sys_part.dev)
     new = proof.entry if proof else None
     say()
     show_disk(d)
-    say(T(f'  LibreELEC Hades on it: {version or "(its version cannot be read here)"}',
-          f'  LibreELEC Hades que tiene: {version or "(aquí no se puede leer su versión)"}'))
+    say('  ' + (F('LibreELEC Hades on it: {0}', version) if version else
+                T('LibreELEC Hades on it: its version cannot be read here')))
     if new and serial is not None and new['serial'] < serial:
-        raise Stop(T(f'{new["version"]} is older than the LibreELEC Hades on the drive: an older release is not installed '
+        raise Stop(F('{0} is older than the LibreELEC Hades on the drive: an older release is not installed '
                      'from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in '
-                     'LibreELEC Hades, or write the image of that release ("write": it erases the drive).',
-                     f'{new["version"]} es más antigua que el LibreELEC Hades de la unidad: una versión anterior no se '
-                     'instala desde un archivo puesto a mano. Para volver atrás, usa Ajustes > LibreELEC > '
-                     'Actualizaciones > Versiones disponibles en LibreELEC Hades, o escribe la imagen de esa versión '
-                     '("write": borra la unidad).'))
+                     'LibreELEC Hades, or write the image of that release ("write": it erases the drive).', new["version"]))
     if new and serial is not None and serial < new['min_serial']:
-        raise Stop(T(f'{new["version"]} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): '
-                     'write its image instead ("write": it erases the drive).',
-                     f'{new["version"]} no se puede instalar sobre el LibreELEC Hades de la unidad (es demasiado antigua '
-                     'para ella): escribe su imagen en su lugar ("write": borra la unidad).'))
+        raise Stop(F('{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): '
+                     'write its image instead ("write": it erases the drive).', new["version"]))
     if proof:
-        say(T(f'It installs {new["version"]} at its next start, by itself: the signed {proof.names[0]} is copied next '
-              'to the update file, and the system checks it.',
-              f'Instala {new["version"]} en su próximo arranque, por sí solo: el {proof.names[0]} firmado se copia junto '
-              'al archivo, y el sistema lo comprueba.'))
+        say(F('It installs {0} at its next start, by itself: the signed {1} is copied next '
+              'to the update file, and the system checks it.', new["version"], proof.names[0]))
         if proof.how == 'releases':
-            say(T('(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)',
-                  '(Un LibreELEC Hades anterior a 2.0 no lee esa lista: pregunta antes en su pantalla.)'))
+            say(T('(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)'))
     else:
         say(T('Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen '
-              'before it installs it, and with Secure Boot it does not install it.',
-              'Nada firmado que el sistema lea nombra este archivo: en su próximo arranque LibreELEC Hades pregunta en su '
-              'pantalla antes de instalarlo, y con Secure Boot no lo instala.'))
-    word = T('UPDATE', 'ACTUALIZAR')
-    if not ask_word(T(f'Your settings and add-ons are kept. Type {word} to copy the update to the drive:',
-                      f'Tus ajustes y complementos se conservan. Escribe {word} para copiar la actualización a la unidad:'),
-                    ('UPDATE', 'ACTUALIZAR')):
-        raise Stop(T('Cancelled. Nothing was copied.', 'Cancelado. No se copió nada.'))
+              'before it installs it, and with Secure Boot it does not install it.'))
+    # Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
+    word = T('UPDATE')
+    log(f'update: {tar} ({v.size} bytes; ' + (f'{new["version"]}, vouched for by {proof.how}' if proof else
+                                                 'nothing signed that the system reads names it') +
+        f') for {d.path} ({d.size} bytes, {d.model or "no model"}, serial {d.serial or "none"}), with '
+        f'{version or "a release that cannot be read"} on it')
+    if not ask_word(F('Your settings and add-ons are kept. Type {0} to copy the update to the drive:', word),
+                    ('UPDATE', word)):
+        raise Stop(T('Cancelled. Nothing was copied.'))
     with Mounted(store_part.path, store_part.dev, 'ext4', False) as store:
         st = os.statvfs(store.point)
         free = st.f_bavail * st.f_frsize
@@ -2063,27 +2508,22 @@ def command_update(args):
         already = sum(os.path.getsize(os.path.join(folder, n)) for n in other_updates(folder, ''))
         need = room_needed(v.size, running if running else v.size)
         if free + already < need:
-            raise Stop(T(f'The storage of LibreELEC Hades on the drive has {human(free)} free, and the update needs '
-                         f'{human(need)} (the file, and room for the system to unpack it). Start LibreELEC Hades once on '
+            raise Stop(F('The storage of LibreELEC Hades on the drive has {0} free, and the update needs '
+                         '{1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on '
                          'this drive if it has never started (its first start makes the storage as large as the drive), '
-                         'or free some space in it.',
-                         f'El almacenamiento de LibreELEC Hades de la unidad tiene {human(free)} libres, y la '
-                         f'actualización necesita {human(need)} (el archivo y sitio para que el sistema lo desempaquete). '
-                         'Arranca LibreELEC Hades una vez desde esta unidad si nunca ha arrancado (su primer arranque hace '
-                         'el almacenamiento tan grande como la unidad), o libera espacio en él.'))
+                         'or free some space in it.', human(free), human(need)))
 
         def remove(names):
-            return ask_word(T('These other updates are in its folder of updates, and the system would install one of '
-                              f'them in place of this one: {", ".join(names)}. Type REMOVE to remove them:',
-                              'En su carpeta de actualizaciones hay estas otras, y el sistema instalaría una de ellas en '
-                              f'lugar de esta: {", ".join(names)}. Escribe QUITAR para quitarlas:'), ('REMOVE', 'QUITAR'))
+            # Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
+            word = T('REMOVE')
+            return ask_word(F('These other updates are in its folder of updates, and the system would install one of them in '
+                              'place of this one: {0}. Type {1} to remove them:', listed(*names), word), ('REMOVE', word))
 
-        say(T('Copying...', 'Copiando...'))
+        say(T('Copying...'))
         dest = place_update(store.point, tar, v, remove)
-    say(T(f'Done: {os.path.basename(dest)} is in the folder of updates of the drive, written and read back. Start '
-          'LibreELEC Hades from it: it installs the update and starts again.',
-          f'Hecho: {os.path.basename(dest)} está en la carpeta de actualizaciones de la unidad, escrito y leído de '
-          'vuelta. Arranca LibreELEC Hades desde ella: instala la actualización y vuelve a arrancar.'))
+        log(f'update: placed as {os.path.relpath(dest, store.point)} in the storage of {d.path}, written and read back')
+    say(F('Done: {0} is in the folder of updates of the drive, written and read back. Start '
+          'LibreELEC Hades from it: it installs the update and starts again.', os.path.basename(dest)))
     return 0
 
 
@@ -2096,20 +2536,17 @@ def channel_trust(base=BASE_URL, roots=None):
     try:
         pair = fetch_pair(base, POLICY_NAME, POLICY_MAX)
     except Missing:
-        return pinned_trust(), None, T('no policy of the root keys published yet: the keys written in this program',
-                                       'aún no hay política de las claves raíz publicada: las claves escritas en este programa')
+        return pinned_trust(), None, T('No policy of the root keys is published yet: the keys written in this program are used.')
     t = accept_policy(pair[0], pair[1], roots)
-    return t, pair, T(f'policy {t.policy} of the root keys: {len(t.keys)} keys, floor {t.floor}, '
-                      f'{len(t.revoked)} releases withdrawn',
-                      f'política {t.policy} de las claves raíz: {len(t.keys)} claves, suelo {t.floor}, '
-                      f'{len(t.revoked)} versiones retiradas')
+    return t, pair, F('Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.',
+                      t.policy, len(t.keys), t.floor, len(t.revoked))
 
 
 def command_download(args):
     folder = os.path.abspath(args.get('folder') or os.getcwd())
     if not os.path.isdir(folder) or not os.access(folder, os.W_OK):
-        raise Stop(T(f'{folder} is not a folder that can be written.', f'{folder} no es una carpeta en la que se pueda escribir.'))
-    say(T('Asking GitHub for the releases of LibreELEC Hades...', 'Pidiendo a GitHub las versiones de LibreELEC Hades...'))
+        raise Stop(F('{0} is not a folder that can be written.', folder))
+    say(T('Asking GitHub for the releases of LibreELEC Hades...'))
     try:
         trust, policy_pair, note = channel_trust()
         say('  ' + note)
@@ -2123,10 +2560,9 @@ def command_download(args):
         except Missing:
             pass
     except (NetError, Missing) as e:
-        raise Stop(T(f'GitHub could not be asked: {e}', f'No se pudo preguntar a GitHub: {e}'))
+        raise Stop(F('GitHub could not be asked: {0}', e))
     except Untrusted as e:
-        raise Stop(T(f'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {e}',
-                     f'Lo que dio GitHub NO está firmado por LibreELEC Hades, y no se descarga nada: {e}'))
+        raise Stop(F('What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}', e))
     manifest = None
     if manifest_pair:
         try:
@@ -2135,8 +2571,7 @@ def command_download(args):
             manifest = parse_manifest(manifest_pair[0])
         except Untrusted as e:
             if catalog_pair is None:
-                raise Stop(T(f'The manifest is NOT signed by LibreELEC Hades: {e}', f'El manifiesto NO está firmado por '
-                             f'LibreELEC Hades: {e}'))
+                raise Stop(F('The manifest is NOT signed by LibreELEC Hades: {0}', e))
             manifest_pair = None
     if catalog_pair is not None:
         try:
@@ -2144,65 +2579,61 @@ def command_download(args):
                        RELEASES_MAX, 'list of releases')
             catalog = parse_releases(catalog_pair[0])
         except Untrusted as e:
-            raise Stop(T(f'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {e}',
-                         f'La lista de versiones NO está firmada por LibreELEC Hades, y no se descarga nada: {e}'))
+            raise Stop(F('The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}', e))
         releases = choices(catalog, trust)
         gone = len([r for r in catalog['releases'] if r['arch'] == ARCH]) - len(releases)
     elif manifest is not None and not trust.withdrawn(manifest['release']['serial']):
         # (a channel of before the list of releases: the newest release, its update file only)
         releases, gone = [dict(manifest['release'], image=None)], 0
     else:
-        raise Stop(T('The channel has no release to offer.', 'El canal no tiene ninguna versión que ofrecer.'))
+        raise Stop(T('The channel has no release to offer.'))
     if not releases:
-        raise Stop(T('Every release of the list has been withdrawn.', 'Todas las versiones de la lista están retiradas.'))
+        raise Stop(T('Every release of the list has been withdrawn.'))
     newest = releases[0]['serial']
-    say(T('Releases (newest first):', 'Versiones (la más nueva primero):'))
+    say(T('Releases (newest first):'))
     for i, r in enumerate(releases):
-        extra = T(' (the newest)', ' (la más nueva)') if r['serial'] == newest else ''
+        extra = ' ' + T('(the newest)') if r['serial'] == newest else ''
         if r.get('image') is None:
-            extra += T(' (update file only)', ' (solo el archivo de actualización)')
+            extra += ' ' + T('(update file only)')
         say(f'  [{i + 1}] {r["version"]}{extra}' + (f'  {r["notes"]}' if r.get('notes') else ''))
     if gone:
-        say(T(f'  ({gone} withdrawn by LibreELEC Hades are not offered.)', f'  ({gone} retiradas por LibreELEC Hades no se ofrecen.)'))
+        say('  ' + P(gone, '({0} withdrawn by LibreELEC Hades is not offered.)', '({0} withdrawn by LibreELEC Hades are not offered.)'))
     if args.get('list'):
         return 0
     wanted = args.get('version')
     if wanted:
         chosen = [r for r in releases if r['version'] == wanted]
         if not chosen:
-            raise Stop(T(f'{wanted} is not one of the releases offered.', f'{wanted} no es una de las versiones que se ofrecen.'))
+            raise Stop(F('{0} is not one of the releases offered.', wanted))
         r = chosen[0]
     else:
-        answer = ask(T('Number of the release (Enter: the newest): ', 'Número de la versión (Intro: la más nueva): '))
+        answer = ask(T('Number of the release (Enter: the newest):') + ' ')
         if answer and (not answer.isdigit() or not 1 <= int(answer) <= len(releases)):
-            raise Stop(T('Cancelled.', 'Cancelado.'))
+            raise Stop(T('Cancelled.'))
         r = releases[int(answer) - 1] if answer else releases[0]
     kind = 'file' if args.get('update_file') or r.get('image') is None else 'image'
     f = r[kind]
     if r['serial'] != newest:
-        say(T(f'{r["version"]} is not the newest release. Going back to it is not verified to keep everything that a newer '
-              'release saved: settings that only a newer release knows may be lost or ignored.',
-              f'{r["version"]} no es la versión más nueva. No está verificado que volver a ella conserve todo lo que '
-              'guardó una más nueva: los ajustes que solo conoce una versión más nueva pueden perderse o no tenerse en cuenta.'))
+        say(F('{0} is not the newest release. Going back to it is not verified to keep everything that a newer '
+              'release saved: settings that only a newer release knows may be lost or ignored.', r["version"]))
     dest = os.path.join(folder, f['name'])
     if os.path.exists(dest):
         got, n = sha256_file(dest)
         if n == f['size'] and got == f['sha256']:
-            say(T(f'{dest} is there already, whole.', f'{dest} ya está, entero.'))
+            say(F('{0} is there already, whole.', dest))
         else:
-            raise Stop(T(f'{dest} is there already and is not that file: move it away first.',
-                         f'{dest} ya existe y no es ese archivo: muévelo antes.'))
+            raise Stop(F('{0} is there already and is not that file: move it away first.', dest))
     else:
-        say(T(f'Downloading {f["name"]} ({human(f["size"])})...', f'Descargando {f["name"]} ({human(f["size"])})...'))
+        say(F('Downloading {0} ({1})...', f["name"], human(f["size"])))
         bar = Progress()
         try:
             download_file(f['url'], f['size'], f['sha256'], dest,
-                          progress=lambda done, total: bar(T('Downloading', 'Descargando'), done, total))
+                          progress=lambda done, total: bar(T('Downloading: {0}% ({1} / {2})'),
+                                                           done, total))
         except KeyboardInterrupt:
-            raise Stop(T('Stopped. What came is kept: run the same download again to go on from there.',
-                         'Detenido. Lo descargado se guarda: vuelve a ejecutar la misma descarga para seguir desde ahí.'))
+            raise Stop(T('Stopped. What came is kept: run the same download again to go on from there.'))
         except (NetError, Missing, Untrusted, OSError) as e:
-            raise Stop(T(f'The download failed: {e}', f'La descarga falló: {e}'))
+            raise Stop(F('The download failed: {0}', e))
     # (what vouches for it, next to it: the list of releases or the manifest, and the policy that gave the keys)
     keep = []
     if catalog_pair is not None:
@@ -2214,18 +2645,18 @@ def command_download(args):
     for name, pair in keep:
         _write_small(os.path.join(folder, name), pair[0])
         _write_small(os.path.join(folder, name + '.sig'), pair[1])
-    say(T(f'Done: {dest}, its size and SHA-256 those of the signed list.',
-          f'Hecho: {dest}, con el tamaño y el SHA-256 de la lista firmada.'))
+    log(f'download: {r["version"]} ({f["name"]}, {f["size"]} bytes, SHA-256 {f["sha256"]}) into {folder}, with ' +
+        (', '.join(name for name, _ in keep) or 'nothing signed next to it'))
+    say(F('Done: {0}, its size and SHA-256 those of the signed list.', dest))
     me = os.path.basename(__file__)
-    say(T(f'Next: sudo python3 {me} {"write" if kind == "image" else "update"} "{dest}"',
-          f'Después: sudo python3 {me} {"write" if kind == "image" else "update"} "{dest}"'))
+    say(F('Next: sudo python3 {0} {1} "{2}"', me, "write" if kind == "image" else "update", dest))
     return 0
 
 
 def command_verify(args):
     path = args.get('file')
     if not path or not os.path.isfile(path):
-        raise Stop(T('Give the file to check.', 'Indica el archivo que comprobar.'))
+        raise Stop(T('Give the file to check.'))
     v = vouch(path)
     say(f'{path}: SHA-256 {v.hash}')
     for line in vouch_text(v):
@@ -2239,7 +2670,7 @@ def command_list(args):
         say(d.title())
         for part in d.partitions:
             say(f'    {part.path}  {human(part.size)}')
-        say('    ' + (T('can be written', 'se puede escribir') if not p else T('not written: ', 'no se escribe: ') + p))
+        say('    ' + (T('It can be written.') if not p else F('Not written: {0}', p)))
     return 0
 
 
@@ -2626,6 +3057,16 @@ def selftest_proofs(t):
     _write(os.path.join(d, POLICY_NAME), p)
     _write(os.path.join(d, POLICY_NAME + '.sig'), _policy_sig(p, [ROOT_SEED]))
     t.check('a release below the floor of the policy next to it is said to be withdrawn', vouch(tar, roots).withdrawn)
+    asked, saved = [], globals()['ask']
+    globals()['ask'] = lambda prompt: asked.append(prompt) or 'CONTINUE'
+    try:
+        check_file(tar, roots)
+        t.check('write: a release that the policy withdraws is not written, and nothing is asked', False)
+    except Stop as e:
+        t.check('write: a release that the policy withdraws is not written, and nothing is asked',
+                str(e) == T('A release that LibreELEC Hades has withdrawn: it is not written') and not asked)
+    finally:
+        globals()['ask'] = saved
     p = _policy(floor=0)
     _write(os.path.join(d, POLICY_NAME), p)
     _write(os.path.join(d, POLICY_NAME + '.sig'), _policy_sig(p, [ROOT_SEED]))
@@ -3041,11 +3482,319 @@ def selftest_diag(t):
     shutil.rmtree(d)
 
 
+IMAGE_FS = 'e4a24bbb-334b-4c1c-b566-bfb2a9cbb0f3'
+
+
+def _gpt_image(size, parts):
+    '''An image of size bytes with a protective MBR and a GPT whose two copies are whole, with their checksums, the backup
+    at its very end: parts [(type, first byte, size)].'''
+    b = bytearray(size)
+    last = size // SECTOR - 1
+    b[446 + 4] = 0xEE
+    struct.pack_into('<II', b, 446 + 8, 1, last)
+    b[510:512] = b'\x55\xaa'
+    entries = bytearray(128 * 128)
+    for i, (kind, first, length) in enumerate(parts):
+        struct.pack_into('<16s16sQQ', entries, i * 128, uuid.UUID(kind).bytes_le,
+                         uuid.uuid5(uuid.NAMESPACE_URL, f'part {i}').bytes_le, first // SECTOR, (first + length) // SECTOR - 1)
+
+    def header(mine, other, at):
+        h = bytearray(SECTOR)
+        h[:8] = b'EFI PART'
+        struct.pack_into('<IIIIQQQQ16sQIII', h, 8, 0x10000, 92, 0, 0, mine, other, 34, last - 33,
+                         uuid.uuid5(uuid.NAMESPACE_URL, 'disk').bytes_le, at, 128, 128, binascii.crc32(entries))
+        struct.pack_into('<I', h, 16, binascii.crc32(bytes(h[:92])))
+        return h
+
+    b[SECTOR:2 * SECTOR] = header(1, last, 2)
+    b[2 * SECTOR:2 * SECTOR + len(entries)] = entries
+    b[(last - 32) * SECTOR:(last - 32) * SECTOR + len(entries)] = entries
+    b[last * SECTOR:] = header(last, 1, last - 32)
+    return b
+
+
+def _superblock(fs, group, seed=True, sparse=True):
+    '''An ext4 superblock of a file system of 8192 blocks of 1 KiB, 2048 to a group, with metadata_csum (and the seed of
+    its checksums: seed), of the UUID fs, in the group group.'''
+    sb = bytearray(SUPER)
+    struct.pack_into('<I', sb, 4, 8192)
+    struct.pack_into('<III', sb, 0x14, 1, 0, 0)
+    struct.pack_into('<I', sb, 0x20, 2048)
+    sb[0x38:0x3A] = b'\x53\xef'
+    struct.pack_into('<H', sb, 0x5A, group)
+    struct.pack_into('<III', sb, 0x5C, 0, 0x2000 if seed else 0, 0x400 | (1 if sparse else 0))
+    sb[0x68:0x78] = uuid.UUID(fs).bytes
+    sb[0x175] = 1
+    struct.pack_into('<I', sb, 0x3FC, crc32c(sb[:0x3FC]))
+    return sb
+
+
+# the storage of _id_image: where it starts, so that the copy of the superblock of group 1 is cut by the end of the
+# third piece of a read (12 MiB) and that of group 3 by the end of the fourth
+ID_STORAGE = 12 * 1024 * 1024 - 2049 * 1024 - 512
+
+
+def _id_image(boot_names=8, searches=4, other_serial=False, seed=True, bad_backup=False):
+    '''An image of 20 MiB as those of LibreELEC Hades name their partitions: a GPT with a system partition (a FAT16 whose
+    serial number is 1234-5678) from 1 MiB on and a storage of 8 MiB (ext4, IMAGE_FS, its superblock and the copies of
+    groups 1 and 3) right after it; in the system partition, boot_names entries (of 8) that name it, one cut by the end
+    of the first piece of a read (4 MiB), searches lines of GRUB (of 4) that look for it, one cut by the end of the
+    second (8 MiB), the last of them with another serial number where other_serial, and the 4 entries that name the
+    storage (one with a value that is not a UUID besides); and outside it, an entry before it and one in the storage,
+    which are not its. Returns (the image, {what: [where the values are]}).'''
+    size = 20 * 1024 * 1024
+    b = _gpt_image(size, [(ESP_TYPE_TEST, HEAD, ID_STORAGE - HEAD), (LINUX_TYPE, ID_STORAGE, 8 * 1024 * 1024)])
+    boot = bytearray(SECTOR)
+    struct.pack_into('<HBHBHHBH', boot, 11, SECTOR, 4, 1, 2, 512, 0, 0xF8, 32)
+    boot[38] = 0x29
+    struct.pack_into('<I', boot, 39, 0x12345678)
+    boot[43:54] = b'LIBREELEC  '
+    boot[510:512] = b'\x55\xaa'
+    b[HEAD:HEAD + SECTOR] = boot
+    places = {'boot': [HEAD + 8192, 4 * 1024 * 1024 - 5] + [5 * 1024 * 1024 + 4096 * k for k in range(6)],
+              'search': [8 * 1024 * 1024 - 40] + [6 * 1024 * 1024 + 4096 * k for k in range(3)],
+              'storage': [3 * 1024 * 1024 + 4096 * k for k in range(4)]}
+    for at in places['boot'][:boot_names]:
+        b[at:at + 20] = b'boot=UUID=1234-5678 '
+    for i, at in enumerate(places['search'][:searches]):
+        b[at:at + 67] = GRUB_SEARCH + (b'1234-5679' if other_serial and i == searches - 1 else b'1234-5678') + b'\n'
+    for at in places['storage']:
+        b[at:at + 47] = b'disk=UUID=' + IMAGE_FS.encode() + b' '
+    b[3 * 1024 * 1024 + 16384:3 * 1024 * 1024 + 16384 + 47] = b'disk=UUID=' + IMAGE_FS.upper().encode() + b' '
+    b[512 * 1024:512 * 1024 + 20] = b'boot=UUID=1234-5678 '
+    b[ID_STORAGE + 3 * 1024 * 1024:ID_STORAGE + 3 * 1024 * 1024 + 20] = b'boot=UUID=1234-5678 '
+    for group, at in ((0, 1024), (1, 2049 * 1024), (3, 6145 * 1024)):
+        b[ID_STORAGE + at:ID_STORAGE + at + SUPER] = _superblock(IMAGE_FS, group, seed)
+    if bad_backup:
+        b[size - SECTOR + 40] ^= 1
+    return bytes(b), {k: [at + (len(GRUB_SEARCH) if k == 'search' else 10) for at in v[:{'boot': boot_names,
+                                                                                         'search': searches}.get(k, 4)]]
+                      for k, v in places.items()}
+
+
+def selftest_ids(t):
+    d = t.fresh('ids')
+    raw, places = _id_image()
+    gz = os.path.join(d, 'LibreELEC-Hades-test.img.gz')
+    with gzip.open(gz, 'wb') as f:
+        f.write(raw)
+    image = Image(gz)
+    s = scan_image(image).ids
+    t.check('identifiers: the scan finds the serial number of the boot partition in its boot sector, its 8 entries and the '
+            '4 lines of GRUB (one of each cut by the end of a piece), the 4 entries that name the storage (not one that '
+            'is not a UUID, nor any outside the system partition), the superblock of the storage and its 2 copies (one '
+            'cut by the end of a piece), and both copies of the GPT',
+            s.serial() == (0x12345678, [HEAD + 39]) and sorted(s.boot_names) == sorted(places['boot']) and
+            sorted(s.searches) == sorted(places['search']) and sorted(s.storage_names) == places['storage'] and
+            [g.at for g in s.supers] == [ID_STORAGE + 1024, ID_STORAGE + 2049 * 1024, ID_STORAGE + 6145 * 1024] and
+            s.knows_serial() and s.knows_storage() and s.storage_fs() == IMAGE_FS and s.table() is not None)
+    t.check('CRC-32C (ext4): the check value of "123456789"', crc32c(b'123456789') ^ 0xFFFFFFFF == 0xE3069283)
+    one, two = DriveIds(s), DriveIds(s)
+    t.check('two drives written from one image get identifiers of their own, and none is the image\'s',
+            len({one.disk, two.disk, one.system, two.system, one.storage, two.storage}) == 6 and
+            one.serial != two.serial and 0x12345678 not in (one.serial, two.serial) and
+            one.storage_fs != two.storage_fs and IMAGE_FS not in (one.storage_fs, two.storage_fs))
+    capacity = 24 * 1024 * 1024
+    target = os.path.join(d, 'drive.bin')
+    _write(target, b'\xaa' * capacity)
+    patches = id_patches(s, one)
+    fd = os.open(target, os.O_RDWR)
+    try:
+        written, back, n = write_image(image, fd, capacity, patches=patches)
+    finally:
+        os.close(fd)
+    got = open(target, 'rb').read()[:len(raw)]
+    main, backup = _gpt_header(got, SECTOR), _gpt_header(got, len(raw) - SECTOR)
+    entries = got[2 * SECTOR:2 * SECTOR + 128 * 128]
+    t.check('the drive: both copies of its GPT have its GUIDs, the disk\'s and those of its two partitions, and their '
+            'checksums are right; the protective MBR is the image\'s',
+            main is not None and backup is not None and got[:SECTOR] == raw[:SECTOR] and
+            main[0][56:72] == backup[0][56:72] == one.disk.bytes_le and
+            binascii.crc32(entries) == _u32(main[0], 88) == _u32(backup[0], 88) and
+            got[backup[1]:backup[1] + len(entries)] == entries and entries[16:32] == one.system.bytes_le and
+            entries[128 + 16:128 + 32] == one.storage.bytes_le and entries[:16] == raw[2 * SECTOR:2 * SECTOR + 16])
+    text = serial_text(one.serial).encode()
+    t.check('... its boot partition has its serial number in its boot sector, its 8 entries and the 4 lines of GRUB, and '
+            'its storage its UUID in each superblock (their checksums right) and the 4 entries that name it',
+            _u32(got, HEAD + 39) == one.serial and
+            all(got[at:at + 9] == text for at in places['boot'] + places['search']) and
+            all(got[at:at + 36] == one.storage_fs.encode() for at in places['storage']) and
+            all(super_ok(got[at:at + SUPER]) and got[at + 0x68:at + 0x78] == uuid.UUID(one.storage_fs).bytes
+                for at in (ID_STORAGE + 1024, ID_STORAGE + 2049 * 1024, ID_STORAGE + 6145 * 1024)))
+    changed = [i for at in range(0, len(raw), 4096) if got[at:at + 4096] != raw[at:at + 4096]
+               for i in range(at, min(at + 4096, len(raw))) if got[i] != raw[i]] if len(got) == len(raw) else [-1]
+    t.check(f'... nothing else changed ({len(changed)} bytes in the places of the identifiers), and what was written is '
+            'what was read back', written == back and n == len(raw) and changed and
+            all(any(at <= i < at + len(data) for at, data in patches) for i in changed))
+    raw7, _ = _id_image(boot_names=7)
+    other, _ = _id_image(other_serial=True)
+    no_grub, _ = _id_image(searches=0)
+    found = []
+    for data in (raw7, other, no_grub):
+        path = os.path.join(d, 'other.img')
+        _write(path, data)
+        found.append(DriveIds(scan_image(Image(path)).ids))
+    t.check('menus that name the boot partition 7 times, or by two serial numbers: its serial number is the image\'s '
+            '(the GUIDs and the storage are new); with no line of GRUB that looks for it (before 1.2), its 8 entries',
+            found[0].serial is None and found[1].serial is None and found[0].disk and found[1].storage_fs and
+            found[2].serial not in (None, 0x12345678))
+    no_seed, _ = _id_image(seed=False)
+    bad = bytearray(raw)
+    bad[ID_STORAGE + 6145 * 1024 + 0x100] ^= 1
+    stores = []
+    for data in (no_seed, bytes(bad)):
+        path = os.path.join(d, 'other.img')
+        _write(path, data)
+        stores.append(DriveIds(scan_image(Image(path)).ids).storage_fs)
+    t.check('a storage without metadata_csum_seed, or with a copy of its superblock whose checksum is wrong: its UUID is '
+            'the image\'s', stores == [None, None])
+    broken, _ = _id_image(bad_backup=True)
+    _write(path, broken)
+    try:
+        DriveIds(scan_image(Image(path)).ids)
+        t.check('an image whose backup GPT is damaged is not written', False)
+    except Stop:
+        t.check('an image whose backup GPT is damaged is not written', True)
+    plain = os.path.join(d, 'plain.img')
+    _write(plain, _test_image(6 * 1024 * 1024))
+    s = scan_image(Image(plain)).ids
+    t.check('an image without the partitions of LibreELEC Hades is written as it is', id_patches(s, DriveIds(s)) == [])
+    fat32 = bytearray(SECTOR)
+    struct.pack_into('<H', fat32, 11, SECTOR)
+    struct.pack_into('<H', fat32, 50, 6)
+    fat32[66] = 0x29
+    fat32[510:512] = b'\x55\xaa'
+    fat16 = bytearray(raw[HEAD:HEAD + SECTOR])
+    fat16[38] = 0
+    t.check('a FAT32 keeps its serial number at 67, and in the copy of its boot sector; one without the signature of the '
+            'extended record has none', serial_offset(fat32) == (67, 6) and serial_offset(fat16)[0] == -1)
+    shutil.rmtree(d)
+
+
+def selftest_log(t):
+    d = t.fresh('log')
+    linked, plain, other = (os.path.join(d, n) for n in ('linked', 'plain', 'other'))
+    for folder in (linked, plain, other):
+        os.makedirs(folder)
+    _write(os.path.join(other, 'secret'), b'')
+    os.symlink(os.path.join(other, 'secret'), os.path.join(linked, LOG_NAME))
+    _write(os.path.join(other, 'two'), b'')
+    os.link(os.path.join(other, 'two'), os.path.join(other, LOG_NAME))
+    try:
+        path = log_open([linked, other, plain])
+        log('write: test')
+        made = os.path.join(plain, LOG_NAME)
+        lines = open(made, encoding='utf-8').read().splitlines() if os.path.exists(made) else []
+        t.check('the log: a name that is a link, or a file with two names, is not written (root would write where they '
+                'lead); the next folder is, a line with the time',
+                path == os.path.join(plain, LOG_NAME) and open(os.path.join(other, 'secret'), 'rb').read() == b'' and
+                open(os.path.join(other, 'two'), 'rb').read() == b'' and len(lines) == 1 and
+                re.fullmatch(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  write: test', lines[0]) is not None)
+    finally:
+        for fd in _LOG:
+            os.close(fd)
+        _LOG.clear()
+    shutil.rmtree(d)
+
+
+def selftest_language(t):
+    global LANGUAGE
+    names = ('LANGUAGE', 'LC_ALL', 'LC_MESSAGES', 'LANG')
+    kept_language, kept_env = LANGUAGE, {n: os.environ.get(n) for n in names}
+
+    def env(**values):
+        for n in names:
+            os.environ.pop(n, None)
+        os.environ.update(values)
+        set_language()
+        return LANGUAGE
+    try:
+        cases = {'pt_BR.UTF-8': 'pt_br', 'pt_PT': 'pt_pt', 'pt': 'pt_pt', 'zh_TW.UTF-8': 'zh_tw', 'zh_HK': 'zh_tw',
+                 'zh_Hant': 'zh_tw', 'zh_CN.UTF-8': 'zh_cn', 'zh': 'zh_cn', 'de_DE@euro': 'de', 'es': 'es',
+                 'en_US.UTF-8': 'en', 'ko_KR.UTF-8': 'ko', 'sv_SE.UTF-8': None, 'C': None}
+        got = {v: language_of(v) for v in cases}
+        t.check('language: the language of a locale or a name (' + ', '.join(f'{v} {w}' for v, w in cases.items()) + ')' +
+                ('' if got == cases else ': ' + ', '.join(f'{v} gave {got[v]}' for v in cases if got[v] != cases[v])),
+                got == cases)
+        seen = [env(LANGUAGE='sv:it', LANG='en_US.UTF-8'), env(LANGUAGE='ja', LANG='fr_FR.UTF-8'),
+                env(LC_ALL='ru_RU.UTF-8', LANG='de_DE.UTF-8'), env(LC_MESSAGES='pl_PL.UTF-8', LANG='de_DE.UTF-8'),
+                env(LANGUAGE='de', LANG='C.UTF-8'), env(LANG='sv_SE.UTF-8'), env()]
+        t.check('language: from the environment as gettext reads it (the first known one of the list LANGUAGE, then LC_ALL, '
+                'LC_MESSAGES, LANG; no LANGUAGE with the locale C; else English): ' + ' '.join(seen),
+                seen == ['it', 'ja', 'ru', 'pl', 'en', 'en', 'en'])
+        set_language('pt-BR')
+        ok = LANGUAGE == 'pt_br'
+        try:
+            set_language('xx')
+            ok = False
+        except Stop as e:
+            ok = ok and LANGUAGE == 'pt_br' and 'zh_tw' in str(e)
+        t.check('language: --language takes a name of the list or a locale (pt-BR), and refuses another, naming those there '
+                'are', ok)
+        forms = {'ru': [(1, 0), (2, 1), (5, 2), (11, 2), (12, 2), (21, 0), (22, 1), (111, 2), (112, 2)],
+                 'pl': [(1, 0), (2, 1), (5, 2), (12, 2), (21, 2), (22, 1)], 'fr': [(0, 0), (1, 0), (2, 1)],
+                 'pt_br': [(0, 0), (1, 0), (2, 1)], 'en': [(0, 1), (1, 0), (2, 1)], 'de': [(0, 1), (1, 0), (2, 1)],
+                 'ja': [(1, 0), (5, 0)]}
+        t.check('language: the plural form of a number in Russian, Polish, French, Portuguese of Brazil, English, German '
+                'and Japanese', all(plural(lang, n) == want for lang, pairs in forms.items() for n, want in pairs))
+        marker = re.compile(r'\{[^{}]*\}')
+        bad, count = [], 0
+
+        def fits(form, english):
+            return sorted(marker.findall(form)) == sorted(marker.findall(english)) and form.count('\n') == english.count('\n')
+        for lang, texts in TEXTS.items():
+            if lang not in LANGUAGES or lang == 'en':
+                bad.append(f'{lang}: not a language of the list')
+                continue
+            for key, value in texts.items():
+                count += 1
+                if isinstance(key, tuple):
+                    if not isinstance(value, tuple) or len(value) != plurals(lang):
+                        bad.append(f'{lang}: {key[1]!r}: not {plurals(lang)} plural forms')
+                    else:
+                        bad += [f'{lang}: {key[1]!r}: {f!r}' for f in value if f and not fits(f, key[1])]
+                elif not isinstance(value, str) or (value and not fits(value, key)):
+                    bad.append(f'{lang}: {key!r}: {value!r}')
+        t.check(f'language: each of the {count} translations has the markers and the line breaks of its English, and a text '
+                'with a number the plural forms of its language' + (': ' + '; '.join(bad[:3]) if bad else ''), not bad)
+        long = []
+        for lang in LANGUAGES:
+            LANGUAGE = lang
+            # (the words typed to confirm: "at most 20 characters" for the translators)
+            for word in ('CONTINUE', 'UPDATE', 'REMOVE'):
+                if not 0 < len(T(word)) <= 20 or '\n' in T(word):
+                    long.append(f'{lang} {T(word)!r}')
+            if not T('yes') or any(c.isspace() for c in T('yes')):
+                long.append(f'{lang} yes {T("yes")!r}')
+        t.check('language: the words that a person types to confirm have 1 to 20 characters in every language, and the word '
+                'for yes is one word' + (': ' + ', '.join(long) if long else ''), not long)
+        helped = []
+        for lang in LANGUAGES:
+            LANGUAGE = lang
+            try:
+                text = usage()
+                if '--language' not in text or '{' in text.replace('{' + '}', ''):
+                    helped.append(lang)
+            except Exception as e:
+                helped.append(f'{lang} ({type(e).__name__})')
+        t.check('language: the help is whole in every language' + (': ' + ', '.join(helped) if helped else ''), not helped)
+        LANGUAGE = 'de'
+        t.check('language: a text with no translation is said in English, with what goes into it',
+                T('A text that no catalog has') == 'A text that no catalog has' and F('{0} of {1}', 1, 2) == '1 of 2')
+    finally:
+        for n, v in kept_env.items():
+            if v is None:
+                os.environ.pop(n, None)
+            else:
+                os.environ[n] = v
+        LANGUAGE = kept_language
+
+
 def selftest(folder):
     os.makedirs(folder, exist_ok=True)
     t = SelfTest(os.path.abspath(folder))
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
-                 selftest_download, selftest_diag):
+                 selftest_download, selftest_diag, selftest_ids, selftest_log, selftest_language):
         try:
             part(t)
         except Exception as e:
@@ -3057,35 +3806,34 @@ def selftest(folder):
 
 # ------------------------------------------------------------------------------------------------------- main
 
-USAGE = '''LibreELEC Hades installer for Linux {v}
-  sudo python3 {me} write  [IMAGE] [--to DEVICE] [--diagnostics]
-                                                       write an image to a USB drive or a memory card (it erases
-                                                       it); --diagnostics: with the diagnostics on
-  sudo python3 {me} update [FILE.tar] [--to DEVICE]   update LibreELEC Hades on a drive, keeping its settings
-       python3 {me} download [--version V] [--update-file] [--folder F] [--list]
-                                                       download a release from GitHub, checked against its signature
-       python3 {me} verify FILE                        check a file against the signatures next to it
-       python3 {me} list                               the drives of this PC, and which can be written
-  --lang en|es: the language (else that of the system)'''
-
-USAGE_ES = '''Instalador de LibreELEC Hades para Linux {v}
-  sudo python3 {me} write  [IMAGEN] [--to DISPOSITIVO] [--diagnostics]
-                                                       escribe una imagen en una unidad USB o una tarjeta de memoria
-                                                       (la borra); --diagnostics: con el diagnóstico encendido
-  sudo python3 {me} update [ARCHIVO.tar] [--to DISPOSITIVO]   actualiza LibreELEC Hades en una unidad, conservando sus ajustes
-       python3 {me} download [--version V] [--update-file] [--folder CARPETA] [--list]
-                                                       descarga una versión de GitHub, comprobada con su firma
-       python3 {me} verify ARCHIVO                     comprueba un archivo con las firmas que tiene al lado
-       python3 {me} list                               las unidades de este PC, y cuáles se pueden escribir
-  --lang en|es: el idioma (si no, el del sistema)'''
+def usage():
+    '''What --help says: each command as it is typed (its words are those of the program, in any language), and what it
+    does under it.'''
+    me = os.path.basename(__file__)
+    # Translators: the name of a value in the help of the commands, in capitals where the language has them (one word)
+    image, device, file, folder, version = (T('IMAGE'), T('DEVICE'), T('FILE'), T('FOLDER'), T('VERSION'))
+    lines = [F('LibreELEC Hades installer for Linux {0}', PROGRAM_VERSION),
+             f'  sudo python3 {me} write [{image}] [--to {device}] [--diagnostics]',
+             '      ' + T('Writes an image to a USB drive or a memory card (it erases it); --diagnostics: with the diagnostics on.'),
+             f'  sudo python3 {me} update [{file}.tar] [--to {device}]',
+             '      ' + T('Updates LibreELEC Hades on a drive, keeping its settings.'),
+             f'       python3 {me} download [--version {version}] [--update-file] [--folder {folder}] [--list]',
+             '      ' + T('Downloads a release from GitHub, checked against its signature.'),
+             f'       python3 {me} verify {file}',
+             '      ' + T('Checks a file against the signatures next to it.'),
+             f'       python3 {me} list',
+             '      ' + T('The drives of this PC, and which can be written.'),
+             '  --language ' + '|'.join(LANGUAGES),
+             '      ' + T('The language of the texts (else that of the system).')]
+    return '\n'.join(lines)
 
 
 def parse_args(argv):
     args, rest = {}, []
     it = iter(argv)
     for a in it:
-        if a in ('--to', '--version', '--folder', '--lang', '--selftest'):
-            args[a[2:]] = next(it, None)
+        if a in ('--to', '--version', '--folder', '--language', '--lang', '--selftest'):
+            args['language' if a == '--lang' else a[2:]] = next(it, None)
         elif a in ('--list', '--update-file', '--keys', '--diagnostics'):
             args[a[2:].replace('-', '_')] = True
         elif a in ('-h', '--help'):
@@ -3103,7 +3851,11 @@ def parse_args(argv):
 
 def main(argv):
     args = parse_args(argv)
-    set_language(args.get('lang'))
+    try:
+        set_language(args.get('language'))
+    except Stop as e:
+        say(str(e))
+        return 2
     if args.get('selftest'):
         return selftest(args['selftest'])
     if args.get('keys'):
@@ -3116,20 +3868,201 @@ def main(argv):
                 'verify': command_verify, 'list': command_list}
     command = commands.get(args.get('command'))
     if args.get('help') or command is None or args.get('extra'):
-        say((USAGE_ES if ES else USAGE).format(v=PROGRAM_VERSION, me=os.path.basename(__file__)))
+        say(usage())
         return 0 if args.get('help') else 2
     if sys.platform != 'linux':
-        say(T('This program is for Linux.', 'Este programa es para Linux.'))
+        say(T('This program is for Linux.'))
         return 2
+    if command in (command_write, command_update, command_download):
+        log_open()
+        log(f'started: {args["command"]}; {PROGRAM_VERSION}, Python {sys.version.split()[0]}, language {LANGUAGE}')
     try:
-        return command(args)
+        rc = command(args)
+        log(f'{args["command"]}: done')
+        return rc
     except Stop as e:
+        log(f'{args["command"]}: stopped: {e}')
         say(str(e))
         return 1
     except KeyboardInterrupt:
-        say(T('Stopped.', 'Detenido.'))
+        log(f'{args["command"]}: stopped by the person')
+        say(T('Stopped.'))
         return 1
 
+
+
+# ---- TEXTS: the translations, written by tools/hades-installer/texts.py from its catalogs (not by hand)
+TEXTS = {
+    'es': {
+        '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '(Un LibreELEC Hades anterior a 2.0 no lee esa lista: pregunta antes en su pantalla.)',
+        '(the newest)': '(la más nueva)',
+        '(The system did not read the new partitions of the drive yet ({0}): unplug it and plug it again to see them.)': '(El sistema aún no leyó las particiones nuevas de la unidad ({0}): desconéctala y vuelve a conectarla para verlas.)',
+        '(update file only)': '(solo el archivo de actualización)',
+        ('({0} withdrawn by LibreELEC Hades is not offered.)', '({0} withdrawn by LibreELEC Hades are not offered.)'): ('({0} retirada por LibreELEC Hades no se ofrece.)', '({0} retiradas por LibreELEC Hades no se ofrecen.)',),
+        '--language: one of {0}, not {1}': '--language: uno de {0}, no {1}',
+        'An update is the .tar file of a release.': 'Una actualización es el archivo .tar de una versión.',
+        'Asking GitHub for the releases of LibreELEC Hades...': 'Pidiendo a GitHub las versiones de LibreELEC Hades...',
+        'Cancelled.': 'Cancelado.',
+        'Cancelled. Nothing was copied.': 'Cancelado. No se copió nada.',
+        'Cancelled. Nothing was written.': 'Cancelado. No se escribió nada.',
+        'Cancelled: give the path of the file.': 'Cancelado: indica la ruta del archivo.',
+        'Checking {0}...': 'Comprobando {0}...',
+        'Checking: {0}% ({1} / {2})': 'Comprobando: {0} % ({1} / {2})',
+        'Checks a file against the signatures next to it.': 'Comprueba un archivo con las firmas que tiene al lado.',
+        'CONTINUE': 'CONTINUAR',
+        'Copying...': 'Copiando...',
+        'DEVICE': 'DISPOSITIVO',
+        'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': 'Hecho: {0} está en la carpeta de actualizaciones de la unidad, escrito y leído de vuelta. Arranca LibreELEC Hades desde ella: instala la actualización y vuelve a arrancar.',
+        'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Hecho: {0} escritos y leídos de vuelta, idénticos (SHA-256 {1}...).',
+        'Done: {0}, its size and SHA-256 those of the signed list.': 'Hecho: {0}, con el tamaño y el SHA-256 de la lista firmada.',
+        'Downloading {0} ({1})...': 'Descargando {0} ({1})...',
+        'Downloading: {0}% ({1} / {2})': 'Descargando: {0} % ({1} / {2})',
+        'Downloads a release from GitHub, checked against its signature.': 'Descarga una versión de GitHub, comprobada con su firma.',
+        'Drives of this PC:': 'Unidades de este PC:',
+        'Every release of the list has been withdrawn.': 'Todas las versiones de la lista están retiradas.',
+        'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Se pierde todo lo que tenga. Escribe el nombre de la unidad ({0}) para borrarla y escribir la imagen:',
+        'FILE': 'ARCHIVO',
+        'FOLDER': 'CARPETA',
+        'GitHub could not be asked: {0}': 'No se pudo preguntar a GitHub: {0}',
+        'Give the file to check.': 'Indica el archivo que comprobar.',
+        'IMAGE': 'IMAGEN',
+        'It can be written.': 'Se puede escribir.',
+        'It has no LibreELEC Hades.': 'No tiene LibreELEC Hades.',
+        'It holds {0}.': 'Contiene {0}.',
+        'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Instala {0} en su próximo arranque, por sí solo: el {1} firmado se copia junto al archivo, y el sistema lo comprueba.',
+        'It is a boot area of a memory chip.': 'Es un área de arranque de un chip de memoria.',
+        'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Es un disco dentro del PC ({0}): para instalar ahí, usa el instalador para Windows o la entrada "Installer" de una unidad USB de LibreELEC Hades.',
+        'It is not an image of a disk (its size).': 'No es una imagen de un disco (su tamaño).',
+        'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'No es una imagen de un disco con tabla de particiones GPT, como las de LibreELEC Hades.',
+        'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'No se copia: LibreELEC Hades no instalaría una versión retirada.',
+        'It is not used: what is signed next to it does not match it.': 'No se usa: lo firmado que hay junto a él no coincide con él.',
+        'It is not written: what is signed next to it does not match it.': 'No se escribe: lo firmado que hay junto a él no coincide con él.',
+        'It is read only.': 'Es de solo lectura.',
+        'It is too small ({0}; the image needs {1}).': 'Es demasiado pequeña ({0}; la imagen necesita {1}).',
+        'Its partition table cannot be read.': 'No se puede leer su tabla de particiones.',
+        'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ha RETIRADO esta versión ({0}): su política ya no deja instalarla (lo más probable, un problema de seguridad). Usa una más nueva.',
+        'LibreELEC Hades installer for Linux {0}': 'Instalador de LibreELEC Hades para Linux {0}',
+        'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades que tiene: aquí no se puede leer su versión',
+        'LibreELEC Hades on it: {0}': 'LibreELEC Hades que tiene: {0}',
+        'Next: sudo python3 {0} {1} "{2}"': 'Después: sudo python3 {0} {1} "{2}"',
+        'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'No hay ninguna unidad que se pueda usar. Conecta la unidad USB o la tarjeta de memoria, espera unos segundos y vuelve a ejecutarlo.',
+        'No image was found here: give its path, or download one first ("download").': 'No se encontró ninguna imagen aquí: indica su ruta, o descárgala antes ("download").',
+        'No policy of the root keys is published yet: the keys written in this program are used.': 'Aún no hay publicada una política de las claves raíz: se usan las claves escritas en este programa.',
+        'No update file was found here: give its path, or download one first ("download").': 'No se encontró ningún archivo de actualización aquí: indica su ruta, o descárgalo antes ("download").',
+        'Not offered: {0}': 'No se ofrece: {0}',
+        'Not written: {0}': 'No se escribe: {0}',
+        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'Nada firmado por LibreELEC Hades lo respalda (no hay junto a él SHA256SUMS y SHA256SUMS.sig de su versión, o no lo incluyen: {0}).',
+        'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada firmado que el sistema lea nombra este archivo: en su próximo arranque LibreELEC Hades pregunta en su pantalla antes de instalarlo, y con Secure Boot no lo instala.',
+        'Nothing was copied: the system would install one of those in place of this one.': 'No se copió nada: el sistema instalaría uno de esos en lugar de este.',
+        'Number of the drive (Enter: cancel):': 'Número de la unidad (Intro: cancelar):',
+        'Number of the release (Enter: the newest):': 'Número de la versión (Intro: la más nueva):',
+        'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Continúa solo si sabes de dónde viene (una compilación tuya, por ejemplo). Escribe {0} para seguir:',
+        'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} de las claves raíz: {1} claves, suelo {2}, versiones retiradas: {3}.',
+        'Reading: {0}% ({1} / {2})': 'Leyendo: {0} % ({1} / {2})',
+        'Releases (newest first):': 'Versiones (la más nueva primero):',
+        'REMOVE': 'QUITAR',
+        'serial {0}': 'serie {0}',
+        'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Firmado por LibreELEC Hades: SHA256SUMS lo incluye como {0} (clave {1}).',
+        'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Firmado por LibreELEC Hades: {0} lo nombra ({1}, {2}).',
+        'Stopped.': 'Detenido.',
+        'Stopped. The drive is left without a valid system: write it again.': 'Detenido. La unidad queda sin un sistema válido: vuelve a escribirla.',
+        'Stopped. What came is kept: run the same download again to go on from there.': 'Detenido. Lo descargado se guarda: vuelve a ejecutar la misma descarga para seguir desde ahí.',
+        'The channel has no release to offer.': 'El canal no tiene ninguna versión que ofrecer.',
+        'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'El diagnóstico está encendido: LibreELEC Hades guarda lo que encuentra en la carpeta hades-diag, en la parte de la unidad llamada LIBREELEC, y no envía nada a ningún sitio. Para apagarlo, vuelve a llamar DIAG-OFF.TXT al archivo DIAG-ON.TXT de ahí.',
+        'The download failed: {0}': 'La descarga falló: {0}',
+        'The drive changed while it was being prepared. Nothing was written: start again.': 'La unidad cambió mientras se preparaba. No se escribió nada: vuelve a empezar.',
+        'The drive gives another size than before. Nothing was written.': 'La unidad da otro tamaño que antes. No se escribió nada.',
+        'The drives of this PC, and which can be written.': 'Las unidades de este PC, y cuáles se pueden escribir.',
+        'The file changed while it was being copied. Nothing was left.': 'El archivo cambió mientras se copiaba. No se dejó nada.',
+        'The image does not fit on the drive.': 'La imagen no cabe en la unidad.',
+        'The image ended after {0} bytes, not {1}: it is not whole.': 'La imagen terminó a los {0} bytes, no a los {1}: no está entera.',
+        'The image is larger than it says, or than the drive.': 'La imagen es más grande de lo que declara, o que la unidad.',
+        'The language of the texts (else that of the system).': 'El idioma de los textos (si no, el del sistema).',
+        'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'La lista de versiones NO está firmada por LibreELEC Hades, y no se descarga nada: {0}',
+        'The manifest is NOT signed by LibreELEC Hades: {0}': 'El manifiesto NO está firmado por LibreELEC Hades: {0}',
+        'The signature next to it does NOT hold: {0}. Download it again.': 'La firma que hay junto a él NO coincide: {0}. Vuelve a descargarlo.',
+        'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'El almacenamiento de LibreELEC Hades de la unidad tiene {0} libres, y la actualización necesita {1} (el archivo y sitio para que el sistema lo desempaquete). Arranca LibreELEC Hades una vez desde esta unidad si nunca ha arrancado (su primer arranque hace el almacenamiento tan grande como la unidad), o libera espacio en él.',
+        'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'El sistema aún no muestra las particiones de LibreELEC Hades de esta unidad: desconéctala y vuelve a conectarla.',
+        'There is no drive {0}.': 'No hay ninguna unidad {0}.',
+        'There is no file {0}.': 'No existe el archivo {0}.',
+        'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'En su carpeta de actualizaciones hay estas otras, y el sistema instalaría una de ellas en lugar de esta: {0}. Escribe {1} para quitarlas:',
+        'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Esta unidad se BORRARÁ entera y quedará solo para LibreELEC Hades:',
+        'This image has its diagnostics on already: what is written from it has them on.': 'Esta imagen ya tiene el diagnóstico encendido: lo que se escriba con ella lo tendrá encendido.',
+        'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Esta imagen de LibreELEC Hades no tiene diagnóstico que encender: hace falta una más reciente. No se escribió nada.',
+        'This Linux system uses it ({0}).': 'Este sistema Linux la usa ({0}).',
+        'This needs the rights of root to write to a drive: run it with sudo.': 'Para escribir en una unidad hacen falta permisos de root: ejecútalo con sudo.',
+        'This program is for Linux.': 'Este programa es para Linux.',
+        'Unmounted {0}.': 'Desmontado {0}.',
+        'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Desconecta la unidad y arranca el PC desde ella (el menú de arranque del PC: F8, F11, F12 o Esc, según el fabricante). El primer arranque hace el almacenamiento tan grande como la unidad.',
+        'UPDATE': 'ACTUALIZAR',
+        'Updates LibreELEC Hades on a drive, keeping its settings.': 'Actualiza LibreELEC Hades en una unidad, conservando sus ajustes.',
+        'Use {0}? (yes/no)': '¿Usar {0}? (sí/no)',
+        'VERSION': 'VERSIÓN',
+        'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Lo que dio GitHub NO está firmado por LibreELEC Hades, y no se descarga nada: {0}',
+        'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Lo que se leyó de vuelta NO coincide con la imagen: puede que la unidad esté fallando. No la uses; vuelve a escribirla o usa otra unidad.',
+        'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'Lo que se leyó de vuelta de la unidad NO coincide con el archivo: puede que esté fallando. No se dejó nada.',
+        'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y la línea del kernel del diagnóstico como la tiene la imagen ({0} y {1} sitios, 8 de cada uno esperados): el sistema la enciende desde el arranque siguiente al primero.',
+        'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y la línea del kernel del diagnóstico en sus 8 entradas (initcall_debug=1 log_buf_len=1M), desde el primer arranque.',
+        'Writes an image to a USB drive or a memory card (it erases it); --diagnostics: with the diagnostics on.': 'Escribe una imagen en una unidad USB o una tarjeta de memoria (la borra); --diagnostics: con el diagnóstico encendido.',
+        'Writing failed: {0}. The drive is left without a valid system.': 'Falló la escritura: {0}. La unidad queda sin un sistema válido.',
+        'Writing. Do not unplug the drive until this says it is done.': 'Escribiendo. No desconectes la unidad hasta que esto diga que ha terminado.',
+        'Writing: {0}% ({1} / {2})': 'Escribiendo: {0} % ({1} / {2})',
+        'yes': 'sí',
+        'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'Tus ajustes y complementos se conservan. Escribe {0} para copiar la actualización a la unidad:',
+        '{0} B': '{0} B',
+        '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} no se puede instalar sobre el LibreELEC Hades de la unidad (es demasiado antigua para ella): escribe su imagen en su lugar ("write": borra la unidad).',
+        '{0} cannot be mounted: {1}': 'No se puede montar {0}: {1}',
+        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': 'No se puede abrir {0} en exclusiva ({1}): algo la sigue usando. No se escribió nada.',
+        '{0} cannot be read as an image: {1}': '{0} no se puede leer como imagen: {1}',
+        '{0} cannot be unmounted: {1}': 'No se puede desmontar {0}: {1}',
+        '{0} cannot be updated. {1}': 'No se puede actualizar {0}. {1}',
+        '{0} cannot be written. {1}': 'No se puede escribir en {0}. {1}',
+        '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': 'No se pudo desmontar {0}: {1}. Desmóntalo antes de desconectar la unidad.',
+        '{0} GB': '{0} GB',
+        '{0} is a folder: remove it by hand.': '{0} es una carpeta: bórrala a mano.',
+        '{0} is mounted from it: unmount it first.': '{0} está montado desde ella: desmóntalo antes.',
+        '{0} is not a folder that can be written.': '{0} no es una carpeta en la que se pueda escribir.',
+        '{0} is not a folder.': '{0} no es una carpeta.',
+        '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} no es un nombre de archivo de actualización (letras, cifras, ".", "_" y "-", terminado en .tar).',
+        '{0} is not one of the releases offered.': '{0} no es una de las versiones que se ofrecen.',
+        '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} no es la versión más nueva. No está verificado que volver a ella conserve todo lo que guardó una más nueva: los ajustes que solo conoce una versión más nueva pueden perderse o no tenerse en cuenta.',
+        '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} es más antigua que el LibreELEC Hades de la unidad: una versión anterior no se instala desde un archivo puesto a mano. Para volver atrás, usa Ajustes > LibreELEC > Actualizaciones > Versiones disponibles en LibreELEC Hades, o escribe la imagen de esa versión ("write": borra la unidad).',
+        '{0} is there already and is not that file: move it away first.': '{0} ya existe y no es ese archivo: muévelo antes.',
+        '{0} is there already, whole.': '{0} ya está, entero.',
+        '{0} MB': '{0} MB',
+        '{0} TB': '{0} TB',
+        '{0}, {1}': '{0}, {1}',
+        '{0}: not taken: {1}': '{0}: no se acepta: {1}',
+        '{0}: {1}': '{0}: {1}',
+    },
+    'de': {
+    },
+    'fr': {
+    },
+    'it': {
+    },
+    'pt_br': {
+    },
+    'pt_pt': {
+    },
+    'nl': {
+    },
+    'pl': {
+    },
+    'ru': {
+    },
+    'tr': {
+    },
+    'zh_cn': {
+    },
+    'zh_tw': {
+    },
+    'ja': {
+    },
+    'ko': {
+    },
+}
+# ---- end of TEXTS
 
 if __name__ == '__main__':
     sys.exit(main(sys.argv[1:]))
