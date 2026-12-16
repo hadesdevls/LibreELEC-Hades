@@ -88,7 +88,9 @@
 #             #49) a repeat of a held key that clicks only when it changed what one sees (held_sound_test.cpp:
 #             HeldActionSound.h; held_sound_src.py: where CInputManager takes it); (2.0, #55) a connector without
 #             HDR property tells the display SDR, and what to do names the Intel setting that gives it one
-#             (verdict_test.cpp; signal_src.py: where the player information says it)
+#             (verdict_test.cpp; signal_src.py: where the player information says it); (2.0, #14) the drivers
+#             that do not start, of the LibreELEC settings add-on (drivers_settings_test.py, LibreELEC-settings-9251,
+#             with stand-ins for Kodi and a made-up computer; and the same with 9251 reversed, which must fail)
 #   overlay   the GL matrix stacks: no function of Kodi pops a level that it did not push (overlay/matrix_balance.py)
 #   chroma    the chroma of the 4:2:0 pictures that Kodi's GLES renderer draws itself: the siting and the
 #             step-down of its filter (chroma_step_test.cpp: ChromaStepDown.h), and Kodi's YUV shaders of the tree
@@ -1311,6 +1313,22 @@ PY
       rg_item check-verdict.without-9250 FAILED "it passes without 9250"
   else rg_item check-verdict.without-9250 FAILED "9250 does not reverse"; fi
   rg_rm $S/without-9250
+  # (2.0, issue #14) "Drivers that do not start" (system.py of LibreELEC-settings-9251, with stand-ins for Kodi and a
+  # made-up computer: what is offered, what is written, every answer), and the same with 9251 reversed, which must fail
+  L=$RG_W/logs/drivers-settings.log
+  rg_log "$L" $RG_PY $H/ux/drivers_settings_test.py $S/src
+  rg_item drivers-settings "$(rg_say "$(rg_pass "$L" '^ALL PASSED$')")" "$(rg_rest "$(rg_pass "$L" '^ALL PASSED$')") ($(grep -c '^ok:' $L) ok)"
+  rg_fresh $S/without-9251 && cp -a $S/src/. $S/without-9251/
+  L=$RG_W/logs/drivers-settings.without-9251.log
+  for later in $(settings_after 9251); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9251 < "$later" || rg_item drivers-settings.without-9251 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9251 < "$(ls $S/le/$P/patches/LibreELEC-settings-9251-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/drivers_settings_test.py $S/without-9251
+    [ "$(rg_exit $L)" != 0 ] && rg_item drivers-settings.without-9251 PASSED "it fails without 9251: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
+      rg_item drivers-settings.without-9251 FAILED "it passes without 9251"
+  else rg_item drivers-settings.without-9251 FAILED "9251 does not reverse"; fi
+  rg_rm $S/without-9251
 }
 # the GL matrix stacks (CMatrixGLStack): every C++ source of the tree, no function pops a level that it did not push
 # (a Pop() on a level pushed by a caller restores the caller's matrix in the middle of its drawing); and a copy of the
