@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Copyright (C) 2026-present Hades
+# Copyright (C) 2026-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="wheel"
 PKG_VERSION="0.48.0"
@@ -8,5 +8,5 @@ PKG_LICENSE="MIT"
 PKG_SITE="https://pypi.org/project/wheel/"
 PKG_URL="https://files.pythonhosted.org/packages/source/w/wheel/wheel-${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_HOST="flit:host pyinstaller:host pypackaging:host"
-PKG_LONGDESC="Command line tool for manipulating wheel files."
+PKG_LONGDESC="wheel is the reference implementation of the Python wheel packaging standard."
 PKG_TOOLCHAIN="python-flit"

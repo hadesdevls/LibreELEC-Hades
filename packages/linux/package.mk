@@ -23,8 +23,8 @@ case "${LINUX}" in
     PKG_PATCH_DIRS="default dvb"
     ;;
   raspberrypi)
-    PKG_VERSION="3eddc9976f7a4c687e1bf578118d0d91c12c69da" # 6.18.65
-    PKG_SHA256="7fead4e87c179ed8f1796ccfc8e64bccaf896f5790334fb658116c732da4549c"
+    PKG_VERSION="c9052a63bb0e133439573d6eb78cfa98c36f19bf" # 6.18.66
+    PKG_SHA256="309a8ef6e3ba54b970bf9df0687536ff0b035a65fc705a250d08ccf8eabef0a8"
     PKG_URL="https://github.com/raspberrypi/linux/archive/${PKG_VERSION}.tar.gz"
     PKG_SOURCE_NAME="linux-${LINUX}-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="raspberrypi"
@@ -37,13 +37,9 @@ case "${LINUX}" in
     PKG_PATCH_DIRS="default rockchip"
     ;;
   *)
-    # Hades: Linux 7.4-rc5, the commit of Linus Torvalds' signed tag v7.4-rc5. kernel.org has no tarball of a
-    # release candidate and the snapshots of git.kernel.org came back empty; this archive of the GitHub mirror is,
-    # entry by entry, the tree of that signed tag (checked when it was taken).
-    PKG_VERSION="fe6ff8d5d675c01793b9f051d16055dd4aa75244" # 7.4-rc5
-    PKG_SHA256="b852bcc50bea766a956d4eedf081da05a76596b61f8ba473d189e9daf859d6df"
-    PKG_URL="https://github.com/torvalds/linux/archive/${PKG_VERSION}.tar.gz"
-    PKG_SOURCE_NAME="linux-${LINUX}-${PKG_VERSION}.tar.gz"
+    PKG_VERSION="7.4-rc6"
+    PKG_SHA256="82992140f2ad30987797e29b35a68e84dcbd6a51d4e66815ebb26952429eb825"
+    PKG_URL="https://git.kernel.org/torvalds/t/linux-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="default"
     case ${DEVICE} in
       RK3288|RK3328|RK3399)
