@@ -48,7 +48,8 @@
 #             change of mode from TMDS to HDMI FRL with the way back from its hang (FrlModeChange.h), and a link that
 #             the kernel marks Bad set up again by a commit of link-status Good alone, the output as it is
 #             (linkbad_test.cpp: drm/LinkStatus.h against a model of the kernel's atomic commit; linkbad_src.py: its
-#             callers, CDRMAtomic::DrmAtomicCommit() and CWinSystemGbm::LookAtLinkStatus())
+#             callers, CDRMAtomic::DrmAtomicCommit() and CWinSystemGbm::LookAtLinkStatus()), and native output that
+#             the driver no longer takes on such a link ended at once for the ordinary output (linkend_test.cpp, 2.0)
 #   linkdepth the depth of the link (LinkDepth.h) and what in the sources writes "max bpc" (src_check.py)
 #   fix       a render that libplacebo failed (dvbridge_render.c on the software GPU, a real profile 7 stream as
 #             input), the reads of the connector (DRMConnector.cpp), what a replacement retires (RetiredKept.h),
@@ -1209,14 +1210,14 @@ for line in open(sys.argv[1], encoding="utf-8"):
   check dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
     dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
-    linkbad_test linkbad_src \
+    linkbad_test linkend_test linkbad_src \
     sdrcontainer_gl convstep_test
   must_fail dvframetest-old-rule 4
   must_fail presentlag-old-rule 5
   mutants dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
     dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
-    linkbad_test linkbad_src \
+    linkbad_test linkend_test linkbad_src \
     sdrcontainer_gl convstep_test
   mutants_clean
 }

@@ -12,6 +12,10 @@ cannot run, as LinkStatus.h and its two callers have it:
   link only when CRetrain::Due() says so, gives the budget back with a change of mode of Kodi's, asks for the output
   only through LookAt(), with a change of mode pending of Kodi's as CDRMAtomic says it, and commits through
   CLibdrmKms, whose commit waits and allows a modeset; it is called once per frame from PresentRender();
+- a commit that the driver refused while native output has the output (EndsNativeOutput(), with
+  NativeDVOutputInUse()) ends native output there, in the case of a commit: what the driver said of it kept
+  (CDRMAtomic::KeepDVRefused()), DisableNativeDVOutput(), and true, the only one LookAtLinkStatus() returns; and
+  PresentRender() then gives the output back to the ordinary one (EndDVBridge()) where native output holds it;
 - Changes() asks for Good only.
 Prints LINKBAD-SRC PASSED, or a line FAIL: for each thing that is not so.
 """
@@ -103,11 +107,11 @@ need('const int flags = DRM_MODE_ATOMIC_ALLOW_MODESET | (testOnly ? DRM_MODE_ATO
      'LibdrmKms.h: its commit allows a modeset and waits (no NONBLOCK)')
 
 W = read('WinSystemGbm.cpp')
-look = body(W, 'void CWinSystemGbm::LookAtLinkStatus()')
+look = body(W, 'bool CWinSystemGbm::LookAtLinkStatus()')
 need(look != '', 'WinSystemGbm.cpp: LookAtLinkStatus()')
-order = ['  if (!m_linkValues || !m_linkProperty)\n    return;',
+order = ['  if (!m_linkValues || !m_linkProperty)\n    return false;',
          '    m_linkRetrain.KodiModeset();',
-         '  if (!m_linkRetrain.Due(nowMs, event, afterModeset))\n    return;',
+         '  if (!m_linkRetrain.Due(nowMs, event, afterModeset))\n    return false;',
          '    out.kodiModesetPending = drm->ModesetPending() || drm->ModesetRetryPending();',
          '  OUTPUT_STATE::CLibdrmKms kms(drm->GetFileDescriptor());',
          '  const Look look = LookAt(m_linkRetrain, kms, id, m_linkProperty, m_linkValues, output, nowMs);']
@@ -118,10 +122,19 @@ for o in order:
     pos = max(pos, p)
 need(look.count('kms.Commit(') == 0 and look.count('drmModeAtomicCommit') == 0,
      'LookAtLinkStatus(): no commit but through LookAt()')
+ends = ('      if (EndsNativeOutput(look, NativeDVOutputInUse()))\n      {\n        drm->KeepDVRefused();\n'
+        '        DisableNativeDVOutput(')
+e = look.find(ends)
+need(look.count(ends) == 1 and look.count('return true;') == 1 and
+     look.find('    case Verdict::COMMIT:') < e < look.find('        return true;') < look.find('    case Verdict::GOOD_AGAIN:'),
+     'LookAtLinkStatus(): a commit refused while native output has the output ends it, with what the driver said, '
+     'and says so (true) there alone')
 E = read('WinSystemGbmGLESContext.cpp')
 pr = body(E, 'void CWinSystemGbmGLESContext::PresentRender(')
-need(pr.count('  LookAtLinkStatus();\n') == 1 and E.count('LookAtLinkStatus();') == 1,
-     'WinSystemGbmGLESContext.cpp: LookAtLinkStatus() once, in PresentRender()')
+call = '  if (LookAtLinkStatus() && m_outputHandover.HoldsOutput())\n    EndDVBridge();\n'
+need(pr.count(call) == 1 and E.count('LookAtLinkStatus()') == 1,
+     'WinSystemGbmGLESContext.cpp: LookAtLinkStatus() once, in PresentRender(), and the ordinary output where it '
+     'ends native output')
 
 for f in fails:
     print('FAIL: ' + f)
