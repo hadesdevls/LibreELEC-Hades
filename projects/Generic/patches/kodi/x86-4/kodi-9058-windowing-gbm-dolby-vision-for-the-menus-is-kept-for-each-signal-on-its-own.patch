@@ -1,0 +1,708 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:08:23 +0000
+Subject: [PATCH] [Hades][GBM] Dolby Vision for the menus is kept for each
+ signal on its own
+
+Turning on Dolby Vision for the menus asks the user to keep it, with a
+countdown that turns it off again unless they say yes, so that a display
+that shows nothing needs no remote to get out of it. The menus now go out
+in the Dolby Vision signal that a video would (Standard, Low-Latency, the
+HDMI 1.4b signalling), and that signal can change after the answer: a TV
+input switched to its game mode takes only Low-Latency, and a setting can
+choose another one. A display that showed the menus well in one signal may
+show them badly in another, and the answer given in one said nothing of
+the other.
+
+Now the answer is kept for the signal that it was given in
+(videoscreen.hadesdvmenuskept, never shown; CDVMenusKeep). The first time
+the menus go out in a signal that has no answer, the same question is asked
+for it, naming it; anything but a yes keeps them out of that signal only
+(they go out in SDR whenever it is sent: CDVMenus::Why::NOT_KEPT), and the
+setting stays on for the others. Turning the setting on starts from no
+answer, which also clears a signal that they were not kept in. A setting
+that was on before keeps Standard, the only signal that the menus went out
+in until now; the new value is reset with the other settings of Hades.
+
+What changes for users: with Dolby Vision for the menus on, the first time
+the menus go out in Low-Latency or with the HDMI 1.4b signalling (or in
+Standard, where the setting was turned on in another signal), a question
+asks to keep them in it, and without a yes they go back to SDR in that
+signal by themselves after 15 seconds. The help of the setting says so.
+
+How it was checked: tools/regress/dvbridge, stage menus (dvmenus_test.cpp:
+CDVMenusKeep for a new signal, the bits after each answer, the new reason
+in Start(), Stays() and AfterVideo(); with mutants that must fail); the
+check of the reset list against settings.xml; every changed unit and every
+unit that includes a changed header compiles with the flags of the build.
+---
+ .../resources/strings.po                      |  20 ++-
+ .../resource.language.en_gb/strings.po        |  20 ++-
+ .../resource.language.es_ar/strings.po        |  22 +++-
+ .../resource.language.es_es/strings.po        |  22 +++-
+ .../resource.language.es_mx/strings.po        |  22 +++-
+ system/settings/settings.xml                  |  12 ++
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/Settings.h                      |   3 +
+ xbmc/windowing/gbm/DVMenus.h                  |  20 ++-
+ xbmc/windowing/gbm/DVMenusKeep.h              |  70 +++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 117 +++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  10 ++
+ 12 files changed, 325 insertions(+), 14 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index cf7186cf4588fa4edd84e661972b0b06ad497567..7e35f8086a6d70c828d9ed0d3b66f849232655d8 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -27243,7 +27243,7 @@ msgstr ""
+ #. Hades: help of setting "videoscreen.hadesdvmenus"
+ #: system/settings/settings.xml
+ msgctxt "#60991"
+-msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. Off by default."
++msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. They go out in the form of Dolby Vision that a video would go out in: standard, Low-Latency (without metadata, never brighter than the peak your TV gives for it) or the older HDMI 1.4b signalling. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. The first time the menus go out in another of these forms (for example, a TV input switched to its game mode), you are asked again; unless you answer Yes, they stay out of Dolby Vision in that form only. Off by default."
+ msgstr ""
+ 
+ #. Hades: label of setting "videoscreen.hadesdvsdrvideo"; the same number in Estuary
+@@ -27282,6 +27282,24 @@ msgctxt "#60438"
+ msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent; in Dolby Vision Low-Latency, which your TV shows as it is sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: peak and colours set here'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
+ msgstr ""
+ 
++#. Hades: text of the question when the menus go out in standard Dolby Vision for the first time since "videoscreen.hadesdvmenus" was turned on; translated in Estuary (the same number). {0}: the seconds before they leave it
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#60440"
++msgid "The menus now go out in standard Dolby Vision for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever standard Dolby Vision is sent, and stay in Dolby Vision in the other forms."
++msgstr ""
++
++#. Hades: text of the question when the menus go out in Dolby Vision Low-Latency for the first time since "videoscreen.hadesdvmenus" was turned on; translated in Estuary (the same number). {0}: the seconds before they leave it
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#60441"
++msgid "The menus now go out in Dolby Vision Low-Latency for the first time (a TV input in its game mode, or a display that takes only that form). If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever Low-Latency is sent, and stay in Dolby Vision in the other forms."
++msgstr ""
++
++#. Hades: text of the question when the menus go out in Dolby Vision with the HDMI 1.4b signalling for the first time since "videoscreen.hadesdvmenus" was turned on; translated in Estuary (the same number). {0}: the seconds before they leave it
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#60442"
++msgid "The menus now go out in Dolby Vision with the older HDMI 1.4b signalling for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever that signalling is sent, and stay in Dolby Vision in the other forms."
++msgstr ""
++
+ #. Hades: text of the question that follows turning on "videoscreen.hadesdvmenus"; translated in Estuary (#52196). {0}: seconds
+ #: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+ msgctxt "#60992"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index db918a882f9d68d9e3f8ea8be90f068051dd5397..2a7738af31ac156aa72d9405b6c0345b1c3628a5 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -2784,7 +2784,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadesdvmenus" (core #60991)
+ msgctxt "#52191"
+-msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. Off by default."
++msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. They go out in the form of Dolby Vision that a video would go out in: standard, Low-Latency (without metadata, never brighter than the peak your TV gives for it) or the older HDMI 1.4b signalling. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. The first time the menus go out in another of these forms (for example, a TV input switched to its game mode), you are asked again; unless you answer Yes, they stay out of Dolby Vision in that form only. Off by default."
+ msgstr ""
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+@@ -2877,6 +2877,24 @@ msgctxt "#60439"
+ msgid "Yes: SDR to HDR (not the most faithful)"
+ msgstr ""
+ 
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in standard Dolby Vision for the first time since "Dolby Vision for the menus" was turned on (core #60440). {0}: the seconds before they leave it
++msgctxt "#60440"
++msgid "The menus now go out in standard Dolby Vision for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever standard Dolby Vision is sent, and stay in Dolby Vision in the other forms."
++msgstr ""
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in Dolby Vision Low-Latency for the first time since "Dolby Vision for the menus" was turned on (core #60441). {0}: the seconds before they leave it
++msgctxt "#60441"
++msgid "The menus now go out in Dolby Vision Low-Latency for the first time (a TV input in its game mode, or a display that takes only that form). If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever Low-Latency is sent, and stay in Dolby Vision in the other forms."
++msgstr ""
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in Dolby Vision with the HDMI 1.4b signalling for the first time since "Dolby Vision for the menus" was turned on (core #60442). {0}: the seconds before they leave it
++msgctxt "#60442"
++msgid "The menus now go out in Dolby Vision with the older HDMI 1.4b signalling for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever that signalling is sent, and stay in Dolby Vision in the other forms."
++msgstr ""
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index cabc53c3dd4d331f61d2e43a8e22b58467e010e6..d1b19927bbb4b66ddc378ad06d944ca1a4e535c6 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -2591,8 +2591,8 @@ msgstr "Dolby Vision para los menús"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadesdvmenus" (core #60991)
+ msgctxt "#52191"
+-msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. Off by default."
+-msgstr "Mantiene la tele en Dolby Vision mientras se ven los menús, de modo que un video Dolby Vision empieza, y vuelve a los menús, sin que la tele cambie su modo de imagen. Cualquier otro video (SDR, HDR10, HDR10+, HLG) hace que la tele cambie una vez más al empezar y otra al terminar. Los menús se envían con un brillo fijo (el blanco de 'Brillo de la interfaz y los subtítulos en HDR') y la tele los muestra en su modo de imagen Dolby Vision, que puede verse distinto del SDR. Mientras cambian los menús, el chip gráfico convierte cada fotograma. Se muestra para una tele con Dolby Vision, con los menús a 3840x2160, y para cualquier pantalla en el nivel Experto. Al activarlo, una pregunta te pide confirmar que la imagen se ve bien; si no respondés Sí en 15 segundos vuelve a desactivado por sí solo, así que una imagen negra no necesita control remoto para salir de ella. Viene desactivado."
++msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. They go out in the form of Dolby Vision that a video would go out in: standard, Low-Latency (without metadata, never brighter than the peak your TV gives for it) or the older HDMI 1.4b signalling. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. The first time the menus go out in another of these forms (for example, a TV input switched to its game mode), you are asked again; unless you answer Yes, they stay out of Dolby Vision in that form only. Off by default."
++msgstr "Mantiene la tele en Dolby Vision mientras se ven los menús, de modo que un video Dolby Vision empieza, y vuelve a los menús, sin que la tele cambie su modo de imagen. Cualquier otro video (SDR, HDR10, HDR10+, HLG) hace que la tele cambie una vez más al empezar y otra al terminar. Los menús se envían con un brillo fijo (el blanco de 'Brillo de la interfaz y los subtítulos en HDR') y la tele los muestra en su modo de imagen Dolby Vision, que puede verse distinto del SDR. Mientras cambian los menús, el chip gráfico convierte cada fotograma. Se muestra para una tele con Dolby Vision, con los menús a 3840x2160, y para cualquier pantalla en el nivel Experto. Salen en la forma de Dolby Vision en la que saldría un video: estándar, Low-Latency (sin metadatos, nunca más brillantes que el pico que da tu tele para ello) o la señalización antigua de HDMI 1.4b. Al activarlo, una pregunta te pide confirmar que la imagen se ve bien; si no respondés Sí en 15 segundos vuelve a desactivado por sí solo, así que una imagen negra no necesita control remoto para salir de ella. La primera vez que los menús salen en otra de esas formas (por ejemplo, una entrada de la tele que pasa a su modo juego), se te pregunta de nuevo; si no respondés Sí, se quedan fuera de Dolby Vision solo en esa forma. Viene desactivado."
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row on the Dolby Vision page: whether the menus went out in Dolby Vision before this video (hades.dv.menus)
+@@ -2684,6 +2684,24 @@ msgctxt "#60439"
+ msgid "Yes: SDR to HDR (not the most faithful)"
+ msgstr "Sí: video SDR ampliado a HDR (no es lo más fiel)"
+ 
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in standard Dolby Vision for the first time since "Dolby Vision for the menus" was turned on (core #60440). {0}: the seconds before they leave it
++msgctxt "#60440"
++msgid "The menus now go out in standard Dolby Vision for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever standard Dolby Vision is sent, and stay in Dolby Vision in the other forms."
++msgstr "Los menús salen ahora por primera vez en Dolby Vision estándar. Si la imagen se ve bien, elegí Sí para mantenerlos en Dolby Vision también aquí. Si no, por sí solos en {0} segundos, vuelven a SDR siempre que se envíe Dolby Vision estándar, y siguen en Dolby Vision en las demás formas."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in Dolby Vision Low-Latency for the first time since "Dolby Vision for the menus" was turned on (core #60441). {0}: the seconds before they leave it
++msgctxt "#60441"
++msgid "The menus now go out in Dolby Vision Low-Latency for the first time (a TV input in its game mode, or a display that takes only that form). If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever Low-Latency is sent, and stay in Dolby Vision in the other forms."
++msgstr "Los menús salen ahora por primera vez en Dolby Vision Low-Latency (una entrada de la tele en modo juego, o una pantalla que solo admite esa forma). Si la imagen se ve bien, elegí Sí para mantenerlos en Dolby Vision también aquí. Si no, por sí solos en {0} segundos, vuelven a SDR siempre que se envíe Low-Latency, y siguen en Dolby Vision en las demás formas."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in Dolby Vision with the HDMI 1.4b signalling for the first time since "Dolby Vision for the menus" was turned on (core #60442). {0}: the seconds before they leave it
++msgctxt "#60442"
++msgid "The menus now go out in Dolby Vision with the older HDMI 1.4b signalling for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever that signalling is sent, and stay in Dolby Vision in the other forms."
++msgstr "Los menús salen ahora por primera vez en Dolby Vision con la señalización antigua de HDMI 1.4b. Si la imagen se ve bien, elegí Sí para mantenerlos en Dolby Vision también aquí. Si no, por sí solos en {0} segundos, vuelven a SDR siempre que se envíe esa señalización, y siguen en Dolby Vision en las demás formas."
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index aa4ec4e0c9c0a20b7b8f8003fca35824ea92d50b..50fcd147feba7c88f3177bcdc08cfcf60f2df168 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -2599,8 +2599,8 @@ msgstr "Dolby Vision para los menús"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadesdvmenus" (core #60991)
+ msgctxt "#52191"
+-msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. Off by default."
+-msgstr "Mantiene la tele en Dolby Vision mientras se ven los menús, de modo que un vídeo Dolby Vision empieza, y vuelve a los menús, sin que la tele cambie su modo de imagen. Cualquier otro vídeo (SDR, HDR10, HDR10+, HLG) hace que la tele cambie una vez más al empezar y otra al terminar. Los menús se envían con un brillo fijo (el blanco de 'Brillo de la interfaz y los subtítulos en HDR') y la tele los muestra en su modo de imagen Dolby Vision, que puede verse distinto del SDR. Mientras cambian los menús, el chip gráfico convierte cada fotograma. Se muestra para una tele con Dolby Vision, con los menús a 3840x2160, y para cualquier pantalla en el nivel Experto. Al activarlo, una pregunta te pide confirmar que la imagen se ve bien; si no respondes Sí en 15 segundos vuelve a desactivado por sí solo, así que una imagen negra no necesita mando para salir de ella. Viene desactivado."
++msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. They go out in the form of Dolby Vision that a video would go out in: standard, Low-Latency (without metadata, never brighter than the peak your TV gives for it) or the older HDMI 1.4b signalling. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. The first time the menus go out in another of these forms (for example, a TV input switched to its game mode), you are asked again; unless you answer Yes, they stay out of Dolby Vision in that form only. Off by default."
++msgstr "Mantiene la tele en Dolby Vision mientras se ven los menús, de modo que un vídeo Dolby Vision empieza, y vuelve a los menús, sin que la tele cambie su modo de imagen. Cualquier otro vídeo (SDR, HDR10, HDR10+, HLG) hace que la tele cambie una vez más al empezar y otra al terminar. Los menús se envían con un brillo fijo (el blanco de 'Brillo de la interfaz y los subtítulos en HDR') y la tele los muestra en su modo de imagen Dolby Vision, que puede verse distinto del SDR. Mientras cambian los menús, el chip gráfico convierte cada fotograma. Se muestra para una tele con Dolby Vision, con los menús a 3840x2160, y para cualquier pantalla en el nivel Experto. Salen en la forma de Dolby Vision en la que saldría un vídeo: estándar, Low-Latency (sin metadatos, nunca más brillantes que el pico que da tu tele para ello) o la señalización antigua de HDMI 1.4b. Al activarlo, una pregunta te pide confirmar que la imagen se ve bien; si no respondes Sí en 15 segundos vuelve a desactivado por sí solo, así que una imagen negra no necesita mando para salir de ella. La primera vez que los menús salen en otra de esas formas (por ejemplo, una entrada de la tele que pasa a su modo juego), se te pregunta de nuevo; si no respondes Sí, se quedan fuera de Dolby Vision solo en esa forma. Viene desactivado."
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row on the Dolby Vision page: whether the menus went out in Dolby Vision before this video (hades.dv.menus)
+@@ -2692,6 +2692,24 @@ msgctxt "#60439"
+ msgid "Yes: SDR to HDR (not the most faithful)"
+ msgstr "Sí: vídeo SDR ampliado a HDR (no es lo más fiel)"
+ 
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in standard Dolby Vision for the first time since "Dolby Vision for the menus" was turned on (core #60440). {0}: the seconds before they leave it
++msgctxt "#60440"
++msgid "The menus now go out in standard Dolby Vision for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever standard Dolby Vision is sent, and stay in Dolby Vision in the other forms."
++msgstr "Los menús salen ahora por primera vez en Dolby Vision estándar. Si la imagen se ve bien, elige Sí para mantenerlos en Dolby Vision también aquí. Si no, por sí solos en {0} segundos, vuelven a SDR siempre que se envíe Dolby Vision estándar, y siguen en Dolby Vision en las demás formas."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in Dolby Vision Low-Latency for the first time since "Dolby Vision for the menus" was turned on (core #60441). {0}: the seconds before they leave it
++msgctxt "#60441"
++msgid "The menus now go out in Dolby Vision Low-Latency for the first time (a TV input in its game mode, or a display that takes only that form). If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever Low-Latency is sent, and stay in Dolby Vision in the other forms."
++msgstr "Los menús salen ahora por primera vez en Dolby Vision Low-Latency (una entrada de la tele en modo juego, o una pantalla que solo admite esa forma). Si la imagen se ve bien, elige Sí para mantenerlos en Dolby Vision también aquí. Si no, por sí solos en {0} segundos, vuelven a SDR siempre que se envíe Low-Latency, y siguen en Dolby Vision en las demás formas."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in Dolby Vision with the HDMI 1.4b signalling for the first time since "Dolby Vision for the menus" was turned on (core #60442). {0}: the seconds before they leave it
++msgctxt "#60442"
++msgid "The menus now go out in Dolby Vision with the older HDMI 1.4b signalling for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever that signalling is sent, and stay in Dolby Vision in the other forms."
++msgstr "Los menús salen ahora por primera vez en Dolby Vision con la señalización antigua de HDMI 1.4b. Si la imagen se ve bien, elige Sí para mantenerlos en Dolby Vision también aquí. Si no, por sí solos en {0} segundos, vuelven a SDR siempre que se envíe esa señalización, y siguen en Dolby Vision en las demás formas."
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 5ac590f12f4b75558107739eb5a0043f78cde357..41c3658d0fc95486214ff55f0c7987d7e336aedb 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -2599,8 +2599,8 @@ msgstr "Dolby Vision para los menús"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadesdvmenus" (core #60991)
+ msgctxt "#52191"
+-msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. Off by default."
+-msgstr "Mantiene la tele en Dolby Vision mientras se ven los menús, de modo que un video Dolby Vision empieza, y vuelve a los menús, sin que la tele cambie su modo de imagen. Cualquier otro video (SDR, HDR10, HDR10+, HLG) hace que la tele cambie una vez más al empezar y otra al terminar. Los menús se envían con un brillo fijo (el blanco de 'Brillo de la interfaz y los subtítulos en HDR') y la tele los muestra en su modo de imagen Dolby Vision, que puede verse distinto del SDR. Mientras cambian los menús, el chip gráfico convierte cada fotograma. Se muestra para una tele con Dolby Vision, con los menús a 3840x2160, y para cualquier pantalla en el nivel Experto. Al activarlo, una pregunta te pide confirmar que la imagen se ve bien; si no respondes Sí en 15 segundos vuelve a desactivado por sí solo, así que una imagen negra no necesita control remoto para salir de ella. Viene desactivado."
++msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. They go out in the form of Dolby Vision that a video would go out in: standard, Low-Latency (without metadata, never brighter than the peak your TV gives for it) or the older HDMI 1.4b signalling. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. The first time the menus go out in another of these forms (for example, a TV input switched to its game mode), you are asked again; unless you answer Yes, they stay out of Dolby Vision in that form only. Off by default."
++msgstr "Mantiene la tele en Dolby Vision mientras se ven los menús, de modo que un video Dolby Vision empieza, y vuelve a los menús, sin que la tele cambie su modo de imagen. Cualquier otro video (SDR, HDR10, HDR10+, HLG) hace que la tele cambie una vez más al empezar y otra al terminar. Los menús se envían con un brillo fijo (el blanco de 'Brillo de la interfaz y los subtítulos en HDR') y la tele los muestra en su modo de imagen Dolby Vision, que puede verse distinto del SDR. Mientras cambian los menús, el chip gráfico convierte cada fotograma. Se muestra para una tele con Dolby Vision, con los menús a 3840x2160, y para cualquier pantalla en el nivel Experto. Salen en la forma de Dolby Vision en la que saldría un video: estándar, Low-Latency (sin metadatos, nunca más brillantes que el pico que da tu tele para ello) o la señalización antigua de HDMI 1.4b. Al activarlo, una pregunta te pide confirmar que la imagen se ve bien; si no respondes Sí en 15 segundos vuelve a desactivado por sí solo, así que una imagen negra no necesita control remoto para salir de ella. La primera vez que los menús salen en otra de esas formas (por ejemplo, una entrada de la tele que pasa a su modo juego), se te pregunta de nuevo; si no respondes Sí, se quedan fuera de Dolby Vision solo en esa forma. Viene desactivado."
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row on the Dolby Vision page: whether the menus went out in Dolby Vision before this video (hades.dv.menus)
+@@ -2692,6 +2692,24 @@ msgctxt "#60439"
+ msgid "Yes: SDR to HDR (not the most faithful)"
+ msgstr "Sí: video SDR ampliado a HDR (no es lo más fiel)"
+ 
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in standard Dolby Vision for the first time since "Dolby Vision for the menus" was turned on (core #60440). {0}: the seconds before they leave it
++msgctxt "#60440"
++msgid "The menus now go out in standard Dolby Vision for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever standard Dolby Vision is sent, and stay in Dolby Vision in the other forms."
++msgstr "Los menús salen ahora por primera vez en Dolby Vision estándar. Si la imagen se ve bien, elige Sí para mantenerlos en Dolby Vision también aquí. Si no, por sí solos en {0} segundos, vuelven a SDR siempre que se envíe Dolby Vision estándar, y siguen en Dolby Vision en las demás formas."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in Dolby Vision Low-Latency for the first time since "Dolby Vision for the menus" was turned on (core #60441). {0}: the seconds before they leave it
++msgctxt "#60441"
++msgid "The menus now go out in Dolby Vision Low-Latency for the first time (a TV input in its game mode, or a display that takes only that form). If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever Low-Latency is sent, and stay in Dolby Vision in the other forms."
++msgstr "Los menús salen ahora por primera vez en Dolby Vision Low-Latency (una entrada de la tele en modo juego, o una pantalla que solo admite esa forma). Si la imagen se ve bien, elige Sí para mantenerlos en Dolby Vision también aquí. Si no, por sí solos en {0} segundos, vuelven a SDR siempre que se envíe Low-Latency, y siguen en Dolby Vision en las demás formas."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades: text of the question when the menus go out in Dolby Vision with the HDMI 1.4b signalling for the first time since "Dolby Vision for the menus" was turned on (core #60442). {0}: the seconds before they leave it
++msgctxt "#60442"
++msgid "The menus now go out in Dolby Vision with the older HDMI 1.4b signalling for the first time. If the picture is right, choose Yes to keep them in Dolby Vision here too. Otherwise, by themselves in {0} seconds, they go back to SDR whenever that signalling is sent, and stay in Dolby Vision in the other forms."
++msgstr "Los menús salen ahora por primera vez en Dolby Vision con la señalización antigua de HDMI 1.4b. Si la imagen se ve bien, elige Sí para mantenerlos en Dolby Vision también aquí. Si no, por sí solos en {0} segundos, vuelven a SDR siempre que se envíe esa señalización, y siguen en Dolby Vision en las demás formas."
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index aa048697a8d5cf85f36f4e58e09131475c2ede86..4fc210b6a1252828bd28efa0d486e19113cf4536 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3919,6 +3919,18 @@
+         </dependencies>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: the Dolby Vision signals that the user kept the menus in (1 Standard, 2 Low-Latency, 4 the
++           HDMI 1.4b signalling) and, times 16, those that they did not (xbmc/windowing/gbm/DVMenusKeep.h;
++           never shown). 1: Standard, the only signal that they went out in before -->
++      <setting id="videoscreen.hadesdvmenuskept" type="integer">
++        <requirement>HAVE_GBM</requirement>
++        <level>4</level>
++        <default>1</default>
++        <constraints>
++          <minimum>0</minimum>
++          <maximum>119</maximum>
++        </constraints>
++      </setting>
+       <!-- Hades: an SDR video goes out in Dolby Vision with the menus (xbmc/windowing/gbm/DVMenus.h,
+            CDVMenus::CarriesSdr()); Expert, off by default -->
+       <setting id="videoscreen.hadesdvsdrvideo" type="boolean" label="60430" help="60431">
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 7da295697d789c99a4ef16199a3f3a8ccfbb68b4..d7f156026201f60dcff94b0b37d6709ee316a326 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -341,6 +341,7 @@ constexpr std::string_view HADES_RESET[] = {
+     // System > Dolby Vision
+     "videoscreen.hadesdvnative",
+     "videoscreen.hadesdvmenus",
++    "videoscreen.hadesdvmenuskept",
+     "videoscreen.hadesdvsdrvideo",
+     "videoscreen.hadesdvsdrexpand",
+     "videoscreen.hadesdvlowlatency",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index a1f26bc0ed056195585a7234a24e507d7301316a..4e2b94adbf62ed4815d4fb872bdf116a10cb9ce0 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -543,6 +543,9 @@ public:
+   //! display asks for it (TVs of 2016); off by default, from the next video
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVHDMI14B = "videoscreen.hadesdvhdmi14b";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVMENUS = "videoscreen.hadesdvmenus";
++  //! Hades: the Dolby Vision signals that the user kept the menus in, and those that they did not
++  //! (CDVMenusKeep; never shown)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVMENUSKEPT = "videoscreen.hadesdvmenuskept";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDRVIDEO = "videoscreen.hadesdvsdrvideo";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDREXPAND = "videoscreen.hadesdvsdrexpand";
+   //! Hades: a short notice with the mode a video plays in, when it has started; off by default
+diff --git a/xbmc/windowing/gbm/DVMenus.h b/xbmc/windowing/gbm/DVMenus.h
+index 6f6bf09e24c23446e2f07b24be3d457cac46fab3..7536b43ed97c42bd02ecd0f3b58da53ecf2aabc3 100644
+--- a/xbmc/windowing/gbm/DVMenus.h
++++ b/xbmc/windowing/gbm/DVMenus.h
+@@ -37,7 +37,9 @@ namespace GBM
+  * Low-Latency, which the display shows as it is sent, with none: the GUI as it is drawn, its white within
+  * the peak of the display's Low-Latency target (LowLatencyWhite()). A video, or an SDR video that they
+  * carry, takes the output from them only in the signal that they hold it in; one in another signal (its
+- * settings are read again as it starts) ends them, and they come back in its signal after it.
++ * settings are read again as it starts) ends them, and they come back in its signal after it. The user is
++ * asked to keep them in each signal the first time that they go out in it (CDVMenusKeep); in one where the
++ * answer was not yes they do not go out (Why::NOT_KEPT).
+  *
+  * An SDR video (no HDR, not 3D, not of BT.2020 primaries) may go out with them as well
+  * (videoscreen.hadesdvsdrvideo, Expert, off by default; CarriesSdr()): Kodi's GLES renderer draws its pictures
+@@ -73,6 +75,8 @@ public:
+     LOOK, //!< a hot-plug event of the display came, and it has not been looked at since
+     FAILED, //!< they failed, and the wait before they are tried again is not over
+     SDR_OFF, //!< an SDR video goes out with them, and the setting for that is turned off
++    //! Hades: the user did not keep them in the signal that they go out in (CDVMenusKeep::Refused())
++    NOT_KEPT,
+   };
+ 
+   struct State
+@@ -94,6 +98,9 @@ public:
+     //! an SDR video goes out with them (CarriesSdr()), and whether the setting for that is on
+     bool sdrVideo = false;
+     bool sdrSetting = false;
++    //! the user did not keep them in the signal that they hold the output in (while they go out) or that a
++    //! video would go out in now (before they start)
++    bool refused = false;
+   };
+ 
+   //! Whether they may start now (asked while they are off), and else the first reason
+@@ -121,6 +128,8 @@ public:
+       return Why::WINDOW;
+     if (!s.signal)
+       return Why::SIGNAL;
++    if (s.refused)
++      return Why::NOT_KEPT;
+     if (!s.possible)
+       return Why::DISPLAY;
+     if (waiting)
+@@ -143,6 +152,8 @@ public:
+       return Why::SETTING;
+     if (s.nativeOff)
+       return Why::NATIVE_OFF;
++    if (s.refused)
++      return Why::NOT_KEPT;
+     if (s.sdrVideo && !s.sdrSetting)
+       return Why::SDR_OFF;
+     if (s.asleep)
+@@ -163,6 +174,7 @@ public:
+     //! the video's output was in the signal that they go out in now (Low-Latency: with a target that can be
+     //! used for them), not HDR over the tunnel
+     bool signal = false;
++    bool refused = false; //!< the user did not keep them in that signal (State::refused)
+     bool live = false; //!< its transport is on the output
+     bool window = false; //!< 3840x2160 in an 8-bit surface: the video's, which the menus keep
+     //! the mode that Kodi goes back to after the video (or the mode on the output, where none is set)
+@@ -176,7 +188,8 @@ public:
+   //! Whether a native video that ends hands the output back to the menus, instead of restoring it
+   static bool AfterVideo(const After& a, bool waiting)
+   {
+-    return a.setting && !a.nativeOff && a.signal && a.live && a.window && a.modeAfter && !a.asleep &&
++    return a.setting && !a.nativeOff && a.signal && !a.refused && a.live && a.window && a.modeAfter &&
++           !a.asleep &&
+            !a.regions && !a.hotplug && !waiting;
+   }
+ 
+@@ -290,6 +303,9 @@ public:
+       case Why::FAILED:
+         return "they failed, and are tried again later (after 30 s, then after 5 minutes, then when the "
+                "display changes or the setting is turned off and on)";
++      case Why::NOT_KEPT:
++        return "the user did not keep them in Dolby Vision in this signal (the answer to the question for it "
++               "was not yes); turning the setting off and on asks again";
+       case Why::SDR_OFF:
+         return "SDR videos in Dolby Vision was turned off while an SDR video went out with them: the video "
+                "goes out in SDR";
+diff --git a/xbmc/windowing/gbm/DVMenusKeep.h b/xbmc/windowing/gbm/DVMenusKeep.h
+index 235189f0adc29a31d1cec1d9d60e12e5c6d00623..f90db0e28e57597e6458711e0b0e261abaa7a385 100644
+--- a/xbmc/windowing/gbm/DVMenusKeep.h
++++ b/xbmc/windowing/gbm/DVMenusKeep.h
+@@ -36,6 +36,14 @@ namespace GBM
+  * before, and say why in the log. A setting that is on when Kodi starts is not asked about: it was
+  * kept before, or set by hand in guisettings.xml.
+  *
++ * Hades: the menus go out in the Dolby Vision signal that a video would (Standard, Low-Latency, the
++ * HDMI 1.4b signalling: CDVMenus), and a display that takes one well may take another badly (a TV
++ * input switched to its game mode takes only Low-Latency). So the answer is kept for the signal that
++ * it was given in (videoscreen.hadesdvmenuskept: Kept(), Refused()); the first time the menus go out
++ * in a signal that has no answer, the same question is asked for it (NewSignal()), and anything but
++ * a yes keeps them out of that signal only: the setting stays on for the others. Turning the setting
++ * on starts from no answer at all, which also clears a signal that they were not kept in.
++ *
+  * Only what is decided is here, with nothing of Kodi in it, so that it can be tested by itself.
+  */
+ class CDVMenusKeep
+@@ -52,6 +60,50 @@ public:
+   //! the countdown of the question, as that of Kodi's own for the resolution is 15 s
+   static constexpr unsigned int ASK_SECONDS = 15;
+ 
++  //! Hades: the bits of videoscreen.hadesdvmenuskept: the signals that the menus were kept in, and,
++  //! shifted by REFUSED_SHIFT, those that they were not. The default, STANDARD: the only signal that
++  //! they went out in before, where a setting that is on was kept.
++  static constexpr int STANDARD = 1;
++  static constexpr int LOW_LATENCY = 2;
++  static constexpr int HDMI14B = 4;
++  static constexpr int REFUSED_SHIFT = 4;
++  //! the largest value of the setting (every signal kept and not kept)
++  static constexpr int MASK_MAX = (STANDARD | LOW_LATENCY | HDMI14B) * ((1 << REFUSED_SHIFT) + 1);
++
++  //! the user kept them in this signal (one of the bits above; 0, no signal: never)
++  static bool Kept(int mask, int signal) { return signal && (mask & signal) == signal; }
++  //! ... did not keep them in it: they do not go out in it (CDVMenus::Why::NOT_KEPT)
++  static bool Refused(int mask, int signal)
++  {
++    return signal && ((mask >> REFUSED_SHIFT) & signal) == signal;
++  }
++  //! they go out in this signal, and it has no answer yet: the question is asked for it
++  static bool Asks(int mask, int signal)
++  {
++    return signal && !Kept(mask, signal) && !Refused(mask, signal);
++  }
++  //! The bits after an answer given in this signal. For the setting turned on, a yes keeps them in
++  //! this signal alone (anything else turns the setting off, and the bits stay); for a new signal, a
++  //! yes adds it to those kept, and anything else to those not kept.
++  static int AfterAnswer(int mask, int signal, bool forSignal, bool yes)
++  {
++    if (!signal)
++      return mask;
++    if (!forSignal)
++      return yes ? signal : mask;
++    // (the bits of the signals only: a value with others in it, written by hand, still gives one that
++    // the setting takes)
++    const int refused = signal << REFUSED_SHIFT;
++    return (yes ? (mask | signal) & ~refused : (mask & ~signal) | refused) & MASK_MAX;
++  }
++  //! for the log
++  static const char* SignalName(int signal)
++  {
++    return signal == LOW_LATENCY ? "Dolby Vision Low-Latency"
++           : signal == HDMI14B   ? "Dolby Vision with the HDMI 1.4b signalling"
++                                 : "standard Dolby Vision";
++  }
++
+   enum class Step
+   {
+     NOTHING, //!< go on
+@@ -90,6 +142,7 @@ public:
+       if (m_state == State::IDLE)
+       {
+         m_state = State::ARMED;
++        m_forSignal = false;
+         m_armedAt = nowMs;
+         m_notShownSince = 0;
+         m_hasNotShown = false;
+@@ -98,8 +151,24 @@ public:
+     // (turned off while the question is up: the question goes on, and what it comes to is moot)
+   }
+ 
++  //! Hades: the menus went out, and a frame of them reached the display, in a signal that has no
++  //! answer (Asks()): armed as when the setting is turned on, for that signal. Nothing changes while
++  //! a question is armed or asked: that of the setting turned on is for the same signal.
++  void NewSignal(int64_t nowMs)
++  {
++    if (m_state != State::IDLE)
++      return;
++    m_state = State::ARMED;
++    m_forSignal = true;
++    m_armedAt = nowMs;
++    m_notShownSince = 0;
++    m_hasNotShown = false;
++  }
++
+   bool Armed() const { return m_state == State::ARMED; }
+   bool Asking() const { return m_state == State::ASKING; }
++  //! Hades: what is armed or asked is for a new signal (NewSignal()), not for the setting turned on
++  bool ForSignal() const { return m_forSignal; }
+ 
+   Step Next(const Input& in)
+   {
+@@ -180,6 +249,7 @@ private:
+   State m_state = State::IDLE;
+   bool m_known = false;
+   bool m_setting = false;
++  bool m_forSignal = false;
+   int64_t m_armedAt = 0;
+   bool m_hasNotShown = false;
+   int64_t m_notShownSince = 0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 0b3f371e5b102b02553b6b491e770241fa98ea5d..324d7b491204e7ec5c2e727d92aa5e821aa88899 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -10320,8 +10320,13 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)
+   s.regions = DVMenusPartialRedraws();
+   s.sdrVideo = m_dvMenusSdr;
+   s.sdrSetting = DVMenusSdrSetting();
++  // Hades: ... and whether the user did not keep them in the signal that they hold the output in
++  // (CDVMenusKeep::Refused())
+   if (!forStart)
++  {
++    s.refused = CDVMenusKeep::Refused(DVMenusKeptMask(), DVMenusHeldSignalBit());
+     return s;
++  }
+   const auto& components = CServiceBroker::GetAppComponents();
+   const auto player = components.GetComponent<CApplicationPlayer>();
+   s.video = (player && (player->IsPlayingVideo() || player->IsPlayingGame())) || m_dvRendererNative ||
+@@ -10337,7 +10342,13 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)
+              GetOutputBitDepth() == 8 && m_renderableType == EGL_OPENGL_ES3_BIT;
+   // Hades: in the signal that a video would go out in now: Standard and the HDMI 1.4b signalling with metadata,
+   // Low-Latency without, where its target can be used for them
+-  s.signal = NativeDVSignal() != DV_DISPLAY::Signal::LOW_LATENCY || DVMenusLowLatencyMapping(nullptr);
++  const DV_DISPLAY::Signal signal = NativeDVSignal();
++  s.signal = signal != DV_DISPLAY::Signal::LOW_LATENCY || DVMenusLowLatencyMapping(nullptr);
++  // ... and whether the user did not keep them in it
++  s.refused = CDVMenusKeep::Refused(DVMenusKeptMask(),
++                                    signal == DV_DISPLAY::Signal::LOW_LATENCY ? CDVMenusKeep::LOW_LATENCY
++                                    : signal == DV_DISPLAY::Signal::HDMI14B   ? CDVMenusKeep::HDMI14B
++                                                                              : CDVMenusKeep::STANDARD);
+   // (asked last, by DVMenusUpdate(): SupportsNativeDVOutput() logs what changes in it)
+   s.possible = true;
+   return s;
+@@ -10443,17 +10454,34 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+   const bool setting = DVMenusSetting();
+   const bool wasArmed = m_dvMenusKeep.Armed();
+   m_dvMenusKeep.Observe(setting, nowMs);
++  // Hades: the signal that the menus hold the output in (CDVMenusKeep: each signal is kept on its own)
++  const int signal = m_dvMenus ? DVMenusHeldSignalBit() : 0;
+   if (!wasArmed && m_dvMenusKeep.Armed())
++  {
+     CLog::Log(
+         LOGINFO,
+         "DVBridge: Dolby Vision for the menus was turned on: once the menus go out, the user is "
+         "asked to keep it, and it goes back to off unless they say yes");
++    // (Hades: from no answer: kept in no signal, and not kept in none)
++    DVMenusSetKept(0);
++  }
++  // Hades: ... or the menus went out in a signal that has no answer (a display or a setting changed since
++  // the setting was turned on): the question is asked for that signal
++  else if (setting && signal && m_dvMenusShown && !m_dvMenusKeep.Armed() &&
++           CDVMenusKeep::Asks(DVMenusKeptMask(), signal))
++  {
++    m_dvMenusKeep.NewSignal(nowMs);
++    CLog::Log(LOGINFO,
++              "DVBridge: the menus go out in {}, which they were not kept in yet: once they have shown "
++              "for a moment, the user is asked to keep them in it, and they leave it unless they say yes",
++              CDVMenusKeep::SignalName(signal));
++  }
+   if (!m_dvMenusKeep.Armed())
+     return;
+ 
+   CDVMenusKeep::Input in;
+   in.setting = setting;
+-  in.live = m_dvMenus && m_dvMenusShown;
++  in.live = m_dvMenus && m_dvMenusShown && CDVMenusKeep::Asks(DVMenusKeptMask(), signal);
+   in.liveForMs =
+       in.live
+           ? std::chrono::duration_cast<std::chrono::milliseconds>(now - m_dvMenusShownAt).count()
+@@ -10481,6 +10509,17 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+           CDVMenusKeep::ARMED_MAX_MS / 60000);
+       return;
+     case CDVMenusKeep::Step::REVERT_NOT_SHOWN:
++      // Hades: for a new signal, they are not kept in it; the setting stays on for the others
++      if (m_dvMenusKeep.ForSignal())
++      {
++        CLog::Log(LOGWARNING,
++                  "DVBridge: the menus are not kept in {}: the question could not be shown for {} s "
++                  "(another dialog stayed open); they leave it, and go on in Dolby Vision in the signals "
++                  "that they were kept in",
++                  CDVMenusKeep::SignalName(signal), CDVMenusKeep::NOT_SHOWN_MAX_MS / 1000);
++        DVMenusSetKept(CDVMenusKeep::AfterAnswer(DVMenusKeptMask(), signal, true, false));
++        return;
++      }
+       CLog::Log(LOGWARNING,
+                 "DVBridge: Dolby Vision for the menus is not kept: the question could not be shown "
+                 "for {} "
+@@ -10495,6 +10534,9 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+       }
+       return;
+     case CDVMenusKeep::Step::ASK:
++      // (Hades: the signal that it is put for: DVMenusAskKeep())
++      m_dvMenusKeepSignal = signal;
++      m_dvMenusKeepForSignal = m_dvMenusKeep.ForSignal();
+       break;
+   }
+ 
+@@ -10545,9 +10587,17 @@ void CWinSystemGbmGLESContext::DVMenusAskKeep()
+     return;
+   }
+ 
+-  std::string text = CGUIUtils::GetHadesString(60992, 52196);
++  // Hades: for a signal that they were not kept in yet, the question names it (DVMenusKeepStep())
++  const int signal = m_dvMenusKeepSignal;
++  const bool forSignal = m_dvMenusKeepForSignal;
++  const int forSignalText = signal == CDVMenusKeep::LOW_LATENCY ? 60441
++                            : signal == CDVMenusKeep::HDMI14B   ? 60442
++                                                                : 60440;
++  std::string text = forSignal ? CGUIUtils::GetHadesString(forSignalText, forSignalText)
++                               : CGUIUtils::GetHadesString(60992, 52196);
+   StringUtils::Replace(text, "{0}", std::to_string(CDVMenusKeep::ASK_SECONDS));
+-  CLog::Log(LOGINFO, "DVBridge: the user is asked to keep Dolby Vision for the menus ({} s)",
++  CLog::Log(LOGINFO, "DVBridge: the user is asked to keep Dolby Vision for the menus{} ({} s)",
++            forSignal ? StringUtils::Format(" in {}", CDVMenusKeep::SignalName(signal)) : std::string(),
+             CDVMenusKeep::ASK_SECONDS);
+   // (the default button is "No": a dialog that something else closes answers no, and only a press
+   // of "Yes" keeps the setting)
+@@ -10569,8 +10619,34 @@ void CWinSystemGbmGLESContext::DVMenusAskKeep()
+                      : answer == HELPERS::DialogResponse::CHOICE_NO
+                          ? "no, Back, or the time ran out"
+                          : "no answer: the dialog was closed by something else";
++  // Hades: for a new signal, a yes keeps them in it too, and anything else keeps them out of it only
++  // (CDVMenusKeep::AfterAnswer()); the setting stays as it is
++  if (forSignal)
++  {
++    if (!on)
++      CLog::Log(LOGINFO,
++                "DVBridge: Dolby Vision for the menus was turned off meanwhile ({}): nothing to keep",
++                what);
++    else if (yes)
++      CLog::Log(LOGINFO, "DVBridge: the menus are kept in {} too: the user said yes",
++                CDVMenusKeep::SignalName(signal));
++    else
++      CLog::Log(LOGWARNING,
++                "DVBridge: the menus are not kept in {} ({}): they leave it, and go out in SDR whenever "
++                "it is sent; in the signals that they were kept in they go on in Dolby Vision (turning "
++                "the setting off and on asks again)",
++                CDVMenusKeep::SignalName(signal), what);
++    if (on)
++      DVMenusSetKept(CDVMenusKeep::AfterAnswer(DVMenusKeptMask(), signal, true, yes));
++    return;
++  }
+   if (yes)
++  {
+     CLog::Log(LOGINFO, "DVBridge: Dolby Vision for the menus is kept: the user said yes");
++    // (Hades: in the signal that it was asked in; the first time that they go out in another one, the
++    // user is asked again)
++    DVMenusSetKept(CDVMenusKeep::AfterAnswer(DVMenusKeptMask(), signal, false, true));
++  }
+   else if (off)
+   {
+     CLog::Log(
+@@ -10590,6 +10666,38 @@ void CWinSystemGbmGLESContext::DVMenusAskKeep()
+         what);
+ }
+ 
++int CWinSystemGbmGLESContext::DVMenusKeptMask() const
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  return settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT)
++             ? std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT), 0,
++                          CDVMenusKeep::MASK_MAX)
++             : CDVMenusKeep::STANDARD;
++}
++
++void CWinSystemGbmGLESContext::DVMenusSetKept(int mask)
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings || !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT) ||
++      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT) == mask)
++    return;
++  settings->SetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT, mask);
++  if (!settings->Save())
++    CLog::Log(LOGWARNING, "DVBridge: the settings could not be saved with the signals that the menus "
++                          "are kept in");
++}
++
++int CWinSystemGbmGLESContext::DVMenusHeldSignalBit() const
++{
++  if (!m_outputHandover.HoldsOutput() || m_outputHandover.HeldHdr10Tunnel())
++    return 0;
++  return m_outputHandover.HeldLowLatency() ? CDVMenusKeep::LOW_LATENCY
++         : m_outputHandover.HeldHdmi14b()  ? CDVMenusKeep::HDMI14B
++                                           : CDVMenusKeep::STANDARD;
++}
++
+ bool CWinSystemGbmGLESContext::DVMenusLowLatencyMapping(dvbridge_hdr10_mapping* mapping,
+                                                         bool* manual) const
+ {
+@@ -10851,6 +10959,7 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+   a.nativeOff = s.nativeOff;
+   a.asleep = s.asleep;
+   a.regions = s.regions;
++  a.refused = s.refused; // (Hades: the video's signal, which they hold the output in)
+   // Hades: in the signal of the video, where it is the one that the menus go out in now (Low-Latency: with a
+   // target that can be used for them)
+   a.signal = !m_outputHandover.HeldHdr10Tunnel() && HeldSignalIsNow() &&
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index bbd83a3b3d33fcf384e2199140334c68977a78e1..b94826793b5d2669a14d9852a8a8c45e271530a2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1500,6 +1500,16 @@ private:
+   std::chrono::steady_clock::time_point m_dvMenusKeepAt{};
+   void DVMenusKeepStep();
+   void DVMenusAskKeep();
++  //! Hades: the signal that the question is put for, and whether it is for a new signal
++  //! (CDVMenusKeep::NewSignal()): DVMenusKeepStep() sets them before it posts DVMenusAskKeep()
++  int m_dvMenusKeepSignal = 0;
++  bool m_dvMenusKeepForSignal = false;
++  //! Hades: videoscreen.hadesdvmenuskept (CDVMenusKeep::Kept(), Refused()), and set (and saved)
++  int DVMenusKeptMask() const;
++  void DVMenusSetKept(int mask);
++  //! Hades: the signal that native output holds the output in, as a bit of CDVMenusKeep (0: none, or
++  //! HDR over the tunnel)
++  int DVMenusHeldSignalBit() const;
+   void DVMenusUpdate();
+   CDVMenus::State DVMenusState(bool forStart);
+   //! Hades: the mapping of Low-Latency for the menus: the display's target (DVLowLatencyTarget()), with the
