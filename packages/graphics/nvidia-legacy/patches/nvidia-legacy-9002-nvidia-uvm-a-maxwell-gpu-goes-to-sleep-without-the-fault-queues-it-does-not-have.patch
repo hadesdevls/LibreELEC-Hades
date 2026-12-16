@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:37:39 +0000
+Subject: [PATCH] nvidia-uvm: a Maxwell GPU goes to sleep without the fault
+ queues it does not have
+
+With NVreg_PreserveVideoMemoryAllocations=1, a suspend writes "suspend"
+to /proc/driver/nvidia/suspend, and nvidia calls uvm_suspend() when
+nvidia-uvm is loaded (CUDA and NVDEC users load it, Kodi among them).
+uvm_suspend() flushes the bottom-half queue of every GPU that UVM holds,
+but uvm_parent_gpu_init_isr() creates that queue, and the kill-channel
+queue, only for a GPU that handles replayable faults. A Maxwell GPU does
+not (replayable_faults_supported is false in uvm_maxwell.c), so on a
+GeForce GTX 900 the queue is still all zeroes and nv_kthread_q_flush()
+follows its NULL list head with the queue's spinlock held and interrupts
+off:
+
+  BUG: kernel NULL pointer dereference, address: 0000000000000000
+  RIP: 0010:_raw_q_schedule+0x31/0xa0 [nvidia_uvm]
+   nv_kthread_q_flush+0x7f/0x140 [nvidia_uvm]
+   uvm_suspend.isra.0+0xa2/0x1b0 [nvidia_uvm]
+   nv_uvm_suspend+0x33/0x60 [nvidia]
+   nv_procfs_write_suspend+0x116/0x1a0 [nvidia]
+
+The writer dies, nv_pmops_suspend() then returns -EIO, the PC does not
+sleep, and the CPU that took the oops is left with interrupts off.
+
+uvm_suspend() now skips both queues of a GPU that does not handle
+replayable faults, as uvm_va_space_destroy() already does before it
+flushes the same queues (non-replayable fault handling is only set up
+inside the same branch of uvm_parent_gpu_init_isr(), which the assertion
+states). uvm_resume() resynchronises the replayable fault buffer only
+where there is one, as uvm_suspend() flushes it only there: on Maxwell
+that call reached the "unsupported" fault-buffer and MMU stubs, which do
+nothing in a release build but assert in a debug one.
+
+Pascal and Volta handle replayable faults, so nothing changes for them.
+The same unguarded flush is in the uvm_global.c of driver 620, which
+supports only Turing and later GPUs, all of which handle replayable
+faults; it is not reached there.
+
+The problem is NVIDIA/open-gpu-kernel-modules issue #1212 (a Quadro
+M1000M), and the idea of skipping the flush comes from pull request
+#1340 there, by tarik (tarik0). The trace above is from a GeForce GTX
+960 with driver 580.196.11 and Linux 7.4, reported by Nullpntr1337 in
+LibreELEC Hades issue #62, who also sent the same guard of the flush
+(LibreELEC Hades pull request #65).
+
+nvidia-uvm is under the MIT licence in the header of uvm_global.c; this
+change is under the same terms.
+---
+ kernel/nvidia-uvm/uvm_global.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/nvidia-uvm/uvm_global.c b/kernel/nvidia-uvm/uvm_global.c
+index 7786d20..0a44240 100644
+--- a/kernel/nvidia-uvm/uvm_global.c
++++ b/kernel/nvidia-uvm/uvm_global.c
+@@ -329,6 +329,16 @@ static NV_STATUS uvm_suspend(void)
+ 
+         uvm_parent_gpu_set_isr_suspended(gpu->parent, true);
+ 
++        // uvm_parent_gpu_init_isr() creates the bottom-half and kill-channel
++        // queues only for a GPU that handles replayable faults. A Maxwell GPU
++        // does not, and nv_kthread_q_flush() of a queue that was never
++        // initialized follows its NULL list head with the queue's spinlock
++        // held. Skip such a GPU, as uvm_va_space_destroy() does.
++        if (!gpu->parent->isr.replayable_faults.handling) {
++            UVM_ASSERT(!gpu->parent->isr.non_replayable_faults.handling);
++            continue;
++        }
++
+         nv_kthread_q_flush(&gpu->parent->isr.bottom_half_q);
+ 
+         if (gpu->parent->isr.non_replayable_faults.handling)
+@@ -383,8 +393,10 @@ static NV_STATUS uvm_resume(void)
+         gpu = uvm_gpu_get(gpu_id);
+ 
+         // Bring the fault buffer software state back in sync with the
+-        // hardware state.
+-        uvm_parent_gpu_fault_buffer_resume(gpu->parent);
++        // hardware state. Only a GPU that handles replayable faults has one,
++        // as in uvm_suspend().
++        if (gpu->parent->replayable_faults_supported)
++            uvm_parent_gpu_fault_buffer_resume(gpu->parent);
+ 
+         uvm_parent_gpu_set_isr_suspended(gpu->parent, false);
+ 
