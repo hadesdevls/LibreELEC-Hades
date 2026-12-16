@@ -18,8 +18,9 @@
 #   6  mutations of installer-bootmenus that the checks above must catch (9)
 #   7  the installer's two functions of the boot menus on the fake medium (12; 13 with the look of the menu)
 #   8  the install steps of the installer against the stubs: every failure ends in "Install Failed" with nothing
-#      written after it, and only a run of every step ends in "Install Complete" (15), and mutations of the installer
-#      that they must catch (7)
+#      written after it, and only a run of every step ends in "Install Complete"; only the disk listed in the menu, and
+#      kept as it was listed, is written, and a disk that something is built on is not offered (29); and mutations of
+#      the installer that they must catch (18)
 # usage: boot_test.sh <installer scripts folder> <busybox> <menus folder: EFI_BOOT_grub.cfg, syslinux.cfg> <work folder,
 #        empty> <1: the medium carries the look of the boot menu (EFI/BOOT/hades, hades), 0: not>
 # Output: "ok   <n> ..." and "FAIL <n> ..." lines, then "RESULT pass=<n> fail=<n>".
@@ -227,8 +228,11 @@ stub dd ''
 # parted keeps the partitions that it makes in $E/table (number, first and last sector; a disk of 2400000 sectors of
 # 512 bytes), and prints them in bytes; the kernel's view of them is $E/sys/class/block/devN (start and size in units
 # of 512 bytes), which partprobe gives it (kernel-table) unless the kernel cannot take the table (stale: it keeps those
-# of an old one), or takes it late (late: at the first wait)
+# of an old one), or takes it late (late: at the first wait); swapmid: another disk in the place of the one chosen once
+# the new label is written
 stub parted 'case "$*" in
+  *mklabel*)
+    case " $STUBFAIL " in *" swapmid "*) echo 9 > "$E/sys/block/dev/diskseq" ;; esac ;;
   *mkpart*)
     for a; do s=$e; e=$a; done
     [ "$e" -lt 0 ] && e=$((2400000 + e))
@@ -245,7 +249,8 @@ case " $STUBFAIL " in *" swaplate "*) echo 9 > "$E/sys/block/dev/diskseq" ;; esa
 printf '#!%s sh\n[ -f "$E/table" ] || exit 0\nwhile read -r n s e; do mkdir -p "$E/sys/class/block/dev$n"; echo $s > "$E/sys/class/block/dev$n/start"; echo $((e - s + 1)) > "$E/sys/class/block/dev$n/size"; done < "$E/table"\n' \
   "$BB" > "$E/kernel-table"
 chmod 0755 "$E/kernel-table"
-stub mkfs.vfat ''
+# (swapfs: another disk in the place of the one chosen while its system partition is formatted)
+stub mkfs.vfat 'case " $STUBFAIL " in *" swapfs "*) echo 9 > "$E/sys/block/dev/diskseq" ;; esac'
 stub dosfslabel ''
 stub mke2fs ''
 stub tune2fs ''
@@ -273,7 +278,8 @@ mkinst() {
   {
     sed -n -e '/^dbglg() {/,/^}/p' -e '/^msg_progress_install() {/,/^}/p' -e '/^hades_fail() {/,/^}/p' \
       -e '/^hades_wait_block() {/,/^}/p' -e '/^hades_disk_chosen() {/,/^}/p' -e '/^hades_same_disk() {/,/^}/p' \
-      -e '/^hades_table_seen() {/,/^}/p' \
+      -e '/^hades_table_seen() {/,/^}/p' -e '/^hades_disk_id() {/,/^}/p' -e '/^hades_disk_held() {/,/^}/p' \
+      -e '/^hades_still_disk() {/,/^}/p' \
       -e '/^hades_prepare_boot() {/,/^}/p' -e '/^hades_install_boot() {/,/^}/p' "$1"
     echo 'run_steps() {'
     sed -n -e '/^  # start the progress bar/,/^}/p' "$1"
@@ -284,6 +290,9 @@ TMPDIR=$F/tmp; LOGFILE=$F/tmp/install.log; IMAGE_KERNEL=KERNEL; IMAGE_SYSTEM=SYS
 INSTALL_DEVICE=\$DEV; PART1=1; PART2=2; BACKTITLE=t; PRODUCT_NAME="LibreELEC Hades"
 PARTSIZE_SYSTEM=1024; PARTSIZE_SYSTEM_OFFSET=8192; DISKLABEL_SYSTEM=System; DISKLABEL_STORAGE=Storage
 . $E/steps.sh
+# (the menu: the disk as it is listed; swapmenu: another disk or card in its place while the menu is open)
+HADES_DEVICE_IDS=" \$DEV=\$(hades_disk_id \$DEV)"
+case " \$STUBFAIL " in *" swapmenu "*) echo 6 > $E/sys/block/dev/diskseq ;; esac
 hades_disk_chosen || exit 8
 # (swapped: another disk in the place of the one chosen, while the questions are asked)
 case " \$STUBFAIL " in *" swapped "*) echo 8 > $E/sys/block/dev/diskseq ;; esac
@@ -298,6 +307,9 @@ steps() {
   mkdir -p "$E/disk" "$F/tmp" "$E/sys/block/dev/queue" "$E/sys/class/block/dev1" "$E/sys/class/block/dev2"
   : > "$E/disk/dev"
   echo 7 > "$E/sys/block/dev/diskseq"
+  echo 2400000 > "$E/sys/block/dev/size"
+  # (a kernel that gives no disk sequence number)
+  [ -n "${NOSEQ:-}" ] && rm -f "$E/sys/block/dev/diskseq"
   # (what the kernel has of the table of before: other partitions)
   echo 2048 > "$E/sys/class/block/dev1/start"; echo 1048576 > "$E/sys/class/block/dev1/size"
   echo 1050624 > "$E/sys/class/block/dev2/start"; echo 1000000 > "$E/sys/class/block/dev2/size"
@@ -363,6 +375,36 @@ section8() {
   steps swaplate swaplate 1 1 0
   { failed "new partition table of the disk chosen" && ! called mkfs.vfat; } &&
     ok "8 another disk once the table is written: nothing formatted" || bad "8 swapped late: $BOX"
+  # (the disk listed in the menu, and kept as it was listed: another one put in its place while the menu is open, while
+  # the old one is being wiped, or while it is being formatted, gets nothing)
+  steps swapmenu swapmenu 1 1 0
+  { case "$BOX" in "Cannot install|"*"no longer the disk that the list showed"*"Nothing was written"*) true ;; *) false ;; esac &&
+    ! called dd && ! called parted; } && ok "8 another disk in its place while the menu is open: refused, nothing written" ||
+    bad "8 swapped in the menu: $BOX"
+  NOSEQ=1; steps noseq "" 1 1 0; NOSEQ=
+  { case "$BOX" in "Cannot install|"*"cannot tell it apart"*"Nothing was written"*) true ;; *) false ;; esac &&
+    ! called dd && ! called parted; } && ok "8 a disk without a sequence number: refused, nothing written" ||
+    bad "8 no sequence number: $BOX"
+  DEV="$E/disk/dev" "$BB" sh -c ". $E/steps.sh; INSTALL_DEVICE=\$DEV; HADES_DISKSEQ=; hades_same_disk" &&
+    bad "8 a disk with no sequence number kept is taken as the disk chosen" ||
+    ok "8 a disk with no sequence number kept is not taken as the disk chosen"
+  steps swapmid swapmid 1 1 0
+  { failed "no longer the one that was chosen" && ! grep -q mkpart "$E/calls" && [ "$(head -c 6 "$E/disk/dev")" != gptmbr ]; } &&
+    ok "8 another disk in its place once the label is written: nothing more written" || bad "8 swapped midway: $BOX"
+  steps swapfs swapfs 1 1 0
+  { failed "no longer the one that was chosen" && ! called dosfslabel && ! called mke2fs && ! called mount; } &&
+    ok "8 another disk in its place while it is formatted: nothing more formatted" || bad "8 swapped while formatting: $BOX"
+  # (a disk that something is built on, on the disk or on a partition of it, is not offered)
+  rm -rf "$E/sys/block/dev/holders" "$E/sys/block/dev/dev1"
+  mkdir -p "$E/sys/block/dev/holders" "$E/sys/block/dev/dev1/holders"
+  free=no held=no
+  DEV="$E/disk/dev" "$BB" sh -c ". $E/steps.sh; hades_disk_held \"\$DEV\"" || free=yes
+  : > "$E/sys/block/dev/dev1/holders/dm-0"
+  DEV="$E/disk/dev" "$BB" sh -c ". $E/steps.sh; hades_disk_held \"\$DEV\"" && held=yes
+  { [ "$free" = yes ] && [ "$held" = yes ]; } && ok "8 a disk with a volume built on a partition of it is told apart" ||
+    bad "8 holders: free $free, held $held"
+  awk '/^get_device_unmount\(\) \{$/ {on = 1} on && /hades_disk_held "\$i"/ {h = 1} on && /^}$/ {exit} END {exit !h}' "$INST" &&
+    ok "8 the list of disks leaves out a disk that something is built on" || bad "8 the list of disks does not look at holders"
   awk '/^do_install_quick\(\) \{$/ {on = 1} on && /^  hades_disk_chosen \|\| return$/ {d = NR}
        on && /^  prompt_gpt$/ {g = NR} on && /^}$/ {exit} END {exit !(d && g && d < g)}' "$INST" &&
     ok "8 the disk checked once chosen, before any question" || bad "8 the disk not checked before the questions"
@@ -390,7 +432,12 @@ mut8 "the disk not checked once chosen" '/^  hades_disk_chosen || return$/d'
 mut8 "the table of the kernel not checked" 's/^    hades_table_seen ||$/    true ||/'
 mut8 "the disk not checked before it is wiped" 's/^    hades_same_disk ||$/    true ||/'
 mut8 "the table checked on any disk" 's/ \&\& \[ "\$got" = "\$want" \] \&\& hades_same_disk; then$/ \&\& [ "$got" = "$want" ]; then/'
-mut8 "no disk sequence number kept" 's/^  HADES_DISKSEQ=\$(cat .*$/  HADES_DISKSEQ=/'
+mut8 "no disk sequence number kept" 's/^  HADES_DISKSEQ=\${listed%%:\*}$/  HADES_DISKSEQ=/'
+mut8 "the disk read once chosen, not as it was listed" 's/^  HADES_DISKSEQ=\${listed%%:\*}$/  listed=$now; HADES_DISKSEQ=${listed%%:*}/'
+mut8 "a disk without a sequence number taken" 's/^  if \[ -z "\$HADES_DISKSEQ" \] || \[ "\$listed" != "\$now" \]; then$/  if [ "$listed" != "$now" ]; then/'
+mut8 "a missing sequence number taken as the same disk" 's/^  \[ -n "\$HADES_DISKSEQ" \] \&\& \[ "\$(cat/  [ -z "$HADES_DISKSEQ" ] || [ "$(cat/'
+mut8 "the disk not checked between the steps" '/^ *hades_still_disk || exit 1$/d'
+mut8 "a disk with a volume built on it taken as free" 's/^    \[ -e "\$h" \] \&\& return 0$/    :/'
 echo "--- installed grub.cfg"; cat "$F/part1/EFI/BOOT/grub.cfg"
 echo "--- installed syslinux.cfg (entries)"; grep -E '^(DEFAULT|LABEL|  APPEND)' "$F/part1/syslinux.cfg"
 echo "RESULT pass=$PASS fail=$FAIL"

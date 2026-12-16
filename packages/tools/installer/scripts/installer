@@ -91,6 +91,19 @@ get_device_unmount() {
   for i in $(cat /proc/mounts | grep -E '^/dev/nvme' | cut -f1 -d " " | sed "s/p.*$//"); do
     DEVICES=$(echo $DEVICES | sed -e "s|$i||")
   done
+
+  # Hades: nor a disk that something is built on (a volume of RAID, LVM or an encrypted one, on the disk or on one of
+  # its partitions): what is mounted from such a volume is not under the name of the disk, and wiping the disk would
+  # take it away
+  local keep=""
+  for i in $DEVICES; do
+    if hades_disk_held "$i"; then
+      echo "$i is not offered: something is built on it (holders in /sys/block)" >> $LOGFILE
+      continue
+    fi
+    keep="$keep $i"
+  done
+  DEVICES=${keep# }
 }
 
 get_partition() {
@@ -121,7 +134,11 @@ create_device_list() {
     return 1
   fi
 
+  HADES_DEVICE_IDS=""
   for i in $DEVICES; do
+    # Hades: what the disk is as it is listed, read before its model and size (hades_disk_chosen compares it with what
+    # the disk chosen from the menu is then)
+    HADES_DEVICE_IDS="$HADES_DEVICE_IDS $i=$(hades_disk_id $i)"
     DEVICE_MODEL=$(parted -s $i -m print | grep ^$i | cut -f7 -d ":" | sed "s/;//")
     DEVICE_SIZE=$(parted -s $i -m print | grep ^$i | cut -f2 -d ":")
     DEVICE_NAME=$(echo $DEVICE_MODEL ${DEVICE_SIZE} | sed 's/ /_/g')
@@ -206,7 +223,10 @@ do_install_quick() {
       { hades_fail "The disk could not be written."; exit 1; }
 
     # create 2 new partitions (first $PARTSIZE_SYSTEM, second rest)
+    # (Hades: before each step that writes to the disk or to one of its partitions, still the disk chosen; a disk put
+    # in its place keeps the name, and its partitions the names of the partitions, of the one taken out)
     msg_progress_install "7"  "Creating label on $INSTALL_DEVICE"
+    hades_still_disk || exit 1
     if [ "$GPT" = "1" ]; then
       parted -s $INSTALL_DEVICE mklabel gpt >> $LOGFILE 2>&1
     else
@@ -214,6 +234,7 @@ do_install_quick() {
     fi || { hades_fail "The partition table could not be written."; exit 1; }
 
     msg_progress_install "9" "Writing Master Boot Record on $INSTALL_DEVICE"
+    hades_still_disk || exit 1
     if [ "$GPT" = "1" ]; then
       cat /usr/share/syslinux/gptmbr.bin > $INSTALL_DEVICE
     else
@@ -226,6 +247,7 @@ do_install_quick() {
     partsize_storage_end=-1024
 
     msg_progress_install "10" "Creating partition on $INSTALL_DEVICE"
+    hades_still_disk || exit 1
     if [ "$GPT" = "1" ]; then
       parted -s $INSTALL_DEVICE unit s mkpart $DISKLABEL_SYSTEM fat16 -- $partsize_system_start $partsize_system_end >> $LOGFILE 2>&1
     else
@@ -233,6 +255,7 @@ do_install_quick() {
     fi || { hades_fail "The system partition could not be created."; exit 1; }
 
     msg_progress_install "13" "Creating partition on $INSTALL_DEVICE"
+    hades_still_disk || exit 1
     if [ "$GPT" = "1" ]; then
       parted -s $INSTALL_DEVICE unit s mkpart $DISKLABEL_STORAGE ext4 -- $partsize_storage_start $partsize_storage_end >> $LOGFILE 2>&1
     else
@@ -240,6 +263,7 @@ do_install_quick() {
     fi || { hades_fail "The storage partition could not be created."; exit 1; }
 
     msg_progress_install "16" "Setup bootflag on partition 1 of $INSTALL_DEVICE"
+    hades_still_disk || exit 1
     parted -s $INSTALL_DEVICE set 1 boot on >> $LOGFILE 2>&1 ||
       { hades_fail "The system partition could not be marked as the one to start from."; exit 1; }
     if [ "$GPT" = "1" ]; then
@@ -258,18 +282,22 @@ do_install_quick() {
 
     # create filesystem
     msg_progress_install "23" "Creating filesystem on ${INSTALL_DEVICE}1"
+    hades_still_disk || exit 1
     mkfs.vfat -F 16 ${INSTALL_DEVICE}${PART1} >> $LOGFILE 2>&1 ||
       { hades_fail "The system partition could not be formatted."; exit 1; }
 
     msg_progress_install "25" "Set uuid and disklabel $DISKLABEL_SYSTEM on ${INSTALL_DEVICE}${PART1}"
+    hades_still_disk || exit 1
     dosfslabel ${INSTALL_DEVICE}${PART1}  $DISKLABEL_SYSTEM >> $LOGFILE 2>&1 ||
       { hades_fail "The system partition could not be named."; exit 1; }
 
     msg_progress_install "28" "Creating filesystem on ${INSTALL_DEVICE}${PART2}"
+    hades_still_disk || exit 1
     mke2fs -t ext4 -m 0 ${INSTALL_DEVICE}${PART2} >> $LOGFILE 2>&1 ||
       { hades_fail "The storage partition could not be formatted."; exit 1; }
 
     msg_progress_install "30" "Set uuid and disklabel $DISKLABEL_STORAGE on ${INSTALL_DEVICE}${PART2}"
+    hades_still_disk || exit 1
     tune2fs -U random -L $DISKLABEL_STORAGE  ${INSTALL_DEVICE}${PART2} >> $LOGFILE 2>&1 ||
       { hades_fail "The storage partition could not be named."; exit 1; }
 
@@ -290,6 +318,7 @@ do_install_quick() {
 
     msg_progress_install "40" "Mounting ${INSTALL_DEVICE}${PART1} to $TMPDIR/part1"
     # (a mount that did not happen would leave everything below written into memory)
+    hades_still_disk || exit 1
     mount -t vfat ${INSTALL_DEVICE}${PART1} $TMPDIR/part1 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part1 ||
       { hades_fail "The system partition could not be mounted."; exit 1; }
 
@@ -297,6 +326,7 @@ do_install_quick() {
     # (the boot loader of a start in legacy BIOS: a start from this medium in UEFI goes on with a note,
     # as the disk starts through GRUB there)
     msg_progress_install "50" "Installing syslinux to $TMPDIR/part1"
+    hades_still_disk || exit 1
     if ! syslinux -i ${INSTALL_DEVICE}${PART1} >> $LOGFILE 2>&1; then
       if [ "$UEFI" = "1" ]; then
         echo "The boot loader for a start in legacy BIOS (syslinux) could not be installed: this disk starts only in UEFI." >> "$TMPDIR/install_notes"
@@ -340,6 +370,7 @@ do_install_quick() {
       mkdir -p $TMPDIR/part2 >> $LOGFILE 2>&1
 
       msg_progress_install "90" "Mounting ${INSTALL_DEVICE}${PART2} to $TMPDIR/part2"
+      hades_still_disk || exit 1
       mount -t ext4 ${INSTALL_DEVICE}${PART2} $TMPDIR/part2 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part2 ||
         { hades_fail "The storage partition could not be mounted, so the backup was not restored."; exit 1; }
 
@@ -421,16 +452,48 @@ hades_wait_block() {
   return 0
 }
 
-# Hades: the disk chosen ($INSTALL_DEVICE) is one that this installer can install on: logical sectors of 512 bytes
+# Hades: what tells the disk $1 (/dev/...) apart from another one put in its place, "<disk sequence number>:<size in
+# units of 512 bytes>": the kernel gives a new sequence number to a disk that appears, also under the name of one that
+# was taken out, and to new media in a reader; a new partition table does not change it. Empty where it cannot be read.
+hades_disk_id() {
+  local n=${1##*/}
+  echo "$(cat /sys/block/$n/diskseq 2>/dev/null):$(cat /sys/block/$n/size 2>/dev/null)"
+}
+
+# Hades: whether something is built on the disk $1 (/dev/...) or on one of its partitions (holders: a volume of RAID,
+# LVM or an encrypted one)
+hades_disk_held() {
+  local n=${1##*/} h
+  for h in /sys/block/$n/holders/* /sys/block/$n/$n*/holders/*; do
+    [ -e "$h" ] && return 0
+  done
+  return 1
+}
+
+# Hades: the disk chosen ($INSTALL_DEVICE) is the one that the menu listed under that name (the same disk sequence number
+# and size as when the list was made, HADES_DEVICE_IDS: the menu may stay open while a disk or the media in a reader is
+# changed, and the name goes to the new one), and one that this installer can install on: logical sectors of 512 bytes
 # (disks of 512 and 512e). The sizes of the partitions and the boot loaders are for those; a disk of 4096-byte logical
 # sectors (4Kn) would be wiped and given a table that does not fit it. 1, said in a message box, before anything is
-# asked or written. Its disk sequence number is kept (HADES_DISKSEQ, for hades_same_disk).
+# asked or written, also where the sequence number cannot be read (nothing would then tell the disk from another).
+# Its disk sequence number as it was listed is kept (HADES_DISKSEQ, for hades_same_disk).
 hades_disk_chosen() {
-  local b
+  local b e listed="" now
 
+  for e in $HADES_DEVICE_IDS; do
+    [ "${e%%=*}" = "$INSTALL_DEVICE" ] && listed=${e#*=}
+  done
+  now=$(hades_disk_id $INSTALL_DEVICE)
+  HADES_DISKSEQ=${listed%%:*}
   b=$(cat /sys/block/${INSTALL_DEVICE##*/}/queue/logical_block_size 2>/dev/null)
-  HADES_DISKSEQ=$(cat /sys/block/${INSTALL_DEVICE##*/}/diskseq 2>/dev/null)
-  echo "logical sectors of $INSTALL_DEVICE: ${b:-not read}; disk sequence number: ${HADES_DISKSEQ:-none}" >> $LOGFILE
+  echo "logical sectors of $INSTALL_DEVICE: ${b:-not read}; disk sequence number and size: listed ${listed:-not}, now $now" >> $LOGFILE
+  if [ -z "$HADES_DISKSEQ" ] || [ "$listed" != "$now" ]; then
+    HADES_DISKSEQ=""
+    MSG_TITLE="Cannot install"
+    MSG_DETAIL="\nThis is no longer the disk that the list showed under that name (it was taken out, or another disk or card is in its place), or this system cannot tell it apart from one put in its place.\n\nNothing was written. Choose the disk again.\n"
+    whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
+    return 1
+  fi
   [ "$b" = 512 ] && return 0
   MSG_TITLE="Cannot install"
   MSG_DETAIL="\nThe logical sectors of this disk are ${b:-of a size that could not be read}${b:+ bytes}. This installer installs only on disks with logical sectors of 512 bytes (512 and 512e disks), as nearly all disks are.\n\nNothing was written.\n"
@@ -439,10 +502,18 @@ hades_disk_chosen() {
 }
 
 # Hades: $INSTALL_DEVICE is still the disk chosen: the same disk sequence number. The kernel gives a new one to a disk
-# that takes the place of another, and to new media in a reader; a new partition table does not change it. A kernel
-# without them gives nothing to compare.
+# that takes the place of another, and to new media in a reader; a new partition table does not change it. Without
+# one (hades_disk_chosen keeps none it cannot read) it is not taken as the same disk.
 hades_same_disk() {
-  [ -z "$HADES_DISKSEQ" ] || [ "$(cat /sys/block/${INSTALL_DEVICE##*/}/diskseq 2>/dev/null)" = "$HADES_DISKSEQ" ]
+  [ -n "$HADES_DISKSEQ" ] && [ "$(cat /sys/block/${INSTALL_DEVICE##*/}/diskseq 2>/dev/null)" = "$HADES_DISKSEQ" ]
+}
+
+# Hades: hades_same_disk before a step that writes to the disk once it has been wiped; 1, with the install stopped
+# (hades_fail), where it is no longer the disk chosen
+hades_still_disk() {
+  hades_same_disk && return 0
+  hades_fail "The disk is no longer the one that was chosen (it was taken out, or another one is in its place): the install stopped there, and nothing more was written."
+  return 1
 }
 
 # Hades: the kernel took the new partition table of $INSTALL_DEVICE: its partitions 1 and 2 have the start and the
