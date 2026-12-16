@@ -13,6 +13,9 @@
  *  - CDRMUtils::FindPreferredMode(), at a start without a mode left by the console;
  *  - CDRMUtils::FindCrtc(): a start in the mode that the console left, only where that mode is
  *    one of the resolutions (MODELIST::StartsInConsoleMode(), TestStartMode());
+ *  - CDRMDisplayWatch::GoneToPanel(): Kodi on the panel of the machine while the display of its
+ *    output is away, and back without a question to the same display (DRMOutputChoice.h,
+ *    TestGoneToPanel());
  *  - CDisplaySettings::GetStringFromResolution(), GetResolutionFromString() and
  *    FindBestMatchingResolution() (square_error(), the first best from RES_DESKTOP on), and the
  *    choice of CApplication::CreateGUI();
@@ -22,6 +25,7 @@
  * timing of its mode where it is offered) and TREE. Only TREE must give what a start gives.
  */
 #include "windowing/gbm/ModeListRefresh.h"
+#include "windowing/gbm/drm/DRMOutputChoice.h"
 
 #include <algorithm>
 #include <cmath>
@@ -817,6 +821,179 @@ void TestRandom(int runs)
         "random: KEEP, BY_INDEX and IDENTITY are wrong in some cases");
 }
 
+// ---- Kodi on the panel of the machine while the display of its output is away (issue #61)
+
+namespace OC = KODI::WINDOWING::GBM;
+
+// Everything that lets Kodi go to the panel: each case below changes one thing
+OC::DRMGoneFacts GoneReady()
+{
+  OC::DRMGoneFacts facts;
+  facts.driver = "i915";
+  facts.type = "DP";
+  facts.knownDisplay = true;
+  facts.lid = OC::DRMLid::OPEN;
+  facts.quietMs = OC::GONE_PANEL_MS;
+  facts.looked = true;
+  facts.gone = true;
+  facts.panel = true;
+  facts.budget = true;
+  return facts;
+}
+
+// The step, and whether a reason is given where it is not PANEL or LOOK (the log says why)
+OC::DRMGoneStep GoneStep(const OC::DRMGoneFacts& facts)
+{
+  const char* why = nullptr;
+  const OC::DRMGoneStep step = OC::WhenInUseGone(facts, why);
+  const bool told = step == OC::DRMGoneStep::PANEL || step == OC::DRMGoneStep::LOOK ? why == nullptr
+                                                                                    : why != nullptr;
+  Check(told, "panel: a reason is told where Kodi does not go to the panel, none where it does");
+  return step;
+}
+
+OC::DRMOutput OutputOf(const char* name, const char* type, bool connected)
+{
+  OC::DRMOutput output;
+  output.name = name;
+  output.type = type;
+  output.device = "i915";
+  output.connected = connected;
+  output.usable = connected;
+  return output;
+}
+
+void TestGoneToPanel()
+{
+  using OC::DRMGoneStep;
+  using OC::DRMLid;
+  OC::DRMGoneFacts facts = GoneReady();
+  Check(GoneStep(facts) == DRMGoneStep::PANEL,
+        "panel: i915, DisplayPort, away 10 s with nothing played, the lid open: Kodi on the panel");
+  facts.driver = "xe";
+  Check(GoneStep(facts) == DRMGoneStep::PANEL, "panel: xe, the same");
+  facts = GoneReady();
+  facts.lid = DRMLid::UNKNOWN;
+  Check(GoneStep(facts) == DRMGoneStep::PANEL, "panel: a lid that nothing tells counts as open");
+  facts.lid = DRMLid::CLOSED;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: the lid closed: not now");
+  facts = GoneReady();
+  facts.playing = true;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: something plays: not now");
+  facts.looked = false;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: something plays: the outputs are not even looked at");
+  facts = GoneReady();
+  facts.asleep = true;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: Kodi's display sleeps: not now");
+  facts = GoneReady();
+  facts.busy = true;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: a dialog waits for the user: not now");
+  facts = GoneReady();
+  facts.quietMs = OC::GONE_PANEL_MS - 1;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: away for less than 10 s: not yet");
+  facts = GoneReady();
+  facts.looked = false;
+  facts.gone = facts.panel = facts.budget = false;
+  Check(GoneStep(facts) == DRMGoneStep::LOOK, "panel: away 10 s: the outputs are looked at first");
+  facts = GoneReady();
+  facts.gone = false;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: the display is there again: Kodi stays");
+  facts = GoneReady();
+  facts.budget = false;
+  Check(GoneStep(facts) == DRMGoneStep::STAY, "panel: the count of starts unasked spent: Kodi stays");
+  facts = GoneReady();
+  facts.panel = false;
+  Check(GoneStep(facts) == DRMGoneStep::STAY, "panel: no panel with its display on the device: Kodi stays");
+  facts = GoneReady();
+  facts.knownDisplay = false;
+  Check(GoneStep(facts) == DRMGoneStep::STAY,
+        "panel: the EDID of the display that went is not known: Kodi stays");
+  for (const char* driver : {"amdgpu", "nvidia-drm", "virtio_gpu"})
+  {
+    facts = GoneReady();
+    facts.driver = driver;
+    Check(GoneStep(facts) == DRMGoneStep::STAY, std::string("panel: not on ") + driver);
+  }
+  for (const char* type : {"HDMI-A", "eDP", "DVI-D"})
+  {
+    facts = GoneReady();
+    facts.type = type;
+    Check(GoneStep(facts) == DRMGoneStep::STAY, std::string("panel: not from a ") + type + " output");
+  }
+
+  // The count of starts that nobody asked for: room for the way to the panel and back
+  const std::string edp = "eDP-1 (i915)";
+  const std::string dp = "DP-1 (i915)";
+  Check(OC::RoomToPanelAndBack({}, 2, edp, dp), "count: none made yet: room to the panel and back");
+  Check(!OC::RoomToPanelAndBack({"HDMI-A-1 (i915)"}, 2, edp, dp),
+        "count: one made already: no room for both ways");
+  Check(OC::RoomToPanelAndBack({"HDMI-A-1 (i915)"}, 3, edp, dp), "count: three, one made: room");
+  Check(!OC::RoomToPanelAndBack({edp}, 3, edp, dp), "count: the panel made already");
+  Check(!OC::RoomToPanelAndBack({dp}, 3, edp, dp), "count: the display made already");
+
+  // The display, by its EDID
+  const std::vector<uint8_t> edidA = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x10, 0x20};
+  std::vector<uint8_t> edidB = edidA;
+  edidB.back() = 0x21;
+  Check(OC::EdidSum({}).empty(), "EDID: none, no sum");
+  Check(OC::EdidSum({'a'}) == "af63dc4c8601ec8c", "EDID: the sum is FNV-1a of 64 bits");
+  Check(OC::EdidSum(edidA).size() == 16 && OC::EdidSum(edidA) != OC::EdidSum(edidB),
+        "EDID: one byte apart, another sum");
+
+  // The note, and the way back
+  const OC::DRMGoneNote goneNote{edp, dp, OC::EdidSum(edidA)};
+  const OC::DRMGoneNote parsed = OC::ParseGoneNote(OC::GoneNoteText(goneNote));
+  Check(parsed.panel == edp && parsed.gone == dp && parsed.edid == goneNote.edid, "note: read as written");
+  Check(OC::ParseGoneNote("panel eDP-1 (i915)\ngone DP-1 (i915)\n").gone.empty(),
+        "note: without its EDID, none");
+  Check(OC::ParseGoneNote("").panel.empty(), "note: empty, none");
+  const OC::DRMOutput panelOut = OutputOf("eDP-1", "eDP", true);
+  OC::DRMOutput backOut = OutputOf("DP-1", "DP", true);
+  backOut.edid = OC::EdidSum(edidA);
+  Check(OC::ReturnsUnasked(goneNote, panelOut, backOut),
+        "back: the same display on its output: Kodi goes back without a question");
+  OC::DRMOutput other = backOut;
+  other.edid = OC::EdidSum(edidB);
+  Check(!OC::ReturnsUnasked(goneNote, panelOut, other),
+        "back: another display on that output (another EDID): the question");
+  other = backOut;
+  other.edid.clear();
+  Check(!OC::ReturnsUnasked(goneNote, panelOut, other), "back: an EDID that was not read: the question");
+  other = backOut;
+  other.name = "DP-2";
+  Check(!OC::ReturnsUnasked(goneNote, panelOut, other), "back: the same display on another output: the question");
+  Check(!OC::ReturnsUnasked(goneNote, OutputOf("HDMI-A-1", "HDMI-A", true), backOut),
+        "back: Kodi not on the panel it was started on for it: the question");
+  Check(!OC::ReturnsUnasked(OC::DRMGoneNote(), panelOut, backOut), "back: no note: the question");
+
+  // The lid, the driver, and what a look shows
+  Check(OC::LidOfAcpiState("state:      open\n") == DRMLid::OPEN, "lid: open");
+  Check(OC::LidOfAcpiState("state:      closed\n") == DRMLid::CLOSED, "lid: closed");
+  Check(OC::LidOfAcpiState("state:      unsupported\n") == DRMLid::UNKNOWN &&
+            OC::LidOfAcpiState("") == DRMLid::UNKNOWN,
+        "lid: unsupported, or nothing: not known");
+  Check(OC::DriverOfDevice("i915") == "i915" && OC::DriverOfDevice("i915 0000:00:02.0") == "i915",
+        "driver: of a device name, with or without its place");
+  OC::DRMLook seen;
+  seen.nodes = {"/dev/dri/card0", "/dev/dri/card1"};
+  OC::DRMOutput hmd = OutputOf("eDP-2", "eDP", true);
+  hmd.nonDesktop = true;
+  seen.outputs = {{hmd, OutputOf("DP-1", "DP", false), OutputOf("eDP-1", "eDP", true)},
+                  {OutputOf("HDMI-A-1", "HDMI-A", true)}};
+  seen.read = {true, true};
+  Check(OC::ConnectedInLook(seen, "/dev/dri/card0", "DP-1") == 0 &&
+            OC::ConnectedInLook(seen, "/dev/dri/card0", "eDP-1") == 1,
+        "look: the output in use not connected, the panel connected");
+  Check(OC::ConnectedInLook(seen, "/dev/dri/card9", "DP-1") == -1, "look: another device: not known");
+  Check(OC::PanelOfDevice(seen, "/dev/dri/card0").name == "eDP-1",
+        "look: the panel of the device in use, not a head-mounted display");
+  Check(OC::PanelOfDevice(seen, "/dev/dri/card1").name.empty(), "look: no panel on the other device");
+  seen.read = {false, true};
+  Check(OC::ConnectedInLook(seen, "/dev/dri/card0", "DP-1") == -1 &&
+            OC::PanelOfDevice(seen, "/dev/dri/card0").name.empty(),
+        "look: a device that could not be asked tells nothing");
+}
+
 // ---- the mode a start takes where the console left the output in one (issue #61)
 
 // The fields of RESOLUTION_INFO that MODELIST::SameResolution() compares, as
@@ -919,6 +1096,7 @@ int main(int argc, char** argv)
   TestParts();
   TestStartMode();
   TestGone();
+  TestGoneToPanel();
 
   const auto count = [](Policy policy, const char* label)
   {

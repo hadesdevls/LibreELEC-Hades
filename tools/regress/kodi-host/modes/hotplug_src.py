@@ -17,7 +17,11 @@
   modes back (CWinSystemGbm::ModesInTheWay());
 - (issue #61) on a DisplayPort output of i915 or xe, the look turns the output of a display that went off
   (ReleaseGoneOutput()), looks again on its own, and turns it on again once the display is back, after its new modes
-  are taken (TakeOutputBack()).
+  are taken (TakeOutputBack());
+- (issue #61) the display watch is told of a display that went and of its return (InUseGone()), starts Kodi again on
+  the panel of the machine only through its rule (GoneToPanel(): WhenInUseGone(), RoomToPanelAndBack(); MoveToPanel()
+  notes the display down before it spends the count and restarts, and never under something that plays), and goes
+  back to the same display without the question (ReturnsUnasked(), before the question of Offer()).
 Prints HOTPLUG-SRC PASSED, or a line FAIL: for each thing that is not so.
 """
 import os
@@ -126,6 +130,35 @@ need('Hide();' in rel and 'm_goneReleased = true;' in rel and 'MODELIST::LookAga
 tob = body(wsg, 'void CWinSystemGbm::TakeOutputBack(')
 need(re.search(r'if \(!drm \|\| drm->IsActive\(\)\)\s*return;', tob) and 'Show(true);' in tob and
      'm_goneReleased = false;' in tob, 'TakeOutputBack() does not turn the output on again (once, where it is off)')
+
+# (issue #61) Kodi on the panel of the machine while the display of its output is away
+need('m_displayWatch->InUseGone(true);' in rel, 'ReleaseGoneOutput() does not tell the display watch')
+need('m_displayWatch->InUseGone(false);' in tob, 'TakeOutputBack() does not tell the display watch')
+wloop = body(watch, 'void CDRMDisplayWatch::Watch()')
+need(re.search(r'if \(GoneToPanel\(\)\)\s*break;', wloop), 'the display watch does not ask GoneToPanel()')
+gtp = body(watch, 'bool CDRMDisplayWatch::GoneToPanel()')
+need(gtp.count('WhenInUseGone(facts, why)') == 2 and
+     'RoomToPanelAndBack(MovesMade(), UNASKED_MOVES,' in gtp and
+     'facts.playing = (state & (STATE_PLAYING | STATE_VIDEO)) != 0;' in gtp and
+     'm_videoSeen.load(' in gtp, 'GoneToPanel() does not decide by WhenInUseGone() with what plays and the count')
+mtp = body(watch, 'int MoveToPanel(const DRMGoneNote& note)')
+noted = mtp.find('file << GoneNoteText(note);')
+spent = mtp.find('SpendUnaskedMove(note.panel)')
+restart = mtp.find('PostMsg(TMSG_RESTARTAPP)')
+need(0 <= noted < spent < restart, 'MoveToPanel() does not note the display down before it spends the count and restarts')
+need('(state & (STATE_PLAYING | STATE_VIDEO | STATE_MODAL | STATE_BUSY | STATE_DARK))' in mtp and
+     'RoomToPanelAndBack(MovesMade(), UNASKED_MOVES, note.panel, note.gone)' in mtp,
+     'MoveToPanel() restarts under something that plays, or without room for the way back')
+offer = body(watch, 'int CDRMDisplayWatch::Offer(')
+back_at = offer.find('if (ReturnsUnasked(m_goneNote, m_inUse, output))')
+asked_at = offer.find('PutQuestion(')
+need(0 <= back_at < asked_at, 'Offer() does not go back to the same display before the question')
+ret = body(watch, 'int ReturnUnasked(')
+need('(state & (STATE_PLAYING | STATE_VIDEO | STATE_MODAL | STATE_BUSY))' in ret and
+     ret.find('SpendUnaskedMove(qualified)') < ret.find('TakeDisplay(') and 'SpendUnaskedMove(qualified)' in ret,
+     'ReturnUnasked() goes back under something that plays, or outside the count')
+desc = body(utils, 'DRMOutput Describe(')
+need('output.edid = EdidSum(edid);' in desc, 'Describe() does not read what tells a display from another')
 
 for f in fails:
     print('FAIL: ' + f)
