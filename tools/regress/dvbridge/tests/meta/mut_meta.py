@@ -15,6 +15,15 @@ MUTANTS = [
        '#define DV_REFUSE(x, why) do { if (!(x)) { d->refused = ""; return false; } } while (0)')],
      'serializer', '23', 'a refused frame says no reason (an earlier bridge gave none)'),
     # (Hades' own metadata, HDR10+ sent as Dolby Vision and HDR10 or HLG measured: dvbridge_set_own_metadata())
+    # (two level 2 blocks for one target: the first sent, the other left out, as a licensed decoder applies them)
+    ('ser-l2-repeat-refused', D + 'dvbridge_metadata.h',
+     [('            if (repeated) {\n                d->reading.l2_repeated++;\n                continue;\n            }\n',
+       '            DV_REFUSE(!repeated, "two level 2 blocks of the same target display");\n')],
+     'serializer', '6', 'the rule before: a frame with two level 2 blocks for one target is refused, and two seconds '
+     'of them end native output for the video'),
+    ('ser-l2-repeat-sent', D + 'dvbridge_metadata.h',
+     [('            if (repeated) {\n', '            if (false && repeated) {\n')],
+     'serializer', '5', 'both level 2 blocks for one target are sent, which ETSI TS 103 572 does not allow'),
     ('ser-own-not-capped', D + 'dvbridge_metadata.h',
      [('            if (d->own_metadata) {\n', '            if (false && d->own_metadata) {\n')],
      'serializer', '6', "Hades' own metadata go out with a level 1 maximum above the source display (a red screen on "

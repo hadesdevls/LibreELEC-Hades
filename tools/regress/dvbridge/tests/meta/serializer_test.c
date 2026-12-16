@@ -39,6 +39,11 @@
 // level 3 sent with no offsets, the cases left as they are and why, and the curve that the pixels are given; it
 // prints no BYTES line.
 //
+// With a bridge that sends the first of two level 2 blocks for one target and leaves the other out
+// (DVBRIDGE_L2_REPEATED: such a frame was refused), its section checks the payload against that of the first block
+// alone, blocks of other targets sent as before, and a frame malformed besides still refused; it prints no BYTES line,
+// and section 9 leaves out the refusal it checked before.
+//
 // Usage: serializer_test (exit 0 when every check passed)
 #include <libavutil/dovi_meta.h>
 #include <libavutil/mem.h>
@@ -1080,6 +1085,114 @@ static void BlackStepTests(void)
 }
 #endif
 
+#ifdef DVBRIDGE_L2_REPEATED
+// ---------------------------------------------------------------- two level 2 blocks for one target
+// ETSI TS 103 572 4.3 allows no two level 2 blocks of one target_max_PQ. A licensed decoder applies the first of them
+// alone (measured in 2.0 at 100, 1000 and 1202 cd/m2, in either order); the bridge sends the first and leaves the
+// other out, where it refused the frame (and two seconds of such frames ended native output for the video). In the
+// other direction, blocks of different targets (one code apart too) go as before, and a frame of two level 1 blocks
+// is still refused with them. No BYTES line is printed here.
+struct sent
+{
+  struct frame f;
+  unsigned repeated; // the reading's l2_repeated
+  const char* why;   // why the frame was refused (NULL: made)
+};
+
+static struct sent Sent(const struct md* d)
+{
+  struct sent s;
+  memset(&s, 0, sizeof(s));
+  struct dvbridge_context* ctx = dvbridge_create();
+  struct dvbridge_candidate* c = dvbridge_prepare_why(ctx, d->m, d->size, 0, RASTER, false, false, &s.why);
+  s.f = Read(c);
+  struct dvbridge_reading r;
+  memset(&r, 0, sizeof(r));
+  if (c && dvbridge_candidate_reading(c, &r))
+    s.repeated = r.l2_repeated;
+  if (c)
+    s.why = NULL;
+  dvbridge_candidate_destroy(c);
+  dvbridge_destroy(ctx);
+  return s;
+}
+
+// both made, and the same payload byte for byte
+static int SameSent(const struct sent* a, const struct sent* b)
+{
+  return Full(&a->f) && Full(&b->f) && SamePayload(&a->f, &b->f);
+}
+
+static unsigned Level2s(const struct sent* a)
+{
+  unsigned n = 0;
+  for (unsigned i = 0; i < a->f.numBlocks; ++i)
+    n += a->f.blocks[i] == 2;
+  return n;
+}
+
+// the metadata of a level 1 block, the level 2 blocks given (ended by NULL), and a level 5 block where l5
+static struct sent Of(int l5, const unsigned* a, const unsigned* b, const unsigned* c)
+{
+  struct md d = NewMetadata();
+  AddL1(&d, 62, 1000, 3000);
+  const unsigned* blocks[3] = {a, b, c};
+  for (int i = 0; i < 3 && blocks[i]; ++i)
+    AddL2Values(&d, blocks[i]);
+  if (l5)
+    AddL5(&d, 0, 0, 0, 0);
+  const struct sent s = Sent(&d);
+  Free(&d);
+  return s;
+}
+
+static void L2RepeatedTests(void)
+{
+  // A and B for 100 cd/m2 (2081), C for 1000 (3079), N one code above A's target
+  static const unsigned A[7] = {2081, 2300, 2048, 2048, 2048, 2048, 2048};
+  static const unsigned B[7] = {2081, 2048, 2048, 2400, 2048, 2048, 2048};
+  static const unsigned C[7] = {3079, 2200, 2048, 2048, 2048, 2048, 2048};
+  static const unsigned N[7] = {2082, 2100, 2048, 2048, 2048, 2048, 2048};
+  const struct sent a = Of(0, A, NULL, NULL), b = Of(0, B, NULL, NULL), ac = Of(0, A, C, NULL);
+  const struct sent a5 = Of(1, A, NULL, NULL);
+  char line[512];
+  // in one direction: sent, the first, the other left out
+  const struct sent ab = Of(0, A, B, NULL), ba = Of(0, B, A, NULL), acb = Of(0, A, C, B), ab5 = Of(1, A, B, NULL);
+  snprintf(line, sizeof line, "two level 2 blocks for one target (A, B): sent (%s), the payload that of A alone byte "
+           "for byte, %u block left out (it was refused)", ab.why ? ab.why : "made", ab.repeated);
+  Check(SameSent(&ab, &a) && ab.repeated == 1 && Level2s(&ab) == 1, line);
+  snprintf(line, sizeof line, "two level 2 blocks for one target (B, A): sent (%s), the payload that of B alone byte "
+           "for byte, %u block left out", ba.why ? ba.why : "made", ba.repeated);
+  Check(SameSent(&ba, &b) && ba.repeated == 1 && Level2s(&ba) == 1, line);
+  snprintf(line, sizeof line, "two level 2 blocks for one target with one of another target between them (A, C, B): "
+           "the payload that of A and C, in their order (%u left out)", acb.repeated);
+  Check(SameSent(&acb, &ac) && acb.repeated == 1 && Level2s(&acb) == 2, line);
+  snprintf(line, sizeof line, "two level 2 blocks for one target and a level 5 block after them: the payload that of "
+           "A with the level 5 block (%u left out)", ab5.repeated);
+  Check(SameSent(&ab5, &a5) && ab5.repeated == 1 && ab5.f.hasL5, line);
+  // in the other, as before: blocks of different targets, one code apart too, all sent; nothing left out of a frame
+  // without a repeated target
+  const struct sent an = Of(0, A, N, NULL);
+  snprintf(line, sizeof line, "level 2 blocks for targets one code apart (2081, 2082): both sent (%u level 2 blocks, "
+           "%u left out), not the payload of either alone", Level2s(&an), an.repeated);
+  Check(Full(&an.f) && Level2s(&an) == 2 && an.repeated == 0 && !SameSent(&an, &a), line);
+  Check(Full(&a.f) && a.repeated == 0 && Full(&ac.f) && ac.repeated == 0 && Level2s(&ac) == 2,
+        "level 2 blocks of different targets: all sent, none left out");
+  // a frame still refused for what is malformed besides (two level 1 blocks), with them
+  struct md d = NewMetadata();
+  AddL1(&d, 62, 1000, 3000);
+  AddL1(&d, 62, 1000, 3000);
+  AddL2Values(&d, A);
+  AddL2Values(&d, B);
+  AddL5(&d, 0, 0, 0, 0);
+  const struct sent l1l1 = Sent(&d);
+  Free(&d);
+  snprintf(line, sizeof line, "two level 1 blocks with two level 2 blocks for one target: still refused (\"%s\")",
+           l1l1.why ? l1l1.why : "(made)");
+  Check(!l1l1.f.ok && l1l1.why && strstr(l1l1.why, "two level 1 blocks"), line);
+}
+#endif
+
 #ifdef DVBRIDGE_BRIGHTER
 // 16. (2.0) brighter than mastered in standard output (dvbridge_set_brighter(), videoscreen.hadesdvbrighter): the level
 // 1 block of a scene taken up, the trims left out, level 3 sent with no offsets, and the curve that the pixels are
@@ -2065,8 +2178,10 @@ int main(void)
     CASE((AddL1(&d, 62, 1000, 3000), AddL1(&d, 62, 1000, 3000)), "two level 1 blocks and no level 5",
          "two level 1 blocks");
     CASE(AddL1(&d, 3000, 1000, 62), "a level 1 block whose minimum is above its maximum", "minimum is above");
+#ifndef DVBRIDGE_L2_REPEATED
     CASE((AddL1(&d, 62, 1000, 3000), AddL2(&d, 2081), AddL2(&d, 2081)), "two level 2 blocks of one target",
          "same target");
+#endif
     CASE((AddL1(&d, 62, 1000, 3000), AddL5(&d, 0, 0, 0, 0), AddL5(&d, 0, 0, 10, 10)), "two level 5 blocks",
          "two level 5 blocks");
 #ifndef DVBRIDGE_DV_L1_INFERRED
@@ -2860,6 +2975,10 @@ int main(void)
 
 #ifdef DVBRIDGE_BRIGHTER
   BrighterTests();
+#endif
+
+#ifdef DVBRIDGE_L2_REPEATED
+  L2RepeatedTests();
 #endif
 
   printf("%d checks, %d failed\n%s\n", g_checks, g_failures, g_failures ? "FAILED" : "ALL PASSED");

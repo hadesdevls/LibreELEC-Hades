@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:44:22 +0000
+Subject: [PATCH] [Hades][DVBridge] TV-led: of two level 2 blocks for one
+ target, send the first
+
+A frame whose metadata had two level 2 blocks for the same target
+display was refused by the serializer: the frame was not shown, and two
+seconds of such frames ended native output for the video (and, after
+repeated failures, for some videos after it). ETSI TS 103 572 does not
+allow two such blocks, but a licensed decoder, measured at 100, 1000 and
+1202 cd/m2 with two of them in either order, applies the first alone.
+The display is now sent the first, the other is left out, and the log
+says so once a stream. Blocks of different targets go as before, and
+metadata malformed in any other way are still refused.
+
+Tested with serializer_test.c (stage serializer of dvbridge meta): the
+payload against that of the first block alone, in either order, with a
+block of another target between them and with a level 5 block after
+them; blocks one code apart both sent; a frame of two level 1 blocks
+still refused; two mutants (the frame refused, both blocks sent).
+---
+ tools/dvbridge/dvbridge_core.c                |  1 +
+ tools/dvbridge/dvbridge_core.h                |  6 +++++
+ tools/dvbridge/dvbridge_metadata.h            | 23 +++++++++++++++----
+ .../VideoRenderers/DVBridgeGLES.cpp           |  7 ++++++
+ 4 files changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index 13305945a9ee9b44136b3c6b55631f8e552bc448..e51354afecd4e30763c8d107cccdacc164f348c6 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -399,6 +399,7 @@ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+     reading->bright_left_out = r->bright_left_out;
+     reading->bright_l3 = r->bright_l3;
+     reading->bright_none = r->bright_none;
++    reading->l2_repeated = r->l2_repeated;
+     reading->cm40_auto = candidate->state.cm40_auto && candidate->state.cm40_auto_on;
+     reading->cm40_auto_source = candidate->state.cm40_auto_source;
+     reading->cm40_auto_revoked = candidate->state.cm40_auto_revoked;
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 9d41cf11e56442f1413f695482eb29535158ad68..51270727e17040ffa6801a073205b41f676d520d 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -266,6 +266,9 @@ bool dvbridge_active_area(const struct dvbridge_candidate *candidate, unsigned m
+ int dvbridge_sent_blocks(const struct dvbridge_candidate *candidate, uint8_t *levels,
+                          unsigned max, unsigned l5[4]);
+ 
++/* Hades: a level 2 block for a target that one before it is for is left out, the first sent (l2_repeated below);
++ * before, the frame was refused */
++#define DVBRIDGE_L2_REPEATED 1
+ /* Hades: how the metadata of the candidate was read, for the log. */
+ struct dvbridge_reading {
+     /* The level 5 offsets were read as those of a 3840x2160 master that the picture was cropped
+@@ -333,6 +336,9 @@ struct dvbridge_reading {
+     unsigned bright[3], bright_left_out;
+     bool bright_l3;
+     const char *bright_none;
++    /* Hades: level 2 blocks left out of this frame because one before them is for the same target (ETSI TS 103 572
++     * 4.3 allows no two): the first of them is sent, as a licensed decoder applies it */
++    unsigned l2_repeated;
+     unsigned packets;     /* transport packets of the payload */
+     bool scene_refresh;   /* the frame refreshes the scene */
+     unsigned metadata_id;
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index f24aa0b2244df9be16b2df446e0fae2989031ca3..a3286b53d2a924b2645f7599131a93ecacac94f6 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -83,6 +83,9 @@ struct dvbridge_dv_reading {
+     unsigned bright_left_out;
+     bool bright_l3;
+     const char *bright_none;
++    /* Hades: level 2 blocks for a target that a level 2 block before them is for, which ETSI TS 103 572 4.3 does not
++     * allow: left out, the first sent (dvbridge_dv_metadata()); how many in this frame */
++    unsigned l2_repeated;
+ };
+ 
+ /* The state of the serializer of one output: the payload of 6.2 and the packets of 6.3 made from it. */
+@@ -1163,6 +1166,7 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     d->reading.bright_left_out = 0;
+     d->reading.bright_l3 = false;
+     d->reading.bright_none = NULL;
++    d->reading.l2_repeated = 0;
+     /* 6.2.1 table 3: dm_metadata() */
+     d->size = 0;
+     d->payload[d->size++] = 0; /* reserved_0x00_8bits */
+@@ -1322,8 +1326,20 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             if (raised)
+                 memcpy(v, bright_l1, sizeof(bright_l1));
+             break;
+-        case 2: /* trim pass */
+-            DV_REFUSE(!area, "a level 2 block after the level 5 one"); l12++; n = 7;
++        case 2: { /* trim pass */
++            DV_REFUSE(!area, "a level 2 block after the level 5 one");
++            /* Hades: a second level 2 block of one target ("those blocks shall have no duplicated target_max_PQ",
++             * ETSI TS 103 572 4.3): left out, and the first sent, as a licensed decoder applies the first of them
++             * alone (measured in 2.0 at 100, 1000 and 1202 cd/m2, in either order: dvbridge_trims.h). The frame was
++             * refused, and two seconds of such frames ended native output for the video. */
++            bool repeated = false;
++            for (unsigned j = 0; j < ntargets; j++)
++                repeated = repeated || targets[j] == e->l2.target_max_pq;
++            if (repeated) {
++                d->reading.l2_repeated++;
++                continue;
++            }
++            l12++; n = 7;
+             v[0] = e->l2.target_max_pq;
+             v[1] = e->l2.trim_slope;
+             v[2] = e->l2.trim_offset;
+@@ -1336,10 +1352,9 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             v[4] = e->l2.trim_chroma_weight;
+             v[5] = e->l2.trim_saturation_gain;
+             v[6] = (uint16_t)e->l2.ms_weight; /* 6.2.2: all bits 1 (-1) when unspecified */
+-            for (unsigned j = 0; j < ntargets; j++)
+-                DV_REFUSE(targets[j] != v[0], "two level 2 blocks of the same target display");
+             targets[ntargets++] = v[0];
+             break;
++        }
+         case 5: /* active area */
+             area++; n = 4;
+             DV_REFUSE(area == 1, "two level 5 blocks");
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 2902c59b6cd07d250ed62148587859465ac38a3c..752f7f3de3caab84abb706943bd615546d3231c1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -535,6 +535,8 @@ namespace
+ constexpr const char* NOT_SENT = "the Dolby Vision metadata of a frame cannot be sent natively";
+ constexpr const char* NOT_DRAWN = "a Dolby Vision frame could not be drawn";
+ constexpr const char* NOT_CONVERTED = "a Dolby Vision frame could not be converted for output";
++//! Hades: what of a frame's metadata is left out of what the display is sent, and why (once each in a stream)
++constexpr const char* SENT_IN_PART = "the Dolby Vision metadata of a frame are sent in part";
+ constexpr const char* NOT_MAPPED = "an HDR10 or HLG picture could not be mapped for output";
+ } // namespace
+ 
+@@ -1015,6 +1017,11 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+       m_pendingDetail.cm40Added = reading.cm40_added != 0;
+       m_pendingDetail.cm40Auto = reading.cm40_auto;
+       m_pendingDetail.cm40AutoNoTrims = reading.cm40_auto && m_cm40Applied == DVBRIDGE_CM40_AUTO_NO_TRIMS;
++      // Hades: two level 2 blocks for one target (dvbridge_dv_metadata())
++      if (reading.l2_repeated)
++        LogWhy(SENT_IN_PART, "two level 2 blocks of the metadata are for one target display, which ETSI TS 103 "
++                             "572 does not allow: the first is sent and the other left out, as a licensed "
++                             "decoder applies the first");
+       if (reading.cm40_auto_revoked && !m_cm40Revoked)
+         CLog::Log(LOGINFO,
+                   "DVBridge: content mapping v4.0, automatic: a frame of this stream brings {}, so the "
