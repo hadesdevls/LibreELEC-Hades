@@ -193,6 +193,8 @@ post_makeinstall_target() {
         ;;
     esac
   done
+  # and the link to the fstab generator (for systemd in an initramfs, which is not used)
+  safe_remove ${INSTALL}/usr/lib/systemd/systemd-sysroot-fstab-check
 
   # remove catalog
   safe_remove ${INSTALL}/usr/lib/systemd/catalog
