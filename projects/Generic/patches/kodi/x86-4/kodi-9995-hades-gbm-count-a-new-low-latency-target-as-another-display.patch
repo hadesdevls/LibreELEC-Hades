@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:58:14 +0000
+Subject: [PATCH] [Hades][GBM] Count a new Low-Latency target as another
+ display
+
+CWinSystemGbm::CheckDisplayChange() takes a display as another one, and
+tries again what failed on the one before (ForgetDisplayFailures()),
+when DV_DISPLAY::Capabilities() changes. Of the target that Dolby
+Vision Low-Latency maps to, it held only the peak as a 12-bit PQ level:
+not the peak of a version 1 block, which is in cd/m2, nor the black nor
+the primaries, which DVLowLatencyTarget() also reads. A display whose
+Low-Latency target differed only in those kept the failures of the one
+before: where they had turned native output off, it stayed off, and the
+Low-Latency notification was not given again.
+
+Hold every value of the target. A display whose block is the same
+compares the same as before.
+---
+ xbmc/windowing/gbm/DVDisplaySignal.h | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/DVDisplaySignal.h b/xbmc/windowing/gbm/DVDisplaySignal.h
+index f225a43e428e21f1f73b037bc1eccbb493bc0af9..fcf9146e62c7268b5811eb12d24df9b0963b98c3 100644
+--- a/xbmc/windowing/gbm/DVDisplaySignal.h
++++ b/xbmc/windowing/gbm/DVDisplaySignal.h
+@@ -211,14 +211,21 @@ inline unsigned int DmVersion(const UTILS::CDisplayInfo& info, Signal signal)
+ inline auto Capabilities(const UTILS::CDisplayInfo* info, bool hdmi14bOn)
+ {
+   const bool hdmi14b = hdmi14bOn && info && info->SupportsHdmi14bDolbyVision();
++  // (Hades: every value of the target that Low-Latency maps to, as DVLowLatencyTarget() of
++  // CWinSystemGbmGLESContext reads it: its peak, a 12-bit PQ level in a version 2 block and cd/m2
++  // in a version 1 one, its black, likewise, and its primaries. A display whose target is another
++  // one in any of them is another display: what failed on the one before is tried again.)
++  static const UTILS::DolbyVideoBlock none{};
++  const UTILS::DolbyVideoBlock& dv = info ? info->GetDolbyVideoBlock() : none;
+   return std::make_tuple(info != nullptr, info && info->SupportsDolbyVision(),
+                          info && info->SupportsStandardDolbyVision(),
+                          info ? info->StandardDolbyVisionVersion() : 0u,
+                          info && info->SupportsStandardDolbyVision2160p60(),
+                          info && info->SupportsRGBQuantizationSelection(),
+                          // Hades: Dolby Vision Low-Latency, and the display it maps to
+-                         info && info->SupportsLowLatencyDolbyVisionOnly(),
+-                         info ? info->GetDolbyVideoBlock().targetMaxPq : 0u,
++                         info && info->SupportsLowLatencyDolbyVisionOnly(), dv.targetMaxPq,
++                         dv.targetMaxNits, dv.targetMinPq, dv.targetMinNits, dv.redX, dv.redY,
++                         dv.greenX, dv.greenY, dv.blueX, dv.blueY,
+                          // Hades: the HDMI 1.4b signalling
+                          hdmi14b, hdmi14b && info->SupportsHdmi14bDolbyVision2160p60(),
+                          hdmi14b ? info->Hdmi14bDolbyVisionDmVersion() : 0u);
