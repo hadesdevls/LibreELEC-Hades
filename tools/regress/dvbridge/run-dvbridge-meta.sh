@@ -906,5 +906,52 @@ stage_synth81() {
   rg_rm "$O/m" "$O/syn" "$O/syn-m"
 }
 
+# --------------------------------------------------------------------------------------------------- scenes
+# HDR10 mapped by its own scene (dvbridge_scene_map.h; scenes_test.c over the measurements of two streams, inputs
+# measure/*.txt, with the static metadata of mastering displays of 4000 and 1000 cd/m2): never mapped from above the
+# mastering peak, a scene at the peak mapped from the peak itself, never down within a scene, the brightest of the
+# scene up to each picture measured ahead as reckoned apart, a rise only to the brightest of the scene so far or the
+# step toward a light measured ahead, no picture measured in time brighter than what it is mapped from, and with
+# BT.2390 no picture further from the master than by the static metadata; the pictures measured 2 pictures ahead, and
+# a picture late. Each mutant of tests/meta/mut_scenes.py takes out one of those rules and must make it fail (on the
+# two streams measured ahead).
+SC_CASES="hdr10-a:2:4000 hdr10-b:2:1000 hdr10-a:-1:4000 hdr10-b:-1:1000"
+sc_build() { # <output> <tree root>
+  local S=$2/tools/dvbridge
+  gcc -O2 -Wall -I"$S" -I"$FF/include" -I"$LP/include" -o "$1" "$T/scenes_test.c" "$S/dvbridge_measured.c" \
+    "$S/dvbridge_scene_map.c" "$S/dvbridge_hdr10plus.c" "$LP/lib/libplacebo.a" "$FF/lib/libavutil.a" \
+    -lm -lpthread -ldl -lstdc++ || { echo "BUILD FAILED scenes"; return 1; }
+}
+sc_run() { # <binary> <cases>: each case (stream:ahead:mastering peak), its failed checks named after it
+  local c s a p
+  need measure/hdr10-a.txt measure/hdr10-b.txt || return 1
+  for c in $2; do
+    IFS=: read -r s a p <<< "$c"
+    echo "== $s, measured $a pictures ahead, mastering display $p cd/m2"
+    nice -n 19 "$1" "$IN/measure/$s.txt" "$a" "$p" < /dev/null | sed "s/^FAIL: /FAIL: $s ahead $a: /"
+  done
+  echo "SCENES-ALL $(wc -w <<< "$2") cases"
+}
+sc_one() { sc_build "$2" "$1" && sc_run "$2" "$SC_CASES"; }
+sc_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && sc_build "$2/m-bin" "$2/m" && sc_run "$2/m-bin" "${SC_CASES% hdr10-a:-1*}"; }
+stage_scenes() {
+  setup
+  local O=$RG_W/scenes L v n m
+  SPEC=$T/mut_scenes.py
+  rg_fresh "$O"
+  L=$RG_W/logs/scenes.log
+  rg_log "$L" sc_one "$K" "$O/scenes"
+  v=$(rg_pass "$L" '^SCENES-ALL')
+  n=$(grep -a -c '^SCENES-DONE PASSED' "$L")
+  if [ "$(rg_say "$v")" = PASSED ] && [ "$n" = 4 ]; then
+    rg_item scenes PASSED "4 of 4 cases: $(grep -a '^ok:   nearer: 203' "$L" | head -n 2 | cut -c7-160 | tr '\n' ';')"
+  else rg_item scenes FAILED "$n of 4 cases passed; $(rg_rest "$v")"; fi
+  for m in $(mutants "$SPEC" scenes); do
+    rg_log "$RG_W/logs/mut-$m.log" sc_mut "$m" "$O"
+    mitem "mutant-$m" "$RG_W/logs/mut-$m.log" "$(wanted "$SPEC" "$m")"
+  done
+  rg_rm "$O/m"
+}
+
 # --------------------------------------------------------------------------------------------------- the whole run
-rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping synth81" "$@"
+rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping synth81 scenes" "$@"
