@@ -122,6 +122,14 @@
 #                its PKG_SHA256, without the patches of Hades) of a storage of files, as LibreELEC 11 and 12 write them
 #                and as 13 does; one with entries that it never has is not restored and says them; each of its 8
 #                mutations must fail a check
+#   confirm      (2.0) the yes of a person at the computer that the init asks for before the seal: hades-confirm
+#                (projects/Generic/filesystem/usr/lib/libreelec: the power button of the computer, or a code of 12
+#                arrows drawn for each attempt and shown only on the screen, 3 attempts; confirm_test.py, with
+#                stand-ins for the devices, the clock and the console) and its texts in the settings add-on of the
+#                recipe (LibreELEC-settings-9613), each of its 17 mutations must fail a check, and so must the add-on
+#                with 9613 reversed; and what the init counts of the attempts on the boot partition (3 in a start, 10
+#                until a person says yes: confirm_init_test.sh, with the busybox of the initramfs, which runs the init),
+#                each of its 15 mutations must fail a check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -131,6 +139,7 @@
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
+#                                                              confirm
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -815,4 +824,42 @@ stage_restorefilter() {
   rg_rm "$RG_W/restore-filter" "$E"
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter" "$@"
+# (2.0) the yes of a person at the computer before the seal: hades-confirm and its texts (confirm_test.py), what the init
+# counts of the attempts (confirm_init_test.sh), and their mutations
+stage_confirm() {
+  local bb L v m S=$RG_W/confirm T=$RG_W/le-confirm I=packages/sysutils/busybox/scripts/init
+  local C=projects/Generic/filesystem/usr/lib/libreelec/hades-confirm
+  # (the busybox of the initramfs, which runs the init: it has fewer applets and options than the system's)
+  bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox
+  rg_le_tree "$T" $C $I
+  if [ ! -x "$bb" ] || [ ! -f "$T/$C" ] || [ ! -f "$T/$I" ]; then
+    rg_item confirm FAILED "no busybox of the initramfs, or no hades-confirm or init at $REGRESS_LE_REF"; return 1
+  fi
+  rg_fresh $S/src
+  addon_of_recipe $S/src confirm || return 1
+  L=$RG_W/logs/confirm.log
+  rg_log "$L" python3 -I "$HERE/confirm_test.py" "$T/$C" $S/src "$T/$I" $S/work
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item confirm "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17; do
+    if grep -a -q "^ok: mutation $m " "$L"; then rg_item confirm.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
+    else rg_item confirm.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+  if addon_without $S/src 9613 $S/without; then
+    L=$RG_W/logs/confirm.without-9613.log
+    rg_log "$L" python3 -I "$HERE/confirm_test.py" "$T/$C" $S/without "$T/$I" $S/work
+    [ "$(rg_exit $L)" != 0 ] && rg_item confirm.without-9613 PASSED "it fails without 9613: $(grep -a -c '^FAIL' $L) checks" ||
+      rg_item confirm.without-9613 FAILED "it passes without 9613"
+  else rg_item confirm.without-9613 FAILED "it does not reverse"; fi
+  L=$RG_W/logs/confirm-init.log
+  rg_log "$L" bash "$HERE/confirm_init_test.sh" "$bb" "$T/$I" $S/init
+  v=$(rg_pass "$L" '^confirm-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
+  rg_item confirm-init "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15; do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item confirm-init.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item confirm-init.mut.$m FAILED "$(grep -a -m1 "MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm $S
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter confirm" "$@"

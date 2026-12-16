@@ -9,9 +9,10 @@
 #            patches at --fuzz=0) with client_test.py, inside the system tree of the build folder (its Python and its
 #            pycryptodome); and the other way: without LibreELEC-settings-9200 and 9201 (and 9610 and 9612, which change
 #            what they add: the chain of the policy from the keys of the image, its anchor; the copy of the settings
-#            before a restore) it must fail
+#            before a restore; and 9613, which changes texts of the seal next to texts that 9612 changes, so it applies
+#            only after 9612) it must fail
 #   ui       Settings > LibreELEC > Updates (modules/updates.py) with ui_test.py, the same way; without 9200, 9201, 9610
-#            and 9612 it must fail
+#            and 9612 (and 9613) it must fail
 #   init     what the init of the initramfs adds to an update (init_test.sh, with the busybox of the initramfs of the
 #            build folder): every check, and each of its mutations caught; the init of REGRESS_UPDATE_BEFORE must fail
 #   channel  the root keys in the image (channel_test.sh on packages/sysutils/hades-update-channel); the package at
@@ -22,8 +23,8 @@
 #            inside the system tree; a manifest with a field more must be refused by each of them
 #   restore  the copy of the settings that a restore keeps first, and undoing a restore (restore_test.py): LibreELEC's
 #            restore (scripts/backup-restore of the tree) with the add-on of the tree, as at the start that restores, and
-#            Settings > System > Backup, inside the system tree; without LibreELEC-settings-9612 and with the
-#            backup-restore of REGRESS_UPDATE_BEFORE it must fail
+#            Settings > System > Backup, inside the system tree; without LibreELEC-settings-9612 (and 9613, which
+#            applies only after it) and with the backup-restore of REGRESS_UPDATE_BEFORE it must fail
 # usage: run-update.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Settings: REGRESS_LE_BUILD (its image/system, with python3 and pycryptodome, and its initramfs/usr/bin/busybox),
 # REGRESS_SOURCES (LibreELEC-settings-<version>.tar.gz of the recipe, checked against its PKG_SHA256),
@@ -101,7 +102,8 @@ must_fail() {
 }
 
 # the add-on of the tree, with and without the patches of the channel (WITHOUT), and <test> inside the system tree on each
-WITHOUT="9200 9201 9610 9612"
+# (9613 changes texts of the seal next to texts that 9612 changes: it applies only after 9612, and leaves with it)
+WITHOUT="9200 9201 9610 9612 9613"
 addon_stage() {
   local name=$1 test=$2 T=$RG_W/$1 kind L v why
   rg_fresh "$T"
@@ -133,7 +135,7 @@ stage_restore() {
       why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF") &&
         git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$SP/scripts/backup-restore" >"$T/$kind/backup-restore"
     else
-      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9612) &&
+      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9612 9613) &&
         git -C "$REGRESS_LE_GIT" show "$BEFORE:$SP/scripts/backup-restore" >"$T/$kind/backup-restore"
     fi || { rg_item restore FAILED "${why:-backup-restore not read}"; rg_rm "$T"; return 1; }
     cp "$HERE/restore_test.py" "$T/$kind/"
@@ -144,7 +146,7 @@ stage_restore() {
   v=$(rg_pass "$RG_W/logs/restore-with.log" '^ALL PASSED$')
   rg_item restore "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$RG_W/logs/restore-with.log") checks"
   v=$(must_fail "$RG_W/logs/restore-without.log")
-  rg_item restore.without "$(rg_say "$v")" "without LibreELEC-settings-9612, backup-restore of $BEFORE: $(rg_rest "$v")"
+  rg_item restore.without "$(rg_say "$v")" "without LibreELEC-settings-9612 and 9613, backup-restore of $BEFORE: $(rg_rest "$v")"
   rg_rm "$T"
 }
 

@@ -2,31 +2,232 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present Hades
 
-"""Hades: a press of a key, by a person at the computer, as the yes to a change that lowers the protection of the
-system (the init, before the seal: hades_confirm). Only the power button, Enter (of the keyboard or of its keypad) and
-OK (of a remote that the kernel takes as a keyboard) count, pressed after the question was asked; a key that was held
-down already must be let go and pressed again. Only devices on a bus (USB, PS/2, the buttons of the ACPI firmware,
-Bluetooth, I2C...) count: never a virtual one (uinput), which a program could make. Nothing of the system runs while
-the init asks, so the press can only come from a person.
+"""Hades: the yes of a person at the computer to a change that lowers the protection of the system, asked by the init
+before the seal (hades_confirm). Nothing of the system runs while the init asks, so what answers is a device of the
+computer, and two answers count:
+- the power button of the computer: KEY_POWER of the button of the ACPI firmware (on the host bus, at a place that
+  starts with LNXPWRBN/ or PNP0C0C/), which no device plugged into the computer can be. The power key of a keyboard, of
+  a remote or of an infrared receiver of the board (which is on the host bus too) does not count;
+- a code of 12 arrows, drawn at random for each attempt and shown only on the screen, then OK or Enter, typed with a
+  keyboard or a remote: any device with the four arrows and OK or Enter (which is all that every remote has) but one
+  on the virtual bus. No program of the system runs while the init asks, so none can make a device of its own here. A
+  device that types without seeing the screen gets the code of an attempt right with a chance of 1 in 4^12
+  (16,777,216).
+A wrong code takes an attempt, and a new code is drawn; Back, Backspace, Esc or Exit clears what was typed and takes
+none, and neither does OK before the 12 arrows (arrows after them are let go). --tries says how many attempts this
+question may take: what is left of the 3 of a start and of the 10 since a person last said yes here, which the init
+counts on the boot partition. Without any, only the power button counts, to the end of the wait. A key that was held
+down already must be let go and pressed again; a key held down does not repeat.
 
-usage: hades-confirm SECONDS [--console]
-  --console  the seconds left, on /dev/console, once a second
+The code is written to /dev/console only: never to the standard output or error, which the init keeps in its log, and
+never to a file. The texts are those of the settings add-on in the language of Kodi (--lang), else in English.
 
-Exit status: 0 a press; 1 none in time; 2 no device here can give one of those keys (said on the standard error).
+usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--lang LANG] [--tries N] [--locked WHY]
+  WHAT    what is asked: once, always, menu, any, approved, older
+  TEXT    the release that it is about (approved, older)
+  LANG    the language of Kodi (es_es...)
+  N       the attempts that this question may take (3 when not given; 0: only the power button)
+  WHY     what ends them, said on the screen once there are none: start (the 3 of a start, when not given), all (the
+          10 since the last yes), count (the init cannot count them on the boot partition)
+
+Standard output, for the init: "wrong K" (the wrong codes typed), then one line in words.
+Exit status: 0 allowed; 1 not allowed in time; 2 no device here can answer (said on the standard error).
 """
 
 import fcntl
+import hmac
 import os
+import re
+import secrets
 import select
 import struct
 import sys
+import textwrap
 import time
 
 EV_KEY = 0x01
-KEYS = {116: 'power button', 28: 'Enter', 96: 'Enter', 352: 'OK'}  # KEY_POWER, KEY_ENTER, KEY_KPENTER, KEY_OK
+KEY_POWER = 116
+ARROWS = {105: '←', 103: '↑', 106: '→', 108: '↓'}  # KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN
+SUBMIT = {28, 96, 352, 353}  # KEY_ENTER, KEY_KPENTER, KEY_OK, KEY_SELECT
+CLEAR = {1, 14, 158, 174}  # KEY_ESC, KEY_BACKSPACE, KEY_BACK, KEY_EXIT
+KEYS = {KEY_POWER} | set(ARROWS) | SUBMIT | CLEAR
 BUS_VIRTUAL = 0x06
+BUS_HOST = 0x19
+POWER_BUTTON_PLACES = ('LNXPWRBN/', 'PNP0C0C/')  # the input0 of drivers/acpi/button.c: "<hid>/button/input0"
 KEY_MAX = 0x2ff
 EVENT = struct.Struct('llHHi')  # struct input_event of a 64-bit kernel: the time, type, code, value
+CODE_LENGTH = 12
+TRIES = 3
+WHAT = {'once': 31661, 'always': 31662, 'menu': 31663, 'any': 31664, 'approved': 31665, 'older': 31666}
+LOCKED = {'start': 31670, 'all': 31671, 'count': 31672}
+LANGUAGES = '/usr/share/kodi/addons/service.libreelec.settings/resources/language'
+WIDTH = 76
+
+# the texts of the screen as the settings add-on has them in English (resource.language.en_gb/strings.po, which must say
+# the same): the screen keeps them where the add-on cannot be read
+TEXTS = {
+    31660: 'LibreELEC Hades asks a person at this computer whether to allow this:',
+    31661: 'This start without the seal. Until the next restart, what runs on this system can change the boot '
+           'partition, the disk of the system and the variables of the firmware.',
+    31662: 'Every start without the seal, until it is turned off again in the settings. What runs on this system can '
+           'then change the boot partition, the disk of the system and the variables of the firmware.',
+    31663: 'The boot menus start the entry that shows the internal disks (Show the internal disks, in the settings).',
+    31664: 'Installing the update placed in the update folder without a check ("any", chosen in the settings).',
+    31665: 'Installing the update approved on the screen, which the update channel did not sign: %s',
+    31666: 'Going back to an older release: %s',
+    31667: 'To allow it within %d seconds, press the power button of the computer, or type this code with the arrows '
+           'of a keyboard or of a remote and then press OK or Enter:',
+    31668: 'The remote of the TV does not reach this screen; a keyboard does, and so does a remote with its own USB '
+           'receiver. Back, Backspace or Esc clears what was typed. Otherwise nothing changes, and LibreELEC Hades '
+           'starts as before.',
+    31669: 'That was not the code, so here is a new one. Attempts left: %d',
+    31670: 'Too many wrong codes in this start: only the power button of the computer can allow it now.',
+    31671: 'Too many wrong codes were typed since a person last allowed something here: only the power button of the '
+           'computer can allow it now. After that, the code can be used again.',
+    31672: 'The code cannot be used now, because the boot partition cannot be written to count the attempts: only the '
+           'power button of the computer can allow it.',
+    31673: 'To allow it, press the power button of the computer within %d seconds. Otherwise nothing changes, and '
+           'LibreELEC Hades starts as before.',
+    31674: 'Typed:',
+}
+
+
+def unquote(s):
+    """the text of a "..." of a .po file, or None"""
+    if len(s) < 2 or s[0] != '"' or s[-1] != '"':
+        return None
+    return re.sub(r'\\(.)', lambda m: {'n': '\n', 't': '\t'}.get(m.group(1), m.group(1)), s[1:-1])
+
+
+def read_po(path):
+    """{id: text} of a strings.po of Kodi: the msgstr, or the msgid where it is empty (en_gb); {} where it cannot be
+    read"""
+    texts = {}
+    try:
+        with open(path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeError):
+        return texts
+    entry, field = {}, None
+
+    def done():
+        m = re.fullmatch(r'#(\d+)', entry.get('msgctxt') or '')
+        if m and (entry.get('msgstr') or entry.get('msgid')):
+            texts[int(m.group(1))] = entry.get('msgstr') or entry.get('msgid')
+
+    for line in lines + ['']:
+        s = line.strip()
+        m = re.fullmatch(r'(msgctxt|msgid|msgstr)\s+(".*")', s)
+        if not s or (m and m.group(1) == 'msgctxt' and 'msgid' in entry):
+            done()
+            entry, field = {}, None
+        if m:
+            field = m.group(1)
+            entry[field] = unquote(m.group(2)) or ''
+        elif s.startswith('"') and field:
+            entry[field] += unquote(s) or ''
+    return texts
+
+
+class Texts:
+    """the texts of the screen in the language of Kodi, each in English where it has none (or a wrong %)"""
+
+    def __init__(self, lang, folder=LANGUAGES):
+        self.english = dict(TEXTS)
+        self.english.update({n: t for n, t in read_po(os.path.join(folder, 'resource.language.en_gb', 'strings.po'))
+                             .items() if n in TEXTS})
+        self.local = {}
+        if lang != 'en_gb' and re.fullmatch(r'[a-z]{2,3}_[a-z]{2}', lang or ''):
+            self.local = read_po(os.path.join(folder, 'resource.language.%s' % lang, 'strings.po'))
+
+    def __call__(self, n, *args):
+        for text in (self.local.get(n), self.english.get(n), TEXTS[n]):
+            if not text:
+                continue
+            try:
+                return (text % args if args else text).replace('[CR]', '\n')
+            except (TypeError, ValueError):
+                continue
+        return ''
+
+
+def clean(text, most=100):
+    """a text from outside the program (the name of a release) as the screen may show it: printable, and not long"""
+    return ''.join(c for c in text if c.isprintable())[:most]
+
+
+def new_code():
+    return [secrets.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]
+
+
+def grouped(arrows, gap='  ', group=4, between='     '):
+    return between.join(gap.join(arrows[i:i + group]) for i in range(0, len(arrows), group))
+
+
+class Question:
+    """the attempts at the code: key() for each key of a keyboard or remote that is pressed, True for the code"""
+
+    def __init__(self, tries, draw=new_code):
+        self.left = max(tries, 0)
+        self.wrong = 0
+        self.draw = draw
+        self.typed = []
+        self.code = self.draw() if self.left else None
+        self.changed = True  # (a new code, or none: the whole screen again)
+
+    def key(self, code):
+        if self.code is None:
+            return False
+        if code in ARROWS:
+            if len(self.typed) < len(self.code):
+                self.typed.append(ARROWS[code])
+        elif code in CLEAR:
+            self.typed = []
+        elif code in SUBMIT and len(self.typed) == len(self.code):
+            if hmac.compare_digest(''.join(self.typed).encode(), ''.join(self.code).encode()):
+                return True
+            self.wrong += 1
+            self.left -= 1
+            self.typed = []
+            self.code = self.draw() if self.left else None
+            self.changed = True
+        return False
+
+
+class Screen:
+    """what the console shows: the question, how to allow it, the code; and a line of what was typed and the seconds"""
+
+    def __init__(self, console, texts, what, detail, locked):
+        self.console, self.t, self.locked = console, texts, locked
+        self.asked = texts(WHAT[what], clean(detail) or '?') if what in ('approved', 'older') else texts(WHAT[what])
+
+    def para(self, text, indent='  '):
+        return '\n'.join(textwrap.fill(p, WIDTH, initial_indent=indent, subsequent_indent=indent) if p else ''
+                         for p in text.split('\n')) + '\n\n'
+
+    def show(self, q, first, left):
+        t = self.t
+        out = '\033[H\033[J\n' + self.para(t(31660)) + self.para(self.asked)
+        if q.code is not None:
+            if not first:
+                out += self.para(t(31669, q.left))
+            out += self.para(t(31667, left))
+            out += '      ' + grouped(q.code) + '\n\n'
+            out += self.para(t(31668))
+        else:
+            out += self.para(t(LOCKED[self.locked]))
+            out += self.para(t(31673, left))
+        self.console.write(out)
+        self.console.flush()
+
+    def line(self, q, left):
+        if q.code is not None:
+            typed = grouped(q.typed, ' ', 4, '  ')
+            text = '  %s %-30s %2d/%d   %2d s' % (self.t(31674), typed, len(q.typed), len(q.code), left)
+        else:
+            text = '  %2d s' % left
+        self.console.write('\r' + text + '\033[K')
+        self.console.flush()
 
 
 def ioc(direction, nr, size):
@@ -44,9 +245,18 @@ def has(buf, n):
     return n // 8 < len(buf) and buf[n // 8] >> (n % 8) & 1
 
 
-def usable(path):
-    """An open evdev device that can give one of KEYS and is not virtual, and the keys that it holds down now; or
-    None"""
+def kind(bus, place, keys):
+    """what a device can answer, from its bus, its place (EVIOCGPHYS) and its keys: (the power button of the
+    computer, the code)"""
+    if bus == BUS_VIRTUAL:
+        return False, False
+    power = bus == BUS_HOST and KEY_POWER in keys and place.startswith(POWER_BUTTON_PLACES)
+    code = all(k in keys for k in ARROWS) and any(k in keys for k in SUBMIT)
+    return power, code
+
+
+def look(path):
+    """an evdev device that can answer: (fd, power button, code, the keys that it holds down now); or None"""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
@@ -54,95 +264,162 @@ def usable(path):
     try:
         ident = bytearray(8)
         fcntl.ioctl(fd, ioc(2, 0x02, 8), ident, True)  # EVIOCGID: bus, vendor, product, version
-        if struct.unpack('HHHH', ident)[0] == BUS_VIRTUAL:
-            raise OSError('virtual')
+        place = bytearray(64)
+        try:
+            fcntl.ioctl(fd, ioc(2, 0x07, len(place)), place, True)  # EVIOCGPHYS
+        except OSError:
+            pass  # (a device without a place)
         if not has(bits(fd, 0x20, 32), EV_KEY):  # EVIOCGBIT(0): the kinds of event
             raise OSError('no keys')
         caps = bits(fd, 0x20 + EV_KEY, KEY_MAX + 1)  # EVIOCGBIT(EV_KEY)
-        if not any(has(caps, k) for k in KEYS):
-            raise OSError('none of the keys')
+        power, code = kind(struct.unpack('HHHH', ident)[0], place.split(b'\0')[0].decode('ascii', 'replace'),
+                           {k for k in KEYS if has(caps, k)})
+        if not (power or code):
+            raise OSError('it cannot answer')
         down = bits(fd, 0x18, KEY_MAX + 1)  # EVIOCGKEY: what is held down now
-        return fd, {k for k in KEYS if has(down, k)}
+        return fd, power, code, {k for k in KEYS if has(down, k)}
     except OSError:
         os.close(fd)
         return None
 
 
-def scan(devices):
-    try:
-        names = sorted(n for n in os.listdir('/dev/input') if n.startswith('event'))
-    except OSError:
-        names = []
-    for n in names:
-        p = os.path.join('/dev/input', n)
-        if p not in devices:
-            got = usable(p)
-            devices[p] = got  # (None: looked at, not usable; not looked at again)
+class Devices:
+    """the devices of /dev/input that can answer, each looked at once (a keyboard that a USB hub brings later is taken
+    as it comes): what each can answer, and the keys that it held down when it came"""
 
+    def __init__(self, folder='/dev/input'):
+        self.folder = folder
+        self.seen = {}  # path: (fd, power button, code), or None: looked at, it cannot answer
+        self.held = {}
 
-def main():
-    if len(sys.argv) not in (2, 3) or not sys.argv[1].isdigit() or sys.argv[2:] not in ([], ['--console']):
-        sys.exit(__doc__)
-    seconds = int(sys.argv[1])
-    console = None
-    if sys.argv[2:] == ['--console']:
+    def refresh(self):
         try:
-            console = open('/dev/console', 'w')
+            names = sorted(n for n in os.listdir(self.folder) if n.startswith('event'))
         except OSError:
-            console = None
-    end = time.monotonic() + seconds
-    devices = {}
-    held = {}
-    shown = None
-    while True:
-        # (a keyboard that a USB hub brings later is taken as it comes)
-        scan(devices)
-        for p, got in devices.items():
-            if got and p not in held:
-                held[p] = set(got[1])
-        fds = {got[0]: p for p, got in devices.items() if got}
-        left = end - time.monotonic()
-        if left <= 0:
-            break
-        if console:
-            s = int(left + 0.999)
-            if s != shown:
-                shown = s
-                console.write('\r  %2d s ' % s)
-                console.flush()
+            names = []
+        for n in names:
+            p = os.path.join(self.folder, n)
+            if p not in self.seen:
+                got = look(p)
+                self.seen[p] = got[:3] if got else None
+                if got:
+                    self.held[p] = set(got[3])
+
+    def any(self):
+        return any(self.seen.values())
+
+    def read(self, timeout):
+        """the keys of the devices within timeout seconds: (device, power button, code, key, value)"""
+        fds = {v[0]: p for p, v in self.seen.items() if v}
         if not fds:
-            if not any(devices.values()) and left < seconds - 5:
-                # (5 seconds for a USB keyboard to come)
-                sys.stderr.write('hades-confirm: no device here has a power button, Enter or OK\n')
-                if console:
-                    console.write('\n')
-                sys.exit(2)
-            time.sleep(0.2)
-            continue
-        ready, _, _ = select.select(list(fds), [], [], min(left, 0.5))
-        for fd in ready:
+            time.sleep(min(timeout, 0.2))
+            return []
+        events = []
+        for fd in select.select(list(fds), [], [], timeout)[0]:
             p = fds[fd]
             try:
                 data = os.read(fd, EVENT.size * 64)
             except OSError:
-                devices[p] = None
+                self.seen[p] = None
                 os.close(fd)
                 continue
             for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
-                _, _, kind, code, value = EVENT.unpack_from(data, i)
-                if kind != EV_KEY or code not in KEYS:
-                    continue
-                if value == 0:
-                    held[p].discard(code)
-                elif value == 1 and code not in held[p]:
-                    if console:
-                        console.write('\n')
-                    print('hades-confirm: %s pressed (%s)' % (KEYS[code], os.path.basename(p)))
-                    sys.exit(0)
-    if console:
-        console.write('\n')
-    print('hades-confirm: no press in %d s' % seconds)
-    sys.exit(1)
+                _, _, typ, key, value = EVENT.unpack_from(data, i)
+                if typ == EV_KEY and key in KEYS:
+                    events.append((p, self.seen[p][1], self.seen[p][2], key, value))
+        return events
+
+
+def ask(devices, screen, q, seconds, out, clock=time.monotonic):
+    """the wait: 0 and how it was allowed, 1 none in time, 2 no device can answer; the wrong codes go to out first"""
+    end = clock() + seconds
+    shown = None
+    status, said = 1, 'not allowed in %d s' % seconds
+    first = True
+    while status == 1:
+        devices.refresh()
+        left = end - clock()
+        if left <= 0:
+            break
+        s = int(left + 0.999)
+        if q.changed:
+            screen.show(q, first, s)
+            q.changed, first, shown = False, False, None
+        if s != shown:
+            shown = s
+            screen.line(q, s)
+        if not devices.any() and left < seconds - 5:
+            # (5 seconds for a USB keyboard to come)
+            status, said = 2, 'no device here has the power button of the computer, or arrows and OK or Enter'
+            sys.stderr.write('hades-confirm: %s\n' % said)
+            break
+        for p, power, code, key, value in devices.read(min(left, 0.5)):
+            held = devices.held.setdefault(p, set())
+            if value == 0:
+                held.discard(key)
+                continue
+            if value != 1 or key in held:
+                continue  # (a repeat, or a key held down from before)
+            if key == KEY_POWER:
+                if power:
+                    status, said = 0, 'allowed with the power button of the computer (%s)' % os.path.basename(p)
+                    break
+                continue
+            if code:
+                was = (len(q.typed), q.wrong)
+                if q.key(key):
+                    status, said = 0, 'allowed with the code, typed on %s' % os.path.basename(p)
+                    break
+                if (len(q.typed), q.wrong) != was:
+                    screen.line(q, shown)
+    screen.console.write('\033[H\033[J')
+    screen.console.flush()
+    out.write('wrong %d\n' % q.wrong)
+    if status == 1 and q.wrong:
+        said += ' (%d wrong code%s)' % (q.wrong, '' if q.wrong == 1 else 's')
+    out.write('hades-confirm: %s\n' % said)
+    out.flush()
+    return status
+
+
+def arguments(argv):
+    """{seconds, what, detail, lang, tries, locked}, or None"""
+    if not argv or not argv[0].isdigit():
+        return None
+    got = {'seconds': int(argv[0]), 'what': None, 'detail': '', 'lang': 'en_gb', 'tries': TRIES, 'locked': 'start'}
+    rest = argv[1:]
+    while rest:
+        if len(rest) < 2 or rest[0] not in ('--what', '--detail', '--lang', '--tries', '--locked'):
+            return None
+        name, value = rest[0][2:], rest[1]
+        if name == 'tries':
+            if not value.isdigit():
+                return None
+            value = int(value)
+        got[name] = value
+        rest = rest[2:]
+    if got['what'] not in WHAT or got['locked'] not in LOCKED:
+        return None
+    return got
+
+
+def confirm(args, console, devices, out, clock=time.monotonic, draw=new_code, folder=LANGUAGES):
+    """the question that the arguments say, on the console, answered by the devices"""
+    q = Question(args['tries'], draw)
+    screen = Screen(console, Texts(args['lang'], folder), args['what'], args['detail'], args['locked'])
+    return ask(devices, screen, q, args['seconds'], out, clock)
+
+
+def main():
+    args = arguments(sys.argv[1:])
+    if not args:
+        sys.exit(__doc__)
+    try:
+        console = open('/dev/console', 'w', encoding='utf-8', errors='replace')
+    except OSError:
+        console = open(os.devnull, 'w')
+        args['tries'] = 0  # (a code that cannot be shown: only the power button)
+    sys.exit(confirm(args, console, Devices(), sys.stdout))
 
 
 if __name__ == '__main__':

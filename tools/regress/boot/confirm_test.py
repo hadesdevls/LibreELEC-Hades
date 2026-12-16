@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+"""confirm_test.py <hades-confirm> <the settings add-on> <the init> <work folder>: the yes of a person at the computer
+that the init asks for before the seal (usr/lib/libreelec/hades-confirm, 2.0), run here with stand-ins for the devices,
+the clock and the console:
+  - the power button of the computer (the host bus, at LNXPWRBN/ or PNP0C0C/) allows, also once no attempt is left; the
+    power key of a keyboard, of a remote, of an infrared receiver on the host bus or of a virtual device does not;
+  - the code: 12 arrows of the four, drawn by secrets for each attempt; typed and then Enter, Enter of the keypad, OK or
+    Select, on a keyboard or a remote (PS/2 or USB), it allows; OK before the 12th arrow takes no attempt and arrows
+    after it are let go; Esc, Backspace, Back and Exit clear what was typed; a wrong code takes an attempt and a new code
+    is drawn; with none left (3, or what --tries gives) only the power button, and the screen says why (start, all,
+    count); a virtual device does not count; a key held down from before, and the repeat of a key, do not count;
+  - a device that types without seeing the screen (random arrows and Enter, as many as it likes): refused, and then
+    only the power button;
+  - the code goes only to the console: never an arrow on the standard output or error, nor on what the init keeps;
+  - the name of a release is shown without what would act on the screen;
+  - the texts: the English of the screen is that of the add-on's en_gb strings.po (#31660 to #31674), and es_es, es_ar
+    and es_mx have each once, with the English as msgid and the same % as the English; every character of each can be
+    shown by the console's font (code page 437); the screen takes the language of Kodi, English where the language has
+    no text or a text with a wrong %, and never a folder that a crafted language would name;
+  - the arguments, and the requests of evdev (EVIOCGID, EVIOCGPHYS, EVIOCGBIT, EVIOCGKEY) as linux/input.h makes them;
+  - the init asks only what the program knows (once, always, menu, any, approved, older), for 60 seconds.
+Each of the mutations of the program (MUTANTS) must fail a check. The last line: ALL PASSED, or N FAILED."""
+import importlib.util
+import inspect
+import io
+import os
+import random
+import re
+import shutil
+import sys
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.machinery import SourceFileLoader
+
+PROGRAM, ADDON, INIT, WORK = sys.argv[1:5]
+SOURCE = open(PROGRAM, encoding='utf-8').read()
+LANGUAGES = os.path.join(ADDON, 'resources', 'language')
+# (each version of the program under a name of its own, and no bytecode kept)
+sys.dont_write_bytecode = True
+os.makedirs(WORK, exist_ok=True)
+
+LEFT, UP, RIGHT, DOWN = 105, 103, 106, 108
+ARROW_KEY = {'←': LEFT, '↑': UP, '→': RIGHT, '↓': DOWN}
+POWER, ENTER, KPENTER, OK, SELECT, ESC, BACKSPACE, BACK, EXIT = 116, 28, 96, 352, 353, 1, 14, 158, 174
+ARROWS = set(ARROW_KEY.values())
+# (bus, place, keys) of the devices of the tests
+DEV = {
+    'button': (0x19, 'LNXPWRBN/button/input0', {POWER}),
+    'button2': (0x19, 'PNP0C0C/button/input0', {POWER}),
+    'keyboard': (0x03, 'usb-0000:00:14.0-1/input0', {ESC, BACKSPACE, ENTER, KPENTER, POWER} | ARROWS),
+    'ps2': (0x11, 'isa0060/serio0/input0', {ESC, BACKSPACE, ENTER, KPENTER, POWER} | ARROWS),
+    'remote': (0x03, 'usb-0000:00:14.0-2/input0', {OK, SELECT, BACK, EXIT, POWER} | ARROWS),
+    'ir': (0x19, 'ITE8708/ir0/input0', {POWER, OK} | ARROWS),
+    'vbutton': (0x06, 'LNXPWRBN/button/input0', {POWER}),
+    'vkeyboard': (0x06, 'py-evdev-uinput', {ENTER, POWER} | ARROWS),
+}
+IDS = range(31660, 31675)
+SPANISH = ('es_es', 'es_ar', 'es_mx')
+
+
+def load(source, name):
+    path = os.path.join(WORK, f'{name}.py')
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(source)
+    loader = SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def po(path):
+    """{id: [(msgid, msgstr)]} of a strings.po, read here (not by the program)"""
+    entries = {}
+    if not os.path.exists(path):
+        return entries
+    text = open(path, encoding='utf-8').read()
+    s = r'"((?:[^"\\]|\\.)*)"'
+    for m in re.finditer(r'^msgctxt "#(\d+)"\nmsgid %s\nmsgstr %s\n' % (s, s), text, re.M):
+        un = [re.sub(r'\\(.)', lambda x: {'n': '\n', 't': '\t'}.get(x.group(1), x.group(1)), g) for g in m.groups()[1:]]
+        entries.setdefault(int(m.group(1)), []).append(tuple(un))
+    return entries
+
+
+class Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+class Devices:
+    """the devices of a test, as the program's Devices: each read takes a quarter of a second and gives the next batch
+    of keys of the play (a generator), from the devices that can answer"""
+
+    def __init__(self, mod, clock, names, held):
+        self.mod, self.clock, self.play = mod, clock, iter(())
+        self.seen, self.held = {}, {}
+        for name in names:
+            bus, place, keys = DEV[name]
+            power, code = mod.kind(bus, place, set(keys))
+            p = '/dev/input/' + name
+            self.seen[p] = (None, power, code) if (power or code) else None
+            if self.seen[p]:
+                self.held[p] = set(held.get(name, ()))
+
+    def refresh(self):
+        pass
+
+    def any(self):
+        return any(self.seen.values())
+
+    def read(self, timeout):
+        self.clock.t += min(timeout, 0.25)
+        got = []
+        for name, key, value in next(self.play, None) or ():
+            v = self.seen.get('/dev/input/' + name)
+            if v and key in self.mod.KEYS:
+                got.append(('/dev/input/' + name, v[1], v[2], key, value))
+        return got
+
+
+class Run:
+    """one question: status, what the console showed, what the init got, what went to stdout and stderr, the codes
+    drawn"""
+
+    def __init__(self, mod, names, play, tries=3, what='once', detail='', lang='en_gb', locked='start', held=None,
+                 draw=None, folder=LANGUAGES):
+        self.codes = []
+        real = draw or mod.new_code
+
+        def drawing():
+            c = real()
+            self.codes.append(c)
+            return c
+
+        clock = Clock()
+        dev = Devices(mod, clock, names, held or {})
+        dev.play = play(self.codes)
+        args = mod.arguments(['60', '--what', what, '--detail', detail, '--lang', lang, '--tries', str(tries),
+                              '--locked', locked])
+        console, out, std = io.StringIO(), io.StringIO(), io.StringIO()
+        with redirect_stdout(std), redirect_stderr(std):
+            self.status = mod.confirm(args, console, dev, out, clock, drawing, folder)
+        self.console, self.out, self.std = console.getvalue(), out.getvalue(), std.getvalue()
+        self.wrong = re.findall(r'^wrong (\d+)$', self.out, re.M)
+        self.last = self.out.splitlines()[-1] if self.out else ''
+
+
+def idle(n):
+    return [[]] * n
+
+
+def press(dev, key):
+    return [[(dev, key, 1)], [(dev, key, 0)]]
+
+
+def typing(dev, arrows, submit=ENTER):
+    batches = []
+    for a in arrows:
+        batches += press(dev, ARROW_KEY[a])
+    return batches + (press(dev, submit) if submit else [])
+
+
+def other(code):
+    """a code that is not this one (its first arrow another)"""
+    arrows = list(ARROW_KEY)
+    return [arrows[(arrows.index(code[0]) + 1) % 4]] + list(code[1:])
+
+
+def fixed(*codes):
+    it = iter(codes)
+    return lambda: list(next(it))
+
+
+def play_of(*parts):
+    """the play of a test: each part a list of batches, or a function of the codes drawn so far that gives one when it
+    is reached (after the keys before it were taken)"""
+    def play(codes):
+        for part in parts:
+            for b in (part(codes) if callable(part) else part):
+                yield b
+    return play
+
+
+def flat(console):
+    """what the console showed, its lines joined again as the texts are"""
+    return re.sub(r'\n  (?=\S)', ' ', console)
+
+
+C1 = '←↑→↓' * 3
+C2 = '↓→↑←' * 3
+C3 = '↑↑↓↓' * 3
+C4 = '→←→←' * 3
+
+
+def checks(mod, say):
+    """every check on one version of the program; say(ok, what) for each"""
+    def tx(n, lang='en_gb'):
+        return mod.Texts(lang, LANGUAGES)(n)
+
+    def no_arrows(r, what):
+        leaked = [s for s in (r.out, r.std) if any(a in s for a in ARROW_KEY)]
+        say(not leaked, f'{what}: no arrow on the standard output or error, nor in what the init keeps')
+
+    # --- the power button of the computer, and power keys that are not it
+    for name in ('button', 'button2'):
+        r = Run(mod, [name, 'keyboard'], lambda c, n=name: iter(idle(8) + press(n, POWER)))
+        say(r.status == 0 and r.wrong == ['0'] and 'power button of the computer' in r.last,
+            f'the power button of the computer ({DEV[name][1]}) allows: {r.status} {r.last!r}')
+    for name in ('keyboard', 'remote', 'ir'):
+        r = Run(mod, [name, 'button'], lambda c, n=name: iter(idle(8) + press(n, POWER)))
+        say(r.status == 1, f'the power key of {name} ({DEV[name][1]}) does not allow: {r.status} {r.last!r}')
+    r = Run(mod, ['vbutton', 'keyboard'], lambda c: iter(idle(8) + press('vbutton', POWER)))
+    say(r.status == 1, f'the power key of a virtual device at LNXPWRBN/ does not allow: {r.status} {r.last!r}')
+    r = Run(mod, ['vbutton'], lambda c: iter(idle(8) + press('vbutton', POWER)))
+    say(r.status == 2 and 'no device here' in r.last, f'a virtual device alone: no device can answer: {r.status}')
+
+    # --- the code
+    for name, submit in (('keyboard', ENTER), ('keyboard', KPENTER), ('ps2', ENTER), ('remote', OK),
+                         ('remote', SELECT)):
+        r = Run(mod, [name, 'button'], play_of(idle(8), lambda c, n=name, s=submit: typing(n, c[-1], s)))
+        say(r.status == 0 and r.wrong == ['0'] and 'with the code' in r.last and len(r.codes) == 1,
+            f'the code typed on {name}, then key {submit}: allowed {r.status} {r.last!r}')
+        no_arrows(r, f'the code on {name}')
+        say(mod.grouped(r.codes[0]) in r.console if r.codes else False, f'the code on {name}: shown on the console')
+    r = Run(mod, ['vkeyboard', 'button'], play_of(idle(8), lambda c: typing('vkeyboard', c[-1])))
+    say(r.status == 1, f'the code typed on a virtual device does not allow: {r.status} {r.last!r}')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', c[-1][:11]),
+                                               press('keyboard', ESC), lambda c: typing('keyboard', c[-1])))
+    say(r.status == 0 and r.wrong == ['0'] and len(r.codes) == 1,
+        f'Enter before the 12th arrow takes no attempt: {r.status} {r.wrong} {len(r.codes)} codes')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', list(c[-1]) + ['←'])))
+    say(r.status == 0 and r.wrong == ['0'], f'an arrow after the 12th is let go: {r.status} {r.wrong}')
+    for name, key in (('keyboard', ESC), ('keyboard', BACKSPACE), ('remote', BACK), ('remote', EXIT)):
+        submit = ENTER if name == 'keyboard' else OK
+        r = Run(mod, [name, 'button'], play_of(idle(8), lambda c, n=name: typing(n, c[-1][:5], None), press(name, key),
+                                             lambda c, n=name, s=submit: typing(n, c[-1], s)))
+        say(r.status == 0 and r.wrong == ['0'], f'key {key} of {name} clears what was typed: {r.status} {r.wrong}')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', other(c[-1])), idle(4),
+                                               lambda c: typing('keyboard', c[-1])), draw=fixed(C1, C2))
+    say(r.status == 0 and r.wrong == ['1'] and [''.join(c) for c in r.codes] == [C1, C2],
+        f'a wrong code takes an attempt and a new code is drawn; the new one allows: {r.status} {r.wrong}')
+    say(mod.Texts('en_gb', LANGUAGES)(31669, 2) in flat(r.console),
+        'a wrong code: the screen says so, with the attempts left')
+    no_arrows(r, 'a wrong code')
+    three = [lambda c: typing('keyboard', other(c[-1])), idle(4)] * 3
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), *three, lambda c: typing('keyboard', C1), idle(4),
+                                               press('button', POWER)), draw=fixed(C1, C2, C3))
+    say(r.status == 0 and r.wrong == ['3'] and len(r.codes) == 3 and 'power button' in r.last,
+        f'three wrong codes: then only the power button, which allows: {r.status} {r.wrong} {r.last!r}')
+    say(tx(31670) in flat(r.console), 'three wrong codes: the screen says that only the power button can allow it')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), *three, lambda c: typing('keyboard', C1)),
+            draw=fixed(C1, C2, C3))
+    say(r.status == 1 and r.wrong == ['3'] and r.last.endswith('(3 wrong codes)'),
+        f'three wrong codes and nothing more: not allowed in time: {r.status} {r.last!r}')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', other(c[-1])), idle(4),
+                                               lambda c: typing('keyboard', C1)), tries=1, locked='all',
+            draw=fixed(C1, C2))
+    say(r.status == 1 and r.wrong == ['1'] and len(r.codes) == 1 and tx(31671) in flat(r.console),
+        f'--tries 1: one wrong code, then only the power button ("all" said): {r.status} {r.wrong}')
+    for why, n in (('all', 31671), ('count', 31672), ('start', 31670)):
+        r = Run(mod, ['keyboard', 'button'], play_of(idle(8), typing('keyboard', C1), idle(4),
+                                                   press('button', POWER)), tries=0, locked=why, draw=fixed(C1))
+        say(r.status == 0 and r.codes == [] and r.wrong == ['0'] and tx(n) in flat(r.console) and
+            mod.grouped(list(C1)) not in r.console and 'power button' in r.last,
+            f'--tries 0 --locked {why}: no code, the screen says why, the power button allows: {r.status} {r.last!r}')
+
+    # --- what does not count as a press
+    r = Run(mod, ['button', 'keyboard'], lambda c: iter(idle(8) + [[('button', POWER, 1)]]), held={'button': {POWER}})
+    say(r.status == 1, f'the power button held down from before does not allow: {r.status}')
+    r = Run(mod, ['button', 'keyboard'], lambda c: iter(idle(8) + [[('button', POWER, 0)], [('button', POWER, 1)]]),
+            held={'button': {POWER}})
+    say(r.status == 0, f'the power button held down from before, let go and pressed: allows {r.status}')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', c[-1])), held={'keyboard': {ENTER}})
+    say(r.status == 1 and r.wrong == ['0'], f'Enter held down from before does not submit: {r.status} {r.wrong}')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', c[-1]), press('keyboard', ENTER)),
+            held={'keyboard': {ENTER}})
+    say(r.status == 0, f'Enter held down from before, let go and pressed again: allows {r.status}')
+
+    def with_repeat(c):
+        b = typing('keyboard', c[-1])
+        return b[:1] + [[('keyboard', b[0][0][1], 2)]] * 3 + b[1:]
+
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), with_repeat))
+    say(r.status == 0 and r.wrong == ['0'], f'the repeat of a key held down does not type: {r.status} {r.wrong}')
+
+    # --- a device that types without seeing the screen
+    rnd = random.Random(2026)
+
+    def blind(c):
+        for _ in range(40):
+            for b in typing('keyboard', [rnd.choice(list(ARROW_KEY)) for _ in range(12)]) + idle(4):
+                yield b
+
+    r = Run(mod, ['keyboard', 'button'], blind)
+    say(r.status == 1 and r.wrong == ['3'] and len(r.codes) == 3,
+        f'random arrows and Enter, as many as a device likes: refused, 3 attempts taken: {r.status} {r.wrong}')
+    no_arrows(r, 'random arrows')
+
+    # --- the screen
+    r = Run(mod, ['button'], lambda c: iter(idle(8)), what='older', detail='1.3.2\x1b[2J\x07\nnext' + 'x' * 200)
+    say('\x1b[2J' not in r.console and '\x07' not in r.console and '1.3.2[2Jnext' in r.console and
+        'x' * 100 not in r.console.replace('\n', '').replace('  ', ''),
+        'the name of a release: shown without what acts on the screen, and not long')
+    r = Run(mod, ['button'], lambda c: iter(idle(8)), what='approved', detail='LibreELEC-Hades-2.0.1.tar')
+    say(mod.Texts('en_gb', LANGUAGES)(31665, 'LibreELEC-Hades-2.0.1.tar') in flat(r.console),
+        'an approved update: the screen says so, with its name')
+    for what, n in (('once', 31661), ('always', 31662), ('menu', 31663), ('any', 31664)):
+        r = Run(mod, ['button'], lambda c: iter(idle(8)), what=what)
+        say(tx(n) in flat(r.console) and tx(31660) in flat(r.console),
+            f'what is asked, {what}: the screen says it')
+    sp = po(os.path.join(LANGUAGES, 'resource.language.es_es', 'strings.po'))
+    r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), lang='es_es')
+    want = sp.get(31660, [('', '')])[0][1]
+    say(bool(want) and want in flat(r.console), f'es_es: the screen in Spanish ({want[:40]!r})')
+    r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), lang='xx_yy')
+    say(tx(31660) in flat(r.console), 'a language without texts: the screen in English')
+    crafted = os.path.join(WORK, 'languages')
+    shutil.rmtree(crafted, ignore_errors=True)
+    shutil.copytree(os.path.join(LANGUAGES, 'resource.language.en_gb'),
+                    os.path.join(crafted, 'resource.language.en_gb'))
+    # (en_gb/../../evil: the folder of en_gb, then out of the folder of the languages, to <work>/evil)
+    for d, text in ((os.path.join(WORK, 'evil'), 'EVIL TEXT OF A CRAFTED FOLDER'),
+                    (os.path.join(crafted, 'resource.language.zz_zz'), 'BAD %s %s')):
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        with open(os.path.join(d, 'strings.po'), 'w', encoding='utf-8') as f:
+            f.write(f'msgctxt "#31660"\nmsgid "x"\nmsgstr "{text}"\n\nmsgctxt "#31669"\nmsgid "x"\nmsgstr "{text}"\n')
+    escape = 'en_gb/../../evil'
+    say(os.path.isfile(os.path.join(crafted, 'resource.language.' + escape, 'strings.po')),
+        f'the language {escape!r} names a strings.po out of the folder of the languages')
+    r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), lang=escape, folder=crafted)
+    say('EVIL' not in r.console and tx(31660) in flat(r.console), 'a language that names another folder: not read')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', other(c[-1]))), lang='zz_zz',
+            folder=crafted)
+    say(mod.Texts('en_gb', LANGUAGES)(31669, 2) in flat(r.console) and 'BAD' in r.console,
+        'a translation with a wrong %: that text in English, the others as translated')
+
+    # --- the arguments, the requests of evdev, the code
+    a = mod.arguments(['60', '--what', 'once'])
+    say(a is not None and (a['tries'], a['locked'], a['lang'], a['detail']) == (3, 'start', 'en_gb', ''),
+        f'the arguments: what is not given is 3 attempts, "start", en_gb: {a}')
+    bad = (['60', '--what', 'nope'], ['60', '--what', 'once', '--tries', 'x'], ['x', '--what', 'once'],
+           ['60', '--what', 'once', '--locked', 'never'], ['60', '--bogus', '1', '--what', 'once'],
+           ['60', '--what'], ['60'])
+    say(all(mod.arguments(b) is None for b in bad), 'arguments that are not right: none taken')
+    say((mod.ioc(2, 0x02, 8), mod.ioc(2, 0x07, 64), mod.ioc(2, 0x20, 4), mod.ioc(2, 0x21, 96), mod.ioc(2, 0x18, 96)) ==
+        (0x80084502, 0x80404507, 0x80044520, 0x80604521, 0x80604518) and (mod.KEY_MAX + 8) // 8 == 96,
+        'EVIOCGID, EVIOCGPHYS(64), EVIOCGBIT(0), EVIOCGBIT(EV_KEY), EVIOCGKEY: as linux/input.h makes them')
+    codes = [mod.new_code() for _ in range(10)]
+    say(all(len(c) == 12 and set(c) <= set(ARROW_KEY) for c in codes), 'the code: 12 arrows of the four')
+    say(len({''.join(c) for c in codes}) == 10 and set().union(*codes) == set(ARROW_KEY),
+        'the code: 10 drawn, all different, every arrow drawn')
+    say('secrets.choice' in inspect.getsource(mod.new_code) and 'random' not in inspect.getsource(mod.new_code),
+        'the code: drawn by secrets')
+
+
+def shown(c):
+    """a character that the console's font has: code page 437 (as the default map of the kernel's console,
+    drivers/tty/vt/cp437.uni, which also gives the four arrows to the glyphs 0x18 to 0x1b)"""
+    return c in ARROW_KEY or c.encode('cp437', 'ignore') != b''
+
+
+def strings_and_init(say):
+    """the texts of the screen in the add-on, and the questions of the init (not of the program's version)"""
+    mod = load(SOURCE, 'hades_confirm_texts')
+    en = po(os.path.join(LANGUAGES, 'resource.language.en_gb', 'strings.po'))
+    say(all(len(en.get(n, [])) == 1 and en[n][0] == (mod.TEXTS[n], '') for n in IDS),
+        'en_gb: #31660 to #31674 once each, msgid as the screen has it, msgstr empty')
+    for n in IDS:
+        if len(en.get(n, [])) == 1 and en[n][0][0] != mod.TEXTS[n]:
+            print(f'  #{n}: {en[n][0][0]!r}\n   screen: {mod.TEXTS[n]!r}')
+    for lang in SPANISH:
+        tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
+        ok = all(len(tr.get(n, [])) == 1 for n in IDS)
+        say(ok, f'{lang}: #31660 to #31674 once each')
+        if not ok:
+            continue
+        say(all(tr[n][0][0] == mod.TEXTS[n] for n in IDS), f'{lang}: the msgids are the English ones')
+        say(all(tr[n][0][1] for n in IDS), f'{lang}: every one translated')
+        say(all(sorted(re.findall(r'%[sd]', tr[n][0][1])) == sorted(re.findall(r'%[sd]', mod.TEXTS[n])) for n in IDS),
+            f'{lang}: the same % as in English')
+        bad = [(n, c) for n in IDS for c in tr[n][0][1] if not shown(c)]
+        say(not bad, f'{lang}: every character can be shown by the console font (code page 437): {bad[:5]}')
+        t = mod.Texts(lang, LANGUAGES)
+        say(all(t(n) == tr[n][0][1] for n in IDS if '%' not in tr[n][0][1]), f'{lang}: the program reads them so')
+    bad = [(n, c) for n in IDS for c in mod.TEXTS[n] if not shown(c)]
+    say(not bad, f'English: every character can be shown by the console font (code page 437): {bad[:5]}')
+    init = open(INIT, encoding='utf-8').read()
+    calls = re.findall(r'hades_confirm ("\$what"|[a-z]+)', init)
+    whats = set(re.findall(r'^\s+what=([a-z]+)$', init, re.M))
+    names = {c for c in calls if c != '"$what"'} | (whats if '"$what"' in calls else set())
+    say(names == set(mod.WHAT), f'the init asks what the program knows, each of it: {sorted(names)}')
+    say(not re.search(r'hades_confirm "[A-Za-z ]', init), 'the init asks no sentence of its own')
+    say(re.search(r'hades-confirm 60 --what "\$1" --detail "\$2" \\\n\s+--lang "\$\(hades_confirm_lang\)" '
+                  r'--tries \$tries --locked \$why >\$log 2>&1', init) is not None,
+        'the init asks for 60 seconds, with what, the release, the language and the attempts')
+
+
+failed = 0
+
+
+def say(ok, what):
+    global failed
+    print(f'{"ok" if ok else "FAIL"}: {what}', flush=True)
+    failed += 0 if ok else 1
+
+
+# the mutations of the program: each must fail a check
+MUTANTS = {
+    'P1 the power key of any device': ('    power = bus == BUS_HOST and KEY_POWER in keys and '
+                                       'place.startswith(POWER_BUTTON_PLACES)\n', '    power = KEY_POWER in keys\n'),
+    'P2 any power key on the host bus': ('    power = bus == BUS_HOST and KEY_POWER in keys and '
+                                         'place.startswith(POWER_BUTTON_PLACES)\n',
+                                         '    power = bus == BUS_HOST and KEY_POWER in keys\n'),
+    'P3 any 12 arrows': ("            if hmac.compare_digest(''.join(self.typed).encode(), ''.join(self.code).encode()):\n",
+                         '            if True:\n'),
+    'P4 OK before the 12th arrow takes an attempt': ('        elif code in SUBMIT and len(self.typed) == len(self.code):\n',
+                                                     '        elif code in SUBMIT:\n'),
+    'P5 no end to the attempts': ('            self.left -= 1\n', '            self.left -= 0\n'),
+    'P6 no power button once no attempt is left': ('                if power:\n',
+                                                   '                if power and q.code is not None:\n'),
+    'P7 the code on the standard output': ("            out += '      ' + grouped(q.code) + '\\n\\n'\n",
+                                           "            out += '      ' + grouped(q.code) + '\\n\\n'\n"
+                                           "            print(''.join(q.code))\n"),
+    'P8 a short code': ('CODE_LENGTH = 12\n', 'CODE_LENGTH = 6\n'),
+    'P9 a fixed code': ('    return [secrets.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]\n',
+                        '    return [sorted(ARROWS.values())[0]] * CODE_LENGTH\n'),
+    'P10 a virtual device': ('    if bus == BUS_VIRTUAL:\n        return False, False\n',
+                             '    if False:\n        return False, False\n'),
+    'P11 a key held down from before': ('            if value != 1 or key in held:\n', '            if value != 1:\n'),
+    'P12 the repeat of a key': ('            if value != 1 or key in held:\n', '            if key in held:\n'),
+    'P13 the name of a release as it came': ("    return ''.join(c for c in text if c.isprintable())[:most]\n",
+                                             '    return text[:most]\n'),
+    'P14 the wrong codes not said to the init': ("    out.write('wrong %d\\n' % q.wrong)\n", "    out.write('wrong 0\\n')\n"),
+    'P15 the attempts of --tries not taken': ("    q = Question(args['tries'], draw)\n", '    q = Question(TRIES, draw)\n'),
+    'P16 any folder of languages': ("        if lang != 'en_gb' and re.fullmatch(r'[a-z]{2,3}_[a-z]{2}', lang or ''):\n",
+                                    "        if lang != 'en_gb':\n"),
+    'P17 a random that is not for secrets': ('    return [secrets.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]\n',
+                                             '    import random\n'
+                                             '    return [random.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]\n'),
+}
+
+checks(load(SOURCE, 'hades_confirm'), say)
+strings_and_init(say)
+for name, (old, new) in MUTANTS.items():
+    if SOURCE.count(old) != 1:
+        say(False, f'mutation {name}: its text is {SOURCE.count(old)} times in the program (must be once)')
+        continue
+    caught = []
+    try:
+        with redirect_stdout(io.StringIO()):
+            checks(load(SOURCE.replace(old, new), 'mutant_' + name.split()[0]),
+                   lambda ok, what: caught.append(what) if not ok else None)
+    except Exception as e:  # a mutant that breaks the program is caught as well
+        caught.append(f'{type(e).__name__}: {e}')
+    say(bool(caught), f'mutation {name} caught: {caught[0] if caught else "by no check"}')
+print('ALL PASSED' if not failed else f'{failed} FAILED')
+sys.exit(1 if failed else 0)

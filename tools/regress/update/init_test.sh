@@ -12,9 +12,10 @@
 #   - hades_update_backup: the copy of the settings before the boot partition is written, with the room that
 #     hades_update_flash needs next as its reserve; off with "no"; a copy not made never stops the update;
 #   - hades_update_used: the approval and the yes to going back are used once (never through a link);
-#   - hades_update_gate and hades_sb_proof: what lowers the protection waits for a press (hades_confirm): "any", an
-#     update approved on the screen and going back to an older release; without the press, not installed, "any" goes
-#     back to asking and the approval and the yes are used; a signed update asks nothing;
+#   - hades_update_gate and hades_sb_proof: what lowers the protection waits for a yes at the computer (hades_confirm):
+#     "any", an update approved on the screen and going back to an older release (each asked by its name, with the
+#     release); without the yes, not installed, "any" goes back to asking and the approval and the yes are used; a
+#     signed update asks nothing;
 #   - hades_update_anchor: the policy of the root keys kept in the storage and its copy in the boot partition; where they
 #     differ, the client of the system decides, and only a new copy that it gives is written to the boot partition
 #     (writable for that alone); never through a link, not in a Live start; a boot step before check_update;
@@ -81,7 +82,7 @@ hades_update_fail() { echo "\$1 \$2 \$3" >> \$R/result; }
 hades_sb_installed() { [ -f \$R/sb ]; }
 hades_sb_say() { echo "\$1" >> \$R/kmsg; }
 hades_sb_fail() { echo "sb-fail: \$1" >> \$R/result; }
-hades_confirm() { echo "\$1" >> \$R/asked; return \$(cat \$R/press); }
+hades_confirm() { echo "\$1|\$2" >> \$R/asked; return \$(cat \$R/press); }
 mount() { echo "mount \$*" >> \$R/mounts; }
 hades_in_sysroot() {
   local out=\$1
@@ -194,39 +195,39 @@ checks() { # the checks, on the init $1
   setup; rm -rf "$R/storage/.hades-update"; mkdir -p "$R/other"; echo '{}' > "$R/other/rollback.json"
   ln -s "$R/other" "$R/storage/.hades-update"; harness hades_update_used
   ok $([ -e "$R/other/rollback.json" ]; echo $?) 'used: never through a link'
-  # --- hades_update_gate: what lowers the protection waits for a press
+  # --- hades_update_gate: what lowers the protection waits for a yes at the computer
   local signed="hades_update: $TARN is release 2.0.1 of the update channel of this system, as its signed manifest says"
   local back="hades_update: $TARN is release 1.3.2 of the update channel of this system, as its signed manifest says; going back to an older release, with the yes of the person at the screen"
   local approved="hades_update: $TARN is the update approved on this system (not signed by its update channel)"
   local S=$R/storage/.cache/hades-update
   setup; echo any > "$S/manual-updates"; harness hades_update_gate
-  ok $(has asked '("any", chosen in the settings)' && has out 'returned 0' && [ ! -f "$R/calls" ] &&
-       has kmsg 'allowed with a press'; echo $?) 'gate: "any" asks for a press; with it, installed without a check'
+  ok $(has asked '^any|$' && has out 'returned 0' && [ ! -f "$R/calls" ] &&
+       has kmsg 'allowed at the computer'; echo $?) 'gate: "any" asks for a yes; with it, installed without a check'
   setup; echo any > "$S/manual-updates"; echo 1 > "$R/press"; harness hades_update_gate
   ok $(has out 'returned 1' && [ ! -e "$S/manual-updates" ] && [ ! -f "$R/calls" ] && [ -f "$R/storage/.update/$TARN" ] &&
-       has result '^other 0 The update was not installed: nobody pressed'; echo $?) \
-    'gate: "any" without a press: not installed, left in the folder, and updates placed by hand are asked about again'
+       has result '^other 0 The update was not installed: nobody allowed it at the computer'; echo $?) \
+    'gate: "any" without a yes: not installed, left in the folder, and updates placed by hand are asked about again'
   setup; echo "$signed" > "$R/answer"; harness hades_update_gate
   ok $(has out 'returned 0' && [ ! -f "$R/asked" ] && has calls 'check-update'; echo $?) 'gate: a signed update, nothing asked'
   setup; echo "$approved" > "$R/answer"; echo '{}' > "$S/approved-update.json"; harness hades_update_gate
-  ok $(has asked "install the update approved on the screen, which the update channel did not sign: $TARN\.\$" &&
+  ok $(has asked "^approved|$TARN\$" &&
        has out 'returned 0' && [ ! -e "$S/approved-update.json" ]; echo $?) \
-    'gate: an update approved on the screen asks for a press; with it, installed and the approval used'
+    'gate: an update approved on the screen asks for a yes, with its name; with it, installed and the approval used'
   setup; echo "$approved" > "$R/answer"; echo '{}' > "$S/approved-update.json"; echo 1 > "$R/press"; harness hades_update_gate
   ok $(has out 'returned 1' && [ ! -e "$S/approved-update.json" ] && [ -f "$R/storage/.update/$TARN" ] &&
-       has result '^other 0 The update was not installed: nobody pressed'; echo $?) \
-    'gate: approved, without a press: not installed, left in the folder, the approval used'
+       has result '^other 0 The update was not installed: nobody allowed it at the computer'; echo $?) \
+    'gate: approved, without a yes: not installed, left in the folder, the approval used'
   setup; echo "$back" > "$R/answer"; echo '{}' > "$R/storage/.hades-update/rollback.json"; echo 1 > "$R/press"
   harness hades_update_gate
-  ok $(has asked "^go back to an older release: $TARN\.\$" && has out 'returned 1' &&
+  ok $(has asked "^older|$TARN\$" && has out 'returned 1' &&
        [ ! -e "$R/storage/.hades-update/rollback.json" ]; echo $?) \
-    'gate: going back asks for a press; without it, not installed and the yes used'
+    'gate: going back asks for a yes, with the release; without it, not installed and the yes used'
   # --- hades_sb_proof: going back, with Secure Boot too
   setup; : > "$R/sb"; echo "$back" > "$R/answer"; echo '{}' > "$R/storage/.hades-update/rollback.json"; echo 1 > "$R/press"
   harness hades_sb_proof
-  ok $(has asked "^go back to an older release: $TARN\.\$" && has out 'returned 1' &&
-       [ ! -e "$R/storage/.hades-update/rollback.json" ] && has result '^sb-fail: nobody pressed'; echo $?) \
-    'Secure Boot: going back asks for a press; without it, not installed and the yes used'
+  ok $(has asked "^older|$TARN\$" && has out 'returned 1' &&
+       [ ! -e "$R/storage/.hades-update/rollback.json" ] && has result '^sb-fail: nobody allowed'; echo $?) \
+    'Secure Boot: going back asks for a yes, with the release; without it, not installed and the yes used'
   setup; : > "$R/sb"; echo "$signed" > "$R/answer"; harness hades_sb_proof
   ok $(has out 'returned 0' && [ ! -f "$R/asked" ] && has calls 'check-kept'; echo $?) 'Secure Boot: a newer release, nothing asked'
   # --- hades_update_anchor: the policy kept and its copy in the boot partition
@@ -301,11 +302,11 @@ M8|s/^  if ! hades_update_incoming; then$/  if false; then/
 M9|s/bs=65536 count=1/bs=65536 count=4/
 M10|s/^  \[ -L "\$HADES_UPDATE_TRUST" \] || rm -f/  rm -f/
 M11|s/\[ ! -L "\/update\$HADES_UPDATE_CLIENT" \]/true/
-M12|s/^    if hades_confirm "install the update placed/    if true || hades_confirm "install the update placed/
+M12|s/^    if hades_confirm any; then$/    if true || hades_confirm any; then/
 M13|s/^    rm -f "\$HADES_UPDATE_STATE\/manual-updates"$/    :/
-M14|s/^      if ! hades_confirm "\$what"; then$/      if false; then/
+M14|s/^      if ! hades_confirm "\$what" .*; then$/      if false; then/
 M15|s/^    elif grep -q '^hades_update: \.\* is the update approved on this system' "\$log"; then$/    elif false; then/
-M16|s/^       ! hades_confirm "go back to an older release/       false \&\& ! hades_confirm "go back to an older release/
+M16|s/^       ! hades_confirm older /       false \&\& ! hades_confirm older /
 M17|s/^  \[ -L "\$HADES_UPDATE_TRUST" \] \&\& return 0$/  :/
 M18|/^    hades_update_anchor \\$/d
 M19|s/^  if \[ -f "\$kept" \] \&\& \[ -f "\$HADES_UPDATE_ANCHOR" \] \&\& \[ "\$(md5sum/  if false \&\& [ "$(md5sum/

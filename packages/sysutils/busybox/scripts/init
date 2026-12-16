@@ -1358,11 +1358,11 @@ hades_sb_proof() {
   StartProgress spinner "Checking the update for Secure Boot... "
   if hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" check-kept "$UPDATE_ROOT" "$UPDATE_TAR"; then
     StopProgress "done"
-    # (Hades: going back to an older release with a press, as in hades_update_gate)
+    # (Hades: going back to an older release with a yes at the computer, as in hades_update_gate)
     if grep -q 'going back to an older release' "$log" &&
-       ! hades_confirm "go back to an older release: $(tail -n 1 "$log" | sed -e 's/^hades_update: //' -e 's/ is .*//')."; then
+       ! hades_confirm older "$(tail -n 1 "$log" | sed -e 's/^hades_update: //' -e 's/ is .*//')"; then
       hades_update_used
-      hades_sb_fail "nobody pressed the power button or Enter to allow going back to an older release"
+      hades_sb_fail "nobody allowed going back to an older release at the computer"
       return 1
     fi
     hades_sb_say "$(tail -n 1 "$log")"
@@ -1529,14 +1529,15 @@ hades_update_gate() {
   local log=/tmp/hades-update-gate.log what
   hades_sb_installed && return 0
   if [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
-    # (Hades: with a press, as everything that lowers the protection: a program can choose "any" for itself. Without
-    # it, the choice goes back to asking, and the update waits in the folder as one that was not approved)
-    if hades_confirm "install the update placed in the update folder without a check (\"any\", chosen in the settings)."; then
-      hades_update_say "an update placed in the update folder is installed without a check: chosen in the settings (as in LibreELEC), and allowed with a press"
+    # (Hades: with a yes at the computer, as everything that lowers the protection: a program can choose "any" for
+    # itself. Without it, the choice goes back to asking, and the update waits in the folder as one that was not
+    # approved)
+    if hades_confirm any; then
+      hades_update_say "an update placed in the update folder is installed without a check: chosen in the settings (as in LibreELEC), and allowed at the computer"
       return 0
     fi
     rm -f "$HADES_UPDATE_STATE/manual-updates"
-    hades_update_fail other 0 "The update was not installed: nobody pressed the power button or Enter to allow it. Updates placed by hand are checked again; it is left in the update folder."
+    hades_update_fail other 0 "The update was not installed: nobody allowed it at the computer. Updates placed by hand are checked again; it is left in the update folder."
     return 1
   fi
   if [ -f "$UPDATE_TAR" ]; then
@@ -1555,18 +1556,18 @@ hades_update_gate() {
        "$HADES_UPDATE_STATE/approved-update.json" "$@"; then
     StopProgress "done"
     # (Hades: an update that the channel did not sign, approved on the screen, and going back to an older release, each
-    # with a press: the approval and the yes to going back are files of the storage, which a program can write. Without
-    # the press they are used up, and the update waits in the folder)
+    # with a yes at the computer: the approval and the yes to going back are files of the storage, which a program can
+    # write. Without it they are used up, and the update waits in the folder)
     what=""
     if grep -q 'going back to an older release' "$log"; then
-      what="go back to an older release: $(tail -n 1 "$log" | sed -e 's/^hades_update: //' -e 's/ is .*//')."
+      what=older
     elif grep -q '^hades_update: .* is the update approved on this system' "$log"; then
-      what="install the update approved on the screen, which the update channel did not sign: $(tail -n 1 "$log" | sed -e 's/^hades_update: //' -e 's/ is .*//')."
+      what=approved
     fi
     if [ -n "$what" ]; then
-      if ! hades_confirm "$what"; then
+      if ! hades_confirm "$what" "$(tail -n 1 "$log" | sed -e 's/^hades_update: //' -e 's/ is .*//')"; then
         hades_update_used
-        hades_update_fail other 0 "The update was not installed: nobody pressed the power button or Enter to allow it. It is left in the update folder."
+        hades_update_fail other 0 "The update was not installed: nobody allowed it at the computer. It is left in the update folder."
         return 1
       fi
     fi
@@ -3363,14 +3364,15 @@ hades_iommu_report() {
 # What would change the boot partition is asked for in the storage (/storage/.hades-requests, which internal-disks
 # writes while the system is sealed) and done here, at the next start, before the seal (hades_requests): what lowers
 # the protection (the boot menus starting the entry that shows the internal disks, a start without the seal) only
-# with a press of the power button or of Enter within 30 seconds (hades_confirm), which no program can make: nothing
-# of the system runs while the init asks. The result of each request is left for the settings in
-# /storage/.hades-requests/result. Where the boot menus change here (a request, or the switch of the diagnostics), the
-# system starts again at once, so that the start is made by them, as it was before the seal. A start is not sealed:
+# with the yes of a person at the computer (hades_confirm: its power button, or a code shown on the screen), which no
+# program can give: nothing of the system runs while the init asks. The result of each request is left for the
+# settings in /storage/.hades-requests/result. Where the boot menus change here (a request, or the switch of the
+# diagnostics), the system starts again at once, so that the start is made by them, as it was before the seal. A start
+# is not sealed:
 #   - in the entry Installer, at the first start (fs-resize makes the storage and restarts), and with a boot partition
 #     over the network;
 #   - for one start, or for every start (/flash/hades-unsealed, sealed itself), when a person asked for it in the
-#     settings and pressed the key here.
+#     settings and allowed it here.
 # What a start did is in the kernel log, on lines that start with "hades-seal:", and in /dev/.hades_seal for the
 # settings: "sealed", or "not sealed: <why>".
 HADES_SEAL_SKIP=""
@@ -3420,30 +3422,121 @@ hades_system() {
   chroot /sysroot /usr/bin/env -i PATH=/usr/bin:/usr/sbin LC_ALL=C HOME=/storage "$@"
 }
 
-# A press of the power button or of Enter within 30 seconds (usr/lib/libreelec/hades-confirm), after the screen says
-# what it allows ($1, one sentence). 0: pressed.
+# The yes of a person at the computer (usr/lib/libreelec/hades-confirm) to what $1 names (once, always, menu, any,
+# approved, older; $2: the release that it is about), on the screen and in the language of Kodi, for 60 seconds: the
+# power button of the computer, or a code of arrows drawn for it and shown only on the screen, typed with a keyboard or
+# a remote and then OK. A wrong code takes an attempt: 3 in a start, and 10 since a person last said yes here, counted
+# on the boot partition (hades-confirm-wrong) before the question is asked, so that a start cut off while it asks keeps
+# them taken; a yes sets them back to 0. Without an attempt left, or where they cannot be counted, only the power
+# button. 0: allowed.
+HADES_CONFIRM_START=0
+HADES_CONFIRM_COUNT=hades-confirm-wrong
+
+# (the boot partition: /flash at an update, /sysroot/flash once prepare_sysroot has moved it)
+hades_confirm_flash() {
+  if grep -q " /sysroot/flash " /proc/mounts; then
+    echo /sysroot/flash
+  else
+    echo /flash
+  fi
+}
+
+# the wrong codes since the last yes: 0 without the file, and 10 (none left) where it does not say how many. (Its
+# first 8 bytes: the busybox of the initramfs has no head -c.)
+hades_confirm_wrong() {
+  local f n
+  f=$(hades_confirm_flash)/$HADES_CONFIRM_COUNT
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+    echo 0
+    return
+  fi
+  n=$(dd if="$f" bs=8 count=1 2>/dev/null)
+  case "$n" in
+    [0-9] | 10) echo "$n" ;;
+    *) echo 10 ;;
+  esac
+}
+
+# the wrong codes since the last yes set to $1 (0: the file goes), the boot partition writable for that alone; 1 where
+# it could not be written
+hades_confirm_count() {
+  local d rc ro=""
+  d=$(hades_confirm_flash)
+  if grep -q " $d [^ ]* ro[, ]" /proc/mounts; then
+    mount -o remount,rw "$d" || return 1
+    ro=yes
+  fi
+  if [ "$1" = 0 ]; then
+    rm -f "$d/$HADES_CONFIRM_COUNT"
+  else
+    echo "$1" >"$d/$HADES_CONFIRM_COUNT"
+  fi
+  rc=$?
+  sync
+  [ -z "$ro" ] || mount -o remount,ro "$d"
+  return $rc
+}
+
+# the language of Kodi (locale.language of its settings), for the screen; en_gb where it says none. (Only a regular
+# file that is not a link, its first MiB: the busybox of the initramfs has no head -c.)
+hades_confirm_lang() {
+  local f l=""
+  for f in /sysroot/storage/.kodi/userdata/guisettings.xml /storage/.kodi/userdata/guisettings.xml; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      l=$(dd if="$f" bs=1048576 count=1 2>/dev/null |
+        sed -n 's/.*<setting id="locale\.language"[^>]*>resource\.language\.\([a-z_]*\)<\/setting>.*/\1/p' | head -n 1)
+      break
+    fi
+  done
+  case "$l" in
+    [a-z][a-z]_[a-z][a-z] | [a-z][a-z][a-z]_[a-z][a-z]) echo "$l" ;;
+    *) echo en_gb ;;
+  esac
+}
+
 hades_confirm() {
-  local rc m bound=""
-  clear
-  echo ""
-  echo "LibreELEC Hades: $1"
-  echo ""
-  echo "To allow it, press the power button or Enter within 30 seconds."
-  echo "Otherwise nothing changes, and LibreELEC Hades starts as before."
-  echo ""
+  local rc m bound="" total tries why wrong log=/tmp/hades-confirm.log
+  total=$(hades_confirm_wrong)
+  tries=$((3 - HADES_CONFIRM_START))
+  why=start
+  if [ $((10 - total)) -le $tries ]; then
+    tries=$((10 - total))
+    why=all
+  fi
+  [ $tries -gt 0 ] || tries=0
+  # (taken before the question, kept by a start cut off while it asks)
+  if [ $tries -gt 0 ] && ! hades_confirm_count $((total + tries)); then
+    tries=0
+    why=count
+  fi
   # (at an update, before hades_system_up: /dev and /proc for that one program)
   if [ -z "$HADES_SYS_UP" ]; then
     for m in dev proc; do
       mount --bind /$m /sysroot/$m && bound="$m $bound"
     done
   fi
-  hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 30 --console >/tmp/hades-confirm.log 2>&1
+  clear
+  hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 60 --what "$1" --detail "$2" \
+    --lang "$(hades_confirm_lang)" --tries $tries --locked $why >$log 2>&1
   rc=$?
   for m in $bound; do
     umount /sysroot/$m 2>/dev/null
   done
-  hades_seal_say "asked: \"$1\"; $(tail -n 1 /tmp/hades-confirm.log 2>/dev/null)"
-  rm -f /tmp/hades-confirm.log
+  # (the attempts that the program does not say it took, it took)
+  wrong=$(sed -n 's/^wrong \([0-9]*\)$/\1/p' $log 2>/dev/null | tail -n 1)
+  case "$wrong" in
+    [0-9]) [ "$wrong" -le $tries ] || wrong=$tries ;;
+    *) wrong=$tries ;;
+  esac
+  if [ $rc = 0 ]; then
+    HADES_CONFIRM_START=0
+    hades_confirm_count 0 || hades_seal_say "the count of wrong codes could not be set back to 0 on the boot partition"
+  else
+    HADES_CONFIRM_START=$((HADES_CONFIRM_START + wrong))
+    [ $wrong = $tries ] || hades_confirm_count $((total + wrong))
+  fi
+  hades_seal_say "asked: $1${2:+ ($2)}; $(tail -n 1 $log 2>/dev/null)"
+  rm -f $log
   clear
   return $rc
 }
@@ -3467,9 +3560,10 @@ hades_flash_rw() {
 # The requests that the system left in the storage while it was sealed, done before the seal of this start. A request
 # is a file of /storage/.hades-requests, a regular file of root, never a link; what it says is taken only when it is one
 # of the words below. Each is done once: it goes, whatever comes of it, and its result is left in "result".
-#   unseal   "once": this start without the seal; "always": every start (/flash/hades-unsealed). With a press.
-#   seal     "always": the starts are sealed again (/flash/hades-unsealed goes). No press: it raises the protection.
-#   menu     one line per change of the boot menus, as internal-disks takes it: "on" (with a press: the menus start
+#   unseal   "once": this start without the seal; "always": every start (/flash/hades-unsealed). With a yes here.
+#   seal     "always": the starts are sealed again (/flash/hades-unsealed goes). Nothing asked: it raises the
+#            protection.
+#   menu     one line per change of the boot menus, as internal-disks takes it: "on" (with a yes here: the menus start
 #            the entry that shows the internal disks), "off", "wait N", "option NAME on|off"; in that order.
 hades_request_file() {
   [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -t "$1" 2>/dev/null | awk '{ print $5 }')" = 0 ]
@@ -3489,22 +3583,22 @@ hades_requests() {
     rm -f "$d/unseal"
     case "$what" in
       once)
-        if hades_confirm "this start without the seal (the boot partition, the disk of the system and the EFI variables can be changed until the next restart)."; then
-          HADES_SEAL_SKIP="asked for in the settings, for this start, and allowed with a press"
+        if hades_confirm once; then
+          HADES_SEAL_SKIP="asked for in the settings, for this start, and allowed at the computer"
           hades_request_result "unseal once: done"
         else
-          hades_request_result "unseal once: not allowed (no press)"
+          hades_request_result "unseal once: not allowed (nobody allowed it at the computer)"
         fi
         ;;
       always)
-        if hades_confirm "every start without the seal, until it is turned on again in the settings (the boot partition, the disk of the system and the EFI variables can be changed)."; then
-          if hades_flash_rw "echo 'every start of LibreELEC Hades without the seal, allowed with a press' >$HADES_UNSEALED"; then
+        if hades_confirm always; then
+          if hades_flash_rw "echo 'every start of LibreELEC Hades without the seal, allowed at the computer' >$HADES_UNSEALED"; then
             hades_request_result "unseal always: done"
           else
             hades_request_result "unseal always: failed (the boot partition could not be written)"
           fi
         else
-          hades_request_result "unseal always: not allowed (no press)"
+          hades_request_result "unseal always: not allowed (nobody allowed it at the computer)"
         fi
         ;;
       *)
@@ -3536,7 +3630,7 @@ hades_requests() {
     rm -f "$d/menu"
     if [ -f /tmp/hades-menu-requests ]; then
       if grep -qx on /tmp/hades-menu-requests; then
-        if hades_confirm "the boot menus start the entry that shows the internal disks (Show the internal disks, in the settings)."; then
+        if hades_confirm menu; then
           confirmed=yes
         fi
       fi
@@ -3546,7 +3640,7 @@ hades_requests() {
         case "$line" in
           on)
             if [ "$confirmed" != yes ]; then
-              hades_request_result "menu on: not allowed (no press)"
+              hades_request_result "menu on: not allowed (nobody allowed it at the computer)"
               continue
             fi
             ;;
@@ -3661,7 +3755,7 @@ hades_seal_prepare() {
     fi
     hades_menu_label
     if [ -z "$HADES_SEAL_SKIP" ] && [ -f "$HADES_UNSEALED" ]; then
-      HADES_SEAL_SKIP="chosen in the settings for every start, and allowed with a press ($HADES_UNSEALED)"
+      HADES_SEAL_SKIP="chosen in the settings for every start, and allowed at the computer ($HADES_UNSEALED)"
     fi
   fi
   if [ -z "$HADES_SEAL_SKIP" ]; then
