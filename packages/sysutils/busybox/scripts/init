@@ -3592,6 +3592,25 @@ hades_seal_chores() {
   return 0
 }
 
+# What the entry that shows the internal disks says of itself in the boot menus: read-only, or that the partitions
+# chosen in the settings are writable, as the setting and the list of those partitions (in the storage, changed while
+# the system is sealed) have it now (internal-disks label). After the requests, so that a change of the setting made
+# here is told too. It changes nothing of how a start is made, so the system does not start again for it: the menus
+# say it from the next start on (a request that changed the menus starts the system again anyway, from menus that say
+# it). What it changed, and what it could not do, is in the kernel log.
+hades_menu_label() {
+  local out rc
+  [ -f /sysroot/usr/lib/libreelec/internal-disks ] || return 0
+  out=$(hades_system /usr/lib/libreelec/internal-disks label </dev/null 2>&1)
+  rc=$?
+  if [ $rc != 0 ]; then
+    hades_seal_say "the boot menus could not be told what the entry that shows the internal disks writes (internal-disks label: status $rc, $(echo "$out" | tail -n 1))"
+  elif echo "$out" | grep -qx changed; then
+    hades_seal_say "the entry of the boot menus that shows the internal disks now says: $(echo "$out" | head -n 1)"
+  fi
+  return 0
+}
+
 # The key slot of Secure Boot that fs-resize of 1.2 to 1.3.2 carried into the storage it made left its old blocks where
 # the storage of the image was, with the key in them (the file system made over them does not clear what it does not
 # use). Looked for once, where a slot holds a key: in the first 256 MiB of the partition of the storage, the pieces of
@@ -3637,6 +3656,7 @@ hades_seal_prepare() {
     if [ -z "$HADES_SEAL_SKIP" ] && [ "$(hades_menus_sum)" != "$HADES_MENUS_BEFORE" ]; then
       HADES_REQ_RESTART=yes
     fi
+    hades_menu_label
     if [ -z "$HADES_SEAL_SKIP" ] && [ -f "$HADES_UNSEALED" ]; then
       HADES_SEAL_SKIP="chosen in the settings for every start, and allowed with a press ($HADES_UNSEALED)"
     fi

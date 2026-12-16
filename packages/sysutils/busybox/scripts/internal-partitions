@@ -64,7 +64,8 @@
 #   internal-partitions save    for the settings: the new list on standard input ("others" and the lines of
 #                               the partitions, nothing else), checked and written whole. Where it hides
 #                               nothing and gives nothing write access, the list is taken away: that is what a
-#                               system without one does
+#                               system without one does. Then the boot menus are told whether a start by the entry
+#                               that shows the internal disks writes (internal-disks label)
 # Exit status: 0 done; 1 wrong usage; 2 (save) what came in is not a list that this reads, and nothing was
 # written; 3 (save) the list could not be written, and it is as it was, or it could not be told for certain
 # that it is as asked ("list" tells); 4 (list) what udev knows of the devices could not be read
@@ -385,6 +386,14 @@ same() {
   [ -n "$a" ] && [ "$a" = "$b" ]
 }
 
+# After a list is saved: the entry of the boot menus that shows the internal disks says whether a start by it writes
+# (internal-disks label; while the system is sealed, the init makes the menus say it at the next start). Its outcome
+# does not change what save says.
+menus_told() {
+  [ -x "$INTERNAL_DISKS" ] && "$INTERNAL_DISKS" label </dev/null >/dev/null 2>&1
+  return 0
+}
+
 do_save() {
   local r dir=${LIST%/*} new n=0
   trap leave EXIT
@@ -406,6 +415,7 @@ do_save() {
     rm -f "$LIST" 2>/dev/null
     sync "$dir" 2>/dev/null
     has_list && exit 3
+    menus_told
     exit 0
   fi
   {
@@ -421,6 +431,7 @@ do_save() {
   # (written through, read back, put in the place of the list by a rename, and the folder written through)
   if cp "$W/list" "$new" 2>/dev/null && sync "$new" 2>/dev/null && same "$W/list" "$new" &&
      mv -f "$new" "$LIST" 2>/dev/null && sync "$LIST" "$dir" 2>/dev/null && same "$W/list" "$LIST"; then
+    menus_told
     exit 0
   fi
   rm -f "$new" 2>/dev/null

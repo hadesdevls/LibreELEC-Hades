@@ -63,6 +63,14 @@ ENTRIES = (
     ("hades-live", "Live", "Settings and add-ons stay in memory only, gone at power off.", None),
     ("hades-installer", "Installer", "Installs LibreELEC Hades on a disk you choose, erasing it. Asks twice first.", None),
 )
+# The other picture of the entry that shows the internal disks: the system gives the entry this class in place of its
+# own while a start by it mounts the partitions chosen in the settings with write access (the setting on, and
+# partitions given write access: internal-disks, label). Its title in grub.cfg does not change; only the picture
+# says it. Not a row of its own: the menu has the four above.
+OTHER_PICTURES = (
+    ("hades-internal-write", "Run (internal disks, some writable)",
+     "Like Run; the partitions chosen in the settings are writable.", None),
+)
 COUNTDOWN = "The highlighted option starts in %d s"
 HINT = "Arrow keys to choose, Enter to start"
 
@@ -531,7 +539,7 @@ def theme_set(name, W, H, d):
     f = font(count_px, 400)
     typical = sum(int(round(f.getlength(ch))) for ch in "Typical OS")
     iw = mw - wpc.shape[1] - epc.shape[1] - typical
-    for e in ENTRIES:
+    for e in ENTRIES + OTHER_PICTURES:
         save("%s/icons/%s.png" % (name, e[0]), row_picture(e, iw, row_h, s, d))
     gap = int(round(d["row_gap"] * s))
     boot, made_from = boot_picture(W, H)

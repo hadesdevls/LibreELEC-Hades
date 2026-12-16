@@ -1,0 +1,283 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# menu_label_test.sh <busybox> <internal-disks> <menus of today> <menus older-look> <menus older-text> <work folder>
+#
+# (2.0, D5) What the entry of the boot menus that shows the internal disks says of itself: "internal-disks label"
+# (packages/sysutils/busybox/scripts/internal-disks) with the busybox of the image, on a boot partition of files in the
+# work folder. A copy of the script is run with its paths put there (each one checked to be put: never /flash, /proc,
+# /run, /sys or /storage of this computer), a stand-in for mount that remounts the boot partition in a mounts file of
+# its own, and a stand-in for internal-partitions that says whether the list gives a partition write access.
+#   1  setting off, write access given: the menus say read-only and are not written; with no seal file (the init,
+#      before securityfs is mounted), not sealed, and nothing on the standard error
+#   2  setting on, no write access: read-only
+#   3  setting on and write access: writable, in the three lines of syslinux.cfg and the class of grub.cfg, and nothing
+#      else of the menus changes; status, wait and option still read and change them
+#   4  write access taken away again: read-only, the menus as they were, byte for byte
+#   5  "on" and "off" take what the entry says with them
+#   6  a theme without the picture that says writable: grub.cfg keeps the class that says read-only, and says why
+#   7  no theme on the boot partition: the class changes
+#   8  sealed: nothing written, "next-start"
+#   9  the menus of 1.0 RC6 to RC8 and of 1.0 RC4: there and back; a menu without those lines is left as it is
+#  10  the boot partition cannot be made writable: the menus as they were; an unknown menu: nothing written
+# Then each mutation of the script (MUTATIONS below) must fail a check: "mutation Mn caught", or "MUTATION Mn not
+# caught". Last line: "menu-label: N checks passed, M failed".
+set -u
+BB=$1 SRC=$2 TODAY=$3 OLOOK=$4 OTEXT=$5 W=$6
+PASS=0 FAILS=0
+QUIET=0
+ok() { PASS=$((PASS + 1)); [ $QUIET = 1 ] || echo "ok   $1"; }
+fail() { FAILS=$((FAILS + 1)); [ $QUIET = 1 ] || echo "FAIL $1"; }
+check() { if [ "$2" = "$3" ]; then ok "$1: $3"; else fail "$1: \"$3\" (must be \"$2\")"; fi; }
+yes_if() { if eval "$2"; then ok "$1"; else fail "$1"; fi; }
+
+RO_GRUB='menuentry "Run (internal disks read-only)" --class hades-internal {'
+RW_GRUB='menuentry "Run (internal disks read-only)" --class hades-internal-write {'
+RO_MENU='  MENU LABEL Run (internal disks read-only)'
+RW_MENU='  MENU LABEL Run (internal disks, some writable)'
+RO_HELP='                Like Run, and shows the internal disks, mounted read-only.'
+RW_HELP='                Like Run; the partitions chosen in the settings are writable.'
+RO_SAY='SAY internal:  like run, and shows the internal disks, mounted read-only'
+RW_SAY='SAY internal:  like run; the partitions chosen in the settings are writable'
+
+case "$W" in /*/*) ;; *) echo "FAIL 0 the work folder must be an absolute path: $W"; exit 1 ;; esac
+rm -rf -- "$W"
+mkdir -p "$W/bin" || exit 1
+# (the applets of the busybox of the image, and mount in its place)
+for a in $("$BB" --list); do ln -s "$BB" "$W/bin/$a"; done
+rm -f "$W/bin/mount"
+cat > "$W/bin/mount" <<EOF
+#!$W/bin/sh
+# (a stand-in: remounts the boot partition of the case \$TC in its mounts file, and fails where \$TC/mount-fails is)
+echo "\$*" >> "\$TC/mount.log"
+[ -e "\$TC/mount-fails" ] && exit 1
+case "\$*" in
+  "-o remount,rw \$TC/flash") sed -i "s| \$TC/flash vfat ro,| \$TC/flash vfat rw,|" "\$TC/mounts" ;;
+  "-o remount,ro \$TC/flash") sed -i "s| \$TC/flash vfat rw,| \$TC/flash vfat ro,|" "\$TC/mounts" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod 755 "$W/bin/mount"
+
+# the script under test, with its paths in the case $TC (set when it runs) and the mutation $1, if any
+SED_PATHS='
+s|^PATH=/usr/bin:/usr/sbin$|PATH=@BIN@|
+s|^FLASH=/flash$|FLASH=$TC/flash|
+s|^MOUNTS=/proc/mounts$|MOUNTS=$TC/mounts|
+s|^CMDLINE=/proc/cmdline$|CMDLINE=$TC/cmdline|
+s|^LOCK=/run/hades-flash.lock$|LOCK=$TC/run/hades-flash.lock|
+s|^WORK=/run/internal-disks.\$\$$|WORK=$TC/run/internal-disks.$$|
+s|^SEAL=/sys/kernel/security/hades/seal$|SEAL=$TC/seal|
+s|^REQUESTS=/storage/.hades-requests$|REQUESTS=$TC/requests|
+s|^PARTITIONS=/usr/lib/libreelec/internal-partitions$|PARTITIONS=$TC/partitions|
+'
+make_script() { # <out> [<mutation sed>]
+  sed -e "$(echo "$SED_PATHS" | sed "s|@BIN@|$W/bin|")" ${2:+-e "$2"} "$SRC" > "$1"
+}
+make_script "$W/internal-disks"
+n=$(grep -c -E '^(PATH=|FLASH=|MOUNTS=|CMDLINE=|LOCK=|WORK=|SEAL=|REQUESTS=|PARTITIONS=)' "$W/internal-disks")
+m=$(grep -c -E "^(PATH=$W/bin|FLASH=\\\$TC/|MOUNTS=\\\$TC/|CMDLINE=\\\$TC/|LOCK=\\\$TC/|WORK=\\\$TC/|SEAL=\\\$TC/|REQUESTS=\\\$TC/|PARTITIONS=\\\$TC/)" "$W/internal-disks")
+if [ "$n" != 9 ] || [ "$m" != 9 ]; then
+  echo "FAIL 0 the paths of the script are not where they were ($m of 9 put, $n lines): nothing is run"
+  echo "menu-label: 0 checks passed, 1 failed"
+  exit 1
+fi
+
+# case <name> <menus folder> <theme: both|missing|none>: a boot partition of its own, read-only, not sealed, the
+# list without write access
+case_new() {
+  TC=$W/c-$1
+  export TC
+  rm -rf -- "$TC"
+  mkdir -p "$TC/flash/EFI/BOOT" "$TC/run"
+  [ -f "$2/syslinux.cfg" ] && cp "$2/syslinux.cfg" "$TC/flash/syslinux.cfg"
+  [ -f "$2/EFI_BOOT_grub.cfg" ] && cp "$2/EFI_BOOT_grub.cfg" "$TC/flash/EFI/BOOT/grub.cfg"
+  case "$3" in
+    both|missing)
+      for s in 1920x1080 1024x768; do
+        mkdir -p "$TC/flash/EFI/BOOT/hades/$s/icons"
+        echo picture > "$TC/flash/EFI/BOOT/hades/$s/icons/hades-internal.png"
+        { [ "$3" = both ] || [ $s = 1920x1080 ]; } && echo picture > "$TC/flash/EFI/BOOT/hades/$s/icons/hades-internal-write.png"
+      done
+      ;;
+  esac
+  echo "/dev/sda1 $TC/flash vfat ro,relatime 0 0" > "$TC/mounts"
+  echo "boot=UUID=0A1B-2C3D disk=UUID=0a1b2c3d portable quiet" > "$TC/cmdline"
+  echo unsealed > "$TC/seal"
+  echo no > "$TC/writable"
+  printf '#!%s/bin/sh\n[ "$1" = writable ] && cat "%s/writable"\n' "$W" "$TC" > "$TC/partitions"
+  chmod 755 "$TC/partitions"
+  : > "$TC/mount.log"
+}
+idisks() { "$W/bin/sh" "$SCRIPT" "$@" 2> "$TC/err"; }
+G() { echo "$TC/flash/EFI/BOOT/grub.cfg"; }
+S() { echo "$TC/flash/syslinux.cfg"; }
+lines() { grep -c -x -F -e "$2" "$1" 2> /dev/null; }
+# the menus of the case with each line that says writable in its read-only form
+as_read_only() {
+  sed -e "s|^$RW_GRUB\$|$RO_GRUB|" "$(G)" > "$TC/g.ro"
+  awk -v a="$RW_MENU" -v b="$RO_MENU" -v c="$RW_HELP" -v d="$RO_HELP" -v e="$RW_SAY" -v f="$RO_SAY" \
+    '{ if ($0 == a) print b; else if ($0 == c) print d; else if ($0 == e) print f; else print }' "$(S)" > "$TC/s.ro"
+}
+same_files() { cmp -s "$1" "$2"; }
+
+run_cases() {
+  # 1: off, write access given
+  case_new t1 "$TODAY" both
+  echo yes > "$TC/writable"
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
+  check "1 off with write access: what the menus say" "read-only" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+  yes_if "1 the menus not written" 'same_files "$TC/g0" "$(G)" && same_files "$TC/s0" "$(S)" && [ ! -s "$TC/mount.log" ]'
+  rm -f "$TC/seal"
+  check "1 no seal file: what the menus say" "read-only" "$(idisks label status)"
+  check "1 no seal file: the standard error" "" "$(cat "$TC/err")"
+
+  # 2: on, no write access
+  case_new t2 "$TODAY" both
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
+  check "2 on: the setting" "on" "$(idisks on)"
+  check "2 on without write access: what the menus say" "read-only" "$(idisks label status)"
+  cp "$(G)" "$W/g.on"; cp "$(S)" "$W/s.on"
+
+  # 3: on and write access
+  case_new t3 "$TODAY" both
+  idisks on > /dev/null
+  echo yes > "$TC/writable"
+  check "3 on with write access: label" "writable changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+  check "3 grub.cfg: the class that says writable, once" "1 0" "$(lines "$(G)" "$RW_GRUB") $(lines "$(G)" "$RO_GRUB")"
+  check "3 syslinux.cfg: the three lines that say writable" "3 0" \
+    "$(grep -c -x -F -e "$RW_MENU" -e "$RW_HELP" -e "$RW_SAY" "$(S)") $(grep -c -x -F -e "$RO_MENU" -e "$RO_HELP" -e "$RO_SAY" "$(S)")"
+  as_read_only
+  yes_if "3 nothing else of the menus changed" 'same_files "$TC/g.ro" "$W/g.on" && same_files "$TC/s.ro" "$W/s.on"'
+  check "3 label status" "writable" "$(idisks label status)"
+  check "3 status still reads the menus" "on" "$(idisks status)"
+  check "3 label again: nothing to do" "writable" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+  check "3 the boot partition read-only again" "ro" "$(awk '{ print substr($4, 1, 2) }' "$TC/mounts")"
+  check "3 wait 3 on those menus" "3" "$(idisks wait 3)"
+  check "3 option on those menus" "on" "$(idisks option i915.hdmi_hdr_gmp on)"
+  check "3 still writable after them" "writable" "$(idisks label status)"
+
+  # 4: write access taken away
+  case_new t4 "$TODAY" both
+  idisks on > /dev/null
+  echo yes > "$TC/writable"; idisks label > /dev/null
+  echo no > "$TC/writable"
+  check "4 write access taken away: label" "read-only changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+  yes_if "4 the menus as they were with the setting on, byte for byte" 'same_files "$(G)" "$W/g.on" && same_files "$(S)" "$W/s.on"'
+
+  # 5: on and off
+  case_new t5 "$TODAY" both
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
+  echo yes > "$TC/writable"
+  check "5 on with write access" "on" "$(idisks on)"
+  check "5 on: what the menus say" "writable" "$(idisks label status)"
+  check "5 off" "off" "$(idisks off)"
+  check "5 off: what the menus say" "read-only" "$(idisks label status)"
+  yes_if "5 the menus as they were before on, byte for byte" 'same_files "$TC/g0" "$(G)" && same_files "$TC/s0" "$(S)"'
+
+  # 6: a theme without the picture
+  case_new t6 "$TODAY" missing
+  idisks on > /dev/null
+  echo yes > "$TC/writable"
+  check "6 a picture missing: label" "mixed changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+  check "6 grub.cfg keeps the class that says read-only" "0 1" "$(lines "$(G)" "$RW_GRUB") $(lines "$(G)" "$RO_GRUB")"
+  check "6 syslinux.cfg says writable" "writable" "$(grep -c -x -F -e "$RW_MENU" -e "$RW_HELP" -e "$RW_SAY" "$(S)" | sed 's/^3$/writable/')"
+  yes_if "6 and says why" 'grep -q "has no picture for the one that says writable" "$TC/err"'
+  check "6 label again: nothing more to do" "mixed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+
+  # 7: no theme
+  case_new t7 "$TODAY" none
+  idisks on > /dev/null
+  echo yes > "$TC/writable"
+  check "7 no theme: label" "writable changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+
+  # 8: sealed
+  case_new t8 "$TODAY" both
+  idisks on > /dev/null
+  echo yes > "$TC/writable"
+  echo sealed > "$TC/seal"
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"; : > "$TC/mount.log"
+  check "8 sealed: label" "writable next-start" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+  yes_if "8 sealed: nothing written, the boot partition not remounted" 'same_files "$TC/g0" "$(G)" && same_files "$TC/s0" "$(S)" && [ ! -s "$TC/mount.log" ]'
+
+  # 9: menus of before
+  case_new t9a "$OLOOK" both
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
+  idisks on > /dev/null
+  cp "$(G)" "$TC/g1"; cp "$(S)" "$TC/s1"
+  echo yes > "$TC/writable"
+  check "9 1.0 RC6 to RC8: label" "writable changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+  echo no > "$TC/writable"
+  check "9 1.0 RC6 to RC8: back" "read-only changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+  yes_if "9 1.0 RC6 to RC8: as they were, byte for byte" 'same_files "$TC/g1" "$(G)" && same_files "$TC/s1" "$(S)"'
+  case_new t9b "$OTEXT" none
+  idisks on > /dev/null
+  cp "$(G)" "$TC/g1"
+  echo yes > "$TC/writable"
+  check "9 1.0 RC4: grub.cfg has none of the lines" "0" "$(grep -c -x -F -e "$RO_GRUB" -e "$RW_GRUB" "$(G)")"
+  idisks label > "$TC/out"; rc=$?
+  check "9 1.0 RC4: label" "0 $NINE_B" "$rc $(tr '\n' ' ' < "$TC/out" | sed 's/ $//')"
+  yes_if "9 1.0 RC4: grub.cfg left as it is" 'same_files "$TC/g1" "$(G)"'
+  # (the grub.cfg of 1.0 RC4, which has none of the lines, beside a syslinux.cfg of today, which has them)
+  case_new t9c "$OTEXT" none
+  cp "$TODAY/syslinux.cfg" "$(S)"
+  idisks on > /dev/null
+  cp "$(G)" "$TC/g1"
+  echo yes > "$TC/writable"
+  idisks label > "$TC/out"; rc=$?
+  check "9 grub.cfg of 1.0 RC4, syslinux.cfg of today: label" "0 writable changed" "$rc $(tr '\n' ' ' < "$TC/out" | sed 's/ $//')"
+  yes_if "9 grub.cfg of 1.0 RC4 left as it is" 'same_files "$TC/g1" "$(G)"'
+
+  # 10: the boot partition cannot be made writable; an unknown menu
+  case_new t10 "$TODAY" both
+  idisks on > /dev/null
+  echo yes > "$TC/writable"
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
+  : > "$TC/mount-fails"
+  idisks label > /dev/null; rc=$?
+  check "10 not writable: exit status" "20" "$rc"
+  yes_if "10 not writable: the menus as they were" 'same_files "$TC/g0" "$(G)" && same_files "$TC/s0" "$(S)"'
+  rm -f "$TC/mount-fails"
+  echo "set something=else" >> "$(G)"
+  cp "$(G)" "$TC/g0"
+  idisks label > /dev/null; rc=$?
+  check "10 an unknown menu: exit status" "11" "$rc"
+  yes_if "10 an unknown menu: nothing written" 'same_files "$TC/g0" "$(G)" && same_files "$TC/s0" "$(S)"'
+}
+
+# (what label says of the menus of 1.0 RC4: grub.cfg has none of the lines; syslinux.cfg may)
+if grep -q -x -F -e "$RO_MENU" -e "$RO_HELP" -e "$RO_SAY" "$OTEXT/syslinux.cfg" 2> /dev/null; then
+  NINE_B="writable changed"
+else
+  NINE_B=none
+fi
+SCRIPT=$W/internal-disks
+run_cases
+echo "menu-label: $PASS checks passed, $FAILS failed"
+RESULT_FAILS=$FAILS RESULT_PASS=$PASS
+
+# Each mutation takes one rule out; the cases above must fail on it
+MUTATIONS='
+M1~s/^  if \[ "\$1" = on \] && \[ "\$("\$PARTITIONS" writable/  if [ "$("$PARTITIONS" writable/~what the entry says leaves the setting out
+M2~s/2>\/dev\/null)" = yes \]; then$/2>\/dev\/null)" != never ]; then/~what the entry says leaves the list out
+M3~s/-v f3="\$LABEL_SAY_RO"/-v f3="(none)"/~the line of the text menu is not changed
+M4~s/^  \[ -d "\$THEME" \] || return 0$/  return 0/~the pictures of the theme are not looked at
+M5~s/^  if \[ \$# -eq 1 \] && \[ "\$1" = label \]; then$/  if false; then/~sealed, label writes
+M6~s/^      \[ \$rc = 0 \] && ( label_change ) >\/dev\/null 2>&1$/      :/~on and off leave what the entry says
+M7~s/^    \[ "\$t" = none \] && continue$/    :/~a menu without those lines is written
+M8~s/^  read -r s 2>\/dev\/null <"\$SEAL"$/  read -r s <"$SEAL" 2>\/dev\/null/~a missing seal file is said on the standard error
+'
+echo "$MUTATIONS" | while IFS='~' read -r id expr what; do
+  [ -n "$id" ] || continue
+  make_script "$W/internal-disks.$id" "$expr"
+  if cmp -s "$W/internal-disks" "$W/internal-disks.$id"; then
+    echo "MUTATION $id not caught: it changes nothing in the script ($what)"
+    continue
+  fi
+  SCRIPT=$W/internal-disks.$id PASS=0 FAILS=0 QUIET=1
+  run_cases > /dev/null 2>&1
+  if [ "$FAILS" -gt 0 ]; then echo "mutation $id caught: $FAILS checks fail ($what)"
+  else echo "MUTATION $id not caught: every check passes ($what)"; fi
+done
+[ "$RESULT_FAILS" = 0 ]

@@ -107,6 +107,10 @@
 #   sealsettings (2.0) the seal in the LibreELEC settings add-on (LibreELEC-settings-9611, with stand-ins for Kodi:
 #                seal_settings_test.py, which also reads the names and words of the requests and results in the init
 #                of the tree) on the add-on of the recipe, and the same with 9611 reversed, which must fail
+#   menulabel    (2.0, D5) what the entry of the boot menus that shows the internal disks says of itself, read-only or
+#                that the partitions chosen in the settings are writable: internal-disks label on the menus of today
+#                (stage menus), of 1.0 RC6 to RC8 and of 1.0 RC4, with the busybox of the image and stand-ins for mount
+#                and internal-partitions (menu_label_test.sh); each of its 8 mutations must fail a check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -115,7 +119,7 @@
 #                                                              scripts netwait notreturned afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone wifips internalwrite
-#                                                              sealsettings
+#                                                              sealsettings menulabel
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -729,4 +733,25 @@ stage_sealsettings() {
   rg_rm $S/without
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings" "$@"
+# (2.0, D5) what the entry of the boot menus that shows the internal disks says of itself (menu_label_test.sh, with the
+# busybox of the image), and each of its 7 mutations
+stage_menulabel() {
+  local bb L v m T=$RG_W/le-menulabel ID=packages/sysutils/busybox/scripts/internal-disks
+  bb=$(busybox_of_image)
+  rg_le_tree "$T" $ID
+  if [ -z "$bb" ] || [ ! -f "$T/$ID" ] || [ ! -f "$MN/today/EFI_BOOT_grub.cfg" ] || [ ! -d "$MN/menus-older-text" ]; then
+    rg_item menu-label FAILED "no busybox of the image, no internal-disks at $REGRESS_LE_REF, or no menus (stage menus)"
+    return 1
+  fi
+  L=$RG_W/logs/menu-label.log
+  rg_log "$L" bash "$HERE/menu_label_test.sh" "$bb" "$T/$ID" "$MN/today" "$MN/menus-older-look" "$MN/menus-older-text" \
+    "$RG_W/menu-label"
+  v=$(rg_pass "$L" '^menu-label: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  rg_item menu-label "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in M1 M2 M3 M4 M5 M6 M7 M8; do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item menu-label.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item menu-label.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
+  done
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel" "$@"
