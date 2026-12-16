@@ -365,6 +365,12 @@
 #             second, a TV that stays off, another TV) (output/edidreturn_test.cpp: EdidReturn.h); and in the
 #             source (output/edidreturn_src.py) the wait in DVNewVideo(), without a probe, once per absence, and the
 #             look at what came back; with their mutants
+#   dp420     (2.0) HDR in YCbCr where RGB would be 8 bits, also through a DisplayPort to HDMI converter
+#             (videoscreen.hadeshdr420 2, DVBRIDGE_HDR_YCBCR420 "converter"): the value that Kodi sets for each value
+#             of the setting and a chosen colour format, with a driver that offers "converter" and one that does not
+#             (output/dp420_test.cpp: drm/DVBridgeLink.h); and in the source (output/dp420_src.py) both places that
+#             set it, the "deep" of the HDR10 tunnel on HDMI only, the value in the settings, its strings and what the
+#             player information says of it; with their mutants
 #   guiinfo   (2.0) the infos read on other threads (an add-on, JSON-RPC, a job) with the frame move guard held
 #             where they read the windows, the controls, the focused item or the display, in the source
 #             (guiinfo/guiinfo_src.py: every info of the controls provider in IsWindowsInfo() and its three
@@ -538,6 +544,8 @@ build() {
       hdr10menus_src) cp $S/output/hdr10menus_src.py $D/t ;;
       edidreturn_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/edidreturn_test.cpp -o $D/t ;;
       edidreturn_src) cp $S/output/edidreturn_src.py $D/t ;;
+      dp420_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/dp420_test.cpp -o $D/t ;;
+      dp420_src) cp $S/output/dp420_src.py $D/t ;;
       dvframetest|drmwake) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/${t}_test.cpp -o $D/t ;;
       dvframetest-old-rule|presentlag-old-rule) $CXX $SAN -DOLD_RULE $S/output/${t%-old-rule}_test.cpp -o $D/t ;;
       # (Hades: a 3D video and the bridge, Stereo3DVideo.h; -DOLD_RULE the rules before, which must fail)
@@ -1105,6 +1113,7 @@ run() {
     aviunderscan_src) $RG_PY $D/t $K ;;
     hdr10menus_src) $RG_PY $D/t $K ;;
     edidreturn_src) $RG_PY $D/t $K ;;
+    dp420_src) $RG_PY $D/t $K ;;
     # (in real time, six scenarios at a time: a few minutes)
     netcache) ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=16 timeout 1500 \
                 $RG_PY $D/check.py $D/t --jobs 6 --out $D/out ;;
@@ -1247,6 +1256,7 @@ pass_re() {
     aviunderscan_src) echo '^AVIUNDERSCAN-SRC PASSED$' ;;
     hdr10menus_src) echo '^HDR10MENUS-SRC PASSED$' ;;
     edidreturn_src) echo '^EDIDRETURN-SRC PASSED$' ;;
+    dp420_src) echo '^DP420-SRC PASSED$' ;;
     guiinfo_src) echo '^GUIINFO-SRC PASSED$' ;;
     upscaler_choice) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
@@ -2326,6 +2336,16 @@ stage_edidreturn() {
   mutants_clean
 }
 STAGES="$STAGES edidreturn"
+
+# (2.0) HDR in YCbCr also through a DisplayPort to HDMI converter: DVBRIDGE::LINK::Hdr420Value()
+# (output/dp420_test.cpp); where Kodi sets it, the setting and its strings in the source (output/dp420_src.py); and
+# their mutants
+stage_dp420() {
+  check dp420_test dp420_src
+  mutants dp420_test dp420_src
+  mutants_clean
+}
+STAGES="$STAGES dp420"
 
 # (2.0) the infos read on other threads with the frame move guard held, in the source (guiinfo/guiinfo_src.py)
 stage_guiinfo() {
