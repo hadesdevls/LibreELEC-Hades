@@ -815,6 +815,24 @@ public:
   // when the pause was asked for
   double Pause()
   {
+    // (the stream's buffers are a period of the output each, and most of its cache is on its way to the
+    // device: what the engine has of it and has not mixed is two periods. Each period that the engine mixes
+    // frees a buffer that its thread fills again, 10 ms at a time; until it has, the stream holds one period,
+    // less than the fade here. A pause then fades out only as far as the sound goes: the fade never ends, the
+    // pause comes after PAPlayer's fail-safe, and the engine flushes. A pause at a given time comes there by
+    // chance, more often on a loaded host. The pause is asked for as the thread catches up after the engine
+    // took a period: a period before the next)
+    const double by = NowMs() + 2000;
+    bool behind = false;
+    while (!m_caughtUp && NowMs() < by)
+    {
+      const bool room = Room();
+      m_caughtUp = behind && !room;
+      behind = behind || room;
+      if (!m_caughtUp)
+        std::this_thread::sleep_for(100us);
+    }
+    m_heldMs = m_s->GetCacheTime() * 1000;
     const double t = NowMs();
     m_feed = false;
     m_s->FadeVolume(1.0f, 0.0f, MUSIC_FADE_MS);
@@ -833,8 +851,14 @@ public:
     m_s->FadeVolume(0.0f, 1.0f, MUSIC_FADE_MS);
     return t;
   }
+  //! what the stream held of its sound, not mixed yet, at the pause (ms), and whether its thread had caught up
+  //! with the engine then
+  double HeldMs() const { return m_heldMs; }
+  bool CaughtUp() const { return m_caughtUp; }
 
 private:
+  // room in the stream for the 10 ms that its thread feeds at a time
+  bool Room() const { return m_s->GetSpace() >= m_chunk * 8; }
   void Loop()
   {
     std::vector<float> pcm(m_chunk * 2);
@@ -849,7 +873,7 @@ private:
   {
     if (m_done == 0)
     {
-      if (m_s->GetSpace() < m_chunk * 8)
+      if (!Room())
         return;
       for (unsigned int i = 0; i < m_chunk; ++i)
       {
@@ -871,6 +895,8 @@ private:
   const unsigned int m_chunk = 480;
   long m_next = 0;
   unsigned int m_done = 0;
+  double m_heldMs = 0;
+  bool m_caughtUp = false;
   std::atomic<bool> m_feed{true};
   std::atomic<bool> m_stop{false};
   std::thread m_thread;
@@ -925,7 +951,8 @@ TEST_F(PauseMusic, ItsFadeOutPlaysAndNothingIsLost)
   f.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
   m_stream = m_ae->MakeStream(f, AESTREAM_PAUSED, nullptr);
   ASSERT_TRUE(m_stream);
-  double tPause, tResume;
+  double tPause, tResume, heldMs;
+  bool caughtUp;
   {
     MusicPlayer player(m_stream.get());
     ASSERT_TRUE(player.Start());
@@ -934,6 +961,8 @@ TEST_F(PauseMusic, ItsFadeOutPlaysAndNothingIsLost)
     std::this_thread::sleep_for(1000ms);
     tResume = player.Resume();
     std::this_thread::sleep_for(1000ms);
+    heldMs = player.HeldMs();
+    caughtUp = player.CaughtUp();
   }
   unsigned int outRate = 48000;
   const auto h = MusicPlayed(Device::Get().Pieces(), outRate);
@@ -958,9 +987,12 @@ TEST_F(PauseMusic, ItsFadeOutPlaysAndNothingIsLost)
   }
   ASSERT_TRUE(last && first) << "no sound before or after the pause";
   const double lostMs = (first->n - last->n - 1) * 1000.0 / outRate;
-  printf("PCMPAUSE music player: the fade-out heard %.2f ms, the last frame before the resume %.2f "
-         "ms after the pause; lost at the resume %.2f ms; played twice %ld; device flushes %d\n",
-         fadeMs, last->at - tPause, lostMs, twice, Device::Get().flushes);
+  printf("PCMPAUSE music player: the stream held %.0f ms of its sound at the pause, its thread %s; the "
+         "fade-out heard %.2f ms, the last frame before the resume %.2f ms after the pause; lost at the resume "
+         "%.2f ms; played twice %ld; device flushes %d\n",
+         heldMs, caughtUp ? "caught up" : "behind", fadeMs, last->at - tPause, lostMs, twice,
+         Device::Get().flushes);
+  ASSERT_TRUE(caughtUp) << "the player's thread did not catch up with the engine in 2 s before the pause";
   EXPECT_GE(fadeMs, 0.75 * MUSIC_FADE_MS);
   EXPECT_LE(lostMs, Device::Get().periodMs + 5.0);
   EXPECT_EQ(twice, 0);
