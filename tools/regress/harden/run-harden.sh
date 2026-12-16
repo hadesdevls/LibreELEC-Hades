@@ -22,6 +22,13 @@
 #           bound at load by its own flag (-z now) that calls one, which the loader leaves unresolved binding data only
 #           too; a program that needs a version that its library does not have; and one whose library is cut short,
 #           on which the loader dies. And a trace that lost one file must fail.
+#   ifunc   every executable of the tree, and every library that some ELF of it needs (what a program loads at its
+#           start, bound at load), takes each function that a library of the tree chooses through an IFUNC resolver
+#           from a library it needs, itself or through the ones it needs; else the loader may relocate it first and run
+#           the resolver of a library not yet relocated, which a trace never shows (harden_check.py ifunc), but for
+#           the files of exceptions.tsv. And the other way: a library built here with the toolchain of the build folder
+#           that calls floor and is linked without libm, needed by a program, must be found, and the same library
+#           linked with libm, beside it, must not.
 # The images before 2.0 are not PIE: elf fails on them, as it must.
 # usage: run-harden.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Writes only under $REGRESS_WORK/harden.
@@ -262,4 +269,47 @@ EOF
   rg_rm "$W"
 }
 
-rg_main "elf loader" "$@"
+stage_ifunc() {
+  local M=$RG_W/ifunc-mutant L TB
+  rg_sys ifunc || return 1
+  L=$RG_W/logs/ifunc.log
+  rg_log "$L" $RG_PY "$HERE/harden_check.py" ifunc "$SYS" "$HERE/exceptions.tsv"
+  if [ "$(rg_exit "$L")" = 0 ]; then
+    rg_item ifunc PASSED "$(grep -a -m1 '^loaded at start' "$L")"
+  else
+    rg_item ifunc FAILED "$(grep -a -m1 '^loaded at start' "$L"); $(grep -a -m1 '^FAIL' "$L" | cut -c1-160)"
+  fi
+  # the other way: a library that calls floor, linked without libm, and the same linked with it, both needed by a program,
+  # in a tree with the image's libc and libm
+  : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder (its toolchain builds the mutant)}"
+  TB=$REGRESS_LE_BUILD/toolchain/bin/x86_64-libreelec-linux-gnu-gcc
+  [ -x "$TB" ] || { rg_item ifunc.mutant FAILED "no compiler of the toolchain: $TB"; return 1; }
+  rg_fresh "$M" "$M/usr/lib" "$M/usr/bin"
+  printf 'double floor(double);\ndouble hifunc_down(double x) { return floor(x); }\n' > "$M/hifunc.c"
+  printf 'double floor(double);\ndouble hifuncm_down(double x) { return floor(x); }\n' > "$M/hifuncm.c"
+  printf 'double hifunc_down(double);\ndouble hifuncm_down(double);\nint main(int argc, char **argv) { (void)argv; return argc > 5 ? (int)(hifunc_down(argc) + hifuncm_down(argc)) : 0; }\n' \
+    > "$M/main.c"
+  # (the compiler of the toolchain is ccache's: nothing of this goes into a cache)
+  { cp "$(readlink -f "$SYS/usr/lib/libc.so.6")" "$M/usr/lib/libc.so.6" &&
+    cp "$(readlink -f "$SYS/usr/lib/libm.so.6")" "$M/usr/lib/libm.so.6" &&
+    CCACHE_DISABLE=1 "$TB" -O2 -fno-builtin -fPIC -shared -Wl,-z,now -Wl,-soname,libhifunc.so \
+      -o "$M/usr/lib/libhifunc.so" "$M/hifunc.c" &&
+    CCACHE_DISABLE=1 "$TB" -O2 -fno-builtin -fPIC -shared -Wl,-z,now -Wl,-soname,libhifuncm.so \
+      -o "$M/usr/lib/libhifuncm.so" "$M/hifuncm.c" -lm &&
+    CCACHE_DISABLE=1 "$TB" -O2 -Wl,-z,now -Wl,--allow-shlib-undefined -o "$M/usr/bin/hifunc" "$M/main.c" \
+      -L"$M/usr/lib" -lhifunc -lhifuncm; } > "$RG_W/logs/ifunc-mutant-build.log" 2>&1 ||
+    { rg_item ifunc.mutant FAILED "the mutant does not build: $(tail -n 1 "$RG_W/logs/ifunc-mutant-build.log" | cut -c1-160)"; return 1; }
+  rm -f "$M/"*.c
+  : > "$M/exc.tsv"
+  L=$RG_W/logs/ifunc-mutant.log
+  rg_log "$L" $RG_PY "$HERE/harden_check.py" ifunc "$M" "$M/exc.tsv"
+  if [ "$(rg_exit "$L")" = 1 ] && [ "$(grep -a -c '^FAIL' "$L")" = 1 ] &&
+    grep -a -q -x -F 'FAIL usr/lib/libhifunc.so: takes floor (an IFUNC of libm.so.6) from no library it needs' "$L"; then
+    rg_item ifunc.mutant PASSED "a library linked without the libm whose floor it calls is found, and the same linked with libm is not"
+  else
+    rg_item ifunc.mutant FAILED "a library linked without libm, and one with it: $(grep -a -c '^FAIL' "$L") findings; $(grep -a -m1 '^FAIL' "$L" | cut -c1-160)"
+  fi
+  rg_rm "$M"
+}
+
+rg_main "elf loader ifunc" "$@"

@@ -18,10 +18,20 @@
 #       only where some ELF of the tree defines them: those it leaves only when everything is bound, or, for one bound
 #       at load by its own flag (which the loader binds at load in both traces), every one it leaves. The mutants (not
 #       in the tree, each read from its own file for what it is) must be found doing so.
+#   harden_check.py ifunc <system tree> <exceptions.tsv>
+#       every executable, and every library that some ELF of the tree needs (what a program loads at its start, bound
+#       at load), takes each function that a library of the tree defines as an IFUNC (chosen by a resolver when it is
+#       bound) from a library it needs, itself or through the ones it needs: otherwise nothing ties the order in which
+#       the loader relocates the two, and binding it may run the resolver of a library not yet relocated (glibc says
+#       "Relink ... for IFUNC symbol" and the program can die), which a trace of the loader never shows, as it skips
+#       the resolvers. Read from the section headers of each file (its dynamic symbols and the libraries it needs).
+#       The modules, which no ELF of the tree needs and the loader opens when the program that loads them is already
+#       relocated, are left out.
 #   harden_check.py census <system tree>
 #       what each dynamic ELF is: path, kind, pie, now, relro (or path, "error", why it cannot be read)
 #
-# The exceptions (tab-separated: a glob of the path, what the file is exempt from: pie, now, both or loader, and why)
+# The exceptions (tab-separated: a glob of the path, what the file is exempt from: pie, now, both, loader or ifunc, and
+# why)
 # are counted apart, each for what it exempts from; one that matches no file that needs it (for both: as a PIE and as
 # bound at load) fails as stale. A file that is, or may be, such an ELF and cannot be read whole, and a folder that
 # cannot be listed, fail: nothing leaves the census unnoticed. One line FAIL per finding; exit 1 if any.
@@ -32,6 +42,9 @@ PT_DYNAMIC, PT_INTERP, PT_GNU_RELRO = 2, 3, 0x6474e552
 DT_NULL, DT_PLTRELSZ, DT_PLTGOT, DT_BIND_NOW, DT_FLAGS, DT_FLAGS_1 = 0, 2, 3, 24, 30, 0x6ffffffb
 DF_BIND_NOW, DF_1_NOW = 0x8, 0x1
 SHT_DYNSYM = 11
+SHT_DYNAMIC = 6
+DT_NEEDED, DT_SONAME = 1, 14
+STT_GNU_IFUNC = 10
 PAGE = 4096
 
 
@@ -165,6 +178,64 @@ def walk(root, want_defs=False):
                                                                             % (x.strerror or x)}
 
 
+def read_links(path):
+    """what a dynamic ELF asks for and gives, from its section headers: (its SONAME or None, the libraries it needs, the
+    symbols it takes from others, the ones it defines as an IFUNC, all it defines); ElfError when it cannot be read
+    whole"""
+    def name(strs, off):
+        end = strs.find(b'\0', off)
+        if end < 0:
+            raise ElfError('a name out of its section')
+        return strs[off:end].decode('ascii', 'replace')
+    soname, needed, und, ifunc, defs = None, [], set(), set(), set()
+    try:
+        with open(path, 'rb') as f:
+            h = need(f, 0, 64, 'ELF header')
+            e_shoff, = struct.unpack_from('<Q', h, 40)
+            e_shentsize, e_shnum = struct.unpack_from('<HH', h, 58)
+            if not e_shoff or not e_shnum or e_shentsize < 64:
+                raise ElfError('no section headers to read its dynamic symbols from')
+            sh = need(f, e_shoff, e_shentsize * e_shnum, 'section headers')
+            secs = [struct.unpack_from('<IIQQQQIIQQ', sh, i * e_shentsize) for i in range(e_shnum)]
+            dynamic = False
+            for s in secs:
+                if s[1] not in (SHT_DYNAMIC, SHT_DYNSYM):
+                    continue
+                if s[6] >= len(secs):
+                    raise ElfError('a section whose names are in section %d of %d' % (s[6], len(secs)))
+                data = need(f, s[4], s[5], 'dynamic section' if s[1] == SHT_DYNAMIC else 'dynamic symbols')
+                strs = need(f, secs[s[6]][4], secs[s[6]][5], 'names of the dynamic section or symbols')
+                if s[1] == SHT_DYNAMIC:
+                    dynamic = True
+                    for j in range(0, len(data) - 15, 16):
+                        tag, val = struct.unpack_from('<qQ', data, j)
+                        if tag == DT_NULL:
+                            break
+                        if tag == DT_NEEDED:
+                            needed.append(name(strs, val))
+                        elif tag == DT_SONAME:
+                            soname = name(strs, val)
+                    continue
+                for k in range(24, len(data) - 23, 24):     # (entry 0 is the null symbol)
+                    st_name, st_info, _, st_shndx = struct.unpack_from('<IBBH', data, k)
+                    if not st_name or st_info >> 4 == 0:      # no name, or local
+                        continue
+                    n = name(strs, st_name)
+                    if st_shndx == 0:
+                        und.add(n)
+                    else:
+                        defs.add(n)
+                        if st_info & 0xf == STT_GNU_IFUNC:
+                            ifunc.add(n)
+            if not dynamic:
+                raise ElfError('no dynamic section among its section headers')
+    except OSError as x:
+        raise ElfError('it cannot be read: %s' % (x.strerror or x))
+    except struct.error as x:
+        raise ElfError('it cannot be read whole: %s' % x)
+    return soname, needed, und, ifunc, defs
+
+
 def load_exceptions(path):
     exc = []
     for line in open(path):
@@ -172,8 +243,8 @@ def load_exceptions(path):
         if not line or line.startswith('#'):
             continue
         glob, what, why = line.split('\t', 2)
-        if what not in ('pie', 'now', 'both', 'loader'):
-            raise SystemExit('FAIL exceptions: %r is none of pie, now, both, loader (%s)' % (what, glob))
+        if what not in ('pie', 'now', 'both', 'loader', 'ifunc'):
+            raise SystemExit('FAIL exceptions: %r is none of pie, now, both, loader, ifunc (%s)' % (what, glob))
         exc.append([glob, what, why, {}])
     return exc
 
@@ -224,6 +295,61 @@ def cmd_elf(root, exc_file):
     fails += stale(exc, ('pie', 'now'))
     print('executables %d: PIE %d, exempt %d; dynamic ELF %d: full RELRO %d, exempt %d; not read whole %d; %d failed'
           % (n['executable'], ok['pie'], ex['pie'], n['executable'] + n['library'], ok['now'], ex['now'], unread, fails))
+    return 1 if fails else 0
+
+
+def cmd_ifunc(root, exc_file):
+    exc = load_exceptions(exc_file)
+    links, kind = {}, {}
+    fails = unread = 0
+    for rel, e in walk(root):
+        if 'error' not in e:
+            try:
+                links[rel] = read_links(os.path.join(root, rel))
+                kind[rel] = e['kind']
+                continue
+            except ElfError as x:
+                e = {'error': str(x)}
+        unread += 1
+        fails += 1
+        print('FAIL %s: %s' % (rel, e['error']))
+    by = {}
+    for rel in sorted(links):
+        by.setdefault(links[rel][0] or os.path.basename(rel), rel)
+    for rel in sorted(links):
+        by.setdefault(os.path.basename(rel), rel)
+    needed = {by[n] for v in links.values() for n in v[1] if n in by}
+    ifuncs = {}
+    for rel, v in links.items():
+        for s in v[3]:
+            ifuncs.setdefault(s, set()).add(v[0] or os.path.basename(rel))
+    start = sorted(r for r in links if kind[r] == 'executable' or r in needed)
+    taking = ex = 0
+    for rel in start:
+        take = links[rel][2] & ifuncs.keys()
+        if not take:
+            continue
+        taking += 1
+        seen, todo = set(), [rel]
+        while todo:
+            for n in links[todo.pop()][1]:
+                if n in by and by[n] not in seen:
+                    seen.add(by[n])
+                    todo.append(by[n])
+        bad = sorted(s for s in take if not any(s in links[d][4] for d in seen))
+        if not bad:
+            continue
+        if exempt(exc, rel, 'ifunc'):
+            ex += 1
+            continue
+        fails += 1
+        print('FAIL %s: takes %s from no library it needs'
+              % (rel, ', '.join('%s (an IFUNC of %s)' % (s, ', '.join(sorted(ifuncs[s]))) for s in bad)))
+    fails += stale(exc, ('ifunc',))
+    print('loaded at start %d (executables %d), taking an IFUNC name of the tree %d; modules left out %d; IFUNC names %d; '
+          'exempt %d; not read whole %d; %d failed'
+          % (len(start), sum(kind[r] == 'executable' for r in start), taking, len(links) - len(start), len(ifuncs), ex,
+             unread, fails))
     return 1 if fails else 0
 
 
@@ -378,11 +504,13 @@ def main():
         return rc
     if len(a) == 3 and a[0] == 'elf':
         return cmd_elf(a[1], a[2])
+    if len(a) == 3 and a[0] == 'ifunc':
+        return cmd_ifunc(a[1], a[2])
     if len(a) >= 5 and a[0] == 'loader':
         return cmd_loader(a[1], a[2], a[3], a[4], a[5:])
     print('usage: harden_check.py elf <tree> <exceptions> | loader <tree> <res-d> <res-r> <exceptions> '
           '[<traced path>=<ELF file>...] '
-          '| census <tree>')
+          '| ifunc <tree> <exceptions> | census <tree>')
     return 2
 
 
