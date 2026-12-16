@@ -563,7 +563,10 @@ namespace Hades.Installer
         // not offered at all (Disks.Classify), as for an install.
         // firmware: for the tests, a firmware in memory; null: the one of this PC, where writing it is allowed (WindowsFirmware.Allowed).
         // Once the partitions are gone, the entry of the storage goes from HadesDrives of this PC (ForgetDrive).
-        public static string Uninstall(DiskInfo disk, string imagePath, Report report, Place place = Place.Internal, IFirmware firmware = null)
+        // confirmed: how the person was told that it is done (PlanRemoval, before the question); null: not told (the tests of the
+        // virtual disk). Done another way now, nothing is done.
+        public static string Uninstall(DiskInfo disk, string imagePath, Report report, Place place = Place.Internal, IFirmware firmware = null,
+                                       Removal? confirmed = null)
         {
             Keep keep = Disks.Keeping(imagePath);
             DiskInfo now = Current(disk, place, 0, keep, false);
@@ -573,6 +576,7 @@ namespace Hades.Installer
             PartitionInfo held, before;
             Removal how = HowToRemove(now, system, storage, keep, out held, out before);
             if (how == Removal.Refused) throw OnHades(held);
+            SameRemoval(confirmed, how);
             At("current");
             using (DiskPin pin = DiskPin.Take(now, false, ChangedBefore))
             {
@@ -583,16 +587,56 @@ namespace Hades.Installer
                 {
                     Log.Line("uninstall: refused: partitions #" + system.Number + " and #" + storage.Number + " of disk " +
                              pin.Disk.Number + " are not seen as one Hades: " + why);
-                    throw new InvalidOperationException(L.T(
-                        "The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not " +
-                        "start it with the partition after it. To be safe, nothing was deleted. If those partitions are yours to " +
-                        "remove, delete them in Disk Management of Windows."));
+                    throw new InvalidOperationException(NotOneHades);
                 }
                 // (the PARTUUID of the storage, read before it goes)
                 Guid storageGuid = pin.PartitionGuid(storage.Offset);
                 try { return UninstallCore(pin, place, system, storage, how, before, report); }
                 finally { ForgetDrive(firmware, storageGuid, HadesGone(pin)); }
             }
+        }
+
+        static string NotOneHades
+        {
+            get
+            {
+                return L.T("The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not " +
+                           "start it with the partition after it. To be safe, nothing was deleted. If those partitions are yours to " +
+                           "remove, delete them in Disk Management of Windows.");
+            }
+        }
+
+        // Hades is taken off a disk only as the person was told (confirmed; null: not told): else nothing is done
+        public static void SameRemoval(Removal? confirmed, Removal how)
+        {
+            if (confirmed.HasValue && confirmed.Value != how)
+            {
+                Log.Line("uninstall: refused: the person was told " + confirmed.Value + ", it would be " + how);
+                throw new InvalidOperationException(L.T("The disk has changed since you chose it. Nothing was written: choose it again."));
+            }
+        }
+
+        // What taking Hades off a disk (as it was listed) would delete, read before the person is asked, as Uninstall reads it (which
+        // reads it all again, and does nothing when it is not the same): how, the two partitions of Hades, and the label of the file
+        // system of its storage ("" where it has none, null where it cannot be read). Returns null, or why nothing would be deleted.
+        public static string PlanRemoval(DiskInfo disk, string imagePath, out Removal how, out PartitionInfo system,
+                                         out PartitionInfo storage, out string storageLabel)
+        {
+            how = Removal.Refused;
+            storageLabel = null;
+            if (!Disks.FindHades(disk, out system, out storage)) return NotFound;
+            PartitionInfo held, before;
+            how = HowToRemove(disk, system, storage, Disks.Keeping(imagePath), out held, out before);
+            if (how == Removal.Refused) return OnHades(held).Message;
+            string why;
+            if (!Disks.OneHades(disk.Number, system, storage, out why))
+            {
+                Log.Line("uninstall: not asked: partitions #" + system.Number + " and #" + storage.Number + " of disk " + disk.Number +
+                         " are not seen as one Hades: " + why);
+                return NotOneHades;
+            }
+            storageLabel = Disks.StorageLabel(disk.Number, storage);
+            return null;
         }
 
         // the disk of the pin has no Hades on it now (false where it cannot be told, and when it is no longer that disk)

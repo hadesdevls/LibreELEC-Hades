@@ -620,6 +620,20 @@ namespace Hades.Installer
             return sb.ToString();
         }
 
+        // The label of an ext4 file system (its volume name), from the first 2048 bytes of its partition: "" where it has none;
+        // null when those are not the start of one. It is only shown: what is not plain ASCII is shown as "?".
+        public static string Ext4Label(byte[] start)
+        {
+            if (Ext4Uuid(start) == null) return null;
+            var sb = new StringBuilder(16);
+            for (int i = 0; i < 16 && start[1024 + 0x78 + i] != 0; ++i)
+            {
+                byte c = start[1024 + 0x78 + i];
+                sb.Append(c >= 0x20 && c < 0x7F ? (char)c : '?');
+            }
+            return sb.ToString();
+        }
+
         // The boot menus of the image name the storage partition by the UUID of the image's own. A disk
         // that already has Hades has another one, made when it was installed: the menus are made to name
         // that one, so that what the user has there (settings, add-ons) stays.

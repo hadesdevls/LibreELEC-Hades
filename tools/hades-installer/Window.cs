@@ -1796,13 +1796,27 @@ namespace Hades.Installer
                 return;
             }
             Place place = Where;
-            using (ConfirmForm confirm = AskRemove(disk, place == Place.Usb))
+            string image = imagePath; // (the image that is chosen is not erased either)
+            // (what would be deleted, read before the question, which names it: Uninstall reads it all again, and does nothing
+            // when it is not what was said)
+            Operations.Removal how;
+            PartitionInfo system, storage;
+            string storageLabel;
+            string refused = Operations.PlanRemoval(disk, image, out how, out system, out storage, out storageLabel);
+            if (refused != null)
+            {
+                MessageBox.Show(this, refused, L.T("Remove LibreELEC Hades"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            List<string> deleted = RemovalLines(disk, system, storage, how, storageLabel);
+            using (ConfirmForm confirm = AskRemove(disk, place == Place.Usb, deleted, how == Operations.Removal.WholeDisk))
                 if (confirm.ShowDialog(this) != DialogResult.OK) return;
             if (Test == null) AskClearPending();
-            Log.Line("start uninstall: " + place + " disk " + disk.Number + " " + disk.Name);
-            string image = imagePath; // (the image that is chosen is not erased either)
+            Log.Line("start uninstall: " + place + " disk " + disk.Number + " " + disk.Name + ", " + how + ": partitions " +
+                     string.Join(", ", (how == Operations.Removal.WholeDisk ? disk.Partitions : new List<PartitionInfo> { system, storage })
+                                           .ConvertAll(delegate(PartitionInfo p) { return "#" + p.Number + " (" + p.Size + " bytes)"; })));
             showSteps = removing = true;
-            Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Uninstall(disk, image, Report, place); },
+            Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Uninstall(disk, image, Report, place, null, how); },
                 delegate(object result)
                 {
                     bar.Value = 0;
@@ -1967,19 +1981,48 @@ namespace Hades.Installer
             return new ConfirmForm(L.T("This image is not signed by LibreELEC Hades"), true, details, word, L.T("Use this image"));
         }
 
-        // usb: a USB drive, which is then left as a normal drive
-        public static ConfirmForm AskRemove(DiskInfo disk, bool usb = false)
+        // The partitions that removing Hades deletes, one line each (its number, its size and its label), as the question names
+        // them: the two of Hades; with the whole disk erased (WholeDisk), every partition on it. storageLabel: that of the file
+        // system of the storage ("" or null: none is shown but "ext4").
+        public static List<string> RemovalLines(DiskInfo disk, PartitionInfo system, PartitionInfo storage, Operations.Removal how,
+                                                string storageLabel)
+        {
+            var lines = new List<string>();
+            foreach (PartitionInfo p in disk.Partitions)
+            {
+                if (how != Operations.Removal.WholeDisk && p != system && p != storage) continue;
+                string label;
+                if (p == system) label = Disks.HadesLabel;
+                else if (p == storage) label = string.IsNullOrEmpty(storageLabel) ? "ext4" : storageLabel + " (ext4)";
+                // Translators: in the question before Hades is taken off a disk, what is said of a partition of Windows that holds no files
+                else if (p.GptType == Disks.ReservedType) label = L.T("reserved by Windows, no files");
+                else label = "";
+                if (p.Letter != '\0') label += " (" + p.Letter + ":)";
+                // Translators: one partition that removing Hades deletes: {0} its number, {1} its size, {2} its label
+                lines.Add(L.F("Partition {0}: {1}, {2}", p.Number, Words.Size(p.Size), label));
+            }
+            return lines;
+        }
+
+        // usb: a USB drive, which is then left as a normal drive. deleted: the partitions that go (RemovalLines; null: not named);
+        // whole: the whole disk is erased.
+        public static ConfirmForm AskRemove(DiskInfo disk, bool usb = false, List<string> deleted = null, bool whole = false)
         {
             // Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
             string word = L.T("REMOVE");
+            string named = "";
+            if (deleted != null && deleted.Count > 0)
+                named = "\r\n\r\n" + (whole ? L.T("The whole disk is erased, with these partitions:")
+                                            : L.T("These partitions are deleted:")) +
+                        "\r\n" + string.Join("\r\n", deleted.ConvertAll(delegate(string line) { return "•  " + line; }).ToArray());
             if (usb)
                 return new ConfirmForm(L.T("Remove LibreELEC Hades from this drive"), true,
-                                       disk.Title + "\r\n" + SerialLine(disk) + "\r\n\r\n" + L.T(
+                                       disk.Title + "\r\n" + SerialLine(disk) + named + "\r\n\r\n" + L.T(
                     "LibreELEC Hades is removed from this drive, with everything it has stored (settings, add-ons). A drive with nothing " +
                     "else on it is erased and left as a normal USB drive: one empty exFAT volume, which Windows, Mac and most TVs can " +
                     "read. Another partition that you made on it is not touched.\r\n\r\nNo other disk of this PC is touched."),
                                        word, L.T("Remove LibreELEC Hades"));
-            string details = disk.Title + "\r\n" + SerialLine(disk) + "\r\n\r\n" + L.T(
+            string details = disk.Title + "\r\n" + SerialLine(disk) + named + "\r\n\r\n" + L.T(
                 "The Hades partitions on this disk are deleted, with everything Hades has stored (settings, add-ons).\r\n\r\n" +
                 "If Hades shares the disk with your files, they are not touched and their partition gets the space back. " +
                 "If the whole disk was for Hades, it is left empty and ready for Windows.");

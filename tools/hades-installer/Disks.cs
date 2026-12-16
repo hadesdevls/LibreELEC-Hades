@@ -27,7 +27,7 @@ namespace Hades.Installer
         public const string ReservedType = "{e3c9e316-0b5c-4db8-817d-f92df00215ae}";
         // The volume label of the system partition of a Hades image (DISTRO_BOOTLABEL; its serial number
         // changes with every build)
-        const string HadesLabel = "LIBREELEC";
+        public const string HadesLabel = "LIBREELEC";
 
         // Tests only: a virtual disk (a .vhd attached to Windows) counts as an internal one.
 #pragma warning disable 649 // (set only by the tests, which the published program does not carry: there it stays false)
@@ -584,6 +584,20 @@ namespace Hades.Installer
         // The UUID of the file system on the storage partition of Hades (ext4), or null.
         public static string StorageUuid(int disk, PartitionInfo storage)
         {
+            byte[] start = StorageStart(disk, storage);
+            return start == null ? null : Engine.Ext4Uuid(start);
+        }
+
+        // The label of the file system on the storage partition of Hades (ext4; "" where it has none), or null.
+        public static string StorageLabel(int disk, PartitionInfo storage)
+        {
+            byte[] start = StorageStart(disk, storage);
+            return start == null ? null : Engine.Ext4Label(start);
+        }
+
+        // The first 2048 bytes of a partition, read only, or null.
+        static byte[] StorageStart(int disk, PartitionInfo storage)
+        {
             try
             {
                 var start = new byte[2048];
@@ -592,7 +606,7 @@ namespace Hades.Installer
                     f.Seek(storage.Offset, SeekOrigin.Begin);
                     if (f.Read(start, 0, start.Length) != start.Length) return null;
                 }
-                return Engine.Ext4Uuid(start);
+                return start;
             }
             catch (Exception) { return null; }
         }

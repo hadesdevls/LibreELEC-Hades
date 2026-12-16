@@ -1810,6 +1810,54 @@ namespace Hades.Installer
                   "this program on it; after a partition without a letter, they go and nothing else is touched; a disk with " +
                   "nothing else is erased; with this program or the image on a partition of Hades, nothing is done", how);
 
+            // What the question names before Hades is taken off (MainForm.RemovalLines, in AskRemove): the partitions that go, each
+            // with its number, its size and its label, and no other; with the disk erased, every partition on it. And Hades is
+            // taken off only as the person was told (Operations.SameRemoval).
+            PartitionInfo rs, rt;
+            DiskInfo twoGo = HadesDisk(32, '\0', out rs, out rt, Part(1, 16L << 20, Disks.ReservedType, '\0'),
+                                       Part(2, 500L << 30, Disks.BasicType, 'Q'));
+            List<string> named = MainForm.RemovalLines(twoGo, rs, rt, Operations.Removal.Partitions, "STORAGE");
+            bool names = named.Count == 2 && named[0] == L.F("Partition {0}: {1}, {2}", 3, Words.Size(1L << 30), "LIBREELEC") &&
+                         named[1] == L.F("Partition {0}: {1}, {2}", 4, Words.Size(64L << 30), "STORAGE (ext4)");
+            string asked;
+            using (ConfirmForm c = MainForm.AskRemove(twoGo, false, named))
+                asked = c.Said;
+            names &= asked.Contains(L.T("These partitions are deleted:")) && asked.Contains(named[0]) && asked.Contains(named[1]) &&
+                     !asked.Contains(L.T("The whole disk is erased, with these partitions:")) && !asked.Contains("Partition 2:");
+            DiskInfo allGo = HadesDisk(33, 'H', out rs, out rt, Part(1, 16L << 20, Disks.ReservedType, '\0'));
+            named = MainForm.RemovalLines(allGo, rs, rt, Operations.Removal.WholeDisk, null);
+            names &= named.Count == 3 && named[0] == L.F("Partition {0}: {1}, {2}", 1, Words.Size(16L << 20), L.T("reserved by Windows, no files")) &&
+                     named[1] == L.F("Partition {0}: {1}, {2}", 2, Words.Size(1L << 30), "LIBREELEC (H:)") &&
+                     named[2] == L.F("Partition {0}: {1}, {2}", 3, Words.Size(64L << 30), "ext4");
+            using (ConfirmForm c = MainForm.AskRemove(allGo, true, named, true))
+                asked = c.Said;
+            names &= asked.Contains(L.T("The whole disk is erased, with these partitions:")) && asked.Contains(named[0]) &&
+                     asked.Contains(named[2]);
+            bool sameOnly = true;
+            foreach (Operations.Removal told in new[] { Operations.Removal.Partitions, Operations.Removal.WholeDisk })
+                foreach (Operations.Removal now in new[] { Operations.Removal.Partitions, Operations.Removal.WholeDisk })
+                {
+                    bool stopped = false;
+                    try { Operations.SameRemoval(told, now); }
+                    catch (InvalidOperationException) { stopped = true; }
+                    sameOnly &= stopped == (told != now);
+                }
+            try { Operations.SameRemoval(null, Operations.Removal.WholeDisk); }
+            catch (InvalidOperationException) { sameOnly = false; }
+            var ext = new byte[2048];
+            ext[1024 + 0x38] = 0x53; ext[1024 + 0x39] = 0xEF;
+            Encoding.ASCII.GetBytes("STORAGE").CopyTo(ext, 1024 + 0x78);
+            bool label = Engine.Ext4Label(ext) == "STORAGE";
+            Encoding.ASCII.GetBytes("0123456789abcdef").CopyTo(ext, 1024 + 0x78);
+            label &= Engine.Ext4Label(ext) == "0123456789abcdef";
+            ext[1024 + 0x78] = 0;
+            label &= Engine.Ext4Label(ext) == "";
+            ext[1024 + 0x38] = 0;
+            label &= Engine.Ext4Label(ext) == null;
+            Check("the question before Hades is taken off names the partitions that go, each with its number, size and label (that " +
+                  "of its storage read from its ext4), and no other; with the disk erased, every partition on it; and Hades is taken " +
+                  "off only as the question said (another way now: nothing is done)", names && sameOnly && label);
+
             // This PC: nothing is read from its disks but what Windows says of them. Where the folder of
             // Windows is, asked through its path, has to be on the disk that Windows says it starts from.
             Keep here = Disks.Keeping(null);
@@ -2267,6 +2315,27 @@ namespace Hades.Installer
                 {
                     confirm.Show();
                     Save(confirm, Path.Combine(directory, "4-confirm.png"));
+                }
+                // the questions before Hades is taken off a disk, which name the partitions that go: next to the files of a disk,
+                // and from a USB drive that is erased whole
+                {
+                    PartitionInfo rs, rt;
+                    DiskInfo beside = HadesDisk(6, '\0', out rs, out rt, Part(1, 16L << 20, Disks.ReservedType, '\0'),
+                                                Part(2, 900L << 30, Disks.BasicType, 'D'));
+                    using (ConfirmForm confirm = MainForm.AskRemove(beside, false,
+                                                                    MainForm.RemovalLines(beside, rs, rt, Operations.Removal.Partitions, "STORAGE")))
+                    {
+                        confirm.Show();
+                        Save(confirm, Path.Combine(directory, "19-confirm-remove.png"));
+                    }
+                    DiskInfo drive = HadesDisk(7, 'H', out rs, out rt);
+                    drive.BusType = 7;
+                    using (ConfirmForm confirm = MainForm.AskRemove(drive, true,
+                                                                    MainForm.RemovalLines(drive, rs, rt, Operations.Removal.WholeDisk, "STORAGE"), true))
+                    {
+                        confirm.Show();
+                        Save(confirm, Path.Combine(directory, "19b-confirm-remove-usb.png"));
+                    }
                 }
                 // the disk that this program is on: room can be made on it, and it cannot be used whole
                 bool offered = form.SelectDisk(own);
