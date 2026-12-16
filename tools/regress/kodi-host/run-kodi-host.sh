@@ -99,7 +99,8 @@
 #             subtitle_bars_src.py: the settings, the take-overs, the renderers, the reset and the strings); (2.0)
 #             passthrough proposed from what the receiver or TV declares (passthrough_proposal_test.py,
 #             LibreELEC-settings-9252, with stand-ins for Kodi and a made-up /proc/asound; and the same with 9252
-#             reversed, which must fail)
+#             reversed, which must fail); (2.0) the help of a setting of Hades that is not at its default says its
+#             default (settings_default_src.py: GUIDialogSettingsBase.cpp, and the strings)
 #   overlay   the GL matrix stacks: no function of Kodi pops a level that it did not push (overlay/matrix_balance.py)
 #   chroma    the chroma of the 4:2:0 pictures that Kodi's GLES renderer draws itself: the siting and the
 #             step-down of its filter (chroma_step_test.cpp: ChromaStepDown.h), and Kodi's YUV shaders of the tree
@@ -657,6 +658,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                    -o $D/cm.o && $CXX ${WERR:-} -Wshadow $SAN -I $X -isystem $ff $S/ux/sdr_gamut_test.cpp $D/cm.o -o $D/t ;;
       sdr_gamut_src) cp $S/ux/sdr_gamut_src.py $D/t ;;
       subtitle_bars_src) cp $S/ux/subtitle_bars_src.py $D/t ;;
+      # (2.0) the help of a setting of Hades that is not at its default says its default (GUIDialogSettingsBase.cpp)
+      settings_default_src) cp $S/ux/settings_default_src.py $D/t ;;
       held_sound_src) cp $S/ux/held_sound_src.py $D/t ;;
       signal_src) cp $S/ux/signal_src.py $D/t ;;
       # (Hades 1.2.3: where a correction of the sync of a passthrough stream lands, ActiveAESyncLanding.h)
@@ -821,7 +824,7 @@ run() {
     settle_src) $RG_PY $D/t $K ;;
     projector_link) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K ;;
-    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src) $RG_PY $D/t $K ;;
+    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
@@ -919,6 +922,7 @@ pass_re() {
     signal_src) echo '^SIGNAL-SRC PASSED$' ;;
     sdr_gamut_src) echo '^SDR-GAMUT-SRC PASSED$' ;;
     subtitle_bars_src) echo '^SUBTITLE-BARS-SRC PASSED$' ;;
+    settings_default_src) echo '^SETTINGS-DEFAULT-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
     picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
@@ -1144,10 +1148,10 @@ stage_ux() {
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
   check fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
     verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
-    subtitle_bars_mode subtitle_bars_src
+    subtitle_bars_mode subtitle_bars_src settings_default_src
   mutants fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
     verdict lost_frames_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
-    subtitle_bars_mode subtitle_bars_src
+    subtitle_bars_mode subtitle_bars_src settings_default_src
   mutants_clean
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed

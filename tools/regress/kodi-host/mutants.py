@@ -2722,4 +2722,12 @@ MUTANTS = [
     m('subbars-margin-not-taken-over', 'xbmc/settings/Settings.cpp',
       [('  if (TakeOverBarsMargin(root, *GetSettingsManager()))\n    updated = true;\n', '')],
       {'subtitle_bars_src': 1}),
+    # (2.0) the help of a setting of Hades that is not at its default says its default
+    m('default-said-of-every-value', 'xbmc/settings/dialogs/GUIDialogSettingsBase.cpp',
+      [('if (setting->GetId().find(".hades") == std::string::npos || setting->IsDefault())',
+        'if (setting->GetId().find(".hades") == std::string::npos)')],
+      {'settings_default_src': 1}),
+    m('default-not-said-again-on-change', 'xbmc/settings/dialogs/GUIDialogSettingsBase.cpp',
+      [('    SetDescription(HadesHelp(focused->GetSetting()));\n', '    ;\n')],
+      {'settings_default_src': 1}),
 ]
