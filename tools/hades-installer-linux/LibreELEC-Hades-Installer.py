@@ -266,13 +266,19 @@ def log_open(folders=None):
     for folder in folders or (os.path.dirname(os.path.abspath(__file__)), os.getcwd()):
         path = os.path.join(folder, LOG_NAME)
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         except OSError:
             continue
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             os.close(fd)
             continue
+        # (it names drives, their serial numbers and PARTUUIDs: for its owner alone, also a log made before with more)
+        if st.st_mode & 0o077:
+            try:
+                os.fchmod(fd, stat.S_IMODE(st.st_mode) & 0o700)
+            except OSError:
+                pass
         user, group = os.environ.get('SUDO_UID', ''), os.environ.get('SUDO_GID', '')
         if os.geteuid() == 0 and st.st_uid == 0 and st.st_size == 0 and user.isdigit() and group.isdigit():
             try:
@@ -7627,6 +7633,15 @@ def selftest_log(t):
                 path == os.path.join(plain, LOG_NAME) and open(os.path.join(other, 'secret'), 'rb').read() == b'' and
                 open(os.path.join(other, 'two'), 'rb').read() == b'' and len(lines) == 1 and
                 re.fullmatch(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  write: test', lines[0]) is not None)
+        made_mode = stat.S_IMODE(os.stat(made).st_mode) if os.path.exists(made) else None
+        # (it names drives, their serial numbers and PARTUUIDs: for its owner alone, also a log made before for all)
+        old = os.path.join(d, 'old')
+        os.makedirs(old)
+        _write(os.path.join(old, LOG_NAME), b'')
+        os.chmod(os.path.join(old, LOG_NAME), 0o644)
+        log_open([old])
+        t.check('the log is for its owner alone: a new one, and one made before that others could read',
+                made_mode == 0o600 and stat.S_IMODE(os.stat(os.path.join(old, LOG_NAME)).st_mode) == 0o600)
     finally:
         for fd in _LOG:
             os.close(fd)
