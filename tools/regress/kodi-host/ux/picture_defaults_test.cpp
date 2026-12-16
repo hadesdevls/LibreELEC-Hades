@@ -49,7 +49,7 @@ static Kodi Defaults()
          {"videoscreen.hadesdvhdr10map", {0, 0}},    {"videoscreen.hadesdvtrimpass", {0, 0}},
          // (2.0: the trim pass for an HDR display, on by default; the boolean before it is the pass for SDR)
          {"videoscreen.hadesdvtrimpasshdr", {1, 1}},
-         {"videoscreen.hadeshdr10adapt", {0, 0}},    {"videoscreen.hadeshdr10scenes", {1, 1}},
+         {"videoscreen.hadeshdr10adapt", {0, 0}},    {"videoscreen.hadeshdr10scenes", {0, 0}},
          {"videoscreen.hadeshdr10brightness", {0, 0}}, {"videoscreen.hadeshdr10highlights", {0, 0}},
          {"videoscreen.hadeshdr10specks", {0, 0}},
          {"videoscreen.hadeshdr10limiton", {0, 0}},  {"videoscreen.hadesdvfromhdr10", {0, 0}},
@@ -184,10 +184,12 @@ int main()
     k = Defaults();
     k.s["videoscreen.hadeshdr10adapt"].first = 2;
     expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "adapted to your TV", "HDR10 adapted, any value");
-    // (2.0: HDR10 mapped scene by scene is on by default, nearer to the master; off, it is named)
+    // HDR10 mapped scene by scene is off by default, as in 1.3.2 (measuring each picture adds work for the GPU, and
+    // no step-down turns it off); on, it is named
     k = Defaults();
-    k.s["videoscreen.hadeshdr10scenes"].first = 0;
-    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "not scene by scene", "HDR10 scene by scene off, its default on");
+    k.s["videoscreen.hadeshdr10scenes"].first = 1;
+    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "mapped scene by scene",
+           "HDR10 scene by scene on, its default off");
     // (2.0: the trades of HDR10 mapped that a user can ask for, each named: the brightness and the highlight detail
     // at any value but their default, the specks left out when on; none of them of native Dolby Vision)
     k = Defaults();
