@@ -2619,4 +2619,37 @@ stage_lang() {
 }
 STAGES="$STAGES lang"
 
+# (2.0) Kodi's logind client when logind stops and starts again (LogindUPowerSyscall.cpp): logind/logind_test.cpp
+# with the client of the tree on a bus of its own (logind/run-logind.sh: a dbus-daemon, and logind/fake_logind.py, a
+# logind and a systemd of test, which the test stops and starts), and its mutants
+logind_build() { # <tree> <dir>
+  local X=$1/xbmc D=$2 S=$H/logind s=$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr f u
+  [ -f "$s/include/dbus-1.0/dbus/dbus.h" ] || { echo "no D-Bus headers in $s"; return 1; }
+  f="-I $S/stub -I $X -I $X/platform/linux -isystem $s/include/dbus-1.0 -isystem $s/lib/dbus-1.0/include"
+  # shellcheck disable=SC2086
+  $CXX ${WERR:-} $SAN $f -c $S/logind_test.cpp -o $D/test.o &&
+    $CXX ${WERR:-} $SAN $f -c $X/platform/linux/powermanagement/LogindUPowerSyscall.cpp -o $D/logind.o || return 1
+  # (Kodi's D-Bus helpers and CVariant as they are: their unused parameters are Kodi's own)
+  for u in platform/linux/DBusMessage platform/linux/DBusUtil utils/Variant; do
+    # shellcheck disable=SC2086
+    $CXX -Wno-unused-parameter $SAN $f -c $X/$u.cpp -o $D/${u##*/}.o || return 1
+  done
+  $CXX $SAN $D/test.o $D/logind.o $D/DBusMessage.o $D/DBusUtil.o $D/Variant.o -l:libdbus-1.so.3 -o $D/t
+}
+eval "build_before_logind() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    logind) mkdir -p "$3" && logind_build "$2" "$3" > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_logind "$@" ;;
+  esac
+}
+eval "run_before_logind() $(declare -f run | tail -n +2)"
+run() { case $1 in logind) bash $H/logind/run-logind.sh "$3" ;; *) run_before_logind "$@" ;; esac; }
+stage_logind() {
+  check logind
+  mutants logind
+  mutants_clean
+}
+STAGES="$STAGES logind"
+
 rg_main "$STAGES" "$@"

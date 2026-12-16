@@ -5498,3 +5498,73 @@ MUTANTS = [
       [('  if (fileitem.IsDiscImage())\n', '  if (fileitem.IsDiscImage() && !NETWORK::IsInternetStream(fileitem))\n')],
       {'discimage_src': 2}),
 ]
+
+# (2.0) Kodi's logind client when logind stops and starts again (logind/logind_test.cpp: each scenario with a client of
+# its own, so that a mutant fails the checks of its rule only; a bus or a fake that does not start says BROKEN, which
+# is not counted)
+LOGIND = 'xbmc/platform/linux/powermanagement/LogindUPowerSyscall.cpp'
+MUTANTS += [
+    # a logind back on the bus while Kodi is awake: its lock not taken from it (Kodi's way before)
+    m('logind-restart-awake-no-lock', LOGIND,
+      [('                newOwner);\n'
+        '      InhibitDelayLockSleep();\n',
+        '                newOwner);\n')],
+      {'logind': 4}),
+    # ... during a sleep: not asked whether the sleep is over (Kodi's way before: asleep until the next one)
+    m('logind-restart-asleep-not-asked', LOGIND,
+      [('                newOwner);\n'
+        '      StartSleepCheck();\n',
+        '                newOwner);\n')],
+      {'logind': 6}),
+    # the sleep over as soon as the new logind prepares none, systemd not asked
+    m('logind-sleep-by-logind-only', LOGIND,
+      [('      if (check.preparing == 0 && (!systemdTells || (check.state == 1 && check.job == 0)))\n',
+        '      if (check.preparing == 0)\n')],
+      {'logind': 6}),
+    # systemd silent: Kodi waits for its answer for ever
+    m('logind-systemd-silent-waits', LOGIND,
+      [('      const bool systemdTells = check.state != 2 && check.job != 2;\n',
+        '      const bool systemdTells = true;\n')],
+      {'logind': 2}),
+    # the lock held let go before the new one is taken: a moment without one
+    m('logind-lock-dropped-first', LOGIND,
+      [('  const int lockFd = InhibitDelayLock("sleep");\n'
+        '  if (lockFd < 0)\n'
+        '    return;\n'
+        '  ReleaseDelayLock(m_delayLockSleepFd, "sleep");\n'
+        '  m_delayLockSleepFd = lockFd;\n',
+        '  ReleaseDelayLock(m_delayLockSleepFd, "sleep");\n'
+        '  m_delayLockSleepFd = InhibitDelayLock("sleep");\n')],
+      {'logind': 2}),
+    # the lock held never let go: two
+    m('logind-lock-twice', LOGIND,
+      [('  ReleaseDelayLock(m_delayLockSleepFd, "sleep");\n'
+        '  m_delayLockSleepFd = lockFd;\n',
+        '  m_delayLockSleepFd = lockFd;\n')],
+      {'logind': 2}),
+    # PrepareForSleep of any program on the bus taken for logind's
+    m('logind-any-sender', LOGIND,
+      [('"type=\'signal\',sender=\'" LOGIND_DEST "\',path=\'" LOGIND_PATH\n',
+        '"type=\'signal\',path=\'" LOGIND_PATH\n')],
+      {'logind': 2}),
+    # the end of a sleep that Kodi did not see start resumes Kodi
+    m('logind-stray-end-wakes', LOGIND,
+      [('    else if (m_sleeping)\n'
+        '      Wake(callback);\n',
+        '    else if (true)\n'
+        '      Wake(callback);\n')],
+      {'logind': 3}),
+    # ... and takes the lock that Kodi holds again
+    m('logind-stray-end-takes-lock', LOGIND,
+      [('      if (m_delayLockSleepFd < 0)\n'
+        '        InhibitDelayLockSleep();\n',
+        '      InhibitDelayLockSleep();\n')],
+      {'logind': 2}),
+    # a sleep of the new logind's own: Kodi still asks, and wakes before logind's signal of its end
+    m('logind-own-sleep-still-asked', LOGIND,
+      [('        // comes as this signal, with false\n'
+        '        StopSleepCheck();\n',
+        '        // comes as this signal, with false\n'
+        '        {}\n')],
+      {'logind': 2}),
+]
