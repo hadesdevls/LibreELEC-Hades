@@ -349,6 +349,11 @@
 #             output/dvconverter_test.cpp; and in the source (output/declares_src.py), what the display declares
 #             for every skin (hades.tv.*, from Kodi's start and again after each hot-plug event) and the test's
 #             setting, action, question and strings; with their mutants
+#   underscan (2.0) "Ask the TV to show the whole picture" on NVIDIA (videoscreen.hadesaviunderscan): the text of
+#             nvidia-modeset.hades_avi_underscan and what is done with the setting, the output turned off and on only
+#             where it is on, drives HDMI and no Dolby Vision goes out (output/aviunderscan_test.cpp: AviUnderscan.h);
+#             and in the source (output/aviunderscan_src.py) the setting, where it is shown, its reset, its look from
+#             PresentRender() and its strings; with their mutants
 #   guiinfo   (2.0) the infos read on other threads (an add-on, JSON-RPC, a job) with the frame move guard held
 #             where they read the windows, the controls, the focused item or the display, in the source
 #             (guiinfo/guiinfo_src.py: every info of the controls provider in IsWindowsInfo() and its three
@@ -516,6 +521,8 @@ build() {
       dualmode|dualmode-table) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB -I $K/$GB/drm $S/output/dualmode_test.cpp -o $D/t ;;
       dvconverter) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/dvconverter_test.cpp -o $D/t ;;
       declares_src) cp $S/output/declares_src.py $D/t ;;
+      aviunderscan_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/aviunderscan_test.cpp -o $D/t ;;
+      aviunderscan_src) cp $S/output/aviunderscan_src.py $D/t ;;
       dvframetest|drmwake) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/${t}_test.cpp -o $D/t ;;
       dvframetest-old-rule|presentlag-old-rule) $CXX $SAN -DOLD_RULE $S/output/${t%-old-rule}_test.cpp -o $D/t ;;
       # (Hades: a 3D video and the bridge, Stereo3DVideo.h; -DOLD_RULE the rules before, which must fail)
@@ -1080,6 +1087,7 @@ run() {
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src) $RG_PY $D/t $K ;;
     bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
     guiinfo_src) $RG_PY $D/t $K ;;
+    aviunderscan_src) $RG_PY $D/t $K ;;
     # (in real time, six scenarios at a time: a few minutes)
     netcache) ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=16 timeout 1500 \
                 $RG_PY $D/check.py $D/t --jobs 6 --out $D/out ;;
@@ -1219,6 +1227,7 @@ pass_re() {
     upscaler_src) echo '^UPSCALER-SRC PASSED$' ;;
     upscaledv_src) echo '^UPSCALEDV-SRC PASSED$' ;;
     declares_src) echo '^DECLARES-SRC PASSED$' ;;
+    aviunderscan_src) echo '^AVIUNDERSCAN-SRC PASSED$' ;;
     guiinfo_src) echo '^GUIINFO-SRC PASSED$' ;;
     upscaler_choice) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
@@ -2271,6 +2280,15 @@ stage_converter() {
   mutants_clean
 }
 STAGES="$STAGES converter"
+
+# (2.0) "Ask the TV to show the whole picture" on NVIDIA: AviUnderscan.h (output/aviunderscan_test.cpp); the setting
+# and its look from PresentRender() in the source (output/aviunderscan_src.py); and their mutants
+stage_underscan() {
+  check aviunderscan_test aviunderscan_src
+  mutants aviunderscan_test aviunderscan_src
+  mutants_clean
+}
+STAGES="$STAGES underscan"
 
 # (2.0) the infos read on other threads with the frame move guard held, in the source (guiinfo/guiinfo_src.py)
 stage_guiinfo() {
