@@ -60,6 +60,17 @@ MUTANTS = [
      [('    if (!area && !dvbridge_dv_made_area(d, taken, count_pos, l12 ? NULL : c))',
        '    if (!area && !dvbridge_dv_made_area(d, taken, count_pos, NULL))')],
      'serializer', '2', 'the level 5 block made for the bars goes out with no level 1 or 2 block before it'),
+    # (the same through FFmpeg: a synthetic profile 8.1 stream with level 5 and no level 1, synth81_test.c)
+    ('syn-l1-old-rule', D + 'dvbridge_metadata.h',
+     [('    DV_REFUSE(l1 <= 1, "two level 1 blocks");\n    d->reading.l1_none = !l1;',
+       '    DV_REFUSE(l1 == 1, l1 ? "two level 1 blocks" : "no level 1 block");\n    d->reading.l1_none = !l1;')],
+     'synth81', '4', 'the rule before: the pictures of the stream without a level 1 block are refused (it went out '
+     'as HDR10)'),
+    ('syn-l1-not-inferred', D + 'dvbridge_metadata.h',
+     [('            if (!l12 && !dvbridge_dv_inferred_l1(d, c, count_pos))',
+       '            if (false && !dvbridge_dv_inferred_l1(d, c, count_pos))')],
+     'synth81', '3', 'the level 5 block of the stream goes out with no level 1 block before it, which 6.2.2 does not '
+     'allow'),
     # (what is drawn over the picture of a frame presented a frame ahead: issue #40)
     ('ser-cover-measure-keeps-guess', D + 'dvbridge_metadata.h',
      [('    if (cover & DVBRIDGE_DV_COVER_MEASURED)\n        memset(d->guessed_until, 0, sizeof(d->guessed_until));\n',

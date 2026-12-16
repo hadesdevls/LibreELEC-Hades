@@ -13,6 +13,7 @@
 #               (hdr10plus_vsif_test.cpp, hdr10plus_test.cpp, hdr10plus_gap_test.cpp)
 #   rows        pass 2 of the source transport against the integer filter on the CPU (rows_test.c)
 #   pack        the pack keeps the GL state and writes the bytes of ref/meta/pack.hashes (pack_state_test.c)
+#   synth81     a synthetic profile 8.1 stream with level 5 and no level 1 through FFmpeg and the serializer (issue #36)
 #   cover       frames of a profile 7 FEL stream drawn with things over them and packed, and the direct way into the
 #               window: their bytes against ref/meta/cover-*.hashes (cover_test_direct.c)
 # usage: run-dvbridge-meta.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
@@ -858,5 +859,52 @@ stage_mapping() {
   rg_rm "$O/m"
 }
 
+# --------------------------------------------------------------------------------------------------- synth81
+# A synthetic Dolby Vision profile 8.1 stream with a level 5 block and no level 1 block (issue #36: HDR10+ made into
+# Dolby Vision), made here from the pictures of hdr10_240.mkv and two RPUs of the RPU writer of the check clips
+# (synth81_rpu.py: without level 1, and with the level 1 block that ETSI GS CCM 001 6.2.2 infers), through FFmpeg's
+# demuxer, decoder and RPU parser and the serializer (synth81_test.c, 24 pictures): every picture sent, with a level 1
+# block of the inferred values made before its level 5 block, byte for byte the payload of the same picture with that
+# block explicit; and no level 1 for the mapping to a display to read. The mutants of mut_meta.py that name synth81.
+# bsyn <tree root> <output binary>: synth81_test.c with dvbridge_core.c and dvbridge_placebo.c of that tree
+bsyn() {
+  local S=$1/tools/dvbridge O=$2.obj CF
+  rg_fresh "$O"
+  CF="-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -I$LP/include -I$FF/include -I$GLINC -I$VK -I$S"
+  # shellcheck disable=SC2086
+  gcc $CF -c "$S/dvbridge_core.c" -o "$O/core.o" && gcc $CF -c "$S/dvbridge_placebo.c" -o "$O/placebo.o" &&
+    gcc $CF -c "$T/synth81_test.c" -o "$O/test.o" &&
+    gcc -o "$2" "$O"/*.o "$LP/lib/libplacebo.a" -L"$FF/lib" -lavformat -lavcodec -lavutil -lm -latomic -lpthread -ldl \
+      -lstdc++ || { echo "BUILD FAILED"; rg_rm "$O"; return 1; }
+  rg_rm "$O"
+}
+syn_run() {
+  bsyn "$1" "$2" &&
+    nice -n 19 timeout 900 "$2" "$IN/hdr10_240.mkv" "$RG_W/synth81/rpu-nol1.bin" "$RG_W/synth81/rpu-l1.bin" 24
+}
+syn_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && syn_run "$2/m" "$2/syn-m"; }
+stage_synth81() {
+  setup
+  local O=$RG_W/synth81 L v m
+  SPEC=$T/mut_meta.py
+  rg_fresh "$O"
+  need hdr10_240.mkv || { rg_item synth81 FAILED "no input hdr10_240.mkv (stage inputs)"; return 1; }
+  if ! $RG_PY "$T/synth81_rpu.py" --clips "$HERE/../../../packages/mediacenter/hades-check/clips" --out "$O" \
+    > "$O/rpu.log" 2>&1; then
+    rg_item synth81 FAILED "the RPUs not made: $(tail -n 2 "$O/rpu.log" | tr '\n' ' ')"
+    return 1
+  fi
+  L=$RG_W/logs/synth81.log
+  rg_log "$L" syn_run "$K" "$O/syn"
+  v=$(rg_pass "$L" '^[0-9]+ checks, 0 failed')
+  rg_item synth81 "$(rg_say "$v")" "$(rg_rest "$v"): $(tr '\n' ' ' < "$O/rpu.log")"
+  for m in $(mutants "$SPEC" synth81); do
+    L=$RG_W/logs/mut-$m.log
+    rg_log "$L" syn_mut "$m" "$O"
+    mitem "mutant-$m" "$L" "$(wanted "$SPEC" "$m")"
+  done
+  rg_rm "$O/m" "$O/syn" "$O/syn-m"
+}
+
 # --------------------------------------------------------------------------------------------------- the whole run
-rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping" "$@"
+rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping synth81" "$@"
