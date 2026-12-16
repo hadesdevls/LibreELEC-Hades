@@ -69,7 +69,7 @@ need('home->SetProperty(key, it == keys.end() ? std::string() : it->second);' in
      'every key set, empty where it does not apply (nothing stale)')
 need('keys["hades.tv.converter"] = converter;' in pd and 'keys["hades.tv.converterdv"] = converterUse;' in pd and
      'DVConverterSeen()' in pd, 'the converter\'s two keys from the window system')
-pi = body(gc, 'void CWinSystemGbmGLESContext::PublishPlayerInfo()')
+pi = body(gc, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(')
 need(pi != '' and '"hades.tv.' not in pi, 'the player information neither sets nor clears hades.tv.*')
 
 # ---- the count of the window system (WinSystemGbm.cpp, WinSystemGbm.h)
