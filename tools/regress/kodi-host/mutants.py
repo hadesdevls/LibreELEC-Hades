@@ -6475,3 +6475,40 @@ MUTANTS += [
         '  const uint8_t* sad = data + 20 + header.monitor_name_length;\n  sadCount = header.sad_count;\n')],
       {'eldparse': 'exit'}),
 ]
+
+# ---- (2.0) a package of the add-on cache that its repository gave no digest for (addons/PackageCacheMark.h), in
+# addoncache/package_cache_test.cpp; where CAddonInstallJob::DoWork() takes it, in addoncache/package_cache_src.py
+PCM, AINST = 'xbmc/addons/PackageCacheMark.h', 'xbmc/addons/AddonInstaller.cpp'
+MUTANTS += [
+    m('addoncache-any-mark-taken', PCM, [('  return !now.empty() && kept == now;', '  return !now.empty();')],
+      {'addoncache': 9}),
+    m('addoncache-id-left-out', PCM, [('  add("id", source.id);\n', '')], {'addoncache': 1}),
+    m('addoncache-version-left-out', PCM, [('  add("version", source.version);\n', '')], {'addoncache': 1}),
+    m('addoncache-repository-left-out', PCM, [('  add("repository", source.repository);\n', '')], {'addoncache': 2}),
+    m('addoncache-location-left-out', PCM, [('  add("location", source.location);\n', '')], {'addoncache': 1}),
+    m('addoncache-file-left-out', PCM, [('  add("sha256", sha256);\n', '')], {'addoncache': 1}),
+    m('addoncache-empty-source-marked', PCM,
+      [('  if (source.id.empty() || source.version.empty() || source.location.empty() || sha256.empty())\n'
+        '    return {};\n', '')], {'addoncache': 5}),
+    m('addoncache-field-lengths-left-out', PCM,
+      [("    mark += std::to_string(value.size());\n    mark += ':';\n", '')], {'addoncache': 1}),
+    m('addoncache-cache-unchecked-before', AINST,
+      [('      if (hash.Empty() && !sourceIsCache && CFile::Exists(package))\n', '      if (false)\n')],
+      {'addoncache_src': 2}),
+    m('addoncache-not-fetched-again', AINST, [('          fetchAgain = true;\n', '')], {'addoncache_src': 1}),
+    m('addoncache-download-skipped-before', AINST,
+      [('      if ((fetchAgain || !CFile::Exists(package)) && !DownloadPackage(path, packagePath))\n',
+        '      if (!CFile::Exists(package) && !DownloadPackage(path, packagePath))\n')], {'addoncache_src': 1}),
+    m('addoncache-identity-unchecked-before', AINST,
+      [('      if (temp->ID() != m_addon->ID() || temp->Version() != m_addon->Version())\n', '      if (false)\n')],
+      {'addoncache_src': 2}),
+    m('addoncache-version-unchecked', AINST,
+      [(' || temp->Version() != m_addon->Version())\n', ')\n')], {'addoncache_src': 1}),
+    m('addoncache-mark-not-kept', AINST,
+      [('          db.AddPackage(m_addon->ID(), package, mark);\n', '          (void)mark;\n')], {'addoncache_src': 1}),
+    m('addoncache-old-row-kept', AINST,
+      [('        db.RemovePackage(package);\n        const std::string mark', '        const std::string mark')],
+      {'addoncache_src': 1}),
+    m('addoncache-source-without-repository', AINST,
+      [('m_repo ? m_repo->ID() : std::string{}', 'std::string{}')], {'addoncache_src': 1}),
+]

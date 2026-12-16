@@ -2916,4 +2916,43 @@ stage_eldparse() {
 }
 STAGES="$STAGES eldparse"
 
+# (2.0) a package of the add-on cache that its repository gave no digest for, installed as it is only for the add-on,
+# version, repository and address it was fetched for and while it is the same file: addons/PackageCacheMark.h
+# (addoncache/package_cache_test.cpp); where CAddonInstallJob asks it, fetches again, refuses a package of another add-on
+# or version before it touches the one installed, and keeps the mark, in the source (addoncache/package_cache_src.py);
+# and their mutants
+eval "build_before_addoncache() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    addoncache) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$2/xbmc" \
+                  $H/addoncache/package_cache_test.cpp -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
+    addoncache_src) mkdir -p "$3" && cp $H/addoncache/package_cache_src.py "$3/t" ;;
+    *) build_before_addoncache "$@" ;;
+  esac
+}
+eval "run_before_addoncache() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    addoncache) "$3/t" ;;
+    addoncache_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_addoncache "$@" ;;
+  esac
+}
+eval "pass_re_before_addoncache() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    addoncache) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
+    addoncache_src) echo '^ADDONCACHE-SRC PASSED$' ;;
+    *) pass_re_before_addoncache "$@" ;;
+  esac
+}
+eval "fail_re_before_addoncache() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in addoncache|addoncache_src) echo '^FAIL: ' ;; *) fail_re_before_addoncache "$@" ;; esac; }
+stage_addoncache() {
+  check addoncache addoncache_src
+  mutants addoncache addoncache_src
+  mutants_clean
+}
+STAGES="$STAGES addoncache"
+
 rg_main "$STAGES" "$@"
