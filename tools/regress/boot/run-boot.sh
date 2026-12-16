@@ -85,8 +85,8 @@
 #   flash        how the init mounts the boot partition (mount_flash of packages/sysutils/busybox/scripts/init): the
 #                wait, the USB controllers taken out of DMA translation for that start when it is not there (after the
 #                wait, or after a shorter one on a fault of the IOMMU for one of them), what is left translated and why, and what
-#                the screen says when it is not found (each USB device, three errors, USB4, the tables of ACPI that did not load), on a /sys of files like the laptop of issue 35 (flash_test.sh,
-#                with the busybox of the initramfs), and kernel.iommu_group_type_locked set once it is mounted, before /flash/post-flash.sh; each of its 24 mutations must fail a check
+#                the screen says when it is not found (each USB device, three errors, USB4, the tables of ACPI that did not load or loaded past errors of their code), on a /sys of files like the laptop of issue 35 (flash_test.sh,
+#                with the busybox of the initramfs), and kernel.iommu_group_type_locked set once it is mounted, before /flash/post-flash.sh; each of its 25 mutations must fail a check
 #   clockzone    (2.0) the time zone left at UTC on a computer whose clock keeps local time: zone_hint() of clock-measure
 #                (packages/sysutils/busybox/scripts) with the busybox of the image and time zones as POSIX TZ strings
 #                (clock_zone_test.sh: UTC with the clock 1 h ahead is said, 7 min or 0 is not, a zone with an offset
@@ -636,7 +636,7 @@ stage_wakesettings() {
 # the boot partition in the init (flash_test.sh, with the busybox of the initramfs): the wait, the USB controllers taken
 # out of DMA translation when it is not there (after a shorter wait on a fault of the IOMMU), what the screen says when it
 # is not found (with the tables of ACPI that did not load), and the switch of the IOMMU before /flash/post-flash.sh; each
-# of its 24 mutations must fail a check
+# of its 25 mutations must fail a check
 stage_flash() {
   local bb L v m T=$RG_W/le-flash I=packages/sysutils/busybox/scripts/init
   bb=${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}/initramfs/usr/bin/busybox

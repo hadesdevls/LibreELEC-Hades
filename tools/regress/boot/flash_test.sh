@@ -16,7 +16,7 @@
 #
 # The report names each USB device, the first three errors of USB and USB4 (its driver, the role switch of USB, the
 # host interfaces), at most eight devices (case 16), and the tables of ACPI that did not load, with a word on the BIOS
-# when the DSDT is one of them (case 17).
+# when the DSDT is one of them, or the errors of their code that the kernel went past to load them (case 17).
 #
 # Once the partition is mounted, a start with DMA translation sets kernel.iommu_group_type_locked (hades_iommu_lock), and
 # says so in the kernel log when the kernel has no such switch; that is done before /flash/post-flash.sh runs (read in the
@@ -412,6 +412,15 @@ cases() {
   run 'hades_mount_flash UUID=2611-1611'
   has "did not find its boot partition" && ! has "Firmware:" && ! has "Without its DSDT"
   check "17d nothing of it when every table loaded" $?
+  laptop DMA-FQ
+  printf '%s\n' "<3>[    0.150779] ACPI Error: AE_AML_INTERNAL, While resolving operands for [Index] (20260408/dswexec-433)" \
+    "<3>[    0.150790] ACPI Error: Aborting method \\_SB.GINF due to previous error (AE_AML_INTERNAL) (20260408/psparse-543)" \
+    "<4>[    0.150800] ACPI Warning: Hades: ignoring AE_AML_INTERNAL of a method called while the table loads, continuing table load (20260408/psparse-680)" \
+    "<6>[    0.170000] ACPI: 23 ACPI AML tables successfully acquired and loaded" > "$R/dmesg"
+  run 'hades_mount_flash UUID=2611-1611'
+  has "Firmware: ACPI tables loaded past 1 error(s) of their own code" && ! has "Firmware: ACPI tables that did not load" &&
+    ! has "Without its DSDT" && kmsg "Firmware: ACPI tables loaded past 1 error(s)"
+  check "17e the errors that the kernel went past to load a table (linux-9840)" $?
 }
 
 echo "init: $INIT"
@@ -454,6 +463,7 @@ mutation 21 "no limit to the lines of the devices" 's/^    \[ \$n -le 8 \] || co
 mutation 17 "a device without a driver not offered to the drivers again in passthrough" 's/^        echo "\${x##\*\/}" 2>\/dev\/null >"\$HADES_BOOT_SYS\/bus\/pci\/drivers_probe"$/        :/'
 mutation 22 "no line of the tables of ACPI that did not load" 's/^    hades_boot_say "Firmware: ACPI tables that did not load: /    : "Firmware: ACPI tables that did not load: /'
 mutation 23 "the word on the BIOS for any table" 's/^      "DSDT ("\*) hades_boot_say "Without its DSDT /      *) hades_boot_say "Without its DSDT /'
+mutation 25 "the errors gone past not said" 's/^  \[ "\$ign" -gt 0 \] && hades_boot_say /  [ "$ign" -gt 0 ] \&\& : /'
 mutation 24 "the SSDTs not named" 's/^    -e '"'"'s\/\.\*ACPI Error: (AE_\[A-Z0-9_\]+), \\(/    -e '"'"'s\/NONE(AE_[A-Z0-9_]+), \\(/'
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }
