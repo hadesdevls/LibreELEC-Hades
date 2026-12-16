@@ -7,7 +7,7 @@
 # direction (a broken copy of the files must fail it):
 #   pocheck     settings.xml parses; each strings.po is well formed, without a duplicate id, every entry apart from the
 #               next as Kodi reads them; the ids of Hades in Estuary's files in order; the strings of Hades of every
-#               language with the msgid of en_gb (po_check.py)
+#               language with the msgid of en_gb and a msgstr that is not empty (po_check.py)
 #   picheck     make-playerinfo.py --check (system/hades is what it makes of Estuary's files); validate_skin.py (the
 #               strings in four languages, $VAR/$MAP/includes, the properties read and published, tabs and pages,
 #               no text of the pages that says TV-led in native Dolby Vision Low-Latency, and the row Live bitrate
@@ -90,6 +90,9 @@ stage_pocheck() {
   po_mutant notinen addons/skin.estuary/language/resource.language.de_de/strings.po \
     "t = t.rstrip('\\n') + '\\n\\nmsgctxt \"#99999\"\\nmsgid \"Gone\"\\nmsgstr \"Fort\"\\n'" \
     "a string of Hades in de_de that en_gb does not have"
+  po_mutant empty addons/skin.estuary/language/resource.language.de_de/strings.po \
+    "import re; m = re.search(r'^msgctxt \"#5[0-9]{4}\"\nmsgid \".*\"\nmsgstr (\".+\")\$', t, re.M); t = t[:m.start(1)] + '\"\"' + t[m.end(1):]" \
+    "a string of Hades in de_de with an empty msgstr"
 }
 
 # --------------------------------------------------------------------------------------------------- picheck
