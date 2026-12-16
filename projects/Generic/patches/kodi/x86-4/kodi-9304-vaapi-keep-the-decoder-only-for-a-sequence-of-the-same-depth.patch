@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:37:13 +0000
+Subject: [PATCH] [Hades][VAAPI] Keep the decoder only for a sequence of the
+ same depth
+
+libavcodec asks get_format() again for a new sequence that changes what
+it decodes to, and CDecoder::Reuse() keeps the decoder where nothing it
+was opened for changed: the profile, the references, the sizes and
+pix_fmt. None of them says the depth. AV1 Main is 8 or 10 bits, and
+HEVC Main 10, H.264 High 10 and VP9 profile 2 take 8-bit pictures too;
+HEVC puts the software format of the new sequence in pix_fmt before it
+asks, but AV1, VP9 and H.264 leave the answer of the last time there
+(AV_PIX_FMT_VAAPI). After one reopen, a sequence of another depth was
+decoded into the surfaces of the other one.
+
+Open() keeps what the stream decodes to, its depth (as it picks the
+surfaces: VAAPI::StreamBitDepth()) and the subsampling of its chroma,
+from sw_pix_fmt, which ff_get_format() sets in every decoder before it
+asks; Reuse() opens the decoder again where the new sequence decodes to
+another, and kodi.log says so.
+---
+ .../VideoPlayer/DVDCodecs/Video/VAAPI.cpp     | 15 ++++++
+ .../cores/VideoPlayer/DVDCodecs/Video/VAAPI.h |  4 ++
+ .../DVDCodecs/Video/VAAPIStreamFormat.h       | 47 +++++++++++++++++++
+ 3 files changed, 66 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index 3eacdc47de5aad7f0b568369c7f03e3685cfc9f3..a9fb3c2658226427c3be5f9c5d095e722cc561a8 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -610,6 +610,8 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
+   // Main 10 stream then got NV12 surfaces from ConfigVAAPI() and no picture (see
+   // VAAPIStreamFormat.h).
+   m_vaapiConfig.bitDepth = VAAPI::StreamBitDepth(*avctx);
++  // Hades: ... with the chroma, for Reuse()
++  m_streamKind = VAAPI::StreamSurfaceKind(*avctx);
+   if (avctx->bits_per_raw_sample != 0 && avctx->bits_per_raw_sample != m_vaapiConfig.bitDepth)
+     CLog::Log(LOGINFO, "VAAPI - the stream decodes to {} bits, its hints said {}",
+               m_vaapiConfig.bitDepth, avctx->bits_per_raw_sample);
+@@ -932,6 +934,19 @@ bool CDecoder::Reuse(AVCodecContext* avctx, const enum AVPixelFormat fmt)
+       av_cmp_q(avctx->sample_aspect_ratio, m_vaapiConfig.aspect) != 0)
+     return false;
+ 
++  // Hades: ... nor where the new sequence decodes to another depth or chroma than the one the
++  // decoder was opened for (its surfaces are made for that one): the profile does not say it, nor
++  // pix_fmt in every decoder (VAAPIStreamFormat.h)
++  if (const VAAPI::SurfaceKind kind = VAAPI::StreamSurfaceKind(*avctx); kind != m_streamKind)
++  {
++    CLog::Log(LOGINFO,
++              "VAAPI: the new sequence decodes to {} bits, chroma {}; the decoder was opened for {} "
++              "bits, chroma {}: it is opened again",
++              kind.depth, VAAPI::ChromaName(kind), m_streamKind.depth,
++              VAAPI::ChromaName(m_streamKind));
++    return false;
++  }
++
+   // Hades: a pool sized from the level of the stream (Open()) is kept while the new sequence gives
+   // it the same size, and until a pool so sized ran out of surfaces in this session
+   if (m_hevcReduced && (g_hevcFullPool.load(std::memory_order_relaxed) ||
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+index 1943dffd7d81cdda5e43cb54540dfc5eb0e30492..411bd88eb4bff9ff88355ccf625c9b10746ab760 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "DVDVideoCodec.h"
++#include "VAAPIStreamFormat.h"
+ #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+ #include "cores/VideoSettings.h"
+ #include "threads/CriticalSection.h"
+@@ -638,6 +639,9 @@ private:
+   std::unique_ptr<AVBufferRef, AVBufferRefDeleter> m_deviceRef;
+   std::unique_ptr<AVBufferRef, AVBufferRefDeleter> m_framesRef;
+   AVPixelFormat m_swFormat{AV_PIX_FMT_NONE};
++  //! Hades: the depth and the chroma of what the stream decoded to when the decoder was opened
++  //! (Reuse())
++  VAAPI::SurfaceKind m_streamKind;
+   int m_profile{AV_PROFILE_UNKNOWN};
+   int m_refs{0};
+ };
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPIStreamFormat.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPIStreamFormat.h
+index 1dafcf045c0795da919e8b87897363eccf08ed88..c7945a70c6596347bd71741fd61f76cbab0cada5 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPIStreamFormat.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPIStreamFormat.h
+@@ -42,4 +42,51 @@ inline int StreamBitDepth(const AVCodecContext& avctx)
+   const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(avctx.pix_fmt);
+   return desc ? desc->comp[0].depth : 0;
+ }
++
++/*!
++ * \brief Hades: what the surfaces of a hardware decoder are made for, of what the bitstream decodes
++ *        to: its bit depth (StreamBitDepth()) and the subsampling of its chroma (that of
++ *        sw_pix_fmt; -1 where no software format is in hand)
++ *
++ * libavcodec asks get_format() again for a new sequence (a new SPS, a new sequence header) that
++ * changes what it decodes to, and CDecoder::Reuse() keeps the decoder where nothing that it was
++ * opened for changed. The profile does not say the depth: AV1 Main is 8 or 10 bits, and HEVC Main 10,
++ * H.264 High 10 and VP9 profile 2 take 8-bit pictures too. Nor does pix_fmt in every decoder: HEVC
++ * sets it to the software format of the new sequence before it asks, AV1, VP9 and H.264 leave the
++ * answer of the last time there (AV_PIX_FMT_VAAPI). A decoder kept for a sequence of another depth
++ * would decode it into the surfaces of the other one; ff_get_format() sets sw_pix_fmt before it asks,
++ * in every decoder.
++ */
++struct SurfaceKind
++{
++  int depth = 0;
++  int chromaWidth = -1; //!< log2 of the horizontal subsampling of the chroma
++  int chromaHeight = -1; //!< ... and of the vertical one
++  bool operator==(const SurfaceKind& other) const = default;
++};
++
++inline SurfaceKind StreamSurfaceKind(const AVCodecContext& avctx)
++{
++  SurfaceKind kind;
++  kind.depth = StreamBitDepth(avctx);
++  const AVPixFmtDescriptor* stream = av_pix_fmt_desc_get(avctx.sw_pix_fmt);
++  if (stream && !(stream->flags & AV_PIX_FMT_FLAG_HWACCEL))
++  {
++    kind.chromaWidth = stream->log2_chroma_w;
++    kind.chromaHeight = stream->log2_chroma_h;
++  }
++  return kind;
++}
++
++//! Hades: the chroma of a SurfaceKind as it is said (4:2:0, 4:2:2, 4:4:4), for kodi.log
++inline const char* ChromaName(const SurfaceKind& kind)
++{
++  if (kind.chromaWidth == 1 && kind.chromaHeight == 1)
++    return "4:2:0";
++  if (kind.chromaWidth == 1 && kind.chromaHeight == 0)
++    return "4:2:2";
++  if (kind.chromaWidth == 0 && kind.chromaHeight == 0)
++    return "4:4:4";
++  return kind.chromaWidth < 0 ? "not known" : "another";
++}
+ } // namespace VAAPI
