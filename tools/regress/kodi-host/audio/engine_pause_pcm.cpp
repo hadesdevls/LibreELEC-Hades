@@ -368,6 +368,13 @@ struct Case
 };
 } // namespace
 
+// The figures of the engine (CActiveAE::m_stats, protected), read through a pointer to the member
+// that a class derived from the engine may name
+struct EngineFigures : ActiveAE::CActiveAE
+{
+  static ActiveAE::CEngineStats& Of(ActiveAE::CActiveAE& ae) { return ae.*(&EngineFigures::m_stats); }
+};
+
 struct PausePcm : EngineTest
 {
   void Fresh(const Case& c)
@@ -674,6 +681,13 @@ TEST_F(PausePcm, SeekWhilePaused)
 // sound to start at once, the start was handed to the player's clock as in time, and the new place
 // played 216 ms behind the picture (with ThreadSanitizer on a loaded host, 212 ms in a run of the
 // test above).
+// Whether the first average of the new place is taken before that write lands depends on the order
+// in which the threads run: where the sink began the write before the engine asked it to hold the
+// pause of the seek, the engine waited for it, the stream started after it landed, and the sound
+// was where the picture is with or without the stop (1 run in 6 on a loaded host). What makes it
+// right whatever the order is checked as well: the output counted as stopped from the flush until
+// the device took the sink's first write after it, and started when it did (CEngineStats::
+// SinkFlushed(), SinkStarts()).
 TEST_F(PausePcm, SeekWhilePausedWithTheSinkLate)
 {
   Seeks({"PCM 48 kHz, seek while paused, the sink 250 ms late", 48000, 1}, 250);
@@ -720,6 +734,28 @@ void PausePcm::Seeks(const Case& c, double sinkLateMs)
   EXPECT_LE(heard, HEARD_MAX_MS);
   EXPECT_EQ(oldAfter, 0.0);
   EXPECT_LE(std::fabs(err), 1.0);
+  if (sinkLateMs > 0)
+  {
+    // the device took the sink's first write after the flush (the late one) ...
+    double flushedAt = 0, landed = -1;
+    {
+      std::lock_guard<std::mutex> l(Device::Get().lock);
+      flushedAt = Device::Get().flushedAt;
+    }
+    for (const Piece& p : Device::Get().Pieces())
+      if (p.writtenAt >= flushedAt && (landed < 0 || p.writtenAt < landed))
+        landed = p.writtenAt;
+    ASSERT_GE(landed, 0.0) << "no write after the flush";
+    // ... and the output started then, not before: stopped from the flush on
+    std::chrono::steady_clock::time_point startedAt;
+    ASSERT_TRUE(EngineFigures::Of(*m_ae).SinkRunning(startedAt)) << "the output did not start";
+    const double startedMs = std::chrono::duration<double, std::milli>(startedAt.time_since_epoch()).count();
+    printf("PCMPAUSE %s: the device took the first write after the flush %.2f ms after the seek, and the "
+           "output counts as started from %.2f ms\n",
+           c.name, landed - tSeek, startedMs - tSeek);
+    EXPECT_GE(startedMs, landed) << "the output counted as playing before the device took a write after "
+                                    "the flush (CEngineStats::SinkFlushed())";
+  }
 }
 
 // The figures of the engine around a flush that the sink told (CEngineStats::SinkFlushed()): the
