@@ -5743,3 +5743,146 @@ MUTANTS += [
       [('latencia de video que la pantalla', 'latencia de vídeo que la pantalla')],
       {'lipsync-src': 2}),
 ]
+
+# (2.0) A picture of the two passes of Kodi's GLES renderer shown again with nothing changed, copied from its last
+# showing: RepeatedPictureGLES.h on the software GPU (repeat/repeat_gl_test.cpp: one FAIL line for each kind of window
+# and sequence whose bytes, GL state or counts the mutant breaks, one for each check of a format or of a place, and the
+# FAILED line; four kinds of window, three framebuffers in turn and the pbuffer's own, of 8 and of 10 bits) and where
+# CLinuxRendererGLES takes it (repeat/repeat_src.py)
+REPEAT = 'xbmc/cores/VideoPlayer/VideoRenderers/RepeatedPictureGLES.h'
+REPEAT_R = 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp'
+MUTANTS += [
+    # a copy put back for another key: another place, crop or setting, or the window's other format (in each kind: the
+    # colour settings, a zoom and a crop, their bytes and their counts; and the window's format changed). A new picture
+    # is not put back even so: the renderer copies only the picture that its first pass drew last
+    m('repeat-key-not-compared', REPEAT,
+      [('    if (!m_kept || m_failed || !(key == m_key))\n', '    if (!m_kept || m_failed)\n')],
+      {'repeat_gl': 27}),
+    # the copy taken with the window's scissor box on: a viewport that is not at the window's corner cuts it (in each
+    # kind, the bytes of that sequence)
+    m('repeat-copy-scissored', REPEAT, [('    if (scissor)\n      glDisable(GL_SCISSOR_TEST);\n', '')],
+      {'repeat_gl': 5}),
+    # the copy's framebuffer left bound for reading after it is put back (in each kind, the state after each sequence
+    # with a copy: ten; and the window's format changed)
+    m('repeat-read-binding-left', REPEAT,
+      [('    // (the read framebuffer as the two passes leave it: the one they draw into, GL_FRAMEBUFFER)\n'
+        '    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(draw));\n', '')],
+      {'repeat_gl': 42}),
+    # a window of more than one sample a pixel, or with a channel not written, copied (a framebuffer and a pbuffer of 4
+    # samples, a colour mask)
+    m('repeat-multisampled-or-masked-kept', REPEAT,
+      [('    if (samples != 0 || !mask[0] || !mask[1] || !mask[2] || !mask[3] || glIsEnabled(GL_RASTERIZER_DISCARD))\n',
+        '    if (glIsEnabled(GL_RASTERIZER_DISCARD))\n')],
+      {'repeat_gl': 4}),
+    # a window of sRGB copied
+    m('repeat-srgb-kept', REPEAT,
+      [('        get(GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING) != GL_LINEAR)\n', '        false)\n')],
+      {'repeat_gl': 2}),
+    # every picture kept, also where none is shown again (in each kind, the counts of every sequence with a picture
+    # that can be copied: thirteen; and the window's format changed)
+    m('repeat-every-picture-kept', REPEAT,
+      [('    const bool before = m_again;\n    m_picture = picture;\n    m_again = false;\n    return before;\n',
+        '    m_picture = picture;\n    m_again = false;\n    return true;\n')],
+      {'repeat_gl': 54}),
+    # an edge at the centre of a pixel taken (two checks of the place; in each kind, the counts of the sequence with an
+    # edge there: the software GPU does not draw that pixel, so its bytes are the frame's own either way; a GPU that
+    # draws it would differ there too)
+    m('repeat-centres-not-avoided', REPEAT,
+      [('  constexpr float SLACK = 1.0f / 16;\n', '  constexpr float SLACK = 0.0f;\n')],
+      {'repeat_gl': 7}),
+    # a copy that failed made again, in vain (in each kind, the counts of the copy lost)
+    m('repeat-failed-copy-kept-again', REPEAT,
+      [('    m_kept = false;\n    if (m_failed)\n      return false;\n    ClearErrors();\n',
+        '    m_kept = false;\n    ClearErrors();\n')],
+      {'repeat_gl': 5}),
+    # not among the renderer's headers
+    m('repeat-header-not-built', 'xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt',
+      [('                      RepeatedPictureGLES.h\n', '')], {'repeat_src': 2}),
+    # a picture not counted: the one before in its buffer taken for it
+    m('repeat-picture-not-counted', REPEAT_R, [('  buf.repeatSerial = ++m_repeatSerials;\n', '')], {'repeat_src': 2}),
+    # a showing other than the two passes copied
+    m('repeat-not-only-two-passes', REPEAT_R,
+      [('m_renderQuality == RQ_MULTIPASS && RepeatKeyOf(index, repeatKey)', 'RepeatKeyOf(index, repeatKey)')],
+      {'repeat_src': 2}),
+    # copied where a capture drew another picture into the first pass's framebuffer
+    m('repeat-first-pass-not-looked-at', REPEAT_R,
+      [('        repeatable && m_repeatFboPicture == repeatKey.picture && m_repeatCopy.Restore(repeatKey);\n',
+        '        repeatable && m_repeatCopy.Restore(repeatKey);\n')],
+      {'repeat_src': 2}),
+    # a copy that leaves the state as it was, not as the two passes leave it
+    m('repeat-copy-leaves-another-state', REPEAT_R,
+      [('        glActiveTexture(GL_TEXTURE0);\n        glBindTexture(GL_TEXTURE_2D, 0);\n        glUseProgram(0);\n'
+        '        break;\n', '        break;\n')],
+      {'repeat_src': 2}),
+    # kept before the GPU time of the chroma is measured: the copy counted in it
+    m('repeat-kept-in-the-chroma-time', REPEAT_R,
+      [('    if (chromaTimed)\n      ChromaTimerMark(false);\n'
+        '    // Hades: what a showing that can be copied drew, kept for the next where it is likely to be shown again\n'
+        '    // (after the GPU time of the chroma is measured: the copy is not the chroma\'s) (KODI::REPEAT)\n'
+        '    if (repeatable && !repeated)\n    {\n      if (repeatKeep)\n        m_repeatCopy.Keep(repeatKey);\n'
+        '      else\n        m_repeatCopy.Drop();\n    }\n',
+        '    if (repeatable && !repeated)\n    {\n      if (repeatKeep)\n        m_repeatCopy.Keep(repeatKey);\n'
+        '      else\n        m_repeatCopy.Drop();\n    }\n'
+        '    if (chromaTimed)\n      ChromaTimerMark(false);\n')],
+      {'repeat_src': 2}),
+    # a copy timed as the chroma
+    m('repeat-copy-timed', REPEAT_R,
+      [('    const bool chromaTimed = !repeated && m_currentField == FIELD_FULL && m_chroma.Timing() &&\n',
+        '    const bool chromaTimed = m_currentField == FIELD_FULL && m_chroma.Timing() &&\n')],
+      {'repeat_src': 2}),
+    # a copy counted as a refresh of the chroma's step-down
+    m('repeat-copy-counted-as-a-refresh', REPEAT_R,
+      [('    if (!repeated && m_currentField == FIELD_FULL && m_chroma.CountingRefreshes()',
+        '    if (m_currentField == FIELD_FULL && m_chroma.CountingRefreshes()')],
+      {'repeat_src': 2}),
+    # said in kodi.log at each copy
+    m('repeat-told-each-time', REPEAT_R, [('      m_repeatTold = true;\n', '')], {'repeat_src': 2}),
+    # a blended showing copied
+    m('repeat-blended-copied', REPEAT_R,
+      [('      glIsEnabled(GL_BLEND))\n    return false;\n  unsigned int major', '      false)\n    return false;\n'
+        '  unsigned int major')],
+      {'repeat_src': 2}),
+    # a showing drawn elsewhere (a capture, the menus' framebuffer) copied
+    m('repeat-any-target', REPEAT_R,
+      [('  if (static_cast<GLuint>(draw) != KODI::RENDERING::OutputFramebuffer())\n    return false;\n', '')],
+      {'repeat_src': 2}),
+    # copied on OpenGL ES 2
+    m('repeat-gles2-copied', REPEAT_R, [('  if (major < 3)\n    return false;\n', '')], {'repeat_src': 2}),
+    # copied where the first pass would load its shaders first
+    m('repeat-pending-shaders-copied', REPEAT_R,
+      [('  if (m_reloadShaders || !m_fbo.fbo.IsValid())\n', '  if (!m_fbo.fbo.IsValid())\n')], {'repeat_src': 2}),
+    # copied into a window whose format is not copied exactly
+    m('repeat-any-format-copied', REPEAT_R, [('  if (key.format == 0)\n    return false;\n', '')], {'repeat_src': 2}),
+    # the place taken with the viewport and the scissor box as they were before the first pass
+    m('repeat-place-before-the-first-pass', REPEAT_R, [('  m_renderSystem->SetViewPort(viewRect);\n', '')],
+      {'repeat_src': 2}),
+    # the scissor box not looked at
+    m('repeat-scissor-not-looked-at', REPEAT_R,
+      [('CoveredPixels(x, y, viewport, scissorOn ? scissor : nullptr, key.rect)',
+        'CoveredPixels(x, y, viewport, nullptr, key.rect)')],
+      {'repeat_src': 2}),
+    # a change of the colour settings not in the key
+    m('repeat-settings-not-counted', REPEAT_R, [('    ++m_repeatSettingsChanges;\n', '')], {'repeat_src': 2}),
+    # the range of the picture not in the key
+    m('repeat-range-not-in-the-key', REPEAT_R,
+      [('  key.inputs.Add(m_fullRange).Add(m_toneMap)', '  key.inputs.Add(m_toneMap)')], {'repeat_src': 2}),
+    # the 3D LUT of the display not in the key
+    m('repeat-lut-not-in-the-key', REPEAT_R,
+      [('  key.inputs.Add(m_lut3dOf).Add(m_lut3dSig).Add(m_lut3dShaders).Add(m_lut3d.Valid());\n', '')],
+      {'repeat_src': 2}),
+    # kept through a flush
+    m('repeat-flush-keeps', REPEAT_R,
+      [('  // Hades: what a showing kept is not shown again (KODI::REPEAT)\n  m_repeatCopy.Reset();\n'
+        '  m_repeatCadence.Reset();\n', '')],
+      {'repeat_src': 2}),
+    # kept through a new scaler
+    m('repeat-scaler-keeps', REPEAT_R,
+      [('  // Hades: a showing kept was drawn with the scaler that goes (KODI::REPEAT)\n  m_repeatCopy.Reset();\n', '')],
+      {'repeat_src': 2}),
+    # kept through new shaders
+    m('repeat-shaders-keep', REPEAT_R,
+      [('  // Hades: a showing kept was drawn with the shaders that go (KODI::REPEAT)\n  m_repeatCopy.Reset();\n', '')],
+      {'repeat_src': 2}),
+    # the copy not deleted with the renderer's GL objects
+    m('repeat-uninit-keeps', REPEAT_R, [('  m_repeatCopy.Release();\n', '')], {'repeat_src': 2}),
+]

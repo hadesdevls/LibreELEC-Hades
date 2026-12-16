@@ -2683,4 +2683,44 @@ stage_lipsync() {
 }
 STAGES="$STAGES lipsync"
 
+# (2.0) A picture of the two passes of Kodi's GLES renderer shown again with nothing changed, copied from its last
+# showing (RepeatedPictureGLES.h): each presentation against the same one drawn again, byte for byte, with Kodi's
+# scaler of the tree (Lanczos3, its kernel and its dither) on the software GPU, in each cadence and after each change,
+# and what is copied and kept (repeat/repeat_gl_test.cpp); the time of each, 1920x1080 into 3840x2160, drawn again and
+# copied (the same test, "bench"); where CLinuxRendererGLES takes it, in the source (repeat/repeat_src.py); and their
+# mutants (the test of the GPU one at a time)
+eval "build_before_repeat() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    repeat_gl|repeat_bench)
+      mkdir -p "$3" && gles=$(glesinc) && $CXX ${WERR:-} -Wshadow $SAN -DHAS_GLES=3 -DFMT_HEADER_ONLY -isystem "$FMT" \
+        -I $H/stereo/glstub -I "$2/xbmc" -I "$2/xbmc/cores/VideoPlayer/VideoRenderers" -isystem "$gles" \
+        $H/repeat/repeat_gl_test.cpp "$2/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConvolutionKernels.cpp" \
+        /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o "$3/t" \
+        > "$3/build.log" 2>&1 < /dev/null ;;
+    repeat_src) mkdir -p "$3" && cp $H/repeat/repeat_src.py "$3/t" ;;
+    *) build_before_repeat "$@" ;;
+  esac
+}
+eval "run_before_repeat() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    repeat_gl) env $RG_GPU_ENV timeout 600 "$3/t" "$2" ;;
+    repeat_bench) env $RG_GPU_ENV timeout 900 "$3/t" "$2" bench ;;
+    repeat_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_repeat "$@" ;;
+  esac
+}
+eval "heavy_before_repeat() $(declare -f heavy | tail -n +2)"
+heavy() { case $1 in repeat_gl|repeat_bench) return 0 ;; *) heavy_before_repeat "$1" ;; esac; }
+stage_repeat() {
+  FMT=$(ls -d "$REGRESS_LE_BUILD"/build/libfmt-*/include 2> /dev/null | sort | tail -n 1)
+  [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
+  check repeat_gl repeat_src repeat_bench
+  grep -a '^BENCH ' $RG_W/logs/repeat_bench.log || true
+  mutants repeat_gl repeat_src
+  mutants_clean
+}
+STAGES="$STAGES repeat"
+
 rg_main "$STAGES" "$@"
