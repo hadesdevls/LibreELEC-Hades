@@ -917,6 +917,9 @@ stage_synth81() {
 # them told as the measurement tells it, and with BT.2390 no picture further from the master than by the static
 # metadata; the pictures measured 2 pictures ahead, and a picture late. Each mutant of tests/meta/mut_scenes.py takes out one of those rules and must make it fail (on the
 # two streams measured ahead).
+# And a cut given with its time (dvbridge_measured_take_cut(), cuts_test.c): it starts its scene on its own picture
+# where the pictures around it are measured late, the first one after it where that picture never is, two cuts
+# waiting at once each on its own, none after a seek; the mutants of the test "cuts" in mut_scenes.py.
 SC_CASES="hdr10-a:2:4000 hdr10-b:2:1000 hdr10-a:-1:4000 hdr10-b:-1:1000"
 sc_build() { # <output> <tree root>
   local S=$2/tools/dvbridge
@@ -935,6 +938,14 @@ sc_run() { # <binary> <cases>: each case (stream:ahead:mastering peak), its fail
   echo "SCENES-ALL $(wc -w <<< "$2") cases"
 }
 sc_one() { sc_build "$2" "$1" && sc_run "$2" "$SC_CASES"; }
+cu_build() { # <output> <tree root>
+  local S=$2/tools/dvbridge
+  gcc -O1 -g -Wall -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -I"$S" -I"$FF/include" -I"$LP/include" \
+    -o "$1" "$T/cuts_test.c" "$S/dvbridge_measured.c" "$S/dvbridge_hdr10plus.c" "$LP/lib/libplacebo.a" \
+    "$FF/lib/libavutil.a" -lm -lpthread -ldl -lstdc++ || { echo "BUILD FAILED cuts"; return 1; }
+}
+cu_one() { cu_build "$2" "$1" && nice -n 19 "$2" < /dev/null; }
+cu_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && cu_build "$2/m-bin" "$2/m" && nice -n 19 "$2/m-bin" < /dev/null; }
 sc_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && sc_build "$2/m-bin" "$2/m" && sc_run "$2/m-bin" "${SC_CASES% hdr10-a:-1*}"; }
 stage_scenes() {
   setup
@@ -950,6 +961,15 @@ stage_scenes() {
   else rg_item scenes FAILED "$n of 4 cases passed; $(rg_rest "$v")"; fi
   for m in $(mutants "$SPEC" scenes); do
     rg_log "$RG_W/logs/mut-$m.log" sc_mut "$m" "$O"
+    mitem "mutant-$m" "$RG_W/logs/mut-$m.log" "$(wanted "$SPEC" "$m")"
+  done
+  rg_rm "$O/m"
+  L=$RG_W/logs/cuts.log
+  rg_log "$L" cu_one "$K" "$O/cuts"
+  v=$(rg_pass "$L" '^CUTS: [1-9][0-9]* checks, 0 failed')
+  rg_item measured-cuts "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(mutants "$SPEC" cuts); do
+    rg_log "$RG_W/logs/mut-$m.log" cu_mut "$m" "$O"
     mitem "mutant-$m" "$RG_W/logs/mut-$m.log" "$(wanted "$SPEC" "$m")"
   done
   rg_rm "$O/m"
