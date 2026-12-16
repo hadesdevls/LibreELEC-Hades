@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:48:34 +0000
+Subject: [PATCH] nvkms: underscanned in the AVI InfoFrame with Dolby Vision,
+ and with any picture on request
+
+NVKMS leaves the scan information of the AVI InfoFrame as "no data"
+(S1S0 = 0): nvkms-modepool.c sets every field of the InfoFrame controls
+to "don't care", and NvTiming_ConstructVideoInfoframe() writes S1S0 only
+where it is set. A display that is told nothing applies its own overscan
+setting, and a TV whose setting is automatic may crop about 1 % from each
+side and scale the rest up. With Dolby Vision that undoes a picture that
+must reach the display pixel for pixel. Linux says "underscanned" on Intel
+and AMD for every picture, Dolby Vision included
+(drm_hdmi_avi_infoframe_from_display_mode() of drm_edid.c, which i915
+uses, and set_avi_info_frame() of amdgpu DC).
+
+Now every AVI InfoFrame of an HDMI head whose vendor InfoFrame is one of
+Dolby Vision (Standard, Low-Latency or the HDMI 1.4b signalling) says
+underscanned: S1S0 = 2, from nvHadesAviUnderscanned() of nvkms-hades.h.
+It is set where SendVideoInfoFrame() sets the other fields of Hades, so
+every mode set and every flip that changes the HDR or vendor InfoFrame
+sends it again. Nothing else in the InfoFrame changes.
+
+For SDR, HDR10 and HLG nothing changes by default: someone who set up
+Kodi's own overscan for a TV that crops would otherwise get a black
+border. A new parameter, nvidia-modeset.hades_avi_underscan (off by
+default, writable by root at run time), makes every AVI InfoFrame of the
+module say underscanned, as Intel and AMD do. It applies from the next
+mode set of a head, or the next change of its HDR or vendor InfoFrame.
+
+The idea comes from CroqueMr, whose measurement on an LG G5 showed the TV
+cropping a Dolby Vision picture whose AVI InfoFrame did not say how it is
+scanned. From an RTX 4080 SUPER to an LG C5 the AVI InfoFrame says the
+same before this change: PB1 = 00 with Dolby Vision at VIC 93 and in the
+menus at VIC 118.
+
+Checked with a host test (underscan_test.c) that builds the AVI
+InfoFrame with NVIDIA's own timing code of the tree for VIC 93 and 97 of
+an LG C5: S1S0 2 with each Dolby Vision vendor InfoFrame and with the
+parameter, 0 otherwise, every other byte as NVKMS makes it; the rule
+before differs in the 12 cases where it must. Built with the LibreELEC
+toolchain without a warning. Not tried on hardware.
+---
+ .../nvidia-modeset/nvidia-modeset-linux.c     | 14 +++++++++++++
+ .../nvidia-modeset-os-interface.h             |  1 +
+ src/nvidia-modeset/include/nvkms-hades.h      | 20 +++++++++++++++++++
+ .../include/nvidia-modeset-os-interface.h     |  1 +
+ src/nvidia-modeset/src/nvkms-hdmi.c           | 18 +++++++++++++++++
+ 5 files changed, 54 insertions(+)
+
+diff --git a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+index 89658b6d0694eb0607c2877c5cabb6570921c084..f2b37cded461d7aeac8d22298bb783615acbde88 100644
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+@@ -111,6 +111,15 @@ module_param_named(hades_turing_12bpc, hades_turing_12bpc, bool, 0644);
+ static bool hades_hdr_ycbcr422 = false;
+ module_param_named(hades_hdr_ycbcr422, hades_hdr_ycbcr422, bool, 0644);
+ 
++/*
++ * Hades: every AVI InfoFrame of an HDMI head says underscanned, SDR and HDR
++ * too (nvHadesAviUnderscanned()); off by default, when only Dolby Vision does.
++ * Writable by root: Kodi's setting sets it, and it applies from the next mode
++ * set of the head, or the next change of its HDR or vendor InfoFrame.
++ */
++static bool hades_avi_underscan = false;
++module_param_named(hades_avi_underscan, hades_avi_underscan, bool, 0644);
++
+ /*
+  * Hades: when the display engine has not finished a mode set 1 s after its
+  * update went out and a head of it drives HDMI FRL, train that link again inside
+@@ -315,6 +324,11 @@ NvBool nvkms_hades_hdr_ycbcr422(void)
+     return hades_hdr_ycbcr422;
+ }
+ 
++NvBool nvkms_hades_avi_underscan(void)
++{
++    return hades_avi_underscan;
++}
++
+ NvBool nvkms_hades_frl_stall_retrain(void)
+ {
+     return hades_frl_stall_retrain;
+diff --git a/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h b/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
+index 5588a6149b52d87c857c36cd4ecc91bcc52d44d7..c83c977abfbf736e80f51880bcf390f5b0ecfe7a 100644
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
+@@ -128,6 +128,7 @@ NvBool nvkms_hdmi_deepcolor(void);
+ NvU32 nvkms_max_output_color_bpc(void);
+ NvBool nvkms_hades_turing_12bpc(void);
+ NvBool nvkms_hades_hdr_ycbcr422(void);
++NvBool nvkms_hades_avi_underscan(void);
+ NvBool nvkms_hades_frl_stall_retrain(void);
+ NvBool nvkms_hades_frl_keep(void);
+ NvBool nvkms_opportunistic_display_sync(void);
+diff --git a/src/nvidia-modeset/include/nvkms-hades.h b/src/nvidia-modeset/include/nvkms-hades.h
+index 33d53dec2fdfe6fb4ef0fb06d735848d699185cf..b3a5b3394deb285ac4ea7b31fbb9c2a211bbf8e6 100644
+--- a/src/nvidia-modeset/include/nvkms-hades.h
++++ b/src/nvidia-modeset/include/nvkms-hades.h
+@@ -1721,4 +1721,24 @@ static inline const char *nvHadesContentTypeName(NvU8 type)
+     }
+ }
+ 
++/*
++ * Hades: the scan information (S1S0) of the AVI InfoFrame of an HDMI head.
++ * NVKMS leaves it as no data, and a TV whose overscan follows the source can
++ * then overscan: it crops the edges of the picture and scales the rest. Linux
++ * says "underscanned" in every AVI InfoFrame of i915 and amdgpu. NVKMS says it
++ * too where the head sends a Dolby Vision vendor InfoFrame (Standard,
++ * Low-Latency or the HDMI 1.4b signalling), whose picture must reach the
++ * display as it is sent, and for every picture where
++ * nvidia-modeset.hades_avi_underscan is set (off by default: a TV whose
++ * overscan was set up for the "no data" of NVKMS keeps what it shows).
++ * NV_TRUE where the AVI InfoFrame says underscanned
++ * (NV_HADES_AVI_S1S0_UNDERSCANNED, the value of S1S0 in CTA-861).
++ */
++#define NV_HADES_AVI_S1S0_UNDERSCANNED 2
++
++static inline NvBool nvHadesAviUnderscanned(NvBool dolbyVision, NvBool always)
++{
++    return dolbyVision || always;
++}
++
+ #endif /* __NVKMS_HADES_H__ */
+diff --git a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+index 5588a6149b52d87c857c36cd4ecc91bcc52d44d7..c83c977abfbf736e80f51880bcf390f5b0ecfe7a 100644
+--- a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
++++ b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+@@ -128,6 +128,7 @@ NvBool nvkms_hdmi_deepcolor(void);
+ NvU32 nvkms_max_output_color_bpc(void);
+ NvBool nvkms_hades_turing_12bpc(void);
+ NvBool nvkms_hades_hdr_ycbcr422(void);
++NvBool nvkms_hades_avi_underscan(void);
+ NvBool nvkms_hades_frl_stall_retrain(void);
+ NvBool nvkms_hades_frl_keep(void);
+ NvBool nvkms_opportunistic_display_sync(void);
+diff --git a/src/nvidia-modeset/src/nvkms-hdmi.c b/src/nvidia-modeset/src/nvkms-hdmi.c
+index 1ac331d319f7d61805352e2a8e43f731168b73fa..d63a67ba4457fab1a4ad8fe386cb0f72e60402da 100644
+--- a/src/nvidia-modeset/src/nvkms-hdmi.c
++++ b/src/nvidia-modeset/src/nvkms-hdmi.c
+@@ -693,6 +693,24 @@ static void SendVideoInfoFrame(const NVDispEvoRec *pDispEvo,
+         }
+     }
+ 
++    /*
++     * Hades: underscanned with Dolby Vision, and with every picture where
++     * hades_avi_underscan asks for it (nvHadesAviUnderscanned()). In every AVI
++     * InfoFrame of the head, as the content type above.
++     */
++    {
++        ct_assert(NV_HADES_AVI_S1S0_UNDERSCANNED ==
++                  NVT_VIDEO_INFOFRAME_BYTE1_S1S0_UNDERSCANNED);
++
++        if (nvHadesAviUnderscanned(
++                nvHadesIsDolbyVisionVsif(
++                    pDispEvo->headState[head].hdmiVsifMetadata.payload,
++                    pDispEvo->headState[head].hdmiVsifMetadata.payloadSize),
++                nvkms_hades_avi_underscan())) {
++            videoCtrl.scan_info = NV_HADES_AVI_S1S0_UNDERSCANNED;
++        }
++    }
++
+     status = NvTiming_ConstructVideoInfoframe(pEdidInfo,
+                                               &videoCtrl,
+                                               NULL, &VideoInfoFrame);

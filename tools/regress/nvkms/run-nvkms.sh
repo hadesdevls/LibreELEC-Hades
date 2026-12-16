@@ -30,9 +30,17 @@
 #           only with "auto" or RGB. Each rule changed by a mutant (color_format_mutants.py) must fail with its count
 #           of failed checks; and the other way as for vrrrm: without the patch that adds
 #           nvHadesColorFormatToColorSpace(), found by its content, and those after it, the test must not build.
+#   underscan nvHadesAviUnderscanned() (underscan_test.c, nvkms-hades.h): the scan information of the AVI InfoFrame,
+#           underscanned with every Dolby Vision vendor InfoFrame (Standard, Low-Latency, HDMI 1.4b) and, with
+#           nvidia-modeset.hades_avi_underscan, with every picture; NVKMS's own otherwise; every other byte as NVKMS
+#           makes it, built by the timing code of the tree for two CTA modes of an LG C5. The call in
+#           SendVideoInfoFrame() and the parameter, off by default, read in the source (us_call). In the open modules
+#           and in nvidia-legacy-open, the same way; and the other way: without the patch that adds
+#           nvHadesAviUnderscanned(), found by its content, and those after it, the test must not build and the call
+#           must not be found.
 # usage: run-nvkms.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (nvidia-open-kernel-modules/nvidia-open-kernel-modules-<version>.tar.gz, and for contenttype
-# nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
+# and underscan nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
 # REGRESS_INPUTS. Writes only under
 # $REGRESS_WORK/nvkms.
 set -uo pipefail
@@ -150,8 +158,8 @@ stage_frlkeep() {
   rg_rm "$NV/all-frlkeep" "$NV/without-frlkeep"
 }
 
-# build_ct <tree> <binary>: content_type_test.c with the timing code of the tree (src/common/modeset/timing, NVIDIA's
-# code as it is: compiled without -Werror, the test with it)
+# build_ct <tree> <binary> [<test>]: content_type_test.c (or <test>) with the timing code of the tree
+# (src/common/modeset/timing, NVIDIA's code as it is: compiled without -Werror, the test with it)
 build_ct() {
   local T=$1 O=$2.obj f
   rg_fresh "$O"
@@ -162,7 +170,7 @@ build_ct() {
   gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -I "$T/src/nvidia-modeset/include" \
     -I "$T/src/common/sdk/nvidia/inc" -I "$T/src/common/inc" -I "$T/src/common/modeset/timing" \
     -I "$T/kernel-open/common/inc" -I "$T/src/nvidia-modeset/interface" -I "$T/src/common/unix/common/inc" \
-    -o "$2" "$HERE/content_type_test.c" "$O"/*.o
+    -o "$2" "$HERE/${3:-content_type_test.c}" "$O"/*.o
 }
 # ct_one <package folder> <package> <item>: content_type_test.c on the source of that recipe with its patches, and
 # without the patch that adds nvHadesAviContent()
@@ -206,6 +214,100 @@ ct_one() {
 stage_contenttype() {
   ct_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules content_type
   ct_one packages/graphics/nvidia-legacy-open nvidia-legacy-open content_type.legacy
+}
+
+# us_call <tree> <ERE of the Dolby Vision test of the head>: "CALL ok" where, in SendVideoInfoFrame() of
+# nvkms-hdmi.c, the scan information is set to underscanned from nvHadesAviUnderscanned() of that test and of
+# nvkms_hades_avi_underscan(), before NVKMS builds the AVI InfoFrame; and nvidia-modeset-linux.c has the parameter
+# hades_avi_underscan, false by default, and that function returns it. Else "CALL no: " and what is missing.
+us_call() {
+  python3 -I - "$1" "$2" << 'EOF'
+import re, sys
+tree, dv = sys.argv[1], sys.argv[2]
+def read(path):
+    try:
+        return open(path, encoding='utf-8', errors='replace').read()
+    except OSError:
+        return ''
+# the function, from its definition to the brace that closes it at the start of a line, with its blanks made one
+m = re.search(r'^static void SendVideoInfoFrame\(.*?^\}', read(tree + '/src/nvidia-modeset/src/nvkms-hdmi.c'),
+              re.S | re.M)
+body = ' '.join(m.group(0).split()) if m else ''
+lin = ' '.join(read(tree + '/kernel-open/nvidia-modeset/nvidia-modeset-linux.c').split())
+build = body.find('NvTiming_ConstructVideoInfoframe(')
+call = re.search(r'if \(nvHadesAviUnderscanned\( ?' + dv + r' ?, ?nvkms_hades_avi_underscan\(\) ?\)\) ?\{ ?'
+                 r'videoCtrl\.scan_info = NV_HADES_AVI_S1S0_UNDERSCANNED; ?\}', body)
+miss = []
+if not body:
+    miss.append('no SendVideoInfoFrame()')
+elif not call:
+    miss.append('no scan information from nvHadesAviUnderscanned() in SendVideoInfoFrame()')
+elif build < 0 or call.start() > build:
+    miss.append('the scan information is not set before NvTiming_ConstructVideoInfoframe()')
+if 'static bool hades_avi_underscan = false; module_param_named(hades_avi_underscan, hades_avi_underscan, bool, 0644);' not in lin:
+    miss.append('no parameter hades_avi_underscan, false by default')
+if 'NvBool nvkms_hades_avi_underscan(void) { return hades_avi_underscan; }' not in lin:
+    miss.append('no nvkms_hades_avi_underscan() that returns it')
+print('CALL ok' if not miss else 'CALL no: ' + '; '.join(miss))
+EOF
+}
+
+# us_one <package folder> <package> <item> <ERE of the Dolby Vision test of the head>: underscan_test.c on the source
+# of that recipe with its patches, the call (us_call), and both without the patch that adds nvHadesAviUnderscanned()
+# and those after it
+us_one() {
+  local P=$1 PKG=$2 it=$3 dv=$4 L v the c
+  L=$RG_W/logs/tree-$it.log
+  if ! rg_log "$L" nvtree "$NV/all-$it" '^$'; then
+    rg_item $it FAILED "no source with the patches: $(rg_last "$L")"
+    rg_item $it.call FAILED "no source with the patches"
+    rg_item $it.without FAILED "no source with the patches"
+    return 1
+  fi
+  echo "$(grep -a '^NVTREE' "$L")"
+  L=$RG_W/logs/$it.log
+  if rg_log "$RG_W/logs/$it.build.log" build_ct "$NV/all-$it" "$RG_W/$it" underscan_test.c; then
+    rg_log "$L" "$RG_W/$it"
+    v=$(rg_pass "$L" '^PASSED$')
+    rg_item $it "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 -E '^[0-9]+ checks' "$L")"
+  else
+    rg_item $it FAILED "not built: $(grep -a -m1 'error' "$RG_W/logs/$it.build.log" | cut -c1-180)"
+  fi
+  c=$(us_call "$NV/all-$it" "$dv")
+  if [ "$c" = "CALL ok" ]; then
+    rg_item $it.call PASSED "SendVideoInfoFrame() asks nvHadesAviUnderscanned() before it builds the AVI InfoFrame; hades_avi_underscan off by default"
+  else
+    rg_item $it.call FAILED "$c"
+  fi
+  # the other way: the patch that adds nvHadesAviUnderscanned(), found by its content, left out, and those after it
+  rg_le_tree "$RG_W/le-list" $P/patches
+  the=$(grep -l -F 'nvHadesAviUnderscanned' "$RG_W/le-list/$P/patches"/*.patch | head -n 1)
+  rg_rm "$RG_W/le-list"
+  if [ -z "$the" ]; then rg_item $it.without FAILED "no patch of $P adds nvHadesAviUnderscanned()"; return 1; fi
+  the=$(basename "$the")
+  L=$RG_W/logs/tree-$it-without.log
+  if ! rg_log "$L" nvtree "$NV/without-$it" "^$(printf '%s' "$the" | sed 's/[.]/[.]/g')\$" stop; then
+    rg_item $it.without FAILED "no source without $the: $(rg_last "$L")"; return 1
+  fi
+  echo "$(grep -a '^NVTREE' "$L")"
+  c=$(us_call "$NV/without-$it" "$dv")
+  if build_ct "$NV/without-$it" "$RG_W/$it-without" underscan_test.c > "$RG_W/logs/$it-without.build.log" 2>&1; then
+    rg_item $it.without FAILED "it builds without $the"
+  elif [ "$c" = "CALL ok" ]; then
+    rg_item $it.without FAILED "the call is there without $the"
+  elif grep -a -q 'nvHadesAviUnderscanned\|NV_HADES_AVI_S1S0_UNDERSCANNED' "$RG_W/logs/$it-without.build.log"; then
+    rg_item $it.without PASSED "it does not build without $the, as it must: $(grep -a -m1 'error' "$RG_W/logs/$it-without.build.log" | sed 's/.*error: //' | cut -c1-120); and the call is not found (${c#CALL no: })"
+  else
+    rg_item $it.without FAILED "it does not build without $the, for another reason: $(grep -a -m1 'error' "$RG_W/logs/$it-without.build.log" | cut -c1-160)"
+  fi
+  rg_rm "$NV/all-$it" "$NV/without-$it" "$RG_W/$it.obj" "$RG_W/$it-without.obj"
+}
+
+stage_underscan() {
+  us_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules underscan \
+    'nvHadesIsDolbyVisionVsif\( ?pDispEvo->headState\[head\]\.hdmiVsifMetadata\.payload, ?pDispEvo->headState\[head\]\.hdmiVsifMetadata\.payloadSize\)'
+  us_one packages/graphics/nvidia-legacy-open nvidia-legacy-open underscan.legacy \
+    'nvHadesVsifIsDolbyVision\( ?&pInfoFrameState->hdmiVsifMetadata\)'
 }
 
 # build_st <tree> <timing objects> <binary> [<folder of a mutated nvkms-hades.h>]: stereo_cta_vic_test.c with the
@@ -408,4 +510,4 @@ stage_colorformat() {
   rg_rm "$NV/all-$it" "$NV/without-$it" "$X" "$X-without" "$M"
 }
 
-rg_main "vrrrm frlkeep contenttype stereocta colorformat" "$@"
+rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan" "$@"
