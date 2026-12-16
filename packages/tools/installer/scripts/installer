@@ -158,6 +158,9 @@ do_install_quick() {
       ;;
   esac
 
+  # Hades: only a disk that this installer can install on, before anything is asked or written
+  hades_disk_chosen || return
+
   prompt_gpt
   prompt_backup_unpack
 
@@ -410,6 +413,22 @@ hades_wait_block() {
     i=$((i + 1))
   done
   return 0
+}
+
+# Hades: the disk chosen ($INSTALL_DEVICE) is one that this installer can install on: logical sectors of 512 bytes
+# (disks of 512 and 512e). The sizes of the partitions and the boot loaders are for those; a disk of 4096-byte logical
+# sectors (4Kn) would be wiped and given a table that does not fit it. 1, said in a message box, before anything is
+# asked or written.
+hades_disk_chosen() {
+  local b
+
+  b=$(cat /sys/block/${INSTALL_DEVICE##*/}/queue/logical_block_size 2>/dev/null)
+  echo "logical sectors of $INSTALL_DEVICE: ${b:-not read}" >> $LOGFILE
+  [ "$b" = 512 ] && return 0
+  MSG_TITLE="Cannot install"
+  MSG_DETAIL="\nThe logical sectors of this disk are ${b:-of a size that could not be read}${b:+ bytes}. This installer installs only on disks with logical sectors of 512 bytes (512 and 512e disks), as nearly all disks are.\n\nNothing was written.\n"
+  whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
+  return 1
 }
 
 # Hades: the boot menus of the installed system, from the menus of the medium (installer-bootmenus,

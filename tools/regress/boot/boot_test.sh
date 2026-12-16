@@ -253,16 +253,18 @@ INST=${INST:-$T/installer}
 mkinst() {
   {
     sed -n -e '/^dbglg() {/,/^}/p' -e '/^msg_progress_install() {/,/^}/p' -e '/^hades_fail() {/,/^}/p' \
-      -e '/^hades_wait_block() {/,/^}/p' -e '/^hades_prepare_boot() {/,/^}/p' -e '/^hades_install_boot() {/,/^}/p' "$1"
+      -e '/^hades_wait_block() {/,/^}/p' -e '/^hades_disk_chosen() {/,/^}/p' \
+      -e '/^hades_prepare_boot() {/,/^}/p' -e '/^hades_install_boot() {/,/^}/p' "$1"
     echo 'run_steps() {'
     sed -n -e '/^  # start the progress bar/,/^}/p' "$1"
   } | sed -e "s|/usr/share/syslinux/|$E/syslinux/|g" -e "s|/usr/share/grub/|$F/grub/|g" -e "s|/usr/lib/libreelec/|$F/lib/|g" \
-      -e "s|/flash/|$F/flash/|g" -e 's|\[ ! -b "\$1" \]|[ ! -e "$1" ]|' > "$E/steps.sh"
+      -e "s|/flash/|$F/flash/|g" -e "s|/sys/|$E/sys/|g" -e 's|\[ ! -b "\$1" \]|[ ! -e "$1" ]|' > "$E/steps.sh"
   cat > "$E/drive.sh" << EOT
 TMPDIR=$F/tmp; LOGFILE=$F/tmp/install.log; IMAGE_KERNEL=KERNEL; IMAGE_SYSTEM=SYSTEM
 INSTALL_DEVICE=\$DEV; PART1=1; PART2=2; BACKTITLE=t; PRODUCT_NAME="LibreELEC Hades"
 PARTSIZE_SYSTEM=1024; PARTSIZE_SYSTEM_OFFSET=8192; DISKLABEL_SYSTEM=System; DISKLABEL_STORAGE=Storage
 . $E/steps.sh
+hades_disk_chosen || exit 8
 hades_prepare_boot || exit 9
 rm -f "\$TMPDIR/install_failed" "\$TMPDIR/install_done" "\$TMPDIR/install_notes"
 run_steps
@@ -270,9 +272,11 @@ EOT
 }
 steps() {
   # $1: name, $2: what fails, $3: GPT, $4: UEFI, $5: backup (run by the busybox of the image)
-  rm -rf "$E/disk" "$E/calls" "$E/boxes" "$F/tmp"
-  mkdir -p "$E/disk" "$F/tmp"
+  rm -rf "$E/disk" "$E/calls" "$E/boxes" "$F/tmp" "$E/sys"
+  mkdir -p "$E/disk" "$F/tmp" "$E/sys/block/dev/queue"
   : > "$E/disk/dev"
+  echo "${SECTOR:-512}" > "$E/sys/block/dev/queue/logical_block_size"
+  echo "${PHYSICAL:-512}" > "$E/sys/block/dev/queue/physical_block_size"
   PATH="$E/stub:$R/bin" STUBFAIL="$2" DEV="$E/disk/dev" E="$E" GPT="$3" UEFI="$4" BACKUP_UNPACK="$5" \
     "$BB" sh "$E/drive.sh" > "$E/out-$1" 2>&1
   BOX=$(cat "$E/boxes" 2> /dev/null)
@@ -315,6 +319,15 @@ section8() {
   { failed "backup" && [ ! -e "$F/tmp/part2.mounted" ]; } && ok "8 backup restore fails: Install Failed, unmounted" || bad "8 backup: $BOX"
   steps killed killed 1 1 0
   { failed "did not finish"; } && ok "8 steps killed midway: Install Failed" || bad "8 killed: $BOX"
+  # (a disk of 4096-byte logical sectors: refused before anything is written; 512e as 512)
+  SECTOR=4096; steps 4kn "" 1 1 0; SECTOR=
+  { case "$BOX" in "Cannot install|"*"are 4096 bytes"*"Nothing was written"*) true ;; *) false ;; esac &&
+    ! called dd && ! called parted; } && ok "8 a 4Kn disk: refused, nothing written" || bad "8 4Kn: $BOX"
+  PHYSICAL=4096; steps 512e "" 1 1 0; PHYSICAL=
+  complete && ok "8 a 512e disk: Install Complete, as 512" || bad "8 512e: $BOX"
+  awk '/^do_install_quick\(\) \{$/ {on = 1} on && /^  hades_disk_chosen \|\| return$/ {d = NR}
+       on && /^  prompt_gpt$/ {g = NR} on && /^}$/ {exit} END {exit !(d && g && d < g)}' "$INST" &&
+    ok "8 the disk checked once chosen, before any question" || bad "8 the disk not checked before the questions"
 }
 section8
 # mutations of the installer that section 8 must catch
@@ -334,6 +347,8 @@ mut8 "boot files left on failure" '/^  rm -f "\$dir\/syslinux.cfg"/d'
 mut8 "syslinux fatal in UEFI too" 's/if \[ "\$UEFI" = "1" \]; then/if false; then/'
 mut8 "system copy unchecked" '/cp "\/flash\/\$IMAGE_SYSTEM" \$TMPDIR\/part1\/SYSTEM/{n;s/.*/      true/}'
 mut8 "hades_fail does not unmount" 's/umount \$m >> \$LOGFILE 2>&1 || echo/true || echo/'
+mut8 "any logical sector size taken" 's/^  \[ "\$b" = 512 \] \&\& return 0$/  return 0/'
+mut8 "the disk not checked once chosen" '/^  hades_disk_chosen || return$/d'
 echo "--- installed grub.cfg"; cat "$F/part1/EFI/BOOT/grub.cfg"
 echo "--- installed syslinux.cfg (entries)"; grep -E '^(DEFAULT|LABEL|  APPEND)' "$F/part1/syslinux.cfg"
 echo "RESULT pass=$PASS fail=$FAIL"
