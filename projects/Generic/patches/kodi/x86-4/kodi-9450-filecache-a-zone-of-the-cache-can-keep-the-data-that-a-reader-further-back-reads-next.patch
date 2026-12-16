@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:59:27 +0000
+Subject: [PATCH] [Hades][FileCache] A zone of the cache can keep the data that
+ a reader further back reads next
+
+CCircularCache keeps a fixed part of its memory behind its reader
+(m_size_back) and lets the writes take the rest. Where two readers read
+one zone, one some way behind the other (CDoubleCache filling the zones
+of a file read in several places by turns, next commit), the data
+between them is what the one behind reads next, and the writes for the
+one ahead must not take it.
+
+SetHold(position) keeps the data from position on while it is behind
+the reader; the room to write is what is left (Room(), shared by
+GetMaxWriteSize() and WriteToCache()). A hold the zone no longer holds,
+or one ahead of the reader, keeps nothing more; a reset that drops what
+the zone holds drops the hold too, as do Open() and ShareMemory().
+GetBackSize() tells what a cache keeps behind its reader at least.
+
+Without a hold (-1, how every cache is made) the room to write is
+computed exactly as before.
+---
+ xbmc/filesystem/CacheStrategy.h   |  8 +++++++
+ xbmc/filesystem/CircularCache.cpp | 35 ++++++++++++++++++++++++-------
+ xbmc/filesystem/CircularCache.h   |  4 ++++
+ 3 files changed, 39 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/filesystem/CacheStrategy.h b/xbmc/filesystem/CacheStrategy.h
+index a625a8e199e274f195eb297680a777c04d85ec0c..58b45e0afcc608455feed8c356ae1e9ed60b09dd 100644
+--- a/xbmc/filesystem/CacheStrategy.h
++++ b/xbmc/filesystem/CacheStrategy.h
+@@ -68,6 +68,14 @@ public:
+ 
+   //! Hades: the room for data ahead of the reader, in bytes; 0 where it has no bound (on disk)
+   virtual int64_t GetForwardSize() { return 0; }
++  //! Hades: what the cache keeps behind the reader at least, in bytes; 0 where it has no bound
++  virtual int64_t GetBackSize() { return 0; }
++  /*!
++   \brief Hades: keep the data from position on where it is behind the reader, beyond what the cache
++          keeps behind it: another reader of the same data, further back, reads it later (CDoubleCache
++          by turns). -1: none, as the cache was made; a reset that drops what it holds drops it too.
++   */
++  virtual void SetHold(int64_t /* position */) {}
+ 
+   CEvent m_space;
+ protected:
+diff --git a/xbmc/filesystem/CircularCache.cpp b/xbmc/filesystem/CircularCache.cpp
+index 7d3441ed5533d7a7a9c84d3c6ee170c8e5530aa6..efe70ab902a555d66baf9051a7503fa4675a40f9 100644
+--- a/xbmc/filesystem/CircularCache.cpp
++++ b/xbmc/filesystem/CircularCache.cpp
+@@ -52,6 +52,7 @@ int CCircularCache::Open()
+   m_beg = 0;
+   m_end = 0;
+   m_cur = 0;
++  m_hold = -1; // (Hades)
+   return CACHE_RC_OK;
+ }
+ 
+@@ -73,12 +74,20 @@ size_t CCircularCache::GetMaxWriteSize(const size_t& iRequestSize)
+ {
+   std::unique_lock lock(m_sync);
+ 
++  // Never return more than limit and size requested by caller
++  return std::min(iRequestSize, Room());
++}
++
++// Hades: the room to write: what is neither ahead of the reader nor kept behind it (m_size_back of
++// it at least, or back to the hold of another reader: SetHold())
++size_t CCircularCache::Room() const
++{
+   size_t back  = (size_t)(m_cur - m_beg); // Backbuffer size
+   size_t front = (size_t)(m_end - m_cur); // Frontbuffer size
+-  size_t limit = m_size - std::min(back, m_size_back) - front;
+-
+-  // Never return more than limit and size requested by caller
+-  return std::min(iRequestSize, limit);
++  size_t kept = std::min(back, m_size_back);
++  if (m_hold >= m_beg && m_hold < m_cur - static_cast<int64_t>(kept))
++    kept = static_cast<size_t>(m_cur - m_hold);
++  return m_size - kept - front;
+ }
+ 
+ /**
+@@ -106,10 +115,7 @@ int CCircularCache::WriteToCache(const char *buf, size_t len)
+ 
+   // where are we in the buffer
+   size_t pos   = m_end % m_size;
+-  size_t back  = (size_t)(m_cur - m_beg);
+-  size_t front = (size_t)(m_end - m_cur);
+-
+-  size_t limit = m_size - std::min(back, m_size_back) - front;
++  size_t limit = Room(); // (Hades)
+   size_t wrap  = m_size - pos;
+ 
+   // limit by max forward size
+@@ -248,6 +254,7 @@ bool CCircularCache::Reset(int64_t pos)
+   m_end = pos;
+   m_beg = pos;
+   m_cur = pos;
++  m_hold = -1; // (Hades)
+ 
+   return true;
+ }
+@@ -291,6 +298,7 @@ bool CCircularCache::ShareMemory(unsigned int parts)
+     Close();
+   m_size = m_sizeMade / parts;
+   m_size_back = m_backMade / parts;
++  m_hold = -1;
+   if (open)
+     return Open() == CACHE_RC_OK;
+   m_beg = m_end = m_cur = 0;
+@@ -302,3 +310,14 @@ int64_t CCircularCache::GetForwardSize()
+   return static_cast<int64_t>(m_size - m_size_back);
+ }
+ 
++int64_t CCircularCache::GetBackSize()
++{
++  return static_cast<int64_t>(m_size_back);
++}
++
++// Hades: the data from position on is kept while it is behind the reader (Room())
++void CCircularCache::SetHold(int64_t position)
++{
++  std::unique_lock lock(m_sync);
++  m_hold = position;
++}
+diff --git a/xbmc/filesystem/CircularCache.h b/xbmc/filesystem/CircularCache.h
+index 2d92079cf5bb0396a63ee34234551f693031fac4..53b37cd1cd9584366a57666114f4a663ea07476d 100644
+--- a/xbmc/filesystem/CircularCache.h
++++ b/xbmc/filesystem/CircularCache.h
+@@ -39,7 +39,11 @@ public:
+     CCacheStrategy *CreateNew() override;
+     bool ShareMemory(unsigned int parts) override; // (Hades)
+     int64_t GetForwardSize() override; // (Hades)
++    int64_t GetBackSize() override; // (Hades)
++    void SetHold(int64_t position) override; // (Hades)
+ protected:
++  size_t Room() const; // (Hades)
++  int64_t m_hold = -1; // (Hades) SetHold()
+   int64_t m_beg = 0; /**< index in file (not buffer) of beginning of valid data */
+   int64_t m_end = 0; /**< index in file (not buffer) of end of valid data */
+   int64_t m_cur = 0; /**< current reading index in file */
