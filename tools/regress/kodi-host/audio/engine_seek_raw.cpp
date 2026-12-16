@@ -8,7 +8,9 @@
 // zeros too, until the first frame (the packer read "nothing packed yet" off the first byte of its last pause, and
 // re-used a pause of the same length whatever it was asked for): half a second of zeros, which a receiver takes for
 // the end of the stream, right before the sound of the new place. Once the stream streams again, the receiver gets
-// pause bursts up to its first frame, as with the device not kept alive.
+// pause bursts up to its first frame, as with the device not kept alive. And while the stream waits for its new
+// place (the demuxer's time, the stream paused after its flush) the silence goes out as pause bursts too
+// (PLACEWAIT): from the sound before the seek to the sound after it, nothing but pause bursts.
 #include "engine.h"
 
 #include <algorithm>
@@ -113,7 +115,8 @@ struct SeekRaw : EngineTest
     return pts;
   }
 
-  void SeekAndCheck(const Format& f)
+  // (refillMs: the demuxer's time to the new place, while the stream waits paused)
+  void SeekAndCheck(const Format& f, double refillMs = 0)
   {
     SCOPED_TRACE(f.name);
     FakeClock clock;
@@ -141,6 +144,8 @@ struct SeekRaw : EngineTest
     clock.Run(false);
     m_stream->Flush();
     m_stream->Pause();
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(refillMs));
+    const uint32_t firstOfPlace = m_next;
     pts = Feed(f, 0x66, 60000, -1);
     clock.Set(pts - m_stream->GetDelay() * 1000, true);
     m_stream->Resume();
@@ -184,12 +189,26 @@ struct SeekRaw : EngineTest
           zerosAfterBurstsMs += pieces[i].ms;
       }
     }
-    printf("SEEKRAW %s: from the sound before the seek to the sound after it, %.1f ms of zeros and "
-           "%.1f ms of pause "
-           "bursts (zeros after the first pause burst %.1f ms); the new place is heard %.1f ms "
-           "after the seek\n",
-           f.name, zerosMs, burstsMs, zerosAfterBurstsMs, pieces[firstNew].playsAt - seekAt);
+    // the first packet heard at the new place, by its number, and where it plays against the clock (set at the
+    // resume): printed (engine_sync_raw.cpp checks where a seek lands)
+    uint32_t firstHeard = UINT32_MAX;
+    double firstErrMs = 0;
+    const Piece& p = pieces[firstNew];
+    for (size_t i = 0; i + 16 <= p.data.size() && firstHeard == UINT32_MAX; i += 2)
+      if (p.data[i] == 0x72 && p.data[i + 1] == 0xF8 && p.data[i + 2] == 0x1F && p.data[i + 3] == 0x4E &&
+          (p.data[i + 4] & 0x1F) != 3 && p.data[i + 8] == 0x66 && p.data[i + 9] == 0x66)
+      {
+        firstHeard = (p.data[i + 10] | p.data[i + 12] << 8 | p.data[i + 14] << 16) - firstOfPlace;
+        firstErrMs = 60000 + firstHeard * f.ms -
+                     clock.At(p.playsAt + static_cast<double>(i / p.frameSize) * 1000 / p.rate);
+      }
+    printf("SEEKRAW %s, the demuxer %.0f ms: from the sound before the seek to the sound after it, %.1f ms of "
+           "zeros and %.1f ms of pause bursts (zeros after the first pause burst %.1f ms); the new place is heard "
+           "%.1f ms after the seek, from its packet %u, %+.2f ms against the clock\n",
+           f.name, refillMs, zerosMs, burstsMs, zerosAfterBurstsMs, pieces[firstNew].playsAt - seekAt, firstHeard,
+           firstErrMs);
     EXPECT_GT(burstsMs, 0.0) << "no pause burst before the sound of the new place";
+    EXPECT_EQ(0.0, zerosMs) << "zeros between the sound before the seek and the sound after it";
     EXPECT_EQ(0.0, zerosAfterBurstsMs) << "zeros after the pause bursts of the stream";
     ASSERT_GT(firstNew, 0u);
     EXPECT_EQ(Kind::PAUSE, KindOf(pieces[firstNew - 1]))
@@ -207,6 +226,17 @@ TEST_F(SeekRaw, PauseBurstsBeforeTheNewPlaceWithTheDeviceKeptAlive)
   {
     Use(1);
     SeekAndCheck(f);
+  }
+}
+
+// the device kept alive, and the demuxer 300 ms to the new place (longer than the device holds): the sink feeds it
+// silence while the stream waits, and that silence goes out as pause bursts, as at a pause that kept its packets
+TEST_F(SeekRaw, PauseBurstsWhileTheStreamWaitsForItsNewPlace)
+{
+  for (const Format& f : FORMATS)
+  {
+    Use(1);
+    SeekAndCheck(f, 300);
   }
 }
 

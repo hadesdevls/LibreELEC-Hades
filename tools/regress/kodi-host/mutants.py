@@ -2545,7 +2545,9 @@ MUTANTS = [
         '  if (m_mode != MODE_RAW || !m_settings.placeStart)\n    return false;\n  // Passthrough always (1.3.1).')],
       {'audio-sync_raw': '-', 'audio-seek_raw': '-'}),
     # (1.3.1: a passthrough stream that waits for its new place after a seek has its silence sent as pause bursts;
-    # taken out, the receiver gets zeros right before the first packet, which is placed at once)
+    # taken out, that silence goes out as zeros, 75 to 192 ms of them on the simulated device and 500 with the
+    # demuxer 300 ms to the new place, and the first packet, placed at once, comes right after them or after a
+    # pause burst or two of the stream that streams again: SeekRaw asks for no zeros at all)
     m('audio-place-wait-as-zeros', AAE,
       [('      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::PLACEWAIT);\n', '      {}\n')],
       {'audio-seek_raw': '-'}),
