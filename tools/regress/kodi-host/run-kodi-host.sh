@@ -292,6 +292,14 @@
 #             of a file and spoilt files under the address sanitizer; the rule; the files refused), HdrPicture.cpp
 #             and the build in the source (gainmap/gainmap_src.py), the recipe of Kodi that brings libultrahdr and
 #             requires it, and their mutants
+#   gainmapheif (2.0) an AVIF or a HEIF photo with a gain map of ISO 21496-1: HdrGainMapHeif.cpp and GainMapMath.h
+#             with the FFmpeg of the tree for them (ff_heif: the dav1d of its recipe, HEVC, the HEIF demuxer) and
+#             libultrahdr's arithmetic (gainmapheif/gainmapheif_test.cpp: the formula against libultrahdr's, its
+#             weight against libultrahdr's decoder, the renditions of libavif's test photos against its references
+#             with the PSNR its tests require, the primaries the map is applied in, HLG, FFmpeg's HEIF sample, the
+#             tables, every head of a file and spoilt files under the sanitizers, the rule; the photos of
+#             gainmapheif/inputs-gainmapheif.tsv), HdrPicture.cpp, CFFmpegImage and the build in the source
+#             (gainmapheif/gainmapheif_src.py), and their mutants
 #   deeprgb   (2.0) HDR as RGB at 12 bits from Kodi's own buffers of 16-bit components on amdgpu (the expert
 #             setting videoscreen.hadeshdrrgb12, off): the rule of DeepRgb.h in every combination of its facts
 #             against the rule written the other way round, each of its reasons, the 12-bit codes of the probe and
@@ -516,6 +524,17 @@ build() {
                  $X/pictures/HdrStill.cpp $UHDR/lib/libuhdr.a $REGRESS_LE_BUILD/toolchain/lib/libjpeg.a \
                  $FFB/lib/libswscale.a $FFB/lib/libavutil.a -lm -pthread -o $D/t ;;
       gainmap_src) cp $S/gainmap/gainmap_src.py $D/t ;;
+      # (2.0) an AVIF or a HEIF photo with a gain map of ISO 21496-1: HdrGainMapHeif.cpp with the FFmpeg of the tree for
+      # them (ff_heif, dav1d_host), libultrahdr of its recipe (uhdr_host) and its internal headers (uhdr_inc), with
+      # the warnings Kodi's build makes errors of
+      gainmapheif) $CXX ${WERR:-} -Wshadow -Wno-unused-parameter -Wdouble-promotion -Wmissing-field-initializers \
+                     -Wsign-compare -Werror=double-promotion -Werror=missing-field-initializers -Werror=sign-compare \
+                     $SAN -I $X -isystem $FFH/include -isystem $UHDR/include -isystem $UHDRINC \
+                     -isystem $UHDRINC/lib/include -isystem $REGRESS_LE_BUILD/toolchain/include \
+                     $S/gainmapheif/gainmapheif_test.cpp $X/pictures/HdrGainMapHeif.cpp $UHDR/lib/libuhdr.a \
+                     $REGRESS_LE_BUILD/toolchain/lib/libjpeg.a $FFH/lib/libavformat.a $FFH/lib/libavcodec.a \
+                     $FFH/lib/libavutil.a $DAV1D/lib/libdav1d.a -lm -pthread -ldl -o $D/t ;;
+      gainmapheif_src) cp $S/gainmapheif/gainmapheif_src.py $D/t ;;
       # (2.0) HDR as RGB at 12 bits on amdgpu: DeepRgb.h and its callers in the tree; OwnScanout.cpp as fpown_gl
       # builds it
       deeprgb) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/deeprgb/deeprgb_test.cpp -o $D/t ;;
@@ -989,6 +1008,7 @@ run() {
       $D/t race old 20000 > $D/old.log 2>&1; echo "the way before: exit $?; $(grep -c 'ERROR: \|WARNING: ThreadSanitizer' $D/old.log) sanitizer reports"
       return $e ;;
     dvahead) $D/t $IN/windows-hashed.tsv $IN/windows-new-hashed.tsv ;;
+    gainmapheif) $D/t $GMH_IN ;;
     dualmode-table) $D/t > $D/out.log 2>&1; grep -a '^table:' $D/out.log > $D/table.txt
       diff $H/ref/dualmode-table.txt $D/table.txt | grep '^[<>]' | sed 's/^/FAIL: table line differs: /' | head -n 2000
       echo "table: $(wc -l < $D/table.txt) lines, ref/dualmode-table.txt $(wc -l < $H/ref/dualmode-table.txt)"
@@ -1039,7 +1059,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src) $RG_PY $D/t $K ;;
     bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
     guiinfo_src) $RG_PY $D/t $K ;;
     # (in real time, six scenarios at a time: a few minutes)
@@ -1182,6 +1202,8 @@ pass_re() {
     upscaler_choice) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
     gainmap_src) echo '^GAINMAP-SRC PASSED$' ;;
+    gainmapheif) echo '^GAINMAPHEIF-TEST ALL PASSED$' ;;
+    gainmapheif_src) echo '^GAINMAPHEIF-SRC PASSED$' ;;
     deeprgb) echo '^DEEPRGB-TEST PASSED$' ;;
     deeprgb_gl) echo '^0 failed$' ;;
     profiles) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
@@ -2111,6 +2133,72 @@ stage_gainmap() {
   mutants_clean
 }
 STAGES="$STAGES gainmap"
+# (2.0) dav1d of its recipe (packages/multimedia/dav1d: the archive checked against PKG_SHA256) built static for the
+# host, without its assembly (its C gives the same pictures), its tools and its tests, by the meson and ninja of the
+# build folder's toolchain, without the network where unshare gives a namespace; shared by the lanes: echoes its prefix
+dav1d_host() {
+  local tc=$REGRESS_LE_BUILD/toolchain v sha arch d nonet=""
+  v=$(rg_pkgvar packages/multimedia/dav1d PKG_VERSION)
+  sha=$(rg_pkgvar packages/multimedia/dav1d PKG_SHA256)
+  [ -n "$v" ] && [ -n "$sha" ] || { echo "no version or hash of dav1d at $REGRESS_LE_REF" >&2; return 1; }
+  arch=$(rg_source dav1d "dav1d-$v.tar.xz") || { echo "no dav1d-$v.tar.xz in REGRESS_SOURCES" >&2; return 1; }
+  [ "$(sha256sum < "$arch" | cut -d' ' -f1)" = "$sha" ] || { echo "$arch: not the PKG_SHA256 of the recipe" >&2; return 1; }
+  unshare -rn true 2> /dev/null && nonet="unshare -rn"
+  d=$RG_SHARED/dav1d-${sha:0:12}
+  rg_locked "dav1d-${sha:0:12}" bash -c '
+    [ -f "$1/.regress-done" ] && exit 0
+    rm -rf -- "$1" && mkdir -p "$1/src" && tar --no-same-owner -xJf "$2" -C "$1/src" --strip-components=1 || exit 1
+    $5 "$3/bin/meson" setup "$1/build" "$1/src" --prefix="$1/prefix" --libdir=lib --buildtype=release \
+      -Ddefault_library=static -Denable_asm=false -Denable_tools=false -Denable_tests=false -Denable_examples=false \
+      -Denable_docs=false > "$1/setup.log" 2>&1 &&
+    $5 "$3/bin/ninja" -C "$1/build" -j"$4" install > "$1/build.log" 2>&1 && rm -rf -- "$1/src" "$1/build" &&
+    touch "$1/.regress-done"
+  ' _ "$d" "$arch" "$tc" "$RG_JOBS" "$nonet" || { tail -n 20 "$d/setup.log" "$d/build.log" >&2; return 1; }
+  echo "$d/prefix"
+}
+# (2.0) the FFmpeg of the tree (rg_ffmpeg: its recipe's archive and patches) that reads HEIF and AVIF and decodes
+# their pictures: the HEIF demuxer, HEVC, AV1 by dav1d (dav1d_host, its prefix <prefix>); shared by the lanes: echoes
+# its prefix
+ff_heif() {
+  # shellcheck disable=SC2086
+  ( export PKG_CONFIG_PATH=$1/lib/pkgconfig
+    rg_locked ff-heif rg_ffmpeg "$RG_SHARED/ff-heif" --disable-everything --enable-libdav1d \
+      --enable-decoder=libdav1d,hevc --enable-parser=av1,hevc --enable-demuxer=mov --enable-protocol=file,pipe \
+      --pkg-config-flags=--static --extra-ldflags=-L$1/lib ) > "$RG_SHARED/ff-heif.log" 2>&1 ||
+    { cat "$RG_SHARED/ff-heif.log" >&2; return 1; }
+  echo "$RG_SHARED/ff-heif/prefix"
+}
+# (2.0) the headers of libultrahdr's archive (its API and its internal ones: ultrahdr/gainmapmath.h has its arithmetic,
+# which gainmapheif_test.cpp compares with), from the archive of its recipe; shared by the lanes: echoes the folder
+uhdr_inc() {
+  local v sha arch d
+  v=$(rg_pkgvar packages/graphics/libultrahdr PKG_VERSION)
+  sha=$(rg_pkgvar packages/graphics/libultrahdr PKG_SHA256)
+  arch=$(rg_source libultrahdr "libultrahdr-$v.tar.gz") || { echo "no libultrahdr-$v.tar.gz in REGRESS_SOURCES" >&2; return 1; }
+  [ "$(sha256sum < "$arch" | cut -d' ' -f1)" = "$sha" ] || { echo "$arch: not the PKG_SHA256 of the recipe" >&2; return 1; }
+  d=$RG_SHARED/uhdr-inc-${sha:0:12}
+  rg_locked "uhdr-inc-${sha:0:12}" bash -c '
+    [ -f "$1/.regress-done" ] && exit 0
+    rm -rf -- "$1" && mkdir -p "$1" &&
+    tar --no-same-owner -xzf "$2" -C "$1" --strip-components=1 --wildcards "*/ultrahdr_api.h" "*/lib/include/*" &&
+    touch "$1/.regress-done"' _ "$d" "$arch" || return 1
+  echo "$d"
+}
+# (2.0) an AVIF or a HEIF photo with a gain map of ISO 21496-1: HdrGainMapHeif.cpp and GainMapMath.h with the photos
+# of gainmapheif/inputs-gainmapheif.tsv (gainmapheif/gainmapheif_test.cpp), HdrPicture.cpp, CFFmpegImage and the
+# build in the source (gainmapheif/gainmapheif_src.py), and their mutants
+stage_gainmapheif() {
+  DAV1D=$(dav1d_host) || rg_fail "dav1d of its recipe"
+  FFH=$(ff_heif "$DAV1D") || rg_fail "the FFmpeg of the tree for HEIF and AVIF"
+  UHDR=$(uhdr_host) || rg_fail "libultrahdr of its recipe"
+  UHDRINC=$(uhdr_inc) || rg_fail "the headers of libultrahdr's archive"
+  GMH_IN=$RG_W/in-gainmapheif
+  rg_inputs "$H/gainmapheif/inputs-gainmapheif.tsv" "$GMH_IN" || rg_fail "the photos of gainmapheif/inputs-gainmapheif.tsv"
+  check gainmapheif gainmapheif_src
+  mutants gainmapheif gainmapheif_src
+  mutants_clean
+}
+STAGES="$STAGES gainmapheif"
 # (2.0) HDR as RGB at 12 bits from Kodi's own buffers of 16-bit components on amdgpu: the rule of DeepRgb.h, the
 # 12-bit codes and the callers in the source (deeprgb/deeprgb_test.cpp), the probes of OwnScanout.cpp on llvmpipe
 # (deeprgb/deeprgb_gl_test.cpp), and their mutants
