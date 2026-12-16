@@ -12,7 +12,9 @@
 - CDRMUtils::SoundOutputsChanged() takes that mark (DecideSoundAgain()), and DecideSoundOutputs() clears it;
 - the look of CDRMDisplayWatch is owed again where LookAgain() was called;
 - (issue #61) CDRMUtils::FindCrtc() takes the mode that the console left only where the display lists it
-  (MODELIST::StartsInConsoleMode(), with the comparison of MakeResolutions(), MODELIST::SameResolution()).
+  (MODELIST::StartsInConsoleMode(), with the comparison of MakeResolutions(), MODELIST::SameResolution());
+- (issue #61) the side by side drawn for a display that shows two pictures by itself does not hold the look at the
+  modes back (CWinSystemGbm::ModesInTheWay()).
 Prints HOTPLUG-SRC PASSED, or a line FAIL: for each thing that is not so.
 """
 import os
@@ -91,6 +93,11 @@ need('MODELIST::StartsInConsoleMode(console, modes,' in cml and 'GetResolutionIn
 mres = body(wsg, 'void CWinSystemGbm::MakeResolutions(')
 need('MODELIST::SameResolution(current, res)' in mres,
      'MakeResolutions() does not find the desktop resolution by MODELIST::SameResolution()')
+
+# (issue #61) the 2D modes of AR glasses taken while they are in 3D
+way = body(wsg, 'const char* CWinSystemGbm::ModesInTheWay()')
+need('busy.twoPictures = ShowsTwoPictures();' in way,
+     'ModesInTheWay() does not say when the display shows two pictures by itself')
 
 for f in fails:
     print('FAIL: ' + f)

@@ -538,6 +538,16 @@ void TestInTheWay()
     b.*fields[i] = true;
     Check(MODELIST::InTheWay(b) != nullptr, std::string("in the way: ") + names[i]);
   }
+  // (issue #61) side by side drawn for a display that shows two pictures by itself (AR glasses in
+  // 3D) goes out in one of its modes: not in the way, or their switch back to 2D is never taken
+  MODELIST::Busy glasses;
+  glasses.stereo = true;
+  glasses.twoPictures = true;
+  Check(MODELIST::InTheWay(glasses) == nullptr,
+        "AR glasses in 3D, the interface side by side for them: not in the way");
+  MODELIST::Busy glassesPlaying = glasses;
+  glassesPlaying.playing = true;
+  Check(MODELIST::InTheWay(glassesPlaying) != nullptr, "AR glasses in 3D, something plays: in the way");
 }
 
 void TestOf()
