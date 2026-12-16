@@ -782,10 +782,11 @@ TEST_F(PausePcm, StopWhilePaused)
 namespace
 {
 // The music player (PAPlayer): its stream has no clock. Its thread feeds it 10 ms at a time while
-// it plays, not while paused (PAPlayer::ProcessStream()); it starts it fed, resumed and faded in; a
-// pause fades it out, waits for the fade and pauses it (SetSpeed(0), SoftStop(true, false)); a
-// resume resumes it and fades it in (SetSpeed(1), SoftStart()). Every frame carries its number as
-// the video player's do, so that it says it at any volume: left / right = 2 (n + 1) / SCALE.
+// it plays and while a pause fades it out, until it is paused, and not while paused
+// (PAPlayer::ProcessStream(), m_fadingToPause); it starts it fed, resumed and faded in; a pause
+// fades it out, waits for the fade and pauses it (SetSpeed(0), SoftStop(true, false)); a resume
+// resumes it and fades it in (SetSpeed(1), SoftStart()). Every frame carries its number as the
+// video player's do, so that it says it at any volume: left / right = 2 (n + 1) / SCALE.
 constexpr unsigned int MUSIC_FADE_MS = 80; // PAPlayer's FAST_XFADE_TIME
 
 class MusicPlayer
@@ -818,10 +819,10 @@ public:
     // (the stream's buffers are a period of the output each, and most of its cache is on its way to the
     // device: what the engine has of it and has not mixed is two periods. Each period that the engine mixes
     // frees a buffer that its thread fills again, 10 ms at a time; until it has, the stream holds one period,
-    // less than the fade here. A pause then fades out only as far as the sound goes: the fade never ends, the
-    // pause comes after PAPlayer's fail-safe, and the engine flushes. A pause at a given time comes there by
-    // chance, more often on a loaded host. The pause is asked for as the thread catches up after the engine
-    // took a period: a period before the next)
+    // less than the fade here. The thread goes on feeding it while the fade lasts, as PAPlayer's does, so the
+    // fade has its sound; a pause at a given time would still come at any point of that cycle by chance, more
+    // often on a loaded host. So that every run asks for it at the same point, the pause is asked for as the
+    // thread catches up after the engine took a period: a period before the next)
     const double by = NowMs() + 2000;
     bool behind = false;
     while (!m_caughtUp && NowMs() < by)
@@ -834,13 +835,14 @@ public:
     }
     m_heldMs = m_s->GetCacheTime() * 1000;
     const double t = NowMs();
-    m_feed = false;
     m_s->FadeVolume(1.0f, 0.0f, MUSIC_FADE_MS);
     std::this_thread::sleep_for(std::chrono::milliseconds(MUSIC_FADE_MS));
     const double end = NowMs() + 1000; // (PAPlayer's fail-safe)
     while (m_s->IsFading() && NowMs() < end)
       std::this_thread::sleep_for(1ms);
     m_s->Pause();
+    // (fed until it is paused, as PAPlayer's thread does while m_fadingToPause is set)
+    m_feed = false;
     return t;
   }
   double Resume()
