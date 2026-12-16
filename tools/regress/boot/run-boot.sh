@@ -111,6 +111,10 @@
 #                that the partitions chosen in the settings are writable: internal-disks label on the menus of today
 #                (stage menus), of 1.0 RC6 to RC8 and of 1.0 RC4, with the busybox of the image and stand-ins for mount
 #                and internal-partitions (menu_label_test.sh); each of its 8 mutations must fail a check
+#   targetgen    (2.0) the target that libreelec-target-generator makes the default, from the files of the storage
+#                (target_generator_test.sh, with the busybox of the image): a backup in /storage/.restore starts
+#                the restore, another file there does not; the generator of REGRESS_LE_OLD (default v1.0), which
+#                takes any file there, must fail its 1 check of that
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -119,7 +123,7 @@
 #                                                              scripts netwait notreturned afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone wifips internalwrite
-#                                                              sealsettings menulabel
+#                                                              sealsettings menulabel targetgen
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -754,4 +758,25 @@ stage_menulabel() {
   done
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel" "$@"
+stage_targetgen() {
+  local bb old=${REGRESS_LE_OLD:-v1.0} T=$RG_W/le-targetgen O=$RG_W/le-targetgen-old L v
+  local G=packages/sysutils/busybox/scripts/libreelec-target-generator
+  bb=$(busybox_of_image)
+  if [ -z "$bb" ] || ! git -C "$REGRESS_LE_GIT" rev-parse --verify -q "$old^{commit}" > /dev/null; then
+    rg_item target-generator FAILED "no busybox of the image or no ref $old"
+    rg_item target-generator.old FAILED "the same"; return 1
+  fi
+  rg_le_tree "$T" $G
+  rg_fresh "$O"
+  git -C "$REGRESS_LE_GIT" archive "$old" $G | tar -x -C "$O"
+  L=$RG_W/logs/target-generator.log
+  rg_log "$L" bash "$HERE/target_generator_test.sh" "$bb" "$T/$G" "$RG_W/target-generator"
+  v=$(rg_pass "$L" '^target-generator: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  rg_item target-generator "$(rg_say "$v")" "$(rg_rest "$v")"
+  L=$RG_W/logs/target-generator-old.log
+  rg_log "$L" bash "$HERE/target_generator_test.sh" "$bb" "$O/$G" "$RG_W/target-generator-old"
+  v=$(rg_fails "$L" 1 '^FAIL ')
+  rg_item target-generator.old "$(rg_say "$v")" "$(rg_rest "$v") (the generator of $old)"
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen" "$@"
