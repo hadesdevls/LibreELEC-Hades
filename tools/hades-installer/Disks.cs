@@ -596,6 +596,31 @@ namespace Hades.Installer
             catch (Exception) { return null; }
         }
 
+        // Whether the system partition and the partition after it that FindHades found are one LibreELEC Hades, read only: the
+        // storage holds an ext4 file system, and the boot menus of the system partition start the system with it, by its UUID
+        // (BootMenus.NameStorage). FindHades takes the first FAT labelled LIBREELEC that a Linux partition follows: one of
+        // someone else's data after a FAT of that name is not taken off the disk. why: what was found, in English, for the log.
+        public static bool OneHades(int disk, PartitionInfo system, PartitionInfo storage, out string why)
+        {
+            string uuid = StorageUuid(disk, storage);
+            if (uuid == null)
+            {
+                why = "the partition after it holds no ext4 file system";
+                return false;
+            }
+            try
+            {
+                using (FileStream raw = Native.OpenDisk(disk, false))
+                    return BootMenus.NameStorage(DiagFolder.Reader(new DiskSlice(raw, system.Offset, system.Size), system.Size),
+                                                 system.Size, uuid, out why);
+            }
+            catch (Exception e)
+            {
+                why = "the system partition could not be read: " + e.Message;
+                return false;
+            }
+        }
+
         // The serial number of the FAT of the system partition of Hades on a disk (Identity.SerialOf), or false.
         public static bool BootSerial(int disk, PartitionInfo system, out uint serial)
         {

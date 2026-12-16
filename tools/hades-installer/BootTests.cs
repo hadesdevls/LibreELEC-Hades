@@ -53,6 +53,52 @@ namespace Hades.Installer
         }
 
         // Menus of before 1.0 and of 1.0: which say that their wait is a choice, and which an update gives the image's wait
+        // A system partition (Fat16Partition, KERNEL in its first cluster) with a syslinux.cfg in its root, one cluster, that says
+        // text; or none (null)
+        static byte[] WithSyslinux(string text)
+        {
+            const int clusters = 4200;
+            byte[] p = Fat16Partition(clusters, 1);
+            if (text == null) return p;
+            int fatSectors = ((clusters + 2) * 2 + S - 1) / S;
+            long root = (long)S * (1 + 2 * fatSectors), data = root + 512 * 32;
+            const int cluster = 3;
+            for (int copy = 0; copy < 2; ++copy)
+            {
+                long fat = S + (long)copy * fatSectors * S;
+                p[fat + 2 * cluster] = 0xFF;
+                p[fat + 2 * cluster + 1] = 0xFF;
+            }
+            byte[] t = Encoding.ASCII.GetBytes(text);
+            Entry(p, root, 2, "SYSLINUXCFG", 0x20);
+            p[root + 64 + 26] = cluster;
+            Buffer.BlockCopy(BitConverter.GetBytes((uint)t.Length), 0, p, (int)(root + 64 + 28), 4);
+            Buffer.BlockCopy(t, 0, p, (int)(data + (cluster - 2) * S), t.Length);
+            return p;
+        }
+
+        // Taking Hades off a disk: a FAT labelled LIBREELEC and the Linux partition after it are one LibreELEC Hades only when the
+        // boot menus of the one start the system with the other, by the UUID of its ext4 (BootMenus.NameStorage, Disks.OneHades)
+        static void BootNamesStorage()
+        {
+            const string uuid = "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f", other = "9c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+            string menu = "DEFAULT run\nLABEL run\n  KERNEL /KERNEL\n  APPEND boot=UUID=1234-ABCD disk=UUID=" + uuid + " quiet\n";
+            string why;
+            var cases = new List<KeyValuePair<string, bool>>();
+            Func<byte[], string, bool> named = delegate(byte[] p, string u) { return BootMenus.NameStorage(DiagFolder.Reader(p), p.Length, u, out why); };
+            cases.Add(new KeyValuePair<string, bool>("menus that start it with that storage", named(WithSyslinux(menu), uuid)));
+            cases.Add(new KeyValuePair<string, bool>("... in capitals", named(WithSyslinux(menu.ToUpperInvariant().Replace("DISK=UUID=", "disk=UUID=")), uuid)));
+            cases.Add(new KeyValuePair<string, bool>("menus that start it with another storage", !named(WithSyslinux(menu), other)));
+            cases.Add(new KeyValuePair<string, bool>("menus that name no storage", !named(WithSyslinux("DEFAULT run\n"), uuid)));
+            cases.Add(new KeyValuePair<string, bool>("no menus", !named(WithSyslinux(null), uuid)));
+            cases.Add(new KeyValuePair<string, bool>("no FAT", !named(new byte[4 * 1024 * 1024], uuid)));
+            var wrong = new List<string>();
+            foreach (var c in cases) if (!c.Value) wrong.Add(c.Key);
+            Check("removal: a FAT labelled LIBREELEC and the Linux partition after it are one LibreELEC Hades only where its boot menus " +
+                  "start the system with that storage (disk=UUID=)" + (wrong.Count > 0 ? " (wrong: " + string.Join(", ", wrong.ToArray()) + ")" : ""),
+                  wrong.Count == 0);
+        }
+
         static void BootMarked()
         {
             string s10 = Syslinux("TIMEOUT 100\n", BootMenus.Words(10)), g10 = Grub("set timeout=\"10\"\n");

@@ -576,6 +576,18 @@ namespace Hades.Installer
             At("current");
             using (DiskPin pin = DiskPin.Take(now, false, ChangedBefore))
             {
+                // (the two partitions are one LibreELEC Hades, read while the pin says that it is that disk: a FAT labelled
+                // LIBREELEC that a Linux partition of other data follows is no Hades, and nothing of it is deleted)
+                string why;
+                if (!Disks.OneHades(pin.Disk.Number, system, storage, out why))
+                {
+                    Log.Line("uninstall: refused: partitions #" + system.Number + " and #" + storage.Number + " of disk " +
+                             pin.Disk.Number + " are not seen as one Hades: " + why);
+                    throw new InvalidOperationException(L.T(
+                        "The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not " +
+                        "start it with the partition after it. To be safe, nothing was deleted. If those partitions are yours to " +
+                        "remove, delete them in Disk Management of Windows."));
+                }
                 // (the PARTUUID of the storage, read before it goes)
                 Guid storageGuid = pin.PartitionGuid(storage.Offset);
                 try { return UninstallCore(pin, place, system, storage, how, before, report); }

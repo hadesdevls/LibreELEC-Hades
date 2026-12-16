@@ -548,6 +548,7 @@ namespace Hades.Installer
                 Newer(directory);
                 BootText();
                 BootMarked();
+                BootNamesStorage();
                 BootPatches(directory);
                 DiagLine(directory);
                 FirmwareBootChecks();

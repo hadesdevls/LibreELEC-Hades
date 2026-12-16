@@ -106,6 +106,46 @@ namespace Hades.Installer
             }
         }
 
+        // Whether the boot menus of a system partition, read through its FAT16, start the system with the storage whose ext4 UUID
+        // is uuid: "disk=UUID=" and that UUID in syslinux.cfg or in EFI/BOOT/grub.cfg, as the menus of every image of Hades (and
+        // of LibreELEC) say it, and as the installer writes it there. A FAT labelled LIBREELEC that a Linux partition follows
+        // is one LibreELEC Hades with it only so. Never throws: false where they cannot be read; why: what was found, in
+        // English, for the log.
+        public static bool NameStorage(Func<long, int, byte[]> read, long length, string uuid, out string why)
+        {
+            try
+            {
+                Fat16 fat = Fat16.Open(read, length, out why);
+                if (fat == null) return false;
+                string syslinux = FileText(fat, fat.Root, "syslinux.cfg");
+                string grub = null;
+                DiagItem efi = Item(fat.Root, "EFI", true);
+                byte[] efiDir = efi == null ? null : Folder(fat, efi);
+                DiagItem boot = efiDir == null ? null : Item(efiDir, "BOOT", true);
+                byte[] bootDir = boot == null ? null : Folder(fat, boot);
+                if (bootDir != null) grub = FileText(fat, bootDir, "grub.cfg");
+                if (syslinux == null && grub == null)
+                {
+                    why = "it has no boot menus (syslinux.cfg, EFI/BOOT/grub.cfg)";
+                    return false;
+                }
+                string word = Engine.DiskUuid + uuid;
+                foreach (string menu in new[] { syslinux, grub })
+                    if (menu != null && menu.IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        why = "";
+                        return true;
+                    }
+                why = "its boot menus do not start the system with that storage (" + word + ")";
+                return false;
+            }
+            catch (Exception e)
+            {
+                why = "its boot menus could not be read: " + e.Message;
+                return false;
+            }
+        }
+
         static DiagItem Item(byte[] dir, string name, bool folder)
         {
             foreach (DiagItem item in DiagFolder.Entries(dir))
