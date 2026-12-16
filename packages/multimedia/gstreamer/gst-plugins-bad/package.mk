@@ -18,6 +18,26 @@ else
   PKG_GST_PLUGINS_BAD_BT_CODECS="-Dldac=disabled -Dopenaptx=disabled"
 fi
 
+# Hades: only what the image uses. That is libgstcodecparsers, which nvidia-vaapi-driver links
+# against, and, with Bluetooth, the ldac and openaptx plugins, which PulseAudio loads by their
+# path (GStreamer is built without a registry here, so no plugin is found any other way). The
+# plugins that the list below did not name were built all the same (meson features default to
+# auto), and nothing used them. codecalpha and videoparsersbad ask for libgstpbutils and
+# insertbin for libgstinsertbin (removed below), which the image does not have, so they could
+# not even load; mse (with its library, which asks for libgstapp, there only with Bluetooth),
+# codectimestamper, hip, qsv (with the libgstva it builds), tensordecoders and unixfd loaded
+# and had no user. libgstplay asks for libgstpbutils too, and libgstanalytics and libgstcuda
+# have no user; the three are built whatever the options, so they go with the libraries
+# removed after the install.
+PKG_GST_PLUGINS_BAD_UNUSED="-Dcodecalpha=disabled \
+                            -Dcodectimestamper=disabled \
+                            -Dhip=disabled \
+                            -Dinsertbin=disabled \
+                            -Dmse=disabled \
+                            -Dqsv=disabled \
+                            -Dtensordecoders=disabled \
+                            -Dunixfd=disabled"
+
 pre_configure_target() {
   PKG_MESON_OPTS_TARGET="-Dgst_play_tests=false \
                          -Daccurip=disabled \
@@ -80,7 +100,7 @@ pre_configure_target() {
                          -Dtimecode=disabled \
                          -Dvideofilters=disabled \
                          -Dvideoframe_audiolevel=disabled \
-                         -Dvideoparsers=enabled \
+                         -Dvideoparsers=disabled \
                          -Dvideosignal=disabled \
                          -Dvmnc=disabled \
                          -Dopencv=disabled \
@@ -94,6 +114,7 @@ pre_configure_target() {
                          -Dassrender=disabled \
                          -Dbluez=disabled \
                          ${PKG_GST_PLUGINS_BAD_BT_CODECS} \
+                         ${PKG_GST_PLUGINS_BAD_UNUSED} \
                          -Dbs2b=disabled \
                          -Dbz2=disabled \
                          -Dchromaprint=disabled \
@@ -200,6 +221,8 @@ post_makeinstall_target() {
   PKG_GST_PLUGINS_BAD_LIST="libgstadaptivedemux libgstbadaudio libgstbasecamerabinsrc libgstcodecs \
                             libgstinsertbin libgstisoff libgstmpegts libgstphotography libgstplayer \
                             libgstsctp libgsttranscoder libgsturidownloader libgstwebrtc"
+  # Hades: and three that nothing in the image uses (see PKG_GST_PLUGINS_BAD_UNUSED)
+  PKG_GST_PLUGINS_BAD_LIST+=" libgstanalytics libgstcuda libgstplay"
   for PKG_GST_PLUGINS_BAD in ${PKG_GST_PLUGINS_BAD_LIST}; do
     safe_remove ${INSTALL}/usr/lib/${PKG_GST_PLUGINS_BAD}-1.0*
   done
