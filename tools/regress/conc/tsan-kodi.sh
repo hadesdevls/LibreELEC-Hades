@@ -15,9 +15,17 @@
 # example `git diff --name-only <that commit>` in the tree); each one that differs from the copy is copied in. In
 # "full", the build folder's version of each listed file that exists there must be that commit's (checked by
 # SHA256 against BASE in the tree's repository, if the tree is a git worktree). The result: <work dir>/kodi.bin
-# (and its SHA256 in <work dir>/kodi.bin.sha256).
+# (and its SHA256 in <work dir>/kodi.bin.sha256). A listed source that the build folder does not have (one the tree
+# adds) is compiled with the command of a unit of its folder and goes into that unit's archive; the tree's
+# CMakeLists.txt of that folder must name it. A library that the tree's CMake adds is not in that command nor in the
+# link: such a source is compiled as in an image built without that library (HdrGainMap.cpp without
+# HAVE_LIBULTRAHDR).
 #
-# REGRESS_LE_BUILD: the build folder (required). TSAN_JOBS: compile jobs (default 4). TSAN_KODI_PLAIN=1: the same
+# REGRESS_LE_BUILD: the build folder (required). TSAN_JOBS: compile jobs (default 4). TSAN_KODI_INC: a folder of
+# headers searched before the sysroot's, for a tree whose series changed headers that the build folder installed
+# before (libplacebo's: the tree's libplacebo-9100 adds pl_color_map_params.target_gain, which dvbridge_render.c
+# reads); the kodi.bin made with them is for the bench (guiinfo.sh), or for an image built from that tree.
+# TSAN_KODI_PLAIN=1: the same
 # build without ThreadSanitizer, with the build folder's optimisation (-O3, only LTO left out), to measure how long a
 # call takes (guiinfo.sh measure); <work dir>/mode says which ("thread" or "plain"), and a work dir keeps its mode.
 # Cost: README.md.
@@ -88,9 +96,9 @@ PY
 
 echo "== objects $(date -u +%T)"
 "$NINJA" -C "$BLD0" -t deps > "$W/deps0.txt"
-python3 -I - "$W" "$SRC0" "$SRC" "$MODE" "$KIND" << 'PY'
-import os, shlex, sys
-w, src0, src, mode, kind = sys.argv[1:6]
+python3 -I - "$W" "$SRC0" "$SRC" "$MODE" "$KIND" "$TREE" "$LIST" << 'PY'
+import os, re, shlex, sys
+w, src0, src, mode, kind, tree, lst = sys.argv[1:8]
 bld0 = src0 + '/.x86_64-libreelec-linux-gnu'
 lines = open(os.path.join(w, 'commands0.txt')).read().splitlines()
 comp, arch, link = {}, [], None
@@ -106,6 +114,41 @@ for line in lines:
             line = 'cd ' + shlex.quote(bld0) + ' && ' + line
         a = shlex.split(line.split(' && ', 1)[1])
         comp[a[a.index('-o') + 1]] = line
+# the sources that the tree adds since the build folder's commit (listed, in the tree, not in the build folder) have
+# no command here: each one is compiled with the command of a unit of its folder that kodi.bin links (only the source
+# and the object change) and goes into that unit's archive, where the tree's CMakeLists.txt of that folder, which
+# must name it, puts it
+src_of = {}
+for o, line in comp.items():
+    a = shlex.split(line.split(' && ', 1)[1])
+    if '-c' in a:
+        src_of[a[a.index('-c') + 1]] = o
+added = []
+for f in sorted(set(l.strip() for l in open(lst) if l.strip())):
+    if (not f.endswith(('.c', '.cpp')) or not os.path.isfile(os.path.join(tree, f)) or
+            os.path.exists(os.path.join(src0, f))):
+        continue
+    full = os.path.join(src0, f)
+    sibs = sorted(s for s in src_of if os.path.dirname(s) == os.path.dirname(full) and
+                  os.path.splitext(s)[1] == os.path.splitext(f)[1])
+    if not sibs:
+        print('added, not in kodi.bin:', f)
+        continue
+    try:
+        cm = open(os.path.join(tree, os.path.dirname(f), 'CMakeLists.txt'), encoding='utf-8').read()
+    except OSError:
+        cm = ''
+    if not re.search(r'(^|\s)' + re.escape(os.path.basename(f)) + r'(\s|\)|$)', cm, re.M):
+        sys.exit('STOP: ' + f + ' is in a folder of kodi.bin but its CMakeLists.txt does not name it')
+    so = src_of[sibs[0]]
+    no = os.path.join(os.path.dirname(so), os.path.basename(f) + '.o')
+    libs = [i for i, l in enumerate(arch) if ' ' + so + ' ' in l]
+    if len(libs) != 1:
+        sys.exit('STOP: the unit beside ' + f + ' is in ' + str(len(libs)) + ' archives of kodi.bin')
+    arch[libs[0]] = arch[libs[0]].replace(' ' + so + ' ', ' ' + so + ' ' + no + ' ', 1)
+    comp[no] = comp[so].replace(so, no).replace(sibs[0], full)
+    added.append(no)
+    print('added:', f, '(with the command of', os.path.relpath(sibs[0], src0) + ')')
 # what to compile: everything (full), or the objects that read a changed file
 if mode == 'full':
     todo = set(comp)
@@ -126,6 +169,8 @@ else:
     if cur and hit:
         todo.add(cur)
     todo &= set(comp)
+    # (the added sources, whose dependencies the build folder does not know, are compiled each time)
+    todo |= set(added)
     # a changed source that is not in the dependencies of the build folder (a new file) has no object here, and
     # the objects that read a new header are only those that read a changed file of the build folder
     known = set()
@@ -146,6 +191,8 @@ for o in sorted(todo):
     a = [t for t in shlex.split(cmd) if t not in drop]
     if kind == 'thread':
         a[1:1] = ['-O1', '-g1', '-fno-omit-frame-pointer', '-fsanitize=thread']
+    if os.environ.get('TSAN_KODI_INC'):
+        a[1:1] = ['-isystem', os.environ['TSAN_KODI_INC']]
     line = d + ' && ' + ' '.join(shlex.quote(t) for t in a)
     out.append(line.replace(src0, src))
 open(os.path.join(w, 'compile.sh'), 'w').write('\n'.join(out) + '\n')

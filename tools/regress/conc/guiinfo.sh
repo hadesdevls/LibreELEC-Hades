@@ -9,7 +9,8 @@
 #   guiinfo.sh windows <kt dir> <run dir> [ms]     the same with the interface (windows, a control, a list item, a
 #                                                  condition), then the interpreter-lock and wait tests
 #   guiinfo.sh shared <kt dir> <run dir> [ms]      what the interface shares with other threads (the info providers,
-#                                                  System.FPS, the skin, an edit control's text), then the busy wait
+#                                                  System.FPS, the skin, an edit control's text, the skin's timers
+#                                                  and includes), then the busy wait and the wait for a script
 #   guiinfo.sh measure <kt dir> <run dir> [calls]  the time of the reads (<kt dir> built with TSAN_KODI_PLAIN=1),
 #                                                  into <run dir>/measure.txt
 #

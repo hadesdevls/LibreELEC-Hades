@@ -115,7 +115,12 @@ The bench runs with the build folder's loader and the libraries of its image's s
 functions in its stacks. `GUIINFO_BENCH` runs a copy of the bench kept before `<work>/kt` was built again from
 another tree (to measure two trees in turns). A header new in the tree has no line in the build folder's
 dependencies: the objects that read it are compiled again only through a changed header of the build folder that
-includes it (`tsan-kodi.sh` says so: `NEW HEADER`).
+includes it (`tsan-kodi.sh` says so: `NEW HEADER`). A source new in the tree is compiled with the command of a unit
+of its folder and goes into that unit's archive (the tree's `CMakeLists.txt` of that folder must name it), each run,
+as the build folder knows nothing of what it reads; a library that the tree's CMake adds is in neither (`HdrGainMap.cpp`
+is compiled as without libultrahdr). `TSAN_KODI_INC=<folder>` puts a folder of headers before the sysroot's, for a
+tree whose series changed headers that the build folder installed: those of the tree's libplacebo, from its recipe
+with its patches applied (`libplacebo-9100` adds `pl_color_map_params.target_gain`, which `dvbridge_render.c` reads).
 
 Results of 2.0 (its Kodi before them, then with the four changes of `x86-4/kodi-9350` to `9353`; ThreadSanitizer's
 reports, 3000 ms):
@@ -251,10 +256,18 @@ the interface as `CApplication::FrameMove()` does. Other threads, each in a loop
 500 µs, unregisters it and lets it go, as PVR's info thread does when it starts and stops (`CPVRGUIInfo`); one walks
 the providers as an add-on's `xbmc.getInfoLabel()` does; one reads `System.FPS`, one copies the skin as a `Skin.*`
 info and `xbmc.getSkinDir()` do, and one gets the edit control's text as a script does
-(`xbmcgui.ControlEdit.getText()`). A watchdog says `BENCH hang` as in the windows mode. Then the busy wait: holding
-the guard, the application's thread waits with the busy dialog for a job (`CGUIDialogBusy::WaitOnEvent()`, 100 ms
-before the dialog shows) that reads a window's property first, as a script that the application's thread runs and
-waits for does.
+(`xbmcgui.ControlEdit.getText()`). The skin it sets is the bench's own (one resolution's folder, with a timer and the
+default image of a button), let go, started and set as `CApplicationSkinHandling::LoadSkin()` does, then its includes
+and timers loaded; once a round the application's thread also starts or stops the skin's timer and processes the
+timers (`Skin.TimerStart()`, `Skin.TimerStop()`, each frame's `ProcessSkin()`). Two more threads: one reads the timer
+as an add-on's `xbmc.getInfoLabel()` reads `Skin.TimerIsRunning()` and `Skin.TimerElapsedSecs()`, one gets a button's
+default image from the skin's includes as a script's `xbmcgui.ControlButton()` without its textures does
+(`XBMCAddonUtils::getDefaultImage()`). A watchdog says `BENCH hang` as in the windows mode. Then the busy wait:
+holding the guard, the application's thread waits with the busy dialog for a job (`CGUIDialogBusy::WaitOnEvent()`,
+100 ms before the dialog shows) that reads a window's property first, as a script that the application's thread runs
+and waits for does. Then the script wait: holding the guard, the application's thread waits for a script it runs, as
+for a plugin's folder or a script's dialog (`CScriptRunner::WaitOnScriptResult()`: 20 ms, then the busy dialog); the
+script reads a window's label before it ends, and asks for the interface before the wait begins.
 
 | Check (`REGRESS-ITEM conc/guiinfo-…`) | The race, or what is checked |
 | --- | --- |
@@ -262,8 +275,11 @@ waits for does.
 | `fps` | `System.FPS` read on another thread while the application's thread sets it |
 | `skin` | the skin copied on another thread while the application's thread replaces it |
 | `edit` | an edit control's text got by a script while the application's thread changes it; also every text got is one of those set (a torn read gives another) |
+| `timers` | the skin's timer read by an add-on's info while the application's thread starts, stops and processes it, and replaces the skin |
+| `includes` | the skin's includes resolved for a script's control while the application's thread loads them again; also every image got is the skin's |
 | `other` | any report with none of the bench's functions in its stacks |
 | `busy` | the job got into the interface while the application's thread waited (before 50 ms), read what was set, and the guard was held again after the wait |
+| `script` | the script got into the interface and ended within the 20 ms that the application's thread waits before the busy dialog, read what was set, and the guard was held again after the wait |
 | `lives` | the bench ended by itself |
 
 ```
@@ -306,6 +322,16 @@ label 1.1 to 5.4 ns more (more for those that walk it more than once), a conditi
 thread to let it in, up to a frame, as the getters of the other controls do. The code that the changes do not touch
 (`TranslateString()`) moves by 2.3 ns between the two builds.
 
+Then the script wait and the skin's timers and includes (2.0, `x86-4/kodi-9500` and `9501`), on the tree with them
+(ThreadSanitizer's reports, 3000 ms): every check of `shared` passes; `timers` 0 reports (7214 reads), `includes` 0
+(14419 images, every one the skin's), `script`: the script got in and ended at once. Each change taken out of that
+tree, one at a time (the objects that read it built again): the wait for a script holding the guard fails only
+`script` (the script's end set 20 ms into the wait, once the wait was over); the timers read without the guard fail
+`timers` (3 reports), and then the bench ends in a SEGV, a timer read while the skin that held it was let go, so the
+checks after it fail too; the includes resolved without the guard fail only `includes` (17 reports, 5970 images that
+are not the skin's). The default image kept for each thread (`thread_local`) has no check: the bench has one
+script's thread.
+
 ## Cost (2.0, build host of 32 threads shared with other work)
 
 - `tsan-kodi.sh`, full (1704 objects, 4 jobs, 6 GB scope): 15 min 40 s; then only the objects that read a changed
@@ -319,3 +345,6 @@ thread to let it in, up to a frame, as the getters of the other controls do. The
   sanitizer, 4 min 52 s; `windows`, 3000 ms of bench, the two waits and the sorting, 5 s; `measure`, 25 s a run.
   With those of `kodi-9358` to `9362` (425 objects, 5 jobs): with the sanitizer, 4 min 43 s; without it, 4 min
   56 s; `shared`, 3000 ms of bench, the busy wait and the sorting, 4 s; `measure`, 28 s a run.
+- The build folder's toolchain compiles through its compiler cache: a full `tsan-kodi.sh` of a tree whose objects
+  are in it (1709 objects, 6 jobs) took 49 s, the archives and the link included; a change of one file (6 or 7
+  objects), with the bench built again and its `shared` run, 23 s.

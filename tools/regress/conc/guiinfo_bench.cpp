@@ -19,8 +19,12 @@
 // The shared mode: the application's thread sets System.FPS, replaces the skin, changes an edit
 // control's text and walks the info providers; other threads register and unregister a provider
 // (which is then destroyed) and walk them, read System.FPS and the skin, and get the edit control's
-// text as a script does (xbmcgui.ControlEdit.getText()). Then the application's thread waits with
-// the busy dialog for a job that reads a window first (CGUIDialogBusy::WaitOnEvent()).
+// text as a script does (xbmcgui.ControlEdit.getText()). The application's thread also starts and
+// stops the skin's timer and processes the timers, and loads the includes and the timers of each
+// skin it sets; other threads read the timer as an add-on's info does and resolve a control's
+// default image from the includes as a script's control does. Then the application's thread waits
+// with the busy dialog for a job that reads a window first (CGUIDialogBusy::WaitOnEvent()), and for
+// a script that reads a window first (CScriptRunner, its first 20 ms before the busy dialog).
 //
 //   guiinfo_bench race <milliseconds>   every thread at once (for ThreadSanitizer), then the order
 //                                       of the changes asked by another thread; BENCH lines
@@ -58,8 +62,10 @@
 #include "guilib/guiinfo/GUIInfoProviders.h"
 #include "guilib/guiinfo/PicturesGUIInfo.h"
 #include "interfaces/AnnouncementManager.h"
+#include "interfaces/generic/ScriptRunner.h"
 #include "interfaces/info/Info.h"
 #include "interfaces/info/InfoBool.h"
+#include "interfaces/legacy/AddonUtils.h"
 #include "interfaces/legacy/Control.h"
 #include "interfaces/legacy/LanguageHook.h"
 #include "interfaces/legacy/ModuleXbmc.h"
@@ -82,6 +88,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -896,14 +904,47 @@ std::atomic<long> g_roundsFps{0};
 std::atomic<long> g_roundsSkin{0};
 std::atomic<long> g_roundsEdit{0};
 std::atomic<long> g_editInvalid{0};
+std::atomic<long> g_roundsTimers{0};
+std::atomic<long> g_roundsIncludes{0};
+std::atomic<long> g_includesInvalid{0};
 
 // Each skin that the shared mode sets, kept until its threads have ended
 std::vector<std::shared_ptr<ADDON::CSkinInfo>> g_skinsSet;
 
+// The folder of the bench's skin, in special://home: one resolution's folder (1080i), with a timer
+// and the default image of a button
+std::string g_skinPath;
+
+void WriteBenchSkin()
+{
+  const char* home = std::getenv("KODI_HOME");
+  g_skinPath = std::string(home ? home : ".") + "/skin.bench";
+  std::filesystem::create_directories(g_skinPath + "/1080i");
+  std::ofstream(g_skinPath + "/1080i/Timers.xml")
+      << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<timers>\n  <timer>\n    <name>bench</name>\n"
+         "    <description>started and stopped by the application's thread</description>\n"
+         "  </timer>\n</timers>\n";
+  std::ofstream(g_skinPath + "/1080i/Includes.xml")
+      << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<includes>\n  <default type=\"button\">\n"
+         "    <texturefocus>bench-focus.png</texturefocus>\n  </default>\n</includes>\n";
+}
+
 std::shared_ptr<ADDON::CSkinInfo> MakeSkin()
 {
   const auto info = std::make_shared<ADDON::CAddonInfo>("skin.bench", ADDON::AddonType::SKIN);
-  return std::make_shared<ADDON::CSkinInfo>(info, RESOLUTION_INFO());
+  info->SetPath(g_skinPath);
+  auto skin = std::make_shared<ADDON::CSkinInfo>(info, RESOLUTION_INFO());
+  // as CApplicationSkinHandling::LoadSkin() does before it sets the skin (the resolution of its
+  // folder)
+  skin->Start();
+  return skin;
+}
+
+// as LoadSkin() does after it has set the skin
+void LoadSkinParts(const std::shared_ptr<ADDON::CSkinInfo>& skin)
+{
+  skin->LoadIncludes();
+  skin->LoadTimers();
 }
 
 // The edit control of a window and the script's object for it (xbmcgui.ControlEdit), and a skin
@@ -923,8 +964,10 @@ void SetUpShared()
                                                      0, "bench-focus.png", "bench-nofocus.png");
   g_pythonEdit->iParentId = WINDOW_LIST;
   g_pythonEdit->iControlId = CONTROL_EDIT;
+  WriteBenchSkin();
   g_skinsSet.push_back(MakeSkin());
   g_gui->SetSkinInfo(g_skinsSet.back());
+  LoadSkinParts(g_skinsSet.back());
 }
 
 // RegisterInfoProvider() of both trees: the provider shared with the list where the tree does that
@@ -983,11 +1026,46 @@ __attribute__((noinline)) long FpsRead(CGUIInfoManager& im)
 
 __attribute__((noinline)) void GuiChangeSkin()
 {
-  // as CApplicationSkinHandling::LoadSkin() replaces it (a reload, another skin). The skin replaced
-  // stays alive (g_skinsSet): where the tree copies it with the race, the torn copy is reported,
-  // rather than end the bench with a reference to a skin that the replacement destroyed
+  // as CApplicationSkinHandling::LoadSkin() replaces it (a reload, another skin): the skin let go
+  // (UnloadSkin(): its timers cleared), the new one started and set, then its includes and timers
+  // loaded. The skin replaced stays alive (g_skinsSet): where the tree copies it with the race, the
+  // torn copy is reported, rather than end the bench with a reference to a skin that the
+  // replacement destroyed
+  g_skinsSet.back()->Unload();
   g_skinsSet.push_back(MakeSkin());
   g_gui->SetSkinInfo(g_skinsSet.back());
+  LoadSkinParts(g_skinsSet.back());
+}
+
+__attribute__((noinline)) void GuiTimers(int n)
+{
+  // as the builtins Skin.TimerStart() and Skin.TimerStop() and each frame's
+  // CApplicationSkinHandling::ProcessSkin() do
+  const auto skin = g_gui->GetSkinInfo();
+  if (n % 2 == 0)
+    skin->TimerStart("bench");
+  else
+    skin->TimerStop("bench");
+  skin->ProcessTimers();
+}
+
+// Skin.TimerIsRunning() and Skin.TimerElapsedSecs() read as an add-on's xbmc.getInfoLabel() reads
+// them (SkinGUIInfo.cpp), without the interface's lock
+__attribute__((noinline)) long TimersRead(CGUIInfoManager& im, int running, int elapsed)
+{
+  long n = im.GetBool(running, INFO::DEFAULT_CONTEXT) ? 1 : 0;
+  n += static_cast<long>(im.GetLabel(elapsed, INFO::DEFAULT_CONTEXT).size());
+  return n;
+}
+
+// The default image of a button, as a script's xbmcgui.ControlButton() without its textures gets
+// it (XBMCAddonUtils::getDefaultImage(): the skin's includes resolved); every one is the skin's
+__attribute__((noinline)) long IncludesRead()
+{
+  const std::string image = XBMCAddonUtils::getDefaultImage("button", "texturefocus");
+  if (image != "bench-focus.png")
+    ++g_includesInvalid;
+  return static_cast<long>(image.size());
 }
 
 __attribute__((noinline)) long SkinRead()
@@ -1063,11 +1141,90 @@ void BusyTest(CGUIInfoManager& im)
               value.c_str());
 }
 
+// CScriptRunner::WaitOnScriptResult() is private: its address is taken in an explicit
+// instantiation, where the usual access checks do not apply ([temp.spec.general] of C++20)
+using WaitOnScriptResultFn = bool (CScriptRunner::*)(int, const std::string&, const std::string&);
+WaitOnScriptResultFn WaitOnScriptResultOf();
+template<WaitOnScriptResultFn F>
+struct ScriptRunnerAccess
+{
+  friend WaitOnScriptResultFn WaitOnScriptResultOf() { return F; }
+};
+template struct ScriptRunnerAccess<&CScriptRunner::WaitOnScriptResult>;
+
+// A script run by the application's thread, as a plugin's directory or a script's dialog is
+// (CPluginDirectory, CScriptRunner): its end is set by the job below
+class CBenchScript : public CScriptRunner
+{
+public:
+  bool Wait() { return (this->*WaitOnScriptResultOf())(-1, "bench", "the bench's script"); }
+  void Done() { SetDone(); }
+
+protected:
+  bool IsSuccessful() const override { return true; }
+  bool IsCancelled() const override { return false; }
+};
+
+// A script that reads a window's label before it ends, waited for by the application's thread
+// (CScriptRunner::WaitOnScriptResult(): 20 ms, then the busy dialog). The script asks for the
+// interface before the wait begins; it must get in and end within the 20 ms, and the guard is held
+// again after the wait.
+void ScriptTest(CGUIInfoManager& im)
+{
+  const std::string expected = "the value a script reads before it ends";
+  g_home->SetProperty("script", expected);
+  const int label = im.TranslateString("Window(Home).Property(script)");
+  CBenchScript script;
+  std::atomic<bool> started{false};
+  std::atomic<long> doneAt{-1};
+  std::string value;
+  const auto start = Clock::now();
+  std::thread job(
+      [&]
+      {
+        started = true;
+        value = PythonReadWindow(im, label);
+        doneAt = Milliseconds(start);
+        script.Done();
+      });
+  while (!started)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  // (the job waits for the guard, held here)
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  const long waitFrom = Milliseconds(start);
+  const bool result = script.Wait();
+  const long waited = Milliseconds(start) - waitFrom;
+  const long setAt = doneAt;
+  const bool gotIn = setAt >= 0 && setAt - waitFrom < 20;
+  std::atomic<bool> second{false};
+  std::thread again(
+      [&]
+      {
+        PythonReadWindow(im, label);
+        second = true;
+      });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const bool heldAgain = !second;
+  LetGoGuard();
+  job.join();
+  again.join();
+  HoldGuard();
+  const bool passed = gotIn && waited < 20 && result && heldAgain && value == expected;
+  std::printf("BENCH script %s | the script got into the interface and ended within the 20 ms that "
+              "the application's thread waits before the busy dialog: %s (its end set %ld ms into "
+              "the wait, the wait over after %ld ms, it said %s); the guard held again after the "
+              "wait: %s; read '%s'\n",
+              passed ? "PASSED" : "FAILED", YesNo(gotIn), setAt < 0 ? -1L : setAt - waitFrom, waited,
+              result ? "done" : "not done", YesNo(heldAgain), value.c_str());
+}
+
 int Shared(int milliseconds)
 {
   CGUIInfoManager& im = g_gui->GetInfoManager();
   const int walkLabel = im.TranslateString("System.BuildVersion");
   const int walkCondition = im.TranslateString("System.Platform.Linux");
+  const int timerRunning = im.TranslateString("Skin.TimerIsRunning(bench)");
+  const int timerElapsed = im.TranslateString("Skin.TimerElapsedSecs(bench)");
   std::printf("BENCH mode shared\n");
   HoldGuard();
 
@@ -1116,6 +1273,24 @@ int Shared(int milliseconds)
           ++g_roundsEdit;
         }
       });
+  std::thread timers(
+      [&im, timerRunning, timerElapsed]
+      {
+        while (!g_stop)
+        {
+          g_sink += TimersRead(im, timerRunning, timerElapsed);
+          ++g_roundsTimers;
+        }
+      });
+  std::thread includes(
+      []
+      {
+        while (!g_stop)
+        {
+          g_sink += IncludesRead();
+          ++g_roundsIncludes;
+        }
+      });
   const auto end = Clock::now() + std::chrono::milliseconds(milliseconds);
   std::mutex doneMutex;
   std::condition_variable doneChanged;
@@ -1141,6 +1316,7 @@ int Shared(int milliseconds)
     GuiTypeEdit(n);
     if (n % 20 == 0)
       GuiChangeSkin();
+    GuiTimers(n);
     g_sink += GuiReadShared(im, walkLabel, walkCondition);
     GuiProcessMessages();
     ++g_roundsShared;
@@ -1157,6 +1333,8 @@ int Shared(int milliseconds)
   fps.join();
   skin.join();
   edit.join();
+  timers.join();
+  includes.join();
   HoldGuard();
   {
     const std::lock_guard<std::mutex> lock(doneMutex);
@@ -1167,12 +1345,17 @@ int Shared(int milliseconds)
   ProcessMessages();
   g_skinsSet.clear();
 
-  std::printf("BENCH rounds shared=%ld changes=%ld walks=%ld fps=%ld skin=%ld edit=%ld\n",
+  std::printf("BENCH rounds shared=%ld changes=%ld walks=%ld fps=%ld skin=%ld edit=%ld timers=%ld "
+              "includes=%ld\n",
               g_roundsShared.load(), g_roundsProviderChanges.load(), g_roundsProviderWalks.load(),
-              g_roundsFps.load(), g_roundsSkin.load(), g_roundsEdit.load());
+              g_roundsFps.load(), g_roundsSkin.load(), g_roundsEdit.load(), g_roundsTimers.load(),
+              g_roundsIncludes.load());
   std::printf("BENCH editvalues reads=%ld invalid=%ld\n", g_roundsEdit.load(),
               g_editInvalid.load());
+  std::printf("BENCH includevalues reads=%ld invalid=%ld\n", g_roundsIncludes.load(),
+              g_includesInvalid.load());
   BusyTest(im);
+  ScriptTest(im);
   LetGoGuard();
   std::printf("BENCH end\n");
   return 0;

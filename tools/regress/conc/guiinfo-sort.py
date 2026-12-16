@@ -25,10 +25,11 @@ WIN_READERS = (('AddonReadWindows', 'windows'), ('JobControlVisible', 'control')
 if WINDOWS:
     BENCH_FUNCS = WIN_APPLICATION + tuple(f for f, _ in WIN_READERS) + ('PythonReadWindow',)
 # the shared mode: the application's changes and walk, and the other threads
-SHARED_APPLICATION = ('GuiUpdateFps', 'GuiTypeEdit', 'GuiChangeSkin', 'GuiReadShared', 'GuiProcessMessages')
+SHARED_APPLICATION = ('GuiUpdateFps', 'GuiTypeEdit', 'GuiChangeSkin', 'GuiTimers', 'GuiReadShared',
+                      'GuiProcessMessages')
 if SHARED:
     BENCH_FUNCS = SHARED_APPLICATION + ('ProvidersWriter', 'ProvidersRead', 'FpsRead', 'SkinRead', 'EditGetText',
-                                        'PythonReadWindow')
+                                        'TimersRead', 'IncludesRead', 'PythonReadWindow')
 
 ACCESS = re.compile(r'^  (Atomic (read|write)|Read|Write|Previous (atomic )?(read|write))\b.* by (main thread|thread T\d+)')
 
@@ -59,6 +60,10 @@ def race_of(s):
             return 'skin'
         if 'EditGetText' in s and 'GuiTypeEdit' in s:
             return 'edit'
+        if 'TimersRead' in s and s & {'GuiTimers', 'GuiChangeSkin'}:
+            return 'timers'
+        if 'IncludesRead' in s and 'GuiChangeSkin' in s:
+            return 'includes'
         return 'other'
     if WINDOWS:
         for reader, race in WIN_READERS:
@@ -104,8 +109,10 @@ for rep in reports:
     print('REPORT %s | %s | %s | %s' % (race, kind, ','.join(sorted(s)) or '-', summary))
 
 if SHARED:
-    m = re.search(r'^BENCH rounds shared=(\d+) changes=(\d+) walks=(\d+) fps=(\d+) skin=(\d+) edit=(\d+)$', bench, re.M)
-    rounds = dict(zip(('shared', 'changes', 'walks', 'fps', 'skin', 'edit'), map(int, m.groups()))) if m else {}
+    m = re.search(r'^BENCH rounds shared=(\d+) changes=(\d+) walks=(\d+) fps=(\d+) skin=(\d+) edit=(\d+) '
+                  r'timers=(\d+) includes=(\d+)$', bench, re.M)
+    rounds = dict(zip(('shared', 'changes', 'walks', 'fps', 'skin', 'edit', 'timers', 'includes'),
+                      map(int, m.groups()))) if m else {}
 elif WINDOWS:
     m = re.search(r'^BENCH rounds win=(\d+) addon=(\d+) control=(\d+) listitem=(\d+) condition=(\d+)$', bench, re.M)
     rounds = dict(zip(('win', 'addon', 'control', 'listitem', 'condition'), map(int, m.groups()))) if m else {}
@@ -160,18 +167,28 @@ if SHARED:
         ('fps', ('fps', 'shared'), "System.FPS read on another thread while the application's thread sets it"),
         ('skin', ('skin', 'shared'), "the skin copied on another thread while the application's thread replaces it"),
         ('edit', ('edit', 'shared'), "an edit control's text got by a script while the application's thread changes it"),
+        ('timers', ('timers', 'shared'),
+         "the skin's timer read by an add-on's info while the application's thread starts, stops and processes it, "
+         "and replaces the skin"),
+        ('includes', ('includes', 'shared'),
+         "the skin's includes resolved for a script's control while the application's thread loads them again"),
     ]
 # the text of the edit control: every one a script got is one of those set, or empty (a torn read gives another)
 edit_invalid = None
+includes_invalid = None
 if SHARED:
     m = re.search(r'^BENCH editvalues reads=(\d+) invalid=(\d+)$', bench, re.M)
     edit_invalid = int(m.group(2)) if m else None
+    m = re.search(r'^BENCH includevalues reads=(\d+) invalid=(\d+)$', bench, re.M)
+    includes_invalid = int(m.group(2)) if m else None
 for name, needs, what in RACES:
     n = counts.get(name, 0)
     if not lives:
         item(name, 'FAILED', '%s; %d reports' % (why, n))
     elif name == 'edit' and edit_invalid:
         item(name, 'FAILED', '%s: %d reports, %d texts that were never set' % (what, n, edit_invalid))
+    elif name == 'includes' and includes_invalid:
+        item(name, 'FAILED', "%s: %d reports, %d images that are not the skin's" % (what, n, includes_invalid))
     elif n:
         item(name, 'FAILED', '%s: %d reports, e.g. %s' % (what, n, details[name][0]))
     elif not rounds or min(rounds.get(k, 0) for k in needs) == 0:
@@ -204,7 +221,7 @@ else:
         item('values', 'PASSED' if m.group(2) == '0' else 'FAILED',
              'titles read by the add-on: %s, not one of the titles set: %s' % m.groups())
 
-for name in (('busy',) if SHARED else ('gil', 'exit') if WINDOWS else ('applied', 'order')):
+for name in (('busy', 'script') if SHARED else ('gil', 'exit') if WINDOWS else ('applied', 'order')):
     m = re.search(r'^BENCH %s (PASSED|FAILED|NOT-RUN) \| (.*)$' % name, bench, re.M)
     if m:
         item(name, m.group(1), m.group(2))
