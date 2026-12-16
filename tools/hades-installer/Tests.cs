@@ -396,10 +396,23 @@ namespace Hades.Installer
             output = new StreamWriter(Path.Combine(directory, "selftest.txt"), false, new UTF8Encoding(false));
             try
             {
-                // (the mutation tests of Secure Boot run only its part: HADES_SELFTEST_ONLY=secureboot)
-                if (Environment.GetEnvironmentVariable("HADES_SELFTEST_ONLY") == "secureboot")
+                // (the mutation tests of Secure Boot run only its part: HADES_SELFTEST_ONLY=secureboot; those of the disks and of
+                // the image that is held, and those of what vouches for an image: disks, channel)
+                string only = Environment.GetEnvironmentVariable("HADES_SELFTEST_ONLY");
+                if (only == "secureboot" || only == "disks" || only == "channel")
                 {
-                    SecureBootParts(directory, realImage);
+                    if (only == "secureboot") SecureBootParts(directory, realImage);
+                    if (only == "disks")
+                    {
+                        Classification(null);
+                        DiskPins(directory);
+                        HeldImage(directory);
+                    }
+                    if (only == "channel")
+                    {
+                        Signatures(directory);
+                        Downloads(directory);
+                    }
                     Say(failures > 0 ? "FAILED: " + failures : notRun > 0 ? "PASSED, BUT " + notRun + " PART(S) NOT RUN: see above" : "ALL PASSED");
                     output.Close();
                     return failures;
@@ -595,6 +608,7 @@ namespace Hades.Installer
                 Diag();
                 WindowsMount();
                 Classification(realImage);
+                DiskPins(directory);
                 HeldImage(directory);
                 if (realImage != null) Real(directory, realImage);
                 SecureBootParts(directory, realImage);
@@ -1334,6 +1348,107 @@ namespace Hades.Installer
 
         // realImage: the image that the tests were given, if any (here only where it is counts: on a PC with
         // more than one disk, an image on another disk than Windows makes the last check tell disks apart).
+        // The disk that a destructive step acts on is the one that the person chose, not whatever disk has its number now
+        // (DiskInfo.SameAs and SameTable, Disks.TableId, DiskPin, Disks.DataPartition). Without a disk: what can be told
+        // apart here.
+        static void DiskPins(string directory)
+        {
+            Func<string, DiskInfo> stick = delegate(string path)
+            {
+                DiskInfo d = Make(3, "Stick", 7, 29, 'F');
+                d.Path = path;
+                d.TableId = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
+                return d;
+            };
+            const string pathA = @"\\?\usbstor#disk&ven_one&prod_stick#0001#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}";
+            const string pathB = @"\\?\usbstor#disk&ven_one&prod_stick#0002#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}";
+            DiskInfo chosen = stick(pathA), again = stick(pathA), other = stick(pathB);
+            Check("a disk is the one that was chosen only with the same device path: another drive that Windows gives its number " +
+                  "(of the same model, name and size) is not", chosen.SameAs(again) && !chosen.SameAs(other));
+            var tables = new List<DiskInfo>();
+            DiskInfo t = stick(pathA);
+            t.TableId = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8fa";
+            tables.Add(t);
+            t = stick(pathA);
+            t.PartitionStyle = 1;
+            tables.Add(t);
+            t = stick(pathA);
+            t.Partitions[0].Offset += 1L << 20;
+            tables.Add(t);
+            t = stick(pathA);
+            t.Partitions[0].Size -= 1L << 20;
+            tables.Add(t);
+            t = stick(pathA);
+            t.Partitions[0].GptType = Engine.LinuxData.ToString("B");
+            tables.Add(t);
+            t = stick(pathA);
+            t.Partitions.Add(Part(3, 1L << 20, Disks.BasicType, '\0'));
+            tables.Add(t);
+            bool allOther = true;
+            foreach (DiskInfo d in tables) allOther &= chosen.SameAs(d) && !chosen.SameTable(d);
+            Check("... and it has the partition table that the person saw: its identifier, its style, and where each partition " +
+                  "starts, how long it is and its type (still the same disk, with another table)", chosen.SameTable(again) && allOther);
+            Check("the identifier of a partition table as Windows lists it: the GUID of a GPT disk, in lower case and without braces; " +
+                  "the signature of an MBR disk, in eight hex digits; nothing for a disk without a table",
+                  Disks.TableId(2, "{0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9}", null) == "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9" &&
+                      Disks.TableId(1, "", (uint)0xDEADBEEF) == "deadbeef" && Disks.TableId(1, null, (uint)0x1234) == "00001234" &&
+                      Disks.TableId(1, "", null) == "00000000" && Disks.TableId(0, "{0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9}", (uint)5) == "");
+
+            // A disk that cannot be held, or whose handle does not answer as the disk that was chosen, is never used: here a
+            // file (which is no disk of that number), with a partition table listed and without one, and a disk that is not there
+            string file = Path.Combine(directory, "not-a-disk.bin");
+            File.WriteAllBytes(file, new byte[64 << 10]);
+            Func<DiskInfo, string> take = delegate(DiskInfo d)
+            {
+                try
+                {
+                    using (DiskPin.Take(d, "STAGE")) return "held";
+                }
+                catch (DiskChangedException e) { return e.Message; }
+                catch (Exception e) { return e.GetType().Name + ": " + e.Message; }
+            };
+            DiskInfo notDisk = stick(file);
+            notDisk.Number = 99;
+            DiskInfo blank = stick(file);
+            blank.Number = 99;
+            blank.TableId = "";
+            DiskInfo gone = stick("");
+            gone.Number = 999;
+            string asFile = take(notDisk), asBlank = take(blank), asGone = take(gone);
+            byte[] after = File.ReadAllBytes(file);
+            bool zeros = after.Length == 64 << 10;
+            foreach (byte b in after) zeros &= b == 0;
+            File.Delete(file);
+            Check("a disk that cannot be held, or whose handle does not answer as that disk (a file, a disk that is not there), " +
+                  "is not used: nothing is done to it, and what is said is how far the work had gone",
+                  asFile == "STAGE" && asBlank == "STAGE" && asGone == "STAGE" && zeros);
+            if (asFile != "STAGE" || asBlank != "STAGE" || asGone != "STAGE") Say("      " + asFile + " / " + asBlank + " / " + asGone);
+
+            // The data partition that is formatted when Hades is taken off a whole disk
+            Func<int, long, string, char, PartitionInfo> at = delegate(int number, long offset, string type, char letter)
+            {
+                PartitionInfo p = Part(number, 8L << 30, type, letter);
+                p.Offset = offset;
+                return p;
+            };
+            const long M = 1L << 20;
+            var two = new List<PartitionInfo> { at(1, M, "", 'E'), at(2, 9000 * M, "", 'F') };
+            var gpt = new List<PartitionInfo> { at(1, M, Disks.BasicType, 'E'), at(2, 17 * M, Engine.EfiSystem.ToString("B"), 'S'),
+                                                 at(3, 9000 * M, Disks.BasicType, '\0') };
+            int n;
+            PartitionInfo second = Disks.DataPartition(two, 9000 * M, true, out n);
+            PartitionInfo none = Disks.DataPartition(two, 5 * M, true, out n);
+            PartitionInfo unsure = Disks.DataPartition(two, -1, true, out n);
+            int unsureCount = n;
+            PartitionInfo only = Disks.DataPartition(two.GetRange(0, 1), -1, true, out n);
+            PartitionInfo noLetter = Disks.DataPartition(gpt, 9000 * M, false, out n);
+            PartitionInfo gptOne = Disks.DataPartition(gpt, M, false, out n);
+            Check("the data partition that is formatted is the one that Windows says it made (where it starts), the only one of " +
+                  "its kind with a letter: never another volume of the disk, and none when that is not sure",
+                  second == two[1] && none == null && unsure == null && unsureCount == 2 && only == two[0] && noLetter == null &&
+                      gptOne == gpt[0]);
+        }
+
         // The image that the person chose is held from then on (ImageFile): no program can write it, rename it or delete it,
         // and what is planned, checked and written is read from that file, whatever its name comes to be.
         static void HeldImage(string directory)

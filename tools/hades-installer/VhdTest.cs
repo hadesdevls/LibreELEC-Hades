@@ -1177,3 +1177,307 @@ namespace Hades.Installer
         }
     }
 }
+
+namespace Hades.Installer
+{
+    using System.ComponentModel;
+    using System.Runtime.InteropServices;
+
+    // The disk that was chosen leaves while it is worked on, and another one takes its number (--vhd-swap-test). Two virtual
+    // disks of the same size, made the same way: A and B. A is chosen; at one step of the work (Operations.Step) A is
+    // detached and B attached, and Windows gives B the number that A had (else that case is not run: the test stops the work
+    // there). Nothing may be done to B: its partition table, its first MiB, its last 64 KiB and the start of each of its
+    // partitions, read from the disk itself, are the same afterwards, and what is said is that the drive changed.
+    // only: "S1", the first case alone (an install on the whole disk, B taking A's place before anything is done): for a
+    // build of the installer without what it checks, which has to fail it.
+    static partial class VhdTest
+    {
+        const long SwapMegabytes = 24000;
+
+        sealed class Swap
+        {
+            public string A, B; // the files of the two virtual disks
+            public int Number;  // the number that A has, which B has to get
+            public string Step; // the step of the work at which B takes A's place
+            public bool Fail;   // at "created": a write that fails, so that what was done is undone
+            public string Done; // null: that step was not reached; "swapped"; else why B could not take A's place
+        }
+
+        static void DiskPartFile(string file, string what)
+        {
+            DiskPart("select vdisk file=\"" + file + "\"\r\n" + what);
+        }
+
+        // The disk that a virtual disk file is, when it is attached (else null)
+        static DiskInfo FindFile(string file)
+        {
+            DiskInfo found = null;
+            int count = 0;
+            foreach (DiskInfo d in Disks.List())
+            {
+                if (!d.Virtual || d.IsBoot || d.IsSystem) continue;
+                if (d.Location.IndexOf(Path.GetFileName(file), StringComparison.OrdinalIgnoreCase) < 0) continue;
+                found = d;
+                ++count;
+            }
+            return count == 1 ? found : null;
+        }
+
+        // What must not change on a disk that is not worked on, read from the disk itself: its partition table as Windows lists
+        // it, its first MiB (the partition table and what is before the first partition), its last 64 KiB (the second copy of a
+        // GPT) and the first 8 KiB of each partition (where a file system starts: formatting writes it)
+        static string Print(DiskInfo d)
+        {
+            var sb = new StringBuilder(Table(d)).Append(' ').Append(d.TableId);
+            using (var sha = SHA256.Create())
+            using (FileStream f = Native.OpenDisk(d.Number, false))
+            {
+                Action<long, int> take = delegate(long at, int count)
+                {
+                    var b = new byte[count];
+                    f.Seek(at, SeekOrigin.Begin);
+                    ReadFull(f, b, count);
+                    sb.Append(' ').Append(Words.Hex(sha.ComputeHash(b)).Substring(0, 16));
+                };
+                take(0, 1 << 20);
+                take(d.Size - 65536, 65536);
+                foreach (PartitionInfo p in d.Partitions) take(p.Offset, 8192);
+            }
+            return sb.ToString();
+        }
+
+        static string OneLine(string text)
+        {
+            return text.Replace("\r", " ").Replace("\n", " ").Trim();
+        }
+
+        // A virtual disk with a GPT and one NTFS volume over it, attached; with the drive letter given, or none
+        static void Make(string file, string label, char letterOf)
+        {
+            if (File.Exists(file)) File.Delete(file);
+            DiskPart("create vdisk file=\"" + file + "\" maximum=" + SwapMegabytes + " type=expandable\r\n" +
+                     "select vdisk file=\"" + file + "\"\r\nattach vdisk\r\nconvert gpt\r\ncreate partition primary\r\n" +
+                     "format fs=ntfs quick label=" + label + "\r\n" + (letterOf != '\0' ? "assign letter=" + letterOf + "\r\n" : ""));
+            System.Threading.Thread.Sleep(2000);
+        }
+
+        // A back as it was made, from its file (attached)
+        static void Remake(string file, string label, char letterOf)
+        {
+            DiskPartFile(file, "clean\r\nconvert gpt\r\ncreate partition primary\r\nformat fs=ntfs quick label=" + label + "\r\n" +
+                               (letterOf != '\0' ? "assign letter=" + letterOf + "\r\n" : ""));
+            System.Threading.Thread.Sleep(2000);
+        }
+
+        // At its step: A goes and B comes, with A's number
+        static void SwapAt(Swap s, string step)
+        {
+            if (s.Fail && step == "created") throw new IOException("the test: a write that fails, so that what was done is undone");
+            if (step != s.Step || s.Done != null) return;
+            s.Done = "?";
+            try { DiskPartFile(s.A, "detach vdisk\r\n"); }
+            catch (Exception e)
+            {
+                s.Done = "Windows did not let A go while the installer had it (" + OneLine(e.Message) + ")";
+                throw new InvalidOperationException("the test: " + s.Done);
+            }
+            DiskPartFile(s.B, "attach vdisk\r\n");
+            System.Threading.Thread.Sleep(2000);
+            DiskInfo b = FindFile(s.B);
+            if (b == null || b.Number != s.Number)
+            {
+                s.Done = "B got the number " + (b == null ? "?" : b.Number.ToString()) + ", not " + s.Number + ", which A had";
+                throw new InvalidOperationException("the test: " + s.Done);
+            }
+            s.Done = "swapped";
+        }
+
+        // One case: A attached (as it is now, the disk that is chosen), B detached; the work, with B taking A's place at the step;
+        // then B is looked at, and A is attached again. expect: what is said (a part of it). aSame: what A has to be afterwards
+        // (its Print), or null. Returns what A is now.
+        static DiskInfo Case(string name, Swap s, Func<DiskInfo, string> work, string expect, string printB, string aSame,
+                             Action<string, bool> check, Action<string> say, ref int notRun)
+        {
+            DiskInfo a = FindFile(s.A);
+            if (a == null) throw new InvalidOperationException("A is not attached");
+            s.Number = a.Number;
+            s.Done = null;
+            string said;
+            Operations.Step = delegate(string step) { SwapAt(s, step); };
+            try { said = "(it was done) " + work(a); }
+            catch (Exception e) { said = e.Message; }
+            finally { Operations.Step = null; }
+            say("   " + name + ": " + (s.Done ?? "that step was not reached") + "; said: " + OneLine(said));
+            bool swapped = s.Done == "swapped";
+            if (!swapped)
+            {
+                ++notRun;
+                say("NOT RUN: " + name + ": B did not take the place of A (" + (s.Done ?? "that step was not reached") + ")");
+            }
+            else
+            {
+                DiskInfo b = FindFile(s.B);
+                string now = b != null ? Print(b) : "(B not found)";
+                if (now != printB) say("   B before: " + printB + "\r\n   B after:  " + now);
+                check(name + ": nothing was done to B, which took the number of A, and what is said is \"" + expect + "\"",
+                      b != null && now == printB && said.Contains(expect));
+                DiskPartFile(s.B, "detach vdisk\r\n");
+                DiskPartFile(s.A, "attach vdisk\r\n");
+                System.Threading.Thread.Sleep(2000);
+            }
+            a = FindFile(s.A);
+            if (a == null) throw new InvalidOperationException("A is not attached again");
+            if (swapped && aSame != null) check(name + ": nothing was done to A either", Print(a) == aSame);
+            return a;
+        }
+
+        static PartitionInfo WithLetter(DiskInfo d)
+        {
+            foreach (PartitionInfo p in d.Partitions) if (p.Letter != '\0') return p;
+            return null;
+        }
+
+        public static int RunSwaps(string directory, string image, string only)
+        {
+            Directory.CreateDirectory(directory);
+            L.Language = "en"; // what the operations say goes into the report, which is in English
+            string report = Path.Combine(directory, "prueba-vhd-cambio.txt");
+            int failures = 0, notRun = 0;
+            using (var w = new StreamWriter(report, false, new UTF8Encoding(false)))
+            {
+                Action<string, bool> check = delegate(string what, bool ok)
+                {
+                    w.WriteLine((ok ? "ok:   " : "FAIL: ") + what);
+                    w.Flush();
+                    if (!ok) ++failures;
+                };
+                Action<string> say = delegate(string text) { w.WriteLine(text); w.Flush(); };
+                if (!Pc.Elevated) { say("FAIL: this test needs administrator rights"); return 1; }
+                Log.Open(directory);
+                Disks.AllowVirtual = true;
+                var s = new Swap();
+                s.A = Path.Combine(directory, "hades-swap-a.vhd");
+                s.B = Path.Combine(directory, "hades-swap-b.vhd");
+                var made = new List<string>();
+                try
+                {
+                    char letterA = '\0';
+                    foreach (char c in "ZYXWVUTSR")
+                        if (!Directory.Exists(c + ":\\")) { letterA = c; break; }
+                    if (letterA == '\0') throw new InvalidOperationException("No free drive letter.");
+                    ImagePlan plan = Engine.Plan(image, true, null, null);
+                    say("image: " + Path.GetFileName(image) + ", " + plan.Size + " bytes");
+                    // B first, alone: made, looked at, detached
+                    made.Add(s.B);
+                    Make(s.B, "PRUEBA-B", '\0');
+                    DiskInfo b0 = FindFile(s.B);
+                    if (b0 == null) throw new InvalidOperationException("B was not found");
+                    string printB = Print(b0);
+                    say("B: disk " + b0.Number + ", " + b0.Path + ": " + printB);
+                    DiskPartFile(s.B, "detach vdisk\r\n");
+                    made.Add(s.A);
+                    Make(s.A, "PRUEBA-A", letterA);
+                    DiskInfo a = FindFile(s.A);
+                    if (a == null) throw new InvalidOperationException("A was not found");
+                    say("A: disk " + a.Number + ", " + a.Path + ", as " + letterA + ":");
+                    string printA = Print(a);
+                    Operations.Report quiet = Quiet;
+
+                    // S1 the whole disk: B takes A's place before anything is done to A
+                    s.Step = "current";
+                    a = Case("S1 whole disk, before anything is done", s,
+                             delegate(DiskInfo d) { Operations.InstallWhole(d, plan, Place.Internal, false, quiet); return ""; },
+                             "The drive changed while it was being prepared. Nothing was written", printB, printA, check, say, ref notRun);
+                    if (only != "S1")
+                    {
+                        // S2 the whole disk: B takes A's place once A is erased
+                        s.Step = "erased";
+                        a = Case("S2 whole disk, once it is erased", s,
+                                 delegate(DiskInfo d) { Operations.InstallWhole(d, plan, Place.Internal, false, quiet); return ""; },
+                                 "The drive changed after it was erased", printB, null, check, say, ref notRun);
+                        Remake(s.A, "PRUEBA-A", letterA);
+                        a = FindFile(s.A);
+                        printA = Print(a);
+
+                        // next to the data of A: B takes A's place before anything is done, once the partitions of Hades are made,
+                        // and while what was done is undone
+                        if (plan.StorageAnywhere)
+                        {
+                            s.Step = "current";
+                            a = Case("S3 next to the data, before anything is done", s,
+                                     delegate(DiskInfo d)
+                                     {
+                                         Operations.InstallBeside(d, WithLetter(d), Operations.StorageLeast, plan, false, quiet);
+                                         return "";
+                                     },
+                                     "The drive changed while it was being prepared. Nothing was written", printB, printA, check, say, ref notRun);
+                            s.Step = "created";
+                            a = Case("S4 next to the data, once the partitions of Hades are made", s,
+                                     delegate(DiskInfo d)
+                                     {
+                                         Operations.InstallBeside(d, WithLetter(d), Operations.StorageLeast, plan, false, quiet);
+                                         return "";
+                                     },
+                                     "It could not be undone, because the drive is no longer the one that you chose", printB, null, check, say,
+                                     ref notRun);
+                            Remake(s.A, "PRUEBA-A", letterA);
+                            s.Step = "undo";
+                            s.Fail = true;
+                            a = Case("S5 next to the data, while what was done is undone", s,
+                                     delegate(DiskInfo d)
+                                     {
+                                         Operations.InstallBeside(d, WithLetter(d), Operations.StorageLeast, plan, false, quiet);
+                                         return "";
+                                     },
+                                     "It could not be undone, because the drive is no longer the one that you chose", printB, null, check, say,
+                                     ref notRun);
+                            s.Fail = false;
+                            Remake(s.A, "PRUEBA-A", letterA);
+                        }
+                        else
+                        {
+                            ++notRun;
+                            say("NOT RUN: this image does not say that /storage can be any partition: nothing next to the data");
+                        }
+
+                        // taking Hades off the whole disk A: B takes A's place before anything is done, and once the data partition is made
+                        a = FindFile(s.A);
+                        Operations.InstallWhole(a, plan, Place.Internal, false, quiet);
+                        a = FindFile(s.A);
+                        printA = Print(a);
+                        PartitionInfo h1, h2;
+                        check("A has Hades, to be taken off", Disks.FindHades(a, out h1, out h2));
+                        s.Step = "current";
+                        a = Case("S6 taking Hades off, before anything is done", s,
+                                 delegate(DiskInfo d) { return Operations.Uninstall(d, image, quiet); },
+                                 "The drive changed while it was being prepared. Nothing was written", printB, printA, check, say, ref notRun);
+                        s.Step = "made";
+                        a = Case("S7 taking Hades off, once its data partition is made and before it is formatted", s,
+                                 delegate(DiskInfo d) { return Operations.Uninstall(d, image, quiet); },
+                                 "The drive changed while LibreELEC Hades was being removed from it", printB, null, check, say, ref notRun);
+                    }
+                }
+                catch (Exception e)
+                {
+                    check("the test ends without an exception: " + e, false);
+                }
+                finally
+                {
+                    Operations.Step = null;
+                    foreach (string file in made)
+                    {
+                        try
+                        {
+                            if (FindFile(file) != null) DiskPartFile(file, "detach vdisk\r\n");
+                            if (File.Exists(file)) File.Delete(file);
+                        }
+                        catch (Exception e) { say("FAIL: the virtual disk " + Path.GetFileName(file) + " could not be removed: " + e.Message); ++failures; }
+                    }
+                    say("virtual disks detached and deleted");
+                }
+                say(failures > 0 ? "FAILED: " + failures : notRun > 0 ? "PASSED, BUT " + notRun + " PART(S) NOT RUN: see above" : "ALL PASSED");
+            }
+            return failures;
+        }
+    }
+}

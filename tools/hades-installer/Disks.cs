@@ -72,6 +72,8 @@ namespace Hades.Installer
                     disk.IsOffline = Convert.ToBoolean(d["IsOffline"] ?? false);
                     disk.IsReadOnly = Convert.ToBoolean(d["IsReadOnly"] ?? false);
                     disk.PartitionStyle = Convert.ToInt32(d["PartitionStyle"] ?? 0);
+                    disk.Path = Clean(Property(d, "Path"));
+                    disk.TableId = TableId(disk.PartitionStyle, Clean(Property(d, "Guid")), Property(d, "Signature"));
                     List<PartitionInfo> own;
                     if (parts.TryGetValue(disk.Number, out own))
                     {
@@ -90,6 +92,22 @@ namespace Hades.Installer
         static string Clean(object value)
         {
             return value == null ? "" : Convert.ToString(value).Trim();
+        }
+
+        // A property that Windows may not have for that object (null then)
+        static object Property(ManagementBaseObject o, string name)
+        {
+            try { return o[name]; }
+            catch (ManagementException) { return null; }
+        }
+
+        // What identifies a partition table, as Windows gives it (MSFT_Disk) and as the disk itself does (DiskPin): the GUID of a
+        // GPT disk, in lower case and without braces; the signature of an MBR disk, in hexadecimal; "" for a disk without one.
+        public static string TableId(int style, string guid, object signature)
+        {
+            if (style == 2) return (guid ?? "").Trim('{', '}').ToLowerInvariant();
+            if (style == 1) return unchecked((uint)Convert.ToInt64(signature ?? 0)).ToString("x8");
+            return "";
         }
 
         public static VolumeInfo Volume(char letter)
@@ -295,6 +313,48 @@ namespace Hades.Installer
             throw new InvalidOperationException(L.T("The partition no longer exists."));
         }
 
+        // The disk of a pin in the storage management of Windows: the one that has its number now, found between two questions to
+        // the pin, and with its path (DiskPin). What it is asked to do then goes to that object, which names the disk by its path.
+        static ManagementObject FindDisk(DiskPin pin)
+        {
+            pin.Check();
+            ManagementObject d = FindDisk(pin.Number);
+            try
+            {
+                pin.Owns(Clean(Property(d, "Path")));
+                pin.Check();
+                return d;
+            }
+            catch
+            {
+                d.Dispose();
+                throw;
+            }
+        }
+
+        // A partition of the disk of a pin, of that number, where it starts at offset (or the step is not taken: a number can
+        // come to be that of another partition)
+        static ManagementObject FindPartition(DiskPin pin, int number, long offset)
+        {
+            pin.Check();
+            ManagementObject p = FindPartition(pin.Number, number);
+            try
+            {
+                pin.Owns(Clean(Property(p, "DiskId")));
+                long at = Convert.ToInt64(p["Offset"] ?? -1);
+                if (at != offset)
+                    throw new InvalidOperationException(L.F(
+                        "Partition {0} is not where it was (it starts at {1}, not at {2}). It was not changed.", number, at, offset));
+                pin.Check();
+                return p;
+            }
+            catch
+            {
+                p.Dispose();
+                throw;
+            }
+        }
+
         // failed: the sentence that says what Windows could not do (the code and what Windows said of it go after it)
         static void Check(ManagementBaseObject result, string failed)
         {
@@ -311,9 +371,9 @@ namespace Hades.Installer
         }
 
         // Removes every partition (what Clear-Disk -RemoveData -RemoveOEM does).
-        public static void Clear(int number)
+        public static void Clear(DiskPin pin)
         {
-            using (ManagementObject d = FindDisk(number))
+            using (ManagementObject d = FindDisk(pin))
             {
                 if (Convert.ToInt32(d["PartitionStyle"] ?? 0) == 0) return; // nothing on it
                 ManagementBaseObject p = d.GetMethodParameters("Clear");
@@ -330,14 +390,14 @@ namespace Hades.Installer
             catch (Exception e) { Log.Line("refresh: " + e.Message); }
         }
 
-        public static void InitializeGpt(int number) { Initialize(number, 2); }
+        public static void InitializeGpt(DiskPin pin) { Initialize(pin, 2); }
 
         // (as Windows formats a removable drive: an MBR partition table, which an old TV reads too)
-        public static void InitializeMbr(int number) { Initialize(number, 1); }
+        public static void InitializeMbr(DiskPin pin) { Initialize(pin, 1); }
 
-        static void Initialize(int number, ushort style)
+        static void Initialize(DiskPin pin, ushort style)
         {
-            using (ManagementObject d = FindDisk(number))
+            using (ManagementObject d = FindDisk(pin))
             {
                 ManagementBaseObject p = d.GetMethodParameters("Initialize");
                 p["PartitionStyle"] = style;
@@ -348,18 +408,25 @@ namespace Hades.Installer
         // The least and the most that a partition can be (Windows asks its file system).
         public static void SupportedSize(int disk, int partition, out long least, out long most)
         {
-            using (ManagementObject p = FindPartition(disk, partition))
-            {
-                ManagementBaseObject r = p.InvokeMethod("GetSupportedSize", null, null);
-                Check(r, L.T("Windows could not work out how much the partition can be shrunk."));
-                least = Convert.ToInt64(r["SizeMin"]);
-                most = Convert.ToInt64(r["SizeMax"]);
-            }
+            using (ManagementObject p = FindPartition(disk, partition)) SupportedSize(p, out least, out most);
         }
 
-        public static void Resize(int disk, int partition, long size)
+        public static void SupportedSize(DiskPin pin, int partition, long offset, out long least, out long most)
         {
-            using (ManagementObject p = FindPartition(disk, partition))
+            using (ManagementObject p = FindPartition(pin, partition, offset)) SupportedSize(p, out least, out most);
+        }
+
+        static void SupportedSize(ManagementObject p, out long least, out long most)
+        {
+            ManagementBaseObject r = p.InvokeMethod("GetSupportedSize", null, null);
+            Check(r, L.T("Windows could not work out how much the partition can be shrunk."));
+            least = Convert.ToInt64(r["SizeMin"]);
+            most = Convert.ToInt64(r["SizeMax"]);
+        }
+
+        public static void Resize(DiskPin pin, int partition, long offset, long size)
+        {
+            using (ManagementObject p = FindPartition(pin, partition, offset))
             {
                 ManagementBaseObject a = p.GetMethodParameters("Resize");
                 a["Size"] = (ulong)size;
@@ -368,9 +435,9 @@ namespace Hades.Installer
         }
 
         // A new partition of the given type at the given place. Returns it as Windows made it.
-        public static PartitionInfo Create(int disk, long offset, long size, string gptType)
+        public static PartitionInfo Create(DiskPin pin, long offset, long size, string gptType)
         {
-            using (ManagementObject d = FindDisk(disk))
+            using (ManagementObject d = FindDisk(pin))
             {
                 ManagementBaseObject a = d.GetMethodParameters("CreatePartition");
                 a["Size"] = (ulong)size;
@@ -379,66 +446,76 @@ namespace Hades.Installer
                 a["GptType"] = gptType;
                 Check(d.InvokeMethod("CreatePartition", a, null), L.T("Windows could not create a partition."));
             }
-            foreach (DiskInfo d in List())
-            {
-                if (d.Number != disk) continue;
-                foreach (PartitionInfo p in d.Partitions)
-                    if (p.Offset == offset) return p;
-            }
+            foreach (PartitionInfo p in pin.Now().Partitions)
+                if (p.Offset == offset) return p;
             throw new InvalidOperationException(L.T("The new partition is not where it was asked for."));
         }
 
         // A partition is deleted by its number, and only when the one of that number starts where the one
         // that is meant does: a number can come to be that of another partition.
-        public static void Delete(int disk, int partition, long offset)
+        public static void Delete(DiskPin pin, int partition, long offset)
         {
-            using (ManagementObject p = FindPartition(disk, partition))
-            {
-                long at = Convert.ToInt64(p["Offset"] ?? -1);
-                if (at != offset)
-                    throw new InvalidOperationException(L.F(
-                        "The partition to delete is not where it was (it starts at {0}, not at {1}). It was not deleted.", at, offset));
+            using (ManagementObject p = FindPartition(pin, partition, offset))
                 Check(p.InvokeMethod("DeleteObject", null, null), L.T("Windows could not delete the partition."));
-            }
         }
 
         // One volume over the whole disk, with a drive letter: a disk that Windows can use again. NTFS, or exFAT for a USB
         // drive (which TVs and other computers read too). mbr: the disk has an MBR partition table (InitializeMbr), where
         // the partition is of the kind that NTFS and exFAT have (7) and has no GPT type.
-        public static char MakeDataVolume(int disk, string label, string fileSystem = "NTFS", bool mbr = false)
+        // What is formatted is the partition that was created (where Windows says that it made it), on the disk of the pin, and
+        // nothing else: never another volume of the disk that has that number.
+        public static char MakeDataVolume(DiskPin pin, string label, string fileSystem = "NTFS", bool mbr = false)
         {
-            using (ManagementObject d = FindDisk(disk))
+            long made = -1;
+            using (ManagementObject d = FindDisk(pin))
             {
                 ManagementBaseObject a = d.GetMethodParameters("CreatePartition");
                 a["UseMaximumSize"] = true;
                 a["AssignDriveLetter"] = true;
                 if (mbr) a["MbrType"] = (ushort)7;
                 else a["GptType"] = BasicType;
-                Check(d.InvokeMethod("CreatePartition", a, null), L.T("Windows could not create the data partition."));
+                ManagementBaseObject r = d.InvokeMethod("CreatePartition", a, null);
+                Check(r, L.T("Windows could not create the data partition."));
+                var created = Property(r, "CreatedPartition") as ManagementBaseObject;
+                if (created != null) made = Convert.ToInt64(Property(created, "Offset") ?? -1L);
             }
+            Operations.At("made");
             System.Threading.Thread.Sleep(1500);
-            foreach (DiskInfo d in List())
+            int count;
+            PartitionInfo data = DataPartition(pin.Now().Partitions, made, mbr, out count);
+            Log.Line("data volume: made at " + made + "; " + count + " such partition(s) on the disk");
+            if (data == null) throw new InvalidOperationException(L.T("The data partition that was just created was not found."));
+            using (ManagementObject part = FindPartition(pin, data.Number, data.Offset))
             {
-                if (d.Number != disk) continue;
-                foreach (PartitionInfo p in d.Partitions)
+                foreach (ManagementObject volume in part.GetRelated("MSFT_Volume"))
                 {
-                    if (p.Letter == '\0' || (mbr ? p.GptType.Length != 0 : p.GptType != BasicType)) continue;
-                    using (ManagementObject part = FindPartition(disk, p.Number))
-                    {
-                        foreach (ManagementObject volume in part.GetRelated("MSFT_Volume"))
-                        {
-                            ManagementBaseObject f = volume.GetMethodParameters("Format");
-                            f["FileSystem"] = fileSystem;
-                            f["FileSystemLabel"] = label;
-                            f["Full"] = false;
-                            f["Force"] = true;
-                            Check(volume.InvokeMethod("Format", f, null), L.T("Windows could not format the data partition."));
-                            return p.Letter;
-                        }
-                    }
+                    ManagementBaseObject f = volume.GetMethodParameters("Format");
+                    f["FileSystem"] = fileSystem;
+                    f["FileSystemLabel"] = label;
+                    f["Full"] = false;
+                    f["Force"] = true;
+                    pin.Check();
+                    Check(volume.InvokeMethod("Format", f, null), L.T("Windows could not format the data partition."));
+                    return data.Letter;
                 }
             }
             throw new InvalidOperationException(L.T("The data partition that was just created was not found."));
+        }
+
+        // The partition that MakeDataVolume made: of its kind and with a letter, where Windows said that it made it (made; -1:
+        // Windows did not say), and the only one: null when there is none or more than one (count: how many there are).
+        internal static PartitionInfo DataPartition(List<PartitionInfo> partitions, long made, bool mbr, out int count)
+        {
+            PartitionInfo data = null;
+            count = 0;
+            foreach (PartitionInfo p in partitions)
+            {
+                if (p.Letter == '\0' || (mbr ? p.GptType.Length != 0 : p.GptType != BasicType)) continue;
+                if (made >= 0 && p.Offset != made) continue;
+                data = p;
+                ++count;
+            }
+            return count == 1 ? data : null;
         }
 
         // 0: not encrypted, 1: encrypted or being encrypted, -1: not known
@@ -632,6 +709,8 @@ namespace Hades.Installer
         const uint FsctlLockVolume = 0x00090018, FsctlDismountVolume = 0x00090020, IoctlDiskGetPartitionInfoEx = 0x00070048;
         const uint FsctlAllowExtendedDasdIo = 0x00090083;
         const uint IoctlVolumeGetVolumeDiskExtents = 0x00560000;
+        const uint IoctlStorageGetDeviceNumber = 0x002D1080, IoctlDiskGetDriveLayoutEx = 0x00070050;
+        const int FileDeviceDisk = 7;
         const int ErrorMoreData = 234, ErrorAccessDenied = 5;
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -743,6 +822,66 @@ namespace Hades.Installer
             return Open(@"\\.\PhysicalDrive" + number, write);
         }
 
+        // A whole disk by the name that Windows gives the disk itself (DiskInfo.Path), not by its number (DiskPin)
+        public static FileStream OpenDiskAt(string name, bool write)
+        {
+            return Open(name, write);
+        }
+
+        // A handle of a disk that only asks, with no right to read or to write it (DiskPin); null when it cannot be opened
+        public static SafeFileHandle OpenToAsk(string name)
+        {
+            SafeFileHandle h = CreateFile(name, 0, ShareRead | ShareWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+            if (!h.IsInvalid) return h;
+            h.Dispose();
+            return null;
+        }
+
+        // The disk that a handle of a disk or of a partition is on now, as Windows numbers its disks, and the partition (0 for a
+        // whole disk). false when it does not answer: the disk that it was opened on is gone, and a handle never comes to be one
+        // of another disk, whatever number or name that disk gets.
+        public static bool DeviceNumber(SafeFileHandle h, out int disk, out int partition)
+        {
+            disk = partition = -1;
+            IntPtr b = Marshal.AllocHGlobal(12);
+            try
+            {
+                uint returned;
+                // STORAGE_DEVICE_NUMBER: the type of the device, the number of the disk, the number of the partition
+                if (!DeviceIoControl(h, IoctlStorageGetDeviceNumber, IntPtr.Zero, 0, b, 12, out returned, IntPtr.Zero) || returned < 12 ||
+                    Marshal.ReadInt32(b, 0) != FileDeviceDisk)
+                    return false;
+                disk = Marshal.ReadInt32(b, 4);
+                partition = Marshal.ReadInt32(b, 8);
+                return true;
+            }
+            finally { Marshal.FreeHGlobal(b); }
+        }
+
+        // What identifies the partition table of a disk, as the disk itself says it (Disks.TableId), or null when it does not
+        public static string TableId(SafeFileHandle h)
+        {
+            const int room = 65536; // (the head and 128 partitions of 144 bytes need 18480)
+            IntPtr b = Marshal.AllocHGlobal(room);
+            try
+            {
+                uint returned;
+                // DRIVE_LAYOUT_INFORMATION_EX: the style (0 MBR, 1 GPT, 2 none), the count, and from byte 8 the signature of an
+                // MBR disk or the GUID of a GPT disk
+                if (!DeviceIoControl(h, IoctlDiskGetDriveLayoutEx, IntPtr.Zero, 0, b, room, out returned, IntPtr.Zero) || returned < 48)
+                    return null;
+                int style = Marshal.ReadInt32(b, 0);
+                if (style == 1)
+                {
+                    var g = new byte[16];
+                    Marshal.Copy(IntPtr.Add(b, 8), g, 0, 16);
+                    return Disks.TableId(2, new Guid(g).ToString("D"), null);
+                }
+                return style == 0 ? Disks.TableId(1, "", (uint)Marshal.ReadInt32(b, 8)) : "";
+            }
+            finally { Marshal.FreeHGlobal(b); }
+        }
+
 #if HADES_TESTS
         // A folder, held open as a program that shows or serves its files holds it. (For the tests.)
         public static SafeFileHandle OpenFolder(string path)
@@ -771,10 +910,16 @@ namespace Hades.Installer
         // that the documentation of Windows promises; the test on a virtual disk looks at it (VhdTest).
         // The partition is one that is replaced whole, so what those programs lose is what the update
         // removes anyway.
+        // pin: the partition has to be on the disk of that pin (DiskPin.Owns), which is asked before it is locked or dismounted.
         public static FileStream OpenPartition(int disk, int partition, long offset, long length, bool mustLock = false,
-                                               bool take = false)
+                                               bool take = false, DiskPin pin = null)
         {
             FileStream f = Open(@"\\.\Harddisk" + disk + "Partition" + partition, true);
+            if (pin != null)
+            {
+                try { pin.Owns(f.SafeFileHandle, partition); }
+                catch { f.Dispose(); throw; }
+            }
             uint returned;
             IntPtr info = Marshal.AllocHGlobal(256);
             try
@@ -851,7 +996,8 @@ namespace Hades.Installer
         // left to write: nothing of the old volume can land on the partitions that are written in its place.
         // A partition without a file system answers these requests with errors, which are only written down. One
         // with a drive letter that cannot be dismounted stops the install, before anything is erased.
-        public static void FlushAndDismount(int disk, PartitionInfo p)
+        // pin: the partition has to be on the disk of that pin (DiskPin.Owns), which is asked before anything is done to it.
+        public static void FlushAndDismount(int disk, PartitionInfo p, DiskPin pin = null)
         {
             string name = "partition " + disk + "/" + p.Number;
             FileStream f;
@@ -873,6 +1019,7 @@ namespace Hades.Installer
                         throw new InvalidOperationException(L.T("The disk has changed since you chose it. Nothing was written: choose it again."));
                 }
                 finally { Marshal.FreeHGlobal(info); }
+                if (pin != null) pin.Owns(f.SafeFileHandle, p.Number);
                 bool flushed = true;
                 try { f.Flush(true); }
                 catch (IOException) { flushed = false; }
@@ -910,6 +1057,181 @@ namespace Hades.Installer
                 catch (Exception) { return false; }
             }
         }
+    }
+
+    // The disk that the person chose, held from the moment that Operations looks at it for the last time before changing it
+    // until the work on it ends. Windows numbers its disks as they come and go, and the number of one can pass to another
+    // while the first is being worked on: a USB drive unplugged and another one plugged in, a USB hub that starts again. The
+    // storage management of Windows and the partitions are reached by that number, so what is about to be erased, written or
+    // formatted is first made sure to be on this disk:
+    //  - a handle of the disk itself is opened by its path (DiskInfo.Path, which names the disk and not its number), with no
+    //    right to read or to write: it only asks. A handle stays with the disk that it was opened on, and once that disk is
+    //    gone it never answers again, even when another disk gets its number or its path;
+    //  - before each step that changes the disk, that handle is asked which number its disk has now (Check): the same one,
+    //    and the disk is still there, so that number is still its own;
+    //  - what the step acts on (the disk or a partition in the storage management of Windows, a handle of a partition) is
+    //    found by that number between two such questions, and has to say that it is on this disk (its path, the number of
+    //    its disk). The storage management of Windows then acts on the object that it found, which names the disk by that
+    //    path (its ObjectId), not by its number.
+    // When the disk is not that one any more, the step is not taken: DiskChangedException, with Stage, which says how far the
+    // work had gone. Nothing is ever done to another disk in its place.
+    sealed class DiskPin : IDisposable
+    {
+        readonly SafeFileHandle handle;
+        readonly string name;
+        public readonly DiskInfo Disk; // as Operations.Current found it
+        public string Stage;           // what is said when it is no longer that disk, at this point of the work
+
+        DiskPin(SafeFileHandle handle, string name, DiskInfo disk, string stage)
+        {
+            this.handle = handle;
+            this.name = name;
+            Disk = disk;
+            Stage = stage;
+        }
+
+        public int Number { get { return Disk.Number; } }
+
+        // now: the disk as Operations.Current has just found it, the one that was chosen. stage: what is said when it is not
+        // that disk.
+        public static DiskPin Take(DiskInfo now, string stage)
+        {
+            // (a disk that Windows gives no path for, which does not happen with its own storage management: by its number,
+            // which still makes sure that it is the same disk from here to the end)
+            string name = now.Path.Length > 0 ? now.Path : @"\\.\PhysicalDrive" + now.Number;
+            SafeFileHandle h = Native.OpenToAsk(name);
+            if (h == null)
+            {
+                Log.Line("disk " + now.Number + ": not held (" + Marshal.GetLastWin32Error() + ")");
+                throw new DiskChangedException(stage);
+            }
+            var pin = new DiskPin(h, name, now, stage);
+            try
+            {
+                pin.Check();
+                // what identifies its partition table, as the disk says it: the one that the disk was listed with
+                // (a disk without a partition table, which some disks say is MBR without a signature, has nothing to compare)
+                string table = Native.TableId(h);
+                if (now.TableId.Length > 0 && table != now.TableId)
+                {
+                    Log.Line("disk " + now.Number + ": its partition table is " + (table ?? "not read") + ", it was listed with " + now.TableId);
+                    throw pin.Changed();
+                }
+                Log.Line("disk " + now.Number + ": held by its path" + (now.Path.Length > 0 ? "" : " (none: by its number)"));
+                pin.Check();
+                return pin;
+            }
+            catch
+            {
+                pin.Dispose();
+                throw;
+            }
+        }
+
+        // Whether the disk is still there, with the number that it had
+        public bool Here()
+        {
+            int disk, partition;
+            return Native.DeviceNumber(handle, out disk, out partition) && disk == Disk.Number;
+        }
+
+        public void Check()
+        {
+            if (!Here()) throw Changed();
+        }
+
+        public DiskChangedException Changed()
+        {
+            Log.Line("disk " + Disk.Number + ": it is no longer the disk that was chosen; stopped: " + Stage);
+            return new DiskChangedException(Stage);
+        }
+
+        static bool SamePath(string a, string b)
+        {
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // A disk or a partition of the storage management of Windows (MSFT_Disk.Path, MSFT_Partition.DiskId): on this disk
+        public void Owns(string path)
+        {
+            if (Disk.Path.Length > 0 && !SamePath(path, Disk.Path))
+            {
+                Log.Line("disk " + Disk.Number + ": Windows gives that number to " + path + " now");
+                throw Changed();
+            }
+        }
+
+        // A handle of a partition (the one of that number) or of the whole disk (0): on this disk, which is still there
+        public void Owns(SafeFileHandle h, int partition)
+        {
+            Check();
+            int disk, part;
+            if (!Native.DeviceNumber(h, out disk, out part) || disk != Disk.Number || part != partition) throw Changed();
+            Check();
+        }
+
+        // The disk as Windows lists it now (Disks.List), when it is still this one
+        public DiskInfo Now()
+        {
+            Check();
+            DiskInfo found = null;
+            foreach (DiskInfo d in Disks.List()) if (d.Number == Disk.Number) found = d;
+            if (found == null) throw Changed();
+            Owns(found.Path);
+            Check();
+            return found;
+        }
+
+        // The whole disk, to read or to write it, opened by its path: when that path is now another disk's, which has this
+        // number too, this handle no longer answers and nothing is done
+        public FileStream OpenWhole(bool write)
+        {
+            Check();
+            FileStream f = Native.OpenDiskAt(name, write);
+            try
+            {
+                Owns(f.SafeFileHandle, 0);
+                return f;
+            }
+            catch
+            {
+                f.Dispose();
+                throw;
+            }
+        }
+
+        // One partition of this disk (Native.OpenPartition)
+        public FileStream OpenPartition(int partition, long offset, long length, bool mustLock = false, bool take = false)
+        {
+            Check();
+            return Native.OpenPartition(Disk.Number, partition, offset, length, mustLock, take, this);
+        }
+
+        public void FlushAndDismount(PartitionInfo p)
+        {
+            Check();
+            Native.FlushAndDismount(Disk.Number, p, this);
+        }
+
+        // The GUID that the partition table gives the partition that starts at offset (FirmwareBoot.PartitionGuid), when this is
+        // still the disk; else empty
+        public Guid PartitionGuid(long offset)
+        {
+            if (!Here()) return Guid.Empty;
+            Guid g = FirmwareBoot.PartitionGuid(Disk.Number, offset);
+            return Here() ? g : Guid.Empty;
+        }
+
+        public void Dispose()
+        {
+            handle.Dispose();
+        }
+    }
+
+    // The disk that was chosen is not the one that has its number now (DiskPin): its message says how far the work had gone
+    sealed class DiskChangedException : InvalidOperationException
+    {
+        public DiskChangedException(string message) : base(message) { }
     }
 
     // A partition with a file system that Windows has mounted and some program has open: it was left as it

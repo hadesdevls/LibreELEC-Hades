@@ -28,7 +28,8 @@ namespace Hades.Installer
             foreach (DiskInfo d in Disks.List())
             {
                 if (d.Number != chosen.Number) continue;
-                if (!d.SameAs(chosen))
+                // the same disk, by what identifies it and by where Windows opens it, with the partition table that it had
+                if (!d.SameAs(chosen) || !d.SameTable(chosen))
                     throw new InvalidOperationException(L.T("The disk has changed since you chose it. Nothing was written: choose it again."));
                 string why = Disks.Refusal(d, place, imageSize, keep, guarded, erases);
                 if (why != null)
@@ -36,6 +37,46 @@ namespace Hades.Installer
                 return d;
             }
             throw new InvalidOperationException(L.T("The disk is no longer connected. Nothing was written."));
+        }
+
+        // What is said when the disk is no longer the one that was chosen (DiskPin), by how far the work had gone
+        static string ChangedBefore
+        {
+            get { return L.T("The drive changed while it was being prepared. Nothing was written: start again."); }
+        }
+
+        static string ChangedErased
+        {
+            get
+            {
+                return L.T("The drive changed after it was erased, so nothing more was written to it or to any other drive. Start again.");
+            }
+        }
+
+        static string ChangedDeleted
+        {
+            get
+            {
+                return L.T("The drive changed while LibreELEC Hades was being removed from it, so nothing more was done to it or to any " +
+                           "other drive. Disk Management in Windows shows what is left on it.");
+            }
+        }
+
+        static string ChangedShrunk
+        {
+            get { return L.T("The drive changed while room was being made on it, so nothing more was done to it or to any other drive."); }
+        }
+
+#if HADES_TESTS
+        // Tests only (VhdTest): called at the named steps of the work on a disk, where a test changes what the PC has
+        public static Action<string> Step;
+#endif
+
+        internal static void At(string step)
+        {
+#if HADES_TESTS
+            if (Step != null) Step(step);
+#endif
         }
 
         static string StageText(string stage, long done, long total)
@@ -92,19 +133,27 @@ namespace Hades.Installer
             List<Patch> patches = Engine.Patches(plan, place == Place.Internal, true, null, diagnostics, null, build, ids);
             ImageFile.Confirm(plan.Path);
             DiskInfo now = Current(disk, place, plan.Size, Disks.Keeping(plan.Path), true);
+            At("current");
+            using (DiskPin pin = DiskPin.Take(now, ChangedBefore))
+                return InstallWholeOn(pin, disk, plan, place, diagnostics, report, secure, ids, patches);
+        }
+
+        static WriteResult InstallWholeOn(DiskPin pin, DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report,
+                                          SbJob secure, Ids ids, List<Patch> patches)
+        {
             // Each volume of the disk written out and dismounted first, taken from the programs that have it open: Windows
             // erases a disk whose volume is in use all the same, and what that volume still had to write must not land on
             // the partitions that are written in its place (Native.FlushAndDismount). Then the disk is erased at once.
-            foreach (PartitionInfo p in now.Partitions) Native.FlushAndDismount(disk.Number, p);
-            Disks.Clear(disk.Number);
+            foreach (PartitionInfo p in pin.Disk.Partitions) pin.FlushAndDismount(p);
+            Disks.Clear(pin);
+            pin.Stage = ChangedErased;
+            At("erased");
             System.Threading.Thread.Sleep(1500);
             // erasing leaves a disk without partitions; what identifies it has to be the same
-            DiskInfo after = null;
-            foreach (DiskInfo d in Disks.List()) if (d.Number == disk.Number) after = d;
-            if (after == null || !after.SameAs(disk) || after.Partitions.Count != 0)
-                throw new InvalidOperationException(L.T("The disk changed while it was being prepared. Start again."));
+            DiskInfo after = pin.Now();
+            if (!after.SameAs(disk) || after.Partitions.Count != 0) throw pin.Changed();
             WriteResult result;
-            using (FileStream target = Native.OpenDisk(disk.Number, true))
+            using (FileStream target = pin.OpenWhole(true))
                 result = Engine.WriteWhole(plan, target, disk.Size, patches, Bar(report), null);
             Disks.Refresh(disk.Number);
             Log.Line("whole " + place + (diagnostics ? ", diagnostics on (" + Engine.DiagnosticsKernelLineSummary(plan) + ")" : "") + ": " +
@@ -116,14 +165,15 @@ namespace Hades.Installer
             {
                 secure.Finish();
                 DiskInfo written = null;
-                foreach (DiskInfo d in Disks.List()) if (d.Number == disk.Number) written = d;
+                try { written = pin.Now(); }
+                catch (DiskChangedException) { }
                 PartitionInfo system, storage;
                 if (written != null && Disks.FindHades(written, out system, out storage))
                 {
-                    Guid seen = FirmwareBoot.PartitionGuid(disk.Number, storage.Offset);
+                    Guid seen = pin.PartitionGuid(storage.Offset);
                     if (seen != Guid.Empty && ids.Disk != Guid.Empty && seen != ids.Storage)
                         secure.NoDrive("Windows reads the storage as " + seen.ToString("D") + ", and the partition table was given " + ids.Storage.ToString("D"));
-                    else ProveDrive(secure, disk.Number, storage, seen != Guid.Empty ? seen : ids.Storage);
+                    else ProveDrive(secure, pin, storage, seen != Guid.Empty ? seen : ids.Storage);
                 }
                 else secure.NoDrive("the storage of the disk that was written was not found");
             }
@@ -131,15 +181,15 @@ namespace Hades.Installer
         }
 
         // The secret of the drive (SbJob.ProveDrive) in the storage of a disk that was just written: through a handle of the partition,
-        // read back through a handle of the whole disk. Never throws.
-        static void ProveDrive(SbJob secure, int disk, PartitionInfo storage, Guid partUuid)
+        // read back through a handle of the whole disk, both on the disk of the pin. Never throws.
+        static void ProveDrive(SbJob secure, DiskPin pin, PartitionInfo storage, Guid partUuid)
         {
             try
             {
-                using (FileStream s = Native.OpenPartition(disk, storage.Number, storage.Offset, storage.Size))
+                using (FileStream s = pin.OpenPartition(storage.Number, storage.Offset, storage.Size))
                     secure.ProveDrive(s, storage.Size, DriveSecret.Uuid(partUuid), delegate(long at, int count)
                     {
-                        using (FileStream raw = Native.OpenDisk(disk, false))
+                        using (FileStream raw = pin.OpenWhole(false))
                             return DriveSecret.Exact(new DiskSlice(raw, storage.Offset, storage.Size), storage.Size)(at, count);
                     });
             }
@@ -265,19 +315,26 @@ namespace Hades.Installer
                 throw new InvalidOperationException(L.F(
                     "Partition {0}: cannot give up that much space (it can give up {1}).", target.Letter, Words.Size(spare)));
 
+            At("current");
+            using (DiskPin pin = DiskPin.Take(now, ChangedBefore))
+                BesideOn(pin, target, need, plan, diagnostics, report, secure, ids, patches);
+        }
+
+        static void BesideOn(DiskPin pin, PartitionInfo target, long need, ImagePlan plan, bool diagnostics, Report report, SbJob secure,
+                             Ids ids, List<Patch> patches)
+        {
             long oldSize = target.Size, oldEnd = target.End;
             PartitionInfo system = null, storage = null;
             bool shrunk = false;
             try
             {
                 report(10, L.F("Making room on {0}: (Windows moves files if it needs to; this can take a while)...", target.Letter));
-                Disks.Resize(disk.Number, target.Number, Down(oldSize - need));
+                Disks.Resize(pin, target.Number, target.Offset, Down(oldSize - need));
                 shrunk = true;
+                pin.Stage = ChangedShrunk;
                 PartitionInfo small = null;
-                foreach (DiskInfo d in Disks.List())
-                    if (d.Number == disk.Number)
-                        foreach (PartitionInfo p in d.Partitions)
-                            if (p.Number == target.Number && p.Offset == target.Offset) small = p;
+                foreach (PartitionInfo p in pin.Now().Partitions)
+                    if (p.Number == target.Number && p.Offset == target.Offset) small = p;
                 if (small == null || small.End > oldEnd - need)
                     throw new InvalidOperationException(L.T("The partition did not end up the size that was asked for."));
                 long systemAt = Up(small.End);
@@ -287,8 +344,9 @@ namespace Hades.Installer
                     throw new InvalidOperationException(L.T("Not enough room was left."));
 
                 report(30, L.T("Creating the Hades partitions..."));
-                system = Disks.Create(disk.Number, systemAt, plan.System.Size, Disks.EfiType);
-                storage = Disks.Create(disk.Number, storageAt, storageRoom, Disks.LinuxType);
+                system = Disks.Create(pin, systemAt, plan.System.Size, Disks.EfiType);
+                storage = Disks.Create(pin, storageAt, storageRoom, Disks.LinuxType);
+                At("created");
                 if (system.Size < plan.System.Size || storage.Size < plan.Storage.Size || system.Offset < small.End ||
                     storage.Offset < system.End || storage.End > oldEnd)
                     throw new InvalidOperationException(L.T("The new partitions are not where they were asked for."));
@@ -299,8 +357,8 @@ namespace Hades.Installer
                          ids.Summary(plan));
 
                 var parts = new Engine.Target[2];
-                using (FileStream storageStream = Native.OpenPartition(disk.Number, storage.Number, storage.Offset, storage.Size))
-                using (FileStream systemStream = Native.OpenPartition(disk.Number, system.Number, system.Offset, system.Size))
+                using (FileStream storageStream = pin.OpenPartition(storage.Number, storage.Offset, storage.Size))
+                using (FileStream systemStream = pin.OpenPartition(system.Number, system.Offset, system.Size))
                 {
                     parts[0] = new Engine.Target();
                     parts[0].Stream = systemStream;
@@ -317,26 +375,34 @@ namespace Hades.Installer
                 Log.Line("beside: system written " + parts[0].Result.Written + ", read back " + parts[0].Result.ReadBack +
                          "; storage written " + parts[1].Result.Written + ", read back " + parts[1].Result.ReadBack);
                 if (!parts[0].Result.Verified || !parts[1].Result.Verified) throw new IOException(Mismatch);
-                Disks.Refresh(disk.Number);
+                Disks.Refresh(pin.Number);
                 if (secure != null)
                 {
                     secure.Finish();
                     // (the PARTUUID of the storage is the one that Windows gave it)
-                    ProveDrive(secure, disk.Number, storage, FirmwareBoot.PartitionGuid(disk.Number, storage.Offset));
+                    ProveDrive(secure, pin, storage, pin.PartitionGuid(storage.Offset));
                 }
             }
             catch (Exception e)
             {
                 Log.Line("beside failed: " + e);
                 string undone = "";
+                At("undo");
                 try
                 {
                     report(0, L.T("It could not be completed. Undoing the changes..."));
-                    if (storage != null) Disks.Delete(disk.Number, storage.Number, storage.Offset);
-                    if (system != null) Disks.Delete(disk.Number, system.Number, system.Offset);
-                    if (shrunk) Disks.Resize(disk.Number, target.Number, oldSize);
+                    // (each step of it on the disk that was changed, and on no other: DiskPin)
+                    if (storage != null) Disks.Delete(pin, storage.Number, storage.Offset);
+                    if (system != null) Disks.Delete(pin, system.Number, system.Offset);
+                    if (shrunk) Disks.Resize(pin, target.Number, target.Offset, oldSize);
                     undone = shrunk ? L.F("It has been undone: {0}: is back to its size and your files are as they were.", target.Letter)
                                     : L.T("Nothing on the disk was changed.");
+                }
+                catch (DiskChangedException again)
+                {
+                    Log.Line("undo stopped: " + again.Message);
+                    undone = L.F("It could not be undone, because the drive is no longer the one that you chose: your files are still on " +
+                                 "{0}:, but it may have been left smaller. Disk Management in Windows can extend it again.", target.Letter);
                 }
                 catch (Exception again)
                 {
@@ -376,6 +442,16 @@ namespace Hades.Installer
             ImageFile.Confirm(plan.Path);
             Keep keep = Disks.Keeping(plan.Path);
             DiskInfo now = Current(disk, place, 0, keep, false);
+            At("current");
+            using (DiskPin pin = DiskPin.Take(now, ChangedBefore))
+                return UpdateOn(pin, plan, diagnostics, report, take, secure, keep);
+        }
+
+        // (what is read of the disk before its system partition is taken is read while the pin says that it is that disk: what is
+        // decided from it is about that disk)
+        static DiagKeep UpdateOn(DiskPin pin, ImagePlan plan, bool diagnostics, Report report, bool take, SbJob secure, Keep keep)
+        {
+            DiskInfo now = pin.Disk;
             PartitionInfo system, storage;
             if (!Disks.FindHades(now, out system, out storage))
                 throw new InvalidOperationException(NotFound);
@@ -415,7 +491,7 @@ namespace Hades.Installer
                      " (the image's is " + (plan.Id.SerialText ?? "?") + ")");
             var part = new Engine.Target();
             DiagKeep kept;
-            using (FileStream stream = Native.OpenPartition(now.Number, system.Number, system.Offset, system.Size, true, take))
+            using (FileStream stream = pin.OpenPartition(system.Number, system.Offset, system.Size, true, take))
             {
                 // what the old boot menus say of the start (their wait, the kernel options of Kodi's display), carried into
                 // the new ones (BootMenus): read before anything is written, and so the patches are made again with it
@@ -446,7 +522,7 @@ namespace Hades.Installer
                 if (writeSlot)
                 {
                     report(40, L.T("Saving the key of this PC in the Hades storage..."));
-                    using (FileStream slotStream = Native.OpenPartition(now.Number, storage.Number, storage.Offset, storage.Size))
+                    using (FileStream slotStream = pin.OpenPartition(storage.Number, storage.Offset, storage.Size))
                         SbSlot.WriteTo(slotStream, storage.Size, secure.Key.Pem());
                     Log.Line("secure boot: the key is in the key slot of the storage");
                 }
@@ -459,7 +535,7 @@ namespace Hades.Installer
                 secure.Finish();
                 // the secret of the drive, where its storage has the file for it (one that has started with 2.0); its place is its own,
                 // or the oldest of the map, as the kernel takes it
-                ProveDrive(secure, now.Number, storage, FirmwareBoot.PartitionGuid(now.Number, storage.Offset));
+                ProveDrive(secure, pin, storage, pin.PartitionGuid(storage.Offset));
             }
             Log.Line("update: written " + part.Result.Written + ", read back " + part.Result.ReadBack);
             Log.Line("update: hades-diag: " + kept.Summary());
@@ -497,22 +573,23 @@ namespace Hades.Installer
             PartitionInfo held, before;
             Removal how = HowToRemove(now, system, storage, keep, out held, out before);
             if (how == Removal.Refused) throw OnHades(held);
-            // (the PARTUUID of the storage, read before it goes)
-            Guid storageGuid = FirmwareBoot.PartitionGuid(disk.Number, storage.Offset);
-            try { return UninstallCore(disk, place, now, system, storage, how, before, report); }
-            finally { ForgetDrive(firmware, storageGuid, HadesGone(disk.Number)); }
+            At("current");
+            using (DiskPin pin = DiskPin.Take(now, ChangedBefore))
+            {
+                // (the PARTUUID of the storage, read before it goes)
+                Guid storageGuid = pin.PartitionGuid(storage.Offset);
+                try { return UninstallCore(pin, place, system, storage, how, before, report); }
+                finally { ForgetDrive(firmware, storageGuid, HadesGone(pin)); }
+            }
         }
 
-        // the disk of that number has no Hades on it now (false where it cannot be told)
-        static bool HadesGone(int disk)
+        // the disk of the pin has no Hades on it now (false where it cannot be told, and when it is no longer that disk)
+        static bool HadesGone(DiskPin pin)
         {
             try
             {
-                foreach (DiskInfo d in Disks.List())
-                {
-                    PartitionInfo system, storage;
-                    if (d.Number == disk) return !Disks.FindHades(d, out system, out storage);
-                }
+                PartitionInfo system, storage;
+                return !Disks.FindHades(pin.Now(), out system, out storage);
             }
             catch (Exception e) { Log.Line("uninstall: the disk could not be looked at again (" + e.Message + ")"); }
             return false;
@@ -536,42 +613,45 @@ namespace Hades.Installer
             catch (Exception e) { Log.Line("uninstall: HadesDrives not looked at (" + e.Message + ")"); }
         }
 
-        static string UninstallCore(DiskInfo disk, Place place, DiskInfo now, PartitionInfo system, PartitionInfo storage, Removal how,
+        static string UninstallCore(DiskPin pin, Place place, PartitionInfo system, PartitionInfo storage, Removal how,
                                     PartitionInfo before, Report report)
         {
+            DiskInfo disk = pin.Disk;
             // (never a disk with anything else on it, nor one that holds what must be kept)
             if (how == Removal.WholeDisk)
             {
                 report(200, L.T("Erasing the disk..."));
                 // (as before an install on the whole disk: nothing of its volumes may land on the one that is made)
-                foreach (PartitionInfo p in now.Partitions) Native.FlushAndDismount(disk.Number, p);
-                Disks.Clear(disk.Number);
+                foreach (PartitionInfo p in disk.Partitions) pin.FlushAndDismount(p);
+                Disks.Clear(pin);
+                pin.Stage = ChangedDeleted;
+                At("removed");
                 System.Threading.Thread.Sleep(1500);
-                bool mbr = RemovalMbr(place, now.Size);
-                if (mbr) Disks.InitializeMbr(disk.Number);
-                else Disks.InitializeGpt(disk.Number);
+                bool mbr = RemovalMbr(place, disk.Size);
+                if (mbr) Disks.InitializeMbr(pin);
+                else Disks.InitializeGpt(pin);
                 report(600, L.T("Creating an empty partition for Windows..."));
                 // (the label of the new volume, which is written to the disk)
                 // Translators: the name of a drive of Windows (its volume label, exFAT on a USB drive): at most 11 characters
                 string label = L.T("Data");
-                char letter = Disks.MakeDataVolume(disk.Number, label, place == Place.Usb ? "exFAT" : "NTFS", mbr);
+                char letter = Disks.MakeDataVolume(pin, label, place == Place.Usb ? "exFAT" : "NTFS", mbr);
                 Disks.Refresh(disk.Number);
                 Log.Line("uninstall: whole " + (place == Place.Usb ? "USB drive " : "disk ") + disk.Number + " -> " + letter + ": (" +
                          (mbr ? "MBR" : "GPT") + ")");
                 return L.F("The disk is empty and Windows sees it as {0}:.", letter);
             }
             report(200, L.T("Deleting the Hades partitions..."));
-            Disks.Delete(disk.Number, storage.Number, storage.Offset);
-            Disks.Delete(disk.Number, system.Number, system.Offset);
+            Disks.Delete(pin, storage.Number, storage.Offset);
+            pin.Stage = ChangedDeleted;
+            Disks.Delete(pin, system.Number, system.Offset);
+            At("removed");
             // the volume that gets the room back, as Windows numbers it now
             if (before != null)
             {
                 PartitionInfo meant = before;
                 before = null;
-                foreach (DiskInfo d in Disks.List())
-                    if (d.Number == disk.Number)
-                        foreach (PartitionInfo p in d.Partitions)
-                            if (p.Offset == meant.Offset && p.Size == meant.Size && p.Letter == meant.Letter) before = p;
+                foreach (PartitionInfo p in pin.Now().Partitions)
+                    if (p.Offset == meant.Offset && p.Size == meant.Size && p.Letter == meant.Letter) before = p;
             }
             if (before == null)
             {
@@ -582,8 +662,8 @@ namespace Hades.Installer
             }
             report(600, L.F("Giving the space back to {0}:...", before.Letter));
             long least, most;
-            Disks.SupportedSize(disk.Number, before.Number, out least, out most);
-            if (most > before.Size) Disks.Resize(disk.Number, before.Number, most);
+            Disks.SupportedSize(pin, before.Number, before.Offset, out least, out most);
+            if (most > before.Size) Disks.Resize(pin, before.Number, before.Offset, most);
             Disks.Refresh(disk.Number);
             Log.Line("uninstall: " + before.Letter + ": " + before.Size + " -> " + most);
             string size = Words.Size(Math.Max(most, before.Size));

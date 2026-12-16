@@ -62,6 +62,11 @@ namespace Hades.Installer
         public int BusType;
         public bool IsBoot, IsSystem, IsOffline, IsReadOnly;
         public int PartitionStyle; // 0: none (raw), 1: MBR, 2: GPT
+        // Where Windows opens the disk itself (MSFT_Disk.Path, "\\?\..."): it names this disk, while its number is only the one
+        // that it has now and can pass to another disk (DiskPin)
+        public string Path = "";
+        // What identifies its partition table: the GUID of a GPT disk or the signature of an MBR disk (Disks.TableId)
+        public string TableId = "";
         public List<PartitionInfo> Partitions = new List<PartitionInfo>();
         public List<VolumeInfo> Volumes = new List<VolumeInfo>();
         public string Excluded; // why it is not offered; null when it is
@@ -72,7 +77,23 @@ namespace Hades.Installer
         public bool SameAs(DiskInfo other)
         {
             return other != null && Number == other.Number && UniqueId == other.UniqueId && Serial == other.Serial &&
-                   Size == other.Size && BusType == other.BusType && Name == other.Name;
+                   Size == other.Size && BusType == other.BusType && Name == other.Name && Path == other.Path;
+        }
+
+        // Its partition table as it was when it was listed: the same style, identifier and partitions (where each starts, how
+        // long it is and its type), and so the disk that the person saw when they chose it. (Not in SameAs: erasing a disk
+        // changes its table, not which disk it is.)
+        public bool SameTable(DiskInfo other)
+        {
+            if (other == null || PartitionStyle != other.PartitionStyle || TableId != other.TableId ||
+                Partitions.Count != other.Partitions.Count)
+                return false;
+            for (int i = 0; i < Partitions.Count; ++i)
+            {
+                PartitionInfo a = Partitions[i], b = other.Partitions[i];
+                if (a.Number != b.Number || a.Offset != b.Offset || a.Size != b.Size || a.GptType != b.GptType) return false;
+            }
+            return true;
         }
 
         public string BusName

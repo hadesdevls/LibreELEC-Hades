@@ -37,6 +37,8 @@ namespace Hades.Installer
             if (args.Length >= 2 && (test == "--capture" || test == "--captura"))
                 return SelfTest.Capture(args[1], args.Length > 2 ? args[2] : null);
             if (args.Length >= 3 && (test == "--vhd-test" || test == "--prueba-vhd")) return VhdTest.Run(args[1], args[2]);
+            // (the disk that was chosen leaves while it is worked on, and another takes its number)
+            if (args.Length >= 3 && test == "--vhd-swap-test") return VhdTest.RunSwaps(args[1], args[2], args.Length > 3 ? args[3] : null);
             if (args.Length >= 4 && (test == "--simulate-update" || test == "--simular-actualizar"))
             {
                 // after the three that are needed, in any order: "internal" (a disk inside the PC), "diagnostics",
@@ -123,7 +125,7 @@ namespace Hades.Installer
 
         // The words of the tests, which only LibreELEC-Hades-Installer-tests.exe takes
         static readonly string[] TestWords = { "--selftest", "--autoprueba", "--capture", "--captura", "--capture-restart",
-                                               "--vhd-test", "--prueba-vhd", "--simulate-update", "--simular-actualizar",
+                                               "--vhd-test", "--prueba-vhd", "--vhd-swap-test", "--simulate-update", "--simular-actualizar",
                                                "--simulate-secureboot", "--simulate-update-secureboot", "--make-test-image" };
 #endif
     }
