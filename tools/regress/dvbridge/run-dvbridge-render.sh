@@ -1944,15 +1944,17 @@ stage_llhdr10plus() {
 
 # Which trim block of the Dolby Vision metadata the trim pass takes for a display (trims_test.c, issue #54): a level 2
 # block for the display's peak first; else a level 8 block (content mapping v4.0) for it, its target from the level 10
-# block of its index or from the published predefined targets; a target known neither way, two level 2 blocks for one
-# target and another display's block taken by none; of several level 8 blocks for the display the first, whatever
-# their primaries (as a licensed decoder, 2.0); no level 2 block in metadata of content mapping v4.0; level 1 with level
+# block of its index or from the published predefined targets; a target known neither way, two level 2 blocks either
+# side of the display's peak and another display's block taken by none; of two level 2 blocks for one target and of
+# several level 8 blocks for the display the first, whatever their primaries (as a licensed decoder, 2.0); no level 2
+# block in metadata of content mapping v4.0; level 1 with level
 # 3 as the mapping takes it, a minimum below 0 taken as 0 (dvbridge_level1_effective()). What the codes of a
 # block mean (level 2 over the whole of PQ, level 8 with twice the range over black to the target), and the reference
 # of the pass against what a licensed decoder made of the same blocks at 100, 1000 and 1202 cd/m2
 # (trims_core_points.h). Mutants of dvbridge_trim_select() (level 8 never taken, level 8 before level 2, level 10 not
 # read, level 2 taken in content mapping v4.0, two level 8 blocks for the display taken as none, the nearest of them
-# taken), of dvbridge_level1_effective() (a minimum below 0 refusing the block) and of dvbridge_trims.h (level 8 read as
+# taken, two level 2 blocks for one target taken as none, the last of them taken), of dvbridge_level1_effective() (a
+# minimum below 0 refusing the block) and of dvbridge_trims.h (level 8 read as
 # level 2, the reference in linear light) must each fail some check. Then the GLSL of the pass drawn by libplacebo on
 # zink (trims_gpu_test.c)
 # against that reference, HDR10, Low-Latency and SDR, levels 2 and 8; two mutants of the GLSL (the range of level 8
@@ -1980,6 +1982,7 @@ stage_trims() {
   # <mutant>:<file under tools/dvbridge>:<test (t: trims_test, g: trims_gpu_test)>
   for m in no-l8:dvbridge_placebo.c:t l8-first:dvbridge_placebo.c:t no-l10:dvbridge_placebo.c:t \
            cm40-l2:dvbridge_placebo.c:t l8-tie-none:dvbridge_placebo.c:t l8-nearest:dvbridge_placebo.c:t \
+           l2-tie-none:dvbridge_placebo.c:t l2-tie-last:dvbridge_placebo.c:t \
            l3-min-refused:dvbridge_placebo.c:t l8-as-l2:dvbridge_trims.h:t linear:dvbridge_trims.h:t \
            glsl-range:dvbridge_trims.h:g glsl-chroma-pq:dvbridge_trims.h:g chroma-sdr-only:dvbridge_trims.h:g; do
     name=${m%%:*}; file=${m#*:}; test=${file#*:}; file=${file%%:*}

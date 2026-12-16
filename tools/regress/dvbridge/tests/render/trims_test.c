@@ -6,9 +6,10 @@
 // (dvbridge_trim_select(), dvbridge_placebo.c): a level 2 block for the display's peak first; where there is none, a
 // level 8 block (content mapping v4.0) whose target is that peak, the target read from the level 10 block of its
 // index or, without one, from the predefined targets that are published (dvbridge_trim_l8_preset_nits()); a target
-// known neither way, two level 2 blocks for one target and a block for another display taken by none; of several
-// level 8 blocks for the display (within one code), the first in the order of the metadata, whatever their primaries
-// and not the nearest (as a licensed decoder took them, measured in 2.0); in metadata of content mapping v4.0 (a level
+// known neither way, two level 2 blocks either side of the display's peak and a block for another display taken by
+// none; of two level 2 blocks for one target, the first in the order of the metadata; of several level 8 blocks for
+// the display (within one code), the first, whatever their primaries and not the nearest (as a licensed decoder took
+// them, measured in 2.0); in metadata of content mapping v4.0 (a level
 // 254 block) no level 2 block, as a licensed decoder takes none there. The metadata are made here with FFmpeg's
 // av_dovi_metadata_alloc(), a level 1 block and the trim blocks of each case; nothing is drawn.
 // 2. What the codes of a block mean (dvbridge_trim_decode()): level 2 as ETSI TS 103 572 (4) to (8) give them, over
@@ -46,7 +47,7 @@ static void Check(int ok, const char* what)
 // a block of the case: its level (2, 8, 10, or 254: the metadata are of content mapping v4.0), the target (level 2:
 // its target_max_PQ as cd/m2; levels 8 and 10: target_display_index), level 10's maximum and minimum (cd/m2; a maximum
 // of 0 writes a maximum code at or below the minimum's) and the first code of the five trims (the others 2048); a
-// level 10 block's maximum as a code where max_code is not 0
+// level 10 block's maximum, or a level 2 block's target, as a code where max_code is not 0
 struct block
 {
   int level;
@@ -84,7 +85,7 @@ static AVDOVIMetadata* Make(const struct the_case* c, size_t* size)
     e->level = (uint8_t)b->level;
     if (b->level == 2)
     {
-      e->l2.target_max_pq = (uint16_t)dvbridge_trim_pq12((double)b->target);
+      e->l2.target_max_pq = b->max_code ? (uint16_t)b->max_code : (uint16_t)dvbridge_trim_pq12((double)b->target);
       e->l2.trim_slope = (uint16_t)b->slope;
       e->l2.trim_offset = e->l2.trim_power = e->l2.trim_chroma_weight = e->l2.trim_saturation_gain = 2048;
       e->l2.ms_weight = 2048;
@@ -291,8 +292,18 @@ int main(void)
       {"l8-near-before-exact", 1000,
        {{10, 20, 0, 0.005, 0, 3078}, {10, 21, 0, 0.005, 0, 3079}, {8, 20, 0, 0, 2500}, {8, 21, 0, 0, 2600}},
        1, 8, 2500, 2},
-      // two level 2 blocks for one target: none, as before (not measured on the decoder)
-      {"l2-tie", 1000, {{2, 1000, 0, 0, 2100}, {2, 1000, 0, 0, 2200}}, 0, 0, 0, 2},
+      // two level 2 blocks for one target: the first, in either order, as the licensed decoder took them (measured
+      // in 2.0 at 100, 1000 and 1202 cd/m2; until 2.0: none), also one code under the peak (3079 for 1000 cd/m2)
+      {"l2-same-target-first", 1000, {{2, 1000, 0, 0, 2100}, {2, 1000, 0, 0, 2200}}, 1, 2, 2100, 2},
+      {"l2-same-target-first-swapped", 1000, {{2, 1000, 0, 0, 2200}, {2, 1000, 0, 0, 2100}}, 1, 2, 2200, 2},
+      {"l2-near-twice-first", 1000, {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3078}}, 1, 2, 2100, 2},
+      // ... and a block at the peak goes before them
+      {"l2-near-twice-then-exact", 1000,
+       {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3078}, {2, 0, 0, 0, 2300, 3079}}, 1, 2, 2300, 3},
+      // two either side of the peak, one code each: none (not measured on the decoder), whatever follows them
+      {"l2-either-side", 1000, {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3080}}, 0, 0, 0, 2},
+      {"l2-either-side-then-first-again", 1000,
+       {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3080}, {2, 0, 0, 0, 2300, 3078}}, 0, 0, 0, 3},
       // a level 8 block for another display only: none
       {"l8-other", 2000, {{8, 48, 0, 0, 2300}}, 0, 0, 0, 1},
       // the neutral block: found, nothing to draw

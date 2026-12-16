@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:35:51 +0000
+Subject: [PATCH] [Hades][DVBridge] Trims: of two level 2 blocks for the
+ display, the first
+
+Two level 2 blocks for the same target display gave no trim pass. A
+licensed decoder, measured at 100, 1000 and 1202 cd/m2 with two such
+blocks in either order, applies the first alone: its tone tables were
+those of the first block, bit for bit. The pass now does the same. Two
+blocks either side of the display's peak, one code each, still give
+none (not measured).
+
+The same measurement settles which maximum the decoder's blend of
+level 8 trims towards a neutral block uses: the source_max_PQ of the
+metadata, not the level 1 maximum. The comment says so; the pass does
+not blend.
+
+Tested with the regress stage trims: two blocks for one target in both
+orders and one code under the peak, two either side, and two mutants
+(none taken, the last taken).
+---
+ tools/dvbridge/dvbridge_placebo.c |  6 ++++--
+ tools/dvbridge/dvbridge_trims.h   | 10 ++++++++--
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 1ffda108c4dd32223f96e86b6f8e1e402e5f4360..4ce7f28c65c12110548e6443110e8c1df4f9ac1d 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -644,9 +644,11 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+             best = i;
+             best_distance = distance;
+             tie = false;
+-        } else if (distance == best_distance) {
+-            tie = true; /* two blocks of one target, or of the codes either side of it: no pass */
++        } else if (distance == best_distance && target != av_dovi_get_ext(m, best)->l2.target_max_pq) {
++            tie = true; /* two blocks of the codes either side of it: no pass */
+         }
++        /* (two blocks of one target: the first in the order of the metadata, as a licensed decoder takes them,
++         * dvbridge_trims.h) */
+     }
+     /* Hades: where no level 2 block is for the display, a level 8 one (content mapping v4.0), its target from the
+      * level 10 block of its index or from the predefined targets that are published (dvbridge_trims.h); the same
+diff --git a/tools/dvbridge/dvbridge_trims.h b/tools/dvbridge/dvbridge_trims.h
+index 1284266af4c7260b612c13bbb950dbee44e74521..2f8c008c3973ae5d1f3c7639b6eb7f02829cb44b 100644
+--- a/tools/dvbridge/dvbridge_trims.h
++++ b/tools/dvbridge/dvbridge_trims.h
+@@ -53,13 +53,19 @@
+  * and that "operational details about use and selection of metadata sets are not part of this
+  * document"), so a pass is used only for the display it was made for: the block whose target_max_PQ
+  * is the display's peak in 12-bit PQ, to within one code (what the rounding of a peak in cd/m2 to a
+- * code is). With no such block the picture is mapped as it was before, bit for bit. (The licensed decoder applied a
++ * code is). With no such block the picture is mapped as it was before, bit for bit. Of two level 2 blocks of that one
++ * target, the first in the order of the metadata, as the licensed decoder took them (measured in 2.0 at 100, 1000 and
++ * 1202 cd/m2, in either order: its tables were those of the first block alone, bit for bit; until 2.0 none); of two
++ * either side of the peak, one code each, none (not measured). (The licensed decoder applied a
+  * single level 2 block in full while it mapped to 1202 cd/m2 whether the block was for 1202 or for 4000 cd/m2. Of
+  * level 8 blocks, measured in 2.0 with blocks for 100, 600, 1000 and 2000 cd/m2, alone and together in several
+  * orders, mapped to 100, 1000 and 1202 cd/m2: it took the block for its target whatever the others were; with none
+  * for it, a blend of the two nearest either side of its target, linear in 12-bit PQ, with a neutral block at the
+  * source's maximum as one of the two where only one side had a block (4000 cd/m2 in those pictures, their level 1
+- * maximum too: which of the two, not verified); with every block above its target, the lowest in full; the order of
++ * maximum too; measured again in 2.0 with the two apart, 4000 and 1000 cd/m2 either way: the source_max_PQ of the
++ * metadata, with which their level 6 block moved, and not the level 1 maximum; with the target above the source's
++ * maximum, the nearest block under the target in full, that neutral block one of them, and a block at the source's
++ * maximum before it); with every block above its target, the lowest in full; the order of
+  * blocks of different targets changed nothing. That blend of slope, offset and power, with (1') below on the
+  * decoder's own black, gave its tone table to within 1.3 codes of 12-bit PQ (rms) at all three targets. With two
+  * series of content mapping v4.0 mastered at 1000 cd/m2, whose one level 8 block is for 100 cd/m2, its tone table at
