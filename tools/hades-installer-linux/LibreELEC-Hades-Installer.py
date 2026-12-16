@@ -1193,20 +1193,20 @@ def _part_at(dir_fd, name):
         return None
 
 
-def download_file(url, size, sha256, dest, opener=http_range, progress=None, tries=5):
+def download_file(url, size, sha256, dest, opener=http_range, progress=None, tries=5, dir_fd=None):
     '''The file at url into dest, only when it has size bytes and that SHA-256: it comes into dest + ".part" (a part
     left by an earlier run, no larger than size, is continued with a Range), is written to the drive, read back and
     checked, and only then renamed to dest. A connection that is lost is tried again from where it stopped, up to tries
     requests; a file made of pieces that does not match is downloaded once more from its first byte. The part is only
     ever a plain file with one name in the folder of dest, the folder that was opened first whatever its name leads to
-    later: a part that is made is made new there (never a name that is there already), and a part that is there is
-    continued only when it is a plain file with one name, opened without following a link (a link, a device or a file
-    with other names is never written, nor truncated: Stop, and nothing of it is touched). Raises NetError, Missing,
-    Untrusted or Stop.'''
+    later (dir_fd, the folder of dest that the caller opened already, else the folder of dest opened here): a part that
+    is made is made new there (never a name that is there already), and a part that is there is continued only when it
+    is a plain file with one name, opened without following a link (a link, a device or a file with other names is
+    never written, nor truncated: Stop, and nothing of it is touched). Raises NetError, Missing, Untrusted or Stop.'''
     folder, name = os.path.split(os.path.abspath(dest))
     part = name + '.part'
     refused = F('{0} is there already and is not that file: move it away first.', os.path.join(folder, part))
-    dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    dfd = dir_fd if dir_fd is not None else os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         whole_again = False
         for attempt in range(tries):
@@ -1282,7 +1282,8 @@ def download_file(url, size, sha256, dest, opener=http_range, progress=None, tri
             os.remove(part, dir_fd=dfd)
         raise Untrusted(f'{shown(url)}: what came is not the file of the signed list (its SHA-256 differs)')
     finally:
-        os.close(dfd)
+        if dir_fd is None:
+            os.close(dfd)
 
 
 # ------------------------------------------------------------------------------------------------------- drives
@@ -5398,15 +5399,44 @@ def _copy_checked(src, dest, size, sha256):
     os.replace(part, dest)
 
 
-def _write_small(path, data):
+def _write_small(path, data, dir_fd=None):
+    '''data into path whole: into path + ".part", made new (never a name that is there already, nor through a link),
+    written to the drive and only then renamed to path (a link of that name is replaced, never followed). With dir_fd,
+    path is a name in the folder open at dir_fd (the folder that was opened, whatever its name leads to now); without,
+    the folder of path is opened once for both names.'''
+    if dir_fd is None:
+        folder, name = os.path.split(os.path.abspath(path))
+        dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            return _write_small(name, data, dfd)
+        finally:
+            os.close(dfd)
     part = path + '.part'
-    if os.path.lexists(part):
-        os.remove(part)
-    with open(part, 'xb') as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(part, path)
+    if _part_at(dir_fd, part) is not None:
+        os.remove(part, dir_fd=dir_fd)
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dir_fd)
+    try:
+        _write_all(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(part, path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+def _there_already(dir_fd, name, size, sha256):
+    '''What name is in the folder open at dir_fd: None where there is no such name; True where it is a plain file of size
+    bytes and that SHA-256, opened without following a link; False where something else is there (a link, also one
+    that leads to that file, a folder, a device or another file), and nothing of it is touched.'''
+    if _part_at(dir_fd, name) is None:
+        return None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode) and sha256_fd(fd) == (sha256, size)
+    finally:
+        os.close(fd)
 
 
 def place_update(storage, tar, v, remove_others):
@@ -5910,34 +5940,45 @@ def command_download(args):
         say(F('{0} is not the newest release. Going back to it is not verified to keep everything that a newer '
               'release saved: settings that only a newer release knows may be lost or ignored.', r["version"]))
     dest = os.path.join(folder, f['name'])
-    if os.path.exists(dest):
-        got, n = sha256_file(dest)
-        if n == f['size'] and got == f['sha256']:
+    # (the folder is opened once: the download and the signed files next to it go into that folder, whatever its name
+    # leads to later, and never through a link)
+    try:
+        dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        raise Stop(F('{0} is not a folder that can be written.', folder)) from None
+    try:
+        there = _there_already(dfd, f['name'], f['size'], f['sha256'])
+        if there:
             say(F('{0} is there already, whole.', dest))
-        else:
+        elif there is not None:
             raise Stop(F('{0} is there already and is not that file: move it away first.', dest))
-    else:
-        say(F('Downloading {0} ({1})...', f["name"], human(f["size"])))
-        bar = Progress()
-        try:
-            download_file(f['url'], f['size'], f['sha256'], dest,
-                          progress=lambda done, total: bar(T('Downloading: {0}% ({1} / {2})'),
-                                                           done, total))
-        except KeyboardInterrupt:
-            raise Stop(T('Stopped. What came is kept: run the same download again to go on from there.'))
-        except (NetError, Missing, Untrusted, OSError) as e:
-            raise Stop(F('The download failed: {0}', e))
-    # (what vouches for it, next to it: the list of releases or the manifest, and the policy that gave the keys)
-    keep = []
-    if catalog_pair is not None:
-        keep.append((RELEASES_NAME, catalog_pair))
-    if manifest_pair is not None and manifest is not None and manifest['release']['file']['name'] == f['name']:
-        keep.append((MANIFEST_NAME, manifest_pair))
-    if policy_pair is not None:
-        keep.append((POLICY_NAME, policy_pair))
-    for name, pair in keep:
-        _write_small(os.path.join(folder, name), pair[0])
-        _write_small(os.path.join(folder, name + '.sig'), pair[1])
+        else:
+            say(F('Downloading {0} ({1})...', f["name"], human(f["size"])))
+            bar = Progress()
+            try:
+                download_file(f['url'], f['size'], f['sha256'], dest,
+                              progress=lambda done, total: bar(T('Downloading: {0}% ({1} / {2})'),
+                                                               done, total), dir_fd=dfd)
+            except KeyboardInterrupt:
+                raise Stop(T('Stopped. What came is kept: run the same download again to go on from there.'))
+            except (NetError, Missing, Untrusted, OSError) as e:
+                raise Stop(F('The download failed: {0}', e))
+        # (what vouches for it, next to it: the list of releases or the manifest, and the policy that gave the keys)
+        keep = []
+        if catalog_pair is not None:
+            keep.append((RELEASES_NAME, catalog_pair))
+        if manifest_pair is not None and manifest is not None and manifest['release']['file']['name'] == f['name']:
+            keep.append((MANIFEST_NAME, manifest_pair))
+        if policy_pair is not None:
+            keep.append((POLICY_NAME, policy_pair))
+        for name, pair in keep:
+            for n, data in ((name, pair[0]), (name + '.sig', pair[1])):
+                try:
+                    _write_small(n, data, dfd)
+                except OSError as e:
+                    raise Stop(F('{0} cannot be written. {1}', os.path.join(folder, n), e.strerror or str(e))) from None
+    finally:
+        os.close(dfd)
     log(f'download: {r["version"]} ({f["name"]}, {f["size"]} bytes, SHA-256 {f["sha256"]}) into {folder}, with ' +
         (', '.join(name for name, _ in keep) or 'nothing signed next to it'))
     say(F('Done: {0}, its size and SHA-256 those of the signed list.', dest))
@@ -7299,6 +7340,49 @@ def selftest_download(t):
                 os.remove(x)
     t.check('a part of a download that is a link, or a file with another name, is not written nor removed: the download '
             'stops and says so' + (f' (wrong: {", ".join(wrong)})' if wrong else ''), not wrong)
+    # the folder of a download opened once (download): once open, its name swapped for a link to another folder; the
+    # download and the signed files next to it still go into the folder that was opened, and nothing into the other
+    real, moved, other = os.path.join(d, 'real'), os.path.join(d, 'moved'), os.path.join(d, 'other')
+    os.mkdir(real)
+    os.mkdir(other)
+    dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.rename(real, moved)
+        os.symlink(other, real)
+        calls.clear()
+        download_file('https://github.com/x/f.tar', len(content), sha, os.path.join(real, 'f.tar'), opener(), tries=2,
+                      dir_fd=dfd)
+        _write_small('list.json', b'{"signed": 1}', dfd)
+        _write_small('list.json.sig', b'sig', dfd)
+        ok = (sorted(os.listdir(moved)) == ['f.tar', 'list.json', 'list.json.sig'] and not os.listdir(other) and
+              open(os.path.join(moved, 'list.json'), 'rb').read() == b'{"signed": 1}')
+        # a link at the name of a signed file is replaced, never followed; a part of it there, a link too, is removed
+        os.remove(os.path.join(moved, 'list.json'))
+        os.symlink(witness, os.path.join(moved, 'list.json'))
+        os.symlink(witness, os.path.join(moved, 'list.json.sig.part'))
+        _write_small('list.json', b'new', dfd)
+        _write_small('list.json.sig', b'new sig', dfd)
+        ok = (ok and open(witness, 'rb').read() == b'twenty bytes kept ok' and
+              not os.path.islink(os.path.join(moved, 'list.json')) and
+              open(os.path.join(moved, 'list.json'), 'rb').read() == b'new' and
+              sorted(os.listdir(moved)) == ['f.tar', 'list.json', 'list.json.sig'])
+        # is it there already: the file itself, nothing there, a link to that same file, another file, a folder
+        os.symlink(os.path.join(moved, 'f.tar'), os.path.join(moved, 'link.tar'))
+        _write(os.path.join(moved, 'other.tar'), content[:-1] + bytes([content[-1] ^ 1]))
+        os.mkdir(os.path.join(moved, 'dir.tar'))
+        there = [_there_already(dfd, n, len(content), sha) for n in ('f.tar', 'none.tar', 'link.tar', 'other.tar',
+                                                                     'dir.tar')]
+        ok = ok and there == [True, None, False, False, False]
+    finally:
+        os.close(dfd)
+    t.check('download: the folder is opened once, and the download and the signed files next to it go into that folder '
+            'even when its name leads to another one later; a link at the name of a signed file is replaced, never '
+            'followed; a file is there already only when it is that file itself, not a link to it', ok)
+    with open(os.path.abspath(__file__), encoding='utf-8') as f:
+        body = f.read().split('\ndef command_download(', 1)[1].split('\ndef ', 1)[0]
+    t.check('download writes only into the folder that it opened once: the file, and each signed file next to it',
+            "there = _there_already(dfd, f['name']," in body and 'dir_fd=dfd)' in body and
+            '_write_small(n, data, dfd)' in body and 'os.path.exists(' not in body and 'sha256_file(' not in body)
     shutil.rmtree(d)
 
 
