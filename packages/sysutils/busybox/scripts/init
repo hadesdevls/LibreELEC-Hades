@@ -1359,6 +1359,7 @@ hades_sb_proof() {
   if hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" check-kept "$UPDATE_ROOT" "$UPDATE_TAR"; then
     StopProgress "done"
     hades_sb_say "$(tail -n 1 "$log")"
+    hades_update_used
     return 0
   fi
   StopProgress "FAILED"
@@ -1378,8 +1379,105 @@ hades_sb_proof() {
 # off) installs any update, as LibreELEC does. With Secure Boot, hades_sb_proof decides, and takes only a signed one.
 # 1: not installed (said on the screen and in the kernel log).
 HADES_UPDATE_STATE=/storage/.cache/hades-update
+# (what the client keeps of the trust of the channel, the yes to going back to an older release and the copies of the
+# settings kept before updates: outside /storage/.cache, which LibreELEC's backups hold and its restore removes)
+HADES_UPDATE_TRUST=/storage/.hades-update
 hades_update_say() {
   echo "hades-update: $1" >/dev/kmsg 2>/dev/null
+}
+
+# An approval and a yes to going back are for one update: used once it is let through (by hades_update_gate or
+# hades_sb_proof), whatever comes of it next
+hades_update_used() {
+  rm -f "$HADES_UPDATE_STATE/approved-update.json"
+  [ -L "$HADES_UPDATE_TRUST" ] || rm -f "$HADES_UPDATE_TRUST/rollback.json"
+}
+
+# The system of an update, once it is mounted at /update and before anything of it is run: does it keep the update
+# channel of this system? Its channel, the release serial that the channel signed for it, its client (and the Python to
+# run it) and the root keys that this system trusts ("hades_update.py check-incoming", by the client of the system that
+# runs, on a copy of those few files: the chroot of hades_in_sysroot does not see /update). An update signed by the channel
+# that does not keep it (a publication gone wrong) is not installed; nor is a release that the channel has withdrawn.
+# An update approved on this system (not signed) that does not keep it is installed, as approved, and the screen and the
+# kernel log say what it lacks. With "any" (as in LibreELEC), nothing is checked. 1: not installed.
+hades_update_incoming() {
+  local log="$UPDATE_ROOT/.tmp/hades-incoming.log" dir="$UPDATE_ROOT/.tmp/incoming" ch=usr/share/hades/update f rc
+  if ! hades_sb_installed && [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
+    return 0
+  fi
+  if [ ! -x /sysroot/usr/bin/python3 ] || [ ! -f "/sysroot$HADES_UPDATE_CLIENT" ]; then
+    hades_update_say "the system of the update was not checked: this system has no client of the update channel"
+    return 0
+  fi
+  rm -rf "$dir"
+  mkdir -p "$dir/$ch/keys" "$dir/$ch/roots" || return 0
+  # (regular files only, never a link, and only their first 64 KiB: what the channel reads of them is far less)
+  for f in /update/$ch/channel.conf /update/$ch/release-serial /update/$ch/keys/*.pub /update/$ch/roots/*.pub; do
+    [ -f "$f" ] && [ ! -L "$f" ] && dd if="$f" of="$dir${f#/update}" bs=65536 count=1 2>/dev/null
+  done
+  # (its client, and the Python to run it, as an empty mark: what the check asks is whether they are there)
+  if [ -x /update/usr/bin/python3 ] && [ -f "/update$HADES_UPDATE_CLIENT" ] && [ ! -L "/update$HADES_UPDATE_CLIENT" ]; then
+    mkdir -p "$dir${HADES_UPDATE_CLIENT%/*}" && : >"$dir$HADES_UPDATE_CLIENT"
+  fi
+  rm -f "$log"
+  hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" check-incoming "$dir" "$UPDATE_ROOT" \
+    "$(basename "$UPDATE_FILENAME")"
+  rc=$?
+  rm -rf "$dir"
+  if [ $rc = 0 ]; then
+    if grep -q '^hades_update: warning: ' "$log" 2>/dev/null; then
+      echo ""
+      grep '^hades_update: warning: ' "$log" | sed 's/^hades_update: warning: /Warning: /'
+      echo "It is installed as it was approved on this system."
+      echo ""
+      grep '^hades_update: warning: ' "$log" | while read -r f; do hades_update_say "${f#hades_update: }"; done
+    else
+      hades_update_say "$(tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //')"
+    fi
+    return 0
+  fi
+  echo ""
+  if [ -f "$log" ]; then
+    grep '^hades_update: problem: ' "$log" | sed 's/^hades_update: problem: //'
+  fi
+  echo ""
+  echo "The update was not installed: its system would not keep the update channel of LibreELEC Hades,"
+  echo "or it is a release that the channel has withdrawn."
+  echo ""
+  hades_update_say "not installed: $(tail -n 1 "$log" 2>/dev/null | sed -e 's/^hades_update: //' -e 's/^not installed: //')"
+  hades_update_result incompatible 0 "The update was not installed: $(tail -n 1 "$log" 2>/dev/null | sed -e 's/^hades_update: //' -e 's/^not installed: //')"
+  return 1
+}
+
+# A copy of the settings before the system is replaced, with Kodi stopped ("hades_update.py backup", by the Python of
+# the system that runs: LibreELEC's backup, which System > Backup > Restore puts back, without the thumbnails, in
+# $HADES_UPDATE_TRUST/backups; the two newest are kept). Made only when the storage keeps, besides it, the room that
+# hades_update_flash needs next (a copy of KERNEL and SYSTEM of before, and 16 MiB); without that room, or when it fails,
+# the update goes on without it, as before 2.0, and the screen, the kernel log and then Kodi say so. Off with the setting
+# "Keep a copy of the settings before an update" ("no" in $HADES_UPDATE_STATE/backup-before-update).
+hades_update_backup() {
+  local log=/tmp/hades-update-backup.log reserve
+  if [ "$(cat "$HADES_UPDATE_STATE/backup-before-update" 2>/dev/null)" = no ]; then
+    hades_update_say "no copy of the settings before the update: turned off in the settings"
+    return 0
+  fi
+  if [ ! -x /sysroot/usr/bin/python3 ] || [ ! -f "/sysroot$HADES_UPDATE_CLIENT" ] || [ -L "$HADES_UPDATE_TRUST" ]; then
+    hades_update_say "no copy of the settings before the update: this system cannot make one"
+    return 0
+  fi
+  reserve=$(( OLD_KERNEL + OLD_SYSTEM + 16 * 1024 * 1024 ))
+  rm -f "$log"
+  StartProgress spinner "Keeping a copy of the settings... "
+  hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" backup "$reserve"
+  if grep -q '^hades_update: a copy of the settings is kept in ' "$log" 2>/dev/null; then
+    StopProgress "done"
+  else
+    StopProgress "not made"
+    tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //'
+    echo "The update goes on."
+  fi
+  hades_update_say "$(tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //')"
+  return 0
 }
 
 hades_update_gate() {
@@ -1405,8 +1503,8 @@ hades_update_gate() {
        "$HADES_UPDATE_STATE/approved-update.json" "$@"; then
     StopProgress "done"
     hades_update_say "$(tail -n 1 "$log" | sed 's/^hades_update: //')"
-    # (an approval is for one update: used now)
-    rm -f "$HADES_UPDATE_STATE/approved-update.json"
+    # (an approval, and a yes to going back, is for one update: used now)
+    hades_update_used
     return 0
   fi
   StopProgress "FAILED"
@@ -1949,6 +2047,13 @@ check_update() {
     fi
   fi
 
+  # Hades: the system of the update keeps the update channel (hades_update_incoming)
+  if ! hades_update_incoming; then
+    do_cleanup
+    StartProgress countdown "Normal startup in 30s... " 30 "NOW"
+    return 0
+  fi
+
   # get sizes
   FLASH_FREE=$(df /flash/ | awk '/[0-9]%/{print $4}')
   FLASH_FREE=$(( $FLASH_FREE * 1024 ))
@@ -1994,6 +2099,9 @@ check_update() {
     StartProgress countdown "Normal startup in 30s... " 30 "NOW"
     return 0
   fi
+
+  # Hades: a copy of the settings, just before the boot partition is written (hades_update_backup)
+  hades_update_backup
 
   # all ok, update
   if [ -b "/$IMAGE_KERNEL" ]; then
