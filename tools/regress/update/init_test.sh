@@ -27,6 +27,7 @@
 #     read taken for the same;
 #   - hades_sb_missing and the gate: a boot partition with only some of the files of Secure Boot gets no update (nothing
 #     asked of the client, the update left in the folder, what is missing said); all three, or none, as before;
+#   - hades_update_incoming: a folder for the check that cannot be made stops the update (never a check skipped);
 #   - hades_update_folder: an update folder that is a link is refused, and nothing is removed through it, before
 #     anything else of check_update (its do_cleanup removes every name of the folder);
 #   - hades_update_take: only what the archive brings is taken (KERNEL, SYSTEM and their .md5 of before removed first),
@@ -193,6 +194,11 @@ checks() { # the checks, on the init $1
        has result '^incompatible 0 The update was not installed: the system of the update has no client'; echo $?) \
     'incoming: a refusal stops the update, says why, and leaves the result for Kodi'
   ok $([ ! -e "$R/storage/.update/.tmp/incoming" ]; echo $?) 'incoming: the copy removed after a refusal too'
+  setup; chmod 555 "$R/storage/.update/.tmp"; harness hades_update_incoming; chmod 755 "$R/storage/.update/.tmp"
+  ok $(has out 'returned 1' && [ ! -f "$R/calls" ] && has out 'its system could not be checked' &&
+       has result '^other 0 The update was not installed: its system could not be checked' &&
+       has kmsg 'not installed: the system of the update could not be checked'; echo $?) \
+    'incoming: no folder for the check: not installed (the check is never skipped), said, and the result for Kodi'
   # --- hades_update_backup
   setup; echo no > "$R/storage/.cache/hades-update/backup-before-update"; harness hades_update_backup
   ok $([ ! -f "$R/calls" ] && has kmsg 'turned off'; echo $?) 'backup: off with "no"'
@@ -434,6 +440,7 @@ M28|s/^  if \[ -f "\$kept" \] \&\& \[ ! -L "\$kept" \] \&\& /  if [ -f "$kept" ]
 M29|s/ \&\& sum=\$(md5sum <"\$kept" 2>\/dev\/null) \&\&$/ \&\& { sum=$(md5sum <"$kept" 2>\/dev\/null); true; } \&\&/
 M30|s/^  if \[ -n "\$what" \]; then$/  if false; then/
 M31|/^hades_sb_missing() {$/,/^}$/s/^  \[ -n "\$have" \] \&\& echo "\$missing"$/  :/
+M32|s/^  if ! mkdir -p "\$dir\/\$ch\/keys" "\$dir\/\$ch\/roots"; then$/  mkdir -p "$dir\/$ch\/keys" "$dir\/$ch\/roots"; if false; then/
 M33|s/^  if ! hades_update_folder; then$/  if false; then/
 M34|/^hades_update_folder() {$/,/^}$/s/^  \[ -L "\$UPDATE_ROOT" \] || return 0$/  return 0/
 M35|/^hades_update_take() {$/,/^}$/s/^  rm -f /  : rm -f /
