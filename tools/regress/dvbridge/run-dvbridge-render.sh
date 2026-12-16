@@ -1521,7 +1521,13 @@ stage_lutsdr() {
 # picture made of grey bands and of every 10-bit code, its RPU that of profile8.meta with an identity composer and the
 # level 1 of each case (a scene of 381 cd/m2 in a source of 1001 to a display of 2485, 1000 and 600 cd/m2; scenes of
 # 1000 and 4000 cd/m2), against the composition of ETSI GS CCM 001 and the EETF of ITU-R BT.2390 computed apart: every
-# sample within one 12-bit code; the samples that differ, where, and their mean error, said for each case.
+# sample within one 12-bit code; the samples that differ, where, and their mean error, said for each case. Low-Latency
+# with the curve of SMPTE ST 2094-10 Annex B.2 too (issue #54), against that curve computed apart: every sample within
+# one code, and the top 1000 cd/m2 of a 4000 cd/m2 scene kept apart where BT.2390 flattens them (the "spread" lines).
+# Low-Latency brighter than mastered (videoscreen.hadesdvexpand, a choice that is not the most faithful), against its
+# curve computed apart: the scenes it takes up, over either curve, and those it leaves to the curve (under 100 cd/m2,
+# above the peak); every code in order along the fine ramp. Two mutants: the curve of SMPTE ST 2094-10 drawn as BT.2390,
+# and brighter than mastered without its gate.
 stage_llnits() {
   local K L F O v
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -1532,7 +1538,32 @@ stage_llnits() {
   rg_log "$O/llnits.log" gpu nice -n 19 timeout 1800 "$O/t" "$IN/profile8.meta"
   rg_rm "$O/t"
   v=$(rg_pass "$O/llnits.log" '^PASSED: 0 failed$')
-  rg_item llnits "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/llnits.log") checks; $(grep -a -m1 '^summary ll2485-levi' "$O/llnits.log" | cut -c9-170)"
+  rg_item llnits "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/llnits.log") checks; $(grep -a -m1 '^summary ll2485-levi' "$O/llnits.log" | cut -c9-170); $(grep -a '^spread ll1000-4000' "$O/llnits.log" | sed 's/^spread //; s/ cd\/m2: / /; s/ (reference.*//' | tr '\n' ';' | sed 's/;$//')"
+  # the other direction: the curve of SMPTE ST 2094-10 drawn as BT.2390 (a mutant) fails the checks of its cases and
+  # no other
+  local n o
+  if mutant llnits-st2094 "$TS/mut-llnits-st2094-as-bt2390.py" dvbridge_placebo.c &&
+    rg_bridge "$RG_W/mut/llnits-st2094" "$L" "$F" "$TS/llnits_test.c" "$O/m"; then
+    rg_log "$O/m.log" gpu nice -n 19 timeout 1800 "$O/m" "$IN/profile8.meta"
+    n=$(grep -a '^FAIL:' "$O/m.log" | grep -a -c -- '-st2094')
+    o=$(grep -a '^FAIL:' "$O/m.log" | grep -a -c -v -- '-st2094')
+    if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then
+      rg_item llnits-mutant-st2094 PASSED "the curve drawn as BT.2390: caught, $n checks of its cases fail and no other"
+    else rg_item llnits-mutant-st2094 FAILED "the curve drawn as BT.2390: $n checks of its cases fail, $o others"; fi
+  else rg_item llnits-mutant-st2094 FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/llnits-st2094" "$O/m"
+  # ... and brighter than mastered without its gate (every scene taken all the way to the peak): the scene under
+  # 100 cd/m2 is taken up, and only checks of its cases fail
+  if mutant llnits-expand "$TS/mut-llnits-expand-ungated.py" dvbridge_placebo.c &&
+    rg_bridge "$RG_W/mut/llnits-expand" "$L" "$F" "$TS/llnits_test.c" "$O/me"; then
+    rg_log "$O/me.log" gpu nice -n 19 timeout 1800 "$O/me" "$IN/profile8.meta"
+    n=$(grep -a '^FAIL:' "$O/me.log" | grep -a -c -- '-expand')
+    o=$(grep -a '^FAIL:' "$O/me.log" | grep -a -c -v -- '-expand')
+    if grep -a -q '^FAIL: ll1000-dim-st2094-expand2: every sample' "$O/me.log" && [ "$o" = 0 ]; then
+      rg_item llnits-mutant-expand PASSED "brighter than mastered without its gate: caught, $n checks of its cases fail (the scene under 100 cd/m2 among them) and no other"
+    else rg_item llnits-mutant-expand FAILED "brighter than mastered without its gate: $n checks of its cases fail, $o others; the scene under 100 cd/m2 $(grep -a -c '^FAIL: ll1000-dim-st2094-expand2: every sample' "$O/me.log")"; fi
+  else rg_item llnits-mutant-expand FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/llnits-expand" "$O/me"
 }
 
 # Which trim block of the Dolby Vision metadata the trim pass takes for a display (trims_test.c, issue #54): a level 2
