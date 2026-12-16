@@ -2,8 +2,8 @@
 # Copyright (C) 2017-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="pycryptodome"
-PKG_VERSION="4.7.0"
-PKG_SHA256="281cf4b1e4de663e21030f6156a18c180c8b8706b8d1bdd45381b3d97e9332c4"
+PKG_VERSION="4.8.0"
+PKG_SHA256="40bf26ceb4009dd98ffa64b49d78799010b108714b7187adde2bac5c0fce4d51"
 PKG_LICENSE="Unlicense AND BSD-2-Clause AND MIT"
 PKG_SITE="https://pypi.org/project/pycryptodome"
 PKG_URL="https://github.com/Legrandin/${PKG_NAME}/archive/v${PKG_VERSION}.tar.gz"
