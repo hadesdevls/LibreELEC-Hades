@@ -1,0 +1,928 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:57:39 +0000
+Subject: [PATCH] [Hades][Pictures] A JPEG photo with a gain map shown in HDR
+
+A JPEG with a gain map (Ultra HDR, with the gain map's metadata in Adobe's XMP or in ISO 21496-1)
+holds an SDR picture that every viewer shows and a gain map that turns it into its HDR rendition.
+Where HDR10 goes out (the display takes it and HDR is on in the settings) and Kodi is built with
+libultrahdr, the slideshow now shows such a photo as it shows an AVIF or a HEIF of HDR: by the video
+player, from a still of its HDR rendition. Elsewhere, and wherever that rendition cannot be made,
+the slideshow draws the JPEG as before: its SDR picture, the one made for SDR, rather than the HDR
+rendition mapped back to SDR.
+
+pictures/HdrGainMap.h: ScanJpeg() reads the segments before the first scan, never past the bytes
+it is given: the XMP of the gain map (namespace http://ns.adobe.com/hdr-gain-map/1.0/), the APP2
+of ISO 21496-1, and the EXIF orientation. SignalOf() is the rule above. DecodeToPq() has
+libultrahdr apply the whole gain map (the largest boost the file gives; the display maps it) in
+linear light, converts its primaries (BT.709, Display P3 or BT.2100) to BT.2020, puts SDR white at
+203 cd/m2 (ITU-R BT.2408) and writes PQ as Y'CbCr 4:4:4 at 16 bits, limited range, with MaxCLL and
+MaxFALL; at most 52 million pixels.
+
+pictures/HdrPicture.cpp: a .jpg or .jpeg is looked at only where the rule allows it (otherwise
+nothing of it is read), 64 KB at a time up to its first scan or 512 KB; its still is made from
+DecodeToPq() with the file's orientation, and a failure leaves the photo to the slideshow
+(MarkFailed()).
+
+cmake: FindLibUltraHDR.cmake (pkg-config libuhdr, HAVE_LIBULTRAHDR), an optional dependency of GBM.
+
+libultrahdr is Google's library for the format: its own files are under Apache-2.0 or MIT at the
+licensee's option, its third_party/image_io under Apache-2.0 and modp_b64 under BSD-3-Clause.
+This product includes Gain Map technology under license by Adobe.
+
+Host test (gainmap_test.cpp, stage gainmap of tools/regress/kodi-host of LibreELEC Hades): photos
+made by libultrahdr's encoder from a picture of known light (BT.709 and Display P3), decoded and
+compared with a reference computed apart, to 1 code; the white of 203 and 1000 cd/m2 within 3 %;
+the light levels; the still with its MaxCLL. ScanJpeg() on written segments, on every head of a
+file and on spoilt files under AddressSanitizer; the rule; and the files it must refuse.
+---
+ cmake/modules/FindLibUltraHDR.cmake  |  34 ++
+ cmake/platform/linux/gbm.cmake       |   2 +
+ xbmc/pictures/CMakeLists.txt         |   2 +
+ xbmc/pictures/GUIWindowSlideShow.cpp |   4 +-
+ xbmc/pictures/HdrGainMap.cpp         | 447 +++++++++++++++++++++++++++
+ xbmc/pictures/HdrGainMap.h           |  76 +++++
+ xbmc/pictures/HdrPicture.cpp         | 140 +++++++--
+ xbmc/pictures/HdrPicture.h           |   8 +-
+ 8 files changed, 683 insertions(+), 30 deletions(-)
+ create mode 100644 cmake/modules/FindLibUltraHDR.cmake
+ create mode 100644 xbmc/pictures/HdrGainMap.cpp
+ create mode 100644 xbmc/pictures/HdrGainMap.h
+
+diff --git a/cmake/modules/FindLibUltraHDR.cmake b/cmake/modules/FindLibUltraHDR.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..612cf545dbbab308ee64ecefe0af2651da0def39
+--- /dev/null
++++ b/cmake/modules/FindLibUltraHDR.cmake
+@@ -0,0 +1,34 @@
++#.rst:
++# FindLibUltraHDR
++# ---------------
++# Finds the libultrahdr library (Hades: a JPEG photo with a gain map shown in HDR, xbmc/pictures/HdrGainMap.h)
++#
++# This will define the following target:
++#
++#   ${APP_NAME_LC}::LibUltraHDR   - The libultrahdr library
++
++if(NOT TARGET ${APP_NAME_LC}::${CMAKE_FIND_PACKAGE_NAME})
++
++  include(cmake/scripts/common/ModuleHelpers.cmake)
++
++  set(${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC libultrahdr)
++  set(${CMAKE_FIND_PACKAGE_NAME}_SEARCH_NAME libuhdr)
++  set(${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}_DISABLE_VERSION ON)
++
++  SETUP_BUILD_VARS()
++
++  SETUP_FIND_SPECS()
++
++  SEARCH_EXISTING_PACKAGES()
++
++  if(${${CMAKE_FIND_PACKAGE_NAME}_SEARCH_NAME}_FOUND)
++    add_library(${APP_NAME_LC}::${CMAKE_FIND_PACKAGE_NAME} ALIAS PkgConfig::${${CMAKE_FIND_PACKAGE_NAME}_SEARCH_NAME})
++
++    set(${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_COMPILE_DEFINITIONS HAVE_LIBULTRAHDR)
++    ADD_TARGET_COMPILE_DEFINITION()
++  else()
++    if(LibUltraHDR_FIND_REQUIRED)
++      message(FATAL_ERROR "libultrahdr was not found.")
++    endif()
++  endif()
++endif()
+diff --git a/cmake/platform/linux/gbm.cmake b/cmake/platform/linux/gbm.cmake
+index 0bc433b0db91f162efd84b24af759e174e4498f7..4227b642771155c289b19ac459e3b18a82219bbb 100644
+--- a/cmake/platform/linux/gbm.cmake
++++ b/cmake/platform/linux/gbm.cmake
+@@ -1,5 +1,7 @@
+ list(APPEND PLATFORM_REQUIRED_DEPS GBM LibDRM>=2.4.95 LibInput Xkbcommon UDEV LibDisplayInfo)
+ list(APPEND PLATFORM_OPTIONAL_DEPS VAAPI)
++# Hades: a JPEG photo with a gain map shown in HDR (xbmc/pictures/HdrGainMap.h)
++list(APPEND PLATFORM_OPTIONAL_DEPS LibUltraHDR)
+ 
+ if(APP_RENDER_SYSTEM STREQUAL "gl")
+   list(APPEND PLATFORM_REQUIRED_DEPS OpenGl EGL)
+diff --git a/xbmc/pictures/CMakeLists.txt b/xbmc/pictures/CMakeLists.txt
+index 4cd17daa1bcfc4e1b1ccdb00c12d904c9b96fab9..fa2ce8e44a5faeca3dc705905a4425e12e9e62ef 100644
+--- a/xbmc/pictures/CMakeLists.txt
++++ b/xbmc/pictures/CMakeLists.txt
+@@ -2,6 +2,7 @@ set(SOURCES GUIDialogPictureInfo.cpp
+             GUIViewStatePictures.cpp
+             GUIWindowPictures.cpp
+             GUIWindowSlideShow.cpp
++            HdrGainMap.cpp
+             HdrPicture.cpp
+             HdrStill.cpp
+             Picture.cpp
+@@ -18,6 +19,7 @@ set(HEADERS interfaces/ISlideShowDelegate.h
+             GUIViewStatePictures.h
+             GUIWindowPictures.h
+             GUIWindowSlideShow.h
++            HdrGainMap.h
+             HdrPicture.h
+             HdrStill.h
+             Picture.h
+diff --git a/xbmc/pictures/GUIWindowSlideShow.cpp b/xbmc/pictures/GUIWindowSlideShow.cpp
+index fbae17dd1b24aeca427e7bac8ab357dcce550149..d9554948602a728ca45821c98086ff9cfcf24c74 100644
+--- a/xbmc/pictures/GUIWindowSlideShow.cpp
++++ b/xbmc/pictures/GUIWindowSlideShow.cpp
+@@ -63,8 +63,8 @@ namespace
+ // Hades: how long a photo of HDR stays when the slideshow does not run (until the next is asked for)
+ constexpr int64_t HDR_PICTURE_BROWSING_MS = 8 * 3600 * 1000;
+ 
+-// Hades: a slide that the video player shows: a video, or a photo of HDR (an AVIF or a HEIF of PQ or HLG,
+-// pictures/HdrPicture.h), which goes out as HDR video does
++// Hades: a slide that the video player shows: a video, or a photo of HDR (an AVIF or a HEIF of PQ or HLG, or a JPEG
++// with a gain map where HDR10 goes out: pictures/HdrPicture.h), which goes out as HDR video does
+ bool IsVideoSlide(const CFileItem& item)
+ {
+   return IsVideo(item) || (!item.IsFolder() && PICTURES::HDRPICTURE::SignalOfFile(item.GetPath()) !=
+diff --git a/xbmc/pictures/HdrGainMap.cpp b/xbmc/pictures/HdrGainMap.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f37007edf8b3adad76699ca821c1bf6e3a1610b
+--- /dev/null
++++ b/xbmc/pictures/HdrGainMap.cpp
+@@ -0,0 +1,447 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "HdrGainMap.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <memory>
++#include <vector>
++
++extern "C"
++{
++#include <libavutil/mastering_display_metadata.h>
++#include <libavutil/pixfmt.h>
++}
++
++#if defined(HAVE_LIBULTRAHDR)
++#include <ultrahdr_api.h>
++#endif
++
++namespace KODI::PICTURES::HDRGAINMAP
++{
++namespace
++{
++// the start of the XMP segment (APP1) and the namespace of the gain map's XMP (Adobe's, as Ultra HDR writes it)
++constexpr char XMP_ID[] = "http://ns.adobe.com/xap/1.0/";
++constexpr char GAIN_MAP_NS[] = "http://ns.adobe.com/hdr-gain-map/1.0/";
++// the start of the APP2 segment of ISO 21496-1 (its URN and a NUL)
++constexpr char ISO_ID[] = "urn:iso:std:iso:ts:21496:-1";
++
++bool StartsWith(const uint8_t* p, size_t n, const char* id, size_t idLength)
++{
++  return n >= idLength && std::memcmp(p, id, idLength) == 0;
++}
++
++bool Contains(const uint8_t* p, size_t n, const char* text)
++{
++  const size_t length = std::strlen(text);
++  return n >= length && std::search(p, p + n, text, text + length) != p + n;
++}
++
++// the orientation (tag 0x0112, one SHORT) of IFD0 of an EXIF segment's payload; 0 where there is none to read
++int ExifOrientation(const uint8_t* p, size_t n)
++{
++  if (!StartsWith(p, n, "Exif\0\0", 6) || n < 6 + 8)
++    return 0;
++  const uint8_t* t = p + 6;
++  const size_t tn = n - 6;
++  bool little;
++  if (t[0] == 'I' && t[1] == 'I')
++    little = true;
++  else if (t[0] == 'M' && t[1] == 'M')
++    little = false;
++  else
++    return 0;
++  const auto u16 = [&](size_t o) -> uint32_t
++  { return little ? t[o] | (t[o + 1] << 8) : (t[o] << 8) | t[o + 1]; };
++  const auto u32 = [&](size_t o) -> uint32_t
++  { return little ? u16(o) | (u16(o + 2) << 16) : (u16(o) << 16) | u16(o + 2); };
++  if (u16(2) != 42)
++    return 0;
++  const size_t ifd = u32(4);
++  if (ifd < 8 || ifd > tn - 2)
++    return 0;
++  const uint32_t count = u16(ifd);
++  for (uint32_t i = 0; i < count; ++i)
++  {
++    const size_t e = ifd + 2 + static_cast<size_t>(i) * 12;
++    if (e + 12 > tn)
++      return 0;
++    if (u16(e) != 0x0112)
++      continue;
++    if (u16(e + 2) != 3 || u32(e + 4) != 1)
++      return 0;
++    const uint32_t v = u16(e + 8);
++    return v >= 1 && v <= 8 ? static_cast<int>(v) : 0;
++  }
++  return 0;
++}
++
++#if defined(HAVE_LIBULTRAHDR)
++// ------------------------------------------------------------------------------------------- the colour
++using Matrix = std::array<std::array<double, 3>, 3>;
++
++struct Primaries
++{
++  double rx, ry, gx, gy, bx, by;
++};
++constexpr double D65_X = 0.3127, D65_Y = 0.3290;
++constexpr Primaries BT709{0.640, 0.330, 0.300, 0.600, 0.150, 0.060};
++constexpr Primaries DISPLAY_P3{0.680, 0.320, 0.265, 0.690, 0.150, 0.060};
++constexpr Primaries BT2020{0.708, 0.292, 0.170, 0.797, 0.131, 0.046};
++
++Matrix Multiply(const Matrix& a, const Matrix& b)
++{
++  Matrix m{};
++  for (int i = 0; i < 3; ++i)
++    for (int j = 0; j < 3; ++j)
++      for (int k = 0; k < 3; ++k)
++        m[i][j] += a[i][k] * b[k][j];
++  return m;
++}
++
++Matrix Inverse(const Matrix& m)
++{
++  const double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
++                     m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
++                     m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
++  Matrix r{};
++  for (int i = 0; i < 3; ++i)
++    for (int j = 0; j < 3; ++j)
++    {
++      // the cofactor of m[j][i], over the determinant
++      const int a = (j + 1) % 3, b = (j + 2) % 3, c = (i + 1) % 3, d = (i + 2) % 3;
++      r[i][j] = (m[a][c] * m[b][d] - m[a][d] * m[b][c]) / det;
++    }
++  return r;
++}
++
++// linear RGB of those primaries (and D65) to CIE XYZ: the primaries' XYZ scaled so that RGB 1, 1, 1 is the white
++Matrix RgbToXyz(const Primaries& p)
++{
++  const auto xyz = [](double x, double y)
++  { return std::array<double, 3>{x / y, 1.0, (1 - x - y) / y}; };
++  const auto r = xyz(p.rx, p.ry), g = xyz(p.gx, p.gy), b = xyz(p.bx, p.by), w = xyz(D65_X, D65_Y);
++  const Matrix c{{{r[0], g[0], b[0]}, {r[1], g[1], b[1]}, {r[2], g[2], b[2]}}};
++  const Matrix ci = Inverse(c);
++  std::array<double, 3> s{};
++  for (int i = 0; i < 3; ++i)
++    s[i] = ci[i][0] * w[0] + ci[i][1] * w[1] + ci[i][2] * w[2];
++  Matrix m{};
++  for (int i = 0; i < 3; ++i)
++    for (int j = 0; j < 3; ++j)
++      m[i][j] = c[i][j] * s[j];
++  return m;
++}
++
++Matrix ToBt2020(const Primaries& from)
++{
++  return Multiply(Inverse(RgbToXyz(BT2020)), RgbToXyz(from));
++}
++
++// SMPTE ST 2084 inverse EOTF of a linear light l in [0, 1] of 10000 cd/m2
++double PqOetf(double l)
++{
++  constexpr double m1 = 2610.0 / 16384, m2 = 2523.0 / 4096 * 128, c1 = 3424.0 / 4096,
++                   c2 = 2413.0 / 4096 * 32, c3 = 2392.0 / 4096 * 32;
++  const double p = std::pow(std::clamp(l, 0.0, 1.0), m1);
++  return std::pow((c1 + c2 * p) / (1 + c3 * p), m2);
++}
++
++// PQ of [0, 1] by a table on the bits of the float: its exponent (2^-24 to 2^0) and the 10 high bits of its mantissa,
++// the 13 low bits interpolated linearly (where the value itself is linear); below 2^-24, between PQ(0) and PQ(2^-24)
++class CPqTable
++{
++public:
++  CPqTable() : m_table(TABLE_SIZE)
++  {
++    for (uint32_t k = 0; k < TABLE_SIZE; ++k)
++    {
++      const double v = std::ldexp(1.0 + (k & 1023) / 1024.0, static_cast<int>(k >> 10) - 24);
++      m_table[k] = static_cast<float>(PqOetf(std::min(v, 1.0)));
++    }
++    m_zero = static_cast<float>(PqOetf(0.0));
++  }
++  float operator()(float l) const
++  {
++    if (!(l >= MIN))
++      return m_zero + (m_table[0] - m_zero) * (std::max(l, 0.0f) / MIN);
++    l = std::min(l, 1.0f);
++    uint32_t bits;
++    std::memcpy(&bits, &l, sizeof(bits));
++    const uint32_t k = (bits >> 13) - BASE;
++    const float frac = static_cast<float>(bits & 0x1fff) * (1.0f / 8192);
++    return m_table[k] + (m_table[k + 1] - m_table[k]) * frac;
++  }
++
++private:
++  static constexpr float MIN = 0x1p-24f;
++  static constexpr uint32_t BASE = (127 - 24) << 10; // the bits of 2^-24, shifted by 13
++  static constexpr uint32_t TABLE_SIZE = (24 << 10) + 2; // up to 2^0, and the one after it
++  std::vector<float> m_table;
++  float m_zero;
++};
++
++// the floats of all half floats (NaN as 0)
++class CHalfTable
++{
++public:
++  CHalfTable() : m_table(65536)
++  {
++    for (uint32_t h = 0; h < 65536; ++h)
++    {
++      const uint32_t exponent = (h >> 10) & 0x1f, mantissa = h & 0x3ff;
++      double v;
++      if (exponent == 0)
++        v = std::ldexp(static_cast<double>(mantissa), -24);
++      else if (exponent == 31)
++        v = mantissa ? 0.0 : HUGE_VAL;
++      else
++        v = std::ldexp(static_cast<double>(mantissa | 0x400), static_cast<int>(exponent) - 25);
++      m_table[h] = static_cast<float>((h & 0x8000) ? -v : v);
++    }
++  }
++  float operator()(uint16_t h) const { return m_table[h]; }
++
++private:
++  std::vector<float> m_table;
++};
++
++bool Failed(const uhdr_error_info_t& error, const char* what, std::string& why)
++{
++  if (error.error_code == UHDR_CODEC_OK)
++    return false;
++  why = std::string(what) + ": " +
++        (error.has_detail ? std::string(error.detail, strnlen(error.detail, sizeof(error.detail)))
++                          : "libultrahdr error " + std::to_string(error.error_code));
++  return true;
++}
++#endif
++} // unnamed namespace
++
++JpegFacts ScanJpeg(const uint8_t* data, size_t size)
++{
++  JpegFacts facts;
++  if (!data || size < 2 || data[0] != 0xFF || data[1] != 0xD8)
++    return facts;
++  facts.jpeg = true;
++  size_t pos = 2;
++  while (true)
++  {
++    if (pos >= size)
++      return facts;
++    if (data[pos] != 0xFF)
++    {
++      // not a marker where one must be: nothing more is read of it
++      facts.complete = true;
++      return facts;
++    }
++    while (pos < size && data[pos] == 0xFF)
++      ++pos;
++    if (pos >= size)
++      return facts;
++    const uint8_t code = data[pos++];
++    if (code == 0xDA || code == 0xD9) // the first scan, or the end
++    {
++      facts.complete = true;
++      return facts;
++    }
++    if (code == 0x01 || (code >= 0xD0 && code <= 0xD7)) // markers without a length
++      continue;
++    if (size - pos < 2)
++      return facts;
++    const size_t length = (static_cast<size_t>(data[pos]) << 8) | data[pos + 1];
++    if (length < 2)
++    {
++      facts.complete = true;
++      return facts;
++    }
++    if (size - pos < length)
++      return facts;
++    const uint8_t* p = data + pos + 2;
++    const size_t n = length - 2;
++    if (code == 0xE1)
++    {
++      if (const int orientation = ExifOrientation(p, n); orientation)
++        facts.orientation = orientation;
++      else if (StartsWith(p, n, XMP_ID, sizeof(XMP_ID)) && Contains(p, n, GAIN_MAP_NS))
++        facts.gainMap = true;
++    }
++    else if (code == 0xE2 && StartsWith(p, n, ISO_ID, sizeof(ISO_ID)))
++      facts.gainMap = true;
++    pos += length;
++  }
++}
++
++HDRSTILL::Signal SignalOf(const std::string& extension,
++                          const JpegFacts& facts,
++                          bool displayHdr10,
++                          bool decoder)
++{
++  const bool jpegName = extension == ".jpg" || extension == ".jpeg";
++  return jpegName && facts.jpeg && facts.gainMap && displayHdr10 && decoder
++             ? HDRSTILL::Signal::PQ
++             : HDRSTILL::Signal::NONE;
++}
++
++bool HasDecoder()
++{
++#if defined(HAVE_LIBULTRAHDR)
++  return true;
++#else
++  return false;
++#endif
++}
++
++AVFrame* DecodeToPq(const uint8_t* data, size_t size, std::string& why)
++{
++#if !defined(HAVE_LIBULTRAHDR)
++  (void)data;
++  (void)size;
++  why = "this Kodi was built without libultrahdr";
++  return nullptr;
++#else
++  if (!data || size == 0)
++  {
++    why = "an empty file";
++    return nullptr;
++  }
++  std::unique_ptr<uhdr_codec_private_t, void (*)(uhdr_codec_private_t*)> decoder(
++      uhdr_create_decoder(), uhdr_release_decoder);
++  if (!decoder)
++  {
++    why = "libultrahdr made no decoder";
++    return nullptr;
++  }
++  uhdr_compressed_image_t in{};
++  in.data = const_cast<uint8_t*>(data);
++  in.data_sz = size;
++  in.capacity = size;
++  in.cg = UHDR_CG_UNSPECIFIED;
++  in.ct = UHDR_CT_UNSPECIFIED;
++  in.range = UHDR_CR_UNSPECIFIED;
++  // (the output is set before the probe: after it the decoder takes no more settings)
++  if (Failed(uhdr_dec_set_image(decoder.get(), &in), "the file", why) ||
++      Failed(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat),
++             "the format", why) ||
++      Failed(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR), "the transfer", why) ||
++      Failed(uhdr_dec_probe(decoder.get()), "its gain map", why))
++    return nullptr;
++  const int64_t width = uhdr_dec_get_image_width(decoder.get());
++  const int64_t height = uhdr_dec_get_image_height(decoder.get());
++  if (width < 2 || height < 2 || width * height > MAX_PIXELS)
++  {
++    why = "a picture of " + std::to_string(width) + "x" + std::to_string(height) +
++          " (decoded up to " + std::to_string(MAX_PIXELS) + " pixels)";
++    return nullptr;
++  }
++  if (Failed(uhdr_decode(decoder.get()), "decoding", why))
++    return nullptr;
++  const uhdr_raw_image_t* raw = uhdr_get_decoded_image(decoder.get());
++  if (!raw || raw->fmt != UHDR_IMG_FMT_64bppRGBAHalfFloat || raw->ct != UHDR_CT_LINEAR ||
++      raw->w != width || raw->h != height || !raw->planes[UHDR_PLANE_PACKED] ||
++      raw->stride[UHDR_PLANE_PACKED] < raw->w)
++  {
++    why = "libultrahdr gave no picture of linear light";
++    return nullptr;
++  }
++  Primaries from;
++  switch (raw->cg)
++  {
++    case UHDR_CG_BT_709:
++      from = BT709;
++      break;
++    case UHDR_CG_DISPLAY_P3:
++      from = DISPLAY_P3;
++      break;
++    case UHDR_CG_BT_2100:
++      from = BT2020;
++      break;
++    default:
++      why = "a gamut it does not name (" + std::to_string(raw->cg) + ")";
++      return nullptr;
++  }
++
++  std::unique_ptr<AVFrame, void (*)(AVFrame*)> frame(av_frame_alloc(),
++                                                     [](AVFrame* f) { av_frame_free(&f); });
++  if (!frame)
++  {
++    why = "no memory for the picture";
++    return nullptr;
++  }
++  frame->format = AV_PIX_FMT_YUV444P16;
++  frame->width = static_cast<int>(width);
++  frame->height = static_cast<int>(height);
++  frame->color_range = AVCOL_RANGE_MPEG;
++  frame->color_primaries = AVCOL_PRI_BT2020;
++  frame->color_trc = AVCOL_TRC_SMPTE2084;
++  frame->colorspace = AVCOL_SPC_BT2020_NCL;
++  if (av_frame_get_buffer(frame.get(), 0) < 0)
++  {
++    why = "no memory for the picture";
++    return nullptr;
++  }
++
++  static const CHalfTable half;
++  static const CPqTable pq;
++  const Matrix m = ToBt2020(from);
++  float mf[3][3];
++  constexpr double scale = static_cast<double>(SDR_WHITE_NITS) / 10000.0;
++  for (int i = 0; i < 3; ++i)
++    for (int j = 0; j < 3; ++j)
++      mf[i][j] = static_cast<float>(m[i][j] * scale);
++  // BT.2020 non-constant luminance; limited range at 16 bits: Y' 4096 to 60160, Cb, Cr 4096 to 61440
++  constexpr float KR = 0.2627f, KB = 0.0593f, KG = 1.0f - KR - KB;
++  constexpr float CB = 1.0f / (2.0f * (1.0f - KB)), CR = 1.0f / (2.0f * (1.0f - KR));
++  const auto code = [](float v) -> uint16_t
++  { return static_cast<uint16_t>(std::clamp(std::lround(v), 0L, 65535L)); };
++  float maxLight = 0;
++  double sumLight = 0;
++  for (int64_t y = 0; y < height; ++y)
++  {
++    const auto* src = static_cast<const uint16_t*>(raw->planes[UHDR_PLANE_PACKED]) +
++                      static_cast<size_t>(y) * raw->stride[UHDR_PLANE_PACKED] * 4;
++    auto* py = reinterpret_cast<uint16_t*>(frame->data[0] + y * frame->linesize[0]);
++    auto* pb = reinterpret_cast<uint16_t*>(frame->data[1] + y * frame->linesize[1]);
++    auto* pr = reinterpret_cast<uint16_t*>(frame->data[2] + y * frame->linesize[2]);
++    float rowMax = 0;
++    double rowSum = 0;
++    for (int64_t x = 0; x < width; ++x, src += 4)
++    {
++      const float r = half(src[0]), g = half(src[1]), b = half(src[2]);
++      float l[3];
++      for (int i = 0; i < 3; ++i)
++        l[i] = std::clamp(mf[i][0] * r + mf[i][1] * g + mf[i][2] * b, 0.0f, 1.0f);
++      const float brightest = std::max({l[0], l[1], l[2]});
++      rowMax = std::max(rowMax, brightest);
++      rowSum += static_cast<double>(brightest);
++      const float rp = pq(l[0]), gp = pq(l[1]), bp = pq(l[2]);
++      const float yp = KR * rp + KG * gp + KB * bp;
++      py[x] = code(4096.0f + 56064.0f * yp);
++      pb[x] = code(32768.0f + 57344.0f * (bp - yp) * CB);
++      pr[x] = code(32768.0f + 57344.0f * (rp - yp) * CR);
++    }
++    maxLight = std::max(maxLight, rowMax);
++    sumLight += rowSum;
++  }
++  AVContentLightMetadata* cll = av_content_light_metadata_create_side_data(frame.get());
++  if (!cll)
++  {
++    why = "no memory for the light levels";
++    return nullptr;
++  }
++  cll->MaxCLL = static_cast<unsigned>(std::lround(maxLight * 10000.0f));
++  cll->MaxFALL =
++      static_cast<unsigned>(std::lround(sumLight / static_cast<double>(width * height) * 10000.0));
++  return frame.release();
++#endif
++}
++} // namespace KODI::PICTURES::HDRGAINMAP
+diff --git a/xbmc/pictures/HdrGainMap.h b/xbmc/pictures/HdrGainMap.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e209df1aae8378ce682630e1df193c2c4f5e3621
+--- /dev/null
++++ b/xbmc/pictures/HdrGainMap.h
+@@ -0,0 +1,76 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: a JPEG photo with a gain map (Ultra HDR, Adobe's gain map, ISO 21496-1) shown in HDR: its HDR rendition, made
++// by libultrahdr (Google's implementation of the format, Apache-2.0 or MIT), as a picture that HdrStill.h makes a still
++// of, so that it goes out through the video player as an AVIF or a HEIF of HDR does (HdrPicture.h). On a display
++// without HDR10, and wherever the HDR rendition cannot be made, the slideshow draws the JPEG itself (its SDR picture),
++// as before. Nothing of Kodi in here but FFmpeg's types: the tests of LibreELEC Hades build it on the host
++// (tools/regress/kodi-host/gainmap).
++//
++// This product includes Gain Map technology under license by Adobe.
++
++#include "pictures/HdrStill.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++extern "C"
++{
++#include <libavutil/frame.h>
++}
++
++namespace KODI::PICTURES::HDRGAINMAP
++{
++//! What the segments of a JPEG before its first scan say
++struct JpegFacts
++{
++  //! it starts as a JPEG does
++  bool jpeg{false};
++  //! its segments were read up to the first scan: more bytes would not change this
++  bool complete{false};
++  //! its picture says it has a gain map: the XMP of the gain map (hdrgm), or the APP2 of ISO 21496-1
++  bool gainMap{false};
++  //! EXIF orientation, 1 to 8 (1 where it has none, or none that can be read)
++  int orientation{1};
++};
++
++//! The segments of the first bytes of a file (all of it, or its head): never read past size
++JpegFacts ScanJpeg(const uint8_t* data, size_t size);
++
++//! What the slideshow does with a photo of that extension (lower case, with its dot): a JPEG whose picture says it has
++//! a gain map is shown in HDR (PQ) where the display takes HDR10 and this Kodi has libultrahdr; anything else is NONE,
++//! drawn by the slideshow as before
++HDRSTILL::Signal SignalOf(const std::string& extension,
++                          const JpegFacts& facts,
++                          bool displayHdr10,
++                          bool decoder);
++
++//! Whether this Kodi was built with libultrahdr
++bool HasDecoder();
++
++//! The reference white of the HDR rendition in cd/m2: the SDR picture's white (ITU-R BT.2408, where libultrahdr puts
++//! it in PQ)
++constexpr float SDR_WHITE_NITS = 203.0f;
++
++//! The largest picture decoded, in pixels (a picture of 50 megapixels: 8 + 6 bytes a pixel while it is made)
++constexpr int64_t MAX_PIXELS = 52000000;
++
++/*!
++ * \brief The HDR rendition of a JPEG with a gain map, as a picture for HDRSTILL::Make(): libultrahdr applies the whole
++ * gain map (the largest boost the file gives: the display maps it), in linear light; its primaries (those of the gain
++ * map's rendition: BT.709, Display P3 or BT.2100) converted to BT.2020, its SDR white at SDR_WHITE_NITS, in PQ, as
++ * Y'CbCr 4:4:4 at 16 bits (yuv444p16), limited range, BT.2020 non-constant luminance; with its MaxCLL and MaxFALL
++ * (CTA-861.3: the largest and the mean of max(R, G, B), in cd/m2).
++ * \return the picture (av_frame_free() frees it), or nullptr with the reason in why
++ */
++AVFrame* DecodeToPq(const uint8_t* data, size_t size, std::string& why);
++} // namespace KODI::PICTURES::HDRGAINMAP
+diff --git a/xbmc/pictures/HdrPicture.cpp b/xbmc/pictures/HdrPicture.cpp
+index a84334310c7355f691153b6273e4f9f392271e9a..2fb617cc01a4ea616a3dd373e8f92f2daa9753b7 100644
+--- a/xbmc/pictures/HdrPicture.cpp
++++ b/xbmc/pictures/HdrPicture.cpp
+@@ -11,6 +11,7 @@
+ #include "ServiceBroker.h"
+ #include "filesystem/File.h"
+ #include "guilib/FFmpegImage.h"
++#include "pictures/HdrGainMap.h"
+ #include "settings/DisplaySettings.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+@@ -24,13 +25,16 @@
+ #include <cmath>
+ #include <cstring>
+ #include <map>
++#include <memory>
+ #include <mutex>
++#include <optional>
+ #include <vector>
+ 
+ extern "C"
+ {
+ #include <libavcodec/avcodec.h>
+ #include <libavformat/avformat.h>
++#include <libavutil/frame.h>
+ #include <libavutil/mem.h>
+ }
+ 
+@@ -40,12 +44,18 @@ namespace
+ {
+ constexpr const char* STILL_PREFIX = "special://temp/hades-hdr-picture-";
+ constexpr size_t PROBE_BYTES = 2 * 1024 * 1024;
++// a JPEG's segments before its first scan (where its gain map is said) are read in steps, at most this much of it
++constexpr size_t JPEG_STEP_BYTES = 64 * 1024;
++constexpr size_t JPEG_PROBE_BYTES = 512 * 1024;
+ constexpr size_t SEEN_LIMIT = 4096;
+ 
+ std::mutex g_lock;
++// what the file itself says (for a JPEG: whether it has a gain map, whatever the display)
+ std::map<std::string, HDRSTILL::Signal> g_seen;
+ int g_next = 0;
+ 
++constexpr const char* MIME_JPEG = "image/jpeg";
++
+ std::string MimeOf(const std::string& path)
+ {
+   const std::string ext = StringUtils::ToLower(URIUtils::GetExtension(path));
+@@ -53,9 +63,45 @@ std::string MimeOf(const std::string& path)
+     return "image/avif";
+   if (ext == ".heic" || ext == ".heif")
+     return "image/heic";
++  if (ext == ".jpg" || ext == ".jpeg")
++    return MIME_JPEG;
+   return "";
+ }
+ 
++// a gain map is shown in HDR where HDR10 goes out (the display takes it and HDR is on in the settings) and this Kodi
++// has libultrahdr; elsewhere the JPEG is its SDR picture, drawn by the slideshow, and its file is not read for this
++bool GainMapShown()
++{
++  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
++  return HDRGAINMAP::HasDecoder() && winSystem && winSystem->IsHDRDisplaySettingEnabled() &&
++         winSystem->GetDisplayHDRCapabilities().SupportsHDR10();
++}
++
++// the segments of a JPEG's head, read in steps until they are all read (or JPEG_PROBE_BYTES)
++HDRGAINMAP::JpegFacts ReadJpegFacts(XFILE::CFile& file)
++{
++  std::vector<uint8_t> head;
++  HDRGAINMAP::JpegFacts facts;
++  while (head.size() < JPEG_PROBE_BYTES)
++  {
++    const size_t at = head.size();
++    head.resize(at + JPEG_STEP_BYTES);
++    size_t got = 0;
++    while (got < JPEG_STEP_BYTES)
++    {
++      const ssize_t n = file.Read(head.data() + at + got, JPEG_STEP_BYTES - got);
++      if (n <= 0)
++        break;
++      got += static_cast<size_t>(n);
++    }
++    head.resize(at + got);
++    facts = HDRGAINMAP::ScanJpeg(head.data(), head.size());
++    if (!facts.jpeg || facts.complete || got < JPEG_STEP_BYTES)
++      break;
++  }
++  return facts;
++}
++
+ struct Memory
+ {
+   const uint8_t* data;
+@@ -169,30 +215,48 @@ HDRSTILL::Signal SignalOfFile(const std::string& path)
+   const std::string mime = MimeOf(path);
+   if (mime.empty())
+     return HDRSTILL::Signal::NONE;
++  const bool jpeg = mime == MIME_JPEG;
++  if (jpeg && !GainMapShown())
++    return HDRSTILL::Signal::NONE;
+   {
+     std::unique_lock lock(g_lock);
+     if (const auto it = g_seen.find(path); it != g_seen.end())
+       return it->second;
+   }
+-  std::vector<uint8_t> head(PROBE_BYTES);
++  HDRSTILL::Signal signal = HDRSTILL::Signal::NONE;
+   XFILE::CFile file;
+-  ssize_t got = 0;
+-  if (file.Open(path))
++  if (jpeg)
+   {
+-    while (got < static_cast<ssize_t>(head.size()))
++    if (file.Open(path))
+     {
+-      const ssize_t n = file.Read(head.data() + got, head.size() - got);
+-      if (n <= 0)
+-        break;
+-      got += n;
++      const HDRGAINMAP::JpegFacts facts = ReadJpegFacts(file);
++      file.Close();
++      signal = HDRGAINMAP::SignalOf(StringUtils::ToLower(URIUtils::GetExtension(path)), facts, true,
++                                    HDRGAINMAP::HasDecoder());
++    }
++  }
++  else
++  {
++    std::vector<uint8_t> head(PROBE_BYTES);
++    ssize_t got = 0;
++    if (file.Open(path))
++    {
++      while (got < static_cast<ssize_t>(head.size()))
++      {
++        const ssize_t n = file.Read(head.data() + got, head.size() - got);
++        if (n <= 0)
++          break;
++        got += n;
++      }
++      file.Close();
+     }
+-    file.Close();
++    head.resize(std::max<ssize_t>(got, 0));
++    signal = head.empty() ? HDRSTILL::Signal::NONE : Probe(head, mime);
+   }
+-  head.resize(std::max<ssize_t>(got, 0));
+-  const HDRSTILL::Signal signal = head.empty() ? HDRSTILL::Signal::NONE : Probe(head, mime);
+   if (signal != HDRSTILL::Signal::NONE)
+-    CLog::Log(LOGINFO, "HDR picture: {} is a picture of {}: shown by the video player",
+-              CURL::GetRedacted(path), HDRSTILL::SignalName(signal));
++    CLog::Log(LOGINFO, "HDR picture: {} is a picture of {}{}: shown by the video player",
++              CURL::GetRedacted(path), jpeg ? "SDR with a gain map, in " : "",
++              HDRSTILL::SignalName(signal));
+   std::unique_lock lock(g_lock);
+   if (g_seen.size() >= SEEN_LIMIT)
+     g_seen.clear();
+@@ -221,14 +285,39 @@ std::string MakeStillFile(const std::string& path, int64_t holdMs)
+     CLog::Log(LOGERROR, "HDR picture: {} could not be read", CURL::GetRedacted(path));
+     return "";
+   }
+-  CFFmpegImage image(MimeOf(path));
+-  if (!image.LoadImageFromMemory(data.data(), static_cast<unsigned int>(data.size()), 0, 0) ||
+-      !image.GetDecodedFrame())
++  const std::string mime = MimeOf(path);
++  const bool jpeg = mime == MIME_JPEG;
++  // a JPEG with a gain map: its HDR rendition (HdrGainMap.h); an AVIF or a HEIF: decoded as the slideshow does
++  std::unique_ptr<AVFrame, void (*)(AVFrame*)> rendition(nullptr,
++                                                         [](AVFrame* f) { av_frame_free(&f); });
++  std::optional<CFFmpegImage> image;
++  int orientation = 1;
++  const AVFrame* frame = nullptr;
++  if (jpeg)
+   {
+-    CLog::Log(LOGERROR, "HDR picture: {} could not be decoded", CURL::GetRedacted(path));
+-    return "";
++    std::string why;
++    rendition.reset(HDRGAINMAP::DecodeToPq(data.data(), data.size(), why));
++    if (!rendition)
++    {
++      CLog::Log(LOGERROR, "HDR picture: {}: no HDR from its gain map: {}", CURL::GetRedacted(path),
++                why);
++      return "";
++    }
++    frame = rendition.get();
++    orientation = HDRGAINMAP::ScanJpeg(data.data(), data.size()).orientation;
++  }
++  else
++  {
++    image.emplace(mime);
++    if (!image->LoadImageFromMemory(data.data(), static_cast<unsigned int>(data.size()), 0, 0) ||
++        !image->GetDecodedFrame())
++    {
++      CLog::Log(LOGERROR, "HDR picture: {} could not be decoded", CURL::GetRedacted(path));
++      return "";
++    }
++    frame = image->GetDecodedFrame();
++    orientation = image->Orientation();
+   }
+-  const AVFrame* frame = image.GetDecodedFrame();
+   HDRSTILL::Options options;
+   const RESOLUTION_INFO desktop = CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP);
+   if (desktop.iWidth > 0 && desktop.iHeight > 0)
+@@ -243,8 +332,7 @@ std::string MakeStillFile(const std::string& path, int64_t holdMs)
+   options.fpsNum = std::max(1, static_cast<int>(std::lround((fps > 1.0f ? fps : 60.0f) * 1000.0f)));
+   options.fpsDen = 1000;
+   options.holdMs = holdMs;
+-  options.orientation =
+-      image.Orientation() >= 1 && image.Orientation() <= 8 ? image.Orientation() : 1;
++  options.orientation = orientation >= 1 && orientation <= 8 ? orientation : 1;
+   std::vector<uint8_t> still;
+   std::string why;
+   int width = 0, height = 0;
+@@ -269,11 +357,11 @@ std::string MakeStillFile(const std::string& path, int64_t holdMs)
+   }
+   writer.Close();
+   CLog::Log(LOGINFO,
+-            "HDR picture: {}: {} {}x{} (orientation {}) made {}x{} at {}/{} frames a second, shown "
+-            "{} ms, in {} ms",
+-            CURL::GetRedacted(path), HDRSTILL::SignalName(HDRSTILL::SignalOf(frame)), frame->width,
+-            frame->height, options.orientation, width, height, options.fpsNum, options.fpsDen,
+-            holdMs,
++            "HDR picture: {}: {}{} {}x{} (orientation {}) made {}x{} at {}/{} frames a second, "
++            "shown {} ms, in {} ms",
++            CURL::GetRedacted(path), jpeg ? "the gain map's rendition in " : "",
++            HDRSTILL::SignalName(HDRSTILL::SignalOf(frame)), frame->width, frame->height,
++            options.orientation, width, height, options.fpsNum, options.fpsDen, holdMs,
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                   start)
+                 .count());
+diff --git a/xbmc/pictures/HdrPicture.h b/xbmc/pictures/HdrPicture.h
+index aa274556e296e7996d666b0933af41933c77abd5..1bdee9a78afb1065abb6e6e9ca23ccc029ae9004 100644
+--- a/xbmc/pictures/HdrPicture.h
++++ b/xbmc/pictures/HdrPicture.h
+@@ -10,7 +10,8 @@
+ 
+ // Hades: the photos of HDR in the slideshow (GUIWindowSlideShow): an AVIF or a HEIF whose picture is PQ or HLG is
+ // shown by the video player, through the output of the videos (HDR10, HLG, or mapped to SDR where the display has no
+-// HDR), from a still made of it (HdrStill.h); every other picture is drawn by the slideshow as before.
++// HDR), from a still made of it (HdrStill.h); so is a JPEG with a gain map where HDR10 goes out, from its HDR
++// rendition (HdrGainMap.h); every other picture is drawn by the slideshow as before.
+ 
+ #include "pictures/HdrStill.h"
+ 
+@@ -20,7 +21,10 @@
+ namespace KODI::PICTURES::HDRPICTURE
+ {
+ //! The HDR signal of a picture file, as its header says (a look at its first 2 MB, kept for the path; a grid's first
+-//! tile decoded): an AVIF or a HEIF of PQ or HLG; NONE for every other file, and for one whose still could not be made (MarkFailed())
++//! tile decoded): an AVIF or a HEIF of PQ or HLG; PQ for a JPEG whose segments before its first scan (up to 512 KB)
++//! say it has a gain map, where HDR10 goes out (the display takes it, HDR is on in the settings) and this Kodi has
++//! libultrahdr (elsewhere NONE, its file not read); NONE for every other file, and for one whose still could not be
++//! made (MarkFailed())
+ HDRSTILL::Signal SignalOfFile(const std::string& path);
+ 
+ //! The still of a picture of HDR for the video player (special://temp/hades-hdr-picture-0.mkv or -1.mkv, in turn):

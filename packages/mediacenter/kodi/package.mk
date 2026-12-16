@@ -68,7 +68,10 @@ configure_package() {
       PKG_DEPENDS_TARGET+=" ${KODIPLAYER_DRIVER}"
     fi
     PKG_DEPENDS_TARGET+=" libinput libdisplay-info"
-    KODI_PLATFORM="-DCORE_PLATFORM_NAME=gbm"
+    # Hades: a JPEG photo with a gain map shown in HDR (Kodi's pictures/HdrGainMap.h); required, so that a build
+    # without libultrahdr stops instead of leaving it out
+    PKG_DEPENDS_TARGET+=" libultrahdr"
+    KODI_PLATFORM="-DCORE_PLATFORM_NAME=gbm -DENABLE_LIBULTRAHDR=ON"
     if [ ! "${OPENGL}" = "no" ]; then
       KODI_PLATFORM+=" -DAPP_RENDER_SYSTEM=gl"
     else

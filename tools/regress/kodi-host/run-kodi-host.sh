@@ -265,9 +265,17 @@
 #             HDR10 or SDR, asked of the bridge only with the composer of CCM 001 and the upscalers it takes for
 #             Dolby Vision, and turned off where a picture was not so composed (upscalers/upscaledv_src.py), with
 #             its mutants
+#   gainmap   (2.0) a JPEG photo with a gain map shown in HDR (Ultra HDR, ISO 21496-1): HdrGainMap.cpp with the
+#             libultrahdr of its recipe, built for the host as the image has it and with its XMP written too
+#             (uhdr_host), and the FFmpeg of the bridge (gainmap/gainmap_test.cpp: photos made by libultrahdr's
+#             encoder from a picture of known light, their codes against a reference computed apart, to 1 code; white
+#             at 203 and 1000 cd/m2, the light levels and the still; the segments before the first scan, every head
+#             of a file and spoilt files under the address sanitizer; the rule; the files refused), HdrPicture.cpp
+#             and the build in the source (gainmap/gainmap_src.py), the recipe of Kodi that brings libultrahdr and
+#             requires it, and their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
-# REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec) and REGRESS_INPUTS (inputs-kodi-host.tsv).
+# REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
 # The windows of output/dvahead_test.cpp: one row per "last 10 s" line of DVBridge in a kodi.log: the set of logs,
 # the log, GL_RENDERER, the native output it is in, the time, "last", frames shown, kept, not shown, with GUI
 # elements, prepare avg/max, present avg/max, the longest gap, presentations over 1.5 refresh periods, frames ahead,
@@ -424,6 +432,13 @@ build() {
       upscaler_src) cp $S/upscalers/upscaler_src.py $D/t ;;
       upscaledv_src) cp $S/upscalers/upscaledv_src.py $D/t ;;
       upscaler_choice) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/upscalers/upscaler_choice_test.cpp -o $D/t ;;
+      # (2.0) a JPEG photo with a gain map: HdrGainMap.cpp with the libultrahdr of its recipe (uhdr_host), the FFmpeg
+      # of the bridge and the libjpeg-turbo of the build folder's toolchain
+      gainmap) $CXX ${WERR:-} $SAN -DHAVE_LIBULTRAHDR -I $X -isystem $FFB/include -isystem $UHDR/include \
+                 -isystem $REGRESS_LE_BUILD/toolchain/include $S/gainmap/gainmap_test.cpp $X/pictures/HdrGainMap.cpp \
+                 $X/pictures/HdrStill.cpp $UHDR/lib/libuhdr.a $REGRESS_LE_BUILD/toolchain/lib/libjpeg.a \
+                 $FFB/lib/libswscale.a $FFB/lib/libavutil.a -lm -pthread -o $D/t ;;
+      gainmap_src) cp $S/gainmap/gainmap_src.py $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
       linkdepth) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkdepth_test.cpp -o $D/t ;;
       src_check) cp $S/linkdepth/src_check.py $D/t ;;
@@ -873,7 +888,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     *) $D/t ;;
@@ -995,6 +1010,8 @@ pass_re() {
     upscaler_src) echo '^UPSCALER-SRC PASSED$' ;;
     upscaledv_src) echo '^UPSCALEDV-SRC PASSED$' ;;
     upscaler_choice) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
+    gainmap_src) echo '^GAINMAP-SRC PASSED$' ;;
     *) echo '^ALL PASSED' ;;
   esac
 }
@@ -1808,5 +1825,50 @@ stage_upscalers() {
   mutants_clean
 }
 STAGES="$STAGES upscalers"
+
+# (2.0) libultrahdr of its recipe (packages/graphics/libultrahdr: the archive checked against PKG_SHA256) built for
+# the host as the image has it (static, no HEIF, no GLES, nothing downloaded, and without the network where unshare
+# gives a namespace), with the XMP of the gain map written too, so that gainmap_test.cpp makes photos with both kinds
+# of metadata; the libjpeg-turbo of the build folder's toolchain; shared by the lanes: echoes its prefix
+uhdr_host() {
+  local tc=$REGRESS_LE_BUILD/toolchain v sha arch d nonet=""
+  v=$(rg_pkgvar packages/graphics/libultrahdr PKG_VERSION)
+  sha=$(rg_pkgvar packages/graphics/libultrahdr PKG_SHA256)
+  [ -n "$v" ] && [ -n "$sha" ] || { echo "no version or hash of libultrahdr at $REGRESS_LE_REF" >&2; return 1; }
+  arch=$(rg_source libultrahdr "libultrahdr-$v.tar.gz") || { echo "no libultrahdr-$v.tar.gz in REGRESS_SOURCES" >&2; return 1; }
+  [ "$(sha256sum < "$arch" | cut -d' ' -f1)" = "$sha" ] || { echo "$arch: not the PKG_SHA256 of the recipe" >&2; return 1; }
+  unshare -rn true 2> /dev/null && nonet="unshare -rn"
+  d=$RG_SHARED/uhdr-${sha:0:12}
+  rg_locked "uhdr-${sha:0:12}" bash -c '
+    [ -f "$1/.regress-done" ] && exit 0
+    rm -rf -- "$1" && mkdir -p "$1/src" && tar -xzf "$2" -C "$1/src" --strip-components=1 || exit 1
+    $5 "$3/bin/cmake" -S "$1/src" -B "$1/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$3/bin/ninja" \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$1/prefix" -DBUILD_SHARED_LIBS=OFF -DUHDR_BUILD_DEPS=OFF \
+      -DUHDR_BUILD_EXAMPLES=OFF -DUHDR_BUILD_TESTS=OFF -DUHDR_BUILD_BENCHMARK=OFF -DUHDR_BUILD_FUZZERS=OFF \
+      -DUHDR_BUILD_JAVA=OFF -DUHDR_ENABLE_HEIF=OFF -DUHDR_ENABLE_SMPTE2094_50=OFF -DUHDR_ENABLE_GLES=OFF \
+      -DUHDR_WRITE_XMP=ON -DJPEG_INCLUDE_DIR="$3/include" -DJPEG_LIBRARY="$3/lib/libjpeg.a" > "$1/cmake.log" 2>&1 &&
+    $5 "$3/bin/ninja" -C "$1/build" -j"$4" install > "$1/build.log" 2>&1 && rm -rf -- "$1/src" && touch "$1/.regress-done"
+  ' _ "$d" "$arch" "$tc" "$RG_JOBS" "$nonet" || { tail -n 20 "$d/cmake.log" "$d/build.log" >&2; return 1; }
+  echo "$d/prefix"
+}
+# (2.0) a JPEG photo with a gain map shown in HDR: HdrGainMap.cpp with the libultrahdr of its recipe
+# (gainmap/gainmap_test.cpp), HdrPicture.cpp and the build in the source (gainmap/gainmap_src.py), the recipe of Kodi
+# that brings libultrahdr and requires it, and their mutants
+stage_gainmap() {
+  local km
+  FFB=$(rg_ff_bridge) || rg_fail "the FFmpeg of the bridge"
+  UHDR=$(uhdr_host) || rg_fail "libultrahdr of its recipe"
+  km=$(git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:packages/mediacenter/kodi/package.mk")
+  if grep -q '^    PKG_DEPENDS_TARGET+=" libultrahdr"$' <<< "$km" &&
+    grep -q '^    KODI_PLATFORM="-DCORE_PLATFORM_NAME=gbm -DENABLE_LIBULTRAHDR=ON"$' <<< "$km"; then
+    rg_item gainmap-recipe PASSED "Kodi for GBM brings libultrahdr $(rg_pkgvar packages/graphics/libultrahdr PKG_VERSION) and requires it"
+  else
+    rg_item gainmap-recipe FAILED "the recipe of Kodi does not bring libultrahdr, or does not require it"
+  fi
+  check gainmap gainmap_src
+  mutants gainmap gainmap_src
+  mutants_clean
+}
+STAGES="$STAGES gainmap"
 
 rg_main "$STAGES" "$@"
