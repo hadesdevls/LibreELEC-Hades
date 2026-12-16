@@ -1,0 +1,69 @@
+LibreELEC Hades installer for Linux
+===================================
+
+One Python program (Python 3.8 or newer, nothing else to install) that:
+
+  - writes LibreELEC Hades to a USB drive or a memory card (the whole drive is erased);
+  - updates LibreELEC Hades on a drive with the update file of a release (.tar), keeping your settings and add-ons;
+  - downloads a release from GitHub, checked against its signature before it is kept.
+
+Writing and updating need the rights of root (sudo). Downloading and checking do not.
+
+
+Write a USB drive
+-----------------
+
+  1. Download the image of the release (LibreELEC-Hades-<version>-Generic.x86_64.img.gz) together with SHA256SUMS and
+     SHA256SUMS.sig, into the same folder. Or let the program download it:
+
+       python3 LibreELEC-Hades-Installer.py download
+
+  2. Plug in the USB drive and run:
+
+       sudo python3 LibreELEC-Hades-Installer.py write LibreELEC-Hades-<version>-Generic.x86_64.img.gz
+
+     The program lists the drives of the PC and offers only those it may write. To confirm, you type the name of the
+     drive (for example sdb). Everything on it is erased.
+
+  3. Start the PC from the drive (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker).
+
+
+Update LibreELEC Hades on a drive
+---------------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py update LibreELEC-Hades-<version>-Generic.x86_64.tar
+
+The file goes to the folder of updates of LibreELEC Hades on the drive. At its next start, LibreELEC Hades installs it
+and starts again. When the file came from "download" (or the signed hades-manifest.json of the release is next to it),
+LibreELEC Hades installs it by itself; otherwise it asks on its screen first, and with Secure Boot it does not install
+it. An older release is not installed this way: go back from LibreELEC Hades (Settings > LibreELEC > Updates >
+Available Versions), or write the image of that release.
+
+
+What it never does
+------------------
+
+  - It never writes the disk that your Linux runs from, nor any disk that your system uses (a mounted file system, a
+    swap), nor the drive that holds the image or this program.
+  - It never writes a disk inside the PC. An image written as it is to an internal disk would hide that disk from
+    itself when it starts. To install on an internal disk, use the installer for Windows, or the entry "Installer" in
+    the boot menu of a USB drive of LibreELEC Hades.
+  - Nothing runs in the background and nothing is installed. It goes to the network only for "download", and only to
+    the release page of LibreELEC Hades on GitHub.
+
+
+How it checks what it writes
+----------------------------
+
+Each release has its list of files signed (SHA256SUMS and SHA256SUMS.sig). The program checks the signature with the
+public keys of LibreELEC Hades written in it (the same that LibreELEC Hades and its installer for Windows have), and
+then looks for the SHA-256 of the image in that list. A file that nothing signed vouches for (your own build, for one)
+is written only after you type CONTINUE. Everything written to the drive is read back and compared before the program
+says it is done.
+
+  python3 LibreELEC-Hades-Installer.py verify <file>     says what vouches for a file
+  python3 LibreELEC-Hades-Installer.py list              the drives of this PC, and which can be written
+
+The language follows the system (English or Spanish); --lang en or --lang es chooses it.
+
+License: GPL-2.0-or-later.

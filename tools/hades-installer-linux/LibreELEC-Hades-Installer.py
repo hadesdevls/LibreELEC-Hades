@@ -1,0 +1,2756 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+# This file is part of LibreELEC Hades.
+
+'''LibreELEC Hades installer for Linux: writes an image of LibreELEC Hades to a USB drive or a memory card, updates
+LibreELEC Hades on a drive with the update file of a release (.tar), keeping its settings, and downloads a release.
+
+  sudo python3 LibreELEC-Hades-Installer.py write  [IMAGE] [--to DEVICE]
+  sudo python3 LibreELEC-Hades-Installer.py update [FILE.tar] [--to DEVICE]
+       python3 LibreELEC-Hades-Installer.py download [--version VERSION] [--update-file] [--folder FOLDER] [--list]
+       python3 LibreELEC-Hades-Installer.py verify FILE
+       python3 LibreELEC-Hades-Installer.py list
+       python3 LibreELEC-Hades-Installer.py --selftest FOLDER
+
+Only Python 3.8 or newer and its standard library; the programs mount, umount and (for an update) the file systems
+ext4, vfat and squashfs of the kernel. Nothing runs in the background and nothing is installed: the program does what
+it is asked, says it, and ends. It goes to the network only for "download", and only to the release page of
+LibreELEC Hades on GitHub (over HTTPS, following redirects only to GitHub's hosts of the files of a release).
+
+What it checks:
+  - an image or an update file against the signed list of its release (SHA256SUMS and SHA256SUMS.sig next to it, as
+    every release since 1.2.3 has them), or against the signed list of releases (hades-releases.json and its .sig) or
+    the signed manifest (hades-manifest.json and its .sig) that "download" keeps next to what it downloads. The
+    signatures are Ed25519 (RFC 8032), checked with the public keys of LibreELEC Hades written below, the same that
+    the system and the installer for Windows have, or with those of the signed policy of the root keys
+    (hades-policy.json), when one is there and a root key below signs it. Something that nothing signed vouches for is
+    written only after a question that needs a word typed;
+  - the drive: only a USB drive or a memory card is written. Never the disk that this Linux system runs from (any
+    disk that holds a mounted file system, a swap or a device of the system, other than a drive mounted under /media,
+    /run/media, /mnt or /var/media, which is unmounted first), never the disk of the image or of this program, never a disk inside
+    the PC (an image written as it is to an internal disk hides that disk from itself at the start: the installer for
+    Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, installs to an internal disk). The drive is
+    opened exclusively (the kernel refuses it when anything still uses it), its name has to be typed, the first MiB is
+    written last (a write cut short leaves no partition table), and everything written is read back and compared;
+  - an update: the file is copied to the storage of LibreELEC Hades on the drive (.update), where the system
+    installs it at its next start, as it does with one put there over the network. The proof that the system needs to
+    install it by itself (the signed manifest or list of releases that names the file) is copied next to it; without
+    one, LibreELEC Hades asks on its screen before it installs it (and does not install it with Secure Boot).
+'''
+
+import base64
+import binascii
+import calendar
+import errno
+import fcntl
+import gzip
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+PROGRAM_VERSION = '2.0'
+
+# ------------------------------------------------------------------------------------------------------- language
+
+ES = False
+
+
+def T(en, es):
+    '''The text in the language of the person: Spanish when the locale says so, else English.'''
+    return es if ES else en
+
+
+def set_language(choice=None):
+    global ES
+    if choice in ('en', 'es'):
+        ES = choice == 'es'
+        return
+    for name in ('LC_ALL', 'LC_MESSAGES', 'LANG'):
+        value = os.environ.get(name)
+        if value:
+            ES = value.lower().startswith('es')
+            return
+    ES = False
+
+
+class Stop(Exception):
+    '''Something that ends what was asked, with what the person is told (already in their language).'''
+
+
+def say(text=''):
+    print(text, flush=True)
+
+
+def ask(prompt):
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ''
+
+
+def ask_word(text, words):
+    '''Whether the person types one of words (case does not matter) after text.'''
+    say(text)
+    answer = ask('> ')
+    return answer.lower() in [w.lower() for w in words]
+
+
+def human(n):
+    '''n bytes as a person reads them (decimal units, as drives are sold).'''
+    for unit, size in (('TB', 10 ** 12), ('GB', 10 ** 9), ('MB', 10 ** 6)):
+        if n >= size:
+            return f'{n / size:.1f} {unit}'
+    return f'{n} B'
+
+
+# ------------------------------------------------------------------------------------------------------- Ed25519
+# The verification of RFC 8032, section 5.1.7, written out with Python's integers as the reference code of its
+# section 6 does: the same arithmetic as the installer for Windows (Signature.cs). It is not constant time, which a
+# check of public data does not need.
+
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
+
+
+def _recover_x(y, sign):
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _SQRT_M1 % _P
+    if (x * x - x2) % _P:
+        return None
+    if (x & 1) != sign:
+        x = _P - x
+    return x
+
+
+def _point(y, sign):
+    x = _recover_x(y, sign)
+    return None if x is None else (x, y, 1, x * y % _P)
+
+
+_B = _point(4 * pow(5, _P - 2, _P) % _P, 0)
+
+
+def _decode(b):
+    n = int.from_bytes(b, 'little')
+    return _point(n & ((1 << 255) - 1), n >> 255)
+
+
+def _add(p, q):
+    a = (p[1] - p[0]) * (q[1] - q[0]) % _P
+    b = (p[1] + p[0]) * (q[1] + q[0]) % _P
+    c = 2 * p[3] * q[3] * _D % _P
+    d = 2 * p[2] * q[2] % _P
+    e, f, g, h = b - a, d - c, d + c, b + a
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _multiply(s, p):
+    q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1:
+            q = _add(q, p)
+        p = _add(p, p)
+        s >>= 1
+    return q
+
+
+def _same(p, q):
+    return (p[0] * q[2] - q[0] * p[2]) % _P == 0 and (p[1] * q[2] - q[1] * p[2]) % _P == 0
+
+
+def _hash_mod_l(*parts):
+    return int.from_bytes(hashlib.sha512(b''.join(parts)).digest(), 'little') % _L
+
+
+def ed25519_verify(key, message, signature):
+    '''Whether the 64 bytes of signature are those of message by the key of those 32 bytes: [S]B = R + [k]A, with
+    k = SHA-512(R || A || message) modulo L, S below L, and R and A points of the curve.'''
+    if not isinstance(key, bytes) or not isinstance(signature, bytes) or len(key) != 32 or len(signature) != 64:
+        return False
+    a = _decode(key)
+    r = _decode(signature[:32])
+    if a is None or r is None:
+        return False
+    s = int.from_bytes(signature[32:], 'little')
+    if s >= _L:
+        return False
+    k = _hash_mod_l(signature[:32], key, message)
+    return _same(_multiply(s, _B), _add(r, _multiply(k, a)))
+
+
+# ------------------------------------------------------------------------------------------------------- keys
+
+# The public keys of LibreELEC Hades, as the update channel of the system has them
+# (packages/sysutils/hades-update-channel): release key 1, the one in use (id 444378a0ca23e565), release key 2, kept
+# apart for when the first has to be replaced (id da5e1e82124a210e), and root key 1, kept off line, which signs only the
+# policy that may change the release keys and withdraw releases.
+RELEASE_KEYS = ('xNiCz47zKLov6jSe9VicYhfNCA/v+rPBjEAzQsnwcww=', 'XPICry2F28eC7zSIT5rfVPhSCjBTBUE7Zeb0jnu9qzs=')
+ROOT_KEYS = ('oH07oeTu4PCafAxC1Z2rc3T6QYyeR1Zz4LcRn9U2EgY=',)
+
+
+def key_id(raw):
+    '''The id that a signature file gives its key: the first 8 bytes of the SHA-256 of the key, in hexadecimal.'''
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def key_map(texts):
+    keys = {}
+    for text in texts:
+        raw = base64.b64decode(text, validate=True)
+        keys[key_id(raw)] = raw
+    return keys
+
+
+class Trust:
+    '''The keys that may sign what a release publishes, the floor (the lowest release serial that may be installed)
+    and the release serials revoked: those of a policy signed by a root key, or the keys written above.'''
+
+    def __init__(self, keys, floor=0, revoked=frozenset(), policy=None):
+        self.keys, self.floor, self.revoked, self.policy = keys, floor, revoked, policy
+
+    def withdrawn(self, serial):
+        return serial < self.floor or serial in self.revoked
+
+
+def pinned_trust():
+    return Trust(key_map(RELEASE_KEYS))
+
+
+# ------------------------------------------------------------------------------------------------------- SHA256SUMS
+# Each release since 1.2.3 has SHA256SUMS signed with a release key (SHA256SUMS.sig): what is signed is
+# SUMS_LABEL and then SHA256SUMS, byte for byte, so that a signature of the list can never be taken for one of a
+# manifest of the update channel, nor the other way round. The same check as the installer for Windows (Release.Check).
+
+SUMS_LABEL = b'hades-sha256sums-1\n'
+SUMS_FORMAT = 'hades-sha256sums-signature-1'
+SUMS_NAME, SUMS_SIGNATURE_NAME = 'SHA256SUMS', 'SHA256SUMS.sig'
+SUMS_MAX, SIGNATURE_MAX = 1 << 20, 4096
+# (the names that a browser gives a second download of a file with the same name: "SHA256SUMS (1)" or "SHA256SUMS(1)",
+# and "SHA256SUMS (1).sig"; an old list or signature of another release can be left in the folder of the downloads
+# under the plain name, and the new ones then get these)
+OTHER_SUMS = re.compile(r'SHA256SUMS ?\([0-9]{1,3}\)', re.IGNORECASE)
+OTHER_SIGNATURE = re.compile(r'SHA256SUMS ?\([0-9]{1,3}\)\.sig', re.IGNORECASE)
+OTHER_MAX = 8
+SUMS_SIGNATURE_FILE = re.compile(
+    r'\{\s*"format"\s*:\s*"' + SUMS_FORMAT + r'"\s*,\s*"key"\s*:\s*"([0-9a-f]{16})"\s*,\s*"signature"\s*:\s*'
+    r'"([A-Za-z0-9+/]{86}==)"\s*\}\s*')
+SUMS_LINE = re.compile(r'([0-9a-f]{64}) [ *](.+)')
+
+VERIFIED, NOT_SIGNED, NO_MATCH = 'verified', 'not-signed', 'no-match'
+
+
+class Origin:
+    '''What the check of a file against the signed list of its release found: result (VERIFIED, NOT_SIGNED: nothing
+    signed says anything of it, NO_MATCH: something signed is there and does not hold), what (Listed, NoSignature,
+    NoList, NotListed, NotASignature, OtherKey, Changed, OtherHash, Unreadable), the key that signed (1, 2, ...), the
+    name that the list gives the file, why (in English, for the tests), the list and signature that verified when they
+    are copies of a second download, and whether there were other copies.'''
+
+    def __init__(self, result, what, why, key=0, line=''):
+        self.result, self.what, self.why, self.key, self.line = result, what, why, key, line
+        self.files, self.other_copies = '', False
+
+
+def _read_at_most(path, limit):
+    with open(path, 'rb') as f:
+        data = f.read(limit + 1)
+    return None if len(data) > limit else data
+
+
+def _copy_names(folder, plain, copy):
+    names = [plain] if os.path.isfile(os.path.join(folder, plain)) else []
+    copies = sorted(n for n in os.listdir(folder) if copy.fullmatch(n) and os.path.isfile(os.path.join(folder, n)))
+    return names + copies[:OTHER_MAX]
+
+
+def _check_pair(name, file_hash, keys, sig_path, sums_path):
+    sig_name, sums_name = os.path.basename(sig_path), os.path.basename(sums_path)
+    try:
+        if not os.path.isfile(sig_path):
+            return Origin(NOT_SIGNED, 'NoSignature', f'there is no {sig_name} next to the file')
+        if not os.path.isfile(sums_path):
+            return Origin(NOT_SIGNED, 'NoList', f'there is {sig_name} but no {sums_name} next to the file')
+        sig = _read_at_most(sig_path, SIGNATURE_MAX)
+        m = SUMS_SIGNATURE_FILE.fullmatch(sig.decode('ascii', 'replace')) if sig is not None else None
+        if m is None:
+            return Origin(NO_MATCH, 'NotASignature', f'{sig_name} is not a signature of a list of LibreELEC Hades')
+        key = next((i for i, k in enumerate(keys) if key_id(k) == m.group(1)), -1)
+        if key < 0:
+            return Origin(NO_MATCH, 'OtherKey', f'{sig_name} names the key {m.group(1)}, which is not one of LibreELEC '
+                                                'Hades')
+        sums = _read_at_most(sums_path, SUMS_MAX)
+        if sums is None:
+            return Origin(NO_MATCH, 'Unreadable', f'{sums_name} is larger than a list of a release')
+        if not ed25519_verify(keys[key], SUMS_LABEL + sums, base64.b64decode(m.group(2))):
+            return Origin(NO_MATCH, 'Changed', f'the signature in {sig_name} does not hold for {sums_name}: one of the '
+                                               'two was changed after it was signed')
+        named = None
+        for raw in sums.decode('utf-8', 'replace').split('\n'):
+            line = SUMS_LINE.fullmatch(raw.rstrip('\r'))
+            if not line:
+                continue
+            if line.group(1) == file_hash:
+                return Origin(VERIFIED, 'Listed', f'the signature holds for key {key + 1} ({m.group(1)}), and '
+                                                  f'{sums_name} lists the file as {line.group(2)}', key + 1, line.group(2))
+            if line.group(2).lower() == name.lower():
+                named = line.group(1)
+        if named is not None:
+            return Origin(NO_MATCH, 'OtherHash', f'the signed {sums_name} gives {name} another SHA-256 ({named[:16]}...): '
+                                                 'the file changed after it was signed')
+        return Origin(NOT_SIGNED, 'NotListed', f'the signed {sums_name} next to the file does not list it')
+    except (OSError, ValueError) as e:
+        return Origin(NO_MATCH, 'Unreadable', f'the files of the signature could not be read: {e}')
+
+
+def check_sums(path, file_hash, keys):
+    '''The file at path (its SHA-256: file_hash) against SHA256SUMS and SHA256SUMS.sig in its folder, with keys (a
+    list of raw keys, in their order). When those two do not verify it, the copies of a second download next to it are
+    tried too, every list with every signature: a pair whose signature holds and whose list has the SHA-256 of the
+    file verifies it. Never raises.'''
+    folder = os.path.dirname(os.path.abspath(path))
+    name = os.path.basename(path)
+    plain = _check_pair(name, file_hash, keys, os.path.join(folder, SUMS_SIGNATURE_NAME), os.path.join(folder, SUMS_NAME))
+    if plain.result == VERIFIED:
+        return plain
+    try:
+        signatures = _copy_names(folder, SUMS_SIGNATURE_NAME, OTHER_SIGNATURE)
+        lists = _copy_names(folder, SUMS_NAME, OTHER_SUMS)
+    except OSError:
+        return plain
+    copies = False
+    for signature in signatures:
+        for listed in lists:
+            if signature == SUMS_SIGNATURE_NAME and listed == SUMS_NAME:
+                continue
+            copies = True
+            c = _check_pair(name, file_hash, keys, os.path.join(folder, signature), os.path.join(folder, listed))
+            if c.result != VERIFIED:
+                continue
+            c.files = f'{listed}, {signature}'
+            c.why += f' ({listed} with {signature}; {SUMS_NAME} with {SUMS_SIGNATURE_NAME}: {plain.why})'
+            return c
+    plain.other_copies = copies
+    return plain
+
+
+# ------------------------------------------------------------------------------------------------------- the channel
+# The formats of the update channel, as the client of the system reads them (hades_update.py of the settings add-on of
+# LibreELEC Hades): the same fields, limits and checks.
+
+BASE_URL = 'https://github.com/hadesdevls/LibreELEC-Hades/releases/latest/download/'
+CHANNEL = 'stable'
+ARCH = 'Generic.x86_64'
+MANIFEST_NAME, MANIFEST_PREFIX = 'hades-manifest.json', b'hades-update-manifest-1\n'
+MANIFEST_FORMAT, MANIFEST_SIGNATURE_FORMAT = 'hades-update-manifest-1', 'hades-update-signature-1'
+POLICY_NAME, POLICY_PREFIX = 'hades-policy.json', b'hades-update-policy-1\n'
+POLICY_FORMAT, POLICY_SIGNATURE_FORMAT = 'hades-update-policy-1', 'hades-update-policy-signature-1'
+RELEASES_NAME, RELEASES_PREFIX = 'hades-releases.json', b'hades-update-releases-1\n'
+RELEASES_FORMAT, RELEASES_SIGNATURE_FORMAT = 'hades-update-releases-1', 'hades-update-releases-signature-1'
+MANIFEST_MAX, POLICY_MAX, RELEASES_MAX = 64 * 1024, 64 * 1024, 256 * 1024
+RELEASES_COUNT, REVOKED_MAX = 200, 1000
+FILE_MAX, IMAGE_MAX = 2 * 1024 ** 3, 4 * 1024 ** 3
+TIME_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
+FILE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.tar')
+IMAGE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.img\.gz')
+MANIFEST_FIELDS = frozenset(('format', 'channel', 'serial', 'issued', 'expires', 'release'))
+RELEASE_FIELDS = frozenset(('version', 'serial', 'min_serial', 'arch', 'notes', 'file'))
+FILE_FIELDS = frozenset(('name', 'url', 'size', 'sha256'))
+SIGNATURE_FIELDS = frozenset(('format', 'key', 'signature'))
+POLICY_FIELDS = frozenset(('format', 'serial', 'issued', 'root_keys', 'release_keys', 'floor', 'revoked'))
+POLICY_SIGNATURE_FIELDS = frozenset(('format', 'signatures'))
+SIGNATURE_ENTRY_FIELDS = frozenset(('key', 'signature'))
+RELEASES_FIELDS = frozenset(('format', 'channel', 'serial', 'issued', 'releases'))
+ENTRY_FIELDS = frozenset(('version', 'serial', 'min_serial', 'arch', 'notes', 'file', 'image'))
+OPTIONAL = frozenset(('notes',))
+ASSET_HOSTS = frozenset(('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'))
+MAX_REDIRECTS = 4
+USER_AGENT = 'LibreELEC-Hades-installer'
+
+
+class Untrusted(Exception):
+    '''Something of the channel that is not taken (in English: what was wrong).'''
+
+
+class Missing(Exception):
+    '''An address that the server says is not there (HTTP 404).'''
+
+
+class NetError(Exception):
+    '''A request that failed (in English).'''
+
+
+def _object(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f'the field {k!r} twice')
+        obj[k] = v
+    return obj
+
+
+def _constant(name):
+    raise ValueError(f'{name} is not a value of the channel')
+
+
+def strict_json(data):
+    '''The JSON of data (UTF-8, no field twice in an object, no NaN or infinity). Raises ValueError.'''
+    try:
+        return json.loads(data.decode('utf-8'), object_pairs_hook=_object, parse_constant=_constant)
+    except RecursionError:
+        raise ValueError('nested deeper than any file of the channel') from None
+
+
+def fields(obj, names, optional=frozenset(), what='the file'):
+    if not isinstance(obj, dict):
+        raise ValueError(f'{what} is not an object')
+    more, missing = set(obj) - names, names - optional - set(obj)
+    if more:
+        raise ValueError(f'{what} has fields that it may not have: {sorted(more)}')
+    if missing:
+        raise ValueError(f'{what} lacks {sorted(missing)}')
+
+
+def whole(value, low, high):
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def parse_time(text):
+    if not isinstance(text, str):
+        raise ValueError('time')
+    return calendar.timegm(time.strptime(text, TIME_FORMAT))
+
+
+def https_url(url):
+    if not isinstance(url, str) or len(url) > 2048 or any(c.isspace() or ord(c) < 32 for c in url):
+        return False
+    parts = urllib.parse.urlsplit(url)
+    try:
+        parts.port
+    except ValueError:
+        return False
+    return parts.scheme == 'https' and bool(parts.hostname)
+
+
+def redirect_allowed(current, new):
+    '''A redirect is followed only to HTTPS, naming no user, on the host and port of current or to one of GitHub's
+    hosts of the files of a release on the HTTPS port.'''
+    if not https_url(new):
+        return False
+    p, c = urllib.parse.urlsplit(new), urllib.parse.urlsplit(current)
+    if p.username is not None or p.password is not None:
+        return False
+    port, current_port = p.port or 443, c.port or 443
+    return (p.hostname, port) == (c.hostname, current_port) or (p.hostname in ASSET_HOSTS and port == 443)
+
+
+def verify_one(data, signature, keys, prefix, signature_format, limit, what):
+    '''Raises Untrusted unless signature (a signature file of signature_format) holds for prefix + data by one of keys
+    ({key_id: raw}).'''
+    if len(data) > limit or len(signature) > SIGNATURE_MAX:
+        raise Untrusted(f'a {what} or a signature larger than any that the channel sends')
+    try:
+        sig = strict_json(signature)
+        if not isinstance(sig, dict) or sig.get('format') != signature_format:
+            raise ValueError('format')
+        fields(sig, SIGNATURE_FIELDS, what='the signature file')
+        name, value = sig['key'], base64.b64decode(sig['signature'], validate=True)
+        if not isinstance(name, str) or len(value) != 64:
+            raise ValueError('fields')
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError, binascii.Error) as e:
+        raise Untrusted(f'the signature file is not one: {e}') from None
+    raw = keys.get(name)
+    if raw is None:
+        raise Untrusted(f'signed by key {name!r}, which is not one of LibreELEC Hades')
+    if not ed25519_verify(raw, prefix + data, value):
+        raise Untrusted(f'the signature does not match the {what}')
+
+
+def _key_list(value, low, high, what):
+    if not isinstance(value, list) or not low <= len(value) <= high:
+        raise ValueError(f'{what}: from {low} to {high} keys')
+    keys = {}
+    for text in value:
+        if not isinstance(text, str) or len(text) != 44:
+            raise ValueError(f'{what}: not an Ed25519 key')
+        raw = base64.b64decode(text, validate=True)
+        if len(raw) != 32:
+            raise ValueError(f'{what}: not an Ed25519 key')
+        if key_id(raw) in keys:
+            raise ValueError(f'{what}: a key twice')
+        keys[key_id(raw)] = raw
+    return keys
+
+
+def parse_policy(data):
+    '''(serial, root keys, release keys, floor, revoked) of a policy. Raises Untrusted.'''
+    if len(data) > POLICY_MAX:
+        raise Untrusted('a policy larger than any that the channel sends')
+    try:
+        p = strict_json(data)
+        if not isinstance(p, dict) or p.get('format') != POLICY_FORMAT:
+            raise ValueError('not a policy of this format')
+        fields(p, POLICY_FIELDS, what='the policy')
+        if not whole(p['serial'], 1, 2 ** 53):
+            raise ValueError('serial')
+        parse_time(p['issued'])
+        roots = _key_list(p['root_keys'], 1, 4, 'root_keys')
+        keys = _key_list(p['release_keys'], 1, 8, 'release_keys')
+        if set(roots) & set(keys):
+            raise ValueError('a key that is a root key and a release key')
+        if not whole(p['floor'], 0, 2 ** 53):
+            raise ValueError('floor')
+        revoked = p['revoked']
+        if (not isinstance(revoked, list) or len(revoked) > REVOKED_MAX
+                or not all(whole(s, 1, 2 ** 53) for s in revoked) or len(set(revoked)) != len(revoked)):
+            raise ValueError('revoked')
+    except (ValueError, UnicodeDecodeError, OverflowError, binascii.Error) as e:
+        raise Untrusted(f'the policy is not a valid one: {e}') from None
+    return p['serial'], roots, keys, p['floor'], frozenset(revoked)
+
+
+def policy_signers(data, signature, keys):
+    '''The key ids of those of keys that sign data in the signature file of a policy.'''
+    if len(data) > POLICY_MAX or len(signature) > SIGNATURE_MAX:
+        raise Untrusted('a policy or a signature file larger than any that the channel sends')
+    try:
+        s = strict_json(signature)
+        if not isinstance(s, dict) or s.get('format') != POLICY_SIGNATURE_FORMAT:
+            raise ValueError('format')
+        fields(s, POLICY_SIGNATURE_FIELDS, what='the signature file')
+        listed = s['signatures']
+        if not isinstance(listed, list) or not 1 <= len(listed) <= 8:
+            raise ValueError('from 1 to 8 signatures')
+        pairs = {}
+        for e in listed:
+            fields(e, SIGNATURE_ENTRY_FIELDS, what='a signature')
+            value = base64.b64decode(e['signature'], validate=True)
+            if not isinstance(e['key'], str) or len(value) != 64 or e['key'] in pairs:
+                raise ValueError('a signature')
+            pairs[e['key']] = value
+    except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as e:
+        raise Untrusted(f'the signature file of the policy is not one: {e}') from None
+    return {k for k, v in pairs.items() if k in keys and ed25519_verify(keys[k], POLICY_PREFIX + data, v)}
+
+
+def accept_policy(data, signature, roots):
+    '''The Trust of a policy signed by one of roots (the root keys written above) and by one of its own root keys.
+    Raises Untrusted. (This program keeps nothing between runs: it starts from the root keys written in it each time.)'''
+    if not policy_signers(data, signature, roots):
+        raise Untrusted('the policy is not signed by a root key of LibreELEC Hades')
+    serial, own_roots, keys, floor, revoked = parse_policy(data)
+    if not policy_signers(data, signature, own_roots):
+        raise Untrusted('the policy is not signed by one of its own root keys')
+    return Trust(keys, floor, revoked, serial)
+
+
+def _check_file(f, name, limit, what):
+    fields(f, FILE_FIELDS, what=what)
+    if not isinstance(f.get('name'), str) or not name.fullmatch(f['name']):
+        raise ValueError(f'{what}: name')
+    if not https_url(f.get('url')):
+        raise ValueError(f'{what}: address')
+    if not whole(f.get('size'), 1, limit):
+        raise ValueError(f'{what}: size')
+    if not isinstance(f.get('sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', f['sha256']):
+        raise ValueError(f'{what}: SHA-256')
+
+
+def parse_releases(data, channel=CHANNEL):
+    '''The list of releases of data, whose signature has been checked. Raises Untrusted.'''
+    if len(data) > RELEASES_MAX:
+        raise Untrusted('a list of releases larger than any that the channel sends')
+    try:
+        c = strict_json(data)
+        if not isinstance(c, dict) or c.get('format') != RELEASES_FORMAT:
+            raise ValueError('not a list of releases of this format')
+        fields(c, RELEASES_FIELDS, what='the list of releases')
+        if c['channel'] != channel:
+            raise ValueError(f'for channel {c["channel"]!r}, not {channel!r}')
+        if not whole(c['serial'], 1, 2 ** 53):
+            raise ValueError('serial')
+        parse_time(c['issued'])
+        listed = c['releases']
+        if not isinstance(listed, list) or not 1 <= len(listed) <= RELEASES_COUNT:
+            raise ValueError(f'from 1 to {RELEASES_COUNT} releases')
+        seen, names = set(), set()
+        for r in listed:
+            fields(r, ENTRY_FIELDS, OPTIONAL, 'a release of the list')
+            version, arch = r['version'], r['arch']
+            if not isinstance(version, str) or not 0 < len(version) <= 64 or not version.isprintable():
+                raise ValueError('version')
+            if not isinstance(arch, str) or not 0 < len(arch) <= 64 or not arch.isprintable():
+                raise ValueError(f'arch of {version}')
+            if not whole(r['serial'], 1, 2 ** 53):
+                raise ValueError(f'serial of {version}')
+            if not whole(r['min_serial'], 1, r['serial']):
+                raise ValueError(f'min_serial of {version} (a whole number, at most the serial of the release)')
+            if 'notes' in r and not https_url(r['notes']):
+                raise ValueError(f'notes of {version}')
+            _check_file(r['file'], FILE_NAME, FILE_MAX, f'the file of {version}')
+            _check_file(r['image'], IMAGE_NAME, IMAGE_MAX, f'the image of {version}')
+            if (r['serial'], arch) in seen or r['file']['name'] in names or r['image']['name'] in names:
+                raise ValueError(f'release {version} twice')
+            seen.add((r['serial'], arch))
+            names.update((r['file']['name'], r['image']['name']))
+    except (ValueError, UnicodeDecodeError, OverflowError) as e:
+        raise Untrusted(f'the list of releases is not a valid one: {e}') from None
+    return c
+
+
+def parse_manifest(data, channel=CHANNEL, arch=ARCH):
+    '''The fields of a manifest whose signature has been checked. Raises Untrusted.'''
+    try:
+        m = strict_json(data)
+        if not isinstance(m, dict) or m.get('format') != MANIFEST_FORMAT:
+            raise ValueError('not a manifest of this format')
+        fields(m, MANIFEST_FIELDS, what='the manifest')
+        if m['channel'] != channel:
+            raise ValueError(f'for channel {m["channel"]!r}, not {channel!r}')
+        if not whole(m['serial'], 1, 2 ** 53):
+            raise ValueError('serial')
+        if parse_time(m['expires']) <= parse_time(m['issued']):
+            raise ValueError('expires before it is issued')
+        r = m['release']
+        fields(r, RELEASE_FIELDS, OPTIONAL, 'its release')
+        if r['arch'] != arch:
+            raise ValueError(f'for {r["arch"]!r}, not {arch!r}')
+        if not isinstance(r['version'], str) or not 0 < len(r['version']) <= 64 or not r['version'].isprintable():
+            raise ValueError('version')
+        if not whole(r['serial'], 1, 2 ** 53):
+            raise ValueError('release serial')
+        if not whole(r['min_serial'], 1, r['serial']):
+            raise ValueError('min_serial')
+        if 'notes' in r and not https_url(r['notes']):
+            raise ValueError('notes')
+        _check_file(r['file'], FILE_NAME, FILE_MAX, 'its file')
+    except (ValueError, UnicodeDecodeError, OverflowError) as e:
+        raise Untrusted(f'the manifest is not a valid one: {e}') from None
+    return m
+
+
+def choices(catalog, trust, arch=ARCH):
+    '''The releases of catalog that may be installed (of arch, not withdrawn by the policy), newest first.'''
+    return sorted((r for r in catalog['releases'] if r['arch'] == arch and not trust.withdrawn(r['serial'])),
+                  key=lambda r: -r['serial'])
+
+
+# ------------------------------------------------------------------------------------------------------- local proofs
+
+def _read_pair(folder, name, limit):
+    '''(data, signature) of name and name.sig in folder, or None when either is not there.'''
+    try:
+        data = _read_at_most(os.path.join(folder, name), limit)
+        signature = _read_at_most(os.path.join(folder, name + '.sig'), SIGNATURE_MAX)
+    except FileNotFoundError:
+        return None
+    if data is None or signature is None:
+        raise Untrusted(f'{name} or its signature is larger than any that the channel sends')
+    return data, signature
+
+
+def local_trust(folder, roots=None):
+    '''(Trust, note) for the files in folder: that of the policy next to them (hades-policy.json and its .sig, which
+    "download" keeps) when a root key signs it, else the keys written above. note says what was used, or why a policy
+    there was not taken (then nothing next to it is trusted more than the keys written above).'''
+    roots = key_map(ROOT_KEYS) if roots is None else roots
+    try:
+        pair = _read_pair(folder, POLICY_NAME, POLICY_MAX)
+        if pair is None:
+            return pinned_trust(), None
+        t = accept_policy(pair[0], pair[1], roots)
+        return t, f'policy {t.policy} of the root keys (next to it)'
+    except (OSError, Untrusted) as e:
+        return pinned_trust(), f'the policy next to it was not taken: {e}'
+
+
+class Proof:
+    '''What vouches for a file: how ('manifest', 'releases' or 'sums'), the release entry (manifest or list), the
+    files next to it that say so, and its pair of bytes for an update (to be copied next to it).'''
+
+    def __init__(self, how, entry=None, names=(), pair=None, kind=None):
+        self.how, self.entry, self.names, self.pair, self.kind = how, entry, names, pair, kind
+
+
+def file_proofs(path, file_hash, size, trust):
+    '''The signed manifest and list of releases next to the file at path that name a file with its SHA-256 and size:
+    [(Proof, problem)] with problem None for one that holds. kind: 'file' (an update file) or 'image'.'''
+    folder = os.path.dirname(os.path.abspath(path))
+    out = []
+    try:
+        pair = _read_pair(folder, MANIFEST_NAME, MANIFEST_MAX)
+        if pair is not None:
+            verify_one(pair[0], pair[1], trust.keys, MANIFEST_PREFIX, MANIFEST_SIGNATURE_FORMAT, MANIFEST_MAX, 'manifest')
+            r = parse_manifest(pair[0])['release']
+            if r['file']['sha256'] == file_hash and r['file']['size'] == size:
+                out.append((Proof('manifest', r, (MANIFEST_NAME, MANIFEST_NAME + '.sig'), pair, 'file'), None))
+    except (OSError, Untrusted) as e:
+        out.append((Proof('manifest'), str(e)))
+    try:
+        pair = _read_pair(folder, RELEASES_NAME, RELEASES_MAX)
+        if pair is not None:
+            verify_one(pair[0], pair[1], trust.keys, RELEASES_PREFIX, RELEASES_SIGNATURE_FORMAT, RELEASES_MAX,
+                       'list of releases')
+            for r in parse_releases(pair[0])['releases']:
+                for kind in ('file', 'image'):
+                    if r['arch'] == ARCH and r[kind]['sha256'] == file_hash and r[kind]['size'] == size:
+                        out.append((Proof('releases', r, (RELEASES_NAME, RELEASES_NAME + '.sig'), pair, kind), None))
+    except (OSError, Untrusted) as e:
+        out.append((Proof('releases'), str(e)))
+    return out
+
+
+def sha256_file(path, progress=None):
+    digest, n = hashlib.sha256(), 0
+    size = os.path.getsize(path)
+    with open(path, 'rb') as f:
+        for piece in iter(lambda: f.read(4 * 1024 * 1024), b''):
+            digest.update(piece)
+            n += len(piece)
+            if progress:
+                progress(n, size)
+    return digest.hexdigest(), n
+
+
+class Vouch:
+    '''Everything that was found of a file: sums (Origin), proofs ([(Proof, problem)]), trust note, and the release
+    when something signed names it (entry), withdrawn when the policy withdraws that release.'''
+
+    def __init__(self, path, file_hash, size, sums, proofs, trust, note):
+        self.path, self.hash, self.size, self.sums, self.proofs, self.trust, self.note = (
+            path, file_hash, size, sums, proofs, trust, note)
+        good = [p for p, problem in proofs if problem is None]
+        self.entry = good[0].entry if good else None
+        self.signed = sums.result == VERIFIED or bool(good)
+        self.withdrawn = self.entry is not None and trust.withdrawn(self.entry['serial'])
+        self.bad = sums.result == NO_MATCH or any(problem for _, problem in proofs)
+
+    def proof_for_update(self):
+        '''The proof to copy next to an update file: the manifest when it names it (every system since 1.2 reads it),
+        else the list of releases (a system since 2.0 reads it).'''
+        good = [p for p, problem in self.proofs if problem is None and p.kind == 'file']
+        for how in ('manifest', 'releases'):
+            for p in good:
+                if p.how == how:
+                    return p
+        return None
+
+
+def vouch(path, roots=None, progress=None):
+    file_hash, size = sha256_file(path, progress)
+    trust, note = local_trust(os.path.dirname(os.path.abspath(path)), roots)
+    keys = list(trust.keys.values())
+    sums = check_sums(path, file_hash, keys)
+    proofs = file_proofs(path, file_hash, size, trust)
+    return Vouch(path, file_hash, size, sums, proofs, trust, note)
+
+
+def vouch_text(v):
+    '''What the person is told of a file (in their language), as lines.'''
+    lines = []
+    if v.sums.result == VERIFIED:
+        lines.append(T(f'Signed by LibreELEC Hades: SHA256SUMS lists it as {v.sums.line} (key {v.sums.key}).',
+                       f'Firmado por LibreELEC Hades: SHA256SUMS lo incluye como {v.sums.line} (clave {v.sums.key}).'))
+    for p, problem in v.proofs:
+        if problem is None:
+            name = p.entry[p.kind]['name']
+            lines.append(T(f'Signed by LibreELEC Hades: {p.names[0]} names it ({p.entry["version"]}, {name}).',
+                           f'Firmado por LibreELEC Hades: {p.names[0]} lo nombra ({p.entry["version"]}, {name}).'))
+    if not v.signed:
+        if v.sums.result == NO_MATCH:
+            lines.append(T(f'The signature next to it does NOT hold: {v.sums.why}. Download it again.',
+                           f'La firma que hay junto a él NO coincide: {v.sums.why}. Vuelve a descargarlo.'))
+        else:
+            lines.append(T('Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its '
+                           f'release next to it, or they do not list it: {v.sums.why}).',
+                           'Nada firmado por LibreELEC Hades lo respalda (no hay junto a él SHA256SUMS y SHA256SUMS.sig '
+                           f'de su versión, o no lo incluyen: {v.sums.why}).'))
+    for p, problem in v.proofs:
+        if problem is not None:
+            lines.append(T(f'{p.how}: not taken: {problem}', f'{p.how}: no se acepta: {problem}'))
+    if v.note:
+        lines.append(v.note)
+    if v.withdrawn:
+        lines.append(T(f'LibreELEC Hades has WITHDRAWN this release ({v.entry["version"]}): its policy no longer lets it be '
+                       'installed (a security problem, most likely). Use a newer one.',
+                       f'LibreELEC Hades ha RETIRADO esta versión ({v.entry["version"]}): su política ya no deja '
+                       'instalarla (lo más probable, un problema de seguridad). Usa una más nueva.'))
+    return lines
+
+
+# ------------------------------------------------------------------------------------------------------- network
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    max_redirections = MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not redirect_allowed(req.full_url, newurl):
+            raise NetError(f'a redirect that is not followed: from {shown(req.full_url)} to {shown(newurl)}')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def shown(url):
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc.rpartition('@')[2], parts.path, '', ''))
+    except ValueError:
+        return '(an address that cannot be read)'
+
+
+def http_open(url, headers=None, timeout=30):
+    '''A GET of url over HTTPS, with a fixed user agent and nothing else of this PC, no proxy of the environment, and
+    redirects only as redirect_allowed() says. Raises Missing (404) or NetError.'''
+    if not https_url(url):
+        raise NetError(f'not an HTTPS address: {shown(url)}')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Redirects(),
+                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    try:
+        return opener.open(urllib.request.Request(url, headers={'User-Agent': USER_AGENT, **(headers or {})}),
+                           timeout=timeout)
+    except NetError:
+        raise
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise Missing(shown(url)) from None
+        raise NetError(f'{shown(url)}: HTTP {e.code} {e.reason}') from None
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
+        raise NetError(f'{shown(url)}: {getattr(e, "reason", e)}') from None
+
+
+def fetch(url, limit):
+    '''The bytes at url, at most limit of them.'''
+    data = bytearray()
+    with http_open(url) as response:
+        while len(data) <= limit:
+            try:
+                piece = response.read(min(65536, limit + 1 - len(data)))
+            except (OSError, http.client.HTTPException) as e:
+                raise NetError(f'{shown(url)}: {e}') from None
+            if not piece:
+                break
+            data += piece
+    if len(data) > limit:
+        raise Untrusted(f'{shown(url)}: more than the {limit} bytes that it may have')
+    return bytes(data)
+
+
+def fetch_pair(base, name, limit):
+    return fetch(urllib.parse.urljoin(base, name), limit), fetch(urllib.parse.urljoin(base, name + '.sig'), SIGNATURE_MAX)
+
+
+def http_range(url, start):
+    '''A response for url from byte start (a Range when start > 0) and whether it starts there.'''
+    response = http_open(url, {'Range': f'bytes={start}-'} if start else None, timeout=60)
+    if start and response.status != 206:
+        return response, False
+    return response, True
+
+
+def download_file(url, size, sha256, dest, opener=http_range, progress=None, tries=5):
+    '''The file at url into dest, only when it has size bytes and that SHA-256: it comes into dest + ".part" (a part
+    left by an earlier run, no larger than size, is continued with a Range), is written to the drive, read back and
+    checked, and only then renamed to dest. A connection that is lost is tried again from where it stopped, up to tries
+    requests; a file made of pieces that does not match is downloaded once more from its first byte. Raises NetError,
+    Missing or Untrusted.'''
+    part = dest + '.part'
+    whole_again = False
+    for attempt in range(tries):
+        have = os.path.getsize(part) if os.path.isfile(part) else 0
+        if have > size or whole_again:
+            os.remove(part)
+            have, whole_again = 0, False
+        if have < size:
+            try:
+                response, ranged = opener(url, have)
+                with response:
+                    mode = 'ab' if ranged and have else 'wb'
+                    if not ranged:
+                        have = 0
+                    with open(part, mode) as f:
+                        while have < size:
+                            piece = response.read(min(1024 * 1024, size - have))
+                            if not piece:
+                                break
+                            f.write(piece)
+                            have += len(piece)
+                            if progress:
+                                progress(have, size)
+                        f.flush()
+                        os.fsync(f.fileno())
+                        if have == size and response.read(1):
+                            f.close()
+                            os.remove(part)
+                            raise Untrusted(f'{shown(url)}: more than the {size} bytes of the list')
+            except (NetError, OSError, http.client.HTTPException) as e:
+                if isinstance(e, NetError) and attempt + 1 < tries:
+                    time.sleep(min(30, 2 ** attempt))
+                    continue
+                if isinstance(e, NetError):
+                    raise
+                raise NetError(f'{shown(url)}: {e}') from None
+            if have < size:
+                if attempt + 1 < tries:
+                    continue
+                raise NetError(f'{shown(url)}: the connection ended {size - have} bytes before the end')
+        got, n = sha256_file(part)
+        if n == size and got == sha256:
+            os.replace(part, dest)
+            return dest
+        whole_again = True
+    if os.path.exists(part):
+        os.remove(part)
+    raise Untrusted(f'{shown(url)}: what came is not the file of the signed list (its SHA-256 differs)')
+
+
+# ------------------------------------------------------------------------------------------------------- drives
+
+SYS = '/sys'
+LINUX_TYPE = '0fc63daf-8483-4772-8e79-3d69d8477de4'
+HADES_LABEL = 'LIBREELEC'
+# (where a drive that is plugged in is mounted: by the desktop, by hand, and by LibreELEC and CoreELEC)
+REMOVABLE_MOUNTS = ('/media/', '/run/media/', '/mnt/', '/var/media/')
+SKIPPED = re.compile(r'(loop|ram|zram|dm-|md|sr|nbd|fd|mtdblock|ubiblock)')
+SECTOR = 512
+HEAD = 1024 * 1024
+
+
+class Disk:
+    def __init__(self, name):
+        self.name, self.path = name, '/dev/' + name
+        self.size = 0
+        self.dev = ''
+        self.removable = self.readonly = False
+        self.transport = self.mmc_type = ''
+        self.model = self.serial = ''
+        self.partitions = []    # [Part]
+        self.mounts = []        # [(mount point, device)] of the disk and its partitions
+        self.system = []        # why it is a disk of this system (texts in English)
+        self.keep = []          # what of this program it holds
+
+    def title(self):
+        bits = [self.path, human(self.size)]
+        if self.model:
+            bits.append(self.model)
+        if self.serial:
+            bits.append(T('serial ', 'serie ') + self.serial)
+        if self.transport:
+            bits.append(self.transport.upper())
+        return ', '.join(bits)
+
+
+class Part:
+    def __init__(self, name, number, start, size, dev):
+        self.name, self.path, self.number, self.start, self.size, self.dev = name, '/dev/' + name, number, start, size, dev
+
+
+def _read(path, default=''):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def _udev(dev):
+    '''The properties that udev keeps of a device (its database, read only), {} when there is none.'''
+    out = {}
+    for line in _read(f'/run/udev/data/b{dev}').splitlines():
+        if line.startswith('E:') and '=' in line:
+            k, _, v = line[2:].partition('=')
+            out[k] = v
+    return out
+
+
+def _disks_of(dev, sys_root=SYS, seen=None):
+    '''The names of the disks that hold the block device dev ("major:minor"): its disk when it is a partition, itself
+    when it is a disk, and for a device of the device mapper, md or a loop, the disks under it (slaves, and the file of
+    a loop).'''
+    seen = set() if seen is None else seen
+    if dev in seen:
+        return set()
+    seen.add(dev)
+    link = os.path.join(sys_root, 'dev/block', dev)
+    try:
+        real = os.path.realpath(link)
+    except OSError:
+        return set()
+    if not os.path.exists(real):
+        return set()
+    if os.path.exists(os.path.join(real, 'partition')):
+        parent = os.path.dirname(real)
+        if not SKIPPED.match(os.path.basename(parent)):
+            return {os.path.basename(parent)}
+        # (a partition of a loop or the like: what that stands on)
+        return _disks_of(_read(os.path.join(parent, 'dev')), sys_root, seen)
+    name = os.path.basename(real)
+    out = set()
+    slaves = os.path.join(real, 'slaves')
+    if os.path.isdir(slaves):
+        for s in os.listdir(slaves):
+            out |= _disks_of(_read(os.path.join(slaves, s, 'dev')), sys_root, seen)
+    backing = _read(os.path.join(real, 'loop', 'backing_file'))
+    if backing:
+        try:
+            out |= _disks_of(_devnum(os.stat(backing).st_dev), sys_root, seen)
+        except OSError:
+            pass
+    if not out and not SKIPPED.match(name):
+        out.add(name)
+    return out
+
+
+def _devnum(n):
+    return f'{os.major(n)}:{os.minor(n)}'
+
+
+def _unescape(text):
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), text)
+
+
+def mounts(mountinfo='/proc/self/mountinfo'):
+    '''[(device "major:minor" or None, source, mount point, fstype, options)] of every mount.'''
+    out = []
+    for line in _read(mountinfo).splitlines():
+        left, sep, right = line.partition(' - ')
+        a, b = left.split(), right.split()
+        if not sep or len(a) < 6 or len(b) < 2:
+            continue
+        major = a[2].split(':')[0]
+        out.append((a[2] if major != '0' else None, _unescape(b[1]), _unescape(a[4]), b[0], a[5]))
+    return out
+
+
+def system_uses(sys_root=SYS):
+    '''{disk name: [why]} of the disks that this Linux system uses: a mounted file system (any mount point but those
+    of REMOVABLE_MOUNTS, which a drive plugged in gets, and which are unmounted before it is written),
+    a swap, the disks of a btrfs that is mounted, and what a device mapper, md or loop of these stands on.'''
+    uses = {}
+
+    def add(dev, why):
+        for d in _disks_of(dev, sys_root):
+            uses.setdefault(d, []).append(why)
+
+    for dev, source, point, fstype, opts in mounts():
+        devs = {dev} if dev else set()
+        if source.startswith('/dev/'):
+            try:
+                st = os.stat(source)
+                if stat.S_ISBLK(st.st_mode):
+                    devs.add(_devnum(st.st_rdev))
+            except OSError:
+                pass
+        if not devs:
+            continue
+        if not point.startswith(REMOVABLE_MOUNTS):
+            for d in devs:
+                add(d, f'{point} ({fstype})')
+    for line in _read('/proc/swaps').splitlines()[1:]:
+        path = _unescape(line.split()[0]) if line.split() else ''
+        try:
+            st = os.stat(path)
+            add(_devnum(st.st_rdev if stat.S_ISBLK(st.st_mode) else st.st_dev), f'swap {path}')
+        except OSError:
+            pass
+    btrfs = os.path.join(sys_root, 'fs/btrfs')
+    if os.path.isdir(btrfs):
+        for fs in os.listdir(btrfs):
+            devices = os.path.join(btrfs, fs, 'devices')
+            if os.path.isdir(devices):
+                for name in os.listdir(devices):
+                    add(_read(os.path.join(devices, name, 'dev')), f'btrfs {fs}')
+    return uses
+
+
+def holders_of(path, sys_root=SYS):
+    '''The disks that hold the file at path.'''
+    try:
+        return _disks_of(_devnum(os.stat(path).st_dev), sys_root)
+    except OSError:
+        return set()
+
+
+def list_disks(keep_paths=(), sys_root=SYS):
+    '''Every disk of this PC (/sys/block, without loops, RAM disks, optical drives and the like), with what it is and
+    what of it this system uses. keep_paths: files that this program needs (the image, itself).'''
+    uses = system_uses(sys_root)
+    keep = {}
+    for p in keep_paths:
+        for d in holders_of(p, sys_root):
+            keep.setdefault(d, []).append(p)
+    all_mounts = mounts()
+    disks = []
+    block = os.path.join(sys_root, 'block')
+    for name in sorted(os.listdir(block)):
+        if SKIPPED.match(name):
+            continue
+        base = os.path.join(block, name)
+        d = Disk(name)
+        d.size = int(_read(os.path.join(base, 'size'), '0') or 0) * SECTOR
+        d.dev = _read(os.path.join(base, 'dev'))
+        d.removable = _read(os.path.join(base, 'removable')) == '1'
+        d.readonly = _read(os.path.join(base, 'ro')) == '1'
+        device = os.path.realpath(os.path.join(base, 'device')) if os.path.exists(os.path.join(base, 'device')) else ''
+        if '/usb' in device:
+            d.transport = 'usb'
+        elif name.startswith('mmcblk'):
+            d.transport = 'mmc'
+        elif name.startswith('nvme'):
+            d.transport = 'nvme'
+        elif '/ata' in device:
+            d.transport = 'sata'
+        elif 'virtio' in device:
+            d.transport = 'virtio'
+        elif device:
+            d.transport = 'other'
+        info = _udev(d.dev)
+        vendor = _read(os.path.join(base, 'device/vendor'))
+        model = info.get('ID_MODEL', '').replace('_', ' ') or _read(os.path.join(base, 'device/model'))
+        d.model = f'{vendor} {model}'.strip() if vendor and vendor not in model else model
+        d.mmc_type = _read(os.path.join(base, 'device/type'))
+        d.serial = info.get('ID_SERIAL_SHORT', '') or _read(os.path.join(base, 'device/serial'))
+        for entry in sorted(os.listdir(base)):
+            pbase = os.path.join(base, entry)
+            if os.path.isfile(os.path.join(pbase, 'partition')):
+                d.partitions.append(Part(entry, int(_read(os.path.join(pbase, 'partition'), '0') or 0),
+                                         int(_read(os.path.join(pbase, 'start'), '0') or 0) * SECTOR,
+                                         int(_read(os.path.join(pbase, 'size'), '0') or 0) * SECTOR,
+                                         _read(os.path.join(pbase, 'dev'))))
+        d.partitions.sort(key=lambda p: p.start)
+        devs = {d.dev} | {p.dev for p in d.partitions}
+        for dev, source, point, fstype, opts in all_mounts:
+            if dev in devs:
+                d.mounts.append((point, source))
+        d.system = uses.get(name, [])
+        d.keep = keep.get(name, [])
+        disks.append(d)
+    return disks
+
+
+def writable_problem(d, need):
+    '''Why the disk d may not be written with an image of need bytes (in the language of the person), or None.'''
+    if d.system:
+        return T('this Linux system uses it (' + ', '.join(d.system[:3]) + ')',
+                 'este sistema Linux la usa (' + ', '.join(d.system[:3]) + ')')
+    if d.keep:
+        return T('it holds ' + ', '.join(d.keep), 'contiene ' + ', '.join(d.keep))
+    # (a memory card: an SD card in a reader of the PC; the eMMC of a laptop is the memory "MMC" soldered inside it)
+    if d.transport not in ('usb', 'mmc') or (d.transport == 'mmc' and d.mmc_type != 'SD'):
+        return T('it is a disk inside the PC (' + (d.transport or '?') + '): use the installer for Windows, or the entry '
+                 '"Installer" of a USB drive of LibreELEC Hades, to install there',
+                 'es un disco dentro del PC (' + (d.transport or '?') + '): para instalar ahí, usa el instalador para '
+                 'Windows o la entrada "Installer" de una unidad USB de LibreELEC Hades')
+    if re.fullmatch(r'mmcblk[0-9]+boot[0-9]+|mmcblk[0-9]+rpmb', d.name):
+        return T('it is a boot area of a memory chip', 'es un área de arranque de un chip de memoria')
+    if d.readonly:
+        return T('it is read only', 'es de solo lectura')
+    if d.size < need:
+        return T(f'it is too small ({human(d.size)}; the image needs {human(need)})',
+                 f'es demasiado pequeña ({human(d.size)}; la imagen necesita {human(need)})')
+    return None
+
+
+def update_problem(d):
+    '''Why LibreELEC Hades on the disk d may not be updated from here, or None.'''
+    if d.system:
+        return T('this Linux system uses it (' + ', '.join(d.system[:3]) + ')',
+                 'este sistema Linux la usa (' + ', '.join(d.system[:3]) + ')')
+    if d.readonly:
+        return T('it is read only', 'es de solo lectura')
+    return None
+
+
+# ------------------------------------------------------------------------------------------------------- GPT, Hades
+
+def _guid(b):
+    return str(uuid.UUID(bytes_le=bytes(b)))
+
+
+def read_gpt(read):
+    '''[(type guid, first byte, size in bytes, partition number)] of the GPT that read(offset, length) gives, or None.'''
+    head = read(SECTOR, SECTOR)
+    if len(head) != SECTOR or head[:8] != b'EFI PART':
+        return None
+    entries_lba, count, entry_size = struct.unpack_from('<QII', head, 72)
+    if not 128 <= entry_size <= 1024 or count > 1024 or entries_lba < 2:
+        return None
+    table = read(entries_lba * SECTOR, count * entry_size)
+    if len(table) != count * entry_size:
+        return None
+    out = []
+    for i in range(count):
+        e = table[i * entry_size:(i + 1) * entry_size]
+        if e[:16] == bytes(16):
+            continue
+        first, last = struct.unpack_from('<QQ', e, 32)
+        if last >= first:
+            out.append((_guid(e[:16]), first * SECTOR, (last - first + 1) * SECTOR, i + 1))
+    return sorted(out, key=lambda p: p[1])
+
+
+def is_hades_system(boot_sector, size):
+    '''Whether a partition of size bytes, starting with boot_sector, is the system partition of LibreELEC Hades (FAT,
+    with the label LIBREELEC, at least 512 MiB): the test of the installer for Windows.'''
+    if size < 512 * 1024 * 1024 or len(boot_sector) < SECTOR or boot_sector[510:512] != b'\x55\xaa':
+        return False
+    return (boot_sector[71:82].decode('ascii', 'replace').rstrip() == HADES_LABEL or
+            boot_sector[43:54].decode('ascii', 'replace').rstrip() == HADES_LABEL)
+
+
+def find_hades(read):
+    '''((system offset, size, number), (storage offset, size, number)) of LibreELEC Hades on a disk (read(offset,
+    length)): a system partition and, right after it (within 16 MiB), a Linux partition; or None.'''
+    gpt = read_gpt(read)
+    if not gpt:
+        return None
+    for a, b in zip(gpt, gpt[1:]):
+        if b[0] != LINUX_TYPE or b[1] < a[1] + a[2] or b[1] - (a[1] + a[2]) > 16 * 1024 * 1024:
+            continue
+        if is_hades_system(read(a[1], SECTOR), a[2]):
+            return (a[1], a[2], a[3]), (b[1], b[2], b[3])
+    return None
+
+
+def disk_reader(path):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+
+    def read(offset, length):
+        return os.pread(fd, length, offset)
+
+    return fd, read
+
+
+# ------------------------------------------------------------------------------------------------------- writing
+
+BLKFLSBUF = 0x1261
+BLKRRPART = 0x125F
+BLKGETSIZE64 = 0x80081272
+CHUNK = 4 * 1024 * 1024
+
+
+class Image:
+    '''An image file (.img.gz or .img): its size once unpacked (from the end of the gzip file: modulo 4 GiB, and the
+    write stops at anything else), its first MiB, unpacked.'''
+
+    def __init__(self, path):
+        self.path = path
+        self.gz = path.lower().endswith('.gz')
+        if self.gz:
+            with open(path, 'rb') as f:
+                f.seek(-4, os.SEEK_END)
+                self.size = struct.unpack('<I', f.read(4))[0]
+        else:
+            self.size = os.path.getsize(path)
+        with self.open() as f:
+            self.head = f.read(HEAD)
+
+    def open(self):
+        return gzip.open(self.path, 'rb') if self.gz else open(self.path, 'rb')
+
+    def problem(self):
+        if self.size < HEAD or self.size % SECTOR or len(self.head) < HEAD:
+            return T('it is not an image of a disk (its size)', 'no es una imagen de un disco (su tamaño)')
+        if self.head[510:512] != b'\x55\xaa' or self.head[512:520] != b'EFI PART':
+            return T('it is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are',
+                     'no es una imagen de un disco con tabla de particiones GPT, como las de LibreELEC Hades')
+        if read_gpt(lambda o, n: self.head[o:o + n]) is None:
+            return T('its partition table cannot be read', 'no se puede leer su tabla de particiones')
+        return None
+
+
+class Cancelled(Exception):
+    pass
+
+
+def write_image(image, fd, capacity, progress=None, cancelled=None):
+    '''image (Image) onto the drive open at fd (capacity bytes): the first MiB and the last MiB of the drive erased
+    first (no partition table of before is left, also not the copy at its end), then the image from its second MiB on,
+    then its first MiB (a write cut short leaves a drive without a partition table, which nothing mounts), each
+    written out to the drive; then everything read back and compared. Returns (SHA-256 written, SHA-256 read back,
+    bytes). Raises OSError, Stop or Cancelled.'''
+    if image.size > capacity:
+        raise Stop(T('The image does not fit on the drive.', 'La imagen no cabe en la unidad.'))
+    zeros = bytes(HEAD)
+    os.pwrite(fd, zeros, 0)
+    if capacity >= 2 * HEAD:
+        tail = capacity - HEAD
+        tail -= tail % SECTOR
+        os.pwrite(fd, zeros[:capacity - tail], tail)
+    os.fsync(fd)
+    digest, done, first = hashlib.sha256(), 0, None
+    with image.open() as src:
+        while True:
+            if cancelled and cancelled():
+                raise Cancelled()
+            piece = src.read(CHUNK)
+            if not piece:
+                break
+            if done + len(piece) > capacity or done + len(piece) > image.size:
+                raise Stop(T('The image is larger than it says, or than the drive.',
+                             'La imagen es más grande de lo que declara, o que la unidad.'))
+            digest.update(piece)
+            at = 0
+            if done < HEAD:
+                keep = min(len(piece), HEAD - done)
+                first = (first or b'') + piece[:keep]
+                at = keep
+            if at < len(piece):
+                view = memoryview(piece)[at:]
+                offset = done + at
+                while view:
+                    n = os.pwrite(fd, view, offset)
+                    view, offset = view[n:], offset + n
+            done += len(piece)
+            if progress:
+                progress(T('Writing', 'Escribiendo'), done, image.size)
+    if done != image.size:
+        raise Stop(T(f'The image ended after {done} bytes, not {image.size}: it is not whole.',
+                     f'La imagen terminó a los {done} bytes, no a los {image.size}: no está entera.'))
+    os.fsync(fd)
+    os.pwrite(fd, first, 0)
+    os.fsync(fd)
+    written = digest.hexdigest()
+    # (what the drive gives back, not what is still in memory: the buffers of the drive are written out and dropped)
+    try:
+        fcntl.ioctl(fd, BLKFLSBUF)
+    except OSError:
+        pass
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (OSError, AttributeError):
+        pass
+    back, n = hashlib.sha256(), 0
+    while n < image.size:
+        piece = os.pread(fd, min(CHUNK, image.size - n), n)
+        if not piece:
+            break
+        back.update(piece)
+        n += len(piece)
+        if progress:
+            progress(T('Checking', 'Comprobando'), n, image.size)
+    return written, back.hexdigest() if n == image.size else 'short', done
+
+
+class Progress:
+    def __init__(self):
+        self.last, self.tty = 0, sys.stdout.isatty()
+        self.stage = None
+
+    def __call__(self, stage, done, total):
+        now = time.monotonic()
+        if stage != self.stage or done >= total or now - self.last >= (1 if self.tty else 15):
+            self.last = now
+            pct = 100 * done // total if total else 100
+            line = f'{stage}: {pct}% ({human(done)} / {human(total)})'
+            if self.tty:
+                sys.stdout.write('\r' + line.ljust(60) + ('\n' if done >= total else ''))
+                sys.stdout.flush()
+            else:
+                say(line)
+            self.stage = stage
+
+
+def unmount_all(d):
+    '''Unmounts every file system of the disk d (each under REMOVABLE_MOUNTS: anything else made it a disk of this
+    system), the deepest first.'''
+    for point, source in sorted(d.mounts, key=lambda m: -len(m[0])):
+        if not point.startswith(REMOVABLE_MOUNTS):
+            raise Stop(T(f'{point} is mounted from it: unmount it first.', f'{point} está montado desde ella: desmóntalo antes.'))
+        r = subprocess.run(['umount', point], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        if r.returncode != 0:
+            raise Stop(T(f'{point} cannot be unmounted: {r.stdout.strip()}', f'No se puede desmontar {point}: {r.stdout.strip()}'))
+        say(T(f'Unmounted {point}.', f'Desmontado {point}.'))
+
+
+def same_disk(a, b):
+    return (a.name, a.size, a.dev, a.model, a.serial, a.transport) == (b.name, b.size, b.dev, b.model, b.serial, b.transport)
+
+
+def need_root():
+    if os.geteuid() != 0:
+        raise Stop(T('This needs the rights of root to write to a drive: run it with sudo.',
+                     'Para escribir en una unidad hacen falta permisos de root: ejecútalo con sudo.'))
+
+
+def choose_disk(disks, problem_of, wanted, what):
+    '''The disk named wanted (/dev/sdX or sdX), or the one the person picks from those that problem_of allows.'''
+    if wanted:
+        name = os.path.basename(os.path.realpath(wanted)) if wanted.startswith('/dev/') else wanted
+        for d in disks:
+            if d.name == name:
+                p = problem_of(d)
+                if p:
+                    raise Stop(T(f'{d.path} cannot be {what}: {p}.', f'No se puede usar {d.path}: {p}.'))
+                return d
+        raise Stop(T(f'There is no drive {wanted}.', f'No hay ninguna unidad {wanted}.'))
+    usable = [d for d in disks if not problem_of(d)]
+    say(T('Drives of this PC:', 'Unidades de este PC:'))
+    for d in disks:
+        p = problem_of(d)
+        mark = f'  [{usable.index(d) + 1}]' if d in usable else '   - '
+        say(f'{mark} {d.title()}' + (f'\n        {T("not offered", "no se ofrece")}: {p}' if p else ''))
+    if not usable:
+        raise Stop(T('No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this '
+                     'again.', 'No hay ninguna unidad que se pueda usar. Conecta la unidad USB o la tarjeta de memoria, '
+                     'espera unos segundos y vuelve a ejecutarlo.'))
+    answer = ask(T('Number of the drive (Enter: cancel): ', 'Número de la unidad (Intro: cancelar): '))
+    if not answer.isdigit() or not 1 <= int(answer) <= len(usable):
+        raise Stop(T('Cancelled. Nothing was written.', 'Cancelado. No se escribió nada.'))
+    return usable[int(answer) - 1]
+
+
+def show_disk(d):
+    say(d.title())
+    for p in d.partitions:
+        mounted = [m for m, s in d.mounts if s == p.path]
+        say(f'    {p.path}  {human(p.size)}' + (f'  ({", ".join(mounted)})' if mounted else ''))
+
+
+def find_file(arg, patterns, what):
+    '''The file named arg, or the newest file that one of patterns matches in the current folder, the folder of this
+    program or ~/Downloads (asked before it is taken).'''
+    if arg:
+        if not os.path.isfile(arg):
+            raise Stop(T(f'There is no file {arg}.', f'No existe el archivo {arg}.'))
+        return os.path.abspath(arg)
+    found = []
+    folders = [os.getcwd(), os.path.dirname(os.path.abspath(__file__))]
+    user = os.environ.get('SUDO_USER')
+    home = os.path.expanduser('~' + user) if user else os.path.expanduser('~')
+    folders += [os.path.join(home, 'Downloads'), os.path.join(home, 'Descargas')]
+    for folder in dict.fromkeys(folders):
+        try:
+            for name in os.listdir(folder):
+                if any(re.fullmatch(p, name) for p in patterns) and os.path.isfile(os.path.join(folder, name)):
+                    found.append(os.path.join(folder, name))
+        except OSError:
+            pass
+    if not found:
+        raise Stop(T(f'No {what} was found here: give its path, or download one first ("download").',
+                     f'No se encontró ningún archivo de {what} aquí: indica su ruta, o descárgalo antes ("download").'))
+    path = max(found, key=os.path.getmtime)
+    if not ask_word(T(f'Use {path}? (yes/no)', f'¿Usar {path}? (sí/no)'), ('yes', 'y', 'si', 'sí', 's')):
+        raise Stop(T('Cancelled: give the path of the file.', 'Cancelado: indica la ruta del archivo.'))
+    return path
+
+
+def check_file(path):
+    '''Vouch of the file, said, and the question when nothing signed vouches for it or its release is withdrawn.'''
+    say(T(f'Checking {os.path.basename(path)}...', f'Comprobando {os.path.basename(path)}...'))
+    v = vouch(path, progress=None)
+    for line in vouch_text(v):
+        say('  ' + line)
+    if v.signed and not v.withdrawn:
+        return v
+    if v.bad and not v.signed:
+        raise Stop(T('It is not written: what is signed next to it does not match it.',
+                     'No se escribe: lo firmado que hay junto a él no coincide con él.'))
+    word = T('CONTINUE', 'CONTINUAR')
+    if not ask_word(T(f'Only continue if you know where it comes from (your own build, for one). Type {word} to go on:',
+                      f'Continúa solo si sabes de dónde viene (una compilación tuya, por ejemplo). Escribe {word} para seguir:'),
+                    ('CONTINUE', 'CONTINUAR')):
+        raise Stop(T('Cancelled. Nothing was written.', 'Cancelado. No se escribió nada.'))
+    return v
+
+
+def command_write(args):
+    image_arg, to = args.get('file'), args.get('to')
+    need_root()
+    path = find_file(image_arg, [r'LibreELEC-Hades-.*\.img\.gz', r'LibreELEC-Hades-.*\.img'], T('an image', 'imagen'))
+    try:
+        image = Image(path)
+    except (OSError, EOFError, struct.error) as e:
+        raise Stop(T(f'{path} cannot be read as an image: {e}', f'{path} no se puede leer como imagen: {e}'))
+    p = image.problem()
+    if p:
+        raise Stop(T(f'{path}: {p}.', f'{path}: {p}.'))
+    check_file(path)
+    disks = list_disks((path, os.path.abspath(__file__)))
+    d = choose_disk(disks, lambda d: writable_problem(d, image.size), to, T('written', 'escrita'))
+    say()
+    say(T('This drive will be ERASED, whole, and left for LibreELEC Hades alone:', 'Esta unidad se BORRARÁ entera y quedará solo para LibreELEC Hades:'))
+    show_disk(d)
+    if not ask_word(T(f'Everything on it is lost. Type the name of the drive ({d.name}) to erase it and write the image:',
+                      f'Se pierde todo lo que tenga. Escribe el nombre de la unidad ({d.name}) para borrarla y escribir la imagen:'),
+                    (d.name,)):
+        raise Stop(T('Cancelled. Nothing was written.', 'Cancelado. No se escribió nada.'))
+    unmount_all(d)
+    # (the drive is the same one that was shown, and nothing of this system came to use it in between)
+    again = [x for x in list_disks((path, os.path.abspath(__file__))) if x.name == d.name]
+    if not again or not same_disk(again[0], d) or writable_problem(again[0], image.size):
+        raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.',
+                     'La unidad cambió mientras se preparaba. No se escribió nada: vuelve a empezar.'))
+    try:
+        fd = os.open(d.path, os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
+    except OSError as e:
+        raise Stop(T(f'{d.path} cannot be opened for itself alone ({e.strerror}): something still uses it. Nothing was '
+                     'written.', f'No se puede abrir {d.path} en exclusiva ({e.strerror}): algo la sigue usando. No se '
+                     'escribió nada.'))
+    try:
+        capacity = struct.unpack('<Q', fcntl.ioctl(fd, BLKGETSIZE64, b'\0' * 8))[0]
+        if capacity != d.size:
+            raise Stop(T('The drive gives another size than before. Nothing was written.',
+                         'La unidad da otro tamaño que antes. No se escribió nada.'))
+        say(T('Writing. Do not unplug the drive until this says it is done.',
+              'Escribiendo. No desconectes la unidad hasta que esto diga que ha terminado.'))
+        try:
+            written, back, n = write_image(image, fd, capacity, Progress())
+        except (KeyboardInterrupt, Cancelled):
+            raise Stop(T('Stopped. The drive is left without a valid system: write it again.',
+                         'Detenido. La unidad queda sin un sistema válido: vuelve a escribirla.'))
+        except OSError as e:
+            raise Stop(T(f'Writing failed: {e}. The drive is left without a valid system.',
+                         f'Falló la escritura: {e}. La unidad queda sin un sistema válido.'))
+    finally:
+        os.close(fd)
+    reread(d.path)
+    if written != back:
+        raise Stop(T('What was read back does NOT match the image: the drive may be failing. Do not use it; write it '
+                     'again, or use another drive.', 'Lo que se leyó de vuelta NO coincide con la imagen: puede que la '
+                     'unidad esté fallando. No la uses; vuelve a escribirla o usa otra unidad.'))
+    say(T(f'Done: {human(n)} written and read back, identical (SHA-256 {written[:16]}...).',
+          f'Hecho: {human(n)} escritos y leídos de vuelta, idénticos (SHA-256 {written[:16]}...).'))
+    say(T('Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the '
+          'maker). The first start makes the storage as large as the drive.',
+          'Desconecta la unidad y arranca el PC desde ella (el menú de arranque del PC: F8, F11, F12 o Esc, según el '
+          'fabricante). El primer arranque hace el almacenamiento tan grande como la unidad.'))
+    return 0
+
+
+def reread(path):
+    '''The kernel reads the partition table of the drive again (and says so when it cannot: then at the next plug).'''
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            fcntl.ioctl(fd, BLKRRPART)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        say(T(f'(The system did not read the new partitions of the drive yet ({e.strerror}): unplug it and plug it again '
+              'to see them.)', f'(El sistema aún no leyó las particiones nuevas de la unidad ({e.strerror}): '
+              'desconéctala y vuelve a conectarla para verlas.)'))
+
+
+# ------------------------------------------------------------------------------------------------------- update
+
+UPDATE_FOLDER = '.update'
+ROOM_MARGIN = 128 * 1024 ** 2
+COPY_MARGIN = 16 * 1024 ** 2
+
+
+def other_updates(folder, keep):
+    '''The names in folder, other than keep, that the system takes as an update at its next start (the first *.tar by
+    name, else an *.img.gz or *.img, else KERNEL and SYSTEM; names that start with a dot are not taken).'''
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    return sorted(n for n in names if n != keep and not n.startswith('.')
+                  and (n.endswith(('.tar', '.img', '.img.gz')) or n in ('KERNEL', 'SYSTEM')))
+
+
+def room_needed(size, running):
+    '''The free space that an update of size bytes needs in the storage (as the client of the system counts it): the
+    file; at the next start what the system unpacks from it next to it; once the file is gone, the copy of the system
+    that runs (running bytes); and a margin.'''
+    return size + max(size, running + COPY_MARGIN) + ROOM_MARGIN
+
+
+def _copy_checked(src, dest, size, sha256):
+    '''src into dest + ".part", written out, read back and checked (size, SHA-256), then renamed to dest.'''
+    part = dest + '.part'
+    if os.path.lexists(part):
+        os.remove(part)
+    digest = hashlib.sha256()
+    with open(src, 'rb') as f, open(part, 'xb') as out:
+        for piece in iter(lambda: f.read(CHUNK), b''):
+            digest.update(piece)
+            out.write(piece)
+        out.flush()
+        os.fsync(out.fileno())
+    if digest.hexdigest() != sha256:
+        os.remove(part)
+        raise Stop(T('The file changed while it was being copied. Nothing was left.',
+                     'El archivo cambió mientras se copiaba. No se dejó nada.'))
+    fd = os.open(part, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (OSError, AttributeError):
+        pass
+    finally:
+        os.close(fd)
+    got, n = sha256_file(part)
+    if n != size or got != sha256:
+        os.remove(part)
+        raise Stop(T('What was read back from the drive does NOT match the file: the drive may be failing. Nothing was '
+                     'left.', 'Lo que se leyó de vuelta de la unidad NO coincide con el archivo: puede que esté fallando. '
+                     'No se dejó nada.'))
+    os.replace(part, dest)
+
+
+def _write_small(path, data):
+    part = path + '.part'
+    if os.path.lexists(part):
+        os.remove(part)
+    with open(part, 'xb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part, path)
+
+
+def place_update(storage, tar, v, remove_others):
+    '''The update file tar (Vouch v) into storage/.update under the name that its proof gives it (else its own name),
+    with that proof next to it (and the other kind of proof removed, as the client of the system keeps one); every
+    other update there is removed when remove_others(names) says yes. Returns the path. Raises Stop.'''
+    folder = os.path.join(storage, UPDATE_FOLDER)
+    proof = v.proof_for_update()
+    name = proof.entry['file']['name'] if proof else os.path.basename(tar)
+    if not FILE_NAME.fullmatch(name):
+        raise Stop(T(f'{name} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).',
+                     f'{name} no es un nombre de archivo de actualización (letras, cifras, ".", "_" y "-", terminado en .tar).'))
+    if os.path.lexists(folder) and (os.path.islink(folder) or not os.path.isdir(folder)):
+        raise Stop(T(f'{folder} is not a folder.', f'{folder} no es una carpeta.'))
+    os.makedirs(folder, mode=0o755, exist_ok=True)
+    others = other_updates(folder, name)
+    if others:
+        if not remove_others(others):
+            raise Stop(T('Nothing was copied: the system would install one of those in place of this one.',
+                         'No se copió nada: el sistema instalaría uno de esos en lugar de este.'))
+        for n in others:
+            p = os.path.join(folder, n)
+            if os.path.isdir(p) and not os.path.islink(p):
+                raise Stop(T(f'{p} is a folder: remove it by hand.', f'{p} es una carpeta: bórrala a mano.'))
+            os.remove(p)
+    dest = os.path.join(folder, name)
+    _copy_checked(tar, dest, v.size, v.hash)
+    kinds = ((MANIFEST_NAME, MANIFEST_NAME + '.sig'), (RELEASES_NAME, RELEASES_NAME + '.sig'))
+    for names in kinds:
+        if proof is None or names != proof.names:
+            for n in names:
+                if os.path.lexists(os.path.join(folder, n)):
+                    os.remove(os.path.join(folder, n))
+    if proof is not None:
+        for n, data in zip(proof.names, proof.pair):
+            _write_small(os.path.join(folder, n), data)
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return dest
+
+
+class Mounted:
+    '''A partition mounted for this program: the mount point that it has already (when it is mounted with those
+    options), or one of its own under a folder of its own, which it unmounts and removes again.'''
+
+    def __init__(self, device, dev, fstype, readonly):
+        self.device, self.dev, self.fstype, self.readonly = device, dev, fstype, readonly
+        self.point, self.own = None, False
+
+    def __enter__(self):
+        for dev, source, point, fstype, opts in mounts():
+            if dev == self.dev and (self.readonly or 'rw' in opts.split(',')):
+                self.point = point
+                return self
+        self.point = tempfile.mkdtemp(prefix='hades-installer-')
+        opts = 'ro,nosuid,nodev,noexec' if self.readonly else 'nosuid,nodev,noexec'
+        r = subprocess.run(['mount', '-t', self.fstype, '-o', opts, self.device, self.point],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        if r.returncode != 0:
+            os.rmdir(self.point)
+            raise Stop(T(f'{self.device} cannot be mounted: {r.stdout.strip()}',
+                         f'No se puede montar {self.device}: {r.stdout.strip()}'))
+        self.own = True
+        return self
+
+    def __exit__(self, *exc):
+        if self.own:
+            # (no sync of the whole system: what was written is written out file by file, and umount writes out the
+            # rest of this file system before it lets go of it)
+            r = subprocess.run(['umount', self.point], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               universal_newlines=True)
+            if r.returncode == 0:
+                os.rmdir(self.point)
+            else:
+                say(T(f'{self.point} could not be unmounted: {r.stdout.strip()}. Unmount it before unplugging the drive.',
+                      f'No se pudo desmontar {self.point}: {r.stdout.strip()}. Desmóntalo antes de desconectar la unidad.'))
+        return False
+
+
+def installed_release(system_device, system_dev):
+    '''(version, release serial, bytes of KERNEL and SYSTEM) of LibreELEC Hades on its system partition, read only;
+    (None, None, None) when it cannot be read (the squashfs of SYSTEM needs the kernel's squashfs and a loop device).'''
+    try:
+        with Mounted(system_device, system_dev, 'vfat', True) as flash:
+            running = sum(os.path.getsize(os.path.join(flash.point, n)) for n in ('KERNEL', 'SYSTEM'))
+            system = os.path.join(flash.point, 'SYSTEM')
+            point = tempfile.mkdtemp(prefix='hades-installer-')
+            r = subprocess.run(['mount', '-t', 'squashfs', '-o', 'ro,loop,nosuid,nodev,noexec', system, point],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            if r.returncode != 0:
+                os.rmdir(point)
+                return None, None, running
+            try:
+                version = None
+                for line in _read(os.path.join(point, 'etc/os-release')).splitlines():
+                    k, _, value = line.partition('=')
+                    if k == 'VERSION':
+                        version = value.strip().strip('"')
+                serial = _read(os.path.join(point, 'usr/share/hades/update/release-serial'))
+                return version, int(serial) if serial.isdigit() else None, running
+            finally:
+                subprocess.run(['umount', point], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                os.rmdir(point)
+                # (the kernel lets go of the loop device, and so of SYSTEM, a moment after the umount: until then the
+                # partition that holds SYSTEM is busy and cannot be unmounted)
+                loop_released(system)
+    except (Stop, OSError):
+        return None, None, None
+
+
+def loop_released(path, wait=10.0):
+    '''Whether no loop device stands on the file path any more, waiting for that at most wait seconds.'''
+    names = {path, os.path.realpath(path)}
+    end = time.monotonic() + wait
+    while True:
+        try:
+            loops = [os.path.join('/sys/block', n, 'loop', 'backing_file') for n in os.listdir('/sys/block')
+                     if n.startswith('loop')]
+        except OSError:
+            return True
+        if not any(_read(b) in names for b in loops):
+            return True
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.1)
+
+
+def command_update(args):
+    tar_arg, to = args.get('file'), args.get('to')
+    need_root()
+    tar = find_file(tar_arg, [r'LibreELEC-Hades-.*\.tar'], T('an update', 'actualización'))
+    if not tar.endswith('.tar'):
+        raise Stop(T('An update is the .tar file of a release.', 'Una actualización es el archivo .tar de una versión.'))
+    say(T(f'Checking {os.path.basename(tar)}...', f'Comprobando {os.path.basename(tar)}...'))
+    v = vouch(tar)
+    for line in vouch_text(v):
+        say('  ' + line)
+    if v.bad and not v.signed:
+        raise Stop(T('It is not used: what is signed next to it does not match it.',
+                     'No se usa: lo firmado que hay junto a él no coincide con él.'))
+    proof = v.proof_for_update()
+    if v.withdrawn:
+        raise Stop(T('It is not copied: LibreELEC Hades would not install a release that has been withdrawn.',
+                     'No se copia: LibreELEC Hades no instalaría una versión retirada.'))
+    disks = list_disks((tar, os.path.abspath(__file__)))
+    hades = {}
+    for d in disks:
+        if update_problem(d):
+            continue
+        try:
+            fd, read = disk_reader(d.path)
+            try:
+                found = find_hades(read)
+            finally:
+                os.close(fd)
+        except OSError:
+            found = None
+        if found:
+            hades[d.name] = found
+
+    def problem(d):
+        return update_problem(d) or (None if d.name in hades else T('it has no LibreELEC Hades',
+                                                                     'no tiene LibreELEC Hades'))
+
+    d = choose_disk(disks, problem, to, T('updated', 'actualizada'))
+    system, storage = hades[d.name]
+    parts = {p.start: p for p in d.partitions}
+    if system[0] not in parts or storage[0] not in parts:
+        raise Stop(T('The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it '
+                     'again.', 'El sistema aún no muestra las particiones de LibreELEC Hades de esta unidad: '
+                     'desconéctala y vuelve a conectarla.'))
+    sys_part, store_part = parts[system[0]], parts[storage[0]]
+    version, serial, running = installed_release(sys_part.path, sys_part.dev)
+    new = proof.entry if proof else None
+    say()
+    show_disk(d)
+    say(T(f'  LibreELEC Hades on it: {version or "(its version cannot be read here)"}',
+          f'  LibreELEC Hades que tiene: {version or "(aquí no se puede leer su versión)"}'))
+    if new and serial is not None and new['serial'] < serial:
+        raise Stop(T(f'{new["version"]} is older than the LibreELEC Hades on the drive: an older release is not installed '
+                     'from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in '
+                     'LibreELEC Hades, or write the image of that release ("write": it erases the drive).',
+                     f'{new["version"]} es más antigua que el LibreELEC Hades de la unidad: una versión anterior no se '
+                     'instala desde un archivo puesto a mano. Para volver atrás, usa Ajustes > LibreELEC > '
+                     'Actualizaciones > Versiones disponibles en LibreELEC Hades, o escribe la imagen de esa versión '
+                     '("write": borra la unidad).'))
+    if new and serial is not None and serial < new['min_serial']:
+        raise Stop(T(f'{new["version"]} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): '
+                     'write its image instead ("write": it erases the drive).',
+                     f'{new["version"]} no se puede instalar sobre el LibreELEC Hades de la unidad (es demasiado antigua '
+                     'para ella): escribe su imagen en su lugar ("write": borra la unidad).'))
+    if proof:
+        say(T(f'It installs {new["version"]} at its next start, by itself: the signed {proof.names[0]} is copied next '
+              'to the update file, and the system checks it.',
+              f'Instala {new["version"]} en su próximo arranque, por sí solo: el {proof.names[0]} firmado se copia junto '
+              'al archivo, y el sistema lo comprueba.'))
+        if proof.how == 'releases':
+            say(T('(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)',
+                  '(Un LibreELEC Hades anterior a 2.0 no lee esa lista: pregunta antes en su pantalla.)'))
+    else:
+        say(T('Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen '
+              'before it installs it, and with Secure Boot it does not install it.',
+              'Nada firmado que el sistema lea nombra este archivo: en su próximo arranque LibreELEC Hades pregunta en su '
+              'pantalla antes de instalarlo, y con Secure Boot no lo instala.'))
+    word = T('UPDATE', 'ACTUALIZAR')
+    if not ask_word(T(f'Your settings and add-ons are kept. Type {word} to copy the update to the drive:',
+                      f'Tus ajustes y complementos se conservan. Escribe {word} para copiar la actualización a la unidad:'),
+                    ('UPDATE', 'ACTUALIZAR')):
+        raise Stop(T('Cancelled. Nothing was copied.', 'Cancelado. No se copió nada.'))
+    with Mounted(store_part.path, store_part.dev, 'ext4', False) as store:
+        st = os.statvfs(store.point)
+        free = st.f_bavail * st.f_frsize
+        folder = os.path.join(store.point, UPDATE_FOLDER)
+        already = sum(os.path.getsize(os.path.join(folder, n)) for n in other_updates(folder, ''))
+        need = room_needed(v.size, running if running else v.size)
+        if free + already < need:
+            raise Stop(T(f'The storage of LibreELEC Hades on the drive has {human(free)} free, and the update needs '
+                         f'{human(need)} (the file, and room for the system to unpack it). Start LibreELEC Hades once on '
+                         'this drive if it has never started (its first start makes the storage as large as the drive), '
+                         'or free some space in it.',
+                         f'El almacenamiento de LibreELEC Hades de la unidad tiene {human(free)} libres, y la '
+                         f'actualización necesita {human(need)} (el archivo y sitio para que el sistema lo desempaquete). '
+                         'Arranca LibreELEC Hades una vez desde esta unidad si nunca ha arrancado (su primer arranque hace '
+                         'el almacenamiento tan grande como la unidad), o libera espacio en él.'))
+
+        def remove(names):
+            return ask_word(T('These other updates are in its folder of updates, and the system would install one of '
+                              f'them in place of this one: {", ".join(names)}. Type REMOVE to remove them:',
+                              'En su carpeta de actualizaciones hay estas otras, y el sistema instalaría una de ellas en '
+                              f'lugar de esta: {", ".join(names)}. Escribe QUITAR para quitarlas:'), ('REMOVE', 'QUITAR'))
+
+        say(T('Copying...', 'Copiando...'))
+        dest = place_update(store.point, tar, v, remove)
+    say(T(f'Done: {os.path.basename(dest)} is in the folder of updates of the drive, written and read back. Start '
+          'LibreELEC Hades from it: it installs the update and starts again.',
+          f'Hecho: {os.path.basename(dest)} está en la carpeta de actualizaciones de la unidad, escrito y leído de '
+          'vuelta. Arranca LibreELEC Hades desde ella: instala la actualización y vuelve a arrancar.'))
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------------- download
+
+def channel_trust(base=BASE_URL, roots=None):
+    '''(Trust, policy pair or None, note) of the channel: its policy when one is published and a root key written
+    above signs it, else the keys written above. A policy that is there and is not taken stops everything (Untrusted).'''
+    roots = key_map(ROOT_KEYS) if roots is None else roots
+    try:
+        pair = fetch_pair(base, POLICY_NAME, POLICY_MAX)
+    except Missing:
+        return pinned_trust(), None, T('no policy of the root keys published yet: the keys written in this program',
+                                       'aún no hay política de las claves raíz publicada: las claves escritas en este programa')
+    t = accept_policy(pair[0], pair[1], roots)
+    return t, pair, T(f'policy {t.policy} of the root keys: {len(t.keys)} keys, floor {t.floor}, '
+                      f'{len(t.revoked)} releases withdrawn',
+                      f'política {t.policy} de las claves raíz: {len(t.keys)} claves, suelo {t.floor}, '
+                      f'{len(t.revoked)} versiones retiradas')
+
+
+def command_download(args):
+    folder = os.path.abspath(args.get('folder') or os.getcwd())
+    if not os.path.isdir(folder) or not os.access(folder, os.W_OK):
+        raise Stop(T(f'{folder} is not a folder that can be written.', f'{folder} no es una carpeta en la que se pueda escribir.'))
+    say(T('Asking GitHub for the releases of LibreELEC Hades...', 'Pidiendo a GitHub las versiones de LibreELEC Hades...'))
+    try:
+        trust, policy_pair, note = channel_trust()
+        say('  ' + note)
+        try:
+            catalog_pair = fetch_pair(BASE_URL, RELEASES_NAME, RELEASES_MAX)
+        except Missing:
+            catalog_pair = None
+        manifest_pair = None
+        try:
+            manifest_pair = fetch_pair(BASE_URL, MANIFEST_NAME, MANIFEST_MAX)
+        except Missing:
+            pass
+    except (NetError, Missing) as e:
+        raise Stop(T(f'GitHub could not be asked: {e}', f'No se pudo preguntar a GitHub: {e}'))
+    except Untrusted as e:
+        raise Stop(T(f'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {e}',
+                     f'Lo que dio GitHub NO está firmado por LibreELEC Hades, y no se descarga nada: {e}'))
+    manifest = None
+    if manifest_pair:
+        try:
+            verify_one(manifest_pair[0], manifest_pair[1], trust.keys, MANIFEST_PREFIX, MANIFEST_SIGNATURE_FORMAT,
+                       MANIFEST_MAX, 'manifest')
+            manifest = parse_manifest(manifest_pair[0])
+        except Untrusted as e:
+            if catalog_pair is None:
+                raise Stop(T(f'The manifest is NOT signed by LibreELEC Hades: {e}', f'El manifiesto NO está firmado por '
+                             f'LibreELEC Hades: {e}'))
+            manifest_pair = None
+    if catalog_pair is not None:
+        try:
+            verify_one(catalog_pair[0], catalog_pair[1], trust.keys, RELEASES_PREFIX, RELEASES_SIGNATURE_FORMAT,
+                       RELEASES_MAX, 'list of releases')
+            catalog = parse_releases(catalog_pair[0])
+        except Untrusted as e:
+            raise Stop(T(f'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {e}',
+                         f'La lista de versiones NO está firmada por LibreELEC Hades, y no se descarga nada: {e}'))
+        releases = choices(catalog, trust)
+        gone = len([r for r in catalog['releases'] if r['arch'] == ARCH]) - len(releases)
+    elif manifest is not None and not trust.withdrawn(manifest['release']['serial']):
+        # (a channel of before the list of releases: the newest release, its update file only)
+        releases, gone = [dict(manifest['release'], image=None)], 0
+    else:
+        raise Stop(T('The channel has no release to offer.', 'El canal no tiene ninguna versión que ofrecer.'))
+    if not releases:
+        raise Stop(T('Every release of the list has been withdrawn.', 'Todas las versiones de la lista están retiradas.'))
+    newest = releases[0]['serial']
+    say(T('Releases (newest first):', 'Versiones (la más nueva primero):'))
+    for i, r in enumerate(releases):
+        extra = T(' (the newest)', ' (la más nueva)') if r['serial'] == newest else ''
+        if r.get('image') is None:
+            extra += T(' (update file only)', ' (solo el archivo de actualización)')
+        say(f'  [{i + 1}] {r["version"]}{extra}' + (f'  {r["notes"]}' if r.get('notes') else ''))
+    if gone:
+        say(T(f'  ({gone} withdrawn by LibreELEC Hades are not offered.)', f'  ({gone} retiradas por LibreELEC Hades no se ofrecen.)'))
+    if args.get('list'):
+        return 0
+    wanted = args.get('version')
+    if wanted:
+        chosen = [r for r in releases if r['version'] == wanted]
+        if not chosen:
+            raise Stop(T(f'{wanted} is not one of the releases offered.', f'{wanted} no es una de las versiones que se ofrecen.'))
+        r = chosen[0]
+    else:
+        answer = ask(T('Number of the release (Enter: the newest): ', 'Número de la versión (Intro: la más nueva): '))
+        if answer and (not answer.isdigit() or not 1 <= int(answer) <= len(releases)):
+            raise Stop(T('Cancelled.', 'Cancelado.'))
+        r = releases[int(answer) - 1] if answer else releases[0]
+    kind = 'file' if args.get('update_file') or r.get('image') is None else 'image'
+    f = r[kind]
+    if r['serial'] != newest:
+        say(T(f'{r["version"]} is not the newest release. Going back to it is not verified to keep everything that a newer '
+              'release saved: settings that only a newer release knows may be lost or ignored.',
+              f'{r["version"]} no es la versión más nueva. No está verificado que volver a ella conserve todo lo que '
+              'guardó una más nueva: los ajustes que solo conoce una versión más nueva pueden perderse o no tenerse en cuenta.'))
+    dest = os.path.join(folder, f['name'])
+    if os.path.exists(dest):
+        got, n = sha256_file(dest)
+        if n == f['size'] and got == f['sha256']:
+            say(T(f'{dest} is there already, whole.', f'{dest} ya está, entero.'))
+        else:
+            raise Stop(T(f'{dest} is there already and is not that file: move it away first.',
+                         f'{dest} ya existe y no es ese archivo: muévelo antes.'))
+    else:
+        say(T(f'Downloading {f["name"]} ({human(f["size"])})...', f'Descargando {f["name"]} ({human(f["size"])})...'))
+        bar = Progress()
+        try:
+            download_file(f['url'], f['size'], f['sha256'], dest,
+                          progress=lambda done, total: bar(T('Downloading', 'Descargando'), done, total))
+        except KeyboardInterrupt:
+            raise Stop(T('Stopped. What came is kept: run the same download again to go on from there.',
+                         'Detenido. Lo descargado se guarda: vuelve a ejecutar la misma descarga para seguir desde ahí.'))
+        except (NetError, Missing, Untrusted, OSError) as e:
+            raise Stop(T(f'The download failed: {e}', f'La descarga falló: {e}'))
+    # (what vouches for it, next to it: the list of releases or the manifest, and the policy that gave the keys)
+    keep = []
+    if catalog_pair is not None:
+        keep.append((RELEASES_NAME, catalog_pair))
+    if manifest_pair is not None and manifest is not None and manifest['release']['file']['name'] == f['name']:
+        keep.append((MANIFEST_NAME, manifest_pair))
+    if policy_pair is not None:
+        keep.append((POLICY_NAME, policy_pair))
+    for name, pair in keep:
+        _write_small(os.path.join(folder, name), pair[0])
+        _write_small(os.path.join(folder, name + '.sig'), pair[1])
+    say(T(f'Done: {dest}, its size and SHA-256 those of the signed list.',
+          f'Hecho: {dest}, con el tamaño y el SHA-256 de la lista firmada.'))
+    me = os.path.basename(__file__)
+    say(T(f'Next: sudo python3 {me} {"write" if kind == "image" else "update"} "{dest}"',
+          f'Después: sudo python3 {me} {"write" if kind == "image" else "update"} "{dest}"'))
+    return 0
+
+
+def command_verify(args):
+    path = args.get('file')
+    if not path or not os.path.isfile(path):
+        raise Stop(T('Give the file to check.', 'Indica el archivo que comprobar.'))
+    v = vouch(path)
+    say(f'{path}: SHA-256 {v.hash}')
+    for line in vouch_text(v):
+        say('  ' + line)
+    return 0 if v.signed and not v.withdrawn else 1
+
+
+def command_list(args):
+    for d in list_disks((os.path.abspath(__file__),)):
+        p = writable_problem(d, 0)
+        say(d.title())
+        for part in d.partitions:
+            say(f'    {part.path}  {human(part.size)}')
+        say('    ' + (T('can be written', 'se puede escribir') if not p else T('not written: ', 'no se escribe: ') + p))
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------------- self-test
+# Only for the tests (--selftest): Ed25519 signing (RFC 8032, 5.1.5 and 5.1.6) with throw-away keys. Nothing else of
+# this program signs anything.
+
+def _encode(p):
+    zi = pow(p[2], _P - 2, _P)
+    x, y = p[0] * zi % _P, p[1] * zi % _P
+    return (y | ((x & 1) << 255)).to_bytes(32, 'little')
+
+
+def _secret(seed):
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], 'little')
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def test_public_key(seed):
+    return _encode(_multiply(_secret(seed)[0], _B))
+
+
+def test_sign(seed, message):
+    a, prefix = _secret(seed)
+    public = _encode(_multiply(a, _B))
+    r = _hash_mod_l(prefix, message)
+    rb = _encode(_multiply(r, _B))
+    s = (r + _hash_mod_l(rb, public, message) * a) % _L
+    return rb + s.to_bytes(32, 'little')
+
+
+TEST_SEED = bytes.fromhex('6a1c0d4e3b29f8875ad6c2e0b1f4398d7e5a60c2b9d8f1e03a4c7b6d5e2f1a09')
+MANIFEST_122 = (
+    'ewogImZvcm1hdCI6ICJoYWRlcy11cGRhdGUtbWFuaWZlc3QtMSIsCiAiY2hhbm5lbCI6ICJzdGFibGUiLAogInNlcmlhbCI6IDEwMjAyOTkwMDAsCiAiaXNzdWVkIjog'
+    'IjIwMjYtMTEtMjZUMTM6NDE6MTVaIiwKICJleHBpcmVzIjogIjIwMjctMTEtMjZUMTM6NDE6MTVaIiwKICJyZWxlYXNlIjogewogICJ2ZXJzaW9uIjogIjEuMi4yIiwK'
+    'ICAic2VyaWFsIjogMTAyMDI5OSwKICAibWluX3NlcmlhbCI6IDEwMDAwOTksCiAgImFyY2giOiAiR2VuZXJpYy54ODZfNjQiLAogICJub3RlcyI6ICJodHRwczovL2dp'
+    'dGh1Yi5jb20vaGFkZXNkZXZscy9MaWJyZUVMRUMtSGFkZXMvcmVsZWFzZXMvdGFnL3YxLjIuMiIsCiAgImZpbGUiOiB7CiAgICJuYW1lIjogIkxpYnJlRUxFQy1IYWRl'
+    'cy0xLjIuMi1HZW5lcmljLng4Nl82NC50YXIiLAogICAidXJsIjogImh0dHBzOi8vZ2l0aHViLmNvbS9oYWRlc2RldmxzL0xpYnJlRUxFQy1IYWRlcy9yZWxlYXNlcy9k'
+    'b3dubG9hZC92MS4yLjIvTGlicmVFTEVDLUhhZGVzLTEuMi4yLUdlbmVyaWMueDg2XzY0LnRhciIsCiAgICJzaXplIjogNzIwMDc2ODAwLAogICAic2hhMjU2IjogImRm'
+    'MTkxYWZlY2JiYjIzMGIxYmZhNTNjYTI4MGI3MTYxMjE2MDUyZTY5OTY1ZmU3ODZiMTk1ODM1NmFiZmE3MTYiCiAgfQogfQp9Cg==')
+MANIFEST_122_SIGNATURE = 'ZMT4HUi5Zz1DrR9Zz+tKAuZW1GBduo5J//wyf0qtEymfoZV/AZjRj+j4xkgPz0ux+1s9lCN7xuvmSC6rthwWBQ=='
+PY_SUMS = (
+    'MjU0ZWRkZjE1ZDk1MzRlM2IyMGM1NTQ2OTA3N2FhMmYyNGYxNjdhYTRiODk3YTM2MzgxZDNlMjUxZTQ4MjljMiAgTGlicmVFTEVDLUhhZGVzLTkuOS45LUdlbmVyaWMu'
+    'eDg2XzY0LmltZy5negpjZjVmMjNmOGM1NDEyZmFjNDRmNzQ5NmZmNmNjMGI4OTljNWIyNjJlMTUyMmQ0MDg4Y2M4NjcyMzYyODc5YjgzICBMaWJyZUVMRUMtSGFkZXMt'
+    'OS45LjktR2VuZXJpYy54ODZfNjQudGFyCjkzNjM1Mzk2NWI0YmE5MTgwZTNhY2I3ODFkODFhYTYzNDM5MGFjOTVmZDI4NzRhOWNiYzRjNDg0NmI0OWZiZDQgIGhhZGVz'
+    'LW1hbmlmZXN0Lmpzb24K')
+PY_SIGNATURE = ('{"format": "hades-sha256sums-signature-1", "key": "a7dd8c40711c0eca", "signature": '
+                '"8BRTFvHBcSKWvmVNnZwbixzz6Po/GDnY2enSj4BhPXwPnGPSlGLUpeeKLj3qJjTlh8Yhh+CxWrzEMYqJTnKECA=="}\n')
+PY_KEY = 'Uf0IP98cVCIVJ4LXyMoNj2cndNxz/348zwJCIwzjK50='
+
+
+class SelfTest:
+    def __init__(self, folder):
+        self.folder, self.failed, self.passed = folder, 0, 0
+
+    def check(self, what, ok):
+        if ok:
+            self.passed += 1
+            say(f'ok: {what}')
+        else:
+            self.failed += 1
+            say(f'FAIL: {what}')
+
+    def fresh(self, name):
+        path = os.path.join(self.folder, name)
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        os.makedirs(path)
+        return path
+
+
+def _sig_file(seed, label, data, fmt=SUMS_FORMAT):
+    return ('{"format": "' + fmt + '", "key": "' + key_id(test_public_key(seed)) + '", "signature": "' +
+            base64.b64encode(test_sign(seed, label + data)).decode() + '"}\n')
+
+
+def _write(path, data):
+    with open(path, 'wb') as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+
+
+def selftest_ed25519(t):
+    rfc = (('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
+            'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', '',
+            'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b'),
+           ('4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb',
+            '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c', '72',
+            '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00'),
+           ('c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7',
+            'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025', 'af82',
+            '6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a'))
+    made = refused = True
+    for seed, pub, msg, sig in rfc:
+        seed, pub, msg, sig = (bytes.fromhex(x) for x in (seed, pub, msg, sig))
+        made &= test_public_key(seed) == pub and test_sign(seed, msg) == sig and ed25519_verify(pub, msg, sig)
+        for bit in range(0, 512, 37):
+            s2 = bytearray(sig)
+            s2[bit // 8] ^= 1 << (bit % 8)
+            refused &= not ed25519_verify(pub, msg, bytes(s2))
+        refused &= not ed25519_verify(pub, msg + b'\0', sig)
+        p2 = bytearray(pub)
+        p2[5] ^= 1
+        refused &= not ed25519_verify(bytes(p2), msg, sig)
+    t.check('Ed25519: the public keys and signatures of RFC 8032 (tests 1 to 3) are made and verified', made)
+    t.check('... and a signature, message or key changed by one bit is refused', refused)
+    sig = bytes.fromhex(rfc[0][3])
+    big = int.from_bytes(sig[32:], 'little') + _L
+    t.check('Ed25519: a signature whose S is not below L is refused (S + L is no second form of it)',
+            big < 2 ** 256 and not ed25519_verify(bytes.fromhex(rfc[0][1]), b'', sig[:32] + big.to_bytes(32, 'little')))
+    t.check('Ed25519: a key or a signature of the wrong length is refused',
+            not ed25519_verify(bytes.fromhex(rfc[0][1])[:31], b'', sig) and not ed25519_verify(bytes.fromhex(rfc[0][1]), b'', sig[:63]))
+    keys = list(key_map(RELEASE_KEYS).values())
+    t.check('the two release keys are those of the update channel (ids 444378a0ca23e565 and da5e1e82124a210e)',
+            [key_id(k) for k in keys] == ['444378a0ca23e565', 'da5e1e82124a210e'])
+    manifest, real = base64.b64decode(MANIFEST_122), base64.b64decode(MANIFEST_122_SIGNATURE)
+    t.check('the signature of the manifest of 1.2.2 (by key 1, made with openssl) holds for key 1, and not for key 2, '
+            'nor for the manifest without its prefix',
+            ed25519_verify(keys[0], MANIFEST_PREFIX + manifest, real) and not ed25519_verify(keys[1], MANIFEST_PREFIX + manifest, real)
+            and not ed25519_verify(keys[0], manifest, real))
+    t.check('the manifest of 1.2.2 is read as the client reads it (1.2.2, its .tar)',
+            parse_manifest(manifest)['release']['file']['name'] == 'LibreELEC-Hades-1.2.2-Generic.x86_64.tar')
+
+
+def selftest_sums(t):
+    d = t.fresh('sums')
+    image = os.path.join(d, 'LibreELEC-Hades-9.9.9-Generic.x86_64.img.gz')
+    sums, sig = os.path.join(d, SUMS_NAME), os.path.join(d, SUMS_SIGNATURE_NAME)
+    test_key = test_public_key(TEST_SEED)
+    keys = list(key_map(RELEASE_KEYS).values())
+    _write(image, 'image\n')
+    _write(sums, base64.b64decode(PY_SUMS))
+    _write(sig, PY_SIGNATURE)
+    h = sha256_file(image)[0]
+    c = check_sums(image, h, [base64.b64decode(PY_KEY)])
+    t.check(f'a list signed by the publication\'s tool (hades-channel.py sums-wrap) is verified, and the image found in it: {c.why}',
+            c.result == VERIFIED and c.key == 1 and c.line == 'LibreELEC-Hades-9.9.9-Generic.x86_64.img.gz')
+    c = check_sums(image, h, keys)
+    t.check(f'... and with the keys of the publisher it does not match (another key signed it): {c.why}',
+            c.result == NO_MATCH and c.what == 'OtherKey')
+    listing = (h + '  LibreELEC-Hades-9.9.9-Generic.x86_64.img.gz\n' + '0' * 63 + '1  LibreELEC-Hades-9.9.9-Generic.x86_64.tar\n').encode()
+    _write(sums, listing)
+    _write(sig, _sig_file(TEST_SEED, SUMS_LABEL, listing))
+    c = check_sums(image, h, [test_key])
+    t.check(f'verified: the signature holds and the list has the SHA-256 of the image ({c.why})', c.result == VERIFIED and c.key == 1)
+    other = os.path.join(d, 'my-copy.img.gz')
+    shutil.copy(image, other)
+    t.check('verified under another file name: the image is found by its SHA-256', check_sums(other, h, [test_key]).result == VERIFIED)
+    os.remove(other)
+    c = check_sums(image, '0' * 64, [test_key])
+    t.check(f'does not match: the list names the image with another SHA-256: {c.why}', c.result == NO_MATCH and c.what == 'OtherHash')
+    own = os.path.join(d, 'own-build.img.gz')
+    _write(own, 'my own build\n')
+    c = check_sums(own, sha256_file(own)[0], [test_key])
+    t.check(f'not signed: an image that the signed list next to it does not name: {c.why}', c.result == NOT_SIGNED and c.what == 'NotListed')
+    os.remove(own)
+    _write(sums, listing.replace(b'0' * 63 + b'1', b'0' * 63 + b'2'))
+    c = check_sums(image, h, [test_key])
+    t.check(f'does not match: a list changed after it was signed: {c.why}', c.result == NO_MATCH and c.what == 'Changed')
+    _write(sums, listing)
+    _write(sig, _sig_file(TEST_SEED, MANIFEST_PREFIX, listing))
+    c = check_sums(image, h, [test_key])
+    t.check('does not match: the same bytes signed as a manifest of the update channel are no signature of the list',
+            c.result == NO_MATCH and c.what == 'Changed')
+    other_seed = bytes.fromhex('4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb')
+    _write(sig, '{"format": "' + SUMS_FORMAT + '", "key": "' + key_id(test_key) + '", "signature": "' +
+           base64.b64encode(test_sign(other_seed, SUMS_LABEL + listing)).decode() + '"}\n')
+    c = check_sums(image, h, [test_key])
+    t.check('does not match: a signature by another key, under the name of the trusted one', c.result == NO_MATCH and c.what == 'Changed')
+    _write(sig, _sig_file(TEST_SEED, SUMS_LABEL, listing).replace(SUMS_FORMAT, 'hades-update-signature-1'))
+    c = check_sums(image, h, [test_key])
+    t.check('does not match: a signature file of another format', c.result == NO_MATCH and c.what == 'NotASignature')
+    _write(sig, 'not a signature\n')
+    c = check_sums(image, h, [test_key])
+    t.check('does not match: a file that is not a signature', c.result == NO_MATCH and c.what == 'NotASignature')
+    good = _sig_file(TEST_SEED, SUMS_LABEL, listing)
+    _write(sig, good)
+    os.remove(sums)
+    c = check_sums(image, h, [test_key])
+    t.check('not signed: SHA256SUMS.sig without its SHA256SUMS', c.result == NOT_SIGNED and c.what == 'NoList')
+    os.remove(sig)
+    _write(sums, listing)
+    c = check_sums(image, h, [test_key])
+    t.check(f'not signed: SHA256SUMS without SHA256SUMS.sig ({c.why})', c.result == NOT_SIGNED and c.what == 'NoSignature')
+    # copies of a second download, as a browser names them
+    old_list = ('1' * 64 + '  LibreELEC-Hades-9.9.8-Generic.x86_64.img.gz\n').encode()
+    old_good = _sig_file(TEST_SEED, SUMS_LABEL, old_list)
+
+    def clear_copies():
+        for n in os.listdir(d):
+            if n.startswith('SHA256SUMS') and n not in (SUMS_NAME, SUMS_SIGNATURE_NAME):
+                os.remove(os.path.join(d, n))
+
+    _write(sums, old_list)
+    _write(sig, good)
+    _write(os.path.join(d, 'SHA256SUMS (1)'), listing)
+    c = check_sums(image, h, [test_key])
+    t.check(f'verified: an old SHA256SUMS next to the new signature, the new list saved as "SHA256SUMS (1)" ({c.why})',
+            c.result == VERIFIED and c.files == 'SHA256SUMS (1), SHA256SUMS.sig' and not c.other_copies)
+    clear_copies()
+    _write(sig, old_good)
+    _write(os.path.join(d, 'SHA256SUMS(1)'), listing)
+    _write(os.path.join(d, 'SHA256SUMS(1).sig'), good)
+    c = check_sums(image, h, [test_key])
+    t.check(f'verified: the pair of another release under the plain names, this release\'s as copies without a space ({c.why})',
+            c.result == VERIFIED and c.files == 'SHA256SUMS(1), SHA256SUMS(1).sig')
+    clear_copies()
+    _write(sig, good)
+    _write(os.path.join(d, 'SHA256SUMS (1)'), old_list)
+    c = check_sums(image, h, [test_key])
+    t.check(f'does not match: an old list, the new signature, and a copy that is not of this image either ({c.why})',
+            c.result == NO_MATCH and c.what == 'Changed' and c.other_copies and c.files == '')
+    clear_copies()
+    _write(sig, old_good)
+    _write(os.path.join(d, 'SHA256SUMS (2)'), listing)
+    _write(os.path.join(d, 'SHA256SUMS (2).sig'), '{"format": "' + SUMS_FORMAT + '", "key": "' + key_id(test_key) +
+           '", "signature": "' + base64.b64encode(test_sign(other_seed, SUMS_LABEL + listing)).decode() + '"}\n')
+    c = check_sums(image, h, [test_key])
+    t.check(f'not signed: a copy of the list with the image, under a signature of another key with the name of the trusted one ({c.why})',
+            c.result == NOT_SIGNED and c.what == 'NotListed' and c.other_copies)
+    clear_copies()
+    _write(os.path.join(d, 'SHA256SUMS.old'), listing)
+    _write(os.path.join(d, 'SHA256SUMS (1).txt'), listing)
+    _write(sig, good)
+    _write(sums, old_list)
+    c = check_sums(image, h, [test_key])
+    t.check(f'does not match: a file that is no copy of a download (SHA256SUMS.old, SHA256SUMS (1).txt) is not taken ({c.why})',
+            c.result == NO_MATCH and c.what == 'Changed' and not c.other_copies)
+    clear_copies()
+    os.remove(sig)
+    _write(os.path.join(d, 'SHA256SUMS (1).sig'), good)
+    _write(sums, listing)
+    c = check_sums(image, h, [test_key])
+    t.check(f'verified: the list under its plain name, the signature saved as "SHA256SUMS (1).sig" ({c.why})',
+            c.result == VERIFIED and c.files == 'SHA256SUMS, SHA256SUMS (1).sig')
+    shutil.rmtree(d)
+
+
+ROOT_SEED = bytes.fromhex('11' * 32)
+ROOT2_SEED = bytes.fromhex('22' * 32)
+REL_SEED = bytes.fromhex('33' * 32)
+
+
+def _b64(raw):
+    return base64.b64encode(raw).decode()
+
+
+def _policy(serial=1, roots=(ROOT_SEED,), releases=(REL_SEED,), floor=0, revoked=(), extra=''):
+    return ('{"format": "hades-update-policy-1", "serial": %d, "issued": "2026-12-09T00:00:00Z", "root_keys": %s, '
+            '"release_keys": %s, "floor": %d, "revoked": %s%s}' % (
+                serial, json.dumps([_b64(test_public_key(s)) for s in roots]),
+                json.dumps([_b64(test_public_key(s)) for s in releases]), floor, json.dumps(list(revoked)), extra)).encode()
+
+
+def _policy_sig(data, seeds):
+    return json.dumps({'format': POLICY_SIGNATURE_FORMAT, 'signatures': [
+        {'key': key_id(test_public_key(s)), 'signature': _b64(test_sign(s, POLICY_PREFIX + data))} for s in seeds]}).encode()
+
+
+def _release(version, serial, min_serial=1, arch=ARCH, tar=b'tar', img=b'img'):
+    name = f'LibreELEC-Hades-{version}-Generic.x86_64'
+    return {'version': version, 'serial': serial, 'min_serial': min_serial, 'arch': arch,
+            'notes': f'https://github.com/hadesdevls/LibreELEC-Hades/releases/tag/v{version}',
+            'file': {'name': name + '.tar', 'url': f'https://github.com/x/{name}.tar', 'size': len(tar),
+                     'sha256': hashlib.sha256(tar).hexdigest()},
+            'image': {'name': name + '.img.gz', 'url': f'https://github.com/x/{name}.img.gz', 'size': len(img),
+                      'sha256': hashlib.sha256(img).hexdigest()}}
+
+
+def _catalog(releases, channel=CHANNEL):
+    return json.dumps({'format': RELEASES_FORMAT, 'channel': channel, 'serial': 5, 'issued': '2026-12-09T00:00:00Z',
+                       'releases': releases}, indent=1).encode()
+
+
+def _one_sig(seed, prefix, data, fmt):
+    return json.dumps({'format': fmt, 'key': key_id(test_public_key(seed)), 'signature': _b64(test_sign(seed, prefix + data))}).encode()
+
+
+def selftest_channel(t):
+    roots = key_map([_b64(test_public_key(ROOT_SEED))])
+    p = _policy(floor=20, revoked=[25])
+    good = accept_policy(p, _policy_sig(p, [ROOT_SEED]), roots)
+    t.check('a policy signed by the root key is taken: its release keys, its floor and what it revokes',
+            list(good.keys) == [key_id(test_public_key(REL_SEED))] and good.floor == 20 and good.revoked == {25})
+
+    def refused(what, data, sig, rts=roots):
+        try:
+            accept_policy(data, sig, rts)
+            t.check(f'a policy {what} is refused', False)
+        except Untrusted as e:
+            t.check(f'a policy {what} is refused ({e})', True)
+
+    refused('signed by a key that is not a root key', p, _policy_sig(p, [REL_SEED]))
+    p2 = _policy(roots=(ROOT2_SEED,))
+    refused('signed by the root key but not by one of its own root keys', p2, _policy_sig(p2, [ROOT_SEED]))
+    p3 = _policy(roots=(ROOT_SEED, ROOT2_SEED))
+    t.check('a policy that changes the root keys, signed by the old and the new, is taken',
+            accept_policy(p3, _policy_sig(p3, [ROOT_SEED, ROOT2_SEED]), roots).policy == 1)
+    p4 = _policy(roots=(ROOT_SEED,), releases=(ROOT_SEED,))
+    refused('with a key that is a root key and a release key', p4, _policy_sig(p4, [ROOT_SEED]))
+    p5 = _policy(extra=', "expires": "2027-01-01T00:00:00Z"')
+    refused('with a field more', p5, _policy_sig(p5, [ROOT_SEED]))
+    p6 = _policy(extra=', "floor": 0')
+    refused('with a field twice', p6, _policy_sig(p6, [ROOT_SEED]))
+    p7 = _policy(revoked=[3, 3])
+    refused('that revokes a release twice', p7, _policy_sig(p7, [ROOT_SEED]))
+    refused('whose signature is of other bytes', p, _policy_sig(_policy(floor=0), [ROOT_SEED]))
+    refused('with a signature file that is not one', p, b'{"format": "hades-update-policy-signature-1", "signatures": []}')
+    try:
+        strict_json(b'{"a": NaN}')
+        t.check('NaN is refused by the JSON of the channel', False)
+    except ValueError:
+        t.check('NaN is refused by the JSON of the channel', True)
+    rel = key_map([_b64(test_public_key(REL_SEED))])
+    listed = [_release('2.1', 30), _release('2.0', 25), _release('1.9', 19), _release('2.0.1', 26, arch='RPi5.aarch64')]
+    data = _catalog(listed)
+    verify_one(data, _one_sig(REL_SEED, RELEASES_PREFIX, data, RELEASES_SIGNATURE_FORMAT), rel, RELEASES_PREFIX,
+               RELEASES_SIGNATURE_FORMAT, RELEASES_MAX, 'list of releases')
+    c = parse_releases(data)
+    t.check('the signed list of releases is read; what is offered leaves out the releases below the floor, those revoked '
+            'and those of another architecture, newest first',
+            [r['version'] for r in choices(c, good)] == ['2.1'] and
+            [r['version'] for r in choices(c, pinned_trust())] == ['2.1', '2.0', '1.9'])
+
+    def list_refused(what, d, sig=None, keys=rel):
+        try:
+            verify_one(d, sig if sig is not None else _one_sig(REL_SEED, RELEASES_PREFIX, d, RELEASES_SIGNATURE_FORMAT),
+                       keys, RELEASES_PREFIX, RELEASES_SIGNATURE_FORMAT, RELEASES_MAX, 'list of releases')
+            parse_releases(d)
+            t.check(f'a list of releases {what} is refused', False)
+        except Untrusted as e:
+            t.check(f'a list of releases {what} is refused ({e})', True)
+
+    list_refused('signed by another key', data, _one_sig(ROOT_SEED, RELEASES_PREFIX, data, RELEASES_SIGNATURE_FORMAT))
+    list_refused('signed as a manifest', data, _one_sig(REL_SEED, MANIFEST_PREFIX, data, RELEASES_SIGNATURE_FORMAT))
+    list_refused('of another channel', _catalog(listed, 'beta'))
+    list_refused('with a release twice', _catalog(listed + [_release('2.1', 30)]))
+    list_refused('with a min_serial above the serial', _catalog([_release('2.1', 30, min_serial=31)]))
+    bad = _release('2.1', 30)
+    bad['image']['name'] = 'LibreELEC-Hades-2.1-Generic.x86_64.img'
+    list_refused('whose image is not an .img.gz', _catalog([bad]))
+    bad = _release('2.1', 30)
+    bad['file']['url'] = 'http://github.com/x.tar'
+    list_refused('with an address that is not HTTPS', _catalog([bad]))
+    bad = _release('2.1', 30)
+    bad['size'] = 1
+    list_refused('with a field more in a release', _catalog([bad]))
+    t.check('redirects: the same host, and GitHub\'s hosts of files on the HTTPS port, are followed',
+            redirect_allowed('https://github.com/a', 'https://github.com/b') and
+            redirect_allowed('https://github.com/a', 'https://release-assets.githubusercontent.com/x') and
+            redirect_allowed('https://example.org/a', 'https://objects.githubusercontent.com/x'))
+    t.check('redirects: HTTP, another host, a user in the address and another port are not',
+            not redirect_allowed('https://github.com/a', 'http://github.com/b') and
+            not redirect_allowed('https://github.com/a', 'https://evil.example/b') and
+            not redirect_allowed('https://github.com/a', 'https://user@github.com/b') and
+            not redirect_allowed('https://github.com/a', 'https://release-assets.githubusercontent.com:8443/x'))
+    t.check('the root key written in this program is a key of 32 bytes', all(len(k) == 32 for k in key_map(ROOT_KEYS).values()))
+
+
+def selftest_proofs(t):
+    d = t.fresh('proofs')
+    tar_bytes = b'update file of 2.1\n'
+    entry = _release('2.1', 30, tar=tar_bytes, img=b'img')
+    data = _catalog([entry, _release('2.0', 25)])
+    tar = os.path.join(d, 'renamed.tar')
+    _write(tar, tar_bytes)
+    rel = key_map([_b64(test_public_key(REL_SEED))])
+    roots = key_map([_b64(test_public_key(ROOT_SEED))])
+    p = _policy(floor=0)
+    _write(os.path.join(d, POLICY_NAME), p)
+    _write(os.path.join(d, POLICY_NAME + '.sig'), _policy_sig(p, [ROOT_SEED]))
+    _write(os.path.join(d, RELEASES_NAME), data)
+    _write(os.path.join(d, RELEASES_NAME + '.sig'), _one_sig(REL_SEED, RELEASES_PREFIX, data, RELEASES_SIGNATURE_FORMAT))
+    v = vouch(tar, roots)
+    proof = v.proof_for_update()
+    t.check('an update file that the signed list next to it names by its SHA-256 (under another name) is vouched for, with '
+            'the keys of the policy next to it', v.signed and proof is not None and proof.how == 'releases' and
+            proof.entry['version'] == '2.1' and not v.withdrawn)
+    t.check('... and without that policy the keys written in the program do not take the list (another key signed it)',
+            not vouch(tar, key_map([_b64(test_public_key(ROOT2_SEED))])).signed)
+    p = _policy(floor=31)
+    _write(os.path.join(d, POLICY_NAME), p)
+    _write(os.path.join(d, POLICY_NAME + '.sig'), _policy_sig(p, [ROOT_SEED]))
+    t.check('a release below the floor of the policy next to it is said to be withdrawn', vouch(tar, roots).withdrawn)
+    p = _policy(floor=0)
+    _write(os.path.join(d, POLICY_NAME), p)
+    _write(os.path.join(d, POLICY_NAME + '.sig'), _policy_sig(p, [ROOT_SEED]))
+    # the storage of a drive: placing the update
+    storage = os.path.join(d, 'storage')
+    up = os.path.join(storage, UPDATE_FOLDER)
+    os.makedirs(up)
+    for n in ('LibreELEC-Hades-1.0-Generic.x86_64.tar', 'KERNEL', 'old.img.gz', '.hidden.tar', 'notes.txt',
+              MANIFEST_NAME, MANIFEST_NAME + '.sig'):
+        _write(os.path.join(up, n), 'x')
+    asked = []
+    t.check('other updates in the folder are named (not the hidden ones, not other files)',
+            other_updates(up, 'x.tar') == ['KERNEL', 'LibreELEC-Hades-1.0-Generic.x86_64.tar', 'old.img.gz'])
+    try:
+        place_update(storage, tar, v, lambda names: asked.append(names) or False)
+        t.check('with other updates there and no yes, nothing is copied', False)
+    except Stop:
+        t.check('with other updates there and no yes, nothing is copied',
+                not os.path.exists(os.path.join(up, 'LibreELEC-Hades-2.1-Generic.x86_64.tar')) and len(asked) == 1)
+    dest = place_update(storage, tar, v, lambda names: True)
+    names = sorted(os.listdir(up))
+    t.check('the update is placed under the name that its signed list gives it, with the list and its signature, the other '
+            'updates and the manifest of another file removed, nothing left half-written: ' + ', '.join(names),
+            os.path.basename(dest) == 'LibreELEC-Hades-2.1-Generic.x86_64.tar' and
+            names == ['.hidden.tar', 'LibreELEC-Hades-2.1-Generic.x86_64.tar', RELEASES_NAME, RELEASES_NAME + '.sig',
+                      'notes.txt'] and open(dest, 'rb').read() == tar_bytes)
+    t.check('the list placed next to it is byte for byte the one that was checked',
+            open(os.path.join(up, RELEASES_NAME), 'rb').read() == data)
+    # a manifest that names the file is preferred: every system since 1.2 reads it
+    manifest = json.dumps({'format': MANIFEST_FORMAT, 'channel': CHANNEL, 'serial': 7, 'issued': '2026-12-09T00:00:00Z',
+                           'expires': '2027-12-09T00:00:00Z', 'release': {k: entry[k] for k in
+                                                                          ('version', 'serial', 'min_serial', 'arch', 'notes', 'file')}}).encode()
+    _write(os.path.join(d, MANIFEST_NAME), manifest)
+    _write(os.path.join(d, MANIFEST_NAME + '.sig'), _one_sig(REL_SEED, MANIFEST_PREFIX, manifest, MANIFEST_SIGNATURE_FORMAT))
+    v = vouch(tar, roots)
+    place_update(storage, tar, v, lambda names: True)
+    t.check('with a signed manifest that names it, the manifest is placed next to it and the list removed',
+            v.proof_for_update().how == 'manifest' and sorted(os.listdir(up)) == [
+                '.hidden.tar', 'LibreELEC-Hades-2.1-Generic.x86_64.tar', MANIFEST_NAME, MANIFEST_NAME + '.sig', 'notes.txt'])
+    _write(os.path.join(d, MANIFEST_NAME), manifest.replace(b'"serial": 7', b'"serial": 8'))
+    v = vouch(tar, roots)
+    t.check('a manifest changed after it was signed is said, and the list still vouches for the file',
+            v.signed and v.bad and v.proof_for_update().how == 'releases')
+    mib = 1024 ** 2
+    t.check('room: the file, as much again or the system that runs and 16 MiB, whichever is more, and 128 MiB',
+            room_needed(700 * mib, 650 * mib) == (700 + 700 + 128) * mib and
+            room_needed(700 * mib, 690 * mib) == (700 + 706 + 128) * mib)
+    shutil.rmtree(d)
+
+
+def _gpt_disk(path, size, parts, label=HADES_LABEL):
+    '''A file of size bytes with a protective MBR, a GPT with parts [(type guid, first byte, size)], and a FAT boot
+    sector with label at the start of the first.'''
+    import uuid
+    with open(path, 'wb') as f:
+        f.truncate(size)
+        mbr = bytearray(SECTOR)
+        mbr[510:512] = b'\x55\xaa'
+        f.write(mbr)
+        entries = bytearray(128 * 128)
+        for i, (kind, first, length) in enumerate(parts):
+            e = struct.pack('<16s16sQQ', uuid.UUID(kind).bytes_le, uuid.uuid4().bytes_le, first // SECTOR,
+                            (first + length) // SECTOR - 1)
+            entries[i * 128:i * 128 + len(e)] = e
+        head = bytearray(SECTOR)
+        head[:8] = b'EFI PART'
+        struct.pack_into('<QII', head, 72, 2, 128, 128)
+        f.seek(SECTOR)
+        f.write(head)
+        f.seek(2 * SECTOR)
+        f.write(entries)
+        boot = bytearray(SECTOR)
+        boot[71:82] = label.ljust(11).encode()
+        boot[510:512] = b'\x55\xaa'
+        f.seek(parts[0][1])
+        f.write(boot)
+
+
+def selftest_drives(t):
+    d = t.fresh('drives')
+    fat = 'ebd0a0a2-b9e5-4433-87c0-68b99b26c7c7'
+    mib = 1024 * 1024
+    path = os.path.join(d, 'disk.img')
+
+    def found(parts, label=HADES_LABEL):
+        _gpt_disk(path, 1200 * mib, parts, label)
+        fd, read = disk_reader(path)
+        try:
+            return find_hades(read)
+        finally:
+            os.close(fd)
+
+    h = found([(fat, 4 * mib, 1024 * mib), (LINUX_TYPE, 1032 * mib, 32 * mib)])
+    t.check('LibreELEC Hades is found on a disk: its system partition (FAT, LIBREELEC, 1 GiB) and the Linux partition '
+            'after it', h == ((4 * mib, 1024 * mib, 1), (1032 * mib, 32 * mib, 2)))
+    t.check('... not with another label', found([(fat, 4 * mib, 1024 * mib), (LINUX_TYPE, 1032 * mib, 32 * mib)], 'DATA') is None)
+    t.check('... not with a system partition below 512 MiB', found([(fat, 4 * mib, 500 * mib), (LINUX_TYPE, 508 * mib, 32 * mib)]) is None)
+    t.check('... not with the Linux partition more than 16 MiB after it',
+            found([(fat, 4 * mib, 1024 * mib), (LINUX_TYPE, 1060 * mib, 32 * mib)]) is None)
+    t.check('... not with a second partition of another type',
+            found([(fat, 4 * mib, 1024 * mib), (fat, 1032 * mib, 32 * mib)]) is None)
+
+    def disk(name, transport, size=64 * 10 ** 9, system=(), keep=(), removable=False, ro=False):
+        x = Disk(name)
+        x.transport, x.size, x.system, x.keep, x.removable, x.readonly = transport, size, list(system), list(keep), removable, ro
+        x.mmc_type = 'SD' if transport == 'mmc' and name == 'mmcblk0' else 'MMC'
+        return x
+
+    need = 2 * 10 ** 9
+    t.check('a USB drive and a memory card can be written',
+            writable_problem(disk('sdb', 'usb'), need) is None and writable_problem(disk('mmcblk0', 'mmc', removable=True), need) is None)
+    t.check('a disk inside the PC (NVMe, SATA, virtio, unknown) is never written', all(
+        writable_problem(disk(n, tr), need) for n, tr in (('nvme0n1', 'nvme'), ('sda', 'sata'), ('vda', 'virtio'), ('sdc', 'other'), ('sdd', ''))))
+    t.check('a USB drive that this system uses (its root, a swap) is never written',
+            writable_problem(disk('sdb', 'usb', system=['/ (ext4)']), need) and writable_problem(disk('sdb', 'usb', system=['swap /dev/sdb2']), need))
+    t.check('the drive of the image or of this program is never written', writable_problem(disk('sdb', 'usb', keep=['/x.img.gz']), need))
+    t.check('a drive that is too small or read only is not written',
+            writable_problem(disk('sdb', 'usb', size=need - 1), need) and writable_problem(disk('sdb', 'usb', ro=True), need))
+    t.check('the boot areas of a memory chip and the memory soldered inside a PC (eMMC) are not written',
+            writable_problem(disk('mmcblk0boot0', 'mmc'), need) and writable_problem(disk('mmcblk1', 'mmc'), need))
+    t.check('an update is never placed on a disk that this system uses', update_problem(disk('sdb', 'usb', system=['/ (ext4)'])))
+    info = os.path.join(d, 'mountinfo')
+    _write(info, '22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n'
+                 '40 22 8:17 / /media/me/USB\\040DRIVE rw,nosuid shared:2 - vfat /dev/sdb1 rw\n'
+                 '41 22 0:5 / /proc rw - proc proc rw\n')
+    m = mounts(info)
+    t.check('the mount points are read from mountinfo, with their escapes', [(x[0], x[2]) for x in m] == [
+        ('8:2', '/'), ('8:17', '/media/me/USB DRIVE'), (None, '/proc')])
+    shutil.rmtree(d)
+
+
+def _test_image(size):
+    '''An image of size bytes: a protective MBR and a GPT header in its first MiB, and a pattern after it.'''
+    b = bytearray(size)
+    b[510:512] = b'\x55\xaa'
+    b[512:520] = b'EFI PART'
+    struct.pack_into('<QII', b, 512 + 72, 2, 128, 128)
+    for i in range(HEAD, size, 4096):
+        b[i:i + 8] = struct.pack('<Q', i)
+    return bytes(b)
+
+
+def selftest_write(t):
+    d = t.fresh('write')
+    raw = _test_image(6 * 1024 * 1024)
+    gz = os.path.join(d, 'LibreELEC-Hades-test.img.gz')
+    with gzip.open(gz, 'wb') as f:
+        f.write(raw)
+    image = Image(gz)
+    t.check('the size of an .img.gz is read from its end, and its first MiB unpacked', image.size == len(raw) and image.head == raw[:HEAD])
+    t.check('an image with a GPT is taken', image.problem() is None)
+    plain = os.path.join(d, 'not-an-image.img')
+    _write(plain, bytes(2 * HEAD))
+    t.check('a file without a partition table is not taken as an image', Image(plain).problem() is not None)
+    target = os.path.join(d, 'drive.bin')
+    capacity = 10 * 1024 * 1024
+    _write(target, b'\xaa' * capacity)
+    fd = os.open(target, os.O_RDWR)
+    try:
+        written, back, n = write_image(image, fd, capacity)
+    finally:
+        os.close(fd)
+    got = open(target, 'rb').read()
+    t.check('the image is written whole, read back and the same', written == back == hashlib.sha256(raw).hexdigest() and
+            n == len(raw) and got[:len(raw)] == raw)
+    t.check('the last MiB of the drive (where an old copy of a partition table is) is erased',
+            got[capacity - HEAD:] == bytes(HEAD) and got[len(raw):capacity - HEAD] == b'\xaa' * (capacity - HEAD - len(raw)))
+    _write(target, b'\xaa' * capacity)
+    fd = os.open(target, os.O_RDWR)
+    calls = []
+    try:
+        write_image(image, fd, capacity, cancelled=lambda: calls.append(1) or len(calls) > 1)
+        t.check('a write cut short stops', False)
+    except Cancelled:
+        got = open(target, 'rb').read()
+        t.check('a write cut short leaves the drive without a partition table (its first MiB is written last)',
+                got[:HEAD] == bytes(HEAD) and got[HEAD:CHUNK] == raw[HEAD:CHUNK])
+    finally:
+        os.close(fd)
+    small = os.path.join(d, 'small.bin')
+    _write(small, bytes(4 * 1024 * 1024))
+    fd = os.open(small, os.O_RDWR)
+    try:
+        write_image(image, fd, 4 * 1024 * 1024)
+        t.check('an image larger than the drive is refused before anything is written', False)
+    except Stop:
+        t.check('an image larger than the drive is refused before anything is written', open(small, 'rb').read() == bytes(4 * 1024 * 1024))
+    finally:
+        os.close(fd)
+    with open(gz, 'r+b') as f:
+        f.seek(-4, os.SEEK_END)
+        f.write(struct.pack('<I', len(raw) - HEAD))
+    fd = os.open(target, os.O_RDWR)
+    try:
+        write_image(Image(gz), fd, capacity)
+        t.check('an image larger than its gzip file says is stopped', False)
+    except (Stop, OSError) as e:
+        t.check(f'an image larger than its gzip file says is stopped ({e})', True)
+    finally:
+        os.close(fd)
+    shutil.rmtree(d)
+
+
+def selftest_download(t):
+    d = t.fresh('download')
+    content = os.urandom(3 * 1024 * 1024 + 17)
+    sha = hashlib.sha256(content).hexdigest()
+    calls = []
+
+    class Response:
+        def __init__(self, data):
+            self.data, self.at = data, 0
+
+        def read(self, n):
+            piece = self.data[self.at:self.at + n]
+            self.at += len(piece)
+            return piece
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def opener(cut=None, ranges=True, body=content):
+        def open_(url, start):
+            calls.append(start)
+            if cut is not None and len(calls) == 1:
+                return Response(body[:cut]), True
+            return Response(body[start:] if ranges else body), ranges or start == 0
+        return open_
+
+    dest = os.path.join(d, 'f.tar')
+    download_file('https://github.com/x/f.tar', len(content), sha, dest, opener(), tries=3)
+    t.check('a download is kept only with the size and SHA-256 of the list, and no part is left',
+            open(dest, 'rb').read() == content and not os.path.exists(dest + '.part'))
+    os.remove(dest)
+    calls.clear()
+    download_file('https://github.com/x/f.tar', len(content), sha, dest, opener(cut=1024 * 1024), tries=3)
+    t.check('a download cut short goes on from where it stopped (a Range)', calls == [0, 1024 * 1024] and
+            open(dest, 'rb').read() == content)
+    os.remove(dest)
+    calls.clear()
+    _write(dest + '.part', content[:2 * 1024 * 1024])
+    download_file('https://github.com/x/f.tar', len(content), sha, dest, opener(ranges=False), tries=3)
+    t.check('a part left by an earlier run, with a server that does not give ranges, is downloaded again whole',
+            open(dest, 'rb').read() == content)
+    os.remove(dest)
+    calls.clear()
+    wrong = bytearray(content)
+    wrong[5] ^= 1
+    try:
+        download_file('https://github.com/x/f.tar', len(content), sha, dest, opener(body=bytes(wrong)), tries=2)
+        t.check('a download whose SHA-256 differs is not kept', False)
+    except Untrusted:
+        t.check('a download whose SHA-256 differs is not kept, nor its part', not os.path.exists(dest) and
+                not os.path.exists(dest + '.part'))
+    try:
+        download_file('https://github.com/x/f.tar', len(content) - 1, sha, dest, opener(), tries=2)
+        t.check('a download longer than the list says is not kept', False)
+    except Untrusted:
+        t.check('a download longer than the list says is not kept', not os.path.exists(dest))
+    shutil.rmtree(d)
+
+
+def selftest(folder):
+    os.makedirs(folder, exist_ok=True)
+    t = SelfTest(os.path.abspath(folder))
+    for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
+                 selftest_download):
+        try:
+            part(t)
+        except Exception as e:
+            t.check(f'{part.__name__} ran to its end ({type(e).__name__}: {e})', False)
+    say(f'{t.passed} passed, {t.failed} failed (Python {sys.version.split()[0]})')
+    say('ALL PASSED' if t.failed == 0 else f'FAILED: {t.failed}')
+    return 0 if t.failed == 0 else 1
+
+
+# ------------------------------------------------------------------------------------------------------- main
+
+USAGE = '''LibreELEC Hades installer for Linux {v}
+  sudo python3 {me} write  [IMAGE] [--to DEVICE]      write an image to a USB drive or a memory card (it erases it)
+  sudo python3 {me} update [FILE.tar] [--to DEVICE]   update LibreELEC Hades on a drive, keeping its settings
+       python3 {me} download [--version V] [--update-file] [--folder F] [--list]
+                                                       download a release from GitHub, checked against its signature
+       python3 {me} verify FILE                        check a file against the signatures next to it
+       python3 {me} list                               the drives of this PC, and which can be written
+  --lang en|es: the language (else that of the system)'''
+
+USAGE_ES = '''Instalador de LibreELEC Hades para Linux {v}
+  sudo python3 {me} write  [IMAGEN] [--to DISPOSITIVO]   escribe una imagen en una unidad USB o una tarjeta de memoria (la borra)
+  sudo python3 {me} update [ARCHIVO.tar] [--to DISPOSITIVO]   actualiza LibreELEC Hades en una unidad, conservando sus ajustes
+       python3 {me} download [--version V] [--update-file] [--folder CARPETA] [--list]
+                                                       descarga una versión de GitHub, comprobada con su firma
+       python3 {me} verify ARCHIVO                     comprueba un archivo con las firmas que tiene al lado
+       python3 {me} list                               las unidades de este PC, y cuáles se pueden escribir
+  --lang en|es: el idioma (si no, el del sistema)'''
+
+
+def parse_args(argv):
+    args, rest = {}, []
+    it = iter(argv)
+    for a in it:
+        if a in ('--to', '--version', '--folder', '--lang', '--selftest'):
+            args[a[2:]] = next(it, None)
+        elif a in ('--list', '--update-file', '--keys'):
+            args[a[2:].replace('-', '_')] = True
+        elif a in ('-h', '--help'):
+            args['help'] = True
+        else:
+            rest.append(a)
+    if rest:
+        args['command'] = rest[0]
+    if len(rest) > 1:
+        args['file'] = rest[1]
+    if len(rest) > 2:
+        args['extra'] = rest[2:]
+    return args
+
+
+def main(argv):
+    args = parse_args(argv)
+    set_language(args.get('lang'))
+    if args.get('selftest'):
+        return selftest(args['selftest'])
+    if args.get('keys'):
+        for text in RELEASE_KEYS:
+            say(f'release {text}')
+        for text in ROOT_KEYS:
+            say(f'root {text}')
+        return 0
+    commands = {'write': command_write, 'update': command_update, 'download': command_download,
+                'verify': command_verify, 'list': command_list}
+    command = commands.get(args.get('command'))
+    if args.get('help') or command is None or args.get('extra'):
+        say((USAGE_ES if ES else USAGE).format(v=PROGRAM_VERSION, me=os.path.basename(__file__)))
+        return 0 if args.get('help') else 2
+    if sys.platform != 'linux':
+        say(T('This program is for Linux.', 'Este programa es para Linux.'))
+        return 2
+    try:
+        return command(args)
+    except Stop as e:
+        say(str(e))
+        return 1
+    except KeyboardInterrupt:
+        say(T('Stopped.', 'Detenido.'))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
