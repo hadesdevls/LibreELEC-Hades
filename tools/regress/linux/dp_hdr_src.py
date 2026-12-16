@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""HDR over DisplayPort SST on i915 and amdgpu: the HDR10 depth guard there (linux-9881, 9882), and the colour of
-YCbCr over DisplayPort on i915 (the colorimetry of the VSC SDP and the matrix, linux-9883); see run-linux.sh. The
-guard and its answer are those of HDMI (drm_dvbridge_hdr.h, drm_dvbridge_refused.h); this is where the drivers run
-them over DisplayPort, what they look at, what they refuse, and on which connectors.
+"""HDR over DisplayPort SST on i915 and amdgpu: the HDR10 depth guard there (linux-9881, 9882), the colour of YCbCr
+over DisplayPort on i915 (the colorimetry of the VSC SDP and the matrix, linux-9883), and HDR in YCbCr 4:2:0 at 10 bits
+through a DisplayPort to HDMI converter where DVBRIDGE_HDR_YCBCR420 is "converter" (linux-9884 to 9886); see
+run-linux.sh. The guard, its answer and the rule of 4:2:0 are those of HDMI (drm_dvbridge_hdr.h,
+drm_dvbridge_refused.h); this is where the drivers run them over DisplayPort, what they look at, what they refuse or
+keep, and their defaults.
 
 dp_hdr_src.py patch <source>              what the patches of the recipe in $RG_TREE change in the files below, in the
                                           order of scripts/unpack, with -F0
@@ -22,7 +24,7 @@ import sys
 I915 = 'drivers/gpu/drm/i915/display/'
 AMD = 'drivers/gpu/drm/amd/display/amdgpu_dm/'
 FILES = (I915 + 'intel_dp.c', I915 + 'intel_color.c', AMD + 'amdgpu_dm_dvbridge_refused.c',
-         AMD + 'amdgpu_dm_connector.c', AMD + 'amdgpu_dm.c')
+         AMD + 'amdgpu_dm_connector.c', AMD + 'amdgpu_dm.c', 'include/drm/drm_dvbridge_hdr.h')
 # (those that scripts/unpack takes for Generic, as dcn_packets.py)
 DIRS = ('packages/linux/patches', 'packages/linux/patches/x86', 'packages/linux/patches/default',
         'projects/Generic/patches/linux', 'projects/Generic/patches/linux/x86', 'projects/Generic/patches/linux/default')
@@ -32,6 +34,7 @@ COL = I915 + 'intel_color.c'
 REF =AMD + 'amdgpu_dm_dvbridge_refused.c'
 CON = AMD + 'amdgpu_dm_connector.c'
 DM = AMD + 'amdgpu_dm.c'
+HDRH = 'include/drm/drm_dvbridge_hdr.h'
 
 # (rule, file, function, patterns that must be found in its code, comments left out, each after the one before)
 RULES = (
@@ -122,6 +125,111 @@ RULES = (
       r'vsc->pixelformat != DP_PIXELFORMAT_RGB &&\s*vsc->colorimetry == DP_COLORIMETRY_BT2020_YCC\)\s*'
       r'return &ilk_csc_matrix_rgb_to_ycbcr_bt2020;',
       r'return &ilk_csc_matrix_rgb_to_ycbcr;')),
+    # the value "converter" of DVBRIDGE_HDR_YCBCR420 (linux-9884): behind a converter, only it lets the rule through
+    ('hdr-off', HDRH, 'drm_dvbridge_hdr420_off',
+     (r'return value == DRM_DVBRIDGE_HDR_YCBCR420_NEVER \|\|\s*'
+      r'\(converter && value != DRM_DVBRIDGE_HDR_YCBCR420_CONVERTER\);',)),
+    ('hdr-values', HDRH, 'drm_dvbridge_hdr_ycbcr420_property_create',
+     (r'\{ DRM_DVBRIDGE_HDR_YCBCR420_DEEP, "deep" \},\s*\{ DRM_DVBRIDGE_HDR_YCBCR420_NEVER, "never" \},\s*'
+      r'\{ DRM_DVBRIDGE_HDR_YCBCR420_CONVERTER, "converter" \},',)),
+    ('hdr-why', HDRH, 'drm_dvbridge_hdr420_why_not',
+     (r'if \(s->never && s->converter\)\s*return "behind a converter, DVBRIDGE_HDR_YCBCR420 is not converter";\s*'
+      r'if \(s->never\)\s*return "DVBRIDGE_HDR_YCBCR420 is never";',)),
+    # i915 (linux-9885): HDR in YCbCr 4:2:0 through a converter, tried after RGB with the downstream limits respected
+    ('i915-420-runs', DP, 'intel_dp_compute_formats',
+     (r'ret = intel_dp_compute_output_format\(encoder, crtc_state, conn_state,\s*respect_downstream_limits,\s*'
+      r'INTEL_OUTPUT_FORMAT_RGB\);\s*if \(!ret && respect_downstream_limits\)\s*'
+      r'ret = intel_dp_hdr420\(encoder, crtc_state, conn_state\);\s*'
+      r'if \(ret && drm_mode_is_420_also\(info, adjusted_mode\)\)',)),
+    # ... kept only where it computes, is YCbCr from the pipe and deeper at 10 bits or more; else RGB again
+    ('i915-420-rule', DP, 'intel_dp_hdr420',
+     (r'const int rgb_bpp = crtc_state->pipe_bpp;',
+      r'intel_dp_hdr420_input\(intel_dp, crtc_state, conn_state, &s\);\s*if \(!drm_dvbridge_hdr420_try\(&s\)\) \{',
+      r'return 0;\s*\}',
+      r'ret = intel_dp_compute_output_format\(encoder, crtc_state, conn_state, true,\s*INTEL_OUTPUT_FORMAT_YCBCR420\);\s*'
+      r'if \(ret == -EDEADLK\)\s*return ret;',
+      r'if \(!ret && crtc_state->output_format != INTEL_OUTPUT_FORMAT_RGB &&\s*'
+      r'drm_dvbridge_hdr420_keep\(rgb_bpp / 3, crtc_state->pipe_bpp / 3\)\) \{',
+      r'return 0;\s*\}',
+      r'return intel_dp_compute_output_format\(encoder, crtc_state, conn_state, true,\s*INTEL_OUTPUT_FORMAT_RGB\);')),
+    # ... an HDMI sink behind a converter (not eDP, not the LSPCON), YCbCr from the pipe with a VSC SDP, "converter"
+    ('i915-420-input', DP, 'intel_dp_hdr420_input',
+     (r'if \(connector->base\.ycbcr_420_allowed\)\s*'
+      r'out = intel_dp_output_format\(connector, INTEL_OUTPUT_FORMAT_YCBCR420\);',
+      r'if \(intel_dp->dfp\.max_bpc\)\s*max_bpc = min\(max_bpc, intel_dp->dfp\.max_bpc\);',
+      r'\.never = !connector->dv_hdr420_property \|\|\s*drm_dvbridge_hdr420_off\(state->dv_hdr_ycbcr420, true\),\s*'
+      r'\.converter = true,',
+      r'\.hdr = drm_dvbridge_hdr_output\(conn_state\),',
+      r'\.dv_tunnel = state->dv_lab_standard,',
+      r'\.hdmi_sink = !intel_dp_is_edp\(intel_dp\) && drm_dp_is_branch\(intel_dp->dpcd\) &&\s*'
+      r'intel_dp_has_hdmi_sink\(intel_dp\) &&\s*!intel_bios_encoder_is_lspcon\(dig_port->base\.devdata\),',
+      r'\.source = intel_dp->colorimetry_support &&\s*\(out == INTEL_OUTPUT_FORMAT_YCBCR444 \|\|\s*'
+      r'\(out == INTEL_OUTPUT_FORMAT_YCBCR420 &&\s*intel_hdmi_hdr420_scaler_left\(crtc_state\)\)\),',
+      r'\.mode = drm_mode_is_420_also\(info, &crtc_state->hw\.adjusted_mode\),',
+      r'\.rgb = crtc_state->sink_format == INTEL_OUTPUT_FORMAT_RGB,',
+      r'\.max_bpc = max_bpc,')),
+    # ... "deep" by default, as on HDMI and as the connector's state is (nothing set in it)
+    ('i915-420-default', DP, 'intel_dp_hdr420_add_property',
+     (r'if \(intel_dp_is_edp\(intel_dp\) \|\| HAS_GMCH\(display\) \|\|\s*'
+      r'intel_bios_encoder_is_lspcon\(dig_port->base\.devdata\) \|\|\s*'
+      r'!intel_dp_has_gamut_metadata_dip\(&dig_port->base\)\)\s*return;',
+      r'drm_object_attach_property\(&connector->base\.base, connector->dv_hdr420_property,\s*'
+      r'DRM_DVBRIDGE_HDR_YCBCR420_DEEP\);\s*\}\Z')),
+    ('i915-420-attached', DP, 'intel_dp_add_properties',
+     (r'intel_dp_hdr10_add_properties\(intel_dp, connector\);\s*intel_dp_hdr420_add_property\(intel_dp, connector\);',)),
+    # ... the guard says why 4:2:0 was not sent
+    ('i915-guard-says-420', DP, 'intel_dp_hdr10_guard',
+     (r'intel_dp_hdr420_input\(intel_dp, crtc_state, conn_state, &s\);\s*why = drm_dvbridge_hdr420_why_not\(&s\);',)),
+    # amdgpu (linux-9886): an HDMI sink behind a converter that passes 4:2:0, with a VSC SDP, "converter"; on the
+    # link itself (a passive adaptor), "deep" as before
+    ('amd-420-input', CON, 'amdgpu_dm_hdr420_input',
+     (r'const bool converter = signal == SIGNAL_TYPE_DISPLAY_PORT &&\s*dm_hdr420_dp_converter\(connector\);',
+      r'\.never = drm_dvbridge_hdr420_off\(dm_state->dvbridge_hdr_ycbcr420, converter\),\s*\.converter = converter,',
+      r'\.hdmi_sink = info->is_hdmi && \(signal == SIGNAL_TYPE_HDMI_TYPE_A \|\| converter\),',
+      r'\.source = connector->ycbcr_420_allowed &&\s*'
+      r'\(signal != SIGNAL_TYPE_DISPLAY_PORT \|\| dm_hdr420_dp_passes\(connector\)\),')),
+    ('amd-420-converter', CON, 'dm_hdr420_dp_converter',
+     (r'return aconn->dc_link && !aconn->mst_root &&\s*'
+      r'aconn->dc_link->dpcd_caps\.dongle_type == DISPLAY_DONGLE_DP_HDMI_CONVERTER;',)),
+    ('amd-420-passes', CON, 'dm_hdr420_dp_passes',
+     (r'return caps && caps->dongle_caps\.extendedCapValid &&',
+      r'caps->dongle_caps\.is_dp_hdmi_ycbcr420_pass_through &&',
+      r'caps->dpcd_rev\.raw >= 0x14 && caps->dprx_feature\.bits\.VSC_SDP_COLORIMETRY_SUPPORTED &&',
+      r'!\(aconn->dc_sink && aconn->dc_sink->edid_caps\.panel_patch\.disable_colorimetry\);')),
+    # ... over DisplayPort, RGB first asked of DC at 10 bits or more; 4:2:0 fitted down to the sink's TMDS clock
+    ('amd-420-stream', CON, 'dm_hdr_ycbcr_stream',
+     (r'const bool dp = rgb->signal == SIGNAL_TYPE_DISPLAY_PORT;',
+      r'if \(dp && rgb_bpc >= 10\) \{\s*amdgpu_dm_hdr420_input\(connector, connector_state, drm_mode, rgb->signal,\s*'
+      r'rgb->timing\.pixel_encoding, 8, requested_bpc, &s\);\s*if \(!drm_dvbridge_hdr420_try\(&s\)\) \{',
+      r'return NULL;\s*\}\s*if \(dm_hdr_dp_rgb_deep\(connector, drm_mode, dm_state, old_stream, requested_bpc,\s*'
+      r'is_hdmi_ep\)\)\s*return NULL;\s*rgb_bpc = 8;\s*\}',
+      r'amdgpu_dm_hdr420_input\(connector, connector_state, drm_mode, rgb->signal,\s*'
+      r'rgb->timing\.pixel_encoding, rgb_bpc, requested_bpc, &s\);',
+      r'fits = adjust_colour_depth_from_display_info\(&t, &connector->display_info\);\s*'
+      r'if \(dp && fits && t\.display_color_depth != stream->timing\.display_color_depth\) \{\s*'
+      r'dc_stream_release\(stream\);\s*continue;\s*\}',
+      r'if \(!fits \|\|\s*t\.display_color_depth != stream->timing\.display_color_depth \|\|\s*'
+      r'!drm_dvbridge_hdr420_keep\(rgb_bpc,',
+      r'dc_result = dm_hdr_validate_stream\(adev, connector_state, stream\);\s*if \(dc_result == DC_OK\) \{')),
+    ('amd-420-rgb-deep', CON, 'dm_hdr_dp_rgb_deep',
+     (r'for \(bpc = requested_bpc; bpc >= 10; bpc -= 2\) \{',
+      r'PIXEL_ENCODING_RGB, is_hdmi_ep\);',
+      r'if \(amdgpu_dm_dvbridge_depth_bpc\(stream->timing\.display_color_depth\) < 10\) \{\s*'
+      r'dc_stream_release\(stream\);\s*return false;\s*\}',
+      r'dc_result = dm_hdr_validate_stream\(adev, &dm_state->base, stream\);\s*dc_stream_release\(stream\);\s*'
+      r'if \(dc_result == DC_OK\)\s*return true;',
+      r'return false;')),
+    # ... "deep" by default on DisplayPort, as the state has always been there (nothing set in the reset), and in the
+    # property; YCbCr 4:2:2, on an HDMI link only, takes "converter" as "deep"
+    ('amd-420-default', CON, 'amdgpu_dm_connector_funcs_reset',
+     (r'state->pbn = 0;\s*if \(connector->connector_type == DRM_MODE_CONNECTOR_eDP\)',)),
+    ('amd-422-deep', CON, 'amdgpu_dm_hdr422_input',
+     (r'\.never = dm_state->dvbridge_hdr_ycbcr420 == DRM_DVBRIDGE_HDR_YCBCR420_NEVER,',)),
+    ('amd-420-attached', CON, 'amdgpu_dm_connector_init_helper',
+     (r'if \(connector_type == DRM_MODE_CONNECTOR_DisplayPort && !aconnector->mst_root &&\s*'
+      r'aconnector->base\.ycbcr_420_allowed && adev->mode_info\.dvbridge_hdr420_property\)\s*'
+      r'drm_object_attach_property\(&aconnector->base\.base,\s*adev->mode_info\.dvbridge_hdr420_property,\s*'
+      r'DRM_DVBRIDGE_HDR_YCBCR420_DEEP\);',)),
 )
 
 # Each one the drivers as they must not be (one regular expression that must match exactly once in its file, and what
@@ -180,6 +288,70 @@ MUTANTS = (
      r'\tif \(crtc_state->infoframes\.enable & intel_hdmi_infoframe_enable\(DP_SDP_VSC\) &&\n[^\n]*\n[^\n]*\n'
      r'\t\treturn &ilk_csc_matrix_rgb_to_ycbcr_bt2020;\n', ''),
     ('cscrgb', COL, r'vsc->pixelformat != DP_PIXELFORMAT_RGB &&\n\t+ *', ''),
+    # the value "converter" (linux-9884)
+    ('offdeep', HDRH, r' \|\|\n\t+ *\(converter && value != DRM_DVBRIDGE_HDR_YCBCR420_CONVERTER\);', ';'),
+    ('offconv', HDRH, r'return value == DRM_DVBRIDGE_HDR_YCBCR420_NEVER \|\|', 'return value != DRM_DVBRIDGE_HDR_YCBCR420_DEEP ||'),
+    ('noconvvalue', HDRH, r'\t\t\{ DRM_DVBRIDGE_HDR_YCBCR420_CONVERTER, "converter" \},\n', ''),
+    ('whyconv', HDRH, r'\tif \(s->never && s->converter\)\n\t\treturn "behind a converter, DVBRIDGE_HDR_YCBCR420 is not converter";\n',
+     ''),
+    # HDR in YCbCr 4:2:0 through a converter (linux-9885, 9886)
+    ('dp420off', DP, r'\t\tif \(!ret && respect_downstream_limits\)\n\t\t\tret = intel_dp_hdr420\(encoder, crtc_state, conn_state\);\n',
+     ''),
+    ('dp420always', DP,
+     r'\.never = !connector->dv_hdr420_property \|\|\n\t+ *drm_dvbridge_hdr420_off\(state->dv_hdr_ycbcr420, true\),',
+     '.never = false,'),
+    ('dp420deep', DP, r'drm_dvbridge_hdr420_off\(state->dv_hdr_ycbcr420, true\)',
+     'drm_dvbridge_hdr420_off(state->dv_hdr_ycbcr420, false)'),
+    ('dp420tunnel', DP, r'\.dv_tunnel = state->dv_lab_standard,(\n\t\t\.hdmi_sink = !intel_dp_is_edp)', r'.dv_tunnel = false,\1'),
+    ('dp420lspcon', DP, r'intel_dp_has_hdmi_sink\(intel_dp\) &&\n\t+ *!intel_bios_encoder_is_lspcon\(dig_port->base\.devdata\),',
+     'intel_dp_has_hdmi_sink(intel_dp),'),
+    ('dp420rgbconv', DP, r'\(out == INTEL_OUTPUT_FORMAT_YCBCR444 \|\|', '(out != INTEL_OUTPUT_FORMAT_YCBCR420 ||'),
+    ('dp420novsc', DP, r'\.source = intel_dp->colorimetry_support &&\n\t+ *\(', '.source = ('),
+    ('dp420noscaler', DP, r'\(out == INTEL_OUTPUT_FORMAT_YCBCR420 &&\n\t+ *intel_hdmi_hdr420_scaler_left\(crtc_state\)\)',
+     'out == INTEL_OUTPUT_FORMAT_YCBCR420'),
+    ('dp420nokeep', DP, r'drm_dvbridge_hdr420_keep\(rgb_bpp / 3, crtc_state->pipe_bpp / 3\)', 'true'),
+    ('dp420keeprgb', DP, r'if \(!ret && crtc_state->output_format != INTEL_OUTPUT_FORMAT_RGB &&\n\t+ *drm_dvbridge_hdr420_keep',
+     'if (!ret && drm_dvbridge_hdr420_keep'),
+    ('dp420deadlk', DP, r'(INTEL_OUTPUT_FORMAT_YCBCR420\);\n)\tif \(ret == -EDEADLK\)\n\t\treturn ret;\n', r'\1'),
+    ('dp420norgb', DP,
+     r'"is not deeper"\);\n\treturn intel_dp_compute_output_format\(encoder, crtc_state, conn_state, true,\n\t+ *'
+     r'INTEL_OUTPUT_FORMAT_RGB\);', '"is not deeper");\n\treturn 0;'),
+    ('dp420propnever', DP,
+     r'(connector->dv_hdr420_property,\n\t+ *)DRM_DVBRIDGE_HDR_YCBCR420_DEEP\);', r'\1DRM_DVBRIDGE_HDR_YCBCR420_NEVER);'),
+    ('dp420statenever', DP, r'(connector->dv_hdr420_property,\n\t+ *DRM_DVBRIDGE_HDR_YCBCR420_DEEP\);\n)\}',
+     r'\1\tto_intel_digital_connector_state(connector->base.state)->dv_hdr_ycbcr420 =\n'
+     r'\t\tDRM_DVBRIDGE_HDR_YCBCR420_NEVER;\n}'),
+    ('dp420edp', DP, r'if \(intel_dp_is_edp\(intel_dp\) \|\| HAS_GMCH\(display\) \|\|', 'if (HAS_GMCH(display) ||'),
+    ('no420prop', DP, r'\tintel_dp_hdr420_add_property\(intel_dp, connector\);\n', ''),
+    ('amd420anydp', CON, r'const bool converter = signal == SIGNAL_TYPE_DISPLAY_PORT &&\n\t+ *dm_hdr420_dp_converter\(connector\);',
+     'const bool converter = signal == SIGNAL_TYPE_DISPLAY_PORT;'),
+    ('amd420passiveoff', CON, r'drm_dvbridge_hdr420_off\(dm_state->dvbridge_hdr_ycbcr420, converter\)',
+     'drm_dvbridge_hdr420_off(dm_state->dvbridge_hdr_ycbcr420, true)'),
+    ('amd420deep', CON, r'drm_dvbridge_hdr420_off\(dm_state->dvbridge_hdr_ycbcr420, converter\)',
+     'drm_dvbridge_hdr420_off(dm_state->dvbridge_hdr_ycbcr420, false)'),
+    ('amd420nopass', CON, r'\(signal != SIGNAL_TYPE_DISPLAY_PORT \|\| dm_hdr420_dp_passes\(connector\)\)', 'true'),
+    ('amd420mst', CON, r'return aconn->dc_link && !aconn->mst_root &&', 'return aconn->dc_link &&'),
+    ('amd420noext', CON, r'caps->dongle_caps\.extendedCapValid &&\n\t+ *', ''),
+    ('amd420novsc', CON,
+     r'caps->dpcd_rev\.raw >= 0x14 && caps->dprx_feature\.bits\.VSC_SDP_COLORIMETRY_SUPPORTED &&\n\t+ *', ''),
+    ('amd420rgbdeep', CON,
+     r'\t\tif \(dm_hdr_dp_rgb_deep\(connector, drm_mode, dm_state, old_stream, requested_bpc,\n\t+ *is_hdmi_ep\)\)\n'
+     r'\t\t\treturn NULL;\n', ''),
+    ('amd420rgbvalid', CON, r'(dc_stream_release\(stream\);\n\t\t)if \(dc_result == DC_OK\)\n\t\t\treturn true;',
+     r'\1if (dc_result != DC_OK)\n\t\t\treturn true;'),
+    ('amd420fit', CON,
+     r'\t\tif \(dp && fits && t\.display_color_depth != stream->timing\.display_color_depth\) \{\n'
+     r'\t\t\tdc_stream_release\(stream\);\n\t\t\tcontinue;\n\t\t\}\n', ''),
+    ('amd420resetnever', CON, r'(\tstate->pbn = 0;\n)',
+     r'\1\tif (connector->connector_type == DRM_MODE_CONNECTOR_DisplayPort)\n'
+     r'\t\tstate->dvbridge_hdr_ycbcr420 = DRM_DVBRIDGE_HDR_YCBCR420_NEVER;\n'),
+    ('amd420propnever', CON,
+     r'(aconnector->base\.ycbcr_420_allowed && adev->mode_info\.dvbridge_hdr420_property\)\n'
+     r'\t\tdrm_object_attach_property\(&aconnector->base\.base,\n'
+     r'\t+ *adev->mode_info\.dvbridge_hdr420_property,\n\t+ *)DRM_DVBRIDGE_HDR_YCBCR420_DEEP\);',
+     r'\1DRM_DVBRIDGE_HDR_YCBCR420_NEVER);'),
+    ('amd422conv', CON, r'\.never = dm_state->dvbridge_hdr_ycbcr420 == DRM_DVBRIDGE_HDR_YCBCR420_NEVER,',
+     '.never = dm_state->dvbridge_hdr_ycbcr420 != DRM_DVBRIDGE_HDR_YCBCR420_DEEP,'),
 )
 
 

@@ -30,13 +30,15 @@
 #           lspcon_ls_src.py on them: where the driver switches the chip and reads each switch back, what it does when
 #           a switch or a detection finds something wrong, and what keeps away from the chip's native AUX while it is
 #           in that mode. And the other way: each mutant of lspcon_ls_src.py made in them, caught by a rule.
-#   dphdr   HDR over DisplayPort SST on i915 and amdgpu (linux-9881 to 9883): the files of the drivers that run the HDR10
-#           depth guard over DisplayPort and make YCbCr there, unpacked from the archive of the recipe with what every
-#           patch of the recipe changes in them (in the order of scripts/unpack, with -F0), and the rules of
-#           dp_hdr_src.py on them: where the guard runs on the configuration as computed, what it refuses (fewer than
-#           10 bits per component with HDR10 metadata, nothing else), what it answers in DVBRIDGE_LINK_FORMAT, and on
-#           which connectors it is attached, once; and the colorimetry and the matrix of BT.2020 YCbCr over
-#           DisplayPort on i915. And the other way: each mutant of dp_hdr_src.py made in them, caught by a rule.
+#   dphdr   HDR over DisplayPort SST on i915 and amdgpu (linux-9881 to 9886): the files of the drivers that run the HDR10
+#           depth guard over DisplayPort, make YCbCr there and take the rule of HDR in YCbCr 4:2:0, unpacked from the
+#           archive of the recipe with what every patch of the recipe changes in them (in the order of scripts/unpack,
+#           with -F0), and the rules of dp_hdr_src.py on them: where the guard runs on the configuration as computed,
+#           what it refuses (fewer than 10 bits per component with HDR10 metadata, nothing else), what it answers in
+#           DVBRIDGE_LINK_FORMAT, and on which connectors it is attached, once; the colorimetry and the matrix of
+#           BT.2020 YCbCr over DisplayPort on i915; and where 4:2:0 is tried for an HDMI sink behind a converter, what
+#           it looks at, when it is kept, and that only "converter" lets it through there while every other link keeps
+#           "deep". And the other way: each mutant of dp_hdr_src.py made in them, caught by a rule.
 #   dcetunnel  Dolby Vision on AMD DCE 11.2 and 12 (the byte tunnel of linux-9969, 9970, 9888, 9889, 9280 and 9281): the
 #           display core of the source, with what every patch of the recipe changes in drivers/gpu/drm/amd and
 #           include/linux/hdmi.h (in the order of scripts/unpack and with -F0), built on the host over a fake register
@@ -244,7 +246,8 @@ stage_dphdr() {
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item dphdr FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
   tb=$(kernel_archive "$T") || { rg_item dphdr FAILED "$tb"; return 1; }
   rg_fresh "$S"
-  # (the patterns are for tar, not for the shell; amdgpu_dm_dvbridge_refused.c is made by the patches)
+  # (the patterns are for tar, not for the shell; amdgpu_dm_dvbridge_refused.c and drm_dvbridge_hdr.h are made by the
+  # patches)
   set -f
   tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_dp.c' \
     '*/drivers/gpu/drm/i915/display/intel_color.c' '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c' \
@@ -276,7 +279,7 @@ stage_dphdr() {
       echo "NOT CAUGHT $n (exit $x): $(grep -a -m1 '^MUTANT' "$RG_W/tmp/dphdr-$n.log") $(tail -n 1 "$RG_W/tmp/dphdr-$n.log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 24 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 57 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
     rg_item dphdr.mutants PASSED "$caught of $total mutants caught by a rule: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item dphdr.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"

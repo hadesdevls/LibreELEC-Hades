@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:01:21 +0000
+Subject: [PATCH] drm/amd/display: HDR in YCbCr 4:2:0 at 10 bits through a
+ converter, on request
+
+A DisplayPort to HDMI converter that takes HDMI 2.0 carries 4K above
+30 Hz only as RGB at 8 bits, so HDR10 and HLG lose two bits there. Over
+HDMI, amdgpu already sends such HDR in YCbCr at 10 bits or more where RGB
+would be 8, by the rule of drm_dvbridge_hdr.h (DVBRIDGE_HDR_YCBCR420,
+"deep" by default), and through a passive DisplayPort adaptor too, where
+the state of the connector has always been "deep". DisplayPort SST
+connectors whose encoder sends 4:2:0 now have the property, "deep" by
+default: a passive adaptor keeps the rule as before, and user space can
+now turn it off there. Behind a converter the rule applies for 4:2:0
+where the property is "converter" (linux-9884): by default HDR goes out
+there as before.
+
+Only behind a converter that says it passes YCbCr 4:2:0 through (DC
+sends 4:2:0 itself there, and checks the converter's limits only where it
+states them), with a VSC SDP that tells the sink the pixel encoding and
+the colorimetry. Never with the Dolby Vision tunnel. Over DisplayPort the
+RGB stream is made at the depth asked for and DC refuses it where the
+link does not carry it, so whether RGB keeps 10 bits or more is found
+first, by DC; where it does, nothing changes. The 4:2:0 stream starts
+from max bpc and what the sink takes in 4:2:0, goes down until the TMDS
+clock of the sink fits, and is kept only where DC takes it at 10 bits or
+more; otherwise the enumeration goes on with RGB, exactly as before. DC
+makes YCbCr with the BT.2020 matrix and says BT.2020 YCbCr in the VSC SDP
+for the Colorspace BT2020_RGB.
+
+Built with W=1, no warnings. Checked in the source, with a mutant for
+each rule (where the rule runs, what it looks at, the default).
+---
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   | 129 +++++++++++++++++-
+ 1 file changed, 124 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index ffe1bcc..a99e9cd 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -957,6 +957,37 @@ EXPORT_IF_KUNIT(adjust_colour_depth_from_display_info);
+  * sink's deep colour in RGB as DRM reads it, as i915 has it in its pipe bpp: the rule is the same
+  * for both drivers.
+  */
++/*
++ * Hades (linux-9886): an HDMI sink behind a DisplayPort to HDMI converter, as the DPCD of the link
++ * says, on a connector of a single stream
++ */
++static bool dm_hdr420_dp_converter(const struct drm_connector *connector)
++{
++	const struct amdgpu_dm_connector *aconn =
++		container_of_const(connector, struct amdgpu_dm_connector, base);
++
++	return aconn->dc_link && !aconn->mst_root &&
++	       aconn->dc_link->dpcd_caps.dongle_type == DISPLAY_DONGLE_DP_HDMI_CONVERTER;
++}
++
++/*
++ * Hades (linux-9886): ... that says it passes YCbCr 4:2:0 through (DC sends 4:2:0 itself there,
++ * and refuses it only where the converter states its capabilities:
++ * dp_active_dongle_validate_timing()), with a VSC SDP that tells the sink the pixel encoding and
++ * the colorimetry (create_stream_for_sink(): use_vsc_sdp_for_colorimetry)
++ */
++static bool dm_hdr420_dp_passes(const struct drm_connector *connector)
++{
++	const struct amdgpu_dm_connector *aconn =
++		container_of_const(connector, struct amdgpu_dm_connector, base);
++	const struct dpcd_caps *caps = aconn->dc_link ? &aconn->dc_link->dpcd_caps : NULL;
++
++	return caps && caps->dongle_caps.extendedCapValid &&
++	       caps->dongle_caps.is_dp_hdmi_ycbcr420_pass_through &&
++	       caps->dpcd_rev.raw >= 0x14 && caps->dprx_feature.bits.VSC_SDP_COLORIMETRY_SUPPORTED &&
++	       !(aconn->dc_sink && aconn->dc_sink->edid_caps.panel_patch.disable_colorimetry);
++}
++
+ void amdgpu_dm_hdr420_input(const struct drm_connector *connector,
+ 			    const struct drm_connector_state *connector_state,
+ 			    const struct drm_display_mode *mode, enum signal_type signal,
+@@ -966,13 +997,19 @@ void amdgpu_dm_hdr420_input(const struct drm_connector *connector,
+ 	const struct drm_display_info *info = &connector->display_info;
+ 	const struct dm_connector_state *dm_state = to_dm_connector_state(connector_state);
+ 	const int edid_bpc = info->bpc ? info->bpc : 8;
++	/* (Hades, linux-9886: behind a converter, only "converter" lets the rule through) */
++	const bool converter = signal == SIGNAL_TYPE_DISPLAY_PORT &&
++			       dm_hdr420_dp_converter(connector);
+ 
+ 	*s = (struct drm_dvbridge_hdr420) {
+-		.never = dm_state->dvbridge_hdr_ycbcr420 == DRM_DVBRIDGE_HDR_YCBCR420_NEVER,
++		.never = drm_dvbridge_hdr420_off(dm_state->dvbridge_hdr_ycbcr420, converter),
++		.converter = converter,
+ 		.hdr = drm_dvbridge_hdr_output(connector_state),
+ 		.dv_tunnel = dm_state->dvbridge_dv_standard,
+-		.hdmi_sink = signal == SIGNAL_TYPE_HDMI_TYPE_A && info->is_hdmi,
+-		.source = connector->ycbcr_420_allowed,
++		/* (Hades, linux-9886: or behind a DisplayPort to HDMI converter) */
++		.hdmi_sink = info->is_hdmi && (signal == SIGNAL_TYPE_HDMI_TYPE_A || converter),
++		.source = connector->ycbcr_420_allowed &&
++			  (signal != SIGNAL_TYPE_DISPLAY_PORT || dm_hdr420_dp_passes(connector)),
+ 		.mode = drm_mode_is_420_also(info, mode),
+ 		.rgb = encoding == PIXEL_ENCODING_RGB,
+ 		.bpc = bpc,
+@@ -4860,6 +4897,40 @@ static enum dc_status dm_hdr_validate_stream(struct amdgpu_device *adev,
+  * the stack, as those of the enumeration do: no connector state changes. NULL: the enumeration
+  * goes on with the RGB stream, as without this rule.
+  */
++/*
++ * Hades (linux-9886): whether DC takes the RGB stream of a DisplayPort connector at 10 bits per
++ * component or more, from the depth asked for down. The candidates live on the stack and are
++ * released, as those of the enumeration.
++ */
++static bool dm_hdr_dp_rgb_deep(struct drm_connector *connector,
++			       const struct drm_display_mode *drm_mode,
++			       const struct dm_connector_state *dm_state,
++			       const struct dc_stream_state *old_stream, int requested_bpc,
++			       bool is_hdmi_ep)
++{
++	struct amdgpu_device *adev = drm_to_adev(connector->dev);
++	struct dc_stream_state *stream;
++	enum dc_status dc_result;
++	int bpc;
++
++	for (bpc = requested_bpc; bpc >= 10; bpc -= 2) {
++		stream = create_stream_for_sink(connector, drm_mode, dm_state, old_stream, bpc,
++						PIXEL_ENCODING_RGB, is_hdmi_ep);
++		if (!stream)
++			return false;
++		/* (the depth that the sink takes, as the stream was made: none deeper below) */
++		if (amdgpu_dm_dvbridge_depth_bpc(stream->timing.display_color_depth) < 10) {
++			dc_stream_release(stream);
++			return false;
++		}
++		dc_result = dm_hdr_validate_stream(adev, &dm_state->base, stream);
++		dc_stream_release(stream);
++		if (dc_result == DC_OK)
++			return true;
++	}
++	return false;
++}
++
+ static struct dc_stream_state *
+ dm_hdr_ycbcr_stream(struct drm_connector *connector, const struct drm_display_mode *drm_mode,
+ 		    const struct dm_connector_state *dm_state,
+@@ -4869,12 +4940,15 @@ dm_hdr_ycbcr_stream(struct drm_connector *connector, const struct drm_display_mo
+ 	struct amdgpu_dm_connector *aconnector = to_amdgpu_dm_connector(connector);
+ 	struct amdgpu_device *adev = drm_to_adev(connector->dev);
+ 	const struct drm_connector_state *connector_state = &dm_state->base;
+-	const unsigned int rgb_bpc = amdgpu_dm_dvbridge_depth_bpc(rgb->timing.display_color_depth);
++	unsigned int rgb_bpc = amdgpu_dm_dvbridge_depth_bpc(rgb->timing.display_color_depth);
+ 	const int edid_bpc = connector->display_info.bpc ? connector->display_info.bpc : 8;
++	/* (Hades, linux-9886: DisplayPort SST, for an HDMI sink behind a converter) */
++	const bool dp = rgb->signal == SIGNAL_TYPE_DISPLAY_PORT;
+ 	struct dc_stream_state *stream;
+ 	struct drm_dvbridge_hdr420 s;
+ 	struct drm_dvbridge_hdr422 s422;
+ 	enum dc_status dc_result;
++	bool fits;
+ 	int bpc;
+ 
+ 	if (aconnector->force_yuv_pixel_format != PIXEL_ENCODING_UNDEFINED ||
+@@ -4912,6 +4986,30 @@ dm_hdr_ycbcr_stream(struct drm_connector *connector, const struct drm_display_mo
+ 			    connector->base.id, connector->name, drm_dvbridge_hdr422_why_not(&s422));
+ 	}
+ 
++	/*
++	 * Hades (linux-9886): over DisplayPort the RGB stream is made at the depth asked for, not
++	 * at the one the link carries (fill_stream_properties_from_drm_display_mode() fits HDMI
++	 * only): DC refuses it where the link does not carry it, and the enumeration goes down
++	 * from there. Where the rule could apply, whether RGB keeps 10 bits or more is found
++	 * first; where it does not, RGB counts as 8 bits.
++	 */
++	if (dp && rgb_bpc >= 10) {
++		amdgpu_dm_hdr420_input(connector, connector_state, drm_mode, rgb->signal,
++				       rgb->timing.pixel_encoding, 8, requested_bpc, &s);
++		if (!drm_dvbridge_hdr420_try(&s)) {
++			if (s.hdr && s.hdmi_sink)
++				drm_dbg_kms(connector->dev,
++					    "[CONNECTOR:%d:%s] HDR through the converter not in YCbCr 4:2:0: %s\n",
++					    connector->base.id, connector->name,
++					    drm_dvbridge_hdr420_why_not(&s));
++			return NULL;
++		}
++		if (dm_hdr_dp_rgb_deep(connector, drm_mode, dm_state, old_stream, requested_bpc,
++				       is_hdmi_ep))
++			return NULL;
++		rgb_bpc = 8;
++	}
++
+ 	amdgpu_dm_hdr420_input(connector, connector_state, drm_mode, rgb->signal,
+ 			       rgb->timing.pixel_encoding, rgb_bpc, requested_bpc, &s);
+ 	if (!drm_dvbridge_hdr420_try(&s)) {
+@@ -4930,7 +5028,17 @@ dm_hdr_ycbcr_stream(struct drm_connector *connector, const struct drm_display_mo
+ 			return NULL;
+ 		/* the depth that fill_stream_properties_from_drm_display_mode() fitted, if it fits */
+ 		t = stream->timing;
+-		if (!adjust_colour_depth_from_display_info(&t, &connector->display_info) ||
++		fits = adjust_colour_depth_from_display_info(&t, &connector->display_info);
++		/*
++		 * (Hades, linux-9886: over DisplayPort the stream is made at the depth asked for,
++		 * not fitted to the TMDS clock of the HDMI sink behind the converter: the next
++		 * lower depth is tried)
++		 */
++		if (dp && fits && t.display_color_depth != stream->timing.display_color_depth) {
++			dc_stream_release(stream);
++			continue;
++		}
++		if (!fits ||
+ 		    t.display_color_depth != stream->timing.display_color_depth ||
+ 		    !drm_dvbridge_hdr420_keep(rgb_bpc,
+ 					      amdgpu_dm_dvbridge_depth_bpc(t.display_color_depth))) {
+@@ -6306,6 +6414,17 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 		drm_object_attach_property(&aconnector->base.base,
+ 					   adev->mode_info.dvbridge_hdr420_property,
+ 					   DRM_DVBRIDGE_HDR_YCBCR420_DEEP);
++	/*
++	 * Hades (linux-9886): ... and on every DisplayPort SST connector whose encoder sends 4:2:0:
++	 * "deep" by default, as the state has always been there, for an HDMI sink on the link (a
++	 * passive adaptor) as before; behind a converter only "converter" lets the rule through
++	 * (amdgpu_dm_hdr420_input())
++	 */
++	if (connector_type == DRM_MODE_CONNECTOR_DisplayPort && !aconnector->mst_root &&
++	    aconnector->base.ycbcr_420_allowed && adev->mode_info.dvbridge_hdr420_property)
++		drm_object_attach_property(&aconnector->base.base,
++					   adev->mode_info.dvbridge_hdr420_property,
++					   DRM_DVBRIDGE_HDR_YCBCR420_DEEP);
+ 
+ 	if (connector_type == DRM_MODE_CONNECTOR_HDMIA) {
+ 		if (!drm_mode_create_hdmi_colorspace_property(&aconnector->base, supported_colorspaces))

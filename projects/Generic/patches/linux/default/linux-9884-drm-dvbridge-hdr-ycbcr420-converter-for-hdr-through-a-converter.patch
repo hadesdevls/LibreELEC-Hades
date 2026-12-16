@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:01:15 +0000
+Subject: [PATCH] drm: DVBRIDGE_HDR_YCBCR420 "converter", for HDR through a
+ converter
+
+DVBRIDGE_HDR_YCBCR420 (drm_dvbridge_hdr.h) sends HDR in YCbCr at 10 bits
+or more where RGB would carry 8: over HDMI, and on amdgpu through a
+passive DisplayPort adaptor too, "deep" by default, or "never". Through
+an active DisplayPort to HDMI converter the driver cannot see what the
+converter makes of YCbCr, so there the rule is to apply only where user
+space asks for it, while every other link keeps its default.
+
+A third value, "converter": as "deep", and also for an HDMI sink behind
+a DisplayPort to HDMI converter, where "deep" and "never" leave the
+driver as without the rule (drm_dvbridge_hdr420_off()). Without a
+converter, "converter" is "deep". drm_dvbridge_hdr420_why_not() says
+which of the two kept the rule off. Nothing changes for "deep" or
+"never".
+---
+ include/drm/drm_dvbridge_hdr.h | 34 +++++++++++++++++++++++++++++++---
+ 1 file changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/include/drm/drm_dvbridge_hdr.h b/include/drm/drm_dvbridge_hdr.h
+index 7a1fe2d..24017b2 100644
+--- a/include/drm/drm_dvbridge_hdr.h
++++ b/include/drm/drm_dvbridge_hdr.h
+@@ -17,7 +17,8 @@
+  * transfer function: SDR is never touched, nor the Dolby Vision tunnel (RGB at 8 bits, a byte
+  * tunnel), nor a link that carries RGB at 10 bits or more already (as HDMI FRL does). The
+  * connector property DVBRIDGE_HDR_YCBCR420 turns it off: "deep" (the default) or "never" (the
+- * driver chooses as without this rule).
++ * driver chooses as without this rule). For an HDMI sink behind a DisplayPort to HDMI converter
++ * only "converter" lets it through (Hades, linux-9884: drm_dvbridge_hdr420_off()).
+  *
+  * drm_dvbridge_hdr420_try() says whether the 4:2:0 configuration is to be computed, from the RGB
+  * one; drm_dvbridge_hdr420_keep() whether it is kept; drm_dvbridge_hdr420_why_not() says, for
+@@ -47,6 +48,12 @@ enum drm_dvbridge_hdr_ycbcr420 {
+ 	DRM_DVBRIDGE_HDR_YCBCR420_DEEP,
+ 	/* never for that: the driver chooses as without this rule */
+ 	DRM_DVBRIDGE_HDR_YCBCR420_NEVER,
++	/*
++	 * Hades (linux-9884): as "deep", and also for an HDMI sink behind a DisplayPort to HDMI
++	 * converter, where "deep" leaves the driver as without this rule: the driver cannot see
++	 * what the converter makes of YCbCr, so user space asks for it there
++	 */
++	DRM_DVBRIDGE_HDR_YCBCR420_CONVERTER,
+ };
+ 
+ static inline const char *drm_dvbridge_hdr_ycbcr420_name(unsigned int value)
+@@ -56,11 +63,25 @@ static inline const char *drm_dvbridge_hdr_ycbcr420_name(unsigned int value)
+ 		return "deep";
+ 	case DRM_DVBRIDGE_HDR_YCBCR420_NEVER:
+ 		return "never";
++	case DRM_DVBRIDGE_HDR_YCBCR420_CONVERTER:
++		return "converter";
+ 	default:
+ 		return NULL;
+ 	}
+ }
+ 
++/*
++ * Hades (linux-9884): whether DVBRIDGE_HDR_YCBCR420 keeps the rule off, for
++ * drm_dvbridge_hdr420.never: "never" everywhere, and "deep" too for an HDMI sink behind a
++ * DisplayPort to HDMI converter, where only "converter" lets it through. Without a converter,
++ * "converter" is "deep".
++ */
++static inline bool drm_dvbridge_hdr420_off(unsigned int value, bool converter)
++{
++	return value == DRM_DVBRIDGE_HDR_YCBCR420_NEVER ||
++	       (converter && value != DRM_DVBRIDGE_HDR_YCBCR420_CONVERTER);
++}
++
+ /*
+  * The deep colour bits of drm_hdmi_info.y420_dc_modes: DRM_EDID_YCBCR420_DC_30, _36 and _48
+  * (DC_30_420, DC_36_420 and DC_48_420 of the HDMI Forum VSDB), checked against drm_edid.h below
+@@ -76,7 +97,8 @@ static inline bool drm_dvbridge_hdr_eotf(u32 metadata_type, u8 eotf)
+ 
+ /* What the rule looks at, for the configuration the driver computed in RGB */
+ struct drm_dvbridge_hdr420 {
+-	bool never;		/* DVBRIDGE_HDR_YCBCR420 is "never" */
++	bool never;		/* DVBRIDGE_HDR_YCBCR420 keeps it off: drm_dvbridge_hdr420_off() */
++	bool converter;		/* the HDMI sink is behind a DisplayPort to HDMI converter */
+ 	bool hdr;		/* drm_dvbridge_hdr_eotf() of the connector state's HDR metadata */
+ 	bool dv_tunnel;		/* the Dolby Vision tunnel is requested on the connector */
+ 	bool hdmi_sink;		/* an HDMI sink (not DVI), over TMDS */
+@@ -103,6 +125,8 @@ static inline const char *drm_dvbridge_hdr420_why_not(const struct drm_dvbridge_
+ 		return "no HDR metadata with the PQ or HLG transfer function";
+ 	if (s->dv_tunnel)
+ 		return "the Dolby Vision tunnel is requested";
++	if (s->never && s->converter)
++		return "behind a converter, DVBRIDGE_HDR_YCBCR420 is not converter";
+ 	if (s->never)
+ 		return "DVBRIDGE_HDR_YCBCR420 is never";
+ 	if (!s->rgb)
+@@ -271,12 +295,16 @@ static inline bool drm_dvbridge_hdr_output(const struct drm_connector_state *sta
+ 	return drm_dvbridge_hdr_eotf(hdr->metadata_type, hdr->hdmi_metadata_type1.eotf);
+ }
+ 
+-/* DVBRIDGE_HDR_YCBCR420 of a device: an enum, "deep" (0, the default) or "never" (1) */
++/*
++ * DVBRIDGE_HDR_YCBCR420 of a device: an enum, "deep" (0, the default), "never" (1) or "converter"
++ * (2, Hades, linux-9884)
++ */
+ static inline struct drm_property *drm_dvbridge_hdr_ycbcr420_property_create(struct drm_device *dev)
+ {
+ 	static const struct drm_prop_enum_list list[] = {
+ 		{ DRM_DVBRIDGE_HDR_YCBCR420_DEEP, "deep" },
+ 		{ DRM_DVBRIDGE_HDR_YCBCR420_NEVER, "never" },
++		{ DRM_DVBRIDGE_HDR_YCBCR420_CONVERTER, "converter" },
+ 	};
+ 
+ 	return drm_property_create_enum(dev, DRM_MODE_PROP_ATOMIC, "DVBRIDGE_HDR_YCBCR420", list,
