@@ -47,7 +47,7 @@ LibreELEC Hades keeps everything LibreELEC does and adds what a home cinema asks
 ### HDR and the picture
 
 - **HDR as it should be sent:** HDR10+ with the metadata of each frame, HLG, and HDR at 10 or 12 bits where an HDMI 2.0 link would carry RGB at 8.
-- **For projectors and displays that map HDR poorly,** LibreELEC Hades maps HDR10, HDR10+ and Dolby Vision to the peak, the colors and the black of your display, Dolby Vision with the studio's trims. A display without HDR gets HDR mapped to SDR with the reference method of ITU-R BT.2390.
+- **For projectors and displays that map HDR poorly,** LibreELEC Hades maps HDR10, HDR10+ and Dolby Vision to the peak, the colors and the black of your display, Dolby Vision with the studio's trims and HDR10, if you choose, scene by scene (dynamic tone mapping). A display without HDR gets HDR mapped to SDR with the reference method of ITU-R BT.2390.
 - **Upscalers** for videos smaller than the screen: RAVU, FSRCNNX and AiUpscale, and ArtCNN and ACNet for animation.
 - **Sharper color edges and smooth gradients** in what Kodi draws: the color of the video is put where the video places it, and fades show no steps.
 - **Calibration:** a 3D LUT for each display (from Calman, ColourSpace, DisplayCAL or madVR), test patterns in SDR, HDR10 and Dolby Vision that play the way your films do, and a video analyzer with a histogram, waveforms and the colors on the CIE chart.

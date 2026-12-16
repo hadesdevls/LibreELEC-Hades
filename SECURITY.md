@@ -8,7 +8,7 @@ Each security fix is told in the [changelog](CHANGELOG.md), in the section of th
 
 What counts as a security problem here, among others:
 
-- a way around the seal while the system runs: a program, root or an add-on included, that writes the boot partition or the system disk outside its storage, changes the firmware variables, reads the Secure Boot key of the computer, or gives a device firmware that is not in the system image;
+- a way around the seal while the system runs: a program, root or an add-on included, that writes the boot partition or the system disk outside its storage, changes the firmware variables other than the next start, reads the Secure Boot key of the computer, or gives a device firmware that is not in the system image;
 - a way to have the system install, without the yes of a person at the computer, an update that LibreELEC Hades did not sign, an update below the lowest release allowed, or a release that was withdrawn;
 - a way around a yes at the computer, or a drive that starts as another with Secure Boot without being asked about;
 - a safe default that does not hold (internal disks shown, file sharing without a password, SSH with the default password, Blu-ray Java menus that reach this system or the home network);
