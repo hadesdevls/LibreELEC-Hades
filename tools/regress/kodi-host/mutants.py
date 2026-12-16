@@ -2917,4 +2917,21 @@ MUTANTS = [
         '  if (upscaling && m_dvConvertBridge->UpscalerFailed())\n')], {'upscaledv_src': 1}),
     m('upscaledv-step-down-lowers', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
       [('  if (upscaling && m_convStep.Measuring())\n    stepLevel = 0;\n', '')], {'upscaledv_src': 1}),
+    # (2.0, V11) native Dolby Vision: every upscaler asked for it, one asked for HDR over the tunnel, a picture that the
+    # composer did not compose leaving it on, the step-down lowering the fidelity while it draws, its frames measured
+    # by the step-down
+    m('upscaledv-native-every-upscaler', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  else if (!dvbridge_upscale_for_dolby_vision(method))\n    no = "measured on Dolby Vision pictures, it takes',
+        '  else if (false)\n    no = "measured on Dolby Vision pictures, it takes')], {'upscaledv_src': 1}),
+    m('upscaledv-native-tunnel', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  else if (m_hdr10Tunnel)\n    no = "the picture is HDR sent over the tunnel of Dolby Vision";\n', '')],
+      {'upscaledv_src': 1}),
+    m('upscaledv-native-uncomposed-kept-on', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('  if (upscaling && m_dvBridge->UpscalerUncomposed())\n', '  if (false && m_dvBridge->UpscalerUncomposed())\n')],
+      {'upscaledv_src': 1}),
+    m('upscaledv-native-step-down-lowers', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('  if (upscaling && m_dvStepForced < 0 && m_dvStepAuto)\n    m_dvStepLevel = 0;\n', '')], {'upscaledv_src': 1}),
+    m('upscaledv-native-measured', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('  const bool measured = overlayFree && !still && !upscaling;\n',
+        '  const bool measured = overlayFree && !still;\n')], {'upscaledv_src': 1}),
 ]

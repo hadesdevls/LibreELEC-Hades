@@ -15,7 +15,8 @@
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), what the luma hook of an upscaler's shader sees in a
-# picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the black
+# picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the
+# upscalers with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), the black
 # lifted in the pixels of standard output (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can
 # ask for (stage dtm).
 # Host test only.
@@ -40,7 +41,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv trims p5cover blacklift dtm"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc trims p5cover blacklift dtm"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1706,6 +1707,54 @@ stage_upscaledv() {
       rg_item "upscaledv-mutant-$n" FAILED "NOT CAUGHT by $4: $(grep -a -c '^FAIL' "$O/m-$n.log") lines FAIL; $(rg_last "$O/m-$n.log")"
     fi
     rg_rm "$O/m-$n" "$RG_W/mut/upscaledv-$n"
+  done
+  rg_rm "$O/u"
+}
+
+# The upscalers with a picture of Dolby Vision that goes out natively, in the source transport (upscalesrc_test.c): the
+# packer's passes from a luma that the upscaler's shaders drew against the same passes on the CPU; a picture at its own
+# size the same bytes with an upscaler set; the layers made smaller (3/2, 2, 3) drawn with each upscaler and measured
+# against the whole picture on the transport as the display decodes it (both layers of profile 7, profile 8.1,
+# profile 5 as composed and in the IPT tunnel); the direct way against the reference of the check of the bytes. Three
+# mutants must each fail a check: the values of the drawn luma not held to the codes, the filter not widened where the
+# drawn luma is larger than the picture's place (the packer), the reference without the upscaler (the check of the
+# bytes).
+stage_upscalesrc() {
+  local L F K U O c v m n P81 P5
+  L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  K=$(rg_kodi) || rg_fail "Kodi tree"
+  U=$K/system/hades/upscalers
+  [ -f "$DATA/p1200/meta.bin" ] || { rg_item upscalesrc FAILED "no pictures (stage data)"; return 1; }
+  [ -f "$IN/p5-51.meta" ] && [ -f "$IN/profile8.meta" ] || { rg_item upscalesrc FAILED "no inputs (stage data)"; return 1; }
+  O=$RG_W/upscalesrc; rg_fresh "$O"
+  if ! rg_bridge "$K" "$L" "$F" "$TS/upscalesrc_test.c" "$O/u" "$SRC"; then
+    rg_item upscalesrc FAILED "not built: $(tail -n 3 "$O/u.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1
+  fi
+  P81="raw:$IN/profile8.meta:$IN/hdr10bl-96.yuv:3840:2160:1"
+  P5="raw:$IN/p5-51.meta:$IN/p5-51-bl.yuv:3840:2160:1"
+  for c in "packer packer $P81 X=1" "fel own,scaled,verify fid:$DATA/p1200 X=1" "p81 own,scaled,verify $P81 X=1" \
+           "p5 own,scaled,verify $P5 X=1" "p5-ipt own,scaled,verify $P5 US_IPT=1"; do
+    set -- $c
+    rg_log "$O/$1.log" gpu "US_CHECKS=$2" "$4" nice -n 19 timeout 5400 "$O/u" "$U" "$1" "$3"
+    v=$(rg_pass "$O/$1.log" '^PASSED: 0 failed$')
+    rg_item "upscalesrc-$1" "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/$1.log") checks$(awk '/^deitp: / {printf "%s %s", (n++ ? ";" : "; Delta E ITP mean/edges from the whole picture:"), $3; for (i = 4; $i != "mean"; i++) printf " %s", $i; printf " %s/%s", $(i + 1), $(i + 3)}' "$O/$1.log")"
+  done
+  for m in "guard dvbridge_source.c packer packer-model" "widen dvbridge_source.c packer packer-table" \
+           "reference dvbridge_render.c verify verify"; do
+    set -- $m
+    n=$1
+    if ! { mutant "upscalesrc-$n" "$TS/mut-upscalesrc-$n.py" "$2" &&
+           rg_bridge "$RG_W/mut/upscalesrc-$n" "$L" "$F" "$TS/upscalesrc_test.c" "$O/m-$n" "$SRC"; }; then
+      rg_item "upscalesrc-mutant-$n" FAILED "not applied or not built: $(cat "$RG_W/mut/upscalesrc-$n.edit.log" "$O/m-$n.build.log" 2> /dev/null | tail -n 2 | tr '\n' ' ' | cut -c1-200)"
+      continue
+    fi
+    rg_log "$O/m-$n.log" gpu "US_CHECKS=$3" US_METHODS=1 US_SHRINKS=2 nice -n 19 timeout 2400 "$O/m-$n" "$U" p81 "$P81"
+    if grep -a -q "^FAIL: $4:" "$O/m-$n.log"; then
+      rg_item "upscalesrc-mutant-$n" PASSED "caught by $4: $(grep -a -m1 "^FAIL: $4:" "$O/m-$n.log" | sed 's/^FAIL: //' | cut -c1-200)"
+    else
+      rg_item "upscalesrc-mutant-$n" FAILED "NOT CAUGHT by $4: $(grep -a -c '^FAIL' "$O/m-$n.log") lines FAIL; $(rg_last "$O/m-$n.log")"
+    fi
+    rg_rm "$O/m-$n" "$RG_W/mut/upscalesrc-$n"
   done
   rg_rm "$O/u"
 }

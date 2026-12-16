@@ -10,6 +10,13 @@
 # hands the bridge the upscaler of the video for each such picture, turns it off for the rest of the video where a
 # picture was not composed by that composer or its shaders failed, keeps the step-down of the conversion from lowering
 # the fidelity while it draws (its pictures are timed as the upscaler's) and begins the step-down again once it is off.
+# (2.0, V11) And for native Dolby Vision (upscalesrc_test.c of tools/regress/dvbridge for the bridge): the renderer
+# asks for the upscaler of the video only where the bridge takes it for Dolby Vision, never for HDR sent over the
+# tunnel of Dolby Vision nor for 3D, and says that it is native; the window hands the native bridge that upscaler for
+# each picture and draws with it only a picture drawn larger than it is (the part of it that is shown); a picture that
+# the composer did not compose, or shaders that failed, turn it off for the video; while it draws, the frames are
+# drawn at level 0 and neither the step-down nor the levels of the frames with GUI elements take a level or a time
+# from them, and their GPU time is the upscaler's, which is turned off where it takes too long.
 # Prints FAIL lines and UPSCALEDV-SRC PASSED or FAILED (n) last.
 import os
 import re
@@ -82,6 +89,47 @@ bg = read('xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h')
 need(re.search(r'bool UpscalerUncomposed\(\) const\n\s*\{\n\s*return m_renderer && '
                r'dvbridge_render_upscaler_uncomposed\(m_renderer\);', bg) is not None,
      'the bridge says when a picture was not composed so')
+
+# (2.0, V11) native Dolby Vision
+wn = body(lr, 'bool CLinuxRendererGLES::WantsNativeUpscale(')
+need(re.search(r'else if \(!dvbridge_upscale_for_dolby_vision\(method\)\)\n\s*no = "', wn) is not None,
+     'native: only an upscaler that the bridge takes for Dolby Vision')
+need(re.search(r'if \(!window \|\| !window->UpscalerUsable\(\)\)\n\s*no = "', wn) is not None and
+     re.search(r'else if \(m_hdr10Tunnel\)\n\s*no = "', wn) is not None and
+     re.search(r'else if \(!picture\.stereoMode\.empty\(\) && picture\.stereoMode != "mono"\)\n\s*no = "', wn)
+     is not None,
+     'native: none where it failed or was too slow, for HDR sent over the tunnel of Dolby Vision, nor for 3D')
+nb = cf.find('    if (m_hdrFboActive)\n')
+need(nb >= 0 and 'const bool nativeUp = WantsNativeUpscale(picture, &nativeWhy);' in cf[nb:nb + 1200] and
+     re.search(r'window->TakeUpscaler\(nativeUp \? method : KODI::UPSCALER::OFF, method, from, picture, false, false,'
+               r'\s*nativeWhy, !m_hdr10Tunnel, true\);', cf[nb:nb + 1200]) is not None,
+     'native: Configure() asks for it for native output (none else), and says that it is native Dolby Vision')
+rd = body(w, 'bool CWinSystemGbmGLESContext::RenderDVBridge(')
+nu = rd.find('const int upMethod = NativeUpscaler();')
+need(0 <= nu < rd.find('m_dvBridge->SetStepLevel(m_dvStepLevel);') and
+     re.search(r'KODI::UPSCALER::ShadersRun\(\s*upMethod,\s*upView \? geometry\.view\[2\] - geometry\.view\[0\]',
+               rd) is not None and
+     'UpscalerUsable() && m_upscaleNative.load(std::memory_order_relaxed)' in body(w, 'int CWinSystemGbmGLESContext::NativeUpscaler('),
+     'native: each picture drawn with the upscaler of the video where it is drawn larger than it is (the part shown), '
+     'or with none')
+need(re.search(r'if \(upscaling && m_dvBridge->UpscalerUncomposed\(\)\)\n\s*DisableUpscaler\(', rd) is not None and
+     re.search(r'else if \(upscaling && m_dvBridge->UpscalerFailed\(\)\)\n\s*DisableUpscaler\(', rd) is not None and
+     rd.find('UpscalerUncomposed()') > rd.find('LutDrawn(m_dvFrame,'),
+     'native: a picture not composed by the composer, or shaders that failed, turn it off for the rest of the video')
+need(re.search(r'if \(upscaling && m_dvStepForced < 0 && m_dvStepAuto\)\n\s*m_dvStepLevel = 0;', rd) is not None and
+     'if (guiFrame && !upscaling && m_dvStepForced < 0 && m_dvStepAuto && foreseen != 0)' in rd and
+     'm_dvBridge->SetGuiLevel(guiFrame && !upscaling && m_dvStepForced < 0' in rd,
+     'native: while it draws, the frames at level 0 (a level that the settings force kept), none of the GUI')
+need('const bool measured = overlayFree && !still && !upscaling;' in rd and
+     'const bool guiMeasured = guiFrame && !still && !reused && !upscaling && guiTop > 0;' in rd and
+     'guiFrame && !still && !reused && !upscaling && !guiMeasured && CDVGuiStep::Applies(' in rd,
+     'native: while it draws, neither the step-down nor the levels of the frames with GUI elements measure its frames')
+need('upscaling && m_dvFrame);' in rd and
+     re.search(r'\+\+\(m_dvFrame \? m_upscaleStats\.mapped : m_upscaleStats\.notMapped\);\n\s*UpscaleStatsLog\(false\);',
+               rd) is not None and
+     re.search(r'if \(timer\.upscaled\)\n\s*\{\n\s*\+\+m_upscaleStats\.timed;',
+               body(w, 'void CWinSystemGbmGLESContext::DVGpuTimerCollect(')) is not None,
+     'native: its frames timed as the upscaler\'s, which is turned off where they take too long')
 
 print('UPSCALEDV-SRC PASSED' if not fails else 'UPSCALEDV-SRC FAILED (%d)' % len(fails))
 sys.exit(1 if fails else 0)
