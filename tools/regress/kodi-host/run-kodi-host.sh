@@ -2889,4 +2889,31 @@ stage_ptroom() {
 }
 STAGES="$STAGES ptroom"
 
+# (2.0) the ELD parser of the audio engine reads nothing past the ELD's length: cores/AudioEngine/Utils/AEELDParser.cpp
+# of the tree with AddressSanitizer and UndefinedBehaviorSanitizer, on ELDs cut at every length, and well-formed ones
+# giving what the parser before gave (eld/eld_parser_test.cpp, eld/eld_parser_want.inc); and its mutants
+eval "build_before_eldparse() $(declare -f build | tail -n +2)"
+build() {
+  local ff
+  case $1 in
+    eldparse) mkdir -p "$3" && ff=$(ffinc) &&
+                $CXX $SAN -fno-sanitize-recover=all -I $H/eld -I "$2/xbmc" -isystem "$ff" $H/eld/eld_parser_test.cpp \
+                  "$2/xbmc/cores/AudioEngine/Utils/AEELDParser.cpp" "$2/xbmc/cores/AudioEngine/Utils/AEChannelInfo.cpp" \
+                  -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_eldparse "$@" ;;
+  esac
+}
+eval "run_before_eldparse() $(declare -f run | tail -n +2)"
+run() { case $1 in eldparse) "$3/t" ;; *) run_before_eldparse "$@" ;; esac; }
+eval "pass_re_before_eldparse() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in eldparse) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;; *) pass_re_before_eldparse "$@" ;; esac; }
+eval "fail_re_before_eldparse() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in eldparse) echo '^FAIL: ' ;; *) fail_re_before_eldparse "$@" ;; esac; }
+stage_eldparse() {
+  check eldparse
+  mutants eldparse
+  mutants_clean
+}
+STAGES="$STAGES eldparse"
+
 rg_main "$STAGES" "$@"

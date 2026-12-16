@@ -6460,3 +6460,18 @@ MUTANTS += [
       [('  const bool headers = HttpHeaders(item, message); // Hades', '  const bool headers = false; // Hades')],
       {'netprivacy_src': 1}),
 ]
+
+# ---- (2.0) the ELD parser of the audio engine reads nothing past the ELD's length (cores/AudioEngine/Utils/AEELDParser.cpp),
+# in eld/eld_parser_test.cpp: each mutant puts back one unbounded read of the parser before
+ELD = 'xbmc/cores/AudioEngine/Utils/AEELDParser.cpp'
+MUTANTS += [
+    m('eld-fixed-part-unchecked-before', ELD, [('  if (!data || length < 20)\n    return;\n', '  if (!data)\n    return;\n')],
+      {'eldparse': 'exit'}),
+    m('eld-name-unbounded-before', ELD,
+      [('header.monitor_name_length <= 16 && size_t{20} + header.monitor_name_length <= length)',
+        'header.monitor_name_length <= 16)')], {'eldparse': 'exit'}),
+    m('eld-sads-unbounded-before', ELD,
+      [('  const uint8_t* sad = AE::PCM::SadsOfEld(data, length, sadCount);\n',
+        '  const uint8_t* sad = data + 20 + header.monitor_name_length;\n  sadCount = header.sad_count;\n')],
+      {'eldparse': 'exit'}),
+]

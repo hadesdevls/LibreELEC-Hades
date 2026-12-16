@@ -1,0 +1,7 @@
+"type=2 name='GSM LG TV SSCR2 on HDMI' channels='FL, FR, LFE, FC, BL, BR, BC, FLOC, FROC, BLOC, BROC' formats=16, pcm=8 ac3=6 eac3=8 bits=24 rates=127 id=7789/49344/'LG TV SSCR2'",
+"type=2 name='TCY TCL BAR on HDMI' channels='FL, FR, LFE, FC, BL, BR, BLOC, BROC' formats=16, pcm=8 ac3=0 eac3=8 bits=24 rates=127 id=20601/257/'TCL BAR'",
+"type=3 name='DEL DELL U2720Q on DisplayPort' channels='FL, FR' formats=16, pcm=2 ac3=0 eac3=0 bits=24 rates=7 id=4268/41201/'DELL U2720Q'",
+"type=2 name='SAM Caf<e9> <a0>TV on HDMI' channels='FL, FR, LFE' formats=16, pcm=2 ac3=6 eac3=0 bits=24 rates=7 id=19501/3840/'Caf<e9> <a0>TV'",
+"type=2 name='AFY' channels='FL, FR' formats= pcm=0 ac3=0 eac3=0 bits=0 rates=0 id=1241/1/''",
+"type=2 name='OTK AVR on HDMI' channels='FL, FR, LFE, BL, BR' formats=16, pcm=2 ac3=0 eac3=0 bits=24 rates=7 id=16011/4660/'AVR'",
+"type=2 name='GSM Many on HDMI' channels='FL, FR, LFE, FC, BL, BR, BC, FLOC, FROC, BLOC, BROC' formats=16, pcm=8 ac3=6 eac3=8 bits=24 rates=127 id=7789/2/'Many'",
