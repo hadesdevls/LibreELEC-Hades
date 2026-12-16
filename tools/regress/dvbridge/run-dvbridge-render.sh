@@ -1717,10 +1717,12 @@ stage_upscaledv() {
 # packer's passes from a luma that the upscaler's shaders drew against the same passes on the CPU; a picture at its own
 # size the same bytes with an upscaler set; the layers made smaller (3/2, 2, 3) drawn with each upscaler and measured
 # against the whole picture on the transport as the display decodes it (both layers of profile 7, profile 8.1,
-# profile 5 as composed and in the IPT tunnel); the direct way against the reference of the check of the bytes. Three
+# profile 5 as composed and in the IPT tunnel); the direct way against the reference of the check of the bytes; (2.0)
+# the upscaler handed over while the video plays, as Kodi hands it over, on one renderer: the pause under the GUI drawn
+# again and the next picture drawn directly, each as a renderer that had that upscaler from the start draws it. Four
 # mutants must each fail a check: the values of the drawn luma not held to the codes, the filter not widened where the
 # drawn luma is larger than the picture's place (the packer), the reference without the upscaler (the check of the
-# bytes).
+# bytes), what the render before left for a frame with something drawn over it still taken after a hand-over (switch).
 stage_upscalesrc() {
   local L F K U O c v m n P81 P5
   L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -1734,15 +1736,16 @@ stage_upscalesrc() {
   fi
   P81="raw:$IN/profile8.meta:$IN/hdr10bl-96.yuv:3840:2160:1"
   P5="raw:$IN/p5-51.meta:$IN/p5-51-bl.yuv:3840:2160:1"
-  for c in "packer packer $P81 X=1" "fel own,scaled,verify fid:$DATA/p1200 X=1" "p81 own,scaled,verify $P81 X=1" \
-           "p5 own,scaled,verify $P5 X=1" "p5-ipt own,scaled,verify $P5 US_IPT=1"; do
+  for c in "packer packer $P81 X=1" "fel own,scaled,verify,switch fid:$DATA/p1200 X=1" \
+           "p81 own,scaled,verify,switch $P81 X=1" "p5 own,scaled,verify,switch $P5 X=1" \
+           "p5-ipt own,scaled,verify,switch $P5 US_IPT=1"; do
     set -- $c
     rg_log "$O/$1.log" gpu "US_CHECKS=$2" "$4" nice -n 19 timeout 5400 "$O/u" "$U" "$1" "$3"
     v=$(rg_pass "$O/$1.log" '^PASSED: 0 failed$')
     rg_item "upscalesrc-$1" "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/$1.log") checks$(awk '/^deitp: / {printf "%s %s", (n++ ? ";" : "; Delta E ITP mean/edges from the whole picture:"), $3; for (i = 4; $i != "mean"; i++) printf " %s", $i; printf " %s/%s", $(i + 1), $(i + 3)}' "$O/$1.log")"
   done
   for m in "guard dvbridge_source.c packer packer-model" "widen dvbridge_source.c packer packer-table" \
-           "reference dvbridge_render.c verify verify"; do
+           "reference dvbridge_render.c verify verify" "reuse dvbridge_render.c switch switch-paused 1,3"; do
     set -- $m
     n=$1
     if ! { mutant "upscalesrc-$n" "$TS/mut-upscalesrc-$n.py" "$2" &&
@@ -1750,7 +1753,9 @@ stage_upscalesrc() {
       rg_item "upscalesrc-mutant-$n" FAILED "not applied or not built: $(cat "$RG_W/mut/upscalesrc-$n.edit.log" "$O/m-$n.build.log" 2> /dev/null | tail -n 2 | tr '\n' ' ' | cut -c1-200)"
       continue
     fi
-    rg_log "$O/m-$n.log" gpu "US_CHECKS=$3" US_METHODS=1 US_SHRINKS=2 nice -n 19 timeout 2400 "$O/m-$n" "$U" p81 "$P81"
+    # (the upscalers: RAVU lite, or for the switch two, handed over one after the other into the same place)
+    rg_log "$O/m-$n.log" gpu "US_CHECKS=$3" "US_METHODS=${5:-1}" US_SHRINKS=2 nice -n 19 timeout 2400 "$O/m-$n" "$U" p81 \
+      "$P81"
     if grep -a -q "^FAIL: $4:" "$O/m-$n.log"; then
       rg_item "upscalesrc-mutant-$n" PASSED "caught by $4: $(grep -a -m1 "^FAIL: $4:" "$O/m-$n.log" | sed 's/^FAIL: //' | cut -c1-200)"
     else

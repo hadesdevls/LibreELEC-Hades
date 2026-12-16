@@ -2898,9 +2898,19 @@ MUTANTS = [
     m('upscaler-folder-by-prefix', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
       [("  if (f.back() != '/' && f.back() != '\\\\')\n    f += '/';\n", '')], {'upscaler_choice': 3}),
     m('upscaler-renderer-without-rate', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
-      [('                   U::PlayingAnimation().load(std::memory_order_relaxed), fps, from);\n',
+      [('                   U::PlayingAnimation().load(std::memory_order_relaxed), UpscaleFps(), from);\n',
         '                   U::PlayingAnimation().load(std::memory_order_relaxed), 0.0f, from);\n')],
       {'upscaler_src': 1}),
+    # (2.0) a change of the settings while a video goes out natively (ChangedForVideo()): handed over where no setting
+    # changed (its rate, a failure), where the settings give it the upscaler that it was given, or only for the setting
+    # for 1080p
+    m('upscaler-changed-without-setting', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('  if (SameSettings(before, now))\n    return -1;\n', '')], {'upscaler_choice': 3}),
+    m('upscaler-changed-same-upscaler', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('  if (method == given)\n    return -1;\n', '')], {'upscaler_choice': 4}),
+    m('upscaler-changed-hd-only', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('  return a.hd == b.hd && a.sd == b.sd && a.anime == b.anime && a.fast == b.fast;\n',
+        '  return a.hd == b.hd;\n')], {'upscaler_choice': 5}),
     m('upscaler-folder-not-read', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp',
       [('    KODI::UPSCALER::PlayingAnimation().store(byGenre || byFolder);\n',
         '    KODI::UPSCALER::PlayingAnimation().store(byGenre);\n')], {'upscaler_src': 1}),
@@ -2953,5 +2963,25 @@ MUTANTS = [
       {'upscaledv_src': 1}),
     m('upscaledv-animation-set', 'tools/dvbridge/dvbridge_upscale.h',
       [('    return method == DVBRIDGE_UPSCALE_FSRCNNX16;\n', '    return dvbridge_upscale_for_dolby_vision(method);\n')],
+      {'upscaledv_src': 1}),
+    # (2.0) a change of the upscaler settings while a video goes out natively: the renderer configured again for it
+    # (the native output ended and begun again), never handed over, not kept from Configure(), compared with the
+    # settings of Configure() for good, the hand-over or TakeUpscaler() touching the output
+    m('upscaledv-native-reconfigured', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  return !window || !window->SupportsNativeDVOutput() || picture.doviNoNative ||\n',
+        '  return !window || !window->SupportsNativeDVOutput() || picture.doviNoNative ||\n'
+        '         UpscaleMethod(picture) != m_upscaleMethodAsked ||\n')], {'upscaledv_src': 1}),
+    m('upscaledv-native-not-followed', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('    FollowNativeUpscaler();\n', '')], {'upscaledv_src': 1}),
+    m('upscaledv-native-settings-not-kept', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('        m_upscaleSettingsAsked = UpscaleSettings();\n', '')], {'upscaledv_src': 1}),
+    m('upscaledv-native-settings-of-configure', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  m_upscaleSettingsAsked = now;\n', '')], {'upscaledv_src': 1}),
+    m('upscaledv-native-follow-touches-output', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  const char* why = nullptr;\n  const bool up = WantsNativeUpscale(m_upscalePicture',
+        '  window->SetHDR(&m_upscalePicture);\n  const char* why = nullptr;\n  const bool up = WantsNativeUpscale(m_upscalePicture')],
+      {'upscaledv_src': 1}),
+    m('upscaledv-take-touches-output', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('  m_upscaleNative = native;\n', '  m_upscaleNative = native;\n  m_dvRequestedOutput = true;\n')],
       {'upscaledv_src': 1}),
 ]

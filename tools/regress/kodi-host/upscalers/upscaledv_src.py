@@ -20,6 +20,13 @@
 # the composer did not compose, or shaders that failed, turn it off for the video; while it draws, the frames are
 # drawn at level 0 and neither the step-down nor the levels of the frames with GUI elements take a level or a time
 # from them, and their GPU time is the upscaler's, which is turned off where it takes too long.
+# (2.0) A change of the upscaler settings while a video goes out natively is handed over at once, for its next picture
+# (Render(): FollowNativeUpscaler(), with the settings and the picture with which Configure() handed it over), only
+# where a setting changed and gives the video another upscaler (ChangedForVideo(), run by upscaler_choice_test.cpp),
+# as Configure() hands it over, and never by configuring the renderer again, which would end the native output and
+# begin it again (the display would leave Dolby Vision): the native part of DVBridgeConfigChanged() asks nothing of
+# the upscalers, and neither the hand-over nor TakeUpscaler() touches the output; the window hands the native bridge
+# the upscaler at its next picture (NativeUpscaler()). The bridge's side, a switch on one renderer: upscalesrc_test.c.
 # Prints FAIL lines and UPSCALEDV-SRC PASSED or FAILED (n) last.
 import os
 import re
@@ -40,6 +47,11 @@ def need(cond, text):
 def read(rel):
     p = os.path.join(K, rel)
     return open(p, encoding='utf-8').read() if os.path.isfile(p) else ''
+
+
+def code(text):
+    # the text without its comments of one line
+    return re.sub(r'//[^\n]*', '', text)
 
 
 def body(text, head):
@@ -142,6 +154,47 @@ need('upscaling && m_dvFrame);' in rd and
      re.search(r'if \(timer\.upscaled\)\n\s*\{\n\s*\+\+m_upscaleStats\.timed;',
                body(w, 'void CWinSystemGbmGLESContext::DVGpuTimerCollect(')) is not None,
      'native: its frames timed as the upscaler\'s, which is turned off where they take too long')
+
+# (2.0) a change of the upscaler settings while a video goes out natively
+dr = cc.find('  if (!m_dvRequested)\n    return ')
+de = cc.find(';\n', dr) if dr >= 0 else -1
+native = cc[de + 2:] if de > 0 else ''
+need('return !window || !window->SupportsNativeDVOutput()' in native and 'pscale' not in code(native),
+     'native: a change of the upscaler settings is no reason to configure the renderer again (DVBridgeConfigChanged())')
+tn = cf.find('window->TakeUpscaler(nativeUp', nb) if nb >= 0 else -1
+need(tn > nb and re.search(r'm_upscaleSettingsAsked = UpscaleSettings\(\);\n\s*m_upscalePicture\.SetParams\(picture\);\n'
+                           r'\s*const char\* nativeWhy = nullptr;\n'
+                           r'\s*const bool nativeUp = WantsNativeUpscale\(picture, &nativeWhy\);', cf[nb:tn]) is not None,
+     'native: Configure() keeps the settings and the picture with which it hands the upscaler over')
+rr = body(lr, 'bool CLinuxRendererGLES::Render(')
+need(re.search(r'\n  if \(m_dvRequested\)\n  \{\n(?:\s*//[^\n]*\n)*\s*FollowNativeUpscaler\(\);\n', rr) is not None,
+     'native: before each picture that goes out natively, a change of the settings is handed over')
+fn = code(body(lr, 'void CLinuxRendererGLES::FollowNativeUpscaler('))
+need(re.search(r'U::ChangedForVideo\(\s*m_upscaleSettingsAsked, m_upscaleMethodAsked\.load\(std::memory_order_relaxed\), '
+               r'now,\s*static_cast<int>\(m_upscalePicture\.iWidth\), static_cast<int>\(m_upscalePicture\.iHeight\),\s*'
+               r'U::PlayingAnimation\(\)\.load\(std::memory_order_relaxed\), UpscaleFps\(\), &from\);', fn) is not None and
+     re.search(r'm_upscaleSettingsAsked = now;\n\s*if \(method < 0\)\n\s*return;', fn) is not None,
+     'native: handed over only where a setting changed and gives the video another upscaler, compared each time with '
+     'the settings of the last hand-over')
+need('const bool up = WantsNativeUpscale(m_upscalePicture, &why, method);' in fn and
+     re.search(r'm_upscaleMethodAsked = method;\n\s*window->TakeUpscaler\(up \? method : U::OFF, method, from, '
+               r'm_upscalePicture, false, false, why, !m_hdr10Tunnel,\s*true\);', fn) is not None,
+     'native: handed over as Configure() hands it over, by the same rules (WantsNativeUpscale())')
+OUTPUT = (r'\b(SetVideoOutput|SetHDR|BeginDVBridge|EndDVBridge\w*|Disable\w*|Configure|PrepareForReconfigure|DeleteRenderer|'
+          r'SetDVBridgeRendererNative|SetUpscaler|UnInit)\b')
+need(fn != '' and re.search(OUTPUT, fn) is None and
+     re.search(r'\b(m_dvRequested|m_hdrFboActive|m_hdr10Tunnel|m_passthroughHDR|m_bConfigured)\s*=(?!=)', fn) is None,
+     'native: the hand-over touches nothing of the output')
+tk = code(body(w, 'void CWinSystemGbmGLESContext::TakeUpscaler('))
+wrote = set(re.findall(r'\b(m_\w+)(?:\.\w+)?\s*(?:[-+*/|&]?=(?!=)|\+\+|--)', tk) +
+            re.findall(r'(?:\+\+|--)\s*(m_\w+)', tk))
+need(tk != '' and wrote <= {'m_upscaleMethod', 'm_upscaleNative', 'm_upscaleTold', 'm_upscaleStats'} and
+     re.search(OUTPUT, tk) is None and 'm_dvBridge' not in tk and 'm_dvConvertBridge' not in tk,
+     'native: TakeUpscaler() keeps the upscaler of the video, says it and counts its cost anew, nothing of the output')
+nf = body(w, 'int CWinSystemGbmGLESContext::NativeUpscaler(')
+need(re.search(r'\? m_upscaleMethod\.load\(std::memory_order_relaxed\)', nf) is not None and
+     'if (m_dvBridge->SetUpscaler(method, why))' in nf,
+     'native: the upscaler handed over goes to the native bridge at its next picture')
 
 print('UPSCALEDV-SRC PASSED' if not fails else 'UPSCALEDV-SRC FAILED (%d)' % len(fails))
 sys.exit(1 if fails else 0)

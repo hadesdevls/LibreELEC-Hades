@@ -4,7 +4,8 @@
 #
 # upscaler_src.py <Kodi tree>: the rules of the upscalers of 2.0 in the source, what upscaler_choice_test.cpp cannot
 # run: the renderer and the player information read the setting for videos above 30 frames per second and give the
-# choice the rate (the renderer: the one of the render manager, or the one of Configure() until it gives one; the
+# choice the rate (the renderer: the one of the render manager, or the one of Configure() until it gives one, as
+# UpscaleSettings() and UpscaleFps() give them, also to a change of the settings while it plays; the
 # player information: the one of the data cache), and the player information knows which setting it is; the player
 # reads the folder of animation when a file opens and takes a video in it as animation, also with no genre; both
 # settings are in the settings, at the expert level, in the list of the reset that puts them back to their defaults.
@@ -41,9 +42,12 @@ def body(text, head):
 
 lr = read('xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp')
 um = body(lr, 'int CLinuxRendererGLES::UpscaleMethod(')
-need('s.fast = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST);' in um and
-     re.search(r'const float fps = m_fps > 0\.0f \? m_fps : m_upscaleConfigFps\.load\(', um) is not None and
-     re.search(r'U::Choose\([^;]*PlayingAnimation\(\)\.load\([^)]*\), fps, from\);', um, re.S) is not None,
+us = body(lr, 'KODI::UPSCALER::Settings CLinuxRendererGLES::UpscaleSettings(')
+uf = body(lr, 'float CLinuxRendererGLES::UpscaleFps(')
+need('s.fast = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST);' in us and
+     re.search(r'return m_fps > 0\.0f \? m_fps : m_upscaleConfigFps\.load\(', uf) is not None and
+     re.search(r'U::Choose\(UpscaleSettings\(\),[^;]*PlayingAnimation\(\)\.load\([^)]*\), UpscaleFps\(\), from\);', um,
+               re.S) is not None,
      'the renderer reads the setting for videos above 30 fps and gives the choice the rate')
 cf = body(lr, 'bool CLinuxRendererGLES::Configure(')
 need('m_upscaleConfigFps.store(fps, std::memory_order_relaxed);' in cf,

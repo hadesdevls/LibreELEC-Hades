@@ -4,7 +4,9 @@
  *
  *  upscaler_choice_test.cpp: the choice of the upscalers of Hades (UpscalerChoice.h), run: which setting decides a
  *  video (animation first, then above 30 frames per second, then by size), the folder of animation (whole folders,
- *  with case), whether the shaders of each upscaler run at a size (their //!WHEN lines), and the genres of animation.
+ *  with case), whether the shaders of each upscaler run at a size (their //!WHEN lines), and the genres of animation;
+ *  (2.0) a change of the settings while a video goes out natively (ChangedForVideo()): handed over only where a
+ *  setting changed and gives the video another upscaler than it was given.
  *  Built against the Kodi tree under test (-I <tree>/xbmc). Prints FAIL lines and "ALL PASSED: n of n" last.
  */
 
@@ -63,6 +65,28 @@ static void Chose(const U::Settings& s,
   Need(m == wantMethod && from == wantFrom, line);
 }
 
+// ChangedForVideo(): want -1 where nothing is handed over (which setting gave it is then not said: from stays as it
+// was, FAST here)
+static void Changed(const U::Settings& before,
+                    int given,
+                    const U::Settings& now,
+                    int w,
+                    int h,
+                    bool anime,
+                    float fps,
+                    int want,
+                    U::From wantFrom,
+                    const char* what)
+{
+  U::From from = U::From::FAST;
+  const int m = U::ChangedForVideo(before, given, now, w, h, anime, fps, &from);
+  const U::From expected = want < 0 ? U::From::FAST : wantFrom;
+  char line[300];
+  std::snprintf(line, sizeof(line), "ChangedForVideo, %s: %d from %s (wanted %d from %s)", what, m, Name(from), want,
+                Name(expected));
+  Need(m == want && from == expected, line);
+}
+
 int main()
 {
   // the defaults: nothing changes, and the size decides which setting is read
@@ -102,6 +126,43 @@ int main()
   s.anime = U::SAME_AS_OTHERS;
   Chose(s, 1920, 1080, true, 59.94f, U::OFF, U::From::FAST, "animation left to the others, at 60 fps");
   Chose(s, 1280, 720, true, 23.976f, U::RAVU, U::From::SD, "animation left to the others");
+
+  // (2.0) a change of the settings while a video goes out natively: handed over only where a setting changed and
+  // gives the video another upscaler than it was given
+  U::Settings was;
+  was.hd = U::RAVU;
+  U::Settings now = was;
+  Changed(was, U::RAVU, now, 1920, 1080, false, 23.976f, -1, U::From::HD, "no setting changed");
+  Changed(was, U::OFF, now, 1920, 1080, false, 23.976f, -1, U::From::HD,
+          "no setting changed, though it was given another one");
+  was.fast = U::OFF;
+  now = was;
+  Changed(was, U::RAVU, now, 1920, 1080, false, 59.94f, -1, U::From::FAST,
+          "no setting changed, though its rate now gives another one");
+  now.sd = U::FSRCNNX16;
+  Changed(was, U::RAVU, now, 1920, 1080, false, 23.976f, -1, U::From::SD,
+          "the setting for smaller videos, on a 1080p one");
+  now = was;
+  now.hd = U::FSRCNNX16;
+  Changed(was, U::RAVU, now, 1920, 1080, false, 23.976f, U::FSRCNNX16, U::From::HD,
+          "the setting for 1080p, on a 1080p one");
+  now.hd = U::OFF;
+  Changed(was, U::RAVU, now, 1920, 1080, false, 23.976f, U::OFF, U::From::HD, "the setting for 1080p turned off");
+  now = was;
+  now.sd = U::AIUPSCALE;
+  Changed(was, U::OFF, now, 1280, 720, false, 23.976f, U::AIUPSCALE, U::From::SD,
+          "the setting for smaller videos, on a 720p one");
+  now = was;
+  now.anime = U::FSRCNNX16;
+  Changed(was, U::RAVU, now, 1920, 1080, true, 23.976f, U::FSRCNNX16, U::From::ANIME,
+          "the setting for animation, on animation");
+  Changed(was, U::RAVU, now, 1920, 1080, false, 23.976f, -1, U::From::ANIME, "the setting for animation, on a film");
+  now = was;
+  now.fast = U::FSRCNNX8;
+  Changed(was, U::OFF, now, 1920, 1080, false, 59.94f, U::FSRCNNX8, U::From::FAST,
+          "the setting above 30 fps, at 59.94 fps");
+  Changed(was, U::RAVU, now, 1920, 1080, false, 23.976f, -1, U::From::FAST, "the setting above 30 fps, at 23.976 fps");
+  Changed(now, U::FSRCNNX8, was, 1920, 1080, false, 59.94f, U::OFF, U::From::FAST, "back to the setting before");
 
   // the folder of animation
   struct F

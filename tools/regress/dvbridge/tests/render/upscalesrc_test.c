@@ -33,7 +33,14 @@
 //   profile 7, profile 8.1, profile 5 as composed and in the IPT tunnel) at every ratio;
 // - verify: the direct way with each upscaler that it takes against the reference of the check of the bytes
 //   (dvbridge_verify.h, dvbridge_render_reference()): no pixel differs (each upscaler at the first ratio, the first at
-//   the others).
+//   the others);
+// - switch (2.0): the upscaler handed over while the video plays, as Kodi hands it over (a change of the settings
+//   during native output: CLinuxRendererGLES::FollowNativeUpscaler(), CDVBridgeGLES::SetUpscaler(), its one upscaler
+//   loaded again in place), on one renderer, at the first ratio: Lanczos 3, each upscaler that the bridge takes for
+//   Dolby Vision, Lanczos 3 again. At each hand-over the picture paused under a GUI (drawn twice before it: the second
+//   takes what the first made, dvbridge_render_reused(), so the check reaches that way) is drawn again, then the next
+//   picture directly; each the same bytes as a renderer that had that upscaler from the start draws (the picture, and
+//   the transport with its metadata), in the source transport, upscaled where an upscaler is set, nothing failed.
 // US_IPT=1: the IPT tunnel (dvbridge_render_use_ipt()). US_METHODS: the upscalers (default 1,2,3,4,5,6: all) from
 // <upscalers dir>; own takes the first that the bridge takes for Dolby Vision. Prints "ok:"/"FAIL:" lines, "deitp:"
 // lines, and "PASSED: 0 failed" or "FAILED: <n> failed".
@@ -758,7 +765,7 @@ int main(int argc, char** argv)
 
   if (WantsCheck("packer"))
     PackerPart(&p);
-  if (!(WantsCheck("own") || WantsCheck("scaled") || WantsCheck("verify")))
+  if (!(WantsCheck("own") || WantsCheck("scaled") || WantsCheck("verify") || WantsCheck("switch")))
   {
     printf("%s: %d failed\n", g_failures ? "FAILED" : "PASSED", g_failures);
     fflush(stdout);
@@ -854,6 +861,133 @@ int main(int argc, char** argv)
           "transport %s", dvbridge_upscale_name(first), a.ok, d.ok, a.source, d.source, d.upscaled,
           memcmp(bytes, bytes0, NPIX * 4) ? "NOT the same bytes" : "the same bytes");
     dvbridge_render_set_upscaler(r, NULL);
+  }
+
+  if (WantsCheck("switch"))
+  {
+    char ratio[64];
+    snprintf(ratio, sizeof ratio, "%s", shrinks);
+    char* comma = strchr(ratio, ',');
+    if (comma)
+      *comma = 0;
+    const int num = atoi(ratio), den = strchr(ratio, '/') ? atoi(strchr(ratio, '/') + 1) : 1;
+    struct fid_plane sbl[3], sel[3];
+    memset(sbl, 0, sizeof sbl);
+    memset(sel, 0, sizeof sel);
+    int ok = num > 0 && den > 0;
+    for (int c = 0; ok && c < 3; ++c)
+      ok = ShrinkPlane(&p.bl[c], &sbl[c], num, den) && (noel || ShrinkPlane(&p.el[c], &sel[c], num, den));
+    struct layers small;
+    ok = ok && Import(gl->gpu, sbl, p.bl_loc, noel ? NULL : sel, p.el_loc, &small);
+    // the GUI over the pause: a box of 800x200 at half its opacity, as the OSD of a pause
+    GLuint gui = 0;
+    uint8_t* box = ok ? calloc(NPIX, 4) : NULL;
+    if (box)
+    {
+      for (int y = 1800; y < 2000; ++y)
+        memset(box + ((size_t)y * W + 1500) * 4, 0x80, 800 * 4);
+      glGenTextures(1, &gui);
+      glBindTexture(GL_TEXTURE_2D, gui);
+      glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, box);
+      glBindTexture(GL_TEXTURE_2D, 0);
+      free(box);
+    }
+    float* fresh = malloc(NPIX * 16);
+    uint8_t* bytesFresh = malloc(NPIX * 4);
+    if (!ok || !gui || !fresh || !bytesFresh)
+      Check(0, "switch", "%s as small: the layers, the GUI or the buffers not made", ratio);
+    else
+    {
+      int steps[DVBRIDGE_UPSCALE_COUNT + 1], n = 0;
+      steps[n++] = DVBRIDGE_UPSCALE_OFF;
+      for (int u = 1; u < DVBRIDGE_UPSCALE_COUNT; ++u)
+        if (ups[u].num_hooks && dvbridge_upscale_for_dolby_vision(u))
+          steps[n++] = u;
+      steps[n++] = DVBRIDGE_UPSCALE_OFF;
+      // (Kodi's one upscaler of the bridge, CDVBridgeGLES::m_upscaler)
+      struct dvbridge_upscaler slot;
+      memset(&slot, 0, sizeof slot);
+      dvbridge_render_set_upscaler(r, NULL);
+      for (int k = 1; k < n; ++k)
+      {
+        const int m = steps[k];
+        const char* from = steps[k - 1] ? dvbridge_upscale_name(steps[k - 1]) : "Lanczos 3";
+        const char* to = m ? dvbridge_upscale_name(m) : "Lanczos 3";
+        // the pause under the GUI, before the hand-over: the second render takes what the first made
+        later += 1.0 / 24;
+        const double paused = later;
+        dvbridge_render_set_drawn(r, gui, W, H);
+        const struct drawn pre1 = DrawRgb(r, &g, &small, &p, paused, out);
+        dvbridge_render_set_drawn(r, gui, W, H);
+        const struct drawn pre2 = DrawRgb(r, &g, &small, &p, paused, out);
+        const int took = dvbridge_render_reused(r);
+        Check(pre1.ok && pre2.ok && pre1.source && pre2.source && took, "switch-reuse",
+              "%s as small, %s, the pause under the GUI before the hand-over to %s: drawn %d and %d, source transport "
+              "%d and %d, the second took what the first made %d",
+              ratio, from, to, pre1.ok, pre2.ok, pre1.source, pre2.source, took);
+        // handed over as Kodi hands it over: none set, the upscaler freed, the next one loaded into the same, set
+        char why[512] = "";
+        dvbridge_render_set_upscaler(r, NULL);
+        dvbridge_upscale_free(&slot);
+        const int loaded = !m || dvbridge_upscale_load(&slot, gl->gpu, m, dir, why, sizeof why);
+        if (m && loaded)
+          dvbridge_render_set_upscaler(r, &slot);
+        // a renderer that has it from the start
+        struct dvbridge_renderer* f = loaded ? dvbridge_renderer_create(gl->gpu, log) : NULL;
+        if (!f)
+        {
+          Check(0, "switch", "%s as small, %s to %s: %s", ratio, from, to,
+                loaded ? "the renderer to compare with not made" : why);
+          break;
+        }
+        dvbridge_render_use_ccm_composer(f, true);
+        dvbridge_render_use_source_transport(f, true);
+        dvbridge_render_use_ipt(f, ipt);
+        dvbridge_render_set_upscaler(f, m ? &slot : NULL);
+        // the pause under the GUI drawn again
+        dvbridge_render_set_drawn(r, gui, W, H);
+        d = DrawRgb(r, &g, &small, &p, paused, out);
+        dvbridge_render_set_drawn(f, gui, W, H);
+        const struct drawn fd = DrawRgb(f, &g, &small, &p, paused, fresh);
+        const size_t differ = d.ok && fd.ok ? Differ(out, fresh) : NPIX;
+        Check(d.ok && fd.ok && d.source && d.upscaled == (m != 0) && !d.failed && !d.uncomposed && d.ipt == ipt &&
+                  !d.nonfinite && differ == 0,
+              "switch-paused",
+              "%s as small, %s handed over after %s, the pause under the GUI drawn again: drawn %d, source transport %d "
+              "(%s), upscaled %d (wanted %d), failed %d, uncomposed %d, IPT %d, %zu pixels not finite, %zu pixels not "
+              "those of a renderer with it from the start",
+              ratio, to, from, d.ok, d.source, d.why ? d.why : "-", d.upscaled, m != 0, d.failed, d.uncomposed, d.ipt,
+              d.nonfinite, differ);
+        // the next picture, drawn directly: the transport, its metadata among it
+        later += 1.0 / 24;
+        d = DrawDirect(r, &g, &small, &p, later, bytes);
+        const struct drawn fdd = DrawDirect(f, &g, &small, &p, later, bytesFresh);
+        const int same = d.ok && fdd.ok && !memcmp(bytes, bytesFresh, NPIX * 4);
+        Check(d.ok && fdd.ok && d.source && fdd.source && d.upscaled == (m != 0) && !d.failed && !d.uncomposed &&
+                  d.ipt == ipt && same,
+              "switch-playing",
+              "%s as small, %s handed over after %s, the next picture directly: drawn %d and %d, source transport %d "
+              "(%s), upscaled %d (wanted %d), failed %d, uncomposed %d, IPT %d, the transport %s as a renderer with "
+              "it from the start",
+              ratio, to, from, d.ok, fdd.ok, d.source, d.why ? d.why : "-", d.upscaled, m != 0, d.failed,
+              d.uncomposed, d.ipt, same ? "the same bytes" : "NOT the same bytes");
+        dvbridge_renderer_destroy(f);
+      }
+      dvbridge_render_set_upscaler(r, NULL);
+      dvbridge_upscale_free(&slot);
+    }
+    free(fresh);
+    free(bytesFresh);
+    if (gui)
+      glDeleteTextures(1, &gui);
+    if (ok)
+      Release(&small);
+    for (int c = 0; c < 3; ++c)
+    {
+      free(sbl[c].v);
+      free(sel[c].v);
+    }
   }
 
   if (WantsCheck("scaled") || WantsCheck("verify"))
