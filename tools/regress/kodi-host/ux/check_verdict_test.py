@@ -111,5 +111,10 @@ for code, arg, sid, rest in values:
         check(('e', hc.DV_REASON['edid']) in s, f'{told}: with the reason of Dolby Vision, as the page ({s})')
 s = said('a_code_no_table_has', 'x')
 check(('e', hc.SUM['ok']) not in s, f'a code no table has: not said as "as intended" ({s})')
+# (2.0) a picture that looked pale because the user plays HDR as SDR: the setting is said where it is, System > HDR
+# (videoscreen.hadeshdrassdr, Hades' category of label 63702), not System > Display where it was
+s = [part for line in hc.picture_lines('hlg', {'hades.sum.head': 'hdr_as_sdr'}, 'pale') for part in line]
+check(('f', hc.S['pale_hdr_as_sdr'], [('k', 61110), ('path', (5, 13000, 63702))]) in s,
+      f'HDR played as SDR, a pale picture: "Play HDR videos as SDR" in Settings > System > HDR ({s})')
 print('ALL PASSED' if not fails else f'FAILED ({fails})')
 sys.exit(1 if fails else 0)
