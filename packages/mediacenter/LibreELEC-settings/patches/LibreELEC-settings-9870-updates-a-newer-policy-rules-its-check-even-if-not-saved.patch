@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:03:41 +0000
+Subject: [PATCH] updates: a newer policy rules its check even if not saved
+
+The client looks for a newer policy of the root keys next to the
+manifest, and keeps it before it uses it. When the policy held (signed
+by a root key that this system trusts, and lowering nothing) but could
+not be written, the trust of before was returned and the manifest was
+judged with it: a release that the new policy withdraws could be
+offered, and downloaded, in that same look.
+
+The policy taken is now the trust of that look even when it cannot be
+kept, and the log says so; it is kept at the next look. A policy that
+cannot be had, or does not hold, still leaves the trust as it was, the
+newest that this system holds.
+---
+ resources/lib/hades_update.py | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index fd0b7fe..ee0bffe 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -1013,8 +1013,11 @@ def withdrawn(trust, serial):
+ def update_policy(channel, trust_dir=None, timeout=30, context=None):
+     '''Looks for a newer policy next to the manifest of the channel (POLICY_NAME and its signatures), and keeps it when
+     this system takes it (accept_policy). Returns (the Trust of this system, what happened, for the log, or None when
+-    nothing changed). Never raises ChannelError: a policy that cannot be had or taken leaves the trust as it was (and
+-    whatever stopped it, stops the manifest too).'''
++    nothing changed). Never raises ChannelError: a policy that cannot be had, or is not one to take (older, not signed
++    by a root key that this system trusts), leaves the trust as it was, the newest that this system holds (a network
++    that stops the policy stops the manifest too). A newer policy taken that cannot be kept (a storage that is full,
++    say) is the trust of this look all the same: what it withdraws is not offered nor downloaded, and the keys it gives
++    are the ones that sign; it is kept at the next look.'''
+     t = trust(channel, trust_dir)
+     if not channel.roots:
+         return t, None
+@@ -1031,7 +1034,9 @@ def update_policy(channel, trust_dir=None, timeout=30, context=None):
+     try:
+         keep_policy(p, trust_dir, channel.roots)
+     except OSError as e:
+-        return t, f'policy {p.serial} of the root keys cannot be kept: {e}'
++        return Trust(p.keys, p.floor, p.revoked, p), (
++            f'policy {p.serial} of the root keys taken for this look, but it cannot be kept: {e}; it is kept at the '
++            f'next look ({len(p.keys)} release keys, floor {p.floor}, {len(p.revoked)} releases revoked)')
+     new = trust(channel, trust_dir)
+     return new, (f'policy {p.serial} of the root keys taken: {len(p.keys)} release keys, floor {p.floor}, '
+                  f'{len(p.revoked)} releases revoked')
