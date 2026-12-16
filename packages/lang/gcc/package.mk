@@ -30,6 +30,11 @@ case ${TARGET_ARCH} in
     ;;
 esac
 
+# Hades: --enable-default-pie: every program built for the image is a position-independent executable, which
+# the kernel loads at a random address (the shared libraries are position-independent already). What must
+# not be PIE says so itself: the kernel and its modules (-fno-PIE in its Makefile), GRUB (its configure adds
+# -fno-PIE and -no-pie), syslinux's mbr.bin and gptmbr.bin (assembly linked by ld itself: the same bytes), and
+# a program linked with -static stays a static executable.
 GCC_COMMON_CONFIGURE_OPTS="--target=${TARGET_NAME} \
                            --with-sysroot=${SYSROOT_PREFIX} \
                            --with-gmp=${TOOLCHAIN} \
@@ -55,7 +60,8 @@ GCC_COMMON_CONFIGURE_OPTS="--target=${TARGET_NAME} \
                            --disable-libgomp \
                            --disable-libmpx \
                            --disable-libssp \
-                           --enable-__cxa_atexit"
+                           --enable-__cxa_atexit \
+                           --enable-default-pie"
 
 PKG_CONFIGURE_OPTS_BOOTSTRAP="${GCC_COMMON_CONFIGURE_OPTS} \
                               --enable-cloog-backend=isl \
