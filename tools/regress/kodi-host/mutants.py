@@ -2897,4 +2897,24 @@ MUTANTS = [
     m('upscaler-folder-not-read', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp',
       [('    KODI::UPSCALER::PlayingAnimation().store(byGenre || byFolder);\n',
         '    KODI::UPSCALER::PlayingAnimation().store(byGenre);\n')], {'upscaler_src': 1}),
+    # ---- (2.0) the upscalers with Dolby Vision rebuilt as HDR10 or SDR (upscalers/upscaledv_src.py): asked of the
+    # bridge with libplacebo's reshaping, with every upscaler, not asked at all, a picture that the composer did not
+    # compose leaving the upscaler on, the step-down lowering the fidelity while the upscaler draws
+    m('upscaledv-asked-with-reshaping', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  else if (WantsDVConversion(picture) && !window->ConversionComposesCCM())\n',
+        '  else if (WantsDVConversion(picture) && false)\n')], {'upscaledv_src': 1}),
+    m('upscaledv-every-upscaler', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  else if (WantsDVConversion(picture) && !dvbridge_upscale_for_dolby_vision(method))\n',
+        '  else if (WantsDVConversion(picture) && false)\n')], {'upscaledv_src': 1}),
+    m('upscaledv-not-asked', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('    const bool mappedUp = (plain || convert) && WantsMappedUpscale(picture, &upscaleWhy);\n',
+        '    const bool mappedUp = plain && WantsMappedUpscale(picture, &upscaleWhy);\n')], {'upscaledv_src': 1}),
+    m('upscaledv-uncomposed-kept-on', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('  if (upscaling && m_dvConvertBridge->UpscalerUncomposed())\n'
+        '    DisableUpscaler("the composer of ETSI GS CCM 001 did not compose a picture of this Dolby Vision "\n'
+        '                    "video, so its shaders would have read the luma of the base layer");\n'
+        '  else if (upscaling && m_dvConvertBridge->UpscalerFailed())\n',
+        '  if (upscaling && m_dvConvertBridge->UpscalerFailed())\n')], {'upscaledv_src': 1}),
+    m('upscaledv-step-down-lowers', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('  if (upscaling && m_convStep.Measuring())\n    stepLevel = 0;\n', '')], {'upscaledv_src': 1}),
 ]

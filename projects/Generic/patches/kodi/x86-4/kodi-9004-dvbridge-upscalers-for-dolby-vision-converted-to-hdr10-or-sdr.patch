@@ -1,0 +1,648 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:05:51 +0000
+Subject: [PATCH] [Hades][DVBridge] Upscalers for Dolby Vision converted to
+ HDR10 or SDR
+
+The upscalers (videoplayer.hadesupscaler*) drew HDR10, HDR10+, HLG and
+SDR, never Dolby Vision. Dolby Vision that the bridge converts to HDR10
+or SDR is now drawn with them too, where the video is drawn larger than
+it is (1080p on a 4K screen):
+
+- The shaders read the luma that the composer of ETSI GS CCM 001 has
+  composed from both layers: libplacebo composes it before the stage
+  where an mpv user shader that hooks LUMA reads it, texel for texel.
+  With libplacebo's own reshaping (the setting of the composer) they
+  would read the luma of the base layer: no upscaler then.
+- A picture that the composer refuses (its metadata, or film grain to
+  apply) is not shown as the shaders drew it: it is drawn again without
+  them, and the upscaler is turned off for the rest of the video, with
+  a line in kodi.log.
+- Only RAVU lite, FSRCNNX x2 16-0-4-1 and ArtCNN C4F16 are used for
+  Dolby Vision; with the others the bridge keeps its own scaling
+  (below), and the player information says why.
+- While the upscaler draws, the step-down of the conversion neither
+  lowers the fidelity nor times these pictures: they are timed as the
+  upscaler's, which is turned off where they take 85 % of a refresh or
+  more, and the step-down begins again.
+- Native Dolby Vision, and HDR over the tunnel, never use it.
+
+How it was measured: pictures of profiles 7 FEL, 8.1 and 5, their
+layers made half as large (each 2x2 block averaged) and drawn on a
+3840x2160 target, rebuilt in PQ, mapped to an HDR10 display of
+1000 cd/m2 and to SDR; Delta E ITP over every pixel against the picture
+drawn from the whole layers. The rule, written before the first
+measurement: no further than Lanczos 3 on average by more than 0.01,
+and nearer at the edges (the tenth of the pixels where the picture
+changes most).
+
+- RAVU lite, FSRCNNX 16 and ArtCNN met it in all nine. Mapped to
+  1000 cd/m2, profile 7 FEL, on average and at the edges: Lanczos 3
+  0.393 and 0.962; RAVU 0.374 and 0.822; FSRCNNX 16 0.379 and 0.787;
+  ArtCNN 0.361 and 0.701.
+- FSRCNNX x2 8-0-4-1 was further on average in all nine (0.602 in that
+  picture), AiUpscale Photo in all nine and AiUpscale LineArt in eight.
+  The base layer of the profile 8.1 picture drawn as plain HDR10 gives
+  the same numbers to the third decimal, and layers made smaller with
+  Lanczos 3 the same verdicts: it is the upscalers, not Dolby Vision.
+  Measured on film only (AiUpscale LineArt is made for animation).
+
+What it costs, a 1080p picture drawn on 3840x2160 and mapped to
+1000 cd/m2, against the bridge's own scaling: on Intel's compiler for an
+HD 620 and an N100 (Mesa's iris; static figures), RAVU adds about a
+third to the shader work of the conversion, FSRCNNX 16 multiplies it by
+15 to 19 and ArtCNN by 35 to 45; on the host's software OpenGL, RAVU
+takes 1.6 to 2.1 times as long, FSRCNNX 16 and ArtCNN 8 to 9 times. On
+such small graphics only RAVU is likely to keep up; the others are
+turned off where they do not.
+
+How it was checked: tools/regress/dvbridge, stage upscaledv (what the
+luma hook sees with and without the composer; the three profiles with
+every check and every upscaler; five mutants of the bridge), and
+tools/regress/kodi-host, stage upscalers (the renderer and the window
+in the source, five mutants).
+---
+ .../resources/strings.po                      |  4 +-
+ .../resource.language.en_gb/strings.po        |  4 +-
+ .../resource.language.es_ar/strings.po        |  8 +-
+ .../resource.language.es_es/strings.po        |  8 +-
+ .../resource.language.es_mx/strings.po        |  8 +-
+ tools/dvbridge/dvbridge_render.c              | 55 ++++++++++---
+ tools/dvbridge/dvbridge_render.h              | 18 +++--
+ tools/dvbridge/dvbridge_upscale.h             | 14 ++++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  6 ++
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 28 +++++--
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 80 ++++++++++++++++---
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 10 ++-
+ 12 files changed, 192 insertions(+), 51 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index f3748c1451ad609a4b85bcf312f1c2541c54277b..1e36ccc55e126ea21277503a7f911cec55f59f41 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -27898,7 +27898,7 @@ msgstr ""
+ #. Hades: help of setting "videoplayer.hadesupscalerhd"; translated in Estuary (#54061)
+ #: system/settings/settings.xml
+ msgctxt "#62061"
+-msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
++msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
+ msgstr ""
+ 
+ #. Hades: label of setting "videoplayer.hadesupscalersd"; translated in Estuary (#54062)
+@@ -27910,7 +27910,7 @@ msgstr ""
+ #. Hades: help of setting "videoplayer.hadesupscalersd"; translated in Estuary (#54063)
+ #: system/settings/settings.xml
+ msgctxt "#62063"
+-msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
++msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
+ msgstr ""
+ 
+ #. Hades: label of setting "videoplayer.hadesupscaleranime"; translated in Estuary (#54064)
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index e170e2f187a016e7b48eeb5529663337adb705ac..d2d9d0d47d24495d0b0c4d5cfbe8db0ca92d323b 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -3892,7 +3892,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoplayer.hadesupscalerhd" (core #62061)
+ msgctxt "#54061"
+-msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
++msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+@@ -3904,7 +3904,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoplayer.hadesupscalersd" (core #62063)
+ msgctxt "#54063"
+-msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
++msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 6922ee79d589c531c3e4a46a549f0c79f1e9b3f4..d03e0ba68cc5dc54172467b7fcec870e5583532b 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3699,8 +3699,8 @@ msgstr "Escalador para videos de 1080p o más"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoplayer.hadesupscalerhd" (core #62061)
+ msgctxt "#54061"
+-msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
+-msgstr "Para expertos. Cómo se amplían los videos de 1080p o más a una pantalla mayor, como una TV 4K. Desactivado (por defecto): el escalado propio de Kodi, como siempre. Los demás redibujan la imagen con un sombreador que reconstruye el detalle fino, así que la imagen cambia: los bordes y las líneas finas salen más nítidos y más cerca de una imagen hecha al tamaño mayor, según lo medido con películas y animación. RAVU es el más ligero. FSRCNNX 8 da más detalle y necesita una tarjeta gráfica de gama media. FSRCNNX 16 da el máximo y necesita una potente, no un chip integrado pequeño. Si tu tarjeta gráfica no llega a tiempo, se desactiva para ese video y un mensaje lo dice. Solo se usa donde el video se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU), como 1080p en una pantalla 4K. AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. No se usa con Dolby Vision. Se aplica al momento."
++msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
++msgstr "Para expertos. Cómo se amplían los videos de 1080p o más a una pantalla mayor, como una TV 4K. Desactivado (por defecto): el escalado propio de Kodi, como siempre. Los demás redibujan la imagen con un sombreador que reconstruye el detalle fino, así que la imagen cambia: los bordes y las líneas finas salen más nítidos y más cerca de una imagen hecha al tamaño mayor, según lo medido con películas y animación. RAVU es el más ligero. FSRCNNX 8 da más detalle y necesita una tarjeta gráfica de gama media. FSRCNNX 16 da el máximo y necesita una potente, no un chip integrado pequeño. Si tu tarjeta gráfica no llega a tiempo, se desactiva para ese video y un mensaje lo dice. Solo se usa donde el video se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU), como 1080p en una pantalla 4K. AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. Con Dolby Vision convertido a HDR10 o SDR solo se usan RAVU, FSRCNNX 16 y ArtCNN: medidos con películas, los demás lo alejaban del original más que el escalado habitual. El Dolby Vision nativo no usa ninguno. Se aplica al momento."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "videoplayer.hadesupscalersd" (core #62062)
+@@ -3711,8 +3711,8 @@ msgstr "Escalador para videos de menos de 1080p"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoplayer.hadesupscalersd" (core #62063)
+ msgctxt "#54063"
+-msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
+-msgstr "Para expertos. La misma elección para los videos más pequeños (720p, DVD y otros de definición estándar), que son los que más se amplían. Desactivado (por defecto): el escalado propio de Kodi. RAVU es el más ligero; FSRCNNX 8 y 16 reconstruyen más detalle y piden más a la tarjeta gráfica. Cambian la imagen. Solo se usa donde el video se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU). AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. No se usa con Dolby Vision. Se aplica al momento."
++msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
++msgstr "Para expertos. La misma elección para los videos más pequeños (720p, DVD y otros de definición estándar), que son los que más se amplían. Desactivado (por defecto): el escalado propio de Kodi. RAVU es el más ligero; FSRCNNX 8 y 16 reconstruyen más detalle y piden más a la tarjeta gráfica. Cambian la imagen. Solo se usa donde el video se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU). AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. Con Dolby Vision convertido a HDR10 o SDR solo se usan RAVU, FSRCNNX 16 y ArtCNN: medidos con películas, los demás lo alejaban del original más que el escalado habitual. El Dolby Vision nativo no usa ninguno. Se aplica al momento."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "videoplayer.hadesupscaleranime" (core #62064)
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 0c7f18ff7fd59b16847e99a9262172a515f163b5..3a269eb2d3fec2e2ec8bcc52e8ed99a1435c2c12 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3707,8 +3707,8 @@ msgstr "Escalador para vídeos de 1080p o más"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoplayer.hadesupscalerhd" (core #62061)
+ msgctxt "#54061"
+-msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
+-msgstr "Para expertos. Cómo se amplían los vídeos de 1080p o más a una pantalla mayor, como una TV 4K. Desactivado (por defecto): el escalado propio de Kodi, como siempre. Los demás redibujan la imagen con un sombreador que reconstruye el detalle fino, así que la imagen cambia: los bordes y las líneas finas salen más nítidos y más cerca de una imagen hecha al tamaño mayor, según lo medido con películas y animación. RAVU es el más ligero. FSRCNNX 8 da más detalle y necesita una tarjeta gráfica de gama media. FSRCNNX 16 da el máximo y necesita una potente, no un chip integrado pequeño. Si tu tarjeta gráfica no llega a tiempo, se desactiva para ese vídeo y un mensaje lo dice. Solo se usa donde el vídeo se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU), como 1080p en una pantalla 4K. AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. No se usa con Dolby Vision. Se aplica al momento."
++msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
++msgstr "Para expertos. Cómo se amplían los vídeos de 1080p o más a una pantalla mayor, como una TV 4K. Desactivado (por defecto): el escalado propio de Kodi, como siempre. Los demás redibujan la imagen con un sombreador que reconstruye el detalle fino, así que la imagen cambia: los bordes y las líneas finas salen más nítidos y más cerca de una imagen hecha al tamaño mayor, según lo medido con películas y animación. RAVU es el más ligero. FSRCNNX 8 da más detalle y necesita una tarjeta gráfica de gama media. FSRCNNX 16 da el máximo y necesita una potente, no un chip integrado pequeño. Si tu tarjeta gráfica no llega a tiempo, se desactiva para ese vídeo y un mensaje lo dice. Solo se usa donde el vídeo se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU), como 1080p en una pantalla 4K. AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. Con Dolby Vision convertido a HDR10 o SDR solo se usan RAVU, FSRCNNX 16 y ArtCNN: medidos con películas, los demás lo alejaban del original más que el escalado habitual. El Dolby Vision nativo no usa ninguno. Se aplica al momento."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "videoplayer.hadesupscalersd" (core #62062)
+@@ -3719,8 +3719,8 @@ msgstr "Escalador para vídeos de menos de 1080p"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoplayer.hadesupscalersd" (core #62063)
+ msgctxt "#54063"
+-msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
+-msgstr "Para expertos. La misma elección para los vídeos más pequeños (720p, DVD y otros de definición estándar), que son los que más se amplían. Desactivado (por defecto): el escalado propio de Kodi. RAVU es el más ligero; FSRCNNX 8 y 16 reconstruyen más detalle y piden más a la tarjeta gráfica. Cambian la imagen. Solo se usa donde el vídeo se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU). AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. No se usa con Dolby Vision. Se aplica al momento."
++msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
++msgstr "Para expertos. La misma elección para los vídeos más pequeños (720p, DVD y otros de definición estándar), que son los que más se amplían. Desactivado (por defecto): el escalado propio de Kodi. RAVU es el más ligero; FSRCNNX 8 y 16 reconstruyen más detalle y piden más a la tarjeta gráfica. Cambian la imagen. Solo se usa donde el vídeo se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU). AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. Con Dolby Vision convertido a HDR10 o SDR solo se usan RAVU, FSRCNNX 16 y ArtCNN: medidos con películas, los demás lo alejaban del original más que el escalado habitual. El Dolby Vision nativo no usa ninguno. Se aplica al momento."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "videoplayer.hadesupscaleranime" (core #62064)
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 2fe32c7659530aa721698216fd71c53d38ccde3c..c3ba5d26f7a3709a2908a201219dc911e885b224 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3707,8 +3707,8 @@ msgstr "Escalador para videos de 1080p o más"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoplayer.hadesupscalerhd" (core #62061)
+ msgctxt "#54061"
+-msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
+-msgstr "Para expertos. Cómo se amplían los videos de 1080p o más a una pantalla mayor, como una TV 4K. Desactivado (por defecto): el escalado propio de Kodi, como siempre. Los demás redibujan la imagen con un sombreador que reconstruye el detalle fino, así que la imagen cambia: los bordes y las líneas finas salen más nítidos y más cerca de una imagen hecha al tamaño mayor, según lo medido con películas y animación. RAVU es el más ligero. FSRCNNX 8 da más detalle y necesita una tarjeta gráfica de gama media. FSRCNNX 16 da el máximo y necesita una potente, no un chip integrado pequeño. Si tu tarjeta gráfica no llega a tiempo, se desactiva para ese video y un mensaje lo dice. Solo se usa donde el video se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU), como 1080p en una pantalla 4K. AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. No se usa con Dolby Vision. Se aplica al momento."
++msgid "For experts. How videos of 1080p and above are scaled up to a larger screen, such as a 4K TV. Off (the default): Kodi's own scaling, as always. The others redraw the picture with a shader that rebuilds fine detail, so the picture changes: edges and fine lines come out sharper and closer to a picture made at the larger size, as measured on films and animation. RAVU is the lightest. FSRCNNX 8 gives more detail and needs a mid-range graphics card. FSRCNNX 16 gives the most and needs a strong one, not a small integrated chip. If your graphics card cannot draw it in time, it is turned off for that video and a message says so. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU), such as 1080p on a 4K screen. AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
++msgstr "Para expertos. Cómo se amplían los videos de 1080p o más a una pantalla mayor, como una TV 4K. Desactivado (por defecto): el escalado propio de Kodi, como siempre. Los demás redibujan la imagen con un sombreador que reconstruye el detalle fino, así que la imagen cambia: los bordes y las líneas finas salen más nítidos y más cerca de una imagen hecha al tamaño mayor, según lo medido con películas y animación. RAVU es el más ligero. FSRCNNX 8 da más detalle y necesita una tarjeta gráfica de gama media. FSRCNNX 16 da el máximo y necesita una potente, no un chip integrado pequeño. Si tu tarjeta gráfica no llega a tiempo, se desactiva para ese video y un mensaje lo dice. Solo se usa donde el video se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU), como 1080p en una pantalla 4K. AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. Con Dolby Vision convertido a HDR10 o SDR solo se usan RAVU, FSRCNNX 16 y ArtCNN: medidos con películas, los demás lo alejaban del original más que el escalado habitual. El Dolby Vision nativo no usa ninguno. Se aplica al momento."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "videoplayer.hadesupscalersd" (core #62062)
+@@ -3719,8 +3719,8 @@ msgstr "Escalador para videos de menos de 1080p"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoplayer.hadesupscalersd" (core #62063)
+ msgctxt "#54063"
+-msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. Not used for Dolby Vision. Applies at once."
+-msgstr "Para expertos. La misma elección para los videos más pequeños (720p, DVD y otros de definición estándar), que son los que más se amplían. Desactivado (por defecto): el escalado propio de Kodi. RAVU es el más ligero; FSRCNNX 8 y 16 reconstruyen más detalle y piden más a la tarjeta gráfica. Cambian la imagen. Solo se usa donde el video se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU). AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. No se usa con Dolby Vision. Se aplica al momento."
++msgid "For experts. The same choice for smaller videos (720p, DVD and other standard definition), which are scaled up the most. Off (the default): Kodi's own scaling. RAVU is the lightest; FSRCNNX 8 and 16 rebuild more detail and ask more of the graphics card. They change the picture. Used only where the video is drawn more than 1.3 times its size in width and height (1.41 for RAVU). AiUpscale (film) and AiUpscale (animation) ask about as much as FSRCNNX 16 or a little less; measured, they come nearer than FSRCNNX 16 to the original on animation and on film in SDR, and a little less near on HDR10. The animation one is made for line art. With Dolby Vision converted to HDR10 or SDR, only RAVU, FSRCNNX 16 and ArtCNN are used: measured on film, the others took it further from the original than the usual scaling. Native Dolby Vision uses none. Applies at once."
++msgstr "Para expertos. La misma elección para los videos más pequeños (720p, DVD y otros de definición estándar), que son los que más se amplían. Desactivado (por defecto): el escalado propio de Kodi. RAVU es el más ligero; FSRCNNX 8 y 16 reconstruyen más detalle y piden más a la tarjeta gráfica. Cambian la imagen. Solo se usa donde el video se dibuja a más de 1,3 veces su tamaño en ancho y en alto (1,41 con RAVU). AiUpscale (cine) y AiUpscale (animación) piden casi lo mismo que FSRCNNX 16 o algo menos; medidos, quedan más cerca del original que FSRCNNX 16 en animación y en cine en SDR, y algo menos en HDR10. El de animación está hecho para el dibujo de líneas. Con Dolby Vision convertido a HDR10 o SDR solo se usan RAVU, FSRCNNX 16 y ArtCNN: medidos con películas, los demás lo alejaban del original más que el escalado habitual. El Dolby Vision nativo no usa ninguno. Se aplica al momento."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "videoplayer.hadesupscaleranime" (core #62064)
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 94f6728e26aa029ad549c029ee3558bfa1e091ad..5e54f5f4920ceef495fbdeb79ef3225ce3b98aad 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -331,6 +331,10 @@ struct dvbridge_renderer {
+     /* ... a render with it failed on this GPU (libplacebo turned one of its shaders off): the pictures are drawn
+      * without it until another one is set (upscale_retry()) */
+     bool upscale_tried, upscale_failed;
++    /* Hades: ... or a picture of Dolby Vision drawn with it was not composed by the composer of ETSI GS CCM 001, so
++     * that its shaders read the luma of the base layer: that render is not shown, and the pictures are drawn without
++     * it until another one is set (upscale_retry(), dvbridge_render_upscaler_uncomposed()) */
++    bool upscale_uncomposed;
+     /* Hades: the 3D LUT of the display (dvbridge_render_set_lut(); NULL: none), the GPU object of its table, the
+      * render in hand applies it (lut_tried), the last picture drawn had it (lut_applied), and a render with it
+      * failed on this GPU: the pictures are drawn without it until another one is set (lut_failed; lut_retry()) */
+@@ -2965,8 +2969,10 @@ void dvbridge_render_set_upscaler(struct dvbridge_renderer *r, const struct dvbr
+ {
+     if (!r)
+         return;
+-    if (u != r->upscaler)
++    if (u != r->upscaler) {
+         r->upscale_failed = false;
++        r->upscale_uncomposed = false;
++    }
+     r->upscaler = u;
+     r->upscaled = false;
+     /* (Hades: the key of a picture that a texture of hdr10 holds names the upscaler by its address, and the caller
+@@ -2984,6 +2990,11 @@ bool dvbridge_render_upscaler_failed(const struct dvbridge_renderer *r)
+     return r && r->upscale_failed;
+ }
+ 
++bool dvbridge_render_upscaler_uncomposed(const struct dvbridge_renderer *r)
++{
++    return r && r->upscale_uncomposed;
++}
++
+ /* Hades: after a render with the upscaler's shaders that failed: whether to make it again without them (they are
+  * noted as failed until another upscaler is set, and the errors that libplacebo keeps reset). The caller makes it
+  * again; where that draws, the shaders were why. A picture is never lost to a shader that this GPU cannot draw. */
+@@ -3718,13 +3729,19 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+             r->clean_place[3] = place.height;
+         }
+     }
+-    /* Hades: the upscaler's shaders (dvbridge_render_set_upscaler()), after the bridge's own hooks: a plain
+-     * picture only (the planes of a Dolby Vision one are composed after the stage where the shaders read its
+-     * luma), not into the tunnel, and not after they failed on this GPU. They read the luma as it is coded (the
+-     * signal: SDR, PQ or HLG), before anything is mapped. */
++    /* Hades: the upscaler's shaders (dvbridge_render_set_upscaler()), after the bridge's own hooks: not into the
++     * tunnel, and not after they failed on this GPU. They read the luma as it is coded, before anything is mapped:
++     * of a plain picture, its signal (SDR, PQ or HLG); of a Dolby Vision one, the luma composed by the composer of
++     * ETSI GS CCM 001, which libplacebo composes before the stage where the shaders read it (PL_HOOK_LUMA_INPUT;
++     * every texel of the composed luma, as the test of the bridge's regression runs it, upscale_hook_test.c). Never
++     * with libplacebo's reshaping (the composer off, legacy_composer), which composes after that stage, from the
++     * luma of the base layer: none then, and a picture that the composer did not compose is drawn again without
++     * them (below, upscale_uncomposed). And of Dolby Vision only the upscalers that, measured, took its pictures
++     * no further from the original than the bridge's own scaling (dvbridge_upscale_for_dolby_vision()). */
+     const struct dvbridge_upscaler *up = r->upscaler;
+-    const bool upscale = plain && !tunnel && up && up->method != DVBRIDGE_UPSCALE_OFF && up->num_hooks > 0 &&
+-                         !r->upscale_failed;
++    const bool upscale = up && up->method != DVBRIDGE_UPSCALE_OFF && up->num_hooks > 0 && !tunnel &&
++                         !r->upscale_failed &&
++                         (plain || (!r->legacy_composer && dvbridge_upscale_for_dolby_vision(up->method)));
+     const struct pl_hook *with_upscaler[4 + DVBRIDGE_UPSCALE_HOOKS];
+     if (upscale && params.num_hooks <= 4) {
+         for (int i = 0; i < params.num_hooks; ++i)
+@@ -3746,15 +3763,25 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         time_render(r, &params);
+         rendered = pl_render_image(r->renderer, &image, &target, &params);
+     }
+-    bool ok = rendered && (peak_hook ? to_display.called : clamped.called) && (!plain || signal_clamped) &&
+-              (!trim.on || trim.called);
++    /* Hades: a picture of Dolby Vision drawn with the upscaler's shaders that the composer of CCM 001 did not
++     * compose (it refused its metadata or failed, and libplacebo's reshaping composed it after the shaders had read
++     * the luma of its base layer): not shown, and drawn again without them (dvbridge_render_hdr10()). One taken
++     * from a texture was checked when it was drawn. */
++    const bool uncomposed = r->upscale_tried && !plain && !reused && rendered && !ccm_composed;
++    if (uncomposed)
++        r->upscale_uncomposed = true;
++    bool ok = rendered && !uncomposed && (peak_hook ? to_display.called : clamped.called) &&
++              (!plain || signal_clamped) && (!trim.on || trim.called);
+     struct pl_render_errors errors = pl_renderer_get_errors(r->renderer);
+     /* (Hades: a picture that a texture holds was drawn without any: those are of another render) */
+     const bool clean =
+         kept >= 0 || (!(errors.errors & ~PL_RENDER_ERR_DOVI_COMPOSER) && !errors.num_disabled_hooks);
+-    r->upscaled = r->upscale_tried && rendered && clean;
++    r->upscaled = r->upscale_tried && rendered && !uncomposed && clean;
+     if (!rendered)
+         r->not_drawn = WHY_PLACEBO;
++    else if (uncomposed)
++        r->not_drawn = "the composer of ETSI GS CCM 001 did not compose it, so the upscaler's shaders read the luma "
++                       "of its base layer";
+     else if (!ok)
+         r->not_drawn = "a pass that holds the picture within its range, or within the peak of the display, did not run";
+     else if (!clean)
+@@ -3824,12 +3851,18 @@ bool dvbridge_render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *s
+     r->lut_applied = false;
+     r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
+                                   NULL);
+-    /* Hades: without the 3D LUT where a render with it failed */
++    /* Hades: without the 3D LUT where a render with it failed (first, as for a plain picture:
++     * dvbridge_render_plain()) */
+     if (lut_retry(r, r->hdr10_ready)) {
+         r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
+                                       NULL);
+         lut_kept(r, r->hdr10_ready);
+     }
++    /* Hades: without the upscaler's shaders where a render with them failed, or did not compose the picture with
++     * the composer of CCM 001 (render_hdr10()) */
++    if (upscale_retry(r, r->hdr10_ready))
++        r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
++                                      NULL);
+     /* Hades: with the standard gamut table where the finer one could not be made */
+     if (gamut_table_retry(r, fine, r->hdr10_ready)) {
+         r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 3742562b9461577beca07ee9c6aac476251d0555..0c2964324d1a2ea004486bccdb3ab822d2297276 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -221,12 +221,15 @@ enum {
+     DVBRIDGE_PLAIN_PRIM_BT601_525 = 2, /* SMPTE 170M (NTSC) */
+     DVBRIDGE_PLAIN_PRIM_BT2020 = 3,
+ };
+-/* Hades: the upscaler that the following pictures of dvbridge_render_plain() are drawn with (dvbridge_upscale.h):
+- * its shaders run on the luma of the picture as it is coded, before anything is mapped, and what is left to the
+- * size of its place is scaled as before. The caller keeps it alive while it is set. NULL, or an OFF one: none, and
+- * every picture is drawn as before, bit for bit. Not for Dolby Vision (reconstructed or native), nor for HDR over
+- * the tunnel. */
++/* Hades: the upscaler that the following pictures of dvbridge_render_plain() and dvbridge_render_hdr10() are drawn
++ * with (dvbridge_upscale.h): its shaders run on the luma of the picture as it is coded, before anything is mapped (of
++ * Dolby Vision, its luma composed by the composer of ETSI GS CCM 001; with libplacebo's reshaping, none; and only
++ * the upscalers of dvbridge_upscale_for_dolby_vision()), and what is left to the size of its place is scaled as
++ * before. The caller keeps it alive while it is set. NULL, or an OFF one: none, and every picture is drawn as
++ * before, bit for bit. Not for native Dolby Vision, nor for HDR over the tunnel. */
+ #define DVBRIDGE_RENDER_UPSCALER 1
++/* (Hades: dvbridge_render_hdr10() too, and dvbridge_render_upscaler_uncomposed()) */
++#define DVBRIDGE_RENDER_UPSCALER_DV 1
+ struct dvbridge_upscaler;
+ void dvbridge_render_set_upscaler(struct dvbridge_renderer *renderer, const struct dvbridge_upscaler *upscaler);
+ /* Hades: the last render of dvbridge_render_plain() drew its picture with the upscaler's shaders given to
+@@ -237,6 +240,11 @@ bool dvbridge_render_upscaled(const struct dvbridge_renderer *renderer);
+ /* Hades: a render with the upscaler's shaders failed on this GPU (libplacebo turned one of them off, or the render
+  * failed with them and drew without them): the pictures are drawn without them until another upscaler is set */
+ bool dvbridge_render_upscaler_failed(const struct dvbridge_renderer *renderer);
++/* Hades: a picture of Dolby Vision drawn with the upscaler's shaders was not composed by the composer of ETSI GS
++ * CCM 001 (its metadata refused, or the composer failed), so that the shaders read the luma of its base layer: that
++ * render was not shown, the picture was drawn again without them, and the pictures are drawn without them until
++ * another upscaler is set (dvbridge_render_upscaler_failed() says so as well) */
++bool dvbridge_render_upscaler_uncomposed(const struct dvbridge_renderer *renderer);
+ /* Hades: the 3D LUT of the display (dvbridge_lut.h), the last step of the colour of the pictures that this renderer
+  * maps to a display or draws as they are: those of dvbridge_render_hdr10() and dvbridge_render_plain() (not into the
+  * tunnel) and those of Dolby Vision Low-Latency (dvbridge_render_set_low_latency()); never a frame of native Dolby
+diff --git a/tools/dvbridge/dvbridge_upscale.h b/tools/dvbridge/dvbridge_upscale.h
+index eba17110be0bbe784082abe35696ddbbf16346b4..55df49edc0451395ed715dc1095cdd9a1ac74f14 100644
+--- a/tools/dvbridge/dvbridge_upscale.h
++++ b/tools/dvbridge/dvbridge_upscale.h
+@@ -85,6 +85,20 @@ const char *const *dvbridge_upscale_files(int method);
+ bool dvbridge_upscale_load(struct dvbridge_upscaler *u, pl_gpu gpu, int method, const char *dir, char *why,
+                            size_t why_len);
+ void dvbridge_upscale_free(struct dvbridge_upscaler *u);
++/* Hades: the upscalers that draw Dolby Vision rebuilt as HDR10 or SDR (dvbridge_render_hdr10(), 2.0): those that,
++ * measured, took its pictures no further from the picture made at the larger size than the bridge's own scaling
++ * (Lanczos 3). Pictures of profiles 7 FEL, 8.1 and 5, their layers made half as large and drawn on a 3840x2160
++ * target, rebuilt in PQ, mapped to an HDR10 display of 1000 cd/m2 and to SDR: Delta E ITP against the picture
++ * drawn from the whole layers, with the rule written before the first measurement (no further on average by more
++ * than 0.01, nearer at the edges). RAVU lite, FSRCNNX x2 16-0-4-1 and ArtCNN C4F16 met it in all nine; FSRCNNX x2
++ * 8-0-4-1 was further on average in all nine (0.32 to 0.64 against 0.17 to 0.44), AiUpscale Photo in all nine and
++ * AiUpscale LineArt in eight, as they were with the same pictures drawn as plain HDR10, and with the layers made
++ * smaller by Lanczos 3 instead of by averaging. Measured on film only (AiUpscale LineArt is made for animation). */
++static inline bool dvbridge_upscale_for_dolby_vision(int method)
++{
++    return method == DVBRIDGE_UPSCALE_RAVU || method == DVBRIDGE_UPSCALE_FSRCNNX16 ||
++           method == DVBRIDGE_UPSCALE_ARTCNN;
++}
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 83d0a1b870235945bec6df22476d082491147922..2e4735be67cd8172294c28f524838dae61e35859 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -580,6 +580,12 @@ public:
+   bool Upscaled() const { return m_renderer && dvbridge_render_upscaled(m_renderer); }
+   //! Hades: libplacebo could not draw them on this GPU (the picture was drawn without them)
+   bool UpscalerFailed() const { return m_renderer && dvbridge_render_upscaler_failed(m_renderer); }
++  //! Hades: a picture of Dolby Vision drawn with them was not composed by the composer of ETSI GS
++  //! CCM 001 (they read the luma of its base layer): it was drawn again without them
++  bool UpscalerUncomposed() const
++  {
++    return m_renderer && dvbridge_render_upscaler_uncomposed(m_renderer);
++  }
+   //! Hades: the run of the stream of the last picture that was reconstructed (PrepareConversion())
+   uintptr_t ConvertedEpoch() const { return m_convertEpoch; }
+   //! Hades: the last PrepareConversion() or PreparePlain() drew its picture now: false where it was there already (a
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 81e69a7c7b842d42d1a6e732b86029a097882f91..df4acbdf7e582a56b9eee93e704e675ed2631a87 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -42,6 +42,7 @@
+ #include "HwDecRender/DVViewGeometry.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "dvbridge_hdr10plus.h"
++#include "dvbridge_upscale.h"
+ #include "utils/HDR10PlusVsif.h"
+ #include "windowing/gbm/DisplayLut.h"
+ #include "windowing/gbm/WinSystemGbmGLESContext.h"
+@@ -626,13 +627,14 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+     m_upscaled = upscaleAsked && (!hdr || m_passthroughHDR);
+     if (upscaleAsked && !m_upscaled)
+       upscaleWhy = "its HDR is tone mapped by Kodi's own shaders here, not passed through";
+-    // (a picture that the bridge maps: with the upscaler where its shaders run at this size)
+-    const bool mappedUp = plain && WantsMappedUpscale(picture, &upscaleWhy);
++    // (a picture that the bridge maps, or rebuilds from Dolby Vision: with the upscaler where its
++    // shaders run at this size)
++    const bool mappedUp = (plain || convert) && WantsMappedUpscale(picture, &upscaleWhy);
+     m_upscaleMappedAsked = mappedUp;
+     KODI::UPSCALER::From from = KODI::UPSCALER::From::HD;
+     const int method = UpscaleMethod(picture, &from);
+     dvWindow->TakeUpscaler(m_upscaled || mappedUp ? method : KODI::UPSCALER::OFF, method, from,
+-                           picture, m_upscaled, mappedUp, upscaleWhy);
++                           picture, m_upscaled, mappedUp, upscaleWhy, convert);
+     m_upscaleFailures = 0;
+     m_upscaleFailedSerial = 0;
+   }
+@@ -1018,7 +1020,7 @@ bool CLinuxRendererGLES::DVBridgeConfigChanged(const VideoPicture& picture) cons
+            // WantsMappedUpscale())
+            WantsUpscale(picture) != m_upscaleAsked ||
+            UpscaleMethod(picture) != m_upscaleMethodAsked ||
+-           (m_plainMap && WantsMappedUpscale(picture) != m_upscaleMappedAsked);
++           ((m_plainMap || m_dvConvert) && WantsMappedUpscale(picture) != m_upscaleMappedAsked);
+   // Hades: and when the first picture comes for which the user chose another output for the
+   // video (VideoPicture::doviNoNative: the video stream was opened again for it)
+   // Hades: HDR over the tunnel ends when the verdict of its rule is no (a failure, the setting, the
+@@ -1491,10 +1493,9 @@ bool CLinuxRendererGLES::WantsUpscale(const VideoPicture& picture, const char**
+     no = "it failed or was too slow earlier in this video";
+   else if (WantsDVBridge(picture))
+     no = "the picture goes out as native Dolby Vision, which is rebuilt as the specification says";
+-  else if (WantsDVConversion(picture))
+-    no = "the picture is Dolby Vision rebuilt as HDR10 or SDR";
+-  else if (WantsPlainMapping(picture) || WantsHdr10Adapt(picture))
+-    no = nullptr; // (mapped by the bridge, which draws it with the upscaler: not this way)
++  else if (WantsDVConversion(picture) || WantsPlainMapping(picture) || WantsHdr10Adapt(picture))
++    no = nullptr; // (rebuilt or mapped by the bridge, which draws it with the upscaler: not this way,
++                  // WantsMappedUpscale())
+   else if (!KODI::UPSCALER::ShadersRun(UpscaleMethod(picture), static_cast<float>(picture.iWidth),
+                                        static_cast<float>(picture.iHeight), m_upscaleDestWidth,
+                                        m_upscaleDestHeight))
+@@ -1528,6 +1529,17 @@ bool CLinuxRendererGLES::WantsMappedUpscale(const VideoPicture& picture, const c
+   const char* no = nullptr;
+   if (!window || !window->UpscalerUsable())
+     no = "it failed or was too slow earlier in this video";
++  // Hades: Dolby Vision rebuilt as HDR10 or SDR: its shaders read the luma composed by the composer of
++  // ETSI GS CCM 001; libplacebo's reshaping composes it after the stage where they read it, from the
++  // luma of the base layer (the bridge would not show such a picture: dvbridge_render_set_upscaler())
++  else if (WantsDVConversion(picture) && !window->ConversionComposesCCM())
++    no = "the picture is Dolby Vision composed by libplacebo's reshaping (the setting of the "
++         "composer), after the stage where the upscaler's shaders read its luma";
++  // Hades: ... and only with the upscalers that, measured, took its pictures no further from the
++  // original than the bridge's own scaling (dvbridge_upscale_for_dolby_vision())
++  else if (WantsDVConversion(picture) && !dvbridge_upscale_for_dolby_vision(method))
++    no = "measured on film, it takes Dolby Vision further from the original than the bridge's own "
++         "scaling (for Dolby Vision: RAVU lite, FSRCNNX x2 16-0-4-1 or ArtCNN C4F16)";
+   else if (!KODI::UPSCALER::ShadersRun(method, static_cast<float>(picture.iWidth),
+                                        static_cast<float>(picture.iHeight), m_upscaleDestWidth,
+                                        m_upscaleDestHeight))
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 844ed50a162322ee70b05f38026a5a2e34fb37ab..0a84cfb8c275a1c3e17e9792903d3d07019bd9bf 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6222,6 +6222,19 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
+   // Hades: kept in the form that the copy into the window needs (dvbridge_render_hdr10_store())
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
++  // Hades: with the upscaler of the video, or none (BridgeUpscaler(): one that cannot be loaded is turned
++  // off, and the picture is drawn without it; and none is left on the bridge from a video before). The
++  // upscaler goes first where the GPU cannot keep up, never the fidelity of the picture: while it draws,
++  // the step-down neither times these pictures nor lowers their level (a level that the settings force
++  // is kept), their GPU time is the upscaler's (UpscaleStatsLog(): turned off where its pictures take
++  // 85 % of a refresh or more), and the step-down begins again once it is off
++  BridgeUpscaler();
++  const bool upscaling = m_upscaleMethod.load(std::memory_order_relaxed) != 0;
++  if (m_convUpscaled && !upscaling)
++    m_convStep.Restart();
++  m_convUpscaled = upscaling;
++  if (upscaling && KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
++    Hdr10AdaptTimerCollect(m_upscaleStats);
+   // Hades: at the fidelity step-down level of its format, where the GPU cannot keep up (CDVConvertStep: the level 0,
+   // the faithful picture, where it keeps up); the GPU times of the pictures before it taken first
+   ConvTimerCollect();
+@@ -6229,20 +6242,36 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   const uint64_t format = m_convLoad.Take(
+       static_cast<int>(layer.width), static_cast<int>(layer.height), -1, -1, -1, -1, layerAsked);
+   // (Hades: the views of a 3D picture after the first of its frame at the level of the first: KODI::UTILS::STEREO3D::Role)
+-  const int stepLevel = KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole)
+-                            ? ConvStepLevel(format, m_dvConvertBridge->StepLevels(layerAsked))
+-                            : m_stereoLevel;
++  int stepLevel = KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole)
++                      ? ConvStepLevel(format, m_dvConvertBridge->StepLevels(layerAsked))
++                      : m_stereoLevel;
++  // (Hades: with the upscaler, never lowered by the step-down, above)
++  if (upscaling && m_convStep.Measuring())
++    stepLevel = 0;
+   m_stereoLevel = stepLevel;
+   m_dvConvertBridge->SetStepLevel(stepLevel);
+   // Hades: the 3D LUT of the display for what the picture goes out as (DisplayLut.h): mapped to SDR, the LUT for SDR;
+   // mapped to the display as HDR10, the LUT for HDR; HDR10 not mapped (the display maps it), none
+   m_dvConvertBridge->SetLut(LutFor(ConversionLutOutput(), ConversionSdrGamut()));
+-  // (Hades: the views of a 3D picture timed together, from the first to the last of the frame)
++  // (Hades: the views of a 3D picture timed together, from the first to the last of the frame; with the
++  // upscaler, by its own timers)
+   if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+-    ConvTimerMark(true);
++  {
++    if (upscaling)
++      Hdr10AdaptTimerMark(true);
++    else
++      ConvTimerMark(true);
++  }
+   const bool reconstructed = m_dvConvertBridge->PrepareConversion(
+       layer, enhancement, metadata, view, m_nWidth, m_nHeight, serial, layerNotDecoded, epoch);
+   LutDrawn(reconstructed, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
++  // Hades: the upscaler's shaders did not draw this picture as they should (the bridge drew it without
++  // them, and draws the rest without them)
++  if (upscaling && m_dvConvertBridge->UpscalerUncomposed())
++    DisableUpscaler("the composer of ETSI GS CCM 001 did not compose a picture of this Dolby Vision "
++                    "video, so its shaders would have read the luma of the base layer");
++  else if (upscaling && m_dvConvertBridge->UpscalerFailed())
++    DisableUpscaler("libplacebo could not draw its shaders on this GPU");
+   // ... or the picture before it, when this one could not be reconstructed and that one is
+   // still whole: in the same run of the stream, or where the caller cannot show this one's base
+   // layer instead (Hades: DVBRIDGE::ConversionRepeats())
+@@ -6263,7 +6292,16 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+                                          m_nHeight, UseLimitedColor(), &area, shiftX, shiftY))
+   {
+     if (KODI::UTILS::STEREO3D::TimerEnds(m_stereoRole))
+-      ConvTimerMark(false);
++    {
++      if (upscaling)
++      {
++        Hdr10AdaptTimerMark(false);
++        ++m_upscaleStats.notMapped;
++        UpscaleStatsLog(false);
++      }
++      else
++        ConvTimerMark(false);
++    }
+     // (Hades: nothing reconstructed in this frame, for the player information)
+     m_dvConvertBridge->ConversionNotShown();
+     if (reconstructed)
+@@ -6291,8 +6329,18 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+       frame.ladder = m_dvConvertBridge->StepLevels(residual);
+     }
+     if (KODI::UTILS::STEREO3D::TimerEnds(m_stereoRole))
+-      ConvTimerMark(false, frame);
+-    m_convStepDrawn = frame;
++    {
++      if (upscaling)
++      {
++        Hdr10AdaptTimerMark(false);
++        ++(reconstructed ? m_upscaleStats.mapped : m_upscaleStats.kept);
++        UpscaleStatsLog(false);
++      }
++      else
++        ConvTimerMark(false, frame);
++    }
++    // (Hades: one drawn with the upscaler is none of the step-down's, above)
++    m_convStepDrawn = upscaling ? CDVConvertStep::Frame() : frame;
+   }
+   m_dvConvertShown = std::chrono::steady_clock::now();
+   // Hades: a picture that the bridge drew, not one shown again (the same serial: the pause, each
+@@ -6482,7 +6530,8 @@ void CWinSystemGbmGLESContext::TakeUpscaler(int method,
+                                             const VideoPicture& picture,
+                                             bool upscaled,
+                                             bool mapped,
+-                                            const char* why)
++                                            const char* why,
++                                            bool dolbyVision)
+ {
+   m_upscaleMethod = UpscalerUsable() ? method : 0;
+   if (asked == 0)
+@@ -6505,6 +6554,12 @@ void CWinSystemGbmGLESContext::TakeUpscaler(int method,
+         "Upscaler: {} draws this {}x{} {} video ({}), by the bridge: its luma doubled by the "
+         "upscaler's shaders, the rest of the scaling and its chroma with Lanczos 3, nothing mapped",
+         name, picture.iWidth, picture.iHeight, hdr ? "HDR" : "SDR", KODI::UPSCALER::FromName(from));
++  else if (mapped && dolbyVision)
++    line = StringUtils::Format(
++        "Upscaler: {} draws this {}x{} Dolby Vision video ({}) as the bridge rebuilds it as HDR10 or "
++        "SDR, its luma composed first by the composer of ETSI GS CCM 001, where it is drawn larger "
++        "than it is (its shaders run only then)",
++        name, picture.iWidth, picture.iHeight, KODI::UPSCALER::FromName(from));
+   else if (mapped)
+     line =
+         StringUtils::Format("Upscaler: {} draws this {}x{} HDR video ({}) with the mapping that "
+@@ -6530,6 +6585,11 @@ void CWinSystemGbmGLESContext::TakeUpscaler(int method,
+   }
+ }
+ 
++bool CWinSystemGbmGLESContext::ConversionComposesCCM() const
++{
++  return ConversionComposerCCM();
++}
++
+ void CWinSystemGbmGLESContext::DisableUpscaler(const char* reason, bool tellOnScreen)
+ {
+   const int method = m_upscaleMethod.exchange(0);
+@@ -6538,7 +6598,7 @@ void CWinSystemGbmGLESContext::DisableUpscaler(const char* reason, bool tellOnSc
+   const char* name = dvbridge_upscale_name(method);
+   CLog::Log(LOGWARNING,
+             "Upscaler: {} is turned off for the rest of this video: {}. The video goes on with "
+-            "Kodi's scaling (or, where the bridge maps it, without the upscaler)",
++            "Kodi's scaling (or, where the bridge maps or rebuilds it, without the upscaler)",
+             name && method ? name : "the upscaler", reason ? reason : "it failed");
+   if (tellOnScreen)
+     CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning,
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 8f1eb4715f5d924d7dd0e6e961d519ac76ef4d10..c10eceb4e0bac472308ccd0cf4572144fd9cc72c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -413,7 +413,8 @@ public:
+                     const VideoPicture& picture,
+                     bool upscaled,
+                     bool mapped,
+-                    const char* why);
++                    const char* why,
++                    bool dolbyVision = false);
+   /*!
+    * \brief Hades: draw a picture as it is (an SDR one, or an HDR one that goes out as HDR), with the
+    *        upscaler, in the window (render thread, with the window as the framebuffer in use): as
+@@ -431,6 +432,10 @@ public:
+   void DisableUpscaler(const char* reason, bool tellOnScreen = false);
+   //! Hades: ... not in this video (any thread)
+   bool UpscalerUsable() const { return !m_upscaleDisabled.load(std::memory_order_relaxed); }
++  //! Hades: Dolby Vision rebuilt as HDR10 or SDR is composed by the composer of ETSI GS CCM 001, as
++  //! the settings say now (a bridge made now takes them): the upscaler's shaders can read its luma
++  //! composed (any thread)
++  bool ConversionComposesCCM() const;
+   /*!
+    * \brief Hades: the 3D LUT of the display (DisplayLut.h, videoscreen.hadeslut3d*) for a picture that goes out as
+    *        output (render thread): the LUT of its kind chosen for the display in use, read from its file (once, and
+@@ -1033,6 +1038,9 @@ private:
+   //! ... and whether the picture of this pass was drawn now (any view of a 3D one), not shown again from what was
+   //! drawn before (CDVBridgeGLES::ConversionDrawnNow()): only such a picture is a new one
+   bool m_convDrawnNow = false;
++  //! Hades: the pictures of Dolby Vision rebuilt are drawn with the upscaler (RenderDVConversion()):
++  //! the step-down neither times them nor lowers their level, and begins again once it is off
++  bool m_convUpscaled = false;
+   // Hades: the flips of the commits that carry a picture of Kodi's renderer, on a GPU without a timer (CFlipChain):
+   // the picture of this pass (KodiPictureDrawn()), and what came back, until the renderer takes it (at most
+   // KODI_FLIPS_KEPT)

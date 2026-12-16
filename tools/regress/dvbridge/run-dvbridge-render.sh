@@ -14,8 +14,10 @@
 # again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
-# measurement and the choices around them (stage dvdefaults), the black lifted in the pixels of standard output
-# (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can ask for (stage dtm).
+# measurement and the choices around them (stage dvdefaults), what the luma hook of an upscaler's shader sees in a
+# picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the black
+# lifted in the pixels of standard output (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can
+# ask for (stage dtm).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -38,7 +40,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults trims p5cover blacklift dtm"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv trims p5cover blacklift dtm"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1642,6 +1644,70 @@ stage_dvdefaults() {
     else rg_item "dvdefaults-mutant-$name" FAILED "NOT CAUGHT by $want: $n checks fail"; fi
   done
   rg_rm "$O/t"
+}
+
+# What the luma hook of an upscaler's shader (an mpv user shader that hooks LUMA: PL_HOOK_LUMA_INPUT) sees in a picture
+# of Dolby Vision drawn by libplacebo (upscale_hook_test.c, 2.0): with the composer of CCM 001, the composed luma, texel
+# for texel the same floats as the composer writes when it only composes; with libplacebo's own reshaping, the base
+# layer's luma as it was uploaded, not composed. A picture of the FEL stream (p1200) with its enhancement layer and
+# without it (as profile 8.1 is composed). The bridge gives the upscaler a picture of Dolby Vision only where it is
+# composed as CCM 001 composes it. Then the bridge of the tree under test draws Dolby Vision rebuilt as HDR10 or SDR
+# with the upscalers (upscaledv_test.c): a picture of profiles 7 FEL, 8.1 and 5 at its own size, the same bytes with
+# an upscaler as without; its layers made half as large, drawn by each upscaler that the bridge takes for Dolby
+# Vision, no further from the picture drawn from the whole layers than Lanczos 3 in Delta E ITP (the rule of the
+# test), and by each of the others not at all; with libplacebo's reshaping, not at all; a picture that the composer
+# refuses drawn again without it. Five mutants of the bridge (Dolby Vision never upscaled, upscaled with the
+# reshaping, every upscaler taken, a picture that the composer refused shown as the upscaler drew it, not drawn again
+# without it) must each fail the check named for it.
+stage_upscaledv() {
+  local L F GL VK O d e v K U c n m
+  L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"; GL=$(rg_glinc) || rg_fail "GL headers"; VK=$(rg_vkinc)
+  [ -f "$DATA/p1200/meta.bin" ] || { rg_item upscaledv-hook FAILED "no pictures (stage data)"; return 1; }
+  O=$RG_W/upscaledv; rg_fresh "$O"
+  if ! { gcc -std=gnu11 -O1 -g -Wall -Wno-unused-function -I"$L/include" -I"$F/include" -I"$GL" -I"$VK" -I"$TS" \
+           -c -o "$O/t.o" "$TS/upscale_hook_test.c" &&
+         g++ -o "$O/t" "$O/t.o" "$L/lib/libplacebo.a" -L"$F/lib" -lavformat -lavcodec -lavutil -lm -latomic -pthread \
+           -ldl /usr/lib/x86_64-linux-gnu/libEGL.so.1; } > "$O/t.build.log" 2>&1; then
+    rg_item upscaledv-hook FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1
+  fi
+  for e in el:X=1 noel:DV_NOEL=1; do
+    d=${e%%:*}
+    rg_log "$O/hook-$d.log" gpu "${e#*:}" nice -n 19 timeout 1200 "$O/t" "$DATA/p1200"
+    v=$(rg_pass "$O/hook-$d.log" '^PASSED: 0 failed$')
+    rg_item "upscaledv-hook-$d" "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/hook-$d.log") checks; $(grep -a -m1 'ccm-hook-composed:' "$O/hook-$d.log" | sed 's/^[a-zA-Z: ]*ccm-hook-composed: //' | cut -c1-160)"
+  done
+  rg_rm "$O/t" "$O/t.o"
+  K=$(rg_kodi) || rg_fail "Kodi tree"
+  U=$K/system/hades/upscalers
+  [ -f "$IN/p5-51.meta" ] && [ -f "$IN/profile8.meta" ] || { rg_item upscaledv-render FAILED "no inputs (stage data)"; return 1; }
+  if ! rg_bridge "$K" "$L" "$F" "$TS/upscaledv_test.c" "$O/u" "$SRC"; then
+    rg_item upscaledv-render FAILED "not built: $(tail -n 3 "$O/u.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1
+  fi
+  for c in "fel fid:$DATA/p1200" "p81 raw:$IN/profile8.meta:$IN/hdr10bl-96.yuv:3840:2160:1" \
+           "p5 raw:$IN/p5-51.meta:$IN/p5-51-bl.yuv:3840:2160:1"; do
+    set -- $c
+    rg_log "$O/render-$1.log" gpu nice -n 19 timeout 2400 "$O/u" "$U" "$1" "$2"
+    v=$(rg_pass "$O/render-$1.log" '^PASSED: 0 failed$')
+    rg_item "upscaledv-render-$1" "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/render-$1.log") checks; Delta E ITP mean/edges from the whole picture, mapped to 1000 cd/m2:$(awk '/^deitp: .* map 1 / {n = $0; sub(/^deitp: [^ ]+ map 1 +/, "", n); sub(/ +mean /, " ", n); sub(/ edges /, "/", n); sub(/ p95.*/, "", n); printf " %s;", n}' "$O/render-$1.log")"
+  done
+  for m in "dv-off half 1 half-upscaled" "legacy legacy 1 legacy-not-upscaled" "all-methods half 1,2 half-refused" \
+           "uncomposed uncomposed 1 uncomposed-redrawn" "no-retry uncomposed 1 uncomposed-redrawn"; do
+    set -- $m
+    n=$1
+    if ! { mutant "upscaledv-$n" "$TS/mut-upscaledv-$n.py" dvbridge_render.c &&
+           rg_bridge "$RG_W/mut/upscaledv-$n" "$L" "$F" "$TS/upscaledv_test.c" "$O/m-$n" "$SRC"; }; then
+      rg_item "upscaledv-mutant-$n" FAILED "not applied or not built: $(cat "$RG_W/mut/upscaledv-$n.edit.log" "$O/m-$n.build.log" 2> /dev/null | tail -n 2 | tr '\n' ' ' | cut -c1-200)"
+      continue
+    fi
+    rg_log "$O/m-$n.log" gpu UD_MAPS=0 "UD_CHECKS=$2" "UD_METHODS=$3" nice -n 19 timeout 1200 "$O/m-$n" "$U" fel "fid:$DATA/p1200"
+    if grep -a -q "^FAIL: $4:" "$O/m-$n.log"; then
+      rg_item "upscaledv-mutant-$n" PASSED "caught by $4: $(grep -a -m1 "^FAIL: $4:" "$O/m-$n.log" | sed 's/^FAIL: //' | cut -c1-200)"
+    else
+      rg_item "upscaledv-mutant-$n" FAILED "NOT CAUGHT by $4: $(grep -a -c '^FAIL' "$O/m-$n.log") lines FAIL; $(rg_last "$O/m-$n.log")"
+    fi
+    rg_rm "$O/m-$n" "$RG_W/mut/upscaledv-$n"
+  done
+  rg_rm "$O/u"
 }
 
 # Which trim block of the Dolby Vision metadata the trim pass takes for a display (trims_test.c, issue #54): a level 2
