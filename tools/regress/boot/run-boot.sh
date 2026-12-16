@@ -117,8 +117,11 @@
 #                takes any file there, must fail its 1 check of that
 #   restorefilter (2.0) the restore of a backup reads it through before anything is changed
 #                (usr/lib/libreelec/backup-restore: restore_filter_test.py, with stand-ins for the steps that change the
-#                storage): a backup of every kind of entry of LibreELEC's backup is restored as always, one with entries
-#                that it never has is not restored and says them; each of its 8 mutations must fail a check
+#                storage): a backup of every kind of entry of LibreELEC's backup is restored as always, and so are the
+#                backups that LibreELEC's own code makes (tar_add_folder of the archive of the recipe, checked against
+#                its PKG_SHA256, without the patches of Hades) of a storage of files, as LibreELEC 11 and 12 write them
+#                and as 13 does; one with entries that it never has is not restored and says them; each of its 8
+#                mutations must fail a check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -787,20 +790,29 @@ stage_targetgen() {
 # 8 mutations
 stage_restorefilter() {
   local L v m T=$RG_W/le-restorefilter B=packages/mediacenter/LibreELEC-settings/scripts/backup-restore
+  local P=packages/mediacenter/LibreELEC-settings E=$RG_W/restore-filter-le ver sha tb
   rg_le_tree "$T" $B
   if [ ! -f "$T/$B" ]; then
     rg_item restore-filter FAILED "no backup-restore at $REGRESS_LE_REF"; return 1
   fi
+  # (LibreELEC's own backup: system.py of the archive of the recipe, without the patches of Hades)
+  ver=$(rg_pkgvar $P PKG_VERSION); sha=$(rg_pkgvar $P PKG_SHA256)
+  tb=$(rg_source LibreELEC-settings "LibreELEC-settings-$ver.tar.gz")
+  if [ -z "$tb" ] || [ "$(sha256sum < "$tb" | cut -c1-64)" != "$sha" ]; then
+    rg_item restore-filter FAILED "no LibreELEC-settings-$ver.tar.gz with PKG_SHA256 in REGRESS_SOURCES"; return 1
+  fi
+  rg_fresh "$E"
+  tar -xzf "$tb" -C "$E" --strip-components=1 --wildcards '*/resources/lib/modules/system.py'
   rg_fresh "$RG_W/restore-filter"
   L=$RG_W/logs/restore-filter.log
-  rg_log "$L" python3 -I "$HERE/restore_filter_test.py" "$T/$B" "$RG_W/restore-filter"
+  rg_log "$L" python3 -I "$HERE/restore_filter_test.py" "$T/$B" "$RG_W/restore-filter" "$E/resources/lib/modules/system.py"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item restore-filter "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
   for m in M1 M2 M3 M4 M5 M6 M7 M8; do
     if grep -a -q "^ok: mutation $m " "$L"; then rg_item restore-filter.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
     else rg_item restore-filter.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
-  rg_rm "$RG_W/restore-filter"
+  rg_rm "$RG_W/restore-filter" "$E"
 }
 
 rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter" "$@"

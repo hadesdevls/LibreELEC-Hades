@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""restore_filter_test.py <backup-restore> <work folder>: the restore of a backup reads it through before anything is
-changed (usr/lib/libreelec/backup-restore of LibreELEC-settings, 2.0).
+"""restore_filter_test.py <backup-restore> <work folder> <system.py of LibreELEC>: the restore of a backup reads it
+through before anything is changed (usr/lib/libreelec/backup-restore of LibreELEC-settings, 2.0).
 
 A backup of every kind of entry that LibreELEC's backup writes (tar_add_folder: files of any mode and owner, symbolic
 links that point anywhere, hard links to files of the backup, FIFOs, devices, empty folders, every name below
@@ -13,17 +13,28 @@ folder removed, nothing unpacked), the entries and why are said and kept in the 
 Python writes it, so that no character of it acts on the screen), the backup is removed and the restart comes after
 30 s. A backup that cannot be read through is not restored either, and nothing is changed. No backup is unpacked here:
 the steps of the restore that change the storage are stand-ins that note that they were called.
+Backups made by LibreELEC's own code are let through and restored as always: tar_add_folder of <system.py of LibreELEC>
+(resources/lib/modules/system.py of the archive of the recipe, without the patches of Hades), the same function in
+LibreELEC 11, 12 and 13, run here as it is over a storage of files (.kodi, .config, .cache and .ssh, as BACKUP_DIRS: files
+of any mode, folders, an empty folder, symbolic links to files, to folders, out of the storage and to nowhere, hard links
+within a folder and from one folder to another, a FIFO, a socket, the folders that BACKUP_FILTER leaves out, long names
+and targets, names with spaces, a new line, characters of UTF-8 and a byte that is not, and .cache itself a symbolic
+link to a folder elsewhere), in the form of each release: a .tar ('w', GNU format), as LibreELEC 11 and 12 write it, and
+as do_backup of that system.py opens the archive (13: zstd).
 Each of the 8 mutations of the script (MUTANTS) must fail a check. The last line: ALL PASSED, or N FAILED."""
+import ast
 import importlib.util
 import io
 import os
 import shutil
+import socket
 import sys
 import tarfile
+import textwrap
 from contextlib import redirect_stdout
 from importlib.machinery import SourceFileLoader
 
-SCRIPT, WORK = sys.argv[1], sys.argv[2]
+SCRIPT, WORK, LE_SYSTEM = sys.argv[1], sys.argv[2], sys.argv[3]
 SOURCE = open(SCRIPT).read()
 # (each version of the script under a name of its own, and no bytecode kept: two mutations of one size written in the
 # same second would otherwise share a cached compile)
@@ -154,6 +165,116 @@ class Flow:
         self.removed = not os.path.exists(self.file)
 
 
+class LogStub:
+    DEBUG = 0
+    asciify = staticmethod(lambda s: s)
+    log = staticmethod(lambda *a, **k: None)
+
+
+class DialogStub:
+    def iscanceled(self):
+        return False
+
+    def update(self, *a):
+        pass
+
+
+def le_code():
+    """tar_add_folder of LibreELEC (a function of self, tar, folder) and the keywords with which its do_backup opens the
+    archive"""
+    src = open(LE_SYSTEM, encoding='utf-8').read()
+    tree = ast.parse(src)
+    fns = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    ns = {'os': os, 'log': LogStub}
+    exec(textwrap.dedent(ast.get_source_segment(src, fns['tar_add_folder'])), ns)
+    opens = [n for n in ast.walk(fns['do_backup']) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and
+             n.func.attr == 'open' and isinstance(n.func.value, ast.Name) and n.func.value.id == 'tarfile']
+    kw = {}
+    if len(opens) == 1:
+        call = opens[0]
+        if len(call.args) > 1:
+            kw['mode'] = ast.literal_eval(call.args[1])
+        for k in call.keywords:
+            v = k.value
+            kw[k.arg] = getattr(tarfile, v.attr) if isinstance(v, ast.Attribute) else ast.literal_eval(v)
+    return ns['tar_add_folder'], kw
+
+
+LE_DIRS = ['storage/.kodi', 'storage/.config', 'storage/.cache', 'storage/.ssh']
+LE_FILTER = ['storage/.kodi/addons/packages', 'storage/.kodi/addons/temp', 'storage/.kodi/temp']
+
+
+def le_storage(root):
+    """a storage of files with every kind of entry that tar_add_folder meets"""
+    shutil.rmtree(root, ignore_errors=True)
+    st = os.path.join(root, 'storage')
+
+    def put(rel, data=b'x\n', mode=0o644):
+        p = os.path.join(st, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, 'wb').write(data)
+        os.chmod(p, mode)
+
+    put('.kodi/userdata/guisettings.xml', b'<settings/>\n')
+    put('.kodi/userdata/addon_data/plugin.video.x/settings.xml')
+    put('.kodi/userdata/secret', mode=0o600)
+    put('.kodi/addons/plugin.video.x/addon.xml')
+    put('.kodi/addons/tool/bin/run', b'#!/bin/sh\n', 0o4755)
+    put('.kodi/addons/packages/old.zip')
+    put('.kodi/addons/temp/part')
+    put('.kodi/temp/kodi.log')
+    put('.kodi/userdata/name with spaces and \u00fcn\u00efcode')
+    put('.kodi/userdata/name with a\nnew line')
+    put('.kodi/userdata/' + '/'.join(['a-long-folder-name-%02d' % i for i in range(6)]) + '/deep.xml')
+    open(os.path.join(os.fsencode(st), b'.kodi/userdata/bad\xffname'), 'wb').write(b'x\n')
+    os.makedirs(os.path.join(st, '.kodi/userdata/empty-dir'))
+    os.symlink('guisettings.xml', os.path.join(st, '.kodi/userdata/rel-link'))
+    os.symlink('/var/media/USB/Thumbnails', os.path.join(st, '.kodi/userdata/Thumbnails'))
+    os.symlink('../addons', os.path.join(st, '.kodi/userdata/dir-link'))
+    os.symlink('/nowhere/' + 'x' * 150, os.path.join(st, '.kodi/userdata/long-target'))
+    os.symlink('../../../etc/passwd', os.path.join(st, '.kodi/userdata/link-up'))
+    put('.kodi/userdata/hard-a', b'one file\n')
+    os.link(os.path.join(st, '.kodi/userdata/hard-a'), os.path.join(st, '.kodi/userdata/hard-b'))
+    put('.config/autostart.sh', b'true\n', 0o755)
+    os.link(os.path.join(st, '.kodi/userdata/hard-a'), os.path.join(st, '.config/hard-c'))
+    os.mkfifo(os.path.join(st, '.kodi/userdata/fifo'), 0o600)
+    here = os.getcwd()
+    os.chdir(os.path.join(st, '.kodi/userdata'))
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.bind('sock')
+        s.close()
+    finally:
+        os.chdir(here)
+    put('.ssh/authorized_keys', b'ssh-ed25519 AAAA test\n', 0o600)
+    os.makedirs(os.path.join(root, 'elsewhere/cache/connman'))
+    open(os.path.join(root, 'elsewhere/cache/connman/settings'), 'w').write('[global]\n')
+    os.symlink('../elsewhere/cache', os.path.join(st, '.cache'))
+
+
+def le_backup(root, path, fn, kw):
+    """the backup that LibreELEC's do_backup makes of the storage in root, with tarfile.open(path, **kw)"""
+    class Self:
+        backup_file = 'not-in-the-storage.tar'
+        backup_dlg = DialogStub()
+        BACKUP_FILTER = LE_FILTER
+        done_backup_size = 0
+        total_backup_size = 1 << 40
+
+        def tar_add_folder(self, tar, folder):
+            fn(self, tar, folder)
+
+    here = os.getcwd()
+    os.chdir(root)
+    try:
+        with tarfile.open(path, **kw) as tar:
+            for d in LE_DIRS:
+                Self().tar_add_folder(tar, d)
+    finally:
+        os.chdir(here)
+    return path
+
+
 def checks(mod, say):
     """every check on one version of the script; say(ok, what) for each"""
     # (the check alone)
@@ -174,6 +295,27 @@ def checks(mod, say):
         p = make(os.path.join(WORK, 'storage.tar.zst'), entries)
         got = mod.refused_entries(p) or {}
         say(len(got) == n, f'{what}: {len(got)} refused (must be {n}): {got}')
+    # (backups made by LibreELEC's own code, in the form of each release)
+    fn, kw13 = le_code()
+    say(kw13.get('mode') == 'w:zst' and kw13.get('format') == tarfile.GNU_FORMAT,
+        f'do_backup of LibreELEC opens the archive so: {kw13}')
+    root = os.path.join(WORK, 'le-root')
+    le_storage(root)
+    for label, name, kw in (('LibreELEC 11 and 12', 'le-11.tar', {'mode': 'w', 'format': tarfile.GNU_FORMAT}),
+                            ('LibreELEC 13', 'le-13.tar.zst', kw13)):
+        p = le_backup(root, os.path.join(WORK, name), fn, kw)
+        members = tarfile.open(p, 'r:*').getmembers()
+        kinds = {}
+        for m in members:
+            kinds[tarfile_kind(m)] = kinds.get(tarfile_kind(m), 0) + 1
+        names = {m.name for m in members}
+        whole = (all(k in kinds for k in ('file', 'folder', 'symbolic link', 'hard link', 'fifo')) and
+                 'storage/.cache/connman/settings' in names and not any('/packages/' in n or '/temp/' in n for n in names))
+        say(whole, f'{label}: the backup of LibreELEC\'s code has every kind of entry ({len(members)}: {kinds})')
+        say(mod.refused_entries(p) == {}, f'{label}: a backup made by LibreELEC\'s code: nothing refused')
+        f = Flow(mod, None, name=name, raw=open(p, 'rb').read())
+        say(f.calls == ['copy', 'purge', 'purge', 'purge', 'extract', 'reboot 5'] and f.removed and f.kept is None,
+            f'{label}: a backup made by LibreELEC\'s code is restored as always: {f.calls}')
     # (the restore: a backup of LibreELEC)
     f = Flow(mod, GOOD)
     say(f.calls == ['copy', 'purge', 'purge', 'purge', 'extract', 'reboot 5'] and f.removed and f.kept is None and
@@ -204,6 +346,12 @@ def checks(mod, say):
     f = Flow(mod, None, name='cut.tar', raw=whole[:20 * 1024 + 300])
     say(f.calls == ['reboot 30'] and f.removed and 'RESTORE ABORTED: nothing was changed.' in f.said,
         f'a backup cut short: nothing changed, the restart after 30 s: {f.calls}')
+
+
+def tarfile_kind(m):
+    return {tarfile.REGTYPE: 'file', tarfile.AREGTYPE: 'file', tarfile.DIRTYPE: 'folder', tarfile.SYMTYPE: 'symbolic link',
+            tarfile.LNKTYPE: 'hard link', tarfile.FIFOTYPE: 'fifo', tarfile.CHRTYPE: 'device', tarfile.BLKTYPE: 'device'}.get(
+        m.type, repr(m.type))
 
 
 failed = 0
