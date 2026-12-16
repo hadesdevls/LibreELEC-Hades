@@ -1,0 +1,857 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:24:59 +0000
+Subject: [PATCH] [Hades][Settings] Picture profiles: choose the profile of a
+ film by hand
+
+The picture profiles decide the profile of each video by its conditions.
+A film that looks better with another profile, or with none, had no way
+to say so.
+
+The video settings of the player now have "Picture profile (this
+video)": automatic (by the conditions of the profiles), each profile by
+its name, or none. It is there only while a video plays with the
+profiles used and some kept. The choice is kept for the film by the key
+of the Dolby Vision output chosen for it (the SHA-256 of its path, or of
+what it is for a film that keeps its settings by what it is), in
+special://profile/hades-picture-profile.txt: 1000 films at most, the
+most recent first, written aside and renamed into place. A profile is
+kept by its name: moved in the list, it is still the one chosen; renamed
+or removed, the film is decided by the conditions again, and kodi.log
+says so. "None" is a choice of its own, said as such in kodi.log.
+
+The video that plays is decided again at once, in its place: what is
+read for each picture takes the new profile from the next one, and what
+native Dolby Vision output read when it started (the trims sent, the
+black lifted, the content mapping v4.0) is read again in its render
+thread with its next frame, by the same readers. Nothing is reopened;
+the mode and the cadence do not change. A decision of the video thread
+that meets a choice made meanwhile is made again with it, and the file
+of the choices is read and written under a lock of its own, never under
+the one that each picture takes.
+---
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |   4 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  11 +-
+ xbmc/settings/HadesProfiles.h                 | 161 ++++++++++++++++-
+ xbmc/settings/HadesProfilesKodi.cpp           | 166 +++++++++++++++++-
+ xbmc/settings/HadesProfilesKodi.h             |  26 +++
+ .../dialogs/GUIDialogSettingsBase.cpp         |   4 +
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp |  69 ++++++++
+ xbmc/video/dialogs/GUIDialogVideoSettings.h   |   9 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  89 ++++++++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  13 ++
+ 10 files changed, 524 insertions(+), 28 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index ee2be44b7d18ba875cb9e86acce2c36f3ee3b6bc..950948bbc9283ad29d6f082798b213506dcb824e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -387,6 +387,10 @@ void NewVideo();
+ //! Hades: the count of NewVideo() (any thread): the number of the video of now. A picture takes it with
+ //! its stream (VideoPicture::doviVideo)
+ unsigned int VideoNumber();
++//! Hades: a picture profile was chosen by hand for the video of now (settings/HadesProfilesKodi.h): what
++//! native Dolby Vision output read of it when it started (the trims sent, the black lifted, the
++//! content mapping v4.0) is read again with its next frame (any thread)
++void PictureProfileChanged();
+ //! The video opened (its input and demuxer): after a failure, it counts towards trying native
+ //! output again.
+ void VideoOpened();
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 3cfa720051ee78da775f72eb73e09e551ca3c930..f613acb7862fd99eb495f50b4fd182dd60dba258 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -67,6 +67,7 @@
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
++#include "settings/HadesProfilesKodi.h"
+ #include "settings/MediaSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -2080,9 +2081,13 @@ void CVideoPlayer::Prepare()
+   // Hades: and the output chosen for this file before, if any, is chosen again (the video settings
+   // of the player; it is checked when its video stream opens); for a film or an episode that keeps
+   // its settings by what it is, the one chosen for it from any source (FilmMemoryItem.h)
+-  DVBRIDGE::FileOpened(m_film.identity ? KODI::FILMMEMORY::OutputMemoryKey(*m_film.identity)
+-                       : m_item.GetPath().empty() ? m_item.GetDynPath()
+-                                                  : m_item.GetPath());
++  const std::string keptBy = m_film.identity ? KODI::FILMMEMORY::OutputMemoryKey(*m_film.identity)
++                             : m_item.GetPath().empty() ? m_item.GetDynPath()
++                                                        : m_item.GetPath();
++  DVBRIDGE::FileOpened(keptBy);
++  // ... and the picture profile chosen for it by hand before, if any, by the same key
++  // (settings/HadesProfilesKodi.h)
++  KODI::SETTINGS::PROFILES::FileOpened(keptBy);
+   m_dvNewFile = true;
+   // Hades: and whether it is animation, by its genres or by the folder of animation of the settings
+   // (2.0), for the upscaler of animation (videoplayer.hadesupscaleranime, UpscalerChoice.h)
+diff --git a/xbmc/settings/HadesProfiles.h b/xbmc/settings/HadesProfiles.h
+index fd5742e98d12c13c6e3e828a1698de81761c2e31..e83affeb9312174383b620447f815d5a658d5373 100644
+--- a/xbmc/settings/HadesProfiles.h
++++ b/xbmc/settings/HadesProfiles.h
+@@ -15,6 +15,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ /*!
+@@ -45,6 +46,9 @@ constexpr size_t MAX_PROFILES = 16;
+ constexpr size_t MAX_SETTINGS = 10;
+ constexpr size_t MAX_NAME = 40;
+ constexpr size_t MAX_TEXT = 16384;
++//! Decide(): no profile for the video, chosen for it by hand ("None" in the video settings of the
++//! player)
++constexpr int NO_PROFILE = -2;
+ 
+ /*!
+  * \brief The settings that a profile can set, in the order the editor offers them: each is read after
+@@ -627,8 +631,8 @@ struct Decision
+  *        maximum and step; a boolean takes 0 and 1)
+  * \param current the value of a setting now (a boolean as 1 or 0), or nothing where this Kodi has no
+  *        such setting
+- * \param forced a profile chosen for the video by hand (its index), or -1: the first whose conditions
+- *        the video meets
++ * \param forced a profile chosen for the video by hand (its index), NO_PROFILE (none chosen by hand),
++ *        or -1: the first whose conditions the video meets
+  */
+ inline Decision Decide(const Facts& facts,
+                        const std::vector<Profile>& profiles,
+@@ -642,6 +646,12 @@ inline Decision Decide(const Facts& facts,
+   d.count = profiles.size();
+   if (!on)
+     return d;
++  // (no profile, chosen by hand: every setting its own)
++  if (forced == NO_PROFILE)
++  {
++    d.forced = true;
++    return d;
++  }
+   if (forced >= 0 && static_cast<size_t>(forced) < profiles.size())
+   {
+     d.profile = forced;
+@@ -742,6 +752,9 @@ inline std::string LogLine(const Facts& facts, const Decision& d)
+     return line + "off (Settings > System > Dolby Vision, expert level), " + std::to_string(d.count) +
+            (d.count == 1 ? " profile" : " profiles") + " kept";
+   line += "for this " + FactsText(facts) + ", ";
++  if (d.profile < 0 && d.forced)
++    return line + "no profile, as chosen for it by hand (" + std::to_string(d.count) +
++           (d.count == 1 ? " profile)" : " profiles)") + "; every setting is its own";
+   if (d.profile < 0)
+     return line + "no profile applies (" + std::to_string(d.count) +
+            (d.count == 1 ? " profile)" : " profiles)") + "; every setting is its own";
+@@ -765,4 +778,148 @@ inline std::string LogLine(const Facts& facts, const Decision& d)
+   return line;
+ }
+ 
++//! The profile chosen by hand for a film: none, or the one of this name
++struct Chosen
++{
++  bool none = false; //!< no profile
++  std::string name; //!< else the profile of this name
++  bool operator==(const Chosen& other) const { return none == other.none && name == other.name; }
++};
++
++/*!
++ * \brief The profile chosen by hand for a video in the video settings of the player ("Picture profile
++ *        (this video)"), or nothing where it is to be chosen by the conditions of the profiles; and why
++ *        not, where the profile chosen is no longer there
++ * A profile is kept by its name, not its place: moved in the list, it is still the one chosen; renamed
++ * or removed, the video is decided by the conditions again.
++ */
++inline int ForcedOf(const std::optional<Chosen>& chosen,
++                    const std::vector<Profile>& profiles,
++                    std::string* why = nullptr)
++{
++  if (!chosen)
++    return -1;
++  if (chosen->none)
++    return NO_PROFILE;
++  for (size_t i = 0; i < profiles.size(); ++i)
++    if (profiles[i].name == chosen->name)
++      return static_cast<int>(i);
++  if (why)
++    *why = "the profile chosen for it by hand, \"" + chosen->name +
++           "\", is no longer there: it is decided by the conditions of the profiles";
++  return -1;
++}
++
++/*!
++ * \brief The profiles chosen by hand for films, kept from one playback of a film to the next, as the
++ *        output chosen for it (DVOutputMemory.h)
++ * A film is named by a key, the SHA-256 of its path (or of what it is, for a film that keeps its
++ * settings by what it is) in hexadecimal: the paths, which name films, are written nowhere. One line
++ * per film, the most recent first: "<key> -" for no profile, "<key> =<name>" for the profile of that
++ * name, written as in the text of the profiles (DETAIL::Encode(), one way only). What is not such a
++ * line, and a key that comes again, is left out; past LIMIT films the oldest are forgotten.
++ */
++class CChosenMemory
++{
++public:
++  static constexpr size_t LIMIT = 1000;
++
++  static bool ValidKey(std::string_view key)
++  {
++    if (key.size() != 64)
++      return false;
++    for (const char c : key)
++    {
++      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
++        return false;
++    }
++    return true;
++  }
++
++  //! What a text says (what was kept before is replaced)
++  void Parse(std::string_view text)
++  {
++    m_entries.clear();
++    for (const std::string_view line : DETAIL::Split(text, '\n'))
++    {
++      if (m_entries.size() >= LIMIT)
++        break;
++      if (line.size() < 66 || line[64] != ' ')
++        continue;
++      const std::string_view key = line.substr(0, 64);
++      const std::string_view what = line.substr(65);
++      if (!ValidKey(key) || Find(key))
++        continue;
++      Chosen chosen;
++      if (what == "-")
++        chosen.none = true;
++      else if (what.size() > 1 && what[0] == '=')
++      {
++        const std::optional<std::string> name = DETAIL::Decode(what.substr(1));
++        if (!name || name->empty() || name->size() > MAX_NAME)
++          continue;
++        chosen.name = *name;
++      }
++      else
++        continue;
++      m_entries.emplace_back(std::string(key), std::move(chosen));
++    }
++  }
++
++  //! The text that says what is kept
++  std::string Text() const
++  {
++    std::string text;
++    for (const auto& [key, chosen] : m_entries)
++      text += key + (chosen.none ? " -" : " =" + DETAIL::Encode(chosen.name)) + "\n";
++    return text;
++  }
++
++  //! What is kept for a film, if anything
++  std::optional<Chosen> Find(std::string_view key) const
++  {
++    for (const auto& [kept, chosen] : m_entries)
++    {
++      if (kept == key)
++        return chosen;
++    }
++    return std::nullopt;
++  }
++
++  /*!
++   * \brief Keeps what is chosen for a film, as the most recent; nothing (automatic) forgets the film
++   * \return whether what is kept changed (the text is to be written again)
++   */
++  bool Keep(std::string_view key, const std::optional<Chosen>& chosen)
++  {
++    if (!ValidKey(key) ||
++        (chosen && !chosen->none && (chosen->name.empty() || chosen->name.size() > MAX_NAME)))
++      return false;
++    if (chosen && !m_entries.empty() && m_entries.front().first == key &&
++        m_entries.front().second == *chosen)
++      return false;
++    bool changed = false;
++    for (auto it = m_entries.begin(); it != m_entries.end(); ++it)
++    {
++      if (it->first == key)
++      {
++        m_entries.erase(it);
++        changed = true;
++        break;
++      }
++    }
++    if (!chosen)
++      return changed;
++    m_entries.insert(m_entries.begin(), {std::string(key), *chosen});
++    if (m_entries.size() > LIMIT)
++      m_entries.resize(LIMIT);
++    return true;
++  }
++
++  size_t Size() const { return m_entries.size(); }
++
++private:
++  std::vector<std::pair<std::string, Chosen>> m_entries;
++};
++
+ } // namespace KODI::SETTINGS::PROFILES
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index e5edc93a7d32228d786c49648a272dad35ed9642..3c53b365915d7a07c920a1321236d522be82186c 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -25,6 +25,8 @@
+ #include "settings/SettingsComponent.h"
+ #include "settings/dialogs/GUIDialogSettingsBase.h"
+ #include "settings/lib/Setting.h"
++#include "filesystem/File.h"
++#include "utils/Digest.h"
+ #include "utils/DisplayIdentity.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+@@ -48,9 +50,61 @@ struct Kept
+ {
+   unsigned int video = 0;
+   std::shared_ptr<const Decision> decision;
++  Facts facts; //!< what the video is, to decide it again when a profile is chosen for it by hand
+ };
+ Kept g_kept[2];
+ 
++// The profiles chosen by hand for films (CChosenMemory), read once, under their own lock (their file is
++// read and written under it, never under g_lock, which the window system takes for each picture)
++constexpr const char* CHOSEN_MEMORY = "special://profile/hades-picture-profile.txt";
++std::mutex g_memoryLock;
++CChosenMemory g_chosenMemory;
++bool g_chosenRead = false;
++// (under g_lock) the key of the file that plays, and what was chosen for it
++std::string g_fileKey;
++std::optional<Chosen> g_chosen;
++unsigned int g_chosenGeneration = 0; //!< counts what is chosen by hand (DecideFor() takes the last)
++bool g_fileDecided = false; //!< a video of the file that plays was decided (g_kept[0] is of it)
++
++void ReadChosen()
++{
++  if (g_chosenRead)
++    return;
++  g_chosenRead = true;
++  XFILE::CFile file;
++  std::vector<uint8_t> data;
++  // (a file of LIMIT lines of the longest names is about 190 kB; anything much larger is not this file)
++  if (!XFILE::CFile::Exists(CHOSEN_MEMORY, false) || file.LoadFile(CHOSEN_MEMORY, data) < 0 ||
++      data.size() > 1024 * 1024)
++    return;
++  g_chosenMemory.Parse(std::string(data.begin(), data.end()));
++}
++
++void WriteChosen()
++{
++  const std::string text = g_chosenMemory.Text();
++  const std::string temporary = std::string(CHOSEN_MEMORY) + ".new";
++  XFILE::CFile file;
++  if (!file.OpenForWrite(temporary, true) ||
++      file.Write(text.data(), text.size()) != static_cast<ssize_t>(text.size()))
++  {
++    CLog::Log(LOGWARNING, "Picture profiles: the profiles chosen for films could not be written ({})",
++              CHOSEN_MEMORY);
++    return;
++  }
++  file.Close();
++  if (!XFILE::CFile::Rename(temporary, CHOSEN_MEMORY))
++    CLog::Log(LOGWARNING, "Picture profiles: the profiles chosen for films could not be written ({})",
++              CHOSEN_MEMORY);
++}
++
++std::string ChosenText(const std::optional<Chosen>& chosen)
++{
++  return !chosen ? std::string("by the conditions of the profiles")
++         : chosen->none ? std::string("no profile")
++                        : "the profile \"" + chosen->name + "\"";
++}
++
+ std::shared_ptr<CSettings> SettingsNow()
+ {
+   const auto component = CServiceBroker::GetSettingsComponent();
+@@ -103,20 +157,120 @@ void DecideFor(unsigned int video, const Facts& facts)
+   const std::vector<Profile> profiles = Saved(*settings, &why);
+   if (!why.empty())
+     CLog::Log(LOGWARNING, "Picture profiles: the profiles saved are not read ({}): none is used", why);
+-  auto decision = std::make_shared<const Decision>(Decide(
+-      facts, profiles, on,
+-      [&settings](const std::string& id, int value) { return ValidFor(*settings, id, value); },
+-      [&settings](const std::string& id) { return CurrentOf(*settings, id); }));
++  std::shared_ptr<const Decision> decision;
++  for (;;)
+   {
++    // the profile chosen by hand for the file that plays, if any (FileOpened(), ChooseForFile())
++    std::optional<Chosen> chosen;
++    unsigned int generation = 0;
++    {
++      std::unique_lock lock(g_lock);
++      chosen = g_chosen;
++      generation = g_chosenGeneration;
++    }
++    std::string gone;
++    const int forced = on ? ForcedOf(chosen, profiles, &gone) : -1;
++    if (!gone.empty())
++      CLog::Log(LOGINFO, "Picture profiles: {}", gone);
++    decision = std::make_shared<const Decision>(Decide(
++        facts, profiles, on,
++        [&settings](const std::string& id, int value) { return ValidFor(*settings, id, value); },
++        [&settings](const std::string& id) { return CurrentOf(*settings, id); }, forced));
+     std::unique_lock lock(g_lock);
+-    g_kept[1] = std::move(g_kept[0]);
+-    g_kept[0] = {video, decision};
++    // (chosen by hand again meanwhile: decided again with it)
++    if (generation != g_chosenGeneration)
++      continue;
++    // (a video decided again, for a profile chosen for it by hand: in its place)
++    if (g_kept[1].decision && g_kept[1].video == video)
++      g_kept[1] = {video, decision, facts};
++    else
++    {
++      if (!g_kept[0].decision || g_kept[0].video != video)
++        g_kept[1] = std::move(g_kept[0]);
++      g_kept[0] = {video, decision, facts};
++    }
++    g_fileDecided = true;
++    break;
+   }
+   // (said where they are used or where there are some: a build without profiles says nothing)
+   if (on || !profiles.empty())
+     CLog::Log(LOGINFO, "{}", LogLine(facts, *decision));
+ }
+ 
++void FileOpened(const std::string& path)
++{
++  if (path.empty())
++    return;
++  const std::string key =
++      KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, path);
++  std::optional<Chosen> chosen;
++  {
++    std::unique_lock lock(g_memoryLock);
++    ReadChosen();
++    chosen = g_chosenMemory.Find(key);
++  }
++  {
++    std::unique_lock lock(g_lock);
++    g_fileKey = key;
++    g_chosen = chosen;
++    ++g_chosenGeneration;
++    g_fileDecided = false;
++  }
++  if (chosen)
++    CLog::Log(LOGINFO, "Picture profiles: chosen for this file by hand before: {} (kept in {})",
++              ChosenText(chosen), CHOSEN_MEMORY);
++}
++
++std::optional<Chosen> ChosenForFile()
++{
++  std::unique_lock lock(g_lock);
++  return g_chosen;
++}
++
++void ChooseForFile(const std::optional<Chosen>& chosen)
++{
++  unsigned int video = 0;
++  Facts facts;
++  bool again = false;
++  std::string key;
++  {
++    std::unique_lock lock(g_lock);
++    if (g_fileKey.empty())
++      return;
++    key = g_fileKey;
++    g_chosen = chosen;
++    ++g_chosenGeneration;
++    // (only a video of this file: before its first picture, it is decided with it then)
++    if (g_fileDecided && g_kept[0].decision)
++    {
++      video = g_kept[0].video;
++      facts = g_kept[0].facts;
++      again = true;
++    }
++  }
++  {
++    std::unique_lock lock(g_memoryLock);
++    ReadChosen();
++    if (g_chosenMemory.Keep(key, chosen))
++      WriteChosen();
++  }
++  CLog::Log(LOGINFO, "Picture profiles: the user chose for this file: {}", ChosenText(chosen));
++  // the video that plays, decided again with it
++  if (again)
++    DecideFor(video, facts);
++}
++
++std::vector<std::string> NamesInUse()
++{
++  std::vector<std::string> names;
++  const auto settings = SettingsNow();
++  if (!settings || !settings->GetSetting(SETTING_ON) || !settings->GetBool(SETTING_ON))
++    return names;
++  for (const Profile& p : Saved(*settings, nullptr))
++    names.push_back(p.name);
++  return names;
++}
++
+ std::shared_ptr<const Decision> DecisionOf(unsigned int video)
+ {
+   std::unique_lock lock(g_lock);
+diff --git a/xbmc/settings/HadesProfilesKodi.h b/xbmc/settings/HadesProfilesKodi.h
+index 1350c976a3353a296a34d3555204c347b8b605ca..5b1051e1242692e26ac41839d9ac9097c6dee212 100644
+--- a/xbmc/settings/HadesProfilesKodi.h
++++ b/xbmc/settings/HadesProfilesKodi.h
+@@ -14,6 +14,8 @@
+ 
+ #include <memory>
+ #include <optional>
++#include <string>
++#include <vector>
+ 
+ class CSetting;
+ 
+@@ -33,6 +35,30 @@ constexpr const char* SETTING_EDIT = "videoscreen.hadesprofilesedit";
+ //! The profiles, as their text (hidden; Parse())
+ constexpr const char* SETTING_TEXT = "videoscreen.hadesprofilestext";
+ 
++/*!
++ * \brief A file opens (VideoPlayer, before its streams): the profile chosen for it by hand before, if any,
++ *        is chosen for it again (CChosenMemory)
++ * \param path what the file is kept by: its path, or what it is for a film that keeps its settings by
++ *        what it is (the same as the output chosen for it, DVBRIDGE::FileOpened())
++ */
++void FileOpened(const std::string& path);
++
++/*!
++ * \brief The profile chosen by hand for the file that plays (none: by the conditions of the profiles)
++ */
++std::optional<Chosen> ChosenForFile();
++
++/*!
++ * \brief Chooses by hand for the file that plays (nothing: by the conditions of the profiles), keeps it
++ *        for the file, and decides the video that plays again with it: what the window system reads for
++ *        each picture takes it from the next one (DVBRIDGE::PictureProfileChanged() for what native
++ *        Dolby Vision output reads when it starts)
++ */
++void ChooseForFile(const std::optional<Chosen>& chosen);
++
++//! The names of the profiles kept, where they are used (the switch on); none otherwise
++std::vector<std::string> NamesInUse();
++
+ /*!
+  * \brief Decides the profile of a video and says it in kodi.log (the video thread, with the first picture
+  *        of the video, before its renderer is set up)
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 01d4e12a6d922624fa7ffdae0397ee7444c22276..a80892042161ef0ab3ba48ff736e9f70299bcf47 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -810,6 +810,10 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // what discs with BD-Live keep, deleted (Player > Discs, Blu-ray): label, help
+   if (labelId == 65700 || labelId == 65701)
+     return CGUIUtils::GetHadesString(labelId, labelId);
++  // Hades (2.0): the picture profile chosen by hand for a video (the video settings of the player): its
++  // label and values (Estuary: the same id)
++  if (labelId >= 60800 && labelId <= 60869)
++    return CGUIUtils::GetHadesString(labelId, labelId);
+   // "Simulate a 3D display" (Player > Discs, Blu-ray): label, help
+   if (labelId == 59892 || labelId == 59893)
+     return CGUIUtils::GetHadesString(labelId, 52340 + (labelId - 59892));
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index e31e9de8ebdc56f23ce15573b14e6ad0ef6641f1..805cd67e129a6e281b37a70869627e88ce1ce42b 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -42,6 +42,7 @@
+ #include "dialogs/GUIDialogSelect.h"
+ #include "guilib/GUIUtils.h"
+ #include "guilib/GUIWindow.h"
++#include "settings/HadesProfilesKodi.h"
+ #include "settings/PictureDefaultsSetting.h"
+ #endif
+ 
+@@ -78,6 +79,8 @@
+ #ifdef HAVE_DVBRIDGE
+ // Hades: the output of the Dolby Vision video that plays, for that video only (DVBRIDGE::OutputChoice)
+ #define SETTING_VIDEO_HADES_DV_OUTPUT     "video.hadesdvoutput"
++// Hades: the picture profile of the video that plays (settings/HadesProfilesKodi.h)
++#define SETTING_VIDEO_HADES_PICTURE_PROFILE "video.hadespictureprofile"
+ #endif
+ 
+ CGUIDialogVideoSettings::CGUIDialogVideoSettings()
+@@ -125,6 +128,12 @@ void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSett
+     if (value != m_dvOutput)
+       ChooseDVOutput(value);
+   }
++  else if (settingId == SETTING_VIDEO_HADES_PICTURE_PROFILE)
++  {
++    const int value = std::static_pointer_cast<const CSettingInt>(setting)->GetValue();
++    if (value != m_pictureProfile)
++      ChoosePictureProfile(value);
++  }
+ #endif
+   else if (settingId == SETTING_VIDEO_VIEW_MODE)
+   {
+@@ -435,6 +444,7 @@ void CGUIDialogVideoSettings::InitializeSettings()
+   AddVideoStreams(groupVideoStream, SETTING_VIDEO_STREAM);
+ #ifdef HAVE_DVBRIDGE
+   AddDVOutput(groupVideoStream);
++  AddPictureProfile(groupVideoStream);
+ #endif
+ 
+   if (appPlayer->Supports(RENDERFEATURE_STRETCH) || appPlayer->Supports(RENDERFEATURE_PIXEL_RATIO))
+@@ -644,6 +654,65 @@ void CGUIDialogVideoSettings::AddDVOutput(const std::shared_ptr<CSettingGroup>&
+           DVOutputFiller, label);
+ }
+ 
++namespace
++{
++// Hades: the values of "Picture profile (this video)": the profiles by their place in the list, and
++constexpr int PROFILE_AUTOMATIC = -1; // by the conditions of the profiles
++constexpr int PROFILE_NONE = -2; // none
++} // namespace
++
++void CGUIDialogVideoSettings::AddPictureProfile(const std::shared_ptr<CSettingGroup>& group)
++{
++  // Only while a video plays, with the picture profiles used and some kept (Settings > System > Dolby
++  // Vision, expert level)
++  auto& components = CServiceBroker::GetAppComponents();
++  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++  if (!group || !appPlayer || !appPlayer->IsPlayingVideo())
++    return;
++  m_pictureProfileNames = KODI::SETTINGS::PROFILES::NamesInUse();
++  if (m_pictureProfileNames.empty())
++    return;
++  const auto chosen = KODI::SETTINGS::PROFILES::ChosenForFile();
++  m_pictureProfile = PROFILE_AUTOMATIC;
++  if (chosen && chosen->none)
++    m_pictureProfile = PROFILE_NONE;
++  else if (chosen)
++  {
++    for (size_t i = 0; i < m_pictureProfileNames.size(); ++i)
++      if (m_pictureProfileNames[i] == chosen->name)
++        m_pictureProfile = static_cast<int>(i);
++  }
++  AddList(group, SETTING_VIDEO_HADES_PICTURE_PROFILE, 60800, SettingLevel::Basic, m_pictureProfile,
++          PictureProfileFiller, 60800);
++}
++
++void CGUIDialogVideoSettings::PictureProfileFiller(const std::shared_ptr<const CSetting>& /*setting*/,
++                                                   std::vector<IntegerSettingOption>& list,
++                                                   int& /*current*/)
++{
++  // (the strings of Hades are translated in Estuary: CGUIUtils::GetHadesString())
++  list.emplace_back(CGUIUtils::GetHadesString(60801, 60801), PROFILE_AUTOMATIC);
++  const std::vector<std::string> names = KODI::SETTINGS::PROFILES::NamesInUse();
++  for (size_t i = 0; i < names.size(); ++i)
++    list.emplace_back(names[i], static_cast<int>(i));
++  list.emplace_back(CGUIUtils::GetHadesString(60802, 60802), PROFILE_NONE);
++}
++
++void CGUIDialogVideoSettings::ChoosePictureProfile(int value)
++{
++  using KODI::SETTINGS::PROFILES::Chosen;
++  std::optional<Chosen> chosen;
++  if (value == PROFILE_NONE)
++    chosen = Chosen{true, {}};
++  else if (value >= 0 && static_cast<size_t>(value) < m_pictureProfileNames.size())
++    chosen = Chosen{false, m_pictureProfileNames[static_cast<size_t>(value)]};
++  m_pictureProfile = value;
++  // kept for the file, and the video that plays decided again with it: what is read for each picture
++  // takes it from the next one, and what native Dolby Vision output read when it started is read again
++  KODI::SETTINGS::PROFILES::ChooseForFile(chosen);
++  DVBRIDGE::PictureProfileChanged();
++}
++
+ void CGUIDialogVideoSettings::DVOutputFiller(const std::shared_ptr<const CSetting>& /*setting*/,
+                                              std::vector<IntegerSettingOption>& list,
+                                              int& /*current*/)
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.h b/xbmc/video/dialogs/GUIDialogVideoSettings.h
+index bdde5a25b73df0c240e18a780b4fa384d17a8916..bd5e6cb9de4954791c71bbba85b0091a51b83a39 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.h
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.h
+@@ -81,6 +81,13 @@ protected:
+                              std::vector<IntegerSettingOption>& list,
+                              int& current);
+   void ChooseDVOutput(int value);
++  //! Hades: the picture profile of the video that plays, chosen by hand and kept for the film
++  //! (settings/HadesProfilesKodi.h); only with the picture profiles used and some kept
++  void AddPictureProfile(const std::shared_ptr<CSettingGroup>& group);
++  static void PictureProfileFiller(const std::shared_ptr<const CSetting>& setting,
++                                   std::vector<IntegerSettingOption>& list,
++                                   int& current);
++  void ChoosePictureProfile(int value);
+ #endif
+ 
+   // specialization of CGUIDialogSettingsBase
+@@ -95,4 +102,6 @@ private:
+   int m_videoStream;
+   bool m_viewModeChanged = false;
+   int m_dvOutput = 0; //!< Hades: the output chosen for the video (DVBRIDGE::OutputChoice)
++  int m_pictureProfile = -1; //!< Hades: the picture profile chosen (-1 automatic, -2 none, or its place)
++  std::vector<std::string> m_pictureProfileNames; //!< ... of these, as the list showed them
+ };
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 907a9d740b0a2b8abee0888ce034fc5b3a8c6728..19bd41a36258aca7f572213086205373a7c1ff74 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -3851,6 +3851,12 @@ unsigned int DVBRIDGE::VideoNumber()
+   return CDVBridgeGLES::ContentMappingVideo();
+ }
+ 
++void DVBRIDGE::PictureProfileChanged()
++{
++  if (auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
++    window->DVProfileChanged();
++}
++
+ void DVBRIDGE::NewVideo()
+ {
+   // what the user chose for the video before is not for this one (Hades: a choice kept for the
+@@ -4300,6 +4306,16 @@ bool ProfileBool(const std::shared_ptr<CSettings>& settings,
+   return BoolSetting(settings, id, absent);
+ }
+ 
++// Hades: what of the engine of native output the picture profile of the video of now gives (the trims
++// sent, the black lifted): read when native output starts (DVEngineRead()), and again when a profile is
++// chosen by hand for the video (DVProfileReread())
++void DVProfileEngineRead(const std::shared_ptr<CSettings>& settings, CDVEngineSettings::Read& read)
++{
++  const unsigned int video = DVBRIDGE::VideoNumber();
++  read.trims = !ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, video, false);
++  read.blackLift = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKLIFT, video, 0);
++}
++
+ // Hades: Dolby Vision rebuilt as HDR10 is sent as HDR10+ (videoscreen.hadesdvashdr10plus) only
+ // while the setting it is under is on, as the settings window shows it (greyed out while "Dolby
+ // Vision as HDR10 when needed" is off): with that off, a stream whose base layer is no picture by
+@@ -7857,7 +7873,13 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
+   if (m_outputHandover.HoldsOutput())
+   {
+     if (m_dvBridge && m_guiCompositing && m_compositeShader)
++    {
++      // Hades: a picture profile chosen by hand for the video of now: what this output read of it
++      // when it started is read again, with this frame
++      if (m_dvProfileChanged.exchange(false))
++        DVProfileReread();
+       return true;
++    }
+     return DVBridgeBeginRejected("gui-compositing");
+   }
+   auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+@@ -8266,11 +8288,56 @@ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
+   m_dvRepeatFlipPending = false;
+   m_hdr10TunnelGuard.Reset();
+   m_hdr10TunnelSlowTold = false;
++  // (a picture profile chosen by hand for the video before now is in what is read here)
++  m_dvProfileChanged = false;
+   DVEngineRead();
+   // Hades: what of the metadata the display reads, from its Dolby Vision block
+   m_dvBridge->UseDisplayManagement(DisplayDolbyVisionDmVersion());
+-  // Hades: ... and the content mapping v4.0 setting, with the peak of the display that its automatic
+-  // choice is made against (videoscreen.hadesdvcm40)
++  // Hades: ... and the content mapping v4.0 setting
++  DVContentMappingRead();
++  // Hades: whether its frames reach the display is found for this native output
++  m_dvPresentStall.Reset();
++  // (and a frame that cannot take the GUI is told again in it)
++  m_dvGuiTargetSaid = false;
++  // Hades: the warm-up and the check of the bytes, for this native output (its first frame)
++  m_dvWarmed = false;
++  m_dvExtraWork = false;
++  m_dvVerifyRead = false;
++  m_dvVerifyPending = false;
++  m_dvVerifyShownCopied = false;
++}
++
++void CWinSystemGbmGLESContext::DVProfileChanged()
++{
++  m_dvProfileChanged = true;
++}
++
++void CWinSystemGbmGLESContext::DVProfileReread()
++{
++  // What native output reads of the picture profile of the video when it starts (DVEngineRead() and
++  // DVContentMappingRead()), read again: the trims sent and the black lifted, as CDVEngineSettings
++  // resolves them, and the content mapping v4.0. The rest of the engine is not of a profile.
++  CDVEngineSettings::Read read;
++  DVProfileEngineRead(SettingsNow(), read);
++  const CDVEngineSettings resolved = CDVEngineSettings::Resolve(read, CDVEngineSettings::Advanced{});
++  m_dvEngine.trims = resolved.trims;
++  m_dvEngine.blackLift = resolved.blackLift;
++  if (m_dvBridge)
++  {
++    m_dvBridge->SendTrims(m_dvEngine.trims);
++    m_dvBridge->SetBlackLift(m_dvEngine.blackLift);
++  }
++  DVContentMappingRead();
++  CLog::Log(LOGINFO,
++            "DVBridge: a picture profile was chosen for this video: read again, the trims {} and the "
++            "black lifted by {}",
++            m_dvEngine.trims ? "sent" : "not sent", m_dvEngine.blackLift);
++}
++
++void CWinSystemGbmGLESContext::DVContentMappingRead()
++{
++  // Hades: the content mapping v4.0 setting, with the peak of the display that its automatic choice
++  // is made against (videoscreen.hadesdvcm40)
+   {
+     const auto settings = SettingsNow();
+     // (or as the picture profile of the video of now gives it)
+@@ -8304,16 +8371,6 @@ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
+     }
+     m_dvBridge->UseContentMapping(mode, peak, declaredPeak);
+   }
+-  // Hades: whether its frames reach the display is found for this native output
+-  m_dvPresentStall.Reset();
+-  // (and a frame that cannot take the GUI is told again in it)
+-  m_dvGuiTargetSaid = false;
+-  // Hades: the warm-up and the check of the bytes, for this native output (its first frame)
+-  m_dvWarmed = false;
+-  m_dvExtraWork = false;
+-  m_dvVerifyRead = false;
+-  m_dvVerifyPending = false;
+-  m_dvVerifyShownCopied = false;
+ }
+ 
+ void CWinSystemGbmGLESContext::DVNativeOutputEnds(bool restored)
+@@ -8386,10 +8443,9 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+   read.keepRepeats = !settings ||
+                      !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVKEEPREPEATS) ||
+                      settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVKEEPREPEATS);
+-  // Hades: and whether the display is sent the trims (the Dolby Vision group of the settings)
+-  // (Hades: the trims and the black lifted, below, as the picture profile of the video of now gives them)
+-  const unsigned int video = DVBRIDGE::VideoNumber();
+-  read.trims = !ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, video, false);
++  // Hades: and whether the display is sent the trims (the Dolby Vision group of the settings), and the
++  // black lifted: as the picture profile of the video of now gives them
++  DVProfileEngineRead(settings, read);
+   read.fineGamut = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVGAMUTFINE, false);
+   // Hades: the form of the metadata sent (to compare with licensed players)
+   read.l5Form = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVL5FORM);
+@@ -8397,7 +8453,6 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+   read.l254Zero = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVL254ZERO, false);
+   read.l3Neutral = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVL3NEUTRAL, false);
+   read.blackStep = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKSTEP);
+-  read.blackLift = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKLIFT, video, 0);
+   read.aviBt2020 = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVAVIBT2020, false);
+   CDVEngineSettings::Advanced fromFile;
+   if (advanced)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 07cfd496cc46388079339eca198cd744cfe255e9..1c0c716ba285a2e3c9f8992bf20b1ee8eb7a09aa 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1475,6 +1475,19 @@ private:
+   //! ends (EndDVBridge(), after its restoration; restored: the ordinary output came back): also where the output
+   //! goes from the menus to a video, and from a video back to the menus, without the transport ending
+   void DVNativeOutputBegins();
++  //! Hades: the content mapping v4.0 of native output, with the peak of the display (when it starts,
++  //! and when a picture profile is chosen by hand for the video of now)
++  void DVContentMappingRead();
++
++public:
++  //! Hades: a picture profile was chosen by hand for the video of now (DVBRIDGE::PictureProfileChanged(),
++  //! any thread): what native output read of it when it started is read again with its next frame
++  void DVProfileChanged();
++
++private:
++  //! Hades: ... that reading, on the render thread (BeginDVBridge())
++  void DVProfileReread();
++  std::atomic<bool> m_dvProfileChanged{false};
+   void DVNativeOutputEnds(bool restored);
+   //! Hades: a change of mode for the video that opens (VideoPlayer) is held for the output of that
+   //! video (CModeChangeHold, START): it is the one that VideoPlayer told of, and res is that change
