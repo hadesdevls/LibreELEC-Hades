@@ -199,6 +199,13 @@
 #                memory it needs or not at all; the request of the settings for a new key, read once, only in a start
 #                that is to be sealed, with the boot partition and the EFI variables writable only while it runs; each of
 #                its 20 mutations must fail a check
+#   sbkeysettings (2.0) the Secure Boot key in the LibreELEC settings add-on (LibreELEC-settings-9795, with stand-ins
+#                for Kodi: sbkey_settings_test.py, which also reads the words of the request in the init of the tree and
+#                the results and the status of its hades-sb-renew): System > Seal > Secure Boot key, hidden where there
+#                is nothing to do and named after where a replacement is, its questions with "No" preselected and its
+#                lists with nothing preselected, its requests, what came of them and the notice at the start of Kodi, on
+#                the add-on of the recipe; each of its 7 mutations must fail a check, and the same with 9795 reversed
+#                must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -209,7 +216,7 @@
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
-#                                                              fsresize sbrenew
+#                                                              fsresize sbrenew sbkeysettings
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1140,4 +1147,32 @@ stage_sbrenew() {
   rg_rm $S "$T"
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew" "$@"
+# (2.0) the Secure Boot key in the LibreELEC settings add-on (LibreELEC-settings-9795, sbkey_settings_test.py), its
+# mutations, and the same with 9795 reversed, which must fail
+stage_sbkeysettings() {
+  local L v m S=$RG_W/sbkeysettings T=$RG_W/le-sbkeysettings I=packages/sysutils/busybox/scripts/init
+  local P=packages/sysutils/hades-secureboot/scripts/hades-sb-renew
+  rg_le_tree "$T" $I $P
+  rg_fresh $S/src
+  if [ ! -f "$T/$I" ] || [ ! -f "$T/$P" ]; then
+    rg_item sbkey-settings FAILED "no init or no hades-sb-renew at $REGRESS_LE_REF"; return 1
+  fi
+  addon_of_recipe $S/src sbkey-settings || return 1
+  L=$RG_W/logs/sbkey-settings.log
+  rg_log "$L" python3 -I -B "$HERE/sbkey_settings_test.py" $S/src "$T/$I" "$T/$P"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item sbkey-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in M1 M2 M3 M4 M5 M6 M7; do
+    if grep -a -q "^ok:   mutation $m caught" "$L"; then rg_item sbkey-settings.mut.$m PASSED "it fails as it must"
+    else rg_item sbkey-settings.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+  if addon_without $S/src 9795 $S/without; then
+    L=$RG_W/logs/sbkey-settings.without-9795.log
+    rg_log "$L" python3 -I -B "$HERE/sbkey_settings_test.py" $S/without "$T/$I" "$T/$P"
+    [ "$(rg_exit $L)" != 0 ] && rg_item sbkey-settings.without-9795 PASSED "it fails without 9795: $(rg_last $L | cut -c1-120)" ||
+      rg_item sbkey-settings.without-9795 FAILED "it passes without 9795"
+  else rg_item sbkey-settings.without-9795 FAILED "it does not reverse"; fi
+  rg_rm $S "$T"
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings" "$@"
