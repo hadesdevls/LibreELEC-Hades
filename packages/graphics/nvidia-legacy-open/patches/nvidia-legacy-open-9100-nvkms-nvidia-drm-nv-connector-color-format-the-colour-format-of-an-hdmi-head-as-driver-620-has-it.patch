@@ -1,0 +1,504 @@
+From 72fb89281ec3cb3586eb095551b5d27bd3c87384 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:32:09 +0000
+Subject: [PATCH 1/2] nvkms, nvidia-drm: NV_CONNECTOR_COLOR_FORMAT, the colour
+ format of an HDMI head, as driver 620 has it
+
+Driver 620 gives the HDMI connectors of nvidia-drm a property of its own,
+NV_CONNECTOR_COLOR_FORMAT ("auto", "RGB", "YCbCr422", "YCbCr444"), which
+asks NVKMS for the colour format of the head. This driver had none: a
+GeForce GTX 750, 900 or 10 or a TITAN V always sent the format that NVKMS
+chose by itself, and a client could not ask for YCbCr for a display that
+shows it better.
+
+nvidia-drm now has the property of driver 620, with its name, its values
+and the names of its values, on HDMI connectors only, as driver 620
+attaches it (not on a dual-mode DisplayPort connector), "auto" by default.
+Its value goes to the KAPI as colorFormat, the field of driver 620's KAPI,
+with the values of driver 620's NvKmsDpyAttributeRequestedColorFormatValue
+(added to nvkms-api-types.h; no ioctl structure carries them). A change of
+it is a mode set of the head in the KAPI (colorFormatChanged), as one of
+"dithering mode" or "max bpc" is, compared with the head's inherited
+configuration so that it follows a connector that moves to another head.
+
+The NVKMS of this release already takes a colour format per head in the
+request of a mode set, under the name it had before driver 620 renamed it
+(colorSpace and colorSpaceSpecified of NvKmsSetModeOneHeadRequest), with
+the rules of driver 620: the format is checked for each display of the
+head (nvDpyValidateColorSpace()), it is given a depth that the display and
+the GPU take (nvChooseCurrentColorSpaceAndRangeEvo(), from the EDID), only
+the depth is lowered where the mode needs it, and the mode set fails rather
+than send another format
+(AssignProposedModeSetColorSpaceAndColorRangeSpecified(),
+DowngradeColorSpaceAndBpcOneHead()). The KAPI turns the value of nvidia-drm
+into that request (nvHadesColorFormatToColorSpace() of nvkms-hades.h): RGB,
+YCbCr422 and YCbCr444 specified, with the value of the same number; "auto"
+not specified. Nothing of NVKMS changes, and with "auto" the request of the
+mode set is the one of before, byte for byte: colorSpaceSpecified stays
+FALSE as the KAPI zeroed it, and NVKMS chooses the format as it always did.
+A new state of a head starts with no format (UNKNOWN; 0 would ask for RGB),
+and a connector without the property is always "auto".
+
+What a GPU of this driver can send over HDMI: RGB and YCbCr 4:4:4 on all;
+YCbCr 4:2:2 on Pascal and Volta, not on Maxwell (hdmiYCbCr422MaxBpc 0 in
+the table of nvkms-hal.c), where a mode set with it fails; YCbCr only to a
+display whose EDID declares it. A format that a mode cannot carry fails the
+mode set at the atomic check (the KAPI makes the check a mode set of NVKMS
+with commit FALSE), as on driver 620: the client can set the mode again
+without it. With a format asked for, HDR in YCbCr 4:2:2 at 10 bpc
+(nvidia-legacy-open-9071) leaves the head as it is, as it does for any
+format that the client fixes. YCbCr goes out in limited range, as NVKMS
+always sends it.
+
+The Kodi of LibreELEC Hades finds the property by its name and the names of
+its values, as on driver 620: its setting "Colour format" now appears on
+these GPUs where the connector has the property, a format that a mode
+cannot carry goes out as "Automatic" in that mode, and its transport of
+Dolby Vision sets the property to "auto" and puts back what it found
+(nvidia-legacy-open-9101 refuses Dolby Vision in YCbCr).
+
+Host test (tools/regress/nvkms, stage colorformat, with the next change):
+from each value of the property to the request of NVKMS, "auto" byte for
+byte the request of before, values that the property or the KAPI does not
+have refused; 76 checks, and each rule changed by a mutant caught with its
+count of failed checks. The four modules build against Linux 7.4 with the
+image's compiler, with the warnings of the tree before the change and no
+other. Not tried on hardware.
+---
+ kernel-open/common/inc/nvkms-api-types.h      | 18 +++++
+ kernel-open/common/inc/nvkms-kapi.h           | 15 ++++
+ kernel-open/nvidia-drm/nvidia-drm-connector.c | 68 +++++++++++++++++++
+ kernel-open/nvidia-drm/nvidia-drm-connector.h | 14 ++++
+ kernel-open/nvidia-drm/nvidia-drm-crtc.c      |  7 ++
+ kernel-open/nvidia-drm/nvidia-drm-drv.c       | 22 ++++++
+ kernel-open/nvidia-drm/nvidia-drm-priv.h      |  2 +
+ src/nvidia-modeset/include/nvkms-hades.h      | 46 +++++++++++++
+ .../interface/nvkms-api-types.h               | 18 +++++
+ .../kapi/interface/nvkms-kapi.h               | 15 ++++
+ src/nvidia-modeset/kapi/src/nvkms-kapi.c      | 16 ++++-
+ 11 files changed, 240 insertions(+), 1 deletion(-)
+
+diff --git a/kernel-open/common/inc/nvkms-api-types.h b/kernel-open/common/inc/nvkms-api-types.h
+index d7a991a..1611e6b 100644
+--- a/kernel-open/common/inc/nvkms-api-types.h
++++ b/kernel-open/common/inc/nvkms-api-types.h
+@@ -807,4 +807,22 @@ struct NvKmsHdmiVsifMetadata {
+     NvU8 payload[NVKMS_HDMI_VSIF_METADATA_MAX_PAYLOAD_SIZE];
+ };
+ 
++/*
++ * Hades: the values of NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT of driver
++ * 620, with its names and numbers (nvkms-api-types.h of 620.85.02), for the
++ * colour format of a head that nvidia-drm gives the KAPI
++ * (NvKmsKapiHeadModeSetConfig.colorFormat, NV_CONNECTOR_COLOR_FORMAT). The
++ * first three have the numbers of NvKmsDpyAttributeRequestedColorSpaceValue
++ * of this release (nvkms-api.h); UNKNOWN asks for none. No ioctl structure
++ * carries them: the KAPI makes them the colorSpace of the head's
++ * NvKmsSetModeOneHeadRequest (nvHadesColorFormatToColorSpace() of
++ * nvkms-hades.h).
++ */
++enum NvKmsDpyAttributeRequestedColorFormatValue {
++    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB = 0,
++    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422 = 1,
++    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444 = 2,
++    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN = 3,
++};
++
+ #endif /* NVKMS_API_TYPES_H */
+diff --git a/kernel-open/common/inc/nvkms-kapi.h b/kernel-open/common/inc/nvkms-kapi.h
+index 30773aa..13f280f 100644
+--- a/kernel-open/common/inc/nvkms-kapi.h
++++ b/kernel-open/common/inc/nvkms-kapi.h
+@@ -472,6 +472,20 @@ struct NvKmsKapiHeadModeSetConfig {
+      */
+     NvBool hadesColorRangeLimited;
+ 
++    /*
++     * Hades: the colour format of the head, as the KAPI of driver 620 has it:
++     * a value of NvKmsDpyAttributeRequestedColorFormatValue
++     * (nvkms-api-types.h). NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN
++     * means "no preference": NVKMS chooses it as it does without one, and the
++     * request of the mode set is the one of before. RGB, YCbCr422 and YCbCr444
++     * ask NVKMS for that format, which it takes, at the depth that it chooses
++     * or that colorBpc fixes, or the mode set fails (KmsSetMode(),
++     * nvHadesColorFormatToColorSpace()). nvidia-drm sets it from the
++     * connector's NV_CONNECTOR_COLOR_FORMAT, and to UNKNOWN in a new state of
++     * a head. A change of it is a mode set (ApplyModeSetConfig()).
++     */
++    NvU32 colorFormat;
++
+     /*
+      * Hades: the content type that the AVI InfoFrame of this head says:
+      * DRM_MODE_CONTENT_TYPE_* (0 "No Data": NVKMS's own, none with Dolby
+@@ -507,6 +521,7 @@ struct NvKmsKapiHeadRequestedConfig {
+         NvBool colorBpcChanged        : 1;
+         NvBool hadesColorRangeChanged : 1; /* Hades: hadesColorRangeLimited */
+         NvBool hadesContentTypeChanged : 1; /* Hades: hadesContentType */
++        NvBool colorFormatChanged     : 1; /* Hades: colorFormat */
+         NvBool hdr10PlusVsifChanged   : 1;
+     } flags;
+ 
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-connector.c b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+index ca14944..d5ef104 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+@@ -358,6 +358,8 @@ nv_drm_connector_atomic_duplicate_state(struct drm_connector *connector)
+         nv_old_connector_state->hdmi_dv_low_latency;
+     nv_new_connector_state->hdmi_dv_hdmi14b =
+         nv_old_connector_state->hdmi_dv_hdmi14b;
++    nv_new_connector_state->color_format =
++        nv_old_connector_state->color_format;
+ 
+     return &nv_new_connector_state->base;
+ }
+@@ -435,6 +437,15 @@ static int nv_drm_connector_atomic_set_property(
+         return 0;
+     }
+ 
++    /* Hades: NV_CONNECTOR_COLOR_FORMAT (nvidia-drm-drv.c) */
++    if (property == nv_dev->nv_connector_color_format_property) {
++        if (val > NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr444) {
++            return -EINVAL;
++        }
++        nv_connector_state->color_format = val;
++        return 0;
++    }
++
+     /* "max bpc" and the other standard properties: DRM's core */
+     return -EINVAL;
+ }
+@@ -476,6 +487,11 @@ static int nv_drm_connector_atomic_get_property(
+         return 0;
+     }
+ 
++    if (property == nv_dev->nv_connector_color_format_property) {
++        *val = nv_connector_state->color_format;
++        return 0;
++    }
++
+     return -EINVAL;
+ }
+ 
+@@ -874,6 +890,32 @@ static enum NvKmsKapiDitheringMode nv_drm_connector_kapi_dithering(
+     }
+ }
+ 
++/*
++ * Hades: NV_CONNECTOR_COLOR_FORMAT in the KAPI (colorFormat), as the
++ * nvidia-drm of driver 620 translates it: "auto" is no preference (UNKNOWN),
++ * the others the format of that name. Returns 0, or -EINVAL for a value that
++ * the property does not have.
++ */
++static int nv_drm_connector_translate_color_format(enum nv_drm_connector_color_format fmt,
++                                                   NvU32 *nvkms_fmt)
++{
++    switch (fmt) {
++    case NV_DRM_CONNECTOR_COLOR_FORMAT_AUTO:
++        *nvkms_fmt = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
++        return 0;
++    case NV_DRM_CONNECTOR_COLOR_FORMAT_RGB:
++        *nvkms_fmt = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
++        return 0;
++    case NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr422:
++        *nvkms_fmt = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422;
++        return 0;
++    case NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr444:
++        *nvkms_fmt = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444;
++        return 0;
++    }
++    return -EINVAL;
++}
++
+ /*
+  * Hades: Dolby Vision Low-Latency over the RGB 8 bpc tunnel, as Hades' 615
+  * (nvidia-open-kernel-modules-9030). So that the AVI InfoFrame of YCbCr 4:2:2
+@@ -1145,6 +1187,25 @@ __nv_drm_connector_atomic_check(struct drm_connector *connector,
+             req_config->modeSetConfig.colorBpc = bpc;
+             req_config->flags.colorBpcChanged = NV_TRUE;
+         }
++
++        /*
++         * NV_CONNECTOR_COLOR_FORMAT, as driver 620 takes it (KAPI
++         * colorFormat): "auto", which every connector without the property
++         * has, asks for no format
++         */
++        {
++            NvU32 format;
++            int ret = nv_drm_connector_translate_color_format(
++                nv_new_connector_state->color_format, &format);
++
++            if (ret != 0) {
++                return ret;
++            }
++            if (req_config->modeSetConfig.colorFormat != format) {
++                req_config->modeSetConfig.colorFormat = format;
++                req_config->flags.colorFormatChanged = NV_TRUE;
++            }
++        }
+     }
+ 
+ #if NV_DRM_HADES_BROADCAST_RGB
+@@ -1426,6 +1487,13 @@ nv_drm_connector_new(struct drm_device *dev,
+         drm_object_attach_property(&nv_connector->base.base,
+                                    nv_dev->nv_connector_dithering_mode_property,
+                                    NV_DRM_DITHERING_MODE_AUTO);
++        /*
++         * Hades: NV_CONNECTOR_COLOR_FORMAT, on HDMI connectors only, as driver
++         * 620 attaches it (not on a dual-mode DisplayPort connector)
++         */
++        drm_object_attach_property(&nv_connector->base.base,
++                                   nv_dev->nv_connector_color_format_property,
++                                   NV_DRM_CONNECTOR_COLOR_FORMAT_AUTO);
+         /* Hades: Dolby Vision Low-Latency over the RGB 8 bpc tunnel */
+         drm_object_attach_property(&nv_connector->base.base,
+                                    nv_dev->nv_connector_hdmi_dv_low_latency_property,
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-connector.h b/kernel-open/nvidia-drm/nvidia-drm-connector.h
+index 19ad4f6..6be8c6a 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.h
+@@ -134,6 +134,18 @@ enum nv_drm_dithering_mode {
+     NV_DRM_DITHERING_MODE_MAX
+ };
+ 
++/*
++ * Hades: the values of NV_CONNECTOR_COLOR_FORMAT, those of the nvidia-drm of
++ * driver 620 (nvidia-drm-priv.h of 620.85.02), with its names
++ * (nvidia-drm-drv.c): "auto", "RGB", "YCbCr422" and "YCbCr444".
++ */
++enum nv_drm_connector_color_format {
++    NV_DRM_CONNECTOR_COLOR_FORMAT_AUTO = 0,
++    NV_DRM_CONNECTOR_COLOR_FORMAT_RGB,
++    NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr422,
++    NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr444,
++};
++
+ /* Initial value of the "max bpc" property: let the driver choose. */
+ #define NV_DRM_MAX_BPC_DEFAULT 12
+ 
+@@ -201,6 +213,8 @@ struct nv_drm_connector_state {
+     bool hdmi_dv_low_latency;
+     /* Hades: NV_HDMI_DV_HDMI14B */
+     bool hdmi_dv_hdmi14b;
++    /* Hades: NV_CONNECTOR_COLOR_FORMAT */
++    enum nv_drm_connector_color_format color_format;
+ };
+ 
+ static inline struct nv_drm_connector_state *to_nv_drm_connector_state(
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-crtc.c b/kernel-open/nvidia-drm/nvidia-drm-crtc.c
+index db6dc2b..66446ea 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-crtc.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-crtc.c
+@@ -2300,6 +2300,13 @@ static inline struct nv_drm_crtc_state *nv_drm_crtc_state_alloc(void)
+     }
+ 
+     nv_state->req_config.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
++    /*
++     * Hades: no colour format until a connector of the head gives its own
++     * (NV_CONNECTOR_COLOR_FORMAT, __nv_drm_connector_atomic_check()): 0 would
++     * ask NVKMS for RGB
++     */
++    nv_state->req_config.modeSetConfig.colorFormat =
++        NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+     for (i = 0; i < ARRAY_SIZE(nv_state->req_config.layerRequestedConfig); i++) {
+         plane_config_clear(&nv_state->req_config.layerRequestedConfig[i].config);
+     }
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-drv.c b/kernel-open/nvidia-drm/nvidia-drm-drv.c
+index 92b3375..6d02b1b 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-drv.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-drv.c
+@@ -687,6 +687,28 @@ static int nv_drm_create_properties(struct nv_drm_device *nv_dev)
+         }
+     }
+ 
++    /*
++     * Hades: NV_CONNECTOR_COLOR_FORMAT, the colour format of an HDMI head,
++     * with the name, values and names of values of driver 620's
++     * (nvidia-drm-connector.c, KAPI colorFormat)
++     */
++    {
++        static const struct drm_prop_enum_list color_format_enum_list[] = {
++            { NV_DRM_CONNECTOR_COLOR_FORMAT_AUTO,     "auto" },
++            { NV_DRM_CONNECTOR_COLOR_FORMAT_RGB,      "RGB" },
++            { NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr422, "YCbCr422" },
++            { NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr444, "YCbCr444" },
++        };
++
++        nv_dev->nv_connector_color_format_property =
++            drm_property_create_enum(nv_dev->dev, 0, "NV_CONNECTOR_COLOR_FORMAT",
++                                     color_format_enum_list,
++                                     ARRAY_SIZE(color_format_enum_list));
++        if (nv_dev->nv_connector_color_format_property == NULL) {
++            return -ENOMEM;
++        }
++    }
++
+     nv_dev->nv_connector_hdmi_vsif_metadata_property =
+         drm_property_create(nv_dev->dev, DRM_MODE_PROP_BLOB,
+                             "NV_HDMI_VSIF_METADATA", 0);
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-priv.h b/kernel-open/nvidia-drm/nvidia-drm-priv.h
+index 2433fcd..3ad4601 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-priv.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-priv.h
+@@ -185,6 +185,8 @@ struct nv_drm_device {
+ 
+     /* Hades: the HDMI connector properties (nvidia-drm-connector.h) */
+     struct drm_property *nv_connector_dithering_mode_property;
++    /* Hades: NV_CONNECTOR_COLOR_FORMAT (nvidia-drm-drv.c) */
++    struct drm_property *nv_connector_color_format_property;
+     struct drm_property *nv_connector_hdmi_vsif_metadata_property;
+     struct drm_property *nv_connector_max_bpc_property;
+     struct drm_property *nv_connector_dual_mode_tmds_property;
+diff --git a/src/nvidia-modeset/include/nvkms-hades.h b/src/nvidia-modeset/include/nvkms-hades.h
+index 79cb43f..4274a2c 100644
+--- a/src/nvidia-modeset/include/nvkms-hades.h
++++ b/src/nvidia-modeset/include/nvkms-hades.h
+@@ -1132,6 +1132,52 @@ static inline NvBool nvHadesHdrWantsYCbCr422(NvBool enabled,
+            hdmiSink && !hdmi10BpcRgb && yuv2020 && (yuv422MaxBpc >= 10);
+ }
+ 
++/*
++ * Hades: the colour format that nvidia-drm asks for a head (the KAPI's
++ * colorFormat, from NV_CONNECTOR_COLOR_FORMAT: a value of
++ * NvKmsDpyAttributeRequestedColorFormatValue, as driver 620 has it) in the
++ * request of its mode set (colorSpace and colorSpaceSpecified of
++ * NvKmsSetModeOneHeadRequest):
++ *  - RGB, YCbCr422 and YCbCr444: specified, with the value of this release of
++ *    the same name. NVKMS takes it where the display and the GPU can carry it
++ *    (nvDpyValidateColorSpace(): no YCbCr 4:2:2 over HDMI on Maxwell, whose
++ *    hdmiYCbCr422MaxBpc is 0; nvChooseCurrentColorSpaceAndRangeEvo() from the
++ *    EDID), lowering only the depth where the mode needs it, and otherwise
++ *    fails the mode set rather than sending another format
++ *    (AssignProposedModeSetColorSpaceAndColorRangeSpecified(),
++ *    DowngradeColorSpaceAndBpcOneHead()), as driver 620 refuses it;
++ *  - UNKNOWN ("auto"): not specified, with the values of the request that
++ *    NvKmsKapiRequestedModeSetConfigToKms() zeroed (FALSE and RGB, 0), so that
++ *    the request is the one of before, byte for byte;
++ *  - any other value: refused (FALSE), never passed on to NVKMS, which shifts
++ *    a bit by the value (nvDpyValidateColorSpace()).
++ */
++static inline NvBool nvHadesColorFormatToColorSpace(
++    NvU32 colorFormat,
++    NvBool *pSpecified,
++    enum NvKmsDpyAttributeRequestedColorSpaceValue *pColorSpace)
++{
++    switch (colorFormat) {
++    case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB:
++        *pSpecified = NV_TRUE;
++        *pColorSpace = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_RGB;
++        return NV_TRUE;
++    case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422:
++        *pSpecified = NV_TRUE;
++        *pColorSpace = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr422;
++        return NV_TRUE;
++    case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444:
++        *pSpecified = NV_TRUE;
++        *pColorSpace = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr444;
++        return NV_TRUE;
++    case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN:
++        *pSpecified = NV_FALSE;
++        *pColorSpace = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_RGB;
++        return NV_TRUE;
++    }
++    return NV_FALSE;
++}
++
+ /*
+  * Hades: the bytes of the EDID that NVKMS keeps of the length bytes that RM read: PatchAndParseEdid()
+  * cuts the buffer to the size that the parse counted (parsedSize, NVT_EDID_ACTUAL_SIZE()), and this
+diff --git a/src/nvidia-modeset/interface/nvkms-api-types.h b/src/nvidia-modeset/interface/nvkms-api-types.h
+index d7a991a..1611e6b 100644
+--- a/src/nvidia-modeset/interface/nvkms-api-types.h
++++ b/src/nvidia-modeset/interface/nvkms-api-types.h
+@@ -807,4 +807,22 @@ struct NvKmsHdmiVsifMetadata {
+     NvU8 payload[NVKMS_HDMI_VSIF_METADATA_MAX_PAYLOAD_SIZE];
+ };
+ 
++/*
++ * Hades: the values of NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT of driver
++ * 620, with its names and numbers (nvkms-api-types.h of 620.85.02), for the
++ * colour format of a head that nvidia-drm gives the KAPI
++ * (NvKmsKapiHeadModeSetConfig.colorFormat, NV_CONNECTOR_COLOR_FORMAT). The
++ * first three have the numbers of NvKmsDpyAttributeRequestedColorSpaceValue
++ * of this release (nvkms-api.h); UNKNOWN asks for none. No ioctl structure
++ * carries them: the KAPI makes them the colorSpace of the head's
++ * NvKmsSetModeOneHeadRequest (nvHadesColorFormatToColorSpace() of
++ * nvkms-hades.h).
++ */
++enum NvKmsDpyAttributeRequestedColorFormatValue {
++    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB = 0,
++    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422 = 1,
++    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444 = 2,
++    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN = 3,
++};
++
+ #endif /* NVKMS_API_TYPES_H */
+diff --git a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+index 30773aa..13f280f 100644
+--- a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
++++ b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+@@ -472,6 +472,20 @@ struct NvKmsKapiHeadModeSetConfig {
+      */
+     NvBool hadesColorRangeLimited;
+ 
++    /*
++     * Hades: the colour format of the head, as the KAPI of driver 620 has it:
++     * a value of NvKmsDpyAttributeRequestedColorFormatValue
++     * (nvkms-api-types.h). NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN
++     * means "no preference": NVKMS chooses it as it does without one, and the
++     * request of the mode set is the one of before. RGB, YCbCr422 and YCbCr444
++     * ask NVKMS for that format, which it takes, at the depth that it chooses
++     * or that colorBpc fixes, or the mode set fails (KmsSetMode(),
++     * nvHadesColorFormatToColorSpace()). nvidia-drm sets it from the
++     * connector's NV_CONNECTOR_COLOR_FORMAT, and to UNKNOWN in a new state of
++     * a head. A change of it is a mode set (ApplyModeSetConfig()).
++     */
++    NvU32 colorFormat;
++
+     /*
+      * Hades: the content type that the AVI InfoFrame of this head says:
+      * DRM_MODE_CONTENT_TYPE_* (0 "No Data": NVKMS's own, none with Dolby
+@@ -507,6 +521,7 @@ struct NvKmsKapiHeadRequestedConfig {
+         NvBool colorBpcChanged        : 1;
+         NvBool hadesColorRangeChanged : 1; /* Hades: hadesColorRangeLimited */
+         NvBool hadesContentTypeChanged : 1; /* Hades: hadesContentType */
++        NvBool colorFormatChanged     : 1; /* Hades: colorFormat */
+         NvBool hdr10PlusVsifChanged   : 1;
+     } flags;
+ 
+diff --git a/src/nvidia-modeset/kapi/src/nvkms-kapi.c b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+index 009c092..b06bd04 100644
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -3647,6 +3647,19 @@ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
+             paramsHead->colorRangeSpecified = NV_TRUE;
+             paramsHead->colorRange = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED;
+         }
++
++        /*
++         * Hades: NV_CONNECTOR_COLOR_FORMAT of nvidia-drm, as driver 620 takes
++         * it (colorFormat). A format asked for is specified, and NVKMS takes
++         * it or fails the mode set; "auto" leaves colorSpace and
++         * colorSpaceSpecified as they were zeroed above, the request of
++         * before (nvHadesColorFormatToColorSpace()).
++         */
++        if (!nvHadesColorFormatToColorSpace(headModeSetConfig->colorFormat,
++                                            &paramsHead->colorSpaceSpecified,
++                                            &paramsHead->colorSpace)) {
++            return NV_FALSE;
++        }
+     }
+ 
+     return NV_TRUE;
+@@ -4190,7 +4203,8 @@ static NvBool ApplyModeSetConfig(
+             headRequestedConfig->flags.ditheringChanged    ||
+             headRequestedConfig->flags.colorBpcChanged ||
+             headRequestedConfig->flags.hadesColorRangeChanged ||
+-            headRequestedConfig->flags.hadesContentTypeChanged;
++            headRequestedConfig->flags.hadesContentTypeChanged ||
++            headRequestedConfig->flags.colorFormatChanged;
+ 
+         /*
+          * NVKMS flip ioctl could not validate flip configuration for an
+-- 
+2.53.0
+

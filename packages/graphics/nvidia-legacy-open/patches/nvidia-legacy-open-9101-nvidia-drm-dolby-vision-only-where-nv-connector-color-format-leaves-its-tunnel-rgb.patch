@@ -1,0 +1,125 @@
+From f921706c26e0b2c9d93fd3ed7c40efcd66e20f83 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:32:09 +0000
+Subject: [PATCH 2/2] nvidia-drm: Dolby Vision only where
+ NV_CONNECTOR_COLOR_FORMAT leaves its tunnel RGB
+
+The tunnel of Dolby Vision is RGB at 8 bpc, bit for bit, in Standard,
+Low-Latency and the signalling of HDMI 1.4b alike. NV_CONNECTOR_COLOR_FORMAT
+(nvidia-legacy-open-9100) asks NVKMS for a format whatever the tunnel
+needs, and it stays on the connector until a client changes it: a value of
+it that another program left there (YCbCr444, say) would send the tunnel in
+YCbCr to a display that reads it as Dolby Vision. The Kodi of LibreELEC
+Hades sets it to "auto" for the tunnel, but the driver does not count on
+its clients for that.
+
+As the nvidia-drm of driver 620 of Hades does
+(nvidia-open-kernel-modules-9062), a connector state that carries Dolby
+Vision (the Dolby VSIF, the one of HDMI 1.4b, NV_HDMI_DV_LOW_LATENCY or
+NV_HDMI_DV_HDMI14B: nv_drm_connector_state_has_dolby_vision(), now built
+whatever the kernel's "Broadcast RGB") is now taken only with
+NV_CONNECTOR_COLOR_FORMAT "auto" or RGB, and refused otherwise, with the
+reason in the kernel's log ("[CONNECTOR:..] refused: Dolby Vision needs
+NV_CONNECTOR_COLOR_FORMAT "auto" or RGB"). A refused commit leaves the
+output as it was, and Kodi's transport goes on without Dolby Vision. This
+driver has no NV_CONNECTOR_OUTPUT_BPC: the depth of the tunnel is that of
+"max bpc" 8, which the checks of Low-Latency and of HDMI 1.4b already ask
+for. A state without Dolby Vision is not looked at, and nothing changes
+where the property is "auto", which is what Kodi's transport sends.
+
+Host test (tools/regress/nvkms, stage colorformat): the check and the
+detection of Dolby Vision, taken from nvidia-drm-connector.c as they are,
+over seven connector states (four with Dolby Vision; none, HDR10+ and an
+HDMI 3D layout without) and the four values of the property; mutants that
+take YCbCr, refuse RGB or "auto", or refuse a state without Dolby Vision,
+each caught with its count of failed checks. The four modules build
+against Linux 7.4 with the image's compiler, with the warnings of the tree
+before the change and no other. Not tried on hardware.
+---
+ kernel-open/nvidia-drm/nvidia-drm-connector.c | 51 ++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-connector.c b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+index d5ef104..3714504 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+@@ -1027,13 +1027,13 @@ static int nv_drm_connector_check_dv_hdmi14b(bool hdmi14b,
+     return 0;
+ }
+ 
+-#if NV_DRM_HADES_BROADCAST_RGB
+ /*
+  * Hades: the connector state carries Dolby Vision: the Dolby VSIF of the
+  * tunnel (IEEE OUI 00-D0-46 first: Standard or Low-Latency), the signalling
+  * of HDMI 1.4b (nv_drm_vsif_is_dolby_hdmi14b()), or a property that goes with
+  * them. "Broadcast RGB" does not make the head of such a state limited range:
+- * the tunnel goes out bit for bit, in full range.
++ * the tunnel goes out bit for bit, in full range; and NV_CONNECTOR_COLOR_FORMAT
++ * leaves it RGB (nv_drm_connector_check_dv_output()).
+  */
+ static bool nv_drm_connector_state_has_dolby_vision(
+     const struct nv_drm_connector_state *s)
+@@ -1052,6 +1052,36 @@ static bool nv_drm_connector_state_has_dolby_vision(
+            nv_drm_vsif_is_dolby_hdmi14b(p, blob->length);
+ }
+ 
++/*
++ * Hades: the tunnel of Dolby Vision is RGB at 8 bpc, bit for bit (Standard,
++ * Low-Latency and the signalling of HDMI 1.4b alike). NV_CONNECTOR_COLOR_FORMAT
++ * asks NVKMS for a format whatever the tunnel needs: a value of it that a
++ * client left on the connector would send the tunnel in YCbCr to a display
++ * that reads it as Dolby Vision. A connector state that carries Dolby Vision
++ * is taken only with NV_CONNECTOR_COLOR_FORMAT "auto" or RGB, and refused
++ * otherwise, as the nvidia-drm of driver 620 refuses it
++ * (nvidia-open-kernel-modules-9062; this driver has no NV_CONNECTOR_OUTPUT_BPC,
++ * and "max bpc" gives the depth of the tunnel), and as the checks of
++ * Low-Latency and of HDMI 1.4b refuse a state whose AVI InfoFrame would not
++ * describe the tunnel. Nothing changes for a state without Dolby Vision.
++ * Returns 0 or -EINVAL.
++ */
++static int nv_drm_connector_check_dv_output(bool dolby_vision,
++                                            enum nv_drm_connector_color_format format,
++                                            const char **why)
++{
++    if (!dolby_vision) {
++        return 0;
++    }
++    if ((format != NV_DRM_CONNECTOR_COLOR_FORMAT_AUTO) &&
++        (format != NV_DRM_CONNECTOR_COLOR_FORMAT_RGB)) {
++        *why = "Dolby Vision needs NV_CONNECTOR_COLOR_FORMAT \"auto\" or RGB";
++        return -EINVAL;
++    }
++    return 0;
++}
++
++#if NV_DRM_HADES_BROADCAST_RGB
+ /*
+  * Hades: "Broadcast RGB" (DRM's standard property, as i915 and amdgpu have
+  * it). "Limited 16:235" drives the head in limited range: NVKMS compresses
+@@ -1298,6 +1328,23 @@ __nv_drm_connector_atomic_check(struct drm_connector *connector,
+         }
+     }
+ 
++    /* Hades: Dolby Vision in the format of its tunnel (above) */
++    {
++        const struct nv_drm_connector_state *nv_new_connector_state =
++            to_nv_drm_connector_state_const(new_connector_state);
++        const char *why = NULL;
++        int ret = nv_drm_connector_check_dv_output(
++            nv_drm_connector_state_has_dolby_vision(nv_new_connector_state),
++            nv_new_connector_state->color_format,
++            &why);
++
++        if (ret != 0) {
++            NV_DRM_DEV_LOG_INFO(nv_dev, "[CONNECTOR:%d:%s] refused: %s",
++                                connector->base.id, connector->name, why);
++            return ret;
++        }
++    }
++
+     /*
+      * Override metadata for the entire head instead of allowing NVKMS to derive
+      * it from the layers' metadata.
+-- 
+2.53.0
+
