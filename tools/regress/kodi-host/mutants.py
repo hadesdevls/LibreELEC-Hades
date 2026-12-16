@@ -3492,4 +3492,77 @@ MUTANTS = [
       [('  if (converterApplies && !dual.other)\n', '  if (converterApplies)\n')], {'dvconverter': '-'}),
     m('dvdualmode-other-unset', G + 'drm/DVDualMode.h',
       [('  offer.other = adaptor == Adaptor::OTHER;\n', '  offer.other = false;\n')], {'dvconverter': '-'}),
+    # (2.0, issue #57: in the source, output/declares_src.py) what the display declares, published for every skin
+    # from Kodi's start and again after each hot-plug event, each new output and each test kept, every key set, the
+    # player information leaving them alone; the test of a converter: its setting, action, question and strings
+    m('declares-src-not-published', EGLES,
+      [('  // Hades: ... and what the display declares, for every skin (hades.tv.*)\n  PublishDisplayDeclares();\n', '')],
+      {'declares_src': 1}),
+    m('declares-src-converterdv-missing', EGLES, [('"hades.tv.converter", "hades.tv.converterdv"};', '"hades.tv.converter"};')],
+      {'declares_src': 1}),
+    m('declares-src-stale-kept', EGLES,
+      [('    home->SetProperty(key, it == keys.end() ? std::string() : it->second);\n',
+        '    if (it != keys.end())\n      home->SetProperty(key, it->second);\n')], {'declares_src': 1}),
+    m('declares-src-display-change-missed', EGLES,
+      [('  if (generation == m_declaresPublishedGen && display == m_declaresPublishedDisplay)\n',
+        '  if (generation == m_declaresPublishedGen)\n')], {'declares_src': 1}),
+    m('declares-src-player-info-sets', EGLES,
+      [('      {"hades.out.display", ""},\n', '      {"hades.tv.hdr", ""},\n      {"hades.out.display", ""},\n')],
+      {'declares_src': 1}),
+    m('declares-src-start-unpublished', G + 'WinSystemGbm.h', [('m_displayDeclaresGen{1};', 'm_displayDeclaresGen{0};')],
+      {'declares_src': 1}),
+    m('declares-src-hotplug-not-counted', WSG,
+      [('  // event changed\n  m_displayDeclaresGen.fetch_add(1, std::memory_order_acq_rel);\n', '  // event changed\n')],
+      {'declares_src': 1}),
+    m('declares-src-hotplug-converter-not-read', WSG,
+      [('  // is, what its user found of it with this display)\n  RefreshDVConverter(*connector, false);\n',
+        '  // is, what its user found of it with this display)\n')], {'declares_src': 1}),
+    m('declares-src-new-output-not-counted', WSG,
+      [('  // Hades: ... and what the display declares is published again for skins (hades.tv.*)\n'
+        '  m_displayDeclaresGen.fetch_add(1, std::memory_order_acq_rel);\n', '')], {'declares_src': 1}),
+    m('declares-src-test-kept-not-counted', WSG,
+      [('  // (what skins are told of it may have changed: hades.tv.converter, hades.tv.converterdv)\n'
+        '  m_displayDeclaresGen.fetch_add(1, std::memory_order_acq_rel);\n', '')], {'declares_src': 1}),
+    m('declares-src-converter-display-not-edid', WSG,
+      [('    m_displayEdid = edid;\n    SetDVConverterDisplay(edid);\n', '    m_displayEdid = edid;\n')], {'declares_src': 1}),
+    m('declares-src-test-for-everyone', 'system/settings/settings.xml',
+      [('help="60701">\n        <requirement>\n          <and>\n            <condition>HAVE_GBM</condition>\n'
+        '            <condition>HAS_GLES</condition>\n          </and>\n        </requirement>\n        <level>3</level>\n',
+        'help="60701">\n        <requirement>\n          <and>\n            <condition>HAVE_GBM</condition>\n'
+        '            <condition>HAS_GLES</condition>\n          </and>\n        </requirement>\n        <level>1</level>\n')],
+      {'declares_src': 1}),
+    m('declares-src-test-without-native', 'system/settings/settings.xml',
+      [('          <dependency type="enable" setting="videoscreen.hadesdvnative" operator="is">true</dependency>\n'
+        '          <dependency type="visible" on="property" name="supportsdvconverter"/>\n        </dependencies>\n'
+        '        <control type="button" format="action" />\n',
+        '          <dependency type="visible" on="property" name="supportsdvconverter"/>\n        </dependencies>\n'
+        '        <control type="button" format="action" />\n')], {'declares_src': 1}),
+    m('declares-src-action-does-nothing', 'xbmc/settings/DisplaySettings.cpp',
+      [('      winSystem->TestDVConverter();\n', '      (void)winSystem;\n')], {'declares_src': 1}),
+    m('declares-src-reset-unaccounted', 'xbmc/settings/DisplaySettings.cpp', [('    "videoscreen.hadesdvconvertertest",\n', '')],
+      {'declares_src': 1}),
+    m('declares-src-not-registered', 'xbmc/settings/Settings.cpp',
+      [('       CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS,\n       CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST});',
+        '       CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS});')], {'declares_src': 1}),
+    m('declares-src-refusal-skipped', WSG, [('  if (!refused.empty())\n', '  if (false && !refused.empty())\n')],
+      {'declares_src': 1}),
+    # (the question stays: it is not found, and with it neither the order of the trial and the answer nor the refusal
+    # before it)
+    m('declares-src-question-stays', WSG,
+      [('dismissed, CVariant{106}, CVariant{107}, 15000);', 'dismissed, CVariant{106}, CVariant{107}, 0);')],
+      {'declares_src': 3}),
+    m('declares-src-trial-outlives-answer', WSG,
+      [('  COutputHandover::SetConverterTrial(false);\n  m_dvConverterTrial = false;\n', '  m_dvConverterTrial = false;\n'),
+       ('  const bool works = DV_CONVERTER::TestConfirmed(native, yes, dismissed);\n',
+        '  const bool works = DV_CONVERTER::TestConfirmed(native, yes, dismissed);\n'
+        '  COutputHandover::SetConverterTrial(false);\n')], {'declares_src': 1}),
+    m('declares-src-yes-kept-unconfirmed', WSG, [('{id.key, display, works,', '{id.key, display, yes,')], {'declares_src': 1}),
+    m('declares-src-label-not-estuary', 'xbmc/settings/dialogs/GUIDialogSettingsBase.cpp',
+      [('  if (labelId >= 60700 && labelId <= 60701)\n', '  if (labelId >= 60700 && labelId <= 60700)\n')],
+      {'declares_src': 1}),
+    m('declares-src-estuary-english-missing', 'addons/skin.estuary/language/resource.language.en_gb/strings.po',
+      [('msgctxt "#57712"\n', 'msgctxt "#57713"\n')], {'declares_src': 1}),
+    m('declares-src-mexico-untranslated', 'addons/skin.estuary/language/resource.language.es_mx/strings.po',
+      [('msgid "Test Dolby Vision through this converter"\nmsgstr "Probar Dolby Vision a través de este conversor"\n',
+        'msgid "Test Dolby Vision through this converter"\nmsgstr ""\n')], {'declares_src': 1}),
 ]

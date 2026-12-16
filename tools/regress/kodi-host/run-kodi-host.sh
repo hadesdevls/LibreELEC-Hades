@@ -295,7 +295,9 @@
 #             the log and the skins are told, who the converter is (DVBRIDGE_DV_CONVERTER_ID of linux-9830), the tests
 #             that are kept and their file, when the test starts and what counts as a Yes (DVConverter.h), and a
 #             DisplayPort connector of amdgpu offered through either way in, or told why not (DVDualMode.h):
-#             output/dvconverter_test.cpp, with its mutants
+#             output/dvconverter_test.cpp; and in the source (output/declares_src.py), what the display declares
+#             for every skin (hades.tv.*, from Kodi's start and again after each hot-plug event) and the test's
+#             setting, action, question and strings; with their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -442,6 +444,7 @@ build() {
       dvahead|dvrepeatkeep|presentlag) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/${t}_test.cpp -o $D/t ;;
       dualmode|dualmode-table) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB -I $K/$GB/drm $S/output/dualmode_test.cpp -o $D/t ;;
       dvconverter) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/dvconverter_test.cpp -o $D/t ;;
+      declares_src) cp $S/output/declares_src.py $D/t ;;
       dvframetest|drmwake) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/${t}_test.cpp -o $D/t ;;
       dvframetest-old-rule|presentlag-old-rule) $CXX $SAN -DOLD_RULE $S/output/${t%-old-rule}_test.cpp -o $D/t ;;
       # (Hades: a 3D video and the bridge, Stereo3DVideo.h; -DOLD_RULE the rules before, which must fail)
@@ -924,7 +927,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     *) $D/t ;;
@@ -1045,6 +1048,7 @@ pass_re() {
     artcnn_src) echo '^ARTCNN-SRC PASSED$' ;;
     upscaler_src) echo '^UPSCALER-SRC PASSED$' ;;
     upscaledv_src) echo '^UPSCALEDV-SRC PASSED$' ;;
+    declares_src) echo '^DECLARES-SRC PASSED$' ;;
     upscaler_choice) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
     gainmap_src) echo '^GAINMAP-SRC PASSED$' ;;
@@ -1941,10 +1945,11 @@ stage_summary() {
 STAGES="$STAGES summary"
 
 # (2.0) Dolby Vision through a DisplayPort to HDMI converter or a passive dual-mode adaptor (issue #57):
-# DVConverter.h and DVDualMode.h (output/dvconverter_test.cpp), and their mutants
+# DVConverter.h and DVDualMode.h (output/dvconverter_test.cpp); what the display declares for skins and the test of
+# a converter, in the source (output/declares_src.py); and their mutants
 stage_converter() {
-  check dvconverter
-  mutants dvconverter
+  check dvconverter declares_src
+  mutants dvconverter declares_src
   mutants_clean
 }
 STAGES="$STAGES converter"
