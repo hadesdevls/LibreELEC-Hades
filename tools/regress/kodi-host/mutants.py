@@ -38,6 +38,7 @@ DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
 VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
 FM = 'xbmc/cores/VideoPlayer/FilmMemory.cpp'
+CROP = 'xbmc/cores/VideoPlayer/ContainerCrop.h'
 SAH = 'xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h'
 FPO, OWN = G + 'FramePackedOwn.h', G + 'OwnScanout.cpp'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
@@ -2757,6 +2758,29 @@ MUTANTS = [
     m('sceneahead-not-pq', SAH, [('!wanted || !pq || dualLayer || surfaces', '!wanted || dualLayer || surfaces')],
       {'scene_ahead': 6}),
     m('sceneahead-above-32', SAH, [(' || surfaces > SURFACES_MAX - MORE)', ')')], {'scene_ahead': 3}),
+    # (2.0) the part of the picture that a file says is shown (ContainerCrop.h, crop_test.cpp)
+    m('crop-left-for-top', CROP, [('  const uint32_t top{le32(0)};', '  const uint32_t top{le32(8)};'),
+                                  ('  const uint32_t left{le32(8)};', '  const uint32_t left{le32(0)};')],
+      {'crop': 5}),
+    m('crop-nothing-left-taken', CROP, [('static_cast<long long>(crop.left) + crop.right < width',
+                                         'static_cast<long long>(crop.left) + crop.right <= width')],
+      {'crop': 1}),
+    m('crop-aspect-of-whole', DMX,
+      [('              static_cast<double>(KODI::CONTAINER_CROP::ShownWidth(st->crop, st->iWidth)) /\n'
+        '              KODI::CONTAINER_CROP::ShownHeight(st->crop, st->iHeight);',
+        '              static_cast<double>(st->iWidth) / st->iHeight;')], {'crop': 1}),
+    m('crop-3d-taken', 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp',
+      [('      if (crop.Any() && !stereo)\n', '      if (crop.Any())\n')], {'crop': 1}),
+    m('crop-aspect-not-told', 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp',
+      [('      if (m_processInfo.GetVideoDAR() != aspect)\n        m_processInfo.SetVideoDAR(aspect);\n',
+        '')], {'crop': 1}),
+    m('crop-not-drawn', 'xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp',
+      [('    m_sourceRect.y1 = static_cast<float>(m_crop.top);\n', '')], {'crop': 1}),
+    m('crop-after-configure', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
+      [('  m_pRenderer->SetContainerCrop(m_pConfigPicture->crop); // (Hades: ContainerCrop.h)\n', '')],
+      {'crop': 1}),
+    m('crop-overlay-not-moved', 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp',
+      [('        state.y -= static_cast<float>(m_crop.top);\n', '')], {'crop': 1}),
     m('sceneahead-no-render-pictures', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp',
       [('      m_vaapiOutput.ReserveRenderPictures(NUM_RENDER_PICS + m_sceneAheadMore);\n', '')], {'scene_ahead': 2}),
 ]

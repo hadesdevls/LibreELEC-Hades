@@ -1,0 +1,681 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:49:30 +0000
+Subject: [PATCH] [Hades][VideoPlayer] The part of the picture a Matroska file
+ says is shown
+
+A Matroska video track can say that only a part of its coded picture is
+shown: its PixelCrop elements, which mkvmerge --cropping writes to take
+the black bars of a scope film off without coding the picture again.
+FFmpeg's demuxer gives them as the stream's side data
+AV_PKT_DATA_FRAME_CROPPING, and takes the shape of the pixels from the
+display size of the part; its decoders do not apply the crop (only the
+ffmpeg program does). Kodi showed the whole picture, bars and all.
+
+It now shows the part, in 2D:
+- the demuxer reads the crop (CDemuxStreamVideo::crop, ContainerCrop.h)
+  and gives the display aspect ratio of the part; a crop that leaves no
+  picture of the stream's size, or a number that is no crop of one, is
+  not taken, and kodi.log says which;
+- VideoPlayer gives each picture of the stream's size the crop and the
+  display size of the part (VideoPicture::crop), and a change of crop
+  configures the renderer again; kodi.log says it once for each stream;
+- the renderer draws the part as its source rectangle
+  (CBaseRenderer::ManageRenderArea()), which every way of drawing a
+  picture takes as it takes a zoom: Kodi's shaders, the bridge (native
+  Dolby Vision through the part shown, its conversions, the upscalers)
+  and captures. The zoom of the active area takes the part as the
+  whole, as the bars are already off;
+- a bitmap subtitle placed in the whole coded picture (a DVD's or a
+  Blu-ray's, by its absolute position) is moved with the part
+  (OVERLAY::CRenderer::SetContainerCrop()), so it stays on the picture;
+- the aspect ratio of the player's information (VideoPlayer.VideoAspect,
+  Player.Process(videodar)) is that of the part; its size there stays
+  that of the decoded picture.
+
+A 3D video (whose eyes share the coded picture) and a picture of another
+size than the stream said are shown whole, as before.
+
+For the viewer: a film cropped with mkvmerge --cropping is shown without
+its bars, at its shape, as other players show it. Files without a crop
+are shown as before.
+
+Tested: compiled with the flags of the image's build; host test
+crop_test (tools/regress, video stage) on the crop's reading, sizes,
+aspect ratios, render area, 3D, subtitles and the player's aspect ratio,
+failing on the old code; in a virtual machine, a 1920x1080 picture
+cropped by 140 rows at the top and at the bottom, with the image's Kodi
+and with this series, compared pixel by pixel with the same picture
+uncropped: before, the whole picture and an aspect ratio of 1.78; now
+the 800 rows of the part at the same place (two pixels one level apart),
+black above and below it, and an aspect ratio of 2.40. The picture
+uncropped is the same, pixel for pixel, with both.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   1 +
+ xbmc/cores/VideoPlayer/ContainerCrop.h        | 132 ++++++++++++++++++
+ .../DVDCodecs/Video/DVDVideoCodec.cpp         |   4 +-
+ .../DVDCodecs/Video/DVDVideoCodec.h           |   4 +
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h |   4 +
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  24 +++-
+ xbmc/cores/VideoPlayer/DVDStreamInfo.cpp      |   4 +
+ xbmc/cores/VideoPlayer/DVDStreamInfo.h        |   1 +
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  65 +++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h     |   5 +
+ .../VideoRenderers/ActiveAreaZoom.cpp         |   2 +-
+ .../VideoRenderers/ActiveAreaZoom.h           |   1 +
+ .../VideoRenderers/BaseRenderer.cpp           |  26 +++-
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |  12 ++
+ .../VideoRenderers/OverlayRenderer.cpp        |   8 ++
+ .../VideoRenderers/OverlayRenderer.h          |   8 ++
+ .../VideoRenderers/RenderManager.cpp          |   4 +
+ 17 files changed, 301 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/ContainerCrop.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 6d23fb81d4ab555246b7d860a2ec19ffd3a958dc..1ef5378ef236ac5a300a1b21ce04a6a875fc2941 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -39,6 +39,7 @@ set(HEADERS AudioSinkAE.h
+             DVDQueueLevel.h
+             DVDOverlayContainer.h
+             DVDResource.h
++            ContainerCrop.h
+             DVDStreamInfo.h
+             DeclaredFrameRate.h
+             DecoderDrain.h
+diff --git a/xbmc/cores/VideoPlayer/ContainerCrop.h b/xbmc/cores/VideoPlayer/ContainerCrop.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9821725dc849d1aca00a0bfeaef1b6366a85db06
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/ContainerCrop.h
+@@ -0,0 +1,132 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: the part of the coded picture that a file says is shown. Matroska has it as the PixelCrop
++// elements of a video track (mkvmerge --cropping writes them: the black bars of a scope film taken
++// off without coding the picture again), which FFmpeg's demuxer gives as the stream's side data
++// AV_PKT_DATA_FRAME_CROPPING: four little-endian 32-bit numbers, top, bottom, left and right
++// (matroska_parse_tracks() in libavformat/matroskadec.c). The display size of such a track is that
++// of the part shown: the demuxer takes the sample aspect ratio from it. FFmpeg's decoders do not
++// apply it (only the ffmpeg program does, in fftools/ffmpeg_demux.c), so the picture was shown
++// whole, bars and all (its pixels of the right shape).
++//
++// Kodi now shows the part: the demuxer reads it (CDemuxStreamVideo::crop) and gives the display
++// aspect ratio of the part; VideoPlayer gives each 2D picture the crop and the display size of the
++// part (VideoPicture::crop); the renderer draws the part as its source rectangle
++// (CBaseRenderer::ManageRenderArea()), which every way of drawing a picture takes as it takes a
++// zoom (native Dolby Vision through the part of the picture shown, DVBRIDGE::ViewGeometry(), the
++// conversions of the bridge, the upscalers, captures); a subtitle placed in the whole coded picture
++// is moved with it (OVERLAY::CRenderer::SetContainerCrop()). A 3D picture (whose eyes share the
++// coded picture) and a picture of another size than the stream said are shown whole, as before.
++
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++
++namespace KODI::CONTAINER_CROP
++{
++
++//! Pixels taken off each edge of the coded picture
++struct Crop
++{
++  int left{0};
++  int top{0};
++  int right{0};
++  int bottom{0};
++
++  constexpr bool Any() const { return left != 0 || top != 0 || right != 0 || bottom != 0; }
++  constexpr bool operator==(const Crop&) const = default;
++};
++
++//! A size in pixels
++struct Size
++{
++  int width{0};
++  int height{0};
++};
++
++//! Whether the crop leaves a picture of width x height: no edge below 0, a pixel left each way
++constexpr bool Leaves(const Crop& crop, int width, int height)
++{
++  return width > 0 && height > 0 && crop.left >= 0 && crop.top >= 0 && crop.right >= 0 &&
++         crop.bottom >= 0 && static_cast<long long>(crop.left) + crop.right < width &&
++         static_cast<long long>(crop.top) + crop.bottom < height;
++}
++
++//! The crop for a picture of width x height: as given where it leaves a picture of that size,
++//! none otherwise
++constexpr Crop For(const Crop& crop, int width, int height)
++{
++  return Leaves(crop, width, height) ? crop : Crop{};
++}
++
++//! The crop of AV_PKT_DATA_FRAME_CROPPING (data, size) for a stream of width x height: none where
++//! there is none, it is short, or it leaves no picture of that size
++inline Crop FromSideData(const uint8_t* data, size_t size, int width, int height)
++{
++  if (!data || size < 16)
++    return {};
++  const auto le32 = [data](size_t at)
++  {
++    return static_cast<uint32_t>(data[at]) | static_cast<uint32_t>(data[at + 1]) << 8 |
++           static_cast<uint32_t>(data[at + 2]) << 16 | static_cast<uint32_t>(data[at + 3]) << 24;
++  };
++  // (no coded picture is 65536 pixels wide or tall: a larger number is no crop of one)
++  constexpr uint32_t LIMIT{1u << 16};
++  const uint32_t top{le32(0)};
++  const uint32_t bottom{le32(4)};
++  const uint32_t left{le32(8)};
++  const uint32_t right{le32(12)};
++  if (top >= LIMIT || bottom >= LIMIT || left >= LIMIT || right >= LIMIT)
++    return {};
++  return For({static_cast<int>(left), static_cast<int>(top), static_cast<int>(right),
++              static_cast<int>(bottom)},
++             width, height);
++}
++
++//! The width and the height of the part shown of a picture of width x height
++constexpr int ShownWidth(const Crop& crop, int width)
++{
++  return width - crop.left - crop.right;
++}
++constexpr int ShownHeight(const Crop& crop, int height)
++{
++  return height - crop.top - crop.bottom;
++}
++
++//! The display size of the part shown at a display aspect ratio, as VideoPlayer fits a picture to
++//! one: its height shown and the width of the aspect ratio, or its width shown where that is wider
++inline Size ShownSizeAt(const Crop& crop, int width, int height, double aspect)
++{
++  const int w{ShownWidth(crop, width)};
++  const int h{ShownHeight(crop, height)};
++  if (aspect <= 0.0 || w <= 0 || h <= 0)
++    return {w, h};
++  Size size{static_cast<int>(std::lround(h * aspect)), h};
++  if (size.width > w)
++    size = {w, static_cast<int>(std::lround(w / aspect))};
++  return size;
++}
++
++//! The display size of the part shown of a picture of width x height whose display size whole is
++//! displayWidth x displayHeight (the pixels of the part have the shape of those of the whole)
++inline Size ShownDisplaySize(
++    const Crop& crop, int width, int height, int displayWidth, int displayHeight)
++{
++  if (!Leaves(crop, width, height) || displayWidth <= 0 || displayHeight <= 0)
++    return {displayWidth, displayHeight};
++  // the shape of a pixel: the display aspect ratio of the whole over the ratio of its pixels
++  const double pixel{(static_cast<double>(displayWidth) / displayHeight) /
++                     (static_cast<double>(width) / height)};
++  return ShownSizeAt(crop, width, height,
++                     pixel * ShownWidth(crop, width) / ShownHeight(crop, height));
++}
++
++} // namespace KODI::CONTAINER_CROP
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index 959ba7b806ebf9a88f2b0e076af469373fbfa57e..322de5813eee630b132de26ceabc6b81c583dbb8 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -94,6 +94,7 @@ void VideoPicture::Reset()
+   iHeight = 0;
+   iDisplayWidth = 0;
+   iDisplayHeight = 0;
++  crop = {};
+ }
+ 
+ VideoPicture& VideoPicture::CopyRef(const VideoPicture &pic)
+@@ -138,7 +139,8 @@ bool VideoPicture::IsSameParams(const VideoPicture& pic) const
+ {
+   return this->iWidth == pic.iWidth && this->iHeight == pic.iHeight &&
+          this->iDisplayWidth == pic.iDisplayWidth && this->iDisplayHeight == pic.iDisplayHeight &&
+-         this->stereoMode == pic.stereoMode && this->color_primaries == pic.color_primaries &&
++         this->crop == pic.crop && this->stereoMode == pic.stereoMode &&
++         this->color_primaries == pic.color_primaries &&
+          this->color_transfer == pic.color_transfer && this->hdrType == pic.hdrType &&
+          CompareDisplayMetadata(pic);
+ }
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index cff9f105a24e800087848b34fa5f91c44b9252ed..698e9027453cd8168db924d37730e6eb0a16374d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -11,6 +11,7 @@
+ #include "DVDResource.h"
+ #include "DVMetadataBuffer.h"
+ #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
++#include "cores/VideoPlayer/ContainerCrop.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+ #include "cores/VideoPlayer/Process/ProcessInfo.h"
+ 
+@@ -194,6 +195,9 @@ public:
+   unsigned int iHeight;
+   unsigned int iDisplayWidth;           //< width of the picture without black bars
+   unsigned int iDisplayHeight;          //< height of the picture without black bars
++  //! Hades: the part of the picture that the file says is shown, in 2D (ContainerCrop.h); the
++  //! display size is that of the part
++  KODI::CONTAINER_CROP::Crop crop;
+ 
+ private:
+   VideoPicture(VideoPicture const&) = default;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+index ef0607b70003b68631573b492d893ffb32055f68..e58bbf9290d6859f4d8339a6861f4718015e8609 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+@@ -10,6 +10,7 @@
+ 
+ #include "Interface/StreamInfo.h"
+ #include "cores/FFmpeg.h"
++#include "cores/VideoPlayer/ContainerCrop.h"
+ #include "cores/VideoPlayer/FieldCadence.h"
+ #include "utils/LanguageTag.h"
+ 
+@@ -184,6 +185,9 @@ public:
+   bool bVFR = false; // variable framerate
+   bool bPTSInvalid = false; // pts cannot be trusted (avi's).
+   bool bForcedAspect = false; // aspect is forced from container
++  //! Hades: the part of the picture that the file says is shown (ContainerCrop.h); fAspect is the
++  //! display aspect ratio of that part
++  KODI::CONTAINER_CROP::Crop crop;
+   int iOrientation = 0; // orientation of the video in degrees counter clockwise
+   int iBitsPerPixel = 0;
+   int iBitRate = 0;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index aa2f79c8a11b9c4626e7a9ffdee3d6f6e991871f..3c88b84669946cd86ab59a178a7920cfdef65566 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -4480,9 +4480,31 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+ 
+         st->iWidth = pStream->codecpar->width;
+         st->iHeight = pStream->codecpar->height;
++        // Hades: the part of the picture that the file says is shown (ContainerCrop.h: Matroska's
++        // PixelCrop), and the display aspect ratio of that part
++        if (const AVPacketSideData* cropping{av_packet_side_data_get(
++                pStream->codecpar->coded_side_data, pStream->codecpar->nb_coded_side_data,
++                AV_PKT_DATA_FRAME_CROPPING)})
++        {
++          st->crop = KODI::CONTAINER_CROP::FromSideData(cropping->data, cropping->size, st->iWidth,
++                                                        st->iHeight);
++          CLog::Log(LOGINFO,
++                    "CDVDDemuxFFmpeg::AddStream - stream {}: the file shows a part of the "
++                    "picture: {}",
++                    pStream->index,
++                    st->crop.Any()
++                        ? fmt::format("{}x{} of {}x{} (left {}, top {}, right {}, bottom {})",
++                                      KODI::CONTAINER_CROP::ShownWidth(st->crop, st->iWidth),
++                                      KODI::CONTAINER_CROP::ShownHeight(st->crop, st->iHeight),
++                                      st->iWidth, st->iHeight, st->crop.left, st->crop.top,
++                                      st->crop.right, st->crop.bottom)
++                        : std::string("not taken: it leaves no picture of the stream's size"));
++        }
+         st->fAspect = SelectAspect(pStream, st->bForcedAspect);
+         if (pStream->codecpar->height)
+-          st->fAspect *= (double)pStream->codecpar->width / pStream->codecpar->height;
++          st->fAspect *=
++              static_cast<double>(KODI::CONTAINER_CROP::ShownWidth(st->crop, st->iWidth)) /
++              KODI::CONTAINER_CROP::ShownHeight(st->crop, st->iHeight);
+         st->iOrientation = 0;
+         st->iBitsPerPixel = pStream->codecpar->bits_per_coded_sample;
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
+index 21cc7995921c31a2ec1e659dea659b73b0b84e25..d7ebcb97edb4864549dac59f21e3ecc3f14b5977 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
+@@ -68,6 +68,7 @@ void CDVDStreamInfo::Clear()
+   profile  = 0;
+   ptsinvalid = false;
+   forced_aspect = false;
++  crop = {};
+   bitsperpixel = 0;
+   hdrType = StreamHdrType::HDR_TYPE_NONE;
+   colorSpace = AVCOL_SPC_UNSPECIFIED;
+@@ -132,6 +133,7 @@ bool CDVDStreamInfo::Equal(const CDVDStreamInfo& right, int compare)
+   || profile != right.profile
+   || ptsinvalid != right.ptsinvalid
+   || forced_aspect != right.forced_aspect
++  || crop != right.crop
+   || bitsperpixel != right.bitsperpixel
+   || bitdepth != right.bitdepth
+   || vfr != right.vfr
+@@ -266,6 +268,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
+   profile  = right.profile;
+   ptsinvalid = right.ptsinvalid;
+   forced_aspect = right.forced_aspect;
++  crop = right.crop;
+   orientation = right.orientation;
+   bitsperpixel = right.bitsperpixel;
+   bitdepth = right.bitdepth;
+@@ -383,6 +386,7 @@ void CDVDStreamInfo::Assign(const CDemuxStream& right, bool withextradata)
+     vfr       = stream->bVFR;
+     ptsinvalid = stream->bPTSInvalid;
+     forced_aspect = stream->bForcedAspect;
++    crop = stream->crop;
+     orientation = stream->iOrientation;
+     bitsperpixel = stream->iBitsPerPixel;
+     bitdepth = stream->bitDepth;
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.h b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+index 0c436c6e1831a12cd933f7adda9b18102cf76ae6..d564123ec832afc4e2d22f2f7b08648f8df35d21 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+@@ -90,6 +90,7 @@ public:
+   int profile; // encoder profile of the stream reported by the decoder. used to qualify hw decoders.
+   bool ptsinvalid;  // pts cannot be trusted (avi's).
+   bool forced_aspect; // aspect is forced from container
++  KODI::CONTAINER_CROP::Crop crop; //!< Hades: CDemuxStreamVideo::crop (ContainerCrop.h)
+   int orientation; // orientation of the video in degrees counter clockwise
+   int bitsperpixel;
+   int bitdepth;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 50116829cdb2176ea9aa363f11b6bbcc16901b37..7da8050d9c8cd4a08d7be3a58fa764e20acf94f3 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -24,6 +24,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/MathUtils.h"
++#include "utils/Stereo3DVideo.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+@@ -235,6 +236,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
+   else
+     m_fForcedAspectRatio = 0.0f;
+   m_fullFrameEyeSaid = false;
++  m_cropSaid = false;
+ 
+   if (m_pVideoCodec && m_pVideoCodec->Reconfigure(hint))
+   {
+@@ -976,6 +978,69 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+                 m_picture.stereoMode, m_picture.iDisplayWidth, m_picture.iDisplayHeight);
+     }
+ 
++    // Hades: the part of the picture that the file says is shown (ContainerCrop.h), in 2D: the
++    // display size is that of the part (at the forced aspect ratio, which the demuxer gave for
++    // the part), and the renderer draws the part
++    m_picture.crop = {};
++    if (m_hints.crop.Any())
++    {
++      const int width{static_cast<int>(m_picture.iWidth)};
++      const int height{static_cast<int>(m_picture.iHeight)};
++      // (a picture of another size than the stream said: the crop is of the stream's pictures)
++      const bool sameSize{width == m_hints.width && height == m_hints.height};
++      const KODI::CONTAINER_CROP::Crop crop{
++          sameSize ? KODI::CONTAINER_CROP::For(m_hints.crop, width, height)
++                   : KODI::CONTAINER_CROP::Crop{}};
++      const bool stereo{KODI::UTILS::STEREO3D::IsStereo(m_picture.stereoMode)};
++      if (crop.Any() && !stereo)
++      {
++        const KODI::CONTAINER_CROP::Size size{
++            m_fForcedAspectRatio != 0.0f
++                ? KODI::CONTAINER_CROP::ShownSizeAt(crop, width, height, m_fForcedAspectRatio)
++                : KODI::CONTAINER_CROP::ShownDisplaySize(
++                      crop, width, height, static_cast<int>(m_picture.iDisplayWidth),
++                      static_cast<int>(m_picture.iDisplayHeight))};
++        m_picture.iDisplayWidth = static_cast<unsigned int>(size.width);
++        m_picture.iDisplayHeight = static_cast<unsigned int>(size.height);
++        m_picture.crop = crop;
++      }
++      if (!m_cropSaid)
++      {
++        m_cropSaid = true;
++        if (m_picture.crop.Any())
++          CLog::Log(LOGINFO,
++                    "CVideoPlayerVideo: the part of the picture that the file says is shown: "
++                    "{}x{} of {}x{}, displayed at {}x{}",
++                    KODI::CONTAINER_CROP::ShownWidth(crop, width),
++                    KODI::CONTAINER_CROP::ShownHeight(crop, height), width, height,
++                    m_picture.iDisplayWidth, m_picture.iDisplayHeight);
++        else
++          CLog::Log(LOGINFO,
++                    "CVideoPlayerVideo: the part of the picture that the file says is shown is "
++                    "not taken, the picture is shown whole: {}",
++                    stereo ? "the video is in 3D" : "the picture is not of the size of the stream");
++      }
++    }
++
++    // The aspect ratio of the player's information (VideoPlayer.VideoAspect,
++    // Player.Process(videodar)) is that of the part shown: the decoder gives it of the whole
++    // picture, and again only when it changes. The size there stays the decoded picture's.
++    if (m_picture.crop.Any() && m_picture.iDisplayHeight > 0)
++    {
++      const float aspect{static_cast<float>(m_picture.iDisplayWidth) /
++                         static_cast<float>(m_picture.iDisplayHeight)};
++      if (m_processInfo.GetVideoDAR() != aspect)
++        m_processInfo.SetVideoDAR(aspect);
++      m_cropAspectSet = true;
++    }
++    else if (m_cropAspectSet && m_picture.iDisplayHeight > 0)
++    {
++      // shown whole again: the aspect ratio of the whole picture
++      m_cropAspectSet = false;
++      m_processInfo.SetVideoDAR(static_cast<float>(m_picture.iDisplayWidth) /
++                                static_cast<float>(m_picture.iDisplayHeight));
++    }
++
+     // if frame has a pts (usually originating from demux packet), use that
+     if (m_picture.pts != DVD_NOPTS_VALUE)
+     {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index 5e0fc0119cc27ffb21cc22b53789d1a33de3e32c..4bfb3ed2f2f1846e7bb223b4c6afaf1863a5123f 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -149,6 +149,11 @@ protected:
+   //! Hades: the size of a full frame of two views was corrected (StereoEyeSize.h) and said in the
+   //! log, once a stream
+   bool m_fullFrameEyeSaid{false};
++  //! Hades: the crop of the file (ContainerCrop.h) was said in kodi.log, once a stream
++  bool m_cropSaid{false};
++  //! Hades: the aspect ratio of the player's information was set to that of the part shown
++  //! (ContainerCrop.h), and is set back when a picture is shown whole
++  bool m_cropAspectSet{false};
+   double m_seekDropBeforePts{DVD_NOPTS_VALUE};
+   int m_seekDroppedPictures{0};
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp
+index 9865bc522f979fb2ee675c01984970099f166c27..106f7c66e48e2ac09f3213ef6d68e9ac5af638ce 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp
+@@ -265,7 +265,7 @@ Why WhyOf(const char* off, const char* const* noData)
+     return Why::NO_DATA;
+   if (is(OFF_MEASURED))
+     return Why::MEASURED;
+-  if (is(OFF_WHOLE))
++  if (is(OFF_WHOLE) || is(OFF_CROPPED))
+     return Why::WHOLE;
+   if (is(OFF_SMALL))
+     return Why::SMALL;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h
+index a1ca8945ca890b902fe59453d2caff079506cd6f..d5c98e807c72dd49a04daa98412c1f81f0a0051b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h
+@@ -71,6 +71,7 @@ constexpr const char* OFF_SIZE = "the picture is not of the size its area was re
+ constexpr const char* OFF_3D = "the video is in 3D or rotated";
+ constexpr const char* OFF_VIEW_MODE = "the view mode is the user's";
+ constexpr const char* OFF_MENU = "a disc menu is shown";
++constexpr const char* OFF_CROPPED = "the file shows a part of the picture itself: its active area";
+ constexpr const char* OFF_NOT_LARGER =
+     "the screen shows the active area no larger than the whole picture";
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+index f35c094abdb4cbb6e49bb0ee53900a31706e354f..cc1a53475e0de010ebc27102859582f06293df6c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -262,6 +262,12 @@ void CBaseRenderer::CalculateFrameAspectRatio(unsigned int desired_width, unsign
+ {
+   m_sourceFrameRatio = (float)desired_width / desired_height;
+ 
++  // Hades: the display size of the part of the picture that the file says is shown
++  // (ContainerCrop.h) is the file's own: none of the corrections below for the sizes of DVD and
++  // VCD pictures, made for the whole picture
++  if (m_crop.Any())
++    return;
++
+   // Check whether mplayer has decided that the size of the video file should be changed
+   // This indicates either a scaling has taken place (which we didn't ask for) or it has
+   // found an aspect ratio parameter from the file, and is changing the frame size based
+@@ -328,6 +334,19 @@ void CBaseRenderer::ManageRenderArea()
+   m_sourceRect.x2 = (float)m_sourceWidth;
+   m_sourceRect.y2 = (float)m_sourceHeight;
+ 
++  // Hades: the part of the picture that the file says is shown (ContainerCrop.h), in 2D
++  m_cropShown = {};
++  if (m_crop.Any() && CONF_FLAGS_STEREO_MODE_MASK(m_iFlags) == 0 &&
++      KODI::CONTAINER_CROP::Leaves(m_crop, static_cast<int>(m_sourceWidth),
++                                   static_cast<int>(m_sourceHeight)))
++  {
++    m_cropShown = m_crop;
++    m_sourceRect.x1 = static_cast<float>(m_crop.left);
++    m_sourceRect.y1 = static_cast<float>(m_crop.top);
++    m_sourceRect.x2 = static_cast<float>(static_cast<int>(m_sourceWidth) - m_crop.right);
++    m_sourceRect.y2 = static_cast<float>(static_cast<int>(m_sourceHeight) - m_crop.bottom);
++  }
++
+   unsigned int stereo_mode  = CONF_FLAGS_STEREO_MODE_MASK(m_iFlags);
+   auto stereo_view = CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView();
+ 
+@@ -393,6 +412,8 @@ bool CBaseRenderer::ZoomToActiveArea(unsigned int stereoMode, float inputFrameRa
+   else if (zoom.width != static_cast<int>(m_sourceWidth) ||
+            zoom.height != static_cast<int>(m_sourceHeight))
+     off = ACTIVEAREA::OFF_SIZE;
++  else if (m_cropShown.Any())
++    off = ACTIVEAREA::OFF_CROPPED;
+   else if (stereoMode != 0 || m_renderOrientation != 0)
+     off = ACTIVEAREA::OFF_3D;
+   else if (m_videoSettings.m_ViewMode != ViewModeNormal || display.GetZoomAmount() != 1.0f ||
+@@ -597,7 +618,10 @@ void CBaseRenderer::SetViewMode(int viewMode)
+       newHeight = screenHeight;
+     }
+     // now work out the zoom amount so that no zoom is done
+-    CDisplaySettings::GetInstance().SetZoomAmount(m_sourceHeight / newHeight);
++    // (Hades: of the height shown, where the file shows a part of the picture, ContainerCrop.h)
++    const float shownHeight{static_cast<float>(
++        KODI::CONTAINER_CROP::ShownHeight(m_crop, static_cast<int>(m_sourceHeight)))};
++    CDisplaySettings::GetInstance().SetZoomAmount(shownHeight / newHeight);
+   }
+   else if (m_videoSettings.m_ViewMode == ViewModeCustom)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index 28176319b9a8562dd75218be19e60feecea0e209..b64c85662e08a1e48568dca025ed517ed01b2b4d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -15,6 +15,7 @@
+ #include "VideoShaders/ShaderFormats.h"
+ #include "cores/IPlayer.h"
+ #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
++#include "cores/VideoPlayer/ContainerCrop.h"
+ #include "utils/Geometry.h"
+ 
+ #include <string>
+@@ -147,6 +148,14 @@ public:
+     m_activeArea = zoom;
+     m_activeAreaMenu = menu;
+   }
++  /*!
++   * \brief Hades: the part of the picture that the file says is shown (ContainerCrop.h,
++   *        VideoPicture::crop), before Configure(): drawn as the source rectangle, in 2D
++   *        (ManageRenderArea())
++   */
++  void SetContainerCrop(const KODI::CONTAINER_CROP::Crop& crop) { m_crop = crop; }
++  //! Hades: the crop that the last place computed draws (none in 3D)
++  KODI::CONTAINER_CROP::Crop ContainerCropShown() const { return m_cropShown; }
+   //! Hades: the last place computed (ManageRenderArea()) is the zoom to the active area
+   bool ActiveAreaZoomed() const { return m_activeAreaOn; }
+ 
+@@ -230,6 +239,9 @@ protected:
+   CRect m_destRect;
+   CRect m_sourceRect;
+   CRect m_viewRect;
++  //! Hades: SetContainerCrop(), and ContainerCropShown()
++  KODI::CONTAINER_CROP::Crop m_crop;
++  KODI::CONTAINER_CROP::Crop m_cropShown;
+ 
+   // rendering flags
+   unsigned m_iFlags = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 0af1a04b1f589d4025f3bdb30c101477bf2c4e58..c39259add3a03585fae6ec74c48967c808a96f33 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -425,6 +425,14 @@ void CRenderer::GetRenderState(COverlay* o, SRenderState& state) const
+       float scale_x = m_rd.Width() / m_rs.Width();
+       float scale_y = m_rd.Height() / m_rs.Height();
+ 
++      // Hades: placed in the whole coded picture, of which the renderer draws the part that the
++      // file says is shown (SetContainerCrop())
++      if (o->m_pos == COverlay::POSITION_ABSOLUTE)
++      {
++        state.x -= static_cast<float>(m_crop.left);
++        state.y -= static_cast<float>(m_crop.top);
++      }
++
+       state.x *= scale_x;
+       state.y *= scale_y;
+       state.width *= scale_x;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index 48126891f2ea2ba9954ff3c6e7acb9fb0c548a9e..ddd064a4e9aced622552077008c1d38e5ae7e34b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -231,6 +231,12 @@ namespace OVERLAY {
+      *        (RepositionBitmapSubtitles())
+      */
+     void SetBitmapsKeptInView(bool keep) { m_bitmapsInView = keep; }
++    /*!
++     * \brief Hades: the part of the picture that the file says is shown and the renderer draws
++     *        (ContainerCrop.h, CBaseRenderer::ContainerCropShown()): an overlay placed in the whole
++     *        coded picture is moved with it
++     */
++    void SetContainerCrop(const KODI::CONTAINER_CROP::Crop& crop) { m_crop = crop; }
+     //! Hades: subtitles in the black bars (SubtitleBars.h): the setting, the bar under the picture,
+     //! and whether a menu of the disc is shown (nothing moves then); inPicture: they go inside the
+     //! picture, just above the bar (subtitles.hadesinpicture), not into it
+@@ -412,6 +418,8 @@ namespace OVERLAY {
+     bool m_bitmapPosition{false};
+     // Hades: bitmap subtitles are kept on the screen (SetBitmapsKeptInView())
+     bool m_bitmapsInView{false};
++    // Hades: SetContainerCrop()
++    KODI::CONTAINER_CROP::Crop m_crop;
+     // Hades: subtitles in the black bars (SetSubtitleBars()); the tallest group of lines of picture
+     // subtitles placed in the bar (the room of two lines: one line sits where the lower of two would);
+     // what kodi.log said last (a line where it changes)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 3a3f40ad9ad0376fe7ff44f49410b785414ea7a2..2cdde0b057949a96dd6154f36e7262afa9b60b40 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -272,6 +272,7 @@ bool CRenderManager::Configure()
+   }
+ 
+   m_pRenderer->SetVideoSettings(m_playerPort->GetVideoSettings());
++  m_pRenderer->SetContainerCrop(m_pConfigPicture->crop); // (Hades: ContainerCrop.h)
+   bool result = m_pRenderer->Configure(*m_pConfigPicture, m_fps, m_orientation);
+ #ifdef HAVE_DVBRIDGE
+   // Hades: the output of the video is set up, or could not be: a change of mode that waited for
+@@ -1025,6 +1026,7 @@ void CRenderManager::RenderWithoutPicture()
+     return;
+ 
+   CRect view(0, 0, static_cast<float>(gfx.GetWidth()), static_cast<float>(gfx.GetHeight()));
++  m_overlays.SetContainerCrop({});
+   m_overlays.SetVideoRect(view, view, view);
+   m_overlays.SetSubtitlePlaneOffset(std::nullopt);
+   m_overlays.Render(OVERLAY::CRenderer::NO_PICTURE);
+@@ -1156,6 +1158,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+     m_pRenderer->GetVideoRect(src, dst, view);
+     // Hades: ... and inside the band of a scope picture, where the projector shows one (SubtitleBand())
+     const bool band = SubtitleBand(view);
++    m_overlays.SetContainerCrop(m_pRenderer->ContainerCropShown()); // (Hades: ContainerCrop.h)
+     m_overlays.SetVideoRect(src, dst, view);
+     // Hades: subtitles in pictures stay on the screen while the picture is zoomed to its area
+     m_overlays.SetBitmapsKeptInView(m_pRenderer->ActiveAreaZoomed() || band);
+@@ -1211,6 +1214,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+     CRect src, dst, view;
+     m_pRenderer->GetVideoRect(src, dst, view);
+     const bool band = SubtitleBand(view);
++    m_overlays.SetContainerCrop(m_pRenderer->ContainerCropShown()); // (Hades: ContainerCrop.h)
+     m_overlays.SetVideoRect(src, dst, view);
+     m_overlays.SetBitmapsKeptInView(m_pRenderer->ActiveAreaZoomed() || band);
+     SubtitleBarsToOverlays();
