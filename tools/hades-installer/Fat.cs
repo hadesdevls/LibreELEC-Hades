@@ -98,7 +98,13 @@ namespace Hades.Installer
     sealed class SbSystem
     {
         public bool Known;                      // everything that the change needs was found, and is as it has to be
-        public string Why = "not read";
+        public string Why = "not read";         // in English, for the log
+        // The kind of a reason that the person can act on (SecureBoot.Cannot says it in their language), else null:
+        // Changed, the image was made to start with Secure Boot before (Name: the file that says so); Old, it is a
+        // LibreELEC Hades from before Secure Boot (no /secureboot, or no shimx64.efi and mmx64.efi in it).
+        public const string Changed = "changed", Old = "old";
+        public string Kind;
+        public string Name;
         public bool HasSecureDir;               // there is /secureboot with shimx64.efi and mmx64.efi
         public int ClusterBytes, FatCount, FatSectors;
         public long FatAt, RootAt, DataAt, PartitionSize;
@@ -156,6 +162,13 @@ namespace Hades.Installer
             failed = true;
             S.Known = false;
             S.Why = why;
+        }
+
+        // the image was made to start with Secure Boot before: name is the file that says so
+        void Changed(string name)
+        {
+            S.Kind = SbSystem.Changed;
+            S.Name = name;
         }
 
         // A piece of the image, from the offset "imageOffset" of it. Never throws.
@@ -327,7 +340,7 @@ namespace Hades.Installer
             List<DirEnt> root = SbDir.List(S.Root);
             DirEnt sec = SbDir.Find(root, "secureboot");
             // (an image with no /secureboot is not read further: nothing of it is collected)
-            if (sec == null || !sec.Folder) { S.Why = "the image has no /secureboot folder"; return; }
+            if (sec == null || !sec.Folder) { S.Why = "the image has no /secureboot folder"; S.Kind = SbSystem.Old; return; }
             secChain = ChainOf(sec, false);
             if (secChain == null) { Fail("the chain of /secureboot is broken"); return; }
             foreach (int c in secChain) Want(c);
@@ -336,7 +349,7 @@ namespace Hades.Installer
             DirEnt kernel = SbDir.Find(root, "KERNEL");
             if (efi == null || !efi.Folder) { Fail("the image has no /EFI folder"); return; }
             if (kernel == null || kernel.Folder) { Fail("the image has no /KERNEL file"); return; }
-            if (SbDir.Find(root, "HADES-SB.CER") != null) { Fail("the image has a HADES-SB.CER already"); return; }
+            if (SbDir.Find(root, "HADES-SB.CER") != null) { Changed("HADES-SB.CER"); Fail("the image has a HADES-SB.CER already"); return; }
             efiChain = ChainOf(efi, false);
             S.KernelChain = ChainOf(kernel, true);
             if (efiChain == null || S.KernelChain == null) { Fail("the chain of /EFI or of /KERNEL is broken"); return; }
@@ -352,7 +365,7 @@ namespace Hades.Installer
             shimEnt = SbDir.Find(list, "shimx64.efi");
             mmEnt = SbDir.Find(list, "mmx64.efi");
             if (shimEnt == null || shimEnt.Folder || shimEnt.Size < 4096 || mmEnt == null || mmEnt.Folder || mmEnt.Size < 4096)
-            { S.Why = "/secureboot does not have shimx64.efi and mmx64.efi"; if (!probe) Fail(S.Why); return; }
+            { S.Why = "/secureboot does not have shimx64.efi and mmx64.efi"; S.Kind = SbSystem.Old; if (!probe) Fail(S.Why); return; }
             S.HasSecureDir = true;
             if (probe) return;
             shimChain = ChainOf(shimEnt, true);
@@ -381,7 +394,7 @@ namespace Hades.Installer
             bootEnt = SbDir.Find(list, "bootx64.efi");
             if (bootEnt == null || bootEnt.Folder) { Fail("the image has no /EFI/BOOT/bootx64.efi"); return; }
             foreach (string n in new[] { "grubx64.efi", "mmx64.efi", "fbx64.efi" })
-                if (SbDir.Find(list, n) != null) { Fail("the image has /EFI/BOOT/" + n + " already"); return; }
+                if (SbDir.Find(list, n) != null) { Changed("/EFI/BOOT/" + n); Fail("the image has /EFI/BOOT/" + n + " already"); return; }
             S.Grub = bootEnt;
             S.GrubChain = ChainOf(bootEnt, true);
             if (S.GrubChain == null) { Fail("the chain of bootx64.efi is broken"); return; }
@@ -524,16 +537,32 @@ namespace Hades.Installer
             return bytes;
         }
 
+        // What the person is told when an image cannot start with Secure Boot (s: what the scan learned of it): a whole sentence
+        // where the reason is one they can act on, else that it cannot and that the log says why. The reason itself is in English,
+        // and goes to the log only (log: its path, Log.Where; null where none is open). The texts are those of the installer for
+        // Linux (sb_cannot), in the same catalogs.
+        public static string Cannot(SbSystem s, string log)
+        {
+            string why = s != null ? s.Why : null;
+            if (!string.IsNullOrEmpty(why)) Log.Line("Secure Boot: the image cannot start with it: " + why);
+            if (s != null && s.Kind == SbSystem.Changed && s.Name != null)
+                return L.F("This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot " +
+                           "before. Use the image as it was downloaded.", s.Name);
+            if (s != null && s.Kind == SbSystem.Old)
+                return L.T("This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs " +
+                           "(shimx64.efi and mmx64.efi, in the folder /secureboot).");
+            string text = L.T("This image cannot start with Secure Boot.");
+            if (!string.IsNullOrEmpty(why) && log != null) text = L.Sentences(text, L.F("The log, {0}, says why.", log));
+            return text;
+        }
+
         // The patches that make an image start with Secure Boot: key and cert are those of the PC (or of the Hades that is updated).
         // writeSlot: the key goes into the key slot of the image's storage (an install: the update of a Hades that has none yet
         // writes its slot on the disk instead, and one that has its key does not touch it).
         public static SbBuild Build(ImagePlan plan, SbKey key, byte[] cert, bool writeSlot, string signingTime)
         {
             SbSystem s = plan.Sb;
-            if (s == null || !s.Known)
-                throw new InvalidDataException(s != null && s.Why != null
-                    ? L.F("This image cannot start with Secure Boot ({0}).", s.Why)
-                    : L.T("This image cannot start with Secure Boot."));
+            if (s == null || !s.Known) throw new InvalidDataException(Cannot(s, Log.Where));
             string wrong = SbCert.Check(cert, key);
             if (wrong != null) throw new InvalidDataException("the certificate is not the key's: " + wrong);
             var build = new SbBuild();

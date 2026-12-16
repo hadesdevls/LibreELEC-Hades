@@ -171,6 +171,9 @@ namespace Hades.Installer
         // the folder of the log, once it is open (null before): notes of this program go next to it
         public static string Folder { get { return path == null ? null : Path.GetDirectoryName(path); } }
 
+        // the log itself, once it is open (null before), for a sentence that says that the log says why
+        public static string Where { get { return path; } }
+
         public static void Line(string text)
         {
             if (path == null) return;

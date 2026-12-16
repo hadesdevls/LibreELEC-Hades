@@ -23,6 +23,26 @@ namespace Hades.Installer
             catch (Exception e) { return e.Message.Contains(text); }
             return false;
         }
+        // the check holds in each language of the installer (the language that was set is put back after)
+        static bool InEveryLanguage(Func<bool> check)
+        {
+            string before = L.Language;
+            try
+            {
+                foreach (string code in L.Codes) { L.Language = code; if (!check()) return false; }
+                return true;
+            }
+            finally { L.Language = before; }
+        }
+
+        // what the change for Secure Boot says when it refuses the image, or null where it does not refuse it (it refuses before
+        // it looks at a key: none is given)
+        static string Refusal(ImagePlan plan)
+        {
+            try { SecureBoot.Build(plan, null, null, true, "261118120000Z"); }
+            catch (Exception e) { return e.Message; }
+            return null;
+        }
         static string HexOf(byte[] b) { return Words.Hex(b); }
         static string Sha256Of(byte[] b) { using (var h = SHA256.Create()) return Words.Hex(h.ComputeHash(b)); }
 
@@ -828,6 +848,25 @@ namespace Hades.Installer
                   np.SecureState == 2 && ns.SecureState == 2 && !ns.Sb.Known && ns.Sb.Why.Contains("/secureboot") && ns.Sb.KernelBytes == null && ns.Sb.Storage == null);
             Check("... and a change for Secure Boot cannot be built for it",
                   Throws(delegate { using (SbKey k = SbKey.Generate()) SecureBoot.Build(ns, k, SbCert.Make(k, DateTime.UtcNow, null), true, "261118120000Z"); }));
+            // What the person is told of an image that cannot start with Secure Boot, in every language: a whole sentence for a reason
+            // they can act on, else that it cannot and that the log says why; never the reason in English, which goes to the log only
+            Check("... and in every language it is told as a LibreELEC Hades from before Secure Boot, without the reason in English",
+                  ns.Sb.Kind == SbSystem.Old && InEveryLanguage(delegate
+                  {
+                      string said = Refusal(ns);
+                      return said == L.T("This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs " +
+                                         "(shimx64.efi and mmx64.efi, in the folder /secureboot).") && !said.Contains(ns.Sb.Why);
+                  }));
+            SbSystem other = new SbSystem { Why = "the chain of /EFI/BOOT is broken" };
+            const string log = @"C:\Hades\LibreELEC-Hades-Installer.log";
+            Check("a reason of no kind: in every language, that the image cannot start with Secure Boot and that the log says why " +
+                  "(naming it), or without a log only the first; never the reason in English",
+                  InEveryLanguage(delegate
+                  {
+                      string cannot = L.T("This image cannot start with Secure Boot."), with = SecureBoot.Cannot(other, log);
+                      return with == L.Sentences(cannot, L.F("The log, {0}, says why.", log)) && with.Contains(log) &&
+                             SecureBoot.Cannot(other, null) == cannot && !with.Contains(other.Why);
+                  }));
             // what an image has to be like: not one that has the names that the change takes, nor one where it does not fit, nor a FAT that is not FAT16
             foreach (string name in new[] { "fbx64.efi", "grubx64.efi", "mmx64.efi", "HADES-SB.CER" })
             {
@@ -835,6 +874,14 @@ namespace Hades.Installer
                 ImagePlan hp = Engine.Plan(has.Path, true, null, null);
                 Check("an image that has " + (name == "HADES-SB.CER" ? "/" : "/EFI/BOOT/") + name + " already is refused (" + hp.Sb.Why + "): nothing is built for it",
                       !hp.Sb.Known && hp.Sb.Why.Contains(name) && Throws(delegate { using (SbKey k = SbKey.Generate()) SecureBoot.Build(hp, k, SbCert.Make(k, DateTime.UtcNow, null), true, "261118120000Z"); }));
+                string shown = name == "HADES-SB.CER" ? name : "/EFI/BOOT/" + name;
+                Check("... and in every language it is told as an image made for Secure Boot before, naming " + shown + ", without the reason in English",
+                      hp.Sb.Kind == SbSystem.Changed && hp.Sb.Name == shown && InEveryLanguage(delegate
+                      {
+                          string said = Refusal(hp);
+                          return said == L.F("This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot " +
+                                             "before. Use the image as it was downloaded.", shown) && !said.Contains(hp.Sb.Why);
+                      }));
                 File.Delete(has.Path);
             }
             SbSynth fullImage = MakeSbImage(directory, "sb-synthetic-full.img", false, false, false, false, true, null, true);
