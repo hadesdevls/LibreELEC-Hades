@@ -23,9 +23,17 @@
 #           timing code of the tree; on two real EDIDs (inputs-nvkms.tsv) and synthetic ones, in the open modules and
 #           in nvidia-legacy-open (its recipe and archive, the same way). Each rule changed by a mutant
 #           (stereo_mutants.py) must fail with its count of failed checks, in both; and the other way as for vrrrm.
+#   colorformat nvHadesColorFormatToColorSpace() (nvkms-hades.h) and nv_drm_connector_translate_color_format() and
+#           nv_drm_connector_check_dv_output() (taken from nvidia-drm-connector.c as they are, cf_extract) of
+#           nvidia-legacy-open (color_format_test.c): NV_CONNECTOR_COLOR_FORMAT of driver 620 on driver 580, from the
+#           property to the request of the mode set ("auto" leaves it as before, byte for byte), and Dolby Vision
+#           only with "auto" or RGB. Each rule changed by a mutant (color_format_mutants.py) must fail with its count
+#           of failed checks; and the other way as for vrrrm: without the patch that adds
+#           nvHadesColorFormatToColorSpace(), found by its content, and those after it, the test must not build.
 # usage: run-nvkms.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (nvidia-open-kernel-modules/nvidia-open-kernel-modules-<version>.tar.gz, and for contenttype
-# nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz), and for stereocta REGRESS_INPUTS. Writes only under
+# nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
+# REGRESS_INPUTS. Writes only under
 # $REGRESS_WORK/nvkms.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -300,4 +308,104 @@ stage_stereocta() {
   rg_rm "$RG_W/in-stereo"
 }
 
-rg_main "vrrrm frlkeep contenttype stereocta" "$@"
+# cf_extract <tree> <folder>: the parts of nvidia-drm that color_format_test.c runs, from the tree as they are: the enum
+# of NV_CONNECTOR_COLOR_FORMAT (nvidia-drm-connector.h) into color-format-enum.h; nv_drm_vsif_is_dolby_hdmi14b(),
+# nv_drm_connector_state_has_dolby_vision(), nv_drm_connector_translate_color_format() and
+# nv_drm_connector_check_dv_output() (nvidia-drm-connector.c), each from the line "static ... <name>(" to the first
+# line "}", into color-format-drm.h. A part that is not there is left out, and the test does not build; an "EXTRACT"
+# line says how many lines each part has
+cf_extract() {
+  local D=$1/kernel-open/nvidia-drm f
+  rg_fresh "$2"
+  awk '/^enum nv_drm_connector_color_format \{$/ { on = 1 } on { print } on && /^\};$/ { on = 0 }' \
+    "$D/nvidia-drm-connector.h" > "$2/color-format-enum.h"
+  echo "EXTRACT enum nv_drm_connector_color_format: $(grep -c '' "$2/color-format-enum.h") lines"
+  : > "$2/color-format-drm.h"
+  for f in nv_drm_vsif_is_dolby_hdmi14b nv_drm_connector_state_has_dolby_vision \
+           nv_drm_connector_translate_color_format nv_drm_connector_check_dv_output; do
+    awk -v f="$f" 'index($0, "static ") == 1 && index($0, " " f "(") > 0 { on = 1 } on { print } on && /^}$/ { on = 0; print "" }' \
+      "$D/nvidia-drm-connector.c" > "$2/part"
+    echo "EXTRACT $f: $(grep -c '' "$2/part") lines"
+    cat "$2/part" >> "$2/color-format-drm.h"
+  done
+  rm -f "$2/part"
+}
+# build_cf <tree> <folder of the parts> <binary> [<folder of a mutant>]: color_format_test.c against the tree and the
+# parts that cf_extract took, the mutant's copies of nvkms-hades.h and of the parts first where one is given
+build_cf() {
+  gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function ${4:+-I "$4"} -I "$2" -I "$1/src/nvidia-modeset/include" \
+    -I "$1/src/common/sdk/nvidia/inc" -I "$1/src/common/inc" -I "$1/kernel-open/common/inc" \
+    -I "$1/src/nvidia-modeset/interface" -I "$1/src/common/unix/common/inc" -o "$3" "$HERE/color_format_test.c"
+}
+
+stage_colorformat() {
+  local P=packages/graphics/nvidia-legacy-open PKG=nvidia-legacy-open it=color_format.legacy L v the
+  local X=$RG_W/cf-parts M=$RG_W/mut-cf name want file good=0 bad=0 detail=""
+  L=$RG_W/logs/tree-$it.log
+  if ! rg_log "$L" nvtree "$NV/all-$it" '^$'; then
+    rg_item $it FAILED "no source with the patches: $(rg_last "$L")"
+    rg_item $it.mutants FAILED "no source with the patches"
+    rg_item $it.without FAILED "no source with the patches"
+    return 1
+  fi
+  echo "$(grep -a '^NVTREE' "$L")"
+  cf_extract "$NV/all-$it" "$X"
+  if rg_log "$RG_W/logs/$it.build.log" build_cf "$NV/all-$it" "$X" "$RG_W/$it"; then
+    L=$RG_W/logs/$it.log
+    rg_log "$L" "$RG_W/$it"
+    v=$(rg_pass "$L" '^PASSED$')
+    rg_item $it "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 -E '^[0-9]+ checks' "$L")"
+    # each rule of the patches changed in a copy of nvkms-hades.h or of the parts, with its count of failed checks
+    rg_fresh "$M"
+    while read -r name want file; do
+      mkdir -p "$M/$name"
+      cp "$NV/all-$it/src/nvidia-modeset/include/nvkms-hades.h" "$X/color-format-enum.h" "$X/color-format-drm.h" \
+        "$M/$name/"
+      if ! $RG_PY "$HERE/color_format_mutants.py" "$name" "$M/$name/e.py" ||
+         ! rg_edit "$M/$name/$file" "$M/$name/e.py" > "$M/$name/edit.log" 2>&1; then
+        bad=$((bad + 1)); detail="$detail $name: the mutant no longer applies;"; continue
+      fi
+      if ! build_cf "$NV/all-$it" "$X" "$M/$name/t" "$M/$name" > "$M/$name/build.log" 2>&1; then
+        bad=$((bad + 1)); detail="$detail $name: not built ($(grep -a -m1 'error' "$M/$name/build.log" | cut -c1-100));"
+        continue
+      fi
+      rg_log "$M/$name/run.log" "$M/$name/t"
+      # (the failed checks only, "FAIL (line ...)", not the last line "FAILED")
+      v=$(rg_fails "$M/$name/run.log" "$want" '^FAIL \(')
+      echo "mutant $it $name: $v"
+      if [ "$(rg_say "$v")" = PASSED ]; then good=$((good + 1)); else bad=$((bad + 1)); detail="$detail $name: $(rg_rest "$v");"; fi
+    done < <($RG_PY "$HERE/color_format_mutants.py" list)
+    if [ $bad = 0 ] && [ $good -gt 0 ]; then
+      rg_item $it.mutants PASSED "all $good mutants of the rules caught, each with its count of failed checks"
+    else
+      rg_item $it.mutants FAILED "$bad of $((good + bad)) mutants not as they must be:$detail"
+    fi
+  else
+    rg_item $it FAILED "not built: $(grep -a -m1 'error' "$RG_W/logs/$it.build.log" | cut -c1-180)"
+    rg_item $it.mutants FAILED "the test was not built"
+  fi
+  # the other way: the patch that adds nvHadesColorFormatToColorSpace(), found by its content, left out, and those
+  # after it (the check of Dolby Vision builds on it)
+  rg_le_tree "$RG_W/le-list" $P/patches
+  the=$(grep -l -F 'nvHadesColorFormatToColorSpace' "$RG_W/le-list/$P/patches"/*.patch | head -n 1)
+  rg_rm "$RG_W/le-list"
+  if [ -z "$the" ]; then rg_item $it.without FAILED "no patch of $P adds nvHadesColorFormatToColorSpace()"; return 1; fi
+  the=$(basename "$the")
+  L=$RG_W/logs/tree-$it-without.log
+  if ! rg_log "$L" nvtree "$NV/without-$it" "^$(printf '%s' "$the" | sed 's/[.]/[.]/g')\$" stop; then
+    rg_item $it.without FAILED "no source without $the: $(rg_last "$L")"; return 1
+  fi
+  echo "$(grep -a '^NVTREE' "$L")"
+  cf_extract "$NV/without-$it" "$X-without"
+  if build_cf "$NV/without-$it" "$X-without" "$RG_W/$it-without" > "$RG_W/logs/$it-without.build.log" 2>&1; then
+    rg_item $it.without FAILED "it builds without $the"
+  elif grep -a -q 'nvHadesColorFormatToColorSpace\|nv_drm_connector_translate_color_format\|nv_drm_connector_color_format' \
+    "$RG_W/logs/$it-without.build.log"; then
+    rg_item $it.without PASSED "it does not build without $the, as it must: $(grep -a -m1 'error' "$RG_W/logs/$it-without.build.log" | sed 's/.*error: //' | cut -c1-120)"
+  else
+    rg_item $it.without FAILED "it does not build without $the, for another reason: $(grep -a -m1 'error' "$RG_W/logs/$it-without.build.log" | cut -c1-160)"
+  fi
+  rg_rm "$NV/all-$it" "$NV/without-$it" "$X" "$X-without" "$M"
+}
+
+rg_main "vrrrm frlkeep contenttype stereocta colorformat" "$@"
