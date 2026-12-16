@@ -49,6 +49,11 @@
 #             the system has those). Where the reset was made, the internal disks are hidden again after the requests
 #             (hades_reset_hide), and the step comes right after hades_first_start. umount, mount, blkid and mke2fs
 #             (hades_in_sysroot) are stand-ins.
+#   image     the file of the drive's secrets that scripts/mkimage (of the tree of the init) puts in the storage of the
+#             image, its lines run in a folder of the case: 69632 bytes, root's only, a map with every place free, and
+#             no block of 1024 bytes all zeros (the storage of the image has blocks of 1024 bytes, and populatefs leaves
+#             a block of zeros out of the file: a hole, and the seal does not keep a file with one). The same lines with
+#             places of zeros, and with a map of the version 2, must fail. Checked once, not for each mutation.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone), with their variables; their
 # absolute paths are moved under a folder of the case. mount, sync, hades_system (blkid), hades_confirm, hades_flash_rw
 # and hades_seal_say are stand-ins. Then each mutation of the init (below) must fail a check: "mutation Mn caught", or
@@ -557,6 +562,31 @@ EOF
 }
 
 checks "$INIT"
+
+# ---- the file of the drive's secrets in the image (scripts/mkimage)
+MK=${INIT%/packages/sysutils/busybox/scripts/init}/scripts/mkimage
+placeholder() { # <the lines of mkimage that make it>: what the file is, from its lines run in $W/mk
+  local f=$W/mk/part2.fs/.hades-secureboot/drive i z=0
+  rm -rf "$W/mk"
+  mkdir -p "$W/mk/part2.fs/.hades-secureboot"
+  ( IMG_TMP=$W/mk; die() { echo "died: $*"; exit 1; }; eval "$1" ) > "$W/mk/out" 2>&1
+  [ -f "$f" ] || { echo "none: $(tail -n 1 "$W/mk/out")"; return; }
+  for i in $(seq 0 $(( ($(stat -c %s "$f") + 1023) / 1024 - 1 ))); do
+    [ "$(dd if="$f" bs=1024 skip=$i count=1 2>/dev/null | tr -d '\000' | wc -c)" -gt 0 ] || z=$((z + 1))
+  done
+  echo "$(stat -c '%s %a' "$f") $(od -An -v -tx1 -N9 "$f" | tr -d ' \n')" \
+    "$([ -z "$(od -An -v -tx1 -j9 -N71 "$f" | tr -d ' 0\n')" ] && echo free || echo taken) zero-blocks=$z"
+}
+blk=$(sed -n "/^# Hades: the file of the drive's secrets (linux-9930), empty/,/die \"mkimage: the file of the drive's secrets is not 69632 bytes\"$/p" "$MK")
+good="69632 600 48616465734d617001 free zero-blocks=0"
+check "image 1 mkimage: the file of the drive's secrets, root's only, a map with every place free, no block of zeros" \
+  "$good" "$(placeholder "$blk")"
+bad=$(printf '%s\n' "$blk" | sed "s/ | tr '.0' '.n'//")
+check "image 2 the same lines with places of zeros: blocks of zeros found" \
+  "69632 600 48616465734d617001 free zero-blocks=67" "$(placeholder "$bad")"
+bad=$(printf '%s\n' "$blk" | sed 's/HadesMap.001/HadesMap\\002/')
+check "image 3 the same lines with a map of the version 2: not the map of the kernel" \
+  "69632 600 48616465734d617002 free zero-blocks=0" "$(placeholder "$bad")"
 TOTAL_PASS=$PASS TOTAL_FAILS=$FAILS
 QUIET=1
 while IFS='|' read -r m prog; do

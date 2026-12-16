@@ -162,8 +162,8 @@
 #                console of root before the seal only where allowed; the secret of the drive (linux-9930) made where the
 #                start gives the drive one, a file that the seal cannot keep never given to it, and what of it goes to
 #                fs-resize in a first start; the hard reset made before the seal (the key slot carried across, the file
-#                of the drive's secrets written over before mke2fs, what failed told to Kodi); each of its 64 mutations
-#                must fail a check
+#                of the drive's secrets written over before mke2fs, what failed told to Kodi), and the file of the drive's
+#                secrets that scripts/mkimage puts in the image; each of its 64 mutations must fail a check
 #   bootfonts    (2.0) the fonts of the theme of GRUB (packages/tools/grub/theme/hades/fonts) are what
 #                make-boot-theme.py makes of Jost and of Liberation Mono (the archive of liberation-fonts-ttf, checked
 #                against its PKG_SHA256): the theme made again and its fonts compared byte for byte, both ways
