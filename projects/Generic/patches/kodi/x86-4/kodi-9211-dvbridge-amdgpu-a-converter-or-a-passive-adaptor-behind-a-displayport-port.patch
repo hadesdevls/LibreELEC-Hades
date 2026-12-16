@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:23:23 +0000
+Subject: [PATCH] [Hades][DVBridge] amdgpu: a converter or a passive adaptor
+ behind a DisplayPort port
+
+With linux-9831 amdgpu gives its DisplayPort connectors
+DVBRIDGE_DV_CONVERTER next to DVBRIDGE_DUAL_MODE. KernelOffered() took
+the verdict of the converter alone wherever that property was there,
+which would have turned off the tunnel through a passive adaptor that
+says it is an HDMI one, where the verdict of the converter is none.
+Either way in is taken now: a converter that the policy offers, or such
+an adaptor. WhyNotOffered() gives the reason of the player information:
+the converter's where a converter is behind the port or no adaptor
+policy applies (i915 and xe, as before), the adaptor's where none is
+(amdgpu without linux-9831, as before), and one that names both where
+amdgpu found neither.
+
+The texts name the parameter of each driver (i915.dv_pcon,
+amdgpu.dvbridge_pcon), and say that a converter is refused where the
+driver trains it to FRL (linux-9832), not wherever it can go to FRL.
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp       | 22 ++++-----
+ xbmc/windowing/gbm/drm/DVConverter.h      | 22 ++++-----
+ xbmc/windowing/gbm/drm/DVDualMode.h       | 56 ++++++++++++++++++++---
+ xbmc/windowing/gbm/drm/DetectedProperty.h |  3 +-
+ 4 files changed, 74 insertions(+), 29 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 6ef1f13fb432716698e8b8428fd516293717484b..cb526224e8fcd9220d00d594e8d29cc525bc6063 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2098,17 +2098,17 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+     // Hades: ... or the driver offers the tunnel through it (DVBRIDGE_DV_CONVERTER), and the
+     // policy says why it does not: the setting is off, or the board is not on the list
+     const auto offer = COutputHandover::ConverterOffer(*connector);
+-    // Hades: ... or (amdgpu) no passive dual-mode adaptor that says it is an HDMI one is behind it
++    // Hades: ... or (amdgpu) no passive dual-mode adaptor that says it is an HDMI one is behind it;
++    // amdgpu has both properties since linux-9831, and the converter's reason is the one where a
++    // converter is behind the port (DV_DUAL_MODE::WhyNotOffered())
+     const auto dual = COutputHandover::DualModeOffer(*connector);
+-    if (offer.applies)
++    const auto verdict = COutputHandover::ConverterVerdict(*connector);
++    const auto why = DV_DUAL_MODE::WhyNotOffered(offer.applies, offer.code, offer.reason,
++                                                 verdict && *verdict >= 1 && *verdict <= 3, dual);
++    if (*why.code)
+     {
+-      code = offer.code;
+-      reason = offer.reason;
+-    }
+-    else if (dual.applies)
+-    {
+-      code = dual.code;
+-      reason = dual.reason;
++      code = why.code;
++      reason = why.reason;
+     }
+     // Hades: ... or (nvidia-drm) the card drives it as HDMI through a passive dual-mode adaptor
+     // that does not identify itself as an HDMI one (NV_DUAL_MODE_ADAPTOR, NvidiaDualMode.h; the
+@@ -2367,8 +2367,8 @@ void CWinSystemGbm::ReadDVConverterOutput(CDRMConnector& connector)
+             *verdict == 0   ? "no such converter is behind the port now: the setting is not shown"
+             : *verdict == 2 ? "the board or the converter is on a list of those where it was seen "
+                               "working: offered by default"
+-            : *verdict == 3 ? "the kernel takes every converter as verified (dv_pcon=1): offered "
+-                              "by default"
++            : *verdict == 3 ? "the kernel takes every converter as verified (i915.dv_pcon=1 or "
++                              "amdgpu.dvbridge_pcon=1): offered by default"
+                             : "offered only where \"Dolby Vision through a display converter\" is "
+                               "On, as nobody has seen this converter carry Dolby Vision");
+ }
+diff --git a/xbmc/windowing/gbm/drm/DVConverter.h b/xbmc/windowing/gbm/drm/DVConverter.h
+index 47b5260d601f2abad068b6d11a6b55073949de93..5ad13dbee0289a68fc84c8bf81c0ccde867073ca 100644
+--- a/xbmc/windowing/gbm/drm/DVConverter.h
++++ b/xbmc/windowing/gbm/drm/DVConverter.h
+@@ -19,7 +19,8 @@ namespace KODI::WINDOWING::GBM
+ /*!
+  * \brief Hades: Dolby Vision through a DisplayPort to HDMI converter: the one that some boards have
+  *        between the graphics port and their HDMI socket, or the one of an adapter or a USB-C hub
+- *        (i915 and xe, linux-9976 to 9978, and linux-9890, which finds it by the port's DPCD)
++ *        (i915 and xe: linux-9976 to 9978, linux-9890, which finds it by the port's DPCD, and
++ *        linux-9900 and 9901, the LSPCON; amdgpu: linux-9831)
+  *
+  * Such a port is a DisplayPort connector for the driver, not an HDMI one, and native output was
+  * offered on HDMI connectors only. The kernel gives a DisplayPort connector of a port that can
+@@ -27,12 +28,10 @@ namespace KODI::WINDOWING::GBM
+  * DVBRIDGE_DV_CONVERTER, read only, with what it found behind the port: no converter that it
+  * takes, a converter that nobody has seen carry the Dolby vendor InfoFrame, a board or a converter
+  * that is on its lists of those where that was seen working, or every converter taken as verified on
+- * the command
+- * line (dv_pcon=1). A converter that does not carry the vendor InfoFrame leaves the display
+- * without Dolby Vision, or without a picture, so the default is to offer it only where somebody
+- * has seen it work (the list is the kernel's); the user can ask for it anywhere
+- * (videoscreen.hadesdvconverter)
+- * or turn it off where the board is on the list.
++ * the command line (i915.dv_pcon=1, amdgpu.dvbridge_pcon=1). A converter that does not carry the
++ * vendor InfoFrame leaves the display without Dolby Vision, or without a picture, so the default is
++ * to offer it only where somebody has seen it work (the list is the kernel's); the user can ask for
++ * it anywhere (videoscreen.hadesdvconverter) or turn it off where the board is on the list.
+  *
+  * Nothing of DRM is here: a test runs it on the host.
+  */
+@@ -49,7 +48,7 @@ enum class Use
+   OFF = 2, //!< never: as before this existed
+ };
+ 
+-//! DVBRIDGE_DV_CONVERTER (the enum of the property, intel_dv_pcon_policy.h)
++//! DVBRIDGE_DV_CONVERTER (the enum of the property, the same in every driver)
+ enum class Verdict : uint64_t
+ {
+   NONE = 0,
+@@ -103,8 +102,9 @@ inline Offer Decide(Use use, bool displayPort, const std::optional<uint64_t>& ve
+     offer.reason =
+         "the display is on a connector that the driver calls DisplayPort, and no "
+         "DisplayPort to HDMI converter that the driver takes is behind it (a DisplayPort "
+-        "display, an adapter to another kind of socket, a converter that may go to FRL, or no "
+-        "converter); native output needs an HDMI connector or such a converter";
++        "display, an adapter to another kind of socket, a converter that the driver trains to "
++        "FRL, one behind an MST hub, or no converter); native output needs an HDMI connector or "
++        "such a converter";
+     return offer;
+   }
+   if (use == Use::AUTO && v == Verdict::UNLISTED)
+@@ -132,7 +132,7 @@ inline std::string Way(Use use, const std::optional<uint64_t>& verdict)
+       return ", through a DisplayPort to HDMI converter (one that it was seen working through)";
+     case Verdict::FORCED:
+       return ", through a DisplayPort to HDMI converter (the kernel takes every converter as "
+-             "verified: dv_pcon=1; not tried with this one)";
++             "verified: i915.dv_pcon=1 or amdgpu.dvbridge_pcon=1; not tried with this one)";
+     case Verdict::UNLISTED:
+       return use == Use::ON ? ", through a DisplayPort to HDMI converter (nobody has seen it carry "
+                               "Dolby Vision; the setting is On)"
+diff --git a/xbmc/windowing/gbm/drm/DVDualMode.h b/xbmc/windowing/gbm/drm/DVDualMode.h
+index 4c097249acbd9b59acc3d8c096dfd40dadee3209..b25072974bc9fdf547e36a084e7937c18b9f0b4a 100644
+--- a/xbmc/windowing/gbm/drm/DVDualMode.h
++++ b/xbmc/windowing/gbm/drm/DVDualMode.h
+@@ -57,6 +57,8 @@ struct Offer
+   const char* code = "";
+   //! ... and in a sentence, for the log
+   const char* reason = "";
++  //! an adaptor is there that does not say that it is an HDMI one ("other adaptor")
++  bool other = false;
+ };
+ 
+ /*!
+@@ -72,6 +74,7 @@ inline Offer Decide(bool displayPort, const std::optional<uint64_t>& value)
+   offer.applies = true;
+   // (a value this Kodi does not know is taken as none: fail closed)
+   const auto adaptor = static_cast<Adaptor>(*value > 2 ? 0 : *value);
++  offer.other = adaptor == Adaptor::OTHER;
+   if (adaptor == Adaptor::HDMI)
+   {
+     offer.offered = true;
+@@ -94,15 +97,56 @@ inline Offer Decide(bool displayPort, const std::optional<uint64_t>& value)
+ 
+ /*!
+  * \brief Whether a connector that has the kernel's tunnel property (DVBRIDGE_DV_STANDARD_LAB) is an
+- *        output of the kernel's tunnel: where the policy of the converter of a board applies
+- *        (DVConverter.h, i915 and xe), what it says; where this one applies (amdgpu), what it says;
+- *        otherwise always, as before either existed (an HDMI connector, or a kernel without them)
++ *        output of the kernel's tunnel: where the policy of a converter applies (DVConverter.h:
++ *        i915 and xe, and amdgpu since linux-9831), what it offers; where this one applies
++ *        (amdgpu), what it offers. A DisplayPort connector of amdgpu has both, and either way in
++ *        is taken: a passive adaptor that says it is an HDMI one, or a converter that the policy
++ *        offers (the kernel finds a converter only where the display is a DisplayPort sink to the
++ *        port, and an adaptor only where it is an HDMI one: never both). Otherwise always, as
++ *        before either existed (an HDMI connector, or a kernel without them).
+  */
+ inline bool KernelOffered(bool converterApplies, bool converterOffered, const Offer& dual)
+ {
+-  if (converterApplies)
+-    return converterOffered;
+-  return !dual.applies || dual.offered;
++  if (converterApplies && converterOffered)
++    return true;
++  if (dual.applies && dual.offered)
++    return true;
++  return !converterApplies && !dual.applies;
++}
++
++//! Why not, for the player information and the log
++struct Why
++{
++  const char* code = "";
++  const char* reason = "";
++};
++
++/*!
++ * \brief Why a DisplayPort connector of the kernel's tunnel is not an output of it (where
++ *        KernelOffered() says no): the converter's reason where a converter is behind the port, or
++ *        where no adaptor policy applies (i915 and xe); the adaptor's where no converter is behind
++ *        it (amdgpu), and, where amdgpu looked for a converter too and found no adaptor, a reason
++ *        that names both; nothing where neither policy applies
++ * \param converterFound DVBRIDGE_DV_CONVERTER is there and is not none
++ */
++inline Why WhyNotOffered(bool converterApplies,
++                         const char* converterCode,
++                         const char* converterReason,
++                         bool converterFound,
++                         const Offer& dual)
++{
++  if (converterApplies && (converterFound || !dual.applies))
++    return {converterCode, converterReason};
++  if (!dual.applies)
++    return {};
++  if (converterApplies && !dual.other)
++    return {"converter",
++            "the display is on a connector that the driver calls DisplayPort, and neither a "
++            "passive dual-mode (DP++) adaptor that says it is an HDMI one nor a DisplayPort to "
++            "HDMI converter that the driver takes is behind it (a DisplayPort display, an adapter "
++            "to another kind of socket, a converter behind an MST hub or on a UHBR link, or "
++            "nothing); native output needs an HDMI connector, or such an adaptor or converter"};
++  return {dual.code, dual.reason};
+ }
+ 
+ /*!
+diff --git a/xbmc/windowing/gbm/drm/DetectedProperty.h b/xbmc/windowing/gbm/drm/DetectedProperty.h
+index 63d6777e033564e56ad7c261052898ca2dd98de7..41357b42c2a894092ecd719f577838c9c28c67e0 100644
+--- a/xbmc/windowing/gbm/drm/DetectedProperty.h
++++ b/xbmc/windowing/gbm/drm/DetectedProperty.h
+@@ -20,7 +20,8 @@ namespace KODI::WINDOWING::GBM
+  *        display, kept between the times it does
+  *
+  * DVBRIDGE_DV_CONVERTER of i915 and xe is written by the detect of the connector, and only there
+- * (intel_dp_set_edid() and intel_dp_unset_edid(), linux-9977); NV_DUAL_MODE_TMDS of nvidia-drm
++ * (intel_dp_set_edid() and intel_dp_unset_edid(), linux-9977), and amdgpu's after its detect
++ * (update_connector_after_detect(), linux-9831); NV_DUAL_MODE_TMDS of nvidia-drm
+  * likewise (__nv_drm_connector_detect_internal(), nvidia-open-kernel-modules-9011). The kernel
+  * runs that detect when a display is plugged or unplugged, and sends the hot-plug event after it
+  * (the event that CDRMDisplayWatch hears), and when a program probes the connector (Kodi when it

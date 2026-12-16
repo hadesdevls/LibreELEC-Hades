@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:23:23 +0000
+Subject: [PATCH] [Hades][windowing/gbm] What the display declares, for every
+ skin from the start and after each hot-plug event
+
+The thirteen hades.tv.* properties of the Home window (the HDR formats,
+the Dolby Vision block and its version, the VRR range, FRL or TMDS,
+ALLM, QMS and FreeSync, the HDMI path and address, the sound formats)
+were set only while the player information was open, and cleared when
+it closed: a skin could not show them anywhere else, nor follow a
+display that was plugged in. They are set now when Kodi starts, after
+each hot-plug event and each new output, and when the display
+information is another one (a video that found another display, an EDID
+that changed), each key empty where it does not apply. The player
+information reads them as before.
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  5 ++
+ xbmc/windowing/gbm/WinSystemGbm.h             |  3 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 67 +++++++++++--------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 13 ++--
+ 4 files changed, 56 insertions(+), 32 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index cb526224e8fcd9220d00d594e8d29cc525bc6063..d57a86de710405ebbedb6277a9e7f17be62bb948 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -3953,6 +3953,9 @@ void CWinSystemGbm::RefreshModes()
+   if (connected)
+     AdoptDisplayAfterHotplug(edid);
+ #endif
++  // Hades: what the display declares is published again for skins (hades.tv.*), whatever the
++  // event changed
++  m_displayDeclaresGen.fetch_add(1, std::memory_order_acq_rel);
+   const std::vector<drmModeModeInfo> before = drm->GetConnectorModes();
+   // (the bytes are compared: the kernel can give a new EDID the id of an earlier one)
+   const bool sameEdid = !edid.empty() && edid == m_modesEdid;
+@@ -4762,6 +4765,8 @@ void CWinSystemGbm::AdoptOutput()
+   m_bootOptions.Read(*connector);
+   ReadRgbRangeOutput();
+   ReadContentTypeOutput();
++  // Hades: ... and what the display declares is published again for skins (hades.tv.*)
++  m_displayDeclaresGen.fetch_add(1, std::memory_order_acq_rel);
+   const std::vector<uint8_t> edid = connector->GetEDID();
+   std::shared_ptr<const UTILS::CDisplayInfo> info;
+   if (!edid.empty())
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index fbfcc5b9a15f323c2b6090b15dafd282d6ff293a..3654e7e81f96fb823e49158c3a97176eb936525a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -1098,6 +1098,9 @@ protected:
+   //! Hades: the connector is driven by nvidia-drm with "max bpc" and NV_OUTPUT_BPC, and the setting
+   //! of the depth of HDR is shown (SupportsHDRDepthChoice()); read when the output is chosen
+   std::atomic<bool> m_hdrDepthChoice{false};
++  //! Hades: counts what may change what the display declares for skins (hades.tv.*): Kodi's
++  //! start, each hot-plug event, each new output (PublishDisplayDeclares() compares it)
++  std::atomic<unsigned int> m_displayDeclaresGen{1};
+   //! Hades: the connector has DVBRIDGE_DV_CONVERTER, and the setting for it is shown
+   //! (SupportsDVConverterChoice()); read when the output is chosen (ReadDVConverterOutput())
+   std::atomic<bool> m_dvConverterChoice{false};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index d9d80790bb847a3a4728f20db23e7027b4af3238..febb6826cb772a128871bdc4ff339958097d00e4 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -11219,6 +11219,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+   CGUIWindow* home = gui ? gui->GetWindowManager().GetWindow(WINDOW_HOME) : nullptr;
+   if (!home)
+     return;
++  // Hades: ... and what the display declares, for every skin (hades.tv.*)
++  PublishDisplayDeclares();
+ 
+   // Every key is always set, empty when it does not apply, so that stale values are cleared.
+   // (Hades: HDR over the tunnel is the HDR10 or HLG it carries, not Dolby Vision)
+@@ -14018,9 +14020,10 @@ const char* BitstreamName(CAEStreamInfo::DataType type)
+   }
+ }
+ 
+-// Hades: what a display declares in its EDID, for the system page of the player information
+-// (hades.tv.*, which the skin says in words): its HDR formats (the EOTFs of its HDR static metadata
+-// block, and HDR10+ by its block of any application version), its Dolby Vision block (the modes it
++// Hades: what a display declares in its EDID, for skins and the system page of the player
++// information (hades.tv.*, which the skin says in words; PublishDisplayDeclares()): its HDR
++// formats (the EOTFs of its HDR static metadata block, and HDR10+ by its block of any application
++// version), its Dolby Vision block (the modes it
+ // offers and its version, as CDisplayInfo reads it for the decisions), what its HDMI Forum block
+ // declares (the VRR range, the fastest FRL or TMDS only, ALLM, QMS) and AMD's block of FreeSync; and whether the
+ // EDID comes from the display or through a sound bar, an AV receiver or a switch, by its HDMI address, with the
+@@ -14102,6 +14105,37 @@ std::map<std::string, std::string> DeclaresOf(const KODI::UTILS::CDisplayInfo* d
+ }
+ } // namespace
+ 
++// Hades: what the display declares (DeclaresOf()), for every skin and at all times, not only
++// while the player information is open: published when Kodi starts, after each hot-plug event and
++// each new output (m_displayDeclaresGen), and when the display information is another one (a video
++// that found another display, or an EDID that changed: a TV whose settings change it, FreeSync or
++// QMS on an LG). Every key is set, empty where it does not apply (all of them without display
++// information).
++void CWinSystemGbmGLESContext::PublishDisplayDeclares()
++{
++  static constexpr const char* KEYS[] = {
++      "hades.tv.hdr",     "hades.tv.dv",       "hades.tv.dvversion", "hades.tv.vrrmin",
++      "hades.tv.vrrmax",  "hades.tv.frl",      "hades.tv.frllanes",  "hades.tv.frlgbps",
++      "hades.tv.tmdsmhz", "hades.tv.features", "hades.tv.path",      "hades.tv.address",
++      "hades.tv.audio"};
++  const unsigned int generation = m_displayDeclaresGen.load(std::memory_order_acquire);
++  auto display = DeclaredDisplay();
++  if (generation == m_declaresPublishedGen && display == m_declaresPublishedDisplay)
++    return;
++  auto* gui = CServiceBroker::GetGUI();
++  CGUIWindow* home = gui ? gui->GetWindowManager().GetWindow(WINDOW_HOME) : nullptr;
++  if (!home)
++    return;
++  const std::map<std::string, std::string> keys = DeclaresOf(display.get());
++  for (const char* key : KEYS)
++  {
++    const auto it = keys.find(key);
++    home->SetProperty(key, it == keys.end() ? std::string() : it->second);
++  }
++  m_declaresPublishedGen = generation;
++  m_declaresPublishedDisplay = std::move(display);
++}
++
+ void CWinSystemGbmGLESContext::PublishPlayerInfo()
+ {
+   auto* gui = CServiceBroker::GetGUI();
+@@ -14205,20 +14239,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo()
+       {"hades.sys.hades", ""},
+       {"hades.sys.build", ""},
+       {"hades.sys.kernel", ""},
+-      // (Hades: what the display declares in its EDID, DeclaresOf())
+-      {"hades.tv.hdr", ""},
+-      {"hades.tv.dv", ""},
+-      {"hades.tv.dvversion", ""},
+-      {"hades.tv.vrrmin", ""},
+-      {"hades.tv.vrrmax", ""},
+-      {"hades.tv.frl", ""},
+-      {"hades.tv.frllanes", ""},
+-      {"hades.tv.frlgbps", ""},
+-      {"hades.tv.tmdsmhz", ""},
+-      {"hades.tv.features", ""},
+-      {"hades.tv.path", ""},
+-      {"hades.tv.address", ""},
+-      {"hades.tv.audio", ""},
++      // (Hades: what the display declares in its EDID, hades.tv.*, is there for every skin at all
++      // times, also when this closes: PublishDisplayDeclares())
+       // (Hades: HDR10+, the video's and what the display is sent of it)
+       {"hades.video.hdr10plus", ""},
+       {"hades.out.hdr10plus", ""},
+@@ -14678,17 +14700,6 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo()
+     info["hades.sys.build"] = versions[1];
+     info["hades.sys.kernel"] = versions[2];
+ 
+-    // Hades: what the display declares in its EDID, for the system page: read again only when the
+-    // display information is another one (another display, or an EDID that changed: a TV whose
+-    // settings change it, FreeSync or QMS on an LG), not at each publication
+-    if (auto display = DeclaredDisplay(); display != m_playerInfoDisplay)
+-    {
+-      m_playerInfoDeclares = DeclaresOf(display.get());
+-      m_playerInfoDisplay = std::move(display);
+-    }
+-    for (const auto& [key, value] : m_playerInfoDeclares)
+-      info[key] = value;
+-
+     // The use of all processors, as System.CpuUsage gives it on other systems (on Linux it
+     // gives each processor); the memory in use and in all, in MB as System.Memory() has them
+     if (const auto cpu = CServiceBroker::GetCPUInfo(); cpu && cpu->SupportsCPUUsage())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 8f1eb4715f5d924d7dd0e6e961d519ac76ef4d10..3a608259ed5041399eed8b868e1d2ecdda02961a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -944,10 +944,12 @@ private:
+   KODI::UTILS::PLAYERINFO::CChangeFlash m_infoFlash;
+   std::string m_playerInfoDriver; //!< the name of the DRM driver, asked once
+   std::string m_playerInfoDriverVersion; //!< its version (the NVIDIA driver's own), asked once
+-  //! Hades: what the display declares (hades.tv.*), taken again only when the display information
+-  //! is another one (DeclaredDisplay(): another display, or another EDID), not at each publication
+-  std::shared_ptr<const KODI::UTILS::CDisplayInfo> m_playerInfoDisplay;
+-  std::map<std::string, std::string> m_playerInfoDeclares;
++  //! Hades: what the display declares (hades.tv.*), published for every skin when Kodi starts,
++  //! after each hot-plug event and each new output (m_displayDeclaresGen), and when the display
++  //! information is another one (DeclaredDisplay(): another display, or another EDID); not at each
++  //! publication (PublishDisplayDeclares())
++  std::shared_ptr<const KODI::UTILS::CDisplayInfo> m_declaresPublishedDisplay;
++  unsigned int m_declaresPublishedGen{0};
+   //! Hades: the use and the temperature of the GPU that draws, read by a thread of their own
+   //! (GPUSENSORS::CSampler: made when the dialog is first shown; what it opens is let go when the
+   //! dialog closes)
+@@ -2035,6 +2037,9 @@ private:
+   //! Publish what native Dolby Vision output is doing as hades.dv.* properties of the Home
+   //! window (read by the player information dialog), at most twice a second unless forced.
+   void PublishDVInfo(bool force);
++  //! Hades: what the display declares, for every skin (hades.tv.*), where it changed (with
++  //! PublishDVInfo())
++  void PublishDisplayDeclares();
+   //! Hades: what the display is sent (hades.out.hdrtype: dolbyvision, hdr10plus, hdr10, hlg, sdr;
+   //! empty where the driver does not say), from the blob of HDR_OUTPUT_METADATA that the driver
+   //! holds (ReadOutputEotf()), not from what Kodi asked for
