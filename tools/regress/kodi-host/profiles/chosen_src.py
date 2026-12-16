@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# chosen_src.py <Kodi tree>: the picture profile chosen by hand for a film (settings/HadesProfilesKodi.cpp) in the
+# source, what chosen_test.cpp cannot run: its entry in the video settings of the player (only while a video plays
+# with the profiles used and some kept; automatic first, each profile by its name, none last), the film kept by the
+# same key as the output chosen for it, the memory written aside and whole, under a lock of its own, the video that
+# plays decided again (and a decision of the video thread made meanwhile made again with the choice), what native
+# Dolby Vision output read of the profile when it started read again in its render thread by the same readers, the
+# label translated, and its strings in English and Spanish.
+# Prints FAIL lines and CHOSEN-SRC PASSED or FAILED (n) last.
+import os
+import re
+import sys
+
+K = sys.argv[1]
+fails = []
+
+
+def need(cond, text):
+    if not cond:
+        fails.append(text)
+        print('FAIL: ' + text)
+    else:
+        print('ok   ' + text)
+
+
+def read(rel):
+    p = os.path.join(K, rel)
+    return open(p, encoding='utf-8').read() if os.path.isfile(p) else ''
+
+
+def body(text, head):
+    # the body of a function whose definition starts with head (to its first closing brace at the start of a line)
+    a = text.find(head)
+    if a < 0:
+        return ''
+    b = text.find('\n}\n', a)
+    return text[a:b] if b > 0 else ''
+
+
+# ---- the entry in the video settings of the player
+dlg = read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp')
+init = body(dlg, 'void CGUIDialogVideoSettings::InitializeSettings(')
+add = body(dlg, 'void CGUIDialogVideoSettings::AddPictureProfile(')
+need(re.search(r'#ifdef HAVE_DVBRIDGE\n(?:.*\n)*?  AddDVOutput\(groupVideoStream\);\n  AddPictureProfile\(groupVideoStream\);\n#endif',
+               init) is not None and
+     re.search(r'if \(!group \|\| !appPlayer \|\| !appPlayer->IsPlayingVideo\(\)\)\n\s*return;', add) is not None and
+     'm_pictureProfileNames = KODI::SETTINGS::PROFILES::NamesInUse();\n  if (m_pictureProfileNames.empty())\n    return;'
+     in add and 'AddList(group, SETTING_VIDEO_HADES_PICTURE_PROFILE, 60800, SettingLevel::Basic, m_pictureProfile,' in add,
+     'the entry is in the video settings of the player, after the output of the video, only while a video plays with '
+     'the profiles used and some kept')
+fill = body(dlg, 'void CGUIDialogVideoSettings::PictureProfileFiller(')
+a, n, z = fill.find('GetHadesString(60801, 60801), PROFILE_AUTOMATIC'), fill.find('list.emplace_back(names[i], static_cast<int>(i));'), \
+    fill.find('GetHadesString(60802, 60802), PROFILE_NONE')
+need(0 <= a < n < z and 'constexpr int PROFILE_AUTOMATIC = -1;' in dlg and 'constexpr int PROFILE_NONE = -2;' in dlg,
+     'its values: automatic first, each profile by its name, none last')
+choose = body(dlg, 'void CGUIDialogVideoSettings::ChoosePictureProfile(')
+c, t = choose.find('KODI::SETTINGS::PROFILES::ChooseForFile(chosen);'), choose.find('DVBRIDGE::PictureProfileChanged();')
+need(0 <= c < t and 'chosen = Chosen{true, {}};' in choose and
+     'chosen = Chosen{false, m_pictureProfileNames[static_cast<size_t>(value)]};' in choose,
+     'a choice is kept for the film, by the name of the profile, and native output is told')
+need(re.search(r'else if \(settingId == SETTING_VIDEO_HADES_PICTURE_PROFILE\)\n\s*\{\n(?:.*\n){2}\s*ChoosePictureProfile\(value\);',
+               body(dlg, 'void CGUIDialogVideoSettings::OnSettingChanged(')) is not None,
+     'the entry, changed, chooses')
+
+# ---- the film: by the key of the output chosen for it
+vp = read('xbmc/cores/VideoPlayer/VideoPlayer.cpp')
+need(re.search(r'const std::string keptBy = m_film\.identity \? KODI::FILMMEMORY::OutputMemoryKey\(\*m_film\.identity\)\n'
+               r'\s*: m_item\.GetPath\(\)\.empty\(\) \? m_item\.GetDynPath\(\)\n\s*: m_item\.GetPath\(\);\n'
+               r'  DVBRIDGE::FileOpened\(keptBy\);\n(?:  //.*\n)*  KODI::SETTINGS::PROFILES::FileOpened\(keptBy\);\n', vp)
+     is not None,
+     'a film is kept by the same key as the output chosen for it (its path, or what it is)')
+
+# ---- the memory, the decision again
+pk = read('xbmc/settings/HadesProfilesKodi.cpp')
+opened = body(pk, 'void FileOpened(const std::string& path)')
+need('KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, path)' in opened and
+     'constexpr const char* CHOSEN_MEMORY = "special://profile/hades-picture-profile.txt";' in pk and
+     re.search(r'std::unique_lock lock\(g_memoryLock\);\n\s*ReadChosen\(\);\n\s*chosen = g_chosenMemory\.Find\(key\);', opened)
+     is not None and 'g_fileDecided = false;' in opened,
+     'the film is named by the SHA-256 of its key, in a file of its own; what was chosen for it is read again')
+write = body(pk, 'void WriteChosen(')
+need('const std::string temporary = std::string(CHOSEN_MEMORY) + ".new";' in write and
+     write.find('file.OpenForWrite(temporary, true)') < write.find('XFILE::CFile::Rename(temporary, CHOSEN_MEMORY)'),
+     'the memory is written aside and put in place whole')
+ch = body(pk, 'void ChooseForFile(const std::optional<Chosen>& chosen)')
+need(re.search(r'std::unique_lock lock\(g_memoryLock\);\n\s*ReadChosen\(\);\n\s*if \(g_chosenMemory\.Keep\(key, chosen\)\)\n'
+               r'\s*WriteChosen\(\);', ch) is not None and
+     'if (g_fileDecided && g_kept[0].decision)' in ch and ch.rstrip().endswith('if (again)\n    DecideFor(video, facts);'),
+     'the choice is written under the lock of the memory, not the one of each picture, and the video of the film that '
+     'plays is decided again with it')
+dec = body(pk, 'void DecideFor(unsigned int video, const Facts& facts)')
+need('const int forced = on ? ForcedOf(chosen, profiles, &gone) : -1;' in dec and
+     re.search(r'if \(generation != g_chosenGeneration\)\n\s*continue;', dec) is not None and
+     re.search(r'if \(g_kept\[1\]\.decision && g_kept\[1\]\.video == video\)\n\s*g_kept\[1\] = \{video, decision, facts\};',
+               dec) is not None and
+     re.search(r'if \(!g_kept\[0\]\.decision \|\| g_kept\[0\]\.video != video\)\n\s*g_kept\[1\] = std::move\(g_kept\[0\]\);',
+               dec) is not None,
+     'a video is decided with the profile chosen (only with the profiles used), again where a choice came meanwhile, '
+     'and in its place where it is decided again')
+
+# ---- native Dolby Vision output: what it read when it started, read again
+ws = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
+need(re.search(r'if \(m_dvBridge && m_guiCompositing && m_compositeShader\)\n\s*\{\n(?:\s*//.*\n)*'
+               r'\s*if \(m_dvProfileChanged\.exchange\(false\)\)\n\s*DVProfileReread\(\);\n\s*return true;', ws) is not None and
+     re.search(r'm_dvProfileChanged = false;\n  DVEngineRead\(\);',
+               body(ws, 'void CWinSystemGbmGLESContext::DVNativeOutputBegins(')) is not None,
+     'native output reads the profile again in its render thread, with its next frame (and not for a choice made '
+     'before it started)')
+reread = body(ws, 'void CWinSystemGbmGLESContext::DVProfileReread(')
+need('DVProfileEngineRead(SettingsNow(), read);' in reread and
+     'CDVEngineSettings::Resolve(read, CDVEngineSettings::Advanced{})' in reread and
+     'm_dvBridge->SendTrims(m_dvEngine.trims);' in reread and 'm_dvBridge->SetBlackLift(m_dvEngine.blackLift);' in reread and
+     'DVContentMappingRead();' in reread and
+     'DVProfileEngineRead(settings, read);' in body(ws, 'void CWinSystemGbmGLESContext::DVEngineRead(') and
+     'DVContentMappingRead();' in body(ws, 'void CWinSystemGbmGLESContext::DVNativeOutputBegins('),
+     'it reads the trims, the black lifted and the content mapping v4.0 by the readers of its start, resolved alike')
+need(body(ws, 'void CWinSystemGbmGLESContext::DVProfileChanged(').split('{', 1)[-1].strip() == 'm_dvProfileChanged = true;' and
+     'window->DVProfileChanged();' in body(ws, 'void DVBRIDGE::PictureProfileChanged('),
+     'the GUI only tells it (no work of the render thread in another thread)')
+
+# ---- the label, the strings
+need(re.search(r'if \(labelId >= 60800 && labelId <= 60869\)\n\s*return CGUIUtils::GetHadesString\(labelId, labelId\);',
+               read('xbmc/settings/dialogs/GUIDialogSettingsBase.cpp')) is not None,
+     'the label is translated in Estuary (the same id)')
+
+
+def entries(rel):
+    return dict((int(a), (b, c)) for a, b, c in re.findall(r'^msgctxt "#(\d+)"\nmsgid "((?:[^"\\]|\\.)*)"\nmsgstr "((?:[^"\\]|\\.)*)"$',
+                                                       read(rel), re.M))
+
+
+core = entries('addons/resource.language.en_gb/resources/strings.po')
+est = {l: entries(f'addons/skin.estuary/language/resource.language.{l}/strings.po') for l in ('en_gb', 'es_es', 'es_ar', 'es_mx')}
+bad = []
+for i in (60800, 60801, 60802):
+    if i not in core or str(i) not in dlg:
+        bad.append(f'#{i} core')
+    for l, e in est.items():
+        if i not in e or e[i][0] != core.get(i, ('',))[0] or (l != 'en_gb' and not e[i][1]):
+            bad.append(f'#{i} {l}')
+need(not bad, f'its three strings are used, in the core and in Estuary, translated{": " + ", ".join(bad) if bad else ""}')
+
+print('CHOSEN-SRC', 'PASSED' if not fails else f'FAILED ({len(fails)})')
+sys.exit(1 if fails else 0)

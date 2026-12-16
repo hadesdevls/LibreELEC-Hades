@@ -285,7 +285,10 @@
 #             (profiles/profiles_test.cpp: HadesProfiles.h), and in the source what no host test runs
 #             (profiles/profiles_src.py: the settings, the decision of each video with its first picture, every
 #             reader of the settings that a profile sets, the player information, kodi.log, the text refused, the
-#             reset of Hades, the question of the button, the strings), with their mutants
+#             reset of Hades, the question of the button, the strings), with their mutants; and the profile chosen
+#             by hand for a film (profiles/chosen_test.cpp: kept by its name, "none", the memory of the films) and
+#             in the source (profiles/chosen_src.py: the entry in the video settings of the player, the film kept
+#             by the key of its output, the video decided again, what native output read of it read again)
 #   scopes    (2.0) the video analyser: its arithmetic with pictures made here (scopes/scopes_test.cpp:
 #             HadesScopes.h: the curves, the histogram, the waveform, the CIE chart, the clip marks, the cadence),
 #             its engine run on llvmpipe (scopes/scopes_gl_test.cpp: HadesScopesGL.cpp: the output and the input
@@ -493,6 +496,8 @@ build() {
                    /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 ;;
       scopes_src) cp $S/scopes/scopes_src.py $D/t ;;
       profilesio) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/scopes/profilesio_test.cpp -o $D/t ;;
+      chosen) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/chosen_test.cpp -o $D/t ;;
+      chosen_src) cp $S/profiles/chosen_src.py $D/t ;;
       summary) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/summary/summary_test.cpp -o $D/t ;;
       summary_src) cp $S/summary/summary_src.py $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
@@ -944,7 +949,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     scopes_gl) timeout 900 $D/t ;;
@@ -1079,6 +1084,8 @@ pass_re() {
     scopes|scopes_gl) echo '^PASSED$' ;;
     scopes_src) echo '^SCOPES-SRC PASSED$' ;;
     profilesio) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    chosen) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    chosen_src) echo '^CHOSEN-SRC PASSED$' ;;
     summary) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     summary_src) echo '^SUMMARY-SRC PASSED$' ;;
     *) echo '^ALL PASSED' ;;
@@ -1949,11 +1956,11 @@ stage_deeprgb() {
 }
 STAGES="$STAGES deeprgb"
 
-# (2.0) the picture profiles: their rules (profiles/profiles_test.cpp), the source (profiles/profiles_src.py), and
-# their mutants
+# (2.0) the picture profiles: their rules (profiles/profiles_test.cpp), the source (profiles/profiles_src.py), the
+# profile chosen by hand for a film (profiles/chosen_test.cpp, profiles/chosen_src.py), and their mutants
 stage_profiles() {
-  check profiles profiles_src
-  mutants profiles profiles_src
+  check profiles profiles_src chosen chosen_src
+  mutants profiles profiles_src chosen chosen_src
   mutants_clean
 }
 STAGES="$STAGES profiles"
