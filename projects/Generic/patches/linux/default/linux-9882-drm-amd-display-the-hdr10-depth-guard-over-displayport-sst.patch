@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:32:54 +0000
+Subject: [PATCH] drm/amd/display: the HDR10 depth guard over DisplayPort SST
+
+HDR10 needs 10 bits per component. Over DisplayPort, the display core
+lowers the depth of the stream until it fits the link: its rate and
+lanes, a converter to HDMI behind it, max bpc. Where 10 bits do not fit,
+HDR10 goes out at 8 bits, dithered. User space cannot know.
+
+The HDR10 depth guard, DVBRIDGE_HDR10_DEEP_COLOR, already says this over
+HDMI. It is now on DisplayPort SST connectors as well, which send HDR
+metadata: with the guard set and HDR10 static metadata (SMPTE ST 2084),
+a stream of fewer than 10 bits per component is refused, with
+hdr10-depth in DVBRIDGE_REFUSED, and every request of the guard is
+answered in DVBRIDGE_LINK_FORMAT. Over DisplayPort, the kernel log has
+the bandwidth of the stream at 10 bits against that of the link at the
+most lanes and rate it was verified at, DSC, max bpc, the depth the sink
+declares, and a converter to HDMI with what its DPCD says it takes. A
+passive dual-mode adaptor is an HDMI signal, and keeps the figures of
+HDMI.
+
+The three properties are attached once, by the tunnel or by the guard,
+on every DisplayPort SST connector where amdgpu.dvbridge is on. The guard
+changes nothing of the stream, and user space asks it in TEST_ONLY
+commits only, so what goes to the display does not change. Not on MST.
+
+The idea comes from CroqueMr (CB1 4dac7e9ee, f79c5dc59).
+
+Built with W=1, no warnings. Checked in the source, with a mutant for
+each rule (which connectors take the guard, which streams it looks at,
+what it refuses, that the properties are attached once).
+---
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   | 10 ++-
+ .../amdgpu_dm/amdgpu_dm_dvbridge_refused.c    | 82 ++++++++++++++-----
+ 2 files changed, 70 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index ec4979d..ffe1bcc 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -6286,8 +6286,14 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 			adev->mode_info.dvbridge_dual_mode_property;
+ 	}
+ 
+-	/* Hades: the HDR10 depth guard and DVBRIDGE_REFUSED, on every HDMI connector */
+-	if (connector_type == DRM_MODE_CONNECTOR_HDMIA && amdgpu_dm_dvbridge)
++	/*
++	 * Hades: the HDR10 depth guard and DVBRIDGE_REFUSED, on every HDMI connector, and on every
++	 * DisplayPort SST connector (linux-9882), which sends HDR metadata as well (below); where
++	 * the tunnel above attached them, they are not attached again
++	 */
++	if ((connector_type == DRM_MODE_CONNECTOR_HDMIA ||
++	     (connector_type == DRM_MODE_CONNECTOR_DisplayPort && !aconnector->mst_root)) &&
++	    amdgpu_dm_dvbridge)
+ 		amdgpu_dm_dvbridge_attach_refused(aconnector);
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+index 9de8ea9..95734a6 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+@@ -48,19 +48,15 @@ void amdgpu_dm_dvbridge_attach_refused(struct amdgpu_dm_connector *aconn)
+ 	struct amdgpu_device *adev = drm_to_adev(aconn->base.dev);
+ 
+ 	/*
+-	 * Hades: a DisplayPort connector (SST) that has the tunnel, for a passive dual-mode adaptor
+-	 * (amdgpu_dm_connector_init_helper()): why it is refused; the HDR10 depth guard and its
+-	 * answer stay with HDMI connectors
++	 * Hades: a DisplayPort connector (SST) too (amdgpu_dm_connector_init_helper(): one that
++	 * has the tunnel, for a passive dual-mode adaptor or an active converter, and every other
++	 * one): why it is refused, and the HDR10 depth guard and its answer, as on HDMI. Attached
++	 * once: the tunnel and the guard both ask for them.
+ 	 */
+-	if (aconn->base.connector_type == DRM_MODE_CONNECTOR_DisplayPort && !aconn->mst_root &&
+-	    adev->mode_info.dvbridge_refused_property) {
+-		drm_dvbridge_refused_log_init(&aconn->dvbridge_refused_log);
+-		drm_object_attach_property(&aconn->base.base,
+-					   adev->mode_info.dvbridge_refused_property, 0);
+-		aconn->dvbridge_refused_ready = true;
++	if (aconn->base.connector_type != DRM_MODE_CONNECTOR_HDMIA &&
++	    (aconn->base.connector_type != DRM_MODE_CONNECTOR_DisplayPort || aconn->mst_root))
+ 		return;
+-	}
+-	if (aconn->base.connector_type != DRM_MODE_CONNECTOR_HDMIA)
++	if (aconn->dvbridge_refused_ready)
+ 		return;
+ 	if (adev->mode_info.dvbridge_hdr10_property)
+ 		drm_object_attach_property(&aconn->base.base,
+@@ -177,6 +173,39 @@ static size_t dvbridge_link_detail(const struct amdgpu_dm_connector *aconn,
+ 	return len;
+ }
+ 
++/*
++ * Hades: the same over DisplayPort (amdgpu_dm_hdr10_guard_check()): the bandwidth of the stream at
++ * 10 bits per component against that of the link at the lanes and rate it was verified at, and a
++ * converter to HDMI behind it with what its DPCD says it takes.
++ */
++static size_t dvbridge_dp_link_detail(const struct amdgpu_dm_connector *aconn,
++				      const struct dc_stream_state *stream, char *buf, size_t len,
++				      size_t size)
++{
++	const struct dc_link *link = aconn->dc_link;
++	struct dc_crtc_timing deep = stream->timing;
++
++	if (len >= size || !link)
++		return len;
++	deep.display_color_depth = COLOR_DEPTH_101010;
++	len += scnprintf(buf + len, size - len,
++			 "%ux%u (%u kHz) over DisplayPort: at 10 bpc it needs %u kbps, the link carries %u kbps (%d lanes, link rate %d)%s",
++			 stream->timing.h_addressable, stream->timing.v_addressable,
++			 stream->timing.pix_clk_100hz / 10,
++			 dc_bandwidth_in_kbps_from_timing(&deep,
++							  dc_link_get_highest_encoding_format(link)),
++			 dc_link_bandwidth_kbps(link, &link->verified_link_cap),
++			 (int)link->verified_link_cap.lane_count,
++			 (int)link->verified_link_cap.link_rate,
++			 stream->timing.flags.DSC ? ", compressed (DSC)" : "");
++	if (link->dpcd_caps.dongle_type == DISPLAY_DONGLE_DP_HDMI_CONVERTER && len < size)
++		len += scnprintf(buf + len, size - len,
++				 "; an HDMI sink behind a converter that takes up to %u kHz and %u bpc",
++				 link->dpcd_caps.dongle_caps.dp_hdmi_max_pixel_clk_in_khz,
++				 link->dpcd_caps.dongle_caps.dp_hdmi_max_bpc);
++	return len;
++}
++
+ /* The tests of amdgpu_dm_dvbridge_check_connector(), named. */
+ static u64 dvbridge_why_connector(const struct amdgpu_dm_connector *aconn,
+ 				  const struct drm_connector_state *con_state,
+@@ -739,7 +768,10 @@ int amdgpu_dm_hdr10_guard_check(struct drm_atomic_commit *state)
+ 		char detail[512];
+ 		size_t len;
+ 
+-		if (connector->connector_type != DRM_MODE_CONNECTOR_HDMIA || !con_state->crtc ||
++		/* (Hades: and DisplayPort SST, which has the guard too: linux-9882) */
++		if ((connector->connector_type != DRM_MODE_CONNECTOR_HDMIA &&
++		     connector->connector_type != DRM_MODE_CONNECTOR_DisplayPort) ||
++		    !con_state->crtc ||
+ 		    !to_dm_connector_state(con_state)->dvbridge_hdr10_deep_color)
+ 			continue;
+ 		crtc_state = drm_atomic_get_new_crtc_state(state, con_state->crtc);
+@@ -756,14 +788,24 @@ int amdgpu_dm_hdr10_guard_check(struct drm_atomic_commit *state)
+ 		aconn = to_amdgpu_dm_connector(connector);
+ 		len = scnprintf(detail, sizeof(detail), "HDR10 would go out as %s at %u bpc in ",
+ 				dvbridge_encoding_name(stream->timing.pixel_encoding), bpc);
+-		len = dvbridge_link_detail(aconn, &crtc_state->mode, detail, len, sizeof(detail));
+-		len += scnprintf(detail + len, sizeof(detail) - len,
+-				 "; max bpc %u, the sink takes RGB at 10 bpc: %s, at 12 bpc: %s",
+-				 con_state->max_requested_bpc,
+-				 str_yes_no(connector->display_info.edid_hdmi_rgb444_dc_modes &
+-					    DRM_EDID_HDMI_DC_30),
+-				 str_yes_no(connector->display_info.edid_hdmi_rgb444_dc_modes &
+-					    DRM_EDID_HDMI_DC_36));
++		/* (Hades: over DisplayPort, its link and what the sink declares: linux-9882) */
++		if (dc_is_dp_signal(stream->signal)) {
++			len = dvbridge_dp_link_detail(aconn, stream, detail, len, sizeof(detail));
++			len += scnprintf(detail + len, sizeof(detail) - len,
++					 "; max bpc %u, the sink declares %u bpc",
++					 con_state->max_requested_bpc,
++					 connector->display_info.bpc);
++		} else {
++			len = dvbridge_link_detail(aconn, &crtc_state->mode, detail, len,
++						   sizeof(detail));
++			len += scnprintf(detail + len, sizeof(detail) - len,
++					 "; max bpc %u, the sink takes RGB at 10 bpc: %s, at 12 bpc: %s",
++					 con_state->max_requested_bpc,
++					 str_yes_no(connector->display_info.edid_hdmi_rgb444_dc_modes &
++						    DRM_EDID_HDMI_DC_30),
++					 str_yes_no(connector->display_info.edid_hdmi_rgb444_dc_modes &
++						    DRM_EDID_HDMI_DC_36));
++		}
+ 		/* Hades: ... and why YCbCr 4:2:0 at 10 bits or more was not sent instead */
+ 		amdgpu_dm_hdr420_input(connector, con_state, &crtc_state->mode, stream->signal,
+ 				       stream->timing.pixel_encoding, bpc, con_state->max_requested_bpc,

@@ -30,6 +30,12 @@
 #           lspcon_ls_src.py on them: where the driver switches the chip and reads each switch back, what it does when
 #           a switch or a detection finds something wrong, and what keeps away from the chip's native AUX while it is
 #           in that mode. And the other way: each mutant of lspcon_ls_src.py made in them, caught by a rule.
+#   dphdr   HDR over DisplayPort SST on i915 and amdgpu (linux-9881, 9882): the files of the drivers that run the HDR10
+#           depth guard over DisplayPort, unpacked from the archive of the recipe with what every patch of the recipe
+#           changes in them (in the order of scripts/unpack, with -F0), and the rules of dp_hdr_src.py on them: where
+#           the guard runs on the configuration as computed, what it refuses (fewer than 10 bits per component with
+#           HDR10 metadata, nothing else), what it answers in DVBRIDGE_LINK_FORMAT, and on which connectors it is
+#           attached, once. And the other way: each mutant of dp_hdr_src.py made in them, caught by a rule.
 #   dcetunnel  Dolby Vision on AMD DCE 11.2 and 12 (the byte tunnel of linux-9969, 9970, 9888, 9889, 9280 and 9281): the
 #           display core of the source, with what every patch of the recipe changes in drivers/gpu/drm/amd and
 #           include/linux/hdmi.h (in the order of scripts/unpack and with -F0), built on the host over a fake register
@@ -49,7 +55,7 @@
 #           what is let through is checked as well as what is kept out. And the other way: one mutant for each check
 #           marked "seal-check:" in the header (seal_rules.py), built in place of it, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, lspconls and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, lspconls, dphdr and dcetunnel; pconpolicy,
 # pconcommon and sealrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -232,6 +238,50 @@ stage_lspconls() {
   rg_rm "$T" "$S"
 }
 
+stage_dphdr() {
+  local T=$RG_W/le-dphdr S=$RG_W/src-dphdr L tb x n total=0 made=0 caught=0 missed=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item dphdr FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item dphdr FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  # (the patterns are for tar, not for the shell; amdgpu_dm_dvbridge_refused.c is made by the patches)
+  set -f
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_dp.c' \
+    '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c' '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c'
+  x=$?
+  set +f
+  [ $x = 0 ] || { rg_item dphdr FAILED "unpack $tb"; return 1; }
+  L=$RG_W/logs/dphdr.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/dp_hdr_src.py" patch "$S"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/dphdr-check.log && rg_log "$L" $RG_PY "$HERE/dp_hdr_src.py" check "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^dp hdr source: [1-9][0-9]* rules, 0 failed$' "$L"; then
+    rg_item dphdr PASSED "$(grep -a -m1 '^patches:' "$RG_W/logs/dphdr.log"); $(grep -a -m1 '^dp hdr source:' "$L")"
+  else
+    rg_item dphdr FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant made in the patched files, and caught by a rule (status 1 with a FAILED line; 2: not made)
+  L=$RG_W/logs/dphdr-mutants.log
+  : > "$L"
+  for n in $($RG_PY "$HERE/dp_hdr_src.py" mutants); do
+    total=$((total + 1))
+    $RG_PY "$HERE/dp_hdr_src.py" check "$S" "$n" > "$RG_W/tmp/dphdr-$n.log" 2>&1
+    x=$?
+    [ $x != 2 ] && made=$((made + 1))
+    if [ $x = 1 ] && grep -a -q '^FAILED ' "$RG_W/tmp/dphdr-$n.log"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$RG_W/tmp/dphdr-$n.log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n (exit $x): $(grep -a -m1 '^MUTANT' "$RG_W/tmp/dphdr-$n.log") $(tail -n 1 "$RG_W/tmp/dphdr-$n.log")" >> "$L"
+    fi
+  done
+  if [ "$total" -ge 21 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+    rg_item dphdr.mutants PASSED "$caught of $total mutants caught by a rule: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item dphdr.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$S"
+}
+
 stage_dcetunnel() {
   local T=$RG_W/le D=$RG_W/dce X=$HERE/dce tb L n m by rb rn rt total=0 caught=0 missed=
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item dcetunnel FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
@@ -360,4 +410,4 @@ stage_sealrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus pconpolicy pconcommon lspconls dcetunnel sealrules" "$@"
+rg_main "dcnhdr10plus pconpolicy pconcommon lspconls dphdr dcetunnel sealrules" "$@"

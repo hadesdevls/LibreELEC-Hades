@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:32:54 +0000
+Subject: [PATCH] drm/i915/dp: the HDR10 depth guard over DisplayPort SST
+
+HDR10 needs 10 bits per component. Over DisplayPort, i915 chooses the
+depth of the pipe from what the link carries: its rate and lanes, a
+converter to HDMI behind the port, max bpc. Where 10 bits do not fit, it
+lowers the pipe to 8 bits and the picture goes out with its two lowest
+bits cut off. User space cannot know.
+
+The HDR10 depth guard, DVBRIDGE_HDR10_DEEP_COLOR, already says this over
+HDMI. It is now on DisplayPort SST connectors as well, where the port
+sends HDR metadata (the gamut metadata DIP, as HDR_OUTPUT_METADATA is
+attached there) and enable_dv_lab is on:
+- the guard set, and HDR10 static metadata (SMPTE ST 2084) in the
+  connector state: a configuration of fewer than 10 bits per component
+  is refused, with hdr10-depth in DVBRIDGE_REFUSED and the figures in the
+  kernel log: the link in use and the most the port and the sink take,
+  max bpc, the depth the sink declares, and a converter to HDMI with what
+  its DPCD says it takes;
+- every request of the guard is answered in DVBRIDGE_LINK_FORMAT: what
+  the configuration sends, also when it is refused.
+
+It changes nothing of the configuration that is computed, and without
+HDR10 metadata it does nothing. User space asks it in TEST_ONLY commits,
+so what goes to the display does not change. Not on eDP, nor on MST.
+DVBRIDGE_REFUSED is attached where the tunnel through a converter has
+not attached it already.
+
+The idea comes from CroqueMr (CB1 4dac7e9ee, f79c5dc59).
+
+Built with W=1, no warnings. Checked in the source, with a mutant for
+each rule (where the guard runs, what it refuses, what it answers, where
+it is attached).
+---
+ .../drm/i915/display/intel_display_types.h    |   3 +-
+ drivers/gpu/drm/i915/display/intel_dp.c       | 127 ++++++++++++++++++
+ 2 files changed, 129 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index 1d10648..394b231 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -540,7 +540,8 @@ struct intel_connector {
+ 	struct drm_property *dv_lab_hdr10t_property;
+ 	/*
+ 	 * Hades, gated by enable_dv_lab too: DVBRIDGE_HDR10_DEEP_COLOR, the guard that refuses a
+-	 * commit sending HDR10 with fewer than 10 bits per component, and DVBRIDGE_REFUSED, why
++	 * commit sending HDR10 with fewer than 10 bits per component (HDMI, and DisplayPort SST:
++	 * intel_dp_hdr10_guard()), and DVBRIDGE_REFUSED, why
+ 	 * the last request of the tunnel or of the guard was refused, with what the kernel log
+ 	 * has said of it (drm_dvbridge_refused.h).
+ 	 */
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index ddc4ecd..6fe6357 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -91,6 +91,7 @@
+ #include "intel_dv_lab_policy.h"
+ #include "intel_dv_pcon_policy.h"
+ #include <drm/drm_dvbridge_pcon.h>
++#include <drm/drm_dvbridge_hdr.h>
+ #include "intel_pcon_audio.h"
+ #include "intel_lspcon.h"
+ #include "intel_lvds.h"
+@@ -4158,6 +4159,122 @@ static void intel_dp_pcon_dv_write(struct intel_encoder *encoder,
+ 	hsw_write_infoframe(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA, sdp, sizeof(sdp));
+ }
+ 
++/*
++ * Hades: the HDR10 depth guard (DVBRIDGE_HDR10_DEEP_COLOR) over DisplayPort SST, as over HDMI
++ * (intel_hdmi.c): HDR10 needs 10 bits per component, and the depth of a DisplayPort link is the
++ * driver's choice. Where the link (its rate and lanes, a converter behind it, max bpc) does not
++ * carry 10 bits in the mode, i915 lowers the pipe to 8 bits and the picture goes out truncated;
++ * user space cannot know. The guard set, and HDR10 static metadata (SMPTE ST 2084) in the
++ * connector state: a configuration of fewer than 10 bits per component is refused, with
++ * hdr10-depth in DVBRIDGE_REFUSED and the figures in the kernel log. It changes nothing of the
++ * configuration that is computed; without HDR10 metadata it does nothing. Its answer,
++ * DVBRIDGE_LINK_FORMAT, says what the configuration sends, also when it is refused.
++ */
++static bool intel_dp_hdr10_guarded(const struct drm_connector_state *conn_state)
++{
++	const struct hdr_output_metadata *hdr;
++
++	if (!to_intel_digital_connector_state(conn_state)->dv_hdr10_deep_color ||
++	    !conn_state->hdr_output_metadata ||
++	    conn_state->hdr_output_metadata->length < sizeof(*hdr))
++		return false;
++	hdr = conn_state->hdr_output_metadata->data;
++	return hdr->metadata_type == HDMI_STATIC_METADATA_TYPE1 &&
++	       hdr->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084;
++}
++
++/*
++ * Hades: a request of the guard is checked again: what was found of the last one is cleared (a
++ * request of the tunnel clears its own, intel_dp_pcon_dv_compute_config()), and so is its answer
++ * until the configuration is computed (a configuration that is not computed sends nothing)
++ */
++static void intel_dp_hdr10_guard_start(struct intel_dp *intel_dp,
++				       const struct drm_connector_state *conn_state)
++{
++	struct intel_connector *connector = intel_dp->attached_connector;
++	const struct intel_digital_connector_state *s =
++		to_intel_digital_connector_state(conn_state);
++
++	if (!s->dv_hdr10_deep_color)
++		return;
++	if (!s->dv_lab_standard)
++		intel_dp_pcon_dv_refused(connector, 0, NULL);
++	drm_dvbridge_link_report(&connector->base, connector->dv_link_property, 0);
++}
++
++/* Hades: the guard on the configuration computed (intel_dp_compute_config()) */
++static int intel_dp_hdr10_guard(struct intel_dp *intel_dp,
++				const struct intel_crtc_state *crtc_state,
++				const struct drm_connector_state *conn_state)
++{
++	struct intel_connector *connector = intel_dp->attached_connector;
++	const struct drm_display_mode *mode = &crtc_state->hw.adjusted_mode;
++	struct intel_dp_link_config max_link;
++	char detail[384];
++	size_t len;
++
++	if (!to_intel_digital_connector_state(conn_state)->dv_hdr10_deep_color)
++		return 0;
++	drm_dvbridge_link_report(&connector->base, connector->dv_link_property,
++				 drm_dvbridge_link_bits(
++					 crtc_state->sink_format == INTEL_OUTPUT_FORMAT_YCBCR420 ?
++					 DRM_DVBRIDGE_LINK_YCBCR420 :
++					 crtc_state->sink_format == INTEL_OUTPUT_FORMAT_YCBCR444 ?
++					 DRM_DVBRIDGE_LINK_YCBCR444 : DRM_DVBRIDGE_LINK_RGB,
++					 crtc_state->pipe_bpp / 3));
++	if (!intel_dp_hdr10_guarded(conn_state) || crtc_state->pipe_bpp >= 30)
++		return 0;
++
++	intel_dp_link_caps_get_max_limits(intel_dp->link.caps, &max_link);
++	len = scnprintf(detail, sizeof(detail),
++			"HDR10 would go out at %d bpc in %dx%d@%d (%d kHz) over DisplayPort: %d lanes, link rate %d%s; the port and the sink go up to %d lanes, link rate %d; max bpc %u, the sink declares %u bpc",
++			crtc_state->pipe_bpp / 3, mode->hdisplay, mode->vdisplay,
++			drm_mode_vrefresh(mode), mode->crtc_clock, crtc_state->lane_count,
++			crtc_state->port_clock,
++			crtc_state->dsc.compression_enable ? ", compressed (DSC)" : "",
++			max_link.lane_count, max_link.rate, conn_state->max_requested_bpc,
++			connector->base.display_info.bpc);
++	/* ... and a converter to HDMI behind the port, with what its DPCD says it takes */
++	if (intel_dp_has_hdmi_sink(intel_dp))
++		scnprintf(detail + len, sizeof(detail) - len,
++			  "; an HDMI sink behind a converter that takes up to %d kHz and %u bpc",
++			  intel_dp->dfp.max_tmds_clock, intel_dp->dfp.max_bpc);
++	intel_dp_pcon_dv_refused(connector, BIT_ULL(DRM_DVBRIDGE_REFUSED_HDR10_DEPTH), detail);
++	return -EINVAL;
++}
++
++/*
++ * Hades: the guard and its answer on a DisplayPort SST connector that sends HDR metadata (the
++ * gamut metadata DIP, as HDR_OUTPUT_METADATA is attached), where enable_dv_lab is on, as on
++ * HDMI; and DVBRIDGE_REFUSED for it, where the tunnel through a converter has not attached it
++ */
++static void intel_dp_hdr10_add_properties(struct intel_dp *intel_dp,
++					  struct intel_connector *connector)
++{
++	struct intel_display *display = to_intel_display(intel_dp);
++
++	if (intel_dp_is_edp(intel_dp) || !display->params.enable_dv_lab ||
++	    !intel_dp_has_gamut_metadata_dip(&dp_to_dig_port(intel_dp)->base))
++		return;
++	connector->dv_hdr10_property = drm_property_create_bool(display->drm,
++								DRM_MODE_PROP_ATOMIC,
++								"DVBRIDGE_HDR10_DEEP_COLOR");
++	if (!connector->dv_hdr10_property)
++		return;
++	drm_object_attach_property(&connector->base.base, connector->dv_hdr10_property, 0);
++	connector->dv_link_property = drm_dvbridge_link_property_create(display->drm);
++	if (connector->dv_link_property)
++		drm_object_attach_property(&connector->base.base, connector->dv_link_property, 0);
++	if (!connector->dv_refused_property) {
++		connector->dv_refused_property = drm_dvbridge_refused_property_create(display->drm);
++		if (connector->dv_refused_property) {
++			drm_dvbridge_refused_log_init(&connector->dv_refused_log);
++			drm_object_attach_property(&connector->base.base,
++						   connector->dv_refused_property, 0);
++		}
++	}
++}
++
+ int
+ intel_dp_compute_config(struct intel_atomic_state *state,
+ 			struct intel_encoder *encoder,
+@@ -4176,6 +4293,9 @@ intel_dp_compute_config(struct intel_atomic_state *state,
+ 			return ret;
+ 	}
+ 
++	/* Hades: a request of the HDR10 depth guard (intel_dp_hdr10_guard()) */
++	intel_dp_hdr10_guard_start(intel_dp, conn_state);
++
+ 	if (adjusted_mode->flags & DRM_MODE_FLAG_DBLSCAN)
+ 		return -EINVAL;
+ 
+@@ -4274,6 +4394,11 @@ intel_dp_compute_config(struct intel_atomic_state *state,
+ 	if (ret)
+ 		return ret;
+ 
++	/* Hades: the HDR10 depth guard, on the configuration as computed */
++	ret = intel_dp_hdr10_guard(intel_dp, pipe_config, conn_state);
++	if (ret)
++		return ret;
++
+ 	return intel_dp_tunnel_atomic_compute_stream_bw(state, intel_dp, connector,
+ 							pipe_config);
+ }
+@@ -7731,6 +7856,8 @@ intel_dp_add_properties(struct intel_dp *intel_dp, struct drm_connector *_connec
+ 
+ 	if (intel_dp_has_gamut_metadata_dip(&dp_to_dig_port(intel_dp)->base))
+ 		drm_connector_attach_hdr_output_metadata_property(&connector->base);
++	/* Hades: the HDR10 depth guard there (intel_dp_hdr10_guard()) */
++	intel_dp_hdr10_add_properties(intel_dp, connector);
+ 
+ 	if (HAS_VRR(display))
+ 		drm_connector_attach_vrr_capable_property(&connector->base);
