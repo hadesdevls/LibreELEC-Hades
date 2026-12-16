@@ -4,7 +4,9 @@
 // Hades, host test: Dolby Vision through a DisplayPort to HDMI converter or a passive dual-mode adaptor
 // (issue #57). DV_CONVERTER of DVConverter.h: what Automatic, On and Off offer for each verdict of the
 // kernel (DVBRIDGE_DV_CONVERTER) and each result of the user's test, what the log and the skins are told,
-// who the converter is (DVBRIDGE_DV_CONVERTER_ID, linux-9830: read, and said in words), the tests that are
+// who the converter is (DVBRIDGE_DV_CONVERTER_ID, linux-9830, with the capabilities of its DPCD since
+// linux-9887: read, said in words, and two converters that say the same of themselves told apart), the
+// tests that are
 // kept (one per converter and display, at most KEPT_LIMIT, the file read and written), when the test may
 // start and what counts as a Yes. DV_DUAL_MODE of DVDualMode.h: a DisplayPort connector of amdgpu, which
 // has both properties since linux-9831, offered through either way in, and why not where neither is there.
@@ -50,13 +52,19 @@ static std::string Str(const char* s)
 static const std::optional<uint64_t> NO_PROPERTY;
 static const std::optional<uint64_t> NONE{0}, UNLISTED{1}, LISTED{2}, FORCED{3}, UNKNOWN{7};
 
-// a converter on the board, as linux-9830 gives it: format 1, a branch device of the HDMI type, DPCD 1.4,
-// OUI 00-1C-F8, "PS186", hardware 2.1, firmware 3.7, the port an HDMI one in the firmware's tables
+// a converter on the board, as linux-9887 gives it: format 2, a branch device of the HDMI type, DPCD 1.4,
+// OUI 00-1C-F8, "PS186", hardware 2.1, firmware 3.7, the port an HDMI one in the firmware's tables; the
+// receiver capabilities of the port (HBR3, four lanes, a downstream port of the HDMI type with detailed
+// capabilities, one port) and the four bytes of that port
 static std::vector<uint8_t> Blob()
 {
-  return {0x01, 0x01, 0x14, 0x00, 0x1c, 0xf8, 'P', 'S', '1', '8', '6', 0x00, 0x21, 0x03, 0x07, 0x01};
+  return {0x02, 0x01, 0x14, 0x00, 0x1c, 0xf8, 'P', 'S', '1', '8', '6', 0x00, 0x21, 0x03, 0x07, 0x01,
+          0x14, 0x1e, 0xc4, 0x81, 0x01, 0x15, 0x01, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x0b, 0x78, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 }
-static const std::string BLOB_KEY = "010114001cf850533138360021030701";
+static const std::string BLOB_KEY = "020114001cf850533138360021030701"
+                                    "141ec4810115018100000000000000"
+                                    "0b780200000000000000000000000000";
 static const std::string DISPLAY = "0123456789abcdef";
 
 static void TestDecide()
@@ -146,8 +154,20 @@ static void TestIdentity()
         id.dpcdRevision == 0x14 && id.oui[0] == 0x00 && id.oui[1] == 0x1c && id.oui[2] == 0xf8 &&
             id.device[0] == 'P' && id.device[4] == '6' && id.device[5] == 0 && id.hardware == 0x21 &&
             id.firmwareMajor == 3 && id.firmwareMinor == 7);
-  Check("IdentityOf: the key is the 16 bytes in lower-case hexadecimal (" + id.key + ")",
-        id.key == BLOB_KEY && C::IsLowerHex(id.key, 32));
+  Check("IdentityOf: the key is the 47 bytes in lower-case hexadecimal (" + id.key + ")",
+        id.key == BLOB_KEY && C::IsLowerHex(id.key, 94));
+  // the capabilities: two converters that say the same of themselves are two where they declare other
+  // things, and the same bytes are the same converter
+  auto caps = Blob();
+  caps[17] = 0x14; // HBR2, not HBR3
+  const auto otherCaps = C::IdentityOf(caps);
+  Check("IdentityOf: other receiver capabilities, another key, the same words",
+        otherCaps.valid && otherCaps.key != id.key && C::Describe(otherCaps) == C::Describe(id));
+  caps = Blob();
+  caps[32] = 0x3c; // another TMDS clock in the detailed capabilities of the port
+  const auto otherPort = C::IdentityOf(caps);
+  Check("IdentityOf: other capabilities of the port, another key", otherPort.valid && otherPort.key != id.key);
+  Check("IdentityOf: the same bytes, the same key", C::IdentityOf(Blob()).key == id.key);
   Check("Describe: on the board",
         C::Describe(id) == "PS186 (OUI 00-1C-F8, hardware 2.1, firmware 3.7, DPCD 1.4, on the board)");
 
@@ -189,11 +209,16 @@ static void TestIdentity()
   bad.push_back({"empty", {}});
   b = Blob();
   b.pop_back();
-  bad.push_back({"15 bytes", b});
+  bad.push_back({"46 bytes", b});
   b = Blob();
   b.push_back(0);
-  bad.push_back({"17 bytes", b});
-  for (const uint8_t format : {0, 2, 0xff})
+  bad.push_back({"48 bytes", b});
+  // the first format: 16 bytes, without the capabilities; nothing is kept or found by it
+  b = Blob();
+  b.resize(16);
+  b[0] = 1;
+  bad.push_back({"the first format, 16 bytes", b});
+  for (const uint8_t format : {0, 1, 3, 0xff})
   {
     b = Blob();
     b[0] = format;
@@ -214,14 +239,27 @@ static void TestIdentity()
 
 static C::Kept K(int converter, int display, bool works, int64_t when)
 {
-  char key[33], disp[17];
-  std::snprintf(key, sizeof(key), "%032x", static_cast<unsigned int>(converter));
+  char key[2 * C::ID_SIZE + 1], disp[17];
+  std::snprintf(key, sizeof(key), "%0*x", static_cast<int>(2 * C::ID_SIZE), static_cast<unsigned int>(converter));
   std::snprintf(disp, sizeof(disp), "%016x", static_cast<unsigned int>(display));
   return {key, disp, works, when};
 }
 
 static void TestKept()
 {
+  // what the guided test keeps is found by the identity with its capabilities: the same converter
+  // again, its answer; one that says the same of itself but declares other capabilities, none
+  {
+    auto b = Blob();
+    b[17] = 0x14;
+    const auto other = C::IdentityOf(b);
+    const auto file = C::ReadKept(C::WriteKept(C::Remember({}, {C::IdentityOf(Blob()).key, DISPLAY, true, 1765432100})));
+    Check("Recall: the same converter again, through the file: its test",
+          file.size() == 1 && C::Recall(file, C::IdentityOf(Blob()).key, DISPLAY) == C::Tested::WORKS);
+    Check("Recall: another converter that says the same of itself: not tested",
+          other.valid && C::Recall(file, other.key, DISPLAY) == C::Tested::NONE);
+  }
+
   std::vector<C::Kept> kept;
   kept = C::Remember(kept, K(1, 1, false, 100));
   kept = C::Remember(kept, K(2, 1, true, 101));
@@ -283,6 +321,7 @@ static void TestKept()
   const std::vector<std::string> wrong = {
       upper + " " + d + " works 5",           // upper-case hexadecimal
       k.substr(1) + " " + d + " works 5",     // a key too short
+      k.substr(0, 32) + " " + d + " works 5", // a key of the first format (16 bytes)
       k + "0 " + d + " works 5",              // a key too long
       k + " " + d.substr(1) + " works 5",     // a display too short
       k + " " + d + " maybe 5",               // neither works nor fails
@@ -459,7 +498,7 @@ static void TestSignalsThrough()
         C::HdrTunnelThrough(UNLISTED, identityOf(lspcon)) &&
             C::HdrTunnelThrough(FORCED, identityOf(lspcon)));
   auto unread = lspcon;
-  unread[0] = 2;
+  unread[0] = 1; // the first format
   Check("HDR over the tunnel: an identity of another format: not asked for",
         !C::HdrTunnelThrough(UNLISTED, identityOf(unread)));
   Check("HDR over the tunnel: no identity at all: not asked for",

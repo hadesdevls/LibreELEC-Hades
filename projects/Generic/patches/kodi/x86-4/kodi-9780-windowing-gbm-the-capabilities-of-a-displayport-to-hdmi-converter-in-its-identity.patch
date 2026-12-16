@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:00:39 +0000
+Subject: [PATCH] [Hades][windowing/gbm] The capabilities of a DisplayPort to
+ HDMI converter in its identity
+
+DVBRIDGE_DV_CONVERTER_ID now carries the capabilities that the DPCD of
+the port declares: the receiver capabilities and, as far as they declare
+them, those of the downstream ports, 47 bytes in a second format.
+
+DV_CONVERTER reads only that format and keeps the guided test of a
+converter by all 47 bytes. Many converters give no maker, no name and
+revisions of zero, and two of them were one identity: what the user
+found of one was taken for the other. Now they are two tests where
+their chips or firmware declare other capabilities, and the same
+converter with the same firmware finds its test again.
+
+An identity of the first format is not read: nothing is kept or found
+by it, and Automatic offers the tunnel through an unlisted converter
+only after its test, as before. The words in the log stay the same.
+---
+ xbmc/windowing/gbm/drm/DVConverter.h | 28 ++++++++++++++++------------
+ 1 file changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/drm/DVConverter.h b/xbmc/windowing/gbm/drm/DVConverter.h
+index 7d877763d9a0b6d5af71b244cf8aacb2894c2f8e..19caf7d6d02aca39e3b5934ed06d66c3d7351d53 100644
+--- a/xbmc/windowing/gbm/drm/DVConverter.h
++++ b/xbmc/windowing/gbm/drm/DVConverter.h
+@@ -40,12 +40,14 @@ namespace KODI::WINDOWING::GBM
+  * list.
+  *
+  * The kernel also gives who the converter is (DVBRIDGE_DV_CONVERTER_ID: where it is, its maker's
+- * OUI, its device identification, its hardware and firmware revisions). Where nobody has seen a
+- * converter carry the vendor InfoFrame, the user can test it (videoscreen.hadesdvconvertertest): a
+- * Dolby Vision test pattern goes through it, and a question that goes away by itself after 15
+- * seconds asks whether it shows. Only a Yes counts. The answer is kept by that identity and the
+- * display's EDID, and Automatic then offers the tunnel through that converter to that display:
+- * another firmware, or another display, is another test.
++ * OUI, its device identification, its hardware and firmware revisions, and the capabilities that
++ * the DPCD of the port declares, which tell apart two converters that say the same of themselves,
++ * or nothing: linux-9887). Where nobody has seen a converter carry the vendor InfoFrame, the user
++ * can test it (videoscreen.hadesdvconvertertest): a Dolby Vision test pattern goes through it, and a
++ * question that goes away by itself after 15 seconds asks whether it shows. Only a Yes counts. The
++ * answer is kept by that identity and the display's EDID, and Automatic then offers the tunnel
++ * through that converter to that display: another chip, another firmware, or another display, is
++ * another test.
+  *
+  * Nothing of DRM is here: a test runs it on the host.
+  */
+@@ -53,11 +55,13 @@ namespace DV_CONVERTER
+ {
+ 
+ constexpr std::string_view PROPERTY = "DVBRIDGE_DV_CONVERTER";
+-//! Who the converter is: a blob of ID_SIZE bytes, read only (drm_dvbridge_pcon.h of linux-9830)
++//! Who the converter is: a blob of ID_SIZE bytes, read only (drm_dvbridge_pcon.h of linux-9830,
++//! with the capabilities of linux-9887)
+ constexpr std::string_view ID_PROPERTY = "DVBRIDGE_DV_CONVERTER_ID";
+-constexpr size_t ID_SIZE = 16;
+-//! The format of those bytes that this reads (their first byte)
+-constexpr uint8_t ID_FORMAT = 1;
++constexpr size_t ID_SIZE = 47;
++//! The format of those bytes that this reads (their first byte): 2, with the capabilities. The
++//! first one, 16 bytes without them, is not read: nothing is kept or found by it
++constexpr uint8_t ID_FORMAT = 2;
+ 
+ //! The setting videoscreen.hadesdvconverter
+ enum class Use
+@@ -221,7 +225,7 @@ struct Identity
+   uint8_t firmwareMinor = 0;
+   //! the firmware's tables say that the port is an HDMI one: the converter is on the board
+   bool onBoard = false;
+-  //! the 16 bytes in hexadecimal: what a test is kept by
++  //! the ID_SIZE bytes in hexadecimal, the capabilities with them: what a test is kept by
+   std::string key;
+ };
+ 
+@@ -321,7 +325,7 @@ constexpr size_t KEPT_LIMIT = 32;
+ //! A test that is kept
+ struct Kept
+ {
+-  std::string key; //!< Identity::key: 32 hexadecimal digits
++  std::string key; //!< Identity::key: 2 * ID_SIZE hexadecimal digits
+   std::string display; //!< the display: the first 16 hexadecimal digits of the SHA-256 of its EDID
+   bool works = false;
+   int64_t when = 0; //!< seconds since 1970, as the clock had it

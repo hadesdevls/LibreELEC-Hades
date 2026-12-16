@@ -4104,6 +4104,18 @@ MUTANTS = [
       [('      return tested == Tested::WORKS   ? "tested"\n', '      return tested != Tested::NONE   ? "tested"\n')], {'dvconverter': '-'}),
     m('dvconverter-id-any-format', G + 'drm/DVConverter.h',
       [('  if (blob.size() != ID_SIZE || blob[0] != ID_FORMAT || blob[1] < 1 || blob[1] > 3)\n', '  if (blob.size() != ID_SIZE || blob[1] < 1 || blob[1] > 3)\n')], {'dvconverter': '-'}),
+    # (2.0: the capabilities of the port's DPCD in the identity, linux-9887: the first format read again, its size,
+    # a key without the capabilities, a kept test of the first format read)
+    m('dvconverter-id-first-format', G + 'drm/DVConverter.h',
+      [('constexpr uint8_t ID_FORMAT = 2;\n', 'constexpr uint8_t ID_FORMAT = 1;\n')], {'dvconverter': '-'}),
+    m('dvconverter-id-first-size', G + 'drm/DVConverter.h',
+      [('constexpr size_t ID_SIZE = 47;\n', 'constexpr size_t ID_SIZE = 16;\n')], {'dvconverter': '-'}),
+    m('dvconverter-id-key-without-capabilities', G + 'drm/DVConverter.h',
+      [('  for (const uint8_t b : blob)\n  {\n    id.key += HEX[b >> 4];\n',
+        '  for (const uint8_t b : std::vector<uint8_t>(blob.begin(), blob.begin() + 16))\n  {\n    id.key += HEX[b >> 4];\n')],
+      {'dvconverter': '-'}),
+    m('dvconverter-kept-first-format-key', G + 'drm/DVConverter.h',
+      [('!IsLowerHex(part[0], 2 * ID_SIZE)', '!IsLowerHex(part[0], 32)')], {'dvconverter': '-'}),
     # (2.0: Low-Latency, the HDMI 1.4b signalling and HDR over the tunnel through a converter, issue #57)
     m('dvconverter-behind-listed-only', G + 'drm/DVConverter.h',
       [('  return verdict && *verdict >= static_cast<uint64_t>(Verdict::UNLISTED) &&\n',
