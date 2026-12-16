@@ -1,0 +1,109 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+#
+# hades-bdj-buda start | stop | clear: what discs with BD-Live keep from one time they are played to
+# the next (their binding unit data area, the BUDA: downloaded extras and the files a disc writes for
+# itself). It is a file system of its own, 1 GiB at most, in one file on /storage, mounted for the BD-J
+# service with BD-Live (hades-bdj-net@.service) at $MNT, owned by the service's user:
+# - a disc cannot fill /storage: the file system is full at 1 GiB, and it is mounted only while /storage
+#   has room for it to grow to that and 1 GiB more;
+# - nothing in it can be run: it is mounted noexec, nosuid and nodev, the service adds NoExecPaths=,
+#   and the service's own seccomp filter refuses execve() anyway;
+# - deleting it is deleting one file. The file is sparse: it takes on /storage about what was written.
+# Without it (BD-Live off, or this could not mount it) the service keeps nothing: the disc gets a
+# folder in memory that ends with it, as before.
+#   start  (hades-bdj-buda.service, before the first disc with BD-Live) makes the file if it is not
+#          there, checks it, and mounts it; a file that cannot be repaired is replaced by an empty one.
+#          With too little room on /storage it mounts nothing (exit 1): the disc keeps nothing this time
+#   stop   unmounts it
+#   clear  (Kodi, "Delete what BD-Live discs keep") refused while a disc with BD-Live is open (exit 2);
+#          else unmounts and deletes it (exit 0). The next disc with BD-Live starts an empty one.
+
+DIR=/storage/.cache/hades-bdlive
+IMG=$DIR/buda.img
+MNT=$DIR/buda
+# its size, and the room on /storage that is left for the rest of the system (KiB)
+SIZE_KIB=1048576
+MARGIN_KIB=1048576
+# the user and group of the BD-J service (hadesbdj, packages/mediacenter/hades-bdj/package.mk)
+OWNER=975:975
+LOCK=/run/hades-bdj-buda.lock
+
+say() {
+  echo "hades-bdj-buda: $*" >&2
+}
+
+# a disc with BD-Live is open: an instance of hades-bdj-net@.service is there
+in_use() {
+  systemctl list-units --no-legend --plain --state=activating,active,deactivating,reloading \
+    'hades-bdj-net@*.service' 2>/dev/null | grep -q .
+}
+
+start() {
+  mountpoint -q "$MNT" && return 0
+  # the folder is root's alone: the service sees only $MNT, through its own bind mount; unmounted,
+  # $MNT is root's and cannot be written by the service, which then keeps nothing
+  mkdir -p "$MNT" || return 1
+  chown root:root "$DIR" "$MNT" && chmod 0700 "$DIR" && chmod 0755 "$MNT" || return 1
+  if [ -f "$IMG" ]; then
+    # 0: clean, 1 and 2: repaired; 4 and above: not repaired, or not a file system
+    e2fsck -p "$IMG" >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" -ge 4 ]; then
+      say "$IMG could not be repaired (e2fsck: $rc): an empty one replaces it"
+      rm -f "$IMG" || return 1
+    fi
+  fi
+  # room on /storage for what it can still grow (the file is sparse) and the margin
+  used=0
+  [ -f "$IMG" ] && used=$(du -k "$IMG" | cut -f1)
+  room=$(df -Pk "$DIR" | awk 'NR == 2 { print $4 }')
+  if [ -z "$room" ] || [ "$room" -lt $((SIZE_KIB - ${used:-0} + MARGIN_KIB)) ]; then
+    say "${room:-?} KiB free on /storage, less than what discs may still keep and 1 GiB more: nothing is kept this time"
+    return 1
+  fi
+  if [ ! -f "$IMG" ]; then
+    # small: 8192 files, a 4 MiB journal, nothing reserved for root
+    mke2fs -q -F -t ext4 -m 0 -N 8192 -J size=4 -L hades-bdlive -E root_owner=$OWNER "$IMG" "${SIZE_KIB}k" >/dev/null ||
+      { say "$IMG could not be made"; rm -f "$IMG"; return 1; }
+    chmod 0600 "$IMG"
+  fi
+  mount -t ext4 -o loop,nosuid,nodev,noexec,noatime,errors=remount-ro "$IMG" "$MNT" ||
+    { say "$IMG could not be mounted"; return 1; }
+  chown $OWNER "$MNT" && chmod 0700 "$MNT"
+}
+
+stop() {
+  if mountpoint -q "$MNT"; then
+    umount "$MNT" || { say "$MNT could not be unmounted"; return 1; }
+  fi
+  return 0
+}
+
+case "$1" in
+  start | stop)
+    exec 9>"$LOCK" && flock 9 || exit 1
+    "$1"
+    ;;
+  clear)
+    if in_use; then
+      say "a disc with BD-Live is open: nothing deleted"
+      exit 2
+    fi
+    systemctl stop hades-bdj-buda.service
+    exec 9>"$LOCK" && flock 9 || exit 1
+    # a disc opened in between: its start of hades-bdj-buda.service waits for this lock, or it is open
+    if in_use; then
+      say "a disc with BD-Live is open: nothing deleted"
+      exit 2
+    fi
+    stop || exit 1
+    rm -f "$IMG" || exit 1
+    say "deleted what discs with BD-Live kept"
+    ;;
+  *)
+    echo "usage: $0 start | stop | clear" >&2
+    exit 64
+    ;;
+esac

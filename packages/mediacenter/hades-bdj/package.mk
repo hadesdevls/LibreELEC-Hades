@@ -13,6 +13,11 @@
 # (that unit says how). Names are resolved by the player; the JVM gets them through the resolver of
 # the module org.videolan.hades.bdlive (bdlive/, JEP 418), built here with the compiler that openjdk
 # makes for the build host on the way, and installed as /usr/lib/hades-bdj/hades-bdlive.jar.
+#
+# With BD-Live, what a disc downloads is kept from one time it is played to the next in a file system
+# of its own, 1 GiB at most, that nothing can run from: /storage/.cache/hades-bdlive/buda.img,
+# mounted by hades-bdj-buda.service (as root, before the first disc with BD-Live) with
+# scripts/hades-bdj-buda, which also deletes it for the player's "Delete what BD-Live discs keep".
 
 PKG_NAME="hades-bdj"
 PKG_VERSION="1.0"
@@ -47,6 +52,7 @@ makeinstall_target() {
   # system.d/ and tmpfiles.d/ of this package are installed by the build system
   mkdir -p ${INSTALL}/usr/lib/hades-bdj
     cp -p ${PKG_BUILD}/bdlive/hades-bdlive.jar ${INSTALL}/usr/lib/hades-bdj/
+    install -m 0755 ${PKG_DIR}/scripts/hades-bdj-buda ${INSTALL}/usr/lib/hades-bdj/
 }
 
 post_install() {
