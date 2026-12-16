@@ -4,7 +4,9 @@
 # Hades: Services of the LibreELEC settings add-on, where the safe defaults are met (LibreELEC-settings-9095 and 9096):
 # Samba's "How to connect" and the question before sharing without a password, the button of the SSH password that
 # says why SSH takes only keys, and Network access (Recommended or As in LibreELEC: what holds, what a choice changes,
-# that As in LibreELEC asks first, the log of Kodi, the page of the wizard), and the control from a phone app
+# that As in LibreELEC asks first, the log of Kodi, the page of the wizard); without a password, the media shares only
+# or every share (LibreELEC-settings-9891 and 9892: the choice, its question, the fields shown, How to connect, a
+# configuration from before it, Network access, and the strings in every language); and the control from a phone app
 # (LibreELEC-settings-9017 and 9545: the web server starts only with its authentication and a password, and what a run
 # that does not finish turned on is turned off again; 9880: the text before it says, in every language, that the web
 # server asks for the password and ports 9090 and 9777 for none; 9882: how to connect names the Samba password
@@ -32,7 +34,8 @@ def check(ok, text):
 
 
 # ---- the strings
-IDS = list(range(34121, 34131)) + [n for n in range(34140, 34170) if n not in (34147, 34161)]
+IDS = list(range(34121, 34131)) + [n for n in range(34140, 34175) if n not in (34147, 34161)]
+GUEST_IDS = list(range(34170, 34175))
 
 
 def po_entries(path):
@@ -48,7 +51,7 @@ for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
     p = os.path.join(ADDON, 'resources', 'language', f'resource.language.{lang}', 'strings.po')
     entries = po_entries(p) if os.path.exists(p) else {}
     ok = all(len(entries.get(n, [])) == 1 for n in IDS)
-    check(ok, f'{lang}: the strings of 9095 and 9096, once each')
+    check(ok, f'{lang}: the strings of 9095, 9096 and 9891, once each')
     if not ok:
         continue
     if lang == 'en_gb':
@@ -70,6 +73,28 @@ check(english and 'Windows 11' in english.get(34130, '') and 'root' in english.g
 check(english and all(w in english.get(34141, '') for w in ('Recommended', 'As in LibreELEC', 'firewall', 'AirPlay',
                                                              'Updates never change it', 'internal disks')),
       'en_gb: the help of Network access says both choices, that updates keep it, and the internal disks')
+check(english and all(w in english.get(34171, '') for w in ('Off, the default', 'media shares', 'LibreELEC', 'root')),
+      'en_gb: the help of every share without a password says the default, the media shares, LibreELEC and root')
+q130 = english.get(34130, '').split('[CR][CR]')
+check(english and 'media shares' in english.get(34172, '') and len(q130) == 3 and
+      english.get(34172, '').endswith('[CR][CR]'.join(q130[1:])) and
+      english.get(34173, '').endswith(english.get(34128, '').split('[CR][CR]')[-1]) and 'media shares' in english.get(34173, ''),
+      'en_gb: the question for the media shares and How to connect end with what Windows does, as 34130 and 34128')
+# every language that carries Hades' texts (its entry 34169) carries the new ones, translated, English in msgid, and
+# 34172 and 34173 end with its own sentences of 34130 and 34128 (9892)
+LANGDIR = os.path.join(ADDON, 'resources', 'language')
+langs, bad = 0, []
+for d in sorted(os.listdir(LANGDIR)):
+    e = po_entries(os.path.join(LANGDIR, d, 'strings.po'))
+    if 34169 not in e or d.endswith('en_gb'):
+        continue
+    langs += 1
+    ok = all(len(e.get(n, [])) == 1 and e[n][0][0] == english.get(n) and e[n][0][1] for n in GUEST_IDS)
+    ok = ok and e[34172][0][1].endswith('[CR][CR]'.join(e[34130][0][1].split('[CR][CR]')[1:]))
+    ok = ok and e[34173][0][1].split('[CR][CR]')[0] not in e[34128][0][1] and \
+        e[34173][0][1].count('[CR][CR]') == 1 and e[34171][0][1].count('[CR]') == 1
+    bad += [] if ok else [d[len('resource.language.'):]]
+check(langs >= 71 and bad == [], f'every language with the texts of Hades ({langs}): 34170 to 34174 translated ({bad})')
 
 
 # (2.0) the text before the phone remote is set up (#32990 of 9017, said again by 9880), in every language of the add-on:
@@ -281,23 +306,27 @@ try:
     check(len(tv) == 1 and tv[0][1] == 's33175' and 'libreelec' in tv[0][2] and 'Ab12Cd34' in tv[0][2] and
           '\\\\' in tv[0][2] and 's34126 [B]\\\\192.168.1.20[/B]' in tv[0][2] and 's34127' in tv[0][2],
           'How to connect: the user, the password, the name and the address, what Windows and macOS need')
-    # turning the password off: asked, "no" preselected; no keeps it
+    # turning the password off: asked, "no" preselected; no keeps it. Every share not chosen: the question says what
+    # the media shares hold (34172), and the choice is written
     for answer, want in ((False, 'true'), (True, 'false')):
         set_service('samba', {'SAMBA_SECURE': 'true', 'SAMBA_USERNAME': 'libreelec', 'SAMBA_PASSWORD': 'Ab12Cd34'}, 1)
-        s.load_values(); Dialog.shown.clear(); Dialog.script = [answer]
+        s.load_values(); Dialog.shown.clear(); Dialog.script = [answer]; LOG.clear()
         item = Item(category='samba', entry='samba_secure', value='0')
         s.initialize_samba(listItem=item)
         yn = [x for x in Dialog.shown if x[0] == 'yesno']
-        check(len(yn) == 1 and yn[0][1:] == ('s34129', 's34130', xbmcgui.DLG_YESNO_NO_BTN) and
-              get_service_option('samba', 'SAMBA_SECURE') == want,
-              f'without a password: asked with no preselected; answer {answer}: SAMBA_SECURE={want}')
+        check(len(yn) == 1 and yn[0][1:] == ('s34129', 's34172', xbmcgui.DLG_YESNO_NO_BTN) and
+              get_service_option('samba', 'SAMBA_SECURE') == want and get_service_option('samba', 'SAMBA_GUEST_ALL') == 'false',
+              f'without a password: asked about the media shares, no preselected; answer {answer}: SAMBA_SECURE={want}')
+    check(any(m == 'Samba: the media shares without a password, as chosen' for l, m in LOG), 'said in the log of Kodi')
     Dialog.shown.clear()
     s.show_samba_login()
     tv = [x for x in Dialog.shown if x[0] == 'textviewer']
-    check(tv and tv[0][2].startswith('s34128') and 'Ab12Cd34' not in tv[0][2], 'How to connect without a password')
+    check(tv and tv[0][2].startswith('s33176') and 'Ab12Cd34' in tv[0][2] and 's34173' in tv[0][2] and
+          's34128' not in tv[0][2], 'How to connect, the media shares without a password: the login, and what opens to a guest')
     Dialog.shown.clear()
     s.initialize_samba(listItem=Item(category='samba', entry='samba_workgroup', value='WORKGROUP'))
     check([x for x in Dialog.shown if x[0] == 'yesno'] == [], 'another setting of Samba asks nothing')
+
     DEFAULT_PW['on'] = True; s.load_values()
     check(st['ssh']['settings']['ssh_passwd']['name'] == 's32209 (s34121)', 'SSH Password: the default one, keys only')
     DEFAULT_PW['on'] = False; s.load_values()
@@ -331,8 +360,10 @@ try:
     Dialog.shown.clear(); Dialog.script = [1, True]; LOG.clear(); RUNS.clear()
     s.set_net_access(listItem=Item())
     check(get_service_state('samba') == '1' and get_service_option('samba', 'SAMBA_SECURE') == 'false' and
+          get_service_option('samba', 'SAMBA_GUEST_ALL') == 'true' and
           open(s.NET_PROFILE).read() == 'libreelec\n' and get_service_state('iptables') == '0' and
-          KODI['services.airplay'] is True, 'As in LibreELEC: Samba on without a password, SSH, no firewall, AirPlay on')
+          KODI['services.airplay'] is True,
+          'As in LibreELEC: Samba on without a password at every share, SSH, no firewall, AirPlay on')
     check(['systemctl', 'try-reload-or-restart', 'sshd.service'] in RUNS, 'sshd told at once')
     check(s.net_state() == 'libreelec' and st['netaccess']['settings']['net_access']['name'] == 's34140 (s34145)',
           'it says As in LibreELEC')
@@ -364,8 +395,9 @@ try:
     s.NET_PROFILE and open(s.NET_PROFILE, 'w').write('libreelec\n')
     s.load_values(); Dialog.shown.clear()
     s.choose_net_access('recommended')
-    check(get_service_option('samba', 'SAMBA_SECURE') == 'true' and get_service_state('samba') == '0',
-          'Samba off: kept off, with a password for when it is turned on')
+    check(get_service_option('samba', 'SAMBA_SECURE') == 'true' and get_service_state('samba') == '0' and
+          get_service_option('samba', 'SAMBA_GUEST_ALL') == 'false',
+          'Samba off: kept off, with a password for when it is turned on (and the media shares only without one)')
     # Kodi refuses AirPlay: said
     KODI['refuse'] = True; KODI['services.airplay'] = False; Dialog.shown.clear(); Dialog.script = [True]
     s.choose_net_access('libreelec')
@@ -432,6 +464,97 @@ try:
     now = phone({}, ignore='services.esallinterfaces')
     check(not now['services.webserver'] and not now['services.esenabled'] and now['services.webserverauthentication'] and
           ('ok', 's32987', 's32994') in Dialog.shown, f'phone: a setting left off by Kodi: undone ({now})')
+
+    # ---- 9891: without a password, the media shares only, or every share as chosen
+    ga = st['samba']['settings'].get('samba_guest_all', {})
+    check(ga.get('name') == 34170 and ga.get('InfoText') == 34171 and ga.get('type') == 'bool' and
+          ga.get('action') == 'initialize_samba' and ga.get('parent') == {'entry': 'samba_secure', 'value': ['0']},
+          'Samba: Every share without a password, under the password, while it is off')
+    if not ga:
+        # (the last part of the test: what comes before it has run)
+        print(f'{fails} FAILED (no choice of every share: its checks are not run)')
+        sys.exit(1)
+
+    def shown(entry):
+        return 'hidden' not in st['samba']['settings'][entry]
+
+    def fields():
+        return tuple(shown(e) for e in ('samba_guest_all', 'samba_username', 'samba_password'))
+
+    # what is shown: the choice where the password is off; the user and the password wherever a share asks for them
+    set_service('samba', {'SAMBA_SECURE': 'true', 'SAMBA_USERNAME': 'libreelec', 'SAMBA_PASSWORD': 'Ab12Cd34'}, 1)
+    s.load_values()
+    check(fields() == (False, True, True) and ga['value'] == '0', 'with the password: the user and the password, no choice')
+    set_service('samba', {'SAMBA_SECURE': 'false', 'SAMBA_GUEST_ALL': 'false', 'SAMBA_USERNAME': 'libreelec',
+                          'SAMBA_PASSWORD': 'Ab12Cd34'}, 1)
+    s.load_values()
+    check(fields() == (True, True, True) and ga['value'] == '0', 'the media shares only: the choice, the user and the password')
+    # choosing every share: asked with what every share holds (34130), no preselected; no keeps the media shares only
+    for answer, want in ((False, 'false'), (True, 'true')):
+        set_service('samba', {'SAMBA_SECURE': 'false', 'SAMBA_GUEST_ALL': 'false', 'SAMBA_USERNAME': 'libreelec',
+                              'SAMBA_PASSWORD': 'Ab12Cd34'}, 1)
+        s.load_values(); Dialog.shown.clear(); Dialog.script = [answer]; LOG.clear()
+        s.initialize_samba(listItem=Item(category='samba', entry='samba_guest_all', value='1'))
+        yn = [x for x in Dialog.shown if x[0] == 'yesno']
+        check(len(yn) == 1 and yn[0][1:] == ('s34129', 's34130', xbmcgui.DLG_YESNO_NO_BTN) and
+              get_service_option('samba', 'SAMBA_GUEST_ALL') == want and get_service_option('samba', 'SAMBA_SECURE') == 'false',
+              f'every share: asked with what it opens, no preselected; answer {answer}: SAMBA_GUEST_ALL={want}')
+    check(any(m == 'Samba: every share without a password, as chosen' for l, m in LOG) and
+          fields() == (True, False, False), 'every share: said in the log; no user and no password shown')
+    Dialog.shown.clear()
+    s.show_samba_login()
+    tv = [x for x in Dialog.shown if x[0] == 'textviewer']
+    check(tv and tv[0][2].startswith('s34128') and 'Ab12Cd34' not in tv[0][2] and 's34173' not in tv[0][2],
+          'How to connect, every share without a password: as a guest, as in LibreELEC')
+    # turning every share off, or the password off with every share chosen: asked once, or not at all
+    Dialog.shown.clear(); Dialog.script = []
+    s.initialize_samba(listItem=Item(category='samba', entry='samba_guest_all', value='0'))
+    check([x for x in Dialog.shown if x[0] == 'yesno'] == [] and get_service_option('samba', 'SAMBA_GUEST_ALL') == 'false',
+          'back to the media shares only: nothing asked')
+    set_service('samba', {'SAMBA_SECURE': 'true', 'SAMBA_GUEST_ALL': 'true', 'SAMBA_USERNAME': 'libreelec',
+                          'SAMBA_PASSWORD': 'Ab12Cd34'}, 1)
+    s.load_values(); Dialog.shown.clear(); Dialog.script = [True]
+    s.initialize_samba(listItem=Item(category='samba', entry='samba_secure', value='0'))
+    yn = [x for x in Dialog.shown if x[0] == 'yesno']
+    check(len(yn) == 1 and yn[0][2] == 's34130' and get_service_option('samba', 'SAMBA_GUEST_ALL') == 'true',
+          'the password off where every share was chosen: asked with what every share holds')
+    # Samba off: none of the three
+    set_service('samba', {}, 0)
+    s.load_values()
+    s.initialize_samba()
+    check(fields() == (False, False, False), 'Samba off: no choice, no user, no password')
+    # a configuration from before the choice (no SAMBA_GUEST_ALL): the password off gives the media shares only,
+    # unless Network access is As in LibreELEC; with the password, the media shares only for later
+    for conf, profile, want, net in (({'SAMBA_SECURE': 'false'}, None, '0', 'guest'),
+                                     ({'SAMBA_SECURE': 'false'}, 'libreelec\n', '1', 'open'),
+                                     ({'SAMBA_SECURE': 'true'}, 'libreelec\n', '0', 'password')):
+        set_service('samba', dict(conf, SAMBA_USERNAME='libreelec', SAMBA_PASSWORD='Ab12Cd34'), 1)
+        if profile:
+            open(s.NET_PROFILE, 'w').write(profile)
+        elif os.path.exists(s.NET_PROFILE):
+            os.remove(s.NET_PROFILE)
+        s.load_values()
+        now = s.net_now()['samba']
+        Dialog.shown.clear(); Dialog.script = []
+        s.initialize_samba(listItem=Item(category='samba', entry='samba_workgroup', value='WORKGROUP'))
+        written = get_service_option('samba', 'SAMBA_GUEST_ALL')
+        check(ga['value'] == want and now == net and written == ('true' if want == '1' else 'false'),
+              f'from before the choice, {conf} and Network access {profile and profile.strip()}: {net}, then written '
+              f'({ga["value"]} {now} {written})')
+    if os.path.exists(s.NET_PROFILE):
+        os.remove(s.NET_PROFILE)
+    # the media shares only: Network access says it, and Recommended gives the password back, with the login
+    set_service('samba', {'SAMBA_SECURE': 'false', 'SAMBA_GUEST_ALL': 'false', 'SAMBA_USERNAME': 'libreelec',
+                          'SAMBA_PASSWORD': 'Ab12Cd34'}, 1)
+    set_service('iptables', {'RULES': 'home'}, 1)
+    KODI['services.airplay'] = False; s.load_values()
+    check(s.net_now()['samba'] == 'guest' and s.net_state() == 'own', 'the media shares only: Your own settings')
+    Dialog.shown.clear(); Dialog.script = [0]
+    s.set_net_access(listItem=Item())
+    tv = [x for x in Dialog.shown if x[0] == 'textviewer']
+    check(get_service_option('samba', 'SAMBA_SECURE') == 'true' and get_service_option('samba', 'SAMBA_GUEST_ALL') == 'false' and
+          s.net_state() == 'recommended' and tv and 's34174' in tv[-1][2] and 's33176' in tv[-1][2],
+          'Recommended from the media shares only: the password, what changed (34174), and the login')
 finally:
     shutil.rmtree(work, ignore_errors=True)
 
