@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 """linebreak_gen.py <kodi tree> <out>: <out>/wrap_pieces.h, the wrapping of a line of the GUI as Kodi has it, word for
-word: from xbmc/guilib/GUITextLayout.cpp, CGUIString's constructor, CGUITextLayout::WrapText(), NextWrapPosition() and
-LineBreakText(); from GUITextLayout.h, CanWrapAtLetter(). They go into a CGUITextLayout of the test that has only what
-they use (the font, the lines and the height); the font and the log are the test's (linebreak_stubs.h)."""
+word: from xbmc/guilib/GUITextLayout.cpp, CGUIString's constructor, CGUITextLayout::HasRightToLeft(), WrapText(),
+NextWrapPosition() and LineBreakText(); from GUITextLayout.h, CanWrapAtLetter() and the declarations of WrapText(),
+HasRightToLeft() and VisualText(). They go into a CGUITextLayout of the test that has only what they use (the font, the
+lines and the height); the font and the log are the test's (linebreak_stubs.h), and so is VisualText(), the bidi
+algorithm (linebreak_test.cpp)."""
 import os
 import re
 import sys
@@ -35,7 +37,16 @@ def function(head):
     return block(src, m.start())
 
 
+def declaration(name):
+    """the declaration of a member of CGUITextLayout in GUITextLayout.h, on one line, as it is"""
+    found = re.findall(r'^  (?:static )?[\w:<>]+ ' + name + r'\([^;\n]*\);\n', hdr, re.M)
+    if len(found) != 1:
+        sys.exit('%d declarations of %s() in GUITextLayout.h' % (len(found), name))
+    return found[0]
+
+
 pieces = [function('CGUIString::CGUIString(iString start, iString end, bool carriageReturn)'),
+          function('bool CGUITextLayout::HasRightToLeft('),
           function('void CGUITextLayout::WrapText('),
           function('vecText::const_iterator CGUITextLayout::NextWrapPosition('),
           function('void CGUITextLayout::LineBreakText(')]
@@ -49,7 +60,7 @@ with open(os.path.join(OUT, 'wrap_pieces.h'), 'w', encoding='utf-8') as out:
               '#pragma once\n#include "linebreak_stubs.h"\n#include "guilib/TextLineBreak.h"\n\n'
               'class CGUITextLayout\n{\npublic:\n'
               '  explicit CGUITextLayout(CGUIFont* font, float maxHeight = 0) : m_font(font), m_maxHeight(maxHeight) {}\n'
-              '  void WrapText(const vecText& text, float maxWidth);\n'
+              + declaration('WrapText') + declaration('HasRightToLeft') + declaration('VisualText') +
               '  void LineBreakText(const vecText& text, std::vector<CGUIString>& lines);\n'
               '  vecText::const_iterator NextWrapPosition(vecText::const_iterator from,\n'
               '                                           vecText::const_iterator end) const;\n')

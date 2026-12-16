@@ -12,7 +12,10 @@
 // - a text with no letter of CJK (Latin, punctuation, Korean, Thai, a smiley of the BMP...) wraps where it did
 //   before: NextWrapPosition() finds its spaces and nothing else, from every position of 20000 random texts;
 // - in 20000 random texts that mix them, no letter is lost or repeated and no line is wider than the width, unless
-//   it has a single letter.
+//   it has a single letter;
+// - a line with no letter written from right to left is measured as stored, never through VisualText(); a line with
+//   Hebrew is measured through it, and with this font, as wide in either order, wraps where the same line with Latin
+//   letters in place of the Hebrew ones does (the most letters that fit, found by halving).
 #include "wrap_pieces.h"
 
 #include <cstdio>
@@ -27,6 +30,7 @@ namespace
 {
 int g_failed = 0;
 int g_checks = 0;
+int g_visualCalls = 0;
 
 void Check(bool ok, const std::string& what)
 {
@@ -107,6 +111,14 @@ void Pair(char16_t before, char16_t after, bool want)
   Check(CanBreakBetween(before, after) == want, name);
 }
 } // namespace
+
+// the bidi algorithm of Kodi (BidiFlip, with FriBidi) is not in the test: in its place, the line in reverse, which is
+// what it does with a run of Hebrew, and the number of calls
+vecText CGUITextLayout::VisualText(std::span<const character_t> text, bool)
+{
+  ++g_visualCalls;
+  return vecText(text.rbegin(), text.rend());
+}
 
 int main(int argc, char** argv)
 {
@@ -253,6 +265,35 @@ int main(int argc, char** argv)
     }
     Check(lost == 0, "no letter lost or repeated in mixed texts (" + std::to_string(lost) + " texts)");
     Check(wide == 0, "no line wider than the width but for a single letter (" + std::to_string(wide) + ")");
+  }
+  Check(g_visualCalls == 0, "a line with no letter written from right to left is measured as stored (" +
+                                std::to_string(g_visualCalls) + " calls of VisualText)");
+  {
+    const std::u16string hebrew = u"\u05D0\u05D1\u05D2 abc,()1";
+    size_t differ = 0;
+    for (int n = 0; n < 5000; ++n)
+    {
+      std::u16string text;
+      std::u16string latin;
+      const int length = static_cast<int>(1 + random() % 30);
+      for (int i = 0; i < length; ++i)
+      {
+        const char16_t c = hebrew[random() % hebrew.size()];
+        text += c;
+        latin += (c >= 0x05D0 && c <= 0x05D2) ? static_cast<char16_t>(u'x' + (c - 0x05D0)) : c;
+      }
+      const float width = static_cast<float>(1 + random() % 11);
+      std::vector<size_t> drawn;
+      std::vector<size_t> stored;
+      for (const auto& line : Wrap(text, width))
+        drawn.push_back(line.size());
+      for (const auto& line : Wrap(latin, width))
+        stored.push_back(line.size());
+      differ += drawn != stored;
+    }
+    Check(g_visualCalls > 0, "a line with Hebrew is measured as it is drawn, through VisualText");
+    Check(differ == 0, "a line with Hebrew wraps where the same line in Latin does (" + std::to_string(differ) +
+                           " texts differ)");
   }
 
   std::printf("%d checks, %d failed\n", g_checks, g_failed);

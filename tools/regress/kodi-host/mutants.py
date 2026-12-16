@@ -3660,6 +3660,17 @@ MUTANTS = [
       [('  return ((a | b) & kCjk) && !(b & kNoBreakBefore) && !(a & kNoBreakAfter);\n', '  return !(b & kNoBreakBefore) && !(a & kNoBreakAfter);\n')], {'linebreak': 2}),
     m('cjk-table-row', LBRK,
       [('    {0x3000, 0x3002, kCjk | kNoBreakBefore},\n', '    {0x3000, 0x3002, kCjk},\n')], {'linebreak': 5}),
+    # ---- a line written from right to left is measured as it is drawn, through VisualText() (GUITextLayout.cpp)
+    # (every line measured through it; none; a word too long for a line cut one letter short of what fits)
+    m('rtl-measured-always', GTL,
+      [('    const bool measureDrawn = HasRightToLeft(line.m_text);\n', '    const bool measureDrawn = true;\n')],
+      {'linebreak': 1}),
+    m('rtl-measured-as-stored', GTL,
+      [('    const bool measureDrawn = HasRightToLeft(line.m_text);\n', '    const bool measureDrawn = false;\n')],
+      {'linebreak': 1}),
+    m('rtl-word-cut-short', GTL,
+      [('        if (widthOf(start, start + static_cast<ptrdiff_t>(middle)) <= maxWidth)\n',
+        '        if (widthOf(start, start + static_cast<ptrdiff_t>(middle)) < maxWidth)\n')], {'linebreak': 1}),
     # (2.0: subtitles changed in a pause, shown in the pause: pausesubs)
     m('pause-subs-not-picked-again', PRM, [('  RefreshOverlaysInPause();\n\n  // Run libass', '\n  // Run libass')],
       {'pausesubs': 1}),
