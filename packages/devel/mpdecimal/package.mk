@@ -10,3 +10,9 @@ PKG_URL="https://www.bytereef.org/software/mpdecimal/releases/${PKG_NAME}-${PKG_
 PKG_DEPENDS_HOST="ccache:host"
 PKG_DEPENDS_TARGET="gcc:host"
 PKG_LONGDESC="mpdecimal is a package for correctly-rounded arbitrary precision decimal floating point arithmetic"
+
+# Hades: libmpdec++ is linked with LDXXFLAGS, which nothing sets, not with LDFLAGS (which libmpdec takes, and with it
+# the flag that binds every symbol at load): that flag, and only it
+pre_configure_target() {
+  export LDXXFLAGS="${LDFLAGS_OPTIM_BINDNOW}"
+}
