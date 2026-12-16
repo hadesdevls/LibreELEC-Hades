@@ -1357,21 +1357,29 @@ function oneline(x,   r) {
 # Hades: a line that is a section of its own ("[<name>]") is held until the next one (SMBH), which says whether it is
 # the share of a drive in the configuration of Samba (/run/samba/smb.conf, which Submit Log sends): samba-config writes
 # "[<name>]" and then "  path = /media/<name>" for each drive, the name of its folder in /var/media, which is often
-# its label ("Juan's Disk"). Such a section has the marker of the drive in the path below it; any other goes through
-# the rules as any line ("[global]", "[Logfiles]", a line of a crash log such as "[New LWP 1234]"). n: the next line,
-# "" where there is none.
-function smbsec(n,   h, v, p) {
+# its label ("Juan's Disk"). Where the label is no name that Samba takes as it is ("[", "]", "%" or "\" in it, spaces
+# that Samba folds, a name that another share has), the share has a name of its own ("Juan_s Disk_", "Juan Disk-2") and
+# its path is a link of that name in /run/samba/media. A section is such a share by where its path leads, whatever its
+# name: a folder right in /media, /var/media or /run/samba/media. Its name gets a marker, and so does the name of the
+# link in its path (returns 1: the line of the path is written here); any other goes through the rules as any line
+# ("[global]", "[Logfiles]", a line of a crash log such as "[New LWP 1234]"). n: the next line, "" where there is none.
+function smbsec(n,   h, v, p, k, r, t) {
 	h = SMBH; SMBH = ""
 	v = substr(h, 2, index(h, "]") - 2)
 	if (match(n, /^[ \t]*path[ \t]*=[ \t]*/)) {
-		p = substr(n, RLENGTH + 1); sub(/[ \t]+$/, "", p)
-		if (p == "/media/" v || p == "/var/media/" v) {
+		k = substr(n, 1, RLENGTH); r = substr(n, RLENGTH + 1)
+		p = r; sub(/[ \t]+$/, "", p); t = substr(r, length(p) + 1)
+		if (p ~ /^\/(var\/media|media|run\/samba\/media)\/[^\/]+$/) {
 			NM = 0; NMN = 0; TOOMANY = 0
 			emit("[" pnamec(v, "volume", "") substr(h, index(h, "]")))
-			return
+			if (p !~ /^\/run\/samba\/media\//) return 0
+			NM = 0; NMN = 0; TOOMANY = 0
+			emit(k "/run/samba/media/" pnamec(substr(p, 18), "volume", "") t)
+			return 1
 		}
 	}
 	oneline(h)
+	return 0
 }
 # What comes out is held one line, so that a last line that had no line end gets none: redact.sh puts a line
 # end and the line LAST (a random word of its run) after its input, and the line before LAST is then empty
@@ -1431,7 +1439,7 @@ LAST != "" && $0 == LAST { if (SMBH != "") smbsec(""); ENDED = 1; next }
 	# (the byte 034 is what the placeholders of digests are made with: none comes from the input)
 	if (index($0, "\034")) gsub(/\034/, "?")
 	# (Hades: a section held by the line before: this line says what it is)
-	if (SMBH != "") smbsec($0)
+	if (SMBH != "" && smbsec($0)) next
 	if (length($0) >= 32767) { flush(); emit("[left out, a line of 32767 characters or more]"); next }
 	if ($0 ~ /^[ \t]*[0-9a-f]{32}[ \t]*$/ || $0 ~ /^([0-9a-f][0-9a-f] ){15}[0-9a-f][0-9a-f] *$/) { hold($0); next }
 	flush()
