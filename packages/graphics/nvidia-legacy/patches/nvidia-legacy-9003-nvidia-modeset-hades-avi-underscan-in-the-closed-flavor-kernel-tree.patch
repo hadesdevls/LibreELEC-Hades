@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:11:19 +0000
+Subject: [PATCH] nvidia-modeset: hades_avi_underscan in the closed-flavor
+ kernel/ tree
+
+nvidia-legacy builds the kernel modules of driver 580 from the kernel/
+tree of NVIDIA's .run, with the NVKMS core of nvidia-legacy-open. That
+core asks for nvkms_hades_avi_underscan() (nvidia-legacy-open-9102),
+which the kernel-open/ tree of nvidia-legacy-open defines, but the
+nvidia-modeset-linux.c of kernel/ is the .run's own, which differs from
+the open one and is not taken from it, so modpost stopped the build:
+"nvidia-modeset.ko: symbol 'nvkms_hades_avi_underscan' undefined!".
+
+This adds the same parameter and function to it, as nvidia-legacy-9000
+does for hades_hdr_ycbcr422: hades_avi_underscan, a bool, off by
+default, writable by root (0644). With it set, every AVI InfoFrame of
+the module says underscanned; with Dolby Vision the core says so
+whatever it is set to. Every nvkms_ function that the core calls is now
+defined by the objects of kernel/.
+---
+ kernel/nvidia-modeset/nvidia-modeset-linux.c       | 14 ++++++++++++++
+ .../nvidia-modeset/nvidia-modeset-os-interface.h   |  1 +
+ 2 files changed, 15 insertions(+)
+
+diff --git a/kernel/nvidia-modeset/nvidia-modeset-linux.c b/kernel/nvidia-modeset/nvidia-modeset-linux.c
+index 0d7268c..f95730a 100644
+--- a/kernel/nvidia-modeset/nvidia-modeset-linux.c
++++ b/kernel/nvidia-modeset/nvidia-modeset-linux.c
+@@ -183,6 +183,20 @@ NvBool nvkms_hades_hdr_ycbcr422(void)
+     return hades_hdr_ycbcr422;
+ }
+ 
++/*
++ * Hades: every AVI InfoFrame of an HDMI head says underscanned, SDR and HDR
++ * too (nvHadesAviUnderscanned()); off by default, when only Dolby Vision does.
++ * Writable by root: Kodi's setting sets it, and it applies from the next mode
++ * set of the head, or the next change of its HDR or vendor InfoFrame.
++ */
++static bool hades_avi_underscan = false;
++module_param_named(hades_avi_underscan, hades_avi_underscan, bool, 0644);
++
++NvBool nvkms_hades_avi_underscan(void)
++{
++    return hades_avi_underscan;
++}
++
+ NvBool nvkms_vblank_sem_control(void)
+ {
+     return vblank_sem_control;
+diff --git a/kernel/nvidia-modeset/nvidia-modeset-os-interface.h b/kernel/nvidia-modeset/nvidia-modeset-os-interface.h
+index 0c2bd82..3036320 100644
+--- a/kernel/nvidia-modeset/nvidia-modeset-os-interface.h
++++ b/kernel/nvidia-modeset/nvidia-modeset-os-interface.h
+@@ -116,6 +116,7 @@ NvBool nvkms_disable_hdmi_frl(void);
+ NvBool nvkms_disable_vrr_memclk_switch(void);
+ NvBool nvkms_hdmi_deepcolor(void);
+ NvBool nvkms_hades_hdr_ycbcr422(void); /* Hades */
++NvBool nvkms_hades_avi_underscan(void); /* Hades */
+ NvBool nvkms_vblank_sem_control(void);
+ NvBool nvkms_opportunistic_display_sync(void);
+ enum NvKmsDebugForceColorSpace nvkms_debug_force_color_space(void);
