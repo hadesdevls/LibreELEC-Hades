@@ -23,6 +23,11 @@
 #              line in the files that are not logs, the shares of drives that Samba renamed, a DisplayID block cut
 #              short or longer than its section, and what pastekodi uploads; those of REGRESS_SYSTEM_BEFORE must fail
 #              exactly those 9 checks
+#   savedstarts the folders of the starts that the diagnostics saved, as the report of the settings and the copy to a
+#              USB drive read them (saved_starts_test.sh): the filter of this version is set in folder.sh only, a start
+#              saved with it is in the report and is something to copy, one of an earlier filter is left out; and four
+#              mutants that must fail exactly their checks: report.sh, and to-usb.sh, with a FILTERED of their own, and
+#              each taking the folders of every filter
 # What is tested comes from the tree (REGRESS_LE_REF, by git archive); the tools, from REGRESS_LE_BUILD and the system
 # tree REGRESS_LE_SYSTEM (default: image/system of REGRESS_LE_BUILD), read only. Every mutant's failure is its own: each
 # failed check is one that it takes out (rg_fails with an identity).
@@ -160,4 +165,33 @@ stage_diagfilter() {
   rg_rm "$RG_W/diagfilter"
 }
 
-rg_main "harness mkimage serial firewall autoshare diagfilter" "$@"
+stage_savedstarts() {
+  local T=$RG_W/savedstarts/tree M=$RG_W/savedstarts/mut L v m f old new ids SD=packages/sysutils/hades-diag/scripts
+  [ -x "$SYS/usr/bin/busybox" ] || { rg_item savedstarts FAILED "no busybox in the system tree $SYS"; return 1; }
+  rg_le_tree "$T" $SD
+  L=$RG_W/logs/savedstarts.log
+  rg_log "$L" bash "$HERE/saved_starts_test.sh" "$SYS" "$T/$SD"
+  v=$(rg_pass "$L" '^SAVED: 5 checks passed, 0 failed$' '^  FAIL ')
+  rg_item savedstarts "$(rg_say "$v")" "$(rg_rest "$v")"
+  # the mutants: <name>|<script>|<a line of it>|<the line in its place>|<the checks that must fail, and they only>. A reader
+  # with a FILTERED of its own, and a reader that takes the folders of every filter
+  while IFS='|' read -r m f old new ids; do
+    rg_fresh "$M"; cp -a "$T/$SD/." "$M/"
+    if ! O="$old" N="$new" awk '$0 == ENVIRON["O"] { print ENVIRON["N"]; n++; next } { print } END { exit n != 1 }' \
+         "$T/$SD/$f" > "$M/$f"; then
+      rg_item savedstarts.mut.$m FAILED "$f has no line '$old' to change"; continue
+    fi
+    L=$RG_W/logs/savedstarts.mut.$m.log
+    rg_log "$L" bash "$HERE/saved_starts_test.sh" "$SYS" "$M"
+    v=$(rg_fails "$L" "$(printf '%s\n' "$ids" | tr '|' '\n' | wc -l)" '^  FAIL ' "^  FAIL ($ids) ")
+    rg_item savedstarts.mut.$m "$(rg_say "$v")" "$(rg_rest "$v")"
+  done <<'MUT'
+report|report.sh|. $L/folder.sh|FILTERED=4|1|2
+tousb|to-usb.sh|. /usr/lib/hades-diag/folder.sh|FILTERED=4|1|4
+reportall|report.sh|    if [ "$(cat "$D/$f/.filtered" 2>/dev/null)" != "$FILTERED" ]; then|    if false; then|3
+tousball|to-usb.sh|    [ -d "$f" ] && [ "$(cat "$f/.filtered" 2>/dev/null)" = "$FILTERED" ] && return 0|    [ -d "$f" ] && return 0|5
+MUT
+  rg_rm "$RG_W/savedstarts"
+}
+
+rg_main "harness mkimage serial firewall autoshare diagfilter savedstarts" "$@"
