@@ -15,7 +15,8 @@
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), the response of Dolby Vision mapped to SDR to the
-# scene's minimum (stage l1min), what the luma hook of an upscaler's shader sees in a
+# scene's minimum (stage l1min), the HDR10 metadata told of Dolby Vision for each kind of level 6 block (stage
+# l6static), what the luma hook of an upscaler's shader sees in a
 # picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the upscalers
 # with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), what the bridge says of an
 # HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the player makes the
@@ -44,7 +45,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l6static upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1704,6 +1705,37 @@ stage_l1min() {
     else rg_item l1min-mutant-phi-linear FAILED "the input read along a line: $n tables fail the reference; the test: $(grep -a -m1 -E '^(PASSED|FAILED)' "$O/mp.log")"; fi
   else rg_item l1min-mutant-phi-linear FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/l1min-phi-linear" "$O/mp"
+  rg_rm "$O/t"
+}
+
+# The HDR10 metadata an output is told of a picture of Dolby Vision (l6static_test.c, 2.0: dvbridge_hdr10_static()) for
+# each kind of level 6 block, against what a licensed decoder sent for the same metadata: in one direction no block,
+# one of all four 0, a whole block, one that cannot be a mastering display and one of a black level alone as before;
+# in the other a block of light levels alone ({0, 0, MaxCLL, MaxFALL}) gives the range of the source with its light
+# levels, as the decoder sent them. Two mutants: those light levels left out (the rule until 2.0: the checks of that
+# block must fail and no other) and taken with a black level alone too (the check of that block must fail, no other).
+stage_l6static() {
+  local K L F O v n o m name want
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/l6static; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/l6static_test.c" "$O/t" ||
+    { rg_item l6static FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/l6static.log" nice -n 19 timeout 600 "$O/t"
+  v=$(rg_pass "$O/l6static.log" '^PASSED: 0 failed$')
+  rg_item l6static "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/l6static.log") checks; $(grep -a -m1 '^CASES ' "$O/l6static.log" | cut -c7-)"
+  # <mutant>:<ERE of the ids of the checks that must fail, and of no other>
+  for m in 'light-dropped:(decoder-)?light-only' 'black-ignored:black-only'; do
+    name=${m%%:*}; want=${m#*:}
+    if mutant "l6static-$name" "$TS/mut-l6static-$name.py" dvbridge_placebo.c &&
+      rg_bridge "$RG_W/mut/l6static-$name" "$L" "$F" "$TS/l6static_test.c" "$O/m-$name"; then
+      rg_log "$O/m-$name.log" nice -n 19 timeout 600 "$O/m-$name"
+      n=$(grep -a -c -E "^FAIL: $want" "$O/m-$name.log"); o=$(grep -a '^FAIL:' "$O/m-$name.log" | grep -a -c -v -E "^FAIL: $want")
+      if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then
+        rg_item "l6static-mutant-$name" PASSED "caught: $n checks fail ($(grep -a '^FAIL:' "$O/m-$name.log" | sed 's/^FAIL: //; s/:.*//' | tr '\n' ' ' | sed 's/ $//')), no other"
+      else rg_item "l6static-mutant-$name" FAILED "$n checks of $want fail, $o others"; fi
+    else rg_item "l6static-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/l6static-$name" "$O/m-$name"
+  done
   rg_rm "$O/t"
 }
 
