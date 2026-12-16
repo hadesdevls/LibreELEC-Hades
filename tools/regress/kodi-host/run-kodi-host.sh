@@ -349,7 +349,10 @@
 #             address of HTTP as libcurl takes it (httpaddress_test.cpp: HttpAddress.h with HttpSourceMemory.cpp: its
 #             spaces and the letters of its path encoded, nothing else, and the memory of the addresses that finds it
 #             either way), a server that refused a second connection read over one after a redirect too, and no scan
-#             of the timeline on a connection of its own there (onecon_src_check.py)
+#             of the timeline on a connection of its own there (onecon_src_check.py); and a disc image read for
+#             30 s where its address redirected to, without asking the address again, and the address asked
+#             where that fails (knownredirect_test.cpp: FindRecentRedirect() of HttpSourceMemory.cpp;
+#             knownredirect_src_check.py: CCurlFile)
 #             (summary/summary_test.cpp: PlaybackSummary.h, with what one look costs), and in the source where it
 #             is looked at (twice a second at most, from memory) and how it is published (the values before their
 #             state, the keys kept when the page closes, the source said only while a video plays)
@@ -686,6 +689,10 @@ build() {
                      -I $S/fix/netstubs -I $X $X/filesystem/HttpSourceMemory.cpp $S/fix/httpaddress_test.cpp \
                      -o $D/t ;;
       onecon_src) cp $S/fix/onecon_src_check.py $D/t ;;
+      knownredirect) $CXX ${WERR:-} -Wall -Wextra -Wshadow $SAN -fno-sanitize-recover=all -I $S/fix/credstubs \
+                       -I $S/fix/netstubs -I $X $X/filesystem/HttpSourceMemory.cpp $S/fix/knownredirect_test.cpp \
+                       -o $D/t ;;
+      knownredirect_src) cp $S/fix/knownredirect_src_check.py $D/t ;;
       bluray_analysis) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I $X -isystem $FFB/include \
                          $S/fix/bluray_analysis_test.cpp $FFB/lib/libavformat.a $FFB/lib/libavcodec.a \
                          $FFB/lib/libavutil.a -lm -pthread -o $D/t ;;
@@ -1209,7 +1216,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|eac3set_src|onecon_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
     guiinfo_src) $RG_PY $D/t $K ;;
     aviunderscan_src) $RG_PY $D/t $K ;;
@@ -1344,6 +1351,7 @@ pass_re() {
     filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
     credentials_src) echo '^CREDENTIALS-SRC PASSED$' ;;
     onecon_src) echo '^ONECON-SRC PASSED$' ;;
+    knownredirect_src) echo '^KNOWNREDIRECT-SRC PASSED$' ;;
     bluray_analysis_src) echo '^BLURAY-ANALYSIS-SRC PASSED$' ;;
     kept_src) echo '^KEPT-SRC PASSED$' ;;
     bluray_analysis) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
@@ -2506,9 +2514,11 @@ STAGES="$STAGES guiinfo"
 # (filecache, filecache_src), its zones filled by turns (cacheturns), and the whole of it in real time against a
 # source with latency (netcache, alone: it is timed), with their mutants
 stage_cache() {
-  check filecache filecache_src cacheturns fileopen credentials credentials_src httpaddress onecon_src
+  check filecache filecache_src cacheturns fileopen credentials credentials_src httpaddress onecon_src \
+    knownredirect knownredirect_src
   check netcache
-  mutants filecache filecache_src cacheturns netcache fileopen credentials credentials_src httpaddress onecon_src
+  mutants filecache filecache_src cacheturns netcache fileopen credentials credentials_src httpaddress onecon_src \
+    knownredirect knownredirect_src
   mutants_clean
 }
 STAGES="$STAGES cache"
