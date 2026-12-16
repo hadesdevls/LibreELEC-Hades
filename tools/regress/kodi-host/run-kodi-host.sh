@@ -117,7 +117,10 @@
 #             LibreELEC-settings-9252, with stand-ins for Kodi and a made-up /proc/asound; and the same with 9252
 #             reversed, which must fail); (2.0) the help of a setting of Hades that is not at its default says its
 #             default (settings_default_src.py: GUIDialogSettingsBase.cpp, and the strings)
-#   overlay   the GL matrix stacks: no function of Kodi pops a level that it did not push (overlay/matrix_balance.py)
+#   overlay   the GL matrix stacks: no function of Kodi pops a level that it did not push (overlay/matrix_balance.py);
+#             (2.0) a batch of the GUI's text drawn by the OpenGL ES font renderer with its own shader, texture and
+#             blending, also for a font that has not cached a glyph and after other draws, and no OpenGL error left
+#             (overlay/fontbatch_gl_test.cpp: its LastEnd() on the software GPU, with its mutants)
 #   chroma    the chroma of the 4:2:0 pictures that Kodi's GLES renderer draws itself: the siting and the
 #             step-down of its filter (chroma_step_test.cpp: ChromaStepDown.h), and Kodi's YUV shaders of the tree
 #             on the software GPU against a model of each way of taking the chroma, in the four layouts of the
@@ -802,6 +805,14 @@ build() {
         gles=$(glesinc) && $CXX $([ $t = addondraw_gl ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -DHAS_GLES=3 \
           -DKODI_TREE="\"$K\"" -I $S/stereo/glstub -I $X -isystem $gles $S/stereo/addondraw_gl_test.cpp \
           /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
+      # (2.0: a batch of the GUI's text drawn with the attribute locations of another shader, GL_INVALID_VALUE that
+      # libplacebo took for its own error; -DOLD_RULE LastEnd() as it was, which must fail)
+      fontbatch_gl|fontbatch_gl-old-rule)
+        gles=$(glesinc) && $RG_PY -c "import sys; s = open(sys.argv[1], encoding='utf-8').read(); a = s.index('void CGUIFontTTFGLES::LastEnd()\n{'); open(sys.argv[2], 'w', encoding='utf-8').write(s[a:s.index('\n}\n', a) + 3])" \
+          $X/guilib/GUIFontTTFGLES.cpp $D/lastend.inc && \
+          $CXX $([ $t = fontbatch_gl ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -DKODI_TREE="\"$K\"" -I $D -isystem $gles \
+          $S/overlay/fontbatch_gl_test.cpp /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 \
+          -o $D/t ;;
       # (2.0, issue #50: the OSD over a 2D video, also in a frame whose GUI is not composited; -DOLD_RULE the video drawn
       # in the GUI pass by a GUI layer only, as before, which must fail)
       osdgui_gl|osdgui_gl-old-rule)
@@ -1307,7 +1318,7 @@ pass_re() {
     devchange-src) echo '^DEVCHANGE-SRC PASSED$' ;;
     vpaudio-src) echo '^VPAUDIO-SRC PASSED$' ;;
     keepalive-src) echo '^KEEPALIVE-SRC PASSED$' ;;
-    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|osdgui_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
+    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|fontbatch_gl*|osdgui_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
     fpown_src) echo '^FPOWN-SRC PASSED$' ;;
     bdimage*) echo '^BD-IMAGE PASSED' ;;
     bdpalette*) echo '^BD-PALETTE PASSED' ;;
@@ -1894,6 +1905,11 @@ stage_overlay() {
       "the first glMatrixModview.Push() of OverlayRendererGLES.cpp taken out: exit $(rg_exit "$L"); $(grep -a -m1 '^UNBALANCED' "$L" | cut -c1-140)"
   else rg_item matrix-balance-mutant FAILED "the mutant no longer applies: no glMatrixModview.Push(); in $f"; fi
   rg_rm "$M"
+  # (2.0: the text of the GUI drawn with the attribute locations of another shader)
+  check fontbatch_gl
+  must_fail fontbatch_gl-old-rule 4
+  mutants fontbatch_gl
+  mutants_clean
 }
 
 stage_stereo() {

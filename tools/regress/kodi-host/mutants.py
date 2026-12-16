@@ -39,6 +39,7 @@ PAP = 'xbmc/cores/paplayer/PAPlayer.cpp'
 DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
 DRO = 'xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h'
 AAZ = 'xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp'
+FT = 'xbmc/guilib/GUIFontTTFGLES.cpp'
 VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
 FM = 'xbmc/cores/VideoPlayer/FilmMemory.cpp'
@@ -133,6 +134,21 @@ MUTANTS = [
       [('  if (done != Done::NONE)\n    ++m_GUIElementCount;\n', '')], {'addondraw_gl': 1}),
     m('addondraw-pass-not-told', G + 'WinSystemGbmGLESContext.cpp', [('  m_guiFboDrawing = true;\n', '')],
       {'addondraw_gl': 1}),
+    # ---- (2.0) a batch of the GUI's text drawn by the OpenGL ES font renderer (CGUIFontTTFGLES::LastEnd()): its own
+    # shader, texture and blending, and no attribute call with an input that the shader has not (-1)
+    m('fontbatch-shader-not-set', FT,
+      [('  renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS\n',
+        '  if (false)\n    renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS\n')],
+      {'fontbatch_gl': 2}),  # (B; in A the locations of -1 are then skipped: no error there)
+    m('fontbatch-texture-not-bound', FT, [('  glBindTexture(GL_TEXTURE_2D, m_nTexture);\n\n  GLint posLoc',
+                                           '\n  GLint posLoc')], {'fontbatch_gl': 3}),
+    m('fontbatch-blend-not-set', FT, [('  glEnable(GL_BLEND);\n', '')], {'fontbatch_gl': 3}),
+    m('fontbatch-enabled-unchecked', FT, [('    if (location >= 0)\n      glEnableVertexAttribArray(location);',
+                                           '    glEnableVertexAttribArray(location);')], {'fontbatch_gl': 1}),
+    m('fontbatch-pointer-unchecked', FT, [('        if (colLoc >= 0)\n          glVertexAttribPointer(',
+                                           '        glVertexAttribPointer(')], {'fontbatch_gl': 1}),
+    m('fontbatch-disabled-unchecked', FT, [('    if (location >= 0)\n      glDisableVertexAttribArray(location);',
+                                            '    glDisableVertexAttribArray(location);')], {'fontbatch_gl': 1}),
     # ---- (2.0, issue #50) the video under a GUI that is not composited in a frame (VideoInGuiPass.h and its callers);
     # the mutant -before puts back the rule before: the video in the GUI pass by a GUI layer only
     m('osdgui-rule-before', 'xbmc/cores/VideoPlayer/VideoRenderers/VideoInGuiPass.h',
