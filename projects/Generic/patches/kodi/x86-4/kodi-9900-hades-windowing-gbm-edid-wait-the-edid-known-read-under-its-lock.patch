@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:18:30 +0000
+Subject: [PATCH] [Hades][windowing/gbm] EDID wait: the EDID known read under
+ its lock
+
+A video that starts while the EDID of a Dolby Vision display is away
+waits for it (AwaitEdidBack()) and compares what comes back with the
+EDID known. That EDID was read outside the lock under which the looks
+at the display write it, and a move of Kodi to another output
+(AdoptOutput(), on the application thread) wrote it, with the rest of
+what the looks keep, under no lock at all: a video that started during
+such a move could read a vector while it was replaced.
+
+The EDID known is now copied under the lock of the looks, once, as the
+wait begins, and AdoptOutput() sets what it sets of the display under
+that lock too, in the order the looks take their locks (this one, then
+the converter's).
+
+And a wait that ran out holds until an EDID is read again, as its flag
+says, but only a video that found the EDID there, or a look after a
+hot-plug event, cleared it: an EDID read by the menus' own look, or by
+a move to another output, left it set, and the next absence was not
+waited for. Every look that reads an EDID, and a move, now clear it.
+
+Fixes: a69f89c729cb ("[Hades][windowing/gbm] Native Dolby Vision after an EDID briefly away")
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 37 +++++++++++++++++++++--------
+ xbmc/windowing/gbm/WinSystemGbm.h   | 12 ++++++----
+ 2 files changed, 34 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index f920f67b152b672b1183f42a10d8248b1ed3d67f..000edbcd3a903980242e65e0e941b1308bd2d055 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -3147,8 +3147,15 @@ bool CWinSystemGbm::AwaitEdidBack(bool& another)
+     return false;
+   }
+   const auto info = DVDisplayInfo();
++  // (the EDID known, as the looks at the display leave it: they write it under their lock, also
++  // on the thread that draws, AdoptOutput())
++  std::vector<uint8_t> known;
++  {
++    std::unique_lock lookLock(m_displayLookLock);
++    known = m_displayEdid;
++  }
+   auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
+-  if (!connector || !EDID_RETURN::Waits(info && info->SupportsDolbyVision(), !m_displayEdid.empty(), away,
++  if (!connector || !EDID_RETURN::Waits(info && info->SupportsDolbyVision(), !known.empty(), away,
+                                         m_displayAsleep, m_edidWaitSpent))
+     return false;
+   CLog::Log(LOGINFO,
+@@ -3189,7 +3196,7 @@ bool CWinSystemGbm::AwaitEdidBack(bool& another)
+     }
+     const EDID_RETURN::Step step = g_application.IsStopping()
+                                        ? EDID_RETURN::Step::OUT
+-                                       : EDID_RETURN::Next(waited, connected, edid, m_displayEdid);
++                                       : EDID_RETURN::Next(waited, connected, edid, known);
+     if (step == EDID_RETURN::Step::WAIT)
+       continue;
+     if (step == EDID_RETURN::Step::OUT)
+@@ -3319,7 +3326,11 @@ bool CWinSystemGbm::CheckDisplayChange(bool& another)
+     return back;
+   }
+   if (outcome.read)
++  {
+     m_dvEdidUnread = false;
++    // (an EDID was read: the next absence may be waited for again)
++    m_edidWaitSpent = false;
++  }
+   if (!outcome.adopt)
+     return back;
+   another = true;
+@@ -3416,6 +3427,7 @@ void CWinSystemGbm::AdoptDisplayAfterHotplug(const std::vector<uint8_t>& edid)
+     }
+     back = m_displayGone.exchange(false);
+     m_dvEdidUnread = false;
++    m_edidWaitSpent = false;
+     CLog::Log(LOGINFO,
+               "Display: after a hot-plug event the display on {} is another one ({}): what Kodi "
+               "knows of it (HDR, Dolby Vision, 3D, its sound) is of this one from now on",
+@@ -5351,14 +5363,19 @@ void CWinSystemGbm::AdoptOutput()
+   m_modesHotplugs = m_displayWatch ? m_displayWatch->Hotplugs() : 0;
+ #ifdef HAVE_DVBRIDGE
+   // Another display: as when a video finds the display changed (DVNewVideo()), and a failure of
+-  // native output on the display before counts no more
+-  m_displayEdid = edid;
+-  SetDVConverterDisplay(edid);
+-  m_dvDisplaySeen = info && info->SupportsDolbyVision();
+-  m_dvEdidUnread = false;
+-  m_displayGone = false;
+-  m_dvDisplayGeneration++;
+-  m_lookHotplugs = m_displayWatch ? m_displayWatch->Hotplugs() : 0;
++  // native output on the display before counts no more (under the lock of the looks at the
++  // display, as they write it: a video that starts reads it, AwaitEdidBack())
++  {
++    std::unique_lock lookLock(m_displayLookLock);
++    m_displayEdid = edid;
++    SetDVConverterDisplay(edid);
++    m_dvDisplaySeen = info && info->SupportsDolbyVision();
++    m_dvEdidUnread = false;
++    m_edidWaitSpent = false;
++    m_displayGone = false;
++    m_dvDisplayGeneration++;
++    m_lookHotplugs = m_displayWatch ? m_displayWatch->Hotplugs() : 0;
++  }
+   {
+     std::unique_lock lock(m_dvRetryLock);
+     m_dvRetryBackoff = 0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 789e15513ca45cab314d302f02062d9c5b10e4aa..5a1e5a5db737fe15e173952177b220e961f48e5b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -920,11 +920,12 @@ protected:
+   //! EDID_RETURN::MAX_MS runs out, once per absence (EdidReturn.h; DVNewVideo(), VideoPlayer). Where it comes
+   //! back, the display is looked at as by CheckDisplayChange(), under m_displayLookLock, and its result returned
+   bool AwaitEdidBack(bool& another);
+-  //! ... a wait ran out, and no EDID was read since
++  //! ... a wait ran out, and no EDID was read since (every look that reads one clears it)
+   std::atomic<bool> m_edidWaitSpent{false};
+   //! Hades: held around CheckDisplayChange(): by DVNewVideo() (VideoPlayer) and by the menus' own look
+-  //! (DVMenusLookAtDisplay(), render thread); and by the look after a hot-plug event
+-  //! (AdoptDisplayAfterHotplug())
++  //! (DVMenusLookAtDisplay(), render thread); by the look after a hot-plug event
++  //! (AdoptDisplayAfterHotplug()); around what AdoptOutput() sets of the display (the thread that
++  //! draws); and where AwaitEdidBack() reads the EDID known
+   std::mutex m_displayLookLock;
+   /*!
+    * \brief Hades: what Kodi knows of the display becomes what this EDID says, which can be read
+@@ -1112,9 +1113,10 @@ protected:
+   bool DVHdmi14bOn() const;
+   unsigned int m_dvRetryWait{0}; //!< videos still to start before native output is tried again
+   unsigned int m_dvRetryBackoff{0}; //!< the wait after the last failure: 1, 2, 4, 8
+-  std::vector<uint8_t> m_displayEdid; //!< set at init, then only by DVNewVideo (VideoPlayer)
++  //! set at init, then under m_displayLookLock: by the looks at the display and by AdoptOutput()
++  std::vector<uint8_t> m_displayEdid;
+   //! Hades: the hot-plug events of the device that the last look at the display had heard of
+-  //! (CDRMDisplayWatch::Hotplugs()); only DVNewVideo (VideoPlayer)
++  //! (CDRMDisplayWatch::Hotplugs()); written under m_displayLookLock
+   unsigned int m_lookHotplugs{0};
+   //! Hades: the EDID with a copy of its block 0 (CDisplayInfo::BaseBlockCopy()) for which the
+   //! output was probed again, once (CheckDisplayChange()); only DVNewVideo (VideoPlayer)
