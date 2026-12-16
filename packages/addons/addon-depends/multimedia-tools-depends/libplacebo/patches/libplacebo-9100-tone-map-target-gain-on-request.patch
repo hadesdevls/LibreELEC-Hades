@@ -1,0 +1,112 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 +0000
+Subject: [PATCH] shaders/colorspace: a gain on the whole picture, where the
+ caller asks for it
+
+Some viewers want a brighter picture than the master gives on a dim
+display (a projector, an SDR television) and accept less room for the
+highlights in exchange. Raising the display's peak in the parameters
+does not do it for an HDR output, which is absolute, and scaling the
+output after the mapping would push the highlights above the peak.
+
+A field is added, pl_color_map_params.target_gain, 0 by default: no
+change. Above 1, the tone curve maps into the range it maps into (the
+display's, or that of the dynamic target) divided by the gain, its
+floor as well, and the exposure that the dynamic target already applies
+after the curve raises the result by the gain. Nothing goes above the
+display's peak and its black stays its black. The curve keeps the
+source's own peak (and that of its channels), not the display's peak it
+is raised to for a source that fits the display: a source within the
+lowered peak goes through untouched and is only raised. The gamut
+mapping still maps to the display's real range.
+
+Nothing changes where the field is 0 or 1: the same parameters, the
+same shader, the same bytes.
+
+License: LGPL-2.1-or-later, that of libplacebo and of the files changed,
+whose notices stay as they are.
+---
+
+ src/include/libplacebo/shaders/colorspace.h |  9 +++++++
+ src/shaders/colorspace.c                    | 38 +++++++++++++++++++++++++++++
+ 2 files changed, 47 insertions(+)
+
+diff --git a/src/include/libplacebo/shaders/colorspace.h b/src/include/libplacebo/shaders/colorspace.h
+index e3f28bb..2bf1d95 100644
+--- a/src/include/libplacebo/shaders/colorspace.h
++++ b/src/include/libplacebo/shaders/colorspace.h
+@@ -355,6 +355,15 @@ struct pl_color_map_params {
+     // or decreasing this will affect the visual appearance substantially.
+     float contrast_smoothness;
+ 
++    // Hades: a gain on the whole picture that the caller asks for, above
++    // 1.0: the tone curve maps into the display's range divided by it, and
++    // the result is raised by it, as the exposure of the dynamic target is
++    // applied (the other way): a brighter picture, with less room left for
++    // the highlights, none of it above the display's peak. The source's own
++    // range is kept, so a source within the lowered peak is not stretched
++    // to it. 0 or 1 (the default): no gain, as before.
++    float target_gain;
++
+     // --- Debugging options
+ 
+     // Force the use of a full tone-mapping LUT even for functions that have
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+index 1bdab57..8766c30 100644
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -2024,6 +2024,10 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+     tone.input_min  = pl_signal_black(tone.input_min,  tone.input_scaling);
+     tone.output_min = pl_signal_black(tone.output_min, tone.output_scaling);
+ 
++    // Hades: the source's own peak, before it is raised to the display's
++    // below (target_gain)
++    const float input_max_own = tone.input_max;
++
+     if (!params->inverse_tone_mapping) {
+         // Never exceed the source unless requested, but still allow
+         // black point adaptation. Adjust the input lumiance, such that the BPC
+@@ -2100,6 +2104,40 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+         }
+     }
+ 
++    // Hades: a gain the caller asks for (target_gain): the curve maps into
++    // the range it maps into (the display's, or the dynamic target's)
++    // divided by it, its floor as well, and the exposure raises the result
++    // by it. The input keeps the source's own peak (and that of its
++    // channels), not the display's it was raised to above: a source within
++    // the lowered peak goes through as it is, and is only raised.
++    if (params->target_gain > 1.0f && params->target_gain < 100.0f &&
++        !params->inverse_tone_mapping)
++    {
++        const float gain = params->target_gain;
++        const float into_nits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS,
++                                               tone.output_max);
++        tone.output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
++                                         into_nits / gain);
++        tone.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
++            pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.output_min) / gain);
++        float own_max = input_max_own;
++        const float own_scene = PL_MAX(src.hdr.scene_max[0],
++                PL_MAX(src.hdr.scene_max[1], src.hdr.scene_max[2]));
++        if (own_scene > 0) {
++            own_max = PL_MAX(own_max,
++                pl_hdr_rescale(PL_HDR_NITS, tone.input_scaling, own_scene));
++        }
++        tone.input_max = PL_MAX(own_max, tone.output_max);
++        dt_exposure *= gain;
++        if (obj) {
++            if (fabsf(dt_exposure - obj->tone.exposure) > 1e-3f) {
++                PL_DEBUG(sh, "Target gain: %.3fx (curve into %.0f nits, "
++                         "exposure %.3fx)", gain, into_nits / gain,
++                         dt_exposure);
++            }
++        }
++    }
++
+     const int *lut3d_size_def = pl_color_map_default_params.lut3d_size;
+     // Tone mapping and the gamut-mapping source extent share this space
+     pl_matrix3x3 space_mat;
+-- 
+2.47.1
+
