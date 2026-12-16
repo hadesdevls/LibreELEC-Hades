@@ -2077,7 +2077,7 @@ MUTANTS = [
         '      br.Skip(6); // sps_scaling_list_ref_layer_id\n'
         '    else if (br.Bit()) // sps_scaling_list_data_present_flag\n')],
       {'picture_timing': 2}),
-    # (int4) the picture timing read only where its verdict can change a choice of a mode (PictureTimingNotNeeded():
+    # the picture timing read only where its verdict can change a choice of a mode (PictureTimingNotNeeded():
     # a film at 23.976 with the VRR of videos off takes no time for it)
     m('timing-read-vrr-ignored', 'xbmc/utils/ProgressiveVideo.h',
       [('  if (n.vrrVideo)\n    return nullptr;\n', '')], {'picture_timing': 3}),
