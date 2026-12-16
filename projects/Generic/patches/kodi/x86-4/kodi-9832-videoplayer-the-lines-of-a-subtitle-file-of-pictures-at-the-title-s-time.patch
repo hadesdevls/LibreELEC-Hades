@@ -1,0 +1,544 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:14:49 +0000
+Subject: [PATCH] [VideoPlayer] The lines of a subtitle file of pictures at the
+ title's time
+
+A Blu-ray played from its menus gives the player the clock of each
+clip: on a play item whose IN time is at 601.4 s of its clip, the
+player's time is 601.4 s ahead of the title's. The lines of a text
+subtitle file are drawn by libass at the picture's time in the title
+already. Those of a file of pictures (VobSub .idx/.sub, PGS .sup) are
+read ahead by the subtitle demuxer and kept until their time, which was
+compared with the player's: the first ten minutes of lines were dropped
+at once, and the others came 601.4 s early.
+
+A line of a subtitle file is now kept on the file's time (its packet's
+time plus what the player took off it) and compared, for each picture,
+with the picture's time in the title, where a title tells it: the same
+shift the lines of a text file are drawn with. Where no title tells one
+(any other file), a line is compared as before, at its time less that
+offset. Where the title's time jumps against the player's (the disc's
+menu is a playlist of its own, and the film starts its title's time
+again), the file is read again from the picture's time in the title. A
+seek to a chapter and a file chosen during the playback are sought on
+the title's time; a seek in time is on it already.
+
+The idea of keeping the lines of the file on its own time and comparing
+them on one clock comes from CroqueMr (the patch
+0025-external-subtitle-file-clock of libreelec-x86-DV).
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |  1 +
+ .../DVDCodecs/Overlay/DVDOverlay.h            | 32 ++++++++++
+ .../cores/VideoPlayer/DVDOverlayContainer.cpp | 27 ++++++++-
+ xbmc/cores/VideoPlayer/DVDOverlayContainer.h  | 23 +++++++
+ xbmc/cores/VideoPlayer/PtsOffsetHistory.h     |  6 ++
+ xbmc/cores/VideoPlayer/SubtitleFileTime.h     | 60 +++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 45 +++++++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  9 +++
+ .../cores/VideoPlayer/VideoPlayerSubtitle.cpp | 22 +++++++
+ xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h  | 11 ++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  3 +-
+ 11 files changed, 234 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/SubtitleFileTime.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 1ef5378ef236ac5a300a1b21ce04a6a875fc2941..0bb02589034eb94d03ed44773efdc968ea029775 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -74,6 +74,7 @@ set(HEADERS AudioSinkAE.h
+             SeekLeftOut.h
+             SourceRate.h
+             StereoEyeSize.h
++            SubtitleFileTime.h
+             SubtitleSeekMemory.h
+             SubtitleSeekSearch.h
+             VideoPlayer.h
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+index a2a775af0bf914ce549c3e7c2e3e98e66e72bbad..b3232e2dcaec0aa5fa99b963f0662de494c6ebbd 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
+ #include <memory>
+ #include <stdexcept>
+ #include <vector>
+@@ -65,6 +67,8 @@ public:
+     m_stereoView = src.m_stereoView;
+     m_isBitmapSubtitle = src.m_isBitmapSubtitle;
+     m_subtitleStream = src.m_subtitleStream;
++    m_fileTime = src.m_fileTime;
++    m_fileOffset = src.m_fileOffset;
+   }
+ 
+   virtual ~CDVDOverlay() = default;
+@@ -141,6 +145,32 @@ public:
+   /*! \brief Which opening of a subtitle stream the overlay came from */
+   unsigned int GetSubtitleStream() const { return m_subtitleStream; }
+ 
++  /*!
++   * \brief Hades: a line of a subtitle file, put on the file's time: its times were the file's less
++   *        offset, which the player took off its packet (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)
++   */
++  void ToFileTime(double offset)
++  {
++    iPTSStartTime += offset;
++    if (iPTSStopTime != 0.0 && iPTSStopTime != DVD_NOPTS_VALUE)
++      iPTSStopTime += offset;
++    m_fileTime = true;
++    m_fileOffset = offset;
++  }
++
++  /*! \brief Hades: a group takes the time of its first overlay, on the file's time or not */
++  void TakeFileTime(const CDVDOverlay& first)
++  {
++    m_fileTime = first.m_fileTime;
++    m_fileOffset = first.m_fileOffset;
++  }
++
++  /*! \brief Hades: whether the overlay is a line of a subtitle file, on the file's time */
++  bool OnFileTime() const { return m_fileTime; }
++
++  /*! \brief Hades: what the player took off the times of the packet of a line of a file */
++  double FileOffset() const { return m_fileOffset; }
++
+   double iPTSStartTime;
+   double iPTSStopTime;
+   bool bForced; // display, no matter what
+@@ -156,6 +186,8 @@ protected:
+   bool m_discMenu;
+   bool m_isBitmapSubtitle;
+   unsigned int m_subtitleStream;
++  bool m_fileTime{false}; //!< Hades: ToFileTime()
++  double m_fileOffset{0.0}; //!< Hades: ToFileTime()
+ };
+ 
+ using VecOverlays = std::vector<std::shared_ptr<CDVDOverlay>>;
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+index 626c039f598a35a00aeaa137aac8a4d889e04f27..a96fe571fd34166d54566c01e867200ef3814a6b 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+@@ -10,8 +10,10 @@
+ 
+ #include "DVDCodecs/Overlay/DVDOverlay.h"
+ #include "DVDInputStreams/DVDInputStreamNavigator.h"
++#include "SubtitleFileTime.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <memory>
+ #include <mutex>
+ 
+@@ -78,7 +80,8 @@ void CDVDOverlayContainer::CleanUp(double pts)
+     // clear takes care of removing them
+     // also if stoptime = 0, it means the next subtitles will use its starttime as the stoptime
+     // which means we cannot delete overlays with stoptime 0
+-    if (!pOverlay->bForced && pOverlay->iPTSStopTime <= pts && pOverlay->iPTSStopTime != 0)
++    if (!pOverlay->bForced && pOverlay->iPTSStopTime <= TimeFor(*pOverlay, pts) &&
++        pOverlay->iPTSStopTime != 0)
+     {
+       //CLog::Log(LOGDEBUG,"CDVDOverlay::CleanUp, removing {}", (int)(pts / 1000));
+       //CLog::Log(LOGDEBUG,"CDVDOverlay::CleanUp, remove, start : {}, stop : {}", (int)(pOverlay->iPTSStartTime / 1000), (int)(pOverlay->iPTSStopTime / 1000));
+@@ -96,7 +99,7 @@ void CDVDOverlayContainer::CleanUp(double pts)
+         // There can be multiple overlays queued at same start point.
+         // Skip them to find a new start point.
+         if (pOverlay2->bForced && pOverlay2->IsDiscMenu() == pOverlay->IsDiscMenu() &&
+-            pOverlay2->iPTSStartTime <= pts)
++            pOverlay2->iPTSStartTime <= TimeFor(*pOverlay2, pts))
+           bNewer = true;
+       }
+ 
+@@ -111,6 +114,26 @@ void CDVDOverlayContainer::CleanUp(double pts)
+ 
+ }
+ 
++void CDVDOverlayContainer::SetTitleShift(std::optional<double> shift)
++{
++  m_titleShift = shift ? *shift : std::numeric_limits<double>::quiet_NaN();
++}
++
++double CDVDOverlayContainer::TimeFor(const CDVDOverlay& overlay, double pts) const
++{
++  if (!overlay.OnFileTime() || pts == DVD_NOPTS_VALUE)
++    return pts;
++  const double shift{m_titleShift};
++  return KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME::TimeFor(
++      pts, std::isnan(shift) ? std::nullopt : std::optional<double>(shift), overlay.FileOffset());
++}
++
++void CDVDOverlayContainer::ClearFileLines()
++{
++  std::unique_lock lock(*this);
++  std::erase_if(m_overlays, [](const auto& overlay) { return overlay->OnFileTime(); });
++}
++
+ void CDVDOverlayContainer::Flush()
+ {
+   std::unique_lock lock(*this);
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+index c63e30c60a275499b9c235ddf3238d72291751e5..5860bfadf49cad2248bac234f678258258177a1f 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+@@ -11,7 +11,10 @@
+ #include "DVDCodecs/Overlay/DVDOverlay.h"
+ #include "threads/CriticalSection.h"
+ 
++#include <atomic>
++#include <limits>
+ #include <memory>
++#include <optional>
+ 
+ class CDVDInputStreamNavigator;
+ class CDVDDemuxSPU;
+@@ -51,6 +54,24 @@ public:
+   void Flush();
+ 
+   void CleanUp(double pts); // validates all overlays against current pts
++
++  /*!
++   * \brief Hades: the time of the title less the player's, of the picture shown now (a Blu-ray),
++   *        or std::nullopt where no title tells one. From the player's thread.
++   */
++  void SetTitleShift(std::optional<double> shift);
++
++  /*!
++   * \brief Hades: the time an overlay is compared to, for a picture of the player's time pts: a line
++   *        of a subtitle file is on the file's time, the title's (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME);
++   *        the others are on the player's time, pts
++   */
++  double TimeFor(const CDVDOverlay& overlay, double pts) const;
++
++  /*!
++   * \brief Hades: delete the lines of a subtitle file, which is read again from elsewhere
++   */
++  void ClearFileLines();
+   size_t GetSize();
+   size_t GetSubtitleSize(); // number of overlays that are not disc menus
+ 
+@@ -69,4 +90,6 @@ private:
+   VecOverlays::iterator Remove(VecOverlays::iterator itOverlay); // removes a specific overlay
+ 
+   VecOverlays m_overlays;
++  //! Hades: SetTitleShift(), NaN for none
++  std::atomic<double> m_titleShift{std::numeric_limits<double>::quiet_NaN()};
+ };
+diff --git a/xbmc/cores/VideoPlayer/PtsOffsetHistory.h b/xbmc/cores/VideoPlayer/PtsOffsetHistory.h
+index 3796f015ddcf8b209bbf081e20b485ce4cbe3420..b99708f0fd5ca4cb0921ff1d6e4a1c597da669dd 100644
+--- a/xbmc/cores/VideoPlayer/PtsOffsetHistory.h
++++ b/xbmc/cores/VideoPlayer/PtsOffsetHistory.h
+@@ -132,6 +132,7 @@ public:
+   {
+     m_history.Reset(0.0);
+     m_known = false;
++    m_told = false;
+   }
+ 
+   //! A video packet of the player's time `dts`, whose title is `shift` later; under a
+@@ -142,6 +143,7 @@ public:
+     {
+       m_history.Reset(shift);
+       m_known = true;
++      m_told = true;
+       m_last = shift;
+       return;
+     }
+@@ -155,9 +157,13 @@ public:
+   //! input that knows its title's time)
+   double At(double pts) const { return m_history.At(pts); }
+ 
++  //! Whether a packet of this file told a shift (a Blu-ray): Forget() undoes it, Anew() does not
++  bool Told() const { return m_told; }
++
+ private:
+   CHistory m_history;
+   bool m_known{false};
++  bool m_told{false};
+   double m_last{0.0};
+ };
+ 
+diff --git a/xbmc/cores/VideoPlayer/SubtitleFileTime.h b/xbmc/cores/VideoPlayer/SubtitleFileTime.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9aa28c1c10aac195e3073435f30be7c7c4954bb0
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SubtitleFileTime.h
+@@ -0,0 +1,60 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <optional>
++
++/*!
++ * \brief The lines of a subtitle file of pictures (VobSub .idx/.sub, PGS .sup) on the title's time
++ *
++ * The times of a subtitle file are the title's. On a Blu-ray played from its menus the player's
++ * clock is the clock of the clip: on a play item whose IN time is 601.4 s, the lines of the file
++ * came 601.4 s early (the first ten minutes of them at once). The lines of a text file are drawn by
++ * libass at the picture's time in the title (CVideoPlayerSubtitle::Process()); those of a file of
++ * pictures are read ahead and kept until their time, so:
++ *  - a line of the file is kept on the file's time (CDVDOverlay::ToFileTime());
++ *  - it is compared to the picture's time in the title (CDVDOverlayContainer::TimeFor()), where a
++ *    title tells it (DemuxPacket::titleShift, CVideoPlayer::m_titleShift); elsewhere as before, to
++ *    the player's time plus what the player took off the line's packet;
++ *  - where the title's time jumps against the player's (another playlist: the disc's menus started
++ *    the film, or a menu's playlist that loops), the file is read again from the picture's time in
++ *    the title (Moved());
++ *  - a seek in time is on the title's time already; a seek to a chapter and a file opened during
++ *    the playback take the title's time of the player's (CVideoPlayer::SubtitleFileTimeOf()).
++ */
++namespace KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME
++{
++//! A jump of the title's time against the player's. The player takes off a jump of its own times of
++//! a second or more (CVideoPlayer::CheckContinuity()): what is left smaller is a step it kept, which
++//! the comparison follows; a second or more is another playlist, whose time starts again.
++constexpr double MOVED = 1000000.0; // a second (DVD_TIME_BASE)
++
++/*!
++ * \brief The time a line kept on the file's time is compared to, for a picture of the player's time
++ * \param pts the time of the picture in the player
++ * \param titleShift the time of the title less the player's, at that picture; std::nullopt where no
++ *        title tells one (not a Blu-ray)
++ * \param fileOffset what the player took off the times of the line's packet (m_offset_pts when it
++ *        was read): without a title, the line is compared at its time less that, as before
++ */
++constexpr double TimeFor(double pts, std::optional<double> titleShift, double fileOffset)
++{
++  return titleShift ? pts + *titleShift : pts + fileOffset;
++}
++
++/*!
++ * \brief Whether the file is read again: the title's time of the picture shown is `shift` from the
++ *        player's, and was `placed` from it when the file was read last (std::nullopt: no title told
++ *        one yet; the file is where the start of the playback put it)
++ */
++constexpr bool Moved(std::optional<double> placed, double shift)
++{
++  return placed && (shift - *placed >= MOVED || *placed - shift >= MOVED);
++}
++} // namespace KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 16b58a67d428b9ab9e7fbfdad1744f3e879118bb..697e9b8c2a41882bf0d81450d5309583193167bc 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -36,6 +36,7 @@
+ #include "FileItem.h"
+ #include "LangInfo.h"
+ #include "ServiceBroker.h"
++#include "SubtitleFileTime.h"
+ #include "SubtitleSpeech/SubtitleSpeechSync.h"
+ #include "URL.h"
+ #include "Util.h"
+@@ -2132,6 +2133,7 @@ void CVideoPlayer::Prepare()
+   OffsetReadAnew(); // (Hades)
+   m_titleShift.Forget(); // (Hades)
+   m_titleShiftTold = 0.0; // (Hades)
++  m_subtitleFilePlaced.reset(); // (Hades)
+   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
+   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
+ 
+@@ -2526,6 +2528,8 @@ void CVideoPlayer::PlayLoop()
+     // make sure we run subtitle process here
+     m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset,
+                                    m_titleShift.At(m_clock.GetClock())); // (Hades)
++    // Hades: and the lines of a subtitle file of pictures
++    UpdateSubtitleFileTime();
+     // Hades: the lines a search after the latest seek found
+     DeliverFoundSubtitles();
+ 
+@@ -5031,8 +5035,9 @@ void CVideoPlayer::HandleMessages()
+           // a subtitle file is sought with the video, as a seek in time does: else it stays where
+           // it was read to, without its subtitles after a jump back, and with the old ones of
+           // the chapters jumped over decoded (and flashed) after a jump forward
++          // (Hades: at the title's time of the picture, where a title tells it)
+           if (m_pSubtitleDemuxer &&
+-              !m_pSubtitleDemuxer->SeekTime(DVD_TIME_TO_MSEC(start), true))
++              !m_pSubtitleDemuxer->SeekTime(DVD_TIME_TO_MSEC(SubtitleFileTimeOf(start)), true))
+             CLog::Log(LOGDEBUG, "failed to seek the subtitle demuxer to chapter {}", newChapter);
+           const int64_t targetTime{
+               m_Edl.GetTimeWithoutCuts(std::chrono::milliseconds(DVD_TIME_TO_MSEC(start))).count()};
+@@ -6429,9 +6434,13 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
+       pts = m_CurrentVideo.dts;
+     if(pts == DVD_NOPTS_VALUE)
+       pts = 0;
+-    // Hades: with the offset that the picture shown was read with: the player reads seconds ahead,
++    // Hades: on the title's time where a title tells it (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME);
++    // else with the offset that the picture shown was read with: the player reads seconds ahead,
+     // and across a jump of the times m_offset_pts is already the one after it
+     // (KODI::VIDEOPLAYER::PTS_OFFSET)
++    if (m_titleShift.Told())
++      pts = SubtitleFileTimeOf(pts);
++    else
+     {
+       std::unique_lock lock(m_offsetMetadataSection);
+       pts += m_offsetRead.At(pts);
+@@ -6531,6 +6540,8 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
+                     static_cast<int>(dovi.dv_profile));
+         }
+       }
++      // Hades: the lines of a subtitle file are kept on its time (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)
++      m_VideoPlayerSubtitle->SetFromFile(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX_SUB);
+       res = OpenSubtitleStream(hint);
+       if (res)
+         UpdateSubtitleOffsetSequence(stream);
+@@ -7193,6 +7204,36 @@ std::optional<int> CVideoPlayer::GetSubtitlePlaneOffset(double pts)
+                                      static_cast<unsigned int>(sequence));
+ }
+ 
++void CVideoPlayer::UpdateSubtitleFileTime()
++{
++  namespace F = KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME;
++  const double clock{m_clock.GetClock()};
++  const std::optional<double> shift{m_titleShift.Told() ? std::optional<double>(m_titleShift.At(clock))
++                                                        : std::nullopt};
++  m_overlayContainer.SetTitleShift(shift);
++  if (!shift)
++    return;
++  if (m_pSubtitleDemuxer && F::Moved(m_subtitleFilePlaced, *shift))
++  {
++    const double title{clock + *shift};
++    CLog::Log(LOGINFO,
++              "CVideoPlayer - the title's time jumped by {:+.3f} s against the player's clock (another "
++              "playlist): the subtitle file is read again from {:.3f} s",
++              (*shift - *m_subtitleFilePlaced) / DVD_TIME_BASE, title / DVD_TIME_BASE);
++    m_VideoPlayerSubtitle->ReadFileAgain();
++    if (!m_pSubtitleDemuxer->SeekTime(DVD_TIME_TO_MSEC(title), true))
++      CLog::Log(LOGDEBUG, "failed to seek the subtitle demuxer to {:.3f} s", title / DVD_TIME_BASE);
++  }
++  m_subtitleFilePlaced = shift;
++}
++
++double CVideoPlayer::SubtitleFileTimeOf(double pts) const
++{
++  if (!m_titleShift.Told() || pts == DVD_NOPTS_VALUE)
++    return pts;
++  return pts + m_titleShift.At(pts);
++}
++
+ void CVideoPlayer::OffsetReadAnew()
+ {
+   std::unique_lock lock(m_offsetMetadataSection);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index eeed882db723fa5e47c53519333357a7c7807eb9..5aea79ad7bde546198517643e81d4575d984c034 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -1051,6 +1051,15 @@ protected:
+   //! the title. On the player's thread.
+   KODI::VIDEOPLAYER::PTS_OFFSET::CTitleShift m_titleShift;
+   double m_titleShiftTold{0.0}; //!< Hades: the shift the log last told, for this file
++  //! Hades: the title's time less the player's when a subtitle file of pictures was read last, of
++  //! the picture shown (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME::Moved())
++  std::optional<double> m_subtitleFilePlaced;
++  //! Hades: the lines of a subtitle file of pictures follow the title's time of the picture shown;
++  //! where it jumps against the player's, the file is read again. On the player's thread.
++  void UpdateSubtitleFileTime();
++  //! Hades: the time in a subtitle file of a time of the player: on the title's time where a title
++  //! tells it (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME), else the player's time as it was
++  double SubtitleFileTimeOf(double pts) const;
+   //! Hades: of a packet, the time of its title less the player's; 0 where not known
+   static double TitleShiftOf(const DemuxPacket& packet)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+index eabefa3f756236d2be5c1802f2666d3010fea78b..00cf6eef5a8fc822aa0e2381ea0a6a68b332e5a2 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+@@ -50,6 +50,7 @@ std::shared_ptr<CDVDOverlayGroup> InitialiseNewOverlayGroup(std::shared_ptr<CDVD
+   group->bForced = overlay->bForced;
+   group->replace = overlay->replace;
+   group->SetOverlayContainerFlushable(overlay->IsOverlayContainerFlushable());
++  group->TakeFileTime(*overlay); // (Hades)
+   group->m_overlays.emplace_back(overlay);
+   return group;
+ }
+@@ -312,10 +313,16 @@ void CVideoPlayerSubtitle::DecodePacket(DemuxPacket* pPacket)
+     if (std::shared_ptr<CDVDOverlay> overlay{m_pOverlayCodec->GetOverlay()}; overlay != nullptr)
+     {
+       overlay->SetSubtitleStream(m_subtitleStream);
++      // Hades: a line of a subtitle file is kept on the file's time
++      // (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)
++      if (m_fromFile)
++        overlay->ToFileTime(pPacket->m_ptsOffset);
+       auto group{InitialiseNewOverlayGroup(overlay)};
+       while ((overlay = m_pOverlayCodec->GetOverlay()) != nullptr)
+       {
+         overlay->SetSubtitleStream(m_subtitleStream);
++        if (m_fromFile)
++          overlay->ToFileTime(pPacket->m_ptsOffset);
+         if (*group->m_overlays.back() == *overlay)
+           group->m_overlays.emplace_back(overlay);
+         else
+@@ -385,6 +392,21 @@ bool CVideoPlayerSubtitle::GiveFound(DemuxPacket* pPacket)
+   return true;
+ }
+ 
++void CVideoPlayerSubtitle::SetFromFile(bool fromFile)
++{
++  std::unique_lock lock(m_section);
++  m_fromFile = fromFile;
++}
++
++void CVideoPlayerSubtitle::ReadFileAgain()
++{
++  std::unique_lock lock(m_section);
++  m_seen.Clear();
++  if (m_pOverlayCodec)
++    m_pOverlayCodec->Flush();
++  m_pOverlayContainer->ClearFileLines();
++}
++
+ std::shared_ptr<CDVDSubtitlesLibass> CVideoPlayerSubtitle::GetFileLibass()
+ {
+   std::unique_lock lock(m_section);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+index ff4f1c8ef09fe41197f567192a51c72ca7cefe80..ac45c8dfcec25d4d394a5aa540c9769ddc00141a 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+@@ -62,6 +62,16 @@ public:
+    * VideoPlayer allows it for sources that are not realtime.
+    */
+   void AllowSeekMemory(bool allow) { m_seekMemoryAllowed = allow; }
++  /*!
++   * \brief Hades: whether the stream opened next is a subtitle file (STREAM_SOURCE_DEMUX_SUB): its
++   *        lines are kept on the file's time (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)
++   */
++  void SetFromFile(bool fromFile);
++  /*!
++   * \brief Hades: the subtitle file is read again from elsewhere: its lines kept, and what the codec
++   *        and the search after a seek hold of them, are dropped
++   */
++  void ReadFileAgain();
+   /*!
+    * \brief Hades: whether a search after a seek (SubtitleSeekSearch.h) may give lines of the stream
+    *        that is open: a text codec that decodes the demuxer's packets (SubRip, text, ASS, WebVTT)
+@@ -102,6 +112,7 @@ private:
+   // Hades: what was decoded since the flush, for the lines a search after a seek finds
+   CSubtitleSeekSeen m_seen;
+   bool m_searchable{false};
++  bool m_fromFile{false}; // Hades: SetFromFile()
+ 
+   CCriticalSection    m_section;
+   unsigned int m_subtitleStream{0};
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 4207abe7b13ff2eacd71295ffee3669a75f485d9..e1da7f20093fc4ba60ba21a116cf58810840e288 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -1194,8 +1194,9 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
+ 
+       const double matchTime = pOverlay->bForced ? matchPts : matchPts - m_iSubtitleDelay;
+ 
++      // (Hades: a line of a subtitle file at the picture's time on the title: TimeFor())
+       if (KODI::VIDEOPLAYER::OverlayShownAt(pOverlay->iPTSStartTime, pOverlay->iPTSStopTime,
+-                                            matchTime))
++                                            m_pOverlayContainer->TimeFor(*pOverlay, matchTime)))
+       {
+         if(pOverlay->IsOverlayType(DVDOVERLAY_TYPE_GROUP))
+           overlays.insert(overlays.end(),

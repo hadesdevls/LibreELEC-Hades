@@ -1,0 +1,344 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:23:45 +0000
+Subject: [PATCH] [AudioEngine] The first E-AC-3 burst begins a set of six
+ blocks
+
+An E-AC-3 stream of 1, 2 or 3 blocks a frame goes out in bursts of six
+blocks, whose frames the passthrough codec joins. The encoder groups the
+frames in sets of six blocks and marks the first of each (convsync, or
+blkid in a stream converted from AC-3): a converter to AC-3 begins a
+frame there. After a start, a seek or a change of the stream, the first
+burst began with whatever frame came first, and when that was not the
+first of a set, every burst after it held the end of one set and the
+start of the next.
+
+The first burst now begins with the first frame of a set; the frames
+before it, fewer than a burst, are not sent. In a stream that marks no
+set, the first burst begins after as many frames and the stream goes on
+as before. A frame whose header cannot be read (its CRC fails) is not
+dropped for it.
+
+The idea of looking for the first frame of a set after a seek, with a
+bound for an encoder that marks none, comes from CroqueMr
+(CroqueMr/xbmc#178).
+---
+ .../AudioEngine/Utils/DialnormOverride.h      |  36 ++++--
+ xbmc/cores/AudioEngine/Utils/EAC3Burst.h      |  33 +++++-
+ .../AudioEngine/Utils/test/TestEAC3Burst.cpp  | 104 ++++++++++++++++++
+ .../Audio/DVDAudioCodecPassthrough.cpp        |   6 +-
+ 4 files changed, 170 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/DialnormOverride.h b/xbmc/cores/AudioEngine/Utils/DialnormOverride.h
+index b4b005afaf3e5da3271bd5dbef93aa800d5f517c..f65ada260cea78db60293fb86f7379b49ea9e7d6 100644
+--- a/xbmc/cores/AudioEngine/Utils/DialnormOverride.h
++++ b/xbmc/cores/AudioEngine/Utils/DialnormOverride.h
+@@ -197,19 +197,23 @@ struct SAC3Fields
+   size_t dialnorm = 0; //!< bit position
+   size_t dialnorm2 = 0; //!< bit position; 0: none (not 1+1)
+   bool extensionTypeA = false; //!< E-AC-3: flag_ec3_extension_type_a (joint object coding)
++  //! E-AC-3: the first frame of a set of six blocks (a frame of six; convsync, blkid)
++  bool setStart = false;
+   bool parsed = false; //!< the header read to its end
+ };
+ 
+ //! The bit stream information of an E-AC-3 syncframe from the bit after dialnorm(2) and its
+ //! compression fields, to the additional bit stream information, as FFmpeg's ac3_parser.c reads it
+-//! (A/52 Annex E, E.1.2.2): whether it says extension type A
++//! (A/52 Annex E, E.1.2.2): whether it says extension type A, and whether the frame is the first of
++//! a set of six blocks (setStart, if given)
+ inline bool ReadEAC3ExtensionTypeA(CBits& bits,
+                                    unsigned int strmtyp,
+                                    unsigned int acmod,
+                                    bool lfeon,
+                                    unsigned int numblks,
+                                    bool reducedRate,
+-                                   bool* typeA)
++                                   bool* typeA,
++                                   bool* setStart = nullptr)
+ {
+   *typeA = false;
+   const int programs = acmod ? 1 : 2;
+@@ -271,10 +275,20 @@ inline bool ReadEAC3ExtensionTypeA(CBits& bits,
+     if (!reducedRate)
+       bits.Skip(1); // sourcefscod
+   }
++  // Hades: the first frame of a set of six blocks, where a converter to AC-3 begins a frame: a frame
++  // of six blocks; else convsync, or blkid in a stream converted from AC-3 (E.1.3.1.18, E.1.3.1.19)
++  bool first = numblks == 6;
+   if (strmtyp == 0 && numblks != 6)
+-    bits.Skip(1); // convsync
+-  if (strmtyp == 2 && (numblks == 6 || bits.Flag()))
+-    bits.Skip(6); // frmsizecod
++    first = bits.Flag(); // convsync
++  if (strmtyp == 2)
++  {
++    if (numblks != 6)
++      first = bits.Flag(); // blkid
++    if (first)
++      bits.Skip(6); // frmsizecod
++  }
++  if (setStart)
++    *setStart = first;
+   if (bits.Flag()) // addbsie
+   {
+     bits.Skip(6 + 7); // addbsil, the first 7 bits of the first byte
+@@ -341,11 +355,19 @@ inline SAC3Fields ReadAC3Fields(const uint8_t* data, size_t size)
+     if (bits.Flag())
+       bits.Skip(8);
+   }
+-  f.parsed =
+-      ReadEAC3ExtensionTypeA(bits, strmtyp, acmod, lfeon, numblks, reducedRate, &f.extensionTypeA);
++  f.parsed = ReadEAC3ExtensionTypeA(bits, strmtyp, acmod, lfeon, numblks, reducedRate,
++                                    &f.extensionTypeA, &f.setStart);
+   return f;
+ }
+ 
++//! Hades: whether an E-AC-3 syncframe (with its dependent ones after it) may begin a burst of six
++//! blocks: the first frame of a set of six blocks (CEAC3Burst); a frame not read (its CRC fails) may
++inline bool EAC3BeginsSet(const uint8_t* data, size_t size)
++{
++  const SAC3Fields f = ReadAC3Fields(data, size);
++  return !f.eac3 || !f.parsed || f.setStart;
++}
++
+ //! The fields of a DTS core frame at data that this needs
+ struct SDTSCore
+ {
+diff --git a/xbmc/cores/AudioEngine/Utils/EAC3Burst.h b/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
+index 7c7ae9ea5dff88635877d07828d92c1f57ef0681..ae99bab0c2837e1931d48493866fb03ac35cd7b8 100644
+--- a/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
++++ b/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
+@@ -28,6 +28,12 @@ namespace AE
+  * What is joined is never sent incomplete: a burst that a Reset() or a change in the number of
+  * blocks of the stream leaves unfinished is not sent, and neither is one that would not fit in a
+  * burst.
++ *
++ * The encoder groups the frames in sets of six blocks, and marks the first of each (convsync; blkid
++ * in a stream converted from AC-3): a converter to AC-3 begins a frame there. After a start, a seek
++ * or a change of the stream, the first burst begins with the first frame of a set, so that each
++ * burst is a set as the encoder made it. The frames before it are not sent: fewer than a burst, as a
++ * set is that long. Where the stream marks no set, the burst begins after as many, as before.
+  */
+ class CEAC3Burst
+ {
+@@ -41,29 +47,52 @@ public:
+     PART, //!< kept, for a burst that is not complete
+     BURST, //!< a burst is complete: Data(), Size() and Time() until the next Add() or Reset()
+     TOO_LARGE, //!< the burst would not fit, and nothing of it is sent
++    BEFORE_SET, //!< before the first frame of a set of six blocks, after a start: not sent
+   };
+ 
++  /*!
++   * \brief Whether Add() asks if the next frame, in a stream of \p perBurst frames a burst, is the
++   *        first of a set of six blocks: after a start, a seek or a change of the stream
++   */
++  bool SeeksSet(unsigned int perBurst) const
++  {
++    return perBurst > 1 && (perBurst != m_perBurst || (m_frames == 0 && m_seekLeft > 0));
++  }
++
+   /*!
+    * \param frame the frame, with its dependent ones
+    * \param size its size
+    * \param perBurst how many of them a burst carries (CAEStreamInfo::m_repeat)
+    * \param time its time, if it has one
+    * \param frameTime what it lasts, in the unit of \p time
++   * \param beginsSet whether it is the first frame of a set of six blocks (asked while SeeksSet())
+    */
+   Result Add(const uint8_t* frame,
+              unsigned int size,
+              unsigned int perBurst,
+              std::optional<double> time,
+-             double frameTime)
++             double frameTime,
++             bool beginsSet = true)
+   {
+     if (perBurst != m_perBurst)
+     {
+       Reset();
+       m_perBurst = perBurst;
++      m_seekLeft = perBurst > 1 ? perBurst - 1 : 0;
+     }
+     if (perBurst <= 1)
+       return Result::FRAME;
+ 
++    if (m_frames == 0 && m_seekLeft > 0)
++    {
++      if (!beginsSet)
++      {
++        --m_seekLeft;
++        return Result::BEFORE_SET;
++      }
++      m_seekLeft = 0;
++    }
++
+     if (m_frames == 0)
+     {
+       m_data.clear();
+@@ -88,6 +117,7 @@ public:
+   {
+     m_frames = 0;
+     m_perBurst = 0;
++    m_seekLeft = 0;
+     m_data.clear();
+     m_time.reset();
+     m_tooLarge = false;
+@@ -102,6 +132,7 @@ private:
+   std::vector<uint8_t> m_data;
+   unsigned int m_frames{0};
+   unsigned int m_perBurst{0};
++  unsigned int m_seekLeft{0}; //!< frames that may still go before the first of a set
+   std::optional<double> m_time;
+   bool m_tooLarge{false};
+ };
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp b/xbmc/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp
+index 31885b103f83e0e6a6cd319fa66cdcbf8e5d14da..1f92525f62938a5b81b7b50090ceba2370adfdb5 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp
+@@ -6,6 +6,7 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "cores/AudioEngine/Utils/DialnormOverride.h"
+ #include "cores/AudioEngine/Utils/EAC3Burst.h"
+ 
+ #include <numeric>
+@@ -22,6 +23,25 @@ std::vector<uint8_t> Frame(uint8_t value, unsigned int size)
+ {
+   return std::vector<uint8_t>(size, value);
+ }
++
++//! An E-AC-3 syncframe of 128 bytes at 48 kHz, 2/0, bsid 16, dialnorm 27, with its CRC: of 1, 2, 3
++//! or 6 blocks (numblkscod 0..3), of stream type 0 (independent) or 2 (converted from AC-3), and its
++//! convsync or blkid
++std::vector<uint8_t> EAC3Frame(unsigned int numblkscod, unsigned int strmtyp, bool flag)
++{
++  std::vector<uint8_t> f(128, 0);
++  const unsigned int words = 64;
++  f[0] = 0x0B;
++  f[1] = 0x77;
++  f[2] = static_cast<uint8_t>((strmtyp << 6) | ((words - 1) >> 8));
++  f[3] = static_cast<uint8_t>((words - 1) & 0xFF);
++  f[4] = static_cast<uint8_t>((numblkscod << 4) | (2 << 1)); // fscod 0, acmod 2, lfeon 0
++  f[5] = static_cast<uint8_t>((16 << 3) | (27 >> 2)); // bsid 16, dialnorm (high 3 bits)
++  // bit 48: dialnorm (low 2 bits), 50 compre, 51 mixmdate, 52 infomdate, 53 convsync or blkid
++  f[6] = static_cast<uint8_t>(((27 & 3) << 6) | (flag && numblkscod != 3 ? 0x04 : 0));
++  KODI::AE::DIALNORM::DETAIL::WriteCrc2(f.data(), f.size());
++  return f;
++}
+ } // namespace
+ 
+ //! Frames of six blocks are bursts by themselves
+@@ -102,6 +122,90 @@ TEST(TestEAC3Burst, NothingIsSentIncomplete)
+   EXPECT_DOUBLE_EQ(400.0, *burst.Time());
+ }
+ 
++//! The first frame of a set of six blocks is read from the bit stream information: convsync of a
++//! stream of 1, 2 or 3 blocks, blkid of one converted from AC-3; a frame of six blocks is one
++TEST(TestEAC3Burst, TheFirstFrameOfASetIsRead)
++{
++  for (const unsigned int code : {0u, 1u, 2u})
++    for (const unsigned int type : {0u, 2u})
++    {
++      const auto first = EAC3Frame(code, type, true);
++      const auto next = EAC3Frame(code, type, false);
++      const auto f = KODI::AE::DIALNORM::DETAIL::ReadAC3Fields(first.data(), first.size());
++      ASSERT_TRUE(f.eac3 && f.parsed) << code << " " << type;
++      EXPECT_TRUE(f.setStart) << code << " " << type;
++      EXPECT_TRUE(KODI::AE::DIALNORM::DETAIL::EAC3BeginsSet(first.data(), first.size()));
++      EXPECT_FALSE(KODI::AE::DIALNORM::DETAIL::EAC3BeginsSet(next.data(), next.size()))
++          << code << " " << type;
++    }
++  const auto six = EAC3Frame(3, 0, false);
++  EXPECT_TRUE(KODI::AE::DIALNORM::DETAIL::EAC3BeginsSet(six.data(), six.size()));
++  // a frame that fails its CRC is not dropped for it
++  auto broken = EAC3Frame(0, 0, false);
++  broken[20] ^= 0x10;
++  EXPECT_TRUE(KODI::AE::DIALNORM::DETAIL::EAC3BeginsSet(broken.data(), broken.size()));
++}
++
++//! After a start, a seek and a change of the stream, the first burst begins with the first frame of
++//! a set; the frames before it are not sent, and its time is that of its first frame
++TEST(TestEAC3Burst, TheFirstBurstBeginsASet)
++{
++  for (const unsigned int perBurst : {2u, 3u, 6u})
++  {
++    CEAC3Burst burst;
++    const double frameTime = 32.0 / perBurst;
++    for (int round = 0; round < 2; ++round)
++    {
++      // a start (round 0) and a seek (round 1) that land a frame before the end of a set
++      unsigned int k = perBurst - 1;
++      ASSERT_TRUE(burst.SeeksSet(perBurst));
++      const auto before = Frame(0xEE, 100);
++      EXPECT_EQ(Result::BEFORE_SET,
++                burst.Add(before.data(), before.size(), perBurst, 100.0, frameTime, k % perBurst == 0));
++      std::vector<uint8_t> expected;
++      for (unsigned int i = 0; i < perBurst; ++i)
++      {
++        ++k;
++        const auto frame = Frame(static_cast<uint8_t>(i + 1), 100);
++        expected.insert(expected.end(), frame.begin(), frame.end());
++        const Result result = burst.Add(frame.data(), frame.size(), perBurst,
++                                        100.0 + (i + 1) * frameTime, frameTime, k % perBurst == 0);
++        ASSERT_EQ(i + 1 < perBurst ? Result::PART : Result::BURST, result) << perBurst << " " << i;
++        EXPECT_FALSE(burst.SeeksSet(perBurst));
++      }
++      EXPECT_EQ(expected, std::vector<uint8_t>(burst.Data(), burst.Data() + burst.Size()));
++      EXPECT_DOUBLE_EQ(100.0 + frameTime, *burst.Time());
++      // the next burst is not asked: the sets follow each other
++      for (unsigned int i = 0; i < perBurst; ++i)
++        burst.Add(before.data(), before.size(), perBurst, std::nullopt, frameTime, false);
++      EXPECT_EQ(perBurst * 100, burst.Size());
++      burst.Reset();
++    }
++  }
++  // a change of the stream from 3 blocks to 2 (and its sets) in the middle of a burst
++  CEAC3Burst burst;
++  const auto a = Frame(0xAA, 100);
++  EXPECT_EQ(Result::PART, burst.Add(a.data(), a.size(), 2, 0.0, 16, true));
++  EXPECT_TRUE(burst.SeeksSet(3));
++  EXPECT_EQ(Result::BEFORE_SET, burst.Add(a.data(), a.size(), 3, 10.0, 32.0 / 3, false));
++  EXPECT_EQ(Result::PART, burst.Add(a.data(), a.size(), 3, 20.0, 32.0 / 3, true));
++}
++
++//! A stream that marks no set: the first burst begins once a set would have begun, as before
++TEST(TestEAC3Burst, AStreamThatMarksNoSet)
++{
++  for (const unsigned int perBurst : {2u, 3u, 6u})
++  {
++    CEAC3Burst burst;
++    const auto frame = Frame(7, 100);
++    for (unsigned int i = 0; i + 1 < perBurst; ++i)
++      EXPECT_EQ(Result::BEFORE_SET, burst.Add(frame.data(), frame.size(), perBurst, 0.0, 1.0, false));
++    for (unsigned int i = 0; i + 1 < perBurst; ++i)
++      EXPECT_EQ(Result::PART, burst.Add(frame.data(), frame.size(), perBurst, 0.0, 1.0, false));
++    EXPECT_EQ(Result::BURST, burst.Add(frame.data(), frame.size(), perBurst, 0.0, 1.0, false));
++  }
++}
++
+ //! A burst that would not fit is not sent, and the next one is whole
+ TEST(TestEAC3Burst, ABurstThatDoesNotFitIsNotSent)
+ {
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+index fa6d6814def532331f8c8858390160d80450fedf..7df070bf7da04afde7ab00aa5a8c700037f47daf 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+@@ -272,11 +272,15 @@ void CDVDAudioCodecPassthrough::JoinEAC3()
+   const std::optional<double> time =
+       m_currentPts != DVD_NOPTS_VALUE ? std::optional<double>(m_currentPts) : std::nullopt;
+ 
+-  switch (m_eac3Burst.Add(m_buffer, m_dataSize, perBurst, time, frameTime))
++  // the first burst after a start, a seek or a change of the stream begins a set of six blocks
++  const bool beginsSet = !m_eac3Burst.SeeksSet(perBurst) ||
++                         KODI::AE::DIALNORM::DETAIL::EAC3BeginsSet(m_buffer, m_dataSize);
++  switch (m_eac3Burst.Add(m_buffer, m_dataSize, perBurst, time, frameTime, beginsSet))
+   {
+     case AE::CEAC3Burst::Result::FRAME:
+       return;
+     case AE::CEAC3Burst::Result::PART:
++    case AE::CEAC3Burst::Result::BEFORE_SET:
+       break;
+     case AE::CEAC3Burst::Result::TOO_LARGE:
+       CLog::Log(LOGWARNING,

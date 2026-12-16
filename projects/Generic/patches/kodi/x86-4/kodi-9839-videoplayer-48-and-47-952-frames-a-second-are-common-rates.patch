@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:38:57 +0000
+Subject: [PATCH] [VideoPlayer] 48 and 47.952 frames a second are common rates
+
+Films of high frame rate are made at 48 frames a second, and 48/1.001
+stands beside it as 24/1.001 does beside 24. Kodi knew neither: a
+measured frame duration close to them was not taken for them, the PTS
+tracker kept no shortest or longest duration of such a stream (it keeps
+them for the common rates only, for the detection of a variable rate),
+and a Matroska rate of whole milliseconds (1000/21, 47.619) was not
+taken back to 48 or 47.952 as it is for the other rates.
+
+Both are now among the common rates of NormalizeFrameduration() and of
+SnapMsQuantisedFrameRate(). They are 21 us apart: the nearer of the two
+wins, as it does for 60 and 59.94.
+
+The idea comes from CroqueMr (libreelec-x86-DV, its patch 0137).
+---
+ xbmc/cores/VideoPlayer/DVDCodecs/DVDCodecUtils.cpp          | 4 +++-
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp        | 3 ++-
+ .../VideoPlayer/DVDDemuxers/test/TestDVDDemuxUtils.cpp      | 6 +++++-
+ 3 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/DVDCodecUtils.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/DVDCodecUtils.cpp
+index 5b7f34d6e59c649252f9fe73c45c1b292c857e61..6f84bedea16f54709a128e90ecbfc4d742d03503 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/DVDCodecUtils.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/DVDCodecUtils.cpp
+@@ -37,12 +37,14 @@ double CDVDCodecUtils::NormalizeFrameduration(double frameduration, bool *match)
+ {
+   //if the duration is within 20 microseconds of a common duration, use that
+   // clang-format off
+-  constexpr std::array<double, 8> durations = {
++  constexpr std::array<double, 10> durations = {
+     DVD_TIME_BASE * 1.001 / 24.0,
+     DVD_TIME_BASE / 24.0,
+     DVD_TIME_BASE / 25.0,
+     DVD_TIME_BASE * 1.001 / 30.0,
+     DVD_TIME_BASE / 30.0,
++    DVD_TIME_BASE * 1.001 / 48.0,
++    DVD_TIME_BASE / 48.0,
+     DVD_TIME_BASE / 50.0,
+     DVD_TIME_BASE * 1.001 / 60.0,
+     DVD_TIME_BASE / 60.0
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp
+index 0242a5b48800a0df0c816edbfeeace45c3158c73..d2aadf019eda21de84e2758c82dcd5113342d383 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp
+@@ -211,7 +211,8 @@ bool CDVDDemuxUtils::SnapMsQuantisedFrameRate(int& fpsRate, int& fpsScale, doubl
+   const int64_t durationMs = num / fpsRate;
+ 
+   static constexpr AVRational standardRates[] = {
+-      {24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1}, {50, 1}, {60000, 1001}, {60, 1}};
++      {24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1},
++      {48000, 1001}, {48, 1}, {50, 1}, {60000, 1001}, {60, 1}};
+ 
+   const AVRational* chosen = nullptr;
+   // Keep the acceptance ranges for integer and fractional rates disjoint.
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVDDemuxUtils.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVDDemuxUtils.cpp
+index 8bb6c87dba9a4438b80d9da2ea401b3e914182c7..e3f056c3f0c4f68b71ad7b9805b7a752e6c0c157 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVDDemuxUtils.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVDDemuxUtils.cpp
+@@ -172,8 +172,12 @@ const TestSnapRate testSnapRates[] = {
+   {23976, 1000, 23.976, false, 23976, 1000},
+   // near-standard but not millisecond-quantised: not the muxer fingerprint
+   {2497, 100, 25.0, false, 2497, 100},
+-  // legitimate non-standard rates
++  // 48 and 48/1.001 (high frame rate films), quantised to 21 ms
++  {1000, 21, 48.0, true, 48, 1},
++  {1000, 21, 47.952, true, 48000, 1001},
++  {1000, 21, 47.619, false, 1000, 21},
+   {48, 1, 48.0, false, 48, 1},
++  // legitimate non-standard rates
+   {120, 1, 120.0, false, 120, 1},
+   // whole-millisecond durations that map to no standard rate
+   {1000, 41, 24.0, false, 1000, 41},

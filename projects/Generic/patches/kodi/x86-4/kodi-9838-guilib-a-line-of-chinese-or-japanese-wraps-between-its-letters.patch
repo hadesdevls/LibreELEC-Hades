@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:29:04 +0000
+Subject: [PATCH] [guilib] A line of Chinese or Japanese wraps between its
+ letters
+
+Chinese and Japanese are written without spaces between words, and the
+GUI wrapped a line only at its spaces: a plot or a title in those
+languages was one long word, cut wherever the width ran out, so a full
+stop or a closing bracket could begin the next line.
+
+A line may now also break between two letters where the line breaking
+of Unicode (UAX #14) allows it: between ideographs and kana, but not
+before a closing mark, small kana or the prolonged sound mark, and not
+after an opening mark. The table (TextLineBreak.h) is that of the
+Unicode database 15.0 for the blocks of Latin-1, the combining marks,
+the general punctuation, CJK and the half- and full-width forms. A text
+with none of those letters wraps at its spaces as before, and so does
+Korean, which puts spaces between its words.
+
+The idea comes from mephis (flhs0606/LibreELEC-Hades, its kodi-0700
+patch), whose wrapping breaks between the letters of a list of ranges;
+this one follows UAX #14.
+---
+ xbmc/guilib/CMakeLists.txt    |   1 +
+ xbmc/guilib/GUITextLayout.cpp |  26 ++-
+ xbmc/guilib/GUITextLayout.h   |   4 +
+ xbmc/guilib/TextLineBreak.h   | 308 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 333 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/guilib/TextLineBreak.h
+
+diff --git a/xbmc/guilib/CMakeLists.txt b/xbmc/guilib/CMakeLists.txt
+index 5074d73cfa7fee012f5ec88a554b18a055f132a3..4eba9740ee262e9dafb1103021c4b2e4611c5f09 100644
+--- a/xbmc/guilib/CMakeLists.txt
++++ b/xbmc/guilib/CMakeLists.txt
+@@ -160,6 +160,7 @@ set(HEADERS AspectRatio.h
+             SkinMapManager.h
+             StereoOutputChoice.h
+             StereoscopicsManager.h
++            TextLineBreak.h
+             Texture.h
+             TextureBase.h
+             TextureBundle.h
+diff --git a/xbmc/guilib/GUITextLayout.cpp b/xbmc/guilib/GUITextLayout.cpp
+index 409e77ed569f465bd1a8388724aac4afdd0ca2a4..573605cec06c61f3087584538bb4b1bbb9ffca0d 100644
+--- a/xbmc/guilib/GUITextLayout.cpp
++++ b/xbmc/guilib/GUITextLayout.cpp
+@@ -11,6 +11,7 @@
+ #include "GUIColorManager.h"
+ #include "GUIComponent.h"
+ #include "GUIFont.h"
++#include "TextLineBreak.h"
+ #include "ServiceBroker.h"
+ #include "utils/CharsetConverter.h"
+ #include "utils/StringUtils.h"
+@@ -634,8 +635,8 @@ void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
+     nMaxLines = std::numeric_limits<size_t>::max();
+ 
+   // Split lines that exceed the maximum width,
+-  // lines can be split by last space char or if there are no spaces by character
+-  // to mimics the line behavior of word processors
++  // lines can be split by last space char, between two letters of Chinese or Japanese writing,
++  // or if there are no spaces by character to mimics the line behavior of word processors
+   for (const CGUIString& line : lines)
+   {
+     if (m_lines.size() >= nMaxLines)
+@@ -671,10 +672,9 @@ void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
+ 
+     while (current != line.m_text.end())
+     {
+-      // Find next candidate wrap position
+-      auto wordEnd = std::find_if(current, line.m_text.end(),
+-                                  std::bind_front(&CGUITextLayout::CanWrapAtLetter, this));
+-      const bool hasSpace = (wordEnd != line.m_text.end());
++      // Find next candidate wrap position: a space, or a break between two letters (nothing to skip)
++      auto wordEnd = NextWrapPosition(current, line.m_text.end());
++      const bool hasSpace = (wordEnd != line.m_text.end() && CanWrapAtLetter(*wordEnd));
+       const float wordWidth = widthOf(current, wordEnd);
+ 
+       // Try to include word + trailing space
+@@ -751,6 +751,20 @@ void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
+   }
+ }
+ 
++vecText::const_iterator CGUITextLayout::NextWrapPosition(vecText::const_iterator from,
++                                                         vecText::const_iterator end) const
++{
++  for (auto it = from; it != end; ++it)
++  {
++    if (CanWrapAtLetter(*it))
++      return it;
++    if (it != from && KODI::GUILIB::LINE_BREAK::CanBreakBetween(static_cast<char16_t>(*(it - 1) & 0xffff),
++                                                                 static_cast<char16_t>(*it & 0xffff)))
++      return it;
++  }
++  return end;
++}
++
+ void CGUITextLayout::LineBreakText(const vecText &text, std::vector<CGUIString> &lines)
+ {
+   int nMaxLines = (m_maxHeight > 0 && m_font && m_font->GetLineHeight() > 0)?(int)ceilf(m_maxHeight / m_font->GetLineHeight()):-1;
+diff --git a/xbmc/guilib/GUITextLayout.h b/xbmc/guilib/GUITextLayout.h
+index 9046c3c12f1f5d594ff867e2c46ce9670e8a1482..d2d6ed33a75eaa5affeca9a7072162103aa4764d 100644
+--- a/xbmc/guilib/GUITextLayout.h
++++ b/xbmc/guilib/GUITextLayout.h
+@@ -197,6 +197,10 @@ private:
+     //! @todo: unicode spaces are not handled, to check also all other GUI parts
+     return ch == L' ';
+   };
++  //! The next place in [from, end) where a line may wrap: a space, or the place between two letters of Chinese or
++  //! Japanese writing where a line may break (end if none)
++  vecText::const_iterator NextWrapPosition(vecText::const_iterator from,
++                                           vecText::const_iterator end) const;
+   static void AppendToUTF32(const std::string &utf8, character_t colStyle, vecText &utf32);
+   static void AppendToUTF32(const std::wstring &utf16, character_t colStyle, vecText &utf32);
+   static void ParseText(const std::wstring& text,
+diff --git a/xbmc/guilib/TextLineBreak.h b/xbmc/guilib/TextLineBreak.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..aea7c39b411857ce4f99ca2255e4c7cac6bfc564
+--- /dev/null
++++ b/xbmc/guilib/TextLineBreak.h
+@@ -0,0 +1,308 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <iterator>
++
++/*!
++ * \brief Where a line of text may break between two letters with no space between them.
++ *
++ * Chinese and Japanese are written without spaces between words, and a line of them may break between almost any
++ * two letters, as the line breaking of Unicode says (UAX #14): closing marks, small kana and the marks that belong
++ * to the letter before do not begin a line, and opening marks do not end one. A text with none of those letters
++ * still wraps at its spaces only. So does Korean, whose syllables and jamo are left out on purpose: it puts spaces
++ * between its words.
++ *
++ * The letters are code units of UTF-16, as the GUI keeps them. The table is that of the Unicode database 15.0
++ * (Line_Break and East_Asian_Width) for the blocks of Latin-1, the combining marks, the general punctuation, the
++ * letters of CJK, their compatibility forms and the half- and full-width forms; other letters have no flag.
++ */
++namespace KODI::GUILIB::LINE_BREAK
++{
++enum Flag : uint8_t
++{
++  //! a line may break between this letter and its neighbour (class ID, or a wide mark that is not Hangul)
++  kCjk = 1,
++  //! not at the beginning of a line: a closing mark, small kana, a mark that joins the letter before...
++  kNoBreakBefore = 2,
++  //! not at the end of a line: an opening mark, a quotation mark, a currency sign...
++  kNoBreakAfter = 4,
++};
++
++struct Range
++{
++  char16_t first;
++  char16_t last;
++  uint8_t flags;
++};
++
++inline constexpr Range RANGES[] = {
++    {0x0000, 0x0009, kNoBreakBefore},
++    {0x000E, 0x001F, kNoBreakBefore},
++    {0x0021, 0x0021, kNoBreakBefore},
++    {0x0022, 0x0022, kNoBreakBefore | kNoBreakAfter},
++    {0x0024, 0x0024, kNoBreakAfter},
++    {0x0025, 0x0025, kNoBreakBefore},
++    {0x0027, 0x0027, kNoBreakBefore | kNoBreakAfter},
++    {0x0028, 0x0028, kNoBreakAfter},
++    {0x0029, 0x0029, kNoBreakBefore},
++    {0x002B, 0x002B, kNoBreakAfter},
++    {0x002C, 0x002F, kNoBreakBefore},
++    {0x003A, 0x003B, kNoBreakBefore},
++    {0x003F, 0x003F, kNoBreakBefore},
++    {0x005B, 0x005C, kNoBreakAfter},
++    {0x005D, 0x005D, kNoBreakBefore},
++    {0x007B, 0x007B, kNoBreakAfter},
++    {0x007C, 0x007D, kNoBreakBefore},
++    {0x007F, 0x0084, kNoBreakBefore},
++    {0x0086, 0x009F, kNoBreakBefore},
++    {0x00A0, 0x00A0, kNoBreakBefore | kNoBreakAfter},
++    {0x00A1, 0x00A1, kNoBreakAfter},
++    {0x00A2, 0x00A2, kNoBreakBefore},
++    {0x00A3, 0x00A5, kNoBreakAfter},
++    {0x00AB, 0x00AB, kNoBreakBefore | kNoBreakAfter},
++    {0x00AD, 0x00AD, kNoBreakBefore},
++    {0x00B0, 0x00B0, kNoBreakBefore},
++    {0x00B1, 0x00B1, kNoBreakAfter},
++    {0x00B4, 0x00B4, kNoBreakAfter},
++    {0x00BB, 0x00BB, kNoBreakBefore | kNoBreakAfter},
++    {0x00BF, 0x00BF, kNoBreakAfter},
++    {0x0300, 0x034E, kNoBreakBefore},
++    {0x034F, 0x034F, kNoBreakBefore | kNoBreakAfter},
++    {0x0350, 0x035B, kNoBreakBefore},
++    {0x035C, 0x0362, kNoBreakBefore | kNoBreakAfter},
++    {0x0363, 0x036F, kNoBreakBefore},
++    {0x2000, 0x2006, kNoBreakBefore},
++    {0x2007, 0x2007, kNoBreakBefore | kNoBreakAfter},
++    {0x2008, 0x200C, kNoBreakBefore},
++    {0x200D, 0x200D, kNoBreakBefore | kNoBreakAfter},
++    {0x200E, 0x2010, kNoBreakBefore},
++    {0x2011, 0x2011, kNoBreakBefore | kNoBreakAfter},
++    {0x2012, 0x2013, kNoBreakBefore},
++    {0x2018, 0x2019, kNoBreakBefore | kNoBreakAfter},
++    {0x201A, 0x201A, kNoBreakAfter},
++    {0x201B, 0x201D, kNoBreakBefore | kNoBreakAfter},
++    {0x201E, 0x201E, kNoBreakAfter},
++    {0x201F, 0x201F, kNoBreakBefore | kNoBreakAfter},
++    {0x2024, 0x2027, kNoBreakBefore},
++    {0x202A, 0x202E, kNoBreakBefore},
++    {0x202F, 0x202F, kNoBreakBefore | kNoBreakAfter},
++    {0x2030, 0x2037, kNoBreakBefore},
++    {0x2039, 0x203A, kNoBreakBefore | kNoBreakAfter},
++    {0x203C, 0x203D, kNoBreakBefore},
++    {0x2044, 0x2044, kNoBreakBefore},
++    {0x2045, 0x2045, kNoBreakAfter},
++    {0x2046, 0x2049, kNoBreakBefore},
++    {0x2056, 0x205B, kNoBreakBefore},
++    {0x205D, 0x205F, kNoBreakBefore},
++    {0x2060, 0x2060, kNoBreakBefore | kNoBreakAfter},
++    {0x2066, 0x206F, kNoBreakBefore},
++    {0x2E80, 0x2E99, kCjk},
++    {0x2E9B, 0x2EF3, kCjk},
++    {0x2F00, 0x2FD5, kCjk},
++    {0x2FF0, 0x2FFB, kCjk},
++    {0x3000, 0x3002, kCjk | kNoBreakBefore},
++    {0x3003, 0x3004, kCjk},
++    {0x3005, 0x3005, kCjk | kNoBreakBefore},
++    {0x3006, 0x3007, kCjk},
++    {0x3008, 0x3008, kCjk | kNoBreakAfter},
++    {0x3009, 0x3009, kCjk | kNoBreakBefore},
++    {0x300A, 0x300A, kCjk | kNoBreakAfter},
++    {0x300B, 0x300B, kCjk | kNoBreakBefore},
++    {0x300C, 0x300C, kCjk | kNoBreakAfter},
++    {0x300D, 0x300D, kCjk | kNoBreakBefore},
++    {0x300E, 0x300E, kCjk | kNoBreakAfter},
++    {0x300F, 0x300F, kCjk | kNoBreakBefore},
++    {0x3010, 0x3010, kCjk | kNoBreakAfter},
++    {0x3011, 0x3011, kCjk | kNoBreakBefore},
++    {0x3012, 0x3013, kCjk},
++    {0x3014, 0x3014, kCjk | kNoBreakAfter},
++    {0x3015, 0x3015, kCjk | kNoBreakBefore},
++    {0x3016, 0x3016, kCjk | kNoBreakAfter},
++    {0x3017, 0x3017, kCjk | kNoBreakBefore},
++    {0x3018, 0x3018, kCjk | kNoBreakAfter},
++    {0x3019, 0x3019, kCjk | kNoBreakBefore},
++    {0x301A, 0x301A, kCjk | kNoBreakAfter},
++    {0x301B, 0x301C, kCjk | kNoBreakBefore},
++    {0x301D, 0x301D, kCjk | kNoBreakAfter},
++    {0x301E, 0x301F, kCjk | kNoBreakBefore},
++    {0x3020, 0x3029, kCjk},
++    {0x302A, 0x302F, kCjk | kNoBreakBefore},
++    {0x3030, 0x3034, kCjk},
++    {0x3035, 0x3035, kCjk | kNoBreakBefore},
++    {0x3036, 0x303A, kCjk},
++    {0x303B, 0x303C, kCjk | kNoBreakBefore},
++    {0x303D, 0x303F, kCjk},
++    {0x3041, 0x3041, kCjk | kNoBreakBefore},
++    {0x3042, 0x3042, kCjk},
++    {0x3043, 0x3043, kCjk | kNoBreakBefore},
++    {0x3044, 0x3044, kCjk},
++    {0x3045, 0x3045, kCjk | kNoBreakBefore},
++    {0x3046, 0x3046, kCjk},
++    {0x3047, 0x3047, kCjk | kNoBreakBefore},
++    {0x3048, 0x3048, kCjk},
++    {0x3049, 0x3049, kCjk | kNoBreakBefore},
++    {0x304A, 0x3062, kCjk},
++    {0x3063, 0x3063, kCjk | kNoBreakBefore},
++    {0x3064, 0x3082, kCjk},
++    {0x3083, 0x3083, kCjk | kNoBreakBefore},
++    {0x3084, 0x3084, kCjk},
++    {0x3085, 0x3085, kCjk | kNoBreakBefore},
++    {0x3086, 0x3086, kCjk},
++    {0x3087, 0x3087, kCjk | kNoBreakBefore},
++    {0x3088, 0x308D, kCjk},
++    {0x308E, 0x308E, kCjk | kNoBreakBefore},
++    {0x308F, 0x3094, kCjk},
++    {0x3095, 0x3096, kCjk | kNoBreakBefore},
++    {0x3099, 0x309E, kCjk | kNoBreakBefore},
++    {0x309F, 0x309F, kCjk},
++    {0x30A0, 0x30A1, kCjk | kNoBreakBefore},
++    {0x30A2, 0x30A2, kCjk},
++    {0x30A3, 0x30A3, kCjk | kNoBreakBefore},
++    {0x30A4, 0x30A4, kCjk},
++    {0x30A5, 0x30A5, kCjk | kNoBreakBefore},
++    {0x30A6, 0x30A6, kCjk},
++    {0x30A7, 0x30A7, kCjk | kNoBreakBefore},
++    {0x30A8, 0x30A8, kCjk},
++    {0x30A9, 0x30A9, kCjk | kNoBreakBefore},
++    {0x30AA, 0x30C2, kCjk},
++    {0x30C3, 0x30C3, kCjk | kNoBreakBefore},
++    {0x30C4, 0x30E2, kCjk},
++    {0x30E3, 0x30E3, kCjk | kNoBreakBefore},
++    {0x30E4, 0x30E4, kCjk},
++    {0x30E5, 0x30E5, kCjk | kNoBreakBefore},
++    {0x30E6, 0x30E6, kCjk},
++    {0x30E7, 0x30E7, kCjk | kNoBreakBefore},
++    {0x30E8, 0x30ED, kCjk},
++    {0x30EE, 0x30EE, kCjk | kNoBreakBefore},
++    {0x30EF, 0x30F4, kCjk},
++    {0x30F5, 0x30F6, kCjk | kNoBreakBefore},
++    {0x30F7, 0x30FA, kCjk},
++    {0x30FB, 0x30FE, kCjk | kNoBreakBefore},
++    {0x30FF, 0x30FF, kCjk},
++    {0x3105, 0x312F, kCjk},
++    {0x3131, 0x318E, kCjk},
++    {0x3190, 0x31E3, kCjk},
++    {0x31F0, 0x31FF, kCjk | kNoBreakBefore},
++    {0x3200, 0x321E, kCjk},
++    {0x3220, 0x3247, kCjk},
++    {0x3250, 0x4DBF, kCjk},
++    {0x4E00, 0xA014, kCjk},
++    {0xA015, 0xA015, kCjk | kNoBreakBefore},
++    {0xA016, 0xA48C, kCjk},
++    {0xA490, 0xA4C6, kCjk},
++    {0xF900, 0xFAFF, kCjk},
++    {0xFE00, 0xFE0F, kNoBreakBefore},
++    {0xFE10, 0xFE16, kCjk | kNoBreakBefore},
++    {0xFE17, 0xFE17, kCjk | kNoBreakAfter},
++    {0xFE18, 0xFE19, kCjk | kNoBreakBefore},
++    {0xFE30, 0xFE34, kCjk},
++    {0xFE35, 0xFE35, kCjk | kNoBreakAfter},
++    {0xFE36, 0xFE36, kCjk | kNoBreakBefore},
++    {0xFE37, 0xFE37, kCjk | kNoBreakAfter},
++    {0xFE38, 0xFE38, kCjk | kNoBreakBefore},
++    {0xFE39, 0xFE39, kCjk | kNoBreakAfter},
++    {0xFE3A, 0xFE3A, kCjk | kNoBreakBefore},
++    {0xFE3B, 0xFE3B, kCjk | kNoBreakAfter},
++    {0xFE3C, 0xFE3C, kCjk | kNoBreakBefore},
++    {0xFE3D, 0xFE3D, kCjk | kNoBreakAfter},
++    {0xFE3E, 0xFE3E, kCjk | kNoBreakBefore},
++    {0xFE3F, 0xFE3F, kCjk | kNoBreakAfter},
++    {0xFE40, 0xFE40, kCjk | kNoBreakBefore},
++    {0xFE41, 0xFE41, kCjk | kNoBreakAfter},
++    {0xFE42, 0xFE42, kCjk | kNoBreakBefore},
++    {0xFE43, 0xFE43, kCjk | kNoBreakAfter},
++    {0xFE44, 0xFE44, kCjk | kNoBreakBefore},
++    {0xFE45, 0xFE46, kCjk},
++    {0xFE47, 0xFE47, kCjk | kNoBreakAfter},
++    {0xFE48, 0xFE48, kCjk | kNoBreakBefore},
++    {0xFE49, 0xFE4F, kCjk},
++    {0xFE50, 0xFE50, kCjk | kNoBreakBefore},
++    {0xFE51, 0xFE51, kCjk},
++    {0xFE52, 0xFE52, kCjk | kNoBreakBefore},
++    {0xFE54, 0xFE57, kCjk | kNoBreakBefore},
++    {0xFE58, 0xFE58, kCjk},
++    {0xFE59, 0xFE59, kCjk | kNoBreakAfter},
++    {0xFE5A, 0xFE5A, kCjk | kNoBreakBefore},
++    {0xFE5B, 0xFE5B, kCjk | kNoBreakAfter},
++    {0xFE5C, 0xFE5C, kCjk | kNoBreakBefore},
++    {0xFE5D, 0xFE5D, kCjk | kNoBreakAfter},
++    {0xFE5E, 0xFE5E, kCjk | kNoBreakBefore},
++    {0xFE5F, 0xFE66, kCjk},
++    {0xFE68, 0xFE68, kCjk},
++    {0xFE69, 0xFE69, kCjk | kNoBreakAfter},
++    {0xFE6A, 0xFE6A, kCjk | kNoBreakBefore},
++    {0xFE6B, 0xFE6B, kCjk},
++    {0xFF01, 0xFF01, kCjk | kNoBreakBefore},
++    {0xFF02, 0xFF03, kCjk},
++    {0xFF04, 0xFF04, kCjk | kNoBreakAfter},
++    {0xFF05, 0xFF05, kCjk | kNoBreakBefore},
++    {0xFF06, 0xFF07, kCjk},
++    {0xFF08, 0xFF08, kCjk | kNoBreakAfter},
++    {0xFF09, 0xFF09, kCjk | kNoBreakBefore},
++    {0xFF0A, 0xFF0B, kCjk},
++    {0xFF0C, 0xFF0C, kCjk | kNoBreakBefore},
++    {0xFF0D, 0xFF0D, kCjk},
++    {0xFF0E, 0xFF0E, kCjk | kNoBreakBefore},
++    {0xFF0F, 0xFF19, kCjk},
++    {0xFF1A, 0xFF1B, kCjk | kNoBreakBefore},
++    {0xFF1C, 0xFF1E, kCjk},
++    {0xFF1F, 0xFF1F, kCjk | kNoBreakBefore},
++    {0xFF20, 0xFF3A, kCjk},
++    {0xFF3B, 0xFF3B, kCjk | kNoBreakAfter},
++    {0xFF3C, 0xFF3C, kCjk},
++    {0xFF3D, 0xFF3D, kCjk | kNoBreakBefore},
++    {0xFF3E, 0xFF5A, kCjk},
++    {0xFF5B, 0xFF5B, kCjk | kNoBreakAfter},
++    {0xFF5C, 0xFF5C, kCjk},
++    {0xFF5D, 0xFF5D, kCjk | kNoBreakBefore},
++    {0xFF5E, 0xFF5E, kCjk},
++    {0xFF5F, 0xFF5F, kCjk | kNoBreakAfter},
++    {0xFF60, 0xFF60, kCjk | kNoBreakBefore},
++    {0xFF61, 0xFF61, kNoBreakBefore},
++    {0xFF62, 0xFF62, kNoBreakAfter},
++    {0xFF63, 0xFF65, kNoBreakBefore},
++    {0xFF66, 0xFF66, kCjk},
++    {0xFF67, 0xFF70, kNoBreakBefore},
++    {0xFF71, 0xFF9D, kCjk},
++    {0xFF9E, 0xFF9F, kNoBreakBefore},
++    {0xFFA0, 0xFFBE, kCjk},
++    {0xFFC2, 0xFFC7, kCjk},
++    {0xFFCA, 0xFFCF, kCjk},
++    {0xFFD2, 0xFFD7, kCjk},
++    {0xFFDA, 0xFFDC, kCjk},
++    {0xFFE0, 0xFFE0, kCjk | kNoBreakBefore},
++    {0xFFE1, 0xFFE1, kCjk | kNoBreakAfter},
++    {0xFFE2, 0xFFE4, kCjk},
++    {0xFFE5, 0xFFE6, kCjk | kNoBreakAfter},
++};
++
++constexpr uint8_t FlagsOf(char16_t letter)
++{
++  const auto next = std::upper_bound(std::begin(RANGES), std::end(RANGES), letter,
++                                     [](char16_t l, const Range& range) { return l < range.first; });
++  if (next == std::begin(RANGES))
++    return 0;
++  const Range& range = *std::prev(next);
++  return letter <= range.last ? range.flags : 0;
++}
++
++//! A line may break between before and after, two letters that are not spaces
++constexpr bool CanBreakBetween(char16_t before, char16_t after)
++{
++  // no letter of Chinese or Japanese writing comes before U+2E80
++  if (before < 0x2E80 && after < 0x2E80)
++    return false;
++  const uint8_t a{FlagsOf(before)};
++  const uint8_t b{FlagsOf(after)};
++  return ((a | b) & kCjk) && !(b & kNoBreakBefore) && !(a & kNoBreakAfter);
++}
++} // namespace KODI::GUILIB::LINE_BREAK

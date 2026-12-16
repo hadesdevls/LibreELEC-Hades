@@ -1,0 +1,589 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:36:33 +0000
+Subject: [PATCH] [Subtitles] Keep subtitles where the user moves them, as an
+ option
+
+Kodi forgets where the user moved subtitles (subtitleshiftup and
+subtitleshiftdown) whenever it works out their position again: at the
+next video, at every seek (the flush of the overlay renderer resets the
+position) and at another display mode or view of the video. Its own way
+to keep a position, Manual with "save", keeps the calibration line of
+one display mode only.
+
+A new setting, Player > Subtitles > "Keep subtitles where you move
+them" (subtitles.hadeskeepposition), off by default, keeps the move as
+an offset from the position Kodi gives subtitles, in ten-thousandths of
+the height that position is measured on (subtitles.hadeskeptposition,
+hidden). The same move then applies in every video and every display
+mode, while the vertical margin and the calibration line of each mode
+still place subtitles as before; in Manual, "save" still sets the
+calibration line of the mode, and nothing is kept on top of it. It
+applies only where the actions move subtitles, Manual and Bottom of
+screen. The actions still move only the lines at the bottom, and where
+"Subtitles in films with black bars" places subtitles, it still decides.
+
+The renderer keeps the move (SubtitleKeptPosition.h). The position it
+gives the player in ResetSubtitlePosition() comes back through
+SetSubtitleVerticalPosition() and is not taken as a move, which would
+round the offset again at each reset. The offset is written to the
+settings outside the renderer's lock and saved to the file when the
+playback stops, as the calibration is, and turning the setting on or off
+forgets it. Off, the position is Kodi's and nothing is kept, written or
+saved. Both settings are in the reset of the settings of Hades.
+
+The idea comes from mephis (flhs0606/LibreELEC-Hades, acef326224), who
+credits CoreELEC with it.
+---
+ .../resources/strings.po                      |  12 ++
+ .../resource.language.en_gb/strings.po        |  12 ++
+ .../resource.language.es_ar/strings.po        |  12 ++
+ .../resource.language.es_es/strings.po        |  12 ++
+ .../resource.language.es_mx/strings.po        |  12 ++
+ system/settings/settings.xml                  |  28 +++++
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |   1 +
+ .../VideoRenderers/OverlayRenderer.cpp        |  68 +++++++++--
+ .../VideoRenderers/OverlayRenderer.h          |  10 ++
+ .../VideoRenderers/SubtitleKeptPosition.h     | 109 ++++++++++++++++++
+ xbmc/settings/DisplaySettings.cpp             |   2 +
+ xbmc/settings/Settings.h                      |   4 +
+ xbmc/settings/SubtitlesSettings.cpp           |  19 +++
+ xbmc/settings/SubtitlesSettings.h             |   9 ++
+ .../dialogs/GUIDialogSettingsBase.cpp         |   3 +
+ 15 files changed, 305 insertions(+), 8 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 2c7f916a36661541e75d1c05116b4911779ea70a..6d14513e46133af261e49939e0bfd06c237a3ed2 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30261,6 +30261,18 @@ msgctxt "#63847"
+ msgid "sent as frame packing if the display takes it"
+ msgstr ""
+ 
++#. Hades (2.0): Setting label: subtitles.hadeskeepposition; translated in Estuary (#57900)
++#: system/settings/settings.xml
++msgctxt "#64000"
++msgid "Keep subtitles where you move them"
++msgstr ""
++
++#. Hades (2.0): Setting help: subtitles.hadeskeepposition; translated in Estuary (#57901)
++#: system/settings/settings.xml
++msgctxt "#64001"
++msgid "Subtitles that you move up or down while a video plays (Ctrl+Up and Ctrl+Down on a keyboard, or the actions SubtitleShiftUp and SubtitleShiftDown on a remote) stay where you moved them in the next videos, after a seek and in every display mode, until you move them again. Off (as in Kodi): subtitles go back to where Position on screen puts them at each video, seek and change of display mode. It applies where subtitles can be moved: Position on screen set to Bottom of screen (the default) or Manual. Only the lines at the bottom move, and picture subtitles (Blu-ray PGS) only with Apply position to bitmap subtitles. Where Subtitles in films with black bars places them, they go where it says. Turning this setting on or off forgets where you moved them."
++msgstr ""
++
+ #. Hades: help of setting "videoscreen.hadesdvllcurve" (its label is #59844); translated in Estuary (#64200)
+ #: system/settings/settings.xml
+ msgctxt "#64100"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 073e91d3b9602cecdc9bec7860e5634ee6643c42..dcdb64f5de190ccb23813bdbcd54380e566d732f 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4129,6 +4129,18 @@ msgctxt "#57846"
+ msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label: subtitles.hadeskeepposition (core #64000)
++msgctxt "#57900"
++msgid "Keep subtitles where you move them"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help: subtitles.hadeskeepposition (core #64001)
++msgctxt "#57901"
++msgid "Subtitles that you move up or down while a video plays (Ctrl+Up and Ctrl+Down on a keyboard, or the actions SubtitleShiftUp and SubtitleShiftDown on a remote) stay where you moved them in the next videos, after a seek and in every display mode, until you move them again. Off (as in Kodi): subtitles go back to where Position on screen puts them at each video, seek and change of display mode. It applies where subtitles can be moved: Position on screen set to Bottom of screen (the default) or Manual. Only the lines at the bottom move, and picture subtitles (Blu-ray PGS) only with Apply position to bitmap subtitles. Where Subtitles in films with black bars places them, they go where it says. Turning this setting on or off forgets where you moved them."
++msgstr ""
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 70c94f248de9174ba455c9b3681ede2ff493fefe..e4b87d84f520d73bd6e0c36633a003ff354501fa 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3882,6 +3882,18 @@ msgctxt "#57846"
+ msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
+ msgstr "Dolby Vision Low-Latency: se mide tal como se envía; Hades lo mapea a la pantalla"
+ 
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label: subtitles.hadeskeepposition (core #64000)
++msgctxt "#57900"
++msgid "Keep subtitles where you move them"
++msgstr "Mantener los subtítulos donde los movés"
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help: subtitles.hadeskeepposition (core #64001)
++msgctxt "#57901"
++msgid "Subtitles that you move up or down while a video plays (Ctrl+Up and Ctrl+Down on a keyboard, or the actions SubtitleShiftUp and SubtitleShiftDown on a remote) stay where you moved them in the next videos, after a seek and in every display mode, until you move them again. Off (as in Kodi): subtitles go back to where Position on screen puts them at each video, seek and change of display mode. It applies where subtitles can be moved: Position on screen set to Bottom of screen (the default) or Manual. Only the lines at the bottom move, and picture subtitles (Blu-ray PGS) only with Apply position to bitmap subtitles. Where Subtitles in films with black bars places them, they go where it says. Turning this setting on or off forgets where you moved them."
++msgstr "Los subtítulos que movés hacia arriba o hacia abajo mientras se reproduce un video (Ctrl+Arriba y Ctrl+Abajo en un teclado, o las acciones SubtitleShiftUp y SubtitleShiftDown en un control remoto) se quedan donde los moviste en los videos siguientes, después de un salto y en todos los modos de pantalla, hasta que los volvés a mover. Desactivado (como en Kodi): los subtítulos vuelven a donde los pone Posición en pantalla en cada video, cada salto y cada cambio de modo de pantalla. Vale donde los subtítulos se pueden mover: con Posición en pantalla en su valor predeterminado (abajo de la pantalla) o en Manual. Solo se mueven las líneas de abajo, y los subtítulos de imagen (PGS de Blu-ray) solo con Aplicar la posición a los subtítulos de imagen. Donde los coloca Subtítulos en películas con barras negras, van donde dice ese ajuste. Al activar o desactivar este ajuste se olvida dónde los moviste."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 668f2223157430a0e51f4e2bdb86da13615e99a6..a3d721d363e22dcf823a0f8586f4491af56795da 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3890,6 +3890,18 @@ msgctxt "#57846"
+ msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
+ msgstr "Dolby Vision Low-Latency: se mide tal como se envía; Hades lo mapea a la pantalla"
+ 
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label: subtitles.hadeskeepposition (core #64000)
++msgctxt "#57900"
++msgid "Keep subtitles where you move them"
++msgstr "Mantener los subtítulos donde los mueves"
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help: subtitles.hadeskeepposition (core #64001)
++msgctxt "#57901"
++msgid "Subtitles that you move up or down while a video plays (Ctrl+Up and Ctrl+Down on a keyboard, or the actions SubtitleShiftUp and SubtitleShiftDown on a remote) stay where you moved them in the next videos, after a seek and in every display mode, until you move them again. Off (as in Kodi): subtitles go back to where Position on screen puts them at each video, seek and change of display mode. It applies where subtitles can be moved: Position on screen set to Bottom of screen (the default) or Manual. Only the lines at the bottom move, and picture subtitles (Blu-ray PGS) only with Apply position to bitmap subtitles. Where Subtitles in films with black bars places them, they go where it says. Turning this setting on or off forgets where you moved them."
++msgstr "Los subtítulos que mueves hacia arriba o hacia abajo mientras se reproduce un vídeo (Ctrl+Arriba y Ctrl+Abajo en un teclado, o las acciones SubtitleShiftUp y SubtitleShiftDown en un mando) se quedan donde los moviste en los vídeos siguientes, después de un salto y en todos los modos de pantalla, hasta que los vuelves a mover. Desactivado (como en Kodi): los subtítulos vuelven a donde los pone Posición en pantalla en cada vídeo, cada salto y cada cambio de modo de pantalla. Vale donde los subtítulos se pueden mover: con Posición en pantalla en su valor predeterminado (abajo de la pantalla) o en Manual. Solo se mueven las líneas de abajo, y los subtítulos de imagen (PGS de Blu-ray) solo con Aplicar la posición a los subtítulos de imagen. Donde los coloca Subtítulos en películas con barras negras, van donde dice ese ajuste. Al activar o desactivar este ajuste se olvida dónde los moviste."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 7b6e360176c85567d52c8482015ca6dce9aac3d7..c063a781a9c64522c7c43eb137e6e0782db1b741 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3890,6 +3890,18 @@ msgctxt "#57846"
+ msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
+ msgstr "Dolby Vision Low-Latency: se mide tal como se envía; Hades lo mapea a la pantalla"
+ 
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label: subtitles.hadeskeepposition (core #64000)
++msgctxt "#57900"
++msgid "Keep subtitles where you move them"
++msgstr "Mantener los subtítulos donde los mueves"
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help: subtitles.hadeskeepposition (core #64001)
++msgctxt "#57901"
++msgid "Subtitles that you move up or down while a video plays (Ctrl+Up and Ctrl+Down on a keyboard, or the actions SubtitleShiftUp and SubtitleShiftDown on a remote) stay where you moved them in the next videos, after a seek and in every display mode, until you move them again. Off (as in Kodi): subtitles go back to where Position on screen puts them at each video, seek and change of display mode. It applies where subtitles can be moved: Position on screen set to Bottom of screen (the default) or Manual. Only the lines at the bottom move, and picture subtitles (Blu-ray PGS) only with Apply position to bitmap subtitles. Where Subtitles in films with black bars places them, they go where it says. Turning this setting on or off forgets where you moved them."
++msgstr "Los subtítulos que mueves hacia arriba o hacia abajo mientras se reproduce un video (Ctrl+Arriba y Ctrl+Abajo en un teclado, o las acciones SubtitleShiftUp y SubtitleShiftDown en un control remoto) se quedan donde los moviste en los videos siguientes, después de un salto y en todos los modos de pantalla, hasta que los vuelves a mover. Desactivado (como en Kodi): los subtítulos vuelven a donde los pone Posición en pantalla en cada video, cada salto y cada cambio de modo de pantalla. Vale donde los subtítulos se pueden mover: con Posición en pantalla en su valor predeterminado (abajo de la pantalla) o en Manual. Solo se mueven las líneas de abajo, y los subtítulos de imagen (PGS de Blu-ray) solo con Aplicar la posición a los subtítulos de imagen. Donde los coloca Subtítulos en películas con barras negras, van donde dice ese ajuste. Al activar o desactivar este ajuste se olvida dónde los moviste."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 9651d99568414c38c96d65ef4ec672c630c11337..b6c18dd4e9d1a451a3645c98432d46d0d0528d19 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -992,6 +992,34 @@
+           <default>false</default>
+           <control type="toggle" />
+         </setting>
++        <!-- Hades (2.0): Kodi forgets where the user moved subtitles at each video, seek and display mode; on, the move
++             is kept for the next videos and every mode, as an offset from where Kodi puts them
++             (xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h). Only where the actions move subtitles:
++             Manual and Bottom of screen -->
++        <setting id="subtitles.hadeskeepposition" type="boolean" label="64000" help="64001">
++          <level>2</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="enable">
++              <or>
++                <condition setting="subtitles.align">0</condition> <!-- Align::MANUAL -->
++                <condition setting="subtitles.align">2</condition> <!-- Align::BOTTOM_OUTSIDE -->
++              </or>
++            </dependency>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
++        <!-- Hades (2.0): the move kept by subtitles.hadeskeepposition, in ten-thousandths of the height -->
++        <setting id="subtitles.hadeskeptposition" type="integer">
++          <visible>false</visible>
++          <level>2</level>
++          <default>0</default>
++          <constraints>
++            <minimum>-10000</minimum>
++            <step>1</step>
++            <maximum>10000</maximum>
++          </constraints>
++        </setting>
+         <setting id="subtitles.fontname" type="string" label="14089" help="36185">
+           <level>1</level>
+           <default>DEFAULT</default>
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index 1ef4f623130a722f4b69230c9dbbbbb3a7c10ca3..cf1f8830e46de09e22e53488f6fee3468956bd0d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -27,6 +27,7 @@ set(HEADERS ActiveAreaZoom.h
+             SceneAhead.h
+             StartSkips.h
+             SubtitleBars.h
++            SubtitleKeptPosition.h
+             VideoInGuiPass.h
+             VsyncPhase.h
+             RenderInfo.h
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 981a64c9d7f670a1204e1411375ed5d97ce47e30..c2261e568e227fe52480932fed1883b35f51cfed 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -205,12 +205,20 @@ void CRenderer::Release(std::vector<SElement>& list)
+ 
+ void CRenderer::UnInit()
+ {
++  // Hades: a move of subtitles kept (subtitles.hadeskeepposition) is saved with the settings, as the calibration is
++  bool saveKept{false};
++  {
++    std::unique_lock lock(m_section);
++    saveKept = m_keptPosition.TakeSave();
++  }
+   if (m_saveSubtitlePosition)
+   {
+     m_saveSubtitlePosition = false;
+     CDisplaySettings::GetInstance().UpdateCalibrations();
+     CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
+   }
++  else if (saveKept)
++    CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
+ 
+   Flush();
+ }
+@@ -233,6 +241,7 @@ void CRenderer::Reset()
+   m_bitmapSubtitleStream = 0;
+   m_subtitlePosition = 0;
+   m_subtitlePosResInfo = -1;
++  m_keptPosition.Clear(); // (Hades)
+ }
+ 
+ void CRenderer::Release(int idx)
+@@ -966,16 +975,47 @@ void CRenderer::SetStereoMode(const std::string &stereomode)
+ 
+ void CRenderer::SetSubtitleVerticalPosition(const int value, bool save)
+ {
+-  std::unique_lock lock(m_section);
+-  m_subtitlePosition = value;
+-
+-  if (save && m_subtitleAlign == SUBTITLES::Align::MANUAL)
++  std::optional<int> kept;
+   {
+-    m_subtitlePosResInfo = POSRESINFO_SAVE_CHANGES;
+-    // We save the value to XML file settings when playback is stopped
+-    // to avoid saving to disk too many times
+-    m_saveSubtitlePosition = true;
++    std::unique_lock lock(m_section);
++    m_subtitlePosition = value;
++
++    if (save && m_subtitleAlign == SUBTITLES::Align::MANUAL)
++    {
++      m_subtitlePosResInfo = POSRESINFO_SAVE_CHANGES;
++      // We save the value to XML file settings when playback is stopped
++      // to avoid saving to disk too many times
++      m_saveSubtitlePosition = true;
++    }
++
++    // Hades: a move of the user, kept where subtitles.hadeskeepposition is on (SubtitleKeptPosition.h): not the
++    // position that ResetSubtitlePosition() gives the player, which gives it back
++    if (m_positionIsPlayers)
++      kept = m_keptPosition.Moved(value, save && m_subtitleAlign == SUBTITLES::Align::MANUAL,
++                                  KeepsPosition());
+   }
++  // (outside the lock of the renderer; saved to the file when the playback stops, UnInit())
++  if (kept)
++    CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->SetKeptPosition(*kept);
++}
++
++bool CRenderer::KeepsPosition() const
++{
++  // (only where the actions move subtitles, CPlayerController: Manual and Bottom of screen)
++  return (m_subtitleAlign == SUBTITLES::Align::MANUAL ||
++          m_subtitleAlign == SUBTITLES::Align::BOTTOM_OUTSIDE) &&
++         CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->IsKeepPositionEnabled();
++}
++
++int CRenderer::KeptPositionBottom(int overscanBottom, int guiHeight) const
++{
++  // (as CPlayerController: in Bottom of screen the position does not include the vertical margin)
++  if (m_subtitleAlign != SUBTITLES::Align::BOTTOM_OUTSIDE)
++    return overscanBottom;
++  return overscanBottom +
++         static_cast<int>(
++             static_cast<float>(guiHeight) / 100 *
++             CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->GetVerticalMarginPerc());
+ }
+ 
+ void CRenderer::ResetSubtitlePosition()
+@@ -1013,10 +1053,22 @@ void CRenderer::ResetSubtitlePosition()
+   if (!m_positionIsPlayers)
+     return;
+ 
++  // Hades: "Keep subtitles where you move them" (subtitles.hadeskeepposition, off by default: Kodi's position as it
++  // is): a move of the user, kept as an offset from Kodi's position in parts of the height that it is measured on,
++  // in every video and every display mode (SubtitleKeptPosition.h)
++  const int height{m_subtitleAlign == SUBTITLES::Align::MANUAL ? resInfo.iHeight
++                                                               : static_cast<int>(m_rv.Height())};
++  pos = m_keptPosition.Reset(
++      pos, height, KeepsPosition(),
++      CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->GetKeptPosition(),
++      resInfo.Overscan.top, KeptPositionBottom(resInfo.Overscan.bottom, resInfo.iHeight));
++
+   // Update player value (and callback to CRenderer::SetSubtitleVerticalPosition)
+   auto& components = CServiceBroker::GetAppComponents();
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++  m_keptPosition.SetResetting(true);
+   appPlayer->SetSubtitleVerticalPosition(pos, false);
++  m_keptPosition.SetResetting(false);
+ }
+ 
+ void CRenderer::CreateSubtitlesStyle()
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index d5766b174cf02bf54a4b31daba53c0816f788821..948df5b95d3ffcf9b7f20158cde674f1bc6c1510 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -12,6 +12,7 @@
+ #include "BaseRenderer.h"
+ #include "OverlayVisibleSet.h"
+ #include "SubtitleBars.h"
++#include "SubtitleKeptPosition.h"
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
+ #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
+ #include "settings/SubtitlesSettings.h"
+@@ -279,6 +280,12 @@ namespace OVERLAY {
+      */
+     void ResetSubtitlePosition();
+ 
++    //! \brief Hades: whether a move of subtitles is kept (subtitles.hadeskeepposition), in this alignment
++    bool KeepsPosition() const;
++
++    //! \brief Hades: the lowest position that the actions moving subtitles give them (CPlayerController)
++    int KeptPositionBottom(int overscanBottom, int guiHeight) const;
++
+     /*!
+      * \brief Called when the screen resolution is changed
+      */
+@@ -410,6 +417,9 @@ namespace OVERLAY {
+     // Vertical margin setting the current baseline was computed from, in %
+     float m_subtitleVerticalMarginPerc{0.0f};
+     bool m_saveSubtitlePosition{false}; // To save subtitle position permanently
++    //! Hades: where the user moved subtitles, kept for the next videos and every display mode where
++    //! subtitles.hadeskeepposition is on (SubtitleKeptPosition.h)
++    KODI::SUBTITLES::KEPT_POSITION::CKeeper m_keptPosition;
+     //! Hades: the subtitle position of this renderer is the player's (ResetSubtitlePosition() gives
+     //! it to the player, which gives it back). Not for a renderer of its own text, such as the
+     //! player's debug information (CDebugRenderer): its position is not the subtitles'.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..38aa22b526b96a7b75451b5d56c1d9071bd013bd
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h
+@@ -0,0 +1,109 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <optional>
++#include <utility>
++
++/*!
++ * \brief Hades: "Keep subtitles where you move them" (subtitles.hadeskeepposition, off by default)
++ *
++ * Kodi forgets where the user moved subtitles (the actions subtitleshiftup and subtitleshiftdown) whenever it works
++ * out their position again: at each video, at each seek (a flush of OVERLAY::CRenderer), and at another display mode
++ * or another view of the video. Its own way to keep a position, Manual with "save", keeps the calibration line of one
++ * display mode. With the option on, a move of the user is kept as an offset from the position that Kodi gives
++ * subtitles (OVERLAY::CRenderer::ResetSubtitlePosition()), in parts of the height that position is measured on (the
++ * calibration of the mode for Manual, the frame otherwise): the same move in every video and every display mode, while
++ * the vertical margin and the calibration still place subtitles as in Kodi, and the moves still move only the lines at
++ * the bottom, as Kodi's do. Off, the position is Kodi's and nothing is kept or saved.
++ */
++namespace KODI::SUBTITLES::KEPT_POSITION
++{
++//! a kept offset is in this many parts of the height (a fraction of a pixel up to 10000 lines)
++constexpr int PARTS = 10000;
++
++//! the offset to keep for subtitles moved to `position` where Kodi puts them at `kodi`, on a height of `height`: at
++//! most the whole height either way, nothing on a height of nothing
++inline int Offset(int position, int kodi, int height)
++{
++  if (height <= 0)
++    return 0;
++  const long parts = std::lround(static_cast<double>(position - kodi) * PARTS / height);
++  return static_cast<int>(std::clamp<long>(parts, -PARTS, PARTS));
++}
++
++//! where subtitles go with a kept offset, on a height of `height`, kept between `top` and `bottom` (the limits of the
++//! actions that move them, CPlayerController)
++inline int Position(int kodi, int offset, int height, int top, int bottom)
++{
++  const long moved = kodi + std::lround(static_cast<double>(offset) * height / PARTS);
++  return static_cast<int>(std::clamp<long>(moved, top, std::max(top, bottom)));
++}
++
++/*!
++ * \brief What a renderer of subtitles keeps to keep a move: Kodi's position as it last worked it out, and its height
++ */
++class CKeeper
++{
++public:
++  /*!
++   * \brief Kodi's position, worked out again (ResetSubtitlePosition())
++   * \param kodi where Kodi puts subtitles
++   * \param height the height that position is measured on
++   * \param keep the option is on, in an alignment whose subtitles the user moves (Manual, Bottom of screen)
++   * \param kept the offset kept (subtitles.hadeskeptposition)
++   * \param top, bottom the limits of the actions that move subtitles
++   * \return where subtitles go: Kodi's position, moved by the offset kept where `keep`
++   */
++  int Reset(int kodi, int height, bool keep, int kept, int top, int bottom)
++  {
++    m_kodi = kodi;
++    m_height = height;
++    return keep ? Position(kodi, kept, height, top, bottom) : kodi;
++  }
++
++  /*!
++   * \brief Subtitles were given a position: by a move of the user or, while resetting, by the player giving back what
++   *        Reset() returned (that is not a move, and keeping it again would round the offset kept a little each time)
++   * \param saveManual the user saved it in Manual: the calibration line of the display mode takes it, as in Kodi, so
++   *        that Kodi's position is then this one, and nothing is kept on top of it
++   * \param keep as for Reset()
++   * \return the offset to keep, for a move of the user where `keep` and Kodi's position is known
++   */
++  std::optional<int> Moved(int position, bool saveManual, bool keep)
++  {
++    if (m_resetting)
++      return std::nullopt;
++    if (saveManual)
++      m_kodi = position;
++    if (!keep || m_height <= 0)
++      return std::nullopt;
++    m_save = true;
++    return Offset(position, m_kodi, m_height);
++  }
++
++  //! while the position that Reset() returned goes to the player, which gives it back (Moved())
++  void SetResetting(bool resetting) { m_resetting = resetting; }
++
++  //! a flush (a seek, the end of a video): until Kodi's position is worked out again, in what may be another display
++  //! mode, a move is not kept (what is to be saved stays)
++  void Clear() { m_height = 0; }
++
++  //! whether an offset kept is to be saved with the settings, once
++  bool TakeSave() { return std::exchange(m_save, false); }
++
++private:
++  int m_kodi{0};
++  int m_height{0};
++  bool m_resetting{false};
++  bool m_save{false};
++};
++} // namespace KODI::SUBTITLES::KEPT_POSITION
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 1ff2deed608fc81d394b069554ae0e1bc6f47755..41fa74674f71cc592e867393e43a7c1a322ba415 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -332,6 +332,8 @@ constexpr std::string_view HADES_RESET[] = {
+     // Player > Subtitles
+     "subtitles.hadesbars",
+     "subtitles.hadesbarsmargin",
++    "subtitles.hadeskeepposition",
++    "subtitles.hadeskeptposition", // (where the user moved subtitles: back to where Kodi puts them)
+     "subtitles.bitmapzoom",
+     "subtitles.bitmapposition",
+     "subtitles.hadesbitmapbrightness",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index b5bfcd5e152061a4d20f41415184323ca49392a8..50cfb8c1b7835f02cf7935b8ec5e17ff2b66f2ed 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -195,6 +195,10 @@ public:
+   //! Hades (2.0): how far from the bars subtitles inside the picture sit, in the units of the vertical
+   //! margin (SubtitleBars.h, TextMarginOf(), PictureMarginOf())
+   static constexpr auto SETTING_SUBTITLES_HADESBARSMARGIN = "subtitles.hadesbarsmargin";
++  //! Hades (2.0): a move of subtitles by the user kept for the next videos and every display mode
++  //! (VideoRenderers/SubtitleKeptPosition.h), and the move kept, in ten-thousandths of the height
++  static constexpr auto SETTING_SUBTITLES_HADESKEEPPOSITION = "subtitles.hadeskeepposition";
++  static constexpr auto SETTING_SUBTITLES_HADESKEPTPOSITION = "subtitles.hadeskeptposition";
+   //! Hades: subtitles in the black bars under the picture, up to 1.3.2; taken over by
+   //! SETTING_SUBTITLES_HADESBARS and kept, hidden, as earlier builds read it
+   static constexpr auto SETTING_SUBTITLES_HADESINBARS = "subtitles.hadesinbars";
+diff --git a/xbmc/settings/SubtitlesSettings.cpp b/xbmc/settings/SubtitlesSettings.cpp
+index 8a52f20317d52a8fde40ad563f4f44a4e6e7a206..60e306ca535023ecc3390934aa713d20cbe5336f 100644
+--- a/xbmc/settings/SubtitlesSettings.cpp
++++ b/xbmc/settings/SubtitlesSettings.cpp
+@@ -40,6 +40,7 @@ CSubtitlesSettings::CSubtitlesSettings(const std::shared_ptr<CSettings>& setting
+        CSettings::SETTING_SUBTITLES_HADESBITMAPBRIGHTNESS,
+        CSettings::SETTING_SUBTITLES_HADESBITMAPSATURATION,
+        CSettings::SETTING_SUBTITLES_HADESBARSMARGIN,
++       CSettings::SETTING_SUBTITLES_HADESKEEPPOSITION,
+        CSettings::SETTING_SUBTITLES_OVERRIDEFONTS,  CSettings::SETTING_SUBTITLES_OVERRIDESTYLES,
+        CSettings::SETTING_SUBTITLES_LANGUAGES,      CSettings::SETTING_SUBTITLES_STORAGEMODE,
+        CSettings::SETTING_SUBTITLES_CUSTOMPATH,     CSettings::SETTING_SUBTITLES_PAUSEONSEARCH,
+@@ -64,6 +65,9 @@ void CSubtitlesSettings::OnSettingChanged(const std::shared_ptr<const CSetting>&
+     SetChanged();
+     NotifyObservers(ObservableMessagePositionChanged);
+   }
++  // Hades (2.0): turning "Keep subtitles where you move them" on or off forgets the move kept
++  if (setting->GetId() == CSettings::SETTING_SUBTITLES_HADESKEEPPOSITION)
++    m_settings->SetInt(CSettings::SETTING_SUBTITLES_HADESKEPTPOSITION, 0);
+ }
+ 
+ Align CSubtitlesSettings::GetAlignment() const
+@@ -189,6 +193,21 @@ bool CSubtitlesSettings::IsBitmapPositionEnabled() const
+   return m_settings->GetBool(CSettings::SETTING_SUBTITLES_BITMAPPOSITION);
+ }
+ 
++bool CSubtitlesSettings::IsKeepPositionEnabled() const
++{
++  return m_settings->GetBool(CSettings::SETTING_SUBTITLES_HADESKEEPPOSITION);
++}
++
++int CSubtitlesSettings::GetKeptPosition() const
++{
++  return m_settings->GetInt(CSettings::SETTING_SUBTITLES_HADESKEPTPOSITION);
++}
++
++void CSubtitlesSettings::SetKeptPosition(int parts) const
++{
++  m_settings->SetInt(CSettings::SETTING_SUBTITLES_HADESKEPTPOSITION, parts);
++}
++
+ float CSubtitlesSettings::GetBarsMarginPerc() const
+ {
+   return static_cast<float>(m_settings->GetNumber(CSettings::SETTING_SUBTITLES_HADESBARSMARGIN));
+diff --git a/xbmc/settings/SubtitlesSettings.h b/xbmc/settings/SubtitlesSettings.h
+index 015f6de7f2a5a9b2625bdd680c017baa301993a6..ad145fa4c12c1f7f15925839a7f70e4e14c221ee 100644
+--- a/xbmc/settings/SubtitlesSettings.h
++++ b/xbmc/settings/SubtitlesSettings.h
+@@ -210,6 +210,15 @@ public:
+       \return True if bitmap subtitles must be repositioned, otherwise false */
+   bool IsBitmapPositionEnabled() const;
+ 
++  /*! \brief Hades (2.0): whether a move of subtitles by the user is kept for the next videos and every
++      display mode (subtitles.hadeskeepposition; VideoRenderers/SubtitleKeptPosition.h) */
++  bool IsKeepPositionEnabled() const;
++
++  /*! \brief Hades (2.0): the move kept, from where Kodi puts subtitles, in ten-thousandths of the height
++      (subtitles.hadeskeptposition) */
++  int GetKeptPosition() const;
++  void SetKeptPosition(int parts) const;
++
+   /*! \brief Hades (2.0): how far from the black bars subtitles inside the picture sit
+       (subtitles.hadesbarsmargin), in the units of the vertical margin
+       \return The margin in % */
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 7ba1c992e3718c5aa94d5bb1f3c8dca334d28428..aed08818eef31ebcd4f68f269450006d23e89db0 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -1030,6 +1030,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // Subtitles), and what the help of a setting of Hades says of its default (HadesHelp()): the same numbers in Estuary
+   if (labelId >= 64551 && labelId <= 64563)
+     return CGUIUtils::GetHadesString(labelId, labelId);
++  // Hades (2.0): keeping subtitles where the user moves them (Player > Subtitles): label, help (Estuary: 57900 and up)
++  if (labelId == 64000 || labelId == 64001)
++    return CGUIUtils::GetHadesString(labelId, 57900 + (labelId - 64000));
+   if (labelId == 62470 || labelId == 62471)
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
+   // Hades: how a 3D video goes out (System > Display > Stereoscopic 3D): label, help and values (Estuary: the core id

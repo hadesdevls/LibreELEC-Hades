@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:40:24 +0000
+Subject: [PATCH] [filesystem] A CFile whose opening failed can be opened again
+
+CFile::Open() kept in m_pFile the implementation of an attempt that
+failed: the loader that could not open the file, the cache whose source
+could not be opened, the implementation that threw. Every later Open()
+of the same CFile was then refused as "already open".
+
+CUDFBlockInput opens its CFile again when the volume of a disc image is
+read after the image was closed (OpenAgain()). A disc image read over
+HTTP whose server failed once at that moment could not be read again for
+the rest of the playback, even when the server answered again.
+
+A failed Open() now leaves the CFile as it was before, closed: the
+implementation, the stream buffer and the bitrate statistics are
+released. A CFile that is open still refuses a second Open() without
+READ_REOPEN.
+
+The idea comes from mephis (flhs0606/LibreELEC-Hades, f644e71437).
+---
+ xbmc/filesystem/File.cpp | 15 +++++++++++++++
+ xbmc/filesystem/File.h   |  6 ++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/xbmc/filesystem/File.cpp b/xbmc/filesystem/File.cpp
+index bdf586a8f18682a5203590a9892203edcffdab43..cfacd29ad524bf3eaa0d2ef28bf510164b905895 100644
+--- a/xbmc/filesystem/File.cpp
++++ b/xbmc/filesystem/File.cpp
+@@ -260,6 +260,21 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
+     }
+   }
+ 
++  // A file that could not be opened leaves this CFile as it was: closed. Kept, the implementation
++  // of the attempt that failed made every later Open() of this CFile fail as "already open" (a
++  // disc image read over the network, which its reader opens again after a failure, could not be
++  // read again for the rest of the playback)
++  if (OpenImplementation(file, flags))
++    return true;
++
++  m_pBuffer.reset();
++  m_bitStreamStats.reset();
++  m_pFile.reset();
++  return false;
++}
++
++bool CFile::OpenImplementation(const CURL& file, const unsigned int flags)
++{
+   m_flags = flags;
+   try
+   {
+diff --git a/xbmc/filesystem/File.h b/xbmc/filesystem/File.h
+index b92f678c006cf6818a13f1dae75b8a85f54679f0..3b9b32198935c29d85ef92973a1c655d0fd99105 100644
+--- a/xbmc/filesystem/File.h
++++ b/xbmc/filesystem/File.h
+@@ -205,6 +205,12 @@ private:
+    */
+   bool ShouldUseStreamBuffer(const CURL& url);
+ 
++  /*!
++   * \brief The work of Open() on a CFile that is not open: the implementation of the file is
++   * chosen and opened. It stays in m_pFile also when it could not be opened: Open() releases it.
++   */
++  bool OpenImplementation(const CURL& file, const unsigned int flags);
++
+   unsigned int m_flags = 0;
+   CURL                m_curl;
+   std::unique_ptr<IFile> m_pFile;

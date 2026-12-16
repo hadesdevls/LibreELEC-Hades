@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:56:14 +0000
+Subject: [PATCH] [filesystem] One connection to a server that refused a
+ second, also after a redirect
+
+A server that refuses a second connection to a file while the first one
+reads it (a CDN that allows one connection to a file: HTTP 403, 429 or
+503 to the request that Seek() makes on its own connection) is
+remembered, and the files read from it after that are read over one
+connection: a seek closes the first connection and asks again from
+where it goes, without the refusal and the wait before reading again.
+
+The server remembered is the one the file was read from, the server of
+the address a redirect sent to (AfterRefusal() takes it from m_url,
+which is the effective address). The check, though, was made before
+the file was opened, on the server of the address asked for. A file
+asked for at a resolver that redirects to its CDN (an add-on's or a
+library's resolver of a debrid service, a .strm that names such an
+address) never matched: each new file of that CDN was refused again at
+its first seek, and waited again, the whole time Kodi ran.
+
+The check is now made once the file is open, on the server of the
+effective address: the server a seek connects to again. A file read
+without a redirect is checked against the same server as before.
+
+The idea comes from mephis (flhs0606/LibreELEC-Hades, 122a0c6882),
+written here in Kodi's own reading of the redirect.
+---
+ xbmc/filesystem/CurlFile.cpp | 23 +++++++++++++----------
+ 1 file changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 60da025670947e6c64d690e7c9caa578aa83b0ae..7baa21ea38254d29b1e489042f6d750999fe4222 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -1379,16 +1379,6 @@ bool CCurlFile::Open(const CURL& url)
+                 __FUNCTION__, redactPath);
+       m_multisession = false;
+     }
+-    // Hades: a server that refused a second connection to a file before (Seek()) has its files
+-    // read over one connection
+-    else if (CHttpSourceMemory::AllowsOneConnection(url2.GetHostName()))
+-    {
+-      CLog::Log(LOGINFO,
+-                "CCurlFile::Open - {}: the server refused a second connection to a file before, "
+-                "so this file is read over one connection",
+-                CHttpSourceMemory::ShortForLog(m_url));
+-      m_multisession = false;
+-    }
+   }
+ 
+   if(StringUtils::EqualsNoCase(m_state->m_httpheader.GetValue("Transfer-Encoding"), "chunked"))
+@@ -1423,6 +1413,19 @@ bool CCurlFile::Open(const CURL& url)
+     m_url = efurl;
+   }
+ 
++  // Hades: a server that refused a second connection to a file before (Seek()) has its files
++  // read over one connection. It is the server the file is read from, known only now: a redirect
++  // (an add-on's or a library's resolver that sends to its CDN) gives the file another server, the
++  // one Seek() connects to again and the one AfterRefusal() remembers.
++  if (m_multisession && CHttpSourceMemory::AllowsOneConnection(HostOf(m_url)))
++  {
++    CLog::Log(LOGINFO,
++              "CCurlFile::Open - {}: the server refused a second connection to a file before, "
++              "so this file is read over one connection",
++              CHttpSourceMemory::ShortForLog(m_url));
++    m_multisession = false;
++  }
++
+   // Hades: an address that is itself where a redirect of another file sent to
+   if (m_origUrl.empty())
+   {

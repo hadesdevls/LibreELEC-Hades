@@ -1,0 +1,749 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:08:31 +0000
+Subject: [PATCH] [VideoPlayer] Subtitles changed in a pause are shown in the
+ pause
+
+The overlays of a picture (subtitles, the menus of a disc) are picked
+when it is decoded, and the render manager draws what each picture
+picked. In a pause no new picture comes, so turning subtitles off,
+moving them in time or choosing another track of a subtitle file left
+the subtitle of before on screen until the video played again; and the
+pictures queued after the one on screen showed it for a moment more
+once it did.
+
+The picking moves to OverlaySelection.h, as it was: the half of the
+picture (OverlayFrameMatch.h), the subtitle delay, the forced overlays,
+the groups, and the lines of a subtitle file at the picture's time on
+the title. A picture keeps what it picked and what with: whether
+subtitles are shown and their delay, which the render manager now holds
+as the player sets them, and the number of the changes of the overlay
+container. While the clock stands, the picture on screen and those
+queued after it pick again where one of these changed, before the
+overlays are prepared, and what they draw is replaced only where it
+differs. Playback is not changed: no picture picks again while the
+clock runs, and a picture decoded picks as before.
+
+A line that ended in the pictures queued after the paused one was
+already taken out of the container by their decoding; a picture that
+picks again keeps it, as long as nothing else took overlays out (another
+track, a flush, a button of a DVD's menu drawn into another overlay: the
+container counts these apart) and the delay is the same.
+
+The idea comes from Corentin Barreau (CorentinB, in CroqueMr/xbmc#173).
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   1 +
+ .../cores/VideoPlayer/DVDOverlayContainer.cpp |   7 +
+ xbmc/cores/VideoPlayer/DVDOverlayContainer.h  |  25 +++
+ xbmc/cores/VideoPlayer/OverlaySelection.h     | 167 ++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  65 +++----
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h     |   4 +-
+ .../VideoRenderers/OverlayRenderer.cpp        |  24 +++
+ .../VideoRenderers/OverlayRenderer.h          |   7 +
+ .../VideoRenderers/RenderManager.cpp          | 121 +++++++++++++
+ .../VideoRenderers/RenderManager.h            |  30 ++++
+ 10 files changed, 413 insertions(+), 38 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/OverlaySelection.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 0bb02589034eb94d03ed44773efdc968ea029775..07bd6602977abd2f80f72685e2a5693cc923d41b 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -69,6 +69,7 @@ set(HEADERS AudioSinkAE.h
+             FilmMemoryItem.h
+             FilmTimer.h
+             OverlayFrameMatch.h
++            OverlaySelection.h
+             PTSTracker.h
+             RepeatedField.h
+             SeekLeftOut.h
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+index a96fe571fd34166d54566c01e867200ef3814a6b..da9e8ca2ef580b4187d39da3986d407d38687f96 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+@@ -54,6 +54,7 @@ void CDVDOverlayContainer::ProcessAndAddOverlayIfValid(const std::shared_ptr<CDV
+     position =
+         std::ranges::find_if(m_overlays, [](const auto& overlay) { return overlay->IsDiscMenu(); });
+   m_overlays.insert(position, pOverlay);
++  ++m_changes; // (Hades: Changes())
+ }
+ 
+ VecOverlays* CDVDOverlayContainer::GetOverlays()
+@@ -64,6 +65,7 @@ VecOverlays* CDVDOverlayContainer::GetOverlays()
+ VecOverlays::iterator CDVDOverlayContainer::Remove(VecOverlays::iterator itOverlay)
+ {
+   std::unique_lock lock(*this);
++  ++m_changes; // (Hades: Changes())
+   return m_overlays.erase(itOverlay);
+ }
+ 
+@@ -132,6 +134,7 @@ void CDVDOverlayContainer::ClearFileLines()
+ {
+   std::unique_lock lock(*this);
+   std::erase_if(m_overlays, [](const auto& overlay) { return overlay->OnFileTime(); });
++  NewGeneration(); // (Hades)
+ }
+ 
+ void CDVDOverlayContainer::Flush()
+@@ -144,12 +147,14 @@ void CDVDOverlayContainer::Flush()
+                                     return ov->IsOverlayContainerFlushable();
+                                   }),
+                    m_overlays.end());
++  NewGeneration(); // (Hades)
+ }
+ 
+ void CDVDOverlayContainer::Clear()
+ {
+   std::unique_lock lock(*this);
+   m_overlays.clear();
++  NewGeneration(); // (Hades)
+ }
+ 
+ void CDVDOverlayContainer::ClearSubtitles()
+@@ -157,6 +162,7 @@ void CDVDOverlayContainer::ClearSubtitles()
+   std::unique_lock lock(*this);
+   std::erase_if(m_overlays,
+                 [](const std::shared_ptr<CDVDOverlay>& ov) { return !ov->IsDiscMenu(); });
++  NewGeneration(); // (Hades)
+ }
+ 
+ size_t CDVDOverlayContainer::GetSize()
+@@ -223,6 +229,7 @@ void CDVDOverlayContainer::UpdateOverlayInfo(
+         {
+           pOverlaySpu = std::make_shared<CDVDOverlaySpu>(*pOverlaySpu);
+           (*it) = pOverlaySpu;
++          NewGeneration(); // (Hades: the button drawn anew in another overlay)
+         }
+ 
+         if (pStream->GetCurrentButtonInfo(*pOverlaySpu, pSpu, iAction))
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+index 5860bfadf49cad2248bac234f678258258177a1f..431e06532ada2933e2e8bb0ec30a8b9327b93ee1 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+@@ -12,6 +12,7 @@
+ #include "threads/CriticalSection.h"
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <limits>
+ #include <memory>
+ #include <optional>
+@@ -55,6 +56,20 @@ public:
+ 
+   void CleanUp(double pts); // validates all overlays against current pts
+ 
++  /*!
++   * \brief Hades: the number of the changes of the overlays held, one more for each overlay added,
++   *        taken out or replaced (OverlaySelection.h: a picture held for the screen while the
++   *        clock stands picks again)
++   */
++  uint64_t Changes() const { return m_changes; }
++
++  /*!
++   * \brief Hades: the number of the changes that took overlays out or replaced them for another
++   *        reason than their time (another track, a flush, a button of a disc's menu): a picture
++   *        held for the screen shows no more of them (OverlaySelection.h, PickAgain())
++   */
++  uint64_t Generation() const { return m_generation; }
++
+   /*!
+    * \brief Hades: the time of the title less the player's, of the picture shown now (a Blu-ray),
+    *        or std::nullopt where no title tells one. From the player's thread.
+@@ -89,7 +104,17 @@ public:
+ private:
+   VecOverlays::iterator Remove(VecOverlays::iterator itOverlay); // removes a specific overlay
+ 
++  //! Hades: overlays taken out or replaced for another reason than their time (Generation())
++  void NewGeneration()
++  {
++    ++m_generation;
++    ++m_changes;
++  }
++
+   VecOverlays m_overlays;
+   //! Hades: SetTitleShift(), NaN for none
+   std::atomic<double> m_titleShift{std::numeric_limits<double>::quiet_NaN()};
++  //! Hades: Changes() and Generation(), changed under the lock of the container
++  std::atomic<uint64_t> m_changes{0};
++  std::atomic<uint64_t> m_generation{0};
+ };
+diff --git a/xbmc/cores/VideoPlayer/OverlaySelection.h b/xbmc/cores/VideoPlayer/OverlaySelection.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce6ec9747a66eba59b7b3db107fd26efdda0e396
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/OverlaySelection.h
+@@ -0,0 +1,167 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DVDCodecs/Overlay/DVDOverlay.h"
++#include "DVDOverlayContainer.h"
++#include "OverlayFrameMatch.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <utility>
++#include <vector>
++
++// The overlays a picture shows (subtitles, the menus of a disc), picked when it is decoded
++// (CVideoPlayerVideo::ProcessOverlays()) and, while the clock stands (a pause), picked again for
++// the pictures held for the screen when subtitles are turned off or on, moved in time or another
++// track is chosen, since no new picture comes to show the change
++// (CRenderManager::RefreshOverlaysInPause()).
++
++namespace KODI::VIDEOPLAYER
++{
++//! Whether subtitles are shown and their delay, as the player set them last, and the number of
++//! that setting (a change gives another)
++struct SubtitleChoice
++{
++  bool on{false};
++  double delay{0.0};
++  uint64_t stamp{0};
++};
++
++//! The overlays a picture may show, and what they were picked with
++struct OverlayPick
++{
++  bool valid{false};
++  double pts{0.0}; //!< the picture's time
++  double duration{0.0}; //!< how long it lasts
++  bool on{false}; //!< SubtitleChoice::on
++  double delay{0.0}; //!< SubtitleChoice::delay
++  uint64_t choice{0}; //!< SubtitleChoice::stamp
++  uint64_t changes{0}; //!< CDVDOverlayContainer::Changes()
++  uint64_t generation{0}; //!< CDVDOverlayContainer::Generation()
++  //! those on screen at the picture's time, whether subtitles are shown or not, as the container
++  //! has them
++  VecOverlays candidates;
++};
++
++//! What a picture draws: each overlay with the time it is drawn at
++using ShownOverlays = std::vector<std::pair<std::shared_ptr<CDVDOverlay>, double>>;
++
++//! Whether an overlay is on screen with a picture at pts that lasts duration: at the middle of
++//! the picture (OverlayFrameMatch.h), less the subtitle delay unless it is forced, and for a line
++//! of a subtitle file on the time of the title (CDVDOverlayContainer::TimeFor())
++inline bool OnScreenWith(const CDVDOverlayContainer& container,
++                         const CDVDOverlay& overlay,
++                         double pts,
++                         double duration,
++                         double delay)
++{
++  const double matchPts{OverlayMatchTime(pts, duration)};
++  const double matchTime{overlay.bForced ? matchPts : matchPts - delay};
++  return OverlayShownAt(overlay.iPTSStartTime, overlay.iPTSStopTime,
++                        container.TimeFor(overlay, matchTime));
++}
++
++//! The overlays of the container on screen with a picture at pts that lasts duration, under the
++//! lock of the container
++inline OverlayPick PickOverlays(CDVDOverlayContainer& container,
++                                double pts,
++                                double duration,
++                                const SubtitleChoice& choice)
++{
++  OverlayPick pick;
++  pick.valid = true;
++  pick.pts = pts;
++  pick.duration = duration;
++  pick.on = choice.on;
++  pick.delay = choice.delay;
++  pick.choice = choice.stamp;
++
++  std::unique_lock lock(container);
++  pick.changes = container.Changes();
++  pick.generation = container.Generation();
++  for (const std::shared_ptr<CDVDOverlay>& overlay : *container.GetOverlays())
++  {
++    if (OnScreenWith(container, *overlay, pts, duration, choice.delay))
++      pick.candidates.push_back(overlay);
++  }
++  return pick;
++}
++
++//! What a picture draws of what it picked: the forced overlays, and the others where subtitles
++//! are shown; a group as its overlays, each drawn at the picture's time if it is forced, at it
++//! less the subtitle delay if not
++inline ShownOverlays Shown(const OverlayPick& pick)
++{
++  ShownOverlays shown;
++  const auto add = [&shown, &pick](const std::shared_ptr<CDVDOverlay>& overlay)
++  { shown.emplace_back(overlay, overlay->bForced ? pick.pts : pick.pts - pick.delay); };
++
++  for (const std::shared_ptr<CDVDOverlay>& overlay : pick.candidates)
++  {
++    if (!overlay->bForced && !pick.on)
++      continue;
++    if (overlay->IsOverlayType(DVDOVERLAY_TYPE_GROUP))
++    {
++      for (const std::shared_ptr<CDVDOverlay>& part :
++           static_cast<const CDVDOverlayGroup&>(*overlay).m_overlays)
++        add(part);
++    }
++    else
++      add(overlay);
++  }
++  return shown;
++}
++
++//! Whether a picture held for the screen while the clock stands picks again: subtitles were
++//! turned off or on or moved in time, or the overlays of the container changed, since it picked
++inline bool PicksAgain(const OverlayPick& pick, const SubtitleChoice& choice, uint64_t changes)
++{
++  return pick.valid && (pick.choice != choice.stamp || pick.changes != changes);
++}
++
++//! A picture held for the screen picks again: what the container has on screen at its time now.
++//! Where nothing was taken out of the container but by the time of a later picture
++//! (CDVDOverlayContainer::CleanUp(): the same generation) and the delay is the same, what the
++//! picture had picked and the container has no more is still on screen with it: what it had, in
++//! its order, still on screen or gone from the container, then what is new, in the container's
++//! order; the menus of a disc after the subtitles, as the container keeps them
++inline OverlayPick PickAgain(CDVDOverlayContainer& container,
++                             const OverlayPick& before,
++                             const SubtitleChoice& choice)
++{
++  const auto has = [](const VecOverlays& overlays, const std::shared_ptr<CDVDOverlay>& overlay)
++  { return std::find(overlays.begin(), overlays.end(), overlay) != overlays.end(); };
++
++  std::unique_lock lock(container);
++  OverlayPick pick{PickOverlays(container, before.pts, before.duration, choice)};
++  if (pick.generation != before.generation || pick.delay != before.delay)
++    return pick;
++
++  const VecOverlays& held{*container.GetOverlays()};
++  VecOverlays candidates;
++  for (const std::shared_ptr<CDVDOverlay>& overlay : before.candidates)
++  {
++    if (has(pick.candidates, overlay) || !has(held, overlay))
++      candidates.push_back(overlay);
++  }
++  for (const std::shared_ptr<CDVDOverlay>& overlay : pick.candidates)
++  {
++    if (!has(before.candidates, overlay))
++      candidates.push_back(overlay);
++  }
++  std::stable_partition(candidates.begin(), candidates.end(),
++                        [](const std::shared_ptr<CDVDOverlay>& overlay)
++                        { return !overlay->IsDiscMenu(); });
++  pick.candidates = std::move(candidates);
++  return pick;
++}
++} // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index e1da7f20093fc4ba60ba21a116cf58810840e288..1f05f03cca8bdb15252356aa8b5ff5570ea0b32c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -14,6 +14,7 @@
+ #include "DVDCodecs/Video/DVDVideoCodecFFmpeg.h"
+ #include "LiveBitrateGap.h"
+ #include "OverlayFrameMatch.h"
++#include "OverlaySelection.h"
+ #include "RepeatedField.h"
+ #include "ServiceBroker.h"
+ #include "StereoEyeSize.h"
+@@ -96,6 +97,12 @@ CVideoPlayerVideo::CVideoPlayerVideo(CDVDClock* pClock,
+   m_iFrameRateErr = 0;
+   m_iFrameRateLength = 0;
+   m_bFpsInvalid = false;
++
++  // Hades: the render manager picks the overlays again for the pictures it holds while the clock
++  // stands (OverlaySelection.h): from these overlays, subtitles hidden and not delayed, as here
++  m_renderManager.SetOverlayContainer(m_pOverlayContainer);
++  m_renderManager.SetSubtitlesShown(m_bRenderSubs);
++  m_renderManager.SetSubtitleDelay(m_iSubtitleDelay);
+ }
+ 
+ CVideoPlayerVideo::~CVideoPlayerVideo()
+@@ -1167,6 +1174,10 @@ void CVideoPlayerVideo::Flush(bool sync)
+ 
+ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
+ {
++  // Hades: whether subtitles are shown and their delay as the render manager has them, with which
++  // it picks again for the pictures it holds while the clock stands (OverlaySelection.h)
++  const KODI::VIDEOPLAYER::SubtitleChoice choice{m_renderManager.SubtitleChoiceNow()};
++
+   // Hades: a frame takes the overlays whose start is nearer its time than the next frame's, not
+   // only those that start at or before it (OverlayFrameMatch.h); the render manager still gets
+   // the frame's own time
+@@ -1174,45 +1185,27 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
+ 
+   // remove any overlays that are out of time
+   if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+-    m_pOverlayContainer->CleanUp(matchPts - m_iSubtitleDelay);
+-
+-  VecOverlays overlays;
+-
+-  {
+-    std::unique_lock lock(*m_pOverlayContainer);
++    m_pOverlayContainer->CleanUp(matchPts - choice.delay);
+ 
+-    VecOverlays* pVecOverlays = m_pOverlayContainer->GetOverlays();
+-    auto it = pVecOverlays->begin();
+-
+-    //Check all overlays and render those that should be rendered, based on time and forced
+-    //Both forced and subs should check timing
+-    while (it != pVecOverlays->end())
+-    {
+-      std::shared_ptr<CDVDOverlay>& pOverlay = *it++;
+-      if(!pOverlay->bForced && !m_bRenderSubs)
+-        continue;
+-
+-      const double matchTime = pOverlay->bForced ? matchPts : matchPts - m_iSubtitleDelay;
++  // Hades: those on screen with the frame, forced or not (OnScreenWith(): a line of a subtitle
++  // file at the frame's time on the title), kept with what they were picked with; the frame draws
++  // the forced ones and the others where subtitles are shown, as before (Shown())
++  m_renderManager.AddOverlays(
++      KODI::VIDEOPLAYER::PickOverlays(*m_pOverlayContainer, pts, pSource->iDuration, choice));
++}
+ 
+-      // (Hades: a line of a subtitle file at the picture's time on the title: TimeFor())
+-      if (KODI::VIDEOPLAYER::OverlayShownAt(pOverlay->iPTSStartTime, pOverlay->iPTSStopTime,
+-                                            m_pOverlayContainer->TimeFor(*pOverlay, matchTime)))
+-      {
+-        if(pOverlay->IsOverlayType(DVDOVERLAY_TYPE_GROUP))
+-          overlays.insert(overlays.end(),
+-                          static_cast<CDVDOverlayGroup&>(*pOverlay).m_overlays.begin(),
+-                          static_cast<CDVDOverlayGroup&>(*pOverlay).m_overlays.end());
+-        else
+-          overlays.push_back(pOverlay);
+-      }
+-    }
++void CVideoPlayerVideo::EnableSubtitle(bool bEnable)
++{
++  m_bRenderSubs = bEnable;
++  // Hades: ... and a picture held for the screen while the clock stands shows it
++  // (OverlaySelection.h)
++  m_renderManager.SetSubtitlesShown(bEnable);
++}
+ 
+-    for(it = overlays.begin(); it != overlays.end(); ++it)
+-    {
+-      double pts2 = (*it)->bForced ? pts : pts - m_iSubtitleDelay;
+-      m_renderManager.AddOverlay(*it, pts2);
+-    }
+-  }
++void CVideoPlayerVideo::SetSubtitleDelay(double delay)
++{
++  m_iSubtitleDelay = delay;
++  m_renderManager.SetSubtitleDelay(delay); // (Hades: OverlaySelection.h)
+ }
+ 
+ namespace
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index b3d67d44cc86914647c923eeed7234146dcee879..0b7b3639f9bcd05325ed51a9f7f090c58491cdb6 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -68,10 +68,10 @@ public:
+   void SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priority = 0) override;
+   void FlushMessages() override;
+ 
+-  void EnableSubtitle(bool bEnable) override { m_bRenderSubs = bEnable; }
++  void EnableSubtitle(bool bEnable) override;
+   bool IsSubtitleEnabled() override { return m_bRenderSubs; }
+   double GetSubtitleDelay() override { return m_iSubtitleDelay; }
+-  void SetSubtitleDelay(double delay) override { m_iSubtitleDelay = delay; }
++  void SetSubtitleDelay(double delay) override;
+   bool IsStalled() const override { return m_stalled; }
+   bool IsRewindStalled() const override { return m_rewindStalled; }
+   double GetCurrentPts() override;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index c39259add3a03585fae6ec74c48967c808a96f33..981a64c9d7f670a1204e1411375ed5d97ce47e30 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -153,6 +153,30 @@ void CRenderer::AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts, int index
+   m_buffers[index].push_back(e);
+ }
+ 
++bool CRenderer::SetOverlays(
++    int index, const std::vector<std::pair<std::shared_ptr<CDVDOverlay>, double>>& overlays)
++{
++  std::unique_lock lock(m_section);
++  if (index < 0 || index >= NUM_BUFFERS)
++    return false;
++
++  std::vector<SElement>& buffer{m_buffers[index]};
++  if (std::equal(buffer.begin(), buffer.end(), overlays.begin(), overlays.end(),
++                 [](const SElement& e, const std::pair<std::shared_ptr<CDVDOverlay>, double>& o)
++                 { return e.overlay_dvd == o.first && e.pts == o.second; }))
++    return false;
++
++  Release(buffer);
++  for (const auto& [overlay, pts] : overlays)
++  {
++    SElement e;
++    e.pts = pts;
++    e.overlay_dvd = overlay;
++    buffer.push_back(e);
++  }
++  return true;
++}
++
+ bool CRenderer::SetNoPicture(const std::shared_ptr<CDVDOverlay>& group)
+ {
+   std::unique_lock lock(m_section);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index ddd064a4e9aced622552077008c1d38e5ae7e34b..d5766b174cf02bf54a4b31daba53c0816f788821 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -129,6 +129,13 @@ namespace OVERLAY {
+     void Notify(const Observable& obs, const ObservableMessage msg) override;
+ 
+     void AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts, int index);
++    /*!
++     * \brief Hades: the overlays drawn with the picture of the slot index, each with the time it
++     *        is drawn at, in place of those it had (a pause: OverlaySelection.h); false where
++     *        they are the same, at the same times
++     */
++    bool SetOverlays(int index,
++                     const std::vector<std::pair<std::shared_ptr<CDVDOverlay>, double>>& overlays);
+ 
+     /*!
+      * \brief Hades: the slot of what is drawn while no picture is presented (a BD-J screen
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 0935aff48b9ca40964185662fb5aac14dc070504..782974e4ee346b4361ee53fb24ada1007aaddf77 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -347,6 +347,8 @@ bool CRenderManager::Configure()
+       dvWindow->VideoLatencyCommit(true);
+ #endif
+     m_overlays.Reset();
++    for (SPresent& present : m_Queue)
++      present.overlays = {}; // (Hades: OverlaySelection.h)
+     OVERLAY::MarkDirty();
+     m_overlays.SetStereoMode(m_picture.stereoMode);
+ 
+@@ -510,6 +512,7 @@ void CRenderManager::FrameMove()
+       {
+         m_pRenderer->ReleaseBuffer(*it);
+         m_overlays.Release(*it);
++        m_Queue[*it].overlays = {}; // (Hades: OverlaySelection.h)
+         m_free.push_back(*it);
+         it = m_discard.erase(it);
+       }
+@@ -524,6 +527,10 @@ void CRenderManager::FrameMove()
+   m_playerPort->UpdateGuiRender(IsGuiLayer() || !m_pRenderer->VideoBypassesFramebuffer() ||
+                                 firstFrame);
+ 
++  // Hades: subtitles turned off or on, moved in time or another track chosen while the clock
++  // stands: the picture on screen and those queued after it show it now (OverlaySelection.h)
++  RefreshOverlaysInPause();
++
+   // Run libass for the current PTS and cache the output for ConvertLibass
+   // to use during the render pass. PrepareOverlays MarkDirty's on libass
+   // changes and on PGS/DVB/SPU arrival/disappearance.
+@@ -687,6 +694,8 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+     if (m_pRenderer)
+     {
+       m_overlays.Flush();
++      for (SPresent& present : m_Queue)
++        present.overlays = {}; // (Hades: OverlaySelection.h)
+       m_debugRenderer.Flush();
+       // Hades: what was measured of the depth of a 3D video is of pictures no longer shown
+       m_stereoDepth.Flush();
+@@ -1803,6 +1812,9 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
+   m.sideData = picture.sideData;
+   m.zoom = ActiveAreaOf(picture); // (Hades: ActiveAreaZoom.h)
+   L5BarsOf(picture, m.l5Height, m.l5Bottom, m.l5Top); // (Hades: SubtitleBars.h)
++  // (Hades: overlays picked for another picture are not this one's: OverlaySelection.h)
++  if (m.overlays.valid && m.overlays.pts != picture.pts)
++    m.overlays = {};
+   m_queued.push_back(m_free.front());
+   m_free.pop_front();
+   m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
+@@ -1849,6 +1861,114 @@ void CRenderManager::AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts)
+   m_overlays.AddOverlay(std::move(o), pts, idx);
+ }
+ 
++void CRenderManager::AddOverlays(KODI::VIDEOPLAYER::OverlayPick pick)
++{
++  const KODI::VIDEOPLAYER::ShownOverlays shown{KODI::VIDEOPLAYER::Shown(pick)};
++  int idx;
++  {
++    std::unique_lock lock(m_presentlock);
++    if (m_free.empty())
++      return;
++    idx = m_free.front();
++    m_Queue[idx].overlays = std::move(pick);
++  }
++  std::unique_lock lock(m_datalock);
++  for (const auto& [overlay, pts] : shown)
++    m_overlays.AddOverlay(overlay, pts, idx);
++}
++
++void CRenderManager::SetOverlayContainer(CDVDOverlayContainer* container)
++{
++  m_overlayContainer = container;
++}
++
++void CRenderManager::SetSubtitlesShown(bool on)
++{
++  std::unique_lock lock(m_subtitleChoiceLock);
++  if (m_subtitleChoice.on == on)
++    return;
++  m_subtitleChoice.on = on;
++  ++m_subtitleChoice.stamp;
++}
++
++void CRenderManager::SetSubtitleDelay(double delay)
++{
++  std::unique_lock lock(m_subtitleChoiceLock);
++  if (m_subtitleChoice.delay == delay)
++    return;
++  m_subtitleChoice.delay = delay;
++  ++m_subtitleChoice.stamp;
++}
++
++KODI::VIDEOPLAYER::SubtitleChoice CRenderManager::SubtitleChoiceNow() const
++{
++  std::unique_lock lock(m_subtitleChoiceLock);
++  return m_subtitleChoice;
++}
++
++std::vector<int> CRenderManager::HeldPictures() const
++{
++  const auto in = [](const std::deque<int>& slots, int idx)
++  { return std::find(slots.begin(), slots.end(), idx) != slots.end(); };
++
++  std::vector<int> held;
++  if (!in(m_free, m_presentsource) && !in(m_discard, m_presentsource) &&
++      !in(m_queued, m_presentsource))
++    held.push_back(m_presentsource);
++  held.insert(held.end(), m_queued.begin(), m_queued.end());
++  return held;
++}
++
++void CRenderManager::RefreshOverlaysInPause()
++{
++  CDVDOverlayContainer* const container{m_overlayContainer};
++  if (!container || !m_dvdClock.IsPaused())
++    return;
++
++  const KODI::VIDEOPLAYER::SubtitleChoice choice{SubtitleChoiceNow()};
++  const uint64_t changes{container->Changes()};
++  struct Held
++  {
++    int idx;
++    uint64_t serial;
++    KODI::VIDEOPLAYER::OverlayPick pick;
++  };
++  std::vector<Held> again;
++  {
++    std::unique_lock lock(m_presentlock);
++    for (const int idx : HeldPictures())
++    {
++      if (KODI::VIDEOPLAYER::PicksAgain(m_Queue[idx].overlays, choice, changes))
++        again.push_back({idx, m_Queue[idx].serial, m_Queue[idx].overlays});
++    }
++  }
++  if (again.empty())
++    return;
++
++  // (the lock of the container is not taken under those of this manager)
++  for (Held& held : again)
++    held.pick = KODI::VIDEOPLAYER::PickAgain(*container, held.pick, choice);
++
++  bool changed{false};
++  {
++    std::unique_lock lock(m_presentlock);
++    std::unique_lock lock2(m_datalock);
++    const std::vector<int> stillHeld{HeldPictures()};
++    for (Held& held : again)
++    {
++      // (a picture let go meanwhile, or another in its slot, which picked on its own)
++      if (std::find(stillHeld.begin(), stillHeld.end(), held.idx) == stillHeld.end() ||
++          m_Queue[held.idx].serial != held.serial || !m_Queue[held.idx].overlays.valid)
++        continue;
++      if (m_overlays.SetOverlays(held.idx, KODI::VIDEOPLAYER::Shown(held.pick)))
++        changed = true;
++      m_Queue[held.idx].overlays = std::move(held.pick);
++    }
++  }
++  if (changed)
++    OVERLAY::MarkDirty();
++}
++
+ bool CRenderManager::Supports(ERENDERFEATURE feature) const
+ {
+   std::unique_lock lock(m_statelock);
+@@ -1908,6 +2028,7 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
+ 
+   // make sure overlay buffer is released, this won't happen on AddOverlay
+   m_overlays.Release(m_free.front());
++  m_Queue[m_free.front()].overlays = {}; // (Hades: OverlaySelection.h)
+ 
+   // return buffer level
+   return m_queued.size() + m_discard.size();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index bf111d686ab8565083e65161c81fb41e35869e8e..a2b33aaedbf7d0bbd3ba37e1a4fb7c6b664745f5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -12,6 +12,7 @@
+ #include "DebugRenderer.h"
+ #include "cores/VideoPlayer/BufferWait.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
++#include "cores/VideoPlayer/OverlaySelection.h"
+ #include "cores/VideoPlayer/SeekTrace.h"
+ #include "cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h"
+ #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+@@ -32,6 +33,7 @@
+ #include <list>
+ #include <memory>
+ #include <optional>
++#include <vector>
+ 
+ #include "PlatformDefs.h"
+ 
+@@ -172,6 +174,21 @@ public:
+                  int lookAhead = 0);
+   bool AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod, bool wait);
+   void AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts);
++  /*!
++   * \brief Hades: the overlays of the next picture as picked (OverlaySelection.h): those it shows
++   *        are added as AddOverlay() adds each, and the pick is kept with the picture, which picks
++   *        again while it is held for the screen and the clock stands (RefreshOverlaysInPause())
++   */
++  void AddOverlays(KODI::VIDEOPLAYER::OverlayPick pick);
++  /*!
++   * \brief Hades: the overlays of the player, and whether subtitles are shown and their delay, as
++   *        it sets them (any thread): a picture held for the screen while the clock stands shows
++   *        what they say now (OverlaySelection.h)
++   */
++  void SetOverlayContainer(CDVDOverlayContainer* container);
++  void SetSubtitlesShown(bool on);
++  void SetSubtitleDelay(double delay);
++  KODI::VIDEOPLAYER::SubtitleChoice SubtitleChoiceNow() const;
+   /*!
+    * \brief Hades: a disc's menu composition (a group) to draw while no video is configured - a
+    *        BD-J screen with no playlist, which a player shows over black - or nullptr. Drawn
+@@ -369,7 +386,20 @@ protected:
+     int l5Height = 0;
+     int l5Bottom = 0;
+     int l5Top = 0; //!< (Hades: the rows above it)
++    //! Hades: the overlays the picture may show and what they were picked with
++    //! (OverlaySelection.h); none for a slot that is free
++    KODI::VIDEOPLAYER::OverlayPick overlays;
+   } m_Queue[NUM_BUFFERS]{};
++  //! Hades: SetOverlayContainer(), SetSubtitlesShown() and SetSubtitleDelay()
++  std::atomic<CDVDOverlayContainer*> m_overlayContainer{nullptr};
++  mutable CCriticalSection m_subtitleChoiceLock;
++  KODI::VIDEOPLAYER::SubtitleChoice m_subtitleChoice;
++  //! Hades: while the clock stands (a pause), the pictures held for the screen whose overlays
++  //! changed since they picked them pick again (OverlaySelection.h), on the thread of the
++  //! interface, before the overlays are prepared (FrameMove())
++  void RefreshOverlaysInPause();
++  //! Hades: the slots of the picture on screen and of those queued after it (m_presentlock)
++  std::vector<int> HeldPictures() const;
+   //! Hades: the zoom to the active area of the pictures as they are added (m_presentlock), and what
+   //! a picture is zoomed to (AddVideoPicture())
+   ACTIVEAREA::CAreaHysteresis m_activeArea;

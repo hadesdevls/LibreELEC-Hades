@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:15:32 +0000
+Subject: [PATCH] [VideoPlayer] A Matroska crop with the display size of the
+ whole picture
+
+A Matroska track may say which part of its coded picture is shown
+(PixelCrop), and its DisplayWidth and DisplayHeight are then those of
+that part: FFmpeg's demuxer computes the sample aspect ratio from them
+and the size of the part. Some files keep the display size of the whole
+picture (written before the crop, or kept by the tool that added it).
+The part is then stretched back to the shape of the whole: a scope film
+cropped to 3840x1608 is shown at 16:9, its crop undone.
+
+Such a display size is known by what it does: its sample aspect ratio
+makes the part exactly the shape of the whole picture at square pixels
+(ContainerCrop.h, DisplaySizeOfTheWhole(); a crop that keeps the shape
+of the whole is never such a case). For such a track in 2D the demuxer
+takes the sample aspect ratio of the codec, else square pixels, and the
+part keeps its own shape. Any other file is shown as before, and so is
+3D, whose display size is of its eyes.
+
+The idea comes from CroqueMr (libreelec-x86-DV #461), which corrects
+one such case; this is a rule for any of them.
+---
+ xbmc/cores/VideoPlayer/ContainerCrop.h        | 24 +++++++++++++++++++
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 21 ++++++++++++++++
+ 2 files changed, 45 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/ContainerCrop.h b/xbmc/cores/VideoPlayer/ContainerCrop.h
+index 9821725dc849d1aca00a0bfeaef1b6366a85db06..5d73a9abb5df1ea1d6797d5e6b708b49ea8dbb35 100644
+--- a/xbmc/cores/VideoPlayer/ContainerCrop.h
++++ b/xbmc/cores/VideoPlayer/ContainerCrop.h
+@@ -29,6 +29,7 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <numeric>
+ 
+ namespace KODI::CONTAINER_CROP
+ {
+@@ -129,4 +130,27 @@ inline Size ShownDisplaySize(
+                      pixel * ShownWidth(crop, width) / ShownHeight(crop, height));
+ }
+ 
++
++//! Whether the display size that a file gives the part shown is that of the whole picture: the
++//! sample aspect ratio sarNum:sarDen, which the demuxer computes from the display size and the size
++//! of the part, makes the part exactly the shape of the whole picture at square pixels. Matroska's
++//! DisplayWidth and DisplayHeight are of the part left by PixelCrop; a file that keeps those of the
++//! whole picture (written before the crop, or kept by the tool that added it) stretches the part
++//! back to the shape of the whole: a scope film shown at 16:9, its crop undone. A crop that keeps
++//! the shape of the whole (the same share off each way) is never such a case: its pixels are
++//! square either way.
++constexpr bool DisplaySizeOfTheWhole(
++    const Crop& crop, int width, int height, int sarNum, int sarDen)
++{
++  if (!crop.Any() || !Leaves(crop, width, height) || sarNum <= 0 || sarDen <= 0)
++    return false;
++  // the sample aspect ratio that makes the part shownWidth x shownHeight look width x height
++  const long long num{static_cast<long long>(ShownHeight(crop, height)) * width};
++  const long long den{static_cast<long long>(ShownWidth(crop, width)) * height};
++  if (num == den)
++    return false;
++  const long long g{std::gcd(num, den)};
++  const int gs{std::gcd(sarNum, sarDen)};
++  return sarNum / gs == num / g && sarDen / gs == den / g;
++}
+ } // namespace KODI::CONTAINER_CROP
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index cbb576d5e116d5461b0f19f234c786afb4403161..1d30cd443d39930e4013ed890fdb903d7e0f3701 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -4591,6 +4591,27 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+                         : std::string("not taken: it leaves no picture of the stream's size"));
+         }
+         st->fAspect = SelectAspect(pStream, st->bForcedAspect);
++        // Hades: a Matroska file that gives the part it shows the display size of the whole
++        // picture (ContainerCrop.h: DisplaySizeOfTheWhole()): the pixels of the codec, else square
++        // ones, so that the part keeps its own shape. Not in 3D, whose display size is of the eyes.
++        if (m_bMatroska && st->crop.Any() &&
++            !av_dict_get(pStream->metadata, "stereo_mode", nullptr, 0) &&
++            KODI::CONTAINER_CROP::DisplaySizeOfTheWhole(st->crop, st->iWidth, st->iHeight,
++                                                        pStream->sample_aspect_ratio.num,
++                                                        pStream->sample_aspect_ratio.den))
++        {
++          const AVRational codec{pStream->codecpar->sample_aspect_ratio};
++          st->fAspect = codec.num > 0 && codec.den > 0 &&
++                                av_cmp_q(codec, pStream->sample_aspect_ratio) != 0
++                            ? av_q2d(codec)
++                            : 1.0;
++          CLog::Log(LOGINFO,
++                    "CDVDDemuxFFmpeg::AddStream - stream {}: the file gives the part it shows the "
++                    "display size of the whole picture ({}:{} pixels would stretch it to {}x{}): "
++                    "pixels of {:.4f} taken",
++                    pStream->index, pStream->sample_aspect_ratio.num,
++                    pStream->sample_aspect_ratio.den, st->iWidth, st->iHeight, st->fAspect);
++        }
+         if (pStream->codecpar->height)
+           st->fAspect *=
+               static_cast<double>(KODI::CONTAINER_CROP::ShownWidth(st->crop, st->iWidth)) /

@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:07:45 +0000
+Subject: [PATCH] [filesystem] An address of HTTP with a space or a letter
+ outside ASCII
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An address written by hand or by an add-on (a .strm file, a playlist,
+the answer of a plugin) may carry a space or a letter outside ASCII as
+it is: "http://server/films/Película de prueba.mkv". libcurl refuses an
+address with a space ("URL using bad/illegal format or missing URL"):
+the file could not be opened at all, and no request reached the server.
+
+CCurlFile now gives libcurl the address with each space after the
+server as %20 and each byte outside ASCII of its path as %XX, upper
+case, which is how libcurl itself sends the bytes of the path
+(lib/url.c asks for the path with CURLU_URLENCODE and for the query
+without it). Nothing else changes: the scheme, the server and its user
+details, a '%' already in the address (an encoded address stays as it
+is), the other bytes of the query and any address that is not of HTTP
+or HTTPS. An address that libcurl took before is sent byte for byte as
+before.
+
+The address libcurl reports as the one it read (CURLINFO_EFFECTIVE_URL)
+is the encoded one, so an address written with a letter outside ASCII
+was taken for a redirect to itself. CHttpSourceMemory::Key() takes an
+address the same way, and the address as written and as libcurl
+reports it are now one address.
+
+The idea comes from mephis (flhs0606/LibreELEC-Hades, cedfaeafc4),
+written here narrower: only what libcurl refuses or encodes itself.
+---
+ xbmc/filesystem/CMakeLists.txt       |  1 +
+ xbmc/filesystem/CurlFile.cpp         |  5 ++
+ xbmc/filesystem/HttpAddress.h        | 83 ++++++++++++++++++++++++++++
+ xbmc/filesystem/HttpSourceMemory.cpp |  6 +-
+ 4 files changed, 94 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/filesystem/HttpAddress.h
+
+diff --git a/xbmc/filesystem/CMakeLists.txt b/xbmc/filesystem/CMakeLists.txt
+index 577c406828ae9cf212af66f8f5a0a470bf8ba887..c15e47c88f11397285e7d046012031f8f0d855b5 100644
+--- a/xbmc/filesystem/CMakeLists.txt
++++ b/xbmc/filesystem/CMakeLists.txt
+@@ -92,6 +92,7 @@ set(HEADERS AddonsDirectory.h
+             FileCache.h
+             FileDirectoryFactory.h
+             FileFactory.h
++            HttpAddress.h
+             HttpClientFactory.h
+             HTTPDirectory.h
+             HttpSourceMemory.h
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 7baa21ea38254d29b1e489042f6d750999fe4222..b8abceb00633b93c8f4e8cf2c4535b8aa40a45be 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "CredentialOrigin.h"
+ #include "File.h"
++#include "HttpAddress.h"
+ #include "HttpSourceMemory.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+@@ -1138,6 +1139,10 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+     m_url = url2.GetWithoutUserDetails();
+   else
+     m_url = url2.Get();
++
++  // Hades: an address of HTTP written with a space, or a letter outside ASCII in its path, as
++  // libcurl takes it (HttpAddress.h): libcurl refuses a space, and reports the letters encoded
++  m_url = HTTP_ADDRESS::Encoded(m_url);
+ }
+ 
+ bool CCurlFile::Post(const std::string& strURL, const std::string& strPostData, std::string& strHTML)
+diff --git a/xbmc/filesystem/HttpAddress.h b/xbmc/filesystem/HttpAddress.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8008f84ae17424e829cecd5f4cb4a7eaecfb9bf6
+--- /dev/null
++++ b/xbmc/filesystem/HttpAddress.h
+@@ -0,0 +1,83 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++
++/*!
++ * \brief An address of HTTP as libcurl takes it: its spaces, and the bytes outside ASCII of its
++ * path, encoded with '%'.
++ *
++ * An address written by hand or by an add-on (a .strm file, a playlist, the answer of a plugin)
++ * may carry a space, or a letter outside ASCII, as it is. libcurl refuses an address with a space
++ * ("URL using bad/illegal format or missing URL"), so such a file could not be opened at all. The
++ * bytes outside ASCII of the path it sends encoded with '%', those of the query as they are, and
++ * the address it reports as the one it read (CURLINFO_EFFECTIVE_URL) is the one it sent: an
++ * address written with them was taken for a redirect to another (CHttpSourceMemory).
++ *
++ * Encoded() gives the address with each space after the server as %20, and each byte outside
++ * ASCII of the path as %XX, in the upper case hexadecimal digits that libcurl writes. Nothing else
++ * changes: the scheme, the server and its user details, a '%' already there (the result of
++ * Encoded() is its own result), the other bytes of the query, and an address that is not of HTTP
++ * or HTTPS. What libcurl takes today it is sent byte for byte as before.
++ */
++namespace XFILE::HTTP_ADDRESS
++{
++//! An address of HTTP or HTTPS, the scheme in any case
++inline bool IsHttp(std::string_view address)
++{
++  const auto startsWith = [address](std::string_view scheme)
++  {
++    if (address.size() < scheme.size())
++      return false;
++    for (std::size_t i = 0; i < scheme.size(); ++i)
++    {
++      char c = address[i];
++      if (c >= 'A' && c <= 'Z')
++        c = static_cast<char>(c - 'A' + 'a');
++      if (c != scheme[i])
++        return false;
++    }
++    return true;
++  };
++  return startsWith("http://") || startsWith("https://");
++}
++
++inline std::string Encoded(std::string_view address)
++{
++  if (!IsHttp(address))
++    return std::string(address);
++  const std::size_t serverStart = address.find("://") + 3;
++  const std::size_t serverEnd = address.find_first_of("/?#", serverStart);
++  if (serverEnd == std::string_view::npos)
++    return std::string(address);
++
++  static constexpr char HEX[] = "0123456789ABCDEF";
++  std::string out(address.substr(0, serverEnd));
++  out.reserve(address.size() + 8);
++  bool inPath = true;
++  for (std::size_t i = serverEnd; i < address.size(); ++i)
++  {
++    const auto c = static_cast<unsigned char>(address[i]);
++    if (c == '?' || c == '#')
++      inPath = false;
++    if (c == ' ' || (inPath && c >= 0x80))
++    {
++      out += '%';
++      out += HEX[c >> 4];
++      out += HEX[c & 0x0F];
++    }
++    else
++      out += static_cast<char>(c);
++  }
++  return out;
++}
++} // namespace XFILE::HTTP_ADDRESS
+diff --git a/xbmc/filesystem/HttpSourceMemory.cpp b/xbmc/filesystem/HttpSourceMemory.cpp
+index 3ad4313fc2cb747dd19de84da5f9d858809ea9b8..f463d24c036fe2931af06d5073f1c13abbe3386b 100644
+--- a/xbmc/filesystem/HttpSourceMemory.cpp
++++ b/xbmc/filesystem/HttpSourceMemory.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "HttpSourceMemory.h"
+ 
++#include "HttpAddress.h"
++
+ #include <algorithm>
+ #include <cctype>
+ #include <deque>
+@@ -45,7 +47,9 @@ void Bound(std::deque<T>& list, std::size_t max)
+ std::string CHttpSourceMemory::Key(std::string_view url)
+ {
+   const std::size_t bar = url.find('|');
+-  return std::string(bar == std::string_view::npos ? url : url.substr(0, bar));
++  // the address as CCurlFile asks for it and libcurl reports it (HttpAddress.h): one written with
++  // a space or a letter outside ASCII is the same address
++  return HTTP_ADDRESS::Encoded(bar == std::string_view::npos ? url : url.substr(0, bar));
+ }
+ 
+ std::string CHttpSourceMemory::ShortForLog(std::string_view url)
