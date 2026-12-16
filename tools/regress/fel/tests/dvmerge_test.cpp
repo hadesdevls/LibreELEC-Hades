@@ -16,7 +16,8 @@
 //    issue 1 (MP4) in three containers, joined to the same access units as the transport stream;
 // 12. Append() with units that have a length before them; 13. the times made from presentation times
 //    (Matroska); 14. an enhancement track in another time base; 16. Matroska tracks that libavformat does not group,
-//    a pair only when their packets show it; 17. the probe of an RPU and the record made of it.
+//    and the tracks of a transport stream at the stream numbers of a disc outside a Blu-ray program, a pair only
+//    when their packets show it; 17. the probe of an RPU and the record made of it.
 // Usage: dvmerge_test <two-track .m2ts> <one-track .mkv> <two-track .m2ts signalled as a disc> [<samples>]
 // <samples>: the folder of the files of sections 8 to 17, which also holds BL_EL.mkv and FEL_test_for_AVS.m2ts
 #include "DVLayerMerge.h"
@@ -851,8 +852,9 @@ static void Probes(const std::string& dir)
 }
 
 // ---- 16. two HEVC tracks of Matroska that libavformat does not group (no record, the record of a MEL, or a record
-// on the first track that is not one of an enhancement layer): found unverified, a pair only when their packets
-// show it; else every packet as it is read.
+// on the first track that is not one of an enhancement layer), and two HEVC tracks of a transport stream at the
+// stream numbers of a disc that it does not group (no Blu-ray program, no descriptor): found unverified, a pair only
+// when their packets show it; else every packet as it is read.
 static void Unverified(const std::string& dir, const Joins& felDeclared)
 {
   using Verification = CDVLayerMerge::Verification;
@@ -860,6 +862,11 @@ static void Unverified(const std::string& dir, const Joins& felDeclared)
   const Joins issue = issueDeclared.Open((dir + "/issue1_dual.mkv").c_str()) && issueDeclared.Joined()
                           ? ReadPlaces(issueDeclared)
                           : Joins{};
+  // (the same two tracks in a transport stream signalled as a disc: libavformat groups them by their numbers)
+  Source issueDisc;
+  const Joins issueTs = issueDisc.Open((dir + "/issue1_disc.m2ts").c_str()) && issueDisc.Joined()
+                            ? ReadPlaces(issueDisc)
+                            : Joins{};
   struct Case
   {
     const char* name;
@@ -869,6 +876,8 @@ static void Unverified(const std::string& dir, const Joins& felDeclared)
     // libavformat makes a Dolby Vision group of the two tracks the wrong way round (its
     // "enhancement" track is the larger one), which Find() leaves to this rule
     bool reversed = false;
+    // two tracks of a transport stream at the stream numbers of a disc, outside a Blu-ray program
+    bool transport = false;
   };
   const Case cases[] = {
       {"FEL_test_dual_norecord.mkv", &felDeclared, 2870, "no record (the FEL test stream)"},
@@ -887,6 +896,10 @@ static void Unverified(const std::string& dir, const Joins& felDeclared)
       {"BL_EL_plus_1080.mkv", nullptr, 0,
        "a one-track profile 7 file with its record and a second HEVC track, which libavformat takes for its base "
        "layer", true},
+      // (the file of issue 1 with the stream numbers of a disc, without its Blu-ray program and descriptor)
+      {"issue1_dual.ts", &issueTs, 2900,
+       "a transport stream with the two tracks at the stream numbers of a disc (0x1011, 0x1015), no Blu-ray program "
+       "and no Dolby Vision descriptor", false, true},
   };
   for (const Case& c : cases)
   {
@@ -906,14 +919,23 @@ static void Unverified(const std::string& dir, const Joins& felDeclared)
       groups += c.reversed && wrongWay ? 100 : 1;
     }
     const auto& l = s.layers;
+    // Matroska: lengths before the units, times made from the presentation times, the larger track the base; a
+    // transport stream: start codes, its decoding times, the tracks by their numbers
+    const bool placed =
+        opened && s.Joined() &&
+        (c.transport ? l.container == CDVLayerMerge::Container::TRANSPORT_STREAM && l.baseLengthSize == 0 &&
+                           l.enhancementLengthSize == 0 && l.decodingTimes && l.base >= 0 && l.enhancement >= 0 &&
+                           s.ctx->streams[l.base]->id == 0x1011 && s.ctx->streams[l.enhancement]->id == 0x1015
+                     : l.container == CDVLayerMerge::Container::MATROSKA && l.baseLengthSize == 4 &&
+                           l.enhancementLengthSize == 4 && !l.decodingTimes && l.base == 0 && l.enhancement == 1);
     Check(std::string(c.name) + ", " + c.what + (c.reversed ? ": a group of libavformat the wrong way round, not "
                                                               "taken as a group; "
                                                             : ": no group of libavformat; ") +
-              "found unverified (the larger track as the base), with the record of the one-track form",
-          opened && groups == (c.reversed ? 100u : 0u) && s.Joined() && !l.verified &&
-              l.container == CDVLayerMerge::Container::MATROSKA && l.baseLengthSize == 4 &&
-              l.enhancementLengthSize == 4 && !l.decodingTimes && l.base == 0 && l.enhancement == 1 &&
-              SameRecord(l.record));
+              (c.transport ? "found unverified (the track at 0x1011 as the base, the one at 0x1015 as its "
+                             "enhancement layer)"
+                           : "found unverified (the larger track as the base)") +
+              ", with the record of the one-track form",
+          opened && groups == (c.reversed ? 100u : 0u) && !l.verified && placed && SameRecord(l.record));
     if (!opened || !s.Joined())
       continue;
     {
@@ -1000,6 +1022,7 @@ static void Unverified(const std::string& dir, const Joins& felDeclared)
       int profile = -1; // -1: no record
       bool bl = true, el = false, rpu = true;
       bool picture = false; // an attached picture
+      int id = 0; // the stream number (a transport stream)
     };
     const auto find = [](const char* demuxer, std::vector<T> tracks) {
       AVFormatContext* ctx = avformat_alloc_context();
@@ -1011,6 +1034,7 @@ static void Unverified(const std::string& dir, const Joins& felDeclared)
         st->codecpar->codec_id = AV_CODEC_ID_HEVC;
         st->codecpar->width = t.width;
         st->codecpar->height = t.height;
+        st->id = t.id;
         st->time_base = AVRational{1, 1000};
         st->avg_frame_rate = st->r_frame_rate = AVRational{24000, 1001};
         if (t.picture)
@@ -1071,7 +1095,35 @@ static void Unverified(const std::string& dir, const Joins& felDeclared)
     expect("ts", find("mpegts", {b4kab, e1080ab}), R::NONE, false, -1);
     Check("Find() on Matroska tracks made here, without a group: two HEVC tracks of the sizes of a pair, framed with "
           "lengths, with no record that speaks against it, found unverified; anything else, and MP4 or a transport "
-          "stream, nothing (" + got + " )",
+          "stream without the stream numbers of a disc, nothing (" + got + " )",
+          ok);
+
+    // a transport stream without a group: the two tracks at the stream numbers of a disc
+    const auto at = [](T t, int id) {
+      t.id = id;
+      return t;
+    };
+    const T bts = at(b4kab, 0x1011), elts = at(e1080ab, 0x1015);
+    got.clear();
+    ok = true;
+    expect("disc", find("mpegts", {bts, elts}), R::JOINED, true, 0);
+    expect("enhancement-first", find("mpegts", {elts, bts}), R::JOINED, true, 1);
+    expect("p8-el", find("mpegts", {bts, at(T{1920, 1080, false, 8, true, false, true}, 0x1015)}), R::JOINED, true, 0);
+    expect("other-number", find("mpegts", {bts, at(e1080ab, 0x1012)}), R::NONE, false, -1);
+    expect("numbers-swapped", find("mpegts", {at(b4kab, 0x1015), at(e1080ab, 0x1011)}), R::NONE, false, -1);
+    expect("lengths", find("mpegts", {at(b4k, 0x1011), at(e1080, 0x1015)}), R::NONE, false, -1);
+    expect("lengths-el", find("mpegts", {bts, at(e1080, 0x1015)}), R::NONE, false, -1);
+    expect("same-size", find("mpegts", {bts, at(T{3840, 2160, false}, 0x1015)}), R::NONE, false, -1);
+    expect("unknown-size", find("mpegts", {bts, at(T{0, 0, false}, 0x1015)}), R::NONE, false, -1);
+    expect("three", find("mpegts", {bts, elts, at(e1080ab, 0x1012)}), R::NONE, false, -1);
+    expect("base-no-bl", find("mpegts", {at(T{3840, 2160, false, 7, false, true, true}, 0x1011), elts}), R::NONE, false,
+           -1);
+    expect("p5-el", find("mpegts", {bts, at(T{1920, 1080, false, 5, true, false, true}, 0x1015)}), R::NONE, false, -1);
+    expect("el-no-rpu", find("mpegts", {bts, at(T{1920, 1080, false, 7, false, true, false}, 0x1015)}), R::NONE, false,
+           -1);
+    Check("Find() on tracks of a transport stream made here, without a group: two HEVC tracks at the stream numbers "
+          "of a disc (0x1011 the base, 0x1015 its enhancement layer), of the sizes of a pair, with start codes and no "
+          "record that speaks against it, found unverified; anything else, nothing (" + got + " )",
           ok);
   }
 }
@@ -1133,11 +1185,11 @@ static void Containers(const std::string& dir, const char* transportStream)
                                                       s.layers.result == Result::NONE);
   }
   // The same two tracks where nothing says that they are Dolby Vision: nothing is joined, the base layer plays
-  // as it did (HDR10). A transport stream with the stream numbers of a disc but no Blu-ray program (no HDMV
-  // registration) and no descriptor, one with other stream numbers, Matroska without the record of the
-  // enhancement track, MP4 with the record but no 'vdep' reference. (Matroska without the record is
-  // found unverified: section 16.)
-  std::vector<std::string> undeclared = {"issue1_dual.ts", "issue1_otherpids.ts", "FEL_test_novdep.mp4"};
+  // as it did (HDR10). A transport stream with other stream numbers than the ones of a disc, Matroska without the
+  // record of the enhancement track, MP4 with the record but no 'vdep' reference. (Matroska without the record,
+  // and a transport stream with the stream numbers of a disc but no Blu-ray program, no HDMV registration, and no
+  // descriptor, are found unverified: section 16.)
+  std::vector<std::string> undeclared = {"issue1_otherpids.ts", "FEL_test_novdep.mp4"};
 #ifdef DVMERGE_NO_PROBE
   undeclared.push_back("issue1_norecord.mkv");
 #endif
