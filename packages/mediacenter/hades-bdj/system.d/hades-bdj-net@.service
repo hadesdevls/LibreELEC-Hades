@@ -6,14 +6,20 @@
 # hades-bdj-net.socket, which the player (Kodi) uses only when its setting BD-Live
 # (bluray.hadesbdlive) is on; off, a disc goes to hades-bdj@.service, which has no network.
 #
-# Everything but the network is as in hades-bdj@.service. The network, in three walls:
+# Everything but the network is as in hades-bdj@.service. The network, in four walls:
 # - IPAddressDeny= (a BPF filter of the kernel on the instance's cgroup): no IPv6 at all, and of
 #   IPv4 none of the ranges that are not of the Internet (this network, private networks, carrier-
 #   grade NAT, loopback, link-local, IETF assignments, documentation, 6to4 relays, benchmarking,
 #   multicast, reserved, broadcast). The same table as libbluray's bdlive_net.c and NetAddress.java.
-#   systemd starts a unit without it, with a warning, where the kernel cannot filter: the server
-#   checks that the kernel refuses a datagram to loopback before it opens the disc (a TCP
-#   connection to a refused address is not refused at once: its SYN is dropped and it times out).
+# - hades-bdj-netwall (ExecStartPre=+: as root, in the instance's cgroup, before the server and
+#   anything of the disc): a BPF filter of its own on the cgroup that refuses every packet on
+#   loopback, so that nothing of this system is reached by IP, whatever addresses it has or gets
+#   (a public one on an interface too), which IPAddressDeny= cannot say. It first proves
+#   IPAddressDeny= (a datagram to each range refused, one to the Internet not), then its own filter;
+#   if either is not there, the instance does not start (systemd starts a unit without
+#   IPAddressDeny=, with a warning, where the kernel cannot filter). The server proves both again
+#   before it opens the disc. The proofs need no route, and the filters look at each packet: a
+#   system not on a network yet opens the disc, and BD-Live works once the network comes.
 # - the server's seccomp filter (HADES_BDJ_NETWORK=internet): AF_UNIX and TCP over IPv4 only, no
 #   UDP, no IPv6, no listening.
 # - libbluray's Java (BDJSocketImpl): each connection, to an address of the Internet that is
@@ -35,6 +41,8 @@ Wants=hades-bdj-buda.service
 After=hades-bdj-buda.service
 
 [Service]
+# the wall on loopback, and the proof of IPAddressDeny= (above)
+ExecStartPre=+/usr/lib/hades-bdj/hades-bdj-netwall
 ExecStart=/usr/lib/hades-bdj/hades-bdj-host --cache-root /var/lib/hades-bdj/buda
 StandardInput=socket
 StandardOutput=journal
