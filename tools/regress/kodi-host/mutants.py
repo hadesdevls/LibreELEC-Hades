@@ -423,6 +423,12 @@ MUTANTS = [
     m('drm-move-down-unchecked', 'xbmc/windowing/gbm/drm/DRMPlane.cpp',
       [('    if (other->SetProperty("zpos", other_zpos_min))\n', '    other->SetProperty("zpos", other_zpos_min);\n    if (true)\n')],
       {'drmimmutable': 1}),
+    # (2.0) the bytes of a blob property read one short, and the blob not let go
+    m('drm-blob-short', 'xbmc/windowing/gbm/drm/DRMObject.cpp',
+      [('    bytes.assign(data, data + blob->length);\n', '    bytes.assign(data, data + blob->length - 1);\n')],
+      {'drmimmutable': 1}),
+    m('drm-blob-kept', 'xbmc/windowing/gbm/drm/DRMObject.cpp', [('    drmModeFreePropertyBlob(blob);\n', '')],
+      {'drmimmutable': 1}),
     # (2.0) the VA-API decoder kept for a sequence of another depth or chroma: Reuse() without the check, the depth by
     # the hints, no chroma, the kind not kept at Open()
     m('vaapi-reuse-any-depth', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp',
