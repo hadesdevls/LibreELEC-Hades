@@ -10,13 +10,18 @@
  *    other modes and the mode on the screen is none of them: TakeConnectorModes() with -1), also once those reads
  *    are a minute old and more than sixteen: it is read after them;
  *  - once another mode is selected (SetMode()), that read goes with the others;
- *  - the lists of resolutions and their times stay side by side.
+ *  - the lists of resolutions and their times stay side by side;
+ *  - a 48 Hz mode made for a video (windowing/Mode48.h): SetMode() makes it again of the 24 Hz mode at its place,
+ *    into the slot that is not on the screen, at 48 or 47.952 Hz; not where the mode at that place now is another
+ *    one; and one made with a list of resolutions is stale once the list is replaced.
  * Waits a minute. Usage: pieces_test
  */
 #include "DRMConnector.h"
 #include "settings/ResolutionListReplace.h"
 #include "utils/RetiredKept.h"
+#include "windowing/Mode48.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +39,7 @@ int g_sleeps = 0; // (utils/XTimeUtils.h of the stubs)
 namespace
 {
 int g_freed = 0, g_failures = 0, g_width = 3840;
+bool g_cta24 = false; // (MakeRead(): its third mode is CTA-861's 1080p24, VIC 32 of drm_edid.c)
 void Check(bool ok, const std::string& what)
 {
   std::printf("%s %s\n", ok ? "ok:  " : "FAIL:", what.c_str());
@@ -52,6 +58,21 @@ drmModeConnectorPtr MakeRead(uint32_t id, int modes, unsigned short width)
   {
     c->modes[i].hdisplay = width;
     c->modes[i].clock = static_cast<uint32_t>(297000 * (i + 1));
+  }
+  if (g_cta24 && modes > 2)
+  {
+    drmModeModeInfo& m = c->modes[2];
+    m.clock = 74250;
+    m.hdisplay = 1920;
+    m.hsync_start = 2558;
+    m.hsync_end = 2602;
+    m.htotal = 2750;
+    m.vdisplay = 1080;
+    m.vsync_start = 1084;
+    m.vsync_end = 1089;
+    m.vtotal = 1125;
+    m.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
+    m.vrefresh = 24;
   }
   return c;
 }
@@ -116,9 +137,17 @@ int drmModeDestroyPropertyBlob(int, uint32_t)
 
 struct RESOLUTION_INFO
 {
-  int iWidth = 0, iHeight = 0;
-  std::string strMode, strId;
+  int iWidth = 0, iHeight = 0, iScreenWidth = 0, iScreenHeight = 0;
+  std::string strMode, strId, strDoubledFrom;
 };
+
+namespace
+{
+bool MakeDoubled(const drmModeModeInfo& base, bool ntsc, drmModeModeInfo& made)
+{
+#include "makedoubled.inc"
+}
+} // namespace
 
 // (CDRMUtils, as far as these two go)
 class CDRMUtils
@@ -135,6 +164,8 @@ public:
   CDRMConnector* m_connector = nullptr;
   drmModeModeInfo* m_mode = nullptr;
   int m_width = 0, m_height = 0;
+  drmModeModeInfo m_doubled[2]{};
+  std::atomic<int> m_doubledOutcome{0};
 };
 
 constexpr std::size_t RES_DESKTOP = 16;
@@ -157,6 +188,7 @@ public:
   std::vector<std::vector<RESOLUTION_INFO>> m_retired;
   std::vector<int64_t> m_retiredSince;
   int m_calibrated = 0;
+  KODI::WINDOWING::MODE48::CDoubledModes<RESOLUTION_INFO> m_doubled;
 };
 
 int main()
@@ -208,6 +240,54 @@ int main()
   Check(ds.m_retired.size() == 41 && ds.m_retiredSince.size() == 41 && ds.m_calibrated == 41,
         "ReplaceCustomResolutions(): 41 lists retired in a moment, all kept, each with its time, calibrated");
   Check(kept.strMode == was, "a reference into the first list still reads it");
+
+  // a 48 Hz mode made for a video, of the display's 1080p24 (place 2 of a read of its own)
+  using namespace KODI::WINDOWING;
+  g_cta24 = true;
+  CDRMConnector connector48(4, 43);
+  CDRMUtils utils48;
+  utils48.m_connector = &connector48;
+  const drmModeModeInfo base = *connector48.GetModeForIndex(2);
+  RESOLUTION_INFO made;
+  made.iWidth = made.iScreenWidth = 1920;
+  made.iHeight = made.iScreenHeight = 1080;
+  made.strDoubledFrom = MODE48::DoubledFrom(2, 74250, false);
+  const auto timing = [&base](const drmModeModeInfo* m)
+  {
+    return m && m->hdisplay == base.hdisplay && m->hsync_start == base.hsync_start &&
+           m->hsync_end == base.hsync_end && m->htotal == base.htotal && m->vdisplay == base.vdisplay &&
+           m->vsync_start == base.vsync_start && m->vsync_end == base.vsync_end && m->vtotal == base.vtotal &&
+           m->flags == base.flags;
+  };
+  Check(utils48.SetMode(made) && utils48.m_mode == &utils48.m_doubled[0] && utils48.m_mode->clock == 148500 &&
+            utils48.m_mode->vrefresh == 48 && utils48.m_mode->type == DRM_MODE_TYPE_USERDEF &&
+            timing(utils48.m_mode) && connector48.GetModeForIndex(2)->clock == 74250,
+        "SetMode(): a 48 Hz mode made of the 24 Hz mode at its place, at twice its clock (VIC 111), into a slot");
+  Check(utils48.SetMode(made) && utils48.m_mode == &utils48.m_doubled[1] && timing(utils48.m_mode),
+        "... made again, into the other slot: the one on the screen stays as it is");
+  made.strDoubledFrom = MODE48::DoubledFrom(2, 74250, true);
+  const bool ntsc = utils48.SetMode(made);
+  Check(ntsc && utils48.m_mode == &utils48.m_doubled[0] && utils48.m_mode->clock == 148352 &&
+            timing(utils48.m_mode),
+        "... at 47.952 Hz: the clock times 1000/1001, rounded as the kernel rounds it (" +
+            std::to_string(utils48.m_mode->clock) + ")");
+  const drmModeModeInfo* shown = utils48.m_mode;
+  made.strDoubledFrom = MODE48::DoubledFrom(2, 74176, false);
+  Check(!utils48.SetMode(made) && utils48.m_mode == shown,
+        "... not where the mode at its place has another clock now: refused, the mode on the screen kept");
+  made.strDoubledFrom = MODE48::DoubledFrom(2, 74250, false);
+  made.iScreenWidth = 3840;
+  made.iScreenHeight = 2160;
+  shown = utils48.m_mode;
+  Check(!utils48.SetMode(made) && utils48.m_mode == shown,
+        "... nor where the mode at its place is of another size: refused, the mode on the screen kept");
+  made.iScreenWidth = 1920;
+  made.iScreenHeight = 1080;
+  const int place = ds.m_doubled.Add(made, made.strDoubledFrom + "\nq", 20, 20, -1);
+  const bool live = ds.m_doubled.Live(place);
+  ds.ReplaceCustomResolutions(resolutions, 0);
+  Check(live && !ds.m_doubled.Live(place),
+        "ReplaceCustomResolutions(): a mode made for a video with the list before is stale with the new one");
   std::printf("%s (%d failed)\n", g_failures ? "PIECES FAILED" : "PIECES PASSED", g_failures);
   return g_failures != 0;
 }

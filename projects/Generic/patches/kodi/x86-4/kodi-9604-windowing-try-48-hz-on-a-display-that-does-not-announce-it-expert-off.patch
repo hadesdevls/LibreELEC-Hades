@@ -1,0 +1,2149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:30:41 +0000
+Subject: [PATCH] [Hades][Windowing] Try 48 Hz on a display that does not
+ announce it (expert, off)
+
+A video of 47.952 or 48 fps plays in a mode that Kodi chooses among those
+that the display announces. Many displays take 48 Hz without announcing a
+48 Hz mode, and the video then goes at 60 or 120 Hz, where its pictures are
+not shown the same number of times each.
+
+The new setting System > Display > "Try 48 Hz on this display" (expert
+level, off by default, GBM) gives such a video, in 2D, where the display
+announces no mode at its rate at the size of Kodi's choice, a mode made of
+the display's own 24 Hz mode of that size: the same timing at twice the
+clock, which is the 48 Hz mode that CTA-861 has for it (VICs 111 to 116,
+197, 205 and 213), and at 47.952 Hz with the clock times 1000/1001. Only a
+24 Hz mode whose timing is exactly that of CTA-861 makes one; with a
+whitelist, only one that is in it.
+
+The first time on a display, at a size and for SDR or HDR, Kodi asks
+whether the picture is right, and goes back to its own choice by itself
+after 15 seconds without an answer. The answer is kept for that display,
+known by the SHA-256 of its EDID, in special://profile/hades-48hz.txt. A
+mode that the user did not keep, that the driver refused or that did not
+reach the output within 30 seconds is not tried again on that display at
+that size; turning the setting off forgets every answer.
+
+It is not used where a refresh rate override of advancedsettings.xml chose
+the mode, where the mode the display is in is kept as a whole-number
+multiple, where Kodi's choice already shows each picture the same number of
+times, where Video at its own rate with VRR plays the video, nor for 3D.
+Native Dolby Vision is sent in no 48 Hz mode, made or announced: such a
+video gets the 48 Hz mode that it gets without it, so that Dolby Vision
+never changes the cadence. While the display is in a mode made, Kodi's
+choice goes on from the choice that it was made for; chosen again from
+inside it, the same mode keeps its place, so the display does not change
+mode, and stands in for the new choice of Kodi. A mode made is of one
+question (display, size, SDR or HDR), so that HDR from inside the mode kept
+for SDR is still asked. During a video the mode is not changed again for a
+corrected frame rate. A question that ends without an answer (the video
+stopped first, or another question was open) is asked the next time, and
+the log says so again.
+
+The mode is made when Kodi chooses it, never put in a list: it gets a place
+of its own after every place of the list of resolutions
+(CDisplaySettings::AddDoubled()), so the menus, the whitelist, the GUI lists
+and every loop over the modes never meet it, it has no string that a setting
+could name, and its timing is never changed in place. At each change of mode
+CDRMUtils::SetMode() makes it again of the 24 Hz mode it was made of, which
+must still be at its place; the commit tells whether it reached the output.
+A list read again makes the modes made with the one before stale. With the
+setting off, nothing is read beyond the setting.
+
+Checked on the host with the Linux of this tree's tables of CTA-861 and the
+modes that Linux gives Kodi of 27 EDIDs (13 of real displays, 14 written
+for the cases): with the setting off, each of 128790 choices of Kodi and
+its log, from the start and after the 13833 modes that the setting makes
+were made, are those of the code before it, line for line; on, every
+choice is the one its rules give, the mode made is the kernel's 48 Hz mode
+of its 24 Hz one, and the question, its answers and what happens when the
+driver refuses the mode are followed through. Not tried on hardware.
+---
+ .../resources/strings.po                      |  36 ++
+ .../resource.language.en_gb/strings.po        |  36 ++
+ .../resource.language.es_ar/strings.po        |  36 ++
+ .../resource.language.es_es/strings.po        |  36 ++
+ .../resource.language.es_mx/strings.po        |  36 ++
+ system/settings/settings.xml                  |  14 +
+ .../VideoRenderers/RenderManager.cpp          |   5 +-
+ xbmc/settings/DisplaySettings.cpp             |  67 +++
+ xbmc/settings/DisplaySettings.h               |  34 ++
+ xbmc/settings/Settings.cpp                    |   3 +-
+ xbmc/settings/Settings.h                      |   2 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   4 +-
+ xbmc/windowing/CMakeLists.txt                 |   3 +
+ xbmc/windowing/GraphicContext.cpp             |  10 +-
+ xbmc/windowing/Mode48.h                       | 470 +++++++++++++++++
+ xbmc/windowing/Mode48Trial.cpp                | 485 ++++++++++++++++++
+ xbmc/windowing/Mode48Trial.h                  |  74 +++
+ xbmc/windowing/Resolution.cpp                 |  48 +-
+ xbmc/windowing/Resolution.h                   |   8 +
+ xbmc/windowing/WinSystem.h                    |  11 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  40 ++
+ xbmc/windowing/gbm/WinSystemGbm.h             |   2 +
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  11 +
+ xbmc/windowing/gbm/drm/DRMLegacy.cpp          |   4 +
+ xbmc/windowing/gbm/drm/DRMUtils.cpp           |  89 +++-
+ xbmc/windowing/gbm/drm/DRMUtils.h             |  19 +
+ 26 files changed, 1576 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/windowing/Mode48.h
+ create mode 100644 xbmc/windowing/Mode48Trial.cpp
+ create mode 100644 xbmc/windowing/Mode48Trial.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index bc7b729d504a62cd89022b684db6ec439151d14e..9260668e5fad3ee2ff8c1a857da2e248e100c9a5 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29989,6 +29989,42 @@ msgctxt "#63201"
+ msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
+ msgstr ""
+ 
++#. Hades: label of setting "videoscreen.hadestry48hz"; translated in Estuary (#57822)
++#: system/settings/settings.xml
++msgctxt "#63202"
++msgid "Try 48 Hz on this display"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadestry48hz"; translated in Estuary (#57823)
++#: system/settings/settings.xml
++msgctxt "#63203"
++msgid "Off (the default): a video of 47.952 or 48 fps plays in the mode that Kodi chooses among those that the display announces. On: where the display announces no 48 Hz mode at that size, such a video gets one made of the display's own 24 Hz mode (the same timing at twice the clock: the 48 Hz mode of CTA-861), for that video only and in 2D only. The first time on a display, at a size and for SDR or HDR, Kodi asks whether the picture is right, and goes back to its own choice by itself after 15 seconds without an answer; the answer is kept for that display. Turning the setting off forgets every answer: turned on again, it asks again. Not where Kodi's choice already shows each picture the same number of times, nor with a refresh rate override of advancedsettings.xml, nor where Video at its own rate with VRR plays the video; with a whitelist, only where it has the 24 Hz mode of that size. Native Dolby Vision is not sent at 48 Hz (as in any 48 Hz mode). Risk: in a mode that it does not announce, the display may show no picture, or a wrong one: wait 15 seconds, or press Back. Some drivers take only the modes that the display announces (NVIDIA's does): there nothing changes."
++msgstr ""
++
++#. Hades: heading of the question of the 48 Hz mode; translated in Estuary (#57824)
++#: xbmc/windowing/Mode48Trial.cpp
++msgctxt "#63204"
++msgid "48 Hz"
++msgstr ""
++
++#. Hades: text of the question of the 48 Hz mode; {0} is the number of seconds; translated in Estuary (#57825)
++#: xbmc/windowing/Mode48Trial.cpp
++msgctxt "#63205"
++msgid "The video is shown in a 48 Hz mode that the display does not announce. Is the picture right? Without an answer, Kodi goes back to its own choice in {0} seconds. The answer is kept for this display."
++msgstr ""
++
++#. Hades: "No" button of the question of the 48 Hz mode; translated in Estuary (#57826)
++#: xbmc/windowing/Mode48Trial.cpp
++msgctxt "#63206"
++msgid "Go back"
++msgstr ""
++
++#. Hades: "Yes" button of the question of the 48 Hz mode; translated in Estuary (#57827)
++#: xbmc/windowing/Mode48Trial.cpp
++msgctxt "#63207"
++msgid "Keep 48 Hz"
++msgstr ""
++
+ #. Hades: notification when native output sends Dolby Vision Low-Latency because the display offers no other
+ #. form (a TV input in its game mode); once while Kodi runs (the details are in the log); translated in Estuary
+ #. (#55401)
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index fd46510bd9b7a3370cef8e04a43de63b7691e654..5d83d175dfd16e0927b19e3180e19bdc228d27b9 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4063,6 +4063,42 @@ msgctxt "#57821"
+ msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadestry48hz" (core #63202)
++msgctxt "#57822"
++msgid "Try 48 Hz on this display"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadestry48hz" (core #63203)
++msgctxt "#57823"
++msgid "Off (the default): a video of 47.952 or 48 fps plays in the mode that Kodi chooses among those that the display announces. On: where the display announces no 48 Hz mode at that size, such a video gets one made of the display's own 24 Hz mode (the same timing at twice the clock: the 48 Hz mode of CTA-861), for that video only and in 2D only. The first time on a display, at a size and for SDR or HDR, Kodi asks whether the picture is right, and goes back to its own choice by itself after 15 seconds without an answer; the answer is kept for that display. Turning the setting off forgets every answer: turned on again, it asks again. Not where Kodi's choice already shows each picture the same number of times, nor with a refresh rate override of advancedsettings.xml, nor where Video at its own rate with VRR plays the video; with a whitelist, only where it has the 24 Hz mode of that size. Native Dolby Vision is not sent at 48 Hz (as in any 48 Hz mode). Risk: in a mode that it does not announce, the display may show no picture, or a wrong one: wait 15 seconds, or press Back. Some drivers take only the modes that the display announces (NVIDIA's does): there nothing changes."
++msgstr ""
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: heading of the question of the 48 Hz mode (core #63204)
++msgctxt "#57824"
++msgid "48 Hz"
++msgstr ""
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: text of the question of the 48 Hz mode; {0} is the number of seconds (core #63205)
++msgctxt "#57825"
++msgid "The video is shown in a 48 Hz mode that the display does not announce. Is the picture right? Without an answer, Kodi goes back to its own choice in {0} seconds. The answer is kept for this display."
++msgstr ""
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: "No" button of the question of the 48 Hz mode (core #63206)
++msgctxt "#57826"
++msgid "Go back"
++msgstr ""
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: "Yes" button of the question of the 48 Hz mode (core #63207)
++msgctxt "#57827"
++msgid "Keep 48 Hz"
++msgstr ""
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 58fd7486199e5914403ea8346a6a51cf750ecb23..a3ecfd0ed6dc91fdea6007e889cd5c3a28f58d44 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3816,6 +3816,42 @@ msgctxt "#57821"
+ msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
+ msgstr "Desactivado (el valor por defecto): la imagen y el sonido salen como los temporiza Kodi. Activado: cuando la imagen va a una pantalla y el sonido a otra salida (una tarjeta de sonido analógica, S/PDIF o USB, un dispositivo Bluetooth o un receptor en una salida HDMI propia), el sonido se retrasa la latencia de video que la pantalla declara en su EDID, el tiempo que tarda en mostrar la imagen, para que coincidan. No cambia nada cuando la pantalla reproduce el sonido ella misma, cuando no declara latencia (muchas pantallas no lo hacen) o cuando Kodi no puede saber adónde va el sonido; el registro dice cuál es el caso. Una latencia de pantalla fijada en advancedsettings.xml se usa en su lugar, y el «Desplazamiento de audio» de cada video se suma como siempre. Un cambio cuenta desde el siguiente video. Atención: si la latencia que declara la pantalla no es la de su modo de imagen en uso (un modo de juego, más o menos procesado), el sonido llega antes o después en la diferencia: comprobalo con una prueba de sincronía labial y corregilo con el «Desplazamiento de audio»."
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadestry48hz" (core #63202)
++msgctxt "#57822"
++msgid "Try 48 Hz on this display"
++msgstr "Probar 48 Hz en esta pantalla"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadestry48hz" (core #63203)
++msgctxt "#57823"
++msgid "Off (the default): a video of 47.952 or 48 fps plays in the mode that Kodi chooses among those that the display announces. On: where the display announces no 48 Hz mode at that size, such a video gets one made of the display's own 24 Hz mode (the same timing at twice the clock: the 48 Hz mode of CTA-861), for that video only and in 2D only. The first time on a display, at a size and for SDR or HDR, Kodi asks whether the picture is right, and goes back to its own choice by itself after 15 seconds without an answer; the answer is kept for that display. Turning the setting off forgets every answer: turned on again, it asks again. Not where Kodi's choice already shows each picture the same number of times, nor with a refresh rate override of advancedsettings.xml, nor where Video at its own rate with VRR plays the video; with a whitelist, only where it has the 24 Hz mode of that size. Native Dolby Vision is not sent at 48 Hz (as in any 48 Hz mode). Risk: in a mode that it does not announce, the display may show no picture, or a wrong one: wait 15 seconds, or press Back. Some drivers take only the modes that the display announces (NVIDIA's does): there nothing changes."
++msgstr "Desactivado (el valor por defecto): un video de 47,952 o 48 fps se reproduce en el modo que Kodi elige entre los que anuncia la pantalla. Activado: si la pantalla no anuncia ningún modo de 48 Hz con ese tamaño, ese video recibe uno hecho con el propio modo de 24 Hz de la pantalla (la misma temporización con el doble de reloj: el modo de 48 Hz de CTA-861), solo para ese video y solo en 2D. La primera vez en una pantalla, con un tamaño y en SDR o en HDR, Kodi pregunta si la imagen se ve bien y, sin respuesta, vuelve solo a su propia elección a los 15 segundos; la respuesta se guarda para esa pantalla. Al desactivar el ajuste se olvidan todas las respuestas: al activarlo de nuevo, vuelve a preguntar. No se usa cuando la elección de Kodi ya muestra cada imagen la misma cantidad de veces, con una tasa de refresco fijada en advancedsettings.xml ni cuando «Video a su propia frecuencia con VRR» reproduce el video; con una lista blanca, solo donde esta tiene el modo de 24 Hz de ese tamaño. Dolby Vision no se envía de forma nativa a 48 Hz (como en cualquier modo de 48 Hz). Riesgo: en un modo que no anuncia, la pantalla puede quedarse sin imagen o mostrarla mal: esperá 15 segundos o presioná Atrás. Algunos controladores solo aceptan los modos que anuncia la pantalla (el de NVIDIA, entre ellos): ahí no cambia nada."
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: heading of the question of the 48 Hz mode (core #63204)
++msgctxt "#57824"
++msgid "48 Hz"
++msgstr "48 Hz"
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: text of the question of the 48 Hz mode; {0} is the number of seconds (core #63205)
++msgctxt "#57825"
++msgid "The video is shown in a 48 Hz mode that the display does not announce. Is the picture right? Without an answer, Kodi goes back to its own choice in {0} seconds. The answer is kept for this display."
++msgstr "El video se muestra en un modo de 48 Hz que la pantalla no anuncia. ¿Se ve bien la imagen? Sin respuesta, Kodi vuelve a su propia elección en {0} segundos. La respuesta se guarda para esta pantalla."
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: "No" button of the question of the 48 Hz mode (core #63206)
++msgctxt "#57826"
++msgid "Go back"
++msgstr "Volver"
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: "Yes" button of the question of the 48 Hz mode (core #63207)
++msgctxt "#57827"
++msgid "Keep 48 Hz"
++msgstr "Mantener 48 Hz"
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 79e4fcfa13030aa8983254f3d17beefb0506fcd5..93ee7ea5cacc298a81118724e6c55d01092e6569 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3824,6 +3824,42 @@ msgctxt "#57821"
+ msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
+ msgstr "Desactivado (el valor por defecto): la imagen y el sonido salen como los temporiza Kodi. Activado: cuando la imagen va a una pantalla y el sonido a otra salida (una tarjeta de sonido analógica, S/PDIF o USB, un dispositivo Bluetooth o un receptor en una salida HDMI propia), el sonido se retrasa la latencia de vídeo que la pantalla declara en su EDID, el tiempo que tarda en mostrar la imagen, para que coincidan. No cambia nada cuando la pantalla reproduce el sonido ella misma, cuando no declara latencia (muchas pantallas no lo hacen) o cuando Kodi no puede saber adónde va el sonido; el registro dice cuál es el caso. Una latencia de pantalla fijada en advancedsettings.xml se usa en su lugar, y el «Desplazamiento de audio» de cada vídeo se suma como siempre. Un cambio cuenta desde el siguiente vídeo. Atención: si la latencia que declara la pantalla no es la de su modo de imagen en uso (un modo de juego, más o menos procesado), el sonido llega antes o después en la diferencia: compruébalo con una prueba de sincronía labial y corrígelo con el «Desplazamiento de audio»."
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadestry48hz" (core #63202)
++msgctxt "#57822"
++msgid "Try 48 Hz on this display"
++msgstr "Probar 48 Hz en esta pantalla"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadestry48hz" (core #63203)
++msgctxt "#57823"
++msgid "Off (the default): a video of 47.952 or 48 fps plays in the mode that Kodi chooses among those that the display announces. On: where the display announces no 48 Hz mode at that size, such a video gets one made of the display's own 24 Hz mode (the same timing at twice the clock: the 48 Hz mode of CTA-861), for that video only and in 2D only. The first time on a display, at a size and for SDR or HDR, Kodi asks whether the picture is right, and goes back to its own choice by itself after 15 seconds without an answer; the answer is kept for that display. Turning the setting off forgets every answer: turned on again, it asks again. Not where Kodi's choice already shows each picture the same number of times, nor with a refresh rate override of advancedsettings.xml, nor where Video at its own rate with VRR plays the video; with a whitelist, only where it has the 24 Hz mode of that size. Native Dolby Vision is not sent at 48 Hz (as in any 48 Hz mode). Risk: in a mode that it does not announce, the display may show no picture, or a wrong one: wait 15 seconds, or press Back. Some drivers take only the modes that the display announces (NVIDIA's does): there nothing changes."
++msgstr "Desactivado (el valor por defecto): un vídeo de 47,952 o 48 fps se reproduce en el modo que Kodi elige entre los que anuncia la pantalla. Activado: si la pantalla no anuncia ningún modo de 48 Hz con ese tamaño, ese vídeo recibe uno hecho con el propio modo de 24 Hz de la pantalla (la misma temporización con el doble de reloj: el modo de 48 Hz de CTA-861), solo para ese vídeo y solo en 2D. La primera vez en una pantalla, con un tamaño y en SDR o en HDR, Kodi pregunta si la imagen se ve bien y, sin respuesta, vuelve solo a su propia elección a los 15 segundos; la respuesta se guarda para esa pantalla. Al desactivar el ajuste se olvidan todas las respuestas: al activarlo de nuevo, vuelve a preguntar. No se usa cuando la elección de Kodi ya muestra cada imagen el mismo número de veces, con una tasa de refresco fijada en advancedsettings.xml ni cuando «Vídeo a su propia frecuencia con VRR» reproduce el vídeo; con una lista blanca, solo donde esta tiene el modo de 24 Hz de ese tamaño. Dolby Vision no se envía de forma nativa a 48 Hz (como en cualquier modo de 48 Hz). Riesgo: en un modo que no anuncia, la pantalla puede quedarse sin imagen o mostrarla mal: espera 15 segundos o pulsa Atrás. Algunos controladores solo aceptan los modos que anuncia la pantalla (el de NVIDIA, entre ellos): ahí no cambia nada."
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: heading of the question of the 48 Hz mode (core #63204)
++msgctxt "#57824"
++msgid "48 Hz"
++msgstr "48 Hz"
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: text of the question of the 48 Hz mode; {0} is the number of seconds (core #63205)
++msgctxt "#57825"
++msgid "The video is shown in a 48 Hz mode that the display does not announce. Is the picture right? Without an answer, Kodi goes back to its own choice in {0} seconds. The answer is kept for this display."
++msgstr "El vídeo se muestra en un modo de 48 Hz que la pantalla no anuncia. ¿Se ve bien la imagen? Sin respuesta, Kodi vuelve a su propia elección en {0} segundos. La respuesta se guarda para esta pantalla."
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: "No" button of the question of the 48 Hz mode (core #63206)
++msgctxt "#57826"
++msgid "Go back"
++msgstr "Volver"
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: "Yes" button of the question of the 48 Hz mode (core #63207)
++msgctxt "#57827"
++msgid "Keep 48 Hz"
++msgstr "Mantener 48 Hz"
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index ed7cef8ee8e74fe084b16ce15435f21f73a929b2..73dbb6ff8e6d05dd9f0dacb2141c34959dc24e69 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3824,6 +3824,42 @@ msgctxt "#57821"
+ msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
+ msgstr "Desactivado (el valor por defecto): la imagen y el sonido salen como los temporiza Kodi. Activado: cuando la imagen va a una pantalla y el sonido a otra salida (una tarjeta de sonido analógica, S/PDIF o USB, un dispositivo Bluetooth o un receptor en una salida HDMI propia), el sonido se retrasa la latencia de video que la pantalla declara en su EDID, el tiempo que tarda en mostrar la imagen, para que coincidan. No cambia nada cuando la pantalla reproduce el sonido ella misma, cuando no declara latencia (muchas pantallas no lo hacen) o cuando Kodi no puede saber adónde va el sonido; el registro dice cuál es el caso. Una latencia de pantalla fijada en advancedsettings.xml se usa en su lugar, y el «Desplazamiento de audio» de cada video se suma como siempre. Un cambio cuenta desde el siguiente video. Atención: si la latencia que declara la pantalla no es la de su modo de imagen en uso (un modo de juego, más o menos procesado), el sonido llega antes o después en la diferencia: compruébalo con una prueba de sincronía labial y corrígelo con el «Desplazamiento de audio»."
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadestry48hz" (core #63202)
++msgctxt "#57822"
++msgid "Try 48 Hz on this display"
++msgstr "Probar 48 Hz en esta pantalla"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadestry48hz" (core #63203)
++msgctxt "#57823"
++msgid "Off (the default): a video of 47.952 or 48 fps plays in the mode that Kodi chooses among those that the display announces. On: where the display announces no 48 Hz mode at that size, such a video gets one made of the display's own 24 Hz mode (the same timing at twice the clock: the 48 Hz mode of CTA-861), for that video only and in 2D only. The first time on a display, at a size and for SDR or HDR, Kodi asks whether the picture is right, and goes back to its own choice by itself after 15 seconds without an answer; the answer is kept for that display. Turning the setting off forgets every answer: turned on again, it asks again. Not where Kodi's choice already shows each picture the same number of times, nor with a refresh rate override of advancedsettings.xml, nor where Video at its own rate with VRR plays the video; with a whitelist, only where it has the 24 Hz mode of that size. Native Dolby Vision is not sent at 48 Hz (as in any 48 Hz mode). Risk: in a mode that it does not announce, the display may show no picture, or a wrong one: wait 15 seconds, or press Back. Some drivers take only the modes that the display announces (NVIDIA's does): there nothing changes."
++msgstr "Desactivado (el valor por defecto): un video de 47.952 o 48 fps se reproduce en el modo que Kodi elige entre los que anuncia la pantalla. Activado: si la pantalla no anuncia ningún modo de 48 Hz con ese tamaño, ese video recibe uno hecho con el propio modo de 24 Hz de la pantalla (la misma temporización con el doble de reloj: el modo de 48 Hz de CTA-861), solo para ese video y solo en 2D. La primera vez en una pantalla, con un tamaño y en SDR o en HDR, Kodi pregunta si la imagen se ve bien y, sin respuesta, vuelve solo a su propia elección a los 15 segundos; la respuesta se guarda para esa pantalla. Al desactivar el ajuste se olvidan todas las respuestas: al activarlo de nuevo, vuelve a preguntar. No se usa cuando la elección de Kodi ya muestra cada imagen el mismo número de veces, con una tasa de refresco fijada en advancedsettings.xml ni cuando «Video a su propia frecuencia con VRR» reproduce el video; con una lista blanca, solo donde esta tiene el modo de 24 Hz de ese tamaño. Dolby Vision no se envía de forma nativa a 48 Hz (como en cualquier modo de 48 Hz). Riesgo: en un modo que no anuncia, la pantalla puede quedarse sin imagen o mostrarla mal: espera 15 segundos o presiona Atrás. Algunos controladores solo aceptan los modos que anuncia la pantalla (el de NVIDIA, entre ellos): ahí no cambia nada."
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: heading of the question of the 48 Hz mode (core #63204)
++msgctxt "#57824"
++msgid "48 Hz"
++msgstr "48 Hz"
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: text of the question of the 48 Hz mode; {0} is the number of seconds (core #63205)
++msgctxt "#57825"
++msgid "The video is shown in a 48 Hz mode that the display does not announce. Is the picture right? Without an answer, Kodi goes back to its own choice in {0} seconds. The answer is kept for this display."
++msgstr "El video se muestra en un modo de 48 Hz que la pantalla no anuncia. ¿Se ve bien la imagen? Sin respuesta, Kodi vuelve a su propia elección en {0} segundos. La respuesta se guarda para esta pantalla."
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: "No" button of the question of the 48 Hz mode (core #63206)
++msgctxt "#57826"
++msgid "Go back"
++msgstr "Volver"
++
++#: xbmc/windowing/Mode48Trial.cpp
++#. Hades: "Yes" button of the question of the 48 Hz mode (core #63207)
++msgctxt "#57827"
++msgid "Keep 48 Hz"
++msgstr "Mantener 48 Hz"
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 1c9b5cd806bf9d715a88476ac6c63857faf57998..2c5c70e5582b730fa710e77a014955236fc1925a 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3798,6 +3798,20 @@
+           </dependencies>
+           <control type="toggle" />
+         </setting>
++        <!-- Hades: a 48 Hz mode made of the display's own 24 Hz mode for video of 47.952 or 48 fps,
++             where the display announces none, asked about the first time
++             (KODI::WINDOWING::MODE48::CMode48) -->
++        <setting id="videoscreen.hadestry48hz" type="boolean" label="63202" help="63203">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>3</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
+       </group>
+       <group id="4" label="14232">
+         <setting id="videoscreen.stereoscopicmode" type="integer" label="36500" help="36539">
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index b2a4a376fbcc28cc18e4b94274c8ba63cf6e0578..104a58a5fdea1b6b3a8703bbd82d2bfd5827b555 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -27,6 +27,7 @@
+ #include "rendering/capture/CaptureService.h"
+ #include "rendering/capture/VideoFrameCapture.h"
+ #include "settings/AdvancedSettings.h"
++#include "settings/DisplaySettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/SingleLock.h"
+@@ -1449,7 +1450,9 @@ void CRenderManager::UpdateResolution()
+         // corrected during playback (a container rate of 50 for 25p video) switches nothing.
+         auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+         const RESOLUTION current = gfx.GetVideoResolution();
+-        if (m_fileModeChosen && res != current)
++        // (Hades: not a 48 Hz mode made for a video of 47.952 or 48 fps, which is for that rate
++        // only: "Try 48 Hz on this display", windowing/Mode48Trial.h)
++        if (m_fileModeChosen && res != current && !CDisplaySettings::IsDoubled(current))
+         {
+           const RESOLUTION_INFO& now = gfx.GetResInfo(current);
+           const RESOLUTION_INFO& next = gfx.GetResInfo(res);
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 44f3432a4c68381fb04c0e9f7e946232d5d5b62e..77605732069c5c0b063aa3b71238749f0b91e30b 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -39,6 +39,7 @@
+ #include "utils/XMLUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
++#include "windowing/Mode48Trial.h"
+ #include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
+@@ -817,6 +818,13 @@ void CDisplaySettings::OnSettingChanged(const std::shared_ptr<const CSetting>& s
+       winSystem->ScreenModeChosen(
+           std::static_pointer_cast<const CSettingString>(setting)->GetValue());
+   }
++  // Hades: "Try 48 Hz on this display" turned off: the answers of the displays go
++  // (windowing/Mode48Trial.h)
++  else if (settingId == CSettings::SETTING_VIDEOSCREEN_HADESTRY48HZ)
++  {
++    if (!std::static_pointer_cast<const CSettingBool>(setting)->GetValue())
++      KODI::WINDOWING::MODE48::CMode48::Forget();
++  }
+ }
+ 
+ void CDisplaySettings::SetMonitor(const std::string& monitor)
+@@ -882,6 +890,13 @@ const RESOLUTION_INFO& CDisplaySettings::GetResolutionInfo(RESOLUTION resolution
+ {
+   if (resolution <= RES_INVALID)
+     return EmptyResolution;
++  // Hades: one made for a video (AddDoubled())
++  if (IsDoubled(resolution))
++  {
++    std::unique_lock lock(m_critical);
++    const RESOLUTION_INFO* info = m_doubled.Of(resolution);
++    return info ? *info : EmptyResolution;
++  }
+ 
+   return GetResolutionInfo((size_t)resolution);
+ }
+@@ -905,6 +920,15 @@ RESOLUTION_INFO& CDisplaySettings::GetResolutionInfo(RESOLUTION resolution)
+     EmptyModifiableResolution = RESOLUTION_INFO();
+     return EmptyModifiableResolution;
+   }
++  // Hades: one made for a video (AddDoubled()), as a copy: it is never changed (a calibration
++  // made in it is not kept; it has the one of the 24 Hz mode that it is made of)
++  if (IsDoubled(resolution))
++  {
++    std::unique_lock lock(m_critical);
++    const RESOLUTION_INFO* info = m_doubled.Of(resolution);
++    EmptyModifiableResolution = info ? *info : RESOLUTION_INFO();
++    return EmptyModifiableResolution;
++  }
+ 
+   return GetResolutionInfo((size_t)resolution);
+ }
+@@ -915,6 +939,45 @@ size_t CDisplaySettings::ResolutionInfoSize() const
+   return m_resolutions.size();
+ }
+ 
++static_assert(RES_HADES_DOUBLED == KODI::WINDOWING::MODE48::FIRST_DOUBLED,
++              "the places of the resolutions made for a video");
++
++RESOLUTION CDisplaySettings::AddDoubled(const RESOLUTION_INFO& info,
++                                        const std::string& question,
++                                        RESOLUTION fallback,
++                                        RESOLUTION start,
++                                        RESOLUTION current)
++{
++  std::unique_lock lock(m_critical);
++  const int res = m_doubled.Add(info, info.strDoubledFrom + "\n" + question,
++                                static_cast<int>(fallback), static_cast<int>(start),
++                                static_cast<int>(current));
++  return res < 0 ? RES_INVALID : static_cast<RESOLUTION>(res);
++}
++
++bool CDisplaySettings::IsDoubled(RESOLUTION res)
++{
++  return KODI::WINDOWING::MODE48::CDoubledModes<RESOLUTION_INFO>::Is(static_cast<int>(res));
++}
++
++bool CDisplaySettings::IsLiveDoubled(RESOLUTION res) const
++{
++  std::unique_lock lock(m_critical);
++  return m_doubled.Live(static_cast<int>(res));
++}
++
++RESOLUTION CDisplaySettings::DoubledFallback(RESOLUTION res) const
++{
++  std::unique_lock lock(m_critical);
++  return static_cast<RESOLUTION>(m_doubled.FallbackOf(static_cast<int>(res)));
++}
++
++RESOLUTION CDisplaySettings::DoubledStart(RESOLUTION res) const
++{
++  std::unique_lock lock(m_critical);
++  return static_cast<RESOLUTION>(m_doubled.StartOf(static_cast<int>(res)));
++}
++
+ namespace
+ {
+ // The entry that the list keeps of a resolution (AddResolutionInfo())
+@@ -956,6 +1019,8 @@ void CDisplaySettings::ReplaceCustomResolutions(const std::vector<RESOLUTION_INF
+   std::unique_lock lock(m_critical);
+   RESOLUTION_LIST::Replace(m_resolutions, resolutions, desktop, RES_DESKTOP, RES_CUSTOM,
+                            ListEntryOf, m_retired);
++  // Hades: a resolution made for a video with the list before is of its places (AddDoubled())
++  m_doubled.NewList();
+   // Hades: ... and of the lists before, those that can no longer be read go (utils/RetiredKept.h)
+   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+@@ -1420,6 +1485,8 @@ void CDisplaySettings::ClearCustomResolutions()
+ {
+   // (Hades: under the lock of the list, as AddResolutionInfo())
+   std::unique_lock lock(m_critical);
++  // Hades: a resolution made for a video with the list before is of its places (AddDoubled())
++  m_doubled.NewList();
+   if (m_resolutions.size() > RES_CUSTOM)
+   {
+     std::vector<RESOLUTION_INFO>::iterator firstCustom = m_resolutions.begin()+RES_CUSTOM;
+diff --git a/xbmc/settings/DisplaySettings.h b/xbmc/settings/DisplaySettings.h
+index 760b3a71ff574ecc25b675d45b58188410893ede..a79a94d7c36d11774d505ab8790c790f90ac9c50 100644
+--- a/xbmc/settings/DisplaySettings.h
++++ b/xbmc/settings/DisplaySettings.h
+@@ -12,6 +12,7 @@
+ #include "settings/lib/ISettingCallback.h"
+ #include "threads/CriticalSection.h"
+ #include "utils/Observer.h"
++#include "windowing/Mode48.h"
+ #include "windowing/Resolution.h"
+ 
+ #include <map>
+@@ -102,6 +103,37 @@ public:
+   void ClearCalibrations();
+   void ClearCustomResolutions();
+ 
++  /*!
++   * \brief Hades: a resolution made for a video ("Try 48 Hz on this display",
++   *        windowing/Mode48Trial.h), at a place of its own from RES_HADES_DOUBLED on, after
++   *        every place of the list: no loop over the list, nor any list of modes, meets it.
++   *        GetResolutionInfo() gives it; its mode is never changed nor taken away once made.
++   * \param question what the display is asked of it: the same mode of another question is
++   *        another one (a change of mode to it is what has the display asked)
++   * \param fallback Kodi's own choice for the video, which it stands in for
++   * \param start the choice that it was made for, of its size: fallback, or for native Dolby
++   *        Vision Kodi's choice without it (DoubledStart())
++   * \param current the resolution that the display is in: where it is the same one, made with
++   *        this list, it is the place, which stands in for fallback from start now (the display
++   *        does not change mode for the same one)
++   * \return its place (the same one for the same mode, question, fallback and start, with the
++   *         same list); RES_INVALID where no more can be made
++   */
++  RESOLUTION AddDoubled(const RESOLUTION_INFO& info,
++                        const std::string& question,
++                        RESOLUTION fallback,
++                        RESOLUTION start,
++                        RESOLUTION current);
++  //! Hades: res is the place of a resolution made for a video (AddDoubled()), or would be
++  static bool IsDoubled(RESOLUTION res);
++  //! Hades: ... one made with the list that the display has now (another list has other places)
++  bool IsLiveDoubled(RESOLUTION res) const;
++  //! Hades: Kodi's own choice that res stands in for; res itself where it is not one made
++  RESOLUTION DoubledFallback(RESOLUTION res) const;
++  //! Hades: the choice that res was made for, from which Kodi's choice goes on while the display is
++  //! in it; res itself where it is not one made
++  RESOLUTION DoubledStart(RESOLUTION res) const;
++
+   float GetZoomAmount() const { return m_zoomAmount; }
+   void SetZoomAmount(float zoomAmount) { m_zoomAmount = zoomAmount; }
+   float GetPixelRatio() const { return m_pixelRatio; }
+@@ -176,6 +208,8 @@ private:
+   //! was replaced (ms of a steady clock)
+   std::vector<ResolutionInfos> m_retired;
+   std::vector<int64_t> m_retiredSince;
++  //! Hades: the resolutions made for a video (AddDoubled()), under m_critical
++  KODI::WINDOWING::MODE48::CDoubledModes<RESOLUTION_INFO> m_doubled;
+ 
+   float m_zoomAmount{1.0f}; // current zoom amount
+   float m_pixelRatio{1.0f}; // current pixel ratio
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index 19dddf0dce4e8c8ae0a365b135660e43786af708..f1ae5c344776c57ca3de5b2645cc69726da6db04 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -797,7 +797,8 @@ void CSettings::InitializeISettingCallbacks()
+        CSettings::SETTING_VIDEOSCREEN_BLANKDISPLAYS, CSettings::SETTING_VIDEOSCREEN_WHITELIST,
+        CSettings::SETTING_VIDEOSCREEN_10BITSURFACES, CSettings::SETTING_VIDEOSCREEN_HADESRESET,
+        CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS,
+-       CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST});
++       CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST,
++       CSettings::SETTING_VIDEOSCREEN_HADESTRY48HZ});
+   // Hades: the picture profiles: their text is read before it is kept, and their editor opens
+   // (settings/HadesProfilesKodi.h)
+   GetSettingsManager()->RegisterCallback(
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index faa181cc3abc51e4b6bded8447a1e4688913b123..a40e5cf106237f1387de208f8450582e822480b8 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -523,6 +523,8 @@ public:
+   //! Hades: the test of Dolby Vision through the converter (an action: CWinSystemGbm)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST =
+       "videoscreen.hadesdvconvertertest";
++  //! Hades (2.0): "Try 48 Hz on this display": windowing/Mode48Trial.h
++  static constexpr auto SETTING_VIDEOSCREEN_HADESTRY48HZ = "videoscreen.hadestry48hz";
+   //! Hades: the kernel options of the boot menus (windowing/gbm/drm/BootOption.h)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESHDRGMP = "videoscreen.hadeshdrgmp";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVDCE = "videoscreen.hadesdvdce";
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 8bbebaa7f2ab2173987e66fd05a6ef44c5d65ebb..3709ac53cb4ba00ebae0f25eb834f58543bd5d19 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -1077,8 +1077,8 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // of its scenes, looking further ahead): labels, help and values (Estuary: the core id less 8000)
+   if (labelId >= 64850 && labelId <= 64866)
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
+-  // Hades (2.0): the lip sync with the sound on another output (System > Audio, expert): label and
+-  // help (Estuary: 57820 and on)
++  // Hades (2.0): the lip sync with the sound on another output (System > Audio, expert), and "Try
++  // 48 Hz on this display" (System > Display, expert): labels and help (Estuary: 57820 and on)
+   if (labelId >= 63200 && labelId <= 63219)
+     return CGUIUtils::GetHadesString(labelId, labelId - 63200 + 57820);
+   // Hades (2.0): the settings of the sound (System > Audio): labels, help (Estuary: the core id less
+diff --git a/xbmc/windowing/CMakeLists.txt b/xbmc/windowing/CMakeLists.txt
+index debdc9662fd48ca9c8f33553e66dffae75a9c847..a3dd5fd09e84feae5ac14f8f3e920ef9fce625ea 100644
+--- a/xbmc/windowing/CMakeLists.txt
++++ b/xbmc/windowing/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ set(SOURCES GraphicContext.cpp
++            Mode48Trial.cpp
+             OSScreenSaver.cpp
+             Resolution.cpp
+             WindowSystemFactory.cpp
+@@ -6,6 +7,8 @@ set(SOURCES GraphicContext.cpp
+ 
+ set(HEADERS ExactRateElsewhere.h
+             GraphicContext.h
++            Mode48.h
++            Mode48Trial.h
+             MonitorChoice.h
+             OSScreenSaver.h
+             Resolution.h
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index b0f2b9dd0b63d4fec485186b64fff006e8b8f936..7f3d0c231fa0e0c077eb302ac831b2bca8e0e634 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -27,6 +27,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "settings/lib/Setting.h"
+ #include "utils/log.h"
++#include "windowing/Mode48Trial.h"
+ 
+ #include <cassert>
+ #include <mutex>
+@@ -446,7 +447,9 @@ bool CGraphicContext::IsValidResolution(RESOLUTION res)
+     return true;
+   }
+ 
+-  return false;
++  // Hades: ... and one made for a video, with the list that the display has now
++  // (CDisplaySettings::AddDoubled())
++  return CDisplaySettings::GetInstance().IsLiveDoubled(res);
+ }
+ 
+ // call SetVideoResolutionInternal and ensure its done from mainthread
+@@ -581,6 +584,11 @@ void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res,
+       m_Resolution = RES_DESKTOP;
+     }
+   }
++
++  // Hades: "Try 48 Hz on this display": the change to a mode made for a video was made, or not
++  // (windowing/Mode48Trial.h: it follows the mode to the output and asks, without blocking)
++  if (CDisplaySettings::IsDoubled(res))
++    KODI::WINDOWING::MODE48::CMode48::Changed(res, switched);
+ }
+ 
+ void CGraphicContext::ResolutionSwitched(const RESOLUTION_INFO& info)
+diff --git a/xbmc/windowing/Mode48.h b/xbmc/windowing/Mode48.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdea3796215697cfab34c2254d773531024a5086
+--- /dev/null
++++ b/xbmc/windowing/Mode48.h
+@@ -0,0 +1,470 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <map>
++#include <optional>
++#include <string>
++
++/*!
++ * \brief Hades: "Try 48 Hz on this display" (videoscreen.hadestry48hz, expert, off by default)
++ *
++ * A video of 47.952 or 48 fps on a display whose EDID announces no 48 Hz mode plays in Kodi's
++ * choice: 60 Hz, or 120 Hz with 3:2 pulldown, each picture shown a different number of times. Many
++ * displays that take the 24 Hz mode of CTA-861 take its 48 Hz mode too, which is the same timing
++ * (the same totals, porches and syncs) at twice the pixel clock: VIC 93 (3840x2160 at 24 Hz,
++ * 297 MHz, 5500 x 2250) gives VIC 114 (594 MHz), VIC 32 (1920x1080 at 24 Hz, 74.25 MHz,
++ * 2750 x 1125) gives VIC 111 (148.5 MHz). 47.952 Hz is that mode at its clock divided by 1.001, as
++ * Linux makes the 1/1.001 variant of a mode of CTA-861 (cea_mode_alternate_clock()).
++ *
++ * With the setting on, such a video gets that mode, made when Kodi chooses the mode for it out of
++ * the display's own 24 Hz mode. It is put in no list, of the connector or of Kodi: no other choice,
++ * menu or list meets it. The first time on a display (an EDID), at a size and for SDR or for HDR,
++ * Kodi asks whether the picture is right, and goes back to its own choice by itself after 15
++ * seconds without an answer; the answer is kept for that display. A refusal, or no answer, is not
++ * asked again there until the setting is turned off (which forgets every answer) and on again.
++ *
++ * Only what is decided is here, with nothing of Kodi in it, so that it can be tested by itself:
++ * - Doubled(): the 48 Hz (or 47.952 Hz) timing made of a 24 Hz one, only where it is a 48 Hz
++ *   timing of CTA-861;
++ * - Decide(): whether a video gets it, is asked about, or not;
++ * - CAnswers: the answers of the displays, kept as text;
++ * - CDoubledModes: the resolutions made, each at a place of its own after every place of the list.
++ */
++namespace KODI::WINDOWING::MODE48
++{
++
++// (the values of DRM_MODE_FLAG_* of drm_mode.h, which this does not include)
++inline constexpr uint32_t FLAG_PHSYNC = 1u << 0;
++inline constexpr uint32_t FLAG_NHSYNC = 1u << 1;
++inline constexpr uint32_t FLAG_PVSYNC = 1u << 2;
++inline constexpr uint32_t FLAG_NVSYNC = 1u << 3;
++inline constexpr uint32_t FLAG_INTERLACE = 1u << 4;
++inline constexpr uint32_t FLAG_DBLSCAN = 1u << 5;
++//! The flags that are part of the timing; the others (the 3D layout, the aspect ratio of the
++//! picture) are not compared
++inline constexpr uint32_t TIMING_FLAGS =
++    FLAG_PHSYNC | FLAG_NHSYNC | FLAG_PVSYNC | FLAG_NVSYNC | FLAG_INTERLACE | FLAG_DBLSCAN;
++
++//! A mode's timing, as DRM gives it (drmModeModeInfo); the clock in kHz
++struct Timing
++{
++  int clock{0};
++  int hdisplay{0};
++  int hsyncStart{0};
++  int hsyncEnd{0};
++  int htotal{0};
++  int vdisplay{0};
++  int vsyncStart{0};
++  int vsyncEnd{0};
++  int vtotal{0};
++  uint32_t flags{0};
++};
++
++inline bool SameTiming(const Timing& a, const Timing& b)
++{
++  return a.clock == b.clock && a.hdisplay == b.hdisplay && a.hsyncStart == b.hsyncStart &&
++         a.hsyncEnd == b.hsyncEnd && a.htotal == b.htotal && a.vdisplay == b.vdisplay &&
++         a.vsyncStart == b.vsyncStart && a.vsyncEnd == b.vsyncEnd && a.vtotal == b.vtotal &&
++         (a.flags & TIMING_FLAGS) == (b.flags & TIMING_FLAGS);
++}
++
++/*!
++ * \brief The 48 Hz timings of CTA-861 (CTA-861-I, table 3; as Linux has them, drm_edid.c), one of
++ *        each where two VICs share it (they differ in the aspect ratio of the picture only)
++ *
++ * Those of 1280x720 (VIC 108 and 109), 1680x720 (110) and 5120x2160 (124) are here too, though
++ * none of them is a 24 Hz mode of CTA-861 at twice its clock (their totals are others): Doubled()
++ * gives nothing for those sizes.
++ */
++inline constexpr Timing CTA_48HZ[] = {
++    // VIC 108, 109
++    {90000, 1280, 2240, 2280, 2500, 720, 725, 730, 750, FLAG_PHSYNC | FLAG_PVSYNC},
++    // VIC 110
++    {99000, 1680, 2490, 2530, 2750, 720, 725, 730, 750, FLAG_PHSYNC | FLAG_PVSYNC},
++    // VIC 111, 112
++    {148500, 1920, 2558, 2602, 2750, 1080, 1084, 1089, 1125, FLAG_PHSYNC | FLAG_PVSYNC},
++    // VIC 113
++    {198000, 2560, 3558, 3602, 3750, 1080, 1084, 1089, 1100, FLAG_PHSYNC | FLAG_PVSYNC},
++    // VIC 114, 116
++    {594000, 3840, 5116, 5204, 5500, 2160, 2168, 2178, 2250, FLAG_PHSYNC | FLAG_PVSYNC},
++    // VIC 115
++    {594000, 4096, 5116, 5204, 5500, 2160, 2168, 2178, 2250, FLAG_PHSYNC | FLAG_PVSYNC},
++    // VIC 124
++    {742500, 5120, 5866, 5954, 6250, 2160, 2168, 2178, 2475, FLAG_PHSYNC | FLAG_PVSYNC},
++    // VIC 197, 205
++    {2376000, 7680, 10232, 10408, 11000, 4320, 4336, 4356, 4500, FLAG_PHSYNC | FLAG_PVSYNC},
++    // VIC 213
++    {2970000, 10240, 11732, 11908, 12500, 4320, 4336, 4356, 4950, FLAG_PHSYNC | FLAG_PVSYNC},
++};
++
++/*!
++ * \brief The timing of 48 Hz (or, with ntsc, 47.952 Hz) made of a 24 Hz one: the same timing at
++ *        twice the clock, only where that is a 48 Hz timing of CTA-861 (CTA_48HZ); with ntsc, at the
++ *        clock of 48 Hz divided by 1.001 and rounded to the nearest kHz, as Linux makes the 1/1.001
++ *        variant (cea_mode_alternate_clock(): 594000 kHz gives 593407 kHz)
++ * \param base a mode of exactly 24 Hz (its clock is 24 times its totals), progressive; the 23.976 Hz
++ *        variant is not one (its double is 1 kHz from the 47.952 Hz one)
++ */
++inline std::optional<Timing> Doubled(const Timing& base, bool ntsc)
++{
++  if (base.clock <= 0 || base.htotal <= 0 || base.vtotal <= 0 ||
++      (base.flags & (FLAG_INTERLACE | FLAG_DBLSCAN)) != 0)
++    return std::nullopt;
++  const int64_t total = static_cast<int64_t>(base.htotal) * base.vtotal;
++  if (static_cast<int64_t>(base.clock) * 1000 != 24 * total)
++    return std::nullopt;
++  Timing doubled = base;
++  doubled.clock = base.clock * 2;
++  bool cta = false;
++  for (const Timing& t : CTA_48HZ)
++    cta = cta || SameTiming(doubled, t);
++  if (!cta)
++    return std::nullopt;
++  if (ntsc)
++    doubled.clock = static_cast<int>((static_cast<int64_t>(doubled.clock) * 1000 + 500) / 1001);
++  return doubled;
++}
++
++/*!
++ * \brief What a resolution of the mode says it is made of (RESOLUTION_INFO::strDoubledFrom): the
++ *        place of the 24 Hz mode among the connector's, its clock, and 1000 or 1001 (48 or
++ *        47.952 Hz)
++ */
++inline std::string DoubledFrom(int place, int clock, bool ntsc)
++{
++  return std::to_string(place) + '/' + std::to_string(clock) + (ntsc ? "/1001" : "/1000");
++}
++
++//! ... read back; false where text is not one
++inline bool ParseDoubledFrom(const std::string& text, int& place, int& clock, bool& ntsc)
++{
++  const std::size_t first = text.find('/');
++  const std::size_t second = first == std::string::npos ? first : text.find('/', first + 1);
++  if (second == std::string::npos)
++    return false;
++  const auto number = [](const std::string& digits, int& value)
++  {
++    if (digits.empty() || digits.size() > 9 ||
++        digits.find_first_not_of("0123456789") != std::string::npos)
++      return false;
++    value = std::stoi(digits);
++    return true;
++  };
++  int divisor = 0;
++  if (!number(text.substr(0, first), place) ||
++      !number(text.substr(first + 1, second - first - 1), clock) ||
++      !number(text.substr(second + 1), divisor) || clock <= 0 ||
++      (divisor != 1000 && divisor != 1001))
++    return false;
++  ntsc = divisor == 1001;
++  return true;
++}
++
++//! What became of the mode on the output, as the window system knows it
++//! (CWinSystemBase::DoubledModeOutcome()): not known yet, on the output, or refused by the driver
++inline constexpr int OUTCOME_PENDING = 0;
++inline constexpr int OUTCOME_SHOWN = 1;
++inline constexpr int OUTCOME_REFUSED = 2;
++
++//! The frame rates that the mode is for: 48 fps and 48/1.001 (47.952) fps, as Kodi compares rates
++//! (MathUtils::FloatEquals(), 0.01)
++inline bool Is48(float fps)
++{
++  return std::fabs(fps - 48.0f) < 0.01f;
++}
++inline bool Is47952(float fps)
++{
++  return std::fabs(fps - 48000.0f / 1001.0f) < 0.01f;
++}
++
++//! What a display answered for a size and a kind of video
++enum class Answer
++{
++  NONE,
++  KEPT,
++  REFUSED,
++};
++
++//! Kodi's choice for the video and what is known of the display, for Decide()
++struct Query
++{
++  //! videoscreen.hadestry48hz
++  bool setting{false};
++  float fps{0.0f};
++  bool is3D{false};
++  //! Kodi's choice came from a refresh rate override of advancedsettings.xml, or kept the mode the
++  //! display is in as a whole-number multiple (WholeMultiple.h): the user's own rule
++  bool byOverride{false};
++  bool wholeMultipleKept{false};
++  //! Kodi's choice is a mode of the list, progressive, without a 3D layout
++  bool progressive2D{false};
++  //! ... its refresh rate
++  float refresh{0.0f};
++  //! the display has a mode at the video's rate at that size: it announces it, and Kodi's choice
++  //! is its own
++  bool announced{false};
++  //! the display has a 24 Hz mode of CTA-861 at that size that Doubled() makes the mode of (one
++  //! that the whitelist has, where the user has one)
++  bool base{false};
++  //! the display is known by its EDID
++  bool known{false};
++  //! what it answered for that size and kind
++  Answer answer{Answer::NONE};
++  //! a question is open for another display, size or kind
++  bool otherAsked{false};
++};
++
++enum class Verdict
++{
++  //! Kodi's choice stays
++  NO,
++  //! the 48 Hz mode, which the display took
++  USE,
++  //! the 48 Hz mode, with the question
++  ASK,
++};
++
++struct Decision
++{
++  Verdict verdict{Verdict::NO};
++  //! why, for the log
++  const char* why{""};
++};
++
++//! Whether a video gets the 48 Hz mode. With the setting off (its default), nothing else is read.
++inline Decision Decide(const Query& q)
++{
++  if (!q.setting)
++    return {Verdict::NO, "off"};
++  if (!Is48(q.fps) && !Is47952(q.fps))
++    return {Verdict::NO, "the video is not of 47.952 or 48 fps"};
++  if (q.is3D)
++    return {Verdict::NO, "a 3D video: 3D goes in the modes that the display announces for it"};
++  if (q.byOverride)
++    return {Verdict::NO, "a refresh rate override of advancedsettings.xml chose the mode"};
++  if (q.wholeMultipleKept)
++    return {Verdict::NO, "the mode the display is in is kept as a whole-number multiple"};
++  if (!q.progressive2D)
++    return {Verdict::NO, "Kodi's choice is not a progressive 2D mode of the display"};
++  if (q.refresh > 0.0f)
++  {
++    const float times = q.refresh / q.fps;
++    const float whole = std::round(times);
++    if (whole >= 1.0f && std::fabs(times - whole) < 0.001f)
++      return {Verdict::NO, "Kodi's choice shows each picture the same number of times already"};
++  }
++  if (q.announced)
++    return {Verdict::NO, "the display announces a mode at the video's rate at that size"};
++  if (!q.base)
++    return {Verdict::NO, "the display has no 24 Hz mode of CTA-861 at that size whose 48 Hz mode "
++                         "CTA-861 has (in the whitelist, where there is one)"};
++  if (!q.known)
++    return {Verdict::NO, "the display is not known by its EDID"};
++  if (q.answer == Answer::REFUSED)
++    return {Verdict::NO, "the display did not keep it (refused, no answer, or the driver did not "
++                         "take it); turn the setting off and on to ask again"};
++  if (q.answer == Answer::KEPT)
++    return {Verdict::USE, "the display kept it"};
++  if (q.otherAsked)
++    return {Verdict::NO, "a question about another mode is open"};
++  return {Verdict::ASK, "the first time on this display at this size: it is asked"};
++}
++
++//! The key of an answer: the display (the SHA-256 of its EDID), the size, SDR or HDR (the video
++//! gets the mode with its own signal, which is asked about apart)
++inline std::string KeyOf(const std::string& display, int width, int height, bool hdr)
++{
++  return display + '/' + std::to_string(width) + 'x' + std::to_string(height) +
++         (hdr ? "/HDR" : "/SDR");
++}
++
++/*!
++ * \brief The answers of the displays, kept as text: one line of key, tab, "kept" or "refused"
++ */
++class CAnswers
++{
++public:
++  Answer Of(const std::string& key) const
++  {
++    const auto it = m_answers.find(key);
++    return it == m_answers.end() ? Answer::NONE : it->second;
++  }
++
++  //! \return whether it changed
++  bool Set(const std::string& key, Answer answer)
++  {
++    if (key.empty() || answer == Answer::NONE || Of(key) == answer)
++      return false;
++    m_answers[key] = answer;
++    return true;
++  }
++
++  //! \return whether there was any
++  bool Forget()
++  {
++    const bool any = !m_answers.empty();
++    m_answers.clear();
++    return any;
++  }
++
++  bool Empty() const { return m_answers.empty(); }
++
++  std::string Text() const
++  {
++    std::string text;
++    for (const auto& [key, answer] : m_answers)
++      text += key + '\t' + (answer == Answer::KEPT ? "kept" : "refused") + '\n';
++    return text;
++  }
++
++  //! What a Text() was, read back; a line that is not one is left out
++  void Parse(const std::string& text)
++  {
++    m_answers.clear();
++    std::size_t at = 0;
++    while (at < text.size())
++    {
++      std::size_t end = text.find('\n', at);
++      if (end == std::string::npos)
++        end = text.size();
++      std::string line = text.substr(at, end - at);
++      at = end + 1;
++      if (!line.empty() && line.back() == '\r')
++        line.pop_back();
++      const std::size_t tab = line.find('\t');
++      if (tab == std::string::npos || tab == 0 || line.find('\t', tab + 1) != std::string::npos)
++        continue;
++      const std::string value = line.substr(tab + 1);
++      if (value == "kept")
++        m_answers[line.substr(0, tab)] = Answer::KEPT;
++      else if (value == "refused")
++        m_answers[line.substr(0, tab)] = Answer::REFUSED;
++    }
++  }
++
++private:
++  std::map<std::string, Answer> m_answers;
++};
++
++//! The first place of a resolution made here: after any place that a list of modes reaches
++//! (Resolution.h, RES_HADES_DOUBLED)
++inline constexpr int FIRST_DOUBLED = 0x48000;
++//! At most this many are made while Kodi runs (a handful: one for each size, rate and choice of
++//! Kodi that a video got)
++inline constexpr std::size_t MAX_DOUBLED = 4096;
++
++/*!
++ * \brief The resolutions made, each at a place of its own from FIRST_DOUBLED on: a loop over the
++ *        resolutions of the list (up to its size) never meets one
++ *
++ * One is never changed or taken away once made, so that what a reader was given of it stays valid
++ * (CDisplaySettings::GetResolutionInfo() gives a reference, as of the list). One made with a list of
++ * the display that has been replaced since is stale: its mode is the place of a mode of that list.
++ * The caller holds its own lock around each call.
++ */
++template<typename Info>
++class CDoubledModes
++{
++public:
++  static bool Is(int res) { return res >= FIRST_DOUBLED; }
++
++  /*!
++   * \param identity what it is made of (the same one, made again of the same list, is the same)
++   * \param fallback Kodi's own choice for the video, which it stands in for
++   * \param start the choice that it was made for, of its size (Kodi's own choice, or for native
++   *        Dolby Vision the one without it), from which a choice made in it goes on
++   * \param current the place of the mode that the display is in (-1 for none): where it is the
++   *        same one, made with this list, it is the place, which stands in for fallback from start
++   *        now. The display does not change mode for the same one: chosen again from it, Kodi's own
++   *        choice may be another one, as it goes on from the mode that the display is in.
++   * \return its place; -1 where no more can be made
++   */
++  int Add(const Info& info, const std::string& identity, int fallback, int start, int current)
++  {
++    if (Entry* e = EntryOf(current); e && e->generation == m_generation && e->identity == identity)
++    {
++      e->fallback = fallback;
++      e->start = start;
++      return current;
++    }
++    for (std::size_t i = 0; i < m_made.size(); ++i)
++      if (m_made[i].generation == m_generation && m_made[i].identity == identity &&
++          m_made[i].fallback == fallback && m_made[i].start == start)
++        return FIRST_DOUBLED + static_cast<int>(i);
++    if (m_made.size() >= MAX_DOUBLED)
++      return -1;
++    m_made.push_back({info, identity, fallback, start, m_generation});
++    return FIRST_DOUBLED + static_cast<int>(m_made.size() - 1);
++  }
++
++  //! What a place has; nullptr where it is not one that was made
++  const Info* Of(int res) const
++  {
++    const Entry* e = EntryOf(res);
++    return e ? &e->info : nullptr;
++  }
++
++  //! It was made with the list that the display has now
++  bool Live(int res) const
++  {
++    const Entry* e = EntryOf(res);
++    return e && e->generation == m_generation;
++  }
++
++  //! Kodi's own choice that it stands in for; res itself where res is not one that was made
++  int FallbackOf(int res) const
++  {
++    const Entry* e = EntryOf(res);
++    return e ? e->fallback : res;
++  }
++
++  //! The choice that it was made for; res itself where res is not one that was made
++  int StartOf(int res) const
++  {
++    const Entry* e = EntryOf(res);
++    return e ? e->start : res;
++  }
++
++  //! The list of the display was made again
++  void NewList() { ++m_generation; }
++
++  std::size_t Size() const { return m_made.size(); }
++
++private:
++  struct Entry
++  {
++    Info info;
++    std::string identity;
++    int fallback;
++    int start;
++    unsigned int generation;
++  };
++
++  const Entry* EntryOf(int res) const
++  {
++    if (!Is(res) || static_cast<std::size_t>(res - FIRST_DOUBLED) >= m_made.size())
++      return nullptr;
++    return &m_made[static_cast<std::size_t>(res - FIRST_DOUBLED)];
++  }
++
++  Entry* EntryOf(int res)
++  {
++    return const_cast<Entry*>(static_cast<const CDoubledModes*>(this)->EntryOf(res));
++  }
++
++  std::deque<Entry> m_made;
++  unsigned int m_generation{0};
++};
++
++} // namespace KODI::WINDOWING::MODE48
+diff --git a/xbmc/windowing/Mode48Trial.cpp b/xbmc/windowing/Mode48Trial.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..04b7b1bcc18cdea4fa81088758cda4df7436bf4b
+--- /dev/null
++++ b/xbmc/windowing/Mode48Trial.cpp
+@@ -0,0 +1,485 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Mode48Trial.h"
++
++#include "ServiceBroker.h"
++#include "application/Application.h"
++#include "dialogs/GUIDialogYesNo.h"
++#include "filesystem/File.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIUtils.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "jobs/JobManager.h"
++#include "messaging/helpers/DialogHelper.h"
++#include "settings/DisplaySettings.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/Digest.h"
++#include "utils/StringUtils.h"
++#include "utils/Variant.h"
++#include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/Mode48.h"
++#include "windowing/VideoModeChange.h"
++#include "windowing/WinSystem.h"
++
++#include <chrono>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace KODI::WINDOWING::MODE48
++{
++namespace
++{
++constexpr const char* ANSWERS_FILE = "special://profile/hades-48hz.txt";
++//! The question goes away by itself after this, as a refusal (Kodi's own question of a change of
++//! resolution waits as long: CDisplaySettings::OnSettingChanging())
++constexpr int ASK_SECONDS = 15;
++//! How long the mode may take to reach the output: a change of mode that the window system holds
++//! for the commit that sets up the output of the video goes out with its first picture, and one that
++//! the driver refuses is tried again for a few seconds (CModesetRetry) before it is given up
++constexpr std::chrono::milliseconds OUTCOME_WAIT{30000};
++constexpr std::chrono::milliseconds OUTCOME_LOOK{50};
++
++//! The question of a display, size and kind, from the choice that asks it to its answer
++struct Asked
++{
++  std::string key;
++  //! its job is under way (the mode was set): another change to the same mode joins it
++  bool followed{false};
++};
++
++struct State
++{
++  std::mutex lock;
++  //! the display in use: the SHA-256 of its EDID; empty: not known
++  std::string display;
++  CAnswers answers;
++  bool read{false};
++  std::optional<Asked> asked;
++  //! the key of each resolution made, by its place
++  std::map<int, std::string> keyOf;
++  //! the answers were forgotten this many times (an answer given before that counts no more)
++  unsigned int forgets{0};
++  //! what the log said last of a choice (each re-choice during a video would say it again)
++  std::string told;
++};
++
++State& TheState()
++{
++  static State state;
++  return state;
++}
++
++// (under the lock of the state: the answers are read once, before the first one is needed)
++void ReadAnswers(State& s)
++{
++  if (s.read)
++    return;
++  s.read = true;
++  XFILE::CFile file;
++  std::vector<uint8_t> data;
++  if (XFILE::CFile::Exists(ANSWERS_FILE, false) && file.LoadFile(ANSWERS_FILE, data) >= 0 &&
++      data.size() < 64 * 1024)
++    s.answers.Parse(std::string(data.begin(), data.end()));
++}
++
++// (under the lock of the state, so that two answers are written in the order they were given)
++void WriteAnswers(const CAnswers& answers)
++{
++  if (answers.Empty())
++  {
++    if (XFILE::CFile::Exists(ANSWERS_FILE, false) && !XFILE::CFile::Delete(ANSWERS_FILE))
++      CLog::Log(LOGWARNING, "48 Hz: the answers of the displays could not be deleted ({})",
++                ANSWERS_FILE);
++    return;
++  }
++  const std::string text = answers.Text();
++  const std::string temporary = std::string(ANSWERS_FILE) + ".new";
++  XFILE::CFile file;
++  if (!file.OpenForWrite(temporary, true) ||
++      file.Write(text.data(), text.size()) != static_cast<ssize_t>(text.size()))
++  {
++    CLog::Log(LOGWARNING, "48 Hz: the answers of the displays could not be written ({})",
++              ANSWERS_FILE);
++    return;
++  }
++  file.Close();
++  if (!XFILE::CFile::Rename(temporary, ANSWERS_FILE))
++    CLog::Log(LOGWARNING, "48 Hz: the answers of the displays could not be written ({})",
++              ANSWERS_FILE);
++}
++
++//! The answer for key, where the answers were not forgotten since forgets; false: they were
++bool Record(const std::string& key, Answer answer, unsigned int forgets)
++{
++  State& s = TheState();
++  std::unique_lock lock(s.lock);
++  if (s.asked && s.asked->key == key)
++    s.asked.reset();
++  if (s.forgets != forgets)
++    return false;
++  ReadAnswers(s);
++  if (s.answers.Set(key, answer))
++    WriteAnswers(s.answers);
++  return true;
++}
++
++//! The question of key is over without an answer (it is asked again the next time, and the log
++//! says so again)
++void NotAsked(const std::string& key)
++{
++  State& s = TheState();
++  std::unique_lock lock(s.lock);
++  if (s.asked && s.asked->key == key)
++  {
++    s.asked.reset();
++    s.told.clear();
++  }
++}
++
++//! The display is in a mode made for key now
++bool InModeOf(const std::string& key)
++{
++  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
++  if (!winSystem)
++    return false;
++  const RESOLUTION current = winSystem->GetGfxContext().GetVideoResolution();
++  State& s = TheState();
++  std::unique_lock lock(s.lock);
++  const auto it = s.keyOf.find(static_cast<int>(current));
++  return it != s.keyOf.end() && it->second == key;
++}
++
++//! Kodi's own choice again, where the display is in a mode made for key (or in any mode made here,
++//! with an empty key)
++void GoBack(const std::string& key)
++{
++  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
++  if (!winSystem)
++    return;
++  auto& gfx = winSystem->GetGfxContext();
++  const RESOLUTION current = gfx.GetVideoResolution();
++  if (!CDisplaySettings::IsDoubled(current) || (!key.empty() && !InModeOf(key)))
++    return;
++  const RESOLUTION fallback = CDisplaySettings::GetInstance().DoubledFallback(current);
++  CLog::Log(LOGINFO, "48 Hz: back to Kodi's own choice, {}",
++            gfx.GetResInfo(fallback).strMode);
++  // (the player's change of mode, as the one it goes back from: CSettingsWindowResize)
++  const CVideoModeChange::CScope playerSetsMode;
++  gfx.SetVideoResolution(fallback, false);
++}
++
++/*!
++ * \brief The job of a change to a mode made for key: the mode is followed to the output, and the
++ *        question asked where it is due
++ * \param ask the display has no answer for key (else it kept the mode before)
++ * \param forgets State::forgets when the change was made
++ */
++void Follow(const std::string& key, bool ask, unsigned int forgets)
++{
++  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
++  if (!winSystem)
++    return;
++
++  // The mode on the output, or refused by the driver. (What the window system says is of the mode
++  // selected last; the display is still in the mode of key after it is read, so it is of that mode:
++  // a change to another one makes it the resolution of the display before it selects that mode.)
++  int outcome = OUTCOME_PENDING;
++  const auto until = std::chrono::steady_clock::now() + OUTCOME_WAIT;
++  while (true)
++  {
++    outcome = winSystem->DoubledModeOutcome();
++    if (!InModeOf(key))
++    {
++      // (the video ended, or got another mode, before it was seen)
++      if (ask)
++        NotAsked(key);
++      return;
++    }
++    if (outcome != OUTCOME_PENDING || std::chrono::steady_clock::now() >= until)
++      break;
++    if (g_application.IsStopping())
++      return;
++    std::this_thread::sleep_for(OUTCOME_LOOK);
++  }
++
++  if (outcome != OUTCOME_SHOWN)
++  {
++    const bool refused = outcome == OUTCOME_REFUSED;
++    CLog::Log(LOGWARNING,
++              "48 Hz: {}: Kodi's own choice comes back, and the mode is not tried again on this "
++              "display at this size ({}) until the setting is turned off and on",
++              refused ? std::string("the driver refused the mode")
++                      : StringUtils::Format("the mode did not reach the output in {} s",
++                                            OUTCOME_WAIT.count() / 1000),
++              key);
++    Record(key, Answer::REFUSED, forgets);
++    GoBack(key);
++    return;
++  }
++  if (!ask)
++  {
++    CLog::Log(LOGINFO, "48 Hz: the mode is on the output; the display kept it before ({})", key);
++    return;
++  }
++
++  // The question. (Not while another one is open: the yes/no dialog is one window.)
++  CGUIComponent* gui = CServiceBroker::GetGUI();
++  CGUIDialogYesNo* dialog =
++      gui ? gui->GetWindowManager().GetWindow<CGUIDialogYesNo>(WINDOW_DIALOG_YES_NO) : nullptr;
++  if (!dialog || dialog->IsDialogRunning())
++  {
++    CLog::Log(LOGINFO,
++              "48 Hz: another question is open: Kodi's own choice comes back, and the display is "
++              "asked the next time ({})",
++              key);
++    NotAsked(key);
++    GoBack(key);
++    return;
++  }
++  std::string text = CGUIUtils::GetHadesString(63205, 57825);
++  StringUtils::Replace(text, "{0}", std::to_string(ASK_SECONDS));
++  CLog::Log(LOGINFO, "48 Hz: the mode is on the output; the user is asked whether to keep it ({} s, {})",
++            ASK_SECONDS, key);
++  // (the default button is "Go back": a dialog that something else closes, Back, or the end of the
++  // time answer no; only "Keep 48 Hz" keeps it)
++  const MESSAGING::HELPERS::DialogResponse answer = MESSAGING::HELPERS::ShowYesNoDialogText(
++      CVariant{CGUIUtils::GetHadesString(63204, 57824)}, CVariant{text},
++      CVariant{CGUIUtils::GetHadesString(63206, 57826)},
++      CVariant{CGUIUtils::GetHadesString(63207, 57827)}, ASK_SECONDS * 1000);
++  if (g_application.IsStopping())
++    return;
++  const bool yes = answer == MESSAGING::HELPERS::DialogResponse::CHOICE_YES;
++  const bool kept = Record(key, yes ? Answer::KEPT : Answer::REFUSED, forgets);
++  if (!kept)
++  {
++    CLog::Log(LOGINFO, "48 Hz: the setting was turned off meanwhile: the answer is not kept");
++    GoBack(key);
++    return;
++  }
++  if (yes)
++  {
++    CLog::Log(LOGINFO, "48 Hz: kept: the display takes the mode at this size ({})", key);
++    return;
++  }
++  CLog::Log(LOGINFO,
++            "48 Hz: not kept ({}): Kodi's own choice comes back, and the mode is not tried again on "
++            "this display at this size ({}) until the setting is turned off and on",
++            answer == MESSAGING::HELPERS::DialogResponse::CHOICE_NO
++                ? "\"Go back\", Back, or the time ran out"
++                : "the dialog was closed by something else",
++            key);
++  GoBack(key);
++}
++} // namespace
++
++void CMode48::SetDisplay(const std::vector<uint8_t>& edid)
++{
++  std::string display;
++  if (!edid.empty())
++    display = UTILITY::CDigest::Calculate(UTILITY::CDigest::Type::SHA256, edid.data(), edid.size());
++  State& s = TheState();
++  std::unique_lock lock(s.lock);
++  s.display = std::move(display);
++}
++
++RESOLUTION CMode48::Choose(RESOLUTION res,
++                           const std::function<RESOLUTION()>& sized,
++                           float fps,
++                           bool is3D,
++                           bool nativeDV,
++                           bool hdr,
++                           bool byOverride,
++                           bool wholeMultipleKept)
++{
++  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
++  const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
++  Query q;
++  q.setting = settings && settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESTRY48HZ);
++  if (!q.setting)
++    return res;
++  q.fps = fps;
++  q.is3D = is3D;
++  q.byOverride = byOverride;
++  q.wholeMultipleKept = wholeMultipleKept;
++
++  // What the display has, read only for a video of 47.952 or 48 fps (Decide() says no to any other
++  // first)
++  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
++  const CDisplaySettings& display = CDisplaySettings::GetInstance();
++  RESOLUTION_INFO chosen;
++  RESOLUTION_INFO made;
++  const RESOLUTION sizedRes = (Is48(fps) || Is47952(fps)) && winSystem && res >= RES_DESKTOP &&
++                                       !CDisplaySettings::IsDoubled(res) && sized
++                                   ? sized()
++                                   : RES_INVALID;
++  if (sizedRes >= RES_DESKTOP && !CDisplaySettings::IsDoubled(sizedRes))
++  {
++    chosen = display.GetResolutionInfo(sizedRes);
++    // (a mode of the display's list: GBM names its place among the connector's modes in strId)
++    q.progressive2D = !chosen.strId.empty() && (chosen.dwFlags & D3DPRESENTFLAG_MODEMASK) == 0;
++    q.refresh = chosen.fRefreshRate;
++
++    // A mode that the display announces at the video's rate at that size: Kodi's to choose, or the
++    // user's to leave out of the whitelist
++    std::vector<RESOLUTION> all;
++    winSystem->GetGfxContext().GetAllowedResolutions(all);
++    const auto sameSize = [&chosen](const RESOLUTION_INFO& info)
++    {
++      return info.iScreenWidth == chosen.iScreenWidth &&
++             info.iScreenHeight == chosen.iScreenHeight &&
++             (info.dwFlags & D3DPRESENTFLAG_MODEMASK) == 0;
++    };
++    for (const RESOLUTION r : all)
++    {
++      const RESOLUTION_INFO& info = display.GetResolutionInfo(r);
++      if (r >= RES_DESKTOP && sameSize(info) && std::fabs(info.fRefreshRate - fps) < 0.01f)
++        q.announced = true;
++    }
++
++    // The 24 Hz mode at that size that the 48 Hz mode is made of: the first of them that makes one
++    // (a display may list a 24 Hz mode of other totals too), of the whitelist, where the user has one
++    // (a user who leaves out every 24 Hz mode of a size wants no film rate there)
++    const std::vector<CVariant> whitelist =
++        settings->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST);
++    std::vector<RESOLUTION> candidates;
++    if (whitelist.empty())
++      candidates = all;
++    else
++      for (const auto& mode : whitelist)
++        candidates.push_back(display.GetResFromString(mode.asString()));
++    for (const RESOLUTION r : candidates)
++    {
++      const RESOLUTION_INFO& info = display.GetResolutionInfo(r);
++      if (r >= RES_DESKTOP && sameSize(info) && std::fabs(info.fRefreshRate - 24.0f) < 0.001f &&
++          winSystem->DoubledMode(r, !Is48(fps), made))
++      {
++        q.base = true;
++        break;
++      }
++    }
++  }
++
++  State& s = TheState();
++  std::unique_lock lock(s.lock);
++  ReadAnswers(s);
++  q.known = !s.display.empty();
++  const std::string key =
++      q.known && q.base ? KeyOf(s.display, made.iScreenWidth, made.iScreenHeight, hdr) : "";
++  q.answer = key.empty() ? Answer::NONE : s.answers.Of(key);
++  // (a question whose mode was never set gives way: the video it was for did not get it)
++  q.otherAsked = s.asked && s.asked->followed && s.asked->key != key;
++  const Decision decision = Decide(q);
++
++  RESOLUTION result = res;
++  if (decision.verdict != Verdict::NO)
++  {
++    // (one of each question, so that a change to it has the display asked; a choice made in it goes
++    // on from the one it was made for: sized, which is res but for native Dolby Vision; where the
++    // display is in it already, it stays in it)
++    const RESOLUTION doubled = CDisplaySettings::GetInstance().AddDoubled(
++        made, key, res, sizedRes, winSystem->GetGfxContext().GetVideoResolution());
++    if (doubled == RES_INVALID)
++    {
++      CLog::Log(LOGWARNING, "48 Hz: no more modes can be made while Kodi runs: Kodi's choice {} stays",
++                display.GetResolutionInfo(res).strMode);
++      return res;
++    }
++    s.keyOf[static_cast<int>(doubled)] = key;
++    if (decision.verdict == Verdict::ASK && !(s.asked && s.asked->key == key))
++      s.asked = Asked{key, false};
++    result = doubled;
++  }
++
++  // The log, for a video of 47.952 or 48 fps, once for each choice
++  if (Is48(fps) || Is47952(fps))
++  {
++    const std::string kodis = display.GetResolutionInfo(res).strMode;
++    std::string told;
++    if (decision.verdict == Verdict::NO)
++      told = StringUtils::Format("48 Hz (\"Try 48 Hz on this display\"): Kodi's choice{} stays: {}",
++                                 kodis.empty() ? "" : " " + kodis, decision.why);
++    else
++      told = StringUtils::Format(
++          "48 Hz (\"Try 48 Hz on this display\"): {}, made of the display's 24 Hz mode, instead of "
++          "Kodi's choice {}: {}{}",
++          made.strMode, kodis, decision.why,
++          nativeDV ? "; native Dolby Vision goes in no 48 Hz mode: the video goes without it, in the "
++                     "mode that it gets without it, as in a 48 Hz mode that the display announces"
++                   : "");
++    if (told != s.told)
++    {
++      s.told = told;
++      CLog::Log(LOGINFO, "{}", told);
++    }
++  }
++  return result;
++}
++
++void CMode48::Changed(RESOLUTION res, bool made)
++{
++  State& s = TheState();
++  std::unique_lock lock(s.lock);
++  const auto it = s.keyOf.find(static_cast<int>(res));
++  if (it == s.keyOf.end())
++    return;
++  const std::string key = it->second;
++  const bool ask = s.asked && s.asked->key == key;
++  if (!made)
++  {
++    CLog::Log(LOGWARNING,
++              "48 Hz: the change to the mode was not made: Kodi's own choice comes next, and the "
++              "mode is not tried again on this display at this size ({}) until the setting is "
++              "turned off and on",
++              key);
++    if (ask)
++      s.asked.reset();
++    ReadAnswers(s);
++    if (s.answers.Set(key, Answer::REFUSED))
++      WriteAnswers(s.answers);
++    return;
++  }
++  if (ask)
++  {
++    // (another change to the same mode, while its question is under way, joins it)
++    if (s.asked->followed)
++      return;
++    s.asked->followed = true;
++  }
++  const unsigned int forgets = s.forgets;
++  lock.unlock();
++  CServiceBroker::GetJobManager()->Submit([key, ask, forgets]() { Follow(key, ask, forgets); });
++}
++
++void CMode48::Forget()
++{
++  {
++    State& s = TheState();
++    std::unique_lock lock(s.lock);
++    s.answers.Forget();
++    s.read = true;
++    ++s.forgets;
++    s.asked.reset();
++    s.told.clear();
++    WriteAnswers(s.answers);
++  }
++  CLog::Log(LOGINFO, "48 Hz: \"Try 48 Hz on this display\" is off: every display's answer is "
++                     "forgotten");
++  // (a video in such a mode goes back to Kodi's own choice now)
++  GoBack("");
++}
++
++} // namespace KODI::WINDOWING::MODE48
+diff --git a/xbmc/windowing/Mode48Trial.h b/xbmc/windowing/Mode48Trial.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..28553cbb68672f5eb7dfca185bf975b98b88f26e
+--- /dev/null
++++ b/xbmc/windowing/Mode48Trial.h
+@@ -0,0 +1,74 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "windowing/Resolution.h"
++
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++namespace KODI::WINDOWING::MODE48
++{
++
++/*!
++ * \brief Hades: "Try 48 Hz on this display" in Kodi (Mode48.h, which has what is decided): the
++ *        display in use, its answers, the choice for a video and the question
++ *
++ * The answers are kept in special://profile/hades-48hz.txt.
++ */
++class CMode48
++{
++public:
++  //! The display in use is the one of this EDID (the window system, wherever it takes the display):
++  //! it is known by the SHA-256 of the EDID; empty: not known
++  static void SetDisplay(const std::vector<uint8_t>& edid);
++
++  /*!
++   * \brief The resolution for a video, at the end of Kodi's choice
++   *        (CResolutionUtils::ChooseBestResolution()): res, Kodi's choice, or the 48 Hz mode made for
++   *        it (CDisplaySettings::AddDoubled()), which stands in for res. With the setting off (its
++   *        default), res, and nothing else is read.
++   * \param sized gives the resolution whose size and rate the mode is made for: res, or, for native
++   *        Dolby Vision, the one that the video gets without it (Kodi's choice before the size of its
++   *        transport, CResolutionUtils::FindDVTransportResolution(), at the size that "Adjust display
++   *        resolution" gives it). Asked only with the setting on, for a video of 47.952 or 48 fps.
++   *        Native Dolby Vision goes in no 48 Hz mode (DVBRIDGE::IsTransportMode()): such a video gets
++   *        the 48 Hz mode that it gets without it, so that Dolby Vision never changes the cadence;
++   *        Kodi's choice goes on from it while the display is in the mode made
++   *        (CDisplaySettings::DoubledStart())
++   * \param nativeDV the video is for native Dolby Vision output (said in the log)
++   * \param hdr the video goes out with an HDR signal, or may (not known to be SDR)
++   * \param byOverride a refresh rate override of advancedsettings.xml chose res
++   * \param wholeMultipleKept res is the mode the display is in, kept as a whole-number multiple
++   */
++  static RESOLUTION Choose(RESOLUTION res,
++                           const std::function<RESOLUTION()>& sized,
++                           float fps,
++                           bool is3D,
++                           bool nativeDV,
++                           bool hdr,
++                           bool byOverride,
++                           bool wholeMultipleKept);
++
++  /*!
++   * \brief The change to res, a resolution made here, was made, or not
++   *        (CGraphicContext::SetVideoResolutionInternal()). Made: a job follows the mode to the
++   *        output (CWinSystemBase::DoubledModeOutcome()); where the driver refuses it, as where it was
++   *        not made, that counts as a refusal and Kodi's own choice comes back; once on the output,
++   *        the question opens, where it is due. Never blocks.
++   */
++  static void Changed(RESOLUTION res, bool made);
++
++  //! The setting was turned off: every answer goes, a question still open counts no more, and a video
++  //! in such a mode goes back to Kodi's own choice
++  static void Forget();
++};
++
++} // namespace KODI::WINDOWING::MODE48
+diff --git a/xbmc/windowing/Resolution.cpp b/xbmc/windowing/Resolution.cpp
+index eeb60d0bd1540654edf64d1aac5df8bd0dcd2cf1..d837f80867cba96e5fb1a269a6eca7137dfb2011 100644
+--- a/xbmc/windowing/Resolution.cpp
++++ b/xbmc/windowing/Resolution.cpp
+@@ -19,6 +19,7 @@
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ #include "windowing/ExactRateElsewhere.h"
++#include "windowing/Mode48Trial.h"
+ #include "windowing/VideoSizeMode.h"
+ #include "windowing/WinSystem.h"
+ #include "windowing/gbm/VrrVideo.h" // (Hades: pure, no GBM of its own)
+@@ -158,6 +159,26 @@ void AdjustToVideoSize(int width, int height, bool nativeDV, RESOLUTION& res)
+   res = taken;
+ }
+ 
++// Hades: "Try 48 Hz on this display" (windowing/Mode48Trial.h): the resolution that a video in
++// Kodi's choice res gets without native Dolby Vision, at the size that "Adjust display resolution"
++// gives it (AdjustToVideoSize(), without its log: that video is not played): the 48 Hz mode of a
++// native Dolby Vision video is the one that it gets without it
++RESOLUTION SizedWithoutDV(int width, int height, RESOLUTION res)
++{
++  namespace SIZE = KODI::WINDOWING::VIDEO_SIZE;
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (SIZE::NotLooked(settings->GetBool(SETTING_VIDEOPLAYER_HADESADJUSTRESOLUTION),
++                      CResolutionUtils::HasWhitelist(), false, width, height))
++    return res;
++  const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res);
++  const SIZE::Mode chosen{info.iScreenWidth, info.iScreenHeight, info.fRefreshRate,
++                          info.dwFlags & D3DPRESENTFLAG_MODEMASK};
++  std::vector<RESOLUTION> candidates;
++  const std::vector<SIZE::Mode> modes = DisplayModes(candidates);
++  const int place = SIZE::Choose(modes, chosen, width, height);
++  return place < 0 ? res : candidates[static_cast<size_t>(place)];
++}
++
+ } // namespace
+ 
+ EdgeInsets::EdgeInsets(float l, float t, float r, float b) : left(l), top(t), right(r), bottom(b)
+@@ -191,7 +212,12 @@ RESOLUTION CResolutionUtils::ChooseBestResolution(float fps,
+                                                  bool progressive,
+                                                  KODI::WINDOWING::WholeMultipleVideo video)
+ {
+-  RESOLUTION res = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
++  // (Hades: where the display is in a 48 Hz mode made for the video before, Kodi's choice goes on
++  // from the choice that it was made for, of its size: Kodi's own choice that it stood in for, or
++  // for native Dolby Vision, that choice without it (windowing/Mode48Trial.h), so that the same
++  // video chosen again gets the same mode)
++  RESOLUTION res = CDisplaySettings::GetInstance().DoubledStart(
++      CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution());
+   float weight = 0.0f;
+   g_wholeMultipleKept = RES_INVALID;
+ 
+@@ -223,14 +249,19 @@ RESOLUTION CResolutionUtils::ChooseBestResolution(float fps,
+     }
+   }
+ 
++  bool byOverride = true; // (Hades: for "Try 48 Hz on this display", below)
+   if (!FindResolutionFromOverride(fps, width, is3D, res, weight, false)) //find a refreshrate from overrides
+   {
+     if (!FindResolutionFromOverride(fps, width, is3D, res, weight, true)) //if that fails find it from a fallback
+     {
++      byOverride = false;
+       FindResolutionFromWhitelist(fps, width, height, is3D, progressive, nativeDV, video,
+                                   res); //find a refreshrate from whitelist
+     }
+   }
++  // (Hades: ... before the size of native Dolby Vision's transport, for "Try 48 Hz on this
++  // display", below)
++  const RESOLUTION beforeTransport = res;
+ 
+ #ifdef HAVE_DVBRIDGE
+   // Kodi's choice above is exactly the one for any other stream. Native Dolby Vision output needs
+@@ -290,6 +321,21 @@ RESOLUTION CResolutionUtils::ChooseBestResolution(float fps,
+     }
+   }
+ 
++  // Hades: "Try 48 Hz on this display" (expert, off by default): for a video of 47.952 or 48 fps
++  // in 2D, a 48 Hz mode made of the display's own 24 Hz mode in place of Kodi's whole choice,
++  // where the display announces none (windowing/Mode48Trial.h). Off, res as it is. Never where
++  // VRR took the video (above), nor in place of a mode kept as a whole-number multiple or chosen
++  // by an override. Native Dolby Vision goes in no 48 Hz mode (DVBRIDGE::IsTransportMode()), as
++  // in one that the display announces: such a video is decided in the mode that it gets without
++  // Dolby Vision (Kodi's choice before its transport, at the size that "Adjust display resolution"
++  // gives it), and gets the same 48 Hz mode as without it (Dolby Vision never changes the cadence).
++  res = KODI::WINDOWING::MODE48::CMode48::Choose(
++      res,
++      [res, beforeTransport, nativeDV, width, height]
++      { return nativeDV ? SizedWithoutDV(width, height, beforeTransport) : res; },
++      fps, is3D, nativeDV, video != KODI::WINDOWING::WholeMultipleVideo::SDR, byOverride,
++      WholeMultipleKept() != RES_INVALID);
++
+   CLog::Log(LOGINFO, "Display resolution ADJUST : {} ({}) (weight: {:.3f})",
+             CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res).strMode, res, weight);
+   return res;
+diff --git a/xbmc/windowing/Resolution.h b/xbmc/windowing/Resolution.h
+index aa186f79ce2d5189ed63c33d18e7a6fda0de24f5..879cb76a695d219ae0509e2d2798d83327d286d2 100644
+--- a/xbmc/windowing/Resolution.h
++++ b/xbmc/windowing/Resolution.h
+@@ -26,6 +26,10 @@ enum RESOLUTION
+   RES_WINDOW         = 15,
+   RES_DESKTOP        = 16,          // Desktop resolution
+   RES_CUSTOM         = 16 + 1,      // First additional resolution
++  //! Hades: the first place of a resolution made for a video (CDisplaySettings::AddDoubled(),
++  //! windowing/Mode48.h), after every place of the list; here also so that the enum holds the
++  //! places from it on
++  RES_HADES_DOUBLED  = 0x48000,
+ };
+ 
+ struct OVERSCAN
+@@ -115,6 +119,10 @@ struct RESOLUTION_INFO
+   //!< Resolution ID
+   std::string strId;
+ 
++  //! Hades: what a 48 Hz mode made for a video is made of ("Try 48 Hz on this display",
++  //! MODE48::DoubledFrom()); it has no strId, as it is no mode of the list. Empty for any other.
++  std::string strDoubledFrom;
++
+ public:
+   RESOLUTION_INFO(int width = 1280, int height = 720, float aspect = 0, const std::string &mode = "");
+   float DisplayRatio() const;
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index d3c494f5a74aff33fad9fba3ff70bd3f0a4d9458..f15abbf3af70ae9300863e887290be1e0b58ad9a 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -158,6 +158,17 @@ public:
+   //! \brief Hades: the pixel clock of the mode of a resolution, in kHz; 0 where it is not known
+   //! ("Adjust display resolution", windowing/VideoSizeMode.h). Any thread.
+   virtual int64_t ResolutionClockKHz(RESOLUTION res) const { return 0; }
++  //! \brief Hades: "Try 48 Hz on this display" (windowing/Mode48Trial.h): the resolution of the
++  //! 48 Hz mode (with ntsc, 47.952 Hz) made of the display's own mode of base, a 24 Hz mode of
++  //! CTA-861, with what it is made of in strDoubledFrom and no strId; false where none can be
++  //! made (by default). Any thread.
++  virtual bool DoubledMode(RESOLUTION base, bool ntsc, RESOLUTION_INFO& made) const
++  {
++    return false;
++  }
++  //! \brief Hades: what became of the mode made last that was set (MODE48::OUTCOME_*): not known
++  //! yet, on the output, or refused by the driver. Any thread.
++  virtual int DoubledModeOutcome() const { return 0; }
+   //! \brief Hades: what the output and the display allow of a mode for a video: the display's VRR
+   //! range and the driver's rules for it, and the floor and ceiling of the pixel clock that its link
+   //! puts (VIDEO_SIZE::VrrLink: nothing known by default). Any thread.
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 609f192802d24647d8a36210c088ad592564da13..5e2c70f69aefc8163729521ce3bc51525c3dde45 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -74,6 +74,8 @@
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
++#include "windowing/Mode48.h"
++#include "windowing/Mode48Trial.h"
+ #include "windowing/gbm/DVPlusModeStart.h"
+ #include "windowing/gbm/HdmiVrrOff.h"
+ #include "windowing/gbm/RgbRange.h"
+@@ -346,6 +348,8 @@ bool CWinSystemGbm::InitWindowSystem()
+     // (Hades: ... and the latencies it declares, for the lip sync with the sound on another
+     // output: KODI::UTILS::ChooseLipSync())
+     UTILS::CDrivenDisplayLatency::Set(UTILS::DeclaredLatencyOfEdid(edid));
++    // (Hades: ... and which display it is, for "Try 48 Hz on this display": MODE48::CMode48)
++    KODI::WINDOWING::MODE48::CMode48::SetDisplay(edid);
+     // (Hades: ... and on which output, for the CEC adapter of that output)
+     UTILS::CDrivenOutput::Set(DrivenOutputOf(m_DRM.get(), connector));
+   }
+@@ -3226,6 +3230,8 @@ bool CWinSystemGbm::AdoptDisplayEdid(const std::vector<uint8_t>& edid,
+     // (Hades: ... and the latencies it declares, for the lip sync with the sound on another
+     // output: KODI::UTILS::ChooseLipSync())
+     UTILS::CDrivenDisplayLatency::Set(UTILS::DeclaredLatencyOfEdid(edid));
++    // (Hades: ... and which display it is, for "Try 48 Hz on this display": MODE48::CMode48)
++    KODI::WINDOWING::MODE48::CMode48::SetDisplay(edid);
+     // (Hades: ... and on which output, for the CEC adapter of that output)
+     UTILS::CDrivenOutput::Set(DrivenOutputOf(m_DRM.get(), connector));
+   }
+@@ -5131,6 +5137,8 @@ void CWinSystemGbm::AdoptOutput()
+     // (Hades: ... and the latencies it declares, for the lip sync with the sound on another
+     // output: KODI::UTILS::ChooseLipSync())
+     UTILS::CDrivenDisplayLatency::Set(UTILS::DeclaredLatencyOfEdid(edid));
++    // (Hades: ... and which display it is, for "Try 48 Hz on this display": MODE48::CMode48)
++    KODI::WINDOWING::MODE48::CMode48::SetDisplay(edid);
+     // (Hades: ... and on which output, for the CEC adapter of that output)
+     UTILS::CDrivenOutput::Set(DrivenOutputOf(m_DRM.get(), connector));
+   }
+@@ -5787,6 +5795,38 @@ int64_t CWinSystemGbm::ResolutionClockKHz(RESOLUTION res) const
+   return mode.clock;
+ }
+ 
++bool CWinSystemGbm::DoubledMode(RESOLUTION base, bool ntsc, RESOLUTION_INFO& made) const
++{
++  // (the 24 Hz mode is the one at the place its strId says among the connector's, as
++  // ResolutionClockKHz() reads it)
++  if (!m_DRM || base < RES_DESKTOP || CDisplaySettings::IsDoubled(base))
++    return false;
++  const RESOLUTION_INFO info = CDisplaySettings::GetInstance().GetResolutionInfo(base);
++  if (info.strId.empty())
++    return false;
++  char* end = nullptr;
++  const long place = std::strtol(info.strId.c_str(), &end, 10);
++  if (!end || *end != '\0' || place < 0 || place > 4096)
++    return false;
++  RESOLUTION_INFO mode;
++  if (!m_DRM->DoubledModeInfo(static_cast<int>(place), ntsc, mode) ||
++      mode.iScreenWidth != info.iScreenWidth || mode.iScreenHeight != info.iScreenHeight)
++    return false;
++  // The resolution of the 24 Hz mode (its calibration, its size for the GUI), at the rate of the
++  // mode made of it, which is in no list
++  made = info;
++  made.fRefreshRate = mode.fRefreshRate;
++  made.strMode = mode.strMode;
++  made.strId.clear();
++  made.strDoubledFrom = mode.strDoubledFrom;
++  return true;
++}
++
++int CWinSystemGbm::DoubledModeOutcome() const
++{
++  return m_DRM ? m_DRM->DoubledModeOutcome() : KODI::WINDOWING::MODE48::OUTCOME_PENDING;
++}
++
+ KODI::WINDOWING::VIDEO_SIZE::VrrLink CWinSystemGbm::VideoModeLink() const
+ {
+   namespace SIZE = KODI::WINDOWING::VIDEO_SIZE;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 931c7d08895f25306b49c1c3ec2393bf4c17aff9..01a91134ee06d9e56b46d52f238271eabe4dfaf7 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -355,6 +355,8 @@ public:
+   void EndVideoAtOwnRate() override;
+   void ForgetVideoAtOwnRate() override;
+   int64_t ResolutionClockKHz(RESOLUTION res) const override;
++  bool DoubledMode(RESOLUTION base, bool ntsc, RESOLUTION_INFO& made) const override;
++  int DoubledModeOutcome() const override;
+   KODI::WINDOWING::VIDEO_SIZE::VrrLink VideoModeLink() const override;
+   std::string ScreenModeFor(const std::string& setting) override;
+   void ScreenModeChosen(const std::string& mode) override;
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index 9fd7735d49f790cd571a05719034e2385549effc..df4d02a32ed040747628511b86a4561e03a027a8 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -770,6 +770,10 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   // Hades: the request assembled with a modeset carried the selected mode in MODE_ID; the one
+   // before it, which a refused test fell back to, left the mode as it was
+   m_committedMode.Accepted((flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0 && !fellBack, m_mode);
++  // Hades: ... a 48 Hz mode made for a video is on the output ("Try 48 Hz on this display"),
++  // whichever commit carried it (one that a change of mode was held for, too)
++  if ((flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0 && !fellBack)
++    DoubledModeShown(true);
+   // Hades: when a change of mode went out (FRL_MODE_CHANGE::Fallback())
+   if (modeset && !fellBack)
+     m_lastModesetAt = std::chrono::steady_clock::now();
+@@ -1643,6 +1647,13 @@ void CDRMAtomic::SettleModeset(bool accepted, CModesetRetry::Clock::time_point n
+     case CModesetRetry::Outcome::NONE:
+       break;
+   }
++  // Hades: what became of a 48 Hz mode made for a video ("Try 48 Hz on this display"): on the
++  // output, or refused past the quick retries (a refusal that the next frames take back is none)
++  if (outcome == CModesetRetry::Outcome::TAKEN)
++    DoubledModeShown(true);
++  else if (outcome == CModesetRetry::Outcome::GIVEN_UP ||
++           (outcome == CModesetRetry::Outcome::AGAIN && refusals > CModesetRetry::QUICK))
++    DoubledModeShown(false);
+ }
+ 
+ bool CDRMAtomic::InitDrm()
+diff --git a/xbmc/windowing/gbm/drm/DRMLegacy.cpp b/xbmc/windowing/gbm/drm/DRMLegacy.cpp
+index 82c2f769081f733c8cb1b6728a1ddfc0235ab99b..b48e09cc1a2dbad791b5393b8e50756960ddf87a 100644
+--- a/xbmc/windowing/gbm/drm/DRMLegacy.cpp
++++ b/xbmc/windowing/gbm/drm/DRMLegacy.cpp
+@@ -39,12 +39,16 @@ bool CDRMLegacy::SetVideoMode(const RESOLUTION_INFO& res, struct gbm_bo* bo)
+     CLog::LogF(LOGERROR, "failed to set crtc mode: {}x{}{} @ {} Hz", m_mode->hdisplay,
+                m_mode->vdisplay, m_mode->flags & DRM_MODE_FLAG_INTERLACE ? "i" : "",
+                m_mode->vrefresh);
++    // (Hades: a 48 Hz mode made for a video was refused: "Try 48 Hz on this display")
++    DoubledModeShown(false);
+ 
+     return false;
+   }
+ 
+   CLog::LogF(LOGDEBUG, "set crtc mode: {}x{}{} @ {} Hz", m_mode->hdisplay, m_mode->vdisplay,
+              m_mode->flags & DRM_MODE_FLAG_INTERLACE ? "i" : "", m_mode->vrefresh);
++  // (Hades: ... a 48 Hz mode made for a video is on the output: "Try 48 Hz on this display")
++  DoubledModeShown(true);
+ 
+   return true;
+ }
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+index 31118fe04f60237cb127a152eb99d7960a1e645f..d8faadcf2a47cd16e9afb14066424c344b143175 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -23,6 +23,7 @@
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
++#include "windowing/Mode48.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -373,6 +374,36 @@ CDRMUtils::~CDRMUtils()
+   DestroyDrm();
+ }
+ 
++namespace
++{
++// Hades: "Try 48 Hz on this display" (windowing/Mode48.h): the 48 Hz mode (with ntsc, 47.952 Hz)
++// made of a 24 Hz mode of CTA-861, the same timing at twice its clock
++bool MakeDoubled(const drmModeModeInfo& base, bool ntsc, drmModeModeInfo& made)
++{
++  using namespace KODI::WINDOWING;
++  MODE48::Timing timing;
++  timing.clock = static_cast<int>(base.clock);
++  timing.hdisplay = base.hdisplay;
++  timing.hsyncStart = base.hsync_start;
++  timing.hsyncEnd = base.hsync_end;
++  timing.htotal = base.htotal;
++  timing.vdisplay = base.vdisplay;
++  timing.vsyncStart = base.vsync_start;
++  timing.vsyncEnd = base.vsync_end;
++  timing.vtotal = base.vtotal;
++  timing.flags = base.flags;
++  const std::optional<MODE48::Timing> doubled = MODE48::Doubled(timing, ntsc);
++  if (!doubled)
++    return false;
++  made = base;
++  made.clock = static_cast<uint32_t>(doubled->clock);
++  // (rounded, as the kernel gives the 1/1.001 variant of a mode: drm_mode_vrefresh())
++  made.vrefresh = 48;
++  made.type = DRM_MODE_TYPE_USERDEF;
++  return true;
++}
++} // namespace
++
+ bool CDRMUtils::SetMode(const RESOLUTION_INFO& res)
+ {
+   // Hades: CheckConnector() may read the connector again; of what was read before, what can no
+@@ -385,7 +416,32 @@ bool CDRMUtils::SetMode(const RESOLUTION_INFO& res)
+     return false;
+   }
+ 
+-  m_mode = m_connector->GetModeForIndex(std::atoi(res.strId.c_str()));
++  // Hades: a 48 Hz mode made for a video ("Try 48 Hz on this display"), which is in no list: made
++  // again of the 24 Hz mode it was made of, which must still be at its place
++  if (!res.strDoubledFrom.empty())
++  {
++    int place = -1;
++    int clock = 0;
++    bool ntsc = false;
++    drmModeModeInfo* slot = m_mode == &m_doubled[0] ? &m_doubled[1] : &m_doubled[0];
++    const drmModeModeInfo* base = nullptr;
++    if (KODI::WINDOWING::MODE48::ParseDoubledFrom(res.strDoubledFrom, place, clock, ntsc) &&
++        place < m_connector->GetModesCount())
++      base = m_connector->GetModeForIndex(place);
++    if (!base || static_cast<int>(base->clock) != clock || base->hdisplay != res.iScreenWidth ||
++        base->vdisplay != res.iScreenHeight || !MakeDoubled(*base, ntsc, *slot))
++    {
++      CLog::LogF(LOGERROR, "the 48 Hz mode {} cannot be made: the mode it was made of is no "
++                           "longer at its place ({})",
++                 res.strMode, res.strDoubledFrom);
++      m_connector->ForgetBefore({was});
++      return false;
++    }
++    m_mode = slot;
++    m_doubledOutcome.store(KODI::WINDOWING::MODE48::OUTCOME_PENDING, std::memory_order_release);
++  }
++  else
++    m_mode = m_connector->GetModeForIndex(std::atoi(res.strId.c_str()));
+   m_width = res.iWidth;
+   m_height = res.iHeight;
+   m_connector->ForgetBefore({was, m_mode});
+@@ -398,6 +454,12 @@ bool CDRMUtils::SetMode(const RESOLUTION_INFO& res)
+ 
+ void CDRMUtils::ReselectMode(const drmModeModeInfo* mode)
+ {
++  // (Hades: a 48 Hz mode made for a video is in no read of the connector: SetMode())
++  if (mode && (mode == &m_doubled[0] || mode == &m_doubled[1]))
++  {
++    m_mode = mode == &m_doubled[0] ? &m_doubled[0] : &m_doubled[1];
++    return;
++  }
+   for (int i = 0; m_connector && mode && i < m_connector->GetModesCount(); i++)
+   {
+     if (m_connector->GetModeForIndex(i) == mode)
+@@ -408,6 +470,31 @@ void CDRMUtils::ReselectMode(const drmModeModeInfo* mode)
+   }
+ }
+ 
++bool CDRMUtils::DoubledModeInfo(int place, bool ntsc, RESOLUTION_INFO& info)
++{
++  const std::vector<drmModeModeInfo> modes = GetConnectorModes();
++  if (place < 0 || place >= static_cast<int>(modes.size()))
++    return false;
++  drmModeModeInfo made;
++  if (!MakeDoubled(modes[static_cast<size_t>(place)], ntsc, made))
++    return false;
++  info = GetResolutionInfo(&made);
++  info.strDoubledFrom = KODI::WINDOWING::MODE48::DoubledFrom(
++      place, static_cast<int>(modes[static_cast<size_t>(place)].clock), ntsc);
++  return true;
++}
++
++void CDRMUtils::DoubledModeShown(bool shown)
++{
++  if (m_mode != &m_doubled[0] && m_mode != &m_doubled[1])
++    return;
++  int pending = KODI::WINDOWING::MODE48::OUTCOME_PENDING;
++  m_doubledOutcome.compare_exchange_strong(
++      pending, shown ? KODI::WINDOWING::MODE48::OUTCOME_SHOWN
++                     : KODI::WINDOWING::MODE48::OUTCOME_REFUSED,
++      std::memory_order_acq_rel);
++}
++
+ std::vector<drmModeModeInfo> CDRMUtils::GetConnectorModes() const
+ {
+   std::vector<drmModeModeInfo> modes;
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
+index 15cd49a77284326b8beecd4b2b6aaa618d7f4987..81c719d78cb62ce2c53163e8e1638955692140ea 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -135,6 +135,16 @@ public:
+   //! Hades: select again a mode of the connector that GetSelectedMode() gave, of the size of the
+   //! one selected now (after a SetMode() whose change of mode did not happen)
+   void ReselectMode(const drmModeModeInfo* mode);
++  /*!
++   * \brief Hades: the resolution of the 48 Hz mode (with ntsc, 47.952 Hz) made of the mode at a
++   *        place of the connector, a 24 Hz mode of CTA-861 ("Try 48 Hz on this display",
++   *        windowing/Mode48.h): its strDoubledFrom says what SetMode() makes it of again, and it
++   *        has no strId. False where the mode at that place makes none. Any thread.
++   */
++  bool DoubledModeInfo(int place, bool ntsc, RESOLUTION_INFO& info);
++  //! Hades: what became of the 48 Hz mode that SetMode() selected last (MODE48::OUTCOME_*).
++  //! Any thread.
++  int DoubledModeOutcome() const { return m_doubledOutcome.load(std::memory_order_acquire); }
+   //! Hades: the modes of the connector in use as Kodi read them: its resolutions are made of them
+   //! (GetModes(), the place of a mode among them is the strId of its resolution)
+   std::vector<drmModeModeInfo> GetConnectorModes() const;
+@@ -505,6 +515,15 @@ protected:
+   CDRMPlane* m_video_plane{nullptr};
+   CDRMPlane* m_gui_plane{nullptr};
+   drmModeModeInfo* m_mode = nullptr;
++  //! Hades: the 48 Hz modes that SetMode() makes for a video ("Try 48 Hz on this display",
++  //! windowing/Mode48.h), which are in no read of the connector: two, so that the one selected
++  //! before stays as it was for ReselectMode()
++  drmModeModeInfo m_doubled[2]{};
++  //! Hades: what became of the one selected last (MODE48::OUTCOME_*): DoubledModeShown()
++  std::atomic<int> m_doubledOutcome{0};
++  //! Hades: the selected mode, where it is a 48 Hz mode made for a video, is on the output
++  //! (shown) or the driver refused it: the first of the two counts (DoubledModeOutcome())
++  void DoubledModeShown(bool shown);
+ 
+   int m_width = 0;
+   int m_height = 0;

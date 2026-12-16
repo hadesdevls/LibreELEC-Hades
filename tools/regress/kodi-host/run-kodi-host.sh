@@ -2773,4 +2773,66 @@ stage_m9() {
 }
 STAGES="$STAGES m9"
 
+# (2.0) "Try 48 Hz on this display" (expert, off): windowing/Mode48.h against the 48 Hz timings of the tables of CTA-861
+# of Linux (mode48/mode48_test.cpp); Kodi's choice of the tree for each display of inputs-kodi-host.tsv and for the
+# synthetic ones that mode48/kernel_modes.py writes, with the modes that Linux gives Kodi of each EDID: with the setting
+# off, from the start and after every mode that it makes was made, each choice and its log as those of the code before
+# the setting (mode48/prep.py takes it out of the tree, built once for the stage), and on, as its rules give, with the
+# question (mode48/mode48_choice.cpp, mode48/choice.sh); where Kodi takes it, in the source (mode48/mode48_src.py); and
+# their mutants (among them, one for each other place that walks the modes)
+mode48_kernel() { # the tables of Linux and the modes of each EDID, into $RG_W/mode48-k
+  local lx args
+  lx=$(ls -d "$REGRESS_LE_BUILD"/build/linux-[0-9]* 2> /dev/null | sort | tail -n 1)
+  [ -f "$lx/drivers/gpu/drm/drm_edid.c" ] || { echo "no Linux source in $REGRESS_LE_BUILD"; return 1; }
+  args=$(awk -F'\t' -v d="$IN" '$1 !~ /^#/ && $3 ~ /^edid\// {n = $3; sub(/^edid\//, "", n); sub(/\.bin$/, "", n)
+    printf "%s=%s/%s ", n, d, $3}' $H/inputs-kodi-host.tsv)
+  rg_fresh "$RG_W/mode48-k"
+  # shellcheck disable=SC2086
+  $RG_PY $H/mode48/kernel_modes.py "$lx" "$RG_W/mode48-k" $args
+}
+mode48_build() { # <before|now> <tree> <dir>: Kodi's choice, of the code before the setting or of the tree
+  local def="" extra=""
+  [ "$1" = now ] && { def=-DMODE48_NOW; extra=$3/now/Mode48Trial.cpp; }
+  # (the code of the tree is built as Kodi's is, without -Werror; the test's own files have no warning)
+  $RG_PY $H/mode48/prep.py "$2" "$3/$1" "$1" &&
+    $CXX $SAN $def -DHAVE_DVBRIDGE -DFMT_HEADER_ONLY -isystem "$FMT" -I "$3/$1/inc" -I "$3/$1" -I $H/mode48 \
+      -I "$RG_W/mode48-k" -I "$2/xbmc" $H/mode48/mode48_choice.cpp "$3/$1/Resolution.cpp" "$3/$1/extracted.cpp" \
+      $extra -o "$3/$1/t"
+}
+eval "build_before_mode48() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    mode48) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -I "$2/xbmc" -I "$RG_W/mode48-k" $H/mode48/mode48_test.cpp \
+              -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
+    mode48_choice) mkdir -p "$3" && mode48_build now "$2" "$3" > "$3/build.log" 2>&1 < /dev/null ;;
+    mode48_src) mkdir -p "$3" && cp $H/mode48/mode48_src.py "$3/t" ;;
+    *) build_before_mode48 "$@" ;;
+  esac
+}
+eval "run_before_mode48() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    mode48) "$3/t" ;;
+    mode48_choice) timeout 3600 bash $H/mode48/choice.sh "$RG_W/mode48-before/before.txt" "$3/now" "$2" ;;
+    mode48_src) $RG_PY "$3/t" "$2" $H/mode48/mode48_choice.cpp ;;
+    *) run_before_mode48 "$@" ;;
+  esac
+}
+stage_mode48() {
+  inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
+  FMT=$(ls -d "$REGRESS_LE_BUILD"/build/libfmt-*/include 2> /dev/null | sort | tail -n 1)
+  [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
+  mode48_kernel > "$RG_W/logs/mode48-kernel.log" 2>&1 ||
+    rg_fail "the modes of Linux: $(tail -n 1 "$RG_W/logs/mode48-kernel.log" | cut -c1-160)"
+  rg_fresh "$RG_W/mode48-before"
+  { mode48_build before "$KT" "$RG_W/mode48-before" &&
+      "$RG_W/mode48-before/before/t" "$KT" off "$RG_W/mode48-before/before.txt"; } > "$RG_W/logs/mode48-before.log" 2>&1 ||
+    rg_fail "the choices of the code before the setting: $(grep -a -m1 -E 'error|FAIL' "$RG_W/logs/mode48-before.log" | cut -c1-160)"
+  check mode48 mode48_src mode48_choice
+  grep -a -e '^off' -e '^on-' -e '^flow' -e '^PASSED' $RG_W/logs/mode48_choice.log || true
+  mutants mode48 mode48_src mode48_choice
+  mutants_clean
+}
+STAGES="$STAGES mode48"
+
 rg_main "$STAGES" "$@"

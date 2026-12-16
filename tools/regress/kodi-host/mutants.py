@@ -5962,3 +5962,244 @@ MUTANTS += [
       [('MathUtils::FloatEquals(now.fRefreshRate, fps * 2, 0.01f))', 'MathUtils::FloatEquals(now.fRefreshRate, fps, 0.01f))')],
       {'m9_src': 2}),
 ]
+
+# (2.0) "Try 48 Hz on this display": the rules of windowing/Mode48.h (mode48/mode48_test.cpp), Kodi's choice of the tree
+# with the setting off and on (mode48/mode48_choice.cpp: one FAIL line for each kind of check that fails, and one for
+# each run, so any number), and where Kodi takes it, in the source (mode48/mode48_src.py: a FAIL line for each check,
+# and its last line). The other places that walk the modes are each given the modes made, as a loop that met them
+# would: the test must see it in Kodi's choice, or in the source where the test does not take that code
+T6_M48 = 'xbmc/windowing/Mode48.h'
+T6_TRIAL = 'xbmc/windowing/Mode48Trial.cpp'
+T6_RES = 'xbmc/windowing/Resolution.cpp'
+T6_GC = 'xbmc/windowing/GraphicContext.cpp'
+T6_DS = 'xbmc/settings/DisplaySettings.cpp'
+T6_GBM = 'xbmc/windowing/gbm/WinSystemGbm.cpp'
+T6_DRM = 'xbmc/windowing/gbm/drm/DRMUtils.cpp'
+T6_ATOMIC = 'xbmc/windowing/gbm/drm/DRMAtomic.cpp'
+T6_LEGACY = 'xbmc/windowing/gbm/drm/DRMLegacy.cpp'
+# the places of the modes made that live, as a loop would meet them (each one made has what it is made of)
+T6_MADE = ('for (int made = RES_HADES_DOUBLED; !CDisplaySettings::GetInstance().GetResolutionInfo('
+           'static_cast<RESOLUTION>(made)).strDoubledFrom.empty(); ++made) '
+           'if (CDisplaySettings::GetInstance().IsLiveDoubled(static_cast<RESOLUTION>(made)))')
+T6_SIZE_MODES = (
+    '  std::vector<SIZE::Mode> modes = DisplayModes(candidates);\n'
+    '  ' + T6_MADE + ' {\n'
+    '    const RESOLUTION_INFO i = gfx.GetResInfo(static_cast<RESOLUTION>(made));\n'
+    '    candidates.push_back(static_cast<RESOLUTION>(made));\n'
+    '    modes.push_back({i.iScreenWidth, i.iScreenHeight, i.fRefreshRate, i.dwFlags & D3DPRESENTFLAG_MODEMASK, 0});\n'
+    '  }\n')
+MUTANTS += [
+    # Mode48.h: what a 24 Hz mode makes
+    m('mode48-not-cta-861', T6_M48, [('  if (!cta)\n    return std::nullopt;\n', '')], {'mode48': '-'}),
+    m('mode48-ntsc-clock-cut-down', T6_M48,
+      [('(static_cast<int64_t>(doubled.clock) * 1000 + 500) / 1001', '(static_cast<int64_t>(doubled.clock) * 1000) / 1001')],
+      {'mode48': '-', 'pieces': 1}),
+    m('mode48-any-divisor-read', T6_M48, [('(divisor != 1000 && divisor != 1001))', 'divisor == 0)')], {'mode48': '-'}),
+    # Decide(): each rule taken out
+    m('mode48-off-looked-at', T6_M48, [('  if (!q.setting)\n    return {Verdict::NO, "off"};\n', '')], {'mode48': '-'}),
+    m('mode48-any-frame-rate', T6_M48,
+      [('  if (!Is48(q.fps) && !Is47952(q.fps))\n    return {Verdict::NO, "the video is not of 47.952 or 48 fps"};\n', '')],
+      {'mode48': '-'}),
+    m('mode48-3d-given-one', T6_M48, [('  if (q.is3D)\n', '  if (false)\n')], {'mode48': '-'}),
+    m('mode48-override-replaced', T6_M48, [('  if (q.byOverride)\n', '  if (false)\n')], {'mode48': '-'}),
+    m('mode48-whole-multiple-kept-replaced', T6_M48, [('  if (q.wholeMultipleKept)\n', '  if (false)\n')],
+      {'mode48': '-'}),
+    m('mode48-not-progressive-given-one', T6_M48, [('  if (!q.progressive2D)\n', '  if (false)\n')], {'mode48': '-'}),
+    m('mode48-same-number-of-times-replaced', T6_M48,
+      [('    if (whole >= 1.0f && std::fabs(times - whole) < 0.001f)\n', '    if (false)\n')], {'mode48': '-'}),
+    m('mode48-announced-replaced', T6_M48, [('  if (q.announced)\n', '  if (false)\n')], {'mode48': '-'}),
+    m('mode48-without-a-24-hz-mode', T6_M48, [('  if (!q.base)\n', '  if (false)\n')], {'mode48': '-'}),
+    m('mode48-unknown-display-asked', T6_M48, [('  if (!q.known)\n', '  if (false)\n')], {'mode48': '-'}),
+    m('mode48-refused-asked-again', T6_M48, [('  if (q.answer == Answer::REFUSED)\n', '  if (false)\n')],
+      {'mode48': '-'}),
+    m('mode48-kept-asked-again', T6_M48, [('  if (q.answer == Answer::KEPT)\n', '  if (false)\n')], {'mode48': '-'}),
+    m('mode48-two-questions', T6_M48, [('  if (q.otherAsked)\n', '  if (false)\n')], {'mode48': '-'}),
+    # the answers
+    m('mode48-one-answer-for-sdr-and-hdr', T6_M48, [('(hdr ? "/HDR" : "/SDR")', '"/SDR"')], {'mode48': '-'}),
+    m('mode48-answers-not-forgotten', T6_M48, [('    m_answers.clear();\n    return any;\n', '    return any;\n')],
+      {'mode48': '-'}),
+    # the modes made
+    m('mode48-made-again-elsewhere', T6_M48,
+      [('      if (m_made[i].generation == m_generation && m_made[i].identity == identity &&\n',
+        '      if (false && m_made[i].identity == identity &&\n')],
+      {'mode48': '-'}),
+    m('mode48-stale-live', T6_M48, [('    return e && e->generation == m_generation;\n', '    return e != nullptr;\n')],
+      {'mode48': '-'}),
+    m('mode48-made-without-end', T6_M48, [('    if (m_made.size() >= MAX_DOUBLED)\n      return -1;\n', '')],
+      {'mode48': '-'}),
+    m('mode48-made-in-the-places-of-the-list', T6_M48,
+      [('inline constexpr int FIRST_DOUBLED = 0x48000;', 'inline constexpr int FIRST_DOUBLED = 0x480;')],
+      {'mode48': '-', 'mode48_choice': 'static'}),
+    # (and a native Dolby Vision video chosen again from inside its mode gets another)
+    m('mode48-goes-on-from-kodis-own', T6_M48, [('    return e ? e->start : res;\n', '    return e ? e->fallback : res;\n')],
+      {'mode48': '-', 'mode48_choice': '-'}),
+
+    # Kodi's choice: CMode48::Choose() and where ChooseBestResolution() calls it
+    m('mode48-off-looks-on', T6_TRIAL, [('  if (!q.setting)\n    return res;\n', '')], {'mode48_choice': '-'}),
+    m('mode48-whitelist-not-looked-at', T6_TRIAL,
+      [('    if (whitelist.empty())\n      candidates = all;\n', '    if (true)\n      candidates = all;\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-announced-not-looked-at', T6_TRIAL, [('        q.announced = true;\n', '        q.announced = false;\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-ntsc-made-at-48', T6_TRIAL,
+      [('winSystem->DoubledMode(r, !Is48(fps), made)', 'winSystem->DoubledMode(r, false, made)')],
+      {'mode48_choice': '-'}),
+    m('mode48-first-24-hz-mode-only', T6_TRIAL,
+      [(' &&\n          winSystem->DoubledMode(r, !Is48(fps), made))\n      {\n        q.base = true;\n',
+        ')\n      {\n        q.base = winSystem->DoubledMode(r, !Is48(fps), made);\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-3d-given-one-in-kodi', T6_TRIAL, [('  q.is3D = is3D;\n', '  q.is3D = false;\n')], {'mode48_choice': '-'}),
+    m('mode48-dv-made-at-its-transport', T6_RES,
+      [('      { return nativeDV ? SizedWithoutDV(width, height, beforeTransport) : res; },\n', '      { return res; },\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-override-replaced-in-kodi', T6_RES,
+      [('  bool byOverride = true; // (Hades', '  bool byOverride = false; // (Hades')], {'mode48_choice': '-'}),
+    m('mode48-hdr-asked-as-sdr', T6_RES,
+      [('video != KODI::WINDOWING::WholeMultipleVideo::SDR, byOverride', 'false, byOverride')], {'mode48_choice': '-'}),
+    # the places that walk the modes (whole-number multiples: Kodi's choice goes on from the mode made itself)
+    m('mode48-whole-multiples-from-the-mode-made', T6_RES,
+      [('  RESOLUTION res = CDisplaySettings::GetInstance().DoubledStart(\n'
+        '      CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution());\n',
+        '  RESOLUTION res = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-vrr-of-video-meets-made', T6_RES,
+      [('  const std::vector<SIZE::Mode> modes = DisplayModes(candidates);\n  const SIZE::VrrLink link',
+        T6_SIZE_MODES + '  const SIZE::VrrLink link')],
+      {'mode48_choice': '-'}),
+    m('mode48-adjust-meets-made', T6_RES,
+      [('  const std::vector<SIZE::Mode> modes = DisplayModes(candidates);\n'
+        '  const int place = SIZE::Choose(modes, chosen, width, height);\n  if (place < 0)\n',
+        T6_SIZE_MODES + '  const int place = SIZE::Choose(modes, chosen, width, height);\n  if (place < 0)\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-exact-rate-elsewhere-meets-made', T6_RES,
+      [('  gfx.GetAllowedResolutions(candidates);\n  std::vector<EXACT::Mode> modes;\n',
+        '  gfx.GetAllowedResolutions(candidates);\n  ' + T6_MADE + ' candidates.push_back(static_cast<RESOLUTION>(made));\n'
+        '  std::vector<EXACT::Mode> modes;\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-default-whitelist-meets-made', T6_RES,
+      [('    CServiceBroker::GetWinSystem()->GetGfxContext().GetAllowedResolutions(candidates);\n'
+        '    for (const auto& c : candidates)\n',
+        '    CServiceBroker::GetWinSystem()->GetGfxContext().GetAllowedResolutions(candidates);\n'
+        '    ' + T6_MADE + ' candidates.push_back(static_cast<RESOLUTION>(made));\n'
+        '    for (const auto& c : candidates)\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-override-meets-made', T6_RES,
+      [('    for (size_t j = (int)RES_DESKTOP; j < CDisplaySettings::GetInstance().ResolutionInfoSize(); j++)\n',
+        '    for (size_t j = (int)RES_DESKTOP; j < CDisplaySettings::GetInstance().ResolutionInfoSize() ||\n'
+        '         !CDisplaySettings::GetInstance().GetResolutionInfo(static_cast<RESOLUTION>(j)).strDoubledFrom.empty();\n'
+        '         j = j + 1 == CDisplaySettings::GetInstance().ResolutionInfoSize() ? RES_HADES_DOUBLED : j + 1)\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-allowed-resolutions-meet-made', T6_GC,
+      [('    res.push_back((RESOLUTION) r);\n  }\n}\n',
+        '    res.push_back((RESOLUTION) r);\n  }\n  ' + T6_MADE + ' res.push_back(static_cast<RESOLUTION>(made));\n}\n')],
+      {'mode48_choice': '-'}),
+    # (a whitelist names modes by their string: one made has none of its own)
+    m('mode48-made-named', T6_DS,
+      [('      resolution < static_cast<RESOLUTION>(CDisplaySettings::GetInstance().ResolutionInfoSize()))\n',
+        '      (resolution < static_cast<RESOLUTION>(CDisplaySettings::GetInstance().ResolutionInfoSize()) ||\n'
+        '       CDisplaySettings::IsDoubled(resolution)))\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-made-cannot-be-set', T6_GC, [('  return CDisplaySettings::GetInstance().IsLiveDoubled(res);\n', '  return false;\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-stale-can-be-set', T6_DS,
+      [('  return m_doubled.Live(static_cast<int>(res));\n', '  return m_doubled.Of(static_cast<int>(res)) != nullptr;\n')],
+      {'mode48_choice': '-'}),
+    # the question
+    m('mode48-answers-read-each-time', T6_TRIAL, [('  if (s.read)\n    return;\n  s.read = true;\n', '  s.read = true;\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-refusal-of-the-driver-not-kept', T6_TRIAL,
+      [('    Record(key, Answer::REFUSED, forgets);\n    GoBack(key);\n', '    GoBack(key);\n')], {'mode48_choice': '-'}),
+    m('mode48-change-not-made-not-kept', T6_TRIAL,
+      [('    if (s.answers.Set(key, Answer::REFUSED))\n      WriteAnswers(s.answers);\n    return;\n', '    return;\n')],
+      {'mode48_choice': '-'}),
+    m('mode48-never-goes-back', T6_TRIAL, [('  gfx.SetVideoResolution(fallback, false);\n', '')], {'mode48_choice': '-'}),
+    m('mode48-answer-kept-after-forget', T6_TRIAL, [('  if (s.forgets != forgets)\n    return false;\n', '')],
+      {'mode48_choice': '-'}),
+    m('mode48-not-followed', T6_TRIAL,
+      [('  CServiceBroker::GetJobManager()->Submit([key, ask, forgets]() { Follow(key, ask, forgets); });\n', '')],
+      {'mode48_choice': '-'}),
+    m('mode48-question-never-closes', T6_TRIAL,
+      [('CVariant{CGUIUtils::GetHadesString(63207, 57827)}, ASK_SECONDS * 1000);',
+        'CVariant{CGUIUtils::GetHadesString(63207, 57827)}, 0);')],
+      {'mode48_choice': '-', 'mode48_src': 2}),
+    m('mode48-question-over-not-told-again', T6_TRIAL,
+      [('    s.asked.reset();\n    s.told.clear();\n  }\n}\n', '    s.asked.reset();\n  }\n}\n')], {'mode48_choice': '-'}),
+    # (chosen again from inside a mode made: the same one stays, and stands in for the new choice; one of each question)
+    m('mode48-made-again-from-inside', T6_M48,
+      [('    if (Entry* e = EntryOf(current); e && e->generation == m_generation && e->identity == identity)\n',
+        '    if (Entry* e = EntryOf(current); false && e)\n')],
+      {'mode48': '-', 'mode48_choice': '-'}),
+    m('mode48-kept-for-its-first-choice', T6_M48, [('      e->fallback = fallback;\n      e->start = start;\n', '')],
+      {'mode48': '-', 'mode48_choice': '-'}),
+    m('mode48-another-mode-kept-from-inside', T6_M48,
+      [('e && e->generation == m_generation && e->identity == identity)', 'e && e->generation == m_generation)')],
+      {'mode48': '-'}),
+    m('mode48-stale-kept-from-inside', T6_M48,
+      [('e && e->generation == m_generation && e->identity == identity)', 'e && e->identity == identity)')],
+      {'mode48': '-'}),
+    m('mode48-one-place-for-sdr-and-hdr', T6_DS,
+      [('m_doubled.Add(info, info.strDoubledFrom + "\\n" + question,', 'm_doubled.Add(info, info.strDoubledFrom,')],
+      {'mode48_choice': '-'}),
+
+    # where Kodi takes it, in the source
+    m('mode48-renderer-switches-again', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
+      [(' && !CDisplaySettings::IsDoubled(current))', ')')], {'mode48_src': 3}),
+    m('mode48-change-not-told', T6_GC,
+      [('  if (CDisplaySettings::IsDoubled(res))\n    KODI::WINDOWING::MODE48::CMode48::Changed(res, switched);\n', '')],
+      {'mode48_src': 3}),
+    m('mode48-off-keeps-the-answers', T6_DS, [('      KODI::WINDOWING::MODE48::CMode48::Forget();\n', '      {}\n')],
+      {'mode48_src': 2}),
+    m('mode48-display-never-said', T6_GBM, [('    KODI::WINDOWING::MODE48::CMode48::SetDisplay(edid);\n', '', 3)],
+      {'mode48_src': 2}),
+    m('mode48-on-by-default', 'system/settings/settings.xml',
+      [('          <default>false</default>\n          <control type="toggle" />\n        </setting>\n      </group>\n'
+        '      <group id="4" label="14232">',
+        '          <default>true</default>\n          <control type="toggle" />\n        </setting>\n      </group>\n'
+        '      <group id="4" label="14232">')],
+      {'mode48_src': 2}),
+    m('mode48-made-of-a-made-mode', T6_GBM,
+      [('  if (!m_DRM || base < RES_DESKTOP || CDisplaySettings::IsDoubled(base))\n',
+        '  if (!m_DRM || base < RES_DESKTOP)\n')],
+      {'mode48_src': 3}),
+    m('mode48-made-of-a-mode-of-another-size', T6_DRM,
+      [('base->hdisplay != res.iScreenWidth ||\n        base->vdisplay != res.iScreenHeight || ', '')], {'mode48_src': 2, 'pieces': 1}),
+    m('mode48-made-of-another-mode-at-its-place', T6_DRM, [('static_cast<int>(base->clock) != clock || ', '')],
+      {'pieces': 1}),
+    m('mode48-one-slot', T6_DRM,
+      [('    drmModeModeInfo* slot = m_mode == &m_doubled[0] ? &m_doubled[1] : &m_doubled[0];\n',
+        '    drmModeModeInfo* slot = &m_doubled[0];\n')],
+      {'mode48_src': 3, 'pieces': 1}),
+    m('mode48-outcome-told-again', T6_DRM,
+      [('  m_doubledOutcome.compare_exchange_strong(\n      pending, ', '  m_doubledOutcome.store(\n      ')], {'mode48_src': 2}),
+    m('mode48-refused-at-the-first-refusal', T6_ATOMIC,
+      [('refusals > CModesetRetry::QUICK))\n    DoubledModeShown(false);', 'refusals > 0))\n    DoubledModeShown(false);')],
+      {'mode48_src': 2}),
+    m('mode48-legacy-refusal-not-told', T6_LEGACY,
+      [('    // (Hades: a 48 Hz mode made for a video was refused: "Try 48 Hz on this display")\n'
+        '    DoubledModeShown(false);\n', '')],
+      {'mode48_src': 2}),
+    m('mode48-made-at-twice-the-clock-for-47.952', T6_DRM,
+      [('  made.clock = static_cast<uint32_t>(doubled->clock);\n', '  made.clock = base.clock * 2;\n')], {'mode48_src': 2, 'pieces': 1}),
+    m('mode48-changed-in-place', T6_GBM,
+      [('  facts.modeOfRes = mode != nullptr;\n  facts.sameTiming =\n',
+        '  facts.modeOfRes = mode != nullptr || !res.strDoubledFrom.empty();\n  facts.sameTiming =\n')],
+      {'mode48_src': 2}),
+    m('mode48-menus-meet-made', T6_DS,
+      [('  for (auto index = static_cast<unsigned int>(RES_CUSTOM);\n'
+        '       index < CDisplaySettings::GetInstance().ResolutionInfoSize(); ++index)\n',
+        '  for (auto index = static_cast<unsigned int>(RES_CUSTOM);\n'
+        '       index < CDisplaySettings::GetInstance().ResolutionInfoSize() ||\n'
+        '       CDisplaySettings::GetInstance().IsLiveDoubled(static_cast<RESOLUTION>(index));\n'
+        '       index = index + 1 == CDisplaySettings::GetInstance().ResolutionInfoSize() ? RES_HADES_DOUBLED : index + 1)\n')],
+      {'mode48_src': 3}),
+    m('mode48-made-kept-with-a-new-list', T6_DS,
+      [('  // Hades: a resolution made for a video with the list before is of its places (AddDoubled())\n'
+        '  m_doubled.NewList();\n  // Hades: ... and of the lists before', '  // Hades: ... and of the lists before')],
+      {'mode48_src': 3, 'pieces': 1}),
+    m('mode48-outcome-waited-for-3-s', T6_TRIAL,
+      [('constexpr std::chrono::milliseconds OUTCOME_WAIT{30000};', 'constexpr std::chrono::milliseconds OUTCOME_WAIT{3000};')],
+      {'mode48_src': 2}),
+    m('mode48-spanish-of-spain-in-argentina', 'addons/skin.estuary/language/resource.language.es_ar/strings.po',
+      [('esperá 15 segundos o presioná Atrás', 'espera 15 segundos o pulsa Atrás')], {'mode48_src': 2}),
+    m('mode48-not-built', 'xbmc/windowing/CMakeLists.txt', [('            Mode48Trial.cpp\n', '')], {'mode48_src': 2}),
+]
