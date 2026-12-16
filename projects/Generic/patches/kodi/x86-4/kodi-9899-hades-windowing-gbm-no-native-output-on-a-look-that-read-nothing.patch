@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:18:30 +0000
+Subject: [PATCH] [Hades][windowing/gbm] No native output on a look that read
+ nothing
+
+When a video starts, the output in use is read again, with a probe
+(drmModeGetConnector()) or as the kernel has it. Where that read gave
+nothing (the connector was removed, as an output of a DisplayPort hub
+can be when its display goes, or the kernel had no memory for the
+reply), the look returned as one that found nothing changed: native
+Dolby Vision output was decided with what was known of the display
+before, which may no longer be the one there, and the hot-plug event
+that came with it was taken as seen, so the next look did not probe
+for it.
+
+Such a look is now taken as one that found an EDID it cannot read: the
+hot-plug event stays unseen, for the next look, and native output
+waits for a look that reads the display (the wait for an EDID briefly
+away applies to it, 2 s at most, on this failure only). The display
+information, and with it HDR10, stays as it was. The log says it once,
+with the error of the read.
+
+Fixes: 36c7cdca5f5e ("dvbridge: after a failure, try native output again with a later video")
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 15 +++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.h   |  3 ++-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index d017ab7616eb387dbc6aed0cc320d2267c2df1ba..f920f67b152b672b1183f42a10d8248b1ed3d67f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -81,6 +81,7 @@
+ #include "windowing/gbm/drm/DRMCommittedMode.h"
+ 
+ #include <algorithm>
++#include <cerrno>
+ #include <cmath>
+ #include <cstdlib>
+ #include <mutex>
+@@ -3227,6 +3228,7 @@ bool CWinSystemGbm::CheckDisplayChange(bool& another)
+   const auto info = DVDisplayInfo();
+   const unsigned int hotplugs = m_displayWatch ? m_displayWatch->Hotplugs() : 0;
+   const bool hotplug = hotplugs != m_lookHotplugs;
++  const unsigned int hotplugsBefore = m_lookHotplugs;
+   m_lookHotplugs = hotplugs;
+   // Hades: an EDID with a copy of its block 0 was not read whole (CDisplayInfo::BaseBlockCopy()):
+   // the output is probed once more for it, with the first video that starts after it was read
+@@ -3246,11 +3248,24 @@ bool CWinSystemGbm::CheckDisplayChange(bool& another)
+       how == CDisplayLook::Read::PROBE
+           ? drmModeGetConnector(m_DRM->GetFileDescriptor(), *connector->GetConnectorId())
+           : drmModeGetConnectorCurrent(m_DRM->GetFileDescriptor(), *connector->GetConnectorId());
++  const int lookError = errno;
+   // (a probe runs the detect of the kernel, which writes what it finds behind the port)
+   if (how == CDisplayLook::Read::PROBE)
+     CDetectedProperty::DisplayLooked();
++  // Nothing was read (the connector was removed, as an output of a DisplayPort hub can be, or the
++  // kernel had no memory for it): what was known of the display cannot be taken as what is there.
++  // The hot-plug event stays unseen, for the next look, and native output waits as for an EDID
++  // that cannot be read (the display information, and with it HDR10, stays as it was).
+   if (!probed)
++  {
++    m_lookHotplugs = hotplugsBefore;
++    if (!m_dvEdidUnread.exchange(true))
++      CLog::Log(LOGINFO,
++                "DVBridge: the display's output could not be read ({}); native Dolby Vision "
++                "output waits for a look that reads it",
++                strerror(lookError));
+     return false;
++  }
+   const uint32_t edidProperty = connector->GetPropertyId("EDID");
+   uint64_t blob = 0;
+   for (int i = 0; edidProperty && i < probed->count_props; ++i)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 80a91e30ec231804a91c89ada50c46e3d270afe2..789e15513ca45cab314d302f02062d9c5b10e4aa 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -909,7 +909,8 @@ protected:
+   //! otherwise by the EDID that the kernel has now, without a probe. Another EDID that can be
+   //! read replaces the display information of the Dolby Vision decisions (DVDisplayInfo) and of
+   //! HDR (DisplayInfo); none, or one that cannot be read, replaces nothing, and blocks native
+-  //! output for this video only where the display was probed.
++  //! output for this video only where the display was probed. A look that reads nothing (the
++  //! kernel gives no state of the output) blocks it too, and leaves the hot-plug event unseen.
+   //! True when the display is connected again or what native output depends on changed.
+   //! \param[out] another the display is connected again or has another EDID, whatever changed
+   //!             in it
