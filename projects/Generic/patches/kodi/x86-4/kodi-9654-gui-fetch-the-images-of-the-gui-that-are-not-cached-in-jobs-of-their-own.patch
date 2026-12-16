@@ -1,0 +1,459 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:36:32 +0000
+Subject: [PATCH] [Hades][GUI] Fetch the images of the GUI that are not cached
+ in jobs of their own
+
+A large image of the GUI (a poster, a fanart) is loaded by a
+CImageLoader job at PRIORITY_NORMAL: it looks for the image in the
+texture cache and, where it is not there, fetches it from where it is,
+in the same job. From a slow server each such job holds one of the
+four workers of PRIORITY_NORMAL for as long as its download takes, and
+the images already in the cache, queued behind it, wait for those
+downloads before they are read from the disk.
+
+The job is now split in two. The first, at PRIORITY_NORMAL as before,
+looks in the cache and loads the image when it is there; a file that is
+not cached and is local is loaded at once, as before. Where it would
+fetch, it ends, and CGUILargeTextureManager queues the fetch as a job
+of its own at the new PRIORITY_FETCH, which stands for the first one
+from then on (releasing the image cancels it). The fetch does what the
+job did before: it looks in the cache again (another job may have
+cached the image meanwhile), unless the cached copy failed to load, and
+caches the image.
+
+PRIORITY_FETCH, like PRIORITY_LOW_PAUSABLE, is for work that waits on a
+source rather than on a core. It has an allowance of its own, as many
+jobs at once as PRIORITY_NORMAL may run, so no more downloads run at
+once than before; it is not counted against any other level, nor they
+against it; and it is never paused. The levels after it keep their
+allowances (GetMaxWorkers() counts from PRIORITY_HIGH). The values of
+the levels move by one: every unit that includes Job.h is built again,
+and no level is stored or leaves the process.
+
+Measured in QEMU, with the image's Kodi and with this change (Estuary's
+wall, 11 posters on screen, the screen read every 57 ms): of a list of
+24 posters, half of them cached and half on a server that answers in
+1.5 s at 150 KB/s for each connection, the cached ones on screen were
+all shown 3.53 s after the list was asked for before (two of the five
+waited for the first downloads) and 0.61 s after it now; those not
+cached, 6.55 s before and 6.57 s now, with 4 downloads at once, 12
+requests and the same bytes both times. From a fast server, posters not
+cached were shown 0.85 s after the list on average before and 0.82 s
+now (22 posters each time).
+
+TestJobManager gains five tests of PRIORITY_FETCH: it runs from cold
+up to its allowance, as many at once as PRIORITY_NORMAL, it is not
+paused, and it neither takes from the allowance of the other levels nor
+is taken from.
+---
+ xbmc/GUILargeTextureManager.cpp    |  51 +++++++++-
+ xbmc/GUILargeTextureManager.h      |  26 ++++++
+ xbmc/jobs/Job.h                    |   4 +
+ xbmc/jobs/JobManager.cpp           |  26 +++++-
+ xbmc/jobs/JobManager.h             |  11 ++-
+ xbmc/utils/test/TestJobManager.cpp | 144 +++++++++++++++++++++++++++++
+ 6 files changed, 253 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/GUILargeTextureManager.cpp b/xbmc/GUILargeTextureManager.cpp
+index 0960d122dda16e14b51f82b1fd06b97c2902196a..99e45f7df36a769f1f9416049789cbac0bbf84e5 100644
+--- a/xbmc/GUILargeTextureManager.cpp
++++ b/xbmc/GUILargeTextureManager.cpp
+@@ -17,6 +17,7 @@
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/TimeUtils.h"
++#include "utils/URIUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+@@ -90,19 +91,42 @@ CImageLoader::CImageLoader(const std::string& path,
+ 
+ CImageLoader::~CImageLoader() = default;
+ 
++std::unique_ptr<CImageLoader> CImageLoader::FetchJob() const
++{
++  // (the size this job was given, or the screen's that it took)
++  auto job = std::make_unique<CImageLoader>(m_path, m_targetWidth, m_targetHeight, m_aspectRatio,
++                                            m_use_cache);
++  job->m_fetch = true;
++  job->m_cachedFailed = m_cachedFailed;
++  job->m_texturePath = m_texturePath;
++  return job;
++}
++
+ bool CImageLoader::DoWork()
+ {
+   bool needsChecking = false;
+   std::string loadPath;
+ 
+-  std::string texturePath = CServiceBroker::GetGUI()->GetTextureManager().GetTexturePath(m_path);
++  if (m_texturePath.empty())
++    m_texturePath = CServiceBroker::GetGUI()->GetTextureManager().GetTexturePath(m_path);
++  const std::string& texturePath = m_texturePath;
+   if (texturePath.empty())
+     return false;
+ 
+-  if (m_use_cache)
++  // Hades: (a fetch of an image whose copy in the cache did not load goes on to fetch it at once, as
++  // this job did before it was split in two)
++  if (m_use_cache && !m_cachedFailed)
+     loadPath = CServiceBroker::GetTextureCache()->CheckCachedImage(texturePath, needsChecking);
+-  else
++  else if (!m_use_cache)
++  {
++    // Hades: a file that is neither cached nor local is fetched by a job of its own
++    if (!m_fetch && URIUtils::IsRemote(texturePath))
++    {
++      m_needsFetch = true;
++      return false;
++    }
+     loadPath = texturePath;
++  }
+ 
+   if (!loadPath.empty())
+   {
+@@ -134,6 +158,15 @@ bool CImageLoader::DoWork()
+   if (!m_use_cache)
+     return false; // We're done
+ 
++  // Hades: not in our texture cache, or it failed to load from it: fetched by a job of its own, so
++  // that the cached images after this one do not wait behind the fetch
++  if (!m_fetch)
++  {
++    m_cachedFailed = !loadPath.empty();
++    m_needsFetch = true;
++    return false;
++  }
++
+   // not in our texture cache or it failed to load from it, so try and load directly and then cache the result
+   CServiceBroker::GetTextureCache()->CacheImage(texturePath, &m_texture, nullptr, m_targetWidth,
+                                                 m_targetHeight, m_aspectRatio);
+@@ -385,6 +418,18 @@ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJ
+     if (it->first == jobID)
+     { // found our job
+       CImageLoader *loader = static_cast<CImageLoader*>(job);
++      // Hades: not cached: fetched by a job of its own, which stands for this one from now on (a
++      // release cancels it). Only where the job manager has stopped is the image left empty.
++      if (loader->NeedsFetch())
++      {
++        const unsigned int fetchID = CServiceBroker::GetJobManager()->AddJob(
++            loader->FetchJob().release(), this, CJob::PRIORITY_FETCH);
++        if (fetchID)
++        {
++          it->first = fetchID;
++          return;
++        }
++      }
+       CLargeTexture *image = it->second;
+       image->SetTexture(std::move(loader->m_texture));
+       loader->m_texture = NULL; // we want to keep the texture, and jobs are auto-deleted.
+diff --git a/xbmc/GUILargeTextureManager.h b/xbmc/GUILargeTextureManager.h
+index 7279289601a02f91d0da61fd4ef91b38f487510b..56eeb53407ee6ca78215dc1a6801308df870695d 100644
+--- a/xbmc/GUILargeTextureManager.h
++++ b/xbmc/GUILargeTextureManager.h
+@@ -27,6 +27,12 @@ class CTexture;
+ 
+  Used by the CGUILargeTextureManager to perform asynchronous loading of textures.
+ 
++ Hades: an image is loaded by up to two jobs. The first (at CJob::PRIORITY_NORMAL) loads it from the
++ texture cache, or, without the cache, from a file that is not remote; where it would have to fetch
++ it (from where it is, into the cache), it does not, and says so (NeedsFetch()). The second
++ (FetchJob(), at CJob::PRIORITY_FETCH, which has an allowance of its own) fetches it. So a cached
++ image never waits behind a fetch, and no more images are fetched at once than before.
++
+  \sa CGUILargeTextureManager and CJob
+  */
+ class CImageLoader : public CJob
+@@ -44,6 +50,18 @@ public:
+    */
+   bool DoWork() override;
+ 
++  /*!
++   \brief Hades: whether the image is to be fetched by a job of its own (FetchJob()), this one having
++          loaded nothing
++   */
++  bool NeedsFetch() const { return m_needsFetch; }
++
++  /*!
++   \brief Hades: the job that fetches the image this one did not (NeedsFetch()), at the same size,
++          to be given to the job manager at CJob::PRIORITY_FETCH
++   */
++  std::unique_ptr<CImageLoader> FetchJob() const;
++
+   bool          m_use_cache; ///< Whether or not to use any caching with this image
+   std::string    m_path; ///< path of image to load
+   std::unique_ptr<CTexture> m_texture; ///< Texture object to load the image into \sa CTexture.
+@@ -52,6 +70,14 @@ private:
+   unsigned int m_targetWidth; ///< target width of the image
+   unsigned int m_targetHeight; ///< target height of the image
+   CAspectRatio::AspectRatio m_aspectRatio; ///< aspect ratio mode of the image
++  //! Hades: this job fetches the image (FetchJob())
++  bool m_fetch{false};
++  //! Hades: ... and its copy in the cache did not load, so it is not tried again
++  bool m_cachedFailed{false};
++  //! Hades: the path of the image as the texture manager gives it, once known
++  std::string m_texturePath;
++  //! Hades: this job would have had to fetch the image, and did not (NeedsFetch())
++  bool m_needsFetch{false};
+ };
+ 
+ /*!
+diff --git a/xbmc/jobs/Job.h b/xbmc/jobs/Job.h
+index 8b2a940fd7e757b814d85ae6c80331ad35ac86b5..35c0979af300aabe9dd82bd8c8569cd961f1372e 100644
+--- a/xbmc/jobs/Job.h
++++ b/xbmc/jobs/Job.h
+@@ -41,6 +41,10 @@ public:
+   enum PRIORITY
+   {
+     PRIORITY_LOW_PAUSABLE = 0,
++    // Hades: something on screen fetched from where it is (an image of the GUI that is not cached
++    // yet): work that waits on a source rather than on a core, with an allowance of its own, apart
++    // from every other level, and never paused
++    PRIORITY_FETCH,
+     PRIORITY_LOW,
+     PRIORITY_NORMAL,
+     PRIORITY_HIGH,
+diff --git a/xbmc/jobs/JobManager.cpp b/xbmc/jobs/JobManager.cpp
+index cdaa00f14df2a1021621dce2a902e5166b1aece0..717f3a20b74905b8757a21a31d9e52169d385d22 100644
+--- a/xbmc/jobs/JobManager.cpp
++++ b/xbmc/jobs/JobManager.cpp
+@@ -586,6 +586,8 @@ unsigned int CJobManager::GetMaxWorkers(CJob::PRIORITY priority)
+     return 10000; // A large number..
+   if (priority == CJob::PRIORITY_LOW_PAUSABLE)
+     return GetMaxPausableWorkers();
++  if (priority == CJob::PRIORITY_FETCH)
++    return GetMaxFetchWorkers();
+ 
+   static const unsigned int max_workers = 5;
+   return max_workers - (CJob::PRIORITY_HIGH - priority);
+@@ -602,19 +604,33 @@ unsigned int CJobManager::GetMaxPausableWorkers()
+   return std::thread::hardware_concurrency() >= 4 ? SOURCE_REQUEST_LIMIT : SMALL_DEVICE_LIMIT;
+ }
+ 
++unsigned int CJobManager::GetMaxFetchWorkers()
++{
++  return GetMaxWorkers(CJob::PRIORITY_NORMAL);
++}
++
+ bool CJobManager::CanStart(CJob::PRIORITY priority) const
+ {
+   // PRIORITY_LOW_PAUSABLE is background work that spends its time waiting on a source rather than
+   // on a core. Currently only used for texture cache.
+-  const auto running{static_cast<size_t>(
+-      std::ranges::count_if(m_processing, [](const CWorkItem& item)
+-                            { return item.GetPriority() == CJob::PRIORITY_LOW_PAUSABLE; }))};
+-  const size_t pausable{running + m_completing[CJob::PRIORITY_LOW_PAUSABLE]};
++  // Hades: and so is PRIORITY_FETCH, for what is on screen (an image of the GUI that is not cached
++  // yet). Each is counted against its own allowance alone, running or in its callbacks.
++  size_t pausable{m_completing[CJob::PRIORITY_LOW_PAUSABLE]};
++  size_t fetching{m_completing[CJob::PRIORITY_FETCH]};
++  for (const CWorkItem& item : m_processing)
++  {
++    if (item.GetPriority() == CJob::PRIORITY_LOW_PAUSABLE)
++      ++pausable;
++    else if (item.GetPriority() == CJob::PRIORITY_FETCH)
++      ++fetching;
++  }
+ 
+   if (priority == CJob::PRIORITY_LOW_PAUSABLE)
+     return pausable < GetMaxWorkers(priority);
++  if (priority == CJob::PRIORITY_FETCH)
++    return fetching < GetMaxWorkers(priority);
+ 
+-  return GetBusyCount() - pausable < GetMaxWorkers(priority);
++  return GetBusyCount() - pausable - fetching < GetMaxWorkers(priority);
+ }
+ 
+ size_t CJobManager::GetBusyCount() const
+diff --git a/xbmc/jobs/JobManager.h b/xbmc/jobs/JobManager.h
+index 0e00de831cc0523ccd7427381b9471fed99c88b6..b7679f13baccb04c4bcae7e48f1cfddd924871e6 100644
+--- a/xbmc/jobs/JobManager.h
++++ b/xbmc/jobs/JobManager.h
+@@ -202,6 +202,14 @@ public:
+    */
+   static unsigned int GetMaxPausableWorkers();
+ 
++  /*! \brief Hades: maximum jobs to run at once at PRIORITY_FETCH
++
++   As many as PRIORITY_NORMAL has, where this work was done before it had an allowance of its own:
++   the same number of fetches at once.
++   \return the limit
++   */
++  static unsigned int GetMaxFetchWorkers();
++
+   /*!
+    \brief Checks to see if any jobs with specific priority are currently processing.
+    \param priority to search for
+@@ -342,7 +350,8 @@ private:
+ 
+   /*! \brief Number of workers available to a priority
+    Each level leaves headroom for the ones above it, so that a busy background never stops
+-   higher-priority work from starting.
++   higher-priority work from starting. PRIORITY_LOW_PAUSABLE and PRIORITY_FETCH have allowances of
++   their own, which no other level counts.
+    */
+   static unsigned int GetMaxWorkers(CJob::PRIORITY priority);
+ 
+diff --git a/xbmc/utils/test/TestJobManager.cpp b/xbmc/utils/test/TestJobManager.cpp
+index 33cbe893625be3de86f9d61edcaeb67019482cb3..44a96fa2122816b840cbd48f3a0418b946300bdd 100644
+--- a/xbmc/utils/test/TestJobManager.cpp
++++ b/xbmc/utils/test/TestJobManager.cpp
+@@ -290,6 +290,48 @@ public:
+ private:
+   CountingJob::Shared& m_shared;
+ };
++
++/*! \brief One job that is let go of at once, taken back when this goes if it has not started
++
++ Where a test fails, such a job may still wait behind the ones the test holds: it is taken out of
++ the queue, or waited for if it had started, so that it never runs with what it counts on gone.
++ */
++class QuickJob
++{
++public:
++  QuickJob(CountingJob::Shared& shared, CJob::PRIORITY priority)
++  {
++    shared.release = true;
++    m_id = CServiceBroker::GetJobManager()->AddJob(new Job(shared, m_alive), nullptr, priority);
++  }
++
++  ~QuickJob()
++  {
++    CServiceBroker::GetJobManager()->CancelJob(m_id);
++    poll([this]() { return m_alive == 0; });
++  }
++
++  QuickJob(const QuickJob&) = delete;
++  QuickJob& operator=(const QuickJob&) = delete;
++
++private:
++  // (its last touch of the test's things is when it is destroyed, run or taken back)
++  class Job : public CountingJob
++  {
++  public:
++    Job(CountingJob::Shared& shared, std::atomic<int>& alive) : CountingJob(shared), m_alive(alive)
++    {
++      ++m_alive;
++    }
++    ~Job() override { --m_alive; }
++
++  private:
++    std::atomic<int>& m_alive;
++  };
++
++  std::atomic<int> m_alive{0};
++  unsigned int m_id{0};
++};
+ } // namespace
+ 
+ TEST_F(TestJobManager, PausableJobsRunInParallelFromCold)
+@@ -351,6 +393,108 @@ TEST_F(TestJobManager, PausableJobsDoNotConsumeTheBudgetOfOtherPriorities)
+                    { return pausable.finished == static_cast<int>(pausableLimit); }));
+ }
+ 
++TEST_F(TestJobManager, FetchJobsRunInParallelFromCold)
++{
++  // As many at once as the limit, never more
++  const auto expected{static_cast<int>(CJobManager::GetMaxFetchWorkers())};
++
++  CountingJob::Shared shared;
++  const Releaser releaser{shared};
++  AddCountingJobs(shared, expected * 2, CJob::PRIORITY_FETCH);
++
++  EXPECT_TRUE(poll([&shared, expected]() { return shared.peak == expected; }));
++  // (a little longer, for one more to start were the limit not kept)
++  EXPECT_FALSE(poll(500, [&shared, expected]() { return shared.peak > expected; }));
++
++  shared.release = true;
++  ASSERT_TRUE(poll([&shared, expected]() { return shared.finished == expected * 2; }));
++  EXPECT_EQ(expected, shared.peak);
++}
++
++TEST_F(TestJobManager, FetchJobsRunAsManyAtOnceAsNormalOnes)
++{
++  // PRIORITY_NORMAL, where each fetch was done before it had an allowance of its own, and
++  // PRIORITY_FETCH, each given more jobs than it may run and measured once no more start
++  const auto peakOf = [](CJob::PRIORITY priority)
++  {
++    CountingJob::Shared shared;
++    const Releaser releaser{shared};
++    AddCountingJobs(shared, 16, priority);
++    EXPECT_TRUE(poll([&shared]() { return shared.running > 0; }));
++    std::this_thread::sleep_for(std::chrono::milliseconds(500));
++    const int peak{shared.peak};
++    shared.release = true;
++    EXPECT_TRUE(poll([&shared]() { return shared.finished == 16; }));
++    return peak;
++  };
++  const int normal{peakOf(CJob::PRIORITY_NORMAL)};
++  const int fetch{peakOf(CJob::PRIORITY_FETCH)};
++
++  EXPECT_EQ(normal, fetch);
++  EXPECT_EQ(static_cast<int>(CJobManager::GetMaxFetchWorkers()), fetch);
++}
++
++TEST_F(TestJobManager, FetchJobsAreNotPaused)
++{
++  CServiceBroker::GetJobManager()->PauseJobs();
++
++  CountingJob::Shared shared;
++  const QuickJob job{shared, CJob::PRIORITY_FETCH};
++
++  EXPECT_TRUE(poll([&shared]() { return shared.finished == 1; }));
++
++  CServiceBroker::GetJobManager()->UnPauseJobs();
++}
++
++TEST_F(TestJobManager, FetchJobsDoNotConsumeTheBudgetOfOtherPriorities)
++{
++  const auto fetchLimit{CJobManager::GetMaxFetchWorkers()};
++
++  // Slow fetches, as many as may run, one at a time as in the test of the pausable ones
++  CountingJob::Shared fetching;
++  const Releaser releaser{fetching};
++  for (unsigned int i = 1; i <= fetchLimit; ++i)
++  {
++    AddCountingJobs(fetching, 1, CJob::PRIORITY_FETCH);
++    ASSERT_TRUE(poll([&fetching, i]() { return fetching.running == static_cast<int>(i); }));
++  }
++
++  // A quick job at each level that shares an allowance runs while every fetch is still waiting:
++  // PRIORITY_LOW, the smallest of them, and PRIORITY_NORMAL, where the fetches were done before
++  for (const auto priority : {CJob::PRIORITY_LOW, CJob::PRIORITY_NORMAL})
++  {
++    CountingJob::Shared quick;
++    const QuickJob job{quick, priority};
++    EXPECT_TRUE(poll([&quick]() { return quick.finished == 1; })) << "priority " << priority;
++  }
++  EXPECT_EQ(static_cast<int>(fetchLimit), fetching.running);
++
++  fetching.release = true;
++  ASSERT_TRUE(poll([&fetching, fetchLimit]()
++                   { return fetching.finished == static_cast<int>(fetchLimit); }));
++}
++
++TEST_F(TestJobManager, OtherPrioritiesDoNotConsumeTheBudgetOfFetchJobs)
++{
++  // Slow jobs that fill the allowance of PRIORITY_NORMAL (as large as the one of the fetches), which
++  // every level but the two with allowances of their own shares
++  const auto normalLimit{static_cast<int>(CJobManager::GetMaxFetchWorkers())};
++  CountingJob::Shared normal;
++  const Releaser releaser{normal};
++  for (int i = 1; i <= normalLimit; ++i)
++  {
++    AddCountingJobs(normal, 1, CJob::PRIORITY_NORMAL);
++    ASSERT_TRUE(poll([&normal, i]() { return normal.running == i; }));
++  }
++
++  CountingJob::Shared fetch;
++  const QuickJob job{fetch, CJob::PRIORITY_FETCH};
++  EXPECT_TRUE(poll([&fetch]() { return fetch.finished == 1; }));
++
++  normal.release = true;
++  ASSERT_TRUE(poll([&normal, normalLimit]() { return normal.finished == normalLimit; }));
++}
++
+ namespace
+ {
+ class BlockingCallback : public IJobCallback

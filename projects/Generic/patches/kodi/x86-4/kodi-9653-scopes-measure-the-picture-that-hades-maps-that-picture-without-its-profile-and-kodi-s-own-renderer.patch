@@ -1,0 +1,2252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:44:26 +0000
+Subject: [PATCH] [Hades][scopes] Measure the picture that Hades maps, that
+ picture without its profile, and Kodi's own renderer
+
+The video analyser measured the video as drawn and, where the bridge
+maps a picture of HDR10, HLG or plain SDR, that picture before it is
+mapped. Three pictures were left unmeasured:
+
+- of Dolby Vision that Hades maps itself (Low-Latency, Dolby Vision as
+  HDR10 to the display, Dolby Vision to SDR), the picture as composed,
+  before the mapping: the dialog said only that it is not measured;
+- where a picture profile changes the settings of the mapping, how far
+  the picture shown is from the one the settings as saved would give;
+- every picture that Kodi's own renderer draws (CLinuxRendererGLES and
+  its VAAPI renderer: SDR on AMD and Intel, and whatever does not go
+  through the bridge).
+
+The bridge now draws, for the analyser alone, pictures aside
+(CDVBridgeGLES::DrawAside(), dvbridge_render_aside()): the same source
+drawn again by a libplacebo renderer of its own, with what of the
+bridge's renderer chooses another picture on purpose (the fidelity
+step-down level, the composer and its MMR table, the gamut table), into
+one texture of 10-bit codes in full range that is drawn over each time.
+With no mapping it is the picture as composed (of Dolby Vision, the
+reconstruction alone: BT.2020, PQ); with a mapping, the picture as that
+mapping would send it, with the bridge's 3D LUT and upscaler. Nothing
+of the bridge's own renderer, textures or output changes, and the
+renderers aside keep nothing of one frame for the next.
+
+The comparison takes the settings as saved: Override() with
+SETTINGS_SAVED gives nothing, so the mappings made at Configure() are
+made a second time without the profile, and only where a profile
+changed them. The dialog says which: measured (the picture as saved,
+drawn and measured), the same (the profile gives the values that are
+saved) or the measurement of the scenes alone (which a picture drawn
+aside cannot undo).
+
+Kodi's own renderer gives the analyser its planes before it draws them
+(TapKodiInput()): planar 4:2:0 of 8 to 16 bits, NV12, and in the VAAPI
+renderer the imported NV12 and P010/P012/P016 surfaces and the NV12
+copy. Packed formats and other subsamplings are not measured, as
+before.
+
+With the analyser closed every site is one relaxed load of an atomic
+(IsActive()) and nothing else: the bridge draws nothing aside, no
+mapping is made again and no renderer is made. Open, the pictures aside
+are drawn after the frame's own work (before it on Low-Latency, where
+their time is counted as extra work of the frame, outside the frame's
+GPU time), once in each frame that measures. Their renderers are freed
+when the analyser closes, and with the bridge.
+
+Measured on the host, on software renderers (on a GPU the analyser's
+window shows the cost of each pass, the pictures aside counted in it):
+on llvmpipe, for a 3840x2160 picture, the analyser's own pass took
+38.4 ms of GPU time and the pass aside (its input, the comparison and
+the output) 20.6 ms more, with 33 GL objects and 9.7 MB in all against
+28 and 6.0 MB without it; on lavapipe, for a 3840x2160 P010 frame, the
+bridge's renderer took 622 ms, the picture mapped aside 428 ms and the
+one composed aside 79 ms; on Low-Latency, 397 ms and 494 ms aside.
+
+Checked on the host with llvmpipe and lavapipe: the pictures aside
+against the bridge's own renderers (the composed picture, a mapped one,
+SDR, plain pictures, Low-Latency within one code of its own output),
+the bridge's picture unchanged byte for byte with and without them,
+one texture kept; the measurement of 10-bit RGB, of Kodi's 8-bit planes
+and NV12 and of the comparison against the reference sums; the closed
+sites and the strings in the sources; and mutants of each.
+---
+ .../resources/strings.po                      |  42 ++
+ .../resource.language.en_gb/strings.po        |  42 ++
+ .../resource.language.es_ar/strings.po        |  42 ++
+ .../resource.language.es_es/strings.po        |  42 ++
+ .../resource.language.es_mx/strings.po        |  42 ++
+ tools/dvbridge/dvbridge_render.c              |  44 +++
+ tools/dvbridge/dvbridge_render.h              |  22 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           | 100 +++++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  30 ++
+ .../VideoRenderers/HadesScopesGL.cpp          | 106 +++--
+ .../VideoRenderers/HadesScopesGL.h            |  36 +-
+ .../VideoRenderers/HadesScopesInput.h         |  35 ++
+ .../VideoRenderers/HadesScopesService.cpp     | 192 +++++++++-
+ .../VideoRenderers/HadesScopesService.h       |  30 +-
+ .../HwDecRender/RendererVAAPIGLES.cpp         |  38 ++
+ .../HwDecRender/RendererVAAPIGLES.h           |   2 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  57 +++
+ .../VideoRenderers/LinuxRendererGLES.h        |  10 +
+ xbmc/dialogs/GUIDialogHadesScopes.cpp         |  49 ++-
+ xbmc/settings/HadesProfilesKodi.cpp           |   2 +
+ xbmc/settings/HadesProfilesKodi.h             |   4 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 361 ++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  52 ++-
+ 23 files changed, 1246 insertions(+), 134 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 9d32070e680afbd19aeecb89949d44054ccb1039..185160941a7d96c8edffb84806285f5b2795b683 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -27654,6 +27654,48 @@ msgctxt "#63101"
+ msgid "A name cannot have [ or ]: Kodi reads them as formatting."
+ msgstr ""
+ 
++#. Hades (2.0): the analyser: the input of Dolby Vision that Hades maps, the picture as composed (before its mapping); translated in Estuary (#57840)
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#63250"
++msgid "Input (composed)"
++msgstr ""
++
++#. Hades (2.0): the analyser: the picture as the settings saved would map it, where the picture profile changes them; translated in Estuary (#57841)
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#63251"
++msgid "Without the profile"
++msgstr ""
++
++#. Hades (2.0): the analyser: how much the picture profile changes the light ({0} the peak, {1} the average, signed); translated in Estuary (#57842)
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#63252"
++msgid "The profile changes the peak by {0} % and the average by {1} %"
++msgstr ""
++
++#. Hades (2.0): the analyser: the picture profile gives the values that are saved; translated in Estuary (#57843)
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#63253"
++msgid "Without the profile: the same picture (the profile gives the saved values)"
++msgstr ""
++
++#. Hades (2.0): the analyser: the picture profile changes only how the scenes are measured, which a comparison cannot undo; translated in Estuary (#57844)
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#63254"
++msgid "Without the profile: not measured (the profile changes how scenes are measured)"
++msgstr ""
++
++#. Hades (2.0): the analyser: the comparison keeps the scenes as the picture profile measures them; translated in Estuary (#57845)
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#63255"
++msgid "Compared with the profile's measurement of the scenes"
++msgstr ""
++
++#. Hades (2.0): the analyser: Low-Latency, which Hades maps to the display; translated in Estuary (#57846)
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#63256"
++msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
++msgstr ""
++
+ #. Hades: label of setting "videoscreen.hadesdvnotrims" (group "Dolby Vision")
+ #: system/settings/settings.xml
+ msgctxt "#60920"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 14e3c91dcc164ec16c1fd58d58ffa3574868a351..ab1024ac7fc4b538e7f1b90cfed3104f6f93183b 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4063,6 +4063,48 @@ msgctxt "#57751"
+ msgid "A name cannot have [ or ]: Kodi reads them as formatting."
+ msgstr ""
+ 
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the input of Dolby Vision that Hades maps, the picture as composed (before its mapping) (core #63250)
++msgctxt "#57840"
++msgid "Input (composed)"
++msgstr ""
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture as the settings saved would map it, where the picture profile changes them (core #63251)
++msgctxt "#57841"
++msgid "Without the profile"
++msgstr ""
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: how much the picture profile changes the light ({0} the peak, {1} the average, signed) (core #63252)
++msgctxt "#57842"
++msgid "The profile changes the peak by {0} % and the average by {1} %"
++msgstr ""
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture profile gives the values that are saved (core #63253)
++msgctxt "#57843"
++msgid "Without the profile: the same picture (the profile gives the saved values)"
++msgstr ""
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture profile changes only how the scenes are measured, which a comparison cannot undo (core #63254)
++msgctxt "#57844"
++msgid "Without the profile: not measured (the profile changes how scenes are measured)"
++msgstr ""
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the comparison keeps the scenes as the picture profile measures them (core #63255)
++msgctxt "#57845"
++msgid "Compared with the profile's measurement of the scenes"
++msgstr ""
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: Low-Latency, which Hades maps to the display (core #63256)
++msgctxt "#57846"
++msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
++msgstr ""
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 38630ed609c356b814a4d9cd83950fcd59449342..b92ea53f59b1ad1bcd0ce92a1bc4ebe262eab7e0 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3816,6 +3816,48 @@ msgctxt "#57751"
+ msgid "A name cannot have [ or ]: Kodi reads them as formatting."
+ msgstr "Un nombre no puede tener [ ni ]: Kodi los lee como formato."
+ 
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the input of Dolby Vision that Hades maps, the picture as composed (before its mapping) (core #63250)
++msgctxt "#57840"
++msgid "Input (composed)"
++msgstr "Entrada (compuesta)"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture as the settings saved would map it, where the picture profile changes them (core #63251)
++msgctxt "#57841"
++msgid "Without the profile"
++msgstr "Sin el perfil"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: how much the picture profile changes the light ({0} the peak, {1} the average, signed) (core #63252)
++msgctxt "#57842"
++msgid "The profile changes the peak by {0} % and the average by {1} %"
++msgstr "El perfil cambia el pico un {0} % y la media un {1} %"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture profile gives the values that are saved (core #63253)
++msgctxt "#57843"
++msgid "Without the profile: the same picture (the profile gives the saved values)"
++msgstr "Sin el perfil: la misma imagen (el perfil da los valores guardados)"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture profile changes only how the scenes are measured, which a comparison cannot undo (core #63254)
++msgctxt "#57844"
++msgid "Without the profile: not measured (the profile changes how scenes are measured)"
++msgstr "Sin el perfil: no se mide (el perfil cambia cómo se miden las escenas)"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the comparison keeps the scenes as the picture profile measures them (core #63255)
++msgctxt "#57845"
++msgid "Compared with the profile's measurement of the scenes"
++msgstr "Comparado con la medida de las escenas del perfil"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: Low-Latency, which Hades maps to the display (core #63256)
++msgctxt "#57846"
++msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
++msgstr "Dolby Vision Low-Latency: se mide tal como se envía; Hades lo mapea a la pantalla"
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index ac699a61986f9662f62b45ada021c50709162214..657bddb5d9dd16de605ad50baf48b2c7ed62363d 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3824,6 +3824,48 @@ msgctxt "#57751"
+ msgid "A name cannot have [ or ]: Kodi reads them as formatting."
+ msgstr "Un nombre no puede tener [ ni ]: Kodi los lee como formato."
+ 
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the input of Dolby Vision that Hades maps, the picture as composed (before its mapping) (core #63250)
++msgctxt "#57840"
++msgid "Input (composed)"
++msgstr "Entrada (compuesta)"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture as the settings saved would map it, where the picture profile changes them (core #63251)
++msgctxt "#57841"
++msgid "Without the profile"
++msgstr "Sin el perfil"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: how much the picture profile changes the light ({0} the peak, {1} the average, signed) (core #63252)
++msgctxt "#57842"
++msgid "The profile changes the peak by {0} % and the average by {1} %"
++msgstr "El perfil cambia el pico un {0} % y la media un {1} %"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture profile gives the values that are saved (core #63253)
++msgctxt "#57843"
++msgid "Without the profile: the same picture (the profile gives the saved values)"
++msgstr "Sin el perfil: la misma imagen (el perfil da los valores guardados)"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture profile changes only how the scenes are measured, which a comparison cannot undo (core #63254)
++msgctxt "#57844"
++msgid "Without the profile: not measured (the profile changes how scenes are measured)"
++msgstr "Sin el perfil: no se mide (el perfil cambia cómo se miden las escenas)"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the comparison keeps the scenes as the picture profile measures them (core #63255)
++msgctxt "#57845"
++msgid "Compared with the profile's measurement of the scenes"
++msgstr "Comparado con la medida de las escenas del perfil"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: Low-Latency, which Hades maps to the display (core #63256)
++msgctxt "#57846"
++msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
++msgstr "Dolby Vision Low-Latency: se mide tal como se envía; Hades lo mapea a la pantalla"
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 532d9e951483d919b24dae5e9599a588cac0812f..29d04398a74dd3e7cbb2f77ea1097747d87744e8 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3824,6 +3824,48 @@ msgctxt "#57751"
+ msgid "A name cannot have [ or ]: Kodi reads them as formatting."
+ msgstr "Un nombre no puede tener [ ni ]: Kodi los lee como formato."
+ 
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the input of Dolby Vision that Hades maps, the picture as composed (before its mapping) (core #63250)
++msgctxt "#57840"
++msgid "Input (composed)"
++msgstr "Entrada (compuesta)"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture as the settings saved would map it, where the picture profile changes them (core #63251)
++msgctxt "#57841"
++msgid "Without the profile"
++msgstr "Sin el perfil"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: how much the picture profile changes the light ({0} the peak, {1} the average, signed) (core #63252)
++msgctxt "#57842"
++msgid "The profile changes the peak by {0} % and the average by {1} %"
++msgstr "El perfil cambia el pico un {0} % y la media un {1} %"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture profile gives the values that are saved (core #63253)
++msgctxt "#57843"
++msgid "Without the profile: the same picture (the profile gives the saved values)"
++msgstr "Sin el perfil: la misma imagen (el perfil da los valores guardados)"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the picture profile changes only how the scenes are measured, which a comparison cannot undo (core #63254)
++msgctxt "#57844"
++msgid "Without the profile: not measured (the profile changes how scenes are measured)"
++msgstr "Sin el perfil: no se mide (el perfil cambia cómo se miden las escenas)"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: the comparison keeps the scenes as the picture profile measures them (core #63255)
++msgctxt "#57845"
++msgid "Compared with the profile's measurement of the scenes"
++msgstr "Comparado con la medida de las escenas del perfil"
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++#. Hades (2.0): the analyser: Low-Latency, which Hades maps to the display (core #63256)
++msgctxt "#57846"
++msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
++msgstr "Dolby Vision Low-Latency: se mide tal como se envía; Hades lo mapea a la pantalla"
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index eeb240898e8666a2b66a8da68408fb194f563ef2..c72671156d58179d4733ad83e551e5708ff294db 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -4575,6 +4575,50 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
+     return ok && glGetError() == GL_NO_ERROR;
+ }
+ 
++bool dvbridge_render_aside(struct dvbridge_renderer *aside, const struct dvbridge_renderer *main,
++                           const struct pl_frame *source, const void *metadata, size_t bytes,
++                           const struct dvbridge_plain *plain, double pts, double el_pts,
++                           const struct dvbridge_hdr10_mapping *mapping, struct dvbridge_view view,
++                           int width, int height)
++{
++    /* (a renderer of dvbridge_renderer_create_hdr10(): no transport picture) */
++    if (!aside || !main || aside == main || aside->rgb || aside->tunnel)
++        return false;
++    /* what of main chooses another picture on purpose, as dvbridge_render_reference() takes it: the
++     * fidelity step-down level, the composer and its MMR table and the gamut table (the transfer of the
++     * base layer is the picture's, the caller's); Low-Latency is a way of native output, which this
++     * never is */
++    aside->step = main->step;
++    aside->legacy_composer = main->legacy_composer;
++    aside->mmr_table = main->mmr_table;
++    aside->gamut_asked = main->gamut_asked;
++    aside->gamut_fine_failed = main->gamut_fine_failed;
++    aside->low_latency = false;
++    /* one texture of its own (its picture is read once, by what is queued after this render, and never shown
++     * again): drawn over each time, no second one made to keep the one before */
++    aside->hdr10_whole = false;
++    /* the picture as it would go out with the mapping given: main's 3D LUT and upscaler too, unless
++     * main found that this GPU does not draw them; the picture as composed: neither */
++    const bool mapped = mapping && mapping->enabled;
++    const struct dvbridge_lut *lut = mapped ? main->lut : NULL;
++    if (aside->lut != lut)
++        dvbridge_render_set_lut(aside, lut);
++    aside->lut_failed = mapped && main->lut_failed;
++    const struct dvbridge_upscaler *upscaler = mapped ? main->upscaler : NULL;
++    if (aside->upscaler != upscaler)
++        dvbridge_render_set_upscaler(aside, upscaler);
++    aside->upscale_failed = mapped && main->upscale_failed;
++    aside->upscale_uncomposed = mapped && main->upscale_uncomposed;
++    /* (set where it changed: a mapping set makes its gamut table ahead) */
++    if (mapped ? !aside->hdr10_mapping.enabled || !dvbridge_hdr10_mapping_same(&aside->hdr10_mapping, mapping)
++               : aside->hdr10_mapping.enabled) {
++        if (!dvbridge_render_hdr10_mapping(aside, mapped ? mapping : NULL))
++            return false;
++    }
++    return plain ? dvbridge_render_plain(aside, source, plain, view, width, height)
++                 : dvbridge_render_hdr10(aside, source, metadata, bytes, pts, el_pts, view, width, height);
++}
++
+ /* Hades: what dvbridge_render_warm() keeps of the renderer while it draws */
+ struct kept_state {
+     struct dvbridge_candidate *pending;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 8ba0a73081efcba8f4bf518d0a6b994ff14f472a..3ddbcaf120b53f5464e28dba019b8bf151e735a8 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -660,6 +660,28 @@ bool dvbridge_render_reference(struct dvbridge_renderer *reference,
+                                unsigned framebuffer, struct dvbridge_gl_packer *packer,
+                                unsigned *packets);
+ 
++/* Hades: a picture for a reader alone (Kodi's video analyser), never one that goes out: the picture
++ * that the renderer main draws with dvbridge_render_hdr10() (plain NULL) or dvbridge_render_plain(),
++ * drawn again by a renderer of its own (aside, made with dvbridge_renderer_create_hdr10()) into its
++ * texture (dvbridge_render_hdr10_texture(aside)), with what of main chooses another picture on purpose
++ * (as dvbridge_render_reference() takes it: the fidelity step-down level, the composer and its MMR
++ * table, the gamut table) and with the mapping given in place of main's; the transfer of the base layer
++ * is the picture's own, which the caller sets on aside (dvbridge_render_set_base_transfer()), as for
++ * main:
++ *  - NULL, or one that is off: the picture as composed, before anything maps it (of Dolby Vision, the
++ *    reconstruction alone: BT.2020, PQ), without main's 3D LUT or upscaler;
++ *  - else that mapping, with main's 3D LUT and upscaler (unless main found that this GPU does not draw
++ *    them): the picture as it would go out with that mapping.
++ * Nothing of main changes, nor of what it draws: aside has its own libplacebo renderer (which keeps
++ * nothing of one frame for the next: no frame mixer, no peak detection) and its own textures. false:
++ * nothing drawn (a mapping that is not valid, or the render failed). */
++#define DVBRIDGE_RENDER_ASIDE 1
++bool dvbridge_render_aside(struct dvbridge_renderer *aside, const struct dvbridge_renderer *main,
++                           const struct pl_frame *source, const void *metadata, size_t bytes,
++                           const struct dvbridge_plain *plain, double pts, double el_pts,
++                           const struct dvbridge_hdr10_mapping *mapping, struct dvbridge_view view,
++                           int width, int height);
++
+ /* Hades: the GPU programs of the ways a session can draw the frames of a stream, made ready before
+  * the first one is presented, with that frame (dvbridge_render_warm()). Each program is made when a
+  * frame first needs it: the first frame with GUI elements or subtitles over a picture drawn directly
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 153ec1a2c5db64b887da22ec26fc6ab225409bdc..2902c59b6cd07d250ed62148587859465ac38a3c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -378,6 +378,8 @@ CDVBridgeGLES::~CDVBridgeGLES()
+   dvbridge_gl_packer_destroy(m_packer);
+   dvbridge_gl_copier_destroy(m_copier);
+   dvbridge_gl_eos_destroy(m_eos);
++  // Hades: the renderers of the pictures drawn aside for the video analyser, then the bridge's own
++  DropAside();
+   dvbridge_renderer_destroy(m_renderer);
+   // Hades: the upscaler's shaders, of this GPU (after the renderer that drew with them)
+   dvbridge_upscale_free(&m_upscaler);
+@@ -3084,6 +3086,104 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+   return true;
+ }
+ 
++bool CDVBridgeGLES::DrawAside(const Layer& base,
++                              const AVFrame* enhancement,
++                              const CDVMetadataBuffer* metadata,
++                              const dvbridge_plain* plain,
++                              dvbridge_view view,
++                              int width,
++                              int height,
++                              const dvbridge_hdr10_mapping* mapping,
++                              AsidePicture& picture)
++{
++  picture = AsidePicture{};
++  if (!m_gl || !m_renderer || (metadata ? !metadata->Data() : !plain) || width <= 0 || height <= 0)
++    return false;
++  dvbridge_renderer*& aside = m_aside[mapping ? 1 : 0];
++  if (!aside)
++  {
++    // (its pictures kept as 10-bit codes in full range: what the analyser reads, a quarter of the
++    // memory of floats)
++    aside = dvbridge_renderer_create_hdr10(m_gl->gpu, m_log);
++    if (aside && !dvbridge_render_hdr10_store(aside, 1023, false))
++    {
++      dvbridge_renderer_destroy(aside);
++      aside = nullptr;
++    }
++    if (!aside)
++      return false;
++  }
++  // Kodi goes on drawing its frame after this
++  const CKeptGLState kept;
++  TakeStaleGLErrors("a picture is drawn aside for the video analyser");
++  dvbridge_gl_frame bl{}, el{};
++  if (!dvbridge_gl_frame_import(&bl, m_gl->gpu, base.layout, base.width, base.height, base.planes,
++                                base.chroma))
++    return false;
++  // the enhancement layer as PrepareConversion() takes it: one whose residual the metadata does not
++  // reconstruct is not imported, and one that cannot be had is left out
++  dvbridge_dmabuf imported{};
++  bool mappedLayer = false;
++  bool layered = false;
++  double elPts = std::numeric_limits<double>::quiet_NaN();
++  if (metadata && enhancement)
++  {
++    dvbridge_color residual{};
++    const bool unused =
++        dvbridge_map_color(&residual, metadata->Data(), metadata->Size(), true, nullptr) &&
++        !residual.dovi.nlq_active;
++    if (!unused)
++    {
++      if (!m_layerCache)
++        m_layerCache = dvbridge_dmabuf_cache_create();
++      mappedLayer = dvbridge_dmabuf_import_cached(m_layerCache, &imported, enhancement);
++      if (mappedLayer)
++        layered = dvbridge_gl_frame_import(&el, m_gl->gpu, imported.layout, enhancement->width,
++                                           enhancement->height, imported.planes,
++                                           enhancement->chroma_location);
++      if (layered)
++      {
++        bl.frame.enhancement_layer = &el.frame;
++        elPts = static_cast<double>(enhancement->pts);
++      }
++    }
++  }
++  // (the transfer of its base layer, as PrepareConversion() sets it on the bridge's renderer)
++  if (metadata)
++    dvbridge_render_set_base_transfer(aside, base.baseTransfer);
++  const bool drawn = dvbridge_render_aside(
++      aside, m_renderer, &bl.frame, metadata ? metadata->Data() : nullptr,
++      metadata ? metadata->Size() : 0, metadata ? nullptr : plain, base.pts, elPts, mapping, view,
++      width, height);
++  if (layered)
++    dvbridge_gl_frame_release(&el);
++  if (mappedLayer)
++    dvbridge_dmabuf_release(&imported);
++  dvbridge_gl_frame_release(&bl);
++  const pl_tex texture = drawn ? dvbridge_render_hdr10_texture(aside) : nullptr;
++  if (!texture)
++  {
++    // (libplacebo keeps what failed turned off until its errors are reset)
++    dvbridge_renderer_recover(aside);
++    return false;
++  }
++  picture.texture = pl_opengl_unwrap(m_gl->gpu, texture, nullptr, nullptr, nullptr);
++  picture.width = texture->params.w;
++  picture.height = texture->params.h;
++  return picture.texture != 0;
++}
++
++void CDVBridgeGLES::DropAside()
++{
++  for (dvbridge_renderer*& aside : m_aside)
++  {
++    if (aside && m_gl)
++      TakeStaleGLErrors("the pictures drawn aside for the video analyser are let go");
++    dvbridge_renderer_destroy(aside);
++    aside = nullptr;
++  }
++}
++
+ void CDVBridgeGLES::SetLut(const dvbridge_lut* lut)
+ {
+   if (lut == m_lut)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 5c99f3dcf2c40c8e84256e89fe2a6f06b36ba711..9efe1daf59e377468e08b9d334c8a7707dd27a70 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -594,6 +594,33 @@ public:
+                     int width,
+                     int height,
+                     unsigned int serial);
++  //! Hades: a picture drawn aside for the video analyser (DrawAside()): a texture of RGB whose channels are
++  //! 10-bit codes in full range, its first row the top
++  struct AsidePicture
++  {
++    unsigned int texture = 0;
++    int width = 0;
++    int height = 0;
++  };
++  //! Hades: the picture that PrepareConversion() (metadata given), PreparePlain() (plain given) or native
++  //! output drew last, drawn again aside for the video analyser by a renderer of its own
++  //! (dvbridge_render_aside(), with what of this bridge's renderer chooses another picture on purpose): with
++  //! mapping nullptr, as composed (of Dolby Vision, the reconstruction alone: BT.2020, PQ); else mapped as
++  //! mapping says (the settings saved, where a picture profile changed them), with this bridge's 3D LUT and
++  //! upscaler. view and the size as for PrepareConversion(); the place of the picture is the whole of it
++  //! where view's destination is. Each of the two kinds keeps its renderer until DropAside(). Nothing of
++  //! the bridge's own pictures changes. false: none was drawn.
++  bool DrawAside(const Layer& base,
++                 const AVFrame* enhancement,
++                 const CDVMetadataBuffer* metadata,
++                 const dvbridge_plain* plain,
++                 dvbridge_view view,
++                 int width,
++                 int height,
++                 const dvbridge_hdr10_mapping* mapping,
++                 AsidePicture& picture);
++  //! Hades: lets go of the renderers of DrawAside() (the video analyser closed, or the bridge goes)
++  void DropAside();
+   //! Hades: the upscaler of the pictures that PreparePlain() draws (dvbridge_upscale.h,
+   //! videoplayer.hadesupscaler*), after InitializeConversion(); (V11) or, on the bridge of native output, of
+   //! the pictures of Dolby Vision that it draws larger than they are: its shaders loaded from Kodi's system
+@@ -801,6 +828,9 @@ private:
+   dvbridge_renderer* m_renderer = nullptr;
+   //! Hades: the upscaler of PreparePlain() or of native output (SetUpscaler()), freed before the GPU it is of
+   dvbridge_upscaler m_upscaler{};
++  //! Hades: the renderers of DrawAside(), made when it is first asked: the picture as composed, and as
++  //! another mapping maps it (destroyed before the upscaler and the 3D LUT that they may draw with)
++  std::array<dvbridge_renderer*, 2> m_aside{};
+   //! Hades: the 3D LUT of the display (SetLut()); the caller's
+   const dvbridge_lut* m_lut = nullptr;
+   dvbridge_gl_packer* m_packer = nullptr;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+index 5d052acfd3c49077a3846101b674c19c86deb8ab..ed48542384fe50921a51683dc6127d0eeb07308a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -162,6 +162,8 @@ uniform vec4 uRect;
+ uniform ivec2 uLuma;
+ uniform vec4 uRange;
+ uniform mat3 uToRgb;
++uniform int uRgb;
++uniform int uCrAlpha;
+ #else
+ uniform highp sampler2D uSource;
+ #endif
+@@ -207,16 +209,25 @@ ivec3 sampleAt(int x, int y)
+   float fy = uRect.y + (float(y) + 0.5) * (uRect.w - uRect.y) / float(uGrid.y);
+   int px = clamp(int(fx), 0, uLuma.x - 1);
+   int py = clamp(int(fy), 0, uLuma.y - 1);
++  // a picture of RGB drawn aside: its codes
++  if (uRgb != 0)
++  {
++    vec3 v = texelFetch(uPlane0, ivec2(px, py), 0).rgb;
++    return ivec3(clamp(floor(v * 1023.0 + 0.5), 0.0, 1023.0));
++  }
+   int cx = uSubsampled != 0 ? px >> 1 : px;
+   int cy = uSubsampled != 0 ? py >> 1 : py;
+   float l = raw(texelFetch(uPlane0, ivec2(px, py), 0).r);
+   vec2 c;
+   if (uPlanar != 0)
+-    c = vec2(raw(texelFetch(uPlane1, ivec2(cx, cy), 0).r), raw(texelFetch(uPlane2, ivec2(cx, cy), 0).r));
++  {
++    vec4 v = texelFetch(uPlane2, ivec2(cx, cy), 0);
++    c = vec2(raw(texelFetch(uPlane1, ivec2(cx, cy), 0).r), raw(uCrAlpha != 0 ? v.a : v.r));
++  }
+   else
+   {
+-    vec2 t = texelFetch(uPlane1, ivec2(cx, cy), 0).rg;
+-    c = vec2(raw(t.x), raw(t.y));
++    vec4 t = texelFetch(uPlane1, ivec2(cx, cy), 0);
++    c = vec2(raw(t.x), raw(uCrAlpha != 0 ? t.a : t.y));
+   }
+   vec3 ycc = vec3((l - uRange.x) * uRange.y, (c.x - uRange.z) * uRange.w, (c.y - uRange.z) * uRange.w);
+   vec3 rgb = clamp(uToRgb * ycc, 0.0, 1.0);
+@@ -462,10 +473,11 @@ bool CEngine::Init(std::string& why)
+   glSamplerParameteri(m_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   glSamplerParameteri(m_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   Made(1);
++  // (the comparison's made where a pass first needs it, as the input's readback: MeasureInput())
+   glGenBuffers(2, m_counters);
+-  for (GLuint b : m_counters)
++  for (int i = 0; i < 2; ++i)
+   {
+-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b);
++    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_counters[i]);
+     glBufferData(GL_SHADER_STORAGE_BUFFER, BYTES, nullptr, GL_DYNAMIC_COPY);
+   }
+   Made(2, 2 * BYTES);
+@@ -477,8 +489,8 @@ bool CEngine::Init(std::string& why)
+     Made(1, BYTES);
+     if (m_timer)
+     {
+-      glGenQueries(4, s.queries);
+-      Made(4);
++      glGenQueries(6, s.queries);
++      Made(6);
+     }
+   }
+   return true;
+@@ -551,10 +563,15 @@ void CEngine::Release()
+       glDeleteBuffers(1, &s.input);
+       Gone(1, BYTES);
+     }
++    if (s.compare)
++    {
++      glDeleteBuffers(1, &s.compare);
++      Gone(1, BYTES);
++    }
+     if (s.queries[0])
+     {
+-      glDeleteQueries(4, s.queries);
+-      Gone(4);
++      glDeleteQueries(6, s.queries);
++      Gone(6);
+     }
+     s = Slot{};
+   }
+@@ -577,6 +594,12 @@ void CEngine::Release()
+     m_counters[0] = m_counters[1] = 0;
+     Gone(2, 2 * BYTES);
+   }
++  if (m_counters[2])
++  {
++    glDeleteBuffers(1, &m_counters[2]);
++    m_counters[2] = 0;
++    Gone(1, BYTES);
++  }
+   if (m_sampler)
+   {
+     glDeleteSamplers(1, &m_sampler);
+@@ -598,6 +621,7 @@ void CEngine::Release()
+   m_copyWidth = m_copyHeight = 0;
+   m_building = -1;
+   m_timing = false;
++  m_timingWhich = -1;
+   m_init = false;
+ }
+ 
+@@ -629,7 +653,8 @@ CEngine::Slot* CEngine::Current()
+       Slot& s = m_slots[i];
+       s.hasInput = false;
+       s.hasOutput = false;
+-      s.queried[0] = s.queried[1] = false;
++      s.hasCompare = false;
++      s.queried[0] = s.queried[1] = s.queried[2] = false;
+       s.timesLost = false;
+       s.id = m_nextId++;
+       return &s;
+@@ -644,6 +669,12 @@ void CEngine::BeginTime(int which)
+     return;
+   m_queryCounter(s->queries[2 * which], GL_TIMESTAMP_EXT);
+   m_timing = true;
++  m_timingWhich = which;
++}
++
++void CEngine::TimeFrom(bool compare)
++{
++  BeginTime(compare ? 2 : 0);
+ }
+ 
+ void CEngine::EndTime(int which)
+@@ -714,23 +745,38 @@ bool CEngine::EnsureCopy(int width, int height)
+   return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+ }
+ 
+-bool CEngine::MeasureInput(const InputSource& in, const Params& p)
++bool CEngine::MeasureInput(const InputSource& in, const Params& p, bool compare)
+ {
++  const int which = compare ? 2 : 0;
+   if (!m_init || p.width <= 0 || p.height <= 0 || in.width <= 0 || in.height <= 0 || !in.textures[0] ||
+-      !in.textures[1] || (in.planar && !in.textures[2]))
++      (!in.rgb && (!in.textures[1] || (in.planar && !in.textures[2]))))
++  {
++    if (m_timing && m_timingWhich == which)
++      m_timing = false;
+     return false;
++  }
+   Slot* s = Current();
+   if (!s)
+     return false;
+   CKeepState keep;
+-  if (!s->input)
++  unsigned int& readback = compare ? s->compare : s->input;
++  if (!readback)
+   {
+-    glGenBuffers(1, &s->input);
+-    glBindBuffer(GL_COPY_WRITE_BUFFER, s->input);
++    glGenBuffers(1, &readback);
++    glBindBuffer(GL_COPY_WRITE_BUFFER, readback);
+     glBufferData(GL_COPY_WRITE_BUFFER, BYTES, nullptr, GL_STREAM_READ);
+     Made(1, BYTES);
+   }
+-  BeginTime(0);
++  if (compare && !m_counters[2])
++  {
++    glGenBuffers(1, &m_counters[2]);
++    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_counters[2]);
++    glBufferData(GL_SHADER_STORAGE_BUFFER, BYTES, nullptr, GL_DYNAMIC_COPY);
++    Made(1, BYTES);
++  }
++  // (begun already where its picture was drawn aside for it: TimeFrom())
++  if (!m_timing || m_timingWhich != which)
++    BeginTime(which);
+   glUseProgram(m_planes);
+   for (int i = 0; i < 3; ++i)
+   {
+@@ -741,6 +787,8 @@ bool CEngine::MeasureInput(const InputSource& in, const Params& p)
+   glUniform1i(glGetUniformLocation(m_planes, "uPlane0"), 0);
+   glUniform1i(glGetUniformLocation(m_planes, "uPlane1"), 1);
+   glUniform1i(glGetUniformLocation(m_planes, "uPlane2"), 2);
++  glUniform1i(glGetUniformLocation(m_planes, "uRgb"), in.rgb ? 1 : 0);
++  glUniform1i(glGetUniformLocation(m_planes, "uCrAlpha"), in.crAlpha ? 1 : 0);
+   glUniform1i(glGetUniformLocation(m_planes, "uPlanar"), in.planar ? 1 : 0);
+   glUniform1i(glGetUniformLocation(m_planes, "uSubsampled"), in.subsampled ? 1 : 0);
+   glUniform1f(glGetUniformLocation(m_planes, "uStorageMax"), in.storage > 8 ? 65535.0f : 255.0f);
+@@ -755,10 +803,18 @@ bool CEngine::MeasureInput(const InputSource& in, const Params& p)
+   for (int i = 0; i < 9; ++i)
+     toRgb[i] = static_cast<float>(m[i]);
+   glUniformMatrix3fv(glGetUniformLocation(m_planes, "uToRgb"), 1, GL_TRUE, toRgb.data());
+-  Count(m_planes, m_counters[1], s->input, p);
+-  EndTime(0);
+-  s->hasInput = true;
+-  s->inputParams = p;
++  Count(m_planes, m_counters[compare ? 2 : 1], readback, p);
++  EndTime(which);
++  if (compare)
++  {
++    s->hasCompare = true;
++    s->compareParams = p;
++  }
++  else
++  {
++    s->hasInput = true;
++    s->inputParams = p;
++  }
+   return true;
+ }
+ 
+@@ -850,15 +906,17 @@ bool CEngine::Collect(Pass& pass)
+   pass.output = s.outputParams;
+   pass.hasInput = s.hasInput;
+   pass.input = s.inputParams;
++  pass.hasCompare = s.hasCompare;
++  pass.compare = s.compareParams;
+   pass.cpuUs = s.cpuUs;
+   pass.gpuUs = -1.0;
+   // (a disjoint period in flight: TimesLost(); GL_GPU_DISJOINT_EXT is read by the window system alone,
+   // since reading it clears it for every other reader)
+-  if (m_timer && !s.timesLost && (s.queried[0] || s.queried[1]))
++  if (m_timer && !s.timesLost && (s.queried[0] || s.queried[1] || s.queried[2]))
+   {
+     double total = 0.0;
+     bool all = true;
+-    for (int i = 0; i < 2 && all; ++i)
++    for (int i = 0; i < 3 && all; ++i)
+     {
+       if (!s.queried[i])
+         continue;
+@@ -900,6 +958,10 @@ bool CEngine::Collect(Pass& pass)
+     read(s.input, pass.inputCounts);
+   else
+     pass.inputCounts.clear();
++  if (s.hasCompare)
++    read(s.compare, pass.compareCounts);
++  else
++    pass.compareCounts.clear();
+   glBindBuffer(GL_COPY_READ_BUFFER, static_cast<GLuint>(previous));
+   s.pending = false;
+   return ok;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+index 5b0f0df14d8523f2f8fed0a80bbda1055bd70d4b..d033b3112cd348986b297988db4d7f558206b17b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+@@ -32,10 +32,18 @@ struct OutputSource
+   bool topFirst = false;
+ };
+ 
+-//! The picture as it comes in: the planes of Y'CbCr that the bridge draws from
++//! The picture as it comes in: the planes of Y'CbCr that the bridge (or Kodi's own renderer) draws from;
++//! or a picture of RGB that the bridge drew aside for the analyser (rgb)
+ struct InputSource
+ {
+   std::array<unsigned int, 3> textures{}; //!< GL_TEXTURE_2D: Y, then CbCr (semi-planar) or Cb and Cr
++  //! one texture of RGB (textures[0]) whose channels are 10-bit codes, read as [0, 1] (the picture of
++  //! Dolby Vision as composed, or as the settings saved map it: CDVBridgeGLES::DrawAside()), its first
++  //! row the top; nothing of storage, shift or format is read
++  bool rgb = false;
++  //! Cr in the alpha of its texture: Kodi's own planes of 8 bits (V in GL_ALPHA; NV12's CbCr in
++  //! GL_LUMINANCE_ALPHA, Cb in its luminance)
++  bool crAlpha = false;
+   bool planar = false; //!< three planes; else Y and CbCr
+   bool subsampled = true; //!< 4:2:0 (chroma planes half each way); else 4:4:4
+   int width = 0; //!< of the luma plane
+@@ -50,7 +58,8 @@ struct InputSource
+   double y1 = 0.0;
+ };
+ 
+-//! A pass come back: the counters of the output, and of the input where it was measured
++//! A pass come back: the counters of the output, and of the input where it was measured, and of the
++//! comparison (the picture as the settings saved map it, where a picture profile changed them)
+ struct Pass
+ {
+   uint64_t id = 0;
+@@ -59,6 +68,9 @@ struct Pass
+   bool hasInput = false;
+   Params input;
+   std::vector<uint32_t> inputCounts;
++  bool hasCompare = false;
++  Params compare;
++  std::vector<uint32_t> compareCounts;
+   double gpuUs = -1.0; //!< its time on the GPU (-1: not known)
+   double cpuUs = 0.0; //!< its time on the render thread
+ };
+@@ -90,8 +102,14 @@ public:
+   //! No pass can start: all of them in flight
+   bool Busy() const;
+ 
+-  //! The input of this frame (before MeasureOutput()); false: nothing measured
+-  bool MeasureInput(const InputSource& source, const Params& params);
++  //! The input of this frame (before MeasureOutput()); false: nothing measured. compare: into the
++  //! comparison's counters instead (Pass::compareCounts)
++  bool MeasureInput(const InputSource& source, const Params& params, bool compare = false);
++  //! The time of the input (or of the comparison) on the GPU begins now, before the picture that it
++  //! measures is drawn aside (the bridge's work for the analyser is its cost too); MeasureInput() ends
++  //! it. TimeDrop(): nothing came to measure
++  void TimeFrom(bool compare);
++  void TimeDrop() { m_timing = false; }
+   //! The output of this frame
+   bool MeasureOutput(const OutputSource& source, const Params& params);
+   //! ... from a source found within the time of the pass (native Dolby Vision's capture framebuffer
+@@ -117,16 +135,19 @@ private:
+   {
+     unsigned int output = 0; //!< readback buffers
+     unsigned int input = 0;
+-    unsigned int queries[4]{}; //!< timestamps: the input's start and end, the output's
+-    bool queried[2]{};
++    unsigned int compare = 0;
++    unsigned int queries[6]{}; //!< timestamps: the input's start and end, the output's, the comparison's
++    bool queried[3]{};
+     bool timesLost = false; //!< a disjoint period while its queries were in flight
+     void* fence = nullptr;
+     bool pending = false;
+     bool hasInput = false;
+     bool hasOutput = false;
++    bool hasCompare = false;
+     uint64_t id = 0;
+     Params outputParams;
+     Params inputParams;
++    Params compareParams;
+     double cpuUs = 0.0;
+   };
+ 
+@@ -149,7 +170,7 @@ private:
+   unsigned int m_rgb = 0;
+   unsigned int m_planes = 0;
+   unsigned int m_table = 0; //!< uniform buffer: the table of the codes
+-  unsigned int m_counters[2]{}; //!< SSBOs: output, input
++  unsigned int m_counters[3]{}; //!< SSBOs: output, input, comparison
+   unsigned int m_copy = 0; //!< the picture copied, RGB10_A2
+   unsigned int m_copyFbo = 0;
+   unsigned int m_sampler = 0; //!< nearest, clamped: every texture read complete, whatever its own filter
+@@ -159,6 +180,7 @@ private:
+   int m_building = -1; //!< the slot of this frame's pass, or -1
+   uint64_t m_nextId = 1;
+   bool m_timing = false;
++  int m_timingWhich = -1; //!< (of BeginTime())
+ };
+ 
+ } // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h
+index ed80e2ddd4b886ed8acec82263071d0926ca285f..6bec6458ce7a476fdc05acc8b909c364f3e361e2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h
+@@ -12,6 +12,9 @@
+ // headers come with its library.
+ 
+ #include "DVBridgeGLES.h"
++#include "HadesScopesService.h"
++
++#include <functional>
+ 
+ struct dvbridge_plain;
+ 
+@@ -29,4 +32,36 @@ void TapInput(const CDVBridgeGLES::Layer& layer,
+               double y0,
+               double x1,
+               double y1);
++
++//! What the pictures drawn aside are asked for (TapAside())
++struct AsideAsk
++{
++  //! the input is the picture of Dolby Vision as composed, which the bridge draws aside (Hades maps it:
++  //! Low-Latency, as HDR10 to the display, to SDR)
++  bool composed = false;
++  //! the comparison: Compare::MEASURED draws the picture as the settings saved map it; the others are
++  //! said without drawing anything
++  Compare compare = Compare::NONE;
++  Signal compareSignal; //!< (Compare::MEASURED) what that picture is in: full range
++  bool compareSceneKept = false; //!< ... drawn with the profile's measurement of the scenes
++  bool lowLatency = false; //!< the output is Dolby Vision Low-Latency, which Hades maps
++  bool afterInput = false; //!< TapInput() was asked before, for the same picture in this frame
++};
++
++//! A picture drawn aside (CDVBridgeGLES::DrawAside())
++using AsidePicture = CDVBridgeGLES::AsidePicture;
++
++/*!
++ * \brief The render thread, where the bridge draws a picture, outside the time of the frame's own work (after
++ *        it, or before it begins on native output): in a frame that measures (Cadence, asked once a frame),
++ *        draw is asked for the picture as composed (true) and for the one of the settings
++ *        saved (false), which it draws aside (CDVBridgeGLES::DrawAside()) into a texture of RGB of 10-bit codes
++ *        whose first row is the top; each is measured whole, with the GPU's time of drawing it. release lets
++ *        go of what draw keeps for it, on the render thread, when the analyser closes. Nothing where the
++ *        analyser is closed (the caller asks IsActive() first); nothing of the frame's picture changes.
++ * \return true where anything was drawn aside (work of the GPU that is not the frame's own)
++ */
++bool TapAside(const AsideAsk& ask,
++              const std::function<bool(bool composed, AsidePicture& picture)>& draw,
++              const std::function<void()>& release);
+ } // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index cf59e11b73d9e35f3c6ed20903420668774385dc..b99c5209e95cb7145b6643335aff64e3f5794ed2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -27,6 +27,7 @@
+ #include <array>
+ #include <chrono>
+ #include <condition_variable>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -66,7 +67,12 @@ struct Context
+   Signal input;
+   double limitNits = 0.0;
+   bool displayMaps = false;
++  bool lowLatency = false;
+   bool dolbyVisionMapped = false;
++  bool inputComposed = false;
++  Compare compare = Compare::NONE;
++  Signal compareSignal;
++  bool compareSceneKept = false;
+   float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
+   bool profilesOn = false;
+   std::string profile;
+@@ -203,11 +209,21 @@ private:
+     s.input = c.input;
+     s.hasInput = p.hasInput;
+     s.displayMaps = c.displayMaps;
++    s.lowLatency = c.lowLatency;
+     s.dolbyVisionMapped = c.dolbyVisionMapped;
++    s.inputComposed = p.hasInput && c.inputComposed;
+     s.limitNits = c.limitNits;
+     s.outStats = StatsOf(p.outputCounts.data(), c.output);
+     if (p.hasInput)
+       s.inStats = StatsOf(p.inputCounts.data(), c.input);
++    // (a comparison drawn aside counts only where it came back with the pass)
++    s.compare = c.compare == Compare::MEASURED && !p.hasCompare ? Compare::NONE : c.compare;
++    if (s.compare == Compare::MEASURED)
++    {
++      s.compareSignal = c.compareSignal;
++      s.compareStats = StatsOf(p.compareCounts.data(), c.compareSignal);
++      s.compareSceneKept = c.compareSceneKept;
++    }
+     s.mode = m_mode;
+     const int limitCode = c.output.transfer == Transfer::PQ && c.limitNits > 0.0
+                               ? CodeOfNits(c.output, c.limitNits)
+@@ -277,6 +293,15 @@ struct Service
+   int64_t frameStart = 0; //!< the time of the render thread spent on this frame's pass
+   double inputUs = 0.0;
+   Signal inputSignal;
++  //! of this frame (TapAside()): the input is the picture of Dolby Vision as composed; the comparison;
++  //! Low-Latency
++  bool inputComposed = false;
++  Compare compare = Compare::NONE;
++  Signal compareSignal;
++  bool compareSceneKept = false;
++  bool lowLatency = false;
++  //! lets go of what the window system keeps for TapAside() (its pictures drawn aside), with the engine
++  std::function<void()> asideRelease;
+   std::map<uint64_t, Context> contexts;
+   CDrawer drawer;
+   double gpuSum = 0.0;
+@@ -353,6 +378,34 @@ void EndFrame(Service& s)
+   s.due = false;
+   s.inputMeasured = false;
+   s.inputUs = 0.0;
++  s.inputComposed = false;
++  s.compare = Compare::NONE;
++  s.compareSceneKept = false;
++  s.lowLatency = false;
++}
++
++//! The engine and everything of the analyser on the GPU let go (the render thread, with the context)
++void LetGo(Service& s)
++{
++  if (s.engine)
++    s.engine->Release();
++  s.engine.reset();
++  s.contexts.clear();
++  if (s.asideRelease)
++  {
++    s.asideRelease();
++    s.asideRelease = nullptr;
++  }
++  g_active = false;
++}
++
++//! The input of this frame from its planes (or a picture drawn aside: compare, into the comparison's
++//! counters), in the part of it shown; false: nothing measured
++bool MeasureIn(Service& s, const InputSource& in, const Signal& signal, bool compare)
++{
++  const int density = std::min(s.cadence.Density(), MaxDensityFor(in.x1 - in.x0));
++  return s.engine->MeasureInput(
++      in, ParamsOf(signal, density, RowsFor(density, in.x1 - in.x0, in.y1 - in.y0), 0.0), compare);
+ }
+ 
+ Signal OutputSignal(CWinSystemBase& ws, double& limitNits)
+@@ -421,13 +474,7 @@ void Close()
+   s.drawer.Stop();
+   // its GL objects are let go here where this is the render thread, else at its next frame
+   if (CServiceBroker::GetAppMessenger()->IsProcessThread())
+-  {
+-    if (s.engine)
+-      s.engine->Release();
+-    s.engine.reset();
+-    s.contexts.clear();
+-    g_active = false;
+-  }
++    LetGo(s);
+ }
+ 
+ void SetMode(WaveMode mode)
+@@ -453,11 +500,7 @@ void TapOutput(CBaseRenderer& renderer)
+   if (!s.open)
+   {
+     // closed elsewhere than on the render thread: let go of what is left, here
+-    if (s.engine)
+-      s.engine->Release();
+-    s.engine.reset();
+-    s.contexts.clear();
+-    g_active = false;
++    LetGo(s);
+     return;
+   }
+   CWinSystemBase* ws = CServiceBroker::GetWinSystem();
+@@ -586,6 +629,11 @@ void TapOutput(CBaseRenderer& renderer)
+     return;
+   }
+   c.input = s.inputSignal;
++  c.inputComposed = s.inputComposed;
++  c.lowLatency = c.displayMaps && s.lowLatency;
++  c.compare = s.compare;
++  c.compareSignal = s.compareSignal;
++  c.compareSceneKept = s.compareSceneKept;
+   c.x1 = static_cast<float>(x0);
+   c.y1 = static_cast<float>(y0);
+   c.x2 = static_cast<float>(x1);
+@@ -708,13 +756,129 @@ void TapInput(const CDVBridgeGLES::Layer& layer,
+   in.y0 = y0;
+   in.x1 = x1;
+   in.y1 = y1;
+-  const int density = std::min(s.cadence.Density(), MaxDensityFor(x1 - x0));
+-  if (!s.engine->MeasureInput(in, ParamsOf(signal, density, RowsFor(density, x1 - x0, y1 - y0), 0.0)))
++  if (!MeasureIn(s, in, signal, false))
+     return;
+   s.inputMeasured = true;
+   s.inputSignal = signal;
+   s.inputUs = static_cast<double>(NowUs() - start);
+ }
++
++bool TapAside(const AsideAsk& ask,
++              const std::function<bool(bool composed, AsidePicture& picture)>& draw,
++              const std::function<void()>& release)
++{
++  if (!IsActive())
++    return false;
++  Service& s = Get();
++  if (!s.open || !s.engine || s.failed)
++    return false;
++  // (measured in the left eye, as TapOutput() measures it)
++  if (CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView() == RenderStereoView::RIGHT)
++    return false;
++  if (!s.asideRelease && release)
++    s.asideRelease = release;
++  const int64_t start = NowUs();
++  // a frame that measured and never came to its output: dropped (TapInput() of this frame asked first)
++  if (s.decided && !ask.afterInput)
++  {
++    s.engine->Abandon();
++    EndFrame(s);
++  }
++  if (!Decide(s))
++    return false;
++  s.lowLatency = ask.lowLatency;
++  // (what is said without drawing anything; a comparison drawn aside once it is measured)
++  s.compare = ask.compare == Compare::MEASURED ? Compare::NONE : ask.compare;
++  const auto measure = [&](bool composed, const Signal& signal)
++  {
++    s.engine->TimeFrom(!composed);
++    AsidePicture picture;
++    InputSource in;
++    const bool drawn = draw(composed, picture) && picture.texture && picture.width > 0 && picture.height > 0;
++    in.rgb = true;
++    in.textures = {picture.texture, 0, 0};
++    in.width = picture.width;
++    in.height = picture.height;
++    in.x1 = picture.width;
++    in.y1 = picture.height;
++    if (!drawn || !MeasureIn(s, in, signal, !composed))
++    {
++      s.engine->TimeDrop();
++      return false;
++    }
++    return true;
++  };
++  bool asked = false;
++  // the picture of Dolby Vision as composed: BT.2020, PQ, full range (dvbridge_render_aside())
++  if (ask.composed && !s.inputMeasured)
++  {
++    asked = true;
++    Signal composed;
++    composed.transfer = Transfer::PQ;
++    composed.primaries = Primaries::BT2020;
++    if (measure(true, composed))
++    {
++      s.inputMeasured = true;
++      s.inputSignal = composed;
++      s.inputComposed = true;
++    }
++  }
++  if (ask.compare == Compare::MEASURED)
++  {
++    asked = true;
++    if (measure(false, ask.compareSignal))
++    {
++      s.compare = Compare::MEASURED;
++      s.compareSignal = ask.compareSignal;
++      s.compareSceneKept = ask.compareSceneKept;
++    }
++  }
++  s.inputUs += static_cast<double>(NowUs() - start);
++  return asked;
++}
+ #endif
+ 
++void TapKodiInput(const InputSource& source, int colorSpace, int primaries, int transfer)
++{
++  if (!IsActive())
++    return;
++  Service& s = Get();
++  if (!s.open || !s.engine || s.failed || s.inputMeasured)
++    return;
++  // (a picture drawn in each eye: measured in the left one, as TapOutput() measures it)
++  if (CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView() == RenderStereoView::RIGHT)
++    return;
++  const int64_t start = NowUs();
++  // a frame that measured its input and never came to its output: dropped
++  if (s.decided)
++  {
++    s.engine->Abandon();
++    EndFrame(s);
++  }
++  if (!Decide(s))
++    return;
++  // its colour as Kodi's shaders take it (CLinuxRendererGLES, as for a picture that the bridge maps:
++  // an unspecified matrix by the size of the picture, unspecified primaries BT.709)
++  InputSource in = source;
++  Signal signal;
++  const bool large = source.width > 1024 || source.height >= 600;
++  in.format.matrix = colorSpace == AVCOL_SPC_BT2020_NCL || colorSpace == AVCOL_SPC_BT2020_CL ? Matrix::BT2020
++                     : colorSpace == AVCOL_SPC_BT709                                         ? Matrix::BT709
++                     : colorSpace == AVCOL_SPC_UNSPECIFIED ? (large ? Matrix::BT709 : Matrix::BT601)
++                                                           : Matrix::BT601;
++  signal.transfer = transfer == AVCOL_TRC_SMPTE2084      ? Transfer::PQ
++                    : transfer == AVCOL_TRC_ARIB_STD_B67 ? Transfer::HLG
++                                                         : Transfer::SDR;
++  signal.primaries = primaries == AVCOL_PRI_BT2020      ? Primaries::BT2020
++                     : primaries == AVCOL_PRI_BT470BG   ? Primaries::BT601_625
++                     : primaries == AVCOL_PRI_SMPTE170M ? Primaries::BT601_525
++                     : primaries == AVCOL_PRI_SMPTE240M ? Primaries::BT601_525
++                                                        : Primaries::BT709;
++  if (!MeasureIn(s, in, signal, false))
++    return;
++  s.inputMeasured = true;
++  s.inputSignal = signal;
++  s.inputUs = static_cast<double>(NowUs() - start);
++}
++
+ } // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 3da13f07a6650de4805fae195feba9c4287da257..2ec6eacdb419c2b00ead509e4fff3d94aa4ac8c2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -22,7 +22,9 @@ class CBaseRenderer;
+  * Closed, nothing of it exists: CRenderManager::Render() asks IsActive(), one load of an atomic,
+  * and goes on. Open (the dialog), the render thread measures the video after it is drawn and before
+  * anything is drawn over it (TapOutput(), where the captures of the video are served), and the
+- * picture that the bridge maps, where it maps one (TapInput(), HadesScopesInput.h), when Cadence
++ * picture that the bridge maps, where it maps one (TapInput(), HadesScopesInput.h), or the picture of
++ * Dolby Vision that it composes and the picture as the settings saved would map it where a picture
++ * profile changed them (TapAside()), or the planes of Kodi's own renderer (TapKodiInput()), when Cadence
+  * says so; a thread of its own, alive only while it is open, makes the numbers and the pictures of
+  * the graphs that the dialog takes (Take()). Nothing here draws into the video or changes how it is
+  * drawn.
+@@ -47,6 +49,16 @@ constexpr int WAVEFORM_HEIGHT = 288;
+ constexpr int CHART_WIDTH = 256;
+ constexpr int CHART_HEIGHT = 288;
+ 
++//! How the picture as the settings saved would map it compares, where a picture profile changed the
++//! settings of the mapping of this picture (Shown::compare)
++enum class Compare
++{
++  NONE, //!< nothing to compare: no profile changes how Hades maps this picture
++  MEASURED, //!< drawn aside and measured: Shown::compareStats
++  SAME, //!< the profile gives the values that are saved: the same picture
++  SCENE //!< the profile changes only how the scenes are measured, which a picture drawn aside cannot undo
++};
++
+ //! What the dialog shows
+ enum class State
+ {
+@@ -66,7 +78,13 @@ struct Shown
+   Signal input;
+   bool hasInput = false;
+   bool displayMaps = false; //!< native Dolby Vision: the display maps the picture sent
++  bool lowLatency = false; //!< ... but Dolby Vision Low-Latency, which Hades maps to the display
+   bool dolbyVisionMapped = false; //!< Hades maps a Dolby Vision picture: its input is not measured here
++  bool inputComposed = false; //!< the input is the picture of Dolby Vision as composed (TapAside())
++  Compare compare = Compare::NONE;
++  Signal compareSignal;
++  Stats compareStats; //!< (Compare::MEASURED)
++  bool compareSceneKept = false; //!< (Compare::MEASURED) the profile's measurement of the scenes kept
+   Stats outStats;
+   Stats inStats;
+   double limitNits = 0.0; //!< the display's peak where it is known (PQ)
+@@ -104,4 +122,14 @@ bool Take(Shown& shown, uint64_t generation);
+ //! The render thread, after the video is drawn and nothing over it (CRenderManager::Render())
+ void TapOutput(CBaseRenderer& renderer);
+ 
++struct InputSource;
++/*!
++ * \brief The render thread, where Kodi's own renderer draws the picture (CLinuxRendererGLES, a picture
++ *        that does not go through the bridge): its planes, before it draws them. Nothing where the
++ *        analyser is closed (the caller asks IsActive() first); nothing of the planes changes.
++ * \param colorSpace, primaries, transfer the colour of the picture as FFmpeg numbers it (AVColorSpace,
++ *        AVColorPrimaries, AVColorTransferCharacteristic), as the renderer takes it
++ */
++void TapKodiInput(const InputSource& source, int colorSpace, int primaries, int transfer);
++
+ } // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 8a75206d88819fd160d569cbcc4a14cf22f3981a..cf92f2e38cf1f8a0b09bed4d89c1cb2e46865334 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -23,6 +23,7 @@
+ #include "utils/log.h"
+ #ifdef HAVE_DVBRIDGE
+ #include "ServiceBroker.h"
++#include "cores/VideoPlayer/VideoRenderers/HadesScopesGL.h"
+ #include "windowing/gbm/WinSystemGbmGLESContext.h"
+ #include <algorithm>
+ #include <chrono>
+@@ -609,6 +610,43 @@ bool CRendererVAAPIGLES::WidenForBridge(int idx, CDVBridgeGLES::Layer& layer)
+     layer.planes[p] = widened[p];
+   return true;
+ }
++
++bool CRendererVAAPIGLES::ScopesPlanes(HADES_SCOPES::InputSource& in) const
++{
++  // Hades: for the video analyser, the textures of UploadTexture(): a picture copied into Kodi's NV12
++  // textures (UploadNV12Texture(): CbCr in GL_LUMINANCE_ALPHA), or the decoder's surface imported as
++  // two (Y in GL_R8 or GL_R16, CbCr in GL_RG8 or GL_RG16, a value of more than 8 bits in the high bits
++  // of its 16: GetShaderFormat()); 4:2:0 only, not the packed surfaces of 4:2:2 and 4:4:4
++  in.planar = false;
++  if (!m_isVAAPIBuffer)
++  {
++    in.crAlpha = true;
++    in.storage = 8;
++    in.format.depth = 8;
++    return true;
++  }
++  switch (m_vaapiFourcc)
++  {
++    case VA_FOURCC_NV12:
++      in.storage = in.format.depth = 8;
++      return true;
++    case VA_FOURCC_P010:
++      in.storage = 16;
++      in.shift = 6;
++      in.format.depth = 10;
++      return true;
++    case VA_FOURCC_P012:
++      in.storage = 16;
++      in.shift = 4;
++      in.format.depth = 12;
++      return true;
++    case VA_FOURCC_P016:
++      in.storage = in.format.depth = 16;
++      return true;
++    default:
++      return false;
++  }
++}
+ #endif
+ 
+ bool CRendererVAAPIGLES::CreateTexture(int index)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+index ee5cccb6bc01002cd87b511c0353cfe7bf4a7f2b..c86c81624694c501ef84834248dfc6fd2f5d9c96 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+@@ -73,6 +73,8 @@ protected:
+   //! the bridge takes as it takes any picture it maps)
+   bool CanUpscale(const VideoPicture& picture) const override;
+   int RenderUpscaled(int idx) override;
++  //! Hades: its textures as the video analyser reads them (CLinuxRendererGLES::ScopesPlanes())
++  bool ScopesPlanes(HADES_SCOPES::InputSource& in) const override;
+ #endif
+   void AfterRenderHook(int idx) override;
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 19d1f2f6eb431f7a18d4f33351fbda8ac886517b..77acc8c0036291055c164582ec0e419a51c9d1d1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -40,6 +40,8 @@
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+ #ifdef HAVE_DVBRIDGE
++#include "HadesScopesGL.h"
++#include "HadesScopesService.h"
+ #include "HwDecRender/DVViewGeometry.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "dvbridge_hdr10plus.h"
+@@ -3408,6 +3410,10 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+   else if (m_renderMethod & RENDER_GLSL)
+   {
+ #ifdef HAVE_DVBRIDGE
++    // Hades: the planes of this picture, measured by the video analyser while it is open (its input:
++    // TapScopesInput()), before it is drawn; nothing of them changes
++    if (HADES_SCOPES::IsActive() && m_currentField == FIELD_FULL)
++      TapScopesInput(index);
+     // Hades: the 3D LUT of the display for this picture, and the shaders with it or without it (before the scaler of
+     // a second pass is made: it may be the shader that applies it)
+     Lut3dTake();
+@@ -5018,3 +5024,54 @@ bool CLinuxRendererGLES::CaptureVideoOwnSize(KODI::RENDERING::CAPTURE::CaptureRe
+   result.format = buffer.format;
+   return true;
+ }
++
++#ifdef HAVE_DVBRIDGE
++void CLinuxRendererGLES::TapScopesInput(int index)
++{
++  // Hades: the planes that Kodi's shaders draw this picture from, for the video analyser
++  // (HADES_SCOPES::TapKodiInput()), in the textures that UploadTexture() filled, as ScopesPlanes()
++  // says they hold it; the part of the source shown (m_sourceRect)
++  const CPictureBuffer& buffer = m_buffers[index];
++  const CYuvPlane* planes = buffer.fields[FIELD_FULL];
++  HADES_SCOPES::InputSource in;
++  if (m_textureTarget != GL_TEXTURE_2D || !planes[0].id || !planes[1].id || !ScopesPlanes(in) ||
++      (in.planar && !planes[2].id))
++    return;
++  for (int i = 0; i < 3; ++i)
++    in.textures[i] = planes[i].id;
++  in.width = m_sourceWidth;
++  in.height = m_sourceHeight;
++  in.format.fullRange = buffer.m_srcFullRange;
++  in.x0 = m_sourceRect.x1;
++  in.y0 = m_sourceRect.y1;
++  in.x1 = m_sourceRect.x2;
++  in.y1 = m_sourceRect.y2;
++  HADES_SCOPES::TapKodiInput(in, buffer.m_srcColSpace, buffer.m_srcPrimaries,
++                             buffer.m_srcColTransfer);
++}
++
++bool CLinuxRendererGLES::ScopesPlanes(HADES_SCOPES::InputSource& in) const
++{
++  // Hades: 4:2:0 as UploadTexture() fills it: three planes (GL_R16 above 8 bits, the value in its low
++  // bits; of 8 bits, V in GL_ALPHA where they are not GL_R8: m_planarR8) or NV12 (CbCr in
++  // GL_LUMINANCE_ALPHA). Nothing else (a packed format) is read.
++  const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(m_format);
++  if (!desc || desc->nb_components != 3 || desc->log2_chroma_w != 1 || desc->log2_chroma_h != 1)
++    return false;
++  const int depth = desc->comp[0].depth;
++  const bool threePlanes = (desc->flags & AV_PIX_FMT_FLAG_PLANAR) && desc->comp[0].plane == 0 &&
++                           desc->comp[1].plane == 1 && desc->comp[2].plane == 2;
++  if (m_format == AV_PIX_FMT_NV12)
++    in.crAlpha = true;
++  else if (threePlanes)
++  {
++    in.planar = true;
++    in.crAlpha = depth <= 8 && !m_planarR8;
++  }
++  else
++    return false;
++  in.storage = depth > 8 ? 16 : 8;
++  in.format.depth = depth;
++  return true;
++}
++#endif
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index b617b21dba14a28ebc5f71d960474d0709741a49..acebddd9525515c41a249513b9381a3870e7e78a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -45,6 +45,10 @@ struct dvbridge_geometry;
+ struct dvbridge_gl_plane;
+ struct dvbridge_plain;
+ struct dvbridge_plain_hdr10plus;
++namespace HADES_SCOPES
++{
++struct InputSource;
++}
+ #endif
+ 
+ class CRenderSystemGLES;
+@@ -382,6 +386,12 @@ protected:
+   //! goes out as (none for HDR passed through to the display), its table on the GPU, and the shaders made again where
+   //! the LUT comes or goes. A picture drawn elsewhere than into the window (a capture) takes none and says nothing.
+   void Lut3dTake();
++  //! Hades: the planes of a picture that these shaders draw, to the video analyser while it is open
++  void TapScopesInput(int index);
++  //! Hades: how the textures that UploadTexture() filled hold the picture, for the video analyser (its
++  //! layout, bits and shift); false: a layout it does not read. A renderer that fills them otherwise
++  //! (CRendererVAAPIGLES) says its own
++  virtual bool ScopesPlanes(HADES_SCOPES::InputSource& in) const;
+   //! After it is drawn: whether the shader that wrote it to the window applied the LUT, to the window system
+   //! (CWinSystemGbmGLESContext::LutDrawn(): kodi.log and the player information)
+   void Lut3dDrawn();
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+index 5d1c6259a72142e270adcd6f777bb849b507ba0f..ff610be1dddfccfc79c59a716cd80f044e48f470 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -69,10 +69,10 @@ std::string SignalName(const Signal& s)
+   return StringUtils::Format("{} {}, {}", transfer, primaries, Text(s.limited ? 60777 : 60776));
+ }
+ 
+-//! The numbers of one side: its signal, then its peak and average
+-std::string NumbersOf(uint32_t side, const Signal& s, const Stats& st)
++//! The numbers of one side (its name): its signal, then its peak and average
++std::string NumbersOf(const std::string& side, const Signal& s, const Stats& st)
+ {
+-  std::string text = StringUtils::Format("[B]{}[/B]  {}", Text(side), SignalName(s));
++  std::string text = StringUtils::Format("[B]{}[/B]  {}", side, SignalName(s));
+   if (!st.valid)
+     return text;
+   if (s.Hdr())
+@@ -83,6 +83,37 @@ std::string NumbersOf(uint32_t side, const Signal& s, const Stats& st)
+                                          StringUtils::Format("{:.0f}", st.averageIre));
+   return text;
+ }
++//! The comparison without the picture profile (Shown::compare): its numbers and how much the profile
++//! changes the light, or why there is none; nothing where no profile changes the mapping
++std::string CompareWords(const Shown& shown)
++{
++  switch (shown.compare)
++  {
++    case Compare::MEASURED:
++    {
++      std::string text =
++          "[CR]" + NumbersOf(CGUIUtils::GetHadesString(63251, 57841), shown.compareSignal, shown.compareStats);
++      // (the light of each, as the numbers above give it)
++      const Stats& with = shown.outStats;
++      const Stats& without = shown.compareStats;
++      if (with.valid && without.valid && without.peakNits > 0.0 && without.averageNits > 0.0)
++        text += "[CR]" + StringUtils::Format(
++                             CGUIUtils::GetHadesString(63252, 57842),
++                             StringUtils::Format("{:+.0f}", (with.peakNits / without.peakNits - 1.0) * 100.0),
++                             StringUtils::Format("{:+.0f}",
++                                                 (with.averageNits / without.averageNits - 1.0) * 100.0));
++      if (shown.compareSceneKept)
++        text += "[CR]" + CGUIUtils::GetHadesString(63255, 57845);
++      return text;
++    }
++    case Compare::SAME:
++      return "[CR]" + CGUIUtils::GetHadesString(63253, 57843);
++    case Compare::SCENE:
++      return "[CR]" + CGUIUtils::GetHadesString(63254, 57844);
++    default:
++      return std::string();
++  }
++}
+ } // namespace
+ 
+ CGUIDialogHadesScopes::CGUIDialogHadesScopes()
+@@ -269,11 +300,15 @@ void CGUIDialogHadesScopes::Words(const Shown& shown)
+       break;
+     case State::MEASURED:
+     {
+-      numbers = NumbersOf(60761, shown.output, shown.outStats);
++      numbers = NumbersOf(Text(60761), shown.output, shown.outStats);
++      // (Hades maps Low-Latency to the display; the display maps the rest of native Dolby Vision)
+       if (shown.displayMaps)
+-        numbers += "[CR]" + Text(60767);
++        numbers += "[CR]" + (shown.lowLatency ? CGUIUtils::GetHadesString(63256, 57846) : Text(60767));
++      // (of Dolby Vision that Hades maps, the picture as composed, before its mapping)
+       if (shown.hasInput)
+-        numbers += "[CR]" + NumbersOf(60762, shown.input, shown.inStats);
++        numbers += "[CR]" + NumbersOf(shown.inputComposed ? CGUIUtils::GetHadesString(63250, 57840)
++                                                          : Text(60762),
++                                      shown.input, shown.inStats);
+       else if (shown.dolbyVisionMapped)
+         numbers += "[CR]" + Text(60768);
+       else
+@@ -284,6 +319,8 @@ void CGUIDialogHadesScopes::Words(const Shown& shown)
+         numbers += "[CR]" + StringUtils::Format(Text(60766),
+                                                 StringUtils::Format("{:.1f}", shown.outStats.highPercent),
+                                                 StringUtils::Format("{:.1f}", shown.outStats.lowPercent));
++      // the picture as the settings saved would map it, where the picture profile changes them
++      numbers += CompareWords(shown);
+       if (shown.profilesOn)
+         profile = shown.profile.empty()
+                       ? Text(60779)
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index 1edab67155149de5bf752e76e0afaa0e3738d5e1..1a6b2a8cba832e8e3b96002ba409e730136f8ff1 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -293,6 +293,8 @@ std::shared_ptr<const Decision> DecisionOf(unsigned int video)
+ 
+ std::optional<int> Override(const char* setting, unsigned int video)
+ {
++  if (video == SETTINGS_SAVED)
++    return std::nullopt;
+   std::unique_lock lock(g_lock);
+   for (const Kept& k : g_kept)
+     if (k.decision && k.video == video)
+diff --git a/xbmc/settings/HadesProfilesKodi.h b/xbmc/settings/HadesProfilesKodi.h
+index 5b1051e1242692e26ac41839d9ac9097c6dee212..e4d9935d8dff9f12f55a32aa0d3b6e49a4f22c49 100644
+--- a/xbmc/settings/HadesProfilesKodi.h
++++ b/xbmc/settings/HadesProfilesKodi.h
+@@ -12,6 +12,7 @@
+ #include "settings/PictureDefaults.h"
+ #include "settings/lib/ISettingCallback.h"
+ 
++#include <limits>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -72,7 +73,10 @@ std::shared_ptr<const Decision> DecisionOf(unsigned int video);
+ /*!
+  * \brief The value that the profile of a video gives a setting, which the reader takes in place of the
+  *        setting's own; nothing where no profile sets it (any thread)
++ * \param video the number of the video, or SETTINGS_SAVED: nothing (the settings as they are saved, for
++ *        the video analyser's comparison without the profile)
+  */
++constexpr unsigned int SETTINGS_SAVED = std::numeric_limits<unsigned int>::max();
+ std::optional<int> Override(const char* setting, unsigned int video);
+ 
+ /*!
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index eb1e9d941a5bb8bb71c7291f0be8bad88b95e128..c17e263b336557cc3f9e02b79925c5c3c5c899a9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4331,24 +4331,35 @@ unsigned int ProfileVideoOf(const VideoPicture& picture)
+ }
+ 
+ // Hades: a setting as the picture profile of a video gives it (decided with its first picture:
+-// settings/HadesProfilesKodi.h), or as it is
++// settings/HadesProfilesKodi.h), or as it is; profiled: set where the profile gave it (the video analyser
++// then compares with the settings saved: KODI::SETTINGS::PROFILES::SETTINGS_SAVED)
+ int ProfileInt(const std::shared_ptr<CSettings>& settings,
+                const char* id,
+                unsigned int video,
+-               int absent)
++               int absent,
++               bool* profiled = nullptr)
+ {
+   if (const std::optional<int> value = KODI::SETTINGS::PROFILES::Override(id, video))
++  {
++    if (profiled)
++      *profiled = true;
+     return *value;
++  }
+   return settings && settings->GetSetting(id) ? settings->GetInt(id) : absent;
+ }
+ 
+ bool ProfileBool(const std::shared_ptr<CSettings>& settings,
+                  const char* id,
+                  unsigned int video,
+-                 bool absent)
++                 bool absent,
++                 bool* profiled = nullptr)
+ {
+   if (const std::optional<int> value = KODI::SETTINGS::PROFILES::Override(id, video))
++  {
++    if (profiled)
++      *profiled = true;
+     return *value != 0;
++  }
+   return BoolSetting(settings, id, absent);
+ }
+ 
+@@ -4987,60 +4998,71 @@ std::string SdrEotfText(const dvbridge_hdr10_mapping& m)
+ 
+ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeHdr10AdaptMapping(const VideoPicture& picture)
+ {
+-  dvbridge_hdr10_mapping mapping{};
+-  mapping.enabled = true;
+-  mapping.target = DVBRIDGE_HDR10_TARGET_HDR10;
+   // (the decision of this video, as Hdr10AdaptWanted() takes it)
+   bool peakSet = false, published = false;
+   const HDR10_ADAPT::CState::Snapshot s =
+       m_hdr10Adapt.Get([&] { return Hdr10AdaptDecide(picture, peakSet); }, &published);
+   if (published)
+     Hdr10AdaptTell(s, peakSet, picture.hdr10PlusVsif.has_value());
+-  mapping.peak = static_cast<float>(s.decision.displayPeak);
+-  mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020;
+-  mapping.curve = DVBRIDGE_HDR10_CURVE_BT2390;
+-  // (the gamut and the curve of the mapping to the display where that is on: the same display)
+   const auto settings = SettingsNow();
+-  if (settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) &&
+-      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) != 0)
++  // Hades: made as the picture profile of the video gives its settings or, saved, with the settings saved (the
++  // video analyser's comparison where the profile changed it: m_dvConvertWithout)
++  const auto make = [&](bool saved, bool* profiled)
+   {
+-    if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10GAMUT))
+-      switch (settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10GAMUT))
++    dvbridge_hdr10_mapping mapping{};
++    mapping.enabled = true;
++    mapping.target = DVBRIDGE_HDR10_TARGET_HDR10;
++    mapping.peak = static_cast<float>(s.decision.displayPeak);
++    mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020;
++    mapping.curve = DVBRIDGE_HDR10_CURVE_BT2390;
++    // (the gamut and the curve of the mapping to the display where that is on: the same display)
++    if (settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) &&
++        settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) != 0)
++    {
++      if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10GAMUT))
++        switch (settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10GAMUT))
++        {
++          case 0: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020; break;
++          case 2: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT709; break;
++          default: mapping.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65; break;
++        }
++      // (Hades: a picture of HDR10, HDR10+ or HLG: the automatic curve is BT.2390, as before)
++      // (or as the picture profile of the video gives it)
++      if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE))
++        mapping.curve = dvbridge_hdr10_curve_of_setting(
++            ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE,
++                       saved ? KODI::SETTINGS::PROFILES::SETTINGS_SAVED : ProfileVideoOf(picture),
++                       DVBRIDGE_HDR10_CURVE_SETTING_AUTO, profiled),
++            false);
++      // Hades: and its black (videoscreen.hadesdvhdr10black)
++      mapping.black = Hdr10MappingBlack(settings);
++    }
++    if (picture.hasDisplayMetadata && picture.displayMetadata.has_primaries)
++    {
++      const auto& d = picture.displayMetadata;
++      const AVRational xy[8] = {d.display_primaries[0][0], d.display_primaries[0][1],
++                                d.display_primaries[1][0], d.display_primaries[1][1],
++                                d.display_primaries[2][0], d.display_primaries[2][1],
++                                d.white_point[0],          d.white_point[1]};
++      mapping.source_known = true;
++      for (int i = 0; i < 8; ++i)
++        mapping.source_xy[i] = xy[i].den ? static_cast<float>(av_q2d(xy[i])) : 0.0f;
++      if (!dvbridge_hdr10_mapping_valid(&mapping))
+       {
+-        case 0: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020; break;
+-        case 2: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT709; break;
+-        default: mapping.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65; break;
++        mapping.source_known = false;
++        std::fill(std::begin(mapping.source_xy), std::end(mapping.source_xy), 0.0f);
+       }
+-    // (Hades: a picture of HDR10, HDR10+ or HLG: the automatic curve is BT.2390, as before)
+-    // (or as the picture profile of the video gives it)
+-    if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE))
+-      mapping.curve = dvbridge_hdr10_curve_of_setting(
+-          ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE,
+-                     ProfileVideoOf(picture), DVBRIDGE_HDR10_CURVE_SETTING_AUTO),
+-          false);
+-    // Hades: and its black (videoscreen.hadesdvhdr10black)
+-    mapping.black = Hdr10MappingBlack(settings);
+-  }
+-  if (picture.hasDisplayMetadata && picture.displayMetadata.has_primaries)
+-  {
+-    const auto& d = picture.displayMetadata;
+-    const AVRational xy[8] = {d.display_primaries[0][0], d.display_primaries[0][1],
+-                              d.display_primaries[1][0], d.display_primaries[1][1],
+-                              d.display_primaries[2][0], d.display_primaries[2][1],
+-                              d.white_point[0],          d.white_point[1]};
+-    mapping.source_known = true;
+-    for (int i = 0; i < 8; ++i)
+-      mapping.source_xy[i] = xy[i].den ? static_cast<float>(av_q2d(xy[i])) : 0.0f;
+-    if (!dvbridge_hdr10_mapping_valid(&mapping))
+-    {
+-      mapping.source_known = false;
+-      std::fill(std::begin(mapping.source_xy), std::end(mapping.source_xy), 0.0f);
+     }
+-  }
+-  // Hades: and the trades of its mapping that the user asked for, none of them the most faithful
+-  SceneTrades(mapping);
+-  if (!dvbridge_hdr10_mapping_valid(&mapping))
+-    mapping = dvbridge_hdr10_mapping{};
++    // Hades: and the trades of its mapping that the user asked for, none of them the most faithful
++    SceneTrades(mapping, saved ? KODI::SETTINGS::PROFILES::SETTINGS_SAVED : DVBRIDGE::VideoNumber(), profiled);
++    if (!dvbridge_hdr10_mapping_valid(&mapping))
++      mapping = dvbridge_hdr10_mapping{};
++    return mapping;
++  };
++  bool profiled = false;
++  const dvbridge_hdr10_mapping mapping = make(false, &profiled);
++  m_dvConvertWithout.profiled = profiled;
++  m_dvConvertWithout.mapping = profiled ? make(true, nullptr) : dvbridge_hdr10_mapping{};
+   static const char* const gamuts[] = {"BT.2020", "DCI-P3 (D65)", "BT.709"};
+   // (Hades: an HDR10+ picture is guided by its HDR10+ metadata, picture by picture: dvbridge_plain::hdr10plus)
+   if (mapping.enabled)
+@@ -6489,6 +6511,12 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+     // (Hades: one drawn with the upscaler is none of the step-down's, above)
+     m_convStepDrawn = upscaling ? CDVConvertStep::Frame() : frame;
+   }
++  // Hades: the video analyser, while it is open: this picture as composed, and as the settings saved map it
++  // where the picture profile changed them (ScopesAside()), after the time of its own passes
++  if (HADES_SCOPES::IsActive() && reconstructed && layer.stereo == 0 &&
++      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
++    ScopesAside(*m_dvConvertBridge, layer, enhancement, &metadata, nullptr, view, m_dvConvertMapping,
++                m_dvConvertWithout, false, false);
+   m_dvConvertShown = std::chrono::steady_clock::now();
+   // Hades: a picture that the bridge drew, not one shown again (the same serial: the pause, each
+   // refresh), for the power profile of the GPU (GPUPOWER)
+@@ -6539,6 +6567,96 @@ void CWinSystemGbmGLESContext::DVConversionAhead(bool dolbyVision)
+     bridge->SetConversionMapping(m_dvConvertMapping);
+ }
+ 
++namespace
++{
++// Hades: what a picture mapped as mapping says is in, as the bridge draws it aside (full range): an SDR
++// output's signal in its container, or PQ in BT.2020 (dvbridge_render_hdr10())
++HADES_SCOPES::Signal AsideSignalOf(const dvbridge_hdr10_mapping& mapping)
++{
++  HADES_SCOPES::Signal signal;
++  if (mapping.target == DVBRIDGE_HDR10_TARGET_SDR)
++  {
++    signal.transfer = HADES_SCOPES::Transfer::SDR;
++    signal.primaries = mapping.gamut == DVBRIDGE_HDR10_GAMUT_BT2020   ? HADES_SCOPES::Primaries::BT2020
++                       : mapping.gamut == DVBRIDGE_HDR10_GAMUT_P3_D65 ? HADES_SCOPES::Primaries::P3D65
++                                                                      : HADES_SCOPES::Primaries::BT709;
++  }
++  else
++  {
++    signal.transfer = HADES_SCOPES::Transfer::PQ;
++    signal.primaries = HADES_SCOPES::Primaries::BT2020;
++  }
++  return signal;
++}
++} // namespace
++
++bool CWinSystemGbmGLESContext::ScopesAside(CDVBridgeGLES& bridge,
++                                           const CDVBridgeGLES::Layer& layer,
++                                           const AVFrame* enhancement,
++                                           const CDVMetadataBuffer* metadata,
++                                           const dvbridge_plain* plain,
++                                           const dvbridge_view& view,
++                                           const dvbridge_hdr10_mapping& mapping,
++                                           const WithoutProfile& without,
++                                           bool lowLatency,
++                                           bool afterInput)
++{
++  HADES_SCOPES::AsideAsk ask;
++  ask.composed = metadata != nullptr;
++  ask.lowLatency = lowLatency;
++  ask.afterInput = afterInput;
++  // the measurement of the scenes of a plain picture (SceneLeaveOut()), where the profile changes it: a
++  // picture drawn aside is drawn with the scene as it was measured
++  const std::optional<int> specks =
++      plain && plain->scene.present
++          ? KODI::SETTINGS::PROFILES::Override(CSettings::SETTING_VIDEOSCREEN_HADESHDR10SPECKS,
++                                               DVBRIDGE::VideoNumber())
++          : std::nullopt;
++  const bool sceneProfiled =
++      specks && (*specks != 0) != m_sceneSpecks.load(std::memory_order_relaxed);
++  if (without.profiled && without.mapping.enabled)
++  {
++    if (dvbridge_hdr10_mapping_same(&without.mapping, &mapping))
++      ask.compare = sceneProfiled ? HADES_SCOPES::Compare::SCENE : HADES_SCOPES::Compare::SAME;
++    else
++    {
++      ask.compare = HADES_SCOPES::Compare::MEASURED;
++      ask.compareSignal = AsideSignalOf(without.mapping);
++      ask.compareSceneKept = sceneProfiled;
++    }
++  }
++  else if (sceneProfiled)
++    ask.compare = HADES_SCOPES::Compare::SCENE;
++  // the picture as composed at its own size (the part of it shown); the one compared at the size it is
++  // shown at
++  dvbridge_view composedView = view;
++  composedView.dst_x = composedView.dst_y = 0;
++  composedView.dst_width = std::max(1, static_cast<int>(std::lround(view.src_x1 - view.src_x0)));
++  composedView.dst_height = std::max(1, static_cast<int>(std::lround(view.src_y1 - view.src_y0)));
++  dvbridge_view shownView = view;
++  shownView.dst_x = shownView.dst_y = 0;
++  return HADES_SCOPES::TapAside(
++      ask,
++      [&](bool composed, HADES_SCOPES::AsidePicture& picture)
++      {
++        return composed ? bridge.DrawAside(layer, enhancement, metadata, plain, composedView,
++                                           composedView.dst_width, composedView.dst_height, nullptr,
++                                           picture)
++                        : bridge.DrawAside(layer, enhancement, metadata, plain, shownView,
++                                           shownView.dst_width, shownView.dst_height,
++                                           &without.mapping, picture);
++      },
++      [this] { ScopesAsideRelease(); });
++}
++
++void CWinSystemGbmGLESContext::ScopesAsideRelease()
++{
++  if (m_dvConvertBridge)
++    m_dvConvertBridge->DropAside();
++  if (m_dvBridge)
++    m_dvBridge->DropAside();
++}
++
+ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& layer,
+                                                  const dvbridge_plain& plain,
+                                                  const CRect& source,
+@@ -6655,6 +6773,13 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   // Hades: the upscaler's shaders failed on this GPU (the bridge drew the picture without them)
+   if (m_upscaleMethod.load(std::memory_order_relaxed) != 0 && m_dvConvertBridge->UpscalerFailed())
+     DisableUpscaler("libplacebo could not draw its shaders on this GPU");
++  // Hades: the video analyser, while it is open: this picture as the settings saved map it, where the
++  // picture profile changed them (ScopesAside()), after the time of its own passes (its input was measured
++  // above)
++  if (HADES_SCOPES::IsActive() && mapped && layer.stereo == 0 &&
++      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
++    ScopesAside(*m_dvConvertBridge, layer, nullptr, nullptr, &plain, view, m_dvConvertMapping,
++                m_dvConvertWithout, false, true);
+   if (!copied)
+     return -1;
+   // Hades: as for a reconstructed picture (RenderDVConversion())
+@@ -7384,19 +7509,22 @@ float CWinSystemGbmGLESContext::SceneLeaveOut() const
+   return specks ? DVBRIDGE_MEASURED_SPECKS : 0.0f;
+ }
+ 
+-void CWinSystemGbmGLESContext::SceneTrades(dvbridge_hdr10_mapping& mapping) const
++void CWinSystemGbmGLESContext::SceneTrades(dvbridge_hdr10_mapping& mapping,
++                                           unsigned int video,
++                                           bool* profiled) const
+ {
+   // the strengths of libplacebo's contrast recovery of videoscreen.hadeshdr10highlights: off, low,
+   // medium (libplacebo's own in its high quality preset), high
+   static constexpr float detail[] = {0.0f, 0.15f, 0.30f, 0.60f};
+-  // (or as the picture profile of the video of now gives them)
+-  const unsigned int video = DVBRIDGE::VideoNumber();
+-  const int brightness =
+-      KODI::SETTINGS::PROFILES::Override(CSettings::SETTING_VIDEOSCREEN_HADESHDR10BRIGHTNESS, video)
+-          .value_or(m_sceneBrightness.load(std::memory_order_relaxed));
+-  const int highlights =
+-      KODI::SETTINGS::PROFILES::Override(CSettings::SETTING_VIDEOSCREEN_HADESHDR10HIGHLIGHTS, video)
+-          .value_or(m_sceneHighlights.load(std::memory_order_relaxed));
++  // (or as the picture profile of the video gives them)
++  const std::optional<int> brightnessOf =
++      KODI::SETTINGS::PROFILES::Override(CSettings::SETTING_VIDEOSCREEN_HADESHDR10BRIGHTNESS, video);
++  const int brightness = brightnessOf.value_or(m_sceneBrightness.load(std::memory_order_relaxed));
++  const std::optional<int> highlightsOf =
++      KODI::SETTINGS::PROFILES::Override(CSettings::SETTING_VIDEOSCREEN_HADESHDR10HIGHLIGHTS, video);
++  const int highlights = highlightsOf.value_or(m_sceneHighlights.load(std::memory_order_relaxed));
++  if (profiled && (brightnessOf || highlightsOf))
++    *profiled = true;
+   mapping.brightness = brightness >= DVBRIDGE_HDR10_BRIGHTNESS_MASTERED &&
+                                brightness <= DVBRIDGE_HDR10_BRIGHTNESS_STOP
+                            ? brightness
+@@ -7561,12 +7689,20 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+   }
+ }
+ 
+-dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+-    const VideoPicture& picture, bool sdr, bool plain, bool libplaceboKnee, int sdrContainer)
++dvbridge_hdr10_mapping CWinSystemGbmGLESContext::DVConversionMappingOf(const VideoPicture& picture,
++                                                                      bool sdr,
++                                                                      bool plain,
++                                                                      bool libplaceboKnee,
++                                                                      int sdrContainer,
++                                                                      bool saved,
++                                                                      bool* profiled) const
+ {
+   dvbridge_hdr10_mapping mapping{};
+   mapping.enabled = false;
+   const auto settings = SettingsNow();
++  // (Hades: as the picture profile of the video gives its settings, or with the settings saved)
++  const unsigned int video =
++      saved ? KODI::SETTINGS::PROFILES::SETTINGS_SAVED : ProfileVideoOf(picture);
+   if (sdr)
+   {
+     // Hades: to an output that takes no HDR10, always mapped: to its SDR signal, with what the
+@@ -7610,8 +7746,8 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+     // report's by the display's white and gamma, as measured), or as the picture profile of the video
+     // gives it; HDR10, HDR10+ and HLG keep theirs (dvbridge_sdr_curve_of_setting())
+     mapping.curve = dvbridge_sdr_curve_of_setting(
+-        ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVSDRCURVE, ProfileVideoOf(picture),
+-                   DVBRIDGE_SDR_CURVE_SETTING_AUTO),
++        ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVSDRCURVE, video,
++                   DVBRIDGE_SDR_CURVE_SETTING_AUTO, profiled),
+         &mapping, libplaceboKnee, !plain);
+     // Hades: in the container of the SDR output where it is wider than BT.709 (videoscreen.hadessdrhdrgamut, where
+     // the display and the driver take it: SdrMappedContainer()): the picture is mapped into it
+@@ -7640,8 +7776,8 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+     // studio's own grade; that of SMPTE ST 2094-10 Annex B.2 where the user chose it)
+     // (or as the picture profile of the video gives it, as the other settings of the picture below)
+     mapping.curve = dvbridge_hdr10_curve_of_setting(
+-        ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE,
+-                   ProfileVideoOf(picture), DVBRIDGE_HDR10_CURVE_SETTING_AUTO),
++        ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE, video,
++                   DVBRIDGE_HDR10_CURVE_SETTING_AUTO, profiled),
+         true);
+     // Hades: the black of the display (videoscreen.hadesdvhdr10black; 0: the black of the source kept, as
+     // before), within what the mapping takes (dvbridge_hdr10_mapping::black)
+@@ -7649,7 +7785,7 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+     // Hades: brighter than mastered (videoscreen.hadesdvexpand: 1 the highlights, 2 the mid-tones too), a choice
+     // that is not the most faithful; off by default, as mastered
+     mapping.expand = std::clamp(ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVEXPAND,
+-                                           ProfileVideoOf(picture), DVBRIDGE_EXPAND_OFF),
++                                           video, DVBRIDGE_EXPAND_OFF, profiled),
+                                 static_cast<int>(DVBRIDGE_EXPAND_OFF),
+                                 static_cast<int>(DVBRIDGE_EXPAND_MIDTONES));
+     // where the colours of the picture can be: the gamut of its mastering display, which the
+@@ -7671,10 +7807,12 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+     }
+     if (!dvbridge_hdr10_mapping_valid(&mapping))
+     {
+-      CLog::Log(LOGWARNING,
+-                "DVBridge: the mapping of Dolby Vision as HDR10 to the display is set, but not to "
+-                "values that can be used (peak {} cd/m2): the picture is sent as mastered",
+-                mapping.peak);
++      // (said once: of the mapping that goes out, not of the one of the settings saved)
++      if (!saved)
++        CLog::Log(LOGWARNING,
++                  "DVBridge: the mapping of Dolby Vision as HDR10 to the display is set, but not to "
++                  "values that can be used (peak {} cd/m2): the picture is sent as mastered",
++                  mapping.peak);
+       mapping = dvbridge_hdr10_mapping{};
+       mapping.enabled = false;
+     }
+@@ -7687,16 +7825,32 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+   if (mapping.enabled)
+     dvbridge_hdr10_mapping_set_trims(
+         &mapping,
+-        sdr ? ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASS,
+-                          ProfileVideoOf(picture), DVBRIDGE_TRIM_PASS_SDR_DEFAULT)
+-            : ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASSHDR,
+-                          ProfileVideoOf(picture), DVBRIDGE_TRIM_PASS_HDR_DEFAULT),
+-        ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, ProfileVideoOf(picture),
+-                    false),
++        sdr ? ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASS, video,
++                          DVBRIDGE_TRIM_PASS_SDR_DEFAULT, profiled)
++            : ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASSHDR, video,
++                          DVBRIDGE_TRIM_PASS_HDR_DEFAULT, profiled),
++        ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, video, false, profiled),
+         sdr ? DVBRIDGE_TRIM_PASS_SDR_DEFAULT : DVBRIDGE_TRIM_PASS_HDR_DEFAULT);
+   // Hades: and, of a plain HDR10 picture, the trades of its mapping that the user asked for
+   if (mapping.enabled && plain)
+-    SceneTrades(mapping);
++    SceneTrades(mapping,
++                saved ? KODI::SETTINGS::PROFILES::SETTINGS_SAVED : DVBRIDGE::VideoNumber(),
++                profiled);
++  return mapping;
++}
++
++dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
++    const VideoPicture& picture, bool sdr, bool plain, bool libplaceboKnee, int sdrContainer)
++{
++  // Hades: and, where the picture profile of the video changed it, the mapping of the settings saved,
++  // for the video analyser's comparison (m_dvConvertWithout; nothing of the picture changes)
++  bool profiled = false;
++  const dvbridge_hdr10_mapping mapping = DVConversionMappingOf(
++      picture, sdr, plain, libplaceboKnee, sdrContainer, false, &profiled);
++  m_dvConvertWithout.profiled = profiled;
++  m_dvConvertWithout.mapping =
++      profiled ? DVConversionMappingOf(picture, sdr, plain, libplaceboKnee, sdrContainer, true, nullptr)
++               : dvbridge_hdr10_mapping{};
+   // (Hades: told where it changed: dvbridge_hdr10_mapping_same(), every value of it)
+   if (!m_dvConvertMappingSet || !dvbridge_hdr10_mapping_same(&mapping, &m_dvConvertMapping) ||
+       plain != m_dvConvertMappingPlain)
+@@ -7783,7 +7937,7 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+ }
+ 
+ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::DVLowLatencyTarget(
+-    const UTILS::DolbyVideoBlock& dv, bool& manual) const
++    const UTILS::DolbyVideoBlock& dv, bool& manual, bool saved, bool* profiled) const
+ {
+   dvbridge_hdr10_mapping mapping{};
+   manual = false;
+@@ -7795,10 +7949,12 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::DVLowLatencyTarget(
+     // grade; the curve of SMPTE ST 2094-10 Annex B.2 (3), the public description of the display mapping that the
+     // metadata is made for; or BT.2390 (1), as before (dvbridge_ll_curve_of_setting())
+     // (or as the picture profile of the video of now gives it, as the other settings of the picture
+-    // below)
+-    const unsigned int video = DVBRIDGE::VideoNumber();
+-    mapping.curve = dvbridge_ll_curve_of_setting(ProfileInt(
+-        now, CSettings::SETTING_VIDEOSCREEN_HADESDVLLCURVE, video, DVBRIDGE_LL_CURVE_SETTING_DEFAULT));
++    // below; saved: the settings as they are saved, for the video analyser's comparison)
++    const unsigned int video =
++        saved ? KODI::SETTINGS::PROFILES::SETTINGS_SAVED : DVBRIDGE::VideoNumber();
++    mapping.curve = dvbridge_ll_curve_of_setting(
++        ProfileInt(now, CSettings::SETTING_VIDEOSCREEN_HADESDVLLCURVE, video,
++                   DVBRIDGE_LL_CURVE_SETTING_DEFAULT, profiled));
+     mapping.target = DVBRIDGE_HDR10_TARGET_HDR10;
+     // the display of its Low-Latency input: its peak (a 12-bit PQ level in a version 2 block, cd/m2
+     // in a version 1 one) and its primaries; the white is D65, which the block does not give
+@@ -7811,13 +7967,14 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::DVLowLatencyTarget(
+     dvbridge_hdr10_mapping_set_trims(
+         &mapping,
+         ProfileBool(now, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASSHDR, video,
+-                    DVBRIDGE_TRIM_PASS_HDR_DEFAULT),
+-        ProfileBool(now, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, video, false),
++                    DVBRIDGE_TRIM_PASS_HDR_DEFAULT, profiled),
++        ProfileBool(now, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, video, false, profiled),
+         DVBRIDGE_TRIM_PASS_HDR_DEFAULT);
+     // Hades: brighter than mastered (videoscreen.hadesdvexpand: 1 the highlights, 2 the mid-tones too), a choice
+     // that is not the most faithful; off by default, as mastered
+     mapping.expand = std::clamp(
+-        ProfileInt(now, CSettings::SETTING_VIDEOSCREEN_HADESDVEXPAND, video, DVBRIDGE_EXPAND_OFF),
++        ProfileInt(now, CSettings::SETTING_VIDEOSCREEN_HADESDVEXPAND, video, DVBRIDGE_EXPAND_OFF,
++                   profiled),
+         static_cast<int>(DVBRIDGE_EXPAND_OFF), static_cast<int>(DVBRIDGE_EXPAND_MIDTONES));
+     const double xy[8] = {dv.redX, dv.redY, dv.greenX, dv.greenY, dv.blueX, dv.blueY, 0.3127, 0.3290};
+     for (int i = 0; i < 8; ++i)
+@@ -7938,7 +8095,8 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVLowLatencyMapping(
+ {
+   const UTILS::DolbyVideoBlock dv = DVDolbyVideoBlock();
+   bool manual = false;
+-  dvbridge_hdr10_mapping mapping = DVLowLatencyTarget(dv, manual);
++  bool profiled = false;
++  dvbridge_hdr10_mapping mapping = DVLowLatencyTarget(dv, manual, false, &profiled);
+   m_dvLowLatencyManual = manual;
+   if (mapping.enabled)
+   {
+@@ -7969,6 +8127,20 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVLowLatencyMapping(
+       mapping = dvbridge_hdr10_mapping{};
+     }
+   }
++  // Hades: and, where the picture profile of the video changed it, the target of the settings saved with
++  // the same source, for the video analyser's comparison (m_dvLowLatencyWithout; nothing of the picture
++  // changes)
++  m_dvLowLatencyWithout.profiled = profiled && mapping.enabled;
++  m_dvLowLatencyWithout.mapping = dvbridge_hdr10_mapping{};
++  if (m_dvLowLatencyWithout.profiled)
++  {
++    bool ignored = false;
++    dvbridge_hdr10_mapping saved = DVLowLatencyTarget(dv, ignored, true, nullptr);
++    saved.source_known = mapping.source_known;
++    std::copy(std::begin(mapping.source_xy), std::end(mapping.source_xy), std::begin(saved.source_xy));
++    if (saved.enabled && dvbridge_hdr10_mapping_valid(&saved))
++      m_dvLowLatencyWithout.mapping = saved;
++  }
+   if (mapping.enabled &&
+       (!m_dvLowLatencyMappingSet || !dvbridge_hdr10_mapping_same(&mapping, &m_dvLowLatencyMapping)))
+     CLog::Log(
+@@ -9647,6 +9819,31 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+         m_dvVerify.Missed();
+     }
+   }
++  // Hades: the video analyser, while it is open, on Low-Latency (which Hades maps to the display): this
++  // picture as composed, and as the settings saved map it where the picture profile changed them
++  // (ScopesAside()), drawn aside before the time of the frame's own GPU work is taken, as the reference of
++  // a check is
++  if (HADES_SCOPES::IsActive() && m_dvBridge->LowLatency() && layer.stereo == 0)
++  {
++    const auto asideStart = std::chrono::steady_clock::now();
++    float shown[4];
++    dvbridge_geometry_view(&geometry, shown);
++    dvbridge_view view{};
++    view.src_x0 = shown[0];
++    view.src_y0 = shown[1];
++    view.src_x1 = shown[2];
++    view.src_y1 = shown[3];
++    view.dst_width = geometry.width;
++    view.dst_height = geometry.height;
++    if (ScopesAside(*m_dvBridge, layer, layerWithoutResidual ? nullptr : enhancement, &metadata, nullptr,
++                    view, m_dvLowLatencyMapping, m_dvLowLatencyWithout, true, false))
++    {
++      extraMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
++                                                           asideStart)
++                     .count();
++      m_dvExtraWork = true;
++    }
++  }
+   // Hades: what will be drawn over the picture of a frame that is composed: the GUI, which
+   // CompositeGui() composites from its FBO, whose content is final by now (the GUI pass, text
+   // subtitles among it, comes before the video's). The composed way of the source transport then
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index ef0dfd9b41aa274cc80b5c6712b904ebc9db81c3..ddb5d27109c4e6487146a8723a095fa897f144bb 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -405,6 +405,9 @@ public:
+                          const CRect& source,
+                          const CRect& dest,
+                          unsigned int serial);
++  //! Hades: the video analyser closed: the pictures that the bridges drew aside for it are let go (render
++  //! thread: HADES_SCOPES::TapAside())
++  void ScopesAsideRelease();
+   /*!
+    * \brief Hades: the bridge that draws the pictures of the mapping taken last is set up now, where
+    *        the renderer is configured for them (render thread), rather than by the first of them:
+@@ -501,7 +504,7 @@ public:
+   //! Hades: the trades of the mapping of a plain HDR10 picture that the user asked for, none of them the most
+   //! faithful (videoscreen.hadeshdr10brightness, videoscreen.hadeshdr10highlights), as the settings were when the
+   //! video started, into a mapping (any thread)
+-  void SceneTrades(dvbridge_hdr10_mapping& mapping) const;
++  void SceneTrades(dvbridge_hdr10_mapping& mapping, unsigned int video, bool* profiled = nullptr) const;
+   //! Hades: ... and the share of the brightest places of each picture that its measurement leaves out
+   //! (videoscreen.hadeshdr10specks; 0: none)
+   float SceneLeaveOut() const;
+@@ -1121,6 +1124,15 @@ private:
+   //! and whether one was taken yet; render thread
+   dvbridge_hdr10_mapping m_dvConvertMapping{};
+   bool m_dvConvertMappingSet = false;
++  //! Hades: a mapping as the settings saved give it, where the picture profile of the video changed it (profiled),
++  //! for the video analyser's comparison (ScopesAside()); render thread
++  struct WithoutProfile
++  {
++    bool profiled = false;
++    dvbridge_hdr10_mapping mapping{};
++  };
++  //! ... of m_dvConvertMapping (TakeDVConversionMapping(), TakeHdr10AdaptMapping())
++  WithoutProfile m_dvConvertWithout;
+   bool m_dvConvertMappingPlain = false; //!< ... for a picture that is not reconstructed
+   std::atomic<bool> m_plainDisabled{false}; //!< see SupportsPlainMapping()
+   //! Hades: videoscreen.hadeshdrassdr as it was when the video started (DVBRIDGE::HdrAsSdr; NEVER
+@@ -1308,7 +1320,41 @@ private:
+   //! Hades: the target of Low-Latency, of the display's Dolby Vision block dv or set by hand (manual,
+   //! videoscreen.hadesdvllmanual), without what the picture adds to the mapping (the gamut of its
+   //! mastering display): the part of TakeDVLowLatencyMapping() that DVLowLatencyTargetUsable() judges
+-  dvbridge_hdr10_mapping DVLowLatencyTarget(const UTILS::DolbyVideoBlock& dv, bool& manual) const;
++  //! Hades: the mapping of TakeDVConversionMapping() as the picture profile of the video gives its settings
++  //! (profiled: set where it gave any), or with the settings saved (saved)
++  dvbridge_hdr10_mapping DVConversionMappingOf(const VideoPicture& picture,
++                                               bool sdr,
++                                               bool plain,
++                                               bool libplaceboKnee,
++                                               int sdrContainer,
++                                               bool saved,
++                                               bool* profiled) const;
++  /*!
++   * \brief Hades: the pictures that the video analyser measures aside, while it is open (HADES_SCOPES::TapAside()),
++   *        drawn by bridge (CDVBridgeGLES::DrawAside()) outside the time of the frame's own work: of a picture
++   *        of Dolby Vision that Hades maps (metadata given), the picture as composed, its input; of a picture
++   *        whose mapping (mapping) the picture profile of the video changed (without), the picture as the
++   *        settings saved map it. Nothing of the frame's picture changes.
++   * \param view the part of the picture shown and its size on the output (its place there is not read)
++   * \param afterInput HADES_SCOPES::TapInput() was asked for this picture before, in this frame
++   * \return true where anything was drawn aside (work of the GPU that is not the frame's own)
++   */
++  bool ScopesAside(CDVBridgeGLES& bridge,
++                   const CDVBridgeGLES::Layer& layer,
++                   const AVFrame* enhancement,
++                   const CDVMetadataBuffer* metadata,
++                   const dvbridge_plain* plain,
++                   const dvbridge_view& view,
++                   const dvbridge_hdr10_mapping& mapping,
++                   const WithoutProfile& without,
++                   bool lowLatency,
++                   bool afterInput);
++  //! (saved: with the settings saved, not those that the picture profile gives; profiled: set where the
++  //! profile gave any)
++  dvbridge_hdr10_mapping DVLowLatencyTarget(const UTILS::DolbyVideoBlock& dv,
++                                            bool& manual,
++                                            bool saved = false,
++                                            bool* profiled = nullptr) const;
+   //! Hades: DVLowLatencyTargetUsable(), and what it was decided for (the video, and the values of
+   //! the block); any thread
+   mutable std::mutex m_dvLlTargetLock;
+@@ -1357,6 +1403,8 @@ private:
+   //! taken yet; render thread
+   dvbridge_hdr10_mapping m_dvLowLatencyMapping{};
+   bool m_dvLowLatencyMappingSet = false;
++  //! Hades: ... and as the settings saved give it, where the picture profile changed it (ScopesAside())
++  WithoutProfile m_dvLowLatencyWithout;
+   /*!
+    * Hades: the depth at which HDR (PQ or HLG) leaves, and such a picture with it, as the driver
+    * answers a question about the output in use (ProbeOutputDepth()): its HDR10 depth guard
