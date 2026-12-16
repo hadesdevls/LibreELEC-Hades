@@ -85,7 +85,7 @@ check('hls-open-again-with-all', again >= 0 and
 vp = read('xbmc/cores/VideoPlayer/VideoPlayer.cpp')
 m = re.search(r'const auto FinishChapterSeek = \[[^\]]*\]\(\)\s*\{', vp)
 lam = body(vp[m.start():], r'\(\)') if m else None
-check('chapter-seek-subtitle-file', has(lam, 'm_pSubtitleDemuxer->SeekTime(DVD_TIME_TO_MSEC(start), true)'),
+check('chapter-seek-subtitle-file', has(lam, 'm_pSubtitleDemuxer->SeekTime(DVD_TIME_TO_MSEC(SubtitleFileTimeOf(start)), true)'),
       'a chapter seek does not seek the subtitle file')
 b = body(vp, r'^bool CVideoPlayer::CheckPlayerInit\(')
 check('seek-start-audio-video-only', b is not None and re.search(

@@ -656,7 +656,8 @@ TEST_F(PausePcm, KeepsWhenTheOutputWasClosed)
 
 TEST_F(PausePcm, LongerThanKeepAlive)
 {
-  // kept alive for a minute (Kodi's default), then drained
+  // kept alive for a minute (Kodi's default): the output stays open for as long as the pause lasts
+  // (CActiveAESink::SetSilenceTimer(); engine_pause_long.cpp)
   Pauses({"PCM 48 kHz, paused longer than kept alive", 48000, 1}, {61000});
 }
 

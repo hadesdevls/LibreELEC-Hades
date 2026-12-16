@@ -338,7 +338,18 @@
 #             measured); and the whole of it in real time (netcache_test.cpp: FileCache.cpp, CacheStrategy.cpp and
 #             CircularCache.cpp with their threads, a source with the latency of HTTP or SMB, a player that reads as
 #             FFmpeg's MP4 demuxer does; one reader reads and seeks the source as Kodi's double cache did, several
-#             places read by turns play in time; netcache_check.py runs and judges the scenarios, alone: it is timed)
+#             places read by turns play in time; netcache_check.py runs and judges the scenarios, alone: it is timed);
+#             and a file whose opening failed opened again (fileopen_test.cpp: File.cpp with FileCache.cpp and
+#             UDFBlockInput.cpp: the implementation of an Open() that failed released, the same CFile opened again
+#             after a failure of each kind, and a disc image read again after its server failed once); and the
+#             credentials of an address sent to its own server only (credentials_test.cpp: CredentialOrigin.h with
+#             HttpSourceMemory.cpp: the server of an address, the options that carry credentials, what the address
+#             a redirect led to gets of the first one and what is kept for the first server;
+#             credentials_src_check.py: CCurlFile, the stream factory and the probe of a disc image use them); and an
+#             address of HTTP as libcurl takes it (httpaddress_test.cpp: HttpAddress.h with HttpSourceMemory.cpp: its
+#             spaces and the letters of its path encoded, nothing else, and the memory of the addresses that finds it
+#             either way), a server that refused a second connection read over one after a redirect too, and no scan
+#             of the timeline on a connection of its own there (onecon_src_check.py)
 #             (summary/summary_test.cpp: PlaybackSummary.h, with what one look costs), and in the source where it
 #             is looked at (twice a second at most, from memory) and how it is published (the values before their
 #             state, the keys kept when the page closes, the source said only while a video plays)
@@ -656,6 +667,25 @@ build() {
                   $X/filesystem/CacheStrategy.cpp $X/filesystem/CircularCache.cpp $X/filesystem/IFile.cpp \
                   $X/threads/Event.cpp $X/platform/posix/threads/RecursiveMutex.cpp $S/fix/netcache_test.cpp \
                   -pthread -o $D/t && cp $S/fix/netcache_check.py $D/check.py ;;
+      # (the real File.cpp, FileCache.cpp and UDFBlockInput.cpp; the headers of libudfread of the build folder in a
+      # folder of their own, not its whole sysroot)
+      fileopen) mkdir -p $D/inc/udfread &&
+                cp "$REGRESS_LE_BUILD"/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include/udfread/*.h \
+                  $D/inc/udfread/ &&
+                $CXX $SAN -fno-sanitize-recover=all -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/filestubs \
+                  -I $S/fix/netstubs -I $S/fix/cachestubs -I $D/inc -I $X -I $X/platform/posix \
+                  $X/filesystem/File.cpp $X/filesystem/FileCache.cpp $X/filesystem/CacheStrategy.cpp \
+                  $X/filesystem/CircularCache.cpp $X/filesystem/IFile.cpp $X/filesystem/UDFBlockInput.cpp \
+                  $X/filesystem/HttpSourceMemory.cpp $X/commons/Exception.cpp $X/threads/Event.cpp \
+                  $X/platform/posix/threads/RecursiveMutex.cpp $S/fix/fileopen_test.cpp -pthread -o $D/t ;;
+      credentials) $CXX ${WERR:-} -Wall -Wextra -Wshadow $SAN -fno-sanitize-recover=all -I $S/fix/credstubs \
+                     -I $S/fix/netstubs -I $X $X/filesystem/HttpSourceMemory.cpp $S/fix/credentials_test.cpp \
+                     -o $D/t ;;
+      credentials_src) cp $S/fix/credentials_src_check.py $D/t ;;
+      httpaddress) $CXX ${WERR:-} -Wall -Wextra -Wshadow $SAN -fno-sanitize-recover=all -I $S/fix/credstubs \
+                     -I $S/fix/netstubs -I $X $X/filesystem/HttpSourceMemory.cpp $S/fix/httpaddress_test.cpp \
+                     -o $D/t ;;
+      onecon_src) cp $S/fix/onecon_src_check.py $D/t ;;
       bluray_analysis) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I $X -isystem $FFB/include \
                          $S/fix/bluray_analysis_test.cpp $FFB/lib/libavformat.a $FFB/lib/libavcodec.a \
                          $FFB/lib/libavutil.a -lm -pthread -o $D/t ;;
@@ -871,6 +901,28 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (2.0: the part of the picture that a file says is shown, ContainerCrop.h; -DOLD_RULE none read, as before)
       crop|crop-old-rule) $CXX $([ $t = crop ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN \
                   -DKODI_TREE="\"$K\"" -I $X $S/video/crop_test.cpp -o $D/t ;;
+      # (2.0: 48 and 48/1.001 fps among the common rates: NormalizeFrameduration(), the PTS tracker (PTSTracker.cpp as
+      # it is) and the snap of Matroska rates of whole milliseconds, as framerate_gen.py takes them)
+      framerate48) $RG_PY $S/video/framerate_gen.py $K $D/gen > /dev/null && \
+                   $CXX ${WERR:-} $SAN -I $S/video/fr48stubs -I $D/gen -I $X $X/cores/VideoPlayer/PTSTracker.cpp \
+                   $S/video/framerate48_test.cpp -o $D/t ;;
+      # (2.0: a line of the GUI in Chinese or Japanese wraps between its letters, TextLineBreak.h; WrapText() of
+      # GUITextLayout.cpp as it is, linebreak_gen.py; the table against the Unicode database of Perl, ref.txt)
+      linebreak) $RG_PY $S/video/linebreak_gen.py $K $D/gen > /dev/null && \
+                 perl $S/video/linebreak_table.pl ref > $D/ref.txt && \
+                 $CXX ${WERR:-} -Wshadow $SAN -I $D/gen -I $S/video -I $X $S/video/linebreak_test.cpp -o $D/t ;;
+      # (2.0: subtitles turned off or on, moved in time or another track chosen in a pause, shown in the pause:
+      # OverlaySelection.h with Kodi's DVDOverlayContainer.cpp, pausesubs_gen.py; -DOLD_RULE no picture picking again
+      # in a pause, as before, must fail)
+      pausesubs|pausesubs-old-rule) $RG_PY $S/video/pausesubs_gen.py $K $D/gen > /dev/null && \
+        $CXX $([ $t = pausesubs ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -pthread -DTARGET_POSIX \
+          -DTARGET_LINUX -DKODI_TREE="\"$K\"" -I $X -I $X/cores/VideoPlayer $S/video/pausesubs_test.cpp \
+          $D/gen/DVDOverlayContainer.cpp $X/platform/posix/threads/RecursiveMutex.cpp -o $D/t ;;
+      # (2.0: "Keep subtitles where you move them", SubtitleKeptPosition.h on a model of the renderer of subtitles;
+      # -DOLD_RULE keeps nothing, as Kodi, and must fail; keptposition_src.py: the renderer, the settings, the strings)
+      keptposition|keptposition-old-rule) $CXX $([ $t = keptposition ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow \
+        $SAN -I $X $S/video/keptposition_test.cpp -o $D/t ;;
+      keptposition-src) cp $S/video/keptposition_src.py $D/t ;;
       # (2.0: the order in which the demuxers of a video and of the audio files beside it are read, DemuxReadOrder.h;
       # -DOLD_RULE, Kodi's priority queue before, must fail; demuxorder_src.py: CDemuxMultiSource reads only through it)
       demuxorder|demuxorder-old-rule) $CXX $([ $t = demuxorder ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow \
@@ -1003,6 +1055,11 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       font) $RG_PY $S/cefix/font_gen.py $K $D/gen && $CXX $SAN -I $S/cefix -isystem $FTINC $D/gen/font_pieces.cpp \
               $S/cefix/font_test.cpp $FTLIB -o $D/t ;;
       cefix-src) cp $S/cefix/src_check.py $D/t ;;
+      # (2.0: Kodi's test of the E-AC-3 bursts as it is, as a release build compiles it: NDEBUG; and the codec that
+      # asks the frame whether it begins a set of six blocks)
+      eac3burst) $CXX -DNDEBUG $SAN -pthread -I $X -I $GT $X/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp \
+                   $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
+      eac3set_src) cp $S/cefix/eac3set_src.py $D/t ;;
       # (Kodi's own files and tests as they are, as a release build compiles them: NDEBUG; Kodi pull request 29331)
       ae-actor) $CXX -DNDEBUG $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I $X -I $X/platform/posix -I $GT \
                   $X/utils/test/TestActorProtocol.cpp $X/utils/ActorProtocol.cpp $X/threads/Event.cpp \
@@ -1013,6 +1070,9 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                       $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
       devchange-src) cp $S/devchange/src_check.py $D/t ;;
       vpaudio-src) cp $S/audio/vpaudio_src_check.py $D/t ;;
+      # (2.0: a pause keeps the output open, what engine_pause_long.cpp cannot reach: the sink's own handling of a new
+      # time of "Keep audio device alive" set in a pause)
+      keepalive-src) cp $S/audio/keepalive_src_check.py $D/t ;;
       # (1.3: the audio engine of the tree, CActiveAE with its sink, streams, buffers and threads, on the
       # simulated device of audio/engine.h, with the tests of the audio fronts and Kodi's own of the engine, built by
       # audio/engine_build.sh with FFmpeg of the recipe built for the host with the same sanitizer. audio-sinkae: the
@@ -1023,7 +1083,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       audio-sinkae-asan|audio-sinkae-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-sinkae-} \
                     "$(ff_audio ${t#audio-sinkae-})" "$GT" -DHADES_ABORT_FOR_CLOSE engine_sinkae.cpp \
                     cores/VideoPlayer/AudioSinkAE.cpp cores/VideoPlayer/DVDClock.cpp ;;
-      audio-sync|audio-remap|audio-sink|audio-seek_raw|audio-pause_pcm|audio-sync_raw) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+      audio-sync|audio-remap|audio-sink|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
@@ -1120,7 +1180,7 @@ run() {
     chroma_shader) env $RG_GPU_ENV timeout 600 $D/t $K ;;
     copy_dither) env $RG_GPU_ENV timeout 600 $D/t ;;
     copy_moved) env $RG_GPU_ENV timeout 600 $D/t ;;
-    stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src) $RG_PY $D/t $K ;;
+    stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src|keepalive-src|keptposition-src) $RG_PY $D/t $K ;;
     edidpath) $D/t $IN/edid/lg-c5-direct.bin $IN/edid/lg-c5-sound-bar.bin $IN/edid/receiver-denon.bin \
                 $IN/edid/receiver-onkyo.bin $IN/edid/receiver-pioneer.bin -- $IN/edid/tv-lg-1.bin $IN/edid/tv-lg-2.bin \
                 $IN/edid/tv-lg-3.bin ;;
@@ -1135,7 +1195,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|eac3set_src|onecon_src) $RG_PY $D/t $K ;;
     bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
     guiinfo_src) $RG_PY $D/t $K ;;
     aviunderscan_src) $RG_PY $D/t $K ;;
@@ -1153,6 +1213,7 @@ run() {
     jobmanager|largetexture) timeout 600 $D/t ;;
     # (its files in a folder of its own under the test's)
     profilesio) TMPDIR=$D timeout 120 $D/t ;;
+    linebreak) $D/t $D/ref.txt ;;
     *) $D/t ;;
   esac
 }
@@ -1192,16 +1253,23 @@ pass_re() {
     dvpathprior*) echo '^DVPATHPRIOR-TEST PASSED$' ;;
     swig) echo "^lines with Hades text: $SWIG_HADES_LINES\$" ;;
     fadelabel) echo '^PASSED: 0 of [1-9][0-9]* passes' ;;
-    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
+    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
     videoframe_gl) echo '^PASSED$' ;;
     videoframe_src) echo '^VIDEOFRAME-SRC PASSED$' ;;
     pngmeta*) echo '^PNGMETA-TEST ALL PASSED$' ;;
     stereo-names) echo '^STEREO-NAMES PASSED$' ;;
     font) echo '^FONT-TEST PASSED$' ;;
+    linebreak) echo '^LINEBREAK PASSED$' ;;
+    framerate48) echo '^FRAMERATE48 PASSED$' ;;
+    pausesubs*) echo '^PAUSESUBS PASSED$' ;;
+    keptposition|keptposition-old-rule) echo '^KEPTPOSITION PASSED$' ;;
+    keptposition-src) echo '^KEPTPOSITION-SRC PASSED$' ;;
     cefix-src) echo '^CEFIX-SRC PASSED$' ;;
+    eac3set_src) echo '^EAC3-SET-SRC PASSED$' ;;
     permemory-src) echo '^PERMEMORY-SRC PASSED$' ;;
     devchange-src) echo '^DEVCHANGE-SRC PASSED$' ;;
     vpaudio-src) echo '^VPAUDIO-SRC PASSED$' ;;
+    keepalive-src) echo '^KEEPALIVE-SRC PASSED$' ;;
     aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|osdgui_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
     fpown_src) echo '^FPOWN-SRC PASSED$' ;;
     bdimage*) echo '^BD-IMAGE PASSED' ;;
@@ -1256,6 +1324,8 @@ pass_re() {
     settings_default_src) echo '^SETTINGS-DEFAULT-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
     filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
+    credentials_src) echo '^CREDENTIALS-SRC PASSED$' ;;
+    onecon_src) echo '^ONECON-SRC PASSED$' ;;
     bluray_analysis_src) echo '^BLURAY-ANALYSIS-SRC PASSED$' ;;
     kept_src) echo '^KEPT-SRC PASSED$' ;;
     bluray_analysis) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
@@ -1312,7 +1382,7 @@ pass_re() {
 }
 fail_re() {
   case $1 in
-    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
+    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     audio-*) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     jobmanager|jobmanager-tsan) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     largetexture|largetexture-tsan) echo '^FAIL: ' ;;
@@ -1830,22 +1900,26 @@ stage_stereo() {
 # #47: a playback that stops on them leaves the menus side by side, with its mutants); (2.0, issue #52) the lines
 # of a subtitle file at the time of the title on a Blu-ray played from its menus (titleshift); (2.0) the part of the
 # picture that a file says is shown, Matroska's PixelCrop (crop); (2.0) the subtitles of a 3D Blu-ray at the depth of
-# the offset sequence that the play item of each picture names (pgsequence, with its mutants). Each rule
+# the offset sequence that the play item of each picture names (pgsequence, with its mutants); (2.0) a line of the
+# GUI in Chinese or Japanese wrapped between its letters (linebreak); 48 and 48/1.001 frames a second among the
+# common rates (framerate48); subtitles turned off or on, moved in time or another track chosen in a pause, shown in
+# the pause (pausesubs); subtitles kept where the user moves them, where that setting is on (keptposition). Each rule
 # before must fail ("exit": its test exits with an error)
 stage_video() {
   check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
     fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress timeline stereo64 interleave_gl \
     ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel fpprobe twopictures titleshift crop demuxorder \
-    demuxorder_src pgsequence
+    demuxorder_src pgsequence linebreak framerate48 pausesubs keptposition keptposition-src
   local t
   for t in bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter queuelevel fpdeep fpdeep_gl \
     shiftkept bdjstill drainprogress stereo64 interleave_gl ptsoffset guidepth stereoinplace filebitrate mvwork \
-    stereolabel fpprobe twopictures titleshift crop demuxorder pgsequence; do
+    stereolabel fpprobe twopictures titleshift crop demuxorder pgsequence pausesubs keptposition; do
     must_fail $t-old-rule exit
   done
   must_fail bdjstill-no-rule2 exit
   must_fail pgsequence-now-rule exit
-  mutants fpdeep_src modechoice_src refclock stereolabel twopictures titleshift crop demuxorder demuxorder_src pgsequence
+  mutants fpdeep_src modechoice_src refclock stereolabel twopictures titleshift crop demuxorder demuxorder_src pgsequence \
+    linebreak framerate48 pausesubs keptposition keptposition-src
   mutants_clean
 }
 stage_chroma() {
@@ -1884,7 +1958,7 @@ stage_cefix() {
   # FreeType: the headers of its source in the build folder, the library of the host
   FTINC=$(ls -d "$REGRESS_LE_BUILD"/build/freetype-*/include 2> /dev/null | sort | tail -n 1)
   FTLIB=$(ls /usr/lib/x86_64-linux-gnu/libfreetype.so.6 2> /dev/null | head -n 1)
-  local t="cefix-ae delay_accounting stereo-eye stereo-names font cefix-src"
+  local t="cefix-ae delay_accounting stereo-eye stereo-names font cefix-src eac3burst eac3set_src"
   if [ -z "$FTINC" ] || [ -z "$FTLIB" ]; then
     rg_item font FAILED "no FreeType: headers '${FTINC:-none}', library '${FTLIB:-none}'"; t=${t/ font/}
   fi
@@ -2051,9 +2125,12 @@ stage_audio() {
   [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
   export FMT
   ff_audio asan > /dev/null && ff_audio tsan > /dev/null || rg_fail "the FFmpeg of the audio tests"
-  check audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
+  # (2.0: audio-pause_long, a pause longer than the time the output is kept alive, three minutes: alone, not in the
+  # whole of audio-asan and audio-tsan)
+  check audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src audio-pause_long \
+    keepalive-src
   mutants audio-sync audio-races audio-remap audio-sink audio-seek_raw audio-pause_pcm audio-sync_raw audio-units \
-    audio-tsan audio-paplayer vpaudio-src
+    audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src
   mutants_clean
 }
 
@@ -2400,9 +2477,9 @@ STAGES="$STAGES guiinfo"
 # (filecache, filecache_src), its zones filled by turns (cacheturns), and the whole of it in real time against a
 # source with latency (netcache, alone: it is timed), with their mutants
 stage_cache() {
-  check filecache filecache_src cacheturns
+  check filecache filecache_src cacheturns fileopen credentials credentials_src httpaddress onecon_src
   check netcache
-  mutants filecache filecache_src cacheturns netcache
+  mutants filecache filecache_src cacheturns netcache fileopen credentials credentials_src httpaddress onecon_src
   mutants_clean
 }
 STAGES="$STAGES cache"

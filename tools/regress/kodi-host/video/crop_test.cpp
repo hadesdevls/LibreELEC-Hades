@@ -8,6 +8,9 @@
 //    short, a crop that leaves no picture (also by exactly nothing), numbers no picture has;
 //  - the display size of the part: square pixels, a DVD picture of 16:9 (its pixels as wide as the whole picture's),
 //    and at a forced aspect ratio (the demuxer's, of the part);
+//  - a display size of the whole picture kept for the part (DisplaySizeOfTheWhole()): a scope film and a pillarbox
+//    whose display size stretches the part back to the shape of the whole, given reduced or not; not the display size
+//    of the part, a DVD of 16:9 with its own pixels, no crop, a crop that keeps the shape, no sample aspect ratio;
 //  - the source: the demuxer reads it and gives the aspect ratio of the part, the stream information and the picture
 //    carry it, VideoPlayer gives it to 2D pictures of the stream's size, the render manager gives it to the
 //    renderer before Configure() and to the overlays, the renderer draws the part as its source rectangle in 2D and
@@ -126,6 +129,25 @@ int main()
   const C::Size none = C::ShownDisplaySize(C::Crop{}, 1920, 1080, 1920, 1080);
   check(none.width == 1920 && none.height == 1080, "no crop: the display size as it is");
 
+  // --- a display size of the whole picture kept for the part
+  // (a UHD scope film cropped 276 rows above and below, its display size left at 3840x2160: FFmpeg's sample aspect
+  // ratio, cropped height x display width : cropped width x display height, is 1608:2160 = 67:90; with 1920x1080 it
+  // is the same, given here as it is before av_reduce())
+  const C::Crop uhd{0, 276, 0, 276};
+  check(C::DisplaySizeOfTheWhole(uhd, 3840, 2160, 67, 90) &&
+            C::DisplaySizeOfTheWhole(uhd, 3840, 2160, 1608 * 1920, 3840 * 1080),
+        "a scope film whose display size is the whole picture's (67:90 pixels): the display size of the whole");
+  check(C::DisplaySizeOfTheWhole(C::Crop{240, 0, 240, 0}, 1920, 1080, 4, 3),
+        "a pillarbox, 1440x1080 at 4:3 pixels: the display size of the whole");
+  check(!C::DisplaySizeOfTheWhole(uhd, 3840, 2160, 1, 1),
+        "the display size of the part (square pixels): not the whole's");
+  check(!C::DisplaySizeOfTheWhole(C::Crop{8, 0, 8, 0}, 720, 576, 16, 11),
+        "a DVD of 16:9 cropped at its sides, with its own pixels: not the whole's");
+  check(!C::DisplaySizeOfTheWhole(C::Crop{}, 3840, 2160, 67, 90) &&
+            !C::DisplaySizeOfTheWhole(C::Crop{960, 540, 960, 540}, 3840, 2160, 1, 1) &&
+            !C::DisplaySizeOfTheWhole(uhd, 3840, 2160, 0, 1) && !C::DisplaySizeOfTheWhole(uhd, 3840, 2160, 67, 0),
+        "no crop, a crop that keeps the shape, no sample aspect ratio: nothing");
+
   // --- the source of the tree
   const std::string demux = Read("xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp");
   check(Has(demux, "AV_PKT_DATA_FRAME_CROPPING)})") &&
@@ -134,6 +156,19 @@ int main()
   check(Has(demux, "          st->fAspect *=\n              static_cast<double>(KODI::CONTAINER_CROP::ShownWidth("
                    "st->crop, st->iWidth)) /\n              KODI::CONTAINER_CROP::ShownHeight(st->crop, st->iHeight);"),
         "the demuxer gives the display aspect ratio of the part");
+  {
+    const size_t select = demux.find("        st->fAspect = SelectAspect(pStream, st->bForcedAspect);\n");
+    const size_t whole = demux.find("        if (m_bMatroska && st->crop.Any() &&\n"
+                                    "            !av_dict_get(pStream->metadata, \"stereo_mode\", nullptr, 0) &&\n"
+                                    "            KODI::CONTAINER_CROP::DisplaySizeOfTheWhole(st->crop, st->iWidth, "
+                                    "st->iHeight,\n");
+    const size_t part = demux.find("          st->fAspect *=\n");
+    check(select != std::string::npos && whole != std::string::npos && part != std::string::npos &&
+              select < whole && whole < part &&
+              Has(demux, "              ? av_q2d(codec)\n                            : 1.0;"),
+          "a Matroska file in 2D that gives the part the display size of the whole: the pixels of the codec, else "
+          "square ones, before the aspect ratio of the part");
+  }
   const std::string info = Read("xbmc/cores/VideoPlayer/DVDStreamInfo.cpp");
   check(Has(info, "    crop = stream->crop;") && Has(info, "  crop = right.crop;") &&
             Has(info, "  || crop != right.crop") && Has(info, "  crop = {};"),

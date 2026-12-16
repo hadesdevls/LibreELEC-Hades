@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 LibreELEC Hades
+//
+// linebreak_test <ref.txt>: a line of the GUI in Chinese or Japanese wraps between its letters (UAX #14), the code
+// of Kodi as it is (wrap_pieces.h, from GUITextLayout.cpp and xbmc/guilib/TextLineBreak.h):
+// - the table of TextLineBreak.h is that of the Unicode database of the distribution's Perl (ref.txt, written by
+//   linebreak_table.pl ref), code point by code point, and no letter outside its blocks has a flag;
+// - pairs: between two letters of CJK a line may break, not before a closing mark, small kana or the prolonged
+//   sound mark, not after an opening mark; Latin and Korean, never;
+// - WrapText: Japanese, Chinese with a word of Latin inside, a closing mark kept on the line before, an opening one
+//   on the line after, a run without a break still cut by its width, spaces dropped at the end of a line as before;
+// - a text with no letter of CJK (Latin, punctuation, Korean, Thai, a smiley of the BMP...) wraps where it did
+//   before: NextWrapPosition() finds its spaces and nothing else, from every position of 20000 random texts;
+// - in 20000 random texts that mix them, no letter is lost or repeated and no line is wider than the width, unless
+//   it has a single letter.
+#include "wrap_pieces.h"
+
+#include <cstdio>
+#include <fstream>
+#include <random>
+#include <set>
+#include <string>
+
+using namespace KODI::GUILIB::LINE_BREAK;
+
+namespace
+{
+int g_failed = 0;
+int g_checks = 0;
+
+void Check(bool ok, const std::string& what)
+{
+  ++g_checks;
+  if (!ok)
+  {
+    ++g_failed;
+    std::printf("FAIL: %s\n", what.c_str());
+  }
+}
+
+std::string Utf8(const std::u16string& text)
+{
+  std::string out;
+  for (char16_t c : text)
+  {
+    if (c < 0x80)
+      out += static_cast<char>(c);
+    else if (c < 0x800)
+    {
+      out += static_cast<char>(0xC0 | (c >> 6));
+      out += static_cast<char>(0x80 | (c & 0x3F));
+    }
+    else
+    {
+      out += static_cast<char>(0xE0 | (c >> 12));
+      out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (c & 0x3F));
+    }
+  }
+  return out;
+}
+
+// the letters with a colour, as the GUI keeps them (bits 16 and above)
+vecText Text(const std::u16string& text)
+{
+  vecText out;
+  for (char16_t c : text)
+    out.push_back(static_cast<character_t>(c) | (3u << 16));
+  return out;
+}
+
+std::vector<std::u16string> Wrap(const std::u16string& text, float width)
+{
+  CGUIFont font;
+  CGUITextLayout layout(&font);
+  layout.WrapText(Text(text), width);
+  std::vector<std::u16string> lines;
+  for (const CGUIString& line : layout.m_lines)
+  {
+    std::u16string letters;
+    for (character_t c : line.m_text)
+      letters += static_cast<char16_t>(c & 0xffff);
+    lines.push_back(letters);
+  }
+  return lines;
+}
+
+std::string Shown(const std::vector<std::u16string>& lines)
+{
+  std::string out;
+  for (const auto& line : lines)
+    out += "[" + Utf8(line) + "]";
+  return out;
+}
+
+void Expect(const char* what, const std::u16string& text, float width, const std::vector<std::u16string>& want)
+{
+  const auto got = Wrap(text, width);
+  Check(got == want, std::string(what) + ": " + Shown(got) + ", wanted " + Shown(want));
+}
+
+void Pair(char16_t before, char16_t after, bool want)
+{
+  char name[64];
+  std::snprintf(name, sizeof(name), "U+%04X U+%04X: %s", unsigned(before), unsigned(after),
+                want ? "a break" : "no break");
+  Check(CanBreakBetween(before, after) == want, name);
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+  if (argc != 2)
+  {
+    std::printf("usage: linebreak_test <ref.txt>\n");
+    return 2;
+  }
+
+  // the table, code point by code point
+  {
+    bool sorted = true;
+    for (size_t i = 0; i < std::size(RANGES); ++i)
+      sorted = sorted && RANGES[i].first <= RANGES[i].last &&
+               (i + 1 == std::size(RANGES) || RANGES[i].last < RANGES[i + 1].first) && RANGES[i].flags != 0;
+    Check(sorted, "the ranges are in order, apart, and each has a flag");
+    std::ifstream ref(argv[1]);
+    std::set<unsigned> covered;
+    unsigned cp = 0;
+    unsigned flags = 0;
+    size_t differ = 0;
+    while (ref >> std::hex >> cp >> std::dec >> flags)
+    {
+      covered.insert(cp);
+      if (FlagsOf(static_cast<char16_t>(cp)) != flags && ++differ <= 5)
+        std::printf("U+%04X: %u in the header, %u in the Unicode database\n", cp,
+                    unsigned(FlagsOf(static_cast<char16_t>(cp))), flags);
+    }
+    Check(covered.size() > 30000 && differ == 0,
+          "the table is the Unicode database's for " + std::to_string(covered.size()) + " code points (" +
+              std::to_string(differ) + " differ)");
+    size_t outside = 0;
+    size_t cjkLow = 0;
+    for (unsigned c = 0; c <= 0xFFFF; ++c)
+    {
+      const uint8_t f{FlagsOf(static_cast<char16_t>(c))};
+      outside += !covered.count(c) && f;
+      cjkLow += c < 0x2E80 && (f & kCjk);
+    }
+    Check(outside == 0, "no letter outside the blocks has a flag (" + std::to_string(outside) + ")");
+    Check(cjkLow == 0, "no letter of CJK before U+2E80, as CanBreakBetween() takes it (" + std::to_string(cjkLow) +
+                           ")");
+  }
+
+  // pairs
+  Pair(u'あ', u'い', true);
+  Pair(u'う', u'。', false); // U+3002 ideographic full stop: CL
+  Pair(u'。', u'え', true);
+  Pair(u'字', u'、', false);
+  Pair(u'い', u'「', true);
+  Pair(u'「', u'う', false); // OP
+  Pair(u'え', u'」', false);
+  Pair(u'」', u'お', true);
+  Pair(u'コ', u'ー', false); // U+30FC prolonged sound mark: CJ, strict as UAX #14 resolves it
+  Pair(u'あ', u'っ', false); // small tsu: CJ
+  Pair(u'字', u'々', false); // NS
+  Pair(u'字', u'！', false); // U+FF01: EX
+  Pair(u'（', u'字', false); // U+FF08: OP
+  Pair(u'字', u'）', false);
+  Pair(u'用', u'K', true);
+  Pair(u'i', u'看', true);
+  Pair(u'(', u'字', false);
+  Pair(u'字', u')', false);
+  Pair(u'字', u',', false);
+  Pair(u'字', u'%', false);
+  Pair(u'$', u'字', false);
+  Pair(u'"', u'字', false);
+  Pair(u'字', u'"', false);
+  Pair(u'字', u'゙', false); // combining voiced sound mark
+  Pair(u'字', u'　', false); // ideographic space: BA
+  Pair(u'　', u'字', true);
+  Pair(u'字', u'️', false); // variation selector
+  Pair(u'한', u'국', false);     // Hangul syllables: Korean wraps at its spaces
+  Pair(u'한', u'國', true);
+  Pair(u'國', u'한', true);
+  Pair(u'a', u'b', false);
+  Pair(u'é', u'è', false);
+  Pair(u'a', u'-', false);
+  Pair(u'☺', u'a', false); // a smiley of the BMP, as before
+
+  // WrapText (letters at U+1100 and above are two wide, the others one)
+  Expect("Japanese, a full stop kept on its line", u"あいう。えお", 6, {u"あい", u"う。え", u"お"});
+  Expect("an opening mark goes with the letter after it", u"あい「うえ」お", 6, {u"あい", u"「う", u"え」お"});
+  Expect("Chinese with a word of Latin inside", u"我用Kodi看电影", 8, {u"我用Kodi", u"看电影"});
+  Expect("the prolonged sound mark never begins a line", u"コーヒーを飲む", 4, {u"コー", u"ヒー", u"を飲", u"む"});
+  Expect("a space at the end of a line is dropped, as before", u"日本 語です", 6, {u"日本", u"語です"});
+  Expect("a run without a break is still cut by its width", u"。。。。。。", 6, {u"。。。", u"。。。"});
+  Expect("Latin, at its spaces", u"hello world", 7, {u"hello", u"world"});
+  Expect("Korean, at its spaces", u"한국어 텍스트", 8, {u"한국어", u"텍스트"});
+  Expect("Japanese that fits stays on one line", u"今日は良い天気です。", 20, {u"今日は良い天気です。"});
+  Expect("Japanese, five letters a line", u"今日は良い天気です。", 10, {u"今日は良い", u"天気です。"});
+
+  // a text with no letter of CJK wraps where it did before
+  std::mt19937 random(20261215);
+  {
+    const std::u16string latin = u"abc ,.-()\"' é́А—«»가각힣ᄀ"
+                                 u"ᅡก☺1";
+    size_t differ = 0;
+    for (int n = 0; n < 20000; ++n)
+    {
+      vecText text;
+      const int length = static_cast<int>(random() % 25);
+      for (int i = 0; i < length; ++i)
+        text.push_back(latin[random() % latin.size()]);
+      CGUIFont font;
+      CGUITextLayout layout(&font);
+      for (auto from = text.cbegin(); ; ++from)
+      {
+        const auto spaces = std::find_if(from, text.cend(), [&](character_t c) { return layout.CanWrapAtLetter(c); });
+        differ += layout.NextWrapPosition(from, text.cend()) != spaces;
+        if (from == text.cend())
+          break;
+      }
+    }
+    Check(differ == 0, "a text without CJK wraps at its spaces only (" + std::to_string(differ) + " places differ)");
+  }
+  {
+    const std::u16string mixed = u"あいう。、「」ーっ字用ab ,()한1　";
+    size_t lost = 0;
+    size_t wide = 0;
+    for (int n = 0; n < 20000; ++n)
+    {
+      std::u16string text;
+      const int length = static_cast<int>(random() % 30);
+      for (int i = 0; i < length; ++i)
+        text += mixed[random() % mixed.size()];
+      const float width = static_cast<float>(2 + random() % 11);
+      std::u16string letters;
+      for (const auto& line : Wrap(text, width))
+      {
+        float w = 0;
+        for (char16_t c : line)
+          w += CGUIFont::Width(c);
+        wide += w > width && line.size() > 1;
+        for (char16_t c : line)
+          if (c != u' ')
+            letters += c;
+      }
+      std::u16string want;
+      for (char16_t c : text)
+        if (c != u' ')
+          want += c;
+      lost += letters != want;
+    }
+    Check(lost == 0, "no letter lost or repeated in mixed texts (" + std::to_string(lost) + " texts)");
+    Check(wide == 0, "no line wider than the width but for a single letter (" + std::to_string(wide) + ")");
+  }
+
+  std::printf("%d checks, %d failed\n", g_checks, g_failed);
+  if (g_failed)
+    return 1;
+  std::printf("LINEBREAK PASSED\n");
+  return 0;
+}

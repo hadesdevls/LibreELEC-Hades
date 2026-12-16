@@ -22,20 +22,39 @@
 //    or not;
 //  - played directly (packets on the title's time already): no shift and nothing told, as before;
 //  - a file that is not a Blu-ray after one from the menus: no shift.
+// And the lines of a subtitle file of pictures (VobSub, PGS .sup: SubtitleFileTime.h), which the player reads ahead
+// while it holds fewer than five, each with the offset it takes off the packets then, keeps on the file's time
+// (CDVDOverlay::ToFileTime()), deletes once they ended and shows by the picture's time in the title
+// (CDVDOverlayContainer::TimeFor() with the shift of the clock, as the player sets it): the line shown with each
+// picture must be the line of its time in the title (a line starts 1 s + 4 k s + 0.37 frame in, and lasts 2 s):
+//  - from the menus, the jumps read 1, 3 and 8 s ahead, the steps, seeks in time and to a chapter;
+//  - the disc's menu (a playlist of its own) and then the film, whose title's time starts again: the file is read
+//    again once, from the film's start; never at a join or a step of the same playlist (after a seek it may be:
+//    the player keeps the offset it had);
+//  - played directly, as before; a file that is not a Blu-ray, with a jump the player corrects, exactly as before
+//    (the line at its time less the offset of its packet), also after a Blu-ray.
 // The model is shown to need each part: the latest shift alone is wrong while a join read ahead is not shown yet, a
 // picture before the IN time would be told where played directly, and without Forget() the next file keeps the
 // shift. And the source of the tree: where the shift is set, told, asked for, drawn with, heard by the speech sync
 // of subtitles and forgotten.
 // Built with -DOLD_RULE the lines are drawn at the player's time, as before, which must fail.
 // Prints FAIL lines, then "TITLE-SHIFT PASSED|FAILED (<n> failed)".
+// (DVDOverlay.h as Kodi has it: an unused parameter)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
+#pragma GCC diagnostic pop
 #include "cores/VideoPlayer/DVDInputStreams/BlurayTitleTime.h"
+#include "cores/VideoPlayer/OverlayFrameMatch.h"
 #include "cores/VideoPlayer/PtsOffsetHistory.h"
+#include "cores/VideoPlayer/SubtitleFileTime.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -76,6 +95,7 @@ std::string Body(const std::string& text, const std::string& definition)
 
 namespace T = KODI::BLURAYTIMELINE;
 namespace P = KODI::VIDEOPLAYER::PTS_OFFSET;
+namespace F = KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME;
 
 constexpr double TB = 1000000.0; // DVD_TIME_BASE
 constexpr double MS = TB / 1000.0;
@@ -86,7 +106,7 @@ enum class Mode
 {
   MENUS, // from the disc's menus: the clock of the clip
   DIRECT, // played directly: the title's time
-  NOT_BLURAY, // a file whose times are its own
+  NOT_BLURAY, // a file whose times are its own (its play items: where its clock jumps)
 };
 
 //! a play item: its IN time on the clock of its clip and its length (s); at a jump the player corrects, what the
@@ -96,6 +116,7 @@ struct Item
   double in;
   double len;
   double after{0.0};
+  bool newPlaylist{false}; // the first play item of another playlist: the title's time starts again
 };
 
 struct Packet
@@ -106,6 +127,7 @@ struct Packet
   double shift{NAN}; // CVideoPlayer::TitleShiftOf(): DemuxPacket::titleShift plus m_ptsOffset
   bool decodeOnly{false}; // before the IN time
   double slack{0.0}; // in the overlap before a backward step the player keeps: the step
+  double offset{0.0}; // m_offset_pts once the packet is read
 };
 
 //! the input stream, the demuxer and the reading side of the player
@@ -121,8 +143,12 @@ struct Reader
 
   double Start(size_t i) const
   {
+    size_t first = 0; // the first play item of the playlist of item i
+    for (size_t k = 1; k <= i; ++k)
+      if (items[k].newPlaylist)
+        first = k;
     double s = 0.0;
-    for (size_t k = 0; k < i; ++k)
+    for (size_t k = first; k < i; ++k)
       s += items[k].len;
     return s;
   }
@@ -175,7 +201,7 @@ struct Reader
               given = 0.0;
             break;
           case Mode::NOT_BLURAY:
-            given = p.title;
+            given = static_cast<double>(ts) * TB / 90000.0; // its own clock, which may jump
             break;
         }
         // the demuxer: the play item of the packet's bytes
@@ -197,6 +223,7 @@ struct Reader
         lastEnd = p.dts + FD;
         if (!std::isnan(titleShift))
           p.shift = titleShift + ptsOffset;
+        p.offset = offset;
         out.push_back(p);
       }
       // a backward step the player keeps: the pictures of the play item before, at the times of this one
@@ -297,6 +324,194 @@ Result Play(Reader reader, double ahead, P::CTitleShift& shifts, bool guard = tr
   Result r;
   Show(reader.ReadFrom(0.0), ahead, shifts, told, r, INFINITY, guard);
   return r;
+}
+
+//! A subtitle file of pictures (VobSub, PGS): its lines on the title's time, the demuxer that reads them and the
+//! lines the player holds (CDVDOverlayContainer), which it reads while it holds fewer than five
+struct FileLines
+{
+  struct Line
+  {
+    double start;
+    double stop;
+  };
+  std::vector<Line> lines;
+  size_t pos{0}; // the next line the demuxer gives
+  struct Held
+  {
+    std::shared_ptr<CDVDOverlay> overlay;
+    size_t line;
+    double oldStart; // Kodi before: the line's time less the offset of its packet
+    double oldStop;
+  };
+  std::vector<Held> held;
+
+  explicit FileLines(double length)
+  {
+    for (int k = 0; (1.0 + 4.0 * k + 2.0) * TB < length * TB; ++k)
+    {
+      const double start = (1.0 + 4.0 * k) * TB + 0.37 * FD;
+      lines.push_back({start, start + 2.0 * TB});
+    }
+  }
+
+  //! CDVDDemux*::SeekTime(title, backward): the line at or before it
+  void Seek(double title)
+  {
+    pos = 0;
+    for (size_t k = 0; k < lines.size(); ++k)
+      if (lines[k].start <= title)
+        pos = k;
+  }
+
+  //! CVideoPlayer::ReadPacket() and CVideoPlayerSubtitle::DecodePacket(): the lines read while fewer than five are
+  //! held, with the offset the player takes off them now (UpdateCorrection())
+  void Fill(double offset)
+  {
+    while (held.size() < 5 && pos < lines.size())
+    {
+      auto overlay = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);
+      overlay->iPTSStartTime = lines[pos].start - offset;
+      overlay->iPTSStopTime = lines[pos].stop - offset;
+#ifndef OLD_RULE
+      overlay->ToFileTime(offset);
+#endif
+      held.push_back({overlay, pos, lines[pos].start - offset, lines[pos].stop - offset});
+      ++pos;
+    }
+  }
+
+  //! CDVDOverlayContainer::TimeFor()
+  static double TimeFor(const CDVDOverlay& o, double pts, std::optional<double> shift)
+  {
+    if (!o.OnFileTime())
+      return pts;
+    return F::TimeFor(pts, shift, o.FileOffset());
+  }
+
+  //! CDVDOverlayContainer::CleanUp() and CVideoPlayerVideo::ProcessOverlays(): the line the picture shows (-1: none)
+  //! and the one Kodi showed before (its line's time less the offset, at the player's time)
+  std::pair<int, int> Show(double pts, std::optional<double> shift)
+  {
+    std::erase_if(held, [&](const Held& h) {
+      return h.overlay->iPTSStopTime <= TimeFor(*h.overlay, pts, shift);
+    });
+    int shown = -1;
+    int old = -1;
+    for (const Held& h : held)
+    {
+      if (shown < 0 && KODI::VIDEOPLAYER::OverlayShownAt(h.overlay->iPTSStartTime, h.overlay->iPTSStopTime,
+                                                         TimeFor(*h.overlay, pts, shift)))
+        shown = static_cast<int>(h.line);
+      if (old < 0 && KODI::VIDEOPLAYER::OverlayShownAt(h.oldStart, h.oldStop, pts))
+        old = static_cast<int>(h.line);
+    }
+    return {shown, old};
+  }
+
+  //! the line of a time of the title, and how near it is to the start or the end of a line
+  std::pair<int, double> LineOf(double title) const
+  {
+    double nearest = INFINITY;
+    int line = -1;
+    for (size_t k = 0; k < lines.size(); ++k)
+    {
+      nearest = std::min({nearest, std::abs(title - lines[k].start), std::abs(title - lines[k].stop)});
+      if (lines[k].start <= title && title < lines[k].stop)
+        line = static_cast<int>(k);
+    }
+    return {line, nearest};
+  }
+};
+
+struct FileResult
+{
+  int frames{0};
+  int wrong{0};
+  int unlikeBefore{0}; // shown otherwise than Kodi showed it before
+  int reread{0};
+  int lines{0}; // pictures with a line
+  std::string Describe() const
+  {
+    char b[160];
+    std::snprintf(b, sizeof(b), "%d of %d pictures with the wrong line (%d with a line), %d read again", wrong,
+                  frames, lines, reread);
+    return b;
+  }
+};
+
+//! the player with a subtitle file of pictures: as Show(), and each picture shown sets the shift of the clock and
+//! reads the file again where it jumped (CVideoPlayer::UpdateSubtitleFileTime()), reads its lines, and shows one;
+//! the pictures before the item `countFrom` are not counted (the disc's menu)
+void ShowFile(const std::vector<Packet>& packets,
+              double ahead,
+              P::CTitleShift& shifts,
+              FileLines& file,
+              std::optional<double>& placed,
+              double offsetBefore,
+              FileResult& r,
+              double until = INFINITY,
+              size_t countFrom = 0)
+{
+  const size_t aheadN = static_cast<size_t>(std::llround(ahead * TB / FD));
+  size_t read = 0;
+  file.Fill(offsetBefore);
+  for (size_t i = 0; i < packets.size(); ++i)
+  {
+    if (packets[i].title >= until * TB && packets[i].item >= countFrom)
+      break;
+    while (read < packets.size() && read <= i + aheadN)
+    {
+      const Packet& p = packets[read++];
+      if (!std::isnan(p.shift) && !p.decodeOnly)
+        shifts.Note(p.dts, p.shift, MS);
+    }
+    const Packet& p = packets[i];
+    if (p.decodeOnly)
+      continue;
+    const double clock = p.dts;
+    const std::optional<double> shift =
+        shifts.Told() ? std::optional<double>(shifts.At(clock)) : std::nullopt;
+    if (shift)
+    {
+      if (F::Moved(placed, *shift))
+      {
+        file.held.clear();
+        file.Seek(clock + *shift);
+        ++r.reread;
+      }
+      placed = shift;
+    }
+    file.Fill(packets[read - 1].offset);
+    const auto [shown, old] = file.Show(clock, shift);
+    if (p.item < countFrom)
+      continue;
+    const auto [line, nearest] = file.LineOf(p.title);
+    ++r.frames;
+    if (line >= 0)
+      ++r.lines;
+    if (shown != line && nearest > 0.5 * MS + p.slack)
+      ++r.wrong;
+    if (shown != old)
+      ++r.unlikeBefore;
+  }
+}
+
+//! a whole playback with a subtitle file, from the start of a new file
+FileResult PlayFile(Reader reader, double ahead, P::CTitleShift& shifts, size_t countFrom = 0)
+{
+  shifts.Forget();
+  std::optional<double> placed;
+  FileLines file(200.0);
+  FileResult r;
+  ShowFile(reader.ReadFrom(0.0), ahead, shifts, file, placed, 0.0, r, INFINITY, countFrom);
+  return r;
+}
+
+//! CVideoPlayer::SubtitleFileTimeOf()
+double FileTimeOf(const P::CTitleShift& shifts, double pts)
+{
+  return shifts.Told() ? pts + shifts.At(pts) : pts;
 }
 
 const std::vector<Item> ONE{{601.4, 60.0}};
@@ -413,6 +628,98 @@ int main()
     check(kept.wrong > 0, "(the model needs Forget(): with Anew() alone, " + Describe(kept) + ")");
   }
 
+  // a subtitle file of pictures: from the menus
+  {
+    Reader reader;
+    reader.items = ONE;
+    reader.preroll = 12;
+    const FileResult r = PlayFile(reader, 3.0, shifts);
+    check(r.frames > 1400 && r.lines > 600 && r.wrong == 0 && r.reread == 0,
+          "a file of pictures from the menus, IN at 601.4 s: " + r.Describe());
+  }
+  for (const double ahead : {1.0, 3.0, 8.0})
+  {
+    Reader reader;
+    reader.items = Jumps(0.021);
+    reader.preroll = 12;
+    const FileResult r = PlayFile(reader, ahead, shifts);
+    check(r.frames > 3500 && r.lines > 1500 && r.wrong == 0 && r.reread == 0,
+          "a file of pictures from the menus, jumps read " + std::to_string(static_cast<int>(ahead)) +
+              " s ahead: " + r.Describe());
+  }
+  {
+    Reader reader;
+    reader.items = STEPS;
+    reader.preroll = 12;
+    const FileResult r = PlayFile(reader, 3.0, shifts);
+    check(r.frames > 3500 && r.lines > 1500 && r.wrong == 0 && r.reread == 0,
+          "a file of pictures from the menus, steps kept: " + r.Describe());
+  }
+  // the disc's menu, a playlist of its own (its clip from 100 s), and then the film: the title's time starts again
+  {
+    Reader reader;
+    reader.items = {{100.0, 20.0}, {601.4, 60.0, 0.0, true}, {10.0, 60.0, 0.021}};
+    reader.preroll = 12;
+    const FileResult r = PlayFile(reader, 3.0, shifts, 1);
+    check(r.frames > 2800 && r.lines > 1300 && r.wrong == 0 && r.reread == 1,
+          "a file of pictures, the disc's menu and then the film: " + r.Describe());
+  }
+  // seeks in time (to the title's time) and to a chapter (to the title's time of the player's), over the jumps
+  {
+    Reader reader;
+    reader.items = Jumps(0.021);
+    reader.preroll = 12;
+    shifts.Forget();
+    std::optional<double> placed;
+    FileLines file(200.0);
+    FileResult r;
+    ShowFile(reader.ReadFrom(0.0), 3.0, shifts, file, placed, 0.0, r, 70.0);
+    // a seek in time back to 30 s: the file to the title's time, the lines held flushed
+    shifts.Anew();
+    file.held.clear();
+    file.Seek(30.0 * TB);
+    const double before = reader.offset;
+    ShowFile(reader.ReadFrom(30.0), 3.0, shifts, file, placed, before, r, 50.0);
+    // a chapter forward at 130 s: the file to the title's time of the first picture
+    const std::vector<Packet> chapter = reader.ReadFrom(130.0);
+    shifts.Anew();
+    file.held.clear();
+    for (const Packet& p : chapter)
+      if (!p.decodeOnly)
+      {
+        file.Seek(FileTimeOf(shifts, p.dts));
+        break;
+      }
+    ShowFile(chapter, 3.0, shifts, file, placed, reader.offset, r);
+    // (after a seek the player keeps the offset of the jumps read before: the title's time is another from the
+    // player's, and the first picture shown reads the file again from its own time)
+    check(r.frames > 2500 && r.lines > 1100 && r.wrong == 0,
+          "a file of pictures, seeks in time and to a chapter over the jumps: " + r.Describe());
+  }
+  // played directly
+  {
+    Reader reader;
+    reader.items = Jumps(0.021);
+    reader.mode = Mode::DIRECT;
+    reader.preroll = 12;
+    const FileResult r = PlayFile(reader, 3.0, shifts);
+    check(r.frames > 3500 && r.lines > 1500 && r.wrong == 0 && r.reread == 0,
+          "a file of pictures, the Blu-ray played directly: " + r.Describe());
+  }
+  // not a Blu-ray, its times jumping forward (the player corrects it): as before, also after a Blu-ray
+  {
+    Reader menus;
+    menus.items = ONE;
+    (void)PlayFile(menus, 3.0, shifts);
+    Reader other;
+    other.items = {{0.0, 60.0}, {700.0, 60.0}};
+    other.mode = Mode::NOT_BLURAY;
+    const FileResult r = PlayFile(other, 3.0, shifts);
+    check(r.frames > 2800 && r.unlikeBefore == 0 && r.reread == 0,
+          "a file of pictures with a file that is not a Blu-ray, after one: as before (" +
+              std::to_string(r.unlikeBefore) + " pictures otherwise)");
+  }
+
   // the source of the tree
   const std::string dmx = Read("xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp");
   const std::string bd = Read("xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp");
@@ -456,6 +763,58 @@ int main()
         "a seek or a flush tells the shift again (OffsetReadAnew())");
   check(Count(Body(vp, "void CVideoPlayer::Prepare()"), "  m_titleShift.Forget(); // (Hades)") == 1,
         "a new file forgets it (Prepare())");
+
+  // the lines of a subtitle file of pictures
+  const std::string ovh = Read("xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h");
+  const std::string cont = Read("xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp");
+  const std::string vpv = Read("xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp");
+  const std::string hist = Read("xbmc/cores/VideoPlayer/PtsOffsetHistory.h");
+  check(!ovh.empty() && !cont.empty() && !vpv.empty() && !hist.empty(), "the sources of the lines of a file are read");
+  check(Count(Body(vps, "void CVideoPlayerSubtitle::DecodePacket("),
+              "        overlay->SetSubtitleStream(m_subtitleStream);\n        if (m_fromFile)\n"
+              "          overlay->ToFileTime(pPacket->m_ptsOffset);") == 1 &&
+            Count(Body(vps, "void CVideoPlayerSubtitle::DecodePacket("),
+                  "      overlay->SetSubtitleStream(m_subtitleStream);\n      // Hades: a line of a subtitle file is kept "
+                  "on the file's time\n      // (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)\n      if (m_fromFile)\n"
+                  "        overlay->ToFileTime(pPacket->m_ptsOffset);\n      auto group{InitialiseNewOverlayGroup(overlay)};") == 1 &&
+            Count(vps, "  group->TakeFileTime(*overlay); // (Hades)") == 1,
+        "every line of a subtitle file is put on the file's time, and its group with it (VideoPlayerSubtitle.cpp)");
+  check(Count(vp, "      m_VideoPlayerSubtitle->SetFromFile(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX_SUB);\n"
+                  "      res = OpenSubtitleStream(hint);") == 1,
+        "a stream is from a file where its source is a subtitle file (OpenStream())");
+  check(Count(Body(cont, "void CDVDOverlayContainer::CleanUp("), "pOverlay->iPTSStopTime <= TimeFor(*pOverlay, pts)") == 1 &&
+            Count(Body(cont, "void CDVDOverlayContainer::CleanUp("), "pOverlay2->iPTSStartTime <= TimeFor(*pOverlay2, pts))") == 1 &&
+            Count(Body(cont, "double CDVDOverlayContainer::TimeFor("), "if (!overlay.OnFileTime() || pts == DVD_NOPTS_VALUE)\n    return pts;") == 1 &&
+            Count(Body(cont, "double CDVDOverlayContainer::TimeFor("), "KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME::TimeFor(") == 1,
+        "the container deletes the lines by their time (CleanUp(), TimeFor())");
+  // (2.0: the overlays of a picture picked in OverlaySelection.h, for ProcessOverlays() and for a pause)
+  check(Count(Body(Read("xbmc/cores/VideoPlayer/OverlaySelection.h"), "inline bool OnScreenWith("),
+              "  return OverlayShownAt(overlay.iPTSStartTime, overlay.iPTSStopTime,\n"
+              "                        container.TimeFor(overlay, matchTime));") == 1,
+        "a picture shows the lines by their time (OverlaySelection.h, OnScreenWith())");
+  check(Count(vp, "                                   m_titleShift.At(m_clock.GetClock())); // (Hades)\n"
+                  "    // Hades: and the lines of a subtitle file of pictures\n    UpdateSubtitleFileTime();") == 1,
+        "the player sets the shift of the clock for them (PlayLoop())");
+  {
+    const std::string u = Body(vp, "void CVideoPlayer::UpdateSubtitleFileTime()");
+    check(Count(u, "m_titleShift.Told() ? std::optional<double>(m_titleShift.At(clock))") == 1 &&
+              Count(u, "  m_overlayContainer.SetTitleShift(shift);") == 1 &&
+              Count(u, "  if (m_pSubtitleDemuxer && F::Moved(m_subtitleFilePlaced, *shift))") == 1 &&
+              Count(u, "    const double title{clock + *shift};") == 1 &&
+              Count(u, "    m_VideoPlayerSubtitle->ReadFileAgain();\n    if (!m_pSubtitleDemuxer->SeekTime(DVD_TIME_TO_MSEC(title), true))") == 1 &&
+              Count(u, "  m_subtitleFilePlaced = shift;") == 1,
+          "and reads the file again where the title's time jumped (UpdateSubtitleFileTime())");
+  }
+  check(Count(Body(vp, "double CVideoPlayer::SubtitleFileTimeOf("), "  return pts + m_titleShift.At(pts);") == 1 &&
+            Count(vp, "!m_pSubtitleDemuxer->SeekTime(DVD_TIME_TO_MSEC(SubtitleFileTimeOf(start)), true))") == 1 &&
+            Count(vp, "    if (m_titleShift.Told())\n      pts = SubtitleFileTimeOf(pts);\n    else\n") == 1,
+        "a chapter and a file opened during the playback are sought on the title's time");
+  check(Count(Body(vp, "void CVideoPlayer::Prepare()"), "  m_subtitleFilePlaced.reset(); // (Hades)") == 1 &&
+            Count(Body(hist, "  void Forget()"), "    m_told = false;") == 1,
+        "a new file forgets where the file was read and that a title told a shift");
+  check(Count(Body(vps, "void CVideoPlayerSubtitle::ReadFileAgain()"), "  m_seen.Clear();") == 1 &&
+            Count(Body(vps, "void CVideoPlayerSubtitle::ReadFileAgain()"), "  m_pOverlayContainer->ClearFileLines();") == 1,
+        "reading the file again drops its lines held and what was seen of them (ReadFileAgain())");
 
   if (failures == 0)
     std::printf("TITLE-SHIFT PASSED\n");

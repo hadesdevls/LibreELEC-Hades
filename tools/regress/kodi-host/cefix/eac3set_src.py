@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+"""eac3set_src.py <kodi tree>: (2.0) the passthrough codec asks an E-AC-3 frame whether it is the first of a set of
+six blocks while the burst asks it (EAC3Burst.h: after a start, a seek or a change of the stream, the first burst
+begins a set), and sends nothing of a frame before it. Prints FAIL lines, then "EAC3-SET-SRC PASSED|FAILED"."""
+import pathlib
+import re
+import sys
+
+K = pathlib.Path(sys.argv[1])
+src = (K / 'xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp').read_text()
+m = re.search(r'\nvoid CDVDAudioCodecPassthrough::JoinEAC3\(\)\n\{(.*?)\n\}\n', src, re.S)
+body = m.group(1) if m else ''
+fails = 0
+
+
+def need(ok, what):
+    global fails
+    print(('ok: ' if ok else 'FAIL: ') + what)
+    if not ok:
+        fails += 1
+
+
+need(bool(body), 'JoinEAC3() is found')
+need('  const bool beginsSet = !m_eac3Burst.SeeksSet(perBurst) ||\n'
+     '                         KODI::AE::DIALNORM::DETAIL::EAC3BeginsSet(m_buffer, m_dataSize);\n'
+     '  switch (m_eac3Burst.Add(m_buffer, m_dataSize, perBurst, time, frameTime, beginsSet))' in body,
+     'the frame is asked whether it begins a set of six blocks while the burst asks it, and the burst told')
+need(re.search(r'    case AE::CEAC3Burst::Result::PART:\n    case AE::CEAC3Burst::Result::BEFORE_SET:\n      break;', body)
+     is not None and body.rstrip().endswith('m_dataSize = 0;\n  m_currentPts = DVD_NOPTS_VALUE;'),
+     'nothing of a frame before the first of a set is sent')
+print('EAC3-SET-SRC PASSED' if fails == 0 else 'EAC3-SET-SRC FAILED (%d failed)' % fails)
+sys.exit(1 if fails else 0)
