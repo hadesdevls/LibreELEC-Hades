@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 04:39:38 +0000
+Subject: [PATCH] [input] A held key clicks only when what is seen changes
+
+With a key of a remote held down, Kodi repeats its action many times a
+second and played the navigation click for every repeat that the GUI
+took. A list at its end still takes the repeats, and so does a list
+while the hold has not yet added up to the next step, so holding a key
+gave a rattle of clicks while nothing on the screen moved.
+
+A repeat of a held key now plays its sound only when it was taken and
+changed what one sees: the window or dialog on top, the control with
+the focus, the selected item of a list, or what another control shows
+(the value of a slider, the label of a spin control). The first press
+of a key is not a repeat and keeps its click, played before the action
+as before. The rule is HeldActionPlaysSound() in the new header
+input/HeldActionSound.h; CInputManager::ExecuteInputAction() takes the
+state of the GUI before and after the action, under the lock of the
+graphics context.
+
+Tested on the build host: the rule on a list at its end, a repeat
+before the next step, a moved selection, the focus on another control
+or window and a slider (it fails on the rule before), and in the source
+where the input manager takes it, with three mutants.
+---
+ xbmc/input/HeldActionSound.h | 53 ++++++++++++++++++++++++++++++++++++
+ xbmc/input/InputManager.cpp  | 36 +++++++++++++++++++++++-
+ 2 files changed, 88 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/input/HeldActionSound.h
+
+diff --git a/xbmc/input/HeldActionSound.h b/xbmc/input/HeldActionSound.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..edbb909498e55c4b0b2838f069c0770765289a1e
+--- /dev/null
++++ b/xbmc/input/HeldActionSound.h
+@@ -0,0 +1,53 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string>
++
++namespace KODI
++{
++namespace INPUT
++{
++
++/*!
++ * \brief Hades: what a key can change that one sees in the menus
++ *
++ * The window or dialog on top, the control that has the focus in it, and, for a list, its selected
++ * item (a held key moves a list only by moving its selection); for any other control, what it shows
++ * (the value of a slider, the label of a spin control, a radio button's state).
++ */
++struct GuiFocusState
++{
++  int window = -1; //!< the window or dialog on top
++  const void* control = nullptr; //!< the control that has the focus in it
++  int controlId = -1; //!< its id
++  int item = -1; //!< a list: its selected item
++  std::string text; //!< any other control: what it shows
++
++  bool operator==(const GuiFocusState&) const = default;
++};
++
++/*!
++ * \brief Hades: whether a repeat of a held key plays its sound
++ *
++ * A held key repeats its action many times a second. A list still takes the repeats when it is at its
++ * end, and while the hold has not yet added up to the next step, so Kodi played the click of every
++ * repeat it took (CInputManager::ExecuteInputAction()) even when nothing moved. A repeat now plays it
++ * only when it was taken and changed what one sees. The first press of a key is not a repeat and
++ * keeps its sound, played before the action as in Kodi.
++ */
++inline bool HeldActionPlaysSound(bool handled,
++                                 const GuiFocusState& before,
++                                 const GuiFocusState& after)
++{
++  return handled && !(before == after);
++}
++
++} // namespace INPUT
++} // namespace KODI
+diff --git a/xbmc/input/InputManager.cpp b/xbmc/input/InputManager.cpp
+index c7570e71c1013166462e41073096ff3fbbc27480..f1a8f4f8d0dea347c2d1c857dce1187ff407ce7d 100644
+--- a/xbmc/input/InputManager.cpp
++++ b/xbmc/input/InputManager.cpp
+@@ -14,11 +14,13 @@
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPowerHandling.h"
+ #include "guilib/GUIAudioManager.h"
++#include "guilib/GUIBaseContainer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIControl.h"
+ #include "guilib/GUIWindow.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
++#include "input/HeldActionSound.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "input/cec/ICecInputProvider.h"
+@@ -47,6 +49,8 @@
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -774,6 +778,32 @@ bool CInputManager::AlwaysProcess(const CAction& action)
+   return false;
+ }
+ 
++namespace
++{
++// Hades: what a held key can change that one sees (KODI::INPUT::GuiFocusState)
++KODI::INPUT::GuiFocusState GuiFocus(CGUIComponent& gui)
++{
++  KODI::INPUT::GuiFocusState state;
++  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
++  if (!winSystem)
++    return state;
++  std::unique_lock<CCriticalSection> lock(winSystem->GetGfxContext());
++  const CGUIWindowManager& windows = gui.GetWindowManager();
++  state.window = windows.GetActiveWindowOrDialog();
++  const CGUIWindow* window = windows.GetWindow(state.window);
++  const CGUIControl* control = window ? window->GetFocusedControl() : nullptr;
++  if (!control)
++    return state;
++  state.control = control;
++  state.controlId = control->GetID();
++  if (const auto* list = dynamic_cast<const CGUIBaseContainer*>(control))
++    state.item = list->GetSelectedItem();
++  else
++    state.text = control->GetDescription();
++  return state;
++}
++} // namespace
++
+ bool CInputManager::ExecuteInputAction(const CAction& action)
+ {
+   bool bResult = false;
+@@ -781,10 +811,14 @@ bool CInputManager::ExecuteInputAction(const CAction& action)
+ 
+   // play sound before the action unless the button is held,
+   // where we execute after the action as held actions aren't fired every time.
++  // Hades: and a repeat of a held key plays it only when it changed what one sees
++  // (KODI::INPUT::HeldActionPlaysSound())
+   if (action.GetHoldTime())
+   {
++    const KODI::INPUT::GuiFocusState before =
++        gui ? GuiFocus(*gui) : KODI::INPUT::GuiFocusState{};
+     bResult = g_application.OnAction(action);
+-    if (bResult && gui)
++    if (gui && KODI::INPUT::HeldActionPlaysSound(bResult, before, GuiFocus(*gui)))
+       gui->GetAudioManager().PlayActionSound(action);
+   }
+   else

@@ -2678,4 +2678,13 @@ MUTANTS = [
       [('    m_CurrTime = Now + m_hostOffset;', '    m_CurrTime = Now;')], {'refclock': 'exit'}),
     m('video-refclock-no-retry', 'xbmc/cores/VideoPlayer/VideoReferenceClock.cpp',
       [('      m_vsyncStopEvent.Wait(500ms);\n      continue;', '      break;')], {'refclock': 'exit'}),
+    # ---- (2.0, issue #49) a repeat of a held key clicks only when it changed what one sees: the click of every
+    # repeat taken again (the rule before), the rule that ignores what changed, a list not read by its selection
+    m('held-sound-every-repeat-before', 'xbmc/input/InputManager.cpp',
+      [('    if (gui && KODI::INPUT::HeldActionPlaysSound(bResult, before, GuiFocus(*gui)))',
+        '    if (bResult && gui)')], {'held_sound_src': 1}),
+    m('held-sound-whatever-changed', 'xbmc/input/HeldActionSound.h',
+      [('  return handled && !(before == after);', '  return handled;')], {'held_sound': 4}),
+    m('held-sound-list-not-read', 'xbmc/input/InputManager.cpp',
+      [('    state.item = list->GetSelectedItem();', '    state.item = -1;')], {'held_sound_src': 1}),
 ]

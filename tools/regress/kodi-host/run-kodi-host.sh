@@ -84,7 +84,9 @@
 #             llvmpipe through EGL surfaceless, with the GLES headers of the build folder; 1.3.2: the bar above the
 #             picture too, and the groups that a disc puts at the top under it), and (1.3.2, issue #37) the line of
 #             kodi.log when the black adjustment of Dolby Vision most likely cannot act on a video, the help of the
-#             setting and its test patterns (dv_black_hold_test.cpp: DVBlackStep.h, and in the source)
+#             setting and its test patterns (dv_black_hold_test.cpp: DVBlackStep.h, and in the source), and (2.0, issue
+#             #49) a repeat of a held key that clicks only when it changed what one sees (held_sound_test.cpp:
+#             HeldActionSound.h; held_sound_src.py: where CInputManager takes it)
 #   overlay   the GL matrix stacks: no function of Kodi pops a level that it did not push (overlay/matrix_balance.py)
 #   chroma    the chroma of the 4:2:0 pictures that Kodi's GLES renderer draws itself: the siting and the
 #             step-down of its filter (chroma_step_test.cpp: ChromaStepDown.h), and Kodi's YUV shaders of the tree
@@ -634,6 +636,10 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (Hades 1.2.3: the pictures left out before the first one of a video is shown, StartSkips.h; with the source of
       # RenderManager.cpp read where it takes it)
       start_skips) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/start_skips_test.cpp -o $D/t ;;
+      # (2.0, issue #49: a repeat of a held key clicks only when it changed what one sees, input/HeldActionSound.h;
+      # and in the source, where CInputManager takes it)
+      held_sound) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/held_sound_test.cpp -o $D/t ;;
+      held_sound_src) cp $S/ux/held_sound_src.py $D/t ;;
       # (Hades 1.2.3: where a correction of the sync of a passthrough stream lands, ActiveAESyncLanding.h)
       sync_landing) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/sync_landing_test.cpp -o $D/t ;;
       # (Hades 1.2.3, av3: the display latency measured elsewhere, taken until a mode is measured, and taken at a seek,
@@ -796,7 +802,7 @@ run() {
     settle_src) $RG_PY $D/t $K ;;
     projector_link) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K ;;
-    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src) $RG_PY $D/t $K ;;
+    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
@@ -890,8 +896,9 @@ pass_re() {
     lost_frames_src) echo '^LOST-FRAMES-SRC PASSED$' ;;
     sdrwide_src) echo '^SDRWIDE-SRC PASSED$' ;;
     dvpage_src) echo '^DVPAGE-SRC PASSED$' ;;
+    held_sound_src) echo '^HELD-SOUND-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
-    picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold) echo '^PASSED$' ;;
+    picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
     vrr_pacer) echo '^interval against the one asked for: ' ;;
     chroma_step) echo '^CHROMA-STEP PASSED$' ;;
@@ -1114,9 +1121,9 @@ stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
   check fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold
+    verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src
   mutants fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src dv_black_hold
+    verdict lost_frames_src dv_black_hold held_sound held_sound_src
   mutants_clean
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed
