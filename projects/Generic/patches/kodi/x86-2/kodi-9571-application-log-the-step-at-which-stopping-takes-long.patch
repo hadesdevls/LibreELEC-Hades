@@ -1,4 +1,4 @@
-From 63565a5ce4488c99efe869236729aeff8939e40c Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 00:20:16 +0000
 Subject: [PATCH] [application] Log the step at which stopping takes long
@@ -13,7 +13,7 @@ waits for.
  1 file changed, 83 insertions(+)
 
 diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
-index 0a7e3af..60977a6 100644
+index 8bfc50d7895beff6dd51bdb6011e666c8bdb3050..c0d8806f344ee7554a0cd776fb3340c22c4391fa 100644
 --- a/xbmc/application/Application.cpp
 +++ b/xbmc/application/Application.cpp
 @@ -189,9 +189,11 @@
@@ -25,10 +25,10 @@ index 0a7e3af..60977a6 100644
  #include <memory>
  #include <mutex>
 +#include <thread>
+ #include <utility>
  
  #include <tinyxml.h>
- 
-@@ -2134,6 +2136,76 @@ bool CApplication::Cleanup()
+@@ -2135,6 +2137,76 @@ bool CApplication::Cleanup()
    }
  }
  
@@ -105,7 +105,7 @@ index 0a7e3af..60977a6 100644
  bool CApplication::Stop(int exitCode)
  {
    // stopping takes seconds by design (the add-ons are waited for) and makes no pass
-@@ -2150,8 +2222,10 @@ bool CApplication::Stop(int exitCode)
+@@ -2151,8 +2223,10 @@ bool CApplication::Stop(int exitCode)
    CLog::Log(LOGINFO, "Stopping the application...");
  
    bool success = true;
@@ -116,15 +116,7 @@ index 0a7e3af..60977a6 100644
    const auto appPlayer = GetComponent<CApplicationPlayer>();
    appPlayer->ClosePlayer();
  
-@@ -2214,6 +2288,7 @@ bool CApplication::Stop(int exitCode)
-     m_AppFocused = false;
-     CLog::Log(LOGINFO, "Stopping all");
- 
-+    steps.Step("scripts told");
-     CScriptInvocationManager::GetInstance().NotifyAllScriptsAborting();
- 
-     // Hades: the reads of files for stream details and thumbnails, which the scans and the jobs
-@@ -2223,14 +2298,17 @@ bool CApplication::Stop(int exitCode)
+@@ -2236,14 +2310,17 @@ bool CApplication::Stop(int exitCode)
  
      // Stop scanning before the job manager is cancelled below
      // otherwise scans underway are not stopped
@@ -142,7 +134,7 @@ index 0a7e3af..60977a6 100644
      MKV_EDITIONS::StopReadings();
      // and the searches for the subtitle lines on screen after a seek
      SUBTITLE_SEEK::StopSearches();
-@@ -2239,6 +2317,7 @@ bool CApplication::Stop(int exitCode)
+@@ -2252,6 +2329,7 @@ bool CApplication::Stop(int exitCode)
  
      CServiceBroker::GetAppMessenger()->Cleanup();
  
@@ -150,7 +142,7 @@ index 0a7e3af..60977a6 100644
      m_ServiceManager->GetNetwork().NetworkMessage(CNetworkBase::SERVICES_DOWN, 0);
  
  #ifdef HAS_ZEROCONF
-@@ -2250,6 +2329,7 @@ bool CApplication::Stop(int exitCode)
+@@ -2263,6 +2341,7 @@ bool CApplication::Stop(int exitCode)
      }
  #endif
  
@@ -158,8 +150,12 @@ index 0a7e3af..60977a6 100644
      for (const auto& vfsAddon : CServiceBroker::GetVFSAddonCache().GetAddonInstances())
        vfsAddon->DisconnectAll();
  
-@@ -2258,9 +2338,11 @@ bool CApplication::Stop(int exitCode)
+@@ -2270,12 +2349,15 @@ bool CApplication::Stop(int exitCode)
+     smb.Deinit();
  #endif
+ 
++    steps.Step("scripts told");
+     CScriptInvocationManager::GetInstance().NotifyAllScriptsAborting();
  
      // Stop services before unloading Python
 +    steps.Step("service add-ons");
@@ -170,7 +166,7 @@ index 0a7e3af..60977a6 100644
      CScriptInvocationManager::GetInstance().StopRunningScripts();
  
      // unregister action listeners
-@@ -2272,6 +2354,7 @@ bool CApplication::Stop(int exitCode)
+@@ -2287,6 +2369,7 @@ bool CApplication::Stop(int exitCode)
        gui->GetAudioManager().DeInitialize();
  
      // shutdown the AudioEngine
@@ -178,6 +174,3 @@ index 0a7e3af..60977a6 100644
      CServiceBroker::UnregisterAE();
      m_pActiveAE->Shutdown();
      m_pActiveAE.reset();
--- 
-2.53.0
-

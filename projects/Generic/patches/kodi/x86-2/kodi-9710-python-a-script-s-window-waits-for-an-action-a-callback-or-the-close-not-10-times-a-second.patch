@@ -1,4 +1,4 @@
-From 60f7c2a37f263ddca037c0e709a8a334fa0149f1 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 16:42:20 +0000
 Subject: [PATCH] [python] A script's window waits for an action, a callback or
@@ -23,18 +23,26 @@ loop. Without any of those, it waits up to an hour at a time.
 
 Nothing changes for a script: the same callbacks in the same thread, the
 same values, only sooner and with fewer wakes.
+
+On Piers 6ce1484, upstream commit 4c596b8993ae ("[python] Abort scripts
+after System.OnQuit has been queued for them") tells the scripts to abort
+when System.OnQuit reaches them, which can be before CApplication::Stop()
+sets m_bStop, and NotifyAllScriptsAborting() comes later in Stop(). Once
+Closing() has been called, Rearm() returns true, so that the window looks
+for m_bStop every 100 ms, as before, and still closes as soon as Kodi
+stops.
 ---
- xbmc/interfaces/legacy/CallbackHandler.cpp | 58 ++++++++++++++++++++--
- xbmc/interfaces/legacy/CallbackHandler.h   | 36 ++++++++++++++
+ xbmc/interfaces/legacy/CallbackHandler.cpp | 59 ++++++++++++++++++++--
+ xbmc/interfaces/legacy/CallbackHandler.h   | 38 ++++++++++++++
  xbmc/interfaces/legacy/Window.cpp          | 12 ++++-
  xbmc/interfaces/python/XBPython.cpp        |  5 ++
- 4 files changed, 105 insertions(+), 6 deletions(-)
+ 4 files changed, 108 insertions(+), 6 deletions(-)
 
 diff --git a/xbmc/interfaces/legacy/CallbackHandler.cpp b/xbmc/interfaces/legacy/CallbackHandler.cpp
-index b0bf383..dccd900 100644
+index b0bf3839c4ac970fd04afd5b843a8203b2ff1215..2212a9817812a1b8814451eae6d2eb7a77101b45 100644
 --- a/xbmc/interfaces/legacy/CallbackHandler.cpp
 +++ b/xbmc/interfaces/legacy/CallbackHandler.cpp
-@@ -38,16 +38,57 @@ namespace XBMCAddon
+@@ -38,16 +38,58 @@ namespace XBMCAddon
    static bool g_callQueueClosed = false;
    // Hades: the threads that wait for their callbacks (CallbackWaiter)
    static std::vector<CallbackWaiter*> g_waiters;
@@ -70,8 +78,9 @@ index b0bf383..dccd900 100644
 +  {
 +    std::unique_lock lock(critSection);
 +    // (one still queued: run it after the interval, as before; setting the event for it would
-+    // spin if it cannot run yet)
-+    if (m_woken || queuedFor(thread))
++    // spin if it cannot run yet. And once Kodi closes, the window looks for its end every interval,
++    // as before: the scripts can be told before Kodi sets m_bStop.)
++    if (m_woken || g_closing || queuedFor(thread))
 +    {
 +      m_woken = false;
 +      m_armed = false;
@@ -95,7 +104,7 @@ index b0bf383..dccd900 100644
    CallbackWaiter::~CallbackWaiter()
    {
      std::unique_lock lock(critSection);
-@@ -69,8 +110,15 @@ namespace XBMCAddon
+@@ -69,8 +111,15 @@ namespace XBMCAddon
      // Hades: the thread that runs it, if it waits for it now (CallbackWaiter)
      for (CallbackWaiter* waiter : g_waiters)
      {
@@ -114,10 +123,10 @@ index b0bf383..dccd900 100644
    }
  
 diff --git a/xbmc/interfaces/legacy/CallbackHandler.h b/xbmc/interfaces/legacy/CallbackHandler.h
-index e6c9e85..0944f9d 100644
+index e6c9e85677d8a0d40c02cc45040308be9418b95e..778a1dc79350e1f33080dc063384c925fa0e06bc 100644
 --- a/xbmc/interfaces/legacy/CallbackHandler.h
 +++ b/xbmc/interfaces/legacy/CallbackHandler.h
-@@ -84,14 +84,50 @@ namespace XBMCAddon
+@@ -84,14 +84,52 @@ namespace XBMCAddon
    {
    public:
      CallbackWaiter();
@@ -144,7 +153,9 @@ index e6c9e85..0944f9d 100644
 +    /**
 +     * Hades: Kodi is closing (all scripts are told to abort): every waiter made with wake is woken,
 +     * and one made from now on is woken when made, so that a window sees that Kodi closes at once
-+     * instead of in up to 100 ms.
++     * instead of in up to 100 ms. The scripts are told when System.OnQuit reaches them, which can
++     * be before Kodi sets m_bStop: from then on Rearm() returns true, so that a window looks for
++     * that every RUN_INTERVAL, as before.
 +     */
 +    static void Closing();
 +
@@ -169,7 +180,7 @@ index e6c9e85..0944f9d 100644
  
  }
 diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
-index dbf63f8..a1e4a05 100644
+index dbf63f82a84824893e26f3c1efb892a8216f984d..a1e4a055c242e9e4d313976fb497c4bcad3a93bc 100644
 --- a/xbmc/interfaces/legacy/Window.cpp
 +++ b/xbmc/interfaces/legacy/Window.cpp
 @@ -8,6 +8,7 @@
@@ -206,10 +217,10 @@ index dbf63f8..a1e4a05 100644
  
              // If application has quit, close the window
 diff --git a/xbmc/interfaces/python/XBPython.cpp b/xbmc/interfaces/python/XBPython.cpp
-index 63e32c8..35aea1d 100644
+index 35d0c74ab999882ece25bc5cf63471108bbae2bc..1ce2806592afcc09f2ecbdab0f0628740ad75f6b 100644
 --- a/xbmc/interfaces/python/XBPython.cpp
 +++ b/xbmc/interfaces/python/XBPython.cpp
-@@ -723,6 +723,11 @@ void XBPython::NotifyScriptAborting(ILanguageInvoker* invoker)
+@@ -727,6 +727,11 @@ void XBPython::NotifyScriptAborting(ILanguageInvoker* invoker)
        m_abortedAllInvokers = true;
    }
  
@@ -221,6 +232,3 @@ index 63e32c8..35aea1d 100644
    LOCK_AND_COPY(std::vector<XBMCAddon::xbmc::Monitor*>, tmp, m_vecMonitorCallbackList);
    for (auto& it : tmp)
    {
--- 
-2.53.0
-

@@ -1,4 +1,4 @@
-From e71d0d8186817967631378bf576ad4aa402da0cf Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 00:01:29 +0000
 Subject: [PATCH] [interfaces] Stop scripts without the lock of the invocation
@@ -16,18 +16,23 @@ waited for the thread to end never returned.
 - A script that runs more than once is found by its path until the last
   run is done, not only until the first one is. Stopping all the scripts
   stops each of them, whatever their path.
+
+On Piers 6ce1484, Stop() by id and StopRunningScripts() are those of
+upstream commit 6050b29de1b7 ("[ScriptInvocationManager] Prevent releasing
+active reusable language invoker on concurrent execution"), which already
+find the thread with the lock and stop it without.
 ---
- .../generic/LanguageInvokerThread.cpp         |  4 ++
- .../generic/LanguageInvokerThread.h           |  3 +
- .../generic/ScriptInvocationManager.cpp       | 58 +++++++++++--------
- .../generic/ScriptInvocationManager.h         |  4 +-
- 4 files changed, 45 insertions(+), 24 deletions(-)
+ .../generic/LanguageInvokerThread.cpp         |  4 +++
+ .../generic/LanguageInvokerThread.h           |  3 ++
+ .../generic/ScriptInvocationManager.cpp       | 34 +++++++++----------
+ .../generic/ScriptInvocationManager.h         |  4 ++-
+ 4 files changed, 27 insertions(+), 18 deletions(-)
 
 diff --git a/xbmc/interfaces/generic/LanguageInvokerThread.cpp b/xbmc/interfaces/generic/LanguageInvokerThread.cpp
-index ec58f01..9c23685 100644
+index 31fd7dbbe85f62c513f36d67275a2c98de8fad1a..5335999168757cf75f26defddbd0203e7e7938a6 100644
 --- a/xbmc/interfaces/generic/LanguageInvokerThread.cpp
 +++ b/xbmc/interfaces/generic/LanguageInvokerThread.cpp
-@@ -68,6 +68,10 @@ bool CLanguageInvokerThread::stop(bool wait)
+@@ -106,6 +106,10 @@ bool CLanguageInvokerThread::stop(bool wait)
    if (m_invoker == NULL)
      return false;
  
@@ -39,7 +44,7 @@ index ec58f01..9c23685 100644
      return false;
  
 diff --git a/xbmc/interfaces/generic/LanguageInvokerThread.h b/xbmc/interfaces/generic/LanguageInvokerThread.h
-index 655e473..75d9155 100644
+index b3cdbf6470fb8e7569c7f8015fa536ca74d977a5..fa3a55fa3253188fbc04d80aeb44fdb243d39300 100644
 --- a/xbmc/interfaces/generic/LanguageInvokerThread.h
 +++ b/xbmc/interfaces/generic/LanguageInvokerThread.h
 @@ -9,6 +9,7 @@
@@ -50,20 +55,20 @@ index 655e473..75d9155 100644
  #include "threads/Thread.h"
  
  #include <chrono>
-@@ -60,6 +61,8 @@ private:
+@@ -68,6 +69,8 @@ private:
    std::string m_script;
    std::vector<std::string> m_args;
  
 +  CCriticalSection m_stopSection;
 +
-   std::mutex m_mutex;
+   mutable std::mutex m_mutex;
    std::condition_variable m_condition;
    bool m_restart = false;
 diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.cpp b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
-index db51166..8c4e258 100644
+index 857355a7abf71b24aa0be03568d64d6a22c30b5d..4c61bff81b93e5ec7a87c783adca709204037961 100644
 --- a/xbmc/interfaces/generic/ScriptInvocationManager.cpp
 +++ b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
-@@ -49,15 +49,17 @@ CScriptInvocationManager& CScriptInvocationManager::GetInstance()
+@@ -49,16 +49,18 @@ CScriptInvocationManager& CScriptInvocationManager::GetInstance()
  
  void CScriptInvocationManager::Process()
  {
@@ -71,6 +76,7 @@ index db51166..8c4e258 100644
 +  std::vector<std::shared_ptr<CLanguageInvokerThread>> done;
 +
    std::unique_lock lock(m_critSection);
+ 
    // go through all active threads and find and remove all which are done
    std::erase_if(m_scripts,
 -                [&paths = m_scriptPaths](const auto& it)
@@ -86,7 +92,7 @@ index db51166..8c4e258 100644
                  });
  
    // we can leave the lock now
-@@ -83,7 +85,6 @@ void CScriptInvocationManager::Uninitialize()
+@@ -85,7 +87,6 @@ void CScriptInvocationManager::Uninitialize()
                           [](const auto& script) { return script.second; });
  
    m_scripts.clear();
@@ -94,68 +100,28 @@ index db51166..8c4e258 100644
  
    // we can leave the lock now
    lock.unlock();
-@@ -293,7 +294,6 @@ int CScriptInvocationManager::ExecuteAsync(
+@@ -334,7 +335,6 @@ int CScriptInvocationManager::ExecuteAsync(
  
-   LanguageInvokerThread thread = {m_lastInvokerThread, script, false};
-   m_scripts.insert(std::make_pair(m_lastInvokerThread->GetId(), thread));
--  m_scriptPaths.insert(std::make_pair(script, m_lastInvokerThread->GetId()));
+   LanguageInvokerThread thread = {newThread, script, false};
+   m_scripts.insert(std::make_pair(newThread->GetId(), thread));
+-  m_scriptPaths.insert(std::make_pair(script, newThread->GetId()));
    // After we leave the lock, m_lastInvokerThread can be released -> copy!
-   auto invokerThread = m_lastInvokerThread;
+   auto invokerThread = newThread;
    lock.unlock();
-@@ -361,8 +361,11 @@ bool CScriptInvocationManager::Stop(int scriptId, bool wait /* = false */)
-   if (scriptId < 0)
-     return false;
+@@ -444,11 +444,7 @@ bool CScriptInvocationManager::Stop(const std::string &scriptPath, bool wait /*
+   int scriptId = -1;
+   {
+     std::unique_lock lock(m_critSection);
+-    const auto script = m_scriptPaths.find(scriptPath);
+-    if (script == m_scriptPaths.end())
+-      return false;
+-
+-    scriptId = script->second;
++    scriptId = getScriptId(scriptPath);
+   }
  
-+  // Only to find it: stopping it waits for a script that may need the lock
-   std::unique_lock lock(m_critSection);
--  auto invokerThread = getInvokerThread(scriptId).thread;
-+  const auto invokerThread = getInvokerThread(scriptId).thread;
-+  lock.unlock();
-+
-   if (invokerThread == nullptr)
-     return false;
- 
-@@ -371,12 +374,18 @@ bool CScriptInvocationManager::Stop(int scriptId, bool wait /* = false */)
- 
- void CScriptInvocationManager::StopRunningScripts(bool wait /* = false */)
- {
--  std::ranges::for_each(m_scripts,
--                        [wait, this](auto& script)
--                        {
--                          if (!script.second.done)
--                            Stop(script.second.script, wait);
--                        });
-+  std::vector<std::shared_ptr<CLanguageInvokerThread>> running;
-+  {
-+    std::unique_lock lock(m_critSection);
-+    for (const auto& [id, script] : m_scripts)
-+    {
-+      if (!script.done)
-+        running.emplace_back(script.thread);
-+    }
-+  }
-+
-+  for (const auto& invokerThread : running)
-+    invokerThread->Stop(wait);
- }
- 
- void CScriptInvocationManager::NotifyAllScriptsAborting()
-@@ -392,11 +401,10 @@ bool CScriptInvocationManager::Stop(const std::string &scriptPath, bool wait /*
-     return false;
- 
-   std::unique_lock lock(m_critSection);
--  const auto script = m_scriptPaths.find(scriptPath);
--  if (script == m_scriptPaths.end())
--    return false;
-+  const int scriptId = getScriptId(scriptPath);
-+  lock.unlock();
- 
--  return Stop(script->second, wait);
-+  return Stop(scriptId, wait);
- }
- 
- bool CScriptInvocationManager::IsRunning(int scriptId) const
-@@ -412,11 +420,7 @@ bool CScriptInvocationManager::IsRunning(int scriptId) const
+   return Stop(scriptId, wait);
+@@ -467,11 +463,7 @@ bool CScriptInvocationManager::IsRunning(int scriptId) const
  bool CScriptInvocationManager::IsRunning(const std::string& scriptPath) const
  {
    std::unique_lock lock(m_critSection);
@@ -168,7 +134,7 @@ index db51166..8c4e258 100644
  }
  
  void CScriptInvocationManager::OnExecutionDone(int scriptId)
-@@ -430,6 +434,14 @@ void CScriptInvocationManager::OnExecutionDone(int scriptId)
+@@ -485,6 +477,14 @@ void CScriptInvocationManager::OnExecutionDone(int scriptId)
      script->second.done = true;
  }
  
@@ -184,10 +150,10 @@ index db51166..8c4e258 100644
  {
    if (scriptId < 0)
 diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.h b/xbmc/interfaces/generic/ScriptInvocationManager.h
-index 4ade3a6..94b4e09 100644
+index 7f7cf103ba5593cdc34533498e7d2a742bbe4c28..5ccea061bf2f512b9af9b95565f8ef4a3cf23e89 100644
 --- a/xbmc/interfaces/generic/ScriptInvocationManager.h
 +++ b/xbmc/interfaces/generic/ScriptInvocationManager.h
-@@ -152,12 +152,14 @@ private:
+@@ -153,12 +153,14 @@ private:
  
    LanguageInvokerThread getInvokerThread(int scriptId) const;
  
@@ -203,6 +169,3 @@ index 4ade3a6..94b4e09 100644
    int m_nextId = 0;
    mutable CCriticalSection m_critSection;
  };
--- 
-2.53.0
-

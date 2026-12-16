@@ -1,4 +1,4 @@
-From bbf718e8984c75331752f42455f1e5661485cede Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 09:02:14 +0000
 Subject: [PATCH] [playlists] Read and change a playlist on one thread at a
@@ -43,7 +43,7 @@ the lock of the playlist.
  9 files changed, 230 insertions(+), 65 deletions(-)
 
 diff --git a/xbmc/PlayListPlayer.cpp b/xbmc/PlayListPlayer.cpp
-index a60122d..796f72c 100644
+index a60122d9f240ab7eb2b79ebdf0a92aef8bf8d149..796f72c1d0be3d84eb8ea5d1e9479029bce17d68 100644
 --- a/xbmc/PlayListPlayer.cpp
 +++ b/xbmc/PlayListPlayer.cpp
 @@ -106,8 +106,8 @@ bool CPlayListPlayer::OnMessage(CGUIMessage &message)
@@ -126,7 +126,7 @@ index a60122d..796f72c 100644
        Reset();
        m_iCurrentPlayList = Id::TYPE_NONE;
 diff --git a/xbmc/PlayListPlayer.h b/xbmc/PlayListPlayer.h
-index 3088f3c..7e8ada6 100644
+index 3088f3ceca767eacff06bea11f927bfdeabd264d..7e8ada69385a07dc0390323204c9e42a989a4cc0 100644
 --- a/xbmc/PlayListPlayer.h
 +++ b/xbmc/PlayListPlayer.h
 @@ -12,6 +12,7 @@
@@ -150,7 +150,7 @@ index 3088f3c..7e8ada6 100644
    CPlayList* m_PlaylistVideo;
    CPlayList* m_PlaylistEmpty;
 diff --git a/xbmc/filesystem/PlaylistDirectory.cpp b/xbmc/filesystem/PlaylistDirectory.cpp
-index 9887ad3..f0e359f 100644
+index 9887ad3f0d05baf25e555f203c3ad67a26058fd4..f0e359fada066ae444fcc53260b7e0acc63f0959 100644
 --- a/xbmc/filesystem/PlaylistDirectory.cpp
 +++ b/xbmc/filesystem/PlaylistDirectory.cpp
 @@ -34,11 +34,13 @@ bool CPlaylistDirectory::GetDirectory(const CURL& url, CFileItemList &items)
@@ -171,7 +171,7 @@ index 9887ad3..f0e359f 100644
      item->SetProperty("playlisttype", static_cast<int>(playlistId));
      //item->SetProgramCount(i); // the programCount is set as items are added!
 diff --git a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
-index d9de40e..07e8ec6 100644
+index d9de40e78db8e20a8ef5d975e8bdc3e8d3d2f3bc..07e8ec6667f12ba725c130f5f03ed1e0406362ca 100644
 --- a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
 +++ b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
 @@ -591,11 +591,11 @@ bool CMusicGUIInfo::GetPlaylistInfo(std::string& value, const CGUIInfo& info) co
@@ -190,7 +190,7 @@ index d9de40e..07e8ec6 100644
    if (info.GetInfo() == MUSICPLAYER_PLAYLISTPOS)
    {
 diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
-index 0e69276..da57405 100644
+index 0e69276f4f7c7e82e7311ed0564aeb509181f02b..da5740593fc29b9c9fecbc4309bb4a0668090afa 100644
 --- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
 +++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
 @@ -813,10 +813,10 @@ bool CVideoGUIInfo::GetPlaylistInfo(std::string& value, const CGUIInfo& info) co
@@ -208,7 +208,7 @@ index 0e69276..da57405 100644
    if (!playlistItem->HasArt("thumb"))
    {
 diff --git a/xbmc/interfaces/legacy/PlayList.cpp b/xbmc/interfaces/legacy/PlayList.cpp
-index 3d28645..0d5c958 100644
+index 3d28645812c3e00f82f48578324356b3a8ca0fe7..0d5c9580a9867980e94c4c78bd084248bcd98b9e 100644
 --- a/xbmc/interfaces/legacy/PlayList.cpp
 +++ b/xbmc/interfaces/legacy/PlayList.cpp
 @@ -8,6 +8,7 @@
@@ -310,7 +310,7 @@ index 3d28645..0d5c958 100644
      }
    }
 diff --git a/xbmc/music/MusicUtils.cpp b/xbmc/music/MusicUtils.cpp
-index 2a833fb..23b7e71 100644
+index 2a833fb14275570d53458c85dcee200993e9fc89..23b7e7107db5b4a5faf4911709fac0f2d7d38bcf 100644
 --- a/xbmc/music/MusicUtils.cpp
 +++ b/xbmc/music/MusicUtils.cpp
 @@ -146,9 +146,9 @@ public:
@@ -326,7 +326,7 @@ index 2a833fb..23b7e71 100644
        {
          songitem->ClearArt(); // Art gets reloaded when the current playlist is shown
 diff --git a/xbmc/playlists/PlayList.cpp b/xbmc/playlists/PlayList.cpp
-index 21b08de..de43356 100644
+index 21b08de7b9bd611839327451c711eeae046db2f3..de43356999c7fa1ea97828200b1abe80ab1387b9 100644
 --- a/xbmc/playlists/PlayList.cpp
 +++ b/xbmc/playlists/PlayList.cpp
 @@ -16,6 +16,7 @@
@@ -656,7 +656,7 @@ index 21b08de..de43356 100644
    {
      const CFileItemPtr& playlistItem = *it;
 diff --git a/xbmc/playlists/PlayList.h b/xbmc/playlists/PlayList.h
-index 6986f6b..6a2107d 100644
+index 6986f6b99e8739c68c46fb219ef12398b8422677..6a2107ddc9929aa8795a4c0d653b87a53f32a40d 100644
 --- a/xbmc/playlists/PlayList.h
 +++ b/xbmc/playlists/PlayList.h
 @@ -9,6 +9,7 @@
@@ -752,6 +752,3 @@ index 6986f6b..6a2107d 100644
  };
  
  typedef std::shared_ptr<CPlayList> CPlayListPtr;
--- 
-2.53.0
-

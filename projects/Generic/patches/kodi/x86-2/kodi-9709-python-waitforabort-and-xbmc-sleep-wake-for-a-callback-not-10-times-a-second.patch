@@ -1,4 +1,4 @@
-From 11a08ef819beaef9961cd181e3f9cd65a2084a31 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 13:29:50 +0000
 Subject: [PATCH] [python] waitForAbort() and xbmc.sleep() wake for a callback,
@@ -41,15 +41,20 @@ xbmc.sleep(500):
   used 8.5-9.4 ms of CPU for them (before 11.2-11.4 ms);
 - Kodi stopped: the settings service ended 2-4 ms after "Stopping all"
   (before 4-5 ms).
+
+On Piers 6ce1484 this keeps what upstream commit 4c596b8993ae ("[python]
+Abort scripts after System.OnQuit has been queued for them") gives
+waitForAbort(): when the abort comes, the callbacks queued before it run
+first, then it returns.
 ---
  xbmc/interfaces/legacy/CallbackHandler.cpp | 25 ++++++++++++++++
  xbmc/interfaces/legacy/CallbackHandler.h   | 34 ++++++++++++++++++++++
  xbmc/interfaces/legacy/ModuleXbmc.cpp      | 22 +++++++++++---
- xbmc/interfaces/legacy/Monitor.cpp         | 26 +++++++++++++++--
- 4 files changed, 100 insertions(+), 7 deletions(-)
+ xbmc/interfaces/legacy/Monitor.cpp         | 24 +++++++++++++--
+ 4 files changed, 99 insertions(+), 6 deletions(-)
 
 diff --git a/xbmc/interfaces/legacy/CallbackHandler.cpp b/xbmc/interfaces/legacy/CallbackHandler.cpp
-index 4c184c4..b0bf383 100644
+index 4c184c4ad1af920cb9d642bd5419a48e22516eff..b0bf3839c4ac970fd04afd5b843a8203b2ff1215 100644
 --- a/xbmc/interfaces/legacy/CallbackHandler.cpp
 +++ b/xbmc/interfaces/legacy/CallbackHandler.cpp
 @@ -12,6 +12,7 @@
@@ -99,7 +104,7 @@ index 4c184c4..b0bf383 100644
  
    RetardedAsyncCallbackHandler::~RetardedAsyncCallbackHandler()
 diff --git a/xbmc/interfaces/legacy/CallbackHandler.h b/xbmc/interfaces/legacy/CallbackHandler.h
-index 9377bf5..e6c9e85 100644
+index 9377bf57f56a68d31562a2c5c00f646cfb67035d..e6c9e85677d8a0d40c02cc45040308be9418b95e 100644
 --- a/xbmc/interfaces/legacy/CallbackHandler.h
 +++ b/xbmc/interfaces/legacy/CallbackHandler.h
 @@ -10,6 +10,10 @@
@@ -151,7 +156,7 @@ index 9377bf5..e6c9e85 100644
  
  }
 diff --git a/xbmc/interfaces/legacy/ModuleXbmc.cpp b/xbmc/interfaces/legacy/ModuleXbmc.cpp
-index 0ffb3b3..be14266 100644
+index 0ffb3b347d16d9020fabb94a4913e932bb47b04d..be142667f0d38b9a84d848251c86fa94f3be49c3 100644
 --- a/xbmc/interfaces/legacy/ModuleXbmc.cpp
 +++ b/xbmc/interfaces/legacy/ModuleXbmc.cpp
 @@ -11,6 +11,7 @@
@@ -204,7 +209,7 @@ index 0ffb3b3..be14266 100644
          if (lh != NULL)
            lh->MakePendingCalls();
 diff --git a/xbmc/interfaces/legacy/Monitor.cpp b/xbmc/interfaces/legacy/Monitor.cpp
-index 34d0553..8f7e865 100644
+index ba016b80155c868c9c6fbbced1bf24740ceab39c..d3b4bc70e6bc1c4ccd472ccfe289123d93d33189 100644
 --- a/xbmc/interfaces/legacy/Monitor.cpp
 +++ b/xbmc/interfaces/legacy/Monitor.cpp
 @@ -45,13 +45,33 @@ namespace XBMCAddon
@@ -218,15 +223,15 @@ index 34d0553..8f7e865 100644
 +      bool woken = false;
        while (!endTime.IsTimePast())
        {
+         bool aborted;
          {
            DelayedCallGuard dg(languageHook);
 -          auto timeout = std::min(endTime.GetTimeLeft(), 100ms);
--          if (abortEvent.Wait(timeout))
--            return true;
+-          aborted = abortEvent.Wait(timeout);
 +          if (woken)
 +          {
-+            if (abortEvent.Wait(std::min(endTime.GetTimeLeft(), CallbackWaiter::RUN_INTERVAL)))
-+              return true;
++            aborted =
++                abortEvent.Wait(std::min(endTime.GetTimeLeft(), CallbackWaiter::RUN_INTERVAL));
 +            woken = false;
 +          }
 +          else
@@ -237,13 +242,9 @@ index 34d0553..8f7e865 100644
 +              event = events.wait();
 +            else // (an hour at most at a time: a wait cannot be given the longest durations)
 +              event = events.wait(std::min(endTime.GetTimeLeft(), std::chrono::milliseconds{1h}));
-+            if (abortEvent.Signaled())
-+              return true;
++            aborted = abortEvent.Signaled();
 +            woken = event == &callbacks.event;
 +          }
          }
+         // run callbacks queued before the abort first
          if (languageHook)
-           languageHook->MakePendingCalls();
--- 
-2.53.0
-
