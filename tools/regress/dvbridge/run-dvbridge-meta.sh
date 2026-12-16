@@ -533,8 +533,10 @@ kfiles() { # <dest>
   sha=$(echo "$pk" | awk '/^  \*\)/ {f = 1} f && /PKG_SHA256=/ {gsub(/^[^"]*"|".*$/, ""); print; exit}')
   [ -n "$ver" ] && [ -n "$sha" ] || { echo "no version or PKG_SHA256 of the kernel (LINUX=default) at $REGRESS_LE_REF"; return 1; }
   # the archive's name: PKG_SOURCE_NAME where the recipe sets one (an archive of a commit, as for a release candidate:
-  # linux-${LINUX}-${PKG_VERSION}.tar.gz), else kernel.org's linux-<version>.tar.xz
+  # linux-${LINUX}-${PKG_VERSION}.tar.gz), else the file name of PKG_URL (kernel.org's linux-<version>.tar.xz, or
+  # git.kernel.org's linux-<version>.tar.gz for a release candidate), else linux-<version>.tar.xz
   name=$(echo "$pk" | awk '/^  \*\)/ {f = 1} f && /PKG_SOURCE_NAME=/ {gsub(/^[^"]*"|".*$/, ""); print; exit}')
+  [ -n "$name" ] || name=$(echo "$pk" | awk '/^  \*\)/ {f = 1} f && /PKG_URL=/ {gsub(/^[^"]*"|".*$/, ""); sub(/.*\//, ""); print; exit}')
   name=${name:-linux-$ver.tar.xz}
   name=${name//\$\{LINUX\}/default}
   name=${name//\$\{PKG_VERSION\}/$ver}
