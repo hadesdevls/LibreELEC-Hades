@@ -4099,6 +4099,32 @@ MUTANTS = [
       [('      return tested == Tested::WORKS   ? "tested"\n', '      return tested != Tested::NONE   ? "tested"\n')], {'dvconverter': '-'}),
     m('dvconverter-id-any-format', G + 'drm/DVConverter.h',
       [('  if (blob.size() != ID_SIZE || blob[0] != ID_FORMAT || blob[1] < 1 || blob[1] > 3)\n', '  if (blob.size() != ID_SIZE || blob[1] < 1 || blob[1] > 3)\n')], {'dvconverter': '-'}),
+    # (2.0: Low-Latency, the HDMI 1.4b signalling and HDR over the tunnel through a converter, issue #57)
+    m('dvconverter-behind-listed-only', G + 'drm/DVConverter.h',
+      [('  return verdict && *verdict >= static_cast<uint64_t>(Verdict::UNLISTED) &&\n',
+        '  return verdict && *verdict >= static_cast<uint64_t>(Verdict::LISTED) &&\n')], {'dvconverter': '-'}),
+    m('dvconverter-hdr-tunnel-any-converter', G + 'drm/DVConverter.h',
+      [('  return id.valid && id.where == 3;\n', '  return id.valid;\n')], {'dvconverter': '-'}),
+    m('dvconverter-hdr-tunnel-unread-identity', G + 'drm/DVConverter.h',
+      [('  return id.valid && id.where == 3;\n', '  return !id.valid || id.where == 3;\n')], {'dvconverter': '-'}),
+    m('declares-src-low-latency-through-converter', G + 'drm/OutputHandover.cpp',
+      [('  // Hades: never through a display converter: the kernel refuses it there (DV_CONVERTER::Behind())\n'
+        '  if (DV_CONVERTER::Behind(ConverterVerdict(connector)))\n    return false;\n'
+        '  switch (DriverOf(connector))\n  {\n    case Driver::KMS_PROPERTIES:\n'
+        '      return connector.SupportsProperty(KERNEL_LOW_LATENCY);\n',
+        '  switch (DriverOf(connector))\n  {\n    case Driver::KMS_PROPERTIES:\n'
+        '      return connector.SupportsProperty(KERNEL_LOW_LATENCY);\n')], {'declares_src': 1}),
+    m('declares-src-signalconverter-after-driver', G + 'WinSystemGbm.cpp',
+      [('  else if ((lowLatency || hdmi14b) &&\n           DV_CONVERTER::Behind(', '  else if (false &&\n           DV_CONVERTER::Behind(')],
+      {'declares_src': 1}),
+    m('declares-src-ll-over-standard-kept', G + 'WinSystemGbm.cpp',
+      [('  if (way == DV_DISPLAY::LowLatencyWay::LOW_LATENCY && connector &&\n'
+        '      !COutputHandover::SupportsLowLatency(*connector))\n',
+        '  if (way == DV_DISPLAY::LowLatencyWay::NO_TARGET && connector &&\n'
+        '      !COutputHandover::SupportsLowLatency(*connector))\n')], {'declares_src': 1}),
+    m('declares-src-signalconverter-unsaid', 'addons/skin.estuary/xml/Variables.xml',
+      [('Property(hades.dv.reason),signalconverter)">$ADDON[skin.estuary 57860]',
+        'Property(hades.dv.reason),signalconverter)">$ADDON[skin.estuary 51927]')], {'declares_src': 1}),
     m('dvconverter-id-where-4', G + 'drm/DVConverter.h',
       [('  if (blob.size() != ID_SIZE || blob[0] != ID_FORMAT || blob[1] < 1 || blob[1] > 3)\n', '  if (blob.size() != ID_SIZE || blob[0] != ID_FORMAT || blob[1] < 1 || blob[1] > 4)\n')], {'dvconverter': '-'}),
     m('dvconverter-id-longer-blob', G + 'drm/DVConverter.h',

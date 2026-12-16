@@ -424,6 +424,48 @@ static void TestDualMode()
   Check("WhyNotOffered: neither policy: nothing", Str(nothing.code).empty() && Str(nothing.reason).empty());
 }
 
+// Low-Latency, the HDMI 1.4b signalling and HDR over the tunnel through a converter (Behind(),
+// HdrTunnelThrough()): the kernel refuses all three through every converter but HDR over the tunnel
+// through the LSPCON of the board, and Kodi does not ask for them there
+static void TestSignalsThrough()
+{
+  Check("Behind: no property: no converter", !C::Behind(NO_PROPERTY));
+  Check("Behind: none: no converter", !C::Behind(NONE));
+  Check("Behind: unlisted, listed and taken as verified: a converter",
+        C::Behind(UNLISTED) && C::Behind(LISTED) && C::Behind(FORCED));
+  Check("Behind: a value the enum does not have: no converter", !C::Behind(UNKNOWN));
+
+  int reads = 0;
+  const auto identityOf = [&reads](std::vector<uint8_t> blob)
+  {
+    return [&reads, blob]
+    {
+      ++reads;
+      return C::IdentityOf(blob);
+    };
+  };
+  auto lspcon = Blob();
+  lspcon[1] = 3;
+  auto hidden = Blob();
+  hidden[1] = 2;
+  Check("HDR over the tunnel: no property, none: asked for, the identity not read",
+        C::HdrTunnelThrough(NO_PROPERTY, identityOf(Blob())) &&
+            C::HdrTunnelThrough(NONE, identityOf(Blob())) && reads == 0);
+  Check("HDR over the tunnel: a converter that the port declares (listed): not asked for",
+        !C::HdrTunnelThrough(LISTED, identityOf(Blob())) && reads == 1);
+  Check("HDR over the tunnel: a converter that the port does not declare: not asked for",
+        !C::HdrTunnelThrough(FORCED, identityOf(hidden)));
+  Check("HDR over the tunnel: the LSPCON of the board, unlisted or taken as verified: asked for",
+        C::HdrTunnelThrough(UNLISTED, identityOf(lspcon)) &&
+            C::HdrTunnelThrough(FORCED, identityOf(lspcon)));
+  auto unread = lspcon;
+  unread[0] = 2;
+  Check("HDR over the tunnel: an identity of another format: not asked for",
+        !C::HdrTunnelThrough(UNLISTED, identityOf(unread)));
+  Check("HDR over the tunnel: no identity at all: not asked for",
+        !C::HdrTunnelThrough(LISTED, identityOf({})));
+}
+
 int main()
 {
   TestDecide();
@@ -432,6 +474,7 @@ int main()
   TestKept();
   TestStartAndAnswer();
   TestDualMode();
+  TestSignalsThrough();
   if (failures)
     std::printf("FAILED: %d of %d checks\n", failures, checks);
   else

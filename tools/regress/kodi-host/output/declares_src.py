@@ -147,5 +147,38 @@ for lang in ('es_es', 'es_ar', 'es_mx'):
     need(all(es.get(i - 3000, ('', ''))[0] == core.get(i, ('x', ''))[0] and es.get(i - 3000, ('', ''))[1]
              for i in range(60700, 60713)), 'Estuary in Spanish (%s): the thirteen, translated' % lang)
 
+# ---- Low-Latency, the HDMI 1.4b signalling and HDR over the tunnel through a converter (issue #57): never asked for
+# where the kernel refuses them (DV_CONVERTER::Behind(), HdrTunnelThrough()), and the player information says why
+oh = read(G + 'drm/OutputHandover.cpp')
+BEHIND = '  if (DV_CONVERTER::Behind(ConverterVerdict(connector)))\n    return false;\n  switch (DriverOf(connector))\n'
+for f in ('SupportsLowLatency', 'SupportsHdmi14b'):
+    need(BEHIND in body(oh, 'bool COutputHandover::%s(CDRMConnector& connector)' % f),
+         '%s(): false through a display converter, before the driver is asked' % f)
+need('DV_CONVERTER::HdrTunnelThrough(ConverterVerdict(connector),' in
+     body(oh, 'bool COutputHandover::SupportsHdr10Tunnel(CDRMConnector& connector)'),
+     'SupportsHdr10Tunnel(): through a display converter only where it is the LSPCON of the board')
+ws = read(G + 'WinSystemGbm.cpp')
+sn = body(ws, 'bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const')
+sc = sn.find('  else if ((lowLatency || hdmi14b) &&\n           DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector)))\n')
+need(sc >= 0 and sn.find('code = "signalconverter";', sc) > sc and
+     sn.find('code = "lldriver";') > sc and sn.find('code = "hdmi14bdriver";') > sc,
+     'SupportsNativeDVOutput(): Low-Latency or the HDMI 1.4b signalling through a converter: "signalconverter", before '
+     'the driver is asked')
+ll = body(ws, 'bool CWinSystemGbm::NativeDVLowLatencyOverStandard() const')
+lw = ll.find('  if (way == DV_DISPLAY::LowLatencyWay::LOW_LATENCY && connector &&\n'
+             '      !COutputHandover::SupportsLowLatency(*connector))\n')
+need(lw >= 0 and ll.find('    return false;\n', lw) > lw and
+     ll.find('  if (way != DV_DISPLAY::LowLatencyWay::STANDARD)\n') > lw,
+     'Low-Latency over Standard: Standard where the output cannot send Low-Latency')
+MAP = ('<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),signalconverter)">'
+       '$ADDON[skin.estuary 57860]</value>')
+for rel in ('addons/skin.estuary/xml/Variables.xml', 'system/hades/HadesIncludes.xml'):
+    need(MAP in read(rel), '%s: the reason "signalconverter" says Estuary 57860' % rel)
+need(en.get(57860, ('', ''))[0] != '', 'Estuary in English: 57860')
+for lang in ('es_es', 'es_ar', 'es_mx'):
+    es = po(E % lang)
+    need(es.get(57860, ('', ''))[0] == en.get(57860, ('x', ''))[0] and es.get(57860, ('', ''))[1] != '',
+         'Estuary in Spanish (%s): 57860, translated' % lang)
+
 print('DECLARES-SRC PASSED' if not fails else 'DECLARES-SRC FAILED (%d)' % len(fails))
 sys.exit(1 if fails else 0)
