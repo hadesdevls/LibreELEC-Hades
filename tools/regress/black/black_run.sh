@@ -22,11 +22,11 @@ tail -2 "$W/bridge.txt"
 "$W/black_test" 0.005 > "$W/lifted.txt"; rc=$?
 tail -2 "$W/lifted.txt"
 [ $rc -eq 1 ] || { echo "FAIL: a black level of 0.005 cd/m2 is not seen"; fail=1; }
-# the bridge sets both blacks so (map_to_display())
-R=$KODI/tools/dvbridge/dvbridge_render.c
+# the bridge sets both blacks so (dvbridge_display_mapping(), in dvbridge_placebo.c since 1.3)
+R=$KODI/tools/dvbridge/dvbridge_placebo.c
 n1=$(grep -c 'source->hdr.min_luma = PL_COLOR_HDR_BLACK;' "$R")
 n2=$(grep -c '\.hdr = {\.min_luma = PL_COLOR_HDR_BLACK, \.max_luma = m->peak,' "$R")
-if [ "$n1" = 1 ] && [ "$n2" = 1 ]; then echo "ok: map_to_display() gives the source and the display PQ black"
-else echo "FAIL: map_to_display() does not give both sides PQ black ($n1, $n2)"; fail=1; fi
+if [ "$n1" = 1 ] && [ "$n2" = 1 ]; then echo "ok: dvbridge_display_mapping() gives the source and the display PQ black"
+else echo "FAIL: dvbridge_display_mapping() does not give both sides PQ black ($n1, $n2)"; fail=1; fi
 echo "BLACK-RUN: $([ $fail = 0 ] && echo PASS || echo FAIL)"
 exit $fail

@@ -3,7 +3,8 @@
  *
  * LibreELEC Hades: the black and the first codes of Dolby Vision sent as HDR10 and mapped to the display, against
  * ITU-R BT.2390. The bridge maps a reconstructed picture to a display of a given peak with libplacebo, and gives
- * both sides PQ black (PL_COLOR_HDR_BLACK, "infinite contrast": map_to_display() in tools/dvbridge/dvbridge_render.c),
+ * both sides PQ black (PL_COLOR_HDR_BLACK, "infinite contrast": dvbridge_display_mapping() in
+ * tools/dvbridge/dvbridge_placebo.c),
  * so that the black of the picture goes out as mastered. With a black level on either side, the black point
  * adaptation of BT.2390 (5.4.1, the term b(1 - E2)^4) lifts every dark code, and the darkest the most.
  *
