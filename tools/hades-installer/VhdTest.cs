@@ -1328,8 +1328,31 @@ namespace Hades.Installer
             }
             a = FindFile(s.A);
             if (a == null) throw new InvalidOperationException("A is not attached again");
-            if (swapped && aSame != null) check(name + ": nothing was done to A either", Print(a) == aSame);
+            if (swapped && aSame != null)
+            {
+                string nowA = Print(a);
+                if (nowA != aSame) say("   A before: " + aSame + "\r\n   A after:  " + nowA);
+                check(name + ": nothing was done to A either", nowA == aSame);
+            }
             return a;
+        }
+
+        // The print of a disk attached again, once two prints 2 s apart are the same (at most 30 s): Windows mounts its volumes and
+        // may write to them itself for a while
+        static string Settled(string file)
+        {
+            string last = null;
+            for (int i = 0; i < 15; i++)
+            {
+                System.Threading.Thread.Sleep(2000);
+                DiskInfo d = FindFile(file);
+                if (d == null) continue;
+                string now = Print(d);
+                if (now == last) return now;
+                last = now;
+            }
+            if (last == null) throw new InvalidOperationException("the disk is not attached again: " + file);
+            return last;
         }
 
         static PartitionInfo WithLetter(DiskInfo d)
@@ -1445,8 +1468,15 @@ namespace Hades.Installer
                         // taking Hades off the whole disk A: B takes A's place before anything is done, and once the data partition is made
                         a = FindFile(s.A);
                         Operations.InstallWhole(a, plan, Place.Internal, false, quiet);
+                        // (Windows mounts the volumes of what was written when A is attached again, as Case does after the swap, and may
+                        // write to them itself: A is attached again here too, and the print that S6 compares is taken once it settles,
+                        // so that S6 looks at what the installer did; what Windows changed is said)
+                        string written = Print(FindFile(s.A));
+                        DiskPartFile(s.A, "detach vdisk\r\n");
+                        DiskPartFile(s.A, "attach vdisk\r\n");
+                        printA = Settled(s.A);
+                        if (printA != written) say("   A as written:     " + written + "\r\n   A attached again: " + printA);
                         a = FindFile(s.A);
-                        printA = Print(a);
                         PartitionInfo h1, h2;
                         check("A has Hades, to be taken off", Disks.FindHades(a, out h1, out h2));
                         s.Step = "current";
