@@ -2902,6 +2902,16 @@ do_cleanup() {
   StopProgress "done"
 }
 
+# Hades: the update folder is a folder of its own in the storage. do_cleanup removes every name in it that starts with
+# a letter or a digit: through a link (to another folder of the storage, or to the storage itself) it would remove the
+# files of that folder, music, pictures and all. So where it is a link, nothing in it is installed and nothing is
+# removed, before anything else is done with it; the screen, the kernel log and Kodi say so. 1: so.
+hades_update_folder() {
+  [ -L "$UPDATE_ROOT" ] || return 0
+  hades_update_fail other 0 "The update was not installed: the update folder ($UPDATE_ROOT) is a link to another folder, which an update would empty. Nothing in it was touched; make it a folder of its own again."
+  return 1
+}
+
 check_update() {
   progress "Checking for updates"
   UPDATE_TAR=$(ls -1 "$UPDATE_DIR"/*.tar 2>/dev/null | head -n 1)
@@ -2916,6 +2926,12 @@ check_update() {
   # Hades: what an update of before came to, if the settings add-on has not said it yet, is not this one's
   if [ ! -L /storage/.cache ] && [ ! -L "$HADES_UPDATE_STATE" ]; then
     rm -f "$HADES_UPDATE_STATE/last-update-result"
+  fi
+
+  # Hades: never through a link (hades_update_folder)
+  if ! hades_update_folder; then
+    StartProgress countdown "Normal startup in 10s... " 10 "NOW"
+    return 0
   fi
 
   if [ "$UPDATE_DISABLED" = "yes" ]; then

@@ -25,6 +25,8 @@
 #   - hades_update_anchor: a policy kept that is a link to a copy with the bytes of the boot partition's is not taken
 #     for it (the client does not read a link): the client is asked, as where they differ; nor are two that cannot be
 #     read taken for the same;
+#   - hades_update_folder: an update folder that is a link is refused, and nothing is removed through it, before
+#     anything else of check_update (its do_cleanup removes every name of the folder);
 #   - where check_update calls them: after check_is_compatible and before the signing for Secure Boot, and just before
 #     the boot partition is written; hades_update_used after the gate and after the proof of Secure Boot.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths
@@ -45,7 +47,7 @@ R=$T/root
 CLIENT=/usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_update.pyc
 TARN=LibreELEC-Hades-2.0.1-Generic.x86_64.tar
 FNS="hades_update_used hades_update_incoming hades_update_backup hades_update_gate hades_sb_proof hades_update_anchor
-     hades_drop_cache hades_md5_of"
+     hades_drop_cache hades_md5_of hades_update_folder"
 
 # the functions of the init under test ($1) into $2, their absolute paths under $R; 1 when one is missing or a path of the
 # computer is left
@@ -315,6 +317,14 @@ checks() { # the checks, on the init $1
   setup; echo P1 > "$P"; echo P1 > "$A"; chmod 000 "$P" "$A"; harness hades_update_anchor; chmod 644 "$P" "$A"
   ok $([ ! -f "$R/calls" ] && has out '^unsure: the copy of the trust of the updates in the boot partition could not be read'
        echo $?) 'anchor: two that cannot be read are not taken for the same: no update in this start'
+  # --- hades_update_folder: a link in the place of the update folder
+  setup; rm -rf "$R/storage/.update"; mkdir -p "$R/other/fotos"; : > "$R/other/$TARN"; : > "$R/other/fotos/a.jpg"
+  ln -s "$R/other" "$R/storage/.update"; harness hades_update_folder
+  ok $(has out 'returned 1' && [ -f "$R/other/fotos/a.jpg" ] && [ -f "$R/other/$TARN" ] &&
+       has result '^other 0 The update was not installed: the update folder (.*) is a link to another folder'; echo $?) \
+    'folder: a link in the place of the update folder: refused, nothing removed through it, said'
+  setup; harness hades_update_folder
+  ok $(has out 'returned 0' && [ ! -f "$R/result" ]; echo $?) 'folder: a folder of its own: as before'
   ok $(awk '/^for BOOT_STEP in/ {on = 1} on && /^    hide_from_usb \\$/ {h = NR} on && /^    hades_update_anchor \\$/ {a = NR}
             on && /^    check_update \\$/ {c = NR} END {exit !(h && a && c && h < a && a < c)}' "$1"; echo $?) \
     'anchor: a boot step once the disks are hidden, before check_update'
@@ -331,6 +341,11 @@ checks() { # the checks, on the init $1
     'check_update: the system of the update checked after check_is_compatible, before the signing for Secure Boot'
   ok $([ -n "$bk" ] && [ -n "$all" ] && [ "$sb" -lt "$bk" ] && [ "$bk" -lt "$all" ]; echo $?) \
     'check_update: the copy of the settings just before the boot partition is written'
+  local fo dc
+  fo=$(echo "$body" | grep -m1 '^[0-9]*:   if ! hades_update_folder; then$' | cut -d: -f1)
+  dc=$(echo "$body" | grep -m1 'do_cleanup' | cut -d: -f1)
+  ok $([ -n "$fo" ] && [ -n "$dc" ] && [ "$fo" -lt "$dc" ]; echo $?) \
+    'check_update: an update folder that is a link refused before anything is removed from it'
   ok $(awk '/^hades_update_gate\(\) \{$/ {on = 1} on && /^    hades_update_used$/ {f = 1} on && /^}$/ {exit} END {exit !f}' "$1"
        echo $?) 'gate: the approval and the yes used once it lets the update through'
   ok $(awk '/^hades_sb_proof\(\) \{$/ {on = 1} on && /^    hades_update_used$/ {f = 1} on && /^}$/ {exit} END {exit !f}' "$1"
@@ -383,6 +398,8 @@ M26|/^hades_update_gate() {$/,/^}$/s/^  if \[ -n "\$HADES_UPDATE_UNSURE" \]; the
 M27|s/^      HADES_UPDATE_UNSURE="the trust of the updates is a link that cannot be moved aside"$/      :/
 M28|s/^  if \[ -f "\$kept" \] \&\& \[ ! -L "\$kept" \] \&\& /  if [ -f "$kept" ] \&\& /
 M29|s/ \&\& sum=\$(md5sum <"\$kept" 2>\/dev\/null) \&\&$/ \&\& { sum=$(md5sum <"$kept" 2>\/dev\/null); true; } \&\&/
+M33|s/^  if ! hades_update_folder; then$/  if false; then/
+M34|/^hades_update_folder() {$/,/^}$/s/^  \[ -L "\$UPDATE_ROOT" \] || return 0$/  return 0/
 MUT
 echo "$CAUGHT of $N mutations caught"
 [ $rc = 0 ] && [ $CAUGHT = $N ] && exit 0
