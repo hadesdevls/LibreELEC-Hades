@@ -19,7 +19,8 @@ the clock and the console:
     #31779), and es_es, es_ar and es_mx have each once, with the English as msgid and the same % as the English; every
     character of each can be shown by the console's font (code page 437); the screen takes the language of Kodi,
     English where the language has no text or a text with a wrong %, and never a folder that a crafted language would
-    name;
+    name; the settings that send a person to that screen (#31611, #31623, #31625, #31627, #31631) say what it asks:
+    the power button, or the code with the arrows and then OK or Enter, within the seconds that the init gives;
   - the arguments, and the requests of evdev (EVIOCGID, EVIOCGPHYS, EVIOCGBIT, EVIOCGKEY) as linux/input.h makes them;
   - the init asks only what the program knows (once, always, menu, any, approved, older, installer, line, nokey,
     sealfail, writable, shell, rescue, internal), for 60 seconds; each question says what it is about (the release, the
@@ -73,6 +74,8 @@ DEV = {
     'vkeyboard': (0x06, 'py-evdev-uinput', {ENTER, POWER} | ARROWS),
 }
 IDS = list(range(31660, 31675)) + list(range(31770, 31780))
+# (the texts of the settings that send a person to that screen)
+ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
 DETAILED = {'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}
@@ -645,6 +648,14 @@ def strings_and_init(say):
     say(re.search(r'hades-confirm 60 --what "\$1" --detail "\$2" \\\n\s+--lang "\$\(hades_confirm_lang\)" '
                   r'--tries \$tries --locked \$why >\$log 2>&1', init) is not None,
         'the init asks for 60 seconds, with what, the release, the language and the attempts')
+    # (what the settings tell a person to do there is what the screen asks, #31667: the power button, or the code and
+    # then OK or Enter, which the code needs, within the seconds of the init)
+    secs = re.search(r'hades-confirm (\d+) --what', init)
+    wants = ('power button', 'arrows of a keyboard or of a remote and then', 'OK or Enter',
+             f'{secs.group(1) if secs else "?"} seconds')
+    bad = [n for n in ASKED_IN_SETTINGS if len(en.get(n, [])) != 1 or not all(w in en[n][0][0] for w in wants)]
+    say(not bad, 'en_gb: the settings that send a person to the screen say the power button, or the code and then OK '
+        f'or Enter, within the seconds of the init: {bad}')
 
 
 failed = 0

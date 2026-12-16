@@ -153,7 +153,8 @@
 #                where the font is smaller, once fbcon has the screen; confirm_test.py, with stand-ins for the
 #                devices, the clock, the console and its font) and its texts in the settings add-on of the recipe
 #                (LibreELEC-settings-9613), each of its 34 mutations must fail a check, and so must the add-on
-#                with 9613 reversed; and what the init counts of the attempts on the boot partition (3 in a start, 10
+#                with 9613 reversed, and with 9798 reversed (the settings that send a person to that screen say what
+#                it asks); and what the init counts of the attempts on the boot partition (3 in a start, 10
 #                until a person says yes: confirm_init_test.sh, with the busybox of the initramfs, which runs the init),
 #                each of its 15 mutations must fail a check
 #   sealinit     (2.0) what the init decides before the seal from the boot partition and the storage (seal_init_test.sh,
@@ -1028,6 +1029,12 @@ stage_confirm() {
     [ "$(rg_exit $L)" != 0 ] && rg_item confirm.without-9613 PASSED "it fails without 9613: $(grep -a -c '^FAIL' $L) checks" ||
       rg_item confirm.without-9613 FAILED "it passes without 9613"
   else rg_item confirm.without-9613 FAILED "it does not reverse"; fi
+  if addon_without $S/src 9798 $S/without; then
+    L=$RG_W/logs/confirm.without-9798.log
+    rg_log "$L" python3 -I "$HERE/confirm_test.py" "$T/$C" $S/without "$T/$I" $S/work
+    [ "$(rg_exit $L)" != 0 ] && rg_item confirm.without-9798 PASSED "it fails without 9798: $(grep -a -c '^FAIL' $L) checks" ||
+      rg_item confirm.without-9798 FAILED "it passes without 9798"
+  else rg_item confirm.without-9798 FAILED "it does not reverse"; fi
   L=$RG_W/logs/confirm-init.log
   rg_log "$L" bash "$HERE/confirm_init_test.sh" "$bb" "$T/$I" $S/init
   v=$(rg_pass "$L" '^confirm-init: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
