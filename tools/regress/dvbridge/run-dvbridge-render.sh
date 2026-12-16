@@ -1713,20 +1713,19 @@ stage_l1min() {
 
 # The clip trim of level 8 in the mapping of Dolby Vision to a display (cliptrim_test.c, 2.0: dvbridge_level1_clip()
 # of dvbridge_placebo.c, what dvbridge_trims.h says is taken), against the rule computed apart: in one direction
-# nothing is taken (no clip trim, 2048, a code below 2048 also in one block of a blend, codes in both blocks of a
-# blend, the trims of the mapping off,
+# nothing is taken (no clip trim, 2048, a code below 2048 also in one block of a blend, the trims of the mapping off,
 # metadata without a level 254 block, the block for the target at 2048 among others, the nearest block below at 2048,
 # a block whose target is not known, two blocks of the nearest target, a source no brighter than the display or than
 # the block above, a scene at 4095) and the tone table is that without it, bit for bit; in the other, one code of
 # the scene's brightest for each code above 2048 from a block for the target, else the blend of the nearest block
-# below and the nearest above ((Tu - T) / (Tu - Tb) and (T - Tb) / (Tu - Tb), the other at 2048; the source's peak
+# below and the nearest above ((Tu - T) / (Tu - Tb) and (T - Tb) / (Tu - Tb) of the code of each; the source's peak
 # as the top where none
 # is above; the block above whole where none is below), never past 4095, and the table is that of a scene whose
 # brightest is there. Fourteen mutants, each caught by its own checks and no other: codes below 2048 taken, twice the
 # scale, the block below taken whole, the trims' switch ignored, the mapping not given the clip, the last of two
 # blocks for the target taken, no ceiling, the shares of the blend swapped, the farthest block below or above looked
 # for, a block of a target not known passed over, the first of two blocks of one target taken, the source's peak not
-# compared, codes in both blocks of a blend taken.
+# compared, the last block with a code of a blend taken alone.
 stage_cliptrim() {
   local K L F O v n o m name ere what
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -1750,7 +1749,7 @@ stage_cliptrim() {
     "farthest-above;^FAIL: (clip|moves)-(hdr1000|sdr100)-above-nearest-;the farthest block above looked for"
     "unknown-ignored;^FAIL: (table-)?same-hdr1000-none-unknown-with-known:;a block of a target not known passed over"
     "tie-taken;^FAIL: (table-)?same-(hdr1000-none-tie-above|ll1202-none-tie-below):;the first of two blocks of one target taken"
-    "both-coded;^FAIL: (table-)?same-hdr1000-none-blend-both-coded:;codes in both blocks of a blend taken"
+    "blend-one-code;^FAIL: clip-(hdr1000-blend-27-37-both|ll1202-blend-1-37-both):;the last block with a code of a blend taken alone"
     "source-ignored;^FAIL: (table-)?same-(hdr1000-none-(above-at-source|blend-above-source)|ll1202-none-source-1000):;the source's peak not compared"
   )
   for m in "${M[@]}"; do

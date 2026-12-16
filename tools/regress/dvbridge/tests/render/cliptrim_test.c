@@ -6,15 +6,14 @@
 // says what is taken and why), against the rule computed apart here in double precision, and through libplacebo's own
 // table of the tone curve (pl_tone_map_generate(), with the parameters as libplacebo's colour mapping sets them):
 // - in one direction nothing changes: no clip trim (2048, or 0 where FFmpeg read none), a code below 2048 (also in
-//   one block of a blend), codes in both blocks of a blend, the trims of the mapping off, metadata without a level 254
-//   block, a block for the target
+//   one block of a blend), the trims of the mapping off, metadata without a level 254 block, a block for the target
 //   at 2048 among others, the nearest block below at 2048 and a farther one with a code, a block whose target is not
 //   known, two blocks of the nearest target, a source no brighter than the display or than the block above, a scene
 //   already at 4095: the clip is 0, and the tone table is that of the mapping without it, bit for bit;
 // - in the other, the first block for the display's target moves the scene's brightest by one 12-bit PQ code for each
 //   code above 2048; else the nearest block below the target and the nearest above it by (Tu - T) / (Tu - Tb) and
-//   (T - Tb) / (Tu - Tb) of theirs (the other at 2048), the source's peak S as the top where no block is above, and
-//   the nearest block
+//   (T - Tb) / (Tu - Tb) of the code of each, the source's peak S as the top where no block is above, and the
+//   nearest block
 //   above whole where none is below; never past 4095. The tone table is then that of a scene whose brightest is there.
 // Prints "ok:"/"FAIL:" lines and "PASSED|FAILED".
 // Usage: cliptrim_test
@@ -276,6 +275,8 @@ int main(void)
        "blocks for 600 (2048) and 2000 cd/m2 (+256): (T - Tb) / (Tu - Tb) of the one above"},
       {&hdr, {"blend-37-1-reversed", 3388, 1227, 3696, 1, 2, {{37, 2048, 0}, {1, 2176, 0}}, 0}, BLEND, 1, 0,
        "blocks for 2000 (2048) and 100 cd/m2 (+128), in that order: the same blend"},
+      {&hdr, {"blend-27-37-both", 3388, 1227, 3696, 1, 2, {{27, 2176, 0}, {37, 2112, 0}}, 0}, BLEND, 0, 1,
+       "blocks for 600 (+128) and 2000 cd/m2 (+64): the blend of the two codes"},
       {&hdr, {"above37", 3388, 1227, 3696, 1, 1, {{37, 2304, 0}}, 0}, ABOVE, 0, -1,
        "the one block, for 2000 cd/m2 (preset 37), +256, none below: whole"},
       {&hdr, {"above-nearest-of-two", 3388, 1227, 3696, 1, 2, {{37, 2176, 0}, {20, 2304, t3000}}, 0}, ABOVE, 0, -1,
@@ -290,6 +291,8 @@ int main(void)
        BELOW, 2, -1, "Low-Latency, blocks for 100, 600 and 1000 cd/m2 (+256, +192, +128): the one for 1000"},
       {&ll, {"blend-48-37", 3388, 1227, 3696, 1, 2, {{48, 2176, 0}, {37, 2048, 0}}, 0}, BLEND, 0, 1,
        "Low-Latency, blocks for 1000 (+128) and 2000 cd/m2 (2048): (Tu - T) / (Tu - Tb) of the one below"},
+      {&ll, {"blend-1-37-both", 3388, 1227, 3696, 1, 2, {{1, 2304, 0}, {37, 2304, 0}}, 0}, BLEND, 0, 1,
+       "Low-Latency, blocks for 100 and 2000 cd/m2, +256 in both: the blend of the two codes"},
       {&sdr, {"own1-x450", 2724, 1227, 3079, 1, 1, {{1, 2258, 0}}, 0}, OWN, 0, -1,
        "SDR with its trims on: the block for 100 cd/m2, +210, a scene of 450 cd/m2"},
       {&sdr, {"above-nearest-of-two", 3079, 1227, 3079, 1, 2, {{27, 2176, 0}, {48, 2048, 0}}, 0}, ABOVE, 0, -1,
@@ -310,8 +313,6 @@ int main(void)
        "a code below 2048 (-256) in the one block, for 100 cd/m2"},
       {&hdr, {"none-blend-negative", 3388, 1227, 3696, 1, 2, {{27, 2176, 0}, {37, 1920, 0}}, 0},
        "blocks for 600 (+128) and 2000 cd/m2 (-128): a code below 2048 in the blend"},
-      {&hdr, {"none-blend-both-coded", 3388, 1227, 3696, 1, 2, {{27, 2176, 0}, {37, 2112, 0}}, 0},
-       "blocks for 600 (+128) and 2000 cd/m2 (+64): codes in both blocks of a blend, not measured"},
       {&hdr, {"none-blend-absent", 3388, 1227, 3696, 1, 2, {{27, 2176, 0}, {37, 0, 0}}, 0},
        "blocks for 600 (+128) and 2000 cd/m2 (no clip trim, 0): a block of the blend without one"},
       {&hdr, {"none-below-farther", 3388, 1227, 3696, 1, 2, {{1, 2176, 0}, {27, 2048, 0}}, 0},

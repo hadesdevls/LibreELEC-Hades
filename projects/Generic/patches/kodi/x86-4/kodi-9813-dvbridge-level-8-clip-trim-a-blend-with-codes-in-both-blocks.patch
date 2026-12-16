@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:02:28 +0000
+Subject: [PATCH] [Hades][DVBridge] Level 8 clip trim: a blend with codes in
+ both blocks
+
+A blend of the nearest level 8 block below the display's target and
+the nearest above it now takes the clip trims of both blocks, each by
+its share. Until now a scene with codes in both was mapped without
+any.
+
+A licensed decoder was measured to move the scene's brightest by that
+blend of the two codes. Blocks for 100, 1000 and 2000 cd/m2 were used,
+with codes of +128 and +256 either way and +256 in both, on scenes of
+2000 and 4000 cd/m2 at 1000 and 1202 cd/m2. In all seven scenes the
+decoder moved by 0.99 to 1.06 of the blend. The larger share alone,
+or the nearer block alone, would have given 30 to 68 codes less.
+
+With the blend, none of these scenes came out further from the
+decoder's picture. Each came from 54 to 90 PQ codes (rms) away to 25
+to 28, about what the spline's curve differs from the decoder's
+without a clip trim.
+---
+ tools/dvbridge/dvbridge_placebo.c |  5 -----
+ tools/dvbridge/dvbridge_trims.h   | 11 ++++++-----
+ 2 files changed, 6 insertions(+), 10 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 6f279081de5ba3132a0efaf960ec1387519e26f0..da218caf55a6a8bb6f1d0b6a253c0dd6b05a2207 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -831,7 +831,6 @@ void dvbridge_level1_clip(const void *metadata, size_t bytes, const struct dvbri
+     const int n = clip_blocks(metadata, m->peak, block, weight);
+     /* one 12-bit PQ code of the scene's peak for each code of a clip trim, by its share */
+     double add = 0.0;
+-    int coded = 0;
+     for (int i = 0; i < n; ++i) {
+         const unsigned code = block[i]->l8.clip_trim;
+         /* the one gate of the sign: codes from 2048 up, the side that took the mapping nearer to the decoder's
+@@ -839,12 +838,8 @@ void dvbridge_level1_clip(const void *metadata, size_t bytes, const struct dvbri
+          * (fewer than 13 bytes) */
+         if (code < DVBRIDGE_TRIM_NEUTRAL || code > 4095)
+             return;
+-        coded += code != DVBRIDGE_TRIM_NEUTRAL;
+         add += weight[i] * ((double)code - DVBRIDGE_TRIM_NEUTRAL) / 4095.0;
+     }
+-    /* of a blend, the code of one block with the other at 2048, as measured; codes in both were not measured */
+-    if (coded > 1)
+-        return;
+     /* the peak never past 4095 (a scene already there: none) */
+     const double room = 1.0 - (double)level1->max;
+     if (add == 0.0 || !(room > 0.0))
+diff --git a/tools/dvbridge/dvbridge_trims.h b/tools/dvbridge/dvbridge_trims.h
+index aef8a3558b09f8868080e46981ee131e73217a57..34c79cdfc2253816f3f2f50d19ec5bec38b51532 100644
+--- a/tools/dvbridge/dvbridge_trims.h
++++ b/tools/dvbridge/dvbridge_trims.h
+@@ -124,10 +124,11 @@
+  * 0.277), the farther blocks nothing; with none above, the share (S - T) / (S - Tb) of the nearest below (0.730 for
+  * 600 at 1000 cd/m2, measured 0.723 to 0.758; 0.867 for 1000 at 1202, measured 0.883 to 0.922); with none below,
+  * the nearest above whole (2000 at 1000 cd/m2: 0.980 to 1.039; for SDR, of blocks for 600 and 1000, that of 600
+- * moved the table and that of 1000 nothing). Each share was measured with the other block at 2048; a blend with
+- * codes in both blocks was not measured, and nothing is taken from it. The bridge's
++ * moved the table and that of 1000 nothing). Each share was measured with the other block at 2048; with codes in
++ * both blocks the decoder moved the scene by the blend of the two codes (0.99 to 1.06 of it in seven scenes at 1000
++ * and 1202 cd/m2, where the larger share alone, or the nearer block alone, gives 30 to 68 codes less). The bridge's
+  * curve, moved so, came nearer to the decoder's tables in each of these scenes (at 1000 and 1202 cd/m2 from 30 to
+- * 84 codes rms to the 25 to 28 that the two curves differ by without a clip; for SDR from 60 to 136 to 42 to 114)
++ * 90 codes rms to the 25 to 28 that the two curves differ by without a clip; for SDR from 60 to 136 to 42 to 114)
+  * and further in none. A code below 2048 moved the decoder's scene down by the same shares (1.02 to 1.06 of it for
+  * the block of the target, 0.34 to 0.44 for one of 100 cd/m2), but the bridge's curve, moved so, went further from
+  * the decoder's tables in 15 of 24 scenes (codes of -32 to -256 at 1000 and 1202 cd/m2), as the decoder's curve
+@@ -136,8 +137,8 @@
+  * bridge's, and the rule of the block for the target took 5 of 10 scenes of two films further from the decoder's
+  * picture there, by 0.5 to 2.5 codes), from the first block for the display's target, or else from the blend; a
+  * block whose target is not known, two blocks of the nearest target, a source no brighter than the display or than
+- * the block above, codes in both blocks of a blend, and a code below 2048 were not measured or went further, and
+- * nothing is taken. Of several level 8
++ * the block above, and a code below 2048 were not measured or went further, and nothing is taken. Of several
++ * level 8
+  * blocks for the display's peak (to
+  * within the one code), the first in the order of the metadata is taken, whatever primaries its level 10 block or
+  * its preset gives, and not the nearest to the peak: what the decoder took (measured in 2.0: of two blocks of one
