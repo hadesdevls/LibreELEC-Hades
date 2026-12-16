@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:18:30 +0000
+Subject: [PATCH] [AudioEngine] E-AC-3: a frame goes on with all its dependent
+ frames
+
+An E-AC-3 access unit can carry up to eight dependent substreams after
+its independent frame (or after an AC-3 core): a stream of more than
+7.1 channels has two or more. The parser joined the first dependent
+frame to its frame and no other, so the second went on as a frame of
+its own: in passthrough a burst of its own, two bursts for the time of
+one, and the audio drifts from the video.
+
+The dependent frames that follow the first are now joined too, as far
+as the data has them: each of E-AC-3, of stream type 1, of a
+substream after the one before, and of the sample rate and the blocks
+of the first. Where the data has no header after them, the frame goes
+on as before, so a unit with one dependent frame goes out exactly as
+it did, without waiting for anything; only the rest of a dependent
+frame whose header is there is waited for, as for any frame. The log
+says once that the stream has frames of several dependent ones.
+
+TestAEStreamParser checks units of one, two, three and eight dependent
+frames, whole and cut in two packets, after an AC-3 core too, and a
+frame that is no next dependent left out.
+---
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp |  47 ++++++
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.h   |   8 ++
+ .../Utils/test/TestAEStreamParser.cpp         | 136 ++++++++++++++++++
+ 3 files changed, 191 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+index 401b95f44f12c9b9b149cc29fc69d598bc3e2f52..bb8b27200ff9681aef80159ab75b7ae0f0b6e1d0 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+@@ -399,6 +399,7 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
+     {
+       // concatenate the main and dependent frames
+       m_fsize += fsizeMain;
++      JoinMoreDependents(data, size, fsizeMain);
+       return true;
+     }
+ 
+@@ -477,6 +478,7 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
+       {
+         // concatenate the main and dependent frames
+         m_fsize += fsizeMain;
++        JoinMoreDependents(data, size, fsizeMain);
+         return true;
+       }
+     }
+@@ -497,6 +499,51 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
+   }
+ }
+ 
++void CAEStreamParser::JoinMoreDependents(const uint8_t* data,
++                                         unsigned int size,
++                                         unsigned int mainSize)
++{
++  // Hades: a frame of E-AC-3 can have up to eight dependent frames, each a substream of its own
++  // (ETSI TS 102 366 annex E: a stream of more than 7.1 channels has two or more). Only the first
++  // was joined: the next one went on as a frame of its own, and each of them as a burst of its own.
++  // The ones that follow it are joined too: of E-AC-3, dependent, each of a substream after the one
++  // before, of the sample rate and the blocks of the first. Where the data has no header after it,
++  // the frame goes on as before, and so does one of a single dependent frame: nothing more is
++  // waited for. Only the rest of a frame whose header is there is waited for, as for any frame.
++  const uint8_t* first = data + mainSize;
++  unsigned int substream = (first[2] >> 3) & 0x7;
++  unsigned int more = 0;
++  while (m_fsize <= size && size - m_fsize >= 8)
++  {
++    const uint8_t* next = data + m_fsize;
++    const unsigned int bsid = next[5] >> 3;
++    const unsigned int nextSubstream = (next[2] >> 3) & 0x7;
++    if (next[0] != 0x0b || next[1] != 0x77 || bsid <= 10 || bsid > 16 || (next[2] >> 6) != 1 ||
++        nextSubstream <= substream || (next[4] & 0xf0) != (first[4] & 0xf0))
++      break;
++    const unsigned int bytes = ((((next[2] & 0x7) << 8) | next[3]) + 1) << 1;
++    if (m_fsize + bytes > sizeof(m_buffer))
++      break;
++    if (m_fsize + bytes > size)
++    {
++      m_needBytes = m_fsize + bytes;
++      m_fsize = 0;
++      return;
++    }
++    m_fsize += bytes;
++    substream = nextSubstream;
++    ++more;
++  }
++  if (more && !m_moreDependentsTold)
++  {
++    m_moreDependentsTold = true;
++    CLog::Log(LOGINFO,
++              "CAEStreamParser::TrySyncAC3 - E-AC3 frames with {} dependent frames: each frame "
++              "goes on with all of them",
++              more + 1);
++  }
++}
++
+ unsigned int CAEStreamParser::SyncAC3(uint8_t* data, unsigned int size)
+ {
+   unsigned int skip = 0;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+index 7f70df19a6733a3eaab0a798b13a7cd8b223104f..313fe559960315d6f86bff3fcdfe5ea1f8581b12 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+@@ -95,6 +95,7 @@ private:
+   bool m_dtsHDMA = false; /* stream is dtsHD MA for this parser's lifetime */
+   unsigned int m_dtsBlocks = 0;
+   unsigned int m_fsize = 0;
++  bool m_moreDependentsTold = false; /* Hades: the log said that frames have several dependent ones */
+   int m_substreams = 0;       /* used for TrueHD  */
+   AVCRC m_crcTrueHD[1024];  /* TrueHD crc table */
+ 
+@@ -104,6 +105,13 @@ private:
+   bool AllowsDTS() const;
+   bool AllowsTrueHD() const;
+   bool TrySyncAC3(uint8_t *data, unsigned int size, bool resyncing, bool wantEAC3dependent);
++  /*!
++   * \brief Hades: the E-AC-3 dependent frames after the first one that TrySyncAC3() joined to its
++   *        frame (m_fsize: the frame and that one), joined to it too, as far as \p data has them
++   * \param data the frame, \p size bytes of it and of what follows
++   * \param mainSize the size of the frame without its dependent ones
++   */
++  void JoinMoreDependents(const uint8_t* data, unsigned int size, unsigned int mainSize);
+   unsigned int SyncAC3(uint8_t *data, unsigned int size);
+   unsigned int SyncDTS(uint8_t *data, unsigned int size);
+   unsigned int SyncTrueHD(uint8_t *data, unsigned int size);
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
+index 9ff45018e07984c4c2c32aaa6849eb6f359f0648..ab891fc5aecaec9b27c65e23d9c5784c2c2a6333 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
+@@ -725,3 +725,139 @@ TEST(TestAEStreamParser, ATrueHDMajorSyncThatDoesNotHoldLosesTheStream)
+     EXPECT_EQ(expected, out) << (rate ? "rate" : "CRC");
+   }
+ }
++
++namespace
++{
++//! An E-AC-3 frame of \p bytes, 48 kHz, of \p numblkscod (3: 6 blocks), 3/2 with LFE, bsid 16: of
++//! stream type \p type (0 independent, 1 dependent) and substream \p substream. Its bytes after the
++//! header are \p fill, which holds no syncword.
++std::vector<uint8_t> Eac3Substream(unsigned int type,
++                                   unsigned int substream,
++                                   unsigned int bytes,
++                                   uint8_t fill,
++                                   unsigned int numblkscod = 3)
++{
++  std::vector<uint8_t> frame(bytes, fill);
++  const unsigned int words = bytes / 2 - 1;
++  frame[0] = 0x0B;
++  frame[1] = 0x77;
++  frame[2] = static_cast<uint8_t>((type << 6) | (substream << 3) | ((words >> 8) & 0x7));
++  frame[3] = static_cast<uint8_t>(words & 0xFF);
++  frame[4] = static_cast<uint8_t>((numblkscod << 4) | (7 << 1) | 1);
++  frame[5] = 16 << 3;
++  return frame;
++}
++
++//! \p count access units of E-AC-3: an independent frame and a dependent frame for each of
++//! \p dependents (substreams 0, 1, ...), each of its own bytes
++std::vector<std::vector<uint8_t>> Eac3Units(unsigned int count, unsigned int dependents)
++{
++  std::vector<std::vector<uint8_t>> units;
++  for (unsigned int i = 0; i < count; ++i)
++  {
++    std::vector<uint8_t> unit =
++        Eac3Substream(0, 0, 512, static_cast<uint8_t>(0x10 + (i & 0x0F)));
++    for (unsigned int d = 0; d < dependents; ++d)
++      Append(unit, Eac3Substream(1, d, 256 + 64 * d, static_cast<uint8_t>(0x40 + 0x10 * d)));
++    units.push_back(unit);
++  }
++  return units;
++}
++
++//! The packets that a parser for the family of AC-3 hands out, fed one demuxer packet a call as the
++//! passthrough codec feeds it (what it did not take is kept for the next call); \p split cuts each
++//! of \p units in two packets there (0: whole)
++std::vector<std::vector<uint8_t>> ParseAc3Family(const std::vector<std::vector<uint8_t>>& units,
++                                                 size_t split = 0)
++{
++  std::vector<std::vector<uint8_t>> packets;
++  for (const auto& unit : units)
++  {
++    if (split && split < unit.size())
++    {
++      packets.emplace_back(unit.begin(), unit.begin() + split);
++      packets.emplace_back(unit.begin() + split, unit.end());
++    }
++    else
++      packets.push_back(unit);
++  }
++  CAEStreamParser parser;
++  parser.SetExpectedType(CAEStreamInfo::STREAM_TYPE_EAC3);
++  std::vector<std::vector<uint8_t>> out;
++  std::vector<uint8_t> backlog;
++  for (const auto& packet : packets)
++  {
++    Append(backlog, packet);
++    uint8_t* buffer = nullptr;
++    unsigned int size = 0;
++    const int used =
++        parser.AddData(backlog.data(), static_cast<unsigned int>(backlog.size()), &buffer, &size);
++    if (size > 0)
++      out.emplace_back(buffer, buffer + size);
++    delete[] buffer;
++    if (used <= 0)
++      break;
++    backlog.erase(backlog.begin(), backlog.begin() + used);
++  }
++  return out;
++}
++} // namespace
++
++//! An independent frame with one dependent frame (7.1) goes on as it did, each unit in the call that
++//! brought its last byte, whole or cut anywhere
++TEST(TestAEStreamParser, AnEac3UnitOfOneDependentGoesOnAsItDid)
++{
++  const auto units = Eac3Units(6, 1);
++  for (const size_t split : {size_t{0}, size_t{100}, size_t{520}, size_t{600}, size_t{767}})
++  {
++    const auto out = ParseAc3Family(units, split);
++    EXPECT_EQ(units, out) << split;
++  }
++}
++
++//! An E-AC-3 unit of more than one dependent frame (more than 7.1 channels) goes on whole: the
++//! second dependent frame went on as a frame of its own, a burst of its own on the receiver
++TEST(TestAEStreamParser, AnEac3UnitGoesOnWithAllItsDependentFrames)
++{
++  for (const unsigned int dependents : {2u, 3u, 8u})
++  {
++    const auto units = Eac3Units(6, dependents);
++    EXPECT_EQ(units, ParseAc3Family(units)) << dependents;
++    // a unit cut in two packets in the header of a dependent frame after the first, or after it:
++    // the rest of the frame whose header is there is waited for
++    const size_t afterHeader = 512 + 256 + 64 + 10;
++    EXPECT_EQ(units, ParseAc3Family(units, afterHeader)) << dependents;
++  }
++}
++
++//! ... after an AC-3 core too
++TEST(TestAEStreamParser, AnAc3CoreGoesOnWithAllItsDependentFrames)
++{
++  std::vector<std::vector<uint8_t>> units;
++  for (unsigned int i = 0; i < 6; ++i)
++  {
++    std::vector<uint8_t> unit = Ac3Frame(0, 20, 384, i);
++    Append(unit, Eac3Substream(1, 0, 256, 0x40));
++    Append(unit, Eac3Substream(1, 1, 320, 0x50));
++    units.push_back(unit);
++  }
++  EXPECT_EQ(units, ParseAc3Family(units));
++}
++
++//! A dependent frame that does not follow the one before (its substream is not after it, or its
++//! blocks are not those of the first one) is not joined: the unit goes on as before
++TEST(TestAEStreamParser, AFrameThatIsNoNextDependentIsNotJoined)
++{
++  for (const bool sameSubstream : {true, false})
++  {
++    std::vector<std::vector<uint8_t>> units = Eac3Units(4, 1);
++    std::vector<uint8_t> odd = sameSubstream ? Eac3Substream(1, 0, 256, 0x60)
++                                             : Eac3Substream(1, 1, 256, 0x60, 2);
++    Append(units[1], odd);
++    const auto out = ParseAc3Family(units);
++    ASSERT_GE(out.size(), 2u);
++    EXPECT_EQ(units[0], out[0]);
++    EXPECT_EQ(std::vector<uint8_t>(units[1].begin(), units[1].end() - odd.size()), out[1])
++        << (sameSubstream ? "the same substream" : "other blocks");
++  }
++}
