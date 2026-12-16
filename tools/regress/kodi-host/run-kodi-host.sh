@@ -923,6 +923,19 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       keptposition|keptposition-old-rule) $CXX $([ $t = keptposition ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow \
         $SAN -I $X $S/video/keptposition_test.cpp -o $D/t ;;
       keptposition-src) cp $S/video/keptposition_src.py $D/t ;;
+      # (2.0: with the subtitles hidden, the forced objects of the picture stream in the language of the audio,
+      # ForcedSubtitleStandIn.h; -DOLD_RULE, Kodi's rule alone, must fail; forcedstandin_src.py: where CVideoPlayer
+      # reads it. "None" on a Blu-ray: the language of the audio libbluray will play as its subtitle language,
+      # BlurayPgLanguage.h with libbluray's headers of the sysroot; -DOLD_RULE, the language given before, must
+      # fail; bdpglang_src.py: where CDVDInputStreamBluray gives it)
+      forcedstandin|forcedstandin-old-rule) $CXX $([ $t = forcedstandin ] && echo "${WERR:-}" || echo -DOLD_RULE) \
+        -Wshadow $SAN -I $X $S/video/forcedstandin_test.cpp -o $D/t ;;
+      bdpglang|bdpglang-old-rule)
+        bd=$RG_SHARED/bdinc && mkdir -p $bd &&
+          ln -sfn $REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include/libbluray $bd/libbluray &&
+          $CXX $([ $t = bdpglang ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN -DHAVE_LIBBLURAY -I $X \
+            -isystem $bd $S/video/bdpglang_test.cpp -o $D/t ;;
+      forcedstandin-src|bdpglang-src) cp $S/video/${t/-src/_src}.py $D/t ;;
       # (2.0: the order in which the demuxers of a video and of the audio files beside it are read, DemuxReadOrder.h;
       # -DOLD_RULE, Kodi's priority queue before, must fail; demuxorder_src.py: CDemuxMultiSource reads only through it)
       demuxorder|demuxorder-old-rule) $CXX $([ $t = demuxorder ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow \
@@ -1180,7 +1193,8 @@ run() {
     chroma_shader) env $RG_GPU_ENV timeout 600 $D/t $K ;;
     copy_dither) env $RG_GPU_ENV timeout 600 $D/t ;;
     copy_moved) env $RG_GPU_ENV timeout 600 $D/t ;;
-    stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src|keepalive-src|keptposition-src) $RG_PY $D/t $K ;;
+    stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src|keepalive-src|keptposition-src|forcedstandin-src|\
+    bdpglang-src) $RG_PY $D/t $K ;;
     edidpath) $D/t $IN/edid/lg-c5-direct.bin $IN/edid/lg-c5-sound-bar.bin $IN/edid/receiver-denon.bin \
                 $IN/edid/receiver-onkyo.bin $IN/edid/receiver-pioneer.bin -- $IN/edid/tv-lg-1.bin $IN/edid/tv-lg-2.bin \
                 $IN/edid/tv-lg-3.bin ;;
@@ -1264,6 +1278,10 @@ pass_re() {
     pausesubs*) echo '^PAUSESUBS PASSED$' ;;
     keptposition|keptposition-old-rule) echo '^KEPTPOSITION PASSED$' ;;
     keptposition-src) echo '^KEPTPOSITION-SRC PASSED$' ;;
+    forcedstandin|forcedstandin-old-rule) echo '^FORCEDSTANDIN PASSED \(0 failed\)$' ;;
+    forcedstandin-src) echo '^FORCEDSTANDIN-SRC PASSED$' ;;
+    bdpglang|bdpglang-old-rule) echo '^BDPGLANG PASSED \(0 failed\)$' ;;
+    bdpglang-src) echo '^BDPGLANG-SRC PASSED$' ;;
     cefix-src) echo '^CEFIX-SRC PASSED$' ;;
     eac3set_src) echo '^EAC3-SET-SRC PASSED$' ;;
     permemory-src) echo '^PERMEMORY-SRC PASSED$' ;;
@@ -1922,6 +1940,17 @@ stage_video() {
     linebreak framerate48 pausesubs keptposition keptposition-src
   mutants_clean
 }
+# (2.0) the forced lines of a film where its subtitles are off: the picture stream in the language of the audio read
+# hidden in place of the one chosen (forcedstandin), and "None" on a Blu-ray, the language of the audio libbluray will
+# play given as its subtitle language (bdpglang). Each rule before must fail ("exit": its test exits with an error)
+stage_forcedsubs() {
+  check forcedstandin forcedstandin-src bdpglang bdpglang-src
+  must_fail forcedstandin-old-rule exit
+  must_fail bdpglang-old-rule exit
+  mutants forcedstandin forcedstandin-src bdpglang bdpglang-src
+  mutants_clean
+}
+STAGES="$STAGES forcedsubs"
 stage_chroma() {
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
   check chroma_step chroma_src chroma_shader copy_dither copy_moved gpu_disjoint disjoint_src precision_src

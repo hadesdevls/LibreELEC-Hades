@@ -77,6 +77,8 @@ FCACHE = 'xbmc/filesystem/FileCache.cpp'
 CCIRC = 'xbmc/filesystem/CircularCache.cpp'
 BDA = 'xbmc/cores/VideoPlayer/DVDDemuxers/BlurayAnalysis.h'
 BDI = 'xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp'
+FSI = 'xbmc/cores/VideoPlayer/ForcedSubtitleStandIn.h'
+BPL = 'xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPgLanguage.h'
 AP = 'xbmc/utils/ActorProtocol.cpp'
 AE = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp'
 DC = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEDeviceChange.h'
@@ -5205,4 +5207,119 @@ MUTANTS = [
     m('aaz-packed-as-mono', 'xbmc/cores/VideoPlayer/MultiviewChoice.h',
       [('PACKED_STEREO_MODE = "left_right";', 'PACKED_STEREO_MODE = "mono";')],
       {'activearea': 2}),
+    # (2.0) with the subtitles hidden, the forced objects of the picture stream in the language of the audio
+    # (forcedstandin_test.cpp, forcedstandin_src.py)
+    m('forced-standin-chosen-not-kept', FSI,
+      [('  if (chosen >= 0 && static_cast<std::size_t>(chosen) < streams.size() && fits(streams[chosen]))\n'
+        '    return chosen;\n', '')], {'forcedstandin': 2}),
+    m('forced-standin-language-ignored', FSI,
+      [('  { return marked(stream) && inAudioLanguage(stream); };', '  { return marked(stream) && (true || inAudioLanguage(stream)); };')],
+      {'forcedstandin': 12}),
+    m('forced-standin-text-read', FSI,
+      [('  { return marked(stream) && inAudioLanguage(stream); };', '  { return (true || marked(stream)) && inAudioLanguage(stream); };')],
+      {'forcedstandin': 4}),
+    m('forced-standin-chosen-where-none', FSI, [('  return -1;\n}', '  return chosen;\n}')], {'forcedstandin': 4}),
+    m('forced-standin-src-kodi-closes-at-start', VPL,
+      [('        if (!forcedRead && !visible && StreamUtils::IsCodecSupportForcedOverlay(stream.codecId) &&',
+        '        if (!visible && StreamUtils::IsCodecSupportForcedOverlay(stream.codecId) &&')],
+      {'forcedstandin-src': 1}),
+    m('forced-standin-src-kodi-closes-on-hiding', VPL,
+      [('      if (!forcedRead && !isVisible && StreamUtils::IsCodecSupportForcedOverlay(chosen.codecId) &&',
+        '      if (!isVisible && StreamUtils::IsCodecSupportForcedOverlay(chosen.codecId) &&')],
+      {'forcedstandin-src': 1}),
+    m('forced-standin-src-not-read-at-start', VPL,
+      [('        const bool forcedRead{!visible && ReadForcedInAudioLanguage(stream)};',
+        '        const bool forcedRead{false};')], {'forcedstandin-src': 2}),
+    m('forced-standin-src-not-read-on-hiding', VPL,
+      [('      const bool forcedRead{!isVisible && (m_subtitleStandInFor.source != STREAM_SOURCE_NONE ||\n'
+        '                                           ReadForcedInAudioLanguage(chosen))};',
+        '      const bool forcedRead{!isVisible && m_subtitleStandInFor.source != STREAM_SOURCE_NONE};')],
+      {'forcedstandin-src': 2}),
+    m('forced-standin-src-read-again-on-hiding', VPL,
+      [('      const bool forcedRead{!isVisible && (m_subtitleStandInFor.source != STREAM_SOURCE_NONE ||\n'
+        '                                           ReadForcedInAudioLanguage(chosen))};',
+        '      const bool forcedRead{!isVisible && ReadForcedInAudioLanguage(chosen)};')],
+      {'forcedstandin-src': 1}),
+    m('forced-standin-src-start-remembers', VPL,
+      [('  // Hades: chosen anew, no stream stands in for another (ReadForcedInAudioLanguage())\n'
+        '  m_subtitleStandInFor = {};\n', '')], {'forcedstandin-src': 1}),
+    m('forced-standin-src-not-shown-again', VPL, [('      if (isVisible)\n        EndForcedStandIn();\n', '')],
+      {'forcedstandin-src': 2}),
+    m('forced-standin-src-user-choice-stood-in', VPL,
+      [('      // Hades: the stream the user chooses is the one chosen, none stands in for it\n'
+        '      ForgetForcedStandIn();\n', '')], {'forcedstandin-src': 2}),
+    m('forced-standin-src-audio-change-ignored', VPL,
+      [('  else if (!m_VideoPlayerVideo->IsSubtitleEnabled())\n    ReadForcedInAudioLanguage(ss);\n', '')],
+      {'forcedstandin-src': 2}),
+    m('forced-standin-src-forced-stream-stood-in', VPL,
+      [('    // Hades: the forced stream of the new language is the one chosen\n    ForgetForcedStandIn();\n', '')],
+      {'forcedstandin-src': 2}),
+    m('forced-standin-src-on-a-dvd', VPL,
+      [('  if (!m_pInputStream || m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) ||\n', '  if (!m_pInputStream ||\n')],
+      {'forcedstandin-src': 1}),
+    m('forced-standin-src-with-bd-menus', VPL,
+      [('(m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) && m_State.menuType != MenuType::NONE)',
+        '(m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) && false)')], {'forcedstandin-src': 1}),
+    m('forced-standin-src-navigator-read', VPL,
+      [('        return StreamUtils::IsCodecSupportForcedOverlay(s.codecId) &&\n'
+        '               STREAM_SOURCE_MASK(s.source) != STREAM_SOURCE_NAV;',
+        '        return StreamUtils::IsCodecSupportForcedOverlay(s.codecId);')], {'forcedstandin-src': 1}),
+    m('forced-standin-src-language-exact', VPL,
+      [('[&as](const SelectionStream& s) { return s.language.Matches(as.language); });',
+        '[&as](const SelectionStream& s) { return s.language == as.language; });')], {'forcedstandin-src': 1}),
+    m('forced-standin-src-disc-not-told', VPL,
+      [('    TellDiscStreamChoice(StreamType::SUBTITLE, read.demuxerId, read.id, read.source, false);\n', '')],
+      {'forcedstandin-src': 1}),
+    m('forced-standin-src-read-enabled', VPL,
+      [('    ReopenSubtitleStream(read);\n    SetEnableStream(m_CurrentSubtitle, false);\n',
+        '    ReopenSubtitleStream(read);\n')], {'forcedstandin-src': 1}),
+    m('forced-standin-src-chosen-not-back', VPL, [('    ReopenSubtitleStream(chosen);\n', '')],
+      {'forcedstandin-src': 1}),
+    m('forced-standin-src-read-reported', VPL,
+      [('    if (chosen >= 0)\n      m_content.m_subtitleIndex = chosen;\n', '')], {'forcedstandin-src': 1}),
+    m('forced-standin-src-not-in-build', 'xbmc/cores/VideoPlayer/CMakeLists.txt',
+      [('            ForcedSubtitleStandIn.h\n', '')], {'forcedstandin-src': 1}),
+    # (2.0) "None" on a Blu-ray: the language of the audio libbluray will play as its subtitle language
+    # (bdpglang_test.cpp, bdpglang_src.py)
+    m('bd-pg-none-audio-language-only', BPL,
+      [('  if (!titleAudio.empty() && !Undetermined(titleAudio.front()))\n    return Code(titleAudio.front());\n', '')],
+      {'bdpglang': 4}),
+    m('bd-pg-none-first-audio-only', BPL,
+      [('    if (Code(language) == Code(audioLanguage))', '    if (false && Code(language) == Code(audioLanguage))')],
+      {'bdpglang': 1}),
+    m('bd-pg-none-und-taken', BPL,
+      [('  return code.find_first_not_of(\' \') == std::string::npos || code == "und";', '  return code.empty();')],
+      {'bdpglang': 2}),
+    m('bd-pg-none-whole-code', BPL,
+      [('  return language.substr(0, std::min<std::size_t>(language.find(\'\\0\'), 3));', '  return language;')],
+      {'bdpglang': 1}),
+    m('bd-pg-none-titles-not-read', BPL,
+      [('  if (!bd || bd_get_titles(bd, TITLES_RELEVANT, 0) == 0)\n', '  if (!bd)\n')], {'bdpglang': 3}),
+    m('bd-pg-none-first-title', BPL,
+      [('  const int main{bd_get_main_title(bd)};', '  const int main{bd_get_main_title(bd) < 0 ? -1 : 0};')],
+      {'bdpglang': 1}),
+    m('bd-pg-none-info-kept', BPL, [('  if (title)\n    bd_free_title_info(title);\n', '')], {'bdpglang': 8}),
+    m('bd-pg-none-src-every-setting', BDI,
+      [('  if (!m_bd || !StringUtils::EqualsNoCase(\n'
+        '                   settings->GetString(CSettings::SETTING_LOCALE_SUBTITLELANGUAGE),\n'
+        '                   std::string(LANGINFO::subLanguageNone)))\n',
+        '  if (!m_bd || !settings)\n')], {'bdpglang-src': 1}),
+    m('bd-pg-none-src-subtitle-language', BDI,
+      [('  // plays: the main title with the menus, the playlist itself without them\n'
+        '  const std::string audioLang{g_langInfo.GetDVDAudioLanguage().AsIso6392T()};',
+        '  // plays: the main title with the menus, the playlist itself without them\n'
+        '  const std::string audioLang{g_langInfo.GetDVDSubtitleLanguage().AsIso6392T()};')], {'bdpglang-src': 1}),
+    m('bd-pg-none-src-playlist-with-menus', BDI,
+      [('      m_navmode ? KODI::BLURAYSUBTITLES::MainTitleAudioLanguages(m_bd)\n'
+        '                : KODI::BLURAYSUBTITLES::TitleAudioLanguages(m_titleInfo)};',
+        '      KODI::BLURAYSUBTITLES::TitleAudioLanguages(m_titleInfo)};')], {'bdpglang-src': 1}),
+    m('bd-pg-none-src-not-given', BDI,
+      [('  bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_PG_LANG, language.c_str());\n', '')],
+      {'bdpglang-src': 1}),
+    m('bd-pg-none-src-after-the-menus-start', BDI,
+      [('  SubtitleLanguageForNone();\n\n  if (m_navmode)\n  {\n', '\n  if (m_navmode)\n  {\n'),
+       ('    if(bd_play(m_bd) <= 0)', '    SubtitleLanguageForNone();\n    if(bd_play(m_bd) <= 0)')],
+      {'bdpglang-src': 1}),
+    m('bd-pg-none-src-not-in-build', 'xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt',
+      [('                      BlurayPgLanguage.h\n', '')], {'bdpglang-src': 1}),
 ]
