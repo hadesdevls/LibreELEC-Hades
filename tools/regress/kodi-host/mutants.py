@@ -2710,4 +2710,16 @@ MUTANTS = [
       [('glUniform1f(m_hGammaSrc, m_conversionAlone ? alone : m_convMatrix.GetGammaSrc());',
         'glUniform1f(m_hGammaSrc, m_convMatrix.GetGammaSrc());')],
       {'sdr_gamut_src': 1}),
+    # ---- (2.0, #40) subtitles in films with black bars: one setting for the two of 1.3.2, its margin from the bars
+    m('subbars-picture-taken-as-bar', 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h',
+      [('  return static_cast<int>(on ? Mode::IN_PICTURE : Mode::POSITION);',
+        '  return static_cast<int>(on ? Mode::IN_BAR : Mode::POSITION);')],
+      {'subtitle_bars_mode': 2}),
+    m('subbars-bitmap-by-vertical-margin', 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp',
+      [('BarsPlace(g.rect.Height(), "picture", BarsPictureMargin());',
+        'BarsPlace(g.rect.Height(), "picture", static_cast<float>(m_subtitleVerticalMargin));')],
+      {'subtitle_bars_src': 1}),
+    m('subbars-margin-not-taken-over', 'xbmc/settings/Settings.cpp',
+      [('  if (TakeOverBarsMargin(root, *GetSettingsManager()))\n    updated = true;\n', '')],
+      {'subtitle_bars_src': 1}),
 ]

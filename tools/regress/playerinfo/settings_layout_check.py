@@ -144,7 +144,7 @@ L = {
         ('5', None, []),
     ],
     ('player', 'subtitles'): [
-        ('1', None, [('subtitles.align', 2), ('subtitles.hadesinbars', 1)]),
+        ('1', None, [('subtitles.align', 2), ('subtitles.hadesbars', 1), ('subtitles.hadesbarsmargin', 2)]),
         ('2', None, [('subtitles.bitmapzoom', 2), ('subtitles.hadesbitmaprange', 2)]),
         ('5', '14232', [('subtitles.hadesstereodepth', 3), ('subtitles.stereoscopicdepth', 2)]),
         ('3', None, []), ('4', None, []),
