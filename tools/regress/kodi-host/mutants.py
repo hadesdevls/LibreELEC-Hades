@@ -5359,4 +5359,38 @@ MUTANTS = [
       {'bdpglang-src': 1}),
     m('bd-pg-none-src-not-in-build', 'xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt',
       [('                      BlurayPgLanguage.h\n', '')], {'bdpglang-src': 1}),
+    # (2.0) the translations that the build brings over Kodi's language add-ons (LocalizeStrings.cpp) and the strings
+    # of Hades read from Estuary in every skin (GUIUtils.cpp): lang-overlay has 36 checks
+    m('lang-overlay-none-before', 'xbmc/resources/LocalizeStrings.cpp',
+      [('withOverlay ? &overlay : nullptr', 'nullptr')], {'lang-overlay': 10}),
+    m('lang-overlay-any-english', 'xbmc/resources/LocalizeStrings.cpp',
+      [('if (taken->second.strOriginal == PODoc.GetMsgid())', 'if (true)')], {'lang-overlay': 3}),
+    m('lang-overlay-over-the-addon', 'xbmc/resources/LocalizeStrings.cpp',
+      [('        if (bStrInMem && (strings[id + offset].strOriginal.empty() ||\n',
+        '        if (overlay && overlay->contains(id + offset) &&\n'
+        '            overlay->at(id + offset).strOriginal == PODoc.GetMsgid())\n'
+        '        {\n'
+        '          strings[id + offset] = overlay->at(id + offset);\n'
+        '          continue;\n'
+        '        }\n'
+        '        if (bStrInMem && (strings[id + offset].strOriginal.empty() ||\n')], {'lang-overlay': 3}),
+    m('lang-overlay-every-addon', 'xbmc/resources/LocalizeStrings.cpp',
+      [('LoadWithFallback(path, language, strings, addonId)',
+        'LoadWithFallback(path, language, strings, "skin.estuary")')], {'lang-overlay': 1}),
+    m('lang-overlay-english-too', 'xbmc/resources/LocalizeStrings.cpp',
+      [('  if (!LoadStr2Mem(path, language, strings, encoding))\n',
+        '  std::unordered_map<uint32_t, LocStr> mutantOverlay;\n'
+        '  LoadOverlay(language, part, mutantOverlay);\n'
+        '  if (!LoadStr2Mem(path, language, strings, encoding, 0, &mutantOverlay))\n')], {'lang-overlay': 1}),
+    m('hades-string-estuary-skin-only-before', 'xbmc/guilib/GUIUtils.cpp',
+      [('  std::string text = strings.GetAddonString("skin.estuary", estuaryId);\n',
+        '  auto gui = CServiceBroker::GetGUI();\n'
+        '  auto skin = gui ? gui->GetSkinInfo() : nullptr;\n'
+        '  std::string text =\n'
+        '      skin && skin->ID() == "skin.estuary" ? strings.GetAddonString(skin->ID(), estuaryId) : "";\n')],
+      {'lang-overlay': 2}),
+    m('lang-src-not-installed', 'cmake/installdata/common/common.txt',
+      [('system/language-overlay/*\n', '')], {'lang-src': 1}),
+    m('lang-src-another-folder', 'xbmc/resources/LocalizeStrings.h',
+      [('"special://xbmc/system/language-overlay/"', '"special://xbmc/system/language-overlays/"')], {'lang-src': 1}),
 ]

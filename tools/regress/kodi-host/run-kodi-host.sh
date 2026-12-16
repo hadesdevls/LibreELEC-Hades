@@ -659,6 +659,15 @@ build() {
                    -I $X/platform/posix $X/filesystem/CacheStrategy.cpp $X/filesystem/CircularCache.cpp \
                    $X/filesystem/IFile.cpp $X/threads/Event.cpp $X/platform/posix/threads/RecursiveMutex.cpp \
                    $S/fix/filecache_test.cpp -pthread -o $D/t ;;
+      # (2.0) the translations that the build brings over Kodi's language add-ons and the strings of Hades read
+      # from Estuary in every skin: Kodi's own LocalizeStrings.cpp, POUtils.cpp and GUIUtils.cpp on the stubs of
+      # lang/stubs (Kodi's files built without -Werror: their warnings are Kodi's own)
+      lang-overlay) $CXX $SAN -I $S/lang/stubs -I $X -c $X/resources/LocalizeStrings.cpp -o $D/ls.o &&
+                    $CXX $SAN -I $S/lang/stubs -I $X -c $X/utils/POUtils.cpp -o $D/po.o &&
+                    $CXX $SAN -I $S/lang/stubs -I $X -c $X/guilib/GUIUtils.cpp -o $D/gu.o &&
+                    $CXX ${WERR:-} -Wshadow $SAN -I $S/lang/stubs -I $X $S/lang/overlay_test.cpp $D/ls.o $D/po.o \
+                      $D/gu.o -o $D/t ;;
+      lang-src) cp $S/lang/lang_src_check.py $D/t ;;
       filecache_src) cp $S/fix/filecache_src_check.py $D/t ;;
       cacheturns) $CXX $SAN -fno-sanitize-recover=all -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/cachestubs -I $X \
                     -I $X/platform/posix $X/filesystem/CacheStrategy.cpp $X/filesystem/CircularCache.cpp \
@@ -1235,6 +1244,9 @@ run() {
     # (its files in a folder of its own under the test's)
     profilesio) TMPDIR=$D timeout 120 $D/t ;;
     linebreak) $D/t $D/ref.txt ;;
+    # (its files in a folder of its own under the test's)
+    lang-overlay) timeout 120 $D/t $D/work ;;
+    lang-src) $RG_PY $D/t $K ;;
     *) $D/t ;;
   esac
 }
@@ -2558,5 +2570,17 @@ stage_activearea() {
   mutants_clean
 }
 STAGES="$STAGES activearea"
+
+# (2.0) the languages: the translations that the build brings over Kodi's language add-ons, which fill what an
+# add-on leaves untranslated and only with a translation made from the English of the build (system/language-overlay,
+# LocalizeStrings.cpp), and the strings of Hades read from Estuary whatever the skin (GUIUtils.cpp), with Kodi's own
+# files (lang/overlay_test.cpp); and in the source the folder installed and read, and every file of it against the
+# English of the tree (lang/lang_src_check.py, which first shows each fault found on entries made up for it)
+stage_lang() {
+  check lang-overlay lang-src
+  mutants lang-overlay lang-src
+  mutants_clean
+}
+STAGES="$STAGES lang"
 
 rg_main "$STAGES" "$@"
