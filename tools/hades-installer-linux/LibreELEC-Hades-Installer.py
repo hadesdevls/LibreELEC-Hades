@@ -52,9 +52,10 @@ What it checks:
     serial number have to be typed. Its boot menus get hades.otherdisks=hide in the place of the parameter with which
     the entries of a USB drive hide the disks inside the PC (which would hide that disk itself; an image older than
     that gets nothing there, and sees the other disks read only), and its system partition is marked as an EFI system
-    partition in both copies of the GPT. A USB drive or a memory card is confirmed by its name typed. The drive is
-    opened exclusively (the kernel refuses it when anything still uses it), the first MiB is written last (a write cut
-    short leaves no partition table), and everything written is read back and compared.
+    partition in both copies of the GPT. A USB drive or a memory card is confirmed by its name typed. A disk whose
+    sectors are not of 512 bytes (4Kn) is not written: the partition table of an image is where only those have it.
+    The drive is opened exclusively (the kernel refuses it when anything still uses it), the first MiB is written last
+    (a write cut short leaves no partition table), and everything written is read back and compared.
     Each drive gets identifiers of its own: the serial number of its boot partition, the UUID of its storage and the
     GUIDs of its partition table, put also where the boot menus name them, so that two drives written with the same
     image are never taken one for the other when the PC starts;
@@ -1219,6 +1220,7 @@ class Disk:
         self.holders = []       # what is built on the disk or a partition of it (/sys/block/*/holders: dm, md, bcache)
         self.members = []       # [(device, file system)] of what on it is a part of something larger (MEMBER_TYPES)
         self.known = False      # udev has a record of it (what its partitions hold can be read)
+        self.sector = 0         # the bytes of its logical sectors (0: not known)
 
     def title(self):
         bits = [self.path, human(self.size)]
@@ -1486,6 +1488,8 @@ def list_disks(keep_paths=(), sys_root=SYS, mountinfo='/proc/self/mountinfo', sw
         d = Disk(name)
         d.size = int(_read(os.path.join(base, 'size'), '0') or 0) * SECTOR
         d.dev = _read(os.path.join(base, 'dev'))
+        sector = _read(os.path.join(base, 'queue', 'logical_block_size'))
+        d.sector = int(sector) if sector.isdigit() else 0
         d.removable = _read(os.path.join(base, 'removable')) == '1'
         d.readonly = _read(os.path.join(base, 'ro')) == '1'
         device = os.path.realpath(os.path.join(base, 'device')) if os.path.exists(os.path.join(base, 'device')) else ''
@@ -1563,6 +1567,8 @@ def writable_problem(d, need):
         return T('It is a boot area of a memory chip.')
     if d.readonly:
         return T('It is read only.')
+    if d.sector not in (0, SECTOR):
+        return sector_problem(d.sector)
     if d.size < need:
         return F('It is too small ({0}; the image needs {1}).',
                  human(d.size), human(need))
@@ -1586,7 +1592,17 @@ def update_problem(d):
         return F('This Linux system uses it ({0}).', listed(*d.system[:3]))
     if d.readonly:
         return T('It is read only.')
+    if d.sector not in (0, SECTOR):
+        return sector_problem(d.sector)
     return None
+
+
+def sector_problem(size):
+    '''Why a disk whose logical sectors are of size bytes is not written (a sentence of its own). An image of LibreELEC
+    Hades is made for sectors of 512 bytes (a disk of 4096 bytes that says 512, 512e, is one of those): its partition
+    table is at byte 512, where a disk of sectors of 4096 bytes (4Kn) has none, and it would not start.'''
+    # Translators: {0} is a number of bytes (4096)
+    return F('Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.', size)
 
 
 # ------------------------------------------------------------------------------------------------------- GPT, Hades
@@ -1668,7 +1684,16 @@ def disk_reader(path):
 BLKFLSBUF = 0x1261
 BLKRRPART = 0x125F
 BLKGETSIZE64 = 0x80081272
+BLKSSZGET = 0x1268
 CHUNK = 4 * 1024 * 1024
+
+
+def logical_sector(fd):
+    '''The bytes of a logical sector of the disk open at fd, or None where the kernel does not say.'''
+    try:
+        return struct.unpack('i', fcntl.ioctl(fd, BLKSSZGET, b'\0' * 4))[0]
+    except OSError:
+        return None
 
 
 class Image:
@@ -2535,6 +2560,9 @@ def command_write(args):
         raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
     fd = open_alone(d.path)
     try:
+        sector = logical_sector(fd)
+        if sector not in (None, SECTOR):
+            raise Stop(F('{0} cannot be written. {1}', d.path, sector_problem(sector)))
         capacity = struct.unpack('<Q', fcntl.ioctl(fd, BLKGETSIZE64, b'\0' * 8))[0]
         if capacity != d.size:
             raise Stop(T('The drive gives another size than before. Nothing was written.'))
@@ -8221,6 +8249,14 @@ def selftest_inside(t):
     disk('vdh', 8, props=known, parts=(('ext4', '', ()),))
     disk('vdi', 9, props=known, serial_file='QM00042', parts=(('ntfs', 'Old data', ()), ('ext4', '', ())))
     disk('vdj', 10, props=None, serial_file='VDJ00010')
+    # (the size of the sectors of a disk: 512, 4096 (4Kn), and 512 of 4096 inside (512e))
+    disk('vdk', 11, props=known, serial_file='VDK00011', parts=(('ext4', '', ()),))
+    disk('vdl', 12, props=known, serial_file='VDL00012', parts=(('ext4', '', ()),))
+    for name, logical, physical in (('vdi', '512', '512'), ('vdk', '4096', '4096'), ('vdl', '512', '4096')):
+        q = os.path.join(sysr, 'block', name, 'queue')
+        os.makedirs(q)
+        for f, v in (('logical_block_size', logical), ('physical_block_size', physical)):
+            _write(os.path.join(q, f), v + '\n')
     os.symlink('../../vdb1', os.path.join(devr, 'disk', 'by-partuuid', '0000aaaa-01'))
     info = os.path.join(d, 'mountinfo')
     _write(info, f'22 1 {devs["vda2"]} / / rw shared:1 - ext4 {devr}/vda2 rw\n'
@@ -8240,7 +8276,7 @@ def selftest_inside(t):
     vdi = disks['vdi']
     t.check('a PC of its own is read: its disks, but what is built on them (dm-3); a virtio disk with its serial number from '
             'the folder of the disk, its partitions with their file systems and labels from udev',
-            sorted(disks) == ['sde', 'vda', 'vdb', 'vdc', 'vdd', 'vdf', 'vdg', 'vdh', 'vdi', 'vdj'] and
+            sorted(disks) == ['sde', 'vda', 'vdb', 'vdc', 'vdd', 'vdf', 'vdg', 'vdh', 'vdi', 'vdj', 'vdk', 'vdl'] and
             vdi.serial == 'QM00042' and vdi.transport == 'virtio' and vdi.known and
             [(x.fstype, x.label) for x in vdi.partitions] == [('ntfs', 'Old data'), ('ext4', '')] and
             disks['sde'].transport == 'usb' and disks['sde'].serial == 'USB0005')
@@ -8264,6 +8300,11 @@ def selftest_inside(t):
                                                                  'crypto_LUKS', 'BitLocker')) and not is_member('ext4'))
     t.check('a disk inside the PC whose serial number cannot be read, or that udev has no record of, is not written',
             p['vdh'] is not None and p['vdj'] is not None and disks['vdj'].serial == 'VDJ00010')
+    t.check('a disk whose sectors are of 4096 bytes (4Kn) is not written nor updated, with the size said; one whose sectors '
+            'are of 512 bytes, also of 4096 inside (512e), as before; where the kernel does not say, as before',
+            p['vdk'] == sector_problem(4096) and '4096' in p['vdk'] and update_problem(disks['vdk']) == p['vdk'] and
+            p['vdl'] is None and update_problem(disks['vdl']) is None and vdi.sector == 512 and
+            disks['vda'].sector == 0)
     with _Answers('ERASE 0042', 'vdi', 'ERASE 9042', 'ERASE', 'sde') as a:
         answers = [confirm_erase(vdi), confirm_erase(vdi), confirm_erase(vdi), confirm_erase(vdi),
                    confirm_erase(disks['sde'])]
@@ -8770,6 +8811,7 @@ TEXTS = {
         'It is read only.': 'Es de solo lectura.',
         'It is too small ({0}; the image needs {1}).': 'Es demasiado pequeña ({0}; la imagen necesita {1}).',
         'Its partition table cannot be read.': 'No se puede leer su tabla de particiones.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Sus sectores son de {0} bytes: LibreELEC Hades solo arranca desde un disco con sectores de 512 bytes.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Su número de serie no se puede leer: un disco dentro del PC solo se escribe cuando su número de serie lo distingue.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ha RETIRADO esta versión ({0}): su política ya no deja instalarla (lo más probable, un problema de seguridad). Usa una más nueva.',
         'LibreELEC Hades installer for Linux {0}': 'Instalador de LibreELEC Hades para Linux {0}',
@@ -9006,6 +9048,7 @@ TEXTS = {
         'It is read only.': 'Es ist schreibgeschützt (nur Lesen).',
         'It is too small ({0}; the image needs {1}).': 'Es ist zu klein ({0}; das Abbild benötigt {1}).',
         'Its partition table cannot be read.': 'Seine Partitionstabelle kann nicht gelesen werden.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Seine Sektoren sind {0} Byte groß: LibreELEC Hades startet nur von einem Datenträger mit Sektoren von 512 Byte.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Seine Seriennummer lässt sich nicht lesen: Ein Datenträger im PC wird nur beschrieben, wenn ihn seine Seriennummer unterscheidet.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades hat diese Version ({0}) ZURÜCKGEZOGEN: Seine Richtlinie erlaubt ihre Installation nicht mehr (höchstwahrscheinlich ein Sicherheitsproblem). Verwenden Sie eine neuere.',
         'LibreELEC Hades installer for Linux {0}': 'Installationsprogramm von LibreELEC Hades für Linux {0}',
@@ -9242,6 +9285,7 @@ TEXTS = {
         'It is read only.': 'Il est en lecture seule.',
         'It is too small ({0}; the image needs {1}).': "Il est trop petit ({0}\xa0; l'image demande {1}).",
         'Its partition table cannot be read.': 'Sa table de partitions est illisible.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Ses secteurs font {0} octets : LibreELEC Hades ne démarre que depuis un disque à secteurs de 512 octets.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': "Son numéro de série est illisible\xa0: un disque interne du PC n'est écrit que si son numéro de série permet de le distinguer.",
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': "LibreELEC Hades a RETIRÉ cette version ({0})\xa0: sa politique ne permet plus de l'installer (très probablement un problème de sécurité). Utilisez-en une plus récente.",
         'LibreELEC Hades installer for Linux {0}': "Programme d'installation de LibreELEC Hades pour Linux {0}",
@@ -9478,6 +9522,7 @@ TEXTS = {
         'It is read only.': 'È di sola lettura.',
         'It is too small ({0}; the image needs {1}).': "È troppo piccolo ({0}; l'immagine richiede {1}).",
         'Its partition table cannot be read.': 'La sua tabella delle partizioni non può essere letta.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'I suoi settori sono di {0} byte: LibreELEC Hades si avvia solo da un disco con settori di 512 byte.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Il suo numero di serie non si può leggere: un disco interno del PC viene scritto solo quando il suo numero di serie lo distingue.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ha RITIRATO questa versione ({0}): la sua politica non permette più di installarla (molto probabilmente un problema di sicurezza). Usa una versione più recente.',
         'LibreELEC Hades installer for Linux {0}': 'Programma di installazione di LibreELEC Hades per Linux {0}',
@@ -9714,6 +9759,7 @@ TEXTS = {
         'It is read only.': 'É somente leitura.',
         'It is too small ({0}; the image needs {1}).': 'É pequeno demais ({0}; a imagem precisa de {1}).',
         'Its partition table cannot be read.': 'A tabela de partições dele não pode ser lida.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Os setores dele têm {0} bytes: o LibreELEC Hades só inicia a partir de um disco com setores de 512 bytes.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Não é possível ler o número de série dele: um disco interno do PC só é gravado quando o número de série o distingue.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'O LibreELEC Hades RETIROU esta versão ({0}): a política dele não permite mais instalá-la (provavelmente um problema de segurança). Use uma mais recente.',
         'LibreELEC Hades installer for Linux {0}': 'Instalador do LibreELEC Hades para Linux {0}',
@@ -9950,6 +9996,7 @@ TEXTS = {
         'It is read only.': 'É só de leitura.',
         'It is too small ({0}; the image needs {1}).': 'É demasiado pequeno ({0}; a imagem precisa de {1}).',
         'Its partition table cannot be read.': 'A sua tabela de partições não pode ser lida.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Os setores dele têm {0} bytes: o LibreELEC Hades só arranca a partir de um disco com setores de 512 bytes.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Não é possível ler o respetivo número de série: um disco interno do PC só é gravado quando o número de série o distingue.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'O LibreELEC Hades RETIROU esta versão ({0}): a sua política já não permite instalá-la (provavelmente um problema de segurança). Use uma mais recente.',
         'LibreELEC Hades installer for Linux {0}': 'Instalador do LibreELEC Hades para Linux {0}',
@@ -10186,6 +10233,7 @@ TEXTS = {
         'It is read only.': 'Het is alleen-lezen.',
         'It is too small ({0}; the image needs {1}).': 'Het is te klein ({0}; het image heeft {1} nodig).',
         'Its partition table cannot be read.': 'De partitietabel ervan kan niet worden gelezen.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'De sectoren ervan zijn {0} bytes groot: LibreELEC Hades start alleen vanaf een schijf met sectoren van 512 bytes.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Het serienummer is niet te lezen: een schijf in de pc wordt alleen beschreven als het serienummer hem onderscheidt.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades heeft deze release ({0}) INGETROKKEN: volgens het beleid mag ze niet meer worden geïnstalleerd (hoogstwaarschijnlijk een beveiligingsprobleem). Gebruik een nieuwere.',
         'LibreELEC Hades installer for Linux {0}': 'LibreELEC Hades-installatieprogramma voor Linux {0}',
@@ -10422,6 +10470,7 @@ TEXTS = {
         'It is read only.': 'Jest tylko do odczytu.',
         'It is too small ({0}; the image needs {1}).': 'Jest za mały ({0}; obraz wymaga {1}).',
         'Its partition table cannot be read.': 'Nie można odczytać jego tablicy partycji.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Jego sektory mają {0} bajtów: LibreELEC Hades uruchamia się tylko z dysku z sektorami po 512 bajtów.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Nie da się odczytać jego numeru seryjnego: dysk wewnątrz komputera jest zapisywany tylko wtedy, gdy numer seryjny go odróżnia.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades WYCOFAŁ to wydanie ({0}): jego zasady nie pozwalają już go instalować (najpewniej problem z bezpieczeństwem). Użyj nowszego.',
         'LibreELEC Hades installer for Linux {0}': 'Instalator LibreELEC Hades dla Linuksa {0}',
@@ -10658,6 +10707,7 @@ TEXTS = {
         'It is read only.': 'Он только для чтения.',
         'It is too small ({0}; the image needs {1}).': 'Он слишком мал ({0}; образу нужно {1}).',
         'Its partition table cannot be read.': 'Его таблицу разделов не удаётся прочитать.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Его секторы имеют размер {0} байт: LibreELEC Hades запускается только с диска с секторами по 512 байт.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Его серийный номер не читается: диск внутри компьютера записывается, только если серийный номер позволяет его отличить.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ОТОЗВАЛ этот выпуск ({0}): его политика больше не позволяет его устанавливать (скорее всего, проблема безопасности). Используйте более новый.',
         'LibreELEC Hades installer for Linux {0}': 'Установщик LibreELEC Hades для Linux {0}',
@@ -10894,6 +10944,7 @@ TEXTS = {
         'It is read only.': 'Salt okunur.',
         'It is too small ({0}; the image needs {1}).': 'Çok küçük ({0}; görüntü {1} gerektiriyor).',
         'Its partition table cannot be read.': 'Bölüm tablosu okunamıyor.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Sektörleri {0} bayt uzunluğunda: LibreELEC Hades yalnızca 512 baytlık sektörleri olan bir diskten başlar.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Seri numarası okunamıyor: bilgisayarın içindeki bir disk yalnızca seri numarası onu ayırt ettiğinde yazılır.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades bu sürümü ({0}) GERİ ÇEKTİ: ilkesi artık yüklenmesine izin vermiyor (büyük olasılıkla bir güvenlik sorunu). Daha yenisini kullanın.',
         'LibreELEC Hades installer for Linux {0}': 'Linux için LibreELEC Hades yükleyicisi {0}',
@@ -11130,6 +11181,7 @@ TEXTS = {
         'It is read only.': '它是只读的。',
         'It is too small ({0}; the image needs {1}).': '它太小了（{0}；镜像需要 {1}）。',
         'Its partition table cannot be read.': '无法读取其分区表。',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': '它的扇区为 {0} 字节：LibreELEC Hades 只能从扇区为 512 字节的磁盘启动。',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': '无法读取其序列号：只有当序列号能区分电脑内部的磁盘时，才会写入它。',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades 已撤回此版本（{0}）：其策略不再允许安装它（很可能是存在安全问题）。请使用较新的版本。',
         'LibreELEC Hades installer for Linux {0}': '适用于 Linux 的 LibreELEC Hades 安装程序 {0}',
@@ -11366,6 +11418,7 @@ TEXTS = {
         'It is read only.': '它是唯讀的。',
         'It is too small ({0}; the image needs {1}).': '它太小了（{0}；映像檔需要 {1}）。',
         'Its partition table cannot be read.': '無法讀取其分割表。',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': '它的磁區為 {0} 位元組：LibreELEC Hades 只能從磁區為 512 位元組的磁碟啟動。',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': '無法讀取其序號：只有在序號能區分電腦內部的磁碟時，才會寫入它。',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades 已撤回此版本（{0}）：其原則不再允許安裝它（很可能是有安全性問題）。請使用較新的版本。',
         'LibreELEC Hades installer for Linux {0}': '適用於 Linux 的 LibreELEC Hades 安裝程式 {0}',
@@ -11602,6 +11655,7 @@ TEXTS = {
         'It is read only.': '読み取り専用です。',
         'It is too small ({0}; the image needs {1}).': '小さすぎます（{0}。イメージには {1} が必要です）。',
         'Its partition table cannot be read.': 'パーティションテーブルを読み取れません。',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'セクターが {0} バイトです。LibreELEC Hades は、セクターが 512 バイトのディスクからしか起動しません。',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'シリアル番号を読み取れません。PC 内部のディスクは、シリアル番号で見分けられる場合にのみ書き込みます。',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades はこのリリース（{0}）を取り下げました。ポリシーによりインストールできなくなっています（おそらくセキュリティ上の問題です）。新しいものを使ってください。',
         'LibreELEC Hades installer for Linux {0}': 'Linux 用 LibreELEC Hades インストーラー {0}',
@@ -11838,6 +11892,7 @@ TEXTS = {
         'It is read only.': '읽기 전용입니다.',
         'It is too small ({0}; the image needs {1}).': '너무 작습니다({0}, 이미지에는 {1} 필요).',
         'Its partition table cannot be read.': '파티션 테이블을 읽을 수 없습니다.',
+        'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': '섹터 크기가 {0}바이트입니다. LibreELEC Hades는 섹터가 512바이트인 디스크에서만 시작됩니다.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': '일련 번호를 읽을 수 없습니다. PC 내부의 디스크는 일련 번호로 구별될 때만 씁니다.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades가 이 릴리스({0})를 철회했습니다. 정책상 더 이상 설치할 수 없습니다(아마 보안 문제). 더 최신 릴리스를 사용하세요.',
         'LibreELEC Hades installer for Linux {0}': 'Linux용 LibreELEC Hades 설치 프로그램 {0}',
