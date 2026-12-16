@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# installer_qemu.sh <build>: the installer for Linux of the tree (tools/hades-installer-linux) in QEMU, against the
-# image of a build (<build> = the path of its files without the extension: <build>.img.gz, .kernel and .tar). No disk of
-# this PC is touched: the drives are files in the work folder.
+# installer_qemu.sh <build> [d1]: the installer for Linux of the tree (tools/hades-installer-linux) in QEMU, against
+# the image of a build (<build> = the path of its files without the extension: <build>.img.gz, .kernel and .tar). No
+# disk of this PC is touched: the drives are files in the work folder. With d1, D1 alone (below): it needs nothing but
+# the image, and is what the image of a build has to pass.
 #   A  LibreELEC Hades started from a virtual disk (virtio, the disk of the system), with a second one (virtio) that
 #      holds the installer, the image and the update file, and an empty USB drive of 4 GiB (usb-storage on an EHCI
 #      controller: on qemu-xhci, the OVMF_CODE_4M of Ubuntu 26.04 answered "Not Found" for the same drive). The
@@ -33,18 +34,29 @@
 #            starts, its first start makes its storage as large as the drive and restarts, and the drive of C is
 #            untouched;
 #        D3  the same with the drive of C first: it starts, and the drive of A is untouched.
+#   E  LibreELEC Hades from the virtual disk again (automount off), with the drive of C and a USB drive of 1 GiB whose
+#      logical sectors are of 4096 bytes (4Kn): the 4Kn drive is listed as not to be written, with why, and a write and
+#      an update of it are refused (it is not touched). Then the drive of C is taken out while the installer waits for
+#      the word that confirms an update of it, and a copy of it byte for byte put in its place (device_del and
+#      device_add on the monitor: the same name, size, model, serial number and GUIDs, another sequence number of the
+#      kernel): the update stops, and the copy is not touched; the same with a write, and a second copy. (One that had
+#      been taken for the drive that was confirmed would have been written.)
 # One VM at a time; refuses with less than 8 GB available. Writes only under $REGRESS_WORK/installer-qemu.
 # Settings: REGRESS_OVMF_CODE and REGRESS_OVMF_VARS (default /usr/share/OVMF/OVMF_CODE_4M.fd and OVMF_VARS_4M.fd).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
 rg_init installer-qemu
-B=${1:?usage: installer_qemu.sh <build: the path of its .img.gz, .kernel and .tar without the extension>}
+B=${1:?usage: installer_qemu.sh <build: the path of its .img.gz, .kernel and .tar without the extension> [d1]}
+ONLY=${2:-}
+[ -z "$ONLY" ] || [ "$ONLY" = d1 ] || rg_fail "usage: installer_qemu.sh <build> [d1]"
 INST=$HERE/../../hades-installer-linux/LibreELEC-Hades-Installer.py
 CODE=${REGRESS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 VARS=${REGRESS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 R=$RG_W/run
-for f in "$B.img.gz" "$B.kernel" "$B.tar" "$INST" "$CODE" "$VARS"; do [ -f "$f" ] || rg_fail "no $f"; done
+need=("$B.img.gz" "$CODE" "$VARS")
+[ "$ONLY" = d1 ] || need+=("$B.kernel" "$B.tar" "$INST")
+for f in "${need[@]}"; do [ -f "$f" ] || rg_fail "no $f"; done
 [ -e /dev/kvm ] || rg_fail "no /dev/kvm"
 avail=$(free -g | awk '/^Mem:/ { print $7 }')
 [ "${avail:-0}" -ge 8 ] || rg_fail "only ${avail} GB available: wait"
@@ -61,6 +73,8 @@ has() { out_of "$1" "$2" | grep -q -F -- "$3"; }
 
 rg_fresh "$R"
 cd "$R" || exit 1
+# (D1 alone needs none of the preparation)
+if [ "$ONLY" != d1 ]; then
 echo "== prep $(date -u +%T)"
 # the disk of the system: the image, its storage grown to fill 4 GiB, a root shell on the second serial port
 gzip -dc "$B.img.gz" > vm.img
@@ -101,6 +115,22 @@ P=\$(grep '^/dev/sda2 ' /proc/mounts | cut -d' ' -f2); [ -n "\$P" ] || { mkdir -
 printf 'CONTINUAR\nsda\n' | $I --lang es write /storage/inst/$IMG --to sda --diagnostics
 sleep 5; P=\$(grep '^/dev/sda1 ' /proc/mounts | cut -d' ' -f2); [ -n "\$P" ] || { mkdir -p /tmp/f && mount -o ro /dev/sda1 /tmp/f && P=/tmp/f; }; echo diag-files; ls "\$P" | grep -i '^diag'; cat "\$P/syslinux.cfg" "\$P/EFI/BOOT/grub.cfg" | grep -o -E 'initcall_debug=[0-9]+|log_buf_len=[0-9]+M' | sort | uniq -c
 EOF
+# (E: ": <name>;" names a command for out_of. The drives are found by their sectors: K the one of 4096 bytes, C the
+# drive of C. A command that is to meet a drive put in the place of C reads its sequence number first, and waits,
+# before the word that it types, until C has another one: this side takes the drive out and puts the copy in once the
+# installer has asked)
+K="K=\$(grep -l '^4096\$' /sys/block/sd*/queue/logical_block_size | cut -d/ -f4)"
+C="C=\$(grep -l '^512\$' /sys/block/sd*/queue/logical_block_size | cut -d/ -f4)"
+SEQ="s=\$(cat /sys/block/\$C/diskseq); v=\$(cat /sys/block/\$C/dev)"
+WAIT="w=0; while [ \$w -lt 300 ]; do n=\$(cat /sys/block/\$C/diskseq 2> /dev/null); [ -n \"\$n\" ] && [ \"\$n\" != \"\$s\" ] && break; sleep 1; w=\$((w + 1)); done; sleep 3; udevadm settle -t 30"
+cat > e.cmd << EOF
+mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && sleep 5 && for d in /sys/block/sd*; do echo "\${d##*/} \$(cat \$d/size) sectors of 512 bytes, logical sectors of \$(cat \$d/queue/logical_block_size), sequence number \$(cat \$d/diskseq)"; done
+: 4kn-list; $K; echo "4kn \$K"; $I --lang en list | grep -A3 "^/dev/\$K"
+: 4kn-write; $K; printf 'CONTINUE\n%s\n' "\$K" | $I --lang en write /storage/inst/$IMG --to "\$K"
+: 4kn-update; $K; printf 'UPDATE\n' | $I --lang en update /storage/inst/$TAR --to "\$K"
+: swap-update; $C; $SEQ; ( $WAIT; printf 'UPDATE\n' ) | $I --lang en update /storage/inst/$TAR --to "\$C"; r=\$?; echo "swapped: \$C \$s -> \$(cat /sys/block/\$C/diskseq) (device \$v -> \$(cat /sys/block/\$C/dev))"; exit \$r
+: swap-write; $C; $SEQ; ( printf 'CONTINUE\n'; $WAIT; printf '%s\n' "\$C" ) | $I --lang en write /storage/inst/$IMG --to "\$C"; r=\$?; echo "swapped: \$C \$s -> \$(cat /sys/block/\$C/diskseq) (device \$v -> \$(cat /sys/block/\$C/dev))"; exit \$r
+EOF
 cat > run.sh << 'EOF'
 while IFS= read -r line; do
   case $line in '' | '#'*) continue ;; esac
@@ -115,7 +145,7 @@ t=$(sed -n 's/.* hadestest=\([a-z]*\).*/\1/p' /proc/cmdline)
 [ -n "$t" ] && ( sh /storage/.config/run.sh "/storage/.config/$t.cmd" > /dev/ttyS1 2>&1; poweroff ) &
 EOF
 debugfs -w -R "mkdir /.config" p2.img > /dev/null 2>&1 || true
-for f in autostart.sh run.sh a.cmd c.cmd; do debugfs -w -R "write $f /.config/$f" p2.img > /dev/null; done
+for f in autostart.sh run.sh a.cmd c.cmd e.cmd; do debugfs -w -R "write $f /.config/$f" p2.img > /dev/null; done
 dd if=p2.img of=vm.img bs=1M oflag=seek_bytes seek=$((start * 512)) conv=notrunc status=none
 rm -f p2.img
 bootuuid=$(blkid -p -o value -s UUID --offset $(( $(field vm.img 1 start) * 512 )) vm.img 2> /dev/null)
@@ -134,20 +164,24 @@ rg_rm "$R/data"
 truncate -s 4G usb.img
 cp "$VARS" vars.fd
 echo "image $IMG ($ISIZE bytes unpacked), boot=$bootuuid disk=$diskuuid"
+fi
 
 # vm <name> kernel|firmware [<more kernel parameters>]: one start, its serial ports and monitor in the work folder; its
-# USB drives the files of DRIVES (usb.img when it is not set), in that order, the first one first in the boot order
+# USB drives the files of DRIVES (usb.img when it is not set), in that order, the first one first in the boot order,
+# each <file>[:<more properties of its usb-storage>] (its device stick<n> from 0, for the monitor)
 vm() {
-  local name=$1 how=$2 more=${3:-} args i=0 f
+  local name=$1 how=$2 more=${3:-} args i=0 f p dev=()
   args=(-enable-kvm -machine q35 -m 3072 -smp 2 -cpu host -display none -nic none
         -serial "file:$R/$name-serial.log" -serial "file:$R/$name-sh.log"
         -monitor "unix:$R/$name-qm.sock,server,nowait" -device ich9-usb-ehci1,id=ehci)
   for f in ${DRIVES:-usb.img}; do
+    p=; case $f in *:*) p=,${f#*:}; f=${f%%:*} ;; esac
     args+=(-drive "if=none,id=usb$i,file=$R/$f,format=raw")
+    dev+=("usb-storage,bus=ehci.0,drive=usb$i,id=stick$i$p")
     i=$((i + 1))
   done
   if [ "$how" = kernel ]; then
-    args+=(-device usb-storage,bus=ehci.0,drive=usb0)
+    for f in "${dev[@]}"; do args+=(-device "$f"); done
     # (a display, as the other tests that start Kodi have: kodi.service, which starts autostart.sh and so the commands, waits
     # for the graphical target, which needs one)
     args+=(-vga none -device virtio-vga -drive "if=none,id=d0,file=$R/vm.img,format=raw" -device virtio-blk-pci,drive=d0
@@ -155,8 +189,8 @@ vm() {
            -kernel "$B.kernel" -append "boot=UUID=$bootuuid disk=UUID=$diskuuid grub_portable quiet console=ttyS0,115200 $more")
   else
     # (the drive first: -kernel takes boot index 0 for itself, so only this start names one)
-    args+=(-device usb-storage,bus=ehci.0,drive=usb0,bootindex=0)
-    for f in $(seq 1 $((i - 1))); do args+=(-device usb-storage,bus=ehci.0,drive=usb$f); done
+    args+=(-device "${dev[0]},bootindex=0")
+    for f in "${dev[@]:1}"; do args+=(-device "$f"); done
     args+=(-vga std -no-reboot -drive "if=pflash,format=raw,unit=0,readonly=on,file=$CODE"
            -drive "if=pflash,format=raw,unit=1,file=$R/vars.fd")
   fi
@@ -234,6 +268,36 @@ PY
   grep -q '^RESIZED' "$3"
 }
 
+# case_d1: D1 (img.raw and vars.fd in the work folder)
+case_d1() {
+  cp --sparse=always img.raw c1.img
+  cp --sparse=always img.raw c2.img
+  raw=$(sha256sum < img.raw)
+  DRIVES="c1.img c2.img" vm d1 firmware
+  sleep 150
+  if pgrep -f "$R/d1-qm.sock" > /dev/null; then
+    mon d1 "screendump $R/d1.ppm"
+    mon d1 "sendkey ret"
+    wait_end d1 90; ended=$?
+    pgrep -f "$R/d1-qm.sock" > /dev/null && quit_vm d1
+    [ $ended = 0 ]; expect $? "D1: two copies of the image: the start stops (after 150 s it waits, and Enter turns the computer off: hades_stop; its screen in d1.ppm)"
+  else
+    fail "D1: two copies of the image: the start went on, or ended, by itself within 150 s"
+  fi
+  [ "$(sha256sum < c1.img)" = "$raw" ] && [ "$(sha256sum < c2.img)" = "$raw" ]; expect $? "D1: neither copy was changed"
+  rm -f c1.img c2.img
+}
+if [ "$ONLY" = d1 ]; then
+  echo "== D1 $(date -u +%T)"
+  gzip -dc "$B.img.gz" > img.raw
+  cp "$VARS" vars.fd
+  case_d1
+  rm -f img.raw
+  echo "== end $(date -u +%T): $FAILS failed"
+  [ $FAILS = 0 ] && echo "ALL PASSED" || echo "FAILED: $FAILS"
+  exit 0
+fi
+
 # ---- A
 echo "== A $(date -u +%T)"
 vm a kernel "hadestest=a systemd.mask=udevil-mount@.service"
@@ -241,11 +305,11 @@ wait_vm a 1200
 L=a.log
 grep -q '^== done' $L; expect $? "A: every command ran ($(tail -n 1 $L))"
 out_of $L ' list' | grep -A3 '^/dev/sda' | grep -q 'can be written'; expect $? "A: the list offers the USB drive"
-out_of $L ' list' | grep -A3 '^/dev/vda' | grep -q 'Not written: This Linux system uses it'; expect $? "A: the list does not offer the disk of the system, and says why"
-[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'cannot be written. This Linux system uses it'; expect $? "A: a write to the disk of the system is refused"
+out_of $L ' list' | grep -A3 '^/dev/vda' | grep -q 'Not written: This Linux system starts from it'; expect $? "A: the list does not offer the disk of the system, and says why"
+[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'cannot be written. This Linux system starts from it'; expect $? "A: a write to the disk of the system is refused"
 [ "$(rc_of $L 'to /dev/vdb')" = 1 ] && has $L 'to /dev/vdb' 'cannot be written'; expect $? "A: a write to the disk of the image is refused"
 [ "$(rc_of $L "sdx")" = 1 ] && has $L "sdx" 'Cancelled. Nothing was written.'; expect $? "A: a write with the wrong name typed is cancelled"
-has $L "CONTINUE\nsda" 'Nothing signed by LibreELEC Hades vouches for it'; expect $? "A: the image of a build of one's own is said to be unsigned, and asked about"
+has $L "CONTINUE\nsda" 'Nothing signed by LibreELEC Hades vouches for this file'; expect $? "A: the image of a build of one's own is said to be unsigned, and asked about"
 [ "$(rc_of $L "CONTINUE\nsda")" = 0 ] && has $L "CONTINUE\nsda" 'written and read back, identical'; expect $? "A: the image is written to the USB drive and read back by the installer"
 out_of $L 'ids_check' > a-ids.log
 grep -q '^ALL PASSED' a-ids.log; expect $? "A: what the drive holds, read in the system with the caches dropped, has identifiers of its own and nothing else differs from the image (ids_check.py: $(grep -c '^PASS' a-ids.log) passed, $(grep -c '^FAIL' a-ids.log) failed; $(grep '^sda: disk' a-ids.log))"
@@ -292,22 +356,7 @@ d=$(out_of $L 'diag-files' | grep -E '[0-9]+ (initcall_debug|log_buf_len)=' | tr
 echo "== D $(date -u +%T)"
 python3 -I "$HERE/ids_check.py" --ids img.raw usb-a.img usb.img > d-ids.log 2>&1
 grep -q '^ALL PASSED' d-ids.log; expect $? "D: the drives of A and of C have identifiers of their own, not the image's nor each other's"
-cp --sparse=always img.raw c1.img
-cp --sparse=always img.raw c2.img
-raw=$(sha256sum < img.raw)
-DRIVES="c1.img c2.img" vm d1 firmware
-sleep 150
-if pgrep -f "$R/d1-qm.sock" > /dev/null; then
-  mon d1 "screendump $R/d1.ppm"
-  mon d1 "sendkey ret"
-  wait_end d1 90; ended=$?
-  pgrep -f "$R/d1-qm.sock" > /dev/null && quit_vm d1
-  [ $ended = 0 ]; expect $? "D1: two copies of the image: the start stops (after 150 s it waits, and Enter turns the computer off: hades_stop; its screen in d1.ppm)"
-else
-  fail "D1: two copies of the image: the start went on, or ended, by itself within 150 s"
-fi
-[ "$(sha256sum < c1.img)" = "$raw" ] && [ "$(sha256sum < c2.img)" = "$raw" ]; expect $? "D1: neither copy was changed"
-rm -f c1.img c2.img
+case_d1
 pa=$(field usb-a.img 2 size) pc=$(field usb.img 2 size) sc=$(sha256sum < usb.img)
 DRIVES="usb-a.img usb.img" vm d2 firmware
 wait_end d2 400 || { quit_vm d2; fail "D2: the drive of A did not restart within 400 s"; }
@@ -318,6 +367,48 @@ DRIVES="usb.img usb-a.img" vm d3 firmware
 wait_end d3 400 || { quit_vm d3; fail "D3: the drive of C did not restart within 400 s"; }
 resized usb.img "$pc" d3-check.log; expect $? "D3: the drive of C started first (its first start, ${TOOK} s): its storage fills the drive: $(head -n 1 d3-check.log)"
 [ "$(sha256sum < usb-a.img)" = "$sa" ]; expect $? "D3: the drive of A was not touched"
+
+# ---- E
+echo "== E $(date -u +%T)"
+cp --sparse=always usb.img e-copy1.img
+cp --sparse=always usb.img e-copy2.img
+truncate -s 1G e-4kn.img
+sc=$(sha256sum < usb.img) s4=$(sha256sum < e-4kn.img)
+# swap <text of the question> <device out> <file in> <name of the device in>: once the installer has asked the
+# question, the drive out of the VM and the file in, with the same serial number (QEMU makes one from the port, and
+# the port of a drive put in is another); 1 when the question did not come
+swap() {
+  local t0
+  t0=$(date +%s)
+  until tr -d '\r' < "$R/e-sh.log" | grep -q -F -- "$1"; do
+    pgrep -f "$R/e-qm.sock" > /dev/null && [ $(( $(date +%s) - t0 )) -lt 600 ] || return 1
+    sleep 1
+  done
+  mon e "device_del $2"
+  sleep 5
+  mon e "drive_add 0 if=none,id=$4,file=$R/$3,format=raw"
+  mon e "device_add usb-storage,bus=ehci.0,drive=$4,id=$4,serial=HADESUSB0001"
+}
+DRIVES="usb.img:serial=HADESUSB0001 e-4kn.img:logical_block_size=4096,physical_block_size=4096" vm e kernel "hadestest=e systemd.mask=udevil-mount@.service"
+swap 'to copy the update to the drive:' stick0 e-copy1.img copy1; q1=$?
+swap 'to erase it and write the image:' copy1 e-copy2.img copy2; q2=$?
+wait_vm e 1200
+L=e.log
+grep -q '^== done' $L; expect $? "E: every command ran ($(tail -n 1 $L))"
+k=$(out_of $L '4kn-list' | sed -n 's/^4kn //p')
+[ -n "$k" ] && out_of $L '4kn-list' | grep -q 'Its sectors are 4096 bytes long'; expect $? "E: the list does not offer the drive whose sectors are of 4096 bytes ($k), and says why ($(grep -E '^sd[a-z]+ ' $L | tr '\n' ' '))"
+[ "$(rc_of $L '4kn-write')" = 1 ] && has $L '4kn-write' "cannot be written. Its sectors are 4096 bytes long"; expect $? "E: a write to the drive of sectors of 4096 bytes is refused, with why"
+[ "$(rc_of $L '4kn-update')" = 1 ] && has $L '4kn-update' "cannot be updated. Its sectors are 4096 bytes long"; expect $? "E: an update of it is refused, with why"
+[ "$(sha256sum < e-4kn.img)" = "$s4" ]; expect $? "E: the drive of sectors of 4096 bytes was not touched"
+# (the same name, sda or another, with another sequence number: "swapped: <name> <before> -> <after> (device ...)")
+swapped() { out_of $L "$1" | awk '$1 == "swapped:" && $3 != "" && $5 != "" && $3 != $5 { print; ok = 1 } END { exit !ok }'; }
+[ $q1 = 0 ] && [ "$(rc_of $L 'swap-update')" = 1 ] && has $L 'swap-update' 'The drive changed while it was being prepared. Nothing was written: start again.' && swapped swap-update > /dev/null
+expect $? "E: an update whose drive was taken out at its question and a copy of it, byte for byte, put in its place under the same name stops, and says so ($(out_of $L swap-update | grep '^swapped:'))"
+[ "$(sha256sum < e-copy1.img)" = "$sc" ]; expect $? "E: the copy was not touched"
+[ $q2 = 0 ] && [ "$(rc_of $L 'swap-write')" = 1 ] && has $L 'swap-write' 'The drive changed while it was being prepared. Nothing was written: start again.' && swapped swap-write > /dev/null
+expect $? "E: the same with a write: it stops before anything is written, and says so ($(out_of $L swap-write | grep '^swapped:'))"
+[ "$(sha256sum < e-copy2.img)" = "$sc" ]; expect $? "E: the second copy was not touched"
+rm -f e-copy1.img e-copy2.img e-4kn.img
 echo "== end $(date -u +%T): $FAILS failed"
 rm -f vm.img usb.img usb-a.img img.raw data.img
 [ $FAILS = 0 ] && echo "ALL PASSED" || echo "FAILED: $FAILS"

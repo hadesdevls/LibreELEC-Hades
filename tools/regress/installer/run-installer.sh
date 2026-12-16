@@ -12,7 +12,9 @@
 #            vectors of the installer for Windows, the policy of the root keys and the list of releases, the update file
 #            placed in the storage of a drive, the disks that may be written (a disk inside the PC: what this system
 #            uses of it, its serial number, its confirmation, and what is written to it as the installer for Windows
-#            writes it), the write itself into a file, the download; forget and boot-next on a folder of EFI variables;
+#            writes it), the write itself into a file, only from the image file that was checked and only to the
+#            drive that was confirmed (an update too), never to a disk of sectors of 4096 bytes, the download and a
+#            policy of the channel published in part; forget and boot-next on a folder of EFI variables;
 #            Secure Boot with the vectors of the installer for Windows and of sbsign 0.9.4 (the key, its certificate, the
 #            Authenticode signature, the request to shim, the immutable EFI variables, the system partition and the key
 #            slot of a write, read in passes; the check of an update) and the secret of the drive in the kernel's order
@@ -29,9 +31,12 @@
 #            the form of MokNew, the immutable flag put back; inside-*: a check of a disk inside the PC, or of what is
 #            written to it; forget-*, boot-*: the list of the drives of the PC, and the entry that it starts next;
 #            open-*: why a drive cannot be opened to be written; reason-*: a reason in English put back into what is
-#            said)
+#            said; image-*, update-by-name: the file that was checked; same-disk-*, update-again-*, mount-*,
+#            sb-update-device: the drive that was confirmed; sector-*: a disk of sectors of 4096 bytes; policy-half*:
+#            a policy published in part)
 # The installer writes nothing outside the folder of its self-test, and the tests no drive. In QEMU against an image
-# (installer_qemu.sh, not a stage): it writes a USB drive that is then started, and updates it.
+# (installer_qemu.sh, not a stage): it writes a USB drive that is then started, and updates it; and it refuses a drive
+# of sectors of 4096 bytes, and a drive put in the place of the one that was confirmed.
 # usage: run-installer.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Writes only under $REGRESS_WORK/installer.
 set -uo pipefail
