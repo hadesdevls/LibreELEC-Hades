@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 09:33:48 +0000
+Subject: [PATCH] ACPICA: a method that a table calls while it loads fails, the
+ load goes on
+
+ACPICA runs the code of a table while it loads it, and an error of that
+code does not stop the load: acpi_ps_parse_loop() and acpi_ps_complete_op()
+skip the op that failed and go on ("One runtime error during the table load
+should not cause the entire table to not be loaded"). An error in a method
+that this code calls is not treated the same way. acpi_ps_parse_aml()
+aborts the method, returns to the walk of the table with the error, does
+not restart it, and the error ends the load: acpi_ns_load_table() then
+deletes every object of the table. For a DSDT that leaves the namespace
+almost empty, without the PCI host bridge or any device below it.
+
+The HONOR MagicBook Pro 14 of 2025 (FMB-P, Core Ultra 5 225H, BIOS up to
+1.16) is a case of it. Its DSDT calls GNUM() in the body of Device (NFC0),
+GNUM() calls GINF(), and GINF() fails on an Index() of a package:
+
+  ACPI Error: No pointer back to namespace node in package
+  ACPI Error: AE_AML_INTERNAL, While resolving operands for [Index]
+  ACPI Error: Aborting method \_SB.GINF due to previous error (AE_AML_INTERNAL)
+  ACPI Error: Aborting method \_SB.GNUM due to previous error (AE_AML_INTERNAL)
+  ACPI Error: AE_AML_INTERNAL, [DSDT] table load failed
+
+followed by a cascade of unresolved symbols, no PCI interrupt routing, the
+LPSS devices failing to probe and, on some kernels, no USB controllers or
+no NVMe drive. LibreELEC Hades issue #35 is very likely this laptop. BIOS
+1.17 moved the call into NFC0._CRS; the earlier versions are what many of
+these laptops still run.
+
+When a method called from the walk of a table fails with an AML exception,
+AE_NOT_FOUND or AE_ALREADY_EXISTS (the errors that the load already goes
+past when the code of the table itself raises them), restart that walk
+without a return value. The op that called the method then fails with
+AE_AML_NO_RETURN_VALUE, as with a method that returns nothing, and is
+skipped as before; the rest of the table loads. The methods themselves are
+aborted as always, and a call made while the predicate of an If or a While
+at that level is evaluated still ends the load, exactly as before, since
+there is no value to choose the branch. A line says when it happens:
+
+  ACPI Warning: Hades: ignoring AE_AML_INTERNAL of a method called while
+  the table loads, continuing table load
+
+This is a workaround, so it follows the others of the interpreter: on
+unless acpi=strict, which keeps the old behaviour. It only acts where a
+table load would otherwise fail.
+
+Tested in QEMU with two SSDTs built for it. In the first, a method called
+in the body of a device through another method fails with
+AE_AML_DIVIDE_BY_ZERO: without this patch the SSDT is dropped and none of
+its three devices exist; with it the three exist, the device whose body
+has the call keeps the object after it (_UID), and with acpi=strict the
+SSDT is dropped as before. In the second the same call is the predicate of
+an If: it is dropped with the same error as without this patch.
+---
+ drivers/acpi/acpica/psparse.c | 33 +++++++++++++++++++++++++++++++++
+ drivers/acpi/bus.c            |  4 +++-
+ include/acpi/acpixf.h         |  8 ++++++++
+ 3 files changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/acpi/acpica/psparse.c b/drivers/acpi/acpica/psparse.c
+index 42ec8ab..b964da0 100644
+--- a/drivers/acpi/acpica/psparse.c
++++ b/drivers/acpi/acpica/psparse.c
+@@ -654,6 +654,39 @@ acpi_status acpi_ps_parse_aml(struct acpi_walk_state *walk_state)
+ 							 return_desc);
+ 				acpi_ds_clear_implicit_return
+ 				    (previous_walk_state);
++
++				/*
++				 * A method that the code of a table calls while the table
++				 * loads has failed. An error of that code itself is ignored
++				 * and the load goes on (acpi_ps_parse_loop() and
++				 * acpi_ps_complete_op()), so ignore this one the same way:
++				 * restart the caller without a return value. The op that
++				 * called the method then fails too (AE_AML_NO_RETURN_VALUE)
++				 * and is skipped like any other failed op of that code.
++				 * Otherwise one failed method drops the whole table, and
++				 * with a DSDT every device that it describes. A call made
++				 * while the predicate of an If or a While is evaluated still
++				 * ends the load: there is no value to choose the branch.
++				 */
++				if (acpi_gbl_load_past_method_errors &&
++				    (walk_state->parse_flags & ACPI_PARSE_MODULE_LEVEL) &&
++				    !(walk_state->control_state &&
++				      walk_state->control_state->common.state ==
++				      ACPI_CONTROL_PREDICATE_EXECUTING) &&
++				    (ACPI_AML_EXCEPTION(status) ||
++				     status == AE_ALREADY_EXISTS ||
++				     status == AE_NOT_FOUND)) {
++					ACPI_WARNING((AE_INFO,
++						      "Hades: ignoring %s of a method called while the table loads, continuing table load",
++						      acpi_format_exception(status)));
++					status =
++					    acpi_ds_restart_control_method(walk_state,
++									   NULL);
++					if (ACPI_SUCCESS(status)) {
++						walk_state->walk_type |=
++						    ACPI_WALK_METHOD_RESTART;
++					}
++				}
+ 			}
+ 		}
+ 
+diff --git a/drivers/acpi/bus.c b/drivers/acpi/bus.c
+index 1d6867d..3d1df5d 100644
+--- a/drivers/acpi/bus.c
++++ b/drivers/acpi/bus.c
+@@ -1256,8 +1256,10 @@ void __init acpi_early_init(void)
+ 	pr_info("Core revision %08x\n", ACPI_CA_VERSION);
+ 
+ 	/* enable workarounds, unless strict ACPI spec. compliance */
+-	if (!acpi_strict)
++	if (!acpi_strict) {
+ 		acpi_gbl_enable_interpreter_slack = TRUE;
++		acpi_gbl_load_past_method_errors = TRUE;
++	}
+ 
+ 	acpi_permanent_mmap = true;
+ 
+diff --git a/include/acpi/acpixf.h b/include/acpi/acpixf.h
+index 9557462..be75f9f 100644
+--- a/include/acpi/acpixf.h
++++ b/include/acpi/acpixf.h
+@@ -236,6 +236,14 @@ ACPI_INIT_GLOBAL(u32, acpi_gbl_max_loop_iterations, ACPI_MAX_LOOP_TIMEOUT);
+  */
+ ACPI_INIT_GLOBAL(u8, acpi_gbl_ignore_package_resolution_errors, FALSE);
+ 
++/*
++ * Optionally go on loading a table when a method that its code calls during
++ * the load fails with an AML exception, AE_NOT_FOUND or AE_ALREADY_EXISTS,
++ * as an error of that code itself does not stop the load either. The op that
++ * called the method is skipped. Otherwise such an error drops the table.
++ */
++ACPI_INIT_GLOBAL(u8, acpi_gbl_load_past_method_errors, FALSE);
++
+ /*
+  * This mechanism is used to trace a specified AML method. The method is
+  * traced each time it is executed.
+-- 
+2.53.0
+
