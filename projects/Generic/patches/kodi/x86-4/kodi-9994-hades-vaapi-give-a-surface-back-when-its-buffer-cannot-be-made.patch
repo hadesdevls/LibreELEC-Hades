@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:58:13 +0000
+Subject: [PATCH] [Hades][VAAPI] Give a surface back when its buffer cannot be
+ made
+
+CDecoder::FFGetBuffer() takes a surface from the pool and marks it as
+used for reference (CVideoSurfaces::GetFree()), then wraps it in an
+AVBufferRef whose release gives it back. Where av_buffer_create()
+failed it returned -1 with the surface still marked: nothing gave it
+back, and the pool was one surface smaller for the rest of the stream,
+until the decoder ran out of them.
+
+Give it back as FFReleaseBuffer() does, and leave no surface in the
+frame that FFmpeg is told it did not get.
+---
+ xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index a9fb3c2658226427c3be5f9c5d095e722cc561a8..d5f3b0e3ca590a24d1d121cb8727d0a6d87d1c7c 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -1094,6 +1094,10 @@ int CDecoder::FFGetBuffer(AVCodecContext *avctx, AVFrame *pic, int flags)
+   if (!buffer)
+   {
+     CLog::Log(LOGERROR, "VAAPI::{} - error creating buffer", __FUNCTION__);
++    // Hades: the surface was taken from the pool for this picture (GetFree()): it goes back, or
++    // the pool is one surface smaller for the rest of the stream
++    va->m_videoSurfaces.ClearReference(surf);
++    pic->data[0] = pic->data[3] = nullptr;
+     return -1;
+   }
+   pic->buf[0] = buffer;
