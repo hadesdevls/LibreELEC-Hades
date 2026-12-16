@@ -47,7 +47,7 @@ HDR10+ is named in this build only as a format: the metadata that it reads from 
 - Changes of this project to other packages of LibreELEC (default settings, scripts and recipes), each one in the tree with its reason.
 - Everything else comes from LibreELEC unchanged, each package under its own license.
 
-Each patch of this build says in its header where it comes from, what it does and why, but for sixteen files of CroqueMr's fork, kept as the fork published them, without a description of their own: `linux-9901` to `linux-9909` (Intel graphics), `ffmpeg-9900-00` to `ffmpeg-9900-02`, `libplacebo-9900-0`, `libplacebo-9910-2`, `libplacebo-9910-6-centered-lanczos`, and `kodi-9013`, the fork's `kodi-9990-native-dv`, whose header has no description beyond a subject line that names it (with `tools/dvbridge/PROVENANCE.json`). Their changes are the fork's, under the license of the files that they change.
+Each patch of this build says in its header where it comes from, what it does and why, but for fifteen files of CroqueMr's fork, kept as the fork published them, without a description of their own: `linux-9901` to `linux-9909` (Intel graphics), `ffmpeg-9900-00` and `ffmpeg-9900-02`, `libplacebo-9900-0`, `libplacebo-9910-2`, `libplacebo-9910-6-centered-lanczos`, and `kodi-9013`, the fork's `kodi-9990-native-dv`, whose header has no description beyond a subject line that names it (with `tools/dvbridge/PROVENANCE.json`). Their changes are the fork's, under the license of the files that they change.
 
 ## Licenses
 
