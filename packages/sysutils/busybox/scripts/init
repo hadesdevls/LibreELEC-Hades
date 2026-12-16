@@ -360,7 +360,9 @@ update_bootloader() {
 # the same: a write error, a full disk, a short write, a read-back that differs or a power cut left a KERNEL or a SYSTEM
 # cut short and no system to start. hades_update_flash, for a kernel in a file (x86):
 #   - first keeps a copy of KERNEL and SYSTEM of before in the storage ($HADES_FLASH_OLD), read back from the disk; when
-#     the storage has no room for it, nothing is touched and the screen says how much room is missing;
+#     the storage has no room for it, nothing is touched and the screen says how much room is missing. With Secure Boot
+#     the copy of KERNEL is kept without its signature (hades_roll_strip), and going back signs it again, only with the
+#     yes of a person at the computer (hades_update_restore);
 #   - then writes $HADES_FLASH_JOURNAL on the boot partition, with the MD5 of the files of before, and removes it once
 #     the new ones are in place and right: a start that finds it (a power cut in between) puts the files of before back
 #     before it mounts the system (hades_update_recover);
@@ -447,15 +449,197 @@ hades_flash_write() {
   return 1
 }
 
+# A line of the journal of hades_update_flash: the MD5 that it gives a file (KERNEL and SYSTEM of before; KERNEL-COPY,
+# the copy of KERNEL in the storage; NEW-KERNEL and NEW-SYSTEM, as the update writes them), or the release of before
+# (RELEASE, printable ASCII). The journal of an update by an init of before 2.0 has only KERNEL and SYSTEM.
+hades_roll_journal() {
+  if [ "$1" = RELEASE ]; then
+    awk '$1 == "RELEASE" { sub(/^RELEASE /, ""); gsub(/[^ -~]/, ""); print substr($0, 1, 64); exit }' "$HADES_FLASH_JOURNAL" 2>/dev/null
+  else
+    awk -v k="$1" '$1 == k && NF == 2 && length($2) == 32 && $2 !~ /[^0-9a-f]/ { print $2; exit }' "$HADES_FLASH_JOURNAL" 2>/dev/null
+  fi
+}
+
+# The end of an update whose KERNEL and SYSTEM are the new ones, read back: the journal goes, the .md5 files of the
+# update go next to them (not needed to start; as LibreELEC), and the boot partition is read-only again
+hades_update_done() {
+  rm -f "$HADES_FLASH_JOURNAL"
+  sync
+  cp "$UPDATE_DIR/${UPDATE_KERNEL}.md5" "/flash/${IMAGE_KERNEL}.md5" 2>/dev/null
+  cp "$UPDATE_DIR/${UPDATE_SYSTEM}.md5" "/flash/${IMAGE_SYSTEM}.md5" 2>/dev/null
+  sync
+  if [ "${disk%%=*}" != "FILE" ]; then
+    mount -o remount,ro /flash
+  fi
+  hades_update_say "KERNEL and SYSTEM are the new ones, read back from the disk"
+}
+
+# With Secure Boot, the copy of the kernel of before that hades_update_flash keeps in the storage is made without its
+# signature (hades-sb-sign strip, by the system that runs, /flash bound into it read-only): a kernel of before signed
+# for this computer is never in the storage, not even in the blocks that the copy leaves free once it is deleted, where
+# what runs after the seal could read it and give it to shim in place of the kernel of today. Checked: no signature
+# left, and the same Authenticode hash as the kernel. Prints the MD5 of the copy as the disk holds it; nothing when it
+# could not be made.
+hades_roll_strip() { # the kernel, the copy
+  local sign=/usr/lib/hades-secureboot/hades-sb-sign d=/tmp/hades-roll-strip h c
+  rm -rf "$2" $d
+  mkdir -p $d || return 0
+  if [ -x "/sysroot$sign" ] && [ -x /sysroot/usr/bin/python3 ] && mount --bind /flash /sysroot/flash; then
+    hades_in_sysroot $d/log /usr/bin/python3 -I $sign strip --in "$1" --out "$2" &&
+      hades_in_sysroot $d/hash /usr/bin/python3 -I $sign hash --in "$1" &&
+      { hades_in_sysroot $d/check /usr/bin/python3 -I $sign check --in "$2"; true; }
+    umount /sysroot/flash
+    h=$(awk 'NF == 1 && length($1) == 64 { print $1 }' $d/hash 2>/dev/null)
+    c=$(sed -n "s|^$2: Authenticode sha256 \([0-9a-f]*\), 0 signature(s)\$|\1|p" $d/check 2>/dev/null)
+    if [ -n "$h" ] && [ "$h" = "$c" ]; then
+      hades_md5_of "$2"
+    else
+      hades_sb_say "the copy of the kernel of before could not be made without its signature: $(tail -n 1 $d/log 2>/dev/null)"
+      rm -f "$2"
+    fi
+  fi
+  rm -rf $d
+}
+
+# Going back to the system of before, with Secure Boot, where KERNEL is no longer the one of before (hades_update_restore):
+# its kernel has to be signed for this computer again. Asked of a person at the computer (hades_confirm older, with the
+# release of before: the power button or the code), by the programs of the system on the boot partition (the new one,
+# which an update writes whole before its kernel, and which the journal names), and only after a yes the copy of the
+# kernel of before, as the journal names it, is signed with the key of the slot and the certificate of the boot
+# partition as they are now, into the memory ($HADES_ROLL_DIR), never the storage (a copy that an init of before 2.0
+# made keeps its signature: it is taken away first, there too); then checked: one signature, by that certificate, over
+# the same Authenticode hash as the copy. 0: $HADES_ROLL_DIR/KERNEL is it; 1: not (no yes, nothing to sign with, or a
+# check that failed: said in the kernel log)
+HADES_ROLL_DIR=/tmp/hades-roll
+hades_roll_sign() { # MD5 of the copy, release of before, MD5 of the new SYSTEM
+  local sign=/usr/lib/hades-secureboot/hades-sb-sign d=$HADES_ROLL_DIR mine="" m bound="" rc=1 h1 h2 in
+  rm -rf $d
+  mkdir -p $d/tmp || return 1
+  if [ "$(hades_md5_of "$HADES_FLASH_OLD/KERNEL")" != "$1" ]; then
+    hades_sb_say "going back: the copy of the kernel of before is not the one that the journal names"
+    return 1
+  fi
+  if [ "$(hades_sb_slot_state)" != key ] || ! cp /flash/HADES-SB.CER $d/cert.der; then
+    hades_sb_say "going back: the key of this computer, or its certificate, is not there to sign the kernel of before"
+    return 1
+  fi
+  if ! mountpoint -q /sysroot; then
+    if [ -n "$3" ] && [ "$(hades_md5_of "/flash/$IMAGE_SYSTEM")" != "$3" ]; then
+      hades_sb_say "going back: the system on the boot partition is not the one that the update wrote"
+      return 1
+    fi
+    mount -o ro,loop "/flash/$IMAGE_SYSTEM" /sysroot || return 1
+    mine=yes
+  fi
+  if [ -x "/sysroot$sign" ] && [ -x /sysroot/usr/bin/python3 ] && [ -f /sysroot/usr/lib/libreelec/hades-confirm ]; then
+    if hades_confirm older "$2"; then
+      for m in dev proc tmp storage; do
+        mount --bind /$m /sysroot/$m && bound="$m $bound"
+      done
+      in="$HADES_FLASH_OLD/KERNEL"
+      hades_system /usr/bin/python3 -I $sign check --in "$in" >$d/check 2>&1
+      if ! grep -q "^$in: Authenticode sha256 [0-9a-f]*, 0 signature(s)\$" $d/check; then
+        in=$d/KERNEL.in
+        hades_system TMPDIR=$d/tmp /usr/bin/python3 -I $sign strip --in "$HADES_FLASH_OLD/KERNEL" --out $in >>$d/log 2>&1 ||
+          in=""
+      fi
+      [ -n "$in" ] &&
+        hades_system TMPDIR=$d/tmp /usr/bin/python3 -I $sign sign --key "$HADES_SB_SLOT" --cert $d/cert.der \
+          --in "$in" --out $d/KERNEL >>$d/log 2>&1 &&
+        hades_system /usr/bin/python3 -I $sign verify --cert $d/cert.der --in $d/KERNEL >>$d/log 2>&1 &&
+        h1=$(hades_system /usr/bin/python3 -I $sign hash --in "$HADES_FLASH_OLD/KERNEL" 2>>$d/log) &&
+        h2=$(hades_system /usr/bin/python3 -I $sign hash --in $d/KERNEL 2>>$d/log) &&
+        [ -n "$h1" ] && [ "$h1" = "$h2" ] && rc=0
+      for m in $bound; do
+        umount /sysroot/$m 2>/dev/null
+      done
+      if [ $rc = 0 ]; then
+        hades_sb_say "going back: the kernel of before is signed for this computer again, allowed at the computer"
+      else
+        hades_sb_say "going back: the kernel of before could not be signed: $(tail -n 1 $d/log 2>/dev/null)"
+      fi
+    else
+      hades_sb_say "going back to the system of before was not allowed at the computer: the new system stays"
+    fi
+  else
+    hades_sb_say "going back: the system on the boot partition has nothing to ask or to sign with"
+  fi
+  [ -n "$mine" ] && umount /sysroot
+  return $rc
+}
+
+# The new system kept, as the update wrote it: SYSTEM and KERNEL with the MD5 that the journal gives them, each written
+# again from the update where it is not (its SYSTEM, the kernel that hades_sb_update signed) and read back; then the
+# update ends (hades_update_done). A journal of before 2.0 gives neither MD5: in hades_update_recover, KERNEL is then
+# the new one (it runs), and SYSTEM was written whole before it. 0: so
+HADES_ROLL_RECOVER=""
+hades_roll_forward() { # MD5 of the new KERNEL, of the new SYSTEM
+  local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" ksrc="$HADES_SB_DIR/KERNEL.signed" try ok
+  if [ -z "$1" ] || [ -z "$2" ]; then
+    [ "$HADES_ROLL_RECOVER" = yes ] || return 1
+  else
+    if [ "$(hades_md5_of "$s")" != "$2" ]; then
+      ok=0
+      if [ "$(hades_md5_of "$UPDATE_DIR/$UPDATE_SYSTEM")" = "$2" ]; then
+        for try in 1 2; do
+          hades_flash_write "$UPDATE_DIR/$UPDATE_SYSTEM" "$s" "$2" "Updating System    " && { ok=1; break; }
+        done
+      fi
+      [ $ok = 1 ] || return 1
+    fi
+    if [ "$(hades_md5_of "$k")" != "$1" ]; then
+      ok=0
+      if [ -n "$HADES_SB_DIR" ] && [ "$(hades_md5_of "$ksrc")" = "$1" ]; then
+        for try in 1 2; do
+          if hades_flash_write "$ksrc" "$k.new" "$1" "Updating Kernel (signed for Secure Boot) " &&
+             mv -f "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$1" ]; then
+            ok=1
+            break
+          fi
+          rm -f "$k.new"
+        done
+      fi
+      [ $ok = 1 ] || return 1
+    fi
+  fi
+  hades_update_done
+  return 0
+}
+
 # The files of before back in their place, from the copy in the storage, as the journal names them. 0: the boot
-# partition holds the system of before again, and the journal is gone
+# partition holds the system of before again, and the journal is gone (HADES_ROLL_KERNEL=yes where KERNEL was written
+# back); 4: the new system stays, as the update wrote it, and the journal is gone (with Secure Boot, where going back was
+# not allowed at the computer: hades_roll_sign, hades_roll_forward); 1: neither
+HADES_ROLL_KERNEL=""
 hades_update_restore() {
-  local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" old_k old_s ok=1 try
-  old_k=$(awk '$1 == "KERNEL" { print $2 }' "$HADES_FLASH_JOURNAL" 2>/dev/null)
-  old_s=$(awk '$1 == "SYSTEM" { print $2 }' "$HADES_FLASH_JOURNAL" 2>/dev/null)
+  local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" old_k old_s copy_k new_k new_s rel src want ok=1 try
+  old_k=$(hades_roll_journal KERNEL)
+  old_s=$(hades_roll_journal SYSTEM)
+  copy_k=$(hades_roll_journal KERNEL-COPY)
+  new_k=$(hades_roll_journal NEW-KERNEL)
+  new_s=$(hades_roll_journal NEW-SYSTEM)
+  rel=$(hades_roll_journal RELEASE)
   [ -n "$old_k" ] && [ -n "$old_s" ] || return 1
+  HADES_ROLL_KERNEL=""
+  src="$HADES_FLASH_OLD/KERNEL" want=$old_k
   mount -o remount,rw /flash
   rm -f "$k.new"
+  # (with Secure Boot, a kernel of before goes back only signed again, with a yes at the computer; a journal of before
+  # 2.0 names no copy: its copy is the kernel as it was)
+  if hades_sb_installed && [ "$(hades_md5_of "$k")" != "$old_k" ]; then
+    if hades_roll_sign "${copy_k:-$old_k}" "${rel:-LibreELEC Hades}" "$new_s"; then
+      src=$HADES_ROLL_DIR/KERNEL
+      want=$(hades_md5_of "$src")
+    else
+      rm -rf $HADES_ROLL_DIR
+      hades_roll_forward "$new_k" "$new_s" && return 4
+      sync
+      if [ "${disk%%=*}" != "FILE" ]; then
+        mount -o remount,ro /flash
+      fi
+      return 1
+    fi
+  fi
   if [ "$(hades_md5_of "$s")" != "$old_s" ]; then
     ok=0
     for try in 1 2; do
@@ -465,14 +649,16 @@ hades_update_restore() {
   if [ $ok = 1 ] && [ "$(hades_md5_of "$k")" != "$old_k" ]; then
     ok=0
     for try in 1 2; do
-      if hades_flash_write "$HADES_FLASH_OLD/KERNEL" "$k.new" "$old_k" "Putting back Kernel" &&
-         mv -f "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$old_k" ]; then
+      if [ -n "$want" ] && hades_flash_write "$src" "$k.new" "$want" "Putting back Kernel" &&
+         mv -f "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
         ok=1
+        HADES_ROLL_KERNEL=yes
         break
       fi
       rm -f "$k.new"
     done
   fi
+  rm -rf $HADES_ROLL_DIR
   [ $ok = 1 ] && rm -f "$HADES_FLASH_JOURNAL"
   sync
   if [ "${disk%%=*}" != "FILE" ]; then
@@ -485,7 +671,7 @@ hades_update_restore() {
 # has to start again, from them); 3: they could not be put back (the copy and the journal stay, for the next start)
 hades_update_flash() {
   local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" ksrc="$UPDATE_DIR/$UPDATE_KERNEL" ssrc="$UPDATE_DIR/$UPDATE_SYSTEM"
-  local old_k old_s new_k new_s need free
+  local old_k old_s new_k new_s need free copy_k write_k rel
 
   StartProgress spinner "Reading the files of before and of the update... "
     new_k=$(hades_md5_of "$ksrc")
@@ -513,11 +699,23 @@ hades_update_flash() {
     return 1
   fi
 
+  # (the KERNEL that is written: with Secure Boot the one that hades_sb_update signed; and the release of before, for the
+  # question of hades_roll_sign)
+  write_k=$new_k
+  [ -n "$HADES_SB_DIR" ] && write_k=$(hades_md5_of "$HADES_SB_DIR/KERNEL.signed")
+  rel=$(awk '/^PRETTY_NAME=/ { v = substr($0, 13); gsub(/"/, "", v); gsub(/[^ -~]/, "", v); print substr(v, 1, 64); exit }' \
+    /sysroot/etc/os-release 2>/dev/null)
   rm -rf "$HADES_FLASH_OLD"
   mkdir -p "$HADES_FLASH_OLD"
   StartProgress spinner "Keeping a copy of the system of before... "
-  if ! cp "$k" "$HADES_FLASH_OLD/KERNEL" || ! cp "$s" "$HADES_FLASH_OLD/SYSTEM" ||
-     [ "$(hades_md5_of "$HADES_FLASH_OLD/KERNEL")" != "$old_k" ] || [ "$(hades_md5_of "$HADES_FLASH_OLD/SYSTEM")" != "$old_s" ]; then
+  if [ -n "$HADES_SB_DIR" ]; then
+    copy_k=$(hades_roll_strip "$k" "$HADES_FLASH_OLD/KERNEL")
+  else
+    copy_k=$old_k
+    cp "$k" "$HADES_FLASH_OLD/KERNEL" || copy_k=""
+  fi
+  if [ -z "$copy_k" ] || [ -z "$write_k" ] || ! cp "$s" "$HADES_FLASH_OLD/SYSTEM" ||
+     [ "$(hades_md5_of "$HADES_FLASH_OLD/KERNEL")" != "$copy_k" ] || [ "$(hades_md5_of "$HADES_FLASH_OLD/SYSTEM")" != "$old_s" ]; then
     StopProgress "FAILED"
     rm -rf "$HADES_FLASH_OLD"
     hades_update_fail other 0 "hades-update: the update was not applied: the copy of the system of before could not be made in the storage"
@@ -527,7 +725,8 @@ hades_update_flash() {
 
   mount -o remount,rw /flash
   rm -f "$HADES_FLASH_JOURNAL.new" "$k.new"
-  if ! { echo "hades-update-journal 1"; echo "KERNEL $old_k"; echo "SYSTEM $old_s"; } >"$HADES_FLASH_JOURNAL.new" ||
+  if ! { echo "hades-update-journal 2"; echo "KERNEL $old_k"; echo "SYSTEM $old_s"; echo "KERNEL-COPY $copy_k"
+         echo "NEW-KERNEL $write_k"; echo "NEW-SYSTEM $new_s"; echo "RELEASE ${rel:-LibreELEC Hades}"; } >"$HADES_FLASH_JOURNAL.new" ||
      ! sync || ! mv -f "$HADES_FLASH_JOURNAL.new" "$HADES_FLASH_JOURNAL" || ! sync; then
     rm -f "$HADES_FLASH_JOURNAL.new" "$HADES_FLASH_JOURNAL"
     [ "${disk%%=*}" != "FILE" ] && mount -o remount,ro /flash
@@ -546,25 +745,23 @@ hades_update_flash() {
         [ "$(hades_md5_of "$k")" = "$new_k" ]
     fi
     if [ $? = 0 ]; then
-      rm -f "$HADES_FLASH_JOURNAL"
-      sync
-      # (not needed to start; as LibreELEC, next to them)
-      cp "$UPDATE_DIR/${UPDATE_KERNEL}.md5" "/flash/${IMAGE_KERNEL}.md5" 2>/dev/null
-      cp "$UPDATE_DIR/${UPDATE_SYSTEM}.md5" "/flash/${IMAGE_SYSTEM}.md5" 2>/dev/null
-      sync
-      if [ "${disk%%=*}" != "FILE" ]; then
-        mount -o remount,ro /flash
-      fi
-      hades_update_say "KERNEL and SYSTEM are the new ones, read back from the disk"
+      hades_update_done
       return 0
     fi
   fi
 
   rm -f "$k.new"
-  if hades_update_restore; then
-    hades_update_fail restored 0 "hades-update: the update could not be written to the boot partition (a write error, or what was read back was not what was written). The system of before is back in place, as it was, and starts again."
-    return 2
-  fi
+  hades_update_restore
+  case $? in
+    0)
+      hades_update_fail restored 0 "hades-update: the update could not be written to the boot partition (a write error, or what was read back was not what was written). The system of before is back in place, as it was, and starts again."
+      return 2
+      ;;
+    4)
+      # (Secure Boot: going back was not allowed at the computer, and the new system is whole, signed for it)
+      return 0
+      ;;
+  esac
   hades_update_fail not-restored 0 "hades-update: the update could not be written to the boot partition, and the system of before could not be written back either: the boot partition, or the disk that holds it, does not keep what is written to it. The next start tries again."
   return 3
 }
@@ -573,21 +770,40 @@ hades_update_flash() {
 # The files of before go back in place, from the copy that the storage holds, before the system is mounted. The storage
 # is mounted for that, read-only, and unmounted again.
 hades_update_recover() {
-  local dev="${disk%%,*}" mounted=0
+  local dev="${disk%%,*}" mounted=0 rc=1
   [ -f "$HADES_FLASH_JOURNAL" ] || return 0
-  hades_update_tell "hades-update: an update was cut short while it changed the boot partition: the system of before is put back"
+  hades_update_tell "hades-update: an update was cut short while it changed the boot partition"
   case "$dev" in
     UUID=* | LABEL=* | /dev/*)
       mount -o ro,noatime "$dev" /storage 2>/dev/null && mounted=1
       ;;
   esac
-  if [ $mounted = 1 ] && [ -f "$HADES_FLASH_OLD/KERNEL" ] && [ -f "$HADES_FLASH_OLD/SYSTEM" ] && hades_update_restore; then
-    hades_update_say "the system of before is back in place"
-    hades_update_result cut-short 0 "hades-update: an update was cut short while it changed the boot partition: the system of before is back in place"
-  else
-    hades_update_fail not-restored 0 "hades-update: the system of before could not be put back (its copy in the storage cannot be read)"
+  if [ $mounted = 1 ] && [ -f "$HADES_FLASH_OLD/KERNEL" ] && [ -f "$HADES_FLASH_OLD/SYSTEM" ]; then
+    HADES_ROLL_RECOVER=yes
+    hades_update_restore
+    rc=$?
+    HADES_ROLL_RECOVER=""
   fi
+  case $rc in
+    0)
+      hades_update_say "the system of before is back in place"
+      hades_update_result cut-short 0 "hades-update: an update was cut short while it changed the boot partition: the system of before is back in place"
+      ;;
+    4)
+      HADES_ROLL_KEPT=yes
+      hades_update_tell "hades-update: the update was cut short at its very end, and going back to the system of before was not allowed at the computer: the new system stays"
+      hades_update_result cut-short 0 "hades-update: an update was cut short at its very end, and going back to the system of before was not allowed at the computer: the new system stays"
+      ;;
+    *)
+      hades_update_fail not-restored 0 "hades-update: the system of before could not be put back (its copy in the storage cannot be read)"
+      ;;
+  esac
   [ $mounted = 1 ] && umount /storage
+  # (the kernel that runs is no longer the one on the boot partition: the system of before starts from its own)
+  if [ $rc = 0 ] && [ "$HADES_ROLL_KERNEL" = yes ]; then
+    hades_update_tell "hades-update: the system of before starts again, from its own kernel"
+    do_reboot
+  fi
   return 0
 }
 
@@ -2648,9 +2864,15 @@ check_update() {
   fi
 
   if [ -d $UPDATE_DIR/.tmp ]; then
-    echo "Failed update detected - performing recovery."
-    echo ""
-    hades_update_result cut-short 0 "Failed update detected - performing recovery (an update was cut short before it changed the boot partition, and is removed)."
+    if [ "$HADES_ROLL_KEPT" = yes ]; then
+      # Hades: an update cut short at its very end whose new system stayed (hades_update_recover): its files go
+      echo "The update was cut short at its very end, and its new system stays: its files are removed."
+      echo ""
+    else
+      echo "Failed update detected - performing recovery."
+      echo ""
+      hades_update_result cut-short 0 "Failed update detected - performing recovery (an update was cut short before it changed the boot partition, and is removed)."
+    fi
     do_cleanup
     StartProgress countdown "Normal startup in 10s... " 10 "NOW"
     return 0

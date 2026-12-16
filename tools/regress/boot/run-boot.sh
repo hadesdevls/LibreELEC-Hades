@@ -214,6 +214,13 @@
 #                marked dirty, the boot sector does not hold together, a chain is broken, loops, leaves the volume or is
 #                shared, a file is longer than its chain, a folder is marked free, or the partition is mounted writable;
 #                each of its 14 mutations must fail a check
+#   sbroll       (2.0) the kernel of before that an update leaves behind, with Secure Boot (sb_roll_test.sh, with the
+#                busybox of the initramfs and the hades-sb-sign of the tree, run by the Python of the host on the GRUB
+#                of the build folder signed with a key made there): its copy in the storage kept without its signature,
+#                signed again only with a yes at the computer, into the memory, and the restart into it; without the
+#                yes the new system stays; the journal of an older init; without Secure Boot as before;
+#                hades-flash-clear run before the seal only with Secure Boot, on the boot partition mounted once and
+#                read-only, once for its files as they are; each of its 20 mutations must fail a check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -224,7 +231,7 @@
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
-#                                                              fsresize sbrenew sbkeysettings flashclear
+#                                                              fsresize sbrenew sbkeysettings flashclear sbroll
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1202,4 +1209,26 @@ stage_flashclear() {
   rg_rm "$RG_W/flash-clear" "$T"
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear" "$@"
+# (2.0) the kernel of before that an update leaves behind, with Secure Boot (sb_roll_test.sh), and its mutations
+stage_sbroll() {
+  local bb pe L v m T=$RG_W/le-sbroll I=packages/sysutils/busybox/scripts/init
+  local S=packages/sysutils/hades-secureboot/scripts/hades-sb-sign
+  bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox
+  pe=$(ls "${REGRESS_LE_BUILD:-}"/install_pkg/grub-*/usr/share/grub/bootx64.efi 2> /dev/null | sort | tail -n 1)
+  rg_le_tree "$T" $I $S
+  if [ ! -x "$bb" ] || [ -z "$pe" ] || [ ! -f "$T/$I" ] || [ ! -f "$T/$S" ]; then
+    rg_item sb-roll FAILED "no busybox of the initramfs or GRUB in the build folder, or no init or hades-sb-sign at $REGRESS_LE_REF"
+    return 1
+  fi
+  L=$RG_W/logs/sb-roll.log
+  rg_log "$L" bash "$HERE/sb_roll_test.sh" "$bb" "$T/$I" "$T/$S" "$pe" "$RG_W/sb-roll"
+  v=$(rg_pass "$L" '^sb-roll: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
+  rg_item sb-roll "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(seq 1 20); do
+    if grep -a -q "^mutation M$m caught" "$L"; then rg_item sb-roll.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
+    else rg_item sb-roll.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/sb-roll" "$T"
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll" "$@"
