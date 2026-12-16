@@ -1176,12 +1176,18 @@ hades_flash_report() {
 # screen what the kernel sees when it is not there, and in a start with DMA translation gives the USB controllers
 # passthrough if none appears (hades_usb_passthrough); so does a boot partition found that does not mount
 # (hades_mount_found), with what mount said.
+# The disks are looked at every tenth of a second (HADES_FIND_TICK), so that a start goes on as soon as they are there;
+# the waits count whole seconds as before. A boot partition that no USB disk can be taken for (hades_flash_internal: the
+# one the firmware names, on a disk of the PC) does not wait for the USB disks, nor does a storage on its disk: a USB
+# disk of films that is still spinning up then costs that start nothing.
 HADES_FLASH_DEV=""
 HADES_FLASH_ID=""
 HADES_FIND_T0=0
 HADES_STORAGE_DEV=""
 HADES_SETTLE_WAIT=10
 HADES_FIND_WHY=""
+HADES_FIND_TICK=100000
+HADES_FIND_TICKS=10
 
 # the devices whose file system carries $1 (UUID=... or LABEL=..., letters of either case), as blkid sees them
 hades_devs_with() {
@@ -1269,8 +1275,49 @@ hades_storage_choose() {
   return 2
 }
 
+# Whether the boot partition chosen (HADES_FLASH_DEV) is one that no USB disk can be taken for, so that the USB disks
+# need not be waited for: the partition that the firmware names as the one the PC started from (bootpart), on a disk of
+# the PC as the seal takes it (linux-9828: an NVMe, or a SATA or SCSI disk neither on USB nor with removable media). While
+# the system is sealed such a disk is written only in the partitions that a person made writable, each alone with its
+# PARTUUID, and its partition table not at all: none of its partitions can be made to carry that PARTUUID. A copy on a
+# USB disk that appears later is never looked at, as /flash is chosen by then. Not on a USB disk, a card, a BIOS start,
+# or where the firmware names no partition: those wait as before.
+hades_flash_internal() {
+  local d q bp
+  [ -n "$HADES_FLASH_DEV" ] || return 1
+  [ -e "$HADES_BOOT_SYS/kernel/security/hades" ] ||
+    mount -t securityfs -o nosuid,nodev,noexec securityfs "$HADES_BOOT_SYS/kernel/security" 2>/dev/null
+  bp=$(cat "$HADES_BOOT_SYS/kernel/security/hades/bootpart" 2>/dev/null | tr 'A-Z' 'a-z')
+  [ -n "$bp" ] && [ "$(hades_partuuid "$HADES_FLASH_DEV")" = "$bp" ] || return 1
+  d=$(hades_disk_of_part "$HADES_FLASH_DEV")
+  q=$(sys_path "$HADES_BOOT_SYS/block/$d")
+  [ -n "$q" ] || return 1
+  case "$q" in
+    */usb[0-9]*) return 1 ;;
+  esac
+  case "$d" in
+    nvme*) return 0 ;;
+    sd*) [ "$(cat "$HADES_BOOT_SYS/block/$d/removable" 2>/dev/null)" = 0 ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# /storage among the partitions that carry $1 on the disk of /flash, there with it: HADES_STORAGE_DEV where exactly
+# one is (for a boot partition that does not wait for the USB disks, hades_flash_internal)
+hades_storage_on_flash_disk() {
+  local devs d fd on="" k=0
+  devs=$(hades_devs_with "$1")
+  fd=$(hades_disk_of_part "$HADES_FLASH_DEV")
+  for d in $devs; do
+    [ "$(hades_disk_of_part "$d")" = "$fd" ] && { on=$d; k=$((k + 1)); }
+  done
+  [ $k = 1 ] || return 1
+  HADES_STORAGE_DEV=$on
+  return 0
+}
+
 hades_find_disks() {
-  local id t0 n=0 s=0 rc why sid
+  local id t0 n=0 s=0 k=0 rc why sid fast=""
   case "$boot" in
     UUID=* | LABEL=*) ;;
     *) return 0 ;;
@@ -1284,14 +1331,22 @@ hades_find_disks() {
     hades_flash_choose "$id"
     rc=$?
     if [ $rc != 1 ]; then
-      # (found: looked for again once every USB disk is there)
+      # (found: one that no USB disk can be taken for goes at once; any other is looked for again once every USB disk
+      # is there)
+      [ $rc = 0 ] && hades_flash_internal && { fast=yes; break; }
       hades_usb_disks_settled && break
-      if [ $s -ge $HADES_SETTLE_WAIT ]; then
-        hades_boot_say "LibreELEC Hades: not every USB mass storage device has its disk after $s s: the partitions that are there decide which is the boot partition"
+      if [ $s -ge $((HADES_SETTLE_WAIT * HADES_FIND_TICKS)) ]; then
+        hades_boot_say "LibreELEC Hades: not every USB mass storage device has its disk after $HADES_SETTLE_WAIT s: the partitions that are there decide which is the boot partition"
         break
       fi
       s=$((s + 1))
-      usleep 1000000
+      usleep $HADES_FIND_TICK
+      continue
+    fi
+    # (not there yet: looked for again every tick, and what follows once a second, as the waits count seconds)
+    k=$((k + 1))
+    if [ $(((k - 1) % HADES_FIND_TICKS)) != 0 ]; then
+      usleep $HADES_FIND_TICK
       continue
     fi
     n=$((n + 1))
@@ -1311,6 +1366,8 @@ hades_find_disks() {
         fi
         [ -n "$HADES_USB_PT_LEFT" ] && hades_boot_say "Left translated: ${HADES_USB_PT_LEFT#; }"
         [ -n "$HADES_USB_PT_PROBED" ] && hades_boot_say "Offered to the drivers again in passthrough: ${HADES_USB_PT_PROBED#; }"
+        # (the next look that finds nothing counts its second at once, as before)
+        k=0
         continue
       fi
     fi
@@ -1319,7 +1376,7 @@ hades_find_disks() {
       error "mount_common" "Could not mount $id"
       return 1
     fi
-    usleep 1000000
+    usleep $HADES_FIND_TICK
   done
   hades_flash_choose "$id"
   rc=$?
@@ -1334,14 +1391,24 @@ hades_find_disks() {
     *) return 0 ;;
   esac
   sid=${disk//@UID@/$MACHINE_UID}
+  # (a boot partition that did not wait for the USB disks: the storage on its disk is taken at once; any other storage
+  # is looked for once every USB disk is there, as the boot partition would have been)
+  if [ -n "$fast" ] && ! hades_storage_on_flash_disk "$sid"; then
+    s=0
+    until hades_usb_disks_settled || [ $s -ge $((HADES_SETTLE_WAIT * HADES_FIND_TICKS)) ]; do
+      s=$((s + 1))
+      usleep $HADES_FIND_TICK
+    done
+  fi
   # (on a disk of its own, the storage may come a little after the boot partition)
   n=0
-  while :; do
+  rc=0
+  while [ -z "$HADES_STORAGE_DEV" ]; do
     hades_storage_choose "$sid"
     rc=$?
-    [ $rc = 1 ] && [ $n -lt $HADES_FLASH_WAIT ] || break
+    [ $rc = 1 ] && [ $n -lt $((HADES_FLASH_WAIT * HADES_FIND_TICKS)) ] || break
     n=$((n + 1))
-    usleep 1000000
+    usleep $HADES_FIND_TICK
   done
   [ $rc = 2 ] && hades_stop "$HADES_FIND_WHY. Unplug the disks that are not this system, and start again"
   # (none: mount_storage says so, as before)

@@ -15,7 +15,12 @@
 # Wi-Fi, the xHCI of the Type-C ports (00:0d.0) in a group of its own, the graphics outside the IOMMU. blkid, mount,
 # dmesg, usleep, hades_stop and hades_seal_say are stand-ins: blkid shows the file systems of the case when the case
 # says so (at once, from the second look, never, or once the group of 00:14.0 is in passthrough), mount mounts unless
-# the case says not, and each usleep is a second of /proc/uptime.
+# the case says not, and each usleep moves /proc/uptime on by its microseconds (the init looks every tenth of a second).
+#
+# The USB disks are waited for only where a USB disk could be taken for the boot partition: not for the partition that
+# the firmware names on a disk of the PC (an NVMe, or a SATA disk neither on USB nor removable), nor for a storage on its
+# disk (cases 22 to 27); and a USB disk that has its disk a moment after the stick costs that moment, not a second
+# (case 21).
 #
 # The report names each USB device, the first three errors of USB and USB4 (its driver, the role switch of USB, the
 # host interfaces), at most eight devices (case 16), and the tables of ACPI that did not load, with a word on the BIOS
@@ -72,6 +77,7 @@ laptop() {
   pcidev 0000:00:02.0 0x030000 0x8086 0x7d51 i915
   group 7 "$1"; group 5 "$1"
   echo "10.00 20.00" > "$R/proc/uptime"
+  echo 0 > "$R/now-us"
   echo "7.4.0-rc4" > "$R/proc/sys/kernel/osrelease"
   if [ "$1" = identity ]; then
     echo "boot=UUID=2611-1611 disk=UUID=x grub_portable quiet" > "$R/proc/cmdline"
@@ -128,6 +134,49 @@ EOF
   partition sdb 1 1a2b3c4d-0001-4000-8000-00000000bb01
   partition sdb 2 1a2b3c4d-0002-4000-8000-00000000bb02
 }
+# a USB disk of films (sdd, on 3-3; its own files): $1 "now", "never" (the interface has its driver, its disk does not
+# come), or "at" with $2 microseconds of sleep after which its disk comes
+films() {
+  local u=$R/sys/devices/pci0000:00/0000:00:14.0/usb3/3-3
+  mkdir -p "$u/3-3:1.0"
+  echo 1058 > "$u/idVendor"; echo 25a2 > "$u/idProduct"; echo 5000 > "$u/speed"; echo 08 > "$u/3-3:1.0/bInterfaceClass"
+  ln -s "../../../devices/pci0000:00/0000:00:14.0/usb3/3-3" "$R/sys/bus/usb/devices/3-3"
+  ln -s "../../../devices/pci0000:00/0000:00:14.0/usb3/3-3/3-3:1.0" "$R/sys/bus/usb/devices/3-3:1.0"
+  mkdir -p "$R/sys/bus/usb/drivers/usb-storage"
+  ln -s "../../../../../../bus/usb/drivers/usb-storage" "$u/3-3:1.0/driver"
+  cat > "$R/films-disk" << EOF
+mkdir -p "$u/3-3:1.0/host3/target3:0:0/3:0:0:0/block/sdd"
+ln -s "../devices/pci0000:00/0000:00:14.0/usb3/3-3/3-3:1.0/host3/target3:0:0/3:0:0:0/block/sdd" "$R/sys/block/sdd"
+echo '/dev/sdd1: LABEL="Films" UUID="5A1E7C2B1E7C0A41" TYPE="ntfs"' >> "$R/blkid"
+EOF
+  case "$1" in
+    now) . "$R/films-disk" ;;
+    at) cp "$R/films-disk" "$R/at-hook"; echo "$2" > "$R/at-us" ;;
+  esac
+}
+# an NVMe disk of the PC (nvme0n1) with a copy of the stick: its partitions carry the identifiers of /flash and /storage,
+# their PARTUUIDs their own (the installer for Windows writes them into partitions it makes)
+nvme() {
+  local d=$R/sys/devices/pci0000:00/0000:00:1d.0/0000:3a:00.0/nvme/nvme0/nvme0n1
+  mkdir -p "$d"
+  ln -s "../devices/pci0000:00/0000:00:1d.0/0000:3a:00.0/nvme/nvme0/nvme0n1" "$R/sys/block/nvme0n1"
+  echo 0 > "$d/removable"
+  partition nvme0n1 p1 1a2b3c4d-0001-4000-8000-0000000000c1
+  partition nvme0n1 p2 1a2b3c4d-0002-4000-8000-0000000000c2
+  printf '%s\n' '/dev/nvme0n1p1: LABEL="LIBREELEC" UUID="2611-1611" TYPE="vfat"' '/dev/nvme0n1p2: LABEL="STORAGE" UUID="x" TYPE="ext4"' > "$R/blkid"
+}
+# a SATA disk of the PC (sdc, on the AHCI controller) with the same copy; $1: what its removable says
+sata() {
+  local d=$R/sys/devices/pci0000:00/0000:00:17.0/ata1/host2/target2:0:0/2:0:0:0/block/sdc
+  mkdir -p "$d"
+  ln -s "../devices/pci0000:00/0000:00:17.0/ata1/host2/target2:0:0/2:0:0:0/block/sdc" "$R/sys/block/sdc"
+  echo "$1" > "$d/removable"
+  partition sdc 1 1a2b3c4d-0001-4000-8000-0000000000d1
+  partition sdc 2 1a2b3c4d-0002-4000-8000-0000000000d2
+  printf '%s\n' '/dev/sdc1: LABEL="LIBREELEC" UUID="2611-1611" TYPE="vfat"' '/dev/sdc2: LABEL="STORAGE" UUID="x" TYPE="ext4"' > "$R/blkid"
+}
+# the partition that the firmware says the PC started from (its BootCurrent entry), as linux-9829 tells it
+bootpart() { mkdir -p "$R/sys/kernel/security/hades"; echo "$1" > "$R/sys/kernel/security/hades/bootpart"; }
 
 # the script that a case runs: the functions, the stand-ins, and $1 (what it calls)
 harness() {
@@ -165,11 +214,14 @@ blkid() {
   return 0
 }
 usleep() {
-  local u r
-  read u r < "$R/proc/uptime"; u=\${u%.*}
-  echo "\$((u + 1)).00 0" > "$R/proc/uptime"
-  echo s >> "$R/sleeps"
+  local t
+  read t < "$R/now-us"
+  t=\$((t + \$1))
+  echo "\$t" > "$R/now-us"
+  printf '%d.%02d 0\n' \$((10 + t / 1000000)) \$(((t / 10000) % 100)) > "$R/proc/uptime"
+  echo "\$1" >> "$R/sleeps"
   if [ -f "$R/on-sleep" ]; then . "$R/on-sleep"; rm -f "$R/on-sleep"; fi
+  if [ -f "$R/at-hook" ] && [ \$t -ge \$(cat "$R/at-us") ]; then . "$R/at-hook"; rm -f "$R/at-hook"; fi
 }
 mount() {
   echo "mount \$*" >> "$R/calls"
@@ -197,7 +249,8 @@ check() {
 }
 has() { grep -q -F -- "$1" "$T/out"; }
 kmsg() { grep -q -F -- "$1" "$R/kmsg" && ! grep -q -v '^hades-boot: ' "$R/kmsg"; }
-sleeps() { [ -f "$R/sleeps" ] && grep -c . "$R/sleeps" || echo 0; }
+# the time slept, in seconds ("0.3", "2")
+sleeps() { [ -f "$R/sleeps" ] && awk '{ s += $1 } END { printf "%g\n", s / 1000000 }' "$R/sleeps" || echo 0; }
 unbound() { cat "$R/sys/bus/pci/drivers/$1/unbind"; }
 bound() { cat "$R/sys/bus/pci/drivers/$1/bind"; }
 
@@ -253,15 +306,15 @@ cases() {
   laptop DMA-FQ; echo passthrough > "$R/when"
   echo "<3>[    2.500000] DMAR: [DMA Read NO_PASID] Request device [00:14.0] fault addr 0x7a3f1000 [fault reason 0x06] PTE Read access is not set" > "$R/dmesg"
   run 'boot=UUID=2611-1611; disk=; hades_find_disks'
-  # (1 s before the step, 2 after it until the third try in passthrough)
-  has "returned 0" && [ "$(sleeps)" = 3 ] && kmsg "(an IOMMU fault for one of them in the kernel log, none after 2 s)"
+  # (1 s before the step, then two looks a tenth of a second apart until the third try in passthrough)
+  has "returned 0" && [ "$(sleeps)" = 1.2 ] && kmsg "(an IOMMU fault for one of them in the kernel log, none after 2 s)"
   r=$?; check "4 fault of the IOMMU ($(sleeps) s)" $r
 
   echo "4b. Run, the same fault, the stick there at the second look: nothing changed, nothing said"
   laptop DMA-FQ; stick; echo second > "$R/when"
   echo "<3>[    2.500000] DMAR: [DMA Read NO_PASID] Request device [00:14.0] fault addr 0x7a3f1000 [fault reason 0x06] PTE Read access is not set" > "$R/dmesg"
   run 'boot=UUID=2611-1611; disk=; hades_find_disks'
-  has "returned 0" && [ "$(sleeps)" = 1 ] && [ ! -s "$R/kmsg" ] && [ "$(cat "$R/sys/kernel/iommu_groups/7/type")" = DMA-FQ ] &&
+  has "returned 0" && [ "$(sleeps)" = 0.1 ] && [ ! -s "$R/kmsg" ] && [ "$(cat "$R/sys/kernel/iommu_groups/7/type")" = DMA-FQ ] &&
     [ -z "$(unbound xhci_pch)$(unbound xhci_tcss)" ]
   check "4b a fault, the drive slow: translation kept" $?
 
@@ -269,7 +322,8 @@ cases() {
   laptop DMA-FQ; echo passthrough > "$R/when"
   echo "<3>[    2.500000] DMAR: [DMA Write NO_PASID] Request device [00:1f.3] fault addr 0x1000 [fault reason 0x05] PTE Write access is not set" > "$R/dmesg"
   run 'boot=UUID=2611-1611; disk=; hades_find_disks'
-  has "returned 0" && [ "$(sleeps)" -ge 3 ] && kmsg "(none after 3 s)"
+  # (the step once the third second is looked at, then two looks a tenth of a second apart)
+  has "returned 0" && [ "$(sleeps)" = 2.2 ] && kmsg "(none after 3 s)"
   r=$?; check "5 a fault of another device ($(sleeps) s)" $r
 
   echo "6. The entry Run (internal disks read-only), never there: nothing changed, the report says the entry"
@@ -526,7 +580,7 @@ cases() {
   echo "    (the start stops); one that never gets its disk is waited for $((2)) s, said, and the start goes on"
   laptop DMA-FQ; stick; second late; echo now > "$R/when"
   run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
-  has "stopped: 2 partitions carry the boot partition's UUID=2611-1611 (/dev/sda1 /dev/sdb1)" && [ "$(sleeps)" = 1 ]
+  has "stopped: 2 partitions carry the boot partition's UUID=2611-1611 (/dev/sda1 /dev/sdb1)" && [ "$(sleeps)" = 0.1 ]
   r1=$?
   laptop DMA-FQ; stick; second late; echo now > "$R/when"; rm -f "$R/on-sleep"
   run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
@@ -535,6 +589,81 @@ cases() {
   r2=$?
   [ $r1 = 0 ] && [ $r2 = 0 ]
   check "20 the USB disks waited for ($r1 $r2)" $?
+
+  F='boot=UUID=2611-1611; disk=UUID=x; RUN_FSCK_DISKS=" $boot $disk"; hades_find_disks && mount_flash'
+  echo "21. A USB disk of films whose disk comes 0.3 s after the stick is found: the start goes on then, not a whole"
+  echo "    second later"
+  laptop DMA-FQ; stick; films at 300000; echo now > "$R/when"
+  run "$F"
+  has "returned 0" && has "boot=/dev/sda1 disk=/dev/sda2 " && [ "$(sleeps)" = 0.3 ] && [ ! -s "$R/kmsg" ]
+  got=$?
+  took=$(sleeps)
+  check "21 the USB disks looked at every tenth of a second ($took s)" $got
+
+  echo "22. Installed on an NVMe that the firmware names, a USB disk of films still without its disk: nothing waited"
+  echo "    for, /flash and /storage of the NVMe"
+  laptop DMA-FQ; nvme; films never; bootpart 1A2B3C4D-0001-4000-8000-0000000000C1; echo now > "$R/when"
+  run "$F"
+  has "returned 0" && [ "$(sleeps)" = 0 ] && has "boot=/dev/nvme0n1p1 disk=/dev/nvme0n1p2 fsck=/dev/nvme0n1p1 /dev/nvme0n1p2" &&
+    ! grep -q 'not every USB' "$R/kmsg"
+  got=$?
+  took=$(sleeps)
+  check "22 a partition of a disk of the PC that the firmware names ($took s)" $got
+
+  echo "23. The same NVMe, the firmware naming another partition, or none (a BIOS start): the USB disks waited for, as"
+  echo "    before"
+  laptop DMA-FQ; nvme; films never; bootpart 1A2B3C4D-0001-4000-8000-0000000000EE; echo now > "$R/when"
+  run "$F"
+  has "returned 0" && [ "$(sleeps)" = 2 ] && has "boot=/dev/nvme0n1p1 disk=/dev/nvme0n1p2 " && grep -q 'not every USB' "$R/kmsg"
+  r1=$?
+  laptop DMA-FQ; nvme; films never; echo now > "$R/when"
+  run "$F"
+  has "returned 0" && [ "$(sleeps)" = 2 ] && has "boot=/dev/nvme0n1p1 disk=/dev/nvme0n1p2 "
+  r2=$?
+  [ $r1 = 0 ] && [ $r2 = 0 ]
+  check "23 not named by the firmware: waited for ($r1 $r2)" $?
+
+  echo "24. A USB disk without removable media that the firmware names (the stick): the other USB disks waited for"
+  laptop DMA-FQ; stick; echo 0 > "$R/sys/block/sda/removable"; films never
+  bootpart 1A2B3C4D-0001-4000-8000-00000000AA01; echo now > "$R/when"
+  run "$F"
+  has "returned 0" && [ "$(sleeps)" = 2 ] && has "boot=/dev/sda1 disk=/dev/sda2 "
+  got=$?
+  took=$(sleeps)
+  check "24 a disk on USB is waited for ($took s)" $got
+
+  echo "25. A SATA disk of the PC that the firmware names: nothing waited for; the same disk saying it has removable"
+  echo "    media (a hot-swap bay): waited for"
+  laptop DMA-FQ; sata 0; films never; bootpart 1a2b3c4d-0001-4000-8000-0000000000d1; echo now > "$R/when"
+  run "$F"
+  has "returned 0" && [ "$(sleeps)" = 0 ] && has "boot=/dev/sdc1 disk=/dev/sdc2 "
+  r1=$?
+  laptop DMA-FQ; sata 1; films never; bootpart 1a2b3c4d-0001-4000-8000-0000000000d1; echo now > "$R/when"
+  run "$F"
+  has "returned 0" && [ "$(sleeps)" = 2 ] && has "boot=/dev/sdc1 disk=/dev/sdc2 "
+  r2=$?
+  [ $r1 = 0 ] && [ $r2 = 0 ]
+  check "25 SATA, fixed and removable ($r1 $r2)" $?
+
+  echo "26. The NVMe that the firmware names without a storage, the storage on a USB disk: the USB disks waited for"
+  echo "    before the storage is chosen"
+  laptop DMA-FQ; nvme; sed -i '/nvme0n1p2/d' "$R/blkid"; second; sed -i '/sdb1/d' "$R/blkid"; films never
+  bootpart 1A2B3C4D-0001-4000-8000-0000000000C1; echo now > "$R/when"
+  run "$F"
+  has "returned 0" && [ "$(sleeps)" = 2 ] && has "boot=/dev/nvme0n1p1 disk=/dev/sdb2 "
+  got=$?
+  took=$(sleeps)
+  check "26 a storage on another disk: waited for ($took s)" $got
+
+  echo "27. The NVMe that the firmware names and a USB disk whose partition carries its PARTUUID too, both there: the"
+  echo "    start stops, as before"
+  laptop DMA-FQ; nvme; stick; films now
+  printf '%s\n' '/dev/nvme0n1p1: LABEL="LIBREELEC" UUID="2611-1611" TYPE="vfat"' '/dev/nvme0n1p2: LABEL="STORAGE" UUID="x" TYPE="ext4"' >> "$R/blkid"
+  printf 'MAJOR=8\nPARTN=1\nPARTUUID=1a2b3c4d-0001-4000-8000-0000000000c1\n' > "$R/sys/class/block/sda1/uevent"
+  bootpart 1A2B3C4D-0001-4000-8000-0000000000C1; echo now > "$R/when"
+  run "$F"
+  has "stopped: 2 partitions carry the boot partition's UUID=2611-1611" && ! has "returned"
+  check "27 a copy of the PARTUUID on a USB disk: stops" $?
 }
 
 echo "init: $INIT"
@@ -578,7 +707,7 @@ mutation 22 "no report when the partition found does not mount" 's/^      hades_
 mutation 23 "found before every USB disk is there" 's/^      hades_usb_disks_settled \&\& break$/      break/'
 mutation 24 "two partitions with the boot partition's identifier: no stop" 's/^  if \[ \$n -gt 1 \]; then$/  if false; then/'
 mutation 25 "the partition that the PC started from not compared" 's/^      \[ -n "\$bp" \] \&\& \[ "\$(hades_partuuid "\$d")" = "\$bp" \] \&\& /      [ -n "$bp" ] \&\& /'
-mutation 26 "the storage not on the disk of the boot partition" 's/^    \[ "\$(hades_disk_of_part "\$d")" = "\$fd" \] \&\& /    true \&\& /'
+mutation 26 "the storage not on the disk of the boot partition" '/^hades_storage_choose() {$/,/^}$/s/^    \[ "\$(hades_disk_of_part "\$d")" = "\$fd" \] \&\& /    true \&\& /'
 mutation 27 "two storages: no stop" 's/^  \[ \$rc = 2 \] \&\& hades_stop /  [ $rc = 2 ] \&\& : /'
 mutation 28 "the identifier in one letter case" 's/^  want=\$(echo "\${1#\*=}" | tr '"'"'A-Z'"'"' '"'"'a-z'"'"')$/  want=${1#*=}/'
 mutation 29 "the storage not looked for by its file system" '0,/^    UUID=\* | LABEL=\*) ;;$/!s/^    UUID=\* | LABEL=\*) ;;$/    NONE=*) ;;/'
@@ -587,6 +716,13 @@ mutation 30 "no line of the tables of ACPI that did not load" 's/^    hades_boot
 mutation 31 "the word on the BIOS for any table" 's/^      "DSDT ("\*) hades_boot_say "Without its DSDT /      *) hades_boot_say "Without its DSDT /'
 mutation 32 "the SSDTs not named" 's/^    -e '"'"'s\/\.\*ACPI Error: (AE_\[A-Z0-9_\]+), \\(/    -e '"'"'s\/NONE(AE_[A-Z0-9_]+), \\(/'
 mutation 33 "the errors gone past not said" 's/^  \[ "\$ign" -gt 0 \] && hades_boot_say /  [ "$ign" -gt 0 ] \&\& : /'
+mutation 34 "the disks looked at once a second" 's/^HADES_FIND_TICK=100000$/HADES_FIND_TICK=1000000/; s/^HADES_FIND_TICKS=10$/HADES_FIND_TICKS=1/'
+mutation 35 "the second after the step counted a second late" '/^        k=0$/d'
+mutation 36 "no boot partition goes without waiting for the USB disks" 's/^      \[ \$rc = 0 \] \&\& hades_flash_internal \&\& { fast=yes; break; }$/      :/'
+mutation 37 "a partition that the firmware does not name goes without waiting" 's/^  \[ -n "\$bp" \] \&\& \[ "\$(hades_partuuid "\$HADES_FLASH_DEV")" = "\$bp" \] || return 1$/  :/'
+mutation 38 "a disk on USB goes without waiting" '/^    \*\/usb\[0-9\]\*) return 1 ;;$/d'
+mutation 39 "a disk with removable media goes without waiting" 's/^    sd\*) \[ "\$(cat "\$HADES_BOOT_SYS\/block\/\$d\/removable" 2>\/dev\/null)" = 0 \] ;;$/    sd*) return 0 ;;/'
+mutation 40 "a storage on another disk taken without waiting" '/^hades_storage_on_flash_disk() {$/,/^}$/s/^    \[ "\$(hades_disk_of_part "\$d")" = "\$fd" \] \&\& /    true \&\& /'
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }
 echo "FLASH FAILED: $TREE_FAILS check(s) of the init failed, $MUT_MISSED mutation(s) not caught"
