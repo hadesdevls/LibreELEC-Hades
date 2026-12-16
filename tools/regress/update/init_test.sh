@@ -22,6 +22,9 @@
 #     files is not used), and only a new copy that it gives is written to the boot partition (writable for that alone),
 #     said once it is read back from there; a copy that cannot be read, or a client that fails, leaves the trust not
 #     settled; never through a link, not in a Live start; a boot step before check_update;
+#   - hades_update_anchor: a policy kept that is a link to a copy with the bytes of the boot partition's is not taken
+#     for it (the client does not read a link): the client is asked, as where they differ; nor are two that cannot be
+#     read taken for the same;
 #   - where check_update calls them: after check_is_compatible and before the signing for Secure Boot, and just before
 #     the boot partition is written; hades_update_used after the gate and after the proof of Secure Boot.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths
@@ -302,6 +305,16 @@ checks() { # the checks, on the init $1
        has out '^unsure: $'; echo $?) 'anchor: the boot partition not written: said so, never said anchored'
   setup; echo yes > "$R/live"; echo P2 > "$P"; echo P1 > "$A"; harness hades_update_anchor
   ok $([ ! -f "$R/calls" ]; echo $?) 'anchor: not in a Live start'
+  # (a policy kept that is a link to a copy with the bytes of the copy of the boot partition: the client, which reads no
+  # link, would trust the keys of the image; so it is not taken for the same, and the client puts the policy back)
+  setup; echo P1 > "$R/storage/.hades-update/copy"; ln -s copy "$P"; echo P1 > "$A"
+  echo 'hades_update: the policy kept was not taken (the policy kept cannot be read): policy 1 put back from the boot partition' > "$R/answer"
+  harness hades_update_anchor
+  ok $(has calls "anchor $R/tmp/anchor-in $R/tmp/anchor-out\$" && has seen-in '^P1$' && has kmsg 'put back' &&
+       has out '^unsure: $'; echo $?) 'anchor: a policy kept that is a link to a copy of the same bytes: the client of the system asked'
+  setup; echo P1 > "$P"; echo P1 > "$A"; chmod 000 "$P" "$A"; harness hades_update_anchor; chmod 644 "$P" "$A"
+  ok $([ ! -f "$R/calls" ] && has out '^unsure: the copy of the trust of the updates in the boot partition could not be read'
+       echo $?) 'anchor: two that cannot be read are not taken for the same: no update in this start'
   ok $(awk '/^for BOOT_STEP in/ {on = 1} on && /^    hide_from_usb \\$/ {h = NR} on && /^    hades_update_anchor \\$/ {a = NR}
             on && /^    check_update \\$/ {c = NR} END {exit !(h && a && c && h < a && a < c)}' "$1"; echo $?) \
     'anchor: a boot step once the disks are hidden, before check_update'
@@ -359,7 +372,7 @@ M15|s/^    elif grep -q '^hades_update: \.\* is the update approved on this syst
 M16|s/^       ! hades_confirm older /       false \&\& ! hades_confirm older /
 M17|s/^    if mv "\$HADES_UPDATE_TRUST" "\$q"; then$/    if false; then/
 M18|/^    hades_update_anchor \\$/d
-M19|s/^  if \[ -f "\$kept" \] \&\& \[ -f "\$HADES_UPDATE_ANCHOR" \] \&\& \[ "\$(md5sum/  if false \&\& [ "$(md5sum/
+M19|s/^  if \[ -f "\$kept" \] \&\& \[ ! -L "\$kept" \] \&\& /  if false \&\& [ ! -L "$kept" ] \&\& /
 M20|/^hades_update_anchor() {$/,/^}$/s/^  \[ "\$LIVE" = "yes" \] \&\& return 0$/  :/
 M21|/^hades_update_anchor() {$/,/^}$/s/^  if \[ -L "\$HADES_UPDATE_TRUST" \]; then$/  if false; then/
 M22|/^hades_update_anchor() {$/,/^}$/s/^    HADES_SB_WORK=\$dir$/    :/
@@ -368,6 +381,8 @@ M24|s/ anchor \/tmp\/anchor-in \/tmp\/anchor-out ||$/ anchor \/tmp\/anchor-in \/
 M25|s/^    \[ "\$(hades_md5_of "\$HADES_UPDATE_ANCHOR")" = "\$sum" \] ||$/    true ||/
 M26|/^hades_update_gate() {$/,/^}$/s/^  if \[ -n "\$HADES_UPDATE_UNSURE" \]; then$/  if false; then/
 M27|s/^      HADES_UPDATE_UNSURE="the trust of the updates is a link that cannot be moved aside"$/      :/
+M28|s/^  if \[ -f "\$kept" \] \&\& \[ ! -L "\$kept" \] \&\& /  if [ -f "$kept" ] \&\& /
+M29|s/ \&\& sum=\$(md5sum <"\$kept" 2>\/dev\/null) \&\&$/ \&\& { sum=$(md5sum <"$kept" 2>\/dev\/null); true; } \&\&/
 MUT
 echo "$CAUGHT of $N mutations caught"
 [ $rc = 0 ] && [ $CAUGHT = $N ] && exit 0
