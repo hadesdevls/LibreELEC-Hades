@@ -37,6 +37,9 @@ case "${LINUX}" in
     PKG_PATCH_DIRS="default rockchip"
     ;;
   *)
+    # Hades: Linux 7.4-rc6 from git.kernel.org's snapshot of Linus Torvalds' signed tag v7.4-rc6 (commit
+    # 292ac9b693fa0ccb541abb54c60a8507507ce364); the archive is, entry by entry, the tree of that tag (checked when
+    # it was taken).
     PKG_VERSION="7.4-rc6"
     PKG_SHA256="82992140f2ad30987797e29b35a68e84dcbd6a51d4e66815ebb26952429eb825"
     PKG_URL="https://git.kernel.org/torvalds/t/linux-${PKG_VERSION}.tar.gz"
