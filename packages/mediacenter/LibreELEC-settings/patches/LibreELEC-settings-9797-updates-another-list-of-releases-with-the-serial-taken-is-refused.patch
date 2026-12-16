@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:22:35 +0000
+Subject: [PATCH] updates: another list of releases with the serial taken is
+ refused
+
+The list of releases carries a serial, and the client takes no list
+with a lower serial than the newest it took. Another list signed with
+that same serial was taken all the same, so two lists that differ (one
+of them without a version that the other offers, for example) could be
+served in turn under one serial.
+
+The client now keeps the SHA-256 of the newest list next to its serial,
+and refuses another list with that serial; the same list, byte for
+byte, is taken again. A serial kept without its SHA-256, by a client of
+before, gets the SHA-256 of the next list taken. Where that cannot be
+written, the list is not used, as a list that the client could not
+compare with later would not be guarded either. A list changed after
+it is published therefore needs a new serial.
+---
+ resources/lib/hades_update.py | 50 ++++++++++++++++++++++++++++-------
+ 1 file changed, 40 insertions(+), 10 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index e9441e2..fd0b7fe 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -84,8 +84,9 @@ the new), when it is newer than the one taken (its serial), and when it lowers n
+ revocation. Then its release_keys are the keys that may sign what each release publishes (the manifest, the list of
+ releases, SHA256SUMS) in place of the image's, and a release below its floor or revoked is not offered, not
+ downloaded and not installed (trust(), withdrawn()). The policy has no expiry; it is kept, with the highest manifest
+-serial and the highest serial of the list of releases taken, in TRUST_DIR, which no share of the network serves, no
+-backup of LibreELEC holds and no restore removes. An image without root keys (a build for tests) takes no policy.
++serial and the highest serial of the list of releases taken (with the SHA-256 of that list: another list with its
++serial is not taken), in TRUST_DIR, which no share of the network serves, no backup of LibreELEC holds and no restore
++removes. An image without root keys (a build for tests) takes no policy.
+ The list of releases (RELEASES_NAME, its signature in RELEASES_NAME.sig, by a release key over RELEASES_PREFIX) is what
+ can be chosen besides the newest version, in Available Versions, and what the installer for Windows offers:
+   {"format": "hades-update-releases-1", "channel": "stable", "serial": <whole number>, "issued": "<UTC>",
+@@ -228,7 +229,8 @@ IMAGE_MAX = 4 * 1024 ** 3
+ REVOKED_MAX = 1000
+ # (what TRUST_DIR keeps: the policy taken, its bytes and its signature file in one file, so that a cut never leaves one
+ # without the other; the highest manifest serial taken (STATE_DIR's state.json, which LibreELEC's backups hold, is still
+-# written, for a system that goes back to a release of before 2.0); the highest serial of the list of releases taken)
++# written, for a system that goes back to a release of before 2.0); the highest serial of the list of releases taken,
++# and the SHA-256 of that list)
+ KEPT_FORMAT = 'hades-update-kept-1'
+ KEPT_FIELDS = frozenset(('format', 'data', 'signature'))
+ # (since 2.0: the policies taken, oldest first, from the newest one that a root key of the image signs: chain_policy)
+@@ -1099,21 +1101,49 @@ def verify_releases(data, signature, keys):
+ 
+ def fetch_releases(channel, trust, trust_dir=None, timeout=30, context=None):
+     '''The list of releases of the channel, next to its manifest (RELEASES_NAME and its signature): signed by a key of
+-    trust, of the channel, and not older than the newest taken before (its serial, kept in TRUST_DIR). Returns (the list,
+-    its bytes, its signature file). Raises ChannelError (Missing: none published, neither the list nor its signature).'''
++    trust, of the channel, not older than the newest taken before, and with its serial, that one byte for byte (the
++    serial and the SHA-256 of the bytes of the newest taken, kept in TRUST_DIR before the list is used). Returns (the
++    list, its bytes, its signature file). Raises ChannelError (Missing: none published, neither the list nor its
++    signature; Untrusted: older, or another list with the serial of the one taken; ChannelError: it cannot be kept).'''
+     url = urllib.parse.urljoin(channel.url, RELEASES_NAME)
+     data, signature = fetch_pair(url, RELEASES_MAX, timeout, context)
+     verify_releases(data, signature, trust.keys)
+     c = parse_releases(data, channel.name)
+-    path = os.path.join(_trust_folder(trust_dir), KEPT_RELEASES_NAME)
+-    taken = stored_serial(path, channel.name)
++    digest = hashlib.sha256(data).hexdigest()
++    taken, taken_digest = taken_releases_list(os.path.join(_trust_folder(trust_dir), KEPT_RELEASES_NAME), channel.name)
+     if c['serial'] < taken:
+         raise Untrusted(f'list of releases {c["serial"]} is older than list {taken}, taken before')
++    if c['serial'] == taken and taken_digest not in (None, digest):
++        raise Untrusted(f'list of releases {taken} is not the one taken before with that serial (its bytes differ)')
++    # (a serial kept before its SHA-256 was, gets it now)
++    if c['serial'] > taken or taken_digest is None:
++        try:
++            keep_releases_list(os.path.join(_trust_dir(trust_dir), KEPT_RELEASES_NAME), channel.name, c['serial'], digest)
++        except OSError as e:
++            raise ChannelError(f'list of releases {c["serial"]} cannot be kept: {e}') from None
++    return c, data, signature
++
++
++def taken_releases_list(path, channel_name):
++    '''(serial, SHA-256) of the newest list of releases taken from the channel (keep_releases_list): (0, None) when there
++    is none, and a SHA-256 of None where the serial was kept without it (by a client of before).'''
+     try:
+-        remember(os.path.join(_trust_dir(trust_dir), KEPT_RELEASES_NAME), channel.name, c['serial'])
+-    except OSError:
++        with open(path, 'rb') as f:
++            s = strict_json(f.read(4096))
++        if isinstance(s, dict) and s.get('channel') == channel_name and whole(s.get('serial'), 0, 2 ** 53):
++            digest = s.get('sha256')
++            if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
++                digest = None
++            return s['serial'], digest
++    except (OSError, ValueError, UnicodeDecodeError):
+         pass
+-    return c, data, signature
++    return 0, None
++
++
++def keep_releases_list(path, channel_name, serial, digest):
++    '''Keeps serial and digest (the SHA-256 of its bytes) as those of the newest list of releases taken from the
++    channel, written next to path and renamed into it. Raises OSError.'''
++    _write(path, json.dumps({'channel': channel_name, 'serial': serial, 'sha256': digest}).encode())
+ 
+ 
+ def choices(catalog, channel, arch, trust):

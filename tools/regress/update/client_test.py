@@ -501,6 +501,44 @@ SERVED.pop(base + 'hades-releases.json.sig')
 raises('list: neither of the two, none published', hu.Missing, hu.fetch_releases, ch, t, TD3)
 SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] = releases(2, items, signer='b')
 raises('list: older than the one taken', hu.Untrusted, hu.fetch_releases, ch, t, TD3, contains='older')
+# (its serial kept with the SHA-256 of its bytes: with that serial, that list and no other)
+LS = os.path.join(TD3, 'releases-serial.json')
+with open(LS, 'rb') as f:
+    kept3 = json.loads(f.read())
+check('list: its serial kept with the SHA-256 of its bytes', kept3.get('serial') == 3
+      and kept3.get('sha256') == hashlib.sha256(rd).hexdigest(), kept3)
+rs_other = json.dumps(json.loads(rs), indent=1).encode()
+SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] = rd, rs_other
+check('list: the same list again, with its signature file written another way: taken',
+      rs_other != rs and hu.fetch_releases(ch, t, TD3)[0]['serial'] == 3)
+SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] = releases(3, items[:4], signer='b')
+raises('list: another list with the serial of the one taken, not taken', hu.Untrusted, hu.fetch_releases, ch, t, TD3,
+       contains='not the one taken before')
+with open(LS, 'w') as f:
+    f.write(json.dumps({'channel': 'stable', 'serial': 3}))
+SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] = rd, rs
+got = hu.fetch_releases(ch, t, TD3)
+with open(LS, 'rb') as f:
+    kept3 = json.loads(f.read())
+check('list: a serial kept without its SHA-256 (by a client of before): the list taken, and its SHA-256 kept now',
+      got[0]['serial'] == 3 and kept3.get('sha256') == hashlib.sha256(rd).hexdigest(), kept3)
+real_write = hu._write
+
+
+def full_write(path, data):
+    raise OSError(28, 'No space left on device')
+
+
+hu._write = full_write
+try:
+    SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] = releases(4, items, signer='b')
+    raises('list: a newer list whose serial cannot be kept, not used', hu.ChannelError, hu.fetch_releases, ch, t, TD3,
+           contains='cannot be kept')
+finally:
+    hu._write = real_write
+check('list: the serial kept as it was', hu.stored_serial(LS, 'stable') == 3)
+got = hu.fetch_releases(ch, t, TD3)
+check('list: a newer list, taken and kept', got[0]['serial'] == 4 and hu.stored_serial(LS, 'stable') == 4)
 ch20 = hu.Channel(ch.url, ch.name, ch.keys, 2000099, ch.roots)
 kinds = [(r['version'], k) for r, k in hu.choices(c, ch20, 'Generic.x86_64', hu.Trust(t.keys, 1030299, frozenset({2000199})))]
 check('choices: newest first, this architecture, withdrawn left out',
