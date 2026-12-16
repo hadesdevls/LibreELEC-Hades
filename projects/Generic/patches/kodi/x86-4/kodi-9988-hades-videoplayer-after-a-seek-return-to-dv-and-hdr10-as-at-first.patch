@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:42:47 +0000
+Subject: [PATCH] [Hades][VideoPlayer] After a seek, return to DV and HDR10+ as
+ at first
+
+A Dolby Vision stream whose pictures come without their RPU goes to
+the ordinary output after 12 of them, and returns once 48 pictures in a
+row have their own RPU again, twice as many each time it leaves again,
+up to 1440 (a minute of film), so that metadata that comes and goes
+does not switch the display back and forth. HDR10+ follows the same
+rule for its InfoFrame (CGap).
+
+A seek kept that count: after a stretch of the film whose metadata
+came and went, a seek to a chapter with its own metadata from the
+first picture still waited up to 1440 pictures before native output or
+HDR10+ came back. Now the first return after a seek that found the
+stream on the ordinary output asks for the pictures of a first return
+of the stream (48, DVBRIDGE::RpuBackNeeded()). Nothing else changes:
+the stream stays on the ordinary output across the seek, so a part
+without metadata does not switch the display twice, and should the
+metadata go missing again after the return, the stream leaves with its
+count of before, doubled, as in continuous playback.
+---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp    | 11 +++++++++--
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h      |  2 ++
+ .../DVDCodecs/Video/DVPlaybackPolicy.h         | 18 ++++++++++++++++++
+ xbmc/utils/HDR10PlusVsif.h                     | 13 +++++++++++--
+ 4 files changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 69f90b4977d5b83fab15b77f21c0cf5debcaadbc..3c44ef4827d288e921f4dd03846789a563030ab6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1407,6 +1407,7 @@ void CDVDVideoCodecFFmpeg::Dispose()
+   m_dvCpuPictures = false;
+   m_dvRpuBack = DV_RPU_BACK;
+   m_dvRpuReturns = 0;
++  m_dvBackAfterReset = false;
+   m_dvNativeOutput = false;
+   m_dvConvert = false;
+   m_dvConvertSdr = false;
+@@ -2052,15 +2053,18 @@ void CDVDVideoCodecFFmpeg::CheckNativeDVPicture(VideoPicture* picture)
+   else
+   {
+     m_dvMissingRpu = 0;
+-    if (m_dvOrdinary && ++m_dvPresentRpu == m_dvRpuBack)
++    const unsigned int back =
++        DVBRIDGE::RpuBackNeeded(m_dvRpuBack, DV_RPU_BACK, m_dvBackAfterReset);
++    if (m_dvOrdinary && ++m_dvPresentRpu == back)
+     {
+       CLog::Log(LOGINFO, "DV: Dolby Vision metadata is back ({} consecutive pictures); {} again",
+-                m_dvRpuBack,
++                back,
+                 m_dvNativeOutput ? "native output"
+                 : m_dvConvertSdr ? "reconstructed and mapped to SDR"
+                                  : "reconstructed for HDR10");
+       ++m_dvRpuReturns;
+       m_dvOrdinary = false;
++      m_dvBackAfterReset = false;
+     }
+   }
+   if (!m_dvOrdinary)
+@@ -2833,6 +2837,9 @@ void CDVDVideoCodecFFmpeg::Reset()
+   m_dvLayerEnded = false;
+   m_dvMissingRpu = 0;
+   m_dvPresentRpu = 0;
++  // (Hades: a stream on the ordinary output since its metadata went missing returns with the
++  // pictures of a first return: DVBRIDGE::RpuBackNeeded())
++  m_dvBackAfterReset = m_dvOrdinary;
+   m_dvLateInRow = 0;
+   // (Hades: the first picture after it refreshes the scene, and none gets metadata from before)
+   dvbridge_hdr10plus_scene_reset(m_dvHdr10PlusScene);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 7203f4023fbd8e1f4998d5868a60ec8234b3f778..1ea60acc9b6766f42ebe56dca1d5c3e474deff58 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -107,6 +107,8 @@ protected:
+   unsigned int m_dvPresentRpu{0}; //!< consecutive DV pictures with their RPU, while ordinary
+   unsigned int m_dvRpuBack{48}; //!< pictures with their RPU needed to return to native output
+   unsigned int m_dvRpuReturns{0}; //!< returns to native output after the RPU was missing
++  //! Hades: no return since a reset that found the stream ordinary (DVBRIDGE::RpuBackNeeded())
++  bool m_dvBackAfterReset{false};
+   unsigned int m_dvLate{0}; //!< base pictures whose enhancement picture was late or missing
+   unsigned int m_dvLateInRow{0}; //!< the same, in a row
+   //! what the player had taken off the times of the last packet, when one has come since the
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 0e28c2527bd3c5e3e498a94ff36132c19e7fe3ff..25ceaba9e8b446edef3ec44b8c32e3f7b29b6714 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -72,6 +72,24 @@ constexpr bool RpuRepeated(bool hevc, bool codedRpu)
+   return hevc && !codedRpu;
+ }
+ 
++/*!
++ * \brief Hades: the pictures in a row with their own Dolby Vision metadata after which a stream that
++ *        went to the ordinary output because its metadata went missing returns to native output
++ *        (or to the reconstruction)
++ * \param back the count of the stream: first, twice as many each time it left again
++ * \param first the count of a first return
++ * \param afterReset no return since a reset (a seek) that found the stream on the ordinary output
++ *
++ * After a seek the first return asks for no more than a first return of the stream does: the stretch
++ * whose metadata came and went is another part of the video, and the doubled count (up to a minute
++ * of film) took the metadata of the part played now away. A stream whose metadata go on coming and
++ * going after the seek leaves again with its count of before, doubled, as in continuous playback.
++ */
++constexpr unsigned int RpuBackNeeded(unsigned int back, unsigned int first, bool afterReset)
++{
++  return afterReset && first < back ? first : back;
++}
++
+ /*!
+  * \brief Hades: whether FFmpeg read the RPU that came with a picture as coded
+  *        (AV_FRAME_DATA_DOVI_RPU_BUFFER: the RPU of an HEVC access unit, after its NAL header)
+diff --git a/xbmc/utils/HDR10PlusVsif.h b/xbmc/utils/HDR10PlusVsif.h
+index 05a996cc2e723b126eed2e70632438ba0b33c76f..ce544aedad9d872efca0cc20ed26d5edae1346a5 100644
+--- a/xbmc/utils/HDR10PlusVsif.h
++++ b/xbmc/utils/HDR10PlusVsif.h
+@@ -261,6 +261,9 @@ inline Payload WithGraphicsOverlay(Payload p, bool overlay)
+  * pictures in a row with metadata, twice as many each time it leaves again, up to BACK_MAX, so
+  * that metadata that keeps coming and going does not switch the output back and forth. A stream
+  * whose first pictures have none (fewer than MISSING_MAX) starts HDR10+ with the first that has.
++ * After a flush (a seek), the first return asks for BACK pictures at most, as a first return of
++ * the stream does: the stretch whose metadata came and went is another part of the video. The
++ * count before the flush goes on from there, should it leave again.
+  *
+  * A stream may lack it: an AV1 one may not (HDR10+ AV1 Metadata Handling Specification v1.0.1,
+  * 2.2.2: one HDR10+ metadata OBU for each shown frame), and FFmpeg's HEVC decoder gives the
+@@ -308,6 +311,7 @@ public:
+     m_present = 0;
+     m_last.reset();
+     m_lastStale = false;
++    m_backAfterFlush = m_absent;
+   }
+ 
+   //! A new stream
+@@ -343,11 +347,14 @@ private:
+     m_missing = 0;
+     if (m_absent)
+     {
+-      if (++m_present < m_back)
++      // (Hades: the first return after a flush, as a first return of the stream)
++      const unsigned int back = m_backAfterFlush ? std::min(m_back, BACK) : m_back;
++      if (++m_present < back)
+         return std::nullopt;
+       m_absent = false;
++      m_backAfterFlush = false;
+       ++m_returns;
+-      m_message = std::to_string(m_back) + " pictures in a row with HDR10+ metadata: HDR10+";
++      m_message = std::to_string(back) + " pictures in a row with HDR10+ metadata: HDR10+";
+     }
+     m_last = own;
+     m_lastStale = false;
+@@ -362,6 +369,8 @@ private:
+   unsigned int m_back = BACK;
+   unsigned int m_returns = 0;
+   bool m_absent = false;
++  //! Hades: HDR10+ was left when a flush came, and has not come back since
++  bool m_backAfterFlush = false;
+   bool m_refusedTold = false; //!< Hades: a refusal of MakeVsif() was told in this stream
+   std::string m_message;
+ };
