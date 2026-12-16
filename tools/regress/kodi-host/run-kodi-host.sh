@@ -253,7 +253,9 @@
 #             the source (upscalers/artcnn_src.py: the original of v1.6.2, the shader that the tool of
 #             tools/dvbridge/artcnn makes again from it byte for byte, the tool that stops on a line it does not
 #             know, and the condition, value and file of ArtCNN alike in the settings, UpscalerChoice.h and the
-#             bridge), with its mutants
+#             bridge); (2.0) the rules of the upscalers, a setting for videos above 30 frames per second and a
+#             folder of animation: the choice run (upscalers/upscaler_choice_test.cpp) and its readers in the
+#             source (upscalers/upscaler_src.py), with their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -409,6 +411,8 @@ build() {
       linkbad_src) cp $S/output/presfix/linkbad_src.py $D/t ;;
       hotplug_src) cp $S/modes/hotplug_src.py $D/t ;;
       artcnn_src) cp $S/upscalers/artcnn_src.py $D/t ;;
+      upscaler_src) cp $S/upscalers/upscaler_src.py $D/t ;;
+      upscaler_choice) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/upscalers/upscaler_choice_test.cpp -o $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
       linkdepth) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkdepth_test.cpp -o $D/t ;;
       src_check) cp $S/linkdepth/src_check.py $D/t ;;
@@ -852,7 +856,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     *) $D/t ;;
@@ -969,6 +973,8 @@ pass_re() {
     settle_src) echo '^SETTLE-SRC PASSED$' ;;
     gbm_surface) echo '^GBM-SURFACE PASSED$' ;;
     artcnn_src) echo '^ARTCNN-SRC PASSED$' ;;
+    upscaler_src) echo '^UPSCALER-SRC PASSED$' ;;
+    upscaler_choice) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     *) echo '^ALL PASSED' ;;
   esac
 }
@@ -1759,10 +1765,11 @@ stage_libcec() {
 }
 STAGES="$STAGES libcec"
 
-# (2.0) the upscalers: ArtCNN C4F16 for animation (upscalers/artcnn_src.py), and its mutants
+# (2.0) the upscalers: ArtCNN C4F16 for animation (upscalers/artcnn_src.py), the rules for videos above 30 frames
+# per second and for a folder of animation (upscaler_choice_test.cpp, upscaler_src.py), and their mutants
 stage_upscalers() {
-  check artcnn_src
-  mutants artcnn_src
+  check artcnn_src upscaler_choice upscaler_src
+  mutants artcnn_src upscaler_choice upscaler_src
   mutants_clean
 }
 STAGES="$STAGES upscalers"

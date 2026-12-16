@@ -1,0 +1,170 @@
+/*
+ *  Copyright (C) 2026 LibreELEC Hades
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ *  upscaler_choice_test.cpp: the choice of the upscalers of Hades (UpscalerChoice.h), run: which setting decides a
+ *  video (animation first, then above 30 frames per second, then by size), the folder of animation (whole folders,
+ *  with case), whether the shaders of each upscaler run at a size (their //!WHEN lines), and the genres of animation.
+ *  Built against the Kodi tree under test (-I <tree>/xbmc). Prints FAIL lines and "ALL PASSED: n of n" last.
+ */
+
+#include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace U = KODI::UPSCALER;
+
+static int g_checks = 0;
+static int g_failed = 0;
+
+static void Need(bool ok, const std::string& what)
+{
+  ++g_checks;
+  if (!ok)
+  {
+    ++g_failed;
+    std::printf("FAIL: %s\n", what.c_str());
+  }
+}
+
+static const char* Name(U::From f)
+{
+  switch (f)
+  {
+    case U::From::HD:
+      return "HD";
+    case U::From::SD:
+      return "SD";
+    case U::From::ANIME:
+      return "ANIME";
+    case U::From::FAST:
+      return "FAST";
+  }
+  return "?";
+}
+
+static void Chose(const U::Settings& s,
+                  int w,
+                  int h,
+                  bool anime,
+                  float fps,
+                  int wantMethod,
+                  U::From wantFrom,
+                  const char* what)
+{
+  U::From from = U::From::SD;
+  const int m = U::Choose(s, w, h, anime, fps, &from);
+  char line[300];
+  std::snprintf(line, sizeof(line), "%s: %dx%d%s at %.3f fps: %d from %s (wanted %d from %s)", what, w, h,
+                anime ? " animation" : "", static_cast<double>(fps), m, Name(from), wantMethod,
+                Name(wantFrom));
+  Need(m == wantMethod && from == wantFrom, line);
+}
+
+int main()
+{
+  // the defaults: nothing changes, and the size decides which setting is read
+  U::Settings d;
+  Chose(d, 1920, 1080, false, 23.976f, U::OFF, U::From::HD, "defaults, 1080p");
+  Chose(d, 1280, 720, false, 59.94f, U::OFF, U::From::SD, "defaults, 720p at 60");
+  Chose(d, 1920, 1080, true, 23.976f, U::OFF, U::From::HD, "defaults, animation");
+
+  // by size
+  U::Settings s;
+  s.hd = U::FSRCNNX16;
+  s.sd = U::RAVU;
+  Chose(s, 1920, 800, false, 23.976f, U::FSRCNNX16, U::From::HD, "a scope film is 1080p");
+  Chose(s, 1440, 1080, false, 25.0f, U::FSRCNNX16, U::From::HD, "1440x1080 is 1080p");
+  Chose(s, 1879, 999, false, 25.0f, U::RAVU, U::From::SD, "below 1880x1000");
+  Chose(s, 720, 576, false, 25.0f, U::RAVU, U::From::SD, "a DVD");
+
+  // above 30 frames per second
+  s.fast = U::OFF;
+  Chose(s, 1920, 1080, false, 59.94f, U::OFF, U::From::FAST, "59.94 fps");
+  Chose(s, 1920, 1080, false, 50.0f, U::OFF, U::From::FAST, "50 fps");
+  Chose(s, 1280, 720, false, 48.0f, U::OFF, U::From::FAST, "48 fps");
+  Chose(s, 1920, 1080, false, 30.0f, U::FSRCNNX16, U::From::HD, "30 fps is not above 30");
+  Chose(s, 1920, 1080, false, 29.97f, U::FSRCNNX16, U::From::HD, "29.97 fps");
+  Chose(s, 1920, 1080, false, 31.0f, U::FSRCNNX16, U::From::HD, "a rate given a little high (31)");
+  Chose(s, 1920, 1080, false, 0.0f, U::FSRCNNX16, U::From::HD, "a rate not known");
+  U::Settings same = s;
+  same.fast = U::SAME_AS_OTHERS;
+  Chose(same, 1920, 1080, false, 60.0f, U::FSRCNNX16, U::From::HD, "60 fps, the same as the others");
+  Chose(same, 1280, 720, false, 60.0f, U::RAVU, U::From::SD, "720p60, the same as the others");
+
+  // animation first
+  s.anime = U::ARTCNN;
+  Chose(s, 1920, 1080, true, 59.94f, U::ARTCNN, U::From::ANIME, "an anime of 60 fps keeps the choice for animation");
+  Chose(s, 1920, 1080, true, 23.976f, U::ARTCNN, U::From::ANIME, "an anime");
+  Chose(s, 1920, 1080, false, 23.976f, U::FSRCNNX16, U::From::HD, "not animation");
+  s.anime = U::SAME_AS_OTHERS;
+  Chose(s, 1920, 1080, true, 59.94f, U::OFF, U::From::FAST, "animation left to the others, at 60 fps");
+  Chose(s, 1280, 720, true, 23.976f, U::RAVU, U::From::SD, "animation left to the others");
+
+  // the folder of animation
+  struct F
+  {
+    const char* path;
+    const char* folder;
+    bool in;
+  };
+  const F folders[] = {
+      {"/storage/videos/Anime/Show/S01E01.mkv", "/storage/videos/Anime", true},
+      {"/storage/videos/Anime/Show/S01E01.mkv", "/storage/videos/Anime/", true},
+      {"/storage/videos/Anime/1.mkv", "/storage/videos/Anime/", true},
+      {"smb://nas/share/Anime/Film.mkv", "smb://nas/share/Anime/", true},
+      {"/storage/videos/Anime 2/1.mkv", "/storage/videos/Anime", false},
+      {"/storage/videos/Anime2/1.mkv", "/storage/videos/Anime/", false},
+      {"/storage/videos/Anime2/1.mkv", "/storage/videos/Anime", false},
+      {"/storage/videos/anime/1.mkv", "/storage/videos/Anime", false},
+      {"/storage/videos/Anime", "/storage/videos/Anime", false},
+      {"/storage/videos/Anime/", "/storage/videos/Anime/", false},
+      {"/storage/videos/Film.mkv", "", false},
+      {"", "/storage/videos/Anime", false},
+  };
+  for (const auto& f : folders)
+    Need(U::InFolder(f.path, f.folder) == f.in,
+         std::string("InFolder(\"") + f.path + "\", \"" + f.folder + "\") is " + (f.in ? "true" : "false"));
+
+  // the conditions of the shaders: RAVU below 0.707106 of the output, FSRCNNX and ArtCNN above 1.3 times, AiUpscale
+  // above 1.4 times, in width and in height
+  struct R
+  {
+    int method;
+    float w, h, dw, dh;
+    bool runs;
+  };
+  const R runs[] = {
+      {U::RAVU, 1920, 1080, 3840, 2160, true},     {U::RAVU, 1920, 1080, 2560, 1440, false},
+      {U::RAVU, 1280, 720, 1920, 1080, true},      {U::RAVU, 1920, 1080, 3840, 1440, false},
+      {U::FSRCNNX8, 1920, 1080, 2500, 1405, true}, {U::FSRCNNX16, 1920, 1080, 2496, 1404, false},
+      {U::ARTCNN, 1920, 1080, 2500, 1405, true},   {U::ARTCNN, 1920, 1080, 2496, 1404, false},
+      {U::ARTCNN, 1920, 1080, 3840, 1080, false},  {U::AIUPSCALE, 1920, 1080, 2700, 1520, true},
+      {U::AIUPSCALE_LINEART, 1920, 1080, 2688, 1512, false},
+      {U::AIUPSCALE_LINEART, 1920, 1080, 2600, 1500, false},
+      {U::OFF, 1920, 1080, 3840, 2160, false},     {U::FSRCNNX16, 0, 1080, 3840, 2160, false},
+  };
+  for (const auto& r : runs)
+  {
+    char line[200];
+    std::snprintf(line, sizeof(line), "ShadersRun(%d, %gx%g to %gx%g) is %s", r.method, static_cast<double>(r.w),
+                  static_cast<double>(r.h), static_cast<double>(r.dw), static_cast<double>(r.dh),
+                  r.runs ? "true" : "false");
+    Need(U::ShadersRun(r.method, r.w, r.h, r.dw, r.dh) == r.runs, line);
+  }
+
+  // the genres of animation
+  Need(U::IsAnimation({"Drama", "Animation"}), "Animation among other genres");
+  Need(U::IsAnimation({" anime "}), "anime with spaces and without case");
+  Need(U::IsAnimation({"Animación"}), "Animación");
+  Need(!U::IsAnimation({"Drama", "Animated documentary"}), "no genre of animation");
+  Need(!U::IsAnimation({}), "no genre");
+
+  if (g_failed)
+    std::printf("FAILED: %d of %d\n", g_failed, g_checks);
+  else
+    std::printf("ALL PASSED: %d of %d\n", g_checks, g_checks);
+  return g_failed ? 1 : 0;
+}

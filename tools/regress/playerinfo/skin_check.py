@@ -214,7 +214,8 @@ SAMPLES = {
     "hades.audio.folddrop": "LFE",
     # the upscaler of the videos of this kind, on the button of the Video page (GUIDialogVideoSettings.cpp
     # UpscalerScope(), UpscalerValueName())
-    "hades.video.upscalerscope": ["$ADDON[skin.estuary 54076]", "$ADDON[skin.estuary 54077]", "$ADDON[skin.estuary 54078]"],
+    "hades.video.upscalerscope": ["$ADDON[skin.estuary 54076]", "$ADDON[skin.estuary 54077]", "$ADDON[skin.estuary 54078]",
+                                  "$ADDON[skin.estuary 60005]"],
     "hades.video.upscaler": ["$ADDON[skin.estuary 54066]", "$ADDON[skin.estuary 54067]", "$ADDON[skin.estuary 54068]",
                              "$ADDON[skin.estuary 54069]", "$ADDON[skin.estuary 54070]"],
     # the system

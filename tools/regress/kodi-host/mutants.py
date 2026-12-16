@@ -2843,7 +2843,7 @@ MUTANTS = [
       [('      m_vaapiOutput.ReserveRenderPictures(NUM_RENDER_PICS + m_sceneAheadMore);\n', '')], {'scene_ahead': 2}),
     # ---- (2.0) ArtCNN C4F16, the upscaler for animation (upscalers/artcnn_src.py): the shader that Kodi carries no
     # longer what the tool makes of the original, the original another file, ArtCNN asked at the size of AiUpscale,
-    # offered for videos of 1080p and above as well, given the file of another model, and a tool that reads past a line
+    # offered in the settings by size and by rate as well, given the file of another model, and a tool that reads past a line
     # it does not know
     m('artcnn-shader-weight-changed', 'system/hades/upscalers/ArtCNN_C4F16.glsl',
       [('mat4(-0.08193566,', 'mat4(-0.08193567,')], {'artcnn_src': 2}),
@@ -2855,10 +2855,29 @@ MUTANTS = [
     m('artcnn-offered-for-film', 'system/settings/settings.xml',
       [('              <option label="62083">5</option> <!-- AiUpscale Fast 2x LineArt -->\n',
         '              <option label="62083">5</option> <!-- AiUpscale Fast 2x LineArt -->\n'
-        '              <option label="60000">6</option>\n', 3)], {'artcnn_src': 1}),
+        '              <option label="60000">6</option>\n', 4)], {'artcnn_src': 1}),
     m('artcnn-other-model-file', 'tools/dvbridge/dvbridge_upscale.c',
       [('{"ArtCNN_C4F16.glsl", NULL}', '{"ArtCNN_C4F32.glsl", NULL}')], {'artcnn_src': 1}),
     m('artcnn-tool-takes-any-line', 'tools/dvbridge/artcnn/artcnn_fragment.py',
       [("            fail('%s: a line of an unknown form: %s' % (desc, line.strip()[:120]))\n", '            pass\n')],
       {'artcnn_src': 1}),
+    # ---- (2.0) the rules of the upscalers (upscaler_choice_test.cpp, upscaler_src.py): a video of 30 frames per
+    # second taken as above 30, the rate before animation, the folder of animation compared as a prefix of text, the
+    # renderer that does not give the choice the rate, the player that does not read the folder
+    m('upscaler-fast-at-30', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('  if (fps > FAST_MIN_FPS && s.fast != SAME_AS_OTHERS)\n', '  if (fps >= 30.0f && s.fast != SAME_AS_OTHERS)\n')],
+      {'upscaler_choice': 3}),
+    m('upscaler-fast-before-animation', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('  if (animation && s.anime != SAME_AS_OTHERS)\n',
+        '  if (animation && s.anime != SAME_AS_OTHERS && !(fps > FAST_MIN_FPS && s.fast != SAME_AS_OTHERS))\n')],
+      {'upscaler_choice': 2}),
+    m('upscaler-folder-by-prefix', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [("  if (f.back() != '/' && f.back() != '\\\\')\n    f += '/';\n", '')], {'upscaler_choice': 3}),
+    m('upscaler-renderer-without-rate', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('                   U::PlayingAnimation().load(std::memory_order_relaxed), fps, from);\n',
+        '                   U::PlayingAnimation().load(std::memory_order_relaxed), 0.0f, from);\n')],
+      {'upscaler_src': 1}),
+    m('upscaler-folder-not-read', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp',
+      [('    KODI::UPSCALER::PlayingAnimation().store(byGenre || byFolder);\n',
+        '    KODI::UPSCALER::PlayingAnimation().store(byGenre);\n')], {'upscaler_src': 1}),
 ]

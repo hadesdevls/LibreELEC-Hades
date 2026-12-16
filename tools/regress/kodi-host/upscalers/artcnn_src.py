@@ -8,7 +8,7 @@
 # not know, and a weight changed in the original changes what it makes (both checked here on copies); every pass of the
 # shader has the condition of the original, which UpscalerChoice.h's ShadersRun() follows (1.3 times); the value 6 is
 # ArtCNN in UpscalerChoice.h and in the bridge (its name and its file), and the settings offer it in the setting for
-# animation alone, by a label with its Spanish in Estuary. Prints FAIL lines and ARTCNN-SRC PASSED or FAILED (n) last.
+# animation alone (not by size, nor by rate), by a label with its Spanish in Estuary. Prints FAIL lines and ARTCNN-SRC PASSED or FAILED (n) last.
 import hashlib
 import os
 import re
@@ -100,10 +100,11 @@ need(re.search(r'DVBRIDGE_UPSCALE_ARTCNN = 6,', h) is not None and
 
 st = read('system/settings/settings.xml')
 offered = {}
-for sid in ('videoplayer.hadesupscalerhd', 'videoplayer.hadesupscalersd', 'videoplayer.hadesupscaleranime'):
+for sid in ('videoplayer.hadesupscalerhd', 'videoplayer.hadesupscalersd', 'videoplayer.hadesupscalerfast',
+            'videoplayer.hadesupscaleranime'):
     m = re.search(r'<setting id="%s".*?</setting>' % re.escape(sid), st, re.S)
     offered[sid] = re.findall(r'<option label="(\d+)">6</option>', m.group(0)) if m else None
-need(offered == {'videoplayer.hadesupscalerhd': [], 'videoplayer.hadesupscalersd': [],
+need(offered == {'videoplayer.hadesupscalerhd': [], 'videoplayer.hadesupscalersd': [], 'videoplayer.hadesupscalerfast': [],
                  'videoplayer.hadesupscaleranime': ['60000']},
      'the settings offer ArtCNN (6, label 60000) in the setting for animation alone: %s' % offered)
 vs = read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp')
