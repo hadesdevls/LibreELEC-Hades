@@ -1,0 +1,483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:57:01 +0000
+Subject: [PATCH] [windowing][gbm] Video of more than 8 bits at 8 bits through
+ a passive DP++ adaptor of amdgpu
+
+Through a passive DisplayPort dual-mode (DP++) adaptor, amdgpu sends the
+deepest colour that the display declares and the adaptor's TMDS clock
+carries. Kodi already holds SDR of 8 bits at 8 bits there (issue 26:
+an A10-8730B, DCE 11.0, gave no picture at 1080p60 and in frame
+packing through an adaptor at 12 bits, 222.75 MHz, while 4K30, which
+only fits at 8 bits at 297 MHz, played), and left a picture of more
+than 8 bits at the driver's depth so that none of its codes is lost.
+
+What failed through the adaptor was deep colour, not the clock, and a
+10-bit picture asks for it. A 3D MV-HEVC of 10 bits, its HDR sent as
+SDR for 3D, opens as SDR of more than 8 bits: in frame packing at
+1080p23.976 (148.35 MHz) it went out at 12 bits, 222.5 MHz, from the
+same laptop through a passive adaptor to a Philips 3D TV whose EDID
+declares 36-bit deep colour and a TMDS limit of 225 MHz, and the TV had
+no signal, while a 3D Blu-ray of 8 bits in the same mode, at 8 bits and
+148.35 MHz, played (forum).
+
+So a picture of more than 8 bits goes out at 8 bits through such an
+adaptor too, dithered by amdgpu as the GUI and 8-bit video are, with
+"Deep colour through a passive DisplayPort adaptor" (System > Display,
+Expert) off, its default. On, every decision is the one before this
+change. HDR keeps the driver's depth: on DCN amdgpu sends HDR in YCbCr
+4:2:2 at 12 bits where RGB would leave at 8, which carries no deep
+colour on the link and needs "max bpc" 10 or more. A DisplayPort output
+without an adaptor, every HDMI connector and every other driver are as
+before, and "Maximum bit depth" still decides where the user chose a
+value. The setting is shown only for an amdgpu DisplayPort output that
+says whether an adaptor is behind it. kodi.log says when a deeper
+picture stays at 8 bits and why; the kernel log says the depth and the
+TMDS clock that go through the adaptor.
+
+Not tried on hardware.
+---
+ .../resources/strings.po                      | 12 +++++
+ .../resource.language.en_gb/strings.po        | 12 +++++
+ .../resource.language.es_ar/strings.po        | 12 +++++
+ .../resource.language.es_es/strings.po        | 12 +++++
+ .../resource.language.es_mx/strings.po        | 12 +++++
+ system/settings/settings.xml                  | 14 +++++
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/SettingConditions.cpp           | 11 ++++
+ xbmc/settings/Settings.h                      |  2 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |  6 +--
+ xbmc/windowing/WinSystem.h                    |  4 ++
+ xbmc/windowing/gbm/LinkDepth.h                | 28 +++++++++-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 51 +++++++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbm.h             |  4 ++
+ 14 files changed, 174 insertions(+), 7 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index da47ed23e824be55272f367146d26820eddd729f..d90977d336ed54e30fb4562db42135950d34a851 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -22599,6 +22599,18 @@ msgctxt "#63151"
+ msgid "On (the default): when the network's DNS server never answers IPv6 queries (AAAA), an add-on gets the IPv4 address of a server at once, instead of waiting about 15 seconds for each new server. An IPv6 answer that comes within 50 ms is used as before, and on a network of IPv6 alone nothing changes. Off: each lookup waits for both answers, as in Python itself. Turn it off if an add-on cannot connect on a network whose IPv4 does not work. A change applies to add-ons as they start."
+ msgstr ""
+ 
++#. Hades: label of setting "videoscreen.hadespassivedeep"; translated in Estuary (#57802)
++#: system/settings/settings.xml
++msgctxt "#63152"
++msgid "Deep colour through a passive DisplayPort adaptor"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadespassivedeep"; translated in Estuary (#57803)
++#: system/settings/settings.xml
++msgctxt "#63153"
++msgid "AMD graphics through a passive DisplayPort to HDMI adaptor (DP++) only. Off (the default): a video of more than 8 bits per colour goes out at 8 bits, with the dithering of the driver, as the menus and 8-bit videos do: deep colour through such adaptors left some displays without a picture. On: it goes out at the deepest colour that the display and the adaptor declare. HDR is not changed. Where \"Maximum bit depth\" has a value, that value decides. Applies with the next change of mode or the next video."
++msgstr ""
++
+ #. Hades: the stereoscopic 3D mode "side by side with each eye whole", in a mode twice as wide (StereoscopicsManager.cpp); translated in Estuary (#55530)
+ #: xbmc/guilib/StereoscopicsManager.cpp
+ msgctxt "#63530"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 4efe270ee0806dcef77e1f4e7421f8ab954f0dcb..0da4c6601a9d7e8210fb3616ead8eb3fc5da356a 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4063,6 +4063,18 @@ msgctxt "#57801"
+ msgid "On (the default): when the network's DNS server never answers IPv6 queries (AAAA), an add-on gets the IPv4 address of a server at once, instead of waiting about 15 seconds for each new server. An IPv6 answer that comes within 50 ms is used as before, and on a network of IPv6 alone nothing changes. Off: each lookup waits for both answers, as in Python itself. Turn it off if an add-on cannot connect on a network whose IPv4 does not work. A change applies to add-ons as they start."
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadespassivedeep"; the core string #63152
++msgctxt "#57802"
++msgid "Deep colour through a passive DisplayPort adaptor"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadespassivedeep"; the core string #63153
++msgctxt "#57803"
++msgid "AMD graphics through a passive DisplayPort to HDMI adaptor (DP++) only. Off (the default): a video of more than 8 bits per colour goes out at 8 bits, with the dithering of the driver, as the menus and 8-bit videos do: deep colour through such adaptors left some displays without a picture. On: it goes out at the deepest colour that the display and the adaptor declare. HDR is not changed. Where \"Maximum bit depth\" has a value, that value decides. Applies with the next change of mode or the next video."
++msgstr ""
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 9a87e68105689ca661d3474a55413403f602318d..7cd4bc151e1497a4f6126304043babf2ad5fc9ab 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3816,6 +3816,18 @@ msgctxt "#57801"
+ msgid "On (the default): when the network's DNS server never answers IPv6 queries (AAAA), an add-on gets the IPv4 address of a server at once, instead of waiting about 15 seconds for each new server. An IPv6 answer that comes within 50 ms is used as before, and on a network of IPv6 alone nothing changes. Off: each lookup waits for both answers, as in Python itself. Turn it off if an add-on cannot connect on a network whose IPv4 does not work. A change applies to add-ons as they start."
+ msgstr "Activado (lo predeterminado): cuando el servidor DNS de la red nunca contesta las consultas IPv6 (AAAA), un complemento obtiene al instante la dirección IPv4 de un servidor, en lugar de esperar unos 15 segundos por cada servidor nuevo. Una respuesta IPv6 que llega en 50 ms se usa como antes, y en una red solo IPv6 no cambia nada. Desactivado: cada búsqueda espera las dos respuestas, como en Python. Desactivalo si un complemento no puede conectar en una red cuyo IPv4 no funciona. Un cambio se aplica a los complementos al iniciarse."
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadespassivedeep"; the core string #63152
++msgctxt "#57802"
++msgid "Deep colour through a passive DisplayPort adaptor"
++msgstr "Color profundo a través de un adaptador DisplayPort pasivo"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadespassivedeep"; the core string #63153
++msgctxt "#57803"
++msgid "AMD graphics through a passive DisplayPort to HDMI adaptor (DP++) only. Off (the default): a video of more than 8 bits per colour goes out at 8 bits, with the dithering of the driver, as the menus and 8-bit videos do: deep colour through such adaptors left some displays without a picture. On: it goes out at the deepest colour that the display and the adaptor declare. HDR is not changed. Where \"Maximum bit depth\" has a value, that value decides. Applies with the next change of mode or the next video."
++msgstr "Solo gráficos AMD a través de un adaptador pasivo de DisplayPort a HDMI (DP++). Desactivado (lo predeterminado): un vídeo de más de 8 bits por color sale a 8 bits, con el difuminado del controlador, como los menús y los vídeos de 8 bits: el color profundo a través de esos adaptadores dejó algunas pantallas sin imagen. Activado: sale con el color más profundo que declaran la pantalla y el adaptador. El HDR no cambia. Donde \"Profundidad máxima de bits\" tiene un valor, decide ese valor. Se aplica con el siguiente cambio de modo o el siguiente vídeo."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index cba25872ee8c7ccee528f12dae1a4755fabe2c42..2c40b852ab94bf2900aa0be57bc9873a0ff45bbf 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3824,6 +3824,18 @@ msgctxt "#57801"
+ msgid "On (the default): when the network's DNS server never answers IPv6 queries (AAAA), an add-on gets the IPv4 address of a server at once, instead of waiting about 15 seconds for each new server. An IPv6 answer that comes within 50 ms is used as before, and on a network of IPv6 alone nothing changes. Off: each lookup waits for both answers, as in Python itself. Turn it off if an add-on cannot connect on a network whose IPv4 does not work. A change applies to add-ons as they start."
+ msgstr "Activado (lo predeterminado): cuando el servidor DNS de la red nunca contesta las consultas IPv6 (AAAA), un complemento obtiene al instante la dirección IPv4 de un servidor, en lugar de esperar unos 15 segundos por cada servidor nuevo. Una respuesta IPv6 que llega en 50 ms se usa como antes, y en una red solo IPv6 no cambia nada. Desactivado: cada búsqueda espera las dos respuestas, como en Python. Desactívalo si un complemento no puede conectar en una red cuyo IPv4 no funciona. Un cambio se aplica a los complementos al iniciarse."
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadespassivedeep"; the core string #63152
++msgctxt "#57802"
++msgid "Deep colour through a passive DisplayPort adaptor"
++msgstr "Color profundo a través de un adaptador DisplayPort pasivo"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadespassivedeep"; the core string #63153
++msgctxt "#57803"
++msgid "AMD graphics through a passive DisplayPort to HDMI adaptor (DP++) only. Off (the default): a video of more than 8 bits per colour goes out at 8 bits, with the dithering of the driver, as the menus and 8-bit videos do: deep colour through such adaptors left some displays without a picture. On: it goes out at the deepest colour that the display and the adaptor declare. HDR is not changed. Where \"Maximum bit depth\" has a value, that value decides. Applies with the next change of mode or the next video."
++msgstr "Solo gráficos AMD a través de un adaptador pasivo de DisplayPort a HDMI (DP++). Desactivado (lo predeterminado): un vídeo de más de 8 bits por color sale a 8 bits, con el difuminado del controlador, como los menús y los vídeos de 8 bits: el color profundo a través de esos adaptadores dejó algunas pantallas sin imagen. Activado: sale con el color más profundo que declaran la pantalla y el adaptador. El HDR no cambia. Donde \"Profundidad máxima de bits\" tiene un valor, decide ese valor. Se aplica con el siguiente cambio de modo o el siguiente vídeo."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index cc9e594ebdb40ab596afd635256580c463a0124e..376ff3b7d23daf7dfa58797368c43ec1188fae89 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3824,6 +3824,18 @@ msgctxt "#57801"
+ msgid "On (the default): when the network's DNS server never answers IPv6 queries (AAAA), an add-on gets the IPv4 address of a server at once, instead of waiting about 15 seconds for each new server. An IPv6 answer that comes within 50 ms is used as before, and on a network of IPv6 alone nothing changes. Off: each lookup waits for both answers, as in Python itself. Turn it off if an add-on cannot connect on a network whose IPv4 does not work. A change applies to add-ons as they start."
+ msgstr "Activado (lo predeterminado): cuando el servidor DNS de la red nunca contesta las consultas IPv6 (AAAA), un complemento obtiene al instante la dirección IPv4 de un servidor, en lugar de esperar unos 15 segundos por cada servidor nuevo. Una respuesta IPv6 que llega en 50 ms se usa como antes, y en una red solo IPv6 no cambia nada. Desactivado: cada búsqueda espera las dos respuestas, como en Python. Desactívalo si un complemento no puede conectar en una red cuyo IPv4 no funciona. Un cambio se aplica a los complementos al iniciarse."
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadespassivedeep"; the core string #63152
++msgctxt "#57802"
++msgid "Deep colour through a passive DisplayPort adaptor"
++msgstr "Color profundo a través de un adaptador DisplayPort pasivo"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadespassivedeep"; the core string #63153
++msgctxt "#57803"
++msgid "AMD graphics through a passive DisplayPort to HDMI adaptor (DP++) only. Off (the default): a video of more than 8 bits per colour goes out at 8 bits, with the dithering of the driver, as the menus and 8-bit videos do: deep colour through such adaptors left some displays without a picture. On: it goes out at the deepest colour that the display and the adaptor declare. HDR is not changed. Where \"Maximum bit depth\" has a value, that value decides. Applies with the next change of mode or the next video."
++msgstr "Solo gráficos AMD a través de un adaptador pasivo de DisplayPort a HDMI (DP++). Desactivado (lo predeterminado): un vídeo de más de 8 bits por color sale a 8 bits, con el difuminado del controlador, como los menús y los vídeos de 8 bits: el color profundo a través de esos adaptadores dejó algunas pantallas sin imagen. Activado: sale con el color más profundo que declaran la pantalla y el adaptador. El HDR no cambia. Donde \"Profundidad máxima de bits\" tiene un valor, decide ese valor. Se aplica con el siguiente cambio de modo o el siguiente vídeo."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index ffdd6b6f76dedd893847446a0ed2b1799224daf6..b9c0d1c64fa0115a2c0a78209bce145459be27f0 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -5726,6 +5726,20 @@
+         </dependencies>
+         <control type="spinner" format="string" />
+       </setting>
++      <setting id="videoscreen.hadespassivedeep" type="boolean" label="63152" help="63153">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>false</default>
++        <dependencies>
++          <dependency type="visible" on="property" name="supportspassivedeep"/>
++        </dependencies>
++        <control type="toggle" />
++      </setting>
+       <setting id="videoscreen.hadesfloatoutput" type="boolean" label="59993" help="59994">
+         <requirement>
+           <and>
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index ace81686f439dcc4bec151ec968104c1f1ae2db1..6d87e89a207a54ae83054f63be2689d4de9140fb 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -418,6 +418,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeshdr420",
+     "videoscreen.hadescolorformat",
+     "videoscreen.hadesmaxbpc",
++    "videoscreen.hadespassivedeep",
+     "videoscreen.hadesfloatoutput",
+     "videoscreen.hadeshdrdepth",
+     "videoscreen.hadeshdrmorebits",
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index c6007d71a80e86fc71380a02a7f02466a11edd1c..b63513de65f2e7346c0881112a0ca98cd4ab9140 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -184,6 +184,16 @@ bool SupportsMaxBitsChoice(const std::string& /*condition*/,
+   return winSystem && winSystem->SupportsMaxBitsChoice();
+ }
+ 
++// Hades (2.0): "Deep colour through a passive DisplayPort adaptor", where an output of amdgpu says
++// whether a passive dual-mode adaptor is behind it
++bool SupportsPassiveDeepChoice(const std::string& /*condition*/,
++                               const std::string& /*value*/,
++                               const SettingConstPtr& /*setting*/)
++{
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->SupportsPassiveDeepChoice();
++}
++
+ // Hades: "Video at its own rate with VRR", where the output offers VRR
+ bool SupportsVrrVideoChoice(const std::string& /*condition*/,
+                             const std::string& /*value*/,
+@@ -685,6 +695,7 @@ void CSettingConditions::Initialize()
+   m_complexConditions.try_emplace("supportshdr10tunnel", SupportsHdr10TunnelChoice);
+   m_complexConditions.try_emplace("supportsdeeprgb", SupportsDeepRgbChoice);
+   m_complexConditions.try_emplace("supportsmaxbits", SupportsMaxBitsChoice);
++  m_complexConditions.try_emplace("supportspassivedeep", SupportsPassiveDeepChoice);
+   m_complexConditions.try_emplace("supportshdmivrroff", SupportsHdmiVrrChoice);
+   m_complexConditions.try_emplace("supportscontenttype", SupportsContentTypeChoice);
+   m_complexConditions.try_emplace("supportsvrrvideo", SupportsVrrVideoChoice);
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 127fe3189a62a5fd9582c1ffb8732b65c7bcb795..b5bfcd5e152061a4d20f41415184323ca49392a8 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -517,6 +517,8 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESHDRRGB12 = "videoscreen.hadeshdrrgb12";
+   //! Hades: the depth of the link by the user's choice: 0 automatic, 8, 10 or 12 ("max bpc")
+   static constexpr auto SETTING_VIDEOSCREEN_HADESMAXBPC = "videoscreen.hadesmaxbpc";
++  //! Hades (2.0): deep colour through a passive DisplayPort adaptor of amdgpu (LinkDepth.h)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESPASSIVEDEEP = "videoscreen.hadespassivedeep";
+   //! Hades: native output through the DisplayPort to HDMI converter of a board (i915 and xe): 0
+   //! automatic (boards where it was seen working), 1 on, 2 off; from the next video
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVCONVERTER = "videoscreen.hadesdvconverter";
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 73c99a851d4591dcf922c094857b30d5e4952be8..7ba1c992e3718c5aa94d5bb1f3c8dca334d28428 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -1085,9 +1085,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // their editor (Estuary: the core id less 8000)
+   if ((labelId >= 60570 && labelId <= 60589) || (labelId >= 60636 && labelId <= 60699))
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
+-  // Hades (2.0): fast name lookups for add-ons (System > Internet access): label and help (Estuary:
+-  // the core id less 5350)
+-  if (labelId >= 63150 && labelId <= 63151)
++  // Hades (2.0): fast name lookups for add-ons (System > Internet access) and deep colour through a
++  // passive DisplayPort adaptor (System > Display): label and help (Estuary: the core id less 5350)
++  if (labelId >= 63150 && labelId <= 63153)
+     return CGUIUtils::GetHadesString(labelId, labelId - 5350);
+   return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(labelId);
+ }
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 8365039d401a78b34d9b728513f0b3a7e5faeed2..265b827123257c7bf0a5c7787e5b37bef7e190e9 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -128,6 +128,10 @@ public:
+   //! \brief Hades: Kodi can set the depth of the link ("max bpc") on this output by the user's
+   //! choice (not nvidia-drm, which has its own setting for HDR): the setting for it is shown.
+   virtual bool SupportsMaxBitsChoice() const { return false; }
++  //! \brief Hades (2.0): an output of amdgpu on a DisplayPort connector that says whether a passive
++  //! dual-mode adaptor is behind it: the setting of deep colour through such an adaptor is shown
++  //! (windowing/gbm/LinkDepth.h)
++  virtual bool SupportsPassiveDeepChoice() const { return false; }
+   //! \brief Hades: the connector has NV_HDMI_VRR_OFF (nvidia-drm): Kodi can leave HDMI VRR off in
+   //! the mode sets it makes, by the user's choice: the setting for it is shown.
+   virtual bool SupportsHdmiVrrChoice() const { return false; }
+diff --git a/xbmc/windowing/gbm/LinkDepth.h b/xbmc/windowing/gbm/LinkDepth.h
+index c26b3737d7aca5bfafa42cf53c68cc704cb04e16..74f60bdd7e2040006c9915255c8fbf62ccc7dc9a 100644
+--- a/xbmc/windowing/gbm/LinkDepth.h
++++ b/xbmc/windowing/gbm/LinkDepth.h
+@@ -45,6 +45,18 @@ namespace KODI::WINDOWING::GBM
+  * 8 bits goes out at 8 bits, with the dither of amdgpu, which the setting "Maximum bit depth"
+  * can still undo.
+  *
++ * (Hades, 2.0) SDR of more than 8 bits goes out at 8 bits there too, dithered by amdgpu: what
++ * failed through the adaptor was deep colour, not the clock (12 bits at 222.75 MHz gave no
++ * picture, 8 bits at 297 MHz did), and a 10-bit picture asked for it. A 3D MV-HEVC of 10 bits in
++ * frame packing at 1080p23.976 went out so at 12 bits (222.5 MHz) from the same A10-8730B through
++ * a passive adaptor to a Philips 3D TV that declares 36-bit deep colour and 225 MHz, and the TV
++ * had no signal, while a 3D Blu-ray of 8 bits in the same mode (148.35 MHz) played (forum,
++ * 2026-12). The setting "Deep colour through a passive DisplayPort adaptor" sends it at the
++ * driver's depth, as before (PassiveAdaptorDeepAt8()). HDR keeps the driver's depth: on DCN,
++ * amdgpu sends HDR in YCbCr 4:2:2 at 12 bits where RGB would leave at 8 (linux-9945), which
++ * carries no deep colour on the link and needs "max bpc" 10 or more; holding it at 8 would take
++ * that away.
++ *
+  * A change of "max bpc" is a modeset in the kernel (drm_atomic_helper_check_modeset():
+  * connectors_changed), and on nvidia-drm a modeset of NVKMS that sets the head again
+  * (NvKmsKapiApplyModeSetConfig(): colorBpcChanged). So the depth changes only in a request that
+@@ -86,6 +98,10 @@ struct LinkDepthOutput
+   //! (a Wayland compositor: Flatpak applications that Kodi starts after it stopped) left it lower,
+   //! the first commit of Kodi on the output puts it back, as it is on a connector that none had.
+   bool defaultsToMaximum = false;
++  //! ... and SDR of more than 8 bits goes out at 8 bits too, dithered by the driver: a passive
++  //! dual-mode adaptor of amdgpu, unless the user asks for deep colour through it
++  //! (PassiveAdaptorDeepAt8())
++  bool deepAt8 = false;
+ };
+ 
+ /*!
+@@ -98,6 +114,16 @@ constexpr bool PassiveAdaptorSdrAt8(bool amdgpuDisplayPort, std::optional<uint64
+   return amdgpuDisplayPort && dualMode.has_value() && (*dualMode == 1 || *dualMode == 2);
+ }
+ 
++/*!
++ * \brief Hades (2.0): SDR of more than 8 bits at 8 bits through the passive dual-mode adaptor of
++ *        PassiveAdaptorSdrAt8() too, unless the setting "Deep colour through a passive
++ *        DisplayPort adaptor" is on (then as before: the driver's depth)
++ */
++constexpr bool PassiveAdaptorDeepAt8(bool passiveSdrAt8, bool deepChosen)
++{
++  return passiveSdrAt8 && !deepChosen;
++}
++
+ //! "max bpc" holds the link at 8 bits (below 10: nvidia-drm asks NVKMS for 8 there and for
+ //! nothing from 10 on, nv_drm_connector_requested_bpc(); Kodi sets only 8 or the maximum)
+ constexpr bool LinkHeldAt8(uint64_t maxBpc)
+@@ -114,7 +140,7 @@ constexpr uint64_t LinkDepthWanted(const LinkDepthOutput& out, LinkContent conte
+     case LinkContent::HDR:
+       return hdrSetting == 8 ? 8 : out.maximum;
+     case LinkContent::SDR_DEEP:
+-      return out.maximum;
++      return out.deepAt8 ? 8 : out.maximum;
+     case LinkContent::SDR:
+     case LinkContent::DV:
+       break;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index f656af0566d5b9f575fdf8708c130ea9e79bf4b5..bca145e92dc07ef9b16a7c49d1e71b7ec0cf4776 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -8109,6 +8109,17 @@ void CWinSystemGbm::OutputFormatCommitted()
+   m_formatStaged.reset();
+ }
+ 
++namespace
++{
++// Hades (2.0): "Deep colour through a passive DisplayPort adaptor" is on (LinkDepth.h)
++bool PassiveDeepChosen()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  return settings && settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESPASSIVEDEEP);
++}
++} // namespace
++
+ // Hades: what Kodi does with the depth of the link of this output (LinkDepth.h), read when it takes
+ // the output, as m_hdrDepthChoice is
+ void CWinSystemGbm::ReadLinkDepthOutput(CDRMConnector& connector)
+@@ -8118,6 +8129,7 @@ void CWinSystemGbm::ReadLinkDepthOutput(CDRMConnector& connector)
+   m_linkHeldForHdr = false;
+   m_linkNewOutput = true;
+   m_linkWaitTold = false;
++  m_linkPassiveDeepTold = false;
+   m_linkNextContent.reset();
+   m_linkAmdgpuDualMode = false;
+   const auto limits = connector.GetRangePropertyLimits("max bpc");
+@@ -8155,6 +8167,7 @@ void CWinSystemGbm::ReadLinkDepthOutput(CDRMConnector& connector)
+     m_linkAmdgpuDualMode = true;
+     m_linkDepth.sdrAt8 =
+         PassiveAdaptorSdrAt8(true, connector.ReadPropertyValue(DV_DUAL_MODE::PROPERTY));
++    m_linkDepth.deepAt8 = PassiveAdaptorDeepAt8(m_linkDepth.sdrAt8, PassiveDeepChosen());
+   }
+   m_linkDepth.maximum = limits->second;
+   // (the drivers that give a connector the top of its range of "max bpc" and keep it there: what a
+@@ -8168,17 +8181,23 @@ void CWinSystemGbm::ReadLinkDepthOutput(CDRMConnector& connector)
+               value ? std::to_string(*value) : std::string("not readable"));
+   else
+     CLog::Log(LOGINFO,
+-              "Output depth: {} ({}): Kodi sets \"max bpc\" for what it shows: {}; HDR, and SDR of "
+-              "more than 8 bits, at the depth the driver takes ({}); it has {} now",
++              "Output depth: {} ({}): Kodi sets \"max bpc\" for what it shows: {}; {} at the "
++              "depth the driver takes ({}); it has {} now",
+               connector.GetName(), driver.empty() ? "unknown driver" : driver,
+               m_linkAmdgpuDualMode
+-                  ? (m_linkDepth.sdrAt8
++                  ? (m_linkDepth.deepAt8
++                         ? "SDR at 8 bits through the passive dual-mode adaptor behind this "
++                           "DisplayPort output, as Windows and Intel graphics send it there (a "
++                           "picture of more than 8 bits dithered to 8 by the driver: \"Deep colour "
++                           "through a passive DisplayPort adaptor\" is off)"
++                     : m_linkDepth.sdrAt8
+                          ? "SDR of 8 bits at 8 bits through the passive dual-mode adaptor behind "
+                            "this DisplayPort output, as Windows and Intel graphics send it there"
+                          : "SDR at the depth the driver takes (no passive dual-mode adaptor behind "
+                            "this DisplayPort output now)")
+               : m_linkDepth.sdrAt8 ? "SDR of 8 bits at 8 bits, as Windows sends it"
+                                    : "SDR at the depth the driver takes (no HDMI link)",
++              m_linkDepth.deepAt8 ? "HDR" : "HDR, and SDR of more than 8 bits,",
+               m_linkDepth.maximum,
+               value ? std::to_string(*value) : std::string("nothing readable"));
+ }
+@@ -8294,14 +8313,24 @@ void CWinSystemGbm::QueueLinkDepth(LinkContent content,
+   if (m_linkAmdgpuDualMode)
+   {
+     const bool before = m_linkDepth.sdrAt8;
++    const bool deepBefore = m_linkDepth.deepAt8;
+     m_linkDepth.sdrAt8 =
+         PassiveAdaptorSdrAt8(true, connector->ReadPropertyValue(DV_DUAL_MODE::PROPERTY));
++    m_linkDepth.deepAt8 = PassiveAdaptorDeepAt8(m_linkDepth.sdrAt8, PassiveDeepChosen());
+     if (before != m_linkDepth.sdrAt8)
+       CLog::Log(LOGINFO,
+                 "Output depth: {} now has {} passive dual-mode adaptor behind it: SDR of 8 bits "
+                 "goes out {}",
+                 connector->GetName(), m_linkDepth.sdrAt8 ? "a" : "no",
+                 m_linkDepth.sdrAt8 ? "at 8 bits" : "at the depth the driver takes");
++    if (deepBefore != m_linkDepth.deepAt8)
++      CLog::Log(LOGINFO,
++                "Output depth: {}: SDR of more than 8 bits goes out {}",
++                connector->GetName(),
++                m_linkDepth.deepAt8
++                    ? "at 8 bits through the passive dual-mode adaptor, dithered by the driver "
++                      "(\"Deep colour through a passive DisplayPort adaptor\" is off)"
++                    : "at the depth the driver takes");
+   }
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+@@ -8319,6 +8348,18 @@ void CWinSystemGbm::QueueLinkDepth(LinkContent content,
+     linkDepth.maximum = 8;
+   const LinkDepthStep step =
+       LinkDepthFor(linkDepth, content, hdrSetting, current, setsHead, firstCommit);
++  // (Hades, 2.0: a picture of more than 8 bits that the rule of the passive adaptor keeps at 8 bits,
++  // said once while such pictures go out; the request that lowers the depth says it itself)
++  if (content != LinkContent::SDR_DEEP || !linkDepth.deepAt8)
++    m_linkPassiveDeepTold = false;
++  else if (!step.maxBpc && !step.waits && LinkHeldAt8(current) &&
++           !std::exchange(m_linkPassiveDeepTold, true))
++    CLog::Log(LOGINFO,
++              "Output depth: a picture of more than 8 bits stays at 8 bits on {} {}: it goes "
++              "through the passive dual-mode adaptor behind this DisplayPort output, dithered by "
++              "the driver (\"Deep colour through a passive DisplayPort adaptor\" is off); the "
++              "kernel log says how the link goes",
++              connector->GetName(), with);
+   const char* const what = content == LinkContent::HDR  ? "HDR"
+                            : content == LinkContent::DV ? "native Dolby Vision"
+                                                         : "SDR";
+@@ -8366,6 +8407,10 @@ void CWinSystemGbm::QueueLinkDepth(LinkContent content,
+                 what, connector->GetName(), current, with,
+                 content == LinkContent::DV
+                     ? "the depth of the transport of native Dolby Vision, which sets it itself"
++                : content == LinkContent::SDR_DEEP && linkDepth.deepAt8
++                    ? "its picture has more than 8 bits per component and goes through the passive "
++                      "dual-mode adaptor behind this DisplayPort output, dithered to 8 by the "
++                      "driver (\"Deep colour through a passive DisplayPort adaptor\" is off)"
+                     : "its picture has 8 bits per component, which go out as they are, as Windows "
+                       "sends SDR");
+     else
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 931c7d08895f25306b49c1c3ec2393bf4c17aff9..9b652b9e8b9879422e926baaf701add0711fcded 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -341,6 +341,7 @@ public:
+     return m_hdr10TunnelProperty && m_DRM && m_DRM->DriverName() == "amdgpu";
+   }
+   bool SupportsMaxBitsChoice() const override { return m_maxBitsChoice; }
++  bool SupportsPassiveDeepChoice() const override { return m_linkAmdgpuDualMode; }
+   bool SupportsHdmiVrrChoice() const override { return m_hdmiVrrChoice; }
+   bool SupportsVrrVideoChoice() const override { return m_vrrVideoChoice; }
+   bool SupportsContentTypeChoice() const override { return m_contentTypeChoice; }
+@@ -1197,6 +1198,9 @@ protected:
+   bool m_linkNewOutput{true};
+   //! ... a lower depth waits for a request that sets the head again, and the log said so
+   bool m_linkWaitTold{false};
++  //! ... (2.0) a picture of more than 8 bits stays at 8 bits through a passive dual-mode adaptor of
++  //! amdgpu (LinkDepthOutput::deepAt8), and the log said so
++  bool m_linkPassiveDeepTold{false};
+   //! ... where native Dolby Vision ends with a change of mode, what that mode will carry (the
+   //! video that opens in it: SetFullScreen() of the GLES context)
+   std::optional<LinkContent> m_linkNextContent;

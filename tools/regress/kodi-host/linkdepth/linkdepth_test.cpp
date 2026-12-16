@@ -13,11 +13,22 @@
  *     a DV exit with a change of mode stays one commit, an HDR10 start or stop adds no commit and
  *     no commit that sets the head only for the depth, and the depth on the screen is the one
  *     wanted, at GUI rates of 60, 119.88 and 120 Hz.
+ *  3. (2.0) A passive dual-mode adaptor of amdgpu (PassiveAdaptorSdrAt8(), PassiveAdaptorDeepAt8()):
+ *     SDR of 8 bits and, with "Deep colour through a passive DisplayPort adaptor" off (the default),
+ *     SDR of more than 8 bits at 8 bits; HDR at the driver's depth; with the setting on, every
+ *     decision exactly as before; without an adaptor, as before whatever the setting. The case of
+ *     the forum (a 3D MV-HEVC of 10 bits with no signal on a Philips 3D TV that declares 36-bit deep
+ *     colour and 225 MHz, in frame packing at 1080p23.976 through a passive adaptor of an A10-8730B,
+ *     while a 3D Blu-ray of 8 bits played) and issue 26, with a model of what amdgpu takes for "max
+ *     bpc" (amdgpu_dm_convert_color_depth_from_display_info(),
+ *     adjust_colour_depth_from_display_info(), link_validate_mode_timing(), RGB): the MV-HEVC now at 8
+ *     bits and 148352 kHz, the link of the Blu-ray that played; before, 12 bits at 222528 kHz.
  * Built with -I <Kodi tree>/xbmc; each failure prints FAIL; the last line says PASSED or FAILED.
  */
 #include "windowing/gbm/LinkDepth.h"
 #include "windowing/gbm/ModeChangeHold.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -635,6 +646,125 @@ void ModelTests()
             }
   std::printf("model: %d runs\n", runs);
 }
+
+// ------------------------------------------------------------------------------------- 3
+// What amdgpu sends for RGB over a passive adaptor at a "max bpc": the display's depth (12 for 36-bit
+// deep colour) at most max bpc, even; then down by 2 while the TMDS clock is above the display's
+// (adjust_colour_depth_from_display_info()) or the adaptor's (link_validate_mode_timing(),
+// DC_EXCEED_DONGLE_CAP, and create_validate_stream_for_sink() again 2 lower). 0: no depth fits.
+int AmdgpuBpc(uint64_t maxBpc, int pixelKHz, int displayBpc, int displayTmdsKHz, int adaptorKHz, int& tmdsKHz)
+{
+  int bpc = std::min(displayBpc, static_cast<int>(maxBpc));
+  bpc -= bpc & 1;
+  for (; bpc >= 8; bpc -= 2)
+  {
+    const int tmds = static_cast<int>(static_cast<int64_t>(pixelKHz) * bpc / 8);
+    if (tmds <= displayTmdsKHz && tmds <= adaptorKHz)
+    {
+      tmdsKHz = tmds;
+      return bpc;
+    }
+  }
+  tmdsKHz = 0;
+  return 0;
+}
+
+bool Same(const LinkDepthStep& a, const LinkDepthStep& b)
+{
+  return a.maxBpc == b.maxBpc && a.waits == b.waits && a.raises == b.raises && a.restores == b.restores;
+}
+
+// an amdgpu DisplayPort output, as CWinSystemGbm::ReadLinkDepthOutput() and QueueLinkDepth() read it
+LinkDepthOutput AmdgpuDisplayPort(std::optional<uint64_t> dualMode, bool deepChosen)
+{
+  LinkDepthOutput o{true, PassiveAdaptorSdrAt8(true, dualMode), AMD_MAX, true};
+  o.deepAt8 = PassiveAdaptorDeepAt8(o.sdrAt8, deepChosen);
+  return o;
+}
+
+void PassiveAdaptorTests()
+{
+  // the rules
+  Check(PassiveAdaptorSdrAt8(true, 1) && PassiveAdaptorSdrAt8(true, 2),
+        "adaptor: an HDMI adaptor (1) and another one (2) behind an amdgpu DisplayPort output");
+  Check(!PassiveAdaptorSdrAt8(true, 0) && !PassiveAdaptorSdrAt8(true, std::nullopt) &&
+            !PassiveAdaptorSdrAt8(true, 3) && !PassiveAdaptorSdrAt8(false, 1),
+        "adaptor: none, unreadable, unknown, or not amdgpu DisplayPort: no rule");
+  Check(PassiveAdaptorDeepAt8(true, false), "adaptor, setting off: deeper SDR at 8 bits");
+  Check(!PassiveAdaptorDeepAt8(true, true), "adaptor, setting on: deeper SDR at the driver's depth");
+  Check(!PassiveAdaptorDeepAt8(false, false) && !PassiveAdaptorDeepAt8(false, true),
+        "no adaptor: deeper SDR at the driver's depth whatever the setting");
+
+  const LinkDepthOutput off = AmdgpuDisplayPort(1, false);
+  const LinkDepthOutput on = AmdgpuDisplayPort(1, true);
+  Check(LinkDepthWanted(off, LinkContent::SDR, 0) == 8, "adaptor: SDR of 8 bits at 8");
+  Check(LinkDepthWanted(off, LinkContent::SDR_DEEP, 0) == 8, "adaptor, setting off: SDR of 10 bits at 8");
+  Check(LinkDepthWanted(off, LinkContent::HDR, 0) == AMD_MAX,
+        "adaptor: HDR at the driver's depth (its 4:2:2 at 12 bits needs max bpc 10 or more)");
+  Check(LinkDepthWanted(off, LinkContent::DV, 0) == 8, "adaptor: native DV at 8 (its transport)");
+  Check(LinkDepthWanted(on, LinkContent::SDR_DEEP, 0) == AMD_MAX, "adaptor, setting on: SDR of 10 bits at 16");
+
+  // with the setting on, and without an adaptor whatever the setting: every decision as before 2.0
+  // (the output of 1.1 to 1.3, which had no deepAt8)
+  const LinkDepthOutput before{true, true, AMD_MAX, true};
+  const LinkDepthOutput beforeNone{true, false, AMD_MAX, true};
+  int differ = 0;
+  for (const LinkContent c : {LinkContent::SDR, LinkContent::SDR_DEEP, LinkContent::HDR, LinkContent::DV})
+    for (const int hdr : {0, 8})
+      for (const uint64_t cur : {8u, 9u, 10u, 12u, 16u})
+        for (const bool head : {false, true})
+          for (const bool first : {false, true})
+          {
+            differ += !Same(LinkDepthFor(on, c, hdr, cur, head, first), LinkDepthFor(before, c, hdr, cur, head, first));
+            differ += LinkDepthWanted(on, c, hdr) != LinkDepthWanted(before, c, hdr);
+            for (const bool chosen : {false, true})
+            {
+              for (const std::optional<uint64_t> none : {std::optional<uint64_t>{0}, std::optional<uint64_t>{}})
+                differ += !Same(LinkDepthFor(AmdgpuDisplayPort(none, chosen), c, hdr, cur, head, first),
+                                LinkDepthFor(beforeNone, c, hdr, cur, head, first));
+            }
+          }
+  Check(differ == 0, "setting on, or no adaptor: every decision as before (" + std::to_string(differ) + " differ)");
+
+  // the forum: 1920x2205 at 23.976 Hz (2750 x 2250), a Philips 3D TV of 36-bit deep colour and 225 MHz
+  const int fp = 148352;
+  for (const int adaptor : {300000, 340000})
+  {
+    const std::string at = " (an adaptor of " + std::to_string(adaptor) + " kHz)";
+    int tmds = 0;
+    // the 3D Blu-ray (MVC, 8 bits): SDR at 8, as in 1.1 to 1.3, from the GUI at 8 with the mode
+    LinkDepthStep s = LinkDepthFor(off, LinkContentOfVideo(false, false, false), 0, 8, true);
+    Check(!s.maxBpc && AmdgpuBpc(8, fp, 12, 225000, adaptor, tmds) == 8 && tmds == fp,
+          "forum: the 3D Blu-ray in frame packing at 8 bits, 148352 kHz" + at);
+    // the 3D MV-HEVC of 10 bits, its HDR sent as SDR for 3D: SDR of more than 8 bits
+    const LinkContent mv = LinkContentOfVideo(false, false, true);
+    Check(mv == LinkContent::SDR_DEEP, "forum: the MV-HEVC opens as SDR of more than 8 bits" + at);
+    s = LinkDepthFor(off, mv, 0, 8, true);
+    Check(!s.maxBpc && !s.raises && !s.waits, "forum: the mode of the MV-HEVC keeps max bpc 8" + at);
+    s = LinkDepthFor(off, LinkContentOfPicture(true, false, true), 0, 8, false);
+    Check(!s.maxBpc && !s.raises && !s.waits, "forum: its pictures change nothing, no modeset" + at);
+    Check(AmdgpuBpc(8, fp, 12, 225000, adaptor, tmds) == 8 && tmds == 148352,
+          "forum: the MV-HEVC at 8 bits, 148352 kHz: the link of the Blu-ray that played" + at);
+    // before 2.0, and with the setting on: the driver's depth, 12 bits at 222528 kHz
+    s = LinkDepthFor(on, mv, 0, 8, true);
+    Check(s.maxBpc == std::optional<uint64_t>{AMD_MAX} && !s.raises &&
+              AmdgpuBpc(*s.maxBpc, fp, 12, 225000, adaptor, tmds) == 12 && tmds == 222528,
+          "forum, setting on (as before): the MV-HEVC at 12 bits, 222528 kHz" + at);
+    s = LinkDepthFor(on, LinkContentOfPicture(true, false, true), 0, 8, false);
+    Check(s.maxBpc == std::optional<uint64_t>{AMD_MAX} && s.raises,
+          "forum, setting on (as before): a picture of 10 bits raises the link with a modeset" + at);
+    // a 2D video of 10 bits at 1080p24 on the same TV: the same rule
+    s = LinkDepthFor(off, LinkContentOfVideo(false, false, true), 0, 8, true);
+    Check(!s.maxBpc && AmdgpuBpc(8, 148500, 12, 225000, adaptor, tmds) == 8 && tmds == 148500,
+          "forum: a 2D video of 10 bits at 1080p24 at 8 bits too" + at);
+  }
+  // issue 26: an LG 3D TV of 36-bit deep colour and 300 MHz through an adaptor of 300 MHz
+  int tmds = 0;
+  Check(AmdgpuBpc(AMD_MAX, 148500, 12, 300000, 300000, tmds) == 12 && tmds == 222750,
+        "issue 26: 1080p60 at 12 bits, 222750 kHz, which gave no picture");
+  Check(AmdgpuBpc(AMD_MAX, 297000, 12, 300000, 300000, tmds) == 8 && tmds == 297000,
+        "issue 26: 4K30 only at 8 bits, 297000 kHz, which did");
+}
 } // namespace
 
 
@@ -642,6 +772,7 @@ int main()
 {
   DecisionTests();
   ModelTests();
+  PassiveAdaptorTests();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   std::printf("%s\n", g_failures ? "LINKDEPTH-TEST FAILED" : "LINKDEPTH-TEST PASSED");
   return g_failures ? 1 : 0;

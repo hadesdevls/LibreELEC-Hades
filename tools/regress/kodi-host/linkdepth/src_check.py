@@ -305,5 +305,26 @@ tcp = code(body(drmat, "CDRMAtomic::PropertyTest CDRMAtomic::TestConnectorProper
 check("CDRMAtomicRequest request;" in tcp and "m_req" not in tcp and len(re.findall(r"drmModeAtomicCommit\(", tcp)) == 1
       and re.search(r"drmModeAtomicCommit\(m_fd, request\.Get\(\),\s*DRM_MODE_ATOMIC_TEST_ONLY\b", tcp) is not None,
       "S3b TestConnectorProperties() commits a request of its own, TEST_ONLY, and nothing of the pending one")
+# S4 (2.0, forum: a 3D MV-HEVC with no signal through a passive adaptor of amdgpu): where Kodi reads whether a passive
+# dual-mode adaptor is behind an amdgpu DisplayPort output (when it takes the output, and again with each request), it
+# sets deepAt8 from it and from "Deep colour through a passive DisplayPort adaptor"; that setting is Expert, off by
+# default, and shown where such an output is (supportspassivedeep).
+DEEP = (r"m_linkDepth\.sdrAt8\s*=\s*PassiveAdaptorSdrAt8\(true,[^;]*\);\s*"
+        r"m_linkDepth\.deepAt8\s*=\s*PassiveAdaptorDeepAt8\(m_linkDepth\.sdrAt8,\s*PassiveDeepChosen\(\)\);")
+rl = nocomm(body(gbm, "void CWinSystemGbm::ReadLinkDepthOutput("))
+ql = nocomm(body(gbm, "void CWinSystemGbm::QueueLinkDepth("))
+check(len(re.findall(DEEP, rl)) == 1 and len(re.findall(DEEP, ql)) == 1,
+      "S4 deepAt8 is set with the adaptor's rule when the output is taken and with each request")
+chosen = nocomm(body(gbm, "bool PassiveDeepChosen()"))
+check("GetBool(CSettings::SETTING_VIDEOSCREEN_HADESPASSIVEDEEP)" in chosen,
+      "S4 ... from the setting \"Deep colour through a passive DisplayPort adaptor\"")
+sh = open(root + "/xbmc/settings/Settings.h", encoding="utf-8").read()
+sx = open(root + "/system/settings/settings.xml", encoding="utf-8").read()
+pd = re.search(r'<setting id="videoscreen\.hadespassivedeep" type="boolean" label="63152" help="63153">(.*?)</setting>',
+               sx, re.S)
+check('SETTING_VIDEOSCREEN_HADESPASSIVEDEEP = "videoscreen.hadespassivedeep";' in sh and pd is not None and
+      "<level>3</level>" in pd.group(1) and "<default>false</default>" in pd.group(1) and
+      'name="supportspassivedeep"' in pd.group(1),
+      "S4 ... which is Expert, off by default, and shown where an amdgpu DisplayPort output is")
 print("%s: %d failed" % ("SRC-CHECK PASSED" if not failures else "SRC-CHECK FAILED", failures))
 sys.exit(1 if failures else 0)
