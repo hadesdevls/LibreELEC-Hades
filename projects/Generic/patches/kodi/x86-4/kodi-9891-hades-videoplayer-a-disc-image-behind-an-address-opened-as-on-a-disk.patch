@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:41:54 +0000
+Subject: [PATCH] [Hades][VideoPlayer] A disc image behind an address opened as
+ on a disk
+
+Where an address of the internet leads to a disc image (by its
+extension, or by its type), the branch of an internet stream in
+CDVDFactoryInputStream::CreateInputStream() opened it with a dispatch
+of its own: a Blu-ray where UTILS::DISCS::IsBlurayDiscImage() said so,
+else a DVD. It now calls CreateInputStream() once more with the item of
+where the address leads, without a second look for external audio (the
+first call made it for the address), and the factory's own branch of a
+disc image, which comes before that of an internet stream, opens it as
+it opens an image on a disk: a Blu-ray where the image has
+BDMV/index.bdmv or BDMV/INDEX.BDM, else a DVD. So the factory has one
+test of a Blu-ray image instead of two that could disagree, and no
+longer includes utils/DiscsUtils.h.
+---
+ .../DVDInputStreams/DVDFactoryInputStream.cpp       | 13 +++++--------
+ 1 file changed, 5 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
+index bd9d2a612aaa64dc1747d35626109ab0c72e1ed0..afab7479357abf8929b4c408a6f7c7b405b6a0e2 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
+@@ -32,7 +32,6 @@
+ #include "filesystem/HttpSourceMemory.h"
+ #include "filesystem/IFileTypes.h"
+ #include "storage/MediaManager.h"
+-#include "utils/DiscsUtils.h"
+ #include "utils/FileUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+@@ -205,18 +204,16 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVide
+       }
+     }
+ 
+-    // Hades: the address led to a disc image (its extension, or its type): opened as a disc, which
+-    // the file reader cannot play; normally CApplicationPlay found it before (DetectDiscImage())
++    // Hades: the address led to a disc image (its extension, or its type), which the file reader
++    // cannot play: the factory once more with where it leads, whose own branch of a disc image
++    // above opens it as one on a disk (its external audio was looked for already); normally
++    // CApplicationPlay found it before (DetectDiscImage())
+     if (finalFileitem.IsDiscImage())
+     {
+       CLog::Log(LOGINFO, "CDVDFactoryInputStream - {} leads to a disc image, {}: opened as a disc",
+                 XFILE::CHttpSourceMemory::ShortForLog(fileitem.GetDynPath()),
+                 XFILE::CHttpSourceMemory::ShortForLog(finalFileitem.GetDynPath()));
+-#ifdef HAVE_LIBBLURAY
+-      if (::UTILS::DISCS::IsBlurayDiscImage(finalFileitem))
+-        return std::make_shared<CDVDInputStreamBluray>(pPlayer, finalFileitem);
+-#endif
+-      return std::make_shared<CDVDInputStreamNavigator>(pPlayer, finalFileitem);
++      return CreateInputStream(pPlayer, finalFileitem, false);
+     }
+ 
+     if (finalFileitem.IsType(".m3u8"))

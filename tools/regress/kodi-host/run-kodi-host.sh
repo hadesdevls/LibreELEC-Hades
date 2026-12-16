@@ -359,6 +359,9 @@
 #             30 s where its address redirected to, without asking the address again, and the address asked
 #             where that fails (knownredirect_test.cpp: FindRecentRedirect() of HttpSourceMemory.cpp;
 #             knownredirect_src_check.py: CCurlFile)
+#   discimage (2.0) a disc image that an address of the internet led to, opened by the stream factory as one on a
+#             disk: the factory once more with where the address leads, whose own branch of a disc image takes it
+#             (fix/discimage_src_check.py), with its mutants
 #             (summary/summary_test.cpp: PlaybackSummary.h, with what one look costs), and in the source where it
 #             is looked at (twice a second at most, from memory) and how it is published (the values before their
 #             state, the keys kept when the page closes, the source said only while a video plays)
@@ -700,6 +703,7 @@ build() {
                      -I $S/fix/netstubs -I $X $X/filesystem/HttpSourceMemory.cpp $S/fix/credentials_test.cpp \
                      -o $D/t ;;
       credentials_src) cp $S/fix/credentials_src_check.py $D/t ;;
+      discimage_src) cp $S/fix/discimage_src_check.py $D/t ;;
       httpaddress) $CXX ${WERR:-} -Wall -Wextra -Wshadow $SAN -fno-sanitize-recover=all -I $S/fix/credstubs \
                      -I $S/fix/netstubs -I $X $X/filesystem/HttpSourceMemory.cpp $S/fix/httpaddress_test.cpp \
                      -o $D/t ;;
@@ -1241,7 +1245,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
     guiinfo_src) $RG_PY $D/t $K ;;
     aviunderscan_src) $RG_PY $D/t $K ;;
@@ -1378,6 +1382,7 @@ pass_re() {
     power_src) echo '^POWER-SRC PASSED$' ;;
     filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
     credentials_src) echo '^CREDENTIALS-SRC PASSED$' ;;
+    discimage_src) echo '^DISCIMAGE-SRC PASSED$' ;;
     onecon_src) echo '^ONECON-SRC PASSED$' ;;
     knownredirect_src) echo '^KNOWNREDIRECT-SRC PASSED$' ;;
     bluray_analysis_src) echo '^BLURAY-ANALYSIS-SRC PASSED$' ;;
@@ -2556,6 +2561,15 @@ stage_cache() {
   mutants_clean
 }
 STAGES="$STAGES cache"
+
+# (2.0) a disc image that an address of the internet led to, opened by the stream factory as one on a disk
+# (fix/discimage_src_check.py), with its mutants
+stage_discimage() {
+  check discimage_src
+  mutants discimage_src
+  mutants_clean
+}
+STAGES="$STAGES discimage"
 
 # (2.0) the images of the GUI that are not cached, fetched by jobs of their own: Kodi's own TestJobManager.cpp and
 # jobs/largetexture_test.cpp, each with address and undefined and with thread sanitizers, and their mutants (their

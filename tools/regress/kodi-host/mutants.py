@@ -5440,4 +5440,25 @@ MUTANTS = [
       [('system/language-overlay/*\n', '')], {'lang-src': 1}),
     m('lang-src-another-folder', 'xbmc/resources/LocalizeStrings.h',
       [('"special://xbmc/system/language-overlay/"', '"special://xbmc/system/language-overlays/"')], {'lang-src': 1}),
+    # ---- (2.0) a disc image that an address led to (fix/discimage_src_check.py): the dispatch of its own that the
+    # branch of an internet stream had (Blu-ray by DiscsUtils, else a DVD), the external audio looked for again, the
+    # item of the address asked for again (which would call the factory without end), the factory's own branch of
+    # a disc image not taking one of the internet (the same)
+    m('discimage-dispatch-before', 'xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp',
+      [('      return CreateInputStream(pPlayer, finalFileitem, false);\n',
+        '#ifdef HAVE_LIBBLURAY\n'
+        '      if (::UTILS::DISCS::IsBlurayDiscImage(finalFileitem))\n'
+        '        return std::make_shared<CDVDInputStreamBluray>(pPlayer, finalFileitem);\n'
+        '#endif\n'
+        '      return std::make_shared<CDVDInputStreamNavigator>(pPlayer, finalFileitem);\n')],
+      {'discimage_src': 3}),
+    m('discimage-audio-looked-for-again', 'xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp',
+      [('CreateInputStream(pPlayer, finalFileitem, false)', 'CreateInputStream(pPlayer, finalFileitem, true)')],
+      {'discimage_src': 1}),
+    m('discimage-address-again', 'xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp',
+      [('CreateInputStream(pPlayer, finalFileitem, false)', 'CreateInputStream(pPlayer, fileitem, false)')],
+      {'discimage_src': 1}),
+    m('discimage-own-branch-not-internet', 'xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp',
+      [('  if (fileitem.IsDiscImage())\n', '  if (fileitem.IsDiscImage() && !NETWORK::IsInternetStream(fileitem))\n')],
+      {'discimage_src': 2}),
 ]
