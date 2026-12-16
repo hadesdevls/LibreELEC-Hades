@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:38:07 +0000
+Subject: [PATCH] [Hades][AudioEngine] A flushed device starts again when it
+ takes a write
+
+After a flush that empties the device, nothing plays until the device
+takes the sink's next write; and an output that stopped starts when the
+device takes the sink's first write, not when the sink begins it. The
+engine now counts both as a stopped output: the sync readings taken
+until then are moved to the time the device took the write, as they are
+for an output that stopped (CSyncError::AddStopped(), Settle()).
+
+Before, a flush was no stop, and the output counted as started as the
+write began. When the sink's first write after a seek landed late (its
+thread switched out on a loaded host), every reading of the first
+average took the sound to start at once, the start was handed to the
+player's clock as in time, and the sound played behind the picture by
+about as long as the write was late: 216 ms with the write 250 ms late
+on a simulated device, 212 ms seen with ThreadSanitizer on a loaded
+host.
+
+The sink tells the flush before it answers, and the engine's reset after
+the answer keeps the sink's figures: a silence that the sink starts to
+write into the empty device right after the flush stays in the delay.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 48 ++++++++++++++++---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   | 10 +++-
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 12 ++++-
+ 3 files changed, 59 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index ac50e0316f4b4e00eb2be3ddc2b61418557af96f..299f6cbfc67d3b058962b3ffb677c0fb154abf25 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -142,13 +142,19 @@ bool IsPreferredDeviceAvailable(const AESinkDevice& configured, const AESinkDevi
+ }
+ } // unnamed namespace
+ 
+-void CEngineStats::Reset(unsigned int sampleRate, bool pcm)
++void CEngineStats::Reset(unsigned int sampleRate, bool pcm, bool sinkFlushed)
+ {
+   std::unique_lock lock(m_lock);
+-  m_sinkDelay.SetDelay(0.0);
++  // Hades: not the figures of the sink after a flush that it told first (SinkFlushed()): once it
++  // has answered, it may have started to write its own silence into the empty device, and this
++  // would leave that write out of the delay
++  if (!sinkFlushed)
++  {
++    m_sinkDelay.SetDelay(0.0);
++    m_sinkOwnPending = 0.0;
++  }
+   m_sinkSampleRate = sampleRate;
+   m_bufferedSamples = 0;
+-  m_sinkOwnPending = 0.0;
+   m_silenceHeld = false;
+   // Hades: not m_suspended: a reset of the figures of the output is no end of a suspension. A flush
+   // of the only stream resets them (FlushEngine()), and the player flushes its audio as it closes a
+@@ -185,11 +191,13 @@ void CEngineStats::SinkWrites(double ownPending)
+ {
+   std::unique_lock lock(m_lock);
+   m_sinkOwnPending = ownPending;
+-  SinkStarts();
++  // (a stopped output starts when the device takes the write, SinkStarts(); the silence that it
++  // was to put first is this write)
++  m_sinkPrimes = 0.0;
+ }
+ 
+ // Hades: a stopped output takes one period of the sink's own silence before the next packet
+-// (CActiveAESink::CountPriming()), and starts when the sink writes it, after the sink has opened
++// (CActiveAESink::CountPriming()), and starts when the device takes it, after the sink has opened
+ // the device if it was closed. The engine measures the sync of the packets that it sends meanwhile
+ // before that: the period is counted in the delay from the time the output stops, and those
+ // readings are moved by the time the output took to start (CSyncError::AddStopped(), Settle()).
+@@ -210,6 +218,29 @@ void CEngineStats::SinkPrimes(double primes)
+     m_sinkPrimes = primes;
+ }
+ 
++// Hades: a device that the sink emptied at a flush plays nothing until it takes the next write: the
++// output counts as stopped until then, as one that stopped (SinkStops(), with what it was to put
++// first then, none otherwise: the sink counts its silence as it writes it, SinkWrites()). And an
++// output starts when the device takes the sink's first write (UpdateSinkDelay()), not when the
++// sink starts it (SinkWrites(), SinkSilenceMayStart()): the sink's thread can be switched out
++// before the write, or the device be slow to take it, and the sound then starts that much later.
++// The readings taken until then are moved to that time (CSyncError::AddStopped(), Settle()).
++// Before, a flush was no stop, and the output counted as started as the write began: after a seek
++// while paused, on the simulated device whose first write after the flush landed 250 ms late, every
++// reading of the first average took the sound to start at once, the start was handed to the
++// player's clock as in time, and the sound played 216 ms behind the picture for as long as it was
++// watched (1.5 s; with ThreadSanitizer on a loaded host, 212 ms off).
++void CEngineStats::SinkFlushed()
++{
++  std::unique_lock lock(m_lock);
++  m_sinkDelay.SetDelay(0.0);
++  m_sinkOwnPending = 0.0;
++  if (m_sinkStopped)
++    return;
++  m_sinkStopped = true;
++  m_sinkPrimes = 0.0;
++}
++
+ void CEngineStats::SinkStarts()
+ {
+   // (m_lock held)
+@@ -272,7 +303,7 @@ bool CEngineStats::SinkSilenceMayStart(double ownPending)
+   if (m_silenceHeld)
+     return false;
+   m_sinkOwnPending = ownPending;
+-  SinkStarts();
++  m_sinkPrimes = 0.0; // (as SinkWrites())
+   return true;
+ }
+ 
+@@ -2253,6 +2284,7 @@ void CActiveAE::FlushEngine(bool discardOutput)
+ 
+   // send message to sink
+   Message *reply;
++  bool flushed{false}; // (Hades)
+   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::FLUSH, &reply, 2s,
+                                               &discardOutput, sizeof(discardOutput)))
+   {
+@@ -2262,6 +2294,7 @@ void CActiveAE::FlushEngine(bool discardOutput)
+       CLog::Log(LOGERROR, "ActiveAE::{} - returned error on flush", __FUNCTION__);
+       m_extError = true;
+     }
++    flushed = success;
+     reply->Release();
+   }
+   else
+@@ -2269,7 +2302,8 @@ void CActiveAE::FlushEngine(bool discardOutput)
+     CLog::Log(LOGERROR, "ActiveAE::{} - failed to flush", __FUNCTION__);
+     m_extError = true;
+   }
+-  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM);
++  // (Hades: the sink told the flush of the device first, CEngineStats::SinkFlushed())
++  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, discardOutput && flushed);
+ }
+ 
+ bool CActiveAE::SinkHold(AEDelayStatus& device, std::deque<CSampleBuffer*>& unwritten)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 30942e4120c48fd840d21d66182b666baa342bf2..a77d0fc11ead06e61cc8a37d62d444dd65f80551 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -215,7 +215,9 @@ struct MsgStreamFFmpegInfo
+ class CEngineStats
+ {
+ public:
+-  void Reset(unsigned int sampleRate, bool pcm);
++  //! Hades: sinkFlushed: after a flush in which the sink discarded what the device held and said so
++  //! first (SinkFlushed()); the figures of the sink are then its own, and kept
++  void Reset(unsigned int sampleRate, bool pcm, bool sinkFlushed = false);
+   void UpdateSinkDelay(const AEDelayStatus& status, int samples, double ownPending = 0.0);
+   //! Hades: the sink is writing this much (s) of its own sound (m_sinkOwnPending)
+   void SinkWrites(double ownPending);
+@@ -226,6 +228,9 @@ public:
+   //! Hades: what the sink now puts before its next packet, while the output is still stopped
+   //! (SinkStops())
+   void SinkPrimes(double primes);
++  //! Hades: the sink discarded what the device held (a flush): the output counts as stopped until
++  //! the device takes the next write
++  void SinkFlushed();
+   //! Hades: whether the output runs, and when it last started after it stopped (SinkStops())
+   bool SinkRunning(std::chrono::steady_clock::time_point& startedAt);
+   void AddSamples(int samples, const std::list<CActiveAEStream*>& streams);
+@@ -268,7 +273,8 @@ protected:
+   //! Hades: what the sink writes, or has still to write, of its own sound (its silence, the gap
+   //! before a resumed stream), s: no other count has it until the device holds it
+   double m_sinkOwnPending{0.0};
+-  //! Hades: SinkStops(), SinkRunning(); a write of the sink starts the output (SinkStarts())
++  //! Hades: SinkStops(), SinkFlushed(), SinkRunning(); a write that the device took starts the
++  //! output (UpdateSinkDelay(), SinkStarts())
+   void SinkStarts();
+   double m_sinkPrimes{0.0};
+   bool m_sinkStopped{false};
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index a19a9764e250964b80f0ab6b017a069d6530d6b5..6c8d9d77ac1768747fe8a6bc72505fe721e95359 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -404,8 +404,16 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           LetHeldPcmGo(); // (Hades)
+           ReturnBuffers();
+           // Only discards device audio when asked to, as on a stream flush or pause.
+-          if (m_sink && *reinterpret_cast<const bool*>(msg->data))
+-            m_sink->Flush();
++          if (*reinterpret_cast<const bool*>(msg->data))
++          {
++            if (m_sink)
++              m_sink->Flush();
++            // Hades: the device holds nothing: the output starts again with the next write that
++            // it takes. Told before the answer, so before any write of the sink after the flush
++            // (CEngineStats::SinkFlushed(), Reset()).
++            if (m_stats)
++              m_stats->SinkFlushed();
++          }
+           msg->Reply(CSinkControlProtocol::ACC);
+           return;
+ 
