@@ -1,0 +1,653 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 06:52:54 +0000
+Subject: [PATCH] [Hades][Settings] Picture profiles: export, import and undo
+ the last import
+
+The picture profiles lived only in the settings of one Kodi: they could not be kept apart, nor taken
+to another device without typing them again on a remote.
+
+The editor (Picture profiles > Edit...) offers three more entries:
+- "Export the profiles to a file": a folder chosen with Kodi's browser, in the local places it
+  lists (the home folder /storage, whose folders Samba shares where it is on, and the root
+  filesystem) or on a removable drive, gets hades-picture-profiles-YYYY-MM-DD.txt (-2, -3... where
+  one is there): the text of the profiles, as the setting keeps it, and a newline. It never takes
+  the place of a file that is there, nor writes through a link, and is read back before it is said
+  done.
+- "Import profiles from a file": the file comes from elsewhere and is not trusted. It is read only
+  where it is a regular file reached without a link (a pipe or a device is never opened), of at most
+  16384 bytes and a newline (LF or CR LF), and only where the strict reader of the profiles reads it
+  whole, each value one that its setting offers; else nothing of it is used and the reason is said.
+  The profiles it brings are listed, each as the editor lists them, and replace those there are only
+  where "Yes" is chosen: the question opens on "No", and closed by anything else it is "No".
+- "Undo the last import" (only where there is one): before an import replaces anything, the
+  profiles there were are kept in one copy, hades-picture-profiles-before-import.txt in Kodi's
+  profile folder (in /storage). It takes the place of the copy before only once the new profiles are
+  saved; Undo brings them back, asked first, and lets the copy go.
+
+Network places are not offered: there a link cannot be told from a file. HadesProfilesFile.h has
+the rules and nothing of Kodi, so that the host tests run them as they are.
+---
+ xbmc/settings/CMakeLists.txt        |   1 +
+ xbmc/settings/HadesProfilesFile.h   | 379 ++++++++++++++++++++++++++++
+ xbmc/settings/HadesProfilesKodi.cpp | 177 ++++++++++++-
+ 3 files changed, 554 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/settings/HadesProfilesFile.h
+
+diff --git a/xbmc/settings/CMakeLists.txt b/xbmc/settings/CMakeLists.txt
+index 57d9c87715217d8b938072bed48446ab1857c074..a44be5dd4ceb3d7e0245f8c4ea14d4ed66c79f06 100644
+--- a/xbmc/settings/CMakeLists.txt
++++ b/xbmc/settings/CMakeLists.txt
+@@ -28,6 +28,7 @@ set(HEADERS AdvancedSettings.h
+             ResolutionListReplace.h
+             GameSettings.h
+             HadesProfiles.h
++            HadesProfilesFile.h
+             HadesProfilesKodi.h
+             ISubSettings.h
+             LibExportSettings.h
+diff --git a/xbmc/settings/HadesProfilesFile.h b/xbmc/settings/HadesProfilesFile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..03735be0724c1a4d6ea0b13d4314200d6b6ff252
+--- /dev/null
++++ b/xbmc/settings/HadesProfilesFile.h
+@@ -0,0 +1,379 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "settings/HadesProfiles.h"
++
++#include <cerrno>
++#include <cstdio>
++#include <functional>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/*!
++ * \file
++ * \brief Hades: the picture profiles in a file of their own, to take them to another device or keep them
++ *        (the editor: Export, Import, Undo the last import; HadesProfilesKodi.cpp)
++ *
++ * The file is the text of the profiles (Serialize()) and a newline. A file to import comes from
++ * elsewhere and is not trusted: it is read only where it is a regular file reached without a link, at
++ * most MAX_TEXT bytes and a newline, and its profiles are those that Parse() reads whole, each value one
++ * that its setting offers; else nothing of it is used. Before profiles are replaced by those of a file,
++ * the ones there were are kept in one file (BACKUP_NAME, in the profile folder of Kodi, in /storage), which
++ * Undo brings back; a file is never written over through a link, and an exported file never takes the
++ * place of one that is there. Local paths only. Nothing of Kodi: the host tests use it as it is
++ * (tools/regress/kodi-host, the stage profilesio).
++ */
++namespace KODI::SETTINGS::PROFILES::FILES
++{
++
++//! The copy of the profiles before the last import, in the profile folder (special://profile)
++constexpr const char* BACKUP_NAME = "hades-picture-profiles-before-import.txt";
++
++//! Why a file is not used
++enum class Refusal
++{
++  NONE,
++  TOO_LARGE, //!< more than MAX_TEXT bytes and a newline
++  LINK, //!< a symbolic link
++  NOT_REGULAR, //!< a folder, a device, a pipe, a socket, or a path that is not local
++  UNREADABLE,
++  NOT_PROFILES, //!< not read whole by Parse(), or a value that its setting does not offer
++  EMPTY //!< no profiles (an import brings some)
++};
++
++struct Read
++{
++  Refusal refusal = Refusal::NONE;
++  std::string why; //!< for kodi.log
++  std::vector<Profile> profiles;
++  std::string bytes; //!< the bytes read (where they were)
++};
++
++//! The text of a file of the profiles
++inline std::string FileText(const std::vector<Profile>& profiles)
++{
++  return Serialize(profiles) + "\n";
++}
++
++//! The name of an exported file: hades-picture-profiles-YYYY-MM-DD.txt; then -2, -3... where one is there
++inline std::string DefaultName(int year, int month, int day, int copy = 1)
++{
++  char date[32];
++  std::snprintf(date, sizeof(date), "%04d-%02d-%02d", year, month, day);
++  return "hades-picture-profiles-" + std::string(date) +
++         (copy > 1 ? "-" + std::to_string(copy) : std::string()) + ".txt";
++}
++
++/*!
++ * \brief The profiles of the bytes of a file: one final newline (LF or CR LF) is not part of the text
++ * \param empty a file without profiles is read (the copy before an import, which may have none)
++ */
++inline Read FromBytes(std::string bytes, bool empty)
++{
++  Read r;
++  r.bytes = std::move(bytes);
++  std::string_view text = r.bytes;
++  if (text.size() > MAX_TEXT + 2)
++  {
++    r.refusal = Refusal::TOO_LARGE;
++    r.why = "larger than " + std::to_string(MAX_TEXT) + " bytes";
++    return r;
++  }
++  if (text.ends_with("\r\n"))
++    text.remove_suffix(2);
++  else if (text.ends_with("\n"))
++    text.remove_suffix(1);
++  std::string why;
++  std::optional<std::vector<Profile>> profiles = Parse(text, &why);
++  if (!profiles)
++  {
++    r.refusal = text.size() > MAX_TEXT ? Refusal::TOO_LARGE : Refusal::NOT_PROFILES;
++    r.why = why;
++    return r;
++  }
++  if (profiles->empty() && !empty)
++  {
++    r.refusal = Refusal::EMPTY;
++    r.why = "no profiles";
++    return r;
++  }
++  r.profiles = std::move(*profiles);
++  return r;
++}
++
++/*!
++ * \brief A local file, read without following a link: a regular file of at most MAX_TEXT bytes and a
++ *        newline, opened without blocking (a pipe or a device is never opened for reading)
++ */
++inline Read ReadLocal(const std::string& path, bool empty = false)
++{
++  Read r;
++  const auto refuse = [&r](Refusal refusal, std::string why)
++  {
++    r.refusal = refusal;
++    r.why = std::move(why);
++    return r;
++  };
++  if (path.empty() || path.front() != '/')
++    return refuse(Refusal::NOT_REGULAR, "not a local path");
++  struct stat before{};
++  if (lstat(path.c_str(), &before) != 0)
++    return refuse(Refusal::UNREADABLE, "not found");
++  if (S_ISLNK(before.st_mode))
++    return refuse(Refusal::LINK, "a link");
++  if (!S_ISREG(before.st_mode))
++    return refuse(Refusal::NOT_REGULAR, "not a regular file");
++  if (before.st_size > static_cast<off_t>(MAX_TEXT + 2))
++    return refuse(Refusal::TOO_LARGE, "larger than " + std::to_string(MAX_TEXT) + " bytes");
++  const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
++  if (fd < 0)
++    return refuse(errno == ELOOP ? Refusal::LINK : Refusal::UNREADABLE, "not opened");
++  struct stat now{};
++  // (the same file that was looked at: not one put in its place since)
++  if (fstat(fd, &now) != 0 || !S_ISREG(now.st_mode) || now.st_dev != before.st_dev ||
++      now.st_ino != before.st_ino)
++  {
++    close(fd);
++    return refuse(Refusal::NOT_REGULAR, "not the regular file looked at");
++  }
++  std::string bytes;
++  char buffer[4096];
++  while (true)
++  {
++    const ssize_t n = read(fd, buffer, sizeof(buffer));
++    if (n < 0 && errno == EINTR)
++      continue;
++    if (n < 0)
++    {
++      close(fd);
++      return refuse(Refusal::UNREADABLE, "not read");
++    }
++    if (n == 0)
++      break;
++    bytes.append(buffer, static_cast<size_t>(n));
++    if (bytes.size() > MAX_TEXT + 2)
++    {
++      close(fd);
++      return refuse(Refusal::TOO_LARGE, "larger than " + std::to_string(MAX_TEXT) + " bytes");
++    }
++  }
++  close(fd);
++  return FromBytes(std::move(bytes), empty);
++}
++
++namespace DETAIL
++{
++//! Writes all of the text to an open file, and to the disk
++inline bool WriteAll(int fd, std::string_view text)
++{
++  while (!text.empty())
++  {
++    const ssize_t n = write(fd, text.data(), text.size());
++    if (n < 0 && errno == EINTR)
++      continue;
++    if (n <= 0)
++      return false;
++    text.remove_prefix(static_cast<size_t>(n));
++  }
++  return fsync(fd) == 0;
++}
++} // namespace DETAIL
++
++/*!
++ * \brief A new local file with the text: never one that is there (nor through a link), and read back
++ * \return false where it was not made, or does not read back the same (it is then removed)
++ */
++inline bool CreateLocal(const std::string& path, std::string_view text, bool* there = nullptr)
++{
++  if (there)
++    *there = false;
++  if (path.empty() || path.front() != '/')
++    return false;
++  const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY,
++                      0644);
++  if (fd < 0)
++  {
++    if (there)
++      *there = errno == EEXIST;
++    return false;
++  }
++  const bool written = DETAIL::WriteAll(fd, text);
++  const bool closed = close(fd) == 0;
++  const Read back = ReadLocal(path, true);
++  if (written && closed && back.refusal == Refusal::NONE && back.bytes == text)
++    return true;
++  unlink(path.c_str());
++  return false;
++}
++
++//! The answer to a question: only YES replaces anything (a dialog closed otherwise is CLOSED)
++enum class Answer
++{
++  YES,
++  NO,
++  CLOSED
++};
++
++enum class Outcome
++{
++  REFUSED, //!< the file is not used (Read::refusal)
++  DECLINED, //!< the answer was not yes: nothing changed
++  DONE,
++  FAILED //!< it could not be written: nothing changed
++};
++
++struct Result
++{
++  Outcome outcome = Outcome::FAILED;
++  Read read;
++  std::string path; //!< the file written (export)
++  bool notSaved = false; //!< FAILED where `save` said no (it says why itself)
++};
++
++//! Whether a value is one that its setting offers (HadesProfilesKodi.cpp: ValidFor())
++using Valid = std::function<bool(const std::string& setting, int value)>;
++
++//! The profiles read, each value one that its setting offers; else NOT_PROFILES and which
++inline void CheckValues(Read& r, const Valid& valid)
++{
++  if (r.refusal != Refusal::NONE)
++    return;
++  for (const Profile& p : r.profiles)
++    for (const Set& s : p.sets)
++      if (!valid(s.setting, s.value))
++      {
++        r.refusal = Refusal::NOT_PROFILES;
++        r.why = "profile \"" + p.name + "\": " + s.setting + "=" + std::to_string(s.value) +
++                " is not a value that the setting offers";
++        r.profiles.clear();
++        return;
++      }
++}
++
++/*!
++ * \brief Exports the profiles into a folder: a new file named for the day (-2, -3... where one is there)
++ */
++inline Result Export(const std::string& folder,
++                     const std::vector<Profile>& profiles,
++                     int year,
++                     int month,
++                     int day)
++{
++  Result result;
++  if (profiles.empty() || folder.empty() || folder.front() != '/')
++    return result;
++  const std::string base = folder.back() == '/' ? folder : folder + "/";
++  const std::string text = FileText(profiles);
++  for (int copy = 1; copy <= 20; ++copy)
++  {
++    const std::string path = base + DefaultName(year, month, day, copy);
++    bool there = false;
++    if (CreateLocal(path, text, &there))
++    {
++      result.outcome = Outcome::DONE;
++      result.path = path;
++      return result;
++    }
++    if (!there)
++      return result;
++  }
++  return result;
++}
++
++/*!
++ * \brief Imports the profiles of a file in place of those there are (`current`, their text): read, asked
++ *        (with the profiles read), kept for Undo, then saved
++ * \param ask the question; only Answer::YES goes on
++ * \param save the profiles kept in the settings; false: not kept
++ */
++inline Result Import(const std::string& path,
++                     const std::string& backup,
++                     const std::string& current,
++                     const Valid& valid,
++                     const std::function<Answer(const std::vector<Profile>&)>& ask,
++                     const std::function<bool(const std::vector<Profile>&)>& save)
++{
++  Result result;
++  result.read = ReadLocal(path);
++  CheckValues(result.read, valid);
++  if (result.read.refusal != Refusal::NONE)
++  {
++    result.outcome = Outcome::REFUSED;
++    return result;
++  }
++  if (ask(result.read.profiles) != Answer::YES)
++  {
++    result.outcome = Outcome::DECLINED;
++    return result;
++  }
++  // the profiles there are, kept before anything is replaced: beside the copy, which takes its place
++  // only once the profiles of the file are saved (a copy from an import before is kept until then)
++  const std::string next = backup + ".import";
++  unlink(next.c_str());
++  if (!CreateLocal(next, current.empty() ? std::string() : current + "\n"))
++    return result;
++  if (!save(result.read.profiles))
++  {
++    unlink(next.c_str());
++    result.notSaved = true;
++    return result;
++  }
++  if (rename(next.c_str(), backup.c_str()) != 0)
++    unlink(next.c_str());
++  result.outcome = Outcome::DONE;
++  return result;
++}
++
++/*!
++ * \brief Brings back the profiles kept before the last import (asked first), and lets the copy go
++ * \param ask the question, with the profiles kept; only Answer::YES goes on
++ */
++inline Result Undo(const std::string& backup,
++                   const Valid& valid,
++                   const std::function<Answer(const std::vector<Profile>&)>& ask,
++                   const std::function<bool(const std::vector<Profile>&)>& save)
++{
++  Result result;
++  result.read = ReadLocal(backup, true);
++  CheckValues(result.read, valid);
++  if (result.read.refusal != Refusal::NONE)
++  {
++    result.outcome = Outcome::REFUSED;
++    return result;
++  }
++  if (ask(result.read.profiles) != Answer::YES)
++  {
++    result.outcome = Outcome::DECLINED;
++    return result;
++  }
++  if (!save(result.read.profiles))
++  {
++    result.notSaved = true;
++    return result;
++  }
++  unlink(backup.c_str());
++  result.outcome = Outcome::DONE;
++  return result;
++}
++
++//! There is a copy to bring back (a regular file, not a link)
++inline bool HasBackup(const std::string& backup)
++{
++  struct stat st{};
++  return lstat(backup.c_str(), &st) == 0 && S_ISREG(st.st_mode);
++}
++
++} // namespace KODI::SETTINGS::PROFILES::FILES
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index e5edc93a7d32228d786c49648a272dad35ed9642..d4770285b50fe920928251b4a70ad42e56601d7d 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -9,8 +9,11 @@
+ #include "HadesProfilesKodi.h"
+ 
+ #include "ServiceBroker.h"
++#include "XBDateTime.h"
++#include "dialogs/GUIDialogFileBrowser.h"
+ #include "dialogs/GUIDialogNumeric.h"
+ #include "dialogs/GUIDialogSelect.h"
++#include "filesystem/SpecialProtocol.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIKeyboardFactory.h"
+ #include "guilib/GUIUtils.h"
+@@ -20,11 +23,13 @@
+ #include "messaging/helpers/DialogOKHelper.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
++#include "settings/HadesProfilesFile.h"
+ #include "settings/PictureDefaultsSetting.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "settings/dialogs/GUIDialogSettingsBase.h"
+ #include "settings/lib/Setting.h"
++#include "storage/MediaManager.h"
+ #include "utils/DisplayIdentity.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+@@ -577,6 +582,159 @@ void AddProfile(CSettings& settings, std::vector<Profile>& profiles)
+     profiles = std::move(more);
+ }
+ 
++// ---- the profiles in a file of their own (settings/HadesProfilesFile.h)
++
++//! A string of the profiles in a file (the same number in Estuary)
++std::string FileText(uint32_t id)
++{
++  return CGUIUtils::GetHadesString(id, id);
++}
++
++//! The copy of the profiles before the last import, in the profile folder of Kodi (in /storage)
++std::string BackupPath()
++{
++  return CSpecialProtocol::TranslatePath(std::string("special://profile/") + FILES::BACKUP_NAME);
++}
++
++//! The places a file is chosen in: the local ones (the folders of /storage, which Samba shares where it
++//! is on) and the removable drives; not the network, where a link cannot be told from a file
++std::vector<CMediaSource> LocalShares()
++{
++  std::vector<CMediaSource> shares;
++  CServiceBroker::GetMediaManager().GetLocalDrives(shares);
++  CServiceBroker::GetMediaManager().GetRemovableDrives(shares);
++  return shares;
++}
++
++//! A question whose answer is no unless yes is chosen: no, back, and the dialog closed by anything else
++FILES::Answer AskYesNo(const std::string& text)
++{
++  return HELPERS::ShowYesNoDialogText(CVariant{Text(60570)}, CVariant{text}) ==
++                 HELPERS::DialogResponse::CHOICE_YES
++             ? FILES::Answer::YES
++             : FILES::Answer::NO;
++}
++
++std::string RefusalText(FILES::Refusal refusal)
++{
++  switch (refusal)
++  {
++    case FILES::Refusal::TOO_LARGE:
++      return FileText(60789);
++    case FILES::Refusal::LINK:
++      return FileText(60790);
++    case FILES::Refusal::NOT_REGULAR:
++      return FileText(60791);
++    case FILES::Refusal::NOT_PROFILES:
++      return FileText(60793);
++    case FILES::Refusal::EMPTY:
++      return FileText(60794);
++    default:
++      return FileText(60792);
++  }
++}
++
++FILES::Valid ValidIn(const CSettings& settings)
++{
++  return [&settings](const std::string& id, int value) { return ValidFor(settings, id, value); };
++}
++
++void ExportProfiles(const std::vector<Profile>& profiles)
++{
++  if (profiles.empty())
++  {
++    Tell(FileText(60799));
++    return;
++  }
++  std::string folder;
++  if (!CGUIDialogFileBrowser::ShowAndGetDirectory(LocalShares(), FileText(60784), folder, true))
++    return;
++  const std::string local = CSpecialProtocol::TranslatePath(folder);
++  const CDateTime now = CDateTime::GetCurrentDateTime();
++  const FILES::Result result =
++      FILES::Export(local, profiles, now.GetYear(), now.GetMonth(), now.GetDay());
++  if (result.outcome != FILES::Outcome::DONE)
++  {
++    CLog::Log(LOGWARNING, "Picture profiles: they could not be exported to {}", local);
++    Tell(FileText(60786));
++    return;
++  }
++  CLog::Log(LOGINFO, "Picture profiles: {} exported to {}", profiles.size(), result.path);
++  Tell(StringUtils::Format(FileText(60785), result.path));
++}
++
++void ImportProfiles(CSettings& settings, std::vector<Profile>& profiles)
++{
++  std::string path;
++  if (!CGUIDialogFileBrowser::ShowAndGetFile(LocalShares(), ".txt", FileText(60787), path))
++    return;
++  const std::string local = CSpecialProtocol::TranslatePath(path);
++  const std::string current =
++      settings.GetSetting(SETTING_TEXT) ? settings.GetString(SETTING_TEXT) : std::string();
++  const size_t before = profiles.size();
++  const FILES::Result result = FILES::Import(
++      local, BackupPath(), current, ValidIn(settings),
++      [before](const std::vector<Profile>& read)
++      {
++        // what the file brings, each profile as the list of the editor says it
++        std::string list;
++        for (const Profile& p : read)
++          list += "[CR]" + Summary(p);
++        return AskYesNo(StringUtils::Format(FileText(60795), before, read.size(), list));
++      },
++      [&settings](const std::vector<Profile>& read) { return Save(settings, read); });
++  switch (result.outcome)
++  {
++    case FILES::Outcome::REFUSED:
++      CLog::Log(LOGWARNING, "Picture profiles: {} is not imported: {}", local, result.read.why);
++      Tell(StringUtils::Format(FileText(60788), RefusalText(result.read.refusal)));
++      break;
++    case FILES::Outcome::DECLINED:
++      CLog::Log(LOGINFO, "Picture profiles: the {} profiles of {} were not taken (not confirmed)",
++                result.read.profiles.size(), local);
++      break;
++    case FILES::Outcome::DONE:
++      profiles = result.read.profiles;
++      CLog::Log(LOGINFO,
++                "Picture profiles: {} profiles imported from {} in place of {}; those are kept in {} "
++                "until they are brought back or another import replaces them",
++                profiles.size(), local, before, BackupPath());
++      Tell(FileText(60796));
++      break;
++    case FILES::Outcome::FAILED:
++      CLog::Log(LOGWARNING, "Picture profiles: the profiles of {} could not be taken; nothing changed",
++                local);
++      if (!result.notSaved)
++        Tell(FileText(60786));
++      break;
++  }
++}
++
++void UndoImport(CSettings& settings, std::vector<Profile>& profiles)
++{
++  const FILES::Result result = FILES::Undo(
++      BackupPath(), ValidIn(settings),
++      [](const std::vector<Profile>& kept)
++      { return AskYesNo(StringUtils::Format(FileText(60797), kept.size())); },
++      [&settings](const std::vector<Profile>& kept) { return Save(settings, kept); });
++  switch (result.outcome)
++  {
++    case FILES::Outcome::REFUSED:
++      CLog::Log(LOGWARNING, "Picture profiles: the copy before the last import is not read ({})",
++                result.read.why);
++      Tell(StringUtils::Format(FileText(60788), RefusalText(result.read.refusal)));
++      break;
++    case FILES::Outcome::DONE:
++      profiles = result.read.profiles;
++      CLog::Log(LOGINFO, "Picture profiles: the {} profiles before the last import are back",
++                profiles.size());
++      Tell(FileText(60798));
++      break;
++    default:
++      break;
++  }
++}
++
+ void Edit()
+ {
+   const auto settings = SettingsNow();
+@@ -592,13 +750,26 @@ void Edit()
+     for (const Profile& p : profiles)
+       items.push_back(Summary(p));
+     items.push_back(Text(60575));
++    // Hades (2.0): the profiles in a file of their own (HadesProfilesFile.h)
++    items.push_back(FileText(60781));
++    items.push_back(FileText(60782));
++    const bool undo = FILES::HasBackup(BackupPath());
++    if (undo)
++      items.push_back(FileText(60783));
+     const int chosen = Choose(Text(60570), items);
+     if (chosen < 0)
+       return;
+-    if (static_cast<size_t>(chosen) == profiles.size())
++    const size_t at = static_cast<size_t>(chosen);
++    if (at < profiles.size())
++      EditProfile(*settings, profiles, at);
++    else if (at == profiles.size())
+       AddProfile(*settings, profiles);
+-    else
+-      EditProfile(*settings, profiles, static_cast<size_t>(chosen));
++    else if (at == profiles.size() + 1)
++      ExportProfiles(profiles);
++    else if (at == profiles.size() + 2)
++      ImportProfiles(*settings, profiles);
++    else if (undo)
++      UndoImport(*settings, profiles);
+   }
+ }
+ } // namespace

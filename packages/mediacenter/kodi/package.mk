@@ -355,6 +355,10 @@ post_patch() {
   # (PlayerControl(HadesDVOutput)), drawn by hades/make-dvoutput-icon.py, the same way
   cp ${PKG_DIR}/hades/dvoutput.png \
      ${PKG_BUILD}/addons/skin.estuary/media/osd/fullscreen/buttons/dvoutput.png
+  # Hades: texture of the button of the Estuary OSD that opens the video analyser
+  # (PlayerControl(HadesScopes)), drawn by hades/make-scopes-icon.py, the same way
+  cp ${PKG_DIR}/hades/scopes.png \
+     ${PKG_BUILD}/addons/skin.estuary/media/osd/fullscreen/buttons/scopes.png
 }
 
 pre_configure_target() {

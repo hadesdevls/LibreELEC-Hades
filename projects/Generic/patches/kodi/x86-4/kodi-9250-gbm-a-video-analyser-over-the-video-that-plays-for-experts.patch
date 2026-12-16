@@ -1,0 +1,4178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 06:52:54 +0000
+Subject: [PATCH] [Hades][GBM] A video analyser over the video that plays, for
+ experts
+
+A picture setting of Hades (a curve of Dolby Vision as HDR10, the brightness of HDR10 adapted to
+the display, a picture profile) could only be judged by looking at the TV: nothing said how bright a
+scene is, where it clips or which colours it reaches, nor what a setting changed.
+
+The video analyser (Settings > Player > Videos, "Video analyser": the expert level, off by default)
+draws, in a band at the bottom of the screen over the video that plays:
+- a histogram of the luminance in cd/m2 (HDR: PQ, HLG) or IRE (SDR), the output's and, where Hades maps
+  the picture, the input's, with their peak and average and the peak the display declares;
+- the peak and the average of the last 240 passes (a minute at four a second);
+- a waveform: the luminance, RGB overlaid, or the RGB parade;
+- the colours on the CIE 1931 xy chart, with the BT.709, P3-D65 and BT.2020 triangles;
+- where the output is at its limit (red) or at black (blue), marked over the video;
+- the picture profile that applies, and how many settings it sets.
+Shift+V on a keyboard, or its button in Estuary's video OSD (PlayerControl(HadesScopes)), opens it
+with the waveform of the luminance, then shows RGB, then the parade, then closes it. It is shown only
+over a video that plays full screen with the setting on, and closes itself when that ends.
+
+Closed, nothing of it exists: CRenderManager::Render() and the three places of
+CWinSystemGbmGLESContext that map a picture load one atomic (relaxed) and go on. Open, it measures
+the output right after the video is drawn and before anything is drawn over it (where the captures
+of the video are served), and the picture that the bridge maps before its passes: OpenGL ES 3.1
+compute counts histograms, waveform, chart and clip cells into a buffer of 1.2 MB, read back a frame
+or more later with a fence that is only looked at, never waited for. The engine reads the video and
+writes only into its own copy: no draw, no clear, no texture of the video changed, the GL state of
+Kodi put back after each pass. Its time is measured with GL_TIMESTAMP_EXT pairs (libplacebo's
+GL_TIME_ELAPSED queries cannot be nested) and on the render thread; where the GPU lost its time
+(GL_GPU_DISJOINT_EXT, read once a frame by the window system for every reader of GPU times), the
+passes in flight come back untimed.
+
+A pass runs at most four times a second (once in pause), on a grid of 256 to 2048 columns of
+samples; after a late frame none for a second, then lighter (fewer columns) or rarer (up to one
+every 2 s), as after a pass that took more than 10 % of a frame; denser again below 3 %. Where late
+frames keep following the lightest, rarest passes it stops and says so. kodi.log has the frames,
+the passes, the skipped ones and the times when it closes.
+
+In native Dolby Vision the output measured is the picture before it is packed for the display
+(GetCaptureFramebuffer(), as the captures of the video read it) and the window is drawn as the menus
+are: the Dolby Vision signal is never changed. The input of a Dolby Vision picture that Hades maps
+is not measured (the window says so), nor that of Kodi's own renderer; with 3D, only the left eye.
+
+The window (DialogHadesScopes.xml in system/hades/scopes) is for every skin; the graphs are textures
+drawn into the places of its image controls 10 to 13.
+---
+ addons/skin.estuary/xml/Variables.xml         |    2 +
+ addons/skin.estuary/xml/VideoOSD.xml          |   10 +
+ system/hades/README.txt                       |    3 +
+ system/hades/scopes/DialogHadesScopes.xml     |  160 +++
+ system/keymaps/keyboard.xml                   |    2 +
+ system/settings/settings.xml                  |   13 +
+ tools/hades-playerinfo/make-playerinfo.py     |    9 +-
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |    3 +
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  | 1197 +++++++++++++++++
+ .../VideoRenderers/HadesScopesGL.cpp          |  908 +++++++++++++
+ .../VideoRenderers/HadesScopesGL.h            |  164 +++
+ .../VideoRenderers/HadesScopesInput.h         |   32 +
+ .../VideoRenderers/HadesScopesService.cpp     |  696 ++++++++++
+ .../VideoRenderers/HadesScopesService.h       |  104 ++
+ .../VideoRenderers/RenderManager.cpp          |    7 +
+ xbmc/dialogs/CMakeLists.txt                   |    6 +
+ xbmc/dialogs/GUIDialogHadesScopes.cpp         |  366 +++++
+ xbmc/dialogs/GUIDialogHadesScopes.h           |   89 ++
+ xbmc/guilib/GUIWindowManager.cpp              |    9 +
+ xbmc/guilib/WindowIDs.h                       |    2 +
+ xbmc/input/WindowTranslator.cpp               |    1 +
+ xbmc/interfaces/builtins/PlayerBuiltins.cpp   |    8 +
+ xbmc/settings/DisplaySettings.cpp             |    1 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |    3 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |   17 +
+ 25 files changed, 3809 insertions(+), 3 deletions(-)
+ create mode 100644 system/hades/scopes/DialogHadesScopes.xml
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+ create mode 100644 xbmc/dialogs/GUIDialogHadesScopes.cpp
+ create mode 100644 xbmc/dialogs/GUIDialogHadesScopes.h
+
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 625f495e0956cd1862d090183b69935155eeca9b..269cd298259b4efbdf3188eddd8375475188f675 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -382,6 +382,8 @@
+ 		     for an HDR video that is not Dolby Vision (the name the list has: CGUIDialogVideoSettings) -->
+ 		<value condition="Control.HasFocus(70056) + String.IsEqual(VideoPlayer.HdrType,dolbyvision)">$ADDON[skin.estuary 51762]</value>
+ 		<value condition="Control.HasFocus(70056)">$ADDON[skin.estuary 53942]</value>
++		<!-- Hades: the button of the video analyser -->
++		<value condition="Control.HasFocus(70057)">$ADDON[skin.estuary 60750]</value>
+ 	</variable>
+ 	<variable name="SkinSettingsHelpTextVar">
+ 		<value condition="Container(9000).HasFocus(1)">$LOCALIZE[31129]</value>
+diff --git a/addons/skin.estuary/xml/VideoOSD.xml b/addons/skin.estuary/xml/VideoOSD.xml
+index 588bd787e418f19a1f66626f28cd345028f547cd..cb69b672c4c8c58f90e10d2eaf8ec14ebcb6c5b2 100644
+--- a/addons/skin.estuary/xml/VideoOSD.xml
++++ b/addons/skin.estuary/xml/VideoOSD.xml
+@@ -200,6 +200,16 @@
+ 						<onclick>PlayerControl(HadesDVOutput)</onclick>
+ 						<visible>!String.IsEmpty(Player.Process(videodvoutputchoice))</visible>
+ 					</control>
++					<!-- Hades: the video analyser (PlayerControl(HadesScopes)), where its expert setting is on.
++					     (70057: no other control of Estuary has it) -->
++					<control type="radiobutton" id="70057">
++						<include content="OSDButton">
++							<param name="texture" value="osd/fullscreen/buttons/scopes.png"/>
++						</include>
++						<onclick>Dialog.Close(VideoOSD)</onclick>
++						<onclick>PlayerControl(HadesScopes)</onclick>
++						<visible>System.GetBool(videoplayer.hadesscopes)</visible>
++					</control>
+ 					<control type="radiobutton" id="70044">
+ 						<include content="OSDButton">
+ 							<param name="texture" value="osd/fullscreen/buttons/bookmarks.png"/>
+diff --git a/system/hades/README.txt b/system/hades/README.txt
+index d6a4bec9a1b56107f7b7f3263b2cf262f2d17e8d..747e64b9cd47f5131560362ac60a3972df9f3ef3 100644
+--- a/system/hades/README.txt
++++ b/system/hades/README.txt
+@@ -19,3 +19,6 @@ Hades. Estuary's licence: addons/skin.estuary/LICENSE.txt of Kodi's source.
+ 
+ The folder upscalers is not made by the script: the mpv shaders of the upscalers of the Dolby Vision bridge,
+ unmodified, with where they come from and their licences (upscalers/SOURCES.md).
++
++The folder scopes is not made by the script either: the window of the video analyser of Hades
++(CGUIDialogHadesScopes) for every skin, written for Hades: Copyright (C) 2026 Hades, GPL-2.0-or-later.
+diff --git a/system/hades/scopes/DialogHadesScopes.xml b/system/hades/scopes/DialogHadesScopes.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..296e2808c9c80e270bd208697c804e0d9ba81ddb
+--- /dev/null
++++ b/system/hades/scopes/DialogHadesScopes.xml
+@@ -0,0 +1,160 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!--
++  The video analyser of LibreELEC Hades (CGUIDialogHadesScopes), for every skin that has no dialog of its own,
++  in the coordinates of 1080p. Written for Hades: Copyright (C) 2026 Hades. SPDX-License-Identifier: GPL-2.0-or-later
++  A band along the bottom of the picture, in rows: the titles; the graphs (the histogram over the history, the
++  waveform, the chromaticity chart) with the numbers on the right; under the graphs, what the lines of the history
++  and of the chart are, each name in the colour of its lines; at the bottom, how often it measures and what it
++  costs, or why it does not, and the picture profile of the video. Controls 10 to 13 are the places the dialog
++  draws its pictures in, a pixel a pixel at 1080p (HadesScopesService.h: their sizes); their own texture is the
++  dark ground under them. The words are the properties hades.scopes.* of the dialog.
++-->
++<window>
++	<controls>
++		<control type="group">
++			<left>0</left>
++			<top>680</top>
++			<width>1920</width>
++			<height>400</height>
++			<animation effect="fade" time="150">WindowOpen</animation>
++			<animation effect="fade" time="150">WindowClose</animation>
++			<control type="image">
++				<left>0</left>
++				<top>0</top>
++				<width>1920</width>
++				<height>400</height>
++				<texture colordiffuse="D80D0E12">special://xbmc/system/hades/colors-white.png</texture>
++				<aspectratio>stretch</aspectratio>
++			</control>
++			<control type="image">
++				<left>0</left>
++				<top>0</top>
++				<width>1920</width>
++				<height>2</height>
++				<texture colordiffuse="66DBE6FF">special://xbmc/system/hades/colors-white.png</texture>
++				<aspectratio>stretch</aspectratio>
++			</control>
++			<!-- the titles -->
++			<control type="label">
++				<left>24</left>
++				<top>8</top>
++				<width>480</width>
++				<height>30</height>
++				<font>font10</font>
++				<textcolor>FFDBE6FF</textcolor>
++				<label>$INFO[Window.Property(hades.scopes.histogram)]</label>
++			</control>
++			<control type="label">
++				<left>528</left>
++				<top>8</top>
++				<width>640</width>
++				<height>30</height>
++				<font>font10</font>
++				<textcolor>FFDBE6FF</textcolor>
++				<label>$INFO[Window.Property(hades.scopes.waveform)]</label>
++			</control>
++			<control type="label">
++				<left>1192</left>
++				<top>8</top>
++				<width>256</width>
++				<height>30</height>
++				<font>font10</font>
++				<textcolor>FFDBE6FF</textcolor>
++				<label>$INFO[Window.Property(hades.scopes.chart)]</label>
++			</control>
++			<control type="label">
++				<left>1472</left>
++				<top>8</top>
++				<width>424</width>
++				<height>30</height>
++				<font>font10</font>
++				<textcolor>FFDBE6FF</textcolor>
++				<label>$INFO[Window.Property(hades.scopes.heading)]</label>
++			</control>
++			<!-- the places of the pictures: the histogram, the waveform, the chart, the history -->
++			<control type="image" id="10">
++				<left>24</left>
++				<top>42</top>
++				<width>480</width>
++				<height>176</height>
++				<texture colordiffuse="FF050608">special://xbmc/system/hades/colors-white.png</texture>
++				<aspectratio>stretch</aspectratio>
++			</control>
++			<control type="image" id="13">
++				<left>24</left>
++				<top>226</top>
++				<width>480</width>
++				<height>104</height>
++				<texture colordiffuse="FF050608">special://xbmc/system/hades/colors-white.png</texture>
++				<aspectratio>stretch</aspectratio>
++			</control>
++			<control type="image" id="11">
++				<left>528</left>
++				<top>42</top>
++				<width>640</width>
++				<height>288</height>
++				<texture colordiffuse="FF050608">special://xbmc/system/hades/colors-white.png</texture>
++				<aspectratio>stretch</aspectratio>
++			</control>
++			<control type="image" id="12">
++				<left>1192</left>
++				<top>42</top>
++				<width>256</width>
++				<height>288</height>
++				<texture colordiffuse="FF050608">special://xbmc/system/hades/colors-white.png</texture>
++				<aspectratio>stretch</aspectratio>
++			</control>
++			<!-- what the lines of the history are (under it) and those of the chart (under the chart, to its right edge) -->
++			<control type="label">
++				<left>24</left>
++				<top>334</top>
++				<width>480</width>
++				<height>30</height>
++				<font>font10</font>
++				<textcolor>99FFFFFF</textcolor>
++				<label>$INFO[Window.Property(hades.scopes.history)]</label>
++			</control>
++			<control type="label">
++				<left>528</left>
++				<top>334</top>
++				<width>920</width>
++				<height>30</height>
++				<font>font10</font>
++				<align>right</align>
++				<textcolor>99FFFFFF</textcolor>
++				<label>$INFO[Window.Property(hades.scopes.chartlegend)]</label>
++			</control>
++			<!-- the numbers: ten lines fit; more, rare, scroll slowly instead of being cut -->
++			<control type="textbox">
++				<left>1472</left>
++				<top>42</top>
++				<width>424</width>
++				<height>322</height>
++				<font>font10</font>
++				<textcolor>FFFFFFFF</textcolor>
++				<autoscroll delay="4000" time="2000" repeat="6000">true</autoscroll>
++				<label>$INFO[Window.Property(hades.scopes.numbers)]</label>
++			</control>
++			<!-- how often it measures and what it costs, or why it does not; the picture profile on the right -->
++			<control type="label">
++				<left>24</left>
++				<top>366</top>
++				<width>1180</width>
++				<height>30</height>
++				<font>font10</font>
++				<textcolor>99FFFFFF</textcolor>
++				<label>$INFO[Window.Property(hades.scopes.status)]</label>
++			</control>
++			<control type="label">
++				<left>1224</left>
++				<top>366</top>
++				<width>672</width>
++				<height>30</height>
++				<font>font10</font>
++				<align>right</align>
++				<textcolor>FFFFFFFF</textcolor>
++				<label>$INFO[Window.Property(hades.scopes.profile)]</label>
++			</control>
++		</control>
++	</controls>
++</window>
+diff --git a/system/keymaps/keyboard.xml b/system/keymaps/keyboard.xml
+index 9f919f235ea789864cf931af6cba6934af35d2fb..a9b3fb6330936df1313641bfbb39ac3ea06b38ee 100644
+--- a/system/keymaps/keyboard.xml
++++ b/system/keymaps/keyboard.xml
+@@ -450,6 +450,8 @@
+       <c>Playlist</c>
+       <v>ActivateWindow(Teletext)</v>
+       <v mod="ctrl">DialogSelectVideo</v>
++      <!-- Hades: the video analyser, where its expert setting is on (videoplayer.hadesscopes) -->
++      <v mod="shift">PlayerControl(HadesScopes)</v>
+       <text>ActivateWindow(Teletext)</text>
+       <up mod="ctrl">SubtitleShiftUp</up>
+       <down mod="ctrl">SubtitleShiftDown</down>
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index f3ab38e570cdaa79eddbc600ca7b6dad0c0f7653..54bf59f7ca9546799adb7fc479435da4e6645192 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -173,6 +173,19 @@
+         <default>false</default>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: the video analyser over the video that plays (CGUIDialogHadesScopes,
++           PlayerControl(HadesScopes)): for experts, off by default -->
++      <setting id="videoplayer.hadesscopes" type="boolean" label="60750" help="60751">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>false</default>
++        <control type="toggle" />
++      </setting>
+       </group>
+       <group id="3" label="14231">
+         <setting id="videoplayer.rendermethod" type="integer" label="13415" help="36153">
+diff --git a/tools/hades-playerinfo/make-playerinfo.py b/tools/hades-playerinfo/make-playerinfo.py
+index 341c7b7ad9af3d8b061b9ff2fa4d598b2236eaaf..2c6fbebb51e749f60263b1eee5fc49f6384df310 100644
+--- a/tools/hades-playerinfo/make-playerinfo.py
++++ b/tools/hades-playerinfo/make-playerinfo.py
+@@ -402,7 +402,10 @@ outputs["README.txt"] = (
+     "Hades. Estuary's licence: addons/skin.estuary/LICENSE.txt of Kodi's source.\n"
+     "\n"
+     "The folder upscalers is not made by the script: the mpv shaders of the upscalers of the Dolby Vision bridge,\n"
+-    "unmodified, with where they come from and their licences (upscalers/SOURCES.md).\n")
++    "unmodified, with where they come from and their licences (upscalers/SOURCES.md).\n"
++    "\n"
++    "The folder scopes is not made by the script either: the window of the video analyser of Hades\n"
++    "(CGUIDialogHadesScopes) for every skin, written for Hades: Copyright (C) 2026 Hades, GPL-2.0-or-later.\n")
+ 
+ check = "--check" in sys.argv
+ stale = []
+@@ -420,8 +423,8 @@ for name, data in outputs.items():
+             with open(path, "wb" if mode == "rb" else "w", **({} if mode == "rb" else {"encoding": "utf-8"})) as f:
+                 f.write(data)
+ # (folders of system/hades that another part of Hades puts there, which the script leaves alone: the mpv shaders of
+-# the upscalers, tools/dvbridge/dvbridge_upscale.c)
+-OTHERS = {"upscalers"}
++# the upscalers, tools/dvbridge/dvbridge_upscale.c; the window of the video analyser, CGUIDialogHadesScopes)
++OTHERS = {"upscalers", "scopes"}
+ extra = sorted(set(os.listdir(OUT)) - set(outputs) - OTHERS) if os.path.isdir(OUT) else []
+ print("make-playerinfo: %d variables, %d maps, %d includes, %d textures; %s" % (
+     len(used_vars), len(maps_out), len(INCLUDES), len(TEXTURES),
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index d64680eef4b5098117658626436e37a3d8192f2a..98b5eab68194613467cbffc8365d3b4c6359194b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -81,6 +81,9 @@ if(ENABLE_DVBRIDGE)
+   configure_file(DVBridgeShaders.h.in DVBridgeShaders.h @ONLY)
+   list(APPEND SOURCES DVBridgeGLES.cpp)
+   list(APPEND HEADERS DVBridgeGLES.h DVBridgeLayers.h DVBlackStep.h UpscalerChoice.h)
++  # Hades: the video analyser (HadesScopesService.h), OpenGL ES 3.1 compute on the same platform
++  list(APPEND SOURCES HadesScopesGL.cpp HadesScopesService.cpp)
++  list(APPEND HEADERS HadesScopes.h HadesScopesGL.h HadesScopesInput.h HadesScopesService.h)
+ endif()
+ 
+ core_add_library(videorenderers)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..325e6d255b3a6244c47c44c878187c52f7a682c8
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -0,0 +1,1197 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file HadesScopes.h
++ * \brief The video analyser of Hades (videoplayer.hadesscopes): what it counts and how it draws it
++ *
++ * Everything here is plain arithmetic, with no GL and nothing of Kodi, so that the host tests can
++ * run it with known pictures (tools/regress/kodi-host, stage scopes):
++ * - the layout of the counters that a pass fills (one array of 32-bit words: an SSBO on the GPU);
++ * - the curves of the signals (PQ, HLG, SDR in BT.1886) and their primaries;
++ * - Accumulate(): what the compute shader of HadesScopesGL.cpp does with every sample, written
++ *   once more for the CPU, the reference that the tests hold the shader to;
++ * - the numbers read from the counters (peak, average, clipped parts), the history of a film;
++ * - the pictures of the graphs (histogram, waveform, chromaticity, history, clip marks), drawn on
++ *   the CPU into ARGB images that the dialog shows (GUIDialogHadesScopes);
++ * - Cadence: when a pass may run, so that a frame of the video is never put at risk by it.
++ *
++ * A sample is a pixel of the picture as a 10-bit code per channel (0-1023) in the signal of the
++ * picture (its transfer, its primaries, its range). Its luminance is the light of the three
++ * channels (each through the curve, from a table of the 1024 codes), weighted by the primaries,
++ * then coded again in the same curve: the histogram and the waveform of "Y" are in the scale of
++ * the signal, and their lines in nits are where that light is.
++ */
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace HADES_SCOPES
++{
++
++// The counters of a pass: words of an array (std430 uint[] on the GPU)
++constexpr int CODES = 1024; //!< 10-bit codes
++constexpr int WAVE_COLUMNS = 256; //!< columns of the waveform, each the samples of k columns of the picture
++constexpr int WAVE_LEVELS = 256; //!< levels of the waveform (a code / 4)
++constexpr int WAVE_PLANES = 4; //!< luminance, R, G, B
++constexpr int CIE_BINS = 128; //!< the CIE 1931 xy chart, CIE_BINS x CIE_BINS cells over x 0-0.8, y 0-0.9
++constexpr double CIE_X_SPAN = 0.8;
++constexpr double CIE_Y_SPAN = 0.9;
++constexpr int CIE_EVERY = 8; //!< one sample in 8 goes to the chart ((x + 5 y) % 8 == 0)
++constexpr int CLIP_COLUMNS = 128; //!< cells of the clip marks (two waveform columns wide)
++constexpr int CLIP_ROWS = 72;
++constexpr int MAX_DENSITY = 8; //!< columns of the picture per waveform column, at most
++constexpr int GROUP_SIZE = 64; //!< invocations of a work group (one waveform column)
++
++enum Word : uint32_t
++{
++  W_TOTAL = 0, //!< samples counted
++  W_MAX_CODE = 1, //!< the greatest code of the brightest channel
++  W_MIN_CODE_INV = 2, //!< 1023 less the smallest code of the brightest channel
++  W_MAX_Y = 3, //!< the greatest code of the luminance
++  W_CIE_TOTAL = 4, //!< samples that went to the chart
++  W_HIGH_TOTAL = 5, //!< samples at the limit of the highlights
++  W_LOW_TOTAL = 6, //!< samples at black
++  HEADER_WORDS = 16
++};
++constexpr uint32_t OFF_HIST_Y = HEADER_WORDS; //!< histogram of the luminance, CODES words
++constexpr uint32_t OFF_HIST_MAX = OFF_HIST_Y + CODES; //!< histogram of the brightest channel
++constexpr uint32_t OFF_WAVE = OFF_HIST_MAX + CODES; //!< [plane][column][level]
++constexpr uint32_t OFF_CIE = OFF_WAVE + WAVE_PLANES * WAVE_COLUMNS * WAVE_LEVELS; //!< [y bin][x bin]
++constexpr uint32_t OFF_CLIP_HIGH = OFF_CIE + CIE_BINS * CIE_BINS; //!< [row][column]
++constexpr uint32_t OFF_CLIP_LOW = OFF_CLIP_HIGH + CLIP_COLUMNS * CLIP_ROWS;
++constexpr uint32_t WORDS = OFF_CLIP_LOW + CLIP_COLUMNS * CLIP_ROWS;
++constexpr size_t BYTES = WORDS * sizeof(uint32_t);
++
++enum class Transfer
++{
++  SDR, //!< BT.1886 (gamma 2.4, black at 0)
++  PQ, //!< SMPTE ST 2084
++  HLG //!< ARIB STD-B67 / BT.2100, for a display of 1000 cd/m2
++};
++
++enum class Primaries
++{
++  BT709,
++  BT601_625,
++  BT601_525,
++  P3D65,
++  BT2020
++};
++
++enum class Matrix
++{
++  BT709,
++  BT601,
++  BT2020 //!< non-constant luminance
++};
++
++//! What a picture's codes mean
++struct Signal
++{
++  Transfer transfer = Transfer::SDR;
++  Primaries primaries = Primaries::BT709;
++  bool limited = false; //!< codes 64-940 (black to white); else 0-1023
++  double sdrWhite = 100.0; //!< cd/m2 of SDR white, for its nits
++  bool operator==(const Signal& o) const
++  {
++    return transfer == o.transfer && primaries == o.primaries && limited == o.limited &&
++           sdrWhite == o.sdrWhite;
++  }
++  bool operator!=(const Signal& o) const { return !(*this == o); }
++  bool Hdr() const { return transfer != Transfer::SDR; }
++};
++
++using Mat3 = std::array<double, 9>; //!< row-major
++
++namespace CURVES
++{
++constexpr double PQ_M1 = 2610.0 / 16384.0;
++constexpr double PQ_M2 = 2523.0 / 4096.0 * 128.0;
++constexpr double PQ_C1 = 3424.0 / 4096.0;
++constexpr double PQ_C2 = 2413.0 / 4096.0 * 32.0;
++constexpr double PQ_C3 = 2392.0 / 4096.0 * 32.0;
++constexpr double HLG_A = 0.17883277;
++constexpr double HLG_B = 0.28466892; // 1 - 4a
++constexpr double HLG_C = 0.55991073; // 0.5 - a ln(4a)
++constexpr double HLG_WHITE = 1000.0; //!< the display that HLG is measured for, cd/m2
++constexpr double HLG_GAMMA = 1.2; //!< its system gamma (BT.2100)
++} // namespace CURVES
++
++//! SMPTE ST 2084: a signal (0-1) to cd/m2
++inline double PqToNits(double v)
++{
++  using namespace CURVES;
++  v = std::clamp(v, 0.0, 1.0);
++  const double p = std::pow(v, 1.0 / PQ_M2);
++  return 10000.0 * std::pow(std::max(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);
++}
++
++//! ... and back
++inline double NitsToPq(double nits)
++{
++  using namespace CURVES;
++  const double y = std::pow(std::clamp(nits / 10000.0, 0.0, 1.0), PQ_M1);
++  return std::pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
++}
++
++//! BT.2100 HLG: a signal (0-1) to the light of the scene (0-1)
++inline double HlgToScene(double v)
++{
++  using namespace CURVES;
++  v = std::clamp(v, 0.0, 1.0);
++  return v <= 0.5 ? v * v / 3.0 : (std::exp((v - HLG_C) / HLG_A) + HLG_B) / 12.0;
++}
++
++//! ... and back (the OETF)
++inline double SceneToHlg(double e)
++{
++  using namespace CURVES;
++  e = std::clamp(e, 0.0, 1.0);
++  return e <= 1.0 / 12.0 ? std::sqrt(3.0 * e) : HLG_A * std::log(12.0 * e - HLG_B) + HLG_C;
++}
++
++//! The value of a code in the signal, 0 at black and 1 at white (beyond them outside 0-1)
++inline double NormOfCode(const Signal& s, double code)
++{
++  return s.limited ? (code - 64.0) / 876.0 : code / 1023.0;
++}
++
++//! The code of a value, rounded and kept to 0-1023
++inline int CodeOfNorm(const Signal& s, double v)
++{
++  const double code = s.limited ? 64.0 + 876.0 * v : 1023.0 * v;
++  return static_cast<int>(std::clamp(std::floor(code + 0.5), 0.0, 1023.0));
++}
++
++/*!
++ * \brief The light of a value in the units of the table: cd/m2 for PQ, the light of the scene
++ *        (0-1) for HLG, the light relative to white (0-1) for SDR
++ */
++inline double LinearOfNorm(const Signal& s, double v)
++{
++  v = std::clamp(v, 0.0, 1.0);
++  switch (s.transfer)
++  {
++    case Transfer::PQ:
++      return PqToNits(v);
++    case Transfer::HLG:
++      return HlgToScene(v);
++    default:
++      return std::pow(v, 2.4);
++  }
++}
++
++//! The value (0-1) whose light this is
++inline double NormOfLinear(const Signal& s, double linear)
++{
++  switch (s.transfer)
++  {
++    case Transfer::PQ:
++      return NitsToPq(linear);
++    case Transfer::HLG:
++      return SceneToHlg(linear);
++    default:
++      return std::pow(std::clamp(linear, 0.0, 1.0), 1.0 / 2.4);
++  }
++}
++
++//! cd/m2 of a luminance in the units of the table (HLG: through the OOTF of a 1000 cd/m2 display)
++inline double NitsOfLinear(const Signal& s, double linear)
++{
++  switch (s.transfer)
++  {
++    case Transfer::PQ:
++      return linear;
++    case Transfer::HLG:
++      return CURVES::HLG_WHITE * std::pow(std::max(linear, 0.0), CURVES::HLG_GAMMA);
++    default:
++      return s.sdrWhite * std::max(linear, 0.0);
++  }
++}
++
++//! ... and back
++inline double LinearOfNits(const Signal& s, double nits)
++{
++  switch (s.transfer)
++  {
++    case Transfer::PQ:
++      return nits;
++    case Transfer::HLG:
++      return std::pow(std::max(nits, 0.0) / CURVES::HLG_WHITE, 1.0 / CURVES::HLG_GAMMA);
++    default:
++      return std::max(nits, 0.0) / s.sdrWhite;
++  }
++}
++
++//! cd/m2 of a code (of a grey of that code: for HLG the OOTF depends on the three channels)
++inline double NitsOfCode(const Signal& s, int code)
++{
++  return NitsOfLinear(s, LinearOfNorm(s, NormOfCode(s, code)));
++}
++
++//! The code of a light in cd/m2 (of a grey)
++inline int CodeOfNits(const Signal& s, double nits)
++{
++  return CodeOfNorm(s, NormOfLinear(s, LinearOfNits(s, nits)));
++}
++
++//! IRE of a code: 0 at black, 100 at white
++inline double IreOfCode(const Signal& s, int code)
++{
++  return 100.0 * NormOfCode(s, code);
++}
++
++//! The light of each of the 1024 codes, in the units of the table (what the shader reads)
++using Table = std::array<float, CODES>;
++inline Table TableOf(const Signal& s)
++{
++  Table t{};
++  for (int c = 0; c < CODES; ++c)
++    t[c] = static_cast<float>(LinearOfNorm(s, NormOfCode(s, c)));
++  return t;
++}
++
++/*!
++ * \brief The code of a light, from black's code to white's (first to last): the greatest code whose
++ *        light is at most it, or the next one where that is nearer (a grey of a code comes back as
++ *        that code, whatever rounding its sum took; one below black as black, above white as white).
++ *        The shader does the same steps (HadesScopesGL.cpp, codeOf()).
++ */
++inline int CodeOfLinear(const Table& t, float y, int first = 0, int last = CODES - 1)
++{
++  int lo = first;
++  int hi = last;
++  while (lo < hi)
++  {
++    const int mid = (lo + hi + 1) >> 1;
++    if (t[mid] <= y)
++      lo = mid;
++    else
++      hi = mid - 1;
++  }
++  if (lo < last && t[lo + 1] - y < y - t[lo])
++    ++lo;
++  return lo;
++}
++
++//! The chromaticities (x, y) of red, green, blue, and white (D65 for all of these)
++inline std::array<double, 8> ChromaticitiesOf(Primaries p)
++{
++  switch (p)
++  {
++    case Primaries::BT601_625:
++      return {0.640, 0.330, 0.290, 0.600, 0.150, 0.060, 0.3127, 0.3290};
++    case Primaries::BT601_525:
++      return {0.630, 0.340, 0.310, 0.595, 0.155, 0.070, 0.3127, 0.3290};
++    case Primaries::P3D65:
++      return {0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290};
++    case Primaries::BT2020:
++      return {0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290};
++    default:
++      return {0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290};
++  }
++}
++
++inline bool Invert(const Mat3& m, Mat3& out)
++{
++  const double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7],
++               i = m[8];
++  const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
++  if (std::abs(det) < 1e-12)
++    return false;
++  out = {(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
++         (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
++         (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det};
++  return true;
++}
++
++//! Linear RGB of these primaries to CIE 1931 XYZ (Y of white = 1)
++inline Mat3 RgbToXyz(Primaries p)
++{
++  const auto c = ChromaticitiesOf(p);
++  const auto column = [](double x, double y) { return std::array<double, 3>{x / y, 1.0, (1.0 - x - y) / y}; };
++  const auto r = column(c[0], c[1]);
++  const auto g = column(c[2], c[3]);
++  const auto b = column(c[4], c[5]);
++  const auto w = column(c[6], c[7]);
++  const Mat3 m{r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2]};
++  Mat3 inv{};
++  Invert(m, inv);
++  const double sr = inv[0] * w[0] + inv[1] * w[1] + inv[2] * w[2];
++  const double sg = inv[3] * w[0] + inv[4] * w[1] + inv[5] * w[2];
++  const double sb = inv[6] * w[0] + inv[7] * w[1] + inv[8] * w[2];
++  return {m[0] * sr, m[1] * sg, m[2] * sb, m[3] * sr, m[4] * sg, m[5] * sb,
++          m[6] * sr, m[7] * sg, m[8] * sb};
++}
++
++//! The weights of R, G and B in the luminance (the Y row of RgbToXyz())
++inline std::array<float, 3> LuminanceWeights(Primaries p)
++{
++  const Mat3 m = RgbToXyz(p);
++  return {static_cast<float>(m[3]), static_cast<float>(m[4]), static_cast<float>(m[5])};
++}
++
++//! Y'CbCr (Y' 0-1, Cb and Cr -0.5-0.5) to R'G'B'
++inline Mat3 YcbcrToRgb(Matrix m)
++{
++  double kr = 0.2126, kb = 0.0722;
++  if (m == Matrix::BT601)
++  {
++    kr = 0.299;
++    kb = 0.114;
++  }
++  else if (m == Matrix::BT2020)
++  {
++    kr = 0.2627;
++    kb = 0.0593;
++  }
++  const double kg = 1.0 - kr - kb;
++  return {1.0, 0.0, 2.0 * (1.0 - kr), 1.0, -2.0 * kb * (1.0 - kb) / kg, -2.0 * kr * (1.0 - kr) / kg,
++          1.0, 2.0 * (1.0 - kb), 0.0};
++}
++
++//! The Y'CbCr of an input picture
++struct YcbcrFormat
++{
++  int depth = 8; //!< bits of a sample
++  bool fullRange = false;
++  Matrix matrix = Matrix::BT709;
++};
++
++//! Y' and C from their codes: (code - offset) x scale, for Y' then for C
++inline std::array<float, 4> RangeOf(const YcbcrFormat& f)
++{
++  const double unit = std::ldexp(1.0, f.depth - 8);
++  const double top = std::ldexp(1.0, f.depth) - 1.0;
++  if (f.fullRange)
++    return {0.0f, static_cast<float>(1.0 / top), static_cast<float>(std::ldexp(1.0, f.depth - 1)),
++            static_cast<float>(1.0 / top)};
++  return {static_cast<float>(16.0 * unit), static_cast<float>(1.0 / (219.0 * unit)),
++          static_cast<float>(128.0 * unit), static_cast<float>(1.0 / (224.0 * unit))};
++}
++
++/*!
++ * \brief The R'G'B' codes (0-1023, full range) of a sample of Y'CbCr, as the shader makes them
++ *        (HadesScopesGL.cpp, sampleAt())
++ */
++inline std::array<int, 3> RgbCodesOfYcbcr(const YcbcrFormat& f, uint32_t y, uint32_t cb, uint32_t cr)
++{
++  const auto range = RangeOf(f);
++  const Mat3 m = YcbcrToRgb(f.matrix);
++  const float ys = (static_cast<float>(y) - range[0]) * range[1];
++  const float cbs = (static_cast<float>(cb) - range[2]) * range[3];
++  const float crs = (static_cast<float>(cr) - range[2]) * range[3];
++  std::array<int, 3> out{};
++  for (int i = 0; i < 3; ++i)
++  {
++    const float v = static_cast<float>(m[i * 3]) * ys + static_cast<float>(m[i * 3 + 1]) * cbs +
++                    static_cast<float>(m[i * 3 + 2]) * crs;
++    out[i] = static_cast<int>(std::floor(std::clamp(v, 0.0f, 1.0f) * 1023.0f + 0.5f));
++  }
++  return out;
++}
++
++//! What a pass counts with: of the signal, and of the grid of samples
++struct Params
++{
++  int width = 0; //!< the samples of a row: WAVE_COLUMNS x density
++  int height = 0;
++  int density = 1; //!< columns of samples per waveform column
++  Table table{};
++  std::array<float, 3> weights{};
++  std::array<float, 9> toXyz{};
++  float chartMin = 0.0f; //!< the least luminance (units of the table) that goes to the chart
++  int highCode = 1023; //!< a sample whose brightest channel is at this code or above is at the limit
++  int lowCode = 0; //!< ... and one at this code or below is black
++  int black = 0; //!< the codes of black and white: the luminance is coded between them
++  int white = 1023;
++};
++
++/*!
++ * \brief The parameters of a pass over a picture of this signal
++ * \param density columns of samples per waveform column (1 to MAX_DENSITY)
++ * \param height rows of samples
++ * \param limitNits the brightest the output gives (a display's peak for PQ); 0: the top of the
++ *        signal
++ */
++inline Params ParamsOf(const Signal& s, int density, int height, double limitNits)
++{
++  Params p;
++  p.density = std::clamp(density, 1, MAX_DENSITY);
++  p.width = WAVE_COLUMNS * p.density;
++  p.height = std::max(height, 1);
++  p.table = TableOf(s);
++  p.weights = LuminanceWeights(s.primaries);
++  const Mat3 m = RgbToXyz(s.primaries);
++  for (int i = 0; i < 9; ++i)
++    p.toXyz[i] = static_cast<float>(m[i]);
++  p.chartMin = static_cast<float>(LinearOfNits(s, 0.1));
++  p.black = p.lowCode = CodeOfNorm(s, 0.0);
++  p.white = p.highCode = CodeOfNorm(s, 1.0);
++  if (s.transfer == Transfer::PQ && limitNits > 0.0 && limitNits < 10000.0)
++    p.highCode = std::min(p.highCode, CodeOfNits(s, limitNits));
++  return p;
++}
++
++//! The waveform column, the chart and the clip cell of a sample (as the shader has them)
++inline int ColumnOf(const Params& p, int x)
++{
++  return x / p.density;
++}
++inline bool ToChart(int x, int y)
++{
++  return ((x + 5 * y) & (CIE_EVERY - 1)) == 0;
++}
++inline int ClipRowOf(const Params& p, int y)
++{
++  return y * CLIP_ROWS / p.height;
++}
++
++/*!
++ * \brief One sample counted: what the compute shader does for each, the reference it is held to
++ * \param x, y its place in the grid (row 0 at the top)
++ * \param r, g, b its codes (0-1023)
++ */
++inline void AccumulateSample(uint32_t* acc, const Params& p, int x, int y, int r, int g, int b)
++{
++  const float lr = p.table[r];
++  const float lg = p.table[g];
++  const float lb = p.table[b];
++  const float lum = p.weights[0] * lr + p.weights[1] * lg + p.weights[2] * lb;
++  const int yc = CodeOfLinear(p.table, lum, p.black, p.white);
++  const int mc = std::max(r, std::max(g, b));
++  const int column = ColumnOf(p, x);
++  acc[W_TOTAL]++;
++  acc[W_MAX_CODE] = std::max<uint32_t>(acc[W_MAX_CODE], static_cast<uint32_t>(mc));
++  acc[W_MIN_CODE_INV] = std::max<uint32_t>(acc[W_MIN_CODE_INV], static_cast<uint32_t>(1023 - mc));
++  acc[W_MAX_Y] = std::max<uint32_t>(acc[W_MAX_Y], static_cast<uint32_t>(yc));
++  acc[OFF_HIST_Y + yc]++;
++  acc[OFF_HIST_MAX + mc]++;
++  const uint32_t wave = OFF_WAVE + static_cast<uint32_t>(column) * WAVE_LEVELS;
++  acc[wave + 0 * WAVE_COLUMNS * WAVE_LEVELS + (yc >> 2)]++;
++  acc[wave + 1 * WAVE_COLUMNS * WAVE_LEVELS + (r >> 2)]++;
++  acc[wave + 2 * WAVE_COLUMNS * WAVE_LEVELS + (g >> 2)]++;
++  acc[wave + 3 * WAVE_COLUMNS * WAVE_LEVELS + (b >> 2)]++;
++  if (ToChart(x, y) && lum > p.chartMin)
++  {
++    const float cx = p.toXyz[0] * lr + p.toXyz[1] * lg + p.toXyz[2] * lb;
++    const float cy = p.toXyz[3] * lr + p.toXyz[4] * lg + p.toXyz[5] * lb;
++    const float cz = p.toXyz[6] * lr + p.toXyz[7] * lg + p.toXyz[8] * lb;
++    const float sum = cx + cy + cz;
++    if (sum > 0.0f)
++    {
++      const int bx = std::clamp(static_cast<int>(cx / sum * static_cast<float>(CIE_BINS / CIE_X_SPAN)), 0, CIE_BINS - 1);
++      const int by = std::clamp(static_cast<int>(cy / sum * static_cast<float>(CIE_BINS / CIE_Y_SPAN)), 0, CIE_BINS - 1);
++      acc[OFF_CIE + by * CIE_BINS + bx]++;
++      acc[W_CIE_TOTAL]++;
++    }
++  }
++  const int cell = ClipRowOf(p, y) * CLIP_COLUMNS + (column >> 1);
++  if (mc >= p.highCode)
++  {
++    acc[OFF_CLIP_HIGH + cell]++;
++    acc[W_HIGH_TOTAL]++;
++  }
++  if (mc <= p.lowCode)
++  {
++    acc[OFF_CLIP_LOW + cell]++;
++    acc[W_LOW_TOTAL]++;
++  }
++}
++
++/*!
++ * \brief A whole grid counted (the reference)
++ * \param rgb three codes per sample, the rows from the top, p.width x p.height samples
++ */
++inline void Accumulate(uint32_t* acc, const Params& p, const uint16_t* rgb)
++{
++  for (int y = 0; y < p.height; ++y)
++    for (int x = 0; x < p.width; ++x)
++    {
++      const uint16_t* s = rgb + (static_cast<size_t>(y) * p.width + x) * 3;
++      AccumulateSample(acc, p, x, y, s[0], s[1], s[2]);
++    }
++}
++
++//! The numbers of a pass
++struct Stats
++{
++  bool valid = false;
++  uint32_t samples = 0;
++  int maxCode = 0; //!< of the brightest channel
++  int minCode = 0;
++  int maxLumaCode = 0;
++  double peakNits = 0.0; //!< the brightest channel's greatest code, as a grey
++  double peak999Nits = 0.0; //!< ... where 99.9 % of the samples are at or below
++  double averageNits = 0.0; //!< the mean of the brightest channel, as a grey (as MaxFALL is)
++  double peakIre = 0.0; //!< SDR: the brightest channel's greatest code in IRE
++  double averageIre = 0.0;
++  double highPercent = 0.0; //!< samples at the limit of the highlights
++  double lowPercent = 0.0; //!< samples at black
++};
++
++inline Stats StatsOf(const uint32_t* acc, const Signal& s)
++{
++  Stats st;
++  st.samples = acc[W_TOTAL];
++  if (st.samples == 0)
++    return st;
++  st.valid = true;
++  st.maxCode = static_cast<int>(acc[W_MAX_CODE]);
++  st.minCode = 1023 - static_cast<int>(acc[W_MIN_CODE_INV]);
++  st.maxLumaCode = static_cast<int>(acc[W_MAX_Y]);
++  st.peakNits = NitsOfCode(s, st.maxCode);
++  st.peakIre = IreOfCode(s, st.maxCode);
++  double sumNits = 0.0;
++  double sumIre = 0.0;
++  uint64_t seen = 0;
++  const uint64_t at999 = (static_cast<uint64_t>(st.samples) * 999 + 999) / 1000;
++  int code999 = -1;
++  for (int c = 0; c < CODES; ++c)
++  {
++    const uint32_t n = acc[OFF_HIST_MAX + c];
++    if (!n)
++      continue;
++    sumNits += NitsOfCode(s, c) * n;
++    sumIre += IreOfCode(s, c) * n;
++    seen += n;
++    if (code999 < 0 && seen >= at999)
++      code999 = c;
++  }
++  st.averageNits = sumNits / st.samples;
++  st.averageIre = sumIre / st.samples;
++  st.peak999Nits = NitsOfCode(s, std::max(code999, 0));
++  st.highPercent = 100.0 * acc[W_HIGH_TOTAL] / st.samples;
++  st.lowPercent = 100.0 * acc[W_LOW_TOTAL] / st.samples;
++  return st;
++}
++
++//! The history of a film: a point a pass, the last HISTORY of them
++struct HistoryPoint
++{
++  float outPeak = 0.0f; //!< cd/m2
++  float outAverage = 0.0f;
++  float inPeak = -1.0f; //!< -1: no input measured
++  float inAverage = -1.0f;
++};
++constexpr int HISTORY = 240;
++class History
++{
++public:
++  void Add(const HistoryPoint& p)
++  {
++    m_points[m_next] = p;
++    m_next = (m_next + 1) % HISTORY;
++    m_count = std::min(m_count + 1, HISTORY);
++  }
++  void Clear()
++  {
++    m_next = 0;
++    m_count = 0;
++  }
++  int Count() const { return m_count; }
++  //! i from 0, the oldest
++  const HistoryPoint& At(int i) const { return m_points[(m_next - m_count + i + HISTORY) % HISTORY]; }
++
++private:
++  std::array<HistoryPoint, HISTORY> m_points{};
++  int m_next = 0;
++  int m_count = 0;
++};
++
++/*!
++ * \brief When a pass runs (all times in microseconds of a steady clock)
++ *
++ * While the analyser is open, Frame() is asked on every frame drawn, after the video: a pass is
++ * started only where it says NONE. A frame that came late (more than 1.5 refresh periods after
++ * the one before) holds every pass off for a second, and the time between passes doubles (to 2 s
++ * at most); after 10 s without a late frame or a costly pass it is back to a quarter of a second.
++ * Cost() takes the measured time of a pass (GPU and render thread): above a tenth of a refresh
++ * period the pass gets lighter (fewer samples: the density halves), and when it is as light as it
++ * gets, rarer; below 3 % it gets denser again. Late frames that keep following passes at the
++ * lightest, rarest passes stop them: Stopped(), and the dialog says why.
++ */
++class Cadence
++{
++public:
++  enum class Skip
++  {
++    NONE, //!< measure on this frame
++    WAIT, //!< not yet time
++    LATE, //!< a frame came late a moment ago
++    BUSY, //!< the passes before have not come back
++    NOT_READY, //!< the programs are being made
++    STOPPED //!< measuring would cost frames on this GPU
++  };
++  static constexpr int64_t BASE_US = 250000;
++  static constexpr int64_t PAUSED_US = 1000000;
++  static constexpr int64_t MAX_US = 2000000;
++  static constexpr int64_t COOL_US = 1000000;
++  static constexpr int64_t CLEAN_US = 10000000;
++  static constexpr int LATE_AFTER_PASS_FRAMES = 3; //!< a late frame this soon after a pass is its
++  static constexpr int STOP_AFTER = 3; //!< late frames after the lightest, rarest passes that stop it
++
++  explicit Cadence(int maxDensity = MAX_DENSITY) { SetMaxDensity(maxDensity); }
++
++  void SetMaxDensity(int maxDensity)
++  {
++    m_maxDensity = std::clamp(maxDensity, 1, MAX_DENSITY);
++    m_density = std::min(m_density, m_maxDensity);
++  }
++
++  Skip Frame(int64_t now, double periodUs, bool paused, bool busy, bool ready)
++  {
++    m_frames++;
++    if (m_lastFrame >= 0 && periodUs > 0.0 &&
++        static_cast<double>(now - m_lastFrame) > 1.5 * periodUs)
++    {
++      m_lates++;
++      m_lateAt = now;
++      if (m_framesSincePass >= 0 && m_framesSincePass < LATE_AFTER_PASS_FRAMES)
++      {
++        m_latesAfterPass++;
++        if (m_density == 1 && m_interval >= MAX_US && m_latesAfterPass >= STOP_AFTER)
++          m_stopped = true;
++      }
++      Lighter(now);
++    }
++    m_lastFrame = now;
++    if (m_framesSincePass >= 0)
++      m_framesSincePass++;
++    if (m_stopped)
++      return Count(Skip::STOPPED);
++    if (m_backedOffAt >= 0 && now - m_backedOffAt >= CLEAN_US)
++    {
++      m_interval = BASE_US;
++      m_backedOffAt = -1;
++      m_latesAfterPass = 0;
++    }
++    if (!ready)
++      return Count(Skip::NOT_READY);
++    if (m_lateAt >= 0 && now - m_lateAt < COOL_US)
++      return Count(Skip::LATE);
++    const int64_t interval = std::max(m_interval, paused ? PAUSED_US : BASE_US);
++    if (m_lastPass >= 0 && now - m_lastPass < interval)
++      return Count(Skip::WAIT);
++    if (busy)
++      return Count(Skip::BUSY);
++    m_lastPass = now;
++    m_framesSincePass = 0;
++    m_passes++;
++    return Skip::NONE;
++  }
++
++  //! The time a pass took, once known
++  void Cost(int64_t now, double gpuUs, double cpuUs, double periodUs)
++  {
++    if (periodUs <= 0.0)
++      return;
++    const double cost = gpuUs + cpuUs;
++    if (cost > 0.10 * periodUs)
++    {
++      m_costly++;
++      Lighter(now);
++    }
++    else if (cost < 0.03 * periodUs && m_density < m_maxDensity && m_backedOffAt < 0)
++      m_density = std::min(m_density * 2, m_maxDensity);
++  }
++
++  int Density() const { return m_density; }
++  int64_t Interval() const { return m_interval; }
++  bool Stopped() const { return m_stopped; }
++  uint64_t Passes() const { return m_passes; }
++  uint64_t Frames() const { return m_frames; }
++  uint64_t Lates() const { return m_lates; }
++  uint64_t Costly() const { return m_costly; }
++  uint64_t Skipped(Skip why) const { return m_skipped[static_cast<int>(why)]; }
++
++private:
++  Skip Count(Skip why)
++  {
++    m_skipped[static_cast<int>(why)]++;
++    return why;
++  }
++  void Lighter(int64_t now)
++  {
++    if (m_density > 1)
++      m_density /= 2;
++    else
++      m_interval = std::min(m_interval * 2, MAX_US);
++    m_backedOffAt = now;
++  }
++
++  int m_maxDensity = MAX_DENSITY;
++  int m_density = MAX_DENSITY;
++  int64_t m_interval = BASE_US;
++  int64_t m_lastFrame = -1;
++  int64_t m_lastPass = -1;
++  int64_t m_lateAt = -1;
++  int64_t m_backedOffAt = -1;
++  int m_framesSincePass = -1;
++  int m_latesAfterPass = 0;
++  bool m_stopped = false;
++  uint64_t m_passes = 0;
++  uint64_t m_frames = 0;
++  uint64_t m_lates = 0;
++  uint64_t m_costly = 0;
++  std::array<uint64_t, 6> m_skipped{};
++};
++
++// The pictures of the graphs
++
++//! An ARGB picture (0xAARRGGBB per pixel, rows from the top: XB_FMT_A8R8G8B8)
++struct Image
++{
++  int width = 0;
++  int height = 0;
++  std::vector<uint32_t> pixels;
++  void Reset(int w, int h, uint32_t color = 0)
++  {
++    width = w;
++    height = h;
++    pixels.assign(static_cast<size_t>(w) * h, color);
++  }
++  void Put(int x, int y, uint32_t color)
++  {
++    if (x >= 0 && y >= 0 && x < width && y < height)
++      pixels[static_cast<size_t>(y) * width + x] = color;
++  }
++  uint32_t Get(int x, int y) const
++  {
++    return x >= 0 && y >= 0 && x < width && y < height ? pixels[static_cast<size_t>(y) * width + x] : 0;
++  }
++};
++
++namespace DRAW
++{
++constexpr uint32_t GRID = 0x60FFFFFF;
++constexpr uint32_t LABEL = 0xC0FFFFFF;
++constexpr uint32_t PEAK = 0xFF40E0FF; //!< the peak
++constexpr uint32_t LIMIT = 0xFFFF4040; //!< the output limit
++constexpr uint32_t LUMA = 0xFFFFD040;
++constexpr uint32_t FILL = 0xE0B8B8B8;
++constexpr uint32_t INPUT = 0xA0808080;
++constexpr uint32_t GAMUT_709 = 0xFFFFFFFF; //!< the triangle of BT.709
++constexpr uint32_t GAMUT_P3 = 0xFFFFE040; //!< the triangle of P3-D65
++constexpr uint32_t GAMUT_2020 = 0xFF40E0FF; //!< the triangle of BT.2020
++constexpr uint32_t AVERAGE = 0xFFFFFFFF; //!< the output's average over time (its peak: LUMA)
++constexpr uint32_t IN_PEAK = 0xC0A0A0A0; //!< the input's peak over time
++constexpr uint32_t IN_AVERAGE = 0xC0606060; //!< the input's average over time
++
++inline uint32_t Argb(double a, double r, double g, double b)
++{
++  const auto c = [](double v) { return static_cast<uint32_t>(std::clamp(v, 0.0, 1.0) * 255.0 + 0.5); };
++  return c(a) << 24 | c(r) << 16 | c(g) << 8 | c(b);
++}
++
++inline void Line(Image& img, int x0, int y0, int x1, int y1, uint32_t color)
++{
++  const int dx = std::abs(x1 - x0);
++  const int dy = -std::abs(y1 - y0);
++  const int sx = x0 < x1 ? 1 : -1;
++  const int sy = y0 < y1 ? 1 : -1;
++  int err = dx + dy;
++  while (true)
++  {
++    img.Put(x0, y0, color);
++    if (x0 == x1 && y0 == y1)
++      break;
++    const int e2 = 2 * err;
++    if (e2 >= dy)
++    {
++      err += dy;
++      x0 += sx;
++    }
++    if (e2 <= dx)
++    {
++      err += dx;
++      y0 += sy;
++    }
++  }
++}
++
++//! Digits and a point, 5 x 7 (the rows from the top, the bits from the left)
++inline const uint8_t* Glyph(char c)
++{
++  static const uint8_t DIGITS[10][7] = {
++      {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
++      {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
++      {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
++      {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
++      {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}};
++  static const uint8_t POINT[7] = {0, 0, 0, 0, 0, 0x0C, 0x0C};
++  if (c >= '0' && c <= '9')
++    return DIGITS[c - '0'];
++  if (c == '.')
++    return POINT;
++  return nullptr;
++}
++
++//! A number at (x, y) (its top left), each dot scale x scale pixels
++inline void Text(Image& img, int x, int y, const std::string& text, uint32_t color, int scale = 1)
++{
++  for (char c : text)
++  {
++    const uint8_t* g = Glyph(c);
++    if (g)
++      for (int row = 0; row < 7; ++row)
++        for (int col = 0; col < 5; ++col)
++          if (g[row] & (0x10 >> col))
++            for (int dy = 0; dy < scale; ++dy)
++              for (int dx = 0; dx < scale; ++dx)
++                img.Put(x + col * scale + dx, y + row * scale + dy, color);
++    x += 6 * scale;
++  }
++}
++
++inline int TextWidth(const std::string& text, int scale = 1)
++{
++  return static_cast<int>(text.size()) * 6 * scale - scale;
++}
++} // namespace DRAW
++
++//! The marks of a scale: codes and their numbers (cd/m2 for HDR, IRE for SDR)
++struct Mark
++{
++  int code;
++  std::string text;
++};
++
++inline std::vector<Mark> MarksOf(const Signal& s)
++{
++  std::vector<Mark> marks;
++  if (s.transfer == Transfer::SDR)
++  {
++    for (int ire : {0, 25, 50, 75, 100})
++      marks.push_back({CodeOfNorm(s, ire / 100.0), std::to_string(ire)});
++    return marks;
++  }
++  std::vector<int> nits{1, 10, 100, 203, 1000};
++  if (s.transfer == Transfer::PQ)
++    nits.push_back(4000);
++  for (int n : nits)
++    marks.push_back({CodeOfNits(s, n), std::to_string(n)});
++  return marks;
++}
++
++/*!
++ * \brief A histogram into rows top to top + height of an image: the brightest channel filled, the
++ *        luminance as a line, the scale of the signal across (256 columns of 4 codes), counts on a
++ *        logarithmic height, the peak and the limit as lines
++ */
++inline void DrawHistogram(Image& img,
++                          int top,
++                          int height,
++                          const uint32_t* acc,
++                          const Signal& s,
++                          int peakCode,
++                          int limitCode)
++{
++  constexpr int BINS = 256;
++  std::array<double, BINS> fill{};
++  std::array<double, BINS> luma{};
++  double most = 1.0;
++  for (int b = 0; b < BINS; ++b)
++  {
++    for (int c = b * 4; c < b * 4 + 4; ++c)
++    {
++      fill[b] += acc[OFF_HIST_MAX + c];
++      luma[b] += acc[OFF_HIST_Y + c];
++    }
++    most = std::max({most, fill[b], luma[b]});
++  }
++  const double scale = std::log1p(most);
++  const auto xOf = [&](double code) { return static_cast<int>(code * img.width / 1024.0); };
++  const auto hOf = [&](double n) { return static_cast<int>(std::log1p(n) / scale * (height - 2)); };
++  for (const Mark& m : MarksOf(s))
++  {
++    const int x = xOf(m.code);
++    for (int y = top; y < top + height; y += 2)
++      img.Put(x, y, DRAW::GRID);
++    DRAW::Text(img, std::min(x + 2, img.width - DRAW::TextWidth(m.text)), top + 1, m.text, DRAW::LABEL);
++  }
++  int lastY = -1;
++  for (int x = 0; x < img.width; ++x)
++  {
++    const int b = std::min(BINS - 1, x * BINS / img.width);
++    const int h = hOf(fill[b]);
++    for (int y = 0; y < h; ++y)
++      img.Put(x, top + height - 1 - y, DRAW::FILL);
++    const int ly = top + height - 1 - hOf(luma[b]);
++    if (luma[b] > 0)
++      DRAW::Line(img, x, lastY >= 0 ? lastY : ly, x, ly, DRAW::LUMA);
++    lastY = luma[b] > 0 ? ly : -1;
++  }
++  if (limitCode >= 0 && limitCode < 1023)
++    DRAW::Line(img, xOf(limitCode + 0.5), top, xOf(limitCode + 0.5), top + height - 1, DRAW::LIMIT);
++  if (peakCode >= 0)
++    DRAW::Line(img, xOf(peakCode + 0.5), top, xOf(peakCode + 0.5), top + height - 1, DRAW::PEAK);
++}
++
++enum class WaveMode
++{
++  LUMA,
++  RGB,
++  PARADE
++};
++
++/*!
++ * \brief The waveform: a column of the picture across, its codes up; the brightness of a dot by
++ *        how many of the column's samples are there
++ * \param samplesPerColumn the samples of a waveform column (density x rows)
++ */
++inline void DrawWaveform(Image& img, const uint32_t* acc, WaveMode mode, int samplesPerColumn, const Signal& s)
++{
++  const double gain = 96.0 / std::max(samplesPerColumn, 1);
++  const auto level = [&](int plane, int column, int lev)
++  {
++    const uint32_t n = acc[OFF_WAVE + (static_cast<uint32_t>(plane) * WAVE_COLUMNS + column) * WAVE_LEVELS + lev];
++    return n ? 1.0 - std::exp(-gain * n) : 0.0;
++  };
++  for (int y = 0; y < img.height; ++y)
++  {
++    const int lev = std::clamp((img.height - 1 - y) * WAVE_LEVELS / img.height, 0, WAVE_LEVELS - 1);
++    for (int x = 0; x < img.width; ++x)
++    {
++      double r = 0.0, g = 0.0, b = 0.0;
++      if (mode == WaveMode::PARADE)
++      {
++        const int third = img.width / 3;
++        const int part = std::min(2, x / std::max(third, 1));
++        const int column = std::clamp((x - part * third) * WAVE_COLUMNS / std::max(third, 1), 0, WAVE_COLUMNS - 1);
++        const double v = level(1 + part, column, lev);
++        (part == 0 ? r : part == 1 ? g : b) = v;
++        if (part > 0 && x == part * third)
++          r = g = b = 0.35;
++      }
++      else
++      {
++        const int column = std::clamp(x * WAVE_COLUMNS / img.width, 0, WAVE_COLUMNS - 1);
++        if (mode == WaveMode::LUMA)
++        {
++          const double v = level(0, column, lev);
++          r = 0.85 * v;
++          g = v;
++          b = 0.85 * v;
++        }
++        else
++        {
++          r = level(1, column, lev);
++          g = level(2, column, lev);
++          b = level(3, column, lev);
++        }
++      }
++      const double a = std::max({r, g, b});
++      if (a > 0.0)
++        img.Put(x, y, DRAW::Argb(std::min(1.0, 0.25 + a), r / a, g / a, b / a));
++    }
++  }
++  for (const Mark& m : MarksOf(s))
++  {
++    const int y = img.height - 1 - (m.code >> 2) * img.height / WAVE_LEVELS;
++    for (int x = 0; x < img.width; x += 3)
++      if (!(img.Get(x, y) >> 24))
++        img.Put(x, y, DRAW::GRID);
++    DRAW::Text(img, 2, std::clamp(y - 8, 0, img.height - 7), m.text, DRAW::LABEL);
++  }
++}
++
++//! The spectral locus of the CIE 1931 2-degree observer, 380 to 700 nm (x, y)
++inline const std::vector<std::array<double, 2>>& Locus()
++{
++  static const std::vector<std::array<double, 2>> LOCUS = {
++      {0.1741, 0.0050}, {0.1738, 0.0049}, {0.1733, 0.0048}, {0.1726, 0.0048}, {0.1714, 0.0051},
++      {0.1689, 0.0069}, {0.1644, 0.0109}, {0.1566, 0.0177}, {0.1440, 0.0297}, {0.1241, 0.0578},
++      {0.1096, 0.0868}, {0.0913, 0.1327}, {0.0687, 0.2007}, {0.0454, 0.2950}, {0.0235, 0.4127},
++      {0.0082, 0.5384}, {0.0039, 0.6548}, {0.0139, 0.7502}, {0.0389, 0.8120}, {0.0743, 0.8338},
++      {0.1142, 0.8262}, {0.1547, 0.8059}, {0.1929, 0.7816}, {0.2296, 0.7543}, {0.2658, 0.7243},
++      {0.3016, 0.6923}, {0.3373, 0.6589}, {0.3731, 0.6245}, {0.4087, 0.5896}, {0.4441, 0.5547},
++      {0.4788, 0.5202}, {0.5125, 0.4866}, {0.5448, 0.4544}, {0.5752, 0.4242}, {0.6029, 0.3965},
++      {0.6270, 0.3725}, {0.6658, 0.3340}, {0.6915, 0.3083}, {0.7079, 0.2920}, {0.7190, 0.2809},
++      {0.7260, 0.2740}, {0.7300, 0.2700}, {0.7334, 0.2666}, {0.7347, 0.2653}};
++  return LOCUS;
++}
++
++/*!
++ * \brief The chromaticity chart: the locus, the triangles of BT.709 (white), P3-D65 (yellow) and
++ *        BT.2020 (cyan), D65, and the cells the samples fell in: those of the output in their own
++ *        colour, those of the input alone in grey
++ * \param input the input's counters, or nullptr
++ */
++inline void DrawChromaticity(Image& img, const uint32_t* output, const uint32_t* input)
++{
++  const auto px = [&](double x) { return static_cast<int>(x / CIE_X_SPAN * img.width); };
++  const auto py = [&](double y) { return img.height - 1 - static_cast<int>(y / CIE_Y_SPAN * img.height); };
++  Mat3 toRgb{};
++  Invert(RgbToXyz(Primaries::BT709), toRgb);
++  double most = 1.0;
++  for (int i = 0; i < CIE_BINS * CIE_BINS; ++i)
++    most = std::max({most, static_cast<double>(output[OFF_CIE + i]),
++                     input ? static_cast<double>(input[OFF_CIE + i]) : 0.0});
++  const double scale = std::log1p(most);
++  for (int y = 0; y < img.height; ++y)
++  {
++    const int by = std::clamp((img.height - 1 - y) * CIE_BINS / img.height, 0, CIE_BINS - 1);
++    for (int x = 0; x < img.width; ++x)
++    {
++      const int bx = std::clamp(x * CIE_BINS / img.width, 0, CIE_BINS - 1);
++      const uint32_t n = output[OFF_CIE + by * CIE_BINS + bx];
++      if (n)
++      {
++        const double cx = (bx + 0.5) * CIE_X_SPAN / CIE_BINS;
++        const double cy = (by + 0.5) * CIE_Y_SPAN / CIE_BINS;
++        const double X = cx / cy;
++        const double Z = (1.0 - cx - cy) / cy;
++        double r = std::max(0.0, toRgb[0] * X + toRgb[1] + toRgb[2] * Z);
++        double g = std::max(0.0, toRgb[3] * X + toRgb[4] + toRgb[5] * Z);
++        double b = std::max(0.0, toRgb[6] * X + toRgb[7] + toRgb[8] * Z);
++        const double top = std::max({r, g, b, 1e-6});
++        const double v = 0.35 + 0.65 * std::log1p(n) / scale;
++        img.Put(x, y, DRAW::Argb(1.0, std::pow(r / top, 1 / 2.2) * v, std::pow(g / top, 1 / 2.2) * v,
++                                 std::pow(b / top, 1 / 2.2) * v));
++      }
++      else if (input && input[OFF_CIE + by * CIE_BINS + bx])
++        img.Put(x, y, DRAW::INPUT);
++    }
++  }
++  const auto& locus = Locus();
++  for (size_t i = 0; i + 1 < locus.size(); ++i)
++    DRAW::Line(img, px(locus[i][0]), py(locus[i][1]), px(locus[i + 1][0]), py(locus[i + 1][1]), 0xB0FFFFFF);
++  DRAW::Line(img, px(locus.front()[0]), py(locus.front()[1]), px(locus.back()[0]), py(locus.back()[1]), 0x80FFFFFF);
++  const std::array<std::pair<Primaries, uint32_t>, 3> gamuts = {
++      std::make_pair(Primaries::BT709, DRAW::GAMUT_709), std::make_pair(Primaries::P3D65, DRAW::GAMUT_P3),
++      std::make_pair(Primaries::BT2020, DRAW::GAMUT_2020)};
++  for (const auto& [p, color] : gamuts)
++  {
++    const auto c = ChromaticitiesOf(p);
++    for (int i = 0; i < 3; ++i)
++    {
++      const int j = (i + 1) % 3;
++      DRAW::Line(img, px(c[2 * i]), py(c[2 * i + 1]), px(c[2 * j]), py(c[2 * j + 1]), color);
++    }
++  }
++  const int wx = px(0.3127), wy = py(0.3290);
++  DRAW::Line(img, wx - 3, wy, wx + 3, wy, 0xFFFFFFFF);
++  DRAW::Line(img, wx, wy - 3, wx, wy + 3, 0xFFFFFFFF);
++}
++
++/*!
++ * \brief The history: the output's peak (yellow) and average (white), the input's (grey) where
++ *        measured, the newest on the right; up, the scale of PQ in cd/m2 where any of it is HDR,
++ *        else IRE
++ */
++inline void DrawHistory(Image& img, const History& h, bool hdr, double sdrWhite)
++{
++  Signal axis;
++  axis.transfer = hdr ? Transfer::PQ : Transfer::SDR;
++  axis.sdrWhite = sdrWhite;
++  const auto yOfNorm = [&](double v)
++  { return std::clamp(img.height - 1 - static_cast<int>(v * (img.height - 1)), 0, img.height - 1); };
++  const auto yOf = [&](double nits)
++  { return yOfNorm(NormOfLinear(axis, LinearOfNits(axis, std::max(nits, 0.0)))); };
++  for (const Mark& m : MarksOf(axis))
++  {
++    const int y = yOfNorm(NormOfCode(axis, m.code));
++    for (int x = 0; x < img.width; x += 3)
++      img.Put(x, y, DRAW::GRID);
++    DRAW::Text(img, 2, std::clamp(y - 8, 0, img.height - 7), m.text, DRAW::LABEL);
++  }
++  const int n = h.Count();
++  if (n < 1)
++    return;
++  const auto xOf = [&](int i) { return img.width - 1 - (n - 1 - i) * img.width / HISTORY; };
++  const auto plot = [&](float HistoryPoint::*value, uint32_t color)
++  {
++    int lastX = -1, lastY = -1;
++    for (int i = 0; i < n; ++i)
++    {
++      const float v = h.At(i).*value;
++      if (v < 0.0f)
++      {
++        lastX = -1;
++        continue;
++      }
++      const int x = xOf(i), y = yOf(v);
++      if (lastX >= 0)
++        DRAW::Line(img, lastX, lastY, x, y, color);
++      else
++        img.Put(x, y, color);
++      lastX = x;
++      lastY = y;
++    }
++  };
++  plot(&HistoryPoint::inAverage, DRAW::IN_AVERAGE);
++  plot(&HistoryPoint::inPeak, DRAW::IN_PEAK);
++  plot(&HistoryPoint::outAverage, DRAW::AVERAGE);
++  plot(&HistoryPoint::outPeak, DRAW::LUMA);
++}
++
++/*!
++ * \brief The clip marks, a pixel a cell (CLIP_COLUMNS x CLIP_ROWS), drawn stretched over the video:
++ *        red where at least 2 % of a cell's samples are at the limit of the highlights, blue where
++ *        as many are black; clear elsewhere
++ * \return whether any cell is marked
++ */
++inline bool DrawClipMarks(Image& img, const uint32_t* acc, const Params& p)
++{
++  img.Reset(CLIP_COLUMNS, CLIP_ROWS, 0);
++  std::array<int, CLIP_ROWS> rows{};
++  for (int y = 0; y < p.height; ++y)
++    rows[ClipRowOf(p, y)]++;
++  bool any = false;
++  for (int r = 0; r < CLIP_ROWS; ++r)
++  {
++    const double samples = static_cast<double>(rows[r]) * 2 * p.density;
++    if (samples <= 0.0)
++      continue;
++    for (int c = 0; c < CLIP_COLUMNS; ++c)
++    {
++      const uint32_t high = acc[OFF_CLIP_HIGH + r * CLIP_COLUMNS + c];
++      const uint32_t low = acc[OFF_CLIP_LOW + r * CLIP_COLUMNS + c];
++      if (high >= 0.02 * samples)
++      {
++        img.Put(c, r, 0x90FF2020);
++        any = true;
++      }
++      else if (low >= 0.02 * samples)
++      {
++        img.Put(c, r, 0x902060FF);
++        any = true;
++      }
++    }
++  }
++  return any;
++}
++
++/*!
++ * \brief The grid of samples for a picture of this size: rows as many as keep its shape, at most
++ *        2048 of them
++ */
++inline int RowsFor(int density, double pictureWidth, double pictureHeight)
++{
++  if (pictureWidth <= 0.0 || pictureHeight <= 0.0)
++    return 0;
++  const double rows = WAVE_COLUMNS * density * pictureHeight / pictureWidth;
++  return std::clamp(static_cast<int>(rows + 0.5), 1, 2048);
++}
++
++//! The most columns per waveform column that a picture this wide gives (each a column of its own)
++inline int MaxDensityFor(double pictureWidth)
++{
++  return std::clamp(static_cast<int>(pictureWidth / WAVE_COLUMNS), 1, MAX_DENSITY);
++}
++
++} // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d052acfd3c49077a3846101b674c19c86deb8ab
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -0,0 +1,908 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "HadesScopesGL.h"
++
++#include <atomic>
++#include <cstring>
++#include <string>
++
++#include <EGL/egl.h>
++#include <GLES3/gl31.h>
++
++#ifndef GL_TIMESTAMP_EXT
++#define GL_TIMESTAMP_EXT 0x8E28
++#endif
++#ifndef GL_QUERY_COUNTER_BITS_EXT
++#define GL_QUERY_COUNTER_BITS_EXT 0x8864
++#endif
++#ifndef GL_COMPLETION_STATUS_KHR
++#define GL_COMPLETION_STATUS_KHR 0x91B1
++#endif
++
++namespace HADES_SCOPES
++{
++namespace
++{
++std::atomic<int> s_objects{0};
++std::atomic<size_t> s_bytes{0};
++
++void Made(int objects, size_t bytes = 0)
++{
++  s_objects += objects;
++  s_bytes += bytes;
++}
++
++void Gone(int objects, size_t bytes = 0)
++{
++  s_objects -= objects;
++  s_bytes -= bytes;
++}
++
++bool HasExtension(const char* name)
++{
++  GLint count = 0;
++  glGetIntegerv(GL_NUM_EXTENSIONS, &count);
++  for (GLint i = 0; i < count; ++i)
++  {
++    const auto* ext = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
++    if (ext && std::strcmp(ext, name) == 0)
++      return true;
++  }
++  return false;
++}
++
++//! The bindings a pass changes, put back as they were
++class CKeepState
++{
++public:
++  CKeepState()
++  {
++    glGetIntegerv(GL_CURRENT_PROGRAM, &m_program);
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &m_read);
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &m_draw);
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &m_unit);
++    for (int i = 0; i < 3; ++i)
++    {
++      glActiveTexture(GL_TEXTURE0 + i);
++      glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_textures[i]);
++      glGetIntegerv(GL_SAMPLER_BINDING, &m_samplers[i]);
++    }
++    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &m_ssbo);
++    glGetIntegerv(GL_UNIFORM_BUFFER_BINDING, &m_ubo);
++    glGetIntegerv(GL_COPY_READ_BUFFER_BINDING, &m_copyRead);
++    glGetIntegerv(GL_COPY_WRITE_BUFFER_BINDING, &m_copyWrite);
++    m_scissor = glIsEnabled(GL_SCISSOR_TEST);
++    m_rasterDiscard = glIsEnabled(GL_RASTERIZER_DISCARD);
++  }
++  ~CKeepState()
++  {
++    glUseProgram(static_cast<GLuint>(m_program));
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(m_read));
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(m_draw));
++    for (int i = 0; i < 3; ++i)
++    {
++      glActiveTexture(GL_TEXTURE0 + i);
++      glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(m_textures[i]));
++      glBindSampler(static_cast<GLuint>(i), static_cast<GLuint>(m_samplers[i]));
++    }
++    glActiveTexture(static_cast<GLenum>(m_unit));
++    // (the indexed bindings 0 and 1 a pass used are left to nothing: nothing of Kodi binds them)
++    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 1, 0);
++    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(m_ssbo));
++    glBindBuffer(GL_UNIFORM_BUFFER, static_cast<GLuint>(m_ubo));
++    glBindBuffer(GL_COPY_READ_BUFFER, static_cast<GLuint>(m_copyRead));
++    glBindBuffer(GL_COPY_WRITE_BUFFER, static_cast<GLuint>(m_copyWrite));
++    if (m_scissor)
++      glEnable(GL_SCISSOR_TEST);
++    if (m_rasterDiscard)
++      glEnable(GL_RASTERIZER_DISCARD);
++  }
++
++private:
++  GLint m_program = 0, m_read = 0, m_draw = 0, m_unit = GL_TEXTURE0;
++  GLint m_textures[3]{}, m_samplers[3]{};
++  GLint m_ssbo = 0, m_ubo = 0, m_copyRead = 0, m_copyWrite = 0;
++  GLboolean m_scissor = GL_FALSE, m_rasterDiscard = GL_FALSE;
++};
++
++std::string Constants()
++{
++  std::string s;
++  const auto def = [&s](const char* name, uint32_t value)
++  { s += "#define " + std::string(name) + " " + std::to_string(value) + "u\n"; };
++  def("OFF_HIST_Y", OFF_HIST_Y);
++  def("OFF_HIST_MAX", OFF_HIST_MAX);
++  def("OFF_WAVE", OFF_WAVE);
++  def("OFF_CIE", OFF_CIE);
++  def("OFF_CLIP_HIGH", OFF_CLIP_HIGH);
++  def("OFF_CLIP_LOW", OFF_CLIP_LOW);
++  def("WORDS", WORDS);
++  return s;
++}
++
++const char* CLEAR = R"(
++layout(local_size_x = 256) in;
++layout(std430, binding = 0) buffer Counters { uint acc[]; };
++void main()
++{
++  uint i = gl_GlobalInvocationID.x;
++  if (i < WORDS)
++    acc[i] = 0u;
++}
++)";
++
++// The pass: a work group a waveform column (gl_WorkGroupID.x, 0-255), its samples counted in shared
++// memory, then added to the counters. Each step as AccumulateSample() in HadesScopes.h.
++const char* COUNT = R"(
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) buffer Counters { uint acc[]; };
++layout(std140, binding = 1) uniform Table { vec4 lut[256]; };
++uniform ivec3 uGrid; // width, height, density
++uniform vec3 uWeights;
++uniform mat3 uToXyz;
++uniform float uChartMin;
++uniform ivec2 uClip; // high, low
++uniform ivec2 uBlackWhite; // the codes the luminance is coded between
++#ifdef INPUT
++uniform highp sampler2D uPlane0;
++uniform highp sampler2D uPlane1;
++uniform highp sampler2D uPlane2;
++uniform int uPlanar;
++uniform int uSubsampled;
++uniform float uStorageMax;
++uniform int uShift;
++uniform vec4 uRect;
++uniform ivec2 uLuma;
++uniform vec4 uRange;
++uniform mat3 uToRgb;
++#else
++uniform highp sampler2D uSource;
++#endif
++
++shared uint sHistY[1024];
++shared uint sHistM[1024];
++shared uint sWave[1024];
++shared uint sHigh[72];
++shared uint sLow[72];
++shared uint sStat[7];
++
++float lutAt(int c)
++{
++  return lut[c >> 2][c & 3];
++}
++
++int codeOf(float y)
++{
++  int lo = uBlackWhite.x;
++  int hi = uBlackWhite.y;
++  while (lo < hi)
++  {
++    int mid = (lo + hi + 1) >> 1;
++    if (lutAt(mid) <= y)
++      lo = mid;
++    else
++      hi = mid - 1;
++  }
++  if (lo < uBlackWhite.y && lutAt(lo + 1) - y < y - lutAt(lo))
++    lo += 1;
++  return lo;
++}
++
++#ifdef INPUT
++float raw(float t)
++{
++  return float(uint(t * uStorageMax + 0.5) >> uint(uShift));
++}
++
++ivec3 sampleAt(int x, int y)
++{
++  float fx = uRect.x + (float(x) + 0.5) * (uRect.z - uRect.x) / float(uGrid.x);
++  float fy = uRect.y + (float(y) + 0.5) * (uRect.w - uRect.y) / float(uGrid.y);
++  int px = clamp(int(fx), 0, uLuma.x - 1);
++  int py = clamp(int(fy), 0, uLuma.y - 1);
++  int cx = uSubsampled != 0 ? px >> 1 : px;
++  int cy = uSubsampled != 0 ? py >> 1 : py;
++  float l = raw(texelFetch(uPlane0, ivec2(px, py), 0).r);
++  vec2 c;
++  if (uPlanar != 0)
++    c = vec2(raw(texelFetch(uPlane1, ivec2(cx, cy), 0).r), raw(texelFetch(uPlane2, ivec2(cx, cy), 0).r));
++  else
++  {
++    vec2 t = texelFetch(uPlane1, ivec2(cx, cy), 0).rg;
++    c = vec2(raw(t.x), raw(t.y));
++  }
++  vec3 ycc = vec3((l - uRange.x) * uRange.y, (c.x - uRange.z) * uRange.w, (c.y - uRange.z) * uRange.w);
++  vec3 rgb = clamp(uToRgb * ycc, 0.0, 1.0);
++  return ivec3(floor(rgb * 1023.0 + 0.5));
++}
++#else
++ivec3 sampleAt(int x, int y)
++{
++  vec3 v = texelFetch(uSource, ivec2(x, y), 0).rgb;
++  return ivec3(clamp(floor(v * 1023.0 + 0.5), 0.0, 1023.0));
++}
++#endif
++
++void main()
++{
++  uint t = gl_LocalInvocationIndex;
++  for (uint i = t; i < 1024u; i += 64u)
++  {
++    sHistY[i] = 0u;
++    sHistM[i] = 0u;
++    sWave[i] = 0u;
++  }
++  for (uint i = t; i < 72u; i += 64u)
++  {
++    sHigh[i] = 0u;
++    sLow[i] = 0u;
++  }
++  if (t < 7u)
++    sStat[t] = 0u;
++  barrier();
++
++  int column = int(gl_WorkGroupID.x);
++  int k = uGrid.z;
++  int height = uGrid.y;
++  uint n = uint(k * height);
++  uint total = 0u, maxM = 0u, minInv = 0u, maxY = 0u, chart = 0u, high = 0u, low = 0u;
++  uint runCell = 0xffffffffu;
++  uint run = 0u;
++  for (uint i = t; i < n; i += 64u)
++  {
++    int x = column * k + int(i % uint(k));
++    int y = int(i / uint(k));
++    ivec3 c = sampleAt(x, y);
++    float lr = lutAt(c.r);
++    float lg = lutAt(c.g);
++    float lb = lutAt(c.b);
++    float lum = uWeights.x * lr + uWeights.y * lg + uWeights.z * lb;
++    int yc = codeOf(lum);
++    int mc = max(c.r, max(c.g, c.b));
++    total += 1u;
++    maxM = max(maxM, uint(mc));
++    minInv = max(minInv, uint(1023 - mc));
++    maxY = max(maxY, uint(yc));
++    atomicAdd(sHistY[yc], 1u);
++    atomicAdd(sHistM[mc], 1u);
++    atomicAdd(sWave[yc >> 2], 1u);
++    atomicAdd(sWave[256 + (c.r >> 2)], 1u);
++    atomicAdd(sWave[512 + (c.g >> 2)], 1u);
++    atomicAdd(sWave[768 + (c.b >> 2)], 1u);
++    if (((x + 5 * y) & 7) == 0 && lum > uChartMin)
++    {
++      vec3 xyz = uToXyz * vec3(lr, lg, lb);
++      float sum = xyz.x + xyz.y + xyz.z;
++      if (sum > 0.0)
++      {
++        int bx = clamp(int(xyz.x / sum * CIE_X_SCALE), 0, 127);
++        int by = clamp(int(xyz.y / sum * CIE_Y_SCALE), 0, 127);
++        uint cell = uint(by * 128 + bx);
++        if (cell != runCell)
++        {
++          if (run > 0u)
++            atomicAdd(acc[OFF_CIE + runCell], run);
++          runCell = cell;
++          run = 0u;
++        }
++        run += 1u;
++        chart += 1u;
++      }
++    }
++    int row = y * 72 / height;
++    if (mc >= uClip.x)
++    {
++      atomicAdd(sHigh[row], 1u);
++      high += 1u;
++    }
++    if (mc <= uClip.y)
++    {
++      atomicAdd(sLow[row], 1u);
++      low += 1u;
++    }
++  }
++  if (run > 0u)
++    atomicAdd(acc[OFF_CIE + runCell], run);
++  atomicAdd(sStat[0], total);
++  atomicMax(sStat[1], maxM);
++  atomicMax(sStat[2], minInv);
++  atomicMax(sStat[3], maxY);
++  atomicAdd(sStat[4], chart);
++  atomicAdd(sStat[5], high);
++  atomicAdd(sStat[6], low);
++  barrier();
++
++  for (uint i = t; i < 1024u; i += 64u)
++  {
++    if (sHistY[i] != 0u)
++      atomicAdd(acc[OFF_HIST_Y + i], sHistY[i]);
++    if (sHistM[i] != 0u)
++      atomicAdd(acc[OFF_HIST_MAX + i], sHistM[i]);
++    // (this column is this group's alone)
++    acc[OFF_WAVE + ((i >> 8) * 256u + uint(column)) * 256u + (i & 255u)] = sWave[i];
++  }
++  for (uint i = t; i < 72u; i += 64u)
++  {
++    uint cell = i * 128u + uint(column >> 1);
++    if (sHigh[i] != 0u)
++      atomicAdd(acc[OFF_CLIP_HIGH + cell], sHigh[i]);
++    if (sLow[i] != 0u)
++      atomicAdd(acc[OFF_CLIP_LOW + cell], sLow[i]);
++  }
++  if (t == 0u)
++  {
++    atomicAdd(acc[0], sStat[0]);
++    atomicMax(acc[1], sStat[1]);
++    atomicMax(acc[2], sStat[2]);
++    atomicMax(acc[3], sStat[3]);
++    atomicAdd(acc[4], sStat[4]);
++    atomicAdd(acc[5], sStat[5]);
++    atomicAdd(acc[6], sStat[6]);
++  }
++}
++)";
++
++GLuint Compile(const std::string& body, bool input, bool parallel)
++{
++  std::string source = "#version 310 es\nprecision highp float;\nprecision highp int;\n";
++  if (input)
++    source += "#define INPUT 1\n";
++  source += Constants();
++  source += "#define CIE_X_SCALE " + std::to_string(static_cast<float>(CIE_BINS / CIE_X_SPAN)) + "\n";
++  source += "#define CIE_Y_SCALE " + std::to_string(static_cast<float>(CIE_BINS / CIE_Y_SPAN)) + "\n";
++  source += body;
++  const GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
++  if (!shader)
++    return 0;
++  const char* text = source.c_str();
++  glShaderSource(shader, 1, &text, nullptr);
++  glCompileShader(shader);
++  const GLuint program = glCreateProgram();
++  glAttachShader(program, shader);
++  glLinkProgram(program);
++  glDetachShader(program, shader);
++  glDeleteShader(shader);
++  (void)parallel; // (the status is asked for in Ready(): not here, where it would wait)
++  Made(1);
++  return program;
++}
++
++bool Linked(GLuint program, std::string* log)
++{
++  GLint ok = 0;
++  glGetProgramiv(program, GL_LINK_STATUS, &ok);
++  if (!ok && log)
++  {
++    char text[1024] = {};
++    glGetProgramInfoLog(program, sizeof(text), nullptr, text);
++    *log = text;
++  }
++  return ok != 0;
++}
++} // namespace
++
++CEngine::~CEngine()
++{
++  Release();
++}
++
++int CEngine::LiveObjects()
++{
++  return s_objects;
++}
++
++size_t CEngine::ReservedBytes()
++{
++  return s_bytes;
++}
++
++bool CEngine::Init(std::string& why)
++{
++  if (m_init)
++    return true;
++  GLint major = 0, minor = 0;
++  glGetIntegerv(GL_MAJOR_VERSION, &major);
++  glGetIntegerv(GL_MINOR_VERSION, &minor);
++  const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
++  if (!version || std::strncmp(version, "OpenGL ES", 9) != 0 || major < 3 || (major == 3 && minor < 1))
++  {
++    why = std::string("no OpenGL ES 3.1 (") + (version ? version : "?") + ")";
++    return false;
++  }
++  GLint shared = 0;
++  glGetIntegerv(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE, &shared);
++  if (shared < 13 * 1024)
++  {
++    why = "compute shared memory of " + std::to_string(shared) + " bytes";
++    return false;
++  }
++  m_parallel = HasExtension("GL_KHR_parallel_shader_compile");
++  // the GPU's time of a pass: timestamps at its start and its end (EXT_disjoint_timer_query), as the
++  // window system times its own passes; never a query of elapsed time, which cannot be nested with
++  // those that libplacebo may begin inside the pass (native Dolby Vision's capture makes its picture
++  // whole there)
++  m_timer = false;
++  if (HasExtension("GL_EXT_disjoint_timer_query"))
++  {
++    m_queryCounter = reinterpret_cast<QueryCounter>(eglGetProcAddress("glQueryCounterEXT"));
++    m_queryResult = reinterpret_cast<QueryResult>(eglGetProcAddress("glGetQueryObjectui64vEXT"));
++    using QueryIv = void (*)(GLenum target, GLenum pname, GLint* params);
++    const auto queryIv = reinterpret_cast<QueryIv>(eglGetProcAddress("glGetQueryivEXT"));
++    GLint bits = 0;
++    if (m_queryCounter && m_queryResult && queryIv)
++    {
++      // (a GPU may give the extension with timestamps of no bits: untimed, as the window system's)
++      queryIv(GL_TIMESTAMP_EXT, GL_QUERY_COUNTER_BITS_EXT, &bits);
++      if (glGetError() != GL_NO_ERROR)
++        bits = 0;
++    }
++    m_timer = bits > 0;
++  }
++  m_init = true;
++  if (!MakePrograms(why))
++  {
++    Release();
++    return false;
++  }
++  CKeepState keep;
++  glGenBuffers(1, &m_table);
++  glBindBuffer(GL_UNIFORM_BUFFER, m_table);
++  glBufferData(GL_UNIFORM_BUFFER, CODES * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
++  Made(1, CODES * sizeof(float));
++  glGenSamplers(1, &m_sampler);
++  glSamplerParameteri(m_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++  glSamplerParameteri(m_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++  glSamplerParameteri(m_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++  glSamplerParameteri(m_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++  Made(1);
++  glGenBuffers(2, m_counters);
++  for (GLuint b : m_counters)
++  {
++    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b);
++    glBufferData(GL_SHADER_STORAGE_BUFFER, BYTES, nullptr, GL_DYNAMIC_COPY);
++  }
++  Made(2, 2 * BYTES);
++  for (Slot& s : m_slots)
++  {
++    glGenBuffers(1, &s.output);
++    glBindBuffer(GL_COPY_WRITE_BUFFER, s.output);
++    glBufferData(GL_COPY_WRITE_BUFFER, BYTES, nullptr, GL_STREAM_READ);
++    Made(1, BYTES);
++    if (m_timer)
++    {
++      glGenQueries(4, s.queries);
++      Made(4);
++    }
++  }
++  return true;
++}
++
++bool CEngine::MakePrograms(std::string& why)
++{
++  m_clear = Compile(CLEAR, false, m_parallel);
++  m_rgb = Compile(COUNT, false, m_parallel);
++  m_planes = Compile(COUNT, true, m_parallel);
++  if (!m_clear || !m_rgb || !m_planes)
++  {
++    why = "no compute shader could be made";
++    return false;
++  }
++  if (!m_parallel)
++  {
++    std::string log;
++    for (GLuint p : {m_clear, m_rgb, m_planes})
++      if (!Linked(p, &log))
++      {
++        why = "a compute shader did not link: " + log;
++        return false;
++      }
++  }
++  return true;
++}
++
++bool CEngine::Ready()
++{
++  if (!m_init)
++    return false;
++  if (!m_parallel)
++    return true;
++  for (GLuint p : {m_clear, m_rgb, m_planes})
++  {
++    GLint done = 0;
++    glGetProgramiv(p, GL_COMPLETION_STATUS_KHR, &done);
++    if (!done)
++      return false;
++  }
++  m_parallel = false; // (linked or not: from now on the status no longer waits)
++  for (GLuint p : {m_clear, m_rgb, m_planes})
++    if (!Linked(p, nullptr))
++    {
++      Release();
++      return false;
++    }
++  return true;
++}
++
++void CEngine::Release()
++{
++  if (!m_init)
++    return;
++  for (Slot& s : m_slots)
++  {
++    if (s.fence)
++    {
++      glDeleteSync(static_cast<GLsync>(s.fence));
++      s.fence = nullptr;
++    }
++    if (s.output)
++    {
++      glDeleteBuffers(1, &s.output);
++      Gone(1, BYTES);
++    }
++    if (s.input)
++    {
++      glDeleteBuffers(1, &s.input);
++      Gone(1, BYTES);
++    }
++    if (s.queries[0])
++    {
++      glDeleteQueries(4, s.queries);
++      Gone(4);
++    }
++    s = Slot{};
++  }
++  for (GLuint* p : {&m_clear, &m_rgb, &m_planes})
++    if (*p)
++    {
++      glDeleteProgram(*p);
++      *p = 0;
++      Gone(1);
++    }
++  if (m_table)
++  {
++    glDeleteBuffers(1, &m_table);
++    m_table = 0;
++    Gone(1, CODES * sizeof(float));
++  }
++  if (m_counters[0])
++  {
++    glDeleteBuffers(2, m_counters);
++    m_counters[0] = m_counters[1] = 0;
++    Gone(2, 2 * BYTES);
++  }
++  if (m_sampler)
++  {
++    glDeleteSamplers(1, &m_sampler);
++    m_sampler = 0;
++    Gone(1);
++  }
++  if (m_copyFbo)
++  {
++    glDeleteFramebuffers(1, &m_copyFbo);
++    m_copyFbo = 0;
++    Gone(1);
++  }
++  if (m_copy)
++  {
++    glDeleteTextures(1, &m_copy);
++    m_copy = 0;
++    Gone(1, static_cast<size_t>(m_copyWidth) * m_copyHeight * 4);
++  }
++  m_copyWidth = m_copyHeight = 0;
++  m_building = -1;
++  m_timing = false;
++  m_init = false;
++}
++
++void CEngine::TimesLost()
++{
++  for (Slot& s : m_slots)
++    if (s.pending)
++      s.timesLost = true;
++  if (m_building >= 0)
++    m_slots[m_building].timesLost = true;
++}
++
++bool CEngine::Busy() const
++{
++  for (const Slot& s : m_slots)
++    if (!s.pending)
++      return false;
++  return true;
++}
++
++CEngine::Slot* CEngine::Current()
++{
++  if (m_building >= 0)
++    return &m_slots[m_building];
++  for (size_t i = 0; i < m_slots.size(); ++i)
++    if (!m_slots[i].pending)
++    {
++      m_building = static_cast<int>(i);
++      Slot& s = m_slots[i];
++      s.hasInput = false;
++      s.hasOutput = false;
++      s.queried[0] = s.queried[1] = false;
++      s.timesLost = false;
++      s.id = m_nextId++;
++      return &s;
++    }
++  return nullptr;
++}
++
++void CEngine::BeginTime(int which)
++{
++  Slot* s = Current();
++  if (!m_timer || !s)
++    return;
++  m_queryCounter(s->queries[2 * which], GL_TIMESTAMP_EXT);
++  m_timing = true;
++}
++
++void CEngine::EndTime(int which)
++{
++  if (!m_timing || m_building < 0)
++    return;
++  Slot& s = m_slots[m_building];
++  m_queryCounter(s.queries[2 * which + 1], GL_TIMESTAMP_EXT);
++  s.queried[which] = true;
++  m_timing = false;
++}
++
++void CEngine::SetCommon(GLuint program, const Params& p)
++{
++  glUseProgram(program);
++  glBindBufferBase(GL_UNIFORM_BUFFER, 1, m_table);
++  glBindBuffer(GL_UNIFORM_BUFFER, m_table);
++  glBufferSubData(GL_UNIFORM_BUFFER, 0, CODES * sizeof(float), p.table.data());
++  glUniform3i(glGetUniformLocation(program, "uGrid"), p.width, p.height, p.density);
++  glUniform3f(glGetUniformLocation(program, "uWeights"), p.weights[0], p.weights[1], p.weights[2]);
++  glUniformMatrix3fv(glGetUniformLocation(program, "uToXyz"), 1, GL_TRUE, p.toXyz.data());
++  glUniform1f(glGetUniformLocation(program, "uChartMin"), p.chartMin);
++  glUniform2i(glGetUniformLocation(program, "uClip"), p.highCode, p.lowCode);
++  glUniform2i(glGetUniformLocation(program, "uBlackWhite"), p.black, p.white);
++}
++
++bool CEngine::Count(GLuint program, GLuint counters, GLuint readback, const Params& p)
++{
++  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, counters);
++  glUseProgram(m_clear);
++  glDispatchCompute((WORDS + 255) / 256, 1, 1);
++  glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
++  SetCommon(program, p);
++  glDispatchCompute(WAVE_COLUMNS, 1, 1);
++  glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
++  glBindBuffer(GL_COPY_READ_BUFFER, counters);
++  glBindBuffer(GL_COPY_WRITE_BUFFER, readback);
++  glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, BYTES);
++  return true;
++}
++
++bool CEngine::EnsureCopy(int width, int height)
++{
++  if (m_copy && m_copyWidth == width && m_copyHeight == height)
++    return true;
++  if (m_copy)
++  {
++    glDeleteTextures(1, &m_copy);
++    m_copy = 0;
++    Gone(1, static_cast<size_t>(m_copyWidth) * m_copyHeight * 4);
++  }
++  if (!m_copyFbo)
++  {
++    glGenFramebuffers(1, &m_copyFbo);
++    Made(1);
++  }
++  glGenTextures(1, &m_copy);
++  glActiveTexture(GL_TEXTURE0);
++  glBindTexture(GL_TEXTURE_2D, m_copy);
++  glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGB10_A2, width, height);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++  m_copyWidth = width;
++  m_copyHeight = height;
++  Made(1, static_cast<size_t>(width) * height * 4);
++  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_copyFbo);
++  glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_copy, 0);
++  return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++}
++
++bool CEngine::MeasureInput(const InputSource& in, const Params& p)
++{
++  if (!m_init || p.width <= 0 || p.height <= 0 || in.width <= 0 || in.height <= 0 || !in.textures[0] ||
++      !in.textures[1] || (in.planar && !in.textures[2]))
++    return false;
++  Slot* s = Current();
++  if (!s)
++    return false;
++  CKeepState keep;
++  if (!s->input)
++  {
++    glGenBuffers(1, &s->input);
++    glBindBuffer(GL_COPY_WRITE_BUFFER, s->input);
++    glBufferData(GL_COPY_WRITE_BUFFER, BYTES, nullptr, GL_STREAM_READ);
++    Made(1, BYTES);
++  }
++  BeginTime(0);
++  glUseProgram(m_planes);
++  for (int i = 0; i < 3; ++i)
++  {
++    glActiveTexture(GL_TEXTURE0 + i);
++    glBindTexture(GL_TEXTURE_2D, in.textures[i] ? in.textures[i] : in.textures[0]);
++    glBindSampler(static_cast<GLuint>(i), m_sampler);
++  }
++  glUniform1i(glGetUniformLocation(m_planes, "uPlane0"), 0);
++  glUniform1i(glGetUniformLocation(m_planes, "uPlane1"), 1);
++  glUniform1i(glGetUniformLocation(m_planes, "uPlane2"), 2);
++  glUniform1i(glGetUniformLocation(m_planes, "uPlanar"), in.planar ? 1 : 0);
++  glUniform1i(glGetUniformLocation(m_planes, "uSubsampled"), in.subsampled ? 1 : 0);
++  glUniform1f(glGetUniformLocation(m_planes, "uStorageMax"), in.storage > 8 ? 65535.0f : 255.0f);
++  glUniform1i(glGetUniformLocation(m_planes, "uShift"), in.shift);
++  glUniform4f(glGetUniformLocation(m_planes, "uRect"), static_cast<float>(in.x0),
++              static_cast<float>(in.y0), static_cast<float>(in.x1), static_cast<float>(in.y1));
++  glUniform2i(glGetUniformLocation(m_planes, "uLuma"), in.width, in.height);
++  const auto range = RangeOf(in.format);
++  glUniform4f(glGetUniformLocation(m_planes, "uRange"), range[0], range[1], range[2], range[3]);
++  const Mat3 m = YcbcrToRgb(in.format.matrix);
++  std::array<float, 9> toRgb{};
++  for (int i = 0; i < 9; ++i)
++    toRgb[i] = static_cast<float>(m[i]);
++  glUniformMatrix3fv(glGetUniformLocation(m_planes, "uToRgb"), 1, GL_TRUE, toRgb.data());
++  Count(m_planes, m_counters[1], s->input, p);
++  EndTime(0);
++  s->hasInput = true;
++  s->inputParams = p;
++  return true;
++}
++
++bool CEngine::MeasureOutput(const OutputSource& out, const Params& p)
++{
++  return MeasureOutput(
++      [&out](OutputSource& source)
++      {
++        source = out;
++        return true;
++      },
++      p);
++}
++
++bool CEngine::MeasureOutput(const std::function<bool(OutputSource&)>& find, const Params& p)
++{
++  if (!m_init || p.width <= 0 || p.height <= 0)
++    return false;
++  Slot* s = Current();
++  if (!s)
++    return false;
++  CKeepState keep;
++  BeginTime(1);
++  OutputSource out;
++  if (!find(out) || out.x1 <= out.x0 || out.y1 <= out.y0 || !EnsureCopy(p.width, p.height))
++  {
++    EndTime(1);
++    m_building = -1; // (nothing of this frame is kept: an input alone is no pass)
++    return false;
++  }
++  glDisable(GL_SCISSOR_TEST);
++  glDisable(GL_RASTERIZER_DISCARD);
++  glBindFramebuffer(GL_READ_FRAMEBUFFER, out.framebuffer);
++  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_copyFbo);
++  // the copy's first row is the top of the picture; each of its pixels one of the picture's
++  if (out.topFirst)
++    glBlitFramebuffer(out.x0, out.y0, out.x1, out.y1, 0, 0, p.width, p.height, GL_COLOR_BUFFER_BIT,
++                      GL_NEAREST);
++  else
++    glBlitFramebuffer(out.x0, out.y0, out.x1, out.y1, 0, p.height, p.width, 0, GL_COLOR_BUFFER_BIT,
++                      GL_NEAREST);
++  glUseProgram(m_rgb);
++  glActiveTexture(GL_TEXTURE0);
++  glBindTexture(GL_TEXTURE_2D, m_copy);
++  glBindSampler(0, m_sampler);
++  glUniform1i(glGetUniformLocation(m_rgb, "uSource"), 0);
++  Count(m_rgb, m_counters[0], s->output, p);
++  EndTime(1);
++  s->outputParams = p;
++  s->hasOutput = true;
++  return true;
++}
++
++uint64_t CEngine::Submit(double cpuUs)
++{
++  if (m_building < 0)
++    return 0;
++  Slot& s = m_slots[m_building];
++  m_building = -1;
++  if (!s.hasOutput)
++    return 0;
++  s.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++  s.cpuUs = cpuUs;
++  s.pending = s.fence != nullptr;
++  glFlush();
++  return s.pending ? s.id : 0;
++}
++
++bool CEngine::Collect(Pass& pass)
++{
++  if (!m_init)
++    return false;
++  // the oldest pass in flight whose fence has passed
++  Slot* ready = nullptr;
++  for (Slot& s : m_slots)
++  {
++    if (!s.pending || (ready && ready->id < s.id))
++      continue;
++    if (glClientWaitSync(static_cast<GLsync>(s.fence), 0, 0) == GL_TIMEOUT_EXPIRED)
++      continue;
++    ready = &s;
++  }
++  if (!ready)
++    return false;
++  Slot& s = *ready;
++  glDeleteSync(static_cast<GLsync>(s.fence));
++  s.fence = nullptr;
++  pass.id = s.id;
++  pass.output = s.outputParams;
++  pass.hasInput = s.hasInput;
++  pass.input = s.inputParams;
++  pass.cpuUs = s.cpuUs;
++  pass.gpuUs = -1.0;
++  // (a disjoint period in flight: TimesLost(); GL_GPU_DISJOINT_EXT is read by the window system alone,
++  // since reading it clears it for every other reader)
++  if (m_timer && !s.timesLost && (s.queried[0] || s.queried[1]))
++  {
++    double total = 0.0;
++    bool all = true;
++    for (int i = 0; i < 2 && all; ++i)
++    {
++      if (!s.queried[i])
++        continue;
++      // (the end's timestamp comes after its start's)
++      GLuint available = 0;
++      glGetQueryObjectuiv(s.queries[2 * i + 1], GL_QUERY_RESULT_AVAILABLE, &available);
++      if (!available)
++      {
++        all = false;
++        break;
++      }
++      uint64_t start = 0;
++      uint64_t end = 0;
++      m_queryResult(s.queries[2 * i], GL_QUERY_RESULT, &start);
++      m_queryResult(s.queries[2 * i + 1], GL_QUERY_RESULT, &end);
++      total += end > start ? static_cast<double>(end - start) / 1000.0 : 0.0;
++    }
++    if (all)
++      pass.gpuUs = total;
++  }
++  GLint previous = 0;
++  glGetIntegerv(GL_COPY_READ_BUFFER_BINDING, &previous);
++  bool ok = true;
++  const auto read = [&ok](GLuint buffer, std::vector<uint32_t>& to)
++  {
++    to.resize(WORDS);
++    glBindBuffer(GL_COPY_READ_BUFFER, buffer);
++    const void* data = glMapBufferRange(GL_COPY_READ_BUFFER, 0, BYTES, GL_MAP_READ_BIT);
++    if (!data)
++    {
++      ok = false;
++      return;
++    }
++    std::memcpy(to.data(), data, BYTES);
++    glUnmapBuffer(GL_COPY_READ_BUFFER);
++  };
++  read(s.output, pass.outputCounts);
++  if (s.hasInput)
++    read(s.input, pass.inputCounts);
++  else
++    pass.inputCounts.clear();
++  glBindBuffer(GL_COPY_READ_BUFFER, static_cast<GLuint>(previous));
++  s.pending = false;
++  return ok;
++}
++
++} // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b0f0df14d8523f2f8fed0a80bbda1055bd70d4b
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+@@ -0,0 +1,164 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "HadesScopes.h"
++
++#include <array>
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <vector>
++
++namespace HADES_SCOPES
++{
++
++//! The picture as it goes out: a region of a framebuffer (GL rows, the first at the bottom)
++struct OutputSource
++{
++  unsigned int framebuffer = 0;
++  int x0 = 0;
++  int y0 = 0;
++  int x1 = 0;
++  int y1 = 0;
++  //! the framebuffer's first row is the top of the picture (the capture framebuffer of native
++  //! Dolby Vision); else the bottom, as a window's
++  bool topFirst = false;
++};
++
++//! The picture as it comes in: the planes of Y'CbCr that the bridge draws from
++struct InputSource
++{
++  std::array<unsigned int, 3> textures{}; //!< GL_TEXTURE_2D: Y, then CbCr (semi-planar) or Cb and Cr
++  bool planar = false; //!< three planes; else Y and CbCr
++  bool subsampled = true; //!< 4:2:0 (chroma planes half each way); else 4:4:4
++  int width = 0; //!< of the luma plane
++  int height = 0;
++  int storage = 8; //!< bits of a texel (8: R8/RG8, 16: R16/RG16)
++  int shift = 0; //!< of the sample in the texel (P010: 6)
++  YcbcrFormat format;
++  //! the part of the picture shown, in luma samples
++  double x0 = 0.0;
++  double y0 = 0.0;
++  double x1 = 0.0;
++  double y1 = 0.0;
++};
++
++//! A pass come back: the counters of the output, and of the input where it was measured
++struct Pass
++{
++  uint64_t id = 0;
++  Params output;
++  std::vector<uint32_t> outputCounts;
++  bool hasInput = false;
++  Params input;
++  std::vector<uint32_t> inputCounts;
++  double gpuUs = -1.0; //!< its time on the GPU (-1: not known)
++  double cpuUs = 0.0; //!< its time on the render thread
++};
++
++/*!
++ * \brief The GPU side of the video analyser: OpenGL ES 3.1 compute, nothing of Kodi
++ *
++ * Render thread only, with the context current. Nothing exists before Init() and after Release():
++ * LiveObjects() and ReservedBytes() say so (the host test holds them to 0 while it is closed).
++ * A frame measures its input (optional, first) and its output, then Submit(); Collect() hands back
++ * a pass whose fence has passed, never waiting for one. The programs never touch the video's: a
++ * pass reads the picture after it is drawn (or the planes it is drawn from) and writes only its own
++ * buffers.
++ */
++class CEngine
++{
++public:
++  CEngine() = default;
++  ~CEngine();
++  CEngine(const CEngine&) = delete;
++  CEngine& operator=(const CEngine&) = delete;
++
++  //! What a pass needs; false and why where this GL cannot (no ES 3.1 compute)
++  bool Init(std::string& why);
++  void Release();
++  bool Initialised() const { return m_init; }
++  //! The programs are linked (made without blocking where the driver can)
++  bool Ready();
++  //! No pass can start: all of them in flight
++  bool Busy() const;
++
++  //! The input of this frame (before MeasureOutput()); false: nothing measured
++  bool MeasureInput(const InputSource& source, const Params& params);
++  //! The output of this frame
++  bool MeasureOutput(const OutputSource& source, const Params& params);
++  //! ... from a source found within the time of the pass (native Dolby Vision's capture framebuffer
++  //! makes its picture whole first: that is the pass's cost too)
++  bool MeasureOutput(const std::function<bool(OutputSource&)>& source, const Params& params);
++  //! Drops what this frame measured (its output could not be)
++  void Abandon() { m_building = -1; }
++  //! Ends the pass of this frame; its id (Pass::id), 0 where nothing was measured
++  uint64_t Submit(double cpuUs);
++  //! A pass that has come back, if any
++  bool Collect(Pass& pass);
++  //! The GPU lost its time (a disjoint period, which the window system reads for every reader of
++  //! GPU times: CGpuDisjoint): the passes in flight and this frame's come back untimed
++  void TimesLost();
++
++  bool Timed() const { return m_timer; }
++  //! GL objects and bytes of GPU memory that exist now, of all engines
++  static int LiveObjects();
++  static size_t ReservedBytes();
++
++private:
++  struct Slot
++  {
++    unsigned int output = 0; //!< readback buffers
++    unsigned int input = 0;
++    unsigned int queries[4]{}; //!< timestamps: the input's start and end, the output's
++    bool queried[2]{};
++    bool timesLost = false; //!< a disjoint period while its queries were in flight
++    void* fence = nullptr;
++    bool pending = false;
++    bool hasInput = false;
++    bool hasOutput = false;
++    uint64_t id = 0;
++    Params outputParams;
++    Params inputParams;
++    double cpuUs = 0.0;
++  };
++
++  bool MakePrograms(std::string& why);
++  bool Count(unsigned int program, unsigned int counters, unsigned int readback, const Params& params);
++  void SetCommon(unsigned int program, const Params& params);
++  bool EnsureCopy(int width, int height);
++  Slot* Current();
++  void BeginTime(int which);
++  void EndTime(int which);
++
++  bool m_init = false;
++  bool m_parallel = false;
++  bool m_timer = false;
++  using QueryCounter = void (*)(unsigned int id, unsigned int target);
++  using QueryResult = void (*)(unsigned int id, unsigned int pname, uint64_t* params);
++  QueryCounter m_queryCounter = nullptr; //!< glQueryCounterEXT
++  QueryResult m_queryResult = nullptr; //!< glGetQueryObjectui64vEXT
++  unsigned int m_clear = 0;
++  unsigned int m_rgb = 0;
++  unsigned int m_planes = 0;
++  unsigned int m_table = 0; //!< uniform buffer: the table of the codes
++  unsigned int m_counters[2]{}; //!< SSBOs: output, input
++  unsigned int m_copy = 0; //!< the picture copied, RGB10_A2
++  unsigned int m_copyFbo = 0;
++  unsigned int m_sampler = 0; //!< nearest, clamped: every texture read complete, whatever its own filter
++  int m_copyWidth = 0;
++  int m_copyHeight = 0;
++  std::array<Slot, 3> m_slots{};
++  int m_building = -1; //!< the slot of this frame's pass, or -1
++  uint64_t m_nextId = 1;
++  bool m_timing = false;
++};
++
++} // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed80e2ddd4b886ed8acec82263071d0926ca285f
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h
+@@ -0,0 +1,32 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// The input of the video analyser (HadesScopesService.h), for the window system alone: the bridge's
++// headers come with its library.
++
++#include "DVBridgeGLES.h"
++
++struct dvbridge_plain;
++
++namespace HADES_SCOPES
++{
++/*!
++ * \brief The render thread, where the bridge maps a picture that is not Dolby Vision to the output
++ *        (CWinSystemGbmGLESContext::RenderPlainMapping(), RenderUpscaled()): its planes, before they are
++ *        drawn. Nothing where the analyser is closed (one load of an atomic).
++ * \param x0, y0, x1, y1 the part of the picture shown, in its samples
++ */
++void TapInput(const CDVBridgeGLES::Layer& layer,
++              const dvbridge_plain& plain,
++              double x0,
++              double y0,
++              double x1,
++              double y1);
++} // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..840d40d2c9fe2eb5a1bc4711c9eb33fb82eddeb0
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -0,0 +1,696 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "HadesScopesService.h"
++
++#include "BaseRenderer.h"
++#include "HadesScopesGL.h"
++#include "ServiceBroker.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "cores/VideoPlayer/Interface/StreamInfo.h"
++#include "messaging/ApplicationMessenger.h"
++#include "rendering/RenderSystemTypes.h"
++#include "rendering/capture/CaptureMetadata.h"
++#include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++#include "system_gl.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <condition_variable>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <thread>
++
++extern "C"
++{
++#include <libavutil/pixfmt.h>
++}
++
++#ifdef HAVE_DVBRIDGE
++#include "HadesScopesInput.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++#include "settings/HadesProfilesKodi.h"
++#include "utils/DisplayInfo.h"
++#include "windowing/gbm/WinSystemGbm.h"
++#include "windowing/gbm/WinSystemGbmGLESContext.h"
++#endif
++
++namespace HADES_SCOPES
++{
++std::atomic<bool> g_active{false};
++
++namespace
++{
++using Clock = std::chrono::steady_clock;
++
++int64_t NowUs()
++{
++  return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
++}
++
++//! What a pass was of, for the thread that draws it
++struct Context
++{
++  Signal output;
++  Signal input;
++  double limitNits = 0.0;
++  bool displayMaps = false;
++  bool dolbyVisionMapped = false;
++  float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
++  bool profilesOn = false;
++  std::string profile;
++  size_t profileSettings = 0;
++  int intervalMs = 250;
++  int density = MAX_DENSITY;
++};
++
++//! The thread that makes the numbers and the pictures (alive while the analyser is open)
++class CDrawer
++{
++public:
++  ~CDrawer() { Stop(); }
++  void Start()
++  {
++    std::unique_lock lock(m_mutex);
++    if (m_thread.joinable())
++      return;
++    m_stop = false;
++    m_history.Clear();
++    m_last.reset();
++    m_thread = std::thread([this] { Run(); });
++  }
++  void Stop()
++  {
++    {
++      std::unique_lock lock(m_mutex);
++      m_stop = true;
++      m_queue.reset();
++    }
++    m_wake.notify_all();
++    if (m_thread.joinable())
++      m_thread.join();
++    std::unique_lock lock(m_mutex);
++    m_last.reset();
++    m_shown = Shown{};
++  }
++  void Post(std::unique_ptr<std::pair<Pass, Context>> pass)
++  {
++    {
++      std::unique_lock lock(m_mutex);
++      m_queue = std::move(pass); // (an older one not drawn yet is left: only the newest matters)
++    }
++    m_wake.notify_all();
++  }
++  void Redraw()
++  {
++    {
++      std::unique_lock lock(m_mutex);
++      m_redraw = true;
++    }
++    m_wake.notify_all();
++  }
++  //! A state without a pass (nothing to read, no compute)
++  void Say(State state, const std::string& why)
++  {
++    std::unique_lock lock(m_mutex);
++    if (m_shown.state == state && m_shown.why == why)
++      return;
++    m_shown.state = state;
++    m_shown.why = why;
++    m_shown.generation++;
++  }
++  bool Take(Shown& shown, uint64_t generation)
++  {
++    std::unique_lock lock(m_mutex);
++    if (m_shown.generation == generation)
++      return false;
++    shown = m_shown;
++    return true;
++  }
++  std::atomic<WaveMode> m_mode{WaveMode::LUMA};
++
++private:
++  void Run()
++  {
++    while (true)
++    {
++      std::unique_ptr<std::pair<Pass, Context>> pass;
++      {
++        std::unique_lock lock(m_mutex);
++        m_wake.wait(lock, [this] { return m_stop || m_queue || m_redraw; });
++        if (m_stop)
++          return;
++        pass = std::move(m_queue);
++        m_redraw = false;
++      }
++      if (pass)
++      {
++        m_last = std::move(pass);
++        Add(*m_last);
++      }
++      if (m_last)
++        Draw(*m_last);
++    }
++  }
++
++  void Add(const std::pair<Pass, Context>& item)
++  {
++    const Pass& p = item.first;
++    HistoryPoint point;
++    const Stats out = StatsOf(p.outputCounts.data(), item.second.output);
++    point.outPeak = static_cast<float>(out.peakNits);
++    point.outAverage = static_cast<float>(out.averageNits);
++    if (p.hasInput)
++    {
++      const Stats in = StatsOf(p.inputCounts.data(), item.second.input);
++      point.inPeak = static_cast<float>(in.peakNits);
++      point.inAverage = static_cast<float>(in.averageNits);
++    }
++    m_history.Add(point);
++  }
++
++  void Draw(const std::pair<Pass, Context>& item)
++  {
++    const Pass& p = item.first;
++    const Context& c = item.second;
++    Shown s;
++    s.state = State::MEASURED;
++    s.output = c.output;
++    s.input = c.input;
++    s.hasInput = p.hasInput;
++    s.displayMaps = c.displayMaps;
++    s.dolbyVisionMapped = c.dolbyVisionMapped;
++    s.limitNits = c.limitNits;
++    s.outStats = StatsOf(p.outputCounts.data(), c.output);
++    if (p.hasInput)
++      s.inStats = StatsOf(p.inputCounts.data(), c.input);
++    s.mode = m_mode;
++    const int limitCode = c.output.transfer == Transfer::PQ && c.limitNits > 0.0
++                              ? CodeOfNits(c.output, c.limitNits)
++                              : CodeOfNorm(c.output, 1.0);
++    // (the sizes of the places that the dialog shows them in, DialogHadesScopes.xml: drawn a pixel a
++    // pixel at 1080p)
++    s.histogram.Reset(HISTOGRAM_WIDTH, HISTOGRAM_HEIGHT);
++    if (p.hasInput)
++    {
++      const int half = (HISTOGRAM_HEIGHT - 8) / 2;
++      DrawHistogram(s.histogram, 0, half, p.inputCounts.data(), c.input, s.inStats.maxCode, -1);
++      DrawHistogram(s.histogram, HISTOGRAM_HEIGHT - half, half, p.outputCounts.data(), c.output,
++                    s.outStats.maxCode, limitCode);
++    }
++    else
++      DrawHistogram(s.histogram, 0, HISTOGRAM_HEIGHT, p.outputCounts.data(), c.output,
++                    s.outStats.maxCode, limitCode);
++    s.waveform.Reset(WAVEFORM_WIDTH, WAVEFORM_HEIGHT);
++    DrawWaveform(s.waveform, p.outputCounts.data(), s.mode, p.output.density * p.output.height, c.output);
++    s.chart.Reset(CHART_WIDTH, CHART_HEIGHT);
++    DrawChromaticity(s.chart, p.outputCounts.data(), p.hasInput ? p.inputCounts.data() : nullptr);
++    s.history.Reset(HISTORY_WIDTH, HISTORY_HEIGHT);
++    DrawHistory(s.history, m_history, c.output.Hdr() || (p.hasInput && c.input.Hdr()), c.output.sdrWhite);
++    s.anyMarks = DrawClipMarks(s.marks, p.outputCounts.data(), p.output);
++    s.videoX1 = c.x1;
++    s.videoY1 = c.y1;
++    s.videoX2 = c.x2;
++    s.videoY2 = c.y2;
++    s.gpuMs = p.gpuUs >= 0.0 ? p.gpuUs / 1000.0 : -1.0;
++    s.cpuMs = p.cpuUs / 1000.0;
++    s.intervalMs = c.intervalMs;
++    s.density = c.density;
++    s.samples = static_cast<int>(s.outStats.samples);
++    s.profilesOn = c.profilesOn;
++    s.profile = c.profile;
++    s.profileSettings = c.profileSettings;
++    std::unique_lock lock(m_mutex);
++    s.generation = m_shown.generation + 1;
++    m_shown = std::move(s);
++  }
++
++  std::mutex m_mutex;
++  std::condition_variable m_wake;
++  std::thread m_thread;
++  bool m_stop = false;
++  bool m_redraw = false;
++  std::unique_ptr<std::pair<Pass, Context>> m_queue;
++  std::unique_ptr<std::pair<Pass, Context>> m_last; //!< (the drawing thread's own)
++  History m_history;
++  Shown m_shown;
++};
++
++//! The render thread's side
++struct Service
++{
++  std::atomic<bool> open{false};
++  std::unique_ptr<CEngine> engine; //!< made on the render thread, at its first frame open
++  bool failed = false;
++  std::string why;
++  Cadence cadence;
++  bool decided = false; //!< this frame asked the cadence
++  bool due = false;
++  bool inputMeasured = false;
++  int64_t frameStart = 0; //!< the time of the render thread spent on this frame's pass
++  double inputUs = 0.0;
++  Signal inputSignal;
++  std::map<uint64_t, Context> contexts;
++  CDrawer drawer;
++  double gpuSum = 0.0;
++  double cpuSum = 0.0;
++  uint64_t timed = 0;
++  uint64_t back = 0;
++#ifdef HAVE_DVBRIDGE
++  //! its own notice of the periods whose GPU time was lost (CGpuDisjoint, of the window system)
++  KODI::WINDOWING::GBM::CGpuDisjoint::Reader disjoint;
++#endif
++
++  ~Service()
++  {
++    // (at exit there may be no GL context: whatever is left is the process's to free)
++    (void)engine.release();
++  }
++};
++
++Service& Get()
++{
++  static Service service;
++  return service;
++}
++
++double PeriodUs()
++{
++  const float fps = CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
++  return fps > 1.0f ? 1e6 / static_cast<double>(fps) : 1e6 / 60.0;
++}
++
++bool Paused()
++{
++  const auto& components = CServiceBroker::GetAppComponents();
++  const auto player = components.GetComponent<CApplicationPlayer>();
++  return player && player->IsPausedPlayback();
++}
++
++//! Asks the cadence once a frame: true where this frame measures
++bool Decide(Service& s)
++{
++  if (s.decided)
++    return s.due;
++  s.decided = true;
++  s.due = false;
++  if (!s.engine || s.failed)
++    return false;
++  const Cadence::Skip skip =
++      s.cadence.Frame(NowUs(), PeriodUs(), Paused(), s.engine->Busy(), s.engine->Ready());
++  if (!s.engine->Initialised())
++  {
++    // (a program that did not link: Ready() let everything go)
++    s.failed = true;
++    s.why = "a compute shader did not link";
++    CLog::Log(LOGWARNING, "Hades: the video analyser cannot measure on this GPU: {}", s.why);
++    s.drawer.Say(State::NO_COMPUTE, s.why);
++    return false;
++  }
++  if (skip == Cadence::Skip::STOPPED)
++    s.drawer.Say(State::STOPPED, "");
++  s.due = skip == Cadence::Skip::NONE;
++  return s.due;
++}
++
++void EndFrame(Service& s)
++{
++  s.decided = false;
++  s.due = false;
++  s.inputMeasured = false;
++  s.inputUs = 0.0;
++}
++
++Signal OutputSignal(CWinSystemBase& ws, double& limitNits)
++{
++  const ImageColorMetadata color = KODI::RENDERING::CAPTURE::GetOutputColorMetadata(ws);
++  Signal s;
++  s.primaries = color.primaries == AVCOL_PRI_BT2020 ? Primaries::BT2020 : Primaries::BT709;
++  s.limited = color.range == AVCOL_RANGE_MPEG;
++  s.transfer = color.transfer == AVCOL_TRC_SMPTE2084      ? Transfer::PQ
++               : color.transfer == AVCOL_TRC_ARIB_STD_B67 ? Transfer::HLG
++                                                          : Transfer::SDR;
++  limitNits = 0.0;
++#ifdef HAVE_DVBRIDGE
++  // the peak the display declares (its HDR static metadata), as the player information has it
++  if (s.transfer == Transfer::PQ)
++    if (const auto* gbm = dynamic_cast<const KODI::WINDOWING::GBM::CWinSystemGbm*>(&ws))
++      if (const auto info = gbm->DeclaredDisplay())
++        limitNits = static_cast<double>(info->DesiredContentMaxLuminance());
++#endif
++  return s;
++}
++
++void Log(Service& s, const char* when)
++{
++  const Cadence& c = s.cadence;
++  CLog::Log(LOGINFO,
++            "Hades: the video analyser {}: {} frames, {} passes ({} back), skipped: {} waiting, {} after "
++            "a late frame, {} busy, {} not ready, {} stopped; {} late frames, {} costly passes; a pass "
++            "{:.2f} ms on the GPU ({} timed), {:.2f} ms on the render thread; {} columns a waveform "
++            "column, one every {} ms",
++            when, c.Frames(), c.Passes(), s.back, c.Skipped(Cadence::Skip::WAIT),
++            c.Skipped(Cadence::Skip::LATE), c.Skipped(Cadence::Skip::BUSY),
++            c.Skipped(Cadence::Skip::NOT_READY), c.Skipped(Cadence::Skip::STOPPED), c.Lates(),
++            c.Costly(), s.timed ? s.gpuSum / s.timed / 1000.0 : -1.0, s.timed,
++            s.back ? s.cpuSum / s.back / 1000.0 : 0.0, c.Density(), c.Interval() / 1000);
++}
++} // namespace
++
++void Open(WaveMode mode)
++{
++  Service& s = Get();
++  if (s.open)
++    return;
++  s.cadence = Cadence();
++  s.failed = false;
++  s.why.clear();
++  s.contexts.clear();
++  s.gpuSum = s.cpuSum = 0.0;
++  s.timed = s.back = 0;
++  EndFrame(s);
++  s.drawer.m_mode = mode;
++  s.drawer.Start();
++  s.open = true;
++  g_active = true;
++  CLog::Log(LOGINFO, "Hades: the video analyser is open");
++}
++
++void Close()
++{
++  Service& s = Get();
++  if (!s.open)
++    return;
++  s.open = false;
++  Log(s, "is closed");
++  s.drawer.Stop();
++  // its GL objects are let go here where this is the render thread, else at its next frame
++  if (CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    if (s.engine)
++      s.engine->Release();
++    s.engine.reset();
++    s.contexts.clear();
++    g_active = false;
++  }
++}
++
++void SetMode(WaveMode mode)
++{
++  Service& s = Get();
++  s.drawer.m_mode = mode;
++  s.drawer.Redraw();
++}
++
++WaveMode Mode()
++{
++  return Get().drawer.m_mode;
++}
++
++bool Take(Shown& shown, uint64_t generation)
++{
++  return Get().drawer.Take(shown, generation);
++}
++
++void TapOutput(CBaseRenderer& renderer)
++{
++  Service& s = Get();
++  if (!s.open)
++  {
++    // closed elsewhere than on the render thread: let go of what is left, here
++    if (s.engine)
++      s.engine->Release();
++    s.engine.reset();
++    s.contexts.clear();
++    g_active = false;
++    return;
++  }
++  CWinSystemBase* ws = CServiceBroker::GetWinSystem();
++  if (!ws)
++    return;
++  CGraphicContext& gfx = ws->GetGfxContext();
++  // (3D drawn a view at a time: the left one)
++  if (gfx.GetStereoView() == RenderStereoView::RIGHT)
++    return;
++  const int64_t start = NowUs();
++  if (!s.engine && !s.failed)
++  {
++    s.engine = std::make_unique<CEngine>();
++    if (!s.engine->Init(s.why))
++    {
++      s.failed = true;
++      s.engine.reset();
++      CLog::Log(LOGWARNING, "Hades: the video analyser cannot measure on this GPU: {}", s.why);
++      s.drawer.Say(State::NO_COMPUTE, s.why);
++      return;
++    }
++    CLog::Log(LOGINFO, "Hades: the video analyser measures with OpenGL ES 3.1 compute ({}timed)",
++              s.engine->Timed() ? "" : "not ");
++#ifdef HAVE_DVBRIDGE
++    // (no period before its first timers is its own)
++    if (const auto* gbm = dynamic_cast<const KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(ws))
++      gbm->GpuDisjointJoin(s.disjoint);
++#endif
++  }
++  if (s.failed)
++    return;
++  // a period whose time the GPU lost makes the times in flight useless: the state is read once a frame
++  // by the window system for every reader of GPU times, so that none takes another's notice
++  if (s.engine->Timed())
++  {
++    bool lost = true;
++#ifdef HAVE_DVBRIDGE
++    if (auto* gbm = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(ws))
++      lost = gbm->GpuDisjointLost(s.disjoint);
++#endif
++    if (lost)
++      s.engine->TimesLost();
++  }
++  // the passes back (never waited for)
++  Pass pass;
++  while (s.engine->Collect(pass))
++  {
++    s.back++;
++    s.cpuSum += pass.cpuUs;
++    if (pass.gpuUs >= 0.0)
++    {
++      s.gpuSum += pass.gpuUs;
++      s.timed++;
++    }
++    s.cadence.Cost(NowUs(), std::max(pass.gpuUs, 0.0), pass.cpuUs, PeriodUs());
++    const auto it = s.contexts.find(pass.id);
++    if (it == s.contexts.end())
++      continue;
++    auto item = std::make_unique<std::pair<Pass, Context>>(std::move(pass), it->second);
++    s.contexts.erase(s.contexts.begin(), std::next(it));
++    s.drawer.Post(std::move(item));
++    pass = Pass{};
++  }
++  if (renderer.VideoBypassesFramebuffer())
++  {
++    s.engine->Abandon();
++    EndFrame(s);
++    s.drawer.Say(State::OWN_PLANE, "");
++    return;
++  }
++  if (!Decide(s))
++  {
++    s.engine->Abandon();
++    EndFrame(s);
++    return;
++  }
++  // the picture on the screen, kept to the output (zoom can push it past it)
++  CRect source, dest, view;
++  renderer.GetVideoRect(source, dest, view);
++  const int fbWidth = gfx.GetWidth();
++  const int fbHeight = gfx.GetHeight();
++  const int x0 = std::max(0, static_cast<int>(dest.x1 + 0.5f));
++  const int y0 = std::max(0, static_cast<int>(dest.y1 + 0.5f));
++  const int x1 = std::min(fbWidth, static_cast<int>(dest.x2 + 0.5f));
++  const int y1 = std::min(fbHeight, static_cast<int>(dest.y2 + 0.5f));
++  if (x1 <= x0 || y1 <= y0)
++  {
++    s.engine->Abandon();
++    EndFrame(s);
++    return;
++  }
++  Context c;
++  c.output = OutputSignal(*ws, c.limitNits);
++  c.displayMaps = ws->HasCaptureFramebuffer();
++  const int density = std::min(s.cadence.Density(), MaxDensityFor(x1 - x0));
++  const Params params = ParamsOf(c.output, density, RowsFor(density, x1 - x0, y1 - y0), c.limitNits);
++  const bool displayMaps = c.displayMaps;
++  const bool measured = s.engine->MeasureOutput(
++      [&](OutputSource& out)
++      {
++        out.x0 = x0;
++        out.x1 = x1;
++        if (displayMaps)
++        {
++          // native Dolby Vision: the picture before it is packed, its first row the top (as
++          // CCaptureBlit reads it); a frame drawn without one gives nothing
++          int width = 0, height = 0;
++          out.framebuffer = ws->GetCaptureFramebuffer(width, height);
++          out.y0 = y0;
++          out.y1 = y1;
++          out.topFirst = true;
++          return out.framebuffer != 0 && height == fbHeight;
++        }
++        GLint draw = 0;
++        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
++        out.framebuffer = static_cast<unsigned int>(draw);
++        out.y0 = fbHeight - y1;
++        out.y1 = fbHeight - y0;
++        return true;
++      },
++      params);
++  if (!measured)
++  {
++    s.engine->Abandon();
++    EndFrame(s);
++    return;
++  }
++  c.input = s.inputSignal;
++  c.x1 = static_cast<float>(x0);
++  c.y1 = static_cast<float>(y0);
++  c.x2 = static_cast<float>(x1);
++  c.y2 = static_cast<float>(y1);
++  c.intervalMs = static_cast<int>(s.cadence.Interval() / 1000);
++  c.density = density;
++#ifdef HAVE_DVBRIDGE
++  const auto& components = CServiceBroker::GetAppComponents();
++  const auto player = components.GetComponent<CApplicationPlayer>();
++  if (player && !c.displayMaps)
++  {
++    VideoStreamInfo info;
++    player->GetVideoStreamInfo(CURRENT_STREAM, info);
++    c.dolbyVisionMapped = info.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && !s.inputMeasured;
++  }
++  if (const auto decision = KODI::SETTINGS::PROFILES::DecisionOf(DVBRIDGE::VideoNumber()))
++  {
++    c.profilesOn = decision->on;
++    if (decision->profile >= 0)
++    {
++      c.profile = decision->name;
++      c.profileSettings = decision->applied.size();
++    }
++  }
++#endif
++  const uint64_t id = s.engine->Submit(static_cast<double>(NowUs() - start) + s.inputUs);
++  if (id)
++    s.contexts[id] = c;
++  EndFrame(s);
++}
++
++#ifdef HAVE_DVBRIDGE
++void TapInput(const CDVBridgeGLES::Layer& layer,
++              const dvbridge_plain& plain,
++              double x0,
++              double y0,
++              double x1,
++              double y1)
++{
++  if (!IsActive())
++    return;
++  Service& s = Get();
++  if (!s.open || !s.engine || s.failed || s.inputMeasured || layer.stereo != 0)
++    return;
++  // (a picture drawn in each eye: measured in the left one, as TapOutput() measures it)
++  if (CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView() == RenderStereoView::RIGHT)
++    return;
++  const int64_t start = NowUs();
++  // a frame that measured its input and never came to its output: dropped
++  if (s.decided)
++  {
++    s.engine->Abandon();
++    EndFrame(s);
++  }
++  if (!Decide(s))
++    return;
++  InputSource in;
++  for (int i = 0; i < 3; ++i)
++  {
++    in.textures[i] = layer.planes[i].texture;
++  }
++  in.width = layer.width;
++  in.height = layer.height;
++  switch (layer.layout)
++  {
++    case DVBRIDGE_NV12:
++      in.format.depth = in.storage = 8;
++      break;
++    case DVBRIDGE_P010:
++      in.format.depth = 10;
++      in.storage = 16;
++      in.shift = 6;
++      break;
++    case DVBRIDGE_P012:
++      in.format.depth = 12;
++      in.storage = 16;
++      in.shift = 4;
++      break;
++    case DVBRIDGE_P016:
++      in.format.depth = in.storage = 16;
++      break;
++    case DVBRIDGE_YUV420P10:
++      in.format.depth = 10;
++      in.storage = 16;
++      in.planar = true;
++      break;
++    case DVBRIDGE_YUV420P:
++      in.format.depth = in.storage = 8;
++      in.planar = true;
++      break;
++    case DVBRIDGE_YUV444P10:
++      in.format.depth = 10;
++      in.storage = 16;
++      in.planar = true;
++      in.subsampled = false;
++      break;
++    default:
++      return;
++  }
++  in.format.fullRange = plain.full_range;
++  Signal signal;
++  if (plain.sdr == DVBRIDGE_PLAIN_HDR)
++  {
++    in.format.matrix = Matrix::BT2020;
++    signal.transfer = plain.hlg ? Transfer::HLG : Transfer::PQ;
++    signal.primaries = Primaries::BT2020;
++  }
++  else
++  {
++    in.format.matrix = plain.sdr == DVBRIDGE_PLAIN_SDR_BT601    ? Matrix::BT601
++                       : plain.sdr == DVBRIDGE_PLAIN_SDR_BT2020 ? Matrix::BT2020
++                                                                : Matrix::BT709;
++    signal.transfer = Transfer::SDR;
++    signal.primaries = plain.sdr_primaries == DVBRIDGE_PLAIN_PRIM_BT2020      ? Primaries::BT2020
++                       : plain.sdr_primaries == DVBRIDGE_PLAIN_PRIM_BT601_625 ? Primaries::BT601_625
++                       : plain.sdr_primaries == DVBRIDGE_PLAIN_PRIM_BT601_525 ? Primaries::BT601_525
++                                                                              : Primaries::BT709;
++  }
++  in.x0 = x0;
++  in.y0 = y0;
++  in.x1 = x1;
++  in.y1 = y1;
++  const int density = std::min(s.cadence.Density(), MaxDensityFor(x1 - x0));
++  if (!s.engine->MeasureInput(in, ParamsOf(signal, density, RowsFor(density, x1 - x0, y1 - y0), 0.0)))
++    return;
++  s.inputMeasured = true;
++  s.inputSignal = signal;
++  s.inputUs = static_cast<double>(NowUs() - start);
++}
++#endif
++
++} // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3dac58118d2343478102c8da9d018417f0c53e17
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -0,0 +1,104 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "HadesScopes.h"
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++
++class CBaseRenderer;
++
++/*!
++ * \brief The video analyser of Hades in Kodi (videoplayer.hadesscopes, GUIDialogHadesScopes)
++ *
++ * Closed, nothing of it exists: CRenderManager::Render() asks IsActive(), one load of an atomic,
++ * and goes on. Open (the dialog), the render thread measures the video after it is drawn and before
++ * anything is drawn over it (TapOutput(), where the captures of the video are served), and the
++ * picture that the bridge maps, where it maps one (TapInput(), HadesScopesInput.h), when Cadence
++ * says so; a thread of its own, alive only while it is open, makes the numbers and the pictures of
++ * the graphs that the dialog takes (Take()). Nothing here draws into the video or changes how it is
++ * drawn.
++ */
++namespace HADES_SCOPES
++{
++
++//! Open, or closing with something of it still to let go on the render thread
++extern std::atomic<bool> g_active;
++inline bool IsActive()
++{
++  return g_active.load(std::memory_order_relaxed);
++}
++
++//! The sizes of the pictures of the graphs (DialogHadesScopes.xml has places of these sizes, at 1080p)
++constexpr int HISTOGRAM_WIDTH = 480;
++constexpr int HISTOGRAM_HEIGHT = 176;
++constexpr int HISTORY_WIDTH = 480;
++constexpr int HISTORY_HEIGHT = 104;
++constexpr int WAVEFORM_WIDTH = 640;
++constexpr int WAVEFORM_HEIGHT = 288;
++constexpr int CHART_WIDTH = 256;
++constexpr int CHART_HEIGHT = 288;
++
++//! What the dialog shows
++enum class State
++{
++  WAITING, //!< nothing measured yet
++  MEASURED,
++  NO_COMPUTE, //!< this GL cannot (why: Shown::why)
++  OWN_PLANE, //!< the video is on a plane of its own: nothing to read
++  STOPPED //!< measuring would cost frames on this GPU
++};
++
++struct Shown
++{
++  uint64_t generation = 0;
++  State state = State::WAITING;
++  std::string why;
++  Signal output;
++  Signal input;
++  bool hasInput = false;
++  bool displayMaps = false; //!< native Dolby Vision: the display maps the picture sent
++  bool dolbyVisionMapped = false; //!< Hades maps a Dolby Vision picture: its input is not measured here
++  Stats outStats;
++  Stats inStats;
++  double limitNits = 0.0; //!< the display's peak where it is known (PQ)
++  WaveMode mode = WaveMode::LUMA;
++  Image histogram;
++  Image waveform;
++  Image chart;
++  Image history;
++  Image marks;
++  bool anyMarks = false;
++  //! the picture on the screen (pixels of the output, the first row the top)
++  float videoX1 = 0.0f, videoY1 = 0.0f, videoX2 = 0.0f, videoY2 = 0.0f;
++  double gpuMs = -1.0; //!< the last pass's time on the GPU (-1: not known)
++  double cpuMs = 0.0; //!< ... and on the render thread
++  int intervalMs = 250;
++  int density = MAX_DENSITY;
++  int samples = 0;
++  bool profilesOn = false;
++  std::string profile; //!< the picture profile that applies, or empty
++  size_t profileSettings = 0; //!< the settings it sets
++};
++
++//! The dialog opens (GUI thread, the render thread in Kodi)
++void Open(WaveMode mode);
++//! ... and closes
++void Close();
++void SetMode(WaveMode mode);
++WaveMode Mode();
++//! The newest of what is shown, if newer than generation
++bool Take(Shown& shown, uint64_t generation);
++
++//! The render thread, after the video is drawn and nothing over it (CRenderManager::Render())
++void TapOutput(CBaseRenderer& renderer);
++
++} // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 2cdde0b057949a96dd6154f36e7262afa9b60b40..601712afb652aa6bed9a41b3d9add61fd352115c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -44,6 +44,7 @@
+ #include <vector>
+ #ifdef HAVE_DVBRIDGE
+ #include "DVBridgeGLES.h"
++#include "HadesScopesService.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "dvbridge_l5area.h"
+ #include "windowing/gbm/WinSystemGbmGLESContext.h"
+@@ -1135,6 +1136,12 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+   // the just-presented region is video-only: OSD, GUI and subtitles come later
+   if (presented)
+     ServiceVideoCaptures();
++#ifdef HAVE_DVBRIDGE
++  // Hades: ... which is where the video analyser measures it while it is open (HadesScopesService.h);
++  // closed, one load of an atomic
++  if (presented && HADES_SCOPES::IsActive())
++    HADES_SCOPES::TapOutput(*m_pRenderer);
++#endif
+ 
+   // Hades: ... which is where the eye of a 3D video drawn in this pass is copied to measure its
+   // depth (CStereoDepthMeter): in the pass of the interface, or (HDR) in the pass after it that draws the video of
+diff --git a/xbmc/dialogs/CMakeLists.txt b/xbmc/dialogs/CMakeLists.txt
+index 65ebe9cc48655d8b4a6dd7e967d3af92bfa56a29..b52dd58bd8e10479613e5e7669cc86bf195109af 100644
+--- a/xbmc/dialogs/CMakeLists.txt
++++ b/xbmc/dialogs/CMakeLists.txt
+@@ -69,4 +69,10 @@ if(ENABLE_OPTICAL)
+   list(APPEND HEADERS GUIDialogPlayEject.h)
+ endif()
+ 
++# Hades: the video analyser, with the DV bridge (its measures: cores/VideoPlayer/VideoRenderers)
++if(ENABLE_DVBRIDGE)
++  list(APPEND SOURCES GUIDialogHadesScopes.cpp)
++  list(APPEND HEADERS GUIDialogHadesScopes.h)
++endif()
++
+ core_add_library(dialogs)
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d478688ff8fb52f031aeafc3eefdd1c632c5f1c
+--- /dev/null
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -0,0 +1,366 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "GUIDialogHadesScopes.h"
++
++#include "ServiceBroker.h"
++#include "addons/Skin.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "cores/VideoPlayer/VideoRenderers/HadesScopesService.h"
++#include "filesystem/SpecialProtocol.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUITexture.h"
++#include "guilib/GUIUtils.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/Texture.h"
++#include "guilib/WindowIDs.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/FileUtils.h"
++#include "utils/StringUtils.h"
++#include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++#include <algorithm>
++
++using namespace HADES_SCOPES;
++
++namespace
++{
++// the controls of DialogHadesScopes.xml whose places the pictures are drawn in
++constexpr int CONTROL_HISTOGRAM = 10;
++constexpr int CONTROL_WAVEFORM = 11;
++constexpr int CONTROL_CHART = 12;
++constexpr int CONTROL_HISTORY = 13;
++
++//! A string of the analyser (the same number in Estuary)
++std::string Text(uint32_t id)
++{
++  return CGUIUtils::GetHadesString(id, id);
++}
++
++//! The start of words in the colour a graph draws its lines in, opaque (Kodi's [COLOR AARRGGBB])
++std::string Colour(uint32_t argb)
++{
++  return StringUtils::Format("[COLOR {:08X}]", argb | 0xFF000000u);
++}
++
++//! cd/m2 as it is read: a decimal below 10
++std::string Nits(double nits)
++{
++  return nits < 10.0 ? StringUtils::Format("{:.1f}", nits) : StringUtils::Format("{:.0f}", nits);
++}
++
++std::string SignalName(const Signal& s)
++{
++  const char* transfer = s.transfer == Transfer::PQ ? "PQ" : s.transfer == Transfer::HLG ? "HLG" : "SDR";
++  const char* primaries = s.primaries == Primaries::BT2020      ? "BT.2020"
++                          : s.primaries == Primaries::P3D65     ? "P3-D65"
++                          : s.primaries == Primaries::BT601_625 ? "BT.601 (625)"
++                          : s.primaries == Primaries::BT601_525 ? "BT.601 (525)"
++                                                                : "BT.709";
++  return StringUtils::Format("{} {}, {}", transfer, primaries, Text(s.limited ? 60777 : 60776));
++}
++
++//! The numbers of one side: its signal, then its peak and average
++std::string NumbersOf(uint32_t side, const Signal& s, const Stats& st)
++{
++  std::string text = StringUtils::Format("[B]{}[/B]  {}", Text(side), SignalName(s));
++  if (!st.valid)
++    return text;
++  if (s.Hdr())
++    text += "[CR]" + StringUtils::Format(Text(60763), Nits(st.peakNits), Nits(st.peak999Nits),
++                                         Nits(st.averageNits));
++  else
++    text += "[CR]" + StringUtils::Format(Text(60764), StringUtils::Format("{:.0f}", st.peakIre),
++                                         StringUtils::Format("{:.0f}", st.averageIre));
++  return text;
++}
++} // namespace
++
++CGUIDialogHadesScopes::CGUIDialogHadesScopes()
++  : CGUIDialog(WINDOW_DIALOG_HADES_SCOPES, "DialogHadesScopes.xml", DialogModalityType::MODELESS)
++{
++  m_loadType = KEEP_IN_MEMORY;
++  m_graphs[0].control = CONTROL_HISTOGRAM;
++  m_graphs[1].control = CONTROL_WAVEFORM;
++  m_graphs[2].control = CONTROL_CHART;
++  m_graphs[3].control = CONTROL_HISTORY;
++}
++
++CGUIDialogHadesScopes::~CGUIDialogHadesScopes() = default;
++
++bool CGUIDialogHadesScopes::Allowed()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings || !settings->GetSetting(SETTING) || !settings->GetBool(SETTING))
++    return false;
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  if (!player || !player->IsPlayingVideo())
++    return false;
++  auto* gui = CServiceBroker::GetGUI();
++  return gui && gui->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO;
++}
++
++void CGUIDialogHadesScopes::Cycle()
++{
++  auto* gui = CServiceBroker::GetGUI();
++  auto* dialog = gui ? gui->GetWindowManager().GetWindow<CGUIDialogHadesScopes>(
++                           WINDOW_DIALOG_HADES_SCOPES)
++                     : nullptr;
++  if (!dialog)
++    return;
++  if (!dialog->IsDialogRunning() || dialog->m_closing)
++  {
++    // (with the setting off, nothing: the key does what it did before)
++    if (Allowed())
++      dialog->Open();
++    return;
++  }
++  switch (HADES_SCOPES::Mode())
++  {
++    case WaveMode::LUMA:
++      HADES_SCOPES::SetMode(WaveMode::RGB);
++      break;
++    case WaveMode::RGB:
++      HADES_SCOPES::SetMode(WaveMode::PARADE);
++      break;
++    default:
++      dialog->Close();
++      break;
++  }
++}
++
++bool CGUIDialogHadesScopes::CanBeActivated() const
++{
++  return Allowed();
++}
++
++bool CGUIDialogHadesScopes::LoadXML(const std::string& strPath, const std::string& strLowerPath)
++{
++  // The skin's own dialog, if it has one; else the one of system/hades, in the coordinates of 1080p
++  // (as CGUIDialogHadesPlayerInfo::LoadXML())
++  if (CFileUtils::Exists(strPath) || (!strLowerPath.empty() && CFileUtils::Exists(strLowerPath)))
++    return CGUIDialog::LoadXML(strPath, strLowerPath);
++  RESOLUTION_INFO res;
++  ADDON::CSkinInfo::TranslateResolution("1080i", res);
++  SetCoordsRes(res);
++  const std::string path = CSpecialProtocol::TranslatePath(FALLBACK_XML);
++  CLog::Log(LOGINFO, "Hades: the skin has no {}: the dialog of system/hades ({})",
++            GetProperty("xmlfile").asString(), path);
++  return CGUIDialog::LoadXML(path, path);
++}
++
++void CGUIDialogHadesScopes::OnInitWindow()
++{
++  m_generation = 0;
++  m_changed = true;
++  // the words that do not change, and those of a dialog that has measured nothing yet
++  SetProperty("hades.scopes.heading", Text(60750));
++  SetProperty("hades.scopes.chart", Text(60758));
++  // what the lines of the chart and of the history are, each name in the colour of its lines
++  SetProperty("hades.scopes.chartlegend",
++              StringUtils::Format(Text(60759), Colour(DRAW::GAMUT_709), Colour(DRAW::GAMUT_P3),
++                                  Colour(DRAW::GAMUT_2020), Colour(DRAW::INPUT), "[/COLOR]"));
++  SetProperty("hades.scopes.history",
++              StringUtils::Format(Text(60760), Colour(DRAW::LUMA), Colour(DRAW::AVERAGE),
++                                  Colour(DRAW::IN_PEAK), "[/COLOR]"));
++  Words(Shown{});
++  HADES_SCOPES::Open(WaveMode::LUMA);
++  CGUIDialog::OnInitWindow();
++}
++
++void CGUIDialogHadesScopes::OnDeinitWindow(int nextWindowID)
++{
++  HADES_SCOPES::Close();
++  for (Graph& graph : m_graphs)
++    graph.texture.reset();
++  m_marks.texture.reset();
++  CGUIDialog::OnDeinitWindow(nextWindowID);
++}
++
++void CGUIDialogHadesScopes::FrameMove()
++{
++  // (the video stopped, the setting was turned off, the interface came over the video)
++  if (!m_closing && !Allowed())
++  {
++    Close();
++    CGUIDialog::FrameMove();
++    return;
++  }
++  Shown shown;
++  if (HADES_SCOPES::Take(shown, m_generation))
++  {
++    m_generation = shown.generation;
++    Show(shown);
++  }
++  CGUIDialog::FrameMove();
++}
++
++void CGUIDialogHadesScopes::Upload(Graph& graph, const Image& image)
++{
++  if (image.width <= 0 || image.height <= 0 ||
++      image.pixels.size() != static_cast<size_t>(image.width) * image.height)
++  {
++    graph.texture.reset();
++    return;
++  }
++  const auto width = static_cast<unsigned int>(image.width);
++  const auto height = static_cast<unsigned int>(image.height);
++  if (!graph.texture || graph.texture->GetWidth() != width || graph.texture->GetHeight() != height)
++    graph.texture = CTexture::CreateTexture(width, height, XB_FMT_A8R8G8B8);
++  if (!graph.texture)
++    return;
++  // (0xAARRGGBB in the bytes of the machine: B, G, R, A, as XB_FMT_A8R8G8B8 is)
++  graph.texture->Update(width, height, width * 4, XB_FMT_A8R8G8B8,
++                        reinterpret_cast<const unsigned char*>(image.pixels.data()), true);
++}
++
++void CGUIDialogHadesScopes::Show(const Shown& shown)
++{
++  const bool measured = shown.state == State::MEASURED;
++  const Image none;
++  Upload(m_graphs[0], measured ? shown.histogram : none);
++  Upload(m_graphs[1], measured ? shown.waveform : none);
++  Upload(m_graphs[2], measured ? shown.chart : none);
++  Upload(m_graphs[3], measured ? shown.history : none);
++  Upload(m_marks, measured && shown.anyMarks ? shown.marks : none);
++  m_video = CRect(shown.videoX1, shown.videoY1, shown.videoX2, shown.videoY2);
++  Words(shown);
++  m_changed = true;
++}
++
++void CGUIDialogHadesScopes::Words(const Shown& shown)
++{
++  const bool measured = shown.state == State::MEASURED;
++  // the titles of the graphs
++  if (measured && shown.hasInput)
++    SetProperty("hades.scopes.histogram", Text(60754));
++  else
++    SetProperty("hades.scopes.histogram", Text(shown.output.Hdr() ? 60752 : 60753));
++  SetProperty("hades.scopes.waveform", Text(shown.mode == WaveMode::RGB      ? 60756
++                                            : shown.mode == WaveMode::PARADE ? 60757
++                                                                             : 60755));
++  // the numbers: the output, the input, the display, the clipping; the profile on a line of its own
++  std::string numbers;
++  std::string status;
++  std::string profile;
++  switch (shown.state)
++  {
++    case State::WAITING:
++      status = Text(60780);
++      break;
++    case State::NO_COMPUTE:
++      status = StringUtils::Format(Text(60771), shown.why);
++      break;
++    case State::OWN_PLANE:
++      status = Text(60770);
++      break;
++    case State::STOPPED:
++      status = Text(60772);
++      break;
++    case State::MEASURED:
++    {
++      numbers = NumbersOf(60761, shown.output, shown.outStats);
++      if (shown.displayMaps)
++        numbers += "[CR]" + Text(60767);
++      if (shown.hasInput)
++        numbers += "[CR]" + NumbersOf(60762, shown.input, shown.inStats);
++      else if (shown.dolbyVisionMapped)
++        numbers += "[CR]" + Text(60768);
++      else
++        numbers += "[CR]" + Text(60769);
++      if (shown.output.transfer == Transfer::PQ && shown.limitNits > 0.0)
++        numbers += "[CR]" + StringUtils::Format(Text(60765), Nits(shown.limitNits));
++      if (shown.outStats.valid)
++        numbers += "[CR]" + StringUtils::Format(Text(60766),
++                                                StringUtils::Format("{:.1f}", shown.outStats.highPercent),
++                                                StringUtils::Format("{:.1f}", shown.outStats.lowPercent));
++      if (shown.profilesOn)
++        profile = shown.profile.empty()
++                      ? Text(60779)
++                      : StringUtils::Format(Text(60778), shown.profile, shown.profileSettings);
++      status = StringUtils::Format(Text(60773), shown.intervalMs, shown.samples);
++      status += "  ·  " + (shown.gpuMs >= 0.0
++                               ? StringUtils::Format(Text(60774), StringUtils::Format("{:.2f}", shown.gpuMs),
++                                                     StringUtils::Format("{:.2f}", shown.cpuMs))
++                               : StringUtils::Format(Text(60775),
++                                                     StringUtils::Format("{:.2f}", shown.cpuMs)));
++      break;
++    }
++  }
++  SetProperty("hades.scopes.numbers", numbers);
++  SetProperty("hades.scopes.status", status);
++  SetProperty("hades.scopes.profile", profile);
++}
++
++void CGUIDialogHadesScopes::DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions)
++{
++  CGUIDialog::DoProcess(currentTime, dirtyregions);
++  // new pictures: their places are drawn again (the interface is otherwise kept as it was)
++  if (!m_changed)
++    return;
++  m_changed = false;
++  for (const Graph& graph : m_graphs)
++  {
++    const CRect place = PlaceOf(graph);
++    if (!place.IsEmpty())
++      dirtyregions.emplace_back(place);
++  }
++  if (!m_video.IsEmpty())
++    dirtyregions.emplace_back(m_video);
++}
++
++CRect CGUIDialogHadesScopes::PlaceOf(const Graph& graph)
++{
++  const CGUIControl* control = GetControl(graph.control);
++  return control && control->IsVisible() ? control->GetRenderRegion() : CRect();
++}
++
++void CGUIDialogHadesScopes::Draw(const Graph& graph,
++                                 const CRect& where,
++                                 KODI::UTILS::COLOR::Color color)
++{
++  if (!graph.texture || where.IsEmpty() || !graph.texture->GetTextureWidth() ||
++      !graph.texture->GetTextureHeight())
++    return;
++  const CRect coords(0.0f, 0.0f,
++                     static_cast<float>(graph.texture->GetWidth()) / graph.texture->GetTextureWidth(),
++                     static_cast<float>(graph.texture->GetHeight()) /
++                         graph.texture->GetTextureHeight());
++  CGUITexture::DrawQuad(where, color, graph.texture.get(), &coords);
++}
++
++void CGUIDialogHadesScopes::Render()
++{
++  CGUIDialog::Render();
++  CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  // the pictures blend: drawn in the pass from back to front, over the window's own controls (as
++  // CGUIWindowScreensaverDim draws its quad)
++  const RENDER_ORDER order = gfx.GetRenderOrder();
++  if (order == RENDER_ORDER_FRONT_TO_BACK)
++    return;
++  if (order == RENDER_ORDER_BACK_TO_FRONT)
++    gfx.SetRenderOrder(RENDER_ORDER_ALL_BACK_TO_FRONT);
++  // (faded with the window as it opens and closes)
++  const KODI::UTILS::COLOR::Color color = gfx.MergeAlpha(0xFFFFFFFF);
++  for (const Graph& graph : m_graphs)
++    Draw(graph, PlaceOf(graph), color);
++  // the clip marks over the picture of the video, in the pixels of the output (as the interface's)
++  if (m_marks.texture && !m_video.IsEmpty())
++  {
++    CRect video = m_video;
++    video.Intersect(CRect(0.0f, 0.0f, static_cast<float>(gfx.GetWidth()),
++                          static_cast<float>(gfx.GetHeight())));
++    Draw(m_marks, video, color);
++  }
++  gfx.SetRenderOrder(order);
++}
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.h b/xbmc/dialogs/GUIDialogHadesScopes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ad63150190e28012aaa49a457b208b8b00fd0d6
+--- /dev/null
++++ b/xbmc/dialogs/GUIDialogHadesScopes.h
+@@ -0,0 +1,89 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "guilib/GUIDialog.h"
++#include "utils/ColorUtils.h"
++
++#include <array>
++#include <cstdint>
++#include <memory>
++
++class CTexture;
++
++namespace HADES_SCOPES
++{
++struct Image;
++struct Shown;
++} // namespace HADES_SCOPES
++
++/*!
++ * \brief The video analyser of Hades: what the video that plays measures, over it
++ *
++ * An expert setting, off by default (videoplayer.hadesscopes, Player > Videos); with it off nothing of
++ * this is seen and nothing of it runs. On, PlayerControl(HadesScopes) (Shift+V on a keyboard, a button
++ * of the video OSD of Estuary) opens it with the waveform of the luminance, then shows RGB, then the RGB
++ * parade, then closes it; ActivateWindow(hadesscopes) opens it too. It is modeless: the keys of the
++ * player keep working under it.
++ *
++ * What it shows is measured on the render thread and drawn into pictures on a thread of its own
++ * (cores/VideoPlayer/VideoRenderers/HadesScopesService.h), and only while it is open. The pictures are
++ * drawn as the interface is drawn, into the places that its window gives them (controls 10 to 13 of
++ * DialogHadesScopes.xml), and the clip marks over the picture of the video: with native Dolby Vision
++ * they go into the picture as the menus do, and nothing changes the signal or its metadata.
++ *
++ * Its window is the skin's DialogHadesScopes.xml if it has one, else that of system/hades, in the
++ * coordinates of 1080p; its words are the properties hades.scopes.* of the dialog.
++ */
++class CGUIDialogHadesScopes : public CGUIDialog
++{
++public:
++  CGUIDialogHadesScopes();
++  ~CGUIDialogHadesScopes() override;
++
++  //! The dialog of system/hades, used where the skin has none
++  static constexpr const char* FALLBACK_XML = "special://xbmc/system/hades/scopes/DialogHadesScopes.xml";
++  //! The setting that allows it (expert, off by default)
++  static constexpr const char* SETTING = "videoplayer.hadesscopes";
++
++  //! It may be open: the setting is on, and a video plays in the window of the full screen video
++  static bool Allowed();
++  //! Closed, the luminance, RGB, the RGB parade, closed (PlayerControl(HadesScopes)); nothing where it
++  //! is not allowed
++  static void Cycle();
++
++  bool CanBeActivated() const override;
++  void FrameMove() override;
++  void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
++  void Render() override;
++
++protected:
++  bool LoadXML(const std::string& strPath, const std::string& strLowerPath) override;
++  void OnInitWindow() override;
++  void OnDeinitWindow(int nextWindowID) override;
++
++private:
++  struct Graph
++  {
++    int control = 0; //!< the control whose place it is drawn in
++    std::unique_ptr<CTexture> texture;
++  };
++
++  void Show(const HADES_SCOPES::Shown& shown);
++  void Words(const HADES_SCOPES::Shown& shown);
++  static void Upload(Graph& graph, const HADES_SCOPES::Image& image);
++  static void Draw(const Graph& graph, const CRect& where, KODI::UTILS::COLOR::Color color);
++  CRect PlaceOf(const Graph& graph);
++
++  std::array<Graph, 4> m_graphs;
++  Graph m_marks;
++  CRect m_video; //!< where the clip marks go: the picture of the video on the screen
++  uint64_t m_generation = 0;
++  bool m_changed = false;
++};
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 7611e25a2041ed9e2026ff1beeec4c7b1789fabf..83517e9435731bf943c445e7c5dfccbd1873bbf2 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -127,6 +127,9 @@ void DiscardPayload(KODI::MESSAGING::ThreadMessage& msg)
+ #include "dialogs/GUIDialogOK.h"
+ #include "dialogs/GUIDialogPlayerControls.h"
+ #include "dialogs/GUIDialogHadesPlayerInfo.h"
++#ifdef HAVE_DVBRIDGE
++#include "dialogs/GUIDialogHadesScopes.h"
++#endif
+ #include "dialogs/GUIDialogPlayerProcessInfo.h"
+ #include "dialogs/GUIDialogProgress.h"
+ #include "dialogs/GUIDialogSeekBar.h"
+@@ -299,6 +302,9 @@ void CGUIWindowManager::CreateWindows()
+   Add(new CGUIDialogPlayerControls);
+   Add(new CGUIDialogPlayerProcessInfo);
+   Add(new CGUIDialogHadesPlayerInfo);
++#ifdef HAVE_DVBRIDGE
++  Add(new CGUIDialogHadesScopes);
++#endif
+   Add(new CGUIDialogSlider);
+   Add(new CGUIDialogMusicOSD);
+   Add(new CGUIDialogVisualisationPresetList);
+@@ -445,6 +451,9 @@ bool CGUIWindowManager::DestroyWindows()
+     DestroyWindow(WINDOW_DIALOG_PLAYER_CONTROLS);
+     DestroyWindow(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+     DestroyWindow(WINDOW_DIALOG_HADES_PLAYER_INFO);
++#ifdef HAVE_DVBRIDGE
++    DestroyWindow(WINDOW_DIALOG_HADES_SCOPES);
++#endif
+     DestroyWindow(WINDOW_DIALOG_MUSIC_OSD);
+     DestroyWindow(WINDOW_DIALOG_VIS_PRESET_LIST);
+     DestroyWindow(WINDOW_DIALOG_SELECT);
+diff --git a/xbmc/guilib/WindowIDs.h b/xbmc/guilib/WindowIDs.h
+index f148a2e79285bb86e5a1947b58d01f17bfa75006..9e84214c35c5cdee77cf693290ff4a6759a56696 100644
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -65,6 +65,8 @@
+ //! Hades: the player information of Hades in any skin (CGUIDialogHadesPlayerInfo); an id that Kodi does
+ //! not use
+ #define WINDOW_DIALOG_HADES_PLAYER_INFO 10199
++//! Hades: the video analyser (CGUIDialogHadesScopes); an id that Kodi does not use
++#define WINDOW_DIALOG_HADES_SCOPES 10198
+ #define WINDOW_DIALOG_MUSIC_OSD           10120
+ #define WINDOW_DIALOG_VIS_SETTINGS        10121
+ #define WINDOW_DIALOG_VIS_PRESET_LIST     10122
+diff --git a/xbmc/input/WindowTranslator.cpp b/xbmc/input/WindowTranslator.cpp
+index c3bc8eb09681dd59336558638896052716cd083f..769ba95e4325ff7e6691ec158c3068d4cd400d51 100644
+--- a/xbmc/input/WindowTranslator.cpp
++++ b/xbmc/input/WindowTranslator.cpp
+@@ -90,6 +90,7 @@ const CWindowTranslator::WindowMapByName CWindowTranslator::WindowMappingByName
+     {"playercontrols", WINDOW_DIALOG_PLAYER_CONTROLS},
+     {"playerprocessinfo", WINDOW_DIALOG_PLAYER_PROCESS_INFO},
+     {"hadesplayerinfo", WINDOW_DIALOG_HADES_PLAYER_INFO},
++    {"hadesscopes", WINDOW_DIALOG_HADES_SCOPES},
+     {"seekbar", WINDOW_DIALOG_SEEK_BAR},
+     {"musicosd", WINDOW_DIALOG_MUSIC_OSD},
+     {"addonsettings", WINDOW_DIALOG_ADDON_SETTINGS},
+diff --git a/xbmc/interfaces/builtins/PlayerBuiltins.cpp b/xbmc/interfaces/builtins/PlayerBuiltins.cpp
+index e28b088ef996b8101f915e6ff1e3cc64ddd91a54..d96138007ea2ec67f437745909e15fa57f0c2d19 100644
+--- a/xbmc/interfaces/builtins/PlayerBuiltins.cpp
++++ b/xbmc/interfaces/builtins/PlayerBuiltins.cpp
+@@ -44,6 +44,7 @@
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoUtils.h"
+ #ifdef HAVE_DVBRIDGE
++#include "dialogs/GUIDialogHadesScopes.h"
+ #include "video/dialogs/GUIDialogVideoSettings.h"
+ #endif
+ #include "video/guilib/VideoGUIUtils.h"
+@@ -298,6 +299,13 @@ static int PlayerControl(const std::vector<std::string>& params)
+   {
+     CGUIDialogVideoSettings::RestorePictureDefaults();
+   }
++  // Hades: the video analyser (videoplayer.hadesscopes, an expert setting, off by default): it opens
++  // with the waveform of the luminance, then shows RGB, the RGB parade, and closes
++  // (dialogs/GUIDialogHadesScopes.h); nothing while the setting is off
++  else if (paramlow == "hadesscopes")
++  {
++    CGUIDialogHadesScopes::Cycle();
++  }
+ #endif
+   else if (StringUtils::StartsWithNoCase(params[0], "partymode"))
+   {
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 7d47016ecb2d50cca65fb120b2923d45bd8c3ee9..db6a49b25f9390b61000bd482aaf3f703c69e790 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -310,6 +310,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoplayer.hadesactiveareazoom",
+     "videoscreen.hadesplaybackmode",
+     "videoscreen.hadeskodiplayerinfo",
++    "videoplayer.hadesscopes",
+     "videoplayer.hadesupscalerhd",
+     "videoplayer.hadesupscalersd",
+     "videoplayer.hadesupscaleranime",
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 6a98b6464a4264a7a9907d2fa753cf32f6b592d1..8ec76fcd4e8cd88eb6d1761585347e67a6e9fe9d 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -994,6 +994,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // second and the folder of animation: labels, help (the same numbers in Estuary)
+   if (labelId >= 60000 && labelId <= 60004)
+     return CGUIUtils::GetHadesString(labelId, labelId);
++  // ... and (2.0) the video analyser (Player > Videos): label, help (the same numbers in Estuary)
++  if (labelId == 60750 || labelId == 60751)
++    return CGUIUtils::GetHadesString(labelId, labelId);
+   // SDR videos of BT.2020 sent as they are (System > Display): label, help
+   if (labelId == 62120 || labelId == 62121)
+     return CGUIUtils::GetHadesString(labelId, 54120 + (labelId - 62120));
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 907a9d740b0a2b8abee0888ce034fc5b3a8c6728..6cc2c974c544c18e119f9d8029eacedef7e1510d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -36,6 +36,8 @@
+ #include "cores/VideoSettings.h"
+ #ifdef HAVE_DVBRIDGE
+ #include "cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h"
++#include "cores/VideoPlayer/VideoRenderers/HadesScopesInput.h"
++#include "cores/VideoPlayer/VideoRenderers/HadesScopesService.h"
+ #include "cores/VideoPlayer/VideoRenderers/HwDecRender/DVViewGeometry.h"
+ #endif
+ #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h"
+@@ -6420,6 +6422,11 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   // (the window: OutputFramebuffer(), as RenderDVConversion())
+   if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+     return -1;
++  // Hades: the planes of this picture (mapped), measured by the video analyser while it is
++  // open (its input: HadesScopesInput.h), before its passes are timed; nothing of them changes
++  if (HADES_SCOPES::IsActive() && layer.stereo == 0 &&
++      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
++    HADES_SCOPES::TapInput(layer, plain, place.srcX0, place.srcY0, place.srcX1, place.srcY1);
+   if (!ConversionBridge(false))
+     return -1;
+   // Hades: the GPU time of its passes (ConversionPassTimes())
+@@ -6630,6 +6637,11 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   // (the window: OutputFramebuffer(), as RenderDVConversion())
+   if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+     return -1;
++  // Hades: the planes of this picture (upscaled), measured by the video analyser while it is
++  // open (its input: HadesScopesInput.h), before its passes are timed; nothing of them changes
++  if (HADES_SCOPES::IsActive() && layer.stereo == 0 &&
++      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
++    HADES_SCOPES::TapInput(layer, plain, place.srcX0, place.srcY0, place.srcX1, place.srcY1);
+   if (!ConversionBridge(false))
+     return -1;
+   // Hades: the GPU time of its passes (ConversionPassTimes())
+@@ -8224,6 +8236,11 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
+   view.dst_y = place.dstY;
+   view.dst_width = place.dstWidth;
+   view.dst_height = place.dstHeight;
++  // Hades: the planes of this picture (HDR10 sent as Dolby Vision), measured by the video analyser while it is
++  // open (its input: HadesScopesInput.h), before its passes are timed; nothing of them changes
++  if (HADES_SCOPES::IsActive() && layer.stereo == 0 &&
++      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
++    HADES_SCOPES::TapInput(layer, plain, place.srcX0, place.srcY0, place.srcX1, place.srcY1);
+   // Hades: the GPU time of the frame (the timer of native output; the guard reads it,
+   // DVGpuTimerCollect())
+   DVGpuTimerCollect();
