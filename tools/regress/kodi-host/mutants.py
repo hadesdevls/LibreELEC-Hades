@@ -3432,7 +3432,7 @@ MUTANTS = [
     m('keepalive-pause-not-held', KASINK,
       [('    else if (m_extPaused && m_silenceTimeOut > std::chrono::minutes::zero())\n',
         '    else if (false && m_extPaused && m_silenceTimeOut > std::chrono::minutes::zero())\n')],
-      {'audio-pause_long': 1, 'keepalive-src': 1}),
+      {'audio-pause_long': 2, 'keepalive-src': 1}),
     m('keepalive-off-in-pause-held', KASINK,
       [('          if (changed && m_extPaused &&\n', '          if (false && changed && m_extPaused &&\n')],
       {'keepalive-src': 1}),
@@ -3440,11 +3440,11 @@ MUTANTS = [
       [('    if (m_streams.size() == 1 && m_streams.front()->m_paused && m_streams.front()->m_started)\n'
         '      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMPAUSED);\n',
         '    if (false)\n      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMPAUSED);\n')],
-      {'audio-pause_long': 1, 'keepalive-src': 1}),
+      {'audio-pause_long': 2, 'keepalive-src': 1}),
     m('keepalive-pause-outlives-the-stop', KASINK,
       [('  m_extPaused = paused;\n', '  m_extPaused = m_extPaused || paused;\n'),
        ('          m_extPaused = false; // (Hades)\n', '', 2)],
-      {'audio-pause_long': 1, 'keepalive-src': 1}),
+      {'audio-pause_long': 2, 'keepalive-src': 2}),
     # ---- 48 and 48/1.001 fps are common rates (DVDCodecUtils.cpp, DVDDemuxUtils.cpp)
     # (as before: neither of them in NormalizeFrameduration(), nor in the snap of Matroska rates)
     m('rate48-not-common', CUTIL,
