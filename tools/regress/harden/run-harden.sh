@@ -7,7 +7,8 @@
 #   elf     every dynamic executable is a PIE and every dynamic executable and library has full RELRO (bound at
 #           load), read from their own headers (harden_check.py elf), but for the files of exceptions.tsv (prebuilt by
 #           NVIDIA, syslinux's UEFI module), each with its reason. And the other way: a copy of one PIE with full RELRO
-#           of the tree, made an ordinary executable that binds lazily, must be found twice.
+#           of the tree, made an ordinary executable that binds lazily, must be found twice. And every one of the
+#           initramfs of REGRESS_LE_BUILD (its init runs as root before the seal), with no exception.
 #   loader  every dynamic ELF of the tree through the image's own loader, in the tree as its root (a user and mount
 #           namespace, no privilege, the tree read only): binding data only (ldd -d) and everything (ldd -r). No
 #           executable may leave a symbol unresolved or a library unfound bound at load, and a module only symbols that
@@ -38,6 +39,22 @@ stage_elf() {
     rg_item elf PASSED "$(grep -a -m1 '^executables' "$L")"
   else
     rg_item elf FAILED "$(grep -a -m1 '^executables' "$L"); $(grep -a -m1 '^FAIL' "$L" | cut -c1-160)"
+  fi
+  # the initramfs of the build folder, whose init runs as root before the seal: built with the same flags, and with
+  # no exception
+  if [ -n "${REGRESS_LE_BUILD:-}" ] && [ -d "$REGRESS_LE_BUILD/initramfs/usr/lib" ]; then
+    rg_fresh "$RG_W/elf-initramfs"
+    printf '# none\n' > "$RG_W/elf-initramfs/none.tsv"
+    L=$RG_W/logs/elf-initramfs.log
+    rg_log "$L" $RG_PY "$HERE/harden_check.py" elf "$REGRESS_LE_BUILD/initramfs" "$RG_W/elf-initramfs/none.tsv"
+    if [ "$(rg_exit "$L")" = 0 ]; then
+      rg_item elf.initramfs PASSED "$(grep -a -m1 '^executables' "$L")"
+    else
+      rg_item elf.initramfs FAILED "$(grep -a -m1 '^executables' "$L"); $(grep -a -m1 '^FAIL' "$L" | cut -c1-160)"
+    fi
+    rg_rm "$RG_W/elf-initramfs"
+  else
+    rg_item elf.initramfs NOT-RUN "no initramfs/ of a build folder (REGRESS_LE_BUILD)"
   fi
   # the other way: one PIE of the tree with full RELRO (the smallest), made an ordinary executable bound lazily
   one=$($RG_PY "$HERE/harden_check.py" census "$SYS" | awk -F'\t' '$2 == "executable" && $3 == "pie=1" && $4 == "now=1" && $5 == "relro=1" {print $1}' |
