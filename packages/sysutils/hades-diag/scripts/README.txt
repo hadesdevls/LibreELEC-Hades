@@ -160,6 +160,9 @@ PRIVACY
     - From the logs of the media centre and of the system, the path of every address (only the name of
       the server stays), the names of films, songs and searches (only the extension stays, as in
       [redacted].mkv), e-mail addresses, and what looks like a token, a key or a password are removed.
+    - From the other files (what the system says of itself, such as the kernel's command line in
+      results.txt and the kernel log), the value of an option named as a password, a passphrase, a
+      token, a secret or a key of a network or a service, and the password in an address, are removed.
   No filter is perfect: look at the files before you give them to anyone.
 
   What does stay, because it is what tells one PC from another:

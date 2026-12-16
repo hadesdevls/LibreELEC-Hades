@@ -80,7 +80,22 @@ btnames() {
 last=hades-end-$(head -c 12 /dev/urandom | od -An -v -tx1 | tr -d ' \n')
 # (the digests that one file of a run made are kept in $W/dg for the files after it: see digest() in redact-ids.awk)
 # ($2 and $3: the file for the hashing and the file of the digests of a part of logfile(); those of this run otherwise)
-ids() { { cat; printf '\n%s\n' "$last"; } | awk -v KEYFILE="$key" -v TMP="${2:-$W/h}" -v DGFILE="${3:-$W/dg}" -v HOST="$host" -v NAMES="$W/names" -v MODE="$1" -v LAST="$last" -v DROPCUT="${HADES_REDACT_DROP_UNENDED:-}" -v STATS="${HADES_REDACT_STATS:-}" -f "$L/redact-ids.awk"; }
+idsawk() { { cat; printf '\n%s\n' "$last"; } | awk -v KEYFILE="$key" -v TMP="${2:-$W/h}" -v DGFILE="${3:-$W/dg}" -v HOST="$host" -v NAMES="$W/names" -v MODE="$1" -v LAST="$last" -v DROPCUT="${HADES_REDACT_DROP_UNENDED:-}" -v STATS="${HADES_REDACT_STATS:-}" -f "$L/redact-ids.awk"; }
+# Hades: what the system says of itself (every file that goes through the identifiers only) goes through the credentials
+# of CRED too: the kernel's command line (/proc/cmdline in results.txt, and the line "Kernel command line:" of the kernel
+# log) holds whatever was added to it, a password too. CRED takes the value of an option named as a password, a
+# passphrase, a pre-shared key, a token, a secret, credentials or an API key ("name=value", up to a space, a quote, "&",
+# ",", ";" or an angle bracket), and the password in an address ("//user:password@"). It is narrower than redact.sed,
+# which would take a key ID or a row of hex for a token: sig_key, iommu.passthrough and the like keep their values. A
+# log goes through redact.sed, which takes all of that and more.
+CRED='s~(^|[^A-Za-z0-9_.-])(([A-Za-z0-9_.-]*(passw(or)?d|passwd|passphrase|pwd|psk|secret|token|credentials?|api[_-]?key)[A-Za-z0-9_.-]*|pass)=)[^ "\&,;<>'"'"']+~\1\2[redacted]~Ig
+s~(://[^/@ :"<>]*):[^/@ "<>]*@~\1:[redacted]@~g'
+ids() {
+  case "$1" in
+    log) idsawk "$@" ;;
+    *) (set -o pipefail; idsawk "$@" | sed -E -e "$CRED") ;;
+  esac
+}
 # Hades: a log in a file ($1) through the whole filter into $2, in parts where it is big: the filter of one stream keeps
 # two processors busy (redact-ids.awk and redact.sed), and a debug log of Kodi of 1.3 million lines (205 MB) took 28 s
 # on a fast one, while the share Logfiles showed only the note that it was being made. A file of HADES_REDACT_PART_MIN
