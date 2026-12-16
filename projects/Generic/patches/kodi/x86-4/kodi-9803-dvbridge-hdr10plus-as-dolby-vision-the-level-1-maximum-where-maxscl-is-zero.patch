@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:35:50 +0000
+Subject: [PATCH] [Hades][DVBridge] HDR10+ as Dolby Vision: the level 1 maximum
+ where MaxSCL is zero
+
+Some HDR10+ encoders leave MaxSCL at zero: it is not computed. The level 1
+maximum of the Dolby Vision metadata made from HDR10+ was PQ of the
+highest MaxSCL, so such pictures went out with a maximum of 0, raised to
+the floor of 100 cd/m2: the display was told that a scene of several
+hundred cd/m2 peaked at 100, and mapped it so.
+
+The maximum is now the brightest as ST 2094-40 B.3 takes it: the highest
+MaxSCL or, where every MaxSCL is zero, the last percentile of maxRGB
+(99.98 percent), the rule the bridge already follows for the HDR10+
+curve. It is never below that last percentile. A picture whose MaxSCL and
+last percentile are zero while its average is not has light and nothing
+that says how bright: it makes no level 1 block, and is measured from the
+picture like any scene without statistics. A picture whose statistics
+are all zero is black, and keeps the block of a black picture, the one
+that measuring it gives.
+
+Pictures with MaxSCL, nearly every stream, go out as before.
+
+The idea comes from CroqueMr's build (CB1, #479), which takes the last
+percentile where MaxSCL is zero.
+
+Checked with a host test of the level 1 block made from the HDR10+
+metadata of FFmpeg's FATE test, with MaxSCL as given, one zero, all zero
+and below the last percentile, with no brightest, and all zero, and with
+three mutants of the rule.
+---
+ tools/dvbridge/dvbridge_hdr10plus.c |  8 +++++++-
+ tools/dvbridge/dvbridge_hdr10plus.h | 13 +++++++++----
+ 2 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_hdr10plus.c b/tools/dvbridge/dvbridge_hdr10plus.c
+index 4220f577cbde123e3d6eaeb3d674381e35cb61ca..f4adaa15b217eadce588dd236fb84f357dfd2fec 100644
+--- a/tools/dvbridge/dvbridge_hdr10plus.c
++++ b/tools/dvbridge/dvbridge_hdr10plus.c
+@@ -137,6 +137,12 @@ bool dvbridge_hdr10plus_level1(const AVDynamicHDRPlus *m, struct dvbridge_hdr10p
+     ps[k] = 1;
+     vs[k] = peak > vs[k - 1] ? peak : vs[k - 1];
+     ++k;
++    /* The brightest is the highest MaxSCL, or, where every MaxSCL is 0 (not given), the last percentile of maxRGB, as
++     * ST 2094-40 B.3 takes it. Where that is 0 too, a picture with an average above 0 has light and nothing says how
++     * bright: no block is made (CDVHdr10PlusFill measures the picture). With the average 0 as well the picture is
++     * black, and its block is that of a black picture measured. */
++    if (!(vs[k - 1] > 0) && average > 0)
++        return false;
+     l1->knots = k - 2;
+ 
+     double t[GRID_POINTS], es[MAX_KNOTS];
+@@ -179,7 +185,7 @@ bool dvbridge_hdr10plus_level1(const AVDynamicHDRPlus *m, struct dvbridge_hdr10p
+     }
+     TOP(chosen);
+ #undef TOP
+-    l1->max_measured = code12(pq_from_linear(peak));
++    l1->max_measured = code12(es[k - 1]);
+     l1->avg_measured = code12(top_pq);
+     /* as dovi_tool clamps a level 1 block for CM v2.9 (ExtMetadataBlockLevel1::clamp_values_int()) */
+     l1->min_pq = 0;
+diff --git a/tools/dvbridge/dvbridge_hdr10plus.h b/tools/dvbridge/dvbridge_hdr10plus.h
+index 14788debc458fc861b09666f5f5822b8162449f7..39aff66dc0435dbed46890153695b5f8e5b887da 100644
+--- a/tools/dvbridge/dvbridge_hdr10plus.h
++++ b/tools/dvbridge/dvbridge_hdr10plus.h
+@@ -34,7 +34,8 @@ struct dvbridge_hdr10plus_l1 {
+      * level 1 block that it makes for CM v2.9 (min at most 12, max at least 2081, the average from
+      * 819 to max - 1) */
+     unsigned min_pq, max_pq, avg_pq;
+-    /* ... and before that clamp (for the tests): the highest MaxSCL and the estimated average */
++    /* ... and before that clamp (for the tests): the brightest (dvbridge_hdr10plus_level1()) and the estimated
++     * average */
+     unsigned max_measured, avg_measured;
+     unsigned knots; /* the points of the distribution that were taken */
+ };
+@@ -43,10 +44,12 @@ struct dvbridge_hdr10plus_l1 {
+  * picture). ST 2094-10:2021 6.1 defines level 1 on the picture (min and max of minRGB and maxRGB, and the mean of
+  * maxRGB, in PQ); HDR10+ carries, in linear light, MaxSCL (the maximum of each component), AverageMaxRGB (the mean
+  * of maxRGB) and percentiles of maxRGB (ST 2094-40 8.3 to 8.5). They are taken so:
+- *  - max: PQ of the highest MaxSCL. It is never below a pixel of the picture: nothing is clipped by it.
++ *  - max: PQ of the brightest: the highest MaxSCL, or, where every MaxSCL is 0 (not given), the last percentile of
++ *    maxRGB, as ST 2094-40 B.3 takes it; never below that last percentile. From MaxSCL it is never below a pixel of
++ *    the picture: nothing is clipped by it.
+  *  - min: 0, as dovi_tool makes it: HDR10+ has no minimum.
+  *  - average: the mean over the picture of PQ(maxRGB), from the percentiles: the quantile function goes through
+- *    them, linear in PQ between them, and from the last one to the highest MaxSCL. Between the 95th and the last
++ *    them, linear in PQ between them, and from the last one to the brightest. Between the 95th and the last
+  *    one, where the points are farthest apart (99.98: ST 2094-40 8.5.3 and 8.5.4 have the entry at 99 made at
+  *    99.98 percent), it is shaped as t^k in PQ, with k such that the linear mean of the quantile function is the
+  *    AverageMaxRGB that HDR10+ gives exactly. (dovi_tool takes PQ of AverageMaxRGB, the PQ of the linear mean,
+@@ -55,7 +58,9 @@ struct dvbridge_hdr10plus_l1 {
+  *    one 11 codes off on average, 9 too low.)
+  * The entries at 5 and 10 percent of ApplicationVersion 1, which are not percentiles (ST 2094-40 8.5.4: 0 and
+  * 0.00255), are left out. false: no level 1 block can be made (no distribution, percentages that do not ascend,
+- * percentiles that go down, values out of range); the picture then has no Dolby Vision metadata of its own. */
++ * percentiles that go down, values out of range, or no brightest in a picture with light: every MaxSCL and the last
++ * percentile 0 and the average above 0); the picture then has no Dolby Vision metadata of its own. A picture whose
++ * statistics are all 0 is black: its block is that of a black picture (the clamp's 2081 and 819). */
+ bool dvbridge_hdr10plus_level1(const AVDynamicHDRPlus *metadata, struct dvbridge_hdr10plus_l1 *l1);
+ 
+ /* Whether a picture's HDR10+ metadata are of the scene of the one before, as hdr10plus_tool tells its scenes:

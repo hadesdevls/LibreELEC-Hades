@@ -195,6 +195,18 @@ MUTANTS = [
      [('  p[26] = static_cast<uint8_t>(overlay ? (p[26] | 0x80) : (p[26] & ~0x80));',
        '  (void)overlay;\n  p[26] = static_cast<uint8_t>(p[26] & ~0x80);')],
      'gap', '1', 'the graphics overlay flag (PB27) is never set'),
+    # ------------------------------------------------------------------ the level 1 block of HDR10+ (hdr10plus_l1_test.c)
+    ('h10l1-max-from-maxscl', D + 'dvbridge_hdr10plus.c',
+     [('    l1->max_measured = code12(es[k - 1]);\n', '    l1->max_measured = code12(pq_from_linear(peak));\n')],
+     'h10l1', '3', 'the level 1 maximum is PQ of the highest MaxSCL only: 0 where every MaxSCL is 0 (not given), sent '
+     'as 100 cd/m2 whatever the picture'),
+    ('h10l1-no-refusal', D + 'dvbridge_hdr10plus.c',
+     [('    if (!(vs[k - 1] > 0) && average > 0)\n        return false;\n', '')],
+     'h10l1', '1', 'a picture with light and no brightest gets the block of a black picture, and is not measured'),
+    ('h10l1-black-refused', D + 'dvbridge_hdr10plus.c',
+     [('    if (!(vs[k - 1] > 0) && average > 0)\n', '    if (!(vs[k - 1] > 0))\n')],
+     'h10l1', '2', 'a black picture (every statistic 0) makes no block: without the measurement, a fade to black goes '
+     'out as repeated metadata'),
     # ------------------------------------------------------------------ pass 2 of the source transport (rows_test.c)
     ('rows-odd-rounding', D + 'dvbridge_source.c',
      [('    "    a1 = (a1 + (1 << (chroma_shift - 1))) >> chroma_shift;\\n"',

@@ -10,7 +10,8 @@
 #   serializer  the metadata serializer (serializer_test.c): its checks, and the payload of every frame against
 #               ref/meta/serializer-bytes.txt
 #   hdr10plus   the HDR10+ InfoFrame of a picture, the pictures without metadata, what the display is sent
-#               (hdr10plus_vsif_test.cpp, hdr10plus_test.cpp, hdr10plus_gap_test.cpp)
+#               (hdr10plus_vsif_test.cpp, hdr10plus_test.cpp, hdr10plus_gap_test.cpp); the brightest of the level 1
+#               block that HDR10+ sent as Dolby Vision makes (hdr10plus_l1_test.c)
 #   rows        pass 2 of the source transport against the integer filter on the CPU (rows_test.c)
 #   pack        the pack keeps the GL state and writes the bytes of ref/meta/pack.hashes (pack_state_test.c)
 #   synth81     a synthetic profile 8.1 stream with level 5 and no level 1 through FFmpeg and the serializer (issue #36)
@@ -144,6 +145,16 @@ bcxx() {
 }
 cxx_run() { bcxx "$1" "$2" "$K" && "$2"; }
 cxx_mut() { $MUT make "$SPEC" "$1" "$K" "$3/m" && bcxx "$2" "$3/m-bin" "$K" "$3/m" && "$3/m-bin"; }
+# l1_build <output> <tree root>: hdr10plus_l1_test.c with dvbridge_hdr10plus.c of that tree (the test with -Werror)
+l1_build() {
+  local S=$2/tools/dvbridge F="-std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer"
+  # shellcheck disable=SC2086
+  gcc $F -I"$S" -isystem "$FF/include" -c "$S/dvbridge_hdr10plus.c" -o "$1.module.o" &&
+    gcc $F -Werror -I"$S" -isystem "$FF/include" -o "$1" "$T/hdr10plus_l1_test.c" "$1.module.o" "$FF/lib/libavutil.a" \
+      -lm -lpthread || { echo "BUILD FAILED h10l1"; return 1; }
+}
+l1_run() { l1_build "$1" "$K" && "$1"; }
+l1_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && l1_build "$2/m-bin" "$2/m" && "$2/m-bin"; }
 stage_hdr10plus() {
   setup
   local O=$RG_W/h10 t L v m
@@ -159,6 +170,16 @@ stage_hdr10plus() {
       rg_log "$L" cxx_mut "$m" "$T/${t#*:}.cpp" "$O"
       mitem "mutant-$m" "$L" "$(wanted "$SPEC" "$m")"
     done
+  done
+  # the brightest of the level 1 block (dvbridge_hdr10plus_level1()); the mutants of the test "h10l1" in mut_meta.py
+  L=$RG_W/logs/h10l1.log
+  rg_log "$L" l1_run "$O/h10l1"
+  v=$(rg_pass "$L" '^[1-9][0-9]* checks, 0 failed')
+  rg_item h10l1 "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(mutants "$SPEC" h10l1); do
+    L=$RG_W/logs/mut-$m.log
+    rg_log "$L" l1_mut "$m" "$O"
+    mitem "mutant-$m" "$L" "$(wanted "$SPEC" "$m")"
   done
   rg_rm "$O/m"
 }
