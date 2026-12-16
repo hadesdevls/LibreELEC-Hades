@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 18:05:32 +0000
+Subject: [PATCH] [AudioEngine] Read nothing of an ELD past its length
+
+CAEELDParser::Parse() is given the ELD and its length, as the ALSA
+control reports it, but it read the 20 bytes of the fixed part, the
+monitor name and the short audio descriptors without looking at that
+length. A short or damaged ELD from a driver made it read past the end
+of the buffer.
+
+It now reads nothing of an ELD shorter than its fixed part, takes the
+monitor name only where it fits, and takes the descriptors through
+AE::PCM::SadsOfEld(), only where all of them fit after a name of 16
+bytes at most, as the other readers of the ELD in the tree already do.
+std::isspace() now gets the name's bytes as unsigned char. A
+well-formed ELD gives the same result as before.
+---
+ xbmc/cores/AudioEngine/Utils/AEELDParser.cpp | 21 +++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEELDParser.cpp b/xbmc/cores/AudioEngine/Utils/AEELDParser.cpp
+index edf861208e09c2b37ccabc79d58f3ae5b7656812..b3f87ef57d499273fbde180447dd3421accfb312 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEELDParser.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEELDParser.cpp
+@@ -13,6 +13,7 @@
+ #include "utils/EndianSwap.h"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <functional>
+ #include <stdio.h>
+ #include <string.h>
+@@ -75,6 +76,13 @@ typedef struct
+ 
+ void CAEELDParser::Parse(const uint8_t *data, size_t length, CAEDeviceInfo& info)
+ {
++  // Hades: nothing is read past the length of the ELD (the size that the ALSA control gives). Its
++  // fixed part is 20 bytes, then the monitor name, then the short audio descriptors: an ELD shorter
++  // than the fixed part is not read at all, and a name or descriptors that do not fit in it are
++  // left out, as the other readers of the ELD do (IdentityOfEld(), AE::PCM::SadsOfEld())
++  if (!data || length < 20)
++    return;
++
+   ELDHeader header;
+   header.eld_ver = (data[0 ] & 0xF8) >> 3;
+   if (header.eld_ver != ELD_VER_CEA_816D && header.eld_ver != ELD_VER_PARTIAL)
+@@ -113,11 +121,12 @@ void CAEELDParser::Parse(const uint8_t *data, size_t length, CAEDeviceInfo& info
+   }
+ 
+   info.m_displayNameExtra = header.mfg_name;
+-  if (header.monitor_name_length <= 16)
++  if (header.monitor_name_length <= 16 && size_t{20} + header.monitor_name_length <= length)
+   {
+     header.monitor_name.assign((const char *)(data + 20), header.monitor_name_length);
++    // (std::isspace() takes the value of an unsigned char: a byte above 127 of the name is no space)
+     header.monitor_name.erase(std::find_if(header.monitor_name.rbegin(), header.monitor_name.rend(),
+-                                           [](char c) { return !std::isspace(c); })
++                                           [](unsigned char c) { return !std::isspace(c); })
+                                   .base(),
+                               header.monitor_name.end());
+     if (!header.monitor_name.empty())
+@@ -184,10 +193,12 @@ void CAEELDParser::Parse(const uint8_t *data, size_t length, CAEDeviceInfo& info
+   info.m_maxPcmBits = audio.pcmBits;
+   info.m_maxPcmRates = audio.pcmRates;
+ 
+-  const uint8_t *sad = data + 20 + header.monitor_name_length;
+-  for(uint8_t i = 0; i < header.sad_count; ++i)
++  // Hades: the descriptors only where all of them fit in the ELD, after a name of 16 bytes at most
++  size_t sadCount = 0;
++  const uint8_t* sad = AE::PCM::SadsOfEld(data, length, sadCount);
++  for (size_t i = 0; sad && i < sadCount; ++i)
+   {
+-    uint8_t offset = i * 3;
++    const size_t offset = i * 3;
+     uint8_t formatCode   = (sad[offset + 0] >> 3) & 0xF;
+     //uint8_t channelCount = (sad[offset + 0] & 0x7) + 1;
+     //uint8_t sampleRates  =  sad[offset + 1];
