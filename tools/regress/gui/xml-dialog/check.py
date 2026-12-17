@@ -11,9 +11,11 @@ if len(sys.argv) != 2:
 log = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 steps = re.findall(r"Dialog test: ([^\r\n]*)", log)
 expected = ["begin", "empty focus", "getControl", "wrapped", "filled 400",
-            "wrapped by focus", "removed controls"]
+            "wrapped by focus", "removed controls", "16 distinct windows"]
 if not re.search(r"Control 2000 in window \d+ .*a list without items yet", log):
     sys.exit("FAIL: empty list did not receive a focus request")
+if "trying to add a second window with id" in log:
+    sys.exit("FAIL: duplicate window ID")
 if "no pass of the interface loop" in log:
     sys.exit("FAIL: stalled GUI after " + repr(steps[-1:]))
 if steps[:len(expected)] != expected or len(steps) != len(expected) + 2 or steps[-1] != "PASS":

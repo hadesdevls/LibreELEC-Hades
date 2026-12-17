@@ -40,6 +40,64 @@ def service(index):
         started.set()
 
 
+def concurrent_windows():
+    # Keep the objects on their creating threads. A duplicate ID would leave
+    # at least one marker unreachable through the window manager.
+    workers = 2
+    count = 8
+    barrier = threading.Barrier(workers, timeout=6)
+    ready = [threading.Event() for _ in range(workers)]
+    release = threading.Event()
+    key = "dialog.test.marker"
+
+    def create(index):
+        live = []
+        try:
+            for number in range(count):
+                barrier.wait()
+                kind = (xbmcgui.WindowXMLDialog, xbmcgui.WindowXML,
+                        xbmcgui.WindowDialog, xbmcgui.Window)[number % 4]
+                args = ("Results.xml", ROOT, "Default", "1080i") if number % 4 < 2 else ()
+                window = kind(*args)
+                window.setProperty(key, "%d:%d" % (index, number))
+                live.append(window)
+            ready[index].set()
+            require(release.wait(8), "window inspection timed out")
+        except Exception:
+            failures.append(traceback.format_exc())
+            ready[index].set()
+        finally:
+            live.clear()
+
+    threads = [threading.Thread(target=create, args=(index,)) for index in range(workers)]
+    for thread in threads:
+        thread.start()
+    try:
+        require(all(event.wait(8) for event in ready), "window construction timed out")
+        require(not failures, "construction failed")
+        expected = {"%d:%d" % (i, n) for i in range(workers) for n in range(count)}
+        found = []
+        for wid in range(13000, 13100):
+            try:
+                marker = xbmcgui.Window(wid).getProperty(key)
+            except RuntimeError as error:
+                if "Window id does not exist" not in str(error):
+                    raise
+                continue
+            if marker:
+                found.append(marker)
+                if len(found) == len(expected):
+                    break
+        require(len(found) == len(expected) and set(found) == expected, "window ID collision")
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(3)
+        require(not any(thread.is_alive() for thread in threads), "window thread did not stop")
+    require(not failures, "window retirement failed")
+    mark("16 distinct windows")
+
+
 class Results(xbmcgui.WindowXMLDialog):
     passed = False
 
@@ -114,6 +172,7 @@ def run():
         dialog.doModal()
         require(dialog.passed, "dialog checks failed")
         del dialog
+        concurrent_windows()
     finally:
         done.set()
         for thread in threads:

@@ -1,0 +1,228 @@
+From 867f7169e74e55ba7df946c34275f0aa7af8b201 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:56:56 +0000
+Subject: [PATCH] [python] Publish window callbacks after construction
+
+The window manager can query IsDialog while the derived window
+or its Python director is still being constructed. Wait to forward
+virtual calls until the wrapper has registered the finished object.
+Also enable forwarding when a native caller shows a window.
+
+Keep the graphics lock from the selection of an XML window ID until
+the initialized interceptor has been added. Release the interpreter
+lock before waiting for the graphics lock in both dialog constructors.
+---
+ xbmc/interfaces/legacy/Window.cpp            |  1 +
+ xbmc/interfaces/legacy/Window.h              | 15 +++++++++++
+ xbmc/interfaces/legacy/WindowDialog.cpp      |  1 +
+ xbmc/interfaces/legacy/WindowDialogMixin.cpp |  1 +
+ xbmc/interfaces/legacy/WindowInterceptor.h   | 11 +++++++--
+ xbmc/interfaces/legacy/WindowXML.cpp         | 26 +++++++++-----------
+ xbmc/interfaces/legacy/WindowXML.h           |  6 -----
+ xbmc/interfaces/swig/AddonModuleXbmcgui.i    | 15 +++++++++++
+ 8 files changed, 54 insertions(+), 22 deletions(-)
+
+diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
+index 17b4a0a..521ba91 100644
+--- a/xbmc/interfaces/legacy/Window.cpp
++++ b/xbmc/interfaces/legacy/Window.cpp
+@@ -514,6 +514,7 @@ namespace XBMCAddon
+     void Window::show()
+     {
+       XBMC_TRACE;
++      EnableCallbacks();
+       DelayedCallGuard dcguard(languageHook);
+       popActiveWindowId();
+ 
+diff --git a/xbmc/interfaces/legacy/Window.h b/xbmc/interfaces/legacy/Window.h
+index 82b2859..4c9973a 100644
+--- a/xbmc/interfaces/legacy/Window.h
++++ b/xbmc/interfaces/legacy/Window.h
+@@ -13,6 +13,7 @@
+ #include "Control.h"
+ #include "swighelper.h"
+ 
++#include <atomic>
+ #include <limits.h>
+ #include <mutex>
+ #include <optional>
+@@ -188,6 +189,9 @@ namespace XBMCAddon
+     {
+       friend class WindowDialogMixin;
+       bool isDisposed = false;
++#ifndef SWIG
++      std::atomic<bool> m_callbacksReady{false};
++#endif
+ 
+       void doAddControl(Control* pControl, CCriticalSection* gcontext, bool wait);
+       void doRemoveControl(Control* pControl, bool wait);
+@@ -278,6 +282,17 @@ namespace XBMCAddon
+       }
+       SWIGHIDDENVIRTUAL void    dispose();
+ 
++      //! The bindings call this once the most derived window and its wrapper are constructed.
++      void EnableCallbacks() noexcept
++      {
++        m_callbacksReady.store(true, std::memory_order_release);
++      }
++
++      bool CallbacksReady() const noexcept
++      {
++        return m_callbacksReady.load(std::memory_order_acquire);
++      }
++
+       /**
+        * This is called from the InterceptorBase destructor to prevent further
+        * use of the interceptor from the window.
+diff --git a/xbmc/interfaces/legacy/WindowDialog.cpp b/xbmc/interfaces/legacy/WindowDialog.cpp
+index 83519c1..d7cf60f 100644
+--- a/xbmc/interfaces/legacy/WindowDialog.cpp
++++ b/xbmc/interfaces/legacy/WindowDialog.cpp
+@@ -24,6 +24,7 @@ namespace XBMCAddon
+     WindowDialog::WindowDialog() :
+       Window(true), WindowDialogMixin(this)
+     {
++      DelayedCallGuard delay(languageHook);
+       std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+       InterceptorBase* interceptor = new Interceptor<CGUIWindow>("CGUIWindow", this, getNextAvailableWindowId());
+       // set the render order to the dialog's default because this dialog is mapped to CGUIWindow instead of CGUIDialog
+diff --git a/xbmc/interfaces/legacy/WindowDialogMixin.cpp b/xbmc/interfaces/legacy/WindowDialogMixin.cpp
+index e2d7847..a0a7a8a 100644
+--- a/xbmc/interfaces/legacy/WindowDialogMixin.cpp
++++ b/xbmc/interfaces/legacy/WindowDialogMixin.cpp
+@@ -23,6 +23,7 @@ namespace XBMCAddon
+     void WindowDialogMixin::show()
+     {
+       XBMC_TRACE;
++      w->EnableCallbacks();
+       CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_PYTHON_DIALOG, HACK_CUSTOM_ACTION_OPENING,
+                                                  0, static_cast<void*>(w->window->get()));
+     }
+diff --git a/xbmc/interfaces/legacy/WindowInterceptor.h b/xbmc/interfaces/legacy/WindowInterceptor.h
+index 4890150..4f5fb74 100644
+--- a/xbmc/interfaces/legacy/WindowInterceptor.h
++++ b/xbmc/interfaces/legacy/WindowInterceptor.h
+@@ -47,6 +47,13 @@ namespace XBMCAddon
+        *  to the Addon API side.
+        */
+       static bool up() { bool ret = ((upcallTls) != NULL); upcallTls = NULL; return ret; }
++
++      // The manager can enumerate the new window before its subclass has
++      // finished construction. Only forward to the bridge after publication.
++      bool callbacksReady() const
++      {
++        return window.isNotNull() && window->CallbacksReady();
++      }
+     public:
+ 
+       virtual ~InterceptorBase() { if (window.isNotNull()) { window->interceptorClear(); } }
+@@ -97,8 +104,8 @@ namespace XBMCAddon
+      *  overloaded -> operator.
+      */
+ 
+-#define checkedb(methcall) ( window.isNotNull() ? window-> methcall : false )
+-#define checkedv(methcall) { if (window.isNotNull()) window-> methcall ; }
++#define checkedb(methcall) ( callbacksReady() ? window-> methcall : false )
++#define checkedv(methcall) { if (callbacksReady()) window-> methcall ; }
+ 
+     template <class P /* extends CGUIWindow*/> class Interceptor :
+       public P, public InterceptorBase
+diff --git a/xbmc/interfaces/legacy/WindowXML.cpp b/xbmc/interfaces/legacy/WindowXML.cpp
+index 7a61730..d8a5099 100644
+--- a/xbmc/interfaces/legacy/WindowXML.cpp
++++ b/xbmc/interfaces/legacy/WindowXML.cpp
+@@ -46,8 +46,8 @@ namespace XBMCAddon
+      *  add behavior for a few more virtual functions that were unnecessary
+      *  in the Window or WindowDialog.
+      */
+-#define checkedb(methcall) ( window.isNotNull() ? xwin-> methcall : false )
+-#define checkedv(methcall) { if (window.isNotNull()) xwin-> methcall ; }
++#define checkedb(methcall) ( callbacksReady() ? xwin-> methcall : false )
++#define checkedv(methcall) { if (callbacksReady()) xwin-> methcall ; }
+ 
+ 
+     //! @todo This should be done with template specialization
+@@ -75,13 +75,13 @@ namespace XBMCAddon
+     protected:
+       // CGUIWindow
+       bool LoadXML(const std::string &strPath, const std::string &strPathLower) override
+-      { XBMC_TRACE; return up() ? CGUIMediaWindow::LoadXML(strPath,strPathLower) : xwin->LoadXML(strPath,strPathLower); }
++      { XBMC_TRACE; return up() ? CGUIMediaWindow::LoadXML(strPath,strPathLower) : checkedb(LoadXML(strPath, strPathLower)); }
+ 
+       // CGUIMediaWindow
+       void GetContextButtons(int itemNumber, CContextButtons &buttons) override
+-      { XBMC_TRACE; if (up()) CGUIMediaWindow::GetContextButtons(itemNumber,buttons); else xwin->GetContextButtons(itemNumber,buttons); }
++      { XBMC_TRACE; if (up()) CGUIMediaWindow::GetContextButtons(itemNumber,buttons); else checkedv(GetContextButtons(itemNumber, buttons)); }
+       bool Update(const std::string &strPath, bool) override
+-      { XBMC_TRACE; return up() ? CGUIMediaWindow::Update(strPath) : xwin->Update(strPath); }
++      { XBMC_TRACE; return up() ? CGUIMediaWindow::Update(strPath) : checkedb(Update(strPath)); }
+       void SetupShares() override { XBMC_TRACE; if(up()) CGUIMediaWindow::SetupShares(); else checkedv(SetupShares()); }
+ 
+       friend class WindowXML;
+@@ -145,16 +145,14 @@ namespace XBMCAddon
+       m_scriptPath = scriptPath;
+ //      sXMLFileName = strSkinPath;
+ 
+-      interceptor = new WindowXMLInterceptor(this, lockingGetNextAvailableWindowId(),strSkinPath.c_str());
+-      setWindow(interceptor);
+-      interceptor->SetCoordsRes(res);
+-    }
+-
+-    int WindowXML::lockingGetNextAvailableWindowId()
+-    {
+-      XBMC_TRACE;
++      // Reserve the ID and initialize the interceptor before adding it to
++      // the manager, in one critical section. The wrapper enables callbacks
++      // after the most derived window is constructed.
++      DelayedCallGuard delay(languageHook);
+       std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+-      return getNextAvailableWindowId();
++      interceptor = new WindowXMLInterceptor(this, getNextAvailableWindowId(), strSkinPath.c_str());
++      interceptor->SetCoordsRes(res);
++      setWindow(interceptor);
+     }
+ 
+     void WindowXML::addItem(const Alternative<String, const ListItem*>& item, int position)
+diff --git a/xbmc/interfaces/legacy/WindowXML.h b/xbmc/interfaces/legacy/WindowXML.h
+index 349b0a0..c194151 100644
+--- a/xbmc/interfaces/legacy/WindowXML.h
++++ b/xbmc/interfaces/legacy/WindowXML.h
+@@ -93,12 +93,6 @@ namespace XBMCAddon
+ 
+     protected:
+ #ifndef SWIG
+-      /**
+-       * This helper retrieves the next available id. It is doesn't
+-       *  assume that the global lock is already being held.
+-       */
+-      static int lockingGetNextAvailableWindowId();
+-
+       WindowXMLInterceptor* interceptor;
+ #endif
+ 
+diff --git a/xbmc/interfaces/swig/AddonModuleXbmcgui.i b/xbmc/interfaces/swig/AddonModuleXbmcgui.i
+index f305d16..8384fb6 100644
+--- a/xbmc/interfaces/swig/AddonModuleXbmcgui.i
++++ b/xbmc/interfaces/swig/AddonModuleXbmcgui.i
+@@ -51,6 +51,21 @@ KODI_REGISTER_TYPE(XBMCAddon::xbmcgui::ControlSpin)
+ KODI_REGISTER_TYPE(XBMCAddon::xbmcgui::ControlTextBox)
+ KODI_REGISTER_TYPE(XBMCAddon::xbmcgui::ControlVideoWindow)
+ 
++// The manager can see the interceptor during construction. Only let it
++// forward virtual calls after the director and its wrapper are ready.
++%{
++static void KodiSwig_acquireWindow(XBMCAddon::xbmcgui::Window* window)
++{
++  KodiSwig_acquire(window);
++  if (window)
++    window->EnableCallbacks();
++}
++%}
++%feature("ref") XBMCAddon::xbmcgui::Window          "KodiSwig_acquireWindow($this);"
++%feature("ref") XBMCAddon::xbmcgui::WindowDialog    "KodiSwig_acquireWindow($this);"
++%feature("ref") XBMCAddon::xbmcgui::WindowXML       "KodiSwig_acquireWindow($this);"
++%feature("ref") XBMCAddon::xbmcgui::WindowXMLDialog "KodiSwig_acquireWindow($this);"
++
+ // Window subclasses dispose() before Release; see kodi_addonclass.i
+ %feature("unref") XBMCAddon::xbmcgui::Window          "KodiSwig_releaseWindow($this);"
+ %feature("unref") XBMCAddon::xbmcgui::WindowDialog    "KodiSwig_releaseWindow($this);"

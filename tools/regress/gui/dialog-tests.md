@@ -21,7 +21,15 @@ With the regression the script stops at the first lookup of the empty
 list. With the fix, two services make GUI calls while the script adds
 400 items. The script checks the focused item list, looks up a second
 list by focus first, adds and removes controls individually and in a
-batch, and waits for a final GUI command.
+batch, and waits for a final GUI command. Two more threads each create
+two instances of each of the four window classes. With all 16 windows
+alive, the script checks their distinct properties by ID through the
+window manager. No window is released until that inspection finishes.
+
+For concurrency diagnostics, use a Kodi build with ThreadSanitizer and
+inspect the reports after the script exits. Check for calls to the window
+during construction and for an object mutex held across a call that takes
+the frame move guard. A script result alone cannot detect either problem.
 
 ## Stall watcher
 
