@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:30:03 +0000
+Subject: [PATCH] [Hades][Video] Reconfigure HDR output when the SDR choice
+ changes
+
+A switch from adapted HDR10 to SDR uses the same mapping pass with a
+different target. Rebuild its output in either direction. Compare the
+picture's per-video choice as well so switching still works with a
+tone mapper that uses neither pass.
+
+Fixes: 20dd0a8d3b12 ("DVBridge: "As SDR" and HLG choices in a video's output")
+Fixes: c7d808cf9b23 ("GBM: player adapts HDR10 and HDR10+ (videoscreen.hadeshdr10adapt)")
+---
+ xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp    | 5 +++++
+ xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp | 6 +++++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index 322de5813eee630b132de26ceabc6b81c583dbb8..257b91f18984031c5fe714cc18dedd1993d5ffcd 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -142,5 +142,10 @@ bool VideoPicture::IsSameParams(const VideoPicture& pic) const
+          this->crop == pic.crop && this->stereoMode == pic.stereoMode &&
+          this->color_primaries == pic.color_primaries &&
+          this->color_transfer == pic.color_transfer && this->hdrType == pic.hdrType &&
++#ifdef HAVE_DVBRIDGE
++         // A new choice for the same stream can change HDR signaling even
++         // when neither picture needs a mapping pass in the renderer.
++         this->hdrAsSdrChosen == pic.hdrAsSdrChosen &&
++#endif
+          CompareDisplayMetadata(pic);
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 2b9bb2f764d8652cb7c57cc19b78bac295023f28..4322a2818443fd7e6dc185d4ce2469f7412051eb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1078,8 +1078,12 @@ bool CLinuxRendererGLES::DVBridgeConfigChanged(const VideoPicture& picture) cons
+   // by the bridge: the method of the video, the output, or a failure)
+   if (!m_dvRequested)
+     return WantsDVBridge(picture) || WantsDVConversion(picture) != m_dvConvert ||
++           // The same pass can produce SDR or adapted HDR10. Its target
++           // selects both the mapping and the signal sent to the display.
+            (!m_dvConvert &&
+-            (WantsPlainMapping(picture) || WantsHdr10Adapt(picture)) != m_plainMap) ||
++            (m_plainMap && !m_plainAdapt
++                 ? !WantsPlainMapping(picture)
++                 : WantsPlainMapping(picture) || WantsHdr10Adapt(picture) != m_plainMap)) ||
+            (m_dvConvert && picture.doviConvertSdr != m_dvConvertSdr) ||
+            (m_dvConvert && !m_dvConvertDescribed && picture.doviMetadata.Data() != nullptr) ||
+            // (Hades: and when the knee of the BT.2390 curve of a mapping to SDR is no longer the
