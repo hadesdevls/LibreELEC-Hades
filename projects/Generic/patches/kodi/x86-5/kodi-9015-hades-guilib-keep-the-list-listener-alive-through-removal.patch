@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:24:59 +0000
+Subject: [PATCH] [Hades][guilib] Keep the list listener alive through removal
+
+The announcement thread can dispatch a virtual call as a skin
+unloads its lists. Registering the subscriber itself exposes it
+while its derived classes are still being constructed or destroyed.
+Waiting in the base destructor is too late for that virtual call.
+
+Register a dedicated member after it is constructed. It remains
+intact until removal has waited for the last call. Keep callbacks
+outside the provider locks and retain the per-source event filters.
+---
+ .../listproviders/DirectoryProvider.cpp       | 46 +++++++++++++------
+ 1 file changed, 33 insertions(+), 13 deletions(-)
+
+diff --git a/xbmc/guilib/listproviders/DirectoryProvider.cpp b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+index b17084c39797533b4adfeae85c7ff0d413b0b65b..bc799993184ac3f9dc4f04a4904f9a617a9a15d3 100644
+--- a/xbmc/guilib/listproviders/DirectoryProvider.cpp
++++ b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+@@ -58,28 +58,23 @@ using namespace KODI::MESSAGING;
+ using namespace KODI::UTILS::GUILIB;
+ using namespace PVR;
+ 
+-class CDirectoryProvider::CSubscriber : public ANNOUNCEMENT::IAnnouncer
++namespace
++{
++// The manager can still be calling Announce when a skin drops a list. Keep the
++// registered object alive, with a stable vtable, until RemoveAnnouncer returns.
++class CDirectoryAnnouncer final : public ANNOUNCEMENT::IAnnouncer
+ {
+ public:
+-  explicit CSubscriber(ISubscriberCallback& invalidate) : m_callback(invalidate)
+-  {
+-    CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
+-        this, ANNOUNCEMENT::VideoLibrary | ANNOUNCEMENT::AudioLibrary | ANNOUNCEMENT::Player |
+-                  ANNOUNCEMENT::GUI);
+-  }
+-  ~CSubscriber() override { CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this); }
++  using Topic = ISubscriberCallback::Topic;
+ 
+-  virtual bool IsReadyToUse() const { return true; }
++  explicit CDirectoryAnnouncer(ISubscriberCallback& callback) : m_callback(callback) {}
+ 
+-protected:
+   bool OnEventPublished(Topic topic = Topic::UNSPECIFIED)
+   {
+     return m_callback.OnEventPublished(topic);
+   }
+ 
+ private:
+-  CSubscriber() = delete;
+-
+   // IAnnouncer implementation
+   void Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+                 const std::string& sender,
+@@ -111,9 +106,34 @@ private:
+     }
+   }
+ 
+-  CCriticalSection m_critSection;
+   ISubscriberCallback& m_callback;
+ };
++} // namespace
++
++class CDirectoryProvider::CSubscriber
++{
++public:
++  explicit CSubscriber(ISubscriberCallback& invalidate) : m_announcer(invalidate)
++  {
++    CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
++        &m_announcer, ANNOUNCEMENT::VideoLibrary | ANNOUNCEMENT::AudioLibrary |
++                          ANNOUNCEMENT::Player | ANNOUNCEMENT::GUI);
++  }
++  CSubscriber(const CSubscriber&) = delete;
++  CSubscriber& operator=(const CSubscriber&) = delete;
++  virtual ~CSubscriber()
++  {
++    CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(&m_announcer);
++  }
++
++  virtual bool IsReadyToUse() const { return true; }
++
++protected:
++  void OnEventPublished() { m_announcer.OnEventPublished(); }
++
++private:
++  CDirectoryAnnouncer m_announcer;
++};
+ 
+ namespace
+ {
