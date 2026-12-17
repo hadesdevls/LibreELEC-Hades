@@ -50,3 +50,17 @@ python3 -I stall/verify.py "$out/full.log"
 The test first keeps the interface moving. It then pauses it with two
 other threads waiting on the same mutex. The verifier checks the thread
 IDs and call sites, and rejects incomplete reports and false alarms.
+
+## Home menu during startup
+
+Use another fresh offline guest with Estuary, the home screen active
+and playback stopped. Copy the home-rows directory to /storage and run
+`kodi-send --action='RunScript(/storage/home-rows/default.py)'`.
+Collect the guest log on completion or after 30 seconds. Run
+`python3 -I home-rows/check.py /path/to/kodi.log` on the host.
+
+A service queries the active window while another thread publishes
+20 properties and looks up the main menu on successive frames. Each
+lookup checks both a fresh wrapper and an already cached control. The
+script must finish without a stall. This exercises Kodi's home controls
+without requiring a third-party skin.
