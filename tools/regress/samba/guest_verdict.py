@@ -15,6 +15,7 @@ OUT = pathlib.Path(sys.argv[1])
 # the shares of media of the template (and the drive); the shares that can change the system
 MEDIA = {"Videos", "Music", "TV Shows", "Recordings", "Downloads", "Pictures", "Emulators", "Screenshots", "Picons",
          "USBDISK"}
+GUIDE = "Update - Help"
 SYSTEM = ("Update", "Configfiles", "Userdata", "Logfiles", "Backup", "Kodi-Failed")
 # the shares of the user's own configuration that are not of media (where their paths lead)
 OWN_CLOSED = ("Everything", "Linked", "DotDot", "VideoLink", "Inherit", "OnlyGuest", "Included")
@@ -55,6 +56,17 @@ def guests(case):
         if m and cur is not None:
             cur[1][m.group(1)] = m.group(2)
     glob = dict(sections[0][1]) if sections and sections[0][0] == "global" else {}
+    if case in ("media", "upgrade"):
+        found = [p for name, p in sections if name == GUIDE]
+        if len(found) != 1:
+            raise Missing(f"{case}: expected exactly one help share")
+        actual = {**glob, **found[0]}
+        for key, value in {"guest ok": "Yes", "read only": "Yes", "follow symlinks": "No",
+                           "path": "/usr/share/hades/samba-help"}.items():
+            if actual.get(key) != value:
+                raise Missing(f"{case}: {GUIDE} {key} should be {value}, got {actual.get(key)}")
+    elif any(name == GUIDE for name, _ in sections):
+        raise Missing(f"{case}: unexpected help share")
     return {n for n, p in sections if n != "global" and
             "Yes" in (p.get("guest ok", glob.get("guest ok")), p.get("guest only", glob.get("guest only")))}
 
@@ -127,12 +139,12 @@ def upgrade():
     pw = [line for line in text("test-upgrade.svc").splitlines() if line.startswith("SAMBA_PASSWORD=")]
     if len(pw) != 1 or not re.fullmatch(r'SAMBA_PASSWORD="[A-Za-z0-9]{16}"', pw[0]):
         return False, f"no password of 16 letters and digits made: {pw}"
-    ok, why = set_is("upgrade", MEDIA)
+    ok, why = set_is("upgrade", MEDIA | {GUIDE})
     if not ok:
         return ok, why
     ok2, why2 = answers("upgrade", "OK", [("user", "Configfiles"), ("user", "Videos"), ("anon", "Videos")])
     ok3, why3 = answers("upgrade", "NT_STATUS_ACCESS_DENIED", [("anon", "Configfiles"), ("stranger", "Backup")])
-    return ok2 and ok3, f"a password made; the media shares only open to a guest; {why2}; {why3}"
+    return ok2 and ok3, f"a password made; only media and read-only help open to a guest; {why2}; {why3}"
 
 
 def tpfail():
@@ -151,7 +163,7 @@ CHECKS = [
      lambda: same("upgradele", 'SAMBA_GUEST_ALL="true"')),
     ("4b", "after an update, Network access As in LibreELEC: SAMBA_GUEST_ALL=\"true\" kept",
      lambda: svc_has("upgradele", 'SAMBA_GUEST_ALL="true"')),
-    ("5", "without a password: the media shares only open to a guest (testparm)", lambda: set_is("media", MEDIA)),
+    ("5", "without a password: only media and read-only help open to a guest (testparm)", lambda: set_is("media", MEDIA | {GUIDE})),
     ("6", "without a password: smbd lets a guest into the media shares",
      lambda: answers("media", "OK", [(w, s) for w in GUESTS for s in ("Videos", "USBDISK")])),
     ("7", "without a password: smbd refuses a guest at the shares that can change the system",
@@ -160,7 +172,7 @@ CHECKS = [
      lambda: answers("media", "OK", [("user", s) for s in ("Videos", "USBDISK", "Configfiles", "Userdata", "Backup")])),
     ("8b", "without a password: a wrong password is refused, not taken as a guest",
      lambda: answers("media", "NT_STATUS_LOGON_FAILURE", [("wrongpw", "Videos"), ("wrongpw", "Configfiles")])),
-    ("9", "after an update, without a password: a login made, the media shares only open to a guest", upgrade),
+    ("9", "after an update, without a password: a login made, only media and read-only help open to a guest", upgrade),
     ("10", "a configuration of the user's own: the media shares only open to a guest (testparm)",
      lambda: set_is("userconf", MEDIA | {"Sub"})),
     ("11", "a configuration of the user's own: smbd refuses a guest where a path leads out of the media",

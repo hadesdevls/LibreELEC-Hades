@@ -195,6 +195,14 @@ if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; th
   # fixup synonyms
   sed -i 's/browsable/browseable/g; s/writable/writeable/g' ${SMB_TMP}
 
+  # An immutable guide next to Update in the stock media-only view. Reserve
+  # its name before adding drives. Never merge it into a custom share.
+  guide=
+  if [ "$SMB_USERCONF_IS_VALID" = no ] && [ "$SAMBA_SECURE" = false ] &&
+     [ "$SAMBA_GUEST_ALL" = false ]; then
+    guide="update - help"
+  fi
+
   # handle external drives
   # Hades: the folder of a drive under /media is named after its label, which whoever made the drive
   # chose. The name and the path are written with printf: echo -e turned a backslash sequence of a
@@ -216,7 +224,7 @@ if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; th
         taken="$(sed -n -e 's/^[[:space:]]*\[\([^]]*\)\].*/\1/p' ${SMB_TMP} | tr 'A-Z' 'a-z')"
         n=1
         try="${share}"
-        while printf '%s\nglobal\nglobals\nhomes\nprinters\nipc$\n' "${taken}" |
+        while printf '%s\n%s\nglobal\nglobals\nhomes\nprinters\nipc$\n' "${taken}" "$guide" |
               grep -q -x -F -e "$(printf '%s' "${try}" | tr 'A-Z' 'a-z')"; do
           n=$((n + 1))
           try="${share}-${n}"
@@ -278,6 +286,25 @@ if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; th
       if ! close_system_shares ${SMB_TMP}; then
         echo "WARNING: testparm cannot read the configuration of Samba; every share asks for the user and the password"
         SAMBA_SECURE=true
+      elif [ -n "$guide" ]; then
+        # Nothing goes into the user's folders. The guest can read only
+        # the text guides from the read-only system image.
+        cat >> "$SMB_TMP" <<'GUIDE'
+
+[Update]
+  comment = Use the Samba login shown on the TV. See Update - Help.
+
+[Downloads]
+  comment = For the Update folder, see Update - Help.
+
+[Update - Help]
+  comment = Why Update asks for a password
+  path = /usr/share/hades/samba-help
+  browseable = yes
+  guest ok = yes
+  read only = yes
+  follow symlinks = no
+GUIDE
       fi
     fi
     if [ "${SAMBA_SECURE}" = "true" ] ; then

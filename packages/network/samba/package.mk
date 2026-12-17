@@ -180,6 +180,12 @@ post_makeinstall_target() {
     cp ${PKG_DIR}/scripts/samba-config ${INSTALL}/usr/lib/samba
     cp ${PKG_DIR}/scripts/samba-autoshare ${INSTALL}/usr/lib/samba
 
+  if [ "${SAMBA_SERVER}" = "yes" ]; then
+    mkdir -p ${INSTALL}/usr/share/hades/samba-help/Languages
+    cp ${PKG_DIR}/config/samba-help/{README,LEEME}.txt ${INSTALL}/usr/share/hades/samba-help/
+    cp ${PKG_DIR}/config/samba-help/Languages/*.txt ${INSTALL}/usr/share/hades/samba-help/Languages/
+  fi
+
   if find_file_path config/smb.conf; then
     mkdir -p ${INSTALL}/etc/samba
       cp ${FOUND_PATH} ${INSTALL}/etc/samba
