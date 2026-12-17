@@ -451,6 +451,63 @@ int main(void)
     av_free(md);
   }
 
+
+  // Level 10 can give targets one PQ code apart. The nearest two on either
+  // side decide the tie, regardless of the order in which the blocks arrived.
+  {
+    const unsigned targets[][3] = {{2800, 2801, 2802}, {3300, 3301, 3302},
+                                  {2790, 2800, 2802}, {3300, 3302, 3312}};
+    const int permutations[][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2},
+                                   {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    const struct dvbridge_hdr10_mapping m = MappingOf(&hdr);
+    for (int c = 0; c < 4; ++c)
+    {
+      const int below = c % 2 == 0;
+      const int ambiguous = c < 2;
+      const int nearest = below ? 2 : 0;
+      const unsigned code = 2176 + nearest * 32;
+      const double share = below ? (3696.0 - Pq12(hdr.peak)) / (3696.0 - targets[c][nearest]) : 1.0;
+      const double expected = ambiguous ? 0.0 : share * (code - 2048.0) / 4095.0;
+      for (int p = 0; p < 6; ++p)
+      {
+        struct Scene s = {"order", 3388, 1227, 3696, 1, 3, {{0}}, 0};
+        for (int j = 0; j < 3; ++j)
+        {
+          const int part = permutations[p][j];
+          s.block[j] = (struct Block){20 + part, 2176 + part * 32, targets[c][part]};
+        }
+        size_t len = 0;
+        AVDOVIMetadata* md = Metadata(&s, &len);
+        struct dvbridge_level1 l1 = {0};
+        const int read = md && dvbridge_level1_effective(md, len, &l1);
+        const struct dvbridge_level1 l1_plain = l1;
+        if (read)
+          dvbridge_level1_clip(md, len, &m, &l1);
+        const char* side = below ? "below" : "above";
+        if (ambiguous)
+          snprintf(id, sizeof(id), "same-hdr1000-none-tie-%s-order-%d", side, p);
+        else
+          snprintf(id, sizeof(id), "clip-hdr1000-%s-nearest-order-%d", side, p);
+        snprintf(what, sizeof(what), "targets %u %u %u: %.5f PQ codes, wanted %.5f",
+                 s.block[0].l10, s.block[1].l10, s.block[2].l10,
+                 (double)l1.clip * 4095, expected * 4095);
+        Check(read && fabs(l1.clip - expected) < 2e-7 &&
+                  l1.clip_code[0] == (ambiguous ? 0 : code) && l1.clip_code[1] == 0 &&
+                  fabs(l1.clip_weight[0] - (ambiguous ? 0.0 : share)) < 1e-6 &&
+                  l1.clip_weight[1] == 0.0f, id, what);
+        if (ambiguous)
+        {
+          Make(&m, s.max, s.avg, &l1, &with);
+          Make(&m, s.max, s.avg, &l1_plain, &without);
+          snprintf(id, sizeof(id), "table-same-hdr1000-none-tie-%s-order-%d", side, p);
+          Check(with.max_pq_y == without.max_pq_y && !memcmp(with.lut, without.lut, sizeof(with.lut)),
+                id, "an ambiguous target leaves the tone table byte for byte unchanged");
+        }
+        av_free(md);
+      }
+    }
+  }
+
   // no mapping, no metadata: nothing set, nothing read
   {
     struct dvbridge_level1 l1 = {.clip_code = {7, 7}, .clip_weight = {1.0f, 1.0f}, .clip = 0.5f};

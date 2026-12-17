@@ -1723,11 +1723,11 @@ stage_l1min() {
 # below and the nearest above ((Tu - T) / (Tu - Tb) and (T - Tb) / (Tu - Tb) of the code of each; the source's peak
 # as the top where none
 # is above; the block above whole where none is below), never past 4095, and the table is that of a scene whose
-# brightest is there. Fourteen mutants, each caught by its own checks and no other: codes below 2048 taken, twice the
+# brightest is there. Fifteen mutants, each caught by its own checks and no other: codes below 2048 taken, twice the
 # scale, the block below taken whole, the trims' switch ignored, the mapping not given the clip, the last of two
 # blocks for the target taken, no ceiling, the shares of the blend swapped, the farthest block below or above looked
 # for, a block of a target not known passed over, the first of two blocks of one target taken, the source's peak not
-# compared, the last block with a code of a blend taken alone.
+# compared, the last block with a code of a blend taken alone, or an ambiguous tie depending on block order.
 stage_cliptrim() {
   local K L F O v n o m name ere what
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -1747,10 +1747,11 @@ stage_cliptrim() {
     "last-own;^FAIL: clip-hdr1000-own-first-of-two:;the last of two blocks for the target taken"
     "ceiling;^FAIL: clip-hdr1000-own48-clamp:;no ceiling at 4095"
     "blend-swap;^FAIL: clip-(hdr1000|ll1202)-blend-;the shares of the blend swapped"
-    "farthest-below;^FAIL: (clip|moves)-(hdr1000|ll1202)-below-nearest-;the farthest block below looked for"
-    "farthest-above;^FAIL: (clip|moves)-(hdr1000|sdr100)-above-nearest-;the farthest block above looked for"
+    "farthest-below;^FAIL: ((clip|moves)-(hdr1000|ll1202)-below-nearest-|((table-)?same-hdr1000-none-(below-farther|tie-below-order-[0-5]):));the farthest block below looked for"
+    "farthest-above;^FAIL: ((clip|moves)-(hdr1000|sdr100)-above-nearest-|(table-)?same-hdr1000-none-tie-above-order-[0-5]:);the farthest block above looked for"
     "unknown-ignored;^FAIL: (table-)?same-hdr1000-none-unknown-with-known:;a block of a target not known passed over"
-    "tie-taken;^FAIL: (table-)?same-(hdr1000-none-tie-above|ll1202-none-tie-below):;the first of two blocks of one target taken"
+    "tie-taken;^FAIL: (table-)?same-(hdr1000-none-tie-(above|below)(-order-[0-5])?|ll1202-none-tie-below):;the first of two blocks of one target taken"
+    "order;^FAIL: (table-)?same-hdr1000-none-tie-(above|below)-order-[0-5]:;ties depending on the order of the blocks"
     "blend-one-code;^FAIL: clip-(hdr1000-blend-27-37-both|ll1202-blend-1-37-both):;the last block with a code of a blend taken alone"
     "source-ignored;^FAIL: (table-)?same-(hdr1000-none-(above-at-source|blend-above-source)|ll1202-none-source-1000):;the source's peak not compared"
   )

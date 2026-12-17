@@ -1,0 +1,70 @@
+From 92d2318e222faa1dc04d0e1368ecdfdeb6664e39 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:36:23 +0000
+Subject: [PATCH] [Hades][DVBridge] Resolve clip trim ties after finding the
+ nearest
+
+Three level 8 targets a code apart could leave a different clip
+trim when their order changed. The second block set the tie flag,
+but the third cleared it while becoming the nearest. Remember the
+two nearest targets on each side and resolve ties against those.
+The first block for the display itself still takes precedence.
+
+Fixes: 83bc6d7 ("[Hades][DVBridge] Level 8 clip trim: the scene peak the curve maps from")
+---
+ tools/dvbridge/dvbridge_placebo.c | 23 ++++++++++++++---------
+ 1 file changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index da218ca..9c630d6 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -748,7 +748,8 @@ static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *
+     const unsigned want = dvbridge_trim_pq12(peak);
+     const AVDOVIDmData *own = NULL, *below = NULL, *above = NULL;
+     unsigned below_target = 0, above_target = 0;
+-    bool unknown = false, below_twice = false, above_twice = false;
++    unsigned below_next = 0, above_next = 0;
++    bool unknown = false;
+     for (int i = 0; i < m->num_ext_blocks; ++i) {
+         const AVDOVIDmData *e = av_dovi_get_ext(m, i);
+         if (e->level != 8)
+@@ -763,19 +764,19 @@ static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *
+             if (!own)
+                 own = e;
+         } else if (target < want) {
+-            if (!below || target > below_target + 1) {
++            if (!below || target > below_target) {
+                 below = e;
++                below_next = below_target;
+                 below_target = target;
+-                below_twice = false;
+-            } else if (target + 1 >= below_target) {
+-                below_twice = true;
++            } else if (target > below_next) {
++                below_next = target;
+             }
+-        } else if (!above || target + 1 < above_target) {
++        } else if (!above || target < above_target) {
+             above = e;
++            above_next = above_target;
+             above_target = target;
+-            above_twice = false;
+-        } else if (target <= above_target + 1) {
+-            above_twice = true;
++        } else if (!above_next || target < above_next) {
++            above_next = target;
+         }
+     }
+     if (own) {
+@@ -783,6 +784,10 @@ static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *
+         weight[0] = 1.0;
+         return 1;
+     }
++    /* The second nearest block on each side is enough to detect a tie to
++     * within one PQ code. Compare them only once the nearest is known. */
++    const bool below_twice = below_next && below_target - below_next <= 1;
++    const bool above_twice = above_next && above_next - above_target <= 1;
+     if (unknown || below_twice || above_twice)
+         return 0;
+     const double s = av_dovi_get_color(m)->source_max_pq / 4095.0;
