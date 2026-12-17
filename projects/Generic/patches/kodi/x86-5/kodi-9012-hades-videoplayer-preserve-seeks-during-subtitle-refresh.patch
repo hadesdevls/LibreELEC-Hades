@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:27:07 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Preserve seeks during subtitle refresh
+
+A subtitle reread can take long enough for a time or chapter
+request to arrive. Make the last check and the fallback insertion
+one queue operation without holding its lock across the read.
+
+Protect bookmark state in either queue and while its edition is
+waiting for the corresponding seek in the player.
+
+Credit to CroqueMr for the ordering issue and the idea of checking
+at insertion in CroqueMr/xbmc#187 and CroqueMr/libreelec-CB1#597.
+---
+ xbmc/cores/VideoPlayer/DVDMessageQueue.cpp | 22 +++++++++++++++++++
+ xbmc/cores/VideoPlayer/DVDMessageQueue.h   |  3 +++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp     | 25 ++++++++--------------
+ 3 files changed, 34 insertions(+), 16 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+index 0985c169d9d0a152c856e829524a19e104407929..0cd802a01e20f8d602eab2f6728b426694090c29 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+@@ -302,6 +302,28 @@ unsigned CDVDMessageQueue::GetPacketCount(CDVDMsg::Message type)
+   return count;
+ }
+ 
++bool CDVDMessageQueue::HasPendingSeek() const
++{
++  std::unique_lock lock(m_section);
++  const auto movesPlayback = [](const DVDMessageListItem& item)
++  {
++    return item.message->IsType(CDVDMsg::PLAYER_SEEK) ||
++           item.message->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER) ||
++           item.message->IsType(CDVDMsg::PLAYER_SET_STATE);
++  };
++  return std::any_of(m_messages.begin(), m_messages.end(), movesPlayback) ||
++         std::any_of(m_prioMessages.begin(), m_prioMessages.end(), movesPlayback);
++}
++
++void CDVDMessageQueue::PutSubtitleRefresh(const std::shared_ptr<CDVDMsgPlayerSeek>& seek)
++{
++  // Hold the queue through the insertion. A later seek supersedes
++  // this one in VideoPlayer, just as it does for two manual seeks.
++  std::unique_lock lock(m_section);
++  if (m_bInitialized && !m_bAbortRequest && !HasPendingSeek())
++    Put(seek);
++}
++
+ bool CDVDMessageQueue::IsEmpty() const
+ {
+   std::unique_lock lock(m_section);
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.h b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+index 617489bef492387d8ca14c0bcbf274590b3fc5cb..3dd5ce0da2af13c3b2da94dec632d031093295d7 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.h
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+@@ -76,6 +76,9 @@ public:
+   int GetDataSize() const { return m_iDataSize; }
+   double GetTimeSize() const;
+   unsigned GetPacketCount(CDVDMsg::Message type);
++  bool HasPendingSeek() const;
++  //! Only request a subtitle refresh if the user has no seek pending.
++  void PutSubtitleRefresh(const std::shared_ptr<CDVDMsgPlayerSeek>& seek);
+   //! Hades: no message is queued (of any priority)
+   bool IsEmpty() const;
+   bool ReceivedAbortRequest() { return m_bAbortRequest; }
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 9d5fc123b41e7059376765b91f7d049edc700cd3..cae00b3cf0a423313f30c3706ca68cd14e8246ae 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -6188,23 +6188,16 @@ void CVideoPlayer::ReopenSubtitleStream(const SelectionStream& stream)
+   CloseStream(m_CurrentSubtitle, false);
+   const bool opened{OpenStream(m_CurrentSubtitle, stream.demuxerId, stream.id, stream.source)};
+ 
+-  // Hades: what the stream needs now, from its packets as they were read (CSubtitleTrackMemory):
+-  // the demuxer is not taken back, nothing is asked of the source again. A seek already queued
+-  // gives it anyway.
+-  if (opened && STREAM_SOURCE_MASK(stream.source) == STREAM_SOURCE_DEMUX &&
+-      m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) == 0 &&
+-      m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER) == 0 && GiveBackSubtitles())
++  // A bookmark's saved edition belongs to its seek. Its state may
++  // already have left the queue by the time the subtitle track opens.
++  if (!opened || STREAM_SOURCE_MASK(stream.source) != STREAM_SOURCE_DEMUX || m_seekStateTag ||
++      m_messenger.HasPendingSeek())
+     return;
+ 
+-  // For embedded subtitles the demuxer is ahead of playback (AV buffers
+-  // are full), so the subtitle packets for the current playback time have
+-  // already been read and discarded. Read them again, without interrupting
+-  // playback if possible, otherwise seek back to the current time like
+-  // audio stream switching does.
+-  // A seek already queued re-reads them as well and must not be overridden.
+-  if (opened && STREAM_SOURCE_MASK(stream.source) == STREAM_SOURCE_DEMUX &&
+-      m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) == 0 &&
+-      m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER) == 0 && !RereadSubtitleData())
++  // Prefer the packets already read, then a demuxer-only reread.
++  // Neither operation holds the queue lock. A user seek during either
++  // one also supplies the new track with its packets.
++  if (!GiveBackSubtitles() && !m_messenger.HasPendingSeek() && !RereadSubtitleData())
+   {
+     CDVDMsgPlayerSeek::CMode mode;
+     mode.time = static_cast<double>(GetUpdatedTime());
+@@ -6212,7 +6205,7 @@ void CVideoPlayer::ReopenSubtitleStream(const SelectionStream& stream)
+     mode.accurate = true;
+     mode.trickplay = true;
+     mode.sync = true;
+-    m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++    m_messenger.PutSubtitleRefresh(std::make_shared<CDVDMsgPlayerSeek>(mode));
+   }
+ }
+ 
