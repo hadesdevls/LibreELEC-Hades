@@ -1,0 +1,49 @@
+From f351d9a2b82471d92a6305cacd27c6c1d3d4fd48 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:56:56 +0000
+Subject: [PATCH] [python] Release the object lock before running a callback
+
+A script can take the frame move guard in onInit, including on its
+first lookup of a control. The application holds that guard while
+deleting windows and takes the object's lock to clear the interceptor.
+Holding that lock throughout a callback reverses the order.
+
+Check for teardown under the lock and keep the strong reference for
+the whole call. The callback still runs on its owning interpreter
+thread after the registration check, with the queue lock released.
+---
+ xbmc/interfaces/legacy/CallbackHandler.cpp | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/interfaces/legacy/CallbackHandler.cpp b/xbmc/interfaces/legacy/CallbackHandler.cpp
+index a0ace59..03dad8f 100644
+--- a/xbmc/interfaces/legacy/CallbackHandler.cpp
++++ b/xbmc/interfaces/legacy/CallbackHandler.cpp
+@@ -156,11 +156,11 @@ namespace XBMCAddon
+         {
+           XBMCAddonUtils::InvertSingleLockGuard unlock(lock);
+ 
+-          // make sure the object is not deallocating
+-
+-          // we need to grab the object lock to see if the object of the call
+-          //  is deallocating. holding this lock should prevent it from
+-          //  deallocating during the execution of this call.
++          // Retain the AddonClass for the call. Its Python handler has checked the
++          // thread state and registration while holding the interpreter lock.
++          // Python keeps the method's self alive once the call starts. Do not
++          // hold the object mutex across that call: it can wait for the frame
++          // guard, which the application holds while retiring a window.
+ #ifdef ENABLE_XBMC_TRACE_API
+           CLog::Log(LOGDEBUG, "{}NEWADDON executing callback 0x{:x}", _tg.getSpaces(),
+                     (long)(p->cb.get()));
+@@ -168,8 +168,9 @@ namespace XBMCAddon
+           AddonClass* obj = (p->cb->getObject());
+           AddonClass::Ref<AddonClass> ref(obj);
+           std::unique_lock lock2(*obj);
+-          if (!p->cb->getObject()->isDeallocating())
++          if (!obj->isDeallocating())
+           {
++            lock2.unlock();
+             try
+             {
+               // need to make the call
