@@ -114,6 +114,8 @@ Sources that Hades read to learn a format or a rule, and then wrote its own code
 
 [CroqueMr/libreelec-CB1](https://github.com/CroqueMr/libreelec-CB1). Each feature below follows an idea of that build; the code is Hades' own.
 
+- Keeping the playback mode when leaving calibration, reported by [TheGed](https://github.com/CroqueMr/libreelec-CB1/issues/526) and addressed by [CroqueMr](https://github.com/CroqueMr/libreelec-CB1/pull/586).
+- Checking for a pending seek when queuing a subtitle refresh, from [CroqueMr's Kodi change](https://github.com/CroqueMr/xbmc/pull/187) in [CB1 pull request 597](https://github.com/CroqueMr/libreelec-CB1/pull/597).
 - Blu-ray Java menus with nothing to install.
 - Changing the output of a video from the player information (O, then OK), after its Quick Switch ([pull request 165](https://github.com/CroqueMr/libreelec-CB1/pull/165)), asked for by ht2tweak (see [where requests came from](#where-requests-came-from)).
 - Upscalers, with one choice for videos of 1080p and above and one for smaller videos ([pull request 150](https://github.com/CroqueMr/libreelec-CB1/pull/150)); the idea of neural upscalers in Kodi is ashlar's (below).
@@ -233,3 +235,9 @@ Where a feature of Hades was asked for, or a credit was asked for, this is who a
 ## Reports and tests
 
 Everyone who tried Hades and said what they saw, in the [issues](https://github.com/hadesdevls/LibreELEC-Hades/issues) of this repository and on the LibreELEC and Kodi forums, shaped it. [What has been tested](docs/tested.md) gives their results with the source of each. Among them roronoazoro-blip, BigRedJim, cinemaONE, wright96d, sultan917, Iftuga, andrei-er, Levi741i, vinc-lab-creator, harment, bevigilant, Khazar321, pulento, sat4all1-dev, nissel, SunnySnacks, RaphS8, SeaMonkey82, NTM-3D, corgeone, MrPhenix007, Mibix, buckypat, doppingkoala, okvcos, valentinbadea, aeiouy12, zablo, Felix Oghină, codyrocco, ameyap17, Nullpntr1337 and mibofra on GitHub, and testmest, ht2tweak, lfemperor, vertox, astrotrain, louyeh, MrMagic, theged, JonnyVee, lvasan, Alaric, siriusbox, Ryudoadema, HomerJau, probyn, pawelg, ivankc and COMPsmith on the forums, Ray Mondo and an owner of a JVC NZ800 on AVS Forum, and Lon.TV on YouTube.
+
+Thanks to [wright96d](https://github.com/hadesdevls/LibreELEC-Hades/issues/68), [MrPhenix007](https://github.com/hadesdevls/LibreELEC-Hades/issues/69), [codyrocco](https://github.com/hadesdevls/LibreELEC-Hades/issues/70) and everyone who reported the 2.0 freezes on the forums, including Fin745, Vertox, Spider2k18 and icic2018. Thanks to NTM-3D for the 3D prompt report, [frodo19](https://github.com/hadesdevls/LibreELEC-Hades/issues/71) for the clipping report and [SunnySnacks](https://github.com/hadesdevls/LibreELEC-Hades/issues/20#issuecomment-7801627109) for testing Dolby Vision and reporting the audio delay after seeking.
+
+Thanks to brandon for the HDR10 switching and brightness entry reports, frodo19 for suggesting the SDR playback button, and okvcos for the scaling and Update folder reports.
+
+Thanks to curttard for suggesting SDR menus in BT.2020 and asking how to tell which upscaler and tone curve are in use, and to [ToadKing](https://github.com/hadesdevls/LibreELEC-Hades/issues/57) for reporting the dark converter test picture.

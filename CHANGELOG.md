@@ -4,6 +4,50 @@ The versions of LibreELEC Hades. Before 1.0 RC1 there were only private test bui
 
 Patch numbers are those of the version in whose section they appear. In 1.0 the patches of Hades were numbered again in the order in which they apply, so a number in an older section may name another patch today.
 
+## 2.0.1
+
+This release fixes a cause of the interface freeze reported in 2.0. It also improves seeking, 3D playback and the video analyzer.
+
+### Media center
+
+- **Add-on windows and setup.** Fixed a lock ordering problem when a Python add-on looks up a window control while Kodi draws the interface. I reproduced the freeze in a virtual machine with an XML window, a home screen lookup and the first-run language selector. All three tests finished with the fix. I still need reports from the setups in [#68](https://github.com/hadesdevls/LibreELEC-Hades/issues/68), [#69](https://github.com/hadesdevls/LibreELEC-Hades/issues/69) and [#70](https://github.com/hadesdevls/LibreELEC-Hades/issues/70).
+- **Window callbacks.** Let a script finish building its window before calling it back. Release the object's lock before delivering a callback.
+- **Skin reloads.** Finish delivering notifications before removing a list's listener. Protect controls while a script checks visibility or changes the type of an edit field.
+- **Dialogs.** When a service stops, cancel its pending dialog without closing another request for the same dialog.
+- **Sleep and shutdown.** Keep keyboard and mouse power changes on the input thread. Restart the live TV information worker only if requested. Finish PulseAudio device notifications before releasing the monitor. Share the frame clock safely with background tasks.
+- **Interface diagnostics.** When the interface stops responding, Kodi now collects the stacks of all readable threads.
+- **3D playback.** Pressing Back or Esc dismisses the format prompt for the current layout. It can still be opened manually. A different layout or the next movie can ask again.
+- **TrueHD passthrough.** Keep audio frames that arrive without a timestamp after a seek. I tested this with a simulated HDMI output. Sound over a physical receiver still needs confirmation.
+- **Video analyzer.** Shift+V excludes confirmed top and bottom bars from clipping percentages and color marks in unrotated 2D video. The other graphs keep their full sample grid. Thanks to [frodo19](https://github.com/hadesdevls/LibreELEC-Hades/issues/71) for reporting this.
+- **SDR menus in BT.2020.** An optional setting for displays that expect SDR in BT.2020 converts the menu colors separately from video. It is off by default. You have 15 seconds to confirm the change.
+- **Player information.** Press O and open the Video page to see which upscaler and tone curve Hades uses for the picture. The button still shows your choice. The panel can explain why an upscaler was skipped or when the display handles tone mapping.
+- **DisplayPort to HDMI converters.** The Dolby Vision test now shows labeled colors and ramps around the question. An interrupted test keeps the previous result. The log explains why Hades could not identify a converter on a DisplayPort output.
+- **HDR and brightness.** Apply the switch between HDR10 and SDR during playback. Enter a number directly in six brightness controls. Each keeps its own range and value.
+- **SDR playback.** On a compatible display, switch an eligible SDR video to the Dolby Vision signal already confirmed for the menus and back. The choice lasts for that video.
+- **Upscaling.** Redraw the paused picture when a scaler stops. Account for scaling and HDR10 processing on the same frame. Ignore invalid GPU timings even when they arrive late. If one slow frame after starting dominates the result, check the next interval before turning the scaler off. Sustained overload still triggers the usual fallback.
+- **Video calibration.** Keep the current video mode when leaving calibration while a video is playing or paused. Also account for playback starting or stopping during calibration.
+- **Subtitles.** A subtitle refresh no longer overrides a pending jump to a time, chapter or bookmark.
+- **Dolby Vision level 8 trims.** The choice between adjacent trim targets is independent of their order in the metadata, including when two targets tie.
+- **Dolby Vision mode selection.** Look through the display modes only when needed. The same modes and fallbacks were selected with fewer passes in the regression tests.
+- **HDR10+.** More tone curves with 10 to 15 anchors fit in the nine anchors sent over HDMI. A second fit accepts a curve only when the quantized result stays within 3/1023 of the original at every point. Curves that already worked keep their exact bytes.
+- **Blu-ray subtitles.** The debug log records the player time, the title time and their difference when an external PGS subtitle becomes visible. Subtitle placement is unchanged.
+- **Radeon help.** The help for experimental Dolby Vision on older Radeon cards keeps the recovery instructions. The [test results](docs/tested.md) now include the RX 550 report with 2.0.
+
+### Settings and updates
+
+- **Switching builds.** Use *Settings > LibreELEC > Updates > Install another build* for a compatible Generic x86-64 build, including official LibreELEC. Hades requires confirmation on the PC at startup and a settings backup. With Hades Secure Boot, the option explains how to try another drive. The key and the usual update checks stay in place.
+- **File sharing.** *How to connect* explains which Samba login opens `Update`. Guests who can open media folders can read the instructions in `Update - Help` on a standard setup. Sharing defaults are unchanged.
+- **Languages.** The new controls and file sharing instructions are available in the 72 languages covered by the Hades settings.
+
+### Base and maintenance
+
+- LibreELEC master through `d372c9bebd6b` and Kodi 22 (Piers) through `c482bfbaa174`, including fixes for dialogs, settings callbacks and display mode confirmation.
+- FFmpeg 9.1 maintenance fixes through `c04ebf51dcbb`, libplacebo through `56c9a572529f` (API 420), libinput 1.33.1, libpciaccess 0.19.1, talloc 2.6.0 and flex 2.7.22.
+- glibc 2.44 maintenance fixes through `130a7a71ac16` and three upstream GRUB fixes. The GRUB 2.16 base and SBAT level are unchanged.
+- The Windows installer is the same executable published with 2.0. It can download or write the new image. Users on 2.0 can update from *Settings > LibreELEC > Updates > Available Versions*.
+
+The changes affecting video output still need confirmation on physical equipment. See [What has been tested](docs/tested.md).
+
 ## 2.0
 
 2.0 is one of the largest releases of LibreELEC Hades so far. Dolby Vision that Hades adapts to an HDR display now uses the curve closest to a studio's own HDR10 version of a film and applies the studio's trims; Dolby Vision gets the clip trim of level 8, a lift of the black, *Brighter than mastered*, and SDR videos in Dolby Vision with the menus; picture profiles give some videos settings of their own; a video analyzer measures what plays; Dolby Vision goes through more DisplayPort to HDMI converters on AMD and Intel graphics; and Bluetooth headphones get aptX, aptX HD and LDAC. BD-Live keeps what a disc downloads, and videos read in several places at once play much better over the network. LibreELEC Hades is translated into 68 more languages, with the texts of Kodi that were still in English in them; its installers speak 15, and there is a new one for Linux. The base is new: Linux 7.4-rc7, Kodi's `Piers` branch at `661e19e01cc9`, LibreELEC `master` up to `887b8169d290`, Mesa 26.3.2 and LLVM 23.1.8. It is also safer: while the system runs, a seal keeps everything that runs on it, root and add-ons included, from changing how the computer starts, the system disk or the firmware of its devices; the Secure Boot key of a computer can be replaced with a new one; the installers write only to the drive that you confirmed and only the image that they checked; and every program of the system is built to be harder to attack.

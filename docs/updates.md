@@ -31,15 +31,32 @@ Anything else is refused, and nothing of it is kept. It is downloaded over HTTPS
 
 The version you run can be put back the same way, to repair it (for example when Kodi no longer starts): its own `.tar` with its two files is installed again at the next start. An older version is not.
 
-Anything else (another build, an older version, a changed copy, an image file) is installed only after you say yes on the TV. As soon as LibreELEC Hades sees the file, it shows its name and asks: *Install*, *Not now* (preselected) or *Remove it*. If you restart before answering, the file is not installed and stays in the folder, and the question comes once LibreELEC Hades has started. This way a file that someone else put there, or that is not what it claims to be, never replaces your system without you knowing.
+The `Update` folder is for compatible updates of the same variant. By default, if Hades cannot verify a file there, Kodi shows its name and offers *Install*, *Not now* (preselected) or *Remove it*. If you restart before answering, the file stays in the folder. On a sealed system, an unverified update also needs your confirmation at startup. To change variants, use [Install another build](#switching-builds).
 
 **Your choices**, in *Settings > LibreELEC > Updates*:
 
 - *Automatic Updates*: "manual" (the default) tells you and asks; "auto" downloads a new version by itself and installs it at the next start, as LibreELEC does.
 - To stop looking for new versions: keep "manual" and turn off *Show Update Notifications*. *Available Versions* still looks when you choose it.
-- *Ask before installing an update placed by hand*: on by default. Turned off, any update in the `Update` folder is installed at the next start without a question, as in LibreELEC. It says what that opens and asks before it turns off, and since 2.0 the next start asks for a yes at the computer: the power button, or the code of 12 arrows shown on the screen and then OK or Enter, within 60 seconds.
+- *Ask before installing an update placed by hand* is on by default. Turning it off skips the Kodi question for files in `Update`. The compatibility check still applies. A sealed system still asks for confirmation on the PC at startup for an unverified file. With Hades Secure Boot, only signed Hades updates are accepted.
 - *Available Versions* lists the newer and the older releases of the signed list, the newest first. Going back to an older one asks first ("No" preselected), says that settings saved by this version may not all work in the older one, and offers the copy of the settings kept when this system left that version. The next start asks for a yes at the computer. With automatic updates, the release that you left is not installed again by itself; a newer one is.
 - *Keep a copy of the settings before an update*: on by default. Before each update the system keeps a copy of the settings (as *Backup* makes it, without the thumbnails) in a folder that file sharing does not show; the two newest are kept, and *Restore the settings kept before an update* puts one back. A copy that would leave out a folder that cannot be read is not made, and the copies before it are kept. Turn it off for a small storage.
+
+## Switching builds
+
+You can try official LibreELEC or another compatible build without changing how Hades normally updates. To keep both installations separate, write the other image to a spare USB drive.
+
+To replace Hades on this drive, start from an installed system without Hades Secure Boot. Save important files separately. Check that the other build supports your PC, library, add-ons and Kodi version. Its software will have access to your data.
+
+1. Open *Settings > LibreELEC > Updates > Install another build*. Select the Generic x86-64 `.tar` or `.img.gz` file on a USB drive, in your downloads or on a network share. Use a simple file name. Finish any pending update first.
+2. Check the name, size and SHA-256 against the file you chose. Hades cannot vouch for another publisher. Choose *Restart to confirm* only if you trust the file.
+3. Check the details again on the PC. Follow the prompt there to confirm. A keyboard or a remote with a USB receiver works at startup. The TV remote over HDMI-CEC does not. Without confirmation Hades leaves the system in place.
+4. Hades checks the selected file again and makes a backup of the settings in `/storage/.hades-update/backups` before replacing the system. If it cannot make the backup, it stops. The new system uses the same storage. It may handle some settings differently.
+
+*Settings > LibreELEC > System > Seal > Prepare this PC for another build* explains your current setup. Reading it changes nothing. You can review *Settings > LibreELEC > Services > Network access* separately.
+
+Hades offers optional Secure Boot support. With Hades Secure Boot, keep the installed drive and try another build on a separate drive. Check the other build's boot requirements first. Hades keeps its key and leaves firmware settings alone.
+
+## Checking an installer image
 
 **The image that the installers write.** From 1.2.3 every release has `SHA256SUMS`, the list of its files with their fingerprints, and `SHA256SUMS.sig`, its signature by the same keys. Download them with the image and keep the three files in one folder: the installer for Windows, and the installer for Linux, checks the signature and looks for the image in the list before it writes anything, and says what it found:
 

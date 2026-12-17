@@ -171,7 +171,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 - [Building from source](docs/building.md).
 - [Changelog](CHANGELOG.md), [Credits](CREDITS.md), [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
-Versions in 2.0: Linux 7.4-rc7 (a release candidate of Linux 7.4), Kodi 22 (the `Piers` branch, up to 661e19e01cc9), FFmpeg 9.1, Mesa 26.3.2, libplacebo (83d53bf2bdb6), NVIDIA 620.85.02 and, for the GeForce GTX 900 and GTX 10 cards and the TITAN V, NVIDIA 580.196.11, and OpenJDK 27.0.1.1 for Blu-ray Java menus, on LibreELEC `master` (13.0 in development, up to 887b8169d290). LibreELEC 13.0 is not a final release yet.
+Hades 2.0.1 uses LibreELEC `master` through d372c9bebd6b (13.0 in development), Kodi 22 (`Piers` through c482bfbaa174) and Linux 7.4-rc7 (a release candidate). It includes FFmpeg 9.1 through c04ebf51dcbb, Mesa 26.3.2, libplacebo through 56c9a572529f and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
 
 ## Why the screen says "LibreELEC Hades"
 
@@ -196,7 +196,7 @@ LibreELEC Hades is built on LibreELEC and Kodi, and on the work of many people. 
 - LibreELEC's build system is under the GNU General Public License, version 2; each patch has the license of the program it changes. Kodi is GPL-2.0-or-later, and so is the code that this build adds to it. As LibreELEC builds it, Kodi is linked with the Samba client (GPL-3.0-or-later), FFmpeg built under version 3 of the GPL and OpenSSL (Apache-2.0), so the Kodi built here is distributed under GPL-3.0-or-later. The upscalers are LGPL-3.0-or-later (RAVU, FSRCNNX), GPL-3.0 (AiUpscale) and MIT (ArtCNN, ACNet), with their license texts beside them.
 - The NVIDIA user-space libraries and firmware, and the closed core of the kernel module of driver 580, are proprietary and come under the NVIDIA Driver License Agreement. Some firmware files for other hardware have their own licenses.
 - The complete source of a build is this repository at the commit named in `BUILD_ID` in `/etc/os-release` of the running system, plus the source archives that its recipes name. [NOTICE.md](NOTICE.md) has the license of each part, the trademarks and how to obtain the source, and LibreELEC's own README is kept as [README.LibreELEC.md](README.LibreELEC.md).
-- The changes that LibreELEC Hades makes to Kodi are also published as a branch of Kodi, with one commit for each change and its reason: [hadesdevls/xbmc, branch `hades-2.0`](https://github.com/hadesdevls/xbmc/tree/hades-2.0).
+- [hadesdevls/xbmc, branch `hades-2.0.1`](https://github.com/hadesdevls/xbmc/tree/hades-2.0.1) contains the Kodi changes, with one commit per change and the reason for it.
 
 There is no warranty of any kind. You use this at your own risk.
 
