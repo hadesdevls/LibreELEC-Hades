@@ -10,7 +10,7 @@
     configuration record (profile 8, compatibility 1, an RPU) and, in each picture, the RPU's level 1 as
     patterns.json has it, and its mastering display: source_max_pq and the level 6 of that peak;
   - patterns.json lists what was made, with the right size and SHA256.
-MUTATE=1 changes one code of what is expected (pattern 2, its first region, Y + 1): every format must then fail.
+MUTATE=1 changes one code of what is expected (pattern 2 or the last if shorter, first region, Y + 1): every format must then fail.
 
 usage: check_patterns_tests.py --clips <hades-check clips> --ffmpeg <ffmpeg> --ffprobe <ffprobe> --dir <dir>
                                --dovi-blocks <dovi_blocks of hades-check/tests>
@@ -30,7 +30,7 @@ import gen_patterns as g  # noqa: E402
 
 fails = 0
 # the peak of the mastering display of each format of HDR, in cd/m2: written here, not taken from gen_patterns.py
-PEAK = {"hdr10": 1000, "dv81": 1000, "dv81black": 4000}
+PEAK = {"hdr10": 1000, "dv81": 1000, "dv81black": 4000, "converter": 1000}
 
 
 def check(ok, what):
@@ -59,6 +59,8 @@ def main():
     meta = json.load(open(os.path.join(a.dir, "patterns.json"), encoding="utf-8"))
     check(meta["hold_ms"] == g.HOLD_MS, "patterns.json: hold of %d ms" % meta["hold_ms"])
     made = {e["format"]: e for e in meta["formats"]}
+    check(set(made) == {"sdr", "hdr10", "dv81", "dv81black", "converter"} and len(meta["formats"]) == 5,
+          "one file for each calibration format and the converter")
     check(sorted(made) == sorted(f["id"] for f in g.FORMATS), "patterns.json lists %s" % ", ".join(sorted(made)))
     for f in g.FORMATS:
         e = made.get(f["id"])
@@ -68,6 +70,11 @@ def main():
         data = open(path, "rb").read()
         check(len(data) == e["bytes"] and hashlib.sha256(data).hexdigest() == e["sha256"],
               "%s: %d bytes, the SHA256 of patterns.json" % (e["file"], len(data)))
+        if f["id"] == "converter":
+            check(e["file"] == "hades-converter-dv81.mkv" and g.HOLD_MS >= 35000,
+                  "converter chart at the path Kodi plays, long enough for startup and confirmation")
+            subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "converter_test.py"),
+                            a.ffmpeg, path], check=True)
         pats = g.all_patterns(f["id"])
         n = len(pats)
         check(len(e["chapters"]) == n, "%s: %d patterns" % (f["id"], n))
@@ -140,7 +147,7 @@ def main():
 
         # every sample
         pix = "yuv420p10le" if f["bits"] > 8 else "yuv420p"
-        p = subprocess.Popen([a.ffmpeg, "-v", "error", "-i", path, "-map", "0:v", "-fps_mode", "passthrough",
+        p = subprocess.Popen([a.ffmpeg, "-nostdin", "-v", "error", "-i", path, "-map", "0:v", "-fps_mode", "passthrough",
                               "-f", "rawvideo", "-pix_fmt", pix, "-"], stdout=subprocess.PIPE)
         size = f["width"] * f["height"] * 3 // 2 * (2 if f["bits"] > 8 else 1)
         wrong, k = [], 0
@@ -149,14 +156,14 @@ def main():
             if not pic:
                 break
             name, bg, rects = pats[min(k, n - 1)]
-            if mutate and min(k, n - 1) == 2:
+            if mutate and min(k, n - 1) == min(2, n - 1):
                 r0, v0 = rects[0]
                 rects = [(r0, (v0[0] + 1, v0[1], v0[2]))] + rects[1:]
             if len(pic) != size or pic != b"".join(g.planes(f, bg, rects)):
                 wrong.append(k)
             k += 1
-        p.wait()
-        check(k == n + 1 and not wrong, "%s: %d pictures decoded, every sample the code asked for (wrong: %s)"
+        decoded = p.wait() == 0
+        check(decoded and k == n + 1 and not wrong, "%s: %d pictures decoded, every sample the code asked for (wrong: %s)"
               % (f["id"], k, wrong[:8]))
     print("PASSED" if not fails else "FAILED: %d" % fails)
     sys.exit(1 if fails else 0)

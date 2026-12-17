@@ -52,6 +52,9 @@ FORMATS = [
     {"id": "dv81black", "label": "Dolby Vision black (profile 8.1, mastered for 4000 cd/m2)",
      "file": "hades-patterns-dv81-black.mkv", "width": 3840, "height": 2160, "bits": 10, "signal": "pq",
      "matrix": 9, "transfer": 16, "primaries": 9, "dovi_profile": 8, "master_nits": BLACK_MASTER_NITS},
+    {"id": "converter", "label": "Dolby Vision converter test", "file": "hades-converter-dv81.mkv",
+     "width": 3840, "height": 2160, "bits": 10, "signal": "pq", "matrix": 9, "transfer": 16,
+     "primaries": 9, "dovi_profile": 8},
 ]
 
 # grid of 1920x1080 (as card.py): rectangles in grid pixels, multiples of 8, doubled at 3840x2160
@@ -116,6 +119,31 @@ def fmt_nits(n):
 
 
 # ------------------------------------------------------------------------------------------- patterns
+
+def converter_card():
+    """Leave the middle free for the confirmation dialog. Both sides carry the same references
+    in the video itself so the user can tell a swapped channel from a tinted overlay."""
+    ink = grey_pq(100)
+    rects = []
+    for x in (104, 1560):
+        for i, (name, rgb) in enumerate(card.COLOURS[:3]):
+            y = 176 + i * 248
+            light = card.apply3(card.BT709_TO_BT2020, tuple(100 * c for c in rgb))
+            rects.append(((x, y, x + 256, y + 144), colour_pq(light, name)))
+            dots = card.label_dots(name.upper())
+            dx = x + r8((256 - (len(name) * card.ADVANCE - 1) * card.DOT) / 2) - card.LABEL_X
+            dy = y + 160 - card.LABEL_Y
+            rects.extend(((a + dx, b + dy, c + dx, d + dy), ink) for a, b, c, d in dots)
+    for y in (80, 936):
+        rects.extend(bars([grey_pq(v) for v in (0, 1, 5, 15, 30, 50, 75, 100)], 128, y, y + 64))
+    for x in (64, 1840):
+        for y in (64, 912):
+            rects.append(((x, y, x + 16, y + 104), ink))
+            a, b = (x, x + 104) if x == 64 else (x - 88, x + 16)
+            edge = y if y == 64 else y + 88
+            rects.append(((a, edge, b, edge + 16), ink))
+    return [("Red, green and blue on both sides", grey_pq(3), rects)]
+
 
 def patterns_sdr():
     """[(name, background codes, [(grid rect, codes)])] of SDR: 8 bits, limited range, BT.709"""
@@ -486,7 +514,7 @@ def load_clips(d):
 
 
 def all_patterns(fid):
-    return {"sdr": patterns_sdr, "dv81black": patterns_black}.get(fid, patterns_hdr)()
+    return {"sdr": patterns_sdr, "dv81black": patterns_black, "converter": converter_card}.get(fid, patterns_hdr)()
 
 
 def main():

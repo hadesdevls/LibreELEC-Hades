@@ -1,0 +1,451 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:56:49 +0000
+Subject: [PATCH] [Hades][GBM] Confirm the converter on the link that showed
+ the chart
+
+Use a dedicated color chart and wait for a native video frame.
+Check the connector, display and converter across both dialogs.
+A replaced question or a lost signal must leave the prior answer
+alone. Time the button guard from the question itself and report
+missing converter information on DisplayPort outputs.
+---
+ .../resources/strings.po                      |   5 +
+ .../resource.language.en_gb/strings.po        |   5 +
+ .../resource.language.es_ar/strings.po        |   5 +
+ .../resource.language.es_es/strings.po        |   5 +
+ .../resource.language.es_mx/strings.po        |   5 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 148 ++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbm.h             |   1 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  10 +-
+ xbmc/windowing/gbm/drm/DVConverter.h          |  39 +++++
+ 9 files changed, 191 insertions(+), 32 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index bab8b766f63509a97dff3a659f0b1395099324bf..244d81194f4c5fca34f73e42109a7f3cb4c9af9d 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30734,3 +30734,8 @@ msgstr ""
+ msgctxt "#60802"
+ msgid "None (each setting as it is)"
+ msgstr ""
++
++#. Hades: display settings and playback information
++msgctxt "#60713"
++msgid "Test interrupted. The previous result is unchanged."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 2bb195a186e138e64f1ad53e5ba1990cd4e30ffb..fe3fd07bc12bc903323874f69a0a0a5a21e63f68 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -8678,3 +8678,8 @@ msgstr ""
+ msgctxt "#60802"
+ msgid "None (each setting as it is)"
+ msgstr ""
++
++#. Hades: display settings and playback information
++msgctxt "#57713"
++msgid "Test interrupted. The previous result is unchanged."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index f5b0340cd379ec0dc6a6a1c5d0c030812526db1c..44b6e7d705de7ba64601949d2d138e93729baab4 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -8429,3 +8429,8 @@ msgstr "Automático (según las condiciones de los perfiles)"
+ msgctxt "#60802"
+ msgid "None (each setting as it is)"
+ msgstr "Ninguno (cada ajuste como está)"
++
++#. Hades: display settings and playback information
++msgctxt "#57713"
++msgid "Test interrupted. The previous result is unchanged."
++msgstr "Prueba interrumpida. Se conserva el resultado anterior."
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index c1de6815f224c23e01a58498350a1ed97d0623b2..0f32795c7322d2a072c3085707d580dfc16cf1b7 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -8437,3 +8437,8 @@ msgstr "Automático (según las condiciones de los perfiles)"
+ msgctxt "#60802"
+ msgid "None (each setting as it is)"
+ msgstr "Ninguno (cada ajuste como está)"
++
++#. Hades: display settings and playback information
++msgctxt "#57713"
++msgid "Test interrupted. The previous result is unchanged."
++msgstr "Prueba interrumpida. Se conserva el resultado anterior."
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 2a3adf9f8219c4b50c0f75becd49f5f4233b359f..b45765dba74f3b07e7bd95885c3718aa09536591 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -8437,3 +8437,8 @@ msgstr "Automático (según las condiciones de los perfiles)"
+ msgctxt "#60802"
+ msgid "None (each setting as it is)"
+ msgstr "Ninguno (cada ajuste como está)"
++
++#. Hades: display settings and playback information
++msgctxt "#57713"
++msgid "Test interrupted. The previous result is unchanged."
++msgstr "Prueba interrumpida. Se conserva el resultado anterior."
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 2135bb02141a358213f543b08b60817c7322e344..69ee02bc3053ed63fe0e07889139a3e8c079d49e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2401,7 +2401,7 @@ namespace
+ //! Hades: the tests of a converter that are kept (DV_CONVERTER::ReadKept()), with the profile
+ constexpr const char* DV_CONVERTER_TESTS = "special://profile/hades-dv-converters.txt";
+ //! ... and the test pattern that goes through the converter (the package hades-patterns)
+-constexpr const char* DV_CONVERTER_PATTERN = "/usr/share/hades/patterns/hades-patterns-dv81.mkv";
++constexpr const char* DV_CONVERTER_PATTERN = "/usr/share/hades/patterns/hades-converter-dv81.mkv";
+ 
+ std::vector<DV_CONVERTER::Kept> ReadDVConverterTests()
+ {
+@@ -2455,6 +2455,7 @@ void CWinSystemGbm::ReadDVConverterOutput(CDRMConnector& connector)
+   {
+     // (the tests that are kept are read again with each output: the profile may be another one)
+     std::unique_lock lock(m_dvConverterLock);
++    ++m_dvConverterChanges;
+     m_dvConverterKeptRead = false;
+   }
+   RefreshDVConverter(connector, true);
+@@ -2470,6 +2471,8 @@ void CWinSystemGbm::RefreshDVConverter(CDRMConnector& connector, bool taken)
+   DV_CONVERTER::Tested tested;
+   {
+     std::unique_lock lock(m_dvConverterLock);
++    if (m_dvConverterVerdict != verdict || m_dvConverterId.key != id.key)
++      ++m_dvConverterChanges;
+     m_dvConverterVerdict = verdict;
+     m_dvConverterId = id;
+     const std::string state = UpdateDVConverterTested();
+@@ -2478,6 +2481,14 @@ void CWinSystemGbm::RefreshDVConverter(CDRMConnector& connector, bool taken)
+       return;
+     m_dvConverterSaid = state;
+   }
++  if (connector.GetType() == "DP")
++  {
++    if (const char* reason = DV_CONVERTER::TestUnavailable(
++            connector.SupportsProperty(DV_CONVERTER::PROPERTY), verdict,
++            connector.SupportsProperty(DV_CONVERTER::ID_PROPERTY), id.valid))
++      CLog::Log(LOGINFO, "DVBridge: converter test unavailable on {} ({}): {}", connector.GetName(),
++                m_DRM->DriverName(), reason);
++  }
+   if (!verdict)
+     return;
+   static const char* const names[] = {"none", "unlisted", "listed", "forced"};
+@@ -2491,7 +2502,7 @@ void CWinSystemGbm::RefreshDVConverter(CDRMConnector& connector, bool taken)
+             "DVBridge: {} can carry Dolby Vision through a DisplayPort to HDMI converter, on the "
+             "board or in an adapter or USB-C hub (DVBRIDGE_DV_CONVERTER is {}): {}{}{}",
+             connector.GetName(), *verdict < 4 ? names[*verdict] : "unknown",
+-            *verdict == 0   ? "no such converter is behind the port now: the setting is not shown"
++            *verdict == 0   ? "no eligible converter was identified: the setting is not shown"
+             : *verdict == 2 ? "the board or the converter is on a list of those where it was seen "
+                               "working: offered by default"
+             : *verdict == 3 ? "the kernel takes every converter as verified (i915.dv_pcon=1 or "
+@@ -2527,6 +2538,7 @@ void CWinSystemGbm::SetDVConverterDisplay(const std::vector<uint8_t>& edid)
+   std::unique_lock lock(m_dvConverterLock);
+   if (display == m_dvConverterDisplay)
+     return;
++  ++m_dvConverterChanges;
+   m_dvConverterDisplay = display;
+   UpdateDVConverterTested();
+ }
+@@ -2539,13 +2551,12 @@ std::pair<std::string, std::string> CWinSystemGbm::DVConverterSeen() const
+ 
+ void CWinSystemGbm::NoteDVConverterTrial(bool native, const std::string& reason)
+ {
+-  if (native)
+-    m_dvConverterTrialNative = true;
+-  else if (!reason.empty())
+-  {
+-    std::unique_lock lock(m_dvConverterLock);
++  std::unique_lock lock(m_dvConverterLock);
++  if (m_dvConverterTrialNative && !native)
++    ++m_dvConverterChanges;
++  m_dvConverterTrialNative = native;
++  if (!native && !reason.empty())
+     m_dvConverterTrialReason = reason;
+-  }
+ }
+ 
+ // Hades: the test of Dolby Vision through the converter behind the output
+@@ -2566,6 +2577,8 @@ void CWinSystemGbm::TestDVConverter()
+   CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
+   std::optional<uint64_t> verdict;
+   DV_CONVERTER::Identity id;
++  uint64_t generation = 0;
++  const unsigned int events = DVMenusHotplugs();
+   std::string display;
+   if (connector)
+   {
+@@ -2576,6 +2589,7 @@ void CWinSystemGbm::TestDVConverter()
+     verdict = m_dvConverterVerdict;
+     id = m_dvConverterId;
+     display = m_dvConverterDisplay;
++    generation = m_dvConverterChanges;
+   }
+   const auto info = DVDisplayInfo();
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+@@ -2594,6 +2608,58 @@ void CWinSystemGbm::TestDVConverter()
+                                                CVariant{DVConverterString(text)});
+     return;
+   }
++  const DV_CONVERTER::TestLink link{connector->GetId(), events, generation, id.key, display};
++  auto sameLink = [&]()
++  {
++    // The connector may have gone away during either dialog. Never dereference the old one.
++    auto* current = m_DRM == drm ? drm->GetConnector() : nullptr;
++    if (!current || !current->IsConnected() || DisplayDisconnected() ||
++        current->ReadPropertyValue(DV_CONVERTER::PROPERTY) != verdict)
++      return false;
++    const auto now = COutputHandover::ConverterIdentity(*current);
++    const auto edid = DVConverterDisplayKey(current->GetEDID());
++    std::unique_lock lock(m_dvConverterLock);
++    return now.valid && link.Matches(current->GetId(), DVMenusHotplugs(), m_dvConverterChanges,
++                                     now.key, edid);
++  };
++  auto chart = [&]()
++  {
++    const auto item = g_application.CurrentFileItemPtr();
++    return item && item->GetPath() == DV_CONVERTER_PATTERN;
++  };
++  auto interrupted = [&]()
++  {
++    CLog::Log(LOGINFO, "DVBridge: converter test interrupted: the output, video or question "
++                       "changed, or no valid answer was received. Previous result unchanged");
++    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, heading,
++                                          DVConverterString(60713));
++  };
++  const auto getDialog = []() -> CGUIDialogYesNo*
++  {
++    auto* current = CServiceBroker::GetGUI();
++    return current ? current->GetWindowManager().GetWindow<CGUIDialogYesNo>(WINDOW_DIALOG_YES_NO)
++                   : nullptr;
++  };
++  const std::string described = DV_CONVERTER::Describe(id);
++  {
++    auto* dialog = getDialog();
++    if (!dialog || dialog->IsDialogRunning())
++      return interrupted();
++    dialog->Reset();
++    std::string lastHeading, lastText;
++    const auto count = dialog->GetClosed(lastHeading, lastText);
++    const std::string prompt = StringUtils::Format(DVConverterString(60702), described);
++    bool closed = false;
++    if (!CGUIDialogYesNo::ShowAndGetInput(CVariant{heading}, CVariant{prompt}, closed,
++                                          CVariant{222}, CVariant{DVConverterString(60703)}, 0))
++      return;
++    if (closed || g_application.IsStopping())
++      return;
++    if (getDialog() != dialog || dialog->IsDialogRunning() ||
++        dialog->GetClosed(lastHeading, lastText) != count + 1 || lastHeading != heading ||
++        lastText != prompt || !sameLink() || !player || player->IsPlaying())
++      return interrupted();
++  }
+   auto* gui = CServiceBroker::GetGUI();
+   auto* progress =
+       gui ? gui->GetWindowManager().GetWindow<CGUIDialogProgress>(WINDOW_DIALOG_PROGRESS) : nullptr;
+@@ -2606,12 +2672,6 @@ void CWinSystemGbm::TestDVConverter()
+                                           CGUIUtils::GetHadesString(63809, 55809));
+     return;
+   }
+-  const std::string described = DV_CONVERTER::Describe(id);
+-  bool closed = false;
+-  if (!CGUIDialogYesNo::ShowAndGetInput(
+-          CVariant{heading}, CVariant{StringUtils::Format(DVConverterString(60702), described)},
+-          closed, CVariant{222}, CVariant{DVConverterString(60703)}, 0))
+-    return;
+ 
+   CLog::Log(LOGINFO,
+             "DVBridge: the test of Dolby Vision through the converter {} with this display "
+@@ -2636,9 +2696,13 @@ void CWinSystemGbm::TestDVConverter()
+   progress->Open();
+   bool canceled = false;
+   const auto start = std::chrono::steady_clock::now();
+-  while (!m_dvConverterTrialNative && std::chrono::steady_clock::now() - start < 20s)
++  while (!m_dvConverterTrialNative && !g_application.IsStopping() &&
++         std::chrono::steady_clock::now() - start < 20s)
+   {
++    // Let the player receive the queued chart before leaving on a hotplug.
+     progress->Progress();
++    if (DVMenusHotplugs() != events || (player->IsPlaying() && !chart()))
++      break;
+     if (progress->IsCanceled())
+     {
+       canceled = true;
+@@ -2651,11 +2715,35 @@ void CWinSystemGbm::TestDVConverter()
+   const bool native = m_dvConverterTrialNative;
+   bool yes = false;
+   bool dismissed = false;
+-  if (native && !canceled)
+-    yes = CGUIDialogYesNo::ShowAndGetInput(CVariant{heading}, CVariant{DVConverterString(60705)},
+-                                           dismissed, CVariant{106}, CVariant{107}, 15000);
+-  // the pattern ends, and with it the test
+-  CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_STOP);
++  bool answered = false;
++  if (native && !canceled && chart() && player->IsPlayingVideo() && sameLink())
++  {
++    auto* dialog = getDialog();
++    if (dialog && !dialog->IsDialogRunning())
++    {
++      dialog->Reset();
++      std::string lastHeading, lastText;
++      const auto count = dialog->GetClosed(lastHeading, lastText);
++      const std::string question = DVConverterString(60705);
++      const auto asked = std::chrono::steady_clock::now();
++      yes = CGUIDialogYesNo::ShowAndGetInput(CVariant{heading}, CVariant{question},
++                                              dismissed, CVariant{106}, CVariant{107}, 15000);
++      const auto elapsed = std::chrono::steady_clock::now() - asked;
++      if (!g_application.IsStopping() && getDialog() == dialog && !dialog->IsDialogRunning())
++      {
++        const bool ours = dialog->GetClosed(lastHeading, lastText) == count + 1 &&
++                          lastHeading == heading && lastText == question;
++        answered = !dismissed && DV_CONVERTER::TestAnswer(
++            ours, std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), yes,
++            dialog->IsDeclined(), dialog->IsAutoClosed());
++      }
++    }
++  }
++  // Check before stopping: the stop itself ends native output. Do not stop a replacement video.
++  const bool valid = answered && chart() && player->IsPlayingVideo() && sameLink() &&
++                     m_dvConverterTrialNative;
++  if (chart() && !g_application.IsStopping())
++    CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_STOP);
+   COutputHandover::SetConverterTrial(false);
+   m_dvConverterTrial = false;
+   std::string reason;
+@@ -2663,19 +2751,21 @@ void CWinSystemGbm::TestDVConverter()
+     std::unique_lock lock(m_dvConverterLock);
+     reason = m_dvConverterTrialReason;
+   }
++  if (g_application.IsStopping() || canceled || dismissed)
++    return;
++  if ((native && !valid) || DVMenusHotplugs() != events || (player->IsPlaying() && !chart()))
++    return interrupted();
+   if (!native)
+   {
+     CLog::Log(LOGINFO,
+               "DVBridge: the test of the converter {} ended without native output ({}): nothing "
+               "is kept",
+               described,
+-              canceled         ? std::string("canceled")
+-              : reason.empty() ? std::string("no reason was given")
+-                               : "the reason of the player information: " + reason);
+-    if (!canceled)
+-      KODI::MESSAGING::HELPERS::ShowOKDialogText(
+-          CVariant{heading},
+-          CVariant{StringUtils::Format(DVConverterString(60712), reason.empty() ? "-" : reason)});
++              reason.empty() ? std::string("no reason was given")
++                             : "the reason of the player information: " + reason);
++    KODI::MESSAGING::HELPERS::ShowOKDialogText(
++        CVariant{heading},
++        CVariant{StringUtils::Format(DVConverterString(60712), reason.empty() ? "-" : reason)});
+     return;
+   }
+   const bool works = DV_CONVERTER::TestConfirmed(native, yes, dismissed);
+@@ -2697,9 +2787,7 @@ void CWinSystemGbm::TestDVConverter()
+             "DVBridge: the test of the converter {} with this display: {} ({}); {}", described,
+             works ? "confirmed, Automatic offers Dolby Vision through it to this display"
+                   : "not confirmed, Automatic does not offer it",
+-            yes         ? "Yes"
+-            : dismissed ? "the question was closed"
+-                        : "No, or no answer in 15 seconds",
++            yes ? "Yes" : "No, or no answer in 15 seconds",
+             written ? std::string("kept in ") + DV_CONVERTER_TESTS
+                     : std::string("it could not be written to ") + DV_CONVERTER_TESTS +
+                           ", and holds until Kodi ends");
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 3096672e1614d724d3a51703884c10f572fa192b..64c54904969f820e078d4a4f0223b14bb4f2a770 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -1170,6 +1170,7 @@ protected:
+   std::string m_dvConverterText; //!< hades.tv.converter
+   std::string m_dvConverterUseText; //!< hades.tv.converterdv
+   std::string m_dvConverterSaid; //!< the state that the log said last
++  uint64_t m_dvConverterChanges{0}; //!< output, converter, display or loss of native video, under the lock
+   std::atomic<bool> m_dvConverterTrial{false}; //!< the test runs
+   std::atomic<bool> m_dvConverterTrialNative{false}; //!< ... and native output went out
+   std::string m_dvConverterTrialReason; //!< ... or why not, last (under m_dvConverterLock)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 9a41cdfd8b20e15ebe011fa54b595246e0f90649..d03ff21ca29c6e33969282ed29fa79713e03bf89 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -863,6 +863,10 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+         DVAheadEnd(presented, flip);
+         if (presented && !m_dvSignalling)
+         {
++          // Only an accepted video frame starts the converter question. A menu is insufficient.
++          if (m_dvConverterTrial && m_dvPrepared.valid && !m_outputHandover.HeldHdr10Tunnel() &&
++              !m_dvMenus)
++            NoteDVConverterTrial(true, {});
+           m_dvSignalling = true;
+           if (m_outputHandover.HeldHdr10Tunnel())
+             CLog::Log(
+@@ -9053,6 +9057,8 @@ void CWinSystemGbmGLESContext::DVNativeOutputEnds(bool restored)
+   if (m_dvSignalling)
+   {
+     LogDVStats("until the end");
++    if (m_dvConverterTrial)
++      NoteDVConverterTrial(false, {});
+     m_dvSignalling = false;
+     if (restored)
+       CLog::Log(LOGINFO, "DVBridge: native Dolby Vision output ended, normal output restored");
+@@ -13098,8 +13104,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+   if (!native && reason != "settings" && DVBRIDGE::StreamIs3D() && g_dvStreamProfile != 0)
+     reason = "stereo";
+   // Hades: the test of a converter (TestDVConverter()) waits for native output, and says why not
+-  if (m_dvConverterTrial.load(std::memory_order_acquire))
+-    NoteDVConverterTrial(native, reason);
++  if (m_dvConverterTrial.load(std::memory_order_acquire) && !native && !reason.empty())
++    NoteDVConverterTrial(false, reason);
+   // Hades: Dolby Vision for the menus (CDVMenus): this video took the output from them (dv), it is an SDR video
+   // that goes out with them (sdrdv: videoscreen.hadesdvsdrvideo; sdrhdr: expanded to HDR,
+   // videoscreen.hadesdvsdrexpand), they were in Dolby Vision before it and it goes out in its own format (own), or
+diff --git a/xbmc/windowing/gbm/drm/DVConverter.h b/xbmc/windowing/gbm/drm/DVConverter.h
+index 19caf7d6d02aca39e3b5934ed06d66c3d7351d53..efd667bef76c3474e542dd51346ee4b22ae8dfa7 100644
+--- a/xbmc/windowing/gbm/drm/DVConverter.h
++++ b/xbmc/windowing/gbm/drm/DVConverter.h
+@@ -440,6 +440,45 @@ inline const char* TestRefused(const std::optional<uint64_t>& verdict,
+   return "";
+ }
+ 
++//! Snapshot before the first dialog. Even a return to the same sink is a different trial.
++struct TestLink
++{
++  uint32_t connector;
++  unsigned int hotplugs;
++  uint64_t changes;
++  std::string converter;
++  std::string display;
++
++  bool Matches(uint32_t port, unsigned int events, uint64_t generation,
++               std::string_view key, std::string_view edid) const
++  {
++    return connector == port && hotplugs == events && changes == generation &&
++           !converter.empty() && converter == key && !display.empty() && display == edid;
++  }
++};
++
++//! The shared dialog may have been replaced or closed while the display was changing.
++inline bool TestAnswer(bool sameDialog, int64_t elapsedMs, bool yes, bool no, bool timedOut)
++{
++  return sameDialog && elapsedMs >= 500 && (timedOut ? !yes : yes != no);
++}
++
++inline const char* TestUnavailable(bool property, const std::optional<uint64_t>& verdict,
++                                    bool identityProperty, bool identified)
++{
++  if (!property)
++    return "the driver does not expose DVBRIDGE_DV_CONVERTER on this output";
++  if (!verdict || *verdict > 3)
++    return "the driver did not return a recognized converter status";
++  if (!*verdict)
++    return "the driver did not identify an eligible active converter on this output";
++  if (!identityProperty)
++    return "the driver does not expose DVBRIDGE_DV_CONVERTER_ID on this output";
++  if (!identified)
++    return "the converter identity is missing or unreadable";
++  return nullptr;
++}
++
+ //! The answer of the test: only an explicit Yes, given while native output was on, is a Yes
+ inline bool TestConfirmed(bool nativeSeen, bool answeredYes, bool canceled)
+ {
