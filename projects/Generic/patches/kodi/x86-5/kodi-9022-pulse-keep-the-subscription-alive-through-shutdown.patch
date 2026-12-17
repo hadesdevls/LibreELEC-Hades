@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:10:03 +0000
+Subject: [PATCH] [pulse] Keep the subscription alive through shutdown
+
+A device callback can run while the monitor is being destroyed.
+Give it a subscription flag that stays alive until the main loop
+has joined. Disarm the flag before stopping the loop so late
+notifications cannot trigger another device scan.
+---
+ xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp | 62 ++++++++------------
+ 1 file changed, 25 insertions(+), 37 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp
+index a21bd6c37e0cadb44192fe72199689a03fc6c1a8..d4dfa42da3618924e585f3b7888018f7ffcc52b5 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp
+@@ -16,6 +16,7 @@
+ #include "utils/log.h"
+ 
+ #include <array>
++#include <atomic>
+ #include <memory>
+ #include <mutex>
+ 
+@@ -31,14 +32,13 @@ public:
+   CDriverMonitor() = default;
+   virtual ~CDriverMonitor();
+   bool Start(bool allowPipeWireCompatServer);
+-  bool IsInitialized();
+-
+-  CCriticalSection m_sec;
+ 
+ protected:
+   pa_context* m_pContext = nullptr;
+   pa_threaded_mainloop* m_pMainLoop = nullptr;
+-  bool m_isInit = false;
++  // The loop joins before this member is destroyed. A notification never
++  // needs to call into a monitor whose destructor has already started.
++  std::atomic<bool> m_subscribed{false};
+ };
+ 
+ //-----------------------------------------------------------------------------
+@@ -254,35 +254,31 @@ static void SinkCallback(pa_context* c,
+                          uint32_t idx,
+                          void* userdata)
+ {
+-  CDriverMonitor* p = static_cast<CDriverMonitor*>(userdata);
+-  if (!p)
++  const auto* subscribed = static_cast<const std::atomic<bool>*>(userdata);
++  if (!subscribed || !subscribed->load())
+     return;
+ 
+-  std::unique_lock lock(p->m_sec);
+-  if (p->IsInitialized())
++  if ((t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SINK)
+   {
+-    if ((t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SINK)
++    if ((t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_NEW)
+     {
+-      if ((t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_NEW)
+-      {
+-        CLog::Log(LOGDEBUG, "Sink appeared");
+-        CServiceBroker::GetActiveAE()->DeviceCountChange("PULSE");
+-      }
+-      else if ((t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_REMOVE)
+-      {
+-        CLog::Log(LOGDEBUG, "Sink removed");
+-        CServiceBroker::GetActiveAE()->DeviceCountChange("PULSE");
+-      }
+-      else if ((t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_CHANGE)
+-      {
+-        CLog::Log(LOGDEBUG, "Sink changed");
+-      }
++      CLog::Log(LOGDEBUG, "Sink appeared");
++      CServiceBroker::GetActiveAE()->DeviceCountChange("PULSE");
+     }
+-    else
++    else if ((t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_REMOVE)
+     {
+-      CLog::Log(LOGDEBUG, "Not subscribed to Event: {}", static_cast<int>(t));
++      CLog::Log(LOGDEBUG, "Sink removed");
++      CServiceBroker::GetActiveAE()->DeviceCountChange("PULSE");
++    }
++    else if ((t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_CHANGE)
++    {
++      CLog::Log(LOGDEBUG, "Sink changed");
+     }
+   }
++  else
++  {
++    CLog::Log(LOGDEBUG, "Not subscribed to Event: {}", static_cast<int>(t));
++  }
+ }
+ 
+ static void SinkChangedCallback(pa_context *c, pa_subscription_event_type_t t, uint32_t idx, void *userdata)
+@@ -652,7 +648,7 @@ static bool SetupContext(const char* host,
+ 
+ CDriverMonitor::~CDriverMonitor()
+ {
+-  m_isInit = false;
++  m_subscribed = false;
+ 
+   if (m_pMainLoop)
+     pa_threaded_mainloop_stop(m_pMainLoop);
+@@ -671,11 +667,6 @@ CDriverMonitor::~CDriverMonitor()
+   }
+ }
+ 
+-bool CDriverMonitor::IsInitialized()
+-{
+-  return m_isInit;
+-}
+-
+ bool CDriverMonitor::Start(bool allowPipeWireCompatServer)
+ {
+   if (!SetupContext(nullptr, "KodiDriver", &m_pContext, &m_pMainLoop))
+@@ -710,13 +701,10 @@ bool CDriverMonitor::Start(bool allowPipeWireCompatServer)
+   }
+ #endif
+ 
+-  m_isInit = true;
+-
+-  std::unique_lock lock(m_sec);
+-  // Register Callback for Sink changes
+-  pa_context_set_subscribe_callback(m_pContext, SinkCallback, this);
++  m_subscribed = true;
++  pa_context_set_subscribe_callback(m_pContext, SinkCallback, &m_subscribed);
+   const pa_subscription_mask_t mask = pa_subscription_mask_t(PA_SUBSCRIPTION_MASK_SINK);
+-  pa_operation* op = pa_context_subscribe(m_pContext, mask, nullptr, this);
++  pa_operation* op = pa_context_subscribe(m_pContext, mask, nullptr, nullptr);
+   if (op != nullptr)
+     pa_operation_unref(op);
+ 
