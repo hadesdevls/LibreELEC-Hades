@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:22:26 +0000
+Subject: [PATCH] [Hades][Video] Offer the confirmed menu signal for this SDR
+ video
+
+Let the viewer switch an eligible SDR video to the Dolby Vision
+signal already displayed and kept on this connection, or switch
+back. Let the renderer recheck the display and the picture before
+it acts on a request. Do not start a display test, write a setting
+or carry the choice into the next video.
+---
+ .../resources/strings.po                      |  15 ++
+ .../resource.language.en_gb/strings.po        |  12 ++
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |  11 ++
+ .../VideoRenderers/LinuxRendererGLES.cpp      |   3 +
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp |  15 ++
+ xbmc/windowing/gbm/DVSdrSelection.h           |  82 +++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 137 +++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  10 +-
+ 8 files changed, 277 insertions(+), 8 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/DVSdrSelection.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 37780f5c5e5198517546818bd5ec5f3ac49279e5..0fc35d7e4b426e2b18bb28f4753fad3824830a6a 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30759,3 +30759,18 @@ msgstr ""
+ msgctxt "#64582"
+ msgid "Enter a value from {0} to {1} in steps of {2}."
+ msgstr ""
++
++#. Hades: playback information, for the current video
++msgctxt "#64583"
++msgid "Use Dolby Vision for this video"
++msgstr ""
++
++#. Hades: playback information, for the current video
++msgctxt "#64584"
++msgid "Return to SDR for this video"
++msgstr ""
++
++#. Hades: playback information, for the current video
++msgctxt "#64585"
++msgid "Dolby Vision is unavailable for this video on the current display."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 609dab83236348c3a4200e1dd892184495a714bb..91a602ff84aa7088b1efe2fc0427d3fd134d4e2d 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -8778,3 +8778,15 @@ msgstr ""
+ msgctxt "#64582"
+ msgid "Enter a value from {0} to {1} in steps of {2}."
+ msgstr ""
++
++msgctxt "#64583"
++msgid "Use Dolby Vision for this video"
++msgstr ""
++
++msgctxt "#64584"
++msgid "Return to SDR for this video"
++msgstr ""
++
++msgctxt "#64585"
++msgid "Dolby Vision is unavailable for this video on the current display."
++msgstr ""
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index eb860fc923d21c6f04e37f65d34bbf72d2d57cd4..cec80924d1eaebbe583ba4b8e4d3abea81169d06 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -454,6 +454,17 @@ void NewVideo();
+ //! Hades: the count of NewVideo() (any thread): the number of the video of now. A picture takes it with
+ //! its stream (VideoPicture::doviVideo)
+ unsigned int VideoNumber();
++
++// One direction offered for an SDR video. This never enters the saved
++// output choices of a file or the settings of the display.
++enum class SdrAction : uint8_t
++{
++  NONE,
++  TO_DV,
++  TO_SDR
++};
++SdrAction SdrPanelAction(unsigned int video);
++bool RequestSdrAction(unsigned int video, SdrAction action);
+ //! Hades: a picture profile was chosen by hand for the video of now (settings/HadesProfilesKodi.h): what
+ //! native Dolby Vision output read of it when it started (the trims sent, the black lifted, the
+ //! content mapping v4.0) is read again with its next frame (any thread)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 423ad97c4c53a4d50b34d0aed3395444795ba990..0e2793bac7a6a87e8286ce9286b46c3cc32e7023 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -431,6 +431,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+     // Hades: an SDR picture that goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo): drawn
+     // under their GUI (RenderUpdate()) and converted with it; asked before the output transition, which takes it
+     // or ends the menus
++    dvWindow->PrepareSdrAction(picture);
+     m_sdrInMenus = !native && dvWindow->SdrInDVMenus(picture);
+     dvWindow->AskDVMenusSdr(m_sdrInMenus);
+     // Hades: ... and how Dolby Vision Low-Latency maps its pictures to the display, where it is that
+@@ -531,6 +532,8 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   // Hades: ... taken, or not (the menus ended: the ordinary output, as before); in full range, as the GUI is
+   // drawn under the composite, which encodes the range of the output (IsGuiComposite())
+   m_sdrInMenus = m_sdrInMenus && dvWindow && dvWindow->DVMenusCarrySdr();
++  if (dvWindow)
++    dvWindow->OfferSdrAction(picture, m_sdrInMenus);
+   m_fullRange = m_sdrInMenus || m_fullRangeOrdinary;
+   m_dvConvert = false;
+   m_dvConvertSdr = false;
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index 4141c8e89e2721e1694d830e99513863289bd349..7166bbd79c898feead8039909866795694719573 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -815,6 +815,12 @@ std::vector<IntegerSettingOption> CGUIDialogVideoSettings::DVOutputChoices()
+ 
+ std::string CGUIDialogVideoSettings::DVOutputChoiceName()
+ {
++  const auto action = DVBRIDGE::SdrPanelAction(DVBRIDGE::VideoNumber());
++  if (action != DVBRIDGE::SdrAction::NONE)
++  {
++    const int label = action == DVBRIDGE::SdrAction::TO_DV ? 64583 : 64584;
++    return CGUIUtils::GetHadesString(label, label);
++  }
+   const auto list = DVOutputChoices();
+   if (list.size() < 2)
+     return {};
+@@ -829,6 +835,15 @@ std::string CGUIDialogVideoSettings::DVOutputChoiceName()
+ 
+ void CGUIDialogVideoSettings::SelectDVOutput()
+ {
++  const auto video = DVBRIDGE::VideoNumber();
++  const auto action = DVBRIDGE::SdrPanelAction(video);
++  if (action != DVBRIDGE::SdrAction::NONE)
++  {
++    if (!DVBRIDGE::RequestSdrAction(video, action))
++      CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, "Dolby Vision",
++                                             CGUIUtils::GetHadesString(64585, 64585));
++    return;
++  }
+   // (Hades: asked for by the button of the player information, OK on its overview or Dolby Vision
+   // tab, the video OSD or a key of a keymap: each step says in the log what it did, as nothing
+   // shows on the screen where there is nothing to choose)
+diff --git a/xbmc/windowing/gbm/DVSdrSelection.h b/xbmc/windowing/gbm/DVSdrSelection.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..98478019359b37c7debbf9a7b534710aac8f0266
+--- /dev/null
++++ b/xbmc/windowing/gbm/DVSdrSelection.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++
++#include <atomic>
++#include <cstdint>
++
++// One offer from the renderer, for the video whose picture it configured.
++// UI and keymap calls can only request that offer once. The renderer checks
++// the picture, the connection and the output policy again before starting.
++class CDVSdrSelection
++{
++public:
++  using Action = DVBRIDGE::SdrAction;
++
++  // Renderer only. A saved bit alone does not show that this connection
++  // has ever displayed the menu signal.
++  void Seen(int signal, unsigned int connection)
++  {
++    m_signal = signal;
++    m_connection = connection;
++  }
++  void Forget()
++  {
++    m_signal = 0;
++    m_review = 0;
++    m_video = 0;
++    m_offer = 0;
++  }
++  bool SeenHere(int signal, unsigned int connection) const
++  {
++    return signal && signal == m_signal && connection == m_connection;
++  }
++  bool Seen() const { return m_signal != 0; }
++
++  bool Carrying() const { return m_video != 0; }
++  void Carry(unsigned int video) { m_video = video; }
++  bool Carries(unsigned int video) const { return m_video && video == m_video; }
++
++  // The first picture may arrive while the current mode is settling.
++  // Reconsider that picture once on the normal display check.
++  void Review(unsigned int video) { m_review = video; }
++  unsigned int ReviewDue() const { return m_review; }
++
++  void Offer(unsigned int video, Action action)
++  {
++    m_offer = video && action != Action::NONE ? Value(video, action) : 0;
++  }
++  Action Offered(unsigned int video) const
++  {
++    const uint64_t value = m_offer.load();
++    return video && (value >> 8) == video && !(value & REQUEST) ? Decode(value) : Action::NONE;
++  }
++  bool Request(unsigned int video, Action action)
++  {
++    if (!video || action == Action::NONE)
++      return false;
++    uint64_t offer = Value(video, action);
++    return m_offer.compare_exchange_strong(offer, offer | REQUEST);
++  }
++  Action Take(unsigned int video)
++  {
++    m_review = 0;
++    const uint64_t value = m_offer.exchange(0);
++    return video && (value >> 8) == video && (value & REQUEST) ? Decode(value) : Action::NONE;
++  }
++
++private:
++  static constexpr uint64_t REQUEST = 0x80;
++  static uint64_t Value(unsigned int video, Action action)
++  {
++    return (static_cast<uint64_t>(video) << 8) | static_cast<uint64_t>(action);
++  }
++  static Action Decode(uint64_t value) { return static_cast<Action>(value & (REQUEST - 1)); }
++
++  unsigned int m_review{0};
++  unsigned int m_connection{0};
++  int m_signal{0};
++  unsigned int m_video{0};
++  std::atomic<uint64_t> m_offer{0};
++};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index d9aecadf7ab715065ec7b321359899142450be83..1e09c31cea1e9e48a9476e11f8531ba9e948a214 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -11245,7 +11245,7 @@ void CWinSystemGbmGLESContext::DVGuiReuseTell()
+     CLog::Log(LOGINFO, "{}", text);
+ }
+ 
+-CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)
++CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart, bool forSdr)
+ {
+   CDVMenus::State s;
+   s.setting = DVMenusSetting();
+@@ -11257,7 +11257,8 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)
+   s.stereo = GetGfxContext().GetStereoMode() != RenderStereoMode::OFF;
+   s.regions = DVMenusPartialRedraws();
+   s.sdrVideo = m_dvMenusSdr;
+-  s.sdrSetting = DVMenusSdrSetting();
++  s.sdrSetting = DVMenusSdrSetting() ||
++                 (s.sdrVideo && m_sdrSelection.Carries(DVBRIDGE::VideoNumber()));
+   // Hades: ... and whether the user did not keep them in the signal that they hold the output in
+   // (CDVMenusKeep::Refused())
+   if (!forStart)
+@@ -11267,8 +11268,10 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)
+   }
+   const auto& components = CServiceBroker::GetAppComponents();
+   const auto player = components.GetComponent<CApplicationPlayer>();
+-  s.video = (player && (player->IsPlayingVideo() || player->IsPlayingGame())) || m_dvRendererNative ||
+-            g_modeChangeOutput != 0;
++  // The explicit request is made from this video's SDR renderer. A game,
++  // a native video and a mode change still preclude the menu transport.
++  s.video = (player && ((!forSdr && player->IsPlayingVideo()) || player->IsPlayingGame())) ||
++            m_dvRendererNative || g_modeChangeOutput != 0;
+   // (what is left of a video on the output, a change of mode held, an output that a flip that did not come
+   // turned off; and the composition of the GUI over HDR, which the renderer of an HDR video has on)
+   // (and the output that the Dolby Vision signal set up for a video that has not taken it yet:
+@@ -11430,6 +11433,25 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+               "for a moment, the user is asked to keep them in it, and they leave it unless they say yes",
+               CDVMenusKeep::SignalName(signal));
+   }
++  // A per-video request never initiates a display test. Remember only
++  // a signal already shown and accepted on this connection.
++  if (m_sdrSelection.Seen() &&
++      (!setting || m_dvMenusKeep.Armed() || m_displayAsleep || m_dvMenusHotplugs != DVMenusHotplugs()))
++    m_sdrSelection.Forget();
++  else if (setting && signal && m_dvMenusShown && !m_dvMenusKeep.Armed() && !m_displayAsleep &&
++           DVMenusDisplayLooked() &&
++           m_dvMenusHotplugs == DVMenusHotplugs() && CDVMenusKeep::Kept(DVMenusKeptMask(), signal))
++    m_sdrSelection.Seen(signal, m_dvMenusHotplugs);
++
++  if (const auto video = m_sdrSelection.ReviewDue();
++      video && !g_modeChangeOutput && !m_dvMovePending &&
++      m_modeHold.Holding() == CModeChangeHold::Kind::NONE)
++  {
++    m_sdrSelection.Review(0);
++    if (m_videoOutputUp && CanSelectSdrDV(video) && SupportsNativeDVOutput(true))
++      m_sdrSelection.Offer(video, DVBRIDGE::SdrAction::TO_DV);
++  }
++
+   if (!m_dvMenusKeep.Armed())
+     return;
+ 
+@@ -11730,6 +11752,8 @@ void CWinSystemGbmGLESContext::DVMenusEnd(const char* why, bool failed)
+   const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
++  if (failed || m_displayAsleep || m_dvMenusHotplugs != DVMenusHotplugs())
++    m_sdrSelection.Forget();
+   if (failed)
+     m_dvMenusPolicy.Failed(nowMs);
+   m_dvMenusPolicy.TellAgain();
+@@ -12019,14 +12043,113 @@ void CWinSystemGbmGLESContext::DVMenusHandToVideo()
+             m_dvMovePending ? ", and the next frame carries the change of mode" : "");
+ }
+ 
++DVBRIDGE::SdrAction DVBRIDGE::SdrPanelAction(unsigned int video)
++{
++  if (!g_dvStreamSdr || g_dvStreamStereo || !video || video != VideoNumber())
++    return SdrAction::NONE;
++  const auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  const auto action = window ? window->SdrPanelAction(video) : SdrAction::NONE;
++  if (action == SdrAction::NONE)
++    return action;
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  return player && player->IsPlayingVideo() ? action : SdrAction::NONE;
++}
++
++bool DVBRIDGE::RequestSdrAction(unsigned int video, SdrAction action)
++{
++  auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  return window && action != SdrAction::NONE && SdrPanelAction(video) == action &&
++         window->RequestSdrAction(video, action);
++}
++
++bool CWinSystemGbmGLESContext::RequestSdrAction(unsigned int video, DVBRIDGE::SdrAction action)
++{
++  if (!m_sdrSelection.Request(video, action))
++    return false;
++  // The same reconfiguration fence as after a display restoration. No new
++  // reads on the frame path. The UI never operates on the output itself.
++  ++m_dvOutputRestores;
++  return true;
++}
++
++bool CWinSystemGbmGLESContext::CanSelectSdrDV(unsigned int video)
++{
++  if (!m_sdrSelection.Seen() || !video || video != DVBRIDGE::VideoNumber() ||
++      !g_dvStreamSdr || g_dvStreamStereo || m_dvMenus || m_hdr10Menus || m_sdrMenus ||
++      m_dvMenusKeep.Armed() || m_dvMenusKeep.Asking() || m_dvMenusPolicy.Failures())
++    return false;
++  const auto signal = NativeDVSignal();
++  const int bit = signal == DV_DISPLAY::Signal::LOW_LATENCY ? CDVMenusKeep::LOW_LATENCY
++                  : signal == DV_DISPLAY::Signal::HDMI14B   ? CDVMenusKeep::HDMI14B
++                                                            : CDVMenusKeep::STANDARD;
++  return m_sdrSelection.SeenHere(bit, DVMenusHotplugs()) &&
++         CDVMenusKeep::Kept(DVMenusKeptMask(), bit) &&
++         CDVMenus::Start(DVMenusState(true, true), false) == CDVMenus::Why::NONE;
++}
++
++void CWinSystemGbmGLESContext::PrepareSdrAction(const VideoPicture& picture)
++{
++  using DVBRIDGE::SdrAction;
++  const auto video = picture.doviVideo;
++  const auto action = m_sdrSelection.Take(video);
++  if (m_sdrSelection.Carrying() &&
++      (!m_sdrSelection.Carries(video) || video != DVBRIDGE::VideoNumber()))
++  {
++    m_sdrSelection.Carry(0);
++    m_dvMenusSdrOpen = m_dvMenus && DVMenusSdrSetting();
++  }
++  if (action == SdrAction::NONE || !video || video != DVBRIDGE::VideoNumber())
++    return;
++  if (action == SdrAction::TO_SDR)
++  {
++    m_sdrSelection.Carry(0);
++    m_dvMenusSdrOpen = false;
++    return;
++  }
++  if (!(picture.iFlags & DVP_FLAG_INTERLACED) && DVMenusSdrPicture(picture) &&
++      CanSelectSdrDV(video) && SupportsNativeDVOutput() &&
++      video == DVBRIDGE::VideoNumber() && DVMenusBegin())
++  {
++    if (m_sdrSelection.SeenHere(DVMenusHeldSignalBit(), DVMenusHotplugs()) &&
++        DVMenusDisplayLooked() && HeldSignalIsNow() && video == DVBRIDGE::VideoNumber())
++    {
++      m_sdrSelection.Carry(video);
++      m_dvMenusSdrOpen = true;
++      return;
++    }
++    DVMenusEnd("the display changed during the SDR output selection", false);
++  }
++  m_sdrSelection.Forget();
++  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, "Dolby Vision",
++                                         CGUIUtils::GetHadesString(64585, 64585));
++}
++
++void CWinSystemGbmGLESContext::OfferSdrAction(const VideoPicture& picture, bool carried)
++{
++  using DVBRIDGE::SdrAction;
++  if (!carried)
++    m_sdrSelection.Carry(0);
++  const auto video = picture.doviVideo;
++  if (!video || !g_dvStreamSdr || video != DVBRIDGE::VideoNumber())
++    return;
++  if (carried)
++    m_sdrSelection.Offer(video, SdrAction::TO_SDR);
++  else if (m_sdrSelection.Seen() && !(picture.iFlags & DVP_FLAG_INTERLACED) && DVMenusSdrPicture(picture))
++    m_sdrSelection.Review(video);
++}
++
+ bool CWinSystemGbmGLESContext::SdrInDVMenus(const VideoPicture& picture) const
+ {
+-  CDVMenus::Sdr v;
+-  v.open = m_dvMenusSdrOpen;
+   // (the signal for this video: the settings of Low-Latency and of the HDMI 1.4b signalling are read again when a
+   // video starts, DVNewVideo(); where they choose another one than the menus hold the output in, the video ends
+   // the menus and goes out in SDR)
+-  v.signal = HeldSignalIsNow();
++  return m_dvMenusSdrOpen && HeldSignalIsNow() && DVMenusSdrPicture(picture);
++}
++
++bool CWinSystemGbmGLESContext::DVMenusSdrPicture(const VideoPicture& picture) const
++{
++  CDVMenus::Sdr v;
++  v.open = v.signal = true;
+   v.sdr = picture.hdrType == StreamHdrType::HDR_TYPE_NONE &&
+           picture.color_transfer != AVCOL_TRC_SMPTE2084 &&
+           picture.color_transfer != AVCOL_TRC_ARIB_STD_B67 && !DVBridgeRequested(&picture);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 5f01a325856b83bf649a482e401491bfd5313b1a..c5a641a12f7fc11a9049d4eceb93c2984880163c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -47,6 +47,7 @@
+ #include "DVHdr10PlusFill.h"
+ #include "DVMenus.h"
+ #include "DVMenusKeep.h"
++#include "DVSdrSelection.h"
+ #include "Hdr10Menus.h"
+ #include "DVModeMove.h"
+ #include "DVPathChoice.h"
+@@ -196,6 +197,10 @@ public:
+   //! CDVMenus::CarriesSdr()): whether this picture would, as things are now (any thread: the renderer asks it
+   //! as it is configured, and for each picture, ConfigChanged())
+   bool SdrInDVMenus(const VideoPicture& picture) const;
++  DVBRIDGE::SdrAction SdrPanelAction(unsigned int video) const { return m_sdrSelection.Offered(video); }
++  bool RequestSdrAction(unsigned int video, DVBRIDGE::SdrAction action);
++  void PrepareSdrAction(const VideoPicture& picture);
++  void OfferSdrAction(const VideoPicture& picture, bool carried);
+   //! ... the renderer configured now draws it under their GUI (into the framebuffer of
+   //! BeginDVMenusSdrVideo()): told before its output transition, which takes it or ends them
+   void AskDVMenusSdr(bool asked) { m_dvMenusSdrAsked = asked; }
+@@ -1644,7 +1649,10 @@ private:
+   //! HDR over the tunnel)
+   int DVMenusHeldSignalBit() const;
+   void DVMenusUpdate();
+-  CDVMenus::State DVMenusState(bool forStart);
++  CDVMenus::State DVMenusState(bool forStart, bool forSdr = false);
++  CDVSdrSelection m_sdrSelection;
++  bool CanSelectSdrDV(unsigned int video);
++  bool DVMenusSdrPicture(const VideoPicture& picture) const;
+   //! Hades: the mapping of Low-Latency for the menus: the display's target (DVLowLatencyTarget()), with the
+   //! source of the signal (BT.2020, which the GUI's BT.709 is within); false where it cannot be used
+   bool DVMenusLowLatencyMapping(dvbridge_hdr10_mapping* mapping, bool* manual = nullptr) const;
