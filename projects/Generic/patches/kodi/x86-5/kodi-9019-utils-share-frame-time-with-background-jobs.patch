@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:10:02 +0000
+Subject: [PATCH] [utils] Share frame time with background jobs
+
+A job can finish while the render thread publishes the time of
+a frame. Share only the whole milliseconds with readers. The
+fractional clock still belongs to the render thread.
+---
+ xbmc/utils/TimeUtils.cpp | 12 ++++++++----
+ xbmc/utils/TimeUtils.h   |  6 +-----
+ 2 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/utils/TimeUtils.cpp b/xbmc/utils/TimeUtils.cpp
+index 2f6ee4c5e1f465fc55ac09cb13dc1ccf37d5c633..5f186bcbf6a36bac61d042bb888e59f3437e6388 100644
+--- a/xbmc/utils/TimeUtils.cpp
++++ b/xbmc/utils/TimeUtils.cpp
+@@ -14,6 +14,7 @@
+ #include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
+@@ -64,10 +65,12 @@ int64_t CurrentHostFrequency(void)
+ #endif
+ }
+ 
+-unsigned int CTimeUtils::frameTime = 0;
+-
+ namespace
+ {
++// Workers only need a snapshot of the whole milliseconds. The render
++// thread alone advances the clock and keeps its fractional part.
++std::atomic<unsigned int> frameTime{0};
++
+ // the clock of the animations with the fractions of the refresh periods (frameTime is its whole ms),
+ // and the time of its last update
+ double exactFrameTime = 0.0;
+@@ -103,12 +106,13 @@ void CTimeUtils::UpdateFrameTime(bool flip)
+       1000.0 / static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS()));
+   lastUpdateTime = now;
+   // (the whole ms wrap around after 49.7 days, as they did)
+-  frameTime = static_cast<unsigned int>(static_cast<uint64_t>(exactFrameTime));
++  frameTime.store(static_cast<unsigned int>(static_cast<uint64_t>(exactFrameTime)),
++                  std::memory_order_relaxed);
+ }
+ 
+ unsigned int CTimeUtils::GetFrameTime()
+ {
+-  return frameTime;
++  return frameTime.load(std::memory_order_relaxed);
+ }
+ 
+ CDateTime CTimeUtils::GetLocalTime(time_t time)
+diff --git a/xbmc/utils/TimeUtils.h b/xbmc/utils/TimeUtils.h
+index b20e2e609c7dcb682360510d5d15b778e8d135b3..8c5efae9f536e383a9a51c975390fd65bc9eb7d1 100644
+--- a/xbmc/utils/TimeUtils.h
++++ b/xbmc/utils/TimeUtils.h
+@@ -28,8 +28,7 @@ public:
+   static void UpdateFrameTime(bool flip);
+   
+   /*!
+-   * @brief Returns the frame time in MS
+-   * @note Not threadsafe
++   * @brief Return the latest frame time in milliseconds on any thread.
+    */
+   static unsigned int GetFrameTime();
+ 
+@@ -54,8 +53,5 @@ public:
+    * @param hhmmss Time string in the format HH:MM:SS
+   */
+   static std::string WithoutSeconds(const std::string& hhmmss);
+-
+-private:
+-  static unsigned int frameTime;
+ };
+ 
