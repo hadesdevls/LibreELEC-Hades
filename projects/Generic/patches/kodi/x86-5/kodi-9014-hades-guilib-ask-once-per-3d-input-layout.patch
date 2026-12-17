@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:09:17 +0000
+Subject: [PATCH] [Hades][guilib] Ask once per 3D input layout
+
+Back closes the dialog without choosing a mode. Another AV change
+can arrive immediately, pause the movie again and reopen the same
+dialog. NTM-3D reported the apparent freeze on the LibreELEC forum.
+
+Consume the input layout change under the existing video cache lock
+before pausing. A different layout, even a change of eye order, stays
+pending if it arrives during the dialog. Closing the player clears
+the cache. Manual selection and the other playback policies do not
+consume the change.
+---
+ xbmc/cores/DataCacheCore.cpp         | 13 ++++++++++++-
+ xbmc/cores/DataCacheCore.h           |  3 +++
+ xbmc/guilib/StereoscopicsManager.cpp | 23 ++++++++++++++---------
+ xbmc/guilib/StereoscopicsManager.h   |  2 +-
+ 4 files changed, 30 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index 424919f8ebe2e42235f2f4a4058b6fdf8d387255..8c34bd0aec341dba7fa765b873a684f01e088452 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -135,7 +135,11 @@ void CDataCacheCore::SetVideoStereoMode(std::string mode)
+ {
+   std::unique_lock lock(m_videoPlayerSection);
+ 
+-  m_playerVideoInfo.stereoMode = std::move(mode);
++  if (m_playerVideoInfo.stereoMode != mode)
++  {
++    m_playerVideoInfo.stereoMode = std::move(mode);
++    m_playerVideoInfo.stereoModeChanged = true;
++  }
+ }
+ 
+ std::string CDataCacheCore::GetVideoStereoMode()
+@@ -145,6 +149,13 @@ std::string CDataCacheCore::GetVideoStereoMode()
+   return m_playerVideoInfo.stereoMode;
+ }
+ 
++bool CDataCacheCore::ConsumeVideoStereoModeChange(const std::string& mode)
++{
++  std::unique_lock lock(m_videoPlayerSection);
++  return m_playerVideoInfo.stereoMode == mode &&
++         std::exchange(m_playerVideoInfo.stereoModeChanged, false);
++}
++
+ void CDataCacheCore::SetVideoSecondView(std::string why)
+ {
+   std::unique_lock lock(m_videoPlayerSection);
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index 2c8f215cc96d06c14d87a8fd7a9bbbe6dbab32fc..68f0a71069ad72f97499c0c3ad4074307d358164 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -40,6 +40,8 @@ public:
+   std::string GetVideoPixelFormat();
+   void SetVideoStereoMode(std::string mode);
+   std::string GetVideoStereoMode();
++  //! Consume a change once, only if the caller still sees the current input layout.
++  bool ConsumeVideoStereoModeChange(const std::string& mode);
+   //! Hades: why the second view of a 3D video of two views (KODI::MULTIVIEW) is not shown, for the
+   //! player information: "slow" (the processor did not decode both in time, and the video went
+   //! back to its base view), "dvipt" (Dolby Vision whose base layer is no picture by itself: one
+@@ -274,6 +276,7 @@ protected:
+   {
+     std::string decoderName;
+     bool isHwDecoder;
++    bool stereoModeChanged;
+     std::string deintMethod;
+     std::string pixFormat;
+     std::string stereoMode;
+diff --git a/xbmc/guilib/StereoscopicsManager.cpp b/xbmc/guilib/StereoscopicsManager.cpp
+index 391b5e7c2edc799478598e5297dd4a7ce46cfb2d..0dc33dd432b92f0e72d317842547bcdd08849f43 100644
+--- a/xbmc/guilib/StereoscopicsManager.cpp
++++ b/xbmc/guilib/StereoscopicsManager.cpp
+@@ -437,9 +437,13 @@ RenderStereoMode CStereoscopicsManager::GetStereoModeByUserChoice() const
+ }
+ 
+ RenderStereoMode CStereoscopicsManager::GetStereoModeOfPlayingVideo(void) const
++{
++  return MovieStereoMode(GetVideoStereoMode());
++}
++
++RenderStereoMode CStereoscopicsManager::MovieStereoMode(const std::string& playerMode)
+ {
+   RenderStereoMode mode = RenderStereoMode::OFF;
+-  std::string playerMode = GetVideoStereoMode();
+ 
+   if (!playerMode.empty())
+   {
+@@ -853,12 +857,6 @@ std::string CStereoscopicsManager::GetVideoStereoMode() const
+   return playerMode;
+ }
+ 
+-bool CStereoscopicsManager::IsVideoStereoscopic() const
+-{
+-  std::string mode = GetVideoStereoMode();
+-  return !mode.empty() && mode != "mono";
+-}
+-
+ void CStereoscopicsManager::OnStreamChange()
+ {
+   STEREOSCOPIC_PLAYBACK_MODE playbackMode = static_cast<STEREOSCOPIC_PLAYBACK_MODE>(m_settings->GetInt(CSettings::SETTING_VIDEOPLAYER_STEREOSCOPICPLAYBACKMODE));
+@@ -868,7 +866,8 @@ void CStereoscopicsManager::OnStreamChange()
+   if (playbackMode == STEREOSCOPIC_PLAYBACK_MODE_IGNORE && mode == RenderStereoMode::OFF)
+     return;
+ 
+-  if (!CStereoscopicsManager::IsVideoStereoscopic())
++  const std::string playerMode = GetVideoStereoMode();
++  if (playerMode.empty() || playerMode == "mono")
+   {
+     // exit stereo mode if started item is not stereoscopic
+     // and if user prefers to stop 3D playback when movie is finished
+@@ -886,7 +885,7 @@ void CStereoscopicsManager::OnStreamChange()
+   }
+ 
+   RenderStereoMode preferred = GetPreferredPlaybackMode();
+-  RenderStereoMode playing = GetStereoModeOfPlayingVideo();
++  RenderStereoMode playing = MovieStereoMode(playerMode);
+ 
+   if (mode != RenderStereoMode::OFF)
+   {
+@@ -906,6 +905,12 @@ void CStereoscopicsManager::OnStreamChange()
+   {
+   case STEREOSCOPIC_PLAYBACK_MODE_ASK: // Ask
+     {
++      // The player also sends AV changes for audio and subtitles. After Back, another
++      // notification for the same layout must not pause the movie and reopen the dialog.
++      // Consume the change before opening so a new layout during the dialog stays pending.
++      if (!CServiceBroker::GetDataCacheCore().ConsumeVideoStereoModeChange(playerMode))
++        return;
++
+       CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_PAUSE);
+ 
+       CGUIDialogSelect* pDlgSelect = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
+diff --git a/xbmc/guilib/StereoscopicsManager.h b/xbmc/guilib/StereoscopicsManager.h
+index 31788cc4eea926a1bcf61110e68aa1c1639701a5..6949ff4b305b5c028ab79774317dcdad0af2a5ce 100644
+--- a/xbmc/guilib/StereoscopicsManager.h
++++ b/xbmc/guilib/StereoscopicsManager.h
+@@ -86,7 +86,7 @@ private:
+   RenderStereoMode GetStereoModeOfPlayingVideo(void) const;
+   RenderStereoMode GetPreferredPlaybackMode(void) const;
+   std::string GetVideoStereoMode() const;
+-  bool IsVideoStereoscopic() const;
++  static RenderStereoMode MovieStereoMode(const std::string& playerMode);
+ 
+   void SetStereoModeByUser(const RenderStereoMode mode);
+ 
