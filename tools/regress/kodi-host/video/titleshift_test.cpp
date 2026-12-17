@@ -776,7 +776,9 @@ int main()
             Count(Body(vps, "void CVideoPlayerSubtitle::DecodePacket("),
                   "      overlay->SetSubtitleStream(m_subtitleStream);\n      // Hades: a line of a subtitle file is kept "
                   "on the file's time\n      // (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)\n      if (m_fromFile)\n"
-                  "        overlay->ToFileTime(pPacket->m_ptsOffset);\n      auto group{InitialiseNewOverlayGroup(overlay)};") == 1 &&
+                  "        overlay->ToFileTime(pPacket->m_ptsOffset);\n"
+                  "      const bool externalPgs = m_fromFile && m_streaminfo.codec == AV_CODEC_ID_HDMV_PGS_SUBTITLE;\n"
+                  "      auto group{InitialiseNewOverlayGroup(overlay, externalPgs)};") == 1 &&
             Count(vps, "  group->TakeFileTime(*overlay); // (Hades)") == 1,
         "every line of a subtitle file is put on the file's time, and its group with it (VideoPlayerSubtitle.cpp)");
   check(Count(vp, "      m_VideoPlayerSubtitle->SetFromFile(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX_SUB);\n"
@@ -790,7 +792,7 @@ int main()
   // (2.0: the overlays of a picture picked in OverlaySelection.h, for ProcessOverlays() and for a pause)
   check(Count(Body(Read("xbmc/cores/VideoPlayer/OverlaySelection.h"), "inline bool OnScreenWith("),
               "  return OverlayShownAt(overlay.iPTSStartTime, overlay.iPTSStopTime,\n"
-              "                        container.TimeFor(overlay, matchTime));") == 1,
+              "                        container.TimeFor(overlay, matchTime, usedTitleShift));") == 1,
         "a picture shows the lines by their time (OverlaySelection.h, OnScreenWith())");
   check(Count(vp, "                                   m_titleShift.At(m_clock.GetClock())); // (Hades)\n"
                   "    // Hades: and the lines of a subtitle file of pictures\n    UpdateSubtitleFileTime();") == 1,

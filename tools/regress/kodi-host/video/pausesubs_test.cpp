@@ -393,15 +393,82 @@ std::string Body(const std::string& text, const std::string& head)
   return "";
 }
 
+void PgsPlacement()
+{
+  namespace F = KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME;
+  constexpr double offset = 100000.0;
+  constexpr double titleShift = 72000.0;
+  constexpr double delay = 50000.0;
+  constexpr double picture = 9978000.0;
+  const auto put = [](CDVDOverlayContainer& c, bool external, bool forced) {
+    auto group = std::make_shared<CDVDOverlayGroup>(external);
+    group->iPTSStartTime = 10.0 * S - offset;
+    group->iPTSStopTime = 12.0 * S - offset;
+    group->bForced = forced;
+    group->m_overlays.push_back(Line(10.0, 12.0, forced));
+    group->ToFileTime(offset);
+    c.ProcessAndAddOverlayIfValid(group);
+    return group;
+  };
+  std::vector<F::Placement> reports;
+  CDVDOverlayContainer c;
+  c.SetTitleShift(titleShift);
+  const auto group = put(c, true, false);
+  const SubtitleChoice shown{true, delay, 1};
+  const auto before = PickOverlays(c, picture, FRAME, shown);
+  const auto withLog = PickOverlays(c, picture, FRAME, shown, &reports);
+  check(before.candidates == withLog.candidates && Shown(before) == Shown(withLog),
+        "external PGS selects and draws the same line with the diagnostic enabled");
+  check(reports.size() == 1 && reports[0].cue == 10.0 * S &&
+            reports[0].previous == 9950000.0 && reports[0].title == picture &&
+            reports[0].title - reports[0].previous == 28000.0 && reports[0].picture == picture,
+        "external PGS logs both placements on the same clock, 28 ms apart including the delay");
+  reports.clear();
+  PickOverlays(c, picture + FRAME, FRAME, shown, &reports);
+  check(reports.empty(), "a PGS line is logged once, not on each picture");
+  reports.clear();
+
+  c.ClearFileLines();
+  check(c.GetSubtitleSize() == 0, "a new read drops the PGS group");
+  put(c, true, false);
+  PickOverlays(c, picture, FRAME, {false, delay, 2}, &reports);
+  check(reports.empty(), "a hidden PGS line is not reported as presented");
+  PickOverlays(c, picture, FRAME, shown, &reports);
+  check(reports.size() == 1, "after a new read or showing the subtitles the cue is reported");
+  reports.clear();
+
+  CDVDOverlayContainer forced;
+  forced.SetTitleShift(titleShift);
+  put(forced, true, true);
+  PickOverlays(forced, 9928000.0, FRAME, {false, delay, 2}, &reports);
+  check(reports.size() == 1 && reports[0].previous == 9900000.0 &&
+            reports[0].title == 9928000.0,
+        "a forced external PGS line uses both clocks without the subtitle delay");
+  reports.clear();
+
+  CDVDOverlayContainer other;
+  other.SetTitleShift(titleShift);
+  put(other, false, false);
+  PickOverlays(other, picture, FRAME, shown, &reports);
+  check(reports.empty(), "other subtitles do not produce external PGS placement messages");
+
+  CDVDOverlayContainer noTitle;
+  put(noTitle, true, false);
+  PickOverlays(noTitle, picture, FRAME, shown, &reports);
+  check(reports.empty(), "a PGS file without a title's clock does not produce the comparison");
+}
+
 void Source()
 {
   const std::string vpv{Read("xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp")};
   const std::string process{Body(vpv, "void CVideoPlayerVideo::ProcessOverlays(")};
   check(Count(process, "  const KODI::VIDEOPLAYER::SubtitleChoice choice{m_renderManager.SubtitleChoiceNow()};") == 1 &&
             Count(process, "    m_pOverlayContainer->CleanUp(matchPts - choice.delay);") == 1 &&
-            Count(process, "  m_renderManager.AddOverlays(\n"
-                           "      KODI::VIDEOPLAYER::PickOverlays(*m_pOverlayContainer, pts, pSource->iDuration, "
-                           "choice));") == 1 &&
+            Count(process, "  auto pick = KODI::VIDEOPLAYER::PickOverlays(\n"
+                           "      *m_pOverlayContainer, pts, pSource->iDuration, choice,\n"
+                           "      CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG) ? &pgsPlacements : nullptr);") == 1 &&
+            Count(process, "  m_renderManager.AddOverlays(std::move(pick));") == 1 &&
+            Count(process, "External PGS on Blu-ray: file cue") == 1 &&
             Count(process, "AddOverlay(") == 0,
         "the player picks with the render manager's choice and hands the pick over (ProcessOverlays())");
   check(Count(Body(vpv, "void CVideoPlayerVideo::EnableSubtitle("), "  m_renderManager.SetSubtitlesShown(bEnable);") == 1 &&
@@ -472,6 +539,7 @@ int main()
 {
   Sweep();
   Paused();
+  PgsPlacement();
   Source();
   if (failures)
     std::printf("PAUSESUBS FAILED (%d failed)\n", failures);

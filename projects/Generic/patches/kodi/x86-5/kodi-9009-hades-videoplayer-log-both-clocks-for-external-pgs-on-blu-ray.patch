@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:09:45 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Log both clocks for external PGS on
+ Blu-ray
+
+Log the previous and title-based placement when an external PGS cue
+is selected for a picture. Use the same title shift that selected
+the cue, include the subtitle delay where applicable and report
+each visible cue once in the debug log.
+---
+ .../DVDCodecs/Overlay/DVDOverlay.h            | 21 +++++++++--
+ .../cores/VideoPlayer/DVDOverlayContainer.cpp | 12 ++++--
+ xbmc/cores/VideoPlayer/DVDOverlayContainer.h  |  4 +-
+ xbmc/cores/VideoPlayer/OverlaySelection.h     | 37 +++++++++++++++++--
+ xbmc/cores/VideoPlayer/SubtitleFileTime.h     | 15 ++++++++
+ .../cores/VideoPlayer/VideoPlayerSubtitle.cpp | 10 +++--
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   | 14 ++++++-
+ 7 files changed, 96 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+index b3232e2dcaec0aa5fa99b963f0662de494c6ebbd..cbedfcc5d90a60ac49188367f2f18014503f16fd 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+@@ -10,6 +10,7 @@
+ 
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ 
++#include <atomic>
+ #include <memory>
+ #include <stdexcept>
+ #include <vector>
+@@ -197,11 +198,25 @@ class CDVDOverlayGroup : public CDVDOverlay
+ public:
+   ~CDVDOverlayGroup() override = default;
+ 
+-  CDVDOverlayGroup()
+-    : CDVDOverlay(DVDOVERLAY_TYPE_GROUP)
++  explicit CDVDOverlayGroup(bool externalPgs = false)
++    : CDVDOverlay(DVDOVERLAY_TYPE_GROUP), m_externalPgs(externalPgs)
+   {
+   }
+ 
+-  CDVDOverlayGroup(const CDVDOverlayGroup& src) : CDVDOverlay(src), m_overlays(src.m_overlays) {}
++  CDVDOverlayGroup(const CDVDOverlayGroup& src)
++    : CDVDOverlay(src), m_overlays(src.m_overlays), m_externalPgs(src.m_externalPgs)
++  {
++  }
++
++  bool IsExternalPgs() const { return m_externalPgs; }
++  bool ReportPgsPlacementOnce()
++  {
++    return !m_pgsPlacementReported.exchange(true, std::memory_order_relaxed);
++  }
++
+   VecOverlays m_overlays;
++
++private:
++  bool m_externalPgs{false};
++  std::atomic<bool> m_pgsPlacementReported{false};
+ };
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+index da9e8ca2ef580b4187d39da3986d407d38687f96..a2ddba52f787e2ad88b974a4ded3b99ff26edd6f 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+@@ -121,13 +121,19 @@ void CDVDOverlayContainer::SetTitleShift(std::optional<double> shift)
+   m_titleShift = shift ? *shift : std::numeric_limits<double>::quiet_NaN();
+ }
+ 
+-double CDVDOverlayContainer::TimeFor(const CDVDOverlay& overlay, double pts) const
++double CDVDOverlayContainer::TimeFor(const CDVDOverlay& overlay,
++                                     double pts,
++                                     std::optional<double>* usedTitleShift) const
+ {
++  if (usedTitleShift)
++    usedTitleShift->reset();
+   if (!overlay.OnFileTime() || pts == DVD_NOPTS_VALUE)
+     return pts;
+   const double shift{m_titleShift};
+-  return KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME::TimeFor(
+-      pts, std::isnan(shift) ? std::nullopt : std::optional<double>(shift), overlay.FileOffset());
++  const std::optional<double> titleShift = std::isnan(shift) ? std::nullopt : std::optional<double>(shift);
++  if (usedTitleShift)
++    *usedTitleShift = titleShift;
++  return KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME::TimeFor(pts, titleShift, overlay.FileOffset());
+ }
+ 
+ void CDVDOverlayContainer::ClearFileLines()
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+index 431e06532ada2933e2e8bb0ec30a8b9327b93ee1..3bcee3467174dcac882f2da91439300b2c94a79a 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+@@ -81,7 +81,9 @@ public:
+    *        of a subtitle file is on the file's time, the title's (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME);
+    *        the others are on the player's time, pts
+    */
+-  double TimeFor(const CDVDOverlay& overlay, double pts) const;
++  double TimeFor(const CDVDOverlay& overlay,
++                 double pts,
++                 std::optional<double>* usedTitleShift = nullptr) const;
+ 
+   /*!
+    * \brief Hades: delete the lines of a subtitle file, which is read again from elsewhere
+diff --git a/xbmc/cores/VideoPlayer/OverlaySelection.h b/xbmc/cores/VideoPlayer/OverlaySelection.h
+index ce6ec9747a66eba59b7b3db107fd26efdda0e396..c012d09b58e909bee14d801cfcc0761f6ee7f748 100644
+--- a/xbmc/cores/VideoPlayer/OverlaySelection.h
++++ b/xbmc/cores/VideoPlayer/OverlaySelection.h
+@@ -11,11 +11,14 @@
+ #include "DVDCodecs/Overlay/DVDOverlay.h"
+ #include "DVDOverlayContainer.h"
+ #include "OverlayFrameMatch.h"
++#include "SubtitleFileTime.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <utility>
+ #include <vector>
+ 
+@@ -62,12 +65,13 @@ inline bool OnScreenWith(const CDVDOverlayContainer& container,
+                          const CDVDOverlay& overlay,
+                          double pts,
+                          double duration,
+-                         double delay)
++                         double delay,
++                         std::optional<double>* usedTitleShift = nullptr)
+ {
+   const double matchPts{OverlayMatchTime(pts, duration)};
+   const double matchTime{overlay.bForced ? matchPts : matchPts - delay};
+   return OverlayShownAt(overlay.iPTSStartTime, overlay.iPTSStopTime,
+-                        container.TimeFor(overlay, matchTime));
++                        container.TimeFor(overlay, matchTime, usedTitleShift));
+ }
+ 
+ //! The overlays of the container on screen with a picture at pts that lasts duration, under the
+@@ -75,7 +79,8 @@ inline bool OnScreenWith(const CDVDOverlayContainer& container,
+ inline OverlayPick PickOverlays(CDVDOverlayContainer& container,
+                                 double pts,
+                                 double duration,
+-                                const SubtitleChoice& choice)
++                                const SubtitleChoice& choice,
++                                std::vector<SUBTITLE_FILE_TIME::Placement>* pgsPlacements = nullptr)
+ {
+   OverlayPick pick;
+   pick.valid = true;
+@@ -90,8 +95,32 @@ inline OverlayPick PickOverlays(CDVDOverlayContainer& container,
+   pick.generation = container.Generation();
+   for (const std::shared_ptr<CDVDOverlay>& overlay : *container.GetOverlays())
+   {
+-    if (OnScreenWith(container, *overlay, pts, duration, choice.delay))
++    if (!pgsPlacements)
++    {
++      if (OnScreenWith(container, *overlay, pts, duration, choice.delay))
++        pick.candidates.push_back(overlay);
++      continue;
++    }
++
++    CDVDOverlayGroup* pgs = overlay->IsOverlayType(DVDOVERLAY_TYPE_GROUP)
++                                ? static_cast<CDVDOverlayGroup*>(overlay.get())
++                                : nullptr;
++    if (pgs && !pgs->IsExternalPgs())
++      pgs = nullptr;
++
++    std::optional<double> shift;
++    if (OnScreenWith(container, *overlay, pts, duration, choice.delay, pgs ? &shift : nullptr))
++    {
+       pick.candidates.push_back(overlay);
++      if (pgs && shift && std::isfinite(*shift) && (choice.on || overlay->bForced) &&
++          std::isfinite(overlay->iPTSStartTime) && overlay->iPTSStartTime != DVD_NOPTS_VALUE &&
++          pgs->ReportPgsPlacementOnce())
++      {
++        pgsPlacements->push_back(SUBTITLE_FILE_TIME::PlacementOf(
++            overlay->iPTSStartTime, overlay->FileOffset(), *shift,
++            overlay->bForced ? 0.0 : choice.delay, pts));
++      }
++    }
+   }
+   return pick;
+ }
+diff --git a/xbmc/cores/VideoPlayer/SubtitleFileTime.h b/xbmc/cores/VideoPlayer/SubtitleFileTime.h
+index 9aa28c1c10aac195e3073435f30be7c7c4954bb0..ff2d2a741628fd27d0743b32e3e3f263a5e32721 100644
+--- a/xbmc/cores/VideoPlayer/SubtitleFileTime.h
++++ b/xbmc/cores/VideoPlayer/SubtitleFileTime.h
+@@ -30,6 +30,21 @@
+  */
+ namespace KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME
+ {
++//! The ideal placement of a picture subtitle on the player's clock, in DVD_TIME_BASE units.
++struct Placement
++{
++  double cue;
++  double previous;
++  double title;
++  double picture;
++};
++
++constexpr Placement PlacementOf(double cue, double packetOffset, double titleShift,
++                                 double delay, double picture)
++{
++  return {cue, cue - packetOffset + delay, cue - titleShift + delay, picture};
++}
++
+ //! A jump of the title's time against the player's. The player takes off a jump of its own times of
+ //! a second or more (CVideoPlayer::CheckContinuity()): what is left smaller is a step it kept, which
+ //! the comparison follows; a second or more is another playlist, whose time starts again.
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+index 00cf6eef5a8fc822aa0e2381ea0a6a68b332e5a2..8a0efc870b1b7dea26160868d85fc41251361c37 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+@@ -42,9 +42,10 @@ void CVideoPlayerSubtitle::Flush()
+ 
+ namespace
+ {
+-std::shared_ptr<CDVDOverlayGroup> InitialiseNewOverlayGroup(std::shared_ptr<CDVDOverlay>& overlay)
++std::shared_ptr<CDVDOverlayGroup> InitialiseNewOverlayGroup(std::shared_ptr<CDVDOverlay>& overlay,
++                                                           bool externalPgs)
+ {
+-  auto group{std::make_shared<CDVDOverlayGroup>()};
++  auto group{std::make_shared<CDVDOverlayGroup>(externalPgs)};
+   group->iPTSStartTime = overlay->iPTSStartTime;
+   group->iPTSStopTime = overlay->iPTSStopTime;
+   group->bForced = overlay->bForced;
+@@ -317,7 +318,8 @@ void CVideoPlayerSubtitle::DecodePacket(DemuxPacket* pPacket)
+       // (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)
+       if (m_fromFile)
+         overlay->ToFileTime(pPacket->m_ptsOffset);
+-      auto group{InitialiseNewOverlayGroup(overlay)};
++      const bool externalPgs = m_fromFile && m_streaminfo.codec == AV_CODEC_ID_HDMV_PGS_SUBTITLE;
++      auto group{InitialiseNewOverlayGroup(overlay, externalPgs)};
+       while ((overlay = m_pOverlayCodec->GetOverlay()) != nullptr)
+       {
+         overlay->SetSubtitleStream(m_subtitleStream);
+@@ -328,7 +330,7 @@ void CVideoPlayerSubtitle::DecodePacket(DemuxPacket* pPacket)
+         else
+         {
+           m_pOverlayContainer->ProcessAndAddOverlayIfValid(group);
+-          group = InitialiseNewOverlayGroup(overlay);
++          group = InitialiseNewOverlayGroup(overlay, externalPgs);
+         }
+       }
+       m_pOverlayContainer->ProcessAndAddOverlayIfValid(group);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 1f05f03cca8bdb15252356aa8b5ff5570ea0b32c..5e187f5d80243393508c79859ded51c06c5fe2fe 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -1190,8 +1190,18 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
+   // Hades: those on screen with the frame, forced or not (OnScreenWith(): a line of a subtitle
+   // file at the frame's time on the title), kept with what they were picked with; the frame draws
+   // the forced ones and the others where subtitles are shown, as before (Shown())
+-  m_renderManager.AddOverlays(
+-      KODI::VIDEOPLAYER::PickOverlays(*m_pOverlayContainer, pts, pSource->iDuration, choice));
++  std::vector<KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME::Placement> pgsPlacements;
++  auto pick = KODI::VIDEOPLAYER::PickOverlays(
++      *m_pOverlayContainer, pts, pSource->iDuration, choice,
++      CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG) ? &pgsPlacements : nullptr);
++  m_renderManager.AddOverlays(std::move(pick));
++
++  for (const auto& p : pgsPlacements)
++    CLog::Log(LOGDEBUG,
++              "External PGS on Blu-ray: file cue {:.3f} s, previous placement {:.3f} s, "
++              "title placement {:.3f} s, change {:+.3f} ms, picture {:.3f} s",
++              p.cue / DVD_TIME_BASE, p.previous / DVD_TIME_BASE, p.title / DVD_TIME_BASE,
++              (p.title - p.previous) / DVD_MSEC_TO_TIME(1), p.picture / DVD_TIME_BASE);
+ }
+ 
+ void CVideoPlayerVideo::EnableSubtitle(bool bEnable)
