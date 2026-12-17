@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:22:25 +0000
+Subject: [PATCH] [Hades][GLES] Check an isolated scaling spike after a pause
+
+A single long draw can dominate a short sample if playback is
+paused. Keep all timings and confirm the result in the next window
+only when the largest draw outweighs the rest together and those
+remaining draws would keep up. Sustained overload still trips at
+the original threshold. Share the draw timestamp with pass logging.
+
+Fixes: 69ba067b6ca1 ("VideoPlayer, windowing/gbm: upscalers for enlarged videos, default off")
+---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 77 +++++++++++--------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  4 +-
+ 2 files changed, 46 insertions(+), 35 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index da604eea1651e7ffbdfa51f9979cb3fac7b512e8..d9aecadf7ab715065ec7b321359899142450be83 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6956,8 +6956,6 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+     HADES_SCOPES::TapInput(layer, plain, place.srcX0, place.srcY0, place.srcX1, place.srcY1);
+   if (!ConversionBridge(false))
+     return -1;
+-  // Hades: the GPU time of its passes (ConversionPassTimes())
+-  ConversionPassTimes(false);
+   m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
+   // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
+@@ -6999,26 +6997,25 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+       m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
+                                         m_nHeight, UseLimitedColor(), &area, shiftX, shiftY);
+   if (adapted || upscaling)
+-  {
+     Hdr10AdaptTimerMark(false);
+-    // Both reports describe this same completed draw.
+-    const auto now = std::chrono::steady_clock::now();
+-    if (adapted)
+-    {
+-      ++(!copied ? m_hdr10AdaptStats.notMapped : mapped ? m_hdr10AdaptStats.mapped
+-                                                        : m_hdr10AdaptStats.kept);
+-      if (copied)
+-        m_hdr10AdaptShownNs.store(
+-            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
+-            std::memory_order_relaxed);
+-      Hdr10AdaptStatsLog(false, now);
+-    }
+-    if (upscaling)
+-    {
+-      ++(!copied ? m_upscaleStats.notMapped : mapped ? m_upscaleStats.mapped : m_upscaleStats.kept);
+-      UpscaleStatsLog(false, now);
+-    }
++  // Timestamp the completed picture once for the pass, HDR10 and scaler reports.
++  const auto now = std::chrono::steady_clock::now();
++  if (adapted)
++  {
++    ++(!copied ? m_hdr10AdaptStats.notMapped : mapped ? m_hdr10AdaptStats.mapped
++                                                      : m_hdr10AdaptStats.kept);
++    if (copied)
++      m_hdr10AdaptShownNs.store(
++          std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
++          std::memory_order_relaxed);
++    Hdr10AdaptStatsLog(false, now);
+   }
++  if (upscaling)
++  {
++    ++(!copied ? m_upscaleStats.notMapped : mapped ? m_upscaleStats.mapped : m_upscaleStats.kept);
++    UpscaleStatsLog(false, now);
++  }
++  ConversionPassTimes(false, now);
+   // Hades: the upscaler's shaders failed on this GPU (the bridge drew the picture without them)
+   if (m_upscaleMethod.load(std::memory_order_relaxed) != 0 && m_dvConvertBridge->UpscalerFailed())
+     DisableUpscaler("libplacebo could not draw its shaders on this GPU");
+@@ -7163,6 +7160,7 @@ void CWinSystemGbmGLESContext::TakeUpscaler(int method,
+     // Only pictures drawn with the current method can stop it. Keep the
+     // other measurements of a pending picture for their original reports.
+     m_upscaleStats = {};
++    m_upscaleConfirmOverload = false;
+     m_upscaleStats.start = std::chrono::steady_clock::now();
+     for (auto& timer : m_hdr10AdaptTimers)
+       timer.upscaled = false;
+@@ -7324,8 +7322,6 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+     HADES_SCOPES::TapInput(layer, plain, place.srcX0, place.srcY0, place.srcX1, place.srcY1);
+   if (!ConversionBridge(false))
+     return -1;
+-  // Hades: the GPU time of its passes (ConversionPassTimes())
+-  ConversionPassTimes(false);
+   m_dvConvertBridge->SetConversionMapping(dvbridge_hdr10_mapping{});
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
+   if (!BridgeUpscaler())
+@@ -7355,7 +7351,9 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   // Kodi's way from the next picture (CLinuxRendererGLES::WantsUpscale())
+   if (m_dvConvertBridge->UpscalerFailed())
+     DisableUpscaler("libplacebo could not draw its shaders on this GPU");
+-  UpscaleStatsLog(false);
++  const auto now = std::chrono::steady_clock::now();
++  UpscaleStatsLog(false, now);
++  ConversionPassTimes(false, now);
+   if (!copied)
+     return -1;
+   m_conversionCopied = true;
+@@ -7704,11 +7702,11 @@ std::string CWinSystemGbmGLESContext::LutLine()
+   return {};
+ }
+ 
+-void CWinSystemGbmGLESContext::ConversionPassTimes(bool end)
++void CWinSystemGbmGLESContext::ConversionPassTimes(
++    bool end, std::chrono::steady_clock::time_point now)
+ {
+   if (!m_dvConvertBridge)
+     return;
+-  const auto now = std::chrono::steady_clock::now();
+   if (m_convPassesStart == std::chrono::steady_clock::time_point{})
+     m_convPassesStart = now;
+   if (!end && now - m_convPassesStart < std::chrono::seconds(10))
+@@ -7818,6 +7816,7 @@ void CWinSystemGbmGLESContext::UpscaleStatsLog(
+   const int method = m_upscaleMethod.load(std::memory_order_relaxed);
+   const char* name = dvbridge_upscale_name(method);
+   const double period = DVRefreshPeriodMs();
++  bool confirm = false;
+   if (s.mapped || s.kept || s.notMapped)
+   {
+     // (its passes are in the line of the pictures of the conversion bridge: ConversionPassTimes())
+@@ -7830,18 +7829,28 @@ void CWinSystemGbmGLESContext::UpscaleStatsLog(
+                                       s.gpuSumMs / s.timed, s.gpuMaxMs, s.timed)
+                 : "not timed (" + GpuTimerAbsence() + ")",
+         period);
+-    // an upscaler that does not keep up with the display drops pictures: where its pictures took 85 %
+-    // of a refresh or more on average, over at least 24 timed, it is turned off for the rest of the
+-    // video, and the screen says so
+-    if (method != 0 && period > 0 && s.timed >= 24 && s.gpuSumMs / s.timed >= 0.85 * period)
+-      DisableUpscaler(StringUtils::Format("its pictures took {:.1f} ms of GPU time on average, too "
+-                                          "much for a refresh of {:.1f} ms",
+-                                          s.gpuSumMs / s.timed, period)
+-                          .c_str(),
+-                      true);
++    // A single slow start followed by a pause can dominate a short set of
++    // timings. Keep every measurement. Check one more window only when one
++    // frame cost more than all others together and they kept up without it.
++    // A second overload or a sustained one still stops the scaler here.
++    const double limit = 0.85 * period;
++    if (method != 0 && period > 0 && s.timed >= 24 && s.gpuSumMs / s.timed >= limit)
++    {
++      const double rest = s.gpuSumMs - s.gpuMaxMs;
++      confirm = !end && !m_upscaleConfirmOverload && s.gpuMaxMs > rest && rest < limit * (s.timed - 1);
++      if (confirm)
++        CLog::Log(LOGINFO, "DVBridge: one frame dominated the upscaler timings, checking the next window");
++      else
++        DisableUpscaler(StringUtils::Format("its pictures took {:.1f} ms of GPU time on average, too "
++                                            "much for a refresh of {:.1f} ms",
++                                            s.gpuSumMs / s.timed, period)
++                            .c_str(),
++                        true);
++    }
+   }
+   s = {};
+   s.start = now;
++  m_upscaleConfirmOverload = confirm;
+ }
+ 
+ namespace
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index e460b8b42aca3e38e189954fb42beb9fa98f6320..5f01a325856b83bf649a482e401491bfd5313b1a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1241,6 +1241,7 @@ private:
+   // the line every 10 s, and the check that it keeps up with the display)
+   std::atomic<int> m_upscaleMethod{0};
+   std::atomic<bool> m_upscaleDisabled{false};
++  bool m_upscaleConfirmOverload = false; //!< renderer only, one frame dominated the previous window
+   std::string m_upscaleTold;
+   // Player information. Never infer what ran from the preferences button.
+   bool m_conversionCopied{false};
+@@ -1308,7 +1309,8 @@ private:
+   //! converted, HDR10 adapted to the display, the upscaler), the frames sampled by the bridge: a line
+   //! of the log every 10 s of them (or what is left at the end), and the passes that took the most for
+   //! the System page of the player information (m_convPasses, hades.dv.passes). On the render thread.
+-  void ConversionPassTimes(bool end);
++  void ConversionPassTimes(bool end,
++                           std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+   //! Hades: ... and whether the times in flight are to be trusted (GL_GPU_DISJOINT_EXT, which
+   //! libplacebo leaves to Kodi), where no timer of Kodi reads it for that picture
+   void ConversionTimesDisjoint();

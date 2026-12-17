@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:30:38 +0000
+Subject: [PATCH] [Hades][GLES] Attribute shared scaling work to the right
+ frames
+
+Scaling and mapping HDR10 can share a draw. Remember which filters
+ran when submitting each timestamp pair. Collect it once, use one
+clock reading for the two reports and drop stale samples on a switch
+or a disjoint clock. Keep the same budget and frame rate.
+
+Fixes: 69ba067b6ca1 ("VideoPlayer, windowing/gbm: upscalers for enlarged videos, default off")
+---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 128 +++++++++++-------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  14 +-
+ 2 files changed, 85 insertions(+), 57 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index ee05402466b1ab79cd731bd8f17471ef0806cee9..da604eea1651e7ffbdfa51f9979cb3fac7b512e8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -5270,7 +5270,7 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeHdr10AdaptMapping(const Vid
+   return mapping;
+ }
+ 
+-void CWinSystemGbmGLESContext::Hdr10AdaptTimerMark(bool begin)
++void CWinSystemGbmGLESContext::Hdr10AdaptTimerMark(bool begin, bool adapted, bool upscaled)
+ {
+   if (!m_hdr10AdaptTimersMade)
+   {
+@@ -5311,6 +5311,8 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerMark(bool begin)
+       return; // (its result is not back yet: this picture is not timed)
+     m_glQueryCounterEXT(timer.begin, GL_TIMESTAMP_EXT);
+     timer.begun = true;
++    timer.adapted = adapted;
++    timer.upscaled = upscaled;
+   }
+   else if (timer.begun)
+   {
+@@ -5321,39 +5323,53 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerMark(bool begin)
+   }
+ }
+ 
+-void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect(Hdr10AdaptStats& into)
++void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect()
+ {
+   if (!m_glGetQueryObjectuivEXT || !m_hdr10AdaptTimers[0].begin)
+     return;
+-  // (a disjoint period makes the results in flight useless: CGpuDisjoint, which every reader is told by)
+-  const bool disjoint = GpuDisjointLost(m_hdr10AdaptDisjoint);
++  // A disjoint result may still be unavailable. Forget its owners now and
++  // leave the query in flight until the driver says it is ready.
++  if (GpuDisjointLost(m_hdr10AdaptDisjoint))
++    for (auto& timer : m_hdr10AdaptTimers)
++      if (timer.pending)
++        timer.adapted = timer.upscaled = false;
+   // Hades: ... and those of the passes of the bridge (libplacebo leaves this state to Kodi)
+   ConversionTimesDisjoint();
+-  for (size_t n = 0; n < m_hdr10AdaptTimers.size(); ++n)
++  // The writer advances only after ending a query. The pending slots are
++  // contiguous, so start at the oldest one and stop at the first gap.
++  while (m_hdr10AdaptTimers[m_hdr10AdaptTimerRead].pending)
+   {
+-    auto& timer = m_hdr10AdaptTimers[(m_hdr10AdaptTimerIndex + n) % m_hdr10AdaptTimers.size()];
+-    if (!timer.pending)
+-      continue;
++    auto& timer = m_hdr10AdaptTimers[m_hdr10AdaptTimerRead];
+     GLuint available = 0;
+     m_glGetQueryObjectuivEXT(timer.end, GL_QUERY_RESULT_AVAILABLE_EXT, &available);
+     if (!available)
+       break;
+     timer.pending = false;
++    m_hdr10AdaptTimerRead = (m_hdr10AdaptTimerRead + 1) % m_hdr10AdaptTimers.size();
++    if (!timer.upscaled && !timer.adapted)
++      continue;
+     GLuint64 start = 0, finish = 0;
+     m_glGetQueryObjectui64vEXT(timer.begin, GL_QUERY_RESULT_EXT, &start);
+     m_glGetQueryObjectui64vEXT(timer.end, GL_QUERY_RESULT_EXT, &finish);
+-    if (disjoint || finish <= start)
++    if (finish <= start)
+       continue;
+     const double ms = static_cast<double>(finish - start) / 1e6;
+-    into.timed++;
+-    into.gpuSumMs += ms;
+-    into.gpuMaxMs = std::max(into.gpuMaxMs, ms);
++    const auto record = [ms](Hdr10AdaptStats& stats)
++    {
++      ++stats.timed;
++      stats.gpuSumMs += ms;
++      stats.gpuMaxMs = std::max(stats.gpuMaxMs, ms);
++    };
++    if (timer.upscaled)
++      record(m_upscaleStats);
++    if (timer.adapted)
++      record(m_hdr10AdaptStats);
+   }
+ }
+ 
+-void CWinSystemGbmGLESContext::Hdr10AdaptStatsLog(bool end)
++void CWinSystemGbmGLESContext::Hdr10AdaptStatsLog(
++    bool end, std::chrono::steady_clock::time_point now)
+ {
+-  const auto now = std::chrono::steady_clock::now();
+   auto& s = m_hdr10AdaptStats;
+   if (!end && now - s.start < std::chrono::seconds(10))
+     return;
+@@ -5991,6 +6007,7 @@ void CWinSystemGbmGLESContext::EndDVConversion()
+       }
+   m_hdr10AdaptTimers = {};
+   m_hdr10AdaptTimerIndex = 0;
++  m_hdr10AdaptTimerRead = 0;
+   m_hdr10AdaptTimersMade = false;
+   if (!m_dvConvertBridge)
+     return;
+@@ -6634,7 +6651,7 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+     m_convStep.Restart();
+   m_convUpscaled = upscaling;
+   if (upscaling && KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+-    Hdr10AdaptTimerCollect(m_upscaleStats);
++    Hdr10AdaptTimerCollect();
+   // Hades: at the fidelity step-down level of its format, where the GPU cannot keep up (CDVConvertStep: the level 0,
+   // the faithful picture, where it keeps up); the GPU times of the pictures before it taken first
+   ConvTimerCollect();
+@@ -6948,28 +6965,25 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+                        m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_HDR10;
+   if (adapted)
+   {
+-    // (of this video: begun again here, on the render thread, where it is kept)
+     if (const uint32_t video = m_hdr10Adapt.Video(); video != m_hdr10AdaptStatsVideo)
+     {
+       m_hdr10AdaptStatsVideo = video;
+       m_hdr10AdaptStats = {};
+       m_hdr10AdaptStats.start = std::chrono::steady_clock::now();
++      for (auto& timer : m_hdr10AdaptTimers)
++        timer.adapted = false;
+     }
+-    Hdr10AdaptTimerCollect(m_hdr10AdaptStats);
+-    Hdr10AdaptTimerMark(true);
+   }
+-  // Hades: with the upscaler of the video, or none (BridgeUpscaler(): one that cannot be loaded is
+-  // turned off, and the picture is mapped without it); timed for its line where the picture is not
+-  // adapted (whose own line has the time of both)
+   BridgeUpscaler();
+-  const bool upscaling = !adapted && m_upscaleMethod.load(std::memory_order_relaxed) != 0;
+-  if (upscaling)
++  const bool upscaling = m_upscaleMethod.load(std::memory_order_relaxed) != 0;
++  // HDR10 adaptation and the upscaler draw the same picture. Share one timer
++  // so a slow upscaler can be turned off without turning off the mapping.
++  if (adapted || upscaling)
+   {
+-    Hdr10AdaptTimerCollect(m_upscaleStats);
+-    Hdr10AdaptTimerMark(true);
++    Hdr10AdaptTimerCollect();
++    Hdr10AdaptTimerMark(true, adapted, upscaling);
+   }
+-  // (Hades: mapped to SDR without the upscaler: no timer of Kodi reads the state of the GPU's times)
+-  if (!adapted && !upscaling)
++  else
+     ConversionTimesDisjoint();
+   // Hades: the 3D LUT of the display for what the picture goes out as (DisplayLut.h)
+   m_dvConvertBridge->SetLut(LutFor(ConversionLutOutput(), ConversionSdrGamut()));
+@@ -6984,23 +6998,26 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+       (mapped || m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE) &&
+       m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
+                                         m_nHeight, UseLimitedColor(), &area, shiftX, shiftY);
+-  if (adapted)
+-  {
+-    Hdr10AdaptTimerMark(false);
+-    ++(!copied ? m_hdr10AdaptStats.notMapped : mapped ? m_hdr10AdaptStats.mapped
+-                                                      : m_hdr10AdaptStats.kept);
+-    if (copied)
+-      m_hdr10AdaptShownNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+-                                    std::chrono::steady_clock::now().time_since_epoch())
+-                                    .count(),
+-                                std::memory_order_relaxed);
+-    Hdr10AdaptStatsLog(false);
+-  }
+-  if (upscaling)
++  if (adapted || upscaling)
+   {
+     Hdr10AdaptTimerMark(false);
+-    ++(!copied ? m_upscaleStats.notMapped : mapped ? m_upscaleStats.mapped : m_upscaleStats.kept);
+-    UpscaleStatsLog(false);
++    // Both reports describe this same completed draw.
++    const auto now = std::chrono::steady_clock::now();
++    if (adapted)
++    {
++      ++(!copied ? m_hdr10AdaptStats.notMapped : mapped ? m_hdr10AdaptStats.mapped
++                                                        : m_hdr10AdaptStats.kept);
++      if (copied)
++        m_hdr10AdaptShownNs.store(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
++            std::memory_order_relaxed);
++      Hdr10AdaptStatsLog(false, now);
++    }
++    if (upscaling)
++    {
++      ++(!copied ? m_upscaleStats.notMapped : mapped ? m_upscaleStats.mapped : m_upscaleStats.kept);
++      UpscaleStatsLog(false, now);
++    }
+   }
+   // Hades: the upscaler's shaders failed on this GPU (the bridge drew the picture without them)
+   if (m_upscaleMethod.load(std::memory_order_relaxed) != 0 && m_dvConvertBridge->UpscalerFailed())
+@@ -7139,7 +7156,20 @@ void CWinSystemGbmGLESContext::TakeUpscaler(int method,
+                                             bool dolbyVision,
+                                             bool native)
+ {
+-  m_upscaleMethod = UpscalerUsable() ? method : 0;
++  const int selected = UpscalerUsable() ? method : 0;
++  if (selected != m_upscaleMethod.load(std::memory_order_relaxed) ||
++      native != m_upscaleNative.load(std::memory_order_relaxed))
++  {
++    // Only pictures drawn with the current method can stop it. Keep the
++    // other measurements of a pending picture for their original reports.
++    m_upscaleStats = {};
++    m_upscaleStats.start = std::chrono::steady_clock::now();
++    for (auto& timer : m_hdr10AdaptTimers)
++      timer.upscaled = false;
++    for (auto& timer : m_dvGpuTimers)
++      timer.upscaled = false;
++  }
++  m_upscaleMethod = selected;
+   m_upscaleNative = native;
+   m_conversionCopied = false;
+   m_upscaleRequested = asked != 0;
+@@ -7195,12 +7225,6 @@ void CWinSystemGbmGLESContext::TakeUpscaler(int method,
+     CLog::Log(LOGINFO, "{}", line);
+     m_upscaleTold = line;
+   }
+-  // (the cost of a new run of pictures drawn with it is counted from now)
+-  if (upscaled || native)
+-  {
+-    m_upscaleStats = {};
+-    m_upscaleStats.start = std::chrono::steady_clock::now();
+-  }
+ }
+ 
+ bool CWinSystemGbmGLESContext::ConversionComposesCCM() const
+@@ -7306,7 +7330,7 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
+   if (!BridgeUpscaler())
+     return -1;
+-  Hdr10AdaptTimerCollect(m_upscaleStats);
++  Hdr10AdaptTimerCollect();
+   Hdr10AdaptTimerMark(true);
+   // Hades: the 3D LUT of the display (DisplayLut.h): an SDR picture drawn as it is takes the LUT for SDR, of the
+   // container it goes out in (BT.709, or BT.2020: dvbridge_plain::sdr_container); an HDR one goes out for the display
+@@ -7783,9 +7807,9 @@ bool CWinSystemGbmGLESContext::GpuDisjointLost(CGpuDisjoint::Reader& reader)
+                             });
+ }
+ 
+-void CWinSystemGbmGLESContext::UpscaleStatsLog(bool end)
++void CWinSystemGbmGLESContext::UpscaleStatsLog(
++    bool end, std::chrono::steady_clock::time_point now)
+ {
+-  const auto now = std::chrono::steady_clock::now();
+   auto& s = m_upscaleStats;
+   if (s.start == std::chrono::steady_clock::time_point{})
+     s.start = now;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index f9e52190803a037a24e206afd11374997e1875da..e460b8b42aca3e38e189954fb42beb9fa98f6320 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1224,14 +1224,17 @@ private:
+   {
+     GLuint begin = 0, end = 0;
+     bool begun = false, pending = false;
++    // A query can belong to both reports. Its result may arrive after a settings change.
++    bool adapted = false, upscaled = false;
+   };
+   std::array<Hdr10AdaptTimer, 4> m_hdr10AdaptTimers{};
+   unsigned int m_hdr10AdaptTimerIndex = 0;
++  unsigned int m_hdr10AdaptTimerRead = 0;
+   bool m_hdr10AdaptTimersMade = false;
+-  void Hdr10AdaptTimerMark(bool begin);
+-  //! (Hades: into the stats given, those of the upscaler included: m_upscaleStats)
+-  void Hdr10AdaptTimerCollect(Hdr10AdaptStats& into);
+-  void Hdr10AdaptStatsLog(bool end);
++  void Hdr10AdaptTimerMark(bool begin, bool adapted = false, bool upscaled = true);
++  void Hdr10AdaptTimerCollect();
++  void Hdr10AdaptStatsLog(bool end,
++                          std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+   // Hades: the upscalers (TakeUpscaler()): the method of the video that plays (OFF: none), whether it
+   // failed or was too slow in it, the last line said of it (once a video), and the cost of the
+   // pictures drawn with it as they are (RenderUpscaled(): the timers of HDR10 adapted to the display,
+@@ -1299,7 +1302,8 @@ private:
+   //! the upscaler of the video on the bridge that draws it (false: it could not be loaded, and it is
+   //! turned off for the video)
+   bool BridgeUpscaler();
+-  void UpscaleStatsLog(bool end);
++  void UpscaleStatsLog(bool end,
++                       std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+   //! Hades: the GPU time by pass of the pictures that the conversion bridge drew (Dolby Vision
+   //! converted, HDR10 adapted to the display, the upscaler), the frames sampled by the bridge: a line
+   //! of the log every 10 s of them (or what is left at the end), and the passes that took the most for

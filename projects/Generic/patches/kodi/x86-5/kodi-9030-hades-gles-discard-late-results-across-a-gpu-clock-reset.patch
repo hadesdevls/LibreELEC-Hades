@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:30:38 +0000
+Subject: [PATCH] [Hades][GLES] Discard late results across a GPU clock reset
+
+The driver can finish a timestamp query several frames after reporting
+a disjoint clock. Remember that on each pending timer for native video,
+conversion and chroma. Retire those queries when ready, without waiting
+or losing valid measurements submitted later.
+
+Fixes: 8b754e67f8a2 ("[Hades][GLES] GL_GPU_DISJOINT_EXT read once a frame for all GPU timers")
+---
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 13 ++++++++-
+ .../VideoRenderers/LinuxRendererGLES.h        |  1 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 27 +++++++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  2 ++
+ 4 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 4322a2818443fd7e6dc185d4ce2469f7412051eb..423ad97c4c53a4d50b34d0aed3395444795ba990 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -5009,6 +5009,12 @@ void CLinuxRendererGLES::ChromaTimerCollect()
+   }
+   const float fps = CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
+   const double periodMs = fps > 0 ? 1000.0 / static_cast<double>(fps) : 0;
++  // An unavailable result may arrive after the driver has cleared its
++  // disjoint flag. Keep that information with each affected query.
++  if (disjoint)
++    for (auto& timer : m_chromaTimers)
++      if (timer.pending)
++        timer.invalid = true;
+   for (size_t n = 0; n < m_chromaTimers.size(); ++n)
+   {
+     auto& timer = m_chromaTimers[(m_chromaTimerIndex + n) % m_chromaTimers.size()];
+@@ -5019,11 +5025,16 @@ void CLinuxRendererGLES::ChromaTimerCollect()
+     if (!available)
+       break;
+     timer.pending = false;
++    if (timer.invalid)
++    {
++      timer.invalid = false;
++      continue;
++    }
+     GLuint64 start = 0;
+     GLuint64 finish = 0;
+     q.getUi64v(timer.begin, GL_QUERY_RESULT_EXT, &start);
+     q.getUi64v(timer.end, GL_QUERY_RESULT_EXT, &finish);
+-    if (disjoint || finish <= start || !m_chroma.Timing())
++    if (finish <= start || !m_chroma.Timing())
+       continue;
+     const double ms = static_cast<double>(finish - start) / 1e6;
+     const KODI::CHROMA::Filter was = m_chroma.Current();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 5559a4cbd0f1df9a77da09e5a9af23dc52726db0..832a820d83b71d0ae97eeb506aaadc9732c8166e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -481,6 +481,7 @@ protected:
+     GLuint end{0};
+     bool begun{false};
+     bool pending{false};
++    bool invalid{false};
+   };
+   std::array<ChromaTimer, 4> m_chromaTimers{};
+   unsigned int m_chromaTimerIndex{0};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index f9a34313cf5146ddb268c5d941029f52774b7802..ee05402466b1ab79cd731bd8f17471ef0806cee9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -14404,6 +14404,12 @@ void CWinSystemGbmGLESContext::ConvTimerCollect()
+   // (a disjoint period makes the results in flight useless: CGpuDisjoint)
+   const bool disjoint = GpuDisjointLost(m_convDisjoint);
+   const double periodMs = DVRefreshPeriodMs();
++  // An unavailable result may arrive after the driver has cleared its
++  // disjoint flag. Keep that information with each affected query.
++  if (disjoint)
++    for (auto& timer : m_convTimers)
++      if (timer.pending)
++        timer.invalid = true;
+   for (size_t n = 0; n < m_convTimers.size(); ++n)
+   {
+     auto& timer = m_convTimers[(m_convTimerIndex + n) % m_convTimers.size()];
+@@ -14414,10 +14420,15 @@ void CWinSystemGbmGLESContext::ConvTimerCollect()
+     if (!available)
+       break;
+     timer.pending = false;
++    if (timer.invalid)
++    {
++      timer.invalid = false;
++      continue;
++    }
+     GLuint64 start = 0, finish = 0;
+     m_glGetQueryObjectui64vEXT(timer.begin, GL_QUERY_RESULT_EXT, &start);
+     m_glGetQueryObjectui64vEXT(timer.end, GL_QUERY_RESULT_EXT, &finish);
+-    if (disjoint || finish <= start)
++    if (finish <= start)
+       continue;
+     ConvStepReport(
+         m_convStep.Timed(timer.frame, static_cast<double>(finish - start) / 1e6, periodMs),
+@@ -14811,6 +14822,12 @@ void CWinSystemGbmGLESContext::DVGpuTimerCollect()
+   if (GpuDisjointLost(m_dvPassesDisjoint) && m_dvBridge)
+     m_dvBridge->PassTimesLost();
+   // In the order of the frames: the timer that the next frame takes is that of the oldest one.
++  // An unavailable result may arrive after the driver has cleared its
++  // disjoint flag. Keep that information with each affected query.
++  if (disjoint)
++    for (auto& timer : m_dvGpuTimers)
++      if (timer.pending)
++        timer.invalid = true;
+   for (size_t n = 0; n < m_dvGpuTimers.size(); ++n)
+   {
+     auto& timer = m_dvGpuTimers[(m_dvGpuTimerIndex + n) % m_dvGpuTimers.size()];
+@@ -14821,11 +14838,17 @@ void CWinSystemGbmGLESContext::DVGpuTimerCollect()
+     if (!available)
+       break; // ... and the ones after it are of later frames
+     timer.pending = false;
++    if (timer.invalid)
++    {
++      timer.invalid = false;
++      DVPathUntimed(timer.path, timer.layered, timer.load);
++      continue;
++    }
+     GLuint64 start = 0;
+     GLuint64 finish = 0;
+     m_glGetQueryObjectui64vEXT(timer.begin, GL_QUERY_RESULT_EXT, &start);
+     m_glGetQueryObjectui64vEXT(timer.end, GL_QUERY_RESULT_EXT, &finish);
+-    if (disjoint || finish <= start)
++    if (finish <= start)
+     {
+       DVPathUntimed(timer.path, timer.layered, timer.load);
+       continue;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index bcdcdbf6d5be01c648d4cfb7c2eb5e47b97ae34c..f9e52190803a037a24e206afd11374997e1875da 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1135,6 +1135,7 @@ private:
+   {
+     GLuint begin = 0, end = 0;
+     bool begun = false, pending = false;
++    bool invalid = false;
+     CDVConvertStep::Frame frame;
+   };
+   std::array<ConvTimer, 4> m_convTimers{};
+@@ -1843,6 +1844,7 @@ private:
+     GLuint end = 0;
+     bool begun = false;
+     bool pending = false;
++    bool invalid = false;
+     //! the frame had no GUI elements, and its picture did not stand still: its time is one
+     //! that the choice of the way takes
+     bool measured = false;
