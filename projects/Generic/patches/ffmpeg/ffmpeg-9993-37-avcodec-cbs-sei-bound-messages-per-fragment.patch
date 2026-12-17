@@ -1,0 +1,115 @@
+From c00b149001ce32c6d544fce85e8718ed5669afc8 Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Sat, 21 Nov 2026 07:51:35 +0100
+Subject: [PATCH] avcodec/cbs_sei: limit the number of SEI messages of a
+ fragment
+
+The specifications set no limit on the number of SEI messages, a
+fragment with more than 1024 is refused with AVERROR_PATCHWELCOME.
+
+Fixes: excessive memory allocation
+Fixes: rhqzahn6J4ql
+Fixes: ANT-2026-02EJCV6K
+Found-by: Anthropic's OSS Scanner
+
+Excessive memory allocation Replicated through UnModified FFmpeg with time (maximum resident set size)
+
+Signed-off-by: Michael Niedermayer <michael@niedermayer.cc>
+(cherry picked from commit 859c911d53d47ff329dfe9719a60714a377e0a23)
+---
+ libavcodec/cbs_h264.c                | 1 +
+ libavcodec/cbs_h2645.h               | 2 ++
+ libavcodec/cbs_h265.c                | 1 +
+ libavcodec/cbs_h266.c                | 1 +
+ libavcodec/cbs_sei.c                 | 2 ++
+ libavcodec/cbs_sei_syntax_template.c | 8 ++++++++
+ 6 files changed, 15 insertions(+)
+
+diff --git a/libavcodec/cbs_h264.c b/libavcodec/cbs_h264.c
+index 8b5a7c71fa5d66fc26ac4fe28ddabf80239261b0..f009e21f53aadf38a56d19972e10b701188de7a4 100644
+--- a/libavcodec/cbs_h264.c
++++ b/libavcodec/cbs_h264.c
+@@ -259,6 +259,7 @@ static int cbs_h264_split_fragment(CodedBitstreamContext *ctx,
+     int err;
+ 
+     av_assert0(frag->data && frag->nb_units == 0);
++    h2645->nb_sei_messages = 0;
+     if (frag->data_size == 0)
+         return 0;
+ 
+diff --git a/libavcodec/cbs_h2645.h b/libavcodec/cbs_h2645.h
+index 4b11845644ceffd5e12c890e341d9b3475a376a3..42fe368522723b4558c80758e573667a43f59dfa 100644
+--- a/libavcodec/cbs_h2645.h
++++ b/libavcodec/cbs_h2645.h
+@@ -31,6 +31,8 @@ typedef struct CodedBitstreamH2645Context {
+     int nal_length_size;
+     // Packet reader.
+     H2645Packet read_packet;
++    // Number of SEI messages read from the current fragment.
++    int nb_sei_messages;
+ } CodedBitstreamH2645Context;
+ 
+ struct GetBitContext;
+diff --git a/libavcodec/cbs_h265.c b/libavcodec/cbs_h265.c
+index 5d6718dfa13a6b3700cdc498e5bb1450b47c22e3..578ba6da5067cd28b2e0d77929fb1ce6ad022e39 100644
+--- a/libavcodec/cbs_h265.c
++++ b/libavcodec/cbs_h265.c
+@@ -269,6 +269,7 @@ static int cbs_h265_split_fragment(CodedBitstreamContext *ctx,
+     int err;
+ 
+     av_assert0(frag->data && frag->nb_units == 0);
++    h2645->nb_sei_messages = 0;
+     if (frag->data_size == 0)
+         return 0;
+ 
+diff --git a/libavcodec/cbs_h266.c b/libavcodec/cbs_h266.c
+index 951e74a95bed8799cba257cc3ca06ede1a62d405..bf2bb5150bca23b6c4d1057c57d167abf0342193 100644
+--- a/libavcodec/cbs_h266.c
++++ b/libavcodec/cbs_h266.c
+@@ -260,6 +260,7 @@ static int cbs_h266_split_fragment(CodedBitstreamContext *ctx,
+     int err;
+ 
+     av_assert0(frag->data && frag->nb_units == 0);
++    h2645->nb_sei_messages = 0;
+     if (frag->data_size == 0)
+         return 0;
+ 
+diff --git a/libavcodec/cbs_sei.c b/libavcodec/cbs_sei.c
+index 4f04b9ff83d991d33b3b2278ec675fe155b2992d..43e193fb007199aafd6de89d2542b9d55dc6a303 100644
+--- a/libavcodec/cbs_sei.c
++++ b/libavcodec/cbs_sei.c
+@@ -25,6 +25,8 @@
+ #include "cbs_sei.h"
+ #include "libavutil/refstruct.h"
+ 
++#define MAX_FRAGMENT_SEI_MESSAGES 1024
++
+ #define HEADER(name) do { \
+         ff_cbs_trace_header(ctx, name); \
+     } while (0)
+diff --git a/libavcodec/cbs_sei_syntax_template.c b/libavcodec/cbs_sei_syntax_template.c
+index 4fc3061728ceb680ef706765be2182bd8e00106e..a8d78f202710e45ffa02131c58703b9ac4a92b06 100644
+--- a/libavcodec/cbs_sei_syntax_template.c
++++ b/libavcodec/cbs_sei_syntax_template.c
+@@ -429,6 +429,8 @@ int FUNC(message_list)(CodedBitstreamContext *ctx, RWContext *rw,
+     int err, k;
+ 
+ #ifdef READ
++    CodedBitstreamH2645Context *h2645 = ctx->priv_data;
++
+     for (k = 0;; k++) {
+         uint32_t payload_type = 0;
+         uint32_t payload_size = 0;
+@@ -461,6 +463,12 @@ int FUNC(message_list)(CodedBitstreamContext *ctx, RWContext *rw,
+                             get_bits_count(rw) + 8 * payload_size));
+         skip_bits_long(&payload_gbc, get_bits_count(rw));
+ 
++        if (h2645->nb_sei_messages++ >= MAX_FRAGMENT_SEI_MESSAGES) {
++            av_log(ctx->log_ctx, AV_LOG_ERROR,
++                   "Too many SEI messages in a fragment.\n");
++            return AVERROR_PATCHWELCOME;
++        }
++
+         CHECK(ff_cbs_sei_list_add(current));
+         message = &current->messages[k];
+ 

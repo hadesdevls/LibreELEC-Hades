@@ -1,0 +1,38 @@
+From afb597dac2b945129779dc3737f793dc22c976d4 Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Sat, 21 Nov 2026 07:41:27 +0100
+Subject: [PATCH] avcodec/vvc/thread: decrement the scheduled counters under
+ the frame thread lock
+
+Fixes: use after free
+Fixes: J5K3J8tZHfiQ
+Fixes: ANT-2026-XJSM8W66
+Found-by: Anthropic's OSS Scanner
+
+Use after free Replicated through UnModified FFmpeg with ASAN
+
+Signed-off-by: Michael Niedermayer <michael@niedermayer.cc>
+(cherry picked from commit 9663c2a82a42333f978068a86d1dcca498ca6f6c)
+---
+ libavcodec/vvc/thread.c | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/libavcodec/vvc/thread.c b/libavcodec/vvc/thread.c
+index 77269ba65d45a978e767e355346960ee7a472d24..8b80ee4577c9c1c25285bf84045e371da4e2c388 100644
+--- a/libavcodec/vvc/thread.c
++++ b/libavcodec/vvc/thread.c
+@@ -233,11 +233,10 @@ static void frame_thread_add_score(VVCContext *s, VVCFrameThread *ft,
+ 
+ static void sheduled_done(VVCFrameThread *ft, atomic_int *scheduled)
+ {
+-    if (atomic_fetch_sub(scheduled, 1) == 1) {
+-        ff_mutex_lock(&ft->lock);
++    ff_mutex_lock(&ft->lock);
++    if (atomic_fetch_sub(scheduled, 1) == 1)
+         ff_cond_signal(&ft->cond);
+-        ff_mutex_unlock(&ft->lock);
+-    }
++    ff_mutex_unlock(&ft->lock);
+ }
+ 
+ static void progress_done(VVCProgressListener *_l, const int type)

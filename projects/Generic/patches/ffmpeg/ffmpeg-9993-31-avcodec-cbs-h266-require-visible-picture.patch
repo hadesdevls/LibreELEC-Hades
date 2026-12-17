@@ -1,0 +1,44 @@
+From 259a92782bdb7b5d775d2b87b90ba094c6406d96 Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Sat, 21 Nov 2026 07:42:50 +0100
+Subject: [PATCH] avcodec/cbs_h266: reject scaling windows that leave no
+ picture
+
+H.266 (V3) 7.4.3.5: "The value of SubWidthC * ( pps_scaling_win_left_offset +
+pps_scaling_win_right_offset ) shall be greater than or equal to
+-pps_pic_width_in_luma_samples * 15 and less than
+pps_pic_width_in_luma_samples", the same for the height.
+
+Fixes: division by zero
+Fixes: s5RD794q5VRv
+Fixes: ANT-2026-V1RMW1WK
+Found-by: Anthropic's OSS Scanner
+
+Division by zero Replicated through UnModified FFmpeg with UBSAN
+
+Signed-off-by: Michael Niedermayer <michael@niedermayer.cc>
+(cherry picked from commit 9dc7a109460e90a9600a223bfa0fecf5ef4c546c)
+---
+ libavcodec/cbs_h266_syntax_template.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/libavcodec/cbs_h266_syntax_template.c b/libavcodec/cbs_h266_syntax_template.c
+index c675814f67aab9902a85a8e9eb9b0ecfe6fd56a4..0415d856a0b2255f153604debfcb8cab3f3c118e 100644
+--- a/libavcodec/cbs_h266_syntax_template.c
++++ b/libavcodec/cbs_h266_syntax_template.c
+@@ -1828,6 +1828,15 @@ static int FUNC(pps) (CodedBitstreamContext *ctx, RWContext *rw,
+         se(pps_scaling_win_bottom_offset,
+            -current->pps_pic_height_in_luma_samples * 15 / sub_height_c,
+            current->pps_pic_height_in_luma_samples / sub_height_c);
++        if (sub_width_c *
++            (current->pps_scaling_win_left_offset +
++             current->pps_scaling_win_right_offset) >=
++            current->pps_pic_width_in_luma_samples ||
++            sub_height_c *
++            (current->pps_scaling_win_top_offset +
++             current->pps_scaling_win_bottom_offset) >=
++            current->pps_pic_height_in_luma_samples)
++            return AVERROR_INVALIDDATA;
+     } else {
+         infer(pps_scaling_win_left_offset, current->pps_conf_win_left_offset);
+         infer(pps_scaling_win_right_offset, current->pps_conf_win_right_offset);

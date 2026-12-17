@@ -1,0 +1,36 @@
+From 0b247397aa2cd6704ce3436599bde8fad18aee84 Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Sat, 21 Nov 2026 07:44:51 +0100
+Subject: [PATCH] avcodec/vvc/refs: check the scaling window size limit in 64
+ bit
+
+H.266 (V3) 7.4.3.5 allows scaling window offsets down to -15 times the
+picture size, the window can be much larger than the picture.
+
+Fixes: signed integer overflow
+Fixes: yuDKJHLXgusA/vvc_scaling_window_check_max_overflow.vvc
+Fixes: yuDKJHLXgusA
+
+Found during triage of the security report ANT-2026-V1RMW1WK
+
+Signed integer overflow Replicated through UnModified FFmpeg with UBSAN
+
+Signed-off-by: Michael Niedermayer <michael@niedermayer.cc>
+(cherry picked from commit 82521caec90ea933bea71ca63c4f3aa641630d5b)
+---
+ libavcodec/vvc/refs.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/libavcodec/vvc/refs.c b/libavcodec/vvc/refs.c
+index e0eab0cefa769549dcf45f883fbe8ab46dd99bc1..449c3ce1f2b73c8b720e0d8f0ca5a9e90584590a 100644
+--- a/libavcodec/vvc/refs.c
++++ b/libavcodec/vvc/refs.c
+@@ -437,7 +437,7 @@ static VVCFrame *generate_missing_ref(VVCContext *s, VVCFrameContext *fc, int po
+     return frame;
+ }
+ 
+-#define CHECK_MAX(d) (frame->ref_##d * frame->sps->r->sps_pic_##d##_max_in_luma_samples >= ref->ref_##d * (frame->pps->r->pps_pic_##d##_in_luma_samples - max))
++#define CHECK_MAX(d) ((int64_t)frame->ref_##d * frame->sps->r->sps_pic_##d##_max_in_luma_samples >= (int64_t)ref->ref_##d * (frame->pps->r->pps_pic_##d##_in_luma_samples - max))
+ #define CHECK_SAMPLES(d) (frame->pps->r->pps_pic_##d##_in_luma_samples == ref->pps->r->pps_pic_##d##_in_luma_samples)
+ static int check_candidate_ref(const VVCFrame *frame, const VVCRefPic *refp)
+ {

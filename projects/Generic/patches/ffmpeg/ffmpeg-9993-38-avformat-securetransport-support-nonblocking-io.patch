@@ -1,0 +1,51 @@
+From c04ebf51dcbb8beff62a6e8d2d7b309522a4bdf8 Mon Sep 17 00:00:00 2001
+From: Jack Lau <jacklau1222gm@gmail.com>
+Date: Sun, 6 Dec 2026 11:25:39 +0800
+Subject: [PATCH] avformat/tls_securetransport: add NONBLOCK socket support
+
+Fix #21645
+
+rtmps use NONBLOCK socket to transport data, securetransport
+will block because it lacks the NONBLOCK flag handle.
+
+Add the NONBLOCK flag handle just like other SSL backend.
+
+Signed-off-by: Jack Lau <jacklau1222gm@gmail.com>
+(cherry picked from commit d06aa67601044d78b1914b77905c8fd550943670)
+---
+ libavformat/tls_securetransport.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/tls_securetransport.c b/libavformat/tls_securetransport.c
+index 01965439e9305994d0aedd71ad97f36c15047518..45732ee299a11279f176915e07e365a1d17e9868 100644
+--- a/libavformat/tls_securetransport.c
++++ b/libavformat/tls_securetransport.c
+@@ -365,11 +365,14 @@ static int map_ssl_error(OSStatus status, size_t processed)
+ static int tls_read(URLContext *h, uint8_t *buf, int size)
+ {
+     TLSContext *c = h->priv_data;
++    URLContext *uc = c->tls_shared.tcp;
+     size_t available = 0, processed = 0;
+     int ret;
+     SSLGetBufferedReadSize(c->ssl_context, &available);
+     if (available)
+         size = FFMIN(available, size);
++    uc->flags &= ~AVIO_FLAG_NONBLOCK;
++    uc->flags |= h->flags & AVIO_FLAG_NONBLOCK;
+     ret = SSLRead(c->ssl_context, buf, size, &processed);
+     ret = map_ssl_error(ret, processed);
+     if (ret > 0)
+@@ -382,8 +385,12 @@ static int tls_read(URLContext *h, uint8_t *buf, int size)
+ static int tls_write(URLContext *h, const uint8_t *buf, int size)
+ {
+     TLSContext *c = h->priv_data;
++    URLContext *uc = c->tls_shared.tcp;
+     size_t processed = 0;
+-    int ret = SSLWrite(c->ssl_context, buf, size, &processed);
++    int ret;
++    uc->flags &= ~AVIO_FLAG_NONBLOCK;
++    uc->flags |= h->flags & AVIO_FLAG_NONBLOCK;
++    ret = SSLWrite(c->ssl_context, buf, size, &processed);
+     ret = map_ssl_error(ret, processed);
+     if (ret > 0)
+         return ret;
