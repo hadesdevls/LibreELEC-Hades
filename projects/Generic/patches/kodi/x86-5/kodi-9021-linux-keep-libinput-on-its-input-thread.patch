@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:10:03 +0000
+Subject: [PATCH] [linux] Keep libinput power changes on the input thread
+
+A power announcement could suspend or resume the context in the
+middle of dispatching an input event. Queue the transitions in order
+and wake the input poll. The existing poll timeout also covers a
+missing wake descriptor. The event loop takes the queue lock only
+when there are power requests.
+---
+ xbmc/platform/linux/input/LibInputHandler.cpp | 70 ++++++++++++++++---
+ xbmc/platform/linux/input/LibInputHandler.h   | 16 ++++-
+ 2 files changed, 72 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/platform/linux/input/LibInputHandler.cpp b/xbmc/platform/linux/input/LibInputHandler.cpp
+index 64d0e3e5a242fc2b0bf1df068f74c8e92ad9b7b0..61dda75b6324424dccbbe054fd517039cb6f9087 100644
+--- a/xbmc/platform/linux/input/LibInputHandler.cpp
++++ b/xbmc/platform/linux/input/LibInputHandler.cpp
+@@ -24,6 +24,7 @@
+ #include <fcntl.h>
+ #include <linux/input.h>
+ #include <sys/epoll.h>
++#include <sys/eventfd.h>
+ #include <sys/ioctl.h>
+ #include <unistd.h>
+ 
+@@ -104,6 +105,9 @@ CLibInputHandler::CLibInputHandler() : CThread("libinput")
+   m_touch = std::make_unique<CLibInputTouch>();
+   m_settings = std::make_unique<CLibInputSettings>(this);
+ 
++  m_powerFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++  if (m_powerFd < 0)
++    CLog::Log(LOGWARNING, "libinput: polling power events ({})", strerror(errno));
+   CServiceBroker::GetAnnouncementManager()->AddAnnouncer(this, ANNOUNCEMENT::System);
+ }
+ 
+@@ -112,8 +116,12 @@ CLibInputHandler::~CLibInputHandler()
+   CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+   StopThread();
+ 
+-  libinput_unref(m_li);
+-  udev_unref(m_udev);
++  if (m_powerFd >= 0)
++    close(m_powerFd);
++  if (m_li)
++    libinput_unref(m_li);
++  if (m_udev)
++    udev_unref(m_udev);
+ }
+ 
+ void CLibInputHandler::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+@@ -121,16 +129,39 @@ void CLibInputHandler::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+                                 const std::string& message,
+                                 const CVariant& data)
+ {
+-  if (flag & (ANNOUNCEMENT::System))
++  if (!(flag & ANNOUNCEMENT::System) || (message != "OnSleep" && message != "OnWake"))
++    return;
++
++  {
++    std::lock_guard lock(m_powerMutex);
++    m_sleepRequests.push_back(message == "OnSleep");
++    m_powerPending.store(true, std::memory_order_release);
++  }
++
++  // A full counter already wakes epoll. If the wakeup is unavailable,
++  // the normal input poll still picks up the queued changes.
++  if (m_powerFd >= 0)
+   {
+-    if (message == "OnSleep")
++    while (eventfd_write(m_powerFd, 1) < 0 && errno == EINTR)
++      continue;
++  }
++}
++
++void CLibInputHandler::ProcessPowerEvents()
++{
++  std::vector<bool> requests;
++  {
++    std::lock_guard lock(m_powerMutex);
++    requests.swap(m_sleepRequests);
++    m_powerPending.store(false, std::memory_order_relaxed);
++  }
++
++  for (const bool sleep : requests)
++  {
++    if (sleep)
+       libinput_suspend(m_li);
+-    else if (message == "OnWake")
+-    {
+-      auto ret = libinput_resume(m_li);
+-      if (ret < 0)
+-        CLog::Log(LOGERROR, "CLibInputHandler::{} - failed to resume monitoring", __FUNCTION__);
+-    }
++    else if (libinput_resume(m_li) < 0)
++      CLog::Log(LOGERROR, "CLibInputHandler::{} - failed to resume monitoring", __FUNCTION__);
+   }
+ }
+ 
+@@ -141,6 +172,8 @@ bool CLibInputHandler::SetKeymap(const std::string& layout)
+ 
+ void CLibInputHandler::Start()
+ {
++  if (m_liFd < 0)
++    return;
+   Create();
+   SetPriority(ThreadPriority::LOWEST);
+ }
+@@ -168,9 +201,24 @@ void CLibInputHandler::Process()
+     return;
+   }
+ 
++  if (m_powerFd >= 0)
++  {
++    event.data.fd = m_powerFd;
++    if (epoll_ctl(epollFd, EPOLL_CTL_ADD, m_powerFd, &event) < 0)
++      CLog::Log(LOGWARNING, "libinput: polling power events ({})", strerror(errno));
++  }
++
+   while (!m_bStop)
+   {
+-    epoll_wait(epollFd, &event, 1, 200);
++    const int ready = epoll_wait(epollFd, &event, 1, 200);
++    if (ready > 0 && event.data.fd == m_powerFd)
++    {
++      eventfd_t count;
++      while (eventfd_read(m_powerFd, &count) < 0 && errno == EINTR)
++        continue;
++    }
++    if (m_powerPending.load(std::memory_order_acquire))
++      ProcessPowerEvents();
+ 
+     ret = libinput_dispatch(m_li);
+     if (ret < 0)
+diff --git a/xbmc/platform/linux/input/LibInputHandler.h b/xbmc/platform/linux/input/LibInputHandler.h
+index 659d0866d2ca064cc7d8a33705148cc22c511f5d..180a80e2797430476884589f2bf3997e8c0420db 100644
+--- a/xbmc/platform/linux/input/LibInputHandler.h
++++ b/xbmc/platform/linux/input/LibInputHandler.h
+@@ -11,7 +11,9 @@
+ #include "interfaces/IAnnouncer.h"
+ #include "threads/Thread.h"
+ 
++#include <atomic>
+ #include <memory>
++#include <mutex>
+ #include <vector>
+ 
+ #include <libinput.h>
+@@ -39,13 +41,21 @@ public:
+ 
+ private:
+   void Process() override;
++  void ProcessPowerEvents();
+   void ProcessEvent(libinput_event *ev);
+   void DeviceAdded(libinput_device *dev);
+   void DeviceRemoved(libinput_device *dev);
+ 
+-  udev *m_udev;
+-  libinput *m_li;
+-  int m_liFd;
++  udev* m_udev{nullptr};
++  libinput* m_li{nullptr};
++  int m_liFd{-1};
++
++  // Only the input thread calls libinput after startup. The announcement
++  // thread posts requests without waiting for an input callback to finish.
++  int m_powerFd{-1};
++  std::mutex m_powerMutex;
++  std::vector<bool> m_sleepRequests;
++  std::atomic<bool> m_powerPending{false};
+ 
+   std::unique_ptr<CLibInputKeyboard> m_keyboard;
+   std::unique_ptr<CLibInputPointer> m_pointer;
