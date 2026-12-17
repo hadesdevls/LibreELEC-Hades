@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:24:59 +0000
+Subject: [PATCH] [Hades][audio] Keep untimed TrueHD frames after a seek
+
+After a seek a TrueHD access unit can precede the first timestamp.
+Passing a zero-based estimate to the sink as a time in the movie
+can make the engine discard good packets or wait for minutes.
+
+Carry the absence of a time through raw TrueHD. Use a queued time
+and the intervening MAT durations when available. Otherwise allow
+the first untimed packets through. Account for the idle IEC period
+once even when the streaming request arrives first.
+
+Fixes: d144cb5f30e3 ("VideoPlayer: each passing TrueHD frame's time is its own")
+Fixes: 59a378609cf2 ("[Hades][audio] ActiveAE: pause bursts while passthrough awaits its place")
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 27 +++++++++++++++++-
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       | 10 +++++++
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 28 +++++++++++++++++++
+ xbmc/cores/VideoPlayer/AudioSinkAE.cpp        |  8 ++++--
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  3 +-
+ 5 files changed, 72 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 2e33dc558a05bf2a77d6e5d724b11ccc4eb94d21..66510d52c945d445b50ebb20ca210048c9c6b5a1 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3548,7 +3548,26 @@ bool CActiveAE::RunStages()
+       if ((*it)->m_processingBuffers->m_outputSamples.empty())
+         continue;
+ 
+-      CSampleBuffer *buf = (*it)->m_processingBuffers->m_outputSamples.front();
++      const auto& queued = (*it)->m_processingBuffers->m_outputSamples;
++      CSampleBuffer* buf = queued.front();
++      if (!buf->timestamp && isTrueHDPassthrough &&
++          (*it)->m_syncState == CAESyncInfo::SYNC_START)
++      {
++        // One MAT frame per buffer. Use only frames already queued for
++        // this start. Never wait for more input or borrow the old clock.
++        const double duration = (*it)->m_format.m_streamInfo.GetDuration();
++        double before = 0;
++        for (const auto* next : queued)
++        {
++          if (next->timestamp)
++          {
++            if (next->pkt_start_offset == 0 && duration > 0)
++              buf->timestamp = *next->timestamp - before;
++            break;
++          }
++          before += duration;
++        }
++      }
+       if (buf->timestamp)
+       {
+         AEDelayStatus status;
+@@ -4255,6 +4274,12 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+ 
+   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
+   {
++    // No time in the queue yet. Pass this frame through and place the
++    // first timed one when it arrives, even on a stream with sparse PTS.
++    if (IsTrueHDPassthrough() &&
++        !stream->m_processingBuffers->m_outputSamples.front()->timestamp)
++      return nullptr;
++
+     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
+     stream->m_syncError.Flush(100ms);
+     stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 13b033043c04bd838f5d0d0ec072e115c5d59f8a..a4935f26504cc470509ad28890812824ca89ea88 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -542,6 +542,16 @@ bool CActiveAEBufferPoolAtempo::ProcessBuffers()
+       in = m_inputSamples.front();
+       m_inputSamples.pop_front();
+ 
++      // A raw TrueHD buffer counts bytes, not samples. Only the player
++      // knows whether its clock is anchored since the last seek.
++      if (m_format.m_dataFormat == AE_FMT_RAW &&
++          m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
++      {
++        m_outputSamples.push_back(in);
++        busy = true;
++        continue;
++      }
++
+       // Update sample PTS and extrapolate missing timestamps for atempo processing
+       if (in->timestamp)
+       {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index a2b11f2ab972756a49a006e2b567d9595a722dc6..ba5a83a274461e268edb54a7abcf54cc3c64eff3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -589,15 +589,43 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         {
+         case CSinkControlProtocol::STREAMING:
+         case CSinkControlProtocol::STREAMPAUSED: // (Hades)
++        {
++          // The delay read while waiting at a seek includes the idle
++          // device's first IEC period. Keep that promise even when the
++          // streaming message overtakes the first TrueHD packet. Otherwise
++          // the clock can add a pause for that period and the sink can
++          // still send a second one before the packet reaches it.
++          const bool prime = m_extPlaceWait && m_state == S_TOP_CONFIGURED_IDLE && m_needIecPack &&
++                             m_requestedFormat.m_dataFormat == AE_FMT_RAW &&
++                             m_requestedFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
+           SetStreaming(signal == CSinkControlProtocol::STREAMING && *reinterpret_cast<bool*>(msg->data),
+                        signal == CSinkControlProtocol::STREAMPAUSED); // (Hades)
+           SetSilenceTimer();
++          if (prime && m_extStreaming && !m_extSilenceTimer.IsTimePast())
++          {
++            const auto delay = OutputSamples(&m_sampleOfSilence);
++            if (m_extError)
++            {
++              m_sink->Deinitialize();
++              m_sink.reset();
++              ReleaseGpuHold();
++              m_state = S_TOP_CONFIGURED_SUSPEND;
++              m_extTimeout = 0ms;
++            }
++            else
++            {
++              m_state = S_TOP_CONFIGURED_PLAY;
++              m_extTimeout = std::chrono::milliseconds(delay / 2);
++            }
++            return;
++          }
+           if (!m_extSilenceTimer.IsTimePast())
+           {
+             m_state = S_TOP_CONFIGURED_SILENCE;
+           }
+           m_extTimeout = 0ms;
+           return;
++        }
+         case CSinkControlProtocol::VOLUME:
+           m_volume = *(float*)msg->data;
+           m_sink->SetVolume(m_volume);
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+index f8e3b0b12979238b401af230890930d721f43b34..e7659d80dee6f2ed85ec3336bc9cffe150c8778c 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+@@ -139,13 +139,17 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
+       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::duration<double>(
+           m_pAudioStream->GetDelay() + audioframe.duration / DVD_TIME_BASE + SAFETY_MARGIN_SECS));
+ 
++  // The first TrueHD frame after a seek can precede the first timed unit.
++  // The player's counter then starts at zero, even hours into a film.
++  const bool timed = audioframe.hasTimestamp || !m_bPassthrough ||
++                     m_dataType != CAEStreamInfo::STREAM_TYPE_TRUEHD;
+   unsigned int total = audioframe.nb_frames - audioframe.framesOut;
+   unsigned int frames = total;
+   unsigned int offset = audioframe.framesOut;
+   do
+   {
+     IAEStream::ExtData ext;
+-    if (offset == 0)
++    if (offset == 0 && timed)
+     {
+       ext.pts = audioframe.pts / DVD_TIME_BASE * 1000;
+     }
+@@ -182,7 +186,7 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
+     lock.lock();
+   } while (!m_bAbort && !m_bClosing);
+ 
+-  m_playingPts = audioframe.pts + audioframe.duration - GetDelay();
++  m_playingPts = timed ? audioframe.pts + audioframe.duration - GetDelay() : DVD_NOPTS_VALUE;
+   m_timeOfPts = m_pClock->GetAbsoluteClock();
+ 
+   return total - frames;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index c0cfe073e908539765d386199f23634bbe582afd..9e1ce8feb2b2351ff074771d2df18bbd93c67882 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -790,7 +790,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+     if (audioframe.pts == DVD_NOPTS_VALUE)
+     {
+       audioframe.pts = m_audioClock;
+-      audioframe.hasTimestamp = false;
++      // A running estimate is valid only after a time in this stream.
++      audioframe.hasTimestamp = m_hasAudioTimestamp;
+     }
+     else
+     {

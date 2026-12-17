@@ -4,6 +4,7 @@
 // the engine is suspended (the display reset as a video closes), and the close of the stream
 #include "engine.h"
 
+#include "cores/AudioEngine/Utils/TrueHDTimes.h"
 #include "cores/VideoPlayer/AudioSinkAE.h"
 #include "cores/VideoPlayer/DVDClock.h"
 #include "cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h"
@@ -142,4 +143,119 @@ bool CVideoReferenceClock::GetClockInfo(int&, double&, double&) const
 }
 void CVideoReferenceClock::Process()
 {
+}
+
+// The same zero in the player's running clock can mean two things. Either
+// the stream really starts at zero, or no unit has a time yet. Start it,
+// flush it and seek on the same device, as VideoPlayer does.
+TEST_F(SinkAE, TrueHDWaitingForATimeAfterSeek)
+{
+  CDVDClock clock;
+  CAudioSinkAE sink(&clock);
+  DVDAudioFrame f{};
+  std::vector<uint8_t> packet(61440);
+  f.data[0] = packet.data();
+  f.passthrough = true;
+  f.format.m_dataFormat = AE_FMT_RAW;
+  f.format.m_sampleRate = 48000;
+  for (int i = 0; i < 8; ++i)
+    f.format.m_channelLayout += AE_CH_RAW;
+  auto& info = f.format.m_streamInfo;
+  info.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
+  info.m_sampleRate = 48000;
+  info.m_channels = 8;
+  info.m_repeat = 1;
+  f.nb_frames = packet.size();
+  f.planes = 1;
+  f.bits_per_sample = 8;
+  f.duration = DVD_MSEC_TO_TIME(info.GetDuration());
+  ASSERT_TRUE(sink.Create(f, AV_CODEC_ID_TRUEHD, false));
+
+  struct Place
+  {
+    unsigned untimed;
+    double at;
+    uint8_t tag;
+  };
+  for (const auto [untimed, at, tag] :
+       {Place{0, 0, 0x55}, Place{1, 246000, 0x66}, Place{3, 5740000, 0x77},
+        Place{0, 0, 0x44}, Place{100, 120000, 0x33}})
+  {
+    SCOPED_TRACE(at);
+    if (tag != 0x55)
+    {
+      sink.Flush();
+      sink.Pause();
+      if (untimed == 3 || untimed == 100)
+        std::this_thread::sleep_for(100ms);
+    }
+    const auto placements = Logged("placed at its start");
+    const auto errors = Logged("large audio sync error");
+    AE::CTrueHDTimes times;
+    unsigned n = 0;
+    std::fill(packet.begin(), packet.end(), tag);
+    do
+    {
+      packet[10] = packet[11] = static_cast<uint8_t>(n);
+      // The first packet can start between major syncs. The units
+      // before the first complete one are skipped. No time is available
+      // until a later packet supplies one.
+      constexpr unsigned units = 24;
+      const double unit = AE::CTrueHDTimes::UnitSeconds(info.m_sampleRate);
+      const unsigned skipped = untimed > 0 ? 2 : 0;
+      if (n == 0 && untimed)
+        times.AddPacket(skipped + units * untimed, (at / 1000.0) - skipped * unit);
+      if (n >= untimed)
+        times.AddPacket(units, at / 1000.0 + n * units * unit);
+      const auto firstUnit = times.AddUnit(skipped + n * units, 1, unit);
+      for (unsigned i = 1; i < units; ++i)
+        times.AddUnit(skipped + n * units + i, 1, unit);
+      const auto time = times.TimeOf(firstUnit);
+      ASSERT_EQ(time.has_value(), n >= untimed);
+      f.hasTimestamp = time.has_value();
+      f.pts = time ? *time * DVD_TIME_BASE : n * f.duration;
+      ASSERT_EQ(sink.AddPackets(f), f.nb_frames);
+      ASSERT_LT(++n, 64u);
+    } while (sink.GetCacheTime() < 0.75 * sink.GetCacheTotal());
+    const double start = DVD_MSEC_TO_TIME(at) + n * f.duration - sink.GetDelay();
+    clock.Discontinuity(start);
+    const double resume = NowMs();
+    sink.Resume();
+
+    int first = -1;
+    double when = 0;
+    const bool sent = WaitFor(
+        [&]
+        {
+          for (const auto& p : Device::Get().Pieces())
+            for (size_t i = 0; i + 12 <= p.data.size(); i += 2)
+              if (p.data[i] == 0x72 && p.data[i + 1] == 0xf8 && p.data[i + 2] == 0x1f &&
+                  p.data[i + 3] == 0x4e && (p.data[i + 4] & 31) != 3 && p.data[i + 8] == tag)
+              {
+                first = p.data[i + 10];
+                when = p.playsAt + static_cast<double>(i / p.frameSize) * 1000 / p.rate;
+                return true;
+              }
+          return false;
+        },
+        1000);
+    const double offset = at - start / DVD_TIME_BASE * 1000 - (when - resume);
+    printf("TrueHD at %.0f ms, %u/%u untimed, first frame %d, offset %+.2f ms\n",
+           at, std::min(n, untimed), n, first, sent ? offset : 0.0);
+    EXPECT_TRUE(sent);
+    EXPECT_EQ(first, 0);
+    if (sent)
+      EXPECT_LT(std::abs(offset), 5.0);
+    EXPECT_EQ(Logged("large audio sync error"), errors);
+    EXPECT_EQ(Logged("placed at its start"), placements + (untimed < n ? 1u : 0u));
+    if (!sent)
+    {
+      std::lock_guard<std::mutex> l(TestLogLock());
+      for (const auto& [level, line] : TestLog())
+        if (line.find("placed at its start") != std::string::npos)
+          printf("  %s\n", line.c_str());
+      break;
+    }
+  }
+  sink.Destroy(false);
 }
