@@ -143,6 +143,29 @@ need('s.drawer.Stop();' in close and re.search(r'IsProcessThread\(\)\)\n    LetG
      'Close(): its thread stopped, its GL objects let go on the render thread')
 need(SERVICE.count('std::thread(') == 1, 'one thread of its own')
 
+# ---- The same confirmed bars as the subtitles and projector, independent of subtitle placement.
+tick = code(body(LR, 'void CLinuxRendererGLES::SubtitleBarsTick('))
+l5 = code(body(RM, 'void CRenderManager::ReadActiveArea('))
+need('m_subtitleBarsOn = on;' in tick and 'm_subtitlesInPicture = inPicture;' in tick and
+     'm_barsForPlayback = on || PROJECTOR::BarsWanted();' in tick and
+     re.search(r'bool measured = m_barsForPlayback;\s*#ifdef HAVE_DVBRIDGE\s*'
+               r'measured = measured \|\| HADES_SCOPES::IsActive\(\);\s*#endif\s*'
+               r'if \(measured != m_barsMeasured\)', tick) and
+     'if (!measured)\n      m_barsMeasure.Release();' in tick,
+     'measurement shared on demand, retaining the two subtitle placement flags')
+need(l5.count('GetSettingsComponent()') == l5.count('dvbridge_l5_area(') == 1 and
+     0 <= l5.find('!picture.doviMeasured && !picture.doviFromHdr10Plus && picture.doviMetadata.Data()')
+     < l5.find('PROJECTOR::BarsWanted() || HADES_SCOPES::IsActive()') < l5.find('if (!zoom && !bars)')
+     < l5.find('dvbridge_l5_area(') < l5.find('CDVBridgeGLES::L5LeftAside(')
+     < l5.find('if (bars && !p.noArea && area[3] > area[1])') < l5.find('slot.l5Top = area[1];') and
+     'ReadActiveArea(picture, m);' in RM, 'one reading of original, accepted metadata for zoom and bars')
+need('renderer.BarsMeasured() && renderer.GetOrientation() == 0 &&' in tap and
+     'gfx.GetStereoView() == RenderStereoView::OFF' in tap and
+     0 <= tap.find('ClipPicture(params, c.y1, c.y2,') < tap.find('renderer.SubtitleBarsTop(), renderer.SubtitleBars()')
+     < tap.find('s.engine->MeasureOutput(') and tap.count('c.y1 =') == tap.count('c.y2 =') == 1 and
+     's.videoY1 = c.y1;' in SERVICE and 's.videoY2 = c.y2;' in SERVICE,
+     'pass and marks share the same active area in ordinary unrotated video')
+
 # ---- the engine: it reads the video, never writes it
 for call in ('glTexImage2D', 'glTexSubImage2D', 'glTexImage3D', 'glTexSubImage3D', 'glCopyTexImage2D',
              'glCopyTexSubImage2D', 'glClear', 'glClearBuffer', 'glDrawArrays', 'glDrawElements',

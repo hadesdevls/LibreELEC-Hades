@@ -12,6 +12,7 @@
 // GL_ALPHA, NV12 with CbCr in GL_LUMINANCE_ALPHA); nothing exists before Init() and after Release(), the picture read
 // is left as it was, the state of GL is put back, and no more than three passes are in flight. Prints a line per
 // failed check and PASSED or FAILED (n) last.
+#include "cores/VideoPlayer/VideoRenderers/HadesScopesBars.h"
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesGL.h"
 
 #include <EGL/egl.h>
@@ -76,6 +77,7 @@ static void Compare(const std::vector<uint32_t>& gpu, const std::vector<uint32_t
   const auto same = [&](uint32_t from, uint32_t to) { return Moved(gpu, ref, from, to) == 0; };
   std::snprintf(line, sizeof(line), "%s: the samples, the greatest and least codes", what);
   expect(gpu[W_TOTAL] == total && gpu[W_MAX_CODE] == ref[W_MAX_CODE] && gpu[W_MIN_CODE_INV] == ref[W_MIN_CODE_INV] &&
+             gpu[W_CLIP_TOTAL] == ref[W_CLIP_TOTAL] &&
              gpu[W_HIGH_TOTAL] == ref[W_HIGH_TOTAL] && gpu[W_LOW_TOTAL] == ref[W_LOW_TOTAL],
          line);
   std::snprintf(line, sizeof(line), "%s: the histogram of the brightest channel", what);
@@ -204,6 +206,107 @@ static Signal Pq()
   s.transfer = Transfer::PQ;
   s.primaries = Primaries::BT2020;
   return s;
+}
+
+// The analyzer measures clipping between the bars only, including at reduced density (#71).
+static void ClipGeometry()
+{
+  namespace BARS = KODI::SUBTITLES::BARS;
+  const BARS::Rect all{0, 0, 3840, 2160};
+  const auto check = [&](BARS::Rect src, BARS::Rect dst, BARS::Bar top, BARS::Bar bottom,
+                         int first, int end, int low, int high, const char* what)
+  {
+    Params p = ParamsOf(Pq(), 1, 144, 0.0);
+    float a = 0.0f, b = 2160.0f;
+    ClipPicture(p, a, b, src, dst, top, bottom);
+    expect(p.clipFirst == low && p.clipEnd == high && a == first && b == end, what);
+  };
+
+  BARS::CBarsHysteresis upper, lower;
+  upper.L5(2160, 276);
+  lower.L5(2160, 276);
+  check(all, all, upper.Now(), lower.Now(), 276, 1884, 18, 126, "level 5, 3840 x 1608 inside 4K");
+  check({0, 276, 3840, 1884}, all, upper.Now(), lower.Now(), 0, 2160, 0, 144, "already cropped");
+  check(all, {0, -270, 3840, 2430}, {2160, 300}, {2160, 240}, 105, 2130, 7, 142, "asymmetric zoom");
+  check(all, all, {2160, 150}, {}, 150, 2160, 10, 144, "one bar");
+  check(all, all, {2160, 150}, {1080, 60}, 0, 2160, 0, 144, "inconsistent frame sizes");
+  check(all, all, {2160, 1200}, {2160, 1200}, 0, 2160, 0, 144, "empty area");
+  check(all, all, {}, {}, 0, 2160, 0, 144, "a dark frame alone is no evidence of bars");
+
+  // Real picture found across an offset takes precedence over that metadata.
+  BARS::Measure m;
+  m.height = 2160;
+  upper.Measured(m, 1.0);
+  lower.Measured(m, 1.0);
+  check(all, all, upper.Now(), lower.Now(), 0, 2160, 0, 144, "old area contradicted by the new frame");
+  upper.Reset();
+  lower.Reset();
+  m.black = m.across = 276;
+  m.edge = true;
+  for (int second = 0; second <= 2; ++second)
+  {
+    upper.Measured(m, second);
+    lower.Measured(m, second);
+    if (second < 2)
+      check(all, all, upper.Now(), lower.Now(), 0, 2160, 0, 144, "wait for confirmed edges");
+  }
+  check(all, all, upper.Now(), lower.Now(), 276, 1884, 18, 126, "confirmed edges without metadata");
+}
+
+static void Letterbox(CEngine& e)
+{
+  constexpr int w = 3840, h = 2160, top = 276, end = 1884;
+  const Picture picture = [](int x, int y)
+  {
+    // The active picture is black over an eighth and white over a sixteenth of its width.
+    const int code = y < top || y >= end || x < w / 8 ? 0 : x >= 15 * w / 16 ? 1023 : 512;
+    return std::array<int, 3>{code, code, code};
+  };
+  GLuint tex = 0;
+  OutputSource src;
+  src.framebuffer = Framebuffer(tex, GL_RGB10_A2, w, h, false, picture);
+  src.x1 = w;
+  src.y1 = h;
+  expect(src.framebuffer != 0, "letterboxed frame");
+  if (!src.framebuffer)
+    return;
+  const uint64_t before = Checksum(src.framebuffer, w, h);
+  for (int density : {1, 8})
+  {
+    Params p = ParamsOf(Pq(), density, RowsFor(density, w, h), 0.0);
+    Pass full;
+    expect(MeasureOut(e, src, p, full), "the whole frame for comparison");
+    float first = 0.0f, last = h;
+    ClipPicture(p, first, last, {0, 0, w, h}, {0, 0, w, h}, {h, top}, {h, h - end});
+    Pass pass;
+    expect(MeasureOut(e, src, p, pass), "clipping in the active picture");
+    const auto& acc = pass.outputCounts;
+    expect(acc.size() == WORDS && full.outputCounts.size() == WORDS, "both sets of counters read back");
+    if (acc.size() != WORDS || full.outputCounts.size() != WORDS)
+      continue;
+    const Stats st = StatsOf(acc.data(), Pq());
+    const Stats old = StatsOf(full.outputCounts.data(), Pq());
+    expect(first == top && last == end && old.lowPercent > 34.0 &&
+               st.lowPercent == 12.5 && st.highPercent == 6.25,
+           "the picture's two percentages and overlay bounds");
+    expect(acc[W_CLIP_TOTAL] == static_cast<uint32_t>(p.width * (p.clipEnd - p.clipFirst)) &&
+               acc[W_TOTAL] == static_cast<uint32_t>(p.width * p.height),
+           "only the clipping denominator changed");
+    expect(std::equal(acc.begin() + OFF_HIST_Y, acc.begin() + OFF_CLIP_HIGH,
+                      full.outputCounts.begin() + OFF_HIST_Y),
+           "identical histograms, waveforms and chart");
+    Image marks;
+    expect(DrawClipMarks(marks, acc.data(), pass.output), "marks in the picture");
+    for (int row = 0; row < CLIP_ROWS; ++row)
+      expect(marks.Get(3, row) == 0x902060FF && marks.Get(64, row) == 0 &&
+                 marks.Get(126, row) == 0x90FF2020,
+             "real shadows and highlights, no stripe across the picture");
+    std::printf("letterbox k=%d: black %.5f -> %.5f, highlights %.5f -> %.5f\n", density,
+                old.lowPercent, st.lowPercent, old.highPercent, st.highPercent);
+  }
+  expect(Checksum(src.framebuffer, w, h) == before, "letterboxed frame unchanged");
+  glDeleteFramebuffers(1, &src.framebuffer);
+  glDeleteTextures(1, &tex);
 }
 
 static void Output(CEngine& e)
@@ -717,6 +820,8 @@ int main()
   expect(ready, "the programs linked");
   if (ready)
   {
+    ClipGeometry();
+    Letterbox(e);
     Output(e);
     Input(e);
     Aside(e);

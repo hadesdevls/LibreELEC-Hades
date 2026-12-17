@@ -1,0 +1,475 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:33:34 +0000
+Subject: [PATCH] [Hades][scopes] Test clipping only between confirmed
+ letterbox bars
+
+Black bars encoded in the video contributed to the shadow count
+and the overlay. Use the active rows of the presented picture for
+both clipping counts and place the marks over the same rows. Keep
+the sample grid of the graphs and the original video intact.
+
+Share the bar detector without changing subtitle placement. Read
+level 5 once per picture for zoom and the bar consumers so they use
+the same offsets. Keep the full clipping area without evidence of
+bars, for stereo views and for rotated video.
+
+See https://github.com/hadesdevls/LibreELEC-Hades/issues/71
+
+Fixes: 6aa3af04f271 ("[Hades][GBM] A video analyser over the video that plays, for experts")
+---
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |  2 +-
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |  2 +-
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  | 17 +++-
+ .../VideoRenderers/HadesScopesBars.h          | 54 ++++++++++++
+ .../VideoRenderers/HadesScopesGL.cpp          | 13 ++-
+ .../VideoRenderers/HadesScopesService.cpp     | 14 +++-
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 30 ++++---
+ .../VideoRenderers/LinuxRendererGLES.h        |  1 +
+ .../VideoRenderers/RenderManager.cpp          | 82 +++++++------------
+ .../VideoRenderers/RenderManager.h            |  5 +-
+ 10 files changed, 140 insertions(+), 80 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesBars.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index 1e17922477fff55da8005469f05aff44f9962574..12cbe7ebed7b692b30e4bbc3fe9424e69e1bc147 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -171,7 +171,7 @@ public:
+   //! Hades: ... and they go inside the picture, just above the bar (subtitles.hadesinpicture), not into it
+   bool SubtitlesInPicture() const { return m_subtitlesInPicture; }
+   //! Hades: ... and the bars are measured: for subtitles in the black bars, or for the lens memory
+-  //! of a projector (network/ProjectorFeed.h)
++  //! of a projector (network/ProjectorFeed.h), or while the video analyzer is open
+   bool BarsMeasured() const { return m_barsMeasured; }
+   const KODI::SUBTITLES::BARS::Bar& SubtitleBars() const { return m_subtitleBars.Now(); }
+   //! Hades: ... and the bar above the picture (its rows at the top), for subtitles inside the picture
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index 831d2aa7c54ad7b54256580d8a97630cc3d0e693..82195b173ab93c8bd38d1e10342612208469016d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -86,7 +86,7 @@ if(ENABLE_DVBRIDGE)
+   list(APPEND HEADERS DVBridgeGLES.h DVBridgeLayers.h DVBlackStep.h DVMmrTableChoice.h UpscalerChoice.h)
+   # Hades: the video analyser (HadesScopesService.h), OpenGL ES 3.1 compute on the same platform
+   list(APPEND SOURCES HadesScopesGL.cpp HadesScopesService.cpp)
+-  list(APPEND HEADERS HadesScopes.h HadesScopesGL.h HadesScopesInput.h HadesScopesService.h)
++  list(APPEND HEADERS HadesScopes.h HadesScopesBars.h HadesScopesGL.h HadesScopesInput.h HadesScopesService.h)
+ endif()
+ 
+ core_add_library(videorenderers)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 2a12cc85229bc6bbebf9b79e3e6938c8974905f2..f4a7a2fb2809e5d1e2c1b209aae687b3e04376f8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -64,6 +64,7 @@ enum Word : uint32_t
+   W_CIE_TOTAL = 4, //!< samples that went to the chart
+   W_HIGH_TOTAL = 5, //!< samples at the limit of the highlights
+   W_LOW_TOTAL = 6, //!< samples at black
++  W_CLIP_TOTAL = 7, //!< samples between the bars, for the two percentages only
+   HEADER_WORDS = 16
+ };
+ constexpr uint32_t OFF_HIST_Y = HEADER_WORDS; //!< histogram of the luminance, CODES words
+@@ -416,6 +417,7 @@ struct Params
+   float chartMin = 0.0f; //!< the least luminance (units of the table) that goes to the chart
+   int highCode = 1023; //!< a sample whose brightest channel is at this code or above is at the limit
+   int lowCode = 0; //!< ... and one at this code or below is black
++  int clipFirst = 0, clipEnd = 1; //!< rows in the clipping test, first inclusive, end exclusive
+   int black = 0; //!< the codes of black and white: the luminance is coded between them
+   int white = 1023;
+ };
+@@ -433,6 +435,7 @@ inline Params ParamsOf(const Signal& s, int density, int height, double limitNit
+   p.density = std::clamp(density, 1, MAX_DENSITY);
+   p.width = WAVE_COLUMNS * p.density;
+   p.height = std::max(height, 1);
++  p.clipEnd = p.height;
+   p.table = TableOf(s);
+   p.weights = LuminanceWeights(s.primaries);
+   const Mat3 m = RgbToXyz(s.primaries);
+@@ -457,7 +460,7 @@ inline bool ToChart(int x, int y)
+ }
+ inline int ClipRowOf(const Params& p, int y)
+ {
+-  return y * CLIP_ROWS / p.height;
++  return (y - p.clipFirst) * CLIP_ROWS / (p.clipEnd - p.clipFirst);
+ }
+ 
+ /*!
+@@ -499,6 +502,9 @@ inline void AccumulateSample(uint32_t* acc, const Params& p, int x, int y, int r
+       acc[W_CIE_TOTAL]++;
+     }
+   }
++  if (y < p.clipFirst || y >= p.clipEnd)
++    return;
++  acc[W_CLIP_TOTAL]++;
+   const int cell = ClipRowOf(p, y) * CLIP_COLUMNS + (column >> 1);
+   if (mc >= p.highCode)
+   {
+@@ -574,8 +580,11 @@ inline Stats StatsOf(const uint32_t* acc, const Signal& s)
+   st.averageNits = sumNits / st.samples;
+   st.averageIre = sumIre / st.samples;
+   st.peak999Nits = NitsOfCode(s, std::max(code999, 0));
+-  st.highPercent = 100.0 * acc[W_HIGH_TOTAL] / st.samples;
+-  st.lowPercent = 100.0 * acc[W_LOW_TOTAL] / st.samples;
++  if (const auto tested = acc[W_CLIP_TOTAL])
++  {
++    st.highPercent = 100.0 * acc[W_HIGH_TOTAL] / tested;
++    st.lowPercent = 100.0 * acc[W_LOW_TOTAL] / tested;
++  }
+   return st;
+ }
+ 
+@@ -1162,7 +1171,7 @@ inline bool DrawClipMarks(Image& img, const uint32_t* acc, const Params& p)
+ {
+   img.Reset(CLIP_COLUMNS, CLIP_ROWS, 0);
+   std::array<int, CLIP_ROWS> rows{};
+-  for (int y = 0; y < p.height; ++y)
++  for (int y = p.clipFirst; y < p.clipEnd; ++y)
+     rows[ClipRowOf(p, y)]++;
+   bool any = false;
+   for (int r = 0; r < CLIP_ROWS; ++r)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesBars.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesBars.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d777c12a0a4a3b70489fdcf3bd1079e0b09b4b2a
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesBars.h
+@@ -0,0 +1,54 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "HadesScopes.h"
++#include "SubtitleBars.h"
++
++namespace HADES_SCOPES
++{
++// The frame already excludes bars outside the destination. Map the bars inside the source through
++// the part actually shown, including a crop or zoom. The graph grid stays in the original frame.
++// The clip grid spans just the active picture, with sample centers in [first, end).
++inline void ClipPicture(Params& p,
++                        float& first,
++                        float& end,
++                        const KODI::SUBTITLES::BARS::Rect& source,
++                        const KODI::SUBTITLES::BARS::Rect& dest,
++                        const KODI::SUBTITLES::BARS::Bar& top,
++                        const KODI::SUBTITLES::BARS::Bar& bottom)
++{
++  namespace BARS = KODI::SUBTITLES::BARS;
++  if ((top.rows <= 0 && bottom.rows <= 0) || !(end > first) || !(source.Height() > 0) ||
++      !(dest.Height() > 0) || (top.rows > 0 && top.rows >= top.height) ||
++      (bottom.rows > 0 && bottom.rows >= bottom.height) ||
++      (top.rows > 0 && bottom.rows > 0 && top.height != bottom.height))
++    return;
++
++  const BARS::Rect visible{0, first, 0, end};
++  const float y0 = top.rows > 0 ? BARS::PictureTop(source, dest, visible, top) : first;
++  const float y1 = bottom.rows > 0 ? BARS::PictureBottom(source, dest, visible, bottom) : end;
++  if (!(y1 > y0) || !std::isfinite(y0) || !std::isfinite(y1))
++    return;
++  const auto row = [&](float y)
++  {
++    const double offset = static_cast<double>(y) - static_cast<double>(first);
++    const double span = static_cast<double>(end) - static_cast<double>(first);
++    return static_cast<int>(std::ceil(offset * p.height / span - 0.5));
++  };
++  const int a = row(y0);
++  const int b = row(y1);
++  if (b <= a)
++    return;
++  p.clipFirst = a;
++  p.clipEnd = b;
++  first = y0;
++  end = y1;
++}
++} // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+index ed48542384fe50921a51683dc6127d0eeb07308a..929a768d574dd694d6561d00b68b48e54be76e1f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -148,7 +148,7 @@ uniform ivec3 uGrid; // width, height, density
+ uniform vec3 uWeights;
+ uniform mat3 uToXyz;
+ uniform float uChartMin;
+-uniform ivec2 uClip; // high, low
++uniform ivec4 uClip; // high, low, first row, end row
+ uniform ivec2 uBlackWhite; // the codes the luminance is coded between
+ #ifdef INPUT
+ uniform highp sampler2D uPlane0;
+@@ -307,7 +307,14 @@ void main()
+         chart += 1u;
+       }
+     }
++#ifdef INPUT
+     int row = y * 72 / height;
++#else
++    // Measure every sample for the graphs. Test clipping only in the picture.
++    if (y < uClip.z || y >= uClip.w)
++      continue;
++    int row = (y - uClip.z) * 72 / (uClip.w - uClip.z);
++#endif
+     if (mc >= uClip.x)
+     {
+       atomicAdd(sHigh[row], 1u);
+@@ -356,6 +363,8 @@ void main()
+     atomicAdd(acc[4], sStat[4]);
+     atomicAdd(acc[5], sStat[5]);
+     atomicAdd(acc[6], sStat[6]);
++    if (column == 0)
++      acc[7] = uint(uGrid.x * (uClip.w - uClip.z));
+   }
+ }
+ )";
+@@ -697,7 +706,7 @@ void CEngine::SetCommon(GLuint program, const Params& p)
+   glUniform3f(glGetUniformLocation(program, "uWeights"), p.weights[0], p.weights[1], p.weights[2]);
+   glUniformMatrix3fv(glGetUniformLocation(program, "uToXyz"), 1, GL_TRUE, p.toXyz.data());
+   glUniform1f(glGetUniformLocation(program, "uChartMin"), p.chartMin);
+-  glUniform2i(glGetUniformLocation(program, "uClip"), p.highCode, p.lowCode);
++  glUniform4i(glGetUniformLocation(program, "uClip"), p.highCode, p.lowCode, p.clipFirst, p.clipEnd);
+   glUniform2i(glGetUniformLocation(program, "uBlackWhite"), p.black, p.white);
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index b99c5209e95cb7145b6643335aff64e3f5794ed2..2317db3e1641d6a4140feca4b2a643de2da5d327 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -9,6 +9,7 @@
+ #include "HadesScopesService.h"
+ 
+ #include "BaseRenderer.h"
++#include "HadesScopesBars.h"
+ #include "HadesScopesGL.h"
+ #include "ServiceBroker.h"
+ #include "application/ApplicationComponents.h"
+@@ -596,7 +597,16 @@ void TapOutput(CBaseRenderer& renderer)
+   c.output = OutputSignal(*ws, c.limitNits);
+   c.displayMaps = ws->HasCaptureFramebuffer();
+   const int density = std::min(s.cadence.Density(), MaxDensityFor(x1 - x0));
+-  const Params params = ParamsOf(c.output, density, RowsFor(density, x1 - x0, y1 - y0), c.limitNits);
++  Params params = ParamsOf(c.output, density, RowsFor(density, x1 - x0, y1 - y0), c.limitNits);
++  // The marks belong to this pass, even if the picture changes before the counters come back.
++  c.y1 = static_cast<float>(y0);
++  c.y2 = static_cast<float>(y1);
++  if (renderer.BarsMeasured() && renderer.GetOrientation() == 0 &&
++      gfx.GetStereoView() == RenderStereoView::OFF)
++  {
++    ClipPicture(params, c.y1, c.y2, {source.x1, source.y1, source.x2, source.y2},
++                {dest.x1, dest.y1, dest.x2, dest.y2}, renderer.SubtitleBarsTop(), renderer.SubtitleBars());
++  }
+   const bool displayMaps = c.displayMaps;
+   const bool measured = s.engine->MeasureOutput(
+       [&](OutputSource& out)
+@@ -635,9 +645,7 @@ void TapOutput(CBaseRenderer& renderer)
+   c.compareSignal = s.compareSignal;
+   c.compareSceneKept = s.compareSceneKept;
+   c.x1 = static_cast<float>(x0);
+-  c.y1 = static_cast<float>(y0);
+   c.x2 = static_cast<float>(x1);
+-  c.y2 = static_cast<float>(y1);
+   c.intervalMs = static_cast<int>(s.cadence.Interval() / 1000);
+   c.density = density;
+ #ifdef HAVE_DVBRIDGE
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 62144cc29cc935956c2f83b0c96244cc8367adcd..118df45b81e350ce295cee11242a2de4baf95346 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -769,8 +769,8 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+ 
+ void CLinuxRendererGLES::SubtitleBarsTick(int index)
+ {
+-  // Hades: subtitles in the black bars (SubtitleBars.h). The setting is looked at once a second; with
+-  // it off nothing is measured, and what was measured is let go. The luma plane of the picture about
++  // Hades: subtitles in the black bars (SubtitleBars.h). Check the subtitle and projector settings
++  // once a second. With no user of the bars, release them. The luma plane of the picture about
+   // to be drawn (one sample a texel: not packed 4:2:2) is measured twice a second at most and read
+   // back at a later frame (SubtitleBarsGLES.h); a measurement read back goes to the bar of the video.
+   const auto now = std::chrono::steady_clock::now();
+@@ -789,17 +789,21 @@ void CLinuxRendererGLES::SubtitleBarsTick(int index)
+     const bool on = inBars || inPicture;
+     m_subtitleBarsOn = on;
+     m_subtitlesInPicture = inPicture;
+-    // (Hades: the bars are measured for the lens memory of a projector too, network/ProjectorFeed.h;
+-    // the subtitles go into them only with their setting)
+-    const bool measured = on || PROJECTOR::BarsWanted();
+-    if (measured != m_barsMeasured)
+-    {
+-      m_barsMeasured = measured;
+-      m_subtitleBars.Reset();
+-      m_subtitleBarsTop.Reset();
+-      if (!measured)
+-        m_barsMeasure.Release();
+-    }
++    m_barsForPlayback = on || PROJECTOR::BarsWanted();
++  }
++  // The analyzer shares the measurement, never the subtitle setting. Drop its request
++  // on the next picture without waiting for the settings poll or interrupting other users.
++  bool measured = m_barsForPlayback;
++#ifdef HAVE_DVBRIDGE
++  measured = measured || HADES_SCOPES::IsActive();
++#endif
++  if (measured != m_barsMeasured)
++  {
++    m_barsMeasured = measured;
++    m_subtitleBars.Reset();
++    m_subtitleBarsTop.Reset();
++    if (!measured)
++      m_barsMeasure.Release();
+   }
+   if (!m_barsMeasured || m_textureTarget != GL_TEXTURE_2D || index < 0 || index >= NUM_BUFFERS)
+     return;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 73efa1f21222161607ef9b2134699b3ed9c9798e..5559a4cbd0f1df9a77da09e5a9af23dc52726db0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -144,6 +144,7 @@ protected:
+   void SubtitleBarsTick(int index);
+   KODI::SUBTITLES::BARS::CBarsMeasureGLES m_barsMeasure;
+   std::chrono::steady_clock::time_point m_barsSettingRead{};
++  bool m_barsForPlayback = false; //!< requested by subtitles or the projector
+   //! Hades: says in kodi.log which settings change the picture of this video from the film
+   //! (settings/PictureDefaults.h): nativeDV, it goes out as Dolby Vision; dvAsHdr10, a Dolby Vision
+   //! video rebuilt as HDR10
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index f17451ae879374da1c49a53ba9f27df952dcb498..a6a75d47a37335aa2c7f0528e10297777ecefef6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1700,81 +1700,58 @@ void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
+   m_overlays.SetSubtitleVerticalPosition(value, save);
+ }
+ 
+-ACTIVEAREA::Decision CRenderManager::ActiveAreaOf(const VideoPicture& picture)
++void CRenderManager::ReadActiveArea(const VideoPicture& picture, SPresent& slot)
+ {
++  slot.zoom = {};
++  slot.l5Height = slot.l5Bottom = slot.l5Top = 0;
+ #ifdef HAVE_DVBRIDGE
+-  // Hades: the zoom to the active area of a Dolby Vision video (ActiveAreaZoom.h): nothing is read
+-  // or changed with the setting off
++  // Take one settings snapshot for this picture. Zoom and bar placement must agree on
++  // the interpretation of its level 5 offsets, even if a measurement changes meanwhile.
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+-  if (!settings || !settings->GetBool(CSettings::SETTING_VIDEOPLAYER_HADESACTIVEAREAZOOM))
+-  {
++  const bool zoom = settings && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_HADESACTIVEAREAZOOM);
++  if (!zoom)
+     m_activeArea.Reset();
+-    return {};
+-  }
++
++  // Only original Dolby Vision metadata describes the film's own bars. The blocks made
++  // from HDR10 and HDR10+ describe the picture's placement or a measurement instead.
++  const bool original = !picture.doviMeasured && !picture.doviFromHdr10Plus && picture.doviMetadata.Data();
++  const bool bars = original &&
++                    (PROJECTOR::BarsWanted() || HADES_SCOPES::IsActive() ||
++                     (settings &&
++                      KODI::SUBTITLES::BARS::ModeOf(settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBARS)) !=
++                          KODI::SUBTITLES::BARS::Mode::POSITION));
++  if (!zoom && !bars)
++    return;
++
+   ACTIVEAREA::Picture p;
+   p.width = static_cast<int>(picture.iWidth);
+   p.height = static_cast<int>(picture.iHeight);
+   p.timed = picture.pts != DVD_NOPTS_VALUE;
+   p.seconds = p.timed ? picture.pts / DVD_TIME_BASE : 0.0;
+-  // the metadata of the video's own, not those that Hades makes of HDR10 or HDR10+ (their level 5
+-  // block is the picture's place, or what was measured of it)
+-  if (picture.doviMeasured || picture.doviFromHdr10Plus || !picture.doviMetadata.Data())
++  if (!original)
+     p.noArea = ACTIVEAREA::OFF_NO_METADATA;
+   else
+   {
+     int area[4] = {};
+     unsigned int offsets[4] = {};
+     bool cut = false;
+-    // (read as the serializer reads them: as offsets of the picture where the measurement of native
+-    // output found its pictures so, dvbridge_l5check.h)
+     p.noArea = dvbridge_l5_area(picture.doviMetadata.Data(), picture.doviMetadata.Size(), p.width,
+                                 p.height, CDVBridgeGLES::L5OfPicture(picture.doviVideo), area, &cut,
+                                 offsets);
+     p.sceneCut = cut;
+     p.area = {area[0], area[1], area[2], area[3]};
+-    // (offsets that the measurement of native output found picture across, dvbridge_l5check.h: what
+-    // they call bars is picture, and is not left out)
+     if (!p.noArea && CDVBridgeGLES::L5LeftAside(picture.doviVideo, offsets))
+       p.noArea = ACTIVEAREA::OFF_MEASURED;
++    if (bars && !p.noArea && area[3] > area[1])
++    {
++      slot.l5Height = p.height;
++      slot.l5Bottom = p.height - area[3];
++      slot.l5Top = area[1];
++    }
+   }
+-  return m_activeArea.Next(p);
+-#else
+-  return {};
+-#endif
+-}
+-
+-void CRenderManager::L5BarsOf(const VideoPicture& picture, int& height, int& bottom, int& top) const
+-{
+-  height = bottom = top = 0;
+-#ifdef HAVE_DVBRIDGE
+-  // Hades: subtitles in the black bars (SubtitleBars.h): the bar under the active area of a Dolby
+-  // Vision picture of the video's own (not the level 5 block that Hades makes of HDR10 or HDR10+),
+-  // read as the serializer reads it (dvbridge_l5_area()); offsets that the measurement of native
+-  // output found picture across are no bar (dvbridge_l5check.h). Nothing is read with the setting off.
+-  // (Hades: or for the lens memory of a projector, network/ProjectorFeed.h)
+-  const auto component = CServiceBroker::GetSettingsComponent();
+-  const auto settings = component ? component->GetSettings() : nullptr;
+-  if (!PROJECTOR::BarsWanted() &&
+-      (!settings ||
+-       KODI::SUBTITLES::BARS::ModeOf(settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBARS)) ==
+-           KODI::SUBTITLES::BARS::Mode::POSITION))
+-    return;
+-  if (picture.doviMeasured || picture.doviFromHdr10Plus || !picture.doviMetadata.Data())
+-    return;
+-  const int w = static_cast<int>(picture.iWidth);
+-  const int h = static_cast<int>(picture.iHeight);
+-  int area[4] = {};
+-  unsigned int offsets[4] = {};
+-  bool cut = false;
+-  const char* none =
+-      dvbridge_l5_area(picture.doviMetadata.Data(), picture.doviMetadata.Size(), w, h,
+-                       CDVBridgeGLES::L5OfPicture(picture.doviVideo), area, &cut, offsets);
+-  if (none || CDVBridgeGLES::L5LeftAside(picture.doviVideo, offsets) || area[3] <= area[1])
+-    return;
+-  height = h;
+-  bottom = h - area[3];
+-  top = area[1]; // (Hades: the rows above the active area, SubtitleBars.h)
++  if (zoom)
++    slot.zoom = m_activeArea.Next(p);
+ #endif
+ }
+ 
+@@ -1858,8 +1835,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
+   m.pts = picture.pts;
+   m.serial = ++m_addSerial; // (Hades: CSeekTrace)
+   m.sideData = picture.sideData;
+-  m.zoom = ActiveAreaOf(picture); // (Hades: ActiveAreaZoom.h)
+-  L5BarsOf(picture, m.l5Height, m.l5Bottom, m.l5Top); // (Hades: SubtitleBars.h)
++  ReadActiveArea(picture, m);
+   // (Hades: overlays picked for another picture are not this one's: OverlaySelection.h)
+   if (m.overlays.valid && m.overlays.pts != picture.pts)
+     m.overlays = {};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index 036b182fd24c566edd1286cf6ab9335db1ce66d5..7affc1a4c14b1254e80da30d7538a0a24b78d185 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -416,9 +416,8 @@ protected:
+   //! Hades: the zoom to the active area of the pictures as they are added (m_presentlock), and what
+   //! a picture is zoomed to (AddVideoPicture())
+   ACTIVEAREA::CAreaHysteresis m_activeArea;
+-  ACTIVEAREA::Decision ActiveAreaOf(const VideoPicture& picture);
+-  //! Hades: the bar under the active area of a picture, for subtitles in the black bars
+-  void L5BarsOf(const VideoPicture& picture, int& height, int& bottom, int& top) const;
++  //! One reading for zoom, subtitles, projector lens memory and the video analyzer.
++  void ReadActiveArea(const VideoPicture& picture, SPresent& slot);
+   //! Hades: the bar of the picture presented to the subtitles (render thread)
+   void SubtitleBarsToOverlays();
+   //! Hades: the frames added so far, and the seeks whose first frame is to come (m_presentlock)
