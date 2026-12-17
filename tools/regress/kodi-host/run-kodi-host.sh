@@ -973,8 +973,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       forcedstandin|forcedstandin-old-rule) $CXX $([ $t = forcedstandin ] && echo "${WERR:-}" || echo -DOLD_RULE) \
         -Wshadow $SAN -I $X $S/video/forcedstandin_test.cpp -o $D/t ;;
       bdpglang|bdpglang-old-rule)
-        bd=$RG_SHARED/bdinc && mkdir -p $bd &&
-          ln -sfn $REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include/libbluray $bd/libbluray &&
+        bd=$D/bdinc && mkdir -p "$bd" &&
+          ln -s "$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include/libbluray" "$bd/libbluray" &&
           $CXX $([ $t = bdpglang ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN -DHAVE_LIBBLURAY -I $X \
             -isystem $bd $S/video/bdpglang_test.cpp -o $D/t ;;
       forcedstandin-src|bdpglang-src) cp $S/video/${t/-src/_src}.py $D/t ;;
@@ -1003,8 +1003,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                   -o $D/t ;;
       # (libbluray's headers of the sysroot alone, in a folder of their own; not with -Werror: Kodi's DVDInputStream.h as it is)
       bdjstill|bdjstill-old-rule|bdjstill-no-rule2)
-        bd=$RG_SHARED/bdinc && mkdir -p $bd &&
-          ln -sfn $REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include/libbluray $bd/libbluray &&
+        bd=$D/bdinc && mkdir -p "$bd" &&
+          ln -s "$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include/libbluray" "$bd/libbluray" &&
           $CXX $(case $t in bdjstill) echo "" ;; *-old-rule) echo -DOLD_RULE ;; *) echo -DNO_RULE2 ;; esac) $SAN \
             -DHAVE_LIBBLURAY -DTARGET_POSIX -DTARGET_LINUX -DKODI_TREE="\"$K\"" -I $X -I $X/platform/posix -isystem $bd \
             $S/video/bdjstill_test.cpp -o $D/t ;;

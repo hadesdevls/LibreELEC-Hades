@@ -11,7 +11,7 @@
 #     (hades_in_sysroot, whose /tmp that file system is, with the storage of the start), whose signatures check; the
 #     bind mounts are gone after; hades_sb_drop takes the file system away; one MB of memory less than it needs: the
 #     update is not applied, it says so, nothing is mounted or written; a signature that cannot be made: the same, and
-#     the file system gone; do_cleanup takes it away before it removes the folder of the update;
+#     the file system gone; do_cleanup takes it away before it cleans up the temporary update folder;
 #   - hades_sb_renew: the request of the settings (sbkey) read once, never through a link, and only as one of its forms
 #     ("renew" or "retry" with four digits, "cancel", "keep"); nothing in a start without the seal or in Live, nothing
 #     without a request when no renewal is under way, or when one was left (phase kept) and its record is in the storage
@@ -229,9 +229,14 @@ checks() { # the checks, on the init $1
        has out '^HADES_SB_DIR=\[\] HADES_SB_WORK=\[\]'; echo $?) 'a signature that cannot be made: the file system gone, nothing written'
 
   # ---- do_cleanup and hades_seal_prepare (where they call them)
-  v=$(awk '/^do_cleanup\(\) \{$/ {on = 1} on && /^  hades_sb_drop$/ {d = NR} on && /^  rm -rf \$UPDATE_ROOT\/\.tmp / {t = NR}
-           on && /^}$/ {exit} END {print (d && t && d < t) ? 0 : 1}' "$1")
-  ok "$v" 'do_cleanup takes the file system in memory away before it removes the folder of the update'
+  v=$(awk '/^do_cleanup\(\) \{$/ {in_cleanup = 1}
+           /^hades_update_leftovers\(\) \{$/ {in_leftovers = 1}
+           in_cleanup && /^  hades_sb_drop$/ {drops++; d = NR}
+           in_cleanup && /^  hades_update_leftovers$/ {calls++; t = NR}
+           in_leftovers && /^  rm -rf "\$UPDATE_ROOT\/\.tmp"( |$)/ {removes++}
+           /^}$/ {in_cleanup = in_leftovers = 0}
+           END {print (drops == 1 && calls == 1 && d < t && removes == 1) ? 0 : 1}' "$1")
+  ok "$v" 'do_cleanup drops the signing mount before hades_update_leftovers removes the temporary update folder'
   v=$(awk '/^hades_seal_prepare\(\) \{$/ {on = 1} on && /^    hades_requests$/ {q = NR} on && /^    hades_sb_renew$/ {s = NR}
            on && /^    \[ "\$HADES_RESET_DONE" = yes \] && hades_reset_hide$/ {r = NR}
            on && /\$\{HADES_RESTART_SAY:-/ {n++} on && /^}$/ {exit}
@@ -351,6 +356,8 @@ I3|s#need=\$(( (2 \* k + 2 \* g + 4 \* 1048576 + 1048575) / 1048576 ))#need=$(( 
 I4|/^  if \[ \$rc != 0 \] || \[ ! -s "\$dir\/KERNEL.signed" \]/,/^  fi$/{/^    hades_sb_drop$/d}
 I5|s#^  if \[ -n "\$HADES_SB_WORK" \]; then$#  if false; then#
 I6|/^do_cleanup() {$/,/^}$/{/^  hades_sb_drop$/d}
+I6a|/^do_cleanup() {$/,/^}$/{/^  hades_update_leftovers$/d}
+I6b|/^do_cleanup() {$/,/^}$/{s/^  hades_sb_drop$/  hades_update_leftovers/;t;s/^  hades_update_leftovers$/  hades_sb_drop/;}
 I7|s#^    umount "\$HADES_SB_WORK" 2>/dev/null$#    :#
 I8|s#hades_request_file "\$d/sbkey" && req=#req=#
 I9|s#^  \[ -z "\$HADES_SEAL_SKIP" \] && \[ ! -f "\$HADES_UNSEALED" \] && \[ "\$LIVE" != yes \] || return 0$#  :#
