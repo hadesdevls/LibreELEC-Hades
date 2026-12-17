@@ -1,0 +1,122 @@
+From ec0408cc564b516dd2377a8f16f14cdee10f84c1 Mon Sep 17 00:00:00 2001
+From: Pavel Valena <pvalena@redhat.com>
+Date: Thu, 10 Dec 2026 17:01:00 -0600
+Subject: [PATCH] lib/relocator: Fix out-of-bounds writes in free_subchunk()
+
+free_subchunk() updates the free bitmap of the firmware leftover pages
+that a CHUNK_TYPE_FIRMWARE or CHUNK_TYPE_LEFTOVER subchunk partly
+occupies. The offset arithmetic is wrong in every case:
+
+  - For the leading page (pre) it computes
+    off = start - ALIGN_UP (start, QUANT) - QUANT. Allocation uses
+    ALIGN_DOWN for the same boundary, so off is always between
+    -2 * QUANT and -QUANT. freebytes + off / 8, and the memset length
+    derived from it, then write up to about 1 KiB before the freebytes
+    array and corrupt the heap.
+
+  - For CHUNK_TYPE_LEFTOVER subchunks, pre and post both point to the
+    leftover page that holds the whole subchunk, so pre is set even
+    when start is QUANT-aligned. That is the common case, because the
+    free part of a leading leftover page begins at quantstart. It hits
+    the same out-of-bounds write. Correcting only the pre offset to
+    start - (fstart - QUANT) makes off == QUANT here, which writes
+    freebytes[QUANT / 8] and calls memset with a length of
+    (grub_size_t) -1.
+
+  - The pre path marks everything from off to the end of the page as
+    free, and the post path marks a mirrored range at the wrong end of
+    the bitmap. When other leftover allocations share the page, their
+    memory is marked free, and check_leftover() can return a page that
+    is still in use to the firmware.
+
+  - When pre == post, check_leftover() runs twice on the same page and
+    can free it to the firmware twice.
+
+Replace both blocks with leftover_mark_free(), which marks exactly the
+part of [start, start + size) that lies inside the leftover page as
+free and then calls check_leftover(). Clamping to the page handles the
+pre, post and LEFTOVER cases, and no index can leave the array. Call it
+only once when pre == post.
+
+free_subchunk() runs when malloc_in_range() rolls back after running
+out of memory, and from grub_relocator_unload(), for example when a
+loader fails after allocating or when loading a second kernel unloads
+the first. Leftovers are only enabled on EFI, and the relocator is only
+built for x86 there, so i386-efi and x86_64-efi are affected.
+
+Reported-by: AISLE Research
+Co-authored-by: Pavel Valena <pvalena@redhat.com>
+Assisted-By: Claude Opus 5.5
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Avnish Chouhan <avnish@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/420>
+---
+ grub-core/lib/relocator.c | 48 ++++++++++++++++++++++++++-------------
+ 1 file changed, 32 insertions(+), 16 deletions(-)
+
+diff --git a/grub-core/lib/relocator.c b/grub-core/lib/relocator.c
+index b26cf22379e1c9cc23dc8bb047e7a658e0096c1e..5d9fa5b74436a0722a52559615bf822cd158e7be 100644
+--- a/grub-core/lib/relocator.c
++++ b/grub-core/lib/relocator.c
+@@ -287,6 +287,33 @@ check_leftover (struct grub_relocator_fw_leftover *lo)
+   if (lo->next)
+     lo->next->prev = lo->prev;
+ }
++
++/*
++ * Mark the part of [start, end) that lies inside the leftover page LO as
++ * free, then release the page if nothing in it is still in use.  The range
++ * is clamped to the page, so this is correct for a subchunk that starts in
++ * LO (pre), ends in LO (post), or lies wholly inside LO (CHUNK_TYPE_LEFTOVER).
++ */
++static void
++leftover_mark_free (struct grub_relocator_fw_leftover *lo,
++		    grub_addr_t start, grub_addr_t end)
++{
++  grub_addr_t qend = lo->quantstart + GRUB_RELOCATOR_FIRMWARE_REQUESTS_QUANT;
++  grub_addr_t off, to;
++
++  if (start < lo->quantstart)
++    start = lo->quantstart;
++  if (end > qend)
++    end = qend;
++  if (start >= end)
++    return;
++
++  to = end - lo->quantstart;
++  for (off = start - lo->quantstart; off < to; off++)
++    lo->freebytes[off / 8] |= 1 << (off % 8);
++
++  check_leftover (lo);
++}
+ #endif
+ 
+ static void
+@@ -401,22 +428,11 @@ free_subchunk (const struct grub_relocator_subchunk *subchu)
+ 	  grub_relocator_firmware_free_region (fstart, fend - fstart);
+ #if GRUB_RELOCATOR_HAVE_LEFTOVERS
+ 	if (subchu->pre)
+-	  {
+-	    int off = subchu->start - fstart
+-	      - GRUB_RELOCATOR_FIRMWARE_REQUESTS_QUANT;
+-	    grub_memset (subchu->pre->freebytes + off / 8 + 1,
+-			 0xff, sizeof (subchu->pre->freebytes) - off / 8 - 1);
+-	    subchu->pre->freebytes[off / 8] |= ~((1 << (off % 8)) - 1);
+-	    check_leftover (subchu->pre);
+-	  }
+-	if (subchu->post)
+-	  {
+-	    int off = subchu->start + subchu->size - fend;
+-	    grub_memset (subchu->post->freebytes,
+-			 0xff, sizeof (subchu->post->freebytes) - off / 8 - 1);
+-	    subchu->post->freebytes[sizeof (subchu->post->freebytes) - off / 8 - 1] |= ((1 << (8 - (off % 8))) - 1);
+-	    check_leftover (subchu->post);
+-	  }
++	  leftover_mark_free (subchu->pre, subchu->start,
++			      subchu->start + subchu->size);
++	if (subchu->post && subchu->post != subchu->pre)
++	  leftover_mark_free (subchu->post, subchu->start,
++			      subchu->start + subchu->size);
+ #endif
+ 	*subchu->extra->prev = subchu->extra->next;
+ 	grub_free (subchu->extra);

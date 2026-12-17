@@ -1,0 +1,45 @@
+From b727e6fb5a779fbd101018e541b23d85af040cc8 Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Wed, 20 May 2026 20:24:56 -0500
+Subject: [PATCH] net/dns: Fix heap buffer overflow in check_name_real
+
+Fix a a heap buffer overflow in dns.c check_name_real which
+can occur when a malformed DNS packet is processed by GRUB
+which was found by fuzzing.
+
+The fuzzer identified crash would look like the following in
+output:
+==4755==ERROR: AddressSanitizer: heap-buffer-overflow on address 0xXXXXXXXX
+at pc 0xXXXXXXXX bp 0xXXXXXXXX sp 0xXXXXXXXX
+READ of size 1 at 0xXXXXXXXX thread T0
+    #0 0xXXXXXXXX in grub_memchr dns.c
+    #1 0xXXXXXXXX in check_name_real dns.c
+    #2 0xXXXXXXXX in grub_dns_parse_name_fuzz (/grub/fuzz_net_dns+0xd55724) (BuildId: YXZ)
+    #3 0xXXXXXXXX in LLVMFuzzerTestOneInput (/grub/fuzz_net_dns+0xd3f66e) (BuildId: YXZ)
+
+Fixes: 078d2b2e6 ("Add forgotten file")
+
+Assisted-by: Claude:Sonnet-4.6
+
+Reported-by: Jeremy Erazo <mendozayt13@gmail.com>
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Khalid Ali <khaliidcaliy@gmail.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/421>
+---
+ grub-core/net/dns.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/grub-core/net/dns.c b/grub-core/net/dns.c
+index ab6d23f3ad06446eead27b53545ededd41f08500..03c39cc8140f70b1063aab67a6b5935891b13c63 100644
+--- a/grub-core/net/dns.c
++++ b/grub-core/net/dns.c
+@@ -179,6 +179,9 @@ check_name_real (const grub_uint8_t *name_at, const grub_uint8_t *head,
+ 	  ptr = head + (((ptr[0] & 0x3f) << 8) | ptr[1]);
+ 	  continue;
+ 	}
++      /* Reject labels whose body extends past the packet boundary. */
++      if (ptr + 1 + *ptr > tail)
++	return 0;
+       if (readable_ptr != NULL && (*ptr > readable_len || grub_memcmp (ptr + 1, readable_ptr, *ptr) != 0))
+ 	return 0;
+       if (grub_memchr (ptr + 1, 0, *ptr)
