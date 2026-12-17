@@ -74,12 +74,12 @@ DEV = {
     'vbutton': (0x06, 'LNXPWRBN/button/input0', {POWER}),
     'vkeyboard': (0x06, 'py-evdev-uinput', {ENTER, POWER} | ARROWS),
 }
-IDS = list(range(31660, 31675)) + list(range(31770, 31780))
+IDS = list(range(31660, 31675)) + list(range(31770, 31780)) + [31914]
 # (the texts of the settings that send a person to that screen)
 ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
-DETAILED = {'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}
+DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}
 SPANISH = ('es_es', 'es_ar', 'es_mx')
 
 
@@ -405,11 +405,14 @@ def font_checks(mod, say):
     say(font.fd is None and font.bigger(1, 1) is False and f.getvalue() == '',
         'a console that is a file: no font asked for, nothing written')
     worst = {}
-    for lang in ('en_gb',) + SPANISH:
+    for lang in sorted(d[18:] for d in os.listdir(LANGUAGES) if d.startswith('resource.language.') and
+                       31914 in po(os.path.join(LANGUAGES, d, 'strings.po'))):
         t = mod.Texts(lang, LANGUAGES)
         for what in mod.WHAT:
             for locked in mod.LOCKED:
-                s = mod.Screen(io.StringIO(), t, what, 'LibreELEC-Hades-2.0', locked)
+                detail = ('L' * 89 + '.img.gz (8589934592 bytes) SHA-256 ' + 'abcd' * 16
+                          if what == 'other' else 'LibreELEC-Hades-2.0')
+                s = mod.Screen(io.StringIO(), t, what, detail, locked)
                 tall = 0
                 for tries, first in ((3, False), (0, True)):
                     s.console = io.StringIO()
@@ -431,6 +434,19 @@ def checks(mod, say):
     def no_arrows(r, what):
         leaked = [s for s in (r.out, r.std) if any(a in s for a in ARROW_KEY)]
         say(not leaked, f'{what}: no arrow on the standard output or error, nor in what the init keeps')
+
+    # The build named by the user and its complete SHA-256 must fit. Kodi
+    # and a virtual device cannot authorize it, even with the correct code.
+    detail = 'L' * 89 + '.img.gz (8589934592 bytes) SHA-256 ' + 'abcd' * 16
+    for name, status in (('keyboard', 0), ('vkeyboard', 1)):
+        r = Run(mod, [name, 'button'], play_of(idle(8), lambda c, n=name: typing(n, c[-1])),
+                what='other', detail=detail)
+        say(r.status == status and detail.replace(' ', '') in flat(r.console).replace(' ', ''),
+            f'full selected file and digest shown, {name}: {r.status} (expected {status})')
+    r = Run(mod, ['button'], lambda c: iter(idle(8) + press('button', POWER)), what='other', detail=detail)
+    say(r.status == 0, 'another build: the power button on the PC confirms the file')
+    r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), what='other', detail=detail)
+    say(r.status == 1, 'another build: a timeout keeps Hades')
 
     # --- the power button of the computer, and power keys that are not it
     for name in ('button', 'button2'):
@@ -541,7 +557,7 @@ def checks(mod, say):
             f'what is asked, {what}: the screen says it')
     # (the questions of the seal: what each is about, and what a "no" does)
     for what, n in (('installer', 31770), ('line', 31771), ('nokey', 31772), ('sealfail', 31773), ('writable', 31774),
-                    ('shell', 31775), ('rescue', 31776), ('internal', 31777)):
+                    ('shell', 31775), ('rescue', 31776), ('internal', 31777), ('other', 31914)):
         detail = 'DETAIL-%s' % what
         for tries in (3, 0):
             r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), what=what, detail=detail, tries=tries)
@@ -620,7 +636,7 @@ def strings_and_init(say):
     mod = load(SOURCE, 'hades_confirm_texts')
     en = po(os.path.join(LANGUAGES, 'resource.language.en_gb', 'strings.po'))
     say(all(len(en.get(n, [])) == 1 and en[n][0] == (mod.TEXTS[n], '') for n in IDS),
-        'en_gb: #31660 to #31674 and #31770 to #31779 once each, msgid as the screen has it, msgstr empty')
+        'en_gb: #31660 to #31674, #31770 to #31779 and #31914 once each, msgid as the screen has it, msgstr empty')
     for n in IDS:
         if len(en.get(n, [])) == 1 and en[n][0][0] != mod.TEXTS[n]:
             print(f'  #{n}: {en[n][0][0]!r}\n   screen: {mod.TEXTS[n]!r}')
@@ -633,7 +649,7 @@ def strings_and_init(say):
     for lang in langs:
         tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
         ok = all(len(tr.get(n, [])) == 1 for n in IDS)
-        say(ok, f'{lang}: #31660 to #31674 and #31770 to #31779 once each')
+        say(ok, f'{lang}: #31660 to #31674, #31770 to #31779 and #31914 once each')
         if not ok:
             continue
         say(all(tr[n][0][0] == mod.TEXTS[n] for n in IDS), f'{lang}: the msgids are the English ones')
@@ -712,8 +728,9 @@ MUTANTS = {
     'P19 every question says that the computer turns off': (
         'ENDS = {False: (31668, 31673), True: (31778, 31779)}', 'ENDS = {False: (31778, 31779), True: (31778, 31779)}'),
     'P20 the kernel line and the step not shown': (
-        "DETAILED = {'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}",
+        "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}",
         "DETAILED = {'approved', 'older'}"),
+    'P22 a truncated file digest': ("LONG = {'other', 'line',", "LONG = {'line',"),
     'P21 the end of the question for the power button alone as for the code': (
         "            out += self.para(t(self.ends[1], left))\n", "            out += self.para(t(31673, left))\n"),
     'F1 the font not put back': ('        font.back()\n', '        pass\n'),

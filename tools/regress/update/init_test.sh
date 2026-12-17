@@ -68,7 +68,8 @@ extract() {
     awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
   done | sed -e 's|\${f#/update}|${f#$R/update}|g' -e 's|/update/|$R/update/|g' -e 's|"/update\$|"$R/update$|g' \
              -e 's|/sysroot/|$R/sysroot/|g' -e 's|"/sysroot\$|"$R/sysroot$|g' -e 's|/tmp/|$R/tmp/|g' \
-             -e 's|"/flash/|"$R/flash/|g' > "$2"
+             -e 's|"/flash/|"$R/flash/|g' -e 's|/storage/\.hades-other|$R/storage/.hades-other|g' \
+             -e 's|/proc/sys/vm/drop_caches|$R/tmp/drop_caches|g' > "$2"
   for fn in $FNS; do
     grep -q "^$fn() {\$" "$2" || return 1
   done
@@ -87,6 +88,7 @@ UPDATE_FILENAME=\$UPDATE_ROOT/$TARN
 UPDATE_TAR=\$UPDATE_ROOT/$TARN
 UPDATE_IMG_GZ=
 UPDATE_IMG=
+HADES_OTHER=no
 UPDATE_DIR=\$UPDATE_ROOT
 UPDATE_KERNEL=KERNEL
 UPDATE_SYSTEM=SYSTEM
@@ -404,7 +406,7 @@ checks() { # the checks, on the init $1
   comp=$(echo "$body" | grep -m1 'check_is_compatible "\$UPDATE_FILENAME"' | cut -d: -f1)
   inc=$(echo "$body" | grep -m1 '^[0-9]*:   if ! hades_update_incoming; then$' | cut -d: -f1)
   sb=$(echo "$body" | grep -m1 'if ! hades_sb_update; then' | cut -d: -f1)
-  bk=$(echo "$body" | grep -m1 '^[0-9]*:   hades_update_backup$' | cut -d: -f1)
+  bk=$(echo "$body" | grep -m1 '^[0-9]*:   if ! hades_update_backup; then$' | cut -d: -f1)
   all=$(echo "$body" | grep -m1 '# all ok, update' | cut -d: -f1)
   ok $([ -n "$comp" ] && [ -n "$inc" ] && [ -n "$sb" ] && [ "$comp" -lt "$inc" ] && [ "$inc" -lt "$sb" ]; echo $?) \
     'check_update: the system of the update checked after check_is_compatible, before the signing for Secure Boot'
@@ -447,7 +449,7 @@ M3|s/^  if ! hades_sb_installed .* = any \]; then$/  if false; then/
 M4|s/reserve=\$(( OLD_KERNEL + OLD_SYSTEM + 16 \* 1024 \* 1024 ))/reserve=$(( OLD_KERNEL + OLD_SYSTEM ))/
 M5|s/^  \[ -L "\$HADES_UPDATE_TRUST" \] || rm -f "\$HADES_UPDATE_TRUST\/rollback.json"$/  :/
 M6|s/\/backup-before-update" 2>\/dev\/null)" = no \]/\/backup-before-update" 2>\/dev\/null)" = never ]/
-M7|/^  hades_update_backup$/d
+M7|s/^  if ! hades_update_backup; then$/  if false; then/
 M8|s/^  if ! hades_update_incoming; then$/  if false; then/
 M9|s/bs=65536 count=1/bs=65536 count=4/
 M10|s/^  \[ -L "\$HADES_UPDATE_TRUST" \] || rm -f/  rm -f/

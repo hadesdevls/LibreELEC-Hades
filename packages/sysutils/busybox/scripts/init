@@ -267,6 +267,14 @@ check_is_compatible() {
   local old_project_arch new_project_arch
   local old_variant_id new_variant_id
 
+  if [ "$HADES_OTHER" = yes ]; then
+    if ! hades_other_arch /sysroot || ! hades_other_arch /update; then
+      echo "This PC needs a LibreELEC build for Generic x86-64."
+      return 1
+    fi
+    return 0
+  fi
+
   old_project_arch="$(get_project_arch "/sysroot")" || return
   new_project_arch="$(get_project_arch "/update")" || return
 
@@ -281,7 +289,7 @@ check_is_compatible() {
     echo "Current system: ${old_variant_id} (${old_project_arch})"
     echo "Update  system: ${new_variant_id:-no variant} (${new_project_arch})"
     echo ""
-    echo "Create $UPDATE_ROOT/.nocompat to disable compatibility checks and install it anyway."
+    echo "To switch builds, use Settings > LibreELEC > Updates > Install another build."
     echo ""
     return 1
   fi
@@ -2450,11 +2458,12 @@ hades_update_used() {
 # kernel log say what it lacks. With "any" (as in LibreELEC), nothing is checked. 1: not installed.
 hades_update_incoming() {
   local log="$UPDATE_ROOT/.tmp/hades-incoming.log" dir="$UPDATE_ROOT/.tmp/incoming" ch=usr/share/hades/update f rc
-  if ! hades_sb_installed && [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
+  if ! hades_sb_installed && [ "$HADES_OTHER" != yes ] && [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
     return 0
   fi
   if [ ! -x /sysroot/usr/bin/python3 ] || [ ! -f "/sysroot$HADES_UPDATE_CLIENT" ]; then
     hades_update_say "the system of the update was not checked: this system has no client of the update channel"
+    [ "$HADES_OTHER" != yes ] || return 1
     return 0
   fi
   rm -rf "$dir"
@@ -2513,24 +2522,29 @@ hades_update_incoming() {
 # the update goes on without it, as before 2.0, and the screen, the kernel log and then Kodi say so. Off with the setting
 # "Keep a copy of the settings before an update" ("no" in $HADES_UPDATE_STATE/backup-before-update).
 hades_update_backup() {
-  local log=/tmp/hades-update-backup.log reserve
-  if [ "$(cat "$HADES_UPDATE_STATE/backup-before-update" 2>/dev/null)" = no ]; then
+  local log=/tmp/hades-update-backup.log reserve action=backup rc
+  if [ "$HADES_OTHER" = yes ]; then
+    action=backup-other
+  elif [ "$(cat "$HADES_UPDATE_STATE/backup-before-update" 2>/dev/null)" = no ]; then
     hades_update_say "no copy of the settings before the update: turned off in the settings"
     return 0
   fi
   if [ ! -x /sysroot/usr/bin/python3 ] || [ ! -f "/sysroot$HADES_UPDATE_CLIENT" ] || [ -L "$HADES_UPDATE_TRUST" ]; then
     hades_update_say "no copy of the settings before the update: this system cannot make one"
+    [ "$HADES_OTHER" != yes ] || return 1
     return 0
   fi
   reserve=$(( OLD_KERNEL + OLD_SYSTEM + 16 * 1024 * 1024 ))
   rm -f "$log"
   StartProgress spinner "Keeping a copy of the settings... "
-  hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" backup "$reserve"
-  if grep -q '^hades_update: a copy of the settings is kept in ' "$log" 2>/dev/null; then
+  hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" "$action" "$reserve"
+  rc=$?
+  if [ "$rc" = 0 ] && grep -q '^hades_update: a copy of the settings is kept in ' "$log" 2>/dev/null; then
     StopProgress "done"
   else
     StopProgress "not made"
     tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //'
+    [ "$HADES_OTHER" != yes ] || return 1
     echo "The update goes on."
   fi
   hades_update_say "$(tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //')"
@@ -2552,6 +2566,14 @@ hades_update_gate() {
   if [ -n "$what" ]; then
     hades_update_fail other 0 "The update was not installed: the boot partition has only some of the files of Secure Boot ($what missing). Nothing was written; repair it with the installer for Windows. The update is left in the update folder."
     return 1
+  fi
+  if [ "$HADES_OTHER" = yes ]; then
+    # Only the exact private copy from hades_other_prepare. Secure Boot
+    # installations still require a signed update from this system's channel.
+    ! hades_sb_installed && [ "$UPDATE_ROOT" = /storage/.hades-other ] &&
+      { [ "$UPDATE_TAR" = "$UPDATE_ROOT/selected.tar" ] ||
+        [ "$UPDATE_IMG_GZ" = "$UPDATE_ROOT/selected.img.gz" ]; }
+    return $?
   fi
   hades_sb_installed && return 0
   if [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
@@ -2947,6 +2969,7 @@ do_cleanup() {
 
   hades_sb_drop
   # Hades: what the update left in its folder, and nothing else of it (hades_update_leftovers)
+  [ "$HADES_OTHER" != yes ] || hades_other_finish
   hades_update_leftovers
 
   sync
@@ -3024,8 +3047,128 @@ hades_update_leftovers() {
   rm -f "$UPDATE_ROOT/.nocheck" "$UPDATE_ROOT/.nocompat" 2>/dev/null
 }
 
+# A build chosen in Settings is never put in Update. The running system checks
+# its own copy, consumes the request and asks about these bytes before anything
+# in the archive is unpacked. No answer from Kodi or storage can stand in for
+# the answer at the computer. Nothing here changes the regular update policy.
+HADES_OTHER=no
+HADES_OTHER_RESERVED=no
+HADES_OTHER_CLIENT=/usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_other.pyc
+hades_other_prepare() {
+  local folder=/storage/.hades-other log=/tmp/hades-other.log detail rc
+  [ ! -L "$folder" ] && [ -d "$folder" ] && [ ! -L "$folder/ready" ] && [ -f "$folder/ready" ] || return 1
+  [ -x /sysroot/usr/bin/python3 ] && [ -f "/sysroot$HADES_OTHER_CLIENT" ] || return 1
+  StartProgress spinner "Checking the selected build... "
+  rm -f "$log"
+  hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_OTHER_CLIENT" take
+  rc=$?
+  detail=$(cat "$log" 2>/dev/null)
+  rm -f "$log"
+  if [ "$rc" != 0 ] || [ -z "$detail" ]; then
+    StopProgress "FAILED"
+    return 1
+  fi
+  StopProgress "done"
+  [ "$LIVE" != yes ] && [ "$UPDATE_DISABLED" != yes ] && [ -n "$disk" ] &&
+    [ "$HADES_DRIVE_SB" != yes ] && [ -z "$HADES_UPDATE_UNSURE" ] &&
+    [ -z "$(hades_sb_missing)" ] && ! hades_sb_installed &&
+    [ "$(hades_sb_slot_state)" = empty ] && [ ! -L "$HADES_UPDATE_TRUST" ] &&
+    [ ! -e "$HADES_FLASH_JOURNAL" ] && [ ! -L "$HADES_FLASH_JOURNAL" ] &&
+    [ ! -b "/$IMAGE_KERNEL" ] || return 1
+  if ! hades_confirm other "$detail"; then
+    rm -f "$folder/selected.tar" "$folder/selected.img.gz"
+    return 1
+  fi
+  HADES_OTHER_DIGEST=${detail##* }
+  HADES_OTHER=yes
+  UPDATE_ROOT=$folder
+  UPDATE_DIR=$folder
+  return 0
+}
+
+# Reopen the private copy after the question. The digest comes only from
+# the text shown at this start. No path in the archive is a destination.
+hades_other_unpack() {
+  local log=/tmp/hades-other.log rc
+  rm -f "$log"
+  hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_OTHER_CLIENT" unpack "$HADES_OTHER_DIGEST"
+  rc=$?
+  rm -f "$log"
+  return $rc
+}
+
+# Recovery runs before storage is mounted normally and knows exactly one
+# location for the previous KERNEL and SYSTEM. Keep it until the flash
+# journal is cleared. Leave all other files in Update alone.
+hades_other_reserve() {
+  local src="$UPDATE_ROOT/.tmp/reservation" dir=/storage/.update/.tmp
+  [ ! -L /storage/.update ] && mkdir -p /storage/.update &&
+    [ ! -e "$dir" ] && [ ! -L "$dir" ] && mkdir "$src" &&
+    : > "$src/.selected-build" && mv -nT "$src" "$dir" && [ ! -e "$src" ] || return 1
+  HADES_OTHER_RESERVED=yes
+}
+
+hades_other_finish() {
+  [ "$HADES_OTHER_RESERVED" = yes ] && [ ! -e "$HADES_FLASH_JOURNAL" ] &&
+    [ ! -L "$HADES_FLASH_JOURNAL" ] || return 0
+  local dir=/storage/.update/.tmp dest="$UPDATE_ROOT/.tmp/previous-system"
+  [ ! -L /storage/.update ] && [ ! -L "$dir" ] &&
+    [ ! -L "$dir/.selected-build" ] && [ -f "$dir/.selected-build" ] &&
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] || return 1
+  # A marker does not give us ownership of any other files in Update.
+  local f
+  for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?* "$dir"/old/* "$dir"/old/.[!.]* "$dir"/old/..?*; do
+    [ ! -L "$f" ] || return 1
+    [ -e "$f" ] || continue
+    case "$f" in
+      "$dir/.selected-build" | "$dir/old/KERNEL" | "$dir/old/SYSTEM") [ -f "$f" ] || return 1 ;;
+      "$dir/old") [ -d "$f" ] || return 1 ;;
+      *) return 1 ;;
+    esac
+  done
+  mv -nT "$dir" "$dest" && [ ! -e "$dir" ]
+}
+
+# The request was consumed before unpacking. If power failed, the ordinary
+# flash recovery ran first. Leave its files alone while its journal exists.
+hades_other_recover() {
+  local folder=/storage/.hades-other log=/tmp/hades-other.log
+  [ ! -L "$folder" ] && [ ! -e "$folder/ready" ] && [ ! -L "$folder/ready" ] &&
+    [ ! -L "$folder/.tmp" ] && [ -d "$folder/.tmp" ] &&
+    [ ! -e "$HADES_FLASH_JOURNAL" ] && [ ! -L "$HADES_FLASH_JOURNAL" ] &&
+    [ -x /sysroot/usr/bin/python3 ] && [ -f "/sysroot$HADES_OTHER_CLIENT" ] || return 0
+  if [ ! -L /storage/.update ] && [ ! -L /storage/.update/.tmp ] &&
+     [ -f /storage/.update/.tmp/.selected-build ]; then
+    HADES_OTHER_RESERVED=yes UPDATE_ROOT="$folder" hades_other_finish || return 1
+  fi
+  rm -f "$log"
+  hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_OTHER_CLIENT" recover ||
+    hades_update_say "the interrupted build change left files which could not be removed safely"
+  rm -f "$log"
+}
+
+# The only permitted change of variant. Read the architecture as data, using
+# neither the incoming os-release as a script nor the incoming canupdate.sh.
+hades_other_arch() {
+  local f=$1/etc/os-release
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "$1/etc" ] || return 1
+  [ "$(stat -t "$f" 2>/dev/null | awk '{print $2}')" -le 16384 ] || return 1
+  case "$(grep '^DISTRO_ARCH=' "$f" 2>/dev/null)" in
+    'DISTRO_ARCH="Generic.x86_64"' | 'DISTRO_ARCH=Generic.x86_64') return 0 ;;
+  esac
+  return 1
+}
+
 check_update() {
   progress "Checking for updates"
+  hades_other_recover
+  if [ -e /storage/.hades-other/ready ] || [ -L /storage/.hades-other/ready ]; then
+    # A pending regular update takes precedence. A request in storage must
+    # never prevent it from being checked under the usual Hades policy.
+    if ! hades_other_prepare; then
+      hades_update_fail other 0 "The change of build was not confirmed or could not be checked."
+    fi
+  fi
   UPDATE_TAR=$(ls -1 "$UPDATE_DIR"/*.tar 2>/dev/null | head -n 1)
   UPDATE_IMG_GZ=$(ls -1 "$UPDATE_DIR"/*.img.gz 2>/dev/null | head -n 1)
   UPDATE_IMG=$(ls -1 "$UPDATE_DIR"/*.img 2>/dev/null | head -n 1)
@@ -3099,7 +3242,11 @@ check_update() {
     echo "Found new .tar archive"
     UPDATE_FILENAME="$UPDATE_TAR"
     StartProgress spinner "Extracting contents of archive... "
-      tar -xf "$UPDATE_TAR" -C $UPDATE_DIR/.tmp 1>/dev/null 2>/tmp/tarresult.txt || TARRESULT="1"
+      if [ "$HADES_OTHER" = yes ]; then
+        hades_other_unpack || TARRESULT="1"
+      else
+        tar -xf "$UPDATE_TAR" -C $UPDATE_DIR/.tmp 1>/dev/null 2>/tmp/tarresult.txt || TARRESULT="1"
+      fi
 
     if [ "${TARRESULT}" -eq "0" ] && ! hades_update_take; then
       # Hades: its files could not be taken from what was unpacked (hades_update_take)
@@ -3131,7 +3278,6 @@ check_update() {
       return 0
     fi
   elif [ -f "$UPDATE_IMG_GZ" -o -f "$UPDATE_IMG" ]; then
-    mkdir -p $UPDATE_DIR/.tmp/mnt &>/dev/null
     IMG_FILE="$UPDATE_DIR/.tmp/update.img"
     GZRESULT="0"
 
@@ -3139,7 +3285,11 @@ check_update() {
       echo "Found new compressed image file"
       UPDATE_FILENAME="$UPDATE_IMG_GZ"
       StartProgress spinner "Decompressing image file... "
-        gunzip -d -c "$UPDATE_IMG_GZ" 1>$IMG_FILE 2>/tmp/gzresult.txt || GZRESULT="1"
+        if [ "$HADES_OTHER" = yes ]; then
+          hades_other_unpack || GZRESULT="1"
+        else
+          gunzip -d -c "$UPDATE_IMG_GZ" 1>$IMG_FILE 2>/tmp/gzresult.txt || GZRESULT="1"
+        fi
         sync
         [ "${GZRESULT}" -eq "0" ] && StopProgress "OK" || StopProgress "FAILED"
 
@@ -3163,6 +3313,7 @@ check_update() {
       mv "$UPDATE_IMG" $IMG_FILE
     fi
 
+    mkdir -p $UPDATE_DIR/.tmp/mnt &>/dev/null
     LOOP=$(losetup -f)
     LOOP_NUM=$(echo $LOOP | sed 's|/dev/loop||')
     mknod $LOOP b 7 $LOOP_NUM &>/dev/null
@@ -3220,7 +3371,7 @@ check_update() {
   fi
 
   # check md5 sums if .nocheck doesn't exist
-  if [ ! -f "$UPDATE_ROOT/.nocheck" ]; then
+  if [ "$HADES_OTHER" = yes ] || [ ! -f "$UPDATE_ROOT/.nocheck" ]; then
     if [ -f "$UPDATE_DIR/${UPDATE_KERNEL}.md5" ] && [ -f "$UPDATE_DIR/${UPDATE_SYSTEM}.md5" ]; then
       # *.md5 size-check
       if [ ! -s "$UPDATE_DIR/${UPDATE_KERNEL}.md5" ] || [ ! -s "$UPDATE_DIR/${UPDATE_SYSTEM}.md5" ]; then
@@ -3264,7 +3415,7 @@ check_update() {
 
   # Verify that the new update is compatible with the current system - this should avoid creating
   # non-booting systems after (for example) an RPi tar is incorrectly applied to an RPi2 system.
-  if [ ! -f "$UPDATE_ROOT/.nocompat" ]; then
+  if [ "$HADES_OTHER" = yes ] || [ ! -f "$UPDATE_ROOT/.nocompat" ]; then
     if ! check_is_compatible "$UPDATE_FILENAME"; then
       hades_update_result incompatible 0 "$(basename "$UPDATE_FILENAME") is not compatible with this system"
       do_cleanup
@@ -3327,7 +3478,12 @@ check_update() {
   fi
 
   # Hades: a copy of the settings, just before the boot partition is written (hades_update_backup)
-  hades_update_backup
+  if ! hades_update_backup; then
+    hades_update_fail other 0 "The change of build was stopped because the settings could not be backed up."
+    do_cleanup
+    StartProgress countdown "Normal startup in 30s... " 30 "NOW"
+    return 0
+  fi
 
   # all ok, update
   if [ -b "/$IMAGE_KERNEL" ]; then
@@ -3339,6 +3495,11 @@ check_update() {
     update_file "System md5" "${UPDATE_SYSTEM}.md5" "/flash/${IMAGE_SYSTEM}.md5"
   else
     # Hades: see hades_update_flash
+    if [ "$HADES_OTHER" = yes ] && ! hades_other_reserve; then
+      hades_update_fail other 0 "Could not reserve space for recovery. The system was not replaced."
+      do_cleanup
+      return 0
+    fi
     hades_update_flash
     case $? in
       1)
@@ -3357,7 +3518,9 @@ check_update() {
         ;;
     esac
   fi
-  update_bootloader
+  # The installed boot menu already loads the two Generic files by UUID.
+  # Never run a script from a different build in the Hades update environment.
+  [ "$HADES_OTHER" = yes ] || update_bootloader
   do_cleanup
   do_reboot
 }
@@ -4848,6 +5011,8 @@ hades_confirm() {
     HADES_CONFIRM_START=$((HADES_CONFIRM_START + wrong))
     [ $wrong = $tries ] || hades_confirm_count $((total + wrong))
   fi
+  # The selected filename belongs on the screen, not in a shared diagnostic.
+  [ "$1" != other ] || set -- other
   hades_seal_say "asked: $1${2:+ ($2)}; $(tail -n 1 $log 2>/dev/null)"
   rm -f $log
   clear

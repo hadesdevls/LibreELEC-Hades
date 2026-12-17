@@ -115,7 +115,7 @@ must_fail() {
 # 9730 changes the client of 9200, and 9731 texts of 9613; the patches made on top of these leave with them: 9720 (on
 # 9200), 9740, 9790, 9791, 9795 and 9798 (on 9731), 9796 and 9797 (on 9730), and 9867 (on 9798))
 # (and 9870 to 9873, on the client as these leave it)
-WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873"
+WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893"
 # (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
 # top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {
@@ -148,7 +148,7 @@ addon_stage() {
 }
 # (9730: the folder of the trust read and written only as a folder of its own; 9796, 9797 and 9873 are made on top of
 # it)
-stage_client() { addon_stage client client_test.py 9730 "9796 9797 9873" 'trust folder: '; }
+stage_client() { addon_stage client client_test.py 9730 "9796 9797 9873 9893" 'trust folder: '; }
 stage_ui() { addon_stage ui ui_test.py; }
 
 stage_restore() {
@@ -160,7 +160,7 @@ stage_restore() {
       why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF") &&
         git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$SP/scripts/backup-restore" >"$T/$kind/backup-restore"
     else
-      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9612 9613 9731 9740 9790 9791 9795 9798 9867 9872) &&
+      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9612 9613 9731 9740 9790 9791 9795 9798 9867 9872 9893) &&
         git -C "$REGRESS_LE_GIT" show "$BEFORE:$SP/scripts/backup-restore" >"$T/$kind/backup-restore"
     fi || { rg_item restore FAILED "${why:-backup-restore not read}"; rg_rm "$T"; return 1; }
     cp "$HERE/restore_test.py" "$T/$kind/"
@@ -172,7 +172,7 @@ stage_restore() {
   rg_item restore "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$RG_W/logs/restore-with.log") checks"
   v=$(must_fail "$RG_W/logs/restore-without.log")
   rg_item restore.without "$(rg_say "$v")" \
-    "without LibreELEC-settings-9612, 9613, 9731, 9740, 9790, 9791, 9795, 9798, 9867 and 9872, backup-restore of $BEFORE: $(rg_rest "$v")"
+    "without LibreELEC-settings-9612, 9613, 9731, 9740, 9790, 9791, 9795, 9798, 9867, 9872 and 9893, backup-restore of $BEFORE: $(rg_rest "$v")"
   rg_rm "$T"
 }
 
@@ -192,6 +192,27 @@ stage_init() {
   rg_log "$L" bash "$HERE/init_test.sh" "$bb" "$T/init.before"
   v=$(rg_fails "$L" - '^  FAIL')
   rg_item init.before "$(rg_say "$v")" "the init of $BEFORE: $(rg_rest "$v")"
+  rg_rm "$T"
+}
+
+# Use the recipe's add-on and the BusyBox of the initramfs. The test moves
+# every path under a private temporary directory. No disk or VM is needed.
+stage_other() {
+  local T=$RG_W/other bb L v why I=packages/sysutils/busybox/scripts/init
+  : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"
+  bb=$REGRESS_LE_BUILD/initramfs/usr/bin/busybox
+  [ -x "$bb" ] || { rg_item other FAILED "no busybox of the initramfs ($bb)"; return 1; }
+  rg_le_tree "$T" "$I"
+  why=$(settings_tree "$T/addon" "$REGRESS_LE_REF") ||
+    { rg_item other FAILED "$why"; rg_rm "$T"; return 1; }
+  L=$RG_W/logs/other.log
+  rg_log "$L" python3 -I -B "$HERE/other_test.py" "$T/addon" "$T/$I" "$bb"
+  v=$(rg_pass "$L" '^OK$' '^(FAIL|ERROR)')
+  if [ "$(grep -ac '^test_.* \.\.\. ok$' "$L")" -ne 22 ]; then
+    rg_item other FAILED "the 22 checks of the selected build did not all run"
+  else
+    rg_item other "$(rg_say "$v")" "$(rg_rest "$v")"
+  fi
   rg_rm "$T"
 }
 
@@ -237,4 +258,4 @@ stage_compat() {
   rg_rm "$T"
 }
 
-rg_main "client ui init channel compat restore" "$@"
+rg_main "client ui init other channel compat restore" "$@"
