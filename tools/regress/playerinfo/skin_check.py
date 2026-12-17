@@ -217,6 +217,13 @@ SAMPLES = {
     "hades.audio.folddrop": "LFE",
     # the upscaler of the videos of this kind, on the button of the Video page (GUIDialogVideoSettings.cpp
     # UpscalerScope(), UpscalerValueName())
+    "hades.video.scaling": [f"$ADDON[skin.estuary {n}]" for n in (64566, 64567, 64569, 64570, 64571)] +
+                           ["$ADDON[skin.estuary 64568]  " + name for name in
+                            ("RAVU lite (r4)", "FSRCNNX x2 (8-0-4-1)", "FSRCNNX x2 (16-0-4-1)",
+                             "AiUpscale Fast 2x (Photo)", "AiUpscale Fast 2x (LineArt)", "ArtCNN C4F16", "ACNet f8b8")],
+    "hades.video.tonemap": [f"$ADDON[skin.estuary {n}]" for n in range(64572, 64578)] +
+                           [f"$ADDON[skin.estuary {n}]  {name}" for n in range(64578, 64581)
+                            for name in ("BT.2390 (libplacebo)", "BT.2390", "libplacebo spline", "SMPTE ST 2094-10")],
     "hades.video.upscalerscope": ["$ADDON[skin.estuary 54076]", "$ADDON[skin.estuary 54077]", "$ADDON[skin.estuary 54078]",
                                   "$ADDON[skin.estuary 60005]"],
     "hades.video.upscaler": ["$ADDON[skin.estuary 54066]", "$ADDON[skin.estuary 54067]", "$ADDON[skin.estuary 54068]",
@@ -1339,6 +1346,44 @@ for b in buttons:
         if ob and ob[0] < bb[2] and bb[0] < ob[2] and ob[1] < bb[3] and bb[1] < ob[3]:
             fail("button %s of page %s lies on button %s" % (b.get("id"), pid, o.get("id")))
 print("buttons of one page under its columns: %d" % page_buttons)
+
+# Both lines share the strip with the upscaler button, even if that button is absent.
+def processing_boxes():
+    lines = []
+    for key in ("scaling", "tonemap"):
+        nodes = [c for c in labels if c.findtext("label") == "$INFO[Window(Home).Property(hades.video.%s)]" % key]
+        if len(nodes) != 1 or named_pages(nodes[0])[0] != {"5557"}:
+            fail("missing or misplaced Video processing line " + key)
+            continue
+        line = nodes[0]
+        box = abs_box(line)
+        if not box or box[0] < 0 or box[2] > 1920 or box[1] < 0 or box[3] > 1080:
+            fail("unreadable or off-screen processing line " + key)
+            continue
+        cols = [col for col in dialog.iter("control") if col.get("type") == "grouplist" and
+                not is_auto(col) and page_of(col) == "5557" and
+                (col.findtext("orientation") or "vertical").strip() == "vertical" and abs_box(col)]
+        if not cols or box[3] > max(abs_box(c)[3] for c in cols):
+            fail("processing line outside the Video columns: " + key)
+        for col in cols:
+            bounds = abs_box(col)
+            if bounds[0] < box[2] and box[0] < bounds[2] and bounds[1] + worst_of(col, "true") > box[1]:
+                fail("Video column reaches the processing line " + key)
+        for other in lines + buttons:
+            pids, _ = named_pages(other)
+            if pids and "5557" not in pids:
+                continue
+            b = abs_box(other)
+            if b and b[0] < box[2] and box[0] < b[2] and b[1] < box[3] and box[1] < b[3]:
+                fail("processing line overlaps another control: " + key)
+        lines.append(line)
+        font = default(line, "font", "font13")
+        widest_px = max(measure(clean(s), font) for lang in LANGS for s in samples_of("hades.video." + key, lang))
+        print("Widest text for", key, widest_px, "of", box[2] - box[0])
+        print("Video processing line", key, box)
+
+
+processing_boxes()
 
 # ------------------------------------------------------------------ 3. strings, properties, samples
 for kind, n in sorted(used_strings):
