@@ -104,7 +104,9 @@ need(re.search(r'if \(upscaling && m_convStep\.Measuring\(\)\)\n\s*stepLevel = 0
      'if (m_convUpscaled && !upscaling)\n    m_convStep.Restart();' in rc,
      'the step-down neither lowers the fidelity nor counts the pictures while it draws, and begins again after it')
 need(rc.count('Hdr10AdaptTimerMark(false);') == 2 and rc.count('UpscaleStatsLog(false);') == 2 and
-     'Hdr10AdaptTimerCollect(m_upscaleStats);' in rc,
+     'Hdr10AdaptTimerCollect();' in rc and 'Hdr10AdaptTimerMark(true);' in rc and
+     re.search(r'if \(timer\.upscaled\)\s+record\(m_upscaleStats\);',
+               body(w, 'void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect(')) is not None,
      'its pictures are timed as the upscaler\'s, which is turned off where they take too long')
 need('return ConversionComposerCCM();' in body(w, 'bool CWinSystemGbmGLESContext::ConversionComposesCCM() const'),
      'the composer asked of the renderer is the one the conversion uses')
@@ -188,6 +190,20 @@ need(fn != '' and re.search(OUTPUT, fn) is None and
      re.search(r'\b(m_dvRequested|m_hdrFboActive|m_hdr10Tunnel|m_passthroughHDR|m_bConfigured)\s*=(?!=)', fn) is None,
      'native: the hand-over touches nothing of the output')
 tk = code(body(w, 'void CWinSystemGbmGLESContext::TakeUpscaler('))
+# The hand-over also refreshes the three fields shown on the Video page.
+# Verify each exact write before checking every remaining assignment.
+for item in ('m_conversionCopied = false;', 'm_upscaleRequested = asked != 0;',
+             'm_upscaleSmall = why && std::string_view(why) == KODI::UPSCALER::NOT_LARGE_ENOUGH;'):
+    line = '  ' + item + '\n'
+    need(tk.count(line) == 1, f'one status update for the Video page: {item}')
+    tk = tk.replace(line, '', 1)
+reset = '    m_upscaleStats = {};\n    m_upscaleConfirmOverload = false;\n'
+need(tk.count(reset) == 1, 'the next scaler starts without a peak from the previous one')
+tk = tk.replace(reset, '    m_upscaleStats = {};\n', 1)
+need(tk.count('timer.upscaled = false;') == 2 and
+     all(f'for (auto& timer : {ring})\n      timer.upscaled = false;' in tk
+         for ring in ('m_hdr10AdaptTimers', 'm_dvGpuTimers')),
+     'a previous scaler cannot disable its replacement through a late GPU result')
 wrote = set(re.findall(r'\b(m_\w+)(?:\.\w+)?\s*(?:[-+*/|&]?=(?!=)|\+\+|--)', tk) +
             re.findall(r'(?:\+\+|--)\s*(m_\w+)', tk))
 need(tk != '' and wrote <= {'m_upscaleMethod', 'm_upscaleNative', 'm_upscaleTold', 'm_upscaleStats'} and

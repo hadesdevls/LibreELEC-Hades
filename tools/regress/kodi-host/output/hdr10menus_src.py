@@ -126,7 +126,7 @@ need('  if (picture)\n    Hdr10MenusVideoStarts(*picture);\n' in svo,
 pr = body(c, 'void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)')
 need('  Hdr10MenusPresented(rendered);\n' in pr, 'a frame of theirs presented is noted (for the question)')
 
-dvs = body(c, 'CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)')
+dvs = body(c, 'CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart, bool forSdr)')
 need('  s.busy = (hdr10Menus ? m_modeHold.Holding() != CModeChangeHold::Kind::NONE || NativeDVOutputInUse()\n'
      '                       : CWinSystemGbm::OutputMoveBlocked()) ||\n'
      '           m_dvEndDeferred || m_dvMovePending || m_dvHandOver || m_dvStartWaits || m_flipOutputOff ||\n'

@@ -589,6 +589,9 @@ build() {
       declares_src) cp $S/output/declares_src.py $D/t ;;
       aviunderscan_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/aviunderscan_test.cpp -o $D/t ;;
       aviunderscan_src) cp $S/output/aviunderscan_src.py $D/t ;;
+      playback_controls|sdr_panel|scaling_time|video_clocks)
+        $RG_PY "$S/output/$t.py" "$K" > "$D/source.cpp" &&
+          $CXX ${WERR:-} $SAN -pthread -I "$K" -I "$X" "$D/source.cpp" -o "$D/t" ;;
       hdr10menus_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/hdr10menus_test.cpp -o $D/t ;;
       hdr10menus_src) cp $S/output/hdr10menus_src.py $D/t ;;
       edidreturn_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/edidreturn_test.cpp -o $D/t ;;
@@ -1424,6 +1427,10 @@ pass_re() {
     display) echo '^DISPLAY PASSED$' ;;
     declares_src) echo '^DECLARES-SRC PASSED$' ;;
     aviunderscan_src) echo '^AVIUNDERSCAN-SRC PASSED$' ;;
+    playback_controls) echo '^PLAYBACK CONTROLS PASSED$' ;;
+    sdr_panel) echo '^SDR selection: three signals, 29 exclusions, three failed starts, next video, hotplug and double press passed$' ;;
+    scaling_time) echo '^checks=45 failures=0$' ;;
+    video_clocks) echo '^VIDEO CLOCKS PASSED$' ;;
     hdr10menus_src) echo '^HDR10MENUS-SRC PASSED$' ;;
     edidreturn_src) echo '^EDIDRETURN-SRC PASSED$' ;;
     dp420_src) echo '^DP420-SRC PASSED$' ;;
@@ -1592,6 +1599,7 @@ stage_modes() {
 }
 stage_output() {
   inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
+  check playback_controls sdr_panel scaling_time video_clocks
   # (the sets of logs by the SHA256 of their names: see the head of this file)
   local f
   for f in windows windows-new; do

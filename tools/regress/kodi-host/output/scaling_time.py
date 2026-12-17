@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Hades
+"""Exercise the scaler, timer ring and cached view with a controlled GPU clock."""
+from pathlib import Path
+import sys,re
+root=Path(sys.argv[1]).resolve()
+G=root/'xbmc/windowing/gbm'
+V=root/'xbmc/cores/VideoPlayer/VideoRenderers'
+f=(G/'WinSystemGbmGLESContext.cpp').read_text()
+h=(G/'WinSystemGbmGLESContext.h').read_text()
+d=(V/'DVBridgeGLES.cpp').read_text()
+def between(s,a,b):
+    i=s.index(a)
+    return s[i:s.index(b,i)]
+def method(s,name):
+    pat=r'^(?:bool|void|int) (?:CWinSystemGbmGLESContext|CDVBridgeGLES)::'+name+r'\(.*?^\}'
+    v=re.findall(pat,s,re.M|re.S)
+    assert len(v)==1,name
+    return re.sub(r'(?:CWinSystemGbmGLESContext|CDVBridgeGLES)::','',v[0])
+def emit(s): print(s.replace("std::chrono::steady_clock::now()", "t"))
+emit(r'''
+#include "xbmc/windowing/gbm/GpuDisjoint.h"
+#include "xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+#include <chrono>
+#include <array>
+#include <atomic>
+#include <iostream>
+#include <cstdlib>
+#include <utility>
+using namespace KODI::WINDOWING::GBM;
+using namespace std::chrono_literals;
+using GLuint=unsigned;
+using GLuint64=uint64_t;
+constexpr int GL_QUERY_RESULT_AVAILABLE_EXT=1, GL_QUERY_RESULT_EXT=2,GL_TIMESTAMP_EXT=3;
+constexpr int LOGINFO=0, AVCOL_TRC_SMPTE2084=1, AVCOL_TRC_ARIB_STD_B67=2;
+constexpr int DVBRIDGE_UPSCALE_OFF=0, DVBRIDGE_HDR10_TARGET_HDR10=1;
+struct VideoPicture { int iWidth=1920, iHeight=1080, color_transfer=1; };
+struct CLog { template<typename... T> static void Log(T&&...) {} };
+struct StringUtils { template<typename... T> static std::string Format(T&&...) {return {};} };
+const char* dvbridge_upscale_name(int m){return m?"selected":nullptr;}
+struct CSpecialProtocol { static std::string TranslatePath(const char*){return {};} };
+struct CKeptGLState { CKeptGLState(){} };
+struct Driver {
+  struct {int gpu=1;} gl, *m_gl=&gl;
+  struct Shader {int method=0,num_hooks=1;} m_upscaler;
+  bool m_renderer=true,fail=false;
+  unsigned m_convertSerial=0, loads=0;
+  int m_convertAskedWidth=3840,m_convertAskedHeight=2160,m_convertAsked=1;
+  bool m_convertDrawn=true,m_convertDrawnNow=true;
+  bool SameView(int a,int b) {return a==b;}
+  void TakeStaleGLErrors(const char*){}
+  void dvbridge_render_set_upscaler(bool,Shader*){}
+  void dvbridge_upscale_free(Shader* ptr){ptr->method=0;}
+  bool dvbridge_upscale_load(Shader* ptr,int,int m,const char*,char*,size_t) {
+    ++loads; if(fail)return false;ptr->method=m;return true;
+  }
+''')
+emit(method(d,'SetUpscaler'))
+emit("bool reused(unsigned serial, int view=1,int width=3840,int height=2160){")
+emit(between(method(d,'PreparePlain'),'  const bool again','  SamplePasses();'))
+emit(r'''
+  return false;
+ }
+};
+struct Window {
+  struct {bool enabled=true; int target=1;} m_dvConvertMapping;
+  struct {uint32_t n=0;uint32_t Video() const {return n;}} m_hdr10Adapt;
+  std::atomic<int64_t> m_hdr10AdaptShownNs{0};
+  uint32_t m_hdr10AdaptStatsVideo=UINT32_MAX;
+  struct DVTimer {bool upscaled=false;}; std::array<DVTimer,4> m_dvGpuTimers{};
+  CGpuDisjoint m_gpuDisjoint;
+  CGpuDisjoint::Reader m_hdr10AdaptDisjoint;
+  std::chrono::steady_clock::time_point t{1000s};
+  std::atomic<int> m_upscaleMethod{0};
+  std::atomic<bool> m_upscaleNative{false},m_upscaleDisabled{false};
+  bool m_upscaleConfirmOverload=false;
+  bool m_conversionCopied=false,m_upscaleRequested=false,m_upscaleSmall=false;
+  std::string m_upscaleTold;
+  double period=1000.0/60;
+  unsigned warnings=0,reads=0,waits=0,marks=0,notices=0;
+  bool lost=false;
+  std::array<bool,9> available{};
+  std::array<GLuint64,9> timestamp{};
+  GLuint64 tick=1;
+  bool UpscalerUsable()const{return !m_upscaleDisabled;}
+  void DisableUpscaler(const char*,bool warn){
+   m_upscaleMethod=0;
+   if(!m_upscaleDisabled.exchange(true)&&warn) ++warnings;
+  }
+  void BridgeUpscaler(){}
+  void ConversionTimesDisjoint(){}
+  void ConversionPassTimes(bool, std::chrono::steady_clock::time_point){}
+  bool GpuDisjointLost(CGpuDisjoint::Reader& r) {
+     return m_gpuDisjoint.Lost(r,[&]{++notices;return std::exchange(lost,false);});
+  }
+  std::string GpuTimerAbsence(){return "none";}
+  double DVRefreshPeriodMs(){return period;}
+  bool m_glGetQueryObjectuivEXT_ok=true;
+  void Ready(GLuint id,int which,GLuint* out){
+    if (which!=GL_QUERY_RESULT_AVAILABLE_EXT) std::abort();
+    *out=available.at(id);
+  }
+  void m_glGetQueryObjectui64vEXT(GLuint id,int which,GLuint64* out){
+    if(which!=GL_QUERY_RESULT_EXT)std::abort();
+    ++reads; if(!available.at(id))++waits;
+    *out=timestamp.at(id);
+  }
+  void m_glQueryCounterEXT(GLuint id,int which){
+    if(which!=GL_TIMESTAMP_EXT)std::abort();
+    ++marks;timestamp.at(id)=tick;available.at(id)=false;
+  }
+  Window(){unsigned id=1;for(auto& q:m_hdr10AdaptTimers){q.begin=id++;q.end=id++;}}
+  void advance(bool ready=true){
+    if(ready) available.fill(true);
+    m_gpuDisjoint.Frame();
+  }
+''')
+emit(between(h,"  struct Hdr10AdaptStats\n","  void Hdr10AdaptTimerMark("))
+emit("Hdr10AdaptStats m_upscaleStats{};")
+emit(method(f,"TakeUpscaler"))
+emit(method(f,'Hdr10AdaptStatsLog'))
+emit(method(f,'UpscaleStatsLog'))
+if 'time_point now)' in method(f,'UpscaleStatsLog'):
+    emit('void UpscaleStatsLog(bool end) { UpscaleStatsLog(end, t); }')
+emit(method(f,'Hdr10AdaptTimerCollect').replace('!m_glGetQueryObjectuivEXT','!m_glGetQueryObjectuivEXT_ok').replace("m_glGetQueryObjectuivEXT(","Ready("))
+mark=method(f,'Hdr10AdaptTimerMark')
+if "bool upscaled)" in mark:
+    mark=mark.replace('bool adapted, bool upscaled)','bool adapted = false, bool upscaled = true)')
+    assert "(bool begin, bool adapted = false, bool upscaled = true);" in h
+emit(mark[:mark.index('  if (!m_hdr10AdaptTimersMade)')]+mark[mark.index('  auto& timer ='):])
+plain=method(f,'RenderPlainMapping')
+emit("void draw(double ms,bool adaptedPicture, bool prepared=true, bool copied=true){")
+emit("const bool mapped=prepared; m_dvConvertMapping.enabled=adaptedPicture;")
+emit(between(plain,'  const bool adapted =','  // Hades: the 3D LUT'))
+emit("tick+=static_cast<GLuint64>(ms*1e6+0.5);")
+final=plain[plain.index(';',plain.index('  const bool copied ='))+1:plain.index("  // Hades: the upscaler's shaders failed")]
+assert 'Hdr10AdaptTimerMark(false);' in final and 'UpscaleStatsLog(false' in final and 'Hdr10AdaptStatsLog(false' in final
+
+emit(final)
+emit(r'''
+ }
+ void select(int method, bool mapped=true, bool native=false){
+    TakeUpscaler(method,method,KODI::UPSCALER::From::HD,{},!mapped&&!native,mapped,nullptr,native,native);
+ }
+''')
+emit(' void poll(bool ready=true){advance(ready); '+('Hdr10AdaptTimerCollect();' if 'void Hdr10AdaptTimerCollect();' in h else 'Hdr10AdaptTimerCollect(m_upscaleStats);')+'}')
+emit(r'''
+};
+''')
+
+emit(r'''
+unsigned failures=0,total=0;
+void check(bool ok,const char* message){
+  ++total;
+  if(!ok)++failures;
+  std::cout<<(ok?"PASS ":"FAIL ")<<message<<"\n";
+}
+int main(){
+  for(int m=1;m<=7;++m){
+    bool ok=KODI::UPSCALER::ShadersRun(m,1920,1080,3840,2160)
+        && !KODI::UPSCALER::ShadersRun(m,1920,1080,1920,1080);
+    check(ok,("1080p geometry method "+std::to_string(m)).c_str());
+  }
+  for(bool adapted:{false,true}){
+    for(int m=0;m<=7;++m){
+      bool ok=true;
+      for(int hz:{24,50,60,120})for(double fraction:{0.3,0.84,0.86,1.7}){
+        Window w;w.period=1000.0/hz;w.select(m);
+        for(int i=0;i<=250;++i){
+          w.advance();w.t=std::chrono::steady_clock::time_point(1000s)+40ms*i;
+          w.draw(w.period*fraction,adapted);
+          if(i==249 && w.warnings)ok=false;
+        }
+        bool slow=m!=0 && fraction>=0.85;
+        if(w.warnings!=unsigned(slow)||w.waits||w.marks!=(adapted||m?502u:0u)||w.reads!=(adapted||m?500u:0u))ok=false;
+      }
+      check(ok,((adapted?std::string("HDR10 adapted "):std::string("mapped SDR "))+
+        "method "+std::to_string(m)+" 4 rates x 4 costs, one timer per draw").c_str());
+    }
+  }
+  for(unsigned count:{23u,24u}) {
+    Window w;w.select(1);w.m_upscaleStats.start=w.t;
+    w.m_upscaleStats.mapped=count;w.m_upscaleStats.timed=count;w.period=20;w.m_upscaleStats.gpuSumMs=count*17;
+    w.t+=10s;w.UpscaleStatsLog(false);
+    check(w.warnings==(count>=24),"boundary at 85 percent, 23 then 24 samples");
+  }
+  {
+    Window w;w.select(1);w.period=0;
+    for(int i=0;i<200;++i){w.advance();w.draw(110,false);w.t+=120ms;}
+    check(!w.warnings,"unknown refresh never disables");
+  }
+  {
+    Window w;w.select(1);
+    for(int i=0;i<40;++i){w.advance(false);w.draw(23,false);w.t+=500ms;}
+    check(w.marks==8 && !w.waits && !w.reads && !w.warnings,"ring full does not wait or invent measurements");
+  }
+  {
+    Window w;w.select(1);w.draw(123,false);w.lost=true;w.poll();
+    check(!w.m_upscaleStats.timed,"ready on disjoint dropped");
+  }
+  {
+    Window w;w.select(1);w.draw(123,false);w.lost=true;w.poll(false);
+    w.draw(5,false);w.poll();
+    std::cout<<"disjoint all ready after delay: "<<w.m_upscaleStats.timed<<" times, "<<w.m_upscaleStats.gpuSumMs<<" ms\n";
+    check(w.m_upscaleStats.timed==1&&w.m_upscaleStats.gpuSumMs==5&&!w.waits,"late invalid sample dropped, new valid one retained");
+  }
+  {
+    Window w;w.select(1);w.draw(5,false);w.poll(false);w.poll();
+    check(w.m_upscaleStats.timed==1&&w.m_upscaleStats.gpuSumMs==5&&!w.waits,"ordinary delayed sample retained");
+  }
+  {
+    Window w;w.select(1);w.draw(5,false);w.poll();w.draw(5,false);w.poll();
+    w.select(2);
+    check(w.m_upscaleStats.timed==0,"mapped method starts its own window");
+  }
+  {
+    Window w;w.select(1,false);w.draw(100,false);w.select(2,false);w.poll();
+    check(!w.m_upscaleStats.timed,"old pending sample kept out of new method");
+  }
+  {
+    Window w;w.select(1);w.advance();w.draw(5,true);
+    w.select(0);w.advance();w.draw(5,true);
+    check(w.m_hdr10AdaptStats.timed==1&&w.m_hdr10AdaptStats.gpuSumMs==5,"adaptation still measured after scaler removed");
+  }
+  {
+    Window w;w.select(1);w.draw(40,false);w.poll();w.t+=20s;w.select(1);
+    check(w.m_upscaleStats.timed==1,"same mapped method keeps history on reconfiguration");
+  }
+  {
+    Window w;w.select(3);w.period=1000.0/60;
+    for(int i=0;i<24;++i){w.advance();w.draw(i==0?500:4,false);w.t+=40ms;}
+    w.t+=10s;w.advance();w.draw(4,false);
+    const bool resumed=!w.warnings && !w.waits && w.reads==48;
+    for(int i=0;i<250;++i){w.advance();w.t+=40ms;w.draw(4,false);}
+    check(resumed&&!w.warnings&&!w.waits,"one long start followed by 23 fast draws and a pause");
+  }
+  {
+    auto sample=[](Window& w,double peak,double rest){
+      auto& s=w.m_upscaleStats;
+      s.start=w.t;s.mapped=s.timed=24;s.gpuMaxMs=peak;s.gpuSumMs=rest+peak;
+      w.t+=10s;w.UpscaleStatsLog(false);
+    };
+    Window steady;steady.select(3);steady.period=20;
+    sample(steady,600,23*17);
+    check(steady.warnings==1,"sustained at threshold even without the largest draw");
+    Window twice;twice.select(3);twice.period=20;
+    sample(twice,500,23*4);
+    bool first=!twice.warnings;
+    sample(twice,500,23*4);
+    check(first&&twice.warnings==1,"two overloaded windows are conclusive");
+    Window pair;pair.select(3);pair.period=20;
+    sample(pair,250,250+22*4);
+    check(pair.warnings==1,"two equal spikes in the same window are not isolated");
+    Window fresh;fresh.select(3);fresh.period=20;
+    sample(fresh,500,23*4);
+    fresh.select(4);sample(fresh,500,23*4);
+    check(!fresh.warnings,"a method change starts with its own evidence");
+    Window smooth;smooth.select(2);smooth.period=20;
+    sample(smooth,500,23*4);sample(smooth,4,23*4);sample(smooth,500,23*4);
+    check(!smooth.warnings,"an ordinary window clears an earlier peak");
+    Window slow;slow.select(2);slow.period=20;
+    sample(slow,500,23*4);sample(slow,18,23*18);
+    check(slow.warnings==1,"a slow window after one peak still stops the scaler");
+  }
+  {
+    Driver d;std::string why;
+    bool ok=d.SetUpscaler(3,why);d.m_convertSerial=6;
+    for (int i=0;i<2000;++i)ok=ok&&d.SetUpscaler(3,why)&&d.reused(6);
+    check(ok&&d.loads==1&&!d.reused(7)&&!d.reused(6,2)&&!d.reused(0),"one load across 2000 repeats, view and serial respected");
+    ok=d.SetUpscaler(0,why);
+    check(ok&&!d.reused(6),"off redraws same paused picture");
+    d.m_convertSerial=8;ok=d.SetUpscaler(1,why);
+    check(ok&&!d.reused(8),"on redraws same paused picture");
+    d.m_convertSerial=9;d.fail=true;ok=d.SetUpscaler(2,why);
+    check(!ok&&!d.reused(9),"failed shader change discards previous result");
+  }
+  std::cout<<"checks="<<total<<" failures="<<failures<<"\n";
+  return failures!=0;
+}
+''')
