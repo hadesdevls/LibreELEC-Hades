@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Hades
+"""Exercise the display code of a patched Kodi tree, including the negative controls."""
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import os
+import resource
+import signal
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+HERE = Path(__file__).resolve().parent
+
+# Each named test must actually reach every group of checks.
+GROUPS = {"sdr_menu": 6, "converter_trial": 4, "converter_flow": 7,
+          "processing": 4, "processing_cache": 1}
+# Verify why a change fails. A compiler or sanitizer failure is never a successful control.
+MUTATIONS = [
+    ("cache selection", "processing_cache", "cache_write.inc",
+     "if (kept < 0)", "if (kept < 5)", "dvbridge_render_picture_info(&r)==p"),
+    ("unused scaler", "processing", "processing_method.inc",
+     "if (!small)", "if (true)", "expected 64569 /"),
+    ("scene curve", "processing", "processing_method.inc",
+     "dynamic = picture->hdr10plus;", "dynamic = false;", "expected 64568 / 64577"),
+    ("changed display", "converter_trial", "DVConverter.h",
+     "display == edid;", "display.size() == edid.size();", '!link.Matches(115, 9, 12, "chip-A", "display-B")'),
+    ("playback time", "converter_flow", "converter_methods.inc",
+     "Clock::now() - asked;", "Clock::now() - asked + start + 1s;", "state.writes==int(expected>=0)"),
+    ("replaced question", "converter_flow", "converter_methods.inc",
+     "lastText == question;", "!lastText.empty();", "state.writes==int(expected>=0)"),
+    ("unknown gamut", "sdr_menu", "menu_methods.inc",
+     "facts.test = false;", "facts.test = true;", "m_sdrMenus==active"),
+    ("timeout", "sdr_menu", "menu_methods.inc",
+     "Answered(accepted,", "Answered(accepted || dialog->IsAutoClosed(),", "m_sdrMenus==active"),
+]
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def run(kodi, ffmpeg, work):
+    xbmc = kodi / "xbmc"
+    drm = xbmc / "windowing/gbm/drm"
+    require((ffmpeg / "libavutil/pixfmt.h").is_file(), "FFmpeg headers missing")
+    setting = "videoscreen.hadessdrmenus"
+    settings = ET.parse(kodi / "system/settings/settings.xml").findall(f".//setting[@id='{setting}']")
+    require(len(settings) == 1 and settings[0].findtext("default") == "false"
+            and settings[0].findtext("level") == "3", "SDR menu mode must be off and expert")
+    require((xbmc / "settings/DisplaySettings.cpp").read_text().count('"' + setting + '"') == 1,
+            "SDR menu mode missing from reset")
+    subprocess.run([sys.executable, "-I", "-B", HERE / "display_fixture.py", kodi, work], check=True)
+
+    def test(case):
+        name, unit, include, old, new, error = case
+        with tempfile.TemporaryDirectory(dir=work) as temp:
+            out = Path(temp)
+            if include:
+                base = drm if include == "DVConverter.h" else work
+                original = (base / include).read_text()
+                require(original.count(old) == 1, "stale mutation: " + name)
+                (out / include).write_text(original.replace(old, new))
+            c = unit == "processing_cache"
+            source = HERE / (unit + ("_test.c" if c else "_test.cpp"))
+            args = ["gcc", "-std=c11"] if c else ["g++", "-std=c++20"]
+            args += ["-Wall", "-Wextra", "-Werror", "-O1", "-fsanitize=address,undefined",
+                     "-fno-sanitize-recover=all", "-I", out, "-I", work, "-I", xbmc, "-I", drm,
+                     "-idirafter", ffmpeg, source, "-o", out / "run"]
+            subprocess.run(args, check=True, timeout=180)
+            result = subprocess.run([out / "run"], capture_output=True, text=True, cwd=out, timeout=30)
+            if include:
+                require(result.returncode == -signal.SIGABRT and error in result.stderr
+                        and not any(s in result.stderr for s in ("AddressSanitizer", "runtime error:",
+                                                                "DEADLYSIGNAL")), name + ": " + result.stderr)
+                return "rejected " + name + " (" + error + ")"
+            lines = result.stdout.splitlines()
+            require(result.returncode == 0 and not result.stderr and len(lines) == GROUPS[unit]
+                    and all(line.startswith("ok: ") for line in lines), name + ": " + result.stderr + result.stdout)
+            return result.stdout.strip()
+
+    cases = [(unit, unit, "", "", "", "") for unit in GROUPS] + MUTATIONS
+    with ThreadPoolExecutor(max_workers=min(6, len(os.sched_getaffinity(0)))) as pool:
+        for report in pool.map(test, cases):
+            print(report, flush=True)
+    print("DISPLAY PASSED")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4:
+        sys.exit("usage: display_test.py KODI_TREE FFMPEG_INCLUDE WORK_DIR")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with tempfile.TemporaryDirectory(dir=Path(sys.argv[3]).resolve()) as folder:
+        run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(folder))

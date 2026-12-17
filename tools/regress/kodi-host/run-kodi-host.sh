@@ -585,6 +585,7 @@ build() {
       dvahead|dvrepeatkeep|presentlag) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/${t}_test.cpp -o $D/t ;;
       dualmode|dualmode-table) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB -I $K/$GB/drm $S/output/dualmode_test.cpp -o $D/t ;;
       dvconverter) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/dvconverter_test.cpp -o $D/t ;;
+      display) ff=$(ffinc) && printf "%s\n" "$ff" > "$D/ffmpeg" ;;
       declares_src) cp $S/output/declares_src.py $D/t ;;
       aviunderscan_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/aviunderscan_test.cpp -o $D/t ;;
       aviunderscan_src) cp $S/output/aviunderscan_src.py $D/t ;;
@@ -1193,6 +1194,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
 run() {
   local t=$1 K=$2 D=$3 e
   case $t in
+    display) $RG_PY "$H/output/display_test.py" "$K" "$(cat "$D/ffmpeg")" "$D" ;;
     modelist) if [ "$K" = "$KT" ]; then $D/t 20000; else $D/t 4000; fi ;;
     reslist-address|reslist-thread) e=0
       [ $t = reslist-address ] && { $D/t same || e=1; }
@@ -1419,6 +1421,7 @@ pass_re() {
     artcnn_src) echo '^ARTCNN-SRC PASSED$' ;;
     upscaler_src) echo '^UPSCALER-SRC PASSED$' ;;
     upscaledv_src) echo '^UPSCALEDV-SRC PASSED$' ;;
+    display) echo '^DISPLAY PASSED$' ;;
     declares_src) echo '^DECLARES-SRC PASSED$' ;;
     aviunderscan_src) echo '^AVIUNDERSCAN-SRC PASSED$' ;;
     hdr10menus_src) echo '^HDR10MENUS-SRC PASSED$' ;;
@@ -2500,7 +2503,8 @@ STAGES="$STAGES summary"
 # DVConverter.h and DVDualMode.h (output/dvconverter_test.cpp); what the display declares for skins and the test of
 # a converter, in the source (output/declares_src.py); and their mutants
 stage_converter() {
-  check dvconverter declares_src
+  # Test the converter dialog, SDR menus and per-picture processing with their negative controls.
+  check dvconverter declares_src display
   mutants dvconverter declares_src
   mutants_clean
 }
