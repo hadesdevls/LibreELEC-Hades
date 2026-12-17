@@ -26,12 +26,12 @@ lock, m_critical, m_settingsCritical, m_callbackCallsCritical.
   with m_settingsCritical held, as their readers expect.
 - m_loaded is atomic: IsLoaded() reads it without a lock.
 ---
- xbmc/settings/lib/SettingsManager.cpp | 94 ++++++++++++++++++---------
- xbmc/settings/lib/SettingsManager.h   | 17 ++++-
- 2 files changed, 80 insertions(+), 31 deletions(-)
+ xbmc/settings/lib/SettingsManager.cpp | 79 +++++++++++++--------------
+ xbmc/settings/lib/SettingsManager.h   | 17 +++++-
+ 2 files changed, 54 insertions(+), 42 deletions(-)
 
 diff --git a/xbmc/settings/lib/SettingsManager.cpp b/xbmc/settings/lib/SettingsManager.cpp
-index 1ef4a3735b4baf5881f7273d24895b3959433e7c..6b7bf562746037eb5a6807466456447c8b8a0777 100644
+index 98f7129701bcd75f81fae93a0cf5acbf46039603..6b7bf562746037eb5a6807466456447c8b8a0777 100644
 --- a/xbmc/settings/lib/SettingsManager.cpp
 +++ b/xbmc/settings/lib/SettingsManager.cpp
 @@ -162,10 +162,14 @@ bool CSettingsManager::Load(const TiXmlElement* root,
@@ -53,41 +53,43 @@ index 1ef4a3735b4baf5881f7273d24895b3959433e7c..6b7bf562746037eb5a6807466456447c
  
    if (triggerEvents && !OnSettingsLoading())
      return false;
-@@ -255,27 +259,41 @@ bool CSettingsManager::Save(
+@@ -223,12 +227,6 @@ bool CSettingsManager::Load(const TiXmlElement* root,
+     }
+   }
+ 
+-  // Deserialize() waits for each setting's write lock, which a setter holds
+-  // while its OnSettingChanging() waits for m_settingsCritical, so release it
+-  // first. m_critical is still held shared, which keeps AddSection() and
+-  // AddSetting() out.
+-  settingsLock.unlock();
+-
+   if (!Deserialize(root, updated, loadedSettings))
+     return false;
+ 
+@@ -261,6 +259,7 @@ bool CSettingsManager::Save(
  
  void CSettingsManager::Unload()
  {
--  std::unique_lock lock(m_settingsCritical);
--  if (!m_loaded)
--    return;
 +  std::unique_lock loading(m_loadCritical);
-+  std::vector<SettingPtr> settings;
-+  {
-+    std::unique_lock lock(m_settingsCritical);
-+    if (!m_loaded)
-+      return;
+   std::vector<SettingPtr> settings;
+   {
+     std::unique_lock lock(m_settingsCritical);
+@@ -273,11 +272,11 @@ void CSettingsManager::Unload()
  
--  // needs to be set before calling CSetting::Reset() to avoid calls to
--  // OnSettingChanging() and OnSettingChanged()
--  m_loaded = false;
-+    // needs to be set before calling CSetting::Reset() to avoid calls to
-+    // OnSettingChanging() and OnSettingChanged()
-+    m_loaded = false;
- 
--  for (const auto& [_, setting] : m_settings)
--    setting.setting->Reset();
-+    settings.reserve(m_settings.size());
-+    for (const auto& [_, setting] : m_settings)
+     settings.reserve(m_settings.size());
+     for (const auto& [_, setting] : m_settings)
+-      settings.push_back(setting.setting);
 +      settings.emplace_back(setting.setting);
-+  }
-+
+   }
+ 
+-  // Reset() waits for the setting's write lock, which a setter holds while its
+-  // OnSettingChanging() waits for m_settingsCritical, so do not hold it here
 +  // Reset() takes the setting's writer lock, which a change on another thread holds while it asks
 +  // for m_settingsCritical: it is called without it.
-+  for (const auto& setting : settings)
-+    setting->Reset();
+   for (const auto& setting : settings)
+     setting->Reset();
  
-   OnSettingsUnloaded();
- }
+@@ -286,11 +285,15 @@ void CSettingsManager::Unload()
  
  void CSettingsManager::Clear()
  {
@@ -106,7 +108,7 @@ index 1ef4a3735b4baf5881f7273d24895b3959433e7c..6b7bf562746037eb5a6807466456447c
  
    OnSettingsCleared();
  
-@@ -322,6 +340,13 @@ void CSettingsManager::SetInitialized()
+@@ -337,6 +340,13 @@ void CSettingsManager::SetInitialized()
      ResolveSettingDependencies(setting);
  }
  
@@ -120,116 +122,114 @@ index 1ef4a3735b4baf5881f7273d24895b3959433e7c..6b7bf562746037eb5a6807466456447c
  void CSettingsManager::AddSection(const SettingSectionPtr& section)
  {
    if (!section)
-@@ -719,7 +744,8 @@ bool CSettingsManager::GetBool(const std::string &id) const
+@@ -734,9 +744,9 @@ bool CSettingsManager::GetBool(const std::string &id) const
  
  bool CSettingsManager::SetBool(const std::string &id, bool value)
  {
--  std::shared_lock lock(m_settingsCritical);
+-  // GetSetting() takes the lock itself. Do not hold it across SetValue(), which
+-  // runs the setting's callbacks and can re-enter the settings manager.
+-  const SettingPtr setting = GetSetting(id);
 +  // not with m_settingsCritical held: SetValue() takes the setting's writer lock (see
 +  // m_loadCritical)
-   SettingPtr setting = GetSetting(id);
++  SettingPtr setting = GetSetting(id);
    if (!setting || setting->GetType() != SettingType::Boolean)
      return false;
-@@ -729,7 +755,6 @@ bool CSettingsManager::SetBool(const std::string &id, bool value)
+ 
+@@ -745,8 +755,7 @@ bool CSettingsManager::SetBool(const std::string &id, bool value)
  
  bool CSettingsManager::ToggleBool(const std::string &id)
  {
--  std::shared_lock lock(m_settingsCritical);
-   SettingPtr setting = GetSetting(id);
+-  // SetBool() runs the callbacks, so do not hold the lock across it either
+-  const SettingPtr setting = GetSetting(id);
++  SettingPtr setting = GetSetting(id);
    if (!setting || setting->GetType() != SettingType::Boolean)
      return false;
-@@ -749,7 +774,6 @@ int CSettingsManager::GetInt(const std::string &id) const
+ 
+@@ -765,9 +774,7 @@ int CSettingsManager::GetInt(const std::string &id) const
  
  bool CSettingsManager::SetInt(const std::string &id, int value)
  {
--  std::shared_lock lock(m_settingsCritical);
-   SettingPtr setting = GetSetting(id);
+-  // GetSetting() takes the lock itself. Do not hold it across SetValue(), which
+-  // runs the setting's callbacks and can re-enter the settings manager.
+-  const SettingPtr setting = GetSetting(id);
++  SettingPtr setting = GetSetting(id);
    if (!setting || setting->GetType() != SettingType::Integer)
      return false;
-@@ -769,7 +793,6 @@ double CSettingsManager::GetNumber(const std::string &id) const
+ 
+@@ -786,9 +793,7 @@ double CSettingsManager::GetNumber(const std::string &id) const
  
  bool CSettingsManager::SetNumber(const std::string &id, double value)
  {
--  std::shared_lock lock(m_settingsCritical);
-   SettingPtr setting = GetSetting(id);
+-  // GetSetting() takes the lock itself. Do not hold it across SetValue(), which
+-  // runs the setting's callbacks and can re-enter the settings manager.
+-  const SettingPtr setting = GetSetting(id);
++  SettingPtr setting = GetSetting(id);
    if (!setting || setting->GetType() != SettingType::Number)
      return false;
-@@ -789,7 +812,6 @@ std::string CSettingsManager::GetString(const std::string &id) const
+ 
+@@ -807,9 +812,7 @@ std::string CSettingsManager::GetString(const std::string &id) const
  
  bool CSettingsManager::SetString(const std::string &id, const std::string &value)
  {
--  std::shared_lock lock(m_settingsCritical);
-   SettingPtr setting = GetSetting(id);
+-  // GetSetting() takes the lock itself. Do not hold it across SetValue(), which
+-  // runs the setting's callbacks and can re-enter the settings manager.
+-  const SettingPtr setting = GetSetting(id);
++  SettingPtr setting = GetSetting(id);
    if (!setting || setting->GetType() != SettingType::String)
      return false;
-@@ -809,7 +831,6 @@ std::vector< std::shared_ptr<CSetting> > CSettingsManager::GetList(const std::st
+ 
+@@ -828,9 +831,7 @@ std::vector< std::shared_ptr<CSetting> > CSettingsManager::GetList(const std::st
  
  bool CSettingsManager::SetList(const std::string &id, const std::vector< std::shared_ptr<CSetting> > &value)
  {
--  std::shared_lock lock(m_settingsCritical);
-   SettingPtr setting = GetSetting(id);
+-  // GetSetting() takes the lock itself. Do not hold it across SetValue(), which
+-  // runs the setting's callbacks and can re-enter the settings manager.
+-  const SettingPtr setting = GetSetting(id);
++  SettingPtr setting = GetSetting(id);
    if (!setting || setting->GetType() != SettingType::List)
      return false;
-@@ -819,7 +840,6 @@ bool CSettingsManager::SetList(const std::string &id, const std::vector< std::sh
+ 
+@@ -839,8 +840,7 @@ bool CSettingsManager::SetList(const std::string &id, const std::vector< std::sh
  
  bool CSettingsManager::SetDefault(const std::string &id)
  {
--  std::shared_lock lock(m_settingsCritical);
-   SettingPtr setting = GetSetting(id);
+-  // Reset() runs the setting's callbacks, same as SetValue() above
+-  const SettingPtr setting = GetSetting(id);
++  SettingPtr setting = GetSetting(id);
    if (!setting)
      return false;
-@@ -830,9 +850,17 @@ bool CSettingsManager::SetDefault(const std::string &id)
+ 
+@@ -850,13 +850,13 @@ bool CSettingsManager::SetDefault(const std::string &id)
  
  void CSettingsManager::SetDefaults()
  {
--  std::shared_lock lock(m_settingsCritical);
--  for (const auto& [_, setting] : m_settings)
--    setting.setting->Reset();
+-  // Collect first so the lock is not held while Reset() runs the callbacks
 +  std::unique_lock loading(m_loadCritical);
-+  std::vector<SettingPtr> settings;
-+  {
-+    std::shared_lock lock(m_settingsCritical);
-+    settings.reserve(m_settings.size());
-+    for (const auto& [_, setting] : m_settings)
+   std::vector<SettingPtr> settings;
+   {
+     std::shared_lock lock(m_settingsCritical);
+     settings.reserve(m_settings.size());
+     for (const auto& [_, setting] : m_settings)
+-      settings.push_back(setting.setting);
 +      settings.emplace_back(setting.setting);
-+  }
-+
-+  for (const auto& setting : settings)
-+    setting->Reset();
- }
+   }
  
- void CSettingsManager::AddCondition(const std::string &condition)
-@@ -904,18 +932,26 @@ bool CSettingsManager::Deserialize(const TiXmlNode* node,
+   for (const auto& setting : settings)
+@@ -932,12 +932,11 @@ bool CSettingsManager::Deserialize(const TiXmlNode* node,
    if (!node)
      return false;
  
--  std::shared_lock lock(m_settingsCritical);
+-  // LoadSetting() runs the setting's callbacks, so collect first and load with
+-  // the lock released, as SetDefaults() and Unload() do
 +  // LoadSetting() writes the values, which takes each setting's writer lock: not with
 +  // m_settingsCritical held
-+  std::vector<std::pair<std::string, SettingPtr>> settings;
-+  {
-+    std::shared_lock lock(m_settingsCritical);
-+    settings.reserve(m_settings.size());
-+    for (const auto& [settingname, setting] : m_settings)
-+      settings.emplace_back(settingname, setting.setting);
-+  }
- 
-   // TODO: ideally this would be done by going through all <setting> elements
-   // in node but as long as we have to support the v1- format that's not possible
--  for (const auto& [settingname, setting] : m_settings)
-+  for (const auto& [settingname, setting] : settings)
+   std::vector<std::pair<std::string, SettingPtr>> settings;
    {
-     bool settingUpdated = false;
--    if (LoadSetting(node, setting.setting, settingUpdated))
-+    if (LoadSetting(node, setting, settingUpdated))
-     {
-       updated |= settingUpdated;
-       if (loadedSettings)
--        loadedSettings->try_emplace(settingname, setting.setting);
-+        loadedSettings->try_emplace(settingname, setting);
-     }
-   }
- 
+     std::shared_lock lock(m_settingsCritical);
+-
+     settings.reserve(m_settings.size());
+     for (const auto& [settingname, setting] : m_settings)
+       settings.emplace_back(settingname, setting.setting);
 diff --git a/xbmc/settings/lib/SettingsManager.h b/xbmc/settings/lib/SettingsManager.h
 index 1bb5890f6963348529e7a73e28ccf424041eefd3..ceb71ee8b1da795f94388530be8b6b9c2fef2455 100644
 --- a/xbmc/settings/lib/SettingsManager.h

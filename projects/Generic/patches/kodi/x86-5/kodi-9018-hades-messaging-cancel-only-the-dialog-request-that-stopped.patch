@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:55:14 +0000
+Subject: [PATCH] [Hades][messaging] Cancel only the dialog request that
+ stopped
+
+The app thread can take a message just before the sender is asked
+to stop. Clearing a window flag on entry then loses the cancellation,
+so a dialog can appear after its caller has gone. A flag on the
+window also belongs to any other opening of that window.
+
+Keep a cancellation flag with the request to open a dialog. Check it
+before initialization and while the modal loop runs. A caller that
+stops waiting for an OK response still leaves the notice on screen.
+---
+ xbmc/dialogs/GUIDialogBusy.cpp          |  6 ++++--
+ xbmc/dialogs/GUIDialogBusy.h            |  4 +++-
+ xbmc/dialogs/GUIDialogBusyNoCancel.cpp  |  5 +++--
+ xbmc/dialogs/GUIDialogBusyNoCancel.h    |  4 +++-
+ xbmc/guilib/GUIDialog.cpp               | 21 ++++++++++++++-------
+ xbmc/guilib/GUIDialog.h                 | 10 ++++++----
+ xbmc/guilib/GUIWindowManager.cpp        |  3 ++-
+ xbmc/messaging/ApplicationMessenger.cpp | 11 +++++++++--
+ xbmc/messaging/ThreadMessage.h          |  9 ++++++++-
+ 9 files changed, 52 insertions(+), 21 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogBusy.cpp b/xbmc/dialogs/GUIDialogBusy.cpp
+index 807cb3f436cf9d6ff593a4a7939ddc4456f12b89..7fdc19d77dc6950792d4fd7706080acc2a24aa78 100644
+--- a/xbmc/dialogs/GUIDialogBusy.cpp
++++ b/xbmc/dialogs/GUIDialogBusy.cpp
+@@ -247,12 +247,14 @@ CGUIDialogBusy::CGUIDialogBusy(void)
+ 
+ CGUIDialogBusy::~CGUIDialogBusy(void) = default;
+ 
+-void CGUIDialogBusy::Open_Internal(bool bProcessRenderLoop, const std::string& param /* = "" */)
++void CGUIDialogBusy::Open_Internal(bool bProcessRenderLoop,
++                                   const std::string& param,
++                                   const std::atomic<bool>* abandoned)
+ {
+   m_bLastVisible = true;
+   m_cancelled = false;
+ 
+-  CGUIDialog::Open_Internal(false, param);
++  CGUIDialog::Open_Internal(false, param, abandoned);
+ }
+ 
+ void CGUIDialogBusy::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions)
+diff --git a/xbmc/dialogs/GUIDialogBusy.h b/xbmc/dialogs/GUIDialogBusy.h
+index a2c407132b4cc92ceb9ca41e0ff9d69ee8b3165d..26ca55274073ce3027610ddf042ed7bae01ab970 100644
+--- a/xbmc/dialogs/GUIDialogBusy.h
++++ b/xbmc/dialogs/GUIDialogBusy.h
+@@ -67,7 +67,9 @@ private:
+   CGUIDialogBusy();
+   ~CGUIDialogBusy() override;
+ 
+-  void Open_Internal(bool bProcessRenderLoop, const std::string& param = "") override;
++  void Open_Internal(bool bProcessRenderLoop,
++                     const std::string& param = "",
++                     const std::atomic<bool>* abandoned = nullptr) override;
+   bool OnBack(int actionID) override;
+   void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
+   void Render() override;
+diff --git a/xbmc/dialogs/GUIDialogBusyNoCancel.cpp b/xbmc/dialogs/GUIDialogBusyNoCancel.cpp
+index a2233514716aa55ef576082c1678a8a4b4b2e960..d6ec00e60cf97147acf3f9a1b895ff84dacbe220 100644
+--- a/xbmc/dialogs/GUIDialogBusyNoCancel.cpp
++++ b/xbmc/dialogs/GUIDialogBusyNoCancel.cpp
+@@ -22,11 +22,12 @@ CGUIDialogBusyNoCancel::CGUIDialogBusyNoCancel(void)
+ CGUIDialogBusyNoCancel::~CGUIDialogBusyNoCancel(void) = default;
+ 
+ void CGUIDialogBusyNoCancel::Open_Internal(bool bProcessRenderLoop,
+-                                           const std::string& param /* = "" */)
++                                           const std::string& param,
++                                           const std::atomic<bool>* abandoned)
+ {
+   m_bLastVisible = true;
+ 
+-  CGUIDialog::Open_Internal(false, param);
++  CGUIDialog::Open_Internal(false, param, abandoned);
+ }
+ 
+ void CGUIDialogBusyNoCancel::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions)
+diff --git a/xbmc/dialogs/GUIDialogBusyNoCancel.h b/xbmc/dialogs/GUIDialogBusyNoCancel.h
+index b50a080faf0d58a923cbf4df3497169d6bc7323e..c6b19ddbfc02c99a2d99338a1d3b8aaed553047b 100644
+--- a/xbmc/dialogs/GUIDialogBusyNoCancel.h
++++ b/xbmc/dialogs/GUIDialogBusyNoCancel.h
+@@ -19,6 +19,8 @@ public:
+   void Render() override;
+ 
+ protected:
+-  void Open_Internal(bool bProcessRenderLoop, const std::string& param = "") override;
++  void Open_Internal(bool bProcessRenderLoop,
++                     const std::string& param = "",
++                     const std::atomic<bool>* abandoned = nullptr) override;
+   bool m_bLastVisible = false;
+ };
+diff --git a/xbmc/guilib/GUIDialog.cpp b/xbmc/guilib/GUIDialog.cpp
+index 96db34641d3e610e79a6a1b2c429cf4eedf17293..3ac4809a6b131eb78f0b0836dbf17253b4dc3074 100644
+--- a/xbmc/guilib/GUIDialog.cpp
++++ b/xbmc/guilib/GUIDialog.cpp
+@@ -152,8 +152,13 @@ void CGUIDialog::UpdateVisibility()
+   }
+ }
+ 
+-void CGUIDialog::Open_Internal(bool bProcessRenderLoop, const std::string &param /* = "" */)
++void CGUIDialog::Open_Internal(bool bProcessRenderLoop,
++                               const std::string& param,
++                               const std::atomic<bool>* abandoned)
+ {
++  if (abandoned && abandoned->load())
++    return;
++
+   if (!CServiceBroker::GetGUI()->GetWindowManager().Initialized() ||
+       (m_active && !m_closing && !IsAnimating(ANIM_TYPE_WINDOW_CLOSE)))
+     return;
+@@ -163,7 +168,6 @@ void CGUIDialog::Open_Internal(bool bProcessRenderLoop, const std::string &param
+   // thread (this should really be handled via a thread message though IMO)
+   m_active = true;
+   m_closing = false;
+-  m_abandoned = false;
+   CServiceBroker::GetGUI()->GetWindowManager().RegisterDialog(this);
+ 
+   // active this window
+@@ -179,8 +183,11 @@ void CGUIDialog::Open_Internal(bool bProcessRenderLoop, const std::string &param
+ 
+     while (m_active)
+     {
+-      if (m_abandoned)
++      if (abandoned && abandoned->load())
++      {
+         Close(true);
++        break;
++      }
+       if (!CServiceBroker::GetGUI()->GetWindowManager().ProcessRenderLoop(false))
+         break;
+     }
+@@ -193,7 +200,9 @@ void CGUIDialog::Open(const std::string &param /* = "" */)
+ }
+ 
+ 
+-void CGUIDialog::Open(bool bProcessRenderLoop, const std::string& param /* = "" */)
++void CGUIDialog::Open(bool bProcessRenderLoop,
++                      const std::string& param,
++                      const std::atomic<bool>* abandoned)
+ {
+   if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
+   {
+@@ -207,15 +216,13 @@ void CGUIDialog::Open(bool bProcessRenderLoop, const std::string& param /* = ""
+       CServiceBroker::GetAppMessenger()->SendMsgAbortable(TMSG_GUI_DIALOG_OPEN, -1,
+                                                           bProcessRenderLoop, std::move(dialog),
+                                                           thread->GetStopWaitEvent(), param);
+-      if (thread->GetStopWaitEvent().Signaled())
+-        m_abandoned = true;
+     }
+     else
+       CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_DIALOG_OPEN, -1, bProcessRenderLoop,
+                                                  static_cast<void*>(this), param);
+   }
+   else
+-    Open_Internal(bProcessRenderLoop, param);
++    Open_Internal(bProcessRenderLoop, param, abandoned);
+ }
+ 
+ void CGUIDialog::Render()
+diff --git a/xbmc/guilib/GUIDialog.h b/xbmc/guilib/GUIDialog.h
+index facdbd5c83e4fc2ee65a9add43c48a1dfa13231c..ea033d13fa590d9f09fb25a12cee471527e94edb 100644
+--- a/xbmc/guilib/GUIDialog.h
++++ b/xbmc/guilib/GUIDialog.h
+@@ -47,7 +47,9 @@ public:
+   void Render() override;
+ 
+   void Open(const std::string &param = "");
+-  void Open(bool bProcessRenderLoop, const std::string& param = "");
++  void Open(bool bProcessRenderLoop,
++            const std::string& param = "",
++            const std::atomic<bool>* abandoned = nullptr);
+ 
+   bool OnBack(int actionID) override;
+ 
+@@ -70,7 +72,9 @@ protected:
+   using CGUIWindow::UpdateVisibility;
+   virtual void UpdateVisibility();
+ 
+-  virtual void Open_Internal(bool bProcessRenderLoop, const std::string &param = "");
++  virtual void Open_Internal(bool bProcessRenderLoop,
++                             const std::string& param = "",
++                             const std::atomic<bool>* abandoned = nullptr);
+   void OnDeinitWindow(int nextWindowID) override;
+ 
+   void ProcessRenderLoop(bool renderOnly = false);
+@@ -82,6 +86,4 @@ protected:
+   unsigned int m_showDuration;
+   bool m_bAutoClosed;
+   DialogModalityType m_modalityType;
+-  //! the thread that opened it stopped waiting, so nothing reads the result
+-  std::atomic<bool> m_abandoned{false};
+ };
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 7838503920a677e9da573761414abb940eb6056f..a071931255d65ca5b50ed1a731fa06e06692b935 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -1134,7 +1134,8 @@ void CGUIWindowManager::OnApplicationMessage(ThreadMessage* pMsg)
+   case TMSG_GUI_DIALOG_OPEN:
+   {
+     if (pMsg->lpVoid)
+-      static_cast<CGUIDialog*>(pMsg->lpVoid)->Open(pMsg->param2, pMsg->strParam);
++      static_cast<CGUIDialog*>(pMsg->lpVoid)
++          ->Open(pMsg->param2, pMsg->strParam, pMsg->DialogAbandoned());
+     else
+     {
+       CGUIDialog* pDialog = static_cast<CGUIDialog*>(GetWindow(pMsg->param1));
+diff --git a/xbmc/messaging/ApplicationMessenger.cpp b/xbmc/messaging/ApplicationMessenger.cpp
+index 25434f098a537fefc76348955b9db3e9ee4bc20b..268c1b93bc5776fbd087ec0c79995470796db2b3 100644
+--- a/xbmc/messaging/ApplicationMessenger.cpp
++++ b/xbmc/messaging/ApplicationMessenger.cpp
+@@ -336,8 +336,13 @@ int CApplicationMessenger::SendMsgAbortable(uint32_t messageId,
+   auto waitEvent = std::make_shared<CEvent>(true);
+   auto result = std::make_shared<std::atomic<int>>(-1);
+   auto claimed = std::make_shared<std::atomic<bool>>(false);
++  // The cancellation belongs to the message. The window can be reused or
++  // already open for a different thread when this request is dispatched.
++  const auto abandoned =
++      messageId == TMSG_GUI_DIALOG_OPEN ? std::make_shared<std::atomic<bool>>(false) : nullptr;
+   ThreadMessage* msg =
+       new ThreadMessage{messageId, param1, param2, payload.get(), std::move(strParam), {}};
++  msg->dialogAbandoned = abandoned;
+   msg->payloadOwner = std::move(payload);
+   msg->waitEvent = waitEvent;
+   msg->result = result;
+@@ -355,8 +360,10 @@ int CApplicationMessenger::SendMsgAbortable(uint32_t messageId,
+              : XbmcThreads::CEventGroup{waitEvent.get(), &abortEvent};
+   if (group.wait() != waitEvent.get())
+   {
+-    // drop it, unless the app thread has already taken it
+-    claimed->exchange(true);
++    // Drop a queued message. If dispatch started, the render loop can
++    // observe the cancellation even if the window has yet to initialize.
++    if (claimed->exchange(true) && abandoned)
++      abandoned->store(true);
+     return -1;
+   }
+   return *result;
+diff --git a/xbmc/messaging/ThreadMessage.h b/xbmc/messaging/ThreadMessage.h
+index cd00b255da94c85ee3302ba2a23abf0f52c07bdd..e5c60725396b72d4d9abb7cf02955dfee666f9d6 100644
+--- a/xbmc/messaging/ThreadMessage.h
++++ b/xbmc/messaging/ThreadMessage.h
+@@ -83,7 +83,8 @@ public:
+       claimed(std::move(other.claimed)),
+       callbackDiscard(other.callbackDiscard),
+       callbackData(other.callbackData),
+-      payloadOwner(std::move(other.payloadOwner))
++      payloadOwner(std::move(other.payloadOwner)),
++      dialogAbandoned(std::move(other.dialogAbandoned))
+   {
+   }
+ 
+@@ -104,6 +105,7 @@ public:
+     callbackDiscard = other.callbackDiscard;
+     callbackData = other.callbackData;
+     payloadOwner = other.payloadOwner;
++    dialogAbandoned = other.dialogAbandoned;
+     return *this;
+   }
+ 
+@@ -124,9 +126,12 @@ public:
+     callbackDiscard = other.callbackDiscard;
+     callbackData = other.callbackData;
+     payloadOwner = std::move(other.payloadOwner);
++    dialogAbandoned = std::move(other.dialogAbandoned);
+     return *this;
+   }
+ 
++  const std::atomic<bool>* DialogAbandoned() const { return dialogAbandoned.get(); }
++
+   uint32_t dwMessage;
+   int param1;
+   int param2;
+@@ -158,6 +163,8 @@ protected:
+   void* callbackData = nullptr;
+   //! keeps lpVoid alive for a sender that stopped waiting
+   std::shared_ptr<void> payloadOwner;
++  //! One opening of a dialog. The same window may be opened again by another thread.
++  std::shared_ptr<std::atomic<bool>> dialogAbandoned;
+ };
+ }
+ }

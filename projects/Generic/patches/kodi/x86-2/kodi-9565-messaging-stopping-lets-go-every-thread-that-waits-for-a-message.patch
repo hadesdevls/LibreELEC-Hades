@@ -16,11 +16,11 @@ waited for the job from the loop of that dialog.
 - It also answers for no one the questions and notices on screen, whose
   handlers now use a copy of what the sender asked for.
 ---
- xbmc/guilib/GUIWindowManager.cpp        | 13 ++++++-
- xbmc/messaging/ApplicationMessenger.cpp | 50 +++++++++++++++++++++----
- xbmc/messaging/ApplicationMessenger.h   | 15 +++++++-
+ xbmc/guilib/GUIWindowManager.cpp        | 13 +++++-
+ xbmc/messaging/ApplicationMessenger.cpp | 55 +++++++++++++++++++++----
+ xbmc/messaging/ApplicationMessenger.h   | 15 ++++++-
  xbmc/messaging/ThreadMessage.h          |  2 +-
- 4 files changed, 68 insertions(+), 12 deletions(-)
+ 4 files changed, 71 insertions(+), 14 deletions(-)
 
 diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
 index f870ceee2c548f8ba16409e4f45191350510552a..1b215943d7a267d91cec3a3dac59086f6de814c7 100644
@@ -54,7 +54,7 @@ index f870ceee2c548f8ba16409e4f45191350510552a..1b215943d7a267d91cec3a3dac59086f
      {
        HELPERS::DialogOKMessage options;
 diff --git a/xbmc/messaging/ApplicationMessenger.cpp b/xbmc/messaging/ApplicationMessenger.cpp
-index 6e5d0a2fa909ec770fab55bfc4a5819bca8010c1..2497788f3a51109adb2bb6667f036b559013a093 100644
+index 8cb415325b0964513d5aae8f849ab5fa3aa4e865..f071dd6e0134f6e1c327750864e25d39f1f355f2 100644
 --- a/xbmc/messaging/ApplicationMessenger.cpp
 +++ b/xbmc/messaging/ApplicationMessenger.cpp
 @@ -61,6 +61,19 @@ CApplicationMessenger::~CApplicationMessenger()
@@ -135,7 +135,26 @@ index 6e5d0a2fa909ec770fab55bfc4a5819bca8010c1..2497788f3a51109adb2bb6667f036b55
  
    // ensure the thread doesn't hold the graphics lock
    std::optional<CSingleExit> exit;
-@@ -285,8 +308,21 @@ void CApplicationMessenger::ProcessMessage(ThreadMessage *pMsg)
+@@ -211,7 +234,7 @@ int CApplicationMessenger::SendMsgAbortable(uint32_t messageId,
+     return -1;
+ 
+   auto waitEvent = std::make_shared<CEvent>(true);
+-  auto result = std::make_shared<int>(-1);
++  auto result = std::make_shared<std::atomic<int>>(-1);
+   auto claimed = std::make_shared<std::atomic<bool>>(false);
+   ThreadMessage* msg =
+       new ThreadMessage{messageId, param1, param2, payload.get(), std::move(strParam), {}};
+@@ -219,7 +242,8 @@ int CApplicationMessenger::SendMsgAbortable(uint32_t messageId,
+   msg->waitEvent = waitEvent;
+   msg->result = result;
+   msg->claimed = claimed;
+-  Enqueue(msg); // msg may be deleted from here on
++  if (!Enqueue(msg)) // msg may be deleted from here on
++    return -1;
+ 
+   // ensure the thread doesn't hold the graphics lock
+   std::optional<CSingleExit> exit;
+@@ -324,8 +348,21 @@ void CApplicationMessenger::ProcessMessage(ThreadMessage *pMsg)
    const auto it = m_mapTargets.find(mask);
    if (it != m_mapTargets.end())
    {
@@ -160,10 +179,10 @@ index 6e5d0a2fa909ec770fab55bfc4a5819bca8010c1..2497788f3a51109adb2bb6667f036b55
    else
      CLog::LogF(LOGERROR, "receiver {} is not defined", mask);
 diff --git a/xbmc/messaging/ApplicationMessenger.h b/xbmc/messaging/ApplicationMessenger.h
-index f6d8589ab5b8e51bc77c59e136d72fe547032e71..09bec9fd65d3f76218f29d389acf0393ca530f4c 100644
+index 017c78445accebb6f76fd130c0f65d0b041347ec..347586897049e862b0ddf69db5e3d91bfdba579e 100644
 --- a/xbmc/messaging/ApplicationMessenger.h
 +++ b/xbmc/messaging/ApplicationMessenger.h
-@@ -439,8 +439,14 @@ public:
+@@ -454,8 +454,14 @@ public:
  
    /*
     * \brief Signals the shutdown of the application and message processing
@@ -179,7 +198,7 @@ index f6d8589ab5b8e51bc77c59e136d72fe547032e71..09bec9fd65d3f76218f29d389acf0393
  
    //! \brief Returns true if this is the process / app loop thread.
    bool IsProcessThread() const;
-@@ -450,11 +456,16 @@ private:
+@@ -465,11 +471,16 @@ private:
    CApplicationMessenger const& operator=(CApplicationMessenger const&) = delete;
  
    int SendMsg(ThreadMessage&& msg, bool wait);
@@ -198,10 +217,10 @@ index f6d8589ab5b8e51bc77c59e136d72fe547032e71..09bec9fd65d3f76218f29d389acf0393
    CCriticalSection m_critSection;
    std::thread::id m_guiThreadId;
 diff --git a/xbmc/messaging/ThreadMessage.h b/xbmc/messaging/ThreadMessage.h
-index e5702c2dda3b296f3b0e47058258fc54dd57fa59..901384bb0ffd0dc863928aeac48371057ac6ba01 100644
+index fd52525664f5095a067955a54fba32ef7098fb96..f0b0abbcb1c7fa7fa605e80b9e49b0b9174daf12 100644
 --- a/xbmc/messaging/ThreadMessage.h
 +++ b/xbmc/messaging/ThreadMessage.h
-@@ -141,7 +141,7 @@ public:
+@@ -144,7 +144,7 @@ public:
    }
  protected:
    std::shared_ptr<CEvent> waitEvent;
@@ -209,4 +228,4 @@ index e5702c2dda3b296f3b0e47058258fc54dd57fa59..901384bb0ffd0dc863928aeac4837105
 +  std::shared_ptr<std::atomic<int>> result;
    //! set by whichever of processing or an aborting sender gets there first
    std::shared_ptr<std::atomic<bool>> claimed;
- };
+   //! keeps lpVoid alive for a sender that stopped waiting

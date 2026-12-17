@@ -37,11 +37,11 @@ returns.
  xbmc/guilib/GUIWindowManager.cpp              |  20 ++-
  xbmc/messaging/ApplicationMessenger.cpp       | 115 +++++++++++++-----
  xbmc/messaging/ApplicationMessenger.h         |  33 ++++-
- xbmc/messaging/ThreadMessage.h                |  11 +-
+ xbmc/messaging/ThreadMessage.h                |   9 ++
  xbmc/windowing/gbm/WinSystemGbm.cpp           |   2 +
  .../windowing/gbm/WinSystemGbmGLESContext.cpp |   4 +
  xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp    |  10 +-
- 15 files changed, 227 insertions(+), 43 deletions(-)
+ 15 files changed, 226 insertions(+), 42 deletions(-)
 
 diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
 index 2740b9fa942bafd8607e35b88d45bd01c8c251f6..c08886178d0fbacd2bb255222048de8d78c23851 100644
@@ -277,7 +277,7 @@ index 1b215943d7a267d91cec3a3dac59086f6de814c7..eff8b4eac973c70cb34d7ff28b69af8f
    {
    case TMSG_GUI_DIALOG_OPEN:
 diff --git a/xbmc/messaging/ApplicationMessenger.cpp b/xbmc/messaging/ApplicationMessenger.cpp
-index fdd75d60474d92f163ce386c8eeff33028857aeb..2c0a62e2747c3fa269171be05d5210e70925360f 100644
+index ec0e3519d8b5e8a597a9ef9227b49f9e9b727bcf..0ff33811813ca4c35236dff4961eb8f599184366 100644
 --- a/xbmc/messaging/ApplicationMessenger.cpp
 +++ b/xbmc/messaging/ApplicationMessenger.cpp
 @@ -70,42 +70,65 @@ CApplicationMessenger::~CApplicationMessenger()
@@ -442,7 +442,7 @@ index fdd75d60474d92f163ce386c8eeff33028857aeb..2c0a62e2747c3fa269171be05d5210e7
    msg->waitEvent = waitEvent;
    msg->claimed = claimed;
    if (!Enqueue(msg)) // msg may be deleted from here on
-@@ -340,7 +387,10 @@ void CApplicationMessenger::ProcessMessage(ThreadMessage *pMsg)
+@@ -382,7 +429,10 @@ void CApplicationMessenger::ProcessMessage(ThreadMessage *pMsg)
  {
    // the sender gave up waiting and dropped it
    if (pMsg->claimed && pMsg->claimed->exchange(true))
@@ -453,7 +453,7 @@ index fdd75d60474d92f163ce386c8eeff33028857aeb..2c0a62e2747c3fa269171be05d5210e7
  
    //special case for this that we handle ourselves
    if (pMsg->dwMessage == TMSG_CALLBACK)
-@@ -408,10 +458,13 @@ void CApplicationMessenger::SendGUIMessage(const CGUIMessage &message, int windo
+@@ -450,10 +500,13 @@ void CApplicationMessenger::SendGUIMessage(const CGUIMessage &message, int windo
    SendMsg(std::move(tMsg), waitResult);
  }
  
@@ -470,7 +470,7 @@ index fdd75d60474d92f163ce386c8eeff33028857aeb..2c0a62e2747c3fa269171be05d5210e7
  
  bool CApplicationMessenger::IsProcessThread() const
 diff --git a/xbmc/messaging/ApplicationMessenger.h b/xbmc/messaging/ApplicationMessenger.h
-index 1a126bbbf781553c0cb24b63a64bdccd94780c1b..893618364822d3450332b950cfdca59b285724c2 100644
+index e1fb3859718fc2ef457aa300048db9ba016b57bb..108df09f75facce129060fce7ddadf4ac957f072 100644
 --- a/xbmc/messaging/ApplicationMessenger.h
 +++ b/xbmc/messaging/ApplicationMessenger.h
 @@ -159,8 +159,17 @@ struct ThreadMessageCallback
@@ -501,7 +501,7 @@ index 1a126bbbf781553c0cb24b63a64bdccd94780c1b..893618364822d3450332b950cfdca59b
     *
     * \param [in] messageId defined further up in this file
     * \param [in] param1 value depends on the message being sent
-@@ -443,8 +453,15 @@ public:
+@@ -458,8 +468,15 @@ public:
    /*!
     * \brief This should be called any class implementing \sa IMessageTarget before it
     * can receive any messages
@@ -518,7 +518,7 @@ index 1a126bbbf781553c0cb24b63a64bdccd94780c1b..893618364822d3450332b950cfdca59b
  
    /*!
     * \brief Set the UI thread id to avoid messenger being dependent on
-@@ -481,10 +498,18 @@ private:
+@@ -496,10 +513,18 @@ private:
    int SendMsg(ThreadMessage&& msg, bool wait);
    /*!
     * \brief Queue a message, unless message processing was stopped
@@ -538,7 +538,7 @@ index 1a126bbbf781553c0cb24b63a64bdccd94780c1b..893618364822d3450332b950cfdca59b
    /*!
     * \brief Waits for a message sent with CStopScope until it is processed or stop is set
     * \return false if it is given up (see CStopScope), true if it is to be waited for to the end
-@@ -497,6 +522,8 @@ private:
+@@ -512,6 +537,8 @@ private:
    std::queue<ThreadMessage*> m_vecWindowMessages; /*!< queue for UI messages */
    std::vector<std::shared_ptr<CEvent>> m_openDialogs; /*!< who waits for the dialogs being shown */
    std::map<int, IMessageTarget*> m_mapTargets; /*!< a map of registered receivers indexed on the message mask*/
@@ -548,48 +548,46 @@ index 1a126bbbf781553c0cb24b63a64bdccd94780c1b..893618364822d3450332b950cfdca59b
    std::thread::id m_guiThreadId;
    std::thread::id m_processThreadId;
 diff --git a/xbmc/messaging/ThreadMessage.h b/xbmc/messaging/ThreadMessage.h
-index 901384bb0ffd0dc863928aeac48371057ac6ba01..166f3634e87ab6be6dc3899735d51dcab54bce7d 100644
+index f0b0abbcb1c7fa7fa605e80b9e49b0b9174daf12..cd00b255da94c85ee3302ba2a23abf0f52c07bdd 100644
 --- a/xbmc/messaging/ThreadMessage.h
 +++ b/xbmc/messaging/ThreadMessage.h
-@@ -80,7 +80,9 @@ public:
-       params(std::move(other.params)),
+@@ -81,6 +81,8 @@ public:
        waitEvent(std::move(other.waitEvent)),
        result(std::move(other.result)),
--      claimed(std::move(other.claimed))
-+      claimed(std::move(other.claimed)),
+       claimed(std::move(other.claimed)),
 +      callbackDiscard(other.callbackDiscard),
-+      callbackData(other.callbackData)
++      callbackData(other.callbackData),
+       payloadOwner(std::move(other.payloadOwner))
    {
    }
- 
-@@ -98,6 +100,8 @@ public:
+@@ -99,6 +101,8 @@ public:
      waitEvent = other.waitEvent;
      result = other.result;
      claimed = other.claimed;
 +    callbackDiscard = other.callbackDiscard;
 +    callbackData = other.callbackData;
+     payloadOwner = other.payloadOwner;
      return *this;
    }
- 
-@@ -115,6 +119,8 @@ public:
+@@ -117,6 +121,8 @@ public:
      waitEvent = std::move(other.waitEvent);
      result = std::move(other.result);
      claimed = std::move(other.claimed);
 +    callbackDiscard = other.callbackDiscard;
 +    callbackData = other.callbackData;
+     payloadOwner = std::move(other.payloadOwner);
      return *this;
    }
- 
-@@ -144,6 +150,9 @@ protected:
+@@ -147,6 +153,9 @@ protected:
    std::shared_ptr<std::atomic<int>> result;
    //! set by whichever of processing or an aborting sender gets there first
    std::shared_ptr<std::atomic<bool>> claimed;
 +  //! TMSG_CALLBACK: the discard of its ThreadMessageCallback and its data, taken as it is sent
 +  void (*callbackDiscard)(void* userptr) = nullptr;
 +  void* callbackData = nullptr;
+   //! keeps lpVoid alive for a sender that stopped waiting
+   std::shared_ptr<void> payloadOwner;
  };
- }
- }
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
 index 8eeedf4a8350ae2d850e654183571575435fb72d..5c445893aacc08a67905cc667329baeeb343adcf 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp

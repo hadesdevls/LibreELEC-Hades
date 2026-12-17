@@ -20,23 +20,23 @@ server, the AirTunes audio callbacks and the actions of the UPnP
 renderer run in one, and their server sets its event before it waits for
 them.
 ---
- xbmc/messaging/ApplicationMessenger.cpp | 52 ++++++++++++++++++++++++-
- xbmc/messaging/ApplicationMessenger.h   | 30 ++++++++++++++
+ xbmc/messaging/ApplicationMessenger.cpp | 60 ++++++++++++++++++++++---
+ xbmc/messaging/ApplicationMessenger.h   | 30 +++++++++++++
  xbmc/network/AirPlayServer.cpp          |  4 ++
  xbmc/network/AirPlayServer.h            |  4 ++
- xbmc/network/AirTunesServer.cpp         |  7 ++++
+ xbmc/network/AirTunesServer.cpp         |  7 +++
  xbmc/network/AirTunesServer.h           |  4 ++
  xbmc/network/TCPServer.cpp              |  5 +++
  xbmc/network/TCPServer.h                |  4 ++
  xbmc/network/WebServer.cpp              |  8 ++++
  xbmc/network/WebServer.h                |  4 ++
  xbmc/network/upnp/UPnP.cpp              |  5 +++
- xbmc/network/upnp/UPnPRenderer.cpp      | 12 ++++++
+ xbmc/network/upnp/UPnPRenderer.cpp      | 12 +++++
  xbmc/network/upnp/UPnPRenderer.h        |  8 ++++
- 13 files changed, 145 insertions(+), 2 deletions(-)
+ 13 files changed, 150 insertions(+), 5 deletions(-)
 
 diff --git a/xbmc/messaging/ApplicationMessenger.cpp b/xbmc/messaging/ApplicationMessenger.cpp
-index 2497788f3a51109adb2bb6667f036b559013a093..fdd75d60474d92f163ce386c8eeff33028857aeb 100644
+index f071dd6e0134f6e1c327750864e25d39f1f355f2..ec0e3519d8b5e8a597a9ef9227b49f9e9b727bcf 100644
 --- a/xbmc/messaging/ApplicationMessenger.cpp
 +++ b/xbmc/messaging/ApplicationMessenger.cpp
 @@ -17,6 +17,7 @@
@@ -141,13 +141,35 @@ index 2497788f3a51109adb2bb6667f036b559013a093..fdd75d60474d92f163ce386c8eeff330
        return false;
    }
    waitEvent->Wait();
+@@ -230,7 +278,7 @@ int CApplicationMessenger::SendMsgAbortable(uint32_t messageId,
+   if (m_guiThreadId == CThread::GetCurrentThreadId())
+     return SendMsg(messageId, param1, param2, payload.get(), std::move(strParam));
+ 
+-  if (m_bStop || abortEvent.Signaled())
++  if (m_bStop || abortEvent.Signaled() || (t_stop && t_stop->Signaled()))
+     return -1;
+ 
+   auto waitEvent = std::make_shared<CEvent>(true);
+@@ -250,8 +298,10 @@ int CApplicationMessenger::SendMsgAbortable(uint32_t messageId,
+   if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem(); winSystem)
+     exit.emplace(winSystem->GetGfxContext());
+ 
+-  XbmcThreads::CEventGroup group{waitEvent.get(), &abortEvent};
+-  if (group.wait() == &abortEvent)
++  XbmcThreads::CEventGroup group =
++      t_stop ? XbmcThreads::CEventGroup{waitEvent.get(), &abortEvent, t_stop}
++             : XbmcThreads::CEventGroup{waitEvent.get(), &abortEvent};
++  if (group.wait() != waitEvent.get())
+   {
+     // drop it, unless the app thread has already taken it
+     claimed->exchange(true);
 diff --git a/xbmc/messaging/ApplicationMessenger.h b/xbmc/messaging/ApplicationMessenger.h
-index 09bec9fd65d3f76218f29d389acf0393ca530f4c..1a126bbbf781553c0cb24b63a64bdccd94780c1b 100644
+index 347586897049e862b0ddf69db5e3d91bfdba579e..e1fb3859718fc2ef457aa300048db9ba016b57bb 100644
 --- a/xbmc/messaging/ApplicationMessenger.h
 +++ b/xbmc/messaging/ApplicationMessenger.h
-@@ -331,6 +331,29 @@ public:
-   bool SendMsgAbortable(
-       uint32_t messageId, int param1, int param2, void* payload, CEvent& abortEvent);
+@@ -346,6 +346,29 @@ public:
+                        CEvent& abortEvent,
+                        std::string strParam = "");
  
 +  /*!
 +   * \brief While it lives, the messages that this thread sends and waits for are given up once
@@ -175,7 +197,7 @@ index 09bec9fd65d3f76218f29d389acf0393ca530f4c..1a126bbbf781553c0cb24b63a64bdccd
    /*!
     * \brief Send a non-blocking message and return immediately
     *
-@@ -462,6 +485,13 @@ private:
+@@ -477,6 +500,13 @@ private:
     */
    bool Enqueue(ThreadMessage* msg);
    void ProcessMessage(ThreadMessage *pMsg);
