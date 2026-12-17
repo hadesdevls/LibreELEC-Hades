@@ -1,0 +1,63 @@
+From 7635c22155ae55d2a8c0583fafb31e35b314a667 Mon Sep 17 00:00:00 2001
+From: Florian Weimer <fweimer@redhat.com>
+Date: Mon, 14 Dec 2026 16:19:37 +0100
+Subject: [PATCH] resolv: Context leak and assert after res_nsend with
+ RES_NOAAAA (bug 35149)
+
+Fixes commit f282cdbe7f436c75864e5640a409a10485e9abb2 ("resolv:
+Implement no-aaaa stub resolver option").
+
+Reviewed-by: Adhemerval Zanella  adhemerval.zanella@linaro.org
+(cherry picked from commit 10e53d4be6a8b73cc82653d69b005f6cdb9538ed)
+---
+ resolv/res_send.c          |  8 +++-----
+ resolv/tst-resolv-noaaaa.c | 17 ++++++++++++++++-
+ 2 files changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/resolv/res_send.c b/resolv/res_send.c
+index cf27fa7ad6faef03dc751efd57e7abc8abc5c106..4e39ac9d476b9ee67f8b600cfc7eb7b8c9449f03 100644
+--- a/resolv/res_send.c
++++ b/resolv/res_send.c
+@@ -440,11 +440,9 @@ context_send_common (struct resolv_context *ctx,
+     }
+ 
+   int result;
+-  if (__res_handle_no_aaaa (ctx, buf, buflen, ans, anssiz, &result))
+-    return result;
+-
+-  result = __res_context_send (ctx, buf, buflen, NULL, 0, ans, anssiz,
+-			       NULL, NULL, NULL, NULL, NULL);
++  if (!__res_handle_no_aaaa (ctx, buf, buflen, ans, anssiz, &result))
++    result = __res_context_send (ctx, buf, buflen, NULL, 0, ans, anssiz,
++				 NULL, NULL, NULL, NULL, NULL);
+   __resolv_context_put (ctx);
+   return result;
+ }
+diff --git a/resolv/tst-resolv-noaaaa.c b/resolv/tst-resolv-noaaaa.c
+index c16e47cea00cc2558049dc6fd427e251cd70d49a..edf7d405facb536fae5a26ac6a4b286d41ad8cd3 100644
+--- a/resolv/tst-resolv-noaaaa.c
++++ b/resolv/tst-resolv-noaaaa.c
+@@ -167,7 +167,22 @@ libresolv_query (unsigned int mode, const char *qname, uint16_t qtype,
+                                 NULL, 0, NULL, querybuf, sizeof (querybuf));
+         TEST_VERIFY_EXIT (ret > 0);
+         errno = saved_errno;
+-        return res_nsend (&_res, querybuf, ret, buf, buflen);
++        ret = res_nsend (&_res, querybuf, ret, buf, buflen);
++
++        /* Second resolver operation which tries to install an
++           override context.  Tests bug 35149.  */
++        unsigned int saved_queries = queries;
++        saved_errno = errno;
++        int saved_herrno = h_errno;
++        queries = 0;
++        check_hostent ("post-res_nsend verification",
++                       gethostbyname ("an1.ns2.ar1.example"),
++                       "name: an1.ns2.ar1.example\n"
++                       "address: 192.0.2.1\n");
++        h_errno = saved_herrno;
++        queries = saved_queries;
++        errno = saved_errno;
++        return ret;
+       }
+     }
+   __builtin_unreachable ();
