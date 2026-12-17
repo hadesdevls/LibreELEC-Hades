@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:18:33 +0000
+Subject: [PATCH] [Hades][HDR10+] Fit ordered anchors for a refused long curve
+
+When the closest curve is within the coding error but its anchors
+are unordered, try a constrained least-squares fit over ordered
+anchors. Select among the quantized candidates and certify the
+continuous error by subdivision of the Bernstein coefficients.
+
+Keep all previously accepted InfoFrames byte for byte and leave
+HDR10 in place when the bound cannot be certified.
+---
+ xbmc/utils/HDR10PlusVsif.h | 244 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 238 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/utils/HDR10PlusVsif.h b/xbmc/utils/HDR10PlusVsif.h
+index 8ff30adb8885251bfc5134f185528d521e5ba87c..eb59ede61eb73b4102f90421e85c7a84b3a4b401 100644
+--- a/xbmc/utils/HDR10PlusVsif.h
++++ b/xbmc/utils/HDR10PlusVsif.h
+@@ -25,6 +25,7 @@ extern "C"
+ #include <optional>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ namespace KODI
+ {
+@@ -144,6 +145,7 @@ struct Table
+ {
+   std::array<std::array<double, 11>, FIT_POINTS> basis{};
+   std::array<std::array<double, 9>, 9> lower{};
++  std::array<std::array<double, 9>, 9> gram{};
+ };
+ 
+ inline const Table& Tables()
+@@ -158,15 +160,14 @@ inline const Table& Tables()
+       for (unsigned int k = 0; k <= 10; ++k)
+         f->basis[j][k] = binomial[k] * std::pow(t, k) * std::pow(1.0 - t, 10 - k);
+     }
+-    std::array<std::array<double, 9>, 9> a{};
+     for (const auto& b : f->basis)
+       for (unsigned int i = 0; i < 9; ++i)
+         for (unsigned int k = 0; k < 9; ++k)
+-          a[i][k] += b[i + 1] * b[k + 1];
++          f->gram[i][k] += b[i + 1] * b[k + 1];
+     for (unsigned int i = 0; i < 9; ++i)
+       for (unsigned int k = 0; k <= i; ++k)
+       {
+-        double s = a[i][k];
++        double s = f->gram[i][k];
+         for (unsigned int m = 0; m < k; ++m)
+           s -= f->lower[i][m] * f->lower[k][m];
+         f->lower[i][k] = i == k ? std::sqrt(s) : s / f->lower[k][k];
+@@ -175,6 +176,217 @@ inline const Table& Tables()
+   }();
+   return *table;
+ }
++
++// A constrained least-squares fit of the nine anchors. Its first and last
++// endpoints stay fixed. Every face of the monotone interval is described by
++// contiguous groups of equal anchors, with either endpoint optionally fixed.
++// The reduced normal equations of these faces depend only on the basis.
++using Anchors = std::array<double, 9>;
++using Codes = std::array<uint8_t, 9>;
++constexpr double LAST_CODE = 1020.0 / 1023.0;
++
++struct Face
++{
++  std::array<unsigned int, 9> group{};
++  unsigned int groups{0};
++  unsigned int first{0};
++  unsigned int end{0};
++  Anchors bias{};
++  std::array<Anchors, 9> lower{};
++};
++
++inline const std::vector<Face>& Faces()
++{
++  static const std::vector<Face> faces = []
++  {
++    std::vector<Face> result;
++    const auto& gram = Tables().gram;
++    result.reserve(1024);
++    for (unsigned int mask = 0; mask < 256; ++mask)
++    {
++      Face grouping;
++      for (unsigned int i = 1; i < 9; ++i)
++        grouping.group[i] = grouping.group[i - 1] + ((mask >> (i - 1)) & 1);
++      grouping.groups = grouping.group.back() + 1;
++      for (unsigned int low = 0; low < 2; ++low)
++      {
++        for (unsigned int high = 0; high < 2; ++high)
++        {
++          if (grouping.groups < low + high)
++            continue;
++          Face f = grouping;
++          f.first = low;
++          f.end = f.groups - high;
++          std::array<Anchors, 9> reduced{};
++          for (unsigned int i = 0; i < 9; ++i)
++          {
++            const unsigned int gi = f.group[i];
++            if (gi < f.first || gi >= f.end)
++              continue;
++            for (unsigned int j = 0; j < 9; ++j)
++            {
++              const unsigned int gj = f.group[j];
++              if (gj >= f.first && gj < f.end)
++                reduced[gi - f.first][gj - f.first] += gram[i][j];
++              else if (gj >= f.end)
++                f.bias[gi - f.first] += gram[i][j] * LAST_CODE;
++            }
++          }
++          const unsigned int n = f.end - f.first;
++          bool positive = true;
++          for (unsigned int i = 0; positive && i < n; ++i)
++          {
++            for (unsigned int j = 0; j <= i; ++j)
++            {
++              double v = reduced[i][j];
++              for (unsigned int m = 0; m < j; ++m)
++                v -= f.lower[i][m] * f.lower[j][m];
++              if (i == j && !(v > 0.0))
++              {
++                positive = false;
++                break;
++              }
++              f.lower[i][j] = i == j ? std::sqrt(v) : v / f.lower[j][j];
++            }
++          }
++          if (positive)
++            result.push_back(f);
++        }
++      }
++    }
++    return result;
++  }();
++  return faces;
++}
++
++// Certify the continuous error polynomial using the convex hull property
++// of its Bernstein coefficients. Subdivide where the control polygon is
++// wider than the bound. If the bound is not proved, discard the curve.
++inline bool ErrorBound(const std::array<double, 17>& error, unsigned int degree,
++                       unsigned int depth)
++{
++  constexpr double limit = FIT_MAX_ERROR - 1e-10;
++  bool within = true;
++  for (unsigned int i = 0; i <= degree; ++i)
++    within = within && std::abs(error[i]) <= limit;
++  if (within)
++    return true;
++  if (!depth || std::abs(error[0]) > limit || std::abs(error[degree]) > limit)
++    return false;
++
++  auto row = error;
++  std::array<double, 17> left{}, right{};
++  left[0] = row[0];
++  right[degree] = row[degree];
++  for (unsigned int level = 1; level <= degree; ++level)
++  {
++    for (unsigned int i = 0; i <= degree - level; ++i)
++      row[i] = (row[i] + row[i + 1]) * 0.5;
++    left[level] = row[0];
++    right[degree - level] = row[degree - level];
++  }
++  return ErrorBound(left, degree, depth - 1) && ErrorBound(right, degree, depth - 1);
++}
++
++inline bool CertifiedError(const std::array<double, 17>& original, unsigned int count,
++                           const Codes& codes)
++{
++  std::array<double, 17> sent{};
++  for (unsigned int i = 0; i < 9; ++i)
++    sent[i + 1] = codes[i] * 4.0 / 1023.0;
++  sent[10] = 1.0;
++  const unsigned int degree = count + 1;
++  // Degree elevation preserves the sent curve, so the difference is a
++  // Bernstein polynomial of the same degree as the original.
++  for (unsigned int d = 10; d < degree; ++d)
++  {
++    sent[d + 1] = sent[d];
++    for (unsigned int i = d; i > 0; --i)
++      sent[i] = (i * sent[i - 1] + (d + 1 - i) * sent[i]) / (d + 1);
++  }
++  for (unsigned int i = 0; i <= degree; ++i)
++    sent[i] -= original[i];
++  return ErrorBound(sent, degree, 12);
++}
++
++inline std::optional<Codes> MonotoneNine(const AVHDRPlusColorTransformParams& w,
++                                        const Anchors& rhs)
++{
++  const unsigned int count = w.num_bezier_curve_anchors;
++  if (count <= 9 || count > 15)
++    return std::nullopt;
++  std::array<double, 17> original{};
++  for (unsigned int i = 0; i < count; ++i)
++  {
++    original[i + 1] = static_cast<double>(Coded(w.bezier_curve_anchors[i], 1023)) / 1023.0;
++    if (original[i + 1] < original[i] || original[i + 1] > 1.0)
++      return std::nullopt;
++  }
++  original[count + 1] = 1.0;
++
++  const auto& gram = Tables().gram;
++  std::optional<Codes> best;
++  double bestScore = 0.0;
++  for (const Face& face : Faces())
++  {
++    const unsigned int n = face.end - face.first;
++    Anchors y{};
++    for (unsigned int i = 0; i < 9; ++i)
++      if (face.group[i] >= face.first && face.group[i] < face.end)
++        y[face.group[i] - face.first] += rhs[i];
++    for (unsigned int i = 0; i < n; ++i)
++    {
++      double v = y[i] - face.bias[i];
++      for (unsigned int j = 0; j < i; ++j)
++        v -= face.lower[i][j] * y[j];
++      y[i] = v / face.lower[i][i];
++    }
++    for (unsigned int i = n; i-- > 0;)
++    {
++      double v = y[i];
++      for (unsigned int j = i + 1; j < n; ++j)
++        v -= face.lower[j][i] * y[j];
++      y[i] = v / face.lower[i][i];
++    }
++
++    double previous = 0.0;
++    Anchors sent{};
++    Codes codes{};
++    bool feasible = true;
++    for (unsigned int i = 0; i < 9; ++i)
++    {
++      const unsigned int g = face.group[i];
++      const double value = g < face.first ? 0.0 : g >= face.end ? LAST_CODE : y[g - face.first];
++      if (!std::isfinite(value) || value < previous - 1e-10 || value > LAST_CODE + 1e-10)
++      {
++        feasible = false;
++        break;
++      }
++      previous = std::clamp(value, 0.0, LAST_CODE);
++      codes[i] = static_cast<uint8_t>(std::lround(previous * 1023.0 / 4.0));
++      sent[i] = codes[i] * 4.0 / 1023.0;
++    }
++    if (!feasible || !std::is_sorted(codes.begin(), codes.end()) || (best && *best == codes))
++      continue;
++
++    // Compare the quantized candidates, not the fitted real-valued anchors.
++    // The constant of the least-squares objective is common to all faces.
++    double score = 0.0;
++    for (unsigned int i = 0; i < 9; ++i)
++    {
++      double v = -2.0 * rhs[i];
++      for (unsigned int j = 0; j < 9; ++j)
++        v += gram[i][j] * sent[j];
++      score += sent[i] * v;
++    }
++    if ((!best || score < bestScore) && CertifiedError(original, count, codes))
++    {
++      best = codes;
++      bestScore = score;
++    }
++  }
++  return best;
++}
+ } // namespace FIT
+ 
+ /*!
+@@ -200,8 +412,11 @@ inline const Table& Tables()
+  * \return their codes, PB18..PB26; nothing where the curve of nine is not sent
+  */
+ inline std::optional<std::array<uint8_t, 9>> FitNineAnchors(const AVHDRPlusColorTransformParams& w,
+-                                                            const char** why)
++                                                            const char** why,
++                                                            std::optional<FIT::Anchors>* refit = nullptr)
+ {
++  if (refit)
++    refit->reset();
+   const unsigned int count = w.num_bezier_curve_anchors;
+   if (count > 15)
+   {
+@@ -293,6 +508,12 @@ inline std::optional<std::array<uint8_t, 9>> FitNineAnchors(const AVHDRPlusColor
+     {
+       *why = "a tone curve of more Bezier curve anchors than the nine its InfoFrame carries, whose "
+              "closest curve of nine has anchors that go down";
++      if (refit)
++      {
++        FIT::Anchors right{};
++        std::copy_n(rhs, 9, right.begin());
++        *refit = right;
++      }
+       return std::nullopt;
+     }
+   }
+@@ -330,7 +551,9 @@ inline std::optional<std::array<uint8_t, 9>> FitNineAnchors(const AVHDRPlusColor
+  * values would go out in the places of others. A tone curve of more than nine Bezier curve
+  * anchors (SMPTE ST 2094-40 allows 15 in application version 0), as PB18..PB26 hold nine, goes
+  * out as the curve of nine closest to it, where that one is as close to it as the InfoFrame
+- * brings any curve (FitNineAnchors()); otherwise nothing: the first nine of more are the anchors
++ * brings any curve (FitNineAnchors()). If only its anchor order is wrong, try a constrained
++ * fit with ordered anchors and a certified continuous error bound (FIT::MonotoneNine());
++ * otherwise nothing: the first nine of more are the anchors
+  * of another curve, of a lower order, whose every point is weighted otherwise (the display gets
+  * plain HDR10 instead, and the player maps the whole curve itself where it maps the picture).
+  * why (may be nullptr): then why, a fixed text for the log; else nullptr.
+@@ -365,7 +588,16 @@ inline std::optional<Payload> MakeVsif(const AVDynamicHDRPlus& m, const char** w
+   std::optional<std::array<uint8_t, 9>> fitted;
+   if (w.tone_mapping_flag && w.num_bezier_curve_anchors > 9)
+   {
+-    fitted = FitNineAnchors(w, why);
++    std::optional<FIT::Anchors> refit;
++    fitted = FitNineAnchors(w, why, &refit);
++    // Only try the constrained fit when the closest curve was accurate and
++    // increasing, but its individual anchors were not ordered.
++    if (!fitted && refit)
++    {
++      fitted = FIT::MonotoneNine(w, *refit);
++      if (fitted)
++        *why = nullptr;
++    }
+     if (!fitted)
+       return std::nullopt;
+   }

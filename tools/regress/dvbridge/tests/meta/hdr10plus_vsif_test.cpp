@@ -181,6 +181,102 @@ static int Below(uint64_t n)
   return static_cast<int>(Next() % n);
 }
 
+static double CurveError(const AVDynamicHDRPlus& m, const Payload& payload)
+{
+  const auto& w = m.params[0];
+  const auto evaluate = [](std::array<double, 17> a, unsigned int degree, double x)
+  {
+    for (unsigned int n = degree; n > 0; --n)
+      for (unsigned int i = 0; i < n; ++i)
+        a[i] += x * (a[i + 1] - a[i]);
+    return a[0];
+  };
+  std::array<double, 17> original{}, sent{};
+  const unsigned int degree = w.num_bezier_curve_anchors + 1;
+  for (unsigned int i = 1; i < degree; ++i)
+    original[i] = KODI::UTILS::HDR10PLUS::Coded(w.bezier_curve_anchors[i - 1], 1023) / 1023.0;
+  original[degree] = sent[10] = 1.0;
+  for (unsigned int i = 1; i <= 9; ++i)
+    sent[i] = payload[16 + i] * 4.0 / 1023.0;
+  double worst = 0.0;
+  for (unsigned int j = 0; j <= 4096; ++j)
+  {
+    const double x = static_cast<double>(j) / 4096;
+    worst = std::max(worst, std::abs(evaluate(original, degree, x) - evaluate(sent, 10, x)));
+  }
+  return worst;
+}
+
+static void ConstrainedCurves()
+{
+  using namespace KODI::UTILS::HDR10PLUS;
+  int kept = 0, keptSame = 0, recovered = 0, invalid = 0;
+  double worst = 0.0;
+  uint32_t seed = 0x59445348;
+  for (unsigned int count = 10; count <= 15; ++count)
+  {
+    for (unsigned int n = 0; n < 112; ++n)
+    {
+      std::vector<int> anchors;
+      if (n < 64)
+      {
+        const double power = 0.18 + n * 0.065;
+        for (unsigned int i = 1; i <= count; ++i)
+        {
+          const double t = static_cast<double>(i) / (count + 1);
+          const double v = n % 2 ? 1.0 - std::pow(1.0 - t, power) : std::pow(t, power);
+          anchors.push_back(std::lround(v * 1023.0));
+        }
+      }
+      else
+      {
+        for (unsigned int i = 0; i < count; ++i)
+        {
+          seed = seed * 1664525u + 1013904223u;
+          anchors.push_back((seed >> 16) & 1023);
+        }
+        if (n % 4)
+          std::sort(anchors.begin(), anchors.end());
+      }
+      const auto m = ::Curve(anchors);
+      const char* oldWhy = nullptr;
+      const auto before = FitNineAnchors(m.params[0], &oldWhy);
+      const char* why = nullptr;
+      const auto after = Make(m, &why);
+      if (before)
+      {
+        ++kept;
+        if (after && !why && std::equal(before->begin(), before->end(), after->begin() + 17))
+          ++keptSame;
+      }
+      else if (after)
+      {
+        ++recovered;
+        const double error = CurveError(m, *after);
+        worst = std::max(worst, error);
+        if (why || !oldWhy || !std::strstr(oldWhy, "has anchors that go down") ||
+            !std::is_sorted(after->begin() + 17, after->begin() + 26) ||
+            error > 3.0 / 1023.0)
+          ++invalid;
+      }
+    }
+  }
+  Check(kept > 0 && keptSame == kept,
+        "all " + std::to_string(kept) + " long curves accepted before retain the nine codes");
+  Check(recovered > 0, "the constrained fit recovers " + std::to_string(recovered) + " previously refused curves");
+  char text[160];
+  std::snprintf(text, sizeof(text), "constrained curves: %d invalid, worst measured error %.6f/1023",
+                invalid, worst * 1023.0);
+  Check(invalid == 0 && worst <= 3.0 / 1023.0,
+        text);
+
+  std::array<double, 17> step{};
+  for (unsigned int i = 8; i <= 16; ++i)
+    step[i] = 1.0;
+  const FIT::Codes linear{26, 51, 77, 102, 128, 153, 179, 205, 230};
+  Check(!FIT::CertifiedError(step, 15, linear), "the continuous error bound refuses a distant curve");
+}
+
 int main()
 {
   setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -322,10 +418,22 @@ int main()
     for (const auto& c : refused)
     {
       why = nullptr;
-      const auto p = Make(Curve(c.anchors), &why);
-      Check(!p && why && std::strstr(why, "Bezier curve anchors") && std::strstr(why, c.reason),
-            std::string(c.what) + " (" + List(c.anchors) + "): no InfoFrame, as its curve of nine " + c.reason +
-                "; why: " + (why ? why : "(none)"));
+      const auto m = Curve(c.anchors);
+      const bool orderOnly = std::strcmp(c.reason, "has anchors that go down") == 0;
+      const bool none = orderOnly
+          ? !KODI::UTILS::HDR10PLUS::FitNineAnchors(m.params[0], &why)
+          : !Make(m, &why);
+      Check(none && why && std::strstr(why, "Bezier curve anchors") && std::strstr(why, c.reason),
+            std::string(c.what) + " (" + List(c.anchors) + "): the unrestricted fit refuses it, as its "
+                "curve of nine " + c.reason + "; why: " + (why ? why : "(none)"));
+      if (orderOnly)
+      {
+        why = nullptr;
+        const auto p = Make(m, &why);
+        Check(p && !why && std::is_sorted(p->begin() + 17, p->begin() + 26) &&
+                  CurveError(m, *p) <= 3.0 / 1023.0,
+              "the steep curve is sent with ordered anchors and its error within 3/1023");
+      }
     }
     // more anchors than ST 2094-40 allows: none, and nothing read past the 15 of the metadata
     AVDynamicHDRPlus many = Curve(fifteen);
@@ -402,6 +510,8 @@ int main()
     const auto flat = Make(m);
     Check(flat && KODI::UTILS::HDR10PLUS::Describe(*flat).anchors == 0, "no tone curve (its anchors not used): the InfoFrame, with none");
   }
+
+  ConstrainedCurves();
 
   // ---------------------------------------------------------------- the log, once a stream
   {
