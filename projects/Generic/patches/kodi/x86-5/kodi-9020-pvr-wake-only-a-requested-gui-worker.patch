@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:10:03 +0000
+Subject: [PATCH] [PVR] Wake only a requested GUI worker
+
+A wake notification also reaches a stopped manager. Starting its GUI
+worker in that case leaves nobody to join it before the manager
+clears its data. Keep the manager's request across sleep and serialize
+it with stop and wake. Keep references while making the power calls.
+
+Publish the application stop flag to the worker and other readers
+before tearing down the services that they use.
+---
+ xbmc/application/Application.h         |  2 +-
+ xbmc/pvr/PVRManager.cpp                | 20 ++++++++++++++++----
+ xbmc/pvr/PVRManager.h                  |  2 ++
+ xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp | 24 +++++++++++++++++++++---
+ xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h   |  7 +++++++
+ 5 files changed, 47 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/application/Application.h b/xbmc/application/Application.h
+index aedad86b4e6f685f0c81eec45355b18106b9fffd..df9bc6e9d60c85dbab4dda65cbeced47d2ed4ae6 100644
+--- a/xbmc/application/Application.h
++++ b/xbmc/application/Application.h
+@@ -307,7 +307,7 @@ protected:
+       m_incompatibleAddons; /*!< Result of addon migration (incompatible addon infos) */
+ 
+ public:
+-  bool m_bStop{false};
++  std::atomic<bool> m_bStop{false};
+   bool m_AppFocused{true};
+ 
+ private:
+diff --git a/xbmc/pvr/PVRManager.cpp b/xbmc/pvr/PVRManager.cpp
+index bd587bb82838d1f9d9f71c974abdff2f607f8756..0f8bb30ac962c2d7e6bf1b2730f9e0c1fa47438c 100644
+--- a/xbmc/pvr/PVRManager.cpp
++++ b/xbmc/pvr/PVRManager.cpp
+@@ -629,6 +629,14 @@ bool CPVRManager::SetWakeupCommand() const
+   return false;
+ }
+ 
++std::shared_ptr<CPVRGUIInfo> CPVRManager::GUIInfo() const
++{
++  // A client restart can replace the worker. Take a reference here,
++  // then release the manager lock before waiting for the worker.
++  std::unique_lock lock(m_critSection);
++  return m_guiInfo;
++}
++
+ void CPVRManager::OnSleep()
+ {
+   PublishEvent(PVREvent::SystemSleep);
+@@ -643,18 +651,22 @@ void CPVRManager::OnSleep()
+   if (IsRunning() && !m_sleepConfirmedEvent.Wait(5s))
+     CLog::LogFC(LOGWARNING, LOGPVR, "Timeout waiting for sleep confirmed event");
+ 
+-  m_guiInfo->OnSleep();
++  if (const auto info = GUIInfo())
++    info->OnSleep();
+   m_epgContainer->OnSleep();
+-  m_timers->OnSleep();
++  if (const auto timers = Timers())
++    timers->OnSleep();
+   m_addons->OnSleep();
+ }
+ 
+ void CPVRManager::OnWake()
+ {
+   m_addons->OnWake();
+-  m_timers->OnWake();
++  if (const auto timers = Timers())
++    timers->OnWake();
+   m_epgContainer->OnWake();
+-  m_guiInfo->OnWake();
++  if (const auto info = GUIInfo())
++    info->OnWake();
+ 
+   CPowerState::OnWake();
+   m_wakeEvent.Set(); // wake the worker thread
+diff --git a/xbmc/pvr/PVRManager.h b/xbmc/pvr/PVRManager.h
+index 7731ad16a1ea509c2ae709e4fa6e269785a60f9c..6d0b66589151e0aee159e473207f4cc97902c227 100644
+--- a/xbmc/pvr/PVRManager.h
++++ b/xbmc/pvr/PVRManager.h
+@@ -413,6 +413,8 @@ private:
+    */
+   void ResetProperties();
+ 
++  std::shared_ptr<CPVRGUIInfo> GUIInfo() const;
++
+   /*!
+    * @brief Destroy PVRManager's objects.
+    */
+diff --git a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+index d18622b9b5897447e7af53c17d583e5f16d541bf..682e388fe9a8795b06b000f5c411e5c24f31ad80 100644
+--- a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
++++ b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+@@ -133,7 +133,15 @@ void CPVRGUIInfo::ClearDescrambleInfo(CPVRDescrambleInfo& descrambleInfo) const
+ 
+ void CPVRGUIInfo::Start()
+ {
+-  Stop();
++  std::lock_guard lock(m_lifecycleMutex);
++  m_runRequested = true;
++  if (IsAwake())
++    StartThread();
++}
++
++void CPVRGUIInfo::StartThread()
++{
++  StopThread();
+   ResetProperties();
+   Create();
+   SetPriority(ThreadPriority::BELOW_NORMAL);
+@@ -141,19 +149,29 @@ void CPVRGUIInfo::Start()
+ 
+ void CPVRGUIInfo::Stop()
+ {
++  std::lock_guard lock(m_lifecycleMutex);
++  m_runRequested = false;
+   StopThread();
+ }
+ 
+ void CPVRGUIInfo::OnSleep()
+ {
++  std::lock_guard lock(m_lifecycleMutex);
+   CPowerState::OnSleep();
+-  Stop();
++  StopThread();
+ }
+ 
+ void CPVRGUIInfo::OnWake()
+ {
++  std::lock_guard lock(m_lifecycleMutex);
++  if (IsAwake())
++    return;
++
+   CPowerState::OnWake();
+-  Start();
++  // A wake notification also reaches managers without a TV client.
++  // Only the manager can request a worker and guarantee it will join it.
++  if (m_runRequested)
++    StartThread();
+ }
+ 
+ void CPVRGUIInfo::Process()
+diff --git a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h
+index ee9a880d075c31cbed3dca3067c1e864d86b3180..e8a304f735f578c2c38ab00924f85177fd92b091 100644
+--- a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h
++++ b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h
+@@ -22,6 +22,7 @@
+ #include <atomic>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <tuple>
+ #include <vector>
+@@ -81,6 +82,7 @@ public:
+                const KODI::GUILIB::GUIINFO::CGUIInfo& info) const override;
+ 
+ private:
++  void StartThread();
+   void ResetProperties();
+   void ClearQualityInfo(CPVRSignalStatus& qualityInfo) const;
+   void ClearDescrambleInfo(CPVRDescrambleInfo& descrambleInfo) const;
+@@ -221,6 +223,11 @@ private:
+ 
+   mutable std::map<PlayableCacheKey, PlayableCacheEntry> m_playableCache;
+ 
++  // Only the manager and the power callbacks take this lock. The
++  // worker must be able to finish without it while a caller joins it.
++  std::mutex m_lifecycleMutex;
++  bool m_runRequested{false};
++
+   mutable CCriticalSection m_critSection;
+ 
+   /**
