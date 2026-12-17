@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <vector>
+#include <string_view>
 
 using namespace DVBRIDGE;
 
@@ -56,6 +57,86 @@ static bool Model(bool fixed, const ModeTraits& set, const std::vector<ModeTrait
       return false; // the size alone changes
   return true;
 }
+
+#ifndef OLD_RULE
+// The former implementation evaluated the connector list before every call.
+// The model below deliberately retains its precedence and its eager form.
+static const char* ReasonBefore(bool any, bool fixed, bool have, double rate, bool transport,
+                                bool interlaced, TransportModes offered)
+{
+  const bool now = have && transport;
+  if (!now && offered == TransportModes::NONE)
+    return "nomode";
+  if (any)
+    return "";
+  if (have && RefreshRateKeepsOrdinary(fixed, rate, interlaced))
+    return "refresh";
+  if (!now)
+    return have && offered == TransportModes::OTHER_RATES ? "noratemode" : "mode";
+  return "";
+}
+
+static int LazyModeChecks(const std::vector<double>& rates)
+{
+  size_t cases = 0, wrong = 0, eagerScans = 0, lazyScans = 0;
+  std::vector<std::vector<ModeTraits>> lists{
+      {}, {{3840, 2160, 24.0, false}}, {{3840, 2160, 60.0, false}}};
+  for (const double rate : rates)
+    lists.push_back({{1920, 1080, rate, false}, {3840, 2160, rate, false}});
+  std::vector<ModeTraits> longList;
+  for (int i = 0; i < 2048; ++i)
+    longList.push_back({1920 + i % 16, 1080, rates[i % rates.size()], i % 2 != 0});
+  longList.push_back({3840, 2160, 25.0, false});
+  lists.push_back(longList);
+
+  for (const auto& list : lists)
+    for (const double rate : rates)
+      for (const bool any : {false, true})
+        for (const bool fixed : {false, true})
+          for (const bool have : {false, true})
+            for (const bool transport : {false, true})
+              for (const bool interlaced : {false, true})
+              {
+                const auto offered = TransportModesOf(list, rate);
+                eagerScans += 2 * list.size();
+                int calls = 0;
+                const auto getModes = [&] {
+                  ++calls;
+                  lazyScans += list.size();
+                  return TransportModesOf(list, rate);
+                };
+                const char* before = ReasonBefore(any, fixed, have, rate, transport, interlaced, offered);
+#ifdef EAGER_MODES
+                const char* after = ModeReason(any, fixed, have, rate, transport, interlaced, getModes());
+#else
+                const char* after = ModeReason(any, fixed, have, rate, transport, interlaced, getModes);
+#endif
+                wrong += std::string_view(before) != after;
+                wrong += calls != (have && transport ? 0 : 1);
+                const bool keptBefore = fixed && !transport && !interlaced &&
+                    (RefreshRateKeepsOrdinary(fixed, rate, interlaced) ||
+                     offered != TransportModes::AT_RATE);
+                calls = 0;
+#ifdef EAGER_MODES
+                const bool keptAfter = RefreshRateKeepsFromTransport(fixed, rate, transport, interlaced, getModes());
+#else
+                const bool keptAfter = RefreshRateKeepsFromTransport(fixed, rate, transport, interlaced, getModes);
+#endif
+                wrong += keptBefore != keptAfter;
+                wrong += calls != (fixed && !transport && !interlaced &&
+                    !RefreshRateKeepsOrdinary(fixed, rate, interlaced) ? 1 : 0);
+                ++cases;
+              }
+  std::printf("MODE-LAZY: %zu cases, %zu old mode reads, %zu new mode reads, %zu differences or unexpected calls\n",
+              cases, eagerScans, lazyScans, wrong);
+  if (wrong || lazyScans >= eagerScans)
+  {
+    std::printf("MODE-LAZY WRONG: the decisions or required reads changed\n");
+    return 1;
+  }
+  return 0;
+}
+#endif
 
 int main()
 {
@@ -105,6 +186,10 @@ int main()
   std::printf("REACHABLE-TEST: %d cases (%d kept from native output, %d of them at a rate of the "
               "transport that the output has no transport mode at), %d wrong\n", cases, blocked,
               otherRates, wrong);
+#ifndef OLD_RULE
+  if (LazyModeChecks(std::vector<double>(std::begin(rates), std::end(rates))))
+    return 1;
+#endif
   return wrong ? 1 : 0;
 }
 

@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:03:48 +0000
+Subject: [PATCH] [Hades][windowing] Read the DV modes only when needed
+
+The connector's mode list is rebuilt even when the selected mode
+or the refresh settings already determine the answer. Defer the
+lookup until the policy needs it, preserving the precedence of the
+mode reasons and the refresh-rate rules.
+---
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        | 41 +++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  7 +++-
+ 2 files changed, 39 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 3023997727f6a11254fd2fa43c92c4a1b3d073df..eb860fc923d21c6f04e37f65d34bbf72d2d57cd4 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -325,33 +325,48 @@ constexpr NativeState NativeStateOf(bool turnedOff, bool disabled, bool edidUnre
+  *        told to add-ons): only an output that offers no transport mode stands in the way then
+  * \param refreshFixed the refresh rate is not adjusted to the video
+  * \param haveMode, modeRate, modeIsTransport, modeInterlacedOr3D the mode that is set
+- * \param offered what the modes of the output offer at the rate of that mode (TransportModesOf())
++ * \param offered a callable returning what the modes of the output offer at that rate
++ *        (TransportModesOf()), consulted only if the mode set does not carry native output
+  *
+  * Codes: nomode (no mode of the output carries native output), refresh (the refresh rate is fixed
+  * at one that native output does not go to), noratemode (the mode is not a transport mode, and the
+  * output has none at its refresh rate: Dolby Vision never takes another refresh rate than the one
+  * the video gets), mode (the mode is not a transport mode).
+  */
++template<class Offered>
+ inline const char* ModeReason(bool anyMode,
+                               bool refreshFixed,
+                               bool haveMode,
+                               double modeRate,
+                               bool modeIsTransport,
+                               bool modeInterlacedOr3D,
+-                              TransportModes offered)
++                              Offered offered)
+ {
+   const bool transportNow = haveMode && modeIsTransport;
+-  if (!transportNow && offered == TransportModes::NONE)
++  const TransportModes modes = transportNow ? TransportModes::AT_RATE : offered();
++  if (!transportNow && modes == TransportModes::NONE)
+     return "nomode";
+   if (anyMode)
+     return "";
+   if (haveMode && RefreshRateKeepsOrdinary(refreshFixed, modeRate, modeInterlacedOr3D))
+     return "refresh";
+   if (!transportNow)
+-    return haveMode && offered == TransportModes::OTHER_RATES ? "noratemode" : "mode";
++    return haveMode && modes == TransportModes::OTHER_RATES ? "noratemode" : "mode";
+   return "";
+ }
+ 
++inline const char* ModeReason(bool anyMode,
++                              bool refreshFixed,
++                              bool haveMode,
++                              double modeRate,
++                              bool modeIsTransport,
++                              bool modeInterlacedOr3D,
++                              TransportModes offered)
++{
++  return ModeReason(anyMode, refreshFixed, haveMode, modeRate, modeIsTransport,
++                    modeInterlacedOr3D, [offered] { return offered; });
++}
++
+ /*!
+  * \brief Hades: whether the refresh rate, kept where it is set (it is not adjusted to the video),
+  *        keeps every video from native output: it is none of the transport's ("refresh" in
+@@ -362,18 +377,30 @@ inline const char* ModeReason(bool anyMode,
+  *        anyMode): the Dolby Vision that add-ons are told of (NativeDVOutputReachable()). A mode
+  *        that carries native output, and an interlaced or 3D one (left out as in
+  *        RefreshRateKeepsOrdinary()), keep nothing.
+- * \param offered what the modes of the output offer at the rate of the mode (TransportModesOf())
++ * \param offered a callable returning what the modes of the output offer at that rate
++ *        (TransportModesOf()), only if the other conditions do not decide
+  */
++template<class Offered>
+ inline bool RefreshRateKeepsFromTransport(bool refreshFixed,
+                                           double modeRate,
+                                           bool modeIsTransport,
+                                           bool modeInterlacedOr3D,
+-                                          TransportModes offered)
++                                          Offered offered)
+ {
+   if (!refreshFixed || modeIsTransport || modeInterlacedOr3D)
+     return false;
+   return RefreshRateKeepsOrdinary(refreshFixed, modeRate, modeInterlacedOr3D) ||
+-         offered != TransportModes::AT_RATE;
++         offered() != TransportModes::AT_RATE;
++}
++
++inline bool RefreshRateKeepsFromTransport(bool refreshFixed,
++                                          double modeRate,
++                                          bool modeIsTransport,
++                                          bool modeInterlacedOr3D,
++                                          TransportModes offered)
++{
++  return RefreshRateKeepsFromTransport(refreshFixed, modeRate, modeIsTransport, modeInterlacedOr3D,
++                                      [offered] { return offered; });
+ }
+ 
+ // Above 30 Hz, the transport needs a display that takes Dolby Vision at 2160p60 (VICs 96 and 97):
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index a50ec859d3bc4c50e9085d86c1e8ad0802dcf73c..2135bb02141a358213f543b08b60817c7322e344 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2264,7 +2264,9 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+   else if (const char* modeCode = DVBRIDGE::ModeReason(
+                anyMode, RefreshRateFixed(), mode != nullptr, mode ? ModeRate(*mode) : 0.0,
+                mode && IsDVTransportMode(*mode), mode && DVModeInterlacedOr3D(*mode),
+-               OfferedDVTransportModes(*connector, mode ? ModeRate(*mode) : 0.0));
++               [connector, mode] {
++                 return OfferedDVTransportModes(*connector, mode ? ModeRate(*mode) : 0.0);
++               });
+            *modeCode)
+   {
+     code = modeCode;
+@@ -2366,7 +2368,8 @@ bool CWinSystemGbm::NativeDVOutputReachable() const
+   return !(connector && mode &&
+            DVBRIDGE::RefreshRateKeepsFromTransport(
+                RefreshRateFixed(), ModeRate(*mode), IsDVTransportMode(*mode),
+-               DVModeInterlacedOr3D(*mode), OfferedDVTransportModes(*connector, ModeRate(*mode))));
++               DVModeInterlacedOr3D(*mode),
++               [connector, mode] { return OfferedDVTransportModes(*connector, ModeRate(*mode)); }));
+ }
+ 
+ bool CWinSystemGbm::DVTurnedOff() const

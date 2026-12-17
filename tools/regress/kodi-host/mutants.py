@@ -230,7 +230,7 @@ MUTANTS = [
                                       '  if (modeIsTransport || modeInterlacedOr3D)\n    return false;')],
       {'reachable': 6}),
     m('reachable-offered-ignored', P, [('  return RefreshRateKeepsOrdinary(refreshFixed, modeRate, modeInterlacedOr3D) ||\n'
-                                        '         offered != TransportModes::AT_RATE;',
+                                        '         offered() != TransportModes::AT_RATE;',
                                         '  return RefreshRateKeepsOrdinary(refreshFixed, modeRate, modeInterlacedOr3D);')],
       {'reachable': 6}),
     m('gap-shows-mapped-base', P, [('  return baseIsPicture && pq && bt2020 && (!mapped || baseMapped);',

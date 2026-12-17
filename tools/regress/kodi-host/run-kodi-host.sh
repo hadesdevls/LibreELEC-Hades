@@ -567,6 +567,7 @@ build() {
       dvconvert|gap_policy|dualhdr) $CXX ${WERR:-} $SAN -I $K/$VP $S/policy/${t}_test.cpp -o $D/t ;;
       reachable) $CXX ${WERR:-} $SAN -I $K/$VP $S/policy/reachable_test.cpp -o $D/t ;;
       reachable-old-rule) $CXX $SAN -DOLD_RULE -I $K/$VP $S/policy/reachable_test.cpp -o $D/t ;;
+      reachable-eager) $CXX $SAN -DEAGER_MODES -I $K/$VP $S/policy/reachable_test.cpp -o $D/t ;;
       anyhz) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/policy/anyhz_test.cpp -o $D/t ;;
       hdr10tunnel) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/policy/hdr10tunnel_test.cpp -o $D/t ;;
       strings) cp $S/policy/projector_strings.py $D/t ;;
@@ -1454,6 +1455,7 @@ fail_re() {
     jobmanager|jobmanager-tsan) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     largetexture|largetexture-tsan) echo '^FAIL: ' ;;
     widths) echo 'OVER' ;;
+    reachable-eager) echo '^MODE-LAZY WRONG:' ;;
     reachable*) echo '^WRONG' ;;
     *) echo '^FAIL' ;;
   esac
@@ -1562,6 +1564,7 @@ stage_policy() {
   check p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy gap_src dualhdr anyhz strings \
     widths hdr10tunnel
   must_fail reachable-old-rule 6
+  must_fail reachable-eager 1
   mutants p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy gap_src dualhdr anyhz \
     strings widths hdr10tunnel
   mutants_clean
