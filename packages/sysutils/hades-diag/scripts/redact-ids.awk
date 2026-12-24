@@ -37,6 +37,11 @@
 #     is often named after its owner, and the folder of a film after the film (mpaths()). So are the share of
 #     a drive in the configuration of Samba ("[<name>]" over "path = /media/<name>", smbsec()) and the folder
 #     of a profile of Kodi (profiles/<name>, profiles()).
+#   - Names that nothing in their form tells, by the words around them (said()): a computer that is not found, a
+#     client of the event server, a profile of Kodi, who tried to come in over SSH, a path of an NFS share with no
+#     address; the title of a film and a search in the JSON or the Python of an add-on (titles()); a share that is
+#     mounted, with its user and domain (netmount(), [user-...]); the serial number of a disk in /dev/disk/by-id
+#     (byid()); and the user of an account, a torrent and a place on the map (rest()).
 # What stays, because it says what the machine is and not whose: makes and models, the names that devices
 # and drivers give themselves, public server names, ports, prefix lengths, and the time zone.
 # Variables: KEYFILE (its first line is the secret; without it a marker has no second part), TMP (a file
@@ -83,7 +88,7 @@ BEGIN {
 	for (i in T) SUBX[T[i]] = 1
 	split("en eng es spa fr fre fra de ger deu it ita pt por pb nl dut nld sv swe no nor nb nob da dan fi fin pl pol ru rus ja jpn zh chi zho ko kor ar ara he heb hu hun cs cze ces el gre ell tr tur ro rum ron hi hin th tha vi vie id ind ms may msa uk ukr bg bul hr hrv sr srp sk slo slk sl slv et est lv lav lt lit fa per fas ca cat eu baq eus gl glg is ice isl und forced sdh cc default", T, " ")
 	for (i in T) LANG[T[i]] = 1
-	split("lan-ip linklocal-ip cgnat-ip ip ip6 ula-ip6 linklocal-ip6 mac uuid serial ssid ssh-key lan-name bt-name volume share name", T, " ")
+	split("lan-ip linklocal-ip cgnat-ip ip ip6 ula-ip6 linklocal-ip6 mac uuid serial ssid ssh-key lan-name bt-name volume share name user", T, " ")
 	for (i in T) MKCLS[T[i]] = 1
 	split("hostname randomart redacted redacted-long redacted-line email", T, " ")
 	for (i in T) MKWORD[T[i]] = 1
@@ -93,6 +98,7 @@ BEGIN {
 	split("arch audio black bluetooth cinema client computer control daemon data default delta desktop display empty ethernet false family game generic hades home host htpc input intel kernel kodi libreelec linux local localhost machine main master media monitor multimedia network node none null nvidia output player plex public radeon remote root router samsung screen server service share sound storage stream system test titan true unknown user video white wifi windows xbmc", T, " ")
 	for (i in T) HOSTKEEP[T[i]] = 1
 	HOSTWORD = hostname_word(HOST)
+	phrases()
 	# (the digests: made in batches where markers can wait for them, and kept across the files of one run)
 	DEFER = (MODE == "log" || MODE == ""); NQ = 0; NBUF = 0; PHN = 0; NDP = 0
 	if (DGFILE != "" && KEY != "") dgload()
@@ -1249,7 +1255,204 @@ function gkey(v,   out, i, c, d) {
 }
 
 # ---- one line
-function ids(s) {
+# ---- Hades: names that a line gives by the words before and after them, where nothing of their form tells them from
+# any other word: the lines of Kodi and of sshd that write the name of a computer, of a profile, of a user or of a
+# client of the event server. PHB: the words before, PHE: the byte (or the words) that end the name ("" for the end of
+# the line), PHC: its class ("rel": a path of an NFS share that starts at the share). Each is looked for with index(),
+# once in a line, and only in a line that has one of the words that all of them share (said()).
+function phrase(b, e, c) { PHB[++NPH] = b; PHE[NPH] = e; PHC[NPH] = c }
+function phrases() {
+	phrase("Unable to lookup host: '", "'", "lan-name")
+	phrase("Could not resolve hostname ", " ", "lan-name")
+	phrase("Failed to resolve service '", "'", "name")
+	phrase("ES: Incoming connection from ", "", "name")
+	phrase("ES: Client ", " from ", "name")
+	phrase("WakeOnAccess [", "] ", "lan-name")
+	phrase("triggered by accessing : ", "", "lan-name")
+	phrase("failed to bring up [", "] ", "lan-name")
+	phrase("entry for host '", "'", "lan-name")
+	phrase("  HostName : ", "", "lan-name")
+	phrase("Registering upnp_map entry [", " : ", "name")
+	phrase("settings for profile \"", "\"", "name")
+	phrase("databases for profile \"", "\"", "name")
+	phrase("language for profile \"", "\"", "name")
+	phrase("nfs: server ", " ", "lan-name")
+	phrase("nvalid user ", " ", "user")
+	phrase("CSubtitleSpeechSync: \"", "\"", "file")
+	phrase(" lines of \"", "\" to match", "file")
+	phrase("Failed to mount nfs share: ", " (", "rel")
+	phrase("NFS: Bad URL : '", "'", "rel")
+	phrase("Unable to open file: '", "' error", "rel")
+	phrase("Unable to open file : '", "' error", "rel")
+	phrase("NFS: Failed to stat(", ") ", "rel")
+	phrase("Failed to close(", ") - ", "rel")
+	phrase("Failed to pwrite(", ") ", "rel")
+	phrase("reads in flight, leaving ", " open", "rel")
+	phrase("called with overwriting enabled! - ", "", "rel")
+	phrase("Failed to open '", "' (", "rel")
+	phrase("Failed to create '", "' (", "rel")
+	phrase("Failed to remove '", "' (", "rel")
+}
+function said(s,   i, j, k, b, v, r) {
+	for (i = 1; i <= NPH; i++) {
+		if (!(j = index(s, PHB[i]))) continue
+		b = j + length(PHB[i])
+		r = substr(s, b)
+		k = (PHE[i] == "") ? 0 : index(r, PHE[i])
+		v = k ? substr(r, 1, k - 1) : r
+		if (!k && PHE[i] != "" && PHE[i] != " ") continue
+		if (v ~ /^ *$/ || ismarker(v) || tolower(v) == "localhost") continue
+		# (a path of the system stays; one of a drive or of /storage is of the rules of paths, mpaths())
+		if (PHC[i] == "rel") { if (v ~ /^(special:|\/(usr|etc|storage|flash|dev|sys|proc|run|tmp|var|media|mnt)\/)/) continue; v = relpath(v) }
+		else if (PHC[i] == "file") v = pnamec(v, "name", "")
+		else v = mark(PHC[i], PHC[i] == "lan-name" ? tolower(v) : v, 6)
+		s = substr(s, 1, b - 1) v (k ? substr(r, k) : "")
+	}
+	return s
+}
+# A path that starts at a share of the network, with no address before it ("/volume1/Movies/A Film.mkv"): its first
+# name is the share, as in an address (plainp()), the others the names of folders and files
+function relpath(p,   out, i, c) {
+	out = ""; c = "share"
+	while (mname() && (i = index(p, "/")) > 0) {
+		if (i > 1) { out = out pnamec(substr(p, 1, i - 1), c, ""); c = "name" }
+		out = out "/"
+		p = substr(p, i + 1)
+	}
+	return out (p == "" ? "" : pnamec(p, c, ""))
+}
+
+# ---- Hades: what somebody plays or looks for, in the JSON and the Python that add-ons and Kodi write in the log
+# ("title":"...", 'query': '...', \"label\":\"...\"): a path has the marker of the name of its film, and here is that
+# name in clear. The value up to the quote that closes it, the one that opened it (with its "\" where it had one)
+function titles(s,   out, m, q, i, k, v, t) {
+	out = ""
+	while (more() && match(s, /["'](title|label|label2|originaltitle|original_title|sorttitle|showtitle|show_title|tvshowtitle|media_title|query|searchquery|search_query|searchstring|plot|plotoutline|overview)\\?["'][ \t]*:[ \t]*u?\\?["']/)) {
+		m = substr(s, RSTART, RLENGTH)
+		out = out substr(s, 1, RSTART - 1) m
+		s = substr(s, RSTART + RLENGTH)
+		q = lastc(m); t = (substr(m, length(m) - 1, 1) == "\\") ? "\\" q : q
+		# (a quote of the value itself is written with one "\" more than the one that closes it)
+		k = 0
+		while (more() && (i = index(substr(s, k + 1), t)) > 0) {
+			k += i
+			if (k == 1 || substr(s, k - 1, 1) != "\\") break
+		}
+		v = i > 0 ? substr(s, 1, k - 1) : s
+		if (v == "" || ismarker(v)) continue
+		out = out mark("name", v, 6)
+		s = substr(s, length(v) + 1)
+	}
+	return out s
+}
+
+# ---- Hades: the mount of a share of the network, in the table of mounts and in what the kernel says of it: the
+# computer, the share and what is below it, and the user and the domain of the mount ("//NAS/Films /storage/movies cifs
+# rw,username=juan,domain=HOME,...", "nas:/volume1/films /storage/movies nfs4 rw,...", "CIFS: Attempting to mount
+# //NAS/Films", "CIFS: VFS: \\NAS\Films ..."). An address in the place of the name has its marker already
+function netmount(s,   out, m, i, h, p, c) {
+	out = ""
+	while (more() && match(s, /(^|[ \t"'=(])(\/\/|\\\\)[^\/\\ \t"']+[\/\\][^ \t"',)]*/)) {
+		m = substr(s, RSTART, RLENGTH)
+		out = out substr(s, 1, RSTART - 1)
+		s = substr(s, RSTART + RLENGTH)
+		if (m !~ /^[\/\\]/) { out = out substr(m, 1, 1); m = substr(m, 2) }
+		c = substr(m, 1, 1)
+		h = substr(m, 3); i = index(h, c); p = substr(h, i + 1); h = substr(h, 1, i - 1)
+		if (!ismarker(h) && !(h ~ /^\[/)) h = mark("lan-name", tolower(h), 6)
+		if (c == "\\") gsub(/\\/, "/", p)
+		p = (p ~ /^(IPC\$|ipc\$)/) ? p : relpath(p)
+		if (c == "\\") gsub(/\//, "\\", p)
+		out = out c c h c p
+	}
+	s = out s
+	if (s ~ / nfs4? / && match(s, /^[^ \t:]+:\/[^ \t]*/)) {
+		m = substr(s, 1, RLENGTH); p = substr(s, RLENGTH + 1)
+		i = index(m, ":/"); h = substr(m, 1, i - 1)
+		if (h !~ /^\[/) h = mark("lan-name", tolower(h), 6)
+		s = h ":" relpath(substr(m, i + 1)) p
+	}
+	out = ""
+	while (more() && match(s, /[, (](username|user|domain|dom|workgroup)=[^, )\t]+/)) {
+		m = substr(s, RSTART, RLENGTH); i = index(m, "=")
+		out = out substr(s, 1, RSTART - 1) substr(m, 1, i)
+		s = substr(s, RSTART + RLENGTH)
+		m = substr(m, i + 1)
+		out = out (ismarker(m) ? m : mark("user", m, 6))
+	}
+	return out s
+}
+
+# ---- Hades: the names that udev gives a disk by its model and its serial number (/dev/disk/by-id/ata-<model>_<serial>,
+# with -part<n>; in a unit of systemd, by\x2did-...): the serial number, what follows the last "_"; of a name with no
+# model (wwn-0x..., nvme-eui...., nvme-nguid...), all that follows its first "-" or "."
+function byid(s,   out, m, i, v, e) {
+	out = ""
+	while (more() && match(s, /by(-|\\x2d)id(\/|-)[^ \t"'<>,;)]+/)) {
+		m = substr(s, RSTART, RLENGTH)
+		out = out substr(s, 1, RSTART - 1)
+		s = substr(s, RSTART + RLENGTH)
+		if (lastc(m) == ":") { m = substr(m, 1, length(m) - 1); s = ":" s }
+		match(m, /id(\/|-)/); i = RSTART + RLENGTH - 1
+		out = out substr(m, 1, i); v = substr(m, i + 1); e = ""
+		if (match(v, /((-|\\x2d)part[0-9]+)?(\.(device|swap|mount))?$/)) { e = substr(v, RSTART); v = substr(v, 1, RSTART - 1) }
+		# (the name of a USB drive has the number of its unit after the serial number, "-0:0")
+		if (match(v, /(-|\\x2d)[0-9]+:[0-9]+$/)) { e = substr(v, RSTART) e; v = substr(v, 1, RSTART - 1) }
+		if (v ~ /^(wwn|nvme(-|\\x2d)(eui|nguid|uuid))/) { match(v, /^(wwn(-|\\x2d)|nvme(-|\\x2d)[a-z]+\.)/); i = RLENGTH }
+		else { i = 0; while (match(substr(v, i + 1), /_[^_]/)) i += RSTART }
+		if (i < 1) { out = out v e; continue }
+		m = substr(v, i + 1)
+		out = out substr(v, 1, i) (m == "" || ismarker(m) ? m : mark("serial", m, 6)) e
+	}
+	return out s
+}
+
+# ---- Hades: the rest: the file of iwd of a network ("/iwd/<SSID>.psk", with "=" and its hex where the name has other
+# characters), the names of network cards made of their address (enx00e04c680123), a torrent (its name goes with it), the
+# user and the password after -u of curl, the user of an account by a name or a number, and a place on the map (to four
+# decimals or more: a latency in ms has fewer). What it takes is left for no other rule: "[redacted]", as redact.sed writes
+function rest(s,   out, m, i, v, e) {
+	if (index(s, "/iwd/") && match(s, /\/iwd\/[^\/"']+\.(psk|open|8021x)/)) {
+		m = substr(s, RSTART + 5, RLENGTH - 5); i = RSTART + 4
+		match(m, /\.[a-z0-9]+$/); e = substr(m, RSTART); v = substr(m, 1, RSTART - 1)
+		if (!ismarker(v)) s = substr(s, 1, i) mark("ssid", v ~ /^=([0-9a-f][0-9a-f])+$/ ? substr(v, 2) : hexof(v), 6) e substr(s, i + length(m) + 1)
+	}
+	if (s ~ /(^|[^A-Za-z0-9])(en|wl|ww)x[0-9a-f]{12}([^0-9A-Za-z]|$)/) {
+		match(s, /(en|wl|ww)x[0-9a-f]{12}/)
+		s = substr(s, 1, RSTART + 2) macmark(colons(substr(s, RSTART + 3, 12))) substr(s, RSTART + 15)
+	}
+	if (index(s, "magnet:?")) gsub(/magnet:\?[^ "'<>]*/, "magnet:?[redacted]", s)
+	if ((index(s, "curl ") || index(s, "wget ")) && match(s, / -u *["']?[^ "':-][^ "':]*:[^ "']+/)) {
+		e = RSTART + RLENGTH; i = RSTART
+		match(substr(s, i), /^ -u *["']?/)
+		s = substr(s, 1, i + RLENGTH - 1) "[redacted]" substr(s, e)
+	}
+	out = ""
+	while (more() && match(s, /(^|[^A-Za-z0-9])(([Uu][Ss][Ee][Rr]|[Nn]ick|[Aa]ccount|[Cc]ustomer)[_ -]?([Nn][Aa][Mm][Ee]|[Ii][Dd])|lat|lon|lng|latitude|longitude)\\?["']?[ \t]*[=:][ \t]*u?\\?["']?/)) {
+		m = substr(s, RSTART, RLENGTH)
+		out = out substr(s, 1, RSTART + RLENGTH - 1)
+		s = substr(s, RSTART + RLENGTH)
+		if (m ~ /(lat|lon|lng|itude)[\\"' \t]*[=:]/) { if (!match(s, /^-?[0-9]+\.[0-9]{4,}/)) continue }
+		else if (!match(s, /^[^] \t"'\\&,;<>[]+/)) continue
+		out = out "[redacted]"
+		s = substr(s, RLENGTH + 1)
+	}
+	return out s
+}
+
+# ---- Hades: a line that has something for one of the rules above (ids() looks for all of it at once: a line of a log
+# seldom has any, and each look costs)
+function named(s) {
+	if (s ~ /lookup host|hostname |service '|ES: |WakeOnAccess|bring up|for host '|HostName|upnp_map|for profile|nfs: server|nvalid user|SubtitleSpeechSync|nfs share|NFS|Unable to open file ?:|Failed to (open|create|remove) '|Failed to (close|pwrite)\(|overwriting enabled/) s = said(s)
+	if (index(s, ":") && s ~ /title|label|query|search|plot|overview/) s = titles(s)
+	if (index(s, "cifs") || index(s, "CIFS") || index(s, "smb3") || index(s, " nfs")) s = netmount(s)
+	if (index(s, "by-id") || index(s, "by\\x2did")) s = byid(s)
+	return rest(s)
+}
+function ids(s,   some) {
+	# (Hades: whether the line has something for the rules of names (named()), or for those of UUIDs, volumes and serial
+	# numbers below: one look for all, where each of them had its own)
+	some = s ~ /lookup host|hostname |service '|ES: |WakeOnAccess|bring up|for host '|HostName|upnp_map|for profile|nfs|NFS|nvalid user|SubtitleSpeechSync|Unable to open file|Failed to (open|create|remove|close|pwrite)|overwriting enabled|title|label|query|search|plot|overview|cifs|CIFS|smb3|by-id|x2did|\/iwd\/|[nlw]x[0-9a-f]{12}|magnet:|curl |wget |([Uu][Ss][Ee][Rr]|[Nn]ick|[Aa]ccount|[Cc]ustomer)[_ -]?([Nn][Aa][Mm][Ee]|[Ii][Dd])|l(at|on|ng)["'\\ ]*[=:]|itude|[Uu][Uu][Ii][Dd][=\/]| (vfat|exfat|ntfs3?|fuseblk) |[Ss][Ee][Rr][Ii][Aa][Ll]|PDI/
 	# (the names first: a name may hold what another rule takes, a part of it then)
 	if (NBC) s = btnames(s)
 	NETSTAT = s ~ /^(tcp|udp|raw|udpl)6? +[0-9]+ +[0-9]+ /
@@ -1260,17 +1463,18 @@ function ids(s) {
 	}
 	if (index(s, "-")) { s = uuids(s); s = macsdash(s) }
 	if (index(s, ".")) s = ip4(s)
-	if (s ~ /[Uu][Uu][Ii][Dd][=\/]/) s = uuidvals(s)
+	if (some && s ~ /[Uu][Uu][Ii][Dd][=\/]/) s = uuidvals(s)
 	if (index(s, "x2duuid-") || index(s, "x2dpartuuid-")) s = escuuids(s)
 	if (index(s, "--fs-uuid")) s = grubsearch(s)
-	if (s ~ / (vfat|exfat|ntfs3?|fuseblk) /) s = lsblk(s)
-	if (s ~ /[Ss][Ee][Rr][Ii][Aa][Ll]|PDI/) s = serials(s)
+	if (some && s ~ / (vfat|exfat|ntfs3?|fuseblk) /) s = lsblk(s)
+	if (some && s ~ /[Ss][Ee][Rr][Ii][Aa][Ll]|PDI/) s = serials(s)
 	if (index(s, "iSerial") || index(s, "Device Serial Number") || substr(s, 1, 8) == "U: Uniq=") s = hwserials(s)
 	if (substr(s, 4, 1) == " " && index(s, " wifi_")) s = cmrow(s)
 	if (index(s, "dev_")) s = bluez(s)
 	if (index(s, "_")) s = connman(s)
 	if (index(s, "ssid: ") || index(s, "SSID ")) s = ssids(s)
 	if (index(s, "://")) s = lannames(s)
+	if (some) s = named(s)
 	if (HOST != "" && index(s, HOST)) s = host(s)
 	if (index(s, "/profiles/")) s = profiles(s)
 	# (the paths last: the server of an address has its marker then, and is not taken for a name)

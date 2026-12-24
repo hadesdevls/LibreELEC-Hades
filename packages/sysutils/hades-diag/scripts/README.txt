@@ -138,7 +138,7 @@ WHAT IS WRITTEN HERE
   Folders named 1-minute, shutdown-1 and the like beside the start folders are of an earlier version.
   Folders that a version before this one wrote without the filter below, or put through an earlier
   version of it, are put through it once, when this version starts; each folder that has been through it
-  has a file named .filtered, in which this version writes 5. Every folder that it writes but shutdown
+  has a file named .filtered, in which this version writes 6. Every folder that it writes but shutdown
   also has filter.txt, which says how many times the name of this PC is left in its files (below).
 
 PRIVACY
@@ -161,14 +161,18 @@ PRIVACY
     - From the logs of the media centre and of the system, the path of every address (only the name of
       the server stays), the names of films, songs and searches (only the extension stays, as in
       [redacted].mkv), e-mail addresses, and what looks like a token, a key or a password are removed.
+    - So are the title of a film or a search that an add-on writes with its data, the user of an
+      account, a profile of the media centre, the computers and shares of your network that a line names
+      with no address, and a place on the map.
     - From the other files (what the system says of itself, such as the kernel's command line in
       results.txt and the kernel log), the value of an option named as a password, a passphrase, a
       token, a secret or a key of a network or a service, and the password in an address, are removed.
   No filter is perfect: look at the files before you give them to anyone.
 
   What does stay, because it is what tells one PC from another:
-    - the names of your add-ons, and the name of a drive or of a film where a line writes it outside a
-      path (in a path, and as the label of a drive, it is a marker);
+    - the names of your add-ons, and the name of a drive or of a film where a line writes it in the
+      middle of a sentence of its own (in a path, in the data of an add-on, and as the label of a drive,
+      it is a marker);
     - the make and model of your displays, sound devices, disks, USB devices, graphics card and PC;
     - the names of public servers (for example, of the services that your add-ons use), and which
       services of this PC were listening;

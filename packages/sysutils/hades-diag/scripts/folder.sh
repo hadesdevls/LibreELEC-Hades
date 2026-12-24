@@ -25,11 +25,13 @@ FM=/run/hades-diag-mark
 # labels of drives; 4: with the name of this system after "hostname is" and as the value of fqdn, host, node and
 # nodename, and as a word anywhere where it is a name of its own; 5: with the credentials in the files that go through
 # the identifiers only (a password on the kernel's command line), the share of a drive in the configuration of Samba
-# by where its path leads, and the parts of a DisplayID block that cannot be read for sure. An empty file, or an
+# by where its path leads, and the parts of a DisplayID block that cannot be read for sure; 6: with the names that a line
+# tells by its own words or in the JSON of an add-on, the shares of the network that are mounted, and the serial number
+# in the name of a disk in /dev/disk/by-id. An empty file, or an
 # earlier number, is of a filter before them: collect.sh puts such a folder through the filter again, and report.sh and
 # to-usb.sh leave it out until then. It is set here only: the scripts that write the folders and the two that read
 # them (report.sh, to-usb.sh) all read it from this file.
-FILTERED=5
+FILTERED=6
 
 # The folders of the starts that are here, "<number> <name>" a line, by their numbers (start-07 is start 7)
 start_folders() { ls $D 2>/dev/null | sed -n 's/^[Ss][Tt][Aa][Rr][Tt]-0*\([0-9]\{1,9\}\)$/\1 &/p' | sort -n; }
