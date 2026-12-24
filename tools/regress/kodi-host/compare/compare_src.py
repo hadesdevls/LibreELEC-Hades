@@ -58,7 +58,8 @@ profiles = read("xbmc/settings/HadesProfilesKodi.cpp")
 check("COMPARE::End(" in body(profiles, "void CProfilesSettings::OnSettingChanged(") and
       re.search(r"RegisterCallback\(\s*&KODI::SETTINGS::PROFILES::CProfilesSettings::GetInstance\(\),\s*"
                 r"\{KODI::SETTINGS::PROFILES::SETTING_ON, KODI::SETTINGS::PROFILES::SETTING_EDIT,\s*"
-                r"KODI::SETTINGS::PROFILES::SETTING_TEXT\}\);", read("xbmc/settings/Settings.cpp")),
+                r"KODI::SETTINGS::PROFILES::SETTING_TEXT,\s*KODI::SETTINGS::PROFILES::SETTING_PEAK_COPY\}\);",
+                read("xbmc/settings/Settings.cpp")),
       "and an edit of the profiles")
 
 gles = read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp")
