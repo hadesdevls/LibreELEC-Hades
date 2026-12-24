@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Mon, 23 Nov 2026 10:37:53 -0600
+Subject: [PATCH] [filesystem] Fix division by zero in CZipManager::GetZipList
+
+A file of exactly ECDREC_SIZE - 1 (21) bytes passed the length guard,
+leaving zero bytes to search: searchSize 0 produced blockSize 0 and
+nbBlock divided by it. Reached when listing a folder that contains a
+21-byte file with a zip signature.
+
+Require at least a full end-of-central-directory record.
+
+(cherry picked from commit 731c1681cd0eef4bd8f13f4c66180766a4d19aa6)
+---
+ xbmc/filesystem/ZipManager.cpp          |  2 +-
+ xbmc/filesystem/test/TestZipManager.cpp | 24 ++++++++++++++++++++++++
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/filesystem/ZipManager.cpp b/xbmc/filesystem/ZipManager.cpp
+index fcfa125b74ed2ff25926d6cc6fe34ab34302b841..4cff95fc5f4c0eda59a7a91c01a12db6481cb5d2 100644
+--- a/xbmc/filesystem/ZipManager.cpp
++++ b/xbmc/filesystem/ZipManager.cpp
+@@ -90,7 +90,7 @@ bool CZipManager::GetZipList(const CURL& url, std::vector<SZipEntry>& items)
+   // Don't need to look in the last 18 bytes (ECDREC_SIZE-4)
+   // But as we need to do overlapping between blocks (3 bytes),
+   // we start the search at ECDREC_SIZE-1 from the end of file
+-  if (fileSize < ECDREC_SIZE - 1)
++  if (fileSize < ECDREC_SIZE)
+   {
+     CLog::LogF(LOGERROR, "Invalid zip file length: {}", fileSize);
+     return false;
+diff --git a/xbmc/filesystem/test/TestZipManager.cpp b/xbmc/filesystem/test/TestZipManager.cpp
+index ca669c55684bf28375da00735166e6952b5b66f4..1812e0110f0be78c20f5f7836b56aad47140ed77 100644
+--- a/xbmc/filesystem/test/TestZipManager.cpp
++++ b/xbmc/filesystem/test/TestZipManager.cpp
+@@ -6,11 +6,35 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "filesystem/File.h"
+ #include "filesystem/ZipManager.h"
++#include "test/TestUtils.h"
++#include "URL.h"
+ #include "utils/RegExp.h"
++#include "utils/URIUtils.h"
++
++#include <vector>
+ 
+ #include <gtest/gtest.h>
+ 
++TEST(TestZipManager, TruncatedFileRejected)
++{
++  XFILE::CFile* file{XBMC_CREATETEMPFILE(".zip")};
++  ASSERT_NE(nullptr, file);
++  file->Close();
++  ASSERT_TRUE(file->OpenForWrite(XBMC_TEMPFILEPATH(file), true));
++  const char contents[ECDREC_SIZE - 1]{'P', 'K', 3, 4};
++  ASSERT_EQ(static_cast<ssize_t>(sizeof(contents)),
++            file->Write(contents, sizeof(contents)));
++  file->Close();
++
++  const CURL zipUrl{URIUtils::CreateArchivePath("zip", CURL(XBMC_TEMPFILEPATH(file)), "")};
++  std::vector<SZipEntry> items;
++  EXPECT_FALSE(g_ZipManager.GetZipList(zipUrl, items));
++
++  EXPECT_TRUE(XBMC_DELETETEMPFILE(file));
++}
++
+ TEST(TestZipManager, PathTraversal)
+ {
+   CRegExp pathTraversal;
