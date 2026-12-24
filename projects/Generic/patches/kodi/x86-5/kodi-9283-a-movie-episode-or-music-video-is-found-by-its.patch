@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Malard <malard@gmail.com>
+Date: Thu, 1 Oct 2026 00:54:47 +0100
+Subject: [PATCH] fixed: a movie, episode or music video is found by its
+ director's name
+
+A director is linked through director_link to a row of the actor table,
+but the name filter joined actor on director_id, a column neither table
+has. The query failed, so VideoLibrary.GetMovies, GetEpisodes and
+GetMusicVideos answered any "director" filter with InvalidParams. The
+join now uses the linked table's own id, which is what it always was for
+genre, studio and the other fields whose link and table share a name.
+
+On the dev library a director filter now answers that director's three
+movies.
+
+Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+(cherry picked from commit 151559a9f0c84d94a90f36a7ffc4de44601b5abf)
+
+Hades: the same change; only the context of the tests differs.
+---
+ xbmc/video/VideoDatabase.cpp          |  3 ++-
+ xbmc/video/test/TestVideoDatabase.cpp | 19 +++++++++++++++++++
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 79f0e4f1858d5a912d64daba840b6d3f1603d7fd..c64d74883a2fae978e137a5cb861cf69168a8b52 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -12921,7 +12921,8 @@ void CVideoDatabase::AppendLinkFilter(const char* field,
+     return;
+ 
+   filter.AppendJoin(PrepareSQL("JOIN %s_link ON %s_link.media_id=%s_view.%s AND %s_link.media_type='%s'", field, field, view, viewKey, field, mediaType.c_str()));
+-  filter.AppendJoin(PrepareSQL("JOIN %s ON %s.%s_id=%s_link.%s_id", table, table, field, table, field));
++  filter.AppendJoin(
++      PrepareSQL("JOIN %s ON %s.%s_id=%s_link.%s_id", table, table, table, field, table));
+   filter.AppendWhere(PrepareSQL("%s.name like '%s'", table, option->second.asString().c_str()));
+ }
+ 
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 390241070f1438e3e7fa9ed73abb9d25d1f622c0..84603c43db62dcc8dd9facc5132e2ff6d537503d 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -31,6 +31,7 @@
+ #include "video/Bookmark.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoInfoScanner.h"
++#include "video/VideoDbUrl.h"
+ #include "video/VideoInfoTag.h"
+ #include "video/VideoManagerTypes.h"
+ 
+@@ -452,6 +453,24 @@ TEST_F(TestVideoDatabase, ATvShowDirectorFoundBySearchListsTheirShows)
+   EXPECT_EQ(idShow, shows[0]->GetVideoInfoTag()->m_iDbId);
+ }
+ 
++TEST_F(TestVideoDatabase, AMovieIsFoundByItsDirectorsName)
++{
++  CVideoInfoTag directed{Tag("/videos/directed.mkv")};
++  directed.SetDirector({"Jane Director"});
++  const int idMovie{m_db.SetDetailsForMovie(directed, KODI::ART::Artwork{})};
++  ASSERT_GT(idMovie, 0);
++  ASSERT_GT(AddMovie("/videos/undirected.mkv"), 0);
++
++  CVideoDbUrl url;
++  ASSERT_TRUE(url.FromString("videodb://movies/titles/"));
++  url.AddOption("director", "Jane Director");
++
++  CFileItemList items;
++  ASSERT_TRUE(m_db.GetMoviesByWhere(url.ToString(), CDatabase::Filter(), items));
++  ASSERT_EQ(1, items.Size());
++  EXPECT_EQ(idMovie, items[0]->GetVideoInfoTag()->m_iDbId);
++}
++
+ TEST_F(TestVideoDatabase, GetPlayCountsListingInsideArchiveAcrossZipAndArchiveProtocols)
+ {
+   MarkPlayed(ArchivePath("zip", "/tv/season.zip", "e01.mkv"), 1);
