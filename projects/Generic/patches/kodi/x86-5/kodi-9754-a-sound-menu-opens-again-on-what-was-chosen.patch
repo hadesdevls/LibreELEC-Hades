@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:27:21 +0000
+Subject: [PATCH] [Hades][Audio] A sound menu opens again on what was chosen
+
+The menus of the equalizer, the room correction and the speakers open again
+after each choice, and kept the place of the row. A row that appears before
+it, or one that goes away, left another one there: after a level was changed
+the list came back on the speaker before it, and after "Undo last change" it
+was on the row that removes everything, one more press away.
+
+They keep which row it was. If it has gone, the list opens on the first one,
+which changes nothing by itself. Turn on and turn off count as one row, to
+compare with one button.
+---
+ xbmc/settings/HadesEqualizer.cpp |  8 +++++---
+ xbmc/settings/HadesPcmEditor.h   | 17 +++++++++++++++++
+ xbmc/settings/HadesRoom.cpp      |  5 +++--
+ xbmc/settings/HadesSpeakers.cpp  |  7 +++++--
+ 4 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index 775eef9cd8851c030ebdd45260868bc39169af41..b58169d8eb8e2269d572e7d4c528b5ae54dae552 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -32,7 +32,7 @@ struct Dialog
+   static constexpr bool GENERAL = true;
+ 
+   Session session;
+-  int row{0};
++  std::optional<Action> last{};
+ 
+   Control* Engine() const { return Of<Kind>(session); }
+ 
+@@ -77,8 +77,10 @@ struct Dialog
+           break;
+       }
+     }
+-    row = Select(Title(state), rows, row);
+-    return row < 0 ? std::nullopt : std::optional{actions[row]};
++    const int row = Select(Title(state), rows, SOUND::EDITOR::RowOf(actions, last));
++    if (row < 0)
++      return {};
++    return last = actions[row];
+   }
+ 
+   static std::string Pick(Action action, const Control::State& state)
+diff --git a/xbmc/settings/HadesPcmEditor.h b/xbmc/settings/HadesPcmEditor.h
+index b51b8cacd6433e1bb594ffdf9ed72b53b3bd685a..9609b1a63049c3d5c1b5307f37a3d20ede49eaa2 100644
+--- a/xbmc/settings/HadesPcmEditor.h
++++ b/xbmc/settings/HadesPcmEditor.h
+@@ -32,6 +32,23 @@ enum class Action
+   GENERAL // It goes back to the general one.
+ };
+ 
++// Where a list opens again: on the row that was chosen, which can have more rows before it
++// by now, or fewer. If that one has gone, on the first, which changes nothing by itself.
++template<class Rows, class Is>
++[[nodiscard]] int RowWhere(const Rows& rows, Is is)
++{
++  const auto row = std::find_if(rows.begin(), rows.end(), is);
++  return row == rows.end() ? 0 : static_cast<int>(row - rows.begin());
++}
++// Turn on and turn off are one row, to compare with one button.
++[[nodiscard]] inline int RowOf(const std::vector<Action>& rows, std::optional<Action> last)
++{
++  const auto turns = [](Action action)
++  { return action == Action::ENABLE || action == Action::DISABLE; };
++  return RowWhere(rows, [&](Action row)
++                  { return last && (row == *last || (turns(row) && turns(*last))); });
++}
++
+ // From a menu to a change of what comes from a file: the equalizer and the room
+ // correction. Every dialog can stay open while the user signs out, Kodi closes or
+ // the sound goes to another output. Ask for the engine again after each one, let it
+diff --git a/xbmc/settings/HadesRoom.cpp b/xbmc/settings/HadesRoom.cpp
+index a1921a3ddbe809e54c41fe25fcefed57582d2055..ae5c17aed7ce821fff6c221c4890372d9163c183 100644
+--- a/xbmc/settings/HadesRoom.cpp
++++ b/xbmc/settings/HadesRoom.cpp
+@@ -80,7 +80,7 @@ struct Dialog
+   static constexpr bool GENERAL = false;
+ 
+   Session session;
+-  int row{0};
++  std::optional<Action> last{};
+   Look look{};
+ 
+   Control* Engine() const { return Of<Kind>(session); }
+@@ -126,13 +126,14 @@ struct Dialog
+       }
+     }
+     rows.push_back({Label(66568)});
++    int row = SOUND::EDITOR::RowOf(actions, last);
+     while (Engine())
+     {
+       row = Select(WithState(Name(state), state.choice.on), rows, row);
+       if (row < 0)
+         break;
+       if (static_cast<size_t>(row) < actions.size())
+-        return actions[row];
++        return last = actions[row];
+       Say(Label(66568), Label(66569));
+     }
+     return {};
+diff --git a/xbmc/settings/HadesSpeakers.cpp b/xbmc/settings/HadesSpeakers.cpp
+index 46a28fa9201448edf2edfdf135f34c011bf244dc..4f847b8470787aed417fb4474c9669333a104e16 100644
+--- a/xbmc/settings/HadesSpeakers.cpp
++++ b/xbmc/settings/HadesSpeakers.cpp
+@@ -322,7 +322,7 @@ struct Menu
+ 
+   void Run()
+   {
+-    int at = 0;
++    std::string last;
+     while (Refresh())
+     {
+       const auto set = Now();
+@@ -371,9 +371,12 @@ struct Menu
+         add(Row{Label(65843)}, [this] { Undo(); });
+       if (state.choice.filters)
+         add(Row{Label(66721)}, [this] { Done(Set({})); });
+-      at = Select(WithState(Title(), state.choice.on), rows, at);
++      const int at = Select(
++          WithState(Title(), state.choice.on), rows,
++          SOUND::EDITOR::RowWhere(rows, [&last](const Row& row) { return row.label == last; }));
+       if (at < 0)
+         return;
++      last = rows[at].label;
+       acts[at]();
+     }
+   }
