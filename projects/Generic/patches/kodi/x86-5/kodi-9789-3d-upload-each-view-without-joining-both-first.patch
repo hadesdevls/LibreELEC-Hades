@@ -1,0 +1,783 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:33:16 +0000
+Subject: [PATCH] [Hades][VideoPlayer] 3D: upload each view without joining
+ both first
+
+The two views of a 3D video were copied side by side into one picture,
+50 MB of it with 4K per eye in 10 bits, and that picture was then
+uploaded. With graphics that share the memory of the processor both
+copies took about 20 ms of the 20.9 ms that a picture has at 48 pictures
+a second, and a picture skipped for being late had been copied too.
+
+The picture now holds the two views where the decoder wrote them
+(CMultiviewPair), and Kodi's renderer uploads each to its half of the
+textures, which end up with the same samples. Whoever asks for the
+planes, such as a thumbnail or another renderer, gets both views joined
+then, once, with the same bytes as before. The views are joined at once
+as before where more is done to them than that: pictures copied from a
+graphics card (NVDEC, P010 and NV12) and eyes moved by the disparity
+adjustment of the video.
+---
+ xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h  |  19 ++
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  37 ++-
+ .../DVDCodecs/Video/MultiviewPacker.cpp       | 244 ++++++++++++------
+ .../DVDCodecs/Video/MultiviewPacker.h         |  89 ++++++-
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |   3 +-
+ .../VideoRenderers/HalvesUploadGLES.h         |  82 ++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  47 ++++
+ .../VideoRenderers/LinuxRendererGLES.h        |   3 +
+ 8 files changed, 445 insertions(+), 79 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HalvesUploadGLES.h
+
+diff --git a/xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h b/xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h
+index 1b31d01d4fa6eaa7103e1c4df72223053ef96238..264152d14a40e66315a93842f8d0599032734800 100644
+--- a/xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h
++++ b/xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h
+@@ -35,6 +35,18 @@ struct YuvImage
+   unsigned int bpp; // bytes per pixel
+ };
+ 
++/*!
++ * \brief Hades: the two halves of a picture that shows two views side by side, each half in planes
++ *        of its own (CVideoBuffer::GetHalves()), planar YUV
++ */
++struct VideoHalves
++{
++  const uint8_t* plane[2][YuvImage::MAX_PLANES]{}; //!< of the left half, and of the right one
++  int stride[2][YuvImage::MAX_PLANES]{};
++  unsigned int width{0}; //!< of one half, in pixels
++  unsigned int height{0};
++};
++
+ //-----------------------------------------------------------------------------
+ //
+ //-----------------------------------------------------------------------------
+@@ -98,6 +110,13 @@ public:
+   virtual uint8_t* GetMemPtr() { return nullptr; }
+   virtual void GetPlanes(uint8_t* (&planes)[YuvImage::MAX_PLANES]) {}
+   virtual void GetStrides(int (&strides)[YuvImage::MAX_PLANES]) {}
++  /*!
++   * \brief Hades: the halves of a picture of two views that are still apart in memory, for who can
++   *        take them so and spare the copy that puts them in one picture
++   * \return false where the picture is one (GetPlanes()). GetPlanes() gives one picture of any:
++   *         where the halves are apart it joins them then
++   */
++  virtual bool GetHalves(VideoHalves& halves) { return false; }
+   virtual void SetPixelFormat(const AVPixelFormat pixFormat) {}
+   virtual void SetDimensions(int width, int height, const int (&strides)[YuvImage::MAX_PLANES]) {}
+   virtual void SetDimensions(int width,
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 9121b8599bd38bc8eb1b844eedcc11499fa0e6bc..2dbb369f3435d3ebca1981533c7ab988d1d6a548 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -204,6 +204,7 @@ public:
+   ~CVideoBufferFFmpeg() override;
+   void GetPlanes(uint8_t*(&planes)[YuvImage::MAX_PLANES]) override;
+   void GetStrides(int(&strides)[YuvImage::MAX_PLANES]) override;
++  bool GetHalves(VideoHalves& halves) override; // (Hades)
+ 
+   void SetRef(AVFrame *frame);
+   void Unref();
+@@ -225,6 +226,13 @@ CVideoBufferFFmpeg::~CVideoBufferFFmpeg()
+ 
+ void CVideoBufferFFmpeg::GetPlanes(uint8_t*(&planes)[YuvImage::MAX_PLANES])
+ {
++  // Hades: two views still apart (CMultiviewPair): joined now, for who takes one picture
++  if (CMultiviewPair* pair = CMultiviewPair::Of(m_pFrame))
++  {
++    int strides[YuvImage::MAX_PLANES];
++    pair->GetPlanes(planes, strides);
++    return;
++  }
+   planes[0] = m_pFrame->data[0];
+   planes[1] = m_pFrame->data[1];
+   planes[2] = m_pFrame->data[2];
+@@ -232,11 +240,34 @@ void CVideoBufferFFmpeg::GetPlanes(uint8_t*(&planes)[YuvImage::MAX_PLANES])
+ 
+ void CVideoBufferFFmpeg::GetStrides(int(&strides)[YuvImage::MAX_PLANES])
+ {
++  if (CMultiviewPair* pair = CMultiviewPair::Of(m_pFrame))
++  {
++    uint8_t* planes[YuvImage::MAX_PLANES];
++    pair->GetPlanes(planes, strides);
++    return;
++  }
+   strides[0] = m_pFrame->linesize[0];
+   strides[1] = m_pFrame->linesize[1];
+   strides[2] = m_pFrame->linesize[2];
+ }
+ 
++bool CVideoBufferFFmpeg::GetHalves(VideoHalves& halves)
++{
++  const CMultiviewPair* pair = CMultiviewPair::Of(m_pFrame);
++  if (!pair)
++    return false;
++  const AVFrame* views[2] = {&pair->Left(), &pair->Right()};
++  for (int half = 0; half < 2; ++half)
++    for (int plane = 0; plane < YuvImage::MAX_PLANES; ++plane)
++    {
++      halves.plane[half][plane] = views[half]->data[plane];
++      halves.stride[half][plane] = views[half]->linesize[plane];
++    }
++  halves.width = static_cast<unsigned int>(views[0]->width);
++  halves.height = static_cast<unsigned int>(views[0]->height);
++  return true;
++}
++
+ void CVideoBufferFFmpeg::SetRef(AVFrame *frame)
+ {
+   av_frame_unref(m_pFrame);
+@@ -911,6 +942,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+         hints.codec == AV_CODEC_ID_HEVC);
+     if (!m_multiview->IsValid())
+       return OpenWithoutMultiview(hints, options, stateBefore, "there is no memory for it");
++    // (Hades: put side by side by the renderer's upload where it can, in memory by who needs that)
++    m_multiview->LeaveApart();
+     // (Hades: Apple's spatial video: each eye moved by half its disparity adjustment)
+     m_multiview->SetDisparityAdjustment(hints.multiviewDisparity);
+     if (av_opt_set(m_pCodecContext, KODI::MULTIVIEW::DECODER_VIEWS_OPTION,
+@@ -2804,7 +2837,9 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
+   pVideoPicture->doviFromCpu = m_dvCpuPictures && m_pFrame->format == AV_PIX_FMT_YUV420P10 &&
+                                pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION;
+ #endif
+-  pVideoPicture->iFlags |= m_pFrame->data[0] ? 0 : DVP_FLAG_DROPPED;
++  // (Hades: the picture of two views that are still apart has its planes in them)
++  pVideoPicture->iFlags |=
++      m_pFrame->data[0] || CMultiviewPair::Of(m_pFrame) ? 0 : DVP_FLAG_DROPPED;
+   // Hades: a picture of a film that its graph put back together (FieldCadence.h): it goes at the
+   // pace of the film (VideoPlayerVideo)
+   if (m_filmGraph && m_pFilterGraph)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+index 0ed04b042d9012520e74ab9ecea3e62e945e4367..3d5114061917b3ace2d1d354fe5f51c5fb00f63e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+@@ -306,6 +306,66 @@ void CopyP010(uint8_t* const dst[3],
+       u[x] = v[x] = neutral;
+   }
+ }
++/*!
++ * \brief Both views into the planes of the picture of the two, side by side
++ * \param packed the picture, with its planes, of the format PackedFormat() of that of the views
++ * \param halves the left eye and the right eye (the same view twice where it is alone)
++ * \param leftShift how far the left eye goes to the right, and the right eye to the left
++ */
++bool JoinViews(AVFrame& packed, const AVFrame* const halves[2], int leftShift)
++{
++  const AVFrame* base = halves[0];
++  const auto format = static_cast<AVPixelFormat>(base->format);
++  const auto packedFormat = static_cast<AVPixelFormat>(packed.format);
++  const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(format);
++  // (the range of the base view, whichever eye it is: the packer gave the picture its properties)
++  const bool fullRange = packed.color_range == AVCOL_RANGE_JPEG;
++  if (format == AV_PIX_FMT_YUV420P10LE && leftShift == 0 && base->width >= 3840 &&
++      base->height >= 2160)
++  {
++    return CopyLargePair(packed, *halves[0], *halves[1]);
++  }
++  for (int half = 0; half < 2; ++half)
++  {
++    const AVFrame* view = halves[half];
++    const int shift = half == 0 ? leftShift : -leftShift;
++    if (packedFormat != format)
++    {
++      // P010 into planar 10 bits: the right half starts at the width of a view in each plane
++      uint8_t* data[3] = {};
++      int linesize[3] = {};
++      for (int plane = 0; plane < 3; ++plane)
++      {
++        const int bytes = av_image_get_linesize(packedFormat, base->width, plane);
++        if (bytes <= 0 || packed.linesize[plane] < 2 * bytes ||
++            !view->data[plane < 2 ? plane : 1])
++          return false;
++        data[plane] = packed.data[plane] + half * bytes;
++        linesize[plane] = packed.linesize[plane];
++      }
++      CopyP010(data, linesize, view, base->width, base->height, shift, fullRange);
++      continue;
++    }
++    for (int plane = 0; plane < 4; ++plane)
++    {
++      if (!packed.data[plane])
++        continue;
++      // what a row of one view takes in this plane, which is where the right half starts
++      const int bytes = av_image_get_linesize(format, base->width, plane);
++      if (bytes <= 0 || !view->data[plane] || view->linesize[plane] < bytes ||
++          packed.linesize[plane] < 2 * bytes)
++        return false;
++      // the positions of a row of this plane, and how far the view goes in them
++      const bool chroma = plane > 0 && plane < 3 && !(desc->flags & AV_PIX_FMT_FLAG_RGB);
++      const int positions = chroma ? AV_CEIL_RSHIFT(base->width, desc->log2_chroma_w) : base->width;
++      const int rows = chroma ? AV_CEIL_RSHIFT(base->height, desc->log2_chroma_h) : base->height;
++      CopyPlane(*desc, plane, fullRange, packed.data[plane] + half * bytes,
++                packed.linesize[plane], view->data[plane], view->linesize[plane], bytes,
++                positions, rows, chroma ? shift >> desc->log2_chroma_w : shift);
++    }
++  }
++  return true;
++}
+ } // namespace
+ 
+ CMultiviewPacker::CMultiviewPacker(BaseEye baseEye, bool eyeFromPictures)
+@@ -320,26 +380,97 @@ CMultiviewPacker::~CMultiviewPacker()
+ {
+   av_frame_free(&m_waiting);
+   av_frame_free(&m_packed);
++}
++
++namespace
++{
++//! What says that the first buffer of a frame is a CMultiviewPair (av_buffer_get_opaque())
++char g_pairTag = 0;
++} // namespace
++
++CMultiviewPair* CMultiviewPair::Of(const AVFrame* frame)
++{
++  if (!frame || frame->data[0] || !frame->buf[0] ||
++      av_buffer_get_opaque(frame->buf[0]) != &g_pairTag)
++    return nullptr;
++  return reinterpret_cast<CMultiviewPair*>(frame->buf[0]->data);
++}
++
++CMultiviewPair::~CMultiviewPair()
++{
++  for (AVFrame*& half : m_halves)
++    av_frame_free(&half);
++  av_frame_free(&m_joined);
++}
++
++bool CMultiviewPair::Put(AVFrame& frame,
++                         const AVFrame* const halves[2],
++                         std::shared_ptr<CMultiviewPools> pools)
++{
++  auto* pair = new CMultiviewPair();
++  pair->m_pools = std::move(pools);
++  pair->m_format = frame.format;
++  pair->m_width = frame.width;
++  pair->m_height = frame.height;
++  // (references to what the decoder wrote: it writes a picture that went out no more)
++  pair->m_halves[0] = av_frame_clone(halves[0]);
++  pair->m_halves[1] = av_frame_clone(halves[1]);
++  if (pair->m_halves[0] && pair->m_halves[1])
++    frame.buf[0] = av_buffer_create(
++        reinterpret_cast<uint8_t*>(pair), sizeof(CMultiviewPair),
++        [](void*, uint8_t* data) { delete reinterpret_cast<CMultiviewPair*>(data); }, &g_pairTag,
++        AV_BUFFER_FLAG_READONLY);
++  if (!frame.buf[0])
++  {
++    delete pair;
++    return false;
++  }
++  return true;
++}
++
++bool CMultiviewPair::GetPlanes(uint8_t* (&planes)[3], int (&strides)[3])
++{
++  std::unique_lock lock(m_lock);
++  if (!m_joined)
++  {
++    AVFrame* joined = av_frame_alloc();
++    if (joined)
++    {
++      joined->format = m_format;
++      joined->width = m_width;
++      joined->height = m_height;
++    }
++    if (!joined || !m_pools->Get(*joined) || !JoinViews(*joined, m_halves, 0))
++      av_frame_free(&joined);
++    m_joined = joined;
++  }
++  for (int plane = 0; plane < 3; ++plane)
++  {
++    planes[plane] = m_joined ? m_joined->data[plane] : nullptr;
++    strides[plane] = m_joined ? m_joined->linesize[plane] : 0;
++  }
++  return m_joined != nullptr;
++}
++
++CMultiviewPools::~CMultiviewPools()
++{
+   // (a pool whose buffers a picture still holds is freed when the last one comes back)
+   for (AVBufferPool*& pool : m_pools)
+     av_buffer_pool_uninit(&pool);
+ }
+ 
+-bool CMultiviewPacker::GetBuffers()
++bool CMultiviewPools::Get(AVFrame& frame)
+ {
+-  // Hades: the planes of the picture of two views come from pools that are kept while their size
+-  // is: a picture of 2x3840x2160 takes 50 MB (10 bits), which a new allocation would map and
+-  // fault in page by page at each picture (measured as the image builds Kodi, on a Ryzen 9
+-  // 7950X3D: 28.6 ms a picture at 2160p per eye, against 3.8 ms from a pool)
+-  const auto format = static_cast<AVPixelFormat>(m_packed->format);
++  std::unique_lock lock(m_lock);
++  const auto format = static_cast<AVPixelFormat>(frame.format);
+   int widths[4] = {};
+-  if (av_image_fill_linesizes(widths, format, m_packed->width) < 0)
++  if (av_image_fill_linesizes(widths, format, frame.width) < 0)
+     return false;
+   ptrdiff_t linesizes[4] = {};
+   for (int plane = 0; plane < 4; ++plane)
+     linesizes[plane] = (widths[plane] + 63) & ~63;
+   size_t sizes[4] = {};
+-  if (av_image_fill_plane_sizes(sizes, format, m_packed->height, linesizes) < 0)
++  if (av_image_fill_plane_sizes(sizes, format, frame.height, linesizes) < 0)
+     return false;
+   for (int plane = 0; plane < 4; ++plane)
+   {
+@@ -347,21 +478,21 @@ bool CMultiviewPacker::GetBuffers()
+       continue;
+     // (and what FFmpeg's own allocation adds at the end, for code that reads past a row)
+     const size_t size = sizes[plane] + 64;
+-    if (!m_pools[plane] || m_poolSizes[plane] != size)
++    if (!m_pools[plane] || m_sizes[plane] != size)
+     {
+       av_buffer_pool_uninit(&m_pools[plane]);
+       m_pools[plane] = av_buffer_pool_init(size, nullptr);
+-      m_poolSizes[plane] = size;
++      m_sizes[plane] = size;
+     }
+     if (!m_pools[plane])
+       return false;
+-    m_packed->buf[plane] = av_buffer_pool_get(m_pools[plane]);
+-    if (!m_packed->buf[plane])
++    frame.buf[plane] = av_buffer_pool_get(m_pools[plane]);
++    if (!frame.buf[plane])
+       return false;
+-    m_packed->data[plane] = m_packed->buf[plane]->data;
+-    m_packed->linesize[plane] = static_cast<int>(linesizes[plane]);
++    frame.data[plane] = frame.buf[plane]->data;
++    frame.linesize[plane] = static_cast<int>(linesizes[plane]);
+   }
+-  m_packed->extended_data = m_packed->data;
++  frame.extended_data = frame.data;
+   return true;
+ }
+ 
+@@ -390,7 +521,7 @@ bool CMultiviewPacker::Pack(const AVFrame* base, const AVFrame* other)
+   m_packed->width = size->width;
+   m_packed->height = size->height;
+   // the times, the flags and the colours of the picture are those of its base view
+-  if (!GetBuffers() || av_frame_copy_props(m_packed, base) < 0)
++  if (av_frame_copy_props(m_packed, base) < 0)
+   {
+     av_frame_unref(m_packed);
+     return false;
+@@ -423,63 +554,13 @@ bool CMultiviewPacker::Pack(const AVFrame* base, const AVFrame* other)
+   // the disparity adjustment of the stream: the left eye one way, the right eye the other
+   // (KODI::MULTIVIEW::LeftEyeShift()), in whole chroma samples
+   const int leftShift = LeftEyeShift(m_disparity, base->width, 1 << desc->log2_chroma_w);
+-  const bool fullRange = base->color_range == AVCOL_RANGE_JPEG;
+-  if (format == AV_PIX_FMT_YUV420P10LE && leftShift == 0 && base->width >= 3840 &&
+-      base->height >= 2160)
+-  {
+-    if (!CopyLargePair(*m_packed, *halves[0], *halves[1]))
+-    {
+-      av_frame_unref(m_packed);
+-      return false;
+-    }
+-  }
+-  else
++  // Hades: the copy of both views is left for who reads the picture, where it can be
++  const bool apart = m_leaveApart && CanStayApart(halves, packedFormat, leftShift);
++  if (apart ? !CMultiviewPair::Put(*m_packed, halves, m_pools)
++            : !m_pools->Get(*m_packed) || !JoinViews(*m_packed, halves, leftShift))
+   {
+-    for (int half = 0; half < 2; ++half)
+-    {
+-      const AVFrame* view = halves[half];
+-      const int shift = half == 0 ? leftShift : -leftShift;
+-      if (packedFormat != format)
+-      {
+-        // P010 into planar 10 bits: the right half starts at the width of a view in each plane
+-        uint8_t* data[3] = {};
+-        int linesize[3] = {};
+-        for (int plane = 0; plane < 3; ++plane)
+-        {
+-          const int bytes = av_image_get_linesize(packedFormat, base->width, plane);
+-          if (bytes <= 0 || m_packed->linesize[plane] < 2 * bytes ||
+-              !view->data[plane < 2 ? plane : 1])
+-          {
+-            av_frame_unref(m_packed);
+-            return false;
+-          }
+-          data[plane] = m_packed->data[plane] + half * bytes;
+-          linesize[plane] = m_packed->linesize[plane];
+-        }
+-        CopyP010(data, linesize, view, base->width, base->height, shift, fullRange);
+-        continue;
+-      }
+-      for (int plane = 0; plane < 4; ++plane)
+-      {
+-        if (!m_packed->data[plane])
+-          continue;
+-        // what a row of one view takes in this plane, which is where the right half starts
+-        const int bytes = av_image_get_linesize(format, base->width, plane);
+-        if (bytes <= 0 || !view->data[plane] || view->linesize[plane] < bytes ||
+-            m_packed->linesize[plane] < 2 * bytes)
+-        {
+-          av_frame_unref(m_packed);
+-          return false;
+-        }
+-        // the positions of a row of this plane, and how far the view goes in them
+-        const bool chroma = plane > 0 && plane < 3 && !(desc->flags & AV_PIX_FMT_FLAG_RGB);
+-        const int positions = chroma ? AV_CEIL_RSHIFT(base->width, desc->log2_chroma_w) : base->width;
+-        const int rows = chroma ? AV_CEIL_RSHIFT(base->height, desc->log2_chroma_h) : base->height;
+-        CopyPlane(*desc, plane, fullRange, m_packed->data[plane] + half * bytes,
+-                  m_packed->linesize[plane], view->data[plane], view->linesize[plane], bytes,
+-                  positions, rows, chroma ? shift >> desc->log2_chroma_w : shift);
+-      }
+-    }
++    av_frame_unref(m_packed);
++    return false;
+   }
+ 
+   m_packed->sample_aspect_ratio = AVRational{size->sarNum, size->sarDen};
+@@ -507,6 +588,25 @@ bool CMultiviewPacker::Pack(const AVFrame* base, const AVFrame* other)
+   return true;
+ }
+ 
++bool CMultiviewPacker::CanStayApart(const AVFrame* const halves[2], int packedFormat, int leftShift)
++{
++  const int format = halves[0]->format;
++  if (leftShift != 0 || format != packedFormat ||
++      (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUV420P10LE) ||
++      halves[0]->width % 2 != 0)
++    return false;
++  // (what the copy asks of the views, so that it cannot fail later for them)
++  for (int half = 0; half < 2; ++half)
++    for (int plane = 0; plane < 3; ++plane)
++    {
++      const int bytes =
++          av_image_get_linesize(static_cast<AVPixelFormat>(format), halves[0]->width, plane);
++      if (bytes <= 0 || !halves[half]->data[plane] || halves[half]->linesize[plane] < bytes)
++        return false;
++    }
++  return true;
++}
++
+ bool CMultiviewPacker::PackTimed(const AVFrame* base, const AVFrame* other)
+ {
+   const auto start = std::chrono::steady_clock::now();
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+index b12552d42633a6abb4af21cc1e34d41bf84e924f..1c850017944e05ffac97fd2c00ff891a1f4c16d3 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+@@ -10,7 +10,10 @@
+ 
+ #include "cores/VideoPlayer/MultiviewChoice.h"
+ 
++#include <cstddef>
+ #include <cstdint>
++#include <memory>
++#include <mutex>
+ #include <optional>
+ #include <string>
+ 
+@@ -30,6 +33,74 @@ namespace KODI::MULTIVIEW
+ const AVCodec* DecoderOfTwoViews(int codecId);
+ } // namespace KODI::MULTIVIEW
+ 
++/*!
++ * \brief Hades: the memory that pictures of two views are joined in, kept from one to the next
++ *
++ * A picture of 2x3840x2160 in 10 bits takes 50 MB, which a new allocation would map and fault in
++ * page by page at each picture (measured as the image builds Kodi, on a Ryzen 9 7950X3D: 28.6 ms a
++ * picture at 2160p per eye, against 3.8 ms from a pool). Shared by the packer and by the pictures
++ * that are not joined yet (CMultiviewPair), which can be after it, on another thread.
++ */
++class CMultiviewPools
++{
++public:
++  CMultiviewPools() = default;
++  ~CMultiviewPools();
++  CMultiviewPools(const CMultiviewPools&) = delete;
++  CMultiviewPools& operator=(const CMultiviewPools&) = delete;
++
++  //! The planes of a frame of a format and size
++  bool Get(AVFrame& frame);
++
++private:
++  std::mutex m_lock;
++  AVBufferPool* m_pools[4]{};
++  size_t m_sizes[4]{};
++};
++
++/*!
++ * \brief Hades: a picture of two views that are still apart, where the decoder wrote them
++ *
++ * Joining two views of 4K in 10 bits reads 50 MB and writes 50 MB, and uploading what results reads
++ * them again: with a graphics card that shares the memory, 20 ms a picture at 48 pictures a second
++ * (Radeon 780M). A renderer that uploads each view to its half of the texture needs no joined
++ * picture, and a picture that is skipped for being late needs neither. Who reads the planes gets
++ * them joined then, the same bytes that CMultiviewPacker would have made.
++ *
++ * The frame of the packer holds one in place of its planes (no data, and this in the first buffer).
++ */
++class CMultiviewPair
++{
++public:
++  //! The pair that a frame holds, while it holds it; null where the frame has planes of its own
++  static CMultiviewPair* Of(const AVFrame* frame);
++
++  //! The planes of both views in one picture; joined at the first call. False: no memory
++  bool GetPlanes(uint8_t* (&planes)[3], int (&strides)[3]);
++  const AVFrame& Left() const { return *m_halves[0]; }
++  const AVFrame& Right() const { return *m_halves[1]; }
++
++private:
++  friend class CMultiviewPacker;
++  CMultiviewPair() = default;
++  ~CMultiviewPair();
++  CMultiviewPair(const CMultiviewPair&) = delete;
++  CMultiviewPair& operator=(const CMultiviewPair&) = delete;
++
++  //! Puts a pair of these halves in a frame that has its format and size but no planes
++  static bool Put(AVFrame& frame,
++                  const AVFrame* const halves[2],
++                  std::shared_ptr<CMultiviewPools> pools);
++
++  std::mutex m_lock;
++  AVFrame* m_halves[2]{};
++  AVFrame* m_joined{nullptr}; //!< the picture of the two, once asked for
++  int m_format{-1}; //!< of that picture
++  int m_width{0};
++  int m_height{0};
++  std::shared_ptr<CMultiviewPools> m_pools;
++};
++
+ /*!
+  * \brief Makes one picture of the two views of an access unit
+  *
+@@ -54,6 +125,14 @@ public:
+    *        first (MV-HEVC: KODI::MULTIVIEW::EyeOfBaseView())
+    */
+   explicit CMultiviewPacker(KODI::MULTIVIEW::BaseEye baseEye, bool eyeFromPictures = false);
++
++  /*!
++   * \brief (Hades) Let the views apart where nothing is done to them but putting them side by side
++   *        (planar 4:2:0 as the renderers take it, no eye moved): the picture that goes out holds a
++   *        CMultiviewPair in place of planes. Not before this is called
++   */
++  void LeaveApart() { m_leaveApart = true; }
++
+   ~CMultiviewPacker();
+ 
+   CMultiviewPacker(const CMultiviewPacker&) = delete;
+@@ -136,11 +215,11 @@ public:
+ 
+ private:
+   bool Pack(const AVFrame* base, const AVFrame* other);
++  //! (Hades) Whether the views can be left apart: the copy of them side by side is all there is to do
++  static bool CanStayApart(const AVFrame* const halves[2], int packedFormat, int leftShift);
+   //! (Hades) Pack(), its time measured
+   bool PackTimed(const AVFrame* base, const AVFrame* other);
+   void Judge(bool late, bool judged, const KODI::MULTIVIEW::PairTimes& times);
+-  //! The planes of m_packed, of its format and size, from m_pools
+-  bool GetBuffers();
+   void Keep(AVFrame* frame, const KODI::MULTIVIEW::View& view);
+   void Forget();
+   Result Out(AVFrame* frame, bool packed, bool paired);
+@@ -167,9 +246,9 @@ private:
+   AVFrame* m_waiting{nullptr}; //!< the picture that waits for the other view of its access unit
+   std::optional<KODI::MULTIVIEW::View> m_waitingView; //!< ... and what it is, when one waits
+   AVFrame* m_packed{nullptr}; //!< where a picture of two views is made
+-  //! ... in planes from these pools, while their size is that of the picture (GetBuffers())
+-  AVBufferPool* m_pools[4]{};
+-  size_t m_poolSizes[4]{};
++  //! ... in planes from these pools
++  std::shared_ptr<CMultiviewPools> m_pools{std::make_shared<CMultiviewPools>()};
++  bool m_leaveApart{false}; //!< (Hades) LeaveApart()
+   std::optional<int> m_baseId; //!< the view that is the base view, once a picture named its view
+   uint64_t m_paired{0}; //!< pictures of two views gone out
+   uint64_t m_alone{0}; //!< base views gone out alone
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index 3180ecd4c9e119ae1bcb6ff749d26727813e59e5..bd61de7c5a14fa8166f03aca9cbb04830d1533e6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -67,7 +67,8 @@ if(TARGET ${APP_NAME_LC}::OpenGLES AND ("android" IN_LIST CORE_PLATFORM_NAME_LC
+                       OverlayPipGLES.cpp
+                       OverlayRendererGLES.cpp
+                       SubtitleBarsGLES.cpp)
+-  list(APPEND HEADERS LinuxRendererGLES.h
++  list(APPEND HEADERS HalvesUploadGLES.h
++                      LinuxRendererGLES.h
+                       OverlayPipGLES.h
+                       OverlayRendererGLES.cpp
+                       RepeatedPictureGLES.h
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HalvesUploadGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HalvesUploadGLES.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6d1507239d37f201634c3f2a67542e537ddba59
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HalvesUploadGLES.h
+@@ -0,0 +1,82 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: the two views of a stereoscopic picture, still apart where the decoder wrote them
++// (CVideoBuffer::GetHalves()), each uploaded to its half of the textures of the picture that shows them side by
++// side. The textures hold what they hold after both views are joined in memory and that picture uploaded, and
++// neither the joined picture nor the copy into it is made. For the renderer and for its test
++// (tools/regress/mvhevc, stage halves of LibreELEC Hades).
++
++#include "cores/VideoPlayer/Buffers/VideoBuffer.h"
++
++#include "system_gl.h"
++
++namespace KODI::HALVES
++{
++
++/*!
++ * \brief Whether the halves fill the planes of a picture exactly, and can be uploaded as they lie
++ * \param width, height of the picture of both
++ * \param shiftX, shiftY of its chroma planes
++ * \param bytes of a sample
++ */
++inline bool Fit(const VideoHalves& halves,
++                unsigned int width,
++                unsigned int height,
++                unsigned int shiftX,
++                unsigned int shiftY,
++                unsigned int bytes)
++{
++  if (halves.width == 0 || 2 * halves.width != width || halves.height != height || bytes == 0 ||
++      halves.width % (1U << shiftX) != 0)
++    return false;
++  for (int half = 0; half < 2; ++half)
++    for (int plane = 0; plane < YuvImage::MAX_PLANES; ++plane)
++    {
++      const unsigned int samples = plane == 0 ? halves.width : halves.width >> shiftX;
++      const int stride = halves.stride[half][plane];
++      if (!halves.plane[half][plane] || stride < static_cast<int>(samples * bytes) ||
++          stride % static_cast<int>(bytes) != 0)
++        return false;
++    }
++  return (height >> shiftY) > 0;
++}
++
++/*!
++ * \brief One plane of both halves into its texture
++ * \param rowLength GL_UNPACK_ROW_LENGTH, as this version of GLES names it
++ * \param width, height of the plane of the picture of both, in samples
++ *
++ * GL_UNPACK_ALIGNMENT is 1, as the renderer sets it before it uploads planes.
++ */
++inline void UploadPlane(GLenum target,
++                        GLuint texture,
++                        GLenum rowLength,
++                        GLenum format,
++                        unsigned int bytes,
++                        const VideoHalves& halves,
++                        int plane,
++                        unsigned int width,
++                        unsigned int height)
++{
++  const GLenum type = bytes == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
++  const GLsizei half = static_cast<GLsizei>(width / 2);
++  glBindTexture(target, texture);
++  for (int eye = 0; eye < 2; ++eye)
++  {
++    glPixelStorei(rowLength, halves.stride[eye][plane] / static_cast<int>(bytes));
++    glTexSubImage2D(target, 0, eye * half, 0, half, static_cast<GLsizei>(height), format, type,
++                    halves.plane[eye][plane]);
++  }
++  glPixelStorei(rowLength, 0);
++  glBindTexture(target, 0);
++}
++
++} // namespace KODI::HALVES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 3d1d9b3fa1a052910b5f721779a198989f2b6da1..5fde582dc7a2441882700ac45264dcbb32aeca54 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -9,6 +9,7 @@
+ #include "LinuxRendererGLES.h"
+ 
+ #include "FieldShader.h"
++#include "HalvesUploadGLES.h"
+ #include "RenderFactory.h"
+ #include "ServiceBroker.h"
+ #include "VideoShaders/FilterExtent.h"
+@@ -3893,8 +3894,19 @@ bool CLinuxRendererGLES::UploadTexture(int index)
+   bool ret{false};
+ 
+   YuvImage &dst = m_buffers[index].image;
++  // Hades: two views that are still where the decoder wrote them go each to its half of the
++  // textures, which are then the same as with both joined in memory first (HalvesUploadGLES.h)
++  VideoHalves halves;
++  const bool apart = m_buffers[index].videoBuffer->GetHalves(halves);
++  if (apart && UploadHalves(index, halves))
++  {
++    m_buffers[index].loaded = true;
++    return true;
++  }
+   m_buffers[index].videoBuffer->GetPlanes(dst.plane);
+   m_buffers[index].videoBuffer->GetStrides(dst.stride);
++  if (apart && !dst.plane[0]) // (no memory for the picture of both)
++    return false;
+ 
+   if (m_format == AV_PIX_FMT_NV12)
+   {
+@@ -4737,6 +4749,41 @@ bool CLinuxRendererGLES::UploadPlanarYUVTexture(int source)
+   return true;
+ }
+ 
++bool CLinuxRendererGLES::UploadHalves(int source, const VideoHalves& halves)
++{
++  CPictureBuffer& buf = m_buffers[source];
++  const YuvImage& im = buf.image;
++  if (m_pixelStoreKey == 0 || (m_format != AV_PIX_FMT_YUV420P && m_format != AV_PIX_FMT_YUV420P10) ||
++      !KODI::HALVES::Fit(halves, im.width, im.height, im.cshift_x, im.cshift_y, im.bpp))
++    return false;
++  // (a texture larger than its plane has an edge, which LoadPlane() fills)
++  for (int plane = 0; plane < 3; ++plane)
++  {
++    const CYuvPlane& texture = buf.fields[FIELD_FULL][plane];
++    if (texture.texwidth != (plane == 0 ? im.width : im.width >> im.cshift_x) ||
++        texture.texheight != (plane == 0 ? im.height : im.height >> im.cshift_y))
++      return false;
++  }
++
++  VerifyGLState();
++  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++  for (int plane = 0; plane < 3; ++plane)
++  {
++    // (the formats of UploadPlanarYUVTexture())
++    const GLenum format = im.bpp == 2 || m_planarR8 ? GL_RED
++                          : plane == 2              ? GL_ALPHA
++                                                    : GL_LUMINANCE;
++    KODI::HALVES::UploadPlane(m_textureTarget, buf.fields[FIELD_FULL][plane].id, m_pixelStoreKey,
++                              format, im.bpp, halves, plane,
++                              plane == 0 ? im.width : im.width >> im.cshift_x,
++                              plane == 0 ? im.height : im.height >> im.cshift_y);
++  }
++  VerifyGLState();
++
++  CalculateTextureSourceRects(source, 3);
++  return true;
++}
++
+ void CLinuxRendererGLES::DeletePlanarYUVTexture(int index)
+ {
+   YuvImage &im = m_buffers[index].image;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index a0e964d05ff226fad0b2a3b89e9f42fc5cb74c06..d035d4ca19f695fbdbcc02f0df85ed54305c1fb9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -182,6 +182,9 @@ protected:
+   virtual bool CreateTexture(int index);
+ 
+   bool UploadPlanarYUVTexture(int index);
++  //! Hades: the same textures, from two views that are still apart (KODI::HALVES); false where
++  //! they cannot be made so
++  bool UploadHalves(int index, const VideoHalves& halves);
+   void DeletePlanarYUVTexture(int index);
+   bool CreatePlanarYUVTexture(int index);
+   virtual bool SkipUploadYUV(int index) { return false; }
