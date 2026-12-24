@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dom Cobley <popcornmix@gmail.com>
+Date: Sun, 6 Dec 2026 00:59:49 +0000
+Subject: [PATCH] [ActiveAE] Keep the atempo tempo for small sync corrections
+
+At a tempo, every sync correction changed the tempo of the atempo filter.
+FFmpeg's atempo restarts its alignment from the current position on each
+change, so the input it consumes no longer matches its output times the
+tempo, which is what the engine counts as buffered. At 1.5x the count
+fell by about 0.4% of the time played, the measured delay with it, and the
+sync loop held audio up to a second behind the video without seeing an
+error.
+
+Keep the atempo tempo for a correction while the stream is in sync, and
+correct the small difference with the resampler as at normal speed. Any
+other change of the ratio, such as a change of the clock's speed, picks
+the tempo from the ratio as before, so the pitch stays corrected.
+
+(cherry picked from commit f20094a64bcad4d6ec3645241348a1ad2eeefbe0)
+
+Hades: the same change.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  3 ++-
+ .../Engines/ActiveAE/ActiveAEStream.cpp       | 21 +++++++++----------
+ .../Engines/ActiveAE/ActiveAEStream.h         |  2 +-
+ 3 files changed, 13 insertions(+), 13 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 9952843e65f83a8e3078ab4ff43faad047813dad..feb98d9f37d12b8268d16f89e00d98a20c4acc4d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -5053,7 +5053,8 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+   {
+     if (stream->m_processingBuffers)
+     {
+-      stream->m_processingBuffers->SetRR(stream->CalcResampleRatio(error), m_settings.atempoThreshold);
++      stream->m_processingBuffers->SetRR(stream->CalcResampleRatio(error),
++                                         m_settings.atempoThreshold, true);
+     }
+   }
+   else if (stream->m_processingBuffers)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index e78a47c899d24753b3355f02a373d73393dd2c3d..dc0ed7d304a98e8f417fb6a53b5df35e8c031b6a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -834,18 +834,17 @@ bool CActiveAEStreamBuffers::IsDrained()
+     return false;
+ }
+ 
+-void CActiveAEStreamBuffers::SetRR(double rr, double atempoThreshold)
++void CActiveAEStreamBuffers::SetRR(double rr, double atempoThreshold, bool keepTempo)
+ {
+-  if (fabs(rr - 1.0) < atempoThreshold)
+-  {
+-    m_resampleBuffers->SetRR(rr);
+-    m_atempoBuffers->SetTempo(1.0);
+-  }
+-  else
+-  {
+-    m_resampleBuffers->SetRR(1.0);
+-    m_atempoBuffers->SetTempo(1.0/rr);
+-  }
++  // Atempo forgets how far its output has drifted from the tempo whenever the tempo changes, so
++  // its output stops matching the input it is counted as having consumed. Keep its tempo for small
++  // corrections and leave them to the resampler, as at normal speed.
++  float tempo = m_atempoBuffers->GetTempo();
++  if (!keepTempo || fabs(rr * static_cast<double>(tempo) - 1.0) >= atempoThreshold)
++    tempo = static_cast<float>(fabs(rr - 1.0) < atempoThreshold ? 1.0 : 1.0 / rr);
++
++  m_resampleBuffers->SetRR(rr * static_cast<double>(tempo));
++  m_atempoBuffers->SetTempo(tempo);
+ }
+ 
+ double CActiveAEStreamBuffers::GetRR()
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 749dbe98ca2a0865aa8c55785cd419ee6f57dc41..be5a5b5cdd86ad68c9952f0b235b489b9e614880 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -191,7 +191,7 @@ public:
+   void Flush();
+   void SetDrain(bool drain);
+   bool IsDrained();
+-  void SetRR(double rr, double atempoThreshold);
++  void SetRR(double rr, double atempoThreshold, bool keepTempo = false);
+   double GetRR();
+   void FillBuffer();
+   bool DoesNormalize();
