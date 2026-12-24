@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Wed, 2 Dec 2026 13:15:39 +0000
+Subject: [PATCH] [posix] Close inherited descriptors in spawned children
+
+Kodi starts programs with fork() and exec() from System.Exec and the
+ping fallback, and the children inherit every descriptor Kodi holds
+without close-on-exec: sockets of its servers, open files, and GPU
+render nodes that libraries open without the flag. A program run this
+way can then use Kodi's JSON-RPC and EventServer sockets as Kodi.
+Close all descriptors above those a child is meant to get, with
+close_range() where the system has it and with a close() loop up to
+the descriptor limit elsewhere. The limit is read before fork(), so
+that the child calls only async-signal-safe functions, and a limit
+sysconf() cannot name still closes the first _POSIX_OPEN_MAX
+descriptors. On Darwin the limit is getdtablesize(), the bound the
+kernel applies, because sysconf() returns LONG_MAX there for an
+unlimited soft limit. Android always takes the loop, because its
+seccomp policy kills a process that calls close_range() up to
+Android 12.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+(cherry picked from commit e1a2fbb0fd05d3315cda1c51311a78dd192dd954)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ cmake/treedata/freebsd/tests.txt              |   1 +
+ cmake/treedata/linux/tests.txt                |   1 +
+ cmake/treedata/osx/tests.txt                  |   1 +
+ xbmc/Util.cpp                                 |   7 +-
+ xbmc/platform/linux/network/NetworkLinux.cpp  |   6 +-
+ xbmc/platform/posix/utils/CMakeLists.txt      |   6 +-
+ xbmc/platform/posix/utils/Descriptors.cpp     | 106 ++++++++++++++++++
+ xbmc/platform/posix/utils/Descriptors.h       |  27 +++++
+ xbmc/platform/posix/utils/test/CMakeLists.txt |   3 +
+ .../posix/utils/test/TestDescriptors.cpp      |  74 ++++++++++++
+ 10 files changed, 225 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/platform/posix/utils/Descriptors.cpp
+ create mode 100644 xbmc/platform/posix/utils/Descriptors.h
+ create mode 100644 xbmc/platform/posix/utils/test/CMakeLists.txt
+ create mode 100644 xbmc/platform/posix/utils/test/TestDescriptors.cpp
+
+diff --git a/cmake/treedata/freebsd/tests.txt b/cmake/treedata/freebsd/tests.txt
+index 2ccbe92f96acf44ad4dc3afcb82a588fe8dab5dc..95c2e86e115b2b0825d9b447505ebf68560e1b8a 100644
+--- a/cmake/treedata/freebsd/tests.txt
++++ b/cmake/treedata/freebsd/tests.txt
+@@ -1 +1,2 @@
+ xbmc/platform/posix/filesystem/test platform/posix/filesystem/test
++xbmc/platform/posix/utils/test platform/posix/utils/test
+diff --git a/cmake/treedata/linux/tests.txt b/cmake/treedata/linux/tests.txt
+index ad809aef6a4ad5c7f988faf54660026d7245a1cc..0169d5482cf3b6661f9d42eaec4f80ef330c1676 100644
+--- a/cmake/treedata/linux/tests.txt
++++ b/cmake/treedata/linux/tests.txt
+@@ -2,3 +2,4 @@ xbmc/cores/RetroPlayer/shaders/gl/test test/retroplayer/shaders/gl
+ xbmc/cores/RetroPlayer/shaders/gles/test test/retroplayer/shaders/gles
+ xbmc/platform/linux/test platform/linux/test
+ xbmc/platform/posix/filesystem/test platform/posix/filesystem/test
++xbmc/platform/posix/utils/test platform/posix/utils/test
+diff --git a/cmake/treedata/osx/tests.txt b/cmake/treedata/osx/tests.txt
+index 9377790dcab7b3ecf75fd8a41c51114e88a23924..e1efc5a3cce1a021da87dfb703eb8538cee99a65 100644
+--- a/cmake/treedata/osx/tests.txt
++++ b/cmake/treedata/osx/tests.txt
+@@ -1,3 +1,4 @@
+ xbmc/cores/RetroPlayer/shaders/gl/test test/retroplayer/shaders/gl
+ xbmc/platform/darwin/osx/storage/test platform/darwin/osx/storage/test
+ xbmc/platform/posix/filesystem/test platform/posix/filesystem/test
++xbmc/platform/posix/utils/test platform/posix/utils/test
+diff --git a/xbmc/Util.cpp b/xbmc/Util.cpp
+index 9161beff811bea649e51c86fda6a86f33eea4f44..5ae868cf82b784a2876798ea88a93681e6065f74 100644
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -18,6 +18,8 @@
+ #endif
+ 
+ #ifdef TARGET_POSIX
++#include "platform/posix/utils/Descriptors.h"
++
+ #include <dirent.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+@@ -1673,6 +1675,7 @@ bool CUtil::Command(const std::vector<std::string>& arrArgs, bool waitExit)
+   printf("\n");
+ #endif
+ 
++  const long descriptorLimit = KODI::UTILS::POSIX::GetDescriptorLimit();
+   pid_t child = fork();
+   int n = 0;
+   if (child == 0)
+@@ -1686,9 +1689,7 @@ bool CUtil::Command(const std::vector<std::string>& arrArgs, bool waitExit)
+       else if (child != 0)
+         _exit(0);
+     }
+-    close(0);
+-    close(1);
+-    close(2);
++    KODI::UTILS::POSIX::CloseDescriptorsFrom(0, descriptorLimit);
+     if (!arrArgs.empty())
+     {
+       char **args = (char **)alloca(sizeof(char *) * (arrArgs.size() + 3));
+diff --git a/xbmc/platform/linux/network/NetworkLinux.cpp b/xbmc/platform/linux/network/NetworkLinux.cpp
+index f9a184d5d11edfdcb365f9a16355576df1d83630..b99c3c0e4651aeae8f885c2124ac27ad495888e0 100644
+--- a/xbmc/platform/linux/network/NetworkLinux.cpp
++++ b/xbmc/platform/linux/network/NetworkLinux.cpp
+@@ -12,6 +12,8 @@
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ 
++#include "platform/posix/utils/Descriptors.h"
++
+ #include <algorithm>
+ #include <chrono>
+ #include <errno.h>
+@@ -52,6 +54,7 @@ bool PingWithCommand(unsigned long remoteIp, unsigned int timeoutMs)
+   if (!inet_ntop(AF_INET, &address, host, sizeof(host)))
+     return false;
+ 
++  const long descriptorLimit = KODI::UTILS::POSIX::GetDescriptorLimit();
+   const pid_t child = fork();
+   if (child < 0)
+   {
+@@ -64,8 +67,7 @@ bool PingWithCommand(unsigned long remoteIp, unsigned int timeoutMs)
+     if (nullFd < 0 || dup2(nullFd, STDIN_FILENO) < 0 || dup2(nullFd, STDOUT_FILENO) < 0 ||
+         dup2(nullFd, STDERR_FILENO) < 0)
+       _exit(127);
+-    if (nullFd > STDERR_FILENO)
+-      close(nullFd);
++    KODI::UTILS::POSIX::CloseDescriptorsFrom(STDERR_FILENO + 1, descriptorLimit);
+ 
+     // Avoid ping-specific timeout options; their syntax and resolution vary by implementation.
+     execlp("ping", "ping", "-n", "-c", "1", host, static_cast<char*>(nullptr));
+diff --git a/xbmc/platform/posix/utils/CMakeLists.txt b/xbmc/platform/posix/utils/CMakeLists.txt
+index 8fb2abce070fa070986b1bd821cccf861647828c..59e0e2638ee8959a8538aad63b98d4b4850fee3f 100644
+--- a/xbmc/platform/posix/utils/CMakeLists.txt
++++ b/xbmc/platform/posix/utils/CMakeLists.txt
+@@ -1,8 +1,10 @@
+-set(SOURCES Mmap.cpp
++set(SOURCES Descriptors.cpp
++            Mmap.cpp
+             PosixInterfaceForCLog.cpp
+             SharedMemory.cpp)
+ 
+-set(HEADERS FileHandle.h
++set(HEADERS Descriptors.h
++            FileHandle.h
+             Mmap.h
+             PosixInterfaceForCLog.h
+             SharedMemory.h)
+diff --git a/xbmc/platform/posix/utils/Descriptors.cpp b/xbmc/platform/posix/utils/Descriptors.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d26191d292153b066f8da7b076cb714d5e62b4b
+--- /dev/null
++++ b/xbmc/platform/posix/utils/Descriptors.cpp
+@@ -0,0 +1,106 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Descriptors.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <limits.h>
++
++#include <fcntl.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++long KODI::UTILS::POSIX::GetDescriptorLimit()
++{
++#if defined(TARGET_DARWIN)
++  // sysconf() returns LONG_MAX for an unlimited soft limit, this is the bound the kernel applies
++  return getdtablesize();
++#else
++  return sysconf(_SC_OPEN_MAX);
++#endif
++}
++
++void KODI::UTILS::POSIX::CloseDescriptorsFrom(int first, long limit)
++{
++// Android's seccomp policy kills a caller of close_range() up to Android 12
++#if defined(SYS_close_range) && !defined(TARGET_ANDROID)
++  if (syscall(SYS_close_range, first, ~0U, 0) == 0)
++    return;
++
++  // close_range covers every descriptor above first, including ones that
++  // outlive a lowered soft limit, and the limit may be huge: enumerate the
++  // open descriptors instead of closing every number up to the limit. Walk
++  // /proc/self/fd with getdents64() so only async-signal-safe calls run
++  // between fork() and exec()
++#ifdef SYS_getdents64
++  {
++    struct DirEntry
++    {
++      int64_t d_ino;
++      uint64_t d_off;
++      uint16_t d_reclen;
++      uint8_t d_type;
++      char d_name[];
++    };
++
++    const int dirFd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    if (dirFd >= 0)
++    {
++      alignas(DirEntry) char buffer[256];
++      bool valid = true;
++      for (ssize_t length = syscall(SYS_getdents64, dirFd, buffer, sizeof(buffer));
++           valid && length > 0; length = syscall(SYS_getdents64, dirFd, buffer, sizeof(buffer)))
++      {
++        const char* entry = buffer;
++        const char* const end = buffer + length;
++        while (valid && static_cast<size_t>(end - entry) >= sizeof(DirEntry))
++        {
++          const auto* record = reinterpret_cast<const DirEntry*>(entry);
++          if (record->d_reclen < sizeof(DirEntry) || entry + record->d_reclen > end)
++          {
++            valid = false;
++            break;
++          }
++
++          long fd = 0;
++          bool digits = false;
++          const char* name = record->d_name;
++          for (; *name >= '0' && *name <= '9'; ++name)
++          {
++            fd = fd * 10 + (*name - '0');
++            digits = true;
++          }
++          if (digits && *name == '\0' && fd >= first && fd != dirFd)
++            close(static_cast<int>(fd));
++
++          entry += record->d_reclen;
++        }
++      }
++      close(dirFd);
++      return;
++    }
++  }
++#endif
++
++  // sysconf() reports an unknown limit as -1
++  if (limit < _POSIX_OPEN_MAX)
++    limit = _POSIX_OPEN_MAX;
++
++  for (long fd = first; fd < limit; fd++)
++    close(static_cast<int>(fd));
++  return;
++#endif
++
++  // sysconf() reports an unknown limit as -1
++  if (limit < _POSIX_OPEN_MAX)
++    limit = _POSIX_OPEN_MAX;
++
++  for (long fd = first; fd < limit; fd++)
++    close(static_cast<int>(fd));
++}
+diff --git a/xbmc/platform/posix/utils/Descriptors.h b/xbmc/platform/posix/utils/Descriptors.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8bdd9b37dcbb7f59b6a1af5f181869f2603ddf4
+--- /dev/null
++++ b/xbmc/platform/posix/utils/Descriptors.h
+@@ -0,0 +1,27 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI::UTILS::POSIX
++{
++
++/**
++ * The limit of the process on file descriptor numbers, or -1 if it is
++ * unknown. Not async-signal-safe: to be called before fork().
++ */
++long GetDescriptorLimit();
++
++/**
++ * Close every file descriptor from \p first upwards, in a child between
++ * fork() and exec(). \p limit is what GetDescriptorLimit() returned before
++ * fork().
++ */
++void CloseDescriptorsFrom(int first, long limit);
++
++} // namespace KODI::UTILS::POSIX
+diff --git a/xbmc/platform/posix/utils/test/CMakeLists.txt b/xbmc/platform/posix/utils/test/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..383ad3ae7228c75cb101a027fa5f4b7091aa5307
+--- /dev/null
++++ b/xbmc/platform/posix/utils/test/CMakeLists.txt
+@@ -0,0 +1,3 @@
++set(SOURCES TestDescriptors.cpp)
++
++core_add_test_library(platform_posix_utils_test)
+diff --git a/xbmc/platform/posix/utils/test/TestDescriptors.cpp b/xbmc/platform/posix/utils/test/TestDescriptors.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3dbb4d03ff77be1b76d1b25564e495722e60124
+--- /dev/null
++++ b/xbmc/platform/posix/utils/test/TestDescriptors.cpp
+@@ -0,0 +1,74 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "platform/posix/utils/Descriptors.h"
++
++#include <cerrno>
++#include <cstdlib>
++
++#include <fcntl.h>
++#include <gtest/gtest.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++namespace
++{
++
++bool IsClosed(int fd)
++{
++  return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
++}
++
++void ExpectSuccess(pid_t child)
++{
++  int status = 0;
++  ASSERT_EQ(waitpid(child, &status, 0), child);
++  ASSERT_TRUE(WIFEXITED(status));
++  EXPECT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
++}
++
++} // namespace
++
++TEST(TestDescriptors, CloseDescriptorsFrom)
++{
++  const long limit = KODI::UTILS::POSIX::GetDescriptorLimit();
++  const pid_t child = fork();
++  ASSERT_NE(child, -1);
++
++  if (child == 0)
++  {
++    const int kept = open("/dev/null", O_RDONLY);
++    const int first = open("/dev/null", O_RDONLY);
++    const int second = open("/dev/null", O_RDONLY);
++    if (kept < 0 || first < kept || second < first)
++      _exit(EXIT_FAILURE);
++
++    KODI::UTILS::POSIX::CloseDescriptorsFrom(first, limit);
++
++    _exit(!IsClosed(kept) && IsClosed(first) && IsClosed(second) ? EXIT_SUCCESS : EXIT_FAILURE);
++  }
++
++  ExpectSuccess(child);
++}
++
++TEST(TestDescriptors, CloseDescriptorsFromUnknownLimit)
++{
++  const pid_t child = fork();
++  ASSERT_NE(child, -1);
++
++  if (child == 0)
++  {
++    KODI::UTILS::POSIX::CloseDescriptorsFrom(STDIN_FILENO, -1);
++
++    _exit(IsClosed(STDIN_FILENO) && IsClosed(STDOUT_FILENO) && IsClosed(STDERR_FILENO)
++              ? EXIT_SUCCESS
++              : EXIT_FAILURE);
++  }
++
++  ExpectSuccess(child);
++}
