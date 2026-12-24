@@ -816,6 +816,28 @@ snapshot() {
   rm -rf $S $S.filtered
 }
 
+# How the start that the journal $1 is of ended, in $2 and in one line of the kernel log. The last thing that a shutdown
+# or a restart leaves in the journal is that journald stops. Without it that start was cut: it hung, it lost its power,
+# or the drive that Hades runs from stopped answering, and then nothing more could be kept, nor what the interface did
+# after it (issue 74: its records ended in the middle of a list, and nothing said that they were cut there).
+how_ended() {
+  local said
+  if tail -n 40 "$1" | grep -q 'systemd-journald\[[0-9]*\]: Journal stopped$'; then
+    said="That start ended with a shutdown or a restart: its journal is whole."
+    echo "$said" > "$2"
+  else
+    said="That start did not end with a shutdown: its journal stops at $(tail -n 1 "$1" | awk '{ print $1, $2, $3 }')."
+    {
+      echo "$said"
+      echo "It hung, it lost its power, or the drive that Hades runs from stopped answering (a USB drive that lost its"
+      echo "connection). What happened after that time is not in these records. The last lines before it:"
+      echo
+      tail -n 12 "$1"
+    } > "$2"
+  fi
+  echo "hades-diag: previous-boot: $said" > /dev/kmsg 2>/dev/null
+}
+
 # The start before this one, as the journal kept it in the storage (hades_diag_journal in the init, or the
 # setting of LibreELEC; the machine ID is kept in the storage, so "-b -1" is that start, and journalctl does not
 # take --merge with -b): previous-boot/journal.txt.gz, the last 8 MiB of it, and journal-kernel.txt.gz, the
@@ -828,6 +850,7 @@ snapshot() {
 # in the kernel log says which of the two it was ("hades-diag: previous-boot: ...").
 # With initcall_debug (the switch was on in that start), previous-boot/not-returned.txt lists the drivers that the
 # journal shows starting and not returned by its last line (not_returned).
+# previous-boot/ended.txt says how that start ended, as far as its journal tells it (how_ended).
 previous_boot() {
   local P=$T/previous-boot why= list
   rm -rf $P $P.filtered; mkdir -p $P
@@ -838,6 +861,7 @@ previous_boot() {
       last 8388608 $T/previous.txt | clean > $T/previous.clean
       gzip -c $T/previous.clean > $P/journal.txt.gz
       not_returned "the journal of that start" $T/previous.clean $P/not-returned.txt
+      how_ended $T/previous.clean $P/ended.txt
       rm -f $T/previous.clean
       lim journalctl -b -1 -k --no-pager > $T/previous.txt
       last 8388608 $T/previous.txt | clean | gzip > $P/journal-kernel.txt.gz

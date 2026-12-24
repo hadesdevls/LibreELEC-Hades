@@ -7,6 +7,7 @@
 # initcall_debug and not returned by its last line. The logs here are made up after the journal of issue 14 (a start
 # that hung while snd_virtuoso, snd_usb_audio, nvidia and cfg80211 started), in the two forms the diagnostics read: the
 # journal ("<time> <host> kernel: ...") and busybox dmesg ("[    5.983000] ..."). The busybox of a system runs both.
+# And of how_ended(), which writes previous-boot/ended.txt: whether that start ended with a shutdown.
 #
 # Usage: not_returned_test.sh <busybox> <not-returned.awk> <collect.sh>
 # Exit 0 when every check passes, 1 when one fails, 2 when the test could not run.
@@ -116,6 +117,29 @@ check "the file is the summary and the drivers" "$(head -n 1 "$T/nr.txt" 2>/dev/
 check "its first line goes to the kernel log" "$(cat "$T/kmsg" 2>/dev/null)" "hades-diag: previous-boot: $(head -n 1 "$T/out1")"
 check "without initcall_debug no file" "$([ -e "$T/none.txt" ] && echo there || echo none)" none
 check "the shell said nothing else" "$(cat "$T/sh.out")" ""
+
+# 7. how_ended() of collect.sh: a start that ended with a shutdown, and one whose journal is cut
+H=$T/h.sh
+sed -n '/^how_ended() {$/,/^}$/p' "$C" > "$H"
+check "collect.sh writes previous-boot/ended.txt from the journal" \
+  "$(grep -c '^how_ended() {$' "$H")/$(grep -c 'how_ended \$T/previous.clean \$P/ended.txt' "$C")" "1/1"
+sed -i "s#> /dev/kmsg#>> $T/kmsg2#" "$H"
+j() { echo "Dec 19 17:58:$1 [hostname] $2"; }
+{ j 01 "systemd[1]: Started kodi.service."; j 27 "connmand[1625]: Remove interface eth0"; } > "$T/cut.txt"
+{ cat "$T/cut.txt"; j 40 "systemd-journald[765]: Received SIGTERM from PID 1 (systemd-shutdow)."; j 40 "systemd-journald[765]: Journal stopped"; } > "$T/whole.txt"
+# (journald started again in the middle of a session says so too: that is no shutdown)
+{ j 00 "systemd-journald[765]: Journal stopped"; for n in $(seq 10 59); do j "$n" "kernel: line $n"; done; } > "$T/again.txt"
+{ cat "$H"; for n in cut whole again; do echo "how_ended $T/$n.txt $T/$n.ended"; done; } > "$T/s2.sh"
+env -i PATH="$T/bb" "$T/bb/sh" "$T/s2.sh" > "$T/sh2.out" 2>&1
+check "a start that was cut: said, with the time of its last line" "$(head -n 1 "$T/cut.ended" 2>/dev/null)" \
+  "That start did not end with a shutdown: its journal stops at Dec 19 17:58:27."
+check "and its last lines are there" "$(tail -n 1 "$T/cut.ended" 2>/dev/null)" "$(tail -n 1 "$T/cut.txt")"
+check "a start that was shut down: said, and nothing else" "$(cat "$T/whole.ended" 2>/dev/null)" \
+  "That start ended with a shutdown or a restart: its journal is whole."
+check "journald started again in the middle of it does not count as a shutdown" "$(head -n 1 "$T/again.ended" 2>/dev/null)" \
+  "That start did not end with a shutdown: its journal stops at Dec 19 17:58:59."
+check "each goes to the kernel log too" "$(grep -c '^hades-diag: previous-boot: That start ' "$T/kmsg2" 2>/dev/null)" 3
+check "and the shell said nothing else" "$(cat "$T/sh2.out")" ""
 
 echo "not-returned: $ok checks passed, $bad failed"
 [ $bad = 0 ]

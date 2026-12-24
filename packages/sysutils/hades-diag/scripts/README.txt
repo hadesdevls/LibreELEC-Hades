@@ -37,7 +37,8 @@ WHAT IS WRITTEN HERE
       kernel lines in journal-kernel.txt.gz), up to its last line. It tells how a start ended that hung or
       lost its power before it could save anything. So the journal of a start that stopped is in the
       folder of the start AFTER it: after a start that stops, start the PC once more with the switch on
-      and look there. While the switch is on, the journal of each start is kept in the PC's storage for
+      and look there. ended.txt says if that start ended with a shutdown or was cut (it hung, it lost its
+      power, or the drive that Hades runs from stopped answering), and at what time. While the switch is on, the journal of each start is kept in the PC's storage for
       this (16 MiB at most); once it is off, that journal is deleted. Where there is no journal of the
       start before, NONE.txt says why (for example: the switch was off in that start, or it was the very
       first start of a new installation, which only makes room for your data and keeps nothing) and lists
