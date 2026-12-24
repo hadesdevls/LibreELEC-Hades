@@ -74,12 +74,12 @@ DEV = {
     'vbutton': (0x06, 'LNXPWRBN/button/input0', {POWER}),
     'vkeyboard': (0x06, 'py-evdev-uinput', {ENTER, POWER} | ARROWS),
 }
-IDS = list(range(31660, 31675)) + list(range(31770, 31780)) + [31914]
+IDS = list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914]
 # (the texts of the settings that send a person to that screen)
 ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
-DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}
+DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot'}
 SPANISH = ('es_es', 'es_ar', 'es_mx')
 
 
@@ -411,7 +411,8 @@ def font_checks(mod, say):
         for what in mod.WHAT:
             for locked in mod.LOCKED:
                 detail = ('L' * 89 + '.img.gz (8589934592 bytes) SHA-256 ' + 'abcd' * 16
-                          if what == 'other' else 'LibreELEC-Hades-2.0')
+                          if what == 'other' else 'W' * 40 + ' (' + 'W' * 58 + ') Boot0001' if what == 'boot' else
+                          'LibreELEC-Hades-2.0')
                 s = mod.Screen(io.StringIO(), t, what, detail, locked)
                 tall = 0
                 for tries, first in ((3, False), (0, True)):
@@ -557,7 +558,8 @@ def checks(mod, say):
             f'what is asked, {what}: the screen says it')
     # (the questions of the seal: what each is about, and what a "no" does)
     for what, n in (('installer', 31770), ('line', 31771), ('nokey', 31772), ('sealfail', 31773), ('writable', 31774),
-                    ('shell', 31775), ('rescue', 31776), ('internal', 31777), ('other', 31914)):
+                    ('shell', 31775), ('rescue', 31776), ('internal', 31777), ('other', 31914),
+                    ('boot', 31840)):
         detail = 'DETAIL-%s' % what
         for tries in (3, 0):
             r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), what=what, detail=detail, tries=tries)
@@ -572,6 +574,11 @@ def checks(mod, say):
             say((ends[0] in f, ends[1] in f) == (off, not off),
                 f'{what} ({tries} attempts): the end of the question says '
                 f'{"the computer turns off" if off else "nothing changes"}')
+    # (a name as long as hades-bootnext may give it, 110 characters: what tells two systems apart may be at its end)
+    detail = 'W' * 40 + ' (' + 'x' * 58 + ') Boot0001'
+    r = Run(mod, ['button'], lambda c: iter(idle(8)), what='boot', detail=detail)
+    say(len(detail) == 110 and detail.replace(' ', '') in flat(r.console).replace(' ', ''),
+        'another system: its name in full')
     r = Run(mod, ['button'], lambda c: iter(idle(8)), what='line',
             detail='BOOT_IMAGE=/KERNEL boot=UUID=1 \x1b]0;x\x07 quiet ' + 'y' * 400)
     f = flat(r.console)
@@ -636,7 +643,7 @@ def strings_and_init(say):
     mod = load(SOURCE, 'hades_confirm_texts')
     en = po(os.path.join(LANGUAGES, 'resource.language.en_gb', 'strings.po'))
     say(all(len(en.get(n, [])) == 1 and en[n][0] == (mod.TEXTS[n], '') for n in IDS),
-        'en_gb: #31660 to #31674, #31770 to #31779 and #31914 once each, msgid as the screen has it, msgstr empty')
+        'en_gb: #31660 to #31674, #31770 to #31779, #31840 and #31914 once each, msgid as the screen has it, msgstr empty')
     for n in IDS:
         if len(en.get(n, [])) == 1 and en[n][0][0] != mod.TEXTS[n]:
             print(f'  #{n}: {en[n][0][0]!r}\n   screen: {mod.TEXTS[n]!r}')
@@ -649,7 +656,7 @@ def strings_and_init(say):
     for lang in langs:
         tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
         ok = all(len(tr.get(n, [])) == 1 for n in IDS)
-        say(ok, f'{lang}: #31660 to #31674, #31770 to #31779 and #31914 once each')
+        say(ok, f'{lang}: #31660 to #31674, #31770 to #31779, #31840 and #31914 once each')
         if not ok:
             continue
         say(all(tr[n][0][0] == mod.TEXTS[n] for n in IDS), f'{lang}: the msgids are the English ones')
@@ -728,7 +735,7 @@ MUTANTS = {
     'P19 every question says that the computer turns off': (
         'ENDS = {False: (31668, 31673), True: (31778, 31779)}', 'ENDS = {False: (31778, 31779), True: (31778, 31779)}'),
     'P20 the kernel line and the step not shown': (
-        "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}",
+        "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot'}",
         "DETAILED = {'approved', 'older'}"),
     'P22 a truncated file digest': ("LONG = {'other', 'line',", "LONG = {'line',"),
     'P21 the end of the question for the power button alone as for the code': (

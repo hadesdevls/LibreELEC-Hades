@@ -13,8 +13,8 @@
 #     update is not applied, it says so, nothing is mounted or written; a signature that cannot be made: the same, and
 #     the file system gone; do_cleanup takes it away before it cleans up the temporary update folder;
 #   - hades_sb_renew: the request of the settings (sbkey) read once, never through a link, and only as one of its forms
-#     ("renew" or "retry" with four digits, "cancel", "keep"); nothing in a start without the seal or in Live, nothing
-#     without a request when no renewal is under way, or when one was left (phase kept) and its record is in the storage
+#     ("renew" or "retry" with four digits, "cancel", "keep"); nothing in a start without the seal, in Live or in one
+#     that restarts into another system, nothing without a request when no renewal is under way, or when one was left (phase kept) and its record is in the storage
 #     (run where it is not, as after a hard reset, to make it again); run where the boot partition
 #     has no state but the storage has a record of a renewal (a file, never through a link); nothing without the EFI
 #     variables; the boot partition and the EFI variables writable only while hades-sb-renew runs, and made read-only
@@ -150,6 +150,7 @@ UPDATE_KERNEL=KERNEL
 HADES_REQ=\$R/storage/.hades-requests
 HADES_UNSEALED=\$R/flash/hades-unsealed
 HADES_SEAL_SKIP=\$(cat \$R/skip 2>/dev/null)
+HADES_BOOT_CHOSEN=\$(cat \$R/chosen 2>/dev/null)
 LIVE=\$(cat \$R/live 2>/dev/null)
 HADES_SYS_UP=\$(cat \$R/sysup 2>/dev/null)
 HADES_REQ_RESTART=""
@@ -289,6 +290,9 @@ checks() { # the checks, on the init $1
   ok $([ ! -s "$R/calls" ] && [ -e "$R/storage/.hades-requests/sbkey" ]; echo $?) 'every start without the seal: nothing'
   renew_setup "renew 1234"; echo yes > "$R/live"; harness hades_sb_renew renew
   ok $([ ! -s "$R/calls" ]; echo $?) 'Live: nothing'
+  renew_setup "renew 1234"; echo 0001 > "$R/chosen"; harness hades_sb_renew renew
+  ok $([ ! -s "$R/calls" ] && [ ! -s "$R/mounts" ] && [ -e "$R/storage/.hades-requests/sbkey" ]; echo $?) \
+     'a start that restarts into another system: nothing (the request waits)'
   renew_setup ""; harness hades_sb_renew renew
   ok $([ ! -s "$R/calls" ] && [ ! -s "$R/mounts" ]; echo $?) 'no request, no renewal under way: nothing'
   local rec="$R/sysroot/storage/.hades-secureboot/renew"
@@ -372,6 +376,7 @@ I17|/^hades_sb_renew() {$/,/^}$/{/^  mount -o remount,ro \/sysroot\/flash$/d}
 I18|s#^  \[ -n "\$req" \] || \[ -f "\$st" \] || { \[ -f "\$rec" \] && \[ ! -L "\$rec" \]; } || return 0$#  [ -n "$req" ] || [ -f "$st" ] || return 0#
 I19|s#^  \[ -n "\$req" \] || \[ -f "\$st" \] || { \[ -f "\$rec" \] && \[ ! -L "\$rec" \]; } || return 0$#  [ -n "$req" ] || [ -f "$st" ] || [ -f "$rec" ] || return 0#
 I20|s#'phase kept' "\$st" 2>/dev/null && \[ -f "\$rec" \] && \[ ! -L "\$rec" \] && return 0$#'phase kept' "$st" 2>/dev/null \&\& return 0#
+I21|/^hades_sb_renew() {$/,/^}$/{/^  \[ -z "\$HADES_BOOT_CHOSEN" \] || return 0$/d}
 MUT
 echo "$CAUGHT of $M mutations caught"
 echo "$VERDICT"

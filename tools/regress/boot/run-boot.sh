@@ -245,6 +245,13 @@
 #                each; while the system is sealed, only those that the seal names can be set, and for the others a
 #                request is left for the init (root's only, through no link, not where the storage is in memory); each
 #                of its 25 mutations must fail the checks that it is about, and no other
+#   bootallow    (2.1) another system of the PC allowed at the computer, once (the init: boot_allow_test.py, with the
+#                busybox of the initramfs, and hades-bootnext with the one of the image): one start for each case, from
+#                the requests to the seal or the restart: who is asked about what, the name coming from the firmware
+#                and never run by a shell; what is kept on the boot partition, and what the settings are told; only an
+#                entry that is still the one that was allowed goes to the seal, 10 at most; the restart goes where the
+#                person chose, and every other variable stays as it was; taking a system away; each of its 14 mutations
+#                must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -256,7 +263,7 @@
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
-#                                                              powercut bootnext
+#                                                              powercut bootnext bootallow
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1384,7 +1391,7 @@ stage_sbrenew() {
   rg_log "$L" bash "$HERE/sb_init_test.sh" "$bb" "$T/$I" "$T/$P/hades-sb-sign" $S/init
   v=$(rg_pass "$L" '^sb-init: [1-9][0-9]* checks passed, 0 failed$' '^  FAIL |^MUTATION ')
   rg_item sb-init "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 20); do
+  for m in $(seq 1 21); do
     if grep -a -q "^mutation I$m caught" "$L"; then rg_item sb-init.mut.I$m PASSED "$(grep -a -m1 "^mutation I$m caught" "$L" | cut -c1-150)"
     else rg_item sb-init.mut.I$m FAILED "$(grep -a -m1 "MUTATION I$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1499,5 +1506,27 @@ stage_bootnext() {
   rg_rm "$RG_W/bootnext" "$T"
 }
 
+# (2.1) another system of the PC allowed at the computer (boot_allow_test.py), and its mutations
+stage_bootallow() {
+  local bb rb L v m T=$RG_W/le-bootallow S=projects/Generic/filesystem/usr/lib/libreelec/hades-bootnext
+  local I=packages/sysutils/busybox/scripts/init
+  # (the busybox of the initramfs runs the init, and the one of the image hades-bootnext, as in a start)
+  bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox rb=$(busybox_of_image)
+  rg_le_tree "$T" $S $I
+  if [ ! -x "$bb" ] || [ -z "$rb" ] || [ ! -f "$T/$S" ] || [ ! -f "$T/$I" ]; then
+    rg_item boot-allow FAILED "no busybox of the initramfs or of the image, or no hades-bootnext or init at $REGRESS_LE_REF"
+    return 1
+  fi
+  L=$RG_W/logs/boot-allow.log
+  rg_log "$L" python3 -I "$HERE/boot_allow_test.py" "$bb" "$rb" "$T/$I" "$T/$S" "$RG_W/boot-allow"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item boot-allow "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(seq 1 14); do
+    if grep -a -q "^ok: mutation A$m caught" "$L"; then rg_item boot-allow.mut.A$m PASSED "$(grep -a -m1 "^ok: mutation A$m caught" "$L" | cut -c5-150)"
+    else rg_item boot-allow.mut.A$m FAILED "$(grep -a -m1 "mutation A$m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/boot-allow" "$T"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow" "$@"

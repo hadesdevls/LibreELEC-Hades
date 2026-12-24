@@ -926,9 +926,11 @@ load_splash() {
 # always; nothing when the firmware does not say which entry this start came from, or does not take it. The system
 # does the same with usr/lib/libreelec/hades-bootnext (busybox here has no od: the two bytes of the number are copied
 # as they are, behind 4 bytes of attributes, non-volatile and seen by the firmware and by the system; efivarfs takes
-# one write as the whole variable). What was done is on a line "hades-bootnext:" in the kernel log.
+# one write as the whole variable). What was done is on a line "hades-bootnext:" in the kernel log. Not where a person
+# chose at this start, at the computer, another system for the next one (HADES_BOOT_CHOSEN, hades_boot_request).
 keep_this_start() {
   local v=/sys/firmware/efi/efivars g=8be4df61-93ca-11d2-aa0d-00e098032b8c mounted="" said
+  [ -z "$HADES_BOOT_CHOSEN" ] || return 0
   [ -d "$v" ] || return 0
   if ! /usr/bin/busybox mountpoint -q "$v"; then
     /usr/bin/busybox mount -t efivarfs efivarfs "$v" 2>/dev/null || return 0
@@ -4688,7 +4690,8 @@ hades_iommu_report() {
 #     for writing, no write outside its partitions, no SCSI, ATA, NVMe or MMC command that writes or reads its sectors,
 #     no other driver and no usbfs for its USB device; a disk that comes back after the seal is sealed again;
 #   - nothing on the boot partition changes but the diagnostics (hades-diag, and the switch DIAG-ON/DIAG-OFF);
-#   - no EFI variable is written but BootNext, to this system or to Windows (usr/lib/libreelec/hades-bootnext);
+#   - no EFI variable is written but BootNext, to this system, to Windows or to another system that a person allowed
+#     here (usr/lib/libreelec/hades-bootnext, hades_boot_request);
 #   - with the key of Secure Boot in its slot, the slot is not opened and its sectors are not read, and so is the file
 #     of the drive's secrets where the drive has one (hades_drive_keep);
 #   - a device gets firmware only from the system image (firmware=: the image's own file in place of one that a person
@@ -4911,8 +4914,8 @@ hades_writable_partitions() {
 }
 
 # The yes of a person at the computer (usr/lib/libreelec/hades-confirm) to what $1 names (once, always, menu, any,
-# approved, older, installer, line, nokey, sealfail, writable, shell, rescue, internal; $2: what it is about), on the
-# screen and in the language of Kodi, for 60 seconds: the power button of the computer, or a code of arrows drawn for
+# approved, older, installer, line, nokey, sealfail, writable, shell, rescue, internal, boot; $2: what it is about), on
+# the screen and in the language of Kodi, for 60 seconds: the power button of the computer, or a code of arrows drawn for
 # it and shown only on the screen, typed with a keyboard or a remote and then OK. A wrong code takes an attempt: 3 in a start, and 10 since a person last said yes here, counted
 # on the boot partition (hades-confirm-wrong) before the question is asked, so that a start cut off while it asks keeps
 # them taken; a yes sets them back to 0. Without an attempt left, or where they cannot be counted, only the power
@@ -5047,6 +5050,119 @@ hades_flash_rw() {
   return $rc
 }
 
+# The other systems of this computer (SteamOS, another Linux) that BootNext may name once sealed: each allowed by a
+# person here, once, and kept on the boot partition (hades-boot-allowed), which the seal keeps. A line for each:
+# the SHA-256 of the variable of its boot entry and the name that was asked about, as hades-bootnext status says them;
+# the last 8, since the seal takes 10 entries and this system and Windows are two. An entry that is no longer byte for
+# byte the one that was allowed, or that hades-bootnext no longer takes for another system's, is not given to the seal:
+# a person is asked again.
+HADES_BOOT_ALLOWED=/sysroot/flash/hades-boot-allowed
+HADES_BOOT_CHOSEN=""
+
+hades_bootnext() {
+  hades_system /bin/sh /usr/lib/libreelec/hades-bootnext "$@" </dev/null 2>/dev/null
+}
+
+# the lines of the systems that are allowed
+hades_boot_kept() {
+  sed -n '/^[0-9a-f]\{64\} ./p' "$HADES_BOOT_ALLOWED" 2>/dev/null | tail -n 8
+}
+
+# the lines $1 in place of those, or none: 1 when the boot partition could not be written. (The names come from the
+# firmware: they go through a file, never into a command.)
+hades_boot_keep() {
+  local rc
+  if [ -n "$1" ]; then
+    echo "$1" >/tmp/hades-boot-allowed && hades_flash_rw "cp /tmp/hades-boot-allowed $HADES_BOOT_ALLOWED"
+  else
+    hades_flash_rw "rm -f $HADES_BOOT_ALLOWED"
+  fi
+  rc=$?
+  rm -f /tmp/hades-boot-allowed
+  return $rc
+}
+
+# the numbers of the entries that are allowed, of those that the firmware has now ($1: what hades-bootnext status
+# says), for the line of the seal: "0001,0004"
+hades_boot_entries() {
+  { hades_boot_kept | sed 's/^/kept /'; echo "$1"; } | awk '
+    $1 == "kept" { kept[$2] = 1; next }
+    /^other=[0-9A-F][0-9A-F][0-9A-F][0-9A-F][|]/ {
+      split(substr($0, 7), f, "|")
+      if (f[2] in kept) out = out (out == "" ? "" : ",") f[1]
+    }
+    END { print out }'
+}
+
+# the request "boot", "allow NNNN SHA-256" (hades-bootnext allow, for "Restart into another system" of Kodi): to start
+# the system of that boot entry now, and to let the seal name it from then on. Asked here with the name that the entry
+# has in the firmware, never one that the request says. With a yes BootNext names it and the computer restarts at once
+# (hades_seal_prepare); with a no, or where it cannot be done, the start goes on and the settings say so.
+hades_boot_request() {
+  local d=$HADES_REQ v=/sysroot/sys/firmware/efi/efivars req="" n sum st name s x left said=""
+  hades_request_file "$d/boot" && req=$(head -n 1 "$d/boot" 2>/dev/null)
+  rm -f /sysroot/storage/.hades-requests/boot
+  n=$(echo "$req" | sed -n 's/^allow \([0-9A-F]\{4\}\) [0-9a-f]\{64\}$/\1/p')
+  sum=$(echo "$req" | sed -n 's/^allow [0-9A-F]\{4\} \([0-9a-f]\{64\}\)$/\1/p')
+  if [ -z "$n" ] || [ -z "$sum" ]; then
+    hades_request_result "boot: not a request (taken as nothing)"
+    return 0
+  fi
+  st=$(hades_bootnext status)
+  name=$(echo "$st" | sed -n "s/^other=$n|$sum|[a-z]*|\(.*\)$/\1/p")
+  if [ -z "$name" ]; then
+    hades_request_result "boot: failed (the firmware no longer has the entry $n as it was)"
+    return 0
+  fi
+  if ! hades_boot_kept | grep -q "^$sum "; then
+    if ! hades_confirm boot "$name"; then
+      hades_request_result "boot: not allowed (nobody allowed it at the computer)"
+      return 0
+    fi
+    # (what an entry of the same name was allowed as before it changed goes)
+    left=$(hades_boot_kept | while read -r s x; do
+      [ "$x" = "$name" ] && ! echo "$st" | grep -q "^other=[0-9A-F]*|$s|" || echo "$s $x"
+    done)
+    hades_boot_keep "$({ echo "$left"; echo "$sum $name"; } | grep . | tail -n 8)" ||
+      hades_seal_say "$name was allowed at the computer, which could not be kept on the boot partition: it is asked again"
+  fi
+  # (the EFI variables are read-only here but for this)
+  case " $HADES_SYS_UP " in
+    *" efivars "*)
+      if mount -o remount,rw $v; then
+        said=$(hades_bootnext other "$n" "$sum")
+        mount -o remount,ro $v
+      fi
+      ;;
+  esac
+  if echo "$said" | grep -qx "bootnext=$n"; then
+    HADES_BOOT_CHOSEN=$n
+    HADES_REQ_RESTART=yes
+    HADES_RESTART_SAY="This computer restarts into $name, as asked and allowed at the computer."
+  else
+    hades_request_result "boot: failed (BootNext could not be set to $n: ${said:-the EFI variables cannot be written})"
+  fi
+  return 0
+}
+
+# the request "noboot", a line with the SHA-256 of each: systems that are no longer allowed. Nothing asked: it raises
+# the protection.
+hades_boot_forget() {
+  local d=$HADES_REQ drop="" s x
+  hades_request_file "$d/noboot" && drop=$(head -n 32 "$d/noboot" 2>/dev/null | sed -n '/^[0-9a-f]\{64\}$/p')
+  rm -f /sysroot/storage/.hades-requests/noboot
+  if [ -z "$drop" ]; then
+    hades_request_result "noboot: not a request (taken as nothing)"
+  elif hades_boot_keep "$(hades_boot_kept | while read -r s x; do
+         echo "$drop" | grep -qxF "$s" || echo "$s $x"
+       done)"; then
+    hades_request_result "noboot: done"
+  else
+    hades_request_result "noboot: failed (the boot partition could not be written)"
+  fi
+  return 0
+}
+
 # The requests that the system left in the storage while it was sealed, done before the seal of this start. A request
 # is a file of /storage/.hades-requests, a regular file of root, never a link; what it says is taken only when it is one
 # of the words below. Each is done once: it goes, whatever comes of it, and its result is left in "result".
@@ -5055,6 +5171,9 @@ hades_flash_rw() {
 #            protection.
 #   menu     one line per change of the boot menus, as internal-disks takes it: "on" (with a yes here: the menus start
 #            the entry that shows the internal disks), "off", "wait N", "option NAME on|off"; in that order.
+#   boot     another system of this computer started now, and allowed from then on (hades_boot_request). With a yes here;
+#            the computer then restarts into it, and the other requests wait for the next start of this system.
+#   noboot   systems that are no longer allowed (hades_boot_forget). Nothing asked.
 hades_request_file() {
   [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -t "$1" 2>/dev/null | awk '{ print $5 }')" = 0 ]
 }
@@ -5065,8 +5184,15 @@ hades_requests() {
   # (the result of the requests of before stays until there are new ones: the settings read it, and take it away, when
   # Kodi starts, and a start that the menus changed by them is made again at once, before Kodi)
   [ -e "$d/unseal" ] || [ -L "$d/unseal" ] || [ -e "$d/seal" ] || [ -L "$d/seal" ] || [ -e "$d/menu" ] ||
-    [ -L "$d/menu" ] || return 0
+    [ -L "$d/menu" ] || [ -e "$d/boot" ] || [ -L "$d/boot" ] || [ -e "$d/noboot" ] || [ -L "$d/noboot" ] || return 0
   rm -f "$d/result"
+  if [ -e "$d/noboot" ] || [ -L "$d/noboot" ]; then
+    hades_boot_forget
+  fi
+  if [ -e "$d/boot" ] || [ -L "$d/boot" ]; then
+    hades_boot_request
+    [ -z "$HADES_BOOT_CHOSEN" ] || return 0
+  fi
   if [ -e "$d/unseal" ] || [ -L "$d/unseal" ]; then
     what=""
     hades_request_file "$d/unseal" && what=$(head -n 1 "$d/unseal" 2>/dev/null)
@@ -5347,8 +5473,8 @@ hades_drive_first() {
 # /storage/.hades-requests/sbkey, "renew CODE", "retry CODE", "cancel" or "keep" (CODE: four digits, what the person
 # types at the firmware). hades-sb-renew of the system that runs makes it in steps, one start each, while the boot
 # partition and the EFI variables can still be written, and keeps where it is on the boot partition (hades-sb-renew),
-# which the seal keeps from everything but the init: only in a start that is to be sealed, never in Live. Where the
-# firmware has to ask something (shim's MokManager, where the person says yes and types the code), what to do is said on
+# which the seal keeps from everything but the init: only in a start that is to be sealed, never in Live, nor in one that
+# restarts into another system (HADES_BOOT_CHOSEN): its steps are starts of this one. Where the firmware has to ask something (shim's MokManager, where the person says yes and types the code), what to do is said on
 # the screen and the system starts again at once (HADES_REQ_RESTART). A renewal left as it is ("keep") is not looked at
 # again until it is asked for, but for its record in the storage, made again where it is gone.
 HADES_RESTART_SAY=""
@@ -5356,6 +5482,7 @@ hades_sb_renew() {
   local d=$HADES_REQ req="" st=/sysroot/flash/hades-sb-renew prog=/usr/lib/hades-secureboot/hades-sb-renew out rc line
   local rec=/sysroot/storage/.hades-secureboot/renew
   [ -z "$HADES_SEAL_SKIP" ] && [ ! -f "$HADES_UNSEALED" ] && [ "$LIVE" != yes ] || return 0
+  [ -z "$HADES_BOOT_CHOSEN" ] || return 0
   if [ -e "$d/sbkey" ] || [ -L "$d/sbkey" ]; then
     hades_request_file "$d/sbkey" && req=$(head -n 1 "$d/sbkey" 2>/dev/null)
     rm -f "$d/sbkey"
@@ -5417,7 +5544,7 @@ hades_sb_renew() {
 # for the first start and a boot partition over the network; whatever else keeps the seal from being put stops the
 # start (hades_stop), never a start without the seal that nobody asked for.
 hades_seal_prepare() {
-  local f=/sys/kernel/security st cur win list slot="" lock=confidentiality writable="" keep_slot keep_dir state why
+  local f=/sys/kernel/security st cur win list others slot="" lock=confidentiality writable="" keep_slot keep_dir state why
   local storage=/sysroot/storage rec=/sysroot/flash/hades-sb-key fp=""
   if [ "$HADES_INSTALLER" = yes ]; then
     # (the installer writes any disk of this computer, and its line gives a console of root: allowed at the computer,
@@ -5463,12 +5590,15 @@ hades_seal_prepare() {
       hades_confirm internal ||
         hades_stop "the entry that shows the internal disks, chosen at the boot menu, was not allowed at the computer"
     fi
-    # BootNext: the entry of this start and the one of Windows, as hades-bootnext reads them
-    st=$(hades_system /bin/sh /usr/lib/libreelec/hades-bootnext status </dev/null 2>/dev/null)
+    # BootNext: the entry of this start, the one of Windows and those of other systems that a person allowed here, as
+    # hades-bootnext reads them
+    st=$(hades_bootnext status)
     cur=$(echo "$st" | sed -n 's/^current=\([0-9A-F][0-9A-F][0-9A-F][0-9A-F]\)$/\1/p')
     win=$(echo "$st" | sed -n 's/^windows=\([0-9A-F][0-9A-F][0-9A-F][0-9A-F]\)$/\1/p')
     list=$cur
     [ -n "$win" ] && [ "$win" != "$cur" ] && list="${list:+$list,}$win"
+    others=$(hades_boot_entries "$st")
+    [ -n "$others" ] && list="${list:+$list,}$others"
     # the key slot, where it is now (in Live, in the storage of the disk of /flash: hades_live_storage)
     [ "$LIVE" = yes ] && hades_live_storage && storage=$HADES_LIVE_STORAGE
     keep_slot=$HADES_SB_SLOT keep_dir=$HADES_SB_SLOT_DIR
