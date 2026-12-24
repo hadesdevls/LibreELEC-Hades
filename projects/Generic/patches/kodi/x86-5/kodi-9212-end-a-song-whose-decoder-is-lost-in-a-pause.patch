@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:53:22 +0000
+Subject: [PATCH] [PAPlayer] End a song whose decoder is lost after a paused
+ seek
+
+A change of audio stream can lose the decoder. If a seek was waiting for
+the end of the pause, resuming kept waiting for that seek. Nothing could
+do it any more, the stream stayed paused, and the song never ended.
+
+Drop what is queued and resume the stream so that it can drain.
+
+Fixes: 6ae864c75d13 ("[PAPlayer] Reopen the next cue track after a lost decoder")
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index bef3feb40977e36e4282114fe435ecca0c0046a6..63fb482cea975319e9133c321a0e52b4d2ad27c6 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -76,8 +76,11 @@ void PAPlayer::SoftStart(bool wait/* = false */)
+       continue;
+     if (si->m_pausedSeek >= 0)
+     {
+-      if (si->m_seekFrame >= 0)
++      if (si->m_seekFrame >= 0 && !si->m_decoderLost)
+         continue;
++      // Without a decoder nothing can seek, and a paused stream never drains.
++      if (si->m_decoderLost)
++        si->m_stream->Flush();
+       // An audio stream change has already primed the new stream here.
+       si->m_pausedSeek = -1;
+     }
