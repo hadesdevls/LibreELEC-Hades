@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026-present Hades
+//
+// What Now has under its keys for who may use the whole TV: the buttons of one's own, the tracks of what plays, and when
+// to turn off. It comes after the rest of Now, that a guest and a hurried finger do not wait for it.
+import {el, hide} from './dom.js';
+import {state, level} from './link.js';
+import {row} from './kit.js';
+import {plays} from './now.js';
+import {audio, subtitles, sleep, power, sleepText, audioNow, subtitleNow, tongue, about} from './tracks.js';
+import {own} from './moments.js';
+import {t} from './text.js';
+
+export function extra(shell) {
+  const mine = own(shell), sound = row({icon: 'speaker', name: t('track.audio'), run: () => audio(shell)});
+  const subs = row({icon: 'subs', name: t('track.subs'), run: () => subtitles(shell)});
+  const picture = level() >= 3 && row({icon: 'picture', name: t('picture'), run: () => shell.open('picture', 'look')});
+  const later = row({icon: 'timer', name: t('sleep'), run: sleep}), off = row({icon: 'power', name: t('power.now'), run: power});
+  return {rows: el('div', {class: 'group'}, sound.node, subs.node, picture && picture.node, later.node, off.node), own: mine.node, update() {
+    const on = plays(), now = audioNow(), under = subtitleNow(), can = state.can || {};
+    mine.update();
+    hide(sound.node, !on || !now);
+    if (now)
+      sound.set({value: tongue(now), help: about(now)});
+    hide(subs.node, !on || state.tracks?.s === undefined);
+    subs.set({value: under ? tongue(under) : t('subs.off')});
+    if (picture) {
+      hide(picture.node, !on);
+      picture.set({value: state.pic?.name || t('look.is.plain')});
+    }
+    later.set({value: sleepText()});
+    hide(off.node, !can.suspend && !can.off && !can.restart);
+  }};
+}

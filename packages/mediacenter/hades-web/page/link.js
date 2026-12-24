@@ -3,7 +3,7 @@
 //
 // The phone in touch with the player: letting it in, staying there, coming back by itself, one order after another, and
 // what is known of the TV (state). It draws nothing.
-import {Channel, Refused, Strange, join, random} from './channel.js';
+import {Channel, PIECE, Refused, Strange, join, random} from './channel.js';
 
 const KIND = 'application/x-hades-box';
 const STORE = 'hades-web';
@@ -20,7 +20,11 @@ const WAITS = [0, 300, 1000, 2000, 4000];
  */
 export const state = {phase: 'start', digits: '', lost: 0};
 const watchers = new Set();
-export const watch = fn => watchers.add(fn);
+/** Tells fn what is new, until the function that this gives is called */
+export const watch = fn => {
+  watchers.add(fn);
+  return () => watchers.delete(fn);
+};
 function change(more) {
   Object.assign(state, more);
   for (const fn of watchers)
@@ -128,8 +132,8 @@ function told(news) {
     keep(trying);
     trying = null;
     more.phase = 'welcome';
-    // (what this phone may do is known already; the rest comes with the session that begins now)
-    more.me ||= {level: entered};
+    // (what this phone may do is known already; the rest comes with the session that begins now: soon)
+    more.me ||= {level: entered, soon: true};
     tries = -1;
   } else if (more.me && state.phase !== 'welcome')
     more.phase = 'in';
@@ -240,13 +244,13 @@ addEventListener('online', hurry);
 
 // ------------------------------------------------------------------------------------------- orders
 
-const queue = [];
-let busy = false;
+const queue = [], wanted = [];
+let busy = false, ordered = false;
 const MOST = 3; // presses that wait: more would go on after the finger stopped
 const STEPS = {seekby: 86400, volumeby: 20}; // the most that the player takes at once
 
 function fail() {
-  for (const {done} of queue.splice(0))
+  for (const {done} of [...queue.splice(0), ...wanted.splice(0)])
     done('lost');
 }
 
@@ -260,7 +264,8 @@ export function order(op, arg) {
     hurry();
     return Promise.resolve('lost');
   }
-  const waits = queue.find(o => o.op === op);
+  // (what waits for the same thing: of the orders with a name, the ones of that name)
+  const waits = queue.find(o => o.op === op && (!Array.isArray(arg) || o.arg[0] === arg[0]));
   if (waits && (op.endsWith('to') || op === 'text')) {
     waits.arg = arg;
     return waits.result;
@@ -271,17 +276,45 @@ export function order(op, arg) {
   }
   if (queue.length >= MOST)
     return Promise.resolve('late');
-  const one = {op, arg};
+  return add(queue, {op, arg});
+}
+/**
+ * Asks for something to show: a list, a picture, what the meters say. It waits until no order of a finger does, however
+ * many there are, and what is asked for twice comes once.
+ */
+export function pull(op, arg) {
+  if (state.phase !== 'in' || state.lost)
+    return Promise.resolve('lost');
+  const key = JSON.stringify([op, arg]);
+  return wanted.find(o => o.key === key)?.result || add(wanted, {op, arg, key});
+}
+let sending = Promise.resolve();
+/** A file (Uint8Array) and the order that takes it, one after another: what came of it, as with order() */
+export function send(op, bytes, arg) {
+  const doing = async () => {
+    if (state.phase !== 'in' || state.lost)
+      return 'lost';
+    for (let at = 0; at === 0 || at < bytes.length; at += PIECE) {
+      const came = await add(wanted, {op: 'upload', arg: [at, bytes.slice(at, at + PIECE)]});
+      if (came !== 'done')
+        return came;
+    }
+    return add(wanted, {op, arg});
+  };
+  return sending = sending.then(doing, doing);
+}
+function add(list, one) {
   one.result = new Promise(done => one.done = done);
-  queue.push(one);
+  list.push(one);
   next();
   return one.result;
 }
 async function next() {
-  if (busy || !queue.length)
+  if (busy || !(queue.length || wanted.length))
     return;
   busy = true;
-  const {op, arg, done} = queue.shift();
+  ordered = queue.length > 0;
+  const {op, arg, done} = (ordered ? queue : wanted).shift();
   try {
     done(await channel.order(op, arg));
   } catch {
@@ -290,10 +323,11 @@ async function next() {
     fail();
     line?.abort();
   }
-  busy = false;
+  busy = ordered = false;
   next();
 }
-export const isBusy = () => busy || queue.length > 0;
+/** Whether an order of a finger waits for its answer */
+export const isBusy = () => ordered || queue.length > 0;
 
 export async function leave() {
   try {
@@ -307,12 +341,15 @@ export async function leave() {
 
 // ------------------------------------------------------------------------------------------- what comes of the state
 
+/** Now, in the clock of the player (ms), that is the one of the times that it says */
+export const clock = () => performance.now() - skew;
+
 /** How far what plays is, in ms: worked out here, since the player says it only when it is not what one expects */
 export function position() {
   const now = state.now;
   if (!now || now.s === 'none')
     return 0;
-  const at = now.t + (performance.now() - skew - now.at) * now.speed;
+  const at = now.t + (clock() - now.at) * now.speed;
   return Math.max(0, now.d > 0 ? Math.min(at, now.d) : at);
 }
 

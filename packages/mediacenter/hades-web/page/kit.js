@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026-present Hades
+//
+// The controls that the sections share. Each one is {node, set(...)}: what it shows is given to it with set(), and it
+// touches only what changes. What it does is given to it with run.
+import {el, set, fill, button, icon, sheet, shut, say, buzz, draw} from './dom.js';
+import {state} from './link.js';
+import {locale, t} from './text.js';
+
+export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// ------------------------------------------------------------------------------------------- figures, as each language
+const kinds = new Map();
+const kind = (key, more) => {
+  const name = locale() + key;
+  if (!kinds.has(name))
+    kinds.set(name, new Intl.NumberFormat(locale(), more));
+  return kinds.get(name);
+};
+export const num = (v, digits = 0) => kind(`n${digits}`, {minimumFractionDigits: digits, maximumFractionDigits: digits}).format(v);
+export const signed = (v, digits = 0) =>
+  kind(`s${digits}`, {minimumFractionDigits: digits, maximumFractionDigits: digits, signDisplay: 'exceptZero'}).format(v);
+/** With the digits that a light or a frequency deserves: 0.05, 4.6, 230 */
+export const some = v => num(v, Math.abs(v) >= 10 || Number.isInteger(v) ? 0 : Math.abs(v) >= 1 ? 1 : 2);
+/** 46 GB, in powers of ten as disks are sold */
+export function size(bytes) {
+  const units = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte'];
+  let n = 0;
+  for (; bytes >= 999.5 && n < units.length - 1; ++n)
+    bytes /= 1000;
+  return kind(`u${n}${bytes < 10}`, {style: 'unit', unit: units[n], maximumFractionDigits: n > 1 && bytes < 10 ? 1 : 0}).format(bytes);
+}
+/** How long ago (seconds since 1970): 3 hours ago, yesterday */
+export function ago(when) {
+  const s = Math.round(when - Date.now() / 1000), words = new Intl.RelativeTimeFormat(locale(), {numeric: 'auto'});
+  for (const [unit, of] of [['day', 86400], ['hour', 3600], ['minute', 60]])
+    if (Math.abs(s) >= of)
+      return words.format(Math.round(s / of), unit);
+  return words.format(0, 'minute');
+}
+/** What a list says with commas and an and */
+export const list = words => new Intl.ListFormat(locale(), {type: 'conjunction'}).format(words);
+
+// ------------------------------------------------------------------------------------------- pages and rows
+
+export const page = (title, ...inside) => el('div', {class: 'page pad'}, title && el('h1', {text: title}), ...inside);
+export const part = (title, ...inside) => el('section', {}, title && el('h2', {text: title}), ...inside);
+export const note = (text, ...more) => el('div', {class: 'note'}, icon('info'), el('span', {}, el('span', {text}), ...more));
+export const cap = text => el('p', {class: 'cap', text});
+
+/** A line of a group: its name, a word more, its value, and what it does */
+export function row({icon: drawn, name = '', help = '', value = '', run, go = !!run, ...more}) {
+  const b = el('b', {text: name, dir: 'auto'}), small = el('small', {text: help, hidden: !help, dir: 'auto'});
+  const v = el('span', {class: 'v', text: value, hidden: !value, dir: 'auto'});
+  const node = el(run ? 'button' : 'div', {class: 'row', type: run ? 'button' : null, ...more, on: run ? {click: run} : {}},
+    drawn && icon(drawn), el('span', {class: 'm'}, b, small), v, go && el('span', {class: 'go'}, icon('go')));
+  return {node, set({name: n, help: h, value: w, ...rest}) {
+    if (n !== undefined)
+      set(b, {text: n});
+    if (h !== undefined)
+      set(small, {text: h, hidden: !h});
+    if (w !== undefined)
+      set(v, {text: w, hidden: !w});
+    set(node, rest);
+  }};
+}
+
+export function toggle({name, help = '', run, icon: drawn}) {
+  const b = el('b', {text: name, dir: 'auto'}), small = el('small', {text: help, hidden: !help, dir: 'auto'});
+  const node = el('button', {type: 'button', class: 'row', role: 'switch', 'aria-checked': 'false',
+    on: {click: () => run(node.getAttribute('aria-checked') !== 'true')}},
+  drawn && icon(drawn), el('span', {class: 'm'}, b, small), el('span', {class: 'sw'}));
+  return {node, set({on, name: n = name, help: h = help, off = false}) {
+    set(node, {'aria-checked': String(!!on), disabled: off});
+    set(b, {text: n});
+    set(small, {text: h, hidden: !h});
+  }};
+}
+
+/** One of a few, in sight: options [[id, name]] */
+export function seg(name, options, pick, now) {
+  const node = el('div', {class: 'seg', role: 'group', 'aria-label': name});
+  const use = id => {
+    for (const one of node.children)
+      set(one, {'aria-pressed': String(one.dataset.id === String(id))});
+  };
+  node.append(...options.map(([id, text]) => el('button', {type: 'button', 'data-id': id, text, on: {click: () => {
+    use(id);
+    pick(id);
+  }}})));
+  use(now);
+  return {node, set: use};
+}
+/** The same in one line that moves: for names that somebody wrote, of which there may be many */
+export function pills(name, pick) {
+  const node = el('div', {class: 'pills', role: 'group', 'aria-label': name});
+  return {node, set(options, now) {
+    fill(node, options, () => options.map(([id, text]) =>
+      el('button', {type: 'button', 'data-id': id, text, dir: 'auto', on: {click: () => pick(id)}})));
+    for (const one of node.children)
+      set(one, {'aria-pressed': String(one.dataset.id === String(now))});
+  }};
+}
+
+/** The arrows go from one to the next, as in any list of which one is chosen */
+export function radios(name, rows) {
+  const node = el('div', {class: 'group', role: 'radiogroup', 'aria-label': name, on: {keydown: e => {
+    const step = {ArrowDown: 1, ArrowUp: -1}[e.key], all = [...node.querySelectorAll('[role=radio]:not(:disabled)')];
+    if (!step || !all.length)
+      return;
+    e.preventDefault();
+    e.stopPropagation();
+    all[(all.indexOf(document.activeElement) + step + all.length) % all.length].focus();
+  }}}, ...rows);
+  return node;
+}
+export const radio = ({name, help = '', on, run, ...more}) => el('button', {type: 'button', class: 'row', role: 'radio',
+  'aria-checked': String(!!on), autofocus: on, ...more, on: {click: run}},
+el('span', {class: 'm'}, el('b', {text: name, dir: 'auto'}), help && el('small', {text: help, dir: 'auto'})), icon('tick'));
+
+/** A panel to choose one: options [[id, name, help]]; pick(id) */
+export function choose(title, options, now, pick, ...more) {
+  sheet(title, [radios(title, options.map(([id, name, help]) => radio({name, help, on: id === now, run: () => {
+    shut();
+    pick(id);
+  }}))), ...more]);
+}
+
+// ------------------------------------------------------------------------------------------- what is moved
+
+/** Does the last of what is asked for, one at a time: a finger moves faster than an answer comes */
+export function last(run) {
+  let busy = false, waits = null;
+  return async (...args) => {
+    waits = args;
+    if (busy)
+      return;
+    busy = true;
+    while (waits) {
+      const mine = waits;
+      waits = null;
+      await run(...mine);
+    }
+    busy = false;
+  };
+}
+
+let ids = 0;
+/**
+ * A number that a finger moves. words(v): how it is said; zero: where the line begins, if not at its start; run(v): as
+ * it moves, the last one when the one before is done. It does not move under a finger when the player says another.
+ */
+export function slider({name, help = '', min, max, step = 1, words = v => num(v), zero, run, id = `slide-${++ids}`}) {
+  const input = el('input', {type: 'range', min, max, step, id}), says = el('output', {for: id, class: 'num'});
+  const small = el('small', {text: help, hidden: !help, dir: 'auto'});
+  const node = el('div', {class: 'sl'}, el('div', {class: 'l'}, el('label', {for: id, text: name, dir: 'auto'}), says), input, small);
+  const at = v => clamp((v - input.min) / (input.max - input.min || 1), 0, 1) * 100, go = last(run);
+  let until = 0;
+  const paint = v => {
+    const p = at(v), z = zero === undefined ? 0 : at(zero);
+    input.style.setProperty('--p', Math.max(p, z) + '%');
+    input.style.setProperty('--z', Math.min(p, z) + '%');
+    set(says, {text: words(v)});
+    set(input, {'aria-valuetext': words(v)});
+  };
+  input.addEventListener('input', () => {
+    until = performance.now() + 1500;
+    paint(+input.value);
+    go(+input.value);
+  });
+  return {node, input, set({value, help: h = help, off = false, min: low, max: high}) {
+    if (low !== undefined)
+      set(input, {min: low, max: high});
+    set(input, {disabled: off});
+    set(small, {text: h, hidden: !h});
+    if (performance.now() > until) {
+      input.value = value;
+      paint(value);
+    }
+  }, held: () => performance.now() < until};
+}
+
+/** Two buttons, and between them what it is at: for what is told by the ear, a little at a time */
+export function stepper({less, more, by}) {
+  const big = el('span'), small = el('small');
+  const press = (name, drawn, n) => button({name, icon: drawn, bare: true, class: 'round', run: () => {
+    buzz(8);
+    by(n);
+  }});
+  return {node: el('div', {class: 'big3'}, press(less, 'minus', -1),
+    el('div', {class: 'num', role: 'status'}, big, small), press(more, 'plus', 1)),
+  set(text, help) {
+    set(big, {text});
+    set(small, {text: help});
+  }};
+}
+
+// ------------------------------------------------------------------------------------------- asking, and files
+
+/** Before what cannot be taken back, or would surprise: yes: what the button says, a verb */
+export function sure(title, text, yes, run) {
+  sheet(title, [text && el('p', {class: 'soft', text}), el('div', {class: 'acts end'},
+    button({name: t('cancel'), class: 'btn', autofocus: true, run: shut}), button({name: yes, class: 'btn on', run: () => {
+      shut();
+      run();
+    }}))]);
+}
+
+/** A name, as somebody writes it; the most: as Kodi takes it */
+export function named(title, text, before, yes, run) {
+  const input = el('input', {type: 'text', value: before, maxlength: 60, autocomplete: 'off', enterkeyhint: 'done', autofocus: true,
+    'aria-label': title});
+  sheet(title, [el('form', {on: {submit: e => {
+    e.preventDefault();
+    const name = input.value.trim();
+    if (!name)
+      return input.focus();
+    shut();
+    run(name);
+  }}}, text && el('p', {class: 'soft', text}), el('div', {class: 'find'}, input), el('button', {class: 'btn on wide', text: yes}))]);
+  input.select();
+}
+
+/** A file of this phone; what the browser shows first is of accept, and what it is is looked at anyway */
+export async function pickFile(accept, most, take) {
+  const input = el('input', {type: 'file', accept, hidden: true});
+  input.addEventListener('change', () => {
+    input.remove();
+    if (input.files[0])
+      readFile(input.files[0], most, take);
+  });
+  input.addEventListener('cancel', () => input.remove());
+  document.body.append(input);
+  input.click();
+}
+export async function readFile(file, most, take) {
+  if (file.size > most)
+    return say(t('file.large', {most: size(most)}));
+  try {
+    take(new Uint8Array(await file.arrayBuffer()), file.name);
+  } catch {
+    say(t('file.no'));
+  }
+}
+/** Something that this phone keeps, as any other download */
+export function keepFile(name, parts, type) {
+  const url = URL.createObjectURL(new Blob(parts, {type}));
+  const link = el('a', {href: url, download: name, hidden: true});
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+/** To paste it somewhere else. The way of today asks for https, that a page of the house has not: then as it was before */
+export async function copy(text) {
+  let good = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    good = true;
+  } catch {
+    const box = el('textarea', {class: 'sr', readonly: true}), from = document.activeElement;
+    box.value = text;
+    (from?.closest('.sheet') || document.body).append(box);
+    box.select();
+    good = document.execCommand('copy');
+    box.remove();
+    from?.focus({preventScroll: true});
+  }
+  say(good ? t('copied') : t('copied.not'));
+}
+
+// ------------------------------------------------------------------------------------------- what is looked at
+
+/** Every so often, one after another, while the node is on the page, somebody looks, and the player is there */
+export function every(ms, node, run) {
+  let there = false;
+  // (it may be in a window of its own, that somebody closes)
+  const isThere = () => node.isConnected && node.ownerDocument.defaultView !== null;
+  const look = async () => {
+    there ||= isThere();
+    if (there && !isThere())
+      return;
+    if (there && !node.ownerDocument.hidden && !state.lost && state.phase === 'in')
+      await run();
+    setTimeout(look, there ? ms : 50);
+  };
+  look();
+}
+
+export const INK = {paper: '#F7F6F2', ash: '#9CA1AB', light: '#FFDEB3', grid: '#ffffff14', quiet: '#ffffff70'};
+/**
+ * A drawing as large as its place: ratio: its height for its width, or 0 to fill what holds it; draw(ctx, width, height).
+ * It is always from left to right: figures and curves are, in every language.
+ */
+export function drawing(name, ratio, draw) {
+  const canvas = el('canvas', {role: 'img', 'aria-label': name}), node = el('div', {class: ratio ? 'graph' : 'graph fill', dir: 'ltr'}, canvas);
+  const paint = () => {
+    const w = node.clientWidth, h = ratio ? Math.round(w * (typeof ratio === 'function' ? ratio(w) : ratio)) : node.clientHeight;
+    if (!w || !h)
+      return;
+    const r = Math.min(3, devicePixelRatio || 1), [cw, ch] = [Math.round(w * r), Math.round(h * r)];
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+      if (ratio)
+        canvas.style.height = h + 'px';
+    }
+    const x = canvas.getContext('2d');
+    x.setTransform(r, 0, 0, r, 0, 0);
+    x.clearRect(0, 0, w, h);
+    x.font = '400 14px Jost, sans-serif';
+    x.lineWidth = 1;
+    x.lineJoin = 'round';
+    draw(x, w, h);
+  };
+  new ResizeObserver(paint).observe(node);
+  document.fonts?.ready.then(paint);
+  return {node, canvas, paint, tell: text => set(canvas, {'aria-label': text})};
+}
+/** A line through points [[x, y]] */
+export function line(x, points, color, width, dash = []) {
+  x.beginPath();
+  x.setLineDash(dash);
+  points.forEach((p, i) => x[i ? 'lineTo' : 'moveTo'](p[0], p[1]));
+  x.strokeStyle = color;
+  x.lineWidth = width;
+  x.stroke();
+  x.setLineDash([]);
+}
+export function bytes(text) {
+  try {
+    return Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+/** What this phone remembers for itself; none of it is needed: a browser may keep nothing */
+export function kept(name, otherwise) {
+  try {
+    return JSON.parse(localStorage.getItem(`hades-web-${name}`)) ?? otherwise;
+  } catch {
+    return otherwise;
+  }
+}
+export function keep(name, value) {
+  try {
+    localStorage.setItem(`hades-web-${name}`, JSON.stringify(value));
+  } catch { /* (only until it is closed) */ }
+}

@@ -11,8 +11,13 @@ let texts = {}, list = [{code: ENGLISH, name: 'English'}];
 export let language = list[0];
 export const languages = () => list;
 
+/** Whether this is a computer and not something in the hand: a few texts have another way to call it (key.pc) */
+export const computer = () => matchMedia('(hover: hover) and (pointer: fine)').matches;
 /** The text of a key, with what goes in its {marks} */
-export const t = (key, more = {}) => (texts[key] ?? key).replace(/\{(\w+)\}/g, (all, mark) => more[mark] ?? all);
+export const t = (key, more = {}) => (computer() && texts[`${key}.pc`] || (texts[key] ?? key)).replace(/\{(\w+)\}/g,
+  (all, mark) => more[mark] ?? all);
+/** Whether there is a text for something that the player says in codes of its own */
+export const has = key => key in texts;
 /** As the dates and the reading of screens want its name: es-ES */
 export const locale = () => language.code.split('@')[0].replace(/_(\w+)/, (all, region) => '-' + region.toUpperCase());
 

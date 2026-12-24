@@ -13,13 +13,36 @@ const NONCE = 0xf0, LEAVE = 0xf1;
 const WHY = {1: 'unknown', 2: 'closed', 3: 'busy', 4: 'form', 5: 'session'};
 const BLOCK = 64;
 
-/** What a phone may ask for, and what goes with it */
+/**
+ * What a phone may ask for (Orders.h of Kodi), and what goes with it: 'number'; 'text'; 'named' [a name, a text]; 'piece'
+ * [where, bytes]. Then, what is not JSON of what it gives: 'words', a text; 'bytes'.
+ */
 export const OPS = {
   up: [1], down: [2], left: [3], right: [4], ok: [5], back: [6], home: [7], options: [8], info: [9],
   playpause: [16], stop: [17], seekby: [18, 'number'], seekto: [19, 'number'], chapter: [20, 'number'],
   volumeby: [32, 'number'], volumeto: [33, 'number'], mute: [34],
-  text: [48, 'text'], textdone: [49, 'text'], cover: [64],
+  text: [48, 'text'], textdone: [49, 'text'], cover: [64], more: [65], upload: [66, 'piece'],
+  settings: [80, 'named'], settingto: [81, 'named'], settingnormal: [82, 'named'], settingsnormal: [83, 'named'],
+  settingkeep: [84, 'number'], step: [85, 'number'], settingsfind: [86], safe: [87],
+  audio: [96, 'number'], subtitle: [97, 'number'], audiodelay: [98, 'number'], subtitledelay: [99, 'number'],
+  subtitlesearch: [100], subtitletake: [101, 'number'], subtitleadd: [102, 'named'], sleep: [103, 'number'],
+  rest: [104, 'number'], restart: [105, 'number'],
+  rows: [112], art: [113, 'number'], card: [114, 'number'], play: [115, 'number'], playanew: [116, 'number'],
+  next: [117, 'number'], queueout: [118, 'number'], queueplay: [119, 'number'], proposal: [120, 'number'], find: [121, 'text'],
+  findthere: [122, 'text'], cardart: [123, 'number'],
+  meters: [128, 'number'], look: [129, 'number'], try: [130, 'named'], trysave: [131, 'named'], trydrop: [132],
+  tryside: [133, 'number'], profile: [134, 'number'], original: [135, 'number'], pattern: [136, 'number'], profiles: [137],
+  profilesout: [138, null, 'words'], profilesin: [139], rulemove: [140, 'number'], ruleout: [141, 'number'], signal: [142],
+  past: [143, 'number'], profileput: [150, 'named'],
+  equalizer: [144], equalizeron: [145, 'number'], equalizerin: [146, 'named'], equalizerundo: [147], speaker: [148, 'number'],
+  equalizerown: [149, 'named'],
+  pc: [160], log: [161, 'number', 'words'], report: [162], reportpart: [163, 'number', 'bytes'], phones: [164],
+  phonelevel: [165, 'named'], phoneout: [166, 'named'], update: [167, 'number'],
+  moments: [176], moment: [177, 'number'], momentsave: [178, 'named'], momentout: [179, 'number'],
+  keys: [184], keyadd: [185, 'text'], keyout: [186, 'named'],
 };
+/** The most of a file that goes in one order */
+export const PIECE = 32 * 1024;
 
 /** The player does not take it. Nobody signs this: whoever is in between can say it too */
 export class Refused extends Error {
@@ -69,6 +92,19 @@ function hkdf(chain, input, n) {
   for (let i = 1, last = new Uint8Array(0); i <= n; ++i)
     out.push(last = mac(key, last, Uint8Array.of(i)));
   return out;
+}
+
+/** What goes with an order */
+function goes(kind, arg) {
+  if (kind === 'number')
+    return eight(arg | 0).slice(0, 4);
+  if (kind === 'text')
+    return letters(arg);
+  if (kind === 'named') {
+    const name = letters(arg[0]);
+    return join(Uint8Array.of(name.length), name, letters(arg[1] ?? ''));
+  }
+  return kind === 'piece' ? join(eight(arg[0]).slice(0, 4), arg[1]) : new Uint8Array(0);
 }
 
 /** Who begins a handshake of Noise, of the three that are used */
@@ -233,15 +269,33 @@ export class Channel {
       yield JSON.parse(new TextDecoder().decode(this.opened(box, LISTEN)));
   }
 
-  /** An order of OPS: what came of it, or the picture that was asked for (Uint8Array) */
+  /**
+   * An order of OPS: what came of it (a word), or what was asked for: a picture (Uint8Array), or what the player tells
+   * (an object, or as OPS has it). A long one comes in parts, that are asked for one after another.
+   */
   async order(op, arg) {
-    const [code, kind] = OPS[op];
-    const more = kind === 'number' ? eight(arg | 0).slice(0, 4) : kind === 'text' ? letters(arg) : new Uint8Array(0);
+    const [code, kind, gives] = OPS[op], came = await this.once(code, goes(kind, arg));
+    if (typeof came === 'string' || came.picture)
+      return came.picture || came;
+    const parts = [came.part];
+    for (let rest = came; rest.more;) {
+      rest = await this.once(OPS.more[0], new Uint8Array(0));
+      if (!rest.part)
+        throw new Strange('the rest did not come');
+      parts.push(rest.part);
+    }
+    const whole = join(...parts);
+    if (gives === 'bytes')
+      return whole;
+    const text = new TextDecoder().decode(whole);
+    return gives === 'words' ? {text} : JSON.parse(text);
+  }
+  async once(code, more) {
     const number = eight(this.sent), said = await this.ask(ORDER, join(Uint8Array.of(code), more));
-    if (said[0] === 0x69) {
+    if (said[0] === 0x69 || said[0] === 0x64) {
       if (!same(said.slice(1, 9), number))
         throw new Strange('the answer to another order');
-      return said.slice(9);
+      return said[0] === 0x69 ? {picture: said.slice(9)} : {more: said[9] === 1, part: said.slice(10)};
     }
     const told = JSON.parse(new TextDecoder().decode(said.slice(1)));
     if (told.re !== new DataView(number.buffer).getUint32(0, true))

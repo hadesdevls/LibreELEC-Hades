@@ -28,6 +28,22 @@ export function set(node, more) {
   return node;
 }
 
+/** Hidden or not, touched only when it changes: a screen reader may say again what is written again, though it is the same */
+export const hide = (node, yes) => node.hidden !== !!yes && (node.hidden = !!yes);
+
+const shows = new WeakMap();
+/** What is in it, made again only when the key is another: what does not change is not touched, nor read out again */
+export function fill(node, key, make) {
+  const now = typeof key === 'string' ? key : JSON.stringify(key);
+  if (shows.get(node) === now)
+    return false;
+  shows.set(node, now);
+  node.replaceChildren(...[make()].flat(9).filter(one => one));
+  return true;
+}
+/** The icon of something that has one already */
+export const draw = (node, name) => shows.get(node) !== name && (shows.set(node, name), node.querySelector('svg.i').replaceWith(icon(name)));
+
 // Each icon, in 24 x 24: lines (M...), filled (*M...), dots (.M...), a circle (o x y r), a rectangle (r x y w h round)
 const ICONS = {
   now: ['o 12 12 8.6', '*M10 8.6v6.8l5.4-3.4z'],
@@ -57,7 +73,34 @@ const ICONS = {
   globe: ['o 12 12 8.6', 'M3.8 12h16.4M12 3.6c5 5 5 11.8 0 16.8M12 3.6c-5 5-5 11.8 0 16.8'],
   lock: ['r 5.4 10.6 13.2 9 2.4', 'M8.4 10.6V8a3.6 3.6 0 0 1 7.2 0v2.6'],
   phone: ['r 6.6 2.8 10.8 18.4 2.6', '.M12 18.1v.01'],
+  laptop: ['r 5 5.2 14 9.8 2', 'M2.8 18.4h18.4'],
   screen: ['r 3.2 5 17.6 11 2.6', 'M6.4 19.4h11.2'],
+  library: ['r 3.2 5 17.6 11 2.6', 'M6.4 19.4h11.2'],
+  picture: ['M3.6 18.4c5-.4 6-3.2 8.2-6.8s4.2-6 8.6-6', '*o 11.6 11.8 2.1'],
+  sound: ['M4 9.6v4.8M8 6.6v10.8M12 3.8v16.4M16 7.6v8.8M20 10v4'],
+  pc: ['r 3.6 4.4 16.8 6.2 2', 'r 3.6 13.4 16.8 6.2 2', '.M7 7.5h.01M7 16.5h.01'],
+  tuning: ['M4.6 6.4h14.8M4.6 12h14.8M4.6 17.6h14.8', '*o 9 6.4 2.3', '*o 15.4 12 2.3', '*o 7.6 17.6 2.3'],
+  subs: ['r 3 5.4 18 13.2 2.6', 'M6.6 12h5M14.4 12h3M6.6 15.2h3M12.4 15.2h5'],
+  timer: ['o 12 13 7.4', 'M12 9v4l2.6 1.8M9.6 3.4h4.8'],
+  search: ['o 11 11 6.4', 'm16 16 4.4 4.4'],
+  queue: ['M4 6.6h16M4 11.6h9M4 16.6h9', '*M16 11.4v7.4l5.4-3.7z'],
+  send: ['M12 15.6V4.6M7.6 8.6 12 4.2l4.4 4.4', 'M4.6 15v3.4c0 1 .8 1.8 1.8 1.8h11.2c1 0 1.8-.8 1.8-1.8V15'],
+  save: ['M12 4.2v11M7.6 11.2 12 15.6l4.4-4.4', 'M4.6 15v3.4c0 1 .8 1.8 1.8 1.8h11.2c1 0 1.8-.8 1.8-1.8V15'],
+  power: ['M12 3.8v8', 'M7.4 6.4a7.4 7.4 0 1 0 9.2 0'],
+  restart: ['M5.2 8.2A8 8 0 1 1 4 12.6', 'M4.6 4.4v4.2h4.2'],
+  shield: ['M12 3.6 5 6.2v5.4c0 4.2 2.8 7.2 7 8.8 4.2-1.6 7-4.6 7-8.8V6.2z', 'm9 11.8 2.2 2.2 3.8-4.2'],
+  report: ['M6 3.8h8l4 4v12.4H6z', 'M9 12h6M9 15.6h6M13.6 4v4.2H18'],
+  star: ['M12 4.4 14 9.8l5.6.2-4.4 3.4 1.6 5.4-4.8-3.2-4.8 3.2 1.6-5.4L4.4 10l5.6-.2z'],
+  freeze: ['M12 3.6v16.8M4.7 7.8l14.6 8.4M19.3 7.8 4.7 16.2'],
+  bulb: ['M9.4 17.6h5.2M10.2 20.4h3.6M8.6 14.6a6 6 0 1 1 6.8 0c-.6.6-.8 1.6-.8 3H9.4c0-1.4-.2-2.4-.8-3z'],
+  link: ['M9.8 14.2a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1', 'M14.2 9.8a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1'],
+  undo: ['M8.6 4.2 4.4 8.4l4.2 4.2', 'M4.8 8.4h9a5.4 5.4 0 0 1 0 10.8h-3'],
+  redo: ['m15.4 4.2 4.2 4.2-4.2 4.2', 'M19.2 8.4h-9a5.4 5.4 0 0 0 0 10.8h3'],
+  warn: ['M12 4.4 3.4 19.2h17.2z', 'M12 10v4.4', '.M12 16.9v.01'],
+  go: ['m9.5 6 6 6-6 6'],
+  tune: ['M5 7.4h8M17 7.4h2M5 16.6h2M11 16.6h8', 'o 15 7.4 2', 'o 9 16.6 2'],
+  window: ['r 3.6 5 16.8 14 2.6', 'M3.6 9.2h16.8'],
+  wifi: ['M4 9.4a12 12 0 0 1 16 0M6.8 12.6a7.8 7.8 0 0 1 10.4 0M9.6 15.8a3.6 3.6 0 0 1 4.8 0', '.M12 18.8v.01'],
 };
 const SVG = 'http://www.w3.org/2000/svg';
 export function svg(tag, more, ...inside) {
@@ -77,7 +120,7 @@ export function icon(name) {
       return svg('rect', {x: n[0], y: n[1], width: n[2], height: n[3], rx: n[4], ...more});
     return svg('path', {d: what, ...more});
   });
-  return svg('svg', {class: 'i', viewBox: '0 0 24 24', 'aria-hidden': 'true'}, ...shapes);
+  return svg('svg', {class: 'i', 'data-icon': name, viewBox: '0 0 24 24', 'aria-hidden': 'true'}, ...shapes);
 }
 
 /** A button: an icon with its name under it, beside it, or only for who does not see it (bare) */

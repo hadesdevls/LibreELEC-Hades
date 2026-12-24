@@ -3,13 +3,15 @@
 //
 // This phone: what it may do here, the language of the page, the keys of a keyboard, and how to take it off the TV.
 import {el, button, icon, sheet, shut, shortcutsNow} from './dom.js';
-import {level, leave} from './link.js';
+import {state, level, leave} from './link.js';
 import {until} from './now.js';
 import {t, languages, language, choose} from './text.js';
 
 const NAMES = ['', 'guest', 'remote', 'picture', 'administer'];
 export const levelName = l => l ? t(`level.${NAMES[l]}`) : '';
-export const levelText = l => l === 1 ? `${t('guest.may')} ${until()}` : l ? t(`level.${NAMES[l]}.may`) : '';
+/** What a permission may do; of a guest, with when it ends, once that is known: nothing is said by halves */
+export const levelText = (l, end = state.me?.until) => l === 1 ? state.me?.soon ? '' : `${t('guest.may')} ${until(end)}`.trim() : l
+  ? t(`level.${NAMES[l]}.may`) : '';
 
 /** The languages, each one in its own words, with the one of now in sight */
 export function tongues({rebuild}) {

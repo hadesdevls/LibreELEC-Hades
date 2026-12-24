@@ -2,7 +2,7 @@
 // Copyright (C) 2026-present Hades
 //
 // The page: its sections, and where each thing goes on a phone, a tablet and a wide screen. page.css has the shapes.
-import {el, set, button, icon, shortcut, covered, shut} from './dom.js';
+import {el, set, fill, draw, hide, button, icon, shortcut, covered, shut, say} from './dom.js';
 import {state, level, watch, hurry, picture} from './link.js';
 import {start, gate} from './enter.js';
 import {about, tongues} from './about.js';
@@ -11,21 +11,24 @@ import {focusBox, disc, keys, begin} from './remote.js';
 import {SECTIONS} from './sections.js';
 import {dark} from './dark.js';
 import {write, update as writing, afterwards} from './write.js';
+import {update as trial} from './trial.js';
 import {act} from './act.js';
-import {t, begin as language} from './text.js';
+import {begin as drop} from './dropped.js';
+import {t, computer, begin as language} from './text.js';
 
 const STORE = 'hades-web-section';
 const wide = matchMedia('(min-width: 1180px) and (min-height: 560px)');
 const app = document.getElementById('app');
 const mine = () => SECTIONS.filter(s => level() >= s.level && (!s.wide || wide.matches));
-let section = null, parts = [], built = '';
+let section = null, within, parts = [], built = '';
 const what = () => (state.phase === 'in' ? ['in', level(), wide.matches]
-  : [state.phase, !!state.lost, state.digits, level(), state.me?.until]).join();
+  : [state.phase, !!state.lost, state.digits, level(), state.me?.until, state.me?.soon]).join();
 
 const shell = {
   section: () => section,
-  open(id) {
+  open(id, arg) {
     section = id;
+    within = arg;
     try {
       localStorage.setItem(STORE, id);
     } catch { /* (nothing is kept) */ }
@@ -35,7 +38,24 @@ const shell = {
   dark,
   write,
   rebuild: () => build(),
+  // (each of these brings a file that a phone may never need)
+  find: () => brought(import('./find.js')).then(m => m?.find(shell)),
+  signal: () => brought(import('./signal.js')).then(m => m?.signal(shell)),
+  moments: () => brought(import('./moments.js')).then(m => m?.moments()),
 };
+const brought = one => one.catch(() => say(t('part.no')));
+/** The file of a section: asked for once more when it did not come, for a wifi that was cut for a moment */
+async function load(one) {
+  try {
+    return await one.load();
+  } catch {
+    await new Promise(done => setTimeout(done, 600));
+    return one.load();
+  }
+}
+/** In the place of a section whose file did not come. The browser remembers that, so the page is loaded again, and it opens here */
+const missing = () => ({node: el('div', {class: 'page pad'}, el('h1', {text: t('part.no')}), el('p', {class: 'soft', text: t('part.no.why')}),
+  button({name: t('retry'), class: 'btn on', run: () => location.reload()})), update() {}});
 
 function first() {
   let last = null;
@@ -59,6 +79,7 @@ async function build() {
   if (!mine().some(s => s.id === section))
     section = first();
   const one = mine().find(s => s.id === section), docked = wide.matches && level() >= 2 && section !== 'remote' && !one.wide;
+  const shown = mine().filter(s => !s.quiet), feet = shown.filter(s => !s.aside && !s.wide), aside = shown.filter(s => s.aside);
   const tab = s => button({name: t(s.name), icon: s.icon, 'data-tab': s.id, 'aria-current': s.id === section ? 'page' : null,
     run: () => shell.open(s.id)});
   const name = el('small', {dir: 'auto'}), more = () => about(shell);
@@ -71,34 +92,38 @@ async function build() {
   const dock = docked && [focusBox(), disc(), keys(shell)];
   set(app, {class: ['in', docked ? 'docked' : '', `on-${section}`].join(' ')});
   app.replaceChildren(
-    el('nav', {class: 'rail', 'aria-label': t('sections')}, el('span', {class: 'ecl'}), ...mine().map(tab),
-      button({name: t('about'), icon: 'phone', class: 'end', run: more})),
+    el('nav', {class: 'rail', 'aria-label': t('sections')}, el('span', {class: 'ecl'}), ...shown.map(tab),
+      level() >= 3 && button({name: t('find'), icon: 'search', class: 'end', run: shell.find}),
+        button({name: t('about'), icon: computer() ? 'laptop' : 'phone', class: 'end', run: more})),
     el('div', {class: 'body'},
       el('header', {class: 'head'}, el('span', {class: 'ecl'}), el('div', {class: 'where'}, 'Hades', name),
-        button({name: t('about'), icon: 'phone', bare: true, class: 'round sys', run: more})), main),
+        level() >= 3 && button({name: t('find.setting'), icon: 'search', bare: true, class: 'round sys', run: shell.find}),
+        ...aside.map(s => button({name: t(s.name), icon: s.icon, bare: true, class: 'round sys', 'data-tab': s.id,
+          'aria-current': s.id === section ? 'page' : null, run: () => shell.open(s.id)})),
+        button({name: t('about'), icon: computer() ? 'laptop' : 'phone', bare: true, class: 'round sys', run: more})), main),
     ...dock ? [el('aside', {class: 'dock', 'aria-label': t('remote')}, ...dock.map(p => p.node))] : [],
-    el('div', {class: 'nav'}, mini, mine().length > 1 && el('nav', {class: 'tabs', 'aria-label': t('sections')}, ...mine().map(tab))),
+    el('div', {class: 'nav'}, mini, feet.length > 1 && el('nav', {class: 'tabs', 'aria-label': t('sections')}, ...feet.map(tab))),
     lost);
   parts.push(...dock || [], {update() {
     set(name, {text: state.tv?.name || ''});
     set(app, {'data-lost': state.lost ? 'yes' : null});
-    lost.hidden = !state.lost;
+    hide(lost, !state.lost);
     if (state.lost)
       set(lost.lastChild, {text: Date.now() - state.lost > 20000 ? t('lost.long') : t('lost')});
-    mini.hidden = !plays() || section === 'now' || section === 'remote';
+    hide(mini, !plays() || section === 'now' || section === 'remote');
     if (!mini.hidden) {
       const url = picture(refresh), s = state.now.s === 'play';
       set(film.title, {text: plain(state.now.title)});
       set(film.rest, {text: left()});
-      film.pic.replaceChildren(url ? el('img', {src: url, alt: ''}) : icon('play'));
-      pp.replaceChildren(icon(s ? 'pause' : 'play'));
+      fill(film.pic, url || 'none', () => url ? el('img', {src: url, alt: ''}) : icon('play'));
+      draw(pp, s ? 'pause' : 'play');
       set(pp, {'aria-label': s ? t('pause') : t('play')});
     }
   }});
-  const make = one.make || (await one.load()).default;
+  const make = one.make || await load(one).then(m => m.default, () => missing);
   if (!main.isConnected)
     return; // (another one was opened while this one came)
-  const part = make(shell);
+  const part = make(shell, within);
   main.append(part.node);
   parts.push(part);
   refresh();
@@ -119,6 +144,7 @@ watch(() => {
     build();
   } else
     refresh();
+  trial();
   if (state.phase !== 'in')
     return;
   const black = !!document.querySelector('.dark');
@@ -133,7 +159,16 @@ addEventListener('scroll', solid, {passive: true});
 addEventListener('pointerdown', () => state.lost && hurry());
 shortcut({keys: ['?'], when: () => !covered() && state.phase === 'in', run: () => about(shell), name: 'keys', shows: '?'});
 
+// (the shortcuts of the page leave alone what has Ctrl in it; this one is of every program that has a finder)
+addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k' && state.phase === 'in' && level() >= 3) {
+    e.preventDefault();
+    shell.find();
+  }
+});
+
 begin(shell);
+drop();
 await language();
 document.title = 'LibreELEC Hades';
 start();

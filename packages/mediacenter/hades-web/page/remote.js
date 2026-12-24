@@ -3,7 +3,7 @@
 //
 // The remote control: what has the focus on the TV, the disc (arrows, OK, and the volume around it) and the keys. It is
 // a section of its own, and stays beside the others on a wide screen.
-import {el, set, svg, button, icon, shortcut, covered} from './dom.js';
+import {el, set, svg, button, icon, shortcut, covered, draw, hide} from './dom.js';
 import {state, level, order, picture, isBusy} from './link.js';
 import {act} from './act.js';
 import {plain, plays} from './now.js';
@@ -110,7 +110,8 @@ export function disc() {
       svg('path', {d: arc(0.9999), class: `rail-${form}`, ...base, 'stroke-dasharray': form === 'steps' ? '1 15' : null}),
       ...form === 'level' ? [svg('path', {d: arc(Math.max(0.001, v)), class: muted ? 'mutes' : 'sounds', ...base})] : [],
       ...form !== 'theirs' ? [svg('circle', {cx: x, cy: y, r: 17, class: 'halo'}), svg('circle', {cx: x, cy: y, r: 10.5, class: 'knob'})] : []);
-    less.hidden = more.hidden = form === 'theirs';
+    hide(less, form === 'theirs');
+    hide(more, form === 'theirs');
     says.textContent = volumeWord();
   };
   words.add(() => {
@@ -217,11 +218,11 @@ export function keys({write, dark}) {
     pp, key('keyboard', 'key', () => write(true)), mute, key('dark', 'moon', dark));
   return {node, update() {
     const on = state.now?.s === 'play';
-    pp.firstChild.replaceWith(icon(on ? 'pause' : 'play'));
+    draw(pp, on ? 'pause' : 'play');
     set(pp.lastChild, {text: on ? t('pause') : t('play')});
-    pp.disabled = !plays();
+    set(pp, {disabled: !plays()});
     set(mute, {'aria-pressed': String(!!state.vol?.muted)});
-    mute.disabled = state.vol?.form === 'theirs';
+    set(mute, {disabled: state.vol?.form === 'theirs'});
   }};
 }
 

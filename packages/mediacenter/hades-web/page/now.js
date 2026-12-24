@@ -2,7 +2,7 @@
 // Copyright (C) 2026-present Hades
 //
 // The section Now: what plays, its time, its keys, its volume, and what the TV is getting.
-import {el, set, button, icon} from './dom.js';
+import {el, set, draw, hide, button, icon} from './dom.js';
 import {state, level, picture, position, order} from './link.js';
 import {act} from './act.js';
 import {t, locale} from './text.js';
@@ -23,6 +23,8 @@ export function left() {
   if (!(now.d > 0))
     return '';
   const minutes = Math.ceil(rest / 60000);
+  if (minutes > 1440)
+    return ''; // (what does not end: a test picture, a channel)
   return now.speed === 1 || now.speed === 0
     ? t('now.left', {minutes, hour: hour(Date.now() + rest)})
     : t('now.minutes', {minutes});
@@ -113,7 +115,7 @@ export function volume() {
   let until = 0;
   const paint = v => {
     slider.style.setProperty('--p', v + '%');
-    says.textContent = state.vol.muted ? t('muted') : v;
+    set(says, {text: state.vol.muted ? t('muted') : String(v)});
   };
   slider.addEventListener('input', () => {
     until = performance.now() + 1200;
@@ -125,9 +127,10 @@ export function volume() {
     const {form, muted, level: at = 0} = state.vol || {};
     if (!form)
       return;
-    slider.hidden = form !== 'level';
-    less.hidden = more.hidden = form !== 'steps';
-    mute.hidden = form === 'theirs';
+    hide(slider, form !== 'level');
+    hide(less, form !== 'steps');
+    hide(more, form !== 'steps');
+    hide(mute, form === 'theirs');
     set(word, {text: form === 'theirs' ? t('volume.why') : form === 'steps' ? t('volume.steps') : '', hidden: form === 'level'});
     set(mute, {'aria-pressed': String(!!muted)});
     if (form === 'level') {
@@ -136,7 +139,7 @@ export function volume() {
         paint(at);
       }
     } else
-      says.textContent = muted ? t('muted') : '';
+      set(says, {text: muted ? t('muted') : ''});
   }};
 }
 
@@ -156,7 +159,7 @@ function story() {
     el('div', {}, el('small', {text: small}), el('b', {text: big}), more && el('p', {text: more})));
   function update() {
     const out = state.out || {}, key = JSON.stringify([out, state.now?.kind]);
-    node.hidden = !out.signal;
+    hide(node, !out.signal);
     if (!out.signal || shown === key)
       return;
     shown = key;
@@ -180,8 +183,7 @@ function story() {
 }
 
 /** When a guest's permission ends, in words */
-export function until() {
-  const end = state.me?.until;
+export function until(end = state.me?.until) {
   if (!end)
     return '';
   const day = new Date(end * 1000), days = Math.round((new Date(day).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 864e5);
@@ -189,7 +191,7 @@ export function until() {
   return t('guest.until', {day: word, hour: hour(day)});
 }
 
-export function now({open}) {
+export function now(shell) {
   const guest = level() < 2, bar = track(() => tick()), sound = volume(), tv = story();
   const back = el('img', {class: 'back', alt: '', hidden: true}), art = el('img', {class: 'art', alt: '', hidden: true});
   const title = el('h1'), more = el('p', {class: 'soft'});
@@ -205,11 +207,19 @@ export function now({open}) {
   const keys = el('div', {class: 'trans', dir: 'ltr'}, ...guest ? [pp] : [chapters[0], skips[0], pp, skips[1], chapters[1]]);
   const stop = !guest && el('button', {class: 'row', type: 'button', on: {click: () => act('stop')}}, icon('stop'),
     el('span', {class: 'm'}, el('b', {text: t('stop')}), el('small', {text: t('stop.more')})));
-  const ends = guest && el('p', {class: 'note'}, icon('info'), el('span', {text: `${t('guest.may')} ${until()}`}));
-  const pad = el('div', {class: 'pad two'}, el('section', {}, ends, sound.node, stop && el('div', {class: 'group'}, stop)), tv.node);
-  const remote = !guest && button({name: t('now.choose'), icon: 'remote', class: 'btn on', run: () => open('remote')});
+  const says = guest && el('span'), ends = guest && el('p', {class: 'note'}, icon('info'), says);
+  const mine = el('section', {}, ends, sound.node, stop && el('div', {class: 'group'}, stop)), pad = el('div', {class: 'pad two'}, mine, tv.node);
+  const remote = !guest && button({name: t('now.choose'), icon: 'remote', class: 'btn on', run: () => shell.open('remote')});
   const none = el('div', {class: 'none pad'}, el('p', {class: 'soft', text: t(guest ? 'now.none.guest' : 'now.none.more')}), remote);
   const node = el('div', {class: 'now'}, hero, none, time, keys, pad);
+  let extra = null;
+  if (!guest)
+    import('./playing.js').then(m => {
+      extra = m.extra(shell);
+      keys.after(extra.own);
+      mine.append(extra.rows);
+      update();
+    }, () => { /* (what is here works without it, and the page asks for it again when it is opened again) */ });
   const tick = () => {
     if (!plays())
       return;
@@ -221,8 +231,7 @@ export function now({open}) {
     const is = state.now || {}, on = plays();
     set(node, {class: on ? 'now' : 'now empty'});
     set(title, {text: on ? plain(is.title) : t('now.none')});
-    title.dir = 'auto';
-    title.classList.toggle('long', title.textContent.length > 24);
+    set(title, {dir: 'auto', class: title.textContent.length > 24 ? 'long' : null});
     const part = is.chapters ? t('now.chapter', {chapter: is.chapter, name: state.marks?.[is.chapter - 1]?.[1] || ''}).replace(/,\s*$/, '') : '';
     const words = on ? [plain(is.more), part].filter(Boolean) : [];
     if (more.textContent !== words.join(' · '))
@@ -230,23 +239,28 @@ export function now({open}) {
     const url = on ? picture(update) : null;
     for (const img of [back, art])
       if (url ? img.getAttribute('src') !== url : !img.hidden) {
-        img.hidden = !url;
+        hide(img, !url);
         url ? img.src = url : img.removeAttribute('src');
       }
-    hero.classList.toggle('bare', !url);
-    none.hidden = on;
-    time.hidden = !on || !(is.d > 0);
-    keys.hidden = !on;
+    set(hero, {class: url ? 'hero' : 'hero bare'});
+    hide(none, on);
+    hide(time, !on || !(is.d > 0));
+    hide(keys, !on);
     if (stop)
-      stop.parentNode.hidden = !on;
-    pp.replaceChildren(icon(is.s === 'play' ? 'pause' : 'play'));
+      hide(stop.parentNode, !on);
+    if (guest) {
+      set(says, {text: state.me?.soon ? '' : `${t('guest.may')} ${until()}`});
+      hide(ends, !!state.me?.soon);
+    }
+    draw(pp, is.s === 'play' ? 'pause' : 'play');
     set(pp, {'aria-label': is.s === 'play' ? t('pause') : t('play')});
     for (const one of chapters)
-      one.disabled = !(is.chapters > 1);
+      set(one, {disabled: !(is.chapters > 1)});
     for (const one of skips)
-      one.disabled = !is.seek;
+      set(one, {disabled: !is.seek});
     sound.update();
     tv.update();
+    extra?.update();
     tick();
   };
   return {node, update, tick};

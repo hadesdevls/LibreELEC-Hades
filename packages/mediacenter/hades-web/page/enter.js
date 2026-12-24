@@ -51,7 +51,7 @@ export function gate() {
     asking: () => [el('p', {text: t('start')})],
     number: () => [el('p', {text: t('number.same')}), el('div', {class: 'code num', dir: 'ltr', role: 'img', text: digits(state.digits),
       'aria-label': state.digits.split('').join(' ')}), el('p', {text: t('number.choose')})],
-    welcome: () => box(t('in'), [`${levelName(state.me?.level)}. ${levelText(state.me?.level)}`, t('in.next')], go('in.start', begin)),
+    welcome: () => box(t('in'), [`${levelName(state.me?.level)}. ${levelText(state.me?.level)}`.trim(), t('in.next')], go('in.start', begin)),
     closed: () => box(t('closed'), [t('closed.why')], steps(), go('closed.ready', again)),
     busy: () => box(t('wait'), [t('wait.why')], go('retry', again)),
     silent: () => box(t('lost.none'), [t('lost.why')], go('retry', start)),
