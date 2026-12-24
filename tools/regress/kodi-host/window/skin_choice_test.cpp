@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -44,7 +45,18 @@ struct CLog
 };
 struct StringUtils
 {
-  static bool EqualsNoCase(const string& a, const string& b) { return a == b; }
+  static void ToLower(string& value)
+  {
+    for (char& c : value)
+      if (c >= 'A' && c <= 'Z')
+        c += 'a' - 'A';
+  }
+  static bool EqualsNoCase(string a, string b)
+  {
+    ToLower(a);
+    ToLower(b);
+    return a == b;
+  }
   static string Format(const string&, unsigned id) { return to_string(id); }
 };
 namespace URIUtils
@@ -71,6 +83,8 @@ vector<string> announcements;
 vector<string> history;
 deque<string> queue;
 int prompts, errors, starts, saves, pauses, flushes;
+int parses, reads;
+string fileCharset;
 bool nested, video, paused;
 int active;
 bool removeOptions, refuseOptions, saveControl;
@@ -96,11 +110,74 @@ struct CFileUtils
 {
   static bool Exists(const string& p) { return !p.empty() && !broken.contains(p); }
 };
+// Model the XML API's distinct outcomes (an error, no root and the wrong
+// element). The application, skin and window load paths are Kodi's own.
+namespace XFILE
+{
+enum class FileProperty { CONTENT_CHARSET };
+struct CFile
+{
+  string charset;
+  int LoadFile(const string& path, vector<uint8_t>& data)
+  {
+    ++reads;
+    if (path.empty() || broken.contains(path))
+      return -1;
+    auto found = disk.find(path);
+    if (found == disk.end() && !path.ends_with("/Home.xml"))
+      return -1;
+    const auto body = found != disk.end() ? found->second : "<window/>";
+    charset = fileCharset;
+    data.assign(body.begin(), body.end());
+    return static_cast<int>(data.size());
+  }
+  string GetProperty(FileProperty) const { return charset; }
+};
+} // namespace XFILE
+
+struct TiXmlElement
+{
+  string name, body;
+  const char* Value() const { return name.c_str(); }
+  TiXmlElement* Clone() const { return new TiXmlElement(*this); }
+};
 struct CXBMCTinyXML
 {
   string content;
+  optional<TiXmlElement> root;
+  bool error{false};
+  CXBMCTinyXML() = default;
+  explicit CXBMCTinyXML(const string&) {}
+  bool Parse(const string& bytes, const string&)
+  {
+    ++parses;
+    root.reset();
+    error = bytes.empty() || bytes == "<window><broken>";
+    if (error || bytes == "<!-- comment -->")
+      return !error;
+    if (bytes == "<button/>")
+      root.emplace("button", bytes);
+    else if (bytes == "<Window/>")
+      root.emplace("Window", bytes);
+    else if (bytes.starts_with("<window"))
+      root.emplace("window", bytes);
+    else
+      throw logic_error("unexpected XML sample");
+    return true;
+  }
+  bool Error() const { return error; }
+  int ErrorRow() const { return 1; }
+  string ErrorDesc() const { return "invalid XML"; }
+  const TiXmlElement* RootElement() const { return root ? &*root : nullptr; }
   bool LoadFile(const string& p)
   {
+    if (!p.ends_with("/settings.xml"))
+    {
+      XFILE::CFile file;
+      vector<uint8_t> bytes;
+      return file.LoadFile(p, bytes) > 0 &&
+             Parse(string(bytes.begin(), bytes.end()), file.GetProperty(XFILE::FileProperty::CONTENT_CHARSET));
+    }
     content = disk.at(CSpecialProtocol::TranslatePath(p));
     return true;
   }
@@ -217,6 +294,16 @@ struct CSkinSettingUpdateHandler
 };
 struct CSkinInfo : CAddon
 {
+  struct PreparedHome;
+  unique_ptr<PreparedHome> m_preparedHome;
+  bool PrepareHome();
+  void DiscardPreparedHome();
+  unique_ptr<TiXmlElement> TakePreparedHome(const string&);
+  struct TimerManager
+  {
+    void Stop() {}
+  };
+  unique_ptr<TimerManager> m_skinTimerManager = make_unique<TimerManager>();
   CSkinSettingUpdateHandler timer{*this};
   vector<RESOLUTION_INFO> m_resolutions;
   string m_currentAspect;
@@ -240,7 +327,7 @@ struct CSkinInfo : CAddon
     string asString() const { return "1"; }
   };
   VersionInfo Version() const { return {}; }
-  void Unload() {}
+  void Unload();
   void LoadIncludes() {}
   void LoadTimers() {}
 };
@@ -365,6 +452,23 @@ struct CGUIControlGroup : CGUIControl
 };
 struct CGUIWindow : CGUIControlGroup
 {
+  unique_ptr<TiXmlElement> m_windowXMLRootElement;
+  string body;
+  struct Property
+  {
+    string asString() const { return "Home.xml"; }
+  };
+  Property GetProperty(const string&) { return {}; }
+  bool LoadXML(const string&, const string&);
+  unique_ptr<TiXmlElement> Prepare(const unique_ptr<TiXmlElement>& root)
+  {
+    return unique_ptr<TiXmlElement>(root->Clone());
+  }
+  bool Load(TiXmlElement* root)
+  {
+    body = root->body;
+    return true;
+  }
   CGUIControl primary{100}, extra{200};
   void Build(int window, bool original = false)
   {
@@ -660,6 +764,8 @@ void start(const string& id = "skin.estuary", const Style& saved = first)
   answer = {};
   duringDialog = {};
   prompts = errors = starts = saves = pauses = flushes = 0;
+  reads = parses = 0;
+  fileCharset.clear();
   readValues(id, saved);
   disk[key(0, id)] = "alpha";
   if (!app->handling->LoadSkin(id))
@@ -734,6 +840,232 @@ void dispatchOne()
   const bool confirm = queue.front() == "ReloadSkin(confirm)";
   queue.pop_front();
   ReloadSkin({confirm ? "confirm" : ""});
+}
+
+string openHome(const string& path)
+{
+  CGUIWindow window;
+  window.numberId = WINDOW_HOME;
+  string lower = path;
+  StringUtils::ToLower(lower);
+  return window.LoadXML(path, lower) ? window.body : string{};
+}
+
+void checkHome()
+{
+  start("skin.previous");
+  broken.insert("skin.bad/Home.xml");
+  active = WINDOW_FULLSCREEN_VIDEO;
+  video = true;
+  choose("skin.bad");
+  drain();
+  check("a rejected file does not pause or flush the playing video",
+        shows("skin.previous") && !pauses && !flushes && !paused && style() == first);
+  check("a rejected file does not reload the active interface",
+        history.size() == 1 && !saves && !prompts && errors == 1);
+
+  start("skin.previous");
+  answer.confirmed = true;
+  disk["skin.bad/Home.xml"] = "<window><broken>";
+  active = WINDOW_FULLSCREEN_VIDEO;
+  video = true;
+  choose("skin.bad");
+  drain();
+  check("a truncated Home cannot replace a usable skin",
+        shows("skin.previous") && !prompts && errors == 1 && style() == first);
+  check("a truncated Home cannot pause or flush active video",
+        !pauses && !flushes && !paused && active == WINDOW_FULLSCREEN_VIDEO);
+
+  start();
+  disk["skin.wrong/Home.xml"] = "<button/>";
+  const auto kept = display.skin;
+  check("a non-window root is rejected before unload",
+        !app->handling->LoadSkin("skin.wrong") && display.skin == kept);
+  start();
+  disk["skin.empty/Home.xml"] = "";
+  check("an empty Home is rejected", !app->handling->LoadSkin("skin.empty"));
+  start();
+  disk["skin.comment/Home.xml"] = "<!-- comment -->";
+  check("a document without a root is rejected", !app->handling->LoadSkin("skin.comment"));
+
+  start("skin.previous");
+  disk[key(1, "skin.previous")] = "beta";
+  broken.insert("skin.estuary/Home.xml");
+  switchProfile(1, "skin.estuary", second);
+  drain();
+  check("a failed login cannot keep the old profile settings",
+        display.skin && display.skin->localPreferences == "beta" && shows("skin.previous"));
+  choose("skin.other");
+  answer.confirmed = false;
+  drain();
+  check("the next selection still asks for consent after a failed login",
+        shows("skin.previous") && prompts == 1 && !starts);
+
+  start("skin.previous");
+  choose("skin.preview");
+  duringDialog = [] {
+    broken.insert("skin.estuary/Home.xml");
+    disk[key(1, "skin.preview")] = "provisional";
+    disk[key(1, "skin.previous")] = "new profile";
+    switchProfile(1, "skin.estuary", second);
+  };
+  answer.confirmed = true;
+  drain();
+  check("failed login during confirmation does not keep the former profile",
+        !starts && shows("skin.previous") && display.skin->localPreferences == "new profile");
+  start("skin.previous");
+  broken.insert("skin.bad/Home.xml");
+  disk[key(1, "skin.estuary")] = "beta";
+  switchProfile(1, "skin.bad", second);
+  drain();
+  check("a broken custom skin on login can still fall back to Estuary",
+        shows("skin.estuary") && style() == defaults && display.skin->localPreferences == "beta" &&
+        !prompts && errors == 1);
+
+
+  start("skin.previous");
+  unavailable.insert("skin.previous");
+  unavailable.insert("skin.estuary");
+  switchProfile(1, "skin.estuary", second);
+  drain();
+  check("an unavailable recovery skin is never adopted by another profile",
+        selected() == "skin.estuary" && history.size() == 1 && !prompts && errors >= 1);
+  choose("skin.other");
+  answer.confirmed = true;
+  drain();
+  check("a user can still confirm a new working skin after both failures",
+        shows("skin.other") && prompts == 1 && starts == 1);
+
+  start("skin.previous");
+  disk[key(1, "skin.previous")] = "beta";
+  broken.insert("skin.estuary/Home.xml");
+  auto former = display.skin;
+  switchProfile(1, "skin.estuary", second);
+  drain();
+  former->localPreferences = "old writer";
+  former->timer.TriggerSave();
+  former->timer.OnTimeout();
+  check("a late save after recovery stays within the old profile",
+        display.skin && disk[key(1, "skin.previous")] == "beta" &&
+        display.skin->localPreferences == "beta" &&
+        disk[key(0, "skin.previous")] == "old writer");
+
+  start();
+  disk["skin.preview/Home.xml"] = "<Window/>";
+  parses = reads = 0;
+  check("the case-insensitive window root is accepted",
+        app->handling->LoadSkin("skin.preview") && parses == 1);
+  auto preview = display.skin;
+  check("the first Home uses the checked document once",
+        openHome("skin.preview/Home.xml") == "<Window/>" && parses == 1 && reads == 2);
+  check("the next independent load parses normally",
+        openHome("skin.preview/Home.xml") == "<Window/>" && parses == 2);
+
+  start();
+  disk["skin.changed/Home.xml"] = "<window id='1'/>";
+  app->handling->LoadSkin("skin.changed");
+  disk["skin.changed/Home.xml"] = "<window id='2'/>";
+  check("changed bytes of equal length are read at first opening",
+        openHome("skin.changed/Home.xml") == "<window id='2'/>");
+
+  start();
+  disk["skin.changed/Home.xml"] = "<window id='1'/>";
+  app->handling->LoadSkin("skin.changed");
+  fileCharset = "changed";
+  parses = 0;
+  check("a new file charset invalidates a checked document",
+        openHome("skin.changed/Home.xml") == "<window id='1'/>" && parses == 1);
+  start();
+  app->handling->LoadSkin("skin.changed");
+  disk["skin.changed/Home.xml"] = "<window><broken>";
+  check("a broken replacement is never filled from the previous document",
+        openHome("skin.changed/Home.xml").empty());
+  start();
+  app->handling->LoadSkin("skin.changed");
+  disk["skin.changed/Home.xml"] = "<!-- comment -->";
+  check("an absent root after the switch fails safely",
+        openHome("skin.changed/Home.xml").empty());
+  start();
+  app->handling->LoadSkin("skin.changed");
+  broken.insert("skin.changed/Home.xml");
+  check("a removed replacement does not resurrect an earlier Home",
+        openHome("skin.changed/Home.xml").empty());
+
+  start();
+  disk["skin.resized/Home.xml"] = "<window id='1'/>";
+  app->handling->LoadSkin("skin.resized");
+  disk["skin.other/Home.xml"] = "<window id='2'/>";
+  parses = 0;
+  check("a new resolution reads its own file",
+        openHome("skin.other/Home.xml") == "<window id='2'/>" && parses == 1);
+  start();
+  app->handling->LoadSkin("skin.resized");
+  parses = 0;
+  check("a path change cannot reuse a matching document from another resolution",
+        openHome("skin.other/Home.xml") == "<window/>" && parses == 1);
+
+  start();
+  broken.insert("skin.lower/Home.xml");
+  disk["skin.lower/home.xml"] = "<window id='3'/>";
+  check("the legacy lowercase file remains usable",
+        app->handling->LoadSkin("skin.lower") &&
+        openHome("skin.lower/Home.xml") == "<window id='3'/>");
+  start();
+  disk["skin.lower/Home.xml"] = "<button/>";
+  disk["skin.lower/home.xml"] = "<window/>";
+  check("a wrong primary root cannot be hidden by a lowercase file",
+        !app->handling->LoadSkin("skin.lower"));
+
+  start();
+  choose("skin.preview");
+  dispatchOne();
+  preview = display.skin;
+  drain();
+  check("the cancelled instance no longer owns a pending Home",
+        shows("skin.estuary") && !preview->TakePreparedHome("skin.preview/Home.xml"));
+  start();
+  auto prior = display.skin;
+  switchProfile(1, "skin.estuary", second);
+  drain();
+  check("the old profile releases its pending Home even at the same path",
+        !prior->TakePreparedHome("skin.estuary/Home.xml"));
+  parses = 0;
+  check("the new profile uses its own prepared document",
+        openHome("skin.estuary/Home.xml") == "<window/>" && !parses);
+
+}
+
+void checkPendingDocuments()
+{
+  start();
+  choose("skin.preview");
+  dispatchOne();
+  const auto pending = display.skin;
+  check("declining a preview drops its Home before the return message",
+        pending && !queue.empty() && !pending->TakePreparedHome("skin.preview/Home.xml"));
+  drain();
+
+  start("skin.previous");
+  const auto prior = display.skin;
+  unavailable.insert("skin.previous");
+  unavailable.insert("skin.estuary");
+  switchProfile(1, "skin.estuary", second);
+  drain();
+  check("a failed login drops the document even if the old controls are still open",
+        prior && !prior->TakePreparedHome("skin.previous/Home.xml") && !starts);
+
+  start("skin.previous");
+  choose("skin.preview");
+  duringDialog = [] {
+    unavailable.insert("skin.previous");
+    unavailable.insert("skin.estuary");
+    switchProfile(1, "skin.estuary", second);
+  };
+  answer.confirmed = true;
+  drain();
+  check("a stale confirmation cannot pass its document into a profile without a usable skin",
+        display.skin && !display.skin->TakePreparedHome("skin.preview/Home.xml") &&
+        !starts && queue.empty());
 }
 
 int main()
@@ -1145,6 +1477,8 @@ int main()
   check("a distinct preview before return restores the last accepted appearance and focus",
         shows("skin.previous") && prompts == 2 && !starts && style() == first &&
         display.wm.opened && display.wm.window.GetFocusedControlID() == 200);
+  checkHome();
+  checkPendingDocuments();
   cout << "SKIN CHOICE " << (failures ? "FAILED" : "PASSED") << " (" << failures << " failed)\n";
   return failures ? 1 : 0;
 }

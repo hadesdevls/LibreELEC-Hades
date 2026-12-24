@@ -1732,7 +1732,7 @@ check_built() {
   elif [ "$t" = scopesdr ]; then
     v=$(rg_exact_checks "$L" 36 0 "SCOPESDR PASSED (0 failed)")
   elif [ "$t" = skinchoice ]; then
-    v=$(rg_exact_checks "$L" 71 0 "SKIN CHOICE PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 103 0 "SKIN CHOICE PASSED (0 failed)")
   elif [ "$t" = replacement ]; then
     v=$(rg_exact_checks "$L" 48 0 "REPLACEMENT PASSED (0 failed)")
   elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
@@ -1895,7 +1895,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 36 "$want" "SCOPESDR FAILED ($want failed)" \
               "$H/scopes/scopesdr.tsv" "$name")
       elif [ "$t" = skinchoice ]; then
-        v=$(rg_exact_checks "$D/run.log" 71 "$want" "SKIN CHOICE FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 103 "$want" "SKIN CHOICE FAILED ($want failed)" \
               "$H/window/skin_choice.tsv" "$name")
       elif [ "$t" = replacement ]; then
         v=$(rg_exact_checks "$D/run.log" 48 "$want" "REPLACEMENT FAILED ($want failed)" \

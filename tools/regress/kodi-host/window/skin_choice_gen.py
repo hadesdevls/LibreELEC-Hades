@@ -35,9 +35,10 @@ def generate(tree, directory):
                           'bool CAddon::SaveSettings('):
             print(method(addon, signature), file=out)
         # Resolution discovery precedes Start. The fixture supplies a memory directory.
+        print(method(skin, 'struct CSkinInfo::PreparedHome') + ';', file=out)
         start = skin.index('\n};', skin.index('struct closestRes\n')) + 3
         out.write(skin[start:skin.index('bool CSkinInfo::IsResolutionChanged()', start)])
-        for signature in ('bool CSkinInfo::HasSkinFile(',
+        for signature in ('void CSkinInfo::Unload()', 'bool CSkinInfo::HasSkinFile(',
                           'void CSkinInfo::SettingOptionsSkinThemesFiller(',
                           'void CSkinSettingUpdateHandler::TriggerSave()',
                           'void CSkinSettingUpdateHandler::OnTimeout()'):
@@ -49,6 +50,7 @@ def generate(tree, directory):
                      'CGUIControl *CGUIControlGroup::GetFirstFocusableControl(int id)'), file=out)
         # Focus must stay usable when a control or custom window disappears.
         window = read('guilib/GUIWindow.cpp')
+        print(method(window, 'bool CGUIWindow::LoadXML('), file=out)
         focus = window.index('  case GUI_MSG_SETFOCUS:', window.index('CGUIWindow::OnMessage('))
         end = window.index('  case GUI_MSG_EXCLUSIVE_MOUSE:', focus)
         print('bool CGUIWindow::OnMessage(CGUIMessage& message)\n{\n  switch (message.type)\n  {',
