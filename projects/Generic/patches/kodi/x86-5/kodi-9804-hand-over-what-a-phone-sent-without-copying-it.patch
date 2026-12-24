@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:02:41 +0000
+Subject: [PATCH] [Hades][Web] Hand over what a phone sent without copying it
+
+A file that a phone sent was copied three times until somebody read it,
+two of them on the thread that draws the picture. With the 16 MB of a
+calibration that is some frames of a film; the files of a correction of
+the room are larger still. The order carries now what came, and whoever
+takes it shares it.
+---
+ xbmc/network/hadesweb/Channel.cpp        | 10 +++++-----
+ xbmc/network/hadesweb/Orders.h           | 10 ++++++++--
+ xbmc/network/hadesweb/WebCalibration.cpp |  5 ++---
+ xbmc/network/hadesweb/WebFilm.cpp        |  9 +++++----
+ xbmc/network/hadesweb/WebMoments.cpp     |  2 +-
+ xbmc/network/hadesweb/WebPicture.cpp     |  2 +-
+ xbmc/network/hadesweb/WebSound.cpp       |  2 +-
+ 7 files changed, 23 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+index 5943b5511d1de92f315708fc4a3ef08a043fee5c..2d40c5c7fc2388c4d8db982dabafce1f7aeb535f 100644
+--- a/xbmc/network/hadesweb/Channel.cpp
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -414,23 +414,23 @@ void CChannel::Ordered(uint32_t exchange, View box, int64_t now)
+     const auto at = static_cast<size_t>(order->number);
+     if (at == 0)
+       session->upload = Bytes(); // (and its memory)
+-    if (at != session->upload.size() || at + order->file.size() > MOST_UPLOAD)
++    if (at != session->upload.size() || at + order->piece.size() > MOST_UPLOAD)
+       return result(Result::NOT_THAT);
+-    size_t kept = order->file.size();
++    size_t kept = order->piece.size();
+     for (const auto& s : m_sessions)
+       kept += s->upload.size();
+     if (kept > MOST_KEPT)
+       return result(Result::BUSY);
+     session->uploadAt = now;
+-    session->upload.insert(session->upload.end(), order->file.begin(), order->file.end());
++    session->upload.insert(session->upload.end(), order->piece.begin(), order->piece.end());
+     return result(Result::DONE);
+   }
+   if (session->waiting >= MOST_WAITING)
+     return result(Result::BUSY);
+   if (const uint32_t most = FindRule(static_cast<uint8_t>(order->op))->takes)
+   {
+-    order->file = std::exchange(session->upload, {});
+-    if (order->file.size() > most)
++    order->file = std::make_shared<const Bytes>(std::exchange(session->upload, {}));
++    if (order->file->size() > most)
+       return result(Result::NOT_THAT);
+   }
+   order->level = phone->level;
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index bb5036e7f4bf5f61e3c5de3ad4fc42bac69d8ff0..34dbca387affa10901e5cb847846bf1f58074462 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -13,6 +13,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstdint>
++#include <memory>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -373,11 +374,16 @@ struct Order
+   int32_t number{0};
+   std::string text;
+   std::string name; //!< Arg::NAMED
+-  Bytes file; //!< a piece (Arg::PIECE), or what was uploaded, where the order takes it (Rule::takes)
++  Bytes piece; //!< Arg::PIECE
++  std::shared_ptr<const Bytes> file; //!< what was uploaded, where the order takes it (Rule::takes): a large one is never copied
+   // whose it is, that CChannel fills in
+   Level level{Level::GUEST};
+   std::array<uint8_t, 16> from{};
+   std::string by; //!< the name of the phone
++
++  View File() const { return file ? View(*file) : View(); }
++  //! ... of a file that is text
++  std::string_view Text() const { return {reinterpret_cast<const char*>(File().data()), File().size()}; }
+ };
+ 
+ //! The names that Kodi gives to its settings and what else a phone may name: nothing else is one
+@@ -442,7 +448,7 @@ inline std::optional<Order> ParseOrder(View message)
+       order.number = Number(rest);
+       if (order.number < 0 || order.number >= static_cast<int32_t>(MOST_UPLOAD))
+         return std::nullopt;
+-      order.file.assign(rest.begin() + 4, rest.end());
++      order.piece.assign(rest.begin() + 4, rest.end());
+       break;
+   }
+   return order;
+diff --git a/xbmc/network/hadesweb/WebCalibration.cpp b/xbmc/network/hadesweb/WebCalibration.cpp
+index 3a3f2a8ca35c3f843657f8d81cdefa5ea1287848..cb280bd5f316351b29968ff5c2849573cf557db4 100644
+--- a/xbmc/network/hadesweb/WebCalibration.cpp
++++ b/xbmc/network/hadesweb/WebCalibration.cpp
+@@ -446,12 +446,11 @@ void Add(const Order& order, const CAnswer& answer)
+     curve = Transfer::PQ;
+   else if (order.name != "file")
+     return answer(Result::NOT_THAT);
+-  if (order.file.empty())
++  if (order.File().empty())
+     return answer(Result::NOTHING);
+   const int range = Kodi()->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESLUT3DRANGE);
+-  const auto file = std::make_shared<const Bytes>(order.file);
+   CServiceBroker::GetJobManager()->Submit(
+-      [answer, file, range, curve, name = order.text]
++      [answer, file = order.file, range, curve, name = order.text]
+       {
+         const auto no = [&answer](const char* why, const std::string& detail = "")
+         {
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index 13f7b28494766f5dc298212193df5e7b37b52d93..7d1e585442d28f042a8dd548cff19fc310f992dd 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -226,9 +226,9 @@ void TakeSubtitle(int which, const CAnswer& answer)
+ }
+ 
+ //! Whether it is what its name says: a file of subtitles is text, and has one of these in it
+-bool IsSubtitle(const std::string& kind, const Bytes& file)
++bool IsSubtitle(const std::string& kind, std::string_view text)
+ {
+-  const std::string_view text(reinterpret_cast<const char*>(file.data()), std::min<size_t>(file.size(), 65536));
++  text = text.substr(0, 65536);
+   const bool wide = text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF"); // UTF-16
+   if (wide)
+     return true;
+@@ -245,7 +245,8 @@ void AddSubtitle(const Order& order, const CAnswer& answer)
+ {
+   if (order.name != "srt" && order.name != "ass" && order.name != "ssa" && order.name != "vtt")
+     return answer(Result::NOT_THAT);
+-  if (order.file.empty() || !IsSubtitle(order.name, order.file))
++  const std::string_view text = order.Text();
++  if (text.empty() || !IsSubtitle(order.name, text))
+     return answer(Result::NOT_THAT);
+   if (!Player()->HasVideo())
+     return answer(Result::NOTHING);
+@@ -265,7 +266,7 @@ void AddSubtitle(const Order& order, const CAnswer& answer)
+   const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+   if (fd < 0)
+     return answer(Result::NOTHING);
+-  const bool good = write(fd, order.file.data(), order.file.size()) == static_cast<ssize_t>(order.file.size());
++  const bool good = write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+   close(fd);
+   if (good)
+     Player()->AddSubtitle(path);
+diff --git a/xbmc/network/hadesweb/WebMoments.cpp b/xbmc/network/hadesweb/WebMoments.cpp
+index 9d6cd9b4284d32c473b631a36d7b884500fbf6f6..93b606fe4b2e350d14ae979bf3914ba20d4eae69 100644
+--- a/xbmc/network/hadesweb/WebMoments.cpp
++++ b/xbmc/network/hadesweb/WebMoments.cpp
+@@ -224,7 +224,7 @@ void KeepTime()
+ Result Keep(const Order& order)
+ {
+   CVariant in;
+-  if (!CJSONVariantParser::Parse(std::string(order.file.begin(), order.file.end()), in))
++  if (!CJSONVariantParser::Parse(std::string(order.Text()), in))
+     return Result::NOT_THAT;
+   auto moment = FromJson(in);
+   if (!moment)
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 6e96d7c1c1181ab45259cc77e2274ee895d48fa1..a6bbb9e6c5d8a71fce4a18daab0e1bd5485f3cab 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -560,7 +560,7 @@ Result Choose(int which)
+ void Import(const Order& order, const CAnswer& answer)
+ {
+   const std::string before = Whole(LIST::All());
+-  const std::string wrong = LIST::Import(std::string(order.file.begin(), order.file.end()));
++  const std::string wrong = LIST::Import(std::string(order.Text()));
+   CVariant out(CVariant::VariantTypeObject);
+   out["ok"] = wrong.empty();
+   if (!wrong.empty())
+diff --git a/xbmc/network/hadesweb/WebSound.cpp b/xbmc/network/hadesweb/WebSound.cpp
+index 28694b0de1fac1daac880864c7d4cf686eb4a8d2..9d5728e72057f2b1a28576a86f971dd83c86ca15 100644
+--- a/xbmc/network/hadesweb/WebSound.cpp
++++ b/xbmc/network/hadesweb/WebSound.cpp
+@@ -145,7 +145,7 @@ void Import(const Order& order, const CAnswer& answer)
+   if (!state)
+     return answer(Result::NOTHING);
+   CServiceBroker::GetJobManager()->Submit(
+-      [answer, what = order.name, place = order.text, text = std::string(order.file.begin(), order.file.end()), speakers = Of(state->output),
++      [answer, what = order.name, place = order.text, text = std::string(order.Text()), speakers = Of(state->output),
+        rate = state->output ? state->output->sampleRate : RATE]
+       {
+         auto read = AE::PEQ::Import(text);
