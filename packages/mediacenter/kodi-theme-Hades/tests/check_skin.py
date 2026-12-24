@@ -198,6 +198,33 @@ def check_video_navigation(skin):
     ], "person actions require a focused, populated cast panel")
 
 
+def check_video_details(skin):
+    # A stream update can change the codec after the dialog is open.
+    # Change the text of the focused row, never its focusability.
+    viewer = ET.parse(skin / "xml/Includes_InfoViewer.xml")
+    rows = viewer.findall(".//control[@id='2000']/include[@content='InfoViewerButton']")
+    targets = [r for r in rows if r.find("param[@name='control_id'][@value='102']") is not None]
+    check(len(targets) == 1, "media details entry")
+    params = {n.get("name"): n.get("value") for n in targets[0].findall("param")}
+    check(params.get("visible") == "true", "media details without a codec")
+    for key, name, label in (
+            ("label", "HadesDetailsCodec", "[COLOR FFDBE6FF]$LOCALIZE[31600]: [/COLOR]"),
+            ("altlabel", "HadesDetailsCodecFocused", "$LOCALIZE[31600]: ")):
+        check(params.get(key) == f"$VAR[{name}]", key)
+        values = viewer.findall(f"./variable[@name='{name}']/value")
+        check([(n.get("condition"), n.text) for n in values] == [
+            ("String.IsEmpty(ListItem.VideoCodec)", "$LOCALIZE[195]"),
+            (None, label + "$VAR[VideoCodecVar]"),
+        ], name)
+    dialog = ET.parse(skin / "xml/DialogVideoInfo.xml")
+    clicks = dialog.findall(".//control[@id='5000']/content/item/onclick")
+    check(sum(c.text == "SetFocus(102)" for c in clicks) == 1, "open media details")
+    buttons = ET.parse(skin / "xml/Includes_Buttons.xml")
+    back = buttons.findall("./include[@name='InfoViewerButton']/definition/control/onback")
+    check([b.text for b in back] == ["ClearProperty(InfoViewer_Visible,Home)", "5000"],
+          "return from media details")
+
+
 def check_subtitle_rows(skin):
     # The two overview layouts and the audio page must describe the same
     # track, including an external subtitle without a language or codec.
@@ -390,6 +417,8 @@ def exercise(tmp, estuary, system, before):
     print("OK Home title layout, playback actions, contrast and missing artwork")
     check_video_navigation(skin)
     print("OK video actions, plot and metadata with or without a cast")
+    check_video_details(skin)
+    print("OK media details entry and return with a missing or updated codec")
     check_failures(tmp, estuary, skin)
     check(hashes(estuary) == original, "Estuary changed")
     print("OK Estuary unchanged")
