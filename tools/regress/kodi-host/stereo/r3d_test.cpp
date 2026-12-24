@@ -13,15 +13,18 @@
 //  - a half 3D layout where the display takes it only at fewer lines (DRMStereo.h, Allowed::fewerLines): at Automatic
 //    1080p told, at "Automatic, keep 2160p" 2160p untold; the display's own 2160p first; where WinSystemGbm.cpp reads
 //    the setting, the setting and its strings;
+//  - the 2160p output at 47.952 and 48 Hz, manual and automatic, down to the size of an eye;
 //  - whether a source is what a buffering waited for (SourceRate.h, SourceLimited()), the counts of the file cache
 //    (FileCache.cpp) and where the player takes them (VideoPlayer.cpp).
 // Prints a FAIL line for each failed check, then "<n> checks" and "<n> failed".
 #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
 #include "cores/VideoPlayer/SourceRate.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayShape.h"
+#include "guilib/StereoOutputChoice.h"
 #include "windowing/gbm/drm/DRMStereo.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -198,6 +201,128 @@ void StereoChoice()
   }
 }
 
+// The two 2160p timings from zombie10k (AVS Forum #1912). Thanks to ht2tweak for testing on projectors.
+// These are plain detailed timings. The 1080p modes and all the 3D flags below are synthetic.
+void ProjectorRates()
+{
+  using namespace KODI::WINDOWING::GBM::STEREO;
+  namespace output = KODI::GUILIB::STEREO_OUTPUT;
+  constexpr uint32_t sync = (1u << 0) | (1u << 2); // positive H and V sync
+  constexpr RenderStereoMode sbs = RenderStereoMode::SPLIT_VERTICAL;
+  constexpr RenderStereoMode tb = RenderStereoMode::SPLIT_HORIZONTAL;
+  constexpr unsigned int flagTB = 16, flagSBS = 8; // GraphicContext.h
+  const auto eye = [](const Mode& mode, RenderStereoMode drawn, unsigned int flags, float ratio)
+  {
+    // The fields of RESOLUTION_INFO that EyeOf() uses, with no GUI size limit or overscan.
+    struct View
+    {
+      int iWidth, iHeight, iScreenWidth, iScreenHeight, iBlanking, iSubtitles;
+      unsigned int dwFlags;
+      float fPixelRatio;
+      struct { int left, top, right, bottom; } Overscan;
+    };
+    const int height = ScanoutHeight(mode);
+    View view{mode.hdisplay, height, mode.hdisplay, mode.vdisplay, ActiveSpace(mode), height,
+              flags, ratio, {0, 0, mode.hdisplay, height}};
+    output::EyeOf(view, drawn, false, flagTB, flagSBS);
+    return view;
+  };
+
+  for (const bool fractional : {true, false})
+  {
+    const Mode own{fractional ? 474730u : 475200u, 3840, 4016, 4104, 4400, 0, 2160, 2168, 2178, 2250, 0, sync};
+    Mode other = own;
+    other.clock = fractional ? 475200u : 474730u;
+    const Mode hd{fractional ? 118683u : 118800u, 1920, 2008, 2052, 2200, 0, 1080, 1084, 1089, 1125, 0, sync};
+    Allowed automatic;
+    automatic.pictureRate = fractional ? 48000.0 / 1001 : 48.0;
+    Allowed keep = automatic;
+    keep.fewerLines = false;
+    check(std::fabs(RefreshRate(own) - automatic.pictureRate) < 0.0005 && !SameTiming(own, other),
+          "the two projector timings stay distinct", std::to_string(own.clock));
+
+    for (const bool reversed : {false, true})
+    {
+      const std::string which = std::to_string(own.clock) + (reversed ? " kHz, reversed" : " kHz, forward");
+      std::vector<Mode> modes;
+      const auto add = [&](Mode plain, uint32_t layout)
+      {
+        plain.flags |= layout;
+        modes.insert(reversed ? modes.begin() : modes.end(), plain);
+      };
+      // Choices refer to connector indices, including the 3D entries, in either order.
+      const auto slot = [&](int i) { return reversed ? static_cast<int>(modes.size()) - 1 - i : i; };
+
+      add(own, 0);
+      add(other, 0);
+      const output::FrameSize size[] = {{own.hdisplay, own.vdisplay}};
+      const bool twoPictures = output::ShowsTwoPictures(size, TakesStereo(modes, {}));
+      check(!twoPictures && !TakesStereo(modes, {}) && Offers(modes).size() == 2,
+            "the two detailed timings alone do not advertise 3D", which);
+
+      add(other, FLAG_3D_SIDE_BY_SIDE_HALF);
+      add(other, FLAG_3D_FRAME_PACKING);
+      auto offers = Offers(modes);
+      const auto untold = Choose(offers, slot(0), Arrangement::SIDE_BY_SIDE, automatic);
+      check(untold == Choice{} && !PrefersTopAndBottom(offers, slot(0), automatic),
+            "neither half SBS nor frame packing may borrow the other rate", which);
+      check(ShownOf(LayoutOf(own.flags), Layout::NONE, true, false) == Shown::SIDE_BY_SIDE_UNTOLD,
+            "side by side without signaling at the chosen rate", which);
+      const auto split = eye(own, sbs, 0, 1.0f);
+      check(split.iWidth == 1920 && split.iHeight == 2160 && split.fPixelRatio == 2.0f,
+            "the two halves of plain 2160p are each 1920x2160", which);
+
+      add(hd, 0);
+      add(hd, FLAG_3D_SIDE_BY_SIDE_HALF);
+      offers = Offers(modes);
+      const auto half = Choose(offers, slot(0), Arrangement::SIDE_BY_SIDE, automatic);
+      check(half == Choice{Layout::SIDE_BY_SIDE_HALF, slot(4), slot(5), false} &&
+                ShownOf(LayoutOf(modes[half.mode].flags), Layout::NONE, true, false) == Shown::SIDE_BY_SIDE_HALF,
+            "Automatic can signal SBS at 1080p at the same rate", which);
+      const auto lower = eye(modes[slot(5)], sbs, flagSBS, 2.0f);
+      check(lower.iWidth == 960 && lower.iHeight == 1080 && lower.fPixelRatio == 2.0f,
+            "a flagged 1080p mode gives 960x1080 per eye with the pixel ratio applied once", which);
+      check(Choose(offers, slot(0), Arrangement::SIDE_BY_SIDE, keep) == Choice{},
+            "keep 2160p leaves the projector to switch by hand", which);
+      Allowed listed = automatic;
+      listed.otherSize = false;
+      check(Choose(offers, slot(0), Arrangement::SIDE_BY_SIDE, listed) == Choice{},
+            "the 2160p whitelist excludes the 1080p mode", which);
+
+      add(own, FLAG_3D_SIDE_BY_SIDE_HALF);
+      add(own, FLAG_3D_FRAME_PACKING);
+      offers = Offers(modes);
+      const bool prefer = PrefersTopAndBottom(offers, slot(0), automatic);
+      const bool manualPacked = output::MayDrawForFramePacking(sbs, false) && prefer;
+      const auto chosen =
+          Choose(offers, slot(0), ArrangementToChoose(manualPacked, manualPacked, false), automatic);
+      check(!manualPacked && chosen == Choice{Layout::SIDE_BY_SIDE_HALF, slot(0), slot(6), false} &&
+                Choose(offers, slot(0), Arrangement::SIDE_BY_SIDE, keep) == chosen,
+            "manual SBS keeps 2160p even with frame packing available", which);
+      const bool pack = output::MayDrawForFramePacking(sbs, true) && prefer;
+      const auto packed = Choose(offers, slot(0), ArrangementToChoose(pack, pack, false), automatic);
+      check(pack && packed == Choice{Layout::FRAME_PACKING, slot(0), slot(7), false} &&
+                ShownOf(LayoutOf(modes[packed.mode].flags), Layout::NONE, true, true) == Shown::FRAME_PACKING,
+            "Same as movie can use frame packing at this rate", which);
+      const auto full = eye(modes[slot(7)], tb, flagTB, 1.0f);
+      check(full.iWidth == 3840 && full.iHeight == 2160 && full.iBlanking == 90 && full.fPixelRatio == 1.0f,
+            "frame packing keeps each eye whole and excludes the gap", which);
+      Allowed refused = automatic;
+      refused.framePacking = false;
+      check(!PrefersTopAndBottom(offers, slot(0), refused) &&
+                Choose(offers, slot(0), ArrangementToChoose(pack, pack, true), refused) == chosen,
+            "after a refusal, use SBS at the same rate", which);
+
+      const auto menus = output::MenusAfterStop(twoPictures);
+      const auto whole = eye(own, menus, 0, 1.0f);
+      check(menus == RenderStereoMode::OFF && whole.iWidth == 3840 && whole.iHeight == 2160 &&
+                whole.fPixelRatio == 1.0f &&
+                ShownOf(LayoutOf(own.flags), Layout::NONE, menus == sbs || menus == tb, menus == tb) == Shown::NONE,
+            "with 3D off at stop the 2D menus use the full frame", which);
+    }
+  }
+}
+
 void Source()
 {
   using SOURCE_RATE::SourceLimited;
@@ -225,6 +350,7 @@ int main()
   Bitmaps();
   Stop();
   StereoChoice();
+  ProjectorRates();
   Source();
   std::printf("%d checks\n%d failed\n", checks, failures);
   return failures ? 1 : 0;
