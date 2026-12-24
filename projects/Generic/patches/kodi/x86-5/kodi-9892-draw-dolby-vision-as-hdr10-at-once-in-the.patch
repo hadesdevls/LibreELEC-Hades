@@ -1,0 +1,613 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:26:31 +0000
+Subject: [PATCH] [Hades][GBM] Draw Dolby Vision as HDR10 at once in the window
+
+A picture of Dolby Vision that goes out as HDR10 or SDR, or one of HDR10
+or HLG mapped to the display, is now drawn straight into the window
+(dvbridge_render_set_direct()) where it is shown for one refresh, as 24
+pictures a second at 24 Hz are. Less is written and read for each one, and
+after ten seconds of it the textures are let go: 33 MB in 10 bits, up to
+132 before in a window of 8 bits or of limited range.
+
+What is drawn at once is not kept, so the texture stays where the picture
+is needed again (DVConversionWay.h):
+- a picture shown for another refresh is drawn once more, into the
+  texture, and so are the thirty after it: 24 pictures at 60 Hz go through
+  the texture all the time, drawn once each as before;
+- the picture before one whose metadata are refused, which is shown twice;
+- the first picture of a video, whose shaders are then made for both.
+
+As before, value by value, where something reads or moves the picture:
+sharpening, the upscaler, a 3D picture, HDR10+ measured from it, and any
+size but that of the source and twice it. The bytes are the same.
+---
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |   3 +-
+ .../VideoRenderers/DVBridgeGLES.cpp           | 171 +++++++++++++++++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  37 +++-
+ .../VideoRenderers/DVConversionWay.h          | 102 +++++++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp      |   3 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  34 +++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   8 +
+ 7 files changed, 340 insertions(+), 18 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index 18dbfe57853c641bc5b8fc7ed11f0b761e0f1746..c8e19f3e303275ba9729b0124894d34dd32f86e5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -88,7 +88,8 @@ if(ENABLE_DVBRIDGE)
+   file(READ "${DVBRIDGE_SOURCE_DIR}/pack_gles300.frag" DVBRIDGE_FRAGMENT_SOURCE)
+   configure_file(DVBridgeShaders.h.in DVBridgeShaders.h @ONLY)
+   list(APPEND SOURCES DVBridgeGLES.cpp PictureExtrasGLES.cpp)
+-  list(APPEND HEADERS DVBridgeGLES.h DVBridgeLayers.h DVBlackStep.h DVMmrTableChoice.h PictureExtrasGLES.h
++  list(APPEND HEADERS DVBridgeGLES.h DVBridgeLayers.h DVBlackStep.h DVConversionWay.h DVMmrTableChoice.h
++                      PictureExtrasGLES.h
+                       UpscalerChoice.h)
+   # Hades: the video analyser (HadesScopesService.h), OpenGL ES 3.1 compute on the same platform
+   list(APPEND SOURCES HadesScopesGL.cpp HadesScopesService.cpp)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 74687630ee80279ec6e39fc01188a4efc6fd7a15..09bd7974b1c4f3086d3ca868b46d7a6c630979f1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -385,6 +385,7 @@ CDVBridgeGLES::~CDVBridgeGLES()
+   // Hades: the upscaler's shaders, of this GPU (after the renderer that drew with them)
+   dvbridge_upscale_free(&m_upscaler);
+   av_free(m_graphics);
++  ForgetOutputs();
+   if (m_gl)
+     pl_tex_destroy(m_gl->gpu, &m_scanout);
+   pl_opengl_destroy(&m_gl);
+@@ -2996,10 +2997,93 @@ void CDVBridgeGLES::RequestConversion(unsigned int video, ConversionPath path)
+     m_convertVideo = number;
+     m_convertSerial = 0;
+     m_convertCopied = false;
++    m_convertWay.Restart();
+   }
+   m_convertRequest = path;
+ }
+ 
++// Hades: a framebuffer that pictures are drawn into at once, as libplacebo draws into it: the window's own, or one of
++// the buffers that go out in turn (COwnScanout), each wrapped once
++pl_tex CDVBridgeGLES::WrapOutput(unsigned int framebuffer, int width, int height)
++{
++  for (const Output& output : m_outputs)
++    if (output.framebuffer == framebuffer && output.width == width && output.height == height &&
++        output.levels == m_convertWindowLevels)
++      return output.texture;
++  // (the buffers of an output that is gone: no window has more than these)
++  if (m_outputs.size() >= 6)
++    ForgetOutputs();
++  std::erase_if(m_outputs,
++                [&](Output& output)
++                {
++                  if (output.framebuffer != framebuffer)
++                    return false;
++                  pl_tex_destroy(m_gl->gpu, &output.texture);
++                  return true;
++                });
++  pl_opengl_wrap_params wrap{};
++  wrap.framebuffer = framebuffer;
++  wrap.width = width;
++  wrap.height = height;
++  const pl_tex texture = pl_opengl_wrap(m_gl->gpu, &wrap);
++  if (texture)
++    m_outputs.push_back({framebuffer, width, height, m_convertWindowLevels, texture});
++  return texture;
++}
++
++void CDVBridgeGLES::ForgetOutputs()
++{
++  for (Output& output : m_outputs)
++    pl_tex_destroy(m_gl->gpu, &output.texture);
++  m_outputs.clear();
++}
++
++// Hades: a picture drawn, at once into the window where that is how the next one goes (CConversionWay), or into its
++// texture. One that OpenGL or libplacebo could not draw at once is drawn into the texture in the same frame, over what
++// it left; one refused by its metadata has drawn nothing.
++bool CDVBridgeGLES::DrawConversion(bool again,
++                                   unsigned int serial,
++                                   int width,
++                                   int height,
++                                   const std::function<bool()>& draw)
++{
++  const bool formed = m_convertCodes == 2;
++  const bool direct =
++      formed && !again &&
++      m_convertWay.New(true, DVBRIDGE::RefusedAhead(m_convertRefused.load(std::memory_order_relaxed), serial));
++  m_convertAtOnce = false;
++  if (direct)
++  {
++    if (const pl_tex output = WrapOutput(m_convertFramebuffer, width, height))
++    {
++      dvbridge_render_set_direct(m_renderer, output);
++      if (draw())
++      {
++        m_convertAtOnce = true;
++        if (!m_convertedAtOnce++)
++          CLog::Log(LOGINFO, "DVBridge: pictures shown for one refresh are drawn at once into the window; one shown "
++                             "again is drawn into a texture (the same bytes)");
++        if (m_convertWay.Release())
++          if (const size_t bytes = dvbridge_render_hdr10_release(m_renderer))
++            CLog::Log(LOGDEBUG, "DVBridge: the textures of the pictures let go ({} MB)", bytes >> 20);
++        m_convertWay.Made();
++        return true;
++      }
++      if (dvbridge_render_refused(m_renderer))
++        return false;
++      LogWhy(NOT_DRAWN, dvbridge_render_not_drawn(m_renderer));
++      dvbridge_renderer_recover(m_renderer);
++    }
++    m_convertWay.Failed();
++  }
++  const bool drawn = draw();
++  if (formed && drawn && !direct)
++    m_convertWay.Made();
++  else if (formed && !drawn && !dvbridge_render_refused(m_renderer))
++    m_convertWay.Failed();
++  return drawn;
++}
++
+ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+                                       const AVFrame* enhancement,
+                                       const CDVMetadataBuffer& metadata,
+@@ -3017,7 +3101,11 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+                      height == m_convertAskedHeight && SameView(view, m_convertAsked) &&
+                      base.view == m_convertAskedEye;
+   m_convertDrawnNow = false;
+-  if (again && m_convertDrawn && m_convertPath == m_convertRequest)
++  // (Hades: one that was drawn at once into the window is drawn again, into the texture that shows it from then on)
++  const bool repeat = again && m_convertDrawn && m_convertPath == m_convertRequest;
++  if (repeat)
++    m_convertWay.Repeated();
++  if (repeat && !m_convertAtOnce)
+     return true;
+   // The base layer is still available. Without metadata there is no
+   // reconstruction to retry or time on every refresh of a paused picture.
+@@ -3098,10 +3186,17 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+   // textures is taken from there (the other eye's view of a 3D picture is drawn between the refreshes that show this
+   // one again, so the test above does not find it)
+   dvbridge_render_set_picture(m_renderer, serial);
+-  const bool drawn = dvbridge_render_hdr10(m_renderer, &bl.frame, metadata.Data(), metadata.Size(),
+-                                           base.pts, elPts, view, width, height);
++  const bool drawn = DrawConversion(again, serial, width, height,
++                                    [&]
++                                    {
++                                      return dvbridge_render_hdr10(m_renderer, &bl.frame, metadata.Data(),
++                                                                   metadata.Size(), base.pts, elPts, view, width,
++                                                                   height);
++                                    });
+   LogNotes();
+-  if (drawn)
++  if (repeat && drawn)
++    ++m_convertedForRepeat;
++  else if (drawn)
+   {
+     // FEL only when the mapping that the renderer used reconstructs residuals, as for native
+     // output
+@@ -3175,7 +3270,8 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+   m_convertPath = m_convertRequest;
+   m_convertCopied = false;
+   m_convertDrawn = true;
+-  m_convertDrawnNow = !dvbridge_render_reused(m_renderer);
++  // (Hades: nor one drawn again to be shown again)
++  m_convertDrawnNow = !repeat && !dvbridge_render_reused(m_renderer);
+   return true;
+ }
+ 
+@@ -3201,7 +3297,11 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+                      height == m_convertAskedHeight && SameView(view, m_convertAsked) &&
+                      base.view == m_convertAskedEye;
+   m_convertDrawnNow = false;
+-  if (again && m_convertDrawn && m_convertPath == m_convertRequest)
++  // (Hades: one that was drawn at once, as in PrepareConversion())
++  const bool repeat = again && m_convertDrawn && m_convertPath == m_convertRequest;
++  if (repeat)
++    m_convertWay.Repeated();
++  if (repeat && !m_convertAtOnce)
+     return true;
+   SamplePasses();
+   m_convertSerial = serial;
+@@ -3232,9 +3332,13 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+   }
+   // Hades: named by its serial, as in PrepareConversion()
+   dvbridge_render_set_picture(m_renderer, serial);
+-  const bool drawn = dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, width, height);
++  const bool drawn =
++      DrawConversion(again, serial, width, height,
++                     [&] { return dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, width, height); });
+   LogNotes();
+   dvbridge_gl_frame_release(&bl);
++  if (repeat && drawn)
++    ++m_convertedForRepeat;
+   if (!drawn)
+   {
+     m_convertDrawn = false;
+@@ -3248,6 +3352,8 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+   m_convertHeight = height;
+   // (nothing of Dolby Vision for the player information)
+   m_convertInfo = 0;
++  if (repeat)
++    return true;
+   if (!m_plainMapped++)
+     CLog::Log(LOGINFO,
+               "DVBridge: an {} picture mapped to {}: {}x{}, its mastering display {} to {} cd/m2, "
+@@ -3459,6 +3565,15 @@ bool CDVBridgeGLES::CopyConversion(unsigned int framebuffer,
+   // failed has no matching packet in the player and cannot stand in for a later one.
+   if (m_convertPath != m_convertRequest || (!m_convertDrawn && !m_convertCopied))
+     return false;
++  // Hades: or it was drawn into that framebuffer already, at its place (SetConversionTarget())
++  if (m_convertAtOnce)
++  {
++    if (!m_convertDrawn || framebuffer != m_convertFramebuffer || shiftX || shiftY)
++      return false;
++    m_convertCopied = true;
++    CDVPlaybackInfo::presented.store(m_convertInfo);
++    return true;
++  }
+   const pl_tex picture = m_renderer ? dvbridge_render_hdr10_last(m_renderer) : nullptr;
+   if (!picture || !m_copier || width != m_convertWidth || height != m_convertHeight)
+     return false;
+@@ -3470,8 +3585,14 @@ bool CDVBridgeGLES::CopyConversion(unsigned int framebuffer,
+   const dvbridge_gl_rect moved{place.x + shiftX, place.y + shiftY, place.width, place.height};
+   // Hades: sharpened, where it is asked for (SetSharpness()); of this copy alone
+   dvbridge_gl_copier_sharpen(m_copier, m_sharpness, m_sharpnessLuma.data());
++  // Hades: one kept as the pixels of the window is put there as it is; its place in the frame is its own (moved, it is
++  // kept as values: SetConversionTarget())
+   const bool copied =
+-      texture && dvbridge_gl_copy_moved(m_copier, texture, framebuffer, width, height, &place,
++      texture && m_convertCodes == 2
++          ? !shiftX && !shiftY &&
++                dvbridge_gl_copier_put(m_copier, texture, framebuffer, width, height, &place, area ? area : &moved,
++                                       true, &m_convertForm)
++      : texture && dvbridge_gl_copy_moved(m_copier, texture, framebuffer, width, height, &place,
+                                         area ? area : &moved, shiftX, shiftY, true, limited);
+   dvbridge_gl_copier_sharpen(m_copier, 0.0f, nullptr);
+   if (!copied)
+@@ -3488,7 +3609,8 @@ bool CDVBridgeGLES::ConversionPicture(unsigned int& texture,
+                                       dvbridge_view& place) const
+ {
+   const pl_tex picture = m_renderer ? dvbridge_render_hdr10_last(m_renderer) : nullptr;
+-  if (!picture || !m_gl)
++  // (Hades: not one kept as the pixels of the window: its values are not in it)
++  if (!picture || !m_gl || m_convertCodes == 2)
+     return false;
+   texture = pl_opengl_unwrap(m_gl->gpu, picture, nullptr, nullptr, nullptr);
+   width = m_convertWidth;
+@@ -3514,14 +3636,42 @@ void CDVBridgeGLES::LogConversion() const
+                   ? "as SDR"
+                   : "as HDR10",
+               m_convertedFel, m_convertedReshaped, m_convertFailed);
++  if (m_convertedAtOnce)
++    CLog::Log(LOGINFO,
++              "DVBridge: {} of those pictures were drawn at once into the window, {} of them drawn again to be shown "
++              "again",
++              m_convertedAtOnce, m_convertedForRepeat);
+ }
+ 
+-void CDVBridgeGLES::SetConversionTarget(unsigned int framebuffer, bool limited, int codeBits)
++void CDVBridgeGLES::SetConversionTarget(unsigned int framebuffer, bool limited, int codeBits, bool form)
+ {
+   dvbridge_gl_copier_code_bits(m_copier, codeBits);
+   if (!m_renderer)
+     return;
+   const int levels = dvbridge_gl_copy_levels(framebuffer);
++  m_convertFramebuffer = framebuffer;
++  // Hades: as the pixels of the window, where nothing needs their values (the sharpness, set before this, does), nor
++  // an upscaler's shaders draw them
++  dvbridge_gl_copy_form wanted{};
++  if (form && m_convertWay.Usable() && m_sharpness <= 0.0f && m_upscaler.method == DVBRIDGE_UPSCALE_OFF &&
++      dvbridge_gl_copier_form(m_copier, levels, limited, &wanted) &&
++      dvbridge_render_hdr10_form(m_renderer, &wanted, true))
++  {
++    if (m_convertCodes == 2 && wanted.levels == m_convertForm.levels && wanted.range == m_convertForm.range &&
++        wanted.noise == m_convertForm.noise)
++      return;
++    CLog::Log(LOGINFO, "DVBridge: pictures for output as HDR10 or SDR are made as the pixels of the window: {}, {} range{}",
++              levels > 0 ? std::to_string(levels + 1) + " levels" : std::string("floating point"),
++              limited ? "limited" : "full", wanted.noise ? ", dithered" : "");
++    m_convertForm = wanted;
++    m_convertWindowLevels = levels;
++    m_convertCodes = 2;
++    m_convertAtOnce = false;
++    m_convertWay.Restart();
++    m_convertSerial = 0;
++    return;
++  }
++  dvbridge_render_hdr10_form(m_renderer, nullptr, false);
+   // (Hades: as values where the copy sharpens them: rounded once, after it)
+   const int codes =
+       dvbridge_render_hdr10_store(m_renderer, m_sharpness > 0.0f ? 0 : levels, limited) ? 1 : 0;
+@@ -3536,6 +3686,7 @@ void CDVBridgeGLES::SetConversionTarget(unsigned int framebuffer, bool limited,
+                           : std::string("not one a picture is copied to"),
+             limited ? "limited" : "full", m_sharpness > 0.0f ? "; sharpened as they are copied" : "");
+   m_convertCodes = codes;
++  m_convertAtOnce = false;
+   // a picture that is asked for again is drawn again, in this form
+   m_convertSerial = 0;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 3f998d2f68981bea01bf7f0a388c7142b2678f93..6a786a37eaba35b7d4f5d8e366ccef8463a9cd7b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -10,6 +10,7 @@
+  */
+ #pragma once
+ 
++#include "DVConversionWay.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVMetadataBuffer.h"
+ #include "utils/DVBridgeDiagnosticState.h"
+ 
+@@ -17,6 +18,7 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -746,7 +748,13 @@ public:
+   //! InitializeConversion(). Into a 10-bit window in full range the picture is kept as its codes. A
+   //! picture that was drawn in the other form is drawn again. codeBits: the bits of the codes that
+   //! a floating-point window becomes (CWinSystemBase::GetOutputCodeBits()), for its limited range.
+-  void SetConversionTarget(unsigned int framebuffer, bool limited, int codeBits);
++  //! \param form whether the pictures may be kept as the pixels of that framebuffer, dithered and in its range, or
++  //!        drawn into it at once (DVConversionWay.h): not where something reads their values or shows them moved from
++  //!        their place, nor where the bytes would not be the same (DVBRIDGE::DrawnAtOnceExact())
++  void SetConversionTarget(unsigned int framebuffer, bool limited, int codeBits, bool form = false);
++  //! Hades: a picture given to the renderer, of that serial, whose Dolby Vision metadata refuse to be mapped or are
++  //! not there: the picture before it is shown again in its place, so it is kept (any thread)
++  static void ConversionWillRefuse(unsigned int serial) { m_convertRefused.store(serial, std::memory_order_relaxed); }
+   //! The mapping to the display of the pictures that follow (dvbridge_render_hdr10_mapping()),
+   //! after InitializeConversion(). A picture that was drawn with another one is drawn again.
+   void SetConversionMapping(const dvbridge_hdr10_mapping& mapping);
+@@ -1042,8 +1050,33 @@ private:
+   unsigned int m_convertedReshaped = 0; //!< ... of them composed by libplacebo's reshaping
+   dvbridge_hdr10_mapping m_convertMapping{}; //!< see SetConversionMapping()
+   bool m_convertMappingSet = false;
+-  //! Hades: the pictures are kept as 10-bit codes (SetConversionTarget()); -1 before it is told
++  //! Hades: the pictures are kept as 10-bit codes (SetConversionTarget()); -1 before it is told, 2 in the form of
++  //! the window (m_convertForm)
+   int m_convertCodes = -1;
++  dvbridge_gl_copy_form m_convertForm{};
++  //! ... and drawn at once into it: how the next one is, that framebuffer, and whether the last one was, with the
++  //! pictures drawn so and those drawn again because they were shown again
++  bool DrawConversion(bool again,
++                      unsigned int serial,
++                      int width,
++                      int height,
++                      const std::function<bool()>& draw);
++  pl_tex WrapOutput(unsigned int framebuffer, int width, int height);
++  void ForgetOutputs();
++  DVBRIDGE::CConversionWay m_convertWay;
++  static inline std::atomic<unsigned int> m_convertRefused{0};
++  unsigned int m_convertFramebuffer = 0;
++  int m_convertWindowLevels = 0;
++  bool m_convertAtOnce = false;
++  unsigned int m_convertedAtOnce = 0;
++  unsigned int m_convertedForRepeat = 0;
++  struct Output
++  {
++    unsigned int framebuffer;
++    int width, height, levels;
++    pl_tex texture;
++  };
++  std::vector<Output> m_outputs;
+   //! Hades: a mapping to SDR was asked for and the renderer did not take it: nothing is drawn
+   bool m_convertSdrRefused = false;
+   unsigned m_convertInfo = 0; //!< CDVPlaybackInfo of the last picture that was reconstructed
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ccc75395738740cab4d2d1a1bafc4b39b9fee9f
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h
+@@ -0,0 +1,102 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cmath>
++
++/*!
++ * Hades: how a picture that the bridge makes for the window (Dolby Vision made HDR10 or SDR, HDR10 mapped to the
++ * display) gets there: drawn at once into it, or drawn into a texture that is then put into it. Drawn at once it is
++ * written once instead of twice, and nothing of it is left: it cannot be shown again without drawing it again, nor
++ * stand in for a picture after it that could not be made. So the texture is used
++ * - for a picture shown for more than one refresh (24 pictures a second at 60 Hz, a pause), and for the pictures that
++ *   follow one, until enough of them were shown once each: a video of repeats always goes through the texture, drawn
++ *   once a picture as before;
++ * - for the first picture of a video, whose shaders are then made for both ways while nothing moves yet;
++ * - while a picture that will be refused is waiting: the one before it has to be there.
++ */
++namespace DVBRIDGE
++{
++/*!
++ * \brief Whether the picture drawn at once has the very bytes of one drawn into a texture of values and copied: where
++ *        each of its pixels is a pixel of the source, or half of one. The rows of the window go up and those of a
++ *        texture down, and at any other size the place that a pixel is read from comes out of the interpolation of the
++ *        GPU a last bit apart (a code of 1023 in one pixel of a thousand).
++ */
++inline bool DrawnAtOnceExact(
++    float srcX0, float srcY0, float srcX1, float srcY1, int dstWidth, int dstHeight)
++{
++  const auto whole = [](float v) { return v == std::floor(v); };
++  const auto times = [](float size, int shown)
++  { return size > 0.0f && (static_cast<float>(shown) == size || static_cast<float>(shown) == 2.0f * size); };
++  return whole(srcX0) && whole(srcY0) && times(srcX1 - srcX0, dstWidth) && times(srcY1 - srcY0, dstHeight);
++}
++
++//! Whether a picture that will be refused comes after the one of that serial (both count up, past 0): 0 none
++inline bool RefusedAhead(unsigned int refused, unsigned int serial)
++{
++  return refused != 0 && serial != 0 && static_cast<int>(refused - serial) > 0;
++}
++
++class CConversionWay
++{
++public:
++  //! Pictures shown once each before one is drawn at once again after a repeat: more than a second of film with none
++  static constexpr int SETTLED = 30;
++  //! Pictures drawn at once after which the textures are not needed: some ten seconds
++  static constexpr int RELEASE = 240;
++  //! Failures in a row after which it is not tried again
++  static constexpr int FAILURES = 3;
++
++  //! A picture that was not drawn before. \param exact DrawnAtOnceExact() \param refusedAhead a picture that the
++  //! metadata of the stream refuse is waiting \return whether to draw it at once
++  bool New(bool exact, bool refusedAhead)
++  {
++    const bool settled = m_keep == 0;
++    if (m_keep > 0)
++      --m_keep;
++    const bool direct = settled && exact && !refusedAhead && Usable();
++    m_direct = direct ? m_direct + 1 : 0;
++    return direct;
++  }
++  //! The picture of now is shown for another refresh
++  void Repeated()
++  {
++    m_keep = SETTLED;
++    m_direct = 0;
++  }
++  //! Another video, or the window is another one
++  void Restart()
++  {
++    m_keep = 1;
++    m_direct = 0;
++  }
++  //! A picture could not be made in the form of the window (at once or into a texture)
++  void Failed()
++  {
++    if (m_failures < FAILURES)
++      ++m_failures;
++    m_direct = 0;
++  }
++  void Made()
++  {
++    if (Usable())
++      m_failures = 0;
++  }
++  bool Usable() const { return m_failures < FAILURES; }
++  //! Once: enough pictures were drawn at once for the textures to go
++  bool Release() const { return m_direct == RELEASE; }
++
++private:
++  int m_keep = 1;
++  int m_direct = 0;
++  int m_failures = 0;
++};
++} // namespace DVBRIDGE
++
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index ce05fb24230d20899d10b90bbd3002c5ded03dbe..bf09cee600308d1f72a0fdadebc844720e01f34a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -2676,6 +2676,9 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+   if (serial == 0)
+     serial = ++serials;
+   buf.doviSerial = serial;
++  // Hades: one that cannot be rebuilt has the picture before it shown again: that one is then kept
++  if (m_dvConvert && dvbridge_map_color_refused(picture.doviMetadata.Data(), picture.doviMetadata.Size()))
++    CDVBridgeGLES::ConversionWillRefuse(serial);
+   // (DVD_TIME_BASE units, which are those of doviSourcePts: microseconds)
+   buf.doviDuration = picture.iDuration > 0 ? picture.iDuration : 0.0;
+   buf.doviMeasured = picture.doviMeasured;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 7ac78d5514b6f14bb704a08ef62db8aa881a9f28..ba90ec9674146c96ed123f641805b4fcbab0084f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6337,6 +6337,28 @@ bool CWinSystemGbmGLESContext::DVPlusPossible() const
+   return Hdr10PlusSettingOn(SettingsNow()) && HDR10PlusOutputVersion() >= 0;
+ }
+ 
++bool CWinSystemGbmGLESContext::ConversionOfWindow(const CDVBridgeGLES::Layer& layer,
++                                                  const dvbridge_view& view,
++                                                  int shiftX,
++                                                  int shiftY) const
++{
++  return layer.stereo == 0 && m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE && shiftX == 0 && shiftY == 0 &&
++         DVBRIDGE::DrawnAtOnceExact(view.src_x0, view.src_y0, view.src_x1, view.src_y1, view.dst_width,
++                                    view.dst_height);
++}
++
++bool CWinSystemGbmGLESContext::DVPlusMeasures() const
++{
++  if (m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_SDR)
++    return false;
++  if (m_dvPlusOn >= 0 && !m_dvPlusRestart.load())
++    return m_dvPlusOn == 1;
++  // (the first picture of a video, before DVConversionHDR10Plus() decides it: the same decision)
++  return DVBRIDGE::RebuiltHdr10PlusSent(DVBRIDGE::RebuiltHdr10PlusOf(
++      DVBRIDGE::GetOutputChoice(), Hdr10PlusSettingOn(SettingsNow()), HDR10PlusOutputVersion() >= 0,
++      m_dvConvertMapping.enabled));
++}
++
+ void CWinSystemGbmGLESContext::DVPlusEnd()
+ {
+   if (m_dvPlus && m_dvPlusOn == 1)
+@@ -6950,9 +6972,6 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // the graphics have nothing left for it)
+   const bool sharpened = BridgeExtras(false, m_stereoLevel > 0 && m_convStep.Forced() < 0,
+                                       ConversionPrimaries());
+-  // Hades: kept in the form that the copy into the window needs (dvbridge_render_hdr10_store())
+-  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(),
+-                                         GetOutputCodeBits());
+   // Hades: with the upscaler of the video, or none (BridgeUpscaler(): one that cannot be loaded is turned
+   // off, and the picture is drawn without it; and none is left on the bridge from a video before). The
+   // upscaler goes first where the GPU cannot keep up, never the fidelity of the picture: while it draws,
+@@ -6961,6 +6980,10 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // 85 % of a refresh or more), and the step-down begins again once it is off
+   BridgeUpscaler();
+   const bool upscaling = m_upscaleMethod.load(std::memory_order_relaxed) != 0;
++  // Hades: kept in the form that the copy into the window needs (dvbridge_render_hdr10_store()), or made as its
++  // pixels, or drawn at once into it (DVConversionWay.h): not one whose light is measured
++  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(), GetOutputCodeBits(),
++                                         ConversionOfWindow(layer, view, shiftX, shiftY) && !DVPlusMeasures());
+   // Hades: ... and so with the sharpening, where the GPU has a timer (m_bridgeExtras)
+   const bool apart = upscaling || (sharpened && GpuTimestampBits() > 0);
+   if (m_convUpscaled && !apart)
+@@ -7300,8 +7323,6 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   m_dvConvertBridge->SetConversionMapping(WithFilmBlack(m_dvConvertMapping, layer.video));
+   // Hades: sharpened as it is copied, where that is asked for (PictureSharpness()); and the colour set by hand (3.0)
+   const bool extras = BridgeExtras(false, false, ConversionPrimaries(), true);
+-  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(),
+-                                         GetOutputCodeBits());
+   // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
+   const bool adapted = m_dvConvertMapping.enabled &&
+                        m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_HDR10;
+@@ -7318,6 +7339,9 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   }
+   BridgeUpscaler();
+   const bool upscaling = m_upscaleMethod.load(std::memory_order_relaxed) != 0;
++  // (Hades: at once into the window where it can be, as RenderDVConversion())
++  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(), GetOutputCodeBits(),
++                                         ConversionOfWindow(layer, view, shiftX, shiftY));
+   // HDR10 adaptation and the upscaler draw the same picture. Share one timer
+   // so a slow upscaler can be turned off without turning off the mapping.
+   // (Hades: and the sharpening, which goes before the upscaler: m_bridgeExtras)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index e152f92f08c9d7caf70cf3b864749dbd225f0bbf..0d017880bdf3d34bc761c62bdd07f11ba3a5a785 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -725,6 +725,14 @@ public:
+   //! Hades: Dolby Vision may go out as HDR10+ in a video that starts now: the setting is on and the
+   //! display takes HDR10+ (any thread): DVBRIDGE::ConversionEligibleForHDR10Plus()
+   bool DVPlusPossible() const;
++  //! Hades: whether a picture of the conversion bridge may be made as the pixels of the window, or drawn at once into it
++  //! (DVConversionWay.h): not a view of a 3D picture nor one moved into the other eye, and with the same bytes
++  bool ConversionOfWindow(const CDVBridgeGLES::Layer& layer,
++                          const dvbridge_view& view,
++                          int shiftX,
++                          int shiftY) const;
++  //! Hades: whether the pictures of Dolby Vision rebuilt go out, or will, with HDR10+ measured from them
++  bool DVPlusMeasures() const;
+   //! Hades: HDR10+ metadata can be sent to this display (its block, and the connector's HDR10PLUS_VSIF:
+   //! HDR10PlusOutputVersion()), whatever the settings say; for a video with both Dolby Vision and HDR10+
+   //! (DVBRIDGE::DualHdr10PlusFound())
