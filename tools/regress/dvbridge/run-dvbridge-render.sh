@@ -98,6 +98,8 @@ kodi_copy() {
 }
 # mutant <name> <python edit file> <file under tools/dvbridge>: a copy of the bridge with that exact edit, in
 # $RG_W/mut/<name> (status 3 when the edit does not apply any more: the mutant must be brought up to date)
+# turn: waits until fewer than $REGRESS_EACH (2 without it) of what this shell has in the background are running
+turn() { while [ "$(jobs -rp | wc -l)" -ge "${REGRESS_EACH:-2}" ]; do wait -n; done; }
 mutant() {
   kodi_copy "$RG_W/mut/$1" || return 1
   rg_edit "$RG_W/mut/$1/tools/dvbridge/$3" "$2" > "$RG_W/mut/$1.edit.log" 2>&1 || return 3
@@ -327,7 +329,7 @@ stage_gamut() {
   local K L F O m rc v n nm=0 good=1 detail="" a b
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
   rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
-  O=$RG_W/gamut; rg_fresh "$O" "$O/out"
+  O=$RG_W/gamut; rg_fresh "$O"
   if $RG_PY "$TS/gamut_queue/queue.py" "$K/tools/dvbridge/dvbridge_render.c" "$O" > "$O/queue.log" 2>&1 &&
      [ "$(tail -n 1 "$O/queue.log")" = "GAMUT QUEUE PASSED" ]; then
     rg_item gamut-queue PASSED "79 checks and six negative controls, including concurrent readers"
@@ -347,12 +349,20 @@ stage_gamut() {
         T=$RG_W/mut/gamut-$n
       fi
       rg_bridge "$T" "$L" "$F" "$O/gamut_table_test.c" "$O/gt-$n" || { echo "$n: BUILD FAILED $(tail -n 2 "$O/gt-$n.build.log" | tr '\n' ' ')"; return 4; }
-      rg_log "$O/run-$n.log" gpu "$@" nice -n 19 timeout 1200 "$O/gt-$n" "$IN/chart-pq.yuv" 1 pq 4000 0.005 4000 400 p3 "$O/out/$n-"
+      rg_log "$O/run-$n.log" gpu "$@" nice -n 19 timeout 1200 "$O/gt-$n" "$IN/chart-pq.yuv" 1 pq 4000 0.005 4000 400 p3 "$O/out-$n/$n-"
       echo "$n: exit $(rg_exit "$O/run-$n.log"), $(grep -a -E '^(PASSED|FAILED)' "$O/run-$n.log" | head -n 1)"
-      rg_rm "$O/out" "$RG_W/mut/gamut-$n"; mkdir -p "$O/out"
+      rg_rm "$O/out-$n" "$RG_W/mut/gamut-$n"
     }
-    { gt new - GT_FINE=256,192,512; gt fail fail GT_FAIL=1
-      for m in m1 m2 m3; do gt $m $m GT_FAIL=1; done; gt m4 m4 GT_FINE=256,192,512; gt m0 m0 X=1; } > "$O/gamut-table.log" 2>&1
+    # (at the same time, each with a folder of its own, and read in this order)
+    for a in "new - GT_FINE=256,192,512" "fail fail GT_FAIL=1" "m1 m1 GT_FAIL=1" "m2 m2 GT_FAIL=1" "m3 m3 GT_FAIL=1" \
+             "m4 m4 GT_FINE=256,192,512" "m0 m0 X=1"; do
+      turn
+      rg_fresh "$O/out-${a%% *}"
+      # shellcheck disable=SC2086
+      gt $a > "$O/${a%% *}.line" 2>&1 &
+    done
+    wait
+    for m in new fail m1 m2 m3 m4 m0; do cat "$O/$m.line"; done > "$O/gamut-table.log" 2>&1
     cat "$O/gamut-table.log"
     # each mutant with the number of checks it fails
     nm=0
@@ -397,23 +407,27 @@ PY
   pics() { # <bin folder> <out folder>: every picture; their SHA256 into <out folder>.sha256
     local B=$1 D=$2 n k e
     rg_fresh "$D"
-    for n in chart 51; do rg_log "$D/p5-$n.log" gpu P5SDR_TIMES=1 nice -n 19 "$B/p5" "$IN/p5-$n.meta" "$IN/p5-$n-bl.yuv" 1 "$D/p5-$n-"; done
-    rg_log "$D/hs-pq.log" gpu nice -n 19 "$B/hs" "$IN/chart-pq.yuv" 1 pq 4000 0.005 4000 400 p3 "$D/hs-pq-"
-    rg_log "$D/hs-hlg.log" gpu nice -n 19 "$B/hs" "$IN/chart-hlg.yuv" 1 hlg 0 0 0 0 none "$D/hs-hlg-"
+    # (at the same time: each has files of its own)
+    for n in chart 51; do turn; rg_log "$D/p5-$n.log" gpu P5SDR_TIMES=1 nice -n 19 "$B/p5" "$IN/p5-$n.meta" "$IN/p5-$n-bl.yuv" 1 "$D/p5-$n-" & done
+    turn; rg_log "$D/hs-pq.log" gpu nice -n 19 "$B/hs" "$IN/chart-pq.yuv" 1 pq 4000 0.005 4000 400 p3 "$D/hs-pq-" &
+    turn; rg_log "$D/hs-hlg.log" gpu nice -n 19 "$B/hs" "$IN/chart-hlg.yuv" 1 hlg 0 0 0 0 none "$D/hs-hlg-" &
     for k in asis sdr proj; do
       mkdir -p "$D/fb-$k"
       case $k in asis) e="FB_HDR10=1" ;; sdr) e="FB_HDR10=1 FB_SDR=1" ;; proj) e="FB_HDR10=1 FB_PROJ=150" ;; esac
+      turn
       # shellcheck disable=SC2086
-      rg_log "$D/fb-$k/run.log" gpu $e nice -n 19 "$B/fb" "$DATA" "$D/fb-$k" "$k" 3 1440
+      rg_log "$D/fb-$k/run.log" gpu $e nice -n 19 "$B/fb" "$DATA" "$D/fb-$k" "$k" 3 1440 &
     done
+    wait
     ( cd "$D" && find . -name '*.f32' | sort | xargs sha256sum ) > "$D.sha256"
     echo "$(basename "$D"): $(wc -l < "$D.sha256") pictures; FAIL lines $(cat "$D"/*.log "$D"/fb-*/run.log | grep -c '^FAIL')"
     rg_rm "$D"
   }
   { if progs "$O/bin" "$L"; then
+      rg_log "$O/rt.log" gpu nice -n 19 timeout 2400 "$O/bin/rt" "$IN/bl_el.mkv" 3 24 6 &
       pics "$O/bin" "$O/B"
+      wait
       same "$O/B.sha256" "$REF/gamut-ident-B.sha256"
-      rg_log "$O/rt.log" gpu nice -n 19 timeout 2400 "$O/bin/rt" "$IN/bl_el.mkv" 3 24 6
       echo "rt: exit $(rg_exit "$O/rt.log"), $(grep -a -E '^(ALL PASSED|FAILED)' "$O/rt.log")"
       grep -a -E '^picture' "$O/rt.log" | grep -a -v -E ' in [0-9.]+ ?ms' > "$O/rt.lines"
       echo "rt lines: $(same "$O/rt.lines" "$REF/dvrender-test.lines")"
@@ -1273,12 +1287,10 @@ PY
   # lookups take t from the bits of any value, and count on those cells to make it count for nothing)
   v=""; n=0
   f64() { grep -a -E "^p(51|960) " "$1" | sed 's/.*| vs float64 oracle: \([^|]*\) | vs ideal.*/\1/'; }
-  local m t w caught
-  for m in matrix:dvbridge_ipt.h:oracle swap:dvbridge_source.c:oracle eotfcell:dvbridge_source.c:oracle \
-           oetflo:dvbridge_source.c:oracle computeodd:dvbridge_source.c:forms nocompute:dvbridge_source.c:forms \
-           round:dvbridge_source.c:bytes oetfzero:dvbridge_source.c:bytes eotfzero:dvbridge_source.c:bytes; do
-    t=${m%%:*}; w=${m##*:}; m=${m#*:}; m=${m%%:*}
-    if mutant "ipt-$t" "$TS/mut-ipt-$t.py" "$m" && rg_bridge "$RG_W/mut/ipt-$t" "$L" "$F" "$O/fidbench-ipt.c" "$O/fb-$t" "$SRC"; then
+  # (at the same time, and what is said of each in this order)
+  one_ipt_mutant() { # <name> <its edit> <file> <the check it is written for>
+    local t=$1 m=$3 w=$4 v="" caught
+    if mutant "ipt-$t" "$2" "$m" && rg_bridge "$RG_W/mut/ipt-$t" "$L" "$F" "$O/fidbench-ipt.c" "$O/fb-$t" "$SRC"; then
       ipt_run "mut-$t" "$O/fb-$t" "51 960" FB_SOURCE=1 FB_IPT=1 FB_COMPUTE=1
       ipt_run "mutf-$t" "$O/fb-$t" "51 960" FB_SOURCE=1 FB_IPT=1 FB_COMPUTE=0
       rg_log "$O/mut-$t-check.log" nice -n 19 $RG_PY "$TS/ipt_check.py" bridge "$DATA" "$O/mut-$t" "mut-$t" 51 960
@@ -1293,10 +1305,25 @@ PY
         ( cd "$O/mutf-$t" && sha256sum "mutf-$t"-p*.rgba ) | sed "s/ \*\?mutf-$t-/ frag:/"; } > "$O/mut-$t.sums"
       if [ -s "$REF/ipt-bytes.sha256" ] && [ -s "$O/mut-$t.sums" ] &&
          grep -F -x -v -q -f "$REF/ipt-bytes.sha256" "$O/mut-$t.sums"; then caught="${caught:+$caught }bytes"; fi
-      case " $caught " in *" $w "*) n=$((n + 1)) ;; esac
-      v="$v $t (by $w): caught by ${caught:-nothing}, $(grep -a -m1 '^ALL vs float64' "$O/mut-$t-check.log" | cut -c1-90), $(grep -a -m1 '^BRIDGE-IPT' "$O/mut-$t-check.log"), $(grep -a -m1 '^SAME' "$O/mut-$t-forms.log"), computed $(computed "$O/mut-$t.log" 1) of 2;"
-    else v="$v $t: THE MUTANT NO LONGER APPLIES OR DOES NOT BUILD;"; fi
+      case " $caught " in *" $w "*) : > "$O/mut-$t.caught" ;; esac
+      v=" $t (by $w): caught by ${caught:-nothing}, $(grep -a -m1 '^ALL vs float64' "$O/mut-$t-check.log" | cut -c1-90), $(grep -a -m1 '^BRIDGE-IPT' "$O/mut-$t-check.log"), $(grep -a -m1 '^SAME' "$O/mut-$t-forms.log"), computed $(computed "$O/mut-$t.log" 1) of 2;"
+    else v=" $t: THE MUTANT NO LONGER APPLIES OR DOES NOT BUILD;"; fi
+    printf '%s' "$v" > "$O/mut-$t.said"
     rg_rm "$O/mut-$t" "$O/mutf-$t" "$O/fb-$t" "$RG_W/mut/ipt-$t"
+  }
+  local m t w all=()
+  for m in matrix:dvbridge_ipt.h:oracle swap:dvbridge_source.c:oracle eotfcell:dvbridge_source.c:oracle \
+           oetflo:dvbridge_source.c:oracle computeodd:dvbridge_source.c:forms nocompute:dvbridge_source.c:forms \
+           round:dvbridge_source.c:bytes oetfzero:dvbridge_source.c:bytes eotfzero:dvbridge_source.c:bytes; do
+    t=${m%%:*}; w=${m##*:}; m=${m#*:}; m=${m%%:*}
+    turn
+    all+=("$t")
+    one_ipt_mutant "$t" "$TS/mut-ipt-$t.py" "$m" "$w" &
+  done
+  wait
+  for t in "${all[@]}"; do
+    v="$v$(cat "$O/mut-$t.said" 2>&1)"
+    [ ! -e "$O/mut-$t.caught" ] || n=$((n + 1))
   done
   [ "$n" = 9 ] && rg_item ipt-mutants PASSED "9 of 9 caught by the check each is written for:$v" || rg_item ipt-mutants FAILED "$n of 9 caught by their check:$v"
   rg_rm "$O/fb"
@@ -1526,7 +1553,7 @@ stage_lut3d() {
            "says-range mut-lut-says-range.py dvbridge_lut.c 2 0")
   for m in "${all[@]}"; do
     set -- $m
-    while [ "$(jobs -rp | wc -l)" -ge "${REGRESS_EACH:-2}" ]; do wait -n; done
+    turn
     {
       if mutant "lut3d-$1" "$TS/$2" "$3"; then
         lt "$RG_W/mut/lut3d-$1" "m-$1" > "$O/m-$1.build" 2>&1
