@@ -92,7 +92,10 @@ need(re.search(r'extern std::atomic<bool> g_active;\ninline bool IsActive\(\)\n\
 taps_out = re.findall(r'HADES_SCOPES::TapOutput\(', RM)
 need(len(taps_out) == 1 and re.search(
     r'  if \(presented\)\n    ServiceVideoCaptures\(\);\n#ifdef HAVE_DVBRIDGE\n(?:  //[^\n]*\n)*'
-    r'  if \(presented && HADES_SCOPES::IsActive\(\)\)\n    HADES_SCOPES::TapOutput\(\*m_pRenderer\);\n#endif\n',
+    r'  if \(presented && HADES_SCOPES::IsActive\(\)\)\n  \{\n'
+    r'    const SPresent& frame = m_Queue\[m_presentsource\];\n'
+    r'    HADES_SCOPES::TapOutput\(\*m_pRenderer, frame\.serial, m_discardedThrough\.load\(std::memory_order_relaxed\),\n'
+    r' +frame\.pts == DVD_NOPTS_VALUE \? -1\.0 : frame\.pts / DVD_TIME_BASE\);\n  \}\n#endif\n',
     RM) is not None,
      'the output measured after the captures of the video, before anything is drawn over it, behind IsActive()')
 TAP_IN = (r'  if \(HADES_SCOPES::IsActive\(\) && layer\.stereo == 0 &&\n'
@@ -129,7 +132,15 @@ for top, _, files in os.walk(os.path.join(K, 'xbmc')):
 need(not others, 'no other caller of the measures: ' + ' '.join(others))
 need(SERVICE.count('g_active = true;') == 1 and 'g_active = true;' in body(SERVICE, 'void Open(WaveMode mode)'),
      'the atomic set only where the dialog opens it')
-tap = body(SERVICE, 'void TapOutput(CBaseRenderer& renderer)')
+tap = body(SERVICE, 'void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, double seconds)')
+store = 'm_discardedThrough.store(m_addSerial, std::memory_order_relaxed);'
+need(RM.count('m_discardedThrough') == 4 and
+     'std::atomic<uint64_t> m_discardedThrough{0};' in read(VR + 'RenderManager.h') and
+     all(store in body(RM, sig) for sig in ('bool CRenderManager::Configure()',
+                                            'bool CRenderManager::Flush(bool wait, bool saveBuffers)',
+                                            'void CRenderManager::DiscardBuffer()')) and
+     'm.serial = ++m_addSerial;' in body(RM, 'bool CRenderManager::AddVideoPicture('),
+     'a serial boundary on each queue reset, no extra read on frames with the analyzer closed')
 need(SERVICE.count('std::make_unique<CEngine>()') == 1 and 'std::make_unique<CEngine>()' in tap and
      tap.find('if (!s.open)') < tap.find('std::make_unique<CEngine>()'),
      'the engine (its GL objects) made only by a frame while the analyser is open')
@@ -148,14 +159,15 @@ tick = code(body(LR, 'void CLinuxRendererGLES::SubtitleBarsTick('))
 l5 = code(body(RM, 'void CRenderManager::ReadActiveArea('))
 need('m_subtitleBarsOn = on;' in tick and 'm_subtitlesInPicture = inPicture;' in tick and
      'm_barsForPlayback = on || PROJECTOR::BarsWanted();' in tick and
-     re.search(r'bool measured = m_barsForPlayback;\s*#ifdef HAVE_DVBRIDGE\s*'
+     re.search(r'bool measured = m_barsForPlayback \|\| m_bitmapAreaWanted;\s*#ifdef HAVE_DVBRIDGE\s*'
                r'measured = measured \|\| HADES_SCOPES::IsActive\(\);\s*#endif\s*'
                r'if \(measured != m_barsMeasured\)', tick) and
      'if (!measured)\n      m_barsMeasure.Release();' in tick,
      'measurement shared on demand, retaining the two subtitle placement flags')
 need(l5.count('GetSettingsComponent()') == l5.count('dvbridge_l5_area(') == 1 and
      0 <= l5.find('!picture.doviMeasured && !picture.doviFromHdr10Plus && picture.doviMetadata.Data()')
-     < l5.find('PROJECTOR::BarsWanted() || HADES_SCOPES::IsActive()') < l5.find('if (!zoom && !bars)')
+     < l5.find('PROJECTOR::BarsWanted() || HADES_SCOPES::IsActive()')
+     < l5.find('m_overlays.BitmapAreaWanted() ||') < l5.find('if (!zoom && !bars)')
      < l5.find('dvbridge_l5_area(') < l5.find('CDVBridgeGLES::L5LeftAside(')
      < l5.find('if (bars && !p.noArea && area[3] > area[1])') < l5.find('slot.l5Top = area[1];') and
      'ReadActiveArea(picture, m);' in RM, 'one reading of original, accepted metadata for zoom and bars')
@@ -268,8 +280,24 @@ fb = read('system/hades/scopes/DialogHadesScopes.xml')
 need(fb != '' and all('id="%d"' % i in fb for i in (10, 11, 12, 13)), 'the window of every skin, with its four graphs')
 shown_words = set(re.findall(r'Window\.Property\(hades\.scopes\.(\w+)\)', fb))
 set_words = set(re.findall(r'SetProperty\("hades\.scopes\.(\w+)"', DLG))
-need(shown_words and shown_words == set_words,
-     'the window shows each word the dialog sets, and only those: ' + str(sorted(shown_words ^ set_words)))
+controls = {'mode', 'measurement'}
+need(shown_words and not shown_words & controls and shown_words | controls == set_words,
+     'the window shows every label and only the two control properties are reserved for controls: ' +
+     str(sorted((shown_words ^ set_words) ^ controls)))
+deinit = body(DLG, 'void CGUIDialogHadesScopes::OnDeinitWindow(')
+need('SetProperty("hades.scopes.mode", "");' in deinit and 'SetMeasurement("");' in deinit,
+     'closing clears both control properties')
+collect = tap.find('while (s.engine->Collect(pass))')
+own_plane = tap.find('if (ownPlane)\n    s.Unavailable(State::OWN_PLANE, "");')
+need(0 <= tap.find('const bool ownPlane = renderer.VideoBypassesFramebuffer();') < own_plane < collect and
+     0 <= tap.find('const bool current = !ownPlane && s.Current(video, serial, boundary);') < own_plane and
+     collect < tap.find('if (!current)\n  {\n    s.engine->Abandon();') and
+     'if (it == s.contexts.end())\n      continue;' in tap,
+     'return the costs of old GPU passes without publishing a picture from a lost plane')
+need('s.Unavailable(State::NO_COMPUTE, s.why);' in tap and
+     's.Unavailable(State::NO_COMPUTE, s.why);' in body(SERVICE, 'bool Decide(Service& s)') and
+     'if (skip == Cadence::Skip::STOPPED)\n    s.Unavailable(State::STOPPED, "");' in SERVICE,
+     'both compute failures and a cost stop invalidate older passes')
 
 # ---- the profiles in a file
 ask = body(HPK, 'FILES::Answer AskYesNo(')
