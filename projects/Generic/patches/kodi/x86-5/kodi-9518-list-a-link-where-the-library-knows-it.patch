@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:32:55 +0000
+Subject: [PATCH] [Hades][NFS] List a link where the library knows it
+
+A relative symlink was listed under the URL of its target, with the address
+of the server and the port (nfs://192.168.1.5:2049/export//folder/target/),
+and the libraries, the watched states, the resume points and the chosen
+views are stored under it. Under its own path, which it has now, all that
+is behind such a link would be scanned again as new, without what is known
+of it, and the entries of before would stay beside.
+
+A link goes on under the URL of its target where the video or music library
+or the kept views know it by that one, at least as well as by its own path;
+in a listing with links, one question tells whether they know any URL of
+that kind of the server. Every other link has its own path, and with it its
+own name for the scraper. Nothing of the libraries is written, so an older
+version finds them as they were.
+
+Fixes: 3c14761a4357 ("[NFS] List a symlink under its own path, on every listing.")
+---
+ xbmc/filesystem/CMakeLists.txt   |  6 ++-
+ xbmc/filesystem/NFSDirectory.cpp | 30 ++++++++++--
+ xbmc/filesystem/NFSLinkPaths.cpp | 80 ++++++++++++++++++++++++++++++++
+ xbmc/filesystem/NFSLinkPaths.h   | 49 +++++++++++++++++++
+ 4 files changed, 159 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/filesystem/NFSLinkPaths.cpp
+ create mode 100644 xbmc/filesystem/NFSLinkPaths.h
+
+diff --git a/xbmc/filesystem/CMakeLists.txt b/xbmc/filesystem/CMakeLists.txt
+index 44f5c1d32771fbc67cd57ca33ca15bd84b35b3b8..1ca0db1ffd3db9243068613454554394d89133ea 100644
+--- a/xbmc/filesystem/CMakeLists.txt
++++ b/xbmc/filesystem/CMakeLists.txt
+@@ -185,9 +185,11 @@ endif()
+ 
+ if(TARGET ${APP_NAME_LC}::NFS)
+   list(APPEND SOURCES NFSDirectory.cpp
+-                      NFSFile.cpp)
++                      NFSFile.cpp
++                      NFSLinkPaths.cpp)
+   list(APPEND HEADERS NFSDirectory.h
+-                      NFSFile.h)
++                      NFSFile.h
++                      NFSLinkPaths.h)
+ endif()
+ 
+ if(ENABLE_UPNP)
+diff --git a/xbmc/filesystem/NFSDirectory.cpp b/xbmc/filesystem/NFSDirectory.cpp
+index ce9298193a8312e10d618e2b048028a1a72fabfd..17ee3067336b073319e282e5c435513523331261 100644
+--- a/xbmc/filesystem/NFSDirectory.cpp
++++ b/xbmc/filesystem/NFSDirectory.cpp
+@@ -9,6 +9,7 @@
+ #include "NFSDirectory.h"
+ 
+ #include "FileItemList.h"
++#include "NFSLinkPaths.h"
+ #include "utils/URIUtils.h"
+ #include "utils/XTimeUtils.h"
+ #include "utils/log.h"
+@@ -106,11 +107,13 @@ void SetDirentFromStat(struct nfsdirent& dirent, const nfs_stat_64& targetStat)
+ // path only if it is a file that libnfs resolves by that path to the same file: libnfs resolves an
+ // absolute link from the link's folder on NFSv4, and on NFSv3 drops the rest of a path that goes
+ // through one, so a file inside a linked folder couldn't be opened.
++// Hades: formerUrl gets the URL that a relative link was listed under, which the libraries may have.
+ // Locks the context for each call made on it.
+ bool ResolveSymlink(CNfsContext& context,
+                     const std::string& dirName,
+                     struct nfsdirent& dirent,
+-                    std::string& targetUrl)
++                    std::string& targetUrl,
++                    std::string& formerUrl)
+ {
+   const std::string fullpath{dirName + dirent.name};
+   nfs_stat_64 targetStat{};
+@@ -134,14 +137,20 @@ bool ResolveSymlink(CNfsContext& context,
+     }
+     lock.unlock();
+     SetDirentFromStat(dirent, targetStat);
+-    return true;
+   }
+-  lock.unlock();
++  else
++    lock.unlock();
+ 
+   CURL url;
+   url.SetPort(2049);
+   url.SetProtocol("nfs");
+   url.SetHostName(context.GetConnectedIp());
++  if (link[0] != '/')
++  {
++    url.SetFileName(context.GetConnectedExport() + dirName + link);
++    formerUrl = url.Get();
++    return true;
++  }
+   url.SetFileName(link);
+   if (gNfsConnection.stat(url, &targetStat) != 0)
+   {
+@@ -263,6 +272,7 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+   URIUtils::AddSlashAtEnd(strDirName);
+ 
+   std::vector<std::shared_ptr<CFileItem>> fileItems;
++  CNfsLinkPaths linkPaths;
+   struct nfsdirent* cachedDirent = nullptr;
+   while ((cachedDirent = nfs_readdir(context->GetNfsContext(), nfsdir)) != nullptr)
+   {
+@@ -278,10 +288,22 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+     if (dirent.type == NF3LNK)
+     {
+       std::string targetUrl;
+-      if (!ResolveSymlink(*context, strDirName, dirent, targetUrl))
++      std::string formerUrl;
++      if (!ResolveSymlink(*context, strDirName, dirent, targetUrl, formerUrl))
+         continue;
+       if (!targetUrl.empty())
+         path = std::move(targetUrl);
++      else if (!formerUrl.empty())
++      {
++        std::string ownPath{path};
++        if (dirent.type == NF3DIR)
++        {
++          URIUtils::AddSlashAtEnd(formerUrl);
++          URIUtils::AddSlashAtEnd(ownPath);
++        }
++        if (linkPaths.KeepsTarget(formerUrl, ownPath))
++          path = std::move(formerUrl);
++      }
+     }
+ 
+     const bool isDir = dirent.type == NF3DIR;
+diff --git a/xbmc/filesystem/NFSLinkPaths.cpp b/xbmc/filesystem/NFSLinkPaths.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c04969d6293e0a42defe3fd6392f3d472f21479
+--- /dev/null
++++ b/xbmc/filesystem/NFSLinkPaths.cpp
+@@ -0,0 +1,80 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "NFSLinkPaths.h"
++
++#include "music/MusicDatabase.h"
++#include "video/VideoDatabase.h"
++#include "view/ViewDatabase.h"
++
++namespace
++{
++// The end of what is below a folder, its path ending in a slash: '0' comes after '/'. A range is
++// found with the index of the paths, which LIKE is not.
++std::string EndOf(std::string folder)
++{
++  folder.back() = '0';
++  return folder;
++}
++} // unnamed namespace
++
++CNfsLinkPaths::CNfsLinkPaths() = default;
++CNfsLinkPaths::~CNfsLinkPaths() = default;
++
++bool CNfsLinkPaths::KeepsTarget(const std::string& target, const std::string& own)
++{
++  if (!m_open)
++  {
++    m_open = true;
++    m_video = std::make_unique<CVideoDatabase>();
++    m_music = std::make_unique<CMusicDatabase>();
++    m_view = std::make_unique<CViewDatabase>();
++    // What can't be asked is not changed
++    if (!m_video->Open() || !m_music->Open() || !m_view->Open())
++      m_video.reset();
++    else
++      m_anyTarget = Known(target.substr(0, target.find('/', target.find("://") + 3) + 1)) > 0;
++  }
++  if (!m_video)
++    return true;
++  if (!m_anyTarget)
++    return false;
++
++  const int known = Known(target);
++  return known > 0 && known >= Known(own);
++}
++
++// How many paths, files and songs, and views, are stored: of a folder and all below it, or of a file
++int CNfsLinkPaths::Known(const std::string& path) const
++{
++  if (!path.ends_with('/'))
++  {
++    const size_t slash = path.rfind('/') + 1;
++    const std::string folder = path.substr(0, slash);
++    const std::string file = path.substr(slash);
++    return m_video->GetSingleValueInt(m_video->PrepareSQL(
++               "SELECT COUNT(1) FROM files JOIN path ON path.idPath = files.idPath "
++               "WHERE path.strPath = '%s' AND files.strFilename = '%s'",
++               folder.c_str(), file.c_str())) +
++           m_music->GetSingleValueInt(m_music->PrepareSQL(
++               "SELECT COUNT(1) FROM song JOIN path ON path.idPath = song.idPath "
++               "WHERE path.strPath = '%s' AND song.strFileName = '%s'",
++               folder.c_str(), file.c_str()));
++  }
++
++  const std::string end = EndOf(path);
++  const auto count = [&path, &end](const CDatabase& database, const char* sql)
++  { return database.GetSingleValueInt(database.PrepareSQL(sql, path.c_str(), end.c_str())); };
++  return count(*m_video, "SELECT COUNT(1) FROM path WHERE strPath >= '%s' AND strPath < '%s'") +
++         count(*m_video, "SELECT COUNT(1) FROM files JOIN path ON path.idPath = files.idPath "
++                         "WHERE path.strPath >= '%s' AND path.strPath < '%s'") +
++         count(*m_music, "SELECT COUNT(1) FROM path WHERE strPath >= '%s' AND strPath < '%s'") +
++         count(*m_music, "SELECT COUNT(1) FROM song JOIN path ON path.idPath = song.idPath "
++                         "WHERE path.strPath >= '%s' AND path.strPath < '%s'") +
++         count(*m_view, "SELECT COUNT(1) FROM view WHERE path >= '%s' AND path < '%s'");
++}
+diff --git a/xbmc/filesystem/NFSLinkPaths.h b/xbmc/filesystem/NFSLinkPaths.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ed5305301164cfbedd95fdf713fced1701d0afa
+--- /dev/null
++++ b/xbmc/filesystem/NFSLinkPaths.h
+@@ -0,0 +1,49 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <memory>
++#include <string>
++
++class CMusicDatabase;
++class CVideoDatabase;
++class CViewDatabase;
++
++/*!
++ * \brief Hades: which URL to list the relative symlinks of an NFS folder under
++ *
++ * They were listed under the URL of their target, with the address of the server and the port
++ * (nfs://192.168.1.5:2049/export//folder/target/), and what was scanned, watched or arranged was
++ * stored under it. Under another path it would be found again as new, without what is known of it.
++ * So a link goes on under the URL of its target where the libraries or the kept views know it by
++ * that one, at least as well as by its own path. One object serves one listing.
++ */
++class CNfsLinkPaths
++{
++public:
++  CNfsLinkPaths();
++  ~CNfsLinkPaths();
++
++  /*!
++   * \param target the URL of the link's target, as links were listed; that of a folder ends in a
++   * slash, as own does
++   * \param own the path of the link itself
++   * \return true to list the link under target
++   */
++  bool KeepsTarget(const std::string& target, const std::string& own);
++
++private:
++  int Known(const std::string& path) const;
++
++  bool m_open{false};
++  bool m_anyTarget{false}; // a URL of this server with its port is stored
++  std::unique_ptr<CVideoDatabase> m_video;
++  std::unique_ptr<CMusicDatabase> m_music;
++  std::unique_ptr<CViewDatabase> m_view;
++};
