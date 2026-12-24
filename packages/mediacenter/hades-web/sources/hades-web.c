@@ -30,6 +30,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -798,8 +799,17 @@ static int serve(struct MHD_Daemon* daemon)
   return 0;
 }
 
+static void ends(int number)
+{
+  (void)number;
+  _exit(0);
+}
+
 int main(int argc, char** argv)
 {
+  /* it is the first process of its own system of processes (PrivatePIDs=), that no signal ends by itself: systemd had to
+     wait for it, and to kill it, each time that the page was turned off or the system went down */
+  signal(SIGTERM, ends);
   const char* kodi = KODI_SOCKET;
   const char* page = PAGE_FOLDER;
 #ifdef HADES_WEB_TEST_CARD
