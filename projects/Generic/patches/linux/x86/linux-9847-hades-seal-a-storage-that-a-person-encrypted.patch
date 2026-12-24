@@ -1,0 +1,540 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 07:30:40 +0000
+Subject: [PATCH] hades seal: a storage that a person encrypted
+
+A person may choose to encrypt the storage (LUKS2, off by default). The
+init then mounts /storage from a device of dm-crypt, and what the seal
+knows is told by partitions: /flash and /storage by their PARTUUID, the
+slot of the key and the secret of the drive by their sectors.
+
+hades_dm_below() says which partition holds a sector of such a device,
+and where in it. Also while the storage is being encrypted, when part of
+it is still in the clear: a table of crypt and linear targets, all on the
+one partition. With it:
+ - the seal takes the partition below for the one of /storage, and keeps
+   the sectors of the slot and of the secret there, as they are on the
+   disk. The reads of dm-crypt go through the same check as any other;
+ - the secret of the drive is written to, and read from, the partition
+   itself. The next start proves the drive with it before anything is
+   opened, and without a key, as it does with a plain storage;
+ - the device of the storage is not opened for writing once sealed, as
+   its partition is not, and its table, its name and its state stay as
+   they are: with another table, what has the partition open already for
+   writing would write any of its sectors. Other devices of the device
+   mapper, those of the person, are as before.
+
+A start with a plain storage takes the same paths as before.
+---
+ drivers/md/dm-ioctl.c      | 104 +++++++++++++++++++++++++++++++++++++
+ include/linux/hades_seal.h |  19 +++++++
+ security/hades/drive.c     |  59 ++++++++++++++-------
+ security/hades/seal.c      |  71 +++++++++++++++++--------
+ 4 files changed, 214 insertions(+), 39 deletions(-)
+
+diff --git a/drivers/md/dm-ioctl.c b/drivers/md/dm-ioctl.c
+index 4a7cb0926c17..ca4a5b190707 100644
+--- a/drivers/md/dm-ioctl.c
++++ b/drivers/md/dm-ioctl.c
+@@ -19,6 +19,7 @@
+ #include <linux/dm-ioctl.h>
+ #include <linux/hdreg.h>
+ #include <linux/compat.h>
++#include <linux/hades_seal.h>
+ #include <linux/nospec.h>
+ 
+ #include <linux/uaccess.h>
+@@ -2164,6 +2165,106 @@ static int validate_params(uint cmd, struct dm_ioctl *param)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_SECURITY_HADES_SEAL
++/*
++ * Hades seal: /storage may be on a device of dm-crypt, where a person encrypted it. What the
++ * seal keeps is told by the sectors of the partition below it.
++ */
++struct hades_below {
++	struct block_device *bdev;
++	sector_t start;
++	unsigned int n;
++};
++
++static int hades_below_one(struct dm_target *ti, struct dm_dev *dev, sector_t start,
++			   sector_t len, void *data)
++{
++	struct hades_below *w = data;
++
++	w->bdev = dev->bdev;
++	w->start = start;
++	w->n++;
++	return 0;
++}
++
++struct block_device *hades_dm_below(struct block_device *bdev, sector_t sector, sector_t *at)
++{
++	struct mapped_device *md = dm_get_md(bdev->bd_dev);
++	struct block_device *below = NULL;
++	struct hades_below w = { };
++	struct dm_target *ti;
++	struct dm_table *t;
++	int srcu_idx;
++
++	if (!md) {
++		if (at)
++			*at = sector;
++		return bdev;
++	}
++	t = dm_get_live_table(md, &srcu_idx);
++	ti = t ? dm_table_find_target(t, sector) : NULL;
++	/* (linear: the parts that are still in the clear while a storage is being encrypted) */
++	if (ti && ti->type->iterate_devices &&
++	    (!strcmp(ti->type->name, "crypt") || !strcmp(ti->type->name, "linear"))) {
++		ti->type->iterate_devices(ti, hades_below_one, &w);
++		if (w.n == 1 && bdev_is_partition(w.bdev)) {
++			below = w.bdev;
++			if (at)
++				*at = w.start + dm_target_offset(ti, sector);
++		}
++	}
++	dm_put_live_table(md, srcu_idx);
++	dm_put(md);
++	return below;
++}
++
++/*
++ * Once sealed, the device of an encrypted /storage keeps its table and its name: with another
++ * table, what holds the partition open for writing would write any of its sectors.
++ * (Not with find_device(): it writes the name and the uuid of what it found into @param, and
++ * the command, which looks for it again, refuses a request that has both.)
++ */
++static int hades_dm_kept(unsigned int cmd, struct dm_ioctl *param)
++{
++	dev_t kept = hades_seal_storage_dm();
++	struct hash_cell *hc = NULL;
++	bool is = false;
++
++	if (!kept)
++		return 0;
++	switch (cmd) {
++	case DM_DEV_REMOVE_CMD:
++	case DM_DEV_RENAME_CMD:
++	case DM_DEV_SUSPEND_CMD:
++	case DM_TABLE_LOAD_CMD:
++	case DM_TABLE_CLEAR_CMD:
++	case DM_TARGET_MSG_CMD:
++	case DM_DEV_SET_GEOMETRY_CMD:
++		break;
++	default:
++		return 0;
++	}
++	down_read(&_hash_lock);
++	if (*param->uuid)
++		hc = __get_uuid_cell(param->uuid);
++	else if (*param->name)
++		hc = __get_name_cell(param->name);
++	else if (param->dev)
++		hc = __get_dev_cell(param->dev);
++	if (hc) {
++		is = disk_devt(dm_disk(hc->md)) == kept;
++		dm_put(hc->md);
++	}
++	up_read(&_hash_lock);
++	if (!is)
++		return 0;
++	hades_seal_refused(HADES_SEAL_IOCTL, "a change of the device of /storage");
++	return -EACCES;
++}
++#else
++static inline int hades_dm_kept(unsigned int cmd, struct dm_ioctl *param) { return 0; }
++#endif
++
+ static int ctl_ioctl(struct file *file, uint command, struct dm_ioctl __user *user)
+ {
+ 	int r = 0;
+@@ -2214,6 +2315,9 @@ static int ctl_ioctl(struct file *file, uint command, struct dm_ioctl __user *us
+ 
+ 	input_param_size = param->data_size;
+ 	r = validate_params(cmd, param);
++	if (r)
++		goto out;
++	r = hades_dm_kept(cmd, param);
+ 	if (r)
+ 		goto out;
+ 
+diff --git a/include/linux/hades_seal.h b/include/linux/hades_seal.h
+index d2933343fce9..d132ecad49dd 100644
+--- a/include/linux/hades_seal.h
++++ b/include/linux/hades_seal.h
+@@ -92,6 +92,24 @@ efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
+ 					 u32 attr, unsigned long size, void *data,
+ 					 bool nonblocking);
+ bool hades_seal_efi_capsule_refused(void);
++/*
++ * The partition that holds @sector of @bdev, and where, in @at: @bdev itself, or,
++ * for a storage that a person encrypted, what is below its device mapper
++ * (drivers/md/dm-ioctl.c). NULL where it is not one partition, plain or under dm-crypt.
++ */
++#if IS_BUILTIN(CONFIG_BLK_DEV_DM)
++struct block_device *hades_dm_below(struct block_device *bdev, sector_t sector, sector_t *at);
++#else
++static inline struct block_device *hades_dm_below(struct block_device *bdev, sector_t sector,
++						  sector_t *at)
++{
++	if (at)
++		*at = sector;
++	return bdev;
++}
++#endif
++/* the device of an encrypted /storage, once sealed (0: none): its table stays as it is */
++dev_t hades_seal_storage_dm(void);
+ /* the secret of the drive (security/hades/drive.c) */
+ bool hades_drive_proven(dev_t dev, u64 diskseq, u64 *start);
+ int hades_drive_securityfs(struct dentry *dir);
+@@ -138,6 +156,7 @@ static inline void hades_seal_disk_scanned(struct gendisk *disk, int ret) { }
+ static inline void hades_seal_disk_added(struct gendisk *disk) { }
+ static inline bool hades_seal_usb_guarded(struct usb_device *udev) { return false; }
+ static inline void hades_seal_refused(enum hades_seal_gate gate, const char *what) { }
++static inline dev_t hades_seal_storage_dm(void) { return 0; }
+ static inline struct file *hades_seal_firmware(struct file *file, const char *name,
+ 					       const char *suffix, bool data) { return file; }
+ static inline bool hades_seal_device_refused(const char *what, struct device *dev) { return false; }
+diff --git a/security/hades/drive.c b/security/hades/drive.c
+index d3811a9fcb6a..dfb3ebf1866f 100644
+--- a/security/hades/drive.c
++++ b/security/hades/drive.c
+@@ -290,17 +290,42 @@ out:
+ 	kfree(list);
+ }
+ 
++/* where the block @b of the file @inode is, in sectors from the start of the partition @part */
++static int block_at(struct inode *inode, struct block_device *part, sector_t b, u64 *at)
++{
++	struct super_block *sb = inode->i_sb;
++	sector_t phys = b, sector;
++
++	if (bmap(inode, &phys) || !phys)
++		return -EINVAL;
++	if (hades_dm_below(sb->s_bdev, phys * (sb->s_blocksize >> SECTOR_SHIFT), &sector) != part)
++		return -EINVAL;
++	*at = sector;
++	return 0;
++}
++
++/* no copy of the file in its cache, nor in those of what it is on */
++static void drop_caches(struct inode *inode, struct block_device *part)
++{
++	invalidate_mapping_pages(inode->i_mapping, 0, -1);
++	invalidate_bdev(inode->i_sb->s_bdev);
++	invalidate_bdev(part);
++}
++
+ /*
+  * The file at @path, of the drive's secrets: HADES_MAP_FILE bytes on a
+  * partition, in blocks of 4096 bytes or fewer, with no hole, in no more than
+  * HADES_MAP_RUNS runs of sectors (the seal keeps all of it: note_slot). Its
+- * inode and partition in @inode and @bdev, the path held in @p.
++ * inode and partition in @inode and @bdev (the partition also where the storage
++ * is encrypted: the secret is in its sectors as they are on the disk, which is
++ * where the next start reads it, before anything is opened), the path held in @p.
+  */
+ static int drive_file(const char *path, struct path *p, struct inode **inode,
+ 		      struct block_device **bdev)
+ {
+-	sector_t blocks, b, last = 0;
+ 	unsigned int spb, runs = 0;
++	sector_t blocks, b;
++	u64 last = 0;
+ 	int err;
+ 
+ 	err = kern_path(path, 0, p);
+@@ -308,6 +333,8 @@ static int drive_file(const char *path, struct path *p, struct inode **inode,
+ 		return err;
+ 	*inode = d_backing_inode(p->dentry);
+ 	*bdev = (*inode)->i_sb->s_bdev;
++	if (*bdev)
++		*bdev = hades_dm_below(*bdev, 0, NULL);
+ 	err = -EINVAL;
+ 	if (!S_ISREG((*inode)->i_mode) || !*bdev || i_size_read(*inode) != HADES_MAP_FILE)
+ 		goto fail;
+@@ -321,13 +348,13 @@ static int drive_file(const char *path, struct path *p, struct inode **inode,
+ 	err = -EINVAL;
+ 	blocks = HADES_MAP_FILE / (*inode)->i_sb->s_blocksize;
+ 	for (b = 0; b < blocks; b++) {
+-		sector_t phys = b;
++		u64 at;
+ 
+-		if (bmap(*inode, &phys) || !phys)
++		if (block_at(*inode, *bdev, b, &at))
+ 			goto fail;
+-		if (!b || phys != last + 1)
++		if (!b || at != last + spb)
+ 			runs++;
+-		last = phys;
++		last = at;
+ 	}
+ 	if (runs > HADES_MAP_RUNS)
+ 		goto fail;
+@@ -346,17 +373,16 @@ fail:
+ static int drive_at(struct inode *inode, struct block_device *bdev, unsigned int at, u64 *start)
+ {
+ 	unsigned int bs = inode->i_sb->s_blocksize, b;
+-	sector_t first = 0;
++	u64 sector;
+ 
+ 	for (b = 0; b < HADES_MAP_SIZE / bs; b++) {
+-		sector_t phys = at / bs + b;
+-
+-		if (bmap(inode, &phys) || !phys || (b && phys != first + b))
++		if (block_at(inode, bdev, at / bs + b, &sector))
+ 			return -EINVAL;
+ 		if (!b)
+-			first = phys;
++			*start = sector;
++		else if (sector != *start + (u64)b * (bs >> SECTOR_SHIFT))
++			return -EINVAL;
+ 	}
+-	*start = (u64)first * (bs >> SECTOR_SHIFT);
+ 	if (!hades_seal_drive_read_ok(true, *start, HADES_DRIVE_SECTORS, bdev_nr_sectors(bdev)))
+ 		return -EINVAL;
+ 	return 0;
+@@ -426,8 +452,7 @@ static void drive_make(const char *path)
+ 		goto put;
+ 	}
+ 	/* (no copy of it in the caches of the file or of the partition, before or after) */
+-	invalidate_mapping_pages(inode->i_mapping, 0, -1);
+-	invalidate_bdev(bdev);
++	drop_caches(inode, bdev);
+ 	/* the map of the places, from the disk; made anew where it is not one */
+ 	if (drive_at(inode, bdev, 0, &at_map) ||
+ 	    drive_io(bdev, REQ_OP_READ | REQ_SYNC, at_map, map)) {
+@@ -456,8 +481,7 @@ static void drive_make(const char *path)
+ 		answer("unusable write");
+ 		goto put;
+ 	}
+-	invalidate_mapping_pages(inode->i_mapping, 0, -1);
+-	invalidate_bdev(bdev);
++	drop_caches(inode, bdev);
+ 	if (drive_io(bdev, REQ_OP_READ | REQ_SYNC, start, back) ||
+ 	    memcmp(page_address(page), page_address(back), PAGE_SIZE)) {
+ 		answer("unusable read-back");
+@@ -497,8 +521,7 @@ static void drive_make(const char *path)
+ 	if (drive_io(bdev, REQ_OP_WRITE | REQ_SYNC | REQ_FUA, at_map, map))
+ 		pr_warn("the map of the places in %pg could not be written: another PC may take the place of this one\n",
+ 			bdev);
+-	invalidate_mapping_pages(inode->i_mapping, 0, -1);
+-	invalidate_bdev(bdev);
++	drop_caches(inode, bdev);
+ 	keep_proven(bdev->bd_dev, bdev->bd_disk->diskseq, start);
+ 	answer("made %s", uuid);
+ 	pr_info("a new secret in %pg (PARTUUID %s), place %d of its file, entry %d of %d\n",
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index 00a1ca0144eb..6df58d74d17f 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -83,6 +83,8 @@ static struct {
+ 	} slots[SLOTS];
+ 	/* the disks of /flash and of /storage (the same one but in a setup of two disks) */
+ 	dev_t disk, storage_disk;
++	/* the device that /storage is mounted from, where it is encrypted: one of dm-crypt, on its partition */
++	dev_t storage_dm;
+ 	/* the folder of the firmware of the system image, held from the seal on */
+ 	struct path firmware;
+ } seal;
+@@ -230,6 +232,10 @@ int hades_seal_bdev_open(struct block_device *bdev, blk_mode_t mode)
+ 
+ 	if (!(mode & BLK_OPEN_WRITE))
+ 		return 0;
++	if (seal.storage_dm && bdev->bd_dev == seal.storage_dm) {
++		refuse(HADES_SEAL_OPEN, "%pg (the storage, encrypted) opened for writing", bdev);
++		return -EACCES;
++	}
+ 	if (bdev_is_partition(bdev)) {
+ 		if (part_is(bdev, seal.flash))
+ 			part = HADES_SEAL_PART_FLASH;
+@@ -606,6 +612,19 @@ static bool on_sealed_part(const struct super_block *sb, const char *uuid)
+ 	       bdev_is_partition(bdev) && part_is(bdev, uuid);
+ }
+ 
++/* (an encrypted one is mounted from the device of dm-crypt that the init made on its partition) */
++static bool on_storage(const struct super_block *sb)
++{
++	if (seal.storage_dm && sb->s_bdev && sb->s_bdev->bd_dev == seal.storage_dm)
++		return true;
++	return on_sealed_part(sb, seal.storage);
++}
++
++dev_t hades_seal_storage_dm(void)
++{
++	return hades_sealed() ? seal.storage_dm : 0;
++}
++
+ static bool on_flash(const struct super_block *sb)
+ {
+ 	return hades_sealed() && on_sealed_part(sb, seal.flash);
+@@ -620,7 +639,7 @@ static bool is_slot(const struct inode *inode)
+ 	for (k = 0; k < SLOTS; k++) {
+ 		if (seal.slots[k].on && inode->i_ino == seal.slots[k].ino &&
+ 		    inode->i_generation == seal.slots[k].gen &&
+-		    on_sealed_part(inode->i_sb, seal.storage))
++		    on_storage(inode->i_sb))
+ 			return true;
+ 	}
+ 	return false;
+@@ -643,7 +662,7 @@ static bool holds_slot(struct dentry *dentry)
+ 		return false;
+ 	if (is_slot(d_backing_inode(dentry)))
+ 		return true;
+-	if (!on_sealed_part(dentry->d_sb, seal.storage))
++	if (!on_storage(dentry->d_sb))
+ 		return false;
+ 	p = dentry_path_raw(dentry, buf, sizeof(buf));
+ 	/* (too long for the buffer: longer than the slot's path, so not on it) */
+@@ -853,19 +872,23 @@ static struct security_hook_list seal_hooks[] __ro_after_init = {
+ 
+ /* ---------------------------------------------------------------- sealing */
+ 
+-/* the partition that @path is mounted from, and its PARTUUID, lower case; its device and its disk's in @dev, @whole */
++/*
++ * The partition that @path is mounted from, and its PARTUUID, lower case; its device and its disk's in @dev, @whole,
++ * and in @dm the device in between, where the partition is encrypted (0: none; NULL: that is no answer)
++ */
+ static int mounted_part(const char *path, char *uuid, struct path *out, dev_t *dev,
+-			dev_t *whole)
++			dev_t *whole, dev_t *dm)
+ {
+-	struct block_device *bdev;
++	struct block_device *bdev, *on;
+ 	struct path p;
+ 	int err, i;
+ 
+ 	err = kern_path(path, LOOKUP_FOLLOW, &p);
+ 	if (err)
+ 		return err;
+-	bdev = p.mnt->mnt_sb->s_bdev;
+-	if (!bdev || !bdev_is_partition(bdev) || !bdev->bd_meta_info ||
++	on = p.mnt->mnt_sb->s_bdev;
++	bdev = on ? hades_dm_below(on, 0, NULL) : NULL;
++	if (!bdev || (bdev != on && !dm) || !bdev_is_partition(bdev) || !bdev->bd_meta_info ||
+ 	    !bdev->bd_meta_info->uuid[0]) {
+ 		path_put(&p);
+ 		return -ENODEV;
+@@ -875,6 +898,8 @@ static int mounted_part(const char *path, char *uuid, struct path *out, dev_t *d
+ 	uuid[i] = 0;
+ 	*dev = bdev->bd_dev;
+ 	*whole = bdev_whole(bdev)->bd_dev;
++	if (dm)
++		*dm = bdev != on ? on->bd_dev : 0;
+ 	if (out)
+ 		*out = p;
+ 	else
+@@ -882,10 +907,11 @@ static int mounted_part(const char *path, char *uuid, struct path *out, dev_t *d
+ 	return 0;
+ }
+ 
+-/* the sectors of the slot @k, from the start of its partition, and its page cache dropped */
++/* the sectors of the slot @k, from the start of its partition (under dm-crypt too), and its page cache dropped */
+ static int note_slot(int k, const char *path, const struct path *storage)
+ {
+ 	struct seal_slot *s = &seal.slots[k];
++	struct block_device *on, *part;
+ 	struct inode *inode;
+ 	unsigned int spb;
+ 	sector_t blocks, b;
+@@ -902,19 +928,19 @@ static int note_slot(int k, const char *path, const struct path *storage)
+ 		err = -EINVAL;
+ 		goto out;
+ 	}
++	on = inode->i_sb->s_bdev;
++	part = hades_dm_below(on, 0, NULL);
+ 	spb = inode->i_sb->s_blocksize >> SECTOR_SHIFT;
+ 	blocks = DIV_ROUND_UP(i_size_read(inode), inode->i_sb->s_blocksize);
+ 	s->n = 0;
+ 	for (b = 0; b < blocks; b++) {
+-		sector_t phys = b;
+-		u64 rel;
++		sector_t phys = b, rel;
+ 
+ 		err = bmap(inode, &phys);
+-		if (err || !phys) {
++		if (err || !phys || !part || hades_dm_below(on, phys * spb, &rel) != part) {
+ 			err = -EINVAL;
+ 			goto out;
+ 		}
+-		rel = (u64)phys * spb;
+ 		if (s->n && s->rel[s->n - 1] + s->len[s->n - 1] == rel) {
+ 			s->len[s->n - 1] += spb;
+ 			continue;
+@@ -924,7 +950,7 @@ static int note_slot(int k, const char *path, const struct path *storage)
+ 			goto out;
+ 		}
+ 		s->rel[s->n] = rel;
+-		s->abs[s->n] = inode->i_sb->s_bdev->bd_start_sect + rel;
++		s->abs[s->n] = part->bd_start_sect + rel;
+ 		s->len[s->n++] = spb;
+ 	}
+ 	rel_path = dentry_path_raw(p.dentry, s->rel_path, sizeof(s->rel_path));
+@@ -939,8 +965,9 @@ static int note_slot(int k, const char *path, const struct path *storage)
+ 	s->gen = inode->i_generation;
+ 	/* what is cached of it, in the file and in the block device, goes */
+ 	invalidate_mapping_pages(inode->i_mapping, 0, -1);
+-	invalidate_bdev(inode->i_sb->s_bdev);
+-	invalidate_bdev(bdev_whole(inode->i_sb->s_bdev));
++	invalidate_bdev(on);
++	invalidate_bdev(part);
++	invalidate_bdev(bdev_whole(part));
+ out:
+ 	if (err)
+ 		s->n = 0;
+@@ -1036,6 +1063,7 @@ static int do_seal(char *line, bool dry)
+ 	char *flash = NULL, *storage = NULL, *slot = NULL, *bootnext = NULL;
+ 	char *writable = NULL, *firmware = NULL, *drive = NULL, *tok, *val;
+ 	dev_t flash_dev = 0, flash_whole = 0, storage_dev = 0, storage_whole = 0;
++	struct block_device *storage_part = NULL;
+ 	u64 storage_seq = 0;
+ 	struct path storage_path;
+ 	bool have_storage = false, proven = false;
+@@ -1084,7 +1112,7 @@ static int do_seal(char *line, bool dry)
+ 		return -EPERM;
+ 	}
+ 
+-	err = mounted_part(flash, seal.flash, NULL, &flash_dev, &flash_whole);
++	err = mounted_part(flash, seal.flash, NULL, &flash_dev, &flash_whole, NULL);
+ 	if (err) {
+ 		pr_err("not sealed: %s is not mounted from a partition with a PARTUUID (%d)\n",
+ 		       flash, err);
+@@ -1092,11 +1120,12 @@ static int do_seal(char *line, bool dry)
+ 	}
+ 	if (storage) {
+ 		err = mounted_part(storage, seal.storage, &storage_path, &storage_dev,
+-				   &storage_whole);
++				   &storage_whole, &seal.storage_dm);
+ 		if (!err) {
+ 			have_storage = true;
+ 			/* (the disk that is mounted now: the one proven, never a medium in its place) */
+-			storage_seq = storage_path.mnt->mnt_sb->s_bdev->bd_disk->diskseq;
++			storage_part = hades_dm_below(storage_path.mnt->mnt_sb->s_bdev, 0, NULL);
++			storage_seq = storage_part->bd_disk->diskseq;
+ 		} else if (err != -ENODEV)
+ 			return err;
+ 		/* (-ENODEV: the storage is not on a partition, as in live mode) */
+@@ -1169,8 +1198,7 @@ static int do_seal(char *line, bool dry)
+ 		}
+ 		err = note_slot(1, drive, &storage_path);
+ 		if (!err)
+-			err = note_proven(storage_dev, storage_seq,
+-					  storage_path.mnt->mnt_sb->s_bdev->bd_start_sect);
++			err = note_proven(storage_dev, storage_seq, storage_part->bd_start_sect);
+ 		if (err) {
+ 			pr_err("not sealed: the sectors of %s cannot be told (%d)\n",
+ 			       drive, err);
+@@ -1203,8 +1231,9 @@ static int do_seal(char *line, bool dry)
+ 	class_for_each_device(&block_class, NULL, NULL, classify_dev);
+ 	static_branch_enable(&hades_seal_on);
+ 	class_for_each_device(&block_class, NULL, NULL, classify_dev);
+-	pr_info("sealed: /flash %s, /storage %s, BootNext %d entr%s, %d other partition%s writable, %s, %s, firmware from %s only\n",
++	pr_info("sealed: /flash %s, /storage %s%s, BootNext %d entr%s, %d other partition%s writable, %s, %s, firmware from %s only\n",
+ 		seal.flash, have_storage ? seal.storage : "(not a partition)",
++		seal.storage_dm ? " (encrypted)" : "",
+ 		seal.nbootnext, seal.nbootnext == 1 ? "y" : "ies",
+ 		seal.nwritable, seal.nwritable == 1 ? "" : "s",
+ 		seal.slots[0].on ? "the slot of the key closed" : "no key",
