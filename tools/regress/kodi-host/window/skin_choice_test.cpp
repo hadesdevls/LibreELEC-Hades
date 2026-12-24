@@ -102,6 +102,7 @@ int playerStops{};
 vector<string> deletedPaths;
 bool deleteFiles, profileWriteOk, settingsWriteOk;
 int settingsWrites, serviceStops, configured, readyWrites;
+string skinWritten;
 
 string targetSkin;
 vector<string> viewed;
@@ -462,7 +463,12 @@ struct CSettings
       entries.at(SETTING_LOOKANDFEEL_SKIN)->value = targetSkin;
     return settingsOk;
   }
-  bool Save() { ++settingsWrites; return settingsWriteOk; }
+  bool Save()
+  {
+    ++settingsWrites;
+    skinWritten = entries.at(SETTING_LOOKANDFEEL_SKIN)->value;
+    return settingsWriteOk;
+  }
   void SetLoaded() { ++loaded; }
   void LoadSetting(const TiXmlElement*, const string&) {}
   bool GetBool(const string&) const { return false; }
@@ -1142,6 +1148,7 @@ void start(const string& id = "skin.estuary", const Style& saved = first)
   deleteFiles = false;
   profileWriteOk = settingsWriteOk = true;
   settingsWrites = serviceStops = configured = readyWrites = 0;
+  skinWritten.clear();
   g_passwordManager.bMasterUser = true;
   ready = started = databaseOpened = loaded = mapped = 0;
   settingsOk = databaseOk = languageOk = allowSettings = openSettings = true;
@@ -2844,6 +2851,24 @@ int main()
   drain();
   check("a new profile before return is not a second preview",
         shows("skin.preview") && prompts == 1 && !starts && style() == second);
+
+  start("skin.previous");
+  answer.confirmed = true;
+  choose("skin.preview");
+  drain();
+  check("a skin that was kept is written at once",
+        shows("skin.preview") && settingsWrites == 1 && skinWritten == "skin.preview");
+  start("skin.previous");
+  choose("skin.preview");
+  drain();
+  check("a skin that was not kept is not written", shows("skin.previous") && !settingsWrites);
+  start("skin.previous");
+  answer.confirmed = true;
+  duringDialog = [] { choose("skin.other"); };
+  choose("skin.preview");
+  drain();
+  check("of two choices only the one that stays is written",
+        shows("skin.other") && settingsWrites == 1 && skinWritten == "skin.other");
 
   start("skin.previous");
   options(Layout::SHARED);
