@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bluray nalor <bluray_nalor@noreply.codeberg.org>
+Date: Sat, 5 Dec 2026 17:13:07 +0100
+Subject: [PATCH] [Bluray] Open a disc image as a stream for every bluray://
+ path
+
+Decide in one place when a bluray:// path reads from a disc image, and
+open that image as a stream. A udf:// root is only unwrapped when it names
+the image itself, so a folder inside the image keeps its place.
+(cherry picked from commit bcd05fbc9abe330d1546889ba2ecc5714fb71225)
+
+Hades: only for an image that is AACS protected, or its menu resumed, which
+libbluray was given in disc mode, by a path that it cannot open. The
+playlists of an image that is not protected go on being read through Kodi's
+filesystem, with the image mounted once. The test is with those of the
+player.
+---
+ .../DVDInputStreams/BlurayDiscImage.h         | 33 ++++++++++
+ .../DVDInputStreams/CMakeLists.txt            |  3 +-
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  | 17 +++++
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |  1 +
+ .../VideoPlayer/test/TestBlurayDiscImage.cpp  | 64 +++++++++++++++++++
+ 5 files changed, 117 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDInputStreams/BlurayDiscImage.h
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestBlurayDiscImage.cpp
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayDiscImage.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayDiscImage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2d38329670a921adb717cb4c6aa7f9bd8652c99
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayDiscImage.h
+@@ -0,0 +1,33 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "URL.h"
++#include "utils/URIUtils.h"
++
++#include <string>
++
++namespace KODI::VIDEO::BLURAY
++{
++// The disc image a bluray:// path reads from, or an empty string if the path is not inside one.
++// A udf:// root is unwrapped only when it names the image itself, so a folder inside the image
++// keeps its place.
++inline std::string GetDiscImageRoot(const std::string& path)
++{
++  if (!URIUtils::IsProtocol(path, "bluray"))
++    return {};
++
++  std::string root{CURL(path).GetHostName()};
++  const CURL url(root);
++  if (url.IsProtocol("udf") && url.GetFileName().empty())
++    root = url.GetHostName();
++
++  return CURL(root).IsDiscImage() ? root : std::string{};
++}
++} // namespace KODI::VIDEO::BLURAY
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+index fcdad51a56165e37c2583c37ecb9ad7d248cd76c..63aa31f1abf24dcc191424da8ff2f708a9391920 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+@@ -35,7 +35,8 @@ set(HEADERS BluraySecondaryStreams.h
+ if(TARGET ${APP_NAME_LC}::Bluray)
+   list(APPEND SOURCES DVDInputStreamBluray.cpp
+                       DVDInputStreamBlurayFile.cpp)
+-  list(APPEND HEADERS BlurayGraphicsImage.h
++  list(APPEND HEADERS BlurayDiscImage.h
++                      BlurayGraphicsImage.h
+                       BlurayGraphicsRange.h
+                       BlurayJoin.h
+                       BlurayMenuState.h
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index d8443bc935473d26798dbec188ba353cd237a671..c734c72551f0b2ae21ceb5d82aaf90716dca809a 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "DVDInputStreamBluray.h"
+ 
++#include "BlurayDiscImage.h"
+ #include "BlurayGraphicsImage.h"
+ #include "BlurayGraphicsRange.h"
+ #include "BlurayJoin.h"
+@@ -227,6 +228,22 @@ bool CDVDInputStreamBluray::Open()
+         openStream = true;
+       }
+     }
++
++    // Hades: ... and for a playlist of an image that is AACS protected, or its menu resumed.
++    // libbluray opens a disc by a path of the system, which no image has here (disc mode, below).
++    // An image that is not protected is read through Kodi's filesystem, mounted once.
++    if (openDisc && !openStream)
++    {
++      const std::string imageRoot{KODI::VIDEO::BLURAY::GetDiscImageRoot(strPath)};
++      if (!imageRoot.empty())
++      {
++        CFileItem image(imageRoot, false);
++        if (!OpenStream(image))
++          return false;
++
++        openStream = true;
++      }
++    }
+   }
+   else if (m_item.IsDiscImage())
+   {
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index 536334bb77be680c38fcc60d24319d4a919d7e27..351d9981fca876c0af39ecd7cf2a8f9eede4383e 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES TestActiveAreaZoom.cpp
+             TestAudioFrameChannels.cpp
++            TestBlurayDiscImage.cpp
+             TestDVDSubtitlesLibass.cpp
+             TestFieldShader.cpp
+             TestFilmMemory.cpp
+diff --git a/xbmc/cores/VideoPlayer/test/TestBlurayDiscImage.cpp b/xbmc/cores/VideoPlayer/test/TestBlurayDiscImage.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1ff7b1d3dd81456b9f7abfa4b02d3003062ab33
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestBlurayDiscImage.cpp
+@@ -0,0 +1,64 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/DVDInputStreams/BlurayDiscImage.h"
++
++#include <gtest/gtest.h>
++
++namespace
++{
++// A bluray:// path whose host is a udf:// URL of an image on an SMB share, as the library stores it
++constexpr auto kImageRoot{"udf%3a%2f%2fsmb%253a%252f%252fhost%252fshare%252fmovie.iso%2f"};
++} // namespace
++
++TEST(TestBlurayDiscImage, MenuOfImageIsImage)
++{
++  const std::string root{
++      KODI::VIDEO::BLURAY::GetDiscImageRoot(std::string{"bluray://"} + kImageRoot + "/menu")};
++
++  EXPECT_NE(root.find("movie.iso"), std::string::npos);
++  EXPECT_NE(root.find("udf:"), 0u);
++}
++
++TEST(TestBlurayDiscImage, PlaylistOfImageIsImage)
++{
++  const std::string root{KODI::VIDEO::BLURAY::GetDiscImageRoot(
++      std::string{"bluray://"} + kImageRoot + "/BDMV/PLAYLIST/01743.mpls")};
++
++  EXPECT_NE(root.find("movie.iso"), std::string::npos);
++  EXPECT_NE(root.find("udf:"), 0u);
++}
++
++TEST(TestBlurayDiscImage, FolderInsideImageIsNotImage)
++{
++  const std::string path{"bluray://udf%3a%2f%2fsmb%253a%252f%252fhost%252fshare%252fmovie.iso"
++                         "%2fDisc1%2f/BDMV/PLAYLIST/00800.mpls"};
++
++  EXPECT_EQ(KODI::VIDEO::BLURAY::GetDiscImageRoot(path), "");
++}
++
++TEST(TestBlurayDiscImage, FolderOnShareIsNotImage)
++{
++  const std::string path{"bluray://udf%3a%2f%2fsmb%253a%252f%252fhost%252fshare%252fDisc%2f"
++                         "/BDMV/PLAYLIST/00800.mpls"};
++
++  EXPECT_EQ(KODI::VIDEO::BLURAY::GetDiscImageRoot(path), "");
++}
++
++TEST(TestBlurayDiscImage, PlainImagePathIsImage)
++{
++  const std::string root{KODI::VIDEO::BLURAY::GetDiscImageRoot(
++      "bluray://smb%3a%2f%2fhost%2fshare%2fmovie.iso/BDMV/PLAYLIST/00800.mpls")};
++
++  EXPECT_NE(root.find("movie.iso"), std::string::npos);
++}
++
++TEST(TestBlurayDiscImage, NonBlurayPathIsNotImage)
++{
++  EXPECT_EQ(KODI::VIDEO::BLURAY::GetDiscImageRoot("smb://host/share/movie.iso"), "");
++}
