@@ -250,6 +250,8 @@ struct Output
   } m_infoFlash{&flashes};
   bool InfoFlashKey(const String&) { return true; }
   void UpdateMiniInfo(unsigned int, bool, int, Clock::time_point) {} // playpage/playpage_test.cpp
+  // The beat asks for the depth only when the output is another one; the open page asks again
+  unsigned int OutputBpcSaid(bool again) { return again ? std::abort(), 0 : 0; }
   void PublishDisplayDeclares();
   void PublishPlayerInfo(bool summary = false, std::optional<bool> visible = std::nullopt);
   void Beat(bool force);
