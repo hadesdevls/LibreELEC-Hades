@@ -1,0 +1,435 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Wed, 7 Oct 2026 00:44:19 +0100
+Subject: [PATCH] [Video][Bluray] Offer the playlists a disc's titles play as
+ its extras.
+
+A disc whose authoring project names no extras offered only all of its
+titles when adding an extra from it in Manage extras. Where the disc's
+titles are HDMV, the playlists they play are what its menu offers, so
+offer those first, leaving out the movie and its versions, anything
+too short to be an extra, the same content reached by another title
+and anything without audio in a known language. Every extra named by
+the projects of 69 surveyed discs has one, while most of their logos,
+menus and slideshows do not. They are unnamed, so are only offered to
+choose from - a scan still adds no extra the disc does not name.
+
+What a disc offers as the movie is no extra of it. Where the project
+names extras but no feature, the heuristics' choice of a movie is not
+one of them, so a bonus disc keeps its long extras.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit cdfbc2768d90e8f401b13b892988b50a021c016c)
+
+Hades: Back during the wait still ends it, before the titles are asked
+for.
+---
+ xbmc/filesystem/BlurayDirectory.cpp           |  11 ++
+ xbmc/filesystem/DiscDirectoryHelper.cpp       | 139 ++++++++++++++----
+ xbmc/filesystem/DiscDirectoryHelper.h         |  37 +++++
+ .../test/TestDiscDirectoryHelperProject.cpp   |  49 ++++++
+ xbmc/utils/URIUtils.cpp                       |   8 +
+ xbmc/utils/URIUtils.h                         |   7 +
+ xbmc/utils/test/TestURIUtils.cpp              |   8 +
+ 7 files changed, 227 insertions(+), 32 deletions(-)
+
+diff --git a/xbmc/filesystem/BlurayDirectory.cpp b/xbmc/filesystem/BlurayDirectory.cpp
+index 8613026dc4e5a6e3bfa68270c7ffe73050fce567..630f3acd8c1a218535dc19bbc06fed5c58f8e772 100644
+--- a/xbmc/filesystem/BlurayDirectory.cpp
++++ b/xbmc/filesystem/BlurayDirectory.cpp
+@@ -17,6 +17,7 @@
+ #include "bluray/BlurayPlaylistHints.h"
+ #include "bluray/M2TSParser.h"
+ #include "bluray/MPLSParser.h"
++#include "bluray/MovieObjectParser.h"
+ #include "bluray/PlaylistStructure.h"
+ #include "bluray/StreamParser.h"
+ #include "cores/VideoPlayer/MultiviewChoice.h"
+@@ -821,6 +822,7 @@ bool CBlurayDirectory::GetDirectory(const CURL& url, CFileItemList& items)
+   // /root/episode/<season>/<episode>   - get playlists that correspond with S<season>E<episode>
+   // /root/episode/all                  - get all episodes
+   // /root/extras                       - get the playlists the disc names as extras of the movie
++  // /root/extras/titles                - get the playlists the disc's titles play that may be extras
+   //
+   // /root/titles/all                   - get all playlists (sorted by longest -> shortest - for movies)
+   // /root/titles/episodes/all          - get all playlists (sorted by playlist number - for episodes)
+@@ -882,6 +884,15 @@ bool CBlurayDirectory::GetDirectory(const CURL& url, CFileItemList& items)
+       return !items.IsEmpty();
+     }
+ 
++    if (file == "root/extras/titles")
++    {
++      MovieObjectInformation information;
++      CMovieObjectParser::GetMovieObject(m_url, information);
++      helper.GetMovieTitleExtraPlaylists(m_url, items, allTitles, GetMainPlaylist(), clips,
++                                         playlists, information.titlePlaylists);
++      return true;
++    }
++
+     // A disc naming no extras has none to list, which is no failure
+     if (file == "root/extras")
+     {
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.cpp b/xbmc/filesystem/DiscDirectoryHelper.cpp
+index c74ac0a45e1fbe399cbf931ac337c7a524d2866a..2cfa2b66e2d1128f709068324351e8eb8a4cb9b3 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/DiscDirectoryHelper.cpp
+@@ -3801,18 +3801,20 @@ bool IsPlayedBy(const PlaylistInformation& playlist, const PlaylistInformation&
+ }
+ } // namespace
+ 
+-bool CDiscDirectoryHelper::GetMovieExtraPlaylists(const CURL& url,
+-                                                  CFileItemList& items,
+-                                                  const CFileItemList& allTitles,
+-                                                  int mainPlaylist,
+-                                                  const ClipMap& clips,
+-                                                  const PlaylistMap& playlistMap)
++bool CDiscDirectoryHelper::MoviePresentations::IsMovie(std::chrono::milliseconds duration) const
+ {
+-  items.Clear();
+-
+-  if (playlistMap.empty() || !m_hints || !m_hints->HasHints())
+-    return false;
++  return std::ranges::any_of(
++      movieDurations, [duration](std::chrono::milliseconds movieDuration)
++      { return std::chrono::abs(movieDuration - duration) <= MOVIE_EQUAL_LENGTH_TOLERANCE; });
++}
+ 
++CDiscDirectoryHelper::MoviePresentations CDiscDirectoryHelper::GetMoviePresentations(
++    const CURL& url,
++    const CFileItemList& allTitles,
++    int mainPlaylist,
++    const ClipMap& clips,
++    const PlaylistMap& playlistMap)
++{
+   // What is offered as the movie, or a version of it, is not also an extra of it. Nor is the
+   // movie presented differently (eg. Mufasa (2024), whose sing-along the heuristics took for a
+   // copy of the feature), which runs as long as it. A bonus disc can name a seconds-long
+@@ -3822,28 +3824,93 @@ bool CDiscDirectoryHelper::GetMovieExtraPlaylists(const CURL& url,
+   StreamDetailsProvider getStreamDetails{std::exchange(m_getStreamDetails, {})};
+   GetMoviePlaylists(url, versions, allTitles, mainPlaylist, GetTitle::MAIN, clips, playlistMap);
+   m_getStreamDetails = std::move(getStreamDetails);
+-  std::set<unsigned int> versionPlaylists;
+-  std::vector<const PlaylistInformation*> moviePlaylists;
++  // With no feature named, the heuristics can take a long extra the disc names for the movie
++  const bool featureNamed{
++      !m_hints ||
++      !GetHintedPlaylists(m_hints->GetHints(), playlistMap, PlaylistRole::FEATURE).empty()};
++  MoviePresentations movie;
+   for (const auto& version : versions)
+   {
+     const unsigned int playlist{
+         version->GetProperty("bluray_playlist").asUnsignedInteger32()};
+-    versionPlaylists.emplace(playlist);
++    if (!featureNamed && m_hints->GetHints().contains(playlist) &&
++        m_hints->GetHints().at(playlist).role == PlaylistRole::SPECIAL)
++      continue;
++    movie.versions.emplace(playlist);
+     if (const auto information{playlistMap.find(playlist)};
+         information != playlistMap.end() && information->second.duration >= MIN_MOVIE_DURATION)
+-      moviePlaylists.emplace_back(&information->second);
++      movie.movieDurations.emplace_back(information->second.duration);
+   }
+-  const auto isPresentationOfTheMovie{
+-      [&moviePlaylists](const PlaylistInformation& information)
+-      {
+-        return std::ranges::any_of(moviePlaylists,
+-                                   [&information](const PlaylistInformation* version)
+-                                   {
+-                                     return std::chrono::abs(version->duration -
+-                                                             information.duration) <=
+-                                            MOVIE_EQUAL_LENGTH_TOLERANCE;
+-                                   });
+-      }};
++  return movie;
++}
++
++bool CDiscDirectoryHelper::GetMovieTitleExtraPlaylists(
++    const CURL& url,
++    CFileItemList& items,
++    const CFileItemList& allTitles,
++    int mainPlaylist,
++    const ClipMap& clips,
++    const PlaylistMap& playlistMap,
++    const std::vector<unsigned int>& titlePlaylists)
++{
++  items.Clear();
++
++  if (titlePlaylists.empty() || playlistMap.empty())
++    return false;
++
++  const MoviePresentations movie{
++      GetMoviePresentations(url, allTitles, mainPlaylist, clips, playlistMap)};
++
++  std::vector<const PlaylistInformation*> extras;
++  for (const unsigned int playlist : titlePlaylists)
++  {
++    const auto information{playlistMap.find(playlist)};
++    if (information == playlistMap.end() || movie.versions.contains(playlist) ||
++        movie.IsMovie(information->second.duration) ||
++        information->second.duration < MIN_EXTRA_DURATION)
++      continue;
++
++    // Every extra a disc's project names has speech in a known language, while most of its logos,
++    // menus and slideshows have none
++    if (std::ranges::all_of(information->second.audioStreams, [](const AudioStreamInfo& stream)
++                            { return stream.language.IsUndetermined(); }))
++      continue;
++
++    // Titles can lead to the same content, each through a playlist of its own
++    if (std::ranges::any_of(extras,
++                            [&information](const PlaylistInformation* extra)
++                            {
++                              return extra->duration == information->second.duration &&
++                                     extra->clips == information->second.clips;
++                            }))
++      continue;
++
++    extras.emplace_back(&information->second);
++  }
++
++  for (const PlaylistInformation* extra : extras)
++  {
++    const auto item{GenerateMovieItem(url, extra->playlist, mainPlaylist, *extra, {})};
++    AddStreamDetails(m_getStreamDetails, allTitles, extra->playlist, *item);
++    items.Add(item);
++  }
++  return !items.IsEmpty();
++}
++
++bool CDiscDirectoryHelper::GetMovieExtraPlaylists(const CURL& url,
++                                                  CFileItemList& items,
++                                                  const CFileItemList& allTitles,
++                                                  int mainPlaylist,
++                                                  const ClipMap& clips,
++                                                  const PlaylistMap& playlistMap)
++{
++  items.Clear();
++
++  if (playlistMap.empty() || !m_hints || !m_hints->HasHints())
++    return false;
++
++  const MoviePresentations movie{
++      GetMoviePresentations(url, allTitles, mainPlaylist, clips, playlistMap)};
+ 
+   std::vector<MovieExtra> candidates;
+   for (const auto& [playlist, hint] : m_hints->GetHints())
+@@ -3852,10 +3919,10 @@ bool CDiscDirectoryHelper::GetMovieExtraPlaylists(const CURL& url,
+     if (hint.role != PlaylistRole::SPECIAL || information == playlistMap.end())
+       continue;
+ 
+-    if (versionPlaylists.contains(playlist))
++    if (movie.versions.contains(playlist))
+       CLog::LogF(LOGDEBUG, "Playlist {} ({}) is not an extra - it is a version of the movie",
+                  playlist, hint.name);
+-    else if (isPresentationOfTheMovie(information->second))
++    else if (movie.IsMovie(information->second.duration))
+       CLog::LogF(LOGDEBUG, "Playlist {} ({}) is not an extra - it is the movie", playlist,
+                  hint.name);
+     else if (information->second.duration < MIN_EXTRA_DURATION)
+@@ -4208,15 +4275,23 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
+     directoryDuration = dirUrl.Get();
+   }
+ 
+-  // Get items. A disc naming no extras is no failure, so is not logged as one.
++  // Get items. A disc naming no extras is no failure, so is not logged as one. To choose from, the
++  // playlists its titles play are offered instead.
+   CFileItemList sourceItems;
+   const bool listingExtras{isExtra &&
+                            directory == URIUtils::GetBlurayExtrasPath(item.GetDynPath())};
+   bool cancelled{false};
+-  if (listingExtras ? !GetDirectoryItems(directoryDuration, sourceItems, CDirectory::CHints(),
+-                                         silent, &cancelled) ||
+-                          sourceItems.IsEmpty()
+-                    : !GetItems(sourceItems, directoryDuration, silent, &cancelled))
++  const auto getExtras{[&sourceItems, silent, &cancelled](const std::string& path)
++                       {
++                         return GetDirectoryItems(path, sourceItems, CDirectory::CHints(), silent,
++                                                  &cancelled) &&
++                                !sourceItems.IsEmpty();
++                       }};
++  if (listingExtras
++          ? !getExtras(directoryDuration) &&
++                (silent || cancelled ||
++                 !getExtras(URIUtils::GetBlurayExtraTitlesPath(item.GetDynPath())))
++          : !GetItems(sourceItems, directoryDuration, silent, &cancelled))
+   {
+     // No main movie or episode playlist found, or the wait for it cancelled (Back): then the
+     // server is asked nothing more
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.h b/xbmc/filesystem/DiscDirectoryHelper.h
+index aac2c310d581e24677ebe3017dfc639e08c91302..ea7929ed142d18f751b1beefceaba48e3df87561 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.h
++++ b/xbmc/filesystem/DiscDirectoryHelper.h
+@@ -365,6 +365,27 @@ public:
+                               const ClipMap& clips,
+                               const PlaylistMap& playlistMap);
+ 
++  /*!
++   * \brief Populates a CFileItemList with the playlists a disc's titles play that may be extras
++   * of its movie - not the movie or one of its versions, not too short, and not the same content
++   * as another. They are unnamed, so are for choosing from where the disc names no extras.
++   * \param url bluray:// url
++   * \param items CFileItemList to populate, in the order of the titles
++   * \param allTitles CFileItemList of all titles on the disc (populated by CBlurayDirectory). Used for streamdetails.
++   * \param mainPlaylist the main playlist number (if known, from disc.inf), otherwise -1
++   * \param clips map of clips on disc (populated in CBlurayDirectory)
++   * \param playlistMap map of playlists on disc (populated in CBlurayDirectory)
++   * \param titlePlaylists the playlists the disc's titles play, in the order of the titles
++   * \return true if at least one playlist is found, otherwise false
++   */
++  bool GetMovieTitleExtraPlaylists(const CURL& url,
++                                   CFileItemList& items,
++                                   const CFileItemList& allTitles,
++                                   int mainPlaylist,
++                                   const ClipMap& clips,
++                                   const PlaylistMap& playlistMap,
++                                   const std::vector<unsigned int>& titlePlaylists);
++
+   /*!
+    * \brief Populates a vector array of CVideoInfoTags with information for the episodes on a bluray disc
+    * \param url bluray:// episode url
+@@ -426,6 +447,22 @@ protected:
+                                 bool* cancelled = nullptr);
+ 
+ private:
++  //! The playlists offered as the movie or a version of it, and the lengths of those long enough
++  //! to be the movie
++  struct MoviePresentations
++  {
++    std::set<unsigned int> versions;
++    std::vector<std::chrono::milliseconds> movieDurations;
++
++    //! Whether a playlist runs as long as the movie, so is the movie presented differently
++    bool IsMovie(std::chrono::milliseconds duration) const;
++  };
++  MoviePresentations GetMoviePresentations(const CURL& url,
++                                           const CFileItemList& allTitles,
++                                           int mainPlaylist,
++                                           const ClipMap& clips,
++                                           const PlaylistMap& playlistMap);
++
+   void Reset();
+   void InitialiseEpisodePlaylistSearch(int episodeIndex, const Episodes& episodesOnDisc);
+   void StorePlayAllPlaylist(
+diff --git a/xbmc/filesystem/test/TestDiscDirectoryHelperProject.cpp b/xbmc/filesystem/test/TestDiscDirectoryHelperProject.cpp
+index 32d80968d97fd718873a1887a4d351af77a1b455..2cb0469c0c7a2176f25c3678441731edc05a6787 100644
+--- a/xbmc/filesystem/test/TestDiscDirectoryHelperProject.cpp
++++ b/xbmc/filesystem/test/TestDiscDirectoryHelperProject.cpp
+@@ -17,6 +17,7 @@
+ #include "filesystem/bluray/ProjectParser.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
++#include "utils/LanguageTag.h"
+ #include "video/VideoInfoTag.h"
+ 
+ #include <chrono>
+@@ -902,6 +903,54 @@ TEST_F(TestDiscDirectoryHelperProject, Extras_NumberedSegmentsAreNotCopies)
+   EXPECT_EQ(GetPlaylists(items), (std::vector<unsigned int>{811u, 812u, 813u}));
+ }
+ 
++TEST_F(TestDiscDirectoryHelperProject, Extras_ABonusDiscNamingNoFeatureKeepsItsLongExtras)
++{
++  // With no feature named, the heuristics take the longest playlist for the movie
++  CDiscDirectoryHelper helper;
++  CURL url;
++  CFileItemList items;
++  CFileItemList allTitles;
++
++  PlaylistMap playlists{{800u, MakePlaylist(800u, 60min, {1u})},
++                        {801u, MakePlaylist(801u, 10min, {2u})}};
++  ClipMap clips{{1u, MakeClip(60min, {800u})}, {2u, MakeClip(10min, {801u})}};
++
++  helper.SetPlaylistHints(MakeProject(
++      {MakeNamed(800u, "SF_01_Documentary", 60min), MakeNamed(801u, "SF_02_Featurette", 10min)}));
++
++  EXPECT_TRUE(helper.GetMovieExtraPlaylists(url, items, allTitles, -1, clips, playlists));
++  EXPECT_EQ(GetPlaylists(items), (std::vector<unsigned int>{800u, 801u}));
++}
++
++TEST_F(TestDiscDirectoryHelperProject, Extras_TitlesOfferWhatIsNotTheMovie)
++{
++  // No project - the titles play the feature, a logo, two extras, one of those extras again, a
++  // slideshow without speech and a scene cut from the same clip as one of the extras
++  CDiscDirectoryHelper helper;
++  CURL url;
++  CFileItemList items;
++  CFileItemList allTitles;
++
++  PlaylistMap playlists{{800u, MakePlaylist(800u, 110min, {1u})},
++                        {801u, MakePlaylist(801u, 5s, {2u})},
++                        {802u, MakePlaylist(802u, 12min, {3u})},
++                        {803u, MakePlaylist(803u, 4min, {4u})},
++                        {804u, MakePlaylist(804u, 12min, {3u})}};
++  playlists.emplace(806u, MakePlaylist(806u, 6min, {3u}));
++  for (auto& [playlist, information] : playlists)
++    information.audioStreams[1].language = KODI::UTILS::CLanguageTag::Parse("eng");
++  playlists.emplace(805u, MakePlaylist(805u, 3min, {5u}));
++  ClipMap clips{{1u, MakeClip(110min, {800u})},
++                {2u, MakeClip(5s, {801u})},
++                {3u, MakeClip(12min, {802u, 804u, 806u})},
++                {4u, MakeClip(4min, {803u})},
++                {5u, MakeClip(3min, {805u})}};
++
++  EXPECT_TRUE(helper.GetMovieTitleExtraPlaylists(url, items, allTitles, 800, clips, playlists,
++                                                 {800u, 801u, 803u, 805u, 802u, 804u, 806u}));
++  EXPECT_EQ(GetPlaylists(items), (std::vector<unsigned int>{803u, 802u, 806u}));
++}
++
+ TEST_F(TestDiscDirectoryHelperProject, Extras_TheCopyWithoutAnythingAddedIsListed)
+ {
+   // Seen on Eraser (1996), which names no plain presentation of its extras - a segment, one marked
+diff --git a/xbmc/utils/URIUtils.cpp b/xbmc/utils/URIUtils.cpp
+index 40c9a31ced850c6f268051bd60adb017dbbe084d..3aaba19e7ac1e2c3e35752650509628dc5037eb0 100644
+--- a/xbmc/utils/URIUtils.cpp
++++ b/xbmc/utils/URIUtils.cpp
+@@ -757,6 +757,14 @@ std::string URIUtils::GetBlurayExtrasPath(const std::string& path)
+   return AddFileToFolder(GetBlurayPath(path), "root", "extras");
+ }
+ 
++std::string URIUtils::GetBlurayExtraTitlesPath(const std::string& path)
++{
++  if (IsContainerPath(path))
++    return {};
++
++  return AddFileToFolder(GetBlurayPath(path), "root", "extras", "titles");
++}
++
+ std::string URIUtils::GetBlurayPlaylistPath(const std::string& path, int playlist /* = -1 */)
+ {
+   if (IsContainerPath(path))
+diff --git a/xbmc/utils/URIUtils.h b/xbmc/utils/URIUtils.h
+index 334b64b5b44412c3231ab6ad6d7b5aa4a4551a0b..37672306b351917dbeb097eef637683eff60d80b 100644
+--- a/xbmc/utils/URIUtils.h
++++ b/xbmc/utils/URIUtils.h
+@@ -184,6 +184,13 @@ public:
+    */
+   static std::string GetBlurayExtrasPath(const std::string& path);
+ 
++  /*! \brief Given a path to an .ISO or index.BDMV, returns a bluray:// path to the playlists the
++   disc's titles play that may be extras of the movie.
++   \param path the ISO/index.BDMV path.
++   \return the bluray:// root/extras/titles path.
++   */
++  static std::string GetBlurayExtraTitlesPath(const std::string& path);
++
+   /*! \brief Given a path to an .ISO or index.BDMV, returns a bluray:// path to default playlist path.
+    \param path the ISO/index.BDMV path.
+    \param playlist (optional) the .mpls playlist
+diff --git a/xbmc/utils/test/TestURIUtils.cpp b/xbmc/utils/test/TestURIUtils.cpp
+index 1403001692ba5d445ae03d10721f756b1d7e54d2..782b796ca467296b89ec0b3a943e1bcb22de610a 100644
+--- a/xbmc/utils/test/TestURIUtils.cpp
++++ b/xbmc/utils/test/TestURIUtils.cpp
+@@ -2227,6 +2227,14 @@ TEST_F(TestURIUtils, GetBlurayEpisodePath)
+           3, 4));
+ }
+ 
++TEST_F(TestURIUtils, GetBlurayExtraTitlesPath)
++{
++  const std::string refDir{"bluray://%2fsomepath%2fpath%2f/root/extras/titles"};
++  EXPECT_EQ(refDir, URIUtils::GetBlurayExtraTitlesPath("/somepath/path/BDMV/index.bdmv"));
++  EXPECT_EQ(refDir, URIUtils::GetBlurayExtraTitlesPath(
++                        "bluray://%2fsomepath%2fpath%2f/BDMV/PLAYLIST/00800.mpls"));
++}
++
+ TEST_F(TestURIUtils, GetBlurayExtrasPath)
+ {
+   std::string refDir{"bluray://%2fsomepath%2fpath%2f/root/extras"};
