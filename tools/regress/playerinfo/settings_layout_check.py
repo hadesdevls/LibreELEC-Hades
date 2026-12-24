@@ -215,7 +215,7 @@ for key, spec in L.items():
 
 # (1.3) the categories of Hades for the picture right after Display in System, in this order, with their heading and help
 CATS = [('display', '14220', '36603'), ('dolbyvision', '63700', '63701'), ('hdr', '63702', '63703'),
-        ('projector', '63704', '63705'), ('picturecalibration', '63706', '63707')]
+        ('projector', '63704', '63705'), ('picturecalibration', '63706', '67280')]
 sysc = [(c.get('id'), c.get('label'), c.get('help')) for c in root.findall("section[@id='system']/category")]
 at = [c[0] for c in sysc].index('display') if 'display' in [c[0] for c in sysc] else 0
 check(sysc[at:at + len(CATS)] == CATS, f'system: the categories {[c[0] for c in CATS]} in this order, with their '
