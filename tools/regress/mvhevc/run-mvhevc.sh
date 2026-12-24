@@ -44,6 +44,10 @@
 #            that decodes nothing (fake_va.c), which gives back the pictures of this decoder after the time asked for: every
 #            picture the same with 1 to 16 frame threads, more than one picture ahead and not more than its limit; the
 #            device failing in every place, a picture lost while others that refer to it are being decoded; and mutants
+#   chain    (not in all) the playback of a 3D video in real time, from its packets to the pictures drawn
+#            (mvhevc_chain.cpp, which has more to measure with, and membusy.c): where the drawing is slow the
+#            decoder that keeps up is not left, nor a view lost, and the sound does not run out again and again; and
+#            with everything put down to the decoder, as before, it is left
 # Settings (environment):
 #   MVHEVC_WORK    the work folder (required; nothing is written anywhere else)
 #   MVHEVC_KODI    the Kodi tree under test (read only; required)
@@ -55,8 +59,8 @@
 #   MVHEVC_LE      for threads and base: the LibreELEC tree whose FFmpeg patches are built (default: the one of this runner)
 #   MVHEVC_GL      for halves: a folder with the headers EGL, GLES2, GLES3 and KHR (of Mesa, as the toolchain has them);
 #                  the libraries are the host's libEGL.so.1 and libGLESv2.so.2
-#   MVHEVC_VA      for ahead: the libva release tarball of the tree's package (its SHA256 is checked): its headers only
-#   MVHEVC_JOBS    for ffmpeg, threads, base and ahead: jobs at once (default 8)
+#   MVHEVC_VA      for ahead and chain: the libva release tarball of the tree's package (its SHA256 is checked): its headers only
+#   MVHEVC_JOBS    for ffmpeg, threads, base, ahead and chain: jobs at once (default 8)
 # usage: run-mvhevc.sh all | <stage>...     Prints MVHEVC PASSED or MVHEVC FAILED (n) at the end.
 set -uo pipefail
 export LC_ALL=C
@@ -968,7 +972,7 @@ PY
   rm -rf "$T/fault-"* "$T/zero" "$T/before" "$T/kept"
 }
 
-# va_build <stage>: FFmpeg of this tree with its VA-API decoder of HEVC on fake_va.c in place of libva, in $T/ff;
+# va_build <stage>: FFmpeg of this tree with its VA-API decoder of HEVC on fake_va.c in place of libva, in $T/ff (ahead, chain);
 # T, TI, LE, I, THR_CONF and THR_LIBS are of the stage
 va_build() {
   local stage=$1 VA=${MVHEVC_VA:?set MVHEVC_VA to the libva tarball} mk vsha vver n x
@@ -1129,6 +1133,61 @@ PY
   ahead_mutant lost-for-good 'marked to the end' "sync:15 flagged '$LOST' 3000" baselayer.c 'u->after_use = !bl->iraps || (bl->iraps == 1 && is_rasl(s));' 'u->after_use = 1;' \
     baselayer.c 'bl->in_use && bl->iraps < 2' 'bl->in_use'
   rm -rf "$T/late" "$T/ff" "$TI"
+}
+
+# chain: a video that is late for the drawing and not for the decoder, from its packets to the pictures drawn and in real
+# time (mvhevc_chain.cpp says what of it is Kodi's code, what is written again and what is told). The drawing takes
+# 60 ms for twelve seconds, three times what there is, so that it is late on any computer, and 10 after: both views must
+# stay with the decoder they had, and the sound must not run out twice; and with everything put down to the decoder, as
+# until 2.0.1, it must be left. Then a processor that takes 85 ms more for each picture, which must be left after two jumps
+# of the sound at most; and with what was measured forgotten at each jump it is not. Not in "all": it measures time. What
+# a Radeon 780M at its lowest clock did with 3D of 4K per eye at 47.952: eye=3840x2160 draw=22.3@0,10@4.8 (the copies
+# depend on what else the computer does; membusy.c takes its memory's speed away).
+stage_chain() {
+  local T=$W/chain TI=$W/chain/in LE=${MVHEVC_LE:-$(cd "$HERE/../../.." && pwd)} I=$W/chain/va V=xbmc/cores/VideoPlayer
+  local THR_CONF THR_LIBS out said
+  va_build chain || return
+  "$T/ff/frames" "$W/files/A.mp4" 1 none dump "$TI/A.pic" > /dev/null 2>&1; [ -s "$TI/A.pic" ] || { item chain FAILED "the pictures of A.mp4"; return; }
+  mkdir -p "$T/mut/cores/VideoPlayer" && cp "$K/$V/MultiviewChoice.h" "$T/mut/cores/VideoPlayer/" || { item chain FAILED "MultiviewChoice.h"; return; }
+  chain_run() { # <name> <a folder looked in before the Kodi tree> <options>...: the lines of a run in logs/chain-<name>.txt
+    nice -n 19 g++ -std=c++20 -O2 -Wall -Wextra -I"$2" -I"$HERE/chain-stubs" -I"$K/xbmc" -I"$K/$V/DVDCodecs/Video" -I"$T/ff" \
+      -o "$T/chain-$1" "$HERE/mvhevc_chain.cpp" "$K/$V/DVDCodecs/Video/MultiviewPacker.cpp" -L"$T/ff/libavformat" -L"$T/ff/libavcodec" \
+      -L"$T/ff/libavutil" -lavformat -lavcodec -lavutil $THR_LIBS -lm -lpthread > "$W/logs/chain-$1-build.log" 2>&1 || return 1
+    FAKE_VA_PICTURES="$TI/A.pic" FAKE_VA_DECODE_US=7000 FAKE_VA_COPY_US=11000 timeout 120 "$T/chain-$1" "$W/files/A.mp4" \
+      fps=47.952 seconds=24 card=1 "${@:3}" > "$W/logs/chain-$1.txt" 2>&1
+    grep -q ' total: ' "$W/logs/chain-$1.txt"
+  }
+  chain_said() { sed -n 's/.* total: \([0-9.]* pairs a second shown\), .* pair in the video thread: \(decoder [0-9.]* ms\), .*ran out \([0-9]* times\) .* \([0-9]* changes of decoder\)$/\1, \2, sound out \3, \4/p' "$W/logs/chain-$1.txt"; }
+  if chain_run as-it-is "$T/none" draw=60@0,10@12; then
+    said=$(chain_said as-it-is)
+    [[ "$said" =~ sound\ out\ [01]\ times,\ 0\ changes ]] && item chain PASSED "$said" || item chain FAILED "${said:-no figures}"
+  else item chain FAILED "logs/chain-as-it-is*"; fi
+  python3 -I - "$T/mut/cores/VideoPlayer/MultiviewChoice.h" << 'PY' || { item chain-mutant-anyone-to-blame FAILED "not applied"; return; }
+import sys
+p, old = sys.argv[1], '  if (!(times.elapsedMs > 0.0))\n    return HeldBy::DECODER;\n'
+t = open(p, encoding='utf-8').read()
+if t.count(old) != 1:
+    sys.exit(1)
+open(p, 'w', encoding='utf-8').write(t.replace(old, '  if (times.elapsedMs >= 0.0)\n    return HeldBy::DECODER;\n'))
+PY
+  if chain_run anyone-to-blame "$T/mut" draw=60@0,10@12 && grep -q 'CHANGE of decoder' "$W/logs/chain-anyone-to-blame.txt"; then
+    item chain-mutant-anyone-to-blame PASSED "caught: $(chain_said anyone-to-blame)"
+  else item chain-mutant-anyone-to-blame FAILED "NOT CAUGHT (or its build): $(chain_said anyone-to-blame)"; fi
+  chain_left() { awk '/triggering re-sync/ { n++ } /CHANGE of decoder/ { print n + 0; exit }' "$W/logs/chain-$1.txt"; } # the jumps before
+  if chain_run slow "$T/none" draw=10 decode=85 && said=$(chain_left slow) && [ "${said:-9}" -le 2 ]; then
+    item chain-slow-processor PASSED "left after $said jumps of the sound; $(chain_said slow)"
+  else item chain-slow-processor FAILED "left after ${said:-no} jumps; $(chain_said slow)"; fi
+  python3 -I - "$K/$V/MultiviewChoice.h" "$T/mut/cores/VideoPlayer/MultiviewChoice.h" << 'PY' || { item chain-mutant-work-forgotten FAILED "not applied"; return; }
+import sys
+t, old = open(sys.argv[1], encoding='utf-8').read(), '    return {};\n  Work after = work;\n'
+if t.count(old) != 1:
+    sys.exit(1)
+open(sys.argv[2], 'w', encoding='utf-8').write(t.replace(old, '    return {};\n  Work after;\n'))
+PY
+  if chain_run work-forgotten "$T/mut" draw=10 decode=85 && ! grep -q 'CHANGE of decoder' "$W/logs/chain-work-forgotten.txt"; then
+    item chain-mutant-work-forgotten PASSED "caught: $(chain_said work-forgotten)"
+  else item chain-mutant-work-forgotten FAILED "NOT CAUGHT (or its build): $(chain_said work-forgotten)"; fi
+  rm -rf "$T"
 }
 
 [ "${1:-}" = all ] && set -- ffmpeg streams views files choice pack halves mkv note depth p20 threads base ahead
