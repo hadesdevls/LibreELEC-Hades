@@ -10,13 +10,17 @@
 // its output switched while it played, "skipped 7"), and each choice that skips pictures while the video plays told in
 // kodi.log with what came before it (CSkipsTold: the output showed no new picture for more than a refresh and a half,
 // or the pictures came late), ten a video. Prints a line per failed check and PASSED or FAILED (n) last.
+#include "cores/VideoPlayer/VideoRenderers/RenderQueueOrder.h"
 #include "cores/VideoPlayer/VideoRenderers/StartSkips.h"
+#include "cores/VideoPlayer/VideoRenderers/VsyncPhase.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <deque>
 #include <fstream>
+#include <initializer_list>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -95,8 +99,173 @@ std::string Read(const std::string& path)
 }
 } // namespace
 
+// Simulate a stopped clock, delivery of whole pairs, and a fresh start on the same
+// renderer. Use the actual queue, skip and feedback logic for every selection.
+namespace history
+{
+struct CLog
+{
+  template<class... Args> static void Log(const Args&...) {}
+  template<class... Args> static void LogFC(const Args&...) {}
+};
+constexpr int LOGDEBUG = 0, LOGAVTIMING = 0, LOGERROR = 0, LOGWARNING = 0, LOGINFO = 0;
+
+struct CServiceBroker
+{
+  static CServiceBroker* GetWinSystem()
+  {
+    static CServiceBroker service;
+    return &service;
+  }
+  CServiceBroker& GetGfxContext() { return *this; }
+  double GetFPS() const { return fps; }
+  double GetDisplayLatency() const { return 0; }
+  double GetFrameLatencyAdjustment() const { return 0; }
+  double fps = 48;
+};
+
+struct CRenderManager
+{
+  struct Clock
+  {
+    double pts = 0;
+    bool paused = false;
+    double GetClock() const { return pts; }
+    bool IsPaused() const { return paused; }
+    double GetClockSpeed() const { return paused ? 0.0 : 1.0; }
+    void SetVsyncAdjust(double) {}
+  } m_dvdClock;
+  struct Phase
+  {
+    KODI::RENDERQUEUE::CVsyncPhase m_phase;
+    bool m_enabled = true;
+    double m_syncOffset = 0;
+  } m_clockSync;
+  struct Picture { double pts; };
+  struct Service
+  {
+    bool VideoBypassesFramebuffer() const { return false; }
+    bool Flush(bool save) const { return save; }
+    void UpdateRenderBuffers(size_t, size_t, size_t) {}
+    void Reset() {}
+    void notifyAll() {}
+  } m_presentevent, m_activeArea;
+  Service* m_pRenderer = &m_presentevent;
+  Service* m_playerPort = &m_presentevent;
+  void SideDataChosen(int) {}
+  void SeekFrameChosen(int) {}
+  CStartSkips m_startSkips;
+  CSkipsTold m_skipsTold;
+  std::mutex m_presentlock;
+  std::atomic_bool m_showVideo{true};
+  bool m_forceNext = false, m_ignoresPastPicture = true;
+  enum {PRESENT_READY, PRESENT_IDLE, PRESENT_FLIP} m_presentstep = PRESENT_READY;
+  int m_lateframes = -1, m_presentsource = 0, m_presentsourcePast = -1;
+  int m_QueueSize = 6, m_addSerial = 0;
+  std::atomic<int> m_QueueSkip{0}, m_discardedThrough{0}, m_videoDelay{0};
+  std::atomic<float> m_fps;
+  std::atomic<double> m_displayLatency{0.0};
+  double m_latencyTweak = 0.0, m_presentpts = 0.0;
+  std::deque<int> m_queued, m_discard, m_free;
+  Picture m_Queue[6]{};
+
+  void ShowVideo(bool enable);
+  void DiscardBuffer();
+  bool GetStats(int& lateframes, double& pts, int& queued, int& discard);
+  void PrepareNextRender();
+  void Flush(bool saveBuffers)
+  {
+    std::unique_lock lock(m_presentlock);
+#include "late_flush.inc"
+  }
+
+  explicit CRenderManager(double fps) : m_fps(fps)
+  {
+    CServiceBroker::GetWinSystem()->fps = fps;
+    m_startSkips.Start();
+    m_startSkips.Shown(0);
+  }
+
+  int Late()
+  {
+    int late = -1, queued = 0, discard = 0;
+    double pts = 0;
+    expect(GetStats(late, pts, queued, discard), "read delivery statistics");
+    return late;
+  }
+
+  double Choose(double clock, std::initializer_list<double> times, bool forced = false)
+  {
+    std::unique_lock lock(m_presentlock);
+    expect(m_queued.empty(), "feed only when the previous queue has drained");
+    m_discard.clear();
+    int slot = 0;
+    for (double at : times)
+    {
+      while (slot == m_presentsource || slot == m_presentsourcePast)
+        ++slot;
+      m_Queue[slot].pts = at;
+      m_queued.push_back(slot++);
+    }
+    m_dvdClock.pts = clock;
+    m_dvdClock.paused = forced;
+    m_forceNext = forced;
+    m_presentstep = PRESENT_READY;
+    PrepareNextRender();
+    m_forceNext = false;
+    expect(m_presentstep == PRESENT_FLIP, "a due picture must be selected");
+    return m_Queue[m_presentsource].pts;
+  }
+};
+
+#include "late_history.inc"
+
+void Check()
+{
+  for (const double fps : {24000.0 / 1001.0, 24.0, 48000.0 / 1001.0, 48.0, 60.0})
+  {
+    const double tick = DVD_TIME_BASE / fps;
+    CRenderManager r(fps);
+    r.Choose(23 * tick, {0.0});
+    expect(r.Late() == 2, "a sustained delay reaches the decoder");
+    expect(r.Choose(24.25 * tick, {23 * tick, 24 * tick}) == 24 * tick,
+           "the same run still catches up");
+    r.Choose(48 * tick, {25 * tick, 50 * tick});
+    const int skipped = r.m_QueueSkip;
+    r.DiscardBuffer();
+    expect(r.Late() == 0, "decoder reopen removes pressure to drop new pictures");
+    expect(r.Choose(49.25 * tick, {48 * tick, 49 * tick}) == 48 * tick,
+           "a decoder reopen restores the grace interval");
+    expect(r.m_QueueSkip == skipped, "a decoder reopen remembers the old skips only");
+
+    // The first kept picture is forced out before the player has synchronized the clock.
+    for (const double offset : {12.0, -12.0})
+    {
+      CRenderManager s(fps);
+      s.Choose(23 * tick, {0.0});
+      s.ShowVideo(false);
+      expect(s.Late() == 0, "a seek clears the delay of the previous pictures");
+      s.Choose((400 + offset) * tick, {400 * tick}, true);
+      s.ShowVideo(true);
+      expect(s.Late() == 0, "the forced picture before sync does not measure delivery");
+      expect(s.Choose(402.25 * tick, {401 * tick, 402 * tick}) == 401 * tick,
+             "the first timed pair has the normal grace interval");
+    }
+
+    CRenderManager f(fps);
+    f.Choose(23 * tick, {0.0, 25 * tick});
+    f.Flush(true);
+    expect(f.Late() == 2 && f.m_queued.size() == 1, "preserving the queue keeps its delay");
+    f.Flush(false);
+    expect(f.Late() == 0 && f.m_queued.empty(), "tearing down the queue clears its delay");
+  }
+}
+} // namespace history
+
 int main()
 {
+  history::Check();
+
   const double period = 1000.0 / 23.976;
   // the start of Avatar: four pictures queued from the clock's 0, the output shows its first frame 126 ms later
   {

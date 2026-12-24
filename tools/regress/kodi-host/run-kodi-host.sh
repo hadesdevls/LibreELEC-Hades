@@ -1242,6 +1242,13 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (Hades 1.2.3: the pictures left out before the first one of a video is shown, StartSkips.h; with the source of
       # RenderManager.cpp read where it takes it)
       start_skips)
+        sed -n -e '/^void CRenderManager::ShowVideo(bool enable)$/,/^}$/p' \
+          -e '/^void CRenderManager::PrepareNextRender()$/,/^}$/p' \
+          -e '/^void CRenderManager::DiscardBuffer()$/,/^}$/p' \
+          -e '/^bool CRenderManager::GetStats(/,/^}$/p' \
+          "$X/cores/VideoPlayer/VideoRenderers/RenderManager.cpp" >"$D/late_history.inc" &&
+        sed -n '/^      if (!m_pRenderer->Flush(saveBuffers))$/,/^      }$/p' \
+          "$X/cores/VideoPlayer/VideoRenderers/RenderManager.cpp" >"$D/late_flush.inc" &&
         sed -n '/^    auto iter = m_queued.begin();$/,/^    const int lateframes =/{ /^    const int lateframes =/!p; }' \
           "$X/cores/VideoPlayer/VideoRenderers/RenderManager.cpp" >"$D/late_selection.inc" &&
         $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I "$D" -I $X $S/ux/start_skips_test.cpp -o $D/t ;;

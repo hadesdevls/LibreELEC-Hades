@@ -1730,6 +1730,10 @@ MUTANTS = [
         '      {"videoscreen.hadesdvtrimpasshdr", DV_HDR10, 0, 54439, "no trims in the mapping"},')],
       {'picture_defaults': 2}),
     # ---- the pictures left out before the first one of a video is shown (StartSkips.h, 1.2.3)
+    m('startskips-previous-queue-before', PRM,
+      [('  m_lateframes = -1;\n  // Hades: the player', '  // Hades: the player'),
+       ('        m_presentstep = PRESENT_IDLE;\n        m_lateframes = -1;', '        m_presentstep = PRESENT_IDLE;'),
+       ('const int lateframes = beforeSync ? 0', 'const int lateframes = false ? 0')], {'start_skips': 51}),
     m('startskips-counted-as-skipped', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
       [('        if (!m_startSkips.Skipped())\n          m_QueueSkip++;', '        m_QueueSkip++;')], {'start_skips': 286}),
     m('startskips-never-shown', 'xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h',
