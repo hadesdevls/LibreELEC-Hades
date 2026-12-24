@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexander Golovanov <sasha_spb_ru@yahoo.com>
+Date: Sun, 29 Nov 2026 17:29:45 +0300
+Subject: [PATCH] [music][video][view] Honour random order of grouped smart
+ playlists
+
+The groups of a grouped smart playlist are listed by the generic views
+of the video and music windows. They sort by label and know nothing
+about the order of the playlist, so a random order was lost.
+
+Add the random order of the playlist to the sort methods of these views
+and select it.
+(cherry picked from commit 0884cd9ea673cf9e15e9fd75d749ec6a2945884d)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/music/GUIViewStateMusic.cpp | 2 ++
+ xbmc/video/GUIViewStateVideo.cpp | 2 ++
+ xbmc/view/GUIViewState.cpp       | 8 ++++++++
+ xbmc/view/GUIViewState.h         | 8 ++++++++
+ 4 files changed, 20 insertions(+)
+
+diff --git a/xbmc/music/GUIViewStateMusic.cpp b/xbmc/music/GUIViewStateMusic.cpp
+index 80aa9282a316f2e5a305199b8a4605ed6c5bfbec..63f944888a27bf9b4ca2c0f9d5074fdeffd703a2 100644
+--- a/xbmc/music/GUIViewStateMusic.cpp
++++ b/xbmc/music/GUIViewStateMusic.cpp
+@@ -689,6 +689,8 @@ CGUIViewStateWindowMusicNav::CGUIViewStateWindowMusicNav(const CFileItemList& it
+ 
+     SetSortOrder(SortOrder::ASCENDING);
+   }
++
++  AddRandomPlaylistOrder(items, LABEL_MASKS("%F", "", "%L", "")); // Filename, empty | Label, empty
+   LoadViewState(items.GetPath(), WINDOW_MUSIC_NAV);
+ }
+ 
+diff --git a/xbmc/video/GUIViewStateVideo.cpp b/xbmc/video/GUIViewStateVideo.cpp
+index 4fd8e919f8d7cb089ab832e1b863dded827292e5..f297993bd94e5d822d7ae439cb06d65a57a1929e 100644
+--- a/xbmc/video/GUIViewStateVideo.cpp
++++ b/xbmc/video/GUIViewStateVideo.cpp
+@@ -447,6 +447,8 @@ CGUIViewStateWindowVideoNav::CGUIViewStateWindowVideoNav(const CFileItemList& it
+     SetViewAsControl(viewState->m_viewMode);
+     SetSortOrder(viewState->m_sortDescription.sortOrder);
+   }
++
++  AddRandomPlaylistOrder(items, LABEL_MASKS("%L", "", "%L", "")); // Label, empty | Label, empty
+   LoadViewState(items.GetPath(), WINDOW_VIDEO_NAV);
+ }
+ 
+diff --git a/xbmc/view/GUIViewState.cpp b/xbmc/view/GUIViewState.cpp
+index bee90b84555b111a33a93026a43fea28259f77fe..fcdb146409acd967850febb397ba816df8c2bf80 100644
+--- a/xbmc/view/GUIViewState.cpp
++++ b/xbmc/view/GUIViewState.cpp
+@@ -582,6 +582,14 @@ SortBy CGUIViewState::GetPlaylistSortBy(const CFileItemList& items)
+   return static_cast<SortBy>(items.GetProperty(PROPERTY_SORT_ORDER).asInteger());
+ }
+ 
++void CGUIViewState::AddRandomPlaylistOrder(const CFileItemList& items,
++                                           const LABEL_MASKS& label_masks)
++{
++  if ((PLAYLIST::IsSmartPlayList(items) || items.IsLibraryFolder()) &&
++      GetPlaylistSortBy(items) == SortBy::RANDOM)
++    AddPlaylistOrder(items, label_masks);
++}
++
+ CGUIViewStateGeneral::CGUIViewStateGeneral(const CFileItemList& items) : CGUIViewState(items)
+ {
+   AddSortMethod(SortBy::LABEL, 551,
+diff --git a/xbmc/view/GUIViewState.h b/xbmc/view/GUIViewState.h
+index 5ae6c1f97f7c35468a9a587e2b4e9bc539ef45f3..f1f97868f9d665763bf87a635bae9f45def44dcb 100644
+--- a/xbmc/view/GUIViewState.h
++++ b/xbmc/view/GUIViewState.h
+@@ -82,6 +82,14 @@ protected:
+    */
+   static SortBy GetPlaylistSortBy(const CFileItemList& items);
+ 
++  /*! \brief Add the sort order of a smartplaylist if it is random
++   The views of lists that are not specific to playlists, e.g. the groups of a grouped
++   smartplaylist, would sort the list by label and so discard a random order.
++   \param items the list of items for the view state.
++   \param label_masks the label masks for formatting items.
++   */
++  void AddRandomPlaylistOrder(const CFileItemList& items, const LABEL_MASKS& label_masks);
++
+   void AddSortMethod(SortBy sortBy,
+                      int buttonLabel,
+                      const LABEL_MASKS& labelMasks,
