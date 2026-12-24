@@ -31,6 +31,7 @@ Patch numbers are those of the version in whose section they appear. In 1.0 the 
 - **Rewind and fast forward** work from a pause too, and play goes on from the picture that you saw, where that takes a fifth of a second or less. It used to go on a second later, or up to ten in some files.
 - **Wait for a slow display** (*Settings > System > Display > Wait for this display*, Advanced, off): for a projector or a receiver that takes seconds to show the picture after a change of refresh rate, the video waits up to 20 seconds before it starts. OK or Play starts it at once.
 - **Bitmap subtitles, line by line** (issue #40): *When to move bitmap subtitles* and *Bitmap subtitle placement* (*Settings > Player > Subtitles*, Advanced) can put the dialogue under a wide film and leave signs and the lines already in the bars where they are.
+- **A video without a display mode of its own size** no longer turns a monitor with menus at 1920x1080 to 1920x1440, or to another shape, where it has a mode of the height of the menus.
 - **Closed captions of American TV (CEA-708)** no longer disappear, stay on the screen or replace good captions with empty ones in several cases.
 
 **Dolby Vision and HDR**
@@ -39,6 +40,7 @@ Patch numbers are those of the version in whose section they appear. In 1.0 the 
 - **Try Dolby Vision on a display that Hades does not know yet** (issue #73). Where a display says that it has Dolby Vision in a form that Hades does not know, *Settings > System > Dolby Vision* offers to try the standard form on it.
 - **HDR10+ over DisplayPort on Intel graphics** (*Settings > System > Display*, Expert, off), for a TV behind an adapter, a USB-C hub or the HDMI port of a mini PC (issue #56). It needs graphics of Ice Lake or newer.
 - **How these three are turned on:** a test pattern plays for a few seconds and Hades asks whether you see it well. Without a Yes, everything goes back by itself. The Yes is kept for that display only.
+- **HDR10+ videos from add-ons that do not say what they are** keep their HDR10+, which they lost before, and the display changes its mode once and not twice.
 - **HDR10+ that goes out as HDR10** is now said so in the player information, with the reason and what you can do (issue #56).
 - **Bright scenes of Dolby Vision adapted to an HDR display** of 1000 cd/m² or more (Low-Latency, or shown as HDR10) keep darker middle tones, as in the studio's own HDR10 version that I measured against. On a dim display whose black you raised by hand, dark greys no longer fall below it.
 - **Dolby Vision on a projector (100 cd/m²)** has a tone curve of its own, *Spline, shadows kept*. It came closer to two studios' own SDR versions than the curve of before, without darkening the shadows. Automatic takes it there; other displays keep theirs.
@@ -51,6 +53,7 @@ Patch numbers are those of the version in whose section they appear. In 1.0 the 
 
 - **Smoother skies and dark walls:** the steps of color of 8-bit SDR videos are filled in where the picture is flat, never by more than half a step (*Smooth the bands of 8-bit SDR videos*, Automatic).
 - **Cleaner color edges:** the faint line of another color along saturated objects and text is taken out, and the rest stays as sharp (*Cleaner colour edges*, on). Neither touches native Dolby Vision, and both stop by themselves if the graphics cannot keep up.
+- **An upscaler that is far too slow for the graphics** stops after about two seconds, not ten.
 - **Sharpness, and a stretch for 4:3 videos that keeps the middle natural,** in the video settings of the player. Both are off.
 - **SDR videos in HDR10** (*Settings > System > HDR*, Expert, off), for a TV with HDR10 and no Dolby Vision: as mastered, or with the brighter tones taken up. It is a matter of taste, and SDR stays the most faithful.
 - **Photos in the colors that they were made in:** a photo in Display P3, as many phones take them, no longer looks pale, and photos reach full white on a display set to limited range.
@@ -68,6 +71,7 @@ Patch numbers are those of the version in whose section they appear. In 1.0 the 
 **Discs, the library and the network**
 
 - **Picture-in-picture commentary of Blu-ray discs** (*Settings > Player > Discs > Show picture-in-picture commentary*, Advanced, off): the director, say, in a small window over the film, with the voice and the subtitles of the commentary. A second setting decodes the film's sound while it is on, for receivers that get it untouched.
+- **A disc that goes in, comes out or is being read** no longer holds up the menus. With a Blu-ray it could take more than a second.
 - **The sounds of Blu-ray menus** are played, where the sound of the disc is not passed through.
 - **The extras of a film** (deleted scenes, trailers, behind the scenes) are found on a Blu-ray that names them, in an `extras` folder beside a disc, and on a bonus disc, and you can add others by hand with *Manage extras*.
 - **Films in several parts on discs** resume in the right part, and are marked watched only after the last one.
@@ -140,6 +144,8 @@ These come from your logs, and most were checked with simulated hardware. If one
 - The place of the sound: `kodi-9591` to `kodi-9602`, `kodi-9604` to `kodi-9622`, `kodi-9687` to `kodi-9691` and `ffmpeg-9962` (the tempo filter keeps its position when the tempo changes). Large multichannel FLAC frames after a jump: `ffmpeg-9995`.
 - Music: `kodi-9092` to `kodi-9094`, `kodi-9098` to `kodi-9100`, `kodi-9103` to `kodi-9108`, `kodi-9114`, `kodi-9115`, `kodi-9123` to `kodi-9125`, `kodi-9131` to `kodi-9135`, `kodi-9197` to `kodi-9199`, `kodi-9210` to `kodi-9212`, `kodi-9215`, `kodi-9648`, `kodi-9678` and `kodi-9679`.
 - The commentary of a Blu-ray: `libbluray-9120` to `libbluray-9125`, `kodi-9724` to `kodi-9732` and `kodi-9749` to `kodi-9753`. Tested with discs that I made.
+- Discs: the drive read apart from the interface, `kodi-9435` to `kodi-9441`; the extras of a film, `kodi-9533` to `kodi-9575`; the sounds of the menus, `kodi-9624`.
+- The kind of HDR of a video that does not say it is `kodi-9221`; an upscaler that is too slow, `kodi-9223`; the modes of a monitor, `kodi-9420`; fast forward, `kodi-9458`, `kodi-9459` and `kodi-9579`; AR glasses, `kodi-9652`, `kodi-9653` and `kodi-9663`; a USB drive removed, `kodi-9589` and `kodi-9590`.
 - The network: `kodi-9507` to `kodi-9518` (NFS), `kodi-9651` and `kodi-9654` to `kodi-9662` (SMB), `kodi-9649` and `kodi-9650` (after a jump), `kodi-9525` to `kodi-9529` (the servers of the list), `libnfs-9907`. UPnP players go from one song to the next without a gap (`kodi-9522`).
 - Add-ons: `kodi-9429` to `kodi-9432`, `kodi-9491`, `kodi-9492` and `kodi-9638`. The log: `kodi-9433`, `kodi-9434`, `kodi-9625` and `kodi-9682`. The diagnostics (`hades-diag`) say how the start before this one ended, and the state of each audio codec and open stream.
 - *Copy peak brightness* (*Settings > System > Dolby Vision*, Expert) copies the peak of your display from one of its three settings to another (`kodi-9176` and `kodi-9630`).
