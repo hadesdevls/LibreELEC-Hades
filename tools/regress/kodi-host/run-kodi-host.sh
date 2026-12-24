@@ -5291,7 +5291,7 @@ pass_re() {
     skinmosaic) echo '^ALL PASSED: 13 of 13$' ;;
     skinsysinfo) echo '^ALL PASSED: 17 of 17$' ;;
     skinviews) echo '^ALL PASSED: 36 of 36$' ;;
-    skinhadesfont) echo '^ALL PASSED: 13 of 13$' ;;
+    skinhadesfont) echo '^ALL PASSED: 15 of 15$' ;;
     skinscriptdialog) echo '^ALL PASSED: 4 of 4$' ;;
     skins_src) echo '^SKINS-SRC PASSED$' ;;
     *) pass_re_before_skins "$@" ;;

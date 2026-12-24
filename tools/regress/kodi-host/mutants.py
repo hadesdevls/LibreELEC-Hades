@@ -11011,6 +11011,11 @@ MUTANTS += [
       {'skinhadesfont': 1}),
     m('skins-font-of-hades-never', FNTM, [('wanted->weight && CFileUtils::Exists(HADES_LETTER)', 'false')],
       {'skinhadesfont': 1}),
+    m('skins-font-lines-of-hades', FNTM, [('wanted->style, false, wanted->lineSpacing,\n                     1.0f,',
+                                            'wanted->style, false, 1.0f,\n                     1.0f,')], {'skinhadesfont': 1}),
+    m('skins-font-lines-of-the-skin', FNTM, [('wanted->style, false, wanted->lineSpacing,\n                   letter.aspect,',
+                                               'wanted->style, false, 1.0f,\n                   letter.aspect,')],
+      {'skinhadesfont': 1}),
     m('skins-dialog-that-is-gone', 'xbmc/guilib/GUIWindowManager.cpp',
       [('    if (it == m_mapWindows.end() || it->second.get() != static_cast<CGUIWindow*>(pMsg->lpVoid))\n      break;\n'
         '    const std::shared_ptr<CGUIWindow> window = it->second;\n', '    auto* const window = static_cast<CGUIWindow*>(pMsg->lpVoid);\n    (void)it;\n')],

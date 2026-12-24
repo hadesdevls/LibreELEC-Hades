@@ -55,6 +55,7 @@ struct OrigFontInfo
   bool preserveAspect;
   int weight;
   int style{0};
+  float lineSpacing{1.0f};
 };
 
 class GUIFontManager
@@ -62,12 +63,12 @@ class GUIFontManager
 public:
   CGUIFont* GetFont(const std::string& strFontName, bool fallback = true);
   CGUIFont* LoadHadesFont(const std::string& fontName);
-  CGUIFont* LoadTTF(const std::string& name, const std::string& file, int, int, int size, int style, bool, float,
+  CGUIFont* LoadTTF(const std::string& name, const std::string& file, int, int, int size, int style, bool, float lineSpacing,
                     float aspect, const RESOLUTION_INFO* source, bool preserveAspect, int weight)
   {
     ++loaded;
     m_vecFonts.push_back(std::make_unique<CGUIFont>(name));
-    m_vecFontInfo.push_back({size, aspect, file, *source, preserveAspect, weight, style});
+    m_vecFontInfo.push_back({size, aspect, file, *source, preserveAspect, weight, style, lineSpacing});
     return m_vecFonts.back().get();
   }
   void Add(const std::string& name, const std::string& file, int size)
@@ -137,12 +138,16 @@ int main()
     fonts.Add("font13", "Letter.ttf", 52);
     int heavy = 0;
     int right = 0;
+    int close = 0;
+    int spaced = 0;
     for (const HadesFont& font : HADES_FONTS)
     {
       fonts.GetFont(std::string(font.name));
       const auto& made = fonts.m_vecFontInfo.back();
       const bool own = there && font.weight;
       heavy += font.weight != 0;
+      close += font.lineSpacing < 1.0f;
+      spaced += made.lineSpacing == font.lineSpacing;
       right += made.size == font.size && made.style == font.style && made.sourceRes.name == "1080i" &&
                made.fileName == (own ? HADES_LETTER : "Letter.ttf") && made.weight == (own ? font.weight : 300) &&
                made.aspect == (own ? 1.0f : 0.9f) && made.preserveAspect == !own;
@@ -150,6 +155,8 @@ int main()
     Check(heavy > 0 && heavy < static_cast<int>(HADES_FONTS.size()) && right == static_cast<int>(HADES_FONTS.size()),
           there ? "those that say how heavy they are, and only those, are of the letter of Hades"
                 : "and where its file is not there, every one is of the letter of the skin");
+    Check(close > 0 && close < static_cast<int>(HADES_FONTS.size()) && spaced == static_cast<int>(HADES_FONTS.size()),
+          "with its lines as far apart as it says");
   }
   if (failures)
     std::cout << "NOT ALL PASSED: " << failures << " of " << checks << " failed\n";
