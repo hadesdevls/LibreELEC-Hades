@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:27:55 +0000
+Subject: [PATCH] [Hades][NFS] Call the client busy only when a call would wait
+
+CNfsConnection::IsBusy() tells the interface to read a folder in a job, and
+the library to not read the date of a file, when a server that does not
+answer would hold them. It was true while any thread held any context.
+With several contexts to an export, one is held most of the time that a
+film plays or the library is scanned while another is free.
+
+It is true when a call has held a context for more than 200 ms, as one that
+waits for a server that is gone, or when every context of an export is
+held.
+---
+ xbmc/filesystem/NFSFile.cpp | 48 +++++++++++++++++++++++++++++++++----
+ xbmc/filesystem/NFSFile.h   | 19 +++++++++++----
+ 2 files changed, 58 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/filesystem/NFSFile.cpp b/xbmc/filesystem/NFSFile.cpp
+index 893ba92b34d5a0a5c02e9fa8a8b80eeb9dbe35eb..285d231d4379de10c209cda3af1fa9e3b758cecd 100644
+--- a/xbmc/filesystem/NFSFile.cpp
++++ b/xbmc/filesystem/NFSFile.cpp
+@@ -65,6 +65,8 @@ constexpr auto KEEP_ALIVE_TIMEOUT = 45s; // half of lease_time
+ // close fast unused contexts when no active connections, and an export's extra contexts
+ constexpr auto IDLE_TIMEOUT = 30s;
+ constexpr int KEEP_ALIVE_READ_TIMEOUT_MS = 1000;
++// Hades: a call that takes longer waits for a server that doesn't answer
++constexpr auto STALLED_CALL_TIME = 200ms;
+ // Hades: an export's extra connection is mounted within this, or done without
+ constexpr int EXTRA_MOUNT_TIMEOUT_MS = 2000;
+ // Hades: how long a server that took no more connections is asked for no more
+@@ -367,6 +369,36 @@ CNfsContext::~CNfsContext()
+     nfs_destroy_context(m_pNfsContext);
+ }
+ 
++void CNfsContext::lock()
++{
++  CCriticalSection::lock();
++  if (++m_holds == 1)
++    m_heldSince = std::chrono::steady_clock::now().time_since_epoch().count();
++}
++
++bool CNfsContext::try_lock()
++{
++  if (!CCriticalSection::try_lock())
++    return false;
++  if (++m_holds == 1)
++    m_heldSince = std::chrono::steady_clock::now().time_since_epoch().count();
++  return true;
++}
++
++void CNfsContext::unlock()
++{
++  if (--m_holds == 0)
++    m_heldSince = 0;
++  CCriticalSection::unlock();
++}
++
++bool CNfsContext::IsStalled(std::chrono::time_point<std::chrono::steady_clock> now) const
++{
++  const auto since = m_heldSince.load();
++  return since != 0 && now.time_since_epoch() - std::chrono::steady_clock::duration(since) >
++                           STALLED_CALL_TIME;
++}
++
+ void CNfsContext::Touch(std::chrono::time_point<std::chrono::steady_clock> now)
+ {
+   std::unique_lock lock(m_stateLock);
+@@ -608,18 +640,24 @@ std::vector<std::shared_ptr<CNfsContext>> CNfsContextPool::GetKeepAlivesDue(Time
+   return due;
+ }
+ 
+-bool CNfsContextPool::IsHeld() const
++bool CNfsContextPool::WouldWait() const
+ {
+   std::unique_lock lock(m_lock);
+ 
++  const auto stalled = [now = std::chrono::steady_clock::now()](const auto& context)
++  { return context->IsStalled(now); };
+   const auto held = [](const std::shared_ptr<CNfsContext>& context)
+   {
+     std::unique_lock attempt(*context, std::try_to_lock);
+     return !attempt.owns_lock();
+   };
+-  return std::ranges::any_of(m_contexts, [&held](const auto& entry)
+-                             { return std::ranges::any_of(entry.second, held); }) ||
+-         std::ranges::any_of(m_retired, held);
++  return std::ranges::any_of(m_contexts,
++                             [&held, &stalled](const auto& entry)
++                             {
++                               return std::ranges::any_of(entry.second, stalled) ||
++                                      std::ranges::all_of(entry.second, held);
++                             }) ||
++         std::ranges::any_of(m_retired, stalled);
+ }
+ 
+ std::vector<struct nfsfh*> CNfsContext::GetDueKeepAlives(
+@@ -891,7 +929,7 @@ void CNfsConnection::AddIdleConnection()
+ 
+ bool CNfsConnection::IsBusy() const
+ {
+-  return m_pool.IsHeld();
++  return m_pool.WouldWait();
+ }
+ 
+ int CNfsConnection::setOptions(struct nfs_context* context)
+diff --git a/xbmc/filesystem/NFSFile.h b/xbmc/filesystem/NFSFile.h
+index e28508715a32ffa789a3fca30b98763eb60979d8..998d2cabea5d8d05652543eceb7f1f3fbdd181ef 100644
+--- a/xbmc/filesystem/NFSFile.h
++++ b/xbmc/filesystem/NFSFile.h
+@@ -43,6 +43,11 @@ public:
+   CNfsContext(const CNfsContext&) = delete;
+   CNfsContext& operator=(const CNfsContext&) = delete;
+ 
++  // Hades: they note since when a thread has held the context
++  void lock();
++  bool try_lock();
++  void unlock();
++
+   struct nfs_context* GetNfsContext() const { return m_pNfsContext; }
+   const std::string& GetConnectedIp() const { return m_resolvedHostName; }
+   const std::string& GetConnectedExport() const { return m_exportPath; }
+@@ -71,6 +76,8 @@ private:
+     FAILED
+   };
+ 
++  // Hades: a call on the context has waited for the server for longer than one that answers takes
++  bool IsStalled(std::chrono::time_point<std::chrono::steady_clock> now) const;
+   void Touch(std::chrono::time_point<std::chrono::steady_clock> now);
+   bool IsExpired(std::chrono::time_point<std::chrono::steady_clock> now,
+                  std::chrono::steady_clock::duration timeout) const;
+@@ -82,6 +89,9 @@ private:
+   const std::string m_exportPath;
+   struct nfs_context* const m_pNfsContext;
+ 
++  int m_holds = 0; // Hades: of the thread that holds the context
++  std::atomic<std::chrono::steady_clock::rep> m_heldSince{0}; // Hades: 0 while no thread does
++
+   // written while mounting, under the context lock
+   std::atomic<MountState> m_mountState{MountState::NONE}; // Hades: the pool reads it
+   uint64_t m_readChunkSize = 0;
+@@ -153,8 +163,9 @@ public:
+   // Contexts, retired ones included, with a keep alive due.
+   std::vector<std::shared_ptr<CNfsContext>> GetKeepAlivesDue(TimePoint now) const;
+ 
+-  // Hades: another thread holds one of the contexts, retired ones included.
+-  bool IsHeld() const;
++  // Hades: a call may have to wait: one is waiting for a server that doesn't answer, on any context,
++  // retired ones included, or other threads hold every context of an export.
++  bool WouldWait() const;
+ 
+ private:
+   friend class CNfsContextLease;
+@@ -197,8 +208,8 @@ public:
+   void AddIdleConnection();
+   void CheckIfIdle();
+   /*!
+-   * \brief Hades: another thread holds a context (a read that waits for the server holds it for as
+-   * long as the server takes, up to the client's timeout)
++   * \brief Hades: a call made now may wait for a server that doesn't answer, up to the client's
++   * timeout, or for the calls of other threads
+    */
+   bool IsBusy() const;
+   void Deinit();
