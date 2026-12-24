@@ -6,7 +6,7 @@ PKG_VERSION="2.3.5"
 PKG_SHA256="b9a1e57233216c5f62572de6d628e73e910f50cdb71e9c0eb89b169ce154d256"
 PKG_LICENSE="BSD-3-Clause"
 PKG_SITE="http://miniupnp.free.fr"
-PKG_URL="http://miniupnp.free.fr/files/${PKG_NAME}-${PKG_VERSION}.tar.gz"
+PKG_URL="https://deb.debian.org/debian/pool/main/m/miniupnpc/miniupnpc_${PKG_VERSION}.orig.tar.gz"
 PKG_DEPENDS_TARGET="toolchain"
 PKG_LONGDESC="The MiniUPnP project offers software which supports the UPnP Internet Gateway Device (IGD) specifications"
 
