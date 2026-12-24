@@ -418,7 +418,7 @@ void Source()
   {
     // (1.3.2, issue #47) the stop sets the menus as the manager draws no 3D, side by side on the glasses
     const std::string full = Function(Read("xbmc/windowing/GraphicContext.cpp"),
-                                      "void CGraphicContext::SetFullScreenVideo(bool bOnOff)");
+                                      "void CGraphicContext::SetFullScreenVideo(bool bOnOff, CEvent* abortEvent)");
     check(Has(full, "KODI::GUILIB::STEREO_OUTPUT::MenusAfterStop(\n"
                     "          gui && gui->GetStereoscopicsManager().TwoPicturesFollowed())") &&
               Has(full, "m_nextStereoMode != menus &&") &&

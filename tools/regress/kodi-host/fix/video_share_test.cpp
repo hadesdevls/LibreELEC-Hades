@@ -389,6 +389,8 @@ struct CFileItemList
   bool IsEmpty() const { return rows.empty(); }
   int Size() const { return static_cast<int>(rows.size()); }
   CFileItemPtr Get(int i) const { return rows.at(i); }
+  void Remove(int i) { rows.erase(rows.begin() + i); }
+  string GetContent() const { return "videos"; }
   bool CacheToDiscIfSlow() const { return session.ifSlow; }
   bool Load(int)
   {
@@ -504,6 +506,7 @@ struct CGUIMediaWindow : CGUIWindow
   Value filter{"movie"};
   int id{WINDOW_VIDEO_NAV}, m_iLastControl{};
   bool m_listingCancelled{}, m_backgroundLoad{true}, m_canFilterAdvanced{}, m_listing{};
+  std::vector<std::string> m_hideParentOf; // (no skin asks for it here: ux/folder_filter.cpp tries it)
   bool m_isFirstEntry{}, m_skipParentItem{};
   std::vector<string> m_deferredPathUpdates;
   void ResendDeferredPathUpdates();

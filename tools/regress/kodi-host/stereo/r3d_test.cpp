@@ -136,7 +136,7 @@ void Stop()
 {
   const std::string gc = Read("xbmc/windowing/GraphicContext.cpp");
   check(Has(gc, "        m_stereoMode = menus;\n        m_nextStereoMode = menus;\n") &&
-            Has(gc, "        SetVideoResolution(targetResolutionOnStop, true);\n        CServiceBroker::GetGUI()"),
+            Has(gc, "        SetVideoResolution(targetResolutionOnStop, true, abortEvent);\n        CServiceBroker::GetGUI()"),
         "GraphicContext.cpp: the menus' resolution after a 3D playback is set forced, in the menus' stereo mode");
   check(Has(Body(gc, "void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res,"),
             "  if (!forceUpdate && res == lastRes && "),
