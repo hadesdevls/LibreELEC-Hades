@@ -1,0 +1,586 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 25 Oct 2026 23:52:59 +0000
+Subject: [PATCH] [video] Log a summary once a library scan has finished
+
+What a scan did is otherwise spread across the log, and much of it only
+at debug level. Once a scan finishes, log how many movies, versions, tv
+shows, episodes and music videos were added, and how many of each were
+rescanned but already in the library, weren't found or failed, and how
+many folders were skipped as unchanged. Then log each item that wasn't
+added and why.
+
+An item whose lookup failed is counted as failed, even though nothing
+was found for it, as is an episode whose guide or details couldn't be
+fetched. A show whose details couldn't be fetched now counts as a failed
+lookup, as a movie's does. A movie grouped into another as a similar
+video counts as a version. An unchanged show counts as an unchanged
+folder, and its episodes already in the library as items rescanned but
+already there. Each added item and its title is listed at debug level
+only, as a first scan can add very many.
+
+The totals also go to the event log, as a warning when anything wasn't
+added, and otherwise at the basic level, which is kept without
+notification events having to be turned on. Each item that wasn't
+added is logged there as a warning too, as only items with nothing
+found were before; a failed lookup now has a message of its own.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7713a5a32881830dcb5b77cea3f64b0a0a388b1d)
+
+Hades: The extras of a movie are of other commits. The names of the
+media are strings here, and the two texts of add-ons before these are
+not taken.
+---
+ .../resources/strings.po                      |  16 +-
+ xbmc/video/VideoInfoScanner.cpp               | 176 ++++++++++++++++--
+ xbmc/video/VideoInfoScanner.h                 |  37 ++++
+ xbmc/video/test/TestVideoInfoScanner.cpp      |  55 +++++-
+ 4 files changed, 258 insertions(+), 26 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 8703b49cbc129dcfe71a3d83143b02954f6a894e..b3de5e515ec8921d381f7666ec65e664a4665697 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -16974,7 +16974,21 @@ msgctxt "#24187"
+ msgid "Failed to initialise databases - exiting in {} seconds."
+ msgstr ""
+ 
+-#empty strings from id 24188 to 24990
++#empty strings from id 24188 to 24189
++
++#. Event log entry once a video library scan has finished
++#: xbmc/video/VideoInfoScanner.cpp
++msgctxt "#24190"
++msgid "Scan finished: {0:d} added, {1:d} rescanned but already in the library, {2:d} unchanged folders skipped, {3:d} not found, {4:d} failed"
++msgstr ""
++
++#. Event log entry for an item a video library scan couldn't look up
++#: xbmc/video/VideoInfoScanner.cpp
++msgctxt "#24191"
++msgid "Lookup failed for {0:s}: {1:s}"
++msgstr ""
++
++#empty strings from id 24192 to 24990
+ 
+ #. Used as error message in add-on browser when add-on repository data could not be downloaded
+ #: xbmc/filesystem/AddonsDirectory.cpp
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 1e6d9975255814e1f132b09cad146f615b05d300..3323b139e21ed14b91017a69d170cfeda9488b19 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -22,6 +22,7 @@
+ #include "dialogs/GUIDialogProgress.h"
+ #include "events/EventLog.h"
+ #include "events/MediaLibraryEvent.h"
++#include "events/NotificationEvent.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/DiscDirectoryHelper.h"
+ #include "filesystem/File.h"
+@@ -308,6 +309,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+ 
+       CLog::Log(LOGINFO, "VideoInfoScanner: Finished scan. Scanning for video info took {} ms",
+                 duration.count());
++      ReportSummary();
+ 
+       // Deliberately after the scan is timed and the library is browsable, so that fetching the
+       // art doesn't hold either back
+@@ -530,6 +532,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+         CLog::Log(LOGDEBUG, "VideoInfoScanner: Skipping dir '{}' due to no change{}",
+                   CURL::GetRedacted(strDirectory), listingHash ? "" : " (fasthash)");
+         bSkip = true;
++        ++m_summary.unchangedDirectories;
+       }
+       else if (hash.empty())
+       { // directory empty or non-existent - add to clean list and skip
+@@ -726,6 +729,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+           CLog::Log(LOGDEBUG, "VideoInfoScanner: Skipping dir '{}' due to no change (fasthash)",
+                     CURL::GetRedacted(pItem->GetPath()));
+           m_pathsToScan.erase(pItem->GetPath());
++          ++m_summary.unchangedDirectories;
+           continue;
+         }
+         const unsigned int failedLookups{m_failedLookups};
+@@ -888,6 +892,14 @@ CVideoInfoScanner::~CVideoInfoScanner()
+           m_handle->SetPercentage(i*100.f/items.Size());
+       }
+ 
++      const size_t added{m_summary.added.size()};
++      const unsigned int unchangedDirectories{m_summary.unchangedDirectories};
++      const unsigned int failedLookups{m_failedLookups};
++      ScanSummary::Type type{ScanSummary::Type::MOVIE};
++      if (info2->Content() == ContentType::TVSHOWS)
++        type = ScanSummary::Type::TV_SHOW;
++      else if (info2->Content() == ContentType::MUSICVIDEOS)
++        type = ScanSummary::Type::MUSIC_VIDEO;
+       InfoRet ret = InfoRet::CANCELLED;
+       if (info2->Content() == ContentType::TVSHOWS)
+         ret = RetrieveInfoForTvShow(pItem.get(), bDirNames, info2, useLocal, pURL, fetchEpisodes, pDlgProgress);
+@@ -915,35 +927,34 @@ CVideoInfoScanner::~CVideoInfoScanner()
+         }
+         // The other items are still added, and the directory is tried again by the next scan
+         ++m_failedLookups;
++        NotAdded(type, pItem->GetPath(), true);
+       }
+       else if (ret == InfoRet::ADDED || ret == InfoRet::HAVE_ALREADY)
++      {
+         FoundSomeInfo = true;
++        // A movie added as a version of one already in the library counts as added, and an
++        // unchanged show as an unchanged folder
++        if (ret == InfoRet::HAVE_ALREADY && m_summary.added.size() == added &&
++            m_summary.unchangedDirectories == unchangedDirectories)
++        {
++          // A disc without a file of its own holds its movie's default version
++          if (type == ScanSummary::Type::MOVIE)
++          {
++            const int idFile{m_database.GetVideoVersionInfo(pItem->GetDynPath()).m_idFile};
++            if (idFile > -1 && !m_database.IsDefaultVideoVersion(idFile))
++              type = ScanSummary::Type::VERSION;
++          }
++          m_summary.existing.push_back({type, pItem->GetPath(), {}});
++        }
++      }
+       else if (ret == InfoRet::NOT_FOUND)
+       {
+         CLog::Log(LOGWARNING,
+                   "No information found for item '{}', it won't be added to the library.",
+                   CURL::GetRedacted(pItem->GetPath()));
+ 
+-        MediaType mediaType = MediaTypeMovie;
+-        if (info2->Content() == ContentType::TVSHOWS)
+-          mediaType = MediaTypeTvShow;
+-        else if (info2->Content() == ContentType::MUSICVIDEOS)
+-          mediaType = MediaTypeMusicVideo;
+-
+-        auto eventLog = CServiceBroker::GetEventLog();
+-        if (eventLog)
+-        {
+-          const std::string itemlogpath = (info2->Content() == ContentType::TVSHOWS)
+-                                              ? CURL::GetRedacted(pItem->GetPath())
+-                                              : URIUtils::GetFileName(pItem->GetPath());
+-
+-          eventLog->Add(EventPtr(new CMediaLibraryEvent(
+-              mediaType, pItem->GetPath(), 24145,
+-              StringUtils::Format(
+-                  CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24147),
+-                  mediaType, itemlogpath),
+-              EventLevel::Warning)));
+-        }
++        // Nothing found by a lookup that failed isn't the same as nothing to find
++        NotAdded(type, pItem->GetPath(), m_failedLookups != failedLookups);
+       }
+ 
+       pURL = NULL;
+@@ -1144,7 +1155,10 @@ CVideoInfoScanner::~CVideoInfoScanner()
+                     (result == InfoType::COMBINED || result == InfoType::OVERRIDE) ? loader.get()
+                                                                                    : nullptr,
+                     pDlgProgress))
++    {
++      ++m_failedLookups; // found, but its details couldn't be retrieved
+       return InfoRet::NOT_FOUND;
++    }
+ 
+     if ((lResult = AddVideo(pItem, info2, false, useLocal)) < 0)
+       return InfoRet::INFO_ERROR;
+@@ -1560,6 +1574,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
+         {
+           case VersionConversionResult::SUCCESS:
+             RemovePartNumberFromTitle(targetMovieDbId, VideoDbContentType::MOVIES, m_database);
++            // Added as a movie, it is now a version of another
++            m_summary.added.back().type = ScanSummary::Type::VERSION;
+             return InfoRet::HAVE_ALREADY;
+           case VersionConversionResult::NOT_NEEDED:
+           case VersionConversionResult::CANCELLED:
+@@ -2014,6 +2030,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       {
+         CLog::Log(LOGDEBUG, "VideoInfoScanner: Skipping dir '{}' due to no change",
+                   CURL::GetRedacted(item->GetPath()));
++        ++m_summary.unchangedDirectories;
+         // update our dialog with our progress
+         if (m_handle)
+           OnDirectoryScanned(item->GetPath());
+@@ -2563,6 +2580,18 @@ CVideoInfoScanner::~CVideoInfoScanner()
+ 
+     m_database.Close();
+ 
++    if (lResult > -1)
++    {
++      ScanSummary::Type type{ScanSummary::Type::MOVIE};
++      if (content == ContentType::MOVIE_VERSIONS)
++        type = ScanSummary::Type::VERSION;
++      else if (content == ContentType::TVSHOWS)
++        type = showInfo ? ScanSummary::Type::EPISODE : ScanSummary::Type::TV_SHOW;
++      else if (content == ContentType::MUSICVIDEOS)
++        type = ScanSummary::Type::MUSIC_VIDEO;
++      m_summary.added.push_back({type, path, strTitle});
++    }
++
+     CFileItemPtr itemCopy = std::make_shared<CFileItem>(*pItem);
+     CVariant data;
+     data["added"] = true;
+@@ -2663,6 +2692,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+ 
+     EPISODELIST episodes;
+     bool hasEpisodeGuide = false;
++    bool episodeGuideFailed{false};
+ 
+     std::unordered_map<std::string, int> episodeMap;
+     for (const auto& file : files)
+@@ -2697,6 +2727,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+         if (m_handle)
+           m_handle->SetText(
+               CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20415));
++        m_summary.existing.push_back({ScanSummary::Type::EPISODE, file->strPath, {}});
+         continue;
+       }
+ 
+@@ -2763,6 +2794,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+             CLog::Log(LOGWARNING, "VideoInfoScanner: Unable to fetch the episode guide of '{}'",
+                       showInfo.m_strTitle);
+             ++m_failedLookups;
++            episodeGuideFailed = true;
+           }
+ 
+           hasEpisodeGuide = true;
+@@ -2771,6 +2803,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
+ 
+       if (episodes.empty())
+       {
++        NotAdded(ScanSummary::Type::EPISODE, file->strPath, episodeGuideFailed);
++
+         // An episode guide that couldn't be fetched has been reported already
+         if (!hasEpisodeGuide)
+           CLog::Log(LOGERROR,
+@@ -2890,6 +2924,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+           CLog::Log(LOGWARNING, "VideoInfoScanner: Unable to fetch the details of episode {}",
+                     CURL::GetRedacted(file->strPath));
+           ++m_failedLookups;
++          NotAdded(ScanSummary::Type::EPISODE, file->strPath, true);
+           continue;
+         }
+ 
+@@ -2920,6 +2955,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+             "{} - no match for show: '{}', season: {}, episode: {}.{}, airdate: '{}', title: '{}'",
+             __FUNCTION__, showInfo.m_strTitle, file->iSeason, file->iEpisode, file->iSubepisode,
+             file->cDate.GetAsLocalizedDate(), file->strTitle);
++        NotAdded(ScanSummary::Type::EPISODE, file->strPath, false);
+       }
+     }
+     return InfoRet::ADDED;
+@@ -3296,6 +3332,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       {
+         CLog::LogF(LOGDEBUG, "Added bluray playlist '{}' as a version of movie id {}",
+                    CURL::GetRedacted(item->GetDynPath()), chosenTargetMovieDbId);
++        m_summary.added.back().type = ScanSummary::Type::VERSION;
+         targetDbId = chosenTargetMovieDbId;
+         versioned = true;
+       }
+@@ -3310,7 +3347,10 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       {
+         // Declined, or merging was not possible
+         if (m_database.DeleteMovie(newMovieDbId))
++        {
+           m_database.DeleteFile(item->GetVideoInfoTag()->m_iFileId);
++          m_summary.added.pop_back();
++        }
+         CLog::LogF(LOGDEBUG,
+                    "Not adding bluray playlist '{}' as a version - declined or merge not possible",
+                    CURL::GetRedacted(item->GetDynPath()));
+@@ -3345,6 +3385,102 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     return CGUIDialogVideoManagerVersions::RemovePartNumberFromTitle(dbId, itemType, db);
+   }
+ 
++  void CVideoInfoScanner::NotAdded(ScanSummary::Type type, const std::string& path, bool failed)
++  {
++    (failed ? m_summary.failed : m_summary.notFound).push_back({type, path, {}});
++
++    auto* eventLog{CServiceBroker::GetEventLog()};
++    if (!eventLog)
++      return;
++
++    MediaType mediaType{MediaTypeMovie};
++    if (type == ScanSummary::Type::TV_SHOW)
++      mediaType = MediaTypeTvShow;
++    else if (type == ScanSummary::Type::EPISODE)
++      mediaType = MediaTypeEpisode;
++    else if (type == ScanSummary::Type::MUSIC_VIDEO)
++      mediaType = MediaTypeMusicVideo;
++
++    const std::string name{type == ScanSummary::Type::TV_SHOW ? CURL::GetRedacted(path)
++                                                              : URIUtils::GetFileName(path)};
++    const std::string& text{
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(failed ? 24191 : 24147)};
++    eventLog->Add(std::make_shared<CMediaLibraryEvent>(
++        mediaType, path, 24145, StringUtils::Format(text, mediaType, name),
++        EventLevel::Warning));
++  }
++
++  void CVideoInfoScanner::ReportSummary() const
++  {
++    using enum ScanSummary::Type;
++    const auto count{[](const std::vector<ScanSummary::Item>& items, ScanSummary::Type type)
++                     { return std::ranges::count(items, type, &ScanSummary::Item::type); }};
++    const auto name{[](ScanSummary::Type type) -> std::string_view
++                    {
++                      switch (type)
++                      {
++                        case VERSION:
++                          return "version";
++                        case TV_SHOW:
++                          return "tv show";
++                        case EPISODE:
++                          return "episode";
++                        case MUSIC_VIDEO:
++                          return "music video";
++                        case MOVIE:
++                          break;
++                      }
++                      return "movie";
++                    }};
++
++    const auto& [added, existing, unchangedDirectories, notFound, failed] = m_summary;
++    CLog::Log(LOGINFO, "VideoInfoScanner: Scan summary");
++    CLog::Log(LOGINFO,
++              "VideoInfoScanner:   added - movies: {}, versions: {}, tv shows: {}, episodes: {}, "
++              "music videos: {}",
++              count(added, MOVIE), count(added, VERSION), count(added, TV_SHOW),
++              count(added, EPISODE), count(added, MUSIC_VIDEO));
++    CLog::Log(LOGINFO,
++              "VideoInfoScanner:   rescanned but already in the library - movies: {}, versions: "
++              "{}, tv shows: {}, episodes: {}, music videos: {}",
++              count(existing, MOVIE), count(existing, VERSION), count(existing, TV_SHOW),
++              count(existing, EPISODE), count(existing, MUSIC_VIDEO));
++    CLog::Log(LOGINFO, "VideoInfoScanner:   unchanged directories skipped: {}",
++              unchangedDirectories);
++    CLog::Log(LOGINFO,
++              "VideoInfoScanner:   not found - movies: {}, tv shows: {}, episodes: {}, music "
++              "videos: {}",
++              count(notFound, MOVIE), count(notFound, TV_SHOW), count(notFound, EPISODE),
++              count(notFound, MUSIC_VIDEO));
++    CLog::Log(LOGINFO,
++              "VideoInfoScanner:   failed - movies: {}, tv shows: {}, episodes: {}, music "
++              "videos: {}",
++              count(failed, MOVIE), count(failed, TV_SHOW), count(failed, EPISODE),
++              count(failed, MUSIC_VIDEO));
++
++    // There can be very many of these on a first scan
++    for (const auto& item : added)
++      CLog::Log(LOGDEBUG, "VideoInfoScanner: Added {} '{}' as '{}'", name(item.type),
++                CURL::GetRedacted(item.path), item.title);
++
++    for (const auto& item : notFound)
++      CLog::Log(LOGINFO, "VideoInfoScanner: Not added {} '{}' as no information was found",
++                name(item.type), CURL::GetRedacted(item.path));
++    for (const auto& item : failed)
++      CLog::Log(LOGINFO, "VideoInfoScanner: Not added {} '{}' as its lookup failed",
++                name(item.type), CURL::GetRedacted(item.path));
++
++    if (auto* eventLog{CServiceBroker::GetEventLog()}; eventLog)
++    {
++      eventLog->Add(std::make_shared<CNotificationEvent>(
++          24145,
++          StringUtils::Format(
++              CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24190), added.size(),
++              existing.size(), unchangedDirectories, notFound.size(), failed.size()),
++          notFound.empty() && failed.empty() ? EventLevel::Basic : EventLevel::Warning));
++    }
++  }
++
+   void CVideoInfoScanner::SkipRelatedDirectories(std::string_view originalDirectory)
+   {
+     std::string directory{originalDirectory};
+diff --git a/xbmc/video/VideoInfoScanner.h b/xbmc/video/VideoInfoScanner.h
+index 3a7d22eba04fb63bcbfa62889ec01f28b9e57b7a..8809931d900629ee39219576e3c0bd562feb9f2e 100644
+--- a/xbmc/video/VideoInfoScanner.h
++++ b/xbmc/video/VideoInfoScanner.h
+@@ -24,6 +24,7 @@
+ #include <set>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ class CAdvancedSettings;
+@@ -376,6 +377,33 @@ typedef struct SScanSettings
+     //! isn't hashed, so that the next scan tries it again.
+     unsigned int m_failedLookups{0};
+ 
++    //! What the scan did, logged once it has finished
++    struct ScanSummary
++    {
++      enum class Type
++      {
++        MOVIE,
++        VERSION, //!< of a movie
++        TV_SHOW,
++        EPISODE,
++        MUSIC_VIDEO
++      };
++
++      struct Item
++      {
++        Type type;
++        std::string path;
++        std::string title; //!< of an item added
++      };
++
++      std::vector<Item> added;
++      std::vector<Item> existing; //!< items in rescanned directories already in the library
++      unsigned int unchangedDirectories{0};
++      std::vector<Item> notFound;
++      std::vector<Item> failed;
++    };
++    ScanSummary m_summary;
++
+     SimilarVideoScanAction m_similarVideoAction{SimilarVideoScanAction::NONE};
+     bool m_ignoreVideoExtras{false};
+ 
+@@ -406,6 +434,15 @@ typedef struct SScanSettings
+      */
+     void NoteListed(const CFileItemList& items);
+ 
++    /*!
++     * \brief Count an item that wasn't added in the summary, and log it as an event
++     * \param[in] type What the item is
++     * \param[in] path Path of the item
++     * \param[in] failed Whether its lookup failed, rather than found nothing
++     */
++    void NotAdded(ScanSummary::Type type, const std::string& path, bool failed);
++    void ReportSummary() const;
++
+     /*!
+      * \brief Remove paths that share missing ancestors with \p directory from the list of paths
+      *        to scan
+diff --git a/xbmc/video/test/TestVideoInfoScanner.cpp b/xbmc/video/test/TestVideoInfoScanner.cpp
+index c3adf932cd3fd67febdb9bb795b2f700dacb4e60..1c5a8d84fa76c41ccf351bc80a1b00c0d2419635 100644
+--- a/xbmc/video/test/TestVideoInfoScanner.cpp
++++ b/xbmc/video/test/TestVideoInfoScanner.cpp
+@@ -19,6 +19,7 @@
+ #include "addons/addoninfo/AddonInfo.h"
+ #include "addons/addoninfo/AddonInfoBuilder.h"
+ #include "addons/addoninfo/AddonType.h"
++#include "events/EventLog.h"
+ #include "filesystem/BlurayDiscCache.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
+@@ -234,6 +235,9 @@ public:
+   using CVideoInfoScanner::EnumerateSeriesFolder;
+   using CVideoInfoScanner::GetMovieIdentifier;
+   using EpisodeResult = CVideoInfoScanner::EpisodeResult;
++  using ScanSummary = CVideoInfoScanner::ScanSummary;
++
++  const ScanSummary& Summary() const { return m_summary; }
+ 
+   CVideoDatabase& Database() { return m_database; }
+ };
+@@ -440,7 +444,10 @@ protected:
+                                                std::chrono::hours{1});
+   }
+ 
+-  void Scan(bool ignoreVideoExtras = false, bool clean = false, const std::string& path = {})
++  //! \return What the scan did
++  TestScanner::ScanSummary Scan(bool ignoreVideoExtras = false,
++                                bool clean = false,
++                                const std::string& path = {})
+   {
+     TestScanner scanner{m_settings, ignoreVideoExtras, clean};
+     if (m_scraperInfo)
+@@ -448,6 +455,7 @@ protected:
+     if (m_similarVideoAction >= 0)
+       scanner.GroupSimilarVideos();
+     scanner.Scan(path.empty() ? m_root : path);
++    return scanner.Summary();
+   }
+ 
+   //! Looks the source's videos up with the test scraper, rather than reading them only from their
+@@ -742,10 +750,14 @@ TEST_F(TestVideoInfoScanner, AMovieAddedToAScannedFolderIsFound)
+   Nfo(m_root, "Second.nfo", "Second");
+   const std::string second{File(m_root, "Second.mkv")};
+   Touch(m_root);
+-  Scan();
++  const auto summary{Scan()};
+ 
+   EXPECT_GT(m_db.GetMovieId(second), 0);
+   EXPECT_EQ(2, CountMovies());
++  ASSERT_EQ(1u, summary.added.size());
++  EXPECT_EQ(TestScanner::ScanSummary::Type::MOVIE, summary.added[0].type);
++  ASSERT_EQ(1u, summary.existing.size());
++  EXPECT_EQ(TestScanner::ScanSummary::Type::MOVIE, summary.existing[0].type);
+ }
+ 
+ TEST_F(TestVideoInfoScanner, AnUnchangedFolderAddsNothingAgain)
+@@ -1557,6 +1569,25 @@ TEST_F(TestVideoInfoScanner, AMovieIsLookedUpWithItsPathsScraperWhenItsNfoNamesA
+   EXPECT_EQ("Film from the path's scraper", m_db.GetSingleValue("SELECT c00 FROM movie"));
+ }
+ 
++// Music videos
++
++TEST_F(TestVideoInfoScanner, AFolderOfAMusicVideoSourceIsNotReportedAsNotFound)
++{
++  ASSERT_TRUE(m_db.ExecuteQuery(
++      m_db.PrepareSQL("UPDATE path SET strContent='musicvideos', useFolderNames=0 WHERE idPath=%i",
++                      m_db.GetPathId(m_root))));
++  const std::string folder{Folder(m_root, "Artist")};
++  File(folder, "Video.nfo", "<musicvideo><title>Video</title><artist>Artist</artist></musicvideo>");
++  File(folder, "Video.mkv");
++
++  const auto summary{Scan()};
++
++  EXPECT_EQ(1, m_db.GetSingleValueInt("SELECT COUNT(*) FROM musicvideo"));
++  ASSERT_EQ(1u, summary.added.size());
++  EXPECT_EQ(TestScanner::ScanSummary::Type::MUSIC_VIDEO, summary.added[0].type);
++  EXPECT_TRUE(summary.notFound.empty());
++}
++
+ // TV shows
+ 
+ namespace
+@@ -1697,10 +1728,14 @@ TEST_F(TestVideoInfoScannerTvShows, AnEpisodeAddedToAScannedSeasonIsFound)
+ 
+   const std::string second{Episode(season, "Show S01E02.mkv")};
+   Touch(season);
+-  Scan();
++  const auto summary{Scan()};
+ 
+   EXPECT_GT(m_db.GetEpisodeId(second, 2, 1), 0);
+   EXPECT_EQ(2, CountEpisodes());
++  ASSERT_EQ(1u, summary.added.size());
++  EXPECT_EQ(TestScanner::ScanSummary::Type::EPISODE, summary.added[0].type);
++  ASSERT_EQ(1u, summary.existing.size());
++  EXPECT_EQ(TestScanner::ScanSummary::Type::EPISODE, summary.existing[0].type);
+ }
+ 
+ TEST_F(TestVideoInfoScannerTvShows, AnUnchangedShowAddsNothingAgain)
+@@ -1710,10 +1745,13 @@ TEST_F(TestVideoInfoScannerTvShows, AnUnchangedShowAddsNothingAgain)
+   Episode(season, "Show S01E02.mkv");
+   Scan();
+ 
+-  Scan();
++  const auto summary{Scan()};
+ 
+   EXPECT_EQ(1, CountShows());
+   EXPECT_EQ(2, CountEpisodes());
++  EXPECT_EQ(1u, summary.unchangedDirectories);
++  EXPECT_TRUE(summary.existing.empty());
++  EXPECT_TRUE(summary.added.empty());
+ }
+ 
+ TEST_F(TestVideoInfoScannerTvShows, AFileOfTwoEpisodesIsTwoEpisodes)
+@@ -1821,9 +1859,16 @@ TEST_F(TestVideoInfoScannerTvShows, AShowWhoseDetailsFailedIsLookedUpAgain)
+   UseTestScraper(ADDON::AddonType::SCRAPER_TVSHOWS);
+   DetailsFail("Show");
+   const std::string episode{Episode(Folder(Folder(m_root, "Show"), "Season 1"), "Show S01E01.mkv")};
+-  Scan();
++  CEventLog* eventLog{CServiceBroker::GetEventLog()};
++  ASSERT_NE(nullptr, eventLog);
++  const size_t warnings{eventLog->Get(EventLevel::Warning).size()};
++  const auto summary{Scan()};
+   ASSERT_EQ(0, CountShows());
+   EXPECT_EQ(0, CountEpisodes());
++  ASSERT_EQ(1u, summary.failed.size());
++  EXPECT_EQ(TestScanner::ScanSummary::Type::TV_SHOW, summary.failed[0].type);
++  EXPECT_TRUE(summary.notFound.empty());
++  EXPECT_EQ(warnings + 1, eventLog->Get(EventLevel::Warning).size());
+ 
+   Details("Show", "<details><title>Show</title></details>");
+   Scan();
