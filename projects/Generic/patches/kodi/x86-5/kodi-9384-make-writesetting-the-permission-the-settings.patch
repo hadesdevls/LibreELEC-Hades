@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Wed, 11 Nov 2026 20:06:26 +0000
+Subject: [PATCH] [JSON-RPC] Make WriteSetting the permission the settings
+ writes have always declared (#29768)
+
+Settings.SetSettingValue, Settings.ResetSettingValue and
+Settings.SetSkinSettingValue declare the permission WriteSetting, and no
+such permission existed. StringToPermission() answered ReadData for any
+name it did not know, so the three writes were gated at the permission
+every client holds. The web server gives an HTTP GET request ReadData
+alone so that only a POST can change anything, and a GET carrying
+Settings.SetSettingValue changed a setting all the same.
+
+WriteSetting is now a permission, held by every client except an HTTP
+GET. StringToPermission() answers nothing for a name it does not know,
+and a method declaring one fails to load, so the schema and the
+permissions cannot drift apart silently again.
+
+An HTTP GET or JSONP client that writes settings has to send a POST,
+like every other write.
+
+JSONRPC.Permission answers with every permission, WriteSetting among them,
+and its schema stopped at ControlPVR.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 90f4f0683dccbf395075502610106cd28585026e)
+---
+ xbmc/interfaces/json-rpc/JSONRPCUtils.h       | 25 ++++++++---
+ .../json-rpc/JSONServiceDescription.cpp       | 24 +++++++++-
+ xbmc/interfaces/json-rpc/schema/methods.json  |  4 ++
+ .../json-rpc/test/TestJSONRPCPermission.cpp   | 44 ++++++++++++++-----
+ 4 files changed, 77 insertions(+), 20 deletions(-)
+
+diff --git a/xbmc/interfaces/json-rpc/JSONRPCUtils.h b/xbmc/interfaces/json-rpc/JSONRPCUtils.h
+index 12945a7ed6d56dcfe405289c4ef032b1bb2edc15..ea9f20f6f0a4720698f7d791f7baa35a22399298 100644
+--- a/xbmc/interfaces/json-rpc/JSONRPCUtils.h
++++ b/xbmc/interfaces/json-rpc/JSONRPCUtils.h
+@@ -15,6 +15,7 @@
+ #include <array>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ 
+ class CFileItem;
+@@ -141,16 +142,19 @@ enum OperationPermission
+   ControlGUI = 0x200,
+   ManageAddon = 0x400,
+   ExecuteAddon = 0x800,
+-  ControlPVR = 0x1000
++  ControlPVR = 0x1000,
++  WriteSetting = 0x2000
+ };
+ 
+ const int OPERATION_PERMISSION_ALL =
+     (ReadData | ControlPlayback | ControlNotify | ControlPower | UpdateData | RemoveData |
+-     Navigate | WriteFile | ControlSystem | ControlGUI | ManageAddon | ExecuteAddon | ControlPVR);
++     Navigate | WriteFile | ControlSystem | ControlGUI | ManageAddon | ExecuteAddon | ControlPVR |
++     WriteSetting);
+ 
+ const int OPERATION_PERMISSION_NOTIFICATION =
+     (ControlPlayback | ControlNotify | ControlPower | UpdateData | RemoveData | Navigate |
+-     WriteFile | ControlSystem | ControlGUI | ManageAddon | ExecuteAddon | ControlPVR);
++     WriteFile | ControlSystem | ControlGUI | ManageAddon | ExecuteAddon | ControlPVR |
++     WriteSetting);
+ 
+ /*!
+  \brief Returns a string representation for the
+@@ -188,19 +192,24 @@ inline const char* PermissionToString(const OperationPermission& permission)
+       return "ExecuteAddon";
+     case ControlPVR:
+       return "ControlPVR";
++    case WriteSetting:
++      return "WriteSetting";
+     default:
+       return "Unknown";
+     }
+   }
+ 
+   /*!
+-    \brief Returns a OperationPermission value for the given
++    \brief Returns the OperationPermission value for the given
+     string representation
+     \param permission String representation of the OperationPermission
+-    \return OperationPermission value of the given string representation
++    \return OperationPermission value of the given string representation, or
++    nothing for a string that is not the name of a permission
+     */
+-  inline OperationPermission StringToPermission(const std::string& permission)
++  inline std::optional<OperationPermission> StringToPermission(const std::string& permission)
+   {
++    if (permission.compare("ReadData") == 0)
++      return ReadData;
+     if (permission.compare("ControlPlayback") == 0)
+       return ControlPlayback;
+     if (permission.compare("ControlNotify") == 0)
+@@ -225,8 +234,10 @@ inline const char* PermissionToString(const OperationPermission& permission)
+       return ExecuteAddon;
+     if (permission.compare("ControlPVR") == 0)
+       return ControlPVR;
++    if (permission.compare("WriteSetting") == 0)
++      return WriteSetting;
+ 
+-    return ReadData;
++    return std::nullopt;
+   }
+ 
+   class CJSONRPCUtils
+diff --git a/xbmc/interfaces/json-rpc/JSONServiceDescription.cpp b/xbmc/interfaces/json-rpc/JSONServiceDescription.cpp
+index 755be7f0386e5af68863d82c01313a4da91ba67f..f63ae12b50a4f23a183f4fbdb30ee9f0668b5dbd 100644
+--- a/xbmc/interfaces/json-rpc/JSONServiceDescription.cpp
++++ b/xbmc/interfaces/json-rpc/JSONServiceDescription.cpp
+@@ -1321,12 +1321,32 @@ bool JsonRpcMethod::Parse(const CVariant &value)
+   {
+     int permissions = 0;
+     for (unsigned int index = 0; index < value["permission"].size(); index++)
+-      permissions |= StringToPermission(value["permission"][index].asString());
++    {
++      const auto parsed = StringToPermission(value["permission"][index].asString());
++      if (!parsed)
++      {
++        CLog::Log(LOGERROR, "JSONRPC: Unknown permission \"{}\" in method \"{}\"",
++                  value["permission"][index].asString(), name);
++        return false;
++      }
++      permissions |= *parsed;
++    }
+ 
+     permission = (OperationPermission)permissions;
+   }
++  else if (value.isMember("permission"))
++  {
++    const auto parsed = StringToPermission(value["permission"].asString());
++    if (!parsed)
++    {
++      CLog::Log(LOGERROR, "JSONRPC: Unknown permission \"{}\" in method \"{}\"",
++                value["permission"].asString(), name);
++      return false;
++    }
++    permission = *parsed;
++  }
+   else
+-    permission = StringToPermission(value.isMember("permission") ? value["permission"].asString() : "");
++    permission = ReadData;
+ 
+   description = GetString(value["description"], "");
+ 
+diff --git a/xbmc/interfaces/json-rpc/schema/methods.json b/xbmc/interfaces/json-rpc/schema/methods.json
+index c120a7c0a07119ef463006bac5b4947c995257b0..9f0c34175b44dcd1437bc562735a52cf9a45df8f 100644
+--- a/xbmc/interfaces/json-rpc/schema/methods.json
++++ b/xbmc/interfaces/json-rpc/schema/methods.json
+@@ -149,6 +149,10 @@
+         "ControlPVR": {
+           "type": "boolean",
+           "required": true
++        },
++        "WriteSetting": {
++          "type": "boolean",
++          "required": true
+         }
+       }
+     }
+diff --git a/xbmc/interfaces/json-rpc/test/TestJSONRPCPermission.cpp b/xbmc/interfaces/json-rpc/test/TestJSONRPCPermission.cpp
+index 5107f3394fa43d7ec5b43a0d4d7125cbe55ca396..a8e64ea417407c6f9558365a17ba3c91ffe9e142 100644
+--- a/xbmc/interfaces/json-rpc/test/TestJSONRPCPermission.cpp
++++ b/xbmc/interfaces/json-rpc/test/TestJSONRPCPermission.cpp
+@@ -6,9 +6,13 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "ServiceDescription.h"
+ #include "interfaces/json-rpc/JSONRPCUtils.h"
++#include "utils/JSONVariantParser.h"
++#include "utils/Variant.h"
+ 
+ #include <array>
++#include <string>
+ #include <string_view>
+ 
+ #include <gtest/gtest.h>
+@@ -17,9 +21,10 @@ using namespace JSONRPC;
+ 
+ namespace
+ {
+-constexpr std::array<OperationPermission, 13> PERMISSIONS{
+-    ReadData,  ControlPlayback, ControlNotify, ControlPower, UpdateData,   RemoveData, Navigate,
+-    WriteFile, ControlSystem,   ControlGUI,    ManageAddon,  ExecuteAddon, ControlPVR};
++constexpr std::array<OperationPermission, 14> PERMISSIONS{
++    ReadData,    ControlPlayback, ControlNotify, ControlPower,  UpdateData,
++    RemoveData,  Navigate,        WriteFile,     ControlSystem, ControlGUI,
++    ManageAddon, ExecuteAddon,    ControlPVR,    WriteSetting};
+ } // namespace
+ 
+ TEST(TestJSONRPCPermission, EveryPermissionHasAName)
+@@ -37,20 +42,20 @@ TEST(TestJSONRPCPermission, NameRoundTripsBackToTheSamePermission)
+   }
+ }
+ 
+-//! \brief StringToPermission has no failure signal - anything it does not recognise reads as
+-//! ReadData, so a misspelled permission in a schema silently becomes the least privileged one
+-TEST(TestJSONRPCPermission, UnrecognisedNameFallsBackToReadData)
++//! \brief A name that is not a permission must not read as one, or a misspelled permission in
++//! a schema would silently gate its method at whatever the fallback was
++TEST(TestJSONRPCPermission, UnrecognisedNameIsRefused)
+ {
+-  EXPECT_EQ(ReadData, StringToPermission("NoSuchPermission"));
+-  EXPECT_EQ(ReadData, StringToPermission(""));
+-  EXPECT_EQ(ReadData, StringToPermission("Unknown"));
+-  EXPECT_EQ(ReadData, StringToPermission("controlpvr")) << "matching is case sensitive";
++  EXPECT_FALSE(StringToPermission("NoSuchPermission").has_value());
++  EXPECT_FALSE(StringToPermission("").has_value());
++  EXPECT_FALSE(StringToPermission("Unknown").has_value());
++  EXPECT_FALSE(StringToPermission("controlpvr").has_value()) << "matching is case sensitive";
+ }
+ 
+ TEST(TestJSONRPCPermission, UnknownValueHasNoName)
+ {
+   EXPECT_STREQ("Unknown", PermissionToString(static_cast<OperationPermission>(0)));
+-  EXPECT_STREQ("Unknown", PermissionToString(static_cast<OperationPermission>(0x2000)));
++  EXPECT_STREQ("Unknown", PermissionToString(static_cast<OperationPermission>(0x4000)));
+ }
+ 
+ TEST(TestJSONRPCPermission, AllCoversEveryPermission)
+@@ -68,3 +73,20 @@ TEST(TestJSONRPCPermission, NotificationPermissionIsAllButReadData)
+ {
+   EXPECT_EQ(OPERATION_PERMISSION_ALL & ~ReadData, OPERATION_PERMISSION_NOTIFICATION);
+ }
++
++TEST(TestJSONRPCPermission, ThePermissionMethodDeclaresEveryPermission)
++{
++  CVariant declared;
++  for (const char* const entry : JSONRPC_SERVICE_METHODS)
++  {
++    // Each entry is one method without its enclosing braces
++    CVariant method;
++    if (CJSONVariantParser::Parse("{" + std::string(entry) + "}", method) &&
++        method.isMember("JSONRPC.Permission"))
++      declared = method["JSONRPC.Permission"]["returns"]["properties"];
++  }
++
++  for (const auto permission : PERMISSIONS)
++    EXPECT_TRUE(declared.isMember(PermissionToString(permission)))
++        << PermissionToString(permission);
++}
