@@ -10,7 +10,9 @@ Variables.xml has (HadesSumTodoVar) is in the table TODO with the same string, a
 every sentence of HadesSumSubVar, also those Estuary chooses by the argument of the code (second_view,
 hdr10plus_not_dv), is what Check this setup says for that code and argument, and a code that is not "as intended" is
 never said as "as intended" (LibreELEC-settings-9440); the words that are Kodi's own strings ($LOCALIZE) are said with
-them, those of a connection that brings less than the video needs (LibreELEC-settings-9920); Estuary's sentence of what to do for HDR played as SDR
+them, those of a connection that brings less than the video needs (LibreELEC-settings-9920), and those of an HDR10+
+video that goes out as HDR10, its heading too (LibreELEC-settings-9942); every heading of HadesSumHeadVar is that of
+the page; Estuary's sentence of what to do for HDR played as SDR
 (#52597) names Settings > System > HDR, where the setting is, in every language of the skin.
 Prints ok:/FAIL: lines and ALL PASSED last."""
 import glob
@@ -68,10 +70,16 @@ for code, sid in todos:
     check(hc.TODO.get(code) == int(sid), f'what to do, {code}: TODO has string {hc.TODO.get(code)}, Variables.xml {sid}')
 # ... and what is said with Kodi's own strings
 own = re.findall(r'Property\(hades\.sum\.(code|todo)\),(\w+)\)">\$LOCALIZE\[(\d+)\]', variables)
-check(len(own) >= 2, f'the codes that are said with the strings of Kodi ({len(own)})')
+check(len(own) >= 4, f'the codes that are said with the strings of Kodi ({len(own)})')
 for prop, code, sid in own:
     table = getattr(hc, 'SUM_KODI' if prop == 'code' else 'TODO_KODI', {})
     check(table.get(code) == int(sid), f"{prop} {code}, Kodi's own words: string {table.get(code)}, Variables.xml {sid}")
+# (3.0) ... and every heading, which the page chooses by hades.sum.head
+heads = re.findall(r'Property\(hades\.sum\.head\),(\w+)\)">\$(ADDON|LOCALIZE)\[(?:skin\.estuary )?(\d+)\]', variables)
+check(len(heads) >= 10 and ('hdr10plus_hdr10', 'LOCALIZE', '66634') in heads, f'the headings of the page ({len(heads)})')
+for code, whose, sid in heads:
+    top = hc.picture_lines('hdr10', {'hades.sum.head': code}, None)[0]
+    check(top == [('e' if whose == 'ADDON' else 'k', int(sid))], f'heading {code}: string {sid}, as the page ({top})')
 
 
 def said(code, arg):
@@ -94,6 +102,11 @@ info = {'hades.sum.head': 'hdr10', 'hades.sum.code': 'source_slow', 'hades.sum.a
 s = [part for line in hc.picture_lines('hdr10', info, None) for part in line]
 check([part for part in s if part[0] == 'k'] == [('k', 66140), ('k', 66141)] and ('e', hc.SUM['ok']) not in s,
       f'source_slow: the connection brings less than the video needs, and what to do ({s})')
+info = {'hades.sum.head': 'hdr10plus_hdr10', 'hades.sum.code': 'hdr10plus_not_sent', 'hades.sum.arg': 'display',
+        'hades.sum.todo': 'hdr10plusdv'}
+s = hc.picture_lines('hdr10', info, None)
+check(s[:2] == [[('k', 66634)], [('k', 66635), ('t', ' '), ('k', 66640)]],
+      f'an HDR10+ video that goes out as HDR10: the heading, why, and what to do, each with its own full stop ({s})')
 s = said('', '')
 check(('e', hc.SUM['ok']) in s, 'nothing to say: "as intended", as before')
 info = {'hades.sum.head': 'hdr_lost', 'hades.sum.code': 'hdr_not_sent', 'hades.sum.arg': 'noprop',

@@ -460,6 +460,7 @@ struct CWinSystemGbm
 {
   CHDR10PlusOutput m_hdr10Plus;
   bool m_hdr10PlusInVideo = true, native = false, expected = false;
+  int m_hdr10PlusVersion = -1;
   unsigned int m_hdr10PlusTold = 1, visits = 0;
   std::shared_ptr<CDRMAtomic> m_DRM = std::make_shared<EndDrm>();
   struct { uint64_t next = 0; } m_frameLight;

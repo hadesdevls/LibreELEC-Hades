@@ -249,6 +249,49 @@ int main()
     h.signal = "pq";
     h.source = "hdr10";
     expect(Notes(h).empty(), "an HDR10 video: nothing said of HDR10+");
+    // Hades (3.0, issue #56): an HDR10+ video that goes out as HDR10: the heading says so, never "HDR10+", with why, and
+    // with the setting that would carry the data of its scenes where there is one
+    SummaryInput n;
+    n.video = true;
+    n.source = "hdr10plus";
+    n.signal = "pq";
+    n.rateFit = "exact";
+    n.hdr10PlusAsDv = "off";
+    expect(HeadCode(n) == "hdr10plus" && Notes(n).empty(),
+           "HDR10+ on its way out, or with no reason known: as before");
+    const auto sent = [](const SummaryInput& in, const char* arg, const char* todo)
+    {
+      const std::vector<Note> notes = Notes(in);
+      return HeadCode(in) == "hdr10plus_hdr10" && notes.size() == 1 && notes[0].code == "hdr10plus_not_sent" &&
+             notes[0].arg == arg && notes[0].todo == todo && notes[0].severity == Severity::NOTE &&
+             Decide(in).state == Severity::NOTE && Decide(in).code == "hdr10plus_not_sent";
+    };
+    for (const char* why : {"display", "driver", "displayport", "layout", "version"})
+    {
+      n.hdr10PlusNotSent = why;
+      n.dvReachable = n.hdr10PlusDpOffered = false;
+      expect(sent(n, why, ""), std::string("HDR10+ sent as HDR10, ") + why + ": said, with nothing to do here");
+      n.hdr10PlusDpOffered = true;
+      const bool dp = n.hdr10PlusNotSent == "displayport";
+      expect(sent(n, why, dp ? "hdr10plusdp" : ""), "... HDR10+ over DisplayPort only where that is what keeps it");
+      n.dvReachable = true;
+      const bool layout = n.hdr10PlusNotSent == "layout";
+      expect(sent(n, why, layout ? "" : "hdr10plusdv"),
+             "... and Dolby Vision first, where the display takes it, but not in 3D");
+      n.hdr10PlusAsDv = "choice";
+      const std::vector<Note> notes = Notes(n);
+      expect(notes.size() == 2 && notes[0].code == "hdr10plus_not_dv" && notes[1].code == "hdr10plus_not_sent" &&
+                 notes[1].todo == (dp ? "hdr10plusdp" : ""),
+             "... not where another output was chosen for the video, which is said first");
+      n.hdr10PlusAsDv = "off";
+    }
+    n.signal = "hdr10plus";
+    expect(HeadCode(n) == "hdr10plus" && Notes(n).empty(), "HDR10+ sent as HDR10+: the heading and nothing to say");
+    n.signal = "dv";
+    expect(HeadCode(n) == "dv" && Notes(n).empty(), "... and sent as Dolby Vision");
+    n.signal = "pq";
+    n.source = "hdr10";
+    expect(HeadCode(n) == "hdr10" && Notes(n).empty(), "... and an HDR10 video is HDR10");
     // a Dolby Vision video on a display that takes HDR10+ and no Dolby Vision, sent as HDR10+: the page says that the
     // display offers no Dolby Vision (as before)
     SummaryInput d;

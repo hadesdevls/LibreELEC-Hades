@@ -72,6 +72,31 @@ static void TestVersion()
       CHECK(step == (want ? CHDR10PlusOutput::Step::SEND : CHDR10PlusOutput::Step::NOTHING),
             "V2 Next() for version %d to %d", pv, rv);
     }
+  // (3.0) why the metadata of a video do not go out: every case, and nothing said exactly where Next() sends them
+  for (int bits = 0; bits < 32; ++bits)
+    for (int pv = 0; pv < 4; ++pv)
+      for (int rv = 0; rv < 4; ++rv)
+      {
+        const bool declares = bits & 1, property = bits & 2, refused = bits & 4, asked = bits & 8, layout = bits & 16;
+        const std::string why =
+            CHDR10PlusOutput::NotSentWhy(declares, property, refused, property && asked, layout, pv, rv);
+        const std::string want = !declares              ? "display"
+                                 : !property || refused ? "driver"
+                                 : !asked               ? "displayport"
+                                 : layout               ? "layout"
+                                 : pv > (rv < 1 ? rv : 1) ? "version"
+                                                          : "";
+        CHECK(why == want, "V4 case %d, version %d to %d: %s, not %s", bits, pv, rv, why.c_str(), want.c_str());
+        CHDR10PlusOutput out;
+        CHDR10PlusOutput::Output o;
+        o.pq = true;
+        o.display = declares;
+        o.driver = property && asked;
+        o.receiverVersion = rv;
+        if (!refused && !layout)
+          CHECK((out.Next(o, MakePayload(pv, 2)) == CHDR10PlusOutput::Step::SEND) == why.empty(),
+                "V5 case %d, version %d to %d: sent and explained, or neither", bits, pv, rv);
+      }
   // a payload that was queued and then one of a version the display does not take: taken away
   CHDR10PlusOutput out;
   CHDR10PlusOutput::Output o;

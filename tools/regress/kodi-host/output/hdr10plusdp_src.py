@@ -54,12 +54,15 @@ need('  m_hdr10PlusDpOn = -1;\n' in body(ws, 'bool CWinSystemGbm::DVNewVideo()')
 for name in ('int CWinSystemGbm::HDR10PlusOutputVersion() const', 'void CWinSystemGbm::SetHDR10Plus(',
              'CHDRCapabilities CWinSystemGbm::GetDisplayHDRCapabilities() const'):
     need('HDR10PlusSends(*connector)' in body(ws, name), 'asks whether the connector sends it: ' + name.split('::')[1])
-# the property by itself: what takes a packet away, what reads back what is sent, and the slots of amdgpu
+# the property by itself: what takes a packet away, what reads back what is sent, the slots of amdgpu, and the reason that
+# the player information gives, which asks for both
 alone = {name: len(re.findall(r'SupportsProperty\(CHDR10PlusOutput::PROPERTY\)', body(ws, name))) for name in
          ('void CWinSystemGbm::ResetHDR10Plus()', 'std::optional<std::array<uint8_t, 27>> CWinSystemGbm::HDR10PlusSent()',
-          'void CWinSystemGbm::HDR10PlusCommitted()', 'bool CWinSystemGbm::HDR10PlusSends(')}
+          'void CWinSystemGbm::HDR10PlusCommitted()', 'bool CWinSystemGbm::HDR10PlusSends(',
+          'std::string CWinSystemGbm::HDR10PlusNotSentWhy() const')}
 need(all(n == 1 for n in alone.values()) and
-     len(re.findall(r'SupportsProperty\(CHDR10PlusOutput::PROPERTY\)', ws)) == 9 and
+     len(re.findall(r'SupportsProperty\(CHDR10PlusOutput::PROPERTY\)', ws)) == 10 and
+     'HDR10PlusSends(*connector)' in body(ws, 'std::string CWinSystemGbm::HDR10PlusNotSentWhy() const') and
      'SupportsProperty(CHDR10PlusOutput::PROPERTY)' not in gc, 'nothing else goes by the property alone')
 modes = [ws[max(0, m.start() - 90):m.start()] for m in re.finditer(r'CDVPlusModeStart::NeededFor\(', ws)] + \
         [gc[max(0, m.start() - 90):m.start()] for m in re.finditer(r'CDVPlusModeStart::NeededFor\(', gc)]
