@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:06:42 +0000
+Subject: [PATCH] [Hades][Audio] Save the last choice of the equalizer, never
+ an older
+
+Two changes in a row can be two jobs, and the first one could end last:
+the old choice stayed on the disk. CSaveNewest keeps what each file has
+to say; whoever saves takes what is wanted at that moment, one at a
+time. The dialog and what comes next go through the same one.
+
+An output can have an equalizer of its own, so there can be several
+files to save: Write() saves what each of them wants, and one that fails
+does not leave the others out. It does so before another user comes in
+too.
+---
+ xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp   |  38 +++++++
+ xbmc/cores/AudioEngine/Utils/AEPeqStore.h     |  34 ++++++
+ .../AudioEngine/Utils/test/TestAEPeqStore.cpp | 103 ++++++++++++++++++
+ xbmc/settings/HadesEqualizer.cpp              |  15 ++-
+ 4 files changed, 188 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
+index bbbd71c8f2db573e4411bee281552896b4b2019c..e397d1553299daa86ff33818fbee775db1ed23bb 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
+@@ -135,6 +135,44 @@ bool SaveChoice(const std::string& file, const Choice& choice)
+   return false;
+ }
+ 
++void CSaveNewest::Want(const std::string& file, Choice choice)
++{
++  const std::lock_guard lock(m_lock);
++  m_wanted.insert_or_assign(file, Wanted{std::move(choice), ++m_turn});
++}
++
++bool CSaveNewest::Write(const std::string& file)
++{
++  const std::lock_guard one(m_writing);
++  std::unique_lock lock(m_lock);
++  const auto found = m_wanted.find(file);
++  if (found == m_wanted.end())
++    return true;
++  const Wanted wanted = found->second;
++  lock.unlock();
++  if (!m_save(file, wanted.choice))
++    return false;
++  lock.lock();
++  // (a newer one that came meanwhile is still to be saved)
++  if (const auto now = m_wanted.find(file); now != m_wanted.end() && now->second.turn == wanted.turn)
++    m_wanted.erase(now);
++  return true;
++}
++
++bool CSaveNewest::Write()
++{
++  std::vector<std::string> files;
++  {
++    const std::lock_guard lock(m_lock);
++    for (const auto& [file, wanted] : m_wanted)
++      files.push_back(file);
++  }
++  bool all = true;
++  for (const auto& file : files)
++    all = Write(file) && all;
++  return all;
++}
++
+ std::string OwnFile(const std::string& file, const std::string& key)
+ {
+   return key.empty() ? file : file.substr(0, file.rfind('.')) + '-' + key + ".txt";
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqStore.h b/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
+index 6e336e1021e49c884c9857d8b0583b8c65c8cd86..477f4fd748e1add74f7be93aba9d2fe3add39fa8 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
+@@ -10,7 +10,12 @@
+ 
+ #include "AEPeqControl.h"
+ 
++#include <cstdint>
++#include <functional>
++#include <map>
++#include <mutex>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace AE::PEQ
+@@ -30,6 +35,35 @@ struct Saved
+ // A damaged one is kept with another name. No filters means no file.
+ [[nodiscard]] bool SaveChoice(const std::string& file, const Choice& choice);
+ 
++// What each file is to say, of the last one who asked. Whoever saves takes what
++// is wanted at that moment, and there is one at a time: of two changes in a row,
++// the old one is never what stays. The threads that save can be any.
++class CSaveNewest
++{
++public:
++  using Save = std::function<bool(const std::string&, const Choice&)>;
++  explicit CSaveNewest(Save save = SaveChoice) : m_save(std::move(save)) {}
++
++  void Want(const std::string& file, Choice choice);
++  // Until it is on the disk. True: the file says what was wanted last, also if
++  // somebody else saved it. What fails is still wanted.
++  [[nodiscard]] bool Write(const std::string& file);
++  // The same for every file that has something to say.
++  [[nodiscard]] bool Write();
++
++private:
++  struct Wanted
++  {
++    Choice choice;
++    uint64_t turn;
++  };
++  const Save m_save;
++  std::mutex m_lock; // of m_wanted, for a moment
++  std::mutex m_writing; // one file at a time, for as long as the disk takes
++  std::map<std::string, Wanted> m_wanted;
++  uint64_t m_turn{0};
++};
++
+ // An output that has its own has another file beside that one, by its key. No key:
+ // the same file.
+ [[nodiscard]] std::string OwnFile(const std::string& file, const std::string& key);
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp
+index f0d58eb582671f6b7456dedac8bcba41f6987acc..bad02239c5c7d7a08f95672e8c0b2993d0c2eeee 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp
+@@ -9,10 +9,14 @@
+ #include "cores/AudioEngine/Utils/AEPeqStore.h"
+ 
+ #if defined(TARGET_LINUX)
++#include <atomic>
++#include <chrono>
+ #include <filesystem>
+ #include <fstream>
+ #include <iterator>
+ #include <string>
++#include <thread>
++#include <vector>
+ 
+ #include <gtest/gtest.h>
+ #include <stdlib.h>
+@@ -162,6 +166,105 @@ TEST_F(TestAEPeqStore, AFailureLeavesTheLastFile)
+   EXPECT_EQ(good, Bytes(file));
+ }
+ 
++TEST_F(TestAEPeqStore, TheLastOneThatWasAskedForStays)
++{
++  std::atomic<int> saves{0};
++  CSaveNewest newest(
++      [&saves](const std::string& path, const Choice& choice)
++      {
++        ++saves;
++        return SaveChoice(path, choice);
++      });
++  EXPECT_TRUE(newest.Write(file));
++  EXPECT_EQ(0, saves);
++  // Two changes in a row, whose saves come afterwards, in any order.
++  newest.Want(file, Chosen("Preamp: -6 dB"));
++  newest.Want(file, Chosen("Preamp: -9 dB"));
++  EXPECT_TRUE(newest.Write(file));
++  EXPECT_TRUE(newest.Write(file));
++  EXPECT_EQ(1, saves);
++  EXPECT_EQ("Preamp: -9 dB", LoadChoice(file).choice.filters->text);
++  // The file of another user is another one.
++  const auto other = (folder / "other.txt").string();
++  newest.Want(other, Chosen("Preamp: -3 dB"));
++  newest.Want(file, Chosen("Preamp: -9 dB", false));
++  EXPECT_TRUE(newest.Write(other));
++  EXPECT_EQ("Preamp: -3 dB", LoadChoice(other).choice.filters->text);
++  EXPECT_TRUE(LoadChoice(file).choice.on);
++  EXPECT_TRUE(newest.Write(file));
++  EXPECT_FALSE(LoadChoice(file).choice.on);
++}
++
++TEST_F(TestAEPeqStore, OneThatComesWhileAnotherIsSavedIsSavedAfterIt)
++{
++  std::atomic<bool> writing{false}, go{false}, two{false};
++  std::atomic<int> inside{0};
++  CSaveNewest newest(
++      [&](const std::string& path, const Choice& choice)
++      {
++        two = two || ++inside > 1;
++        writing = true;
++        while (!go)
++          std::this_thread::yield();
++        const bool done = SaveChoice(path, choice);
++        --inside;
++        return done;
++      });
++  newest.Want(file, Chosen("Preamp: -6 dB"));
++  std::thread first([&] { EXPECT_TRUE(newest.Write(file)); });
++  while (!writing)
++    std::this_thread::yield();
++  newest.Want(file, Chosen("Preamp: -9 dB"));
++  std::atomic<int> started{0};
++  std::vector<std::thread> more;
++  for (int i = 0; i < 3; ++i)
++    more.emplace_back(
++        [&]
++        {
++          ++started;
++          EXPECT_TRUE(newest.Write(file));
++        });
++  while (started < 3)
++    std::this_thread::yield();
++  std::this_thread::sleep_for(std::chrono::milliseconds(50));
++  go = true;
++  first.join();
++  for (auto& thread : more)
++    thread.join();
++  EXPECT_FALSE(two);
++  EXPECT_EQ("Preamp: -9 dB", LoadChoice(file).choice.filters->text);
++}
++
++TEST_F(TestAEPeqStore, WhatWasNotSavedIsStillWanted)
++{
++  bool room = false;
++  CSaveNewest newest([&room](const std::string& path, const Choice& choice)
++                     { return room && SaveChoice(path, choice); });
++  newest.Want(file, Chosen("Preamp: -6 dB"));
++  EXPECT_FALSE(newest.Write(file));
++  room = true;
++  EXPECT_TRUE(newest.Write(file));
++  ASSERT_TRUE(LoadChoice(file).choice.filters);
++  EXPECT_EQ("Preamp: -6 dB", LoadChoice(file).choice.filters->text);
++}
++
++TEST_F(TestAEPeqStore, WhatEveryOutputHasToSayIsSavedAtOnce)
++{
++  CSaveNewest newest;
++  EXPECT_TRUE(newest.Write());
++  const auto tv = OwnFile(file, "0123456789abcdef");
++  newest.Want(file, Chosen("Preamp: -6 dB"));
++  newest.Want(tv, Chosen("Preamp: -9 dB"));
++  EXPECT_TRUE(newest.Write());
++  EXPECT_EQ("Preamp: -6 dB", LoadChoice(file).choice.filters->text);
++  EXPECT_EQ("Preamp: -9 dB", LoadChoice(tv).choice.filters->text);
++  // One that cannot be saved does not leave the others out, and is said.
++  newest.Want((folder / "away" / "other.txt").string(), Chosen("Preamp: -3 dB"));
++  newest.Want(tv, {});
++  EXPECT_FALSE(newest.Write());
++  EXPECT_FALSE(fs::exists(tv));
++}
++
+ TEST_F(TestAEPeqStore, EachOutputHasItsFile)
+ {
+   const std::string tv = "0123456789abcdef", phones = "fedcba9876543210";
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index 57bb2100f82f1fc66543ca90bc6cb1a60917de1e..b0e33525df25d4b39d60db7454a605c4dc782b29 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -35,7 +35,9 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <memory>
++#include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace AE::PEQ
+@@ -98,6 +100,11 @@ std::string File(const std::string& whose)
+ #endif
+ }
+ 
++#if defined(TARGET_LINUX)
++// The dialog waits for its save and the page of a phone does not: both are here.
++CSaveNewest g_saves;
++#endif
++
+ struct Dialog
+ {
+   std::shared_ptr<const std::string> session;
+@@ -191,8 +198,9 @@ struct Dialog
+     const auto file = File(change.whose);
+     auto done = std::make_shared<bool>(false);
+ #if defined(TARGET_LINUX)
+-    CGUIDialogBusy::WaitDetached([path = file, choice = change.choice, done](const std::atomic<bool>&)
+-                                 { *done = SaveChoice(path, choice); },
++    g_saves.Want(file, change.choice);
++    CGUIDialogBusy::WaitDetached([path = file, done](const std::atomic<bool>&)
++                                 { *done = g_saves.Write(path); },
+                                  100, false);
+ #endif
+     if (!*done)
+@@ -320,6 +328,9 @@ void EnterProfile()
+   if (!control)
+     return;
+   const auto session = control->Get().session;
++  // (what this user chose a moment before signing out may still be on its way)
++  if (!g_saves.Write())
++    CLog::Log(LOGWARNING, "PCM equalizer: the last change cannot be saved");
+   const auto file = File({});
+   auto saved = LoadChoice(file);
+   std::vector<std::string> damaged;
