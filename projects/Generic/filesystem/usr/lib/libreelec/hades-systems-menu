@@ -1,0 +1,474 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+"""The menu of the systems of this computer: LibreELEC Hades, the other systems that a person allowed, and the start
+menu that there always was. GRUB shows it when the computer starts this disk; the one that is chosen starts.
+
+usage: hades-systems-menu on --storage <UUID> --default <hades or NNNN> [--system NNNN=<name>]... [--windows NNNN]
+       hades-systems-menu off
+       hades-systems-menu text on|off
+       hades-systems-menu status
+
+Nothing here changes the boot order of the computer, makes an entry in its firmware or touches another disk: the menu
+is there where the computer already starts this disk first. Another system is started the way a power-on starts it:
+GRUB asks the firmware for its entry for the next start (BootNext, one start only) and restarts the computer. The
+loader of another system is never started from here.
+
+It is off until a person turns it on, and then the boot partition gets
+  EFI/BOOT/hades-systems/menu.cfg            the entries
+  EFI/BOOT/hades-systems/<mode>/<n>.png      the names, drawn, light and dark (<n>-on.png), for each screen that the
+                                             theme of the boot menu has a folder for (GRUB writes with fonts of one bit
+                                             per pixel). Without them GRUB writes the names itself.
+  a block of lines in EFI/BOOT/grub.cfg, before its first entry, which shows that menu where the file is there.
+"off" takes the three away: grub.cfg is byte for byte the one of before. The entries of grub.cfg are not touched, and
+what goes wrong with the menu of the systems leaves the start menu that there always was: no file, a file that GRUB
+cannot read, a name that cannot be drawn.
+
+"text on" leaves the file EFI/BOOT/hades-text, with which the menus are written by the console of the firmware, on
+every screen of the computer (theme.cfg), for one where the drawn menu is not seen; "text off" takes it away.
+
+The names come from the firmware, where any system can write: they are cut down to letters, digits, blanks and . - _ ( )
+and to 40 characters, and what is left cannot be anything but a name in the menu of GRUB. A name with nothing left is
+"Other system NNNN".
+
+The boot partition is $HADES_FLASH (or /flash), which the caller makes writable. Every file is written next to its
+place, through to the disk, read back, and renamed: a power cut leaves the menu of before or the new one. What is so
+is said in lines "systems=on" or "systems=off" and, of status, "text=on" or "off", "grub=yes" or "no" (whether the boot
+loader of this disk can start another system), "default=" and a "system=NNNN|<name>" for each. "error=<reason>" and exit
+status 1 where it could not be done, and then nothing was changed that is seen at a start.
+"""
+import os
+import re
+import shutil
+import sys
+
+FLASH = os.environ.get('HADES_FLASH', '/flash')
+FONT = os.environ.get('HADES_MENU_FONT', '/usr/share/grub/hades-names/Jost.ttf')
+BOOT = os.path.join(FLASH, 'EFI', 'BOOT')
+MENU = os.path.join(BOOT, 'grub.cfg')
+THEME = os.path.join(BOOT, 'hades')
+FOLDER = os.path.join(BOOT, 'hades-systems')
+TEXT = os.path.join(BOOT, 'hades-text')
+MOST = 8  # the systems that a person can allow (hades-boot-allowed)
+
+BEGIN = '# hades-systems-begin'
+END = '# hades-systems-end'
+# The lines that grub.cfg gets. They are always these, whatever the menu says, so that what reads grub.cfg can know them
+# (internal-disks, the installers). The variables of GRUB that the other file needs are given to it by name: a file that
+# "configfile" shows has only those. hades_menu is set by the entries of that menu, for the start menu that they go to:
+# "run", its default entry at once; "all", its entries, waiting for a person who asked for them.
+# (Not in the start that follows an update, which has its own lines: timeout_style="hidden".)
+BLOCK = [
+    BEGIN,
+    '# The menu of the systems of this computer, where it is turned on (usr/lib/libreelec/hades-systems-menu)',
+    'if [ "${hades_menu}" = "run" ]; then',
+    '\tset timeout=0',
+    'elif [ "${hades_menu}" = "all" ]; then',
+    '\tunset timeout',
+    'elif [ "${timeout_style}" != "hidden" ]; then',
+    '\tif [ -f "${prefix}/hades-systems/menu.cfg" ]; then',
+    '\t\texport timeout',
+    '\t\tif [ -n "${theme}" ]; then export theme gfxterm_mode; fi',
+    '\t\tif [ "${quiet_start}" = "1" ]; then export quiet_start start_picture start_picture_mode; fi',
+    '\t\tconfigfile "${prefix}/hades-systems/menu.cfg"',
+    '\tfi',
+    'fi',
+    END,
+]
+
+HADES = 'LibreELEC Hades'
+MORE = 'More options'
+SAY_HADES = 'Starts the system of this disk.'
+SAY_OTHER = 'Restarts the computer into it, for this start only.'
+SAY_MORE = 'The internal disks, Live and the installer.'
+REFUSED = 'This PC did not accept the choice. Nothing was changed. Press Esc to go back.'
+# The chosen entry is written dark on a white plate, the others light on the background, as in the boot menu
+# (packages/tools/grub/theme/src/make-boot-theme.py: TITLE, DESC, ON_FOCUS, ON_FOCUS_SOFT)
+INK = {'': ((245, 247, 255), (158, 166, 181)), '-on': ((11, 11, 13), (85, 87, 93))}
+
+
+class Stop(Exception):
+    """a reason not to do it: a word for the one who called, and a line for a person"""
+
+
+def clean(name, number):
+    """a name of the firmware as an entry of the menu can have it"""
+    name = re.sub('[^A-Za-z0-9 ._()-]', ' ', name)
+    name = re.sub(' +', ' ', name).strip()[:40].rstrip()
+    return name if re.search('[A-Za-z0-9]', name) else 'Other system ' + number
+
+
+# ---- files
+
+def through(folder):
+    """what was renamed or removed in a folder, written through to the disk"""
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass  # (a file system that cannot do it for a folder)
+    finally:
+        os.close(fd)
+
+
+def write(path, data):
+    """a file, through to the disk and read back"""
+    with open(path, 'wb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    if read(path) != data:
+        raise OSError('it does not read back as it was written')
+
+
+def read(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def swap(path, data):
+    """a file with other contents: written next to it and renamed over it. The one of before is held open until the
+    rename is on the disk: a FAT frees its clusters once nothing holds it, and a disk with a write cache can keep that
+    and lose the rename in a power cut"""
+    new = path + '.new'
+    before = open(path, 'rb') if os.path.exists(path) else None
+    try:
+        write(new, data)
+        os.replace(new, path)
+        through(os.path.dirname(path))
+    finally:
+        if before:
+            before.close()
+        if os.path.exists(new):
+            os.remove(new)
+    if read(path) != data:
+        raise OSError('it does not read back as it was written')
+
+
+# ---- grub.cfg
+
+def look(data):
+    """grub.cfg as (its lines, the end of its lines, where the first line of the block is or None, the place for the
+    block). Stop where it is not a menu of LibreELEC Hades, or its block is not the one of here"""
+    if b'\0' in data or not data.endswith(b'\n'):
+        raise Stop('menu', 'grub.cfg is not a menu of LibreELEC Hades (a NUL byte, or no line end at its end)')
+    text = data.decode('latin-1')
+    end = '\r\n' if text.split('\n', 1)[0].endswith('\r') else '\n'
+    lines = text.split(end)[:-1]
+    if any('\r' in l or '\n' in l for l in lines):
+        raise Stop('menu', 'the lines of grub.cfg do not all end the same way')
+    if not lines[0].startswith('# hades-features:'):
+        raise Stop('menu', 'grub.cfg is not a menu of LibreELEC Hades (its first line)')
+    first = next((i for i, l in enumerate(lines) if l.startswith('menuentry ')), None)
+    if first is None:
+        raise Stop('menu', 'grub.cfg has no entries')
+    marks = [i for i, l in enumerate(lines) if l in (BEGIN, END)]
+    if not marks:
+        return lines, end, None, first
+    if len(marks) != 2 or lines[marks[0]:marks[1] + 1] != BLOCK or marks[1] > first:
+        raise Stop('block', 'the lines of the menu of the systems in grub.cfg are not the ones that this system writes')
+    return lines, end, marks[0], first
+
+
+def with_block(data):
+    lines, end, at, first = look(data)
+    if at is not None:
+        return data
+    new = end.join(lines[:first] + BLOCK + lines[first:] + ['']).encode('latin-1')
+    if without_block(new) != data:
+        raise Stop('menu', 'grub.cfg cannot be given back as it was')
+    return new
+
+
+def without_block(data):
+    lines, end, at, _ = look(data)
+    if at is None:
+        return data
+    return end.join(lines[:at] + lines[at + len(BLOCK):] + ['']).encode('latin-1')
+
+
+# ---- the file of the menu
+
+def entries(args):
+    """[(identifier, name, what is said of it, the lines that start it)], the first the one of this disk"""
+    out = [('hades', HADES, SAY_HADES, [
+        '\tset hades_menu="run"', '\texport hades_menu', '\tconfigfile "${prefix}/grub.cfg"'])]
+    others = [(n, clean(name, n)) for n, name in args['systems']]
+    if args['windows']:
+        others.append((args['windows'], 'Windows'))
+    seen = [HADES, MORE]
+    for n, name in others:
+        if name in seen:
+            name = '%s Boot%s' % (name[:30].rstrip(), n)
+        seen.append(name)
+        # (bootnext refuses a number that the firmware has no entry for, and then nothing was written. Without a person
+        # to read it, LibreELEC Hades starts: "sleep" says whether Esc was pressed)
+        out.append(('boot' + n, name, SAY_OTHER, [
+            '\tif bootnext %s; then reboot; fi' % n,
+            '\tterminal_output console',
+            '\techo "%s"' % REFUSED,
+            '\techo "%s starts in 30 seconds."' % HADES,
+            '\tif sleep --interruptible 30; then',
+            '\t\tset hades_menu="run"', '\t\texport hades_menu', '\t\tconfigfile "${prefix}/grub.cfg"',
+            '\tfi']))
+    out.append(('more', MORE, SAY_MORE, [
+        '\tset hades_menu="all"', '\texport hades_menu', '\tconfigfile "${prefix}/grub.cfg"']))
+    return out
+
+
+def menu_file(args, rows):
+    """menu.cfg"""
+    default = 'hades' if args['default'] == 'hades' else 'boot' + args['default']
+    if default not in [r[0] for r in rows[:-1]]:
+        raise Stop('default', 'the system that starts by itself is not in the menu')
+    theme = 'systems' if len(rows) <= 4 else 'systems-list'
+    lines = [
+        '# LibreELEC Hades: the menu of the systems of this computer. Written by hades-systems-menu, which writes it',
+        '# again when it changes; it can be turned off in Settings > LibreELEC > System.',
+        '# hades-systems: default=%s' % args['default'],
+    ]
+    lines += ['# hades-system: %s %s' % (i, name) for i, name, _, _ in rows[1:-1]]
+    lines += [
+        'set default="%s"' % default,
+        '# (LibreELEC Hades restarts into itself without asking: it leaves this file in its storage, for one start)',
+        'if search --no-floppy --fs-uuid --set=hades_storage %s; then' % args['storage'],
+        '\tif [ -f "(${hades_storage})/.hades-back" ]; then',
+        '\t\tset default="hades"',
+        '\t\tset timeout=0',
+        '\tfi',
+        'fi',
+        'if [ -n "${theme}" ]; then',
+        '\tif [ -f "${prefix}/hades-systems/${gfxterm_mode}/drawn" ]; then',
+        '\t\tset icondir="${prefix}/hades-systems/${gfxterm_mode}"',
+        '\t\tset theme="${prefix}/hades/${gfxterm_mode}/%s.txt"' % theme,
+        '\telse',
+        '\t\tset theme="${prefix}/hades/${gfxterm_mode}/systems-text.txt"',
+        '\tfi',
+        'fi',
+    ]
+    for n, (i, name, _, body) in enumerate(rows):
+        lines += ["menuentry '%s' --class hades-system-%d --id %s {" % (name, n, i)] + body + ['}']
+    return ('\n'.join(lines) + '\n').encode('ascii')
+
+
+def geometry(path):
+    """how the names are drawn for one screen, from the lines of its theme (make-boot-theme.py, systems_themes)"""
+    text = read(path).decode('utf-8')
+    m = re.search(r'^# hades-rows: (.*)$', text, re.M)
+    d = {k: float(v) for k, v in (w.split('=') for w in m.group(1).split())}
+    for key in ('icon_width', 'icon_height'):
+        d[key] = int(re.search(r'^  %s = ([0-9]+)$' % key, text, re.M).group(1))
+    return d
+
+
+def draw(rows, geo, folder):
+    """the pictures of the names for one screen"""
+    from PIL import Image, ImageDraw, ImageFont
+
+    def line(text, px, weight, tracking):
+        """a line of text as a mask, drawn four times as large and brought down, and the row of its baseline"""
+        ss = 4
+        f = ImageFont.truetype(FONT, int(round(px * ss)), layout_engine=ImageFont.Layout.BASIC)
+        f.set_variation_by_axes([weight])
+        up, down = f.getmetrics()
+        track, x, at = tracking * px * ss, 2.0 * ss, []
+        for ch in text:
+            at.append(x)
+            x += f.getlength(ch) + track
+        base = -(-(up + 2 * ss) // ss) * ss
+        size = (int(x + 2 * ss) // ss + 1) * ss, -(-(base + down + 2 * ss) // ss) * ss
+        img = Image.new('L', size, 0)
+        d = ImageDraw.Draw(img)
+        for ch, cx in zip(text, at):
+            d.text((int(round(cx)), base), ch, font=f, fill=255, anchor='ls')
+        return img.resize((size[0] // ss, size[1] // ss), Image.Resampling.BOX), base // ss
+
+    w, h = geo['icon_width'], geo['icon_height']
+    for n, (_, name, say, _) in enumerate(rows):
+        for tail, inks in INK.items():
+            out = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+            for text, px, y, weight, tracking, ink in (
+                    (name, geo['title'], geo['title_base'], 500, 0.01, inks[0]),
+                    (say, geo['desc'], geo['desc_base'], 340, 0.005, inks[1])):
+                if not px:
+                    continue
+                mask, base = line(text, px, weight, tracking)
+                if mask.size[0] > w - geo['left']:
+                    raise ValueError('%s does not fit its row' % text)
+                # (one colour all over, and the edge of the letters in the alpha alone)
+                layer = Image.new('RGBA', mask.size, ink + (0,))
+                layer.putalpha(mask)
+                out.alpha_composite(layer, (int(round(geo['left'])), max(0, int(round(y)) - base)))
+            out.save(os.path.join(folder, 'hades-system-%d%s.png' % (n, tail)))
+
+
+# ---- the commands
+
+def has_bootnext():
+    """whether a GRUB of this disk can ask the firmware for an entry: the one of 3.0 and later. (With Secure Boot of
+    this computer GRUB is grubx64.efi, behind shim)"""
+    for name in ('grubx64.efi', 'bootx64.efi', 'GRUBX64.EFI', 'BOOTX64.EFI'):
+        try:
+            data = read(os.path.join(BOOT, name))
+        except OSError:
+            continue
+        if b'no such boot entry' in data:  # (what its command "bootnext" says of a number without an entry)
+            return True
+    return False
+
+
+def clear(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def turn_on(args):
+    if not os.path.isfile(MENU) or os.path.islink(MENU):
+        raise Stop('menu', 'there is no menu of UEFI on this disk')
+    before = read(MENU)
+    after = with_block(before)
+    if not has_bootnext():
+        raise Stop('grub', 'the boot loader of this disk is one of before 3.0, which cannot start another system')
+    rows = entries(args)
+    new = FOLDER + '.new'
+    clear(new)
+    clear(FOLDER + '.old')
+    try:
+        os.makedirs(new)
+        drawn = 0
+        name = 'systems.txt' if len(rows) <= 4 else 'systems-list.txt'
+        for mode in sorted(os.listdir(THEME)) if os.path.isdir(THEME) else []:
+            theme = os.path.join(THEME, mode, name)
+            if not re.fullmatch('[0-9]+x[0-9]+', mode) or not os.path.isfile(theme):
+                continue
+            folder = os.path.join(new, mode)
+            os.makedirs(folder)
+            try:
+                draw(rows, geometry(theme), folder)
+                open(os.path.join(folder, 'drawn'), 'wb').close()
+                drawn += 1
+            except Exception as e:  # noqa: BLE001 (whatever it is, GRUB writes the names itself)
+                print('the names are not drawn for %s: %s' % (mode, e), file=sys.stderr)
+                clear(folder)
+        write(os.path.join(new, 'menu.cfg'), menu_file(args, rows))
+        os.sync()  # (all of the pictures at once: one by one takes long on a USB drive)
+        # (between the two renames there is no menu.cfg: the start menu that there always was)
+        if os.path.lexists(FOLDER):
+            os.rename(FOLDER, FOLDER + '.old')
+        os.rename(new, FOLDER)
+        through(BOOT)
+        if after != before:
+            swap(MENU, after)
+    except (OSError, Stop):
+        clear(new)
+        if os.path.isdir(FOLDER + '.old') and read(MENU) == before:
+            clear(FOLDER)
+            os.rename(FOLDER + '.old', FOLDER)
+        elif after != before and read(MENU) == before:
+            clear(FOLDER)
+        through(BOOT)
+        raise
+    clear(FOLDER + '.old')
+    through(BOOT)
+    return drawn
+
+
+def turn_off():
+    """the lines of grub.cfg first: with the file gone and the lines there, or the other way round, the start menu is
+    the one that there always was"""
+    if os.path.isfile(MENU):
+        before = read(MENU)
+        if BEGIN.encode() in before:
+            after = without_block(before)
+            if after != before:
+                swap(MENU, after)
+    for path in (FOLDER, FOLDER + '.new', FOLDER + '.old'):
+        clear(path)
+    through(BOOT)
+
+
+def status():
+    out = ['systems=off']
+    try:
+        _, _, at, _ = look(read(MENU))
+        text = read(os.path.join(FOLDER, 'menu.cfg')).decode('ascii', 'replace') if at is not None else ''
+        m = re.search(r'^# hades-systems: default=(hades|[0-9A-F]{4})$', text, re.M)
+        if m:
+            out = ['default=' + m.group(1)]
+            out += ['system=%s|%s' % x for x in re.findall(r'^# hades-system: boot([0-9A-F]{4}) (.*)$', text, re.M)]
+            out += ['systems=on']
+    except Stop as e:
+        out = ['error=' + e.args[0], 'systems=unknown']
+    except OSError:
+        pass
+    return ['text=' + ('on' if os.path.exists(TEXT) else 'off'), 'grub=' + ('yes' if has_bootnext() else 'no')] + out
+
+
+def arguments(argv):
+    """the arguments of "on", or None"""
+    d = {'systems': [], 'windows': '', 'default': '', 'storage': ''}
+    it = iter(argv)
+    for a in it:
+        v = next(it, None)
+        if v is None:
+            return None
+        if a == '--system':
+            m = re.fullmatch('([0-9A-F]{4})=(.*)', v, re.S)
+            if not m or m.group(1) in [n for n, _ in d['systems']]:
+                return None
+            d['systems'].append(m.groups())
+        elif a == '--windows' and re.fullmatch('[0-9A-F]{4}', v):
+            d['windows'] = v
+        elif a == '--default' and re.fullmatch('hades|[0-9A-F]{4}', v):
+            d['default'] = v
+        elif a == '--storage' and re.fullmatch('[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', v):
+            d['storage'] = v
+        else:
+            return None
+    if not d['default'] or not d['storage'] or len(d['systems']) > MOST or not (d['systems'] or d['windows']) or \
+            d['windows'] in [n for n, _ in d['systems']]:
+        return None
+    return d
+
+
+def main(argv):
+    try:
+        if argv[:1] == ['on']:
+            args = arguments(argv[1:])
+            if args:
+                print('drawn=%d' % turn_on(args))
+                print('systems=on')
+                return 0
+        elif argv == ['off']:
+            turn_off()
+            print('systems=off')
+            return 0
+        elif argv == ['status']:
+            print('\n'.join(status()))
+            return 0
+        elif argv == ['text', 'on']:
+            swap(TEXT, b'The menus of this disk are written as text (theme.cfg)\n')
+            print('text=on')
+            return 0
+        elif argv == ['text', 'off']:
+            clear(TEXT)
+            through(BOOT)
+            print('text=off')
+            return 0
+    except Stop as e:
+        print(e.args[1], file=sys.stderr)
+        print('error=' + e.args[0])
+        return 1
+    except OSError as e:
+        print(e, file=sys.stderr)
+        print('error=%s' % ('full' if e.errno == 28 else 'write'))
+        return 1
+    print(__doc__, file=sys.stderr)
+    print('error=usage')
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

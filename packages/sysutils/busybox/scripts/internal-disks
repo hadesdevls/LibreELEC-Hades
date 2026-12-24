@@ -141,6 +141,25 @@ LOOSELY_GRUB="^[[:space:]]*\(set[[:space:]]\{1,\}\)\{0,1\}default=[\"']\{0,1\}$S
 # kind: syslinux or grub. hide, show: the names of the two entries. mode: the word that both must have.
 # What hides the disks is the same that the init knows (HADES_ENTRY_HIDES there).
 MENU='
+BEGIN {
+  # (the menu of the systems of this computer, where it is turned on: hades-systems-menu puts these lines before the
+  # first entry of grub.cfg, always the same ones)
+  sys[++nsys] = "# hades-systems-begin"
+  sys[++nsys] = "# The menu of the systems of this computer, where it is turned on (usr/lib/libreelec/hades-systems-menu)"
+  sys[++nsys] = "if [ \"${hades_menu}\" = \"run\" ]; then"
+  sys[++nsys] = "\tset timeout=0"
+  sys[++nsys] = "elif [ \"${hades_menu}\" = \"all\" ]; then"
+  sys[++nsys] = "\tunset timeout"
+  sys[++nsys] = "elif [ \"${timeout_style}\" != \"hidden\" ]; then"
+  sys[++nsys] = "\tif [ -f \"${prefix}/hades-systems/menu.cfg\" ]; then"
+  sys[++nsys] = "\t\texport timeout"
+  sys[++nsys] = "\t\tif [ -n \"${theme}\" ]; then export theme gfxterm_mode; fi"
+  sys[++nsys] = "\t\tif [ \"${quiet_start}\" = \"1\" ]; then export quiet_start start_picture start_picture_mode; fi"
+  sys[++nsys] = "\t\tconfigfile \"${prefix}/hades-systems/menu.cfg\""
+  sys[++nsys] = "\tfi"
+  sys[++nsys] = "fi"
+  sys[++nsys] = "# hades-systems-end"
+}
 function bad(why) { if (verdict == "") verdict = "unknown: " why }
 function look(e,    n, i, w) {
   n = split(args[e], w, /[ \t]+/)
@@ -176,12 +195,22 @@ kind == "syslinux" {
   next
 }
 kind == "grub" {
+  if (insys) {
+    if ($0 != sys[++insys]) bad("line " NR " is not one of the menu of the systems")
+    if (insys == nsys) insys = 0
+    next
+  }
+  if ($0 == sys[1]) {
+    if (hassys++ || cur != "" || entries) bad("the menu of the systems is not where it is known")
+    insys = 1
+    next
+  }
   if ($0 ~ /^[ \t]*$/ || $0 ~ /^#/ || $0 ~ /^set timeout="[0-9]+"$/) next
   # (the look of the menu, read where it is there: scripts/mkimage writes this line as it is)
   if (cur == "" && $0 == "if [ -f \"${prefix}/hades/theme.cfg\" ]; then source \"${prefix}/hades/theme.cfg\"; fi") next
   if ($0 ~ /^set default="[^"]+"$/) { ndef++; def = substr($0, 14, length($0) - 14); next }
   # (an entry, with the class that names its picture or, in a menu written before, without one)
-  if (cur == "" && $0 ~ /^menuentry "[^"]+"( --class [a-z0-9-]+)? [{]$/) { cur = $0; sub(/^menuentry "/, "", cur); sub(/".*$/, "", cur); nent[cur]++; next }
+  if (cur == "" && $0 ~ /^menuentry "[^"]+"( --class [a-z0-9-]+)? [{]$/) { cur = $0; sub(/^menuentry "/, "", cur); sub(/".*$/, "", cur); nent[cur]++; entries++; next }
   # (the kernel of the entry: the first /KERNEL on any disk in a menu written before, or, since 1.0 RC7, the
   # one of the system partition, by the identifier of its file system, which has to be the one of boot=)
   if (cur != "" && $0 ~ /^[ \t]+search --set -f [^ \t]+$/) next
@@ -202,6 +231,7 @@ END {
   if (NR == 0) bad("it is empty")
   if (kind == "grub" && cur != "") bad("an entry does not end")
   if (help) bad("a help text does not end")
+  if (insys) bad("the lines of the menu of the systems do not end")
   if (ndef != 1) bad("it does not name one default")
   for (e in nent) if (nent[e] != 1) bad("an entry is there more than once")
   if (nent[hide] != 1 || nent[show] != 1) bad("the two entries are not both there")

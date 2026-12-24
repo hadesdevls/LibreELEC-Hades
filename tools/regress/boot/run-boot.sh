@@ -258,6 +258,12 @@
 #                entry that is still the one that was allowed goes to the seal, 10 at most; the restart goes where the
 #                person chose, and every other variable stays as it was; taking a system away; each of its 14 mutations
 #                must fail
+#   systemsmenu  the menu of the systems of this computer (hades-systems-menu of projects/Generic/filesystem), on a boot
+#                partition that is a folder, with the menus of today and the theme of the tree (systems_menu_test.py):
+#                grub.cfg differs only by the lines of the menu, and is the one of before once it is off; names of the
+#                firmware with quotes and orders; which entry starts in each case, by the menus themselves; a failure at
+#                each write; the pictures for the 16 screens; internal-disks and installer-bootmenus on the same menu;
+#                each of its 12 mutations must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -269,7 +275,7 @@
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
-#                                                              powercut bootnext bootallow
+#                                                              powercut bootnext bootallow systemsmenu
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1572,5 +1578,28 @@ stage_bootallow() {
   rg_rm "$RG_W/boot-allow" "$T"
 }
 
+# (3.0) the menu of the systems of this computer (systems_menu_test.py), and its mutations
+stage_systemsmenu() {
+  local bb L v m T=$RG_W/le-systemsmenu S=projects/Generic/filesystem/usr/lib/libreelec/hades-systems-menu
+  local D=packages/sysutils/busybox/scripts/internal-disks I=packages/tools/installer/scripts/installer-bootmenus
+  local TH=packages/tools/grub/theme/hades J=packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf
+  local C=${REGRESS_LE_BUILD:-}/toolchain/bin/grub-script-check
+  bb=$(busybox_of_image)
+  rg_le_tree "$T" $S $D $I $TH $J
+  if [ -z "$bb" ] || [ ! -f "$T/$S" ] || [ ! -f "$MN/today/EFI_BOOT_grub.cfg" ] || [ ! -x "$C" ]; then
+    rg_item systems-menu FAILED "no busybox of the image, no grub-script-check, no menus of today (stage menus) or no hades-systems-menu at $REGRESS_LE_REF"
+    return 1
+  fi
+  L=$RG_W/logs/systems-menu.log
+  rg_log "$L" $RG_PY "$HERE/systems_menu_test.py" "$T/$S" "$T/$D" "$T/$I" "$bb" "$MN/today" "$T/$TH" "$T/$J" "$RG_W/systems-menu" "$C"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item systems-menu "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(seq 1 12); do
+    if grep -a -q "^ok: mutation S$m caught" "$L"; then rg_item systems-menu.mut.S$m PASSED "$(grep -a -m1 "^ok: mutation S$m caught" "$L" | cut -c5-150)"
+    else rg_item systems-menu.mut.S$m FAILED "$(grep -a -m1 "mutation S$m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/systems-menu" "$T"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu" "$@"
