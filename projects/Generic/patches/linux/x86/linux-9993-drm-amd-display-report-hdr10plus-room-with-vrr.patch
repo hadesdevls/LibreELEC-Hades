@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:37:45 +0000
+Subject: [PATCH] drm/amd/display: report room for HDR10+ with HDMI variable refresh
+
+Userspace needs to distinguish two separate bits of information. A
+display may accept both formats without the encoder having room for
+both packets. Describe the HDMI encoders with distinct slots for the
+dynamic metadata and the variable refresh packet. Leave the sink check
+and the decision to use the combination to userspace.
+
+Publish a read-only flag on direct HDMI connectors only. Allocation
+failure must not change connector initialization, and the flag says
+nothing about an external converter or a future encoder.
+---
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c      |  5 +++++
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h      |  3 +++
+ .../amd/display/amdgpu_dm/amdgpu_dm_connector.c    | 22 ++++++++++++++++++++++
+ 3 files changed, 30 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index c13e47c84402bd3bf8037eed55618ef778865980..2c7a2816dc5deb9fcf0561bc6cf088830e6911a8 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -2321,6 +2321,11 @@ STATIC_IFN_KUNIT int amdgpu_dm_mode_config_init(struct amdgpu_device *adev)
+ 		return -ENOMEM;
+ #endif
+ 
++	/* A missing optional property leaves the normal HDR10+ path intact. */
++	adev->dm.hdr10plus_vrr_property =
++		drm_property_create_bool(adev_to_drm(adev), DRM_MODE_PROP_IMMUTABLE,
++					 "AMD_HDR10PLUS_VRR");
++
+ 	r = amdgpu_dm_audio_init(adev);
+ 	if (r)
+ 		return r;
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index d0a8ccd6f16b26bc1550c297134ffcdec20ab200..e91c88d4c6b21d34f01c8e6d78770a044c5d3f22 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -358,6 +358,9 @@ struct amdgpu_display_manager {
+ 
+ 	struct dc *dc;
+ 
++	/* Shared by native HDMI connectors. DRM owns its lifetime. */
++	struct drm_property *hdr10plus_vrr_property;
++
+ 	/**
+ 	 * @dmub_srv:
+ 	 *
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 7550c237825f35115000a7597dadc8818c79102f..87200f0ccd54800f34c911be0125b848e49c4bbb 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -6192,6 +6192,22 @@ void hdmi_frl_status_polling_work(struct work_struct *work)
+ }
+ EXPORT_IF_KUNIT(hdmi_frl_status_polling_work);
+ 
++/*
++ * Report an encoder capability, not the state of a sink. The HDMI paths
++ * reviewed here have room for HDR10+ beside either FreeSync SPD or VTEM:
++ * DIO uses 7 and HPO uses 13. A converter has its own packet scheduler.
++ */
++static bool dm_has_hdr10plus_vrr(const struct amdgpu_display_manager *dm,
++				int type, const struct dc_link *link)
++{
++	if (type != DRM_MODE_CONNECTOR_HDMIA || !link ||
++	    !dc_is_hdmi_signal(link->connector_signal) || !dm->dc)
++		return false;
++
++	return dm->dc->ctx->dce_version >= DCN_VERSION_2_0 &&
++	       dm->dc->ctx->dce_version <= DCN_VERSION_6_0;
++}
++
+ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 				     struct amdgpu_dm_connector *aconnector,
+ 				     int connector_type,
+@@ -6450,6 +6466,12 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 
+ 		if (!aconnector->mst_root) {
+ 			drm_connector_attach_vrr_capable_property(&aconnector->base);
++			if (dm->hdr10plus_vrr_property &&
++			    aconnector->base.vrr_capable_property &&
++			    dm->ddev->mode_config.hdr10plus_vsif_property &&
++			    dm_has_hdr10plus_vrr(dm, connector_type, link))
++				drm_object_attach_property(&aconnector->base.base,
++							   dm->hdr10plus_vrr_property, 1);
+ 			drm_connector_attach_color_format_property(&aconnector->base,
+ 								   supported_colorformats);
+ 		}
