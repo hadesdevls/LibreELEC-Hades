@@ -413,7 +413,7 @@ cases() {
     has "Kernel log: 0 fault(s) of the IOMMU, 1 error(s) of USB" &&
     has "First error: usb 3-1: device descriptor read/64, error -110" && ! has "First fault" &&
     has "The USB controllers were taken out of DMA translation, and the drive is still not there." &&
-    has 'Try: restart, choose "Run (internal disks read-only)", or another USB port. A photo of this screen is a report.' &&
+    has 'Try: restart, choose "Start and see the disks of the PC" in the boot menu, or another USB port. A photo of this screen is a report.' &&
     has "*** Error in mount_flash: mount_common: Could not mount UUID=2611-1611 ***"
   check "2c the report on the screen, before the error" $?
   report_before_error "$T/out" &&

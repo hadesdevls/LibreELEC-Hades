@@ -3,10 +3,10 @@
 # Copyright (C) 2026 LibreELEC Hades
 """boot_fonts_test.py <tree> <Liberation> <work folder>: the fonts of the theme of GRUB that the tree keeps
 (packages/tools/grub/theme/hades/fonts: jost-*.pf2, mono-*.pf2, OFL.txt and mono-LICENSE.txt) are what
-make-boot-theme.py makes of their sources. The theme is made again here, by packages/tools/grub/theme/src/
-make-boot-theme.py of the tree with its sources (Jost of packages/mediacenter/kodi/brand/src, the brand script, the
-splash screens of distributions/LibreELEC/splash; Liberation Mono and its LICENSE from <Liberation>, the archive of
-liberation-fonts-ttf unpacked), and its folder of fonts is compared with the tree's byte for byte, both ways: every file
+make-boot-theme.py makes of their sources. They are made again here, by packages/tools/grub/theme/src/
+make-boot-theme.py of the tree (--only-fonts) with its sources (Jost of packages/mediacenter/kodi/brand/src; Liberation
+Mono and its LICENSE from <Liberation>, the archive of liberation-fonts-ttf unpacked), and that folder of fonts is
+compared with the tree's byte for byte, both ways: every file
 of each is in the other, with the same bytes. The comparison must fail on a copy of the tree's fonts with one byte of a
 font changed, one without a font, one with a file more, and on a copy of the fonts made here with one byte changed.
 Needs Python 3 with Pillow and NumPy (as make-boot-theme.py). The last line: ALL PASSED, or N FAILED."""
@@ -54,19 +54,17 @@ def flip(folder, name):
 
 
 shutil.rmtree(WORK, ignore_errors=True)
-out, bios = os.path.join(WORK, 'out'), os.path.join(WORK, 'bios')
+out = os.path.join(WORK, 'out')
 os.makedirs(out)
-os.makedirs(bios)
 mono = os.path.join(LIB, 'LiberationMono-Regular.ttf')
 licence = os.path.join(LIB, 'LICENSE')
 say(os.path.isfile(mono) and os.path.isfile(licence), f'Liberation Mono and its LICENSE in {LIB}')
 cmd = [sys.executable, '-I', '-B', os.path.join(THEME, 'src', 'make-boot-theme.py'),
        '--jost', os.path.join(BRAND, 'Jost-VariableFont_wght.ttf'), '--brand', os.path.join(BRAND, 'make-brand-images.py'),
-       '--out', out, '--bios-out', bios, '--splash', os.path.join(TREE, 'distributions', 'LibreELEC', 'splash'),
-       '--mono', mono, '--mono-licence', licence]
+       '--out', out, '--mono', mono, '--mono-licence', licence, '--only-fonts']
 run = subprocess.run(cmd, capture_output=True, text=True)
 print(run.stdout[-2000:] + run.stderr[-2000:], end='')
-say(run.returncode == 0, f'make-boot-theme.py made the theme again (status {run.returncode})')
+say(run.returncode == 0, f'make-boot-theme.py made the fonts again (status {run.returncode})')
 made = os.path.join(out, 'fonts')
 if run.returncode == 0 and os.path.isdir(made) and os.path.isdir(KEPT):
     kept = files(KEPT)

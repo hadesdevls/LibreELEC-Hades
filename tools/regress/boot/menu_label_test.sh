@@ -13,14 +13,16 @@
 #   1  setting off, write access given: the menus say read-only and are not written; with no seal file (the init,
 #      before securityfs is mounted), not sealed, and nothing on the standard error
 #   2  setting on, no write access: read-only
-#   3  setting on and write access: writable, in the three lines of syslinux.cfg and the class of grub.cfg, and nothing
+#   3  setting on and write access: writable, in the two lines of syslinux.cfg and the class of grub.cfg, and nothing
 #      else of the menus changes; status, wait and option still read and change them
 #   4  write access taken away again: read-only, the menus as they were, byte for byte
 #   5  "on" and "off" take what the entry says with them
 #   6  a theme without the picture that says writable: grub.cfg keeps the class that says read-only, and says why
 #   7  no theme on the boot partition: the class changes
 #   8  sealed: nothing written, "next-start"
-#   9  the menus of 1.0 RC6 to RC8 and of 1.0 RC4: there and back; a menu without those lines is left as it is
+#   9  the menus of 1.0 RC6 to RC8 and of 1.0 RC4: there and back; a menu without those lines is left as it is. And
+#      (3.0) the names that the entries of the BIOS menu had before are those of today after a start, and nothing else of
+#      that menu changes
 #  10  the boot partition cannot be made writable: the menus as they were; an unknown menu: nothing written
 #  11  (2.0) an option whose word is in a line more than once (log_buf_len=, put there by hand beside the one that
 #      scripts/mkimage writes), which a change of one word cannot make off: "option initcall_debug off" refused with
@@ -48,10 +50,8 @@ yes_if() { if eval "$2"; then ok "$1"; else fail "$1"; fi; }
 
 RO_GRUB='menuentry "Run (internal disks read-only)" --class hades-internal {'
 RW_GRUB='menuentry "Run (internal disks read-only)" --class hades-internal-write {'
-RO_MENU='  MENU LABEL Run (internal disks read-only)'
-RW_MENU='  MENU LABEL Run (internal disks, some writable)'
-RO_HELP='                Like Run, and shows the internal disks, mounted read-only.'
-RW_HELP='                Like Run; the partitions chosen in the settings are writable.'
+RO_HELP='           The same, and their files open read-only.'
+RW_HELP='           As always, and the partitions you allowed can be written to.'
 RO_SAY='SAY internal:  like run, and shows the internal disks, mounted read-only'
 RW_SAY='SAY internal:  like run; the partitions chosen in the settings are writable'
 
@@ -127,7 +127,7 @@ fi
 # case <name> <menus folder> <theme: both|missing|none>: a boot partition of its own, read-only, not sealed, the
 # list without write access
 case_new() {
-  TC=$W/c-$1
+  TC=$X/c-$1
   export TC
   rm -rf -- "$TC"
   mkdir -p "$TC/flash/EFI/BOOT" "$TC/run"
@@ -158,8 +158,8 @@ lines() { grep -c -x -F -e "$2" "$1" 2> /dev/null; }
 # the menus of the case with each line that says writable in its read-only form
 as_read_only() {
   sed -e "s|^$RW_GRUB\$|$RO_GRUB|" "$(G)" > "$TC/g.ro"
-  awk -v a="$RW_MENU" -v b="$RO_MENU" -v c="$RW_HELP" -v d="$RO_HELP" -v e="$RW_SAY" -v f="$RO_SAY" \
-    '{ if ($0 == a) print b; else if ($0 == c) print d; else if ($0 == e) print f; else print }' "$(S)" > "$TC/s.ro"
+  awk -v c="$RW_HELP" -v d="$RO_HELP" -v e="$RW_SAY" -v f="$RO_SAY" \
+    '{ if ($0 == c) print d; else if ($0 == e) print f; else print }' "$(S)" > "$TC/s.ro"
 }
 same_files() { cmp -s "$1" "$2"; }
 
@@ -179,7 +179,7 @@ run_cases() {
   cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
   check "2 on: the setting" "on" "$(idisks on)"
   check "2 on without write access: what the menus say" "read-only" "$(idisks label status)"
-  cp "$(G)" "$W/g.on"; cp "$(S)" "$W/s.on"
+  cp "$(G)" "$X/g.on"; cp "$(S)" "$X/s.on"
 
   # 3: on and write access
   case_new t3 "$TODAY" both
@@ -187,10 +187,10 @@ run_cases() {
   echo yes > "$TC/writable"
   check "3 on with write access: label" "writable changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
   check "3 grub.cfg: the class that says writable, once" "1 0" "$(lines "$(G)" "$RW_GRUB") $(lines "$(G)" "$RO_GRUB")"
-  check "3 syslinux.cfg: the three lines that say writable" "3 0" \
-    "$(grep -c -x -F -e "$RW_MENU" -e "$RW_HELP" -e "$RW_SAY" "$(S)") $(grep -c -x -F -e "$RO_MENU" -e "$RO_HELP" -e "$RO_SAY" "$(S)")"
+  check "3 syslinux.cfg: the two lines that say writable" "2 0" \
+    "$(grep -c -x -F -e "$RW_HELP" -e "$RW_SAY" "$(S)") $(grep -c -x -F -e "$RO_HELP" -e "$RO_SAY" "$(S)")"
   as_read_only
-  yes_if "3 nothing else of the menus changed" 'same_files "$TC/g.ro" "$W/g.on" && same_files "$TC/s.ro" "$W/s.on"'
+  yes_if "3 nothing else of the menus changed" 'same_files "$TC/g.ro" "$X/g.on" && same_files "$TC/s.ro" "$X/s.on"'
   check "3 label status" "writable" "$(idisks label status)"
   check "3 status still reads the menus" "on" "$(idisks status)"
   check "3 label again: nothing to do" "writable" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
@@ -205,7 +205,7 @@ run_cases() {
   echo yes > "$TC/writable"; idisks label > /dev/null
   echo no > "$TC/writable"
   check "4 write access taken away: label" "read-only changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
-  yes_if "4 the menus as they were with the setting on, byte for byte" 'same_files "$(G)" "$W/g.on" && same_files "$(S)" "$W/s.on"'
+  yes_if "4 the menus as they were with the setting on, byte for byte" 'same_files "$(G)" "$X/g.on" && same_files "$(S)" "$X/s.on"'
 
   # 5: on and off
   case_new t5 "$TODAY" both
@@ -223,7 +223,7 @@ run_cases() {
   echo yes > "$TC/writable"
   check "6 a picture missing: label" "mixed changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
   check "6 grub.cfg keeps the class that says read-only" "0 1" "$(lines "$(G)" "$RW_GRUB") $(lines "$(G)" "$RO_GRUB")"
-  check "6 syslinux.cfg says writable" "writable" "$(grep -c -x -F -e "$RW_MENU" -e "$RW_HELP" -e "$RW_SAY" "$(S)" | sed 's/^3$/writable/')"
+  check "6 syslinux.cfg says writable" "writable" "$(grep -c -x -F -e "$RW_HELP" -e "$RW_SAY" "$(S)" | sed 's/^2$/writable/')"
   yes_if "6 and says why" 'grep -q "has no picture for the one that says writable" "$TC/err"'
   check "6 label again: nothing more to do" "mixed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
 
@@ -252,6 +252,15 @@ run_cases() {
   echo no > "$TC/writable"
   check "9 1.0 RC6 to RC8: back" "read-only changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
   yes_if "9 1.0 RC6 to RC8: as they were, byte for byte" 'same_files "$TC/g1" "$(G)" && same_files "$TC/s1" "$(S)"'
+  # (a start with nothing chosen: what the init runs)
+  case_new t9d "$OLOOK" both
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
+  check "9 the names of before 3.0: label" "read-only changed" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
+  names() { awk '/^  MENU LABEL /, /^  ENDTEXT/' "$1"; }
+  check "9 the names of before 3.0: those of today" "$(names "$TODAY/syslinux.cfg")" "$(names "$(S)")"
+  yes_if "9 the names of before 3.0: nothing else changed" \
+    'awk "/^  MENU LABEL /, /^  ENDTEXT/ { next } 1" "$TC/s0" > "$TC/a" && awk "/^  MENU LABEL /, /^  ENDTEXT/ { next } 1" "$(S)" | cmp -s - "$TC/a" && [ -s "$TC/a" ] && same_files "$TC/g0" "$(G)"'
+  check "9 the names of before 3.0: once" "read-only" "$(idisks label | tr '\n' ' ' | sed 's/ $//')"
   case_new t9b "$OTEXT" none
   idisks on > /dev/null
   cp "$(G)" "$TC/g1"
@@ -346,7 +355,7 @@ run_cases() {
   done
   idisks option dma off > /dev/null
   yes_if "12 off again: the menus of today" 'cmp -s "$TODAY/syslinux.cfg" "$(S)" && cmp -s "$TODAY/EFI_BOOT_grub.cfg" "$(G)"'
-  sed -i "s/^$RO_MENU\$/$RW_MENU/" "$(S)"; sed -i "s/^$RO_GRUB\$/$RW_GRUB/" "$(G)"
+  sed -i "s/^$RO_HELP\$/$RW_HELP/" "$(S)"; sed -i "s/^$RO_GRUB\$/$RW_GRUB/" "$(G)"
   cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
   idisks option dma on > /dev/null
   check "12 some partitions writable: on" "on" "$(idisks option dma)"
@@ -365,13 +374,14 @@ run_cases() {
 }
 
 # (what label says of the menus of 1.0 RC4: grub.cfg has none of the lines; syslinux.cfg may)
-if grep -q -x -F -e "$RO_MENU" -e "$RO_HELP" -e "$RO_SAY" "$OTEXT/syslinux.cfg" 2> /dev/null; then
+if grep -q -x -F -e "  MENU LABEL Run (internal disks read-only)" -e "$RO_SAY" "$OTEXT/syslinux.cfg" 2> /dev/null; then
   NINE_B="writable changed"
 else
   NINE_B=none
 fi
 SCRIPT=$W/internal-disks
 KLINE=$W/kernel-line.sh
+X=$W
 run_cases
 echo "menu-label: $PASS checks passed, $FAILS failed"
 RESULT_FAILS=$FAILS RESULT_PASS=$PASS
@@ -380,7 +390,7 @@ RESULT_FAILS=$FAILS RESULT_PASS=$PASS
 MUTATIONS='
 M1~s/^  if \[ "\$1" = on \] && \[ "\$("\$PARTITIONS" writable/  if [ "$("$PARTITIONS" writable/~what the entry says leaves the setting out
 M2~s/2>\/dev\/null)" = yes \]; then$/2>\/dev\/null)" != never ]; then/~what the entry says leaves the list out
-M3~s/-v f3="\$LABEL_SAY_RO"/-v f3="(none)"/~the line of the text menu is not changed
+M3~s/^\$LABEL_SAY_RO\$t\$said$/(none)/~the line of the text menu is not changed
 M4~s/^  \[ -d "\$THEME" \] || return 0$/  return 0/~the pictures of the theme are not looked at
 M5~s/^  if \[ \$# -eq 1 \] && \[ "\$1" = label \]; then$/  if false; then/~sealed, label writes
 M6~s/^      \[ \$rc = 0 \] && ( label_change ) >\/dev\/null 2>&1$/      :/~on and off leave what the entry says
@@ -391,34 +401,44 @@ M10~s/^  t=\$(option_twice "\$1" "\$2" "\$(file_of "\$1")")$/  t=""/~the line an
 M11~s/^    dma) echo shows ;;$/    dma) echo use ;;/~the memory protection is changed on every entry
 M12~s/^    dma) echo "iommu.passthrough 0 -" ;;$/    dma) echo "iommu.passthrough 0 1" ;;/~off leaves a word
 M13~s/^    dma) echo "intel_iommu on,igfx_off -" ;;$/    dma) ;;/~Intel is left without it
+M14~s/^\$l Live\$t.*$/(none)/~an entry keeps the name of before 3.0
 '
 KMUTATIONS='
 K1~s/^if \[ \$st -eq 0 \] && echo "\$out" | grep -qx requested; then$/if false; then/~kernel-line.sh says that a change asked for is made
 K2~s/^    \*" times ("\*"), and a change writes it once; take "\*) again=.*$/    *) again="the next start tries again" ;;/~kernel-line.sh says that the next start may do what no start can
 K3~s/^case "\$(echo "\$now" | head -n 1)" in$/case "$now" in/~kernel-line.sh asks again what is asked for already
 '
-echo "$MUTATIONS" | while IFS='~' read -r id expr what; do
-  [ -n "$id" ] || continue
-  make_script "$W/internal-disks.$id" "$expr"
-  if cmp -s "$W/internal-disks" "$W/internal-disks.$id"; then
-    echo "MUTATION $id not caught: it changes nothing in the script ($what)"
-    continue
+# mutate <M or K> <its line>: the cases with that rule out, in a folder of its own; what came of it in $W/said.<id>
+mutate() {
+  local id expr what
+  IFS='~' read -r id expr what << EOF
+$2
+EOF
+  X=$W/x-$id
+  mkdir -p "$X"
+  if [ "$1" = M ]; then
+    SCRIPT=$W/internal-disks.$id; make_script "$SCRIPT" "$expr"
+    cmp -s "$W/internal-disks" "$SCRIPT" && what="it changes nothing in the script ($what)" X=""
+  else
+    KLINE=$W/kernel-line.sh.$id; make_kline "$KLINE" "$expr"
+    cmp -s "$W/kernel-line.sh" "$KLINE" && what="it changes nothing in kernel-line.sh ($what)" X=""
   fi
-  SCRIPT=$W/internal-disks.$id PASS=0 FAILS=0 QUIET=1
+  if [ -z "$X" ]; then echo "MUTATION $id not caught: $what" > "$W/said.$id"; return; fi
+  PASS=0 FAILS=0 QUIET=1
   run_cases > /dev/null 2>&1
   if [ "$FAILS" -gt 0 ]; then echo "mutation $id caught: $FAILS checks fail ($what)"
-  else echo "MUTATION $id not caught: every check passes ($what)"; fi
-done
-echo "$KMUTATIONS" | while IFS='~' read -r id expr what; do
-  [ -n "$id" ] || continue
-  make_kline "$W/kernel-line.sh.$id" "$expr"
-  if cmp -s "$W/kernel-line.sh" "$W/kernel-line.sh.$id"; then
-    echo "MUTATION $id not caught: it changes nothing in kernel-line.sh ($what)"
-    continue
-  fi
-  SCRIPT=$W/internal-disks KLINE=$W/kernel-line.sh.$id PASS=0 FAILS=0 QUIET=1
-  run_cases > /dev/null 2>&1
-  if [ "$FAILS" -gt 0 ]; then echo "mutation $id caught: $FAILS checks fail ($what)"
-  else echo "MUTATION $id not caught: every check passes ($what)"; fi
+  else echo "MUTATION $id not caught: every check passes ($what)"; fi > "$W/said.$id"
+}
+while IFS= read -r l; do
+  [ -n "$l" ] || continue
+  while [ "$(jobs -r | wc -l)" -ge "${REGRESS_JOBS:-4}" ]; do sleep 0.2; done
+  case "$l" in M*) mutate M "$l" & ;; *) mutate K "$l" & ;; esac
+done << EOF
+$MUTATIONS
+$KMUTATIONS
+EOF
+wait
+for l in $(echo "$MUTATIONS$KMUTATIONS" | sed -n 's/^\([MK][0-9]*\)~.*/\1/p'); do
+  cat "$W/said.$l" 2> /dev/null || echo "MUTATION $l not caught: nothing came of it"
 done
 [ "$RESULT_FAILS" = 0 ]

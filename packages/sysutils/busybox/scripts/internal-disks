@@ -351,33 +351,33 @@ PROMPT 1
 INCLUDE /hades/menu.cfg
 
 LABEL run
-  MENU LABEL Run (recommended)
+  MENU LABEL Start LibreELEC Hades
   TEXT HELP
-                The normal start. The other NVMe and SATA disks stay hidden.
+           As always. The other disks of the PC stay hidden.
   ENDTEXT
   KERNEL /KERNEL
   APPEND boot=UUID=$b disk=UUID=$d portable quiet $hide $lock $opts $dma $diag$x
 
 LABEL internal
-  MENU LABEL Run (internal disks read-only)
+  MENU LABEL Start and see the disks of the PC
   TEXT HELP
-                Like Run, and shows the internal disks, mounted read-only.
+           The same, and their files open read-only.
   ENDTEXT
   KERNEL /KERNEL
   APPEND boot=UUID=$b disk=UUID=$d portable quiet $opts $diag$x
 
 LABEL live
-  MENU LABEL Live
+  MENU LABEL Try without saving anything
   TEXT HELP
-                Settings and add-ons stay in memory only, gone at power off.
+           Settings and add-ons are forgotten when it turns off.
   ENDTEXT
   KERNEL /KERNEL
   APPEND boot=UUID=$b live quiet vga=current $hide $lock $opts $dma $diag$x
 
 LABEL installer
-  MENU LABEL Installer
+  MENU LABEL Install on a disk
   TEXT HELP
-                Installs it on a disk you choose, erasing it. Asks twice first.
+           It erases the disk you choose, and asks twice before.
   ENDTEXT
   KERNEL /KERNEL
   APPEND boot=UUID=$b installer quiet systemd.debug_shell vga=current $diag
@@ -1505,11 +1505,13 @@ option_change() {
 # it says "read-only", which a start by it then is. Only what the entry shows changes, never what names it: its title
 # in grub.cfg and its LABEL in syslinux.cfg are what the init, this script, update.sh, the installers and every
 # version before this one know it by, and a version that a person goes back to finds menus that it knows.
-#   syslinux.cfg: its MENU LABEL, its help text (both in the menu of the BIOS) and its line of the text menu (SAY);
+#   syslinux.cfg: its help text (in the menu of the BIOS) and its line of the text menu (SAY);
 #   grub.cfg:     the class of the entry, which names the picture that GRUB draws for it (packages/tools/grub/theme:
 #                 its name and its help text, drawn; GRUB writes the title itself in no colour). Where GRUB has no
 #                 theme and writes the titles (a firmware without a graphics mode), the title still says read-only.
-# Each line is one of two forms, and nothing else of the menu changes, with all that a change of the default has: a
+# With it, the names and the help texts of the four entries in the menu of the BIOS, in a syslinux.cfg that a version
+# before 3.0 wrote, become the ones of today, which are those of the UEFI menu (an update does not write the menus).
+# Each line is one of the forms that are written here, and nothing else of the menu changes, with all that a change of the default has: a
 # menu that this system makes, the lock, the copy written through and read back, and both menus or none. GRUB draws
 # nothing for an entry whose class has no picture, so the class that says writable is given only where each folder
 # of the theme on the boot partition that has the picture of the entry has that one too (since 2.0; an update keeps
@@ -1522,77 +1524,71 @@ option_change() {
 # made as the setting and the list say, whatever the menu showed).
 LABEL_GRUB_RO="menuentry \"$SHOWS_GRUB\" --class hades-internal {"
 LABEL_GRUB_RW="menuentry \"$SHOWS_GRUB\" --class hades-internal-write {"
-LABEL_MENU_RO="  MENU LABEL Run (internal disks read-only)"
-LABEL_MENU_RW="  MENU LABEL Run (internal disks, some writable)"
-LABEL_HELP_RO="                Like Run, and shows the internal disks, mounted read-only."
-LABEL_HELP_RW="                Like Run; the partitions chosen in the settings are writable."
+LABEL_HELP_RO="           The same, and their files open read-only."
+LABEL_HELP_RW="           As always, and the partitions you allowed can be written to."
 LABEL_SAY_RO="SAY internal:  like run, and shows the internal disks, mounted read-only"
 LABEL_SAY_RW="SAY internal:  like run; the partitions chosen in the settings are writable"
 THEME=$FLASH/EFI/BOOT/hades
 PARTITIONS=/usr/lib/libreelec/internal-partitions
 
-# What the menu $2 says ($1: syslinux or grub): read-only, writable, mixed (lines of both forms) or none
-label_of() {
-  local ro rw
-  case "$1" in
-    syslinux)
-      ro=$(grep -c -x -F -e "$LABEL_MENU_RO" -e "$LABEL_HELP_RO" -e "$LABEL_SAY_RO" "$2" 2>/dev/null)
-      rw=$(grep -c -x -F -e "$LABEL_MENU_RW" -e "$LABEL_HELP_RW" -e "$LABEL_SAY_RW" "$2" 2>/dev/null)
-      ;;
-    grub)
-      ro=$(grep -c -x -F -e "$LABEL_GRUB_RO" "$2" 2>/dev/null)
-      rw=$(grep -c -x -F -e "$LABEL_GRUB_RW" "$2" 2>/dev/null)
-      ;;
-  esac
-  ro=${ro:-0}
-  rw=${rw:-0}
-  if [ "$ro" -gt 0 ] && [ "$rw" -gt 0 ]; then
-    echo mixed
-  elif [ "$rw" -gt 0 ]; then
-    echo writable
-  elif [ "$ro" -gt 0 ]; then
-    echo read-only
-  else
-    echo none
+# The lines of the menu $1 (syslinux or grub) that say something of an entry, in every form that a version wrote, each
+# with what it is to be when the entry is to say $2 (read-only or writable), after a tab
+label_lines() {
+  local help="$LABEL_HELP_RO" said="$LABEL_SAY_RO" class="$LABEL_GRUB_RO" t="	" h="                " n="           "
+  local l="  MENU LABEL"
+  if [ "$2" = writable ]; then
+    help=$LABEL_HELP_RW said=$LABEL_SAY_RW class=$LABEL_GRUB_RW
   fi
+  if [ "$1" = grub ]; then
+    cat <<EOF
+$LABEL_GRUB_RO$t$class
+$LABEL_GRUB_RW$t$class
+EOF
+    return 0
+  fi
+  cat <<EOF
+$LABEL_HELP_RO$t$help
+$LABEL_HELP_RW$t$help
+${h}Like Run, and shows the internal disks, mounted read-only.$t$help
+${h}Like Run; the partitions chosen in the settings are writable.$t$help
+$LABEL_SAY_RO$t$said
+$LABEL_SAY_RW$t$said
+$l Run (internal disks read-only)$t$l Start and see the disks of the PC
+$l Run (internal disks, some writable)$t$l Start and see the disks of the PC
+$l Run (recommended)$t$l Start LibreELEC Hades
+${h}The normal start. The other NVMe and SATA disks stay hidden.$t${n}As always. The other disks of the PC stay hidden.
+$l Live$t$l Try without saving anything
+${h}Settings and add-ons stay in memory only, gone at power off.$t${n}Settings and add-ons are forgotten when it turns off.
+$l Installer$t$l Install on a disk
+${h}Installs it on a disk you choose, erasing it. Asks twice first.$t${n}It erases the disk you choose, and asks twice before.
+EOF
 }
 
-# The menu $2 ($1: syslinux or grub) with each line of the other form in the form of $3 (read-only or writable), and
-# every other line as it is
-LABEL_SWAP='
-{
-  if ($0 == f1) print t1
-  else if ($0 == f2) print t2
-  else if ($0 == f3) print t3
-  else print
+# What the menu $2 says ($1: syslinux or grub): read-only, writable, mixed (lines of both forms, or of a version of
+# before) or none
+label_of() {
+  { label_lines "$1" read-only; echo; label_lines "$1" writable; echo; cat "$2" 2>/dev/null; } | awk -F '\t' '
+    part < 2 { if ($0 == "") part++; else if (part) rw[$1] = $2; else ro[$1] = $2; next }
+    !($0 in ro) { next }
+    ro[$0] != rw[$0] { says++ }
+    ro[$0] != $0 { r++ }
+    rw[$0] != $0 { w++ }
+    END { print !says ? "none" : !r ? "read-only" : !w ? "writable" : "mixed" }'
 }
-'
+
+# The menu $2 ($1: syslinux or grub) with each of those lines as it is to be when the entry says $3 (read-only or
+# writable), and every other line as it is
 label_swap() {
-  case "$1/$3" in
-    syslinux/writable)
-      awk -v f1="$LABEL_MENU_RO" -v f2="$LABEL_HELP_RO" -v f3="$LABEL_SAY_RO" \
-          -v t1="$LABEL_MENU_RW" -v t2="$LABEL_HELP_RW" -v t3="$LABEL_SAY_RW" "$LABEL_SWAP" "$2" ;;
-    syslinux/read-only)
-      awk -v f1="$LABEL_MENU_RW" -v f2="$LABEL_HELP_RW" -v f3="$LABEL_SAY_RW" \
-          -v t1="$LABEL_MENU_RO" -v t2="$LABEL_HELP_RO" -v t3="$LABEL_SAY_RO" "$LABEL_SWAP" "$2" ;;
-    grub/writable)
-      awk -v f1="$LABEL_GRUB_RO" -v f2="$LABEL_GRUB_RO" -v f3="$LABEL_GRUB_RO" \
-          -v t1="$LABEL_GRUB_RW" -v t2="$LABEL_GRUB_RW" -v t3="$LABEL_GRUB_RW" "$LABEL_SWAP" "$2" ;;
-    grub/read-only)
-      awk -v f1="$LABEL_GRUB_RW" -v f2="$LABEL_GRUB_RW" -v f3="$LABEL_GRUB_RW" \
-          -v t1="$LABEL_GRUB_RO" -v t2="$LABEL_GRUB_RO" -v t3="$LABEL_GRUB_RO" "$LABEL_SWAP" "$2" ;;
-    *) return 1 ;;
-  esac
+  { label_lines "$1" "$3"; echo; cat "$2"; } | awk -F '\t' '
+    !menu { if ($0 == "") menu = 1; else to[$1] = $2; next }
+    { print ($0 in to) ? to[$0] : $0 }'
 }
 
 # The lines of the menu $2 ($1: syslinux or grub) that a change of what the entry says leaves alone
 label_rest() {
-  case "$1" in
-    syslinux) grep -v -x -F -e "$LABEL_MENU_RO" -e "$LABEL_HELP_RO" -e "$LABEL_SAY_RO" \
-                -e "$LABEL_MENU_RW" -e "$LABEL_HELP_RW" -e "$LABEL_SAY_RW" "$2" ;;
-    grub) grep -v -x -F -e "$LABEL_GRUB_RO" -e "$LABEL_GRUB_RW" "$2" ;;
-  esac
-  return 0
+  { label_lines "$1" read-only; label_lines "$1" writable; echo; cat "$2"; } | awk -F '\t' '
+    !menu { if ($0 == "") menu = 1; else known[$1] = known[$2] = 1; next }
+    !($0 in known)'
 }
 
 # Whether GRUB has a picture for the class that says writable wherever it has one for the entry (above)

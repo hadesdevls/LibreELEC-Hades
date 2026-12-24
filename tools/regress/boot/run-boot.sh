@@ -1520,7 +1520,7 @@ stage_menulabel() {
     "$RG_W/menu-label" "$T/$KL"
   v=$(rg_pass "$L" '^menu-label: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item menu-label "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 K1 K2 K3; do
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 K1 K2 K3; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item menu-label.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
     else rg_item menu-label.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
   done
@@ -1694,7 +1694,7 @@ stage_bootfonts() {
   if ! python3 -I -c 'import PIL, numpy' 2> /dev/null; then
     rg_item boot-fonts NOT-RUN "no Pillow or NumPy in the Python of the host"; return 0
   fi
-  rg_le_tree "$T" packages/tools/grub/theme packages/mediacenter/kodi/brand/src distributions/LibreELEC/splash
+  rg_le_tree "$T" packages/tools/grub/theme packages/mediacenter/kodi/brand/src
   ver=$(rg_pkgvar $P PKG_VERSION); sha=$(rg_pkgvar $P PKG_SHA256)
   tb=$(rg_source liberation-fonts-ttf "liberation-fonts-ttf-$ver.tar.gz")
   if [ -z "$tb" ] || [ "$(sha256sum < "$tb" | cut -c1-64)" != "$sha" ]; then

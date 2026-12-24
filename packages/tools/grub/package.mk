@@ -128,16 +128,18 @@ makeinstall_target() {
   ! grep -a -q -F "(memdisk)/boot/grub" bootx64.efi || die "grub: the prefix of bootx64.efi is the memdisk"
   python3 -I -c 'import sys; sys.exit(0 if open(sys.argv[2], "rb").read() in open(sys.argv[1], "rb").read() else 1)' \
     bootx64.efi ${PKG_BUILD}/memdisk.tar || die "grub: bootx64.efi does not hold the memdisk of the fonts"
-  # (what the menu of the systems is made of: its commands in both programs, and its themes)
+  # (what the menu of the systems is made of: its commands in both programs, and its themes; and in every theme the
+  # sizes by which hades-picture draws its writing in the language of the person, and that writing in English)
   for f in bootia32.efi bootx64.efi; do
     for w in bootnext bootentry unixtime chosen_by; do
       grep -a -q -F "${w}" ${f} || die "grub: ${f} has not what the menu of the systems needs (${w})"
     done
   done
   for f in ${PKG_DIR}/theme/hades/*/theme.txt; do
-    for l in systems.txt systems-list.txt systems-text.txt; do
+    for l in systems.txt systems-list.txt systems-text.txt heading.png hint.png count.png tick.png; do
       [ -s ${f%theme.txt}${l} ] || die "grub: the theme has no ${f%theme.txt}${l}"
     done
+    grep -q '^# hades-menu: scale=' ${f} || die "grub: ${f} does not say the sizes of its writing"
   done
   for f in $(sed -n 's|^ *\(if \)\{0,1\}loadfont "${hades_fonts}/\([^"]*\)".*|\2|p' ${PKG_DIR}/theme/hades/theme.cfg); do
     [ -f ${PKG_BUILD}/.memdisk/fonts/${f} ] || die "grub: theme.cfg loads ${f}, which the memdisk has not"
