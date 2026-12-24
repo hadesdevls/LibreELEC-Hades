@@ -18,6 +18,21 @@ In 3.0 a skin that provides the full set of pages, including the overview and Do
 
 Label the reason **Picture profile** even when `hades.pic.profile` (the name) is empty. Both are details of the current video. A match can leave `hades.pic.changed` empty. Use the [same sample](#reading-details-from-a-python-add-on) for all three fields. Treat the reason as display text and leave room for it to scroll.
 
+### The sentence of the overview
+
+While the player information is open, or while an add-on [asks for the details](#reading-details-from-a-python-add-on), these say what the first page says in its sentence. They hold codes, not text: a skin gives each code its own words.
+
+| Property | What it holds |
+| --- | --- |
+| `hades.sum.state` | `ok`, `note` (something worth knowing) or `warn` (something is wrong) |
+| `hades.sum.head` | The heading: what goes out, against what the video is. `dv`, `hdr10plus`, `hdr10`, `hlg` and `sdr` for a video that goes out as it was made; `dv_hdr10`, `dv_sdr` or `hdr10plus_hdr10` for one that goes out as something else; `hdr_as_sdr` and `hdr_lost` for HDR sent as SDR, by choice or not |
+| `hades.sum.code` | What the sentence says, such as `ok`, `dv_not_native`, `hdr_to_sdr`, `frames_dropped`, `frames_gpu`, `rate_mismatch`, `audio_decoded` or `hdr10plus_not_sent` |
+| `hades.sum.arg` | The reason or the number that the sentence has in it, or empty |
+| `hades.sum.todo` | What to do about it, such as `tv`, `mode`, `rate`, `hdr` or `system`, or empty |
+| `hades.sum.more` | How many other things are worth saying |
+
+A code that a skin does not know can appear in a later version: show the state and a general sentence for it. The pages of LibreELEC Hades in `system/hades` have the words for every code.
+
 ### The Playback page
 
 Since 3.0, while the player information is open:
@@ -72,17 +87,17 @@ Version 1 has five parts separated by `|`. Fields inside each part use `:`. Skip
 | Part | Fields in order |
 | --- | --- |
 | Version | `1` |
-| Source | Signal, DV profile, compatibility ID for profile 8, layers, width, height, frames per second × 1,000 |
+| Source | Signal, DV profile, compatibility ID for profile 8, layers, width, height, frames per second x 1,000 |
 | Processing | Scaling label, method, tone mapping label, curve |
-| Output | Signal, DV transport, refresh rate in Hz × 1,000 |
-| Picture profile | `-`, or `manual` or `auto` followed by profile number and total count. A matched automatic rule also includes format, width, height, scan, frame rate × 1,000, exclusive lower and inclusive upper mastering peaks in cd/m² and a flag for a display condition. |
+| Output | Signal, DV transport, refresh rate in Hz x 1,000 |
+| Picture profile | `-`, or `manual` or `auto` followed by profile number and total count. A matched automatic rule also includes format, width, height, scan, frame rate x 1,000, exclusive lower and inclusive upper mastering peaks in cd/m² and a flag for a display condition. |
 
 - Signals are `sdr`, `hlg`, `hdr10plus`, `dv`, `hdr10` (source), `pq` or `hdrgamma` (output), or `-` if unknown. Zero means no reading for a size, rate or DV profile. Transport is 1 for TV-led DV, 2 for low latency or 0 when neither is confirmed.
 - Layers are `BL`, `FEL`, `FELGAP`, `MEL`, `MELSKIP` or `-`. A gap means the FEL residual was omitted for that picture. A skipped MEL needs no residual.
-- The label numbers refer to Hades' Estuary strings 64566–64580. Method 1 through 7 follows `dvbridge_upscale_method`. Curve 1 through 5 is libplacebo spline, BT.2390, BT.2390 (libplacebo), SMPTE ST 2094-10 or, since 3.0, the spline with the shadows kept. Zero indicates that there is no specific method or curve to name.
+- The label numbers refer to Hades' Estuary strings 64566 to 64580. Method 1 through 7 follows `dvbridge_upscale_method`. Curve 1 through 5 is libplacebo spline, BT.2390, BT.2390 (libplacebo), SMPTE ST 2094-10 or, since 3.0, the spline with the shadows kept. Zero indicates that there is no specific method or curve to name.
 - Profile numbers start at one. Zero means no profile was chosen. Automatic conditions describe the rule that selected this profile. Formats are `any` (any HDR), `dv`, `dv5`, `dv7`, `dv8`, `hdr10`, `hdr10plus` and `hlg`. Scan 1 is progressive and 2 is interlaced. Zero omits a condition or bound. The display flag is 1 when the rule requires a particular display.
 
-For example, `1|sdr:0:0:-:1920:1080:23976|64568:3:64574:0|sdr:0:47952|-` describes 1920 × 1080 SDR at 23.976 fps upscaled with FSRCNNX x2 (16-0-4-1), with no Hades tone curve, sent as SDR at 47.952 Hz. The source dimensions alone do not specify the scan.
+For example, `1|sdr:0:0:-:1920:1080:23976|64568:3:64574:0|sdr:0:47952|-` describes 1920x1080 SDR at 23.976 fps upscaled with FSRCNNX x2 (16-0-4-1), with no Hades tone curve, sent as SDR at 47.952 Hz. The source dimensions alone do not specify the scan.
 
 ## Controlling the video analyzer
 
@@ -152,9 +167,15 @@ Since 3.0. A skin that asks for none of this, as Estuary, works as it does in Ko
 
 **The first item instead of "..".** With `<views skipparent="true">50,500</views>` in the XML of a window, a folder that is opened for the first time has the first item after ".." selected. The selection of a folder that one comes back to is kept, and the first unwatched episode still comes first where that is set.
 
+**A row with one line or with several.** In the selection dialog (`DialogSelect.xml`), each row of the list with details has the property `hades.oneline`: true where the text under its name fits in one line, so that a skin can center the two. To measure it with your own letter, give the dialog a label with the id 9 that nobody sees, with the font and the width of that line. Without it, Kodi goes by the number of letters.
+
 ## The picture on another display
 
 Since 3.0. The built-in function `Action(switchdisplay)` moves the picture to the next display of the same graphics card. `System.CanSwitchDisplay` is true while there is one, and `System.SwitchDisplayLabel` is the text for its button, such as "Show on LG TV", empty while there is none. The power menu of Estuary has it so.
+
+## Restarting into another system
+
+`System.CanRebootToWindows` is true where the next start of the PC can be Windows, for this once, and the built-in function `RebootToWindows` does it. Since 3.0 there is the same for another system, such as SteamOS or another Linux: `System.CanRebootToOtherSystem` says whether there is one, `System.RebootToOtherSystemLabel` is the text for its button, with the name of the system, or "Restart into another system" where there are several, and `RebootToOtherSystem` does it, after a list where there are several. A system that nobody has allowed yet is asked about at the PC first.
 
 The rows of add-ons on Home and the search in several of them are parts of the Hades look and work only in it. Home of any other skin can list a folder of an add-on as in Kodi.
 
