@@ -3261,6 +3261,8 @@ stage_audio() {
     'Music factory failures: WAV 0/6, MIME 0/4, tags 0/4, extension 0/4' || return 1
   check_summary music-scan audio/music/scanner '123 checks of a music scan cut short or without its share' \
     'Music scan failures: 0/123' || return 1
+  check_summary music-rescan audio/music/rescan '652 folders scanned again, with songs added, moved and removed' \
+    'Music rescan failures: 0/652' || return 1
 }
 
 pulse_monitor_result() {
