@@ -55,6 +55,7 @@ TEST(ActiveAreaThreeD, AnyStereoFlagTurnsTheZoomOff)
   EXPECT_NE(base.find("unsigned int stereo_mode  = CONF_FLAGS_STEREO_MODE_MASK(m_iFlags);"), std::string::npos);
   EXPECT_NE(base.find("if (ZoomToActiveArea(stereo_mode, inputFrameRatio))"), std::string::npos);
   // and any of it keeps Kodi's own place of the picture
-  EXPECT_NE(base.find("  else if (stereoMode != 0 || m_renderOrientation != 0)\n    off = ACTIVEAREA::OFF_3D;\n"),
+  // (3.0: but for the shape of the user's screen, whose area is the one of each eye: ScreenShape.h)
+  EXPECT_NE(base.find("  else if ((stereoMode != 0 && !m_shaped) || m_renderOrientation != 0)\n    off = ACTIVEAREA::OFF_3D;\n"),
             std::string::npos);
 }

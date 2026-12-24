@@ -52,6 +52,8 @@ static Kodi Defaults()
          {"videoscreen.hadeshdr10adapt", {0, 0}},    {"videoscreen.hadeshdr10scenes", {0, 0}},
          {"videoscreen.hadeshdr10brightness", {0, 0}}, {"videoscreen.hadeshdr10highlights", {0, 0}},
          {"videoscreen.hadeshdr10specks", {0, 0}},
+         // (3.0: the black of the film, and what is laid over it left out of what is measured, on by default)
+         {"videoscreen.hadesraisedblack", {0, 0}},   {"videoscreen.hadesburntsubs", {1, 1}},
          {"videoscreen.hadeshdr10limiton", {0, 0}},  {"videoscreen.hadesdvfromhdr10", {0, 0}},
          {"videoscreen.hadesdvfromhdr10plusmode", {0, 0}}, {"videoscreen.hadeshlgasdv", {0, 0}},
          // (1.2.3: the boolean that videoscreen.hadesdvfromhdr10plusmode took over, kept hidden for earlier builds)
@@ -202,6 +204,14 @@ int main()
     k = Defaults();
     k.s["videoscreen.hadeshdr10brightness"].first = 1;
     expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "brightness changed", "highlights first: the brightness changed");
+    // (3.0: the black of a film taken out, of what Hades maps, and the burnt subtitles counted again, of HDR10 alone)
+    k = Defaults();
+    k.s["videoscreen.hadesraisedblack"].first = 1;
+    k.s["videoscreen.hadesburntsubs"].first = 0;
+    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "film black taken out, burnt subtitles counted" &&
+               Line(ChangedFor(DV_HDR10, read(k)), nullptr) == "film black taken out" &&
+               ChangedFor(DV_NATIVE, read(k)).empty(),
+           "the black of the film and the burnt subtitles, named where they act");
   }
 
   // (2.0) the trim pass where Hades maps Dolby Vision to an HDR display, on by default: turned off, it is named for

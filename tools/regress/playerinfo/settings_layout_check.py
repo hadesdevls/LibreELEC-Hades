@@ -155,7 +155,13 @@ L = {
                          ('videoscreen.hadesfilmpeak', 3), ('videoscreen.hadessaturation', 2),
                          ('videoscreen.hadeshue', 2)] +
          [('videoscreen.hades%s%s' % (what, of), 3) for what in ('sat', 'hue')
-          for of in ('red', 'yellow', 'green', 'cyan', 'blue', 'magenta')] + [('videoscreen.hadescurves', 4)]),
+          for of in ('red', 'yellow', 'green', 'cyan', 'blue', 'magenta')] +
+         [('videoscreen.hadesraisedblack', 2), ('videoscreen.hadescurves', 4)]),
+        # (3.0) the shape of the screen
+        ('5', '66831', [('videoscreen.hadesscreenshape', 2), ('videoscreen.hadesscreenat', 2),
+                         ('videoscreen.hadesedgetop', 2), ('videoscreen.hadesedgebottom', 2),
+                         ('videoscreen.hadesedgeleft', 2), ('videoscreen.hadesedgeright', 2),
+                         ('videoscreen.hadesscreenadjust', 2)]),
     ],
     ('player', 'videoplayer'): [
         ('1', None, [('videoplayer.hadesmkveditions', 2)]),

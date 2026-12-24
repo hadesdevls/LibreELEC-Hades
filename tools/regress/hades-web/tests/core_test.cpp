@@ -613,6 +613,7 @@ static void Settings(const char* table)
       {"videoscreen.hadesfinesdr", "eleven values in one text: the TV has a window of sliders for them"},
       {"videoscreen.hadesfinehdr", "eleven values in one text: the TV has a window of sliders for them"},
       {"videoscreen.hadesdisplaycolours", "eight numbers in one text: the TV has a window for them"},
+      {"videoscreen.hadesscreenadjust", "it opens a window on the TV: the page has its values"},
       {"audiooutput.hadesequalizer", "the page has the equalizer apart (Op::EQUALIZER)"},
   };
   std::ifstream file(table);

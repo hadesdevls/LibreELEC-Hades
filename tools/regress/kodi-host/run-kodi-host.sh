@@ -1361,6 +1361,9 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (3.0: the picture by hand: what is kept of each display, and in the source its settings, words and hooks)
       display_values) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/byhand/display_values_test.cpp -o $D/t ;;
       by_hand_src) cp $S/byhand/by_hand_src.py $D/t ;;
+      # (3.0: the shape of the user's screen, and the film whole in it)
+      screen_shape) $CXX ${WERR:-} $SAN -I $X $S/byhand/screen_shape_test.cpp \
+                      $X/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp -o $D/t ;;
       content_type-old-rule) $CXX $SAN -DOLD_RULE -I $X $H/content_type_test.cpp -o $D/t ;;
       # (1.3: the primaries and the matrix of PQ or HLG that does not say them, utils/HdrColour.h; the rule before must
       # fail)
@@ -1850,7 +1853,7 @@ pass_re() {
     vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|hdr_type|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
     display_lut_loader|display_lut_loader-tsan|mmr_table_choice) echo '^PASSED$' ;;
     lut_src) echo '^LUT-SRC PASSED$' ;;
-    display_values) echo '^PASSED: 0 failed of ' ;;
+    display_values|screen_shape) echo '^PASSED: 0 failed of ' ;;
     by_hand_src) echo '^BY-HAND-SRC PASSED$' ;;
     info_refresh_src) echo '^INFO-REFRESH-SRC PASSED$' ;;
     keymap_check) echo '^KEYMAP-CHECK PASSED$' ;;
@@ -3420,8 +3423,8 @@ stage_projector() {
 # 3.0: the picture by hand (what the bridge draws of it: tools/regress/dvbridge, stage hand)
 STAGES="$STAGES byhand"
 stage_byhand() {
-  check display_values by_hand_src
-  mutants display_values by_hand_src
+  check display_values by_hand_src screen_shape
+  mutants display_values by_hand_src screen_shape
   mutants_clean
 }
 # 1.3: the window's surface made again while Kodi runs (GBMUtils.cpp, DRMFramebuffer.h, DRMUtils.cpp)

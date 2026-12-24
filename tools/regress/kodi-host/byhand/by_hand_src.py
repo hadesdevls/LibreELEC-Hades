@@ -65,11 +65,11 @@ def worded(n, what):
 # the film's
 profiles = read('xbmc/settings/HadesProfiles.h')
 lst = body(profiles, 'inline const std::vector<std::string>& Settings()')
-FILM = re.findall(r'"(videoscreen\.hades(?:map|scene|filmpeak|curve|sat|hue)[a-z]*)"', lst)
-need(len(FILM) == 23, f'a profile holds {len(FILM)} settings of the film by hand, 23 expected')
+FILM = re.findall(r'"(videoscreen\.hades(?:map|scene|filmpeak|curve|sat|hue|raisedblack)[a-z]*)"', lst)
+need(len(FILM) == 24, f'a profile holds {len(FILM)} settings of the film by hand, 24 expected')
 dialog = read('xbmc/dialogs/GUIDialogHadesPicture.cpp')
 ids = dict(re.findall(r'SETTING_(VIDEOSCREEN_HADES[A-Z]+) =\s*"([^"]+)"', read('xbmc/settings/Settings.h')))
-shown = [ids.get(n) for n in re.findall(r'CSettings::SETTING_(VIDEOSCREEN_HADES[A-Z]+)', body(dialog, 'std::array<const char*, 23> FILM'))]
+shown = [ids.get(n) for n in re.findall(r'CSettings::SETTING_(VIDEOSCREEN_HADES[A-Z]+)', body(dialog, 'std::array<const char*, 24> FILM'))]
 need(sorted(filter(None, shown)) == sorted(FILM), f'the window of the film has other settings: {sorted(set(FILM) ^ set(filter(None, shown)))}')
 changed = read('xbmc/settings/PictureDefaults.h')
 LIMITS = {'map': (-100, 100), 'sat': (-100, 100), 'hue': (-30, 30)}
@@ -87,10 +87,16 @@ for sid in FILM:
             at = [int(c.findtext(x)) for x in ('minimum', 'step', 'maximum')]
             need(at[0] == low and at[2] == high and (0 - low) % at[1] == 0, f'{sid} goes from {at[0]} to {at[2]} by {at[1]}')
     need(f'{{"{sid}", ' in changed, f'the player information does not say that {sid} was changed')
+manager = read('xbmc/guilib/GUIWindowManager.cpp')
+for draws, times in (('void CGUIWindowManager::RenderPassSingle() const', 2), ('void CGUIWindowManager::RenderPassDual() const', 4)):
+    b = body(manager, draws)
+    need(b.count('DrawWindow(') == times and 'DoRender(' not in b, f'{draws}: a window that is not cut to the shape of the screen')
+need('CCutToScreenShape cut(window->GetID() != WINDOW_FULLSCREEN_VIDEO);' in body(manager, 'void DrawWindow('),
+     'the shape of the screen cuts the picture of the video, or not the menus')
 fillers = read('xbmc/settings/Settings.cpp')
 for sid in FILM:
-    name = xml[sid].findtext('constraints/options') if xml.get(sid) is not None else None
-    if name:
+    name = (xml[sid].findtext('constraints/options') or '').strip() if xml.get(sid) is not None else None
+    if name: # (or a list of its own, of texts)
         need(f'"{name}", CGUIDialogHadesPicture::' in fillers, f'nobody fills the values of {sid} ({name})')
 
 # the display's
@@ -117,7 +123,7 @@ need('m_stateTold = StateText(*setting);' in body(dialog, 'CVariant CGUIDialogHa
 state = re.search(r'enum class State\n\{(.*?)\n\};', hand, re.S)
 listed = re.search(r'constexpr int words\[\] = \{([^}]*)\};', body(hand, 'inline int StateWord('))
 need(state is not None and listed is not None and
-     len(re.findall(r'^  [A-Z_]+,', state.group(1), re.M)) == len(set(listed.group(1).split(', '))), 'a state without words of its own')
+     len(re.findall(r'^  [A-Z_]+,', state.group(1), re.M)) == len(set(re.split(r',\s+', listed.group(1).strip()))), 'a state without words of its own')
 
 # ... its rows show what it sets itself, and it makes way for the comparison
 moved = body(dialog, 'void CGUIDialogHadesPicture::OnSettingChanged(')
