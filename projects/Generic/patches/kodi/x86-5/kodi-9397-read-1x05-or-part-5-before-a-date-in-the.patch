@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 16:57:20 +0000
+Subject: [PATCH] [Video] Read 1x05 or Part 5 before a date in the folder's
+ name.
+
+The two default patterns for an episode's air date were the only ones
+that looked anywhere in the path, and they came before 1x05, Part 5, a
+special's title and 105. So Show/Recorded 2023-11-05/Show 1x05.mkv was
+the episode aired on 5 November 2023 rather than episode 5 of season
+1, and Show/2023-11-04/Show.2023-11-05.mkv the episode aired on the
+4th.
+
+Both now look in the file's name alone. Copies that look anywhere in
+the path come after the 1x05, Part and special patterns, and before
+the greedy one that reads 105 as episode 5 of season 1, which stays
+the last. The file's own name now wins over a folder's date with 1x05,
+Part 5 or a special's title, as it already did with S01E05 or E05. A
+bare number still loses to a dated folder, as before: Show 105.mkv,
+Show 2023.mkv or Show_BBC_2023_11_05.wtv in Show/2023-11-05 gets the
+folder's date. Show/2023-11-05/episode.mkv, whose name has neither,
+still gets its date, and a disc, which is named by its folder, is
+dated as before.
+
+The Part pattern took only / as a separator, as it was escaped. On
+Windows it read a Part in a folder's name, which would now win over
+that folder's date: C:\Show\2023-11-05\Show.Part.5.extra\video.mkv was
+episode 5. And it missed one at the start of a file's name, as in
+C:\Show\Part 5.mkv. It takes \ as well now, as the other patterns do,
+so a path on Windows is read as one elsewhere is.
+
+Users who replace <tvshowmatching> keep their own patterns. Episodes
+stored wrongly before stay until their show is refreshed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6e0a49cc7812314b1521b8bf105f98ea47f9a126)
+---
+ xbmc/settings/AdvancedSettings.cpp | 17 +++++++---
+ xbmc/test/TestEpisodeUtils.cpp     | 51 ++++++++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index 9e7b292ef2926f7a5f156c404b0f5414baad4c60..e5cc8b93f91b4c15397ef9fac6e09facd18593a9 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -425,18 +425,25 @@ void CAdvancedSettings::Initialize()
+   // foo.ep01, foo.EP_01, foo.E01
+   m_tvshowEnumRegExps.emplace_back(
+       false, "[\\._ -]?()e(?:p[ ._-]?)?([0-9]+(?:(?:[a-i]|\\.[1-9])(?![0-9]))?)([^\\\\/]*)$");
+-  // foo.yyyy.mm.dd.* (byDate=true)
+-  m_tvshowEnumRegExps.emplace_back(true, "([0-9]{4})[\\.-]([0-9]{2})[\\.-]([0-9]{2})");
+-  // foo.mm.dd.yyyy.* (byDate=true)
+-  m_tvshowEnumRegExps.emplace_back(true, "([0-9]{2})[\\.-]([0-9]{2})[\\.-]([0-9]{4})");
++  // foo.yyyy.mm.dd.* (byDate=true), in the file's name. A date in a folder's name is looked for
++  // further down, so that it doesn't win over an episode's number in the file's name.
++  m_tvshowEnumRegExps.emplace_back(true,
++                                   "([0-9]{4})[\\.-]([0-9]{2})[\\.-]([0-9]{2})(?=[^\\\\/]*$)");
++  // foo.mm.dd.yyyy.* (byDate=true), in the file's name
++  m_tvshowEnumRegExps.emplace_back(true,
++                                   "([0-9]{2})[\\.-]([0-9]{2})[\\.-]([0-9]{4})(?=[^\\\\/]*$)");
+   // foo.1x09* or just /1x09*
+   m_tvshowEnumRegExps.emplace_back(
+       false, "[\\\\/\\._ \\[\\(-]([0-9]+)x([0-9]+(?:(?:[a-i]|\\.[1-9])(?![0-9]))?)([^\\\\/]*)$");
+   // Part I, Pt.VI, Part 1
+   m_tvshowEnumRegExps.emplace_back(false,
+-                                   "[\\/._ -]p(?:ar)?t[_. -]()([ivx]+|[0-9]+)([._ -][^\\/]*)$");
++                                   "[\\\\/._ -]p(?:ar)?t[_. -]()([ivx]+|[0-9]+)([._ -][^\\\\/]*)$");
+   // This regexp is for matching special episodes by their title, e.g. foo.special.mp4
+   m_tvshowEnumRegExps.emplace_back(false, "[\\\\/]([^\\\\/]+)\\.special\\.[a-z0-9]+$", 0, true);
++  // foo/yyyy.mm.dd/*, foo/mm.dd.yyyy/* (byDate=true), a date in a folder's name. It still wins
++  // over the greedy pattern below, which would take a year in the file's name for an episode.
++  m_tvshowEnumRegExps.emplace_back(true, "([0-9]{4})[\\.-]([0-9]{2})[\\.-]([0-9]{2})");
++  m_tvshowEnumRegExps.emplace_back(true, "([0-9]{2})[\\.-]([0-9]{2})[\\.-]([0-9]{4})");
+ 
+   // foo.103*, 103 foo
+   // This regex is greedy and will match years in show names.  It should always be last.
+diff --git a/xbmc/test/TestEpisodeUtils.cpp b/xbmc/test/TestEpisodeUtils.cpp
+index 5b932b9d2bac25aa55b7b62bb6da06bfabf78bf9..eedde0e191fabfa38f9b9404c585e38004a140e5 100644
+--- a/xbmc/test/TestEpisodeUtils.cpp
++++ b/xbmc/test/TestEpisodeUtils.cpp
+@@ -134,6 +134,57 @@ TEST_P(TestEnumerateEpisodes, EnumerateEpisodeItem)
+ 
+ INSTANTIATE_TEST_SUITE_P(EnumerateEpisodeItem, TestEnumerateEpisodes, ValuesIn(TestData));
+ 
++struct DateTestEntry
++{
++  const char* path;
++  KODI::VIDEO::EPISODE episode;
++  //! yyyy-mm-dd, or empty for an episode found by its number
++  const char* date;
++};
++
++static const DateTestEntry DateTestData[] = {
++    // in the file's name
++    {"/Show/Show.2023-11-05.mkv", {}, "2023-11-05"},
++    {"/Show/Show.11.05.2023.mkv", {}, "2023-11-05"},
++    {"/Show/2023-11-04/Show.2023-11-05.mkv", {}, "2023-11-05"},
++    // in a folder's name, for a file whose name holds neither a date nor an episode
++    {"/Show/2023-11-05/episode.mkv", {}, "2023-11-05"},
++    {"/Show/11-05-2023/episode.mkv", {}, "2023-11-05"},
++    // in a folder's name, for a file whose name holds only a bare number, which may be a year
++    {"/Show/Recorded 2023-11-05/Show 105.mkv", {}, "2023-11-05"},
++    {"/Show/2023-11-05/Show_BBC_2023_11_05.wtv", {}, "2023-11-05"},
++    // in a folder's name, for a file whose name holds an episode
++    {"/Show/Recorded 2023-11-05/Show S01E05.mkv", {1, 5}, ""},
++    {"/Show/Recorded 2023-11-05/Show 1x05.mkv", {1, 5}, ""},
++    {"/Show/Recorded 11-05-2023/Show 1x05.mkv", {1, 5}, ""},
++    {"/Show/Recorded 2023-11-05/Show.Part.5.mkv", {1, 5}, ""},
++    {"C:\\Show\\Recorded 2023-11-05\\Show 1x05.mkv", {1, 5}, ""},
++    {"/Show/Recorded 2023-11-05/Part 5.mkv", {1, 5}, ""},
++    {"C:\\Show\\Recorded 2023-11-05\\Part 5.mkv", {1, 5}, ""},
++    // a Part in a folder's name is no episode
++    {"/Show/2023-11-05/Show.Part.5.extra/video.mkv", {}, "2023-11-05"},
++    {"C:\\Show\\2023-11-05\\Show.Part.5.extra\\video.mkv", {}, "2023-11-05"},
++};
++
++class TestEnumerateEpisodesByDate : public Test, public WithParamInterface<DateTestEntry>
++{
++};
++
++TEST_P(TestEnumerateEpisodesByDate, EnumerateEpisodeItem)
++{
++  const DateTestEntry& entry = GetParam();
++  SCOPED_TRACE(entry.path);
++
++  CFileItem item(entry.path, false);
++  KODI::VIDEO::EPISODELIST result;
++  ASSERT_TRUE(CEpisodeUtils::EnumerateEpisodeItem(&item, result));
++  ASSERT_EQ(1U, result.size());
++  EXPECT_EQ(entry.episode, result[0]);
++  EXPECT_EQ(entry.date, result[0].cDate.IsValid() ? result[0].cDate.GetAsDBDate() : "");
++}
++
++INSTANTIATE_TEST_SUITE_P(EnumerateEpisodeItem, TestEnumerateEpisodesByDate, ValuesIn(DateTestData));
++
+ TEST(TestEnumerateEpisodes, EnumerateEpisodeItemByTitle)
+ {
+   CFileItem item("/foo.special.mp4", false);
