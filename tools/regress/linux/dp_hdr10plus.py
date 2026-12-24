@@ -38,14 +38,14 @@ CUT = (
              'hdmi_dolby_vendor_infoframe_pack', 'hdmi_drm_infoframe_init', 'hdmi_drm_infoframe_check_only',
              'hdmi_drm_infoframe_pack_only', 'hdmi_drm_infoframe_unpack_only')),
     (HDMI, ('hsw_infoframe_enable', 'hsw_dip_data_reg', 'hsw_dip_data_size', 'hsw_write_infoframe',
-            'hsw_read_infoframe', 'hsw_infoframes_enabled', 'hsw_pcon_dv_sdp_type', '?hsw_dp_hdr10plus_in_gmp',
+            'hsw_read_infoframe', 'hsw_infoframes_enabled', 'hsw_pcon_dv_sdp_type', '?hsw_dp_hdr10plus_sent',
             'hsw_pcon_dv_infoframes_enabled', 'hsw_pcon_dv_read_infoframe', '=infoframe_type_to_idx',
             'intel_hdmi_infoframe_enable', 'intel_hdmi_infoframes_enabled')),
     (DP, ('intel_dp_hdr_metadata_infoframe_sdp_pack', 'intel_write_dp_sdp', 'intel_dp_pcon_dv_sdp',
-          'intel_dp_pcon_dv_write', '?intel_dp_write_hdr10plus_sdp', '?intel_dp_write_hdr10plus',
+          'intel_dp_pcon_dv_write', '?intel_dp_write_hdr10plus_sdp', '?intel_dp_write_hdr10plus_vsc', '?intel_dp_write_hdr10plus',
           '?intel_dp_fastset_hdr10plus', 'intel_dp_set_infoframes', 'intel_dp_compute_hdr_metadata_infoframe_sdp',
           '?intel_dp_compute_hdr10plus', 'intel_dp_hdr_metadata_infoframe_sdp_unpack',
-          'intel_read_dp_hdr_metadata_infoframe_sdp')),
+          'intel_read_dp_hdr_metadata_infoframe_sdp', 'intel_read_dp_vsc_sdp')),
     (DDI, ('intel_ddi_update_pipe_dp',)),
 )
 
@@ -55,12 +55,29 @@ MUTANTS = (
      'intel_dp_write'),
     ('hdr-in-the-vendor-slot', DP, 'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp, len);\n\tintel_dp_write',
      'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_VENDOR, &sdp, len);\n\tintel_dp_write'),
-    ('hdr10plus-in-the-avi-slot', DP, 'HDMI_PACKET_TYPE_GAMUT_METADATA, &sdp, sizeof(sdp));\n}\n\n/*\n * Hades: the HDR InfoFrame SDP in',
-     'HDMI_INFOFRAME_TYPE_AVI, &sdp, 32);\n}\n\n/*\n * Hades: the HDR InfoFrame SDP in'),
+    ('hdr10plus-in-the-avi-slot', DP, 'HDMI_PACKET_TYPE_GAMUT_METADATA, &sdp, sizeof(sdp));\n}\n\n/*\n * Hades: before',
+     'HDMI_INFOFRAME_TYPE_AVI, &sdp, 32);\n}\n\n/*\n * Hades: before'),
+    ('vsc-stays', DP, 'if (!intel_dp_write_hdr10plus_vsc(encoder, crtc_state))\n\t\tintel_write', 'intel_write'),
+    ('vsc-both-written', DP, 'if (!intel_dp_write_hdr10plus_vsc(encoder, crtc_state))\n\t\tintel_write',
+     'intel_dp_write_hdr10plus_vsc(encoder, crtc_state);\n\t\tintel_write'),
+    ('vsc-not-sent', DP, 'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp, VIDEO_DIP_DATA_SIZE);\n\tintel_dp_write',
+     'intel_dp_write'),
+    ('vsc-in-the-vendor-slot', DP, 'HDMI_INFOFRAME_TYPE_AVI, &sdp, VIDEO_DIP_DATA_SIZE);\n\tintel_dp_write',
+     'HDMI_INFOFRAME_TYPE_VENDOR, &sdp, VIDEO_DIP_DATA_SIZE);\n\tintel_dp_write'),
+    ('vsc-data-of-the-hardware', DP, 'intel_de_read(display, reg) | VSC_DIP_SW_HEA_DATA);', 'intel_de_read(display, reg));'),
+    ('vsc-data-kept', DP, 'val = (val & ~VSC_SELECT_MASK) | VSC_DIP_HW_DATA_SW_HEA;', 'val |= 0;'),
+    ('vsc-from-version-11', H10, 'return display_ver < 11;', 'return true;'),
+    ('gmp-before-version-11', H10, 'return display_ver < 11;', 'return false;'),
+    ('vsc-not-read-from-avi', DP, 'hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp,\n\t\t\t\t   VIDEO_DIP_DATA_SIZE);\n\t}\n\n\tret = intel_dp_vsc',
+     '}\n\n\tret = intel_dp_vsc'),
+    ('without-the-vsc-one', DP, '(crtc_state->has_psr || !(crtc_state->infoframes.enable &\n\t\t\t\t      intel_hdmi_infoframe_enable(DP_SDP_VSC)))) {',
+     'crtc_state->has_psr) {'),
+    ('with-psr', DP, '(crtc_state->has_psr || !(crtc_state->infoframes.enable &', '(!(crtc_state->infoframes.enable &'),
     ('payload-one-byte-off', DP, 'drm_hdr10plus_dp_sdp_pack(&crtc_state->infoframes.hdr10plus[4],',
      'drm_hdr10plus_dp_sdp_pack(&crtc_state->infoframes.hdr10plus[3],'),
     ('header-not-sent', DP, 'memcpy(&sdp.sdp_header, hb, sizeof(hb));', '(void)hb;'),
-    ('written-without-it', DP, 'if (!intel_hdr10plus_active(crtc_state->infoframes.hdr10plus))\n\t\treturn false;', ''),
+    ('written-without-it', DP, 'if (intel_hdr10plus_dp_in_vsc_dip(DISPLAY_VER(display)) ||\n\t    !intel_hdr10plus_active(crtc_state->infoframes.hdr10plus))\n\t\treturn false;',
+     'if (intel_hdr10plus_dp_in_vsc_dip(DISPLAY_VER(display)))\n\t\treturn false;'),
     ('both-written', DP, 'if (!intel_dp_write_hdr10plus(encoder, crtc_state))\n\t\tintel_write',
      'intel_dp_write_hdr10plus(encoder, crtc_state);\n\t\tintel_write'),
     ('any-fastset-alone', H10, 'return same_rest && intel_hdr10plus_active(old_frame)', 'return intel_hdr10plus_active(old_frame)'),
@@ -74,11 +91,12 @@ MUTANTS = (
     ('avi-bit-read-back', HDMI, 'return val & ~VIDEO_DIP_ENABLE_AVI_HSW;', 'return val;'),
     ('dolby-read-as-hdr10plus', H10, 'sdp[5] == DRM_HDR10PLUS_VSIF_SIZE &&\n\t       sdp[6] == 0x8b && sdp[7] == 0x84 && sdp[8] == 0x90;',
      'sdp[5] == DRM_HDR10PLUS_VSIF_SIZE;'),
-    ('hdr-not-read-from-avi', DP, 'hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp,\n\t\t\t\t   VIDEO_DIP_DATA_SIZE);', ''),
+    ('hdr-not-read-from-avi', DP, 'hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp,\n\t\t\t\t   VIDEO_DIP_DATA_SIZE);\n\t}\n\n\tret = intel_dp_hdr',
+     '}\n\n\tret = intel_dp_hdr'),
     ('with-the-tunnel', DP, 'if (to_intel_digital_connector_state(conn_state)->dv_lab_standard) {\n\t\tdrm_info_once', 'if (0) {\n\t\tdrm_info_once'),
     ('any-version', DP, 'if (!intel_hdr10plus_version_fits(version, receiver)) {', 'if (0) {'),
     ('no-display-asked', DP, 'connector->hdr10plus_sink ? connector->hdr10plus_sink_version : -1;', '1;'),
-    ('without-hdr', DP, 'if (!(crtc_state->infoframes.enable &\n\t      intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)))\n\t\treturn 0;\n\tif (drm_hdr10plus', 'if (drm_hdr10plus'),
+    ('without-hdr', DP, 'if (!(crtc_state->infoframes.enable &\n\t      intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)))\n\t\treturn 0;\n\t/*', '/*'),
 )
 
 
@@ -148,7 +166,7 @@ def cut(texts, optional):
 
 def registers(text):
     """The slots and the bits of the DIPs: every #define of them, with its continuation lines"""
-    found = re.findall(r'^#define\s+_?\w*DIP_\w+(?:[^\n\\]|\\\n)*', text, re.M)
+    found = re.findall(r'^#define\s+_?\w*(?:DIP_|VSC_SELECT_)\w+(?:[^\n\\]|\\\n)*', text, re.M)
     if len(found) < 60:
         sys.exit('only %d registers found' % len(found))
     return '\n'.join(found) + '\n'

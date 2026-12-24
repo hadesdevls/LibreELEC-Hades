@@ -141,6 +141,18 @@ static ssize_t drm_dp_vsc_sdp_pack(const struct drm_dp_vsc_sdp *vsc, struct dp_s
 	return sizeof(*sdp);
 }
 
+static int intel_dp_vsc_sdp_unpack(struct drm_dp_vsc_sdp *vsc, const void *buffer, size_t size)
+{
+	const struct dp_sdp *sdp = buffer;
+
+	memset(vsc, 0, sizeof(*vsc));
+	if (size < sizeof(*sdp) || sdp->sdp_header.HB0 || sdp->sdp_header.HB1 != DP_SDP_VSC ||
+	    sdp->sdp_header.HB2 != 5 || sdp->sdp_header.HB3 != 0x13)
+		return -EINVAL;
+	memcpy(vsc->b, &sdp->db[16], sizeof(vsc->b));
+	return 0;
+}
+
 static ssize_t intel_dp_as_sdp_pack(const struct drm_dp_as_sdp *as, struct dp_sdp *sdp, size_t size)
 {
 	sdp->sdp_header = (struct dp_sdp_header){ 0, DP_SDP_ADAPTIVE_SYNC, 2, 9 };
@@ -198,6 +210,8 @@ enum { HDR = 1, VSC = 2, AS = 4, TUNNEL = 8, PLUS = 16 };
 static u8 hdr_bytes = 7, plus_bytes[DRM_HDR10PLUS_VSIF_SIZE] = { 0x8b, 0x84, 0x90, 0x40, 1, 2, 3 };
 static struct drm_property_blob hdr_blob = { &hdr_bytes, 1 }, plus_blob = { plus_bytes, sizeof(plus_bytes) };
 
+static bool psr;
+
 static int compute(struct intel_crtc_state *s, int what, u8 scene)
 {
 	struct intel_digital_connector_state cs = {
@@ -207,6 +221,7 @@ static int compute(struct intel_crtc_state *s, int what, u8 scene)
 	memset(s, 0, sizeof(*s));
 	s->output = INTEL_OUTPUT_DP;
 	s->uapi.crtc = &crtc;
+	s->has_psr = psr;
 	if (what & VSC) {
 		s->infoframes.enable |= intel_hdmi_infoframe_enable(DP_SDP_VSC);
 		s->infoframes.vsc.b[0] = 0x66;
@@ -250,7 +265,10 @@ static void readback(const struct intel_crtc_state *s, const char *name)
 	/* (the check of a mode with the tunnel reads whose vendor packet it is: three reads more) */
 	tracing = was && !(s->infoframes.enable & intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_VENDOR));
 	r.infoframes.enable = intel_hdmi_infoframes_enabled(&enc, &r);
+	intel_read_dp_vsc_sdp(&enc, &r, &r.infoframes.vsc);
 	intel_read_dp_hdr_metadata_infoframe_sdp(&enc, &r, &r.infoframes.drm.drm);
+	CHECK(!memcmp(&r.infoframes.vsc, &s->infoframes.vsc, sizeof(r.infoframes.vsc)),
+	      "%s, version %d: the colorimetry read back is another", name, dev.ver);
 	CHECK(r.infoframes.enable == s->infoframes.enable, "%s, version %d: slots read back %x, not %x", name, dev.ver,
 	      r.infoframes.enable, s->infoframes.enable);
 	if (!was || (s->infoframes.enable & intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)))
@@ -261,7 +279,9 @@ static void readback(const struct intel_crtc_state *s, const char *name)
 	tracing = was;
 }
 
-static const int VERSIONS[] = { 9, 11, 12, 13, 14, 20, 30 };
+/* (the first two send HDR10+ in the VSC slot: with_vsc(); the others in the gamut metadata one: with()) */
+#define IN_VSC 2
+static const int VERSIONS[] = { 9, 10, 11, 12, 13, 14, 20, 30 };
 
 /* without HDR10+: every configuration, set with its mode, and by a fastset from every other one, and turned off */
 static void without(void)
@@ -338,7 +358,7 @@ static void with(void)
 	size_t v;
 	int extra;
 
-	for (v = 1; v < ARRAY_SIZE(VERSIONS); v++) {
+	for (v = IN_VSC; v < ARRAY_SIZE(VERSIONS); v++) {
 		for (extra = 0; extra < 8; extra += 2) {
 			const int what = HDR | PLUS | (VERSIONS[v] >= 13 ? extra : extra & ~AS);
 			struct intel_crtc_state s, next, same, hdr, other, tunnel;
@@ -413,6 +433,17 @@ static void with(void)
 	}
 	CHECK(warned == 0, "%d warnings", warned);
 
+	/* what sends it: a version from 11 on, whose VSC slot is never touched for it */
+	start(11);
+	{
+		struct intel_crtc_state s;
+
+		CHECK(compute(&s, HDR | PLUS, 1) == 0 && intel_hdr10plus_active(s.infoframes.hdr10plus),
+		      "version 11: not sent without the colorimetry packet");
+		modeset(&s);
+		CHECK(!(CTL & (VIDEO_DIP_ENABLE_VSC_HSW | VSC_DIP_SW_HEA_DATA)), "version 11: the VSC slot is in use");
+	}
+
 	/* who takes it: versions, no HDR10+ in the display, the tunnel; and no HDR metadata, nothing sent, nothing refused */
 	{
 		struct intel_crtc_state s;
@@ -434,6 +465,123 @@ static void with(void)
 		readback(&s, "without HDR metadata");
 	}
 }
+
+/* the slots of a configuration with HDR10+ before version 11, against the same one without it */
+static void slots_vsc(const struct intel_crtc_state *s, u8 scene, const char *name)
+{
+	static u32 with[ARRAY_SIZE(regs)];
+	struct intel_crtc_state plain = *s;
+	const u32 on = CTL & SLOTS, source = CTL & VSC_SELECT_MASK;
+	u8 vsc[36], avi[32], want[36] = { 0x00, 0x81, 0x1d, 0x13 << 2, 0x01, 27 };
+	int i;
+
+	for (i = 5; i < DRM_HDR10PLUS_VSIF_SIZE; i++)
+		plus_bytes[i] = scene + i;
+	memcpy(&want[6], plus_bytes, sizeof(plus_bytes));
+	CHECK(!memcmp(slot(_HSW_VIDEO_DIP_VSC_DATA_A), want, sizeof(want)),
+	      "%s: the VSC slot does not hold the HDR10+ packet", name);
+	CHECK(source == VSC_DIP_SW_HEA_DATA, "%s: the data of the VSC slot are the hardware's (%x)", name, source);
+	memcpy(avi, slot(_HSW_VIDEO_DIP_AVI_DATA_A), sizeof(avi));
+	memcpy(with, regs, sizeof(regs));
+
+	/* the packets of today: the same bytes, the colorimetry one in its other slot, and each one on */
+	memset(plain.infoframes.hdr10plus, 0, sizeof(plain.infoframes.hdr10plus));
+	start(dev.ver);
+	modeset(&plain);
+	memcpy(vsc, slot(_HSW_VIDEO_DIP_VSC_DATA_A), sizeof(vsc));
+	CHECK(!memcmp(avi, vsc, sizeof(avi)), "%s: the colorimetry packet is not the one of today", name);
+	for (i = sizeof(avi); i < (int)sizeof(vsc); i++)
+		CHECK(!vsc[i], "%s: the colorimetry packet of today goes on past the AVI slot", name);
+	CHECK(on == ((CTL & SLOTS) | VIDEO_DIP_ENABLE_AVI_HSW), "%s: slots on %x, today %x", name, on, CTL & SLOTS);
+	CHECK(!(on & VIDEO_DIP_ENABLE_VS_HSW), "%s: the vendor slot is on", name);
+	CHECK(with[(_HSW_VIDEO_DIP_VS_DATA_A - 0x60000) / 4] == regs[(_HSW_VIDEO_DIP_VS_DATA_A - 0x60000) / 4],
+	      "%s: the vendor slot was written", name);
+	for (i = 0; i < 9; i++)
+		CHECK(with[(_HSW_VIDEO_DIP_GMP_DATA_A - 0x60000) / 4 + i] == regs[(_HSW_VIDEO_DIP_GMP_DATA_A - 0x60000) / 4 + i],
+		      "%s: the HDR packet changed", name);
+	memcpy(regs, with, sizeof(regs));
+}
+
+static void with_vsc(void)
+{
+	size_t v;
+
+	for (v = 0; v < IN_VSC; v++) {
+		struct intel_crtc_state s, next, same, other, hdr, tunnel, fresh;
+		const int what = HDR | VSC | PLUS;
+		u32 today;
+
+		/* the first frame with the mode, then the next scene, a repeated one, and other packets with it */
+		start(VERSIONS[v]);
+		CHECK(compute(&s, what, 10) == 0 && intel_hdr10plus_active(s.infoframes.hdr10plus), "version %d: not sent",
+		      VERSIONS[v]);
+		modeset(&s);
+		readback(&s, "HDR10+ in the VSC slot");
+		slots_vsc(&s, 10, "HDR10+ in the VSC slot");
+		compute(&next, what, 60);
+		fastset(&s, &next);
+		CHECK((off_seen & SLOTS) == VIDEO_DIP_ENABLE_VSC_HSW,
+		      "version %d: the next metadata stop the packets %x, not theirs alone", VERSIONS[v], off_seen);
+		readback(&next, "HDR10+ in the VSC slot, next scene");
+		slots_vsc(&next, 60, "HDR10+ in the VSC slot, next scene");
+		compute(&same, what, 60);
+		fastset(&next, &same);
+		CHECK((off_seen & SLOTS) == (VIDEO_DIP_ENABLE_VSC_HSW | VIDEO_DIP_ENABLE_AVI_HSW | VIDEO_DIP_ENABLE_GMP_HSW),
+		      "nothing changed, and not all written: %x", off_seen);
+		readback(&same, "HDR10+ in the VSC slot, the same again");
+		slots_vsc(&same, 60, "HDR10+ in the VSC slot, the same again");
+		compute(&other, what, 90);
+		other.infoframes.vsc.b[1] = 0x12;
+		fastset(&same, &other);
+		slots_vsc(&other, 90, "HDR10+ and another colorimetry");
+		readback(&other, "HDR10+ and another colorimetry");
+		hdr_bytes = 9;
+		compute(&next, what, 91);
+		fastset(&other, &next);
+		slots_vsc(&next, 91, "HDR10+ and other HDR metadata");
+		readback(&next, "HDR10+ and other HDR metadata");
+		hdr_bytes = 7;
+
+		/* to HDR10 within the mode: every slot, every bit and every byte as a mode set without HDR10+ leaves them */
+		compute(&hdr, HDR | VSC, 0);
+		start(VERSIONS[v]);
+		modeset(&hdr);
+		today = CTL;
+		modeset(&s);
+		fastset(&s, &hdr);
+		readback(&hdr, "HDR10 after HDR10+ in the VSC slot");
+		CHECK(CTL == today, "version %d: HDR10 after HDR10+ leaves the control register at %x, not %x", VERSIONS[v], CTL, today);
+		CHECK(slot(_HSW_VIDEO_DIP_VSC_DATA_A)[1] == DP_SDP_VSC, "HDR10 after HDR10+: no colorimetry packet");
+		compute(&s, what, 20);
+		fastset(&hdr, &s);
+		slots_vsc(&s, 20, "HDR10+ in the VSC slot within the mode");
+
+		/* to the tunnel, and with the output off */
+		intel_dp_set_infoframes(&enc, false, &s, NULL);
+		CHECK(!(CTL & SLOTS), "a slot stays on with the output off: %x", CTL & SLOTS);
+		compute(&tunnel, TUNNEL | VSC, 0);
+		modeset(&tunnel);
+		readback(&tunnel, "the tunnel after HDR10+ in the VSC slot");
+		CHECK((CTL & VSC_SELECT_MASK) == VSC_DIP_HW_DATA_SW_HEA, "the tunnel, with the data of the VSC slot as HDR10+ had them");
+
+		/* with no colorimetry packet, or one that the hardware fills (PSR): refused, and HDR10 goes out as it is */
+		start(VERSIONS[v]);
+		CHECK(compute(&s, HDR | PLUS, 1) == -EINVAL, "version %d: sent without the colorimetry packet", VERSIONS[v]);
+		CHECK(compute(&s, HDR, 1) == 0, "version %d: HDR10 refused without the colorimetry packet", VERSIONS[v]);
+		modeset(&s);
+		CHECK((CTL & SLOTS) == VIDEO_DIP_ENABLE_GMP_HSW, "without the colorimetry packet: slots on %x", CTL & SLOTS);
+		psr = true;
+		CHECK(compute(&fresh, what, 1) == -EINVAL, "version %d: sent with PSR", VERSIONS[v]);
+		psr = false;
+
+		/* and refused as on the later versions */
+		con = (struct intel_connector){ false, 1 };
+		CHECK(compute(&s, what, 1) == -EINVAL, "sent to a display that declares no HDR10+");
+		con = (struct intel_connector){ true, 1 };
+		CHECK(compute(&s, TUNNEL | VSC | PLUS, 1) == -EINVAL, "sent with the tunnel");
+	}
+	CHECK(warned == 0, "%d warnings", warned);
+}
 #endif
 
 int main(void)
@@ -441,6 +589,7 @@ int main(void)
 	without();
 #if WITH_DP
 	with();
+	with_vsc();
 #endif
 	printf("checks %d failed %d\n", checks, failed);
 	return failed ? 1 : 0;

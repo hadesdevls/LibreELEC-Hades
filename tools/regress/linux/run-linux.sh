@@ -63,7 +63,7 @@
 #           "deep". And the other way: each mutant of dp_hdr_src.py made in them, caught by a rule.
 #   dphdr10plus  HDR10+ over DisplayPort on i915 (linux-9867): the functions that compute, write and read back the
 #           InfoFrame SDPs of a DisplayPort port, cut out of the sources of the recipe (unpacked and patched as for
-#           dphdr) and run over registers that are an array (dp_hdr10plus.py, dp_hdr10plus_test.c), on seven display
+#           dphdr) and run over registers that are an array (dp_hdr10plus.py, dp_hdr10plus_test.c), on eight display
 #           versions. Without HDR10+: every read and write of a register, for each configuration and from each to each
 #           other, is the one of the same source without the patch that sends it (found by its content). With it: the
 #           bytes of each slot, that the vendor slot is never written, what stops for the metadata of the next scene
@@ -629,7 +629,7 @@ stage_dphdr10plus() {
       echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 22 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 33 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
     rg_item dphdr10plus.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item dphdr10plus.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
