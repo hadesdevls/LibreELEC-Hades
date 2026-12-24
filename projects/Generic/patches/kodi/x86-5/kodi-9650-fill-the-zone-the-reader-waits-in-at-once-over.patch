@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:01:50 +0000
+Subject: [PATCH] [Hades][FileCache] Fill the zone the reader waits in at once
+ over SMB
+
+A video read in several places by turns has a zone of the cache for each,
+and the one that is filled keeps the source until it holds six seconds,
+so that over HTTP, where each move is a new request, there are few. After
+a jump of the user every zone starts empty and the reader waits in each:
+those seconds, once for each place, were most of the wait, 5 s and 150 MB
+at each jump in the file of issue 51.
+
+A read of SMB or NFS says where it reads, so a move costs nothing but what
+the disk of the server takes to move its heads. There, the source goes to
+the zone the reader waits in once the one it fills got 2 MiB, which is
+worth that. Over HTTP nothing changes.
+
+In the test of the turns, a jump in a video read in three places sends
+6 MiB until the reader has two in each, where it sent 26.
+---
+ xbmc/filesystem/CacheStrategy.cpp | 22 ++++++++++++++++++----
+ xbmc/filesystem/CacheStrategy.h   | 13 +++++++++++++
+ xbmc/filesystem/FileCache.cpp     |  4 ++++
+ 3 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/filesystem/CacheStrategy.cpp b/xbmc/filesystem/CacheStrategy.cpp
+index 3af82a6513d53f99605cb2775ed14723339a6bd5..4a357813ab2e5d0c0e342ec86ebc9b28361221c1 100644
+--- a/xbmc/filesystem/CacheStrategy.cpp
++++ b/xbmc/filesystem/CacheStrategy.cpp
+@@ -70,6 +70,10 @@ constexpr double UNKNOWN_RATE = 1 << 20;
+ constexpr double TURN_SHORT = 3.0;
+ constexpr double TURN_SAFE = 6.0;
+ constexpr double TURN_FULL = 30.0;
++// where a move of the source is free (FreeMoves()), what a zone gets at least before the source goes
++// to the one the reader waits in: a server with a hard disk moves its heads at each, some 15 ms, in
++// which a fast network sends less than that
++constexpr int64_t TURN_WORTH = 2 << 20;
+ // how far past the end of its data a CCircularCache waits for the data at a seek (Seek())
+ constexpr int64_t NEAR_END = 100000;
+ // when the reader left a zone: never, for a zone that holds no place of the file it read
+@@ -1104,8 +1108,9 @@ int64_t CDoubleCache::GetForwardSize()
+ // (TURN_SHORT) once the zone filled is safe (TURN_SAFE): the source moves seldom, and a zone the
+ // reader is about to need is not left short; but where the reader waits in the zone written before,
+ // the source goes back to it at once, as without turns (CCurlFile still has the connection it left
+-// there, where the host allows two: no new request). Then the shortest one of those under half of
+-// their time (or short), or none until one is.
++// there, where the host allows two: no new request); and where a move is no request at all
++// (FreeMoves()), it goes to any zone the reader waits in, once the one filled got TURN_WORTH. Then
++// the shortest one of those under half of their time (or short), or none until one is.
+ CDoubleCache::STurnPlan CDoubleCache::PlanTurns(const std::vector<STurnZone>& zones, int64_t chunk)
+ {
+   STurnPlan plan;
+@@ -1157,7 +1162,7 @@ CDoubleCache::STurnPlan CDoubleCache::PlanTurns(const std::vector<STurnZone>& zo
+   if (writing >= 0 && fillable[writing] && zones[writing].ahead < target[writing])
+   {
+     const int other = shortest([&](size_t i) { return static_cast<int>(i) != writing; });
+-    if (other >= 0 && zones[other].waiting && zones[other].back)
++    if (other >= 0 && zones[other].waiting && (zones[other].back || zones[writing].worth))
+       plan.fill = other;
+     else
+       plan.fill = other >= 0 && time[other] < TURN_SHORT && time[writing] >= TURN_SAFE ? other : writing;
+@@ -1379,6 +1384,13 @@ CDoubleCache::STurn CDoubleCache::PlanTurn(size_t chunk, int64_t fileSize)
+     zone->SetHold(hold);
+   }
+ 
++  // where this turn began in the zone that is written (or where a seek of the reader left it)
++  if (m_turnSlot != m_writeSlot || zones[m_writeSlot].end < m_turnFrom)
++  {
++    m_turnSlot = m_writeSlot;
++    m_turnFrom = zones[m_writeSlot].end;
++  }
++
+   std::vector<STurnZone> runs;
+   std::vector<size_t> slots;
+   const size_t reading = m_places[m_place].slot < MAX_ZONES ? zones[m_places[m_place].slot].run
+@@ -1402,7 +1414,9 @@ CDoubleCache::STurn CDoubleCache::PlanTurn(size_t chunk, int64_t fileSize)
+     z.writing = w == m_writeSlot;
+     z.reading = w == reading;
+     z.waiting = z.reading && m_readerWaits;
+-    z.back = w == m_backSlot;
++    // (where a move is free, going back is one like any other: each has to be worth it)
++    z.back = !m_freeMoves && w == m_backSlot;
++    z.worth = m_freeMoves && z.writing && zones[w].end - m_turnFrom >= TURN_WORTH;
+     runs.push_back(z);
+     slots.push_back(w);
+   }
+diff --git a/xbmc/filesystem/CacheStrategy.h b/xbmc/filesystem/CacheStrategy.h
+index 71c668651ba7729df8b7ba936d67b721fdd7c525..c68a60bb1cce46d24d6e0a566382667265390a36 100644
+--- a/xbmc/filesystem/CacheStrategy.h
++++ b/xbmc/filesystem/CacheStrategy.h
+@@ -173,6 +173,13 @@ public:
+    */
+   //! the cache thread of CFileCache knows the turns (PlanTurn()): without it the cache keeps one zone
+   void AllowTurns() { m_turnsAllowed = true; }
++  /*!
++   * Hades: a move of the source costs no request (a read of SMB or NFS says where it reads). Then a
++   * reader that waits has its zone filled at once, instead of after the one that is filled has some
++   * seconds ahead: after a jump of the user, every place starts empty and the reader waits in each,
++   * and those seconds, once for each place, were most of the wait (#51).
++   */
++  void FreeMoves(bool free) { m_freeMoves = free; }
+   //! the bytes per second at which the stream is read (CFileCache's m_writeRate; 0: not known)
+   void SetStreamRate(uint32_t rate) { m_streamRate = rate; }
+   bool InTurns() const { return m_turns; }
+@@ -198,6 +205,8 @@ public:
+     bool back = false; // the zone written before the one written now: the source goes back to it
+                        // without a new request (CCurlFile keeps the connection it left, where the
+                        // host allows two)
++    bool worth = false; // where a move of the source is free (FreeMoves()): the zone written got
++                        // enough in this turn for the source to go to the one the reader waits in
+   };
+   struct STurnPlan
+   {
+@@ -305,6 +314,10 @@ protected:
+   std::atomic<size_t> m_readSlot{0};
+   size_t m_writeSlot = 0; // (the cache thread)
+   size_t m_backSlot = MAX_ZONES; // (the cache thread) the zone written before it
++  bool m_freeMoves = false; // (FreeMoves())
++  // (the cache thread) the zone it filled at the last PlanTurn(), and where that turn began in it
++  size_t m_turnSlot = MAX_ZONES;
++  int64_t m_turnFrom = 0;
+   CCriticalSection m_turnsLock;
+   std::atomic<bool> m_turns{false};
+   bool m_turnsAllowed = false;
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index 95537e0d4a117cc9666319b918c5ea8a6928f85e..e575e97e611a4628d7cefb3f9a35e604cdd5b22b 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -305,7 +305,11 @@ bool CFileCache::Open(const CURL& url)
+   // Hades: the zones of a video read in several places by turns are filled by turns (Process())
+   m_zones = dynamic_cast<CDoubleCache*>(m_pCache.get());
+   if (m_zones)
++  {
+     m_zones->AllowTurns();
++    // a read of SMB or NFS says where it reads: the source moves without a request
++    m_zones->FreeMoves(url.IsProtocol("smb") || url.IsProtocol("nfs"));
++  }
+ 
+   m_readPos = 0;
+   m_writePos = 0;
