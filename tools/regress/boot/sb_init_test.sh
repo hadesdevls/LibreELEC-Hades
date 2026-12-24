@@ -14,16 +14,24 @@
 #     the file system gone; while Secure Boot is off, both go on with a kernel that is not signed, which is said;
 #     do_cleanup takes it away before it cleans up the temporary update folder;
 #   - hades_sb_renew: the request of the settings (sbkey) read once, never through a link, and only as one of its forms
-#     ("renew" or "retry" with four digits, "cancel", "keep", "forget" with four digits and a key); nothing in a start without the seal, in Live or in one
+#     ("renew", "retry", "tpm" or "plain" with four digits, "cancel", "keep", "forget" with four digits and a key); nothing in a start without the seal, in Live or in one
 #     that restarts into another system, nothing without a request when no renewal is under way, or when one was left (phase kept) and its record is in the storage
 #     (run where it is not, as after a hard reset, to make it again); run where the boot partition
 #     has no state but the storage has a record of a renewal (a file, never through a link); nothing without the EFI
 #     variables; the boot partition and the EFI variables writable only while hades-sb-renew runs, and made read-only
 #     again; what it prints shown, logged and given to the settings; "restart" starts the computer again, with its line;
+#     what the TPM gave passed on to it, with what the firmware measured in its /sys, only where the TPM keeps the key or is
+#     asked to;
 #     hades_seal_prepare calls it right after the requests (whether the starts go without the seal then read, and the
 #     internal disks hidden after a hard reset), and its restart says that line; what was decided at the computer, signed
 #     with the key of before, read before it and signed again after it where the certificate of the boot partition is
-#     another one (hades_decisions_read and hades_decisions_again: system_start_test.py has what they do).
+#     another one (hades_decisions_read and hades_decisions_again: system_start_test.py has what they do);
+#   - the key kept by the TPM of the computer (hades_sb_key, hades_tpm_end; hades-tpm is a stand-in here: tpm_test.py has it):
+#     a key on the drive never makes the init ask a TPM; one that the TPM keeps is asked for once in a start, its copy in
+#     the memory is only root's, signs an update and what was allowed, is written over before it goes, and goes with the end
+#     of the init, a console of root, and a system that this start did not check, before anything of it runs; a TPM that does
+#     not give it stops nothing: the update waits, and why is said; an update to a release that does not know of it takes the
+#     key back to its slot, after its kernel is written, and a kernel that cannot be put in place leaves the slot as it was.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths moved
 # under a folder of the test; chroot is a stand-in that runs the command with the paths of the root it is given (the
 # Python and openssl of the host), and the signer is <hades-sb-sign>. A key, its certificate, and PE files are made here.
@@ -46,7 +54,8 @@ W=$(readlink -f "$W")
 for a in $("$BBI" --list); do ln -s "$BBI" "$W/bb/$a"; done
 R=$W/root
 FNS="hades_sb_drop hades_sb_installed hades_sb_slot_state hades_in_sysroot hades_sb_fail hades_sb_unsigned hades_sb_update hades_request_file
-  hades_sb_renew"
+  hades_sb_renew hades_sb_plain hades_sb_key hades_sb_key_drop hades_tpm_gate hades_tpm_end hades_sb_key_out hades_sb_key_go hades_sb_kernel
+  hades_decision_keep hades_system_keep debug_shell"
 MAGIC="hades-secureboot-slot 1"
 K_SIZE=$((8 * 1048576 + 3)); G_SIZE=$((1048576 + 5))
 NEED=$(( (2 * K_SIZE + 2 * G_SIZE + 4 * 1048576 + 1048575) / 1048576 ))
@@ -101,6 +110,29 @@ slot_of() { # the slot with the key $1
   head -c $((4096 - $(stat -c %s "$2"))) /dev/zero | tr '\000' '\n' >> "$2"
 }
 
+tpm_slot_of() { # the slot with a key that the TPM keeps (what it holds after the line is hades-tpm's)
+  printf '%s\nhades-tpm-key 1\n' "$MAGIC" > "$1"
+  head -c $((4096 - $(stat -c %s "$1"))) /dev/zero >> "$1"
+}
+tpm_setup() { # the computer of setup, its key kept by the TPM: hades-tpm says $1 (open) and $2 (close)
+  setup key $LIMIT
+  cp "$R/storage/.hades-secureboot/key" "$R/tpmkey"
+  tpm_slot_of "$R/storage/.hades-secureboot/key"
+  printf '%s\n' "$1" > "$R/tpmopen"; printf '%s\n' "$2" > "$R/tpmclose"
+  : > "$R/update/usr/bin/hades-tpm"; chmod +x "$R/update/usr/bin/hades-tpm"
+}
+# hades-tpm: gives the key of $R/tpmkey where it says that it is given, and only while the gate is open
+cat > "$W/bb/hades-tpm" << EOF
+#!$W/bb/sh
+echo "\$*" >> $R/tpmcalls
+[ "\$1" != close ] || { cat $R/tpmclose; echo closed > $R/tpmpcr; exit 0; }
+[ ! -e $R/tpmpcr ] || { echo "first not given closed: closed in this start"; exit 1; }
+cat $R/tpmopen
+grep -q ' given\$' $R/tpmopen || exit 1
+cat $R/tpmkey > "\$3"
+EOF
+chmod +x "$W/bb/hades-tpm"
+
 # the computer: a system that runs (sysroot) with the signer, a boot partition with Secure Boot, the storage with the
 # key slot and an update of a kernel, and the system of the update; $1: the key of the slot, $2: MemAvailable in MB
 setup() {
@@ -109,9 +141,13 @@ setup() {
   rm -rf -- "$R"
   mkdir -p "$R/tmp" "$R/dev" "$R/proc" "$R/storage/.hades-secureboot" "$R/storage/.update/.tmp/upd/target" \
            "$R/storage/.hades-requests" "$R/flash/EFI/BOOT" "$R/sysroot/tmp" "$R/sysroot/dev" "$R/sysroot/proc" \
+           "$R/sys/kernel/security/hades" "$R/sysroot$(dirname "$R")" "$R/sysroot/storage/.hades-secureboot" \
            "$R/sysroot/storage" "$R/sysroot/flash" "$R/sysroot/usr/bin" "$R/sysroot/usr/lib/hades-secureboot" \
            "$R/update/usr/bin" "$R/update/usr/lib/hades-secureboot" "$R/update/usr/share/grub" \
            "$R/update/usr/share/hades-secureboot"
+  : > "$R/sys/kernel/security/lockdown"; echo waiting > "$R/sys/kernel/security/hades/tpm"
+  # (the path of the slot under the root of the system, or of the init, comes with the folder of the test before it here)
+  mkdir -p "$R$(dirname "$R")"; ln -s "$R/sysroot" "$R/sysroot$R"; ln -s "$R" "$R$R"
   ln -s /usr/bin/python3 "$R/sysroot/usr/bin/python3"; ln -s /usr/bin/python3 "$R/update/usr/bin/python3"
   install -m 0755 "$SIGN" "$R/sysroot/usr/lib/hades-secureboot/hades-sb-sign"
   install -m 0755 "$SIGN" "$R/update/usr/lib/hades-secureboot/hades-sb-sign"
@@ -132,11 +168,12 @@ extract() {
     awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
   done | sed -e 's|/sysroot/|$R/sysroot/|g' -e 's|/sysroot\$|$R/sysroot$|g' -e 's|chroot /sysroot |chroot $R/sysroot |' \
              -e 's|--bind /\$m |--bind $R/$m |' -e 's|\([ "]\)/flash/|\1$R/flash/|g' -e 's|/update/|$R/update/|g' \
-             -e 's|"/update\$|"$R/update$|g' -e 's|/tmp/hades-sb|$R/tmp/hades-sb|g' -e 's|/proc/meminfo|$R/meminfo|g' > "$2"
+             -e 's|"/update\$|"$R/update$|g' -e 's|/tmp/hades-sb|$R/tmp/hades-sb|g' -e 's|/proc/meminfo|$R/meminfo|g' \
+             -e 's|/dev/\.hades|$R/dev/.hades|g' -e 's|/sys/kernel/security|$R/sys/kernel/security|g' -e 's# /flash\([ ;]\|$\)# $R/flash\1#g' -e 's|/tmp/hades-verity|$R/tmp/hades-verity|g' > "$2"
   for fn in $FNS; do
     grep -q "^$fn() {\$" "$2" || { echo "  (no function $fn in the init)"; return 1; }
   done
-  ! grep -E '(^|[ "=(])/(update|sysroot|flash|tmp/hades-sb|proc/meminfo)([/$" ]|$)' "$2" | grep -v '^ *#' | grep -q .
+  ! grep -E '(^|[ "=(])/(update|sysroot|flash|tmp/hades-sb|proc/meminfo|dev/.hades[-_a-z]*|sys/kernel)([/$" ]|$)' "$2" | grep -v '^ *#' | grep -q .
 }
 
 # a call of the functions, run by the busybox sh with nothing but the busybox on PATH; $1: what is run, $2: "renew" for
@@ -148,6 +185,29 @@ HADES_SB_SLOT_DIR=\$R/storage/.hades-secureboot
 HADES_SB_SLOT=\$HADES_SB_SLOT_DIR/key
 HADES_SB_MAGIC="$MAGIC"
 HADES_SB_DIR=""
+HADES_SB_KEY=""
+HADES_SB_KEY_WHY=""
+HADES_SB_KEY_DIR=\$R/dev/.hades-key
+IMAGE_KERNEL=KERNEL
+IMAGE_SYSTEM=SYSTEM
+HADES_SYSTEM_KEEP=\$(cat \$R/keep 2>/dev/null)
+HADES_SYSTEM_IS=\$(cat \$R/is 2>/dev/null)
+hades_system_say() { echo "system: \$1" >> \$R/kmsg; }
+hades_seal_say() { echo "seal: \$1" >> \$R/kmsg; }
+hades_confirm_flash() { echo \$R/flash; }
+hades_flash_open() { "\$@"; }
+# (what the key was at the moment of a signature, and what was signed)
+hades-verity() {
+  local a k=""
+  for a in "\$@"; do case "\$a" in */key) k=\$a ;; esac; done
+  echo "\$1 \${k##*\$R} \$(md5sum < "\${k:-/dev/null}" | awk '{ print substr(\$1, 1, 8) }') \$([ "\$1" != put ] || cat)" >> \$R/signed
+}
+hades_md5_of() { md5sum "\$1" 2>/dev/null | awk '{ print \$1 }'; }
+hades_flash_write() { cp "\$1" "\$2"; }
+hades_flash_replace() { echo "kernel in place: slot \$(hades_sb_slot_state)" >> \$R/order; [ ! -f \$R/noreplace ] && mv "\$1" "\$2"; }
+hades_shell_allowed() { [ -f \$R/shell ]; }
+showcursor() { :; }
+setsid() { echo "a console: tpm \$(cat \$R/sys/kernel/security/hades/tpm), the copy \$(ls \$R/dev/.hades-key 2>/dev/null | tr '\n' ' ')" >> \$R/order; }
 UPDATE_ROOT=\$R/storage/.update
 UPDATE_DIR=\$UPDATE_ROOT/.tmp/upd/target
 UPDATE_KERNEL=KERNEL
@@ -189,10 +249,11 @@ EOF
 }
 
 N=0; FAILS=0
-ok() { # (a failure shows the end of what the call printed)
+ok() { # (a failure shows the end of what the call printed; the first one of a mutation is enough)
   N=$((N + 1))
   if [ "$1" = 0 ]; then echo "  ok   $2"
-  else echo "  FAIL $2"; FAILS=$((FAILS + 1)); { tail -n 4 "$R/out"; mounts_under; } 2> /dev/null | sed 's/^/         | /'; fi
+  else echo "  FAIL $2"; FAILS=$((FAILS + 1)); { tail -n 4 "$R/out"; mounts_under; } 2> /dev/null | sed 's/^/         | /'
+    [ -z "${MUTANT:-}" ] || exit 1; fi
 }
 has() { grep -q -- "$2" "$R/$1" 2> /dev/null; }
 # (mountinfo: the mount point, its options, then after "-" the type, the source and the options of the file system)
@@ -354,6 +415,112 @@ again $(echo another | md5sum)" ]; echo $?) 'renew: another certificate: what wa
   harness hades_sb_renew renew
   ok $(has kmsg '^hades-sb-renew: status 1, Traceback: y$' && [ "$(cat "$R/mounts")" = "$rw" ]; echo $?) \
      'a failure of hades-sb-renew: logged with its last line; read-only again'
+
+  # ---- the key kept by the TPM
+  local gate=$R/sys/kernel/security/hades/tpm slot=$R/storage/.hades-secureboot/key kd=$R/dev/.hades-key key no plain="first given"
+  key=$(slot_of "$W/fx/key.pem" "$W/slot"; md5sum < "$W/slot" | cut -c1-8)
+  no="first not given start: this start is not of the kind of when the key was kept"
+  setup key $LIMIT
+  harness 'hades_sb_key; echo "returned $? [$HADES_SB_KEY] [$HADES_SB_KEY_WHY]"; echo secret | hades_decision_keep hades-x; hades_tpm_end'
+  ok $(has out "^returned 0 \[$slot\] \[\]$" && [ ! -e "$R/tpmcalls" ] && [ "$(cat "$R/signed")" = "put /storage/.hades-secureboot/key $key secret" ] &&
+       [ "$(cat "$R/dev/.hades_key")" = drive ] && [ "$(cat "$gate")" = close ]; echo $?) \
+     'tpm: a key on the drive signs as before, no TPM is asked anything, and the settings are told that it is on the drive'
+  tpm_setup "$plain" given
+  harness 'echo "state $(hades_sb_slot_state)"; hades_sb_key; echo "returned $? [$HADES_SB_KEY] $(stat -c %a:%a $HADES_SB_KEY_DIR 2>/dev/null)"; ls -ld $HADES_SB_KEY_DIR
+    echo secret | hades_decision_keep hades-x; hades_tpm_gate open; exec 9< $HADES_SB_KEY_DIR/key; hades_tpm_end; echo "after: $(tr -d "\\000" <&9 | md5sum)"'
+  ok $(has out '^state tpm$' && has out "^returned 0 \[$kd/key\]" && has out '^drwx------ ' &&
+       [ "$(cat "$R/signed")" = "put /dev/.hades-key/key $key secret" ]; echo $?) 'tpm: the key that the TPM gives signs what was allowed, from a copy that is only root'"'"'s'
+  ok $([ "$(cat "$R/tpmcalls")" = "open $slot $kd/key
+close $slot" ]; echo $?) 'tpm: asked for once in a start, however often it signs'
+  ok $(has out "^after: $(md5sum < /dev/null)$" && [ ! -e "$kd" ] && [ "$(cat "$gate")" = close ] && [ "$(cat "$R/dev/.hades_key")" = "tpm given" ]; echo $?) \
+     'tpm: the end of the init: the copy written over and gone, the TPM closed, and the settings told'
+  harness 'hades_tpm_end; hades_sb_key; echo "returned $? [$HADES_SB_KEY_WHY]"'
+  ok $([ "$(grep -c close "$R/tpmcalls")" = 1 ] && [ "$(cat "$R/dev/.hades_key")" = "tpm given" ] && has out '^returned 1 \[its TPM does not give the key: closed in this start'; echo $?) \
+     'tpm: closed once, and closed for the rest of the start'
+  tpm_setup "$no" "not given start: this start is not of the kind of when the key was kept"
+  harness 'hades_sb_key; echo "returned $? [$HADES_SB_KEY_WHY]"; echo secret | hades_decision_keep hades-x; echo "kept $?"; hades_tpm_end'
+  ok $(has out '^returned 1 \[its TPM does not give the key: this start is not of the kind of when the key was kept\. A new key is made in System > Seal\]$' &&
+       has out '^kept 1$' && [ ! -e "$R/signed" ] && has kmsg '^seal: hades-x on the boot partition: this computer has no key to sign it with (its TPM does not give' &&
+       [ "$(cat "$R/dev/.hades_key")" = "tpm not given start: this start is not of the kind of when the key was kept" ]; echo $?) \
+     'tpm: not given: nothing is signed, and why is said, here and to the settings'
+  harness 'hades_sb_update; echo "returned $?"'
+  ok $(has out '^returned 1$' && has result 'its TPM does not give the key' && [ -z "$(mounts_under)" ]; echo $?) 'tpm: not given: the update waits, and why is said'
+  tpm_setup "$no" "not given"; : > "$R/sboff"
+  harness 'hades_sb_update; echo "returned $?"'
+  ok $(has out '^returned 0$' && has out 'It is not signed for Secure Boot (its TPM does not give the key'; echo $?) 'tpm: not given, Secure Boot off: the update goes on unsigned, and that is said'
+  tpm_setup "$no
+second not given start: x" "not given"
+  { printf '%s\nhades-tpm-key 1\n' "$MAGIC"; head -c 200 /dev/zero; cat "$W/fx/key.pem"; } > "$slot"
+  head -c $((4096 - $(stat -c %s "$slot"))) /dev/zero >> "$slot"
+  harness 'hades_sb_key; echo "returned $? [$HADES_SB_KEY]"'
+  ok $(has out "^returned 0 \[$slot\]$"; echo $?) 'tpm: not given, with another key in the clear next to it (a renewal under way): that one signs'
+
+  # an update, signed with it
+  tpm_setup "$plain" given
+  before=$(storage_list)
+  harness 'hades_sb_update; echo "returned $? [$HADES_SB_KEY_OUT]"; bash=/bin/bash; $bash '"$W"'/snap.sh; hades_sb_kernel; echo "kernel $?"; hades_sb_drop'
+  ok $(has out '^returned 0 \[\]$' && [ "$(cat "$W/snap.verify")" = "0 0" ] && has out '^kernel 0$' && [ "$(cat "$R/order")" = "kernel in place: slot tpm" ] &&
+       [ "$before" = "$(storage_list)" ] && ! has out '^returned 0 \[yes'; echo $?) 'tpm: an update signed with the key that the TPM gives; the slot stays as it is'
+  tpm_setup "$plain" given; rm "$R/update/usr/bin/hades-tpm"
+  harness 'hades_sb_update; hades_sb_kernel; echo "kernel $? $(hades_sb_slot_state)"; hades_sb_drop; hades_tpm_end'
+  ok $(has out '^kernel 0 key$' && [ "$(cat "$R/order")" = "kernel in place: slot key" ] && [ "$(md5sum < "$slot" | cut -c1-8)" = "$key" ] &&
+       [ "$(cat "$R/dev/.hades_key")" = drive ] && has kmsg 'is on the drive again'; echo $?) \
+     'tpm: an update to a release that does not know of it: the key is in its slot again, in the clear, before its kernel is in place'
+  tpm_setup "$plain" given; rm "$R/update/usr/bin/hades-tpm"; : > "$R/noreplace"
+  before=$(md5sum < "$slot")
+  harness 'hades_sb_update; hades_sb_kernel; echo "kernel $?"; hades_sb_drop'
+  ok $(has out '^kernel 1$' && [ "$(md5sum < "$slot")" = "$before" ]; echo $?) 'tpm: and where its kernel cannot be put in place, the slot is as it was'
+
+  # what runs of a system that this start did not check, and a console
+  for v in once always unsealed:x unchecked:x; do
+    tpm_setup "$plain" given; echo "$v" > "$R/is"
+    harness 'hades_sb_key; hades_system_keep; hades_sb_key; echo "returned $?"'
+    ok $(has out '^returned 1$' && [ "$(cat "$gate")" = close ] && [ "$(cat "$R/dev/.hades_key")" = "tpm system" ] && [ ! -e "$kd/key" ]; echo $?) \
+       "tpm: a system that this start did not check ($v): closed before anything of it runs"
+  done
+  for v in "" build owner; do
+    tpm_setup "$plain" given; echo "$v" > "$R/is"
+    harness 'hades_system_keep; hades_sb_key; echo "returned $?"'
+    ok $(has out '^returned 0$' && [ "$(cat "$gate")" = waiting ]; echo $?) "tpm: a system that was checked (${v:-as always}): the key is there for it"
+  done
+  tpm_setup "$plain" given; echo always > "$R/is"; echo yes > "$R/keep"
+  harness 'mount() { :; }; hades_system_keep'
+  ok $([ "$(cut -d' ' -f1-3 "$R/signed")" = "seal /dev/.hades-key/key $key" ] && [ "$(cat "$R/dev/.hades_key")" = "tpm system" ] && [ "$(cat "$gate")" = close ]; echo $?) \
+     'tpm: a system allowed for always: signed with the key first, and closed then'
+  tpm_setup "$plain" given; : > "$R/shell"
+  harness 'BOOT_STEP=x; hades_sb_key; debug_shell'
+  ok $([ "$(cat "$R/order")" = "a console: tpm close, the copy " ]; echo $?) 'tpm: closed, and the copy gone, before a console of root'
+  v=$(awk '/^hades_seal_prepare\(\) \{$/ {on = 1} on && /^  hades_tpm_end$/ {e = NR} on && /^  hades_system_down$/ {d = NR} on && /^}$/ {exit}
+           END {print (e && d == e + 1) ? 0 : 1}' "$1")
+  ok "$v" 'tpm: hades_seal_prepare closes it at its end, in every kind of start'
+
+  # hades_sb_renew with it
+  local sec="--bind $R/sys/kernel/security $R/sysroot$R/sys/kernel/security"
+  renew_setup "renew 1234"; harness hades_sb_renew renew
+  ok $(! has mounts '^--bind' && [ ! -e "$R/tpmcalls" ] && [ "$(cat "$gate")" = waiting ]; echo $?) 'renew: a key on the drive that stays there: no TPM is asked anything'
+  for v in "tpm 1234" "plain 0042"; do
+    renew_setup "$v"; cp "$slot" "$R/sysroot/storage/.hades-secureboot/key"
+    harness hades_sb_renew renew
+    ok $([ "$(cat "$R/calls")" = "$prog --request $v" ] && [ ! -e "$R/tpmcalls" ]; echo $?) "\"$v\", a key on the drive: passed on, with no key of the TPM"
+  done
+  ok $(! has mounts '^--bind' && [ "$(cat "$gate")" = waiting ]; echo $?) '"plain" with a key on the drive: the TPM is not asked'
+  renew_setup "tpm 1234"; cp "$slot" "$R/sysroot/storage/.hades-secureboot/key"; harness hades_sb_renew renew
+  ok $(has mounts "^$sec$" && [ "$(cat "$gate")" = open ]; echo $?) '"tpm": the TPM is looked for, and what the firmware measured is in its /sys'
+  tpm_setup "$plain" given; cp "$slot" "$R/sysroot/storage/.hades-secureboot/key"
+  : > "$R/sysroot/usr/lib/hades-secureboot/hades-sb-renew"; chmod +x "$R/sysroot/usr/lib/hades-secureboot/hades-sb-renew"
+  echo "plain 1234" > "$R/storage/.hades-requests/sbkey"; echo efivars > "$R/sysup"
+  harness hades_sb_renew renew
+  ok $([ "$(cat "$R/calls")" = "$prog --request plain 1234 --open $kd/key --said $kd/said" ] && [ ! -e "$kd" ] && has mounts "^$sec$"; echo $?) \
+     'renew: a key that the TPM keeps: what it gave is passed on, and its copy is gone after'
+  tpm_setup "$no" "not given"; cp "$slot" "$R/sysroot/storage/.hades-secureboot/key"
+  : > "$R/sysroot/usr/lib/hades-secureboot/hades-sb-renew"; chmod +x "$R/sysroot/usr/lib/hades-secureboot/hades-sb-renew"
+  printf 'hades-sb-renew 1\nphase new\ncode 1234\n' > "$R/sysroot/flash/hades-sb-renew"; echo efivars > "$R/sysup"
+  harness hades_sb_renew renew
+  ok $([ "$(cat "$R/calls")" = "$prog --said $kd/said" ]; echo $?) 'renew: a key that the TPM does not give: only why is passed on'
+  for v in "tpm 12a4" "tpm" "plain 12345"; do
+    renew_setup "$v"; harness hades_sb_renew renew
+    ok $([ ! -s "$R/calls" ] && has result '^sbkey: not a request (taken as nothing)$'; echo $?) "\"$v\": not a request"
+  done
   return $FAILS
 }
 
@@ -381,7 +548,7 @@ while IFS='|' read -r m prog; do
   M=$((M + 1))
   sed -e "$prog" "$INIT" > "$W/init.$m"
   if cmp -s "$W/init.$m" "$INIT"; then echo "MUTATION $m (its text is no longer in the init) NOT caught"; continue; fi
-  if checks "$W/init.$m" > "$W/mut.log" 2>&1; then
+  if ( MUTANT=yes; checks "$W/init.$m" ) > "$W/mut.log" 2>&1; then
     echo "MUTATION $m ($prog) NOT caught"
   else
     CAUGHT=$((CAUGHT + 1)); echo "mutation $m caught ($(grep -m1 'FAIL' "$W/mut.log" | sed 's/^ *//'))"
@@ -417,6 +584,26 @@ I25|s#^      "forget "\[0-9]\[0-9]\[0-9]\[0-9]" "\[0-9a-f]\*) ;;$#      "forget 
 I26|/^      "forget "\[0-9]/d
 I27|/^hades_sb_unsigned() {$/,/^}$/s#^  if \[ "\$HADES_DRIVE_SB" = yes \]; then$#  if false; then#
 I28|/^hades_sb_unsigned() {$/,/^}$/s#^  if \[ "\$HADES_DRIVE_SB" = yes \]; then$#  if true; then#
+T1|/^hades_sb_key() {$/,/^}$/s#^  if \[ ! -d \$d \]; then$#  if rm -rf $d; then#
+T2|/^hades_sb_key() {$/,/^}$/s#umask 077 \&\& ##
+T3|/^hades_sb_key_drop() {$/,/^}$/{/dd if=/d}
+T4|/^hades_sb_key_drop() {$/,/^}$/{/^  rm -rf/d}
+T5|/^hades_tpm_end() {$/,/^}$/{/^  hades_tpm_gate close$/d}
+T6|/^hades_tpm_end() {$/,/^}$/{/^  hades_sb_key_drop$/d}
+T7|/^hades_system_keep() {$/,/^}$/s#^      \*) hades_tpm_end system ;;$#      *) ;;#
+T8|/^hades_system_keep() {$/,/^}$/s#^      "" | build | owner) ;;$#      build) ;;#
+T9|/^hades_system_keep() {$/,/^}$/{/^  hades_tpm_end system$/d}
+T10|/^debug_shell() {$/,/^}$/{/^  hades_tpm_end$/d}
+T11|/^hades_seal_prepare() {$/,/^}$/{/^  hades_tpm_end$/d}
+T12|/^hades_sb_update() {$/,/^}$/{/HADES_SB_KEY_OUT=yes$/d}
+T13|/^hades_sb_kernel() {$/,/^}$/s#{ \[ "\$HADES_SB_KEY_OUT" != yes \] || hades_sb_key_out; } \&\&##
+T14|/^hades_sb_key_out() {$/,/^}$/s#cp "\$HADES_SB_SLOT" "\$HADES_SB_WORK/slot" \&\& ##
+T15|/^hades_sb_key() {$/,/^}$/{/^  hades_sb_plain "\$s" \&\& return 0$/d}
+T16|/^hades_sb_renew() {$/,/^}$/s#^  if \[ "\${req%% \*}" = tpm \] || #  if #
+T17|/^hades_sb_renew() {$/,/^}$/{/^  hades_sb_key_drop$/d}
+T18|/^hades_sb_renew() {$/,/^}$/s#^      "tpm "\[0-9\]\[0-9\]\[0-9\]\[0-9\] | "plain "#      "tpm"* | "plain "#
+T19|/^hades_sb_renew() {$/,/^}$/{/^    mount --bind \$sec/d}
+T20|/^hades_sb_slot_state() {$/,/^}$/s#echo tpm; elif#echo key; elif#
 MUT
 echo "$CAUGHT of $M mutations caught"
 echo "$VERDICT"

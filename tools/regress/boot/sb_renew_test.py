@@ -560,9 +560,9 @@ def checks(R, S, quick=False):
         pc.boot("yes")
         real = R.slot_write
 
-        def torn(path, at, data, want, real=real, first=first):
+        def torn(path, at, data, real=real, first=first):
             if not (at == len(R.SLOT_MAGIC) if first else (at == R.SECOND and not data.strip(b"\n"))):
-                return real(path, at, data, want)
+                return real(path, at, data)
             fd = os.open(path, os.O_WRONLY)
             if first:
                 os.pwrite(fd, data[:1024 - at], at)
@@ -714,25 +714,25 @@ def cut_run(R, S, pc, n, z, k1cert):
 
 # The mutations: (name, text of hades-sb-renew, its replacement)
 MUTANTS = [
-    ("R1", "            if enrolled:\n                out.result(\"cancel: not done",
+    ("R1", "            if enrolled and any(p.pem is not None for p in new):\n                out.result(\"cancel: not done",
      "            if False:\n                out.result(\"cancel: not done"),
     ("R2", "    old = unique(spki_in(certs, S.cert_spki(cert1)))", "    old = [c for c in certs if c == cert1]"),
-    ("R3", "    if mark_of(cur) >= 2:", "    if False:"),
+    ("R3", "    if mark_of(cur) >= 2 and first.pem is not None and tpm == first.kept:", "    if False:"),
     ("R4", "    if box.cert(OLD_CER) != cert1:\n        box.put(OLD_CER, cert1)\n    if cur != cert2:\n        box.put(CUR_CER, cert2)",
      "    if cur != cert2:\n        box.put(CUR_CER, cert2)\n    if box.cert(OLD_CER) != cert1:\n        box.put(OLD_CER, cert1)"),
     ("R5", "        if not signed_by(f, cert2):\n            raise Stop(", "        if False:\n            raise Stop("),
     ("R6", "    out[\"offer\"] = bool(out.get(\"enrolled\")) and out[\"mark\"] < 2 and out[\"phase\"] is None",
      "    out[\"offer\"] = bool(out.get(\"enrolled\")) and out[\"phase\"] is None"),
-    ("R7", "        slot_write(box.slot, SECOND, b\"\\n\" * (SLOT_SIZE - SECOND), keep)", "        pass"),
+    ("R7", "        slot_write(box.slot, SECOND, b\"\\n\" * (SLOT_SIZE - SECOND))\n    remove(", "        pass\n    remove("),
     ("R8", "    box.set_state(\"new\", code)\n    try:", "    try:"),
     ("R9", "            if v[0] != ATTR_MIRROR:", "            if False:"),
     ("R10", "        box.vars.ask([(\"MokNew\", new), (\"MokAuth\", auth_of(new, code))], out)\n    except",
      "        box.vars.ask([(\"MokNew\", new), (\"MokAuth\", auth_of(new, \"0000\"))], out)\n    except"),
     ("R11", "        if mine:\n", "        if False:\n"),
-    ("R12", "    if raw[SECOND:] != b\"\\n\" * (SLOT_SIZE - SECOND):\n        slot_write(box.slot, SECOND, b\"\\n\" * (SLOT_SIZE - SECOND), [(len(SLOT_MAGIC), pem2)])",
-     "    if [p for p in S.pem_blocks(raw) if p[0] >= SECOND]:\n        slot_write(box.slot, SECOND, b\"\\n\" * (SLOT_SIZE - SECOND), [(len(SLOT_MAGIC), pem2)])"),
-    ("R13", "        slot_write(box.slot, SECOND, b\"\\n\" * (SLOT_SIZE - SECOND), [(len(SLOT_MAGIC), pem1)])\n",
-     "        raise Stop(\"the key slot holds two keys\")\n"),
+    ("R12", "    if raw[SECOND:] != b\"\\n\" * (SLOT_SIZE - SECOND):\n        slot_write(box.slot, SECOND, b\"\\n\" * (SLOT_SIZE - SECOND))\n    # (the record",
+     "    if [p for p in S.pem_blocks(raw) if p[0] >= SECOND]:\n        slot_write(box.slot, SECOND, b\"\\n\" * (SLOT_SIZE - SECOND))\n    # (the record"),
+    ("R13", "        slot_write(box.slot, SECOND, b\"\\n\" * (SLOT_SIZE - SECOND))\n        out.log(\"what",
+     "        raise Stop(\"the key slot holds two keys\")\n        out.log(\"what"),
     ("R14", "            for name in reversed(written):", "            for name in written:"),
     ("R15", "    keep_record(box, \"old\", code, cert1)\n    box.set_state(\"old\", code)\n    remove(",
      "    box.set_state(\"old\", code)\n    remove("),
@@ -743,7 +743,7 @@ MUTANTS = [
      "    if False:\n        raise Stop(\"the old certificate"),
     ("R19", "    except (OSError, Stop) as e:\n        out.log(\"the record of a renewal is left as it is",
      "    except (OSError, Stop) as e:\n        remove(box.record)\n        out.log(\"the record of a renewal is left as it is"),
-    ("R20", "        keep_record(box, \"kept\", saved, cert1)\n", ""),
+    ("R20", "        remember(box, out, \"kept\", saved, cert1)\n", ""),
     ("R21", "        recover(box, out)\n        if verb:", "        if verb:"),
     ("R22", "    if phase in (\"old\", \"kept\"):\n        # (a record that", "    if phase == \"old\":\n        # (a record that"),
     ("R23", "if key_id(c) == which and common_name(c).startswith(NAME_START)]", "if key_id(c) == which]"),

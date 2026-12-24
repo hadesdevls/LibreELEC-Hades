@@ -354,7 +354,7 @@ MUTANTS = (
     ('I2', I, 'block', 'a changed block is an error without it', '[ "$HADES_DRIVE_SB" = yes ] || ignore=ignore', ':'),
     ('I3', I, 'other', 'nobody is asked', '      case $rc in\n        0) HADES_SYSTEM_IS=once ;;', '      case 0 in\n        0) HADES_SYSTEM_IS=once ;;'),
     ('I4', I, 'plain', 'asked without Secure Boot', '    if [ "$HADES_DRIVE_SB" != yes ]; then\n      HADES_SYSTEM_IS="unchecked', '    if false; then\n      HADES_SYSTEM_IS="unchecked'),
-    ('I5', I, 'mine', 'always is not kept', '[ "$HADES_SYSTEM_KEEP" = yes ] || return 0', 'return 0'),
+    ('I5', I, 'mine', 'always is not kept', '  if [ "$HADES_SYSTEM_KEEP" != yes ]; then', '  if true; then'),
     ('I6', I, 'keep', 'a yes that could not be kept says always', '    HADES_SYSTEM_IS=once\n    echo "$HADES_SYSTEM_IS" >/dev/.hades_system\n', ''),
     ('I7', I, 'unseal', 'asked with the starts without the seal chosen', '    elif hades_unsealed_always; then\n      HADES_SYSTEM_IS="unsealed', '    elif false; then\n      HADES_SYSTEM_IS="unsealed'),
     ('I8', I, 'scripts', 'the scripts are never asked about', '  hades_drive_setup\n  [ "$HADES_DRIVE_SB" = yes ] || return 0\n  if [ -z "$HADES_SCRIPTS_READ" ]', '  return 0\n  if [ -z "$HADES_SCRIPTS_READ" ]'),

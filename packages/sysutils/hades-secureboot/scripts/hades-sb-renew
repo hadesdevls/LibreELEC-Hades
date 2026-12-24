@@ -33,8 +33,18 @@
 # After it, this computer starts the drive with Secure Boot only once its key is enrolled again; with Secure Boot off,
 # as before. A yes and a no are both the person's: a no leaves the key as it was, and it can be asked for again.
 #
+# (3.0) The key can be kept by the TPM of the computer (System > Seal; off as it comes), asked for in the settings (tpm CODE).
+# The key of before was on the drive in the clear, so a new one takes its place in the same steps, and it is never on the
+# drive in the clear: where the key would be, the slot holds a record (hades-tpm, TPM_LINE) that says whose key it is,
+# and that the TPM opens only in a start as this one, whose GRUB and kernel the key of before signed, or as the ones after
+# step 2, whose PCR 7 is told beforehand from the firmware's own list of what it measured (predict). The key that the TPM
+# gave in this start comes in a copy of the slot in memory (--open), and what it said in --said. A key that the TPM does
+# not give any more (another list of what the firmware does not allow, another motherboard) is replaced in the same way
+# (renew CODE), which needs only its certificate. Taken off (plain CODE), the key goes back to the slot in the clear at
+# once, or, where the TPM does not give it, a new one takes its place there.
+#
 # Usage (by the init, in the system that runs, with /flash and the EFI variables writable):
-#   hades-sb-renew run [--request "renew CODE"|"retry CODE"|"cancel"|"keep"|"forget CODE ID"] [paths]
+#   hades-sb-renew run [--request "renew CODE"|"retry CODE"|"cancel"|"keep"|"forget CODE ID"|"tpm CODE"|"plain CODE"] [paths]
 #     prints "say: <text>" (for the screen), "log: <text>" (for the kernel log), "result: <text>" (for the settings)
 #     and "restart" when the firmware has to ask something at the next start. Exit status 0, or 1 on an error (said).
 #   hades-sb-renew status [paths]       what the settings need, as JSON (read-only; the slot is not read): among it, the
@@ -42,6 +52,7 @@
 #                                       is that of this drive)
 # paths: --flash DIR (/flash) --slot FILE (/storage/.hades-secureboot/key) --efivars DIR (/sys/firmware/efi/efivars)
 #        --kernel NAME (KERNEL); the record is "renew" in the folder of the slot
+#        --open FILE --said FILE (the slot as the TPM opened it in this start, and what it said: hades-tpm open)
 
 import base64
 import hashlib
@@ -52,6 +63,7 @@ import json
 import os
 import stat
 import struct
+import subprocess
 import sys
 import time
 import uuid
@@ -89,6 +101,10 @@ REQUESTS = ("MokNew", "MokAuth", "MokDel", "MokDelAuth", "MokXNew", "MokXAuth", 
 SLOT_SIZE = 4096
 SLOT_MAGIC = b"hades-secureboot-slot 1\n"
 SECOND = 2048              # where K2 waits in the slot during step 1, K1 being at len(SLOT_MAGIC)
+FIRST = len(SLOT_MAGIC)
+TPM_LINE = b"hades-tpm-key 1\n"
+TPM = "/usr/bin/hades-tpm"
+TPM_LOG = "/sys/kernel/security/tpm0/binary_bios_measurements"
 
 STATE = "hades-sb-renew"
 STATE_MAGIC = "hades-sb-renew 1"
@@ -334,6 +350,91 @@ class Efivars:
                     out.log(name + " could not be deleted after the failure")
             raise
 
+# ---- the key in the TPM
+
+
+def key_name(spki):
+    """whose key a place of the slot holds, as hades-tpm writes it"""
+    return hashlib.sha256(spki).hexdigest()
+
+
+def ask_tpm(args, stdin=b""):
+    r = subprocess.run([TPM] + args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if r.returncode != 0 or not r.stdout:
+        why = r.stderr.decode("utf-8", "replace").strip().split("\n")[-1]
+        raise Stop("the TPM of this computer: " + (why[len("hades-tpm: "):] if why.startswith("hades-tpm: ") else why))
+    return r.stdout
+
+
+def measured(log):
+    """[(type, SHA-256, what was measured)] of PCR 7, from the firmware's list of what it measured (TCG PC Client Platform
+    Firmware Profile, 10: a line of the old kind that says which hashes the others have, then the others)"""
+    try:
+        pcr, kind, size = struct.unpack_from("<II20xI", log, 0)
+        head, at = log[32:32 + size], 32 + size
+        if pcr != 0 or kind != 3 or not head.startswith(b"Spec ID Event03\0"):
+            raise Stop("the firmware of this computer lists what it measures without SHA-256")
+        sizes = dict(struct.unpack_from("<HH", head, 28 + 4 * i) for i in range(struct.unpack_from("<I", head, 24)[0]))
+        out = []
+        while at < len(log):
+            pcr, kind, count = struct.unpack_from("<III", log, at)
+            at += 12
+            digests = {}
+            for _ in range(count):
+                alg = struct.unpack_from("<H", log, at)[0]
+                digests[alg] = log[at + 2:at + 2 + sizes[alg]]
+                at += 2 + sizes[alg]
+            size = struct.unpack_from("<I", log, at)[0]
+            data = log[at + 4:at + 4 + size]
+            at += 4 + size
+            if at > len(log):
+                raise ValueError
+            if pcr == 7 and kind != 3:
+                out.append((kind, digests[11], data))
+    except (struct.error, KeyError, ValueError, MemoryError):
+        raise Stop("the firmware's list of what it measured in this start cannot be read") from None
+    return out
+
+
+def predict(log, now, cert1, cert2):
+    """PCR 7 of the starts whose GRUB and kernel the key of cert2 signs, from this one, where that of cert1 did: the same
+    lines, but for the one in which shim says which certificate checked them. Only where the list gives the PCR 7 of this
+    start, and that line is what it says"""
+    was = will = bytes(32)
+    changed = 0
+    for kind, digest, data in measured(log):
+        was = hashlib.sha256(was + digest).digest()
+        # (EV_EFI_VARIABLE_AUTHORITY: a UEFI_VARIABLE_DATA, whose value is the certificate)
+        if kind == 0x800000E0 and data.endswith(cert1):
+            name = 2 * struct.unpack_from("<Q", data, 16)[0]
+            value = len(data) - 32 - name
+            if value < len(cert1) or struct.unpack_from("<Q", data, 24)[0] != value or \
+                    hashlib.sha256(data).digest() != digest:
+                raise Stop("what shim measured of the key of this computer is not as it is known")
+            data = data[:24] + struct.pack("<Q", value - len(cert1) + len(cert2)) + data[32:-len(cert1)] + cert2
+            digest = hashlib.sha256(data).digest()
+            changed += 1
+        will = hashlib.sha256(will + digest).digest()
+    if was.hex() != now:
+        raise Stop("the firmware's list of what it measured is not what its TPM has")
+    if not changed:
+        raise Stop("this start was not measured with the key of this computer")
+    return will.hex()
+
+
+def tpm_keep(pem, spki, cert1, cert2):
+    """the key as a place of the slot holds it where the TPM keeps it; Stop, and nothing is changed, where it cannot"""
+    try:
+        log = read_file(TPM_LOG)
+    except OSError:
+        raise Stop("the firmware of this computer gives no list of what it measures for its TPM") from None
+    now = ask_tpm(["pcr"]).decode("ascii").strip()
+    data = ask_tpm(["seal", key_name(spki), predict(log, now, cert1, cert2)], pem)
+    if not data.startswith(TPM_LINE) or len(data) > SECOND - FIRST:
+        raise Stop("the key that the TPM keeps does not fit in the slot")
+    return data
+
+
 # ---- the boot partition and the slot
 
 
@@ -360,11 +461,12 @@ def slot_read(path):
     return raw
 
 
-def slot_write(path, at, data, want):
-    """`data` over the slot from `at` on, in place (the slot's own blocks, never a new file), synced; then the PEM
-    blocks of the slot have to be `want`, [(offset, PEM)]"""
+def slot_write(path, at, data):
+    """`data` over the slot from `at` on, in place (the slot's own blocks, never a new file), synced; then the slot has to
+    read back with it, and the rest as it was"""
     if at + len(data) > SLOT_SIZE:
         raise RuntimeError("past the end of the key slot")
+    was = slot_read(path)
     fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
     try:
         if os.pwrite(fd, data, at) != len(data):
@@ -372,12 +474,35 @@ def slot_write(path, at, data, want):
         os.fsync(fd)
     finally:
         os.close(fd)
-    if S.pem_blocks(slot_read(path)) != want:
+    if slot_read(path) != was[:at] + data + was[at + len(data):]:
         raise RuntimeError("the key slot does not read back as written")
 
 
 def lines_after(pem, end):
     return pem + b"\n" * (end - len(pem))
+
+
+class Place:
+    """one of the two places of the slot: `who`, whose key it is (key_name), or None; `pem`, the key, or None where the TPM
+    does not give it in this start; `kept`, whether the TPM keeps it; `data`, what the place holds, to be written in the other"""
+
+    def __init__(self, raw, given):
+        self.who = self.pem = None
+        self.kept = raw.startswith(TPM_LINE)
+        self.data = b""
+        if self.kept:
+            try:
+                size, _, name = struct.unpack_from(">HHH", raw, len(TPM_LINE))
+                at = len(TPM_LINE) + 6 + name
+                if at + 32 <= size <= len(raw):
+                    self.who, self.data = raw[at:at + 32].hex(), raw[:size]
+                    self.pem = given.get(self.who)
+            except struct.error:
+                pass
+        else:
+            for at, pem in S.pem_blocks(raw):
+                if at == 0 and S.spki_or_none(pem) is not None:
+                    self.who, self.pem, self.data = key_name(S.spki_or_none(pem)), pem, pem
 
 
 class Box:
@@ -389,6 +514,21 @@ class Box:
         self.record = os.path.join(os.path.dirname(self.slot), RECORD)
         self.vars = Efivars(a.get("efivars", "/sys/firmware/efi/efivars"))
         self.kernel = a.get("kernel", "KERNEL")
+        self.given = {}        # (whose key, the key: those that the TPM gave in this start, or that this run made)
+        for _, pem in S.pem_blocks(slot_read(a["open"])) if "open" in a else ():
+            if S.spki_or_none(pem) is not None:
+                self.given[key_name(S.spki_or_none(pem))] = pem
+        self.said = {}         # (what the TPM said of the first and of the second key: "start", "slow", ... and why)
+        for line in read_file(a["said"]).decode("utf-8", "replace").split("\n") if "said" in a else ():
+            place, _, rest = line.partition(" not given ")
+            if rest:
+                self.said[place] = rest.partition(": ")[::2]
+
+    def place(self, at):
+        return Place(slot_read(self.slot)[at:SECOND if at == FIRST else SLOT_SIZE], self.given)
+
+    def why(self, at):
+        return self.said.get("first" if at == FIRST else "second", ("", ""))[1] or "it was not asked for"
 
     def f(self, name):
         return os.path.join(self.flash, name)
@@ -515,12 +655,13 @@ def record_parse(data, pem):
 
 
 def slot_key_of(box, cert):
-    """the key of `cert` where the installer puts it in the slot (Stop where the slot cannot be read, or holds
-    another key there)"""
-    spki = S.cert_spki(cert)
-    for at, pem in S.pem_blocks(slot_read(box.slot)):
-        if at == len(SLOT_MAGIC) and S.spki_or_none(pem) == spki:
-            return pem
+    """the key of `cert` where the installer puts it in the slot (Stop where the slot cannot be read, holds another key
+    there, or one that the TPM does not give in this start)"""
+    p = box.place(FIRST)
+    if p.who == key_name(S.cert_spki(cert)):
+        if p.pem is not None:
+            return p.pem
+        raise Stop("the TPM does not give the key of this computer: " + box.why(FIRST))
     raise Stop("the key slot does not hold the key of " + CUR_CER)
 
 
@@ -529,6 +670,14 @@ def keep_record(box, phase, code, cert1):
     data = record_of(slot_key_of(box, box.cert(CUR_CER)), phase, code, cert1)
     if record_read(box.record) != data:
         record_write(box.record, data)
+
+
+def remember(box, out, phase, code, cert1):
+    """keep_record, where a renewal goes on without it: it needs the key, which the TPM may not give in this start"""
+    try:
+        keep_record(box, phase, code, cert1)
+    except (OSError, RuntimeError, Stop) as e:
+        out.log("the record of the renewal could not be made: %s" % e)
 
 
 def recover(box, out):
@@ -610,57 +759,61 @@ def signed_by(path, cert):
     return len(sigs) == 1 and S.signed_with(pe, sigs[0][1], cert) == "yes"
 
 
-def step1(box, out, code, certs):
+def step1(box, out, code, certs, tpm=None):
+    """`tpm`: whether the TPM is to keep the new key (as it is with the one of now, where it is not said)"""
     cur = box.cert(CUR_CER)
     raw = slot_read(box.slot)
-    pems = S.pem_blocks(raw)
-    if not pems or pems[0][0] != len(SLOT_MAGIC):
+    first = box.place(FIRST)
+    if first.who is None:
         raise Stop("the key slot does not hold a key where the installer puts it")
-    pem1 = pems[0][1]
-    spki1 = S.spki_of_key(pem1)
-    if S.cert_spki(cur) != spki1:
+    spki1 = S.cert_spki(cur)
+    if key_name(spki1) != first.who:
         raise Stop("the key in the slot is not the one of " + CUR_CER)
+    if tpm is None:
+        tpm = first.kept
     # (no mark: a key that an installer before 2.0 made, or whose certificate an installer made without the mark
-    # because it could not tell; both are renewed alike, and the new certificate has the mark)
-    if mark_of(cur) >= 2:
-        raise Stop("not needed: the key of this computer was made by LibreELEC Hades 2.0 or later")
+    # because it could not tell; both are renewed alike, and the new certificate has the mark. A key of now is replaced
+    # where the TPM is to keep it, and where the TPM keeps it and does not give it)
+    if mark_of(cur) >= 2 and first.pem is not None and tpm == first.kept:
+        raise Stop("not needed: " + ("the TPM of this computer keeps its key already" if tpm else
+                                     "the key of this computer was made by LibreELEC Hades 2.0 or later"))
     if not spki_in(certs, spki1):
         raise Stop("the key of this computer is not enrolled in the firmware")
-    if len(pem1) + len(SLOT_MAGIC) > SECOND or raw[len(SLOT_MAGIC) + len(pem1):SECOND].strip(b"\n"):
+    if raw[FIRST + len(first.data):SECOND].strip(b"\n"):
         raise Stop("the key slot holds more than the key of this computer before the place of a second one")
     if raw[SECOND:] != b"\n" * (SLOT_SIZE - SECOND):
         # a new key that a renewal left whose files on the boot partition are gone (the installer for Windows writes
         # a boot partition of its own when it updates): taken up again where its certificate is enrolled, with the
         # mark; otherwise cleared, and a renewal begins
-        spare = [p[1] for p in pems if p[0] == SECOND]
-        spki2 = S.spki_or_none(spare[0]) if spare else None
-        mine = [c for c in certs if spki2 is not None and S.cert_spki(c) == spki2 and mark_of(c) >= 2]
+        spare = box.place(SECOND)
+        mine = [c for c in certs if spare.pem is not None and key_name(S.cert_spki(c)) == spare.who and mark_of(c) >= 2]
         if mine:
             box.put(NEW_CER, mine[0])
             box.set_state("new", code)
             out.log("the new key %s of a renewal whose files were gone is enrolled: the renewal goes on" %
-                    short_name(spki2))
+                    spare.who[:8])
             step2(box, out, code, certs)
             return
-        slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND), [(len(SLOT_MAGIC), pem1)])
+        slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND))
         out.log("what a renewal had left in the slot, not enrolled, cleared")
     pem2 = new_key()
     # (the clock of the initramfs is the computer's, which keeps local time: two days before now, so that no time
     # zone makes the certificate start in the future, which the installer for Windows would refuse)
     cert2 = make_cert(pem2, int(time.time()) - 2 * 86400)
-    if len(pem2) > SLOT_SIZE - SECOND:
+    if len(pem2) > SECOND - FIRST:
         raise RuntimeError("the new key is too long for the slot")
+    data2 = tpm_keep(pem2, S.cert_spki(cert2), cur, cert2) if tpm else pem2
     box.set_state("new", code)
     try:
-        slot_write(box.slot, SECOND, lines_after(pem2, SLOT_SIZE - SECOND), [(len(SLOT_MAGIC), pem1), (SECOND, pem2)])
+        slot_write(box.slot, SECOND, lines_after(data2, SLOT_SIZE - SECOND))
         box.put(NEW_CER, cert2)
         new = esl(cert2)
         box.vars.ask([("MokNew", new), ("MokAuth", auth_of(new, code))], out)
     except (OSError, RuntimeError, ValueError) as e:
         cancel(box, out, "renew: failed (%s); nothing changed" % e)
         return
-    out.log("a new key %s next to the key %s; its enrolment asked for" % (short_name(S.cert_spki(cert2)),
-                                                                        short_name(spki1)))
+    out.log("a new key %s next to the key %s; its enrolment asked for%s" % (
+        short_name(S.cert_spki(cert2)), short_name(spki1), " (the TPM of this computer keeps it)" if tpm else ""))
     say_enrol(out, code)
     out.restart = True
     out.result("renew: the firmware asks to enrol the new key at the next start")
@@ -676,13 +829,11 @@ def cancel(box, out, why):
             box.vars.delete("MokAuth")
             box.vars.delete("MokNew")
     raw = slot_read(box.slot)
-    pems = S.pem_blocks(raw)
-    keep = [p for p in pems if p[0] == len(SLOT_MAGIC)]
-    if any(len(SLOT_MAGIC) < p[0] < SECOND for p in pems) or len(keep) != 1:
+    if any(FIRST < p[0] < SECOND for p in S.pem_blocks(raw)) or box.place(FIRST).who is None:
         raise Stop("the key slot is not as the renewal left it")
     # (compared as bytes: a write that a power cut left half done may leave there what is not a whole key)
     if raw[SECOND:] != b"\n" * (SLOT_SIZE - SECOND):
-        slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND), keep)
+        slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND))
     remove(box.f(NEW_CER))
     remove(box.f(STATE))
     out.result(why)
@@ -700,11 +851,10 @@ def step2(box, out, code, certs):
         cert1 = old
     else:
         raise Stop("the certificate of the old key is neither in %s nor in %s" % (CUR_CER, OLD_CER))
-    pems = S.pem_blocks(slot_read(box.slot))
-    pem2 = [p for p in pems if S.spki_or_none(p[1]) == spki2]
-    if not pem2:
+    new = [p for p in (box.place(SECOND), box.place(FIRST)) if p.who == key_name(spki2) and p.pem is not None]
+    if not new:
         raise Stop("the new key is not in the slot")
-    pem2 = pem2[0][1]
+    pem2 = new[0].pem
     grub, kernel = box.f(GRUB), box.f(box.kernel)
     need = 0
     for f in (grub, kernel):
@@ -723,12 +873,11 @@ def step2(box, out, code, certs):
     # (K2 over K1 first, then K2's place emptied: a cut in between leaves K2 twice, never K1 alone; compared as bytes,
     # because a write that a power cut left half done may leave what is not a whole key)
     raw = slot_read(box.slot)
-    first = lines_after(pem2, SECOND - len(SLOT_MAGIC))
-    if raw[len(SLOT_MAGIC):SECOND] != first:
-        slot_write(box.slot, len(SLOT_MAGIC), first,
-                   [(len(SLOT_MAGIC), pem2)] + [p for p in S.pem_blocks(raw) if p[0] >= SECOND])
+    first = lines_after(new[0].data, SECOND - FIRST)
+    if raw[FIRST:SECOND] != first:
+        slot_write(box.slot, FIRST, first)
     if raw[SECOND:] != b"\n" * (SLOT_SIZE - SECOND):
-        slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND), [(len(SLOT_MAGIC), pem2)])
+        slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND))
     # (the record before the phase: no phase old without it; where it cannot be written, step 2 is made again)
     keep_record(box, "old", code, cert1)
     box.set_state("old", code)
@@ -776,6 +925,28 @@ def finish(box, out):
     out.say("The Secure Boot key of this computer is new, and the old one is no longer enrolled.")
 
 
+def plain(box, out, code, certs):
+    """the key of this computer in the slot in the clear, and not in the TPM: the one that it is, or, where the TPM does not
+    give it, a new one"""
+    first, second = box.place(FIRST), box.place(SECOND)
+    who = key_name(S.cert_spki(box.cert(CUR_CER)))
+    have = [p.pem for p in (second, first) if p.who == who and p.pem is not None]
+    if not have and (first.kept or second.kept):
+        step1(box, out, code, certs, False)
+        return
+    left = bool(slot_read(box.slot)[SECOND:].strip(b"\n"))
+    if not have or have[-1] == first.pem and not first.kept and not left:
+        out.result("plain: not done (the TPM does not keep the key of this computer)")
+        return
+    # (in the second place first: a cut while the first one is written leaves it there, where what signs finds it, and what
+    # is left is done when this is asked for again)
+    if first.kept or first.who != who:
+        slot_write(box.slot, SECOND, lines_after(have[0], SLOT_SIZE - SECOND))
+        slot_write(box.slot, FIRST, lines_after(have[0], SECOND - FIRST))
+    slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND))
+    out.result("plain: done (the key of this computer is on the drive, and its TPM does not keep it)")
+
+
 def forget(box, out, code, which, certs):
     """one enrolled key of LibreELEC Hades, whose deletion a person asked for: the firmware is asked to delete it"""
     found = unique([c for c in certs if key_id(c) == which and common_name(c).startswith(NAME_START)])
@@ -800,8 +971,9 @@ def run(box, out, request):
         which = words.pop()
     verb = words[0] if words else ""
     code = words[1] if len(words) == 2 else None
-    if verb not in ("", "renew", "retry", "cancel", "keep", "forget") or (verb == "forget") != (which is not None) or \
-            (verb in ("renew", "retry", "forget")) != (code is not None) or len(words) > 2:
+    if verb not in ("", "renew", "retry", "cancel", "keep", "forget", "tpm", "plain") or \
+            (verb == "forget") != (which is not None) or \
+            (verb in ("renew", "retry", "forget", "tpm", "plain")) != (code is not None) or len(words) > 2:
         out.result("request: not a request (taken as nothing)")
         return
     if code is not None:
@@ -826,18 +998,26 @@ def run(box, out, request):
         out.result("forget: not done (a renewal of the key is under way)")
         verb = ""
     if phase is None:
-        if verb != "renew":
+        if verb == "plain":
+            plain(box, out, code, certs)
+            return
+        if verb not in ("renew", "tpm"):
             if verb:
                 out.result("%s: not done (no renewal of the key is under way)" % verb)
             return
         if box.vars.pending():
             raise Stop("a request to the firmware is waiting already (%s)" % ", ".join(box.vars.pending()))
-        step1(box, out, code, certs)
+        step1(box, out, code, certs, True if verb == "tpm" else None)
+        return
+    # (a key that the TPM is to keep, or not, is asked for once there is no renewal under way)
+    if verb in ("tpm", "plain"):
+        out.result("%s: not done (a renewal of the key is under way)" % verb)
         return
     if phase == "new":
         cert2 = box.cert(NEW_CER)
-        pems = S.pem_blocks(slot_read(box.slot))
-        if cert2 is None or not any(S.spki_or_none(p[1]) == S.cert_spki(cert2) for p in pems):
+        who2 = key_name(S.cert_spki(cert2)) if cert2 is not None else None
+        new = [p for p in (box.place(FIRST), box.place(SECOND)) if who2 is not None and p.who == who2]
+        if not new:
             if cert2 is not None and spki_in(certs, S.cert_spki(cert2)):
                 # (enrolled, but its key is gone: the old key stays the key of this computer; the new certificate
                 # stays enrolled, and no key of it is left anywhere)
@@ -848,11 +1028,21 @@ def run(box, out, request):
             return
         enrolled = bool(spki_in(certs, S.cert_spki(cert2)))
         if verb == "cancel":
-            if enrolled:
+            if enrolled and any(p.pem is not None for p in new):
                 out.result("cancel: not done (the new key is enrolled already: the renewal goes on)")
             else:
                 cancel(box, out, "cancel: done (the new key was given up; the key of this computer is as before)")
                 return
+        if enrolled and all(p.pem is None for p in new):
+            # (the TPM keeps the new key, and this start is not one that it was kept for: the key of before stays. A TPM that
+            # does not answer now may do it at the next start)
+            code2, why2 = box.said.get("second", ("", "it was not asked for"))
+            if code2 in ("start", "other", "damaged", "unfit"):
+                cancel(box, out, "renew: given up (the TPM of this computer does not give the new key: %s); the key of this "
+                                 "computer is as before" % why2)
+            else:
+                out.result("renew: waiting (the TPM of this computer does not give the new key in this start: %s)" % why2)
+            return
         if enrolled:
             step2(box, out, saved, certs)
             return
@@ -884,12 +1074,12 @@ def run(box, out, request):
     if verb == "retry":
         if box.vars.pending():
             raise Stop("a request to the firmware is waiting already (%s)" % ", ".join(box.vars.pending()))
-        keep_record(box, "old", code, cert1)
+        remember(box, out, "old", code, cert1)
         box.set_state("old", code)
         step3(box, out, code, certs)
         return
     if verb == "keep":
-        keep_record(box, "kept", saved, cert1)
+        remember(box, out, "kept", saved, cert1)
         box.set_state("kept", saved)
         out.result("keep: done (the old key stays enrolled; its deletion can be asked for in the settings)")
         return
@@ -900,11 +1090,8 @@ def run(box, out, request):
         out.result("renew: not done (a renewal is under way)")
         return
     if phase in ("old", "kept"):
-        # (a record that the system or a hard reset removed is made again; where it cannot be, only the log says so)
-        try:
-            keep_record(box, phase, saved, cert1)
-        except (OSError, RuntimeError, Stop) as e:
-            out.log("the record of the renewal could not be made again: %s" % e)
+        # (a record that the system or a hard reset removed is made again)
+        remember(box, out, phase, saved, cert1)
     if phase == "old" and not box.vars.exists("MokDel"):
         out.result("renew: the old key is still enrolled (at the blue screen, \"Delete MOK\" was not chosen)")
 
@@ -940,11 +1127,12 @@ def status(box):
 def main(argv):
     if len(argv) < 2 or argv[1] not in ("run", "status"):
         sys.stderr.write("usage: hades-sb-renew run|status [--request WORDS] [--flash DIR] [--slot FILE] "
-                         "[--efivars DIR] [--kernel NAME]\n")
+                         "[--efivars DIR] [--kernel NAME] [--open FILE --said FILE]\n")
         return 2
     a = {}
     rest = argv[2:]
-    if len(rest) % 2 or any(k not in ("--request", "--flash", "--slot", "--efivars", "--kernel") for k in rest[::2]):
+    if len(rest) % 2 or any(k not in ("--request", "--flash", "--slot", "--efivars", "--kernel", "--open", "--said")
+                          for k in rest[::2]):
         sys.stderr.write("hades-sb-renew: bad arguments\n")
         return 2
     for i in range(0, len(rest), 2):

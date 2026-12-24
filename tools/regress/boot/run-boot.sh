@@ -238,7 +238,20 @@
 #                memory it needs or not at all; the request of the settings for a new key, read once, only in a start
 #                that is to be sealed, with the boot partition and the EFI variables writable only while it runs, and
 #                what was decided at the computer signed again when the certificate is another one; each of its 26
-#                mutations must fail a check
+#                mutations must fail a check. And what the init does with a key that the TPM keeps (3.0, below): asked for
+#                once, before anything of the drive runs, given to who signs and to nobody else, and the TPM closed before it
+#                hands over, or before anything that is not verified runs; each of its 20 mutations must fail a check
+#   tpmkey       (3.0) the Secure Boot key of the computer kept in its TPM, an option (packages/sysutils/hades-verity/src/
+#                hades-tpm.c, compiled with AddressSanitizer), with a TPM 2.0 of software (swtpm; NOT-RUN without it): in
+#                what starts the key is given and in what it is not; the TPM of a computer with Windows, with another
+#                Linux and with nobody, everything that can be seen of it the same after each step, its count of failed
+#                tries too, and what they keep in it opening as before; one that is slow, wrong, 1.2 or full; the record
+#                damaged at every byte and cut at every write (tpm_test.py); and turned on, off and renewed with
+#                hades-sb-renew, whose next PCR 7 is worked out from the log of the firmware, with the power cut before
+#                and in the middle of every write (tpm_renew_test.py). And the kernel's gate (security/hades/tpm.c of
+#                linux-9846, compiled for the host: tpm_gate_test.py): no driver looks for a TPM until the init says so,
+#                and nothing is sent to it from the moment that the init closes it. Each of the 15, 14 and 11 mutations
+#                must fail a check
 #   sbkeysettings (2.0) the Secure Boot key in the LibreELEC settings add-on (LibreELEC-settings-9795, with stand-ins
 #                for Kodi: sbkey_settings_test.py, which also reads the words of the request in the init of the tree and
 #                the results and the status of its hades-sb-renew): System > Seal > Secure Boot key, hidden where there
@@ -366,7 +379,7 @@
 #                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
-#                                                              fsresize sbrenew sbkeysettings flashclear sbroll sbclosed
+#                                                              fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed
 #                                                              powercut bootnext bootallow systemsmenu systemssettings grubpatches
 #                                                              protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks
 #                                                              installerdisk versionfile growstorage
@@ -1726,9 +1739,38 @@ stage_sbrenew() {
   rg_log "$L" bash "$HERE/sb_init_test.sh" "$bb" "$T/$I" "$T/$P/hades-sb-sign" $S/init
   v=$(rg_pass "$L" '^sb-init: [1-9][0-9]* checks passed, 0 failed$' '^  FAIL |^MUTATION ')
   rg_item sb-init "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 28); do
-    if grep -a -q "^mutation I$m caught" "$L"; then rg_item sb-init.mut.I$m PASSED "$(grep -a -m1 "^mutation I$m caught" "$L" | cut -c1-150)"
-    else rg_item sb-init.mut.I$m FAILED "$(grep -a -m1 "MUTATION I$m " "$L" || echo 'no line of it')"; fi
+  for m in $(printf 'I%s ' $(seq 1 28)) $(printf 'T%s ' $(seq 1 20)); do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item sb-init.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item sb-init.mut.$m FAILED "$(grep -a -m1 "MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm $S "$T"
+}
+
+# (3.0) the Secure Boot key of the computer kept in its TPM: the program that talks to the TPM (tpm_test.py) and the renewal
+# with it (tpm_renew_test.py), the gate of the kernel (tpm_gate_test.py, which needs no TPM), and their mutations
+stage_tpmkey() {
+  local L v m t n k S=$RG_W/tpmkey T=$RG_W/le-tpmkey P=packages/sysutils/hades-secureboot/scripts V=tools/hades-installer/TestVectors.cs
+  local C=$HADES_VERITY/hades-tpm.c K=projects/Generic/patches/linux/x86
+  rg_le_tree "$T" $P $V $HADES_VERITY $K
+  K=$(ls "$T/$K"/linux-9846-*.patch 2>/dev/null)
+  if [ ! -f "$T/$C" ] || [ ! -f "$K" ] || [ ! -f "$T/$V" ] || [ ! -f "$T/$P/hades-sb-renew" ]; then
+    rg_item tpm-key FAILED "no hades-tpm.c, linux-9846, TestVectors.cs or hades-sb-renew at $REGRESS_LE_REF"; return 1
+  fi
+  rg_fresh $S
+  for t in gate key renew; do
+    L=$RG_W/logs/tpm-$t.log
+    if [ $t != gate ] && ! { command -v swtpm && command -v swtpm_setup; } >/dev/null; then rg_item tpm-$t NOT-RUN "no swtpm on the host"; continue; fi
+    case $t in
+      gate) rg_log "$L" python3 -I -B "$HERE/tpm_gate_test.py" "$K" $S/gate; n=G k=11 ;;
+      key) rg_log "$L" python3 -I -B "$HERE/tpm_test.py" "$T/$C" "$K" $S/key; n=P k=15 ;;
+      renew) rg_log "$L" python3 -B "$HERE/tpm_renew_test.py" "$T/$P" "$T/$V" "$T/$C" $S/renew; n=N k=14 ;;
+    esac
+    v=$(rg_pass "$L" '^ALL PASSED')
+    rg_item tpm-$t "$(rg_say "$v")" "$(rg_rest "$v") ($(rg_last $L | cut -c1-100))"
+    for m in $(printf "$n%s " $(seq 1 $k)); do
+      if grep -a -q "^mutation $m caught" "$L"; then rg_item tpm-$t.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+      else rg_item tpm-$t.mut.$m FAILED "$(grep -a -m1 "MUTATION $m " "$L" || echo 'no line of it')"; fi
+    done
   done
   rg_rm $S "$T"
 }
@@ -2205,4 +2247,4 @@ stage_growstorage() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"

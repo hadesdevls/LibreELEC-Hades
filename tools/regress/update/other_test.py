@@ -432,6 +432,7 @@ hades_update_say() { :; }
 hades_update_fail() { echo failure; }
 hades_sb_installed() { [ "$SECURE" = yes ]; }
 hades_sb_slot_state() { echo "$SLOT"; }
+hades_sb_key() { [ "$SLOT" = key ]; }
 hades_sb_missing() { echo "$MISSING"; }
 hades_off() { [ "$OFF" = yes ]; }
 hades_drive_setup() { HADES_DRIVE_SB=$RUNNING; }

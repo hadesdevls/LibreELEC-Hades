@@ -70,6 +70,7 @@ hades_sb_installed() { return 1; }
 # (the system that runs, checked by the kernel: here it is a folder; and what a start asks, with Secure Boot alone)
 hades_system_umount() { :; }
 hades_system_check() { return 1; }
+hades_tpm_end() { :; }
 hades_unsealed_always() { return 1; }
 hades_ask_here() { return 1; }
 do_reboot() { echo "GUEST reboot"; finish; }

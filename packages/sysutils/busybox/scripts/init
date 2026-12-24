@@ -75,6 +75,7 @@ debug_shell() {
     return 1
   fi
   echo "### Starting debugging shell for boot step: $BOOT_STEP... type  exit  to quit ###"
+  hades_tpm_end
 
   showcursor
 
@@ -287,11 +288,10 @@ hades_decision_keep() {
   d=$(hades_confirm_flash)
   slot=${d%/flash}$HADES_SB_SLOT
   hades_drive_setup
-  # (hades_sb_slot_state reads the slot of $HADES_SB_SLOT)
-  if [ -f "$d/HADES-SB.CER" ] && [ "$(HADES_SB_SLOT=$slot HADES_SB_SLOT_DIR=${d%/flash}$HADES_SB_SLOT_DIR; hades_sb_slot_state)" = key ]; then
-    hades_flash_open hades-verity put "$d" "$1" "$slot" "$d/HADES-SB.CER" 2>/tmp/hades-verity.log
+  if [ -f "$d/HADES-SB.CER" ] && hades_sb_key "$slot"; then
+    hades_flash_open hades-verity put "$d" "$1" "$HADES_SB_KEY" "$d/HADES-SB.CER" 2>/tmp/hades-verity.log
   elif [ "$HADES_DRIVE_SB" = yes ]; then
-    echo "hades-verity: this computer has no key to sign it with" >/tmp/hades-verity.log
+    echo "hades-verity: this computer has no key to sign it with${HADES_SB_KEY_WHY:+ ($HADES_SB_KEY_WHY)}" >/tmp/hades-verity.log
     cat >/dev/null
     false
   else
@@ -551,20 +551,30 @@ installer. Nothing of it runs before a yes." $keep
 }
 
 # A system allowed always (hades_system_mount): once the storage is there, its own tree is added to it, signed with the
-# key of this computer. Where it cannot be, it is said, and the next start asks again.
+# key of this computer. Where it cannot be, it is said, and the next start asks again. Nothing of a system that this start
+# did not check runs while the TPM still gives the key (hades_tpm_end).
 hades_system_keep() {
   local rc=1 why="this computer has no key of its own to sign with"
-  [ "$HADES_SYSTEM_KEEP" = yes ] || return 0
-  if [ "$(hades_sb_slot_state)" = key ] && [ -f /flash/HADES-SB.CER ]; then
+  if [ "$HADES_SYSTEM_KEEP" != yes ]; then
+    case "$HADES_SYSTEM_IS" in
+      "" | build | owner) ;;
+      *) hades_tpm_end system ;;
+    esac
+    return 0
+  fi
+  if [ -f /flash/HADES-SB.CER ] && hades_sb_key; then
     why="the boot partition could not be written"
     if mount -o remount,rw /flash; then
       echo "Keeping that this system starts always..."
-      why=$(hades-verity seal "/flash/$IMAGE_SYSTEM" "$HADES_SB_SLOT" /flash/HADES-SB.CER 2>&1)
+      why=$(hades-verity seal "/flash/$IMAGE_SYSTEM" "$HADES_SB_KEY" /flash/HADES-SB.CER 2>&1)
       rc=$?
       sync
       mount -o remount,ro /flash
     fi
+  else
+    why=${HADES_SB_KEY_WHY:-$why}
   fi
+  hades_tpm_end system
   if [ $rc = 0 ]; then
     hades_system_say "this system starts always from now on: it is checked as it is read, with the key of this computer"
   else
@@ -974,6 +984,7 @@ Without a yes nothing of it runs, and the new system stays." once; then
       return 1
     fi
   fi
+  hades_tpm_end system
   mount -o ro,loop "$s" /sysroot
 }
 
@@ -985,8 +996,8 @@ hades_roll_sign() { # MD5 of the copy, release of before, MD5 of the new SYSTEM
     hades_sb_say "going back: the copy of the kernel of before is not the one that the journal names"
     return 1
   fi
-  if [ "$(hades_sb_slot_state)" != key ] || ! cp /flash/HADES-SB.CER $d/cert.der; then
-    hades_sb_say "going back: the key of this computer, or its certificate, is not there to sign the kernel of before"
+  if ! hades_sb_key || ! cp /flash/HADES-SB.CER $d/cert.der; then
+    hades_sb_say "going back: the key of this computer, or its certificate, is not there to sign the kernel of before${HADES_SB_KEY_WHY:+ ($HADES_SB_KEY_WHY)}"
     return 1
   fi
   if ! mountpoint -q /sysroot; then
@@ -1006,7 +1017,7 @@ hades_roll_sign() { # MD5 of the copy, release of before, MD5 of the new SYSTEM
           in=""
       fi
       [ -n "$in" ] &&
-        hades_system TMPDIR=$d/tmp /usr/bin/python3 -I $sign sign --key "$HADES_SB_SLOT" --cert $d/cert.der \
+        hades_system TMPDIR=$d/tmp /usr/bin/python3 -I $sign sign --key "$HADES_SB_KEY" --cert $d/cert.der \
           --in "$in" --out $d/KERNEL >>$d/log 2>&1 &&
         hades_system /usr/bin/python3 -I $sign verify --cert $d/cert.der --in $d/KERNEL >>$d/log 2>&1 &&
         h1=$(hades_system /usr/bin/python3 -I $sign hash --in "$HADES_FLASH_OLD/KERNEL" 2>>$d/log) &&
@@ -2796,12 +2807,90 @@ hades_sb_missing() {
   [ -n "$have" ] && echo "$missing"
 }
 
-# What the key slot is: "key", "empty", or "" when it is no slot (missing, a link, another file)
+# What the key slot ($1, or the one of this start) is: "key", "tpm" (a key that only the TPM of this computer gives),
+# "empty", or "" when it is no slot (missing, a link, another file)
 hades_sb_slot_state() {
-  [ -f "$HADES_SB_SLOT" ] && [ ! -L "$HADES_SB_SLOT" ] && [ ! -L "$HADES_SB_SLOT_DIR" ] || return 0
-  [ "$(stat -t "$HADES_SB_SLOT" 2>/dev/null | awk '{ print $2 }')" = 4096 ] || return 0
-  [ "$(head -n 1 "$HADES_SB_SLOT" 2>/dev/null)" = "$HADES_SB_MAGIC" ] || return 0
-  if grep -q -e '-----BEGIN PRIVATE KEY-----' "$HADES_SB_SLOT" 2>/dev/null; then echo key; else echo empty; fi
+  local s=${1:-$HADES_SB_SLOT}
+  [ -f "$s" ] && [ ! -L "$s" ] && [ ! -L "${s%/*}" ] || return 0
+  [ "$(stat -t "$s" 2>/dev/null | awk '{ print $2 }')" = 4096 ] || return 0
+  [ "$(head -n 1 "$s" 2>/dev/null)" = "$HADES_SB_MAGIC" ] || return 0
+  if grep -q '^hades-tpm-key 1$' "$s" 2>/dev/null; then echo tpm; elif hades_sb_plain "$s"; then echo key; else echo empty; fi
+}
+
+hades_sb_plain() {
+  grep -q -e '-----BEGIN PRIVATE KEY-----' "$1" 2>/dev/null
+}
+
+# The key of this computer in its TPM (System > Seal; off as it comes): the slot then has no key in the clear, only one that
+# the TPM opens in a start with Secure Boot, the same firmware keys and lists, and what this key signed (its PCR 7), and
+# until the init gives way to the system (PCR 11, and the kernel, which lets nobody reach the TPM from there on: linux,
+# security/hades/tpm.c). hades-tpm, in the initramfs, asks it; nothing of the TPM is changed, and a TPM that does not
+# give the key stops no start: the system then cannot sign an update nor what is allowed at the computer, which it says,
+# until a new key is made in the settings. A start without a key of this kind does not touch the TPM at all.
+#
+# hades_sb_key: the slot for a program that signs, in HADES_SB_KEY: the one in the storage ($1, or the one of this start), or a
+# copy of it in the memory with the key that the TPM gave, asked for once in a start. 1: there is no key to sign with,
+# and HADES_SB_KEY_WHY says why where it is the TPM that does not give it.
+# hades_tpm_end: from here on the TPM gives the key no more in this start, and the copy in the memory goes: at the end of
+# the init, before a console of root, and before anything runs of a system that this start did not check ($1: system).
+# What the TPM says of the key goes to /dev/.hades_key, for the settings.
+HADES_SB_KEY=""
+HADES_SB_KEY_WHY=""
+HADES_SB_KEY_DIR=/dev/.hades-key
+hades_sb_key() {
+  local s=${1:-$HADES_SB_SLOT} d=$HADES_SB_KEY_DIR
+  HADES_SB_KEY=$s HADES_SB_KEY_WHY=""
+  case "$(hades_sb_slot_state "$s")" in
+    key) return 0 ;;
+    tpm) ;;
+    *) return 1 ;;
+  esac
+  if [ ! -d $d ]; then
+    # (what is read here is not its: a decision to keep comes by the standard input)
+    ( umask 077 && mkdir $d && hades-tpm open "$s" $d/key >$d/said 2>&1 </dev/null )
+    hades_sb_say "the key of this computer, kept by its TPM: $(sed 's/^hades-tpm: //' $d/said | tr '\n' ';')"
+  fi
+  if [ -f $d/key ]; then
+    HADES_SB_KEY=$d/key
+    return 0
+  fi
+  # (one in the clear next to it: the key of before, while a new one that the TPM keeps is confirmed)
+  hades_sb_plain "$s" && return 0
+  HADES_SB_KEY_WHY="its TPM does not give the key: $(sed -n 's/^\([a-z]* not given\|hades-tpm:\) [a-z]*: //p' $d/said | head -n 1). A new key is made in System > Seal"
+  return 1
+}
+
+# (the copy in the memory, written over and taken away)
+hades_sb_key_drop() {
+  [ ! -f $HADES_SB_KEY_DIR/key ] || dd if=/dev/zero of=$HADES_SB_KEY_DIR/key bs=4096 count=1 conv=notrunc 2>/dev/null
+  rm -rf $HADES_SB_KEY_DIR
+}
+
+hades_tpm_gate() {
+  local f=/sys/kernel/security
+  [ -e $f/lockdown ] || mount -t securityfs -o nosuid,nodev,noexec securityfs $f >/dev/null 2>&1
+  [ ! -e $f/hades/tpm ] || echo "$1" >$f/hades/tpm 2>/dev/null
+}
+
+hades_tpm_end() {
+  local s=$HADES_SB_SLOT said
+  [ -f "$s" ] || s=/sysroot$s
+  if [ ! -e /dev/.hades_key ]; then
+    case "$(hades_sb_slot_state "$s")" in
+      tpm)
+        said=$(hades-tpm close "$s" 2>/dev/null </dev/null)
+        case "$said" in
+          given*) echo "tpm ${1:-given}" ;;
+          "not given "*) echo "tpm $said" ;;
+          *) echo drive ;;
+        esac >/dev/.hades_key
+        hades_sb_say "the key of this computer: $(head -n 1 /dev/.hades_key)"
+        ;;
+      key) echo drive >/dev/.hades_key ;;
+    esac
+  fi
+  hades_sb_key_drop
+  hades_tpm_gate close
 }
 
 # At every start with a storage on a disk: an empty slot where there is none (a storage made before the slot existed),
@@ -2827,6 +2916,10 @@ hades_secureboot_start() {
     fi
   elif [ "$state" = key ]; then
     state="holds the key of this computer"
+  elif [ "$state" = tpm ]; then
+    # (looked for now, while the rest of the start goes on)
+    hades_tpm_gate open
+    state="holds the key of this computer, which its TPM keeps"
   elif [ -z "$state" ]; then
     state="is not a key slot: left as it is"
   fi
@@ -3345,10 +3438,22 @@ hades_sb_key_go() {
   hades_sb_say "the key of this computer is erased from the drive: the build that takes the place of this system does not sign its own updates"
 }
 
+# The key of this computer from its TPM back to its slot, in the clear, before a release that does not know of it there takes
+# the place of this one (it could not sign an update again), as hades_sb_key_go. 1: it could not be
+hades_sb_key_out() {
+  cp "$HADES_SB_SLOT" "$HADES_SB_WORK/slot" && [ -f $HADES_SB_KEY_DIR/key ] || return 1
+  dd if=$HADES_SB_KEY_DIR/key of="$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null
+  sync
+  [ "$(hades_sb_slot_state)" = key ] || return 1
+  rm -f /dev/.hades_key
+  hades_sb_say "the key of this computer is on the drive again: the release that takes the place of this one does not know of the TPM"
+}
+
 hades_sb_update() {
   local dir=/tmp/hades-sb sign=/usr/lib/hades-secureboot/hades-sb-sign rc=0 f in k g need avail own=yes files="KERNEL grubx64.efi" facts
   hades_sb_drop
   HADES_SB_KEY_GOES=""
+  HADES_SB_KEY_OUT=""
   hades_sb_installed || return 0
   hades_drive_setup
   if [ ! -x "/update$sign" ] || [ ! -x /update/usr/bin/python3 ] || [ ! -f /update/usr/share/grub/bootx64.efi ] ||
@@ -3370,10 +3475,11 @@ hades_sb_update() {
     hades_sb_unsigned "this system cannot sign an update (no $sign)"
     return $?
   fi
-  if [ "$(hades_sb_slot_state)" != key ]; then
-    hades_sb_unsigned "the key of this computer is not in its storage (${HADES_SB_SLOT})"
+  if ! hades_sb_key; then
+    hades_sb_unsigned "${HADES_SB_KEY_WHY:-the key of this computer is not in its storage (${HADES_SB_SLOT})}"
     return $?
   fi
+  [ $own = no ] || [ "$(hades_sb_slot_state)" != tpm ] || [ -x /update/usr/bin/hades-tpm ] || HADES_SB_KEY_OUT=yes
   # (MiB: the file system, for GRUB and the kernel, each as the update brings it and signed, and 4 MiB for the
   # signatures and the log; the memory that is left has to hold it and what the signer holds while it signs the kernel,
   # seven times its size (measured: 334 MiB at most for a kernel of 52 MiB, 6.4 times), and 64 MiB more)
@@ -3426,7 +3532,7 @@ hades_sb_update() {
   fi
   for f in $files; do
     hades_in_sysroot "$dir/log" TMPDIR="$in/tmp" /usr/bin/python3 -I $sign sign \
-        --key "$HADES_SB_SLOT" --cert "$in/cert.der" --in "$in/$f.in" --out "$in/$f.signed" &&
+        --key "$HADES_SB_KEY" --cert "$in/cert.der" --in "$in/$f.in" --out "$in/$f.signed" &&
       hades_in_sysroot "$dir/log" TMPDIR="$in/tmp" /usr/bin/python3 -I $sign verify \
         --cert "$in/cert.der" --in "$in/$f.signed" || rc=1
   done
@@ -3451,7 +3557,7 @@ hades_sb_kernel() {
   local k="/flash/$IMAGE_KERNEL" want
   want=$(hades_md5_of "$HADES_SB_DIR/KERNEL.signed")
   if [ -n "$want" ] && hades_flash_write "$HADES_SB_DIR/KERNEL.signed" "$k.new" "$want" "Updating Kernel (signed for Secure Boot) " &&
-     { [ "$HADES_SB_KEY_GOES" != yes ] || hades_sb_key_go; } &&
+     { [ "$HADES_SB_KEY_GOES" != yes ] || hades_sb_key_go; } && { [ "$HADES_SB_KEY_OUT" != yes ] || hades_sb_key_out; } &&
      hades_flash_replace "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
     hades_sb_say "KERNEL is the new one, signed for this computer"
     return 0
@@ -3780,9 +3886,10 @@ hades_other_prepare() {
     [ ! -e "$HADES_FLASH_JOURNAL" ] && [ ! -L "$HADES_FLASH_JOURNAL" ] &&
     [ ! -b "/$IMAGE_KERNEL" ] || return 1
   hades_drive_setup
-  if [ "$HADES_DRIVE_SB" = yes ] && { ! hades_sb_installed || [ "$(hades_sb_slot_state)" != key ]; }; then
+  if [ "$HADES_DRIVE_SB" = yes ] && { ! hades_sb_installed || ! hades_sb_key; }; then
     # (nothing here could sign it, and it would not start)
     HADES_OTHER_WHY="Secure Boot is on, and this drive has no key of this computer to sign the build with. Turn Secure Boot off to install it."
+    [ -z "$HADES_SB_KEY_WHY" ] || HADES_OTHER_WHY="Secure Boot is on, and the build cannot be signed for this computer: $HADES_SB_KEY_WHY."
     rm -f "$folder/selected.tar" "$folder/selected.img.gz"
     return 1
   fi
@@ -6915,7 +7022,7 @@ hades_drive_first() {
 HADES_RESTART_SAY=""
 hades_sb_renew() {
   local d=$HADES_REQ req="" st=/sysroot/flash/hades-sb-renew prog=/usr/lib/hades-secureboot/hades-sb-renew out rc line
-  local rec=/sysroot/storage/.hades-secureboot/renew cer
+  local rec=/sysroot/storage/.hades-secureboot/renew cer key="" sec=/sys/kernel/security
   [ -z "$HADES_SEAL_SKIP" ] && ! hades_unsealed_always && [ "$LIVE" != yes ] || return 0
   [ -z "$HADES_BOOT_CHOSEN" ] || return 0
   if [ -e "$d/sbkey" ] || [ -L "$d/sbkey" ]; then
@@ -6923,6 +7030,8 @@ hades_sb_renew() {
     rm -f "$d/sbkey"
     case "$req" in
       "renew "[0-9][0-9][0-9][0-9] | "retry "[0-9][0-9][0-9][0-9] | cancel | keep) ;;
+      # (the key kept by the TPM of this computer from now on, or put back on the drive: hades_sb_key)
+      "tpm "[0-9][0-9][0-9][0-9] | "plain "[0-9][0-9][0-9][0-9]) ;;
       # (a key taken away from this computer: the first 16 digits of the SHA-256 of its certificate)
       "forget "[0-9][0-9][0-9][0-9]" "[0-9a-f]*) ;;
       *)
@@ -6956,9 +7065,21 @@ hades_sb_renew() {
     hades_request_result "sbkey: not done (the EFI variables cannot be written)"
     return 0
   fi
-  out=$(hades_system /usr/bin/python3 -I $prog run ${req:+--request "$req"} </dev/null 2>&1)
+  # (the TPM, only where it has to do with this: what it gave in this start, and a key that it is to keep, for which the program
+  # reads what the firmware measured. A mount bound to /sysroot/sys does not bring this one)
+  if [ "${req%% *}" = tpm ] || [ "$(hades_sb_slot_state "/sysroot$HADES_SB_SLOT")" = tpm ]; then
+    hades_tpm_gate open
+    hades_sb_key "/sysroot$HADES_SB_SLOT"
+    [ ! -f $HADES_SB_KEY_DIR/key ] || key="--open $HADES_SB_KEY_DIR/key"
+    [ ! -f $HADES_SB_KEY_DIR/said ] || key="$key --said $HADES_SB_KEY_DIR/said"
+    mount --bind $sec /sysroot$sec 2>/dev/null
+  fi
+  out=$(hades_system /usr/bin/python3 -I $prog run ${req:+--request "$req"} $key </dev/null 2>&1)
   rc=$?
   sync
+  umount /sysroot$sec 2>/dev/null
+  # (what is signed from here on asks for the key again: it may be another one)
+  hades_sb_key_drop
   mount -o remount,ro /sysroot/sys/firmware/efi/efivars
   mount -o remount,ro /sysroot/flash
   [ "$(md5sum </sysroot/flash/HADES-SB.CER 2>/dev/null)" = "$cer" ] || hades_decisions_again
@@ -7013,7 +7134,8 @@ hades_decisions_again() {
   [ -z "$HADES_AGAIN_AUTORUN" ] || echo "$HADES_AGAIN_AUTORUN" | hades_decision_keep hades-autorun
   [ -z "$HADES_AGAIN_COPIES" ] || echo "$HADES_AGAIN_COPIES" | hades_decision_keep hades-copies
   if [ "$HADES_SYSTEM_IS" = owner ] || [ "$HADES_SYSTEM_IS" = always ]; then
-    hades_flash_open hades-verity seal "/sysroot/flash/$IMAGE_SYSTEM" "/sysroot$HADES_SB_SLOT" /sysroot/flash/HADES-SB.CER ||
+    { hades_sb_key "/sysroot$HADES_SB_SLOT" &&
+        hades_flash_open hades-verity seal "/sysroot/flash/$IMAGE_SYSTEM" "$HADES_SB_KEY" /sysroot/flash/HADES-SB.CER; } ||
       hades_system_say "that this system starts always could not be signed with the new key: the next start asks again"
   fi
 }
@@ -7024,7 +7146,7 @@ hades_decisions_again() {
 # for the first start and a boot partition over the network; whatever else keeps the seal from being put stops the
 # start (hades_stop), never a start without the seal that nobody asked for.
 hades_seal_prepare() {
-  local f=/sys/kernel/security st cur win list others slot="" lock=confidentiality writable="" keep_slot keep_dir state why
+  local f=/sys/kernel/security st cur win list others slot="" lock=confidentiality writable="" state why
   local storage=/sysroot/storage base rec=hades-sb-key fp="" said films
   films=$(hades_films_partition)
   if [ "$HADES_INSTALLER" = yes ]; then
@@ -7101,14 +7223,11 @@ hades_seal_prepare() {
     # the key slot, where it is now (in Live, in the storage of the disk of /flash: hades_live_storage)
     base=$HADES_STORE
     [ "$LIVE" = yes ] && hades_live_storage && storage=$HADES_LIVE_STORAGE base=$HADES_LIVE_STORAGE
-    keep_slot=$HADES_SB_SLOT keep_dir=$HADES_SB_SLOT_DIR
-    HADES_SB_SLOT=$storage${keep_slot#/storage} HADES_SB_SLOT_DIR=$storage${keep_dir#/storage}
-    state=$(hades_sb_slot_state)
-    HADES_SB_SLOT=$keep_slot HADES_SB_SLOT_DIR=$keep_dir
+    state=$(hades_sb_slot_state "$storage${HADES_SB_SLOT#/storage}")
     [ -f /sysroot/flash/HADES-SB.CER ] && fp=$(md5sum </sysroot/flash/HADES-SB.CER | awk '{ print $1 }')
-    if [ "$state" = key ]; then
+    if [ "$state" = key ] || [ "$state" = tpm ]; then
       slot=$storage${HADES_SB_SLOT#/storage}
-      [ "$LIVE" = yes ] || hades_key_copies
+      [ "$LIVE" = yes ] || [ "$state" = tpm ] || hades_key_copies
       # (this computer has a key: said on the boot partition, which the seal keeps, so that a start that does not find
       # it in its slot asks before it goes on without it)
       if [ -n "$fp" ] && [ "$(hades_sb_key_said)" != "$fp" ] && echo "$fp" | hades_decision_keep $rec; then
@@ -7148,6 +7267,8 @@ hades_seal_prepare() {
       fi
     fi
   fi
+  # (what comes after the init runs what is in the storage: the TPM gives the key no more in this start)
+  hades_tpm_end
   hades_system_down
   if [ -n "$HADES_REQ_RESTART" ]; then
     hades_seal_say "${HADES_RESTART_SAY:-the boot menus were changed (as asked in the settings, or by the switch of the diagnostics): the system starts again, from them}"

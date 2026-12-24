@@ -467,6 +467,8 @@ hades_sb_renew() { :; }
 hades_menus_sum() { cat @/menus; }
 hades_menu_label() { :; }
 hades_sb_slot_state() { echo empty; }
+hades_sb_key() { return 1; }
+hades_tpm_end() { :; }
 hades_drive_keep() { :; }
 hades_drive_first() { :; }
 hades_clean_start() { :; }

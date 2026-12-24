@@ -194,6 +194,9 @@ hades_update_result() { echo "result \$1: \$3" >> \$R/result; }
 hades_sb_say() { echo "sb: \$1" >> \$R/kmsg; }
 hades_sb_installed() { [ -f \$R/sb ]; }
 hades_sb_slot_state() { cat \$R/slot-state; }
+HADES_SB_KEY_WHY=""
+hades_sb_key() { HADES_SB_KEY=\$HADES_SB_SLOT; [ "\$(hades_sb_slot_state)" = key ]; }
+hades_tpm_end() { echo "tpm-end \$*" >> \$R/calls; }
 hades_confirm() { echo "\$1|\$2" >> \$R/asked; return \$(cat \$R/press); }
 hades_ask_here() { echo "here|\$2" >> \$R/asked; return \$(cat \$R/press-here 2>/dev/null || echo 1); }
 hades_unsealed_always() { [ -f \$R/unsealed ]; }
