@@ -24,7 +24,7 @@ Each of these was checked on the host, with the code that the image runs, or in 
 - **The network:** SMB and NFS with several connections to a real NAS, the servers that announce themselves as Macs do, and *Encryption* of the shares with Windows, TVs and phones.
 - **Discs:** the sounds of the menus and the extras, with discs from a shop.
 - **Fans and temperatures** of a real PC, tried so far with made-up sensors.
-- **The installers:** the new window for Windows on a real drive; the window for Linux on a real desktop. Each command of the installer for Linux was run from start to end on virtual USB drives: write, check, repair, diagnostics and remove.
+- **The installers:** the new window for Windows writing to a drive, which it has not done yet, not even to a virtual one; the window for Linux on a real desktop. Each command of the installer for Linux was run from start to end on virtual USB drives: write, check, repair, diagnostics and remove.
 - **The system file checked as it is read,** a changed one asked about with Secure Boot, *Protection of this computer* and *Remove a Secure Boot key*, on a real PC.
 - **AMD HDMI with HDR10+ and VRR** is off by default. Separate packet slots are verified in the driver source. I still need to check scene changes, seeks, pause and the return to the menus on the wire.
 - **Intel HDMI audio** needs a mode change with an active stream on Tiger Lake. The codec tests use a simulated device.
