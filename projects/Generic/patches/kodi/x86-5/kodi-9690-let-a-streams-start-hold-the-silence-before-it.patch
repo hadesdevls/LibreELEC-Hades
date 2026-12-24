@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:49:56 +0000
+Subject: [PATCH] [Hades][ActiveAE] Let a stream's start hold the silence
+ before it
+
+The player reads the delay of a stream that waits paused, starts its
+clock from it and resumes the stream. An output that is kept open takes
+a period of silence after another meanwhile. One that began between that
+reading and the time that the output heard of the resume was in no
+count, and the sound started that much late: 50 ms with PCM, which is
+left to the resampler or to the player, and the player lets it pass.
+Passthrough saw it, and left its first packet out for it.
+
+Add IAEStream::GetStartDelay(), the reading that a clock is started
+from. From there to the first packet of the stream the output holds its
+silence, as for a placed start, and makes up for what it cannot hold.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 22 +++++++++++++++----
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  9 +++++---
+ .../Engines/ActiveAE/ActiveAEStream.cpp       |  5 +++++
+ .../Engines/ActiveAE/ActiveAEStream.h         |  1 +
+ xbmc/cores/AudioEngine/Interfaces/AEStream.h  |  8 +++++++
+ 5 files changed, 38 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 701764686d11b9c32b1df833370e28f2741f5128..12e46fe2a71b9a0f1ccc44f3e47470930ad48c3b 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -495,13 +495,18 @@ bool CEngineStats::GetDelayHoldingSilence(AEDelayStatus& status)
+ {
+   std::unique_lock lock(m_lock);
+   const bool anew = !m_silenceHeld || m_sinkSlipped != 0.0;
+-  // (what slipped in before counts as any other sound that the output has)
+-  m_sinkSlipped = 0.0;
++  HoldSilence();
+   GetDelayLocked(status);
++  return anew;
++}
++
++void CEngineStats::HoldSilence()
++{
++  // (m_lock held. What slipped in before counts as any other sound that the output has.)
++  m_sinkSlipped = 0.0;
+   m_silenceHeld = true;
+   m_silenceHeldAt = std::chrono::steady_clock::now();
+   m_beforeMeasured = m_bufferedSamples;
+-  return anew;
+ }
+ 
+ void CEngineStats::ReleaseSilence()
+@@ -671,9 +676,18 @@ void CEngineStats::SetFollowsClock(unsigned int streamid, bool follows)
+       str.m_followsClock = follows;
+ }
+ 
+-double CEngineStats::GetClockDelay(CActiveAEStream* stream, double speed)
++// The player starts its clock from what a stream that waits paused tells (GetDelay()), and resumes
++// it. An output that is kept alive takes a period of the sink's silence after another meanwhile, and
++// one that started between that reading and the time that the sink heard of the resume was in no
++// count: the sound started a period late (50 ms of PCM, 3 starts of 18 on the simulated device, on a
++// loaded host; left to the player, it stays so), or passthrough left its first packet out for it. The
++// reading that a clock is started from (CActiveAEStream::GetStartDelay()) holds that silence, as the
++// measure of a placed start does.
++double CEngineStats::GetClockDelay(CActiveAEStream* stream, double speed, bool holdSilence)
+ {
+   std::unique_lock lock(m_lock);
++  if (holdSilence)
++    HoldSilence();
+   AEDelayStatus status;
+   GetDelay(status, stream);
+   const double delay = status.GetDelay();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 87b6ec3a7c03634d86eae2476cc79d400533b49a..37d6a0f103c16bc81c55d0bd6efc381572168ed2 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -278,7 +278,9 @@ public:
+   //! Hades: how far the clock of the stream moves on until the next sound added to it is heard (s):
+   //! its time, which a clock at a tempo runs through at another speed than time
+   //! \param speed what the clock runs at
+-  double GetClockDelay(CActiveAEStream* stream, double speed);
++  //! \param holdSilence for a clock that starts now: from this reading until the first packet of the
++  //!        stream, the sink holds its silence, as with GetDelayHoldingSilence()
++  double GetClockDelay(CActiveAEStream* stream, double speed, bool holdSilence = false);
+   void GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream);
+   float GetCacheTime(CActiveAEStream *stream);
+   float GetCacheTotal();
+@@ -323,6 +325,7 @@ protected:
+   bool m_sinkStopped{false};
+   std::chrono::steady_clock::time_point m_sinkStartedAt{};
+   //! Hades: GetDelayHoldingSilence(), with m_lock held
++  void HoldSilence();
+   void GetDelayLocked(AEDelayStatus& status);
+   bool m_silenceHeld{false};
+   std::chrono::steady_clock::time_point m_silenceHeldAt{};
+@@ -424,9 +427,9 @@ protected:
+   static uint8_t **AllocSoundSample(SampleConfig &config, int &samples, int &bytes_per_sample, int &planes, int &linesize);
+   static void FreeSoundSample(uint8_t **data);
+   void GetDelay(AEDelayStatus& status, CActiveAEStream *stream) { m_stats.GetDelay(status, stream); }
+-  double GetClockDelay(CActiveAEStream* stream, double speed) // (Hades)
++  double GetClockDelay(CActiveAEStream* stream, double speed, bool holdSilence = false) // (Hades)
+   {
+-    return m_stats.GetClockDelay(stream, speed);
++    return m_stats.GetClockDelay(stream, speed, holdSilence);
+   }
+   void GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream) { m_stats.GetSyncInfo(info, stream); }
+   float GetCacheTime(CActiveAEStream *stream) { return m_stats.GetCacheTime(stream); }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index 3fda3994c3f5981fc2d051ea54f0c7f30f78ebed..dee7b903deaccc9ef7ba79c650cb43f31f4cef83 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -450,6 +450,11 @@ double CActiveAEStream::GetDelay()
+   return m_activeAE->GetClockDelay(this, GetForwardClockSpeed());
+ }
+ 
++double CActiveAEStream::GetStartDelay()
++{
++  return m_activeAE->GetClockDelay(this, GetForwardClockSpeed(), true);
++}
++
+ CAESyncInfo CActiveAEStream::GetSyncInfo()
+ {
+   CAESyncInfo info;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 942c941da96cad3faf70ecbd3d68eac4f3fbc1e8..a4e23e9ba55cbbca7941ac2b4049735796dc4286 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -298,6 +298,7 @@ public:
+   unsigned int GetSpace() override;
+   unsigned int AddData(const uint8_t* const *data, unsigned int offset, unsigned int frames, ExtData *extData) override;
+   double GetDelay() override;
++  double GetStartDelay() override; // (Hades)
+   CAESyncInfo GetSyncInfo() override;
+   bool IsBuffering() override;
+   double GetCacheTime() override;
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AEStream.h b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+index 85646f7d458d41754b50710e57932be80cedc355..cd240180e18f597c851bc5848f46e3ede678e007 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AEStream.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+@@ -96,6 +96,14 @@ public:
+    */
+   virtual double GetDelay() = 0;
+ 
++  /**
++   * Hades: GetDelay() of a stream that waits paused, for the start of its clock: the clock is
++   * started from this reading, and Resume() follows at once. The output puts no silence of its own
++   * before the first sound of the stream after it, or makes up for what it had to put.
++   * @return seconds
++   */
++  virtual double GetStartDelay() { return GetDelay(); }
++
+   /**
+    * Returns info about audio to clock synchronization
+    * @return CAESyncInfo
