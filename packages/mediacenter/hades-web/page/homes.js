@@ -62,15 +62,20 @@ const line = (key, action) => `L="${key.id} $(date +%s) $(openssl rand -hex 8) $
   `printf "%s %s" "$L" "$(printf %s "$L" | openssl dgst -sha256 -mac HMAC -macopt hexkey:${key.secret} | sed 's/.* //')" | ` +
   `curl -s --data-binary @- ${location.protocol}//${location.host}/a`;
 
+/** Those whose line this page has shown already, by itself */
+const shown = new Set();
+
 function key(one) {
-  const text = line(one, one.may[0]);
-  sheet(one.name, [el('p', {text: t('program.may', {what: listed(one.may.map(mayName))})}), note(t('program.secret')),
-    el('pre', {class: 'log short', tabindex: 0, dir: 'ltr', text}), el('div', {class: 'acts'},
-      button({name: t('copy'), icon: 'report', class: 'btn on', run: () => copy(text)}),
+  // (its secret comes only to who has just made it)
+  const text = one.secret && line(one, one.may[0]);
+  shown.add(one.id);
+  sheet(one.name, [el('p', {text: t('program.may', {what: listed(one.may.map(mayName))})}), note(t(text ? 'program.secret' : 'program.kept')),
+    text && el('pre', {class: 'log short', tabindex: 0, dir: 'ltr', text}), el('div', {class: 'acts'},
+      text && button({name: t('copy'), icon: 'report', class: 'btn on', run: () => copy(text)}),
       button({name: t('program.out'), class: 'btn', run: () => sure(t('program.out'), one.name, t('program.out.yes'), async () => {
         await order('keyout', [one.id]);
         programs();
-      })})), cap(t('program.how'))]);
+      })})), text && cap(t('program.how'))]);
 }
 function add() {
   const may = new Set(), name = el('input', {type: 'text', maxlength: 40, autocomplete: 'off', placeholder: t('program.such'),
@@ -100,7 +105,12 @@ export function programs() {
     button({name: t('program.add'), icon: 'plus', class: 'btn wide', run: add}), cap(t('programs.why'))]);
   const look = async () => {
     const all = await pull('keys');
-    if (Array.isArray(all))
+    if (!Array.isArray(all) || !list.isConnected)
+      return;
+    const made = all.find(one => one.secret && !shown.has(one.id));
+    if (made)
+      key(made);
+    else
       fill(list, all, () => all.length ? all.map(one => row({icon: 'bulb', name: one.name, help: listed(one.may.map(mayName)),
         run: () => key(one)}).node)
         : el('div', {class: 'row'}, el('span', {class: 'm soft', text: t('programs.none')})));

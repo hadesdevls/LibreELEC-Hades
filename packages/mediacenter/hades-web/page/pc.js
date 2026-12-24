@@ -5,7 +5,7 @@
 // goes wrong, the log, the update, the phones that may come in, and the first steps of a new Hades.
 import {el, set, fill, button, icon, sheet, shut, say, hide} from './dom.js';
 import {state, pull, order, clock} from './link.js';
-import {page, part, row, radio, radios, seg, note, cap, num, size, ago, every, keepFile, sure, kept, keep, INK} from './kit.js';
+import {page, part, row, radio, radios, seg, note, cap, num, size, ago, every, keepFile, sure, kept, keep, list as listed, INK} from './kit.js';
 import {follow, power} from './tracks.js';
 import {levelName, levelText, tongues} from './about.js';
 import {verdict} from './signal.js';
@@ -157,11 +157,16 @@ function phone(one, again) {
   };
   const may = [1, 2, 3, 4].map(l => radio({name: levelName(l), help: levelText(l, one.ends), on: l === one.level, run: () => change(l)}));
   sheet(one.name, [one.me && note(t('phone.this')), radios(t('phone.may'), may), cap(t('phone.admin')),
-  button({name: t('phone.out'), class: 'btn wide', run: () => sure(t('phone.out'), t('phone.out.why', {name: one.name}), t('phone.out.yes'),
-    async () => {
-    said(await order('phoneout', [one.id]), t('phone.gone'));
-    again();
-  })})]);
+  button({name: t('phone.out'), class: 'btn wide', run: async () => {
+    // (it knows the line of each one that it made)
+    const keys = one.level === 4 ? await pull('keys') : [], why = [t('phone.out.why', {name: one.name})];
+    if (Array.isArray(keys) && keys.length)
+      why.push(t('phone.out.keys', {names: listed(keys.map(k => k.name))}));
+    sure(t('phone.out'), why.join(' '), t('phone.out.yes'), async () => {
+      said(await order('phoneout', [one.id]), t('phone.gone'));
+      again();
+    });
+  }})]);
 }
 function phones() {
   const list = el('div', {class: 'group'});
