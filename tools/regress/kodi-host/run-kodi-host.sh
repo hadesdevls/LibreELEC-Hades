@@ -3272,6 +3272,8 @@ stage_audio() {
     'Music rescan failures: 0/652' || return 1
   check_summary music-cue-sheet audio/music/cue_sheet '38 cue sheets matched with the files of their folder' \
     'Cue sheet failures: 0/38' || return 1
+  check_summary cue-index audio/music/cueindex '405025 positions of a CUE sheet' \
+    'CUE index failures: plain 0/405000, carried 0/5, noted 0/2, refused 0/18' || return 1
 }
 
 pulse_monitor_result() {
