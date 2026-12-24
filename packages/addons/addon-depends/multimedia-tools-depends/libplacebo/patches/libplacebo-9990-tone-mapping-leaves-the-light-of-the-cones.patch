@@ -1,0 +1,76 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:40:59 +0000
+Subject: [PATCH] colorspace: the tone mapping leaves the light of the cones
+
+The tone curve works on the light of the cones (LMS). What it leaves was
+taken from there to RGB, then to LMS again, to PQ and to IPT, for the gamut
+mapping; and where there is none (a display that takes the primaries of the
+picture) it came back from IPT to LMS, out of PQ and to RGB at once: six PQ
+curves and four matrices for each pixel that together do nothing, but for
+their rounding.
+
+The light of the cones now stays as it is: only a gamut mapping takes it to
+PQ and IPT, and what it leaves back. Without one, the pixel goes from the
+cones to the RGB of the display by one matrix.
+
+A pixel of HDR10 mapped to a display of 1000 cd/m^2 takes 26 texture
+fetches, not 32 (the tables of PQ, 9982). The picture is as far from the
+same mapping in double precision as it was: in 27 mappings of a chart of
+262144 pixels, 0.0005 to 0.0176 of a 12-bit code in the mean, before and
+after.
+---
+
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+index 39d967d..033e03f 100644
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -2951,7 +2951,6 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+             pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.output_min);
+         const float flare_frac = flare_nits / 10000.0f;
+         const float film_str = PL_CLAMP(params->film_strength, 0.0f, 2.0f);
+-        const pl_matrix3x3 lms2rgb_src = pl_ipt_lms2rgb(src_space);
+ 
+         const struct pl_tone_map_constants *tc = &tone.constants;
+         float knee = tone.input_avg ? tone.input_avg
+@@ -3012,10 +3011,15 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+                                ${const float: PL_COLOR_SDR_WHITE / 10000.0}),\
+                         tm_o - vec3(tm_fl), tm_w);                          \
+         float tm_e = ${dynamic float: dt_exposure * 10000.0f / PL_COLOR_SDR_WHITE}; \
+-        color.rgb = tm_e * (${SH_MAT3(lms2rgb_src)} *                       \
+-                            (vec3(tm_fl) + tm_r));
++        /* (Hades: the light of the cones, and no longer to RGB and back) */ \
++        lms = tm_e * (vec3(tm_fl) + tm_r);
+ 
+-        ipt_convert(sh, rgb2lms_i, lms2ipt, false);
++        if (need_gamut_map) {
++            ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
++#pragma GLSL                                                                    \
++            lmspq = $pq_eotf_inv(${const float: PL_COLOR_SDR_WHITE / 10000} * lms); \
++            ipt = $lms2ipt * lmspq;
++        }
+     }
+ 
+     if (need_gamut_map) {
+@@ -3071,12 +3075,17 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+     }
+ 
+     // Convert IPT back to linear RGB
+-    ident_t pq_eotf = sh_pq_eotf(sh, 3);
++    // Hades: only what the gamut mapping left in IPT. The tone mapping leaves
++    // the light of the cones, and taking it to PQ, to IPT and back gave the
++    // same light, with the rounding of six PQ curves and four matrices more
++    if (need_gamut_map) {
++        ident_t pq_eotf = sh_pq_eotf(sh, 3);
+ #pragma GLSL                                                                    \
+-    lmspq = $ipt2lms * ipt;                                                     \
+-    lms = $pq_eotf(lmspq);                                                      \
+-    lms *= ${const float: 10000 / PL_COLOR_SDR_WHITE};                          \
+-    color.rgb = ${SH_MAT3(lms2rgb)} * lms;
++        lmspq = $ipt2lms * ipt;                                                 \
++        lms = $pq_eotf(lmspq);                                                  \
++        lms *= ${const float: 10000 / PL_COLOR_SDR_WHITE};
++    }
++    GLSL("color.rgb = "$" * lms; \n", SH_MAT3(lms2rgb));
+ 
+     if (params->show_clipping) {
+         GLSL("if (clip_hi) {                                                \n"
