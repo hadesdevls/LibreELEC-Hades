@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:28:31 +0000
+Subject: [PATCH] [Hades][utils] Check the size of a small file before reading
+ it
+
+The files that Hades keeps in the profile (the notes about the
+searches, the mode, the 3D LUTs and the wait of each display, the
+answers about 48 Hz) have a limit, as an add-on can write there. It was
+checked with the whole file in memory, read by the thread that draws.
+
+Check the size first, in one place for all of them, and read nothing
+of a file that is over the limit.
+
+Fixes: 248e03677fe1 ("[Hades][Skin] Put any folder of an add-on on Home")
+Fixes: 515cadab670c ("[Hades][GBM] Offer a wait for a slow display, for each display")
+Fixes: 38100e9ff848 ("[Hades][Windowing] Try 48 Hz on a display that does not announce it")
+Fixes: e915b2e41314 ("[Hades][GBM] A 3D LUT for SDR and HDR per display: settings, log, info")
+Fixes: b6a3443dffc3 ("[Hades][GBM] Each display keeps the mode of its menus")
+---
+ xbmc/utils/CMakeLists.txt           |  1 +
+ xbmc/utils/SmallFile.h              | 45 +++++++++++++++++++++++++++++
+ xbmc/windowing/Mode48Trial.cpp      |  7 ++---
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 19 +++---------
+ xbmc/windows/HomeSources.cpp        |  8 ++---
+ 5 files changed, 54 insertions(+), 26 deletions(-)
+ create mode 100644 xbmc/utils/SmallFile.h
+
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index 2b9d5b7e0da17f373dc7a9664f28ed632ab3199f..e1f03267a61a6e74882bbe071f628839d08dd2a5 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -196,6 +196,7 @@ set(HEADERS ActorProtocol.h
+             SdrWide.h
+             Stereo3DVideo.h
+             Set.h
++            SmallFile.h
+             SortUtils.h
+             SoundOutputs.h
+             SpeakerPlan.h
+diff --git a/xbmc/utils/SmallFile.h b/xbmc/utils/SmallFile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0d9ef00c56bf55c34a5850f38b318392e3df58e
+--- /dev/null
++++ b/xbmc/utils/SmallFile.h
+@@ -0,0 +1,45 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "filesystem/File.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++namespace KODI::UTILS
++{
++
++/*!
++ * \brief Hades: what a small file of the profile says, or nothing where it cannot be read whole
++ *
++ * An add-on can write there, so the size is looked at before anything is read: a file of more than
++ * \p limit bytes is left alone, and the interface does not wait for it nor holds it in memory.
++ */
++inline std::string ReadSmallFile(const std::string& path, size_t limit)
++{
++  XFILE::CFile file;
++  if (!XFILE::CFile::Exists(path, false) || !file.Open(path, XFILE::READ_TRUNCATED))
++    return {};
++  const int64_t length = file.GetLength();
++  if (length <= 0 || length > static_cast<int64_t>(limit))
++    return {};
++  std::string text(static_cast<size_t>(length), '\0');
++  for (size_t done = 0; done < text.size();)
++  {
++    const ssize_t read = file.Read(text.data() + done, text.size() - done);
++    if (read <= 0)
++      return {};
++    done += static_cast<size_t>(read);
++  }
++  return text;
++}
++
++} // namespace KODI::UTILS
+diff --git a/xbmc/windowing/Mode48Trial.cpp b/xbmc/windowing/Mode48Trial.cpp
+index 04b7b1bcc18cdea4fa81088758cda4df7436bf4b..992d928c2a264eed5d569b9f7507b54220a7a75b 100644
+--- a/xbmc/windowing/Mode48Trial.cpp
++++ b/xbmc/windowing/Mode48Trial.cpp
+@@ -22,6 +22,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/Digest.h"
++#include "utils/SmallFile.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+@@ -89,11 +90,7 @@ void ReadAnswers(State& s)
+   if (s.read)
+     return;
+   s.read = true;
+-  XFILE::CFile file;
+-  std::vector<uint8_t> data;
+-  if (XFILE::CFile::Exists(ANSWERS_FILE, false) && file.LoadFile(ANSWERS_FILE, data) >= 0 &&
+-      data.size() < 64 * 1024)
+-    s.answers.Parse(std::string(data.begin(), data.end()));
++  s.answers.Parse(KODI::UTILS::ReadSmallFile(ANSWERS_FILE, 64 * 1024));
+ }
+ 
+ // (under the lock of the state, so that two answers are written in the order they were given)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 3e4d36cf1b093ea36f3be56179965db6bf89ac5e..126de151a77237b158691de1285376528a55d356 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -74,6 +74,7 @@
+ #include "utils/HadesPlayerInfo.h"
+ #include "utils/LipSync.h"
+ #include "utils/Map.h"
++#include "utils/SmallFile.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+@@ -5648,11 +5649,7 @@ std::string CWinSystemGbm::ScreenModeFor(const std::string& setting)
+   if (!m_displayModesRead)
+   {
+     m_displayModesRead = true;
+-    XFILE::CFile file;
+-    std::vector<uint8_t> data;
+-    if (XFILE::CFile::Exists(DISPLAY_MODES_FILE, false) &&
+-        file.LoadFile(DISPLAY_MODES_FILE, data) >= 0 && data.size() < 64 * 1024)
+-      m_displayModes.Parse(std::string(data.begin(), data.end()));
++    m_displayModes.Parse(KODI::UTILS::ReadSmallFile(DISPLAY_MODES_FILE, 64 * 1024));
+   }
+   // (Kodi on one display only, so far: the mode of the settings is that display's, as always)
+   if (m_displayModes.Empty())
+@@ -5685,11 +5682,7 @@ void CWinSystemGbm::ReadDisplayLuts()
+   if (m_displayLutsRead)
+     return;
+   m_displayLutsRead = true;
+-  XFILE::CFile file;
+-  std::vector<uint8_t> data;
+-  if (XFILE::CFile::Exists(DISPLAY_LUTS_FILE, false) && file.LoadFile(DISPLAY_LUTS_FILE, data) >= 0 &&
+-      data.size() < 256 * 1024)
+-    m_displayLuts.Parse(std::string(data.begin(), data.end()));
++  m_displayLuts.Parse(KODI::UTILS::ReadSmallFile(DISPLAY_LUTS_FILE, 256 * 1024));
+ }
+ 
+ void CWinSystemGbm::WriteDisplayLuts()
+@@ -5807,11 +5800,7 @@ void CWinSystemGbm::ReadDisplayWaits()
+ {
+   if (std::exchange(m_displayWaitsRead, true))
+     return;
+-  XFILE::CFile file;
+-  std::vector<uint8_t> data;
+-  if (XFILE::CFile::Exists(DISPLAY_WAITS_FILE, false) &&
+-      file.LoadFile(DISPLAY_WAITS_FILE, data) >= 0 && data.size() < 64 * 1024)
+-    m_displayWaits.Parse(std::string(data.begin(), data.end()));
++  m_displayWaits.Parse(KODI::UTILS::ReadSmallFile(DISPLAY_WAITS_FILE, 64 * 1024));
+ }
+ 
+ void CWinSystemGbm::WriteDisplayWaits()
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index acb6be332a7dcbb0b6f712a6b8623e81bcbde4dc..e6f6b76d0ccd5d7dde6778e5962636218fc8a40a 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -45,6 +45,7 @@
+ #include "settings/MediaSourceSettings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/Digest.h"
++#include "utils/SmallFile.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ 
+@@ -79,12 +80,7 @@ int Setting(ADDON::CSkinInfo& skin, int profile)
+ 
+ Notes ReadNotes()
+ {
+-  XFILE::CFile file;
+-  std::vector<uint8_t> data;
+-  if (!XFILE::CFile::Exists(NOTES_FILE) || file.LoadFile(NOTES_FILE, data) <= 0 ||
+-      data.size() > MAX_NOTES_FILE)
+-    return {};
+-  return Notes::Parse({reinterpret_cast<const char*>(data.data()), data.size()});
++  return Notes::Parse(KODI::UTILS::ReadSmallFile(NOTES_FILE, MAX_NOTES_FILE));
+ }
+ 
+ // A reader finds the old file or the new one, never half of one.
