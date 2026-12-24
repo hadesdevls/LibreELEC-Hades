@@ -81,10 +81,9 @@
 #                mutations must fail a check
 #   servicessettings Services of the LibreELEC settings add-on: Samba's How to connect and the question before sharing
 #                without a password, the button of the SSH password, Network access and its page of the wizard, the
-#                media shares only or every share without a password, the control from a phone app
-#                (LibreELEC-settings-9095, 9096, 9545, 9880, 9882 and 9891, with stand-ins for Kodi:
-#                services_settings_test.py); the same with 9891 reversed, with 9882 reversed, with 9880 reversed, with
-#                9545 reversed, with 9096 reversed, and with 9095 reversed, must fail, and so must each of its 13
+#                media shares only or every share without a password, the control from a phone app, the encryption of
+#                the shares (LibreELEC-settings-9095, 9096, 9545, 9880, 9882, 9891 and 9912, with stand-ins for Kodi:
+#                services_settings_test.py); the same with each of them reversed must fail, and so must each of its 17
 #                mutations of the add-on. ConnMan and Bluetooth notifications are also checked with fake Kodi
 #                controls, with their fixes applied and reversed.
 #   flash        how the init finds and mounts the boot partition and the storage (hades_find_disks and mount_flash of
@@ -855,7 +854,7 @@ stage_servicessettings() {
   rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/src
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item services-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for n in 9891 9882 9880 9545 9096 9095; do
+  for n in 9912 9891 9882 9880 9545 9096 9095; do
     addon_without $S/src $n $S/without || { rg_item services-settings.without-$n FAILED "it does not reverse"; continue; }
     L=$RG_W/logs/services-settings.without-$n.log
     rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/without
@@ -886,6 +885,10 @@ M10|modules/services.py|s/        text = oe._(34130) if every else oe._(34172)/ 
 M11|modules/services.py|/            options\['SAMBA_GUEST_ALL'\] = /,+1d
 M12|hades_netaccess.py|s/('open' if samba_guest_all else 'guest')/('open' if samba_guest_all else 'open')/
 M13|modules/services.py|s/        open_all = samba\['samba_secure'\]\['value'\] == '0' and samba\['samba_guest_all'\]\['value'\] == '1'/        open_all = False/
+M14|modules/services.py|/            options\['SAMBA_ENCRYPT'\] = /d
+M15|modules/services.py|s/ and self.samba_encrypt_chosen() != 'off':/ and False:/
+M16|modules/services.py|s/on and self.samba_encrypt_chosen() != 'required'/on/
+M17|modules/services.py|s/        return option if option in ('desired', 'required') else 'off'/        return option/
 MUT
   rg_rm $S/without $S/mut
 }

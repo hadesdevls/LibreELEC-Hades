@@ -10,7 +10,8 @@
 # (LibreELEC-settings-9017 and 9545: the web server starts only with its authentication and a password, and what a run
 # that does not finish turned on is turned off again; 9880: the text before it says, in every language, that the web
 # server asks for the password and ports 9090 and 9777 for none; 9882: how to connect names the Samba password
-# setting as its label reads, in every language). modules/services.py and modules/netaccess.py
+# setting as its label reads, in every language); and the encryption of the shares (LibreELEC-settings-9912: its three
+# choices, what is written, the highest protocol, and the strings in every language). modules/services.py and modules/netaccess.py
 # of the add-on are imported with stand-ins for Kodi (xbmc with the JSON-RPC of AirPlay, xbmcgui, oe with the service
 # files of LibreELEC in a folder of the test, log); systemctl and sshd-default-password are stand-ins too.
 # usage: services_settings_test.py <the add-on: its folder with resources/>
@@ -36,6 +37,7 @@ def check(ok, text):
 # ---- the strings
 IDS = list(range(34121, 34131)) + [n for n in range(34140, 34175) if n not in (34147, 34161)]
 GUEST_IDS = list(range(34170, 34175))
+ENCRYPT_IDS = list(range(34175, 34179))
 
 
 def po_entries(path):
@@ -95,6 +97,25 @@ for d in sorted(os.listdir(LANGDIR)):
         e[34173][0][1].count('[CR][CR]') == 1 and e[34171][0][1].count('[CR]') == 1
     bad += [] if ok else [d[len('resource.language.'):]]
 check(langs >= 71 and bad == [], f'every language with the texts of Hades ({langs}): 34170 to 34174 translated ({bad})')
+
+# the encryption of the shares, in every language that carries the texts above: translated, English in msgid; the help
+# has the four lines of the English and names SMB 3, Windows 8 and Windows 7, and its two choices by their own words
+bad, first = [], po_entries(os.path.join(LANGDIR, 'resource.language.en_gb', 'strings.po'))
+en = {n: first.get(n, [('', '')])[0][0] for n in ENCRYPT_IDS}
+check(all(en.values()) and all(len(first.get(n, [])) == 1 for n in ENCRYPT_IDS) and
+      all(w in en[34176] for w in ('Off (default)', 'SMB 3', 'Windows 7', 'without a password are never encrypted')),
+      'en_gb: the encryption of the shares: the default, who is left out, what is never encrypted')
+for d in sorted(os.listdir(LANGDIR)):
+    e = po_entries(os.path.join(LANGDIR, d, 'strings.po'))
+    if 34169 not in e or d.endswith('en_gb'):
+        continue
+    ok = all(len(e.get(n, [])) == 1 and e[n][0][0] == en[n] and e[n][0][1] for n in ENCRYPT_IDS)
+    text = e[34176][0][1] if ok else ''
+    ok = ok and text.count('[CR]') == en[34176].count('[CR]') and all(w in text for w in ('SMB 3', '8', '7')) and \
+        all(re.match(re.escape(e[n][0][1]) + r'\s?[:：]', part) for part, n in zip(text.split('[CR]')[1:3], (34177, 34178))) and \
+        not any(c in e[n][0][1] for n in (34177, 34178) for c in '|:：')
+    bad += [] if ok else [d[len('resource.language.'):]]
+check(not bad, f'every language with the texts of Hades: 34175 to 34178 translated, as the English one ({bad})')
 
 
 # (2.0) the text before the phone remote is set up (#32990 of 9017, said again by 9880), in every language of the add-on:
@@ -555,6 +576,52 @@ try:
     check(get_service_option('samba', 'SAMBA_SECURE') == 'true' and get_service_option('samba', 'SAMBA_GUEST_ALL') == 'false' and
           s.net_state() == 'recommended' and tv and 's34174' in tv[-1][2] and 's33176' in tv[-1][2],
           'Recommended from the media shares only: the password, what changed (34174), and the login')
+
+    # ---- 9912: the encryption of the shares
+    en = st['samba']['settings'].get('samba_encrypt', {})
+    check(en.get('name') == 34175 and en.get('InfoText') == 34176 and en.get('type') == 'multivalue' and
+          en.get('action') == 'initialize_samba' and en.get('parent') == {'entry': 'samba_autostart', 'value': ['1']},
+          'Samba: Encryption, while Samba is on')
+    if not en:
+        print(f'{fails} FAILED (no encryption: its checks are not run)')
+        sys.exit(1)
+    login = {'SAMBA_SECURE': 'true', 'SAMBA_USERNAME': 'libreelec', 'SAMBA_PASSWORD': 'Ab12Cd34'}
+
+    def encryption():
+        return get_service_option('samba', 'SAMBA_ENCRYPT'), get_service_option('samba', 'SAMBA_MAXPROTOCOL')
+
+    # a configuration from before it, and one with a word that samba-config does not know: off, and written so with the
+    # next change of the page, with the highest protocol as it was
+    for conf in ({}, {'SAMBA_ENCRYPT': '"off"'}, {'SAMBA_ENCRYPT': 'mandatory'}):
+        set_service('samba', dict(login, SAMBA_MAXPROTOCOL='SMB2', **conf), 1)
+        s.load_values()
+        check(en['values'] == ['s32397', 's34177', 's34178'] and en['value'] == 's32397' and shown('samba_maxprotocol'),
+              f'encryption, {conf}: off, of the three')
+        s.initialize_samba(listItem=Item(category='samba', entry='samba_workgroup', value='WORKGROUP'))
+        check(encryption() == ('off', 'SMB2'), f'encryption, {conf}: still off after another change {encryption()}')
+    # chosen: written, with SMB 3 as the highest protocol, which is not a choice where all must be encrypted; kept by
+    # another change, and by Network access
+    for word, option in (('s34177', 'desired'), ('s34178', 'required')):
+        set_service('samba', dict(login, SAMBA_MAXPROTOCOL='SMB2'), 1)
+        s.load_values(); Dialog.shown.clear()
+        s.initialize_samba(listItem=Item(category='samba', entry='samba_encrypt', value=word))
+        check(encryption() == (option, 'SMB3') and shown('samba_maxprotocol') == (option == 'desired') and
+              not Dialog.shown, f'encryption {option}: written, with SMB 3 {encryption()}')
+        s.load_values()
+        check(en['value'] == word, f'encryption {option}: shown when the page is opened again')
+        s.initialize_samba(listItem=Item(category='samba', entry='samba_workgroup', value='HOME'))
+        check(encryption() == (option, 'SMB3'), f'encryption {option}: kept by another change of the page')
+        KODI['services.airplay'] = True; s.load_values(); Dialog.script = [0]
+        s.set_net_access(listItem=Item())
+        check(encryption()[0] == option, f'encryption {option}: kept by Network access')
+        # Samba off and on again
+        s.initialize_samba(listItem=Item(category='samba', entry='samba_autostart', value='0'))
+        check(not shown('samba_maxprotocol'), 'Samba off: no highest protocol')
+        s.load_values()
+        s.initialize_samba(listItem=Item(category='samba', entry='samba_autostart', value='1'))
+        check(encryption()[0] == option, f'encryption {option}: kept while Samba was off')
+        s.initialize_samba(listItem=Item(category='samba', entry='samba_encrypt', value='s32397'))
+        check(encryption() == ('off', 'SMB3') and shown('samba_maxprotocol'), 'encryption: off again')
 finally:
     shutil.rmtree(work, ignore_errors=True)
 
