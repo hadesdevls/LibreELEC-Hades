@@ -44,6 +44,9 @@
 #                initcall_debug and not returned by its last line: not-returned.awk and not_returned() of collect.sh
 #                (packages/sysutils/hades-diag/scripts), with the busybox of the image (not_returned_test.sh); an awk
 #                that does not count the returns, and one that counts the PCI fixups, must fail 5 and 9 checks
+#   codecs       what the diagnostics say of the sound: the state of each codec, node by node, and of each open stream
+#                (codec-state.awk and collect.sh of packages/sysutils/hades-diag/scripts), on a /proc and a /sys of files
+#                (codec_state_test.sh, with the busybox of the image); each of its 6 mutations must fail a check
 #   afternvidia  after-nvidia (packages/graphics/nvidia/scripts), which kmod runs in place of loading snd_virtuoso:
 #                the module is loaded once nvidia has started, at once where there is nothing to wait for, and within
 #                its limits, with the busybox of the image, a /sys of files and a fake modprobe (after_nvidia_test.sh);
@@ -259,7 +262,7 @@
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
 # folder ($REGRESS_LE_BUILD/install_pkg/busybox-*).
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
-#                                                              scripts netwait notreturned afternvidia nvidiasleep
+#                                                              scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
@@ -627,6 +630,24 @@ stage_logfilter() {
   for m in M1 M2 M3 M4 M5; do
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item logfilter.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item logfilter.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+}
+
+# what the report says of the sound: each codec, node by node, and each open stream
+stage_codecs() {
+  local bb L m v T=$RG_W/le-codecs S=packages/sysutils/hades-diag/scripts
+  bb=$(busybox_of_image)
+  rg_le_tree "$T" $S/codec-state.awk $S/collect.sh
+  if [ -z "$bb" ] || [ ! -f "$T/$S/codec-state.awk" ] || [ ! -f "$T/$S/collect.sh" ]; then
+    rg_item codecs FAILED "no busybox of the image, or no codec-state.awk or collect.sh at $REGRESS_LE_REF"; return 1
+  fi
+  L=$RG_W/logs/codecs.log
+  rg_log "$L" bash "$HERE/codec_state_test.sh" "$bb" "$T/$S/codec-state.awk" "$T/$S/collect.sh"
+  v=$(rg_pass "$L" '^CODECS PASSED$' '^  FAIL ')
+  rg_item codecs "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in M1 M2 M3 M4 M5 M6; do
+    if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item codecs.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
+    else rg_item codecs.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
   done
 }
 
@@ -1548,4 +1569,4 @@ stage_bootallow() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow" "$@"

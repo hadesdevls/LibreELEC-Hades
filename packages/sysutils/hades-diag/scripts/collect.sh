@@ -749,15 +749,23 @@ snapshot() {
     grep -E 'NIC Link is|Link is Up|state is|DHCP index|online check|ntp: adjust|hades-network-wait' | head -60 | clean
   echo "clock for the wait: $(/usr/lib/libreelec/network-wait check 2>&1)"
   echo "== alsa"; aplay -l 2>&1; for e in /proc/asound/card*/eld#*; do [ -r "$e" ] && { echo "--- $e"; cat "$e"; }; done
-  # Hades: the digital (HDMI, DisplayPort) pins of each codec with their control, and the state of each playback
-  # stream: a pin whose output is off ("Pin-ctls" without OUT) while its stream runs plays nothing (linux-9893)
-  echo "== alsa: digital pins and playback streams"
+  # Hades: the state of each codec, node by node (codec-state.awk), of each playback stream, and how each open stream is
+  # set up: a pin whose output is off ("Pin-ctls" without OUT) while its stream runs plays nothing (linux-9893), nor
+  # does a converter that has lost its stream, as at a pause. To read a codec wakes it: whether it slept is asked before
+  echo "== alsa: codecs and streams"
+  echo "power_save=$(cat /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null)"
   for c in /proc/asound/card*/codec#*; do
     [ -r "$c" ] || continue
-    echo "--- $c: $(sed -n 's/^Codec: //p' "$c" | head -n 1)"
-    awk '/^Node /{ node = $0; digital = ($0 ~ /Digital/) } digital && /Pin-ctls:/{ print node; print }' "$c"
+    n=${c#*/card}
+    echo "--- $c: runtime_status=$(cat /sys/bus/hdaudio/devices/hdaudioC${n%%/*}D${c##*#}/power/runtime_status 2>/dev/null)"
+    lim awk -f /usr/lib/hades-diag/codec-state.awk "$c"
   done
   for s in /proc/asound/card*/pcm*p/sub*/status; do [ -r "$s" ] && echo "--- $s: $(head -n 1 "$s")"; done
+  for s in /proc/asound/card*/pcm*/sub*/hw_params; do
+    [ -r "$s" ] || continue
+    h=$(tr '\n' ' ' < "$s")
+    [ "$h" = "closed " ] || echo "--- $s: $h"
+  done
   echo "== journal warnings and errors"; lim journalctl -b -p warning --no-pager | tail -300 | clean
   } > $S/results.txt 2>&1
   [ -d /sys/class/bluetooth ] && bluetooth > $S/bluetooth.txt 2>&1

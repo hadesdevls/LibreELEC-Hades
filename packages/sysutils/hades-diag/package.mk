@@ -23,6 +23,7 @@ makeinstall_target() {
   mkdir -p ${INSTALL}/usr/lib/hades-diag
   cp ${PKG_DIR}/scripts/start.sh ${PKG_DIR}/scripts/collect.sh ${PKG_DIR}/scripts/watch-dv.sh ${PKG_DIR}/scripts/early-log.sh \
      ${PKG_DIR}/scripts/shutdown.sh ${PKG_DIR}/scripts/redact.sh ${PKG_DIR}/scripts/redact-ids.awk ${PKG_DIR}/scripts/not-returned.awk ${PKG_DIR}/scripts/edid-path.awk \
+     ${PKG_DIR}/scripts/codec-state.awk \
      ${PKG_DIR}/scripts/redact.sed ${PKG_DIR}/scripts/folder.sh ${PKG_DIR}/scripts/installer.sh \
      ${PKG_DIR}/scripts/README.txt ${PKG_DIR}/scripts/LEEME.txt ${PKG_DIR}/scripts/NO-ROOM.txt \
      ${PKG_DIR}/scripts/perf.sh \

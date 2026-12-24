@@ -10,7 +10,8 @@
 #                mutant of output_check_mutants.py (the choice of the input path of DCE, the report that holds it,
 #                its key, what the kernel log says of it), built the same way, failing exactly its number of checks
 #                of DCE
-# The scripts of the diagnostics are checked in the group boot (notreturned, sleepreport, wake, logfilter, netaccess).
+# The scripts of the diagnostics are checked in the group boot (notreturned, codecs, sleepreport, wake, logfilter,
+# netaccess).
 # usage: run-hades-diag.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Writes only under $REGRESS_WORK/hades-diag.
 # REGRESS_DIAG_JOBS: independent negative tests in flight (1 to 8, default 1, capped by REGRESS_JOBS).
