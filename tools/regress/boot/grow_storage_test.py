@@ -12,8 +12,10 @@ Python of the image.
   2  a second run does nothing; a partition that is not /storage is left alone
   3  the power cut at every write of the growth (QEMU writes them in a log, which is played back up to each one): e2fsck, as the
      init runs it, always finds a storage that it can take, whole, with the same files, and of some size from the old to the new
-  4  from a cut in the middle, the next start ends the growth
-Then the mutation: a program that opens the partition to write does nothing in a sealed start.
+  4  from a cut in the middle, the next start ends the growth, once it has checked the disk as the init does
+  5  one without that check (nofsck) leaves it as it is, whole
+Then the mutations: a program that opens the partition to write does nothing in a sealed start, and one that makes it grow with
+nofsck meets a fault of the kernel.
 The last line: ALL PASSED, or FAILED: <n>. One virtual machine at a time."""
 import hashlib
 import importlib.util
@@ -66,6 +68,7 @@ say() { echo "TEST $*"; }
 busybox mount -t squashfs -o ro /dev/vdb /sysroot || say no system
 for d in proc sys dev; do busybox mount --bind /$d /sysroot/$d; done
 busybox mount -t tmpfs tmpfs /sysroot/run; busybox mount -t tmpfs tmpfs /sysroot/tmp
+busybox grep -q nofsck /proc/cmdline || busybox chroot /sysroot /usr/sbin/e2fsck -p /dev/vda2 >/dev/null
 busybox mount -t vfat -o ro /dev/vda1 /sysroot/flash && busybox mount -t ext4 -o noatime /dev/vda2 /sysroot/storage || say no storage
 busybox cp /grow /look /sysroot/run/
 inside() { busybox chroot /sysroot /usr/bin/env -i PATH=/usr/bin:/usr/sbin LC_ALL=C "$@"; }
@@ -163,7 +166,7 @@ class Lab:
             b.seek(at)
             shutil.copyfileobj(a, b, MIB)
 
-    def start(self, disk, writable=True, log=None, program=None):
+    def start(self, disk, writable=True, log=None, program=None, line=''):
         """What the guest said, as a list of the words after TEST."""
         init = INIT.replace('$WRITABLE', f' writable={IDS[2]}' if writable else '').replace('$BUSY', 'yes' if log else '')
         extra = self.path('extra.cpio')
@@ -178,7 +181,7 @@ class Lab:
                   'driver=blklogwrites,node-name=d,file=raw,log=log'] if log else ['-blockdev', 'driver=raw,node-name=d,file=raw'])
         r = run('timeout', '-k', '5', '150', 'qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', '2G', '-smp', '2', '-nodefaults', '-no-reboot',
                 '-display', 'none', '-net', 'none', '-serial', f'file:{self.path("serial")}', '-kernel', self.kernel, '-initrd', extra, '-append',
-                'console=ttyS0 quiet panic=5', *blocks, '-device', 'virtio-blk-pci,drive=d', '-drive',
+                'console=ttyS0 quiet panic=5' + line, *blocks, '-device', 'virtio-blk-pci,drive=d', '-drive',
                 f'file={self.system},format=raw,if=none,id=s,readonly=on', '-device', 'virtio-blk-pci,drive=s')
         with open(self.path('serial'), errors='replace') as f:
             text = f.read()
@@ -284,16 +287,27 @@ def main(tree, kernel, system, work):
             sizes.append(look[2])
             if look[0] > 1 or look[1] or look[3] != before or not SMALL // 4096 <= look[2] <= STORAGE[1] // 4096:
                 bad.append((i, look))
-            if middle is None and SMALL // 4096 < look[2] < STORAGE[1] // 4096:
-                middle = lab.path('middle.img')
-                run('cp', '--sparse=always', disk, middle)
+            # (the first one with the new size in the journal alone, which e2fsck puts right: 1)
+            if (middle is None or not middle[1] and look[0] == 1) and SMALL // 4096 < look[2] < STORAGE[1] // 4096:
+                middle = lab.path('middle.img'), look[0] == 1, look[2]
+                run('cp', '--sparse=always', disk, middle[0])
     check(f'3 the power cut at each one: a storage that e2fsck takes, with the same files, of {len(set(sizes))} sizes, seen at {len(sizes)} of them {bad[:2] or ""}', not bad and
           sizes[-1] == STORAGE[1] // 4096)
     if check('4 a cut that leaves it half grown', middle is not None):
-        said = lab.start(middle)
-        look = lab.storage(middle)
-        check('4 the next start ends the growth', word('grew') == ['0'] and look[:2] == (0, 0) and look[2] == STORAGE[1] // 4096 and
-              look[3] == before)
+        check('4 ... with its new size in the journal alone', middle[1])
+        run('cp', '--sparse=always', middle[0], disk)
+        said = lab.start(disk)
+        look = lab.storage(disk)
+        check(f'4 the next start ends the growth {word("grew"), look[:3]}', word('grew') == ['0'] and look[:2] == (0, 0) and
+              look[2] == STORAGE[1] // 4096 and look[3] == before)
+        run('cp', '--sparse=always', middle[0], disk)
+        said = lab.start(disk, line=' nofsck')
+        look = lab.storage(disk)
+        check(f'5 with nofsck it stays as it is, and whole {word("grew"), look[:3]}', word('grew') == word('again') == ['0'] and
+              len(set(word('size'))) == 1 and look[0] <= 1 and look[1:4] == (0, middle[2], before))
+        run('cp', '--sparse=always', middle[0], disk)
+        said = lab.start(disk, line=' nofsck', program=lab.program.replace(b"'nofsck' in ", b"'none-of-it' in "))
+        check(f'mutation G2 caught: with nofsck it grows from there, and the kernel fails {word("grew")}', word('grew') != ['0'])
 
     run('cp', '--sparse=always', old, disk)
     said = lab.start(disk, program=lab.program.replace(b"os.open('/storage', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)",

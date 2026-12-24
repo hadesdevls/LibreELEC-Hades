@@ -9,7 +9,11 @@ of the Discoverable Partitions Specification). 95-hades-grow-storage.rules sees 
 drive. The kernel grows it (EXT4_IOC_RESIZE_FS) through /storage, which is the only way in a sealed start: nothing opens
 the partition to write there. It does it by steps, each one in the journal: with the power gone in the middle, the storage
 is whole, as large as it had got, and the next start goes on. The mark stays, as the table is not written: once the
-storage has the size of its partition there is nothing to do.'''
+storage has the size of its partition there is nothing to do.
+
+Not in a start without the check of the disks (nofsck): where a cut left the last size in the journal alone, ext4 plays it back
+at the mount, but goes on with the number of groups of before, and a kernel fault ends whoever makes it grow. Played back by
+e2fsck, as in any other start, it is right.'''
 import fcntl
 import os
 import re
@@ -27,6 +31,8 @@ def text(path):
 def main(name):
     if not re.fullmatch('[a-z0-9]+', name):
         return 'not the name of a partition'
+    if 'nofsck' in text('/proc/cmdline').split():
+        return 0
     major, minor = text(f'/sys/class/block/{name}/dev').split(':')
     storage = os.open('/storage', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     # (the partition of another system that has the mark, or the storage of a drive that this one did not start from)

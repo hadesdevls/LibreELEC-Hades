@@ -390,7 +390,8 @@
 #                packages/sysutils/busybox/scripts: grow_storage_test.py), on the kernel and the system of the last image
 #                (REGRESS_LE_IMAGE: its path without .kernel and .system) in QEMU with KVM: nothing else of the disk can be
 #                written, the space for films only when the seal names it, and the power cut at every write of it leaves a
-#                storage that e2fsck takes, whole, which the next start ends; its mutation must fail
+#                storage that e2fsck takes, whole, which the next start ends; one without the check of the disks (nofsck) leaves
+#                it as it is; its two mutations must fail
 #   cryptstart   (3.0) a storage that a person encrypts, in the lab of systemstart (crypt_start_test.py): the init and
 #                hades-crypt of the tree with the real cryptsetup, device mapper and ext4, on a storage with data that is
 #                compared file by file: encrypted, opened by the TPM, by a PIN and by the recovery key, on this computer and
@@ -2428,8 +2429,10 @@ stage_growstorage() {
   rg_log "$L" python3 -I "$HERE/grow_storage_test.py" "$T" "$image.kernel" "$image.system" "$RG_W/growstorage"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item growstorage "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
-  if grep -a -q "^ok: mutation G1 caught" "$L"; then rg_item growstorage.mut.G1 PASSED "$(grep -a -m1 "^ok: mutation G1" "$L" | cut -c5-150)"
-  else rg_item growstorage.mut.G1 FAILED "$(grep -a -m1 "mutation G1" "$L" || echo 'no line of it')"; fi
+  for v in G1 G2; do
+    if grep -a -q "^ok: mutation $v caught" "$L"; then rg_item growstorage.mut.$v PASSED "$(grep -a -m1 "^ok: mutation $v" "$L" | cut -c5-150)"
+    else rg_item growstorage.mut.$v FAILED "$(grep -a -m1 "mutation $v" "$L" || echo 'no line of it')"; fi
+  done
   rg_rm "$RG_W/growstorage" "$T"
 }
 
