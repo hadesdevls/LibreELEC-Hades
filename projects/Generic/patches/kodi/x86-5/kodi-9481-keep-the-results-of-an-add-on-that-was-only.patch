@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 02:39:20 +0000
+Subject: [PATCH] [Hades][GUI] Keep the results of an add-on that was only
+ visited
+
+Kodi publishes MetadataChanged each time a user enters a video add-on, to
+tell when it was last used. The search page took it for a change of the
+add-on: whoever opened a result and came back found that row empty and "Not
+available", and the search that Hades had just learned was not shown.
+
+Only an add-on that is disabled, updated or removed counts as changed now.
+On the search page an updated add-on is asked again, and one that was away
+is asked when it is back.
+---
+ xbmc/windows/GUIWindowHadesSearch.cpp | 32 ++++++++++++++++++++++-----
+ xbmc/windows/GUIWindowHadesSearch.h   |  1 +
+ xbmc/windows/HomeSources.cpp          |  4 ++--
+ 3 files changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/windows/GUIWindowHadesSearch.cpp b/xbmc/windows/GUIWindowHadesSearch.cpp
+index 04a514a43336a5db8adbf47ad60c3bebce7646d0..c03c8b41e7d522ecbd9cac0de41dcbd922a000dd 100644
+--- a/xbmc/windows/GUIWindowHadesSearch.cpp
++++ b/xbmc/windows/GUIWindowHadesSearch.cpp
+@@ -129,6 +129,23 @@ void CGUIWindowHadesSearch::Refresh()
+   std::ranges::for_each(m_results, refresh, &Result::source);
+ }
+ 
++// An add-on that was updated is asked again, and so is one that was away and is back.
++void CGUIWindowHadesSearch::Renew(size_t index)
++{
++  auto& result = m_results[index];
++  result.row.Stop(List(index), GetID());
++  const auto config = ReadConfig(m_profile);
++  const auto sources = config ? SearchSources(*config) : std::vector<Source>{};
++  const auto it = std::ranges::find(sources, result.source.key, &Source::key);
++  result.gone = it == sources.end();
++  if (result.gone)
++    return;
++  result.source = *it;
++  result.watch = std::make_unique<Watch>(*it);
++  result.started = false;
++  result.failures = 0;
++}
++
+ void CGUIWindowHadesSearch::Start(size_t index)
+ {
+   auto* list = List(index);
+@@ -146,18 +163,16 @@ void CGUIWindowHadesSearch::Start(size_t index)
+ 
+ void CGUIWindowHadesSearch::Update()
+ {
++  for (size_t i = 0; i < m_results.size(); ++i)
++    if (!m_results[i].gone && m_results[i].watch->Changed())
++      Renew(i);
++
+   size_t loading = std::ranges::count_if(m_results, [](const Result& item)
+                                          { return item.row.Loading(); });
+   const size_t last = FocusedRow() + ROWS_AHEAD;
+   for (size_t i = 0; i < m_results.size(); ++i)
+   {
+     auto& result = m_results[i];
+-    if (!result.gone && result.watch->Changed())
+-    {
+-      result.gone = true;
+-      result.row.Stop(List(i), GetID());
+-    }
+-
+     // An add-on that is asked twice at once can mix up its own answers.
+     const bool waits = !result.gone && !result.started && HasRow(result.source);
+     if (waits && i <= last && loading < MAX_LOADING &&
+@@ -279,7 +294,12 @@ void CGUIWindowHadesSearch::OnInitWindow()
+     Clear();
+   // Coming back from a result, the rows are as they were left.
+   if (!m_results.empty())
++  {
+     Refresh();
++    for (size_t i = 0; i < m_results.size(); ++i)
++      if (m_results[i].gone)
++        Renew(i);
++  }
+   else if (!m_sources.empty())
+     Fill();
+   CGUIWindow::OnInitWindow();
+diff --git a/xbmc/windows/GUIWindowHadesSearch.h b/xbmc/windows/GUIWindowHadesSearch.h
+index 5672c44128f2930554f8d746ab35f84f6540fcdf..bc876004e4f25878b1c41c53dd8f3d9511694df1 100644
+--- a/xbmc/windows/GUIWindowHadesSearch.h
++++ b/xbmc/windows/GUIWindowHadesSearch.h
+@@ -55,6 +55,7 @@ private:
+   void Fill();
+   void Clear();
+   void Refresh();
++  void Renew(size_t index);
+   void Update();
+   void Start(size_t index);
+   void Press(size_t index);
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index d8614f91cabe8293cfeffbaa70f411785b98b875..26ec89d3d2e82f1dee45942a72ecf4fae41b0d09 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -656,13 +656,13 @@ std::string StateText(Row::State state)
+ 
+ Watch::Watch(const Source& source) : m_favourite(source.kind == Source::Kind::FAVOURITE)
+ {
++  // MetadataChanged only tells when an add-on was last used: every visit to it sends one.
+   CServiceBroker::GetAddonMgr().Events().Subscribe(
+       this, [this, id = CURL(source.url).GetHostName()](const ADDON::AddonEvent& event)
+       {
+         if (id == event.addonId && (typeid(event) == typeid(ADDON::AddonEvents::Disabled) ||
+                                     typeid(event) == typeid(ADDON::AddonEvents::ReInstalled) ||
+-                                    typeid(event) == typeid(ADDON::AddonEvents::UnInstalled) ||
+-                                    typeid(event) == typeid(ADDON::AddonEvents::MetadataChanged)))
++                                    typeid(event) == typeid(ADDON::AddonEvents::UnInstalled)))
+           m_changed = true;
+       });
+   if (m_favourite)
