@@ -43,6 +43,7 @@ struct BaseYUV2RGBGLSLShader
   int m_height{2160};
   EShaderFormat m_format{SHADER_NONE};
   CConvertMatrix m_convMatrix;
+  float m_chromaCodes{0.0f};
 
   void SetColParams(AVColorSpace space, int bits, bool limited, int textureBits);
 };
@@ -55,6 +56,7 @@ void CheckCodeValues()
   BaseYUV2RGBGLSLShader shader;
   double worst = 0.0;
   unsigned int cases = 0;
+  unsigned int otherCodes = 0;
   for (const int depth : {10, 12})
   {
     const int step = 1 << (depth - 8);
@@ -77,6 +79,9 @@ void CheckCodeValues()
           {
             shader.m_format = format;
             shader.SetColParams(space, depth, limited, textureBits);
+            // (what the edges of the chroma are told by: one code of 8 bits, as the texture gives it)
+            if (!(std::fabs(shader.m_chromaCodes * sample * step - 1.0) < .005))
+              ++otherCodes;
             const Matrix4 m = shader.m_convMatrix.SetDestinationLimitedRange(dstLimited).GetYuvMat();
             double peak = 0.0;
             auto checkPixel = [&](int y, int cb, int cr)
@@ -127,6 +132,7 @@ void CheckCodeValues()
   }
   std::printf("%u shader configurations, worst error %.8g in 10-bit RGB levels\n", cases, worst);
   Check(cases == 132 && worst <= .002, "GLES preserves 10-bit and 12-bit sample values");
+  Check(otherCodes == 0, "the edges of the chroma are told by codes of 8 bits, wherever the samples are in the texture");
 }
 
 // a colour of an SDR video (the non-linear signal of its primaries, 0 to 1) as Kodi's shaders draw it into the
