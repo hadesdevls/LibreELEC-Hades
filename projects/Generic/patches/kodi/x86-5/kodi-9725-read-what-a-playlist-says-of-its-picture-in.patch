@@ -1,0 +1,940 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:29:15 +0000
+Subject: [PATCH] [Hades][Bluray] Read what a playlist says of its
+ picture-in-picture
+
+libbluray reads the sub-paths of a playlist and the metadata of its
+picture-in-picture (where the window is, how large, which luma is
+transparent, on which clock) and keeps both private. BlurayPip.h reads them
+from the bytes of the playlist, which bd_read_file() gives for any disc: the
+secondary streams of each play item and whether they come with the film or
+in a file of their own, the sub-paths with what they are in sync with, and
+the places of the window by time.
+
+From that and from what the disc has chosen (PSR 14) come the stream to
+play, the place of the window at a time, and the commentaries that can be
+offered at a play item.
+
+Only bytes that are there are read: a playlist that is cut or that says more
+than it has gives nothing, or what could be read.
+---
+ .../VideoPlayer/DVDInputStreams/BlurayPip.h   | 548 ++++++++++++++++++
+ .../DVDInputStreams/CMakeLists.txt            |   3 +-
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |   1 +
+ xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp | 325 +++++++++++
+ 4 files changed, 876 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f55a3a4394ad98ec268d176eca93a76c436ce4ab
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+@@ -0,0 +1,548 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file BlurayPip.h
++ * \brief Hades: what a playlist of a Blu-ray says of its picture-in-picture (the secondary video
++ *        and the secondary audio, a commentary shown in a window over the film).
++ *
++ * libbluray reads all of it and keeps it private: neither BLURAY_TITLE_INFO nor
++ * bd_get_playlist_info() has the sub-paths or the picture-in-picture metadata (extension data 1.1:
++ * where the window is, how large, which luma is transparent). The playlist is read again here, from
++ * the bytes that bd_read_file() gives. Only what the picture-in-picture needs is kept.
++ *
++ * All times are in the units of the playlist, 1/45000 s.
++ */
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace KODI::BLURAYPIP
++{
++//! Whether it is shown (off by default)
++inline constexpr std::string_view SETTING = "disc.secondaryvideo";
++//! Whether the film's sound is decoded while there is a commentary to hear (off by default: sound
++//! that passes through goes out as the disc has it, and nothing can be added to it)
++inline constexpr std::string_view SETTING_DECODE = "disc.secondaryaudiodecode";
++
++//! Where a stream of the table of a play item is (the type of its entry)
++enum class Where : uint8_t
++{
++  CLIP = 1, //!< the clip of the play item
++  SUB_PATH = 2, //!< a clip of its own, of a sub-path (types 5 and 6)
++  SAME_CLIP = 3, //!< the clip of the play item, as a sub-path of type 7 says
++};
++
++struct Stream
++{
++  uint8_t where{0};
++  uint8_t subPath{0};
++  uint8_t subClip{0};
++  uint16_t pid{0};
++  uint8_t coding{0};
++  std::vector<uint8_t> audio; //!< of a video: the secondary audio streams (from 1) that go with it
++
++  //! Whether it is read with the film, in its clip
++  bool WithFilm() const { return where != static_cast<uint8_t>(Where::SUB_PATH); }
++};
++
++struct Item
++{
++  std::string clip;
++  uint32_t in{0};
++  uint32_t out{0};
++  uint64_t start{0}; //!< where it starts in the playlist
++  std::vector<Stream> video; //!< the secondary video streams, in the disc's order
++  std::vector<Stream> audio; //!< the secondary audio streams
++};
++
++struct SubItem
++{
++  std::string clip;
++  uint32_t in{0};
++  uint32_t out{0};
++  uint16_t syncItem{0};
++  uint32_t syncTime{0};
++};
++
++struct SubPath
++{
++  uint8_t type{0};
++  bool repeat{false};
++  std::vector<SubItem> items;
++};
++
++//! How large the window is: the factor of its metadata or of PSR 14
++enum class Scale : uint8_t
++{
++  FULL_SIZE = 1,
++  HALF = 2,
++  QUARTER = 3,
++  ONE_AND_A_HALF = 4,
++  FULL_SCREEN = 5,
++};
++
++struct Place
++{
++  uint32_t time{0}; //!< from when (the clock that Block::timeline names)
++  uint16_t x{0}; //!< its left edge, in pixels of the film
++  uint16_t y{0}; //!< its top edge
++  uint8_t scale{0};
++};
++
++struct Block
++{
++  uint16_t item{0};
++  uint8_t video{0}; //!< the secondary video stream it is of, from 1
++  //! 1: the clock of the play item; 2: of the sub-path; 3: the film's, its own start
++  uint8_t timeline{0};
++  bool inTrickPlay{false};
++  std::optional<uint8_t> lumaKey; //!< that luma or darker is transparent
++  std::vector<Place> places;
++};
++
++constexpr uint8_t TIMELINE_MAIN = 1;
++constexpr uint8_t SUB_PATH_ASYNC_PIP = 6;
++constexpr uint8_t SUB_PATH_IN_CLIP_PIP = 7;
++
++struct Playlist
++{
++  std::vector<Item> items;
++  std::vector<SubPath> subPaths;
++  std::vector<Block> blocks;
++
++  //! Whether there is anything to show or to hear
++  bool Any() const
++  {
++    return std::ranges::any_of(items,
++                               [](const Item& i) { return !i.video.empty() || !i.audio.empty(); });
++  }
++};
++
++namespace DETAIL
++{
++class CReader
++{
++public:
++  explicit CReader(std::span<const uint8_t> data) : m_data(data) {}
++  bool Seek(size_t pos)
++  {
++    m_ok = m_ok && pos <= m_data.size();
++    if (m_ok)
++      m_pos = pos;
++    return m_ok;
++  }
++  void Skip(size_t bytes) { Seek(m_pos + bytes); }
++  size_t Pos() const { return m_pos; }
++  bool Ok() const { return m_ok; }
++  uint32_t Get(size_t bytes)
++  {
++    if (!m_ok || m_data.size() - m_pos < bytes)
++    {
++      m_ok = false;
++      return 0;
++    }
++    uint32_t value{0};
++    while (bytes--)
++      value = value << 8 | m_data[m_pos++];
++    return value;
++  }
++  std::string Text(size_t bytes)
++  {
++    std::string text;
++    while (bytes-- && m_ok)
++      text.push_back(static_cast<char>(Get(1)));
++    return text;
++  }
++
++private:
++  std::span<const uint8_t> m_data;
++  size_t m_pos{0};
++  bool m_ok{true};
++};
++
++inline Stream ReadStream(CReader& r)
++{
++  Stream s;
++  size_t end{r.Get(1)};
++  end += r.Pos();
++  s.where = static_cast<uint8_t>(r.Get(1));
++  if (s.where == static_cast<uint8_t>(Where::SUB_PATH))
++  {
++    s.subPath = static_cast<uint8_t>(r.Get(1));
++    s.subClip = static_cast<uint8_t>(r.Get(1));
++  }
++  else if (s.where != static_cast<uint8_t>(Where::CLIP))
++    s.subPath = static_cast<uint8_t>(r.Get(1));
++  s.pid = static_cast<uint16_t>(r.Get(2));
++  r.Seek(end);
++  end = r.Get(1);
++  end += r.Pos();
++  s.coding = static_cast<uint8_t>(r.Get(1));
++  r.Seek(end);
++  return s;
++}
++
++//! the numbers of the streams that a secondary one is allowed with: a count, a reserved byte, and
++//! an even number of bytes
++inline std::vector<uint8_t> ReadReferences(CReader& r)
++{
++  std::vector<uint8_t> numbers(r.Get(1));
++  r.Skip(1);
++  for (uint8_t& number : numbers)
++    number = static_cast<uint8_t>(r.Get(1));
++  r.Skip(numbers.size() % 2);
++  return numbers;
++}
++
++inline Item ReadItem(CReader& r)
++{
++  Item item;
++  const size_t length{r.Get(2)};
++  const size_t end{r.Pos() + length};
++  item.clip = r.Text(5);
++  r.Skip(4); // "M2TS"
++  const uint32_t flags{r.Get(2)};
++  r.Skip(1); // the clock of the clip
++  item.in = r.Get(4);
++  item.out = r.Get(4);
++  r.Skip(8 + 1 + 1 + 2); // what the user may do, random access, the still
++  if (flags & 0x10) // other angles
++  {
++    const uint32_t angles{r.Get(1)};
++    r.Skip(1 + (angles > 1 ? (angles - 1) * 10 : 0));
++  }
++  r.Skip(2 + 2); // the length of the table and two reserved bytes
++  uint32_t count[8];
++  for (uint32_t& c : count)
++    c = r.Get(1);
++  r.Skip(4);
++  // video, audio, subtitles with those of the picture-in-picture, menus
++  for (uint32_t n = count[0] + count[1] + count[2] + count[6] + count[3]; n > 0 && r.Ok(); --n)
++    ReadStream(r);
++  for (uint32_t n = 0; n < count[4] && r.Ok(); ++n)
++  {
++    item.audio.push_back(ReadStream(r));
++    ReadReferences(r); // the film's sound that it is heard with
++  }
++  for (uint32_t n = 0; n < count[5] && r.Ok(); ++n)
++  {
++    item.video.push_back(ReadStream(r));
++    item.video.back().audio = ReadReferences(r);
++    ReadReferences(r); // its subtitles
++  }
++  r.Seek(end);
++  return item;
++}
++
++inline SubPath ReadSubPath(CReader& r)
++{
++  SubPath path;
++  const size_t length{r.Get(4)};
++  const size_t end{r.Pos() + length};
++  r.Skip(1);
++  path.type = static_cast<uint8_t>(r.Get(1));
++  path.repeat = r.Get(2) & 1;
++  r.Skip(1);
++  for (uint32_t n = r.Get(1); n > 0 && r.Ok(); --n)
++  {
++    SubItem item;
++    const size_t itemLength{r.Get(2)};
++    const size_t itemEnd{r.Pos() + itemLength};
++    item.clip = r.Text(5);
++    r.Skip(4 + 4 + 1);
++    item.in = r.Get(4);
++    item.out = r.Get(4);
++    item.syncItem = static_cast<uint16_t>(r.Get(2));
++    item.syncTime = r.Get(4);
++    path.items.push_back(std::move(item));
++    r.Seek(itemEnd);
++  }
++  r.Seek(end);
++  return path;
++}
++
++inline std::vector<Block> ReadBlocks(std::span<const uint8_t> data)
++{
++  CReader r{data};
++  std::vector<Block> blocks;
++  r.Skip(4);
++  for (uint32_t n = r.Get(2); n > 0 && r.Ok(); --n)
++  {
++    Block b;
++    b.item = static_cast<uint16_t>(r.Get(2));
++    b.video = static_cast<uint8_t>(r.Get(1));
++    r.Skip(1);
++    const uint32_t flags{r.Get(2)};
++    b.timeline = static_cast<uint8_t>(flags >> 12);
++    b.inTrickPlay = flags & 0x400;
++    r.Skip(1);
++    const uint32_t luma{r.Get(1)};
++    if (flags & 0x800)
++      b.lumaKey = static_cast<uint8_t>(luma);
++    r.Skip(2);
++    CReader at{data};
++    at.Seek(r.Get(4));
++    for (uint32_t p = at.Get(2); p > 0 && at.Ok(); --p)
++    {
++      Place place;
++      place.time = at.Get(4);
++      const uint32_t where{at.Get(4)};
++      place.x = static_cast<uint16_t>(where >> 20);
++      place.y = static_cast<uint16_t>(where >> 8 & 0xFFF);
++      place.scale = static_cast<uint8_t>(where >> 4 & 0xF);
++      if (at.Ok())
++        b.places.push_back(place);
++    }
++    if (r.Ok())
++      blocks.push_back(std::move(b));
++  }
++  return blocks;
++}
++} // namespace DETAIL
++
++//! A playlist (.mpls) of the disc, or nothing where the bytes are not one
++inline std::optional<Playlist> Parse(std::span<const uint8_t> data)
++{
++  DETAIL::CReader r{data};
++  if (r.Text(4) != "MPLS")
++    return std::nullopt;
++  r.Skip(4);
++  const uint32_t list{r.Get(4)};
++  r.Skip(4);
++  const uint32_t extension{r.Get(4)};
++  if (!r.Seek(list))
++    return std::nullopt;
++  r.Skip(4 + 2);
++
++  Playlist playlist;
++  const uint32_t items{r.Get(2)};
++  const uint32_t subPaths{r.Get(2)};
++  uint64_t start{0};
++  for (uint32_t n = 0; n < items && r.Ok(); ++n)
++  {
++    Item item{DETAIL::ReadItem(r)};
++    item.start = start;
++    start += item.out > item.in ? item.out - item.in : 0;
++    playlist.items.push_back(std::move(item));
++  }
++  for (uint32_t n = 0; n < subPaths && r.Ok(); ++n)
++    playlist.subPaths.push_back(DETAIL::ReadSubPath(r));
++  if (!r.Ok())
++    return std::nullopt;
++
++  // the extension data: only its entry 1.1, the metadata of the picture-in-picture. Broken, the
++  // playlist still has its streams (a window with no place is not shown)
++  if (extension != 0 && r.Seek(extension))
++  {
++    r.Skip(4 + 4 + 3);
++    for (uint32_t n = r.Get(1); n > 0 && r.Ok(); --n)
++    {
++      const uint32_t id{r.Get(4)};
++      const uint32_t at{r.Get(4)};
++      const uint32_t length{r.Get(4)};
++      const size_t from{static_cast<size_t>(extension) + at};
++      if (r.Ok() && id == 0x00010001 && from <= data.size() && length <= data.size() - from)
++        playlist.blocks = DETAIL::ReadBlocks(data.subspan(from, length));
++    }
++  }
++  return playlist;
++}
++
++//! Where a time of the playlist (from its start) is: the play item, and the time on the clock of
++//! its clip
++struct At
++{
++  size_t item;
++  uint32_t time;
++};
++
++inline std::optional<At> AtTime(const Playlist& playlist, int64_t time)
++{
++  for (size_t n = 0; n < playlist.items.size(); ++n)
++  {
++    const Item& item{playlist.items[n]};
++    const int64_t in{time - static_cast<int64_t>(item.start)};
++    if (in >= 0 && in < static_cast<int64_t>(item.out) - item.in)
++      return At{n, item.in + static_cast<uint32_t>(in)};
++  }
++  return std::nullopt;
++}
++
++//! The metadata of a secondary video stream (from 1) in a play item
++inline const Block* BlockOf(const Playlist& playlist, size_t item, unsigned int video)
++{
++  for (const Block& b : playlist.blocks)
++  {
++    if (b.item == item && b.video == video)
++      return &b;
++  }
++  return nullptr;
++}
++
++//! The place of the window at a time of the clock its block names: nothing before the first one
++inline const Place* PlaceAt(const Block& block, uint32_t time)
++{
++  const Place* place{nullptr};
++  for (const Place& p : block.places)
++  {
++    if (p.time <= time)
++      place = &p;
++  }
++  return place;
++}
++
++struct Rect
++{
++  int x{0};
++  int y{0};
++  int width{0};
++  int height{0};
++
++  bool operator==(const Rect&) const = default;
++};
++
++/*!
++ * \brief What a picture of width by height covers of a film of filmWidth by filmHeight
++ * \param size the one of PSR 14: a Scale goes before that of the metadata, 0xF is the whole screen,
++ *        and any other (0: a picture in the picture) leaves it to the metadata
++ */
++inline std::optional<Rect> Window(
++    const Place& place, unsigned int size, int width, int height, int filmWidth, int filmHeight)
++{
++  Rect r{place.x, place.y, width, height};
++  const Scale scale{static_cast<Scale>(size == 0xF ? static_cast<unsigned int>(Scale::FULL_SCREEN)
++                                       : size >= 1 && size <= 5 ? size
++                                                                : place.scale)};
++  switch (scale)
++  {
++    case Scale::FULL_SIZE:
++      break;
++    case Scale::HALF:
++      r.width = width / 2;
++      r.height = height / 2;
++      break;
++    case Scale::QUARTER:
++      r.width = width / 4;
++      r.height = height / 4;
++      break;
++    case Scale::ONE_AND_A_HALF:
++      r.width = width * 3 / 2;
++      r.height = height * 3 / 2;
++      break;
++    case Scale::FULL_SCREEN:
++      r = {0, 0, filmWidth, filmHeight};
++      break;
++    default:
++      return std::nullopt;
++  }
++  if (r.width <= 0 || r.height <= 0 || r.x >= filmWidth || r.y >= filmHeight)
++    return std::nullopt;
++  return r;
++}
++
++//! What the disc has chosen (PSR 14, told by the events of libbluray)
++struct Choice
++{
++  bool videoOn{false};
++  bool audioOn{false};
++  unsigned int video{0}; //!< from 1
++  unsigned int audio{0}; //!< from 1
++  unsigned int size{0}; //!< see Window()
++  Rect part; //!< the part of the picture that a Java program shows, in its pixels; empty: all of it
++  float filmGain{1.0f}; //!< what a Java program sets of the mix, as amplitudes
++  float commentaryGain{1.0f};
++
++  bool operator==(const Choice&) const = default;
++};
++
++//! The secondary stream that a choice names in a play item, where it is one that comes with the
++//! film
++inline const Stream* Chosen(const std::vector<Stream>& streams, bool on, unsigned int number)
++{
++  if (!on || number < 1 || number > streams.size())
++    return nullptr;
++  const Stream& s{streams[number - 1]};
++  return s.WithFilm() ? &s : nullptr;
++}
++
++//! A commentary that can be turned on in a play item: a window, a sound (0: none), from 1
++struct Offer
++{
++  unsigned int video{0};
++  unsigned int audio{0};
++
++  bool operator==(const Offer&) const = default;
++};
++
++//! Those of a play item that can be shown: each window with the sound that goes with it (the one
++//! that the disc chose, where it is one of them), or the sounds where there is no window
++inline std::vector<Offer> Offers(const Item& item, unsigned int chosenAudio)
++{
++  std::vector<Offer> offers;
++  for (size_t v = 0; v < item.video.size(); ++v)
++  {
++    if (!item.video[v].WithFilm())
++      continue;
++    Offer offer{static_cast<unsigned int>(v + 1), 0};
++    for (const uint8_t number : item.video[v].audio)
++    {
++      if (Chosen(item.audio, true, number) && (offer.audio == 0 || number == chosenAudio))
++        offer.audio = number;
++    }
++    offers.push_back(offer);
++  }
++  const bool soundAlone{offers.empty()};
++  for (size_t a = 0; a < item.audio.size(); ++a)
++  {
++    if (soundAlone && item.audio[a].WithFilm())
++      offers.push_back({0, static_cast<unsigned int>(a + 1)});
++  }
++  return offers;
++}
++
++//! What the player is told: BD_EVENT_SECONDARY_VIDEO of IVideoPlayer::OnDiscNavResult()
++struct State
++{
++  std::shared_ptr<const Playlist> playlist;
++  Choice choice;
++  size_t item{0}; //!< the play item that is read
++
++  bool On() const { return playlist && (choice.videoOn || choice.audioOn); }
++
++  //! What can be turned on now
++  std::vector<Offer> OffersNow() const
++  {
++    if (!playlist || item >= playlist->items.size())
++      return {};
++    return Offers(playlist->items[item], choice.audio);
++  }
++
++  //! Which of them is on, from 1; 0: none
++  unsigned int ChosenNow() const
++  {
++    const std::vector<Offer> offers{OffersNow()};
++    for (size_t n = 0; n < offers.size(); ++n)
++    {
++      if (offers[n].video != 0 ? choice.videoOn && offers[n].video == choice.video
++                               : choice.audioOn && offers[n].audio == choice.audio)
++        return static_cast<unsigned int>(n + 1);
++    }
++    return 0;
++  }
++};
++} // namespace KODI::BLURAYPIP
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+index 63aa31f1abf24dcc191424da8ff2f708a9391920..47652d28ff6355cc145ee92a3892ae2b0739062b 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+@@ -13,7 +13,8 @@ set(SOURCES BlurayStateSerializer.cpp
+             InputStreamPVRChannel.cpp
+             InputStreamPVRRecording.cpp)
+ 
+-set(HEADERS BluraySecondaryStreams.h
++set(HEADERS BlurayPip.h
++            BluraySecondaryStreams.h
+             BlurayStateSerializer.h
+             DVDFactoryInputStream.h
+             DVDInputStream.h
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index 351d9981fca876c0af39ecd7cf2a8f9eede4383e..1ba70ff1f9cc2ce2825974a0589e15cf70ec59e6 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(SOURCES TestActiveAreaZoom.cpp
+             TestAudioFrameChannels.cpp
+             TestBlurayDiscImage.cpp
++            TestBlurayPip.cpp
+             TestDVDSubtitlesLibass.cpp
+             TestFieldShader.cpp
+             TestFilmMemory.cpp
+diff --git a/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp b/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..621e57a4c550033cb9e4eaceaa11de4eabbefe2e
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp
+@@ -0,0 +1,325 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/DVDInputStreams/BlurayPip.h"
++
++#include <cstdint>
++#include <memory>
++#include <string_view>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace KODI::BLURAYPIP;
++
++namespace
++{
++using Bytes = std::vector<uint8_t>;
++
++void Put(Bytes& to, uint64_t value, size_t bytes)
++{
++  while (bytes--)
++    to.push_back(static_cast<uint8_t>(value >> (8 * bytes)));
++}
++
++void Put(Bytes& to, std::string_view text)
++{
++  to.insert(to.end(), text.begin(), text.end());
++}
++
++void Put(Bytes& to, const Bytes& what)
++{
++  to.insert(to.end(), what.begin(), what.end());
++}
++
++//! what, after its length
++Bytes Sized(const Bytes& what, size_t bytes)
++{
++  Bytes b;
++  Put(b, what.size(), bytes);
++  Put(b, what);
++  return b;
++}
++
++Bytes StreamEntry(
++    uint8_t where, uint16_t pid, uint8_t coding, uint8_t subPath = 0, uint8_t subClip = 0)
++{
++  Bytes entry;
++  Put(entry, where, 1);
++  if (where != 1)
++    Put(entry, subPath, 1);
++  if (where == 2)
++    Put(entry, subClip, 1);
++  Put(entry, pid, 2);
++  entry.resize(9);
++  Bytes attributes;
++  Put(attributes, coding, 1);
++  attributes.resize(5);
++  Bytes b{Sized(entry, 1)};
++  Put(b, Sized(attributes, 1));
++  return b;
++}
++
++//! Two play items; the second one has a window inside its clip (1) and one in a clip of its own (2)
++Bytes Mpls()
++{
++  Bytes items;
++  for (const bool pip : {false, true})
++  {
++    Bytes streams;
++    for (const int count : {1, 1, 0, 0, pip ? 1 : 0, pip ? 2 : 0, 0, 0})
++      Put(streams, count, 1);
++    Put(streams, 0, 4);
++    Put(streams, StreamEntry(1, 0x1011, 0x1B));
++    Put(streams, StreamEntry(1, 0x1100, 0x83));
++    if (pip)
++    {
++      Put(streams, StreamEntry(3, 0x1A00, 0xA1, 0));
++      Put(streams, 0x01000100, 4); // with the first sound of the film, and a byte to make them even
++      for (const auto& entry :
++           {StreamEntry(3, 0x1B00, 0x1B, 0), StreamEntry(2, 0x1B01, 0xEA, 1, 0)})
++      {
++        Put(streams, entry);
++        Put(streams, 0x01000100, 4); // with the first commentary
++        Put(streams, 0x0000, 2); // with no subtitles
++      }
++    }
++    Bytes item;
++    Put(item, pip ? "00002" : "00001");
++    Put(item, "M2TS");
++    Put(item, 1, 2);
++    Put(item, 0, 1);
++    Put(item, pip ? 90000 : 45000, 4);
++    Put(item, pip ? 90000 + 45000 * 60 : 45000 * 11, 4);
++    item.resize(item.size() + 12);
++    Bytes table;
++    Put(table, 0, 2);
++    Put(table, streams);
++    Put(item, Sized(table, 2));
++    Put(items, Sized(item, 2));
++  }
++  for (const uint8_t type : {uint8_t{7}, uint8_t{6}})
++  {
++    Bytes sub;
++    Put(sub, "00003");
++    Put(sub, "M2TS");
++    Put(sub, 0, 5);
++    Put(sub, 1000, 4);
++    Put(sub, 2000, 4);
++    Put(sub, 1, 2);
++    Put(sub, 123456, 4);
++    Bytes path;
++    Put(path, 0, 1);
++    Put(path, type, 1);
++    Put(path, type == 6 ? 1 : 0, 2);
++    Put(path, 0, 1);
++    Put(path, 1, 1);
++    Put(path, Sized(sub, 2));
++    Put(items, Sized(path, 4));
++  }
++  Bytes list;
++  Put(list, 0, 2);
++  Put(list, 2, 2);
++  Put(list, 2, 2);
++  Put(list, items);
++  list = Sized(list, 4);
++
++  Bytes blocks;
++  Put(blocks, 2, 2);
++  Put(blocks, 1, 2); // the second play item
++  Put(blocks, 1, 1);
++  Put(blocks, 0, 1);
++  Put(blocks, 1 << 12 | 0x800, 2);
++  Put(blocks, 0, 1);
++  Put(blocks, 32, 1);
++  Put(blocks, 0, 2);
++  Put(blocks, 4 + 2 + 2 * 14, 4);
++  Put(blocks, 1, 2);
++  Put(blocks, 2, 1);
++  Put(blocks, 0, 1);
++  Put(blocks, 2 << 12 | 0x400, 2);
++  Put(blocks, 0, 4);
++  Put(blocks, 4 + 2 + 2 * 14 + 2 + 2 * 8, 4);
++  Put(blocks, 2, 2);
++  Put(blocks, 90000 + 45000 * 5, 4);
++  Put(blocks, 1200u << 20 | 60u << 8 | 2u << 4, 4);
++  Put(blocks, 90000 + 45000 * 9, 4);
++  Put(blocks, 100u << 20 | 600u << 8 | 1u << 4, 4);
++  Put(blocks, 1, 2);
++  Put(blocks, 0, 4);
++  Put(blocks, 0u << 20 | 0u << 8 | 5u << 4, 4);
++  blocks = Sized(blocks, 4);
++
++  Bytes extension;
++  Put(extension, 24, 4);
++  Put(extension, 1, 4);
++  Put(extension, 0x00010001, 4);
++  Put(extension, 28, 4);
++  Put(extension, blocks.size(), 4);
++  Put(extension, 0, 4);
++  Put(extension, blocks);
++
++  Bytes b;
++  Put(b, "MPLS0200");
++  Put(b, 40, 4);
++  Put(b, 40 + list.size(), 4);
++  Put(b, 40 + list.size(), 4);
++  b.resize(40);
++  Put(b, list);
++  Put(b, extension.size(), 4);
++  Put(b, extension);
++  return b;
++}
++} // namespace
++
++TEST(TestBlurayPip, StreamsAndSubPaths)
++{
++  const auto playlist{Parse(Mpls())};
++  ASSERT_TRUE(playlist);
++  EXPECT_TRUE(playlist->Any());
++  ASSERT_EQ(playlist->items.size(), 2u);
++  EXPECT_TRUE(playlist->items[0].video.empty());
++  EXPECT_EQ(playlist->items[1].clip, "00002");
++  EXPECT_EQ(playlist->items[1].start, 450000u);
++  ASSERT_EQ(playlist->items[1].video.size(), 2u);
++  ASSERT_EQ(playlist->items[1].audio.size(), 1u);
++  EXPECT_EQ(playlist->items[1].audio[0].pid, 0x1A00);
++  EXPECT_EQ(playlist->items[1].audio[0].coding, 0xA1);
++  EXPECT_EQ(playlist->items[1].video[0].pid, 0x1B00);
++  EXPECT_EQ(playlist->items[1].video[1].pid, 0x1B01);
++  EXPECT_EQ(playlist->items[1].video[1].subPath, 1);
++  ASSERT_EQ(playlist->subPaths.size(), 2u);
++  EXPECT_EQ(playlist->subPaths[0].type, SUB_PATH_IN_CLIP_PIP);
++  EXPECT_FALSE(playlist->subPaths[0].repeat);
++  EXPECT_EQ(playlist->subPaths[1].type, SUB_PATH_ASYNC_PIP);
++  EXPECT_TRUE(playlist->subPaths[1].repeat);
++  ASSERT_EQ(playlist->subPaths[1].items.size(), 1u);
++  EXPECT_EQ(playlist->subPaths[1].items[0].syncItem, 1);
++  EXPECT_EQ(playlist->subPaths[1].items[0].syncTime, 123456u);
++}
++
++TEST(TestBlurayPip, OnlyTheStreamsThatComeWithTheFilmAreChosen)
++{
++  const auto playlist{Parse(Mpls())};
++  ASSERT_TRUE(playlist);
++  const auto& video{playlist->items[1].video};
++  ASSERT_NE(Chosen(video, true, 1), nullptr);
++  EXPECT_EQ(Chosen(video, true, 1)->pid, 0x1B00);
++  EXPECT_EQ(Chosen(video, false, 1), nullptr);
++  EXPECT_EQ(Chosen(video, true, 2), nullptr); // in a file of its own
++  EXPECT_EQ(Chosen(video, true, 0), nullptr);
++  EXPECT_EQ(Chosen(video, true, 3), nullptr);
++}
++
++TEST(TestBlurayPip, WhatCanBeTurnedOn)
++{
++  State state;
++  EXPECT_TRUE(state.OffersNow().empty());
++  state.playlist = std::make_shared<const Playlist>(*Parse(Mpls()));
++  EXPECT_TRUE(state.OffersNow().empty()); // nothing in the first play item
++  state.item = 1;
++  // the one in a file of its own is not one of them
++  EXPECT_EQ(state.playlist->items[1].video[1].audio, std::vector<uint8_t>{1});
++  EXPECT_EQ(state.OffersNow(), (std::vector<Offer>{{1, 1}}));
++  EXPECT_EQ(state.ChosenNow(), 0u);
++  state.choice.video = 1;
++  EXPECT_EQ(state.ChosenNow(), 0u);
++  state.choice.videoOn = true;
++  EXPECT_EQ(state.ChosenNow(), 1u);
++
++  // each window with a sound of those that go with it: the one that is chosen, where it is one
++  Item item;
++  const uint8_t with{static_cast<uint8_t>(Where::SAME_CLIP)};
++  item.video = {
++      {with, 0, 0, 0x1B00, 2, {1, 3}}, {with, 0, 0, 0x1B01, 2, {2}}, {with, 0, 0, 0x1B02, 2, {}}};
++  item.audio = {
++      {with, 0, 0, 0x1A00, 0xA1, {}}, {2, 0, 0, 0x1A01, 0xA1, {}}, {with, 0, 0, 0x1A02, 0xA1, {}}};
++  EXPECT_EQ(Offers(item, 0), (std::vector<Offer>{{1, 1}, {2, 0}, {3, 0}}));
++  EXPECT_EQ(Offers(item, 3), (std::vector<Offer>{{1, 3}, {2, 0}, {3, 0}}));
++  // a commentary of sound alone
++  item.video.clear();
++  EXPECT_EQ(Offers(item, 0), (std::vector<Offer>{{0, 1}, {0, 3}}));
++}
++
++TEST(TestBlurayPip, PlacesByTime)
++{
++  const auto playlist{Parse(Mpls())};
++  ASSERT_TRUE(playlist);
++  ASSERT_EQ(playlist->blocks.size(), 2u);
++  EXPECT_EQ(BlockOf(*playlist, 0, 1), nullptr);
++  const Block* block{BlockOf(*playlist, 1, 1)};
++  ASSERT_NE(block, nullptr);
++  EXPECT_EQ(block->timeline, TIMELINE_MAIN);
++  EXPECT_FALSE(block->inTrickPlay);
++  EXPECT_EQ(block->lumaKey, 32);
++  EXPECT_EQ(BlockOf(*playlist, 1, 2)->timeline, 2);
++  EXPECT_TRUE(BlockOf(*playlist, 1, 2)->inTrickPlay);
++  EXPECT_FALSE(BlockOf(*playlist, 1, 2)->lumaKey);
++
++  // the time of the title, on the clock of the clip of its play item
++  const auto at{AtTime(*playlist, 450000 + 45000 * 5)};
++  ASSERT_TRUE(at);
++  EXPECT_EQ(at->item, 1u);
++  EXPECT_EQ(at->time, 90000u + 45000 * 5);
++  EXPECT_EQ(PlaceAt(*block, at->time - 1), nullptr);
++  ASSERT_NE(PlaceAt(*block, at->time), nullptr);
++  EXPECT_EQ(PlaceAt(*block, at->time)->x, 1200);
++  EXPECT_EQ(PlaceAt(*block, at->time)->y, 60);
++  EXPECT_EQ(PlaceAt(*block, 90000 + 45000 * 9 - 1)->x, 1200);
++  EXPECT_EQ(PlaceAt(*block, 90000 + 45000 * 9)->x, 100);
++  EXPECT_FALSE(AtTime(*playlist, -1));
++  EXPECT_FALSE(AtTime(*playlist, 450000 + 45000 * 60));
++}
++
++TEST(TestBlurayPip, SizeOfTheWindow)
++{
++  const Place half{0, 1200, 60, 2};
++  auto r{Window(half, 0, 720, 480, 1920, 1080)};
++  ASSERT_TRUE(r);
++  EXPECT_EQ(r->x, 1200);
++  EXPECT_EQ(r->y, 60);
++  EXPECT_EQ(r->width, 360);
++  EXPECT_EQ(r->height, 240);
++  // the size that the disc's commands ask for goes first
++  r = Window(half, 4, 720, 480, 1920, 1080);
++  ASSERT_TRUE(r);
++  EXPECT_EQ(r->width, 1080);
++  r = Window(half, 5, 720, 480, 1920, 1080);
++  ASSERT_TRUE(r);
++  EXPECT_EQ(r->x, 0);
++  EXPECT_EQ(r->width, 1920);
++  // 0xF is the whole screen for them, also where the metadata has no size
++  EXPECT_EQ(Window(half, 0xF, 720, 480, 1920, 1080), r);
++  EXPECT_EQ(Window({0, 0, 0, 0}, 0xF, 720, 480, 1920, 1080), r);
++  EXPECT_FALSE(Window({0, 0, 0, 0}, 0, 720, 480, 1920, 1080));
++  EXPECT_FALSE(Window({0, 1920, 0, 1}, 0, 720, 480, 1920, 1080));
++}
++
++TEST(TestBlurayPip, WhatIsCutOrIsNoPlaylist)
++{
++  const Bytes whole{Mpls()};
++  EXPECT_FALSE(Parse(Bytes{}));
++  EXPECT_FALSE(Parse(Bytes(64, 0xFF)));
++  // (with the address sanitizer: nothing is read out of the bytes)
++  for (size_t n = 0; n < whole.size(); ++n)
++  {
++    const auto playlist{
++        Parse(Bytes(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(n)))};
++    if (playlist)
++    {
++      EXPECT_LE(playlist->blocks.size(), 2u);
++    }
++  }
++  // counts that say more than there is
++  for (size_t n = 40; n < whole.size(); ++n)
++  {
++    Bytes broken{whole};
++    broken[n] = 0xFF;
++    Parse(broken);
++  }
++}
