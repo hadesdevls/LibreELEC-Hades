@@ -609,7 +609,7 @@ Since 1.1, on a UEFI PC, the picture of the start (the eclipse over the name, on
 
 ### Resetting the settings of Hades
 
-**What it does.** Sets the options that LibreELEC Hades adds (picture, Dolby Vision, HDR, 3D, upscalers, subtitles, sound, and the lens memories and picture modes of a projector) back to their defaults, after saying how many change. The connection to a projector, the files of the 3D LUTs, the variety of a language, the values that Hades measures and keeps, Kodi's own settings and the settings of LibreELEC are kept. **Where.** *Settings > System > Display > Reset the settings of LibreELEC Hades*, at the end of the page.
+**What it does.** Sets the options that LibreELEC Hades adds (picture, Dolby Vision, HDR, 3D, upscalers, subtitles, sound, the lens memories and picture modes of a projector, Hades in your browser and the question of which system to start) back to their defaults, after saying how many change. The connection to a projector, the files of the 3D LUTs, the variety of a language, the phones you let in, the values that Hades measures and keeps, Kodi's own settings and the settings of LibreELEC are kept. **Where.** *Settings > System > Display > Reset the settings of LibreELEC Hades*, at the end of the page.
 
 ### The diagnostic report and switch
 

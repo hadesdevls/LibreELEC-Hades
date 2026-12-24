@@ -131,7 +131,7 @@ Every setting that Hades adds, in the order of the screens. The name in brackets
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Reset the settings of LibreELEC Hades (`videoscreen.hadesreset`) |  | Sets the options that LibreELEC Hades adds back to their defaults (picture, Dolby Vision, HDR, 3D, upscalers, subtitles, sound, and the lens memories and picture modes of a projector), after saying how many change. Not changed: the connection to a projector (its type, address and password), the files of the 3D LUTs, the variety of a language, the values that Hades measures and keeps, Kodi's own settings, and the settings of LibreELEC, which have their own reset. Standard. |
+| Reset the settings of LibreELEC Hades (`videoscreen.hadesreset`) |  | Sets the options that LibreELEC Hades adds back to their defaults (picture, Dolby Vision, HDR, 3D, upscalers, subtitles, sound, the lens memories and picture modes of a projector, Hades in your browser and the question of which system to start), after saying how many change. Not changed: the connection to a projector (its type, address and password), the files of the 3D LUTs, the variety of a language, the phones you let in, the values that Hades measures and keeps, Kodi's own settings, and the settings of LibreELEC, which have their own reset. Standard. |
 
 ## System > Dolby Vision
 
