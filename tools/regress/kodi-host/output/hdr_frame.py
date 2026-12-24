@@ -81,6 +81,7 @@ static Packet Make(unsigned int n)
 }
 
 enum { LOGDEBUG, LOGWARNING, LOGERROR, DRM_MODE_ATOMIC_TEST_ONLY = 256 };
+enum { RENDER_FLAG_BOT = 0x01, RENDER_FLAG_TOP = 0x02 };
 struct CLog
 {
   static void Log(auto...) {}
@@ -650,6 +651,9 @@ struct CLinuxRendererGLES : Base
     explicit CSdrAsHdr10Target(bool) {}
     bool Bound() const { return false; }
   };
+  // (3.0) what a picture is given besides being drawn has tests of its own (extras/)
+  bool m_extrasIn = false;
+  void ExtrasTake(int, bool) {}
   void LinkDitherTake() {}
   void TellHdr10Plus(int) {}
   bool Render(unsigned, int) { m_hdrDraw = draw; return ok; }

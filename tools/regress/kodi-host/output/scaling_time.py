@@ -21,6 +21,7 @@ def method(s,name):
 def emit(s): print(s.replace("std::chrono::steady_clock::now()", "t"))
 emit(r'''
 #include "xbmc/windowing/gbm/GpuDisjoint.h"
+#include "xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h"
 #include "xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
 #include <chrono>
 #include <array>
@@ -90,6 +91,19 @@ struct Window {
    if(!m_upscaleDisabled.exchange(true)&&warn) ++warnings;
   }
   void BridgeUpscaler(){}
+  // what the pictures have besides (KODI::PICTURE_EXTRAS::CMeter, the image's own): sharpened where it is asked for and was
+  // not taken back
+  KODI::PICTURE_EXTRAS::CMeter m_bridgeExtras;
+  unsigned m_bridgeExtrasSerial=0,taken=0;
+  bool sharpen=false,late=false;
+  bool Sharpened(){
+    m_bridgeExtras.Has(false,sharpen&&!m_bridgeExtras.Out(KODI::PICTURE_EXTRAS::Extra::SHARPNESS));
+    return m_bridgeExtras.Any();
+  }
+  void BridgeExtraTaken(KODI::PICTURE_EXTRAS::Extra,const std::string&){
+    late=late||m_upscaleDisabled; // (never after the upscaler)
+    ++taken;
+  }
   void ConversionTimesDisjoint(){}
   void ConversionPassTimes(bool, std::chrono::steady_clock::time_point){}
   bool GpuDisjointLost(CGpuDisjoint::Reader& r) {
@@ -111,7 +125,7 @@ struct Window {
     if(which!=GL_TIMESTAMP_EXT)std::abort();
     ++marks;timestamp.at(id)=tick;available.at(id)=false;
   }
-  Window(){unsigned id=1;for(auto& q:m_hdr10AdaptTimers){q.begin=id++;q.end=id++;}}
+  Window(){m_bridgeExtras.Start(KODI::PICTURE_EXTRAS::CMeter::Measure::GPU_TIME);unsigned id=1;for(auto& q:m_hdr10AdaptTimers){q.begin=id++;q.end=id++;}}
   void advance(bool ready=true){
     if(ready) available.fill(true);
     m_gpuDisjoint.Frame();
@@ -120,19 +134,21 @@ struct Window {
 emit(between(h,"  struct Hdr10AdaptStats\n","  void Hdr10AdaptTimerMark("))
 emit("Hdr10AdaptStats m_upscaleStats{};")
 emit(method(f,"TakeUpscaler"))
+emit(method(f,'BridgeExtrasNew'))
 emit(method(f,'Hdr10AdaptStatsLog'))
 emit(method(f,'UpscaleStatsLog'))
 if 'time_point now)' in method(f,'UpscaleStatsLog'):
     emit('void UpscaleStatsLog(bool end) { UpscaleStatsLog(end, t); }')
 emit(method(f,'Hdr10AdaptTimerCollect').replace('!m_glGetQueryObjectuivEXT','!m_glGetQueryObjectuivEXT_ok').replace("m_glGetQueryObjectuivEXT(","Ready("))
-mark=method(f,'Hdr10AdaptTimerMark')
-if "bool upscaled)" in mark:
-    mark=mark.replace('bool adapted, bool upscaled)','bool adapted = false, bool upscaled = true)')
-    assert "(bool begin, bool adapted = false, bool upscaled = true);" in h
+one_line=lambda s: re.sub(r',\s+bool',', bool',s)
+mark=one_line(method(f,'Hdr10AdaptTimerMark'))
+if "bool upscaled," in mark:
+    mark=mark.replace('bool adapted, bool upscaled, bool extras)','bool adapted = false, bool upscaled = true, bool extras = false)')
+    assert "(bool begin, bool adapted = false, bool upscaled = true, bool extras = false);" in one_line(h)
 emit(mark[:mark.index('  if (!m_hdr10AdaptTimersMade)')]+mark[mark.index('  auto& timer ='):])
 plain=method(f,'RenderPlainMapping')
 emit("void draw(double ms,bool adaptedPicture, bool prepared=true, bool copied=true){")
-emit("const bool mapped=prepared; m_dvConvertMapping.enabled=adaptedPicture;")
+emit("const bool mapped=prepared; m_dvConvertMapping.enabled=adaptedPicture; const unsigned serial=0; const bool sharpened=Sharpened();")
 emit(between(plain,'  const bool adapted =','  // Hades: the 3D LUT'))
 emit("tick+=static_cast<GLuint64>(ms*1e6+0.5);")
 final=plain[plain.index(';',plain.index('  const bool copied ='))+1:plain.index("  // Hades: the upscaler's shaders failed")]
@@ -298,6 +314,31 @@ int main(){
     Window slow;slow.select(2);slow.period=20;
     sample(slow,500,23*4);sample(slow,18,23*18);
     check(slow.warnings==1,"a slow window after one peak still stops the scaler");
+  }
+  // Sharpened too: that goes before the upscaler where the GPU does not keep up with both, and the upscaler is measured
+  // again without it
+  for(double scaler:{0.5,1.2}) {
+    Window w;w.select(3);w.period=1000.0/24;w.sharpen=true;
+    unsigned drawn=0,taken=0;
+    for(int i=0;i<600;++i){
+      w.advance();w.draw(w.period*(scaler+(w.sharpen&&!w.taken?0.6:0.0)),false);w.t+=40ms;++drawn;
+      if(w.taken&&!taken)taken=drawn;
+    }
+    std::cout<<"sharpened, the upscaler alone "<<scaler<<" of a refresh: not sharpened after "<<taken<<" pictures\n";
+    // (48 pictures to warm up and a window of 48, at most: ChromaStepDown.h)
+    check(w.taken==1&&!w.late&&taken<=96&&w.warnings==(scaler>1)&&!w.waits,
+          scaler>1?"sharpened and too slow without it: both go, the sharpening first":
+                   "sharpened and fast without it: only the sharpening goes");
+  }
+  {
+    Window w;w.select(3);w.period=1000.0/24;w.sharpen=true;
+    for(int i=0;i<600;++i){w.advance();w.draw(w.period*0.6,false);w.t+=40ms;}
+    check(!w.taken&&!w.warnings&&w.m_bridgeExtras.Any(),"sharpened and fast: nothing goes");
+    auto slow=[&]{auto& s=w.m_upscaleStats;s={};s.start=w.t;s.mapped=s.timed=24;s.gpuMaxMs=50;s.gpuSumMs=24*w.period;
+      w.t+=10s;w.UpscaleStatsLog(false);};
+    slow();const bool first=w.taken==1&&!w.warnings&&!w.Sharpened();
+    slow();
+    check(first&&!w.late&&w.taken==1&&w.warnings==1,"the line of every 10 s takes the sharpening back first");
   }
   {
     Driver d;std::string why;

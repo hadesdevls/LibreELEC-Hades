@@ -90,10 +90,13 @@ kept = re.search(r'if \(repeatable && !repeated\)\s+\{\s+if \(repeatKeep\)\s+m_r
 check('kept-after-the-chroma-timer', timer >= 0 and kept is not None and kept.start() > timer and
       render.count('m_repeatCopy.Keep(') == 1,
       'what a showing drew is not kept once, after the GPU time of its chroma is measured')
-check('chroma-not-of-a-copy', 'const bool chromaTimed = !repeated && m_currentField == FIELD_FULL' in render,
+check('chroma-not-of-a-copy', 'bool chromaTimed = !repeated && m_currentField == FIELD_FULL' in render and
+      'const bool extras = m_extrasIn && !repeated && m_extras.Any();' in render and
+      'chromaTimed = extras ? extrasNew && m_extras.Timing() : chromaTimed;' in render,
       'the GPU time of a copy is measured as that of the chroma')
-check('refreshes-not-of-a-copy', 'if (!repeated && m_currentField == FIELD_FULL && m_chroma.CountingRefreshes()'
-      in render, 'a copy is counted as a refresh of the chroma\'s step-down')
+check('refreshes-not-of-a-copy',
+      re.search(r'if \(extras \? extrasNew && m_extras\.CountingRefreshes\(\)\s+: !repeated && m_currentField == '
+                r'FIELD_FULL && m_chroma\.CountingRefreshes\(\)', render) is not None, 'a copy is counted as a refresh of the chroma\'s step-down')
 check('told-once', re.search(r'if \(repeated && !m_repeatTold\)\s+\{\s+m_repeatTold = true;\s+CLog::Log\(LOGINFO,\s+'
                              r'"GLES: a picture shown again with nothing changed is copied from its last showing "',
                              render) is not None,
@@ -133,7 +136,9 @@ check('settings-counted', re.search(r'if \(m_videoSettings != m_repeatSettings\)
 inputs = ['.Add(m_sourceRect.x1)', '.Add(m_sourceRect.y1)', '.Add(m_sourceRect.x2)', '.Add(m_sourceRect.y2)',
           '.Add(m_sourceWidth)', '.Add(m_sourceHeight)', '.Add(m_renderOrientation)',
           '.Add(static_cast<int>(m_scalingMethod))', '.Add(m_pYUVProgShader)', '.Add(m_pVideoFilterShader)',
-          '.Add(static_cast<int>(m_pYUVProgShader->ChromaFilter()))', '.Add(static_cast<int>(m_chroma.Current()))',
+          '.Add(static_cast<int>(m_pYUVProgShader->ChromaFilter()))', '.Add(m_chroma.Tag())', '.Add(m_pYUVProgShader->Chroma().edges)',
+          '.Add(m_bandsOn)', '.Add(m_sharpTarget)', '.Add(m_sharpTarget ? m_sharpness : 0.0f)', '.Add(m_sharpLink)',
+          '.Add(m_stretch)',
           '.Add(m_fullRange)', '.Add(m_toneMap)', '.Add(m_passthroughHDR)', '.Add(m_sdrWide)',
           '.Add(static_cast<int>(m_intermediateFormat))', '.Add(m_fbo.fbo.Texture())', '.Add(m_lut3dOf)',
           '.Add(m_lut3dSig)', '.Add(m_lut3dShaders)', '.Add(m_lut3d.Valid())']

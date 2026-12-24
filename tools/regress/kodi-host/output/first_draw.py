@@ -29,6 +29,7 @@ def function(src, signature):
 
 print(r'''
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -42,6 +43,11 @@ static int output = 2;
 static void glGetIntegerv(int, GLint* value) { *value = output; }
 namespace KODI::RENDERING { int OutputFramebuffer() { return 2; } }
 namespace KODI::UTILS::STEREO3D { enum class Role { NONE }; }
+enum { LOGINFO };
+struct CLog
+{
+  static void Log(auto...) {}
+};
 static unsigned checks = 0, errors = 0;
 static void Check(bool ok, const char* name, const char* item)
 {
@@ -106,6 +112,9 @@ struct Renderer : CWinSystemGbmGLESContext
   int index=0, m_currentField=FIELD_FULL;
   struct { unsigned doviSerial=0, hdrFrame=0; } m_buffers[1];
   bool m_passthroughHDR=true, m_plainMap=false, m_upscaled=false;
+  // (3.0) no view mode that stretches the edges more than the middle here
+  double m_stretch=1.0;
+  bool m_stretchTold=false;
   std::optional<unsigned> m_scaledFrame;
   enum class HDRDraw { CURRENT, SCALE_REPEAT };
   HDRDraw m_hdrDraw = HDRDraw::CURRENT;
@@ -244,6 +253,10 @@ struct CDVBridgeGLES
   }
   struct { int gpu=1; } gl, *m_gl=&gl;
   bool m_renderer=true, m_copier=true, m_conversion=true, m_convertSdrRefused=false;
+  // (3.0) nothing sharpened here
+  float m_sharpness=0.0f;
+  std::array<float, 3> m_sharpnessLuma{};
+  static void dvbridge_gl_copier_sharpen(bool, float, const float*) {}
   unsigned m_convertFailed=0, m_plainFailed=0, m_convertInfo=0;
   unsigned active=1, textureName=0, current=0, visits=0, imports=0, copies=0;
   unsigned widthOut=3840, heightOut=2160;
@@ -559,6 +572,7 @@ print(r'''
   dvbridge_renderer* m_renderer = &graphics;
   int m_convertCodes=-1;
   unsigned int& m_convertSerial=texture.m_convertSerial;
+  float m_sharpness=0.0f;
   int dvbridge_gl_copy_levels(unsigned target) { return target==6 ? 1023 : 0; }
   int m_copier=0;
   void dvbridge_gl_copier_code_bits(int, int) {}

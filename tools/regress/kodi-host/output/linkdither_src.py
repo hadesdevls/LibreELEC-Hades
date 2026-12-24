@@ -96,7 +96,7 @@ guard = """  if (m_conversionVideo && m_buffers[index].doviVideo != m_conversion
 """
 need(re.search(r'\n\{\n  if \(!m_bConfigured \|\| index < 0 \|\| index >= NUM_BUFFERS\)\n    return;\n'
                r'#ifdef HAVE_DVBRIDGE\n(  //[^\n]*\n)*' + re.escape(guard) +
-               r'  m_iYUVRenderBuffer = index;\n\n#ifdef HAVE_DVBRIDGE\n(  //[^\n]*\n)*'
+               r'  m_iYUVRenderBuffer = index;\n\n#ifdef HAVE_DVBRIDGE\n(  //[^\n]*\n)*  ExtrasTake\([^\n]*\);\n(  //[^\n]*\n)*'
                r'  LinkDitherTake\(\);\n', up) is not None and r.count('  LinkDitherTake();\n') == 1,
      'the renderer takes it before each picture (RenderUpdate()), once')
 t = body(r, 'void CLinuxRendererGLES::LinkDitherTake()')
@@ -104,16 +104,22 @@ need('  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);\n'
      '  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))\n    return;\n' in t,
      'only for a picture drawn into the window (a capture changes nothing)')
 need('  const bool says = window && window->LinkDitherTo8();\n' in t, 'what the window system says')
-need('  const bool want = LD::Renderer(says, m_passthroughHDR, redBits, m_useDithering, m_ditherDepth) &&\n'
-     '                    LutDitherTexture();\n' in t,
+need('  bool want = LD::Renderer(says, m_passthroughHDR, redBits, m_userDithering, m_ditherDepth);\n' in t and
+     '  want = want && !m_sharpTarget && LutDitherTexture();\n' in t,
      'with HDR passed through, the depth of the window, Kodi\'s own dither and its texture')
 need('    glGetIntegerv(GL_RED_BITS, &redBits);\n' in t, 'the depth of the window as GL says it')
+# (3.0: SDR too, where its picture has values between the codes of 8 bits, and only then)
+need('  if (!want && window && !m_passthroughHDR && (m_bandsOn || m_sharpTarget) && !m_sdrAsHdr10 &&\n'
+     '      !m_sdrInMenus && (!m_userDithering || m_ditherDepth == 0))\n' in t and
+     '    want = redBits == LD::WINDOW_BITS && window->SdrLinkDropsTo8();\n' in t,
+     'an SDR picture only where its bands are smoothed or it is sharpened, into a window whose link drops them')
+need('  m_sharpLink = want && m_sharpTarget;\n' in t, 'a picture that is sharpened, dithered by the copy that does it')
 need('  m_linkDither = want;\n  // the shaders made again with it or without it, the scaler of a second pass too (as for '
      'the LUT)\n  m_reloadShaders = true;\n  m_scalingMethodGui = VS_SCALINGMETHOD_MAX;\n' in t,
      'the shaders made again where it changes')
 need(len(re.findall(r'\bm_linkDither\s*=[^=]', r)) == 1, 'nothing else in the renderer sets it')
 # the passes
-need('    useDither = m_useDithering || (m_lutDither && lut3d) || m_linkDither;\n' in r,
+need('    useDither = m_useDithering || (m_lutDither && lut3d) || m_linkDither || m_bandsDither;\n' in r,
      'a second pass (UpdateVideoFilter()) dithers into the link where it writes the picture to the window')
 need('          linkDithered = m_linkDither && m_renderQuality != RQ_MULTIPASS;\n' in r and
      '          const bool useDither = m_useDithering || (m_lutDither && lutDithered) || linkDithered;\n' in r,
@@ -121,7 +127,7 @@ need('          linkDithered = m_linkDither && m_renderQuality != RQ_MULTIPASS;\
 need(r.count('ditherQuant = KODI::WINDOWING::GBM::LINK_DITHER::Quant();\n') == 2 and
      '      if (m_linkDither)\n      {\n        ditherActive = true;\n        effectiveDitherDepth = 8;\n'
      '        ditherQuant = KODI::WINDOWING::GBM::LINK_DITHER::Quant();\n      }\n' in r and
-     '          if (linkDithered)\n          {\n            ditherActive = true;\n            effectiveDitherDepth = 8;\n'
+     '          if (m_linkDither && linkDithered)\n          {\n            ditherActive = true;\n            effectiveDitherDepth = 8;\n'
      '            ditherQuant = KODI::WINDOWING::GBM::LINK_DITHER::Quant();\n          }\n' in r and
      r.count('float ditherQuant = 0.0f;\n') == 2,
      'the scale of the pipe only for this dither, at 8 bits and always on (0 otherwise: Kodi\'s own quantiser)')

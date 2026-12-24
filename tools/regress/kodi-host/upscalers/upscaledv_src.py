@@ -100,11 +100,13 @@ need(re.search(r'if \(upscaling && m_dvConvertBridge->UpscalerUncomposed\(\)\)\n
      is not None and rc.find('UpscalerUncomposed()') > pc,
      'a picture not composed by the composer, or shaders that failed, turn it off for the rest of the video')
 need(re.search(r'if \(upscaling && m_convStep\.Measuring\(\)\)\n\s*stepLevel = 0;', rc) is not None and
-     'm_convStepDrawn = upscaling ? CDVConvertStep::Frame() : frame;' in rc and
-     'if (m_convUpscaled && !upscaling)\n    m_convStep.Restart();' in rc,
+     'const bool apart = upscaling || (sharpened && GpuTimestampBits() > 0);' in rc and
+     'm_convStepDrawn = apart ? CDVConvertStep::Frame() : frame;' in rc and
+     'if (m_convUpscaled && !apart)\n    m_convStep.Restart();\n  m_convUpscaled = apart;' in rc,
      'the step-down neither lowers the fidelity nor counts the pictures while it draws, and begins again after it')
 need(rc.count('Hdr10AdaptTimerMark(false);') == 2 and rc.count('UpscaleStatsLog(false);') == 2 and
-     'Hdr10AdaptTimerCollect();' in rc and 'Hdr10AdaptTimerMark(true);' in rc and
+     'Hdr10AdaptTimerCollect();' in rc and
+     'Hdr10AdaptTimerMark(true, false, upscaling, sharpened && BridgeExtrasNew(serial));' in rc and
      re.search(r'if \(timer\.upscaled\)\s+record\(m_upscaleStats\);',
                body(w, 'void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect(')) is not None,
      'its pictures are timed as the upscaler\'s, which is turned off where they take too long')
