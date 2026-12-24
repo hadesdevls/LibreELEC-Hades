@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 LibreELEC Hades
 //
-// What the page takes from its library (page/noble.js), with the vectors of the documents: for the library, and for
-// the stand-in of the tests. usage: node crypto_test.mjs <noble.js>
+// What the page takes from its library (page/noble.js, as noble.py makes it), with the vectors of the documents.
+// usage: node crypto_test.mjs <noble.js>
 import {pathToFileURL} from 'node:url';
 
 const {sha256, hmac, x25519, chacha20poly1305} = await import(pathToFileURL(process.argv[2]));

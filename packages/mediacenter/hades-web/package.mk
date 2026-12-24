@@ -11,10 +11,12 @@
 
 PKG_NAME="hades-web"
 PKG_VERSION="1.0"
-PKG_LICENSE="GPL-2.0-or-later"
+PKG_LICENSE="GPL-2.0-or-later AND MIT"
 PKG_SITE=""
 PKG_URL=""
-PKG_DEPENDS_TARGET="toolchain libmicrohttpd libseccomp"
+PKG_DEPENDS_TARGET="toolchain libmicrohttpd libseccomp Python3:host"
+# the keys and the boxes of the page: a browser has its own only for a page that comes over https (noble.py)
+PKG_DEPENDS_UNPACK="noble-curves noble-ciphers noble-hashes"
 # libseccomp is not installed to the sysroot (its recipe): its library and headers are found here
 PKG_DEPENDS_CONFIG="libseccomp"
 PKG_SECTION="mediacenter"
@@ -32,8 +34,16 @@ makeinstall_target() {
     install -m 0755 ${PKG_BUILD}/hades-web ${INSTALL}/usr/lib/hades-web/
     install -m 0644 ${PKG_DIR}/page/*.* ${INSTALL}/usr/share/hades-web/
     install -m 0644 ${PKG_DIR}/page/lang/* ${INSTALL}/usr/share/hades-web/lang/
+    "${TOOLCHAIN}/bin/python3" -I -B ${PKG_DIR}/noble.py $(get_build_dir noble-curves) $(get_build_dir noble-ciphers) \
+      $(get_build_dir noble-hashes) ${INSTALL}/usr/share/hades-web/noble.js || die "hades-web: the library of the page cannot be made"
     # the letters of the page are those of Hades everywhere else (Jost, OFL-1.1)
     install -m 0644 $(get_pkg_directory kodi)/brand/src/Jost-VariableFont_wght.ttf ${INSTALL}/usr/share/hades-web/jost.ttf
+
+  mkdir -p ${INSTALL}/usr/share/licenses/noble
+    local p
+    for p in curves ciphers hashes; do
+      install -m 0644 $(get_build_dir noble-${p})/LICENSE ${INSTALL}/usr/share/licenses/noble/LICENSE-${p}
+    done
 }
 
 post_install() {

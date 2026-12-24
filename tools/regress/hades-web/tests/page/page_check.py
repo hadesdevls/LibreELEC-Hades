@@ -33,7 +33,7 @@ def once(pairs):
 
 
 files = sorted(os.listdir(root))
-scripts = {f: read(f) for f in files if f.endswith('.js') and f != 'noble.js' and not f.startswith('noble-')}
+scripts = {f: read(f) for f in files if f.endswith('.js') and f != 'noble.js'}
 check(len(scripts) >= 10, 'files: the scripts of the page')
 
 # ---- the languages

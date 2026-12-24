@@ -16,7 +16,8 @@
 #             sanitizers, and as the product, with its filter
 #   confine   what that program could still do if somebody took it over: nothing (tests/confine_test.py)
 #   page      the files of the page: its texts in every language, nothing that its own policy would refuse or that makes
-#             a page out of a text (tests/page/page_check.py); and it leaves in $REGRESS_WORK/hades-web/far what
+#             a page out of a text (tests/page/page_check.py); its library, made of its author's files
+#             (tests/page/noble_check.py); and it leaves in $REGRESS_WORK/hades-web/far what
 #             tests/page/page_test.mjs needs to use the page in a browser, which the bench does not have (below)
 #   units     the units of systemd: systemd-analyze reads them without a word, and what they leave open
 # and each with the mutants of mutants.py, which must fail.
@@ -25,7 +26,8 @@
 #
 # Not a stage: the page in a browser, against the porter and Kodi's service that the stage page left built, from any
 # machine with Node.js 22 or later and Edge, Chrome or Chromium that can start a command here:
-#   node tests/page/crypto_test.mjs <noble.js>
+#   node tests/page/crypto_test.mjs <noble.js>        (its functions with the vectors of the documents,
+#   node tests/page/openssl_test.mjs <noble.js>        and against OpenSSL: noble.js is in .../hades-web/far/page)
 #   node tests/page/page_test.mjs <browser> <folder for its pictures> [mutants] [<name>...] -- <command that runs here>
 #     unshare -rn python3 -B <this folder>/tests/page/far.py $REGRESS_WORK/hades-web/far
 set -uo pipefail
@@ -135,12 +137,20 @@ prepare_porter() {
       > "$RG_W/logs/mhd-$k.log" 2>&1 && touch "$RG_W/mhd-$ver-$k/done" || return 1
   done
   MHD=$RG_W/mhd-$ver
-  # the page, as the package installs it; the library of the page is not in the tree yet: a stand-in here
+  # the library of the page: the packages of the recipes
+  rg_fresh "$RG_W/noble"
+  for k in curves ciphers hashes; do
+    ver=$(rg_pkgvar packages/web/noble-$k PKG_VERSION)
+    sha=$(rg_pkgvar packages/web/noble-$k PKG_SHA256)
+    tb=$(rg_source "noble-$k" "noble-$k-$ver.tgz") && [ -n "$sha" ] && [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$sha" ] || return 1
+    mkdir "$RG_W/noble/$k" && tar -xzf "$tb" -C "$RG_W/noble/$k" --strip-components=1 || return 1
+  done
+  # the page, as the package installs it
   rg_fresh "$RG_W/page"
   cp -r "$RG_W/porter-tree/$PORTER"/page/. "$RG_W/page/" 2> /dev/null
   cp "$RG_W/porter-tree/packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf" "$RG_W/page/jost.ttf"
   mkdir -p "$RG_W/page/lang"
-  [ -f "$RG_W/page/noble.js" ] || cp "$HERE/tests/page/noble.js" "$RG_W/page/"
+  $RG_PY "$RG_W/porter-tree/$PORTER/noble.py" "$RG_W/noble/curves" "$RG_W/noble/ciphers" "$RG_W/noble/hashes" "$RG_W/page/noble.js" || return 1
   [ -f "$RG_W/page/lang/sr_rs@latin.json" ] || echo '{}' > "$RG_W/page/lang/sr_rs@latin.json"
 }
 # porter_build <hades-web.c> <out> asan|plain|probe
@@ -206,6 +216,13 @@ stage_page() {
   rg_log "$L" $RG_PY "$HERE/tests/page/page_check.py" "$RG_W/porter-tree/$PORTER/page"
   # shellcheck disable=SC2046
   rg_item page $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  L=$RG_W/logs/page-noble.log
+  rg_fresh "$RG_W/noble-check"
+  rg_log "$L" $RG_PY "$HERE/tests/page/noble_check.py" "$RG_W/porter-tree/$PORTER/noble.py" "$RG_W/noble/curves" \
+    "$RG_W/noble/ciphers" "$RG_W/noble/hashes" "$RG_W/noble-check"
+  # shellcheck disable=SC2046
+  rg_item page.noble $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  rg_rm "$RG_W/noble-check"
   for m in $($RG_PY "$HERE/mutants.py" list page); do
     rg_fresh "$RG_W/page-mutant"
     cp -r "$RG_W/porter-tree/$PORTER/page/." "$RG_W/page-mutant/"
