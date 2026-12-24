@@ -96,7 +96,10 @@ def install(tree, output):
         for signature in (
                 'CAddonInstaller::Reservation CAddonInstaller::ReserveDependencies(',
                 'void CAddonInstaller::ReleaseDependencies(',
+                'bool CAddonInstaller::TakeBack(',
+                'void CAddonInstaller::RemoveJob(',
                 'bool CAddonInstallJob::DoWork()',
+                'bool CAddonInstallJob::IsInstalled() const',
                 'bool CAddonInstallJob::FindDependencies(',
                 'void CAddonInstallJob::ReportPackageError(',
                 'std::string CAddonInstallJob::GetParentRepoId()'):

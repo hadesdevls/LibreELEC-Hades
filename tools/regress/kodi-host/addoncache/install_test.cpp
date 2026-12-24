@@ -14,24 +14,88 @@
 #include "install_world.h"
 
 #include <atomic>
+#include <cstdarg>
+#include <linux/ext4.h>
 
 using namespace std::chrono_literals;
 Steps steps;
 
-extern "C" int syncfs(int) noexcept
+// The disk. What is in a file gets there by syncfs(), or by sync_file_range() of that file and later the sync of a
+// folder, which on ext4 commits where all of it is.
+namespace disk
+{
+bool journal = true; // ext4 with a journal
+int whole = 0, folders = 0; // how many times all of it was synced, and only the metadata
+bool Sync(const char* what)
 {
   try
   {
-    if (!steps.Next("syncfs"))
-      return -1;
+    return steps.Next(what);
   }
   catch (const Ended&) // so will the next step
   {
-    return -1;
+    return false;
   }
+}
+std::string Name(int fd)
+{
+  return fs::read_symlink("/proc/self/fd/" + std::to_string(fd));
+}
+} // namespace disk
+extern "C" int syncfs(int) noexcept
+{
+  ++disk::whole;
+  if (!disk::Sync("syncfs"))
+    return -1;
   steps.dirty.clear();
+  steps.written.clear();
   return 0;
 }
+extern "C" int fsync(int fd)
+{
+  ++disk::folders;
+  assert(fs::is_directory(disk::Name(fd)));
+  if (!disk::Sync("fsync"))
+    return -1;
+  steps.written.clear();
+  return 0;
+}
+extern "C" int sync_file_range(int fd, off64_t from, off64_t size, unsigned int how)
+{
+  assert(!from && !size);
+  if (how & SYNC_FILE_RANGE_WAIT_AFTER)
+    if (auto file = steps.dirty.extract(disk::Name(fd)))
+      steps.written.insert(std::move(file));
+  return 0;
+}
+extern "C" int ioctl(int, unsigned long request, ...) noexcept
+{
+  va_list args;
+  va_start(args, request);
+  const bool dry = *va_arg(args, const __u32*) == EXT4_IOC_CHECKPOINT_FLAG_DRY_RUN;
+  va_end(args);
+  assert(request == EXT4_IOC_CHECKPOINT && dry);
+  return disk::journal ? 0 : -1;
+}
+// What is made here for Kodi's code is for one thread at a time: installations take turns, and change as they wait.
+namespace turns
+{
+std::mutex lock;
+thread_local bool mine = false;
+struct Turn
+{
+  Turn() { lock.lock(); mine = true; }
+  ~Turn() { mine = false; lock.unlock(); }
+};
+void Wait(std::chrono::milliseconds time)
+{
+  if (mine)
+    lock.unlock();
+  std::this_thread::sleep_for(time);
+  if (mine)
+    lock.lock();
+}
+} // namespace turns
 namespace KODI::TIME
 {
 void Sleep(std::chrono::milliseconds time)
@@ -42,7 +106,7 @@ void Sleep(std::chrono::milliseconds time)
     std::cout << "FAIL: installations wait for each other for ever" << std::endl;
     _exit(1);
   }
-  std::this_thread::sleep_for(time / 25);
+  turns::Wait(time / 25);
 }
 } // namespace KODI::TIME
 
@@ -64,14 +128,18 @@ public:
   };
   Reservation ReserveDependencies(const std::string&, const std::vector<std::string>&);
   void ReleaseDependencies(const std::vector<std::string>&);
+  bool TakeBack(const std::string&);
   struct CDownloadJob
   {
     explicit CDownloadJob(unsigned int id) : jobID(id) {}
     unsigned int jobID;
     std::string waitsFor;
+    bool gaveWay = false, taken = false;
   };
+  using JobMap = std::map<std::string, CDownloadJob, std::less<>>;
+  void RemoveJob(JobMap::iterator);
   std::recursive_mutex m_critSection;
-  std::map<std::string, CDownloadJob, std::less<>> m_downloadJobs;
+  JobMap m_downloadJobs;
   struct
   {
     void Set() {}
@@ -99,6 +167,7 @@ public:
 
 private:
   bool FindDependencies(CAddonDependencies& dependencies, CReservation& reservation);
+  bool IsInstalled() const;
   void ReportPackageError(const AddonPtr& addon, const std::string& fileName);
   std::string GetParentRepoId() const;
 
@@ -135,6 +204,7 @@ private:
   AddonPtr m_addon;
   RepositoryPtr m_repo;
   const char* m_currentType{TYPE_DOWNLOAD};
+  bool m_gaveWay{false};
 };
 
 #include <install.inc>
@@ -361,7 +431,11 @@ void complete()
   Prepare(w);
   w.Start();
   auto job = w.Job(X, THIRD);
+  disk::whole = disk::folders = 0;
+  steps.dirty.insert("a large copy to the same disk");
   const bool done = job.DoWork();
+  check("nothing else that is being copied is waited for",
+        steps.dirty.contains("a large copy to the same disk") && !disk::whole && disk::folders == 1);
   whole = w.All();
   all = steps.count;
   auto& m = *w.manager;
@@ -486,13 +560,17 @@ bool Ends(int step, bool power, const std::function<void()>& run)
   steps.endAt = 0;
   steps.ended = false;
   if (ended)
+  {
     steps.dirty.clear();
+    steps.written.clear();
+  }
   return ended;
 }
 
 void ending(bool power)
 {
-  const std::string how = power ? "a power cut" : "the end of Kodi";
+  const std::string how = !power ? "the end of Kodi"
+                          : disk::journal ? "a power cut" : "a power cut without a journal in the disk";
   int undone = 0, installed = 0;
   std::string bad, again;
   for (int step = 1; step <= all; ++step)
@@ -749,12 +827,16 @@ void together()
     a.onFetch = [&]
     {
       if (!other.joinable())
-        other = std::thread([&] { second = b.DoWork(); });
-      std::this_thread::sleep_for(20ms);
+        other = std::thread([&] { turns::Turn turn; second = b.DoWork(); });
+      turns::Wait(20ms);
       alone = alone && b.fetched.empty();
     };
     a.noPackage = fails ? "module.new" : "";
-    const bool first = a.DoWork();
+    bool first = false;
+    {
+      turns::Turn turn;
+      first = a.DoWork();
+    }
     other.join();
     installer.m_downloadJobs.clear();
     if (fails)
@@ -764,29 +846,117 @@ void together()
       check("two installations bring what both need once",
             alone && first && second && a.after.size() == 2 && b.after.size() == 1 && b.fetched.size() == 1);
   }
-  {
-    World w;
-    Prepare(w);
-    w.Offered(THIRD, {"plugin.a", 1, {{"plugin.b", 1}}});
-    w.Offered(THIRD, {"plugin.b", 1, {{"plugin.a", 1}}});
-    w.Start();
-    auto& installer = CAddonInstaller::GetInstance();
-    installer.m_downloadJobs.emplace("plugin.a", 1);
-    installer.m_downloadJobs.emplace("plugin.b", 2);
-    auto a = w.Job("plugin.a", THIRD), b = w.Job("plugin.b", THIRD);
-    const auto run = [&](CAddonInstallJob& job, const char* id)
+}
+
+void rings()
+{
+  // Add-ons that need each other, asked for at once: one of them brings all, and the others wait for it. Its
+  // package can be missing, or the user can take it back: then the next one brings them, or says why not.
+  enum class Way { ALL, MISSING, CANCELLED, ELSEWHERE };
+  for (const int ring : {2, 3})
+    for (const auto way : {Way::ALL, Way::MISSING, Way::CANCELLED, Way::ELSEWHERE})
     {
-      job.DoWork();
-      std::unique_lock lock(installer.m_critSection);
-      installer.m_downloadJobs.erase(id);
-    };
-    std::thread one([&] { run(a, "plugin.a"); }), two([&] { run(b, "plugin.b"); });
-    one.join();
-    two.join();
-    check("two that need each other don't wait for ever",
-          w.manager->m_installedAddons.contains("plugin.a") &&
-              w.manager->m_installedAddons.contains("plugin.b") && a.error.empty() && b.error.empty() &&
-              installer.m_downloadJobs.empty());
+      World w;
+      Prepare(w);
+      std::vector<std::string> ids;
+      for (int i = 0; i < ring; ++i)
+        ids.push_back("plugin.ring" + std::to_string(i));
+      for (int i = 0; i < ring; ++i)
+        for (const auto& repo : {THIRD, OTHER})
+          w.Offered(repo, {ids[i], 1, {{ids[(i + 1) % ring], 1}}});
+      w.Start();
+      auto& installer = CAddonInstaller::GetInstance();
+      std::vector<CAddonInstallJob> jobs;
+      std::vector<char> done(ring);
+      std::vector<std::thread> threads;
+      std::atomic<int> waiting{0}, fetching{0};
+      std::atomic<bool> fails{way == Way::MISSING || way == Way::CANCELLED};
+      const auto gaveWay = [&]
+      {
+        std::unique_lock lock(installer.m_critSection);
+        return std::ranges::count_if(installer.m_downloadJobs, [](const auto& job) { return job.second.gaveWay; });
+      };
+      for (int i = 0; i < ring; ++i)
+      {
+        installer.m_downloadJobs.emplace(ids[i], i + 1);
+        jobs.push_back(w.Job(ids[i], way == Way::ELSEWHERE && i ? OTHER : THIRD));
+      }
+      for (int i = 0; i < ring; ++i)
+        jobs[i].onFetch = [&, i]
+        {
+          // The first one goes on once all others have given way to it
+          if (fetching++)
+            return;
+          for (int n = 0; n < 400 && gaveWay() < ring - 1; ++n)
+            turns::Wait(5ms);
+          waiting = gaveWay();
+          if (fails && way == Way::MISSING)
+            jobs[i].noPackage = ids[i];
+          else if (fails)
+            jobs[i].cancelAt = 1;
+        };
+      for (int i = 0; i < ring; ++i)
+        threads.emplace_back(
+            [&, i]
+            {
+              turns::Turn turn;
+              done[i] = jobs[i].DoWork();
+              std::unique_lock lock(installer.m_critSection);
+              if (const auto job = installer.m_downloadJobs.find(ids[i]); job != installer.m_downloadJobs.end())
+                installer.RemoveJob(job);
+            });
+      for (auto& thread : threads)
+        thread.join();
+      const auto how = std::format(" ({} of them, {})", ring, static_cast<int>(way));
+      const int well = std::ranges::count(done, 1);
+      const int told = std::ranges::count_if(jobs, [](const auto& job) { return !job.error.empty(); });
+      size_t fetched = 0;
+      for (const auto& job : jobs)
+        fetched += job.fetched.size();
+      check("those that need each other wait for the one that brings them" + how,
+            waiting == ring - 1 && installer.m_downloadJobs.empty());
+      const bool brought = std::ranges::all_of(ids, [&](const auto& id) { return w.manager->m_installedAddons.contains(id); });
+      check("and all of them end, or say why not" + how, brought && well == (fails ? ring - 1 : ring) &&
+                                                          told == (way == Way::MISSING ? 1 : 0));
+      if (way == Way::ELSEWHERE) // each one from the repository that it was asked for from
+        check("the same version of another repository is not taken for it" + how,
+              std::ranges::all_of(ids, [&](const auto& id)
+                                  { return w.manager->m_installedAddons.at(id)->Origin() ==
+                                           (id == ids[0] ? "repository.third" : "repository.other"); }));
+      else
+        check("each one is brought once" + how, fetched == static_cast<size_t>(ring + (fails ? 1 : 0)));
+    }
+  {
+    // While one that gave way is brought by another installation, nobody else installs it, also if the user takes
+    // back what was asked for
+    auto& installer = CAddonInstaller::GetInstance();
+    using enum CAddonInstaller::Reservation;
+    auto& jobs = installer.m_downloadJobs;
+    for (const char* id : {"a", "b", "c", "d"})
+      jobs.emplace(id, 1);
+    bool good = installer.ReserveDependencies("a", {"b"}) == BUSY && installer.ReserveDependencies("b", {"a"}) == MUTUAL &&
+                !installer.TakeBack("b");
+    check("another one that needs them waits", installer.ReserveDependencies("d", {"a"}) == BUSY &&
+                                                    installer.ReserveDependencies("d", {"b", "a"}) == BUSY);
+    check("one that gives way is free for the others", good && installer.ReserveDependencies("c", {"b", "x"}) == DONE);
+    check("and not once it is taken", installer.ReserveDependencies("d", {"b"}) == BUSY &&
+                                          installer.ReserveDependencies("a", {"b"}) == BUSY && !installer.TakeBack("b"));
+    installer.RemoveJob(jobs.find("b"));
+    check("nor if it is taken back then", installer.ReserveDependencies("a", {"b"}) == BUSY && installer.TakeBack("b"));
+    installer.ReleaseDependencies({"b", "x"});
+    check("until that one ends", installer.ReserveDependencies("a", {"b"}) == DONE && !jobs.contains("x"));
+    jobs.clear();
+    for (const char* id : {"a", "b", "c"})
+      jobs.emplace(id, 1);
+    installer.ReserveDependencies("a", {"b"});
+    installer.ReserveDependencies("b", {"a"});
+    installer.ReserveDependencies("c", {"b"});
+    installer.RemoveJob(jobs.find("a"));
+    good = !installer.TakeBack("b");
+    installer.ReleaseDependencies({"b"});
+    check("it goes on when it is free and the other has ended", good && jobs.contains("b") && installer.TakeBack("b") &&
+                                                                     installer.ReserveDependencies("c", {"b"}) == BUSY);
+    jobs.clear();
   }
 }
 
@@ -877,16 +1047,34 @@ void leftovers()
   }
 }
 
-int main(int, char** argv)
+int main(int argc, char** argv)
 {
   CLog::print = getenv("INSTALL_LOG") != nullptr;
   World::base = fs::absolute(argv[0]).string() + ".worlds";
   fs::remove_all(World::base);
+  const auto end = []
+  {
+    fs::remove_all(World::base);
+    std::cout << "INSTALL " << (failures ? "FAILED" : "PASSED") << " (" << failures << " failed)\n";
+    return failures ? 1 : 0;
+  };
+  // Apart, as a change of the code can make them wait for ever, or fail in more ways than one.
+  if (argc > 1 && std::string_view(argv[1]) == "rings")
+  {
+    alarm(20);
+    rings();
+    return end();
+  }
   complete();
   missing();
   failing();
   ending(false);
   ending(true);
+  disk::journal = false;
+  disk::whole = disk::folders = 0;
+  ending(true);
+  check("the whole disk is synced there", disk::whole && !disk::folders);
+  disk::journal = true;
   cancel();
   inUse();
   provenance();
@@ -895,7 +1083,5 @@ int main(int, char** argv)
   together();
   order();
   leftovers();
-  fs::remove_all(World::base);
-  std::cout << "INSTALL " << (failures ? "FAILED" : "PASSED") << " (" << failures << " failed)\n";
-  return failures ? 1 : 0;
+  return end();
 }

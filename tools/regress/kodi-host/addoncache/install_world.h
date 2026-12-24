@@ -49,6 +49,7 @@ struct Steps
   bool power{false}; // it ends because the power does: what isn't synced is lost
   bool ended{false}; // nothing changes any more
   std::set<std::string> dirty; // files whose data isn't on the disk
+  std::set<std::string> written; // files whose data is, but not yet where it is
   std::string failed; // the step that has failed
   int profile{0};
 
@@ -59,9 +60,10 @@ struct Steps
     {
       ended = true;
       if (power)
-        for (const auto& name : dirty)
-          if (fs::is_regular_file(name))
-            fs::resize_file(name, 0);
+        for (const auto* lost : {&dirty, &written})
+          for (const auto& name : *lost)
+            if (fs::is_regular_file(name))
+              fs::resize_file(name, 0);
     }
     if (ended)
     {
@@ -78,10 +80,13 @@ struct Steps
   }
   void Moved(const std::string& from, const std::string& to)
   {
-    std::set<std::string> moved;
-    for (const auto& name : dirty)
-      moved.insert(name.starts_with(from + "/") ? to + name.substr(from.size()) : name);
-    dirty = std::move(moved);
+    for (auto* files : {&dirty, &written})
+    {
+      std::set<std::string> moved;
+      for (const auto& name : *files)
+        moved.insert(name.starts_with(from + "/") ? to + name.substr(from.size()) : name);
+      *files = std::move(moved);
+    }
   }
 };
 extern Steps steps;
