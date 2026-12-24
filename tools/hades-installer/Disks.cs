@@ -1148,7 +1148,20 @@ namespace Hades.Installer
                     // (one that was just plugged in is often being looked at by the antivirus: that passes)
                     if (attempt > 0) System.Threading.Thread.Sleep(500);
                     if (attempt == 4 && !take) break;
-                    if (attempt >= 4) dismounted |= DeviceIoControl(f.SafeFileHandle, FsctlDismountVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero);
+                    if (attempt >= 4 && DeviceIoControl(f.SafeFileHandle, FsctlDismountVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero))
+                    {
+                        // (what the programs have open stays with the volume that was let go, and so does this handle: the lock was refused
+                        // on it for as long as they kept theirs. Opened again, it is on a volume that nobody else has.)
+                        dismounted = true;
+                        f.Dispose();
+                        try { f = Open(@"\\.\Harddisk" + disk + "Partition" + p.Number, false); }
+                        catch (Win32Exception e)
+                        {
+                            error = e.NativeErrorCode;
+                            break;
+                        }
+                        pin.Owns(f.SafeFileHandle, p.Number);
+                    }
                     locked = DeviceIoControl(f.SafeFileHandle, FsctlLockVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero);
                     error = locked ? 0 : Marshal.GetLastWin32Error();
                     if (!locked && error != ErrorAccessDenied) break; // not "in use": waiting does not help
@@ -1156,7 +1169,7 @@ namespace Hades.Installer
                 Log.Line(name + (p.Letter != '\0' ? " (" + p.Letter + ":)" : "") + ", only to be read: locked " + locked + (locked ? "" : " (" + error + ")") +
                          (dismounted ? ", taken from what had it open" : ""));
                 if (locked) return f;
-                if (error == ErrorAccessDenied || p.Letter != '\0')
+                if (error == ErrorAccessDenied || dismounted || p.Letter != '\0')
                     throw new PartitionInUseException(L.T("Windows is using that drive. Close the File Explorer windows and the programs that have it open (if you " +
                                                           "have just plugged it in, wait half a minute) and try again. Nothing was written."));
             }
