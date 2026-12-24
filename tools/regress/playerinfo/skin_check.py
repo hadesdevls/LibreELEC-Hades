@@ -293,7 +293,9 @@ SAMPLES = {
     # {1} the factor "{:.2f}", at most 2.50: an area of 40 % of the picture) or why not (#54282 to #54291); a tuple is
     # a string whose {0}, {1} the code fills
     "hades.video.zoom": [("$ADDON[skin.estuary 54281]", "4096" + X + "1714 (2.39:1)", "2.50")] +
-                        ["$ADDON[skin.estuary %d]" % n for n in range(54282, 54292)],
+                        ["$ADDON[skin.estuary %d]" % n for n in range(54282, 54292)] +
+                        # (3.0: the shape of the user's screen, and native Dolby Vision in it: core)
+                        ["$LOCALIZE[%d]" % n for n in (66864, 66865, 66878, 66879, 66880)],
     # W LutLine(): the 3D LUT of the display (DisplayLut.h Line()): the name of its file where it is applied (at most
     # LINE_NAME, 32 characters: a longer one is cut in the middle; wide letters), or why not (Estuary #54814 to #54819)
     # (3.0: and after a name of at most 22 what else corrects the display, core #66847, and #66848)

@@ -166,6 +166,40 @@ context = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
 made = body(context, 'void CWinSystemGbmGLESContext::PictureByHandChanged(')
 need('m_profileMappingsChanged = true;' in made and 'm_handChanges.fetch_add(1' in made, 'a change does not make the picture again')
 need(context.count('BY_HAND::Into(') == 3, 'the shape is not given to the three mappings')
+# native Dolby Vision in the shape of the screen: where nothing of it is lost by itself, by the one rule in both renderers
+base = read('xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp')
+into = body(base, 'bool CBaseRenderer::IntoShape(')
+need('ACTIVEAREA::ForNative(' in into and 'known = ACTIVEAREA::WhyOf(found.why, nullptr) == ACTIVEAREA::Why::WHOLE;' in into,
+     'a film whose bars are not known yet is placed in the shape')
+place = body(base, 'void CBaseRenderer::ManageRenderArea()')
+need('m_shaped = shape && (!asItIs || (stereo_mode == 0 && IntoShape(inputFrameRatio)));' in place and
+     'if (!shape || !asItIs || stereo_mode != 0)\n    m_nativeFit =' in place,
+     'native Dolby Vision is placed in the shape with none set, or in 3D')
+painter = read('xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp')
+vaapi = read('xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp')
+need('  layer.fit = NativeFit();\n' in painter and '  layer.fit = NativeFit();\n' in vaapi,
+     'a renderer does not say where the film of native Dolby Vision is')
+need('dvbridge_render_own_size(geometry) || m_dvBridge->SourceScales(geometry)' in context,
+     'a film moved at its own size is not drawn as one that is where it comes')
+# ... and made smaller for it: off, for experts, and with nothing lowered where it does not keep up
+dv = xml.get('videoscreen.hadesscreendv')
+need(dv is not None and dv.get('type') == 'boolean' and dv.findtext('default') == 'false' and dv.findtext('level') == '3',
+     'native Dolby Vision made smaller is not off, or not for experts')
+need('!gfx.GetScreenShape().smaller  ? NativeFit::STAYS' in into and 'SmallerNotSmooth()             ? NativeFit::NOT_SMOOTH' in into,
+     'the renderer does not ask whether native Dolby Vision may be made smaller')
+need(read('xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp').count('SCREEN_SHAPE::NativeFit::SMALLER);') == 3,
+     'the filter of a film made smaller is not of it alone')
+level = body(context, 'int CWinSystemGbmGLESContext::DVStepLevel(')
+need('if (CDVFrameLoad::IsSmaller(format))\n    return 0;' in level, 'a film made smaller loses fidelity where it does not keep up')
+need('if (!m_dvSmaller.Found(format, step.why))' in body(context, 'void CWinSystemGbmGLESContext::DVStepReport('),
+     'what is found of a film made smaller is not told')
+need(context.count('CNativeFit::Ladder(') == 3, 'the frames of a film made smaller are not timed by their two rungs')
+# (what the window of the shape shows, "Back to normal" takes back: the edges by their list, and the others by their name)
+names = lambda text: set(re.findall(r'SETTING_VIDEOSCREEN_HADES[A-Z]+|\bEDGES\b|\bTYPED\b', text))
+back = body(dialog, 'void CGUIDialogHadesPicture::BackToNormal(')
+back = back[back.index('m_what == What::SCREEN'):back.index('m_what == What::COLOURS')]
+left = names(body(dialog, 'void CGUIDialogHadesPicture::InitializeScreen(')) - names(back)
+need(not left, f'"Back to normal" leaves something of the shape as it was: {sorted(left)}')
 
 # the words that the code asks for
 used = set()

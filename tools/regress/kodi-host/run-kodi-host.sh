@@ -262,7 +262,10 @@
 #   byhand    3.0: the picture by hand: what the settings say of a display kept for each one (byhand/display_values_test.cpp:
 #             DisplayValues.h), and in the source (byhand/by_hand_src.py) every setting of the film an integer that starts at 0,
 #             in the profiles, in the window of the player and in what the player information says was changed; a slider for
-#             each value of the display; a change that reaches the picture of now; every word in the strings of four languages
+#             each value of the display; a change that reaches the picture of now; every word in the strings of four languages;
+#             the shape of the user's screen, with native Dolby Vision in it where nothing of it is lost
+#             (byhand/screen_shape_test.cpp: ScreenShape.h, ActiveAreaZoom.h), or made smaller while the GPU keeps up
+#             (byhand/native_fit_test.cpp: NativeFit.h with DVStepDown.h)
 #   surface   1.3 (list point 89): the window's surface made again while Kodi runs (gbm_surface_test.cpp, with
 #             GBMUtils.cpp, DRMFramebuffer.h and the destroy callback of DRMUtils.cpp, against a GBM and a libdrm of
 #             the test that destroy every buffer with the EGL surface as Mesa and NVIDIA's egl-gbm do): the old
@@ -1385,6 +1388,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (3.0: the shape of the user's screen, and the film whole in it)
       screen_shape) $CXX ${WERR:-} $SAN -I $X $S/byhand/screen_shape_test.cpp \
                       $X/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp -o $D/t ;;
+      # (3.0: the film of native Dolby Vision made smaller for that shape, while the GPU keeps up)
+      native_fit) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/byhand/native_fit_test.cpp -o $D/t ;;
       content_type-old-rule) $CXX $SAN -DOLD_RULE -I $X $H/content_type_test.cpp -o $D/t ;;
       # (1.3: the primaries and the matrix of PQ or HLG that does not say them, utils/HdrColour.h; the rule before must
       # fail)
@@ -1880,7 +1885,7 @@ pass_re() {
     vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|hdr_type|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
     display_lut_loader|display_lut_loader-tsan|mmr_table_choice|conversion_way) echo '^PASSED$' ;;
     lut_src) echo '^LUT-SRC PASSED$' ;;
-    display_values|screen_shape) echo '^PASSED: 0 failed of ' ;;
+    display_values|screen_shape|native_fit) echo '^PASSED: 0 failed of ' ;;
     by_hand_src) echo '^BY-HAND-SRC PASSED$' ;;
     info_refresh_src) echo '^INFO-REFRESH-SRC PASSED$' ;;
     keymap_check) echo '^KEYMAP-CHECK PASSED$' ;;
@@ -3453,8 +3458,8 @@ stage_projector() {
 # 3.0: the picture by hand (what the bridge draws of it: tools/regress/dvbridge, stage hand)
 STAGES="$STAGES byhand"
 stage_byhand() {
-  check display_values by_hand_src screen_shape
-  mutants display_values by_hand_src screen_shape
+  check display_values by_hand_src screen_shape native_fit
+  mutants display_values by_hand_src screen_shape native_fit
   mutants_clean
 }
 # 1.3: the window's surface made again while Kodi runs (GBMUtils.cpp, DRMFramebuffer.h, DRMUtils.cpp)

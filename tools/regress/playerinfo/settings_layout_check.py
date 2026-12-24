@@ -163,7 +163,7 @@ L = {
         ('5', '66831', [('videoscreen.hadesscreenshape', 2), ('videoscreen.hadesscreenat', 2),
                          ('videoscreen.hadesedgetop', 2), ('videoscreen.hadesedgebottom', 2),
                          ('videoscreen.hadesedgeleft', 2), ('videoscreen.hadesedgeright', 2),
-                         ('videoscreen.hadesscreenadjust', 2)]),
+                         ('videoscreen.hadesscreendv', 3), ('videoscreen.hadesscreenadjust', 2)]),
     ],
     ('player', 'videoplayer'): [
         ('1', None, [('videoplayer.hadesmkveditions', 2)]),
