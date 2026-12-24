@@ -102,7 +102,18 @@ A phone can say why, and ask for a picture that any display can show: one that w
 
 ### A key for a phone that was never let in
 
-Since 3.0. A phone is let in at the TV, which is of no use when the TV shows nothing. For that there is a key for one phone, which you make on another computer and leave on the drive. *Hades in your browser* does not have to be on.
+Since 3.0. A phone is let in at the TV, which is of no use when the TV shows nothing. For that there is a key for one phone, which a computer makes and leaves on the drive, and which the phone reads as a code. *Hades in your browser* does not have to be on.
+
+**With the installer.** *Not tried on hardware yet.* The installers for Windows and for Linux make it, also on a disk inside the PC.
+
+1. Turn Hades off. Plug its USB drive into a computer and open the [installer](install.md) there. If Hades is on a disk inside the PC, start the other system of that PC and open it there.
+2. In *Tools*, choose the drive, then *The TV shows nothing* and *Make the code*.
+3. Read the code with the camera of the phone. The page that opens does not load yet, because Hades is not on: leave it open.
+4. Start Hades with that drive, wait two minutes, and load the page again in the phone. It says what is happening with the picture, and it has the button for the safe one. The first start of an installation needs five minutes.
+
+The page of the installer has the address of the code below it, for a phone that does not read it. If the drive already has a key that nobody used, the installer says so, and makes another one or removes it. A version before 3.0 does not know the key: the installer writes nothing on it and offers to update it first. In a terminal it is `phone-code` of the installer for Linux.
+
+**By hand,** without the installer:
 
 1. Turn the PC off, take the USB drive of Hades out and plug it into another computer. The drive shows as LIBREELEC.
 2. At its top, next to the folder `EFI`, make a text file named `hades-key.txt` with one line: `key=` and 22 letters and digits drawn at random (`-` and `_` are letters too). In Windows, this line in PowerShell writes one that is random; copy it whole into the file:
@@ -123,7 +134,7 @@ If the phone does not find that name, look for the address of the PC in the page
 
 - A file that cannot be used, because it has fewer letters or they repeat too much, is left there with the name `hades-key-not-read.txt`, and nobody gets in with it. The kernel log says it too (`hades-key: ...`).
 - The first start of an installation makes its storage again, so it leaves the file for the start after it. A start of the *Installer* entry does not take it either.
-- Windows does not show the boot partition of a system on a disk inside the PC, so there this way needs a computer that does, such as one started with Linux from a USB drive.
+- Windows does not show the boot partition of a system on a disk inside the PC, so by hand that needs a computer that does, such as one started with Linux from a USB drive. The installer does not need Windows to show it.
 - With the firewall set to Public nobody gets in, with a key or without it.
 - [Known limits](known-limits.md#hades-in-your-browser) says what a key does not protect from.
 

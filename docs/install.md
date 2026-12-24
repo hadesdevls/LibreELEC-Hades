@@ -33,6 +33,7 @@ It also does, as the installer for Windows does:
 - `--leave-ready` with `write` (since 3.0): asks you here for what the first start would ask on the TV ([below](#leave-it-ready));
 - `--films` and a number of GB with `write` (since 3.0): that much of a USB drive is for LibreELEC Hades, and the rest is [a space for films](#a-space-for-films);
 - `move` (since 3.0): LibreELEC Hades goes [to another disk](#move-to-another-disk) with everything it has;
+- `phone-code` (since 3.0): puts into a drive a code for one phone, which says why [the TV shows nothing](diagnostics.md#a-key-for-a-phone-that-was-never-let-in), and with `--remove` takes off one that nobody used;
 - `this-pc`, `check`, `copy-settings` and `diagnostics` (since 3.0): what you will have with the graphics card and the display of this PC; whether a drive with LibreELEC Hades is whole, and its speed; [a copy of its settings](#copy-the-settings); and a copy of the diagnostics that it saved. None of them writes anything to a drive;
 - `write` to a whole disk inside the PC that your Linux does not use (not the disk it starts from, nor one with anything mounted, a swap, LVM, RAID or an encrypted volume on it): it shows the model, serial number, size and partitions of the disk, and to confirm you type ERASE, a space and the last 4 characters of its serial number;
 - `forget`: this PC forgets a drive that it starts with Secure Boot without asking (the drive keeps everything on it);
@@ -83,6 +84,8 @@ A drive made so starts with Secure Boot turned off. For Secure Boot, use the ins
 2. **Choose "Run"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
 3. **Answer the first-run wizard** (only what you did not [leave ready](#leave-it-ready)): language, the name of the system, the network and the services. If you want to copy files to the system over the network, turn Samba on here; the wizard then shows the address, the user and the password that you need. SSH is a separate switch.
 4. **Tell LibreELEC Hades about your display.** *Your display* says what it found (the display, what it takes, a sound bar or receiver in between, the TV remote over HDMI-CEC) and asks only whether it is a projector (and how bright) and whether you want HDR videos as HDR or SDR. Going on without an answer changes nothing.
+
+**If the TV shows nothing,** your phone can say why, and ask for a picture that any TV shows. Open the installer on a computer, choose the drive in *Tools*, then *The TV shows nothing*, and read its code with the camera of the phone ([how](diagnostics.md#a-key-for-a-phone-that-was-never-let-in), since 3.0).
 
 <p align="center">
   <img alt="The boot menu of LibreELEC Hades: the eclipse on the right, and four entries with a line each: Run (recommended), Run (internal disks read-only), Live and Installer, with the wait of 5 seconds below them" src="images/boot-menu.png" width="760">
