@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:38:31 +0000
+Subject: [PATCH] [Hades][DVBridge] Fetch less to make a native picture larger
+
+A picture of Dolby Vision made larger for the 3840x2160 raster (1080p,
+a zoom) is scaled by the source transport in two passes for its columns
+and one for the rows of its chroma, and the packing makes the rows of
+its luma. The passes take any filter length: each pixel fetched four
+texels of weights and went through its six samples in a loop, and each
+row of the chroma fetched its own six, though two rows next to each
+other share at least five of them.
+
+Where no position of either axis reads more than six samples, and both
+axes are scaled, the same sums now come from fewer fetches:
+- the columns are kept in 16-bit integers, four rows of the luma to a
+  texel and two of the chroma: three texels hold the rows that a pixel
+  of the packing reads, in place of six, and the columns take half the
+  memory (12.4 MB in place of 24.9 for 1080p);
+- the two rows of chroma of a texel read their rows once for both;
+- the weights are laid out for those texels, and what a position reads
+  beyond the edge of the picture is in the weight of the sample at the
+  edge, so nothing is clamped.
+For 1080p that is about 108 million texel fetches a picture in place of
+194 million.
+
+Every other picture is drawn by the passes of before, unchanged: one
+made smaller, one with an axis that is not scaled, one whose luma
+something else than the packing reads (menus over it), columns beyond 16
+bits, and a GPU that cannot make the new passes, which the log says.
+
+The integers are the same: 32 pictures (two of 1080p whole, zoomed, off
+the grid, moved, four times as large, squeezed and not scaled, and three
+of 2160p zoomed; TV-led and Low-Latency) come out byte for byte as
+before. On Mesa's software OpenGL ES a 1080p picture takes 518 ms of
+processor time in place of 917. Not measured on a graphics card.
+---
+ tools/dvbridge/dvbridge_source.c | 305 +++++++++++++++++++++++++++++--
+ 1 file changed, 286 insertions(+), 19 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index ebb5082f55bd953bdac8a37a661f36eddef42a33..88ac532e6697aebb5955767145b7a01ab1d36978 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -581,12 +581,89 @@ static const char SCALE_CHROMA_ROWS[] =
+     "    color = uvec4(c0, c1);\n"
+     "}\n";
+ 
++/* Hades: 1s, 3s and the packing of the luma's rows (4) for a picture made larger, where no position of an axis reads
++ * more than SCALE_FEW samples: the same integer sums from fewer fetches. The columns are kept in integers of 16 bits,
++ * four rows of the luma to a texel (two of the chroma, Cb and Cr of each), so that the six rows that a pixel reads
++ * are three texels in place of six; the two rows of chroma that a texel of 3s holds read theirs once for both. The
++ * tables (few_tables()) hold weights for the samples as the texels hold them, two of 16 bits to an integer where they
++ * are nine or sixteen, 0 for those that a position does not read; and what a position reads beyond the edge of the
++ * picture, which is the sample at the edge, is in the weight of that one, so that nothing is clamped here. */
++#define SCALE_FEW 6
++#define FEW_HEAD                                                                                  \
++    "#version 300 es\n"                                                                           \
++    "precision highp float;\n"                                                                    \
++    "precision highp int;\n"
++#define FEW_HALVES                                                                                \
++    "int lo(int v) { return (v << 16) >> 16; }\n"                                                 \
++    "int hi(int v) { return v >> 16; }\n"
++/* a table of columns: first, w0, w1, w2 / w3, w4, w5, 0 */
++#define FEW_COLUMNS(CODES)                                                                        \
++    FEW_HEAD                                                                                      \
++    "uniform highp sampler2D plane;\n"                                                            \
++    "uniform highp isampler2D table;\n"                                                           \
++    "uniform float code_scale;\n"                                                                 \
++    "uniform int last_line;\n"                                                                    \
++    CODES                                                                                         \
++    "out ivec4 color;\n"                                                                          \
++    "void main()\n"                                                                               \
++    "{\n"                                                                                         \
++    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"                                                     \
++    "    ivec4 a = texelFetch(table, ivec2(0, p.x), 0), b = texelFetch(table, ivec2(1, p.x), 0);\n" \
++    "    ivec4 acc = a.y * codes(a.x, p.y) + a.z * codes(a.x + 1, p.y) +\n"                       \
++    "                a.w * codes(a.x + 2, p.y) + b.x * codes(a.x + 3, p.y) +\n"                   \
++    "                b.y * codes(a.x + 4, p.y) + b.z * codes(a.x + 5, p.y);\n"                    \
++    "    color = (acc + (1 << 11)) >> 12;\n" /* 14 - DVBRIDGE_SOURCE_FRAC_BITS */                 \
++    "}\n"
++static const char FEW_LUMA_COLUMNS[] = FEW_COLUMNS(
++    "uniform int guard;\n" /* as in 1s */
++    "uniform float code_top;\n"
++    "ivec4 codes(int x, int y)\n"
++    "{\n"
++    "    ivec4 r = min(4 * y + ivec4(0, 1, 2, 3), last_line);\n"
++    "    vec4 c = code_scale * vec4(texelFetch(plane, ivec2(x, r.x), 0).r, texelFetch(plane, ivec2(x, r.y), 0).r,\n"
++    "                               texelFetch(plane, ivec2(x, r.z), 0).r, texelFetch(plane, ivec2(x, r.w), 0).r);\n"
++    "    if (guard != 0)\n"
++    "        c = mix(vec4(0.0), min(c, code_top), greaterThan(c, vec4(0.0)));\n"
++    "    return ivec4(floor(c + 0.5));\n"
++    "}\n");
++static const char FEW_CHROMA_COLUMNS[] = FEW_COLUMNS(
++    "ivec4 codes(int x, int y)\n"
++    "{\n"
++    "    vec4 c = vec4(texelFetch(plane, ivec2(x, 2 * y), 0).rg,\n"
++    "                  texelFetch(plane, ivec2(x, min(2 * y + 1, last_line)), 0).rg);\n"
++    "    return ivec4(floor(c * code_scale + 0.5));\n"
++    "}\n");
++/* a table of chroma rows, for the rows 2 i and 2 i + 1: the first texel of the columns / the weights of the first of
++ * those rows for the eight rows from it, two to an integer / those of the second */
++static const char FEW_CHROMA_ROWS[] =
++    FEW_HEAD
++    "uniform highp isampler2D columns;\n"
++    "uniform highp isampler2D table;\n"
++    "uniform int last_texel, code_max;\n"
++    "out uvec4 color;\n"
++    FEW_HALVES
++    "void main()\n"
++    "{\n"
++    "    ivec2 q = ivec2(gl_FragCoord.xy);\n"
++    "    int r = texelFetch(table, ivec2(0, q.y), 0).x;\n"
++    "    ivec4 a = texelFetch(table, ivec2(1, q.y), 0), b = texelFetch(table, ivec2(2, q.y), 0);\n"
++    "    ivec4 s = texelFetch(columns, ivec2(q.x, r), 0), t = texelFetch(columns, ivec2(q.x, r + 1), 0);\n"
++    "    ivec4 u = texelFetch(columns, ivec2(q.x, r + 2), 0);\n"
++    "    ivec4 v = texelFetch(columns, ivec2(q.x, min(r + 3, last_texel)), 0);\n"
++    "    ivec4 acc = ivec4(lo(a.x) * s.xy + hi(a.x) * s.zw + lo(a.y) * t.xy + hi(a.y) * t.zw +\n"
++    "                      lo(a.z) * u.xy + hi(a.z) * u.zw + lo(a.w) * v.xy + hi(a.w) * v.zw,\n"
++    "                      lo(b.x) * s.xy + hi(b.x) * s.zw + lo(b.y) * t.xy + hi(b.y) * t.zw +\n"
++    "                      lo(b.z) * u.xy + hi(b.z) * u.zw + lo(b.w) * v.xy + hi(b.w) * v.zw);\n"
++    "    color = uvec4(clamp((acc + (1 << 15)) >> 16, 0, code_max));\n"
++    "}\n";
++
+ /* Hades: where a pixel is, for passes 3 and 4 in all their forms, and the chroma of its pair (without quad
+  * operations) */
+-#define PLACE                                                                                     \
++#define PLACE PLACE_FROM("sampler2D")
++#define PLACE_FROM(SAMPLER)                                                                       \
+     "precision highp float;\n"                                                                    \
+     "precision highp int;\n"                                                                      \
+-    "uniform highp sampler2D luma_plane;\n"                                                       \
++    "uniform highp " SAMPLER " luma_plane;\n"                                                     \
+     "uniform highp usampler2D chroma_rows;\n" /* pass 2: rows 2 i (rg) and 2 i + 1 (ba) at row i */ \
+     "uniform ivec4 picture_rect;\n" /* x, y, width, height on the raster */                       \
+     "uniform ivec4 active_rect;\n"  /* x0, y0, x1, y1 of the active picture */                    \
+@@ -1067,9 +1144,10 @@ static const char PACK[] =
+ /* Hades: 4 of a picture with nothing drawn over it that makes its own luma (dvbridge_source_pack_own()): LUMA
+  * defines own_luma(q), the 12-bit code of the picture's luma at its sample q, from luma_plane and what it declares.
+  * The luma was written by a pass over the whole picture, and read once a pixel by pass 4 alone. */
+-#define PACK_OWN(LUMA)                                                                            \
++#define PACK_OWN(LUMA) PACK_OWN_FROM("sampler2D", LUMA)
++#define PACK_OWN_FROM(SAMPLER, LUMA)                                                              \
+     "#version 300 es\n"                                                                           \
+-    PLACE                                                                                         \
++    PLACE_FROM(SAMPLER)                                                                           \
+     PAIR_CHROMA                                                                                   \
+     LUMA                                                                                          \
+     "uniform uvec4 metadata_words[128];\n"                                                        \
+@@ -1142,6 +1220,21 @@ static const char PACK_ROWS[] = PACK_OWN(
+     "        acc += w[i] * int(texelFetch(luma_plane, ivec2(q.x, clamp(first + i, 0, last_row)), 0).r);\n"
+     "    return clamp((acc + (1 << 15)) >> 16, 0, code_max);\n"
+     "}\n");
++/* ... from those of FEW_LUMA_COLUMNS. A table of luma rows: the first texel of the columns, then the weights of the
++ * nine rows from it, two to an integer */
++static const char PACK_ROWS_FEW[] = PACK_OWN_FROM("isampler2D",
++    "uniform highp isampler2D table;\n"
++    "uniform int last_texel, code_max;\n"
++    FEW_HALVES
++    "int own_luma(ivec2 q)\n"
++    "{\n"
++    "    ivec4 a = texelFetch(table, ivec2(0, q.y), 0), b = texelFetch(table, ivec2(1, q.y), 0);\n"
++    "    ivec4 s = texelFetch(luma_plane, ivec2(q.x, a.x), 0), t = texelFetch(luma_plane, ivec2(q.x, a.x + 1), 0);\n"
++    "    int u = texelFetch(luma_plane, ivec2(q.x, min(a.x + 2, last_texel)), 0).r;\n"
++    "    int acc = lo(a.y) * s.x + hi(a.y) * s.y + lo(a.z) * s.z + hi(a.z) * s.w +\n"
++    "              lo(a.w) * t.x + hi(a.w) * t.y + lo(b.x) * t.z + hi(b.x) * t.w + lo(b.y) * u;\n"
++    "    return clamp((acc + (1 << 15)) >> 16, 0, code_max);\n"
++    "}\n");
+ 
+ /* Hades: 4 with Kodi's GUI read in place (dvbridge_source_gui_in_place()). What CompositeGui()
+  * would composite over the picture of pass 3 is composited here, at each pixel, with the arithmetic
+@@ -2297,6 +2390,20 @@ struct dvbridge_source_packer {
+     float scale_of[18];
+     int *table_data;
+     struct texture luma_columns, chroma_columns, scaled_luma;
++    /* Hades: the same for a picture made larger that packs its own luma (FEW_LUMA_COLUMNS and those after it): the
++     * programs, all four or none (then the ones above draw it), with their uniforms; the tables; whether those of
++     * the last picture are such (few), and whether its luma was left in these columns (few_left) */
++    GLuint few_program[4]; /* the columns of the luma and of the chroma, the rows of the chroma, the packing */
++    struct {
++        GLint plane, table, code_scale, last_line, guard, code_top;
++    } few_cols[2];
++    struct {
++        GLint columns, table, last_texel, code_max;
++    } few_rows;
++    GLuint few_table[4];
++    int few_table_rows[4];
++    bool few, few_left;
++    struct texture few_luma, few_chroma;
+     /* Hades: pass 4 that makes its own luma (PACK_CODES, PACK_LAYER, PACK_ROWS; all three or none, and none after a
+      * pack so failed on this GPU): its programs, their uniforms and those of each; and of a picture that is scaled,
+      * whether the next one leaves its luma (leave_luma) and the rows of the columns that the last one left so
+@@ -2304,13 +2411,13 @@ struct dvbridge_source_packer {
+     GLuint own[3];
+     struct own_uniforms {
+         GLint luma, chroma, picture, active, black, words, count, flip, lift, bright;
+-    } ou[3];
++    } ou[4]; /* (3: from the columns of a picture made larger, few_program[3]) */
+     struct {
+         GLint table, base_scale, base_max, layer, layer_last, layer_linear, table_last;
+     } own_codes[2];
+     struct {
+         GLint table, last_row, code_max;
+-    } own_rows;
++    } own_rows, few_own;
+     bool own_failed, leave_luma;
+     int luma_left;
+     /* Hades: the GUI cache (dvbridge_source_gui_cache()): asked for, its programs made (none of them
+@@ -2729,6 +2836,29 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+             fprintf(stderr, "DV source transport: the packing that makes its own luma could not be made; the luma "
+                             "is drawn in a pass of its own, as before\n");
+         }
++        /* Hades: ... and the passes of a picture made larger, which leave the luma to that packing: all or none */
++        if (made && p->scale_columns) {
++            static const char *const few[4] = {FEW_LUMA_COLUMNS, FEW_CHROMA_COLUMNS, FEW_CHROMA_ROWS, PACK_ROWS_FEW};
++            static const char *const cols[] = {"plane", "table", "code_scale", "last_line", "guard", "code_top"};
++            static const char *const rows[] = {"columns", "table", "last_texel", "code_max"};
++            static const char *const last[] = {"table", "last_texel", "code_max"};
++            _Static_assert(sizeof(p->few_cols[0]) == COUNT(cols) * sizeof(GLint), "scale uniforms");
++            _Static_assert(sizeof(p->few_rows) == COUNT(rows) * sizeof(GLint), "scale uniforms");
++            for (int i = 0; i < 4 && made; ++i)
++                made = (p->few_program[i] = link(few[i])) != 0;
++            if (!made || !locate(p->few_program[0], &p->few_cols[0].plane, cols, COUNT(cols)) ||
++                !locate(p->few_program[1], &p->few_cols[1].plane, cols, 4) ||
++                !locate(p->few_program[2], &p->few_rows.columns, rows, COUNT(rows)) ||
++                !locate(p->few_program[3], &p->ou[3].luma, own, COUNT(own)) ||
++                !locate(p->few_program[3], &p->few_own.table, last, COUNT(last))) {
++                for (int i = 0; i < 4; ++i) {
++                    glDeleteProgram(p->few_program[i]);
++                    p->few_program[i] = 0;
++                }
++                fprintf(stderr, "DV source transport: the passes of a picture made larger that fetch less could not "
++                                "be made; it is scaled by those that take any size, as before\n");
++            }
++        }
+     }
+     /* Hades: the programs of the GUI cache, all of them or none (then it is not made: as before) */
+     {
+@@ -2921,6 +3051,11 @@ void dvbridge_source_packer_destroy(struct dvbridge_source_packer *p)
+     /* Hades: those of a scaled picture */
+     texture_destroy(&p->luma_columns);
+     texture_destroy(&p->chroma_columns);
++    texture_destroy(&p->few_luma);
++    texture_destroy(&p->few_chroma);
++    glDeleteTextures(4, p->few_table);
++    for (int i = 0; i < 4; ++i)
++        glDeleteProgram(p->few_program[i]);
+     texture_destroy(&p->scaled_luma);
+     /* Hades: those of the GUI cache */
+     {
+@@ -3243,6 +3378,100 @@ static double table_gain(const int *table, int n)
+     return most;
+ }
+ 
++/* Hades: the samples that an entry of a table reads (at most SCALE_FEW, of n) as weights of the SCALE_FEW from *first
++ * on, all within the picture: what is read beyond its edge is the sample at the edge */
++static bool few_entry(const int *e, int n, int *first, int w[SCALE_FEW])
++{
++    if (e[1] > SCALE_FEW || n < SCALE_FEW)
++        return false;
++    *first = e[0] < 0 ? 0 : e[0] > n - SCALE_FEW ? n - SCALE_FEW : e[0];
++    memset(w, 0, SCALE_FEW * sizeof(*w));
++    for (int i = 0; i < e[1]; ++i) {
++        const int at = e[0] + i < 0 ? 0 : e[0] + i > n - 1 ? n - 1 : e[0] + i;
++        w[at - *first] += e[2 + i];
++    }
++    for (int i = 0; i < SCALE_FEW; ++i)
++        if (w[i] < INT16_MIN || w[i] > INT16_MAX)
++            return false;
++    return true;
++}
++
++/* Hades: weight w of sample at, two of them to an integer from out on */
++static void few_half(int *out, int at, int w)
++{
++    out[at >> 1] |= (int)((unsigned)(w & 0xFFFF) << (at & 1 ? 16 : 0));
++}
++
++/* Hades: the tables t of a scaled picture (columns and rows of the luma, of the chroma; n positions over in samples)
++ * as FEW_LUMA_COLUMNS and those after it read them; p->few: whether they are made. Not where a position of one of them
++ * reads more samples than they take, nor where an axis is not scaled (one sample a position, which 1s and 3s read
++ * once), nor where the columns would not fit 16 bits (most: the largest that they hold): 1s and 3s draw that picture,
++ * and where a table cannot be uploaded. The pixel store is as scale_tables() has it */
++static void few_tables(struct dvbridge_source_packer *p, int *const t[4], const int n[4], const int in[4],
++                       double most)
++{
++    p->few = false;
++    if (!p->few_program[0] || most > INT16_MAX)
++        return;
++    for (int i = 0; i < 4; ++i) {
++        int taps = 0;
++        for (int o = 0; o < n[i]; ++o)
++            if (t[i][(size_t)o * DVBRIDGE_SOURCE_ENTRY + 1] > taps)
++                taps = t[i][(size_t)o * DVBRIDGE_SOURCE_ENTRY + 1];
++        if (taps < 2 || taps > SCALE_FEW)
++            return;
++    }
++    int *const made = calloc((size_t)3840 * 12, sizeof(*made));
++    if (!made)
++        return;
++    bool ok = true;
++    for (int i = 0; i < 4 && ok; ++i) {
++        const bool pairs = i == 3;
++        const int wide = pairs ? 3 : 2, rows = pairs ? (n[i] + 1) / 2 : n[i];
++        memset(made, 0, (size_t)rows * wide * 4 * sizeof(*made));
++        for (int o = 0; o < n[i] && ok; ++o) {
++            const int *e = t[i] + (size_t)o * DVBRIDGE_SOURCE_ENTRY;
++            int *out = made + (size_t)(pairs ? o >> 1 : o) * wide * 4, first, w[SCALE_FEW];
++            ok = few_entry(e, in[i], &first, w);
++            if (!ok)
++                break;
++            if (i == 1) { /* the rows of the luma, four to a texel */
++                out[0] = first >> 2;
++                for (int k = 0; k < SCALE_FEW; ++k)
++                    few_half(out + 1, (first & 3) + k, w[k]);
++            } else if (pairs) { /* those of the chroma, two to a texel, for two rows (the second starts no earlier) */
++                if (!(o & 1))
++                    out[0] = first >> 1;
++                const int from = first - 2 * out[0];
++                ok = from >= 0 && from <= 8 - SCALE_FEW;
++                for (int k = 0; k < SCALE_FEW && ok; ++k)
++                    few_half(out + (o & 1 ? 8 : 4), from + k, w[k]);
++            } else {
++                out[0] = first;
++                memcpy(out + 1, w, sizeof(w));
++            }
++        }
++        if (!ok)
++            break;
++        if (!p->few_table[i] || p->few_table_rows[i] != rows) {
++            glDeleteTextures(1, &p->few_table[i]);
++            glGenTextures(1, &p->few_table[i]);
++            glBindTexture(GL_TEXTURE_2D, p->few_table[i]);
++            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32I, wide, rows);
++            p->few_table_rows[i] = rows;
++        }
++        glBindTexture(GL_TEXTURE_2D, p->few_table[i]);
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, wide, rows, GL_RGBA_INTEGER, GL_INT, made);
++        if (glGetError() != GL_NO_ERROR) {
++            dvbridge_gl_drain_errors();
++            p->few_table_rows[i] = 0;
++            ok = false;
++        }
++    }
++    free(made);
++    p->few = ok;
++}
++
+ /* Hades: the tables of a scaled picture, made where they are not those of the last one; the luma's from
+  * drawn where it is given (the part v of the picture at drawn->rect of it) */
+ static bool scale_tables(struct dvbridge_source_packer *p,
+@@ -3286,6 +3515,7 @@ static bool scale_tables(struct dvbridge_source_packer *p,
+         return false;
+     /* the sums stay within 31 bits: of the columns over codes, and of the rows over the columns
+      * (2 fractional bits) */
++    double most = 0.0;
+     for (int k = 0; k < 2; ++k) {
+         const double cols = table_gain(t[k ? 2 : 0], n[k ? 2 : 0]);
+         const double rows = table_gain(t[k ? 3 : 1], n[k ? 3 : 1]);
+@@ -3293,6 +3523,7 @@ static bool scale_tables(struct dvbridge_source_packer *p,
+                                                              DVBRIDGE_SOURCE_FRAC_BITS)) + 1.0;
+         if (params->code_max * cols >= 2147483647.0 || rows * read >= 2147483647.0)
+             return false;
++        most = fmax(most, read);
+     }
+     /* (the pixel store as it is by default, from no buffer, for the uploads; then as it was) */
+     GLint unpack_buffer = 0, row_length = 0, skip_rows = 0, skip_pixels = 0;
+@@ -3321,6 +3552,9 @@ static bool scale_tables(struct dvbridge_source_packer *p,
+         if (!ok)
+             p->table_rows[i] = 0;
+     }
++    const int in[4] = {drawn ? drawn->width : sw, drawn ? drawn->height : sh, (sw + 1) / 2, (sh + 1) / 2};
++    if (ok)
++        few_tables(p, t, n, in, most);
+     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack_buffer);
+     glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
+     glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
+@@ -3392,7 +3626,27 @@ bool dvbridge_source_scale_from(struct dvbridge_source_packer *p,
+      * Hades: the luma's from the drawn one where it is given (width x its rows), through the guard */
+     const float code_scale = (float)(1 << params->bits);
+     const int lw = drawn ? drawn->width : sw, lh = drawn ? drawn->height : sh;
+-    for (int k = 0; k < 2; ++k) {
++    /* Hades: a picture made larger whose luma the packing makes: the passes that fetch less */
++    const bool few = leave && p->few;
++    for (int k = 0; k < 2 && few; ++k) {
++        const int lines = k ? sch : lh;
++        if (!target(k ? &p->few_chroma : &p->few_luma, GL_RGBA16I, k ? width / 2 : width,
++                    k ? (lines + 1) / 2 : (lines + 3) / 4))
++            return end(&state, false);
++        glUseProgram(p->few_program[k]);
++        bind(p, 0, k ? chroma : drawn ? drawn->texture : luma);
++        bind(p, 1, p->few_table[k ? 2 : 0]);
++        glUniform1i(p->few_cols[k].plane, 0);
++        glUniform1i(p->few_cols[k].table, 1);
++        glUniform1f(p->few_cols[k].code_scale, code_scale);
++        glUniform1i(p->few_cols[k].last_line, lines - 1);
++        if (!k) {
++            glUniform1i(p->few_cols[k].guard, drawn ? 1 : 0);
++            glUniform1f(p->few_cols[k].code_top, (float)params->code_max);
++        }
++        glDrawArrays(GL_TRIANGLES, 0, 3);
++    }
++    for (int k = 0; k < 2 && !few; ++k) {
+         struct texture *into = k ? &p->chroma_columns : &p->luma_columns;
+         if (!target(into, k ? GL_RG32F : GL_R32F, k ? width / 2 : width, k ? sch : lh))
+             return end(&state, false);
+@@ -3424,14 +3678,21 @@ bool dvbridge_source_scale_from(struct dvbridge_source_packer *p,
+     /* 3s: the rows of 4:2:2 chroma, two to a texel as pass 2 makes them */
+     if (!target(&p->chroma, GL_RGBA16UI, width / 2, (height + 1) / 2))
+         return end(&state, false);
+-    glUseProgram(p->scale_chroma_rows);
+-    bind(p, 0, p->chroma_columns.texture);
+-    bind(p, 1, p->tables[3]);
+-    glUniform1i(p->sc_chroma.columns, 0);
+-    glUniform1i(p->sc_chroma.table, 1);
+-    glUniform1i(p->sc_chroma.last_row, sch - 1);
+-    glUniform1i(p->sc_chroma.code_max, params->code_max);
+-    glUniform1i(p->sc_chroma.rows, height);
++    glUseProgram(few ? p->few_program[2] : p->scale_chroma_rows);
++    bind(p, 0, few ? p->few_chroma.texture : p->chroma_columns.texture);
++    bind(p, 1, few ? p->few_table[3] : p->tables[3]);
++    if (few) {
++        glUniform1i(p->few_rows.columns, 0);
++        glUniform1i(p->few_rows.table, 1);
++        glUniform1i(p->few_rows.last_texel, (sch - 1) >> 1);
++        glUniform1i(p->few_rows.code_max, params->code_max);
++    } else {
++        glUniform1i(p->sc_chroma.columns, 0);
++        glUniform1i(p->sc_chroma.table, 1);
++        glUniform1i(p->sc_chroma.last_row, sch - 1);
++        glUniform1i(p->sc_chroma.code_max, params->code_max);
++        glUniform1i(p->sc_chroma.rows, height);
++    }
+     glDrawArrays(GL_TRIANGLES, 0, 3);
+     const bool ok = end(&state, true);
+     if (ok) {
+@@ -3439,8 +3700,9 @@ bool dvbridge_source_scale_from(struct dvbridge_source_packer *p,
+                             (int)margins[2], (int)margins[3]};
+         memcpy(p->rows_of, key, sizeof(key));
+         p->rows_made = true;
+-        *scaled_luma = leave ? p->luma_columns.texture : p->scaled_luma.texture;
++        *scaled_luma = few ? p->few_luma.texture : leave ? p->luma_columns.texture : p->scaled_luma.texture;
+         p->luma_left = leave ? lh : 0;
++        p->few_left = few;
+     }
+     return ok;
+ }
+@@ -4405,15 +4667,15 @@ bool dvbridge_source_pack_own(struct dvbridge_source_packer *p, const struct dvb
+         !packets || !count || count > 16 || !rows_of(p, width, height, x, y, margins) ||
+         (codes ? !codes->base || !codes->table : !p->luma_left))
+         return false;
+-    const int form = !codes ? 2 : codes->layer ? 1 : 0;
++    const int form = !codes ? p->few_left ? 3 : 2 : codes->layer ? 1 : 0;
+     const struct own_uniforms *u = &p->ou[form];
+     struct dvbridge_gl_state state;
+     begin(p, &state);
+     if (!transport_target(framebuffer))
+         return end(&state, false);
+     glViewport(0, 0, 3840, 2160);
+-    glUseProgram(p->own[form]);
+-    bind(p, 0, codes ? codes->base : p->luma_columns.texture);
++    glUseProgram(form == 3 ? p->few_program[3] : p->own[form]);
++    bind(p, 0, codes ? codes->base : form == 3 ? p->few_luma.texture : p->luma_columns.texture);
+     bind(p, 1, p->rows_ipt ? p->ipt_rows.texture : p->chroma.texture);
+     glUniform1i(u->luma, 0);
+     glUniform1i(u->chroma, 1);
+@@ -4432,6 +4694,11 @@ bool dvbridge_source_pack_own(struct dvbridge_source_packer *p, const struct dvb
+             glUniform1i(p->own_codes[1].layer_linear, codes->layer_linear);
+             glUniform1i(p->own_codes[1].table_last, codes->table_last);
+         }
++    } else if (form == 3) {
++        bind(p, 2, p->few_table[1]);
++        glUniform1i(p->few_own.table, 2);
++        glUniform1i(p->few_own.last_row, (p->luma_left - 1) >> 2);
++        glUniform1i(p->few_own.code_max, params->code_max);
+     } else {
+         bind(p, 2, p->tables[1]);
+         glUniform1i(p->own_rows.table, 2);
