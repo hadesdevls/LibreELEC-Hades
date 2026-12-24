@@ -249,7 +249,9 @@ need(all(x in GL for x in ('glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<G
 need('DialogModalityType::MODELESS' in body(DLG, 'CGUIDialogHadesScopes::CGUIDialogHadesScopes()'),
      'the dialog is modeless: the keys of the player keep working')
 allowed = body(DLG, 'bool CGUIDialogHadesScopes::Allowed()')
-need(all(x in allowed for x in ('GetBool(SETTING)', 'IsPlayingVideo()', '== WINDOW_FULLSCREEN_VIDEO')),
+over = body(DLG, 'bool CGUIDialogHadesScopes::OverVideo()')
+need('GetBool(SETTING)' in allowed and 'return OverVideo();' in allowed and
+     all(x in over for x in ('IsPlayingVideo()', '== WINDOW_FULLSCREEN_VIDEO')),
      'the dialog only with the setting on, over a video that plays full screen')
 need('static constexpr const char* SETTING = "videoplayer.hadesscopes";' in read('xbmc/dialogs/GUIDialogHadesScopes.h'),
      'the dialog reads the setting')
@@ -265,8 +267,12 @@ need('HADES_SCOPES::Open(' in body(DLG, 'void CGUIDialogHadesScopes::OnInitWindo
      'HADES_SCOPES::Close();' in body(DLG, 'void CGUIDialogHadesScopes::OnDeinitWindow('),
      'the measures open and close with the dialog')
 need('if (!dialog || !Allowed())\n    return;' in body(DLG, 'void CGUIDialogHadesScopes::Select(View view)') and
-     'Select(View::KEEP);' in body(DLG, 'void CGUIDialogHadesScopes::Toggle()'),
+     'CHadesPanelActions::Analyser();' in body(DLG, 'void CGUIDialogHadesScopes::Toggle()'),
      'the key opens the dialog only where it is allowed')
+analyser = body(read('xbmc/dialogs/HadesPanelActions.cpp'), 'void CHadesPanelActions::Analyser()')
+need(re.search(r'!CGUIDialogHadesScopes::OverVideo\(\)\)\n\s+return;.*ShowAndGetInput\(.*CheckSettingLevelLock\(.*'
+               r'CGUIDialogHadesScopes::Ask\(\);.*SetBool\(.*CGUIDialogHadesScopes::Select\(CGUIDialogHadesScopes::View::KEEP\);', analyser, re.S) is not None,
+     '... and where its setting is off it asks, over a video, whether to turn it on')
 # (3.0) a window that is not modal is given no key by Kodi: the full screen video gives it those that are its own
 taken = body(DLG, 'bool CGUIDialogHadesScopes::OnPlayerAction(const CAction& action)')
 need(0 <= taken.find('dialog->m_closing)\n    return false;') < taken.find('player->IsInMenu()') <
@@ -330,9 +336,9 @@ need(glob is not None and '<v mod="shift">' not in glob.group(0), 'Shift+V not t
 osd = read('addons/skin.estuary/xml/VideoOSD.xml')
 b = re.search(r'<control type="radiobutton" id="70057">.*?</control>', osd, re.S)
 need(b is not None and '<onclick>PlayerControl(HadesScopes)</onclick>' in b.group(0) and
-     '<visible>System.GetBool(videoplayer.hadesscopes)</visible>' in b.group(0) and
+     '<visible>' not in b.group(0) and
      'osd/fullscreen/buttons/scopes.png' in b.group(0),
-     'the button of the video OSD of Estuary, only where the setting is on')
+     'the button of the video OSD of Estuary, always: where the setting is off it asks')
 taken = 0
 for top, _, files in os.walk(os.path.join(K, 'addons/skin.estuary/xml')):
     for f in files:

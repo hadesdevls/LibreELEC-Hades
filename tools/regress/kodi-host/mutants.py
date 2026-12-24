@@ -8783,8 +8783,18 @@ MUTANTS = [
     m('scopes-asked-and-not-opened', 'xbmc/dialogs/GUIDialogHadesScopes.cpp',
       [('  if (!dialog->IsDialogRunning())\n    m_asked = false;\n', '')], {'scopeactions': 3}),
     m('scopes-asked-over-the-information', 'xbmc/dialogs/HadesPanelActions.cpp',
-      [('      information->Close();\n  CGUIDialogHadesScopes::Ask();',
-        '      break;\n  CGUIDialogHadesScopes::Ask();')], {'scopeactions': 2}),
+      [('      information->Close();\n  const auto settings = Settings();\n  const auto setting =',
+        '      break;\n  const auto settings = Settings();\n  const auto setting =')], {'scopeactions': 2}),
+    # (3.0) with its setting off, the key and the buttons ask whether to turn it on
+    m('scopes-on-without-asking', 'xbmc/dialogs/HadesPanelActions.cpp',
+      [('    if (!CGUIDialogYesNo::ShowAndGetInput(CVariant{CGUIUtils::GetHadesString(60750, 60750)},\n'
+        '                                          CVariant{67441}))\n      return;\n', '')], {'scopeactions': 15}),
+    m('scopes-asked-away-from-the-video', 'xbmc/dialogs/HadesPanelActions.cpp',
+      [('if (!setting || !CGUIDialogHadesScopes::OverVideo())', 'if (!setting)')], {'scopeactions': 2}),
+    m('scopes-on-without-the-code', 'xbmc/dialogs/HadesPanelActions.cpp',
+      [('if (!g_passwordManager.CheckSettingLevelLock(setting->GetLevel(), true))', 'if (false)')], {'scopeactions': 6}),
+    m('scopes-key-without-the-question', 'xbmc/dialogs/GUIDialogHadesScopes.cpp',
+      [('    CHadesPanelActions::Analyser();\n', '    Select(View::KEEP);\n')], {'scopeactions': 3}),
     # (3.0) another window over the video: it goes on where there is room
     m('scopes-over-the-information', 'xbmc/dialogs/GUIDialogHadesScopes.cpp',
       [('everything |= id == WINDOW_DIALOG_PLAYER_PROCESS_INFO || id == WINDOW_DIALOG_HADES_PLAYER_INFO;',

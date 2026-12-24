@@ -41,6 +41,8 @@ struct CAction
 struct Environment
 {
   bool enabled = true, setting = true, window = true, gui = true, loaded = true;
+  bool yes = false, locked = false; //!< what is answered to the question; the settings have a code that nobody gives
+  int asks = 0, saves = 0;
   bool video = true, full = true, discMenu = false, modal = false, modalClosing = false;
   int previous = 0, osd = 0, opens = 0, closes = 0, starts = 0, stops = 0, redraws = 0;
   int writes = 0, deinit = 0, frames = 0;
@@ -80,6 +82,25 @@ std::map<int, OverTheVideo*> others; //!< the other windows that are open, by th
 class CGUIDialogHadesScopes;
 struct CGUIDialog;
 struct CHadesPanelActions { static void Analyser(); };
+struct CVariant
+{
+  std::string text;
+  explicit CVariant(const std::string& words) : text(words) {}
+  explicit CVariant(int core) : text(std::to_string(core)) {}
+};
+struct CGUIUtils { static std::string GetHadesString(unsigned core, unsigned) { return std::to_string(core); } };
+struct CGUIDialogYesNo
+{
+  static inline std::string said;
+  static bool ShowAndGetInput(const CVariant& heading, const CVariant& text)
+  {
+    ++env.asks;
+    said = heading.text + " " + text.text;
+    return env.yes;
+  }
+};
+struct Setting { int GetLevel() const { return 3; } } oneSetting;
+struct Locks { bool CheckSettingLevelLock(int level, bool enforce) { return level == 3 && enforce && !env.locked; } } g_passwordManager;
 struct CSettings
 {
   static constexpr const char* SETTING_VIDEOPLAYER_HADESSCOPESLAST = "last";
@@ -95,13 +116,14 @@ struct Services
 {
   template<class T> T* GetComponent() { static T p; return &p; }
   Services* GetSettings() { return this; }
-  bool GetSetting(const char*) const { return env.setting; }
+  const Setting* GetSetting(const char*) const { return env.setting ? &oneSetting : nullptr; }
   bool GetBool(const char*) const { return env.enabled; }
   int GetInt(const std::string& id) const { return id == "corner" ? savedCorner : 0; }
   std::string GetString(const std::string& id) const { return id == "last" ? savedLast : std::string(); }
   void SetInt(const std::string& id, int value) { if (id == "corner") savedCorner = value; }
   void SetString(const std::string& id, const std::string& value) { if (id == "last") savedLast = value; }
-  void Save() {}
+  void SetBool(const char*, bool on) { env.enabled = on; }
+  void Save() { ++env.saves; }
   Services& GetWindowManager() { return *this; }
   int GetActiveWindow() const { return env.full ? WINDOW_FULLSCREEN_VIDEO : 0; }
   template<class T> T* GetWindow(int id)
@@ -595,7 +617,32 @@ int main()
   CloseAfar();
   Check(running() && !env.stops, "a phone that leaves does not close the dialog");
 
-  // (3.0) The button of the player information: for this time, whatever the setting says.
+  // (3.0) With its setting off, as it comes, the key and each button ask once whether to turn it on.
+  for (const bool key : {true, false})
+  {
+    const std::string who = key ? " (the key)" : " (the button)";
+    const auto check = [&](bool cond, const char* label) { Check(cond, (label + who).c_str()); };
+    const auto ask = [&] { key ? toggle() : command("panel"); };
+    reset();
+    env.enabled = false;
+    ask();
+    check(off() && env.asks == 1 && CGUIDialogYesNo::said == "60750 67441" && !env.enabled && !env.saves && !env.starts,
+          "off, it asks, and a no leaves everything as it was");
+    env.yes = true;
+    ask();
+    check(running() && env.asks == 2 && env.enabled && env.saves == 1 && view() == "light", "a yes turns it on and opens it");
+    toggle();
+    d.Finish();
+    ask();
+    check(running() && env.asks == 2 && env.enabled, "on, nothing is asked again");
+    reset();
+    env.enabled = env.full = false;
+    env.yes = true;
+    ask();
+    check(off() && !env.asks && !env.enabled, "away from the video it asks nothing");
+  }
+
+  // (3.0) The settings with a code that is not given: it is open for this time, and the setting stays off.
   reset();
   for (auto& info : infoDialogs)
   {
@@ -604,9 +651,12 @@ int main()
     info = {};
     info.m_active = true;
     env.enabled = false;
+    env.yes = env.locked = true;
     command("panel");
     check(running() && view() == "light" && env.starts == 1 && info.m_closing,
           "the button opens it with the setting off, and the player information closes");
+    check(!env.enabled && !env.saves, "without the code the setting stays off");
+    env.yes = false;
     d.FrameMove();
     check(running() && d.CanBeActivated(), "asked by its button, it stays");
     check(action(ACTION_STEP_FORWARD) && view() == "wave" && running(), "asked by its button, it has its views");
@@ -619,11 +669,13 @@ int main()
     reset();
   }
   env.enabled = false;
+  env.yes = env.locked = true;
   command("panel");
-  env.full = false;
+  env.yes = env.full = false;
   d.FrameMove();
   d.Finish();
   env.full = true;
+  command("light");
   toggle();
   Check(off() && env.opens == 1 && env.stops == 1, "a video that ends lets go of what the button asked");
   using Missing = std::pair<bool Environment::*, const char*>;
@@ -634,9 +686,13 @@ int main()
   {
     reset();
     env.enabled = false;
+    env.yes = env.locked = true;
     env.*what = false;
     command("panel");
+    CGUIDialogHadesScopes::Ask();
     env.*what = true;
+    env.yes = false;
+    command("light");
     toggle();
     Check(off() && !env.starts, label);
   }
