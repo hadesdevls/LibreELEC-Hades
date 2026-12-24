@@ -16,6 +16,7 @@ CATALOG = 'plugin.video.hades.catalog'
 OTHER = 'plugin.video.hades.other'
 HOME = 'Window(Home).Property(Hades.Home.%s)'
 PAGE = 'Window(hadessearch).Property(Hades.Search.%s)'
+ASKS = 'This folder asks what to search. Add it to Hades search instead.'
 slowest = 0.0
 failed = total = 0
 
@@ -166,13 +167,18 @@ def add(*path, kind='Row of titles', addon='Test Catalogue'):
         pick(kind)
 
 
-def place(label):
-    """Put a folder on Home from its menu, in the add-on, without going into it."""
+def place(label, notice=False):
+    """Put a folder on Home from its menu, in the add-on, without going into it. Kodi lists it once
+    for that, and adds one that does not answer in 30 s all the same."""
     good = focus(label) and menu('Show on Home')
     if good:
         pick('Row of titles')
-    check(f'the menu of {label}', good and until(
-        lambda: info('Container.FolderPath') == f'plugin://{CATALOG}/', 3))
+    if good and notice:
+        good = until(lambda: true('Window.IsActive(okdialog)'), 10)
+        key('Select', 1)
+    time.sleep(1)  # (Kodi shows that it waits after 0.2 s)
+    check(f'the menu of {label}', good and until(lambda: not true('System.HasModalDialog'), 40) and
+          info('Container.FolderPath') == f'plugin://{CATALOG}/')
 
 
 def home():
@@ -235,6 +241,16 @@ def trouble():
     do(f'ActivateWindow(Videos,plugin://{CATALOG}/,return)', 2)
     for label in ('Slow', 'Broken', 'Refused', 'Empty', 'Stuck'):
         place(label)
+    label = 'Search with the keyboard'
+    if focus(label) and menu('Show on Home'):
+        pick('Row of titles')
+    check('a folder that asks what to search is no row', until(
+        lambda: true('Window.IsActive(selectdialog)') and
+        info('Container(3).ListItem.Label') == ASKS, 10) and
+        not true('Window.IsActive(virtualkeyboard)') and log()[-1] == "words ''", log()[-3:])
+    key('Back', 1)
+    home()
+    check('and is not on Home', not show(label))
     home()
     slowest = 0.0
     check('broken', show('Broken') and reaches('failed', 10) and
@@ -254,7 +270,7 @@ def trouble():
     check('its time limit', show('Stuck') and reaches('failed', 65))
     # The last one, so that nothing goes past it.
     do(f'ActivateWindow(Videos,plugin://{CATALOG}/,return)', 2)
-    place('Notice')
+    place('Notice', True)
     home()
     do('Skin.HadesHome(previous)', 0.3)
     check('a message of the add-on', info(HOME % 'Label').endswith('Notice') and
