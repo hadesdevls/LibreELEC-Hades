@@ -10,7 +10,7 @@
 #    (the includes HadesPanelRow, HadesPanelRowFlash, HadesPanelRowWide and HadesPanelRowText); no page, or no row, is
 #    a failure;
 #  - the width: every label and button of the panel (rows, headings, notes, the sentence at the top, the strip, the
-#    tabs, the speakers), in each of the four languages, with every text it can show (each value of each $VAR it
+#    tabs, the speakers), in English, the three Spanish of Hades, German and Russian (long words), with every text it can show (each value of each $VAR it
 #    reads, each string, the samples below), is not wider than its label: Kodi cuts a wider text and ends it with an
 #    ellipsis (CGUILabel, OVER_FLOW_TRUNCATE). A label that wraps takes at most ceil(height / line height) lines
 #    (CGUITextLayout::WrapText) and no word wider than itself; a button keeps its textoffsetx on both sides, and its
@@ -28,12 +28,12 @@
 #  - every value the panel shows ($INFO; and the infolabel of a $MAP, which Kodi looks up, or shows raw where the map
 #    has no entry) has a sample below, at the widest that it really takes, read from the code that makes it; a value
 #    without one is a failure (a new row is measured, never passed empty);
-#  - every string the panel uses is in en_gb and translated in es_es, es_ar and es_mx (the skin's strings), or is one
+#  - every string the panel uses is in en_gb and translated in the other five (the skin's strings), or is one
 #    of Kodi's core strings; no string in the arguments of an $INFO, $VAR or $MAP has a comma (Kodi splits them at
 #    commas after it puts the strings in); every include, $VAR and $MAP is defined; every hades.* property that the
 #    panel reads is published by the Kodi tree.
 # The width is measured as Kodi measures it (GUIFontTTF.cpp), with the font file and size of each font of Estuary's
-# Font.xml (fontset Default, the one of these four languages) and FreeType through ctypes (see measure()). An earlier
+# Font.xml (fontset Default, the one of these languages) and FreeType through ctypes (see measure()). An earlier
 # checker measured it with PIL and HarfBuzz's kerning, which is not what Kodi draws: Kodi adds no kerning, hints
 # lightly, thins "lighten" and emboldens "bold", and rounds each glyph's advance; measured on 1.0, PIL gave 356.9 px
 # for "Ordinary, without Dolby Vision" in font12 (Kodi 349) and 173.2 px for "Dolby Vision" in font30_title (Kodi
@@ -63,7 +63,7 @@ ROOT = pathlib.Path(sys.argv[1])
 SKIN = ROOT / "addons/skin.estuary"
 XML = SKIN / "xml"
 DIALOG = "DialogPlayerProcessInfo.xml"
-LANGS = ("en_gb", "es_es", "es_ar", "es_mx")
+LANGS = ("en_gb", "es_es", "es_ar", "es_mx", "de_de", "ru_ru")
 ROWS = ("HadesPanelRow", "HadesPanelRowFlash", "HadesPanelRowWide", "HadesPanelRowText")
 KEEP = 4  # the widest texts kept of each part of a label at each step (widths add up: the widest whole is among them)
 fails = []
@@ -311,7 +311,7 @@ SAMPLES = {
         ["Sony (ADCP): $ADDON[skin.estuary 54790]"],
     # PictureDefaults.h Line(): the settings that change the picture from the film, the words of the first three
     # (Estuary #54420 to #54443) and how many more ("+N": at most 20 more, the 23 words less the three): every three
-    # of the eight widest words in the four languages, with " +20"; and how many words they are (hades.pic.count)
+    # of the eight widest words in the six languages, with " +20"; and how many words they are (hades.pic.count)
     "hades.pic.changed": [D.join("$ADDON[skin.estuary %d]" % n for n in four) + " +20"
                           for four in itertools.combinations((54430, 54431, 54435, 54432, 54424, 54429, 54441, 54439), 3)],
     "hades.pic.count": ["1", "23"],
@@ -953,7 +953,7 @@ def where(c):
 
 
 # ------------------------------------------------------------------ 1. the width of every label
-NEED = {}  # the lines that each text box takes at most (its texts in the four languages)
+NEED = {}  # the lines that each text box takes at most (its texts in the languages)
 
 
 def kodi_cell(font):
@@ -1047,7 +1047,7 @@ for c in labels:
                               else "; ".join("%s %s" % (l, bad[l]) for l in langs))
         over_msgs.add(msg)
         fail(msg)
-print("labels measured: %d (4 languages, every text each can show); wider than their label: %d; not measured: %s" % (
+print("labels measured: %d (6 languages, every text each can show); wider than their label: %d; not measured: %s" % (
     measured, len(over_msgs), ", ".join("%d %s" % (skipped.count(k), k) for k in sorted(set(skipped))) or "none"))
 print("labels that scroll where their text is wider (read in full): %d" % len(scrolling))
 # a button with a second label (label2, drawn right-aligned in the same box, CGUIButtonControl::ProcessText()): where
@@ -1438,7 +1438,7 @@ processing_boxes()
 # Show the two effective SDR values as a group on Video. A partial update, no
 # mapping or a transition to HDR10+ output must never leave a lone SDR label.
 def sdr_rows():
-    roles = [("[UPPERCASE]$ADDON[skin.estuary 64551][/UPPERCASE]",),
+    roles = [("$ADDON[skin.estuary 64551]",),
              ("$LOCALIZE[742]", "$INFO[Window(Home).Property(hades.video.sdrwhite),, cd/m²]"),
              ("$LOCALIZE[466]", "$INFO[Window(Home).Property(hades.video.sdrgamma)]")]
     cols = [c for c in dialog.iter("control") if c.get("type") == "grouplist" and page_of(c) == "5557"]

@@ -12,10 +12,10 @@
 #               strings in four languages, $VAR/$MAP/includes, the properties read and published, tabs and pages,
 #               no text of the pages that says TV-led in native Dolby Vision Low-Latency, and the row Live bitrate
 #               without its video part with music) with its broken copies (validate_skin_mutants.py);
-#               validate_hades_dialog.py (the generated pages)
+#               validate_hades_dialog.py (the generated pages); the shapes of system/hades are those of the Hades skin
 #   skinpasses  the row of the GPU time of the passes (hades.dv.passes) in the generated dialog and in Estuary's file,
-#               and every text of the panel fits its label as Kodi measures it, in en_gb, es_es, es_ar and es_mx
-#               (skin_check.py: FreeType through ctypes, the fonts of the tree)
+#               and every text of the panel fits its label as Kodi measures it, in en_gb, es_es, es_ar, es_mx, de_de
+#               and ru_ru (skin_check.py: FreeType through ctypes, the fonts of the tree)
 #   focus       the way of the focus in the pages of Estuary, of system/hades and of the Hades skin of this tree, as
 #               Kodi moves it (focus_check.py): what closes the panel, "?" and the rows that it leads to, the buttons,
 #               and the words of each term; and tools/hades-playerinfo/explain-rows.py --check (each row with the term
@@ -31,6 +31,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 rg_init playerinfo
 
 setup() { K=$(rg_kodi) || rg_fail "no Kodi tree of $REGRESS_KODI_REF"; }
+# same_shapes <folder>: each shape is the one of the Hades skin with its name
+same_shapes() {
+  local f n=0
+  for f in "$1"/*.png; do
+    cmp "$f" "$HERE/../../../packages/mediacenter/kodi-theme-Hades/overlay/media/hades/$(basename "$f")" || return 1
+    n=$((n + 1))
+  done
+  echo "$n shapes"
+  [ "$n" -gt 0 ]
+}
 # copy <dest> <path>...: paths of the Kodi tree copied (the copies are changed, never the tree)
 copy() {
   local d=$1 p
@@ -142,6 +152,17 @@ PY
   if [ "$v" = "mutants that survived or an unbroken copy that failed: 0" ] && [ "$n" -ge 1 ] && [ "$(rg_exit "$L")" = 0 ]; then
     rg_item validate-skin-mutants PASSED "$n broken copies, every one fails validate_skin.py; the unbroken one passes"
   else rg_item validate-skin-mutants FAILED "${v:-no result line} ($n mutants); $(grep -a -E 'SURVIVED|not in|Error' "$L" | head -n 2 | cut -c1-120 | tr '\n' ';')"; fi
+  # the round shapes of the player information (system/hades/shapes) are those of the Hades skin of this tree
+  M=$RG_W/shapes-mut
+  L=$RG_W/logs/shapes.log
+  rg_log "$L" same_shapes "$K/system/hades/shapes"
+  rg_item shapes-as-the-skin "$(rg_exit "$L" | grep -q '^0$' && echo PASSED || echo FAILED)" "$(grep -a -v '^==' "$L" | tail -n 1 | cut -c1-150)"
+  L=$RG_W/logs/shapes-mutant.log
+  rg_fresh "$M" && cp "$K"/system/hades/shapes/*.png "$M/" && cp "$M/r14.png" "$M/r22.png" || rg_fail "copy"
+  rg_log "$L" same_shapes "$M"
+  rg_item shapes-as-the-skin-mutant "$([ "$(rg_exit "$L")" = 1 ] && grep -a -q 'r22.png' "$L" && echo PASSED || echo FAILED)" \
+    "a copy with another corner in r22.png: exit $(rg_exit "$L")"
+  rg_rm "$M"
   # validate_hades_dialog.py, and a copy of system/hades with a variable that HadesIncludes.xml does not define
   L=$RG_W/logs/validate-hades-dialog.log
   rg_log "$L" $RG_PY "$HERE/validate_hades_dialog.py" "$K"
@@ -295,21 +316,22 @@ stage_focus() {
     return
   fi
   S=$(cd "$HERE/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml" && pwd) || rg_fail "no Hades skin in this tree"
+  X=$K/addons/skin.estuary/xml
   for name in estuary generated hades; do
     L=$RG_W/logs/focus-$name.log
     case $name in
-      estuary) X=$K/addons/skin.estuary/xml
-               rg_log "$L" $RG_PY "$HERE/focus_check.py" "$X/DialogPlayerProcessInfo.xml" "$X/Includes_HadesPlayerInfo.xml" "$X/Variables.xml" ;;
+      estuary) rg_log "$L" $RG_PY "$HERE/focus_check.py" "$X/DialogPlayerProcessInfo.xml" "$X/Includes_HadesPlayerInfo.xml" "$X/Variables.xml" ;;
       generated) rg_log "$L" $RG_PY "$HERE/focus_check.py" "$K/system/hades/DialogHadesPlayerInfo.xml" "$K/system/hades/HadesIncludes.xml" ;;
-      hades) rg_log "$L" $RG_PY "$HERE/focus_check.py" "$S/DialogPlayerProcessInfo.xml" "$S/Includes_HadesPlayerInfo.xml" "$S/Variables.xml" ;;
+      # (since 3.0 the Hades skin takes the pages of Estuary, with variables of its own)
+      hades) rg_log "$L" $RG_PY "$HERE/focus_check.py" "$X/DialogPlayerProcessInfo.xml" "$X/Includes_HadesPlayerInfo.xml" "$S/Variables.xml" ;;
     esac
     v=$(rg_pass "$L" '^FOCUS-CHECK ALL PASSED$')
     rg_item focus-$name "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^focus:' "$L")"
   done
   L=$RG_W/logs/explain-rows.log
-  rg_log "$L" $RG_PY "$E" --check "$K/addons/skin.estuary/xml" "$S"
+  rg_log "$L" $RG_PY "$E" --check "$K/addons/skin.estuary/xml"
   v=$(rg_exit "$L")
-  rg_item explain-rows "$([ "$v" = 0 ] && echo PASSED || echo FAILED)" "--check of Estuary and of the Hades skin: exit $v; $(rg_last "$L" | cut -c1-120)"
+  rg_item explain-rows "$([ "$v" = 0 ] && echo PASSED || echo FAILED)" "--check of Estuary: exit $v; $(rg_last "$L" | cut -c1-120)"
   # a copy with the term of one row changed is not what the script writes
   M=$RG_W/explain-mut
   copy "$M" addons/skin.estuary/xml || rg_fail "copy"

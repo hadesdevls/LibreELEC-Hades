@@ -45,10 +45,10 @@ maps = set(re.findall(r'<map name="(\w+)"', incl))
 for n in sorted(set(re.findall(r'\$MAP\[\s*(\w+)', text))):
     if n not in maps:
         fails.append('$MAP[%s] is not defined in HadesIncludes.xml' % n)
-for t in sorted(set(re.findall(r'special://xbmc/system/hades/([\w.\-]+)', text))):
+for t in sorted(set(re.findall(r'special://xbmc/system/hades/([\w.\-/]+)', text))):
     if not os.path.isfile(H + t):
         fails.append('texture %s is not in system/hades' % t)
-for t in os.listdir(H):
+for t in sorted(os.listdir(H) + ['shapes/' + f for f in os.listdir(H + 'shapes')]):
     if t.endswith('.png') and 'special://xbmc/system/hades/' + t not in text:
         fails.append('%s is in system/hades and nothing uses it' % t)
 for t in re.findall(r'<texture[^>]*>([^<$]*)</texture', dialog):
