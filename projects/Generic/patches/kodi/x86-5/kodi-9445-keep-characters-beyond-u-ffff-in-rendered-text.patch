@@ -1,0 +1,675 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ksooo <kai.sommerfeld@gmx.com>
+Date: Wed, 21 Oct 2026 11:39:16 +0200
+Subject: [PATCH] [guilib] Keep characters beyond U+FFFF in rendered text
+
+character_t kept the code point in its lower 16 bits, with color and
+style above. Code points outside the Basic Multilingual Plane, such as
+emoji, were truncated and spilled into the color bits.
+
+Widen character_t to 64 bits so the full code point fits, and combine
+UTF-16 surrogate pairs where wchar_t is 16 bits wide.
+
+(cherry picked from commit faaa2d321d52df9fdb9561c32db7cc22d4243d6c)
+
+Hades: the letters of the fallback fonts, of the measure of a line
+written from right to left, of the text boxes that end at a whole line
+and of the wrapping of Chinese and Japanese (code that Kodi does not
+have) are whole code points too; the table of the wrapping gains the
+Chinese letters of the planes 2 and 3.
+---
+ xbmc/guilib/GUIEditControl.cpp         | 14 +++--
+ xbmc/guilib/GUIFont.h                  |  2 +-
+ xbmc/guilib/GUIFontTTF.cpp             | 43 +++++++-------
+ xbmc/guilib/GUIFontTTF.h               |  4 +-
+ xbmc/guilib/GUILabelControl.cpp        | 14 +++--
+ xbmc/guilib/GUITextBox.cpp             |  8 ++-
+ xbmc/guilib/GUITextLayout.cpp          | 79 +++++++++++++++-----------
+ xbmc/guilib/GUITextLayout.h            | 20 +++----
+ xbmc/guilib/TextLineBreak.h            | 17 +++---
+ xbmc/guilib/test/TestGUITextLayout.cpp |  8 +++
+ xbmc/utils/IRssObserver.h              |  2 +-
+ xbmc/utils/RssReader.cpp               |  3 +-
+ 12 files changed, 123 insertions(+), 91 deletions(-)
+
+diff --git a/xbmc/guilib/GUIEditControl.cpp b/xbmc/guilib/GUIEditControl.cpp
+index 99c1fb87cc3a1976975b9a6622d6a65dafa75f70..ba5dabe7218f15c83ca0d893e02b0f20819c8e58 100644
+--- a/xbmc/guilib/GUIEditControl.cpp
++++ b/xbmc/guilib/GUIEditControl.cpp
+@@ -624,15 +624,17 @@ bool CGUIEditControl::SetStyledText(const std::wstring &text)
+   unsigned int endSelection   = m_cursorPos + m_editOffset + m_editLength;
+ 
+   CGUIFont* font = m_label2.GetLabelInfo().font;
+-  uint32_t style = (font ? font->GetStyle() : (FONT_STYLE_NORMAL & FONT_STYLE_MASK)) << 24;
++  character_t style =
++      static_cast<character_t>(font ? font->GetStyle() : (FONT_STYLE_NORMAL & FONT_STYLE_MASK))
++      << 40;
+ 
+   for (unsigned int i = 0; i < text.size(); i++)
+   {
+-    uint32_t ch = text[i] | style;
++    character_t ch = text[i] | style;
+     if (m_editLength > 0 && startSelection <= i && i < endSelection)
+-      ch |= (2 << 16); // highlight the letters we're playing with
++      ch |= (character_t{2} << 32); // highlight the letters we're playing with
+     else if (!m_edit.empty() && (i < startHighlight || i >= endHighlight))
+-      ch |= (1 << 16); // dim the bits we're not editing
++      ch |= (character_t{1} << 32); // dim the bits we're not editing
+     styled.push_back(ch);
+   }
+ 
+@@ -640,11 +642,11 @@ bool CGUIEditControl::SetStyledText(const std::wstring &text)
+   unsigned int posChar = m_cursorPos;
+   for (const uint32_t& cursorChar : m_cursorChars)
+   {
+-    uint32_t ch = cursorChar | style;
++    character_t ch = cursorChar | style;
+     if (m_cursorBlinkEnabled)
+     {
+       if ((++m_cursorBlink % 64) > 32)
+-        ch |= (3 << 16);
++        ch |= (character_t{3} << 32);
+     }
+     styled.insert(styled.begin() + posChar, ch);
+     posChar++;
+diff --git a/xbmc/guilib/GUIFont.h b/xbmc/guilib/GUIFont.h
+index 2c0cbd87d19675e26514e037205160ff6b709a62..d64c1d03473bc37ee0202695c066de46f954867f 100644
+--- a/xbmc/guilib/GUIFont.h
++++ b/xbmc/guilib/GUIFont.h
+@@ -22,7 +22,7 @@
+ #include <string>
+ #include <vector>
+ 
+-typedef uint32_t character_t;
++typedef uint64_t character_t;
+ typedef std::vector<character_t> vecText;
+ 
+ class CGUIFontTTF;
+diff --git a/xbmc/guilib/GUIFontTTF.cpp b/xbmc/guilib/GUIFontTTF.cpp
+index 674de66acb5c3e90ff6fab77edcae3a99fe41d0b..7f30e8b206a1d2fe1e1cde4f995a5223b4fa6dd1 100644
+--- a/xbmc/guilib/GUIFontTTF.cpp
++++ b/xbmc/guilib/GUIFontTTF.cpp
+@@ -252,7 +252,7 @@ class CFallbackFonts
+ {
+ public:
+   //! The number of the first file (from 1) that has a glyph for the letter, 0 if none does
+-  unsigned int FileOf(wchar_t letter)
++  unsigned int FileOf(char32_t letter)
+   {
+     std::unique_lock lock(m_lock);
+     if (!m_listed)
+@@ -335,7 +335,7 @@ private:
+   std::mutex m_lock;
+   bool m_listed{false};
+   std::vector<File> m_files;
+-  std::unordered_map<wchar_t, unsigned int> m_known;
++  std::unordered_map<char32_t, unsigned int> m_known;
+ };
+ 
+ CFallbackFonts g_fallbackFonts;
+@@ -654,7 +654,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+           continue;
+ 
+         float nextWidth = textWidth;
+-        if ((ch & 0xffff) == static_cast<character_t>('\t'))
++        if ((ch & 0xffffffff) == static_cast<character_t>('\t'))
+           nextWidth += GetTabSpaceLength();
+         else
+           nextWidth += Advance(*itRGlyph, *c);
+@@ -682,7 +682,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+           continue;
+ 
+         float nextWidth = textWidth;
+-        if ((ch & 0xffff) == static_cast<character_t>('\t'))
++        if ((ch & 0xffffffff) == static_cast<character_t>('\t'))
+           nextWidth += GetTabSpaceLength();
+         else
+           nextWidth += Advance(glyph, *c);
+@@ -716,7 +716,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+         Character* ch = GetCharacter(text[glyph.m_glyphInfo.cluster], glyph.m_glyphInfo.codepoint);
+         if (ch)
+         {
+-          if ((text[glyph.m_glyphInfo.cluster] & 0xffff) == L' ')
++          if ((text[glyph.m_glyphInfo.cluster] & 0xffffffff) == L' ')
+             numSpaces += 1;
+           linePixels += Advance(glyph, *ch);
+         }
+@@ -764,7 +764,8 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+ 
+       cursorX += Advance(*itGlyph, *ch);
+ 
+-      if ((alignment & XBFONT_JUSTIFIED) && (text[itGlyph->m_glyphInfo.cluster] & 0xffff) == L' ')
++      if ((alignment & XBFONT_JUSTIFIED) &&
++          (text[itGlyph->m_glyphInfo.cluster] & 0xffffffff) == L' ')
+         cursorX += spacePerSpaceCharacter;
+     }
+ 
+@@ -776,7 +777,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+     {
+       // If starting text on a new line, determine justification effects
+       // Get the current letter in the CStdString
+-      KODI::UTILS::COLOR::Color color = (text[itGlyph->m_glyphInfo.cluster] & 0xff0000) >> 16;
++      KODI::UTILS::COLOR::Color color = (text[itGlyph->m_glyphInfo.cluster] >> 32) & 0xff;
+       if (color >= colors.size())
+         color = 0;
+       color = colors[color];
+@@ -784,7 +785,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+       // grab the next character
+       Character* ch = &characters.front();
+ 
+-      if ((text[itGlyph->m_glyphInfo.cluster] & 0xffff) == static_cast<character_t>('\t'))
++      if ((text[itGlyph->m_glyphInfo.cluster] & 0xffffffff) == static_cast<character_t>('\t'))
+       {
+         const float tabwidth = GetTabSpaceLength();
+         const float a = cursorX / tabwidth;
+@@ -838,7 +839,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+                       *tempVertices);
+       if (alignment & XBFONT_JUSTIFIED)
+       {
+-        if ((text[itGlyph->m_glyphInfo.cluster] & 0xffff) == L' ')
++        if ((text[itGlyph->m_glyphInfo.cluster] & 0xffffffff) == L' ')
+           cursorX += Advance(*itGlyph, *ch) + spacePerSpaceCharacter;
+         else
+           cursorX += Advance(*itGlyph, *ch);
+@@ -899,7 +900,7 @@ float CGUIFontTTF::GetTextWidthInternal(std::span<const character_t> text,
+       // choped on the end (as render width is larger than advance then).
+       if (std::next(it) == glyphs.end())
+         width += std::max(c->m_right - c->m_left + c->m_offsetX, Advance(*it, *c));
+-      else if ((ch & 0xffff) == static_cast<character_t>('\t'))
++      else if ((ch & 0xffffffff) == static_cast<character_t>('\t'))
+         width += GetTabSpaceLength();
+       else
+         width += Advance(*it, *c);
+@@ -923,7 +924,8 @@ size_t CGUIFontTTF::GetFittingLengthInternal(std::span<const character_t> text,
+     if (c)
+     {
+       advance =
+-          (ch & 0xffff) == static_cast<character_t>('\t') ? GetTabSpaceLength() : Advance(*it, *c);
++          (ch & 0xffffffff) == static_cast<character_t>('\t') ? GetTabSpaceLength()
++                                                               : Advance(*it, *c);
+       renderWidth = std::max(c->m_right - c->m_left + c->m_offsetX, Advance(*it, *c));
+     }
+ 
+@@ -947,7 +949,7 @@ float CGUIFontTTF::GetCharWidthInternal(character_t ch)
+   Character* c = GetCharacter(ch, 0);
+   if (c)
+   {
+-    if ((ch & 0xffff) == static_cast<character_t>('\t'))
++    if ((ch & 0xffffffff) == static_cast<character_t>('\t'))
+       return GetTabSpaceLength();
+     else
+       return c->m_advance;
+@@ -997,7 +999,8 @@ std::vector<CGUIFontTTF::Glyph> CGUIFontTTF::GetHarfBuzzShapedGlyphs(
+   scripts.reserve(text.size());
+   for (const auto& character : text)
+   {
+-    scripts.emplace_back(hb_unicode_script(ufuncs, static_cast<wchar_t>(0xffff & character)));
++    scripts.emplace_back(
++        hb_unicode_script(ufuncs, static_cast<hb_codepoint_t>(0xffffffff & character)));
+   }
+ 
+   // HB_SCRIPT_COMMON or HB_SCRIPT_INHERITED should be replaced with previous script
+@@ -1077,7 +1080,7 @@ bool CGUIFontTTF::ShapeRuns(std::span<const character_t> text,
+ 
+     for (unsigned int j = run.m_startOffset; j < run.m_endOffset; j++)
+     {
+-      hb_buffer_add(run.m_buffer, static_cast<wchar_t>(0xffff & text[j]), j);
++      hb_buffer_add(run.m_buffer, static_cast<hb_codepoint_t>(0xffffffff & text[j]), j);
+     }
+ 
+     hb_buffer_set_content_type(run.m_buffer, HB_BUFFER_CONTENT_TYPE_UNICODE);
+@@ -1091,7 +1094,7 @@ bool CGUIFontTTF::ShapeRuns(std::span<const character_t> text,
+     {
+       // (the cluster is the index of the letter in the text, as added above)
+       if (run.m_glyphInfos[k].codepoint == 0 && run.m_glyphInfos[k].cluster < text.size() &&
+-          (0xffff & text[run.m_glyphInfos[k].cluster]) >= 0x20)
++          (0xffffffff & text[run.m_glyphInfos[k].cluster]) >= 0x20)
+         missing = true;
+       if (fallback)
+         run.m_glyphInfos[k].codepoint |= run.m_face << FALLBACK_FACE_SHIFT;
+@@ -1114,7 +1117,7 @@ std::vector<unsigned int> CGUIFontTTF::FacesOf(std::span<const character_t> text
+   bool fallback = false;
+   for (size_t i = 0; i < text.size(); ++i)
+   {
+-    const wchar_t letter = static_cast<wchar_t>(0xffff & text[i]);
++    const char32_t letter = static_cast<char32_t>(0xffffffff & text[i]);
+     const bool own = letter < 0x20 || FT_Get_Char_Index(m_face, letter) != 0;
+     faces[i] = own ? 0 : FaceOf(letter);
+     const auto category = hb_unicode_general_category(ufuncs, letter);
+@@ -1144,7 +1147,7 @@ float CGUIFontTTF::Advance(const Glyph& glyph, const Character& c)
+       MathUtils::round_int(static_cast<double>(glyph.m_glyphPosition.x_advance) / 64));
+ }
+ 
+-unsigned int CGUIFontTTF::FaceOf(wchar_t letter)
++unsigned int CGUIFontTTF::FaceOf(char32_t letter)
+ {
+   const unsigned int file = g_fallbackFonts.FileOf(letter);
+   return file && GetFallbackFace(file) ? file : 0;
+@@ -1177,13 +1180,13 @@ CGUIFontTTF::FallbackFace* CGUIFontTTF::GetFallbackFace(unsigned int face)
+ 
+ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr, FT_UInt glyphIndex)
+ {
+-  const wchar_t letter = static_cast<wchar_t>(chr & 0xffff);
++  const char32_t letter = static_cast<char32_t>(chr & 0xffffffff);
+ 
+   // ignore linebreaks
+-  if (letter == L'\r')
++  if (letter == U'\r')
+     return nullptr;
+ 
+-  const character_t style = (chr & 0x7000000) >> 24; // style = 0 - 6
++  const uint32_t style = static_cast<uint32_t>((chr >> 40) & 0x7); // style = 0 - 6
+ 
+   if (!glyphIndex)
+     glyphIndex = FT_Get_Char_Index(m_face, letter);
+diff --git a/xbmc/guilib/GUIFontTTF.h b/xbmc/guilib/GUIFontTTF.h
+index 9419febf776bd324985b5ed1a942443a3d9842de..3d3a381c0792b1fd850cb282746b9c93e057fa6d 100644
+--- a/xbmc/guilib/GUIFontTTF.h
++++ b/xbmc/guilib/GUIFontTTF.h
+@@ -45,7 +45,7 @@ typedef struct FT_GlyphSlotRec_* FT_GlyphSlot;
+ typedef struct FT_BitmapGlyphRec_* FT_BitmapGlyph;
+ typedef struct FT_StrokerRec_* FT_Stroker;
+ 
+-typedef uint32_t character_t;
++typedef uint64_t character_t;
+ typedef std::vector<character_t> vecText;
+ 
+ /*!
+@@ -251,7 +251,7 @@ protected:
+   std::vector<FallbackFace> m_fallbacks;
+   float m_aspect{1.0f};
+   int m_glyphsBottom{0}; // the lowest row of the texture that a glyph reaches, since the texture was cleared
+-  unsigned int FaceOf(wchar_t letter);
++  unsigned int FaceOf(char32_t letter);
+   FallbackFace* GetFallbackFace(unsigned int face);
+   // Shapes the text in runs of one script, and of one face when faces is not empty (the face of each letter),
+   // adding their glyphs; returns whether a letter got no glyph (index 0: a box)
+diff --git a/xbmc/guilib/GUILabelControl.cpp b/xbmc/guilib/GUILabelControl.cpp
+index 9c880ed20c92a8b3885415619c1244b9e5eedddc..e73bc26e1e4f57997a89e03620df02b579f212e6 100644
+--- a/xbmc/guilib/GUILabelControl.cpp
++++ b/xbmc/guilib/GUILabelControl.cpp
+@@ -87,22 +87,24 @@ void CGUILabelControl::UpdateInfo(const CGUIListItem *item)
+     colors.push_back(0xFF000000);
+ 
+     CGUIFont* font = m_label.GetLabelInfo().font;
+-    uint32_t style = (font ? font->GetStyle() : (FONT_STYLE_NORMAL & FONT_STYLE_MASK)) << 24;
++    character_t style =
++        static_cast<character_t>(font ? font->GetStyle() : (FONT_STYLE_NORMAL & FONT_STYLE_MASK))
++        << 40;
+ 
+     for (unsigned int i = 0; i < utf16.size(); i++)
+     {
+-      uint32_t ch = utf16[i] | style;
++      character_t ch = utf16[i] | style;
+       if ((m_startSelection < m_endSelection) && (m_startSelection <= i && i < m_endSelection))
+-        ch |= (2 << 16);
++        ch |= (character_t{2} << 32);
+       else if ((m_startHighlight < m_endHighlight) && (i < m_startHighlight || i >= m_endHighlight))
+-        ch |= (1 << 16);
++        ch |= (character_t{1} << 32);
+       text.push_back(ch);
+     }
+     if (m_bShowCursor && m_iCursorPos >= 0 && (unsigned int)m_iCursorPos <= utf16.size())
+     {
+-      uint32_t ch = L'|' | style;
++      character_t ch = L'|' | style;
+       if ((++m_dwCounter % 50) <= 25)
+-        ch |= (3 << 16);
++        ch |= (character_t{3} << 32);
+       text.insert(text.begin() + m_iCursorPos, ch);
+     }
+     changed |= m_label.SetMaxRect(m_posX, m_posY, GetMaxWidth(), m_height);
+diff --git a/xbmc/guilib/GUITextBox.cpp b/xbmc/guilib/GUITextBox.cpp
+index e8e10eee73a4d5e3a473f51a4c53e2f398263f20..cc904f28e6c1e66ea6d81015cb2e61d7215538fa 100644
+--- a/xbmc/guilib/GUITextBox.cpp
++++ b/xbmc/guilib/GUITextBox.cpp
+@@ -352,11 +352,13 @@ const vecText& CGUITextBox::EndedLine(size_t line)
+ 
+   // The letters are already in the order in which they are drawn, so a text of a right-to-left script
+   // ends at its left.
+-  const auto letter = [](character_t c) { return c & 0xffff; };
++  const auto letter = [](character_t c) { return c & 0xffffffff; };
+   const auto rightToLeft = [letter](character_t c)
+   {
+     const character_t l = letter(c);
+-    return (l >= 0x590 && l < 0x900) || (l >= 0xfb1d && l < 0xfe00) || (l >= 0xfe70 && l < 0xff00);
++    return (l >= 0x590 && l < 0x900) || (l >= 0xfb1d && l < 0xfe00) ||
++           (l >= 0xfe70 && l < 0xff00) || (l >= 0x10800 && l < 0x11000) ||
++           (l >= 0x1e800 && l < 0x1f000);
+   };
+   const auto space = [letter](character_t c) { return letter(c) == L' '; };
+   const auto loose = [letter](character_t c)
+@@ -379,7 +381,7 @@ const vecText& CGUITextBox::EndedLine(size_t line)
+       m_endedText.pop_back();
+ 
+     vecText ended = m_endedText;
+-    ended.insert(ended.end(), 3, (ended.empty() ? 0 : ended.back() & 0xffff0000) | L'.');
++    ended.insert(ended.end(), 3, (ended.empty() ? 0 : ended.back() & 0xffffffff00000000) | L'.');
+     const auto before = std::find_if(m_endedText.rbegin(), m_endedText.rend(), space);
+     if (before == m_endedText.rend() || !m_font || m_font->GetTextWidth(ended) <= width)
+     {
+diff --git a/xbmc/guilib/GUITextLayout.cpp b/xbmc/guilib/GUITextLayout.cpp
+index fdabecd217005a62915e1fdaf7ea8b6c63910d69..b61771d5de2cab29cfd2dc10aceec2edd4459c3f 100644
+--- a/xbmc/guilib/GUITextLayout.cpp
++++ b/xbmc/guilib/GUITextLayout.cpp
+@@ -308,7 +308,7 @@ void CGUITextLayout::BidiTransform(std::vector<CGUIString>& lines, bool forceLTR
+ vecText CGUITextLayout::VisualText(std::span<const character_t> text, bool forceLTRReadingOrder)
+ {
+   const size_t lineLength = text.size();
+-  std::wstring logicalText;
++  std::u32string logicalText;
+   vecText style;
+ 
+   logicalText.reserve(lineLength);
+@@ -317,13 +317,13 @@ vecText CGUITextLayout::VisualText(std::span<const character_t> text, bool force
+   // Separate the text and style for the input styled text
+   for (const auto& it : text)
+   {
+-    logicalText.push_back((wchar_t)(it & 0xffff));
+-    style.push_back(it & 0xffff0000);
++    logicalText.push_back(static_cast<char32_t>(it & 0xffffffff));
++    style.push_back(it & 0xffffffff00000000);
+   }
+ 
+   // Allocate memory for visual to logical map and call bidi
+   int* visualToLogicalMap = new (std::nothrow) int[lineLength + 1]();
+-  std::wstring visualText = BidiFlip(logicalText, forceLTRReadingOrder, visualToLogicalMap);
++  std::u32string visualText = BidiFlip(logicalText, forceLTRReadingOrder, visualToLogicalMap);
+ 
+   vecText styledVisualText;
+   styledVisualText.reserve(lineLength);
+@@ -350,37 +350,30 @@ vecText CGUITextLayout::VisualText(std::span<const character_t> text, bool force
+ 
+ bool CGUITextLayout::HasRightToLeft(std::span<const character_t> text)
+ {
+-  // A letter is the low 16 bits of a character (the style and the colour are above it), so the
+-  // basic plane is all there is to look at: the blocks of the scripts written from right to left
+-  // (Hebrew to Arabic Extended-A, and their presentation forms) and the marks that start a
+-  // right-to-left run (RLM, RLE, RLO, RLI).
++  // The blocks of the scripts written from right to left (Hebrew to Arabic Extended-A, and their
++  // presentation forms; beyond the basic plane, the old Semitic and Iranian scripts, Adlam and the
++  // Arabic of mathematics) and the marks that start a right-to-left run (RLM, RLE, RLO, RLI).
+   return std::ranges::any_of(text,
+                              [](character_t c)
+                              {
+-                               const unsigned int letter = c & 0xffff;
++                               const char32_t letter = static_cast<char32_t>(c & 0xffffffff);
+                                return (letter >= 0x0590 && letter <= 0x08FF) ||
+                                       (letter >= 0xFB1D && letter <= 0xFDFF) ||
+                                       (letter >= 0xFE70 && letter <= 0xFEFE) ||
++                                      (letter >= 0x10800 && letter <= 0x10FFF) ||
++                                      (letter >= 0x1E800 && letter <= 0x1EFFF) ||
+                                       letter == 0x200F || letter == 0x202B ||
+                                       letter == 0x202E || letter == 0x2067;
+                              });
+ }
+ 
+-std::wstring CGUITextLayout::BidiFlip(const std::wstring& text,
+-                                      bool forceLTRReadingOrder,
+-                                      int* visualToLogicalMap /*= nullptr*/)
++std::u32string CGUITextLayout::BidiFlip(const std::u32string& text,
++                                        bool forceLTRReadingOrder,
++                                        int* visualToLogicalMap /*= nullptr*/)
+ {
+-  std::wstring visualText;
+-  std::u32string utf32logical;
+-  std::u32string utf32visual;
+-
+-  // Convert to utf32, call bidi then convert the result back to utf16
+-  g_charsetConverter.wToUtf32(text, utf32logical);
+-  g_charsetConverter.utf32logicalToVisualBiDi(utf32logical, utf32visual, forceLTRReadingOrder,
+-                                              false,
++  std::u32string visualText;
++  g_charsetConverter.utf32logicalToVisualBiDi(text, visualText, forceLTRReadingOrder, false,
+                                               visualToLogicalMap);
+-  g_charsetConverter.utf32ToW(utf32visual, visualText);
+-
+   return visualText;
+ }
+ 
+@@ -391,10 +384,11 @@ void CGUITextLayout::Filter(std::string &text)
+   std::vector<KODI::UTILS::COLOR::Color> colors;
+   vecText parsedText;
+   ParseText(utf16, 0, 0xffffffff, colors, parsedText);
+-  utf16.clear();
+-  for (unsigned int i = 0; i < parsedText.size(); i++)
+-    utf16 += (wchar_t)(0xffff & parsedText[i]);
+-  g_charsetConverter.wToUTF8(utf16, text);
++  std::u32string utf32;
++  utf32.reserve(parsedText.size());
++  for (const character_t letter : parsedText)
++    utf32 += static_cast<char32_t>(letter & 0xffffffff);
++  g_charsetConverter.utf32ToUtf8(utf32, text);
+ }
+ 
+ void CGUITextLayout::ParseText(const std::wstring& text,
+@@ -589,7 +583,10 @@ void CGUITextLayout::ParseText(const std::wstring& text,
+         StringUtils::ToLower(subText);
+       if (currentStyle & FONT_STYLE_CAPITALIZE)
+         StringUtils::ToCapitalize(subText);
+-      AppendToUTF32(subText, ((currentStyle & FONT_STYLE_MASK) << 24) | (currentColor << 16), parsedText);
++      AppendToUTF32(subText,
++                    (static_cast<character_t>(currentStyle & FONT_STYLE_MASK) << 40) |
++                        (static_cast<character_t>(currentColor) << 32),
++                    parsedText);
+       if (newLine)
+         parsedText.push_back(L'\n');
+       for (int i = 0; i < tabs; ++i)
+@@ -622,7 +619,10 @@ void CGUITextLayout::ParseText(const std::wstring& text,
+     StringUtils::ToLower(subText);
+   if (currentStyle & FONT_STYLE_CAPITALIZE)
+     StringUtils::ToCapitalize(subText);
+-  AppendToUTF32(subText, ((currentStyle & FONT_STYLE_MASK) << 24) | (currentColor << 16), parsedText);
++  AppendToUTF32(subText,
++                (static_cast<character_t>(currentStyle & FONT_STYLE_MASK) << 40) |
++                    (static_cast<character_t>(currentColor) << 32),
++                parsedText);
+ }
+ 
+ void CGUITextLayout::SetMaxHeight(float fHeight)
+@@ -808,8 +808,8 @@ vecText::const_iterator CGUITextLayout::NextWrapPosition(vecText::const_iterator
+   {
+     if (CanWrapAtLetter(*it))
+       return it;
+-    if (it != from && KODI::GUILIB::LINE_BREAK::CanBreakBetween(static_cast<char16_t>(*(it - 1) & 0xffff),
+-                                                                 static_cast<char16_t>(*it & 0xffff)))
++    if (it != from && KODI::GUILIB::LINE_BREAK::CanBreakBetween(static_cast<char32_t>(*(it - 1) & 0xffffffff),
++                                                                 static_cast<char32_t>(*it & 0xffffffff)))
+       return it;
+   }
+   return end;
+@@ -826,7 +826,7 @@ void CGUITextLayout::LineBreakText(const vecText &text, std::vector<CGUIString>
+     character_t letter = *pos;
+ 
+     // Handle the newline character
+-    if ((letter & 0xffff) == L'\n' )
++    if ((letter & 0xffffffff) == L'\n')
+     { // push back everything up till now
+       CGUIString string(lineStart, pos, true);
+       lines.push_back(string);
+@@ -883,7 +883,7 @@ float CGUITextLayout::GetTextWidth(const std::wstring &text) const
+   // NOTE: Assumes a single line of text
+   if (!m_font) return 0;
+   vecText utf32;
+-  AppendToUTF32(text, (m_font->GetStyle() & FONT_STYLE_MASK) << 24, utf32);
++  AppendToUTF32(text, static_cast<character_t>(m_font->GetStyle() & FONT_STYLE_MASK) << 40, utf32);
+   return m_font->GetTextWidth(utf32);
+ }
+ 
+@@ -921,8 +921,19 @@ void CGUITextLayout::AppendToUTF32(const std::wstring &utf16, character_t colSty
+ {
+   // NOTE: Assumes a single line of text
+   utf32.reserve(utf32.size() + utf16.size());
+-  for (unsigned int i = 0; i < utf16.size(); i++)
+-    utf32.push_back(utf16[i] | colStyle);
++  for (size_t i = 0; i < utf16.size(); i++)
++  {
++    character_t letter = static_cast<character_t>(utf16[i]);
++    // wchar_t is UTF-16 on Windows
++    if (letter >= 0xD800 && letter < 0xDC00 && i + 1 < utf16.size() &&
++        static_cast<character_t>(utf16[i + 1]) >= 0xDC00 &&
++        static_cast<character_t>(utf16[i + 1]) < 0xE000)
++    {
++      letter =
++          0x10000 + ((letter - 0xD800) << 10) + (static_cast<character_t>(utf16[++i]) - 0xDC00);
++    }
++    utf32.push_back(letter | colStyle);
++  }
+ }
+ 
+ void CGUITextLayout::AppendToUTF32(const std::string &utf8, character_t colStyle, vecText &utf32)
+diff --git a/xbmc/guilib/GUITextLayout.h b/xbmc/guilib/GUITextLayout.h
+index 62763149aaa57dabd37c9f9bc5f39ec9b4ff619d..0c120593e7bba49daa04167b59d459c879468810 100644
+--- a/xbmc/guilib/GUITextLayout.h
++++ b/xbmc/guilib/GUITextLayout.h
+@@ -34,7 +34,7 @@ class CScrollInfo;
+ // 5.  Each item in the vector is length-calculated, and then layout occurs governed by alignment and wrapping rules.
+ // 6.  A new vector<CGUIString> is constructed
+ 
+-typedef uint32_t character_t;
++typedef uint64_t character_t;
+ typedef std::vector<character_t> vecText;
+ 
+ class CGUIString
+@@ -46,10 +46,10 @@ public:
+ 
+   std::string GetAsString() const;
+ 
+-  // The text is UTF-16 and the data stored in a character_t hold multiple information by bits:
+-  // <16 bits: are unicode code bits
+-  // 16-24 bits: are color bits
+-  // 24-32 bits: are style bits (see FONT_STYLE_* flags)
++  // The text is UTF-32 and the data stored in a character_t hold multiple information by bits:
++  // <32 bits: are unicode code bits
++  // 32-40 bits: are color bits
++  // 40-48 bits: are style bits (see FONT_STYLE_* flags)
+   vecText m_text;
+   bool m_carriageReturn; // true if we have a carriage return here
+ };
+@@ -159,9 +159,9 @@ protected:
+    script written from right to left (Hebrew, Arabic and the like) or a right-to-left mark
+    */
+   static bool HasRightToLeft(std::span<const character_t> text);
+-  static std::wstring BidiFlip(const std::wstring& text,
+-                               bool forceLTRReadingOrder,
+-                               int* visualToLogicalMap = nullptr);
++  static std::u32string BidiFlip(const std::u32string& text,
++                                 bool forceLTRReadingOrder,
++                                 int* visualToLogicalMap = nullptr);
+   void CalcTextExtent();
+   void UpdateCommon(const std::wstring &text, float maxWidth, bool forceLTRReadingOrder);
+ 
+@@ -200,11 +200,11 @@ protected:
+ private:
+   inline bool IsSpace(character_t letter) const XBMC_FORCE_INLINE
+   {
+-    return (letter & 0xffff) == L' ';
++    return (letter & 0xffffffff) == L' ';
+   };
+   inline bool CanWrapAtLetter(character_t letter) const XBMC_FORCE_INLINE
+   {
+-    character_t ch = letter & 0xffff;
++    character_t ch = letter & 0xffffffff;
+     //! @todo: unicode spaces are not handled, to check also all other GUI parts
+     return ch == L' ';
+   };
+diff --git a/xbmc/guilib/TextLineBreak.h b/xbmc/guilib/TextLineBreak.h
+index aea7c39b411857ce4f99ca2255e4c7cac6bfc564..86635a69248fa11968041ffabe5a56d89bc9c75f 100644
+--- a/xbmc/guilib/TextLineBreak.h
++++ b/xbmc/guilib/TextLineBreak.h
+@@ -21,9 +21,10 @@
+  * still wraps at its spaces only. So does Korean, whose syllables and jamo are left out on purpose: it puts spaces
+  * between its words.
+  *
+- * The letters are code units of UTF-16, as the GUI keeps them. The table is that of the Unicode database 15.0
++ * The letters are code points, as the GUI keeps them. The table is that of the Unicode database 15.0
+  * (Line_Break and East_Asian_Width) for the blocks of Latin-1, the combining marks, the general punctuation, the
+- * letters of CJK, their compatibility forms and the half- and full-width forms; other letters have no flag.
++ * letters of CJK (those of the planes 2 and 3 too), their compatibility forms and the half- and full-width forms;
++ * other letters have no flag. An emoji has none: a word with one still wraps at its spaces.
+  */
+ namespace KODI::GUILIB::LINE_BREAK
+ {
+@@ -39,8 +40,8 @@ enum Flag : uint8_t
+ 
+ struct Range
+ {
+-  char16_t first;
+-  char16_t last;
++  char32_t first;
++  char32_t last;
+   uint8_t flags;
+ };
+ 
+@@ -283,12 +284,14 @@ inline constexpr Range RANGES[] = {
+     {0xFFE1, 0xFFE1, kCjk | kNoBreakAfter},
+     {0xFFE2, 0xFFE4, kCjk},
+     {0xFFE5, 0xFFE6, kCjk | kNoBreakAfter},
++    {0x20000, 0x2FFFD, kCjk},
++    {0x30000, 0x3FFFD, kCjk},
+ };
+ 
+-constexpr uint8_t FlagsOf(char16_t letter)
++constexpr uint8_t FlagsOf(char32_t letter)
+ {
+   const auto next = std::upper_bound(std::begin(RANGES), std::end(RANGES), letter,
+-                                     [](char16_t l, const Range& range) { return l < range.first; });
++                                     [](char32_t l, const Range& range) { return l < range.first; });
+   if (next == std::begin(RANGES))
+     return 0;
+   const Range& range = *std::prev(next);
+@@ -296,7 +299,7 @@ constexpr uint8_t FlagsOf(char16_t letter)
+ }
+ 
+ //! A line may break between before and after, two letters that are not spaces
+-constexpr bool CanBreakBetween(char16_t before, char16_t after)
++constexpr bool CanBreakBetween(char32_t before, char32_t after)
+ {
+   // no letter of Chinese or Japanese writing comes before U+2E80
+   if (before < 0x2E80 && after < 0x2E80)
+diff --git a/xbmc/guilib/test/TestGUITextLayout.cpp b/xbmc/guilib/test/TestGUITextLayout.cpp
+index 8c8a6f62827eee93238861cfcefdb104a3d5f3fe..d54774f7a6af33a51541ac909813fcf90cccb3ac 100644
+--- a/xbmc/guilib/test/TestGUITextLayout.cpp
++++ b/xbmc/guilib/test/TestGUITextLayout.cpp
+@@ -116,6 +116,14 @@ static const std::vector<TagTestParam> filterTestCases{
+     {"[B][/B]", ""},
+     {"[B][B][/B][/B]", ""},
+     {"[b]text[/b]", "[b]text[/b]"},
++
++    // Characters beyond the Basic Multilingual Plane
++    {"\xF0\x9F\xA4\xAF text", "\xF0\x9F\xA4\xAF text"},
++    {"[B]\xF0\x9F\xA4\xAF[/B] text", "\xF0\x9F\xA4\xAF text"},
++    {"[UPPERCASE]a\xF0\x9F\x98\x80"
++     "b[/UPPERCASE]",
++     "A\xF0\x9F\x98\x80"
++     "B"},
+ };
+ 
+ INSTANTIATE_TEST_SUITE_P(TestGUITextLayoutFilter,
+diff --git a/xbmc/utils/IRssObserver.h b/xbmc/utils/IRssObserver.h
+index fae240c108479f0ebec1e9abc3e5d5e6cf6edc35..a8d22fafc8ef4b6d893a0c83d2e15596fedab0ef 100644
+--- a/xbmc/utils/IRssObserver.h
++++ b/xbmc/utils/IRssObserver.h
+@@ -10,7 +10,7 @@
+ 
+ #include <vector>
+ 
+-typedef uint32_t character_t;
++typedef uint64_t character_t;
+ typedef std::vector<character_t> vecText;
+ 
+ class IRssObserver
+diff --git a/xbmc/utils/RssReader.cpp b/xbmc/utils/RssReader.cpp
+index 5869395f40fb4976d39512591f9663ed11eb3fe0..4bf00e3cf1b4c6dc08d54c8bfc11f0568d445bf1 100644
+--- a/xbmc/utils/RssReader.cpp
++++ b/xbmc/utils/RssReader.cpp
+@@ -201,7 +201,8 @@ void CRssReader::getFeed(vecText &text)
+ 
+     for (unsigned int j = 0; j < m_strFeed[i].size(); j++)
+     {
+-      character_t letter = m_strFeed[i][j] | ((m_strColors[i][j] - 48) << 16);
++      character_t letter = static_cast<character_t>(m_strFeed[i][j]) |
++                           (static_cast<character_t>(m_strColors[i][j] - 48) << 32);
+       text.push_back(letter);
+     }
+   }
