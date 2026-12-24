@@ -6,7 +6,7 @@
 # Y on a game controller and to Shift+O on a keyboard while a video plays, without taking a key that had an action
 # (Y alone stays FullScreen, O stays PlayerProcessInfo); the dialog takes that parameter into hades.info.open before
 # the skin's onload runs (Kodi's ActivateWindow opens a dialog with its first parameter, CGUIDialog::Open()), and
-# Estuary's dialog opens on the Dolby Vision page (5555) for it and on the overview (5556) otherwise, and forgets it
+# Estuary's dialog opens on the Dolby Vision page (5555) if visible or the overview (5556) otherwise, and forgets it
 # when it closes. Prints FAIL lines and DVPAGE-SRC PASSED or FAILED (n) last.
 import os
 import re
@@ -56,10 +56,13 @@ need('"hades.info.open"' in blk and 'GetStringParam(0)' in blk and '"dolbyvision
      'the dialog takes the parameter dolbyvision into hades.info.open when it opens, before the base class runs the '
      'onload of the skin')
 x = read('addons/skin.estuary/xml/DialogPlayerProcessInfo.xml')
-need('String.IsEqual(Window(Home).Property(hades.info.open),dolbyvision)">SetFocus(5555)</onload>' in x,
-     'Estuary opens on the Dolby Vision page (5555) for it')
-need('!String.IsEqual(Window(Home).Property(hades.info.open),dolbyvision)">SetFocus(5556)</onload>' in x,
-     '... and on the overview page (5556) otherwise')
+loads = xml.dom.minidom.parseString(x).documentElement.getElementsByTagName('onload')
+actions = [(entry.getAttribute('condition'), entry.firstChild.data if entry.firstChild else '') for entry in loads]
+requested = 'String.IsEqual(Window(Home).Property(hades.info.open),dolbyvision)'
+need(actions == [
+    ('Player.HasVideo + [!Control.IsVisible(5555) | !' + requested + ']', 'SetFocus(5556)'),
+    ('Player.HasVideo + Control.IsVisible(5555) + ' + requested, 'SetFocus(5555)'),
+], 'a video opens on the overview unless the Dolby Vision shortcut requests a visible tab')
 need('<onunload>ClearProperty(hades.info.open,Home)</onunload>' in x, '... and forgets it when it closes')
 print('DVPAGE-SRC ' + ('FAILED (%d)' % len(fails) if fails else 'PASSED'))
 sys.exit(1 if fails else 0)
