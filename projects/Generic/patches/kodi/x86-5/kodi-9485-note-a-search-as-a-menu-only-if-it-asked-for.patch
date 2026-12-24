@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:28:30 +0000
+Subject: [PATCH] [Hades][Skin] Note a search as a menu only if it asked for
+ nothing
+
+A search that was opened and did not take its words was noted as one
+that opens a menu of its own, and got no words from then on. That is
+also what is seen when the words are lost on the way: given up for
+a password that the add-on asks for first, or as the add-on is run
+again for something else.
+
+Tell a run that ended without asking for anything from one that was not
+answered, and take a note only of the first, or of where the words led.
+
+Fixes: 248e03677fe1 ("[Hades][Skin] Put any folder of an add-on on Home")
+---
+ xbmc/interfaces/generic/ScriptText.cpp |  1 +
+ xbmc/interfaces/generic/ScriptText.h   |  7 +++++++
+ xbmc/windows/HomeSources.cpp           | 12 ++++++++----
+ 3 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/interfaces/generic/ScriptText.cpp b/xbmc/interfaces/generic/ScriptText.cpp
+index da35e0d164d67bde077a411f6a91c2ec24d4be9e..a23bab15dece3ede88228fb32d711e95dc2d675a 100644
+--- a/xbmc/interfaces/generic/ScriptText.cpp
++++ b/xbmc/interfaces/generic/ScriptText.cpp
+@@ -93,6 +93,7 @@ void CScriptText::End()
+   std::lock_guard guard(lock);
+   if (std::ranges::none_of(running, [this](const auto& item) { return item.get() == this; }))
+     return;
++  m_neverAsked = !m_used;
+   // The script can go on after its folder is done, and ask then. Its id stays its own until the
+   // add-on runs again.
+   if (m_background && !m_followed)
+diff --git a/xbmc/interfaces/generic/ScriptText.h b/xbmc/interfaces/generic/ScriptText.h
+index 42845802fdb44cd5efe7972d90c480812449919f..7b51581d99afff77cd9ec6698dc0a5f10b3a4ec7 100644
+--- a/xbmc/interfaces/generic/ScriptText.h
++++ b/xbmc/interfaces/generic/ScriptText.h
+@@ -87,6 +87,12 @@ public:
+   //! \brief Whether the run asked, and this answered.
+   bool Asked() const { return m_asked; }
+ 
++  /*!
++   \brief Whether the run is over and asked for nothing.
++   Not the opposite of Asked(): a run can be answered by the user, or lose its text before it asks.
++   */
++  bool NeverAsked() const { return m_neverAsked; }
++
+ private:
+   bool Expired() const { return Clock::now() >= m_end; }
+   static void Drop(const CScriptText* text);
+@@ -100,6 +106,7 @@ private:
+   bool m_over{false}; //!< in the background: the script can still be running
+   bool m_followed{false}; //!< in the background: the add-on started another run
+   std::atomic_bool m_asked{false};
++  std::atomic_bool m_neverAsked{false};
+ 
+   static std::atomic_int m_waiting;
+ };
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index 645a461b5c82b335dcf6c8515a488f54050e6f66..acb6be332a7dcbb0b6f712a6b8623e81bcbde4dc 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -519,16 +519,20 @@ void Listed(const std::string& path, int items)
+     return;
+   }
+ 
++  // Only what the add-on did with the words teaches anything. They can also be lost on the way: to a
++  // password that it asked for first, or as it was run again for something else.
+   std::string answer;
+-  if (path == source.url && !opened->text->Asked())
++  if (path == source.url && opened->text->NeverAsked())
+   {
+     answer = Note::OPENS;
+     Notify(source.label, Text(66017));
+   }
+-  else if (path == source.url && items > 0)
+-    answer = Note::SAME;
+-  else if (path != source.url && opened->text->Asked())
++  else if (!opened->text->Asked())
++    return;
++  else if (path != source.url)
+     answer = LearnAnswer(source.url, source.parent, path, opened->words);
++  else if (items > 0)
++    answer = Note::SAME;
+   if (answer.empty())
+     return; // The next folder may tell.
+   const auto search = std::exchange(opened, nullptr);
