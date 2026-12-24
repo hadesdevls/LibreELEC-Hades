@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:37:25 +0000
+Subject: [PATCH] [Hades][Web] Let each order say how large its file can be
+
+A calibration is much larger than the 2 MB that a file could have. Each
+order now has its own limit, checked before Kodi sees the file: 2 MB as
+before, and 16 MB for a calibration. All the pages together hold 24 MB
+at most, and a file that did not go on is dropped after a while.
+---
+ xbmc/network/hadesweb/Channel.cpp | 19 +++++++++++++++++--
+ xbmc/network/hadesweb/Channel.h   |  2 ++
+ xbmc/network/hadesweb/Orders.h    | 14 ++++++++------
+ 3 files changed, 27 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+index ed61e62096ce003abe5543258abed6840bce4404..5943b5511d1de92f315708fc4a3ef08a043fee5c 100644
+--- a/xbmc/network/hadesweb/Channel.cpp
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -413,16 +413,26 @@ void CChannel::Ordered(uint32_t exchange, View box, int64_t now)
+     // (one file at a time, from its beginning: the first piece leaves the one before)
+     const auto at = static_cast<size_t>(order->number);
+     if (at == 0)
+-      session->upload.clear();
++      session->upload = Bytes(); // (and its memory)
+     if (at != session->upload.size() || at + order->file.size() > MOST_UPLOAD)
+       return result(Result::NOT_THAT);
++    size_t kept = order->file.size();
++    for (const auto& s : m_sessions)
++      kept += s->upload.size();
++    if (kept > MOST_KEPT)
++      return result(Result::BUSY);
++    session->uploadAt = now;
+     session->upload.insert(session->upload.end(), order->file.begin(), order->file.end());
+     return result(Result::DONE);
+   }
+   if (session->waiting >= MOST_WAITING)
+     return result(Result::BUSY);
+-  if (FindRule(static_cast<uint8_t>(order->op))->takes)
++  if (const uint32_t most = FindRule(static_cast<uint8_t>(order->op))->takes)
++  {
+     order->file = std::exchange(session->upload, {});
++    if (order->file.size() > most)
++      return result(Result::NOT_THAT);
++  }
+   order->level = phone->level;
+   order->from = phone->id;
+   order->by = phone->name;
+@@ -896,8 +906,13 @@ void CChannel::Tick(int64_t now)
+   for (const PhoneId& id : ended)
+     DropPhone(id, "ended");
+   for (const auto& s : m_sessions)
++  {
++    // (a file that did not go on, and that no order took)
++    if (!s->upload.empty() && now - s->uploadAt >= UNUSED_MS)
++      s->upload = Bytes();
+     if (now - s->said >= PULSE_MS)
+       s->stranger ? Say(*s, "{}", now) : Update(*s, now);
++  }
+ }
+ 
+ std::optional<int64_t> CChannel::NextTick(int64_t now) const
+diff --git a/xbmc/network/hadesweb/Channel.h b/xbmc/network/hadesweb/Channel.h
+index d7abd3259c40779c1455ada55fadde57425e8194..60e2a18efe1c3133ce9afb4b7e71ebdf8cd77b09 100644
+--- a/xbmc/network/hadesweb/Channel.h
++++ b/xbmc/network/hadesweb/Channel.h
+@@ -107,6 +107,7 @@ public:
+   static constexpr size_t MOST_PACKET = 64 * 1024;
+   static constexpr size_t MOST_SESSIONS = 12;
+   static constexpr size_t MOST_OF_A_PHONE = 2;
++  static constexpr size_t MOST_KEPT = 24 * 1024 * 1024; //!< of the files that came in pieces, of all the sessions
+   static constexpr int64_t WINDOW_MS = 120 * 1000; //!< to let a phone in
+   static constexpr int64_t HANDSHAKE_MS = 10 * 1000;
+   static constexpr int64_t UNUSED_MS = 60 * 1000; //!< a session that nobody listens to
+@@ -173,6 +174,7 @@ private:
+     Bytes rest; //!< of an answer that did not go in one packet, from restAt on
+     size_t restAt{0};
+     Bytes upload; //!< a file that came in pieces, for the order that takes it
++    int64_t uploadAt{0}; //!< ... when its last one did
+     // of a phone that asks to be let in
+     bool stranger{false};
+     Key ownNonce{};
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 377cdb584f9104eb1977db5e4e2be1e4fec27c66..5f92464d244a8a5fbf8e69ab5c199de70f56a3a0 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -186,13 +186,15 @@ struct Rule
+   Needs needs;
+   int32_t least{0};
+   int32_t most{0};
+-  bool takes{false}; //!< what was uploaded before goes with it
++  uint32_t takes{0}; //!< what was uploaded before goes with it, of so many bytes at most; 0: nothing does
+ };
+ 
+ inline constexpr size_t MOST_TEXT = 2048;
+ inline constexpr size_t MOST_NAME_OF = 80; //!< bytes of a name (Arg::NAMED)
+ inline constexpr size_t MOST_PIECE = 32 * 1024;
+-inline constexpr size_t MOST_UPLOAD = 2 * 1024 * 1024;
++inline constexpr uint32_t MOST_FILE = 2 * 1024 * 1024; //!< of the text of subtitles, profiles, filters...
++inline constexpr uint32_t MOST_LUT = 16 * 1024 * 1024; //!< ... of a calibration (a .cube of 65 points a side is of 7 to 11 MB)
++inline constexpr uint32_t MOST_UPLOAD = MOST_LUT; //!< ... of any file
+ inline constexpr int32_t DAY = 24 * 60 * 60;
+ inline constexpr int32_t MOST_DELAY = 60 * 1000; //!< ms, of the sound and of the subtitles
+ 
+@@ -235,7 +237,7 @@ inline constexpr std::array RULES{
+     Rule{Op::SUBTITLE_DELAY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -MOST_DELAY, MOST_DELAY},
+     Rule{Op::SUBTITLE_SEARCH, Level::REMOTE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::SUBTITLE_TAKE, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 0, 199},
+-    Rule{Op::SUBTITLE_ADD, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, true},
++    Rule{Op::SUBTITLE_ADD, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, MOST_FILE},
+     Rule{Op::SLEEP, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -2, 600},
+     Rule{Op::REST, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, 2},
+     Rule{Op::RESTART, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 1, 2},
+@@ -264,7 +266,7 @@ inline constexpr std::array RULES{
+     Rule{Op::PATTERN, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 4},
+     Rule{Op::PROFILES, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::PROFILES_OUT, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+-    Rule{Op::PROFILES_IN, Level::PICTURE, Arg::NONE, Needs::NOTHING, 0, 0, true},
++    Rule{Op::PROFILES_IN, Level::PICTURE, Arg::NONE, Needs::NOTHING, 0, 0, MOST_FILE},
+     Rule{Op::RULE_MOVE, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, -16, 16},
+     Rule{Op::RULE_OUT, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 1, 16},
+     Rule{Op::SIGNAL, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+@@ -273,7 +275,7 @@ inline constexpr std::array RULES{
+ 
+     Rule{Op::EQUALIZER, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::EQUALIZER_ON, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 1},
+-    Rule{Op::EQUALIZER_IN, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, true},
++    Rule{Op::EQUALIZER_IN, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, MOST_FILE},
+     Rule{Op::EQUALIZER_UNDO, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::EQUALIZER_OWN, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+     Rule{Op::SPEAKER, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 15},
+@@ -294,7 +296,7 @@ inline constexpr std::array RULES{
+ 
+     Rule{Op::MOMENTS, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::MOMENT, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
+-    Rule{Op::MOMENT_SAVE, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, true},
++    Rule{Op::MOMENT_SAVE, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, MOST_FILE},
+     Rule{Op::MOMENT_OUT, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
+ 
+     Rule{Op::KEYS, Level::ADMINISTER, Arg::NONE, Needs::NOTHING},
