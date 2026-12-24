@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 8 Oct 2026 18:51:44 +0100
+Subject: [PATCH] [VideoInfoScanner] Add a movie's extras when it is refreshed.
+
+A refresh reads only the disc or file of a movie's default version, so
+the extras the movie's other discs name were not added, nor those of
+its extras folders, which only a scan adds as it lists the movie's
+folders. On a library scanned before they were recognised, a scan
+passes by the folders that haven't changed since, so neither a scan
+nor a refresh, even of all of a source's content, added them.
+
+Once a refreshed movie has its versions and extras back, add the extras
+each of its blurays names, and those of the extras folders beside its
+files and beside the folders of a movie on several discs, whether or
+not those folders have changed since they were last added. As a scan
+does, only look inside the sources, and leave an extras folder's hash
+to the next scan, so that its clean looks at the folder.
+
+A scan doesn't read the discs of a movie already in the library, as
+that would read every disc on each rescan of its folder. A refresh
+does, so that a disc's other named extras are found, eg. after one was
+added by hand. A disc an older version added as a whole, before its
+extras were known, is replaced by the extras it names. The disc's
+extras are compared only with those of other discs, not with its own
+nor with the files of an extras folder, which are added from there.
+
+An export writes the movie's asset type into its nfo, which marks a
+movie a scan adds from it as restored, with only the extras its nfos
+record. A refresh reads the nfo again, so is not taken for a restore.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a3dfd108b3585f9a0889bbb48607a7e5af14add1)
+
+Hades: the names of this branch.
+---
+ xbmc/video/VideoInfoScanner.cpp               |  13 +-
+ xbmc/video/VideoInfoScanner.h                 |  17 +--
+ xbmc/video/VideoInfoScannerExtras.cpp         | 116 ++++++++++++++++--
+ xbmc/video/VideoInfoScannerExtras.h           |  19 ++-
+ xbmc/video/jobs/VideoLibraryRefreshingJob.cpp |   5 +-
+ xbmc/video/test/TestVideoDatabase.cpp         |  64 +++++++++-
+ 6 files changed, 206 insertions(+), 28 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 7ce974480ec0401defed206331b7332f05418512..6af2ef070b88b3c2fbaf4c4b658dbf3c0f92d7ec 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -1108,13 +1108,14 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     return FoundSomeInfo;
+   }
+ 
+-  void CVideoInfoScanner::AddMovieDiscExtras(const CFileItem& item)
++  void CVideoInfoScanner::AddMovieExtras(int dbId, bool useFolderNames)
+   {
+     if (m_ignoreVideoExtras)
+       return;
+ 
+     m_database.Open();
+-    m_extras.AddMovieDiscExtras(item);
++    m_extras.AddMovieExtras(dbId, useFolderNames,
++                            m_advancedSettings->m_moviesExcludeFromScanRegExps);
+     m_database.Close();
+   }
+ 
+@@ -1745,10 +1746,10 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       // The entries after the first are placed from the stack the scan found
+       const std::string stackPath{URIUtils::IsStack(item.GetDynPath()) ? item.GetDynPath()
+                                                                        : std::string{}};
+-      // Only an export's nfo adding the movie is the record of its extras
+-      const bool restoring{item.GetVideoInfoTag()->GetAssetInfo().GetType() !=
+-                               VideoAssetType::UNKNOWN &&
+-                           m_database.GetMovieId(pItem->GetDynPath()) < 0};
++      // Only an export's nfo adding the movie is the record of its extras; a refresh reads it again
++      const bool restoring{!m_deferMovieExtras &&
++                           item.GetVideoInfoTag()->GetAssetInfo().GetType() !=
++                               VideoAssetType::UNKNOWN};
+ 
+       // Refreshing the recorded playlists gives the durations, and so the stack times, that the
+       // nfo does not hold
+diff --git a/xbmc/video/VideoInfoScanner.h b/xbmc/video/VideoInfoScanner.h
+index 05858a26c0dffe82ef85262e52b3b01c1330838d..9e21aca093c7d1f4702b40ddf4ce1f93d8ba68d7 100644
+--- a/xbmc/video/VideoInfoScanner.h
++++ b/xbmc/video/VideoInfoScanner.h
+@@ -143,16 +143,19 @@ typedef struct SScanSettings
+      */
+     void LookUpBy(const ADDON::CScraper::UniqueIDs& uniqueIDs) { m_uniqueIDs = uniqueIDs; }
+ 
+-    /*! \brief Leave adding the extras of the movies RetrieveVideoInfo() adds to
+-     AddMovieDiscExtras(). A refresh adds a movie again before moving its old versions and extras
+-     to it, and they must be its own for those already there to be seen.
++    /*! \brief Leave adding the extras of the movies RetrieveVideoInfo() adds to AddMovieExtras().
++     A refresh adds a movie again before moving its old versions and extras to it, and they must
++     be its own for those already there to be seen.
+      */
+     void DeferMovieExtras() { m_deferMovieExtras = true; }
+ 
+-    /*! \brief Add the extras the discs of a movie name, as a scan does once it has added the movie.
+-     \param item the movie's file or disc, as given to RetrieveVideoInfo()
++    /*! \brief Add the extras of a refreshed movie: those its discs name, and those of the extras
++     folders beside it, which a scan finds as it lists the movie's folders.
++     \param dbId the movie, once its versions and extras are its own
++     \param useFolderNames whether the movie's folder names it (the scraper's "movies are in
++     separate folders"), without which it has no extras folders
+      */
+-    void AddMovieDiscExtras(const CFileItem& item);
++    void AddMovieExtras(int dbId, bool useFolderNames);
+ 
+     /*! \brief Whether to carry on after a lookup failed. A lookup with a progress dialog shows an
+      error and stops; a scan in the background carries on without asking, as the failure is counted
+@@ -409,7 +412,7 @@ typedef struct SScanSettings
+ 
+     //! The ids RetrieveVideoInfo() looks movies and tv shows up by, where it would otherwise search
+     ADDON::CScraper::UniqueIDs m_uniqueIDs;
+-    //! Whether RetrieveVideoInfo() leaves a movie's extras to AddMovieDiscExtras()
++    //! Whether RetrieveVideoInfo() leaves a movie's extras to AddMovieExtras()
+     bool m_deferMovieExtras{false};
+ 
+     //! Whether the folder a movie is in names it (the scraper's "movies are in separate folders")
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index dee344cd4bb90d290199fdf64028b61caf22a7e1..9178946bf0781b67f795389e2e53e3c004bb5d88 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -26,6 +26,7 @@
+ #include "utils/Artwork.h"
+ #include "utils/DiscsUtils.h"
+ #include "utils/FileExtensionProvider.h"
++#include "utils/RegExp.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+@@ -176,11 +177,29 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+ 
+         // A bluray is added as the versions and extras its exported nfo records, or as the extras
+         // it names, or failing that as a whole. One already there may since have been given a
+-        // playlist, so it is not added as a whole again.
+-        if (IsBluray(item->GetPath()) && (HasExtraOnDisc(m_database, item->GetPath(), dbId) ||
+-                                          AddNfoDiscExtras(item->GetPath(), path, dbId) ||
+-                                          restored || AddDiscExtras(item->GetPath(), dbId)))
+-          return;
++        // playlist, so it is not added as a whole again. Only a refresh reads it again.
++        if (IsBluray(item->GetPath()))
++        {
++          const bool hasExtra{HasExtraOnDisc(m_database, item->GetPath(), dbId)};
++          if ((hasExtra && !m_rereadDiscs) || AddNfoDiscExtras(item->GetPath(), path, dbId) ||
++              restored)
++            return;
++
++          if (AddDiscExtras(item->GetPath(), dbId))
++          {
++            // An older version added the disc as a whole, before its extras were known
++            if (const VideoAssetInfo whole{m_database.GetVideoVersionInfo(item->GetPath())};
++                whole.m_assetType == VideoAssetType::EXTRA && whole.m_idMedia == dbId &&
++                (!m_database.DeleteVideoAsset(whole.m_idFile) ||
++                 !m_database.DeleteFile(whole.m_idFile)))
++              CLog::LogF(LOGERROR, "Failed to remove the whole disc {} for its extras",
++                         CURL::GetRedacted(item->GetPath()));
++            return;
++          }
++
++          if (hasExtra)
++            return;
++        }
+ 
+         // An extra already in the library keeps any name or art it has since been given. A version
+         // is left one, as converting it would make the movie's own file the extra.
+@@ -293,8 +312,8 @@ void CVideoInfoScannerExtras::AddMovieDiscExtras(const CFileItem& item)
+       continue;
+     }
+ 
+-    // A disc already giving the movie its extras is not read again on every scan
+-    if (HasExtraOnDisc(m_database, path, dbId))
++    // A disc already giving the movie its extras is not read again on every scan, only by a refresh
++    if (!m_rereadDiscs && HasExtraOnDisc(m_database, path, dbId))
+       continue;
+ 
+     AddDiscExtras(path, dbId);
+@@ -303,7 +322,8 @@ void CVideoInfoScannerExtras::AddMovieDiscExtras(const CFileItem& item)
+ 
+ bool CVideoInfoScannerExtras::AddVideoExtrasBesideDisc(const std::string& discFolder,
+                                                        bool discChanged,
+-                                                       const std::vector<std::string>& regexps)
++                                                       const std::vector<std::string>& regexps,
++                                                       bool rescan /* = false */)
+ {
+   // A new extras folder changes the disc's folder, so is found by listing it. A file added to an
+   // extras folder changes only that, so those already known are each looked at.
+@@ -355,7 +375,7 @@ bool CVideoInfoScannerExtras::AddVideoExtrasBesideDisc(const std::string& discFo
+       items.Sort(SortBy::FILE, SortOrder::ASCENDING, SortAttributeNone);
+       UTILS::GetPathHash(items, hash);
+     }
+-    if (std::string dbHash; !hash.empty() && m_database.GetPathHash(folder, dbHash) &&
++    if (std::string dbHash; !rescan && !hash.empty() && m_database.GetPathHash(folder, dbHash) &&
+                             StringUtils::EqualsNoCase(hash, dbHash))
+       continue;
+ 
+@@ -375,12 +395,78 @@ bool CVideoInfoScannerExtras::AddVideoExtrasBesideDisc(const std::string& discFo
+     CLog::Log(LOGDEBUG, "VideoInfoScanner: Finished adding video extras from dir {}",
+               CURL::GetRedacted(folder));
+ 
+-    if (!hash.empty())
++    // A refresh leaves the hash to the next scan, so that its clean looks at the folder
++    if (!hash.empty() && !rescan)
+       m_database.SetPathHash(folder, hash);
+   }
+   return added;
+ }
+ 
++void CVideoInfoScannerExtras::AddMovieExtras(int dbId,
++                                             bool useFolderNames,
++                                             const std::vector<std::string>& regexps)
++{
++  m_rereadDiscs = true;
++  CFileItemList versions;
++  m_database.GetVideoVersions(VideoDbContentType::MOVIES, dbId, versions, VideoAssetType::VERSION);
++
++  // A disc holding several versions is read once
++  std::set<std::string> discs;
++  std::set<std::string> folders;
++  std::vector<CRegExp> folderStacks{
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_folderStackRegExps};
++  for (const auto& version : versions)
++  {
++    // A movie on several discs is stored under its stack, whose discs are read together
++    const std::string& file{version->GetDynPath()};
++    const std::string disc{URIUtils::IsBlurayPath(file) ? URIUtils::GetDiscFile(file) : file};
++
++    // A scan only looks inside the sources
++    std::string first{URIUtils::IsStack(disc) ? CStackDirectory::GetFirstStackedFile(disc) : disc};
++    if (URIUtils::IsBlurayPath(first))
++      first = URIUtils::GetDiscFile(first);
++    if (std::string source; !m_database.GetSourcePath(first, source))
++      continue;
++
++    if (discs.insert(disc).second)
++      AddMovieDiscExtras(CFileItem{disc, false});
++
++    std::vector<std::string> paths{disc};
++    if (URIUtils::IsStack(disc))
++    {
++      paths.clear();
++      CStackDirectory::GetPaths(disc, paths);
++    }
++    for (std::string path : paths)
++    {
++      // The folder holding the movie's file, disc structure or archive
++      if (URIUtils::IsBlurayPath(path))
++        path = URIUtils::GetDiscFile(path);
++      if (URIUtils::IsInArchive(path))
++        path = CURL(path).GetHostName();
++      std::string folder{URIUtils::IsOpticalMediaFile(path) ? URIUtils::RemoveDiscPath(path)
++                                                            : URIUtils::GetDirectory(path)};
++      URIUtils::AddSlashAtEnd(folder);
++      folders.insert(folder);
++
++      // The extras folders of a movie on several discs (Disc 1, Disc 2) are beside them
++      std::string name{folder};
++      StringUtils::ToLower(name);
++      URIUtils::RemoveSlashAtEnd(name);
++      if (std::ranges::any_of(folderStacks,
++                              [&name](CRegExp& regExp) { return regExp.RegFind(name) != -1; }))
++        folders.insert(URIUtils::GetParentPath(folder));
++    }
++  }
++
++  if (useFolderNames)
++  {
++    for (const std::string& folder : folders)
++      AddVideoExtrasBesideDisc(folder, true, regexps, true);
++  }
++  m_rereadDiscs = false;
++}
++
+ bool CVideoInfoScannerExtras::AddNfoDiscExtras(const std::string& disc,
+                                                const std::string& folder,
+                                                int dbId)
+@@ -544,6 +630,16 @@ bool CVideoInfoScannerExtras::AddDiscExtras(const std::string& disc, int dbId)
+   // Those of this disc are already told apart, so only those of other discs are compared
+   CFileItemList existing;
+   m_database.GetVideoVersions(VideoDbContentType::MOVIES, dbId, existing, VideoAssetType::EXTRA);
++  // Only the playlists of other discs are compared: a refresh reads a disc already giving the
++  // movie extras, and a file in an extras folder is added from its folder
++  const std::string discPlaylists{URIUtils::GetBlurayPlaylistPath(disc)};
++  for (int i = existing.Size() - 1; i >= 0; --i)
++  {
++    const std::string& existingPath{existing[i]->GetDynPath()};
++    if (!URIUtils::IsBlurayPath(existingPath) ||
++        URIUtils::PathEquals(URIUtils::GetDirectory(existingPath), discPlaylists))
++      existing.Remove(i);
++  }
+ 
+   for (const auto& extra : extras)
+   {
+diff --git a/xbmc/video/VideoInfoScannerExtras.h b/xbmc/video/VideoInfoScannerExtras.h
+index 0e9ad237a895a27d69ba2a557db40b45eeaf7893..19adb9f4ce38d50d9b6cfcb079f6cbdee070a3d1 100644
+--- a/xbmc/video/VideoInfoScannerExtras.h
++++ b/xbmc/video/VideoInfoScannerExtras.h
+@@ -65,15 +65,27 @@ public:
+   /*!
+    \brief Add the video extras folders of a movie whose folder holds its disc structure. Such a
+    folder is listed as the disc's file, so its extras folders are not in the listing scanned.
+-   An extras folder is looked at only where it has changed since it was last added.
++   An extras folder is looked at only where it has changed since it was last added, unless rescan.
+    \param discFolder the folder holding the movie's disc structure
+    \param discChanged whether that folder has changed, so may hold a new extras folder
+    \param regexps the exclusions, which the fast hash of an extras folder covers
++   \param rescan whether an extras folder is looked at even where it hasn't changed
+    \return whether an extras folder was added again, so may have lost an extra
+    */
+   bool AddVideoExtrasBesideDisc(const std::string& discFolder,
+                                 bool discChanged,
+-                                const std::vector<std::string>& regexps);
++                                const std::vector<std::string>& regexps,
++                                bool rescan = false);
++
++  /*!
++   \brief Add the extras of a movie being refreshed: those each of its blurays names, and those of
++   the extras folders beside its files, whether or not they have changed since they were last
++   added. A scan finds these as it lists the movie's folders, which a refresh does not.
++   \param dbId the movie, once its versions and extras are its own
++   \param useFolderNames whether the movie's folder names it, without which it has no extras folders
++   \param regexps the exclusions, which the fast hash of an extras folder covers
++   */
++  void AddMovieExtras(int dbId, bool useFolderNames, const std::vector<std::string>& regexps);
+ 
+   /*!
+    \brief Record that the scan added a movie from an export's full nfo. Its extras are then only
+@@ -86,6 +98,9 @@ public:
+ private:
+   std::set<int> m_restoredFromNfo;
+ 
++  //! Whether a disc already giving the movie extras is read again, as a refresh does
++  bool m_rereadDiscs{false};
++
+   /*!
+    \brief Add the extras a bluray names as extras of a movie.
+    \param disc path of the disc (index.bdmv, an .iso, or one of its bluray:// playlists)
+diff --git a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+index b2bce4713c9159866d91a24c11c5dc162cd9cf46..88de5730ca25230e6f63add01598e2e66a51b2ef 100644
+--- a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
++++ b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+@@ -880,8 +880,9 @@ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
+       }
+     }
+ 
+-    if (scraper->Content() == ADDON::ContentType::MOVIES)
+-      scanner.AddMovieDiscExtras(*items[0]);
++    // as the movie's folders are not listed, its discs and extras folders are looked at here
++    if (scraper->Content() == ADDON::ContentType::MOVIES && m_item->GetVideoInfoTag()->m_iDbId > 0)
++      scanner.AddMovieExtras(m_item->GetVideoInfoTag()->m_iDbId, scanSettings.parent_name);
+ 
+     // we're finally done
+     MarkFinished();
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 96e70bd63a3ca6b8d133645fcb493aa29ec0d56c..1d89b404c92c7170418da32c3f2fbe9bfeb9628c 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -41,12 +41,13 @@
+ #include "utils/XMLUtils.h"
+ #include "video/Bookmark.h"
+ #include "video/VideoDatabase.h"
+-#include "video/VideoInfoScanner.h"
+ #include "video/VideoDbUrl.h"
++#include "video/VideoInfoScanner.h"
+ #include "video/VideoInfoScannerArt.h"
+ #include "video/VideoInfoScannerExtras.h"
+ #include "video/VideoInfoTag.h"
+ #include "video/VideoManagerTypes.h"
++#include "video/VideoUtils.h"
+ 
+ #include <algorithm>
+ #include <filesystem>
+@@ -2423,3 +2424,64 @@ TEST_F(TestVideoDatabase, AVersionInAnExtrasFolderStaysAVersion)
+ 
+   XFILE::CDirectory::RemoveRecursive(root);
+ }
++
++// A refresh adds the extras of a movie's extras folders, which a scan passes by where the folder
++// hasn't changed since it was last added, as in a library scanned before they were recognised.
++// Those of a movie on several discs are beside the discs' folders.
++TEST_F(TestVideoDatabase, ARefreshAddsTheExtrasOfAnUnchangedFolder)
++{
++  const std::string root{CSpecialProtocol::TranslatePath("special://temp/RefreshedExtras/")};
++  const std::string folder{URIUtils::AddFileToFolder(root, "Extras/")};
++  XFILE::CDirectory::RemoveRecursive(root);
++  ASSERT_TRUE(CUtil::CreateDirectoryEx(folder));
++  const std::string video{URIUtils::AddFileToFolder(folder, "Interview.mkv")};
++  {
++    XFILE::CFile file;
++    ASSERT_TRUE(file.OpenForWrite(video));
++    file.Close();
++  }
++
++  const int idMovie{AddMovie(URIUtils::AddFileToFolder(root, "Disc 1", "Movie.mkv"))};
++  ASSERT_GT(idMovie, 0);
++  ASSERT_TRUE(m_db.ExecuteQuery(m_db.PrepareSQL(
++      "UPDATE path SET strContent='movies', strScraper='metadata.local' WHERE idPath=%i",
++      m_db.AddPath(root))));
++
++  // A version outside the sources, which a scan never looks at
++  const std::string elsewhere{
++      CSpecialProtocol::TranslatePath("special://temp/RefreshedElsewhere/")};
++  const std::string elsewhereExtra{URIUtils::AddFileToFolder(elsewhere, "Extras", "Other.mkv")};
++  XFILE::CDirectory::RemoveRecursive(elsewhere);
++  ASSERT_TRUE(CUtil::CreateDirectoryEx(URIUtils::GetDirectory(elsewhereExtra)));
++  {
++    XFILE::CFile file;
++    ASSERT_TRUE(file.OpenForWrite(elsewhereExtra));
++    file.Close();
++  }
++  CFileItem version{URIUtils::AddFileToFolder(elsewhere, "Movie Extended.mkv"), false};
++  ASSERT_TRUE(m_db.AddVideoAsset(VideoDbContentType::MOVIES, idMovie, VIDEO_VERSION_ID_DEFAULT,
++                                 VideoAssetType::VERSION, version));
++
++  const auto advancedSettings{CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
++  const bool fastHash{std::exchange(advancedSettings->m_bVideoLibraryUseFastHash, true)};
++  m_db.SetPathHash(folder, KODI::VIDEO::UTILS::GetFastHash(folder, {}));
++
++  KODI::VIDEO::CVideoInfoScannerArt art;
++  KODI::VIDEO::CVideoInfoScannerExtras scanner{m_db, art};
++  scanner.AddVideoExtrasBesideDisc(root, true, {});
++  EXPECT_EQ(m_db.GetVideoVersionInfo(video).m_assetTypeId, -1);
++
++  // Without folder names a movie has no extras folders
++  scanner.AddMovieExtras(idMovie, false, {});
++  EXPECT_EQ(m_db.GetVideoVersionInfo(video).m_assetTypeId, -1);
++
++  scanner.AddMovieExtras(idMovie, true, {});
++  const VideoAssetInfo extra{m_db.GetVideoVersionInfo(video)};
++  EXPECT_EQ(extra.m_assetType, VideoAssetType::EXTRA);
++  EXPECT_EQ(extra.m_idMedia, idMovie);
++  EXPECT_EQ(m_db.GetVideoVersionInfo(elsewhereExtra).m_assetTypeId, -1);
++
++  advancedSettings->m_bVideoLibraryUseFastHash = fastHash;
++  XFILE::CDirectory::RemoveRecursive(root);
++  XFILE::CDirectory::RemoveRecursive(elsewhere);
++}
