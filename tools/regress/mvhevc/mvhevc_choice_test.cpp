@@ -410,7 +410,17 @@ static void HeldBack()
       {"the copies", {0.2, 25.0, 29.0}, HeldBy::COPY},
       {"NVDEC: the copies out of the card", {1.0, 23.0, 25.0}, HeldBy::COPY},
       {"NVDEC: the decoder", {18.0, 5.0, 25.0}, HeldBy::DECODER},
+      // late still for something that is over, and faster than the video: 48 pictures a second
+      {"catching up, the decoder the slowest", {14.0, 0.0, 15.0, 20.85}, HeldBy::NOTHING},
+      {"catching up, the drawing the slowest", {0.2, 0.1, 15.4, 20.85}, HeldBy::NOTHING},
+      {"as fast as the video and late: the drawing", {0.2, 0.1, 20.85, 20.85}, HeldBy::DRAW},
+      {"slower than the video: the decoder", {24.6, 0.0, 25.0, 20.85}, HeldBy::DECODER},
   };
+  // the time of the video between two pictures, by theirs: 48 a second, in a file that keeps milliseconds
+  CHECK(VideoMs(1000000, 1021000) == 21.0 && VideoMs(-21000, 0) == 21.0, "the video between two pictures");
+  CHECK(VideoMs(INT64_MIN, 21000) == 0.0 && VideoMs(21000, INT64_MIN) == 0.0, "a picture without its time");
+  CHECK(VideoMs(21000, 21000) == 0.0 && VideoMs(42000, 21000) == 0.0 && VideoMs(0, 1000000) == 0.0,
+        "a time repeated, before, or after a jump");
   for (const Case& c : cases)
   {
     CHECK(WhoHoldsBack(c.times) == c.by, "%s: %d", c.what, static_cast<int>(WhoHoldsBack(c.times)));
