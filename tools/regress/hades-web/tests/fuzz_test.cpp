@@ -289,7 +289,7 @@ private:
           const size_t size = One(3) ? MOST_PIECE + Pick(2) : 1 + Pick(200);
           message.insert(message.end(), size, static_cast<uint8_t>(m_random()));
           if (const auto piece = ParseOrder(message))
-            p.uploaded = static_cast<uint32_t>(piece->number) + static_cast<uint32_t>(piece->file.size());
+            p.uploaded = static_cast<uint32_t>(piece->number) + static_cast<uint32_t>(piece->piece.size());
         }
       }
       if (const auto order = ParseOrder(message))
@@ -402,7 +402,7 @@ private:
       m_line = 0;
       return;
     }
-    Check(order.file.size() <= FindRule(static_cast<uint8_t>(order.op))->takes, "a file with an order that takes none, or not that much");
+    Check(order.File().size() <= FindRule(static_cast<uint8_t>(order.op))->takes, "a file with an order that takes none, or not that much");
     int& given = m_given[{static_cast<int>(order.op), order.number, order.name + "/" + order.text}];
     Check(given > 0, "an order that nobody gave, or twice");
     --given;

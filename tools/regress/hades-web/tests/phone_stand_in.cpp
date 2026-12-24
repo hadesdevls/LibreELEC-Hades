@@ -81,10 +81,10 @@ public:
       const bool takes = FindRule(static_cast<uint8_t>(order.op))->takes;
       if (takes)
         std::ofstream(file, std::ios::binary)
-            .write(reinterpret_cast<const char*>(order.file.data()), static_cast<std::streamsize>(order.file.size()));
+            .write(reinterpret_cast<const char*>(order.File().data()), static_cast<std::streamsize>(order.File().size()));
       Print("order " + std::to_string(static_cast<int>(order.op)) + " " + std::to_string(order.number) + " " +
             Hex(AsView(order.text)) + " " + std::to_string(static_cast<int>(level)) + " " + ResultName(result) +
-            (order.name.empty() && !takes ? "" : " " + order.name + " " + std::to_string(order.file.size())));
+            (order.name.empty() && !takes ? "" : " " + order.name + " " + std::to_string(order.File().size())));
       const auto wanted = comes.find(static_cast<int>(order.op));
       if (result == Result::DONE && wanted != comes.end())
         result = wanted->second;
