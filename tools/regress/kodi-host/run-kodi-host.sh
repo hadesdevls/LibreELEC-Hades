@@ -1608,7 +1608,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
         $CXX $([ $t = cachedefaults ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN -I $X \
           $S/setup/cachedefaults_test.cpp -o $D/t ;;
       dvpathprior|dvpathprior-old-rule)
-        $CXX $([ $t = dvpathprior ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN -I $K/$GB \
+        $CXX $([ $t = dvpathprior ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $K/$GB \
           $S/setup/dvpathprior_test.cpp -o $D/t ;;
       # (a measure of time: no sanitizer, optimised as the image is)
       vrr_pacer) $CXX ${WERR:-} -O2 -I $X $H/vrr_pacer_bench.cpp -o $D/t ;;

@@ -4449,6 +4449,15 @@ MUTANTS = [
         '    if (!item.empty() && !versioned(item))', '    if (!item.empty())')], {'dvpathprior': 'exit'}),
     m('dvpathprior-low-latency-never-compared', 'xbmc/windowing/gbm/DVPathChoice.h', [(
         '  return wanted && !lowLatency && fits;', '  return wanted && fits;')], {'dvpathprior': 'exit'}),
+    # the fidelity step-down levels that another build found (Levels() of the same test)
+    m('dvstepprior-times-taken', 'xbmc/windowing/gbm/DVStepDown.h', [(
+        '      if (elsewhere)\n', '      if (elsewhere && false)\n')], {'dvpathprior': 'exit'}),
+    m('dvstepprior-never-tried', 'xbmc/windowing/gbm/DVStepDown.h', [(
+        'if ((untried ? average : estimate) <= ', 'if (!untried && estimate <= ')], {'dvpathprior': 'exit'}),
+    m('dvstepprior-tried-without-room', 'xbmc/windowing/gbm/DVStepDown.h', [(
+        'if ((untried ? average : estimate) <= ', 'if ((untried ? 0.0 : estimate) <= ')], {'dvpathprior': 'exit'}),
+    m('dvstepprior-taken-as-own', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', [(
+        'Recall(steps[layered], elsewhere)', 'Recall(steps[layered])')], {'dvpathprior': 'exit'}),
 
     # ---- the network control of a projector (xbmc/network/Projector*): each rule of its protocols, of its policy and
     # of the addresses it takes, changed

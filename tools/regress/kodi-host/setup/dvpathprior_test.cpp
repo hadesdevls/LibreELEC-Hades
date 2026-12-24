@@ -9,9 +9,15 @@
 // llvmpipe) and NVIDIA with their versions changed, the memory with entries of two GPUs and of Hades up to 1.1 (no
 // gpu), what a new build is given, and a CDVPathChoice that recalls it: composed from its first frame. With -DOLD_RULE
 // the test carries the rule of 1.1 (nothing for a key that has nothing), which must fail.
+// Since 3.0 also the fidelity step-down levels (DVStepDown.h) that another build found: a GPU that went down with the
+// shaders of that one starts at its level, and goes back up as far as the lighter ones of this build let it.
 #include "DVPathChoice.h"
+#include "DVStepDown.h"
 
+#include <cstdint>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 using namespace KODI::WINDOWING::GBM;
@@ -40,6 +46,105 @@ static bool Given(const std::string& all, uint64_t key, uint64_t gpu, std::strin
 #else
   return CDVPathMemory::Prior(all, gpu, plain, layered);
 #endif
+}
+
+// ---- a film of ten minutes at 23.976 Hz on a GPU whose frames take what \p ms says for each level, k times
+struct Film
+{
+  int first = -1; // the level of its first frame ...
+  int last = -1; // ... and of its last one
+  int late = 0; // frames that did not fit in their refresh
+  int ups = 0; // changes to a level above
+};
+
+static Film Play(CDVStepDown& steps, const double (&ms)[CDVStepDown::LEVELS], double k)
+{
+  constexpr uint64_t FORMAT = (UINT64_C(1) << 63) | 4096;
+  constexpr unsigned int LADDER = 15;
+  constexpr double PERIOD = 1001.0 / 24.0;
+  constexpr auto PACE = CDVStepDown::Pace::WAITING;
+  Film film;
+  steps.Restart();
+  for (int n = 0; n < 24 * 600; ++n)
+  {
+    const int level = steps.Draw(FORMAT, LADDER).level;
+    if (film.first < 0)
+      film.first = level;
+    film.last = level;
+    const double took = ms[level] * k * (1.0 + 0.01 * ((n * 7) % 5 - 2));
+    const bool late = took > 0.8 * PERIOD;
+    film.late += late;
+    const auto step = steps.Measured(FORMAT, level, took, PERIOD, PACE, false, true, LADDER);
+    film.ups += step.changed && step.to < step.from;
+    steps.Presented(FORMAT, level, late, PACE, LADDER);
+  }
+  film.last = steps.Draw(FORMAT, LADDER).level;
+  return film;
+}
+
+static std::string Say(const Film& f)
+{
+  return "from level " + std::to_string(f.first) + " to " + std::to_string(f.last) + ", " + std::to_string(f.late) +
+         " late, up " + std::to_string(f.ups) + " times";
+}
+
+static void Levels()
+{
+  // a FEL picture in Low-Latency at the levels 0 to 3, in ms, measured on the integrated GPU of a Ryzen 9 7950X3D by
+  // D3D12 with the shaders of 2.0 and with those of 3.0 (the quickest picture of each level, with derivatives in place
+  // of the quad operations that D3D12 lacks); \p k is how many times slower the GPU of the check is
+  constexpr double BEFORE[] = {12.38, 11.81, 11.46, 7.84};
+  constexpr double NOW[] = {8.93, 9.06, 9.18, 7.52};
+  const auto kept = [&](double k)
+  {
+    CDVStepDown old;
+    const Film film = Play(old, BEFORE, k);
+    Check(film.last == 3, "with the shaders of before that GPU ends at level 3: " + Say(film));
+    return old.Known();
+  };
+  {
+    // it went down with the shaders of before, and with those of now it keeps up at the faithful picture
+    const std::string known = kept(3.0);
+    CDVStepDown steps;
+    Check(steps.Recall(known, true), "the levels of another build are taken: '" + known + "'");
+    const Film film = Play(steps, NOW, 3.0);
+    Check(film.first == 3 && film.last == 0 && film.late == 0, "back to the faithful picture: " + Say(film));
+    // ... also in a later session of this build, when no film of that format was played in the first one
+    CDVStepDown first;
+    first.Recall(known, true);
+    CDVStepDown second;
+    Check(second.Recall(first.Known()), "kept by this build before it is played: '" + first.Known() + "'");
+    const Film later = Play(second, NOW, 3.0);
+    Check(later.first == 3 && later.last == 0 && later.late == 0, "back in a later session: " + Say(later));
+    // what this build found itself is taken with its times, as before
+    CDVStepDown own;
+    Check(own.Recall(known) && own.Known() == known, "of this build, the times too: '" + own.Known() + "'");
+  }
+  {
+    // no room to spare at its level: it stays there, and no frame is late for a trial
+    CDVStepDown steps;
+    steps.Recall(kept(4.0), true);
+    const Film film = Play(steps, NOW, 4.0);
+    Check(film.first == 3 && film.last == 3 && film.late == 0 && film.ups == 0, "it stays: " + Say(film));
+  }
+  {
+    // room to spare, and the level above does not keep up: tried once, for no more than a window and what is left out
+    // after a change, and what was measured is kept
+    CDVStepDown steps;
+    steps.Recall(kept(3.75), true);
+    const Film film = Play(steps, NOW, 3.75);
+    Check(film.last == 3 && film.ups == 1 && film.late > 0 && film.late <= 60, "tried once: " + Say(film));
+    CDVStepDown second;
+    second.Recall(steps.Known());
+    const Film later = Play(second, NOW, 3.75);
+    Check(later.last == 3 && later.ups == 0 && later.late == 0, "not tried again: " + Say(later));
+  }
+  // the window system says which of the two it is
+  std::ifstream file(KODI_TREE "/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
+  const std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  Check(source.find("elsewhere = !CDVPathMemory::Get(all, m_dvPathKey, texts[0], texts[1]);") != std::string::npos &&
+            source.find("m_dvStep.Kept()[layered].Recall(steps[layered], elsewhere)") != std::string::npos,
+        "the window system tells the levels of another build from its own");
 }
 
 int main()
@@ -136,6 +241,8 @@ int main()
   Check(DVSourceWay(true, false, true), "a picture in the source transport is drawn directly without a comparison");
   Check(!DVSourceWay(true, true, true), "the two ways of Low-Latency are compared");
   Check(!DVSourceWay(false, false, true) && !DVSourceWay(true, false, false), "those of a converted picture too");
+
+  Levels();
 
   std::printf("DVPATHPRIOR: %d checks, %d failed\n", checks, fails);
   if (fails)
