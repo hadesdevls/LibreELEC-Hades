@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Mon, 7 Dec 2026 22:50:35 -0600
+Subject: [PATCH] [filesystem][CFileCache] Read unknown forward capacity as
+ empty cache
+
+With the cache on disk (memorysize zero) the forward capacity is the
+source file size, which is zero for unknown-size sources such as
+streams. The adaptive cache level then divides by zero, and the
+resulting NaN read factor makes every throttle comparison false, so
+the cache thread waits forever without writing a single byte and
+reads time out seconds later.
+
+Unknown capacity now reads as an empty cache, the most lenient read
+factor, which matches the unbounded nature of the disk cache.
+
+(cherry picked from commit dd9b6149fe0997bb47128997879fd047e055337a)
+---
+ xbmc/filesystem/FileCache.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index 4aca683e31791b1fa9a3091ac9101111d2be73cc..61dcd0f2befba1ae3939ab0ebd35f4e7df92deca 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -539,8 +539,9 @@ void CFileCache::Process()
+     // variable read factor based on cache level
+     if (useAdaptativeReadFactor && !byTurns)
+     {
+-      // cache level [0.0 - 1.0]
+-      const double level = static_cast<double>(m_writePos - m_readPos) / m_maxForward;
++      // cache level [0.0 - 1.0]; unknown forward capacity reads as an empty cache
++      const double level =
++          m_maxForward > 0 ? static_cast<double>(m_writePos - m_readPos) / m_maxForward : 0.0;
+       readFactor = static_cast<float>(level * -2.5 + 4.0); // read factor [4.0x - 1.5x]
+     }
+ 
