@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:24:28 +0000
+Subject: [PATCH] [Hades][Web] Let a test of a speaker end where nothing plays
+ it
+
+The voice of a speaker waited for as long as the output took nothing: a
+receiver that is turned off meanwhile kept one of the threads of Kodi.
+After two seconds of that it ends.
+---
+ xbmc/network/hadesweb/WebSound.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/WebSound.cpp b/xbmc/network/hadesweb/WebSound.cpp
+index 285daeaf90832270d3ed1426dd8169403e04cbcd..28694b0de1fac1daac880864c7d4cf686eb4a8d2 100644
+--- a/xbmc/network/hadesweb/WebSound.cpp
++++ b/xbmc/network/hadesweb/WebSound.cpp
+@@ -223,11 +223,15 @@ void Speak(CAEChannelInfo layout, unsigned int speaker, int serial)
+       const double fade = std::min({1.0, now / static_cast<double>(FADE), left / static_cast<double>(FADE)});
+       noise[i] = static_cast<float>(std::clamp((b0 + b1 + b2 + white * 0.1848) * 0.06 * fade, -0.5, 0.5));
+     }
+-    for (unsigned int done = 0; done < BLOCK && g_voice == serial;)
++    for (unsigned int done = 0, waits = 0; done < BLOCK && g_voice == serial;)
+     {
+       const unsigned int took = stream->AddData(planes.data(), done, BLOCK - done, nullptr);
+       done += took;
+-      if (!took)
++      waits = took ? 0 : waits + 1;
++      // (an output that went away takes nothing: nobody hears the rest)
++      if (waits > 200)
++        return stream.get_deleter().setFinish(false);
++      if (waits)
+         std::this_thread::sleep_for(10ms);
+     }
+   }
