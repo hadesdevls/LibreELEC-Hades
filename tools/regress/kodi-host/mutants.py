@@ -58,6 +58,7 @@ POR = 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp'
 KEPT = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h'
 SAH = 'xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h'
 MMGR = 'xbmc/storage/MediaManager.cpp'
+FIMG = 'xbmc/guilib/FFmpegImage.cpp'
 FPO, OWN = G + 'FramePackedOwn.h', G + 'OwnScanout.cpp'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
 LS, WSG, EGLES = G + 'drm/LinkStatus.h', G + 'WinSystemGbm.cpp', G + 'WinSystemGbmGLESContext.cpp'
@@ -9534,4 +9535,13 @@ MUTANTS += [
     m('disc-drive-of-two-names-before', MMGR, [('return device.string();', 'return translatedDevicePath;')], {'discreads': 1}),
     m('disc-events-wait-for-the-unmount-before', MMGR, [('lock(m_CritSecStorageProvider, std::try_to_lock);\n', 'lock(m_CritSecStorageProvider);\n')], {'discreads': 1}),
     m('disc-drive-asked-under-the-lock-before', 'xbmc/storage/DetectDVDType.cpp', [('  const DriveState polledState{PollDriveState()};\n', ''), ('switch (polledState)', 'switch (PollDriveState())')], {'discreads': 1}),
+    # (2.1) a photo with an ICC profile converted to sRGB, photoicc/
+    m('photoicc-as-srgb-before', FIMG, [('  if (!srgb || IsSRGB(profile.get(), srgb.get()))\n    return;\n', '  return;\n')], {'photoicc': 2}),
+    m('photoicc-srgb-converted-too', FIMG, [('if (!srgb || IsSRGB(profile.get(), srgb.get()))', 'if (!srgb)')], {'photoicc': 1}),
+    m('photoicc-stride-of-the-width', FIMG, [('static_cast<cmsUInt32Number>(linesize)}', 'static_cast<cmsUInt32Number>(width * 4)}')], {'photoicc': 1}),
+    m('photoicc-profile-of-any-size', FIMG, [(' || sideData->size > MAX_ICC_PROFILE_SIZE)', ')')], {'photoicc': 1}),
+    m('photoicc-hdr-as-sdr-before', FIMG, [('  if (frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67)\n    return;\n', '')], {'photoicc': 2}),
+    m('photoicc-tiles-without-profile-before', FIMG, [('  if (profile)\n    std::memcpy(profile->data, tileProfile->data, tileProfile->size);', '  av_frame_remove_side_data(canvas, AV_FRAME_DATA_ICC_PROFILE);')], {'photoicc': 1}),
+    m('photoicc-lcms-in-the-video', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp', [('#include "LinuxRendererGLES.h"\n', '#include "LinuxRendererGLES.h"\n#include "ColorManager.h"\n')], {'photoicc_src': 1}),
+    m('photoicc-colour-management-with-gles', 'system/settings/settings.xml', [('<setting id="videoscreen.cmsenabled" type="boolean" label="36560" help="36561">\n          <requirement>\n            <or>\n', '<setting id="videoscreen.cmsenabled" type="boolean" label="36560" help="36561">\n          <requirement>\n            <or>\n              <condition>HAS_GLES</condition>\n')], {'photoicc_src': 1}),
 ]

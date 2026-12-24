@@ -4353,5 +4353,86 @@ stage_disc() {
 }
 STAGES="$STAGES disc"
 
+# (2.1) a photo with the ICC profile of a wider gamut (Display P3 of telephones) converted to sRGB: the code of
+# CFFmpegImage with lcms2 and FFmpeg's frames against the arithmetic of the two colour spaces
+# (photoicc/photoicc_test.cpp), what building Kodi with lcms2 reaches, which is no video of this renderer
+# (photoicc/photoicc_src.py), the recipes, and their mutants
+# lcms2 for the host: of its recipe where its archive is in REGRESS_SOURCES, else the copy inside the OpenJDK of the
+# build folder; shared by the lanes: echoes its folder (lcms2.h, liblcms2.a, from)
+lcms_host() {
+  local v sha arch src from d
+  v=$(rg_pkgvar packages/graphics/lcms2 PKG_VERSION)
+  sha=$(rg_pkgvar packages/graphics/lcms2 PKG_SHA256)
+  if arch=$(rg_source lcms2 "lcms2-$v.tar.gz" 2> /dev/null) && [ -n "$arch" ]; then
+    [ "$(sha256sum < "$arch" | cut -d' ' -f1)" = "$sha" ] || { echo "$arch: not the PKG_SHA256 of the recipe" >&2; return 1; }
+    from="lcms2 $v of its recipe"
+  else
+    src=$(ls -d "$REGRESS_LE_BUILD"/build/openjdk-*/src/java.desktop/share/native/liblcms 2> /dev/null | tail -n 1)
+    [ -f "$src/lcms2.h" ] || { echo "no archive of lcms2 $v and no OpenJDK in $REGRESS_LE_BUILD" >&2; return 1; }
+    from="lcms2 $(sed -n 's/^#define LCMS_VERSION *\([0-9]*\).*/\1/p' "$src/lcms2.h") inside OpenJDK"
+  fi
+  d=$RG_SHARED/lcms-$(printf '%s' "$from" | sha256sum | cut -c1-12)
+  rg_locked "$(basename "$d")" bash -c '
+    [ -f "$1/.regress-done" ] && exit 0
+    rm -rf -- "$1" && mkdir -p "$1/src" "$1/o" || exit 1
+    if [ -n "$2" ]; then
+      tar --no-same-owner -xzf "$2" -C "$1/src" --strip-components=1 && mv "$1/src/src"/*.[ch] "$1/src/include"/*.h "$1/src/"
+    else
+      cp "$3"/cms*.c "$3"/*.h "$1/src/"
+    fi || exit 1
+    cd "$1/src" && ls cms*.c | xargs -P "$4" -I{} gcc -O2 -w -I. -c {} -o ../o/{}.o &&
+      ar rcs ../liblcms2.a ../o/*.o && mv lcms2.h .. && cd .. && rm -rf -- src o && echo "$5" > from && touch .regress-done
+  ' _ "$d" "$arch" "${src:-}" "$RG_JOBS" "$from" > "$RG_SHARED/lcms.log" 2>&1 || { cat "$RG_SHARED/lcms.log" >&2; return 1; }
+  echo "$d"
+}
+eval "build_before_photoicc() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    photoicc)
+      mkdir -p "$3" && {
+        $RG_PY "$H/photoicc/photoicc_gen.py" "$2" "$3" &&
+          $CXX ${WERR:-} $SAN -fno-sanitize-recover=all -pthread -DHAVE_LCMS2 -DCMS_NO_REGISTER_KEYWORD -I "$3" \
+            -isystem "$LCMS" -isystem "$FFB/include" "$H/photoicc/photoicc_test.cpp" "$LCMS/liblcms2.a" \
+            "$FFB/lib/libavutil.a" -lm -o "$3/t"
+      } > "$3/build.log" 2>&1 < /dev/null ;;
+    photoicc_src) mkdir -p "$3" && cp "$H/photoicc/photoicc_src.py" "$3/t" ;;
+    *) build_before_photoicc "$@" ;;
+  esac
+}
+eval "run_before_photoicc() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    photoicc) timeout 60 "$3/t" ;;
+    photoicc_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_photoicc "$@" ;;
+  esac
+}
+eval "pass_re_before_photoicc() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    photoicc) echo '^ALL PASSED: 15 of 15$' ;;
+    photoicc_src) echo '^PHOTOICC-SRC PASSED$' ;;
+    *) pass_re_before_photoicc "$@" ;;
+  esac
+}
+eval "fail_re_before_photoicc() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in photoicc|photoicc_src) echo '^FAIL: ' ;; *) fail_re_before_photoicc "$@" ;; esac; }
+stage_photoicc() {
+  local km
+  FFB=$(rg_ff_bridge) || rg_fail "the FFmpeg of the bridge"
+  LCMS=$(lcms_host) || rg_fail "lcms2 for the host"
+  km=$(git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:packages/mediacenter/kodi/package.mk")
+  if grep -q '^PKG_DEPENDS_TARGET+=" lcms2"$' <<< "$km" && grep -q -- '-DENABLE_LCMS2=ON ' <<< "$km" &&
+    git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:packages/python/graphics/Pillow/package.mk" | grep -q -- '--disable-lcms'; then
+    rg_item photoicc-recipe PASSED "Kodi brings lcms2 $(rg_pkgvar packages/graphics/lcms2 PKG_VERSION) and Pillow does not look for it (tested with $(cat "$LCMS/from"))"
+  else
+    rg_item photoicc-recipe FAILED "the recipes do not bring lcms2 to Kodi, or let Pillow find it or not"
+  fi
+  check photoicc photoicc_src
+  mutants photoicc photoicc_src
+  mutants_clean
+}
+STAGES="$STAGES photoicc"
+
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"
