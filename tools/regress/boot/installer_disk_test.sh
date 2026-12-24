@@ -7,6 +7,7 @@
 # hades-beside says them (card, serials: beside_test.py checks those). The functions are the installer's own, up to the
 # line where it starts to write, with the disks of a made up folder and with stubs of parted and whiptail. What it does has to be
 # what the installer of before does: the same disks offered, the same one chosen, the same questions, and no other command.
+# The screens that ask in its place (hades-installer-screen) are not there here: installer_screens_test.py looks at them.
 #
 # Usage: installer_disk_test.sh <busybox> <installer> <installer of before>
 # Exit 0 when every check passes, 1 when one fails, 2 when the test could not run.
@@ -21,7 +22,7 @@ check() { if [ "$2" = "$3" ]; then ok=$((ok + 1)); echo "ok   $1"; else bad=$((b
 has() { case "$2" in *"$3"*) check "$1" yes yes;; *) check "$1" "$2" "...$3...";; esac; }
 
 mkdir -p "$T/bin" "$T/tmp"
-for a in sh cat grep sed cut head tr echo printf rm; do ln -s "$BB" "$T/bin/$a"; done
+for a in sh cat grep sed cut head tail tr echo printf rm; do ln -s "$BB" "$T/bin/$a"; done
 for d in sda sdb nvme0n1; do mkdir -p "$T/sys/$d/queue"; echo 512 > "$T/sys/$d/queue/logical_block_size"; echo 0 > "$T/sys/$d/ro"; done
 echo 3 > "$T/sys/sda/diskseq"; echo 4 > "$T/sys/sdb/diskseq"; echo 1 > "$T/sys/nvme0n1/diskseq"
 for d in sda sdb nvme0n1; do echo 1000215216 > "$T/sys/$d/size"; done
@@ -60,12 +61,15 @@ chmod +x "$T/bin/parted" "$T/bin/whiptail" "$T/bin/beside"
 part() { # the functions of an installer, up to where it writes
   sed -n -e '/^get_device_unmount() {/,/^}/p' -e '/^create_device_list() {/,/^}/p' -e '/^hades_disk_id() {/,/^}/p' \
       -e '/^hades_disk_held() {/,/^}/p' -e '/^hades_disk_read_only() {/,/^}/p' -e '/^hades_disk_chosen() {/,/^}/p' "$1"
+  # (what asks, since there are screens)
+  sed -n -e '/^HADES_SCREEN=/p' -e '/^hades_q() {/,/^}/p' -e '/^hades_q_unready() {/,/^}/p' -e '/^hades_ask() {/,/^}/p' \
+      -e '/^hades_text() {/,/^}/p' -e '/^hades_begin() {/,/^}/p' "$1"
   sed -n '/^do_install_quick() {/,/# start the progress bar/p' "$1"
   echo '  echo "it writes to $INSTALL_DEVICE ($PART1 $PART2 $HADES_DISKSEQ)" >> $HT/ran'
   echo '}'
 }
 run() { # installer, disk chosen
-  { echo "BACKTITLE=B DIALOG_OPTIONS= TMPDIR=$T/tmp LOGFILE=$T/log BESIDE=$T/bin/beside"
+  { echo "BACKTITLE=B DIALOG_OPTIONS= HADES_TAB=\"$(printf '\t')\" TMPDIR=$T/tmp LOGFILE=$T/log BESIDE=$T/bin/beside"
     echo 'msg_no_device() { echo "no disk" >> $HT/ran; }; prompt_gpt() { :; }; prompt_backup_unpack() { :; }; hades_prepare_boot() { :; }'
     part "$1" | sed -e "s#/sys/block#$T/sys#g" -e "s#/proc/mounts#$T/mounts#g"
     echo do_install_quick; } > "$T/run.sh"

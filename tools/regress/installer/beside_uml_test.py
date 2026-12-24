@@ -4,8 +4,8 @@
 """The installer of the image, whole, putting LibreELEC Hades beside another system and taking it away: its script and
 hades-beside in the system tree of a build folder, in User-Mode Linux (no virtual machine, no right of root), with a medium
 and a disk that are files, a kernel that has their partitions, and a firmware that is a folder. The file systems are made
-and mounted by the programs of the image. The windows are answered by a list (whiptail is replaced), and each answer says
-what its window has to say. No disk of this PC is opened.
+and mounted by the programs of the image. Nothing can be drawn there (no display), so the installer asks with its windows,
+which are answered by a list (whiptail is replaced), and each answer says what its window has to say. No disk of this PC is opened.
 
 usage: beside_uml_test.py <tree> <build folder> <folder of the kernels> <folder with grub.cfg and syslinux.cfg> <work folder>
 BESIDE_ONLY="way U4": only those cases (way, cut, damaged, secure) and mutations; REGRESS_JOBS: how many at a time (4).
@@ -27,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TREE, BUILD, UML, MENUS, WORK = (os.path.abspath(p) for p in sys.argv[1:6])
 SCRIPTS = os.path.join(TREE, 'packages/tools/installer/scripts')
 LIBRARY = os.path.join(TREE, 'tools/hades-installer-linux/LibreELEC-Hades-Installer.py')
+SCREEN = os.path.join(TREE, 'projects/Generic/filesystem/usr/lib/libreelec/hades_screen.py')
 sys.argv = [os.path.join(HERE, 'beside_test.py'), os.path.join(SCRIPTS, 'hades-beside'), LIBRARY, os.path.join(WORK, 'host')]
 sys.path.insert(0, HERE)
 import beside_test as B  # noqa: E402
@@ -41,6 +42,7 @@ mount -t tmpfs tmpfs /sys/firmware && mkdir -p /sys/firmware/efi/efivars && echo
 cp /storage/efivars/* /sys/firmware/efi/efivars/
 cp -r /usr/lib/libreelec /tmp/libreelec
 cp /storage/files/hades-beside /storage/files/installer-bootmenus /storage/files/hades-installer-linux.py /tmp/libreelec/
+cp /storage/files/hades-installer-screen /storage/files/hades_screen.py /tmp/libreelec/
 mount -o bind /tmp/libreelec /usr/lib/libreelec
 mount -o bind /storage/files/installer /usr/bin/installer
 mount -o bind /storage/files/whiptail /usr/bin/whiptail
@@ -134,7 +136,7 @@ class Pc:
                 f.write(b)
             os.chmod(f'{d}/files/{n}', 0o755)
         for n, src in (('hades-beside', SCRIPTS + '/hades-beside'), ('installer-bootmenus', SCRIPTS + '/installer-bootmenus'),
-                       ('hades-installer-linux.py', LIBRARY)):
+                       ('hades-installer-screen', SCRIPTS + '/hades-installer-screen'), ('hades_screen.py', SCREEN), ('hades-installer-linux.py', LIBRARY)):
             shutil.copy(src, f'{d}/files/{n}')
             os.chmod(f'{d}/files/{n}', 0o755)
         with open(d + '/run.sh', 'w') as f:
@@ -324,7 +326,7 @@ def cut(scripts=None):
         wrong.append(f'after the cut the disk is {state}')
     if pc.pc.nvram() != pc.nvram:
         wrong.append('the boot menu of the PC changed before the end')
-    said = pc.start([MAIN, 'Uses only free space|/dev/ubdb|0', 'was not finished on this disk||0', 'LibreELEC Hades is installed||0', LEAVE])
+    said = pc.start([MAIN, 'Uses only free space|/dev/ubdb|0', 'was not finished on this disk|finish|0', 'LibreELEC Hades is installed||0', LEAVE])
     wrong += ['finished: ' + said[-500:]] * ('WRONG' in said) + pc.installed()
     pc.drop()
     return wrong
@@ -371,9 +373,9 @@ MUTATIONS = (
     ('the medium is not made writable for the notes', way, 'WRONG WINDOW', [('  mount -o remount,rw /flash >> $LOGFILE 2>&1\n}', '  true\n}')]),
     ('the boot loader of the medium is not taken', secure, 'the boot loader', [('  [ -n "$BESIDE_SECURE" ] || return 0\n', '  return 0\n')]),
     ('the key is not taken', secure, 'the key slot', [('  if [ -n "$BESIDE_SECURE" ]; then\n    hades_beside secure /flash "$1/key"', '  if false; then\n    hades_beside secure /flash "$1/key"')]),
-    ('the storage is not unmounted', way, 'is in use now', [('    umount $TMPDIR/part2 >> $LOGFILE 2>&1 || { hades_fail "The storage partition could not be written to the end."; exit 1; }\n', '')]),
+    ('the storage is not unmounted', way, 'is in use now', [('    umount $TMPDIR/part2 >> $LOGFILE 2>&1 || { hades_fail "The storage partition could not be written to the end." 35065; exit 1; }\n', '')]),
     ('a copy that failed is not a failure', damaged, 'WRONG WINDOW', [('  [ "$(cat "$TMPDIR/beside_status")" = 0 ]\n', '  true\n')]),
-    ('an installation that was cut starts again from the beginning', cut, 'WRONG WINDOW', [('0) hades_beside_ready && hades_beside_write resume;;', '0) hades_beside_ready && hades_beside_write begin;;')]),
+    ('an installation that was cut starts again from the beginning', cut, 'WRONG WINDOW', [('finish) hades_beside_ready && hades_beside_write resume;;', 'finish) hades_beside_ready && hades_beside_write begin;;')]),
 )
 
 

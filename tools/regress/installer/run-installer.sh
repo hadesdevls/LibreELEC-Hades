@@ -265,6 +265,7 @@ mutations() {
 }
 
 BESIDE=packages/tools/installer/scripts
+SCREEN=projects/Generic/filesystem/usr/lib/libreelec/hades_screen.py
 
 stage_beside() {
   local T=$RG_W/le-beside L=$RG_W/logs/beside.log v
@@ -291,7 +292,7 @@ stage_besideuml() {
   if [ -z "${REGRESS_LE_BUILD:-}" ] || [ ! -x "${REGRESS_UML:-}/linux-a" ]; then
     rg_item besideuml NOT-RUN "REGRESS_LE_BUILD, or REGRESS_UML with linux-a, is not set"; return 0
   fi
-  rg_le_tree "$T" $BESIDE $SCRIPT scripts/mkimage && medium_menus "$T" "$T/menus" > "$RG_W/logs/besideuml-menus.log" 2>&1 ||
+  rg_le_tree "$T" $BESIDE $SCRIPT $SCREEN scripts/mkimage && medium_menus "$T" "$T/menus" > "$RG_W/logs/besideuml-menus.log" 2>&1 ||
     { rg_item besideuml FAILED "no $BESIDE, or no menus, at $REGRESS_LE_REF"; return 1; }
   # (not alone, -I: it is made of two files)
   rg_log "$L" python3 -B "$HERE/beside_uml_test.py" "$T" "$REGRESS_LE_BUILD" "$REGRESS_UML" "$T/menus" "$RG_W/besideuml"

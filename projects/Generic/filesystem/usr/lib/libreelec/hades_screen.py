@@ -41,6 +41,15 @@ def language():
     return ask_functions('screen_lang')[1] or 'en_gb'
 
 
+def text(program=PROGRAM):
+    """the console shows its text, where a program left its last screen on the displays ("next")"""
+    try:
+        subprocess.run([program, 'screen', '-'], input=b'end text\n', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def word(field):
     """a field of a line: nothing in it ends the line or begins another field"""
     return ''.join(' ' if c in '\t\r\n' else c for c in str(field))
@@ -56,6 +65,10 @@ class Screen:
                                         stderr=subprocess.DEVNULL, close_fds=True)
         except (OSError, ValueError):
             self.run = None
+
+    def alive(self):
+        """whether the program that draws is still there"""
+        return self.run is not None and self.run.poll() is None
 
     def gone(self):
         """the program has ended, or does not answer: the console shows its text"""

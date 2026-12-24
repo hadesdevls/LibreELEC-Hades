@@ -30,6 +30,12 @@
 #                drawn for this computer (screens_build.sh, screens_test.py): every screen in every language on four sizes
 #                with no text cut, the progress, the code for a phone read back, every text named and used, and the
 #                pictures of the menu that the tree keeps
+#   installerscreens  (3.0) the questions, the progress and the end of the installer of the image, as screens
+#                (installer_screens_test.py: the shell and the program of the tree with the busybox of the image, on a
+#                console of its own, with made up disks and steps that write nothing): every way through them and what
+#                each answer does; that Enter alone, a key held down, or a screen that ends or stops, never erases or
+#                installs anything, nor stops what is being installed; the windows of before where nothing can be
+#                drawn; no text cut, in every language, with the longest words; and eleven mutations
 #   termfont     the frame of GRUB's editor of an entry drawn as gfxterm draws it with the terminal's font of every
 #                theme of the boot menu (term_font_test.py: packages/tools/grub/theme/hades, its theme.txt and
 #                fonts/mono-*.pf2): every line glyph fills its cell, the top and bottom lines and the sides straight and
@@ -377,7 +383,7 @@
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
 # folder ($REGRESS_LE_BUILD/install_pkg/busybox-*).
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
-#                                                              screens scripts netwait notreturned codecs afternvidia nvidiasleep
+#                                                              screens installerscreens scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
@@ -622,12 +628,26 @@ stage_screens() {
   local L v why T=$RG_W/le-screens
   why=$(screens_made) || { rg_item screens FAILED "${why:-the build folder}"; return 1; }
   python3 -I -c 'import PIL' 2> /dev/null || { rg_item screens NOT-RUN "no Pillow in the Python of the host"; return 0; }
-  rg_le_tree "$T" packages/sysutils packages/mediacenter projects/Generic/filesystem packages/tools/grub/theme docs
+  rg_le_tree "$T" packages/sysutils packages/mediacenter projects/Generic/filesystem packages/tools/grub/theme packages/tools/installer docs
   L=$RG_W/logs/screens.log
   rg_log "$L" python3 -I -B "$HERE/screens_test.py" "$T" "$RG_W/screens/kit" "$RG_W/screens-work" "$RG_W/screens/screens-test"
   v=$(rg_pass "$L" '^screens: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item screens "$(rg_say "$v")" "$(rg_rest "$v")"
   rg_rm "$RG_W/screens-work" "$T"
+}
+
+# (3.0) the screens of the installer of the image, all of them, as a person goes through them (installer_screens_test.py)
+stage_installerscreens() {
+  local bb L v why T=$RG_W/le-installerscreens
+  bb=$(busybox_of_image)
+  [ -n "$bb" ] || { rg_item installer-screens FAILED "no busybox of the image"; return 1; }
+  why=$(screens_made) || { rg_item installer-screens FAILED "${why:-the build folder}"; return 1; }
+  rg_le_tree "$T" packages/tools/installer projects/Generic/filesystem
+  L=$RG_W/logs/installer-screens.log
+  rg_log "$L" python3 -I -B "$HERE/installer_screens_test.py" "$T" "$RG_W/screens/kit" "$RG_W/screens/screens-test" "$bb" "$RG_W/installer-screens"
+  v=$(rg_pass "$L" '^installer screens: [1-9][0-9]* checks passed, 0 failed$' '^FAIL [^m]')
+  rg_item installer-screens "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$RG_W/installer-screens" "$T"
 }
 
 stage_scripts() {
@@ -2289,4 +2309,4 @@ stage_growstorage() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"

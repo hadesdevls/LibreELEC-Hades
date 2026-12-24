@@ -141,7 +141,8 @@ create_device_list() {
 
   HADES_DEVICE_IDS=""
   # Hades: and their serial numbers, which tell two disks of the same model apart in the menu
-  HADES_SERIALS=$($BESIDE serials 2>> $LOGFILE)
+  # (and what the screens show of them, in $TMPDIR/disks.json)
+  HADES_SERIALS=$($BESIDE serials "$TMPDIR/disks.json" 2>> $LOGFILE)
   for i in $DEVICES; do
     # Hades: what the disk is as it is listed, read before its model and size (hades_disk_chosen compares it with what
     # the disk chosen from the menu is then)
@@ -163,13 +164,18 @@ do_install_quick() {
 
   create_device_list || return
 
-  whiptail --backtitle "$BACKTITLE" --cancel-button "$MSG_CANCEL" \
+  hades_q title 35011
+  hades_q line 35012
+  hades_q disks whole $DEVICES
+  hades_q option no left 35010
+  hades_q show 4
+  hades_ask "- no no" whiptail --backtitle "$BACKTITLE" --cancel-button "$MSG_CANCEL" \
     $DIALOG_OPTIONS --title "$MSG_TITLE" --menu "$MSG_MENU" 20 77 5 \
-    $DEVICE_LIST 2> $TMPDIR/device_for_install
-  [ $? -ne 0 ] && return
+    $DEVICE_LIST
+  [ -z "$HADES_ANSWER" ] || [ "$HADES_ANSWER" = no ] && return
 
   # now we must do everything
-  INSTALL_DEVICE=$(cat "$TMPDIR/device_for_install")
+  INSTALL_DEVICE=$HADES_ANSWER
   INSTALL_DEVICE_FULL=$(echo $DEVICE_LIST | sed "s|.*$INSTALL_DEVICE \([^ ]*\).*|$INSTALL_DEVICE \1|")
 
   case $INSTALL_DEVICE in
@@ -193,10 +199,11 @@ do_install_quick() {
   if ! hades_prepare_boot; then
     MSG_TITLE="Cannot install"
     MSG_DETAIL="\nThe boot menus or the boot loader of this installation medium are not the ones this installer knows, so it cannot give the installed system its boot entries.\n\nNothing was written. The reason is in the installation log.\n"
-    whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
+    hades_q_unready
+    hades_ask "no no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
     return
   fi
-  rm -f "$TMPDIR/install_failed" "$TMPDIR/install_done" "$TMPDIR/install_notes"
+  hades_begin
 
   # Hades: what the disk is and what is on it, as the installers for Windows and for Linux show it before they erase one
   # (where that cannot be read, its name in the menu)
@@ -207,23 +214,43 @@ do_install_quick() {
   MSG_TITLE="Confirmation before installing"
   MSG_DETAIL="\nIf you continue the contents of the target disk will be wiped out:\n\n$HADES_DISK_CARD\n\n"
   DIALOG_OPTIONS="--defaultno"
-  whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" \
+  hades_q title holds $INSTALL_DEVICE
+  hades_q line 35040
+  hades_q disk $INSTALL_DEVICE erased
+  hades_q option no left 35010
+  hades_q option yes right 35041
+  hades_ask "yes no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" \
     $DIALOG_OPTIONS --yesno "$MSG_DETAIL" 0 0
-  [ $? -ne 0 ] && return
+  [ "$HADES_ANSWER" = yes ] || return
 
   MSG_TITLE="Confirmation before installing"
   MSG_DETAIL="\nThis is last chance to abort the installation!\n\nIf you continue the target disk will be wiped out:\n\n$HADES_DISK_CARD\n\n\n"
   DIALOG_OPTIONS="--defaultno"
-  whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" \
+  hades_q title 35046
+  hades_q line 35047
+  hades_q disk $INSTALL_DEVICE erased
+  hades_q option no left 35048
+  hades_q optionline 35049
+  hades_q option yes check 35050
+  hades_ask "yes no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" \
     $DIALOG_OPTIONS --yesno "$MSG_DETAIL" 0 0
-  [ $? -ne 0 ] && return
+  [ "$HADES_ANSWER" = yes ] || return
 
   # start the progress bar (whiptail --gauge)
   # Hades: every step is checked; the first one that fails ends the install there (hades_fail: what is
   # mounted is unmounted, nothing more is written) and it ends in "Install Failed", never in "Install
   # Complete". The boot loader and its menus are written last (hades_install_boot), so a disk whose
   # install stopped before them has nothing that starts.
-  {
+  # (Hades: the steps write how far they are into a file, never to a program that could end or stop: hades_progress)
+  hades_q title 35051
+  hades_q line 35052
+  hades_q disk $INSTALL_DEVICE short
+  hades_q step 0 35053
+  hades_q step 60 34720
+  hades_q step 80 35055
+  [ "$BACKUP_UNPACK" = "1" ] && hades_q step 89 35057
+  hades_progress "Please wait while your system is being setup ..."
+  (
     # remove all partitions
     msg_progress_install "1" "Get all partitions $INSTALL_DEVICE"
     get_partition $INSTALL_DEVICE 2>>$LOGFILE
@@ -232,9 +259,10 @@ do_install_quick() {
     # (Hades: still the disk chosen, not another one put in its place while the questions were asked: the same for the
     # kernel, and with the model, the size and the serial number that the person was shown)
     hades_same_disk && hades_as_shown ||
-      { hades_fail "The disk is no longer the one that was chosen (it was taken out, or another one is in its place). Nothing was written."; exit 1; }
+      { hades_fail "The disk is no longer the one that was chosen (it was taken out, or another one is in its place). Nothing was written." 35064; exit 1; }
+    : > "$TMPDIR/install_written"
     dd if=/dev/zero of=$INSTALL_DEVICE bs=4096 count=1024 2>>$LOGFILE ||
-      { hades_fail "The disk could not be written."; exit 1; }
+      { hades_fail "The disk could not be written." 35065; exit 1; }
 
     # create 2 new partitions (first $PARTSIZE_SYSTEM, second rest)
     # (Hades: before each step that writes to the disk or to one of its partitions, still the disk chosen; a disk put
@@ -245,7 +273,7 @@ do_install_quick() {
       parted -s $INSTALL_DEVICE mklabel gpt >> $LOGFILE 2>&1
     else
       parted -s $INSTALL_DEVICE mklabel msdos >> $LOGFILE 2>&1
-    fi || { hades_fail "The partition table could not be written."; exit 1; }
+    fi || { hades_fail "The partition table could not be written." 35065; exit 1; }
 
     msg_progress_install "9" "Writing Master Boot Record on $INSTALL_DEVICE"
     hades_still_disk || exit 1
@@ -253,7 +281,7 @@ do_install_quick() {
       cat /usr/share/syslinux/gptmbr.bin > $INSTALL_DEVICE
     else
       cat /usr/share/syslinux/mbr.bin > $INSTALL_DEVICE
-    fi || { hades_fail "The master boot record could not be written."; exit 1; }
+    fi || { hades_fail "The master boot record could not be written." 35065; exit 1; }
 
     partsize_system_start=$PARTSIZE_SYSTEM_OFFSET
     partsize_system_end=$(((PARTSIZE_SYSTEM * 1024 * 1024 / 512) + partsize_system_start - 1))
@@ -266,7 +294,7 @@ do_install_quick() {
       parted -s $INSTALL_DEVICE unit s mkpart $DISKLABEL_SYSTEM fat16 -- $partsize_system_start $partsize_system_end >> $LOGFILE 2>&1
     else
       parted -s $INSTALL_DEVICE unit s mkpart primary fat16 -- $partsize_system_start $partsize_system_end >> $LOGFILE 2>&1
-    fi || { hades_fail "The system partition could not be created."; exit 1; }
+    fi || { hades_fail "The system partition could not be created." 35065; exit 1; }
 
     msg_progress_install "13" "Creating partition on $INSTALL_DEVICE"
     hades_still_disk || exit 1
@@ -274,46 +302,46 @@ do_install_quick() {
       parted -s $INSTALL_DEVICE unit s mkpart $DISKLABEL_STORAGE ext4 -- $partsize_storage_start $partsize_storage_end >> $LOGFILE 2>&1
     else
       parted -s $INSTALL_DEVICE unit s mkpart primary ext4 -- $partsize_storage_start $partsize_storage_end >> $LOGFILE 2>&1
-    fi || { hades_fail "The storage partition could not be created."; exit 1; }
+    fi || { hades_fail "The storage partition could not be created." 35065; exit 1; }
 
     msg_progress_install "16" "Setup bootflag on partition 1 of $INSTALL_DEVICE"
     hades_still_disk || exit 1
     parted -s $INSTALL_DEVICE set 1 boot on >> $LOGFILE 2>&1 ||
-      { hades_fail "The system partition could not be marked as the one to start from."; exit 1; }
+      { hades_fail "The system partition could not be marked as the one to start from." 35065; exit 1; }
     if [ "$GPT" = "1" ]; then
       parted -s $INSTALL_DEVICE set 1 legacy_boot on >> $LOGFILE 2>&1 ||
-        { hades_fail "The system partition could not be marked as the one to start from."; exit 1; }
+        { hades_fail "The system partition could not be marked as the one to start from." 35065; exit 1; }
     fi
 
     msg_progress_install "20" "Tell the kernel we have a new partition table on $INSTALL_DEVICE"
     partprobe $INSTALL_DEVICE >> $LOGFILE 2>&1
     # (the device nodes of the new partitions come from udev, a moment later)
     hades_wait_block ${INSTALL_DEVICE}${PART1} && hades_wait_block ${INSTALL_DEVICE}${PART2} ||
-      { hades_fail "The new partitions did not appear."; exit 1; }
+      { hades_fail "The new partitions did not appear." 35066; exit 1; }
     # (Hades: and they are those of the new table: the nodes of an old one are not formatted)
     hades_table_seen ||
-      { hades_fail "The system does not have the new partition table of the disk chosen (a partition of the disk may be in use, or the disk was changed): nothing was formatted. Restart the computer and install again."; exit 1; }
+      { hades_fail "The system does not have the new partition table of the disk chosen (a partition of the disk may be in use, or the disk was changed): nothing was formatted. Restart the computer and install again." 35066; exit 1; }
 
     # create filesystem
     msg_progress_install "23" "Creating filesystem on ${INSTALL_DEVICE}1"
     hades_still_disk || exit 1
     mkfs.vfat -F 16 ${INSTALL_DEVICE}${PART1} >> $LOGFILE 2>&1 ||
-      { hades_fail "The system partition could not be formatted."; exit 1; }
+      { hades_fail "The system partition could not be formatted." 35065; exit 1; }
 
     msg_progress_install "25" "Set uuid and disklabel $DISKLABEL_SYSTEM on ${INSTALL_DEVICE}${PART1}"
     hades_still_disk || exit 1
     dosfslabel ${INSTALL_DEVICE}${PART1}  $DISKLABEL_SYSTEM >> $LOGFILE 2>&1 ||
-      { hades_fail "The system partition could not be named."; exit 1; }
+      { hades_fail "The system partition could not be named." 35065; exit 1; }
 
     msg_progress_install "28" "Creating filesystem on ${INSTALL_DEVICE}${PART2}"
     hades_still_disk || exit 1
     mke2fs -t ext4 -m 0 ${INSTALL_DEVICE}${PART2} >> $LOGFILE 2>&1 ||
-      { hades_fail "The storage partition could not be formatted."; exit 1; }
+      { hades_fail "The storage partition could not be formatted." 35065; exit 1; }
 
     msg_progress_install "30" "Set uuid and disklabel $DISKLABEL_STORAGE on ${INSTALL_DEVICE}${PART2}"
     hades_still_disk || exit 1
     tune2fs -U random -L $DISKLABEL_STORAGE  ${INSTALL_DEVICE}${PART2} >> $LOGFILE 2>&1 ||
-      { hades_fail "The storage partition could not be named."; exit 1; }
+      { hades_fail "The storage partition could not be named." 35065; exit 1; }
 
     UUID_SYSTEM="$(blkid --output udev ${INSTALL_DEVICE}${PART1} | grep ^ID_FS_UUID= | cut -d= -f2)"
     UUID_STORAGE="$(blkid --output udev ${INSTALL_DEVICE}${PART2} | grep ^ID_FS_UUID= | cut -d= -f2)"
@@ -322,7 +350,7 @@ do_install_quick() {
     echo "UUID_SYSTEM : ${UUID_SYSTEM}" >> $LOGFILE
     echo "UUID_STORAGE: ${UUID_STORAGE}" >> $LOGFILE
     if [ -z "$UUID_SYSTEM" ] || [ -z "$UUID_STORAGE" ]; then
-      hades_fail "The file systems of the new partitions have no identifier, so the boot entries cannot name them."
+      hades_fail "The file systems of the new partitions have no identifier, so the boot entries cannot name them." 35065
       exit 1
     fi
 
@@ -334,7 +362,7 @@ do_install_quick() {
     # (a mount that did not happen would leave everything below written into memory)
     hades_still_disk || exit 1
     mount -t vfat ${INSTALL_DEVICE}${PART1} $TMPDIR/part1 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part1 ||
-      { hades_fail "The system partition could not be mounted."; exit 1; }
+      { hades_fail "The system partition could not be mounted." 35065; exit 1; }
 
     # installing syslinux
     # (the boot loader of a start in legacy BIOS: a start from this medium in UEFI goes on with a note,
@@ -343,9 +371,9 @@ do_install_quick() {
     hades_still_disk || exit 1
     if ! syslinux -i ${INSTALL_DEVICE}${PART1} >> $LOGFILE 2>&1; then
       if [ "$UEFI" = "1" ]; then
-        echo "The boot loader for a start in legacy BIOS (syslinux) could not be installed: this disk starts only in UEFI." >> "$TMPDIR/install_notes"
+        hades_note "The boot loader for a start in legacy BIOS (syslinux) could not be installed: this disk starts only in UEFI." 35060
       else
-        hades_fail "The boot loader (syslinux) could not be installed."
+        hades_fail "The boot loader (syslinux) could not be installed." 35068
         exit 1
       fi
     fi
@@ -353,11 +381,12 @@ do_install_quick() {
     # install system files
     msg_progress_install "60" "Installing Kernel"
     cp "/flash/$IMAGE_KERNEL" $TMPDIR/part1/KERNEL >> $LOGFILE 2>&1 ||
-      { hades_fail "The kernel could not be copied."; exit 1; }
+      { hades_fail "The kernel could not be copied." 35067; exit 1; }
 
     msg_progress_install "65" "Installing System"
+    hades_progress_bytes "$INSTALL_DEVICE" "/flash/$IMAGE_SYSTEM" 79
     cp "/flash/$IMAGE_SYSTEM" $TMPDIR/part1/SYSTEM >> $LOGFILE 2>&1 ||
-      { hades_fail "The system could not be copied."; exit 1; }
+      { hades_fail "The system could not be copied." 35067; exit 1; }
     sync
 
     # configuring bootloader
@@ -367,13 +396,13 @@ do_install_quick() {
     # that the image carries on this partition. As the installer for Windows writes an internal disk.
     msg_progress_install "80" "Setup bootloader with boot label = $DISKLABEL_SYSTEM and disk label = $DISKLABEL_STORAGE"
     mkdir -p $TMPDIR/part1/EFI/BOOT
-    hades_install_boot $TMPDIR/part1 >> $LOGFILE 2>&1 || { hades_fail ""; exit 1; }
+    hades_install_boot $TMPDIR/part1 >> $LOGFILE 2>&1 || { hades_fail "" 35068; exit 1; }
     sync
 
     # umount system partition, remove mountpoint
     msg_progress_install "85" "Unmount $TMPDIR/part1"
     umount $TMPDIR/part1 >> $LOGFILE 2>&1 ||
-      { hades_fail "The system partition could not be written to the end."; exit 1; }
+      { hades_fail "The system partition could not be written to the end." 35065; exit 1; }
 
     msg_progress_install "87" "Remove $TMPDIR/part1"
     rmdir $TMPDIR/part1 >> $LOGFILE 2>&1
@@ -386,30 +415,31 @@ do_install_quick() {
       msg_progress_install "90" "Mounting ${INSTALL_DEVICE}${PART2} to $TMPDIR/part2"
       hades_still_disk || exit 1
       mount -t ext4 ${INSTALL_DEVICE}${PART2} $TMPDIR/part2 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part2 ||
-        { hades_fail "The storage partition could not be mounted, so the backup was not restored."; exit 1; }
+        { hades_fail "The storage partition could not be mounted, so the backup was not restored." 35069; exit 1; }
 
       msg_progress_install "92" "Restoring backup"
       if [ -f /flash/backup.tar.bz2 ]; then
         tar -xjf /flash/backup.tar.bz2 -C $TMPDIR/part2 >> $LOGFILE 2>&1 ||
-          { hades_fail "The backup (backup.tar.bz2) could not be restored."; exit 1; }
+          { hades_fail "The backup (backup.tar.bz2) could not be restored." 35069; exit 1; }
       fi
       if [ -f /flash/backup.zip ]; then
         unzip -qq /flash/backup.zip -d $TMPDIR/part2 >> $LOGFILE 2>&1 ||
-          { hades_fail "The backup (backup.zip) could not be restored."; exit 1; }
+          { hades_fail "The backup (backup.zip) could not be restored." 35069; exit 1; }
       fi
       sync
 
       # umount system partition, remove mountpoint
       msg_progress_install "97" "Unmount $TMPDIR/part2"
       umount $TMPDIR/part2 >> $LOGFILE 2>&1 ||
-        { hades_fail "The storage partition could not be written to the end."; exit 1; }
+        { hades_fail "The storage partition could not be written to the end." 35069; exit 1; }
 
       msg_progress_install "100" "Remove $TMPDIR/part2"
       rmdir $TMPDIR/part2 >> $LOGFILE 2>&1
     fi
     # every step done
     echo done > "$TMPDIR/install_done"
-  } | whiptail --backtitle "$BACKTITLE" --gauge "Please wait while your system is being setup ..." 6 73 0
+  ) >> "$TMPDIR/steps"
+  hades_progress_end
 
   # Hades: "Install Complete" only when every step was done (the mark at the end of the steps) and none
   # failed; anything else says what stopped it
@@ -417,25 +447,216 @@ do_install_quick() {
     [ -s "$TMPDIR/install_failed" ] || echo "The installation did not finish." >> "$TMPDIR/install_failed"
     MSG_TITLE="$PRODUCT_NAME Install Failed"
     MSG_DETAIL="\n$(cat "$TMPDIR/install_failed")\n\nThe disk is not installed. Install again, or choose another disk. The details are in the installation log.\n"
-    whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 14 73
+    hades_q title 35063
+    hades_q_why
+    if [ ! -f "$TMPDIR/install_written" ]; then
+      hades_q line 35070
+    elif ! grep -qx 35069 "$TMPDIR/install_why" 2>/dev/null; then
+      # (without the backup alone, the disk starts)
+      hades_q line 35071
+    fi
+    hades_q disk $INSTALL_DEVICE short
+    hades_q help
+    hades_q option no left 35062
+    hades_q option log report 35072
+    hades_ask "no no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 14 73
+    [ "$HADES_ANSWER" = log ] && logfile_show
     return
   fi
 
   # install complete
   MSG_TITLE="$PRODUCT_NAME Install Complete"
   MSG_DETAIL="You may now remove the install media and reboot.\n"
+  hades_q title 35058
+  hades_q line 35059
+  hades_q_notes
+  hades_q disk $INSTALL_DEVICE short
+  hades_q option no left 35062
+  hades_q option restart again 35008
   if [ -s "$TMPDIR/install_notes" ]; then
     MSG_DETAIL="$MSG_DETAIL\n$(cat "$TMPDIR/install_notes")\n"
-    whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
-    return
+    set -- 12 73
+  else
+    set -- 7 52
   fi
-  whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 7 52
+  hades_ask "no no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" $1 $2
+  [ "$HADES_ANSWER" = restart ] && do_reboot
 }
 
-# Hades: a step of the install failed ($1: what, or empty when the step wrote it already). What is mounted
-# is unmounted, so that nothing more is written; the caller stops there.
+# Hades: the screens. Every question goes to hades-installer-screen first, which draws it in the language of the person;
+# where it cannot (or ends, however it ends), the window of whiptail that comes with it asks, in English. Neither of them
+# opens a disk: what is done with an answer is here.
+HADES_SCREEN=/usr/lib/libreelec/hades-installer-screen
+
+# a line of the next question for the screen, from its fields ("title" begins it): what they are is in that program
+hades_q() {
+  local l="$1"
+  [ "$1" = title ] && : > "$TMPDIR/question"
+  shift
+  while [ $# -gt 0 ]; do
+    l="$l$HADES_TAB$1"
+    shift
+  done
+  printf '%s' "$l" | tr '\n' ' ' >> "$TMPDIR/question"
+  echo >> "$TMPDIR/question"
+}
+
+# the text that hades-beside said last, for a screen ($1 the word of the line)
+hades_q_said() {
+  if [ -s "$TMPDIR/said" ]; then
+    printf '%s\t' "$1" >> "$TMPDIR/question"
+    head -n 1 "$TMPDIR/said" >> "$TMPDIR/question"
+  else
+    hades_q "$1" 35141
+  fi
+}
+
+# why the steps stopped, and what they note
+hades_q_why() {
+  if [ -s "$TMPDIR/install_why" ]; then
+    printf 'line\t' >> "$TMPDIR/question"
+    head -n 1 "$TMPDIR/install_why" >> "$TMPDIR/question"
+  else
+    hades_q line 35141
+  fi
+}
+
+hades_q_notes() {
+  local n
+  for n in $(sort -u "$TMPDIR/install_noted" 2>/dev/null); do
+    hades_q line $n
+  done
+}
+
+hades_q_unready() {
+  hades_q title 35073
+  hades_q line 35074
+  hades_q line 35070
+  hades_q option no left 35010
+}
+
+# asks: the question for the screen (hades_q) or, where that is not drawn, the command with its arguments, a window.
+# $1: what the statuses of that command mean: for 0, for 1 and for any other ("-": what it wrote).
+# provides: HADES_ANSWER, "no" for "back"
+hades_ask() {
+  local means="$1" rc
+  shift
+  HADES_ANSWER=""
+  rm -f "$TMPDIR/answer"
+  if [ -s "$TMPDIR/question" ]; then
+    $HADES_SCREEN ask "$TMPDIR/question" "$TMPDIR/answer" 2>> $LOGFILE
+    rc=$?
+    case $rc in
+      10) HADES_ANSWER=$(cat "$TMPDIR/answer" 2>/dev/null);;
+      11|12) HADES_ANSWER=no;;
+      *) echo "the question was not drawn (status $rc): $(head -n 1 "$TMPDIR/question")" >> $LOGFILE;;
+    esac
+    # (only something that the question offered is an answer)
+    [ "$HADES_ANSWER" = no ] || grep -qF "$HADES_TAB$HADES_ANSWER$HADES_TAB" "$TMPDIR/question" ||
+      grep "^disks$HADES_TAB" "$TMPDIR/question" | tr '\t' '\n' | grep -qxF "$HADES_ANSWER" || HADES_ANSWER=""
+    rm -f "$TMPDIR/question"
+    if [ -n "$HADES_ANSWER" ]; then
+      echo "answered: $HADES_ANSWER" >> $LOGFILE
+      return 0
+    fi
+  fi
+  hades_text
+  "$@" 2> "$TMPDIR/answer"
+  rc=$?
+  set -- $means
+  case $rc in
+    0) if [ "$1" = - ]; then HADES_ANSWER=$(cat "$TMPDIR/answer"); else HADES_ANSWER=$1; fi;;
+    1) HADES_ANSWER=$2;;
+    *) HADES_ANSWER=$3;;
+  esac
+  return 0
+}
+
+# the console shows its text again, where a drawing is on the displays
+hades_text() {
+  [ -e "$TMPDIR/drawn" ] || return 0
+  rm -f "$TMPDIR/drawn"
+  echo "end text" | hades-picture screen - > /dev/null 2>&1
+}
+
+# shows how far the steps are ($1: the text of the window), from the file that they write, $TMPDIR/steps, until
+# hades_progress_end. The steps never wait for what shows it, and go on if it ends, stops or never begins.
+hades_progress() {
+  : > "$TMPDIR/steps"
+  rm -f "$TMPDIR/progress.over" "$TMPDIR/progress.pids"
+  (
+    if ! $HADES_SCREEN progress "$TMPDIR/question" "$TMPDIR/steps" "$BACKTITLE" "$1" 2>> $LOGFILE; then
+      hades_text
+      hades_steps | whiptail --backtitle "$BACKTITLE" --gauge "$1" 6 73 0
+    fi
+    : > "$TMPDIR/progress.over"
+  ) &
+  HADES_SHOWS=$!
+}
+
+# the lines of the steps, as they come
+hades_steps() {
+  local l
+  while :; do
+    if read -r l; then
+      case $l in
+        @end) return;;
+        @*) ;;
+        *) printf '%s\n' "$l";;
+      esac
+    else
+      sleep .2
+    fi
+  done < "$TMPDIR/steps"
+}
+
+# from here to $3 percent it goes by how much of the file $2 the disk $1 took
+hades_progress_bytes() {
+  echo "@bytes $1 $(stat -c %s "$2" 2>/dev/null) $3"
+}
+
+# the steps are over: what shows them ends within 5 s, or is ended
+hades_progress_end() {
+  local i=0 p
+  echo "@end" >> "$TMPDIR/steps"
+  while [ ! -e "$TMPDIR/progress.over" ] && [ $i -lt 50 ]; do
+    sleep .1
+    i=$((i + 1))
+  done
+  if [ ! -e "$TMPDIR/progress.over" ]; then
+    echo "what shows the progress does not end: it is ended" >> $LOGFILE
+    for p in $HADES_SHOWS $(cat "$TMPDIR/progress.pids" 2>/dev/null); do
+      [ "$p" -gt 1 ] 2>/dev/null || continue
+      pkill -KILL -P $p
+      kill -KILL $p 2>/dev/null
+    done
+    hades_text
+  fi
+  wait $HADES_SHOWS 2>/dev/null
+  rm -f "$TMPDIR/question"
+}
+
+# nothing is left of an installation before this one
+hades_begin() {
+  rm -f "$TMPDIR/install_failed" "$TMPDIR/install_done" "$TMPDIR/install_notes" "$TMPDIR/install_why" "$TMPDIR/install_noted" \
+    "$TMPDIR/install_written"
+}
+
+# something to know that did not stop the installation ($1), and the number of the text of the screens that says it ($2)
+hades_note() {
+  echo "$1" >> "$TMPDIR/install_notes"
+  echo "$2" >> "$TMPDIR/install_noted"
+}
+
+# Hades: a step of the install failed ($1: what, or empty when the step wrote it already; $2: the number of the text of
+# the screens that says it, or what hades-beside said last). What is mounted is unmounted, so that nothing more is
+# written; the caller stops there.
 hades_fail() {
   local m
+
+  if [ ! -s "$TMPDIR/install_why" ]; then
+    if [ -n "$2" ]; then echo "$2"; else cat "$TMPDIR/said"; fi > "$TMPDIR/install_why" 2>/dev/null
+  fi
 
   if [ -n "$1" ]; then
     echo "$1" >> "$TMPDIR/install_failed"
@@ -511,13 +732,21 @@ hades_disk_chosen() {
     HADES_DISKSEQ=""
     MSG_TITLE="Cannot install"
     MSG_DETAIL="\nThis is no longer the disk that the list showed under that name (it was taken out, or another disk or card is in its place), or this system cannot tell it apart from one put in its place.\n\nNothing was written. Choose the disk again.\n"
-    whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
+    hades_q title 35077
+    hades_q line 35064
+    hades_q line 35070
+    hades_q option no left 35010
+    hades_ask "no no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
     return 1
   fi
   [ "$b" = 512 ] && return 0
   MSG_TITLE="Cannot install"
   MSG_DETAIL="\nThe logical sectors of this disk are ${b:-of a size that could not be read}${b:+ bytes}. This installer installs only on disks with logical sectors of 512 bytes (512 and 512e disks), as nearly all disks are.\n\nNothing was written.\n"
-  whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
+  hades_q title 35077
+  hades_q line 35031 "${b:-?}"
+  hades_q line 35078
+  hades_q option no left 35010
+  hades_ask "no no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
   return 1
 }
 
@@ -541,7 +770,7 @@ hades_as_shown() {
 # (hades_fail), where it is no longer the disk chosen
 hades_still_disk() {
   hades_same_disk && return 0
-  hades_fail "The disk is no longer the one that was chosen (it was taken out, or another one is in its place): the install stopped there, and nothing more was written."
+  hades_fail "The disk is no longer the one that was chosen (it was taken out, or another one is in its place): the install stopped there, and nothing more was written." 35064
   return 1
 }
 
@@ -627,7 +856,7 @@ hades_install_boot() {
     rm -rf "$dir/EFI/BOOT/hades.new" "$dir/EFI/BOOT/hades"
     if ! { cp -r /flash/EFI/BOOT/hades "$dir/EFI/BOOT/hades.new" && mv "$dir/EFI/BOOT/hades.new" "$dir/EFI/BOOT/hades"; }; then
       rm -rf "$dir/EFI/BOOT/hades.new" "$dir/EFI/BOOT/hades"
-      echo "The look of the boot menu could not be copied: the boot menu is shown as text." >> "$TMPDIR/install_notes"
+      hades_note "The look of the boot menu could not be copied: the boot menu is shown as text." 35061
     fi
   fi
 
@@ -637,7 +866,7 @@ hades_install_boot() {
     rm -rf "$dir/hades.new" "$dir/hades"
     if ! { cp -r /flash/hades "$dir/hades.new" && mv "$dir/hades.new" "$dir/hades"; }; then
       rm -rf "$dir/hades.new" "$dir/hades"
-      echo "The look of the boot menu for BIOS could not be copied: that menu is shown as text." >> "$TMPDIR/install_notes"
+      hades_note "The look of the boot menu for BIOS could not be copied: that menu is shown as text." 35061
     fi
   fi
 
@@ -670,6 +899,7 @@ BESIDE_TITLE="Install beside another system"
 hades_beside() {
   local rc
   echo "# hades-beside $*" >> $LOGFILE
+  : > "$TMPDIR/said"
   BESIDE_SAID=$($BESIDE "$@" 2>> $LOGFILE)
   rc=$?
   printf '%s\nstatus: %s\n' "$BESIDE_SAID" $rc >> $LOGFILE
@@ -677,10 +907,12 @@ hades_beside() {
 }
 
 # a text in a window: $1 its title, $2 the text, then the options of whiptail, the last one --msgbox or --yesno; one that
-# is longer than the screen is scrolled
+# is longer than the screen is scrolled. The question that a screen draws in its place comes before it (hades_q).
+# provides: HADES_ANSWER, "yes" for the first button of --yesno and "no" otherwise; WINDOW_MEANS changes that (hades_ask)
 hades_window() {
-  local title="$1" text="$2" lines
+  local title="$1" text="$2" lines means="${WINDOW_MEANS:-yes no no}"
   shift 2
+  WINDOW_MEANS=
   lines=$(($(printf '%s\n' "$text" | wc -l) + 8))
   if [ $lines -gt 23 ]; then
     lines=23
@@ -688,7 +920,16 @@ hades_window() {
   fi
   # (whiptail takes a backslash for a sign of its own)
   text=$(printf '%s' "$text" | tr '\\' '/')
-  whiptail --backtitle "$BACKTITLE" --title "$title" "$@" "\n$text\n" $lines 77
+  hades_ask "$means" whiptail --backtitle "$BACKTITLE" --title "$title" "$@" "\n$text\n" $lines 77
+}
+
+# a window that says why nothing is done with the disk chosen, as hades-beside said it ($1 its title)
+hades_window_said() {
+  hades_q title 35077
+  hades_q_said line
+  hades_q disk "$INSTALL_DEVICE" kept
+  hades_q option no left 35010
+  hades_window "$1" "$BESIDE_SAID" --msgbox
 }
 
 # the medium written to for the notes of hades-beside, with the lock that the diagnostics share (logfile_save), and read
@@ -731,25 +972,43 @@ hades_beside_state() {
 # there is none to show.
 # provides: INSTALL_DEVICE, HADES_DISKSEQ (as it was listed: another disk in its place is not written), BESIDE_STATE
 hades_beside_choose() {
-  local title="$1" question="$2" states="$3" dev seq state what
-  $BESIDE list > "$TMPDIR/beside_disks" 2>> $LOGFILE
+  local title="$1" question="$2" states="$3" dev seq state what paths=
+  $BESIDE list "$TMPDIR/disks.json" > "$TMPDIR/beside_disks" 2>> $LOGFILE
   cat "$TMPDIR/beside_disks" >> $LOGFILE
   set --
   while IFS='|' read -r dev seq state what; do
     case " $states " in
-      " all "|*" $state "*) set -- "$@" "$dev" "$what";;
+      " all "|*" $state "*)
+        set -- "$@" "$dev" "$what"
+        paths="$paths $dev"
+        ;;
     esac
   done < "$TMPDIR/beside_disks"
   [ $# = 0 ] && return 2
-  whiptail --backtitle "$BACKTITLE" --cancel-button "Back" --title "$title" \
-    --menu "\n$question" 18 77 8 "$@" 2> "$TMPDIR/beside_disk" || return 1
-  INSTALL_DEVICE=$(cat "$TMPDIR/beside_disk")
+  if [ "$states" = all ]; then
+    hades_q title 35011
+    hades_q line 35079
+  else
+    hades_q title 35123
+    hades_q line 35124
+  fi
+  hades_q disks beside $paths
+  hades_q option no left 35010
+  hades_q show 4
+  hades_ask "- no no" whiptail --backtitle "$BACKTITLE" --cancel-button "Back" --title "$title" \
+    --menu "\n$question" 18 77 8 "$@"
+  [ -z "$HADES_ANSWER" ] || [ "$HADES_ANSWER" = no ] && return 1
+  INSTALL_DEVICE=$HADES_ANSWER
   HADES_DISKSEQ=$(grep -F "$INSTALL_DEVICE|" "$TMPDIR/beside_disks" | cut -d'|' -f2)
   BESIDE_STATE=$(grep -F "$INSTALL_DEVICE|" "$TMPDIR/beside_disks" | cut -d'|' -f3)
 }
 
 do_install_beside() {
   if [ ! -d /sys/firmware/efi ]; then
+    hades_q title 35135
+    hades_q line 35136
+    hades_q line 35070
+    hades_q option no left 35010
     hades_window "$BESIDE_TITLE" "This PC started this drive in the old way (BIOS). Beside another system,
 $PRODUCT_NAME needs the new one (UEFI), which nearly every PC has:
 open the boot menu of the PC, choose the entry of this drive that says
@@ -769,7 +1028,7 @@ Nothing was written." --msgbox
     unfinished) hades_beside_unfinished;;
     cut) hades_beside_repair;;
     installed) hades_beside_installed;;
-    *) hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox;;
+    *) hades_window_said "$BESIDE_TITLE";;
   esac
 }
 
@@ -777,6 +1036,7 @@ Nothing was written." --msgbox
 # Secure Boot, the key of this PC (the disk then starts with it too: the same key, which this PC knows already)
 hades_beside_ready() {
   if ! hades_prepare_boot; then
+    hades_q_unready
     hades_window "$BESIDE_TITLE" "The boot menus or the boot loader of this drive are not the ones that this
 installer knows, so it cannot give the installed system its boot
 entries.
@@ -787,7 +1047,7 @@ Nothing was written. The reason is in the installation log." --msgbox
   BESIDE_SECURE=
   if [ -f /flash/HADES-SB.CER ] && [ -f /flash/EFI/BOOT/grubx64.efi ] && [ -f /flash/EFI/BOOT/mmx64.efi ]; then
     if ! hades_beside secure /flash; then
-      hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+      hades_window_said "$BESIDE_TITLE"
       return 1
     fi
     BESIDE_SECURE=1
@@ -799,27 +1059,58 @@ hades_beside_new() {
   local question="$BESIDE_SAID" mb text first="" plan
   hades_beside_ready || return
   if ! hades_beside sizes "$INSTALL_DEVICE"; then
-    hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+    hades_window_said "$BESIDE_TITLE"
     return
   fi
   printf '%s\n' "$BESIDE_SAID" > "$TMPDIR/beside_sizes"
+  hades_q title 35086
+  hades_q free 35087 "$INSTALL_DEVICE"
+  hades_q disk "$INSTALL_DEVICE" short
+  hades_q bar "$INSTALL_DEVICE"
   set --
   while IFS='|' read -r mb text plan; do
     [ "$plan" = "*" ] && first=$mb
     set -- "$@" "$mb" "$text"
+    case $text in
+      All*) hades_q option $mb drive free 35088 "$INSTALL_DEVICE";;
+      *) hades_q option $mb drive "=$text";;
+    esac
   done < "$TMPDIR/beside_sizes"
-  whiptail --backtitle "$BACKTITLE" --cancel-button "Back" --title "$BESIDE_TITLE" --notags --default-item "$first" \
-    --menu "\n$question" 18 77 7 "$@" 2> "$TMPDIR/beside_size" || return
-  mb=$(cat "$TMPDIR/beside_size")
+  hades_q option no left 35010
+  hades_q default "$first"
+  hades_q show 4
+  hades_ask "- no no" whiptail --backtitle "$BACKTITLE" --cancel-button "Back" --title "$BESIDE_TITLE" --notags --default-item "$first" \
+    --menu "\n$question" 18 77 7 "$@"
+  [ -z "$HADES_ANSWER" ] || [ "$HADES_ANSWER" = no ] && return
+  mb=$HADES_ANSWER
 
   # what stays and what is added, and once more before the first byte is written
   if ! hades_beside confirm "$INSTALL_DEVICE" "$mb"; then
-    hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+    hades_window_said "$BESIDE_TITLE"
     return
   fi
   plan=$(printf '%s\n' "$BESIDE_SAID" | head -n 1)
   text=$(printf '%s\n' "$BESIDE_SAID" | sed 1d)
-  hades_window "Ready to install" "$text" --defaultno --yes-button "Continue" --no-button "Back" --yesno || return
+  hades_q title beside "$INSTALL_DEVICE"
+  hades_q stays "$INSTALL_DEVICE"
+  hades_q disk "$INSTALL_DEVICE" short
+  hades_q bar "$INSTALL_DEVICE" $mb
+  hades_q card add
+  hades_q cardtitle 35093
+  hades_q_said cardline
+  hades_q line 35095
+  hades_q steam "$INSTALL_DEVICE"
+  hades_q option no left 35010
+  hades_q option yes right 35041
+  hades_window "Ready to install" "$text" --defaultno --yes-button "Continue" --no-button "Back" --yesno
+  [ "$HADES_ANSWER" = yes ] || return
+  hades_q title 35097
+  hades_q line 35098
+  hades_q disk "$INSTALL_DEVICE" kept
+  hades_q bar "$INSTALL_DEVICE" $mb
+  hades_q option no left 35048
+  hades_q optionline 35049
+  hades_q option yes check 35099
   hades_window "Ready to install" "This is the last question. $PRODUCT_NAME is installed now in the free
 space of this disk:
 
@@ -827,20 +1118,34 @@ $(printf '%s\n' "$text" | head -n 1)
 
 Do not turn the PC off until it ends. If something interrupts it, your
 other system still starts, and this installer finishes or removes what
-was begun." --defaultno --yes-button "Install" --no-button "Back" --yesno || return
+was begun." --defaultno --yes-button "Install" --no-button "Back" --yesno
+  [ "$HADES_ANSWER" = yes ] || return
   hades_beside_write begin "$plan" "$mb"
 }
 
 hades_beside_unfinished() {
-  hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --yes-button "Finish" --no-button "Remove" --yesno
-  case $? in
-    0) hades_beside_ready && hades_beside_write resume;;
-    1) hades_beside_remove;;
+  local lines
+  # (nothing is done here by who only presses Enter)
+  hades_q title 35110
+  hades_q disk "$INSTALL_DEVICE" kept
+  hades_q option no left 35010
+  hades_q option finish check 35111
+  hades_q option remove remove 35112
+  lines=$(($(printf '%s\n' "$BESIDE_SAID" | wc -l) + 11))
+  hades_ask "- no no" whiptail --backtitle "$BACKTITLE" --title "$BESIDE_TITLE" --nocancel --notags \
+    --menu "\n$BESIDE_SAID\n" $((lines > 23 ? 23 : lines)) 77 3 no "Back" finish "Finish" remove "Remove"
+  case $HADES_ANSWER in
+    finish) hades_beside_ready && hades_beside_write resume;;
+    remove) hades_beside_remove;;
   esac
 }
 
 hades_beside_installed() {
   if $BESIDE has-entry "$INSTALL_DEVICE" 2>> $LOGFILE; then
+    hades_q title 35118
+    hades_q line 35119
+    hades_q disk "$INSTALL_DEVICE" kept
+    hades_q option no left 35010
     hades_window "$BESIDE_TITLE" "$BESIDE_SAID
 
 To update it, start it and use Settings > LibreELEC > Updates: your
@@ -848,21 +1153,65 @@ settings stay. To take it away, choose \"Remove $PRODUCT_NAME
 from a disk\" in the menu of this installer." --msgbox
     return
   fi
+  hades_q title 35118
+  hades_q line 35120
+  hades_q disk "$INSTALL_DEVICE" kept
+  hades_q option no left 35010
+  hades_q option yes check 35121
+  hades_q optionline 35122
   hades_window "$BESIDE_TITLE" "$BESIDE_SAID
 
 This PC has no entry for it in its boot menu. Add it, after all the
-others? Your other system keeps starting by default." --yes-button "Add" --no-button "Back" --yesno || return
-  hades_beside entry "$INSTALL_DEVICE" "$HADES_DISKSEQ"
-  hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+others? Your other system keeps starting by default." --yes-button "Add" --no-button "Back" --yesno
+  [ "$HADES_ANSWER" = yes ] || return
+  if hades_beside entry "$INSTALL_DEVICE" "$HADES_DISKSEQ"; then
+    cp "$TMPDIR/said" "$TMPDIR/install_done.said"
+    hades_q_beside_done 35118
+    hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+    [ "$HADES_ANSWER" = restart ] && do_reboot
+    return
+  fi
+  hades_window_said "$BESIDE_TITLE"
+}
+
+# how to start what is beside another system, and what stays ($1 the title)
+hades_q_beside_done() {
+  hades_q title "$1"
+  if grep -q '^35104' "$TMPDIR/install_done.said" 2>/dev/null; then
+    hades_q line 35104
+    hades_q line 35105
+  else
+    hades_q line 35100
+    if [ -s "$TMPDIR/install_done.said" ]; then
+      printf 'line\t' >> "$TMPDIR/question"
+      head -n 1 "$TMPDIR/install_done.said" >> "$TMPDIR/question"
+    fi
+  fi
+  hades_q line 35103
+  hades_q_notes
+  hades_q disk "$INSTALL_DEVICE" short
+  hades_q option no left 35062
+  hades_q option restart again 35008
 }
 
 hades_beside_repair() {
-  hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --yes-button "Complete" --no-button "Back" --yesno || return
+  hades_q title 35113
+  hades_q line 35114
+  hades_q disk "$INSTALL_DEVICE" kept
+  hades_q option no left 35010
+  hades_q option yes check 35115
+  hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --yes-button "Complete" --no-button "Back" --yesno
+  [ "$HADES_ANSWER" = yes ] || return
   if hades_beside_change repair; then
+    hades_q title 35116
+    hades_q line 35117
+    hades_q option no left 35010
     BESIDE_SAID="The partition table of this disk is whole again. Choose the disk again
 to go on."
+    hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+    return
   fi
-  hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+  hades_window_said "$BESIDE_TITLE"
 }
 
 do_remove_beside() {
@@ -871,6 +1220,10 @@ do_remove_beside() {
   case $? in
     1) return;;
     2)
+      hades_q title 35133
+      hades_q line 35124
+      hades_q line 35134
+      hades_q option no left 35010
       hades_window "Remove $PRODUCT_NAME" "$PRODUCT_NAME is beside another system on no disk of this PC.
 
 The disk that this installer runs from is not shown: to remove
@@ -891,20 +1244,46 @@ system can erase that disk." --msgbox
 hades_beside_remove() {
   local title="Remove $PRODUCT_NAME"
   if ! hades_beside remove-text "$INSTALL_DEVICE"; then
-    hades_window "$title" "$BESIDE_SAID" --msgbox
+    hades_window_said "$title"
     return
   fi
-  hades_window "$title" "$BESIDE_SAID" --defaultno --yes-button "Continue" --no-button "Back" --yesno || return
+  hades_q title 35125
+  hades_q line 35126
+  hades_q stays "$INSTALL_DEVICE"
+  hades_q disk "$INSTALL_DEVICE" kept
+  hades_q bar "$INSTALL_DEVICE"
+  hades_q option no left 35010
+  hades_q option yes right 35041
+  hades_window "$title" "$BESIDE_SAID" --defaultno --yes-button "Continue" --no-button "Back" --yesno
+  [ "$HADES_ANSWER" = yes ] || return
+  hades_q title 35127
+  hades_q line 35128
+  hades_q disk "$INSTALL_DEVICE" kept
+  hades_q bar "$INSTALL_DEVICE"
+  hades_q option no left 35048
+  hades_q optionline 35049
+  hades_q option yes remove 35112
   hades_window "$title" "This is the last question. Everything that $PRODUCT_NAME keeps on this
 disk is deleted now, and it cannot be undone:
 
-$(printf '%s\n' "$BESIDE_SAID" | head -n 1)" --defaultno --yes-button "Remove" --no-button "Back" --yesno || return
+$(printf '%s\n' "$BESIDE_SAID" | head -n 1)" --defaultno --yes-button "Remove" --no-button "Back" --yesno
+  [ "$HADES_ANSWER" = yes ] || return
   if hades_beside_change remove; then
+    hades_q title 35129
+    hades_q line 35130
+    [ -s "$TMPDIR/said" ] && hades_q_said line
+    hades_q disk "$INSTALL_DEVICE" short
+    hades_q option no left 35062
     hades_window "$title" "$PRODUCT_NAME was removed from this disk, and its space is free again.
 Your other systems are as they were.${BESIDE_SAID:+
 
 $BESIDE_SAID}" --msgbox
   else
+    hades_q title 35132
+    hades_q_said line
+    hades_q line 35130
+    hades_q disk "$INSTALL_DEVICE" short
+    hades_q option no left 35062
     hades_window "$title" "$BESIDE_SAID
 
 Your other systems are as they were. What is left of $PRODUCT_NAME, if
@@ -947,8 +1326,17 @@ hades_beside_copy() {
 # the installation, from the two partitions on ($1: begin, with the plan $2 and the size $3; or resume)
 hades_beside_write() {
   local how="$1" plan="$2" mb="$3" state
-  rm -f "$TMPDIR/install_failed" "$TMPDIR/install_done" "$TMPDIR/install_notes" "$TMPDIR/beside_sums"
-  {
+  hades_begin
+  rm -f "$TMPDIR/beside_sums" "$TMPDIR/install_done.said"
+  hades_q title 35051
+  hades_q line 35052
+  hades_q disk "$INSTALL_DEVICE" short
+  hades_q step 0 35053
+  hades_q step 12 34720
+  hades_q step 72 35055
+  hades_q step 78 34718
+  hades_progress "Please wait while $PRODUCT_NAME is installed ..."
+  (
     msg_progress_install "1" "Preparing the free space of $INSTALL_DEVICE"
     if [ "$how" = begin ]; then
       hades_beside_change begin "$plan" "$mb"
@@ -960,16 +1348,16 @@ hades_beside_write() {
     BESIDE_SYSTEM_AT=$(printf '%s\n' "$BESIDE_SAID" | sed -n 's/^SYSTEM_AT=//p')
     BESIDE_STORAGE_AT=$(printf '%s\n' "$BESIDE_SAID" | sed -n 's/^STORAGE_AT=//p')
     # (nothing is formatted by its name alone: the partition of that name has to be the one just made)
-    hades_beside_seen || { hades_fail "The new partitions did not appear. Restart the PC and choose the disk again."; exit 1; }
+    hades_beside_seen || { hades_fail "The new partitions did not appear. Restart the PC and choose the disk again." 35066; exit 1; }
 
     msg_progress_install "5" "Creating the file systems"
     hades_still_disk || exit 1
     mkfs.vfat -F 16 $BESIDE_SYSTEM >> $LOGFILE 2>&1 && dosfslabel $BESIDE_SYSTEM $DISKLABEL_SYSTEM >> $LOGFILE 2>&1 ||
-      { hades_fail "The system partition could not be formatted."; exit 1; }
+      { hades_fail "The system partition could not be formatted." 35065; exit 1; }
     hades_still_disk || exit 1
     mke2fs -t ext4 -m 0 $BESIDE_STORAGE >> $LOGFILE 2>&1 &&
       tune2fs -U random -L $DISKLABEL_STORAGE $BESIDE_STORAGE >> $LOGFILE 2>&1 ||
-      { hades_fail "The storage partition could not be formatted."; exit 1; }
+      { hades_fail "The storage partition could not be formatted." 35065; exit 1; }
     UUID_SYSTEM="$(blkid --output udev $BESIDE_SYSTEM | grep ^ID_FS_UUID= | cut -d= -f2)"
     UUID_STORAGE="$(blkid --output udev $BESIDE_STORAGE | grep ^ID_FS_UUID= | cut -d= -f2)"
     echo "UUID_SYSTEM: $UUID_SYSTEM, UUID_STORAGE: $UUID_STORAGE" >> $LOGFILE
@@ -980,61 +1368,77 @@ hades_beside_write() {
     mkdir -p $TMPDIR/part1 $TMPDIR/part2
     hades_still_disk || exit 1
     mount -t ext4 $BESIDE_STORAGE $TMPDIR/part2 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part2 ||
-      { hades_fail "The storage partition could not be mounted."; exit 1; }
+      { hades_fail "The storage partition could not be mounted." 35065; exit 1; }
     if ! hades_beside_slots $TMPDIR/part2/.hades-secureboot; then
-      hades_fail "The storage partition could not be written."
+      hades_fail "The storage partition could not be written." 35065
       exit 1
     fi
-    umount $TMPDIR/part2 >> $LOGFILE 2>&1 || { hades_fail "The storage partition could not be written to the end."; exit 1; }
+    umount $TMPDIR/part2 >> $LOGFILE 2>&1 || { hades_fail "The storage partition could not be written to the end." 35065; exit 1; }
 
     hades_still_disk || exit 1
     mount -t vfat $BESIDE_SYSTEM $TMPDIR/part1 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part1 ||
-      { hades_fail "The system partition could not be mounted."; exit 1; }
+      { hades_fail "The system partition could not be mounted." 35065; exit 1; }
     hades_beside_copy "/flash/$IMAGE_KERNEL" $TMPDIR/part1/KERNEL 12 20 "Installing Kernel" &&
       hades_beside_copy "/flash/$IMAGE_SYSTEM" $TMPDIR/part1/SYSTEM 20 70 "Installing System" ||
-      { hades_fail "The system could not be copied. $(cat "$TMPDIR/beside_why")"; exit 1; }
+      { hades_fail "The system could not be copied. $(cat "$TMPDIR/beside_why")" 35067; exit 1; }
 
     msg_progress_install "72" "Installing the boot loader and its menu"
     mkdir -p $TMPDIR/part1/EFI/BOOT
     hades_install_boot $TMPDIR/part1 >> $LOGFILE 2>&1 && hades_beside_secure $TMPDIR/part1 >> $LOGFILE 2>&1 ||
-      { hades_fail "The boot loader could not be written."; exit 1; }
+      { hades_fail "The boot loader could not be written." 35068; exit 1; }
     $BESIDE sums $TMPDIR/part1 "$TMPDIR/beside_sums" >> $LOGFILE 2>&1 && umount $TMPDIR/part1 >> $LOGFILE 2>&1 ||
-      { hades_fail "The system partition could not be written to the end."; exit 1; }
+      { hades_fail "The system partition could not be written to the end." 35065; exit 1; }
 
     # all of it read back from the disk, not from memory
     msg_progress_install "78" "Checking what was written"
     hades_still_disk || exit 1
     mount -t vfat -o ro $BESIDE_SYSTEM $TMPDIR/part1 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part1 ||
-      { hades_fail "The system partition could not be read back."; exit 1; }
+      { hades_fail "The system partition could not be read back." 35065; exit 1; }
     hades_beside verify $TMPDIR/part1 "$TMPDIR/beside_sums" || { hades_fail "$BESIDE_SAID"; exit 1; }
-    umount $TMPDIR/part1 >> $LOGFILE 2>&1 || { hades_fail "The system partition is still in use."; exit 1; }
+    umount $TMPDIR/part1 >> $LOGFILE 2>&1 || { hades_fail "The system partition is still in use." 35065; exit 1; }
 
     msg_progress_install "97" "Adding $PRODUCT_NAME to the boot menu of this PC"
     udevadm settle --timeout=10 >> $LOGFILE 2>&1
     hades_beside_change finish || { hades_fail "$BESIDE_SAID"; exit 1; }
+    cp "$TMPDIR/said" "$TMPDIR/install_done.said"
     printf '%s\n' "$BESIDE_SAID" > "$TMPDIR/install_done"
     msg_progress_install "100" "Done"
-  } | whiptail --backtitle "$BACKTITLE" --gauge "Please wait while $PRODUCT_NAME is installed ..." 6 73 0
+  ) >> "$TMPDIR/steps"
+  hades_progress_end
 
   if [ -s "$TMPDIR/install_done" ] && [ ! -s "$TMPDIR/install_failed" ]; then
+    hades_q_beside_done 35058
     hades_window "$PRODUCT_NAME is installed" "$(cat "$TMPDIR/install_done" "$TMPDIR/install_notes" 2>/dev/null)" --msgbox
+    [ "$HADES_ANSWER" = restart ] && do_reboot
     return
   fi
   [ -s "$TMPDIR/install_failed" ] || echo "The installation did not finish." > "$TMPDIR/install_failed"
   state=$(hades_beside_state)
+  hades_q title 35063
+  hades_q_why
+  hades_q line 35106
+  hades_q disk "$INSTALL_DEVICE" short
+  hades_q help
   if [ "$state" != unfinished ] && [ "$state" != cut ]; then
+    hades_q option no left 35062
+    hades_q option log report 35072
     hades_window "$BESIDE_TITLE" "$(cat "$TMPDIR/install_failed")
 
 Your other system is not affected. The details are in the installation
 log." --msgbox
+    [ "$HADES_ANSWER" = log ] && logfile_show
     return
   fi
+  hades_q option no left 35107
+  hades_q optionline 35108
+  hades_q option remove remove 35109
+  WINDOW_MEANS="no remove no"
   hades_window "$BESIDE_TITLE" "$(cat "$TMPDIR/install_failed")
 
 Your other system is not affected. What was begun can be finished later
 from this menu, or removed now. The details are in the installation log." \
     --yes-button "Leave it" --no-button "Remove" --yesno
-  if [ $? = 1 ]; then
+  if [ "$HADES_ANSWER" = remove ]; then
     hades_beside look "$INSTALL_DEVICE"
     if [ "$state" = cut ]; then hades_beside_repair; else hades_beside_remove; fi
   fi
@@ -1073,7 +1477,10 @@ msg_no_device() {
   MSG_TITLE="WARNING"
   MSG_INFOBOX=" No devices were found. "
 
-  whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_INFOBOX" 9 73
+  hades_q title 35075
+  hades_q line 35076
+  hades_q option no left 35010
+  hades_ask "no no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_INFOBOX" 9 73
 }
 
 msg_progress_install() {
@@ -1108,14 +1515,21 @@ prompt_backup_unpack() {
   # usage:    prompt_backup_unpack
   # uses:
   # provides: BACKUP_UNPACK
+  local f
   BACKUP_UNPACK="0"
   if [ -f /flash/backup.tar.bz2 -o -f /flash/backup.zip ]; then
     MSG_TITLE="Restore backup files"
     MSG_DETAIL="Restore backup files to storage partition.\nFile backup.tar.bz2 or/and backup.zip exist on\ninstallation USB stick."
     DIALOG_OPTIONS="--defaultno"
-    if whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" $DIALOG_OPTIONS --yesno "$MSG_DETAIL" 0 0; then
-      BACKUP_UNPACK="1"
-    fi
+    hades_q title 35033
+    for f in /flash/backup.tar.bz2 /flash/backup.zip; do
+      [ -f $f ] && hades_q line 35034 "${f##*/}" "$(date -r $f +%Y-%m-%d 2>/dev/null)"
+    done
+    hades_q disk $INSTALL_DEVICE short
+    hades_q option no left 35035
+    hades_q option yes check 35036
+    hades_ask "yes no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" $DIALOG_OPTIONS --yesno "$MSG_DETAIL" 0 0
+    [ "$HADES_ANSWER" = yes ] && BACKUP_UNPACK="1"
   fi
 }
 
@@ -1131,7 +1545,17 @@ disk you choose; \"Install beside another system\" keeps them. \
 \n\nPlease select:"
   MSG_CANCEL="Close"
 
-  whiptail --backtitle "$BACKTITLE" --cancel-button "$MSG_CANCEL" \
+  hades_q title 35000
+  hades_q option 1 drive 35001
+  hades_q optionline 35002
+  hades_q option 2 add 35003
+  hades_q optionline 35004
+  hades_q option 3 remove 35005
+  hades_q option 4 info 35006
+  hades_q option log report 35007
+  hades_q option 7 again 35008
+  hades_q option off off 35009
+  hades_ask "- 7 off" whiptail --backtitle "$BACKTITLE" --cancel-button "$MSG_CANCEL" \
     --title "$MSG_TITLE" --menu "$MSG_MENU" 22 73 7 \
       1 "Install $PRODUCT_NAME" \
       2 "Install beside another system" \
@@ -1139,31 +1563,55 @@ disk you choose; \"Install beside another system\" keeps them. \
       4 "How to make room on a disk" \
       5 "View installation log" \
       6 "Save installation log" \
-      7 "Reboot" 2> $TMPDIR/mainmenu
+      7 "Reboot"
 
-  case $? in
-    0)
-      ITEM_MAINMENU=$(cat "$TMPDIR/mainmenu")
-      case $ITEM_MAINMENU in
-        1) do_install_quick;;
-        2) do_install_beside;;
-        3) do_remove_beside;;
-        4) hades_beside make-room && hades_window "How to make room on a disk" "$BESIDE_SAID" --msgbox;;
-        5) logfile_show;;
-        6) logfile_save;;
-        7) do_reboot;;
-      esac
-      ;;
-    1)
-      do_reboot
-      ;;
-    255)
-      do_poweroff
-      ;;
+  case $HADES_ANSWER in
+    1) do_install_quick;;
+    2) do_install_beside;;
+    3) do_remove_beside;;
+    4) hades_make_room;;
+    5) logfile_show;;
+    6) logfile_save;;
+    7) do_reboot;;
+    log) hades_log;;
+    off) do_poweroff;;
+  esac
+}
+
+# Hades: "How to make room on a disk"
+hades_make_room() {
+  hades_beside make-room || return
+  hades_q title 35006
+  hades_q card report
+  hades_q cardtitle 35142
+  hades_q cardline 35143
+  hades_q card drive
+  hades_q cardtitle 35144
+  hades_q cardline 35145
+  hades_q cardline 35054
+  hades_q card check
+  hades_q cardtitle 35146
+  hades_q_said cardline
+  hades_q line 35056
+  hades_q option no left 35010
+  hades_window "How to make room on a disk" "$BESIDE_SAID" --msgbox
+}
+
+# Hades: the log, from the first screen: seen, or kept on the drive
+hades_log() {
+  hades_q title 35007
+  hades_q option see report 35072
+  hades_q option save drive 35148
+  hades_q option no left 35010
+  hades_ask "no no no" logfile_show
+  case $HADES_ANSWER in
+    see) logfile_show;;
+    save) logfile_save;;
   esac
 }
 
 logfile_show() {
+  hades_text
   whiptail --textbox "$LOGFILE" 20 73 --scrolltext --backtitle "$BACKTITLE"
 }
 
@@ -1190,7 +1638,10 @@ logfile_save() {
 
   MSG_TITLE="$PRODUCT_NAME Log Saved"
   MSG_DETAIL="Log location: ${LOGBACKUP}\n"
-  whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 7 52
+  hades_q title 35007
+  hades_q line 35149 "${LOGBACKUP#/flash/}"
+  hades_q option no left 35010
+  hades_ask "no no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 7 52
 }
 
 do_reboot() {
@@ -1217,6 +1668,11 @@ BACKTITLE="$PRODUCT_NAME Installer - $OS_VERSION"
 TMPDIR="/tmp/installer"
 LOGFILE="$TMPDIR/install.log"
 LOGBACKUP="/flash/logs/$(date +%Y%m%d%H%M%S).log"
+HADES_TAB=$(printf '\t')
+
+# (for hades-installer-screen and hades-beside)
+export HADES_TMP="$TMPDIR"
+export HADES_SAID="$TMPDIR/said"
 
 export COLORTERM="1"
 export NEWT_COLORS="$WHIPTAIL_COLORS"

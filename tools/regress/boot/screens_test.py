@@ -28,7 +28,8 @@ from concurrent.futures import ThreadPoolExecutor
 TREE, KIT, WORK, PROGRAM = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 SIZES = ((1920, 1080), (1024, 768), (1280, 720), (3440, 1440))
 # the texts that are of the screens alone (the rest are of the questions, in the settings too)
-OWN = range(34715, 34800)
+OWN = [*range(34715, 34800), *range(35000, 35150)]
+INSTALLER = range(35000, 35150)  # (those of the installer: installer_screens_test.py draws its screens)
 MENU = [34779, *range(34780, 34792), *range(34796, 34800)]  # (those of the boot menus, in their pictures: src/menu.c)
 passed = failed = 0
 
@@ -50,11 +51,13 @@ INIT = 'packages/sysutils/busybox/scripts/'
 NAMED = {
     # (the calls of the shell scripts: screen_line, screen_steps, and what a function of the init hands on to them)
     'sh': (INIT + 'init', INIT + 'fs-resize', 'packages/mediacenter/LibreELEC-settings/scripts/factory-reset',
-           'packages/mediacenter/kodi/scripts/kodi-display-notice', 'packages/mediacenter/kodi/scripts/kodi-failed-notice'),
+           'packages/mediacenter/kodi/scripts/kodi-display-notice', 'packages/mediacenter/kodi/scripts/kodi-failed-notice',
+           'packages/tools/installer/scripts/installer'),
     'py': ('packages/mediacenter/LibreELEC-settings/scripts/backup-restore',
            'projects/Generic/filesystem/usr/lib/libreelec/hades-confirm',
            'projects/Generic/filesystem/usr/lib/libreelec/hades_screen.py',
-           'projects/Generic/filesystem/usr/lib/libreelec/hades-systems-menu', 'packages/tools/grub/theme/src/make-boot-theme.py'),
+           'projects/Generic/filesystem/usr/lib/libreelec/hades-systems-menu', 'packages/tools/grub/theme/src/make-boot-theme.py',
+           'packages/tools/installer/scripts/hades-installer-screen', 'packages/tools/installer/scripts/hades-beside'),
     'c': ('packages/sysutils/hades-verity/src/hades-ask.c', 'packages/sysutils/hades-picture/src/menu.c'),
 }
 
@@ -70,7 +73,7 @@ def named():
             text = re.sub(r'//[^\n]*|/\*.*?\*/', '', text, flags=re.S) if kind == 'c' else re.sub(r'(?m)^\s*#.*', '', text)
             # (a tab of a line of C, or of Python, is no letter of its number)
             text = text.replace('\\t', ' ')
-            for n in re.findall(r'(?<![\w.-])3[14]\d{3}(?![\w.-])', text):
+            for n in re.findall(r'(?<![\w.-])3[145]\d{3}(?![\w.-])', text):
                 out.setdefault(int(n), set()).add(os.path.basename(path))
     return out
 
@@ -423,7 +426,7 @@ def main():
     unused = sorted(n for n in english if n in OWN and n not in where)
     check('every text of the screens is used', not unused, ' '.join(map(str, unused)) or 'all of them')
     shown = {int(n) for s in SCREENS.values() for line in s for n in re.findall(r'\t(3[14]\d{3})(?!\d)', line)}
-    left = sorted(n for n in english if n in OWN and n not in MENU and n not in shown)
+    left = sorted(n for n in english if n in OWN and n not in INSTALLER and n not in MENU and n not in shown)
     check('every text of the screens is on a screen of this test', not left, ' '.join(map(str, left)) or 'all of them')
     spoiled = dict(english)
     spoiled.pop(34715, None)

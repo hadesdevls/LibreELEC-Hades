@@ -7,7 +7,7 @@ PKG_VERSION="1"
 PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE="http://libreelec.tv/"
 PKG_URL=""
-PKG_DEPENDS_TARGET="toolchain busybox newt parted e2fsprogs syslinux grub Python3"
+PKG_DEPENDS_TARGET="toolchain busybox newt parted e2fsprogs syslinux grub Python3 hades-picture"
 PKG_NEED_UNPACK="${ROOT}/tools/hades-installer-linux"
 PKG_LONGDESC="LibreELEC.tv Install manager to install the system on any disk"
 PKG_TOOLCHAIN="manual"
@@ -29,6 +29,11 @@ post_install() {
     cp ${ROOT}/tools/hades-installer-linux/LibreELEC-Hades-Installer.py ${INSTALL}/usr/lib/libreelec/hades-installer-linux.py
     chmod 0755 ${INSTALL}/usr/lib/libreelec/hades-beside
     chmod 0644 ${INSTALL}/usr/lib/libreelec/hades-installer-linux.py
+
+  # Hades: the questions, the progress and the end of the installer as screens, in the language of the person
+  # (hades-picture draws them; where nothing can be drawn, the installer asks with its windows)
+    cp ${PKG_DIR}/scripts/hades-installer-screen ${INSTALL}/usr/lib/libreelec
+    chmod 0755 ${INSTALL}/usr/lib/libreelec/hades-installer-screen
 
   mkdir -p ${INSTALL}/etc
     find_file_path config/installer.conf

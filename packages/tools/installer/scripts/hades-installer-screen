@@ -1,0 +1,723 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+
+'''The screens of the installer of a USB drive (/usr/bin/installer): it asks a question that the installer wrote, or shows
+how far an installation is come, drawn by hades-picture (hades_screen.py) in the language that the person chose, or in
+English. It opens no disk and changes nothing: the installer does, as it does without this program.
+
+  hades-installer-screen ask <question> <answer>       10: answered, and the answer is in that file; 11: back; 12: Esc.
+                                                       Any other status: nobody was asked, and the installer asks with its
+                                                       own window (whiptail, in English)
+  hades-installer-screen progress <question> <steps> <heading> <text>     until "@end" is in the file of the steps
+
+A question is lines of fields parted by tabs. <text> is the number of a text of LibreELEC-settings and what goes into it, or
+"=" and the text itself.
+
+  title <text>   line <text>
+  title holds <device>                 the question whether to erase that disk, with what it holds
+  title beside <device>   stays <device>   steam <device>      whether to install beside the systems of that disk, that they
+                                       stay, and what to know where SteamOS is one of them
+  free <number> <device>               that text with the free space of the disk
+  disk <device> erased|kept|short      a card with what that disk is; erased: and what is on it, partition by partition
+  card <icon>   cardtitle <text>   cardline <text>   help      a card with those words; the code of the help on the phone
+  bar <device> [<MB>]                  under the card before it, the disk as a bar: what stays, what is free, and LibreELEC
+                                       Hades with that size, or with the size of the row that is chosen
+  option <answer> <icon> <text>   optionline <text>            a row that can be chosen; the answer "no" is "back". In the
+                                       place of the text, "free <number> <device>", as above
+  disks whole|beside <device>...       a row for each of those disks
+  show <n>                             how many rows are on the screen at once
+  default <answer>                     the row that is chosen at the beginning (else the first one)
+
+What a person has to be able to count on:
+  - a disk is never shown without its model, its size, its serial number, how it is connected and what it holds;
+  - only a row that is on the screen can be the answer, and a screen that ends by itself is no answer;
+  - a key that is still down from the screen before does not answer this one: Enter counts once none came for a moment;
+  - nothing is answered because time went by.
+
+Under the drawing, the console has the same words. Where nothing can be drawn, it asks with whiptail in the language of the
+person if the letters of the console (code page 437) write all of it.
+
+The progress comes from a file that the steps of the installation write. They never wait for this program, and go on
+whatever becomes of it, or of what draws.'''
+
+import fcntl
+import json
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+sys.path.insert(0, os.environ.get('HADES_SCREEN_LIBRARY', '/usr/lib/libreelec'))
+import hades_screen  # noqa: E402
+
+OURS = range(35000, 35150)  # the texts of the installer
+CHOSEN, BACK, ESCAPE, NOBODY = 10, 11, 12, 3
+TMP = os.environ.get('HADES_TMP', '/tmp/installer')
+FACTS = 'disks.json'        # hades-beside, list or serials
+DRAWN = 'drawn'             # there while a drawing is on the displays, for the installer
+PIDS = 'progress.pids'      # who shows the progress, for the installer to end
+QUIET = 0.4                 # (seconds; a key that is held repeats some 30 times in each, the first time after a quarter)
+PARTITIONS = 4              # as many as a card names; those after them are counted
+NAME = 28                   # letters of the name of one
+SYSTEMS = 30                # letters of the names of systems in a title; more of them are said under it
+DOT = '  \u00b7  '
+WIDE = 58                   # letters of a line of a card, more or less
+# whole numbers of these are written with a comma before their decimals nearly everywhere
+POINT = ('en_', 'es_mx', 'zh_', 'ja_', 'ko_', 'th_', 'he_', 'hi_', 'ta_', 'te_', 'ml_', 'my_', 'si_', 'am_', 'ms_', 'fil_', 'sw_')
+
+
+# ------------------------------------------------------------------------------------------------------------- the words
+
+class Texts:
+    '''The texts of the screens in a language, in English where it lacks one.'''
+
+    def __init__(self, lang, kit=hades_screen.KIT):
+        self.english = self.read(kit, 'en_gb')
+        self.own = self.read(kit, lang) if lang != 'en_gb' else {}
+        # (one language on a screen: where it lacks one of the texts of the installer, all of them are in English)
+        if any(n not in self.own for n in self.english if n in OURS):
+            self.own = {}
+        self.lang = lang if self.own else 'en_gb'
+
+    @staticmethod
+    def read(kit, lang):
+        out = {}
+        try:
+            with open(os.path.join(kit, 'texts', lang), encoding='utf-8') as f:
+                for line in f:
+                    n, _, text = line.rstrip('\n').partition(' ')
+                    if n.isdigit():
+                        out[int(n)] = text
+        except OSError:
+            pass
+        return out
+
+    def __call__(self, n, *args):
+        t = self.own.get(int(n)) or self.english[int(n)]
+        for i, a in enumerate(args):
+            t = t.replace('{%d}' % i, '\0%d\0' % i)
+        for i, a in enumerate(args):
+            t = t.replace('\0%d\0' % i, str(a))
+        return t
+
+    def of(self, fields):
+        '''a <text> of a question'''
+        if not fields:
+            return ''
+        return fields[0][1:] if fields[0].startswith('=') else self(*fields)
+
+    def size(self, n):
+        for unit, name in ((1e12, 'TB'), (1e9, 'GB'), (1e6, 'MB')):
+            if n >= unit * 0.9995:
+                break
+        x = n / unit
+        s = '%.0f' % x if x >= 10 or abs(x - round(x)) < 0.05 else '%.1f' % x
+        return (s if self.lang.startswith(POINT) else s.replace('.', ',')) + ' ' + name
+
+
+def clean(s):
+    return ''.join(c if c.isprintable() else ' ' for c in str(s)).strip()
+
+
+class Disks:
+    '''What hades-beside found of the disks of this PC. One that it says nothing of is shown as one of which nothing is
+    known, not left out.'''
+
+    def __init__(self, texts, path):
+        self.t = texts
+        self.all = {}
+        try:
+            with open(path, encoding='utf-8') as f:
+                self.all = {d['path']: d for d in json.load(f)}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def __getitem__(self, path):
+        return self.all.get(path) or {'path': path, 'model': path, 'serial': '', 'size': 0, 'dark': 2, 'systems': [], 'link': '',
+                                      'parts': [], 'refused': None}
+
+    def name(self, d):
+        # (the kernel names the maker of every SATA disk "ATA")
+        return clean(d['model']).removeprefix('ATA ') + (DOT + self.t.size(d['size']) if d['size'] else '')
+
+    def which(self, d, path=False):
+        t = self.t
+        link = {'usb': 35016, 'inside': 35015, 'card': 35017}.get(d['link'])
+        serial = t(35013, clean(d['serial'])) if clean(d['serial']) else t(35014)
+        rest = ([t(link)] if link else []) + ([d['path']] if path else [])
+        # (a line that is broken is broken between two of them, which leaves no dot at its end)
+        return [DOT.join([serial] + rest)] if len(serial + DOT.join(rest)) < WIDE or not rest else [serial, DOT.join(rest)]
+
+    def holds(self, d):
+        '''what is on it, in a line'''
+        t, n = self.t, len(d['parts'])
+        if d['dark'] == 2:
+            return t(35023)
+        if d['systems']:
+            names = ', '.join(map(clean, d['systems']))
+            said = t(35019, names, n) if n > 1 else t(35020, names)
+        elif not n:
+            return t(35018)
+        else:
+            names = [clean(p[2]) for p in d['parts'] if clean(p[2])]
+            names = ', '.join(names[:3]) if names else ''
+            said = t(35021, names) if n == 1 and names else t(35022, n, names) if names else t(35025) if n == 1 else t(35026, n)
+        return said + (DOT + t(35024) if d['dark'] else '')
+
+    def title(self, path):
+        '''the first question of all, which says what would be lost'''
+        d = self[path]
+        if d['dark'] == 2:
+            return self.t(35038)
+        if d['systems']:
+            names = [clean(x) for x in d['systems']]
+            while len(names) > 1 and len(', '.join(names)) > SYSTEMS:
+                names.pop()
+            return self.t(35037, ', '.join(names + ['\u2026'] * (len(names) < len(d['systems']))))
+        n = len(d['parts'])
+        return self.t(35037, self.t(35025) if n == 1 else self.t(35026, n)) if n else self.t(35039)
+
+    def beside(self, path):
+        names = ', '.join(map(clean, self[path].get('beside', ())))
+        return self.t(35090, names) if names else self.t(35091)
+
+    def card(self, path, how):
+        d, t = self[path], self.t
+        out = [('card', 'drive', 'plain'), ('cardtitle', '=' + self.name(d)), *(('cardline', '=' + x) for x in self.which(d, True))]
+        if how == 'kept':
+            out.append(('cardline', '=' + self.holds(d)))
+        if how != 'erased':
+            return out
+        if d['dark'] == 2 or not d['parts']:
+            out.append(('cardline', '=' + self.holds(d)))
+        if d['parts']:
+            out.append(('cardline', '=' + t(35042)))
+            shown = d['parts'] if len(d['parts']) <= PARTITIONS + 1 else d['parts'][:PARTITIONS]
+            for number, size, name in shown:
+                name = clean(name) if len(clean(name)) <= NAME else clean(name)[:NAME - 1].rstrip() + '\u2026'
+                out.append(('cardline', '=' + (t(35043, number, t.size(size), name) if name else t(35044, number, t.size(size)))))
+            if len(d['parts']) > len(shown):
+                out.append(('cardline', '=' + t(35045, len(d['parts']) - len(shown))))
+        return out
+
+    def bar(self, path, mb):
+        d, t, out, told = self[path], self.t, [], set()
+        for what, size in d.get('map', ()):
+            if what == 'gap':
+                ours = min(int(mb or 0) * 10 ** 6, size)
+                out += [['ours', ours]] if ours else []
+                out += [['free', size - ours]] if size - ours > 0 else []
+            elif out and out[-1][0] == what:
+                out[-1][1] += size
+            else:
+                out.append([what, size])
+        # (a disk of many parts: the smallest ones go into the one beside them)
+        while len(out) > 8:
+            i = min(range(1, len(out)), key=lambda i: out[i][1])
+            out[i - 1][1] += out.pop(i)[1]
+        lines = []
+        for what, size in out:
+            text = '' if what in told else '=' + {'kept': t(35085), 'free': t(35089), 'ours': 'LibreELEC Hades'}[what]
+            told.add(what)
+            lines.append(('bar', what, '%d' % (size // 10 ** 6)) + ((text,) if text else ()))
+        return lines
+
+
+# ---------------------------------------------------------------------------------------------------------- the question
+
+class Row:
+    def __init__(self, answer, icon, title, lines=()):
+        self.answer, self.icon, self.title, self.lines = answer, icon, title, list(lines)
+
+
+class Question:
+    def __init__(self, text, texts, disks):
+        self.t, self.disks = texts, disks
+        self.title, self.lines, self.cards, self.rows, self.back, front = '', [], [], [], None, False
+        self.shown, self.others, default = 7, 0, None
+        for line in text.splitlines():
+            f = line.split('\t')
+            word, f = f[0], f[1:]
+            if word == 'title':
+                self.title = disks.title(f[1]) if f[0] == 'holds' else disks.beside(f[1]) if f[0] == 'beside' else texts.of(f)
+                if f[0] == 'holds' and len(', '.join(disks[f[1]]['systems'])) > SYSTEMS:
+                    self.lines.append(disks.holds(disks[f[1]]))
+            elif word == 'line':
+                self.lines.append(texts.of(f))
+            elif word == 'disk':
+                self.cards.append(disks.card(f[0], f[1]))
+            elif word == 'card':
+                self.cards.append([('card', f[0], 'plain')])
+            elif word in ('cardtitle', 'cardline'):
+                self.cards[-1].append((word, '=' + texts.of(f)))
+            elif word == 'help':
+                self.cards.append([('card', '-', 'plain'), ('code',), ('cardtitle', '=' + texts(34744)), ('cardline', '=' + texts(34745))])
+            elif word == 'bar':
+                self.cards[-1].append(('bar', f[0], f[1] if len(f) > 1 else None))
+            elif word == 'option':
+                row = Row(f[0], f[1], texts(f[3], texts.size(disks[f[4]].get('free', 0))) if f[2] == 'free' else texts.of(f[2:]))
+                if f[0] == 'no':
+                    self.back, front = row, not self.rows
+                else:
+                    self.rows.append(row)
+                last = row
+            elif word == 'optionline':
+                last.lines.append(texts.of(f))
+            elif word == 'disks':
+                self.choose(f[0], f[1:])
+            elif word == 'free':
+                self.lines.append(texts(f[0], texts.size(disks[f[1]].get('free', 0))))
+            elif word == 'stays':
+                names = ', '.join(map(clean, disks[f[0]].get('beside', ())))
+                self.lines.append(texts(35092, names) if names else texts(35103))
+            elif word == 'steam':
+                self.lines += [texts(35096)] if 'SteamOS' in disks[f[0]].get('beside', ()) else []
+            elif word == 'show':
+                self.shown = int(f[0])
+            elif word == 'default':
+                default = f[0]
+            elif word:
+                raise ValueError('not a line of a question: ' + word)
+        back = [self.back] if self.back else []
+        self.all = back + self.rows if front else self.rows + back
+        if not self.all or not self.title or len({r.answer for r in self.all}) != len(self.all):
+            raise ValueError('not a question')
+        # (where many disks are not offered, fewer of the others are on the screen at once, so that all of it can be read)
+        self.shown = max(2, self.shown - max(0, self.others - 4))
+        self.at = next((i for i, r in enumerate(self.all) if r.answer == default), 0)
+        self.first = 0
+        self.move(0)
+
+    def choose(self, how, paths):
+        '''a row for each disk; and a line for those that are not among them, with why: the ones that the installer leaves
+        out, and, beside another system, the ones that nothing is put on'''
+        d, t = self.disks, self.t
+        out, why_not = set(), {}
+        for x in d.all.values():
+            why = x.get('refused')
+            if how == 'whole' and x['path'] in paths:
+                # (the installer looked at it after hades-beside did, but for the size of its sectors)
+                why = why if why and why[0] == 35031 else None
+            elif how == 'whole':
+                why = why or (35032,)
+            if why:
+                out.add(x['path'])
+                why_not.setdefault(t(*why), []).append(d.name(x))
+        for why, names in why_not.items():
+            self.lines.append(t(35027, ', '.join(names), why))
+            self.others += len(self.lines[-1]) // 70 + 1
+        for path in paths:
+            x = d[path]
+            if path in out:
+                continue
+            lines = d.which(x) + [d.holds(x)]
+            if how == 'beside':
+                state = {'free': (35080, t.size(x.get('free', 0))), 'full': (35081,), 'unfinished': (35082,), 'cut': (35083,),
+                         'installed': (35084,)}.get(x.get('state'), (35085,))
+                lines.append(t(*state))
+            self.rows.append(Row(path, 'drive', d.name(x), lines))
+
+    def move(self, by):
+        self.at = max(0, min(len(self.all) - 1, self.at + by))
+        n = len(self.rows)
+        if self.all[self.at] in self.rows:
+            at = self.rows.index(self.all[self.at])
+            self.first = max(min(self.first, at), at - self.shown + 1)
+            self.first = max(0, min(self.first, n - self.shown))
+
+    def scene(self):
+        out = [('title', '=' + self.title)] + [('line', '=' + x) for x in self.lines]
+        chosen = self.all[self.at]
+        for c in self.cards:
+            for line in c:
+                out += self.disks.bar(line[1], line[2] or (chosen.answer if chosen.answer.isdigit() else 0)) if line[0] == 'bar' else [line]
+        for r in self.all:
+            if r is not self.back and not self.first <= self.rows.index(r) < self.first + self.shown:
+                sign = ('more', 'up' if self.rows.index(r) < self.first else 'down')
+                out += [] if out[-1] == sign else [sign]
+                continue
+            out += [('card', r.icon, 'on' if r is chosen else 'plain'), ('cardtitle', '=' + r.title)]
+            out += [('cardline', '=' + x) for x in r.lines]
+        return out
+
+    def words(self):
+        '''all of it as text: what goes before the rows'''
+        out = list(self.lines)
+        for c in self.cards:
+            lines = [x[1][1:] for x in c if x[0] in ('cardtitle', 'cardline')]
+            if ('code',) in c:
+                lines.append(help_address())
+            out += [''] + lines
+        return out
+
+
+def help_address():
+    try:
+        with open(os.path.join(hades_screen.KIT, 'help.address'), encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+# -------------------------------------------------------------------------------------------------------------- the keys
+
+class Keys:
+    '''The keys of the console of the installer, one by one: "up", "down", "first", "last", "ok" and "esc". Enter and Esc
+    count only when neither came for QUIET seconds before, all of which this program was here to see.'''
+
+    NAMES = {b'\x1b[A': 'up', b'\x1bOA': 'up', b'\x1b[D': 'up', b'\x1bOD': 'up', b'\x1b[Z': 'up', b'\x1b[B': 'down', b'\x1bOB': 'down',
+             b'\x1b[C': 'down', b'\x1bOC': 'down', b'\t': 'down', b'\x1b[H': 'first', b'\x1b[1~': 'first', b'\x1b[5~': 'first',
+             b'\x1b[F': 'last', b'\x1b[4~': 'last', b'\x1b[6~': 'last', b'\r': 'ok', b'\n': 'ok', b' ': 'ok', b'\x1bOM': 'ok',
+             b'\x1b': 'esc'}
+
+    def __init__(self, fd, clock=time.monotonic):
+        self.fd, self.clock, self.saved, self.rest = fd, clock, termios.tcgetattr(fd), b''
+        mode = termios.tcgetattr(fd)
+        mode[0] &= ~(termios.IXON | termios.ICRNL)
+        mode[3] &= ~(termios.ICANON | termios.ECHO)
+        mode[6][termios.VMIN], mode[6][termios.VTIME] = 0, 0
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
+        self.fresh()
+
+    def fresh(self):
+        '''a screen that was just drawn: what was pressed before it was there is not for it'''
+        termios.tcflush(self.fd, termios.TCIFLUSH)
+        self.rest, self.pressed = b'', self.clock()
+        self.looked = self.pressed
+
+    def close(self):
+        termios.tcsetattr(self.fd, termios.TCSAFLUSH, self.saved)
+
+    def read(self, seconds):
+        # (what waited while this program was busy came at an unknown time: taken as pressed now, one after another)
+        late = self.clock() - self.looked > QUIET / 4
+        ready = select.select([self.fd], [], [], 0.05 if self.rest else seconds)[0]
+        got = os.read(self.fd, 256) if ready else b''
+        if ready and not got:
+            raise OSError('the console is gone')
+        data, self.rest, out = self.rest + got, b'', []
+        while data:
+            if data[:1] == b'\x1b' and len(data) == 1 and got:
+                self.rest = data  # (the rest of a key may be on its way)
+                break
+            key = max((k for k in self.NAMES if data.startswith(k)), key=len, default=None)
+            if data[:1] == b'\x1b' and key == b'\x1b' and len(data) > 1:
+                # (a key that is not one of these: all of it)
+                n = 2
+                while data[1:2] in (b'[', b'O') and n < len(data) and not 0x40 <= data[n] <= 0x7e:
+                    n += 1
+                data = data[n + 1:] if data[1:2] in (b'[', b'O') else data[1:]
+                continue
+            name, data = self.NAMES.get(key), data[len(key) if key else 1:]
+            if name in ('ok', 'esc'):
+                now = self.clock()
+                good, self.pressed = not late and now - self.pressed >= QUIET, now
+                if not good:
+                    continue
+            if name:
+                out.append(name)
+        self.looked = self.clock()
+        return out
+
+
+# ------------------------------------------------------------------------------------------------------------ the asking
+
+def mark(on):
+    path = os.path.join(TMP, DRAWN)
+    try:
+        if on:
+            with open(path, 'w', encoding='ascii'):
+                pass
+        else:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def text_again():
+    '''the console shows its text, where a drawing of the installer is on the displays'''
+    if os.path.exists(os.path.join(TMP, DRAWN)):
+        hades_screen.text()
+        mark(False)
+
+
+def writable(text):
+    '''whether the letters of the console write it'''
+    try:
+        text.encode('cp437')
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def console(lines):
+    '''the same words on the console, which shows them if the drawing goes'''
+    text = '\n'.join('  ' + x for part in lines for x in (wrap(part) or ['']))
+    try:
+        with open('/dev/tty', 'w', encoding='utf-8', errors='replace') as f:
+            f.write('\033[2J\033[H\n' + text + '\n')
+    except OSError:
+        pass
+
+
+def wrap(text, width=73):
+    out, line = [], ''
+    for w in text.replace(DOT, ' - ').split():
+        if line and len(line) + 1 + len(w) > width:
+            out.append(line)
+            line = w
+        else:
+            line = f'{line} {w}' if line else w
+    return out + [line] if line else out
+
+
+def drawn(q, screen, keys):
+    '''the answer to the question on the drawing: a row, "esc", or None where the drawing went'''
+    if not screen.show(*q.scene(), layout='side'):
+        return None
+    mark(True)
+    keys.fresh()
+    while True:
+        names = keys.read(0.5)
+        if not screen.alive():
+            return None
+        was = q.at
+        for name in names:
+            if name == 'ok':
+                return q.all[q.at]
+            if name == 'esc' and q.back:
+                return 'esc'
+            q.move({'up': -1, 'down': 1, 'first': -len(q.all), 'last': len(q.all)}.get(name, 0))
+        if q.at != was and not screen.show(*q.scene(), layout='side'):
+            return None
+
+
+def window(q, heading):
+    '''the same question in a window of whiptail, in a language that the console can write. A row of it is one line: what
+    a row has no room for is above the rows, with the number of the row, so that nothing of a disk is cut'''
+    try:
+        wide, high = os.get_terminal_size(sys.stdin.fileno())
+    except OSError:
+        wide = high = 0
+    wide, high = min(max(wide - 3, 77), 130), max(high, 25) - 1
+    text = [x for part in q.words() for x in (wrap(part, wide - 8) or [''])]
+    if len(q.title) > 70:
+        text = wrap(q.title, wide - 8) + [''] + text
+    rows, above = [], []
+    for i, r in enumerate(q.all, 1):
+        title, lines = r.title.replace(DOT, ' - '), [x.replace(DOT, ', ') for x in r.lines]
+        if len(': '.join([title, ', '.join(lines)])) > wide - 11:
+            title, n = f'{i}. {title}', 0
+            while len(': '.join([title, ', '.join(lines[:n + 1])])) <= wide - 11:
+                n += 1
+            above += wrap(f'{i}. ' + ', '.join(lines[n:]), wide - 8)
+            lines = lines[:n]
+        rows += [r.answer, ': '.join([title] + ([', '.join(lines)] if lines else []))]
+    text += [''] + above if above else []
+    listed = min(len(q.all), 8, max(2, high - 8 - len(text)))
+    high = min(len(text) + listed + 8, high)
+    while True:
+        run = subprocess.run(['whiptail', '--backtitle', heading, '--title', heading if len(q.title) > 70 else q.title, '--nocancel',
+                              '--notags', '--default-item', q.all[q.at].answer, '--menu', '\n' + '\n'.join(text).replace('\\', '/') + '\n',
+                              str(high), str(wide), str(listed)] + rows, stderr=subprocess.PIPE, check=False)
+        said = run.stderr.decode('utf-8', 'replace')
+        if run.returncode == 0:
+            return next((r for r in q.all if r.answer == said), None)
+        # (Esc, and not an error, which says what it was: the first screen has no "back", so it asks again)
+        if run.returncode != 255 or said.strip():
+            return None
+        if q.back:
+            return 'esc'
+
+
+def ask(path, out):
+    with open(path, encoding='utf-8', errors='replace') as f:
+        text = f.read()
+    t = Texts(hades_screen.language())
+    q = Question(text, t, Disks(t, os.path.join(TMP, FACTS)))
+    got, said = None, [q.title, ''] + q.words() + [''] + [x for r in q.all for x in (['* ' + r.title] + r.lines)]
+    if hades_screen.can():
+        console(said)
+        keys = Keys(sys.stdin.fileno())
+        screen = hades_screen.Screen(t.lang)
+        try:
+            got = drawn(q, screen, keys)
+        finally:
+            keys.close()
+            if got is None:
+                screen.gone()
+            else:
+                screen.end('next')
+    if got is None:
+        text_again()
+    if got is None and t.lang != 'en_gb' and writable(''.join(said).replace(DOT, '')):
+        got = window(q, 'LibreELEC Hades')
+    if got is None:
+        return NOBODY
+    if got == 'esc':
+        return ESCAPE
+    if got is q.back:
+        return BACK
+    with open(out, 'w', encoding='utf-8') as f:
+        f.write(got.answer)
+    return CHOSEN
+
+
+# ---------------------------------------------------------------------------------------------------------- the progress
+
+class Steps:
+    '''How far the installation is come, from the file that its steps write: the lines of whiptail --gauge (XXX, a
+    percentage, what is done, XXX), "@bytes <disk> <bytes> <percentage>": from here to that percentage it goes by what
+    the disk took of those bytes, and "@end".'''
+
+    def __init__(self, path, sys_root='/sys/block'):
+        self.file, self.sys = open(path, 'rb'), sys_root  # noqa: SIM115
+        self.rest, self.block, self.percent, self.text, self.end, self.bytes = b'', None, 0, '', False, None
+
+    def sectors(self, disk):
+        try:
+            with open(os.path.join(self.sys, os.path.basename(disk), 'stat'), encoding='ascii') as f:
+                return int(f.read().split()[6])
+        except (OSError, ValueError, IndexError):
+            return 0
+
+    def look(self):
+        data = self.rest + self.file.read()
+        *lines, self.rest = data.split(b'\n')
+        for line in lines:
+            line = line.decode('utf-8', 'replace')
+            if line == '@end':
+                self.end = True
+            elif line.startswith('@bytes '):
+                f = line.split(' ')
+                if len(f) == 4 and f[2].isdigit() and f[3].isdigit() and int(f[2]):
+                    self.bytes = (f[1], int(f[2]), self.percent, int(f[3]), self.sectors(f[1]))
+            elif line == 'XXX':
+                if self.block and self.block[0].isdigit():
+                    self.percent = max(self.percent, min(100, int(self.block[0])))
+                    self.text = ' '.join(self.block[1:])
+                self.block = None if self.block is not None else []
+            elif self.block is not None:
+                self.block.append(line)
+        if self.bytes:
+            disk, total, low, high, before = self.bytes
+            if self.percent >= high:
+                self.bytes = None
+            else:
+                done = min(1.0, (self.sectors(disk) - before) * 512 / total)
+                self.percent = max(self.percent, min(high - 1, int(low + (high - low) * done)))
+        return self
+
+
+def progress(path, steps_path, heading, text):
+    '''question: as for ask, without rows, and "step <from what percentage> <text>" for each step'''
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    with open(path, encoding='utf-8', errors='replace') as f:
+        lines = [x.split('\t') for x in f.read().splitlines()]
+    t = Texts(hades_screen.language())
+    disks = Disks(t, os.path.join(TMP, FACTS))
+    names = [(int(f[1]), t.of(f[2:])) for f in lines if f[0] == 'step']
+    head = [(f[0], '=' + t.of(f[1:])) for f in lines if f[0] in ('title', 'line')]
+    for f in lines:
+        if f[0] == 'disk':
+            d = disks[f[1]]
+            head[1:1] = [('line', '=' + x) for x in [disks.name(d)] + disks.which(d)]
+    steps = Steps(steps_path)
+    screen = hades_screen.Screen(t.lang) if hades_screen.can() else None
+    gauge, last, said = None, None, ''.join(x[1] for x in head) + ''.join(n for _, n in names)
+    own = t.lang != 'en_gb' and writable(said.replace(DOT, ''))
+
+    def pids():
+        with open(os.path.join(TMP, PIDS), 'w', encoding='ascii') as f:
+            f.write(' '.join(str(x) for x in (os.getpid(), screen.run.pid if screen and screen.run else 0)) + '\n')
+
+    pids()
+    if not screen:
+        text_again()
+    else:
+        console([x[1][1:] for x in head])
+    while True:
+        steps.look()
+        if os.getppid() == 1:
+            return NOBODY  # (the installer is gone)
+        now = max((i for i, (at, _) in enumerate(names) if at <= steps.percent), default=0)
+        if screen and not steps.end:
+            if (steps.percent, now) != last:
+                up = screen.show(*head, *[('step', 'done' if i < now else 'now' if i == now else 'next', '=' + n)
+                                          for i, (_, n) in enumerate(names)], ('percent', steps.percent))
+                if up and last is None:
+                    mark(True)
+                    pids()
+                last = (steps.percent, now) if up else None
+            if last is None or not screen.alive():
+                screen.gone()
+                text_again()
+                screen, last = None, None
+        if steps.end:
+            break
+        if not screen:
+            if gauge is None:
+                shown = '\n'.join(wrap(head[0][1][1:] + ': ' + head[1][1][1:], 69)) if own and len(head) > 1 else text
+                gauge = Gauge(heading, shown)
+            if (steps.percent, now) != last:
+                last = (steps.percent, now)
+                gauge.tell(steps.percent, names[now][1] if own and names else steps.text)
+        time.sleep(0.2)
+    if screen:
+        screen.end('next')
+    elif gauge:
+        gauge.close()
+    return 0
+
+
+class Gauge:
+    '''the bar of whiptail, which may end or stop without harm'''
+
+    def __init__(self, heading, text):
+        try:
+            self.run = subprocess.Popen(['whiptail', '--backtitle', heading, '--gauge', text, '7', '73', '0'], stdin=subprocess.PIPE)
+            os.set_blocking(self.run.stdin.fileno(), False)
+        except (OSError, ValueError):
+            self.run = None
+
+    def tell(self, percent, text):
+        if self.run:
+            try:
+                os.write(self.run.stdin.fileno(), f'XXX\n{percent}\n{text}\nXXX\n'.encode())
+            except OSError:
+                self.close()
+
+    def close(self):
+        run, self.run = self.run, None
+        if run:
+            try:
+                run.stdin.close()
+                run.wait(2)
+            except (OSError, subprocess.TimeoutExpired):
+                run.kill()
+                run.wait()
+
+
+def main(argv):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if argv[:1] == ['ask'] and len(argv) == 3:
+        return ask(*argv[1:])
+    if argv[:1] == ['progress'] and len(argv) == 5:
+        return progress(*argv[1:])
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as e:
+        # (nobody was asked, whatever went wrong: that is no answer)
+        print(f'hades-installer-screen: {type(e).__name__}: {e}', file=sys.stderr)
+        text_again()
+        sys.exit(NOBODY)
