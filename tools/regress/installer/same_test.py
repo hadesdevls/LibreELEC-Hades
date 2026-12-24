@@ -159,7 +159,7 @@ class Stage:
         m.restart_pc = restart
         m.fetch = pair
         m.http_range = ranges
-        m.subprocess = types.SimpleNamespace(PIPE=-1, STDOUT=-2, DEVNULL=-3, run=stage.run)
+        m.subprocess = types.SimpleNamespace(PIPE=-1, STDOUT=-2, DEVNULL=-3, run=stage.run, Popen=stage.popen)
         m.openssl_path = lambda: None
         m._LOG_WORDS.clear()
         m._LOG_KEY = b'k' * 32
@@ -170,6 +170,11 @@ class Stage:
         with open(self.path('programs'), 'a') as f:
             f.write(json.dumps(command) + '\n')
         return types.SimpleNamespace(returncode=0, stdout='')
+
+    def popen(self, command, **how):
+        '''What goes with the writing and changes nothing: that the PC does not go to sleep (awake).'''
+        assert os.path.basename(command[0]) == 'systemd-inhibit', command
+        return types.SimpleNamespace(stdin=io.BytesIO(), wait=lambda: 0)
 
     # ---- the files of a release
 

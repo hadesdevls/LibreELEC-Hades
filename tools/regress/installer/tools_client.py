@@ -3,7 +3,8 @@
 # Copyright (C) 2026 LibreELEC Hades
 '''tools_client.py <installer> <command> <disk> [answer=<text>]... [<value>=<text>]...: what the window of the installer for Linux
 does, without its pages: it starts the half that has the rights (Half), for that disk as the window would show it, answers
-what it asks with the answers in their order, and prints what it tells, a line each. shown.<field>=<text>: the disk is shown
+what it asks with the answers in their order (+<text>: with what is offered with that question turned on), and prints what it
+tells, a line each. shown.<field>=<text>: the disk is shown
 with that field changed, as if another one had been put in its place. Gives back the exit status of the half.'''
 import importlib.util
 import queue
@@ -35,7 +36,8 @@ while True:
         said = {'card': said['card']['model'], 'gone': [n for n, gone in said['card']['parts'] if gone]}
     print(said, flush=True)
     if 'ask' in said:
-        half.answer(answers.pop(0) if answers else '')
+        answer = answers.pop(0) if answers else ''
+        half.answer(answer[answer[:1] == '+':], answer[:1] == '+')
     if 'end' in said or 'refused' in said or 'cannot' in said:
         print(f'{parts} steps of its progress')
         sys.exit(said.get('end', 99))

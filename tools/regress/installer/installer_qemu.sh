@@ -48,8 +48,10 @@
 #      been through the filter stays); 2 MiB of its SYSTEM are spoilt: "check" says so, "repair" writes the partition again,
 #      and the storage has not changed by a byte, the wait, the option and the diagnostics are as they were, and "check" is
 #      content. The same by the half that the window starts (tools_client.py), which does nothing on a drive that is not the
-#      one that was shown. "remove" takes the two partitions out of the second drive, and its other one has not changed;
-#      with another word it does nothing; and it leaves the first drive without LibreELEC Hades.
+#      one that was shown. "remove --overwrite" takes the two partitions out of the second drive, and its other one has not
+#      changed; the same by the half that the window starts, off a third drive that has a LibreELEC Hades alone, which is
+#      overwritten whole; a mark that was in the storage of both, and in their system partitions, is nowhere on them. With another
+#      word "remove" does nothing; and by itself it leaves the first drive without LibreELEC Hades.
 #   M  LibreELEC Hades from the virtual disk (automount off) and two USB drives, the second one larger. The image is written
 #      to the first one with a space for films (--films), a file is put in it, and the drive is left as after its first
 #      start. In another start, "move" as it is typed: refused to the disk of the system and to the drive that it comes
@@ -147,12 +149,12 @@ mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && sleep 5 && for d
 : swap-update; $C; $SEQ; ( $WAIT; printf 'UPDATE\n' ) | $I --lang en update /storage/inst/$TAR --to "\$C"; r=\$?; echo "swapped: \$C \$s -> \$(cat /sys/block/\$C/diskseq) (device \$v -> \$(cat /sys/block/\$C/dev))"; exit \$r
 : swap-write; $C; $SEQ; ( printf 'CONTINUE\n'; $WAIT; printf '%s\n' "\$C" ) | $I --lang en write /storage/inst/$IMG --to "\$C"; r=\$?; echo "swapped: \$C \$s -> \$(cat /sys/block/\$C/diskseq) (device \$v -> \$(cat /sys/block/\$C/dev))"; exit \$r
 EOF
-# (T: sda is the empty USB drive, sdb the one that has a partition of its own)
+# (T: sda is the empty USB drive, sdb the one that has a partition of its own, sdc the one that has a LibreELEC Hades alone)
 M="mkdir -p /tmp/f && mount /dev/sda1 /tmp/f && cd /tmp/f"
 cat > t.cmd << EOF
 mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && sleep 5 && cat /proc/partitions
 : t-write; printf 'CONTINUE\nsda\n' | $I --lang en write /storage/inst/$IMG --to sda
-: t-second; for n in 1 2; do dd if=/dev/sda\$n of=/dev/sdb\$((n + 1)) bs=1M conv=fsync 2> /dev/null || exit 1; done
+: t-second; for n in 1 2; do for to in sdb\$((n + 1)) sdc\$n; do dd if=/dev/sda\$n of=/dev/\$to bs=1M conv=fsync 2> /dev/null || exit 1; done; done
 : t-check-new; $I --lang en check --to sda
 : t-check-image; $I --lang en check /storage/inst/$IMG --to sda
 : t-this-pc; $I --lang en this-pc
@@ -169,7 +171,10 @@ mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && sleep 5 && cat /
 : t-half-check; python3 -I /storage/inst/tools_client.py /storage/inst/inst.py check sda
 : t-half-repair; python3 -I /storage/inst/tools_client.py /storage/inst/inst.py repair sda file=/storage/inst/$IMG answer=CONTINUE answer=UPDATE
 : t-half-whole; python3 -I /storage/inst/tools_client.py /storage/inst/inst.py check sda file=/storage/inst/$IMG; [ "\$(sha256sum /dev/sda2 | cut -d' ' -f1)" = "\$(cat /storage/before)" ] && echo storage the same
-: t-shared; sha256sum /dev/sdb1 | cut -d' ' -f1 > /storage/shared; printf 'REMOVE\n' | $I --lang en remove --to sdb; r=\$?; echo 3 > /proc/sys/vm/drop_caches; [ "\$(sha256sum /dev/sdb1 | cut -d' ' -f1)" = "\$(cat /storage/shared)" ] && echo its other partition the same; grep ' sdb' /proc/partitions; exit \$r
+: t-mark; for p in sdb2 sdb3 sdc1 sdc2; do mkdir -p /tmp/k && mount /dev/\$p /tmp/k && python3 -I /storage/inst/marks.py put /tmp/k; umount /tmp/k || exit 1; done; python3 -I /storage/inst/marks.py count sdb sdc
+: t-shared; sha256sum /dev/sdb1 | cut -d' ' -f1 > /storage/shared; printf 'REMOVE\n' | $I --lang en remove --to sdb --overwrite; r=\$?; echo 3 > /proc/sys/vm/drop_caches; [ "\$(sha256sum /dev/sdb1 | cut -d' ' -f1)" = "\$(cat /storage/shared)" ] && echo its other partition the same; grep ' sdb' /proc/partitions; exit \$r
+: t-alone; python3 -I /storage/inst/tools_client.py /storage/inst/inst.py remove sdc answer=+REMOVE
+: t-marks; echo 3 > /proc/sys/vm/drop_caches; python3 -I /storage/inst/marks.py count sdb sdc; $I --lang en list | grep -A4 '^/dev/sdc'
 : t-remove-no; printf 'YES\n' | $I --lang en remove --to sda; r=\$?; $I --lang en check --to sda; exit \$r
 : t-remove; printf 'REMOVE\n' | $I --lang en remove --to sda
 : t-after; sleep 2; $I --lang en check --to sda; grep ' sda' /proc/partitions; blkid /dev/sda1; which mkfs.exfat; $I --lang en list | grep -A4 '^/dev/sda'
@@ -214,7 +219,7 @@ diskuuid=$(blkid -p -o value -s UUID --offset $((start * 512)) vm.img 2> /dev/nu
 # the second disk: the installer, the image and the update file (links: mke2fs copies them in)
 mkdir data
 cp "$INST" data/inst.py
-cp "$HERE/ids_check.py" "$HERE/tools_client.py" data/
+cp "$HERE/ids_check.py" "$HERE/tools_client.py" "$HERE/marks.py" data/
 gzip -dc "$B.img.gz" > img.raw
 ln img.raw data/img.raw
 ln "$B.img.gz" "data/$IMG" 2> /dev/null || cp "$B.img.gz" "data/$IMG"
@@ -373,7 +378,10 @@ case_tools() {
     sfdisk -d img.raw | sed -n 's/.*size= *\([0-9]*\), type=\([0-9A-F-]*\).*/\1 \2/p' | awk '{ print "size=" $1 ", type=" $2 }'; } | sfdisk -q shared.img
   dd if=own.img of=shared.img bs=1M oflag=seek_bytes seek=$((at * 512)) conv=notrunc status=none
   rm -f own.img
-  DRIVES="usb.img:serial=HADESUSB0001 shared.img:serial=HADESUSB0002" vm t kernel "hadestest=t systemd.mask=udevil-mount@.service"
+  # the third one: only room for the two of LibreELEC Hades
+  truncate -s 3G alone.img
+  { echo 'label: gpt'; echo first-lba=2048; sfdisk -d img.raw | sed -n 's/.*size= *\([0-9]*\), type=\([0-9A-F-]*\).*/size=\1, type=\2/p'; } | sfdisk -q alone.img
+  DRIVES="usb.img:serial=HADESUSB0001 shared.img:serial=HADESUSB0002 alone.img:serial=HADESUSB0003" vm t kernel "hadestest=t systemd.mask=udevil-mount@.service"
   wait_vm t 1200
   # ok <name of the command> <its exit status> <text that it has to say>... <- what is expected>
   ok() {
@@ -386,7 +394,7 @@ case_tools() {
   grep -q '^== done' $L; expect $? "T: every command ran ($(tail -n 1 $L))"
   [ "$(grep -c 'Traceback' $L)" = 0 ]; expect $? "T: no command broke"
   ok t-write 0 'written and read back, identical' "the image is written to the empty drive"
-  ok t-second 0 "its two partitions are copied to the second drive"
+  ok t-second 0 "its two partitions are copied to the second drive and to the third"
   ok t-check-new 0 'Everything is in its place' 'its own checksums say that it is as it was written' "check: the new drive is whole"
   ok t-check-image 0 'Everything is in its place' 'Read whole, and the same as that of' "check: ... and the same as the image"
   ok t-this-pc 0 'This system is running in a virtual machine' "this-pc says where it runs"
@@ -402,13 +410,16 @@ case_tools() {
   ok t-half-check 1 "'rows':" "'broken': True" 'steps of its progress' "the half of the window: check tells the spoilt SYSTEM in its rows"
   ok t-half-repair 0 "'gone': ['Partition 1:" 'LibreELEC Hades is updated' "the half of the window: repair"
   ok t-half-whole 0 "'broken': False" 'storage the same' "the half of the window: check finds it whole, and the storage is the same"
-  ok t-shared 0 'LibreELEC Hades is removed' 'What else is on that disk stays as it is' 'its other partition the same' "remove: the two partitions go, and the other one of the disk has not changed"
+  ok t-mark 0 'sdb 6 marks' 'sdc 6 marks' "a mark is on the two drives whose LibreELEC Hades is overwritten"
+  ok t-alone 0 'LibreELEC Hades is removed' 'Everything it held was overwritten (3.2 GB)' 'steps of its progress' "'can_stop': True" "the half of the window: remove, overwriting a drive that has LibreELEC Hades alone, which is a normal one again"
+  ok t-marks 0 'sdb 0 marks' 'sdc 0 marks' 'It can be written' "remove --overwrite: the mark is nowhere on either"
+  ok t-shared 0 'LibreELEC Hades is removed' 'Everything it held was overwritten' 'What else is on that disk stays as it is' 'its other partition the same' "remove --overwrite: the two partitions go, and the other one of the disk has not changed"
   [ "$(out_of $L ': t-shared;' | grep -c ' sdb[0-9]')" = 1 ]; expect $? "T: remove: the system sees one partition on that disk ($(out_of $L ': t-shared;' | grep -o ' sdb[0-9]*' | tr -d '\n'))"
   sfdisk --verify shared.img > t-shared.log 2>&1; expect $? "T: remove: the two copies of its table are whole ($(tail -n 1 t-shared.log))"
   ok t-remove-no 1 'Cancelled. Nothing was changed.' 'Everything is in its place' "remove: with another word nothing changes"
   ok t-remove 0 'LibreELEC Hades is removed' "remove: the drive that is only of LibreELEC Hades"
   ok t-after 0 'It has no LibreELEC Hades' 'It can be written' "... has none any more, and can be written"
-  rm -f shared.img
+  rm -f shared.img alone.img
 }
 if [ "$ONLY" = tools ]; then
   echo "== T $(date -u +%T)"

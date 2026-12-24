@@ -46,7 +46,8 @@
 #            a policy published in part; chosen-*: what a person chose of the other systems, which a repair keeps;
 #            answers-*: what is answered in Leave it ready, its limits, its place in the image and the log; copy-*: the
 #            copy of the settings, its password, its reading back and what a stop leaves; films-*: the space for films;
-#            move-*: Hades moved to another disk, its identifiers, its menus and what a stop leaves)
+#            move-*: Hades moved to another disk, its identifiers, its menus and what a stop leaves; overwrite-*: what it held
+#            written over as it is taken off a drive)
 #   moved    the space for films and the move to another disk, checked with programs of others (moved_test.py: sgdisk,
 #            e2fsprogs, and the exfatprogs of the system tree of REGRESS_LE_BUILD): the partition table, the file systems,
 #            every file, the menus, and the first drive as it was, between USB and a disk inside the PC, with blocks of
