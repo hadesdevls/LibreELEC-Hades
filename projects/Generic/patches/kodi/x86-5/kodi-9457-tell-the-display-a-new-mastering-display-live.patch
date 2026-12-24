@@ -1,0 +1,539 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:22:50 +0000
+Subject: [PATCH] [Hades][GBM] Tell the display a new mastering display live
+
+MaxCLL and MaxFALL already go out with the picture they belong to. A video
+that goes on in one mastered on another display (the next episode of a
+list, a disc of several clips) still made the renderer again: the queue
+was emptied, the picture stopped, and the output was set up again.
+
+Send the mastering display the same way, in the same blob, tried with the
+picture and never asking for a modeset. Only a picture that goes out as it
+is does so: native Dolby Vision, HDR over the tunnel and what is rebuilt or
+mapped are set up from that display, and are set up again as before. A
+driver that does not take it is asked once: from the next picture on, the
+output is set up again for each change, as before.
+
+SetHDR() takes its values from the same place. What does not fit its field
+is now sent as not given instead of wrapped.
+
+Kodi does this when a picture is decoded in 917d56d5df4a ("GBM: push
+updated HDR metadata live", smp79), from which the idea and the name of
+SupportsLiveHDRMetadata() come. Here it waits for the picture to be drawn.
+---
+ .../DVDCodecs/Video/DVDVideoCodec.cpp         |  4 +-
+ .../DVDCodecs/Video/DVDVideoCodec.h           |  6 +-
+ .../DVDCodecs/Video/HdrStaticMetadata.h       |  3 +-
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |  4 +
+ .../HwDecRender/RendererDRMPRIME.cpp          |  5 +
+ .../HwDecRender/RendererDRMPRIME.h            |  1 +
+ .../HwDecRender/RendererDRMPRIMEGLES.cpp      |  5 +
+ .../HwDecRender/RendererDRMPRIMEGLES.h        |  1 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 11 +++
+ .../VideoRenderers/LinuxRendererGLES.h        |  1 +
+ .../VideoRenderers/RenderManager.cpp          |  7 +-
+ xbmc/windowing/HDRFrame.h                     | 72 +++++++++++++-
+ xbmc/windowing/WinSystem.h                    |  3 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 99 +++++++++++--------
+ xbmc/windowing/gbm/WinSystemGbm.h             |  8 +-
+ 15 files changed, 177 insertions(+), 53 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index 257b91f18984031c5fe714cc18dedd1993d5ffcd..21fc69e01b0e23d751813b454cd40f01a7d1d530 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -135,7 +135,7 @@ bool VideoPicture::CompareDisplayMetadata(const VideoPicture& pic) const
+                                                        pic.hasDisplayMetadata, pic.displayMetadata);
+ }
+ 
+-bool VideoPicture::IsSameParams(const VideoPicture& pic) const
++bool VideoPicture::IsSameParams(const VideoPicture& pic, bool liveHDRMetadata) const
+ {
+   return this->iWidth == pic.iWidth && this->iHeight == pic.iHeight &&
+          this->iDisplayWidth == pic.iDisplayWidth && this->iDisplayHeight == pic.iDisplayHeight &&
+@@ -147,5 +147,5 @@ bool VideoPicture::IsSameParams(const VideoPicture& pic) const
+          // when neither picture needs a mapping pass in the renderer.
+          this->hdrAsSdrChosen == pic.hdrAsSdrChosen &&
+ #endif
+-         CompareDisplayMetadata(pic);
++         (liveHDRMetadata || CompareDisplayMetadata(pic));
+ }
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 698e9027453cd8168db924d37730e6eb0a16374d..7b4ef8d0d6dc2b46ff243eceaa28235c6cc9a613 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -60,7 +60,11 @@ public:
+   VideoPicture& CopyRef(const VideoPicture &pic);
+   VideoPicture& SetParams(const VideoPicture &pic);
+   void Reset(); // reinitialize members, videoBuffer will be released if set!
+-  bool IsSameParams(const VideoPicture& pic) const;
++  /*!
++   * \param liveHDRMetadata the renderer gives the display the HDR static metadata of each picture
++   * (CBaseRenderer::SupportsLiveHDRMetadata()): another mastering display is no other format
++   */
++  bool IsSameParams(const VideoPicture& pic, bool liveHDRMetadata = false) const;
+ 
+   /*!
+    * \brief Whether a picture of \p format is full range when its stream gives \p range. RGB with
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/HdrStaticMetadata.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/HdrStaticMetadata.h
+index 652978f1dfc847b99e72bb6aeb43878be6bf36da..177d24704e08a4eb4820cd3b367e23d78f0bd3d5 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/HdrStaticMetadata.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/HdrStaticMetadata.h
+@@ -27,7 +27,8 @@ namespace VIDEOPLAYER::HDR_STATIC
+  *        that come without it
+  *
+  * Whether two pictures have the same mastering display decides whether the renderer is made again
+- * (VideoPicture::IsSameParams(), CRenderManager::Configure()), which sets the output up again: the
++ * (VideoPicture::IsSameParams(), CRenderManager::Configure(); but for a renderer that tells the
++ * display that of each picture, SupportsLiveHDRMetadata()), which sets the output up again: the
+  * display is told the new metadata, and native Dolby Vision output ends and starts again. The same
+  * mastering display comes in more than one form: the SEI of HEVC and H.264 codes its luminances in
+  * steps of 0.0001 cd/m2 and its chromaticities in steps of 0.00002, which FFmpeg gives as fractions
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index f05bd984ec29f282463b06a5ac4116685c5b6643..6b6b0565431af566c0fe0dfd89cfc4dbc17dd34b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -118,6 +118,10 @@ public:
+   virtual void RenderUpdate(
+       int index, int index2, bool clear, unsigned int flags, unsigned int alpha) = 0;
+   virtual bool ConfigChanged(const VideoPicture &picture) = 0;
++  //! The display is told the HDR static metadata of each picture as it is drawn (Hades:
++  //! CWinSystemBase::SetHDRFrame()): a picture that differs only in them is not another
++  //! configuration.
++  virtual bool SupportsLiveHDRMetadata() const { return false; }
+ 
+   // Feature support
+   virtual bool SupportsMultiPassRendering() = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+index b584a5d0e3fc9aa99f81e11a50d1d4544757238f..ce96f41482094fb4ce70f915ce1a2e5f7933a168 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -311,6 +311,11 @@ bool CRendererDRMPRIME::ConfigChanged(const VideoPicture& picture)
+   return false;
+ }
+ 
++bool CRendererDRMPRIME::SupportsLiveHDRMetadata() const
++{
++  return m_hdr10PlusPassthrough && CServiceBroker::GetWinSystem()->SupportsLiveHDRMetadata();
++}
++
+ bool CRendererDRMPRIME::Supports(ERENDERFEATURE feature) const
+ {
+   switch (feature)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
+index daf37e45371933688be2ac958af4f81a560dfa3f..e993e8d8d1a9a986a6572bf143e365f8d1a6b75f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
+@@ -44,6 +44,7 @@ public:
+   void RenderUpdate(
+       int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
+   bool ConfigChanged(const VideoPicture& picture) override;
++  bool SupportsLiveHDRMetadata() const override;
+ 
+   // Feature support
+   bool SupportsMultiPassRendering() override { return false; }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+index 7a06f16317b3b4e61b95ab683664b8c8e678741f..b215cad8fc49c18a3c9a7d36095051555f57a8e1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+@@ -472,6 +472,11 @@ bool CRendererDRMPRIMEGLES::ConfigChanged(const VideoPicture& picture)
+   return fourcc != m_sourceFourcc && CDRMPRIMETextureYUV::SupportsFormat(fourcc);
+ }
+ 
++bool CRendererDRMPRIMEGLES::SupportsLiveHDRMetadata() const
++{
++  return m_passthroughHDR && CServiceBroker::GetWinSystem()->SupportsLiveHDRMetadata();
++}
++
+ bool CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
+ {
+   BUFFER& buf = m_buffers[index];
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+index 4f5f19f36ff24721ca4f5ec83870af68403c817b..96c4bfe416ad69f10b3a544038a9a08a5037b6cf 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+@@ -70,6 +70,7 @@ public:
+   void RenderUpdate(
+       int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
+   bool ConfigChanged(const VideoPicture& picture) override;
++  bool SupportsLiveHDRMetadata() const override;
+ 
+   // Feature support
+   bool SupportsMultiPassRendering() override { return false; }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index a9e729fa7da86cf5b2be7493f8e2a7f60b242e2a..3ca8520dce4a04dfe676ff441ee8c592ca3abf01 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1061,6 +1061,17 @@ bool CLinuxRendererGLES::ConfigChanged(const VideoPicture &picture)
+   return false;
+ }
+ 
++bool CLinuxRendererGLES::SupportsLiveHDRMetadata() const
++{
++#ifdef HAVE_DVBRIDGE
++  // Hades: only a picture that goes out as it is (DrawFrame()). Native Dolby Vision, HDR over the
++  // tunnel, and what the bridge rebuilds or maps are set up from the mastering display.
++  if (m_dvRequested || m_dvConvert || m_plainMap)
++    return false;
++#endif
++  return m_passthroughHDR && CServiceBroker::GetWinSystem()->SupportsLiveHDRMetadata();
++}
++
+ #ifdef HAVE_DVBRIDGE
+ bool CLinuxRendererGLES::WantsDVBridge(const VideoPicture& picture) const
+ {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index a42d223e4792881a49b6f8174e8842e43997e848..42883d9f911fdab78fdac783c040876edcc61145 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -113,6 +113,7 @@ public:
+   void Update() override;
+   CRenderInfo GetRenderInfo() override;
+   bool ConfigChanged(const VideoPicture& picture) override;
++  bool SupportsLiveHDRMetadata() const override;
+ 
+   // Feature support
+   bool SupportsMultiPassRendering() override;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 9a3bfe248cd1810dc7710d7083eedfdfa64ad073..05bd4a4b61ffabc7ca3472b31f10c7124be94527 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -155,8 +155,11 @@ bool CRenderManager::Configure(const VideoPicture& picture,
+     if (!m_bRenderGUI)
+       return true;
+ 
+-    if (m_pRenderer != nullptr && m_picture.IsSameParams(picture) && m_orientation == orientation &&
+-        m_NumberBuffers == buffers && m_lookAhead == lookAhead &&
++    // (Hades: m_picture keeps the mastering display that the renderer was set up with: where the
++    // output does not take another one live, the next picture asks for the renderer again)
++    if (m_pRenderer != nullptr &&
++        m_picture.IsSameParams(picture, m_pRenderer->SupportsLiveHDRMetadata()) &&
++        m_orientation == orientation && m_NumberBuffers == buffers && m_lookAhead == lookAhead &&
+         !m_pRenderer->ConfigChanged(picture))
+     {
+       const bool fpsChanged = m_fps != fps;
+diff --git a/xbmc/windowing/HDRFrame.h b/xbmc/windowing/HDRFrame.h
+index 7caea3a40822b95e8858216138cc7dff5bbbea35..c29b201cc6f5be30887547fcaa30a969b81a318b 100644
+--- a/xbmc/windowing/HDRFrame.h
++++ b/xbmc/windowing/HDRFrame.h
+@@ -10,32 +10,96 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <cstdint>
+ #include <optional>
+ 
+ namespace KODI::WINDOWING
+ {
+-//! Content light levels in cd/m2. A missing value is signaled as zero, separately for each field.
++//! The display that a picture was mastered on, as HDR_OUTPUT_METADATA codes it (CTA-861.3): what a
++//! picture does not give, or gives out of the range of the field, is signaled as zero.
++struct HDRMastering
++{
++  std::array<uint16_t, 8> xy{}; //!< x and y of the primaries and the white point, in 0.00002
++  uint16_t max{0}; //!< cd/m2
++  uint16_t min{0}; //!< 0.0001 cd/m2
++  bool primaries{false};
++  bool luminance{false};
++
++  bool operator==(const HDRMastering&) const = default;
++
++  template<class Picture>
++  static HDRMastering Of(const Picture& picture)
++  {
++    HDRMastering m;
++    if (!picture.hasDisplayMetadata)
++      return m;
++    const auto code = [](const auto& value, double steps) -> uint16_t
++    {
++      const double n = value.den ? std::round(value.num / static_cast<double>(value.den) * steps) : 0;
++      return n >= 0 && n <= UINT16_MAX ? static_cast<uint16_t>(n) : 0;
++    };
++    const auto& display = picture.displayMetadata;
++    m.primaries = display.has_primaries != 0;
++    m.luminance = display.has_luminance != 0;
++    if (m.primaries)
++      for (int i = 0; i < 4; ++i)
++        for (int j = 0; j < 2; ++j)
++          m.xy[2 * i + j] =
++              code(i < 3 ? display.display_primaries[i][j] : display.white_point[j], 50000.0);
++    if (m.luminance)
++    {
++      m.max = code(display.max_luminance, 1.0);
++      m.min = code(display.min_luminance, 10000.0);
++    }
++    return m;
++  }
++};
++
++//! The static metadata of a picture: its content light levels in cd/m2, and the display it was
++//! mastered on. A missing value is signaled as zero, separately for each field.
+ struct HDRLight
+ {
+   uint16_t cll{0};
+   uint16_t fall{0};
+   bool given{false};
++  HDRMastering display{};
+ 
+   bool operator==(const HDRLight&) const = default;
+ 
+   template<class Picture>
+   static HDRLight Of(const Picture& picture)
+   {
++    const HDRMastering display = HDRMastering::Of(picture);
+     if (!picture.hasLightMetadata)
+-      return {};
++      return {0, 0, false, display};
+     const auto value = [](unsigned int n) -> uint16_t { return n <= UINT16_MAX ? n : 0; };
+-    return {value(picture.lightMetadata.MaxCLL), value(picture.lightMetadata.MaxFALL), true};
++    return {value(picture.lightMetadata.MaxCLL), value(picture.lightMetadata.MaxFALL), true,
++            display};
+   }
+ 
++  //! As it is signaled: at most the limit of the user, and a missing value is a zero like another
+   HDRLight Limited(uint16_t limit) const
+   {
+-    return {std::min(cll, limit), std::min(fall, limit), true};
++    return {std::min(cll, limit), std::min(fall, limit), true,
++            {display.xy, std::min(display.max, limit), display.min, true, true}};
++  }
++
++  //! The fields of hdr_metadata_infoframe that say it
++  template<class InfoFrame>
++  void Fill(InfoFrame& frame) const
++  {
++    for (int i = 0; i < 3; ++i)
++    {
++      frame.display_primaries[i].x = display.xy[2 * i];
++      frame.display_primaries[i].y = display.xy[2 * i + 1];
++    }
++    frame.white_point.x = display.xy[6];
++    frame.white_point.y = display.xy[7];
++    frame.max_display_mastering_luminance = display.max;
++    frame.min_display_mastering_luminance = display.min;
++    frame.max_cll = cll;
++    frame.max_fall = fall;
+   }
+ };
+ 
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index d8481d787888430a1330cdbbc13eac319b1f4aa1..12ffb52e67ea9e5bff6238b20b669a1bf75a76f8 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -546,6 +546,9 @@ public:
+   virtual bool SetHDR(const VideoPicture* videoPicture) { return false; }
+   //! Hades: the metadata of the picture just drawn, where its HDR passes through.
+   virtual void SetHDRFrame(const KODI::WINDOWING::HDRFrame& frame) { SetHDR10Plus(frame.plus); }
++  //! Hades: SetHDRFrame() gives the display the static metadata of each picture, its mastering
++  //! display among them: another one needs no other renderer.
++  virtual bool SupportsLiveHDRMetadata() const { return false; }
+   //! Hades: the payload of the HDR10+ vendor-specific InfoFrame of the picture of the frame that
+   //! is drawn now (VideoPicture::hdr10PlusVsif), nothing for one without. Called for each frame
+   //! of a video whose HDR SetHDR() passes through; a window system that can send it does, with
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 51cf61df9a9f0ad73aa9189d31d6fdd02543fa5d..60af19445062f4bdfec10de9cc28de95a81c2247 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -8101,62 +8101,37 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+ 
+     if (hdr_metadata.hdmi_metadata_type1.eotf)
+     {
+-      const AVMasteringDisplayMetadata* mdmd =
+-          KODI::UTILS::GetMasteringDisplayMetadata(*videoPicture);
+-      if (mdmd && mdmd->has_primaries)
++      // Hades: in the codes that a change of them while the video plays takes too (SetHDRLight())
++      m_frameLight.source = HDRLight::Of(*videoPicture);
++      auto& frame = hdr_metadata.hdmi_metadata_type1;
++      m_frameLight.source.Fill(frame);
++      if (m_frameLight.source.display.primaries)
+       {
+-        // Convert to unsigned 16-bit values in units of 0.00002,
+-        // where 0x0000 represents zero and 0xC350 represents 1.0000
+         for (int i = 0; i < 3; i++)
+         {
+-          hdr_metadata.hdmi_metadata_type1.display_primaries[i].x =
+-              std::round(av_q2d(mdmd->display_primaries[i][0]) * 50000.0);
+-          hdr_metadata.hdmi_metadata_type1.display_primaries[i].y =
+-              std::round(av_q2d(mdmd->display_primaries[i][1]) * 50000.0);
+-
+           CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - display_primaries[{}].x: {}",
+-                    __FUNCTION__, i, hdr_metadata.hdmi_metadata_type1.display_primaries[i].x);
++                    __FUNCTION__, i, frame.display_primaries[i].x);
+           CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - display_primaries[{}].y: {}",
+-                    __FUNCTION__, i, hdr_metadata.hdmi_metadata_type1.display_primaries[i].y);
++                    __FUNCTION__, i, frame.display_primaries[i].y);
+         }
+-        hdr_metadata.hdmi_metadata_type1.white_point.x =
+-            std::round(av_q2d(mdmd->white_point[0]) * 50000.0);
+-        hdr_metadata.hdmi_metadata_type1.white_point.y =
+-            std::round(av_q2d(mdmd->white_point[1]) * 50000.0);
+-
+         CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - white_point.x: {}", __FUNCTION__,
+-                  hdr_metadata.hdmi_metadata_type1.white_point.x);
++                  frame.white_point.x);
+         CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - white_point.y: {}", __FUNCTION__,
+-                  hdr_metadata.hdmi_metadata_type1.white_point.y);
++                  frame.white_point.y);
+       }
+-      if (mdmd && mdmd->has_luminance)
++      if (m_frameLight.source.display.luminance)
+       {
+-        // Convert to unsigned 16-bit value in units of 1 cd/m2,
+-        // where 0x0001 represents 1 cd/m2 and 0xFFFF represents 65535 cd/m2
+-        hdr_metadata.hdmi_metadata_type1.max_display_mastering_luminance =
+-            std::round(av_q2d(mdmd->max_luminance));
+-
+-        // Convert to unsigned 16-bit value in units of 0.0001 cd/m2,
+-        // where 0x0001 represents 0.0001 cd/m2 and 0xFFFF represents 6.5535 cd/m2
+-        hdr_metadata.hdmi_metadata_type1.min_display_mastering_luminance =
+-            std::round(av_q2d(mdmd->min_luminance) * 10000.0);
+-
+         CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_display_mastering_luminance: {}",
+-                  __FUNCTION__, hdr_metadata.hdmi_metadata_type1.max_display_mastering_luminance);
++                  __FUNCTION__, frame.max_display_mastering_luminance);
+         CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - min_display_mastering_luminance: {}",
+-                  __FUNCTION__, hdr_metadata.hdmi_metadata_type1.min_display_mastering_luminance);
++                  __FUNCTION__, frame.min_display_mastering_luminance);
+       }
+-
+-      if (KODI::UTILS::GetContentLightMetadata(*videoPicture))
++      if (m_frameLight.source.given)
+       {
+-        m_frameLight.source = HDRLight::Of(*videoPicture);
+-        hdr_metadata.hdmi_metadata_type1.max_cll = m_frameLight.source.cll;
+-        hdr_metadata.hdmi_metadata_type1.max_fall = m_frameLight.source.fall;
+-
+         CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_cll: {}", __FUNCTION__,
+-                  hdr_metadata.hdmi_metadata_type1.max_cll);
++                  frame.max_cll);
+         CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_fall: {}", __FUNCTION__,
+-                  hdr_metadata.hdmi_metadata_type1.max_fall);
++                  frame.max_fall);
+       }
+       // Hades: the luminance told to the display limited (videoscreen.hadeshdr10limiton), for a
+       // projector, or a display that adapts its picture to those values: the peak of the mastering
+@@ -8305,11 +8280,17 @@ void CWinSystemGbm::SetHDRLight(const KODI::WINDOWING::HDRLight& light, bool tun
+   {
+     // The source and captures describe the pixels, before any projector limit. Absence
+     // matters too, even if it follows a clip with the same mastering display.
++    const bool display = light.display != levels.source.display;
+     levels.source = light;
+     {
+       std::unique_lock lock(m_sourceColourLock);
+       m_sourceColour.maxCll = light.given ? light.cll : -1;
+       m_sourceColour.maxFall = light.given ? light.fall : -1;
++      if (display)
++        m_sourceColour.mastering =
++            light.display.luminance
++                ? StringUtils::Format("{:.4f} / {}", light.display.min / 10000.0, light.display.max)
++                : "";
+     }
+     {
+       std::unique_lock lock(m_outputHdrLock);
+@@ -8319,6 +8300,21 @@ void CWinSystemGbm::SetHDRLight(const KODI::WINDOWING::HDRLight& light, bool tun
+         m_outputHdr->lightRemoved = !light.given;
+         m_outputHdr->light.MaxCLL = light.cll;
+         m_outputHdr->light.MaxFALL = light.fall;
++        if (display)
++        {
++          const HDRMastering& from = light.display;
++          AVMasteringDisplayMetadata& to = m_outputHdr->display;
++          m_outputHdr->hasDisplay = from.primaries || from.luminance;
++          to = {};
++          to.has_primaries = from.primaries;
++          to.has_luminance = from.luminance;
++          for (int i = 0; i < 4; ++i)
++            for (int j = 0; j < 2; ++j)
++              (i < 3 ? to.display_primaries[i][j] : to.white_point[j]) =
++                  AVRational{from.xy[2 * i + j], 50000};
++          to.max_luminance = AVRational{from.max, 1};
++          to.min_luminance = AVRational{from.min, 10000};
++        }
+       }
+     }
+   }
+@@ -8349,14 +8345,22 @@ void CWinSystemGbm::SetHDRLight(const KODI::WINDOWING::HDRLight& light, bool tun
+ 
+   hdr_output_metadata metadata{};
+   memcpy(&metadata, levels.metadata.data(), sizeof(metadata));
+-  metadata.hdmi_metadata_type1.max_cll = want.cll;
+-  metadata.hdmi_metadata_type1.max_fall = want.fall;
++  want.Fill(metadata.hdmi_metadata_type1);
++  const bool display = want.display != levels.sent.display;
+   CDRMPropertyBlob made(drm->GetFileDescriptor(), &metadata, sizeof(metadata));
+   if (!made.IsValid() || !drm->TryFrameLight(made.Get(), levels.id))
+   {
+     CLog::Log(LOGWARNING, "HDR: could not queue the new light levels. The previous ones stay");
++    if (display)
++      MasteringKept();
+     return;
+   }
++  if (display)
++    CLog::Log(LOGDEBUG,
++              "HDR: the video goes on in one mastered on another display: {:.4f} / {} -> "
++              "{:.4f} / {} cd/m2",
++              levels.sent.display.min / 10000.0, levels.sent.display.max,
++              want.display.min / 10000.0, want.display.max);
+ 
+   levels.pending = want;
+   levels.next = made.Get();
+@@ -8365,6 +8369,13 @@ void CWinSystemGbm::SetHDRLight(const KODI::WINDOWING::HDRLight& light, bool tun
+   m_hdrBlob = std::move(made);
+ }
+ 
++void CWinSystemGbm::MasteringKept()
++{
++  if (m_liveHdrMetadata.exchange(false))
++    CLog::Log(LOGWARNING, "HDR: the output did not take another mastering display in the middle of a "
++                          "video: from now on the output is set up again for each");
++}
++
+ void CWinSystemGbm::NoteOutputHdrMetadata(const VideoPicture* picture, bool sent)
+ {
+   std::optional<OutputHdrMetadata> metadata;
+@@ -9160,6 +9171,10 @@ void CWinSystemGbm::SettleHDR()
+       m_frameLight.sent = m_frameLight.pending;
+       m_frameLight.refusalTold = false;
+     }
++    // (the light levels alone never set the output up again; a mastering display does, as before)
++    else if (settled == CHDRSignal::Settled::REFUSED &&
++             m_frameLight.pending.display != m_frameLight.sent.display)
++      MasteringKept();
+     m_frameLight.next = 0;
+   }
+   const auto name = [](KODI::UTILS::Eotf eotf)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 828c82f562d168390cdc54c78fbc1b6db0c1c36e..a67ceb3070c37259815dc2e31e734d07193ae675 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -329,6 +329,7 @@ public:
+   //! the video after it.
+   void NoteSourceColour(const VideoPicture* picture);
+   void SetHDRFrame(const KODI::WINDOWING::HDRFrame& frame) override;
++  bool SupportsLiveHDRMetadata() const override { return m_liveHdrMetadata; }
+   void SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& payload) override;
+   bool IsHDRDisplay() override;
+   CHDRCapabilities GetDisplayHDRCapabilities() const override;
+@@ -515,6 +516,8 @@ protected:
+   //! thread that draws.
+   void SettleHDR();
+   void SetHDRLight(const KODI::WINDOWING::HDRLight& light, bool tunnel);
++  //! Hades: the output stays with the mastering display of the picture before
++  void MasteringKept();
+   //! \brief Hades: what the output signals as its transfer function, as the driver holds it: the
+   //! EOTF of the blob of HDR_OUTPUT_METADATA, read once for each id of the blob (CHDROutputRead),
+   //! not what Kodi asked for (GetEotf()). From the thread that draws.
+@@ -1491,7 +1494,10 @@ private:
+   KODI::MESSAGING::ThreadMessageCallback m_limitGuiSizeCallback{ApplyLimitGuiSize, this};
+ 
+   CDRMPropertyBlob m_hdrBlob;
+-  //! Hades: follow the two content light levels within one playback configuration. The
++  //! Hades: SupportsLiveHDRMetadata(): no longer once the driver refused another mastering display
++  //! that came with a picture, so that the renderer is made for it again, with a modeset
++  std::atomic<bool> m_liveHdrMetadata{true};
++  //! Hades: follow the static metadata of the pictures within one playback configuration. The
+   //! active blob stays alive until the kernel confirms the replacement, as in SetHDR().
+   struct FrameLight
+   {
