@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+
+"""Hades: SYSTEM made so that the kernel can check each block of it as it is read (dm-verity): the hash tree of its
+blocks and a last block, signed with the key of the kernel of the same build, added after the squashfs, in the same file
+(scripts/image, once mksquashfs has written it).
+
+What is added, and what each part of the last block says, is at the top of packages/sysutils/hades-verity/src/
+hades-verity.c, which reads it in the initramfs. The key is the one that signs the modules (certs/signing_key.pem of the
+kernel's build folder, new in each clean build, and whose certificate is in the kernel): it is not in the image, and
+whoever builds LibreELEC Hades gets a system that its own kernel checks. The signature is made by the kernel's own
+scripts/sign-file, as those of the modules are.
+
+usage: system-verity SYSTEM KERNEL_BUILD HASH    (HASH: that of CONFIG_MODULE_SIG_HASH, sha512)
+"""
+
+import hashlib
+import os
+import subprocess
+import sys
+import tempfile
+
+BLOCK = 4096
+SIZE = hashlib.sha256().digest_size
+MAGIC = b"hades-verity 1\n"
+
+
+def salt_of(blocks):
+    return hashlib.sha256(b"hades-system 1 %d\n" % blocks).digest()
+
+
+def tree(f, blocks):
+    """(the root, the hash tree of dm-verity as it goes after the blocks: version 1, the top first)"""
+    salted = hashlib.sha256(salt_of(blocks))
+
+    def digest(block):
+        h = salted.copy()
+        h.update(block)
+        return h.digest()
+
+    f.seek(0)
+    hashes = []
+    for _ in range(blocks):
+        block = f.read(BLOCK)
+        if len(block) != BLOCK:
+            raise ValueError("it is shorter than it was")
+        hashes.append(digest(block))
+    levels = []
+    while True:
+        level = b"".join(hashes)
+        level += bytes(-len(level) % BLOCK)
+        levels.append(level)
+        hashes = [digest(level[i:i + BLOCK]) for i in range(0, len(level), BLOCK)]
+        if len(hashes) == 1:
+            return hashes[0], b"".join(reversed(levels))
+
+
+def sign(root, kernel, algorithm):
+    """the detached PKCS#7 of the root, in hexadecimal, as the kernel asks for it"""
+    with tempfile.TemporaryDirectory(prefix="system-verity-") as work:
+        path = os.path.join(work, "root")
+        with open(path, "wb") as f:
+            f.write(root.hex().encode())
+        certs = os.path.join(kernel, "certs")
+        subprocess.run([os.path.join(kernel, "scripts", "sign-file"), "-d", algorithm,
+                        os.path.join(certs, "signing_key.pem"), os.path.join(certs, "signing_key.x509"), path], check=True)
+        with open(path + ".p7s", "rb") as f:
+            return f.read()
+
+
+def last_block(blocks, root, signature):
+    head = MAGIC + b"blocks %d\nroot %s\nby build\nsig %d\n\n" % (blocks, root.hex().encode(), len(signature))
+    body = head + signature
+    if len(body) > BLOCK - SIZE:
+        raise ValueError("the signature does not fit in the last block")
+    body += bytes(BLOCK - SIZE - len(body))
+    return body + hashlib.sha256(body).digest()
+
+
+def main(argv):
+    if len(argv) != 4:
+        sys.exit(__doc__)
+    system, kernel, algorithm = argv[1:]
+    with open(system, "r+b") as f:
+        size = f.seek(0, os.SEEK_END)
+        if size % BLOCK or size < 2 * BLOCK:
+            sys.exit("system-verity: %s: %d bytes, not whole blocks of %d (mksquashfs pads it)" % (system, size, BLOCK))
+        f.seek(0)
+        if f.read(4) != b"hsqs":
+            sys.exit("system-verity: %s: not a squashfs" % system)
+        f.seek(size - BLOCK)
+        if f.read(len(MAGIC)) == MAGIC:
+            sys.exit("system-verity: %s: it has its hash tree already" % system)
+        blocks = size // BLOCK
+        root, levels = tree(f, blocks)
+        end = last_block(blocks, root, sign(root, kernel, algorithm))
+        f.seek(size)
+        f.write(levels)
+        f.write(end)
+    print("image: SYSTEM: %d blocks, root %s, %d bytes of hashes, signed with the key of the modules" %
+          (blocks, root.hex(), len(levels)))
+
+
+if __name__ == "__main__":
+    main(sys.argv)

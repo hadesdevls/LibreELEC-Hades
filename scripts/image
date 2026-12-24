@@ -332,6 +332,16 @@ rm -rf ${FAKEROOT_SCRIPT}
 # Set permissions
 chmod 0644 ${TARGET_IMG}/${IMAGE_NAME}.system
 
+# Hades: SYSTEM checked by the kernel as it is read (scripts/system-verity): the hash tree of its blocks after it, its
+# root signed with the key of this build's kernel, the one that signed the modules above. Before anything takes the MD5
+# of SYSTEM. A kernel that checks it and a SYSTEM without it would ask at the computer at each start with Secure Boot,
+# so the configuration of the kernel that is shipped decides, and anything that fails stops the build.
+if grep -q "^CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG=y" "${KERNEL_IMAGE_DIR}/.config"; then
+  [ -n "${KERNEL_BUILD}" ] || die "system verity: the kernel does not sign its modules (CONFIG_MODULE_SIG): there is no key to sign SYSTEM with"
+  python3 -I ${ROOT}/scripts/system-verity "${TARGET_IMG}/${IMAGE_NAME}.system" "${KERNEL_BUILD}" "${MODULE_SIG_HASH}" ||
+    die "system verity: failed"
+fi
+
 if [ "${1}" = "release" ] || [ "${1}" = "mkimage" ] || [ "${1}" = "noobs" ]; then
 
   RELEASE_DIR="target/${IMAGE_NAME}"
