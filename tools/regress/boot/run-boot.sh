@@ -2282,7 +2282,7 @@ stage_owncut() {
   L=$RG_W/logs/own-cut.log
   rg_log "$L" python3 -I -B "$HERE/own_cut_test.py" "$T" "$REGRESS_LE_BUILD" "$U" "$RG_W/own-cut" "$O"
   v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
-  rg_item own-cut "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' $L) of 22 cases)"
+  rg_item own-cut "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' $L) of 14 cases)"
   for m in $(sed -n "s/^    ('\(B[0-9]*\)', .*/\1/p" "$HERE/own_cut_test.py"); do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item own-cut.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
     else rg_item own-cut.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
