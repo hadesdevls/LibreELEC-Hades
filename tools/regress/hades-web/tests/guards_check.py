@@ -12,7 +12,7 @@ import sys
 ROOT = sys.argv[1]
 FILES = ('xbmc/addons/ContextMenus.cpp', 'xbmc/addons/AddonInstaller.cpp', 'xbmc/interfaces/builtins/AddonBuiltins.cpp',
          'xbmc/interfaces/legacy/Dialog.cpp', 'xbmc/interfaces/legacy/Keyboard.cpp', 'xbmc/interfaces/legacy/Window.cpp',
-         'xbmc/application/Application.cpp')
+         'xbmc/application/Application.cpp', 'xbmc/dialogs/GUIDialogHadesPhone.cpp')
 if len(sys.argv) > 2:  # for the runner: what it has to take out of the repository
     print('\n'.join(FILES))
     sys.exit(0)
@@ -91,6 +91,13 @@ locked = library.get('Locked', [('', '')])[0][1]
 check('videoLocked()' in locked and 'IsMasterLockUnlocked(false)' in locked and
       library.get('Library', [('', '')])[0][1].lstrip().startswith('if (Locked())') and
       'if (!Locked())' in library.get('TellLibrary', [('', '')])[0][1], 'library: nothing of it is told while its videos are locked')
+
+# The window with the code: the network that comes while it is open is seen, and a code of an address that is gone ends
+window = {name.partition('::')[2]: all_[0][1] for name, all_ in functions(FILES[7]).items()}
+check(window.get('FrameMove', '').lstrip().startswith('LookAtTheNetwork();') and
+      re.search(r'if \(CHadesWeb::Address\(\) != m_address\)\s*Begin\(\);', window.get('LookAtTheNetwork', '')) and
+      re.search(r'if \(m_address\.empty\(\)\)\s*CHadesWeb::Get\(\)\.CloseWindow\(\);', window.get('Begin', '')),
+      'code: it is of the network that there is')
 
 print(f'{"FAILED" if failed else "PASSED"}: {failed} failed of {total} checks')
 sys.exit(failed != 0)
