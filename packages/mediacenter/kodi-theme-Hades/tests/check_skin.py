@@ -697,6 +697,27 @@ def check_variables(roots):
                 check(not missing, f"undefined in {scope or 'a window'}: {sorted(missing)}")
 
 
+def check_layouts(roots):
+    """A list takes these in its cards and no others: a button there says what the chosen card says, not its own."""
+    takes = {"image", "multiimage", "borderedimage", "label", "textbox", "progress", "group", "gamewindow", "gamecontroller",
+             "gamecontrollerlist"}
+    includes = {i.get("name"): i for root in roots for i in root.iter("include") if i.get("name")}
+
+    def walk(node, seen):
+        for child in node:
+            if child.tag == "control":
+                check(child.get("type") in takes, f"a {child.get('type')} in the cards of a list, by way of {sorted(seen)}")
+            name = child.get("content") or (child.text or "").strip() if child.tag == "include" else ""
+            if name in includes and name not in seen:
+                walk(includes[name], seen | {name})
+            walk(child, seen)
+
+    for root in roots:
+        for layout in root.iter():
+            if layout.tag in ("itemlayout", "focusedlayout"):
+                walk(layout, frozenset())
+
+
 def check_scrolling(roots):
     """A list draws its focused layout for the chosen item without the focus too. A title that always scrolls there keeps
     the whole screen being drawn: "focus" leaves Kodi's own way, to scroll only while the list has the focus."""
@@ -881,6 +902,11 @@ def exercise(tmp, estuary, system, before):
             for node in root.findall(f"variable[@name='{variable}']"):
                 root.remove(node)
         rejected(lambda: check_variables(cut))
+    check_layouts(roots)
+    cut = copy.deepcopy(roots)
+    marks = next(i for root in cut for i in root.iter("include") if i.get("name") == "HadesCardMarks")
+    marks.find(".//control[@type='group']").set("type", "button")
+    rejected(lambda: check_layouts(cut))
     check_scrolling(roots)
     check_conditions(skin / "xml")
     dead = tmp / "dead-condition"
