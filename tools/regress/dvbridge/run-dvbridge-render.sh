@@ -428,7 +428,8 @@ PY
     fi
     rg_rm "$O/bin" "$O/hs-size" "$RG_W/mut/gamut-size"; } > "$O/gamut-ident.log" 2>&1
   cat "$O/gamut-ident.log"
-  if cmp -s "$O/B.sha256" "$REF/gamut-ident-B.sha256" && grep -q '^rt: exit 0, ALL PASSED' "$O/gamut-ident.log" &&
+  if cmp -s "$O/B.sha256" "$REF/gamut-ident-B.sha256" && grep -q '^B: 16 pictures; FAIL lines 0$' "$O/gamut-ident.log" &&
+     grep -q '^rt: exit 0, ALL PASSED' "$O/gamut-ident.log" &&
      cmp -s "$O/rt.lines" "$REF/dvrender-test.lines" && grep -q '^MUTANT size: 1 of 2 PQ chart pictures' "$O/gamut-ident.log"; then
     rg_item gamut-ident PASSED "the 16 pictures (as they are, to SDR, to a projector) as ref/render/gamut-ident-B.sha256, dvrender_test ALL PASSED and its $(wc -l < "$O/rt.lines") drawing lines as ref/render/dvrender-test.lines; a standard table of another size (mutant) changes the mapped picture and not the other"
   else

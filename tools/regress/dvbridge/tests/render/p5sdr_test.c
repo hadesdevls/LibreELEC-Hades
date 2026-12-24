@@ -375,15 +375,16 @@ int main(int argc, char** argv)
           "a source gamut is taken where it is one, and left out where it is not");
   }
   {
-    // not valid: SDR in another gamut than BT.709, and a target that does not exist: refused, the picture as mastered
+    // not valid: SDR in a display's own gamut (BT.709, BT.2020 and P3 are the containers of an SDR output), and a target
+    // that does not exist: refused, the picture as mastered
     struct dvbridge_hdr10_mapping wrong = sdr;
-    wrong.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65;
+    wrong.gamut = DVBRIDGE_HDR10_GAMUT_CUSTOM;
     struct dvbridge_hdr10_mapping unknown = sdr;
     unknown.target = (enum dvbridge_hdr10_target)7;
     const int refused = !dvbridge_hdr10_mapping_valid(&wrong) && !dvbridge_hdr10_mapping_valid(&unknown) &&
                         !dvbridge_render_hdr10_mapping(g.renderer, &wrong) && Draw(&g, &b.frame, meta, bytes) &&
                         !memcmp(g.pic, g.ref, (size_t)W * H * 16);
-    Check(refused, "an SDR mapping in another gamut, and an unknown target, are refused: the picture as mastered");
+    Check(refused, "an SDR mapping in a display's own gamut, and an unknown target, are refused: the picture as mastered");
     struct dvbridge_hdr10_static s;
     Check(!dvbridge_hdr10_static_mapped(&s, meta, bytes, &sdr), "an SDR output is told no HDR10 metadata");
   }
