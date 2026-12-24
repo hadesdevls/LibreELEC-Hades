@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 26 Oct 2026 16:15:33 +0000
+Subject: [PATCH] [Video][Database] Fix a clean of media whose parent path has
+ gone.
+
+A movie, episode or music video keeps the id of the path it was scanned
+from. When that path is no longer in the library, a clean on SQLite
+removed the item without asking, even when its source was only
+unavailable. On MySQL the parent came back empty instead, and the clean
+asked whether to remove the media of a source it couldn't name.
+
+Check such an item against the source of its own folder.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ae02bdaab45b482f13e532f763c5766f318533a3)
+---
+ xbmc/video/VideoDatabase.cpp          | 14 ++++++++------
+ xbmc/video/test/TestVideoDatabase.cpp | 17 +++++++++++++++++
+ 2 files changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index e0c2d1088c30f35afe71395de9f7ea1c89e6a822..c3868bdaaa301586e427befc76dd5926a5035cd9 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -11256,12 +11256,14 @@ std::vector<int> CVideoDatabase::CleanMediaType(const std::string &mediaType, co
+   else
+     return cleanedIDs;
+ 
+-  // now grab them media items
+-  std::string sql = PrepareSQL("SELECT %s.%s, %s.idFile, path.idPath, parentPath.strPath FROM %s "
+-                                 "JOIN files ON files.idFile = %s.idFile "
+-                                 "JOIN path ON path.idPath = files.idPath ",
+-                               table.c_str(), idField.c_str(), table.c_str(), table.c_str(),
+-                               table.c_str());
++  // now grab them media items. An item whose parent path has gone is checked against the
++  // source of its own folder.
++  std::string sql =
++      PrepareSQL("SELECT %s.%s, %s.idFile, path.idPath, "
++                 "COALESCE(parentPath.strPath, path.strPath) FROM %s "
++                 "JOIN files ON files.idFile = %s.idFile "
++                 "JOIN path ON path.idPath = files.idPath ",
++                 table.c_str(), idField.c_str(), table.c_str(), table.c_str(), table.c_str());
+ 
+   if (isEpisode)
+     sql += "JOIN tvshowlinkpath ON tvshowlinkpath.idShow = episode.idShow JOIN path AS showPath ON showPath.idPath=tvshowlinkpath.idPath ";
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 3c5c58c5c8e18913661ad7ff96a2c0d1d99eb38c..a04963483c1c292f56471e20dfa54beadd5d2035 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -976,6 +976,23 @@ TEST_F(TestVideoDatabaseClean, KeepsThePathsOfAnUnavailableSource)
+   EXPECT_EQ("hash", PathHash(other));
+ }
+ 
++// The path the movie was scanned from is no longer in the library
++TEST_F(TestVideoDatabaseClean, KeepsAMovieWithoutAParentPathWhileItsSourceIsUnavailable)
++{
++  const std::string offline{Folder(m_root, "offline", false)};
++  AddSource(offline, "movies");
++  const std::string film{
++      URIUtils::AddFileToFolder(Folder(offline, "Film (2010)", false), "Film (2010).mkv")};
++  const int idMovie{AddMovie(film)};
++  ASSERT_GT(idMovie, 0);
++  ASSERT_TRUE(m_db.ExecuteQuery(
++      m_db.PrepareSQL("UPDATE movie SET c23='999999' WHERE idMovie=%i", idMovie)));
++
++  Clean();
++
++  EXPECT_GT(m_db.GetMovieId(film), 0);
++}
++
+ TEST_F(TestVideoDatabaseClean, ClearsTheHashesOfEveryFolderOfAShowThatLosesEpisodes)
+ {
+   const std::string shows{Folder(m_root, "shows")};
