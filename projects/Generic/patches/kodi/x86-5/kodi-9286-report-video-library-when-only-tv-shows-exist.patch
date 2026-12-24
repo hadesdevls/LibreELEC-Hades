@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mykyta Bozhenko <21245729+cheeeee@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:25:41 -0500
+Subject: [PATCH] [guilib] Report video library when only TV shows exist
+
+LIBRARY_HAS_VIDEO took only the movies answer: the || chain stopped at
+the first GetBool() call, which always succeeds. TV-only libraries
+therefore reported no video.
+
+(cherry picked from commit d59d819bab0b7327b280a98a6effa788126ccd89)
+
+Hades: the same change; only the context of the tests differs.
+---
+ xbmc/guilib/guiinfo/LibraryGUIInfo.cpp  |  6 ++--
+ xbmc/guilib/test/CMakeLists.txt         |  1 +
+ xbmc/guilib/test/TestLibraryGUIInfo.cpp | 37 +++++++++++++++++++++++++
+ 3 files changed, 41 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/guilib/test/TestLibraryGUIInfo.cpp
+
+diff --git a/xbmc/guilib/guiinfo/LibraryGUIInfo.cpp b/xbmc/guilib/guiinfo/LibraryGUIInfo.cpp
+index 9b105d7231dce0d615dfe988747a525d13272bbc..9b3c0706f6400be6ace2e6c181ebeff6928d9b08 100644
+--- a/xbmc/guilib/guiinfo/LibraryGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/LibraryGUIInfo.cpp
+@@ -231,9 +231,9 @@ bool CLibraryGUIInfo::GetBool(bool& value,
+     }
+     case LIBRARY_HAS_VIDEO:
+     {
+-      return (GetBool(value, gitem, contextWindow, CGUIInfo(LIBRARY_HAS_MOVIES)) ||
+-              GetBool(value, gitem, contextWindow, CGUIInfo(LIBRARY_HAS_TVSHOWS)) ||
+-              GetBool(value, gitem, contextWindow, CGUIInfo(LIBRARY_HAS_MUSICVIDEOS)));
++      value = GetLibraryBool(LIBRARY_HAS_MOVIES) || GetLibraryBool(LIBRARY_HAS_TVSHOWS) ||
++              GetLibraryBool(LIBRARY_HAS_MUSICVIDEOS);
++      return true;
+     }
+     case LIBRARY_HAS_ROLE:
+     {
+diff --git a/xbmc/guilib/test/CMakeLists.txt b/xbmc/guilib/test/CMakeLists.txt
+index bfb89ebd0359b41a39ad2aef9235f171624d0523..0f6e814988a5ccbccd8084ba3f1a8b8bc7beac06 100644
+--- a/xbmc/guilib/test/CMakeLists.txt
++++ b/xbmc/guilib/test/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(SOURCES TestGUIControlFactory.cpp
+             TestGUIListItemLayout.cpp
+             TestGUITextLayout.cpp
+             TestGUIWindowOnAction.cpp
++            TestLibraryGUIInfo.cpp
+             TestSkinMapManager.cpp
+ )
+ 
+diff --git a/xbmc/guilib/test/TestLibraryGUIInfo.cpp b/xbmc/guilib/test/TestLibraryGUIInfo.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..51ec2848e9bfa3e436e60654827182c4c34abe86
+--- /dev/null
++++ b/xbmc/guilib/test/TestLibraryGUIInfo.cpp
+@@ -0,0 +1,37 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "guilib/guiinfo/LibraryGUIInfo.h"
++
++#include "guilib/guiinfo/GUIInfoLabels.h"
++
++#include <gtest/gtest.h>
++
++using namespace KODI::GUILIB::GUIINFO;
++
++// What a scan or a clean has found out is answered without asking the database
++TEST(TestLibraryGUIInfo, AKnownAnswerIsGivenWithoutAskingTheDatabase)
++{
++  CLibraryGUIInfo info;
++  info.SetLibraryBool(LIBRARY_HAS_MOVIES, true);
++  info.SetLibraryBool(LIBRARY_HAS_BOXSETS, false);
++
++  EXPECT_TRUE(info.GetLibraryBool(LIBRARY_HAS_MOVIES));
++  EXPECT_FALSE(info.GetLibraryBool(LIBRARY_HAS_BOXSETS));
++  EXPECT_TRUE(info.GetLibraryBool(LIBRARY_HAS_VIDEO));
++}
++
++TEST(TestLibraryGUIInfo, VideoIsPresentWhenOnlyTvShowsAre)
++{
++  CLibraryGUIInfo info;
++  info.SetLibraryBool(LIBRARY_HAS_MOVIES, false);
++  info.SetLibraryBool(LIBRARY_HAS_TVSHOWS, true);
++  info.SetLibraryBool(LIBRARY_HAS_MUSICVIDEOS, false);
++
++  EXPECT_TRUE(info.GetLibraryBool(LIBRARY_HAS_VIDEO));
++}
