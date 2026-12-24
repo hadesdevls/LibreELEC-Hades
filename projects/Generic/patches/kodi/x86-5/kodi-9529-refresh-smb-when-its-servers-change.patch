@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 13 Dec 2026 01:55:49 +0000
+Subject: [PATCH] [WSDiscovery] Refresh smb:// when its servers change
+
+Servers found with WS-Discovery while smb:// was open didn't appear until
+it was opened again. The listener reads one message at a time and doesn't
+read while it sends a Resolve, which takes 4 s. So on a busy network a
+server's reply can be handled many seconds after Kodi started, after the
+user opened smb://.
+
+From the first listing of smb:// on, CWSDiscoveryPosix::SetItems() now
+sends the sources update for smb:// that the mDNS servers send, when the
+servers it lists change. A device that isn't listed, such as a printer,
+doesn't refresh it. The file browser and the media windows defer the update
+while a listing runs, as for the mDNS servers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7d338d326c9f27948a070e685390855d37bf1c6e)
+
+Hades: the sources update is the message of this tree, whose
+announcements are not typed yet.
+---
+ xbmc/platform/posix/filesystem/SMBWSDiscovery.cpp | 12 ++++++++++++
+ xbmc/platform/posix/filesystem/SMBWSDiscovery.h   |  6 ++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscovery.cpp b/xbmc/platform/posix/filesystem/SMBWSDiscovery.cpp
+index cca8efdb4be53263732d19dcbbb264dc639ca815..29b599c5a0e85acf395c81c2a6d22c1014bdba0c 100644
+--- a/xbmc/platform/posix/filesystem/SMBWSDiscovery.cpp
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscovery.cpp
+@@ -11,8 +11,10 @@
+ #include "FileItem.h"
+ #include "FileItemList.h"
+ #include "ServiceBroker.h"
++#include "interfaces/AnnouncementManager.h"
+ #include "network/IWSDiscovery.h"
+ #include "utils/StringUtils.h"
++#include "utils/Variant.h"
+ #include "utils/log.h"
+ 
+ #include "platform/posix/filesystem/SMBWSDiscoveryListener.h"
+@@ -74,6 +76,7 @@ bool CWSDiscoveryPosix::IsRunning()
+ 
+ bool CWSDiscoveryPosix::GetServerList(CFileItemList& items)
+ {
++  m_listed = true;
+   {
+     std::unique_lock lock(m_critWSD);
+ 
+@@ -109,9 +112,18 @@ bool CWSDiscoveryPosix::GetCached(const std::string& strHostName, std::string& s
+ 
+ void CWSDiscoveryPosix::SetItems(std::vector<wsd_req_info> entries)
+ {
++  bool changed = false;
+   {
+     std::unique_lock lock(m_critWSD);
++    changed = GetServerHosts(entries) != GetServerHosts(m_vecWSDInfo);
+     m_vecWSDInfo = std::move(entries);
+   }
++
++  // Refreshes smb:// if it is open, as the mDNS servers do
++  if (changed && m_listed)
++  {
++    if (const auto announcer = CServiceBroker::GetAnnouncementManager(); announcer)
++      announcer->Announce(ANNOUNCEMENT::Sources, "OnUpdated", CVariant{"smb://"});
++  }
+ }
+ } // namespace WSDiscovery
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscovery.h b/xbmc/platform/posix/filesystem/SMBWSDiscovery.h
+index de29cd9a4e0bc1710434aa4deb7b4a019f9d43d3..c3048bcae3e8ea71b41eecdceb3fb3440e493ecd 100644
+--- a/xbmc/platform/posix/filesystem/SMBWSDiscovery.h
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscovery.h
+@@ -15,6 +15,7 @@
+ #include "platform/posix/filesystem/SMBWSDiscoveryListener.h"
+ #include "platform/posix/filesystem/SMBWSDiscoveryUtils.h"
+ 
++#include <atomic>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -52,6 +53,8 @@ public:
+    * Set List of WSD info request
+    * out    (vector<wsd_req_info>) vector of WSD responses received
+    * return void
++   *
++   * From the first listing of smb:// on, it is refreshed when the servers it lists change.
+   */
+   void SetItems(std::vector<WSDiscovery::wsd_req_info> entries);
+ 
+@@ -87,6 +90,9 @@ private:
+ 
+   std::vector<WSDiscovery::wsd_req_info> m_vecWSDInfo;
+ 
++  //! smb:// was listed, so changes of its servers are announced
++  std::atomic<bool> m_listed{false};
++
+   static std::atomic<bool> m_isInitialized;
+ };
+ } // namespace WSDiscovery
