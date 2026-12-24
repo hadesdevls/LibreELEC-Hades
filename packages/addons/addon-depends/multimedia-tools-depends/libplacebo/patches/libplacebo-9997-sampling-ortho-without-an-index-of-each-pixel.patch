@@ -1,0 +1,113 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:37:24 +0000
+Subject: [PATCH] sampling: the exact weights of a whole ratio without an
+ index of each pixel
+
+The separable scaler of a whole ratio (libplacebo-9913) reads the weights
+of an output pixel from an array of uniforms at the index of its phase,
+which is another one for each pixel. On most GPUs that is a read of memory
+for each pixel and each vector of four weights, where a constant index is a
+register.
+
+Each vector is now read at a constant index for every phase, and the one
+of the pixel chosen. And the texels are fetched by whole coordinates, held
+to the edge as the sampler holds them, where it does: they were sampled at
+their centers, with nothing to filter.
+
+The same weights and the same texels, so the same bytes: chroma of 4:2:0
+scaled to 4:4:4 with every filter of the step-down, in the converted
+transport, Low-Latency and HDR10.
+
+License: LGPL-2.1-or-later, that of libplacebo and of the files changed,
+whose notices stay as they are.
+---
+
+diff --git a/src/shaders/sampling.c b/src/shaders/sampling.c
+index 8b7b588..c3ff8d9 100644
+--- a/src/shaders/sampling.c
++++ b/src/shaders/sampling.c
+@@ -1027,7 +1027,7 @@ static bool ortho_exact_sample(pl_shader sh, pl_filter filt,
+                                const struct pl_filter_config *cfg,
+                                const struct ortho_exact *ex, uint8_t comps,
+                                float scale, ident_t src_tex, ident_t pos,
+-                               ident_t pt)
++                               ident_t pt, bool clamped)
+ {
+     const int N = filt->row_size, R = ex->ratio, S = PL_DIV_UP(N, 4);
+     if (N < 2 || N % 2 || R * S > ORTHO_EXACT_MAX_VEC4) {
+@@ -1096,6 +1096,12 @@ static bool ortho_exact_sample(pl_shader sh, pl_filter filt,
+     const bool ar_edges = use_ar && cfg->antiring_edges > 0 && N >= 4;
+     ident_t edges = ar_edges ? antiring_edges(sh, cfg, comps, scale) : NULL_IDENT;
+ 
++    // The numbers of row k are read with a constant index for each row, and the
++    // one of k chosen: an index that is not the same for all the pixels that a GPU
++    // draws together costs a read of memory for each of them. And the texels as
++    // whole coordinates, held to the edge as the sampler holds them, where it does
++    // (`clamped`): there is nothing to filter
++
+     // m: the index of this output pixel along the axis, from the first one
+     GLSL("// pl_shader_sample_ortho (whole ratio, exact weights)          \n"
+          "vec4 color = vec4(0.0, 0.0, 0.0, 1.0);                          \n"
+@@ -1106,13 +1112,25 @@ static bool ortho_exact_sample(pl_shader sh, pl_filter filt,
+          "float m = floor((dot(pos * size, dir) - 0.5 - "$") * %d.0 + 0.5); \n"
+          "float q = floor(m / %d.0);                                      \n"
+          "int k = clamp(int(m - q * %d.0), 0, %d);                        \n"
+-         "float first = q + "$"[k] + 0.5;                                 \n"
+-         "vec2 across = pos - dir * pos;                                  \n"
+          "vec4 ws;                                                        \n"
+          "%s c;                                                           \n"
+          "PRECISE %s ca = %s(0.0);                                        \n",
+          pos, pt, src_tex, horiz ? 1 : 0, horiz ? 0 : 1, origin_v, R, R, R,
+-         R - 1, first_v, type, type, type);
++         R - 1, type, type, type);
++
++    GLSL("float first = q + (");
++    for (int k = 0; k < R - 1; k++)
++        GLSL("k == %d ? "$"[%d] : ", k, first_v, k);
++    GLSL(""$"[%d]); \n", first_v, R - 1);
++
++    if (clamped) {
++        GLSL("ivec2 at = ivec2(floor(pos * size));                       \n"
++             "int tap = int(first), last = int(size.%c) - 1;             \n",
++             horiz ? 'x' : 'y');
++    } else {
++        GLSL("vec2 across = pos - dir * pos; \n"
++             "first += 0.5;                  \n");
++    }
+ 
+     if (use_ar) {
+         GLSL("%s hi = %s(0.0); \n"
+@@ -1126,10 +1144,20 @@ static bool ortho_exact_sample(pl_shader sh, pl_filter filt,
+     }
+ 
+     for (int n = 0; n < N; n++) {
+-        if (n % 4 == 0)
+-            GLSL("ws = "$"[k * %d + %d]; \n", weights_v, S, n / 4);
+-        GLSL("c = textureLod("$", across + dir * ((first + %d.0) * pt), 0.0).%s; \n",
+-             src_tex, n, swiz);
++        if (n % 4 == 0) {
++            GLSL("ws = ");
++            for (int k = 0; k < R - 1; k++)
++                GLSL("k == %d ? "$"[%d] : ", k, weights_v, k * S + n / 4);
++            GLSL(""$"[%d]; \n", weights_v, (R - 1) * S + n / 4);
++        }
++        if (clamped) {
++            GLSL("at.%c = clamp(tap + %d, 0, last);       \n"
++                 "c = texelFetch("$", at, 0).%s; \n",
++                 horiz ? 'x' : 'y', n, src_tex, swiz);
++        } else {
++            GLSL("c = textureLod("$", across + dir * ((first + %d.0) * pt), 0.0).%s; \n",
++                 src_tex, n, swiz);
++        }
+         if (use_ar && (n == N / 2 - 1 || n == N / 2))
+             GLSL("lo = min(lo, c); hi = max(hi, c); \n");
+         if (ar_edges && n > 0 && (n == N / 2 - 2 || n == N / 2 - 1))
+@@ -1268,7 +1296,7 @@ bool pl_shader_sample_ortho2(pl_shader sh, const struct pl_sample_src *src,
+         describe_filter(sh, &cfg, pass == SEP_HORIZ ? "ortho (horiz)" : "ortho (vert)",
+                         ratio[pass], ratio[pass]);
+         return ortho_exact_sample(sh, obj->filter, &cfg, &exact, comps, scale,
+-                                  src_tex, pos, pt);
++                                  src_tex, pos, pt, src->address_mode == PL_TEX_ADDRESS_CLAMP);
+     }
+ 
+     int N = obj->filter->row_size; // number of samples to convolve
