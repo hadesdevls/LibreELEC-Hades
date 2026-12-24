@@ -1,0 +1,400 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:10:57 +0000
+Subject: [PATCH] [Hades][DVBridge] Leave out of the shaders what is off
+
+The steps after the mapping, which black the bars, lift the black, make
+the picture brighter, draw the Low-Latency test pattern and pack the
+pixels, are hooks at the end of the shader that draws the picture. Each
+asked at every pixel, by a uniform, whether it was on, which way up the
+framebuffer is, and whether the pixel was in the bars, also where another
+hook had written them already at the start of the same shader.
+
+What is off is now not in the shader, and what does not change while a
+film plays is written in it. The shader is another one when one of those
+is turned on, once: brighter than mastered, which a scene can turn on and
+off, stays in it from the first frame that asks for it.
+
+The same bytes: Dolby Vision converted, Low-Latency, HDR over the tunnel
+and HDR10, with bars, the test pattern, the black lifted, brighter than
+mastered and a 3D LUT.
+
+On the integrated GPU of a Ryzen 9 7950X3D (2 units, through Mesa's d3d12),
+with libplacebo-9993 to 9997, a 3840x2160 frame mapped to HDR10 takes
+12.0 ms where it took 17.7. A Low-Latency one takes 10.4 where it took
+16.9, 9.3 where it took 12.4 with an enhancement layer (FEL), and 7.6
+where it took 11.4 from 1920x1080. d3d12 has no quad operations, which
+radeonsi and iris have: those three were timed, before and after, with
+derivatives in their place.
+---
+ tools/dvbridge/dvbridge_render.c | 160 +++++++++++++++++++------------
+ 1 file changed, 97 insertions(+), 63 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index e20e26453d49a9b4462f21ed1752f62593b62adf..3770c98656d662ffac145cb74c4b61433c691e66 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -259,6 +259,7 @@ struct dvbridge_renderer {
+      * (dvbridge_render_allow_early_mask()), and by the packed render [1] or the other one [0]
+      * once it has failed with it and not without it in two frames in a row. */
+     bool early_mask, early_off, early_unusable[2];
++    bool brighter_drawn; /* a frame packed by libplacebo's shader had the curve of more brightness (active_mask) */
+     /* Hades: the decoder's planes taken as the composer's where its mapping is the identity
+      * (identity_planes()): turned off by dvbridge_render_allow_identity_planes(); the last picture
+      * prepared took them */
+@@ -482,14 +483,14 @@ struct active_mask {
+      * as luma codes (brighter_codes(); 0 0 0: none) */
+     uint32_t lift;
+     unsigned bright[3];
++    bool brighter; /* the curve has been asked for: its steps are in the shader */
+     bool early_mask, early_called;
+     /* Hades: Low-Latency (mask_low_latency()): the display's peak in PQ, and the test pattern; and the display's
+      * black as a share of that peak in PQ (0: none, the black of the source kept) */
+     bool low_latency;
+     /* Hades: ... and that picture packed as it is drawn, the direct way: pack_active_area() after that hook, which
+-     * has written what is outside the active picture (packed_rect: the whole raster) */
+-    bool packed;
+-    float packed_rect[4];
++     * has written what is outside the active picture; and a picture that fills the raster packed the same way */
++    bool packed, whole;
+     float peak;
+     uint32_t pattern;
+     float black;
+@@ -516,17 +517,24 @@ struct active_mask {
+  * The packed form is the "Opt1" idea of CroqueMr's Dolby Vision fork of
+  * LibreELEC (commit d5976b3338), written again here.
+  *
+- * The packet words, their count and the flip are uniforms of this shader for
+- * both hooks, declared here and only once (pack_active_area() declares them
+- * when this hook is not used). Bit b of packet k is bit 31 - b % 32 of word
+- * 32k + b / 32 (6.4.1: byte b / 8 of the packet, most significant bit first).
++ * The packet words and their count are uniforms of this shader for both hooks,
++ * declared here and only once (pack_active_area() declares them when this hook
++ * is not used). Bit b of packet k is bit 31 - b % 32 of word 32k + b / 32
++ * (6.4.1: byte b / 8 of the packet, most significant bit first).
++ *
++ * Hades: what does not change while a film plays, the orientation of the
++ * framebuffer (DVBRIDGE_ROW: the row of the raster) and the options that are off
++ * in both hooks, is not in the shader: no pixel asks for it.
+  */
++#define ROW         "#define DVBRIDGE_ROW gl_FragCoord.y\n"
++#define ROW_FLIPPED "#define DVBRIDGE_ROW (2160.0 - gl_FragCoord.y)\n"
++
+ static struct pl_hook_res skip_inactive_area(struct active_mask *mask, const struct pl_hook_params *p, bool packed)
+ {
+     mask->early_called = true;
+ 
+     /* The shader's variables, in this order; only the first when not packed. */
+-    const struct pl_shader_var vars[6] = {
++    const struct pl_shader_var vars[5] = {
+         /* The active picture on the raster: x0, y0, x1, y1. */
+         { .var = pl_var_vec4("early_area"), .data = mask->rect, .dynamic = true },
+         /* The 512 packet words (16 packets of 32), as uvec4 dv_words[128]. */
+@@ -543,8 +551,6 @@ static struct pl_hook_res skip_inactive_area(struct active_mask *mask, const str
+         },
+         /* The number of packets. */
+         { .var = pl_var_uint("dv_count"), .data = &mask->count, .dynamic = true },
+-        /* Non-zero: framebuffer row r is raster row 2159 - r. */
+-        { .var = pl_var_uint("dv_flip"), .data = &mask->flip, .dynamic = true },
+         /* Hades: the black lifted, in luma codes (0: not). */
+         { .var = pl_var_uint("dv_lift"), .data = &mask->lift, .dynamic = true },
+         /* Hades: more brightness, its curve in luma codes (0 0 0: none); the bars are black, which it leaves. */
+@@ -558,9 +564,7 @@ static struct pl_hook_res skip_inactive_area(struct active_mask *mask, const str
+     static const char body_packed[] =
+         "{\n"
+         /* The raster position, as in pack_gles300.frag. */
+-        "    ivec2 sk_pos = ivec2(gl_FragCoord.xy);\n"
+-        "    if (dv_flip != 0u)\n"
+-        "        sk_pos.y = 2159 - sk_pos.y;\n"
++        "    ivec2 sk_pos = ivec2(gl_FragCoord.x, DVBRIDGE_ROW);\n"
+         /* The even column of the pixel's 4:2:2 pair. */
+         "    int sk_even = sk_pos.x & ~1;\n"
+         /*
+@@ -616,14 +620,15 @@ static struct pl_hook_res skip_inactive_area(struct active_mask *mask, const str
+         "    return vec4(0.0, 0.0, 0.0, " PICTURE_ALPHA ");\n";
+ 
+     const struct pl_custom_shader shader = {
+-        /* Another hook and the renderer look for these names. */
+-        .prelude = "#define DVBRIDGE_BARS_WRITTEN 1\n#define PL_ACTIVE_ROWS_TARGET 1\n",
++        /* Another hook and the renderer look for the first two names. */
++        .prelude = mask->flip ? "#define DVBRIDGE_BARS_WRITTEN 1\n#define PL_ACTIVE_ROWS_TARGET 1\n" ROW_FLIPPED
++                              : "#define DVBRIDGE_BARS_WRITTEN 1\n#define PL_ACTIVE_ROWS_TARGET 1\n" ROW,
+         .description = packed ? "DV transport: inactive area" : "DV: inactive area",
+         .body = packed ? body_packed : body_plain,
+         .input = PL_SHADER_SIG_COLOR,
+         .output = PL_SHADER_SIG_COLOR,
+         .variables = vars,
+-        .num_variables = packed ? 6 : 1,
++        .num_variables = packed ? 5 : 1,
+     };
+ 
+     mask->failed = pl_shader_is_compute(p->sh) || !pl_shader_custom(p->sh, &shader);
+@@ -654,6 +659,9 @@ static bool bars_written_in_this_shader(const struct active_mask *mask,
+  */
+ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struct pl_hook_params *p);
+ 
++#define QUAD_EXTENSIONS \
++    "#extension GL_KHR_shader_subgroup_basic : enable\n#extension GL_KHR_shader_subgroup_quad : enable\n"
++
+ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_params *p)
+ {
+     struct active_mask *mask = priv;
+@@ -671,15 +679,14 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+     }
+ 
+     /*
+-     * (a) When skip_inactive_area() ran in this shader, the packet words, their
+-     * count and the flip are those that it declared here when it wrote the
++     * (a) When skip_inactive_area() ran in this shader, the packet words and
++     * their count are those that it declared here when it wrote the
+      * bars (bars_written_in_this_shader() makes sure of that), not uploaded a
+      * second time: then only the active area is declared.
+      */
+-    const struct pl_shader_var vars[6] = {
++    const struct pl_shader_var vars[5] = {
+         /* The active picture on the raster: x0, y0, x1, y1. */
+-        { .var = pl_var_vec4("active_area"), .data = mask->low_latency ? mask->packed_rect : mask->rect,
+-          .dynamic = true },
++        { .var = pl_var_vec4("active_area"), .data = mask->rect, .dynamic = true },
+         /* The 512 packet words (16 packets of 32), as uvec4 dv_words[128]. */
+         {
+             .var = {
+@@ -694,8 +701,6 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         },
+         /* The number of packets. */
+         { .var = pl_var_uint("dv_count"), .data = &mask->count, .dynamic = true },
+-        /* Non-zero: framebuffer row r is raster row 2159 - r. */
+-        { .var = pl_var_uint("dv_flip"), .data = &mask->flip, .dynamic = true },
+         /* Hades: the black lifted, in luma codes (0: not). */
+         { .var = pl_var_uint("dv_lift"), .data = &mask->lift, .dynamic = true },
+         /* Hades: more brightness, its curve in luma codes (0 0 0: none). */
+@@ -706,16 +711,21 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         },
+     };
+ 
+-    static const char body[] =
++    /* The raster position, as in pack_gles300.frag. */
++    static const char start[] =
+         "{\n"
+-        /* The raster position, as in pack_gles300.frag. */
+-        "    ivec2 pk_pos = ivec2(gl_FragCoord.xy);\n"
+-        "    if (dv_flip != 0u)\n"
+-        "        pk_pos.y = 2159 - pk_pos.y;\n"
+-        /* Outside the active area: black, which then goes through the same steps. */
++        "    ivec2 pk_pos = ivec2(gl_FragCoord.x, DVBRIDGE_ROW);\n";
++    /* Outside the active area: black, which then goes through the same steps. Hades: not asked where the picture
++     * fills the raster or the hook before this one has written it; and where the bars were written at the start of
++     * the shader, only of the columns: a pair that the edge divides (skip_inactive_area()). */
++    static const char outside[] =
+         "    if (float(pk_pos.x) < active_area.x || float(pk_pos.x) >= active_area.z ||\n"
+         "        float(pk_pos.y) < active_area.y || float(pk_pos.y) >= active_area.w)\n"
+-        "        color = vec4(0.0, 0.0, 0.0, 1.0);\n"
++        "        color = vec4(0.0, 0.0, 0.0, 1.0);\n";
++    static const char outside_columns[] =
++        "    if (float(pk_pos.x) < active_area.x || float(pk_pos.x) >= active_area.z)\n"
++        "        color = vec4(0.0, 0.0, 0.0, 1.0);\n";
++    static const char luma[] =
+         /* Step 1: the pixel's colour, clamped to [0, 1]. */
+         "    vec3 pk_rgb = clamp(color.rgb, 0.0, 1.0);\n"
+         /*
+@@ -731,7 +741,8 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         /* Step 2: the luma, BT.2020 non-constant luminance (Kr, Kg, Kb). */
+         "    float pk_y = dot(pk_rgb, vec3(.2627, .6780, .0593));\n"
+         /* Step 3: the luma code, BT.2100 narrow range at 12 bits: Round(3504 Y + 256). */
+-        "    uint pk_luma = uint(floor(256.0 + 3504.0 * pk_y + .5));\n"
++        "    uint pk_luma = uint(floor(256.0 + 3504.0 * pk_y + .5));\n";
++    static const char brighter[] =
+         /*
+          * Hades: before step 3a, more brightness (dv_bright, none by default),
+          * before the black is lifted and before the metadata bit: the codes of
+@@ -747,7 +758,8 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         "            uint pk_q = 16u * pk_u * (dv_bright.z - dv_bright.y) / pk_d;\n"
+         "            pk_luma += (pk_q * pk_u + 8u * pk_d) / (16u * pk_d);\n"
+         "        }\n"
+-        "    }\n"
++        "    }\n";
++    static const char lifted[] =
+         /*
+          * Hades: step 3a, the black lifted (dv_lift, 0 by default), before the
+          * metadata bit: the codes of dvbridge_black_lift_code() (dvbridge_gl_pack.h)
+@@ -761,7 +773,8 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         "            uint pk_r = pk_span - min(pk_luma - 256u, pk_span);\n"
+         "            pk_luma += (pk_r * pk_r + 8u * dv_lift) / (16u * dv_lift);\n"
+         "        }\n"
+-        "    }\n"
++        "    }\n";
++    static const char chroma[] =
+         /*
+          * Step 4: the chroma of the pair from E and its luma YE, BT.2020
+          * Cb = (B - Y) / 1.8814 and Cr = (R - Y) / 1.4746, BT.2100 narrow
+@@ -771,15 +784,17 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         "    float pk_ye = dot(pk_e, vec3(.2627, .6780, .0593));\n"
+         "    float pk_v = pk_odd ? 2048.0 + 3584.0 * (pk_e.r - pk_ye) / 1.4746\n"
+         "                        : 2048.0 + 3584.0 * (pk_e.b - pk_ye) / 1.8814;\n"
+-        "    uint pk_chroma = uint(floor(pk_v + .5));\n"
++        "    uint pk_chroma = uint(floor(pk_v + .5));\n";
++    static const char metadata[] =
+         /*
+          * Step 5: pixel i = 3840 row + column carries bit i % 3072 % 1024 of
+          * packet i / 3072 when i < 3072 count (6.4.1, 6.4.3 three copies,
+          * 6.4.4 several packets); bit b of packet k is bit 31 - b % 32 of
+-         * word 32k + b / 32.
++         * word 32k + b / 32. Hades: 16 packets, the most there are, end in
++         * row 12, and a picture without any (count 0) has none of this.
+          */
+         "    uint pk_i = uint(pk_pos.y) * 3840u + uint(pk_pos.x);\n"
+-        "    if (pk_i < 3072u * dv_count) {\n"
++        "    if (pk_pos.y < 13 && pk_i < 3072u * dv_count) {\n"
+         "        uint pk_b = pk_i % 3072u % 1024u;\n"
+         "        uint pk_w = pk_i / 3072u * 32u + pk_b / 32u;\n"
+         "        uint pk_bit = (dv_words[pk_w / 4u][pk_w % 4u] >> (31u - pk_b % 32u)) & 1u;\n"
+@@ -795,7 +810,8 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         "        pk_s ^= pk_s >> 2u;\n"
+         "        pk_s ^= pk_s >> 1u;\n"
+         "        pk_chroma = (pk_chroma & ~1u) | (pk_bit ^ (pk_s & 1u));\n"
+-        "    }\n"
++        "    }\n";
++    static const char bytes[] =
+         /*
+          * Step 6: HDMI YCbCr 4:2:2 12-bit, TMDS channels 0, 1, 2 the blue,
+          * green and red components: red = chroma bits 11..4, green = luma
+@@ -806,6 +822,11 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         "    uint pk_blue = ((pk_chroma & 0xFu) << 4u) | (pk_luma & 0xFu);\n"
+         "    color = vec4(float(pk_red), float(pk_green), float(pk_blue), 255.0) / 255.0;\n"
+         "}\n";
++    char body[sizeof start + sizeof outside + sizeof luma + sizeof brighter + sizeof lifted + sizeof chroma +
++              sizeof metadata + sizeof bytes];
++    snprintf(body, sizeof body, "%s%s%s%s%s%s%s%s", start,
++             mask->whole ? "" : mask->early_mask ? outside_columns : outside, luma, mask->brighter ? brighter : "",
++             mask->lift ? lifted : "", chroma, mask->count ? metadata : "", bytes);
+ 
+     const struct pl_custom_shader shader = {
+         /*
+@@ -817,13 +838,13 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+          * does not have them, the swap is not declared and the shader does not
+          * compile: the frame is then drawn the other way.
+          */
+-        .prelude = "#extension GL_KHR_shader_subgroup_basic : enable\n#extension GL_KHR_shader_subgroup_quad : enable\n",
++        .prelude = mask->flip ? QUAD_EXTENSIONS ROW_FLIPPED : QUAD_EXTENSIONS ROW,
+         .description = "DV transport: packing",
+         .body = body,
+         .input = PL_SHADER_SIG_COLOR,
+         .output = PL_SHADER_SIG_COLOR,
+         .variables = vars,
+-        .num_variables = mask->early_mask ? 1 : 6,
++        .num_variables = mask->early_mask ? 1 : 5,
+     };
+ 
+     mask->failed = mask->failed ||
+@@ -933,22 +954,30 @@ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struc
+     struct pl_shader_var vars[] = {
+         {.var = pl_var_vec4("dvbridge_active"), .data = mask->rect, .dynamic = true},
+         {.var = pl_var_float("dvbridge_peak"), .data = &mask->peak, .dynamic = true},
+-        {.var = pl_var_uint("dvbridge_pattern"), .data = &mask->pattern, .dynamic = true},
+         {.var = pl_var_float("dvbridge_black"), .data = &mask->black, .dynamic = true}};
++    /* Hades: whether a pixel is outside the active picture: known at the start of the shader where the bars are
++     * written there, but for a pair that the edge divides when it is packed (skip_inactive_area()) */
++    const char *bar = !mask->early_mask ? "dvbridge_at.x < dvbridge_active.x || dvbridge_at.x >= dvbridge_active.z || "
++                                          "dvbridge_at.y < dvbridge_active.y || dvbridge_at.y >= dvbridge_active.w"
++                      : mask->packed    ? "dvbridge_at.x < dvbridge_active.x || dvbridge_at.x >= dvbridge_active.z"
++                                        : NULL;
++    /* Hades: the steps that are on, no other: the pattern and the lift are not asked for at a pixel while they are
++     * off */
++    const bool pattern = mask->pattern != 0u, lift = mask->black > 0.0f;
++    char body[2048];
++    snprintf(body, sizeof body, "vec2 dvbridge_at = DVBRIDGE_LL_AT;\nbool dvbridge_bar = %s;\n%s%s%s%s%s",
++             bar ? bar : "false", bar ? "if(dvbridge_bar) color = vec4(0.0, 0.0, 0.0, 1.0);\n" : "",
++             pattern ? "color.rgb = dvbridge_ll_pattern(dvbridge_at, dvbridge_peak);\n" : "",
++             lift && !pattern && bar ? "if(!dvbridge_bar)\n" : "", lift ? DISPLAY_BLACK_LIFT : "",
++             "color = vec4(min(clamp(color.rgb, 0.0, 1.0), vec3(dvbridge_peak)), " PICTURE_ALPHA ");");
+     struct pl_custom_shader shader = {
+         .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+         .prelude = mask->packed && mask->flip
+                        ? "#define DVBRIDGE_LL_AT vec2(gl_FragCoord.x, 2160.0 - gl_FragCoord.y)\n"
+                        : "#define DVBRIDGE_LL_AT gl_FragCoord.xy\n",
+-        .header = ll_pattern_header,
+-        .body = "vec2 dvbridge_at = DVBRIDGE_LL_AT;\n"
+-                "bool dvbridge_bar = dvbridge_at.x < dvbridge_active.x || dvbridge_at.x >= dvbridge_active.z || "
+-                "dvbridge_at.y < dvbridge_active.y || dvbridge_at.y >= dvbridge_active.w;\n"
+-                "if(dvbridge_bar) color = vec4(0.0, 0.0, 0.0, 1.0);\n"
+-                "if(dvbridge_pattern != 0u) color.rgb = dvbridge_ll_pattern(dvbridge_at, dvbridge_peak);\n"
+-                "if(dvbridge_black > 0.0 && (!dvbridge_bar || dvbridge_pattern != 0u))\n" DISPLAY_BLACK_LIFT
+-                "color = vec4(min(clamp(color.rgb, 0.0, 1.0), vec3(dvbridge_peak)), " PICTURE_ALPHA ");",
+-        .variables = vars, .num_variables = 4,
++        .header = pattern ? ll_pattern_header : NULL,
++        .body = body,
++        .variables = vars, .num_variables = 3,
+         .description = "DV Low-Latency picture within the display's peak"};
+     mask->failed = mask->failed || p->stage != PL_HOOK_OUTPUT ||
+                    !bars_written_in_this_shader(mask, p) || !pl_shader_custom(p->sh, &shader);
+@@ -957,15 +986,16 @@ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struc
+      * (skip_inactive_area()) and as the lift of the black leaves them: a LUT that maps black elsewhere does not light
+      * them. Without a LUT the shader is the one before. */
+     if (!mask->failed && mask->lut) {
+-        static const struct pl_custom_shader bars = {
+-            .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+-            .body = "vec2 dvbridge_at = DVBRIDGE_LL_AT;\n"
+-                    "if((dvbridge_at.x < dvbridge_active.x || dvbridge_at.x >= dvbridge_active.z || "
+-                    "dvbridge_at.y < dvbridge_active.y || dvbridge_at.y >= dvbridge_active.w) && "
+-                    "dvbridge_pattern == 0u) color.rgb = vec3(0.0);",
++        if (bar && !pattern)
++            snprintf(body, sizeof body, "vec2 dvbridge_at = DVBRIDGE_LL_AT;\nif(%s) color.rgb = vec3(0.0);", bar);
++        else
++            body[0] = '\0';
++        const struct pl_custom_shader bars = {
++            .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR, .body = body,
+             .description = "DV Low-Latency bars after the 3D LUT"};
+         mask->lut_called =
+-            dvbridge_lut_chain_shader(p->gpu, p->sh, mask->lut, mask->lut_state) && pl_shader_custom(p->sh, &bars);
++            dvbridge_lut_chain_shader(p->gpu, p->sh, mask->lut, mask->lut_state) &&
++            (!body[0] || pl_shader_custom(p->sh, &bars));
+         mask->failed = !mask->lut_called;
+     }
+     return (struct pl_hook_res){.failed = mask->failed, .output = PL_HOOK_SIG_NONE};
+@@ -985,12 +1015,15 @@ static struct pl_hook_res mask_active_area(void *priv, const struct pl_hook_para
+      * clamped what it wrote into this floating-point texture; from its commit 99e80abd00 on it
+      * only clamps fixed-point targets. Nothing changes the picture between this hook and that
+      * clamp (one plane, no dithering), so the texture holds the same values with either. */
++    /* (Hades: written at the start of the shader where the bars are first: nothing to ask here) */
+     struct pl_custom_shader shader = {
+         .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+-        .body = "if(gl_FragCoord.x < dvbridge_active.x || gl_FragCoord.x >= dvbridge_active.z || "
+-                "gl_FragCoord.y < dvbridge_active.y || gl_FragCoord.y >= dvbridge_active.w) "
+-                "color = vec4(0.0, 0.0, 0.0, 1.0);\n"
+-                "color = vec4(clamp(color.rgb, 0.0, 1.0), " PICTURE_ALPHA ");",
++        .body = mask->early_mask
++                    ? "color = vec4(clamp(color.rgb, 0.0, 1.0), " PICTURE_ALPHA ");"
++                    : "if(gl_FragCoord.x < dvbridge_active.x || gl_FragCoord.x >= dvbridge_active.z || "
++                      "gl_FragCoord.y < dvbridge_active.y || gl_FragCoord.y >= dvbridge_active.w) "
++                      "color = vec4(0.0, 0.0, 0.0, 1.0);\n"
++                      "color = vec4(clamp(color.rgb, 0.0, 1.0), " PICTURE_ALPHA ");",
+         .variables = &variable, .num_variables = 1,
+         .description = "DV active picture blanking before target overlays"};
+     mask->failed = mask->failed || p->stage != PL_HOOK_OUTPUT ||
+@@ -2660,14 +2693,15 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+     mask.packed = packed != NULL;
+     if (r->low_latency)
+         mask.count = 0;
+-    mask.packed_rect[2] = 3840.0f;
+-    mask.packed_rect[3] = 2160.0f;
++    mask.whole = r->low_latency;
+     /* Hades: the black lifted, in the transport of standard output only */
+     mask.lift = packed && !r->low_latency ? r->black_lift : 0u;
+     /* Hades: more brightness, in the transport of standard output only (ITU-R BT.2100 narrow range: black 256, 3504
+      * codes to PQ 1) */
+     if (packed)
+         brighter_codes(r, 256u, 3504.0, mask.bright);
++    r->brighter_drawn = r->brighter_drawn || mask.bright[2];
++    mask.brighter = r->brighter_drawn;
+     /* Hades: Low-Latency: mapped to the display (as dvbridge_render_hdr10() maps a picture with the
+      * same mapping) and within its peak; the test pattern covers the raster, bars too */
+     struct pl_color_map_params ll_color;
+@@ -4774,7 +4808,7 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     /* Hades (3.0): packed as it is drawn: the packing of the converted transport after the hooks of the output, in
+      * the same shader, with no metadata; what is outside the place of the picture is written below */
+     static const uint32_t no_packets[512];
+-    struct active_mask packing = {.rect = {0.0f, 0.0f, 3840.0f, 2160.0f}, .packets = no_packets,
++    struct active_mask packing = {.rect = {0.0f, 0.0f, 3840.0f, 2160.0f}, .whole = true, .packets = no_packets,
+                                   .flip = r->tunnel_flip};
+     const struct pl_hook pack_hook = {
+         .stages = PL_HOOK_OUTPUT, .input = PL_HOOK_SIG_COLOR, .priv = &packing, .hook = pack_active_area,
