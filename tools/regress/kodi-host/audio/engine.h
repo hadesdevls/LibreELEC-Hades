@@ -278,6 +278,17 @@ public:
     // what had not played never plays
     while (!d.pieces.empty() && d.pieces.back().playsAt >= now)
       d.pieces.pop_back();
+    // (nor the rest of what was playing)
+    if (!d.pieces.empty())
+    {
+      Piece& p = d.pieces.back();
+      const auto played = static_cast<size_t>((now - p.playsAt) * p.rate / 1000);
+      if (p.frameSize && played < p.data.size() / p.frameSize)
+      {
+        p.data.resize(played * p.frameSize);
+        p.ms = played * 1000.0 / p.rate;
+      }
+    }
     d.endsAt = 0;
   }
 
@@ -395,6 +406,7 @@ protected:
     s->SetInt(CSettings::SETTING_AUDIOOUTPUT_SAMPLERATE, 48000);
     s->SetInt(CSettings::SETTING_AUDIOOUTPUT_GUISOUNDMODE, 2);
     s->SetInt(CSettings::SETTING_AUDIOOUTPUT_PROCESSQUALITY, AE_QUALITY_MID);
+    s->SetInt(CSettings::SETTING_AUDIOOUTPUT_ATEMPOTHRESHOLD, m_atempoThreshold);
     s->SetBool("audiooutput.hadesplacestart", getenv("HADES_PLACE") != nullptr);
     for (auto id : {CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH, CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH,
                     CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH, CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH,
@@ -483,6 +495,7 @@ protected:
   }
 
   bool m_hdmi{false};
+  int m_atempoThreshold{2}; // the default of Kodi: a smaller change of the speed goes to the resampler
   std::unique_ptr<ActiveAE::CActiveAE> m_ae;
   IAE::StreamPtr m_stream;
 };

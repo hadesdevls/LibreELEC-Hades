@@ -1469,6 +1469,12 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
+      # (2.1: sound at another speed than 1, with Kodi's own tests of it, and of the sink with no output)
+      audio-speed) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
+                    $AUDIO_SPEED ;;
+      # (and with FFmpeg without ffmpeg-9962: its atempo forgets where it was each time that its tempo changes)
+      audio-speed-without-9962) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+                    "$(ff_audio asan ^ffmpeg-9962-)" "$GT" engine_speed.cpp ;;
       # (1.3.1: Kodi unit tests that a mutant needs alone: the time of the buffers through atempo, the packer, and
       # since 2.1 what a display takes of PCM)
       audio-units) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
@@ -1575,6 +1581,8 @@ run() {
       sed 's/^/audio lifetime: /' "$D/lifetime.log" || return 1
       [ "$e" = 0 ] && grep -Fxq '[  PASSED  ] 2 tests.' "$D/lifetime.log" || return 1
       timeout 3600 "$D/t" --gtest_filter="-$lifetime" ;;
+    # (a mutant of the speed is caught by the first test that fails)
+    audio-speed) timeout 3600 $D/t --gtest_fail_fast ;;
     # (1.3: the audio engine runs in real time; a report of ThreadSanitizer stops it)
     audio-*) TSAN_OPTIONS="halt_on_error=1 report_signal_unsafe=0" timeout 3600 $D/t ;;
     swig) $RG_PY $D/t $K "$REGRESS_LE_BUILD" $D/out > $D/out.txt 2>&1; e=$?; cat $D/out.txt
@@ -1844,6 +1852,7 @@ fail_re() {
   case $1 in
     converter_precision|converter_paths) echo '^FAIL: ' ;;
     audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
+    audio-speed*) echo '^\[  FAILED  \] [A-Za-z0-9_/]+\.[A-Za-z0-9_]+' ;;
     audio-*) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     jobmanager|jobmanager-tsan) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     largetexture|largetexture-tsan) echo '^FAIL: ' ;;
@@ -3264,7 +3273,11 @@ stage_permemory() {
 AUDIO_TESTS="engine_start.cpp engine_orders.cpp engine_more.cpp engine_sink.cpp engine_recovery.cpp
   engine_sounds.cpp engine_close.cpp engine_mix.cpp engine_equalizer.cpp
   engine_after_raw.cpp engine_rates.cpp engine_beyond.cpp engine_follow.cpp engine_races.cpp engine_remap.cpp
-  engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp engine_sync_raw.cpp"
+  engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp engine_sync_raw.cpp engine_speed.cpp"
+AUDIO_SPEED="engine_speed.cpp cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAESync.cpp cores/AudioEngine/Sinks/test/TestAESinkNULL.cpp"
 AUDIO_KODI="cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
   cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFlushRequest.cpp
   cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEResampleFFMPEG.cpp cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
@@ -3272,7 +3285,10 @@ AUDIO_KODI="cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
   cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
   cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp cores/AudioEngine/Utils/test/TestDTSFirstFrame.cpp
   cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp cores/AudioEngine/Sinks/test/TestActiveAEBeyondEld.cpp
-  cores/AudioEngine/Utils/test/TestPcmPause.cpp"
+  cores/AudioEngine/Utils/test/TestPcmPause.cpp cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAESync.cpp cores/AudioEngine/Sinks/test/TestAESinkNULL.cpp"
 # the FFmpeg the engine links with: the codecs, parsers and filters of audio, static, built with that sanitizer
 RG_FF_AUDIO="--disable-programs --disable-everything --disable-stripping --enable-debug=1
   --enable-decoder=aac,aac_fixed,opus,vorbis,ac3,eac3,dca,truehd,mlp,flac,wavpack,pcm_s16le,pcm_s16le_planar,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_s64le,pcm_u8,mp3,mp2
@@ -3280,17 +3296,17 @@ RG_FF_AUDIO="--disable-programs --disable-everything --disable-stripping --enabl
   --enable-parser=aac,ac3,dca,mlp,flac,opus,vorbis,mpegaudio --enable-demuxer=matroska,wav,ac3,eac3,dts,truehd,mlp,flac,wv,aac,mpegts
   --enable-muxer=matroska,wav,mlp,truehd,eac3,ac3,dts,mpegts --enable-protocol=file
   --enable-filter=abuffer,abuffersink,atempo,aresample,aformat --enable-bsf=truehd_core,dca_core,eac3_core"
-ff_audio() { # <asan|tsan>: echoes the prefix
-  local f
+ff_audio() { # <asan|tsan> [patches left out]: echoes the prefix
+  local f n=ff-audio-$1${2:+-without}
   case $1 in
     asan) f="-fsanitize=address,undefined -fno-sanitize=alignment,shift -fno-omit-frame-pointer" ;;
     tsan) f="-fsanitize=thread" ;;
     *) return 1 ;;
   esac
   # shellcheck disable=SC2086
-  rg_locked ff-audio-$1 rg_ffmpeg "$RG_SHARED/ff-audio-$1" $RG_FF_AUDIO --extra-cflags="$f" --extra-ldflags="$f" \
-    > "$RG_SHARED/ff-audio-$1.log" 2>&1 || { cat "$RG_SHARED/ff-audio-$1.log" >&2; return 1; }
-  echo "$RG_SHARED/ff-audio-$1/prefix"
+  RG_FF_LEAVE_OUT=${2:--} rg_locked "$n" rg_ffmpeg "$RG_SHARED/$n" $RG_FF_AUDIO --extra-cflags="$f" \
+    --extra-ldflags="$f" > "$RG_SHARED/$n.log" 2>&1 || { cat "$RG_SHARED/$n.log" >&2; return 1; }
+  echo "$RG_SHARED/$n/prefix"
 }
 # (the audio tests run in real time: their mutants one at a time, as the heavy ones)
 eval "heavy_before_audio() $(declare -f heavy | tail -n +2)"
@@ -3375,8 +3391,9 @@ stage_audio() {
   local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
                      audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   local -a negative=(audio-sync audio-races audio-remap audio-sink audio-mix audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
-                     audio-close audio-equalizer audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
+                     audio-close audio-equalizer audio-speed audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
+  must_fail audio-speed-without-9962 -
   mutants_clean
   check_summary pcm-queue audio/music/pcm '80 packets, 120 short tracks, 400 partial writes, 40 seeks, 360 CUE transitions and 54 buffer checks' \
     $'PCM failures: packets 0/80, short 0/120, writes 0/400, seeks 0/40, CUE 0/360\nPCM buffer failures: opens 0/23, switches 0/7, restoration 0/19, raw 0/5' || return 1

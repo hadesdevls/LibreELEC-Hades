@@ -16,6 +16,7 @@ SPKP = 'xbmc/utils/SpeakerPlan.h'
 FOLLOW = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h'
 AAE, AAS = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp'
 AAST = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp'
+AAB, AAF = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp'
 PD = 'xbmc/settings/PictureDefaults.h'
 IR = 'xbmc/dialogs/PlayerInfoRefresh.h'
 SB = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h'
@@ -4579,6 +4580,43 @@ MUTANTS = [
       {'audio-pause_pcm': '-'}),
     m('audio-flush-not-told-by-the-sink', AAS, [('            if (m_stats)\n              m_stats->SinkFlushed();\n', '')],
       {'audio-pause_pcm': '-'}),
+    # (2.1: sound at another speed than 1, engine_speed.cpp and Kodi's own tests of it: each mutant takes one rule out:
+    # the delay of the output is time of the clock, which runs on at its speed; what is queued before the sync starts
+    # is made at that speed; a change of speed is followed at once, and measured anew; the errors that the
+    # proportional part puts right are not summed; a stream with nothing to convert has its resampler all the same; a
+    # pause knows how fast the clock ran, and keeps nothing at a fast forward; a stream is told its delay in the time
+    # of its clock; a passthrough packet lasts what it was packed for)
+    m('audio-speed-delay-as-at-1', AAE,
+      [('        double delay = status.GetDelay() * 1000 * (*it)->GetSyncSpeed();', '        double delay = status.GetDelay() * 1000;')],
+      {'audio-speed': '-'}),
+    m('audio-speed-queued-as-at-1', AAE,
+      [('          CActiveAEStream::RatioForSpeed((*it)->GetForwardClockSpeed(), 0.0),', '          1.0,')],
+      {'audio-speed': '-'}),
+    m('audio-speed-change-at-the-next-check', AAE,
+      [('      fabs(stream->GetForwardClockSpeed() / stream->m_clockSpeed - 1.0) > 0.01)', '      false)')],
+      {'audio-speed': '-'}),
+    m('audio-speed-old-errors-after-a-change', AAE,
+      [('CalcResampleRatio(0.0), m_settings.atempoThreshold);\n    stream->m_syncError.SetErrorInterval(100ms);\n',
+        'CalcResampleRatio(0.0), m_settings.atempoThreshold);\n')],
+      {'audio-speed': '-'}),
+    m('audio-speed-large-errors-summed', AAST, [('  else if (fabs(error) > 5 && fabs(error) < 100)', '  else if (fabs(error) > 5)')],
+      {'audio-speed': '-'}),
+    m('audio-speed-no-resampler', AAB, [(' || m_changeResampler || m_forceResampler)', ' || m_changeResampler)')],
+      {'audio-speed': '-'}),
+    m('audio-speed-pause-clock-at-1', AAE,
+      [('std::chrono::steady_clock::now(), clock,\n                             (*it)->GetForwardClockSpeed());',
+        'std::chrono::steady_clock::now(), clock);')],
+      {'audio-speed': '-'}),
+    m('audio-speed-resume-moved-as-at-1', AAE,
+      [('  const double movedMs = (clockMs - hold.clockMs) / stream->GetForwardClockSpeed();',
+        '  const double movedMs = clockMs - hold.clockMs;', 2)],
+      {'audio-speed': '-'}),
+    m('audio-speed-fast-forward-kept', AAST, [('clockMs, runs ? 1.0 : GetForwardClockSpeed());', 'clockMs, GetForwardClockSpeed());')],
+      {'audio-speed': '-'}),
+    m('audio-speed-delay-told-as-time', AAE, [('      str.m_followsClock = follows;', '      str.m_followsClock = false;')],
+      {'audio-speed': '-'}),
+    m('audio-null-paced-on-the-stream', 'xbmc/cores/AudioEngine/Sinks/AESinkNULL.cpp', [('    m_format.m_frameSize = 0;\n', '')],
+      {'audio-speed': '-'}),
     # The audio thread can report a timeout while the player checks for a stall.
     m('vpaudio-stall-before', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h',
       [('std::atomic_bool m_stalled;', 'bool m_stalled;')], {'vpaudio-src': 1}),
@@ -4659,10 +4697,10 @@ MUTANTS = [
       [('  m_filterFailed = !m_pTempoFilter->SetTempo(m_tempo);',
         '  m_filterFailed = !m_pTempoFilter->SetTempo(1.0f);')],
       {'audio-units': 4}),
-    # (1.3.1: the samples out of atempo end where the frame it gave ends; put back, every buffer through atempo is
-    # stamped a frame early, 50 ms)
-    m('audio-atempo-out-from-the-first-sample', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp',
-      [('    m_SamplesOut = outFrame->pts + outFrame->nb_samples;', '    m_SamplesOut = outFrame->pts;')],
+    # (what atempo has given counts as taken from its input at the tempo that it was made at; without it, every
+    # buffer through atempo is stamped further and further off)
+    m('audio-atempo-out-without-its-tempo', AAF,
+      [('    m_samplesConsumed += samples * static_cast<double>(m_frameTempo);', '    m_samplesConsumed += samples;')],
       {'audio-units': '-'}),
     m('audio-remapped-count-kept', AAST, [('    m_remapBuffer->nb_samples = samples;\n', '')], {'audio-remap': 2}),
     # (S1: with no output the sink waits what a packet lasts; a passthrough packet's samples are its bytes)
