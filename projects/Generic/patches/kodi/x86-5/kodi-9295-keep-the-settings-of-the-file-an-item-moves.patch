@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 7 Dec 2026 21:18:03 +0000
+Subject: [PATCH] [Video][Database] Keep the settings of the file an item moves
+ onto
+
+Playback stores the settings of a played disc playlist before the item
+moves to that playlist's file. Since f41073fcb3 the move also moves the
+old file's settings, which the unique index on settings.idFile rejects
+when both files have them, so the move is rolled back and the item keeps
+its old file. Move them only to a file without settings. The old file's
+go with it, or stay with it while another item still uses it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ed0dd81ae78f9cf9fe32e98f1d2f65cf8775c414)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/video/VideoDatabase.cpp          | 17 ++++--
+ xbmc/video/VideoDatabase.h            |  4 ++
+ xbmc/video/test/TestVideoDatabase.cpp | 78 +++++++++++++++++++++++++++
+ 3 files changed, 95 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index ebb246b87e71589c0dbe2ab1498820829cb2c74d..bb337c1be62ae59b85adf2530112561a45e96d25 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -3073,6 +3073,16 @@ int CVideoDatabase::SetFileForMedia(const std::string& fileAndPath,
+   }
+ }
+ 
++void CVideoDatabase::MoveFileRows(const char* table, int oldIdFile, int newIdFile)
++{
++  // A new file with rows keeps them, eg. the settings just stored for a played disc playlist.
++  // The old file's go with it in DeleteFile(). MySQL reads the table being updated only through a
++  // derived table (error 1093), which DISTINCT keeps it from merging back into the UPDATE
++  m_pDS->exec(PrepareSQL("UPDATE %s SET idFile=%i WHERE idFile=%i AND NOT EXISTS (SELECT 1 FROM "
++                         "(SELECT DISTINCT idFile FROM %s WHERE idFile=%i) AS newFile)",
++                         table, newIdFile, oldIdFile, table, newIdFile));
++}
++
+ int CVideoDatabase::SetFileForEpisode(const std::string& fileAndPath,
+                                       int idEpisode,
+                                       int oldIdFile,
+@@ -3090,7 +3100,7 @@ int CVideoDatabase::SetFileForEpisode(const std::string& fileAndPath,
+   {
+     m_pDS->exec(
+         PrepareSQL("UPDATE episode SET idFile=%i WHERE idEpisode=%i", newIdFile, idEpisode));
+-    m_pDS->exec(PrepareSQL("UPDATE settings SET idFile=%i WHERE idFile=%i", newIdFile, oldIdFile));
++    MoveFileRows("settings", oldIdFile, newIdFile);
+     return DeleteFile(oldIdFile) ? newIdFile : -1;
+   }
+   catch (...)
+@@ -3144,8 +3154,7 @@ int CVideoDatabase::SetFileForMovie(const std::string& fileAndPath,
+         PrepareSQL("UPDATE streamdetails SET idFile=%i WHERE idFile=%i AND NOT EXISTS (SELECT 1 "
+                    "FROM streamdetails WHERE idFile=%i)",
+                    newIdFile, oldIdFile, newIdFile));
+-    m_pDS->exec(PrepareSQL("UPDATE settings SET idFile=%i WHERE idFile=%i", newIdFile, oldIdFile));
+-
++    MoveFileRows("settings", oldIdFile, newIdFile);
+     return DeleteFile(oldIdFile) ? newIdFile : -1;
+   }
+   catch (...)
+@@ -3172,7 +3181,7 @@ int CVideoDatabase::SetFileForUnknown(const std::string& fileAndPath, int oldIdF
+         PrepareSQL("UPDATE streamdetails SET idFile=%i WHERE idFile=%i AND NOT EXISTS (SELECT 1 "
+                    "FROM streamdetails WHERE idFile=%i)",
+                    newIdFile, oldIdFile, newIdFile));
+-    m_pDS->exec(PrepareSQL("UPDATE settings SET idFile=%i WHERE idFile=%i", newIdFile, oldIdFile));
++    MoveFileRows("settings", oldIdFile, newIdFile);
+ 
+     return DeleteFile(oldIdFile) ? newIdFile : -1;
+   }
+diff --git a/xbmc/video/VideoDatabase.h b/xbmc/video/VideoDatabase.h
+index fc06973a59e7084ad567afcd27cc6e87a072c76e..d4cf91fa0c8431a35d68e3b13730e5b078735103 100644
+--- a/xbmc/video/VideoDatabase.h
++++ b/xbmc/video/VideoDatabase.h
+@@ -1321,6 +1321,10 @@ protected:
+   int SetFileForUnknown(const std::string& fileAndPath, int oldIdFile, int newIdFile);
+ 
+ private:
++  //! \brief Move a file's rows in a table keyed by idFile to another file, unless that file has
++  //! rows there already.
++  void MoveFileRows(const char* table, int oldIdFile, int newIdFile);
++
+   void CreateTables() override;
+   void CreateAnalytics() override;
+   void UpdateTables(int version) override;
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index f985c44c0d6f829f4f4074975b35c1b0e36d1f41..1747ae4e7c3e5722f2ba6e2ef9a0664cfb505338 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -129,6 +129,13 @@ protected:
+                                     KODI::ART::SeasonsArtwork{});
+   }
+ 
++  //! The number of rows of \p table whose \p column is \p id
++  int Rows(const std::string& table, const std::string& column, int id)
++  {
++    return m_db.GetSingleValueInt(
++        m_db.PrepareSQL("SELECT COUNT(*) FROM %s WHERE %s=%i", table.c_str(), column.c_str(), id));
++  }
++
+   int AddEpisode(int idShow, const std::string& fileAndPath, int episode)
+   {
+     CVideoInfoTag tag{Tag(fileAndPath)};
+@@ -1755,6 +1762,7 @@ TEST_F(TestVideoDatabase, ABlurayInADriveResumesFromThePlaylistLastPlayed)
+   disc.SetFileName("BDMV/index.bdmv");
+   CURL playlist{disc};
+   playlist.SetFileName("BDMV/PLAYLIST/00800.mpls");
++
+   CBookmark resumePoint;
+   resumePoint.timeInSeconds = 600.0;
+   resumePoint.totalTimeInSeconds = 3600.0;
+@@ -1766,6 +1774,76 @@ TEST_F(TestVideoDatabase, ABlurayInADriveResumesFromThePlaylistLastPlayed)
+   EXPECT_FALSE(m_db.GetDiscResumeBookMark("removable://OTHER_5678", found));
+ }
+ 
++TEST_F(TestVideoDatabase, SetFileForMediaKeepsTheSettingsOfThePlayedPlaylist)
++{
++  const std::string disc{"/movies/Film/Film.iso"};
++  const int idMovie{AddMovie(URIUtils::GetBlurayPlaylistPath(disc, 0))};
++  ASSERT_GT(idMovie, 0);
++  const int oldFile{m_db.GetFileIdByMovie(idMovie)};
++  CVideoSettings settings;
++  settings.m_ViewMode = ViewModeStretch4x3;
++  m_db.SetVideoSettings(oldFile, settings);
++
++  // Playback stores the settings of the playlist played before the movie moves to it
++  const std::string played{URIUtils::GetBlurayPlaylistPath(disc, 2)};
++  const int playedFile{m_db.AddFile(played)};
++  settings.m_ViewMode = ViewModeStretch16x9;
++  m_db.SetVideoSettings(playedFile, settings);
++
++  m_db.BeginTransaction();
++  const int movedFile{m_db.SetFileForMedia(played, VideoDbContentType::MOVIES, idMovie,
++                                           CVideoDatabase::FileRecord{.m_idFile = oldFile})};
++  // A file without settings takes them
++  const int nextFile{m_db.SetFileForMedia(URIUtils::GetBlurayPlaylistPath(disc, 3),
++                                          VideoDbContentType::MOVIES, idMovie,
++                                          CVideoDatabase::FileRecord{.m_idFile = movedFile})};
++  m_db.CommitTransaction();
++
++  ASSERT_EQ(playedFile, movedFile);
++  ASSERT_GT(nextFile, 0);
++  EXPECT_EQ(nextFile, m_db.GetFileIdByMovie(idMovie));
++  EXPECT_EQ(0, Rows("settings", "idFile", oldFile));
++  CVideoSettings kept;
++  ASSERT_TRUE(m_db.GetVideoSettings(nextFile, kept));
++  EXPECT_EQ(ViewModeStretch16x9, kept.m_ViewMode);
++}
++
++// The other episode of a multi-episode file keeps the file, and its settings
++TEST_F(TestVideoDatabase, SetFileForMediaLeavesTheSettingsOfAFileStillInUse)
++{
++  const int idShow{AddTvShow("/tv/Show/")};
++  ASSERT_GT(idShow, 0);
++  const std::string disc{"/tv/Show/Show S01E01E02.iso"};
++  int idEpisode{-1};
++  for (const int episode : {1, 2})
++  {
++    CVideoInfoTag tag{Tag(disc)};
++    tag.m_iSeason = 1;
++    tag.m_iEpisode = episode;
++    idEpisode = m_db.AddNewEpisode(idShow, tag);
++    ASSERT_GT(m_db.SetDetailsForEpisode(tag, KODI::ART::Artwork{}, idShow, idEpisode), 0);
++  }
++  const int sharedFile{m_db.AddFile(disc)};
++  CVideoSettings settings;
++  settings.m_ViewMode = ViewModeStretch4x3;
++  m_db.SetVideoSettings(sharedFile, settings);
++
++  const std::string played{URIUtils::GetBlurayPlaylistPath(disc, 2)};
++  const int playedFile{m_db.AddFile(played)};
++  settings.m_ViewMode = ViewModeStretch16x9;
++  m_db.SetVideoSettings(playedFile, settings);
++
++  m_db.BeginTransaction();
++  const int newFile{m_db.SetFileForMedia(played, VideoDbContentType::EPISODES, idEpisode,
++                                         CVideoDatabase::FileRecord{.m_idFile = sharedFile})};
++  m_db.CommitTransaction();
++
++  ASSERT_EQ(playedFile, newFile);
++  CVideoSettings kept;
++  ASSERT_TRUE(m_db.GetVideoSettings(sharedFile, kept));
++  EXPECT_EQ(ViewModeStretch4x3, kept.m_ViewMode);
++}
++
+ TEST_F(TestVideoDatabase, ADvdInADriveResumesByItsDiscId)
+ {
+   CBookmark resumePoint;
