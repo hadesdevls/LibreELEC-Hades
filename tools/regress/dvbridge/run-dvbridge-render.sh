@@ -2380,8 +2380,8 @@ stage_greyramp() {
   rg_rm "$O/t"
   v=$(rg_pass "$O/greyramp.log" '^PASSED: 0 failed$')
   rg_item greyramp "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/greyramp.log") checks, $(grep -a -c '^grey ' "$O/greyramp.log") ways"
-  for m in "dither-channels:dvbridge_gl_pack.c synthetic grey, 8-bit full range, dithered: every pixel grey" \
-           "limited-blue:dvbridge_gl_pack.c synthetic grey, 10-bit limited range: every pixel grey" \
+  for m in "dither-channels:dvbridge_gl_pack.h synthetic grey, 8-bit full range, dithered: every pixel grey" \
+           "limited-blue:dvbridge_gl_pack.h synthetic grey, 10-bit limited range: every pixel grey" \
            "cb:pack_gles300.frag profile 8.1 as Dolby Vision Low-Latency to 1000 cd/m2, YCbCr 4:2:2 12 bits: every pixel grey" \
            "lift-power:dvbridge_render.c Low-Latency to 40 cd/m2, black 0.5000: a brighter code is never darker"; do
     n=${m%%:*}; want=${m#*:}; file=${want%% *}; want=${want#* }
