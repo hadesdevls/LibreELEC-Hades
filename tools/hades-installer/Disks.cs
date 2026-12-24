@@ -597,18 +597,18 @@ namespace Hades.Installer
             catch (Exception) { return false; }
         }
 
-        // The UUID of the file system on the storage partition of Hades (ext4), or null.
+        // The UUID of the file system on the storage partition of Hades (ext4), or of the LUKS2 that it is where a person encrypted it (Luks), or null.
         public static string StorageUuid(int disk, PartitionInfo storage)
         {
             byte[] start = StorageStart(disk, storage);
-            return start == null ? null : Engine.Ext4Uuid(start);
+            return start == null ? null : Engine.Ext4Uuid(start) ?? Luks.Uuid(start);
         }
 
-        // The label of the file system on the storage partition of Hades (ext4; "" where it has none), or null.
+        // The label of the file system on the storage partition of Hades (ext4; "" where it has none; Luks.Name: encrypted), or null.
         public static string StorageLabel(int disk, PartitionInfo storage)
         {
             byte[] start = StorageStart(disk, storage);
-            return start == null ? null : Engine.Ext4Label(start);
+            return start == null ? null : Luks.Is(start) ? Luks.Name : Engine.Ext4Label(start);
         }
 
         // The first 2048 bytes of a partition, read only, or null.
@@ -628,7 +628,7 @@ namespace Hades.Installer
         }
 
         // Whether the system partition and the partition after it that FindHades found are one LibreELEC Hades, read only: the
-        // storage holds an ext4 file system, and the boot menus of the system partition start the system with it, by its UUID
+        // storage holds an ext4 file system, or is encrypted, and the boot menus of the system partition start the system with it, by its UUID
         // (BootMenus.NameStorage). FindHades takes the first FAT labelled LIBREELEC that a Linux partition follows: one of
         // someone else's data after a FAT of that name is not taken off the disk. why: what was found, in English, for the log.
         public static bool OneHades(int disk, PartitionInfo system, PartitionInfo storage, out string why)
@@ -636,7 +636,7 @@ namespace Hades.Installer
             string uuid = StorageUuid(disk, storage);
             if (uuid == null)
             {
-                why = "the partition after it holds no ext4 file system";
+                why = "the partition after it holds no ext4 file system, nor an encrypted one";
                 return false;
             }
             try

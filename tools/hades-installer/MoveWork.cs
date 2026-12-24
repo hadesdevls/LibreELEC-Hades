@@ -28,6 +28,7 @@ namespace Hades.Installer
             public long Taken, Need;                                // about how much goes; the least that the other disk has to have
             public long Films;                                      // the size of its space for films; 0: it has none
             public bool Shares;                                     // its disk has other partitions, which stay there
+            public bool Encrypted;                                  // its storage is
             public List<DiskInfo> Disks = new List<DiskInfo>();     // where it can go
             public List<KeyValuePair<DiskInfo, string>> Others = new List<KeyValuePair<DiskInfo, string>>(); // where it cannot, and why
         }
@@ -47,6 +48,7 @@ namespace Hades.Installer
             offer.Need = plan.Need;
             offer.Films = plan.FilmsPart != null ? plan.FilmsPart.Size : 0;
             offer.Shares = !plan.Alone;
+            offer.Encrypted = plan.Encrypted;
             Keep keep = Installer.Disks.Keeping(null);
             List<string> guarded = Installer.Disks.Protected();
             foreach (DiskInfo d in Installer.Disks.List())

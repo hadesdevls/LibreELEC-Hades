@@ -110,8 +110,8 @@ namespace Hades.Installer
     {
         const long MoveSystem = 1L << 20, MoveStorage = 4L << 20, MoveFilms = 24L << 20;
 
-        // The drive of the tests; without: another program took its third partition off its table
-        static SparseDisk MoveDrive(bool without = false)
+        // The drive of the tests; without: another program took its third partition off its table; locked: its storage is encrypted (LuksTests)
+        static SparseDisk MoveDrive(bool without = false, bool locked = false)
         {
             byte[] data;
             using (var packed = new GZipStream(new MemoryStream(Convert.FromBase64String(MoveVectors.Drive)), CompressionMode.Decompress))
@@ -136,6 +136,7 @@ namespace Hades.Installer
                 BitConverter.GetBytes(Crc32.Of(table, 512, 92)).CopyTo(table, 512 + 16);
                 disk.Put(0, table);
             }
+            if (locked) disk.Put(MoveStorage, Gunzip(MoveVectors.Locked));
             return disk;
         }
 
@@ -200,20 +201,20 @@ namespace Hades.Installer
             }
             foreach (object[] v in MoveVectors.Moves)
             {
-                SparseDisk from = MoveDrive((bool)v[3]), to = OtherDisk((long)v[1]);
+                SparseDisk from = MoveDrive((bool)v[3], (bool)v[4]), to = OtherDisk((long)v[1]);
                 string before = from.Digest(), sent = null;
                 from.Writes = 0;
                 MovePlan plan = PlanOf(from);
                 plan.Prepare((long)v[1], (bool)v[2], TestMoveIds());
                 long last = 0;
                 sent = plan.Write(to, delegate(string stage, long done, long total) { last = done == total ? last + 1 : last; }, null);
-                Check("move: " + v[0] + ": the same bytes as the installer for Linux", to.Digest() == (string)v[4]);
+                Check("move: " + v[0] + ": the same bytes as the installer for Linux", to.Digest() == (string)v[5]);
                 Check("move: " + v[0] + ": the drive that it moves from was only read, and is as it was", from.Writes == 0 && from.Digest() == before);
                 Check("move: " + v[0] + ": the bar gets to the end of writing and of reading back", last == 2 && sent.Length == 64);
                 List<TablePart> parts = DiskTable.Read(to.Get);
                 Check("move: " + v[0] + ": the other disk has the partitions of a LibreELEC Hades of its place",
                       parts != null && parts.Count == ((bool)v[3] ? 2 : 3) && parts[0].Type == ((bool)v[2] ? Engine.EfiSystem : DiskTable.Data) &&
-                      parts[1].Type == Engine.LinuxData && ((parts[1].Flags & DiskTable.Grow) != 0) == plan.Grows && plan.Grows == (bool)v[3] &&
+                      parts[1].Type == Engine.LinuxData && ((parts[1].Flags & DiskTable.Grow) != 0) == plan.Grows && plan.Grows == ((bool)v[3] && !(bool)v[4]) &&
                       (parts.Count == 2 || parts[2].Name == Films.Name && parts[2].Type == DiskTable.Data));
                 // (moved once more, to the size of the first: it can)
                 var again = new MovePlan(to.Get, parts[0].Start, parts[1].Start);
@@ -307,6 +308,7 @@ namespace Hades.Installer
                   (MoveRefused(delegate(SparseDisk d) { d.Put(MoveFilms + 106, new byte[] { 2 }); }) ?? "").Contains("space for films"));
 
             FilmsOfAnInstall();
+            LuksTests();
         }
 
         // A name of a FAT with its long one before it

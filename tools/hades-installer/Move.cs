@@ -265,7 +265,8 @@ namespace Hades.Installer
         const string JournalFile = ".hades-update-journal", ResizeFile = ".please_resize_me";
 
         readonly Func<long, int, byte[]> read;
-        readonly Ext4.Use storageUse;
+        readonly Ext4.Use storageUse;    // null: the storage is encrypted, and is copied whole
+        public bool Encrypted { get { return storageUse == null; } }
         readonly Fat16 fat;
         readonly ExFatOnDisk exfat;
         readonly long start, storageAt, filmsAt;
@@ -320,13 +321,16 @@ namespace Hades.Installer
             }
             start = Alone ? System.Start : OwnStart;
             string why;
-            bool fresh;
+            bool fresh = false, encrypted = Luks.Is(Part(Storage)(0, Sector));
             try
             {
-                storageUse = new Ext4.Use(Part(Storage), Storage.Size);
-                if (Identity.StorageCopies(Part(Storage), Storage.Size, out why) == null || storageUse.Orphans)
-                    throw new MoveException(TurnOff, "the storage: " + (why.Length > 0 ? why : "its list of files to forget is not empty"));
-                fresh = storageUse.Has(ResizeFile);
+                if (!encrypted)
+                {
+                    storageUse = new Ext4.Use(Part(Storage), Storage.Size);
+                    if (Identity.StorageCopies(Part(Storage), Storage.Size, out why) == null || storageUse.Orphans)
+                        throw new MoveException(TurnOff, "the storage: " + (why.Length > 0 ? why : "its list of files to forget is not empty"));
+                    fresh = storageUse.Has(ResizeFile);
+                }
             }
             catch (InvalidDataException e) { throw StorageFault(e.Message); }
             if (fresh)
@@ -336,6 +340,10 @@ namespace Hades.Installer
             if (fat != null && !fat.SameFats) why = "the two copies of its table of files are not the same";
             if (fat == null || !fat.SameFats) throw SystemFault("the system partition: " + why);
             if (SbDir.Find(SbDir.List(fat.Root), JournalFile) != null) throw new MoveException(TurnOff, "an update was cut short");
+            if (Luks.Working(fat) || encrypted && Luks.Uuid(Part(Storage)(0, Sector)) == null) throw new MoveException(Luks.LetItFinish, "the storage: it is being converted");
+            if (encrypted)
+                try { Luks.WithUuid(Part(Storage), Identity.NewUuid()); }
+                catch (InvalidDataException e) { throw StorageFault(e.Message); }
             if (FilmsPart != null)
             {
                 try { exfat = new ExFatOnDisk(Part(FilmsPart), FilmsPart.Size); }
@@ -348,8 +356,8 @@ namespace Hades.Installer
             // (with a space for films, LibreELEC Hades keeps its size, and the films get what the other disk has more)
             storageAt = ExShape.Up(start + System.Size, ExShape.MiB);
             filmsAt = ExShape.Up(storageAt + Storage.Size, ExShape.MiB);
-            Need = ExShape.Up((FilmsPart != null ? filmsAt + FilmsPart.Size : storageAt + storageUse.Bytes) + 33 * Sector, 4096);
-            Taken = System.Size + storageUse.Taken;
+            Need = ExShape.Up((FilmsPart != null ? filmsAt + FilmsPart.Size : storageAt + (encrypted ? Storage.Size : storageUse.Bytes)) + 33 * Sector, 4096);
+            Taken = System.Size + (encrypted ? Storage.Size : storageUse.Taken);
             if (exfat != null) foreach (long[] r in exfat.Used) Taken += r[1] * exfat.Cluster;
         }
 
@@ -371,11 +379,11 @@ namespace Hades.Installer
             long end = (size - 33 * Sector) / 4096 * 4096;
             Size = size;
             Inside = inside;
-            byte[] boot = Part(System)(0, Sector), first = Part(Storage)(1024, 1024);
+            byte[] boot = Part(System)(0, Sector), first = Part(Storage)(Encrypted ? 0 : 1024, 1024);
             uint serial;
             int backup;
             if (Identity.SerialOffset(boot, out backup) != 39 || !Identity.SerialOf(boot, out serial)) throw SystemFault("its boot sector has no serial number");
-            string fs = Engine.Ext4Uuid(Part(Storage)(0, 2048)), why = null;
+            string fs = Engine.Ext4Uuid(Part(Storage)(0, 2048)) ?? Luks.Uuid(Part(Storage)(0, 2048)), why = null;
             Ids = ids;
             if (Ids == null)
             {
@@ -398,6 +406,28 @@ namespace Hades.Installer
             Patches.Add(Films.At(start + 39, BitConverter.GetBytes(Ids.Serial)));
             edit.Patches(start, Patches);
             // the storage: what is in use of it, with another UUID and without the secret of the drive that is read
+            if (Encrypted) CopyClosed();
+            else CopyFiles();
+            if (exfat != null) exfat.Move(filmsAt, end - filmsAt, Ids.FilmsSerial, FilmsPart.Start, Pieces, Patches);
+            StorageBytes = (exfat != null ? filmsAt : end) - storageAt;
+            Grows = !Encrypted && StorageBytes - storageUse.Bytes >= ExShape.MiB;
+            var entries = new byte[3 * 128];
+            DiskTable.Entry(inside ? Engine.EfiSystem : DiskTable.Data, Ids.System, start, System.Size, "system", DiskTable.LegacyBoot).CopyTo(entries, 0);
+            DiskTable.Entry(Engine.LinuxData, Ids.Storage, storageAt, StorageBytes, "storage", Grows ? DiskTable.Grow : 0).CopyTo(entries, 128);
+            if (exfat != null) DiskTable.Entry(DiskTable.Data, Ids.Films, filmsAt, end - filmsAt, Films.Name, 0).CopyTo(entries, 256);
+            head = DiskTable.Whole(size, Ids.Disk, entries, Alone ? Der.Slice(read(0, Sector), 0, 440) : null, out tail, out tailAt);
+            Bytes = Installer.Pieces.Total(Pieces);
+            // what has to be the same when it was all read: nobody wrote on the disk meanwhile
+            still.Add(Films.At(0, read(0, 34 * Sector)));
+            still.Add(Films.At(System.Start, read(System.Start, (int)fat.DataAt)));
+            still.Add(Films.At(Storage.Start + (Encrypted ? 0 : 1024), first));
+            if (exfat != null) still.AddRange(exfat.Still(FilmsPart.Start));
+        }
+
+        // The storage, but for the secret of the drive that is read, with another UUID
+        void CopyFiles()
+        {
+            string why;
             try { storageUse.Look(); }
             catch (InvalidDataException e) { throw StorageFault(e.Message); }
             var blank = new List<long[]>(storageUse.Blank);
@@ -410,20 +440,15 @@ namespace Hades.Installer
             List<long> copies = Identity.StorageCopies(Part(Storage), Storage.Size, out why);
             if (copies == null) throw new MoveException(TurnOff, "the storage: " + why);
             foreach (long at in copies) Patches.Add(Films.At(storageAt + at, Identity.WithUuid(Part(Storage)(at, 1024), Ids.StorageFs)));
-            if (exfat != null) exfat.Move(filmsAt, end - filmsAt, Ids.FilmsSerial, FilmsPart.Start, Pieces, Patches);
-            StorageBytes = (exfat != null ? filmsAt : end) - storageAt;
-            Grows = StorageBytes - storageUse.Bytes >= ExShape.MiB;
-            var entries = new byte[3 * 128];
-            DiskTable.Entry(inside ? Engine.EfiSystem : DiskTable.Data, Ids.System, start, System.Size, "system", DiskTable.LegacyBoot).CopyTo(entries, 0);
-            DiskTable.Entry(Engine.LinuxData, Ids.Storage, storageAt, StorageBytes, "storage", Grows ? DiskTable.Grow : 0).CopyTo(entries, 128);
-            if (exfat != null) DiskTable.Entry(DiskTable.Data, Ids.Films, filmsAt, end - filmsAt, Films.Name, 0).CopyTo(entries, 256);
-            head = DiskTable.Whole(size, Ids.Disk, entries, Alone ? Der.Slice(read(0, Sector), 0, 440) : null, out tail, out tailAt);
-            Bytes = Installer.Pieces.Total(Pieces);
-            // what has to be the same when it was all read: nobody wrote on the disk meanwhile
-            still.Add(Films.At(0, read(0, 34 * Sector)));
-            still.Add(Films.At(System.Start, read(System.Start, (int)fat.DataAt)));
-            still.Add(Films.At(Storage.Start + 1024, first));
-            if (exfat != null) still.AddRange(exfat.Still(FilmsPart.Start));
+        }
+
+        // An encrypted one: every byte of its partition, as it is, with another UUID in its two headers. What is in use of it only LibreELEC Hades
+        // knows, which makes its file system as large as the partition once it opens it
+        void CopyClosed()
+        {
+            Runs.ToPieces(Pieces, storageAt, Storage.Start, new List<long[]> { new[] { 0, Storage.Size } }, new long[0][], 0);
+            try { foreach (KeyValuePair<long, byte[]> h in Luks.WithUuid(Part(Storage), Ids.StorageFs)) Patches.Add(Films.At(storageAt + h.Key, h.Value)); }
+            catch (InvalidDataException e) { throw StorageFault(e.Message); }
         }
 
         static string Stays { get { return L.T("The drive that you move from stays as it was."); } }
@@ -486,7 +511,7 @@ namespace Hades.Installer
 
         public string Summary()
         {
-            return "system " + System.Size + " bytes to " + start + ", storage " + storageUse.Bytes + " of " + StorageBytes + " to " + storageAt +
+            return "system " + System.Size + " bytes to " + start + ", storage " + (Encrypted ? "encrypted, " + Storage.Size : storageUse.Bytes.ToString()) + " of " + StorageBytes + " to " + storageAt +
                    (exfat != null ? ", films " + FilmsPart.Size + " to " + filmsAt : "") + "; " + Bytes + " bytes in " + Pieces.Count + " pieces; boot partition " +
                    Identity.SerialText(Ids.Serial) + ", storage " + Ids.StorageFs + ", partitions " + Ids.System.ToString("D") + " and " + Ids.Storage.ToString("D") +
                    "; " + (Inside ? "inside the PC" : "on USB") + (secretLeft ? "; the secret of the drive is left" : "");

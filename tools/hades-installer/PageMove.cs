@@ -87,6 +87,7 @@ namespace Hades.Installer
                 title = L.F("Hades on your {0}", to.ShownName);
                 lines.Add(new HeroLine(to.Removable ? "usb" : "disk", to.Removable ? L.T("What is on this drive now is erased") : L.T("What is on this disk now is erased")));
                 lines.Add(new HeroLine("ok", L.T("Your settings and your add-ons go with it")));
+                if (found.Encrypted) lines.Add(new HeroLine("shield", L.T("The storage goes encrypted, as it is: on another PC, have its recovery key at hand")));
             }
             hero.Tell(title, lines, move.Visible ? 20 + 58 + 18 : 20);
         }

@@ -574,6 +574,14 @@ namespace Hades.Installer
                 throw new InvalidOperationException(L.F(
                     "The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be " +
                     "installed from scratch. Nothing was touched.", Words.Size(system.Size), Words.Size(plan.System.Size)));
+            // (while its storage is being encrypted, what is on the system partition is part of it)
+            using (FileStream raw = Native.OpenDisk(now.Number, false))
+            {
+                Func<long, int, byte[]> read = DiagFolder.Reader(new DiskSlice(raw, system.Offset, system.Size), system.Size);
+                string whyNot;
+                Fat16 fat = Fat16.Open(read, system.Size, out whyNot);
+                if (fat != null && Luks.Working(fat)) throw new InvalidOperationException(L.Sentences(Luks.LetItFinish, L.T("Nothing was touched.")));
+            }
             string existing = Disks.StorageUuid(now.Number, storage);
             if (existing == null)
                 throw new InvalidOperationException(L.T(
@@ -597,6 +605,10 @@ namespace Hades.Installer
             bool writeSlot = false;
             if (secure != null)
             {
+                if (Disks.StorageLabel(now.Number, storage) == Luks.Name)
+                    throw new SecureKeyException(2, L.T(
+                        "The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which " +
+                        "signs with that key. Nothing was changed."));
                 byte[] oldCert = SbDisk.CertOnDisk(now.Number, system);
                 SbSlot slot = null;
                 try { slot = SbDisk.SlotOnDisk(now.Number, storage); }
@@ -895,6 +907,24 @@ namespace Hades.Installer
             return over.Holds(f, head) && over.Holds(f, rest);
         }
 
+        // The copies of the header of an encrypted storage, in bytes of the disk; none where that partition cannot be read
+        static List<long[]> HeaderCopies(DiskPin pin, PartitionInfo system)
+        {
+            var all = new List<long[]>();
+            try
+            {
+                using (FileStream raw = Native.OpenDisk(pin.Number, false))
+                {
+                    string why;
+                    Fat16 fat = Fat16.Open(DiagFolder.Reader(new DiskSlice(raw, system.Offset, system.Size), system.Size), system.Size, out why);
+                    if (fat != null) foreach (long[] s in Luks.Copies(fat)) all.Add(new[] { system.Offset + s[0], s[1] });
+                    else Log.Line("uninstall: the system partition: " + why);
+                }
+            }
+            catch (IOException e) { Log.Line("uninstall: the system partition: " + e.Message); }
+            return all;
+        }
+
         static string UninstallCore(DiskPin pin, Place place, PartitionInfo system, PartitionInfo storage, Removal how,
                                     PartitionInfo before, Report all, Overwrite over)
         {
@@ -911,7 +941,19 @@ namespace Hades.Installer
                 over.Progress(over);
                 OverwriteStorage(pin, storage, inside, over);
             }
-            if (over == null) return TakeOff(pin, place, system, storage, how, before, report, null);
+            if (over == null)
+            {
+                Action<PartitionInfo> keys = null;
+                if (Disks.StorageLabel(disk.Number, storage) == Luks.Name)
+                {
+                    // (an encrypted storage: with its keys, which are at its start and in the copy of its header, goes all that could open it)
+                    OverwriteWhere(disk.Size, system, storage, how, out inside, out head, out rest);
+                    List<long[]> copies = HeaderCopies(pin, system);
+                    Log.Line("uninstall: the storage is encrypted: its keys are overwritten, with " + copies.Count + " pieces of the copies of its header");
+                    keys = delegate(PartitionInfo data) { OverwriteRest(pin, head, copies, data, new Overwrite()); };
+                }
+                return TakeOff(pin, place, system, storage, how, before, report, keys);
+            }
             string told = TakeOff(pin, place, system, storage, how, before, report,
                                   delegate(PartitionInfo data) { OverwriteRest(pin, head, rest, data, over); });
             Log.Line("uninstall: overwritten " + over.Done + " of " + over.Total + (over.Stopped ? ", stopped" : over.Failed ? ", FAILED" : ""));

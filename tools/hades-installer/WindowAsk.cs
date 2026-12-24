@@ -213,7 +213,7 @@ namespace Hades.Installer
 
         // The partitions that removing Hades deletes, one line each (its number, its size and its label), as the question names
         // them: the two of Hades; with the whole disk erased (WholeDisk), every partition on it. storageLabel: that of the file
-        // system of the storage ("" or null: none is shown but "ext4").
+        // system of the storage ("" or null: none is shown but "ext4"; Luks.Name: encrypted).
         public static List<string> RemovalLines(DiskInfo disk, PartitionInfo system, PartitionInfo storage, Operations.Removal how,
                                                 string storageLabel)
         {
@@ -223,7 +223,7 @@ namespace Hades.Installer
                 if (how != Operations.Removal.WholeDisk && p != system && p != storage) continue;
                 string label;
                 if (p == system) label = Disks.HadesLabel;
-                else if (p == storage) label = string.IsNullOrEmpty(storageLabel) ? "ext4" : storageLabel + " (ext4)";
+                else if (p == storage) label = string.IsNullOrEmpty(storageLabel) ? "ext4" : storageLabel == Luks.Name ? "STORAGE (" + Luks.Name + ")" : storageLabel + " (ext4)";
                 // Translators: in the question before Hades is taken off a disk, what is said of a partition of Windows that holds no files
                 else if (p.GptType == Disks.ReservedType) label = L.T("reserved by Windows, no files");
                 else label = "";

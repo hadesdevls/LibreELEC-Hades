@@ -176,6 +176,17 @@ only what LibreELEC Hades has already taken the names and the addresses out of. 
 nothing is sent anywhere.
 
 
+
+A drive whose storage is encrypted
+----------------------------------
+
+LibreELEC Hades can encrypt its storage (LibreELEC settings, System, "Encryption of the storage"). This program never opens
+one, nor asks for its key. "check" says that it is encrypted, and checks the rest. The copy of the settings is made inside
+LibreELEC Hades, and so is an update; "repair" works as always, except on a drive that starts with Secure Boot, whose key
+is in that storage. "move" copies it whole and closed, to a disk where all of its space fits: have its recovery key at hand
+if that disk goes to another PC. "remove" writes over its keys: nobody opens what it held after that.
+
+
 Remove LibreELEC Hades
 ----------------------
 

@@ -452,7 +452,8 @@ namespace Hades.Installer
                                              new[] { "hades-protection", "hades-protection.2" }, new[] { "hades-unsealed", "hades-unsealed.2" },
                                              new[] { "hades-writable", "hades-writable.2" }, new[] { "hades-scripts", "hades-scripts.2" },
                                              new[] { "hades-autorun", "hades-autorun.2" }, new[] { "hades-copies", "hades-copies.2" },
-                                             new[] { "hades-update-anchor", "hades-update-anchor.2" } };
+                                             new[] { "hades-update-anchor", "hades-update-anchor.2" },
+                                             new[] { "hades-crypt", "hades-crypt.2" } };
         const long Most = 72L << 10; // bytes of one of them (hades-verity: 64 KiB of text, and its signature)
 
         public List<DiagItem> Files = new List<DiagItem>(); // those that are kept

@@ -81,6 +81,11 @@ namespace Hades.Installer
                 title = L.T("The drive could not be read");
                 lines.Add(new HeroLine("usb", L.T("Connect it again, or to another port, and come back to this page.")));
             }
+            else if (found.Encrypted)
+            {
+                title = L.T("The storage of this drive is encrypted");
+                lines.Add(new HeroLine("shield", SettingsCopy.FromHades));
+            }
             else if (!found.PutAway)
             {
                 title = L.T("Turn Hades off from its menu first");

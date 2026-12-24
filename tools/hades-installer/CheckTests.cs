@@ -25,6 +25,7 @@ namespace Hades.Installer
             public string Without = "";     // a file that is not there
             public int State = 1;           // of the storage
             public long Blocks, Free;       // of the storage (0: as they are)
+            public bool Locked;             // its storage is encrypted
             public Action<byte[], SbFatMaker> Change; // the last word on the system partition
             public byte[] Image;
 
@@ -65,6 +66,7 @@ namespace Hades.Installer
                 if (Change != null) Change(fat.P, fat);
                 Buffer.BlockCopy(fat.P, 0, Image, (int)(P1 * S), fat.P.Length);
                 Array.Clear(Image, (int)(P2 * S), (int)(P2Size * S));
+                if (Locked) ext = LockedStart(Engine.Ext4Uuid(super));
                 Buffer.BlockCopy(ext, 0, Image, (int)(P2 * S), ext.Length);
                 return Image;
             }

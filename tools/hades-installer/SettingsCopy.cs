@@ -45,6 +45,7 @@ namespace Hades.Installer
         public int Files;
         public long Bytes;          // of its files
         public bool PutAway = true; // the storage was put away as it has to be, by a Hades that was shut down
+        public bool Encrypted;      // nothing of it can be read from here
         public bool LeftOut;        // the data of the Docker add-on
         public string Where;        // the file that was made; null: not copied yet
 
@@ -65,6 +66,11 @@ namespace Hades.Installer
         {
             string why;
             var c = new SettingsCopy();
+            if (Luks.Is(DiagFolder.Reader(storage, size)(0, 512)))
+            {
+                c.Encrypted = true;
+                return c;
+            }
             c.fs = Ext4.Open(DiagFolder.Reader(storage, size), size, out why);
             if (c.fs == null) throw new InvalidDataException(why);
             c.PutAway = c.fs.PutAway;
@@ -202,12 +208,14 @@ namespace Hades.Installer
             using (FileStream f = DriveCheck.Open(d))
             {
                 SettingsCopy c = Of(d, f, cancelled);
+                if (c.Encrypted) throw new IOException(FromHades);
                 if (!c.PutAway) throw new IOException(NotPutAway);
                 c.Write(into, password, now, progress, cancelled);
                 return c;
             }
         }
 
+        public static string FromHades { get { return L.T("Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup."); } }
         public static string NotPutAway { get { return L.T("Start Hades with this drive, turn it off from its menu and come back: that way everything is saved."); } }
 
         public void Write(string into, string password, DateTime now, Action<int> progress, Func<bool> cancelled)

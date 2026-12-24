@@ -145,6 +145,12 @@ The tools
   - "Save the diagnostics here": see below.
   - "Remove LibreELEC Hades...": see "Removing it".
 
+  A drive whose storage you encrypted in Hades (System, "Encryption of the storage"): no tool opens it, nor asks
+  you for its key. "Check and repair" says that it is encrypted, and checks the rest. The copy of the settings is
+  made inside Hades, and so is an update when that drive starts with Secure Boot, whose key is in there. "Move to
+  another disk" copies it whole and closed, to a disk where all of its space fits; have its recovery key at hand
+  if that disk goes to another PC. Removing Hades writes over its keys: nobody opens what it held after that.
+
 If something does not work: diagnostics
   Hades can keep what is needed to find out why: which graphics cards and displays the PC has, the logs
   of the system and of Hades with passwords, keys, network addresses and the names of your files and

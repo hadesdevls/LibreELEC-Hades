@@ -1711,6 +1711,12 @@ def member_name(fstype):
     return 'RAID' if fstype.endswith('_raid_member') else fstype[:-len('_member')] if fstype.endswith('_member') else fstype
 
 
+def hades_pair(p, after):
+    '''Whether the partitions p and after, which follow one another, look like those of a LibreELEC Hades, by what any program can read of
+    them. (Its storage can be encrypted, by itself: that is no part of anything larger.)'''
+    return p.label == HADES_LABEL and p.fstype == 'vfat' and p.size >= 512 << 20 and after.fstype in ('ext4', 'crypto_LUKS')
+
+
 def list_disks(keep_paths=(), sys_root=SYS, mountinfo='/proc/self/mountinfo', swaps='/proc/swaps', fstab='/etc/fstab',
                dev_root='/dev', udev_root=UDEV_DATA):
     '''Every disk of this PC (/sys/block, without loops, RAM disks, optical drives and the like), with what it is and
@@ -1779,9 +1785,10 @@ def list_disks(keep_paths=(), sys_root=SYS, mountinfo='/proc/self/mountinfo', sw
                 d.partitions.append(p)
                 d.holders += [h for h in (_holder(x, sys_root) for x in _list(os.path.join(pbase, 'holders')))
                               if h not in d.holders]
-                if is_member(p.fstype):
-                    d.members.append((p.path, p.fstype))
         d.partitions.sort(key=lambda p: p.start)
+        for before, p in zip([None] + d.partitions, d.partitions):
+            if is_member(p.fstype) and not (before and hades_pair(before, p)):
+                d.members.append((p.path, p.fstype))
         devs = {d.dev} | {p.dev for p in d.partitions}
         for dev, source, point, fstype, opts in all_mounts:
             if dev in devs:
@@ -2865,7 +2872,7 @@ def show_disk(d, gone=()):
     say(d.title())
     for p in d.partitions:
         mounted = [m for m, s in d.mounts if s == p.path]
-        what = ' '.join(x for x in (p.fstype, f'"{p.label}"' if p.label else '') if x)
+        what = ' '.join(x for x in (member_name(p.fstype) if is_member(p.fstype) else p.fstype, f'"{p.label}"' if p.label else '') if x)
         say(f'    {p.path}  {human(p.size)}' + ('  ' + what if what else '') + ('  (' + listed(*mounted) + ')' if mounted else ''))
 
 
@@ -5775,6 +5782,79 @@ def sb_say_done(job):
                   'before it goes on.')))
 
 
+# A storage that a person encrypted in LibreELEC Hades (System > Encryption of the storage, since 3.0: packages/sysutils/hades-crypt). It is a
+# LUKS2, with the UUID that its ext4 had, by which the boot menus find it. This program never opens it: it says what it is, and never
+# takes it for one that is empty or damaged; a repair leaves it as it is; moving copies it whole, closed; and taking LibreELEC Hades off a
+# disk erases its keys. Luks.cs of the installer for Windows does the same.
+LUKS_MAGIC, LUKS_SECOND = b'LUKS\xba\xbe', b'SKUL\xba\xbe'
+LUKS_FIRST, LUKS_MOST = 4096, 4 << 20   # (of each of its two headers: its first part, and the most that the whole of it takes)
+
+
+def is_luks(start):
+    '''Whether a partition that starts like this is encrypted, or is being: while LibreELEC Hades works on it, nothing else of its first
+    block is there.'''
+    return start[:6] == LUKS_MAGIC
+
+
+def luks_uuid(start):
+    '''The UUID of its header, from its first 512 bytes, or None.'''
+    if not is_luks(start) or len(start) < 208 or start[6:8] != b'\0\2':
+        return None
+    text = start[168:208].rstrip(b'\0').decode('latin-1')
+    return text.lower() if UUID_RE.fullmatch(text) else None
+
+
+def luks_with_uuid(read, uid):
+    '''[(where in the partition, the bytes that are there, those that go there)]: the first part of each of its two headers with
+    another UUID, and its sum again. Raises ValueError where they are not two whole headers of one LUKS2 that nothing is being done to.'''
+    size, out, own = struct.unpack('>Q', read(0, LUKS_FIRST)[8:16])[0], [], None
+    if not 2 * LUKS_FIRST <= size <= LUKS_MOST or size % LUKS_FIRST:
+        raise ValueError(f'a header of {size} bytes')
+    for i, magic in enumerate((LUKS_MAGIC, LUKS_SECOND)):
+        old = read(i * size, size)
+        if len(old) != size or old[:8] != magic + b'\0\2' or struct.unpack_from('>Q', old, 8)[0] != size or \
+                struct.unpack_from('>Q', old, 256)[0] != i * size or old[72:79] != b'sha256\0':
+            raise ValueError(f'header {i + 1} is not one of a LUKS2')
+        new = bytearray(old)
+        new[448:512] = bytes(64)
+        if hashlib.sha256(new).digest() != old[448:480]:
+            raise ValueError(f'header {i + 1} is damaged')
+        if own not in (None, old[168:208]):
+            raise ValueError('its two headers have two UUIDs')
+        own = old[168:208]
+        if b'online-reencrypt' in old[LUKS_FIRST:]:
+            raise ValueError('it is being converted')
+        new[168:208] = uid.encode().ljust(40, b'\0')
+        new[448:480] = hashlib.sha256(new).digest()
+        out.append((i * size, old[:LUKS_FIRST], bytes(new[:LUKS_FIRST])))
+    return out
+
+
+def crypt_working(files):
+    '''Whether LibreELEC Hades is in the middle of encrypting the storage, or of taking the encryption off: what is on its boot partition
+    (SystemFiles) then is part of the storage (hades-crypt.list, hades-crypt.out), and nothing but the system itself is to write there.'''
+    said = [x for x in (files.data(n, CHOSEN_MOST) for n in ('hades-crypt', 'hades-crypt.2') if files.find(n) is not None) if x]
+    if said:
+        return any(b'\ndo ' in b'\n' + x for x in said)
+    return any(files.find(n) is not None for n in ('hades-crypt.list', 'hades-crypt.out'))
+
+
+def header_copies(files):
+    '''Where the copies of the header of an encrypted storage are on the boot partition (SystemFiles), with the keys that it has:
+    [(first byte, how many)].'''
+    out = []
+    for name in ('hades-crypt.header', 'hades-crypt.out'):
+        for n in name, name + '.new':
+            chain = files.chain(files.find(n))
+            out += files.pieces(chain, len(chain) * files.fat.cluster_bytes) if chain else []
+    return out
+
+
+def let_it_finish():
+    return T('The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, '
+             'turn it off from its menu and come back.')
+
+
 def sb_check_update(disk_read, system, storage, store_path, clean=True, sign=False):
     '''For update --secure-boot, before anything is changed: (key, certificate) of the LibreELEC Hades of a drive,
     read only (disk_read(offset, length) of the disk; system, storage: (first byte, size, number) of its partitions;
@@ -5794,6 +5874,9 @@ def sb_check_update(disk_read, system, storage, store_path, clean=True, sign=Fal
         def read(offset, length):
             return os.pread(fd, length, offset)
 
+        if is_luks(read(0, SECTOR)):
+            raise Stop(T('The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from '
+                         'inside Hades, which signs with that key. Nothing was changed.'))
         try:
             fs = Ext4(read, storage[1])
             slot = fs.read_runs(fs.find(SLOT_PATH, SLOT_BYTES))
@@ -6261,14 +6344,16 @@ def renewal(read, system, storage, serial=None, fs=None):
         at, _ = serial_offset(boot)
         if at != 39:
             raise ValueError('its boot sector has no serial number')
-        sb = of_storage(1024, SUPER)
-        if len(sb) != SUPER or sb[0x38:0x3A] != b'\x53\xef':
+        sb, closed = of_storage(1024, SUPER), luks_uuid(of_storage(0, SECTOR))
+        if not closed and (len(sb) != SUPER or sb[0x38:0x3A] != b'\x53\xef'):
             raise ValueError('its storage has no ext4 file system')
-        if fs:
+        if closed and fs:
+            out.storage = luks_with_uuid(of_storage, fs)
+        elif fs:
             places, out.why_storage = storage_copies(of_storage, storage[1])
             if places is None:
                 fs = None
-        now_fs = str(uuid.UUID(bytes=bytes(sb[0x68:0x78])))
+        now_fs = closed or str(uuid.UUID(bytes=bytes(sb[0x68:0x78])))
         out.serial, out.fs = serial_text(_u32(boot, at) if serial is None else serial), fs or now_fs
         root = dir_list(fat.root)
 
@@ -6299,7 +6384,7 @@ def renewal(read, system, storage, serial=None, fs=None):
             new = bytearray(boot)
             struct.pack_into('<I', new, at, serial)
             out.system.append((0, bytes(boot), bytes(new)))
-        if fs:
+        if fs and not closed:
             for place in reversed(places):
                 old = of_storage(place, SUPER)
                 new = bytearray(old)
@@ -6351,7 +6436,8 @@ def hades_marks(read, found):
     at = serial_offset(boot)[0]
     ids = hades_partuuids(read, found)
     return (_u32(boot, at) if at >= 0 else None,
-            str(uuid.UUID(bytes=bytes(sb[0x68:0x78]))) if len(sb) == SUPER and sb[0x38:0x3A] == b'\x53\xef' else None,
+            luks_uuid(read(found[1][0], SECTOR)) or
+            (str(uuid.UUID(bytes=bytes(sb[0x68:0x78]))) if len(sb) == SUPER and sb[0x38:0x3A] == b'\x53\xef' else None),
             ids if all(ids) else None)
 
 
@@ -6559,6 +6645,14 @@ def command_update(args):
         raise Stop(T('The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it '
                      'again.'))
     sys_part, store_part = parts[system[0]], parts[storage[0]]
+    fd, read = disk_reader(d.path)
+    try:
+        locked = is_luks(read(storage[0], SECTOR))
+    finally:
+        os.close(fd)
+    if locked:
+        raise Stop(T('The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from '
+                     'inside Hades. Nothing was copied.'))
     sb_key = None
     if secure:
         # (the storage is read and written as a partition: nothing may have it mounted)
@@ -8027,6 +8121,10 @@ class DriveCheck:
             return self.read(self.storage[0] + o, n)
 
         try:
+            closed = luks_uuid(read(0, SECTOR))
+            if closed:
+                self.settings.text = T('Encrypted: only Hades opens them, as it starts. From here they are not touched.')
+                return closed
             e = Ext4(read, self.storage[1])
             self.super = read(1024, SUPER)
             self.settings.text = (
@@ -8858,6 +8956,9 @@ def command_copy_settings(args):
     say(T('Looking at its settings...'))
     read, close = only_reads(d.path)
     try:
+        if is_luks(read(storage[0], SECTOR)):
+            raise Stop(sentences(stopped(T('The storage of this drive is encrypted')),
+                                 T('Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.')))
         try:
             copy = SettingsCopy(lambda o, n: read(storage[0] + o, n), storage[1])
         except (OSError, ValueError, struct.error, IndexError) as e:
@@ -9050,7 +9151,7 @@ def write_system(image, fd, start, size, patches, progress=None):
 CHOSEN = (('hades-boot-allowed', 'hades-boot-allowed.2'), ('hades-systems', 'hades-systems.2'), ('hades-text',),
           ('hades-protection', 'hades-protection.2'), ('hades-unsealed', 'hades-unsealed.2'), ('hades-writable', 'hades-writable.2'),
           ('hades-scripts', 'hades-scripts.2'), ('hades-autorun', 'hades-autorun.2'), ('hades-copies', 'hades-copies.2'),
-          ('hades-update-anchor', 'hades-update-anchor.2'))
+          ('hades-update-anchor', 'hades-update-anchor.2'), ('hades-crypt', 'hades-crypt.2'))
 CHOSEN_MOST = 72 << 10  # (bytes of one: 64 KiB of text, and its signature)
 
 
@@ -9146,6 +9247,8 @@ def command_repair(args):
         menus, switch, saved, unread, old, chosen, lost = (None, None), None, None, 0, None, {}, False
         try:
             files = SystemFiles(lambda o, n: read(system[0] + o, n), system[1])
+            if crypt_working(files):
+                raise Stop(sentences(let_it_finish(), T('Nothing was touched.')))
             menus = tuple(files.data(n, 256 * 1024) for n in ('syslinux.cfg', 'EFI/BOOT/grub.cfg'))
             switch, old = read_switch(files.fat.root)[0], files.version()
             chosen, lost = chosen_files(files)
@@ -10598,13 +10701,15 @@ class MovePlan:
         self.alone = not [p for p in self.others if p is not self.films]
         self.start = self.system[0] if self.alone else START
         again = T('Start Hades with this drive, turn it off from its menu and come back: that way everything is saved.')
+        head, fresh, self.ext4 = read(self.storage[0], SECTOR), False, None
+        self.locked = is_luks(head)   # (encrypted: it is copied whole)
         try:
-            self.ext4 = Ext4Use(lambda o, n: read(self.storage[0] + o, n), self.storage[1])
-            places, why = storage_copies(lambda o, n: read(self.storage[0] + o, n), self.storage[1])
-            if places is None or _u32(read(self.storage[0] + 1024, 1024), 0x64) & 0x10000:
+            self.ext4 = None if self.locked else Ext4Use(lambda o, n: read(self.storage[0] + o, n), self.storage[1])
+            places, why = storage_copies(lambda o, n: read(self.storage[0] + o, n), self.storage[1]) if self.ext4 else ([], '')
+            if places is None or self.ext4 and _u32(read(self.storage[0] + 1024, 1024), 0x64) & 0x10000:
                 log(f'move: the storage: {why or "its list of files to forget is not empty"}')
                 raise Stop(again)
-            fresh = self.ext4.is_there(RESIZE_FILE)
+            fresh = self.ext4 is not None and self.ext4.is_there(RESIZE_FILE)
         except (ValueError, struct.error) as e:
             log(f'move: the storage: {e}')
             raise Stop(sentences(storage_fault(), again)) from None
@@ -10619,6 +10724,15 @@ class MovePlan:
             raise Stop(system_fault()) from None
         if dir_find(dir_list(self.fat.root), JOURNAL_FILE):
             raise Stop(again)
+        if crypt_working(SystemFiles(lambda o, n: read(self.system[0] + o, n), self.system[1])) or self.locked and not luks_uuid(head):
+            log('move: the storage: it is being converted')
+            raise Stop(let_it_finish())
+        if self.locked:
+            try:
+                luks_with_uuid(lambda o, n: read(self.storage[0] + o, n), str(uuid.uuid4()))
+            except ValueError as e:
+                log(f'move: the storage: {e}')
+                raise Stop(sentences(storage_fault(), again)) from None
         self.exfat = None
         if self.films:
             try:
@@ -10630,8 +10744,9 @@ class MovePlan:
         # (with a space for films, LibreELEC Hades keeps its size, and the films get what the other disk has more)
         self.storage_at = up(self.start + self.system[1], MIB)
         self.films_at = up(self.storage_at + self.storage[1], MIB)
-        self.need = up((self.films_at + self.films[2] if self.films else self.storage_at + self.ext4.bytes) + 33 * SECTOR, 4096)
-        self.taken = self.system[1] + self.ext4.taken + (sum(n for _, n in self.exfat.used) * self.exfat.cluster if self.films else 0)
+        own = self.storage[1] if self.locked else self.ext4.bytes
+        self.need = up((self.films_at + self.films[2] if self.films else self.storage_at + own) + 33 * SECTOR, 4096)
+        self.taken = self.system[1] + (own if self.locked else self.ext4.taken) + (sum(n for _, n in self.exfat.used) * self.exfat.cluster if self.films else 0)
         self.pieces, self.patches = [], []
         if size is not None:
             self._make(size, in_pc, ids)
@@ -10642,7 +10757,7 @@ class MovePlan:
         read, end = self.read, (size - 33 * SECTOR) // 4096 * 4096
         self.size, self.in_pc = size, in_pc
         boot = read(self.system[0], SECTOR)
-        old_fs = str(uuid.UUID(bytes=bytes(read(self.storage[0] + 1024, 1024)[0x68:0x78])))
+        old_fs = luks_uuid(read(self.storage[0], SECTOR)) or str(uuid.UUID(bytes=bytes(read(self.storage[0] + 1024, 1024)[0x68:0x78])))
         self.ids = ids or MoveIds(_u32(boot, 39), old_fs)
         new = renewal(read, self.system, self.storage, self.ids.serial, self.ids.storage_fs)
         if new.why or new.why_storage or not new.storage:
@@ -10674,7 +10789,31 @@ class MovePlan:
             raise Stop(system_fault())
         self.pieces += pieces_for(self.start, self.system[0], edit.used(), [], self.system[1])
         self.patches += [(self.start + at, value) for at, value in first.items()] + [(self.start + at, x) for at, x in edit.patches()]
-        # the storage: what is in use of it, with another UUID and without the secret of the drive that is read
+        # the storage, with another UUID: every byte of an encrypted one, since only LibreELEC Hades knows what is in use of it (it makes its file
+        # system as large as the partition once it opens it)
+        self.secret = []
+        if self.locked:
+            self.pieces += pieces_for(self.storage_at, self.storage[0], [(0, self.storage[1])], [])
+        else:
+            self._files()
+        self.patches += [(self.storage_at + at, value) for at, _, value in new.storage]
+        if self.films:
+            own, over = self.exfat.moved(self.films_at, end - self.films_at, self.ids.films_serial, self.films_at, self.films[1])
+            self.pieces, self.patches = self.pieces + own, self.patches + over
+        self.storage_bytes = (self.films_at if self.films else end) - self.storage_at
+        self.grows = not self.locked and self.storage_bytes - self.ext4.bytes >= MIB
+        entries = gpt_entry(ESP_TYPE if in_pc else DATA_TYPE, self.ids.system, self.start, self.system[1], 'system', LEGACY_BOOT) + \
+            gpt_entry(LINUX_TYPE, self.ids.storage, self.storage_at, self.storage_bytes, 'storage', GROW if self.grows else 0) + \
+            (gpt_entry(DATA_TYPE, self.ids.films, self.films_at, end - self.films_at, FILMS_NAME) if self.films else b'')
+        self.head, self.tail, self.tail_at = gpt_whole(size, self.ids.disk, entries, read(0, 440) if self.alone else b'')
+        self.bytes = sum(n for _, n, _ in self.pieces)
+        # what has to be the same when it was all read: nobody wrote on the drive meanwhile
+        first = self.storage[0] + (0 if self.locked else 1024)
+        self.still = [(0, read(0, 34 * SECTOR)), (self.system[0], read(self.system[0], self.fat.data_at)), (first, read(first, 1024))] + \
+            ([(self.films[1] + at, x) for at, x in self.exfat.still()] if self.films else [])
+
+    def _files(self):
+        '''The storage: what is in use of it, without the secret of the drive that is read.'''
         try:
             self.ext4.look()
         except (ValueError, struct.error) as e:
@@ -10686,28 +10825,13 @@ class MovePlan:
             self.secret = [tuple(r) for r in self.ext4.find(DRIVE_PATH, DRIVE_FILE)]
             blank = runs_of(blank + self.secret)
         except ValueError as e:
-            self.secret = []
             log(f'move: no secret of the drive to leave: {e}')
         self.pieces += pieces_for(self.storage_at, self.storage[0], runs_without(self.ext4.used, blank), blank)
-        self.patches += [(self.storage_at + at, value) for at, _, value in new.storage]
-        if self.films:
-            own, over = self.exfat.moved(self.films_at, end - self.films_at, self.ids.films_serial, self.films_at, self.films[1])
-            self.pieces, self.patches = self.pieces + own, self.patches + over
-        self.storage_bytes = (self.films_at if self.films else end) - self.storage_at
-        self.grows = self.storage_bytes - self.ext4.bytes >= MIB
-        entries = gpt_entry(ESP_TYPE if in_pc else DATA_TYPE, self.ids.system, self.start, self.system[1], 'system', LEGACY_BOOT) + \
-            gpt_entry(LINUX_TYPE, self.ids.storage, self.storage_at, self.storage_bytes, 'storage', GROW if self.grows else 0) + \
-            (gpt_entry(DATA_TYPE, self.ids.films, self.films_at, end - self.films_at, FILMS_NAME) if self.films else b'')
-        self.head, self.tail, self.tail_at = gpt_whole(size, self.ids.disk, entries, read(0, 440) if self.alone else b'')
-        self.bytes = sum(n for _, n, _ in self.pieces)
-        # what has to be the same when it was all read: nobody wrote on the drive meanwhile
-        self.still = [(0, read(0, 34 * SECTOR)), (self.system[0], read(self.system[0], self.fat.data_at)),
-                      (self.storage[0] + 1024, read(self.storage[0] + 1024, 1024))] + \
-            ([(self.films[1] + at, x) for at, x in self.exfat.still()] if self.films else [])
 
     def summary(self):
         '''What it is, for the log.'''
-        return (f'system {self.system[1]} bytes to {self.start}, storage {self.ext4.bytes} of {self.storage_bytes} to {self.storage_at}' +
+        return (f'system {self.system[1]} bytes to {self.start}, storage {f"encrypted, {self.storage[1]}" if self.locked else self.ext4.bytes} of '
+                f'{self.storage_bytes} to {self.storage_at}' +
                 (f', films {self.films[2]} to {self.films_at}' if self.films else '') +
                 f'; {self.bytes} bytes in {len(self.pieces)} pieces; boot partition {serial_text(self.ids.serial)}, storage '
                 f'{self.ids.storage_fs}, partitions {self.ids.system} and {self.ids.storage}; ' +
@@ -10780,6 +10904,7 @@ def move_goes(plan):
     '''What goes with a LibreELEC Hades that moves, in sentences.'''
     return [F('Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).',
               human(plan.taken)),
+            stopped(T('The storage goes encrypted, as it is: on another PC, have its recovery key at hand')) if plan.locked else '',
             T('Its space for films goes too, with what is in it.') if plan.films else '',
             T('What else is on that disk stays there.') if not plan.alone else '',
             T('The drive that you move from is only read.')]
@@ -10925,6 +11050,7 @@ class Removal:
         self.partuuids = hades_partuuids(read, self.found)
         self.whole = all(p[3] in (system[2], storage[2]) or p[0] == RESERVED_TYPE for p in gpt)
         self.films = any(is_films(read, p) for p in gpt)
+        self.locked, self.copies = is_luks(read(storage[0], SECTOR)), []
         self.table = gpt_copies(read)
         if sum(1 for p in gpt if is_hades_system(read(p[1], SECTOR), p[2])) != 1:
             why = 'more than one partition of its kind'
@@ -10932,6 +11058,7 @@ class Removal:
             try:
                 fs, files = hades_marks(read, self.found)[1], SystemFiles(lambda o, n: read(system[0] + o, n), system[1])
                 why = menus_miss(files, fs) if fs else 'its storage has no ext4'
+                self.copies = header_copies(files) if self.locked else []
             except (OSError, ValueError, struct.error, IndexError) as e:
                 why = str(e)
         if why:
@@ -11050,6 +11177,13 @@ def format_exfat(d, wait=15.0):
     r = subprocess.run([program, part.path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     log(f'remove: {program} {part.path}: {r.returncode}' + (f': {r.stdout.strip()[-300:]}' if r.returncode else ''))
     return r.returncode == 0
+
+
+def forget_keys(fd, at, n, copies=()):
+    '''The start of an encrypted storage (open at fd, n bytes from at) once it is in no partition table, and the copies of its header
+    [(fd, first byte, how many)]: with its keys, which are there, goes all that could open it.'''
+    log(f'remove: the storage is encrypted: its keys are overwritten, with {len(copies)} pieces of the copies of its header')
+    Overwrite(min(OVERWRITE_LAST, n) + sum(x[2] for x in copies)).rest(fd, at, n, list(copies))
 
 
 def forget_storage(efi, partuuid):
@@ -11321,6 +11455,8 @@ def remove_whole(d, r, keep, over=None):
             over.whole(fd, d.size, *r.found[1][:2], new_table)
         else:
             new_table()
+            if r.locked:
+                forget_keys(fd, *r.found[1][:2], [(fd, r.found[0][0] + at, k) for at, k in r.copies])
     finally:
         os.close(fd)
     reread(d.path)
@@ -11357,6 +11493,8 @@ def remove_two(d, r, gone, look, over=None):
             take_out(fd, r.table, [p.number for p in gone])
             if over:
                 over.rest(storage, 0, r.found[1][1], [(system, 0, r.found[0][1])])
+            elif r.locked:
+                forget_keys(storage, 0, r.found[1][1], [(system, *x) for x in r.copies])
             udev_waits(fd)
             for h in held:
                 os.close(h)
@@ -13852,10 +13990,7 @@ def names_broken(text, room, wide):
 def looks_hades(d):
     '''Whether the disk d looks like one with LibreELEC Hades, by what any program can read of it: which card gets its mark. (The
     half that works on it looks at the disk itself.)'''
-    for p, after in zip(d.partitions, d.partitions[1:]):
-        if p.label == HADES_LABEL and p.fstype == 'vfat' and p.size >= 512 << 20 and after.fstype == 'ext4':
-            return True
-    return False
+    return any(hades_pair(p, after) for p, after in zip(d.partitions, d.partitions[1:]))
 
 
 def system_is_dark():
@@ -18493,7 +18628,7 @@ def selftest_inside(t):
             _write(os.path.join(udev, 'b' + dev), ''.join(f'E:{k}={v}\n' for k, v in props.items()))
         devs[name] = dev
 
-    def disk(name, n, kind='virtio9', serial_file='', props=None, parts=()):
+    def disk(name, n, kind='virtio9', serial_file='', props=None, parts=(), long=1 << 20):
         base = os.path.join(sysr, 'block', name)
         os.makedirs(os.path.join(base, 'holders'))
         node(base, name, f'250:{n * 16}', props)
@@ -18503,7 +18638,7 @@ def selftest_inside(t):
         for k, (fstype, label, holders) in enumerate(parts, 1):
             pbase = os.path.join(base, f'{name}{k}')
             os.makedirs(os.path.join(pbase, 'holders'))
-            for f, v in (('partition', str(k)), ('start', str(2048 * k)), ('size', '2048')):
+            for f, v in (('partition', str(k)), ('start', str(2048 + (k - 1) * long // SECTOR)), ('size', str(long // SECTOR))):
                 _write(os.path.join(pbase, f), v + '\n')
             for h in holders:
                 _write(os.path.join(pbase, 'holders', h), '')
@@ -18523,6 +18658,11 @@ def selftest_inside(t):
     # (the size of the sectors of a disk: 512, 4096 (4Kn), and 512 of 4096 inside (512e))
     disk('vdk', 11, props=known, serial_file='VDK00011', parts=(('ext4', '', ()),))
     disk('vdl', 12, props=known, serial_file='VDL00012', parts=(('ext4', '', ()),))
+    # (a LibreELEC Hades whose storage a person encrypted; one where that is not after its system partition; one that this system opened)
+    large = dict(props=known, long=600 << 20)
+    disk('vdm', 13, serial_file='VDM00013', parts=(('vfat', HADES_LABEL, ()), ('crypto_LUKS', '', ())), **large)
+    disk('vdn', 14, serial_file='VDN00014', parts=(('vfat', HADES_LABEL, ()), ('ext4', '', ()), ('crypto_LUKS', '', ())), **large)
+    disk('vdo', 15, serial_file='VDO00015', parts=(('vfat', HADES_LABEL, ()), ('crypto_LUKS', '', ('dm-3',))), **large)
     for name, logical, physical in (('vdi', '512', '512'), ('vdk', '4096', '4096'), ('vdl', '512', '4096')):
         q = os.path.join(sysr, 'block', name, 'queue')
         os.makedirs(q)
@@ -18553,7 +18693,7 @@ def selftest_inside(t):
     vdi = disks['vdi']
     t.check('a PC of its own is read: its disks, but what is built on them (dm-3); a virtio disk with its serial number from '
             'the folder of the disk, its partitions with their file systems and labels from udev',
-            sorted(disks) == ['sde', 'vda', 'vdb', 'vdc', 'vdd', 'vdf', 'vdg', 'vdh', 'vdi', 'vdj', 'vdk', 'vdl'] and
+            sorted(disks) == ['sde', 'vda', 'vdb', 'vdc', 'vdd', 'vdf', 'vdg', 'vdh', 'vdi', 'vdj', 'vdk', 'vdl', 'vdm', 'vdn', 'vdo'] and
             vdi.serial == 'QM00042' and vdi.transport == 'virtio' and vdi.known and
             [(x.fstype, x.label) for x in vdi.partitions] == [('ntfs', 'Old data'), ('ext4', '')] and
             disks['sde'].transport == 'usb' and disks['sde'].serial == 'USB0005')
@@ -18575,6 +18715,10 @@ def selftest_inside(t):
             'BitLocker) is not written', disks['vdg'].members == [('/dev/vdg1', 'linux_raid_member')] and
             p['vdg'] is not None and all(is_member(x) for x in ('LVM2_member', 'zfs_member', 'isw_raid_member',
                                                                  'crypto_LUKS', 'BitLocker')) and not is_member('ext4'))
+    t.check('... but a LibreELEC Hades whose own storage is encrypted is one like any other: written, and taken off; not with another encrypted '
+            'partition on that disk, nor while this system has it open', p['vdm'] is None and looks_hades(disks['vdm']) and
+            removal_problem(disks['vdm']) is None and p['vdn'] is not None and 'LUKS' in p['vdn'] and p['vdo'] is not None and
+            'dm-3' in p['vdo'] and removal_problem(disks['vdo']) is not None)
     t.check('a disk inside the PC whose serial number cannot be read, or that udev has no record of, is not written',
             p['vdh'] is not None and p['vdj'] is not None and disks['vdj'].serial == 'VDJ00010')
     t.check('a disk whose sectors are of 4096 bytes (4Kn) is not written nor updated, with the size said; one whose sectors '
@@ -19087,7 +19231,7 @@ def selftest(folder):
                  selftest_source, selftest_download, selftest_diag, selftest_ids, selftest_copies, selftest_log, selftest_language,
                  selftest_reasons, selftest_secure_boot, selftest_drive_secret, selftest_sb_write, selftest_inside,
                  selftest_same_drive, selftest_inside_write, selftest_forget, selftest_boot_next, selftest_this_pc, selftest_check, selftest_diagnostics, selftest_repair, selftest_remove, selftest_overwrite, selftest_half,
-                 selftest_answers, selftest_settings_copy, selftest_films, selftest_move, selftest_phone_key, selftest_menu, selftest_window):
+                 selftest_answers, selftest_settings_copy, selftest_films, selftest_move, selftest_locked, selftest_phone_key, selftest_menu, selftest_window):
         try:
             part(t)
         except Exception as e:
@@ -21233,7 +21377,26 @@ MOVE_TEST_DRIVE = (
 MOVE_TEST_DIGESTS = {'usb': '85f44faf3ba8ea0fbdfb867b23d0c00bcbca01a709afc14ded25db3641e0047f',
                      'inside': '04c24c609d7ed1c2df81fe15ceeec52cb566c9235b2612fc57b77468e492b35a',
                      'same': '754746f95e271c1c133993af788788b169c468416c338a902f6696565870c700',
-                     'plain': 'd384679a8a407562d7bd5124df947d4b1b48d8c4b71233473e08ce244f623361'}
+                     'plain': 'd384679a8a407562d7bd5124df947d4b1b48d8c4b71233473e08ce244f623361',
+                     'encrypted': '17584e75c8c79abc9a6cf8f0e05bd5da8c6d37e20059b18c6240caaf09485059',
+                     'encrypted, inside': '42c0430e6ef582662a86cb0cc56fa3cf5f7561a5ca637611994908f6ce5c5c30'}
+LOCKED_TEST_HEAD = (
+    'H4sIAAAAAAAC/+3YTWwUZRjA8S1wwQ80oBgTuQwmJHSXzsy+O2whQEpL2G4LZPtB1xJsht233a/O7O47tGxL40ESjfFCghfRiwejJCoxMSYYi5qQYOTgQROj'
+    'FxOjCdFgD0RJVPSd0tIFQgDDxfj/HTb7Pu/X8zyzc9newZ7+M7ORZZFQS2TR8sg9UgXXTji3n1/x6cFzB997q3Xlrqdboo2t/a2/vjJ7rHLiwvZ1G786NrP2'
+    'wuzPJ80f5den1660ex9e/8LV75/a1H8qdXjuueiJdVfXPN9iLYjZWkzE4/FYUggRSzSJ/A9dmsu+vt1p+emTA7b3rrfqh5UX51a8tHrjl8+u+fjDN375OxYB'
+    'AAAAAECbNsqyoSp+oIwt04YZfgSNqjS2GJXDZWUb0XB+RBWndMgRUcMdvWmJpZeooF6sSn2CME0zahRcVdCz1/4SMGb0prp0m7bV3Um9yR8dVTLQQytumZvD'
+    'm67dYtiJpCmSeiy9XL1RDYq+p6OuVLEjgYpVK27Rc8RNielLyvnm1KqH9Dg89MZkokYxkHU3PFOna82nq9xKmMZ4ppGulRLpjkIpH88cyTZS6TavJ5vyk37N'
+    'yif7vM1Z1TbkqZrs3mbMzOgbA78sw2Om9Xclx8ald2sX5ytorlZY7SJuiqVy8w3PHS/mwtQmRoJJ6ZZ10Lxz+UrmAr++0AFhtjthSvnimFS3ZnG9G0sP+4Be'
+    'cLA574XAXferMNQtWqfc9qrlprq7B4ZFIZV2dvfsS030mhkvYZcKolMND4qhPrHNWMxM73OqA/v798lSpjOf7spksgNt7a01v2Ov5Uzs6uuqBzvLqcEuZ9Ku'
+    'lveEfY4aOd8bLY6F1ZSU7y0UbDiWEGZTRYtxYTpxO27rnbzcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwH3W3zPYe2Y2smx+0HI9vPxez1EF1044t59f5n07fumhx48OrfrggR35DccnO9bXT2bsuWeOz/7x'
+    '5KPnPzqzqbz37HDX8u9adrzzfubwa5FTjz14vBa53P/I53898fvpK9aCmK3FRDwejyWFELFEk3/dhJb/7vOrb/hz8uKLL6/KfTNy7uypL957devyzy4fXW39'
+    'duXN88l1b5/mFw4AAAAACE0bZdlQFT9QxpZpwww/gkZVGluMyuGyso1oOD+iilM65Iio4Y7etMTSS1RQL1alPkGYphk1Cq4q6NlrfwkYM3pTXbpN2+rupN7k'
+    'j44qGeihFbfMzeFN124x7ETSFEk9ll6u3qgGRd/TUVeq2JFAxaoVt+g54qbE9CXlfHNq1UN6HB56YzJRoxjIuhueqdO15tNVbiVMYzzTSNdKiXRHoZSPZ45k'
+    'G6l0m9eTTflJv2blk33e5qxqG/JUTXZvM2Zm9I2BX5bhMdP6u5Jj49K7tYvzFTRXK6x2ETfFUrn5hueOF3NhahMjwaR0yzpo3rl8JXOBX1/ogDDbnTClfHFM'
+    'qluzuN6NpYd9QC842Jz3QuCu+1UY6hatU2571XJT3d0Dw6KQSju7e/alJnrNjJewSwXRqYYHxVCf2GYsZqb3OdWB/f37ZCnTmU93ZTLZgbb21prfsddyJnb1'
+    'ddWDneXUYJczaVfLe8I+R42c740Wx8JqSsr3Fgo2HEsIs6mixbgwnbgdt/VOXm4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgPvsHT3/fOQAAAgA=')
 FILMS_TEST_DIGESTS = ['ff816daaee4599516ba2e792ea6ed3cd6909ba9ef011ceecf97edd8a5a95d267',
                       '8af75107347a6a505a8461538972497a4ee69c8dfb044e932315d91546a7bd63',
                       '3a381baab19d23b9f1a52685e6c63d64cc2614d02177c34480a0547e632b9d09',
@@ -21241,8 +21404,8 @@ FILMS_TEST_DIGESTS = ['ff816daaee4599516ba2e792ea6ed3cd6909ba9ef011ceecf97edd8a5
 
 # (a made-up drive with a space for films, MOVE_TEST_DRIVE, and what each move of it gives: mk-move-vectors.py writes them, also for the
 # installer for Windows, which has to give the same)
-MOVE_TESTS = {'usb': (300 * MIB + 7 * SECTOR, False, False), 'inside': (60 * MIB, True, False), 'same': (29 * MIB, False, False),
-              'plain': (64 * MIB, True, True)}
+MOVE_TESTS = {'usb': (300 * MIB + 7 * SECTOR, False, False, False), 'inside': (60 * MIB, True, False, False), 'same': (29 * MIB, False, False, False),
+              'plain': (64 * MIB, True, True, False), 'encrypted': (80 * MIB, False, False, True), 'encrypted, inside': (60 * MIB, True, True, True)}
 
 
 def move_test_ids():
@@ -21253,8 +21416,9 @@ def move_test_ids():
     return ids
 
 
-def move_test_drive(data, no_films=False):
-    '''(read(offset, length), find_hades) of the drive of the tests; no_films: another program changed the type of its third partition.'''
+def move_test_drive(data, no_films=False, locked=False):
+    '''(read(offset, length), find_hades) of the drive of the tests; no_films: another program changed the type of its third partition; locked:
+    its storage is encrypted (LOCKED_TEST_HEAD is its start, and the rest of it is what it was: only its key would tell it from that).'''
     data, whole, o = gzip.decompress(data), {}, 0
     while o < len(data):
         first, n = struct.unpack_from('<II', data, o)
@@ -21273,6 +21437,9 @@ def move_test_drive(data, no_films=False):
         table[SECTOR + 16:SECTOR + 20] = bytes(4)
         struct.pack_into('<I', table, SECTOR + 16, binascii.crc32(table[SECTOR:SECTOR + 92]))
         whole.update((k, bytes(table[k * SECTOR:(k + 1) * SECTOR])) for k in range(34))
+    if locked:
+        head = gzip.decompress(base64.b64decode(LOCKED_TEST_HEAD))
+        whole.update((4 * MIB // SECTOR + k, head[k * SECTOR:(k + 1) * SECTOR]) for k in range(len(head) // SECTOR))
     return read, ((MIB, 3 * MIB, 1), (4 * MIB, 20 * MIB, 2))
 
 
@@ -21442,8 +21609,8 @@ def selftest_move(t):
     '''LibreELEC Hades to another disk.'''
     folder = t.fresh('move')
     path = os.path.join(folder, 'to.img')
-    for name, (size, in_pc, no_films) in MOVE_TESTS.items():
-        read, found = move_test_drive(base64.b64decode(MOVE_TEST_DRIVE), no_films)
+    for name, (size, in_pc, no_films, locked) in MOVE_TESTS.items():
+        read, found = move_test_drive(base64.b64decode(MOVE_TEST_DRIVE), no_films, locked)
         t.check(f'move: {name}: the same bytes as the installer for Windows, read back',
                 move_test_digest(read, found, size, in_pc, path) == MOVE_TEST_DIGESTS[name])
     menus = _menus('11111111-2222-4333-8444-555555555555')
@@ -21562,6 +21729,223 @@ def selftest_move(t):
     small = plan(size=20 * MIB)[0]
     t.check('move: a disk that is too small says how much it takes', isinstance(small, str) and small.startswith('It is too small'))
     shutil.rmtree(folder)
+
+
+def _locked(fs, change=None):
+    '''The start of an encrypted storage with that UUID; change: what is done to it first (the sums of its headers are put right).'''
+    data = bytearray(gzip.decompress(base64.b64decode(LOCKED_TEST_HEAD)))
+    if change:
+        change(data)
+        for at in (0, 65536):
+            data[at + 448:at + 512] = bytes(64)
+            data[at + 448:at + 480] = hashlib.sha256(data[at:at + 65536]).digest()
+        return data
+    for at, _, new in luks_with_uuid(lambda o, n: bytes(data[o:o + n]), fs):
+        data[at:at + len(new)] = new
+    return data
+
+
+def selftest_locked(t):
+    '''A LibreELEC Hades whose storage a person encrypted: what each command makes of it, and one that is being encrypted.'''
+    d, other = t.fresh('locked'), '99999999-8888-4777-8666-555555555555'
+    old = bytes(_locked('11111111-2222-4333-8444-555555555555'))
+    new = bytes(_locked(other))
+    where = [at for at in range(len(old)) if old[at] != new[at]]
+    t.check('encrypted: a LUKS2 of cryptsetup is known, with its UUID; another UUID changes it in its two headers, and their sums, and nothing else',
+            is_luks(old) and luks_uuid(old[:SECTOR]) == '11111111-2222-4333-8444-555555555555' and luks_uuid(new[:SECTOR]) == other and
+            luks_uuid(b'SKUL'.join([b'', b'\xba\xbe' + new[6:SECTOR]])) is None and
+            all(168 <= at % 65536 < 204 or 448 <= at % 65536 < 480 for at in where) and {at // 65536 for at in where} == {0, 1})
+    half = LUKS_MAGIC + b'\0\2' + bytes(504)
+    t.check('... one whose first block is still to be written is known, without a UUID; an ext4, zeros and nothing are none', is_luks(half) and
+            luks_uuid(half) is None and not any(is_luks(x) or luks_uuid(x) for x in (bytes(SECTOR), b'', b'LUKS', b'\xeb\x3c\x90')))
+
+    def bad(*at, whole=None):
+        x = whole or bytearray(old)
+        for o in at:
+            x[o] ^= 1
+        return _stops_value(luks_with_uuid, lambda o, n: bytes(x[o:o + n]), other)
+
+    def being(x):
+        at = x.index(b'"config"')
+        x[at - 40:at - 40 + 16] = b'online-reencrypt'
+
+    t.check('... a header that is damaged, either of the two, one that says another size, one with two UUIDs and one that is being converted get no other',
+            all('went on' != x for x in (bad(5000), bad(65536 + 5000), bad(12), bad(65536 + 168))) and bad() == 'went on' and
+            'being converted' in bad(whole=_locked('', being)))
+
+    def made(name, change=None):
+        def do(tree, storage):
+            storage[:128 << 10] = _locked(str(uuid.UUID(bytes=bytes(storage[1024 + 0x68:1024 + 0x78]))))
+            if change:
+                change(tree, storage)
+        return _Made(os.path.join(d, name), do)
+
+    copies = {'hades-crypt.header': os.urandom(70000), 'hades-crypt.out.new': os.urandom(4096)}
+    one = made('one', lambda tree, _: tree.update(copies))
+    before = file_sha256(one.path)
+    c = _checked(one)
+    t.check('check: an encrypted storage is not one that could not be read; the boot menus name it, and nothing is to be repaired',
+            'Encrypted' in c.settings.text and not c.broken and not c.start.broken)
+    wrong = _Made(os.path.join(d, 'wrong'), lambda tree, storage: storage.__setitem__(slice(0, 128 << 10), _locked(other)))
+    t.check('... and menus that name another storage are told', _checked(wrong).start.broken)
+    _, read = disk_reader(one.path)
+    t.check('its UUID is the one by which it is told from another drive', hades_marks(read, one.found)[1] == one.fs)
+
+    # the commands, on a file in the place of the drive
+    g, disk = globals(), _Listed(one.path)
+    p = Part('sdz2', 2, one.found[1][0], one.found[1][1], '')
+    p.path, q = one.path, Part('sdz1', 1, one.found[0][0], one.found[0][1], '')
+    disk.partitions, disk.keep, disk.system, disk.readonly, disk.sector = [q, p], [], [], False, SECTOR
+    keeps = {n: g[n] for n in ('list_disks', 'choose_disk', 'show_disk', 'need_root', 'drive_to_read', 'free_part', 'vouch', 'vouch_text', 'only_reads')}
+    said = {}
+
+    class Vouched:
+        bad, signed, withdrawn, size = False, True, False, 5
+
+        def proof_for_update(self):
+            return None
+
+    try:
+        g.update(list_disks=lambda *_: [disk], choose_disk=lambda *_: disk, show_disk=lambda *_: None, need_root=lambda *_: None, free_part=lambda *_: None,
+                 drive_to_read=lambda _: (disk, one.found), vouch=lambda *_, **__: Vouched(), vouch_text=lambda _: [])
+        _write(os.path.join(d, 'x.tar'), b'x')
+        for name, command, args in (('update', command_update, {'file': os.path.join(d, 'x.tar')}), ('copy', command_copy_settings,
+                                                                                                    {'folder': d, 'without_password': True})):
+            try:
+                said[name] = _run(command, args)[0]
+            except Exception as e:  # pylint: disable=broad-except
+                said[name] = f'it went on: {e!r}'
+    finally:
+        g.update(keeps)
+    t.check('update: it says that Hades updates itself, and copies nothing', 'encrypted' in str(said['update']) and 'inside Hades' in str(said['update']) and
+            'Nothing was copied' in str(said['update']))
+    t.check('the copy of the settings: it says where Hades makes one', 'encrypted' in str(said['copy']) and 'Create System' in str(said['copy']))
+    t.check('... and the drive is as it was', file_sha256(one.path) == before and not [n for n in os.listdir(d) if n.endswith('.gz')])
+    kept = g['sb_disk_cert']
+    try:
+        g['sb_disk_cert'] = lambda *_: b'cert'
+        store = os.path.join(d, 'store')
+        _write(store, bytes(_locked(other)))
+        why = _stops(sb_check_update, read, *one.found, store)
+    finally:
+        g['sb_disk_cert'] = kept
+    t.check('Secure Boot: a repair or an update says that the key is in an encrypted storage, not that there is none', 'encrypted' in why and
+            'signs with that key' in why)
+
+    # a conversion under way
+    def says(text, *names):
+        def do(tree, storage):
+            tree.update({n: text for n in names})
+        return do
+
+    ways = {'encrypting': (says(b'on yes\ndo encrypt\nstep 3\n', 'hades-crypt', 'hades-crypt.2'), True), 'one copy': (says(b'do decrypt\n', 'hades-crypt.2'), True),
+            'at rest': (says(b'on yes\n', 'hades-crypt', 'hades-crypt.2'), False), 'a word like it': (says(b'on yes\nundo x\n', 'hades-crypt'), False),
+            'only what is to be written': (says(b'x', 'hades-crypt.list'), True), 'only the header': (says(b'x', 'hades-crypt.out'), True),
+            'a list that is over': (lambda tree, _: tree.update({'hades-crypt': b'on yes\n', 'hades-crypt.list': b'x'}), False)}
+    wrong = []
+    for name, (change, want) in ways.items():
+        x = made('way', change)
+        _, r = disk_reader(x.path)
+        files = SystemFiles(lambda o, n: r(x.found[0][0] + o, n), x.found[0][1])
+        moved = _stops(MovePlan, r, x.found)
+        if crypt_working(files) != want or (let_it_finish() == moved) != want:
+            wrong.append(name)
+    t.check('one that Hades is encrypting, or whose encryption it takes off, is told, and it does not move' + ''.join(': ' + w for w in wrong), not wrong)
+    body = _source_of(command_repair)
+    t.check('... nor is its system partition written again', 0 < body.find('crypt_working(files)') < body.find('sb_check_update(') < body.find('ask_word('))
+    t.check('a repair keeps what the person chose about it', ('hades-crypt', 'hades-crypt.2') in CHOSEN)
+
+    # to another disk
+    drive = base64.b64decode(MOVE_TEST_DRIVE)
+    size, in_pc, no_films, _ = MOVE_TESTS['encrypted, inside']
+    read, found = move_test_drive(drive, no_films, True)
+    path = os.path.join(d, 'to.img')
+    move_test_digest(read, found, size, in_pc, path)
+    fd, there = disk_reader(path)
+    gpt = read_gpt(there)
+    first, got = read(4 * MIB, 20 * MIB), there(gpt[1][1], 20 * MIB)
+    differs = {at // 4096 for at in range(0, len(got), 4096) if first[at:at + 4096] != got[at:at + 4096]}
+    ids = move_test_ids()
+    files = SystemFiles(lambda o, n: there(gpt[0][1] + o, n), gpt[0][2])
+    t.check('move: every byte of an encrypted storage goes, as it is, with another UUID in its two headers, that the menus name; its partition is '
+            'larger, and is not one that Hades grows without opening it', differs == {0, 16} and luks_uuid(got) == ids.storage_fs and
+            menus_miss(files, ids.storage_fs) == '' and gpt[1][2] > 20 * MIB and not _u32(there(2 * SECTOR + 128 + 48, 8), 0) and
+            not struct.unpack('<Q', there(2 * SECTOR + 128 + 48, 8))[0] & GROW)
+    os.close(fd)
+    need = MovePlan(read, found).need
+    small = _stops(MovePlan, read, found, need - 4096, in_pc, ids)
+    t.check('... to a disk where all of its partition fits, and to no smaller one', small.startswith('It is too small') and
+            _stops(MovePlan, read, found, need, in_pc, ids) == 'went on' and need == 24 * MIB + up(33 * SECTOR, 4096))
+    goes = move_goes(MovePlan(read, found))
+    t.check('... and it says that another PC asks for its recovery key', any('recovery key' in x for x in goes) and
+            not any('recovery key' in x for x in move_goes(MovePlan(*move_test_drive(drive)))))
+    data = bytearray(read(0, 29 * MIB))
+    data[4 * MIB + 6000] ^= 1
+    t.check('... one whose header is damaged does not go', 'has a fault' in _stops(MovePlan, lambda o, n: bytes(data[o:o + n]), found))
+    data[4 * MIB:4 * MIB + 4096] = half.ljust(4096, b'\0')
+    t.check('... nor one that is only begun', _stops(MovePlan, lambda o, n: bytes(data[o:o + n]), found) == let_it_finish())
+
+    # taken off a drive: its keys go
+    seen = _stops(Removal, disk_reader(one.path)[1]) == 'went on'
+    r = Removal(disk_reader(one.path)[1]) if seen else None
+    t.check('remove: it is seen as one Hades', seen and r.locked and r.whole)
+    if not seen:
+        shutil.rmtree(d)
+        return
+    keeps, last = {n: g[n] for n in ('unmount_all', 'open_confirmed', 'reread', 'format_exfat', 'inside', 'OVERWRITE_LAST')}, 1 << 20
+    try:
+        g.update(unmount_all=lambda _: None, open_confirmed=lambda x, *_: os.open(x.path, os.O_RDWR), reread=lambda _: None, inside=lambda _: True,
+                 OVERWRITE_LAST=last)
+        disk.size = one.size
+        was, there = bytes(there_bytes(one.path, *one.found[1][:2])), [(one.found[0][0] + at, k) for at, k in r.copies]
+        held = b''.join(there_bytes(one.path, *x) for x in there)
+        remove_whole(disk, r, ())
+        gone = [there_bytes(one.path, *x) for x in there]
+        now = bytes(there_bytes(one.path, *one.found[1][:2]))
+        plain = _Made(os.path.join(d, 'plain'))
+        disk.path, disk.size = plain.path, plain.size
+        same = bytes(there_bytes(plain.path, *plain.found[1][:2]))
+        remove_whole(disk, Removal(disk_reader(plain.path)[1]), ())
+        same = same == bytes(there_bytes(plain.path, *plain.found[1][:2]))
+    finally:
+        g.update(keeps)
+    t.check('... and its keys, at its start, are written over with noise though nobody asked for more; what a storage that is not encrypted held is not',
+            not is_luks(now) and all(was[k:k + 4096] != now[k:k + 4096] and now[k:k + 4096].count(0) < 400 for k in range(0, last, 4096)) and
+            now[last:] == was[last:] and same)
+    t.check('... and so are the copies of its header on the boot partition, which have them too', all(x in held for x in copies.values()) and
+            all(x[k:k + 4096].count(0) < 400 and x[k:k + 4096] not in held for x in gone for k in range(0, len(x), 4096)))
+    body = _source_of(remove_two)
+    t.check('... also where its partitions go from a disk with others: once they are out of the table, and before they are let go of',
+            0 < body.find('take_out(fd') < body.find('forget_keys(storage, 0, r.found[1][1], [(system, *x) for x in r.copies])') < body.find('os.close(h)'))
+    shutil.rmtree(d)
+
+
+def there_bytes(path, at, n):
+    with open(path, 'rb') as f:
+        f.seek(at)
+        return f.read(n)
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for x in iter(lambda: f.read(CHUNK), b''):
+            h.update(x)
+    return h.digest()
+
+
+def _source_of(function):
+    with open(os.path.abspath(__file__), encoding='utf-8') as f:
+        return f.read().split(f'\ndef {function.__name__}(', 1)[1].split('\ndef ', 1)[0]
+
+
+def _stops_value(f, *args):
+    '''What a ValueError of f says; 'went on' without one.'''
+    try:
+        f(*args)
+        return 'went on'
+    except ValueError as e:
+        return str(e)
 
 
 def _made_disk(name, model, size, transport, parts=(), running=()):
@@ -22436,6 +22820,7 @@ TEXTS = {
         'Drives of this PC:': 'Unidades de este PC:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Cada unidad conserva LibreELEC Hades y todo lo que tiene: solo ha cambiado la lista de este PC. Para usar una unidad para otra cosa, formatéala con las herramientas de este sistema.',
         'Empty it all': 'Vaciar todo',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': 'Cifrados: solo Hades los abre, al arrancar. Desde aquí no se tocan.',
         'entry “{0}” of the boot menu of the PC': 'entrada «{0}» del menú de arranque del PC',
         'ERASE': 'BORRAR',
         'Erase and install': 'Borrar e instalar',
@@ -22576,6 +22961,7 @@ TEXTS = {
         'Looking at what it saved...': 'Mirando lo que guardó...',
         'Make another code': 'Hacer otro código',
         'Make the code': 'Hacer el código',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'Haz la copia en Hades: los ajustes de LibreELEC, Sistema, Crear copia de seguridad del sistema y Kodi.',
         'Missing or cut short: {0}.': 'Falta o está incompleto: {0}.',
         'MMC card': 'tarjeta MMC',
         'More options': 'Más opciones',
@@ -22603,6 +22989,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada firmado que el sistema lea nombra este archivo: en su próximo arranque LibreELEC Hades pregunta en su pantalla antes de instalarlo, y con Secure Boot no lo instala.',
         'Nothing was copied: the system would install one of those in place of this one.': 'No se copió nada: el sistema instalaría uno de esos en lugar de este.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'No se ha enviado nada. Ningún filtro es perfecto: mira los archivos antes de dárselos a nadie.',
+        'Nothing was touched.': 'No se ha tocado nada.',
         'Now, try it': 'Ahora, pruébalo',
         'Number (Enter: leave):': 'Número (Intro: salir):',
         'Number of the drive (Enter: cancel):': 'Número de la unidad (Intro: cancelar):',
@@ -22813,9 +23200,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': 'El espacio para películas de esa unidad no se dejó en orden: ábrelo en este PC, expúlsalo como hace este sistema y vuelve. Si pide comprobarlo, déjale.',
         'The start menu of the drive could not be put right: it still names another drive.': 'No se pudo corregir el menú de arranque de la unidad: sigue nombrando otra unidad.',
         'The start menu of this drive names another drive. The update puts that right.': 'El menú de arranque de esta unidad nombra otra unidad. La actualización lo corrige.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': 'El almacenamiento va cifrado, tal como está: en otro PC, ten a mano su clave de recuperación',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'El almacenamiento de LibreELEC Hades de la unidad tiene {0} libres, y la actualización necesita {1} (el archivo y sitio para que el sistema lo desempaquete). Arranca LibreELEC Hades una vez desde esta unidad si nunca ha arrancado (su primer arranque hace el almacenamiento tan grande como la unidad), o libera espacio en él.',
         'The storage of that drive has a fault: Hades checks it as it starts.': 'El almacenamiento de esa unidad tiene un fallo: Hades lo comprueba al arrancar.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': 'El almacenamiento de ese Hades se está cifrando, o se le está quitando el cifrado. Arranca Hades con esta unidad, déjalo terminar, apágalo desde su menú y vuelve.',
+        'The storage of this drive is encrypted': 'El almacenamiento de esta unidad está cifrado',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'El almacenamiento de este Hades todavía no tiene su hueco para la clave. Arranca Hades una vez con esta versión, apágalo y vuelve a actualizar con Secure Boot. No se ha cambiado nada.',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': 'El almacenamiento de este Hades está cifrado, y dentro está su clave de Secure Boot: este programa no puede leerla. Actualiza desde dentro de Hades, que firma con esa clave. No se ha cambiado nada.',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': 'El almacenamiento de este Hades está cifrado, y solo Hades lo abre: este programa no puede dejar ahí la actualización. Actualiza desde dentro de Hades. No se ha copiado nada.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'El almacenamiento de este Hades no se apagó limpiamente: arranca Hades, apágalo y vuelve a actualizar. No se ha cambiado nada.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'El sistema aún no muestra las particiones de LibreELEC Hades de esta unidad: desconéctala y vuelve a conectarla.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Primero hay que arreglar el sistema de esa unidad: usa «{0}» con ella y vuelve.',
@@ -23118,6 +23510,7 @@ TEXTS = {
         'Drives of this PC:': 'Laufwerke dieses PCs:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Jedes Laufwerk behält LibreELEC Hades und alles darauf: Nur die Liste dieses PCs wurde geändert. Um ein Laufwerk für etwas anderes zu verwenden, formatieren Sie es mit den Werkzeugen dieses Systems.',
         'Empty it all': 'Alles leeren',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': 'Verschlüsselt: Nur Hades öffnet sie, beim Start. Von hier aus werden sie nicht angetastet.',
         'entry “{0}” of the boot menu of the PC': 'Eintrag „{0}“ des Bootmenüs des PCs',
         'ERASE': 'LÖSCHEN',
         'Erase and install': 'Löschen und installieren',
@@ -23258,6 +23651,7 @@ TEXTS = {
         'Looking at what it saved...': 'Es wird nachgesehen, was gespeichert wurde...',
         'Make another code': 'Neuen Code erstellen',
         'Make the code': 'Code erstellen',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'Erstellen Sie die Kopie in Hades: die Einstellungen von LibreELEC, System, System- und Kodi-Datensicherung erstellen.',
         'Missing or cut short: {0}.': 'Fehlt oder ist unvollständig: {0}.',
         'MMC card': 'MMC-Karte',
         'More options': 'Weitere Optionen',
@@ -23285,6 +23679,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nichts Signiertes, das das System liest, nennt diese Datei: Beim nächsten Start fragt LibreELEC Hades auf seinem Bildschirm nach, bevor es sie installiert, und mit Secure Boot installiert es sie nicht.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Es wurde nichts kopiert: Das System würde eine davon anstelle dieser installieren.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Es wurde nichts gesendet. Kein Filter ist perfekt: Sehen Sie sich die Dateien an, bevor Sie sie jemandem geben.',
+        'Nothing was touched.': 'Es wurde nichts verändert.',
         'Now, try it': 'Jetzt ausprobieren',
         'Number (Enter: leave):': 'Nummer (Eingabetaste: beenden):',
         'Number of the drive (Enter: cancel):': 'Nummer des Laufwerks (Eingabetaste: abbrechen):',
@@ -23495,9 +23890,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': 'Der Platz für Filme dieses Laufwerks wurde nicht ordentlich hinterlassen: Öffnen Sie ihn auf diesem PC, werfen Sie ihn aus, wie dieses System es tut, und kommen Sie zurück. Wenn eine Prüfung angeboten wird, lassen Sie sie zu.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Das Startmenü des Laufwerks konnte nicht berichtigt werden: Es nennt weiterhin ein anderes Laufwerk.',
         'The start menu of this drive names another drive. The update puts that right.': 'Das Startmenü dieses Laufwerks nennt ein anderes Laufwerk. Das Update berichtigt das.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': 'Der Speicher zieht verschlüsselt um, so wie er ist: Halten Sie an einem anderen PC seinen Wiederherstellungsschlüssel bereit',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Der Speicher von LibreELEC Hades auf dem Laufwerk hat {0} frei, und das Update benötigt {1} (die Datei und Platz, damit das System sie entpacken kann). Starten Sie LibreELEC Hades einmal auf diesem Laufwerk, falls es noch nie gestartet wurde (beim ersten Start wird der Speicher so groß wie das Laufwerk), oder geben Sie darin etwas Platz frei.',
         'The storage of that drive has a fault: Hades checks it as it starts.': 'Der Speicher dieses Laufwerks hat einen Fehler: Hades prüft ihn beim Start.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': 'Der Speicher dieses Hades wird gerade verschlüsselt, oder seine Verschlüsselung wird entfernt. Starten Sie Hades mit diesem Laufwerk, lassen Sie es fertig werden, schalten Sie es über sein Menü aus und kommen Sie zurück.',
+        'The storage of this drive is encrypted': 'Der Speicher dieses Laufwerks ist verschlüsselt',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'Der Speicher dieses Hades hat noch keinen Schlüsselplatz. Starten Sie Hades einmal mit dieser Version, fahren Sie es herunter und kommen Sie zurück, um mit Secure Boot zu aktualisieren. Es wurde nichts geändert.',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': 'Der Speicher dieses Hades ist verschlüsselt, und sein Secure-Boot-Schlüssel liegt darin: Dieses Programm kann ihn nicht lesen. Aktualisieren Sie in Hades selbst, das mit diesem Schlüssel signiert. Es wurde nichts geändert.',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': 'Der Speicher dieses Hades ist verschlüsselt, und nur Hades öffnet ihn: Dieses Programm kann das Update dort nicht ablegen. Aktualisieren Sie in Hades selbst. Es wurde nichts kopiert.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Der Speicher dieses Hades wurde nicht sauber heruntergefahren: Starten Sie Hades, fahren Sie es herunter und aktualisieren Sie erneut. Es wurde nichts geändert.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Das System zeigt die Partitionen von LibreELEC Hades auf diesem Laufwerk noch nicht an: Ziehen Sie es ab und stecken Sie es erneut an.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Zuerst muss das System dieses Laufwerks in Ordnung gebracht werden: Verwenden Sie „{0}“ damit und kommen Sie zurück.',
@@ -23800,6 +24200,7 @@ TEXTS = {
         'Drives of this PC:': 'Lecteurs de ce PC\xa0:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': "Chaque lecteur conserve LibreELEC Hades et tout ce qu'il contient\xa0: seule la liste de ce PC a changé. Pour utiliser un lecteur à autre chose, formatez-le avec les outils de ce système.",
         'Empty it all': 'Tout vider',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': "Chiffrés : seul Hades les ouvre, à son démarrage. D'ici, ils ne sont pas touchés.",
         'entry “{0}” of the boot menu of the PC': 'entrée «\xa0{0}\xa0» du menu de démarrage du PC',
         'ERASE': 'EFFACER',
         'Erase and install': 'Effacer et installer',
@@ -23940,6 +24341,7 @@ TEXTS = {
         'Looking at what it saved...': "Lecture de ce qu'il a enregistré...",
         'Make another code': 'Créer un autre code',
         'Make the code': 'Créer le code',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'Faites la copie dans Hades : les réglages de LibreELEC, Système, Créer une sauvegarde du système et de Kodi.',
         'Missing or cut short: {0}.': 'Absent ou incomplet : {0}.',
         'MMC card': 'Carte MMC',
         'More options': "Plus d'options",
@@ -23967,6 +24369,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': "Aucune signature lue par le système ne nomme ce fichier\xa0: à son prochain démarrage, LibreELEC Hades pose la question à l'écran avant de l'installer, et avec Secure Boot il ne l'installe pas.",
         'Nothing was copied: the system would install one of those in place of this one.': "Rien n'a été copié\xa0: le système installerait l'une d'elles à la place de ce fichier.",
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': "Rien n'a été envoyé. Aucun filtre n'est parfait : regardez les fichiers avant de les donner à quelqu'un.",
+        'Nothing was touched.': "Rien n'a été modifié.",
         'Now, try it': 'Maintenant, essayez-le',
         'Number (Enter: leave):': 'Numéro (Entrée : quitter) :',
         'Number of the drive (Enter: cancel):': 'Numéro du lecteur (Entrée\xa0: annuler)\xa0:',
@@ -24177,9 +24580,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': "L'espace pour les films de ce lecteur n'a pas été laissé en ordre : ouvrez-le sur ce PC, éjectez-le comme le fait ce système, puis revenez. S'il propose de le vérifier, acceptez.",
         'The start menu of the drive could not be put right: it still names another drive.': "Le menu de démarrage du disque n'a pas pu être corrigé : il désigne toujours un autre disque.",
         'The start menu of this drive names another drive. The update puts that right.': 'Le menu de démarrage de ce disque désigne un autre disque. La mise à jour corrige cela.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': 'Le stockage part chiffré, tel quel : sur un autre PC, ayez sa clé de récupération sous la main',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': "Le stockage de LibreELEC Hades sur le lecteur a {0} de libre, et la mise à jour en demande {1} (le fichier, et de la place pour que le système le décompresse). Démarrez une fois LibreELEC Hades sur ce lecteur s'il n'a jamais démarré (son premier démarrage agrandit le stockage à la taille du lecteur), ou libérez de l'espace dedans.",
         'The storage of that drive has a fault: Hades checks it as it starts.': 'Le stockage de ce lecteur a un défaut : Hades le vérifie au démarrage.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': "Le stockage de ce Hades est en cours de chiffrement, ou son chiffrement est en train d'être retiré. Démarrez Hades avec ce lecteur, laissez-le terminer, éteignez-le depuis son menu et revenez.",
+        'The storage of this drive is encrypted': 'Le stockage de ce lecteur est chiffré',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': "Le stockage de ce Hades n'a pas encore son emplacement de clé. Démarrez Hades une fois avec cette version, éteignez-le, puis revenez mettre à jour avec Secure Boot. Rien n'a été modifié.",
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': "Le stockage de ce Hades est chiffré, et sa clé Secure Boot s'y trouve : ce programme ne peut pas la lire. Mettez à jour depuis Hades, qui signe avec cette clé. Rien n'a été modifié.",
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': "Le stockage de ce Hades est chiffré, et seul Hades l'ouvre : ce programme ne peut pas y déposer la mise à jour. Mettez à jour depuis Hades. Rien n'a été copié.",
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "Le stockage de ce Hades n'a pas été arrêté proprement\xa0: démarrez Hades, éteignez-le, puis mettez à jour de nouveau. Rien n'a été modifié.",
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': "Le système n'affiche pas encore les partitions de LibreELEC Hades sur ce lecteur\xa0: débranchez-le puis rebranchez-le.",
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': "Le système de ce lecteur doit d'abord être remis en ordre : utilisez « {0} » avec lui, puis revenez.",
@@ -24482,6 +24890,7 @@ TEXTS = {
         'Drives of this PC:': 'Unità di questo PC:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': "Ogni unità conserva LibreELEC Hades e tutto ciò che contiene: è cambiato solo l'elenco di questo PC. Per usare un'unità per altro, formattala con gli strumenti di questo sistema.",
         'Empty it all': 'Svuota tutto',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': 'Cifrate: solo Hades le apre, quando si avvia. Da qui non si toccano.',
         'entry “{0}” of the boot menu of the PC': 'voce «{0}» del menu di avvio del PC',
         'ERASE': 'CANCELLA',
         'Erase and install': 'Cancella e installa',
@@ -24622,6 +25031,7 @@ TEXTS = {
         'Looking at what it saved...': 'Lettura di ciò che ha salvato...',
         'Make another code': 'Crea un altro codice',
         'Make the code': 'Crea il codice',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'Fai la copia in Hades: le impostazioni di LibreELEC, Sistema, Crea un backup del sistema e di Kodi.',
         'Missing or cut short: {0}.': 'Manca o è incompleto: {0}.',
         'MMC card': 'Scheda MMC',
         'More options': 'Altre opzioni',
@@ -24649,6 +25059,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nulla di firmato che il sistema legga nomina questo file: al prossimo avvio LibreELEC Hades lo chiede sullo schermo prima di installarlo, e con Secure Boot non lo installa.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Non è stato copiato nulla: il sistema installerebbe uno di quelli al posto di questo.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Non è stato inviato niente. Nessun filtro è perfetto: guarda i file prima di darli a qualcuno.',
+        'Nothing was touched.': 'Non è stato toccato nulla.',
         'Now, try it': 'Ora provalo',
         'Number (Enter: leave):': 'Numero (Invio: esci):',
         'Number of the drive (Enter: cancel):': "Numero dell'unità (Invio: annulla):",
@@ -24859,9 +25270,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': "Lo spazio per i film di quell'unità non è stato lasciato in ordine: aprilo su questo PC, espellilo come fa questo sistema e torna qui. Se chiede di controllarlo, lasciaglielo fare.",
         'The start menu of the drive could not be put right: it still names another drive.': "Non è stato possibile correggere il menu di avvio dell'unità: indica ancora un'altra unità.",
         'The start menu of this drive names another drive. The update puts that right.': "Il menu di avvio di questa unità indica un'altra unità. L'aggiornamento lo corregge.",
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': "La memoria si sposta cifrata, così com'è: su un altro PC, tieni a portata di mano la sua chiave di recupero",
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': "L'archivio di LibreELEC Hades sull'unità ha {0} liberi e l'aggiornamento ne richiede {1} (il file, e lo spazio perché il sistema lo decomprima). Avvia LibreELEC Hades una volta su questa unità se non è mai partito (il primo avvio rende l'archivio grande quanto l'unità), oppure libera dello spazio al suo interno.",
         'The storage of that drive has a fault: Hades checks it as it starts.': "La memoria di quell'unità ha un difetto: Hades la controlla all'avvio.",
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': "La memoria di quell'Hades è in corso di cifratura, oppure le si sta togliendo la cifratura. Avvia Hades con questa unità, lascialo finire, spegnilo dal suo menu e torna qui.",
+        'The storage of this drive is encrypted': 'La memoria di questa unità è cifrata',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': "L'archivio di questo Hades non ha ancora il suo slot della chiave. Avvia Hades una volta con questa versione, spegnilo e torna ad aggiornare con Secure Boot. Non è stato modificato nulla.",
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': 'La memoria di questo Hades è cifrata, e la sua chiave di Secure Boot è lì dentro: questo programma non può leggerla. Aggiorna da dentro Hades, che firma con quella chiave. Non è stato cambiato nulla.',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': "La memoria di questo Hades è cifrata, e solo Hades la apre: questo programma non può lasciarvi l'aggiornamento. Aggiorna da dentro Hades. Non è stato copiato nulla.",
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "L'archivio di questo Hades non è stato chiuso correttamente: avvia Hades, spegnilo e aggiorna di nuovo. Non è stato modificato nulla.",
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Il sistema non mostra ancora le partizioni di LibreELEC Hades su questa unità: scollegala e ricollegala.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': "Prima va sistemato il sistema di quell'unità: usa «{0}» con essa e torna qui.",
@@ -25164,6 +25580,7 @@ TEXTS = {
         'Drives of this PC:': 'Unidades deste PC:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Cada unidade mantém o LibreELEC Hades e tudo o que há nela: só a lista deste PC mudou. Para usar uma unidade para outra coisa, formate-a com as ferramentas deste sistema.',
         'Empty it all': 'Esvaziar tudo',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': 'Criptografados: só o Hades os abre, ao iniciar. Daqui eles não são tocados.',
         'entry “{0}” of the boot menu of the PC': 'entrada "{0}" do menu de inicialização do PC',
         'ERASE': 'APAGAR',
         'Erase and install': 'Apagar e instalar',
@@ -25304,6 +25721,7 @@ TEXTS = {
         'Looking at what it saved...': 'Vendo o que ele salvou...',
         'Make another code': 'Criar outro código',
         'Make the code': 'Criar o código',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'Faça a cópia no Hades: as configurações do LibreELEC, Sistema, Criar Backup do Sistema e Kodi.',
         'Missing or cut short: {0}.': 'Falta ou está incompleto: {0}.',
         'MMC card': 'Cartão MMC',
         'More options': 'Mais opções',
@@ -25331,6 +25749,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada assinado que o sistema leia cita este arquivo: na próxima inicialização, o LibreELEC Hades pergunta na tela antes de instalá-lo e, com o Secure Boot, não o instala.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Nada foi copiado: o sistema instalaria um desses no lugar deste.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Nada foi enviado. Nenhum filtro é perfeito: olhe os arquivos antes de dá-los a alguém.',
+        'Nothing was touched.': 'Nada foi alterado.',
         'Now, try it': 'Agora, experimente',
         'Number (Enter: leave):': 'Número (Enter: sair):',
         'Number of the drive (Enter: cancel):': 'Número da unidade (Enter: cancelar):',
@@ -25541,9 +25960,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': 'O espaço para filmes dessa unidade não foi deixado em ordem: abra-o neste PC, ejete-o como este sistema faz e volte. Se ele pedir para verificar, deixe.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Não foi possível corrigir o menu de inicialização da unidade: ele ainda indica outra unidade.',
         'The start menu of this drive names another drive. The update puts that right.': 'O menu de inicialização desta unidade indica outra unidade. A atualização corrige isso.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': 'O armazenamento vai criptografado, como está: em outro PC, tenha à mão a chave de recuperação dele',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'O armazenamento do LibreELEC Hades na unidade tem {0} livres, e a atualização precisa de {1} (o arquivo e espaço para o sistema descompactá-lo). Inicie o LibreELEC Hades uma vez nesta unidade se ele nunca iniciou (a primeira inicialização deixa o armazenamento do tamanho da unidade), ou libere espaço nele.',
         'The storage of that drive has a fault: Hades checks it as it starts.': 'O armazenamento dessa unidade tem uma falha: o Hades o verifica ao iniciar.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': 'O armazenamento desse Hades está sendo criptografado, ou a criptografia dele está sendo retirada. Inicie o Hades com esta unidade, deixe-o terminar, desligue-o pelo menu dele e volte.',
+        'The storage of this drive is encrypted': 'O armazenamento desta unidade está criptografado',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'O armazenamento deste Hades ainda não tem o espaço da chave. Inicie o Hades uma vez com esta versão, desligue-o e volte para atualizar com o Secure Boot. Nada foi alterado.',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': 'O armazenamento deste Hades está criptografado, e a chave de Secure Boot dele está lá dentro: este programa não consegue lê-la. Atualize de dentro do Hades, que assina com essa chave. Nada foi alterado.',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': 'O armazenamento deste Hades está criptografado, e só o Hades o abre: este programa não consegue deixar a atualização lá. Atualize de dentro do Hades. Nada foi copiado.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'O armazenamento deste Hades não foi desligado corretamente: inicie o Hades, desligue-o e atualize de novo. Nada foi alterado.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'O sistema ainda não mostra as partições do LibreELEC Hades nesta unidade: desconecte-a e conecte-a de novo.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Primeiro é preciso consertar o sistema dessa unidade: use "{0}" com ela e volte.',
@@ -25846,6 +26270,7 @@ TEXTS = {
         'Drives of this PC:': 'Unidades deste PC:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Cada unidade mantém o LibreELEC Hades e tudo o que contém: só mudou a lista deste PC. Para usar uma unidade para outra coisa, formate-a com as ferramentas deste sistema.',
         'Empty it all': 'Esvaziar tudo',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': 'Cifrados: só o Hades os abre, ao arrancar. Daqui não são tocados.',
         'entry “{0}” of the boot menu of the PC': 'entrada "{0}" do menu de arranque do PC',
         'ERASE': 'APAGAR',
         'Erase and install': 'Apagar e instalar',
@@ -25986,6 +26411,7 @@ TEXTS = {
         'Looking at what it saved...': 'A ver o que guardou...',
         'Make another code': 'Criar outro código',
         'Make the code': 'Criar o código',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'Faça a cópia no Hades: as definições do LibreELEC, Sistema, Criar Cópia de Segurança de Sistema e Kodi.',
         'Missing or cut short: {0}.': 'Falta ou está incompleto: {0}.',
         'MMC card': 'Cartão MMC',
         'More options': 'Mais opções',
@@ -26013,6 +26439,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada assinado que o sistema leia refere este ficheiro: no próximo arranque, o LibreELEC Hades pergunta no ecrã antes de o instalar e, com o Secure Boot, não o instala.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Não foi copiado nada: o sistema instalaria uma dessas em vez desta.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Nada foi enviado. Nenhum filtro é perfeito: veja os ficheiros antes de os dar a alguém.',
+        'Nothing was touched.': 'Não foi tocado em nada.',
         'Now, try it': 'Agora, experimente',
         'Number (Enter: leave):': 'Número (Enter: sair):',
         'Number of the drive (Enter: cancel):': 'Número da unidade (Enter: cancelar):',
@@ -26223,9 +26650,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': 'O espaço para filmes dessa unidade não foi deixado em ordem: abra-o neste PC, ejete-o como este sistema faz e volte. Se pedir para o verificar, deixe.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Não foi possível corrigir o menu de arranque da unidade: ainda indica outra unidade.',
         'The start menu of this drive names another drive. The update puts that right.': 'O menu de arranque desta unidade indica outra unidade. A atualização corrige isso.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': 'O armazenamento vai cifrado, tal como está: noutro PC, tenha à mão a respetiva chave de recuperação',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'O armazenamento do LibreELEC Hades na unidade tem {0} livres, e a atualização precisa de {1} (o ficheiro e espaço para o sistema o descomprimir). Inicie o LibreELEC Hades uma vez nesta unidade, se nunca arrancou (o primeiro arranque dá ao armazenamento o tamanho da unidade), ou liberte espaço nele.',
         'The storage of that drive has a fault: Hades checks it as it starts.': 'O armazenamento dessa unidade tem uma falha: o Hades verifica-o ao arrancar.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': 'O armazenamento desse Hades está a ser cifrado, ou está a ser-lhe retirada a cifra. Arranque o Hades com esta unidade, deixe-o terminar, desligue-o a partir do menu e volte.',
+        'The storage of this drive is encrypted': 'O armazenamento desta unidade está cifrado',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'O armazenamento deste Hades ainda não tem a ranhura da chave. Inicie o Hades uma vez com esta versão, desligue-o e volte para atualizar com o Secure Boot. Não foi alterado nada.',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': 'O armazenamento deste Hades está cifrado, e a chave de Secure Boot está lá dentro: este programa não a consegue ler. Atualize a partir do Hades, que assina com essa chave. Nada foi alterado.',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': 'O armazenamento deste Hades está cifrado, e só o Hades o abre: este programa não consegue deixar lá a atualização. Atualize a partir do Hades. Nada foi copiado.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'O armazenamento deste Hades não foi encerrado corretamente: inicie o Hades, desligue-o e atualize de novo. Não foi alterado nada.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'O sistema ainda não mostra as partições do LibreELEC Hades nesta unidade: retire-a e ligue-a de novo.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Primeiro é preciso pôr em ordem o sistema dessa unidade: use "{0}" com ela e volte.',
@@ -26528,6 +26960,7 @@ TEXTS = {
         'Drives of this PC:': 'Stations van deze pc:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Elk station behoudt LibreELEC Hades en alles wat erop staat: alleen de lijst van deze pc is gewijzigd. Om een station voor iets anders te gebruiken, formatteert u het met de hulpmiddelen van dit systeem.',
         'Empty it all': 'Alles leegmaken',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': 'Versleuteld: alleen Hades opent ze, bij het starten. Vanaf hier worden ze niet aangeraakt.',
         'entry “{0}” of the boot menu of the PC': 'item “{0}” van het opstartmenu van de pc',
         'ERASE': 'WISSEN',
         'Erase and install': 'Wissen en installeren',
@@ -26668,6 +27101,7 @@ TEXTS = {
         'Looking at what it saved...': 'Er wordt gekeken wat het heeft opgeslagen...',
         'Make another code': 'Andere code maken',
         'Make the code': 'Code maken',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'Maak de kopie in Hades: de instellingen van LibreELEC, Systeem, Maak een systeem- en Kodibackup.',
         'Missing or cut short: {0}.': 'Ontbreekt of is onvolledig: {0}.',
         'MMC card': 'MMC-kaart',
         'More options': 'Meer opties',
@@ -26695,6 +27129,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Niets wat het systeem leest en dat is ondertekend, noemt dit bestand: bij de volgende start vraagt LibreELEC Hades op zijn scherm of het mag worden geïnstalleerd, en met Secure Boot installeert het dit niet.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Er is niets gekopieerd: het systeem zou een van die in plaats van deze installeren.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Er is niets verzonden. Geen filter is perfect: bekijk de bestanden voordat u ze aan iemand geeft.',
+        'Nothing was touched.': 'Er is niets aangeraakt.',
         'Now, try it': 'Probeer het nu',
         'Number (Enter: leave):': 'Nummer (Enter: afsluiten):',
         'Number of the drive (Enter: cancel):': 'Nummer van het station (Enter: annuleren):',
@@ -26905,9 +27340,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': 'De ruimte voor films van dat station is niet netjes achtergelaten: open hem op deze pc, werp hem uit zoals dit systeem dat doet, en kom terug. Als er wordt gevraagd om hem te controleren, sta dat dan toe.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Het opstartmenu van de schijf kon niet worden rechtgezet: het noemt nog steeds een andere schijf.',
         'The start menu of this drive names another drive. The update puts that right.': 'Het opstartmenu van deze schijf noemt een andere schijf. De update zet dat recht.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': 'De opslag gaat versleuteld mee, zoals die is: houd op een andere pc de herstelsleutel bij de hand',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'De opslag van LibreELEC Hades op het station heeft {0} vrij, en de update heeft {1} nodig (het bestand, en ruimte voor het systeem om het uit te pakken). Start LibreELEC Hades één keer op dit station als het nog nooit is gestart (bij de eerste start wordt de opslag zo groot als het station), of maak er wat ruimte in vrij.',
         'The storage of that drive has a fault: Hades checks it as it starts.': 'De opslag van dat station heeft een fout: Hades controleert die bij het starten.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': 'De opslag van die Hades wordt versleuteld, of de versleuteling wordt eraf gehaald. Start Hades met dit station, laat het klaar worden, zet het uit via het menu en kom terug.',
+        'The storage of this drive is encrypted': 'De opslag van dit station is versleuteld',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'De opslag van deze Hades heeft zijn sleutelsleuf nog niet. Start Hades één keer met deze versie, sluit het af en kom terug om bij te werken met Secure Boot. Er is niets gewijzigd.',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': 'De opslag van deze Hades is versleuteld en de Secure Boot-sleutel staat erin: dit programma kan die niet lezen. Werk bij vanuit Hades zelf, dat met die sleutel ondertekent. Er is niets gewijzigd.',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': 'De opslag van deze Hades is versleuteld en alleen Hades opent die: dit programma kan de update daar niet neerzetten. Werk bij vanuit Hades zelf. Er is niets gekopieerd.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'De opslag van deze Hades is niet netjes afgesloten: start Hades, sluit het af en werk opnieuw bij. Er is niets gewijzigd.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Het systeem toont de partities van LibreELEC Hades op dit station nog niet: koppel het los en sluit het opnieuw aan.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Het systeem van dat station moet eerst in orde worden gebracht: gebruik “{0}” ermee en kom terug.',
@@ -27210,6 +27650,7 @@ TEXTS = {
         'Drives of this PC:': 'Napędy tego komputera:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Każdy napęd zachowuje LibreELEC Hades i wszystko, co na nim jest: zmieniła się tylko lista tego komputera. Aby użyć napędu do czegoś innego, sformatuj go narzędziami tego systemu.',
         'Empty it all': 'Wyczyść wszystko',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': 'Zaszyfrowane: otwiera je tylko Hades, przy uruchomieniu. Stąd nie są ruszane.',
         'entry “{0}” of the boot menu of the PC': 'pozycja „{0}” menu rozruchowego komputera',
         'ERASE': 'WYMAŻ',
         'Erase and install': 'Wymaż i zainstaluj',
@@ -27350,6 +27791,7 @@ TEXTS = {
         'Looking at what it saved...': 'Sprawdzanie, co zapisał...',
         'Make another code': 'Utwórz inny kod',
         'Make the code': 'Utwórz kod',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'Zrób kopię w Hades: ustawienia LibreELEC, System, Utwórz kopię zapasową systemu i Kodi.',
         'Missing or cut short: {0}.': 'Brakuje lub jest niekompletne: {0}.',
         'MMC card': 'Karta MMC',
         'More options': 'Więcej opcji',
@@ -27377,6 +27819,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nic podpisanego, co czyta system, nie wymienia tego pliku: przy następnym uruchomieniu LibreELEC Hades zapyta na swoim ekranie, zanim go zainstaluje, a przy Secure Boot go nie zainstaluje.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Nic nie skopiowano: system zainstalowałby któryś z nich zamiast tego.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Nic nie zostało wysłane. Żaden filtr nie jest doskonały: przejrzyj pliki, zanim je komuś dasz.',
+        'Nothing was touched.': 'Niczego nie dotknięto.',
         'Now, try it': 'Teraz wypróbuj',
         'Number (Enter: leave):': 'Numer (Enter: wyjście):',
         'Number of the drive (Enter: cancel):': 'Numer napędu (Enter: anuluj):',
@@ -27587,9 +28030,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': 'Miejsce na filmy tego napędu nie zostało pozostawione w porządku: otwórz je na tym komputerze, wysuń je tak, jak robi to ten system, i wróć. Jeśli pojawi się prośba o sprawdzenie, pozwól na nie.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Nie udało się poprawić menu startowego dysku: nadal wskazuje inny dysk.',
         'The start menu of this drive names another drive. The update puts that right.': 'Menu startowe tego dysku wskazuje inny dysk. Aktualizacja to poprawi.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': 'Pamięć przenosi się zaszyfrowana, taka jaka jest: na innym komputerze miej pod ręką jej klucz odzyskiwania',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Magazyn LibreELEC Hades na napędzie ma {0} wolnego miejsca, a aktualizacja potrzebuje {1} (plik i miejsce, aby system mógł go rozpakować). Uruchom LibreELEC Hades raz na tym napędzie, jeśli nigdy nie był uruchamiany (jego pierwszy start powiększa magazyn do rozmiaru napędu), albo zwolnij w nim trochę miejsca.',
         'The storage of that drive has a fault: Hades checks it as it starts.': 'Pamięć tego napędu ma błąd: Hades sprawdza ją przy uruchamianiu.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': 'Pamięć tego Hades jest właśnie szyfrowana albo szyfrowanie jest z niej zdejmowane. Uruchom Hades z tego napędu, pozwól mu skończyć, wyłącz go z menu i wróć.',
+        'The storage of this drive is encrypted': 'Pamięć tego napędu jest zaszyfrowana',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'Magazyn tego Hades nie ma jeszcze swojego gniazda klucza. Uruchom Hades raz w tej wersji, wyłącz go i wróć, aby zaktualizować z Secure Boot. Nic nie zostało zmienione.',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': 'Pamięć tego Hades jest zaszyfrowana, a w niej jest jego klucz Secure Boot: ten program nie może go odczytać. Zaktualizuj z samego Hades, który podpisuje tym kluczem. Niczego nie zmieniono.',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': 'Pamięć tego Hades jest zaszyfrowana i otwiera ją tylko Hades: ten program nie może zostawić tam aktualizacji. Zaktualizuj z samego Hades. Niczego nie skopiowano.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Magazyn tego Hades nie został poprawnie wyłączony: uruchom Hades, wyłącz go i zaktualizuj ponownie. Nic nie zostało zmienione.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'System nie pokazuje jeszcze partycji LibreELEC Hades na tym napędzie: odłącz go i podłącz ponownie.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Najpierw trzeba naprawić system tego napędu: użyj na nim „{0}” i wróć tutaj.',
@@ -27892,6 +28340,7 @@ TEXTS = {
         'Drives of this PC:': 'Накопители этого компьютера:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Каждый накопитель сохраняет LibreELEC Hades и всё, что на нём есть: изменился только список этого компьютера. Чтобы использовать накопитель для чего-то другого, отформатируйте его средствами этой системы.',
         'Empty it all': 'Очистить всё',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': 'Зашифрованы: их открывает только Hades при запуске. Отсюда они не затрагиваются.',
         'entry “{0}” of the boot menu of the PC': 'пункт «{0}» меню загрузки компьютера',
         'ERASE': 'СТЕРЕТЬ',
         'Erase and install': 'Стереть и установить',
@@ -28032,6 +28481,7 @@ TEXTS = {
         'Looking at what it saved...': 'Просмотр сохранённого...',
         'Make another code': 'Создать другой код',
         'Make the code': 'Создать код',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'Сделайте копию в Hades: настройки LibreELEC, Система, Создать системную резервную копию (включая настройки Kodi).',
         'Missing or cut short: {0}.': 'Отсутствует или неполно: {0}.',
         'MMC card': 'Карта MMC',
         'More options': 'Другие параметры',
@@ -28059,6 +28509,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Ничто подписанное, что читает система, не называет этот файл: при следующем запуске LibreELEC Hades спросит на своём экране, прежде чем установить его, а при Secure Boot не установит его.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Ничего не скопировано: система установила бы один из них вместо этого.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Ничего не отправлено. Идеальных фильтров нет: просмотрите файлы, прежде чем кому-то их отдать.',
+        'Nothing was touched.': 'Ничего не затронуто.',
         'Now, try it': 'Теперь попробуйте',
         'Number (Enter: leave):': 'Номер (Enter: выйти):',
         'Number of the drive (Enter: cancel):': 'Номер накопителя (Enter: отмена):',
@@ -28269,9 +28720,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': 'Место для фильмов этого накопителя было оставлено не в порядке: откройте его на этом компьютере, извлеките так, как это делает эта система, и вернитесь. Если будет предложено его проверить, согласитесь.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Не удалось исправить меню запуска накопителя: оно по-прежнему указывает на другой накопитель.',
         'The start menu of this drive names another drive. The update puts that right.': 'Меню запуска этого накопителя указывает на другой накопитель. Обновление это исправит.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': 'Хранилище переносится зашифрованным, как есть: на другом ПК держите под рукой его ключ восстановления',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'В хранилище LibreELEC Hades на накопителе свободно {0}, а обновлению нужно {1} (файл и место, чтобы система могла его распаковать). Запустите LibreELEC Hades на этом накопителе один раз, если он ни разу не запускался (при первом запуске хранилище становится размером с накопитель), или освободите в нём немного места.',
         'The storage of that drive has a fault: Hades checks it as it starts.': 'В хранилище этого накопителя есть ошибка: Hades проверяет его при запуске.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': 'Хранилище этого Hades сейчас шифруется, или с него снимается шифрование. Запустите Hades с этого накопителя, дайте ему закончить, выключите его через меню и вернитесь.',
+        'The storage of this drive is encrypted': 'Хранилище этого накопителя зашифровано',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'В хранилище этого Hades ещё нет слота для ключа. Запустите Hades один раз с этой версией, выключите его и вернитесь, чтобы обновить с Secure Boot. Ничего не изменено.',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': 'Хранилище этого Hades зашифровано, и в нём находится его ключ Secure Boot: эта программа не может его прочитать. Обновите из самого Hades, который подписывает этим ключом. Ничего не изменено.',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': 'Хранилище этого Hades зашифровано, и открывает его только Hades: эта программа не может оставить там обновление. Обновите из самого Hades. Ничего не скопировано.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Хранилище этого Hades было выключено некорректно: запустите Hades, выключите его и обновите снова. Ничего не изменено.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Система ещё не показывает разделы LibreELEC Hades на этом накопителе: отключите его и подключите снова.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Сначала нужно привести в порядок систему этого накопителя: используйте с ним «{0}» и вернитесь.',
@@ -28574,6 +29030,7 @@ TEXTS = {
         'Drives of this PC:': 'Bu bilgisayarın sürücüleri:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': "Her sürücü LibreELEC Hades'i ve üzerindeki her şeyi korur: yalnızca bu bilgisayarın listesi değişti. Bir sürücüyü başka bir şey için kullanmak için onu bu sistemin araçlarıyla biçimlendirin.",
         'Empty it all': 'Hepsini boşalt',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': 'Şifreli: onları yalnızca Hades, başlarken açar. Buradan onlara dokunulmaz.',
         'entry “{0}” of the boot menu of the PC': 'bilgisayarın önyükleme menüsünün “{0}” girdisi',
         'ERASE': 'SİL',
         'Erase and install': 'Sil ve yükle',
@@ -28714,6 +29171,7 @@ TEXTS = {
         'Looking at what it saved...': 'Kaydettiklerine bakılıyor...',
         'Make another code': 'Başka bir kod oluştur',
         'Make the code': 'Kodu oluştur',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': "Kopyayı Hades'te alın: LibreELEC ayarları, Sistem, Sistem ve Kodi Yedeklemesi Oluştur.",
         'Missing or cut short: {0}.': 'Eksik ya da yarım: {0}.',
         'MMC card': 'MMC kartı',
         'More options': 'Diğer seçenekler',
@@ -28741,6 +29199,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Sistemin okuduğu imzalı hiçbir şey bu dosyayı adlandırmıyor: bir sonraki başlatmada LibreELEC Hades onu yüklemeden önce ekranında sorar ve Secure Boot ile yüklemez.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Hiçbir şey kopyalanmadı: sistem bunun yerine onlardan birini yüklerdi.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Hiçbir şey gönderilmedi. Hiçbir süzgeç kusursuz değildir: birine vermeden önce dosyalara bakın.',
+        'Nothing was touched.': 'Hiçbir şeye dokunulmadı.',
         'Now, try it': 'Şimdi deneyin',
         'Number (Enter: leave):': 'Numara (Enter: çık):',
         'Number of the drive (Enter: cancel):': 'Sürücünün numarası (Enter: iptal):',
@@ -28951,9 +29410,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': 'O sürücünün film alanı düzgün bırakılmamış: bu bilgisayarda açın, bu sistemin yaptığı gibi çıkarın ve geri gelin. Denetlemek isterse izin verin.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Sürücünün başlangıç menüsü düzeltilemedi: hâlâ başka bir sürücüyü gösteriyor.',
         'The start menu of this drive names another drive. The update puts that right.': 'Bu sürücünün başlangıç menüsü başka bir sürücüyü gösteriyor. Güncelleme bunu düzeltir.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': "Depolama alanı olduğu gibi, şifreli taşınır: başka bir PC'de kurtarma anahtarını el altında bulundurun",
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Sürücüdeki LibreELEC Hades deposunda {0} boş yer var ve güncelleme {1} gerektiriyor (dosya ve sistemin açması için yer). LibreELEC Hades hiç başlatılmadıysa bu sürücüde bir kez başlatın (ilk başlatma depoyu sürücü kadar büyük yapar) veya içinde biraz yer açın.',
         'The storage of that drive has a fault: Hades checks it as it starts.': 'O sürücünün depolama alanında bir hata var: Hades başlarken onu denetler.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': "O Hades'in depolama alanı şu anda şifreleniyor ya da şifrelemesi kaldırılıyor. Hades'i bu sürücüyle başlatın, bitirmesini bekleyin, menüsünden kapatın ve geri gelin.",
+        'The storage of this drive is encrypted': 'Bu sürücünün depolama alanı şifreli',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': "Bu Hades'in deposunda henüz anahtar yuvası yok. Hades'i bu sürümle bir kez başlatın, kapatın ve Secure Boot ile güncellemek için geri gelin. Hiçbir şey değiştirilmedi.",
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': "Bu Hades'in depolama alanı şifreli ve Secure Boot anahtarı onun içinde: bu program onu okuyamaz. O anahtarla imzalayan Hades'in içinden güncelleyin. Hiçbir şey değiştirilmedi.",
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': "Bu Hades'in depolama alanı şifreli ve onu yalnızca Hades açar: bu program güncellemeyi oraya bırakamaz. Hades'in içinden güncelleyin. Hiçbir şey kopyalanmadı.",
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "Bu Hades'in deposu düzgün kapatılmamış: Hades'i başlatın, kapatın ve yeniden güncelleyin. Hiçbir şey değiştirilmedi.",
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Sistem bu sürücüdeki LibreELEC Hades bölümlerini henüz göstermiyor: sürücüyü çıkarıp yeniden takın.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Önce o sürücünün sistemi düzeltilmeli: onunla “{0}” kullanın ve geri gelin.',
@@ -29256,6 +29720,7 @@ TEXTS = {
         'Drives of this PC:': '此电脑的驱动器：',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '每个驱动器都保留 LibreELEC Hades 及其上的所有内容：只有这台电脑的列表改变了。要把驱动器用于其他用途，请用此系统的工具将其格式化。',
         'Empty it all': '全部清空',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': '已加密：只有 Hades 在启动时才能打开它们。从这里不会触碰它们。',
         'entry “{0}” of the boot menu of the PC': '电脑引导菜单中的“{0}”项',
         'ERASE': '清除',
         'Erase and install': '清除并安装',
@@ -29396,6 +29861,7 @@ TEXTS = {
         'Looking at what it saved...': '正在查看它保存的内容…',
         'Make another code': '重新生成访问码',
         'Make the code': '生成访问码',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': '请在 Hades 中制作副本：LibreELEC 设置、系统、创建系统和 Kodi 备份。',
         'Missing or cut short: {0}.': '缺失或不完整：{0}。',
         'MMC card': 'MMC 卡',
         'More options': '更多选项',
@@ -29423,6 +29889,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': '系统读取的已签名文件中没有提到此文件：下次启动时，LibreELEC Hades 会先在屏幕上询问，然后才安装它；启用 Secure Boot 时则不会安装它。',
         'Nothing was copied: the system would install one of those in place of this one.': '未复制：系统会安装其中之一，而不是这个文件。',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': '没有发送任何内容。没有完美的过滤器：在交给他人之前，请先查看文件。',
+        'Nothing was touched.': '未改动任何内容。',
         'Now, try it': '现在来试试',
         'Number (Enter: leave):': '编号（按 Enter：退出）：',
         'Number of the drive (Enter: cancel):': '驱动器编号（按 Enter：取消）：',
@@ -29633,9 +30100,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': '该驱动器的影片空间没有妥善收尾：请在这台电脑上打开它，按本系统的方式弹出它，然后再回来。如果提示检查，请允许。',
         'The start menu of the drive could not be put right: it still names another drive.': '无法纠正驱动器的启动菜单：它仍指向另一个驱动器。',
         'The start menu of this drive names another drive. The update puts that right.': '此驱动器的启动菜单指向另一个驱动器。更新会纠正这一点。',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': '存储空间按原样以加密状态迁移：在另一台电脑上请备好它的恢复密钥',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '驱动器上 LibreELEC Hades 的存储只有 {0} 可用，而更新需要 {1}（文件本身，以及供系统解压的空间）。如果 LibreELEC Hades 从未在此驱动器上启动过，请先启动一次（首次启动会把存储扩大到驱动器的大小），或者释放其中的一些空间。',
         'The storage of that drive has a fault: Hades checks it as it starts.': '该驱动器的存储空间有错误：Hades 会在启动时检查它。',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': '该 Hades 的存储空间正在加密，或正在取消加密。用此驱动器启动 Hades，等它完成，从菜单中关机后再回来。',
+        'The storage of this drive is encrypted': '此驱动器的存储空间已加密',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': '此 Hades 的存储中还没有密钥槽。请用此版本启动一次 Hades，将其关机，然后再回来以 Secure Boot 方式更新。未做任何更改。',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': '此 Hades 的存储空间已加密，它的 Secure Boot 密钥就在其中：本程序无法读取。请在 Hades 内更新，它会用该密钥签名。未更改任何内容。',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': '此 Hades 的存储空间已加密，只有 Hades 能打开：本程序无法把更新放到那里。请在 Hades 内更新。未复制任何内容。',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '此 Hades 的存储没有被正常关闭：请启动 Hades，将其关机，然后再次更新。未做任何更改。',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': '系统尚未显示此驱动器上的 LibreELEC Hades 分区：请拔出后重新插入。',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': '需要先修好该驱动器的系统：请对它使用“{0}”，然后再回来。',
@@ -29938,6 +30410,7 @@ TEXTS = {
         'Drives of this PC:': '這台電腦的磁碟機：',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '每個磁碟機都保留 LibreELEC Hades 及其中的所有內容：只有這台電腦的清單變更了。要將磁碟機用於其他用途，請用此系統的工具將其格式化。',
         'Empty it all': '全部清空',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': '已加密：只有 Hades 在啟動時才能開啟它們。從這裡不會更動它們。',
         'entry “{0}” of the boot menu of the PC': '電腦開機選單中的「{0}」項目',
         'ERASE': '清除',
         'Erase and install': '清除並安裝',
@@ -30078,6 +30551,7 @@ TEXTS = {
         'Looking at what it saved...': '正在查看它儲存的內容…',
         'Make another code': '重新產生存取碼',
         'Make the code': '產生存取碼',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': '請在 Hades 中製作副本：LibreELEC 設定、系統、建立系統與 Kodi 備份。',
         'Missing or cut short: {0}.': '缺少或不完整：{0}。',
         'MMC card': 'MMC 卡',
         'More options': '更多選項',
@@ -30105,6 +30579,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': '系統所讀取的已簽署內容中沒有提到此檔案：下次啟動時，LibreELEC Hades 會先在畫面上詢問，才會安裝它；啟用 Secure Boot 時則不會安裝它。',
         'Nothing was copied: the system would install one of those in place of this one.': '未複製：系統會安裝其中之一，而不是這個檔案。',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': '沒有傳送任何內容。沒有完美的過濾器：在交給他人之前，請先查看檔案。',
+        'Nothing was touched.': '未變更任何內容。',
         'Now, try it': '現在來試試',
         'Number (Enter: leave):': '編號（按 Enter：離開）：',
         'Number of the drive (Enter: cancel):': '磁碟機編號（按 Enter：取消）：',
@@ -30315,9 +30790,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': '該磁碟機的影片空間沒有妥善收尾：請在這台電腦上開啟它，依本系統的方式退出它，然後再回來。如果提示檢查，請允許。',
         'The start menu of the drive could not be put right: it still names another drive.': '無法修正磁碟機的開機選單：它仍指向另一個磁碟機。',
         'The start menu of this drive names another drive. The update puts that right.': '此磁碟機的開機選單指向另一個磁碟機。更新會修正這一點。',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': '儲存空間會原樣以加密狀態移轉：在另一台電腦上請備妥它的復原金鑰',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '磁碟機上 LibreELEC Hades 的儲存空間只剩 {0} 可用，而更新需要 {1}（檔案本身，以及供系統解壓縮的空間）。如果 LibreELEC Hades 從未在此磁碟機上啟動過，請先啟動一次（第一次啟動會把儲存空間擴大到磁碟機的大小），或釋出其中的一些空間。',
         'The storage of that drive has a fault: Hades checks it as it starts.': '該磁碟機的儲存空間有錯誤：Hades 會在啟動時檢查它。',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': '該 Hades 的儲存空間正在加密，或正在取消加密。用此磁碟機啟動 Hades，等它完成，從選單中關機後再回來。',
+        'The storage of this drive is encrypted': '此磁碟機的儲存空間已加密',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': '此 Hades 的儲存空間中還沒有金鑰槽。請用此版本啟動一次 Hades，將其關機，然後再回來以 Secure Boot 方式更新。未做任何變更。',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': '此 Hades 的儲存空間已加密，它的 Secure Boot 金鑰就在其中：本程式無法讀取。請在 Hades 內更新，它會用該金鑰簽署。未變更任何內容。',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': '此 Hades 的儲存空間已加密，只有 Hades 能開啟：本程式無法把更新放到那裡。請在 Hades 內更新。未複製任何內容。',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '此 Hades 的儲存空間沒有被正常關閉：請啟動 Hades，將其關機，然後再更新一次。未做任何變更。',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': '系統尚未顯示此磁碟機上的 LibreELEC Hades 分割區：請拔除後再重新插入。',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': '需要先修好該磁碟機的系統：請對它使用「{0}」，然後再回來。',
@@ -30620,6 +31100,7 @@ TEXTS = {
         'Drives of this PC:': 'この PC のドライブ:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '各ドライブには LibreELEC Hades とその中のものがすべて残っています。変更されたのはこの PC の一覧だけです。ドライブを別の用途に使うには、このシステムのツールでフォーマットしてください。',
         'Empty it all': 'すべて空にする',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': '暗号化されています。開けるのは起動時の Hades だけです。ここから触れることはありません。',
         'entry “{0}” of the boot menu of the PC': 'PC のブートメニューの「{0}」エントリ',
         'ERASE': '消去',
         'Erase and install': '消去してインストール',
@@ -30760,6 +31241,7 @@ TEXTS = {
         'Looking at what it saved...': '保存された内容を調べています...',
         'Make another code': '新しいコードを作る',
         'Make the code': 'コードを作る',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': 'コピーは Hades で作成してください。LibreELEC の設定、システム、「システムとKodiのバックアップを作成します」の順に選びます。',
         'Missing or cut short: {0}.': '見つからないか、不完全です: {0}。',
         'MMC card': 'MMC カード',
         'More options': 'その他のオプション',
@@ -30787,6 +31269,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'システムが読み取る署名済みの内容に、このファイルの名前がありません。次回の起動時、LibreELEC Hades はインストールする前に画面で確認します。Secure Boot が有効な場合はインストールしません。',
         'Nothing was copied: the system would install one of those in place of this one.': 'コピーされませんでした。システムはこれではなく、そのうちの 1 つをインストールしてしまいます。',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': '何も送信していません。完璧なフィルターはありません。誰かに渡す前に、ファイルを確認してください。',
+        'Nothing was touched.': '何も変更されていません。',
         'Now, try it': 'さっそく試しましょう',
         'Number (Enter: leave):': '番号（Enter: 終了）:',
         'Number of the drive (Enter: cancel):': 'ドライブの番号（Enter: キャンセル）:',
@@ -30997,9 +31480,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': 'そのドライブの映画用の領域は、正しく取り外されていません。この PC で開き、このシステムの方法で取り出してから、もう一度お試しください。確認を求められたら、許可してください。',
         'The start menu of the drive could not be put right: it still names another drive.': 'ドライブの起動メニューを直せませんでした。まだ別のドライブを指しています。',
         'The start menu of this drive names another drive. The update puts that right.': 'このドライブの起動メニューは別のドライブを指しています。更新で正しく直されます。',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': 'ストレージは暗号化されたまま、そのままの状態で移ります。別の PC では回復キーを手元に用意してください',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'ドライブ上の LibreELEC Hades のストレージの空きは {0} で、更新には {1} が必要です（ファイルと、システムが展開するための領域）。一度も起動していない場合は、このドライブで LibreELEC Hades を一度起動するか（初回起動でストレージがドライブいっぱいに拡張されます）、ストレージの空きを増やしてください。',
         'The storage of that drive has a fault: Hades checks it as it starts.': 'そのドライブのストレージに異常があります。Hades は起動時に確認します。',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': 'その Hades のストレージは暗号化の途中か、暗号化を解除している途中です。このドライブで Hades を起動し、終わるまで待ち、メニューから電源を切ってから戻ってきてください。',
+        'The storage of this drive is encrypted': 'このドライブのストレージは暗号化されています',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'この Hades のストレージには、まだキースロットがありません。このバージョンで Hades を一度起動してシャットダウンし、戻ってきて Secure Boot 付きで更新してください。何も変更されていません。',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': 'この Hades のストレージは暗号化されていて、Secure Boot のキーもその中にあります。このプログラムでは読み取れません。そのキーで署名する Hades の中から更新してください。何も変更されていません。',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': 'この Hades のストレージは暗号化されていて、開けるのは Hades だけです。このプログラムは更新をそこに置けません。Hades の中から更新してください。何もコピーされていません。',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'この Hades のストレージは正常にシャットダウンされていません。Hades を起動してシャットダウンし、もう一度更新してください。何も変更されていません。',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'システムはこのドライブの LibreELEC Hades のパーティションをまだ認識していません。ドライブを取り外して、もう一度接続してください。',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': '先に、そのドライブのシステムを直す必要があります。「{0}」を使ってから、もう一度お試しください。',
@@ -31302,6 +31790,7 @@ TEXTS = {
         'Drives of this PC:': '이 PC의 드라이브:',
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '각 드라이브에는 LibreELEC Hades와 그 안의 모든 것이 그대로 남아 있습니다. 바뀐 것은 이 PC의 목록뿐입니다. 드라이브를 다른 용도로 쓰려면 이 시스템의 도구로 포맷하세요.',
         'Empty it all': '모두 비우기',
+        'Encrypted: only Hades opens them, as it starts. From here they are not touched.': '암호화되어 있습니다. Hades만 시작할 때 엽니다. 여기서는 건드리지 않습니다.',
         'entry “{0}” of the boot menu of the PC': 'PC 부팅 메뉴의 “{0}” 항목',
         'ERASE': '지우기',
         'Erase and install': '지우고 설치',
@@ -31442,6 +31931,7 @@ TEXTS = {
         'Looking at what it saved...': '저장된 내용을 살펴보는 중...',
         'Make another code': '다른 코드 만들기',
         'Make the code': '코드 만들기',
+        'Make the copy in Hades: the settings of LibreELEC, System, Create System and Kodi Backup.': '복사본은 Hades에서 만드세요: LibreELEC 설정, 시스템, 시스템과 Kodi 백업하기.',
         'Missing or cut short: {0}.': '없거나 불완전합니다: {0}.',
         'MMC card': 'MMC 카드',
         'More options': '추가 옵션',
@@ -31469,6 +31959,7 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': '시스템이 읽는 서명된 내용 중 이 파일을 언급하는 것이 없습니다. 다음에 시작할 때 LibreELEC Hades는 설치하기 전에 화면에서 묻고, Secure Boot에서는 설치하지 않습니다.',
         'Nothing was copied: the system would install one of those in place of this one.': '복사하지 않았습니다. 시스템이 이 파일 대신 그중 하나를 설치하게 됩니다.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': '아무것도 전송하지 않았습니다. 완벽한 필터는 없습니다. 다른 사람에게 주기 전에 파일을 살펴보세요.',
+        'Nothing was touched.': '아무것도 변경하지 않았습니다.',
         'Now, try it': '이제 사용해 보세요',
         'Number (Enter: leave):': '번호(Enter: 나가기):',
         'Number of the drive (Enter: cancel):': '드라이브 번호(Enter: 취소):',
@@ -31679,9 +32170,14 @@ TEXTS = {
         'The space for films of that drive was not left in order: open it on this PC, eject it as this system does, and come back. If it asks to check it, let it.': '그 드라이브의 영화 공간이 정리되지 않은 상태로 남았습니다. 이 PC에서 열고, 이 시스템의 방법으로 꺼낸 뒤 다시 오세요. 검사할지 물으면 허용하세요.',
         'The start menu of the drive could not be put right: it still names another drive.': '드라이브의 시작 메뉴를 바로잡지 못했습니다. 여전히 다른 드라이브를 가리킵니다.',
         'The start menu of this drive names another drive. The update puts that right.': '이 드라이브의 시작 메뉴가 다른 드라이브를 가리킵니다. 업데이트가 이를 바로잡습니다.',
+        'The storage goes encrypted, as it is: on another PC, have its recovery key at hand': '저장 공간은 암호화된 그대로 옮겨집니다. 다른 PC에서는 복구 키를 준비해 두세요',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '드라이브에 있는 LibreELEC Hades의 저장소에는 {0}이(가) 남아 있고, 업데이트에는 {1}이(가) 필요합니다(파일과 시스템이 압축을 풀 공간). 한 번도 시작한 적이 없다면 이 드라이브에서 LibreELEC Hades를 한 번 시작하거나(처음 시작하면 저장소가 드라이브 크기만큼 커집니다), 저장소의 공간을 확보하세요.',
         'The storage of that drive has a fault: Hades checks it as it starts.': '그 드라이브의 저장 공간에 오류가 있습니다. Hades가 시작할 때 검사합니다.',
+        'The storage of that Hades is being encrypted, or its encryption is being taken off. Start Hades with this drive, let it finish, turn it off from its menu and come back.': '그 Hades의 저장 공간이 암호화되는 중이거나 암호화가 해제되는 중입니다. 이 드라이브로 Hades를 시작하고, 끝날 때까지 기다린 다음, 메뉴에서 끄고 돌아오세요.',
+        'The storage of this drive is encrypted': '이 드라이브의 저장 공간은 암호화되어 있습니다',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': '이 Hades의 저장소에는 아직 키 슬롯이 없습니다. 이 버전으로 Hades를 한 번 시작해 종료한 다음, 돌아와서 Secure Boot로 업데이트하세요. 아무것도 변경하지 않았습니다.',
+        'The storage of this Hades is encrypted, and its Secure Boot key is in it: this program cannot read it. Update from inside Hades, which signs with that key. Nothing was changed.': '이 Hades의 저장 공간은 암호화되어 있고 Secure Boot 키가 그 안에 있어 이 프로그램은 읽을 수 없습니다. 그 키로 서명하는 Hades 안에서 업데이트하세요. 아무것도 변경하지 않았습니다.',
+        'The storage of this Hades is encrypted, and only Hades opens it: this program cannot leave the update there. Update from inside Hades. Nothing was copied.': '이 Hades의 저장 공간은 암호화되어 있고 Hades만 엽니다. 이 프로그램은 업데이트를 거기에 넣을 수 없습니다. Hades 안에서 업데이트하세요. 아무것도 복사하지 않았습니다.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '이 Hades의 저장소가 정상적으로 종료되지 않았습니다. Hades를 시작해 종료한 다음 다시 업데이트하세요. 아무것도 변경하지 않았습니다.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': '시스템이 아직 이 드라이브의 LibreELEC Hades 파티션을 표시하지 않습니다. 드라이브를 뺐다가 다시 연결하세요.',
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': '먼저 그 드라이브의 시스템을 바로잡아야 합니다. “{0}”을(를) 사용한 뒤 다시 오세요.',

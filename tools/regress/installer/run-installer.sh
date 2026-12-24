@@ -48,7 +48,8 @@
 #            copy of the settings, its password, its reading back and what a stop leaves; films-*: the space for films;
 #            move-*: Hades moved to another disk, its identifiers, its menus and what a stop leaves; overwrite-*: what it held
 #            written over as it is taken off a drive; key-*: the code for one phone, its letters, its picture, the order in
-#            which it is written, and the log)
+#            which it is written, and the log; locked-*: a storage that a person encrypted, which is not empty, damaged nor of
+#            somebody else, goes whole, and leaves no key behind as it is taken off a drive)
 #   moved    the space for films and the move to another disk, checked with programs of others (moved_test.py: sgdisk,
 #            e2fsprogs, and the exfatprogs of the system tree of REGRESS_LE_BUILD): the partition table, the file systems,
 #            every file, the menus, and the first drive as it was, between USB and a disk inside the PC, with blocks of

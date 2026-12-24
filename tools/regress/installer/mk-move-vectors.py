@@ -6,13 +6,16 @@
 # self-tests of the two installers, which have to write the same bytes from the same identifiers. Writes, in FOLDER, MoveVectors.cs
 # (tools/hades-installer) and move-vectors.txt (the lines of LibreELEC-Hades-Installer.py). Nothing in it is a secret. The file
 # system of its storage is made by mke2fs, and those of the result are checked with e2fsck and, where it is there, fsck.exfat; it also
-# needs sgdisk. The hashes are those of the installer for Linux (MovePlan); that the one for Windows gives them too is its self-test.
+# needs sgdisk. With CRYPTSETUP=<command of cryptsetup> the header of its encrypted storage is made again, with the options of hades-crypt
+# (another one each time: its key is a new one that nobody has); without it, it stays as the installer for Linux has it, and so does the whole drive with KEEP=1
+# (another mke2fs makes another one). The hashes are those of the installer for Linux (MovePlan); that the one for Windows gives them too is its self-test.
 import base64
 import gzip
 import hashlib
 import importlib.util
 import os
 import random
+import shlex
 import shutil
 import struct
 import subprocess
@@ -138,18 +141,38 @@ def packed(pieces, size):
     return bytes(whole), gzip.compress(b''.join(out), 9, mtime=0)
 
 
+def locked(inst, folder):
+    '''The start of an encrypted storage: its two headers, gzip.'''
+    if not os.environ.get('CRYPTSETUP'):
+        return base64.b64decode(inst.LOCKED_TEST_HEAD)
+    path = folder + '/locked.img'
+    with open(path, 'wb') as f:
+        f.truncate(20 * MIB)
+    with open(folder + '/locked.key', 'w') as f:
+        f.write('nothing that is secret')
+    run(*shlex.split(os.environ['CRYPTSETUP']), 'luksFormat', '-q', '--type', 'luks2', '--cipher', 'aes-xts-plain64', '--key-size', '512', '--sector-size', '4096',
+        '--luks2-metadata-size', '64k', '--luks2-keyslots-size', '3968k', '--pbkdf', 'pbkdf2', '--pbkdf-force-iterations', '1000',
+        '--uuid', '11111111-2222-4333-8444-555555555555', '--key-file', folder + '/locked.key', path)
+    with open(path, 'rb') as f:
+        return gzip.compress(f.read(128 << 10), 9, mtime=0)
+
+
 def main():
     folder = os.path.abspath(sys.argv[1])
     os.makedirs(folder, exist_ok=True)
     inst = installer()
-    whole, data = packed(*drive(inst, folder))
-    with open(folder + '/from.img', 'wb') as f:
-        f.write(whole)
-    print(run('sgdisk', '-v', '-p', folder + '/from.img'))
+    if os.environ.get('KEEP'):
+        data = base64.b64decode(inst.MOVE_TEST_DRIVE)
+    else:
+        whole, data = packed(*drive(inst, folder))
+        with open(folder + '/from.img', 'wb') as f:
+            f.write(whole)
+        print(run('sgdisk', '-v', '-p', folder + '/from.img'))
     text = base64.b64encode(data).decode()
+    inst.LOCKED_TEST_HEAD = head = base64.b64encode(locked(inst, folder)).decode()
     said = {}
-    for name, (size, inside, no_films) in inst.MOVE_TESTS.items():
-        read, found = inst.move_test_drive(data, no_films)
+    for name, (size, inside, no_films, shut) in inst.MOVE_TESTS.items():
+        read, found = inst.move_test_drive(data, no_films, shut)
         path = f'{folder}/{name}.img'
         said[name] = inst.move_test_digest(read, found, size, inside, path)
         print(name, said[name], run('sgdisk', '-v', '-p', path))
@@ -158,28 +181,40 @@ def main():
             f.seek(gpt[1][1])
             with open(folder + '/fs.img', 'wb') as g:
                 g.write(f.read(20 * MIB))
-            print(run('e2fsck', '-fn', folder + '/fs.img'))
+            if not shut:
+                print(run('e2fsck', '-fn', folder + '/fs.img'))
+            elif os.environ.get('CRYPTSETUP'):
+                print(run(*shlex.split(os.environ['CRYPTSETUP']), 'luksDump', folder + '/fs.img'))
+                # (where its key is: after the headers, that the tests have)
+                with open(folder + '/locked.img', 'rb') as a, open(folder + '/fs.img', 'r+b') as b:
+                    a.seek(128 << 10)
+                    b.seek(128 << 10)
+                    b.write(a.read((4 << 20) - (128 << 10)))
+                run(*shlex.split(os.environ['CRYPTSETUP']), 'open', '--test-passphrase', '--key-file', folder + '/locked.key', folder + '/fs.img')
             if len(gpt) > 2 and os.environ.get('FSCK_EXFAT'):
                 f.seek(gpt[2][1])
                 with open(folder + '/films.img', 'wb') as g:
                     g.write(f.read(gpt[2][2]))
                 print(run(os.environ['FSCK_EXFAT'], '-n', folder + '/films.img'))
     films_said = {x: inst.films_test_digest(*x) for x in inst.FILMS_TESTS}
-    lines = [text[i:i + 120] for i in range(0, len(text), 120)]
+    lines, heads = ([x[i:i + 120] for i in range(0, len(x), 120)] for x in (text, head))
     with open(folder + '/MoveVectors.cs', 'w', encoding='utf-8', newline='\n') as f:
         f.write('// LibreELEC Hades installer for Windows: a made-up drive of LibreELEC Hades with a space for films, and what each move of it has to give\n'
                 '// (tests only). Written by tools/regress/installer/mk-move-vectors.py from the installer for Linux; nothing in it is a secret.\n'
                 '// SPDX-License-Identifier: GPL-2.0-or-later\n\nnamespace Hades.Installer\n{\n    static class MoveVectors\n    {\n'
-                '        // name, size of the other disk, inside the PC, without the space for films, the digest of what it gets\n'
+                '        // name, size of the other disk, inside the PC, without the space for films, its storage encrypted, the digest of what it gets\n'
                 '        public static readonly object[][] Moves =\n        {\n' +
-                ',\n'.join(f'            new object[] {{ "{n}", {s}L, {str(i).lower()}, {str(w).lower()}, "{said[n]}" }}'
-                           for n, (s, i, w) in inst.MOVE_TESTS.items()) + '\n        };\n\n'
+                ',\n'.join(f'            new object[] {{ "{n}", {s}L, {str(i).lower()}, {str(w).lower()}, {str(k).lower()}, "{said[n]}" }}'
+                           for n, (s, i, w, k) in inst.MOVE_TESTS.items()) + '\n        };\n\n'
                 '        // a space for films as it is made: where it starts, its size, the digest of what it has\n'
                 '        public static readonly object[][] Films =\n        {\n' +
                 ',\n'.join(f'            new object[] {{ {a}L, {n}L, "{x}" }}' for (a, n), x in films_said.items()) + '\n        };\n\n'
+                '        // the start of its storage, when it is encrypted: the two headers of a LUKS2 of cryptsetup\n'
+                '        public const string Locked =\n            ' + ' +\n            '.join(f'"{x}"' for x in heads) + ';\n\n'
                 '        public const string Drive =\n            ' + ' +\n            '.join(f'"{x}"' for x in lines) + ';\n    }\n}\n')
     with open(folder + '/move-vectors.txt', 'w', encoding='utf-8', newline='\n') as f:
         f.write('MOVE_TEST_DRIVE = (\n' + '\n'.join(f"    '{x}'" for x in lines) + ')\n')
+        f.write('LOCKED_TEST_HEAD = (\n' + '\n'.join(f"    '{x}'" for x in heads) + ')\n')
         f.write('MOVE_TEST_DIGESTS = {' + ',\n                     '.join(f"'{n}': '{x}'" for n, x in said.items()) + '}\n')
         f.write('FILMS_TEST_DIGESTS = [' + ',\n                      '.join(f"'{x}'" for x in films_said.values()) + ']\n')
     print(len(text), 'characters')

@@ -357,6 +357,12 @@ namespace Hades.Installer
             try
             {
                 string why;
+                byte[] start = read(0, 512);
+                if (Luks.Is(start))
+                {
+                    Storage.Text = L.T("Encrypted: only Hades opens them, as it starts. From here they are not touched.");
+                    return Luks.Uuid(start);
+                }
                 Ext4 e = Ext4.Open(read, storage.Size, out why);
                 if (e == null) Log.Line("check: the storage: " + why);
                 else

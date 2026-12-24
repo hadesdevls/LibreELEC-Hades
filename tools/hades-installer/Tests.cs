@@ -2028,6 +2028,8 @@ namespace Hades.Installer
             List<string> named = MainForm.RemovalLines(twoGo, rs, rt, Operations.Removal.Partitions, "STORAGE");
             bool names = named.Count == 2 && named[0] == L.F("Partition {0}: {1}, {2}", 3, Words.Size(1L << 30), "LIBREELEC") &&
                          named[1] == L.F("Partition {0}: {1}, {2}", 4, Words.Size(64L << 30), "STORAGE (ext4)");
+            names &= MainForm.RemovalLines(twoGo, rs, rt, Operations.Removal.Partitions, Luks.Name)[1] ==
+                     L.F("Partition {0}: {1}, {2}", 4, Words.Size(64L << 30), "STORAGE (LUKS)");
             string asked;
             using (ConfirmForm c = MainForm.AskRemove(twoGo, false, named))
                 asked = c.Said;

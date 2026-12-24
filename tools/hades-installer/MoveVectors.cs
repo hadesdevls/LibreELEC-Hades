@@ -6,13 +6,15 @@ namespace Hades.Installer
 {
     static class MoveVectors
     {
-        // name, size of the other disk, inside the PC, without the space for films, the digest of what it gets
+        // name, size of the other disk, inside the PC, without the space for films, its storage encrypted, the digest of what it gets
         public static readonly object[][] Moves =
         {
-            new object[] { "usb", 314576384L, false, false, "85f44faf3ba8ea0fbdfb867b23d0c00bcbca01a709afc14ded25db3641e0047f" },
-            new object[] { "inside", 62914560L, true, false, "04c24c609d7ed1c2df81fe15ceeec52cb566c9235b2612fc57b77468e492b35a" },
-            new object[] { "same", 30408704L, false, false, "754746f95e271c1c133993af788788b169c468416c338a902f6696565870c700" },
-            new object[] { "plain", 67108864L, true, true, "d384679a8a407562d7bd5124df947d4b1b48d8c4b71233473e08ce244f623361" }
+            new object[] { "usb", 314576384L, false, false, false, "85f44faf3ba8ea0fbdfb867b23d0c00bcbca01a709afc14ded25db3641e0047f" },
+            new object[] { "inside", 62914560L, true, false, false, "04c24c609d7ed1c2df81fe15ceeec52cb566c9235b2612fc57b77468e492b35a" },
+            new object[] { "same", 30408704L, false, false, false, "754746f95e271c1c133993af788788b169c468416c338a902f6696565870c700" },
+            new object[] { "plain", 67108864L, true, true, false, "d384679a8a407562d7bd5124df947d4b1b48d8c4b71233473e08ce244f623361" },
+            new object[] { "encrypted", 83886080L, false, false, true, "17584e75c8c79abc9a6cf8f0e05bd5da8c6d37e20059b18c6240caaf09485059" },
+            new object[] { "encrypted, inside", 62914560L, true, true, true, "42c0430e6ef582662a86cb0cc56fa3cf5f7561a5ca637611994908f6ce5c5c30" }
         };
 
         // a space for films as it is made: where it starts, its size, the digest of what it has
@@ -23,6 +25,25 @@ namespace Hades.Installer
             new object[] { 17179869184L, 42949672960L, "3a381baab19d23b9f1a52685e6c63d64cc2614d02177c34480a0547e632b9d09" },
             new object[] { 68719476736L, 1928440315904L, "56f7c5e8ea18a63777d0ed1172902928343b9f96469080e64257085cad1d3095" }
         };
+
+        // the start of its storage, when it is encrypted: the two headers of a LUKS2 of cryptsetup
+        public const string Locked =
+            "H4sIAAAAAAAC/+3YTWwUZRjA8S1wwQ80oBgTuQwmJHSXzsy+O2whQEpL2G4LZPtB1xJsht233a/O7O47tGxL40ESjfFCghfRiwejJCoxMSYYi5qQYOTgQROj" +
+            "FxOjCdFgD0RJVPSd0tIFQgDDxfj/HTb7Pu/X8zyzc9newZ7+M7ORZZFQS2TR8sg9UgXXTji3n1/x6cFzB997q3Xlrqdboo2t/a2/vjJ7rHLiwvZ1G786NrP2" +
+            "wuzPJ80f5den1660ex9e/8LV75/a1H8qdXjuueiJdVfXPN9iLYjZWkzE4/FYUggRSzSJ/A9dmsu+vt1p+emTA7b3rrfqh5UX51a8tHrjl8+u+fjDN375OxYB" +
+            "AAAAAECbNsqyoSp+oIwt04YZfgSNqjS2GJXDZWUb0XB+RBWndMgRUcMdvWmJpZeooF6sSn2CME0zahRcVdCz1/4SMGb0prp0m7bV3Um9yR8dVTLQQytumZvD" +
+            "m67dYtiJpCmSeiy9XL1RDYq+p6OuVLEjgYpVK27Rc8RNielLyvnm1KqH9Dg89MZkokYxkHU3PFOna82nq9xKmMZ4ppGulRLpjkIpH88cyTZS6TavJ5vyk37N" +
+            "yif7vM1Z1TbkqZrs3mbMzOgbA78sw2Om9Xclx8ald2sX5ytorlZY7SJuiqVy8w3PHS/mwtQmRoJJ6ZZ10Lxz+UrmAr++0AFhtjthSvnimFS3ZnG9G0sP+4Be" +
+            "cLA574XAXferMNQtWqfc9qrlprq7B4ZFIZV2dvfsS030mhkvYZcKolMND4qhPrHNWMxM73OqA/v798lSpjOf7spksgNt7a01v2Ov5Uzs6uuqBzvLqcEuZ9Ku" +
+            "lveEfY4aOd8bLY6F1ZSU7y0UbDiWEGZTRYtxYTpxO27rnbzcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwH3W3zPYe2Y2smx+0HI9vPxez1EF1044t59f5n07fumhx48OrfrggR35DccnO9bXT2bsuWeOz/7x" +
+            "5KPnPzqzqbz37HDX8u9adrzzfubwa5FTjz14vBa53P/I53898fvpK9aCmK3FRDwejyWFELFEk3/dhJb/7vOrb/hz8uKLL6/KfTNy7uypL957devyzy4fXW39" +
+            "duXN88l1b5/mFw4AAAAACE0bZdlQFT9QxpZpwww/gkZVGluMyuGyso1oOD+iilM65Iio4Y7etMTSS1RQL1alPkGYphk1Cq4q6NlrfwkYM3pTXbpN2+rupN7k" +
+            "j44qGeihFbfMzeFN124x7ETSFEk9ll6u3qgGRd/TUVeq2JFAxaoVt+g54qbE9CXlfHNq1UN6HB56YzJRoxjIuhueqdO15tNVbiVMYzzTSNdKiXRHoZSPZ45k" +
+            "G6l0m9eTTflJv2blk33e5qxqG/JUTXZvM2Zm9I2BX5bhMdP6u5Jj49K7tYvzFTRXK6x2ETfFUrn5hueOF3NhahMjwaR0yzpo3rl8JXOBX1/ogDDbnTClfHFM" +
+            "qluzuN6NpYd9QC842Jz3QuCu+1UY6hatU2571XJT3d0Dw6KQSju7e/alJnrNjJewSwXRqYYHxVCf2GYsZqb3OdWB/f37ZCnTmU93ZTLZgbb21prfsddyJnb1" +
+            "ddWDneXUYJczaVfLe8I+R42c740Wx8JqSsr3Fgo2HEsIs6mixbgwnbgdt/VOXm4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgPvsHT3/fOQAAAgA=";
 
         public const string Drive =
             "H4sIAAAAAAAC/+2dB2BUVdqGz7l3hhJa6AhM7pkQkDIJHanSqzQpiopiSAaIpGAKxQIIiKgIqAiICIiIgAqKig0UULGhIip2dBERsSGCYuP+3yTXtaHuLvuv" +
