@@ -4,7 +4,7 @@
 // The section The PC: how it is, in a sentence and with what is worth a look first; its space, a report when something
 // goes wrong, the log, the update, the phones that may come in, and the first steps of a new Hades.
 import {el, set, fill, button, icon, sheet, shut, say, hide} from './dom.js';
-import {state, pull, order, clock} from './link.js';
+import {state, keyed, pull, order, clock} from './link.js';
 import {page, part, row, radio, radios, seg, note, cap, num, size, ago, every, keepFile, sure, kept, keep, list as listed, INK} from './kit.js';
 import {follow, power} from './tracks.js';
 import {levelName, levelText, tongues} from './about.js';
@@ -52,11 +52,11 @@ export function report(shell) {
       : making ? [el('p', {role: 'status', text: t('report.making')}), el('progress'), cap(t('report.goes'))]
         : one.state === 'ready' ? [el('p', {text: t('report.ready', {size: size(one.bytes), n: one.files})}), cap(t('report.out')),
           el('div', {class: 'acts'}, button({name: t('report.keep'), icon: 'save', class: 'btn on', run: () => down(one)}),
-            button({name: t('report.read'), class: 'btn', run: log}), button({name: t('report.again'), class: 'btn', run: make})),
+            !keyed && button({name: t('report.read'), class: 'btn', run: log}), button({name: t('report.again'), class: 'btn', run: make})),
               cap(t('report.nobody'))]
           : [one.state === 'failed' && note(REASONS[one.why]?.() || t('report.failed')), el('p', {text: t('report.what')}),
             button({name: t('report.make'), class: 'btn on wide', run: make}), cap(t('report.nobody')), cap(t('report.black')),
-            button({name: t('unseen'), class: 'link', run: () => {
+            shell.section() !== 'unseen' && button({name: t('unseen'), class: 'link', run: () => {
               shut();
               shell.open('unseen');
             }})]);

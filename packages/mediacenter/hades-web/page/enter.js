@@ -3,7 +3,7 @@
 //
 // Before the page: letting this phone in, with the number that both show, and what is said when it cannot be.
 import {el, button} from './dom.js';
-import {state, ask, enter, begin, isKnown, hurry} from './link.js';
+import {state, keyed, ask, enter, begin, isKnown, hurry} from './link.js';
 import {levelName, levelText} from './about.js';
 import {t} from './text.js';
 
@@ -27,17 +27,20 @@ function code() {
   return Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/') + '=='), c => c.charCodeAt(0));
 }
 
+let tried = null; // the code that this phone came with
 export function start() {
-  const secret = code();
+  const secret = tried = code();
+  // (a key is for once, and its code may be read twice: the phone that is in goes on in)
+  if (secret && keyed && isKnown())
+    return enter(() => ask(secret, ownName()));
   if (secret)
     return ask(secret, ownName());
   return isKnown() ? enter() : ask(null, ownName());
 }
-const again = () => ask(null, ownName());
+const again = () => ask(keyed ? tried : null, ownName());
 addEventListener('hashchange', () => {
-  const secret = code();
-  if (secret)
-    ask(secret, ownName());
+  if (location.hash.length > 1)
+    start();
 });
 
 const digits = text => `${text.slice(0, 3)} ${text.slice(3)}`;
@@ -46,7 +49,15 @@ export function gate() {
   const box = (title, texts, ...more) => [el('h1', {text: title}), ...texts.map(text => el('p', {text})), ...more];
   const go = (name, run, cls = 'btn on') => button({name: t(name), class: cls, run});
   const steps = () => el('ol', {class: 'steps'}, ...['how.1', 'how.2', 'how.3'].map(k => el('li', {text: t(k)})));
-  const inside = {
+  // (one that came with a key has no TV to look at: what is said is not about it)
+  const over = () => box(t('key.over'), [t('key.over.why')], tried && go('retry', again));
+  const byKey = {
+    start: () => state.lost ? box(t('lost.none'), [t('key.lost')], go('retry', hurry)) : [el('p', {class: 'sr', text: t('start')})],
+    busy: () => box(t('key'), [t('no.busy')], go('retry', again)),
+    silent: () => box(t('lost.none'), [t('key.lost')], go('retry', tried ? again : start)),
+    closed: over, no: over, unknown: over, removed: over, ended: over, left: over,
+  };
+  const inside = (keyed && byKey[state.phase] || {
     start: () => state.lost ? box(t('lost.none'), [t('lost.why')], go('retry', hurry)) : [el('p', {class: 'sr', text: t('start')})],
     asking: () => [el('p', {text: t('start')})],
     number: () => [el('p', {text: t('number.same')}), el('div', {class: 'code num', dir: 'ltr', role: 'img', text: digits(state.digits),
@@ -56,12 +67,12 @@ export function gate() {
     busy: () => box(t('wait'), [t('wait.why')], go('retry', again)),
     silent: () => box(t('lost.none'), [t('lost.why')], go('retry', start)),
     no: () => box(t('no'), [t('no.why')], go('again', again)),
-    unknown: () => box(t('unknown'), [t('unknown.why')], steps(), go('closed.ready', again), go('retry', enter, 'btn')),
+    unknown: () => box(t('unknown'), [t('unknown.why')], steps(), go('closed.ready', again), go('retry', () => enter(), 'btn')),
     removed: () => box(t('removed'), [t('removed.why')], steps(), go('closed.ready', again)),
     ended: () => box(t('ended'), [t('ended.why')], steps(), go('closed.ready', again)),
     left: () => box(t('gone'), [t('gone.why')], go('again', again, 'btn')),
     strange: () => box(t('strange'), [t('strange.why')], go('again', again, 'btn')),
-    other: () => box(t('other'), [t('other.why')], go('other.here', enter)),
-  }[state.phase]();
+    other: () => box(t('other'), [t('other.why')], go('other.here', () => enter())),
+  }[state.phase])();
   return el('main', {class: `pair ${state.phase}`, tabindex: -1}, el('span', {class: 'ecl big'}), ...inside);
 }

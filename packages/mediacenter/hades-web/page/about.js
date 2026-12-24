@@ -3,7 +3,7 @@
 //
 // This phone: what it may do here, the language of the page, the keys of a keyboard, and how to take it off the TV.
 import {el, button, icon, sheet, shut, shortcutsNow} from './dom.js';
-import {state, level, leave} from './link.js';
+import {state, keyed, level, leave} from './link.js';
 import {until} from './now.js';
 import {t, languages, language, choose} from './text.js';
 
@@ -28,8 +28,8 @@ export function tongues({rebuild}) {
 
 export function about(shell) {
   const mine = el('div', {class: 'group'},
-    el('div', {class: 'row'}, el('span', {class: 'm'}, el('b', {text: levelName(level())}), el('small', {text: levelText(level())}),
-      el('small', {text: t('about.change')}))),
+    el('div', {class: 'row'}, el('span', {class: 'm'}, el('b', {text: keyed ? t('key') : levelName(level())}),
+      el('small', {text: keyed ? t('key.may') : levelText(level())}), el('small', {text: t(keyed ? 'key.whole' : 'about.change')}))),
     el('button', {type: 'button', class: 'row', on: {click: () => tongues(shell)}}, el('span', {class: 'm'}, el('b', {text: t('language')}),
       el('small', {text: languages().find(l => l.code === language.code)?.name, dir: 'auto'})), icon('globe')));
   const keys = matchMedia('(hover: hover) and (pointer: fine)').matches && el('section', {},
@@ -43,5 +43,5 @@ export function about(shell) {
     e.currentTarget.lastChild.textContent = t('leave.sure');
   }});
   // (the list of the phones is the player's: while it does not answer nobody could take this one off it)
-  sheet(t('about'), [mine, keys, !state.rescue && el('section', {}, out)]);
+  sheet(t('about'), [mine, keys, (keyed || !state.rescue) && el('section', {}, out)]);
 }

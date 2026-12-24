@@ -4,8 +4,8 @@
 // "The TV shows nothing": what the PC knows of it, in sentences; what can be done, from the softest to the strongest, and
 // whether it is seen then; and the report. While the player does not answer this is all of the page: who answers in its
 // place (state.rescue) knows less and can do less, and what it cannot is not here.
-import {el, fill, button, icon, say, hide} from './dom.js';
-import {state, level, order, pull} from './link.js';
+import {el, set, fill, button, icon, say, hide} from './dom.js';
+import {state, keyed, level, order, pull} from './link.js';
 import {page, part, row, cap, ago, every, list, sure} from './kit.js';
 import {FORMATS} from './now.js';
 import {t, mode as written} from './text.js';
@@ -40,15 +40,19 @@ function facts(f) {
 }
 
 const STATES = {starting: n => [t('unseen.starting'), t('unseen.starting.why')], failing: n => [t('unseen.failing'), t('unseen.failing.why', {n})],
-  silent: n => [t('unseen.silent'), t('unseen.silent.why')], stopped: n => [t('unseen.stopped'), t('unseen.stopped.why')]};
+  runs: n => [t('unseen'), t('unseen.runs.why')], silent: n => [t('unseen.silent'), t('unseen.silent.why')],
+  stopped: n => [t('unseen.stopped'), t('unseen.stopped.why')]};
 
 // What was done last and is not known to be seen: it is asked for also when the player went away and came back
 let asks = false, waits = 0;
+/** Who answers in the place of the player, and what it knows. A phone that came with a key never talks to the player */
+const instead = () => state.rescue || (keyed ? {state: 'runs'} : null);
 export default function unseen(shell) {
   const title = el('h1'), lead = el('p', {class: 'lead', role: 'status'}), known = el('div', {class: 'group'}), ask = el('div', {role: 'status'});
+  const key = cap('');
   const can = el('div', {class: 'group'}), last = el('section'), more = cap(''), can2 = part(t('unseen.can'), can, more);
   const what = part(t('unseen.happens'), known, cap(t('unseen.sure')));
-  const node = page('', title, lead, ask, el('div', {class: 'two'}, what, el('div', {}, can2, last)));
+  const node = page('', title, lead, key, ask, el('div', {class: 'two'}, what, el('div', {}, can2, last)));
   let told = null;
 
   /** then: what is said of it; again: the player goes away and comes back, or the PC */
@@ -66,16 +70,17 @@ export default function unseen(shell) {
   };
   const mine = (name, help, drawn, run) => row({icon: drawn, name, help, run, go: false}).node;
   const rows = () => {
-    const rescue = !!state.rescue, l = level(), f = told || {}, clean = state.screen?.clean;
+    const rescue = !!instead(), l = level(), f = told || {}, clean = state.screen?.clean, safe = state.screen?.safe || state.rescue?.safe;
     return [
       l >= 3 && !rescue && f.seen && mine(t('unseen.last'), t('unseen.last.why', {when: ago(f.seen)}), 'undo', () => does('screenlast')),
-      l >= 3 && !state.screen?.safe && !state.rescue?.safe && mine(t('unseen.safe'), t(rescue ? 'unseen.safe.later' : 'unseen.safe.why'), 'screen',
+      (l >= 3 || keyed) && !safe && mine(t('unseen.safe'), t(rescue ? 'unseen.safe.later' : 'unseen.safe.why'), 'screen',
         () => does('safe', 1, {again: rescue})),
       !rescue && mine(t('unseen.link'), t('unseen.link.why'), 'link', () => does('screenlink')),
       // (the TV asks by itself whether the picture is seen there, and trial.js here)
       l >= 3 && !rescue && f.other && mine(t('unseen.other'), t('unseen.other.why'), 'laptop', () => does('screenother', undefined, {seen: false})),
-      (rescue || l >= 4) && mine(t('unseen.kodi'), t('unseen.kodi.why'), 'restart', () => rescue ? does('restartkodi', undefined, {again: true})
-        : sure(t('unseen.kodi'), t('power.stops'), t('power.restart'), () => does('restartkodi', undefined, {again: true}))),
+      (rescue || l >= 4) && !keyed && mine(t('unseen.kodi'), t('unseen.kodi.why'), 'restart',
+        () => rescue ? does('restartkodi', undefined, {again: true})
+          : sure(t('unseen.kodi'), t('power.stops'), t('power.restart'), () => does('restartkodi', undefined, {again: true}))),
       l >= 4 && mine(t('unseen.restart'), t('unseen.restart.why'), 'power', () => sure(t('unseen.restart'), rescue ? '' : t('power.stops'),
         t('power.restart'), () => does('restart', 1, {again: true}))),
       l >= 4 && !clean && mine(t('unseen.clean'), t('unseen.clean.why'), 'shield', () => sure(t('unseen.clean'), t('unseen.clean.what'),
@@ -93,7 +98,7 @@ export default function unseen(shell) {
   };
   const cards = () => {
     // (a question of fifteen seconds is of trial.js)
-    if (state.rescue || state.set?.trial || waits > Date.now() && state.lost)
+    if (instead() || state.set?.trial || waits > Date.now() && state.lost)
       return null;
     if (asks && level() >= 3)
       return card(t('unseen.ask'), '', button({name: t('unseen.ask.no'), class: 'btn', run: () => answer(false)}),
@@ -107,14 +112,16 @@ export default function unseen(shell) {
         run: () => does('startclean', 0, {again: true})}));
     return null;
   };
-  const opens = which => import('./pc.js').then(m => m[which]({open: () => {}}), () => say(t('part.no')));
+  const opens = which => import('./pc.js').then(m => m[which](shell), () => say(t('part.no')));
 
   function update() {
-    const {rescue} = state, [name, why] = rescue ? (STATES[rescue.state] || STATES.silent)(rescue.n || 0) : [t('unseen'), t('unseen.lead')];
+    const rescue = instead(), [name, why] = rescue ? (STATES[rescue.state] || STATES.silent)(rescue.n || 0) : [t('unseen'), t('unseen.lead')];
     fill(title, name, () => document.createTextNode(name));
     const words = rescue?.safe ? t('unseen.safe.waits') : why;
+    const lasts = rescue?.key !== undefined ? t('key.left', {n: rescue.key}) : '';
+    set(key, {text: keyed ? `${t('key.may')} ${lasts}` : '', hidden: !keyed});
     fill(lead, words, () => document.createTextNode(words));
-    const rest = level() >= 2, calm = rescue?.state === 'starting';
+    const rest = level() >= 2 || keyed, calm = rescue?.state === 'starting';
     fill(ask, [asks, !!state.set?.trial, state.screen, !!rescue, waits > Date.now(), level()], cards);
     hide(what, !rest || !told);
     if (told) {
@@ -125,15 +132,16 @@ export default function unseen(shell) {
     hide(can2, rest && calm);
     hide(can, !rest);
     fill(can, [told?.seen, told?.other, state.screen, !!rescue, rescue?.safe, level()], rows);
-    fill(more, [rest, level()], () => document.createTextNode(!rest ? t('unseen.guest') : level() < 4 ? t('unseen.more') : ''));
+    fill(more, [rest, level()], () => document.createTextNode(keyed ? t('key.whole')
+      : !rest ? t('unseen.guest') : level() < 4 ? t('unseen.more') : ''));
     hide(more, level() >= 4);
-    hide(last, level() < 4);
+    hide(last, level() < 4 && !keyed);
     fill(last, 'report', () => [el('h2', {text: t('report')}), el('div', {class: 'group'},
       row({icon: 'report', name: t('report.make'), help: t('report.short'), run: () => opens('report')}).node,
-      row({icon: 'options', name: t('log'), help: t('log.short'), run: () => opens('log')}).node)]);
+      !keyed && row({icon: 'options', name: t('log'), help: t('log.short'), run: () => opens('log')}).node)]);
   }
   async function look() {
-    if (level() < 2)
+    if (level() < 2 && !keyed)
       return;
     const came = await pull('screen');
     if (came?.displays) {

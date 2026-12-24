@@ -3,7 +3,7 @@
 //
 // The page: its sections, and where each thing goes on a phone, a tablet and a wide screen. page.css has the shapes.
 import {el, set, fill, draw, hide, button, icon, shortcut, covered, shut, say} from './dom.js';
-import {state, level, watch, hurry, picture} from './link.js';
+import {state, keyed, level, watch, hurry, picture} from './link.js';
 import {start, gate} from './enter.js';
 import {about, tongues} from './about.js';
 import {plays, plain, left} from './now.js';
@@ -19,15 +19,17 @@ import {t, computer, begin as language} from './text.js';
 const STORE = 'hades-web-section';
 const wide = matchMedia('(min-width: 1180px) and (min-height: 560px)');
 const app = document.getElementById('app');
-// (while the player does not answer there is one, for every phone that is in: what happens, and what can be done)
-const mine = () => state.rescue ? SECTIONS.filter(s => s.id === 'unseen')
+// (while the player does not answer there is one, for every phone that is in: what happens, and what can be done. For one
+// that came with a key there is no other)
+const single = () => keyed || !!state.rescue;
+const mine = () => single() ? SECTIONS.filter(s => s.id === 'unseen')
   : SECTIONS.filter(s => level() >= s.level && (!s.wide || wide.matches));
 let section = null, within, parts = [], built = '', worse = false;
-const what = () => (state.phase === 'in' ? ['in', level(), wide.matches, !!state.rescue]
+const what = () => (state.phase === 'in' ? ['in', level(), wide.matches, single()]
   : [state.phase, !!state.lost, state.digits, level(), state.me?.until, state.me?.soon]).join();
 
 const shell = {
-  section: () => section,
+  section: () => single() ? 'unseen' : section,
   open(id, arg) {
     section = id;
     within = arg;
@@ -83,9 +85,9 @@ async function build() {
     app.querySelector('[tabindex="-1"]').focus({preventScroll: true});
     return;
   }
-  if (!state.rescue && !mine().some(s => s.id === section))
+  if (!single() && !mine().some(s => s.id === section))
     section = first();
-  const alone = !!state.rescue, one = alone ? mine()[0] : mine().find(s => s.id === section);
+  const alone = single(), one = alone ? mine()[0] : mine().find(s => s.id === section);
   const docked = wide.matches && level() >= 2 && section !== 'remote' && !one.wide && !alone;
   const shown = mine().filter(s => !s.quiet), feet = shown.filter(s => !s.aside && !s.wide), aside = shown.filter(s => s.aside);
   const tab = s => button({name: t(s.name), icon: s.icon, 'data-tab': s.id, 'aria-current': s.id === section ? 'page' : null,

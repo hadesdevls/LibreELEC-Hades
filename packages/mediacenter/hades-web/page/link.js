@@ -31,6 +31,9 @@ function change(more) {
     fn(state);
 }
 export const level = () => state.me?.level || 0;
+/** This is the door of a phone that comes with a key made on another computer (hades-key-web.socket): nobody at the TV lets it in,
+ *  and all that it has is what there is for a TV that shows nothing */
+export const keyed = location.port === '8421';
 
 // ------------------------------------------------------------------------------------------- what is kept on the phone
 
@@ -128,10 +131,10 @@ function told(news) {
   const {bye, clock, in: entered, asked, ...more} = news;
   if (clock !== undefined)
     skew = performance.now() - clock;
-  if (trying && (entered || more.me)) {
+  if (trying && (entered !== undefined || more.me)) {
     keep(trying);
     trying = null;
-    more.phase = 'welcome';
+    more.phase = keyed ? 'in' : 'welcome';
     // (what this phone may do is known already; the rest comes with the session that begins now: soon)
     more.me ||= {level: entered, soon: true};
     tries = -1;
@@ -176,7 +179,7 @@ async function stay(mine) {
       if (mine !== turn)
         return;
       if (error instanceof Refused && error.why === 'unknown')
-        return change({phase: trying ? 'no' : 'unknown'});
+        return instead ? instead() : change({phase: trying ? 'no' : 'unknown'});
       if (error instanceof Strange && !state.me)
         return change({phase: 'strange'});
     }
@@ -193,10 +196,12 @@ async function stay(mine) {
   }
 }
 
-/** Comes in with the key that it has */
-export function enter() {
+let instead = null;
+/** Comes in with the key that it has; otherwise: what is done where that one is not known any more */
+export function enter(otherwise = null) {
   line?.abort();
   trying = null;
+  instead = otherwise;
   channel = new Channel(way, kept.own);
   change({phase: state.me ? 'in' : 'start'});
   return stay(++turn);
@@ -206,7 +211,7 @@ export function enter() {
 export async function ask(secret, name) {
   line?.abort();
   const mine = ++turn;
-  trying = null;
+  trying = instead = null;
   const next = new Channel(way, kept?.own || random(32));
   change({phase: 'asking', digits: '', me: null});
   try {
@@ -214,7 +219,9 @@ export async function ask(secret, name) {
     if (mine !== turn)
       return;
     channel = next;
-    change({phase: 'number', digits});
+    // (with a key there is nobody at the TV to compare it with)
+    if (!keyed)
+      change({phase: 'number', digits});
   } catch (error) {
     if (mine !== turn)
       return;
