@@ -129,6 +129,14 @@ def check_playback(skin):
 
     # Keep the complete stream selector. A shortcut is useful only where the
     # same choice is possible there, including turning subtitles off.
+    check(widget(osd, 698).findtext("visible") == "Player.PauseEnabled | Control.HasFocus(602)" and
+          widget(osd, 602).findtext("enable") == "Player.PauseEnabled", "release disabled pause")
+    check(osd.findtext("defaultcontrol") == "70046" and
+          osd.find("defaultcontrol").get("always") == "true" and
+          not widget(osd, 70046).findall("visible") and not widget(osd, 70046).findall("enable") and
+          actions(osd, "onload") == [("Player.PauseEnabled", "SetFocus(602)"),
+                                    ("!Player.PauseEnabled", "SetFocus(603)")],
+          "initial playback focus and fallback when tracks disappear")
     check(widget(osd, 70046).findtext("onclick") ==
           "SetProperty(settingsdialog_content,streamselection,home)" and
           actions(widget(osd, 70046))[-1] == (None, "ActivateWindow(1101)"), "stream selector")
