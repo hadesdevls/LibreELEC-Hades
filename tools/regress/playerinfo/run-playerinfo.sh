@@ -267,13 +267,6 @@ PY
 }
 
 # --------------------------------------------------------------------------------------------------- settings
-# The override files of the build that name settings: LibreELEC's appliance files and Kodi's linux.xml
-st_overrides() {
-  local LE
-  LE=$(cd "$HERE/../../.." && pwd)
-  echo "$LE/packages/mediacenter/kodi/config/appliance.xml $LE/packages/mediacenter/kodi/config/appliance-gbm.xml" \
-    "$LE/packages/mediacenter/kodi/config/appliance-gbm-generic.xml $1/system/settings/linux.xml"
-}
 # st_mutant <name> <file of the tree> <python: t changed> <what> [<extra override file>]: a tree of links with that file
 # changed (the change must apply); settings_layout_check.py must fail it
 st_mutant() {
@@ -285,8 +278,7 @@ st_mutant() {
     rg_item "settings-mutant-$1" FAILED "the mutant does not apply to $f: $4"; rg_rm "$M"; return
   fi
   L=$RG_W/logs/settings-mutant-$1.log
-  # shellcheck disable=SC2046
-  rg_log "$L" $RG_PY "$HERE/settings_layout_check.py" "$M" "$HERE/ref/settings-ids-1.1.txt" $(st_overrides "$M") ${5:-}
+  rg_log "$L" $RG_PY "$HERE/settings_layout_check.py" "$M" "$HERE/ref/settings-ids-1.1.txt" "${st_files[@]}" "$M/system/settings/linux.xml" "${@:5}"
   rg_item "settings-mutant-$1" "$([ "$(rg_exit "$L")" = 1 ] && grep -a -q '^SETTINGS-LAYOUT FAILED' "$L" && echo PASSED || echo FAILED)" \
     "$4: exit $(rg_exit "$L"); $(grep -a -m1 '^FAIL' "$L" | cut -c1-120)"
   rg_rm "$M"
@@ -294,8 +286,11 @@ st_mutant() {
 stage_settings() {
   setup
   local L=$RG_W/logs/settings-layout.log v X=system/settings/settings.xml
-  # shellcheck disable=SC2046
-  rg_log "$L" $RG_PY "$HERE/settings_layout_check.py" "$K" "$HERE/ref/settings-ids-1.1.txt" $(st_overrides "$K")
+  # Use the same appliance settings from the selected LibreELEC commit for the baseline and all mutations.
+  local config=packages/mediacenter/kodi/config
+  rg_le_tree "$RG_W/le-settings" "$config"/appliance{,-gbm,-gbm-generic}.xml || rg_fail "cannot read the appliance settings from $REGRESS_LE_REF"
+  local -a st_files=("$RG_W/le-settings/$config"/appliance{,-gbm,-gbm-generic}.xml)
+  rg_log "$L" $RG_PY "$HERE/settings_layout_check.py" "$K" "$HERE/ref/settings-ids-1.1.txt" "${st_files[@]}" "$K/system/settings/linux.xml"
   v=$(rg_pass "$L" '^SETTINGS-LAYOUT ALL PASSED')
   rg_item settings-layout "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok' "$L") checks ok"
   # its other direction: a setting of 1.1 gone, the setting of Kodi back where it was, a child before its parent, an

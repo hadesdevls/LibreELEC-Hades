@@ -16,14 +16,23 @@ set -u
 BBI=${1:-}; BP=${2:-}; DN=${3:-}; FN=${4:-}
 [ -x "$BBI" ] && [ -f "$BP" ] && [ -f "$DN" ] && [ -f "$FN" ] ||
   { echo "usage: $0 <busybox> <boot-picture> <kodi-display-notice> <kodi-failed-notice>"; exit 2; }
-T=$(mktemp -d); trap 'rm -rf -- "$T"' EXIT
+# Work inside the fixture so replacing /run/ cannot rewrite a path inserted for /sys/ or /dev/tty1.
+[[ $BBI = /* ]] || BBI=$PWD/$BBI
+[[ $BP = /* ]] || BP=$PWD/$BP
+[[ $DN = /* ]] || DN=$PWD/$DN
+[[ $FN = /* ]] || FN=$PWD/$FN
+work=$(mktemp -d) || exit 2
+[[ $work = /* ]] || work=$PWD/$work
+trap 'rm -rf -- "$work"' EXIT
+cd -- "$work" || exit 2
+T=.
 mkdir -p "$T/bb" "$T/flash" "$T/etc"
-for a in $($BBI --list); do ln -s "$BBI" "$T/bb/$a"; done
+for a in $("$BBI" --list); do ln -s "$BBI" "$T/bb/$a"; done
 printf 'PRETTY_NAME="LibreELEC (Hades 1.1): devel-test"\n' > "$T/etc/os-release"
 # the hades-picture of the test: "show" and "fb" answer what $T/answer-<show|fb> says, with the status of the first word
 # (answer-show: one line a call, the last one for every call after it)
 cat > "$T/bb/hades-picture" <<EOF
-#!$T/bb/sh
+#!/usr/bin/env sh
 echo "\$*" >> $T/calls
 case "\$1" in
   show) a=\$(head -n 1 $T/answer-show 2>/dev/null); [ -n "\$a" ] || a="ok kms"
@@ -55,7 +64,7 @@ system() {
     if [ "$i" -le "$1" ]; then echo connected; else echo disconnected; fi > "$T/sys/class/drm/card0-HDMI-A-$i/status"
   done
 }
-run() { local s=$1; shift; env -i PATH="$T/bb" "$@" "$T/bb/sh" "$T/$s.sh" "${ARG:-}" >> "$T/out" 2>&1; }
+run() { local s=$1; shift; env -i PATH="$PWD/bb" "$@" "$T/bb/sh" "$T/$s.sh" "${ARG:-}" >> "$T/out" 2>&1; }
 calls() { cat "$T/calls" 2>/dev/null | tr '\n' '|'; }
 at() { echo "$1.42 9.00" > "$T/uptime"; }
 fstop() { at "$1"; ARG=stop run fn SERVICE_RESULT="$2" EXIT_CODE=exited EXIT_STATUS=1; }

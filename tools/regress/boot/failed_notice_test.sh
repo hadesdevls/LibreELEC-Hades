@@ -12,16 +12,23 @@
 set -u
 BBI=${1:-}; S=${2:-}
 [ -x "$BBI" ] && [ -f "$S" ] || { echo "usage: $0 <busybox> <kodi-failed-notice>"; exit 2; }
-T=$(mktemp -d); trap 'rm -rf -- "$T"' EXIT
+# Work inside the fixture so replacing /run/ cannot rewrite a path inserted for /sys/ or /dev/tty1.
+[[ $BBI = /* ]] || BBI=$PWD/$BBI
+[[ $S = /* ]] || S=$PWD/$S
+work=$(mktemp -d) || exit 2
+[[ $work = /* ]] || work=$PWD/$work
+trap 'rm -rf -- "$work"' EXIT
+cd -- "$work" || exit 2
+T=.
 mkdir -p "$T/bb" "$T/run" "$T/flash" "$T/etc"
-for a in $($BBI --list); do ln -s "$BBI" "$T/bb/$a"; done
+for a in $("$BBI" --list); do ln -s "$BBI" "$T/bb/$a"; done
 printf 'PRETTY_NAME="LibreELEC (Hades 1.0): devel-test"\n' > "$T/etc/os-release"
 sed -e "s#^TTY=/dev/tty1#TTY=$T/tty1#" -e "s#/run/#$T/run/#g" -e "s#/proc/uptime#$T/uptime#" \
     -e "s#/etc/os-release#$T/etc/os-release#" -e "s#ls /flash #ls $T/flash #" "$S" > "$T/s.sh"
 ok=0; bad=0
 check() { if [ "$2" = "$3" ]; then ok=$((ok + 1)); echo "ok   $1"; else bad=$((bad + 1)); echo "FAIL $1"; echo "     got:  $2"; echo "     want: $3"; fi; }
 at() { echo "$1.42 9.00" > "$T/uptime"; }
-run() { env -i PATH="$T/bb" "$@" "$T/bb/sh" "$T/s.sh" "${ARG}" >> "$T/out" 2>&1; }
+run() { env -i PATH="$PWD/bb" "$@" "$T/bb/sh" "$T/s.sh" "${ARG}" >> "$T/out" 2>&1; }
 start() { at "$1"; ARG=start run; }
 stop() { at "$1"; ARG=stop run SERVICE_RESULT="$2" EXIT_CODE=exited EXIT_STATUS="$3"; }
 shown() { [ -s "$T/tty1" ] && echo yes || echo no; }

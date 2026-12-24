@@ -28,6 +28,7 @@ def check(ok, text):
 
 # ---- stand-ins for Kodi
 SETTINGS = {}
+WRITE_ATTEMPTS = []
 HIDDEN = set()
 
 
@@ -39,6 +40,7 @@ def execute_jsonrpc(request):
         if k in SETTINGS and k not in HIDDEN:
             return json.dumps({'id': 1, 'result': {'value': SETTINGS[k]}})
         return json.dumps({'id': 1, 'error': {'code': -32602}})
+    WRITE_ATTEMPTS.append(p['setting'])
     if p['setting'] in HIDDEN or p['setting'] not in SETTINGS:
         return json.dumps({'id': 1, 'error': {'code': -32602}})
     SETTINGS[p['setting']] = p['value']
@@ -277,11 +279,17 @@ try:
     # the wizard page
     WIZARD.clear()
     ui.hd.connected_displays = lambda *a: [('HDMI-A-1', fd, True)]
-    # (where no journal can be written, nothing is set: the folder of the state, /storage/.cache, is not here)
+    # Make the atomic journal replacement fail even if the caller can write to /storage.
+    blocked = os.path.join(work, 'blocked')
+    os.makedirs(hd.journal_path(blocked))
     SETTINGS.update(cur)
+    WRITE_ATTEMPTS.clear()
+    LOG.clear()
     Dialog.script = [('select', 1), ('select', 0)]
-    ui.DisplayStep().choose_kind()
-    check(SETTINGS == cur, 'without a journal on the drive nothing is changed')
+    notes = ui.DisplayStep(blocked).choose_kind()
+    check(SETTINGS == cur and not WRITE_ATTEMPTS and not notes and not Dialog.script and
+          any(level == log.ERROR for level, _ in LOG) and os.listdir(blocked) == [hd.JOURNAL_NAME] and
+          os.path.isdir(hd.journal_path(blocked)), 'without a journal on the drive nothing is changed')
     ui.DisplayStep.__init__.__defaults__ = (os.path.join(work, 'display3'),)
     w = wizard_module.display(None)
     w.do_wizard()
