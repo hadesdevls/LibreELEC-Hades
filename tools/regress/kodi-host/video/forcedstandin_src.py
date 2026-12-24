@@ -154,5 +154,25 @@ need(code.count('ReadForcedInAudioLanguage(') == 4 and code.count('EndForcedStan
      code.count('ForgetForcedStandIn()') == 3,
      'the stand-in read at the start, on hiding and on an audio change only; ended and forgotten where above only')
 
+# A forced object is evidence about the decoded stream, including a hidden
+# stand-in. The observable note must remain separate from its track flags.
+sub = read(X + 'VideoPlayerSubtitle.cpp')
+packet = body(sub, 'bool CVideoPlayerSubtitle::ProcessPacket(')
+need(ordered(packet, 'std::unique_lock lock(m_section);', 'if (m_pOverlayCodec)',
+             'return DecodePacket(pPacket);', 'AV_CODEC_ID_DVD_SUBTITLE', 'return false;'),
+     'only an object from the overlay decoder can supply the PGS observation')
+data = body(vp, 'void CVideoPlayer::ProcessSubData(')
+need(ordered(data, 'CDVDMsgDemuxerPacket packet(pPacket, drop);',
+             'm_VideoPlayerSubtitle->ProcessPacket(packet) &&',
+             'm_SelectionStreams.MarkForcedPgs(m_CurrentSubtitle)', 'std::unique_lock lock(m_content.m_section);',
+             'm_content.m_selectionStreams.MarkForcedPgs(m_CurrentSubtitle);', 'SignalSubtitleInfoChange();'),
+     'report the decoded stream, once, and update the copy under its lock')
+info = body(vp, 'void CVideoPlayer::GetSubtitleStreamInfo(')
+need(ordered(info, 'std::unique_lock lock(m_content.m_section);', 'm_content.m_selectionStreams.Get(',
+             'info.name = s.name;', 'info.flags = s.flags;', 'info.hasForcedPgs = s.hasForcedPgs;') and
+     info.count('info.flags') == 1, 'keep the stream flags and the PGS observation separate')
+need('bool hasForcedPgs{false};' in read(X + 'Interface/StreamInfo.h') and
+     'bool hasForcedPgs{false};' in vh, 'the observation starts clear in both the stream and the list entry')
+
 print('FORCEDSTANDIN-SRC %s' % ('PASSED' if not fails else 'FAILED (%d)' % len(fails)))
 sys.exit(1 if fails else 0)

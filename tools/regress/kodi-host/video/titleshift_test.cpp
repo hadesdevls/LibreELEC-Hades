@@ -770,10 +770,10 @@ int main()
   const std::string vpv = Read("xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp");
   const std::string hist = Read("xbmc/cores/VideoPlayer/PtsOffsetHistory.h");
   check(!ovh.empty() && !cont.empty() && !vpv.empty() && !hist.empty(), "the sources of the lines of a file are read");
-  check(Count(Body(vps, "void CVideoPlayerSubtitle::DecodePacket("),
+  check(Count(Body(vps, "bool CVideoPlayerSubtitle::DecodePacket("),
               "        overlay->SetSubtitleStream(m_subtitleStream);\n        if (m_fromFile)\n"
               "          overlay->ToFileTime(pPacket->m_ptsOffset);") == 1 &&
-            Count(Body(vps, "void CVideoPlayerSubtitle::DecodePacket("),
+            Count(Body(vps, "bool CVideoPlayerSubtitle::DecodePacket("),
                   "      overlay->SetSubtitleStream(m_subtitleStream);\n      // Hades: a line of a subtitle file is kept "
                   "on the file's time\n      // (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)\n      if (m_fromFile)\n"
                   "        overlay->ToFileTime(pPacket->m_ptsOffset);\n"

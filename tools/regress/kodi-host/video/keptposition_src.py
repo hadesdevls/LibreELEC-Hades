@@ -63,6 +63,9 @@ need(k is not None and k.get('type') == 'integer' and k.findtext('visible') == '
      k.findtext('default') == '0' and k.findtext('constraints/minimum') == '-10000' and
      k.findtext('constraints/maximum') == '10000' and k.get('label') is None,
      'subtitles.hadeskeptposition: hidden, nothing kept by default, at most the whole height either way')
+# Kodi rejects a setting with no control unless it is internal (CSetting::Deserialize).
+need(k is not None and k.findtext('level') == '4' and k.find('control') is None,
+     'the hidden subtitle offset must load as an internal setting')
 st = read('xbmc/settings/Settings.h')
 need('SETTING_SUBTITLES_HADESKEEPPOSITION = "subtitles.hadeskeepposition";' in st and
      'SETTING_SUBTITLES_HADESKEPTPOSITION = "subtitles.hadeskeptposition";' in st, 'Settings.h names both')
