@@ -41,7 +41,7 @@ Patch names such as `kodi-9110` or `linux-9935` are files of the version in whos
 ### Graphics and HDMI
 
 - **cinemaONE**: the change to AMD's kernel driver that sends HDMI RGB in limited range on CTA modes, part of Linux 7.3, on which two patches of Hades build (`linux-9944`, `linux-9955`).
-- **big-fella**: five changes to the HDMI and display code of the Intel and AMD kernel drivers (`linux-9932` to `linux-9936`), from [YBLOD's tree](https://github.com/dangerouslaser/libreelec-yblod/commit/3b3a983f93), with his authorship.
+- **big-fella**: five changes to the HDMI and display code of the Intel and AMD kernel drivers (`linux-9932` to `linux-9936` of `projects/Generic/patches/linux`), from [YBLOD's tree](https://github.com/dangerouslaser/libreelec-yblod/commit/3b3a983f93), with his authorship.
 - **harment**: the file that keeps chosen outputs on for their sound (`hades-keep-outputs`, `kodi-9631`), his patch, from [issue 24](https://github.com/hadesdevls/LibreELEC-Hades/issues/24).
 - **The Linux kernel developers**: the fixes that Hades takes from mainline before a release has them, and five fixes of Intel's GMBUS for Panther Lake and Wildcat Lake by Ville Syrjälä, from Intel's development tree, drm-intel-next.
 - **NVIDIA**: the [open GPU kernel modules](https://github.com/NVIDIA/open-gpu-kernel-modules), [egl-gbm](https://github.com/NVIDIA/egl-gbm) and the open parts of driver 580, compiled from their published source; and **nvidia-vaapi-driver** ([elFarto/nvidia-vaapi-driver](https://github.com/elFarto/nvidia-vaapi-driver)).
