@@ -264,6 +264,9 @@
 #                firmware with quotes and orders; which entry starts in each case, by the menus themselves; a failure at
 #                each write; the pictures for the 16 screens; internal-disks and installer-bootmenus on the same menu;
 #                each of its 12 mutations must fail
+#   grubpatches  two changes of GRUB, compiled for this computer with stand-ins for the firmware (grub_patches_test.py):
+#                the output that the boot menu is drawn on (grub-9028), on lists of outputs, and the picture that the
+#                selected entry has of its own (grub-9029); each of its 9 mutations must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -275,7 +278,7 @@
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
-#                                                              powercut bootnext bootallow systemsmenu
+#                                                              powercut bootnext bootallow systemsmenu grubpatches
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1601,5 +1604,18 @@ stage_systemsmenu() {
   rg_rm "$RG_W/systems-menu" "$T"
 }
 
+# two changes of GRUB, compiled for this computer: the output that the boot menu is drawn on (grub-9028) and the picture
+# that the selected entry has of its own (grub-9029); the sources are the ones of the build
+stage_grubpatches() {
+  local T=$RG_W/le-grubpatches L=$RG_W/logs/grub-patches.log P=packages/tools/grub/patches v src
+  src=$(ls -d "${REGRESS_LE_BUILD:-/nowhere}"/build/grub-[0-9]* 2> /dev/null | sort | tail -n 1)
+  [ -f "$src/grub-core/video/efi_gop.c" ] || { rg_item grub-patches NOT-RUN "no sources of GRUB in REGRESS_LE_BUILD"; return 0; }
+  rg_le_tree "$T" $P || { rg_item grub-patches FAILED "no $P at $REGRESS_LE_REF"; return 1; }
+  rg_log "$L" python3 -IB "$HERE/grub_patches_test.py" "$src" "$T/$P" "$RG_W/grub-patches"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item grub-patches "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
+  rg_rm "$T"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches" "$@"
