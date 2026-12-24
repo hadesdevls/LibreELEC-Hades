@@ -196,8 +196,9 @@ export function focusWords() {
     return {cover: true, icon: 'play', small: t('focus.plays'), big: plain(state.now.title)};
   if (needs)
     return {icon: 'lock', small: t('focus.on', {window: plain(f.window)}), big: t(f.needs === 3 ? 'focus.picture' : 'focus.settings')};
+  // (some windows have no more to say of what is chosen than their own name: once is enough)
   const window = plain(f.window), text = plain(f.text);
-  return text ? {icon: 'screen', small: t('focus.on', {window}), big: text} : {icon: 'screen', small: t('focus.tv'), big: window};
+  return text && text !== window ? {icon: 'screen', small: t('focus.on', {window}), big: text} : {icon: 'screen', small: t('focus.tv'), big: window};
 }
 export function focusBox() {
   const pic = el('span', {class: 'ph'}), small = el('small'), big = el('b');
