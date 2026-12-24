@@ -16,10 +16,11 @@ import shlex
 import subprocess
 import sys
 
-SOURCES = '''CueDocument FileItem FileItemList ServiceBroker URL XBDateTime guilib/GUIListItem
+SOURCES = '''CueDocument FileItem FileItemList ServiceBroker URL XBDateTime cores/AudioEngine/Utils/AEChannelInfo
+cores/AudioEngine/Utils/AEUtil cores/paplayer/AudioDecoder guilib/GUIListItem
 music/MusicFileItemClassify music/Song music/tags/MusicInfoTag music/tags/ReplayGain
 platform/posix/XTimeUtils platform/posix/threads/RecursiveMutex settings/AdvancedSettings test/TestCueDocument
-utils/Archive utils/CharsetConverter utils/EmbeddedArt utils/Mime utils/StringUtils utils/URIUtils utils/UrlOptions
+utils/Archive utils/CharsetConverter utils/EmbeddedArt utils/Mime utils/RingBuffer utils/StringUtils utils/URIUtils utils/UrlOptions
 utils/Utf8Utils utils/Variant'''.split()
 LEFT_OUT = ('_ZN12CApplicationC1Ev', '_ZN9CLangInfoC1Ev')  # constructors of globals
 
@@ -60,7 +61,7 @@ def compiled(source):
 
 shared.mkdir(parents=True, exist_ok=True)
 sources = [pathlib.Path(s + '.cpp') for s in SOURCES]
-sources += [here / 'document_world.cpp', pathlib.Path(gtest[-1]) / 'gmock-gtest-all.cc']
+sources += [here / 'document_world.cpp', here / 'song_gain.cpp', pathlib.Path(gtest[-1]) / 'gmock-gtest-all.cc']
 with concurrent.futures.ThreadPoolExecutor(int(sys.argv[5])) as pool:
     objects = list(pool.map(compiled, sources))
 program = folder / 'program'

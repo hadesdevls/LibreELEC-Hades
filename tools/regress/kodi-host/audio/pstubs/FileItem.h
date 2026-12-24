@@ -33,7 +33,7 @@ public:
   int64_t GetEndOffset() const { return m_end; }
   void SetEndOffset(int64_t value) { m_end = value; }
   void SetProperty(const std::string& key, double value) { m_properties[key] = value; }
-  bool HasMusicInfoTag() const { return false; }
+  bool HasMusicInfoTag() const { return !m_tag.GetAlbum().empty(); }
   MUSIC_INFO::CMusicInfoTag* GetMusicInfoTag() { return &m_tag; }
   const MUSIC_INFO::CMusicInfoTag* GetMusicInfoTag() const { return &m_tag; }
   bool HasProperty(const std::string& key) const { return m_properties.count(key) != 0; }

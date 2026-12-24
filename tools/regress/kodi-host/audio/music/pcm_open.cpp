@@ -66,17 +66,8 @@ struct URIUtils
   static bool IsOnLAN(const std::string&) { return false; }
 };
 enum class SourceType { LOCAL, OPTICAL_DISC };
-struct ReplayGain
-{
-  enum { ALBUM, TRACK };
-  bool Valid() const { return false; }
-  ReplayGain Get(int) const { return {}; }
-  void Set(int, ReplayGain) {}
-};
 struct Tag
 {
-  ReplayGain GetReplayGain() const { return {}; }
-  void SetReplayGain(ReplayGain) {}
   int GetDuration() const { return 0; }
 };
 } // namespace
@@ -122,6 +113,11 @@ public:
   AEAudioFormat m_format;
   Tag m_tag;
 };
+
+ReplayGain SongReplayGain(const ICodec&, const CFileItem&)
+{
+  return {}; // (not under test: xbmc/test/TestCueDocument.cpp)
+}
 
 struct CodecFactory
 {

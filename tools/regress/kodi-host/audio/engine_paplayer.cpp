@@ -70,7 +70,14 @@ public:
   Switch change{Switch::Normal};
   long end{0}; // where the sound ends, short of the duration that the file tells
   bool slow{false};
+  float gain{1.0f}; // its ReplayGain, and the peak of the song
+  float peak{1.0f};
 };
+
+float NumberOr1(const CFileItem& item, const char* name)
+{
+  return item.HasProperty(name) ? static_cast<float>(item.GetProperty(name).asDouble()) : 1.0f;
+}
 
 // The player's thread held at the end of a turn of its loop (GetTimeInternal(): the data cache's play times), from
 // when the test asks for it until a pause sets the player's speed (SetSpeed(): the data cache's speed is set right
@@ -247,6 +254,8 @@ bool CAudioDecoder::Create(const CFileItem& item, int64_t seekOffset, int, const
   codec->m_format.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
   codec->m_bitsPerSample = 32;
   codec->slow = item.HasProperty("test_slow");
+  codec->gain = NumberOr1(item, "test_gain");
+  codec->peak = NumberOr1(item, "test_peak");
   codec->m_TotalTime = 600000;
   if (item.HasProperty("test_ends"))
   {
@@ -345,8 +354,13 @@ uint8_t* CAudioDecoder::GetRawData(int& size)
 }
 float CAudioDecoder::GetReplayGain(float& peakVal)
 {
-  peakVal = 1.0f;
-  return 1.0f;
+  const auto* codec = static_cast<TestCodec*>(m_codec);
+  peakVal = codec ? codec->peak : 1.0f;
+  return codec ? codec->gain : 1.0f;
+}
+bool CAudioDecoder::HasSameReplayGain(const CFileItem& item) const
+{
+  return m_codec && static_cast<TestCodec*>(m_codec)->gain == NumberOr1(item, "test_gain");
 }
 int CAudioDecoder::GetStreamCount() const
 {
@@ -931,6 +945,82 @@ TEST_F(CuePlayback, LibraryTracksShareTheSameSource)
   const auto before = g_discOpens.load();
   Play(first, {next}, 48000, 106224);
   EXPECT_EQ(g_discOpens.load() - before, 1u);
+}
+
+TEST_F(CuePlayback, AdjacentTracksWithAGainOfTheirOwn)
+{
+  auto first = Track(1000, 1740, RATE, FIRST_DISC);
+  auto second = Track(1740, 2213, RATE, FIRST_DISC);
+  auto third = Track(2213, 2400, RATE, FIRST_DISC);
+  second.SetProperty("test_gain", 0.5);
+  third.SetProperty("test_gain", 0.5);
+
+  // Every frame once and in order, each at the volume of its own song, also beside the boundary and with the fade
+  // of a second between songs that are not of one file. Two songs with the same gain still share a decoder.
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  settings->SetInt(CSettings::SETTING_MUSICPLAYER_CROSSFADE, 1);
+  const auto before = g_discOpens.load();
+  Play(first, {second, third}, 48000, 2400 * 48);
+  settings->SetInt(CSettings::SETTING_MUSICPLAYER_CROSSFADE, 0);
+  EXPECT_EQ(g_discOpens.load() - before, 2u);
+  unsigned int rate = 0;
+  size_t wrong = 0;
+  for (const auto& f : MusicPlayed(Device::Get().Pieces(), rate))
+    wrong += std::abs(f.volume - (f.n < 1740 * 48 - 0.5 ? 1.0 : 0.5)) > 0.01;
+  printf("CUE frames at the volume of another song %zu\n", wrong);
+  EXPECT_EQ(wrong, 0u);
+}
+
+TEST_F(CuePlayback, GainThatWouldClip)
+{
+  // A song is raised as asked while its peak fits. Where it does not, it is raised up to its peak, or all the same
+  // with the limiter of the engine, as the setting says.
+  struct
+  {
+    double peak;
+    bool avoid;
+    double volume;
+  } const cases[]{{0.5, true, 1.6}, {0.8, true, 1.25}, {0.8, false, 1.6}};
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const bool before = settings->GetBool(CSettings::SETTING_MUSICPLAYER_REPLAYGAINAVOIDCLIPPING);
+  for (const auto& test : cases)
+  {
+    auto song = Track(1000, 1200);
+    song.SetProperty("test_gain", 1.6);
+    song.SetProperty("test_peak", test.peak);
+    settings->SetBool(CSettings::SETTING_MUSICPLAYER_REPLAYGAINAVOIDCLIPPING, test.avoid);
+    {
+      std::lock_guard<std::mutex> lock(Device::Get().lock);
+      Device::Get().pieces.clear();
+    }
+    Play(song, {}, 48000, 57600);
+    unsigned int rate = 0;
+    double error = 0;
+    for (const auto& f : MusicPlayed(Device::Get().Pieces(), rate))
+      error = std::max(error, std::abs(f.volume - test.volume));
+    printf("ReplayGain 1.6, peak %.1f, no clipping %d: largest error of the volume %.4f\n", test.peak, test.avoid,
+           error);
+    EXPECT_LT(error, 0.01);
+  }
+  settings->SetBool(CSettings::SETTING_MUSICPLAYER_REPLAYGAINAVOIDCLIPPING, before);
+}
+
+TEST_F(CuePlayback, SongsOfAnAlbumDoNotFade)
+{
+  // With a fade of a second between songs, those that follow each other in an album still play whole, one right after
+  // the other.
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  settings->SetInt(CSettings::SETTING_MUSICPLAYER_CROSSFADE, 1);
+  settings->SetBool(CSettings::SETTING_MUSICPLAYER_CROSSFADEALBUMTRACKS, false);
+  const auto song = [](int number, int start)
+  {
+    auto item = Track(start, start + 1500, RATE, std::to_string(number) + ".test");
+    item.GetMusicInfoTag()->SetAlbum("Album");
+    item.GetMusicInfoTag()->SetTrackNumber(number);
+    return item;
+  };
+  Play(song(1, 1000), {song(2, 2500)}, 48000, 4000 * 48);
+  settings->SetInt(CSettings::SETTING_MUSICPLAYER_CROSSFADE, 0);
 }
 
 TEST_F(CuePlayback, AdjacentTracksAtCdRate)
