@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:08:01 +0000
+Subject: [PATCH] [Hades][Subtitles] Keep no more of a line than can be read
+
+4 KB of a line of SubRip and SAMI are kept, and 64 KB of a cue of
+WebVTT, tags included: far more than a screen can show. The time that
+the tags of a line take grows with the square of its length.
+---
+ .../DVDSubtitles/DVDSubtitleTagSami.cpp          | 11 +++++++++++
+ .../DVDSubtitles/webvtt/WebVTTHandler.cpp        | 16 ++++++++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.cpp b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.cpp
+index 8d8dd4b1da840691ef11a593ce6f9a5a71f29d23..f7858b49bf5f57848617d5cc895f916e1e0632c7 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.cpp
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.cpp
+@@ -56,6 +56,10 @@ std::string TranslateColorValue(std::string value)
+   return "FFFFFF";
+ }
+ 
++//! Hades: of a line, far more than a screen can show. Each tag of it is looked for from where the last one was, to its
++//! end, on the thread that plays the film: the time that it takes grows with the square of its length
++constexpr size_t MOST_OF_A_LINE = 4096;
++
+ } // unnamed namespace
+ 
+ CDVDSubtitleTagSami::~CDVDSubtitleTagSami()
+@@ -82,6 +86,13 @@ bool CDVDSubtitleTagSami::Init()
+ void CDVDSubtitleTagSami::ConvertLine(std::string& strUTF8, const char* langClassID)
+ {
+   StringUtils::Trim(strUTF8);
++  if (strUTF8.size() > MOST_OF_A_LINE)
++  {
++    size_t end = MOST_OF_A_LINE;
++    while (end && (strUTF8[end] & 0xC0) == 0x80)
++      --end;
++    strUTF8.resize(end);
++  }
+ 
+   int pos = 0;
+   int del_start = 0;
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/webvtt/WebVTTHandler.cpp b/xbmc/cores/VideoPlayer/DVDSubtitles/webvtt/WebVTTHandler.cpp
+index 9a9cc846ea100d88bce5c5455ae60e8addcabad6..4175d8dca018ae2a6c3e5dfbd422a7ea3502da16 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/webvtt/WebVTTHandler.cpp
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/webvtt/WebVTTHandler.cpp
+@@ -175,6 +175,19 @@ std::string ConvertStyleToCloseTags(int flagTags[],
+   return tags;
+ }
+ 
++//! Hades: far more than a screen can show, with its tags. Each tag and each character with a name of its own is looked for
++//! from where the last one was, to the end, on the thread that plays the film: the time grows with the square of the length
++void LimitText(std::string& text)
++{
++  constexpr size_t most = 64 * 1024;
++  if (text.size() <= most)
++    return;
++  size_t end = most;
++  while (end && (text[end] & 0xC0) == 0x80)
++    --end;
++  text.resize(end);
++}
++
+ void TranslateEscapeChars(std::string& text)
+ {
+   if (text.find('&') != std::string::npos)
+@@ -416,6 +429,7 @@ void CWebVTTHandler::DecodeLine(std::string line, std::vector<subtitleData>* sub
+         if (!m_subtitleData.text.empty())
+           m_subtitleData.text += "\n";
+ 
++        LimitText(line);
+         TranslateEscapeChars(line);
+ 
+         // We need to calculate the text position right here,
+@@ -909,6 +923,8 @@ bool CWebVTTHandler::GetBaseStyle(webvttCssStyle& style)
+ 
+ void CWebVTTHandler::ConvertSubtitle(std::string& text)
+ {
++  LimitText(text);
++
+   int pos = 0;
+   int flagTags[FLAG_TAG_COUNT] = {0};
+ 
