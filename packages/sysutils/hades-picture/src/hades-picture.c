@@ -12,7 +12,7 @@
  * picture of its own size, in a buffer of its own:
  *   - only where the display is on already, in the mode it has: the primary plane of its CRTC gets the new buffer in
  *     an atomic commit without DRM_MODE_ATOMIC_ALLOW_MODESET, which the kernel refuses rather than change a mode. No
- *     mode, connector, colour or other property is changed, and nothing else is written;
+ *     mode, connector, colour or other property is changed, and nothing else is written. With one exception, below;
  *   - it holds the DRM master of the device only while it shows its pictures, so that nothing else (the console)
  *     draws over them; "release", before Kodi starts, lets go of it, and the pictures stay on the screen until Kodi has
  *     put its own in their place: then the buffers are freed and the device is closed, so that the console is as it
@@ -20,6 +20,13 @@
  *     frame buffer) and closes the device.
  * Where every display that is on shows the console's frame buffer at its full size (one display, or several of one
  * size), the picture goes into that frame buffer as ply-image draws it, and nothing is held.
+ *
+ * The exception: a display that did not say what it is. A monitor that is waking up, or changing its input, may not
+ * answer when the graphics driver asks for its EDID, and the driver then has it in 1024x768, which a wide display
+ * stretches. Nothing asks it again before Kodi. Such a display (unsure()) is asked again by the service while it holds
+ * the pictures, at longer and longer intervals and for ASK_MS at most, and once it answers it gets its own mode, with the
+ * picture drawn for it, in one commit that is about that display alone (output_told()). Until then its picture is drawn
+ * for a wide display. Where the driver does not take the mode, it stays as it was.
  *
  *   hades-picture serve                              the service (hades-picture.service, through its socket)
  *   hades-picture show <fit|stretch> <boot|kodi> <picture>   asks the service to show a picture
@@ -94,6 +101,9 @@
 #define LINE_MAX_LEN 1024
 #define REPLY_LEN 4096
 #define SCENE_LEN 24576 /* the longest scene */
+#define ASK_MS 45000 /* for how long a display that has not said what it is is asked again */
+#define ASK_FIRST_MS 400
+#define ASK_MOST_MS 5000
 #ifndef KIT
 #define KIT "/usr/share/hades-picture"
 #endif
@@ -131,6 +141,9 @@ struct output {
 	char name[40];
 	char full[64]; /* with its card, as /sys/class/drm names it (card0-HDMI-A-1): what a scene names a display by */
 	struct buffer buf; /* the picture of this program on it (fb 0: none) */
+	uint32_t connector;
+	int unsure; /* it has not said what it is (unsure()) */
+	uint32_t mode_was; /* the mode that it was in (a blob), where this program gave it another; 0: it did not */
 };
 
 struct card {
@@ -146,6 +159,15 @@ static struct card cards[MAX_CARDS];
 static int ncards;
 static int released;
 static char reply[REPLY_LEN];
+
+/* the service alone asks the displays again: when it does the next time (0: not any more) and until when, and what it is
+ * showing, to draw it again */
+static int asks;
+static long long ask_at, ask_until, ask_step;
+static struct {
+	struct job job;
+	char text[SCENE_LEN];
+} showing;
 
 static void logline(const char *fmt, ...)
 {
@@ -421,12 +443,26 @@ static int plane_props(int fd, uint32_t plane, uint32_t *ids, uint64_t *values)
 	return 0;
 }
 
-/* the connector that the CRTC drives, as the kernel names it (HDMI-A-1), without asking the display again */
-static void output_name(int fd, drmModeResPtr res, uint32_t crtc, char *name, size_t len)
+/* Whether the display on a digital connector has not said what it is: it has no EDID, and it is in a mode of 4:3 that a
+ * driver takes when it knows nothing of a display (1024x768 or smaller). */
+static int unsure(int fd, const drmModeConnector *c, int w, int h)
+{
+	uint64_t edid = 1;
+
+	if (c->connector_type != DRM_MODE_CONNECTOR_HDMIA && c->connector_type != DRM_MODE_CONNECTOR_HDMIB &&
+	    c->connector_type != DRM_MODE_CONNECTOR_DisplayPort && c->connector_type != DRM_MODE_CONNECTOR_DVID)
+		return 0;
+	return c->connection == DRM_MODE_CONNECTED && w * 3 == h * 4 && w <= 1024 &&
+	       !object_prop(fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR, "EDID", NULL, &edid) && !edid;
+}
+
+/* the connector that the CRTC of the output drives, with its name as the kernel has it (HDMI-A-1), without asking the
+ * display again */
+static void output_connector(int fd, drmModeResPtr res, struct output *o)
 {
 	int i;
 
-	snprintf(name, len, "CRTC %u", crtc);
+	snprintf(o->name, sizeof(o->name), "CRTC %u", o->crtc);
 	for (i = 0; i < res->count_connectors; i++) {
 		drmModeConnectorPtr c = drmModeGetConnectorCurrent(fd, res->connectors[i]);
 		drmModeEncoderPtr e;
@@ -434,10 +470,12 @@ static void output_name(int fd, drmModeResPtr res, uint32_t crtc, char *name, si
 		if (!c)
 			continue;
 		e = c->encoder_id ? drmModeGetEncoder(fd, c->encoder_id) : NULL;
-		if (e && e->crtc_id == crtc) {
+		if (e && e->crtc_id == o->crtc) {
 			const char *type = drmModeGetConnectorTypeName(c->connector_type);
 
-			snprintf(name, len, "%s-%u", type ? type : "Unknown", c->connector_type_id);
+			snprintf(o->name, sizeof(o->name), "%s-%u", type ? type : "Unknown", c->connector_type_id);
+			o->connector = c->connector_id;
+			o->unsure = asks && unsure(fd, c, o->w, o->h);
 		}
 		drmModeFreeEncoder(e);
 		drmModeFreeConnector(c);
@@ -503,7 +541,7 @@ static int outputs_of(int fd, struct output *o, int max)
 		}
 		if (!x->plane)
 			continue;
-		output_name(fd, res, x->crtc, x->name, sizeof(x->name));
+		output_connector(fd, res, x);
 		n++;
 	}
 	drmModeFreeResources(res);
@@ -628,10 +666,12 @@ static void plane_set(drmModeAtomicReqPtr req, const struct output *o, const uin
 		drmModeAtomicAddProperty(req, o->plane, o->prop[k], v[k]);
 }
 
-/* every plane of the device as it was before this program, without a change of mode; 0 where it was done */
+/* every plane of the device as it was before this program, without a change of mode, but for a display that this
+ * program gave another one: that is as it was too; 0 where it was done */
 static int card_restore(struct card *c)
 {
 	drmModeAtomicReqPtr req;
+	uint32_t mode, flags = 0;
 	int i, r;
 
 	if (!c->master && drmSetMaster(c->fd) == 0)
@@ -648,10 +688,14 @@ static int card_restore(struct card *c)
 		if (!v[P_FB_ID])
 			v[P_CRTC_ID] = 0;
 		plane_set(req, &c->out[i], v);
+		if (c->out[i].mode_was && !object_prop(c->fd, c->out[i].crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID", &mode, NULL)) {
+			drmModeAtomicAddProperty(req, c->out[i].crtc, mode, c->out[i].mode_was);
+			flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+		}
 	}
-	r = drmModeAtomicCommit(c->fd, req, DRM_MODE_ATOMIC_TEST_ONLY, NULL);
+	r = drmModeAtomicCommit(c->fd, req, flags | DRM_MODE_ATOMIC_TEST_ONLY, NULL);
 	if (!r)
-		r = drmModeAtomicCommit(c->fd, req, 0, NULL);
+		r = drmModeAtomicCommit(c->fd, req, flags, NULL);
 	drmModeAtomicFree(req);
 	return r;
 }
@@ -671,6 +715,7 @@ static void stop_all(const char *why)
 		card_drop(c);
 	}
 	released = 0;
+	ask_at = ask_until = 0;
 	held_flag();
 }
 
@@ -740,6 +785,83 @@ static const struct picture *made_for(struct made *m, int *nm, int sh, const cha
 	return m[i].ok ? &m[i].p : NULL;
 }
 
+/* What was drawn w wide, onto a display that has fewer pixels in its width and stretches them over as wide a screen: each
+ * pixel is the mean of what it covers. */
+static void narrow(const uint32_t *px, int w, int h, uint8_t *dst, int dw, size_t pitch)
+{
+	int x, y, i, k;
+
+	for (y = 0; y < h; y++, px += w)
+		for (x = 0; x < dw; x++) {
+			long from = (long)x * w, to = from + w, sum[3] = { 0 };
+
+			for (i = (int)(from / dw); (long)i * dw < to; i++) {
+				long a = (long)i * dw > from ? (long)i * dw : from;
+				long b = (long)(i + 1) * dw < to ? (long)(i + 1) * dw : to;
+
+				for (k = 0; k < 3; k++)
+					sum[k] += (px[i] >> (8 * k) & 255) * (b - a);
+			}
+			((uint32_t *)(dst + (size_t)y * pitch))[x] =
+				(uint32_t)((sum[2] + w / 2) / w << 16 | (sum[1] + w / 2) / w << 8 | (sum[0] + w / 2) / w);
+		}
+}
+
+/* The job drawn for one display, in a buffer of its size, with keep (screen_mode()) the scene as well. 0, or -1; what it
+ * is, or why not, in what. A display that has not said what it is gets what a display of 16:9 would have: nearly all the
+ * ones with HDMI or DisplayPort are wide, and stretch a mode of 4:3. */
+static int output_draw(int fd, const struct job *job, const struct output *o, struct made *m, int *nm, int keep,
+		       struct buffer *b, char *what, size_t len)
+{
+	int w = o->unsure ? o->h * 16 / 9 : o->w;
+	const struct picture *p = NULL;
+	struct view *view = NULL;
+	struct canvas c = { 0 };
+	const char *said = "a scene";
+	char err[600];
+
+	if (!job->scene) {
+		p = made_for(m, nm, o->h, job->prefix, &said);
+	} else {
+		view = view_make(job->scene, o->full, w, o->h, err, sizeof(err));
+		said = view ? said : err;
+	}
+	snprintf(what, len, "%s", said);
+	if (!p && !view)
+		return -1;
+	if ((p && w != o->w && canvas_make(&c, w, o->h, 0)) || buffer_make(fd, o->w, o->h, b)) {
+		snprintf(what, len, "no buffer: %s", strerror(errno));
+		canvas_free(&c);
+		view_free(view);
+		return -1;
+	}
+	if (w != o->w) {
+		if (p)
+			picture_draw(p, job->mode, (uint8_t *)c.px, w, o->h, (size_t)w * 4, 0);
+		narrow(p ? c.px : view->c.px, w, o->h, b->map, o->w, b->pitch);
+	} else if (view) {
+		view_put(view, b->map, b->pitch, 0, 0, 0, 0, 0);
+	} else {
+		picture_draw(p, job->mode, b->map, o->w, o->h, b->pitch, 0);
+	}
+	canvas_free(&c);
+	/* (kept only where its progress is going to move) */
+	if (keep)
+		b->view = view;
+	else
+		view_free(view);
+	return 0;
+}
+
+/* the plane of the output shows that buffer over all of its screen */
+static void output_put(drmModeAtomicReqPtr req, const struct output *o, const struct buffer *b)
+{
+	uint64_t v[P_N] = { [P_FB_ID] = b->fb, [P_CRTC_ID] = o->crtc, [P_SRC_W] = (uint64_t)o->w << 16,
+			    [P_SRC_H] = (uint64_t)o->h << 16, [P_CRTC_W] = (uint64_t)o->w, [P_CRTC_H] = (uint64_t)o->h };
+
+	plane_set(req, o, v);
+}
+
 /* does fb0 belong to the device at node? (the same device in sysfs) */
 static int fb0_on(const char *node)
 {
@@ -807,7 +929,7 @@ static int show(const struct job *job, int boot, struct view **fbkeep)
 {
 	static struct found f[MAX_CARDS];
 	static struct made m[MAX_OUT];
-	int nf = 0, nm = 0, i, j, total = 0, fbw = 0, fbh = 0, fbpath, failed = 0, code = 0;
+	int nf = 0, nm = 0, i, j, total = 0, unsures = 0, fbw = 0, fbh = 0, fbpath, failed = 0, code = 0;
 	char node[24], msg[1024], desc[REPLY_LEN] = "";
 	size_t used;
 
@@ -843,8 +965,14 @@ static int show(const struct job *job, int boot, struct view **fbkeep)
 			continue;
 		}
 		x->n = outputs_of(x->fd, x->out, MAX_OUT);
-		for (k = 0; k < x->n; k++)
+		for (k = 0; k < x->n; k++) {
 			snprintf(x->out[k].full, sizeof(x->out[k].full), "card%d-%s", i, x->out[k].name);
+			/* (one that answered another program since the picture of before has not got its mode yet) */
+			for (j = 0; held && j < held->n; j++)
+				if (held->out[j].crtc == x->out[k].crtc && held->out[j].w == x->out[k].w)
+					x->out[k].unsure |= held->out[j].unsure;
+			unsures += x->out[k].unsure;
+		}
 		if (!held)
 			init_saved(node, x->out, x->n);
 		total += x->n;
@@ -858,8 +986,9 @@ static int show(const struct job *job, int boot, struct view **fbkeep)
 	}
 
 	/* every display that is on shows the console's frame buffer at its full size: drawn there, nothing held (not a
-	 * scene that says something else on one of them) */
-	fbpath = !held_count() && !fb0_visible(&fbw, &fbh) && !(total > 1 && job->scene && strstr(job->scene, "\non\t"));
+	 * scene that says something else on one of them). Not where a display is going to be asked again what it is: the
+	 * kernel lets only the DRM master do that, and there its picture is of its own from the start */
+	fbpath = !held_count() && !unsures && !fb0_visible(&fbw, &fbh) && !(total > 1 && job->scene && strstr(job->scene, "\non\t"));
 	for (i = 0; i < nf && fbpath; i++)
 		for (j = 0; j < f[i].n; j++)
 			if (!fb0_on(f[i].node) || f[i].out[j].w != fbw || f[i].out[j].h != fbh)
@@ -909,53 +1038,17 @@ static int show(const struct job *job, int boot, struct view **fbkeep)
 		req = drmModeAtomicAlloc();
 		for (j = 0; j < x->n && req; j++) {
 			struct output *o = &x->out[j];
-			const struct picture *p = NULL;
-			struct view *view = NULL;
-			const char *what = "a scene";
-			char err[600];
-			uint64_t v[P_N];
+			char what[600];
 
-			if (!job->scene) {
-				p = made_for(m, &nm, o->h, job->prefix, &what);
-			} else {
-				view = view_make(job->scene, o->full, o->w, o->h, err, sizeof(err));
-				what = view ? what : err;
-			}
-			if (!p && !view) {
+			if (output_draw(c->fd, job, o, m, &nm, fbkeep != NULL, &nb[j], what, sizeof(what))) {
 				failed = 1;
 				say("no %s %s %dx%d: %s", x->node, o->name, o->w, o->h, what);
 				break;
 			}
-			if (buffer_make(c->fd, o->w, o->h, &nb[j])) {
-				failed = 1;
-				view_free(view);
-				say("no %s %s: no buffer of %dx%d: %s", x->node, o->name, o->w, o->h, strerror(errno));
-				break;
-			}
-			if (view) {
-				view_put(view, nb[j].map, nb[j].pitch, 0, 0, 0, 0, 0);
-				/* (kept only where its progress is going to move: screen_mode()) */
-				if (fbkeep)
-					nb[j].view = view;
-				else
-					view_free(view);
-			} else {
-				picture_draw(p, job->mode, nb[j].map, o->w, o->h, nb[j].pitch, 0);
-			}
 			used = strlen(desc);
-			snprintf(desc + used, sizeof(desc) - used, "%s%s %dx%d: %s", used ? ", " : "", o->name, o->w,
-				 o->h, what);
-			v[P_FB_ID] = nb[j].fb;
-			v[P_CRTC_ID] = o->crtc;
-			v[P_SRC_X] = 0;
-			v[P_SRC_Y] = 0;
-			v[P_SRC_W] = (uint64_t)o->w << 16;
-			v[P_SRC_H] = (uint64_t)o->h << 16;
-			v[P_CRTC_X] = 0;
-			v[P_CRTC_Y] = 0;
-			v[P_CRTC_W] = (uint64_t)o->w;
-			v[P_CRTC_H] = (uint64_t)o->h;
-			plane_set(req, o, v);
+			snprintf(desc + used, sizeof(desc) - used, "%s%s %dx%d%s: %s", used ? ", " : "", o->name, o->w,
+				 o->h, o->unsure ? " (no EDID)" : "", what);
+			output_put(req, o, &nb[j]);
 		}
 		if (!req) {
 			failed = 1;
@@ -985,8 +1078,10 @@ static int show(const struct job *job, int boot, struct view **fbkeep)
 			int k;
 
 			for (k = 0; k < c->n; k++)
-				if (c->out[k].crtc == x->out[j].crtc && c->out[k].plane == x->out[j].plane)
+				if (c->out[k].crtc == x->out[j].crtc && c->out[k].plane == x->out[j].plane) {
 					memcpy(x->out[j].saved, c->out[k].saved, sizeof(x->out[j].saved));
+					x->out[j].mode_was = c->out[k].mode_was;
+				}
 			x->out[j].buf = nb[j];
 		}
 		memcpy(c->out, x->out, sizeof(c->out));
@@ -1001,6 +1096,17 @@ static int show(const struct job *job, int boot, struct view **fbkeep)
 		goto out;
 	}
 	say("ok kms %d display(s), each its own picture: %s", held_count(), desc);
+	if (unsures) {
+		showing.job = *job;
+		snprintf(showing.text, sizeof(showing.text), "%s", job->scene ? job->scene : job->prefix);
+		*(job->scene ? &showing.job.scene : &showing.job.prefix) = showing.text;
+		/* (another picture on the way does not begin the time anew) */
+		if (!ask_until) {
+			ask_step = ASK_FIRST_MS;
+			ask_at = now_ms() + ask_step;
+			ask_until = now_ms() + ASK_MS;
+		}
+	}
 	/* the console's frame buffer, which the displays show again when the last program lets go of the device (Kodi
 	 * at its end), is made black: a picture in it would sit small in a corner of the larger displays. Not shown now:
 	 * the displays show the pictures of this program */
@@ -1028,7 +1134,144 @@ out:
 			close(f[i].fd);
 	for (i = 0; i < nm; i++)
 		picture_free(&m[i].p);
+	/* (pictures of its own may not be possible where the console's frame buffer is) */
+	if (failed && unsures) {
+		logline("%s: tried again as if every display had said what it is", reply);
+		asks = 0;
+		reply[0] = 0;
+		return show(job, boot, fbkeep);
+	}
 	return code;
+}
+
+/* ---------------------------------------------------------------- a display that had not said what it is */
+
+/* The mode of its own of a display (which 0), and then 1920x1080 at 60 Hz or the nearest to it that it has; NULL: none. */
+static const drmModeModeInfo *own_mode(const drmModeConnector *k, int which)
+{
+	const drmModeModeInfo *best = NULL;
+	int i;
+
+	for (i = 0; i < k->count_modes; i++) {
+		const drmModeModeInfo *t = &k->modes[i];
+
+		if (t->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN) || t->hdisplay > PICTURE_MAX ||
+		    t->vdisplay > PICTURE_MAX)
+			continue;
+		if (!which && t->type & DRM_MODE_TYPE_PREFERRED)
+			return t;
+		if (which && t->hdisplay == 1920 && t->vdisplay == 1080 &&
+		    (!best || abs((int)t->vrefresh - 60) < abs((int)best->vrefresh - 60)))
+			best = t;
+	}
+	return best;
+}
+
+/* The display of the output has answered (k): it goes to its own mode, and shows what it shows drawn for it. One commit
+ * with that display alone, tried first: the others go on as they are, and where the driver does not take it nothing
+ * changes. */
+static void output_told(struct card *c, struct output *o, const drmModeConnector *k)
+{
+	drmModeCrtcPtr cr = drmModeGetCrtc(c->fd, o->crtc);
+	uint32_t prop = 0;
+	char what[600];
+	int which, r = -1;
+
+	o->unsure = 0;
+	if (!cr || !cr->mode_valid || object_prop(c->fd, o->crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID", &prop, NULL)) {
+		drmModeFreeCrtc(cr);
+		return;
+	}
+	for (which = 0; which < 2 && r; which++) {
+		const drmModeModeInfo *t = own_mode(k, which);
+		drmModeAtomicReqPtr req;
+		struct output n = *o;
+		struct made m[1];
+		uint32_t blob = 0, was = 0, flags = 0;
+		int nm = 0;
+
+		if (!t)
+			continue;
+		memset(m, 0, sizeof(m));
+		n.w = t->hdisplay;
+		n.h = t->vdisplay;
+		memset(&n.buf, 0, sizeof(n.buf));
+		if (output_draw(c->fd, &showing.job, &n, m, &nm, 0, &n.buf, what, sizeof(what))) {
+			logline("%s %s: %dx%d is not drawn: %s", c->node, o->name, n.w, n.h, what);
+			if (nm)
+				picture_free(&m[0].p);
+			continue;
+		}
+		if (nm)
+			picture_free(&m[0].p);
+		req = drmModeAtomicAlloc();
+		if (req)
+			output_put(req, &n, &n.buf);
+		/* (its own mode can be the one that it is in: then only the picture is another) */
+		if (req && (t->hdisplay != cr->mode.hdisplay || t->vdisplay != cr->mode.vdisplay)) {
+			flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+			if (drmModeCreatePropertyBlob(c->fd, t, sizeof(*t), &blob) ||
+			    drmModeCreatePropertyBlob(c->fd, &cr->mode, sizeof(cr->mode), &was)) {
+				drmModeAtomicFree(req);
+				req = NULL;
+			} else {
+				drmModeAtomicAddProperty(req, n.crtc, prop, blob);
+			}
+		}
+		r = req ? drmModeAtomicCommit(c->fd, req, flags | DRM_MODE_ATOMIC_TEST_ONLY, NULL) : -1;
+		if (!r)
+			r = drmModeAtomicCommit(c->fd, req, flags, NULL);
+		logline("%s %s: it has said what it is: %dx%d%s%s", c->node, o->name, n.w, n.h,
+			flags ? " in the place of 1024x768 or less" : ", as it was", r ? ", which the driver did not take" : "");
+		drmModeAtomicFree(req);
+		if (blob)
+			drmModeDestroyPropertyBlob(c->fd, blob);
+		if (r) {
+			buffer_free(c->fd, &n.buf);
+			if (was)
+				drmModeDestroyPropertyBlob(c->fd, was);
+			continue;
+		}
+		if (!n.mode_was)
+			n.mode_was = was;
+		buffer_free(c->fd, &o->buf);
+		*o = n;
+	}
+	drmModeFreeCrtc(cr);
+}
+
+/* Each display that has not said what it is is asked again. That takes some tens of milliseconds, and longer where it does
+ * not answer, and other programs wait for the driver meanwhile: the next time is ten times as far away as this one took,
+ * and never sooner than ASK_FIRST_MS, half as much more each time, up to ASK_MOST_MS. */
+static void ask_again(void)
+{
+	long long began = now_ms(), took;
+	int i, j, left = 0;
+
+	for (i = 0; i < ncards; i++)
+		for (j = 0; j < cards[i].n; j++) {
+			struct output *o = &cards[i].out[j];
+			drmModeConnectorPtr k;
+			uint64_t edid = 0;
+
+			if (!o->unsure)
+				continue;
+			k = drmModeGetConnector(cards[i].fd, o->connector);
+			if (k && k->connection == DRM_MODE_CONNECTED && k->count_modes &&
+			    !object_prop(cards[i].fd, o->connector, DRM_MODE_OBJECT_CONNECTOR, "EDID", NULL, &edid) && edid)
+				output_told(&cards[i], o, k);
+			else
+				left++;
+			drmModeFreeConnector(k);
+		}
+	took = now_ms() - began;
+	ask_step = ask_step * 3 / 2 < ASK_MOST_MS ? ask_step * 3 / 2 : ASK_MOST_MS;
+	ask_at = now_ms() + (ask_step > took * 10 ? ask_step : took * 10);
+	if (!left || ask_at > ask_until) {
+		ask_at = 0;
+		if (left)
+			logline("%d display(s) did not say what they are: they stay as they are", left);
+	}
 }
 
 /* ---------------------------------------------------------------- the service */
@@ -1169,6 +1412,7 @@ static int serve(void)
 	sigset_t set;
 	int lfd, sfd;
 
+	asks = 1;
 	lfd = listen_socket();
 	if (lfd < 0) {
 		logline("no socket: %s", strerror(errno));
@@ -1186,7 +1430,9 @@ static int serve(void)
 		struct pollfd p[2] = { { .fd = lfd, .events = POLLIN }, { .fd = sfd, .events = POLLIN } };
 		int holding = held_count() > 0, timeout;
 
-		if (holding)
+		if (holding && !released && ask_at)
+			timeout = ask_at > now_ms() ? (int)(ask_at - now_ms()) : 0;
+		else if (holding)
 			timeout = released ? 200 : -1;
 		else
 			timeout = idle_until > now_ms() ? (int)(idle_until - now_ms()) : 0;
@@ -1211,6 +1457,9 @@ static int serve(void)
 		}
 		if (released && held_count())
 			check_released();
+		/* (who asks this service for something is answered first) */
+		if (!(p[0].revents & POLLIN) && held_count() && !released && ask_at && now_ms() >= ask_at)
+			ask_again();
 		if (!held_count() && now_ms() >= idle_until)
 			break;
 	}

@@ -44,6 +44,11 @@
 #   scripts      what boot-picture, kodi-display-notice and kodi-failed-notice ask hades-picture to draw, with a
 #                hades-picture of the test and the busybox of the image (picture_scripts_test.sh); scripts that do
 #                nothing must fail 29 of its 41 checks
+#   pictureask   (3.0) a display that had not said what it is when the pictures of the start were drawn: the service of
+#                hades-picture itself, with a graphics device, a console and a clock of the test (picture_ask_test.c):
+#                it is asked again while Kodi has not started, at longer and longer intervals and not for ever, it gets
+#                its own mode once it answers, alone, and its picture is round before and after; displays that are fine
+#                are not touched, and where a mode is refused nothing changes; each of its 16 mutations must fail a check
 #   netwait      the wait of "Wait for network before starting Kodi": network-wait (packages/sysutils/wait-time-sync)
 #                and what clock-measure keeps for it (clock-trusted), with the busybox of the image and fakes of
 #                wait-time-sync, connmand-wait-online and logger (network_wait_test.sh); each of its 7 mutations (a
@@ -430,7 +435,7 @@
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
 # folder ($REGRESS_LE_BUILD/install_pkg/busybox-*).
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
-#                                                              screens installerscreens scripts netwait notreturned codecs afternvidia nvidiasleep
+#                                                              screens installerscreens scripts pictureask netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan
 #                                                              internalwrite
@@ -697,6 +702,65 @@ stage_installerscreens() {
   v=$(rg_pass "$L" '^installer screens: [1-9][0-9]* checks passed, 0 failed$' '^FAIL [^m]')
   rg_item installer-screens "$(rg_say "$v")" "$(rg_rest "$v")"
   rg_rm "$RG_W/installer-screens" "$T"
+}
+
+# (3.0) the mutations of hades-picture.c: a name, its text (once in the file) and what is put in its place
+PICTURE_ASK_MUTANTS="noask@	asks = 1;@	asks = 0;
+forever@if (!left || ask_at > ask_until) {@if (!left) {
+often@ask_step > took * 10 ? ask_step : took * 10@ask_step
+released@!(p[0].revents & POLLIN) && held_count() && !released &&@!(p[0].revents & POLLIN) && held_count() &&
+narrow@int w = o->unsure ? o->h * 16 / 9 : o->w;@int w = o->w;
+edid@\"EDID\", NULL, &edid) && !edid;@\"EDID\", NULL, &edid);
+analogue@if (c->connector_type != DRM_MODE_CONNECTOR_HDMIA &&@if (0 && c->connector_type != DRM_MODE_CONNECTOR_HDMIA &&
+shape@w * 3 == h * 4 && w <= 1024 &&@w && h &&
+console@!held_count() && !unsures@!held_count()
+again@if (failed && unsures) {@if (0 && unsures) {
+back@if (c->out[i].mode_was &&@if (0 &&
+other@which < 2 && r;@which < 1 && r;
+interlaced@t->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN) ||@
+preferred@if (!which && t->type & DRM_MODE_TYPE_PREFERRED)@if (!which)
+carry@x->out[k].unsure |= held->out[j].unsure;@(void)0;
+modewas@x->out[j].mode_was = c->out[k].mode_was;@(void)0;"
+
+stage_pictureask() {
+  local L v why m a b x cc sr hb S T=$RG_W/le-pictureask O=$RG_W/pictureask B=${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}
+  why=$(screens_made) || { rg_item picture-ask FAILED "${why:-the build folder}"; return 1; }
+  cc=$B/toolchain/bin/x86_64-libreelec-linux-gnu-gcc
+  sr=$B/toolchain/x86_64-libreelec-linux-gnu/sysroot
+  hb=$(ls -d "$B"/build/harfbuzz-[0-9]* | sort | tail -n 1)/src
+  rg_le_tree "$T" packages/sysutils/hades-picture/src
+  S=$T/packages/sysutils/hades-picture/src
+  rg_fresh "$O"
+  set -- -O2 -std=gnu11 -ffunction-sections -I"$S" -I"$hb" -I"$sr/usr/include/fribidi" -I"$sr/usr/include/libdrm"
+  for x in type paint screens menu; do
+    "$cc" "$@" -c -o "$O/$x.o" "$S/$x.c" > "$RG_W/logs/picture-ask-build.log" 2>&1 ||
+      { rg_item picture-ask FAILED "$x.c did not build: $(rg_last "$RG_W/logs/picture-ask-build.log")"; return 1; }
+  done
+  cp "$S/hades-picture.c" "$O/tree.c"
+  # (the name of a log: the tree, then each mutation)
+  while IFS=@ read -r m a b; do
+    if [ "$m" != tree ] && ! python3 -I -c 'import sys
+s = open(sys.argv[1]).read()
+sys.exit(s.count(sys.argv[3]) != 1 or not open(sys.argv[2], "w").write(s.replace(sys.argv[3], sys.argv[4])))' \
+      "$O/tree.c" "$O/$m.c" "$a" "$b"; then
+      rg_item picture-ask.mut.$m FAILED "the mutant is not made (its text is not once in hades-picture.c)"; continue
+    fi
+    L=$RG_W/logs/picture-ask-$m.log
+    if ! "$cc" "$@" -static -Wl,--gc-sections "-DPROGRAM=\"$O/$m.c\"" -o "$O/$m" "$HERE/picture_ask_test.c" "$O"/{type,paint,screens,menu}.o \
+      "$RG_W/screens/hb.o" "$sr/usr/lib/libfribidi.a" -lpng16 -lz -lm > "$L" 2>&1; then
+      rg_item picture-ask$([ $m = tree ] || echo .mut.$m) FAILED "the test did not build: $(rg_last "$L")"; continue
+    fi
+    rg_log "$L" timeout 120 "$O/$m"
+    if [ $m = tree ]; then
+      v=$(rg_pass "$L" '^picture-ask: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
+      rg_item picture-ask "$(rg_say "$v")" "$(rg_rest "$v")"
+    else
+      v=$(rg_fails "$L" - '^FAIL ')
+      rg_item picture-ask.mut.$m "$(rg_say "$v")" "$(rg_rest "$v")"
+    fi
+  done <<< "tree@@
+$PICTURE_ASK_MUTANTS"
+  rg_rm "$T" "$O"
 }
 
 stage_scripts() {
@@ -2580,4 +2644,4 @@ stage_cryptplaces() {
   rg_rm "$T"
 }
 
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts pictureask netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"
