@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:09:30 +0000
+Subject: [PATCH] [Hades][resources] Hand out a copy of an add-on's string
+
+GetAddonString() took the lock of the strings, found one and handed out
+a reference to it, which outlives the lock. An update of the add-on, or
+its removal, erases its strings from another thread: whoever was still
+copying the string read freed memory. A script that asks for its strings
+while its own update is installed is enough.
+
+Return the string by value, copied under the lock. Kodi's master does
+the same since 75a571af (Read an add-on's strings again when it is
+enabled), whose other half this branch does not need.
+---
+ xbmc/resources/LocalizeStrings.cpp | 2 +-
+ xbmc/resources/LocalizeStrings.h   | 4 +++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/resources/LocalizeStrings.cpp b/xbmc/resources/LocalizeStrings.cpp
+index ea639320aae8db4307882f48ebe5fe75ee8368e9..fef10b5583a2b7a7b052c7067e89ce4fd9aacea3 100644
+--- a/xbmc/resources/LocalizeStrings.cpp
++++ b/xbmc/resources/LocalizeStrings.cpp
+@@ -290,7 +290,7 @@ bool CLocalizeStrings::LoadAddonStrings(const std::string& path,
+   return m_addonStrings.insert_or_assign(addonId, std::move(strings)).second;
+ }
+ 
+-const std::string& CLocalizeStrings::GetAddonString(const std::string& addonId, uint32_t code) const
++std::string CLocalizeStrings::GetAddonString(const std::string& addonId, uint32_t code) const
+ {
+   std::shared_lock<CSharedSection> lock(m_addonStringsMutex);
+   const auto i = m_addonStrings.find(addonId);
+diff --git a/xbmc/resources/LocalizeStrings.h b/xbmc/resources/LocalizeStrings.h
+index fda7927705748fe65f2d89a54c1fad60c2766f20..375e7e571ce09cd2010427e07e35ee7eb9e52b61 100644
+--- a/xbmc/resources/LocalizeStrings.h
++++ b/xbmc/resources/LocalizeStrings.h
+@@ -49,7 +49,9 @@ public:
+                         const std::string& language,
+                         const std::string& addonId);
+   const std::string& Get(uint32_t code) const;
+-  const std::string& GetAddonString(const std::string& addonId, uint32_t code) const;
++  // Hades: a copy: the strings of an add-on are read again when it is updated, while a script of it,
++  // or a window, can still use one of the old ones
++  std::string GetAddonString(const std::string& addonId, uint32_t code) const;
+ 
+   /*! \brief Clear all strings for a specific addon
+    *  \param addonId the addon ID whose strings should be cleared
