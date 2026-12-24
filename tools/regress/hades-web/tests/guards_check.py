@@ -132,6 +132,10 @@ check('order.level < Level::REMOTE ? Propose(order, item) : Next(item)' in shelf
 check(re.search(r'const Result allowed = Check\(level, order\.op, [^;]*;\s*if \(allowed != Result::DONE\)\s*return Done\(ticket, allowed\);', perform),
       'orders: what is in front is looked at before anything is done')
 
+carry = [' '.join(b.split()) for _, b in functions('xbmc/network/hadesweb/HadesWeb.cpp').get('CHadesWeb::Carry', [])]
+check(any('order.op == Op::START_CLEAN) { if (!May(level, Op::RESTART)) return Done(ticket, Result::LEVEL);' in b for b in carry),
+      'orders: Kodi, while it answers, is restarted by who may restart the PC')
+
 # (3.0) what a phone may ask for again and again takes no more than the first time
 film = {name: ' '.join(all_[0][1].split()) for name, all_ in functions('xbmc/network/hadesweb/WebFilm.cpp').items()}
 check(re.search(r'if \(g_search\.waiting > 0 && [^;]*\) return answer\(Result::BUSY\); g_search = ', film.get('SearchSubtitles', '')),

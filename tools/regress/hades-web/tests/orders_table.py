@@ -32,12 +32,12 @@ ORDERS = {
     'QUEUE_OUT': (118, REMOTE, 'NUMBER', 'NOTHING', ''), 'QUEUE_PLAY': (119, REMOTE, 'NUMBER', 'NOTHING', ''),
     'PROPOSAL': (120, REMOTE, 'NUMBER', 'NOTHING', ''), 'FIND_THERE': (122, REMOTE, 'WORDS', 'PLACE', ''),
     # a piece of a file, for the order that takes it
-    'UPLOAD': (66, PICTURE, 'PIECE', 'NOTHING', '16 MB, and 24 MB of all the phones'),
+    'UPLOAD': (66, PICTURE, 'PIECE', 'NOTHING', '64 MB, and 80 MB of all the phones'),
     # the settings of SettingsList.h
     'SETTINGS': (80, PICTURE, 'NAMED', 'NOTHING', 'of the list'), 'SETTING_TO': (81, PICTURE, 'NAMED', 'NOTHING', 'of the list, and a value that it takes'),
     'SETTING_NORMAL': (82, PICTURE, 'NAMED', 'NOTHING', 'of the list'), 'SETTINGS_NORMAL': (83, PICTURE, 'NAMED', 'NOTHING', 'of the list'),
     'SETTING_KEEP': (84, PICTURE, 'NUMBER', 'NOTHING', ''), 'CHANGE_STEP': (85, PICTURE, 'NUMBER', 'NOTHING', ''),
-    'SETTINGS_FIND': (86, PICTURE, 'NONE', 'NOTHING', ''), 'PICTURE_SAFE': (87, PICTURE, 'NONE', 'NOTHING', ''),
+    'SETTINGS_FIND': (86, PICTURE, 'NONE', 'NOTHING', ''), 'PICTURE_SAFE': (87, PICTURE, 'NUMBER', 'NOTHING', ''),
     # the picture and its profiles
     'METERS': (128, PICTURE, 'NUMBER', 'NOTHING', ''), 'LOOK': (129, PICTURE, 'NUMBER', 'NOTHING', ''),
     'TRY': (130, PICTURE, 'NAMED', 'NOTHING', 'of the list'), 'TRY_SAVE': (131, PICTURE, 'NAMED', 'NOTHING', ''),
@@ -68,4 +68,12 @@ ORDERS = {
     'PHONE_OUT': (166, ADMINISTER, 'NAMED', 'NOTHING', ''), 'UPDATE': (167, ADMINISTER, 'NUMBER', 'NOTHING', 'to install it: a yes at the TV'),
     'KEYS': (184, ADMINISTER, 'NONE', 'NOTHING', ''), 'KEY_ADD': (185, ADMINISTER, 'WORDS', 'NOTHING', 'a yes at the TV'),
     'KEY_OUT': (186, ADMINISTER, 'NAMED', 'NOTHING', ''),
+    'ROOM': (151, PICTURE, 'NONE', 'NOTHING', ''), 'ROOM_FILE': (152, PICTURE, 'NAMED', 'NOTHING', 'of 64 MB'),
+    'ROOM_LOOK': (153, PICTURE, 'WORDS', 'NOTHING', ''), 'ROOM_DO': (154, PICTURE, 'NAMED', 'NOTHING', ''),
+    'SPEAKERS_PUT': (155, PICTURE, 'NAMED', 'NOTHING', ''), 'SPEAKERS_DO': (156, PICTURE, 'NAMED', 'NOTHING', ''),
+    # a screen with no picture
+    'SCREEN': (187, REMOTE, 'NONE', 'NOTHING', ''), 'SCREEN_LAST': (188, PICTURE, 'NONE', 'NOTHING', ''),
+    'SCREEN_LINK': (189, REMOTE, 'NONE', 'NOTHING', ''), 'SCREEN_OTHER': (190, PICTURE, 'NONE', 'NOTHING', ''),
+    'SCREEN_SEEN': (191, PICTURE, 'NUMBER', 'NOTHING', ''), 'START_CLEAN': (193, ADMINISTER, 'NUMBER', 'NOTHING', ''),
+    'RESTART_KODI': (192, REMOTE, 'NONE', 'NOTHING', 'while Kodi answers, of who may restart the PC'),
 }
