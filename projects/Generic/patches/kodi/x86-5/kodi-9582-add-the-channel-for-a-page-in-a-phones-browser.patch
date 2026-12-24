@@ -1,0 +1,3066 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:58:18 +0000
+Subject: [PATCH] [Hades][Web] Add the channel for a page in a phone's browser
+
+A phone controls the TV from a page in its browser, without an app. What
+Kodi has of it is here: it opens no port. A program of its own, that has
+no rights and no keys, answers the browsers and hands Kodi their messages
+through a local socket. Each one is closed with a key that only that phone
+and Kodi have, so whoever listens in the network, or takes that program,
+reads nothing and orders nothing.
+
+Noise.h: the handshakes of the Noise Protocol Framework (KK for a phone
+that was let in, XX with the secret of the code on the TV or without it),
+with OpenSSL's X25519, ChaCha20-Poly1305 and SHA-256. Both show six digits
+made of the handshake and of two nonces that neither can choose knowing
+the other's.
+
+Orders.h, Windows.h: the closed list of what a phone may ask for, and what
+each of four permissions may do in each window of Kodi. A window that is
+not in the list belongs to who may change the settings. A remote control
+uses add-ons, but does not install, remove or set up any.
+
+Phones.h: the phones that were let in. A guest is one until the next day;
+the others end after 90 days without use, never in the middle of a film.
+
+Channel.h, Service.h: the sessions, the orders, what the phones are told,
+and the thread that has the socket. It exists only while it is turned on
+and sleeps while nobody is there.
+
+Nothing uses it yet.
+---
+ cmake/treedata/common/network.txt    |   1 +
+ xbmc/guilib/WindowIDs.h              |   2 +
+ xbmc/network/hadesweb/CMakeLists.txt |  13 +
+ xbmc/network/hadesweb/Channel.cpp    | 811 +++++++++++++++++++++++++++
+ xbmc/network/hadesweb/Channel.h      | 240 ++++++++
+ xbmc/network/hadesweb/Noise.cpp      | 380 +++++++++++++
+ xbmc/network/hadesweb/Noise.h        | 151 +++++
+ xbmc/network/hadesweb/Orders.h       | 263 +++++++++
+ xbmc/network/hadesweb/Phones.cpp     | 268 +++++++++
+ xbmc/network/hadesweb/Phones.h       |  91 +++
+ xbmc/network/hadesweb/Service.cpp    | 295 ++++++++++
+ xbmc/network/hadesweb/Service.h      | 121 ++++
+ xbmc/network/hadesweb/Windows.h      | 288 ++++++++++
+ 13 files changed, 2924 insertions(+)
+ create mode 100644 xbmc/network/hadesweb/CMakeLists.txt
+ create mode 100644 xbmc/network/hadesweb/Channel.cpp
+ create mode 100644 xbmc/network/hadesweb/Channel.h
+ create mode 100644 xbmc/network/hadesweb/Noise.cpp
+ create mode 100644 xbmc/network/hadesweb/Noise.h
+ create mode 100644 xbmc/network/hadesweb/Orders.h
+ create mode 100644 xbmc/network/hadesweb/Phones.cpp
+ create mode 100644 xbmc/network/hadesweb/Phones.h
+ create mode 100644 xbmc/network/hadesweb/Service.cpp
+ create mode 100644 xbmc/network/hadesweb/Service.h
+ create mode 100644 xbmc/network/hadesweb/Windows.h
+
+diff --git a/cmake/treedata/common/network.txt b/cmake/treedata/common/network.txt
+index 46da314d776b5b9775c5d8c1b97ec30f53d28f63..287ad0f80764af1e4eb8c4818db690d3dd8512fe 100644
+--- a/cmake/treedata/common/network.txt
++++ b/cmake/treedata/common/network.txt
+@@ -1,2 +1,3 @@
+ xbmc/network                           network
++xbmc/network/hadesweb                  network/hadesweb
+ xbmc/network/websocket                 network/websocket
+diff --git a/xbmc/guilib/WindowIDs.h b/xbmc/guilib/WindowIDs.h
+index 75a270c42ab77d003676c7759824212bfc075fe6..66816a15fa9c2235e114c03b0ad9380595ad86ed 100644
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -75,6 +75,8 @@
+ #define WINDOW_DIALOG_HADES_COMPARE 10197
+ //! Hades: the line of the player information that stays over a video (CGUIDialogHadesMiniInfo)
+ #define WINDOW_DIALOG_HADES_MINI_INFO 10194
++//! Hades: letting a phone in to the page in its browser (CGUIDialogHadesPhone)
++#define WINDOW_DIALOG_HADES_PHONE 10200
+ #define WINDOW_DIALOG_MUSIC_OSD           10120
+ #define WINDOW_DIALOG_VIS_SETTINGS        10121
+ #define WINDOW_DIALOG_VIS_PRESET_LIST     10122
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b028d96fef96a8f744122c0d27eb6202da0efe5
+--- /dev/null
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -0,0 +1,13 @@
++set(SOURCES Channel.cpp
++            Noise.cpp
++            Phones.cpp
++            Service.cpp)
++
++set(HEADERS Channel.h
++            Noise.h
++            Orders.h
++            Phones.h
++            Service.h
++            Windows.h)
++
++core_add_library(network_hadesweb)
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..28d0e4201d6be82a4de3f44217b7be9cb49e12c5
+--- /dev/null
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -0,0 +1,811 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Channel.h"
++
++#include <algorithm>
++#include <utility>
++
++namespace HADESWEB
++{
++namespace
++{
++constexpr std::string_view PROLOGUE = "hades-web 1";
++
++// with the porter
++constexpr uint8_t CALL = 1, STREAM = 2, GONE = 3;
++constexpr uint8_t REPLY = 1, PART = 2, END = 3;
++// from a phone
++constexpr uint8_t HELLO = 1, CODE = 2, NUMBER = 3, NAME = 4, ORDER = 5, LISTEN = 6;
++// to a phone
++constexpr uint8_t HELLO_BACK = 17, MEET_BACK = 18, ANSWER = 21, REFUSED = 31;
++// in a sealed message of a phone, besides the orders (Op)
++constexpr uint8_t NONCE = 0xF0, LEAVE = 0xF1;
++// the two ways in which Kodi numbers what it seals
++constexpr uint8_t PARTS = 0, ANSWERS = 1;
++
++constexpr size_t SID = 16;
++constexpr size_t HEAD = 1 + SID; // what is sealed too: the type and the session
++constexpr size_t FILL = 64;
++constexpr size_t MOST_NAME = 256;
++constexpr size_t MOST_MEETINGS = 4;
++constexpr int MOST_WAITING = 4;
++constexpr double HANDSHAKES_A_SECOND = 5.0;
++constexpr double HANDSHAKES_AT_ONCE = 20.0;
++
++template<typename T>
++void Put(Bytes& out, T value)
++{
++  for (size_t i = 0; i < sizeof(T); ++i)
++    out.push_back(static_cast<uint8_t>(value >> (8 * i)));
++}
++
++template<typename T>
++T Get(View data)
++{
++  T value = 0;
++  for (size_t i = 0; i < sizeof(T); ++i)
++    value |= static_cast<T>(data[i]) << (8 * i);
++  return value;
++}
++
++//! What a phone sealed, out of its length and its zeros
++std::optional<View> Unfill(View plain)
++{
++  if (plain.size() < 2 || plain.size() % FILL)
++    return std::nullopt;
++  const size_t size = Get<uint16_t>(plain);
++  if (size > plain.size() - 2 || std::ranges::any_of(plain.subspan(2 + size), [](uint8_t b) { return b != 0; }))
++    return std::nullopt;
++  return plain.subspan(2, size);
++}
++} // namespace
++
++bool SecretKey(View secret, Key& psk)
++{
++  return CRYPTO::HmacSha256(secret, {AsView("hades-web code")}, psk);
++}
++
++uint32_t NumberOf(const Key& hash, View phoneNonce, View ownNonce)
++{
++  Key out{};
++  if (!CRYPTO::HmacSha256(hash, {AsView("hades-web number"), phoneNonce, ownNonce}, out))
++    return 0;
++  return static_cast<uint32_t>(Get<uint64_t>(out) % 1000000);
++}
++
++bool Commitment(const Key& hash, const Key& ownNonce, Key& out)
++{
++  return CRYPTO::HmacSha256(ownNonce, {AsView("hades-web commitment"), hash}, out);
++}
++
++std::string JsonString(std::string_view text)
++{
++  constexpr std::string_view digits = "0123456789abcdef";
++  std::string out = "\"";
++  for (const char c : text)
++  {
++    const uint8_t b = static_cast<uint8_t>(c);
++    if (c == '"' || c == '\\')
++      (out += '\\') += c;
++    else if (b < 0x20)
++      ((out += "\\u00") += digits[b >> 4]) += digits[b & 15];
++    else
++      out += c;
++  }
++  return out += '"';
++}
++
++// ---------------------------------------------------------------------------------------------- with the porter
++
++void CChannel::Send(uint8_t kind, uint32_t exchange, View data)
++{
++  Bytes packet;
++  packet.reserve(5 + data.size());
++  packet.push_back(kind);
++  Put(packet, exchange);
++  packet.insert(packet.end(), data.begin(), data.end());
++  m_host.ToPorter(std::move(packet));
++}
++
++void CChannel::Refuse(uint32_t exchange, Refusal why)
++{
++  const std::array<uint8_t, 2> box{REFUSED, static_cast<uint8_t>(why)};
++  Send(REPLY, exchange, box);
++}
++
++void CChannel::FromPorter(View packet, int64_t now)
++{
++  m_now = now;
++  if (packet.size() < 5 || packet.size() > MOST_PACKET + 5)
++    return;
++  const uint32_t exchange = Get<uint32_t>(packet.subspan(1));
++  const View box = packet.subspan(5);
++  if (exchange == NO_EXCHANGE)
++    return;
++  if (packet[0] == CALL)
++    Call(exchange, box, now);
++  else if (packet[0] == STREAM)
++    Stream(exchange, box, now);
++  else if (packet[0] == GONE)
++  {
++    for (const auto& session : m_sessions)
++    {
++      if (session->stream != exchange)
++        continue;
++      session->stream = NO_EXCHANGE;
++      session->used = now;
++      // who asked to be let in and left is not asked about
++      if (session->stranger)
++        DropCandidate();
++      break;
++    }
++  }
++}
++
++void CChannel::PorterGone()
++{
++  for (const auto& session : m_sessions)
++  {
++    session->stream = NO_EXCHANGE;
++    session->used = m_now;
++  }
++  m_waiting.clear();
++  for (const auto& session : m_sessions)
++    session->waiting = 0;
++  if (m_window && m_window->candidate)
++    DropCandidate();
++}
++
++void CChannel::End()
++{
++  CloseWindow();
++  m_sessions.clear();
++  m_waiting.clear();
++  m_sections.clear();
++}
++
++void CChannel::Call(uint32_t exchange, View box, int64_t now)
++{
++  switch (box.empty() ? 0 : box[0])
++  {
++    case HELLO:
++      return Hello(exchange, box.subspan(1), now);
++    case CODE:
++      return Meet(exchange, box.subspan(1), true, now);
++    case NUMBER:
++      return Meet(exchange, box.subspan(1), false, now);
++    case NAME:
++      return Name(exchange, box.subspan(1), now);
++    case ORDER:
++      return Ordered(exchange, box, now);
++    default:
++      return Refuse(exchange, Refusal::FORM);
++  }
++}
++
++bool CChannel::HandshakeAllowed(int64_t now)
++{
++  if (!m_started)
++  {
++    m_started = true;
++    m_handshakes = HANDSHAKES_AT_ONCE;
++    m_handshakesAt = now;
++  }
++  m_handshakes = std::min(HANDSHAKES_AT_ONCE, m_handshakes + HANDSHAKES_A_SECOND * static_cast<double>(now - m_handshakesAt) / 1000.0);
++  m_handshakesAt = now;
++  if (m_handshakes < 1.0)
++    return false;
++  m_handshakes -= 1.0;
++  return true;
++}
++
++// ---------------------------------------------------------------------------------------------- a phone that is known
++
++void CChannel::Hello(uint32_t exchange, View box, int64_t now)
++{
++  PhoneId id;
++  if (box.size() < id.size())
++    return Refuse(exchange, Refusal::FORM);
++  std::copy_n(box.begin(), id.size(), id.begin());
++  const Phone* phone = m_phones.Find(id);
++  if (phone && HasEnded(*phone, m_host.Time(), m_host.Watching()))
++  {
++    DropPhone(id, "ended");
++    phone = nullptr;
++  }
++  if (!phone || !m_phones.HasKey())
++    return Refuse(exchange, Refusal::UNKNOWN);
++  if (!HandshakeAllowed(now))
++    return Refuse(exchange, Refusal::BUSY);
++
++  Bytes prologue(PROLOGUE.begin(), PROLOGUE.end());
++  prologue.insert(prologue.end(), id.begin(), id.end());
++  CHandshake handshake(CHandshake::Pattern::KK, false, prologue, m_phones.Own(), &phone->pub, nullptr);
++  Bytes payload, message;
++  if (!handshake.Read(box.subspan(id.size()), payload) || !payload.empty())
++    return Refuse(exchange, Refusal::UNKNOWN);
++  SessionId sid;
++  if (!CRYPTO::Random(sid) || !handshake.Write({}, message))
++    return Refuse(exchange, Refusal::BUSY);
++  auto keys = handshake.Split();
++  if (!keys || !AddSession(sid, id, std::move(*keys), now))
++    return Refuse(exchange, Refusal::BUSY);
++  Bytes reply{HELLO_BACK};
++  reply.insert(reply.end(), sid.begin(), sid.end());
++  reply.insert(reply.end(), message.begin(), message.end());
++  Send(REPLY, exchange, reply);
++}
++
++CChannel::Session* CChannel::AddSession(const SessionId& sid, const PhoneId& phone, CHandshake::Keys&& keys, int64_t now)
++{
++  // One that never proved itself may be the first message of another day played back: it takes the place of no
++  // session that did. Those of the same phone make room first, then the one unused for longest.
++  const auto worst = [this](const PhoneId* of) -> Session*
++  {
++    Session* out = nullptr;
++    for (const auto& s : m_sessions)
++    {
++      if (s->stranger || (of && s->phone != *of))
++        continue;
++      const auto rank = [](const Session& x) { return std::tuple(x.proved, x.stream != NO_EXCHANGE, x.used); };
++      if (!out || rank(*s) < rank(*out))
++        out = s.get();
++    }
++    return out;
++  };
++  const auto unproved = std::ranges::count_if(m_sessions, [&phone](const auto& s) { return s->phone == phone && !s->proved; });
++  if (unproved >= static_cast<long>(MOST_OF_A_PHONE))
++    if (Session* old = worst(&phone))
++      Drop(old->sid, nullptr);
++  if (m_sessions.size() >= MOST_SESSIONS)
++  {
++    Session* old = worst(nullptr);
++    if (!old || old->proved)
++      return nullptr;
++    Drop(old->sid, nullptr);
++  }
++  auto session = std::make_unique<Session>();
++  session->sid = sid;
++  session->phone = phone;
++  session->keys = keys;
++  session->used = now;
++  m_sessions.push_back(std::move(session));
++  return m_sessions.back().get();
++}
++
++CChannel::Session* CChannel::Find(const SessionId& sid)
++{
++  const auto session = std::ranges::find_if(m_sessions, [&sid](const auto& s) { return s->sid == sid; });
++  return session == m_sessions.end() ? nullptr : session->get();
++}
++
++//! The session of a sealed message, opened; none: it is refused, and nothing of it was looked at
++CChannel::Session* CChannel::Opened(View box, uint8_t type, Bytes& plain, int64_t now)
++{
++  if (box.size() < HEAD + 8 + 16 || box[0] != type)
++    return nullptr;
++  SessionId sid;
++  std::copy_n(box.begin() + 1, SID, sid.begin());
++  Session* session = Find(sid);
++  if (!session)
++    return nullptr;
++  const uint64_t n = Get<uint64_t>(box.subspan(HEAD));
++  if (n < session->in || n >> 56 ||
++      !CRYPTO::Open(session->keys.toResponder, n, box.first(HEAD), box.subspan(HEAD + 8), plain))
++    return nullptr;
++  session->in = n + 1;
++  session->used = now;
++  if (!session->proved)
++  {
++    session->proved = true;
++    // now that it is the phone itself: its sessions of before, but the last one, go
++    if (!session->stranger)
++    {
++      for (;;)
++      {
++        Session* old = nullptr;
++        size_t count = 0;
++        for (const auto& s : m_sessions)
++        {
++          if (s->phone != session->phone || !s->proved || s->stranger)
++            continue;
++          ++count;
++          if (s.get() != session && (!old || s->used < old->used))
++            old = s.get();
++        }
++        if (count <= MOST_OF_A_PHONE || !old)
++          break;
++        Drop(old->sid, "other");
++      }
++    }
++  }
++  if (!session->stranger)
++  {
++    const Phone* phone = m_phones.Find(session->phone);
++    if (!phone || HasEnded(*phone, m_host.Time(), m_host.Watching()))
++    {
++      DropPhone(session->phone, "ended");
++      return nullptr;
++    }
++    if (m_phones.Used(session->phone, m_host.Time()))
++      m_host.PhonesChanged();
++  }
++  return session;
++}
++
++// ---------------------------------------------------------------------------------------------- what is sealed
++
++bool CChannel::Seal(Session& session, uint8_t type, uint8_t way, View plain, Bytes& box)
++{
++  Bytes ad{type};
++  ad.insert(ad.end(), session.sid.begin(), session.sid.end());
++  const uint64_t n = static_cast<uint64_t>(way) << 56 | session.out[way]++;
++  Put(box, n);
++  return CRYPTO::Seal(session.keys.toInitiator, n, ad, plain, box);
++}
++
++void CChannel::Answer(Session& session, uint32_t exchange, View plain)
++{
++  Bytes box{ANSWER};
++  if (Seal(session, ANSWER, ANSWERS, plain, box))
++    Send(REPLY, exchange, box);
++  else
++    Refuse(exchange, Refusal::BUSY);
++}
++
++void CChannel::Say(Session& session, std::string json, int64_t now)
++{
++  if (session.stream == NO_EXCHANGE)
++    return;
++  json.resize((json.size() / FILL + 1) * FILL, ' ');
++  Bytes part;
++  Put(part, static_cast<uint32_t>(8 + json.size() + 16));
++  if (Seal(session, LISTEN, PARTS, AsView(json), part))
++    Send(PART, session.stream, part);
++  session.said = now;
++}
++
++// ---------------------------------------------------------------------------------------------- orders
++
++void CChannel::Ordered(uint32_t exchange, View box, int64_t now)
++{
++  Bytes plain;
++  Session* session = Opened(box, ORDER, plain, now);
++  if (!session)
++    return Refuse(exchange, Refusal::SESSION);
++  const uint64_t n = session->in - 1;
++  const auto message = Unfill(plain);
++  if (!message)
++    return Refuse(exchange, Refusal::FORM);
++  if (session->stranger)
++    return Compare(*session, exchange, *message, now);
++
++  const auto result = [&](Result r)
++  {
++    Answer(*session, exchange,
++           AsView("j{\"re\":" + std::to_string(n) + ",\"result\":\"" + ResultName(r) + "\"}"));
++  };
++  if (message->size() == 1 && (*message)[0] == LEAVE)
++  {
++    result(Result::DONE);
++    return DropPhone(PhoneId(session->phone), "left");
++  }
++  const auto order = ParseOrder(*message);
++  if (!order)
++    return Refuse(exchange, Refusal::FORM);
++  const Phone* phone = m_phones.Find(session->phone);
++  if (!phone || !May(phone->level, order->op))
++    return result(Result::LEVEL);
++  if (session->waiting >= MOST_WAITING)
++    return result(Result::BUSY);
++  ++session->waiting;
++  const uint64_t ticket = ++m_ticket;
++  m_waiting[ticket] = {session->sid, exchange, n};
++  m_host.Carry(ticket, phone->level, *order);
++}
++
++void CChannel::Done(uint64_t ticket, Result result, View image)
++{
++  const auto waiting = m_waiting.find(ticket);
++  if (waiting == m_waiting.end())
++    return;
++  const Waiting order = waiting->second;
++  m_waiting.erase(waiting);
++  Session* session = Find(order.sid);
++  if (!session)
++    return Refuse(order.exchange, Refusal::SESSION);
++  --session->waiting;
++  if (result == Result::DONE && !image.empty() && image.size() <= MOST_PACKET - 64)
++  {
++    Bytes plain{'i'};
++    Put(plain, order.n);
++    plain.insert(plain.end(), image.begin(), image.end());
++    return Answer(*session, order.exchange, plain);
++  }
++  Answer(*session, order.exchange,
++         AsView("j{\"re\":" + std::to_string(order.n) + ",\"result\":\"" + ResultName(result) + "\"}"));
++}
++
++// ---------------------------------------------------------------------------------------------- what the phones are told
++
++void CChannel::Stream(uint32_t exchange, View box, int64_t now)
++{
++  Bytes plain;
++  Session* session = Opened(box, LISTEN, plain, now);
++  const auto message = session ? Unfill(plain) : std::nullopt;
++  if (!message || !message->empty() || (session->stranger && !session->compared))
++    return Refuse(exchange, session ? Refusal::FORM : Refusal::SESSION);
++  // (one at a time: the one before is a connection that died without a word)
++  if (session->stream != NO_EXCHANGE)
++    Send(END, session->stream, {});
++  session->stream = exchange;
++  session->told.clear();
++  session->me.clear();
++  session->said = now;
++  if (session->stranger)
++    Say(*session, "{\"asked\":true}", now);
++  else
++    Update(*session, now);
++}
++
++void CChannel::Tell(std::string_view section, Level least, std::string json)
++{
++  Section& s = m_sections[std::string(section)];
++  if (s.revision && s.json == json && s.least == least)
++    return;
++  s.json = std::move(json);
++  s.least = least;
++  s.revision = ++m_revision;
++}
++
++//! What changed since this session was told, in one message
++void CChannel::Update(Session& session, int64_t now)
++{
++  const Phone* phone = m_phones.Find(session.phone);
++  if (session.stream == NO_EXCHANGE || session.stranger || !phone)
++    return;
++  std::string out;
++  const auto add = [&out](std::string_view name, std::string_view json)
++  {
++    out += out.empty() ? "{" : ",";
++    out += JsonString(name);
++    out += ':';
++    out += json;
++  };
++  std::string me =
++      "{\"level\":" + std::to_string(static_cast<int>(phone->level)) + ",\"name\":" + JsonString(phone->name);
++  // (a guest knows from the beginning when it ends)
++  if (phone->level == Level::GUEST && phone->since >= CLOCK_IS_SET)
++    me += ",\"until\":" + std::to_string(phone->since + GUEST_LASTS);
++  me += "}";
++  if (me != session.me)
++  {
++    add("me", me);
++    // (the clock of the times in what it is told, so that it can work out how far a film is by itself)
++    add("clock", std::to_string(now));
++    session.me = me;
++  }
++  for (const auto& [name, section] : m_sections)
++  {
++    const auto told = session.told.find(name);
++    if (phone->level < section.least)
++    {
++      // (what it may not know any longer goes from its screen too)
++      if (told != session.told.end())
++      {
++        add(name, "null");
++        session.told.erase(told);
++      }
++    }
++    else if (told == session.told.end() || told->second != section.revision)
++    {
++      add(name, section.json);
++      session.told[name] = section.revision;
++    }
++  }
++  if (!out.empty())
++    Say(session, out + "}", now);
++  else if (now - session.said >= PULSE_MS)
++    Say(session, "{}", now);
++}
++
++void CChannel::Flush(int64_t now)
++{
++  m_now = now;
++  for (const auto& session : m_sessions)
++    Update(*session, now);
++}
++
++bool CChannel::Listened() const
++{
++  return std::ranges::any_of(m_sessions, [](const auto& s) { return !s->stranger && s->stream != NO_EXCHANGE; });
++}
++
++// ---------------------------------------------------------------------------------------------- letting a phone in
++
++std::optional<std::array<uint8_t, 16>> CChannel::OpenWindow(int64_t now)
++{
++  CloseWindow();
++  Window window;
++  if ((!m_phones.HasKey() && !m_phones.MakeKey()) || !CRYPTO::Random(window.secret))
++    return std::nullopt;
++  m_host.PhonesChanged();
++  window.until = now + WINDOW_MS;
++  m_window = window;
++  m_now = now;
++  return m_window->secret;
++}
++
++void CChannel::CloseWindow()
++{
++  if (!m_window)
++    return;
++  const bool asked = m_window->candidate.has_value();
++  const SessionId sid = m_window->sid;
++  CRYPTO::Wipe(m_window->secret);
++  m_window.reset();
++  m_meetings.clear();
++  if (asked)
++    Drop(sid, "no");
++}
++
++int64_t CChannel::WindowLeft(int64_t now) const
++{
++  return m_window ? std::max<int64_t>(0, m_window->until - now) : 0;
++}
++
++//! The phone that asked went away: one try for each time that the window is opened
++void CChannel::DropCandidate()
++{
++  if (!m_window || !m_window->candidate)
++    return;
++  CloseWindow();
++  m_host.CandidateGone();
++}
++
++void CChannel::Meet(uint32_t exchange, View box, bool scanned, int64_t now)
++{
++  // One phone for each time the window is opened; but who read the code on the TV goes before who only wrote the
++  // address, which anybody in the network could.
++  if (!m_window || (m_window->candidate && (m_window->candidate->scanned || !scanned)))
++    return Refuse(exchange, Refusal::CLOSED);
++  if (!HandshakeAllowed(now))
++    return Refuse(exchange, Refusal::BUSY);
++  Key psk{};
++  if (scanned && !SecretKey(m_window->secret, psk))
++    return Refuse(exchange, Refusal::BUSY);
++  Meeting meeting;
++  meeting.handshake =
++      std::make_unique<CHandshake>(scanned ? CHandshake::Pattern::XXPSK0 : CHandshake::Pattern::XX, false,
++                                   AsView(PROLOGUE), m_phones.Own(), nullptr, scanned ? &psk : nullptr);
++  CRYPTO::Wipe(psk);
++  meeting.scanned = scanned;
++  meeting.since = now;
++  Bytes payload, message;
++  if (!meeting.handshake->Read(box, payload) || !payload.empty())
++    return Refuse(exchange, scanned ? Refusal::CLOSED : Refusal::FORM);
++  if (!CRYPTO::Random(meeting.sid) || !meeting.handshake->Write({}, message))
++    return Refuse(exchange, Refusal::BUSY);
++  Bytes reply{MEET_BACK};
++  reply.insert(reply.end(), meeting.sid.begin(), meeting.sid.end());
++  reply.insert(reply.end(), message.begin(), message.end());
++  if (m_meetings.size() >= MOST_MEETINGS)
++  {
++    // (those that read the code are not thrown out by those that did not)
++    const auto old = std::ranges::min_element(m_meetings, {}, [](const Meeting& m) { return std::pair(m.scanned, m.since); });
++    if (old->scanned && !scanned)
++      return Refuse(exchange, Refusal::BUSY);
++    m_meetings.erase(old);
++  }
++  m_meetings.push_back(std::move(meeting));
++  Send(REPLY, exchange, reply);
++}
++
++void CChannel::Name(uint32_t exchange, View box, int64_t now)
++{
++  SessionId sid;
++  if (box.size() < sid.size() || box.size() > MOST_NAME + 128)
++    return Refuse(exchange, Refusal::FORM);
++  std::copy_n(box.begin(), sid.size(), sid.begin());
++  const auto found = std::ranges::find_if(m_meetings, [&sid](const Meeting& m) { return m.sid == sid; });
++  if (!m_window || found == m_meetings.end())
++    return Refuse(exchange, Refusal::CLOSED);
++  const Meeting meeting = std::move(*found);
++  m_meetings.erase(found);
++  if (m_window->candidate && (m_window->candidate->scanned || !meeting.scanned))
++    return Refuse(exchange, Refusal::CLOSED);
++  Bytes name;
++  std::optional<CHandshake::Keys> keys;
++  if (!meeting.handshake->Read(box.subspan(sid.size()), name) || name.size() > MOST_NAME ||
++      !(keys = meeting.handshake->Split()))
++    return Refuse(exchange, Refusal::FORM);
++  Key commitment{};
++  Key nonce{};
++  if (!CRYPTO::Random(nonce) || !Commitment(keys->hash, nonce, commitment))
++    return Refuse(exchange, Refusal::BUSY);
++
++  // it takes the place of one that only wrote the address
++  if (m_window->candidate)
++    Drop(SessionId(m_window->sid), "no");
++  // (beside the sessions of the phones that are in: they do not push it out, nor it them)
++  auto session = std::make_unique<Session>();
++  session->sid = sid;
++  session->keys = *keys;
++  session->used = now;
++  session->stranger = true;
++  session->ownNonce = nonce;
++  m_window->sid = sid;
++  m_window->pub = meeting.handshake->Remote();
++  m_window->asked = false;
++  Candidate candidate;
++  candidate.serial = ++m_serial;
++  candidate.name = CleanName(std::string_view(reinterpret_cast<const char*>(name.data()), name.size()));
++  candidate.scanned = meeting.scanned;
++  m_window->candidate = candidate;
++  m_sessions.push_back(std::move(session));
++  Bytes plain{'c'};
++  plain.insert(plain.end(), commitment.begin(), commitment.end());
++  Answer(*m_sessions.back(), exchange, plain);
++}
++
++//! The phone's own nonce, once it has Kodi's commitment: now Kodi's, and the number on both
++void CChannel::Compare(Session& session, uint32_t exchange, View message, int64_t now)
++{
++  if (!m_window || !m_window->candidate || m_window->sid != session.sid || session.compared ||
++      message.size() != 1 + session.ownNonce.size() || message[0] != NONCE)
++    return Refuse(exchange, Refusal::FORM);
++  session.compared = true;
++  m_window->candidate->number = NumberOf(session.keys.hash, message.subspan(1), session.ownNonce);
++  m_window->asked = true;
++  m_window->until = now + WINDOW_MS;
++  Bytes plain{'n'};
++  plain.insert(plain.end(), session.ownNonce.begin(), session.ownNonce.end());
++  Answer(session, exchange, plain);
++  m_host.Ask(*m_window->candidate);
++}
++
++bool CChannel::Answer(uint64_t serial, std::optional<Level> level)
++{
++  if (!m_window || !m_window->asked || !m_window->candidate || m_window->candidate->serial != serial)
++    return false;
++  bool in = false;
++  Session* session = Find(m_window->sid);
++  if (session && level && m_phones.Add(m_window->pub, m_window->candidate->name, *level, m_host.Time()))
++  {
++    // (what it could do before as the phone that it was, if it was one, was with another permission)
++    const PhoneId id = IdOf(m_window->pub);
++    Say(*session, "{\"in\":" + std::to_string(static_cast<int>(*level)) + "}", m_now);
++    const SessionId sid = session->sid;
++    m_window->candidate.reset();
++    Drop(sid, nullptr);
++    std::vector<SessionId> before;
++    for (const auto& s : m_sessions)
++      if (s->phone == id && !s->stranger)
++        before.push_back(s->sid);
++    for (const SessionId& s : before)
++      Drop(s, "other");
++    m_host.PhonesChanged();
++    in = true;
++  }
++  CloseWindow();
++  return in;
++}
++
++// ---------------------------------------------------------------------------------------------- the end of a session
++
++//! why: said to who listens; none: nothing is said
++void CChannel::Drop(const SessionId& sid, const char* why)
++{
++  const auto found = std::ranges::find_if(m_sessions, [&sid](const auto& s) { return s->sid == sid; });
++  if (found == m_sessions.end())
++    return;
++  // (off the list first: nothing else is said in it)
++  const std::unique_ptr<Session> session = std::move(*found);
++  m_sessions.erase(found);
++  if (session->stream != NO_EXCHANGE)
++  {
++    if (why)
++      Say(*session, std::string("{\"bye\":\"") + why + "\"}", m_now);
++    Send(END, session->stream, {});
++  }
++}
++
++void CChannel::DropPhone(const PhoneId& id, const char* why)
++{
++  std::vector<SessionId> sessions;
++  for (const auto& s : m_sessions)
++    if (s->phone == id && !s->stranger)
++      sessions.push_back(s->sid);
++  for (const SessionId& sid : sessions)
++    Drop(sid, why);
++  if (m_phones.Remove(id))
++    m_host.PhonesChanged();
++}
++
++void CChannel::Remove(const PhoneId& id)
++{
++  DropPhone(PhoneId(id), "removed");
++}
++
++void CChannel::SetLevel(const PhoneId& id, Level level)
++{
++  if (!m_phones.SetLevel(id, level, m_host.Time()))
++    return;
++  m_host.PhonesChanged();
++  Flush(m_now);
++}
++
++void CChannel::SetName(const PhoneId& id, std::string_view name)
++{
++  if (!m_phones.SetName(id, name))
++    return;
++  m_host.PhonesChanged();
++  Flush(m_now);
++}
++
++void CChannel::Tick(int64_t now)
++{
++  m_now = now;
++  std::erase_if(m_meetings, [now](const Meeting& m) { return now - m.since >= HANDSHAKE_MS; });
++  if (m_window)
++  {
++    Session* session = m_window->candidate ? Find(m_window->sid) : nullptr;
++    // who asks has to go on, and to stay: without its stream it is not there
++    if (m_window->candidate && (!session || (session->stream == NO_EXCHANGE && now - session->used >= HANDSHAKE_MS)))
++      DropCandidate();
++    else if (now >= m_window->until)
++    {
++      const bool asked = m_window->candidate.has_value();
++      CloseWindow();
++      if (asked)
++        m_host.CandidateGone();
++    }
++  }
++  std::vector<SessionId> old;
++  std::vector<PhoneId> ended;
++  for (const auto& s : m_sessions)
++  {
++    if (s->stranger)
++      continue;
++    if (s->stream == NO_EXCHANGE && now - s->used >= (s->proved ? UNUSED_MS : HANDSHAKE_MS))
++      old.push_back(s->sid);
++    else if (const Phone* phone = m_phones.Find(s->phone))
++    {
++      // who listens uses it
++      if (s->stream != NO_EXCHANGE && phone->level != Level::GUEST && m_phones.Used(s->phone, m_host.Time()))
++        m_host.PhonesChanged();
++      if (HasEnded(*phone, m_host.Time(), m_host.Watching()))
++        ended.push_back(s->phone);
++    }
++  }
++  for (const SessionId& sid : old)
++    Drop(sid, nullptr);
++  for (const PhoneId& id : ended)
++    DropPhone(id, "ended");
++  for (const auto& s : m_sessions)
++    if (now - s->said >= PULSE_MS)
++      s->stranger ? Say(*s, "{}", now) : Update(*s, now);
++}
++
++std::optional<int64_t> CChannel::NextTick(int64_t now) const
++{
++  std::optional<int64_t> next;
++  const auto by = [&next](int64_t when) { next = next ? std::min(*next, when) : when; };
++  if (m_window)
++    by(m_window->until);
++  for (const Meeting& m : m_meetings)
++    by(m.since + HANDSHAKE_MS);
++  for (const auto& s : m_sessions)
++    by(s->stream != NO_EXCHANGE ? s->said + PULSE_MS : s->used + (s->proved ? UNUSED_MS : HANDSHAKE_MS));
++  if (!next)
++    return std::nullopt;
++  return std::max<int64_t>(0, *next - now);
++}
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Channel.h b/xbmc/network/hadesweb/Channel.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8470541fc111dacfe974731e9fc3d2f447f5092a
+--- /dev/null
++++ b/xbmc/network/hadesweb/Channel.h
+@@ -0,0 +1,240 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Noise.h"
++#include "Orders.h"
++#include "Phones.h"
++
++#include <array>
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++/*!
++ * Hades: the channel between Kodi and the phones that control it from their browser.
++ *
++ * Kodi opens no port for it. A program of its own, the porter (hades-web: a user with no rights, that reads no file and
++ * reaches no network), answers the browsers, and hands Kodi what they send through a local socket without being able to
++ * read it: each message is closed with a key that only that phone and Kodi have. What is here opens them, asks what the
++ * phone is allowed, and hands on one of the orders of Orders.h, or nothing. It knows nothing else of Kodi (IHost), and
++ * a phone that was not let in gets no further than the first check of its first message.
++ *
++ * With the porter, in packets: a byte that says what it is, the number of the exchange (4 bytes, little endian) and the
++ * rest. An exchange is one request of a browser.
++ *
++ *   from the porter  1 CALL a request with its body; 2 STREAM the same, whose answer stays open; 3 GONE it went away
++ *   to the porter    1 REPLY the whole answer; 2 PART some of the answer that stays open; 3 END its end
++ *
++ * With a phone, in the body of a request (numbers little endian, sid: the 16 bytes that name a session):
++ *
++ *   1 HELLO   id of the phone (16), first message of Noise KK    answer 17: sid, second message
++ *   2 CODE    first message of Noise XXpsk0                      answer 18: sid, second message
++ *   3 NUMBER  first message of Noise XX                          answer 18: sid, second message
++ *   4 NAME    sid, third message, with the name of the phone     answer 21 (below): 'c' and a commitment (32)
++ *   5 ORDER   sid, n (8), sealed                                 answer 21: n (8), sealed
++ *   6 LISTEN  sid, n (8), sealed, empty (a STREAM)               parts: length (4), n (8), sealed
++ *   any of them, where it is not taken: 31 and why (Refusal), which nobody signs: the phone only tells it
++ *
++ * Sealed: ChaCha20-Poly1305 with the key of that direction of the session, n as its nonce, and the type and the sid as
++ * its additional data. The n of a phone only goes up; those of Kodi start at 0 in LISTEN and at 2^56 in the answers, one
++ * by one. What a phone seals is its length (2) and itself, filled up with zeros to a multiple of 64: a key and a letter
++ * look the same from outside.
++ */
++namespace HADESWEB
++{
++
++using SessionId = std::array<uint8_t, 16>;
++
++enum class Refusal : uint8_t
++{
++  UNKNOWN = 1, //!< a phone that is not let in, or no longer
++  CLOSED = 2, //!< nobody at the TV is letting a phone in
++  BUSY = 3,
++  FORM = 4, //!< it is not a message of these
++  SESSION = 5, //!< a session that there is not (any longer): say hello again
++};
++
++//! A phone that asks to be let in
++struct Candidate
++{
++  uint64_t serial{0}; //!< of it, for the answer
++  std::string name;
++  uint32_t number{0}; //!< the six digits that the phone shows too
++  bool scanned{false}; //!< it read the code on the TV
++};
++
++class IHost
++{
++public:
++  virtual ~IHost() = default;
++
++  virtual void ToPorter(Bytes&& packet) = 0;
++  //! An order of a phone that may give it. It is checked again where it is carried out (Windows.h Check()), and
++  //! CChannel::Done() says what came of it, now or later
++  virtual void Carry(uint64_t ticket, Level level, const Order& order) = 0;
++  //! Shows the question on the TV, in place of the one before if there is one; CChannel::Answer()
++  virtual void Ask(const Candidate& candidate) = 0;
++  //! The phone that was asked about is not there any more
++  virtual void CandidateGone() = 0;
++  //! The phones changed: to be saved
++  virtual void PhonesChanged() = 0;
++  //! The time, in seconds since 1970, and when the video that plays began (0: none)
++  virtual int64_t Time() = 0;
++  virtual int64_t Watching() = 0;
++};
++
++//! Of one thread, the one that has the socket of the porter
++class CChannel
++{
++public:
++  static constexpr size_t MOST_PACKET = 64 * 1024;
++  static constexpr size_t MOST_SESSIONS = 12;
++  static constexpr size_t MOST_OF_A_PHONE = 2;
++  static constexpr int64_t WINDOW_MS = 120 * 1000; //!< to let a phone in
++  static constexpr int64_t HANDSHAKE_MS = 10 * 1000;
++  static constexpr int64_t UNUSED_MS = 60 * 1000; //!< a session that nobody listens to
++  static constexpr int64_t PULSE_MS = 10 * 1000; //!< something is said to who listens at least this often
++
++  CChannel(IHost& host, CPhones& phones) : m_host(host), m_phones(phones) {}
++
++  //! What the porter sent, whoever it is; now: a clock in ms that goes forward
++  void FromPorter(View packet, int64_t now);
++  //! The porter went away, and its exchanges with it
++  void PorterGone();
++  //! It is turned off: nobody is told anything, and nothing of the sessions is kept
++  void End();
++  void Tick(int64_t now);
++  //! In how many ms Tick() has something to do; none: nothing until something else happens
++  std::optional<int64_t> NextTick(int64_t now) const;
++
++  //! Opens the window to let one phone in, which closes the one before. \return the secret for the code on the TV; none:
++  //! it could not be made
++  std::optional<std::array<uint8_t, 16>> OpenWindow(int64_t now);
++  void CloseWindow();
++  bool WindowOpen() const { return m_window.has_value(); }
++  int64_t WindowLeft(int64_t now) const;
++  //! What who is at the TV said of the phone with that serial; level: none is no. \return it is let in: a yes can come
++  //! when the phone has gone, or when there are too many
++  bool Answer(uint64_t serial, std::optional<Level> level);
++
++  //! A part of what the phones are told, in JSON; least: who may know it
++  void Tell(std::string_view section, Level least, std::string json);
++  void Flush(int64_t now);
++  bool Listened() const;
++
++  void Done(uint64_t ticket, Result result, View image = {});
++
++  void Remove(const PhoneId& id);
++  void SetLevel(const PhoneId& id, Level level);
++  void SetName(const PhoneId& id, std::string_view name);
++
++private:
++  static constexpr uint32_t NO_EXCHANGE = 0;
++
++  struct Session
++  {
++    SessionId sid{};
++    PhoneId phone{};
++    CHandshake::Keys keys;
++    uint64_t in{0}; //!< the n that comes next, at least
++    uint64_t out[2]{0, 0}; //!< of the parts, and of the answers
++    int64_t used{0};
++    bool proved{false}; //!< the phone sent something with the keys of this session
++    uint32_t stream{NO_EXCHANGE};
++    int64_t said{0};
++    int waiting{0}; //!< orders that are being carried out
++    std::map<std::string, uint64_t, std::less<>> told; //!< the revision of each section
++    std::string me;
++    // of a phone that asks to be let in
++    bool stranger{false};
++    Key ownNonce{};
++    bool compared{false};
++  };
++  struct Meeting //!< a handshake with a phone that is not known, before its last message
++  {
++    SessionId sid{};
++    std::unique_ptr<CHandshake> handshake;
++    bool scanned{false};
++    int64_t since{0};
++  };
++  struct Window
++  {
++    std::array<uint8_t, 16> secret{};
++    int64_t until{0};
++    std::optional<Candidate> candidate;
++    SessionId sid{}; //!< of the candidate
++    Key pub{};
++    bool asked{false};
++  };
++  struct Section
++  {
++    Level least{Level::GUEST};
++    std::string json;
++    uint64_t revision{0};
++  };
++  struct Waiting
++  {
++    SessionId sid{};
++    uint32_t exchange{0};
++    uint64_t n{0};
++  };
++
++  void Call(uint32_t exchange, View box, int64_t now);
++  void Stream(uint32_t exchange, View box, int64_t now);
++  void Hello(uint32_t exchange, View box, int64_t now);
++  void Meet(uint32_t exchange, View box, bool scanned, int64_t now);
++  void Name(uint32_t exchange, View box, int64_t now);
++  void Ordered(uint32_t exchange, View box, int64_t now);
++  void Compare(Session& session, uint32_t exchange, View message, int64_t now);
++
++  void Send(uint8_t kind, uint32_t exchange, View data);
++  void Refuse(uint32_t exchange, Refusal why);
++  bool Seal(Session& session, uint8_t type, uint8_t way, View plain, Bytes& box);
++  void Answer(Session& session, uint32_t exchange, View plain);
++  void Say(Session& session, std::string json, int64_t now);
++  void Update(Session& session, int64_t now);
++  Session* Opened(View box, uint8_t type, Bytes& plain, int64_t now);
++  Session* Find(const SessionId& sid);
++  Session* AddSession(const SessionId& sid, const PhoneId& phone, CHandshake::Keys&& keys, int64_t now);
++  void Drop(const SessionId& sid, const char* why);
++  void DropPhone(const PhoneId& id, const char* why);
++  void DropCandidate();
++  bool HandshakeAllowed(int64_t now);
++
++  IHost& m_host;
++  CPhones& m_phones;
++  std::vector<std::unique_ptr<Session>> m_sessions;
++  std::vector<Meeting> m_meetings;
++  std::optional<Window> m_window;
++  std::map<std::string, Section, std::less<>> m_sections;
++  std::map<uint64_t, Waiting> m_waiting;
++  uint64_t m_revision{0};
++  uint64_t m_ticket{0};
++  uint64_t m_serial{0};
++  double m_handshakes{0};
++  int64_t m_handshakesAt{0};
++  bool m_started{false};
++  int64_t m_now{0};
++};
++
++//! The code of the TV as a key of Noise XXpsk0
++bool SecretKey(View secret, Key& psk);
++//! The six digits that both show: hash is of the handshake, the nonces are the phone's and Kodi's
++uint32_t NumberOf(const Key& hash, View phoneNonce, View ownNonce);
++//! What Kodi says of its nonce before the phone says its own
++bool Commitment(const Key& hash, const Key& ownNonce, Key& out);
++
++std::string JsonString(std::string_view text);
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Noise.cpp b/xbmc/network/hadesweb/Noise.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4933a92567a131f3140095d9c0a46e2322e0befa
+--- /dev/null
++++ b/xbmc/network/hadesweb/Noise.cpp
+@@ -0,0 +1,380 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Noise.h"
++
++#include <algorithm>
++#include <climits>
++#include <cstring>
++#include <memory>
++
++#include <openssl/crypto.h>
++#include <openssl/evp.h>
++#include <openssl/rand.h>
++
++namespace HADESWEB
++{
++namespace
++{
++constexpr size_t TAG = 16;
++
++struct Free
++{
++  void operator()(EVP_MD_CTX* c) const { EVP_MD_CTX_free(c); }
++  void operator()(EVP_PKEY* k) const { EVP_PKEY_free(k); }
++  void operator()(EVP_PKEY_CTX* c) const { EVP_PKEY_CTX_free(c); }
++  void operator()(EVP_CIPHER_CTX* c) const { EVP_CIPHER_CTX_free(c); }
++};
++
++std::array<uint8_t, 12> Nonce(uint64_t n)
++{
++  std::array<uint8_t, 12> out{};
++  for (size_t i = 0; i < 8; ++i)
++    out[4 + i] = static_cast<uint8_t>(n >> (8 * i));
++  return out;
++}
++
++std::string_view Name(CHandshake::Pattern pattern)
++{
++  switch (pattern)
++  {
++    case CHandshake::Pattern::KK:
++      return "Noise_KK_25519_ChaChaPoly_SHA256";
++    case CHandshake::Pattern::XX:
++      return "Noise_XX_25519_ChaChaPoly_SHA256";
++    case CHandshake::Pattern::XXPSK0:
++      break;
++  }
++  return "Noise_XXpsk0_25519_ChaChaPoly_SHA256";
++}
++} // namespace
++
++namespace CRYPTO
++{
++bool Random(std::span<uint8_t> out)
++{
++  return out.size() <= INT_MAX && RAND_bytes(out.data(), static_cast<int>(out.size())) == 1;
++}
++
++bool Sha256(std::initializer_list<View> parts, Key& out)
++{
++  const std::unique_ptr<EVP_MD_CTX, Free> c(EVP_MD_CTX_new());
++  if (!c || EVP_DigestInit_ex(c.get(), EVP_sha256(), nullptr) != 1)
++    return false;
++  for (const View part : parts)
++    if (EVP_DigestUpdate(c.get(), part.data(), part.size()) != 1)
++      return false;
++  unsigned int size = 0;
++  return EVP_DigestFinal_ex(c.get(), out.data(), &size) == 1 && size == out.size();
++}
++
++bool HmacSha256(View key, std::initializer_list<View> parts, Key& out)
++{
++  Bytes data;
++  for (const View part : parts)
++    data.insert(data.end(), part.begin(), part.end());
++  size_t size = 0;
++  const bool made = EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, key.data(), key.size(),
++                              data.data(), data.size(), out.data(), out.size(), &size) != nullptr;
++  Wipe(data);
++  return made && size == out.size();
++}
++
++bool Hkdf(View salt, View secret, std::span<Key> out)
++{
++  Key prk{};
++  bool good = HmacSha256(salt, {secret}, prk);
++  View before{};
++  for (size_t i = 0; good && i < out.size(); ++i)
++  {
++    const uint8_t counter = static_cast<uint8_t>(i + 1);
++    good = HmacSha256(prk, {before, View(&counter, 1)}, out[i]);
++    before = out[i];
++  }
++  Wipe(prk);
++  return good;
++}
++
++bool PublicKey(const Key& secret, Key& pub)
++{
++  const std::unique_ptr<EVP_PKEY, Free> k(
++      EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, secret.data(), secret.size()));
++  size_t size = pub.size();
++  return k && EVP_PKEY_get_raw_public_key(k.get(), pub.data(), &size) == 1 && size == pub.size();
++}
++
++bool SharedSecret(const Key& secret, const Key& pub, Key& shared)
++{
++  const std::unique_ptr<EVP_PKEY, Free> own(
++      EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, secret.data(), secret.size()));
++  const std::unique_ptr<EVP_PKEY, Free> other(
++      EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, nullptr, pub.data(), pub.size()));
++  if (!own || !other)
++    return false;
++  const std::unique_ptr<EVP_PKEY_CTX, Free> c(EVP_PKEY_CTX_new(own.get(), nullptr));
++  size_t size = shared.size();
++  // (OpenSSL refuses the secret of zeros that a key of low order gives; asked again here all the same)
++  return c && EVP_PKEY_derive_init(c.get()) == 1 && EVP_PKEY_derive_set_peer(c.get(), other.get()) == 1 &&
++         EVP_PKEY_derive(c.get(), shared.data(), &size) == 1 && size == shared.size() &&
++         !Same(shared, Key{});
++}
++
++bool Seal(const Key& key, uint64_t nonce, View ad, View plain, Bytes& out)
++{
++  if (plain.size() > INT_MAX - TAG || ad.size() > INT_MAX)
++    return false;
++  const std::unique_ptr<EVP_CIPHER_CTX, Free> c(EVP_CIPHER_CTX_new());
++  const auto iv = Nonce(nonce);
++  const size_t at = out.size();
++  out.resize(at + plain.size() + TAG);
++  int size = 0;
++  const bool good =
++      c && EVP_EncryptInit_ex(c.get(), EVP_chacha20_poly1305(), nullptr, key.data(), iv.data()) == 1 &&
++      (ad.empty() || EVP_EncryptUpdate(c.get(), nullptr, &size, ad.data(), static_cast<int>(ad.size())) == 1) &&
++      (plain.empty() ||
++       (EVP_EncryptUpdate(c.get(), out.data() + at, &size, plain.data(), static_cast<int>(plain.size())) == 1 &&
++        static_cast<size_t>(size) == plain.size())) &&
++      EVP_EncryptFinal_ex(c.get(), out.data() + at + plain.size(), &size) == 1 && size == 0 &&
++      EVP_CIPHER_CTX_ctrl(c.get(), EVP_CTRL_AEAD_GET_TAG, TAG, out.data() + at + plain.size()) == 1;
++  if (!good)
++    out.resize(at);
++  return good;
++}
++
++bool Open(const Key& key, uint64_t nonce, View ad, View sealed, Bytes& out)
++{
++  out.clear();
++  if (sealed.size() < TAG || sealed.size() > INT_MAX || ad.size() > INT_MAX)
++    return false;
++  const std::unique_ptr<EVP_CIPHER_CTX, Free> c(EVP_CIPHER_CTX_new());
++  const auto iv = Nonce(nonce);
++  const size_t length = sealed.size() - TAG;
++  std::array<uint8_t, TAG> tag;
++  std::copy(sealed.end() - TAG, sealed.end(), tag.begin());
++  // (one more than it needs, for the pointer to be one with an empty message too)
++  out.resize(length + 1);
++  int size = 0;
++  const bool good =
++      c && EVP_DecryptInit_ex(c.get(), EVP_chacha20_poly1305(), nullptr, key.data(), iv.data()) == 1 &&
++      (ad.empty() || EVP_DecryptUpdate(c.get(), nullptr, &size, ad.data(), static_cast<int>(ad.size())) == 1) &&
++      (!length || (EVP_DecryptUpdate(c.get(), out.data(), &size, sealed.data(), static_cast<int>(length)) == 1 &&
++                   static_cast<size_t>(size) == length)) &&
++      EVP_CIPHER_CTX_ctrl(c.get(), EVP_CTRL_AEAD_SET_TAG, TAG, tag.data()) == 1 &&
++      EVP_DecryptFinal_ex(c.get(), out.data() + length, &size) == 1;
++  // (nothing of a message that is not authentic leaves here)
++  if (!good)
++    Wipe(out);
++  out.resize(good ? length : 0);
++  return good;
++}
++
++bool Same(View a, View b)
++{
++  return a.size() == b.size() && CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
++}
++
++void Wipe(std::span<uint8_t> data)
++{
++  if (!data.empty())
++    OPENSSL_cleanse(data.data(), data.size());
++}
++} // namespace CRYPTO
++
++bool KeyPair::Make()
++{
++  return CRYPTO::Random(secret) && CRYPTO::PublicKey(secret, pub);
++}
++
++CHandshake::CHandshake(
++    Pattern pattern, bool initiator, View prologue, const KeyPair& own, const Key* remote, const Key* psk)
++  : m_pattern(pattern), m_initiator(initiator), m_own(own)
++{
++  const View name = AsView(Name(pattern));
++  if (name.size() > m_hash.size())
++    m_failed = !CRYPTO::Sha256({name}, m_hash);
++  else
++    std::copy(name.begin(), name.end(), m_hash.begin());
++  m_chain = m_hash;
++  if ((pattern == Pattern::KK) != (remote != nullptr) || (pattern == Pattern::XXPSK0) != (psk != nullptr))
++    m_failed = true;
++  if (remote)
++    m_remote = *remote;
++  if (psk)
++    m_psk = *psk;
++  if (!MixHash(prologue))
++    m_failed = true;
++  // the keys known before: the initiator's first
++  if (pattern == Pattern::KK &&
++      (!MixHash(initiator ? m_own.pub : m_remote) || !MixHash(initiator ? m_remote : m_own.pub)))
++    m_failed = true;
++}
++
++CHandshake::~CHandshake()
++{
++  CRYPTO::Wipe(m_psk);
++  CRYPTO::Wipe(m_chain);
++  CRYPTO::Wipe(m_key);
++}
++
++bool CHandshake::Fail()
++{
++  m_failed = true;
++  return false;
++}
++
++std::vector<CHandshake::Token> CHandshake::Tokens() const
++{
++  if (m_pattern == Pattern::KK)
++    return m_turn == 0 ? std::vector{Token::E, Token::ES, Token::SS}
++                       : std::vector{Token::E, Token::EE, Token::SE};
++  if (m_turn == 0)
++    return m_pattern == Pattern::XXPSK0 ? std::vector{Token::PSK, Token::E} : std::vector{Token::E};
++  return m_turn == 1 ? std::vector{Token::E, Token::EE, Token::S, Token::ES}
++                     : std::vector{Token::S, Token::SE};
++}
++
++bool CHandshake::MixHash(View data)
++{
++  return CRYPTO::Sha256({m_hash, data}, m_hash);
++}
++
++bool CHandshake::MixKey(View secret)
++{
++  std::array<Key, 2> out;
++  if (!CRYPTO::Hkdf(m_chain, secret, out))
++    return false;
++  m_chain = out[0];
++  m_key = out[1];
++  m_hasKey = true;
++  m_nonce = 0;
++  CRYPTO::Wipe(out[0]);
++  CRYPTO::Wipe(out[1]);
++  return true;
++}
++
++//! The tokens that only mix a secret in
++bool CHandshake::Mix(Token token)
++{
++  if (token == Token::PSK)
++  {
++    std::array<Key, 3> out;
++    if (!CRYPTO::Hkdf(m_chain, m_psk, out) || !MixHash(out[1]))
++      return false;
++    m_chain = out[0];
++    m_key = out[2];
++    m_hasKey = true;
++    m_nonce = 0;
++    for (Key& key : out)
++      CRYPTO::Wipe(key);
++    return true;
++  }
++  // the first letter is of the initiator's key and the second of the responder's
++  const bool ownEphemeral = token == Token::EE || token == (m_initiator ? Token::ES : Token::SE);
++  const bool remoteEphemeral = token == Token::EE || token == (m_initiator ? Token::SE : Token::ES);
++  Key shared{};
++  const bool good = CRYPTO::SharedSecret(ownEphemeral ? m_ephemeral.secret : m_own.secret,
++                                         remoteEphemeral ? m_remoteEphemeral : m_remote, shared) &&
++                    MixKey(shared);
++  CRYPTO::Wipe(shared);
++  return good;
++}
++
++bool CHandshake::EncryptAndHash(View plain, Bytes& message)
++{
++  const size_t at = message.size();
++  if (!m_hasKey)
++    message.insert(message.end(), plain.begin(), plain.end());
++  else if (!CRYPTO::Seal(m_key, m_nonce++, m_hash, plain, message))
++    return false;
++  return MixHash(View(message).subspan(at));
++}
++
++bool CHandshake::DecryptAndHash(View sealed, Bytes& plain)
++{
++  if (!m_hasKey)
++    plain.assign(sealed.begin(), sealed.end());
++  else if (!CRYPTO::Open(m_key, m_nonce++, m_hash, sealed, plain))
++    return false;
++  return MixHash(sealed);
++}
++
++bool CHandshake::Write(View payload, Bytes& message)
++{
++  message.clear();
++  if (m_failed || m_turn >= Turns() || (m_turn % 2 == 0) != m_initiator)
++    return Fail();
++  for (const Token token : Tokens())
++  {
++    if (token == Token::E)
++    {
++      if (!m_ephemeral.Make() || !MixHash(m_ephemeral.pub))
++        return Fail();
++      message.insert(message.end(), m_ephemeral.pub.begin(), m_ephemeral.pub.end());
++      // (Noise, 9.2: with a psk, the ephemeral key is mixed into the key too)
++      if (m_pattern == Pattern::XXPSK0 && !MixKey(m_ephemeral.pub))
++        return Fail();
++    }
++    else if (token == Token::S ? !EncryptAndHash(m_own.pub, message) : !Mix(token))
++      return Fail();
++  }
++  if (!EncryptAndHash(payload, message))
++    return Fail();
++  ++m_turn;
++  return true;
++}
++
++bool CHandshake::Read(View message, Bytes& payload)
++{
++  payload.clear();
++  if (m_failed || m_turn >= Turns() || (m_turn % 2 == 0) == m_initiator)
++    return Fail();
++  for (const Token token : Tokens())
++  {
++    if (token == Token::E)
++    {
++      if (message.size() < m_remoteEphemeral.size())
++        return Fail();
++      std::copy_n(message.begin(), m_remoteEphemeral.size(), m_remoteEphemeral.begin());
++      message = message.subspan(m_remoteEphemeral.size());
++      if (!MixHash(m_remoteEphemeral) || (m_pattern == Pattern::XXPSK0 && !MixKey(m_remoteEphemeral)))
++        return Fail();
++    }
++    else if (token == Token::S)
++    {
++      const size_t size = m_remote.size() + (m_hasKey ? TAG : 0);
++      Bytes key;
++      if (message.size() < size || !DecryptAndHash(message.first(size), key) || key.size() != m_remote.size())
++        return Fail();
++      std::copy(key.begin(), key.end(), m_remote.begin());
++      message = message.subspan(size);
++    }
++    else if (!Mix(token))
++      return Fail();
++  }
++  if (!DecryptAndHash(message, payload))
++    return Fail();
++  ++m_turn;
++  return true;
++}
++
++std::optional<CHandshake::Keys> CHandshake::Split()
++{
++  std::array<Key, 2> out;
++  if (!Finished() || !CRYPTO::Hkdf(m_chain, {}, out))
++    return std::nullopt;
++  Keys keys;
++  keys.toResponder = out[0];
++  keys.toInitiator = out[1];
++  keys.hash = m_hash;
++  CRYPTO::Wipe(out[0]);
++  CRYPTO::Wipe(out[1]);
++  m_failed = true; // (it is used up)
++  return keys;
++}
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Noise.h b/xbmc/network/hadesweb/Noise.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2362a7f706509377a66dfcb9b2ff7555a116022d
+--- /dev/null
++++ b/xbmc/network/hadesweb/Noise.h
+@@ -0,0 +1,151 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++//! Hades: the cryptography of the page for a phone. Nothing here is of its own making: X25519 (RFC 7748),
++//! ChaCha20-Poly1305 (RFC 8439), SHA-256 and HMAC are OpenSSL's, and the way that two sides agree on keys with them
++//! is the Noise Protocol Framework, revision 34 (CHandshake).
++namespace HADESWEB
++{
++
++using Bytes = std::vector<uint8_t>;
++using View = std::span<const uint8_t>;
++using Key = std::array<uint8_t, 32>;
++
++inline View AsView(std::string_view text)
++{
++  return {reinterpret_cast<const uint8_t*>(text.data()), text.size()};
++}
++
++namespace CRYPTO
++{
++//! \return false: there is no randomness; nothing that needs it may go on
++bool Random(std::span<uint8_t> out);
++bool Sha256(std::initializer_list<View> parts, Key& out);
++bool HmacSha256(View key, std::initializer_list<View> parts, Key& out);
++//! HKDF as Noise uses it (RFC 5869 with an empty info): two or three keys
++bool Hkdf(View salt, View secret, std::span<Key> out);
++bool PublicKey(const Key& secret, Key& pub);
++//! \return false too where the other key gives no secret (a point of low order)
++bool SharedSecret(const Key& secret, const Key& pub, Key& shared);
++//! The message and its tag of 16 bytes
++bool Seal(const Key& key, uint64_t nonce, View ad, View plain, Bytes& out);
++bool Open(const Key& key, uint64_t nonce, View ad, View sealed, Bytes& out);
++bool Same(View a, View b);
++void Wipe(std::span<uint8_t> data);
++} // namespace CRYPTO
++
++//! A key pair, or half of one; the secret is wiped when it goes
++struct KeyPair
++{
++  Key secret{};
++  Key pub{};
++
++  KeyPair() = default;
++  KeyPair(const KeyPair&) = default;
++  KeyPair& operator=(const KeyPair&) = default;
++  ~KeyPair() { CRYPTO::Wipe(secret); }
++
++  bool Make();
++};
++
++/*!
++ * \brief A handshake of the Noise Protocol Framework with 25519, ChaChaPoly and SHA256
++ *
++ * KK: a phone that is known already and Kodi, both with their key; it says nothing before both have proved it.
++ * XX: a phone that is not known yet; each side learns the other's key, which the number that both show vouches for.
++ * XXpsk0: the same, with the secret of the QR code of the TV in the first message.
++ */
++class CHandshake
++{
++public:
++  enum class Pattern
++  {
++    KK,
++    XX,
++    XXPSK0,
++  };
++  struct Keys
++  {
++    Key toResponder{};
++    Key toInitiator{};
++    Key hash{}; //!< of all that was said (channel binding)
++    ~Keys()
++    {
++      CRYPTO::Wipe(toResponder);
++      CRYPTO::Wipe(toInitiator);
++    }
++  };
++
++  //! remote: the other side's key, where the pattern has it known (KK); psk: of XXpsk0
++  CHandshake(Pattern pattern,
++             bool initiator,
++             View prologue,
++             const KeyPair& own,
++             const Key* remote,
++             const Key* psk);
++  ~CHandshake();
++  CHandshake(const CHandshake&) = delete;
++  CHandshake& operator=(const CHandshake&) = delete;
++
++  //! The next message, which has to be this side's turn
++  bool Write(View payload, Bytes& message);
++  //! \return false: it is not what the other side of this handshake sends; the handshake is over
++  bool Read(View message, Bytes& payload);
++  bool Finished() const { return !m_failed && m_turn == Turns(); }
++  //! Once it is finished
++  std::optional<Keys> Split();
++  const Key& Remote() const { return m_remote; }
++
++private:
++  enum class Token
++  {
++    E,
++    S,
++    EE,
++    ES,
++    SE,
++    SS,
++    PSK,
++  };
++  size_t Turns() const { return m_pattern == Pattern::KK ? 2 : 3; }
++  std::vector<Token> Tokens() const;
++  bool Mix(Token token);
++  bool MixKey(View secret);
++  bool MixHash(View data);
++  bool EncryptAndHash(View plain, Bytes& message);
++  bool DecryptAndHash(View sealed, Bytes& plain);
++  bool Fail();
++
++  Pattern m_pattern;
++  bool m_initiator;
++  bool m_failed{false};
++  bool m_hasKey{false};
++  size_t m_turn{0};
++  uint64_t m_nonce{0};
++  KeyPair m_own;
++  KeyPair m_ephemeral;
++  Key m_remote{};
++  Key m_remoteEphemeral{};
++  Key m_psk{};
++  Key m_chain{};
++  Key m_hash{};
++  Key m_key{};
++};
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d64ff0a49deff57cdca15ce49a2c4314923b37fb
+--- /dev/null
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -0,0 +1,263 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Noise.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++
++//! Hades: what a phone may ask of Kodi, and which phone may ask it. This list is all there is: an order is one byte
++//! of it with a number or a text, never a path, an address or the name of a function.
++namespace HADESWEB
++{
++
++//! What a phone is allowed; each one may do what the one before it may. The numbers are saved (CPhones).
++enum class Level : uint8_t
++{
++  GUEST = 1, //!< sees what plays; pauses it and turns the volume
++  REMOTE = 2, //!< a remote control: uses everything, sets up nothing
++  PICTURE = 3, //!< and the picture and the sound
++  ADMINISTER = 4, //!< and the settings, the add-ons and the files
++};
++
++inline std::optional<Level> AsLevel(int value)
++{
++  if (value < static_cast<int>(Level::GUEST) || value > static_cast<int>(Level::ADMINISTER))
++    return std::nullopt;
++  return static_cast<Level>(value);
++}
++
++//! What installing an add-on, removing one, turning one on or off and setting one up need, and the settings: using
++//! the add-ons does not (Place of the windows: Windows.h; what is asked over any window: InputLevel.h)
++inline constexpr Level SETTINGS_AND_ADDONS = Level::ADMINISTER;
++
++//! The numbers are what goes over the wire: never used again for something else
++enum class Op : uint8_t
++{
++  UP = 1,
++  DOWN = 2,
++  LEFT = 3,
++  RIGHT = 4,
++  OK = 5,
++  BACK = 6,
++  HOME = 7,
++  OPTIONS = 8,
++  INFO = 9,
++  PLAY_PAUSE = 16,
++  STOP = 17,
++  SEEK_BY = 18, //!< seconds, signed
++  SEEK_TO = 19, //!< the second
++  CHAPTER = 20, //!< 1: the next one; -1: the one before
++  VOLUME_BY = 32, //!< steps, signed
++  VOLUME_TO = 33, //!< in hundredths
++  MUTE = 34,
++  TEXT = 48, //!< what the text that the TV asks for is so far
++  TEXT_DONE = 49, //!< ... and it is whole
++  COVER = 64, //!< the picture of what plays
++};
++
++enum class Arg : uint8_t
++{
++  NONE,
++  NUMBER, //!< 4 bytes, little endian, signed
++  TEXT, //!< UTF-8 to the end of the message
++};
++
++//! What has to be in front on the TV
++enum class Needs : uint8_t
++{
++  NOTHING,
++  PLACE, //!< windows that the phone may use (Windows.h)
++  WAY_OUT, //!< any window but a question for who is at the TV: Back and Home
++  KEYBOARD, //!< a text asked for, over windows that the phone may use
++};
++
++struct Rule
++{
++  Op op;
++  Level level;
++  Arg arg;
++  Needs needs;
++  int32_t least{0};
++  int32_t most{0};
++};
++
++inline constexpr size_t MOST_TEXT = 2048;
++inline constexpr int32_t DAY = 24 * 60 * 60;
++
++inline constexpr std::array RULES{
++    Rule{Op::UP, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::DOWN, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::LEFT, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::RIGHT, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::OK, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::BACK, Level::REMOTE, Arg::NONE, Needs::WAY_OUT},
++    Rule{Op::HOME, Level::REMOTE, Arg::NONE, Needs::WAY_OUT},
++    Rule{Op::OPTIONS, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::INFO, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::PLAY_PAUSE, Level::GUEST, Arg::NONE, Needs::NOTHING},
++    Rule{Op::STOP, Level::REMOTE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::SEEK_BY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -DAY, DAY},
++    Rule{Op::SEEK_TO, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 0, 7 * DAY},
++    Rule{Op::CHAPTER, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -1, 1},
++    Rule{Op::VOLUME_BY, Level::GUEST, Arg::NUMBER, Needs::NOTHING, -20, 20},
++    Rule{Op::VOLUME_TO, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, 100},
++    Rule{Op::MUTE, Level::GUEST, Arg::NONE, Needs::NOTHING},
++    Rule{Op::TEXT, Level::REMOTE, Arg::TEXT, Needs::KEYBOARD},
++    Rule{Op::TEXT_DONE, Level::REMOTE, Arg::TEXT, Needs::KEYBOARD},
++    Rule{Op::COVER, Level::GUEST, Arg::NONE, Needs::NOTHING},
++};
++
++inline const Rule* FindRule(uint8_t op)
++{
++  const auto rule = std::ranges::find_if(RULES, [op](const Rule& r) { return static_cast<uint8_t>(r.op) == op; });
++  return rule == RULES.end() ? nullptr : &*rule;
++}
++
++//! UTF-8 as RFC 3629 has it: no overlong forms, no surrogates, nothing over U+10FFFF
++inline bool IsUtf8(std::string_view text)
++{
++  for (size_t i = 0; i < text.size();)
++  {
++    const auto at = [&text](size_t k) { return static_cast<uint8_t>(k < text.size() ? text[k] : 0); };
++    const uint8_t first = at(i);
++    if (first < 0x80)
++    {
++      ++i;
++      continue;
++    }
++    const size_t more = first >= 0xC2 && first <= 0xDF ? 1 : (first & 0xF0) == 0xE0 ? 2 : first >= 0xF0 && first <= 0xF4 ? 3 : 0;
++    if (!more)
++      return false;
++    for (size_t k = 1; k <= more; ++k)
++      if ((at(i + k) & 0xC0) != 0x80)
++        return false;
++    const uint8_t second = at(i + 1);
++    if ((first == 0xE0 && second < 0xA0) || (first == 0xED && second > 0x9F) || (first == 0xF0 && second < 0x90) ||
++        (first == 0xF4 && second > 0x8F))
++      return false;
++    i += more + 1;
++  }
++  return true;
++}
++
++struct Order
++{
++  Op op{Op::UP};
++  int32_t number{0};
++  std::string text;
++};
++
++//! The order in an opened message; none: it has not exactly the form of one of RULES
++inline std::optional<Order> ParseOrder(View message)
++{
++  const Rule* rule = message.empty() ? nullptr : FindRule(message[0]);
++  if (!rule)
++    return std::nullopt;
++  const View rest = message.subspan(1);
++  Order order;
++  order.op = rule->op;
++  switch (rule->arg)
++  {
++    case Arg::NONE:
++      if (!rest.empty())
++        return std::nullopt;
++      break;
++    case Arg::NUMBER:
++      if (rest.size() != 4)
++        return std::nullopt;
++      order.number = static_cast<int32_t>(static_cast<uint32_t>(rest[0]) | static_cast<uint32_t>(rest[1]) << 8 |
++                                          static_cast<uint32_t>(rest[2]) << 16 | static_cast<uint32_t>(rest[3]) << 24);
++      if (order.number < rule->least || order.number > rule->most)
++        return std::nullopt;
++      break;
++    case Arg::TEXT:
++      if (rest.size() > MOST_TEXT)
++        return std::nullopt;
++      order.text.assign(rest.begin(), rest.end());
++      // (one line of it: nothing that a keyboard does not type)
++      if (!IsUtf8(order.text) ||
++          std::ranges::any_of(order.text, [](char c) { return static_cast<uint8_t>(c) < 0x20 || c == 0x7F; }))
++        return std::nullopt;
++      break;
++  }
++  return order;
++}
++
++inline bool May(Level level, Op op)
++{
++  const Rule* rule = FindRule(static_cast<uint8_t>(op));
++  return rule && level >= rule->level;
++}
++
++//! What came of an order
++enum class Result : uint8_t
++{
++  DONE,
++  LEVEL, //!< the phone may not
++  WINDOW, //!< not in the window that the TV has in front
++  QUESTION, //!< the TV asks something that only who is at it may answer
++  NOTHING, //!< there is nothing to do it to: nothing plays, no text is asked for
++  BUSY, //!< too many at once
++};
++
++inline const char* ResultName(Result result)
++{
++  switch (result)
++  {
++    case Result::DONE:
++      return "done";
++    case Result::LEVEL:
++      return "level";
++    case Result::WINDOW:
++      return "window";
++    case Result::QUESTION:
++      return "question";
++    case Result::NOTHING:
++      return "nothing";
++    case Result::BUSY:
++      break;
++  }
++  return "busy";
++}
++
++/*!
++ * \brief How far the volume may go up at once, whatever is asked: a finger that slips on a phone in another room is not
++ *        heard at once. Down, always all of it. In hundredths of the volume; the phones share it.
++ */
++class CVolumeLimit
++{
++public:
++  static constexpr double PER_SECOND = 12.0;
++  static constexpr double AT_ONCE = 8.0;
++
++  //! \param now a clock in ms that goes forward
++  //! \return the volume to set, from is the one that there is
++  double Allow(int64_t now, double from, double to)
++  {
++    m_left = std::min(AT_ONCE, m_left + PER_SECOND * static_cast<double>(std::max<int64_t>(0, now - m_when)) / 1000.0);
++    m_when = now;
++    if (to <= from)
++      return std::max(0.0, to);
++    const double up = std::min({to - from, m_left, 100.0 - from});
++    m_left -= std::max(0.0, up);
++    return from + std::max(0.0, up);
++  }
++
++private:
++  double m_left{AT_ONCE};
++  int64_t m_when{0};
++};
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Phones.cpp b/xbmc/network/hadesweb/Phones.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..74d430d6a1bc1a98734808842341e51978a1581b
+--- /dev/null
++++ b/xbmc/network/hadesweb/Phones.cpp
+@@ -0,0 +1,268 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Phones.h"
++
++#include <algorithm>
++#include <charconv>
++#include <span>
++
++namespace HADESWEB
++{
++namespace
++{
++constexpr std::string_view FIRST_LINE = "hades-web 1";
++constexpr size_t NAME_LETTERS = 24;
++constexpr int64_t SAVE_USE_EVERY = 60 * 60;
++
++std::string Hex(View data)
++{
++  constexpr std::string_view digits = "0123456789abcdef";
++  std::string out;
++  for (const uint8_t b : data)
++  {
++    out += digits[b >> 4];
++    out += digits[b & 15];
++  }
++  return out;
++}
++
++bool Unhex(std::string_view text, std::span<uint8_t> out)
++{
++  if (text.size() != out.size() * 2)
++    return false;
++  for (size_t i = 0; i < out.size(); ++i)
++  {
++    int value = 0;
++    for (const char c : text.substr(i * 2, 2))
++    {
++      const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
++      if (digit < 0)
++        return false;
++      value = value * 16 + digit;
++    }
++    out[i] = static_cast<uint8_t>(value);
++  }
++  return true;
++}
++
++template<typename T>
++bool Number(std::string_view text, T& out)
++{
++  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
++  // (as std::to_string() writes it: no sign, no zeros before it)
++  return error == std::errc() && end == text.data() + text.size() && out >= 0 && (text[0] != '0' || text.size() == 1);
++}
++
++//! What is before the next separator, taken off the text
++std::string_view Take(std::string_view& text, char separator)
++{
++  const size_t at = std::min(text.find(separator), text.size());
++  const std::string_view part = text.substr(0, at);
++  text.remove_prefix(std::min(at + 1, text.size()));
++  return part;
++}
++
++//! The code point at the start of a text in UTF-8 that is known to be good, and its bytes
++std::pair<uint32_t, size_t> Letter(std::string_view text)
++{
++  const auto at = [&text](size_t i) { return static_cast<uint32_t>(static_cast<uint8_t>(text[i])); };
++  if (at(0) < 0x80)
++    return {at(0), 1};
++  if (at(0) < 0xE0)
++    return {(at(0) & 0x1F) << 6 | (at(1) & 0x3F), 2};
++  if (at(0) < 0xF0)
++    return {(at(0) & 0x0F) << 12 | (at(1) & 0x3F) << 6 | (at(2) & 0x3F), 3};
++  return {(at(0) & 0x07) << 18 | (at(1) & 0x3F) << 12 | (at(2) & 0x3F) << 6 | (at(3) & 0x3F), 4};
++}
++
++bool Shows(uint32_t c)
++{
++  // controls; the brackets and the dollar of Kodi's labels; what is seen as nothing or turns the line round
++  if (c < 0x20 || (c >= 0x7F && c < 0xA0) || c == '[' || c == ']' || c == '$' || c == 0xAD || c == 0x061C ||
++      c == 0xFEFF || c == 0x3164 || c == 0x115F || c == 0x1160)
++    return false;
++  if ((c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) ||
++      (c >= 0xFFF0 && c <= 0xFFFF) || (c >= 0xE000 && c <= 0xF8FF) || c >= 0xE0000)
++    return false;
++  return true;
++}
++} // namespace
++
++PhoneId IdOf(const Key& pub)
++{
++  Key hash{};
++  PhoneId id{};
++  if (CRYPTO::Sha256({AsView("hades-web phone"), pub}, hash))
++    std::copy_n(hash.begin(), id.size(), id.begin());
++  return id;
++}
++
++std::string CleanName(std::string_view name)
++{
++  std::string out;
++  size_t letters = 0;
++  if (!IsUtf8(name))
++    return out;
++  while (!name.empty() && letters < NAME_LETTERS)
++  {
++    const auto [c, size] = Letter(name);
++    const bool space = c == ' ' || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A);
++    if (space ? !out.empty() && out.back() != ' ' : Shows(c))
++    {
++      out.append(space ? std::string_view(" ") : name.substr(0, size));
++      ++letters;
++    }
++    name.remove_prefix(size);
++  }
++  while (!out.empty() && out.back() == ' ')
++    out.pop_back();
++  return out;
++}
++
++bool HasEnded(const Phone& phone, int64_t now, int64_t watching)
++{
++  if (now < CLOCK_IS_SET)
++    return false;
++  // (a video that began before the clock was set, or that the clock was set back from, counts as begun now)
++  const int64_t when = watching >= CLOCK_IS_SET && watching <= now ? watching : now;
++  const bool guest = phone.level == Level::GUEST;
++  const int64_t from = guest ? phone.since : std::max(phone.since, phone.used);
++  return from >= CLOCK_IS_SET && when - from >= (guest ? GUEST_LASTS : UNUSED_LASTS);
++}
++
++bool CPhones::Read(std::string_view text)
++{
++  *this = CPhones();
++  CPhones read;
++  const auto no = [this]
++  {
++    *this = CPhones();
++    return false;
++  };
++  if (text.size() > 64 * 1024 || text.empty() || text.back() != '\n' || Take(text, '\n') != FIRST_LINE)
++    return no();
++  std::string_view line = Take(text, '\n');
++  if (Take(line, ' ') != "key" || !Unhex(line, read.m_own.secret) ||
++      !CRYPTO::PublicKey(read.m_own.secret, read.m_own.pub))
++    return no();
++  read.m_hasKey = true;
++  while (!text.empty())
++  {
++    line = Take(text, '\n');
++    Phone phone;
++    int level = 0;
++    if (Take(line, ' ') != "phone" || !Unhex(Take(line, ' '), phone.pub) || !Number(Take(line, ' '), level) ||
++        !AsLevel(level) || !Number(Take(line, ' '), phone.since) || !Number(Take(line, ' '), phone.used) ||
++        read.m_phones.size() == MOST)
++      return no();
++    phone.level = *AsLevel(level);
++    phone.id = IdOf(phone.pub);
++    phone.name = CleanName(line);
++    if (phone.name != line || read.Find(phone.id))
++      return no();
++    read.m_phones.push_back(phone);
++  }
++  *this = read;
++  return true;
++}
++
++std::string CPhones::Text() const
++{
++  std::string out(FIRST_LINE);
++  out += "\nkey " + Hex(m_own.secret) + "\n";
++  for (const Phone& phone : m_phones)
++    out += "phone " + Hex(phone.pub) + " " + std::to_string(static_cast<int>(phone.level)) + " " +
++           std::to_string(phone.since) + " " + std::to_string(phone.used) + " " + phone.name + "\n";
++  return out;
++}
++
++bool CPhones::MakeKey()
++{
++  m_hasKey = m_own.Make();
++  return m_hasKey;
++}
++
++const Phone* CPhones::Find(const PhoneId& id) const
++{
++  const auto phone = std::ranges::find_if(m_phones, [&id](const Phone& p) { return p.id == id; });
++  return phone == m_phones.end() ? nullptr : &*phone;
++}
++
++Phone* CPhones::Get(const PhoneId& id)
++{
++  return const_cast<Phone*>(Find(id));
++}
++
++bool CPhones::Add(const Key& pub, std::string_view name, Level level, int64_t now)
++{
++  const int64_t when = now >= CLOCK_IS_SET ? now : 0;
++  Phone* phone = Get(IdOf(pub));
++  if (!phone)
++  {
++    if (m_phones.size() >= MOST)
++      return false;
++    phone = &m_phones.emplace_back();
++    phone->pub = pub;
++    phone->id = IdOf(pub);
++  }
++  phone->name = CleanName(name);
++  phone->level = level;
++  phone->since = when;
++  phone->used = when;
++  return true;
++}
++
++bool CPhones::Remove(const PhoneId& id)
++{
++  return std::erase_if(m_phones, [&id](const Phone& p) { return p.id == id; }) > 0;
++}
++
++bool CPhones::SetLevel(const PhoneId& id, Level level, int64_t now)
++{
++  Phone* phone = Get(id);
++  if (!phone)
++    return false;
++  // (a guest from now on is one until the next day, whenever it was let in)
++  if (level == Level::GUEST && phone->level != level)
++    phone->since = now >= CLOCK_IS_SET ? now : 0;
++  phone->level = level;
++  return true;
++}
++
++bool CPhones::SetName(const PhoneId& id, std::string_view name)
++{
++  Phone* phone = Get(id);
++  const std::string clean = CleanName(name);
++  if (!phone || clean.empty())
++    return false;
++  phone->name = clean;
++  return true;
++}
++
++bool CPhones::Used(const PhoneId& id, int64_t now)
++{
++  Phone* phone = Get(id);
++  if (!phone || now < CLOCK_IS_SET)
++    return false;
++  // let in, or last used, before the clock was set, or with it ahead: from now on
++  bool save = false;
++  if (phone->since == 0 || phone->since > now)
++  {
++    phone->since = now;
++    save = true;
++  }
++  if (phone->used > now || now - phone->used >= SAVE_USE_EVERY)
++  {
++    phone->used = now;
++    save = true;
++  }
++  return save;
++}
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Phones.h b/xbmc/network/hadesweb/Phones.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c921b0a1bd8e68d68fd334f2fd59b7f7332a995
+--- /dev/null
++++ b/xbmc/network/hadesweb/Phones.h
+@@ -0,0 +1,91 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Orders.h"
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace HADESWEB
++{
++
++using PhoneId = std::array<uint8_t, 16>;
++
++//! Hades: when what a phone is allowed ends by itself. This is the only place that says it.
++inline constexpr int64_t GUEST_LASTS = 24 * 60 * 60; //!< from when it was let in: until the next day
++inline constexpr int64_t UNUSED_LASTS = 90 * 24 * 60 * 60; //!< the others, from when it was last used
++
++//! A clock that says a time before this one was not set yet: nothing ends by it, and nothing is noted
++inline constexpr int64_t CLOCK_IS_SET = 1767225600; // 2026-01-01
++
++struct Phone
++{
++  PhoneId id{}; //!< made of its key (IdOf())
++  Key pub{};
++  Level level{Level::GUEST};
++  int64_t since{0}; //!< when it was let in, in seconds since 1970; 0: not known
++  int64_t used{0}; //!< when it was last used
++  std::string name;
++};
++
++PhoneId IdOf(const Key& pub);
++
++//! A name that a phone gives itself, as the TV can show it: one short line, with nothing that Kodi's labels or the
++//! writing from right to left would take for more than letters
++std::string CleanName(std::string_view name);
++
++/*!
++ * \brief Whether what a phone is allowed has ended
++ * \param now the time, in seconds since 1970; watching: when the video that plays began, 0 with none. A phone that was
++ *        still allowed then keeps on until the video ends: nobody is left without a remote control half way.
++ */
++bool HasEnded(const Phone& phone, int64_t now, int64_t watching);
++
++/*!
++ * \brief The phones that were let in, and Kodi's own key: the text of a file that only root reads
++ *
++ * A file that is not whole is not used at all: no phone gets in, and each one can be let in again.
++ */
++class CPhones
++{
++public:
++  static constexpr size_t MOST = 16;
++
++  //! \return false: the text is not one that Text() made; there are no phones and no key then
++  bool Read(std::string_view text);
++  std::string Text() const;
++
++  bool HasKey() const { return m_hasKey; }
++  bool MakeKey();
++  const KeyPair& Own() const { return m_own; }
++
++  const std::vector<Phone>& All() const { return m_phones; }
++  const Phone* Find(const PhoneId& id) const;
++  //! A phone let in: the one with that key again, if there is one. \return false: there are too many
++  bool Add(const Key& pub, std::string_view name, Level level, int64_t now);
++  bool Remove(const PhoneId& id);
++  bool SetLevel(const PhoneId& id, Level level, int64_t now);
++  bool SetName(const PhoneId& id, std::string_view name);
++  //! \return it changed enough to be saved: once an hour, not at each order
++  bool Used(const PhoneId& id, int64_t now);
++
++private:
++  Phone* Get(const PhoneId& id);
++
++  bool m_hasKey{false};
++  KeyPair m_own;
++  std::vector<Phone> m_phones;
++};
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Service.cpp b/xbmc/network/hadesweb/Service.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf16ff9ae0b9dbf08980e8b20e66ed5a964f96a6
+--- /dev/null
++++ b/xbmc/network/hadesweb/Service.cpp
+@@ -0,0 +1,295 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Service.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++#include <utility>
++
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace HADESWEB
++{
++namespace
++{
++int64_t Now()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++int Listen(const CService::Porter& porter, std::string& why)
++{
++  sockaddr_un address{};
++  address.sun_family = AF_UNIX;
++  if (porter.path.size() >= sizeof(address.sun_path))
++  {
++    why = "the path is too long";
++    return -1;
++  }
++  std::memcpy(address.sun_path, porter.path.c_str(), porter.path.size() + 1);
++  const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++  if (fd < 0)
++  {
++    why = std::strerror(errno);
++    return -1;
++  }
++  // (a socket that a Kodi that crashed left; anything else is not touched, and bind() then fails)
++  struct stat there{};
++  if (lstat(porter.path.c_str(), &there) == 0 && S_ISSOCK(there.st_mode))
++    unlink(porter.path.c_str());
++  if (bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
++      chown(porter.path.c_str(), static_cast<uid_t>(-1), porter.group) != 0 ||
++      chmod(porter.path.c_str(), 0660) != 0 || listen(fd, 4) != 0)
++  {
++    why = std::strerror(errno);
++    close(fd);
++    return -1;
++  }
++  return fd;
++}
++} // namespace
++
++bool CService::Start(const Porter& porter, const std::string& phones)
++{
++  Stop();
++  // (what was saved is what counts: where there is nothing, nobody is in, whoever was before)
++  m_phones = CPhones();
++  if (!phones.empty() && !m_phones.Read(phones))
++    m_app.Log("the phones that were let in could not be read: none is, and each one can be let in again");
++  std::string why;
++  m_porter = porter;
++  m_listen = Listen(porter, why);
++  m_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++  if (m_listen < 0 || m_wake < 0)
++  {
++    m_app.Log("no local socket for the page for a phone: " + (why.empty() ? std::strerror(errno) : why));
++    Close();
++    return false;
++  }
++  m_stop = false;
++  m_thread = std::thread(&CService::Process, this);
++  return true;
++}
++
++void CService::Stop()
++{
++  if (!m_thread.joinable())
++    return;
++  m_stop = true;
++  Wake();
++  m_thread.join();
++  Close();
++  unlink(m_porter.path.c_str());
++  const std::lock_guard lock(m_mutex);
++  m_todo.clear();
++}
++
++void CService::Close()
++{
++  // (Run() may be called meanwhile)
++  const std::lock_guard lock(m_mutex);
++  for (int* fd : {&m_line, &m_listen, &m_wake})
++  {
++    if (*fd >= 0)
++      close(*fd);
++    *fd = -1;
++  }
++  m_out.clear();
++  m_outSize = 0;
++  m_looking = false;
++}
++
++void CService::Wake()
++{
++  const uint64_t one = 1;
++  [[maybe_unused]] const ssize_t written = write(m_wake, &one, sizeof(one));
++}
++
++void CService::Run(std::function<void(CChannel&, int64_t)> what)
++{
++  const std::lock_guard lock(m_mutex);
++  if (m_wake < 0 || m_stop)
++    return;
++  m_todo.push_back(std::move(what));
++  Wake();
++}
++
++void CService::Looked(std::function<void(CChannel&, int64_t)> what)
++{
++  Run(
++      [this, what = std::move(what)](CChannel& channel, int64_t now)
++      {
++        m_looking = false;
++        what(channel, now);
++        channel.Flush(now);
++      });
++}
++
++void CService::Carry(uint64_t ticket, Level level, const Order& order)
++{
++  // (what an order changes is seen at once)
++  m_busyUntil = Now() + BUSY_FOR_MS;
++  m_lookAt = std::min(m_lookAt, Now() + LOOK_BUSY_MS / 2);
++  m_app.Carry(ticket, level, order);
++}
++
++void CService::Accept()
++{
++  const int fd = accept4(m_listen, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
++  if (fd < 0)
++    return;
++  ucred who{};
++  socklen_t size = sizeof(who);
++  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &size) != 0 || who.uid != m_porter.user)
++  {
++    m_app.Log("somebody that is not the porter opened its socket: refused");
++    close(fd);
++    return;
++  }
++  // the porter began again: the one before is gone, whatever its socket says
++  if (m_line >= 0)
++  {
++    close(m_line);
++    m_channel.PorterGone();
++  }
++  m_line = fd;
++  m_out.clear();
++  m_outSize = 0;
++}
++
++void CService::ToPorter(Bytes&& packet)
++{
++  if (m_line < 0)
++    return;
++  m_outSize += packet.size();
++  m_out.push_back(std::move(packet));
++}
++
++void CService::WritePackets()
++{
++  while (m_line >= 0 && !m_out.empty())
++  {
++    const ssize_t sent = send(m_line, m_out.front().data(), m_out.front().size(), MSG_NOSIGNAL | MSG_DONTWAIT);
++    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ENOBUFS) &&
++        m_outSize <= MOST_WAITING)
++      return;
++    if (sent < 0)
++    {
++      close(m_line);
++      m_line = -1;
++      m_out.clear();
++      m_outSize = 0;
++      m_channel.PorterGone();
++      return;
++    }
++    m_outSize -= m_out.front().size();
++    m_out.pop_front();
++  }
++}
++
++//! \return false: the porter went away
++bool CService::ReadPackets(int64_t now)
++{
++  std::vector<uint8_t> packet(CChannel::MOST_PACKET + 6);
++  // (a few at a time: who writes a lot does not keep the rest waiting)
++  for (int i = 0; i < 16; ++i)
++  {
++    const ssize_t size = recv(m_line, packet.data(), packet.size(), MSG_DONTWAIT);
++    if (size < 0)
++      return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
++    if (size == 0)
++      return false;
++    m_channel.FromPorter(View(packet.data(), static_cast<size_t>(size)), now);
++  }
++  return true;
++}
++
++//! Asks for what there is to tell, where somebody listens and it is time
++void CService::NextLook(int64_t now)
++{
++  if (!m_channel.Listened() || m_looking || now < m_lookAt)
++    return;
++  m_looking = true;
++  m_lookAt = now + (now < m_busyUntil ? LOOK_BUSY_MS : LOOK_CALM_MS);
++  m_app.Look();
++}
++
++void CService::Process()
++{
++  bool listened = false;
++  while (!m_stop)
++  {
++    int64_t now = Now();
++    m_channel.Tick(now);
++    if (m_channel.Listened() && !listened)
++      m_busyUntil = now + BUSY_FOR_MS;
++    listened = m_channel.Listened();
++    NextLook(now);
++    if (m_save)
++    {
++      m_save = false;
++      m_app.Save(m_phones.Text());
++    }
++    WritePackets();
++
++    std::optional<int64_t> wait = m_channel.NextTick(now);
++    if (listened && !m_looking)
++      wait = std::min(wait.value_or(LOOK_CALM_MS), std::max<int64_t>(0, m_lookAt - now));
++    pollfd fds[3] = {{m_wake, POLLIN, 0},
++                     {m_listen, POLLIN, 0},
++                     {m_line, static_cast<short>(m_out.empty() ? POLLIN : POLLIN | POLLOUT), 0}};
++    // (one more ms, so that the time that it waits for has come)
++    if (poll(fds, m_line >= 0 ? 3 : 2, wait ? static_cast<int>(std::min<int64_t>(*wait + 1, 60 * 1000)) : -1) < 0 &&
++        errno != EINTR)
++    {
++      m_app.Log(std::string("the local socket of the page for a phone cannot be waited for: ") + std::strerror(errno));
++      break;
++    }
++    now = Now();
++    if (fds[0].revents)
++    {
++      uint64_t count = 0;
++      [[maybe_unused]] const ssize_t got = read(m_wake, &count, sizeof(count));
++    }
++    std::vector<std::function<void(CChannel&, int64_t)>> todo;
++    {
++      const std::lock_guard lock(m_mutex);
++      todo.swap(m_todo);
++    }
++    for (const auto& what : todo)
++      what(m_channel, now);
++    if (m_line >= 0 && fds[2].revents && !ReadPackets(now))
++    {
++      close(m_line);
++      m_line = -1;
++      m_out.clear();
++      m_outSize = 0;
++      m_channel.PorterGone();
++    }
++    if (fds[1].revents)
++      Accept();
++  }
++  m_channel.CloseWindow();
++  if (m_save)
++    m_app.Save(m_phones.Text());
++  m_save = false;
++  WritePackets();
++  // (turned on again it has another porter, whose exchanges have the numbers of these)
++  m_channel.End();
++}
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Service.h b/xbmc/network/hadesweb/Service.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..52f694ab992d612eb65fc3e2f0e2ad3942d72df8
+--- /dev/null
++++ b/xbmc/network/hadesweb/Service.h
+@@ -0,0 +1,121 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Channel.h"
++
++#include <atomic>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <sys/types.h>
++
++namespace HADESWEB
++{
++
++//! What the service needs of Kodi. All of it is called on the thread of the service, which waits for it: what takes
++//! time or belongs to the application thread is handed on.
++class IApplication
++{
++public:
++  virtual ~IApplication() = default;
++
++  virtual void Carry(uint64_t ticket, Level level, const Order& order) = 0;
++  virtual void Ask(const Candidate& candidate) = 0;
++  virtual void CandidateGone() = 0;
++  //! The phones, as CPhones::Read() takes them
++  virtual void Save(const std::string& phones) = 0;
++  virtual int64_t Time() = 0;
++  virtual int64_t Watching() = 0;
++  //! Somebody listens: look at what there is to tell, and CService::Run() it to the channel, once for each call. Not
++  //! called again before that.
++  virtual void Look() = 0;
++  virtual void Log(const std::string& line) = 0;
++};
++
++/*!
++ * \brief Hades: the thread that has the local socket of the porter and the channel (Channel.h)
++ *
++ * It exists only while the setting is on. With nobody there it sleeps without a timer; while a phone listens it looks at
++ * what there is to tell a few times a second, never at each frame.
++ */
++class CService : private IHost
++{
++public:
++  static constexpr int64_t LOOK_BUSY_MS = 200; //!< something changed or was asked for just now
++  static constexpr int64_t LOOK_CALM_MS = 1000;
++  static constexpr int64_t BUSY_FOR_MS = 5000;
++
++  explicit CService(IApplication& app) : m_app(app), m_channel(*this, m_phones) {}
++  ~CService() override { Stop(); }
++
++  struct Porter
++  {
++    std::string path; //!< of the socket, in a folder that exists already
++    uid_t user{0}; //!< the only one that is listened to
++    gid_t group{0}; //!< who may open the socket, with its owner
++  };
++
++  //! phones: what was saved last (empty: nothing). \return false: there is no socket; nothing was started
++  bool Start(const Porter& porter, const std::string& phones);
++  void Stop();
++  bool Running() const { return m_thread.joinable(); }
++
++  //! Something for the channel to do, on its thread and in the order that it comes; from any thread
++  void Run(std::function<void(CChannel&, int64_t now)> what);
++  //! What Look() asked for: the same, and the next look may come
++  void Looked(std::function<void(CChannel&, int64_t now)> what);
++
++private:
++  void Process();
++  void Wake();
++  void Close();
++  void Accept();
++  bool ReadPackets(int64_t now);
++  void WritePackets();
++  void NextLook(int64_t now);
++
++  // IHost
++  void ToPorter(Bytes&& packet) override;
++  void Carry(uint64_t ticket, Level level, const Order& order) override;
++  void Ask(const Candidate& candidate) override { m_app.Ask(candidate); }
++  void CandidateGone() override { m_app.CandidateGone(); }
++  void PhonesChanged() override { m_save = true; }
++  int64_t Time() override { return m_app.Time(); }
++  int64_t Watching() override { return m_app.Watching(); }
++
++  static constexpr size_t MOST_WAITING = 2 * 1024 * 1024; //!< bytes that the porter does not take
++
++  IApplication& m_app;
++  CPhones m_phones;
++  CChannel m_channel;
++  Porter m_porter;
++  std::thread m_thread;
++  std::atomic<bool> m_stop{false};
++  int m_listen{-1};
++  int m_line{-1};
++  int m_wake{-1};
++  std::deque<Bytes> m_out;
++  size_t m_outSize{0};
++  bool m_save{false};
++  bool m_looking{false};
++  int64_t m_lookAt{0};
++  int64_t m_busyUntil{0};
++
++  std::mutex m_mutex;
++  std::vector<std::function<void(CChannel&, int64_t)>> m_todo;
++};
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Windows.h b/xbmc/network/hadesweb/Windows.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecbf140f9b9c08a135daae7d41f782dd33a06403
+--- /dev/null
++++ b/xbmc/network/hadesweb/Windows.h
+@@ -0,0 +1,288 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Orders.h"
++#include "guilib/WindowIDs.h"
++
++#include <algorithm>
++#include <array>
++#include <span>
++
++//! Hades: which windows of Kodi a phone may move about in, by what it is allowed (Orders.h). The list is of what is
++//! allowed: a window that is not in it, a new one among them, needs Level::ADMINISTER, and a host test fails until it is
++//! classified. The windows of add-ons are not here: whose they are says it (Owner).
++namespace HADESWEB
++{
++
++enum class Place : uint8_t
++{
++  REMOTE, //!< every remote control: what is played, and what is asked about it
++  PICTURE, //!< the picture and the sound
++  SETUP, //!< the settings, the add-ons, the files: SETTINGS_AND_ADDONS
++  TV, //!< only who is at the TV, whatever the phone is allowed
++  PASSIVE, //!< it takes no key: what is under it counts
++};
++
++struct Window
++{
++  int id;
++  Place place;
++};
++
++inline constexpr std::array WINDOWS{
++    // what there is to play, and the add-ons that bring it
++    Window{WINDOW_HOME, Place::REMOTE},
++    Window{WINDOW_PROGRAMS, Place::REMOTE},
++    Window{WINDOW_PICTURES, Place::REMOTE},
++    Window{WINDOW_VIDEO_NAV, Place::REMOTE},
++    Window{WINDOW_VIDEO_PLAYLIST, Place::REMOTE},
++    Window{WINDOW_MUSIC_NAV, Place::REMOTE},
++    Window{WINDOW_MUSIC_PLAYLIST, Place::REMOTE},
++    Window{WINDOW_MUSIC_PLAYLIST_EDITOR, Place::REMOTE},
++    Window{WINDOW_FAVOURITES, Place::REMOTE},
++    Window{WINDOW_WEATHER, Place::REMOTE},
++    Window{WINDOW_GAMES, Place::REMOTE},
++    Window{WINDOW_HADES_SEARCH, Place::REMOTE},
++    // while it plays
++    Window{WINDOW_FULLSCREEN_VIDEO, Place::REMOTE},
++    Window{WINDOW_VISUALISATION, Place::REMOTE},
++    Window{WINDOW_SLIDESHOW, Place::REMOTE},
++    Window{WINDOW_FULLSCREEN_GAME, Place::REMOTE},
++    Window{WINDOW_VIDEO_MENU, Place::REMOTE},
++    Window{WINDOW_VIDEO_TIME_SEEK, Place::REMOTE},
++    Window{WINDOW_DIALOG_VIDEO_OSD, Place::REMOTE},
++    Window{WINDOW_DIALOG_MUSIC_OSD, Place::REMOTE},
++    Window{WINDOW_DIALOG_PLAYER_CONTROLS, Place::REMOTE},
++    Window{WINDOW_DIALOG_PLAYER_PROCESS_INFO, Place::REMOTE},
++    Window{WINDOW_DIALOG_HADES_PLAYER_INFO, Place::REMOTE},
++    Window{WINDOW_DIALOG_FULLSCREEN_INFO, Place::REMOTE},
++    Window{WINDOW_DIALOG_AUDIO_OSD_SETTINGS, Place::REMOTE},
++    Window{WINDOW_DIALOG_SUBTITLE_OSD_SETTINGS, Place::REMOTE},
++    Window{WINDOW_DIALOG_VIDEO_BOOKMARKS, Place::REMOTE},
++    Window{WINDOW_DIALOG_SUBTITLES, Place::REMOTE},
++    Window{WINDOW_DIALOG_SELECT_VIDEO_STREAM, Place::REMOTE},
++    Window{WINDOW_DIALOG_SELECT_AUDIO_STREAM, Place::REMOTE},
++    Window{WINDOW_DIALOG_SELECT_SUBTITLE_STREAM, Place::REMOTE},
++    Window{WINDOW_DIALOG_VIS_PRESET_LIST, Place::REMOTE},
++    Window{WINDOW_DIALOG_OSD_TELETEXT, Place::REMOTE},
++#ifdef HAS_OPTICAL_DRIVE
++    Window{WINDOW_DIALOG_PLAY_EJECT, Place::REMOTE},
++#endif
++    // what is asked and told about it (what an add-on asks: whose add-on it is counts too, Owner)
++    Window{WINDOW_DIALOG_YES_NO, Place::REMOTE},
++    Window{WINDOW_DIALOG_OK, Place::REMOTE},
++    Window{WINDOW_DIALOG_SELECT, Place::REMOTE},
++    Window{WINDOW_DIALOG_PROGRESS, Place::REMOTE},
++    Window{WINDOW_DIALOG_KEYBOARD, Place::REMOTE},
++    Window{WINDOW_DIALOG_KEYBOARD_TOUCH, Place::REMOTE},
++    Window{WINDOW_DIALOG_NUMERIC, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAMEPAD, Place::REMOTE},
++    Window{WINDOW_DIALOG_SUB_MENU, Place::REMOTE},
++    Window{WINDOW_DIALOG_CONTEXT_MENU, Place::REMOTE},
++    Window{WINDOW_DIALOG_SLIDER, Place::REMOTE},
++    Window{WINDOW_DIALOG_TEXT_VIEWER, Place::REMOTE},
++    Window{WINDOW_DIALOG_COLOR_PICKER, Place::REMOTE},
++    Window{WINDOW_DIALOG_MEDIA_FILTER, Place::REMOTE},
++    Window{WINDOW_DIALOG_VIDEO_INFO, Place::REMOTE},
++    Window{WINDOW_DIALOG_MUSIC_INFO, Place::REMOTE},
++    Window{WINDOW_DIALOG_SONG_INFO, Place::REMOTE},
++    Window{WINDOW_DIALOG_PICTURE_INFO, Place::REMOTE},
++    Window{WINDOW_DIALOG_MANAGE_VIDEO_VERSIONS, Place::REMOTE},
++    Window{WINDOW_DIALOG_MANAGE_VIDEO_EXTRAS, Place::REMOTE},
++    Window{WINDOW_DIALOG_SMART_PLAYLIST_EDITOR, Place::REMOTE},
++    Window{WINDOW_DIALOG_SMART_PLAYLIST_RULE, Place::REMOTE},
++    // television
++    Window{WINDOW_TV_CHANNELS, Place::REMOTE},
++    Window{WINDOW_TV_RECORDINGS, Place::REMOTE},
++    Window{WINDOW_TV_GUIDE, Place::REMOTE},
++    Window{WINDOW_TV_TIMERS, Place::REMOTE},
++    Window{WINDOW_TV_SEARCH, Place::REMOTE},
++    Window{WINDOW_TV_TIMER_RULES, Place::REMOTE},
++    Window{WINDOW_TV_PROVIDERS, Place::REMOTE},
++    Window{WINDOW_RADIO_CHANNELS, Place::REMOTE},
++    Window{WINDOW_RADIO_RECORDINGS, Place::REMOTE},
++    Window{WINDOW_RADIO_GUIDE, Place::REMOTE},
++    Window{WINDOW_RADIO_TIMERS, Place::REMOTE},
++    Window{WINDOW_RADIO_SEARCH, Place::REMOTE},
++    Window{WINDOW_RADIO_TIMER_RULES, Place::REMOTE},
++    Window{WINDOW_RADIO_PROVIDERS, Place::REMOTE},
++    Window{WINDOW_FULLSCREEN_LIVETV, Place::REMOTE},
++    Window{WINDOW_FULLSCREEN_RADIO, Place::REMOTE},
++    Window{WINDOW_FULLSCREEN_LIVETV_PREVIEW, Place::REMOTE},
++    Window{WINDOW_FULLSCREEN_RADIO_PREVIEW, Place::REMOTE},
++    Window{WINDOW_FULLSCREEN_LIVETV_INPUT, Place::REMOTE},
++    Window{WINDOW_FULLSCREEN_RADIO_INPUT, Place::REMOTE},
++    Window{WINDOW_DIALOG_PVR_GUIDE_INFO, Place::REMOTE},
++    Window{WINDOW_DIALOG_PVR_RECORDING_INFO, Place::REMOTE},
++    Window{WINDOW_DIALOG_PVR_TIMER_SETTING, Place::REMOTE},
++    Window{WINDOW_DIALOG_PVR_RECORDING_SETTING, Place::REMOTE},
++    Window{WINDOW_DIALOG_PVR_GUIDE_SEARCH, Place::REMOTE},
++    Window{WINDOW_DIALOG_PVR_GUIDE_CONTROLS, Place::REMOTE},
++    Window{WINDOW_DIALOG_PVR_OSD_CHANNELS, Place::REMOTE},
++    Window{WINDOW_DIALOG_PVR_CHANNEL_GUIDE, Place::REMOTE},
++    Window{WINDOW_DIALOG_PVR_RADIO_RDS_INFO, Place::REMOTE},
++    // games
++    Window{WINDOW_DIALOG_GAME_OSD, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_VIDEO_FILTER, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_STRETCH_MODE, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_VOLUME, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_VIDEO_ROTATION, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_PORTS, Place::REMOTE},
++    Window{WINDOW_DIALOG_IN_GAME_SAVES, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_SAVES, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_AGENTS, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_DISC_MANAGER, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_ACHIEVEMENTS, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_LEADERBOARDS, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_LEADERBOARD_ENTRIES, Place::REMOTE},
++    Window{WINDOW_DIALOG_GAME_CHEATS, Place::REMOTE},
++    // the picture and the sound
++    Window{WINDOW_DIALOG_VIDEO_OSD_SETTINGS, Place::PICTURE},
++    Window{WINDOW_DIALOG_CMS_OSD_SETTINGS, Place::PICTURE},
++    Window{WINDOW_DIALOG_HADES_SCOPES, Place::PICTURE},
++    Window{WINDOW_DIALOG_HADES_COMPARE, Place::PICTURE},
++    // the settings, the add-ons (their manager, not what they show), the files, and what restarts the PC
++    Window{WINDOW_SETTINGS_MENU, Place::SETUP},
++    Window{WINDOW_SETTINGS_SYSTEM, Place::SETUP},
++    Window{WINDOW_SETTINGS_SERVICE, Place::SETUP},
++    Window{WINDOW_SETTINGS_MYPVR, Place::SETUP},
++    Window{WINDOW_SETTINGS_MYGAMES, Place::SETUP},
++    Window{WINDOW_SETTINGS_PLAYER, Place::SETUP},
++    Window{WINDOW_SETTINGS_MEDIA, Place::SETUP},
++    Window{WINDOW_SETTINGS_INTERFACE, Place::SETUP},
++    Window{WINDOW_SETTINGS_PROFILES, Place::SETUP},
++    Window{WINDOW_SKIN_SETTINGS, Place::SETUP},
++    Window{WINDOW_ADDON_BROWSER, Place::SETUP},
++    Window{WINDOW_DIALOG_ADDON_INFO, Place::SETUP},
++    Window{WINDOW_DIALOG_ADDON_SETTINGS, Place::SETUP},
++    Window{WINDOW_FILES, Place::SETUP},
++    Window{WINDOW_DIALOG_FILE_BROWSER, Place::SETUP},
++    Window{WINDOW_SYSTEM_INFORMATION, Place::SETUP},
++    Window{WINDOW_SCREEN_CALIBRATION, Place::SETUP},
++    Window{WINDOW_EVENT_LOG, Place::SETUP},
++    Window{WINDOW_LOGIN_SCREEN, Place::SETUP},
++    Window{WINDOW_DIALOG_BUTTON_MENU, Place::SETUP},
++    Window{WINDOW_DIALOG_VIS_SETTINGS, Place::SETUP},
++    Window{WINDOW_DIALOG_NETWORK_SETUP, Place::SETUP},
++    Window{WINDOW_DIALOG_MEDIA_SOURCE, Place::SETUP},
++    Window{WINDOW_DIALOG_PROFILE_SETTINGS, Place::SETUP},
++    Window{WINDOW_DIALOG_LOCK_SETTINGS, Place::SETUP},
++    Window{WINDOW_DIALOG_CONTENT_SETTINGS, Place::SETUP},
++    Window{WINDOW_DIALOG_LIBEXPORT_SETTINGS, Place::SETUP},
++    Window{WINDOW_DIALOG_INFOPROVIDER_SETTINGS, Place::SETUP},
++    Window{WINDOW_DIALOG_PERIPHERALS, Place::SETUP},
++    Window{WINDOW_DIALOG_PERIPHERAL_SETTINGS, Place::SETUP},
++    Window{WINDOW_DIALOG_PVR_GROUP_MANAGER, Place::SETUP},
++    Window{WINDOW_DIALOG_PVR_CHANNEL_MANAGER, Place::SETUP},
++    Window{WINDOW_DIALOG_PVR_CHANNEL_SCAN, Place::SETUP},
++    Window{WINDOW_DIALOG_PVR_CLIENT_PRIORITIES, Place::SETUP},
++    Window{WINDOW_DIALOG_GAME_CONTROLLERS, Place::SETUP},
++    Window{WINDOW_DIALOG_GAME_ADVANCED_SETTINGS, Place::SETUP},
++    // a phone that is let in
++    Window{WINDOW_DIALOG_HADES_PHONE, Place::TV},
++    // what only shows something
++    Window{WINDOW_DIALOG_HADES_BADGES, Place::PASSIVE},
++    Window{WINDOW_DIALOG_HADES_MINI_INFO, Place::PASSIVE},
++    Window{WINDOW_DIALOG_VOLUME_BAR, Place::PASSIVE},
++    Window{WINDOW_DIALOG_KAI_TOAST, Place::PASSIVE},
++    Window{WINDOW_DIALOG_SEEK_BAR, Place::PASSIVE},
++    Window{WINDOW_DIALOG_EXT_PROGRESS, Place::PASSIVE},
++    Window{WINDOW_DIALOG_BUSY, Place::PASSIVE},
++    Window{WINDOW_DIALOG_BUSY_NOCANCEL, Place::PASSIVE},
++    Window{WINDOW_DIALOG_POINTER, Place::PASSIVE},
++    Window{WINDOW_DIALOG_PVR_UPDATE_PROGRESS, Place::PASSIVE},
++    Window{WINDOW_DIALOG_GAME_INDICATORS, Place::PASSIVE},
++    Window{WINDOW_SCREENSAVER, Place::PASSIVE},
++    Window{WINDOW_SCREENSAVER_DIM, Place::PASSIVE},
++    Window{WINDOW_DEBUG_INFO, Place::PASSIVE},
++    Window{WINDOW_SPLASH, Place::PASSIVE},
++    Window{WINDOW_START, Place::PASSIVE},
++    Window{WINDOW_STARTUP_ANIM, Place::PASSIVE},
++};
++
++//! The windows of a skin of its own
++inline constexpr int SKIN_WINDOW_START = 11100;
++inline constexpr int SKIN_WINDOW_END = 11199;
++
++//! Whose a window or a question is
++enum class Owner : uint8_t
++{
++  KODI,
++  ADDON, //!< an add-on that the user installed: it is to be used
++  SYSTEM_ADDON, //!< one that came with the system and sets it up (LibreELEC's settings, a check, an update)
++};
++
++inline Place PlaceOf(int window, Owner owner)
++{
++  if (owner == Owner::SYSTEM_ADDON)
++    return Place::SETUP;
++  const auto known = std::ranges::find_if(WINDOWS, [window](const Window& w) { return w.id == window; });
++  if (known != WINDOWS.end())
++    return known->place;
++  if ((window >= SKIN_WINDOW_START && window <= SKIN_WINDOW_END) ||
++      (window >= WINDOW_ADDON_START && window <= WINDOW_ADDON_END) ||
++      (window >= WINDOW_PYTHON_START && window <= WINDOW_PYTHON_END && owner == Owner::ADDON))
++    return Place::REMOTE;
++  return Place::SETUP;
++}
++
++struct InFront
++{
++  int id{WINDOW_INVALID};
++  Owner owner{Owner::KODI};
++};
++
++struct Front
++{
++  //! The window and every dialog over it: each one counts, not only the last (the keyboard over a setting)
++  std::span<const InFront> windows;
++  //! A question that an add-on of the system asks is open (it asks with Kodi's own dialogs)
++  bool systemAsks{false};
++  //! A text is asked for
++  bool keyboard{false};
++};
++
++//! Whether an order may be carried out with what the TV has in front: asked where it is carried out, on the application
++//! thread, each time
++inline Result Check(Level level, Op op, const Front& front)
++{
++  const Rule* rule = FindRule(static_cast<uint8_t>(op));
++  if (!rule || level < rule->level)
++    return Result::LEVEL;
++  if (rule->needs == Needs::NOTHING)
++    return Result::DONE;
++  Result result = front.systemAsks && level < SETTINGS_AND_ADDONS ? Result::WINDOW : Result::DONE;
++  for (const InFront& window : front.windows)
++  {
++    switch (PlaceOf(window.id, window.owner))
++    {
++      case Place::TV:
++        return Result::QUESTION;
++      case Place::SETUP:
++        if (level < SETTINGS_AND_ADDONS)
++          result = Result::WINDOW;
++        break;
++      case Place::PICTURE:
++        if (level < Level::PICTURE)
++          result = Result::WINDOW;
++        break;
++      case Place::REMOTE:
++      case Place::PASSIVE:
++        break;
++    }
++  }
++  if (rule->needs == Needs::WAY_OUT)
++    return Result::DONE;
++  if (result == Result::DONE && rule->needs == Needs::KEYBOARD && !front.keyboard)
++    return Result::NOTHING;
++  return result;
++}
++
++} // namespace HADESWEB
