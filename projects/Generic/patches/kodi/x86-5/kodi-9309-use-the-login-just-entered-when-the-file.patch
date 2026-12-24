@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 18 Dec 2026 19:16:52 +0000
+Subject: [PATCH] [GUI] Use the login just entered when the file browser lists
+ again
+
+After the file browser asks for a login, it lists the same URL again.
+URIUtils::AddCredentials() and the Windows SMB client only take the
+login from the password manager for a URL without a user name. So on
+Windows a path with outdated credentials, such as a network location
+added with a user name and password that has since changed, was listed
+with them again, and the prompt came back until Cancel.
+
+Drop the credentials of the path before listing again, as
+CDirectory::GetDirectory() does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 77a4ad5a0d66c7c04470609ba0fa9b05d80a874e)
+
+Hades: the same change around this tree's GetDirectoryKeepingGuiAlive().
+---
+ xbmc/dialogs/GUIDialogFileBrowser.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogFileBrowser.cpp b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+index d5ac5e49ab6d61fd82788ca78e3dab8377d1b50e..81a79ed3d6d8350d117c6591f0d0ad8dcb8784f7 100644
+--- a/xbmc/dialogs/GUIDialogFileBrowser.cpp
++++ b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+@@ -438,17 +438,25 @@ void CGUIDialogFileBrowser::Update(const std::string &strDirectory)
+     // directory implementation: only the outermost listing asks, releases it and ends the deferral
+     const bool nested = m_listing;
+     m_listing = true;
++    // A copy, so a retry can drop the credentials of the path
++    CURL url(pathToUrl);
+     // Hades: for a server, a cancel (Back) does not wait for the listing to end
+     // Keeps the directory implementation, which holds what it needs from the user (a login)
+     using ListingResult = CVirtualDirectory::ListingResult;
+     ListingResult listed =
+-        m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, m_useFileDirectories, true);
++        m_rootDir.GetDirectoryKeepingGuiAlive(url, items, m_useFileDirectories, true);
+     // The listing runs on another thread, which can't ask, so ask here and list again until it
+     // works or the user cancels
+     while (!nested && listed == ListingResult::FAILED &&
+            CServiceBroker::GetAppMessenger()->IsProcessThread() && m_rootDir.GetDirImpl() &&
+            m_rootDir.GetDirImpl()->ProcessRequirements())
+-      listed = m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, m_useFileDirectories, true);
++    {
++      // A path with credentials skips the password manager, which holds the login just entered
++      url.SetDomain("");
++      url.SetUserName("");
++      url.SetPassword("");
++      listed = m_rootDir.GetDirectoryKeepingGuiAlive(url, items, m_useFileDirectories, true);
++    }
+     if (!nested)
+     {
+       m_rootDir.ReleaseDirImpl();
