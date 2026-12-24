@@ -32,6 +32,7 @@ def method(src, sig):
 print(r'''
 #include "windowing/gbm/HDR10PlusOutput.h"
 #include "windowing/HDRFrame.h"
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -245,6 +246,9 @@ struct CDVBridgeGLES
 {
   struct Layer { double pts; };
   const char* RefusalCode() { return nullptr; }
+  // (the light of a Dolby Vision picture, for the graph of the player information: a tunnel has none)
+  struct Detail { bool valid = false; std::array<float, 3> l1{}; };
+  Detail GetPresentedDetail() const { return {}; }
 };
 constexpr double DVD_NOPTS_VALUE = -4.5e15;
 struct CWinSystemGbmGLESContext : CWinSystemGbm
@@ -259,6 +263,7 @@ struct CWinSystemGbmGLESContext : CWinSystemGbm
   // (native output is never left for the link here: relink_test.cpp)
   struct { bool Holds(int64_t, bool) const { return false; } } m_dvNativeRelink;
   bool m_dispReset = false;
+  struct { void Picture(float, float) {} } m_lightSeen;
   static int64_t SteadyNowNs() { return 0; }
   unsigned m_dvFailedFrames = 0, misses = 0, endings = 0, dvSuccesses = 0;
   unsigned m_tunnelSerial = 0, m_tunnelLastFailed = 0;
