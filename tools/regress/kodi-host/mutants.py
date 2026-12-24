@@ -4127,6 +4127,15 @@ MUTANTS = [
       [('!nextPath.empty() && nextPath == m_currentStream->m_fileItem->GetDynPath())',
         '!nextPath.empty() && file.GetPath() == m_currentStream->m_fileItem->GetPath())')],
       {'audio-paplayer': '-'}),
+    # A correction can leave the second input shorter than the first, or replace
+    # it with a pause while the first input already supplies the output packet.
+    m('audio-mix-length-before', AAE,
+      [('            nb_loops = std::min(nb_loops, mix->pkt->nb_samples);\n', '')],
+      {'audio-mix': 2}),
+    m('audio-mix-reserve-before', AAE,
+      [('            else\n'
+        '              tmp->Return(); // The mix already has a buffer. This pause will not reach the sink.\n', '')],
+      {'audio-mix': 2}),
     # A failed prime or resume gap leaves the application's packet untouched. The driver
     # in engine_recovery.cpp records the exact opening, packet, clock and accounting.
     m('audio-recovery-gap', AAS,

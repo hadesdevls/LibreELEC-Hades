@@ -1282,7 +1282,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       audio-sinkae-asan|audio-sinkae-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-sinkae-} \
                     "$(ff_audio ${t#audio-sinkae-})" "$GT" -DHADES_ABORT_FOR_CLOSE engine_sinkae.cpp \
                     cores/VideoPlayer/AudioSinkAE.cpp cores/VideoPlayer/DVDClock.cpp ;;
-      audio-sync|audio-remap|audio-sink|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+      audio-sync|audio-remap|audio-sink|audio-mix|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
@@ -1783,6 +1783,36 @@ recovery_cases() {
     }
   ' "$H/audio/engine_recovery.cpp" "$1"
 }
+# The mixer tests run twice with the engine. A negative run must fail only
+# the intended case, once in the test log and once in its summary.
+mix_cases() {
+  local failed=''
+  case "$2" in
+    positive) ;;
+    audio-mix-length-before) failed=ShorterAfterSync ;;
+    audio-mix-reserve-before) failed=DelayBehindAnotherStream ;;
+    *) return 1 ;;
+  esac
+  awk -v bad="$failed" '
+    NR==FNR {
+      if ($1=="TEST(AudioMix,") {sub(/\)$/, "", $2); tests[$2]++; count++}
+      next
+    }
+    $1=="[" && $3=="]" && $4~/^AudioMix\./ {
+      sub(/^AudioMix\./, "", $4)
+      if (!($4 in tests)) exit 1
+      if ($2=="RUN") run[$4]++
+      else if ($2=="OK") ok[$4]++
+      else if ($2=="FAILED") failed[$4]++
+      else exit 1
+    }
+    END {
+      if (count!=3 || (bad!="" && !(bad in tests))) exit 1
+      for (t in tests)
+        if (tests[t]!=1 || run[t]!=1 || failed[t]+0!=2*(t==bad) || ok[t]+0!=(t!=bad)) exit 1
+    }
+  ' "$H/audio/engine_mix.cpp" "$1"
+}
 check_built() {
   local t=$1 D=$2 L=$3 v
   rg_log "$L" run "$t" "$KT" "$D"
@@ -1800,6 +1830,7 @@ check_built() {
     v=$(alsa_result "$L" positive 0)
   elif [[ $t = audio-asan || $t = audio-tsan ]]; then
     v=$(rg_pass "$L" "$(pass_re "$t")" "$(fail_re "$t")")
+    mix_cases "$L" positive || v="FAILED incomplete mixer suite"
     recovery_cases "$L" positive 0 || v="FAILED incomplete output recovery suite"
   elif [[ $t = vaapi_pool || $t = vaapi_sync ]]; then
     v=$(vaapi_result "$L" 0 reference "$t")
@@ -1959,6 +1990,11 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(music_result "$D/run.log" "$name" "$want")
       elif [ "$t" = alsawrites ]; then
         v=$(alsa_result "$D/run.log" "$name" "$want")
+      elif [ "$t" = audio-mix ]; then
+        if [ "$e" = 1 ] && [ "$(rg_san "$D/run.log")" = 0 ] &&
+           mix_cases "$D/run.log" "$name"; then
+          v=$(rg_fails "$D/run.log" "$want" "$(fail_re "$t")")
+        else v="FAILED unexpected mixer result for $name, exit $e"; fi
       elif [ "$t" = audio-recovery ]; then
         if [ "$e" = 1 ] && [ "$(rg_san "$D/run.log")" = 0 ] &&
            recovery_cases "$D/run.log" "$name" "$want"; then
@@ -2941,7 +2977,7 @@ stage_permemory() {
 # stage runs, with address and undefined, and with thread sanitizers; the mutants put back a rule that a fix of the
 # engine replaced, each one caught by the file of tests named there
 AUDIO_TESTS="engine_start.cpp engine_orders.cpp engine_more.cpp engine_sink.cpp engine_recovery.cpp
-  engine_sounds.cpp engine_close.cpp
+  engine_sounds.cpp engine_close.cpp engine_mix.cpp
   engine_after_raw.cpp engine_rates.cpp engine_beyond.cpp engine_follow.cpp engine_races.cpp engine_remap.cpp
   engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp engine_sync_raw.cpp"
 AUDIO_KODI="cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
@@ -3053,7 +3089,7 @@ stage_audio() {
   # whole of audio-asan and audio-tsan)
   local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
                      audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
-  local -a negative=(audio-sync audio-races audio-remap audio-sink audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
+  local -a negative=(audio-sync audio-races audio-remap audio-sink audio-mix audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
                      audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   mutants_clean
