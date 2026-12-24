@@ -351,6 +351,11 @@
 #                storage (own_cut_test.py): the protection turned off, on and back, something new that is told, refused or
 #                allowed, a clean start, and another build on a drive prepared for Secure Boot. What was chosen is done, or
 #                as it was, and never something in between; each of its mutations must fail
+#   growstorage  (3.0) a storage that was moved to a larger disk takes the rest of it in a sealed start (hades-grow-storage of
+#                packages/sysutils/busybox/scripts: grow_storage_test.py), on the kernel and the system of the last image
+#                (REGRESS_LE_IMAGE: its path without .kernel and .system) in QEMU with KVM: nothing else of the disk can be
+#                written, the space for films only when the seal names it, and the power cut at every write of it leaves a
+#                storage that e2fsck takes, whole, which the next start ends; its mutation must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -364,7 +369,7 @@
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll sbclosed
 #                                                              powercut bootnext bootallow systemsmenu systemssettings grubpatches
 #                                                              protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks
-#                                                              installerdisk versionfile
+#                                                              installerdisk versionfile growstorage
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -2181,5 +2186,23 @@ stage_owncut() {
   rg_rm "$RG_W/own-cut" "$T" "$O"
 }
 
+# (3.0) a storage on a larger disk grows in a sealed start, and the power cut in the middle (grow_storage_test.py)
+stage_growstorage() {
+  local L v image=${REGRESS_LE_IMAGE:-} T=$RG_W/le-growstorage
+  [ -n "$image" ] || image=$(ls -t "${REGRESS_LE_BUILD:-}"/../target/*.system 2> /dev/null | head -n 1)
+  image=${image%.system}
+  rg_le_tree "$T" packages/sysutils/busybox/scripts tools/hades-installer-linux
+  if [ ! -f "$image.kernel" ] || [ ! -f "$image.system" ] || [ ! -w /dev/kvm ]; then
+    rg_item growstorage FAILED "no image (REGRESS_LE_IMAGE), or no KVM on this computer"; return 1
+  fi
+  L=$RG_W/logs/growstorage.log
+  rg_log "$L" python3 -I "$HERE/grow_storage_test.py" "$T" "$image.kernel" "$image.system" "$RG_W/growstorage"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item growstorage "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
+  if grep -a -q "^ok: mutation G1 caught" "$L"; then rg_item growstorage.mut.G1 PASSED "$(grep -a -m1 "^ok: mutation G1" "$L" | cut -c5-150)"
+  else rg_item growstorage.mut.G1 FAILED "$(grep -a -m1 "mutation G1" "$L" || echo 'no line of it')"; fi
+  rg_rm "$RG_W/growstorage" "$T"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"

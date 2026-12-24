@@ -142,6 +142,9 @@ makeinstall_target() {
     # the settings; the initramfs has the same script, which the init asks (makeinstall_init)
     cp ${PKG_DIR}/scripts/internal-disk-choice ${INSTALL}/usr/lib/libreelec
     chmod 0755 ${INSTALL}/usr/lib/libreelec/internal-disk-choice
+    # Hades: a storage moved to a larger disk grows (system.d/hades-grow-storage@.service, by udev.d)
+    cp ${PKG_DIR}/scripts/hades-grow-storage ${INSTALL}/usr/lib/libreelec
+    chmod 0755 ${INSTALL}/usr/lib/libreelec/hades-grow-storage
 
   mkdir -p ${INSTALL}/usr/lib/systemd/system-generators/
     cp ${PKG_DIR}/scripts/libreelec-target-generator ${INSTALL}/usr/lib/systemd/system-generators/

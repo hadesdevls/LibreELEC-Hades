@@ -1,0 +1,56 @@
+#!/usr/bin/python3 -IS
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+'''hades-grow-storage <partition>: the file system of /storage made as large as its partition, while it is used.
+
+The installers move a LibreELEC Hades to another disk with its storage as large as it was, in a partition that takes the
+whole disk, with the mark of the partition table that says that its file system is to grow (bit 59, "grow the file system"
+of the Discoverable Partitions Specification). 95-hades-grow-storage.rules sees that mark, and nothing runs on any other
+drive. The kernel grows it (EXT4_IOC_RESIZE_FS) through /storage, which is the only way in a sealed start: nothing opens
+the partition to write there. It does it by steps, each one in the journal: with the power gone in the middle, the storage
+is whole, as large as it had got, and the next start goes on. The mark stays, as the table is not written: once the
+storage has the size of its partition there is nothing to do.'''
+import fcntl
+import os
+import re
+import struct
+import sys
+
+EXT4_IOC_RESIZE_FS = 0x40086610  # _IOW('f', 16, __u64)
+
+
+def text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def main(name):
+    if not re.fullmatch('[a-z0-9]+', name):
+        return 'not the name of a partition'
+    major, minor = text(f'/sys/class/block/{name}/dev').split(':')
+    storage = os.open('/storage', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    # (the partition of another system that has the mark, or the storage of a drive that this one did not start from)
+    if os.fstat(storage).st_dev != os.makedev(int(major), int(minor)):
+        return 0
+    with open(f'/dev/{name}', 'rb', 0) as f:
+        f.seek(1024)
+        header = f.read(1024)
+    block = 1024 << struct.unpack_from('<I', header, 24)[0]
+    # (the upper half counts only with the feature 64bit)
+    high = struct.unpack_from('<I', header, 0x150)[0] if struct.unpack_from('<I', header, 0x60)[0] & 0x80 else 0
+    now, whole = struct.unpack_from('<I', header, 4)[0] | high << 32, int(text(f'/sys/class/block/{name}/size')) * 512 // block
+    if header[56:58] != b'\x53\xef' or now >= whole:
+        return 0
+    before = os.fstatvfs(storage)
+    fcntl.ioctl(storage, EXT4_IOC_RESIZE_FS, struct.pack('<Q', whole))
+    after = os.fstatvfs(storage)
+    if after.f_blocks != before.f_blocks:
+        print(f'the storage grew from {before.f_blocks * block >> 20} to {after.f_blocks * block >> 20} MiB')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1]))
+    except OSError as e:
+        sys.exit(f'the storage could not grow, and stays as it is: {e}')
