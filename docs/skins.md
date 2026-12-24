@@ -142,6 +142,32 @@ Since 2.0 these are published with the player information closed too: once the p
 
 `hades.src.*`, `hades.dv.*`, `hades.out.hdrtype` (`dolbyvision`, `hdr10plus`, `hdr10`, `hlg` or `sdr`, from what the driver holds) and `hades.out.eotf` are published as before 2.0.
 
+## What a skin can ask of the lists
+
+Since 3.0. A skin that asks for none of this, as Estuary, works as it does in Kodi.
+
+**The view that a content opens with.** While nobody has chosen a view for a folder, Kodi opens the first one that the skin names. A `<viewtype>` can say which content it is for, as a condition: `<viewtype label="31102" default="Container.Content(movies) | Container.Content(albums)">icon</viewtype>`. The first view of the window whose condition is met opens. A view that somebody has chosen always stays.
+
+**The first item instead of "..".** With `<views skipparent="true">50,500</views>` in the XML of a window, a folder that is opened for the first time has the first item after ".." selected. The selection of a folder that one comes back to is kept, and the first unwatched episode still comes first where that is set.
+
+## System information in two columns
+
+Since 3.0. `SettingsSystemInfo.xml` has the lines of each page in the labels 2 to 13, with the name and the value in one text. If the skin also has the label 202, the names go to 2 to 13 and their values to 202 to 213, so that each has a column of its own. For the disks the name is the folder where each one is mounted, and the value is what is used of its size.
+
+## The windows of Hades in a skin
+
+The windows that Hades supplies to every skin, such as the player information, use five fonts by name. A skin that defines them in its `Font.xml` chooses their letter. In any other they are made, since 3.0, from the letter of its `font13`, at the size that the windows are drawn for.
+
+| Font | Size in Estuary | Where |
+| --- | --- | --- |
+| `HadesPanel` | 23 | Names and notes |
+| `HadesPanelValue` | 25 | Values |
+| `HadesPanelHead` | 23, bold | The heading of each group |
+| `HadesPanelSmall` | 18, bold | The speakers on their plan, and marks |
+| `HadesHeading` | 33, bold | The main line of a card |
+
+Their rounded shapes are the pictures in `special://xbmc/system/hades/shapes`. A skin can use them too, with the border that is in the name of each one: `r37.png` with `border="37"`.
+
 ## The badges of a video that starts
 
 *Show badges when a video starts* (off by default) shows the formats that go out over the video for six seconds. A skin can draw them itself with a window `DialogHadesBadges.xml`; without it, they are drawn by the window in `system/hades/overlays`, in every skin. Kodi opens and closes the window. It takes no action, so its controls get no focus.
