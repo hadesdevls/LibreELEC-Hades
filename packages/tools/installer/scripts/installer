@@ -140,13 +140,16 @@ create_device_list() {
   fi
 
   HADES_DEVICE_IDS=""
+  # Hades: and their serial numbers, which tell two disks of the same model apart in the menu
+  HADES_SERIALS=$($BESIDE serials 2>> $LOGFILE)
   for i in $DEVICES; do
     # Hades: what the disk is as it is listed, read before its model and size (hades_disk_chosen compares it with what
     # the disk chosen from the menu is then)
     HADES_DEVICE_IDS="$HADES_DEVICE_IDS $i=$(hades_disk_id $i)"
     DEVICE_MODEL=$(parted -s $i -m print | grep ^$i | cut -f7 -d ":" | sed "s/;//")
     DEVICE_SIZE=$(parted -s $i -m print | grep ^$i | cut -f2 -d ":")
-    DEVICE_NAME=$(echo $DEVICE_MODEL ${DEVICE_SIZE} | sed 's/ /_/g')
+    DEVICE_SERIAL=$(printf '%s\n' "$HADES_SERIALS" | grep -F "$i|" | cut -d'|' -f2)
+    DEVICE_NAME=$(echo $DEVICE_MODEL ${DEVICE_SIZE}${DEVICE_SERIAL:+, serial $DEVICE_SERIAL} | sed 's/ /_/g')
     DEVICE_LIST="$DEVICE_LIST $i $DEVICE_NAME"
   done
   return 0
@@ -161,7 +164,7 @@ do_install_quick() {
   create_device_list || return
 
   whiptail --backtitle "$BACKTITLE" --cancel-button "$MSG_CANCEL" \
-    $DIALOG_OPTIONS --title "$MSG_TITLE" --menu "$MSG_MENU" 20 50 5 \
+    $DIALOG_OPTIONS --title "$MSG_TITLE" --menu "$MSG_MENU" 20 77 5 \
     $DEVICE_LIST 2> $TMPDIR/device_for_install
   [ $? -ne 0 ] && return
 
@@ -195,16 +198,21 @@ do_install_quick() {
   fi
   rm -f "$TMPDIR/install_failed" "$TMPDIR/install_done" "$TMPDIR/install_notes"
 
+  # Hades: what the disk is and what is on it, as the installers for Windows and for Linux show it before they erase one
+  # (where that cannot be read, its name in the menu)
+  HADES_DISK_CARD=$($BESIDE card $INSTALL_DEVICE 2>> $LOGFILE | tr '\\' '/')
+  [ -n "$HADES_DISK_CARD" ] || HADES_DISK_CARD="$INSTALL_DEVICE_FULL"
+
   # check for confirmation (twice!)
   MSG_TITLE="Confirmation before installing"
-  MSG_DETAIL="\nIf you continue the contents of the target disk will be wiped out:\n\n$INSTALL_DEVICE_FULL\n\n"
+  MSG_DETAIL="\nIf you continue the contents of the target disk will be wiped out:\n\n$HADES_DISK_CARD\n\n"
   DIALOG_OPTIONS="--defaultno"
   whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" \
     $DIALOG_OPTIONS --yesno "$MSG_DETAIL" 0 0
   [ $? -ne 0 ] && return
 
   MSG_TITLE="Confirmation before installing"
-  MSG_DETAIL="\nThis is last chance to abort the installation!\n\nIf you continue the target disk will be wiped out:\n\n$INSTALL_DEVICE_FULL\n\n\n"
+  MSG_DETAIL="\nThis is last chance to abort the installation!\n\nIf you continue the target disk will be wiped out:\n\n$HADES_DISK_CARD\n\n\n"
   DIALOG_OPTIONS="--defaultno"
   whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" \
     $DIALOG_OPTIONS --yesno "$MSG_DETAIL" 0 0

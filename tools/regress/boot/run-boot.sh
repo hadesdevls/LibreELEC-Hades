@@ -303,6 +303,9 @@
 #                (LibreELEC-settings-9941, in every language) say of the ones that the kernel leaves alone, no write
 #                access to any of them, none offered by the installer of the image, and nothing new on a computer
 #                without them; each of its 13 mutations must fail a check
+#   installerdisk  (3.0) what the installer of the image shows of a disk before it erases it whole: its serial number in
+#                the menu; in both questions, the model, the connection, the size, the serial number and the partitions;
+#                and that it asks and does what the one of 2.0.1 did (REGRESS_LE_OLD_INSTALLER). A mutation: without them
 #   versionfile  (3.0) VERSION.TXT, by which the installers say which version a drive has, in an update in place
 #                (update.sh, version_update) through the busybox of the initramfs: it says the version of the SYSTEM that
 #                is there, also after the init puts the one of before back, and nothing where it cannot be compared; read
@@ -319,7 +322,7 @@
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
 #                                                              powercut bootnext bootallow systemsmenu grubpatches protectionsettings
-#                                                              systemstart systemcut raiddisks versionfile
+#                                                              systemstart systemcut raiddisks installerdisk versionfile
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1860,6 +1863,28 @@ stage_raiddisks() {
   rg_rm $S "$T"
 }
 
+# (3.0) the disk that the installer of the image erases whole, as it shows it (installer_disk_test.sh)
+stage_installerdisk() {
+  local bb L v old=${REGRESS_LE_OLD_INSTALLER:-v2.0.1} T=$RG_W/le-installerdisk O=$RG_W/le-installerdisk-old
+  local I=packages/tools/installer/scripts/installer
+  bb=${REGRESS_LE_BUILD:-}/image/system/usr/bin/busybox
+  rg_le_tree "$T" $I
+  rg_fresh "$O"
+  if [ ! -x "$bb" ] || [ ! -f "$T/$I" ] || ! git -C "$REGRESS_LE_GIT" archive "$old" $I | tar -x -C "$O"; then
+    rg_item installer-disk FAILED "no busybox of the image, or no installer at $REGRESS_LE_REF or $old"; return 1
+  fi
+  L=$RG_W/logs/installer-disk.log
+  rg_log "$L" bash "$HERE/installer_disk_test.sh" "$bb" "$T/$I" "$O/$I"
+  v=$(rg_pass "$L" '^[1-9][0-9]* passed, 0 failed$' '^FAIL ')
+  rg_item installer-disk "$(rg_say "$v")" "$(rg_rest "$v")"
+  sed 's/\$HADES_DISK_CARD/$INSTALL_DEVICE_FULL/' "$T/$I" > "$T/no-card.sh"
+  L=$RG_W/logs/installer-disk-no-card.log
+  rg_log "$L" bash "$HERE/installer_disk_test.sh" "$bb" "$T/no-card.sh" "$O/$I"
+  v=$(rg_fails "$L" 2 '^FAIL ')
+  rg_item installer-disk.mut.no-card "$(rg_say "$v")" "the questions say only the name of the menu: $(rg_rest "$v")"
+  rg_rm "$T" "$O"
+}
+
 # (3.0) VERSION.TXT in an update in place (version_file_test.sh), and an update.sh with each of its rules taken out
 stage_versionfile() {
   local bb L v m what n old new U=projects/Generic/filesystem/usr/share/bootloader/update.sh T=$RG_W/le-versionfile
@@ -1889,4 +1914,4 @@ EOF
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut raiddisks versionfile" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut raiddisks installerdisk versionfile" "$@"

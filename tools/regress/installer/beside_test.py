@@ -409,6 +409,24 @@ def everything(program, quiet=False):
     ok([d.name for d in m.disks()] == ['sdb', 'sdc', 'sde'], 'the medium and what is no disk are not shown, and a disk that is in use is')
     ok(all(refused(m, lambda d=d: m.usable(m.disk_of(d)), 'is in use now') for d in ('/dev/sdb', '/dev/sdc')) and
        refused(m, lambda: m.disk_of('/dev/sda'), 'this installer runs from'), 'and it says that it is in use')
+    # what is said of a disk before it is erased whole (the lines that the installers for Windows and for Linux show)
+    films, bare = there[1], there[4]
+    films.model, films.serial, films.transport = 'Portable\x1b[2J SSD', 'S 1|2\n3', 'usb'
+    for i in range(8):
+        p = m.H.Part(f'sdb{i + 1}', i + 1, (1 + i) * MIB, 2 * GB, '')
+        p.label, p.fstype = 'Films' if i == 0 else '', 'ext4'
+        films.partitions.append(p)
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        rc = [m.main(['card', '/dev/sdb']), m.main(['serials'])]
+    lines = said.getvalue().split('\n')
+    ok(rc == [0, 0] and lines[:6] == ['Portable [2J SSD (/dev/sdb)', 'USB', '20.0 GB', 'Serial number: S 1|2 3', '', 'Everything on it is erased:'],
+       f'the card of a disk: model, connection, size and serial number, and that it is erased ({lines[:6]})')
+    ok(lines[6:11] == ['Partition 1: 2.0 GB, Films', *(f'Partition {i}: 2.0 GB, ext4' for i in (2, 3, 4)), 'and 4 partitions more'],
+       'and its partitions, the first ones where there are many')
+    ok(lines[11:] == ['/dev/sdb|S_1_2_3', ''], 'the serial numbers for a menu, in one word each, and none where the disk says none')
+    ok(m.card(bare).split('\n')[3:] == ['Serial number: not reported by this drive', '', 'Everything on it is erased.'],
+       'a disk that says no serial number, and one without partitions')
     m.H.list_disks = real
 
     def busy(path, flags, *more):
@@ -724,6 +742,8 @@ MUTATIONS = (
     ('the entry is put first', "want = order + struct.pack('<H', number)", "want = struct.pack('<H', number) + order"),
     ('an entry that was not kept is left', "                if not mine:\n                    with contextlib.suppress(OSError):\n                        efi.delete(name", "                if False:\n                    with contextlib.suppress(OSError):\n                        efi.delete(name"),
     ('what was confirmed is not looked at again', 'or plan_id(look, mb) != wanted', ''),
+    ('the card of a disk leaves its partitions out', "for line in lines + parts)", "for line in lines)"),
+    ('the serial numbers for the menu are printed as they come', "re.sub(r'[^0-9A-Za-z.:-]', '_', d.serial)", 'd.serial'),
     ('the notes are not kept', '    notes.keep(table, what, table.regions(), new)\n', ''),
     ('any partition with the names is removed', 'and b.guid == second_guid(a.guid)', ''),
     ('what the partitions hold is not looked at', "if not pair or pair[0].name != UNFINISHED and not holds_hades(read, pair, sector):", 'if not pair:'),
