@@ -48,7 +48,7 @@ stage_identity() {
 }
 
 stage_settings() {
-  local P=packages/mediacenter/LibreELEC-settings T=$RG_W/settings ver sha tb kind p L
+  local P=packages/mediacenter/LibreELEC-settings T=$RG_W/settings ver sha tb kind p L v
   ver=$(rg_pkgvar $P PKG_VERSION)
   sha=$(rg_pkgvar $P PKG_SHA256)
   tb=$(rg_source LibreELEC-settings "LibreELEC-settings-$ver.tar.gz") ||
@@ -78,6 +78,16 @@ stage_settings() {
   else
     rg_item settings FAILED "$(grep -a -m1 '^FAIL' "$L" | cut -c1-200)"
   fi
+  # (3.0) every text of the add-on in Spanish (settings_spanish_test.py), and the same without the ten that had none
+  L=$RG_W/logs/settings-spanish.log
+  rg_log "$L" $RG_PY "$HERE/settings_spanish_test.py" "$T/with"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item settings-spanish "$(rg_say "$v")" "$(rg_rest "$v")"
+  L=$RG_W/logs/settings-spanish.without-9971.log
+  patch -R -d "$T/with" -p1 --fuzz=0 -s --no-backup-if-mismatch < "$(ls "$T/tree/$P/patches/"LibreELEC-settings-9971-*.patch)"
+  rg_log "$L" $RG_PY "$HERE/settings_spanish_test.py" "$T/with"
+  v=$(rg_fails "$L" 3 '^FAIL: es_')
+  rg_item settings-spanish.without-9971 "$(rg_say "$v")" "$(rg_rest "$v")"
   L=$RG_W/logs/settings-without.log
   rg_log "$L" $RG_PY "$HERE/settings_writing_test.py" "$T/without"
   if [ "$(rg_exit "$L")" != 0 ] && grep -a -q '^FAIL: download() takes no writing callback' "$L"; then
