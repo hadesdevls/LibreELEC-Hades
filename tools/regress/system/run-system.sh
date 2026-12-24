@@ -45,6 +45,10 @@
 #              is turned off and on again with nothing deleted; and files made to hide something from it, or to make a
 #              start wait. Each altered program, sum and table (its MUTANTS) must fail a check of its group
 #   nfsdiscovery local UDP replies to an NFS discovery and a unicast request, and both before controls
+#   avahi     one mDNS datagram with thousands of distinct entries against the lists of the two schedulers of
+#              avahi-core (avahi_sched_test.sh), with the patches of the recipe: little processor time, and the
+#              questions and answers that somebody else has just sent still not repeated. Without the patch that
+#              bounds them, exactly the 3 checks of the time must fail
 #   systemd   the programs and private libraries of a single build, from Meson through install_pkg to the image,
 #              including the units that start Kodi and reset the system. No program from the image runs here.
 # What is tested comes from the tree (REGRESS_LE_REF, by git archive); the tools, from REGRESS_LE_BUILD and the system
@@ -428,6 +432,31 @@ stage_nfsdiscovery() {
   [ "$(rg_say "$v")" = PASSED ]
 }
 
+stage_avahi() {
+  local D=$RG_W/avahi Q=packages/network/avahi L ver sha tb p v
+  ver=$(rg_pkgvar $Q PKG_VERSION); sha=$(rg_pkgvar $Q PKG_SHA256)
+  tb=$(rg_source avahi "avahi-$ver.tar.gz") && [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] ||
+    { rg_item avahi FAILED "no avahi-$ver.tar.gz with PKG_SHA256 in REGRESS_SOURCES"; return 1; }
+  rg_le_tree "$D/tree" $Q/patches || { rg_item avahi FAILED "no patches in the recipe"; return 1; }
+  rg_fresh "$D/src"
+  tar -xf "$tb" --strip-components=1 -C "$D/src" || { rg_item avahi FAILED "cannot unpack $tb"; return 1; }
+  for p in "$D/tree/$Q/patches"/*.patch; do
+    patch -d "$D/src" -p1 -F0 -s -f --no-backup-if-mismatch < "$p" ||
+      { rg_item avahi FAILED "$(basename "$p") does not apply"; return 1; }
+  done
+  L=$RG_W/logs/avahi.log
+  rg_log "$L" bash "$HERE/avahi_sched_test.sh" "$D/src" "$D/out"
+  v=$(rg_pass "$L" '^AVAHI: 11 checks passed, 0 failed$' '^  FAIL ')
+  rg_item avahi "$(rg_say "$v")" "$(rg_rest "$v")"
+  patch -d "$D/src" -R -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/avahi-9053-*.patch)" ||
+    { rg_item avahi.before FAILED "avahi-9053 cannot be taken out"; return 1; }
+  L=$RG_W/logs/avahi.before.log
+  rg_log "$L" bash "$HERE/avahi_sched_test.sh" "$D/src" "$D/before"
+  v=$(rg_fails "$L" 3 '^  FAIL ' '^  FAIL 7[abc] ')
+  rg_item avahi.before "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$D"
+}
+
 stage_systemd() {
   local T=$RG_W/systemd/tree L=$RG_W/logs/systemd.log v
   [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item systemd FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
@@ -442,4 +471,4 @@ stage_systemd() {
   [ "$(rg_say "$v")" = PASSED ]
 }
 
-rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts autorun nfsdiscovery systemd" "$@"
+rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts autorun nfsdiscovery avahi systemd" "$@"

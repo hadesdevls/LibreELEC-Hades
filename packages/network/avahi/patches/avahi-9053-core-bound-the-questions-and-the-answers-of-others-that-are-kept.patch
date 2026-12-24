@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:13:43 +0000
+Subject: [PATCH] core: bound the questions and the answers of others that are
+ kept
+
+A single mDNS datagram with thousands of distinct entries kept
+avahi-daemon busy for hundreds of milliseconds: each question of a query
+and each record of a response is looked for in lists of what was asked
+and answered a moment ago, one by one, and each one that is not there is
+added to them. Any device on the same network could send it, again and
+again, without a password (upstream issue 1044, open, with no fix yet).
+
+These lists only save traffic: they keep the daemon from repeating a
+question or an answer that somebody else has just sent. Remember 128
+entries at most in each. A home network stays far below that. On one
+that does not, the worst that happens is that something is said twice.
+
+4000 distinct questions take 16 ms of processor time instead of 231, and
+4000 answers 14 ms instead of 250, on the build computer.
+---
+ avahi-core/query-sched.c    | 24 +++++++++++++++++++-----
+ avahi-core/response-sched.c | 31 ++++++++++++++++++++++++++-----
+ 2 files changed, 45 insertions(+), 10 deletions(-)
+
+diff --git a/avahi-core/query-sched.c b/avahi-core/query-sched.c
+index ff833f97b95c2fe3243c5961fecbd79f148a8e8b..b88181e83cb954a765244d6175dc8c7e552f25e1 100644
+--- a/avahi-core/query-sched.c
++++ b/avahi-core/query-sched.c
+@@ -32,6 +32,11 @@
+ #define AVAHI_QUERY_HISTORY_MSEC 100
+ #define AVAHI_QUERY_DEFER_MSEC 100
+ 
++/* At most this many questions of others are remembered at a time. They
++ * only spare a question of ours that somebody else has just asked, and
++ * each question that is received is looked for among them. */
++#define AVAHI_QUERY_HISTORY_MAX 128
++
+ typedef struct AvahiQueryJob AvahiQueryJob;
+ typedef struct AvahiKnownAnswer AvahiKnownAnswer;
+ 
+@@ -73,6 +78,7 @@ struct AvahiQueryScheduler {
+ 
+     AVAHI_LLIST_HEAD(AvahiQueryJob, jobs);
+     AVAHI_LLIST_HEAD(AvahiQueryJob, history);
++    unsigned n_history;
+     AVAHI_LLIST_HEAD(AvahiKnownAnswer, known_answers);
+ };
+ 
+@@ -93,9 +99,10 @@ static AvahiQueryJob* job_new(AvahiQueryScheduler *s, AvahiKey *key, int done) {
+     qj->n_posted = 1;
+     qj->id = s->next_id++;
+ 
+-    if ((qj->done = done))
++    if ((qj->done = done)) {
+         AVAHI_LLIST_PREPEND(AvahiQueryJob, jobs, s->history, qj);
+-    else
++        s->n_history++;
++    } else
+         AVAHI_LLIST_PREPEND(AvahiQueryJob, jobs, s->jobs, qj);
+ 
+     return qj;
+@@ -108,9 +115,10 @@ static void job_free(AvahiQueryScheduler *s, AvahiQueryJob *qj) {
+     if (qj->time_event)
+         avahi_time_event_free(qj->time_event);
+ 
+-    if (qj->done)
++    if (qj->done) {
+         AVAHI_LLIST_REMOVE(AvahiQueryJob, jobs, s->history, qj);
+-    else
++        s->n_history--;
++    } else
+         AVAHI_LLIST_REMOVE(AvahiQueryJob, jobs, s->jobs, qj);
+ 
+     avahi_key_unref(qj->key);
+@@ -141,6 +149,7 @@ static void job_mark_done(AvahiQueryScheduler *s, AvahiQueryJob *qj) {
+ 
+     AVAHI_LLIST_REMOVE(AvahiQueryJob, jobs, s->jobs, qj);
+     AVAHI_LLIST_PREPEND(AvahiQueryJob, jobs, s->history, qj);
++    s->n_history++;
+ 
+     qj->done = 1;
+ 
+@@ -160,6 +169,7 @@ AvahiQueryScheduler *avahi_query_scheduler_new(AvahiInterface *i) {
+     s->interface = i;
+     s->time_event_queue = i->monitor->server->time_event_queue;
+     s->next_id = 0;
++    s->n_history = 0;
+ 
+     AVAHI_LLIST_HEAD_INIT(AvahiQueryJob, s->jobs);
+     AVAHI_LLIST_HEAD_INIT(AvahiQueryJob, s->history);
+@@ -407,9 +417,13 @@ void avahi_query_scheduler_incoming(AvahiQueryScheduler *s, AvahiKey *key) {
+ 
+     /* Look if there's a history job for this key. If there is, just
+      * update the elapse time */
+-    if (!(qj = find_history_job(s, key)))
++    if (!(qj = find_history_job(s, key))) {
++        if (s->n_history >= AVAHI_QUERY_HISTORY_MAX)
++            return;
++
+         if (!(qj = job_new(s, key, 1)))
+             return; /* OOM */
++    }
+ 
+     gettimeofday(&qj->delivery, NULL);
+     job_set_elapse_time(s, qj, AVAHI_QUERY_HISTORY_MSEC, 0);
+diff --git a/avahi-core/response-sched.c b/avahi-core/response-sched.c
+index abac0a1e594dd83f9560f2b0a165870923131b9d..af58b5175856092c076e7ebd0a76f367e04710f6 100644
+--- a/avahi-core/response-sched.c
++++ b/avahi-core/response-sched.c
+@@ -42,6 +42,12 @@
+ /* Remote packets can suppress local traffic as long as this value */
+ #define AVAHI_RESPONSE_SUPPRESS_MSEC 700
+ 
++/* At most this many records of others are remembered at a time in each
++ * of the two lists of them: the answers they have just sent and the ones
++ * they say they know. They only spare an answer of ours, and each record
++ * that is received is looked for among them. */
++#define AVAHI_RESPONSE_REMEMBER_MAX 128
++
+ typedef struct AvahiResponseJob AvahiResponseJob;
+ 
+ typedef enum {
+@@ -72,6 +78,7 @@ struct AvahiResponseScheduler {
+     AVAHI_LLIST_HEAD(AvahiResponseJob, jobs);
+     AVAHI_LLIST_HEAD(AvahiResponseJob, history);
+     AVAHI_LLIST_HEAD(AvahiResponseJob, suppressed);
++    unsigned n_history, n_suppressed;
+ };
+ 
+ static AvahiResponseJob* job_new(AvahiResponseScheduler *s, AvahiRecord *record, AvahiResponseJobState state) {
+@@ -93,10 +100,13 @@ static AvahiResponseJob* job_new(AvahiResponseScheduler *s, AvahiRecord *record,
+ 
+     if ((rj->state = state) == AVAHI_SCHEDULED)
+         AVAHI_LLIST_PREPEND(AvahiResponseJob, jobs, s->jobs, rj);
+-    else if (rj->state == AVAHI_DONE)
++    else if (rj->state == AVAHI_DONE) {
+         AVAHI_LLIST_PREPEND(AvahiResponseJob, jobs, s->history, rj);
+-    else  /* rj->state == AVAHI_SUPPRESSED */
++        s->n_history++;
++    } else { /* rj->state == AVAHI_SUPPRESSED */
+         AVAHI_LLIST_PREPEND(AvahiResponseJob, jobs, s->suppressed, rj);
++        s->n_suppressed++;
++    }
+ 
+     return rj;
+ }
+@@ -110,10 +120,13 @@ static void job_free(AvahiResponseScheduler *s, AvahiResponseJob *rj) {
+ 
+     if (rj->state == AVAHI_SCHEDULED)
+         AVAHI_LLIST_REMOVE(AvahiResponseJob, jobs, s->jobs, rj);
+-    else if (rj->state == AVAHI_DONE)
++    else if (rj->state == AVAHI_DONE) {
+         AVAHI_LLIST_REMOVE(AvahiResponseJob, jobs, s->history, rj);
+-    else /* rj->state == AVAHI_SUPPRESSED */
++        s->n_history--;
++    } else { /* rj->state == AVAHI_SUPPRESSED */
+         AVAHI_LLIST_REMOVE(AvahiResponseJob, jobs, s->suppressed, rj);
++        s->n_suppressed--;
++    }
+ 
+     avahi_record_unref(rj->record);
+     avahi_free(rj);
+@@ -143,6 +156,7 @@ static void job_mark_done(AvahiResponseScheduler *s, AvahiResponseJob *rj) {
+ 
+     AVAHI_LLIST_REMOVE(AvahiResponseJob, jobs, s->jobs, rj);
+     AVAHI_LLIST_PREPEND(AvahiResponseJob, jobs, s->history, rj);
++    s->n_history++;
+ 
+     rj->state = AVAHI_DONE;
+ 
+@@ -166,6 +180,7 @@ AvahiResponseScheduler *avahi_response_scheduler_new(AvahiInterface *i) {
+     AVAHI_LLIST_HEAD_INIT(AvahiResponseJob, s->jobs);
+     AVAHI_LLIST_HEAD_INIT(AvahiResponseJob, s->history);
+     AVAHI_LLIST_HEAD_INIT(AvahiResponseJob, s->suppressed);
++    s->n_history = s->n_suppressed = 0;
+ 
+     return s;
+ }
+@@ -452,10 +467,14 @@ void avahi_response_scheduler_incoming(AvahiResponseScheduler *s, AvahiRecord *r
+         /* Found a history job, let's update it */
+         avahi_record_unref(rj->record);
+         rj->record = avahi_record_ref(record);
+-    } else
++    } else {
++        if (s->n_history >= AVAHI_RESPONSE_REMEMBER_MAX)
++            return;
++
+         /* Found no existing history job, so let's create a new one */
+         if (!(rj = job_new(s, record, AVAHI_DONE)))
+             return; /* OOM */
++    }
+ 
+     rj->flush_cache = flush_cache;
+     rj->querier_valid = 0;
+@@ -490,6 +509,8 @@ void avahi_response_scheduler_suppress(AvahiResponseScheduler *s, AvahiRecord *r
+         rj->record = avahi_record_ref(record);
+ 
+     } else {
++        if (s->n_suppressed >= AVAHI_RESPONSE_REMEMBER_MAX)
++            return;
+ 
+         /* Create a new entry */
+         if (!(rj = job_new(s, record, AVAHI_SUPPRESSED)))
