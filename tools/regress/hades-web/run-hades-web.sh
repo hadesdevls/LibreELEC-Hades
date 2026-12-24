@@ -5,19 +5,25 @@
 # run-hades-web.sh: the page for a phone, on Kodi's side (xbmc/network/hadesweb), built with the address and undefined
 # behaviour sanitizers against the OpenSSL of the image:
 #   core      the key agreement, the handshakes, the orders, the table of what each permission may do in each window
-#             (every window of WindowIDs.h has to be in it), the end of a permission, the file of the phones
-#             (tests/core_test.cpp); and the places of Kodi where what has no window is refused (tests/guards_check.py)
+#             (every window of WindowIDs.h has to be in it), the end of a permission, the file of the phones, the keys
+#             for home automation, the hours of the moments, what is undone, and the settings that a phone may change
+#             (every one of Hades in system/settings/settings.xml has to be in it, or said why not:
+#             tests/core_test.cpp); and the places of Kodi where what has no window is refused (tests/guards_check.py)
+#   trial     the values that are only tried in the film that plays, and how they are kept: Kodi's own functions, with
+#             the files and the player of ../kodi-host/profiles/filmfiles_test.cpp (tests/trial_test.inc)
+#   numbers   what the video analyser gives a phone: its graphs as numbers and the picture, small (tests/numbers_test.cpp)
 #   channel   Kodi's service on its local socket against phones of another reading of the protocol, written with
 #             python3-cryptography (tests/phone.py): letting one in and all that has to go wrong with it, orders, what
 #             is played back or changed, a phone taken off (tests/channel_test.py)
 #   fuzz      packets of real phones, changed, cut, mixed and twice, and noise (tests/fuzz_test.cpp)
 #   porter    the program that answers the browsers (packages/mediacenter/hades-web) in a network of its own, between
-#             Kodi's service and phones: who is answered, what is served, the limits (tests/porter_test.py); with the
-#             sanitizers, and as the product, with its filter
+#             Kodi's service and phones: who is answered, what is served, packed or not, the limits (tests/porter_test.py);
+#             with the sanitizers, and as the product, with its filter
 #   confine   what that program could still do if somebody took it over: nothing (tests/confine_test.py)
 #   page      the files of the page: its texts in every language, nothing that its own policy would refuse or that makes
 #             a page out of a text (tests/page/page_check.py); its library, made of its author's files
-#             (tests/page/noble_check.py); and it leaves in $REGRESS_WORK/hades-web/far what
+#             (tests/page/noble_check.py); what it says of the signal, word by word as the TV does, and what it may
+#             ask for, as Kodi has it (signal_words.py, page_check.py); and it leaves in $REGRESS_WORK/hades-web/far what
 #             tests/page/page_test.mjs needs to use the page in a browser, which the bench does not have (below)
 #   units     the units of systemd: systemd-analyze reads them without a word, and what they leave open
 # and each with the mutants of mutants.py, which must fail.
@@ -44,8 +50,12 @@ H=xbmc/network/hadesweb
 prepare() {
   rg_fresh "$K" "$RG_W/ssl"
   # shellcheck disable=SC2046
-  git -C "$REGRESS_KODI_GIT" archive "$REGRESS_KODI_REF" $H xbmc/guilib/WindowIDs.h \
-    $($RG_PY "$HERE/tests/guards_check.py" - files) | tar -x -C "$K" &&
+  git -C "$REGRESS_KODI_GIT" archive "$REGRESS_KODI_REF" $H xbmc/guilib/WindowIDs.h system/settings/settings.xml \
+    xbmc/settings/Settings.h xbmc/windowing/gbm/WinSystemGbm.cpp \
+    xbmc/cores/AudioEngine/Utils/{AEPeqDesign,AEPeqText,AEChannelData}.h \
+    system/hades/HadesIncludes.xml addons/skin.estuary/language addons/resource.language.en_gb system/language-overlay \
+    xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Numbers}.h xbmc/utils/LimitedRange.h \
+    $($RG_PY "$HERE/tests/guards_check.py" - files) $($RG_PY "$HERE/tests/trial_gen.py" files) | tar -x -C "$K" &&
     cp -r "$S/include/openssl" "$RG_W/ssl/" && cp "$S/lib/libcrypto.a" "$RG_W/ssl/"
 }
 
@@ -55,27 +65,35 @@ build() {
   shift 2
   mkdir -p "$O"
   local F="-std=c++20 -g -O1 -Wall -Wextra -Wshadow -Wno-maybe-uninitialized -DHAS_OPTICAL_DRIVE=1 -I$T/xbmc -I$RG_W/ssl
+           -I$T/xbmc/cores/VideoPlayer/VideoRenderers
            -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+  local alone=
+  # (these two are not of the channel: they need nothing of it)
+  [[ "$*" = trial_test || "$*" = numbers_test ]] && alone=1
+  [ "$*" = trial_test ] && { $RG_PY "$HERE/tests/trial_gen.py" "$T" "$O/trial_test.cpp" || return 1; }
   # shellcheck disable=SC2086
   {
-    for f in Noise Phones Channel Service; do echo "$T/$H/$f.cpp $O/$f.o"; done
-    for t in "$@"; do echo "$HERE/tests/$t.cpp $O/$t.o"; done
+    [ $alone ] || for f in Noise Phones Channel Service; do echo "$T/$H/$f.cpp $O/$f.o"; done
+    for t in "$@"; do [ -f "$O/$t.cpp" ] && echo "$O/$t.cpp $O/$t.o" || echo "$HERE/tests/$t.cpp $O/$t.o"; done
   } | xargs -P "$RG_JOBS" -n 2 sh -c 'g++ '"$(echo $F)"' -c "$0" -o "$1"' || return 1
   for t in "$@"; do
     # shellcheck disable=SC2086
-    g++ $F "$O/$t.o" "$O"/{Noise,Phones,Channel,Service}.o "$RG_W/ssl/libcrypto.a" -o "$O/$t" || return 1
+    if [ $alone ]; then g++ $F "$O/$t.o" -o "$O/$t"; else
+      g++ $F "$O/$t.o" "$O"/{Noise,Phones,Channel,Service}.o "$RG_W/ssl/libcrypto.a" -o "$O/$t"; fi || return 1
   done
 }
 
 # one <test> <built folder> <tree>: runs it
 one() {
   case $1 in
-    core) "$2/core_test" "$3/xbmc/guilib/WindowIDs.h" ;;
+    core) python3 "$HERE/tests/settings_table.py" "$3" > "$2/settings" &&
+      "$2/core_test" "$3/xbmc/guilib/WindowIDs.h" "$2/settings" ;;
     channel) rg_fresh "$2/run" && unshare -rn python3 -B "$HERE/tests/channel_test.py" "$2/phone_stand_in" "$2/run" ;;
     fuzz) "$2/fuzz_test" "$ROUNDS" ;;
+    trial | numbers) "$2/$1_test" ;;
   esac
 }
-program() { case $1 in core) echo core_test ;; channel) echo phone_stand_in ;; fuzz) echo fuzz_test ;; esac; }
+program() { case $1 in core) echo core_test ;; channel) echo phone_stand_in ;; fuzz) echo fuzz_test ;; *) echo "$1_test" ;; esac; }
 
 # check <test>: on the tree under test, and on each mutant
 check() {
@@ -152,6 +170,7 @@ prepare_porter() {
   mkdir -p "$RG_W/page/lang"
   $RG_PY "$RG_W/porter-tree/$PORTER/noble.py" "$RG_W/noble/curves" "$RG_W/noble/ciphers" "$RG_W/noble/hashes" "$RG_W/page/noble.js" || return 1
   [ -f "$RG_W/page/lang/sr_rs@latin.json" ] || echo '{}' > "$RG_W/page/lang/sr_rs@latin.json"
+  find "$RG_W/page" -type f -exec gzip -9 -n -k {} +
 }
 # porter_build <hades-web.c> <out> asan|plain|probe
 porter_build() {
@@ -213,9 +232,13 @@ check_porter() { # porter | confine
 stage_page() {
   local L=$RG_W/logs/page.log m own
   prepare && prepare_porter || { rg_item page FAILED "no $PORTER, libmicrohttpd or $H"; return 1; }
-  rg_log "$L" $RG_PY "$HERE/tests/page/page_check.py" "$RG_W/porter-tree/$PORTER/page"
+  rg_log "$L" $RG_PY "$HERE/tests/page/page_check.py" "$RG_W/porter-tree/$PORTER/page" "$K"
   # shellcheck disable=SC2046
   rg_item page $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  L=$RG_W/logs/page-words.log
+  rg_log "$L" $RG_PY "$HERE/signal_words.py" "$K" "$RG_W/porter-tree/$PORTER/page"
+  # shellcheck disable=SC2046
+  rg_item page.words $(rg_pass "$L" '^PASSED: signal: 0 failed of [1-9]')
   L=$RG_W/logs/page-noble.log
   rg_fresh "$RG_W/noble-check"
   rg_log "$L" $RG_PY "$HERE/tests/page/noble_check.py" "$RG_W/porter-tree/$PORTER/noble.py" "$RG_W/noble/curves" \
@@ -231,7 +254,8 @@ stage_page() {
       rg_item "page.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L.build" | cut -c1-200)"
       continue
     fi
-    rg_log "$L" $RG_PY "$HERE/tests/page/page_check.py" "$RG_W/page-mutant"
+    rg_log "$L" bash -c 'n=0; $4 "$1/tests/page/page_check.py" "$2" "$3" || n=1; $4 "$1/signal_words.py" "$3" "$2" || n=1
+      exit $n' - "$HERE" "$RG_W/page-mutant" "$K" "$RG_PY"
     own=$($RG_PY "$HERE/mutants.py" own "$m")
     # shellcheck disable=SC2046
     rg_item "page.$m" $(rg_fails "$L" - '^FAIL:' "$own")
@@ -241,7 +265,8 @@ stage_page() {
   rg_fresh "$RG_W/far"
   L=$RG_W/logs/page-far.log
   if build "$K" "$RG_W/porter-kodi" phone_stand_in > "$L" 2>&1 && cp "$RG_W/porter-kodi/phone_stand_in" "$RG_W/far/" &&
-    porter_build "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/far/hades-web" plain >> "$L" 2>&1 && cp -r "$RG_W/page" "$RG_W/far/"; then
+    porter_build "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/far/hades-web" plain >> "$L" 2>&1 && cp -r "$RG_W/page" "$RG_W/far/" &&
+    find "$RG_W/far/page" -name '*.gz' -delete; then # (it changes the files, and packs them itself where that is what it looks at)
     rg_item page.far PASSED "built for tests/page/page_test.mjs"
   else
     rg_item page.far FAILED "$(tail -n 1 "$L" | cut -c1-200)"
@@ -295,6 +320,8 @@ stage_core() {
   rg_rm "$RG_W/guards-mutant"
 }
 stage_channel() { check channel; }
+stage_trial() { check trial; }
+stage_numbers() { check numbers; }
 stage_fuzz() { check fuzz; }
 
-rg_main "core channel fuzz porter confine page units" "$@"
+rg_main "core trial numbers channel fuzz porter confine page units" "$@"

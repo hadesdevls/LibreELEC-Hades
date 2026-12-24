@@ -23,9 +23,12 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
 OPS = dict(up=1, down=2, left=3, right=4, ok=5, back=6, home=7, options=8, info=9, playpause=16, stop=17, seekby=18, seekto=19,
-           chapter=20, volumeby=32, volumeto=33, mute=34, text=48, textdone=49, cover=64)
-NUMBERS = {18, 19, 20, 32, 33}
-TEXTS = {48, 49}
+           chapter=20, volumeby=32, volumeto=33, mute=34, text=48, textdone=49, cover=64, more=65, upload=66)
+NUMBERS = {18, 19, 20, 32, 33, 84, 85, 96, 97, 98, 99, 101, 103, 104, 105, 113, 114, 115, 116, 117, 118, 119, 120, 123, 128, 129, 133,
+           134, 135, 136, 140, 141, 143, 145, 148, 161, 163, 167, 177, 179}
+TEXTS = {48, 49, 121, 122, 185}
+NAMED = {80, 81, 82, 83, 102, 130, 131, 146, 149, 150, 165, 166, 178, 186}  # (their argument: a name and a text)
+PIECE = 32 * 1024
 
 
 def raw(key):
@@ -186,6 +189,11 @@ class Line:
 
     def listen(self, box):
         return LineStream(self, self.send(2, box))
+
+    def say(self, line):
+        """A line of a key for home automation, and what comes back"""
+        answer = self.take(self.send(4, line if isinstance(line, bytes) else line.encode()))
+        return answer and answer[0] == 1 and answer[1].decode().rstrip('\n')
 
 
 class LineStream:
@@ -381,20 +389,43 @@ class Phone:
             m += struct.pack('<i', arg)
         elif code in TEXTS:
             m += arg if isinstance(arg, bytes) else arg.encode()
+        elif code in NAMED:
+            m += bytes([len(arg[0].encode())]) + arg[0].encode() + arg[1].encode()
+        elif code == 66:
+            m += struct.pack('<i', arg[0]) + arg[1]
         return m
 
     def result(self, box, n):
         said = self.opened(self.answer(box, 21), 21, 1)
-        if said[:1] == b'i':
+        if said[:1] in (b'i', b'd'):
             assert struct.unpack('<Q', said[1:9])[0] == n
-            return said[9:]
+            self.more = said[:1] == b'd' and said[9] == 1
+            return said[9:] if said[:1] == b'i' else said[10:]
         told = json.loads(said[1:])
         assert told['re'] == n
         return told['result']
 
-    def order(self, op, arg=None, seconds=5):
+    def order(self, op, arg=None, seconds=5, whole=True):
+        """What came of it: a word, or what it gives (whole: with all that did not go in one packet)"""
+        self.more = False
         box = self.seal(5, self.message(op, arg))
-        return self.result(self.way.call(box, seconds), self.n - 1)
+        got = self.result(self.way.call(box, seconds), self.n - 1)
+        while whole and self.more:
+            got += self.order('more', whole=False)
+        return got
+
+    def upload(self, data):
+        """In pieces; what came of the last one"""
+        said = None
+        for at in range(0, len(data), PIECE):
+            said = self.order('upload', (at, data[at:at + PIECE]))
+        return said
+
+
+def act(key, secret, action, when=None, word=None):
+    """A line of who has a key for home automation"""
+    of = '%s %d %s %s' % (key, time.time() if when is None else when, word or os.urandom(8).hex(), action)
+    return '%s %s' % (of, mac(secret, of.encode()).hex())
 
 
 class Kodi:

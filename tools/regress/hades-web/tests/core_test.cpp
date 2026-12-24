@@ -3,10 +3,16 @@
 //
 // The rules of the page for a phone that need nothing else of Kodi (xbmc/network/hadesweb): the key agreement of RFC
 // 7748, the handshakes, the list of orders, which phone may give which one in which window, when what a phone is
-// allowed ends, the file of the phones, and the names that they give themselves.
-// Usage: core_test <WindowIDs.h>. Prints "FAIL: ..." for each check that fails, and "PASSED: 0 failed" at the end.
+// allowed ends, the file of the phones, and the names that they give themselves; the keys for home automation; the hours
+// of the moments; what is undone; and which settings a phone may see and change, against those that Kodi has.
+// Usage: core_test <WindowIDs.h> <table of settings_table.py>. Prints "FAIL: ..." for each check that fails, and "PASSED: 0 failed" at the end.
+#include "network/hadesweb/Actions.h"
 #include "network/hadesweb/Channel.h"
+#include "network/hadesweb/History.h"
 #include "network/hadesweb/InputLevel.h"
+#include "network/hadesweb/Moments.h"
+#include "network/hadesweb/SettingsList.h"
+#include "network/hadesweb/SoundCurve.h"
 #include "network/hadesweb/Windows.h"
 
 #include <cstdio>
@@ -151,11 +157,13 @@ static void Orders()
     const uint8_t op = static_cast<uint8_t>(rule.op);
     Check(ops.insert(op).second && op < 0xF0, "orders: " + std::to_string(op) + " twice, or in place of a message");
     Bytes m{op};
-    Check(ParseOrder(m).has_value() == (rule.arg != Arg::NUMBER), "orders: " + std::to_string(op) + " alone");
+    Check(ParseOrder(m).has_value() == (rule.arg == Arg::NONE || rule.arg == Arg::WORDS), "orders: " + std::to_string(op) + " alone");
     m.resize(5);
-    Check(ParseOrder(m).has_value() == (rule.arg == Arg::NUMBER), "orders: " + std::to_string(op) + " and zeros");
+    Check(ParseOrder(m).has_value() == (rule.arg == Arg::NUMBER && rule.least <= 0 && rule.most >= 0),
+          "orders: " + std::to_string(op) + " and zeros");
     m.push_back('a');
-    Check(!ParseOrder(m), "orders: " + std::to_string(op) + " with too much");
+    Check(ParseOrder(m).has_value() == (rule.arg == Arg::PIECE), "orders: " + std::to_string(op) + " with too much");
+    Check(!rule.takes || rule.level >= Level::PICTURE, "orders: " + std::to_string(op) + " takes a file of a phone that may not send one");
   }
   for (int op = 0; op < 256; ++op)
     if (!ops.contains(op))
@@ -177,6 +185,13 @@ static void Orders()
                           "\xE2\x82", "\xF0\x80\x80\x80"})
     Check(!text(bad), "orders: text that is not UTF-8");
   Check(text(std::string(MOST_TEXT, 'a')) && !text(std::string(MOST_TEXT + 1, 'a')), "orders: the length of a text");
+
+  const auto named = [](std::string name, std::string value)
+  { return ParseOrder(Of("\x51" + std::string(1, static_cast<char>(name.size())) + name + value)); };
+  Check(named("a.b-c_9", "x y") && named("a.b-c_9", "x y")->name == "a.b-c_9" && named("a", "")->text.empty(), "orders: a name");
+  for (const char* bad : {"", "A", "a b", "a/b", "a\\b", "\xC3\xA9", "a:b", "a\n"})
+    Check(!named(bad, "x"), std::string("orders: a name that is not one: ") + bad);
+  Check(named(std::string(MOST_NAME_OF, 'a'), "") && !named(std::string(MOST_NAME_OF + 1, 'a'), ""), "orders: the length of a name");
 
   CVolumeLimit limit;
   double v = limit.Allow(1000, 20, 100);
@@ -251,7 +266,7 @@ static void Windows(const char* header)
           "table: the way out of a window");
     Check(may(ADMINISTER, op, {home, ask}) == QUESTION, "table: a phone closes the question about another one");
   }
-  for (const Op op : {Op::TEXT, Op::TEXT_DONE})
+  for (const Op op : {Op::TYPED, Op::TEXT_DONE})
   {
     Check(may(GUEST, op, {home, keyboard}, false, true) == LEVEL && may(REMOTE, op, {videos, keyboard}, false, true) == DONE &&
               may(REMOTE, op, {videos}) == NOTHING && may(REMOTE, op, {settings, keyboard}, false, true) == WINDOW &&
@@ -262,6 +277,18 @@ static void Windows(const char* header)
     Check(may(GUEST, op, {settings}) == DONE && may(GUEST, op, {home, ask}) == DONE, "table: what a guest may do");
   for (const Op op : {Op::STOP, Op::SEEK_BY, Op::SEEK_TO, Op::CHAPTER})
     Check(may(GUEST, op, {film}) == LEVEL && may(REMOTE, op, {film}) == DONE, "table: what a guest may not do");
+  // a question that Kodi asks because of a phone is for the remote control of the TV, whoever has the phone
+  for (const Op op : {Op::OK, Op::LEFT, Op::RIGHT, Op::BACK, Op::HOME, Op::OPTIONS})
+  {
+    const std::vector<InFront> asked{home, yesno};
+    Check(HADESWEB::Check(ADMINISTER, op, Front{asked, false, false, true}) == QUESTION, "table: a phone answers what only the TV may");
+  }
+  // what needs no window works in all of them, and asks for no more than its permission
+  for (const Rule& rule : RULES)
+    if (rule.needs == Needs::NOTHING)
+      Check(may(rule.level, rule.op, {settings, yesno}, true) == DONE &&
+                (rule.level == GUEST || may(static_cast<Level>(static_cast<int>(rule.level) - 1), rule.op, {home}) == LEVEL),
+            "table: order " + std::to_string(static_cast<int>(rule.op)) + " by its permission");
 }
 
 static void Lasts()
@@ -300,9 +327,17 @@ static void File()
   Check(phones.Add(a.pub, "Ana's phone", Level::REMOTE, t) && phones.Add(b.pub, "  T\xC3\xA9l\xC3\xA9phone  de  Zo\xC3\xAB ", Level::GUEST, 0) &&
             phones.All().size() == 2 && phones.All()[1].name == "T\xC3\xA9l\xC3\xA9phone de Zo\xC3\xAB",
         "file: two phones");
+  ActionKey lamps{"lamps123", a.pub, "Lamps of the room", {"pause", "moment-2"}};
+  Check(phones.AddKey(lamps) && !phones.AddKey(lamps), "file: a key for home automation, once");
+  for (const auto& [id, name, may] : std::vector<std::tuple<std::string, std::string, std::vector<std::string>>>{
+           {"short", "x", {"pause"}}, {"UPPER123", "x", {"pause"}}, {"other123", "x", {}}, {"other123", "x", {"nothing"}},
+           {"other123", "", {"pause"}}, {"other123", "x", {"pause", "pause"}}})
+    Check(!phones.AddKey({id, b.pub, name, may}), "file: a key that is not one: " + id + " " + name);
   CPhones back;
   Check(back.Read(phones.Text()) && back.Text() == phones.Text() && back.Own().pub == phones.Own().pub &&
-            back.All()[0].id == IdOf(a.pub) && back.All()[0].level == Level::REMOTE,
+            back.All()[0].id == IdOf(a.pub) && back.All()[0].level == Level::REMOTE && back.Keys().size() == 1 &&
+            back.FindKey("lamps123")->secret == a.pub && back.FindKey("lamps123")->may == lamps.may &&
+            back.FindKey("lamps123")->name == "Lamps of the room",
         "file: read as it was written");
   // cut or changed anywhere: nothing of it is used, or it is another file that is whole
   const std::string text = phones.Text();
@@ -328,18 +363,27 @@ static void File()
   Check(taken == 0, "file: " + std::to_string(taken) + " files that are not whole are taken");
   Check(phones.Add(a.pub, "Ana", Level::ADMINISTER, t + 5) && phones.All().size() == 2 && phones.All()[0].level == Level::ADMINISTER,
         "file: the same phone again is the same phone");
+  Check(phones.All()[0].name == "Ana" && phones.SetName(IdOf(b.pub), "Ana") && phones.Find(IdOf(b.pub))->name == "Ana 2" &&
+            phones.SetName(IdOf(b.pub), "Ana 2") && phones.Find(IdOf(b.pub))->name == "Ana 2",
+        "names: a phone keeps the name that is its own");
   while (phones.All().size() < CPhones::MOST)
   {
     KeyPair more;
     more.Make();
-    phones.Add(more.pub, "x", Level::REMOTE, t);
+    phones.Add(more.pub, "Android phone, Chrome abc", Level::REMOTE, t);
   }
+  std::set<std::string> own;
+  for (const Phone& phone : phones.All())
+    own.insert(phone.name);
+  Check(own.size() == phones.All().size() && own.contains("Android phone, Chrome ab") && own.contains("Android phone, Chrome 2") &&
+            own.contains("Android phone, Chrome 14"),
+        "names: phones of the same name are told apart");
   KeyPair last;
   last.Make();
   Check(!phones.Add(last.pub, "x", Level::REMOTE, t) && back.Read(phones.Text()), "file: more phones than there may be");
   Check(phones.Used(IdOf(b.pub), t) && phones.Find(IdOf(b.pub))->since == t && !phones.Used(IdOf(b.pub), t + 3599) &&
-            phones.Used(IdOf(b.pub), t + 3600) && !phones.Used(IdOf(b.pub), 5),
-        "file: the last use, once an hour");
+            phones.Find(IdOf(b.pub))->used == t + 3599 && phones.Used(IdOf(b.pub), t + 3600) && !phones.Used(IdOf(b.pub), 5),
+        "file: the last use is known at once, and written once an hour");
   Check(phones.SetLevel(IdOf(a.pub), Level::GUEST, t + 777) && phones.Find(IdOf(a.pub))->since == t + 777,
         "file: a guest from now on is one until the next day");
   Check(phones.Remove(IdOf(a.pub)) && !phones.Find(IdOf(a.pub)) && !phones.Remove(IdOf(a.pub)), "file: a phone removed");
@@ -392,9 +436,193 @@ void Hands()
   Check(!Input::IsOfSystem(13000) && Input::IsOfSystem(13001), "hands: a number that another add-on uses later");
 }
 
+static void Lines()
+{
+  const std::string mac(64, 'a');
+  const std::string good = "lamps123 1768000000 w0rd pause " + mac + "\n";
+  const auto line = ParseLine(good);
+  Check(line && line->key == "lamps123" && line->time == 1768000000 && line->word == "w0rd" && line->action == "pause" &&
+            line->mac == mac && line->of == "lamps123 1768000000 w0rd pause",
+        "line: its parts");
+  for (const std::string& bad :
+       {std::string(), std::string(" "), std::string("lamps123 1768000000 w0rd pause"), "lamps123 1768000000 w0rd pause " + mac + " x",
+        "lamps123 1768000000  pause " + mac, " lamps123 1768000000 w0rd pause " + mac, "lamps123 x w0rd pause " + mac,
+        "lamps123 17680000000000000000000 w0rd pause " + mac, "lamps123 1768000000 " + std::string(33, 'w') + " pause " + mac,
+        "lamps123 1768000000 w0rd pause " + mac + "a", "lamps123 1768000000 w0rd pause " + mac + "\n\n",
+        "LAMPS123 1768000000 w0rd pause " + mac, "lamps123 1768000000 w_rd pause " + mac, std::string(300, 'a')})
+    Check(!ParseLine(bad), "line: that is not one: " + bad);
+  Check(FindAction("off")->op == Op::REST && FindAction("off")->number == 2 && FindAction("moment-12")->op == Op::MOMENT &&
+            FindAction("moment-12")->number == 12,
+        "line: actions");
+  for (const char* bad : {"", "of", "OFF", "moment-", "moment-0", "moment-01", "moment--1", "moment-1x", "moment-99999999999"})
+    Check(!FindAction(bad), std::string("line: an action that is not one: ") + bad);
+  for (const Action& action : ACTIONS)
+    Check(May(Level::REMOTE, action.op), "line: " + std::string(action.name) + " needs more than a remote control has");
+}
+
+static void Hours()
+{
+  setenv("TZ", "Europe/Madrid", 1);
+  tzset();
+  Check(MinuteOf("22:30") == 22 * 60 + 30 && MinuteOf("00:00") == 0 && MinuteOf("23:59") == 1439, "hours: read");
+  for (const char* bad : {"", "24:00", "12:60", "1:30", "012:3", "12-30", "-1:30", "12:3 ", "ab:cd", "12:300"})
+    Check(!MinuteOf(bad), std::string("hours: one that is not: ") + bad);
+  const int64_t day = 1781560800; // (a Tuesday of June, midnight in Madrid)
+  Check(LastTime(22 * 60, day + 23 * 3600) == day + 22 * 3600 && LastTime(22 * 60, day + 21 * 3600) == day - 2 * 3600 &&
+            LastTime(0, day) == day,
+        "hours: the last time that it was");
+  // (the clocks go back on 25 October 2026, at 3:00: that day has 25 hours)
+  const int64_t longer = 1792879200;
+  Check(LastTime(22 * 60, longer + 24 * 3600) == longer + 23 * 3600 && LastTime(60, longer + 24 * 3600) == longer + 3600,
+        "hours: on the day that the clocks change");
+  const std::vector<std::optional<int>> at{22 * 60, std::nullopt, 22 * 60 + 5, 8 * 60};
+  Check(!DueNow(at, day + 21 * 3600, day + 22 * 3600 - 1), "hours: before it");
+  Check(DueNow(at, day + 21 * 3600, day + 22 * 3600) == 0u, "hours: at it");
+  Check(!DueNow(at, day + 22 * 3600, day + 22 * 3600 + 60), "hours: once");
+  Check(DueNow(at, day + 21 * 3600, day + 22 * 3600 + 360) == 2u, "hours: of two that went by, the last one");
+  Check(!DueNow(at, day + 21 * 3600, day + 30 * 3600), "hours: a PC that was asleep then does nothing hours later");
+  Check(DueNow(at, day + 31 * 3600, day + 32 * 3600 + 14 * 60) == 3u && !DueNow(at, day + 31 * 3600, day + 32 * 3600 + 16 * 60),
+        "hours: a little late, not much");
+}
+
+static void Undo()
+{
+  CHistory h;
+  const auto did = [&h](std::string id, std::string before, std::string after, int64_t now, int batch = 0, bool tried = false)
+  { h.Did({batch, tried, std::move(id), std::move(before), std::move(after)}, now); };
+  did("a", "1", "2", 0);
+  did("a", "2", "3", 100);
+  Check(h.Backs() == 1, "undo: what is moved with a finger is one step");
+  did("a", "3", "4", 10000);
+  did("b", "x", "y", 10100);
+  Check(h.Backs() == 3 && h.Agains() == 0, "undo: others are not");
+  auto back = h.Back();
+  Check(back.size() == 1 && back[0].id == "b" && back[0].before == "x" && h.Agains() == 1, "undo: the last one first");
+  back = h.Back();
+  Check(back.size() == 1 && back[0].before == "3", "undo: the one before");
+  const auto again = h.Again();
+  Check(again.size() == 1 && again[0].after == "4" && h.Agains() == 1 && h.Backs() == 2, "undo: again");
+  did("c", "0", "1", 20000);
+  Check(h.Agains() == 0, "undo: something new after going back leaves what was undone");
+  did("c", "1", "0", 20100);
+  Check(h.Backs() == 2 && h.Again().empty(), "undo: back where it was is no change");
+  const int batch = h.Batch();
+  for (const char* id : {"d", "e", "f"})
+    did(id, "0", "1", 30000, batch);
+  did("d", "0", "1", 30001, h.Batch());
+  Check(h.Backs() == 4, "undo: what is changed together is one step");
+  Check(h.Back().size() == 1 && h.Back().size() == 3 && h.Again().size() == 3, "undo: and goes back together");
+  h.Clear();
+  did("a", "1", "2", 0, 0, true);
+  did("b", "1", "2", 1, 0, false);
+  did("a", "2", "3", 2, 0, true);
+  h.Back();
+  h.ForgetTried();
+  Check(h.Backs() == 1 && h.Agains() == 0 && h.Back()[0].id == "b", "undo: what was tried is gone with its film");
+  h.Clear();
+  for (int i = 0; i < 100; ++i)
+    did("a" + std::to_string(i), "0", "1", i * 10000, i < 50 ? 1000 : 0);
+  Check(h.Backs() == 50, "undo: never half of what was changed together: " + std::to_string(h.Backs()));
+}
+
+static void Curve()
+{
+  AE::PEQ::Path path;
+  Check(std::abs(CurveDb(path, 1000, 48000)) < 1e-9, "curve: flat without filters");
+  path.gain = 0.5;
+  Check(std::abs(CurveDb(path, 1000, 48000) + 6.0206) < 1e-3, "curve: the gain of the whole");
+  // a peak of 6 dB at 1 kHz, Q 1, as the cookbook of Bristow-Johnson has it
+  const double A = std::pow(10.0, 6.0 / 40), w = 2 * std::numbers::pi * 1000 / 48000, alpha = std::sin(w) / 2, a0 = 1 + alpha / A;
+  path.gain = 1;
+  AE::PEQ::Biquad s{};
+  s.b0 = (1 + alpha * A) / a0;
+  s.b1 = s.a1 = -2 * std::cos(w) / a0;
+  s.b2 = (1 - alpha * A) / a0;
+  s.a2 = (1 - alpha / A) / a0;
+  path.sections = {s};
+  Check(std::abs(CurveDb(path, 1000, 48000) - 6) < 1e-6 && std::abs(CurveDb(path, 20, 48000)) < 0.05 &&
+            CurveDb(path, 500, 48000) > 1 && CurveDb(path, 500, 48000) < 5,
+        "curve: a peak");
+  Check(CurveHertz(0) == 20 && std::abs(CurveHertz(CURVE_POINTS - 1) - 20000) < 1e-6, "curve: from 20 Hz to 20 kHz");
+}
+
+static void Settings(const char* table)
+{
+  // Those of Hades that the TV shows and the page has not, and why. One that is neither here nor in the page fails.
+  const std::map<std::string, std::string> NOT_HERE{
+      {"videoplayer.hadesupscaleranimefolder", "a folder: files are not for a phone"},
+      {"bluray.hadesbdlive", "it lets a disc reach the Internet: of the network"},
+      {"bluray.hadesbdliveclear", "it opens a question on the TV"},
+      {"bluray.hadessimulate3d", "of the menus of a disc"},
+      {"pictures.hadesmotionphotos", "of the photographs"},
+      {"network.hadesaddonlookup", "of the network"},
+      {"network.hadesminimaluseragent", "of the network"},
+      {"services.hadesweb", "this very page: it is turned on and off at the TV"},
+      {"services.hadeswebadd", "it lets a phone in, at the TV"},
+      {"services.hadeswebphones", "the page has the phones apart (Op::PHONES)"},
+      {"videoscreen.hadesreset", "the page has it for each category (Op::SETTINGS_NORMAL)"},
+      {"videoscreen.hadesdvconvertertest", "it asks what is seen on the TV"},
+      {"videoscreen.hadesprofilesedit", "the page has the profiles apart (Op::PROFILES)"},
+      {"videoscreen.hadespeakcopy", "it opens a list on the TV; the three settings that it copies are in the page"},
+      {"videoscreen.hadespatterns", "the page has them apart (Op::PATTERN)"},
+      {"videoscreen.hadesprojectoraddress", "an address of the network"},
+      {"videoscreen.hadesprojectorpassword", "a password"},
+      {"videoscreen.hadesprojectortest", "it says on the TV what came of it"},
+      {"videoscreen.hadeslut3dsdr", "a file"},
+      {"videoscreen.hadeslut3dhdr", "a file"},
+      {"audiooutput.hadesequalizer", "the page has the equalizer apart (Op::EQUALIZER)"},
+  };
+  std::ifstream file(table);
+  std::set<std::string> ids, offered, tried;
+  std::map<std::string, int> categories;
+  size_t hades = 0;
+  for (std::string category, id, type, control, level, label; file >> category >> id >> type >> control >> level >> label;)
+  {
+    if (category == "tried")
+    {
+      tried.insert(id);
+      continue;
+    }
+    ids.insert(id);
+    const About about{type, control, std::stoi(level), std::stoi(label)};
+    const bool has = IsCategory(category) && IsOffered(about);
+    if (has)
+    {
+      offered.insert(id);
+      ++categories[category];
+    }
+    // (without a text, or of level 4: Kodi's own notes, that the TV does not show either)
+    if (id.find("hades") != std::string::npos && about.label > 0 && about.level < 4)
+    {
+      ++hades;
+      Check(has != NOT_HERE.contains(id), "settings: " + id + " (" + category + ", " + type + ", " + control + ") " +
+                                              (has ? "is in the page, and in the list of those that are not"
+                                                   : "is not in the page: put its category in SettingsList.h, or say here why"));
+    }
+    // what is never offered, whatever its category is
+    const auto of = [&id](std::initializer_list<const char*> words)
+    { return std::ranges::any_of(words, [&id](const char* word) { return id.find(word) != std::string::npos; }); };
+    if (has)
+      Check(!id.starts_with("services.") && !id.starts_with("addons.") && !id.starts_with("network.") && !id.starts_with("smb.") &&
+                !id.starts_with("masterlock.") && !id.starts_with("debug.") && !of({"password", "username", "folder", "proxy", "address"}),
+            "settings: " + id + " is not for a phone");
+  }
+  Check(ids.size() > 300 && hades > 100, "settings: " + std::to_string(ids.size()) + " read, " + std::to_string(hades) + " of Hades");
+  for (const std::string_view category : CATEGORIES)
+    Check(categories[std::string(category)] > 0, "settings: nothing in " + std::string(category));
+  for (const std::string_view id : MAY_GO_BLACK)
+    Check(ids.contains(std::string(id)), "settings: " + std::string(id) + " can leave the screen black, and there is none");
+  Check(tried == std::set<std::string>(TRIED_AT_THE_TV.begin(), TRIED_AT_THE_TV.end()) &&
+            std::ranges::none_of(TRIED_AT_THE_TV, MayGoBlack) && std::ranges::includes(offered, tried),
+        "settings: those that Kodi tries with the display by itself, and no question of the page over its own");
+  for (const auto& [id, why] : NOT_HERE)
+    Check(ids.contains(id), "settings: " + id + " is said not to be in the page, and there is none");
+  std::printf("%zu settings are offered, %zu of the %zu of Hades\n", offered.size(), hades - NOT_HERE.size(), hades);
+}
+
 int main(int argc, char** argv)
 {
-  if (argc != 2)
+  if (argc != 3)
     return 2;
   Keys();
   Handshakes();
@@ -403,6 +631,11 @@ int main(int argc, char** argv)
   Lasts();
   File();
   Hands();
+  Lines();
+  Hours();
+  Undo();
+  Curve();
+  Settings(argv[2]);
   std::printf(g_failed ? "FAILED: %d failed of %d checks\n" : "PASSED: %d failed of %d checks\n", g_failed, g_checks);
   return g_failed != 0;
 }

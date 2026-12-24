@@ -10,10 +10,18 @@
 //   front <ids, comma> [system] [keyboard]    what the TV has in front (a window of an add-on: 13000)
 //   time <s> | watching <s>        the clock, and when the video that plays began
 //   cover <file>                   what the order for the picture of what plays gives
+//   data <file>                    what the other orders that only look give (as Kodi gives what is long)
+//   give <order>[.<text or argument>] <data|picture> <file>...    the same of one order, by its number, or for what it is
+//                                  asked for; of several files, one by the argument. For a browser: page/kodi.mjs
+//   seen <n>                       the number of what the picture and the meters have now, for who has it already
+//   comes <order> <result>         what comes of an order that may be carried out (done, nothing, question, busy, not)
+//   key <id> <secret> <actions, comma> <name> | nokey <id>      the keys for home automation
 //   hold | free                    orders are kept, and then carried out
 //   phones                         what was saved last, and how many times
 //   off | on [<file of the phones>]    turned off, and on again
 //   quit
+// An order: its number, its argument, its text in hex, the level of the phone and what came of it; and, of one that has
+// a name or takes a file, the name and the size of the file, which is left in <socket>.file.
 // Usage: phone_stand_in <socket> [<file of the phones>]
 #include "network/hadesweb/Service.h"
 #include "network/hadesweb/Windows.h"
@@ -22,6 +30,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <sstream>
 
@@ -37,18 +46,6 @@ static void Print(const std::string& line)
   std::fflush(stdout);
 }
 
-static std::string Hex(View data)
-{
-  std::string out;
-  char two[3];
-  for (const uint8_t b : data)
-  {
-    std::snprintf(two, sizeof two, "%02x", b);
-    out += two;
-  }
-  return out;
-}
-
 class CTestApp : public IApplication
 {
 public:
@@ -58,7 +55,16 @@ public:
   std::atomic<int64_t> time{0}, watching{0};
   std::string saved;
   int saves{0};
-  Bytes cover;
+  Bytes cover, data;
+  struct Gift
+  {
+    CChannel::What what{CChannel::What::DATA};
+    std::vector<Bytes> files;
+  };
+  std::map<std::string, Gift> gifts;
+  std::map<int, Result> comes;
+  int64_t seen{0};
+  std::string file; //!< where what a phone uploaded is left
   std::vector<std::function<void()>> held;
   std::mutex mutex;
 
@@ -67,16 +73,54 @@ public:
     const std::lock_guard lock(mutex);
     const auto act = [this, ticket, level, order]
     {
-      const Result result = HADESWEB::Check(level, order.op, Front{front, system, keyboard});
+      Result result = HADESWEB::Check(level, order.op, Front{front, system, keyboard});
+      const bool takes = FindRule(static_cast<uint8_t>(order.op))->takes;
+      if (takes)
+        std::ofstream(file, std::ios::binary)
+            .write(reinterpret_cast<const char*>(order.file.data()), static_cast<std::streamsize>(order.file.size()));
       Print("order " + std::to_string(static_cast<int>(order.op)) + " " + std::to_string(order.number) + " " +
-            Hex(AsView(order.text)) + " " + std::to_string(static_cast<int>(level)) + " " + ResultName(result));
-      const Bytes image = order.op == Op::COVER ? cover : Bytes();
-      service->Run([ticket, result, image](CChannel& channel, int64_t) { channel.Done(ticket, result, image); });
+            Hex(AsView(order.text)) + " " + std::to_string(static_cast<int>(level)) + " " + ResultName(result) +
+            (order.name.empty() && !takes ? "" : " " + order.name + " " + std::to_string(order.file.size())));
+      const auto wanted = comes.find(static_cast<int>(order.op));
+      if (result == Result::DONE && wanted != comes.end())
+        result = wanted->second;
+      if (Gift gift; result == Result::DONE && Given(order, gift, result))
+        return service->Run([ticket, result, gift](CChannel& channel, int64_t) mutable
+                            { channel.Done(ticket, result, result == Result::DONE ? std::move(gift.files.front()) : Bytes(), gift.what); });
+      const bool isLong = order.op != Op::COVER && OnlyLooks(order.op) && !data.empty();
+      service->Run(
+          [ticket, result, isLong, given = order.op == Op::COVER ? cover : isLong ? data : Bytes()](CChannel& channel, int64_t) mutable
+          {
+            channel.Done(ticket, result, std::move(given), isLong ? CChannel::What::DATA : CChannel::What::PICTURE);
+          });
     };
     if (hold)
       held.push_back(act);
     else
       act();
+  }
+  /*! What "give" said for an order; and nothing, if what it has now is what who asks has already */
+  bool Given(const Order& order, Gift& gift, Result& result) const
+  {
+    const std::string op = std::to_string(static_cast<int>(order.op));
+    const bool look = order.op == Op::LOOK;
+    for (const std::string& key : {op + "." + (order.name.empty() ? order.text : order.name), op + "." + (look ? std::to_string(order.number & 1) : std::to_string(order.number)), op})
+    {
+      const auto one = gifts.find(key);
+      if (one == gifts.end())
+        continue;
+      gift = {one->second.what, {one->second.files[static_cast<size_t>(std::abs(order.number)) % one->second.files.size()]}};
+      if (look && order.number >> 1 == seen)
+        result = Result::NOTHING;
+      const std::string none = "{\"g\":" + std::to_string(seen) + "}";
+      if (order.op == Op::METERS && order.number >> 4 == seen)
+        gift.files.front().assign(none.begin(), none.end());
+      if (look)
+        for (int i = 0; i < 4; ++i)
+          gift.files.front().insert(gift.files.front().begin() + i, static_cast<uint8_t>(seen >> (8 * i)));
+      return true;
+    }
+    return false;
   }
   void Ask(const Candidate& c) override
   {
@@ -107,6 +151,7 @@ int main(int argc, char** argv)
   CTestApp app;
   CService service(app);
   app.service = &service;
+  app.file = std::string(argv[1]) + ".file";
   const auto start = [&](const std::string& name)
   {
     std::string phones;
@@ -206,12 +251,59 @@ int main(int argc, char** argv)
       in >> a;
       app.watching = std::stoll(a);
     }
-    else if (what == "cover")
+    else if (what == "cover" || what == "data")
     {
       in >> a;
       std::ifstream file(a, std::ios::binary);
       const std::lock_guard lock(app.mutex);
-      app.cover.assign(std::istreambuf_iterator<char>(file), {});
+      (what == "cover" ? app.cover : app.data).assign(std::istreambuf_iterator<char>(file), {});
+    }
+    else if (what == "give")
+    {
+      CTestApp::Gift gift;
+      in >> a >> b;
+      gift.what = b == "picture" ? CChannel::What::PICTURE : CChannel::What::DATA;
+      while (in >> b)
+      {
+        std::ifstream file(b, std::ios::binary);
+        gift.files.emplace_back(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      }
+      const std::lock_guard lock(app.mutex);
+      if (gift.files.empty())
+        app.gifts.erase(a);
+      else
+        app.gifts[a] = std::move(gift);
+    }
+    else if (what == "seen")
+    {
+      const std::lock_guard lock(app.mutex);
+      in >> app.seen;
+    }
+    else if (what == "comes")
+    {
+      int op = 0;
+      in >> op >> b;
+      const std::lock_guard lock(app.mutex);
+      app.comes.erase(op);
+      for (const Result r : {Result::NOTHING, Result::QUESTION, Result::BUSY, Result::NOT_THAT})
+        if (b == ResultName(r))
+          app.comes[op] = r;
+    }
+    else if (what == "key")
+    {
+      ActionKey key;
+      in >> key.id >> a >> b >> std::ws;
+      Unhex(a, key.secret);
+      std::istringstream actions(b);
+      for (std::string one; std::getline(actions, one, ',');)
+        key.may.push_back(one);
+      std::getline(in, key.name);
+      service.Run([key](CChannel& c, int64_t) { Print(c.AddKey(key) ? "made" : "not made"); });
+    }
+    else if (what == "nokey")
+    {
+      in >> a;
+      service.Run([a](CChannel& c, int64_t) { c.RemoveKey(a); });
     }
     else if (what == "hold" || what == "free")
     {

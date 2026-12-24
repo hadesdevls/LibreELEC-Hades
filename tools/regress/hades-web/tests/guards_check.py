@@ -5,6 +5,7 @@
 # of Kodi that does it (xbmc/network/hadesweb/InputLevel.h). A later Kodi can move that code, or add to it, and then
 # nothing else would say so: here each of those places is looked for in the source.
 #   guards_check.py <Kodi tree>
+import os
 import re
 import sys
 
@@ -68,6 +69,15 @@ check(re.search(r'if \(!existingWindow\)\s*\{\s*HADESWEB::CInputLevel::Made\(iWi
                 functions(FILES[5]).get('Window::setWindow', [('', '')])[0][1]), 'windows: one that an add-on makes says whose it is')
 taken = functions(FILES[6]).get('CApplication::OnAction', [('', '')])[0][1]
 check(taken.lstrip().startswith('HADESWEB::CInputLevel::Taken();'), 'actions: each one says whose it is before anything else')
+
+# (3.0) a clone of a setting tells Kodi what becomes of it, as if it were the setting: the list of a phone, which asks
+# each one for its values and for how it comes, would change the resolution of the TV
+clones = {}
+for name in sorted(os.listdir(f'{ROOT}/xbmc/network/hadesweb')):
+    if name.endswith(('.cpp', '.h')):
+        clones.update({(name, f): body for f, all_ in functions(f'xbmc/network/hadesweb/{name}').items() for _, body in all_ if 'Clone(' in body})
+check(list(clones) == [('WebSettings.cpp', 'CopyOf')] and 'copy->SetCallback(nullptr);' in next(iter(clones.values())),
+      f'settings: only a copy that tells nobody is asked what it could be ({list(clones)})')
 
 print(f'{"FAILED" if failed else "PASSED"}: {failed} failed of {total} checks')
 sys.exit(failed != 0)

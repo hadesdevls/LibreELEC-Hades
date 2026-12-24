@@ -3,7 +3,8 @@
 #
 # The channel of the page for a phone against phones of another reading of its description (phone.py): letting one in,
 # with the code and with the address, and everything that has to go wrong; orders by permission and window; what a
-# phone is told; messages played back, changed, cut, out of order; a phone taken off; the end of a permission.
+# phone is told; messages played back, changed, cut, out of order; every order there is, with each permission; what is
+# long and files; the keys for home automation; a phone taken off; the end of a permission.
 # Usage: channel_test.py <phone_stand_in> <work folder>. "FAIL: ..." for each check that fails; "PASSED: 0 failed".
 import os
 import struct
@@ -326,7 +327,7 @@ hello = ana.hello_box()
 answers = [line.call(hello) for i in range(8)]
 check(all(a[0] == 17 for a in answers) and len(set(answers)) == 8, 'again: a hello played back')
 check(ana.order('up') == 'done', 'again: a hello played back throws the phone out')
-big = os.urandom(65536)
+big = b'\xff' + os.urandom(65535)  # (a first byte that is no kind of message)
 check(line.call(big) == bytes([31, 4]) and line.call(b'\x05' + big[1:]) == bytes([31, 5]) and line.call(b'\x04' + big[1:]) == bytes([31, 4]),
       'again: 64 KB of anything')
 for junk in (b'', b'\x01', b'\x01\0\0', b'\x09\0\0\0\0', struct.pack('<BI', 1, 0) + b'x', struct.pack('<BI', 3, 99999), struct.pack('<BI', 7, 5)):
@@ -397,6 +398,133 @@ leaves.hello()
 check(leaves.order(0xF1) == 'done', 'off: a phone that leaves by itself')
 refused('unknown', 'off: its hello after it left', leaves.hello)
 
+# ------------------------------------------------------------------------------- every order there is, by permission
+# (what each one needs, written again from the design and not read from Orders.h: who sees, who uses, who changes the
+# picture and the sound, who administers)
+NEEDS = {}
+for level, codes in ((1, (16, 32, 33, 34, 64, 65, 112, 113, 114, 117, 121, 123)),
+                     (2, (*range(1, 10), 17, 18, 19, 20, 48, 49, *range(96, 102), 103, 104, 115, 116, 118, 119, 120, 122)),
+                     (3, (66, *range(80, 88), 102, *range(128, 151), *range(176, 180))),
+                     (4, (105, *range(160, 168), 184, 185, 186))):
+    NEEDS.update(dict.fromkeys(codes, level))
+rest()
+those = {level: let_in(kodi, line, level, 'Level %d' % level) for level in (1, 2, 3, 4)}
+kodi.do('front 10000')
+reached(kodi)
+for level, p in those.items():
+    p.hello()
+    wrong, want = [], []
+    for code in range(1, 256):
+        if code in (0xF0, 0xF1):
+            continue
+        arg = 1 if code in P.NUMBERS else 'x' if code in P.TEXTS else ('a.b', 'x') if code in P.NAMED else (0, b'x')
+        try:
+            said = p.order(code, arg)
+        except Refused as e:
+            said = str(e)
+        least = NEEDS.get(code)
+        good = said == 'form' if least is None else said == 'level' if least > level else said not in ('level', 'form', 'busy')
+        if not good:
+            wrong.append((code, said))
+        if least and least <= level and code not in (65, 66):
+            want.append(code)
+    check(not wrong, 'table: with level %d: %s' % (level, wrong))
+    got = [int(x.split()[1]) for x in reached(kodi)]
+    check(got == want, 'table: with level %d other orders reach Kodi: %s' % (level, sorted(set(got) ^ set(want))))
+
+# ------------------------------------------------------------------------------- what is long, and files
+picture, remote = those[3], those[2]
+big = os.urandom(3 * P.PIECE + 777)
+left = kodi.path + '.file'
+kodi.do('front 10000')
+check(picture.upload(big) == 'done' and picture.order(139) == 'done', 'file: taken')
+check(reached(kodi)[-1].split()[-1] == str(len(big)) and open(left, 'rb').read() == big, 'file: whole, with the order that takes it')
+check(picture.order(139) == 'done' and open(left, 'rb').read() == b'', 'file: once')
+picture.upload(big[:100])
+check(picture.order(81, ('a.b', 'x')) == 'done' and picture.order(146, ('look', '')) == 'done' and
+      open(left, 'rb').read() == big[:100], 'file: another order in between does not take it')
+check(picture.order('upload', (0, b'one')) == 'done' and picture.order('upload', (4, b'x')) == 'not' and
+      picture.order('upload', (3, b'two')) == 'done' and picture.order('upload', (3, b'two')) == 'not', 'file: a piece out of its place')
+check(picture.order('upload', (0, b'new')) == 'done' and picture.order(139) == 'done' and open(left, 'rb').read() == b'new',
+      'file: from its beginning again')
+reached(kodi)
+for bad in (b'\x42' + struct.pack('<i', 0), b'\x42' + struct.pack('<i', 0) + bytes(P.PIECE + 1), b'\x42' + struct.pack('<i', -1) + b'x',
+            b'\x42' + struct.pack('<i', 2 << 20) + b'x', b'\x51', b'\x51\x00x', b'\x51\x05a.b', b'\x51\x03a/bx', b'\x51\x03A.Bx',
+            b'\x51\x51' + b'a' * 81 + b'x', b'\x51\x03a.b\xff', b'\x51\x03a.b\n'):
+    refused('form', 'file: %r' % bad[:12], lambda: picture.result(line.call(picture.seal(5, bad)), 0))
+check(not reached(kodi), 'file: something that is not an order reaches Kodi')
+most = bytes(2 << 20)
+check(picture.upload(most) == 'done' and picture.order(139) == 'done' and os.path.getsize(left) == 2 << 20, 'file: of 2 MB')
+said = picture.order('upload', (0, most[:P.PIECE]))
+for at in range(P.PIECE, 2 << 20, P.PIECE - 1):
+    said = picture.order('upload', (at, most[:min(P.PIECE - 1, (2 << 20) - at)])) if at + P.PIECE - 1 < 2 << 20 else \
+        picture.order('upload', (at, most[:P.PIECE]))
+    if said != 'done':
+        break
+check(said == 'not', 'file: longer than 2 MB')
+other = Phone(line)
+other.own, other.kodi = picture.own, picture.kodi
+other.hello()
+picture.upload(b'of the other page')
+check(other.order(139) == 'done' and open(left, 'rb').read() == b'', 'file: of another page of the same phone')
+picture.order(139)
+
+long = os.urandom(300000)
+open(os.path.join(work, 'data'), 'wb').write(long)
+kodi.do('data ' + os.path.join(work, 'data'))
+check(picture.order(80, ('system.hdr', '')) == long, 'long: what does not go in one packet')
+check(picture.order('more') == 'nothing', 'long: more of what is whole')
+first = picture.order(80, ('system.hdr', ''), whole=False)
+check(picture.order(137) == long and picture.order('more') == 'nothing', 'long: another one leaves the one before')
+check(len(first) < 65536 and those[1].order('more') == 'nothing', 'long: of another phone')
+open(os.path.join(work, 'data'), 'wb').write(bytes((4 << 20) + 1))
+kodi.do('data ' + os.path.join(work, 'data'))
+check(picture.order(137) == 'done', 'long: more than 4 MB is not given')
+open(os.path.join(work, 'data'), 'wb').write(b'')
+kodi.do('data ' + os.path.join(work, 'data'))
+kodi.lines[:] = []
+
+# ------------------------------------------------------------------------------- home automation
+secret = os.urandom(32)
+check(kodi.ask('key lamps123 %s pause,play,moment-2,off Lamps of the room' % secret.hex(), 'made') is not None, 'key: made')
+check(kodi.ask('key other456 %s stop Other' % os.urandom(32).hex(), 'made') is not None, 'key: another one')
+say = P.act('lamps123', secret, 'pause', T)
+check(line.say(say) == 'done' and reached(kodi) == ['order 16 1  2 done'], 'key: a line')
+again = [line.say(say), line.say(say + '\n')]
+check(not reached(kodi) and again == ['again', 'again'], 'key: the same line twice')
+check(line.say(P.act('lamps123', secret, 'moment-2', T)) == 'done' and line.say(P.act('lamps123', secret, 'off', T - 59)) == 'done' and
+      line.say(P.act('lamps123', secret, 'play', T + 59) + '\n') == 'done' and
+      reached(kodi) == ['order 177 2  3 done', 'order 104 2  2 done', 'order 16 2  2 done'], 'key: what it may')
+for action in ('stop', 'moment-1', 'moment-22', 'moment-02', 'suspend', 'nothing', 'up', '16'):
+    check(line.say(P.act('lamps123', secret, action, T)) == 'level', 'key: %s, which it may not' % action)
+for when in (T - 61, T + 61, 0, T - 86400):
+    check(line.say(P.act('lamps123', secret, 'pause', when)) == 'clock', 'key: at %d' % (when - T))
+good = P.act('lamps123', secret, 'pause', T)
+for what, bad in (('of another key', P.act('other456', secret, 'stop', T)), ('of no key', P.act('nobody99', secret, 'pause', T)),
+                  ('with another action', good.replace(' pause ', ' off ')), ('of a later time', good.replace(str(T), str(T + 1))),
+                  ('with another word', P.act('lamps123', secret, 'pause', T, 'a').replace(' a ', ' b ')),
+                  ('without its mac', good.rsplit(' ', 1)[0]), ('with half its mac', good[:-32]), ('with more', good + ' x'),
+                  ('with two spaces', good.replace(' pause', '  pause')), ('in capitals', good.upper()), ('empty', ''),
+                  ('too long', 'a' * 5000), ('of zeros', b'\0' * 100), ('with two lines', good + '\n' + good)):
+    check(line.say(bad) == 'no', 'key: a line ' + what)
+check(not reached(kodi), 'key: something of that reaches Kodi')
+check(line.say(good) == 'done', 'key: the line itself, after all of it')
+kodi.do('time 1000')
+check(line.say(P.act('lamps123', secret, 'pause', 1000)) == 'clock', 'key: with a clock that is not set')
+kodi.do('time %d' % T)
+kodi.do('hold')
+exchange = line.send(4, P.act('lamps123', secret, 'pause', T).encode())
+kodi.do('nokey lamps123')
+kodi.do('free')
+check(line.take(exchange) is not None, 'key: one that was taken off while its line waits')
+check(line.say(P.act('lamps123', secret, 'pause', T)) == 'no', 'key: one that was taken off')
+kept = kodi.ask('phones', 'phones')
+check('other456' in kept and 'lamps123' not in kept and secret.hex() not in kept, 'key: what is kept of them')
+reached(kodi)
+for p in those.values():
+    kodi.do('remove ' + p.id.hex())
+rest()
+
 # ------------------------------------------------------------------------------- the end of a permission
 eva = let_in(kodi, line, 1, 'Eva')
 eva.hello()
@@ -427,7 +555,7 @@ refused('unknown', 'end: more than 90 days after its last use', leo.hello)
 sam = let_in(kodi, line, 2, 'Sam')
 saves = kodi.ask('phones', 'phones').split(' ', 1)
 open(os.path.join(work, 'phones'), 'w').write(saves[1].replace('|', '\n'))
-check(int(saves[0]) < 60, 'file: saved %s times' % saves[0])
+check(int(saves[0]) < 80, 'file: saved %s times' % saves[0])
 check(kodi.quit() == 0, 'again: it ends with an error (a sanitizer?)')
 kodi = Kodi(program, os.path.join(work, 'kodi.sock'), os.path.join(work, 'phones'))
 kodi.do('time %d' % (T + 182 * DAY + 5))

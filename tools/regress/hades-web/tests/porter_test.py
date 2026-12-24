@@ -7,13 +7,16 @@
 # In the network: web0 is a network card (192.168.77.1/24, by the name that the test build takes for one), box0 what a
 # container has (10.55.0.1/24), and the phones are 192.168.77.x.
 # Usage: porter_test.py <hades-web, test build> <phone_stand_in> <page folder> <work folder> [strace]
+import gzip
 import http.client
 import os
+import select
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 import phone as P
@@ -108,8 +111,8 @@ time.sleep(0.3)
 check(p.p.poll() is None, 'it runs')
 
 # ------------------------------------------------------------------------------- what is served
-FILES = {'/' + ('' if name == 'index.html' else name): name for name in os.listdir(page) if name != 'lang'}
-FILES.update({'/lang/' + name: 'lang/' + name for name in os.listdir(os.path.join(page, 'lang'))})
+FILES = {'/' + ('' if name == 'index.html' else name): name for name in os.listdir(page) if name != 'lang' and not name.endswith('.gz')}
+FILES.update({'/lang/' + name: 'lang/' + name for name in os.listdir(os.path.join(page, 'lang')) if not name.endswith('.gz')})
 check(len(FILES) > 8 and '/' in FILES and '/lang/en_gb.json' in FILES, 'served: the page is not whole: %s' % sorted(FILES))
 for path, name in FILES.items():
     r = ask(path=path)
@@ -125,7 +128,30 @@ for path, name in FILES.items():
     check(again and again[0] == 304 and again[2] == b'', 'served: %s, that the browser has' % path)
     head = ask('HEAD', path)
     check(head and head[0] == 200 and head[2] == b'', 'served: HEAD of ' + path)
-for path in ('/index.html', '/lang', '/lang/', '/lang/../page.js', '/../etc/passwd', '/..%2f..%2fetc%2fpasswd', '//etc/passwd', '/page.js/', '/storage/.kodi/userdata/passwords.xml', '/k', '/s',
+    # packed, to who takes it that way: the same bytes once it is open, and another tag than the plain one
+    small = ask(path=path, headers={'Accept-Encoding': 'gzip, deflate'})
+    s = {k.lower(): v for k, v in small[1].items()} if small else {}
+    check(small and small[0] == 200 and s.get('content-encoding') == 'gzip' and gzip.decompress(small[2]) == r[2] and
+          s.get('content-type') == h.get('content-type') and s.get('etag') not in (None, h.get('etag')) and
+          'content-encoding' not in h and h.get('vary') == s.get('vary') == 'Accept-Encoding', 'packed: ' + path)
+    again = ask(path=path, headers={'Accept-Encoding': 'gzip', 'If-None-Match': s.get('etag', '')})
+    check(again and again[0] == 304 and again[2] == b'', 'packed: %s, that the browser has' % path)
+    check(status(path=path + '.gz') == 404, 'packed: it has no name of its own: ' + path)
+# all of it through one connection, as a browser does: one for each file would be 25 times the way there and back
+one = http.client.HTTPConnection(HOME, PORT, timeout=5, source_address=('192.168.77.10', 0))
+one.connect()
+through, same = one.sock, True
+for path in list(FILES)[:12] + ['/k'] + list(FILES)[:3]:
+    one.request('POST' if path == '/k' else 'GET', path, *((b'\x01', {'Origin': 'http://%s:%d' % (HOME, PORT), 'Content-Type': Http.KIND}) if path == '/k' else ()))
+    r = one.getresponse()
+    r.read()
+    same = same and r.status == 200 and one.sock is through
+check(same, 'one: every file through the same connection')
+one.close()
+for takes in ('', 'identity', 'gzip;q=0', 'deflate, gzip;q=0', 'x-gzip', 'br', 'gzipped'):
+    r = ask(path='/page.js', headers={'Accept-Encoding': takes})
+    check(r and r[0] == 200 and r[2] == open(os.path.join(page, 'page.js'), 'rb').read(), 'packed: not to who says "%s"' % takes)
+for path in ('/index.html', '/lang', '/lang/', '/lang/../page.js', '/../etc/passwd', '/..%2f..%2fetc%2fpasswd', '//etc/passwd', '/page.js/', '/storage/.kodi/userdata/passwords.xml', '/k', '/s', '/a',
              '/%00', '/page.js%00', '/jsonrpc', '/' + 'a' * 5000):
     s = status(path=path)
     check(s in (404, 414, 400, 431, None), 'served: %s: %s' % (path[:40], s))
@@ -153,11 +179,28 @@ for what, h in (('without its origin', {'Content-Type': Http.KIND}), ('of anothe
                 ('of a form', dict(GOOD, **{'Content-Type': 'text/plain'})), ('without a type', {'Origin': GOOD['Origin']})):
     check(status('POST', '/k', h, b'\x01') == 403, 'box: ' + what)
 check(status('POST', '/x', GOOD, b'\x01') == 404, 'box: to somewhere else')
-check(status('POST', '/k', GOOD, b'\x05' * 4096) == 200, 'box: of 4096 bytes')
-for size in (4097, 20000, 3000000):
+check(status('POST', '/k', GOOD, b'\x05' * 40960) == 200, 'box: of 40 KB')
+for size in (40961, 65536, 3000000):
     check(status('POST', '/k', GOOD, b'\x05' * size) in (413, None), 'box: of %d bytes' % size)
 check(status('POST', '/k', dict(GOOD, **{'Content-Length': '99999999999999999999'}), b'\x01') in (400, 413, None), 'box: a length that is not one')
 check(status() == 200, 'box: it goes on after all that')
+# a line of home automation: of a program, never of a page
+r = ask('POST', '/a', {'Content-Type': 'text/plain'}, b'some line')
+check(r and r[0] == 200 and r[2] == b'no\n' and {k.lower(): v for k, v in r[1].items()}['content-type'].startswith('text/plain'), 'line: %s' % (r,))
+check(status('POST', '/a', {}, b'x' * 256) == 200 and status('POST', '/a', {}, b'x' * 257) in (413, None), 'line: its length')
+for h in ({'Origin': 'http://%s:8420' % HOME}, {'Origin': 'http://evil.example'}, {'Origin': 'null'}, {'Referer': 'http://evil.example/'},
+          {'Sec-Fetch-Site': 'cross-site'}, {'Sec-Fetch-Mode': 'no-cors'}):
+    check(status('POST', '/a', dict(h, **{'Content-Type': 'text/plain'}), b'some line') == 403, 'line: of a browser, with %s' % h)
+check(status('POST', '/a', {}, b'some line', host='evil.example:8420') == 421 and status(path='/a') == 404, 'line: to somewhere else')
+kodi.do('key lamps123 %s pause Lamps' % ('5a' * 32))
+said = P.act('lamps123', b'\x5a' * 32, 'pause')
+check(ask('POST', '/a', {}, said.encode()) and kodi.expect('order') == '16 1  2 done', 'line: of a key')
+# (as somebody would send it from a shell, word by word as the page tells it)
+line = subprocess.run(['sh', '-c', 'L="lamps123 $(date +%s) $(openssl rand -hex 8) pause"; printf "%s %s" "$L" '
+                       '"$(printf %s "$L" | openssl dgst -sha256 -mac HMAC -macopt hexkey:' + '5a' * 32 + ' | sed "s/.* //")"'],
+                      capture_output=True, text=True).stdout
+r = ask('POST', '/a', {}, line.encode())
+check(r and r[2] == b'done\n' and kodi.expect('order') == '16 1  2 done', 'line: made in a shell: %s %s' % (line, r))
 
 
 # ------------------------------------------------------------------------------- a phone through it
@@ -227,13 +270,24 @@ check(ana.told() == {'bye': 'removed'} and ana.told() is False and time.monotoni
 # ------------------------------------------------------------------------------- too many, and too slow
 eva = let_in('Eva', 2, '192.168.77.12')
 many = []
-for i in range(12):
+# (what four browsers open at once has to go in: two windows of a phone, the phones behind a router of the house)
+for i in range(24):
     s = socket.create_connection((HOME, PORT), 2, ('192.168.77.13', 0))
     s.sendall(b'GET / HTTP/1.1\r\nHost: ')
     many.append(s)
 time.sleep(0.3)
-check(status(source='192.168.77.13') is None, 'many: a ninth connection of an address')
+check(all(not select.select([s], [], [], 0)[0] for s in many), 'many: 24 connections of an address')
+check(status(source='192.168.77.13') is None, 'many: one more of that address')
 check(eva.order('up') == 'done', 'many: another phone, meanwhile')
+got = []
+def whole(source):
+    got.append(status(source=source))
+crowd = [threading.Thread(target=whole, args=('192.168.77.14',)) for i in range(18)]
+for t in crowd:
+    t.start()
+for t in crowd:
+    t.join()
+check(got == [200] * 18, 'many: three browsers at once of another address, meanwhile: %s' % got)
 for last in (14, 15, 16, 17):
     for i in range(8):
         s = socket.create_connection((HOME, PORT), 2, ('192.168.77.%d' % last, 0))
@@ -249,6 +303,26 @@ check(time.monotonic() < end, 'many: those that say nothing are closed')
 check(eva.order('up') == 'done', 'many: the phone after it')
 for s in many:
     s.close()
+# a page that somebody leaves frees its connection at once, also while an older one of the same browser says nothing
+older = http.client.HTTPConnection(HOME, PORT, timeout=5, source_address=('192.168.77.19', 0))
+older.request('GET', '/', headers={'Host': '%s:%d' % (HOME, PORT)})
+older.getresponse().read()
+left, again = [], Phone(Way('192.168.77.19'))
+again.own, again.kodi = eva.own, eva.kodi
+try:
+    again.hello()
+    for i in range(40):
+        again.listen()
+        again.told()
+        again.stream.sock.shutdown(socket.SHUT_WR)
+        left.append(again.stream)
+        time.sleep(0.02)
+except (AssertionError, OSError, http.client.HTTPException) as e:
+    print('left: %r' % e)
+check(len(left) == 40, 'left: after %d pages that somebody left it lets nobody in' % len(left))
+for s in left:
+    s.c.close()  # (the porter closed its end long ago: there is nothing left to shut down)
+older.close()
 # a browser that does not read what it is told
 slow = Phone(Way('192.168.77.12'))
 slow.own, slow.kodi = eva.own, eva.kodi

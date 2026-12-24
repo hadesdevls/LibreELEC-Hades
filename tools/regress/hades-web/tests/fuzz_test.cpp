@@ -4,9 +4,10 @@
 // Anything at all against the channel of the page for a phone (xbmc/network/hadesweb/Channel.h), built with the address
 // and undefined behaviour sanitizers: the packets of real phones, whole, changed, cut, longer, twice, in another order
 // and mixed with noise, while windows open and close, phones come, go and are taken off, and time passes. What has to
-// hold after each one: only an order that a phone that is in sealed itself, once, and that its permission allows,
-// reaches Kodi; nobody is let in but by an answer at the TV; and what is kept does not grow.
+// hold after each one: only an order that a phone that is in sealed itself, once, and that its permission allows, or a
+// line of a key for home automation that it signed, once, reaches Kodi; nobody is let in but by an answer at the TV; and what is kept does not grow.
 // The same numbers each time. Usage: fuzz_test <rounds> [<seed>]. "FAIL: ..." for what does not hold.
+#include "network/hadesweb/Actions.h"
 #include "network/hadesweb/Channel.h"
 
 #include <cstdio>
@@ -42,6 +43,7 @@ struct FakePhone
   SessionId sid{};
   uint64_t n{0};
   uint32_t waits{0}; //!< the exchange of its handshake
+  uint32_t uploaded{0};
   int step{0}; //!< 1: hello sent, 2: first message of a meeting sent, 3: in a session
 };
 
@@ -63,7 +65,7 @@ public:
       m_time += Pick(100) * 86400;
     if (One(50))
       m_watching = One(2) ? 0 : m_time - Pick(7200);
-    switch (Pick(14))
+    switch (Pick(15))
     {
       case 0:
         if (const auto secret = One(3) ? m_channel.OpenWindow(m_now) : std::nullopt)
@@ -103,14 +105,17 @@ public:
         if (!m_carried.empty())
         {
           const size_t i = Pick(m_carried.size());
-          const Bytes image(One(4) ? Pick(70000) : 0, 7);
-          m_channel.Done(m_carried[i], static_cast<Result>(Pick(6)), image);
+          Bytes given(One(4) ? Pick(One(3) ? 300000 : 70000) : 0, 7);
+          m_channel.Done(m_carried[i], static_cast<Result>(Pick(7)), std::move(given),
+                         One(2) ? CChannel::What::DATA : CChannel::What::PICTURE);
           m_carried.erase(m_carried.begin() + static_cast<long>(i));
         }
         break;
       case 7:
         if (One(300))
           m_channel.PorterGone();
+        else if (One(3))
+          Line();
         break;
       default:
         Act(m_fakes[Pick(m_fakes.size())]);
@@ -123,10 +128,11 @@ public:
     m_packets = 0;
   }
 
-  bool Enough() const { return m_orders > 200 && m_in > 20 && m_refused > 1000; }
+  bool Enough() const { return m_orders > 200 && m_in > 20 && m_refused > 1000 && m_lines > 200; }
   void Print() const
   {
-    std::printf("%ld orders reached Kodi, %ld phones were let in, %ld messages were refused\n", m_orders, m_in, m_refused);
+    std::printf("%ld orders reached Kodi, %ld phones were let in, %ld messages were refused, %ld lines of keys\n", m_orders, m_in,
+                m_refused, m_lines);
   }
 
 private:
@@ -139,9 +145,64 @@ private:
     for (uint8_t& c : b)
       c = static_cast<uint8_t>(m_random());
     if (!b.empty() && One(2))
-      b[0] = static_cast<uint8_t>(1 + Pick(3));
+      b[0] = static_cast<uint8_t>(1 + Pick(4));
     if (b.size() > 5 && One(2))
       b[5] = static_cast<uint8_t>(1 + Pick(6));
+    m_channel.FromPorter(b, m_now);
+  }
+
+  //! A line of a key for home automation: good, played back, changed, or of a key that was taken off
+  void Line()
+  {
+    if (One(20))
+    {
+      ActionKey key;
+      key.id = std::string(8, static_cast<char>('a' + Pick(12)));
+      key.name = "a key";
+      for (uint8_t& c : key.secret)
+        c = static_cast<uint8_t>(m_random());
+      for (const Action& action : ACTIONS)
+        if (One(2))
+          key.may.emplace_back(action.name);
+      if (m_channel.AddKey(key))
+        m_keys[key.id] = key;
+      Check(m_phones.Keys().size() <= CPhones::MOST_KEYS, "too many keys");
+    }
+    if (m_keys.empty())
+      return;
+    const auto at = std::next(m_keys.begin(), static_cast<long>(Pick(m_keys.size())));
+    if (One(60))
+    {
+      m_channel.RemoveKey(at->first);
+      m_keys.erase(at);
+      return;
+    }
+    const ActionKey& key = at->second;
+    const std::string action(One(6) ? "moment-3" : ACTIONS[Pick(ACTIONS.size())].name);
+    const int64_t when = One(8) ? m_time - 300 + static_cast<int64_t>(Pick(600)) : m_time;
+    const std::string of = key.id + " " + std::to_string(when) + " w" + std::to_string(++m_word) + " " + action;
+    Key mac{};
+    CRYPTO::HmacSha256(key.secret, {AsView(of)}, mac);
+    std::string line = of + " " + Hex(mac);
+    const bool good = std::ranges::find(key.may, action) != key.may.end() && std::abs(when - m_time) <= 60;
+    m_line = good ? static_cast<int>(FindAction(action)->op) : 0;
+    Say(line);
+    Check(!m_line, "a line that is good does nothing");
+    m_line = 0;
+    if (One(3))
+      Say(line); // (again)
+    if (One(3))
+      line[Pick(line.size())] ^= static_cast<char>(1 << Pick(7));
+    else
+      line.resize(Pick(line.size()));
+    Say(line);
+    ++m_lines;
+  }
+  void Say(const std::string& line)
+  {
+    Bytes b{4};
+    Put(b, ++m_exchange);
+    b.insert(b.end(), line.begin(), line.end());
     m_channel.FromPorter(b, m_now);
   }
 
@@ -212,11 +273,27 @@ private:
         message = {static_cast<uint8_t>(rule.op)};
         if (rule.arg == Arg::NUMBER)
           Put(message, static_cast<uint32_t>(Pick(120)));
-        else if (rule.arg == Arg::TEXT)
+        else if (rule.arg == Arg::WORDS)
           message.insert(message.end(), Pick(60), 'a');
+        else if (rule.arg == Arg::NAMED)
+        {
+          const size_t size = One(10) ? Pick(90) : 1 + Pick(20);
+          message.push_back(static_cast<uint8_t>(One(20) ? Pick(256) : size));
+          message.insert(message.end(), size, 'n');
+          message.insert(message.end(), Pick(60), 'a');
+        }
+        else if (rule.arg == Arg::PIECE)
+        {
+          // (mostly where the one before ended)
+          Put(message, static_cast<uint32_t>(One(4) ? Pick(3u << 20) : One(3) ? 0 : p.uploaded));
+          const size_t size = One(3) ? MOST_PIECE + Pick(2) : 1 + Pick(200);
+          message.insert(message.end(), size, static_cast<uint8_t>(m_random()));
+          if (const auto piece = ParseOrder(message))
+            p.uploaded = static_cast<uint32_t>(piece->number) + static_cast<uint32_t>(piece->file.size());
+        }
       }
       if (const auto order = ParseOrder(message))
-        ++m_given[{static_cast<int>(order->op), order->number, order->text}];
+        ++m_given[{static_cast<int>(order->op), order->number, order->name + "/" + order->text}];
       Packet(1, Sealed(p, 5, message));
       // (it was carried out at once, or it never is)
       m_given.clear();
@@ -319,7 +396,15 @@ private:
     ++m_orders;
     m_carried.push_back(ticket);
     Check(May(level, order.op), "an order that the permission does not allow");
-    int& given = m_given[{static_cast<int>(order.op), order.number, order.text}];
+    if (order.from == PhoneId{})
+    {
+      Check(m_line && static_cast<int>(order.op) == m_line, "a line that nobody gave, or twice");
+      m_line = 0;
+      return;
+    }
+    Check(order.file.size() <= MOST_UPLOAD && (order.file.empty() || FindRule(static_cast<uint8_t>(order.op))->takes),
+          "a file with an order that takes none");
+    int& given = m_given[{static_cast<int>(order.op), order.number, order.name + "/" + order.text}];
     Check(given > 0, "an order that nobody gave, or twice");
     --given;
   }
@@ -368,7 +453,9 @@ private:
   size_t m_let{0};
   bool m_answering{false};
   int m_packets{0};
-  long m_orders{0}, m_in{0}, m_refused{0};
+  std::map<std::string, ActionKey> m_keys;
+  int m_line{0}; //!< the order that a line of a key is for
+  long m_orders{0}, m_in{0}, m_refused{0}, m_lines{0}, m_word{0};
 };
 
 int main(int argc, char** argv)
