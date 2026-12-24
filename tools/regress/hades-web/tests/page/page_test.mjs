@@ -122,7 +122,7 @@ const OPS = Object.fromEntries([...readFileSync(join(tree, 'channel.js'), 'utf8'
   .matchAll(/(\w+): \[(\d+)(?:, '(\w+)')?/g)].map(([, name, code, kind]) => [code, [name, kind]]));
 // (what only asks how things are)
 const LOOKS = ['cover', 'more', 'settings', 'settingsfind', 'rows', 'art', 'card', 'cardart', 'meters', 'look', 'profiles', 'signal', 'past', 'projector',
-  'calibration', 'equalizer', 'room', 'pc', 'phones', 'moments', 'keys', 'screen'];
+  'calibration', 'equalizer', 'room', 'pc', 'phones', 'moments', 'keys', 'screen', 'hand', 'handlines'];
 /** The orders that came to the player in a while, without those that only look: [['up'], ['seekby', -10], ['try', id, value]] */
 async function orders(far, ms = 350, all = false) {
   await sleep(ms);
@@ -713,8 +713,8 @@ if (wanted[0] === 'mutants') {
   console.log(`${bad ? 'FAILED' : 'PASSED'}: ${bad} mutants not caught of ${wanted.length < 2 ? Object.keys(MUTANTS).length : wanted.length - 1}`);
   failed = Array(bad);
 } else {
-  // (tour, panels and unseentour only take pictures: they are asked for by their names)
-  for (const name of wanted.length ? wanted : Object.keys(SCENARIOS).filter(n => !['tour', 'panels', 'unseentour'].includes(n))) {
+  // (tour, panels, unseentour and handtour only take pictures: they are asked for by their names)
+  for (const name of wanted.length ? wanted : Object.keys(SCENARIOS).filter(n => !['tour', 'panels', 'unseentour', 'handtour'].includes(n))) {
     const before = checks, own = await run(name);
     console.log(`${name}: ${own.length} failed of ${checks - before} checks`);
   }

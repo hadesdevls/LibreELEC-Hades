@@ -7,7 +7,7 @@ import {createHash, randomBytes} from 'node:crypto';
 import {readFileSync, readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {KEYED, NAME, sleep} from './browser.mjs';
-import {CORRECTION, answers, pixels, told} from './kodi.mjs';
+import {CORRECTION, answers, byHand, lines, pixels, told} from './kodi.mjs';
 
 export function sections({LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
   const words = code => JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8')), T = words('en_gb');
@@ -100,6 +100,74 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
   const offered = async (page, what, ...keys) => check(await page.until(`JSON.stringify([...document.querySelectorAll('main.unseen button.row b')]
     .filter(b => b.checkVisibility()).map(b => b.textContent)) === ${JSON.stringify(JSON.stringify(those(...keys)))}`), `${what}: ${await offers(page)}`);
   const those = (...keys) => keys.map(k => T[`unseen.${k}`] ?? T[k]);
+
+  /** Opens the page where it was left the last time, in one of the sections that have no button of their own */
+  const opens = async (page, id) => {
+    await page.run(`localStorage.setItem('hades-web-section', '${id}')`);
+    await page.go('about:blank');
+    await page.go(URL_);
+    return check(await page.until(`document.querySelector('main.${id} h1')`, 8000), `${id}: it opens`);
+  };
+  /** The picture by hand: a film on whose curve somebody drew, two that are kept, and what corrects the screen */
+  const CURVE = 'videoscreen.hadescurve';
+  const hand = {
+    curve: {id: 800, n: '-', fixed: false, peak: 800, p: [[2, 1.6], [40, 48], [180, 230], [700, 640]]},
+    kept: l => [{id: 1, n: l ? 'Noche' : 'Night', fixed: false, peak: 800, p: [[5, 8], [100, 120]], by: [l ? 'Sala a oscuras' : 'Dark room'], all: false},
+      {id: 2, n: l ? 'Proyector' : 'Projector', fixed: true, peak: 150, p: [[10, 9], [100, 70], [1000, 145]], by: [], all: false}],
+    drawn(all, l) {
+      all[210] = byHand(l, {screen: {shape: 239, at: 1}, curves: hand.kept(l), now: 800, draft: hand.curve, hdr: {v: {black: .4, red: -1.2, temperature: 6300}, greys: 'Night.cal'}, colours: [.681, .3195, .264, .691, .149, .057, .3131, .3292]});
+      all[213] = lines(hand.curve);
+      all[128] = {...all[128], at: [0, 0, 1000, 744.4, 2.3881]};
+      const moved = {hadesmapmidtones: 10, hadessatred: -20, hadeshuered: 6, hadessatblue: 15, hadessaturation: 5};
+      all[137].controls = all[137].controls.map(c => c.id.slice(12) in moved ? {...c, use: moved[c.id.slice(12)], from: 'try'} : c);
+      return all;
+    },
+    tells(far, l) {
+      far.tell('pic', 3, pic({v: 2, name: l ? 'Sala a oscuras' : 'Dark room', try: {'videoscreen.hadescurve': 800, 'videoscreen.hadesmapmidtones': 10}}));
+      const s = {s: 'applied'};
+      far.tell('lut', 3, {...LUT(l), n: 2, h: 5, now: {k: 'hdr', s: 'other', f: ''}, hand: {curve: s, fine: s, colour: s, greys: s, screen: s, black: {s: 'learning'}}});
+    },
+    /** What was sent of a curve, in its parts; null: that was something else */
+    sent(o) {
+      const [kind, peak, points, ...name] = (o?.[2] || '').split('|');
+      return o?.[0] !== 'handcurve' || !points ? null : {way: o[1], fixed: kind === 'fixed', peak: +peak, p: points.split(',').map(one => one.split(':').map(Number)), name: name.join('|')};
+    },
+    /** A player that has something of it, and says that it is another thing: (what order 210 answers, what else it tells of it) */
+    player(far, l = 0, there = {curves: hand.kept(l)}) {
+      let h = 10;
+      return (more = {}, lut = {}) => {
+        Object.assign(there, more);
+        gives(far, '210', byHand(l, there));
+        gives(far, '213', lines([...there.curves, there.draft].find(c => c && c.id === there.now) || null));
+        far.tell('lut', 3, {...LUT(l), h: ++h, ...lut});
+      };
+    },
+    /** The film goes on: another picture of it, for who has one already */
+    goes: (far, n) => [`give 129 picture @FAR/look.jpg`, `seen ${n}`].forEach(c => far.kodi(c)),
+    /** Where the points are, in the window */
+    dots: page => page.run(`(() => { document.querySelector('main .bend:not(.wheel)').scrollIntoView({block: 'center'});
+      return [...document.querySelectorAll('main .bend:not(.wheel) .dot')].map(d => { const r = d.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }); })()`),
+    /** ... and what the drawing goes from and to: [left, top, right, bottom] */
+    box: page => page.run(`(() => { const r = document.querySelector('main .bend:not(.wheel) canvas').getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })()`),
+  };
+  const LUT = l => told(l).find(p => p[0] === 'lut')[2];
+  const near = (a, b, most = 3) => !!a && !!b && a.every((v, i) => Math.abs(v - b[i]) <= most);
+  /** The mouse, pressed in the first place, moved to the others and let go; times: 2, a double click */
+  async function mouse(page, places, times = 1) {
+    const does = (type, [x, y], clickCount) => page.ask('Input.dispatchMouseEvent', {type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount});
+    for (let i = 1; i <= times; ++i) {
+      await does('mousePressed', places[0], i);
+      for (let k = 1; k < places.length; ++k)
+        for (let n = 1; n <= 8; ++n) {
+          await does('mouseMoved', places[k].map((v, at) => places[k - 1][at] + (v - places[k - 1][at]) * n / 8), i);
+          await sleep(15);
+        }
+      await does('mouseReleased', places.at(-1), i);
+    }
+  }
+  const wrote = (page, where, words) => page.run(`(() => { const i = document.querySelector('${where}'); i.focus(); i.value = ${JSON.stringify(words)};
+    i.dispatchEvent(new Event('input', {bubbles: true})); i.dispatchEvent(new Event('change', {bubbles: true})); i.blur(); })()`);
+  const seen = (page, key, more) => page.run(`[...document.querySelectorAll('main *')].some(e => !e.children.length && e.checkVisibility() && e.textContent.includes(${JSON.stringify(text(key, more))}))`);
 
   const SCENARIOS = {
     /** A phone that nobody at the TV let in, with a key made on another computer: its own door, and what it has there */
@@ -360,6 +428,494 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         pages.push(page);
       }
       return pages;
+    },
+    /** The picture by hand, the same way: the film, the screen and Picture tuning, with a curve, and with nothing on */
+    async handtour(far, browser) {
+      const pages = [];
+      for (const [l, code] of [[0, 'en_gb'], [1, 'es_es'], [1, 'es_ar'], [1, 'es_mx']]) {
+        const page = await enters(far, await browser.page(), 4, 'Start'), shows = ['en_gb', 'es_es'].includes(code);
+        film(far, l);
+        await house(far, browser, l, a => hand.drawn(a, l));
+        hand.tells(far, l);
+        await page.run(`localStorage.setItem('hades-web-language', '${code}'); localStorage.setItem('hades-web-advanced', 'true')`);
+        for (const [width, height, touch] of [[390, 844, true], [1440, 900, false]]) {
+          await page.size(width, height, touch, touch ? 2 : 1);
+          for (const [name, id, arg, open] of [['film', 'hand', '', false], ['all', 'hand', '', true], ['screen', 'hand', 'hand.of.screen', false], ['fit', 'hand', 'hand.of.fit', false], ['look', 'picture', '', false],
+            ...touch ? [] : [['tuning', 'tuning', '', false], ['colour', 'tuning', '', true]]]) {
+            await page.run(`localStorage.setItem('hades-web-curve', '${open}'); localStorage.setItem('hades-web-tuning.curve', '"hand"')`);
+            await opens(page, id);
+            if (arg)
+              await press(page, words(code)[arg]);
+            if (name === 'all')
+              await page.until(`document.querySelectorAll('.pills [aria-pressed]').length > 6`);
+            if (name === 'colour')
+              await press(page, words(code)['tuning.colour']);
+            await sleep(1500);
+            const bad = await page.run(LAYOUT);
+            check(!bad.length, `${width} ${code}: ${name}: ${bad.slice(0, 4)}`);
+            if (shows)
+              await page.shot(join(pictures, `${width}-hand-${name}-${code}.png`), {whole: id !== 'tuning'});
+          }
+        }
+        pages.push(page);
+      }
+      return pages;
+    },
+    /** The film to the taste of somebody: its curve with a mouse, with the keys and in numbers, kept, beside others, its colours, and why something does not act */
+    async hand(far, browser) {
+      const page = await enters(far, await browser.page(DESK), 4), {sent, dots} = hand;
+      film(far);
+      const all = await house(far, browser, 0, a => ({...a, 210: byHand(0, {curves: hand.kept(0)}), 137: {...a[137], list: [...a[137].list, {...a[137].list[1], n: 'By day'}]}}));
+      const player = hand.player(far);
+      far.tell('pic', 3, pic({try: {}}));
+      // who does not look for it does not find it; with something of it on, it is said where the picture is
+      await section(page, 'picture');
+      const there = `[...document.querySelectorAll('main .row b')].some(b => b.checkVisibility() && b.textContent === ${JSON.stringify(T.hand)})`;
+      await sleep(300);
+      check(!await page.run(there), 'hand: it is among what is advanced');
+      player({}, {hand: {curve: {s: 'applied'}, greys: {s: 'applied'}}});
+      check(await page.until(there) && await reads(page, 'main .row small', text('hand.on', {what: `${T['hand.part.curve']}, ${T['hand.part.greys']}`})), 'hand: with something of it on, what it is');
+      player();
+      check(await page.until(`!(${there})`), 'hand: and gone again without it');
+      await press(page, 'advanced');
+      await press(page, 'hand');
+      check(await page.until(`document.querySelector('main.hand h1')?.textContent === ${JSON.stringify(T['hand.title.film'])}`), 'hand: it opens');
+      check((await later(far, 900)).some(o => o[0] === 'handlines'), 'hand: the whole curve is asked for');
+
+      // ---- a point where the curve goes: nothing moves by it
+      await does(far, 'hand: a point, on the curve', o => o.length === 1 && sent(o[0])?.way === 'draw' && !sent(o[0]).fixed && sent(o[0]).name === '-' &&
+        sent(o[0]).p.length === 1 && Math.abs(sent(o[0]).p[0][0] / sent(o[0]).p[0][1] - 1) < .001, () => press(page, 'hand.add'));
+      let [at] = await dots(page);
+      check(await page.run(`document.activeElement.matches('.dot') && document.activeElement.ariaLabel === ${JSON.stringify(text('hand.point', {n: 1, all: 1}))}`), 'hand: the point has the focus, and its name');
+      await does(far, 'hand: up with the keys, in the film as it moves', o => o.length > 0 && o.every(q => sent(q)?.way === 'drag') && sent(o.at(-1)).p[0][1] > 120 && Math.abs(sent(o.at(-1)).p[0][0] - 100) < .2, async () => {
+        for (let i = 0; i < 5; ++i)
+          await page.key('ArrowUp');
+      }, 700);
+      check((await dots(page))[0][1] < at[1] - 6, 'hand: and it goes up on the page');
+      await does(far, 'hand: without its last point it is the automatic one', [['try', CURVE, '0']], () => page.key('Delete', {windowsVirtualKeyCode: 46}));
+      check(!(await dots(page)).length, 'hand: and there is no point');
+
+      // ---- the mouse: the line, a double click, a point away
+      let to = [at[0] + 30, at[1] - 40];
+      await does(far, 'hand: the line itself, taken with the mouse', o => o.length > 1 && sent(o[0])?.way === 'draw' && o.slice(1).every(q => sent(q)?.way === 'drag'), () => mouse(page, [at, to]), 700);
+      [at] = await dots(page);
+      check(near(at, to), `hand: its point is under the mouse: ${at} ${to}`);
+      to = [at[0] + 90, at[1] - 38];
+      let last = null;
+      await does(far, 'hand: another where it is clicked twice', o => (last = sent(o.at(-1)))?.p.length === 2 && last.p[1][0] > last.p[0][0] && last.p[1][1] > last.p[0][1], () => mouse(page, [to], 2), 700);
+      check(near((await dots(page))[1], to), `hand: and it is there: ${await dots(page)} ${to}`);
+      await does(far, 'hand: a point stays between the others, and never lower than the one before', o => (last = sent(o.at(-1)))?.p.length === 2 && last.p[1][0] > last.p[0][0] && last.p[1][0] < last.p[0][0] * 1.08 && last.p[1][1] >= last.p[0][1], () =>
+        mouse(page, [to, [at[0] - 60, at[1] + 60]]), 700);
+      const box = await hand.box(page), away = (await dots(page))[1];
+      await does(far, 'hand: a point out of the drawing goes away', o => sent(o.at(-1))?.p.length === 1, () => mouse(page, [away, [away[0], box[3] + 40]]), 700);
+      check((await dots(page)).length === 1, 'hand: and there is one left');
+
+      // ---- in numbers
+      const point = n => `main .point label:nth-of-type(${n}) input`, says1 = `document.querySelector('main .bend .dot').getAttribute('aria-valuetext')`;
+      await does(far, 'hand: the light of the film, as a number', o => Math.abs(sent(o.at(-1))?.p[0][0] - 150.4) < .1, () => wrote(page, point(1), '150,4'), 700);
+      await does(far, 'hand: and the one that it has on the screen', o => sent(o.at(-1))?.p.length === 1, () => wrote(page, point(2), '200'), 700);
+      check(await page.run(says1) === text('hand.point.shown', {film: '150', shown: '200'}), `hand: what a point says: ${await page.run(says1)}`);
+      await press(page, 'hand.more');
+      await does(far, 'hand: a curve that somebody pastes', o => o.length === 1 && same({...sent(o[0]), peak: 0}, {way: 'draw', fixed: false, peak: 0, p: [[10, 12], [100, 120], [400.5, 420]], name: '-'}), async () => {
+        await wrote(page, 'main textarea', '# film screen\n100 120\n10 12\n400,5 420');
+        await press(page, 'hand.numbers.use');
+      }, 700);
+      await does(far, 'hand: what is no curve is said, and not sent', [], async () => {
+        for (const no of ['10 20 30', '10 12\n100 5', 'light', Array.from({length: 17}, (_, i) => `${i + 1} ${i + 1}`).join('\n')]) {
+          await wrote(page, 'main textarea', no);
+          await page.run(`document.querySelector('#say').classList.remove('on')`);
+          await press(page, 'hand.numbers.use');
+          check(await says(page, 'hand.numbers.not', {most: 16}), `hand: ${no.slice(0, 12)}`);
+        }
+      }, 400);
+      await does(far, 'hand: nor one that leaves the film in the dark', [], async () => {
+        await wrote(page, 'main textarea', '100 2');
+        await press(page, 'hand.numbers.use');
+        check(await reads(page, 'main .note', T['hand.curve.dark']), 'hand: which is said before');
+      }, 700);
+      await wrote(page, 'main textarea', '10 12\n100 120');
+      await press(page, 'hand.numbers.use');
+      check(await page.until(`![...document.querySelectorAll('main .note')].some(n => n.checkVisibility() && n.textContent.includes(${JSON.stringify(T['hand.curve.dark'])}))`), 'hand: and not once it is another');
+
+      // ---- kept, with a name
+      const draft = {id: 800, n: '-', fixed: false, peak: 800, p: [[10, 12], [100, 120]]};
+      far.tell('pic', 3, pic({v: 2, try: {[CURVE]: 800}}));
+      player({now: 800, draft});
+      await later(far, 700);
+      await does(far, 'hand: kept with a name that the list can have', o => o.length === 1 && same({...sent(o[0]), peak: 0}, {way: 'keep.0', fixed: false, peak: 0, p: draft.p, name: 'Late films'}), async () => {
+        await press(page, 'hand.save');
+        await page.until(`document.activeElement?.matches('.sheet input')`);
+        await page.type('Late; |films');
+        await page.run(`(() => { const i = document.querySelector('.sheet input'); i.value = i.value.replace('; |', ';'); })()`);
+        await page.key('Enter');
+      });
+      await does(far, 'hand: one of those that are kept', [['try', CURVE, '1']], () => press(page, 'Night'));
+      far.tell('pic', 3, pic({v: 3, try: {[CURVE]: 1}}));
+      player({now: 1, draft: undefined});
+      const manage = text('hand.manage', {name: 'Night'});
+      await does(far, 'hand: its name, a copy, and out', o => same(o[0], ['handcurve', 'name.1', 'Late']) && sent(o[1])?.way === 'keep.0' && sent(o[1]).name === 'Night' && same(o[2], ['handcurve', 'out.1', '']) && o.length === 3, async () => {
+        await press(page, manage);
+        check(await reads(page, '.sheet p', text('hand.used', {names: 'Dark room'})) && await reads(page, '.sheet small', T['hand.delete.used']), 'hand: who uses it, before it goes');
+        await press(page, 'hand.rename');
+        await page.until(`document.activeElement?.matches('.sheet input')`);
+        await page.run(`document.activeElement.value = 'Late'`);
+        await page.key('Enter');
+        for (const what of ['hand.copy', 'hand.delete']) {
+          await page.until(`!document.querySelector('.sheet')`);
+          await press(page, manage);
+          await press(page, what);
+        }
+      }, 500);
+      await page.run(`document.querySelectorAll('main .bend .dot')[1].focus()`);
+      await page.key('ArrowUp');
+      await page.key('ArrowUp');
+      check(await reads(page, 'main .pills [aria-pressed=true]', text('hand.of', {name: 'Night'})), 'hand: one that is kept and was changed says whose it is');
+      await does(far, 'hand: and goes in the place of the one it was', o => o.length === 1 && sent(o[0])?.way === 'keep.1' && sent(o[0]).name === 'Night', async () => {
+        await later(far, 300);
+        far.lines.length = 0;
+        await press(page, 'hand.save');
+        await press(page, 'save.in', {name: 'Night'});
+      });
+
+      // ---- the two kinds, and beside others: the film does not change by looking
+      player({now: 1, curves: hand.kept(0).map(c => c.id === 1 ? {...c, p: [[5, 8], [100, 130], [900, 1200]]} : c)});
+      await sleep(1700);
+      await does(far, 'hand: in the place of the automatic one, with the light that it had', o => (last = sent(o.at(-1)))?.fixed && last.peak === 800 && last.p.length === 3 && last.p[2][1] <= 800 && Math.abs(last.p[1][0] - 100) < .1 && Math.abs(last.p[1][1] - 130) < 1.5,
+        () => press(page, 'hand.fixed'), 700);
+      check(await seen(page, 'hand.fixed.why') && !await seen(page, 'hand.whole'), 'hand: what that is, in words');
+      await does(far, 'hand: made for another display', o => sent(o.at(-1))?.peak === 150, () => wrote(page, 'main .opens > .lit input', '150'), 700);
+      await does(far, 'hand: and over it again', o => (last = sent(o.at(-1))) && !last.fixed && last.p.length === 3, () => press(page, 'hand.over'), 700);
+      await does(far, 'hand: beside others nothing goes to the film', [], async () => {
+        gives(far, '213', lines(hand.kept(0)[0], 4000, null, hand.kept(0)[1]));
+        for (const [what, asks] of [[text('nits.of', {n: '4,000'}), '4000'], ['Dark room', '4000;0'], ['Old films', '4000;0;1'], ['By day', '4000;1;2'], ['By day', '4000;1']]) {
+          await press(page, what);
+          check((await later(far, 500)).filter(o => o[0] === 'handlines').at(-1)?.[1] === asks, `hand: beside: ${what}`);
+        }
+      });
+      check(await reads(page, 'main .lines li', text('hand.other.is', {n: '4,000'})) && await reads(page, 'main .lines li', 'Old films'), 'hand: what each line is');
+      await does(far, 'hand: the other of two tries', [['tryside', 1]], () => press(page, 'tuning.b'));
+      await does(far, 'hand: a step back', [['step', -1]], () => press(page, '.steps2 button'));
+
+      // ---- a place of the picture
+      player({now: 0, draft: undefined});
+      const told1 = `document.querySelector('main .screen + .cap').textContent`;
+      hand.goes(far, 9);
+      check(await page.until(`document.querySelector('main .screen:not([data-empty])')`), 'hand: the picture');
+      await press(page, 'hand.spot');
+      check(await page.until(`${told1}.startsWith('There, ') && ${told1}.includes('In the film, ')`), `hand: the light of a place: ${await page.run(told1)}`);
+      const middle = await page.run(told1);
+      for (let i = 0; i < 12; ++i)
+        await page.key('ArrowDown');
+      check(await page.run(told1) !== middle, 'hand: and of another, with the keys');
+      await press(page, 'hand.spot');
+      check(await page.run(told1) === T['hand.spot.how.pc'], 'hand: and none');
+
+      // ---- the colours, and the values one by one
+      const [SAT, HUE] = ['videoscreen.hadessatred', 'videoscreen.hadeshuered'];
+      await page.run(`document.querySelector('.wheel .dot').focus()`);
+      await does(far, 'hand: the reds stronger, and turned, in one order', o => same(o.at(-1), ['trymany', `${SAT}=4;${HUE}=1`]) && o.every(q => q[0] === 'trymany'), async () => {
+        for (const key of ['ArrowUp', 'ArrowUp', 'ArrowLeft'])
+          await page.key(key);
+      }, 700);
+      const red = await page.at('.wheel .dot');
+      await does(far, 'hand: and with the mouse, away from the middle', o => +/red=(-?\d+)/.exec(o.at(-1)?.[1])?.[1] > 20, () => mouse(page, [red, [red[0] - 8, red[1] - 40]]), 700);
+      await does(far, 'hand: twice, and it is as it was', o => same(o.at(-1), ['trymany', `${SAT}=0;${HUE}=0`]), async () => mouse(page, [await page.at('.wheel .dot')], 2), 700);
+      const MID = 'videoscreen.hadesmapmidtones', change = (use, from) => gives(far, '137', {...all[137], controls: all[137].controls.map(c => c.id === MID ? {...c, use, from} : c)});
+      await does(far, 'hand: the midtones', o => same(o.at(-1), ['try', MID, '25']), () => slide(page, `[data-id="${MID}"] input`, 25));
+      change(25, 'try');
+      far.tell('pic', 3, pic({v: 5, try: {[MID]: 25}}));
+      check(await page.until(`document.querySelector('[data-id="${MID}"] output')?.textContent === '+25 %'`), 'hand: with its sign, as the TV writes it');
+      await does(far, 'hand: and back to the middle', [['try', MID, '0']], () => press(page, `[data-id="${MID}"] .link`));
+      change(0, 'normal');
+
+      // ---- why something does nothing: always said, with what can be done, and never of the PC
+      const why = `[...document.querySelectorAll('main section')].find(s => s.querySelector('h2')?.textContent === ${JSON.stringify(T['hand.curve'])}).querySelector('.note')?.textContent || ''`;
+      for (const [s, key] of [['tv', 'hand.why.tv'], ['prime', 'hand.why.prime'], ['asitis', 'hand.why.asitis'], ['inhdr', 'hand.why.inhdr'], ['notmeasured', 'hand.why.notmeasured'], ['metadata', 'hand.why.metadata'],
+        ['loading', 'hand.why.loading'], ['gpu', 'hand.why.gpu'], ['slow', 'hand.why.slow'], ['bad', 'hand.why.bad'], ['novideo', 'hand.why.novideo'], ['another', 'hand.why.bad']]) {
+        player({}, {hand: {curve: {s}}});
+        check(await page.until(`(${why}).startsWith(${JSON.stringify(T[key])})`), `hand: ${s}: ${await page.run(why)}`);
+        check(!/\b(PC|GPU|power|weak)\b/i.test(await page.run(why)), `hand: ${s}: nothing about the PC`);
+      }
+      player({}, {hand: {curve: {s: 'applied'}}});
+      check(await page.until(`!(${why})`), 'hand: nothing to say where it acts');
+      player({}, {hand: {curve: {s: 'tv'}}});
+      await does(far, 'hand: to where the TV is given something else to do', () => true, () => press(page, 'look.fit'));
+      check(await page.until(`document.querySelector('main.settings h1')?.textContent === 'HDR'`), 'hand: the settings of HDR');
+
+      // ---- nothing on: it is drawn here, and kept
+      gives(far, '210', byHand(0, {curves: hand.kept(0)}));
+      idle(far);
+      far.tell('pic', 3, pic({v: 6, can: false, try: {}, route: ''}));
+      far.tell('lut', 3, {...LUT(0), h: 90, now: {k: 'hdr', s: 'novideo', f: '', d: ''}});
+      gives(far, '213', 'null');
+      await opens(page, 'hand');
+      check(await reads(page, 'main .lead', T['hand.nofilm']), 'hand: with nothing on, what happens with what is drawn');
+      await does(far, 'hand: with nothing on, a curve goes nowhere until it is kept', o => o.length === 1 && sent(o[0])?.way === 'keep.0' && sent(o[0]).p.length === 2 && sent(o[0]).name === 'Later', async () => {
+        await press(page, 'hand.add');
+        await press(page, 'hand.add');
+        await sleep(400);
+        await press(page, 'hand.save');
+        await page.until(`document.activeElement?.matches('.sheet input')`);
+        await page.type('Later');
+        await page.key('Enter');
+      });
+      await press(page, 'Projector');
+      await does(far, 'hand: one for every film', [['settingto', CURVE, '2']], () => press(page, 'hand.everywhere'));
+
+      // ---- a phone that may only use the remote control
+      const other = await enters(far, await browser.page({...DESK}), 2);
+      far.lines.length = 0;
+      await other.run(`localStorage.setItem('hades-web-section', 'hand')`);
+      await other.go('about:blank');
+      await other.go(URL_);
+      await phase(other, 'in');
+      check(!await other.run(`!!document.querySelector('main.hand')`) && !(await later(far, 600)).some(o => o[0].startsWith('hand')), 'hand: not without the permission of the picture');
+      return [page, other];
+    },
+    /** The curve with a finger, on a phone */
+    async handfinger(far, browser) {
+      const page = await enters(far, await browser.page(), 3), {sent, dots} = hand;
+      film(far);
+      await house(far, browser, 0, a => ({...a, 210: byHand(0, {curves: hand.kept(0)})}));
+      await opens(page, 'hand');
+      await page.until(`document.querySelector('main .bend canvas')`);
+      await later(far, 900);
+      const box = await (async () => (await dots(page), hand.box(page)))(), first = [(box[0] + box[2]) / 2 + 30, (box[1] + box[3]) / 2 - 20];
+      const tap = async at => (await page.touch('touchStart', [at]), page.touch('touchEnd', []));
+      await does(far, 'hand: a finger, twice', o => sent(o.at(-1))?.way === 'draw' && sent(o.at(-1)).p.length === 1, async () => {
+        await tap(first);
+        await sleep(60);
+        await tap(first);
+      }, 700);
+      check(near((await dots(page))[0], first, 4), `hand: its point is there: ${await dots(page)} ${first}`);
+      const top = await page.run('scrollY'), to = [first[0] + 40, first[1] - 50];
+      await does(far, 'hand: a finger that moves it', o => o.length > 1 && o.every(q => sent(q)?.p.length === 1) && sent(o.at(-1)).p[0][1] > 100, () => page.drag([first], [to]), 700);
+      check(near((await dots(page))[0], to, 4), `hand: and it is under the finger: ${await dots(page)} ${to}`);
+      check(await page.run('scrollY') === top, 'hand: and the page stays where it was');
+      const chip = await page.run(`(() => { const all = [...document.querySelectorAll('main .pills')].find(p => p.checkVisibility()), r = all.querySelector('[aria-pressed=true]').getBoundingClientRect(); return [r.left, innerWidth - r.right, all.scrollWidth - all.clientWidth]; })()`);
+      check(chip[0] >= 0 && chip[1] >= 0 && chip[2] > 0, `hand: the curve that is chosen is in sight, in a line that is longer than the phone: ${chip}`);
+      // (over the line itself, a finger is only passing by: with a mouse, it would take it)
+      const on = await page.run(`(() => { const c = document.querySelector('main .bend:not(.wheel) canvas'), r = c.getBoundingClientRect(), x = Math.round(c.width * .3);
+        const all = c.getContext('2d').getImageData(x, 0, 1, c.height).data, lit = Array.from({length: c.height}, (_, y) => (all[4 * y] + all[4 * y + 1] + all[4 * y + 2]) * all[4 * y + 3]);
+        return [r.left + r.width * .3, r.top + lit.indexOf(Math.max(...lit)) / c.height * r.height]; })()`);
+      await does(far, 'hand: a finger that passes over the line', [], () => page.drag([on], [[on[0] + 70, on[1]]]), 700);
+      return [page];
+    },
+    /** What the display does not get right: its values, the white over greys that are put up for it, the greys and the colours of a meter */
+    async display(far, browser) {
+      const page = await enters(far, await browser.page(), 3), {fine} = {fine: name => `main [data-id="${name}"]`};
+      film(far);
+      const all = await house(far, browser, 0, a => ({...a, 210: byHand(0, {curves: []})})), player = hand.player(far, 0, {curves: []});
+      await opens(page, 'hand');
+      await press(page, 'hand.of.screen');
+      check(await page.until(`document.querySelector('main.hand h1')?.textContent === ${JSON.stringify(T['hand.title.screen'])}`), 'display: it opens');
+      check(await reads(page, 'main .cap', text('hand.kept', {name: 'LG TV SSCR2'})) && await page.run(`document.querySelector('main [role=radio][aria-checked=true], main .seg [aria-pressed=true]') !== null`), 'display: which one it is kept for');
+      await does(far, 'display: a value, as it is moved', o => same(o.at(-1), ['handput', 'hdr.black', '0.5']), () => slide(page, `${fine('black')} input`, .5), 700);
+      player({hdr: {v: {black: .5, temperature: 6300}}});
+      check(await page.until(`document.querySelector('${fine('black')} output').textContent === '+0.5 %'`) && await reads(page, `${fine('temperature')} output`, '6,300 K'), 'display: and as the player has it');
+      await does(far, 'display: back to the middle', [['handput', 'hdr.black', '']], () => press(page, '[data-id="black"] .link'));
+      await does(far, 'display: all of it, not with one press', [['handput', 'hdr', '']], async () => {
+        await press(page, 'hand.all.back');
+        check(!(await later(far, 200)).some(o => o[0] === 'handput'), 'display: it is asked');
+        await press(page, 'hand.back');
+      });
+      await press(page, 'hand.sdr');
+      check(await reads(page, 'main .note', T['hand.now.hdr']), 'display: what is on is of the other kind, and that is said');
+      await does(far, 'display: the same value of SDR', o => same(o.at(-1), ['handput', 'sdr.gamma', '-0.05']), () => slide(page, `${fine('gamma')} input`, -.05), 700);
+      await press(page, 'hand.hdr');
+      check(await page.until(`[...document.querySelectorAll('main [data-id] .help')].filter(h => h.checkVisibility()).length === 7`), 'display: what each one does, once');
+
+      // ---- the white: a light grey, a dark one, and the end; each of them with its three colours
+      const there = name => page.run(`document.querySelector('${fine(name)}').checkVisibility()`), marks = [[0, 'PLUGE'], [100.2, 'Window 10 %: 5 cd/m2 (Y 191)'], [160.2, 'Window 10 %: 50 cd/m2 (Y 450)'], [300.4, 'Window 10 %: 203 cd/m2 (Y 573)']];
+      check(await there('red') && await there('redlow'), 'display: the white by hand, all of it');
+      await does(far, 'display: the light grey is put up', [['pattern', 2]], () => press(page, 'white.start'));
+      await does(far, 'display: at its place', [['seekto', 302]], async () => {
+        far.tell('pic', 3, pic({v: 8, try: {}, pattern: 2}));
+        far.tell('marks', 1, marks);
+        await reads(page, 'main .note', T['white.high']);
+      }, 700);
+      check(await there('red') && !await there('redlow'), 'display: with the colours of the light');
+      await does(far, 'display: and then the dark one', [['seekto', 102]], () => press(page, 'white.next'), 700);
+      check(await reads(page, 'main .note', T['white.low']) && !await there('red') && await there('redlow'), 'display: with those of the dark');
+      far.tell('marks', 1, marks.map(m => [...m]));
+      check(!(await later(far, 500)).some(o => o[0] === 'seekto'), 'display: and it does not go there again by itself');
+      await does(far, 'display: its end', [['pattern', 0]], () => press(page, 'test.end'));
+      far.tell('pic', 3, pic({v: 9, try: {}}));
+      check(await page.until(`document.querySelector('${fine('red')}').checkVisibility() && document.querySelector('${fine('redlow')}').checkVisibility()`), 'display: and all of them again');
+      far.kodi('comes 136 nothing');
+      await far.sure();
+      await press(page, 'white.start');
+      check(await says(page, 'test.missing') && !await seen(page, 'white.high'), 'display: a PC without the test pictures says so');
+
+      // ---- the greys and the colours of a meter
+      check(await reads(page, 'main [role=radio] b', 'Night.cal') && !await page.run(`[...document.querySelectorAll('main [role=radio] b')].some(b => b.textContent === 'C5 HDR.cube')`), 'display: a table of greys can be what has only a curve');
+      await does(far, 'display: a table of greys', [['handput', 'greys.hdr', 'Night.cal']], () => page.run(`[...document.querySelectorAll('main [role=radio]')].find(r => r.textContent.startsWith('Night.cal')).click()`));
+      player({hdr: {greys: 'Gone.cal'}});
+      check(await reads(page, 'main [role=radio][aria-checked=true]', text('lut.now.unreadable', {name: 'Gone.cal'})), 'display: one that is not there any more is said');
+      const xy = `main .xy input`, use = `(() => [...document.querySelectorAll('main button')].filter(b => b.textContent === ${JSON.stringify(T['colours.use'])}).at(-1).click())()`;
+      const type8 = numbers => page.run(`document.querySelectorAll('${xy}').forEach((i, n) => i.value = ${JSON.stringify(numbers)}[n])`);
+      const mine = ['0,68', '0.32', '0.265', '0.69', '0.15', '0.06', '0.3127', '0.329'];
+      check((await page.run(`[...document.querySelectorAll('${xy}')].map(i => i.value).join()`)) === '0.6400,0.3300,0.3000,0.6000,0.1500,0.0600,0.3127,0.3290', 'display: the colours of the films, where none were measured');
+      await does(far, 'display: its colours, also with commas', [['handput', 'colours', '0.6800 0.3200 0.2650 0.6900 0.1500 0.0600 0.3127 0.3290']], async () => {
+        await type8(mine);
+        await page.run(use);
+      });
+      await does(far, 'display: what is no number is not sent', [], async () => {
+        await type8([...mine.slice(0, 7), 'x']);
+        await page.run(use);
+        check(await reads(page, 'main .note', T['colours.numbers']), 'display: and it says so');
+      });
+      gives(far, '211', {ok: false, why: 'its colours are not a triangle'});
+      await far.sure();
+      await type8(mine);
+      await page.run(use);
+      check(await reads(page, 'main .note', T['colours.not']) && await reads(page, 'main .note small', 'not a triangle'), 'display: those that no display has are refused, with why');
+      player({hdr: {v: {}, bad: true}, colours: mine.map(v => +v.replace(',', '.'))}, {hand: {fine: {s: 'gpu'}, greys: {s: 'tv'}}});
+      check(await reads(page, 'main .note', T['hand.fine.bad']) && await reads(page, 'main .note', T['hand.why.gpu']) && await reads(page, 'main .note', T['hand.why.tv']), 'display: what is wrong, each thing in its place');
+      gives(far, '211', 'null');
+      await does(far, 'display: and those that it says itself', [['handput', 'colours', '']], () => press(page, 'colours.none'));
+      far.kodi('comes 210 nothing');
+      far.tell('lut', 3, {...LUT(0), h: 99});
+      check(await reads(page, 'main .note', T['hand.cannot']), 'display: a PC that cannot says so');
+      return [page];
+    },
+    /** The shape of the screen: its drawing, that goes with the finger, what is told to the player and what it says */
+    async fit(far, browser) {
+      const page = await enters(far, await browser.page(), 3), there = {curves: []};
+      film(far);
+      await house(far, browser, 0, a => ({...a, 210: byHand(0)}));
+      const player = hand.player(far, 0, there);
+      const box = what => page.run(`(() => { const e = document.querySelector('main .frame ${what}'); return !e?.checkVisibility() ? null : ['left', 'top', 'width', 'height'].map(k => +parseFloat(e.style[k]).toFixed(1)); })()`);
+      const film1 = () => box('.screen'), sees = more => page.until(`document.querySelector('main .frame + .lines + .cap')?.textContent === ${JSON.stringify(text('fit.size', {of: '3,840 × 2,160', ...more}))}`);
+      const line = k => `main [data-id="${k}"] input`;
+      await opens(page, 'hand');
+      await press(page, 'hand.of.fit');
+      check(await page.until(`document.querySelector('main.hand h1')?.textContent === ${JSON.stringify(T['fit.title'])}`), 'fit: it opens');
+      check(await reads(page, 'main .frame + .lines + .cap', text('fit.none', {of: '3,840 × 2,160'})) && !await seen(page, 'fit.back') && !await seen(page, 'Its place'), 'fit: none was set, and nothing is asked for that does nothing');
+      check(await page.until(`document.querySelector('main .frame .screen:not([data-empty])')`) && near(await film1(), [0, 12.8, 100, 74.4], .1), `fit: the film where the player has it: ${await film1()}`);
+      const offers = await page.run(`[...document.querySelectorAll('main .pills button')].map(b => b.textContent)`);
+      check(same(offers, ['The whole picture', '1.85:1', '2.00:1', '2.20:1', '2.35:1', '2.37:1', '2.39:1', '2.40:1', '2.55:1', '2.76:1']), `fit: the shapes of the TV, as it writes them: ${offers}`);
+      await does(far, 'fit: a shape', [['handput', 'screen.shape', '276']], () => press(page, '2.76:1'), 500);
+      check(near(await film1(), [6.7, 17.8, 86.5, 64.4], .15), `fit: the film goes there at once: ${await film1()}`);
+      check(await sees({w: '3,840', h: '1,391'}), 'fit: how much of the picture that is');
+      const [low, end] = await page.run(`(() => { const f = document.querySelector('main .frame').getBoundingClientRect(), w = document.querySelector('main .frame .words').getBoundingClientRect();
+        return [(w.bottom - f.top) / f.height, (w.left + w.right) / 2 - f.left - f.width / 2]; })()`);
+      check(near(await box('.menus'), [17.8, 17.8, 64.4, 64.4], .15) && Math.abs(low - (.822 - .05)) < .004 && Math.abs(end) < 1, `fit: and where the menus and the subtitles go: ${await box('.menus')} ${low} ${end}`);
+      far.tell('lut', 3, {...LUT(0), h: 7});
+      gives(far, '210', byHand(0, {screen: {shape: 276}}));
+      far.tell('lut', 3, {...LUT(0), h: 8});
+      await sleep(1700);
+      check(near(await film1(), [0, 12.8, 100, 74.4], .1), `fit: and in the end, it is where the player says: ${await film1()}`);
+      await does(far, 'fit: its place, once it has one', [['handput', 'screen.at', '1']], () => press(page, 'At the top'), 500);
+      check(near(await film1(), [6.7, 0, 86.5, 64.4], .15), `fit: at the top: ${await film1()}`);
+
+      // ---- another shape, and what is none
+      const type = what => page.run(`(() => { const i = document.querySelector('main .lit input'); i.value = ${JSON.stringify(what)}; i.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+      await does(far, 'fit: one that is typed, also with a comma', [['handput', 'screen.shape', '237']], () => type('2,37'), 400);
+      await does(far, 'fit: and as it is written', [['handput', 'screen.shape', '241']], () => type('2.41:1'), 400);
+      check(await page.until(`[...document.querySelectorAll('main .pills button')].some(b => b.textContent === '2.41:1' && b.ariaPressed === 'true')`), 'fit: it is among the others, and it is the one');
+      await does(far, 'fit: what no screen has is not sent', [], async () => {
+        for (const no of ['5', '0.5', 'wide']) {
+          await type(no);
+          check(await reads(page, 'main .note', T['fit.wrong']), `fit: and it says so: ${no}`);
+        }
+      }, 300);
+
+      // ---- the edges
+      await does(far, 'fit: an edge, as it is moved', o => same(o.at(-1), ['handput', 'screen.left', '3.5']), () => slide(page, line('left'), 3.5), 700);
+      check(await reads(page, 'main [data-id="left"] output', '3.5 %'), 'fit: with its number');
+      check((await page.run(`[...document.querySelectorAll('main [data-id] .help')].filter(h => h.checkVisibility()).length`)) === 1, 'fit: what an edge is, once');
+      const [up, down] = await page.run(`(() => { document.querySelector('${line('right')}').scrollIntoView({block: 'end'}); const r = document.querySelector('main .frame').getBoundingClientRect(); return [r.top, innerHeight - r.bottom]; })()`);
+      check(up >= 0 && down > 0, `fit: the drawing stays in sight of what is moved: ${up}, ${down}`);
+      there.screen = {shape: 239, left: 3.5, top: 2};
+      player();
+      await sleep(1700);
+      check(await sees({w: '3,706', h: '1,550'}), 'fit: and as the player has it');
+      check(await page.run(`document.querySelector('${line('top')}').value === '2' && document.querySelector('main .lit input').value === ''`), 'fit: each value in its place');
+
+      // ---- a film that goes out as it is, a TV without a film, and back to the whole
+      player({}, {hand: {screen: {s: 'stays'}}});
+      check(await reads(page, 'main .note', T['fit.stays']), 'fit: a film that stays where it is, and what can be done');
+      const was = await film1();
+      await does(far, 'fit: an edge of it', o => same(o.at(-1), ['handput', 'screen.top', '6']), () => slide(page, line('top'), 6), 500);
+      check(near(await film1(), was, .1), 'fit: that film does not move');
+      player({}, {hand: {screen: {s: 'novideo'}}});
+      idle(far);
+      check(await page.until(`document.querySelector('main .frame .menus:not(.only)')?.checkVisibility()`) && !await film1() && !await page.run(`!!document.querySelector('main .note')`), `fit: with no film, the menus, and no complaint: ${await film1()} ${await page.run(`document.querySelector('main .note')?.textContent`)}`);
+      await sleep(1700);
+      const m = await box('.menus');
+      check(near([m[2], m[3]], [71.8, 71.8], .2) && near([m[0] + m[2] / 2], [3.5 + 96.5 / 2], .1), `fit: they keep their proportions, in the middle of it: ${m}`);
+      await does(far, 'fit: the whole picture again', [['handput', 'screen', '']], () => press(page, 'fit.back'));
+      check(await reads(page, 'main .frame + .lines + .cap', text('fit.none', {of: '3,840 × 2,160'})), 'fit: and it shows at once');
+      gives(far, '211', 'null');
+
+      // ---- the numbers, against those of the player (shapes.txt)
+      const all = readFileSync(join(import.meta.dirname, 'shapes.txt'), 'utf8').trim().split('\n').map(l => l.split(' ').map(Number));
+      const far1 = await page.run(`(async all => { const {seen} = await import('/fit.js'); return all.map(([shape, at, top, bottom, left, right, w, h, x1, y1, x2, y2, ...is]) =>
+        Math.max(...seen({shape, at, top, bottom, left, right}, [w, h, ...[x1 / w, y1 / h, x2 / w, y2 / h].map(v => v * 1000)]).map((v, i) => Math.abs(v / 1000 * (i % 2 ? h : w) - is[i])))); })(${JSON.stringify(all)})`);
+      check(far1.length === 288 && Math.max(...far1) <= 3, `fit: what is drawn is what the TV does, within the pixels that it rounds to: ${Math.max(...far1)}`);
+      return [page];
+    },
+    /** What the page works out by itself while a finger moves, against what the player draws: curves.txt and pixels.txt */
+    async handnumbers(far, browser) {
+      const page = await enters(far, await browser.page(), 3), here = import.meta.dirname;
+      const read = name => readFileSync(join(here, name), 'utf8').trim().split('\n').map(l => l.split(name === 'curves.txt' ? '\t' : ' '));
+      const curves = await page.run(`(async all => { const s = await import('/shape.js'); return all.map(([text, most, peak, taken, values]) => {
+        const [way, drawn, points, name] = text.split('|'), curve = {fixed: way === 'fixed', peak: +drawn, p: points.split(',').map(one => one.split(':').map(Number))};
+        const ok = s.rises(curve.p) && !s.dark(curve), f = curve.fixed ? s.fixedOn(curve, s.pq(+peak)) : s.before(curve, s.pq(+most));
+        const again = s.typed(s.listed(curve.p));
+        return {ok: ok === (taken === 'yes'), same: s.written(curve, name) === text, again: !ok || JSON.stringify(again) === JSON.stringify(curve.p),
+          far: taken === 'yes' ? Math.max(...values.split(' ').map((v, i) => Math.abs(v - f(i / 32)))) : 0}; }); })(${JSON.stringify(read('curves.txt'))})`);
+      check(curves.length === 120 && curves.every(one => one.ok), 'numbers: a curve that the player does not take is not sent');
+      check(curves.every(one => one.same), 'numbers: and one is written as it writes it');
+      const most = Math.max(...curves.map(one => one.far));
+      check(most < 2e-6, `numbers: what is drawn while a finger moves is what the player draws: ${most}`);
+      check(curves.every(one => one.again), 'numbers: the points taken somewhere else, and brought back');
+      const lights = await page.run(`(async all => { const s = await import('/shape.js'); return all.map(([white, knee, top, light, ...pixel]) => {
+        const at = more => s.lightOf(pixel.map(v => Math.max(0, Math.min(255, v + more))), [white, knee, top]), {light: is, over} = at(0);
+        return {light, is, over, good: over ? light >= is * .98 : light >= at(-1).light * .99 - .01 && (light <= at(1).light * 1.01 + .01 || at(1).over)}; }); })(${
+        JSON.stringify(read('pixels.txt').map(l => l.map(Number)))})`);
+      const wrong = lights.filter(one => !one.good);
+      check(lights.length === 87 && lights.some(one => one.over) && !wrong.length, `numbers: the light of a place of the small picture: ${JSON.stringify(wrong.slice(0, 3))}`);
+      const list = await page.run(`(async () => { const {typed} = await import('/shape.js'); return ['1 2\\n100 120', '1;1', '0 0\\n0,5 0,4\\n100 90,5', '100,120\\n1,1',
+        '# nits\\n5:8\\n100:130', '1 1\\n1 2', '5 9\\n100 3', 'hello', '1 2 3', '', '1 1\\n20000 1', '-1 2\\n100 120', '1e2 120'].map(typed); })()`);
+      check(same(list, [[[1, 2], [100, 120]], null, [[.5, .4], [100, 90.5]], [[1, 1], [100, 120]], [[5, 8], [100, 130]], null, null, null, null, null, null, null, [[100, 120]]]),
+        `numbers: a list of points, however it is written: ${JSON.stringify(list)}`);
+      const grey = await page.run(`(async () => { const s = await import('/shape.js'); return [...s.side(.3127, .329), ...s.side(.3127, .329, 1000), s.nits(s.pq(203)), s.pq(100), s.pq(1e4)]; })()`);
+      check(grey.slice(0, 4).every(v => Math.abs(v) < 1e-3) && Math.abs(grey[4] - 203) < 1e-6 && Math.abs(grey[5] - .508078) < 1e-5 && grey[6] === 1,
+        `numbers: white is grey, and 100 nits are where ST 2084 has them: ${grey}`);
+      return [page];
+    },
+    /** The curve by hand in Picture tuning, where it is chosen and stays, and what goes with it */
+    async tuninghand(far, browser) {
+      const page = await enters(far, await browser.page(DESK), 4), {sent, dots} = hand;
+      film(far);
+      await house(far, browser, 0, a => ({...a, 210: byHand(0, {curves: hand.kept(0)})}));
+      await section(page, 'tuning', '.st-body');
+      const bends = `[...document.querySelectorAll('.st-mid .bend')].some(b => b.checkVisibility())`;
+      check(!await page.run(bends) && !await seen(page, 'hand.add') && !await seen(page, 'hand.spot.how.pc'), 'tuning: the measured curve, for who has asked for nothing else');
+      await press(page, 'tuning.hand');
+      check(await page.until(bends) && !await seen(page, 'curve.what'), 'tuning: the one that is drawn, in its place');
+      await page.go(URL_);
+      await phase(page, 'in');
+      check(await page.until(bends), 'tuning: and it stays so in this browser');
+      await later(far, 900);
+      const box = await (async () => (await dots(page), hand.box(page)))(), at = [box[0] + (box[2] - box[0]) * .55, box[1] + (box[3] - box[1]) * .4];
+      await does(far, 'tuning: a point', o => sent(o.at(-1))?.p.length === 1, () => mouse(page, [at], 2), 700);
+      check(near((await dots(page))[0], at), `tuning: where it was clicked: ${await dots(page)} ${at}`);
+      const said = `document.querySelector('.st-left .screen + .cap').textContent`, r = await page.run(`(() => { const r = document.querySelector('.st-left .screen canvas').getBoundingClientRect(); return [r.left + r.width * .7, r.top + r.height * .6]; })()`);
+      hand.goes(far, 9);
+      await page.until(`document.querySelector('.st-left .screen:not([data-empty])')`);
+      await mouse(page, [r]);
+      check(await page.until(`${said}.startsWith('There, ')`), `tuning: the light of a place of the picture: ${await page.run(said)}`);
+      await press(page, 'hand.shape');
+      check(await page.until(`document.querySelector('.st-right [data-id="videoscreen.hadesmapmidtones"]')?.checkVisibility()`), 'tuning: the light, in the settings beside it');
+      await press(page, 'tuning.colour');
+      check(await page.until(`document.querySelector('.st-right .wheel')?.checkVisibility() && document.querySelector('.st-right [data-id="videoscreen.hadessaturation"]')`), 'tuning: and the colours');
+      check(await page.run(`document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth`), 'tuning: still in one screen');
+      await press(page, 'tuning.measured');
+      check(await page.until(`!(${bends})`), 'tuning: and the measured one again');
+      return [page];
     },
     async library(far, browser) {
       const page = await enters(far, await browser.page(), 2);
@@ -1016,6 +1572,8 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       await press(page, 'find.setting');
       await page.type('shadows');
       check(await reads(page, '.sheet .row', 'Lift the black'), 'settings: found by what people call it');
+      const rows = await page.run(`[...document.querySelectorAll('.sheet .found2 .row b')].map(b => b.textContent)`);
+      check(rows[0].startsWith('Lift the black') && rows.includes(T['hand.title.film']), `settings: the plain one before what is for few: ${rows}`);
       await page.key('Enter');
       check(await page.until(`document.querySelector('.set.found')?.dataset.id === 'videoscreen.hadesdvblacklift'`), 'settings: and it goes to it');
       far.kodi('comes 81 not');
@@ -1280,6 +1838,19 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       check(await reads(page, '.came p', T['lut.came.both']) && await page.run(`!!document.querySelector('.came canvas')`), 'calibration: what came, and what it does');
       await page.shot(join(pictures, '390-calibration-came.png'));
       await does(far, 'calibration: and it is used where it was measured', [['calibrationuse', 'sdr', 'C5 after 500 h.cube']], () => press(page, 'lut.use.sdr'));
+      gives(far, '173', {ok: true, file: {f: 'C5.clf', size: 90, kind: '.clf', points: 0, curve: 1024, signal: '', gamut: '', title: 'C5', greys: []}});
+      await does(far, 'calibration: also a .clf', o => same(o.at(-1), ['calibrationadd', 'file', 'C5.clf', '14 bytes']), async () => {
+        await drop('C5.clf', '<ProcessList/>');
+        check(await reads(page, '.came p', T['lut.came.both']), 'calibration: which is a file as the others');
+      }, 700);
+      // (a browser with nobody in front of it says at once that nothing was chosen, and the button's input goes)
+      await page.run(`{ const was = HTMLInputElement.prototype.click; HTMLInputElement.prototype.click = function () { window.offered = this.accept; this.remove(); HTMLInputElement.prototype.click = was; }; }`);
+      await press(page, '.drop');
+      const offered = await page.run(`window.offered ?? ''`);
+      check(['.cube', '.3dl', '.cal', '.3dlut', '.clf'].every(end => offered.split(',').includes(end)), `calibration: and the button offers them: ${offered}`);
+      gives(far, '173', {ok: false, why: 'read', d: 'line 4: a Log is not read'});
+      await drop('log.clf', '<ProcessList/>');
+      check(await reads(page, '.note', T['lut.why.read']) && await reads(page, '.note small', 'line 4: a Log is not read'), 'calibration: and of one that cannot be read, what the player says');
       gives(far, '173', {ok: false, why: 'black', d: 'white goes to 2 %'});
       await drop('dark.cube', 'LUT_3D_SIZE 2\n');
       check(await reads(page, '.note', T['lut.why.black']), 'calibration: one that would leave the screen black is not kept, and it says so');
@@ -1435,6 +2006,51 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'room-too-late': ['room', 'room.js', `    if (came === 'nothing' && state.room?.place === place && mine === tray)\n      return go(true);\n`, ``, /used too late, they go again/],
     'room-for-nobody': ['room', 'room.js', `c.told.fits && button(`, `button(`, /for no speaker of here is not offered/],
     'room-out-at-once': ['room', 'room.js', `question(sure, t('room.out.sure'), t('room.out.yes'), () => ask('out'))`, `ask('out')`, /removed, not with one press/],
+    'lut-no-clf': ['calibration', 'calibration.js', `.3dlut,.clf'`, `.3dlut'`, /the button offers them/],
+    'lut-clf-nowhere': ['calibration', 'drop.js', `|cal|clf)$/i`, `|cal)$/i`, /also a \.clf/],
+    'hand-on-unsaid': ['hand', 'look.js', `Object.keys(PARTS).filter(of => state.lut?.hand?.[of])`, `[]`, /with something of it on/],
+    'hand-for-all': ['hand', 'sections.js', `name: 'hand', icon: 'tune', level: 3`, `name: 'hand', icon: 'tune', level: 2`, /not without the permission/],
+    'hand-why-empty': ['hand', 'why.js', `s === 'applied' ? null :`, `s ? null :`, /hand: (tv|prime)/],
+    'hand-why-new': ['hand', 'why.js', `words[s]?.() || [t('hand.why.bad')]`, `words[s]?.() || []`, /hand: another/],
+    'curve-old-line': ['hand', 'bend.js', `there = came?.curve || null;`, `there = mine;`, /goes up on the page/],
+    'curve-half-sure': ['hand', 'bend.js', `there = came?.curve || null;`, `there = null;`, /with the light that it had/],
+    'curve-dark-sent': ['hand', 'bend.js', `rises(mine.p) && !dark(mine)`, `rises(mine.p)`, /leaves the film in the dark/],
+    'curve-turns-back': ['hand', 'bend.js', `clamp(pq(from), a ? pq(a[0]) + gap : pq(LEAST),`, `clamp(pq(from), pq(LEAST),`, /a point stays between/],
+    'curve-point-stays': ['hand', 'bend.js', `gone = out ? i : -1;`, `gone = -1;`, /out of the drawing goes away/],
+    'curve-any-name': ['hand', 'bend.js', `name = name.replace(/[;|]/g, ' ').trim();`, ``, /a name that the list can have/],
+    'curve-kept-twice': ['hand', 'bend.js', `save(from.id, from.n);`, `save(0, from.n);`, /in the place of the one it was/],
+    'curve-three-beside': ['hand', 'bend.js', `[...beside, i].slice(-2)`, `[...beside, i]`, /hand: beside: /],
+    'curve-with-nothing-on': ['hand', 'bend.js', `if (can() && rises`, `if (rises`, /goes nowhere until it is kept/],
+    'curve-fixed-jumps': ['hand', 'bend.js', `fixed ? line ? nits(along(line, pq(from))) : Math.min(to, reach())`, `fixed ? to`, /with the light that it had/],
+    'curve-under-finger': ['handfinger', 'bend.js', `e.pointerType !== 'mouse'`, `false`, /passes over the line/],
+    'chosen-out-of-sight': ['handfinger', 'kit.js', `      requestAnimationFrame(show);`, `      show;`, /the curve that is chosen is in sight/],
+    'few-first': ['settings', 'find.js', `? 2.5 : 0`, `? 0 : 0`, /before what is for few|it goes to it/],
+    'finger-scrolls': ['handfinger', 'page.css', `pointer-events:auto;touch-action:none;`, `pointer-events:auto;`, /a finger that moves it|under the finger/],
+    'plus-unsaid': ['hand', 'setting.js', `(plus ? signed : num)(v, places)`, `num(v, places)`, /with its sign/],
+    'wheel-one-of-two': ['hand', 'wheel.js', `=\${strong};\${HUE}\${name}=\${turned}`, `=\${strong}`, /in one order/],
+    'spot-unsaid': ['hand', 'hand.js', `one.over ? 'hand.spot.over' : from === null ?`, `one.over ? 'hand.spot.over' : true ?`, /the light of a place/],
+    'display-other-unsaid': ['display', 'display.js', `() => [kind !== now.kind &&`, `() => [false &&`, /of the other kind/],
+    'fit-scrolls-away': ['fit', 'page.css', `.fits>div:first-child{display:contents}`, ``, /stays in sight/],
+    'fit-words-below': ['fit', 'fit.js', `(1050 - part[3])`, `(1000 - now.frame[5])`, /where the menus and the subtitles go/],
+    'fit-after': ['fit', 'fit.js', `const values = () => ({...Object.fromEntries(now.values.map(v => [v.k, v.v])), ...held() ? moved : {}});`, `const values = () => Object.fromEntries(now.values.map(v => [v.k, v.v]));`, /goes there at once/],
+    'fit-never-the-player': ['fit', 'fit.js', `if (!place || !held() || stays())`, `if (!place || stays())`, /it is where the player says/],
+    'fit-stays-unsaid': ['fit', 'fit.js', `|| stays())\n`, `)\n`, /that film does not move/],
+    'fit-any-number': ['fit', 'fit.js', `|| v >= now.least && v <= now.values[0].hi`, `|| v`, /what no screen has/],
+    'fit-place-always': ['fit', 'fit.js', `hide(where, !v.shape);`, ``, /nothing is asked for that does nothing/],
+    'fit-in-the-middle': ['fit', 'fit.js', `at === 1 ? 0 : at === 2 ? out : out / 2`, `out / 2`, /what the TV does/],
+    'fit-menus-wide': ['fit', 'fit.js', `put4(menus, within(w / h, part, now.frame));`, `put4(menus, part);`, /keep their proportions/],
+    'display-at-once': ['display', 'display.js', `sure(t('hand.all.back'), t(kind === 'sdr' ? 'hand.all.sdr' : 'hand.all.hdr'), t('hand.back'), () => put(kind, ''))`, `put(kind, '')`, /it is asked/],
+    'grey-again': ['display', 'display.js', `asked = -1;`, ``, /does not go there again/],
+    'grey-all-colours': ['display', 'display.js', `hide(high, grey === 2);`, ``, /with those of the dark/],
+    'greys-any-file': ['display', 'display.js', `one.curve && !one.points && !one.bad`, `!one.bad`, /only a curve/],
+    'colours-any': ['display', 'display.js', `Number.isFinite(v) && v >= 0 && v <= 1`, `true`, /what is no number/],
+    'colours-why-unsaid': ['display', 'display.js', `came?.ok === false && note(`, `false && note(`, /are refused, with why/],
+    'tuning-forgets': ['tuninghand', 'tuning.js', `keep('tuning.curve', id);`, ``, /it stays so in this browser/],
+    'numbers-turns': ['handnumbers', 'shape.js', `rise[i - 1] > 0 && rise[i] > 0 ? (w1 + w2) / (w1 / rise[i - 1] + w2 / rise[i]) : 0`, `(rise[i - 1] + rise[i]) / 2`, /what the player draws/],
+    'numbers-end': ['handnumbers', 'shape.js', `fixed ? pq(peak) : 1, py.at(-1)`, `1, py.at(-1)`, /what the player draws/],
+    'numbers-dark': ['handnumbers', 'shape.js', `Math.min(5, peak / 20)`, `peak / 20`, /does not take is not sent/],
+    'numbers-white': ['handnumbers', 'shape.js', `most <= knee ? most`, `true ? most`, /the light of a place/],
+    'numbers-comma': ['handnumbers', 'shape.js', `.replace(/,$/, '').replace(',', '.')`, `.replace(/,$/, '')`, /however it is written/],
     'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],
   };
   return {SCENARIOS, MUTANTS, house, section};

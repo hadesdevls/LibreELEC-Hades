@@ -4,6 +4,8 @@
 // What Kodi would answer to the page, for page_test.mjs: a house with a film on, a library, some profiles, an equalizer
 // and three phones. In the shapes of xbmc/network/hadesweb (WebLibrary, WebSettings, WebPicture, WebSound, WebPc,
 // Moments, Actions), in English or in Spanish: the names of the settings and their help are those of Kodi.
+import {before, fixedOn, nits, pq as inPq} from '../../../../../packages/mediacenter/hades-web/page/shape.js';
+
 export const FILM = {s: 'play', title: 'First light', more: '2025', kind: 'video', t: 4679760, at: '@NOW', speed: 1, d: 7548000, seek: true,
   chapters: 6, chapter: 4, cover: 'a1'};
 
@@ -64,6 +66,54 @@ export const CORRECTION = {name: 'Living room, March.wav', lowered: 3.2, rate: 4
   {n: 'FR', points: 65536, from: ['FR'], curve: curve([[44, -7, .35], [80, 2.6, .4], [140, -6, .25], [350, -1.5, .4], [9000, 1.2, 1.2]], 3.2)},
   {n: 'FC', points: 65536, from: ['FC'], curve: curve([[70, -4, .5], [190, -3.5, .3], [2500, 1, .8]], 3.2)}, {n: 'LFE SL SR BL BR'}]};
 
+// ---- the picture by hand (xbmc/network/hadesweb/WebHand.cpp)
+
+const FINE = [['black', 'Black', 'Negro', -5, 5, .1, 0, 1, 'It lifts or lowers what is almost black, for a display that hides the shadows or shows its black grey.',
+  'Sube o baja lo que es casi negro, para una pantalla que esconde las sombras o que enseña el negro gris.'],
+['white', 'White', 'Blanco', -50, 0, .5, 0, 1, 'How much of the maximum light is taken away. There is no more than the maximum of your display to give.',
+  'Cuánta luz se le quita al máximo. No se puede dar más que el máximo de tu pantalla.'],
+['gamma', 'Gamma', 'Gamma', -.5, .5, .01, 0, 2, 'Higher: darker midtones, as on a display with a higher gamma. Black and white do not move.',
+  'Más alto: medios más oscuros, como en una pantalla con más gamma. El negro y el blanco no se mueven.'],
+...[['red', 'Red', 'Rojo'], ['green', 'Green', 'Verde'], ['blue', 'Blue', 'Azul']].flatMap(([k, en, es]) => [
+  [k, `${en}, in the light`, `${es}, en las luces`, -20, 20, .1, 0, 1, 'How much of this colour there is in the bright part of the picture. More of one is less of the other two: nothing goes past the maximum.',
+    'Cuánto hay de este color en la parte clara de la imagen. Más de uno es menos de los otros dos: nada pasa del máximo.'],
+  [`${k}low`, `${en}, in the dark`, `${es}, en lo oscuro`, -5, 5, .1, 0, 1, 'How much of this colour there is next to black. It fades towards white, where it does nothing.',
+    'Cuánto hay de este color cerca del negro. Se va apagando hacia el blanco, donde no hace nada.']]),
+['temperature', 'Temperature of the white', 'Temperatura del blanco', 4000, 10000, 50, 6500, 0, 'Lower: a warmer white. Higher: a bluer one. The white of films is 6500 K.',
+  'Más bajo: un blanco más cálido. Más alto: más azulado. El blanco de las películas es 6500 K.'],
+['tint', 'Tint of the white', 'Matiz del blanco', -20, 20, .5, 0, 1, 'The white, greener or more magenta.', 'El blanco, más verde o más magenta.']];
+/** The shape of the screen, as it says it there: with nothing set, and with the values that are given */
+export function shape(l = 0, values = {}) {
+  const w = (...both) => both[l] ?? both[0], edge = w('How much of the picture is not seen at this edge of your screen. Nothing is drawn there: the film becomes a little smaller and stays whole.',
+    'Cuánta imagen no se ve en este borde de tu pantalla. Ahí no se dibuja nada: la película se hace un poco más pequeña y sigue entera.');
+  return {values: [['shape', w('Screen shape', 'Forma de la pantalla'), w('For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it.',
+    'Para una pantalla de proyector más ancha que 16:9, o una pantalla con los bordes tapados. La película entra entera en ella.'), 400], ['at', w('Its place', 'Su sitio'),
+    w('Where your screen is within the picture that the projector sends, when that picture is taller than the screen.', 'En qué parte de la imagen que manda el proyector está tu pantalla, cuando esa imagen es más alta que la pantalla.'), 2],
+  ['top', w('Hidden at the top', 'Tapado arriba'), edge, 15], ['bottom', w('Hidden at the bottom', 'Tapado abajo'), edge, 15], ['left', w('Hidden at the left', 'Tapado a la izquierda'), edge, 15],
+  ['right', w('Hidden at the right', 'Tapado a la derecha'), edge, 15]].map(([k, n, h, hi]) => ({k, n, h, v: values[k] ?? 0, hi})), sold: [185, 200, 220, 235, 237, 239, 240, 255, 276],
+  whole: w('The whole picture', 'La imagen entera'), at: [w('In the middle', 'En el centro'), w('At the top', 'Arriba'), w('At the bottom', 'Abajo')], least: 100, frame: [3840, 2160, 0, 0, 1000, 1000]};
+}
+/** What the player says of it (order 210): with nothing of it set, and with what is given */
+export function byHand(l = 0, {sdr = {}, hdr = {}, screen = {}, ...more} = {}) {
+  const centre = Object.fromEntries(FINE.map(one => [one[0], one[6]]));
+  const of = ({v, ...rest}) => ({v: {...centre, ...v}, bad: false, ...rest});
+  return {kind: 'hdr', display: 'LG TV SSCR2', kept: true, words: FINE.map(([k, en, es, lo, hi, st, c, dec, h, hes]) => ({k, n: l ? es : en, h: l ? hes : h, lo, hi, st, c, dec})),
+    screen: shape(l, screen), curves: [], bad: false, now: 0, most: 32, points: 16, ...more, sdr: of(sdr), hdr: of(hdr)};
+}
+const GREYS = Array.from({length: 97}, (_, i) => i / 96), light = v => +nits(v).toPrecision(4);
+/** The automatic curve of a film that reaches so far, on a screen of 800 nits */
+const automatic = (most, peak = 800) => GREYS.map(nits).map(n => n < peak * .3 || most <= peak ? Math.min(n, peak)
+  : peak * .3 + peak * .7 * (1 - Math.exp(-Math.min(n - peak * .3, most - peak * .3) / peak * 1.9)) / (1 - Math.exp(-(most / peak - .3) * 1.9)));
+/** The lines that it says (order 213) with a curve, or with none; of: another peak; beside: the curves of two profiles */
+export function lines(curve = null, of = 0, ...beside) {
+  const line = (one, most) => {
+    const auto = automatic(most).map(inPq), at = v => auto[Math.min(95, Math.floor(v * 96))] * (1 - v * 96 % 1) + auto[Math.min(95, Math.floor(v * 96)) + 1] * (v * 96 % 1);
+    return (!one ? GREYS.map(at) : one.fixed ? GREYS.map(fixedOn(one, inPq(800))) : GREYS.map(before(one, inPq(most))).map(at)).map(light);
+  };
+  return {peak: 800, black: 0, most: 1000, sdr: false, scene: false, own: false, trims: true, ...curve && {curve: {...curve, id: 0, n: '0'}}, now: line(curve, 1000), auto: line(null, 1000), ...of && {other: line(curve, of)},
+    beside: beside.map(one => line(one, 1000))};
+}
+
 /** language: 0 English, 1 Spanish */
 export function answers(l = 0) {
   const w = (...both) => both[l] ?? both[0];
@@ -119,6 +169,29 @@ export function answers(l = 0) {
     langs: {id: 'subtitles.languages', n: w('Languages to download subtitles for', 'Idiomas para descargar subtítulos'), h: '', l: 1, v: ['English'], d: ['English'], k: 'many', sep: ',',
       o: [['English', w('English', 'Inglés')], ['Spanish', w('Spanish', 'Español')], ['French', w('French', 'Francés')]]},
   };
+  // (what is only in the picture by hand: the film, to your taste)
+  const percent = ['', ' %', 0, true], turns = ['', '°', 0, true], names6 = [['red', 'reds', 'los rojos'], ['yellow', 'yellows', 'los amarillos'], ['green', 'greens', 'los verdes'],
+    ['cyan', 'cyans', 'los cianes'], ['blue', 'blues', 'los azules'], ['magenta', 'magentas', 'los magentas']];
+  const BLACK = w('Black and the maximum do not move.', 'El negro y el máximo no se mueven.');
+  const only6 = w('Only of that colour, with the ones beside it joined smoothly. Greys and whites do not change.', 'Solo de ese color, unido con suavidad a los que tiene al lado. Los grises y los blancos no cambian.');
+  const FILM24 = [slide('hadesmapmidtones', w('Midtones', 'Medios'), `${w('The light of faces and rooms, darker or brighter.', 'La luz de las caras y de las habitaciones, más oscura o más clara.')} ${BLACK}`, 0, 0, -100, 100, 5, percent),
+    slide('hadesmapshadows', w('Shadows', 'Sombras'), w('What is almost black, more hidden or easier to see.', 'Lo que es casi negro, más escondido o más fácil de ver.'), 0, 0, -100, 100, 5, percent),
+    slide('hadesmapshoulder', w('Highlights', 'Luces'), w('The light just under the maximum. The maximum does not move.', 'La luz que queda justo por debajo del máximo. El máximo no se mueve.'), 0, 0, -100, 100, 5, percent),
+    slide('hadesmapstart', w('Where the highlights start to be compressed', 'Dónde empiezan a comprimirse las luces'), w('Lower: earlier, with more detail left in the highlights and a dimmer picture.', 'Más bajo: antes, con más detalle en las luces y una imagen algo más oscura.'), 0, 0, -100, 100, 5, percent),
+    slide('hadesmapcolour', w('Colour of the highlights', 'Color de las luces'), w('Lower: the brightest lights go to white, as film does. Higher: they keep more of their own colour.', 'Más bajo: las luces más fuertes se van al blanco, como en el celuloide. Más alto: conservan más de su color.'), 0, 0, -100, 100, 5, percent),
+    pick('hadescurve', w('Your curve', 'Tu curva'), '', 0, 0, [w('The automatic one', 'La automática')]),
+    pick('hadesscenerise', w('Time to follow a brighter scene', 'Tiempo en seguir una luz mayor'), w('Within a scene of HDR10 that is measured, how long the picture takes to settle when something brighter appears.', 'Dentro de una escena de HDR10 medida, cuánto tarda la imagen en acomodarse cuando aparece algo más brillante.'),
+      0, 0, [['0', w('At once', 'Al momento')], ['500', '0.5 s'], ['1000', '1.0 s'], ['2000', '2.0 s'], ['4000', '4.0 s']]),
+    pick('hadesscenefall', w('Time to follow a dimmer scene', 'Tiempo en seguir una luz menor'), w('How long it takes to open up again when that light goes away within the same scene.', 'Cuánto tarda en volver a abrirse cuando esa luz se va dentro de la misma escena.'),
+      0, 0, [['0', w('Not until the next scene', 'En la escena siguiente')], ['1000', '1.0 s'], ['2000', '2.0 s'], ['4000', '4.0 s'], ['8000', '8.0 s']]),
+    pick('hadesfilmpeak', w('Maximum light of the film', 'Luz máxima de la película'), w('For an HDR10 film whose data say less or more than it has.', 'Para una película HDR10 cuyos datos dicen más o menos de lo que tiene.'), 0, 0,
+      [['0', w('What the film says', 'Lo que dice la película')], ...[600, 1000, 2000, 4000, 10000].map(n => [String(n), `${n} cd/m2`])]),
+    pick('hadesraisedblack', w('A film whose black is grey', 'Película con el negro gris'), w('For a film made with its black too light, where no scene is ever truly dark. Its black is learned over several minutes and many scenes, never from one scene, so a scene in fog stays as it is.',
+      'Para una película hecha con el negro demasiado claro, en la que ninguna escena llega a ser oscura de verdad. Su negro se aprende a lo largo de varios minutos y de muchas escenas, nunca de una sola, así que una escena con niebla se queda como está.'), 0, 0, [w('Leave it as it is', 'Dejarla como está'), w('Learn its black and lower it', 'Aprender su negro y bajarlo')]),
+    slide('hadessaturation', w('Saturation', 'Saturación'), w('How strong the colours of the film are, greys and whites aside: those never change.', 'Cuánta fuerza tienen los colores de la película, sin contar los grises y los blancos, que no cambian nunca.'), 0, 0, -100, 100, 1, percent),
+    slide('hadeshue', w('Hue', 'Tono'), w('It turns all the colours at once: reds towards orange and greens towards blue, or the other way round.', 'Gira todos los colores a la vez: los rojos hacia el naranja y los verdes hacia el azul, o al revés.'), 0, 0, -30, 30, 1, turns),
+    ...names6.flatMap(([k, en, es]) => [slide(`hadessat${k}`, w(`Saturation of the ${en}`, `Saturación de ${es}`), only6, 0, 0, -100, 100, 1, percent),
+      slide(`hadeshue${k}`, w(`Hue of the ${en}`, `Tono de ${es}`), w('It takes that colour towards the ones beside it, and leaves the rest as they are.', 'Lleva ese color hacia los que tiene al lado y deja los demás como están.'), 0, 0, -30, 30, 1, turns)])];
   const category = (id, n, groups) => ({id, n, level: 3, groups: groups.map(([name, ...some]) => ({n: name, s: some}))});
   const dv = category('system.dolbyvision', 'Dolby Vision', [['Dolby Vision', S.native, S.lift, S.brighter, S.curve, S.cm, S.hdr1080],
     [w('HDR on displays without Dolby Vision, and projectors', 'HDR en pantallas sin Dolby Vision, y proyectores'), S.peak]]);
@@ -185,10 +258,12 @@ export function answers(l = 0) {
     {n: w('Old films', 'Películas antiguas'), f: 'sdr', fn: 'SDR', vn: '1920 × 1080', v: {w: 1920, h: 1080}, s: [[S.bands.id, 1, S.bands.n, S.bands.o[1][1]], [S.sharp.id, 20, S.sharp.n, '20 %']]}],
     formats: [['any', w('Any format', 'Cualquier formato')], ['dv', 'Dolby Vision'], ['hdr10', 'HDR10'], ['hlg', 'HLG'], ['sdr', 'SDR']], rates: [23.976, 24, 25, 50, 59.94, 60],
     controls: [own(S.lift, 'try', true, '12'), own(S.brighter, 'profile', true, '1'), own(S.cm, 'normal', true), own(S.curve, 'set', false), own(S.light, 'normal', false),
-      own(S.detail, 'normal', false), own(S.edges, 'normal', false), own(S.bands, 'normal', false), own(S.sharp, 'normal', false)], film: {peak: 1000, w: 3840, h: 2160, r: 23.976, s: false, f: 'dv', dn: 'LG TV SSCR2'}},
+      own(S.detail, 'normal', false), own(S.edges, 'normal', false), own(S.bands, 'normal', false), own(S.sharp, 'normal', false),
+      ...FILM24.map(s => own(s, 'normal', !/scene|filmpeak/.test(s.id)))], film: {peak: 1000, w: 3840, h: 2160, r: 23.976, s: false, f: 'dv', dn: 'LG TV SSCR2'}},
     128: {g: 3, state: 'on', late: 0, out: {t: 'PQ', c: 'BT.2020', peak: 742, p99: 268, avg: 38, high: .4, low: 1.2}, in: {t: 'PQ', c: 'BT.2020', peak: 1000, p99: 300, avg: 44, high: 0, low: 1.2},
-      limit: 800, tvmaps: false, gpu: .11, marks: [0, 1, 10, 100, 203, 400, 1000].map(n => [+pq(n).toFixed(4), String(n)]), top: +pq(800).toFixed(4), ...graphs(),
+      limit: 800, small: [203, .75, 2.5], at: [0, 127.78, 1000, 872.22, 2.3881], tvmaps: false, gpu: .11, marks: [0, 1, 10, 100, 203, 400, 1000].map(n => [+pq(n).toFixed(4), String(n)]), top: +pq(800).toFixed(4), ...graphs(),
       curve: Array.from({length: 33}, (_, i) => 1000 * (i / 32) ** 3).map(n => [n, n < 250 ? n : 250 + 550 * (1 - Math.exp(-(n - 250) / 550 * 1.35)) / (1 - Math.exp(-750 / 550 * 1.35))])},
+    210: byHand(l), 212: {id: 800}, 213: lines(),
     142: {facts, plays: true, edid: '00ffffffffffff001e6d0100010101010122010380a05a780aee91a3544c9926'},
     143: {p: Array.from({length: 78}, (_, i) => [i * 60, 220 + 500 * Math.abs(Math.sin(i / 7)) * (i % 9 ? .6 : 1), 14 + 30 * Math.abs(Math.sin(i / 11)), 1000, 20, i === 40 ? 2 : 0]), d: 7548},
     144: {can: true, on: true, undo: true, place: 'LG TV SSCR2', own: false, others: false, lowered: 3.5, speakers: [{n: 'FL FR', pre: -3.5, bands: [['peak', 82, -4.5, 3.2, true], ['peak', 2100, 2, 1.1, true], ['high', 9000, 1.5, .7, true]],
