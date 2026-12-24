@@ -3,8 +3,8 @@
 # Copyright (C) 2018-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="systemd"
-PKG_VERSION="262.3"
-PKG_SHA256="38de09c2c225ba7c668ba766d5c5453445a9589db4ceb01a38ff8aa9fe7818b2"
+PKG_VERSION="263"
+PKG_SHA256="0749f85aab882f95d0125077682276e4b3553af9e818ac10a8e16844f46c6851"
 PKG_LICENSE="LGPL-2.1-or-later"
 PKG_SITE="http://www.freedesktop.org/wiki/Software/systemd"
 PKG_URL="https://github.com/systemd/systemd/archive/v${PKG_VERSION}.tar.gz"
@@ -94,7 +94,6 @@ PKG_MESON_OPTS_TARGET="--libdir=/usr/lib \
                        -Djournal-storage-default=auto \
                        -Dbashcompletiondir=no \
                        -Dzshcompletiondir=no \
-                       -Dkmod-path=/usr/bin/kmod \
                        -Dmount-path=/usr/bin/mount \
                        -Dumount-path=/usr/bin/umount \
                        -Ddebug-tty=${DEBUG_TTY} \
@@ -104,6 +103,14 @@ PKG_MESON_OPTS_TARGET="--libdir=/usr/lib \
 # itself when it finds libbpf, bpftool and a clang with the BPF target, and the
 # toolchain's clang has that target for the IR decoders of v4l-utils
 PKG_MESON_OPTS_TARGET+=" -Dbpf-framework=disabled"
+
+# the programs written in Rust stay off: meson turns them on by itself when it finds rustc and
+# bindgen, which other packages put in the toolchain
+PKG_MESON_OPTS_TARGET+=" -Drust=disabled"
+
+# the broker that keeps terminal sessions alive (new in 263) stays out: LibreELEC has no terminal
+# sessions of systemd's (no PAM, no machined), so nothing would ever ask it for one
+PKG_MESON_OPTS_TARGET+=" -Dptybroker=disabled"
 
 # libarchive support stays off, as in the builds so far: meson finds libarchive
 # only when it happens to be built (for elfutils) before systemd
@@ -172,8 +179,11 @@ post_makeinstall_target() {
   # adjust systemd-hwdb-update (we have read-only /etc).
   sed '/^ConditionNeedsUpdate=.*$/d' -i ${INSTALL}/usr/lib/systemd/system/systemd-hwdb-update.service
 
-  # remove systemd-creds
+  # remove systemd-creds, and the socket and the service that start it, which are of no use without it
   safe_remove ${INSTALL}/usr/bin/systemd-creds
+  safe_remove ${INSTALL}/usr/lib/systemd/system/*.target.wants/systemd-creds.socket
+  safe_remove ${INSTALL}/usr/lib/systemd/system/systemd-creds.socket
+  safe_remove ${INSTALL}/usr/lib/systemd/system/systemd-creds@.service
   safe_remove ${INSTALL}/usr/lib/tmpfiles.d/credstore.conf
   safe_remove ${INSTALL}/usr/lib/tmpfiles.d/provision.conf
 
