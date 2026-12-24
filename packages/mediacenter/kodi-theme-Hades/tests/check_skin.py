@@ -50,6 +50,118 @@ def hashes(root):
     return paths
 
 
+def check_playback(skin):
+    xml = skin / "xml"
+    osd = ET.parse(xml / "VideoOSD.xml")
+    seek = ET.parse(xml / "DialogSeekBar.xml")
+    pause = ET.parse(xml / "Custom_1109_TopBarOverlay.xml")
+    cues = ET.parse(xml / "VideoOSDBookmarks.xml")
+    parts = ET.parse(xml / "Includes_HadesPlayback.xml")
+    choices = ET.parse(xml / "Includes_SettingsDialog.xml").find(
+        "./include[@name='SettingsDialogStreamSelectionContent']")
+
+    def widget(tree, number):
+        hits = tree.findall(f".//control[@id='{number}']")
+        check(len(hits) == 1, f"one playback control {number}")
+        return hits[0]
+
+    def actions(node, event="onclick"):
+        return [(n.get("condition"), n.text) for n in node.findall(event)]
+
+    def part(name):
+        result = parts.find(f"./include[@name='{name}']")
+        check(result is not None, name)
+        return result
+
+    # Keep the complete stream selector. A shortcut is useful only where the
+    # same choice is possible there, including turning subtitles off.
+    check(widget(osd, 70046).findtext("onclick") ==
+          "SetProperty(settingsdialog_content,streamselection,home)" and
+          actions(widget(osd, 70046))[-1] == (None, "ActivateWindow(1101)"), "stream selector")
+    for button, original, action, available in (
+            (70058, 22105, "DialogSelectAudio", "Integer.IsGreater(VideoPlayer.AudioStreamCount,1)"),
+            (70059, 22106, "DialogSelectSubtitle", "VideoPlayer.HasSubtitles")):
+        shortcut, menu = widget(osd, button), widget(choices, original)
+        check(actions(shortcut) == actions(menu) == [(None, action)], f"direct {action}")
+        check(shortcut.findtext("visible") == menu.findtext("enable") == available,
+              f"availability of {action}")
+        title = shortcut.find("include/param[@name='label']")
+        check(title is not None and title.get("value") == menu.findtext("label"), f"name of {action}")
+    for number, command, guard in (
+            (70049, "ActivateWindow(playerprocessinfo)", None),
+            (70056, "PlayerControl(HadesDVOutput)", "!String.IsEmpty(Player.Process(videodvoutputchoice))"),
+            (70057, "PlayerControl(HadesScopes)", "System.GetBool(videoplayer.hadesscopes)")):
+        node = widget(osd, number)
+        check(actions(node) == [(None, "Dialog.Close(VideoOSD)"), (None, command)] and
+              node.findtext("visible") == guard, command)
+    check(actions(widget(osd, 87), "onright") == [
+        ("!Player.Paused", "StepForward"), ("Player.Paused", "PlayerControl(FrameAdvance(1))")],
+        "seek or advance one frame")
+    left, right = widget(osd, 201), widget(osd, 202)
+    check(int(left.findtext("left")) + int(left.findtext("width")) +
+          int(right.findtext("width")) + int(right.findtext("right")) <= 1920, "transport overlap")
+    icon = part("HadesVideoButton").find("definition")
+    for group in (left, right):
+        for live in (True, False):
+            sizes = []
+            for button in group.findall("control"):
+                visible = [v.text.lower() for v in button.findall("visible")]
+                if live and any("!videoplayer.content(livetv)" in v for v in visible):
+                    continue
+                if not live and any(v.startswith("videoplayer.content(livetv)") for v in visible):
+                    continue
+                sizes.append(int(button.findtext("width", icon.findtext("width"))))
+            occupied = sum(sizes) + (len(sizes) - 1) * int(group.findtext("itemgap"))
+            check(occupied <= int(group.findtext("width")), f"transport capacity {group.get('id')}")
+    # Only the drawn track is transformed. Keep real touch coordinates for
+    # both thumb states and the original full-width time-shift controls.
+    scale = part("HadesVideoRail").find("animation")
+    check((scale.get("center"), scale.get("end"), scale.get("condition")) ==
+          ("auto", "90,100", "Window.IsActive(fullscreenvideo) + !VideoPlayer.Content(LiveTV)"),
+          "video track span")
+    sliders = widget(osd, 6000).findall("control[@type='slider']")
+    check([(s.findtext("action"), s.findtext("info"), s.findtext("left"), s.findtext("width"))
+           for s in sliders] == [("seek", "Player.Progress", "5%", "90%")] * 2 +
+          [("pvr.seek", "PVR.TimeshiftProgressPlayPos", "0", "100%")] * 2, "seek hit areas")
+    # Kodi sends positions to 401 and 403, including a pending seek.
+    for number in (401, 403):
+        check(widget(seek, number).get("type") == "slider", f"position target {number}")
+    for tree in (seek, pause):
+        check(sum(i.text == "HadesVideoRail" for i in tree.iter("include")) == 1,
+              "single video track inset")
+    for tree in (seek, pause, cues):
+        used = {i.get("content", i.text) for i in tree.iter("include")}
+        check({"HadesFilmProgress", "HadesCueMarks"} <= used, "shared playback track")
+    marks = {n.findtext("info"): (int(n.findtext("top")), int(n.findtext("height")))
+             for n in part("HadesCueMarks").findall("control")}
+    check(marks.keys() == {"Player.Bookmarks", "Player.Chapters", "Player.SceneMarkers",
+                           "Player.Editlist", "Player.Cuts"}, "missing cue marks")
+    lanes = [marks["Player." + name] for name in ("Bookmarks", "Chapters", "SceneMarkers")]
+    check(all(y + h <= after for (y, h), (after, _) in zip(lanes, lanes[1:])), "cue overlap")
+    # Chapters and user bookmarks share Kodi's item list and native actions.
+    check(cues.findtext("defaultcontrol") == "2" and
+          widget(cues, 4).findtext("visible") == "Control.IsEnabled(4)", "bookmark commands")
+    for number, label in ((2, 294), (3, 296), (4, 20406)):
+        button = widget(cues, number)
+        check(button.findtext("label") == f"$LOCALIZE[{label}]" and not actions(button),
+              f"native bookmark action {number}")
+    panel = widget(cues, 11)
+    check(panel.get("type") == "panel" and panel.findtext("orientation") == "horizontal" and
+          panel.find("content") is None, "native chapter list")
+    for number, dest in ((11, 9001), (9001, 11)):
+        check(all(widget(cues, number).findtext(event) == str(dest) for event in ("onup", "ondown")),
+              "chapter navigation")
+    for kind in ("itemlayout", "focusedlayout"):
+        layout = panel.find(kind)
+        check(int(layout.get("width")) * 4 == int(panel.findtext("width")) and
+              int(layout.get("height")) == int(panel.findtext("height")), "four chapter cards")
+        check(layout.find("include").get("content", layout.findtext("include")) == "HadesCueTile",
+              f"chapter content in {kind}")
+    tile = part("HadesCueTile")
+    check([label.text for label in tile.iter("label")] == [
+        "$INFO[ListItem.Label]", "$INFO[ListItem.Label2]"], "chapter name and time")
+
+
 def check_registration(tmp, system, before):
     setting = ET.parse(system / "settings/settings.xml").find(".//setting[@id='lookandfeel.skin']")
     check(setting.findtext("default") == "skin.estuary", "default skin")
@@ -496,6 +608,8 @@ def exercise(tmp, estuary, system, before):
     for theme in (estuary, skin):
         check_subtitle_rows(theme)
     print("OK subtitle status in both skins and both overview layouts")
+    check_playback(skin)
+    print("OK video controls, stream choices, seek positions and chapter cards")
     home = ET.parse(skin / "xml/Home.xml")
     check_titles(home, ET.parse(skin / "xml/Font.xml"))
     check_home(home, ET.parse(skin / "xml/Includes.xml"))
