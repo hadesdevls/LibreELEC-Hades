@@ -1,0 +1,500 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:53:37 +0000
+Subject: [PATCH] [Hades][Addons] Find all that an add-on needs before anything
+ changes
+
+CheckDependencies() went through what an add-on needs and enabled the
+disabled ones on its way. If a later one was not available, or the
+package could not be fetched, the installation failed and add-ons that
+the user had turned off stayed on. It also ran three times for each
+installation, with a query of all repositories for every add-on.
+
+CAddonDependencies only looks. It gives the add-ons to install, each one
+after those that it needs itself, the installed ones that are needed, and
+what is not available. That includes what a dependency that is not
+installed yet needs, which was found out only once the ones before it
+were installed. The rules of CAddonRepos::FindDependency() are the same,
+and so are the versions that are accepted.
+
+An installation now enables what it needs when its own package is
+unpacked, and the log tells which repository each add-on comes from.
+---
+ xbmc/addons/AddonDependencies.cpp | 109 ++++++++++++++++++++++++++
+ xbmc/addons/AddonDependencies.h   |  75 ++++++++++++++++++
+ xbmc/addons/AddonInstaller.cpp    | 125 ++++++++----------------------
+ xbmc/addons/AddonInstaller.h      |  32 --------
+ xbmc/addons/CMakeLists.txt        |   2 +
+ 5 files changed, 218 insertions(+), 125 deletions(-)
+ create mode 100644 xbmc/addons/AddonDependencies.cpp
+ create mode 100644 xbmc/addons/AddonDependencies.h
+
+diff --git a/xbmc/addons/AddonDependencies.cpp b/xbmc/addons/AddonDependencies.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3cdf4a1f4318b8bd459c20dd803a1e20568fc93
+--- /dev/null
++++ b/xbmc/addons/AddonDependencies.cpp
+@@ -0,0 +1,109 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AddonDependencies.h"
++
++#include "ServiceBroker.h"
++#include "addons/AddonManager.h"
++#include "addons/AddonRepos.h"
++#include "addons/AddonVersion.h"
++#include "addons/IAddon.h"
++#include "addons/Repository.h"
++#include "addons/addoninfo/AddonInfo.h"
++#include "addons/addoninfo/AddonType.h"
++#include "utils/log.h"
++
++namespace ADDON
++{
++CAddonDependencies::CAddonDependencies() = default;
++CAddonDependencies::~CAddonDependencies() = default;
++
++bool CAddonDependencies::Find(const AddonPtr& addon, const std::string& repoId)
++{
++  m_new.clear();
++  m_checked.clear();
++  m_toInstall.clear();
++  m_installed.clear();
++  m_unavailable = {};
++
++  m_new.try_emplace(addon->ID(), addon);
++  return FindFor(addon->ID(), addon->GetDependencies(), repoId, false);
++}
++
++bool CAddonDependencies::FindFor(const std::string& addonId,
++                                 const std::vector<DependencyInfo>& dependencies,
++                                 const std::string& repoId,
++                                 bool isInstalled)
++{
++  auto& manager = CServiceBroker::GetAddonMgr();
++
++  for (const auto& dependency : dependencies)
++  {
++    // this installation brings it already, for another one that needs it or because both need each
++    // other
++    if (const auto it = m_new.find(dependency.id); it != m_new.end())
++    {
++      if (!it->second->MeetsVersion(dependency.versionMin, dependency.version))
++        return SetUnavailable(addonId, dependency);
++      continue;
++    }
++
++    // what is installed, and not an instance that runs: that one may be of the version before
++    const AddonInfoPtr installed = manager.GetAddonInfo(dependency.id, AddonType::UNKNOWN);
++    if (installed ? installed->MeetsVersion(dependency.versionMin, dependency.version)
++                  : dependency.optional)
++    {
++      if (installed && m_checked.insert(dependency.id).second)
++      {
++        if (!FindFor(dependency.id, installed->GetDependencies(), installed->Origin(), true))
++          return false;
++        m_installed.emplace_back(dependency.id);
++      }
++      continue;
++    }
++
++    AddonPtr found;
++    if (isInstalled)
++    {
++      // an add-on that is installed already lacks it. It isn't brought with this installation, but
++      // it has to exist
++      if (!manager.FindInstallableById(dependency.id, found) ||
++          !found->MeetsVersion(dependency.versionMin, dependency.version))
++        return SetUnavailable(addonId, dependency);
++      if (m_checked.insert(dependency.id).second &&
++          !FindFor(dependency.id, found->GetDependencies(), found->Origin(), true))
++        return false;
++      continue;
++    }
++
++    if (!m_repos)
++      m_repos = std::make_unique<CAddonRepos>();
++
++    RepositoryPtr repo;
++    if (!m_repos->IsValid() || !m_repos->FindDependency(dependency.id, repoId, found, repo) ||
++        !found->MeetsVersion(dependency.versionMin, dependency.version))
++      return SetUnavailable(addonId, dependency);
++
++    m_new.try_emplace(dependency.id, found);
++    if (!FindFor(dependency.id, found->GetDependencies(), found->Origin(), false))
++      return false;
++
++    m_toInstall.emplace_back(std::move(found), std::move(repo));
++  }
++  return true;
++}
++
++bool CAddonDependencies::SetUnavailable(const std::string& addonId,
++                                        const DependencyInfo& dependency)
++{
++  CLog::Log(LOGERROR, "Add-on '{}' needs '{}' version {}, which is not available", addonId,
++            dependency.id, dependency.version.asString());
++  m_unavailable = {dependency.id, dependency.version.asString()};
++  return false;
++}
++} // namespace ADDON
+diff --git a/xbmc/addons/AddonDependencies.h b/xbmc/addons/AddonDependencies.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f20b50a23ff69c0fd4aa800151c76b597a0cb89
+--- /dev/null
++++ b/xbmc/addons/AddonDependencies.h
+@@ -0,0 +1,75 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace ADDON
++{
++class CAddonRepos;
++class CRepository;
++class IAddon;
++struct DependencyInfo;
++
++/*!
++ * \brief Finds all that an add-on needs, and changes nothing.
++ *
++ * Add-ons that are missing or too old are looked for where CAddonRepos::FindDependency() allows it:
++ * in the official repositories, and in the one of the add-on that needs them. What those need is
++ * found as well, so an installation knows before its first change whether it can be completed.
++ */
++class CAddonDependencies
++{
++public:
++  using AddonPtr = std::shared_ptr<IAddon>;
++  using RepositoryPtr = std::shared_ptr<CRepository>;
++
++  CAddonDependencies();
++  ~CAddonDependencies();
++
++  /*!
++   * \brief Find what an add-on needs
++   * \param addon the add-on that is going to be installed
++   * \param repoId the repository it comes from, empty if none
++   * \return false if something is not available, see GetUnavailable()
++   */
++  bool Find(const AddonPtr& addon, const std::string& repoId);
++
++  /*! \brief The add-ons to install or update, each one after those that it needs itself */
++  const std::vector<std::pair<AddonPtr, RepositoryPtr>>& GetToInstall() const
++  {
++    return m_toInstall;
++  }
++
++  /*! \brief The installed add-ons that are needed, each one after those that it needs itself */
++  const std::vector<std::string>& GetInstalled() const { return m_installed; }
++
++  /*! \brief ID and version of what is not available, after a failed Find() */
++  const std::pair<std::string, std::string>& GetUnavailable() const { return m_unavailable; }
++
++private:
++  bool FindFor(const std::string& addonId,
++               const std::vector<DependencyInfo>& dependencies,
++               const std::string& repoId,
++               bool isInstalled);
++  bool SetUnavailable(const std::string& addonId, const DependencyInfo& dependency);
++
++  std::unique_ptr<CAddonRepos> m_repos; // reads the content of all repositories: only if needed
++  std::map<std::string, AddonPtr, std::less<>> m_new; // the add-on itself and m_toInstall
++  std::set<std::string, std::less<>> m_checked;
++  std::vector<std::pair<AddonPtr, RepositoryPtr>> m_toInstall;
++  std::vector<std::string> m_installed;
++  std::pair<std::string, std::string> m_unavailable;
++};
++} // namespace ADDON
+diff --git a/xbmc/addons/AddonInstaller.cpp b/xbmc/addons/AddonInstaller.cpp
+index 20c4cda3ab38c9ff9850416d1c601ff9135e3e88..19b7820a09b2fd1cd526ee16b69e80838a492ac2 100644
+--- a/xbmc/addons/AddonInstaller.cpp
++++ b/xbmc/addons/AddonInstaller.cpp
+@@ -15,6 +15,7 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
++#include "addons/AddonDependencies.h"
+ #include "addons/AddonManager.h"
+ #include "addons/AddonRepos.h"
+ #include "addons/PackageCacheMark.h"
+@@ -104,9 +105,12 @@ public:
+ private:
+   void OnPreInstall();
+   void OnPostInstall();
+-  bool InstallDependencies(const ADDON::RepositoryPtr& repo);
++  bool InstallDependencies();
+   bool DownloadPackage(const std::string& path, const std::string& dest);
+ 
++  /*! \brief The repository that what this add-on needs may come from, besides the official ones */
++  std::string GetParentRepoId() const;
++
+   bool DoFileOperation(FileAction action,
+                        CFileItemList& items,
+                        const std::string& file,
+@@ -538,85 +542,6 @@ bool CAddonInstaller::UnInstall(const AddonPtr& addon, bool removeData)
+   return true;
+ }
+ 
+-bool CAddonInstaller::CheckDependencies(const AddonPtr& addon,
+-                                        CAddonDatabase* database /* = nullptr */)
+-{
+-  std::pair<std::string, std::string> failedDep;
+-  return CheckDependencies(addon, failedDep, database);
+-}
+-
+-bool CAddonInstaller::CheckDependencies(const AddonPtr& addon,
+-                                        std::pair<std::string, std::string>& failedDep,
+-                                        CAddonDatabase* database /* = nullptr */)
+-{
+-  std::vector<std::string> preDeps;
+-  preDeps.push_back(addon->ID());
+-  CAddonDatabase localDB;
+-  if (!database)
+-    database = &localDB;
+-
+-  return CheckDependencies(addon, preDeps, *database, failedDep);
+-}
+-
+-bool CAddonInstaller::CheckDependencies(const AddonPtr &addon,
+-                                        std::vector<std::string>& preDeps, CAddonDatabase &database,
+-                                        std::pair<std::string, std::string> &failedDep)
+-{
+-  if (addon == nullptr)
+-    return true; // a nullptr addon has no dependencies
+-
+-  for (const auto& it : addon->GetDependencies())
+-  {
+-    const std::string &addonID = it.id;
+-    const CAddonVersion& versionMin = it.versionMin;
+-    const CAddonVersion& version = it.version;
+-    bool optional = it.optional;
+-    AddonPtr dep;
+-    const bool haveInstalledAddon =
+-        CServiceBroker::GetAddonMgr().GetAddon(addonID, dep, OnlyEnabled::CHOICE_NO);
+-    if ((haveInstalledAddon && !dep->MeetsVersion(versionMin, version)) ||
+-        (!haveInstalledAddon && !optional))
+-    {
+-      // we have it but our version isn't good enough, or we don't have it and we need it
+-      if (!CServiceBroker::GetAddonMgr().FindInstallableById(addonID, dep) ||
+-          (dep && !dep->MeetsVersion(versionMin, version)))
+-      {
+-        // we don't have it in a repo, or we have it but the version isn't good enough, so dep isn't satisfied.
+-        CLog::Log(LOGDEBUG, "CAddonInstallJob[{}]: requires {} version {} which is not available",
+-                  addon->ID(), addonID, version.asString());
+-
+-        // fill in the details of the failed dependency
+-        failedDep.first = addonID;
+-        failedDep.second = version.asString();
+-
+-        return false;
+-      }
+-    }
+-
+-    // need to enable the dependency
+-    if (dep && CServiceBroker::GetAddonMgr().IsAddonDisabled(addonID) &&
+-        !CServiceBroker::GetAddonMgr().EnableAddon(addonID))
+-    {
+-      return false;
+-    }
+-
+-    // at this point we have our dep, or the dep is optional (and we don't have it) so check that it's OK as well
+-    //! @todo should we assume that installed deps are OK?
+-    if (dep && std::ranges::find(preDeps, dep->ID()) == preDeps.end())
+-    {
+-      preDeps.push_back(dep->ID());
+-      if (!CheckDependencies(dep, preDeps, database, failedDep))
+-      {
+-        database.Close();
+-        return false;
+-      }
+-    }
+-  }
+-  database.Close();
+-
+-  return true;
+-}
+-
+ bool CAddonInstaller::HasJob(const std::string& ID) const
+ {
+   std::unique_lock lock(m_critSection);
+@@ -696,19 +621,26 @@ bool CAddonInstallJob::DoWork()
+       CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24057), m_addon->Name()));
+   SetProgress(0);
+ 
+-  // check whether all the dependencies are available or not
++  // find all that it needs, before anything is changed
+   SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24058));
+-  std::pair<std::string, std::string> failedDep;
+-  if (!CAddonInstaller::GetInstance().CheckDependencies(m_addon, failedDep))
++  CAddonDependencies dependencies;
++  if (!dependencies.Find(m_addon, GetParentRepoId()))
+   {
++    const auto& [failedId, failedVersion] = dependencies.GetUnavailable();
+     std::string details =
+         StringUtils::Format(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24142),
+-                            failedDep.first, failedDep.second);
++                            failedId, failedVersion);
+     CLog::Log(LOGERROR, "CAddonInstallJob[{}]: {}", m_addon->ID(), details);
+     ReportInstallError(m_addon->ID(), m_addon->ID(), details);
+     return false;
+   }
+ 
++  for (const auto& [addon, repo] : dependencies.GetToInstall())
++    CLog::Log(LOGINFO, "CAddonInstallJob[{}]: needs {} {}, from {} repository {}", m_addon->ID(),
++              addon->ID(), addon->Version().asString(),
++              CAddonRepos::IsOfficialRepo(repo->ID()) ? "the official" : "the third-party",
++              repo->ID());
++
+   std::string installFrom;
+   {
+     // Addons are installed by downloading the .zip package on the server to the local
+@@ -871,7 +803,7 @@ bool CAddonInstallJob::DoWork()
+   m_currentType = CAddonInstallJob::TYPE_INSTALL;
+ 
+   // Resolve dependencies and unpack before taking a running add-on offline.
+-  if (!InstallDependencies(m_repo))
++  if (!InstallDependencies())
+     return false;
+ 
+   CFilesystemInstaller files;
+@@ -885,6 +817,12 @@ bool CAddonInstallJob::DoWork()
+     return false;
+ 
+   auto& manager = CServiceBroker::GetAddonMgr();
++  for (const auto& needed : dependencies.GetInstalled())
++  {
++    if (manager.IsAddonDisabled(needed))
++      manager.EnableAddon(needed);
++  }
++
+   const std::string id = m_addon->ID();
+   ADDON::OnPreInstall(m_addon);
+ 
+@@ -1070,6 +1008,12 @@ bool CAddonInstallJob::DoWork()
+   return true;
+ }
+ 
++std::string CAddonInstallJob::GetParentRepoId() const
++{
++  // the origin is empty at least if an add-on is installed for the first time
++  return m_addon->Origin().empty() && m_repo ? m_repo->ID() : m_addon->Origin();
++}
++
+ bool CAddonInstallJob::DownloadPackage(const std::string &path, const std::string &dest)
+ {
+   if (ShouldCancel(0, 1))
+@@ -1120,7 +1064,7 @@ bool CAddonInstallJob::DoFileOperation(FileAction action, CFileItemList &items,
+   return result;
+ }
+ 
+-bool CAddonInstallJob::InstallDependencies(const RepositoryPtr& repo)
++bool CAddonInstallJob::InstallDependencies()
+ {
+   const auto& deps = m_addon->GetDependencies();
+ 
+@@ -1197,13 +1141,8 @@ bool CAddonInstallJob::InstallDependencies(const RepositoryPtr& repo)
+           RepositoryPtr repoForDep;
+           AddonPtr dependencyToInstall;
+ 
+-          // origin of m_addon is empty at least if an addon is installed for the first time
+-          // we need to override "parentRepoId" if the passed in repo is valid.
+-
+-          const std::string& parentRepoId =
+-              m_addon->Origin().empty() && repo ? repo->ID() : m_addon->Origin();
+-
+-          if (!addonRepos.FindDependency(addonID, parentRepoId, dependencyToInstall, repoForDep))
++          if (!addonRepos.FindDependency(addonID, GetParentRepoId(), dependencyToInstall,
++                                         repoForDep))
+           {
+             CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to find dependency {}", m_addon->ID(),
+                       addonID);
+diff --git a/xbmc/addons/AddonInstaller.h b/xbmc/addons/AddonInstaller.h
+index 0c539f76460724008a224dd6a7a650e59db2b4e8..ba7ee5ae3a543c0e483c400f54c29a2e175c8f3a 100644
+--- a/xbmc/addons/AddonInstaller.h
++++ b/xbmc/addons/AddonInstaller.h
+@@ -153,27 +153,6 @@ public:
+   /*! Uninstall an addon, remove addon data if requested */
+   bool UnInstall(const ADDON::AddonPtr& addon, bool removeData);
+ 
+-  /*! \brief Check whether dependencies of an addon exist or are installable.
+-  Iterates through the addon's dependencies, checking they're installed or installable.
+-  Each dependency must also satisfies CheckDependencies in turn.
+-  \param addon the addon to check
+-  \param database the database instance to update. Defaults to NULL.
+-  \return true if dependencies are available, false otherwise.
+-  */
+-  bool CheckDependencies(const ADDON::AddonPtr& addon, CAddonDatabase* database = nullptr);
+-
+-  /*! \brief Check whether dependencies of an addon exist or are installable.
+-   Iterates through the addon's dependencies, checking they're installed or installable.
+-   Each dependency must also satisfies CheckDependencies in turn.
+-   \param addon the addon to check
+-   \param failedDep Dependency addon that isn't available
+-   \param database the database instance to update. Defaults to NULL.
+-   \return true if dependencies are available, false otherwise.
+-   */
+-  bool CheckDependencies(const ADDON::AddonPtr& addon,
+-                         std::pair<std::string, std::string>& failedDep,
+-                         CAddonDatabase* database = nullptr);
+-
+   /*! \brief Check if an installation job for a given add-on is already queued up
+    *  \param ID The ID of the add-on
+    *  \return true if a job exists, false otherwise
+@@ -222,17 +201,6 @@ private:
+                  DependencyJob dependsInstall,
+                  AllowCheckForUpdates allowCheckForUpdates);
+ 
+-  /*! \brief Check whether dependencies of an addon exist or are installable.
+-   Iterates through the addon's dependencies, checking they're installed or installable.
+-   Each dependency must also satisfies CheckDependencies in turn.
+-   \param addon the addon to check
+-   \param preDeps previous dependencies encountered during recursion. aids in avoiding infinite recursion
+-   \param database database instance to update
+-   \param failedDep Dependency addon that isn't available
+-   \return true if dependencies are available, false otherwise.
+-   */
+-  bool CheckDependencies(const ADDON::AddonPtr &addon, std::vector<std::string>& preDeps, CAddonDatabase &database, std::pair<std::string, std::string> &failedDep);
+-
+   mutable CCriticalSection m_critSection;
+   JobMap m_downloadJobs;
+   CEvent m_idle;
+diff --git a/xbmc/addons/CMakeLists.txt b/xbmc/addons/CMakeLists.txt
+index 1437f679e48296ba6ea4974fe53f75535b36142a..bf74ef990764261de3b5c91b13252439881d224a 100644
+--- a/xbmc/addons/CMakeLists.txt
++++ b/xbmc/addons/CMakeLists.txt
+@@ -2,6 +2,7 @@ set(SOURCES Addon.cpp
+             AddonBuilder.cpp
+             BinaryAddonCache.cpp
+             AddonDatabase.cpp
++            AddonDependencies.cpp
+             AddonInstaller.cpp
+             AddonManager.cpp
+             AddonRepos.cpp
+@@ -39,6 +40,7 @@ set(HEADERS Addon.h
+             AddonRepoInfo.h
+             BinaryAddonCache.h
+             AddonDatabase.h
++            AddonDependencies.h
+             AddonInstaller.h
+             AddonManager.h
+             AddonProvider.h
