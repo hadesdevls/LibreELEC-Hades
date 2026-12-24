@@ -465,7 +465,7 @@ Right.wav
 1.0
 ```
 
-The first line has the sample rate, how many channels come in, how many go out, and a code for the speakers: 3 for stereo, 3F for 5.1 and 63F for 7.1. The two lines of zeros are the delay in milliseconds of each channel, before and after the filters, with one number for each channel. Then come four lines for each filter: its file, the channel of that file (0 is the first), the speaker whose sound goes in, and the speaker that it goes to. The speakers count from 0: front left, front right, center, subwoofer, back left, back right, side left, side right. The `.0` means all of it, and `1.5` would be half of the front right. If your filters have delays of their own, leave the zeros.
+The first line has the sample rate, how many channels come in, how many go out, and a code for the speakers: 3 for stereo, 3F for 5.1 and 63F for 7.1 (old files may have FF, which works too). The two lines of zeros are the delay in milliseconds of each channel, before and after the filters, with one number for each channel. Then come four lines for each filter: its file, the channel of that file (0 is the first), the speaker whose sound goes in, and the speaker that it goes to. The speakers count from 0: front left, front right, center, subwoofer, back left, back right, side left, side right. The `.0` means all of it, and `1.5` would be half of the front right. If your filters have delays of their own, leave the zeros.
 
 I tested this with filters that I made myself, on a simulated output. Files exported by REW and Convolver, and real speakers, have not been tried yet.
 
