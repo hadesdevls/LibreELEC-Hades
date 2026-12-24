@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 19 Dec 2026 15:00:28 +0000
+Subject: [PATCH] [VideoPlayer] Seek external audio files only where the video
+ goes.
+
+CDemuxMultiSource::SeekTime() went on reading only from the files that
+seeked. When the video's file can't be seeked in, as one in an archive
+that vfs.libarchive opens, only the external audio files were left,
+and once they ended nothing was read while the input wasn't at its
+end: resuming such a movie stayed in caching for good. A seek before
+the start hung the same way, as each file goes to its start but
+reports a failure.
+
+Demuxers now tell whether SeekTime() can succeed at all: the FFmpeg
+demuxer by the test it makes before seeking, and the multi-source one
+by its video's. Where it can't, no file moves. A time before the start
+is taken as the start.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 1706706067bfdd8f23bbeb650b22f97e63481785)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h |  3 +++
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  8 ++++++-
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |  1 +
+ .../DVDDemuxers/DemuxMultiSource.cpp          | 22 +++++++++++++++++++
+ .../DVDDemuxers/DemuxMultiSource.h            |  1 +
+ 5 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+index e58bbf9290d6859f4d8339a6861f4718015e8609..78ef44019e1e1fc64a453516ef9090563074c39f 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+@@ -319,6 +319,9 @@ public:
+    */
+   virtual bool SeekTime(double time, bool backwards = false, double* startpts = nullptr) = 0;
+ 
++  // False where SeekTime() can't succeed at all
++  virtual bool CanSeek() { return true; }
++
+   /*
+    * Seek to a specified chapter.
+    * startpts can be updated to the point where display should start
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index bf1b02d8fd99e0cb72988c73e9cb0902e0434472..f2b4cb89e849ddfa9864a1d94e104d4bde438db9 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -3373,6 +3373,12 @@ void CDVDDemuxFFmpeg::FlushInputSeek()
+ #endif
+ }
+ 
++bool CDVDDemuxFFmpeg::CanSeek()
++{
++  return m_pInput && (m_pInput->GetIPosTime() || m_pInput->Seek(0, DVDSTREAM_SEEK_POSSIBLE) ||
++                      m_pInput->IsStreamType(DVDSTREAM_TYPE_FFMPEG));
++}
++
+ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
+ {
+   bool hitEnd = false;
+@@ -3407,7 +3413,7 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
+     return true;
+   }
+ 
+-  if (!m_pInput->Seek(0, DVDSTREAM_SEEK_POSSIBLE) && !m_pInput->IsStreamType(DVDSTREAM_TYPE_FFMPEG))
++  if (!CanSeek())
+   {
+     CLog::Log(LOGDEBUG, "{} - input stream reports it is not seekable", __FUNCTION__);
+     return false;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index e3a40df8ad41e4aaa2b9e5ce9e0b031eb48acddc..516f9ecf3d08cffc4b9f1004677e69429664cf33 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -119,6 +119,7 @@ public:
+   DemuxPacket* ReadInternal(bool keep);
+ 
+   bool SeekTime(double time, bool backwards = false, double* startpts = NULL) override;
++  bool CanSeek() override;
+   bool SeekByte(int64_t pos);
+   //! Hades: a seek in time within the bytes [first, end) of the file (end -1: to its end), for a file whose
+   //! times start again (KODI::VIDEOPLAYER::TIMELINE_MAP); the time is the demuxer's, as SeekTime()
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
+index a5ae309090d531054d4476a534067d1bc7f86cb4..f5b608b73f9f61c788b84eaaf3c477d638f778ee 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
+@@ -15,6 +15,7 @@
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ 
+ CDemuxMultiSource::CDemuxMultiSource() = default;
+ 
+@@ -180,6 +181,16 @@ DemuxPacket* CDemuxMultiSource::Read()
+ 
+ bool CDemuxMultiSource::SeekTime(double time, bool backwards, double* startpts)
+ {
++  // The other files follow the video's: where it can't be seeked in, none of them moves
++  if (!CanSeek())
++  {
++    CLog::Log(LOGDEBUG, "{} - the main demuxer can't seek to: {:f}", __FUNCTION__, time);
++    return false;
++  }
++
++  // Before the start each file would go to it but report a failure, and none be read on
++  time = std::max(time, 0.0);
++
+   m_readOrder.Clear();
+   bool ret = false;
+   for (auto& iter : m_demuxerMap)
+@@ -198,6 +209,17 @@ bool CDemuxMultiSource::SeekTime(double time, bool backwards, double* startpts)
+   return ret;
+ }
+ 
++bool CDemuxMultiSource::CanSeek()
++{
++  // Open() drops the inputs it gets no demuxer for, so the video's has one
++  for (const auto& [demuxer, input] : m_DemuxerToInputStreamMap)
++  {
++    if (input == m_pInput->m_InputStreams.front())
++      return demuxer->CanSeek();
++  }
++  return false;
++}
++
+ void CDemuxMultiSource::SetMissingStreamDetails(const DemuxPtr& demuxer)
+ {
+   std::string baseFileName = m_pInput->GetFileName();
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
+index b46e46f14cac46c4ae7984601a1de62dd7f1e665..7f0cd6bfe22f6e04eeddf4d4ea171790282cf4b9 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
+@@ -40,6 +40,7 @@ public:
+   DemuxPacket* Read() override;
+   bool Reset() override;
+   bool SeekTime(double time, bool backwards = false, double* startpts = NULL) override;
++  bool CanSeek() override;
+ 
+ protected:
+   CDemuxStream* GetStream(int iStreamId) const override { return nullptr; }
