@@ -106,6 +106,8 @@ NFSF = 'xbmc/filesystem/NFSFile.cpp'
 NFSL = 'xbmc/filesystem/NFSLinkPaths.cpp'
 
 
+UPNPP = 'xbmc/network/upnp/UPnPPlayer.cpp'
+UPNPC = 'xbmc/network/upnp/UPnPPlayerController.h'
 MUTANTS = [
     # ---- a 3D video and the Dolby Vision bridge (Stereo3DVideo.h and its callers)
     # (Hades: only the pictures whose base layer is no picture by itself: 3D in Automatic would be tone mapped by Kodi's
@@ -9608,6 +9610,23 @@ MUTANTS += [
                                               ('  return known > 0 && known >= Known(own);', '  return known >= 0;')], {'nfs': 6}),
     m('nfs-links-as-well-known', NFSL, [('known >= Known(own)', 'known > Known(own)')], {'nfs': 1}),
     m('nfs-links-not-asked', NFSL, [('  if (!m_video)\n    return true;', '  if (!m_video)\n    return false;')], {'nfs': 1}),
+    # (2.1) a UPnP renderer, and the playlists folder
+    m('upnp-one-action-before', UPNPC, [('    m_actions.push_back(std::make_unique<CAction>(*this));',
+                                         '    if (m_actions.empty())\n      m_actions.push_back(std::make_unique<CAction>(*this));')], {'upnp': 2}),
+    m('upnp-stop-each-time-before', UPNPP, [('m_stopremote.exchange(false)', 'm_stopremote')], {'upnp': 3}),
+    m('upnp-no-deadline-before', 'xbmc/dialogs/GUIDialogBusy.cpp', [('    else if (timeout)\n', '    else if (false)\n')], {'upnp': 2}),
+    m('upnp-nothing-queued-before', UPNPP, [('        FollowQueue();\n', '')], {'upnp': 5}),
+    m('upnp-refused-is-lost-before', UPNPP, [
+        ('could not send the file to the renderer", file.GetPath());\n    return true;',
+         'could not send the file to the renderer", file.GetPath());\n    return false;')], {'upnp': 1}),
+    m('upnp-same-song-queued', UPNPP, [('    if (uri == m_trackUri)\n      return true;\n', '')], {'upnp': 1}),
+    m('upnp-folder-by-default-before', 'xbmc/Util.cpp', [
+        ('  return std::ranges::any_of(PlaylistsFoldersOf(section), isUnder);',
+         '  return isUnder(section == KODI::MEDIA::MediaSection::MUSIC ? "special://profile/playlists/music/"\n'
+         '                                                             : "special://profile/playlists/video/");')], {'upnp': 2}),
+    m('upnp-no-folder-set', 'xbmc/Util.cpp', [('          .empty())\n    return false;', '          .empty() && false)\n    return false;')],
+      {'upnp': 1}),
+    m('upnp-folder-without-slash', 'xbmc/Util.cpp', [('  URIUtils::AddSlashAtEnd(child);\n', '')], {'upnp': 1}),
 ]
 
 # ---- the playback page of the player information (playpage/)

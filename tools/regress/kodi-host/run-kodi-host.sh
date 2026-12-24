@@ -486,6 +486,9 @@
 #             (viewing/hwmon_test.cpp, with the hwmon devices of a desktop PC in a folder), the wait for a slow display
 #             (viewing/display_wait_test.cpp) and the badges of a video that starts (viewing/start_badges_test.cpp),
 #             how each one is wired in the source, with their mutants
+#   upnp      (2.1) Kodi's player on a UPnP renderer (upnp/renderer_test.cpp) with its Neptune and Platinum, against a
+#             renderer made here: replies that are late or never come, one stop, the deadline, the next song queued; and
+#             the playlists folder that its server and the remote access look for
 #   nfs       (2.1) Kodi's NFS client with the libnfs of the image, over an NFSv3 server made here (nfs/nfs_test.cpp): its
 #             reads ahead, its connections, a server that takes one, and the links of a folder in the libraries
 #   compare   (2.1) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
@@ -4714,6 +4717,44 @@ stage_nfs() {
   mutants_clean
 }
 STAGES="$STAGES nfs"
+
+# (2.1) Kodi's player on a UPnP renderer (UPnPPlayer.cpp, UPnPPlayerController.h) and the waits of the busy dialog
+# (GUIDialogBusy.cpp), with the Neptune and Platinum of the tree but its controller, which is a renderer in
+# upnp/renderer_test.cpp: an action that is answered late or never, one stop, its deadline, and the next song queued,
+# followed, refused or not sent. And the playlists folder (Util.cpp) where the user moved it. The mutants: one action for
+# all, a stop from each way out, no deadline without a dialog, nothing queued, a song lost with the renderer that refuses
+# it, and the folder looked for where it is by default, or with none set
+upnp_host() { # (no mutant changes it)
+  local a
+  a=$RG_SHARED/upnp-$(rg_treesum "$KT/lib/libUPnP" | cut -c1-12).a
+  rg_locked "$(basename "$a")" bash -c '[ -f "$3" ] || "$1/upnp/renderer_build.sh" lib "$2" "$3" "$4"' _ "$H" "$KT" "$a" "$RG_JOBS" >&2 &&
+    echo "$a"
+}
+eval "build_before_upnp() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    upnp) mkdir -p "$3" && { P=$(upnp_host) && UPNP=$KT/lib/libUPnP "$H/upnp/renderer_build.sh" test "$2" "$3" "$P" $CXX ${WERR:-} $SAN; } \
+            > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_upnp "$@" ;;
+  esac
+}
+eval "run_before_upnp() $(declare -f run | tail -n +2)"
+run() { # (Neptune frees its strings as another size: its own way since ever)
+  case $1 in
+    upnp) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}new_delete_type_mismatch=0" timeout 120 "$3/t" ;;
+    *) run_before_upnp "$@" ;;
+  esac
+}
+eval "pass_re_before_upnp() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in upnp) echo '^ALL PASSED: 33 of 33$' ;; *) pass_re_before_upnp "$@" ;; esac; }
+eval "fail_re_before_upnp() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in upnp) echo '^FAIL: ' ;; *) fail_re_before_upnp "$@" ;; esac; }
+stage_upnp() {
+  check upnp
+  mutants upnp
+  mutants_clean
+}
+STAGES="$STAGES upnp"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"
