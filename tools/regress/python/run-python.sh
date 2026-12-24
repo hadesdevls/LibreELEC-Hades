@@ -93,6 +93,29 @@ kodi_mutant() {
     $RG_PY "$HERE/kodi_delay_src.py" "$KM/settings.xml" "$KM/Settings.h" "$KM/PythonInvoker.cpp"
 }
 
+# Match the check that each control removes, including the network mode.
+lookup_rejection() {
+  local log=$1 rule
+  case $2 in
+    no-delay) rule='IPv6 off, no AAAA answer: getaddrinfo\(\) gives the IPv4 address at once' ;;
+    ipv4-first) rule='IPv6 off, both answered: the same answer as before' ;;
+    delay-ignored) rule='IPv6 off, no AAAA answer, the delay 0: as before' ;;
+    route-ignored) rule='IPv6 only, no route to IPv4, AAAA 300 ms after A: both families after 300 ms' ;;
+    kodi-wrong-module) rule='\.\.\. the socket module that the add-on imports afterwards' ;;
+    kodi-not-called) rule='CPythonInvoker::onInitialization\(\): SetResolutionDelay\(0\)' ;;
+    kodi-default-off) rule='network\.hadesaddonlookup: a toggle of System > Internet access' ;;
+    *) echo "FAILED unknown lookup control $2"; return ;;
+  esac
+  if [ "$(rg_exit "$log")" = 1 ]; then
+    rg_fails "$log" 1 '^FAIL' "^FAIL: $rule"
+  else echo "FAILED expected a failed lookup, exit $(rg_exit "$log")"; fi
+}
+lookup_pass() {
+  local n
+  n=$(grep -ac '^ok:' "$1")
+  if [ "$n" -ge "$2" ]; then rg_pass "$1" '^0 failed$'
+  else echo "FAILED only $n checks, expected at least $2"; fi
+}
 stage_lookup() {
   local D=$RG_W/py P L v m mode n plain K
   command -v python3 > /dev/null || { rg_item build FAILED "no python3 on the host (the DNS server)"; return 1; }
@@ -111,7 +134,7 @@ stage_lookup() {
     rg_fresh "$RG_W/ns-$mode"
     L=$RG_W/logs/dns-$mode.log
     rg_log "$L" unshare -rnm bash "$HERE/dns_test.sh" "$P" "$RG_W/ns-$mode" "$mode" "$([ "$mode" = off ] && echo "$plain" || echo -)"
-    v=$(rg_pass "$L" '^0 failed$')
+    case $mode in off) v=$(lookup_pass "$L" 19) ;; on) v=$(lookup_pass "$L" 18) ;; only) v=$(lookup_pass "$L" 4) ;; esac
     rg_item "dns.$mode" "$(rg_say "$v")" "IPv6 $mode, $(grep -a -c '^ok:' "$L") checks: $(rg_rest "$v")"
   done
 
@@ -121,12 +144,12 @@ stage_lookup() {
     rg_fresh "$RG_W/kodi"
     L=$RG_W/logs/kodi-embed.log
     rg_log "$L" kodi_embed "$D/src/hades-kodi-delay" "$K/xbmc/interfaces/python"
-    v=$(rg_pass "$L" '^0 failed$')
+    v=$(lookup_pass "$L" 10)
     rg_item kodi.embed "$(rg_say "$v")" "$(grep -a -c '^ok:' "$L") checks: $(rg_rest "$v")"
     L=$RG_W/logs/kodi-src.log
     rg_log "$L" $RG_PY "$HERE/kodi_delay_src.py" "$K/system/settings/settings.xml" "$K/xbmc/settings/Settings.h" \
       "$K/xbmc/interfaces/python/PythonInvoker.cpp"
-    v=$(rg_pass "$L" '^0 failed$')
+    v=$(lookup_pass "$L" 3)
     rg_item kodi.source "$(rg_say "$v")" "$(grep -a -c '^ok:' "$L") checks: $(rg_rest "$v")"
   else
     rg_item kodi.embed FAILED "no Kodi tree of $REGRESS_KODI_REF (REGRESS_KODI_GIT)"
@@ -139,7 +162,7 @@ stage_lookup() {
     mode=${m#*:} m=${m%%:*}
     L=$RG_W/logs/mutant-$m.log
     rg_log "$L" py_mutant "$m" "$mode"
-    v=$(rg_fails "$L" 1)
+    v=$(lookup_rejection "$L" "${m%%:*}")
     rg_item "mutant.$m" "$(rg_say "$v")" "$(rg_rest "$v")"
   done
   cp "$D/socketmodule.c.orig" "$D/src/Modules/socketmodule.c"
@@ -149,7 +172,7 @@ stage_lookup() {
     for m in kodi-wrong-module:- kodi-not-called:PythonInvoker.cpp kodi-default-off:settings.xml; do
       L=$RG_W/logs/mutant-${m%%:*}.log
       rg_log "$L" kodi_mutant "$K" "${m%%:*}" "${m#*:}"
-      v=$(rg_fails "$L" 1)
+      v=$(lookup_rejection "$L" "${m%%:*}")
       rg_item "mutant.${m%%:*}" "$(rg_say "$v")" "$(rg_rest "$v")"
     done
   fi

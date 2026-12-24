@@ -97,6 +97,25 @@ havi_run() {
   rg_log "$2" timeout 120 "$JRE/bin/java" -Djava.awt.headless=true -cp "$C:$jar" org.havi.ui.HaviBestTest
 }
 
+# Include the final FAILED line in the historical expected count, but
+# also reconcile it with each individual failure and the process status.
+bdj_rejection() {
+  local log=$1 want=$2 total=$3 n
+  # Each additional range adds a probe, and omitting a range removes one.
+  case ${4:-} in
+    unit-range-missing) total=$((total - 1)) ;;
+    unit-range-extra) total=$((total + 1)) ;;
+  esac
+  n=$(grep -acE '^FAIL[: ]' "$log")
+  if [ "$(rg_exit "$log")" = 1 ] && [ "$n" -gt 0 ] && [ "$n" -le "$total" ] &&
+     [ "$(grep -ac '^FAILED:' "$log")" = 1 ] && grep -aFxq "FAILED: $n of $total" "$log"; then
+    rg_fails "$log" "$want" '^FAIL' '^FAIL([: ]|ED:)'
+  else echo "FAILED incomplete BD-J control, exit $(rg_exit "$log")"; fi
+}
+havi_rejection() {
+  [ "$(rg_exit "$1")" = 1 ] && [ "$(rg_san "$1")" = 0 ] && [ "$(grep -ac '^FAIL' "$1")" = 9 ] &&
+    grep -aFxq 'HAVI-BEST 11 checks, 9 failed' "$1"
+}
 stage_havi() {
   local L v the n
   L=$RG_W/logs/tree.log
@@ -126,7 +145,7 @@ stage_havi() {
   L=$RG_W/logs/havi-without.log
   havi_run "$B/without" "$L" > "$RG_W/logs/havi-without.build.log" 2>&1
   n=$(grep -a -c '^FAIL' "$L")
-  [ "$n" = 9 ] && rg_item havi.without PASSED "without $the the test fails, as it must: $n checks" ||
+  havi_rejection "$L" && rg_item havi.without PASSED "without $the the test fails, as it must: $n checks" ||
     rg_item havi.without FAILED "without $the: $n failed checks, not 9"
   rg_rm "$B"
   rg_rm "$JRE"
@@ -194,7 +213,7 @@ stage_imagecache() {
       rg_item imagecache.mut.$name FAILED "not built: $(grep -a -m1 error "$M.build.log" | cut -c1-160)"
     else
       rg_log "$L" timeout 900 "$M/t" "$IC/disc/disc.iso" "$IC/disc/disc"
-      v=$(rg_fails "$L" "$want")
+      v=$(bdj_rejection "$L" "$want" 26)
       rg_item imagecache.mut.$name "$(rg_say "$v")" "$(rg_rest "$v")"
     fi
     rg_rm "$M"
@@ -263,7 +282,7 @@ stage_bdlivenet() {
       rg_item bdlivenet.mut.$name FAILED "NetAddress.java of the mutant not built: $(grep -a -m1 error "$M.javac.log" | cut -c1-160)"
     else
       rg_log "$L" bn_run "$M" "$M/hades-bdj-net@.service" "$([ "$target" = java ] && echo "$M/classes")" "$M/run"
-      v=$(rg_fails "$L" "$want")
+      v=$(bdj_rejection "$L" "$want" 39 "$name")
       rg_item bdlivenet.mut.$name "$(rg_say "$v")" "$(rg_rest "$v")"
     fi
     rg_rm "$M" "$M.apply.log" "$M.javac.log"
