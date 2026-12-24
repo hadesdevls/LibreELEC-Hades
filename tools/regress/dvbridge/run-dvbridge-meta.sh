@@ -971,6 +971,14 @@ cu_build() { # <output> <tree root>
     "$FF/lib/libavutil.a" -lm -lpthread -ldl -lstdc++ || { echo "BUILD FAILED cuts"; return 1; }
 }
 cu_one() { cu_build "$2" "$1" && nice -n 19 "$2" < /dev/null; }
+# And the times that the user gives to the mapping within a scene (speeds_test.c): none, the same bytes; a fall and a
+# rise against their closed form at two rates; a cut at once; the mutants of the test "speeds" in mut_scenes.py.
+sp_build() { # <output> <tree root>
+  gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -I"$2/tools/dvbridge" \
+    -o "$1" "$T/speeds_test.c" "$2/tools/dvbridge/dvbridge_scene_map.c" -lm || { echo "BUILD FAILED speeds"; return 1; }
+}
+sp_one() { sp_build "$2" "$1" && nice -n 19 "$2" < /dev/null; }
+sp_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && sp_build "$2/m-bin" "$2/m" && nice -n 19 "$2/m-bin" < /dev/null; }
 cu_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && cu_build "$2/m-bin" "$2/m" && nice -n 19 "$2/m-bin" < /dev/null; }
 sc_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && sc_build "$2/m-bin" "$2/m" && sc_run "$2/m-bin" "${SC_CASES% hdr10-a:-1*}"; }
 stage_scenes() {
@@ -996,6 +1004,14 @@ stage_scenes() {
   rg_item measured-cuts "$(rg_say "$v")" "$(rg_rest "$v")"
   for m in $(mutants "$SPEC" cuts); do
     rg_log "$RG_W/logs/mut-$m.log" cu_mut "$m" "$O"
+    mitem "mutant-$m" "$RG_W/logs/mut-$m.log" "$(wanted "$SPEC" "$m")"
+  done
+  L=$RG_W/logs/speeds.log
+  rg_log "$L" sp_one "$K" "$O/speeds"
+  v=$(rg_pass "$L" '^SPEEDS: [1-9][0-9]* checks, 0 failed')
+  rg_item scene-times "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(mutants "$SPEC" speeds); do
+    rg_log "$RG_W/logs/mut-$m.log" sp_mut "$m" "$O"
     mitem "mutant-$m" "$RG_W/logs/mut-$m.log" "$(wanted "$SPEC" "$m")"
   done
   rg_rm "$O/m"

@@ -242,7 +242,7 @@ int main(int argc, char **argv)
     struct dvbridge_scene_map s;
     dvbridge_scene_map_reset(&s);
     struct count c_bound = {0}, c_peak = {0}, c_fall = {0}, c_ahead = {0}, c_rise = {0}, c_clip = {0},
-                 c_near[3] = {{0}}, c_avg = {0}, c_cut_ahead = {0};
+                 c_near[3] = {{0}}, c_avg = {0}, c_cut_ahead = {0}, c_own = {0};
     unsigned want_avg = 0, kept = 0, told = 0, told_then = 0;
     unsigned mapped = 0, in_time = 0, rises = 0, ramped = 0, at_peak = 0, nearer[3] = {0}, judged[3] = {0};
     unsigned steps05[3] = {0}, steps1[3] = {0};
@@ -323,6 +323,11 @@ int main(int argc, char **argv)
             if (l1.ahead_cut ? l1.ahead_n >= (unsigned)after : l1.ahead_n != can)
                 note(&c_cut_ahead, i);
         }
+        /* (the brightest of the picture alone, of the number that was handed over: one half-way between two codes
+         * can fall on either side when it becomes a float; none where it was not measured in time) */
+        const unsigned handed = content ? code((float)(f->max / 4095)) : 0;
+        if (l1.own_max_pq != (!measured || !content ? 0 : handed < 2081 ? 2081 : handed))
+            note(&c_own, i);
         own = own > bound ? bound : own;
         if (!present) {
             have_prev = have_before = false;
@@ -449,6 +454,8 @@ int main(int argc, char **argv)
         "ahead of that picture (-1: the count of scenes that kept it)", &c_avg,
         "average: that of the first picture of each scene, held within it, the one before kept where a cut is told "
         "among the pictures measured after that picture");
+    say("own: the brightest of a picture alone not the one reckoned here", &c_own,
+        "own: the brightest of each picture alone, as reckoned here, and none of one that was measured late");
     if (ahead > 0)
         say("cut ahead: told with all the pictures measured after it told as of its scene, or not told with fewer",
             &c_cut_ahead, "cut ahead: told exactly where fewer of the pictures measured after it are told as of its "

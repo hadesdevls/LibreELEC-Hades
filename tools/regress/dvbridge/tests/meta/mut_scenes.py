@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 # Mutants of HDR10 mapped by its own scene (dvbridge_scene_map.c, and the brightest of the scene so far and of the
-# pictures measured ahead that dvbridge_measured.c gives it), for the stage scenes of run-dvbridge-meta.sh: each takes
+# pictures measured ahead that dvbridge_measured.c gives it, and the user's own times), for the stage scenes of run-dvbridge-meta.sh: each takes
 # out one rule of the mapping.
 DIRS = ['tools/dvbridge']
 MUTANTS = [
@@ -48,4 +48,20 @@ MUTANTS = [
      [('    unsigned i = 0;\n    while (i < m->given_n && m->given[i] < at)',
        '    unsigned i = 0;\n    m->given_n = 0;\n    while (i < m->given_n && m->given[i] < at)')],
      'cuts', '-', 'a cut given replaces the one waiting for its picture'),
+    ('scenes-own-of-scene', 'tools/dvbridge/dvbridge_measured.c',
+     [('    m->sent.own_max_pq = alone[1];', '    m->sent.own_max_pq = m->sent.shown_max_pq;')],
+     'scenes', '-', 'the brightest of the scene so far told as that of the picture alone'),
+    ('speeds-by-picture', 'tools/dvbridge/dvbridge_scene_map.c',
+     [('expf(-3.0f * picture->seconds / time)', 'expf(-3.0f / (24.0f * time))')],
+     'speeds', '-', 'a time counted in pictures: at 60 a second, more than twice as fast'),
+    ('speeds-cut-eased', 'tools/dvbridge/dvbridge_scene_map.c',
+     [('    if (!eases || cut)\n', '    if (!eases || (cut && !s->eased))\n')],
+     'speeds', '-', 'a cut eased as a change within a scene'),
+    ('speeds-never-falls', 'tools/dvbridge/dvbridge_scene_map.c',
+     [('(own ? (float)own : s->eased)', '(own ? (float)s->max : s->eased)')],
+     'speeds', '-', 'a time for the fall, towards the brightest of the scene: it never falls'),
+    ('speeds-always-falls', 'tools/dvbridge/dvbridge_scene_map.c',
+     [('        float to = picture->fall > 0.0f && s->max <= was ?', '        float to = s->max <= was ?'),
+      ('        if (to > s->eased || picture->fall > 0.0f)\n', '        if (true)\n')],
+     'speeds', '-', 'a rise with a time makes the mapping fall within a scene too'),
 ]
