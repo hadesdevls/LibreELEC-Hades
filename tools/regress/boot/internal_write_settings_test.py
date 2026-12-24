@@ -209,10 +209,11 @@ def ntfs_reasons():
         if os.pwrite(fd, b'\0\0', volume + 34) != 2:
             raise OSError("incomplete NTFS flags")
         journal = bytearray(1024)
-        for state in ('invalid', 'unknown', 'open', 'closed'):
+        for state in ('invalid', 'unknown', 'windows 8', 'open', 'closed'):
             if state != 'invalid':
                 struct.pack_into('<4sHH', journal, 0, b'RSTR', 48, 3)
-                struct.pack_into('<IIHhh', journal, 16, 1024, 1024, 64, 1, 2 if state == 'unknown' else 1)
+                struct.pack_into('<IIHhh', journal, 16, 1024, 1024, 64,
+                                 *{'unknown': (1, 2), 'windows 8': (0, 2)}.get(state, (1, 1)))
                 struct.pack_into('<H', journal, 64 + 14, 2 if state == 'closed' else 0)
             if os.pwrite(fd, journal, 5120) != len(journal):
                 raise OSError("incomplete NTFS journal")
@@ -232,6 +233,8 @@ for flags in (2, 4, 32, 0x4000, 0x40, 0x80, 0x100, 0x2080):
           f'NTFS: keep 0x{flags:04x} read-only without guessing how Windows shut down')
 check(reasons['invalid'][0] == reasons['unknown'][0] == 'other', 'NTFS: journal status unavailable')
 check(reasons['open'][0] == 'windows' and reasons['closed'] is None, 'NTFS: journal left open vs. closed')
+check(reasons['windows 8'][0] == 'windows', 'NTFS: a journal of version 2.0 is one that Windows did not close '
+      f'({reasons["windows 8"]})')
 
 if fails:
     finish()
