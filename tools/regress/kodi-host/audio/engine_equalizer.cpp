@@ -2,6 +2,7 @@
 // Copyright (C) 2026 LibreELEC Hades
 // The filters that the user chose, in the whole engine: what the device gets each time that it opens
 #include "engine.h"
+#include "cores/AudioEngine/Utils/AEPeqStore.h"
 
 #include <algorithm>
 
@@ -189,6 +190,33 @@ TEST_F(Equalizer, ChangesWhileItPlaysDoNotClick)
   const double step = LargestStep();
   EXPECT_GT(step, 0.0032);
   EXPECT_LT(step, 0.0034);
+}
+
+// After a restart, the engine is a new one and the file with the filters may be gone.
+TEST_F(Equalizer, ARestartPlaysTheSavedFilters)
+{
+  using namespace AE::PEQ;
+  const auto file = TestFile("equalizer.txt");
+  ASSERT_TRUE(SaveChoice(file, {}));
+  ASSERT_NO_FATAL_FAILURE(Apply("Filter: ON LSC Fc 105 Hz Gain 6 dB Q 0.7"));
+  const auto chosen = Engine().Equalizer().Get().choice;
+  ASSERT_TRUE(SaveChoice(file, chosen));
+  ASSERT_NO_FATAL_FAILURE(Play(48000, AE_CH_LAYOUT_2_0, 400));
+  const auto before = Level(48000);
+  Stop();
+  EngineTest::TearDown();
+  EngineTest::SetUp();
+  auto saved = LoadChoice(file);
+  ASSERT_TRUE(saved.choice.filters);
+  EXPECT_DOUBLE_EQ(chosen.filters->loweredDb, saved.choice.filters->loweredDb);
+  auto& control = Engine().Equalizer();
+  ASSERT_TRUE(control.Restore(control.Get().session, std::move(saved.choice)));
+  ASSERT_NO_FATAL_FAILURE(Play(48000, AE_CH_LAYOUT_2_0, 400));
+  const auto after = Level(48000);
+  EXPECT_LT(after.first, 0.3f);
+  EXPECT_NEAR(before.last, after.last, 1.e-4);
+  EXPECT_NEAR(0.5f, after.last, 0.01);
+  EXPECT_TRUE(SaveChoice(file, {}));
 }
 
 // A user who signs out takes the filters along.

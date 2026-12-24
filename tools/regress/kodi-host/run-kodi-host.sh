@@ -592,8 +592,8 @@ cefix_ae_build() (
   local -a objects=() cc sources jobs=()
   local FF=$FF GT=$GT RG_SHARED=$RG_SHARED
   local a=xbmc/cores/AudioEngine/Utils
-  sources=("$a"/test/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor,PeqControl}.cpp
-           "$a"/AE{PeqDesign,PeqImport,PeqProcessor,PeqControl,PackIEC61937,StreamInfo,Util,ChannelInfo}.cpp
+  sources=("$a"/test/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor,PeqControl,PeqStore}.cpp
+           "$a"/AE{PeqDesign,PeqImport,PeqProcessor,PeqControl,PeqStore,PackIEC61937,StreamInfo,Util,ChannelInfo}.cpp
            "$H/cefix/ae_clock.cpp")
   [[ $tree = /* ]] || tree=$PWD/$tree
   [[ $ref = /* ]] || ref=$PWD/$ref
@@ -665,7 +665,7 @@ cefix_ae_cases() {
       for (test in expected) if (passed[test] != 1) bad=1
       exit (bad || total < 80 || summaries != 1)
     }
-  ' report="$1" "$a"/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor,PeqControl}.cpp "$1"
+  ' report="$1" "$a"/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor,PeqControl,PeqStore}.cpp "$1"
 }
 
 # build <test> <tree> <dir>: the test against a tree into <dir> (<dir>/t and <dir>/build.log); WERR=-Werror for the
@@ -2033,7 +2033,7 @@ check_built() {
   elif [ "$t" = steporder ]; then
     v=$(rg_exact_checks "$L" 15 0 "STEP ORDER PASSED (46495 records, 0 failed)")
   elif [ "$t" = skinchoice ]; then
-    v=$(rg_exact_checks "$L" 204 0 "SKIN CHOICE PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 206 0 "SKIN CHOICE PASSED (0 failed)")
   elif [ "$t" = replacement ]; then
     v=$(rg_exact_checks "$L" 64 0 "REPLACEMENT PASSED (0 failed)")
   elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
@@ -2239,7 +2239,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 15 "$want" "STEP ORDER FAILED (46495 records, $want failed)" \
               "$H/window/step_order_expected.tsv" "$name")
       elif [ "$t" = skinchoice ]; then
-        v=$(rg_exact_checks "$D/run.log" 204 "$want" "SKIN CHOICE FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 206 "$want" "SKIN CHOICE FAILED ($want failed)" \
               "$H/window/skin_choice.tsv" "$name")
       elif [ "$t" = replacement ]; then
         v=$(rg_exact_checks "$D/run.log" 64 "$want" "REPLACEMENT FAILED ($want failed)" \

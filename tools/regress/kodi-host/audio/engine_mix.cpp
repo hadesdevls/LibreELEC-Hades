@@ -982,7 +982,9 @@ struct LocalPicker
   bool apply{true};
   std::vector<Action> actions;
   bool offered{false};
-  int loads{0}, reviews{0}, reports{0}, neutral{0}, unusable{0};
+  bool disk{true};
+  Choice saved;
+  int loads{0}, reviews{0}, reports{0}, neutral{0}, unusable{0}, saves{0}, unsaved{0};
 
   explicit LocalPicker(Control& owner) : control(owner) {}
   Control* Engine() const { return present ? &control : nullptr; }
@@ -1002,6 +1004,14 @@ struct LocalPicker
   void Report(const ImportResult&) { ++reports; }
   void Neutral() { ++neutral; }
   void Unusable() { ++unusable; }
+  void NotSaved() { ++unsaved; }
+  bool Save(const Choice& now)
+  {
+    ++saves;
+    if (disk)
+      saved = now;
+    return disk;
+  }
   bool Review(const Filters&, const Control::State&, bool offer)
   {
     ++reviews;
@@ -1037,6 +1047,7 @@ TEST(AudioMix, EqualizerAsksBeforeItApplies)
   EXPECT_EQ(Choice{}, edit(Action::IMPORT));
   EXPECT_EQ(1, ui.reviews);
   EXPECT_FALSE(control.Pending());
+  EXPECT_EQ(0, ui.saves);
   ui.apply = true;
   const auto first = edit(Action::IMPORT);
   EXPECT_TRUE(ui.offered);
@@ -1044,6 +1055,7 @@ TEST(AudioMix, EqualizerAsksBeforeItApplies)
   EXPECT_EQ(ui.contents, first.filters->text);
   EXPECT_DOUBLE_EQ(-6, first.filters->profile.For(AE_CH_FL).preDb);
   EXPECT_DOUBLE_EQ(0, first.filters->profile.For(AE_CH_FR).preDb);
+  EXPECT_EQ(first, ui.saved);
 
   EXPECT_EQ(first, edit(Action::VIEW));
   EXPECT_FALSE(ui.offered);
@@ -1073,6 +1085,16 @@ TEST(AudioMix, EqualizerAsksBeforeItApplies)
             ui.actions);
   EXPECT_EQ(off, edit(Action::UNDO));
   EXPECT_EQ(0, ui.unusable);
+  // Each change is saved once, and what only shows something is not.
+  EXPECT_EQ(off, ui.saved);
+  EXPECT_EQ(6, ui.saves);
+  edit(Action::VIEW);
+  EXPECT_EQ(6, ui.saves);
+  EXPECT_EQ(0, ui.unsaved);
+  ui.disk = false;
+  EXPECT_EQ(first, edit(Action::ENABLE));
+  EXPECT_EQ(1, ui.unsaved);
+  EXPECT_EQ(off, ui.saved);
 
   // The rate of this output cannot carry a filter at 23 kHz.
   auto format = Stereo(AE_FMT_FLOAT);
@@ -1117,7 +1139,7 @@ TEST(AudioMix, EqualizerRejectsLateResults)
       };
       EDITOR::Edit(late);
       EXPECT_EQ(sameEngine ? Choice{} : before, control.Get().choice);
-      EXPECT_EQ(0, late.reports);
+      EXPECT_EQ(0, late.reports + late.saves);
 
       // The same after a file was read, reviewed and accepted.
       ui.interrupt = [&] {
@@ -1128,5 +1150,6 @@ TEST(AudioMix, EqualizerRejectsLateResults)
       EXPECT_EQ(1, ui.reviews);
       EXPECT_EQ(Choice{}, control.Get().choice);
       EXPECT_FALSE(control.Get().previous);
+      EXPECT_EQ(0, ui.saves);
     }
 }
