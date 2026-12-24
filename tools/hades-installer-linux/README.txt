@@ -11,6 +11,8 @@ One Python program (Python 3.8 or newer, nothing else to install) that:
   - removes LibreELEC Hades from a drive (remove);
   - leaves it ready, if you like: the language, the time zone, the name, the Wi-Fi and the shared folders are answered
     here, and LibreELEC Hades does not ask for them on the TV (write --leave-ready);
+  - keeps part of a USB drive as a space for films, if you like (write --films);
+  - moves LibreELEC Hades, with everything it has, to another disk (move);
   - says what you will have on this PC (this-pc), checks a drive (check), copies its settings into a file with a
     password (copy-settings) and the diagnostics that it saved (diagnostics), without writing anything to it;
   - downloads a release from GitHub, checked against its signature before it is kept;
@@ -62,6 +64,17 @@ network, the Wi-Fi and whether it shares its folders (in the window: More option
 that in place in its first start and asks on the TV only for what you left empty. You type the password of the Wi-Fi: the
 program does not read the ones that your system keeps. All of it goes only onto the drive, and LibreELEC Hades deletes it
 once it has used it.
+
+
+A space for films on the same drive
+-----------------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py write LibreELEC-Hades-<version>-Generic.x86_64.img.gz --films 32
+
+keeps 32 GB of the USB drive or the memory card for LibreELEC Hades and what it saves; the rest is one more drive, named
+Films (exFAT), which your system, Windows, Mac and LibreELEC Hades open (in the window: More options, Space for films).
+It takes a drive of 16 GB or more, and it is for a new installation. How the drive is shared out is chosen once: to
+change it, the drive is written again from scratch. Without --films the whole drive is for LibreELEC Hades, as always.
 
 
 Install on a disk inside the PC
@@ -117,6 +130,24 @@ Backup". The file can also be opened with OpenSSL, without any program of LibreE
 page of the project, says how.
 
 
+Move LibreELEC Hades to another disk
+------------------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py move --from <drive> --to <drive>
+
+copies LibreELEC Hades with your settings, your add-ons and their accounts, your library and your space for films to
+another disk: from a USB stick to an SSD, for example, or to a disk inside the PC that your Linux does not use. Turn
+LibreELEC Hades off from its menu first. The disk that it goes to is erased, after the same questions as for write; the
+drive that it comes from is opened only to read, and stays as it is. What is written is read back. The other disk has no
+partitions until the very end: if the power goes, it does not start by halves; run the command again. On a larger disk,
+LibreELEC Hades makes its space larger by itself, the first time that it starts there. With Secure Boot there is nothing
+to accept again on the same PC.
+
+Your accounts and the Secure Boot key are then on both drives. Before you give the old one to somebody, take LibreELEC
+Hades off it ("remove") and format it whole, with the option of your disks program that overwrites what was there:
+neither "remove" nor a quick format does.
+
+
 Get the diagnostics out of a drive
 ----------------------------------
 
@@ -134,9 +165,9 @@ Remove LibreELEC Hades
 
 shows what it deletes and asks you to type REMOVE. From a drive that has LibreELEC Hades alone, everything goes; a
 USB drive becomes a normal one again, with one empty exFAT volume when your system can make it (mkfs.exfat). From a
-disk that has something else, only the two partitions of LibreELEC Hades go, and the rest stays as it is. It does not
-do it on a disk that your Linux is using: start LibreELEC Hades from a USB drive, and its installer takes it off that
-disk.
+disk that has something else, only the two partitions of LibreELEC Hades go, and the rest stays as it is, a space for
+films among it. It does not do it on a disk that your Linux is using: start LibreELEC Hades from a USB drive, and its
+installer takes it off that disk.
 
 
 Forget a drive, or restart into LibreELEC Hades
