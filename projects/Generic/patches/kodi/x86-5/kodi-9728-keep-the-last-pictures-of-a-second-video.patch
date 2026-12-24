@@ -1,0 +1,489 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:29:15 +0000
+Subject: [PATCH] [Hades][Bluray] Keep the last pictures of a second video
+
+A demuxer gives a picture when the next one begins, and its parser waits for
+one more. The window of a commentary ends in the middle of the film, and its
+next picture may be minutes away: its last two were left out.
+
+CTail keeps the last pictures of each secondary video stream from the bytes
+that are read from the disc, and gives those that came after the last one of
+the demuxer, once they are whole. The demuxer and the film know nothing of
+it.
+
+Nothing uses it yet.
+---
+ .../VideoPlayer/DVDInputStreams/BlurayPip.h   |   3 +
+ .../DVDInputStreams/BlurayPipTail.h           | 253 ++++++++++++++++++
+ .../DVDInputStreams/CMakeLists.txt            |   1 +
+ xbmc/cores/VideoPlayer/test/TestDiscPip.cpp   | 145 ++++++++++
+ 4 files changed, 402 insertions(+)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+index f55a3a4394ad98ec268d176eca93a76c436ce4ab..e0964aaecc098c390ec91ced62849ea1cfa5a74d 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+@@ -21,6 +21,8 @@
+  * All times are in the units of the playlist, 1/45000 s.
+  */
+ 
++#include "BlurayPipTail.h"
++
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+@@ -519,6 +521,7 @@ inline std::vector<Offer> Offers(const Item& item, unsigned int chosenAudio)
+ struct State
+ {
+   std::shared_ptr<const Playlist> playlist;
++  std::shared_ptr<const CTail> tail; //!< the last pictures of the streams that come with the film
+   Choice choice;
+   size_t item{0}; //!< the play item that is read
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..988b9cf8317f2556e909b9007eba3d645452289f
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h
+@@ -0,0 +1,253 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file BlurayPipTail.h
++ * \brief Hades: the last pictures of the window of a Blu-ray (CDiscPip), from the bytes of the
++ *        disc.
++ *
++ * The demuxer gives a picture when the next one begins, and its parser waits for one more. For the
++ * film that is right. The window ends in the middle of the film, and its next picture may be
++ * minutes away: its last two arrived with that one, too late to be shown. Here the last pictures of
++ * a secondary video stream are kept as they are read, so that they can be asked for once nothing
++ * else comes. The demuxer and the film know nothing of it.
++ */
++
++#include "threads/CriticalSection.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <span>
++#include <vector>
++
++namespace KODI::BLURAYPIP
++{
++class CTail
++{
++public:
++  //! 4 bytes with the time that it arrives, and 188 of MPEG-TS
++  static constexpr size_t PACKET{192};
++  static constexpr uint16_t FIRST_PID{0x1B00}; //!< the secondary video streams
++  static constexpr uint16_t LAST_PID{0x1B1F};
++
++  struct Picture
++  {
++    std::vector<uint8_t> data;
++    std::optional<int64_t> pts; //!< 1/90000 s, 33 bits
++    std::optional<int64_t> dts;
++  };
++
++  //! What was read from the disc, in its order. A read may end inside a packet
++  void Read(std::span<const uint8_t> data)
++  {
++    if (!m_rest.empty())
++    {
++      const size_t size{std::min(PACKET - m_rest.size(), data.size())};
++      m_rest.insert(m_rest.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(size));
++      data = data.subspan(size);
++      if (m_rest.size() < PACKET)
++        return;
++      ReadPacket(m_rest);
++      m_rest.clear();
++    }
++    for (; data.size() >= PACKET; data = data.subspan(PACKET))
++      ReadPacket(data.first(PACKET));
++    m_rest.assign(data.begin(), data.end());
++  }
++
++  //! The bytes that follow are of another place, where a packet begins
++  void Clear()
++  {
++    m_rest.clear();
++    std::unique_lock lock(m_section);
++    m_streams.clear();
++  }
++
++  /*!
++   * \brief The pictures of a stream that came after one, which is found by its bytes
++   * \param last a packet of the demuxer: one of these pictures, or the two fields of one
++   * \param before the times of that one in the stream
++   * \return those that are whole; none where the last one is not found
++   */
++  std::vector<Picture> After(uint16_t pid, std::span<const uint8_t> last, Picture& before) const
++  {
++    std::vector<Picture> result;
++    std::unique_lock lock(m_section);
++    const auto stream{m_streams.find(pid)};
++    if (stream == m_streams.end() || last.empty())
++      return result;
++    const std::deque<Kept>& kept{stream->second};
++    for (size_t end = kept.size(); end-- > 0;)
++    {
++      const std::optional<size_t> first{Match(kept, end, last)};
++      if (!first)
++        continue;
++      before.pts = kept[*first].picture.pts;
++      before.dts = kept[*first].picture.dts;
++      for (size_t n = end + 1; n < kept.size() && (n + 1 < kept.size() || Whole(kept[n])); ++n)
++        result.push_back(kept[n].picture);
++      break;
++    }
++    return result;
++  }
++
++private:
++  static constexpr size_t MOST{8}; //!< pictures kept of each stream
++  static constexpr size_t MOST_BYTES{4 * 1024 * 1024};
++  //! 0.1 s of the disc's 27 MHz with nothing more of a picture that does not say its length: whole
++  static constexpr uint32_t QUIET{2700000};
++  static constexpr uint32_t ARRIVAL_MASK{0x3FFFFFFF};
++
++  struct Kept
++  {
++    Picture picture;
++    size_t missing{0}; //!< bytes that its packet still says; 0 where it does not say
++    bool bounded{false};
++    bool filled{false}; //!< its last packet was filled up, as the last one of a picture is
++    uint32_t arrival{0};
++  };
++
++  void ReadPacket(std::span<const uint8_t> packet)
++  {
++    if (packet[4] != 0x47)
++      return;
++    const uint16_t pid{static_cast<uint16_t>((packet[5] & 0x1F) << 8 | packet[6])};
++    if (pid >= FIRST_PID && pid <= LAST_PID)
++    {
++      std::unique_lock lock(m_section);
++      Take(m_streams[pid], packet);
++    }
++    m_now = Arrival(packet);
++  }
++
++  static uint32_t Arrival(std::span<const uint8_t> packet)
++  {
++    return (static_cast<uint32_t>(packet[0]) << 24 | static_cast<uint32_t>(packet[1]) << 16 |
++            static_cast<uint32_t>(packet[2]) << 8 | packet[3]) &
++           ARRIVAL_MASK;
++  }
++
++  static int64_t Time(std::span<const uint8_t> at)
++  {
++    return static_cast<int64_t>(at[0] >> 1 & 7) << 30 | static_cast<int64_t>(at[1]) << 22 |
++           static_cast<int64_t>(at[2] >> 1) << 15 | static_cast<int64_t>(at[3]) << 7 | at[4] >> 1;
++  }
++
++  //! Whether a packet has bytes that are there only to fill it
++  static bool Filled(std::span<const uint8_t> packet)
++  {
++    if (!(packet[7] & 0x20))
++      return false;
++    const size_t length{packet[8]};
++    if (length == 0)
++      return true;
++    const uint8_t flags{packet[9]};
++    size_t used{1};
++    used += flags & 0x10 ? 6 : 0; // PCR
++    used += flags & 0x08 ? 6 : 0; // OPCR
++    used += flags & 0x04 ? 1 : 0; // splice_countdown
++    for (const uint8_t part : {uint8_t{0x02}, uint8_t{0x01}}) // private data, the extension
++    {
++      if (flags & part)
++        used += 1 + (9 + used < PACKET ? packet[9 + used] : 0);
++    }
++    return length > used;
++  }
++
++  static void Take(std::deque<Kept>& kept, std::span<const uint8_t> packet)
++  {
++    const uint32_t arrival{Arrival(packet)};
++    const bool begins{(packet[5] & 0x40) != 0};
++    const unsigned int control{packet[7] >> 4 & 3u};
++    size_t from{8};
++    if (control & 2)
++      from += 1 + packet[8];
++    if (!(control & 1) || from >= PACKET)
++      return;
++    std::span<const uint8_t> payload{packet.subspan(from)};
++    if (begins)
++    {
++      if (payload.size() < 9 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 ||
++          payload.size() < 9u + payload[8])
++      {
++        kept.clear();
++        return;
++      }
++      Kept next;
++      const size_t length{static_cast<size_t>(payload[4]) << 8 | payload[5]};
++      const size_t header{payload[8]};
++      next.bounded = length > 3 + header;
++      next.missing = next.bounded ? length - 3 - header : 0;
++      if (payload[7] & 0x80 && header >= 5)
++        next.picture.pts = Time(payload.subspan(9));
++      if (payload[7] & 0x40 && header >= 10)
++        next.picture.dts = Time(payload.subspan(14));
++      kept.push_back(std::move(next));
++      if (kept.size() > MOST)
++        kept.pop_front();
++      payload = payload.subspan(9 + header);
++    }
++    if (kept.empty())
++      return;
++    Kept& last{kept.back()};
++    last.arrival = arrival;
++    last.filled = Filled(packet);
++    if (last.bounded)
++    {
++      payload = payload.first(std::min(payload.size(), last.missing));
++      last.missing -= payload.size();
++    }
++    if (last.picture.data.size() + payload.size() > MOST_BYTES)
++      kept.clear();
++    else
++      last.picture.data.insert(last.picture.data.end(), payload.begin(), payload.end());
++  }
++
++  //! The first of the pictures that are, one after another up to end, these bytes
++  static std::optional<size_t> Match(const std::deque<Kept>& kept,
++                                     size_t end,
++                                     std::span<const uint8_t> bytes)
++  {
++    for (size_t n = end + 1; n-- > 0;)
++    {
++      const std::vector<uint8_t>& data{kept[n].picture.data};
++      if (data.empty() || data.size() > bytes.size() ||
++          !std::equal(data.begin(), data.end(), bytes.end() - static_cast<ptrdiff_t>(data.size())))
++        return std::nullopt;
++      bytes = bytes.first(bytes.size() - data.size());
++      if (bytes.empty())
++        return n;
++    }
++    return std::nullopt;
++  }
++
++  //! Whether the last one that is kept is all there
++  bool Whole(const Kept& kept) const
++  {
++    if (kept.bounded)
++      return kept.missing == 0;
++    if (kept.filled)
++      return true;
++    const uint32_t since{(m_now - kept.arrival) & ARRIVAL_MASK};
++    return since > QUIET && since < ARRIVAL_MASK / 2;
++  }
++
++  std::vector<uint8_t> m_rest; //!< the beginning of a packet, of the read before
++  mutable CCriticalSection m_section;
++  std::map<uint16_t, std::deque<Kept>> m_streams;
++  std::atomic<uint32_t> m_now{0};
++};
++} // namespace KODI::BLURAYPIP
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+index 47652d28ff6355cc145ee92a3892ae2b0739062b..a5504b77d2906fecd931d3d5cc414e96dda63936 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+@@ -14,6 +14,7 @@ set(SOURCES BlurayStateSerializer.cpp
+             InputStreamPVRRecording.cpp)
+ 
+ set(HEADERS BlurayPip.h
++            BlurayPipTail.h
+             BluraySecondaryStreams.h
+             BlurayStateSerializer.h
+             DVDFactoryInputStream.h
+diff --git a/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp b/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
+index 2c2a4ce0aa0ec322365f6ca5280cf7604c97e651..0f41f29e58717f24fffc3085bf16ad367141f9d3 100644
+--- a/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
+@@ -6,6 +6,7 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h"
+ #include "cores/VideoPlayer/DiscPipLevels.h"
+ 
+ #include <algorithm>
+@@ -19,6 +20,7 @@
+ #include <gtest/gtest.h>
+ 
+ using namespace KODI::DISCPIP;
++using KODI::BLURAYPIP::CTail;
+ 
+ namespace
+ {
+@@ -86,6 +88,78 @@ double Peak(const std::vector<double>& samples)
+     peak = std::max(peak, std::abs(sample));
+   return peak;
+ }
++
++//! One packet of 192 bytes
++Bytes Packet(uint16_t pid, bool begins, const Bytes& payload, uint32_t arrival)
++{
++  Bytes b{static_cast<uint8_t>(arrival >> 24),
++          static_cast<uint8_t>(arrival >> 16),
++          static_cast<uint8_t>(arrival >> 8),
++          static_cast<uint8_t>(arrival),
++          0x47,
++          static_cast<uint8_t>((begins ? 0x40 : 0) | pid >> 8),
++          static_cast<uint8_t>(pid)};
++  if (payload.size() == 184)
++    b.push_back(0x10);
++  else
++  {
++    b.push_back(0x30);
++    b.push_back(static_cast<uint8_t>(183 - payload.size()));
++    if (payload.size() < 183)
++    {
++      b.push_back(0);
++      b.resize(b.size() + 182 - payload.size(), 0xFF);
++    }
++  }
++  b.insert(b.end(), payload.begin(), payload.end());
++  EXPECT_EQ(b.size(), 192u);
++  return b;
++}
++
++//! A picture of a stream as a disc has it
++void Give(CTail& tail, uint16_t pid, const Bytes& data, int64_t pts, uint32_t& arrival, bool length)
++{
++  Bytes pes{0,
++            0,
++            1,
++            0xE0,
++            0,
++            0,
++            0x84,
++            0x80,
++            5,
++            static_cast<uint8_t>(0x21 | (pts >> 29 & 0xE)),
++            static_cast<uint8_t>(pts >> 22),
++            static_cast<uint8_t>(pts >> 14 | 1),
++            static_cast<uint8_t>(pts >> 7),
++            static_cast<uint8_t>(pts << 1 | 1)};
++  if (length)
++  {
++    pes[4] = static_cast<uint8_t>((data.size() + 8) >> 8);
++    pes[5] = static_cast<uint8_t>(data.size() + 8);
++  }
++  pes.insert(pes.end(), data.begin(), data.end());
++  for (size_t at = 0; at < pes.size(); at += 184, arrival += 1000)
++  {
++    const size_t size{std::min<size_t>(184, pes.size() - at)};
++    const auto from{pes.begin() + static_cast<std::ptrdiff_t>(at)};
++    // (a read may end inside a packet)
++    const Bytes packet{
++        Packet(pid, at == 0, {from, from + static_cast<std::ptrdiff_t>(size)}, arrival)};
++    const std::span<const uint8_t> bytes{packet};
++    tail.Read(bytes.first(5));
++    tail.Read(bytes.subspan(5, 80));
++    tail.Read(bytes.subspan(85));
++  }
++}
++
++Bytes Picture(uint8_t value, size_t size)
++{
++  Bytes b(size, value);
++  b[0] = b[1] = 0;
++  b[2] = 1;
++  return b;
++}
+ } // unnamed namespace
+ 
+ // ------------------------------------------------------------------------------------- the levels
+@@ -610,3 +684,74 @@ TEST(TestDiscPipMixer, AFrameThatBeginsLoudHasNoStep)
+     EXPECT_GT(mixer.Limited(), 0u);
+   }
+ }
++
++// ------------------------------------------------------------------- the last pictures of a window
++
++TEST(TestBlurayPipTail, ThoseAfterTheLastOne)
++{
++  // the last one says its length; or it does not, and its last packet is filled up; or that has
++  // just the bytes that a packet takes
++  enum class End
++  {
++    LENGTH,
++    FILLED,
++    EXACT
++  };
++  for (const End end : {End::LENGTH, End::FILLED, End::EXACT})
++  {
++    const bool length{end == End::LENGTH};
++    CTail tail;
++    uint32_t arrival{0};
++    std::vector<Bytes> pictures;
++    for (int n = 0; n < 12; ++n)
++    {
++      const size_t size{300 + 100 * static_cast<size_t>(n)};
++      pictures.push_back(
++          Picture(static_cast<uint8_t>(n + 1), end == End::EXACT && n == 11 ? 184 * 5 - 14 : size));
++      Give(tail, 0x1B00, pictures.back(), 90000 + 3754 * n, arrival, length);
++      Give(tail, 0x1B01, Picture(0xEE, 500), 1, arrival, length);
++      Give(tail, 0x1011, Picture(0xDD, 500), 1, arrival, length);
++    }
++    CTail::Picture before;
++    auto after{tail.After(0x1B00, pictures[9], before)};
++    // what may have more to come is whole once there is nothing for a while
++    ASSERT_EQ(after.size(), end == End::EXACT ? 1u : 2u);
++    EXPECT_EQ(before.pts, 90000 + 3754 * 9);
++    EXPECT_EQ(after[0].data, pictures[10]);
++    EXPECT_EQ(after[0].pts, 90000 + 3754 * 10);
++    arrival += 2700000;
++    Give(tail, 0x1011, Picture(0xDD, 500), 1, arrival, length);
++    after = tail.After(0x1B00, pictures[9], before);
++    ASSERT_EQ(after.size(), 2u);
++    EXPECT_EQ(after[1].data, pictures[11]);
++
++    // the two fields of a picture in one packet of the demuxer
++    Bytes both{pictures[8]};
++    both.insert(both.end(), pictures[9].begin(), pictures[9].end());
++    EXPECT_EQ(tail.After(0x1B00, both, before).size(), 2u);
++    EXPECT_EQ(before.pts, 90000 + 3754 * 8);
++
++    EXPECT_TRUE(tail.After(0x1B00, pictures[11], before).empty());
++    EXPECT_TRUE(tail.After(0x1B00, pictures[1], before).empty()); // too long ago
++    EXPECT_TRUE(tail.After(0x1B02, pictures[9], before).empty());
++    EXPECT_TRUE(tail.After(0x1B00, Bytes{}, before).empty());
++    tail.Clear();
++    EXPECT_TRUE(tail.After(0x1B00, pictures[9], before).empty());
++  }
++}
++
++TEST(TestBlurayPipTail, WhatIsNoStream)
++{
++  CTail tail;
++  tail.Read(Bytes(6144, 0x47));
++  tail.Read(Bytes(6144, 0xFF));
++  tail.Read(Bytes(100, 0x47));
++  tail.Clear();
++  Bytes packet{Packet(0x1B00, true, Bytes(184, 0x01), 0)};
++  tail.Read(packet);
++  packet[7] = 0x30; // a field of adaptation longer than the packet
++  packet[8] = 0xFF;
++  tail.Read(packet);
++  CTail::Picture before;
++  EXPECT_TRUE(tail.After(0x1B00, Bytes(184, 0x01), before).empty());
++}
