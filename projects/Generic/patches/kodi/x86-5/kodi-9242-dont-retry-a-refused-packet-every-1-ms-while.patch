@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 1 Nov 2026 12:28:03 +0000
+Subject: [PATCH] VideoPlayer: don't retry a refused packet every 1 ms while
+ paused
+
+While paused, CVideoPlayerVideo::Process() does not take decoder output
+in its timeout branch. If the decoder still held a picture when the
+pause arrived, AddData() kept refusing the next packet and the thread
+retried it every 1 ms for as long as playback stayed paused.
+
+Take one picture from the decoder when it refuses a packet while
+paused. The thread then fills the render queue and waits for a buffer,
+as it already does when the pause finds the queue full.
+
+Fixes #30259
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 959fd9b5ae44cc2dfc40498386e7f039ad08d40b)
+---
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 13a70bc62b8b85c0846f687eb00b4dac856b638a..79be84fb41b4b5a8809af7b3115c155de479885b 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -769,6 +769,12 @@ void CVideoPlayerVideo::Process()
+       {
+         SendMessageBack(pMsg);
+         onlyPrioMsgs = true;
++
++        // the timeout branch does not take decoder output while paused, without this the
++        // packet would be retried every 1 ms
++        if (m_speed == DVD_PLAYSPEED_PAUSE && !m_processInfo.IsFrameAdvance() &&
++            m_syncState == IDVDStreamPlayer::SYNC_INSYNC && m_outputSate != OUTPUT_AGAIN)
++          ProcessDecoderOutput(frametime, pts);
+       }
+     }
+   }
