@@ -39,7 +39,7 @@ export default function tuning(shell) {
   const go = (name, drawn, run) => button({name, icon: drawn, class: 'btn', run});
   node.append(el('h1', {class: 'sr', text: t('tuning')}),
     el('div', {class: 'st-top'}, some.node, el('div', {class: 'st-tools'}, undo.node, hold(true),
-      go(t('projector'), 'bulb', () => shell.open('settings', 'system.projector')),
+      go(t('projector'), 'beam', shell.projector),
       go(t('signal'), 'link', shell.signal), el('button', {type: 'button', class: 'btn', 'aria-keyshortcuts': 'Control+K', on: {click: shell.find}},
         el('span', {text: t('find.setting')}), el('kbd', {text: /Mac/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'})))),
     el('div', {class: 'st-body'},

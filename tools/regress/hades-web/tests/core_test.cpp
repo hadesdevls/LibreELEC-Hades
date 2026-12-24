@@ -570,6 +570,8 @@ static void Settings(const char* table)
       {"videoscreen.hadesprojectoraddress", "an address of the network"},
       {"videoscreen.hadesprojectorpassword", "a password"},
       {"videoscreen.hadesprojectortest", "it says on the TV what came of it"},
+      {"videoscreen.hadesprojectorcontrols", "a dialog of the TV: the page has its own"},
+      {"videoscreen.hadesprojectorkinds", "what the page's own controls write"},
       {"videoscreen.hadeslut3dsdr", "a file"},
       {"videoscreen.hadeslut3dhdr", "a file"},
       {"audiooutput.hadesequalizer", "the page has the equalizer apart (Op::EQUALIZER)"},

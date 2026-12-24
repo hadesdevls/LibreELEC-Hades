@@ -23,6 +23,7 @@ const places = shell => [
   [t('rules'), t('find.rules'), () => shell.open('picture', 'rules'), 3],
   [t('tests'), t('find.tests'), () => shell.open('picture', 'tests'), 3],
   [t('signal'), t('find.signal'), shell.signal, 3],
+  [t('projector'), t('find.projector'), shell.projector, 3],
   [t('lips'), t('find.lips'), () => shell.open('sound'), 3],
   [t('equalizer'), t('find.equalizer'), () => shell.open('sound'), 3],
   [t('speakers'), t('find.speakers'), () => shell.open('sound'), 3],

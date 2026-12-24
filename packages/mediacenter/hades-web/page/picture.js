@@ -18,6 +18,7 @@ function look(shell, node, told) {
   eyes.add(bend, {show: now => set(words, {text: curveWords(now)})});
   const some = chips(shell), first = controls((main, here) => main && here), more = controls((main, here) => !main && here);
   const others = controls((main, here) => !here), bar = saving(() => told.now()), way = el('p', {class: 'lead'}), none = el('div');
+  const beam = row({icon: 'beam', name: t('projector'), help: t('projector.short'), run: shell.projector});
   const open = button({name: '', class: 'btn wide', 'aria-expanded': String(advanced.on()), run: () => {
     advanced.use(!advanced.on());
     show();
@@ -33,7 +34,7 @@ function look(shell, node, told) {
     el('div', {}, view.node, el('div', {class: 'acts'}, hold()), cap(t('look.hold.why')), part(t('profile'), some.node)),
     el('div', {}, part(t('curve.title'), way, bend.node, words), el('section', {}, none, first.node, open, deep),
       el('section', {class: 'group'}, row({icon: 'link', name: t('signal'), help: t('signal.short'), run: shell.signal}).node,
-        row({icon: 'timer', name: t('moments'), help: t('moments.short'), run: shell.moments}).node,
+        beam.node, row({icon: 'timer', name: t('moments'), help: t('moments.short'), run: shell.moments}).node,
         row({icon: 'tune', name: t('look.all'), help: t('look.all.why'), run: () => shell.open('settings')}).node))), bar.node);
   return {told: now => {
     some.set(now);
@@ -50,6 +51,7 @@ function look(shell, node, told) {
     [others.node.previousSibling, others.node.nextSibling].forEach(one => hide(one, others.node.hidden));
   }, update() {
     set(way, {text: route(), hidden: !route()});
+    hide(beam.node, !state.projector?.brand);
     bar.update();
   }};
 }
@@ -134,7 +136,7 @@ function tests(shell, node) {
         run: () => shell.open('settings', 'system.dolbyvision/videoscreen.hadesdvhdr10peak')}).node,
       row({icon: 'picture', name: t('test.lut'), help: t('test.lut.why'), run: () => shell.open('settings', 'system.picturecalibration')}).node,
       row({icon: 'screen', name: t('test.display'), help: t('test.display.why'), run: () => shell.open('settings', 'system.display')}).node,
-      row({icon: 'bulb', name: t('projector'), help: t('projector.why'), run: () => shell.open('settings', 'system.projector')}).node))));
+      row({icon: 'beam', name: t('projector'), help: t('projector.why'), run: shell.projector}).node))));
   return {update() {
     const on = state.pic?.pattern || 0, is = state.now || {};
     for (const r of rows)

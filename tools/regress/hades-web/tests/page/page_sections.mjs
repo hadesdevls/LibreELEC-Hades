@@ -82,7 +82,8 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
   const PANELS = [['film', 'library', '.card'], ['audio', 'now', 'track.audio'], ['subs', 'now', 'track.subs'], ['sleep', 'now', 'sleep'],
     ['power', 'now', 'power.now'], ['own', 'now', 'own.add'], ['_meters', 'picture', 'meters'], ['_rules', 'picture', 'rules'],
     ['rule', 'picture', 'rules', 'rule.add'], ['_tests', 'picture', 'tests'], ['save', 'picture', 'look', 'save'], ['signal', 'picture', 'look', 'signal'],
-    ['moments', 'picture', 'look', 'moments'], ['update', 'pc', 'update'], ['seal', 'pc', 'seal'], ['report', 'pc', 'report.make'], ['log', 'pc', 'log'],
+    ['moments', 'picture', 'look', 'moments'], ['projector', 'picture', 'look', 'projector'],
+    ['update', 'pc', 'update'], ['seal', 'pc', 'seal'], ['report', 'pc', 'report.make'], ['log', 'pc', 'log'],
     ['add', 'pc', 'phone.add'], ['homes', 'pc', 'homes'], ['programs', 'pc', 'programs'], ['power2', 'pc', 'power.all'], ['language', 'pc', 'language'],
     ['_settings', 'pc', 'settings'], ['_dv', 'pc', 'settings', 'Dolby Vision'], ['_subtitles', 'pc', 'settings', 'track.subs'],
     ['pick', 'pc', 'settings', 'Dolby Vision', '[data-id="videoscreen.hadesdvbrighter"] .row'], ['find', 'now', '.sys, .rail .end'],
@@ -710,6 +711,98 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       return pages;
     },
 
+    /** The projector's own controls: what it has, what it does not take, its lens and its power, and what is not there */
+    async projector(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      film(far);
+      const all = await house(far, browser), beam = all[168], change = more => gives(far, '168', {...beam, ...more});
+      const goes = (what, text = '') => ({waits: true, text}), item = (id, v, t) => beam.items.map(i => i.id === id ? {...i, v, t} : i);
+      gives(far, '169', goes());
+      gives(far, '170', goes());
+      await section(page, 'picture');
+      await press(page, 'projector');
+      check(await reads(page, '.facts dd', '1,284 h') && await reads(page, '.facts dd', '4K, 23.98 Hz, 4:2:2, 12 bits, BT.2020, HDR10') && await reads(page, '.facts dd', T['beam.same']),
+        'projector: how it is, and what it receives');
+      check(await page.run(`[...document.querySelectorAll('.cards h3')].filter(h => h.checkVisibility()).length`) === 5, 'projector: its cards');
+      check(!await page.run(`document.querySelector('.cards').innerText.includes('Low latency')`), 'projector: what is for few is not in sight');
+      await does(far, 'projector: its light, its laser and a switch', [['projectorset', 'light', '1'], ['projectorset', 'laser', '200'], ['projectorset', 'black', '0']], async () => {
+        await touch(page, '.cards .seg button:nth-child(3)');
+        await sleep(100);
+        await slide(page, '.cards input[type=range]', 200);
+        await sleep(100);
+        await press(page, 'Deep Black');
+      });
+      // (what is asked for is in sight at once, and goes back if the projector does not take it, which is said)
+      check(await page.run(`document.querySelector('.cards .seg [aria-pressed=true]').textContent`) === 'High', 'projector: what is asked for is in sight');
+      change({last: {n: 1, ok: false, text: 'The projector did not take it.', item: 'light'}});
+      check(await page.until(`document.querySelector('#say.on')?.textContent === 'The projector did not take it.'`) &&
+        await page.until(`document.querySelector('.cards .seg [aria-pressed=true]').textContent === 'Mid'`), 'projector: and what it does not take is said, and is not there');
+      await does(far, 'projector: a picture mode', [['projectorset', 'mode', '03']], async () => {
+        await press(page, 'Picture mode');
+        check(await reads(page, '.opens small', T['beam.refused']), 'projector: a mode that it did not take says so');
+        await press(page, 'Natural');
+      });
+      gives(far, '169', {waits: false, text: 'The projector is warming up.'});
+      await press(page, 'e-shift (more pixels)');
+      check(await page.until(`document.querySelector('#say.on')?.textContent === 'The projector is warming up.'`) &&
+        await page.until(`[...document.querySelectorAll('.cards [role=switch]')].find(s => s.textContent.startsWith('e-shift')).ariaChecked === 'true'`), 'projector: what cannot be asked of it now');
+      await does(far, 'projector: a memory of its lens', [['projectordo', 'memory', '2']], () => press(page, 'beam.memory', {name: '2.40:1'}));
+      check(!await page.run(`document.querySelector('.lens').checkVisibility()`), 'projector: the lens is locked');
+      await does(far, 'projector: with a film on, the lens is asked for twice', [['projectordo', 'unlock', '1']], async () => {
+        await press(page, 'beam.hand');
+        check((await later(far, 200)).every(o => o[0] !== 'projectordo'), 'projector: the lens, not with one press');
+        await press(page, 'beam.hand.yes');
+      });
+      change({lens: 118});
+      check(await page.until(`document.querySelector('.lens').checkVisibility()`), 'projector: and then it can be moved');
+      await does(far, 'projector: a step of the lens for a touch, and many while it is held', o => o.length > 3 && same(o[0], ['projectordo', 'lens', 'up']) &&
+        o.slice(1).every(q => same(q, ['projectordo', 'lens', 'far'])), async () => {
+        await page.tap(`[aria-label="${T['beam.up']}"]`);
+        await sleep(300);
+        const there = await page.at(`[aria-label="${T['beam.far']}"]`);
+        await page.touch('touchStart', [there]);
+        await sleep(900);
+        await page.touch('touchEnd', []);
+      });
+      await sleep(300);
+      check((await later(far, 500)).every(o => o[0] !== 'projectordo'), 'projector: and none once it is let go');
+      await does(far, 'projector: what goes with a kind of film', [['projectorkind', 'hdr10.dynamic', '2'], ['projectorkind', 'hdr10.laser', ''],
+        ['settingto', 'videoscreen.hadesprojectormodehdr10', '15']], async () => {
+        await press(page, 'HDR10');
+        const mine = what => page.run(`(() => { const o = [...document.querySelectorAll('.opens .opener > .row, .opens [role=switch]')].filter(r => r.checkVisibility())
+          .find(r => r.textContent.startsWith(${JSON.stringify(what)})); o?.click(); return !!o; })()`);
+        for (const [what, choice] of [['Dynamic light control', 'High'], ['Laser power', ''], [T['beam.mode'], 'HDR10+']]) {
+          check(await mine(what), `projector: HDR10 has ${what}`);
+          if (choice)
+            check(await page.run(`(() => { const o = [...document.querySelectorAll('.opens .opens [role=radio]')].filter(r => r.checkVisibility())
+              .find(r => r.innerText.trim() === '${choice}'); o?.click(); return !!o; })()`), `projector: and can have ${choice}`);
+          await sleep(100);
+        }
+      });
+      await does(far, 'projector: with Hades', [['settingto', 'videoscreen.hadesprojectorpoweron', 'true']], () => press(page, 'beam.with.on'));
+      await does(far, 'projector: turned off, asked twice', [['projectordo', 'power', '0']], async () => {
+        await touch(page, 'beam.off');
+        check((await later(far, 200)).every(o => o[0] !== 'projectordo'), 'projector: off, not with one press');
+        await press(page, 'beam.off');
+      });
+      // what is in between changes it; and off, without an answer, and none
+      change({out: {...beam.out, r: 6000}});
+      check(await reads(page, '.note', T['beam.differs'], 5000) && await reads(page, '.facts dd', '60 Hz'), 'projector: what gets there is not what goes out');
+      change({power: 'standby', state: 'Off', items: [], in: {}});
+      check(await page.until(`[...document.querySelectorAll('.cards h3')].filter(h => h.checkVisibility()).length === 2`, 5000), 'projector: off, only what it can do');
+      await does(far, 'projector: and on again', [['projectordo', 'power', '1']], () => press(page, 'beam.on'));
+      change({power: '', state: 'It did not answer', problem: true, items: [], in: {}});
+      check(await reads(page, '.note', T['beam.silent'], 5000), 'projector: one that says nothing');
+      far.kodi('comes 168 nothing');
+      check(await reads(page, '.note', T['beam.none'], 5000), 'projector: and none');
+      await page.key('Escape');
+      far.tell('projector', 3, {});
+      await later(far, 200); // (what was asked for until then)
+      check(!await page.run(`[...document.querySelectorAll('main .row')].some(r => r.checkVisibility() && r.textContent.startsWith(${JSON.stringify(T.projector)}))`), 'projector: with none it is not in Picture');
+      check((await later(far, 1500)).every(o => o[0] !== 'projector'), 'projector: closed, nothing is asked of it');
+      return [page];
+    },
+
     /** A file of the page that does not come: it is asked for again; and if it does not either, that is what is said */
     async missing(far, browser) {
       const page = await enters(far, await browser.page(), 3), block = (...urls) => page.ask('Network.setBlockedURLs', {urls});
@@ -764,6 +857,12 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'keys-lost': ['tuning', 'page.js', `e.key.toLowerCase() === 'k'`, `e.key.toLowerCase() === 'q'`, /tuning: Ctrl and K/],
     'painted-again': ['quiet', 'dom.js', `if (node.textContent !== value)`, `if (true)`, /quiet: /],
     'asks-for-nothing': ['quiet', 'meters.js', `if (state.now?.s === 'none') {\n      length = 0;`, `if (false) {\n      length = 0;`, /nothing on: asked for/],
+    'lens-unasked': ['projector', 'projector.js', `on && plays()`, `on && false`, /the lens, not with one press/],
+    'lens-goes-on': ['projector', 'projector.js', `node.addEventListener(end, () => on = false);`, `node.addEventListener(end, () => {});`, /none once it is let go/],
+    'beam-off-at-once': ['projector', 'projector.js', `now.power === 'on'\n    ? question(`, `now.power === 'never'\n    ? question(`, /off, not with one press/],
+    'beam-refused-stays': ['projector', 'projector.js', `[came.last.item]`, `[]`, /is said, and is not there/],
+    'beam-changed-unsaid': ['projector', 'projector.js', `out.push(rate(here));`, ``, /what gets there is not what goes out/],
+    'beam-all-in-sight': ['projector', 'projector.js', `advanced.on() ? others : []`, `others`, /what is for few/],
     'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],
   };
   return {SCENARIOS, MUTANTS, house, section};

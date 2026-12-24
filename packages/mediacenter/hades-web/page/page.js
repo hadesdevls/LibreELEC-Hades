@@ -42,6 +42,9 @@ const shell = {
   find: () => brought(import('./find.js')).then(m => m?.find(shell)),
   signal: () => brought(import('./signal.js')).then(m => m?.signal(shell)),
   moments: () => brought(import('./moments.js')).then(m => m?.moments()),
+  // (with none chosen, where one chooses it)
+  projector: () => state.projector?.brand ? brought(import('./projector.js')).then(m => m?.projector(shell))
+    : shell.open('settings', 'system.projector'),
 };
 const brought = one => one.catch(() => say(t('part.no')));
 /** The file of a section: asked for once more when it did not come, for a wifi that was cut for a moment */
