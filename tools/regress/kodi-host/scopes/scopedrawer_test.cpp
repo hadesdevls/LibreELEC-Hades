@@ -160,6 +160,10 @@ void CheckAfar(Service& service, Shown& shown)
     auto job = Frame(code);
     if (small)
       job->first.small[0] = {2, 1, {0xFF000000, 0xFFFFFFFF}};
+    job->second.y1 = 138.0f;
+    job->second.x2 = 1920.0f;
+    job->second.y2 = 942.0f;
+    job->second.place = {0.0, 0.125, 1.0, 0.875};
     drawer.Post(std::move(job));
     Await(idle);
   };
@@ -171,6 +175,9 @@ void CheckAfar(Service& service, Shown& shown)
             !afar.numbers.wave.empty() && !afar.numbers.histogram.empty() && !afar.numbers.chart.empty() &&
             !afar.history.empty(),
         "somebody afar gets the numbers of the pass");
+  Check(afar.shown.place == std::array<double, 4>{0.0, 0.125, 1.0, 0.875} && afar.shown.videoX1 == 0.0f &&
+            afar.shown.videoY1 == 138.0f && afar.shown.videoX2 == 1920.0f && afar.shown.videoY2 == 942.0f,
+        "and where the picture is, with its black bars and without them");
   Check(!changed() && afar.shown.histogram.pixels.empty() && afar.shown.waveform.pixels.empty(),
         "nothing drawn for a dialog that is not there");
   Check(!drawer.TakePicture(picture, 0), "no picture where the pass brought none");

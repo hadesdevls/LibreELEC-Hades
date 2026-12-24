@@ -48,6 +48,10 @@ ORDERS = {
     'RULE_MOVE': (140, PICTURE, 'NUMBER', 'NOTHING', ''), 'RULE_OUT': (141, PICTURE, 'NUMBER', 'NOTHING', ''),
     'SIGNAL': (142, PICTURE, 'NONE', 'NOTHING', ''), 'PAST': (143, PICTURE, 'NUMBER', 'NOTHING', ''),
     'PROFILE_PUT': (150, PICTURE, 'NAMED', 'NOTHING', ''),
+    # ... by hand
+    'HAND': (210, PICTURE, 'NONE', 'NOTHING', ''), 'HAND_PUT': (211, PICTURE, 'NAMED', 'NOTHING', 'of the list, and a value that it takes'),
+    'HAND_CURVE': (212, PICTURE, 'NAMED', 'NOTHING', 'a curve that can be drawn'), 'HAND_LINES': (213, PICTURE, 'WORDS', 'NOTHING', ''),
+    'TRY_MANY': (214, PICTURE, 'WORDS', 'NOTHING', 'of the list'),
     # the sound
     'EQUALIZER': (144, PICTURE, 'NONE', 'NOTHING', ''), 'EQUALIZER_ON': (145, PICTURE, 'NUMBER', 'NOTHING', ''),
     'EQUALIZER_IN': (146, PICTURE, 'NAMED', 'NOTHING', 'a file of 2 MB'), 'EQUALIZER_UNDO': (147, PICTURE, 'NONE', 'NOTHING', ''),

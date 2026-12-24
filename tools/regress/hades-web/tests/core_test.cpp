@@ -607,6 +607,62 @@ static void Undo()
   Check(h.Backs() == 50, "undo: never half of what was changed together: " + std::to_string(h.Backs()));
 }
 
+// Two values of one finger, and what is kept apart
+static void UndoTogether()
+{
+  CHistory h;
+  using Two = std::vector<Change>;
+  const auto wheel = [](const char* hue, const char* to, const char* strength, const char* more, const char* of = "blue")
+  { return Two{{0, true, std::string("hue") + of, hue, to}, {0, true, std::string("sat") + of, strength, more}}; };
+  h.DidTogether(wheel("0", "3", "0", "5"), 0);
+  h.DidTogether(wheel("3", "8", "5", "9"), 100);
+  h.DidTogether(wheel("8", "12", "9", "9"), 200);
+  Check(h.Backs() == 1, "together: a finger that goes on is one step");
+  auto back = h.Back();
+  Check(back.size() == 2 && back[0].before == "0" && back[0].after == "9" && back[1].before == "0" && back[1].after == "12" && back[0].tried,
+        "together: and both go back to where they were");
+  Check(h.Again().size() == 2 && h.Backs() == 1, "together: and again");
+  h.DidTogether(wheel("12", "14", "9", "9"), 300);
+  Check(h.Backs() == 2, "together: after a step back and again, it is another");
+  h.DidTogether(wheel("14", "20", "9", "9"), 90000);
+  Check(h.Backs() == 3, "together: later, it is another");
+  h.DidTogether(wheel("20", "25", "9", "9"), 90100);
+  h.Apart();
+  h.DidTogether(wheel("25", "30", "9", "9"), 90200);
+  Check(h.Backs() == 4, "together: and where the finger came down again");
+  h.DidTogether(wheel("0", "1", "0", "1", "red"), 90300);
+  Check(h.Backs() == 5, "together: those of another colour are another");
+  h.DidTogether(wheel("1", "0", "1", "0", "red"), 90400);
+  Check(h.Backs() == 4 && h.Agains() == 0, "together: back where they were is no change");
+  h.DidTogether(wheel("5", "5", "6", "6"), 99999);
+  Check(h.Backs() == 4, "together: nothing that changes is no step");
+  h.Clear();
+  // the last ones of more that were changed together are not a step of their own
+  const int batch = h.Batch();
+  for (const char* id : {"other", "hueblue", "satblue"})
+    h.Did({batch, true, id, "0", "1"}, 0);
+  h.DidTogether(wheel("1", "2", "1", "2"), 100);
+  Check(h.Backs() == 2 && h.Back().size() == 2 && h.Back().size() == 3, "together: nor half of another step");
+  h.Clear();
+  h.DidTogether(wheel("0", "1", "0", "1"), 0);
+  h.Did({0, true, "satblue", "1", "2"}, 100);
+  Check(h.Backs() == 2, "together: one of them by itself is another step");
+  h.Clear();
+  // a curve that is drawn in several strokes
+  h.Apart();
+  h.Did({0, true, "curve", "0", "999"}, 0);
+  h.Did({0, true, "curve", "999", "998"}, 50);
+  h.Apart();
+  h.Did({0, true, "curve", "998", "997"}, 100);
+  Check(h.Backs() == 2, "apart: each stroke is a step");
+  Check(h.Names("curve", "0") && !h.Names("curve", "999") && h.Names("curve", "998") && h.Names("curve", "997") && !h.Names("curve", "996") && !h.Names("other", "998"),
+        "names: what a step goes to or comes from, and nothing else");
+  h.Back();
+  Check(h.Names("curve", "997"), "names: also what was undone, that can come again");
+  h.Did({0, true, "curve", "998", "5"}, 90000);
+  Check(!h.Names("curve", "997"), "names: until it cannot");
+}
+
 static void Curve()
 {
   AE::PEQ::Path path;
@@ -823,6 +879,7 @@ int main(int argc, char** argv)
   Hours();
   Sent();
   Undo();
+  UndoTogether();
   Curve();
   Safe();
   Settings(argv[2]);

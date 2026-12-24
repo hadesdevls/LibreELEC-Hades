@@ -76,7 +76,7 @@ prepare() {
   git -C "$REGRESS_KODI_GIT" archive "$REGRESS_KODI_REF" $H xbmc/guilib/WindowIDs.h system/settings/settings.xml \
     xbmc/settings/{Settings,HadesSafeSignal}.h xbmc/settings/DisplaySettings.cpp xbmc/windowing/gbm/WinSystemGbm.cpp \
     xbmc/cores/AudioEngine/Utils xbmc/platform/posix/utils/FileHandle.h xbmc/utils/ScopeGuard.h xbmc/utils/Variant.{h,cpp} \
-    xbmc/settings/Hades{Room,Speakers}.h \
+    xbmc/settings/Hades{Room,Speakers}.h xbmc/windowing/ScreenShape.h \
     system/hades/HadesIncludes.xml addons/skin.estuary/language addons/resource.language.en_gb system/language-overlay \
     xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Numbers}.h xbmc/utils/LimitedRange.h \
     xbmc/utils/{Variant,JSONVariantParser,JSONVariantWriter}.{cpp,h} xbmc/interfaces/json-rpc xbmc/interfaces/IAnnouncer.h \
@@ -222,7 +222,8 @@ one() {
     channel) rg_fresh "$2/run" && unshare -rn python3 -B "$HERE/tests/channel_test.py" "$2/phone_stand_in" "$2/run" ;;
     fuzz) "$2/fuzz_test" "$ROUNDS" ;;
     json) "$2/json_test" $((ROUNDS / 5)) 1 "$3"/xbmc/interfaces/json-rpc/schema/*.json ;;
-    trial | numbers | sound) "$2/$1_test" ;;
+    trial | sound) "$2/$1_test" ;;
+    numbers) "$2/numbers_test" "$HERE/tests/page" ;;
     readers) "$2/readers_test" $((ROUNDS / 20)) ;;
     impostor) unshare -rn sh -c 'ip link set lo up; exec "$@"' - "$2/impostor_test" $((ROUNDS / 1000)) ;;
     subtitles) "$2/subtitles_test" $((ROUNDS / 50)) ;;

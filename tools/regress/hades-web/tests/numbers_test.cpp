@@ -5,10 +5,14 @@
 // What the video analyser gives a phone (HadesScopesNumbers.h): the graphs as numbers, and the picture small and in SDR.
 // The counts are made as the shader makes them (AccumulateSample()), of pictures whose answer is known.
 #include "HadesScopesNumbers.h"
+#include "windowing/ScreenShape.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 using namespace HADES_SCOPES;
@@ -173,15 +177,103 @@ void Pictures()
   mixed.resize(16, {1023, 1023, 1023});
   Check(std::abs(SmallPixel(plain, mixed)[0] - static_cast<int>(std::lround(SmallCoded(0.5f) * 255.0f))) <= 1, "small: light is what is averaged");
 }
+
+// What the page makes of the small picture, where a person points at it, is tried with these (tests/page): the white of
+// it, the knee and the top that it is told, the light of a colour of the picture (cd/m2) and its pixel
+void OfThePage(const char* file, bool write)
+{
+  Check(SmallPeakOf(0.0) == 1000.0 && SmallPeakOf(150.0) == 600.0 && SmallPeakOf(1500.0) == 1500.0 && SmallPeakOf(10000.0) == 4000.0,
+        "small: the most that it leaves room for");
+  Check(SmallTop(SMALL_WHITE) == 1.5 && SmallTop(SMALL_WHITE * 4) == 4.0, "small: and as so many times its white");
+  std::ostringstream all;
+  all.precision(9);
+  for (const double limit : {0.0, 650.0, 2000.0, -1.0})
+  {
+    Signal s;
+    s.primaries = Primaries::BT709;
+    if (limit >= 0)
+      s.transfer = Transfer::PQ;
+    const double peak = SmallPeakOf(limit);
+    const Small small = SmallOf(s, 3840, 2160, peak);
+    const double white = s.Hdr() ? SMALL_WHITE : s.sdrWhite;
+    for (const std::array<double, 3>& mixed : {std::array{1.0, 1.0, 1.0}, {1.0, 0.8, 0.6}, {0.5, 0.7, 1.0}})
+      for (const double light : {0.0, 0.5, 5.0, 25.0, 100.0, 203.0, 400.0, 800.0, 1500.0})
+      {
+        if (light > (s.Hdr() ? peak : white))
+          continue;
+        std::array<int, 3> code{};
+        std::array<double, 3> has{};
+        for (size_t c = 0; c < 3; ++c)
+        {
+          code[c] = CodeOfNits(s, light * mixed[c]);
+          has[c] = NitsOfCode(s, code[c]);
+        }
+        const auto p = SmallPixel(small, std::vector<std::array<int, 3>>(16, code));
+        all << white << ' ' << (s.Hdr() ? SMALL_KNEE : 1.0) << ' ' << (s.Hdr() ? SmallTop(peak) : 1.0) << ' '
+            << 0.2126 * has[0] + 0.7152 * has[1] + 0.0722 * has[2] << ' ' << p[0] << ' ' << p[1] << ' ' << p[2] << '\n';
+      }
+  }
+  if (write)
+    std::ofstream(file, std::ios::binary) << all.str();
+  std::ifstream in(file, std::ios::binary);
+  std::ostringstream was;
+  was << in.rdbuf();
+  Check(was.str() == all.str() && all.str().size() > 1000, "small: the pixels that the page is tried with are those of now");
+}
+
+//! What a screen of each shape shows of a frame, for the page to be held to the same: shapes.txt
+void ShapesOfThePage(const char* file, bool write)
+{
+  using namespace KODI::WINDOWING::SCREEN_SHAPE;
+  struct Box
+  {
+    int left = 0, top = 0, right = 0, bottom = 0;
+  };
+  struct Insets
+  {
+    float left = 0, top = 0, right = 0, bottom = 0;
+  };
+  struct Frame
+  {
+    int iWidth = 0, iHeight = 0, iSubtitles = 0;
+    float fPixelRatio = 1.0f;
+    Box Overscan;
+    Insets guiInsets;
+  };
+  std::ostringstream all;
+  for (const Frame& frame : {Frame{3840, 2160, 2085, 1.0f, {0, 0, 3840, 2160}, {}}, Frame{4096, 2160, 2085, 1.0f, {0, 0, 4096, 2160}, {}},
+                             Frame{1920, 1080, 1040, 1.0f, {24, 12, 1900, 1070}, {}}})
+    for (const int ratio : {0, 133, 185, 200, 235, 239, 276, 400})
+      for (const int at : {0, 1, 2})
+        for (const std::array<double, 4>& edge : {std::array{0.0, 0.0, 0.0, 0.0}, {3.5, 0.0, 0.0, 0.0}, {2.0, 5.0, 1.5, 1.5}, {15.0, 15.0, 0.0, 8.1}})
+        {
+          Frame seen = frame;
+          Into(seen, ShapeOf(ratio, at, edge[0], edge[1], edge[2], edge[3]));
+          all << ratio << ' ' << at << ' ' << edge[0] << ' ' << edge[1] << ' ' << edge[2] << ' ' << edge[3] << ' ' << frame.iWidth << ' '
+              << frame.iHeight << ' ' << frame.Overscan.left << ' ' << frame.Overscan.top << ' ' << frame.Overscan.right << ' '
+              << frame.Overscan.bottom << ' ' << seen.Overscan.left << ' ' << seen.Overscan.top << ' ' << seen.Overscan.right << ' '
+              << seen.Overscan.bottom << '\n';
+        }
+  if (write)
+    std::ofstream(file, std::ios::binary) << all.str();
+  std::ifstream in(file, std::ios::binary);
+  std::ostringstream was;
+  was << in.rdbuf();
+  Check(was.str() == all.str() && all.str().size() > 1000, "shape: those that the page is tried with are those of now");
+}
 } // namespace
 
-int main()
+// Usage: numbers_test <folder of the tests of the page: pixels.txt, shapes.txt> [write]
+int main(int argc, char** argv)
 {
   Histogram();
   Wave();
   Chart();
   Curve();
   Pictures();
+  const std::string page = argc > 1 ? argv[1] : "";
+  OfThePage((page + "/pixels.txt").c_str(), argc > 2);
+  ShapesOfThePage((page + "/shapes.txt").c_str(), argc > 2);
   std::printf("%s: %d failed of %d\n", failed ? "FAILED" : "PASSED", failed, total);
   return failed ? 1 : 0;
 }

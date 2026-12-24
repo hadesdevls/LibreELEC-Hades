@@ -95,6 +95,8 @@ for name, text in scripts.items():
     for bad in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function', 'srcdoc', "'style'", '"style"',
                 'DOMParser', 'createContextualFragment', 'console.'):
         check(bad not in bare, 'policy: %s in %s' % (bad, name))
+    # (as an attribute it is refused by the policy, and what it says is lost: node.style is how it is said. 'unit' is of a number)
+    check(not re.search(r"\bstyle: (?!'unit')", bare), 'policy: a style as an attribute in %s' % name)
     for address in re.findall(r"https?://[^'\"\s`]+", bare):
         check(address == 'http://www.w3.org/2000/svg', 'elsewhere: %s in %s' % (address, name))
     for file in re.findall(r"from '([^']+)'|import\('([^']+)'\)", bare):

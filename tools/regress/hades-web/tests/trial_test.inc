@@ -83,9 +83,9 @@ void InKodi()
   Check(*P::Override(CM40.c_str(), P::SETTINGS_SAVED) == 4 && !P::Override(CURVE.c_str(), P::SETTINGS_SAVED) &&
             *P::Override(CURVE.c_str(), 80) == 5 && !P::Override(CURVE.c_str(), 81),
         "the picture of before beside it is the one without them");
+  P::Profile another;
+  another.sets.push_back({CURVE, 7});
   {
-    P::Profile another;
-    another.sets.push_back({CURVE, 7});
     const P::CAsIf as(another);
     Check(*P::Override(CURVE.c_str(), 80) == 7 && !P::Override(CM40.c_str(), 80) && *P::Override(CM40.c_str(), P::SETTINGS_SAVED) == 4 &&
               Has(CURVE) == 5 && D::told == 1,
