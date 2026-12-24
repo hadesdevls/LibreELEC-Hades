@@ -13,6 +13,7 @@ One Python program (Python 3.8 or newer, nothing else to install) that:
     here, and LibreELEC Hades does not ask for them on the TV (write --leave-ready);
   - keeps part of a USB drive as a space for films, if you like (write --films);
   - moves LibreELEC Hades, with everything it has, to another disk (move);
+  - puts a code for one phone into a drive, which says why the TV shows nothing (phone-code);
   - says what you will have on this PC (this-pc), checks a drive (check), copies its settings into a file with a
     password (copy-settings) and the diagnostics that it saved (diagnostics), without writing anything to it;
   - downloads a release from GitHub, checked against its signature before it is kept;
@@ -146,6 +147,23 @@ to accept again on the same PC.
 Your accounts and the Secure Boot key are then on both drives. Before you give the old one to somebody, remove LibreELEC
 Hades from it with "remove --overwrite", which writes over everything it held: "remove" alone does not, nor does a quick
 format.
+
+
+If the TV shows nothing: see why from your phone
+------------------------------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py phone-code --to <drive>
+
+puts a code for one phone into a drive that has LibreELEC Hades 3.0, and shows it here for the camera of the phone, with
+its address below. Leave the page open in the phone, start LibreELEC Hades with that drive, wait two minutes (five after
+an installation) and load the page again: it says what is happening with the picture, and it can ask for the safe one
+(1080p, which any TV shows) and save a report. The phone has to be on the home network of that PC. It is no remote
+control, and it does not reach your settings, your accounts or your files.
+
+One small file (hades-key.txt) goes into the drive, and LibreELEC Hades deletes it when it starts. The code is for the
+first phone that opens it, and for 24 hours of that PC being on: do not leave it where others see it. "phone-code --to
+<drive> --remove" takes off one that nobody used. A version before 3.0 does not know it: nothing is written, and it says
+how to update.
 
 
 Get the diagnostics out of a drive
