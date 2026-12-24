@@ -137,6 +137,11 @@
 #                9442 reversed, which must fail
 #   settingshelp (3.0) the explanation under the list of the settings of LibreELEC is that of the row that is chosen,
 #                whatever moved the list, and no key stops on a heading (settings_help_test.py); and the same without 9969
+#   settingswindows (3.0) the windows of the LibreELEC settings add-on in the drawing of Hades (LibreELEC-settings-9973 to
+#                9976, settings_windows_test.py): every control that the program asks for is there, the arrows reach and leave
+#                all that can be chosen (the pages of the first start with their real class), the letters, shapes and pictures
+#                are there in any skin, no colour goes by its name or is the old blue, and the line of the steps has every
+#                page. Without 9973, and with 22 copies that do it wrong, it must fail
 #   wakeonlan    (3.0) turning the computer on over the network: wake-on-lan of packages/network/ethtool/scripts, which
 #                the rule of udev runs for each wired adapter, with the busybox of the image and a stand-in for ethtool:
 #                on for every one without a choice, as the rule had it before, and off only for the adapter of the
@@ -387,7 +392,8 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              screens installerscreens scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp wakeonlan internalwrite
+#                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows wakeonlan
+#                                                              internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed
@@ -1255,12 +1261,16 @@ addon_part() {
     rg_fresh $S/mut; cp -a $S/src/. $S/mut/
     if ! $RG_PY - "$S/mut/$f" "$old" "$new" <<'EOF'
 import sys
+import xml.etree.ElementTree as ET
 p, a, b = sys.argv[1:4]
 s = open(p, encoding='utf-8').read()
 if s.count(a) != 1:
     sys.exit(1)
 s = s.replace(a, b)
-compile(s, p, 'exec')
+if p.endswith('.xml'):
+    ET.fromstring(s)
+else:
+    compile(s, p, 'exec')
 open(p, 'w', encoding='utf-8').write(s)
 EOF
     then rg_item $name.mut.$n FAILED "what it changes is not there, or is no program any more"; continue; fi
@@ -1412,6 +1422,38 @@ stage_wakeonlan() {
       rg_item wake-on-lan-settings.without-9940 FAILED "it passes without 9940"
   else rg_item wake-on-lan-settings.without-9940 FAILED "it does not reverse"; fi
   rg_rm $S/without
+}
+
+# (3.0) the windows of the settings add-on in the drawing of Hades: their numbers, arrows, letters, pictures and colours
+stage_settingswindows() {
+  local K T=$RG_W/le-settingswindows X=resources/skins/Default/1080i/service-LibreELEC-Settings
+  K=$(rg_kodi) || { rg_item settingswindows FAILED "no tree of Kodi"; return 1; }
+  rg_le_tree "$T" packages/mediacenter/LibreELEC-settings packages/mediacenter/kodi-theme-Hades/overlay
+  addon_part settingswindows settings_windows_test.py 9973 "$T" "$K" <<EOF
+explanation-renumbered~$X-mainWindow.xml~type="textbox" id="1400"~type="textbox" id="1410"
+title-of-another-kind~$X-wizard.xml~<control type="textbox" id="1399">~<control type="label" id="1399">
+code-without-its-bar~$X-getPasskey.xml~type="progress" id="1704"~type="progress" id="1705"
+focus-on-nothing~$X-wizard.xml~<defaultcontrol always="true">1500<~<defaultcontrol always="true">1400<
+page-sent-to-the-list~$X-mainWindow.xml~<onclick>PageDown(1097)</onclick>~<onclick>PageDown(1100)</onclick>
+networks-without-bar~$X-mainWindow.xml~<pagecontrol>1098</pagecontrol>~<pagecontrol>-</pagecontrol>
+previous-out-of-reach~resources/lib/oeWindows.py~# Hades: left of Next is Previous, which no key reached on a page with two choices~self.buttons[2] = self.buttons[4]
+up-to-a-hidden-button~resources/lib/oeWindows.py~self.getControl(self.buttons[1]['id']).controlUp(self.getControl(self.radiobuttons[1]['id']))~self.getControl(self.buttons[1]['id']).controlUp(self.getControl(self.buttons[3]['id']))
+steps-without-the-display~resources/lib/oeWindows.py~'display': 33890, ~
+every-step-lit-but-this~resources/lib/oeWindows.py~if module == now else name~if module != now else name
+steps-after-a-failure~resources/lib/oeWindows.py~if now is None and oe.BOOT_STATUS == "SAFE":~if now is None and oe.BOOT_STATUS == "SAVE":
+name-of-the-system-cut~resources/lib/oeWindows.py~.replace('LibreELEC', 'LibreELEC Hades')~
+letter-of-the-skin~$X-wizard.xml~<font>HadesStep</font>~<font>font45</font>
+shape-of-nobody~$X-getPasskey.xml~shapes/bar.png</midtexture>~shapes/stick.png</midtexture>
+left-to-the-skin~$X-getPasskey.xml~<reveal>false</reveal>~
+picture-taken-away~$X-wizard.xml~<texture>wizard.jpg</texture>~<texture>bg.jpg</texture>
+device-without-icon~$X-mainWindow.xml~<texture colordiffuse="FF0B0B0D" fallback="bt.png">~<texture colordiffuse="FF0B0B0D">
+blue-again~$X-getPasskey.xml~colordiffuse="FFFFDEB3"~colordiffuse="FF12B2E7"
+colour-by-its-name~resources/lib/oeWindows.py~'blue': 'FFF7F6F2'~'blue': 'white'
+blue-of-the-texts-forgotten~resources/lib/oeWindows.py~'blue': 'FFF7F6F2', ~
+explanation-as-it-comes~resources/lib/oeWindows.py~in_colours(oe._(setting['InfoText']))~oe._(setting['InfoText'])
+text-of-no-catalogue~$X-mainWindow.xml~\$ADDON[service.libreelec.settings 32100]~\$ADDON[service.libreelec.settings 39999]
+EOF
+  rg_rm "$T"
 }
 
 # (3.0) the explanation of the row that is chosen in the settings add-on (settings_help_test.py, with stand-ins for Kodi),
@@ -2330,4 +2372,4 @@ stage_growstorage() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
