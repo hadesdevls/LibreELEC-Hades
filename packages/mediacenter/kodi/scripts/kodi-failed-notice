@@ -15,6 +15,13 @@
 # picture cannot be drawn. It is shown again after every such stop, and stays while Kodi tries again
 # (kodi-display-notice leaves it). The journal has the count and the version in any case. A clean exit, or a Kodi
 # that ran for a minute or more, starts the count again and takes the notice away: a normal start never shows it.
+# When the drive that the system runs from is gone (a USB drive that lost its connection, issue 74), Kodi goes on with
+# what is in memory and then stops at the first file that it has to read, and so does each new try: what the screen
+# said then ("it keeps trying", and a log of a drive that is not there) was of no use. The notice says what happened at
+# the first stop, whatever way Kodi ended and however long it ran, and Kodi is not started again: the file systems of
+# a drive that left stay dead when it is connected again, and only a restart of the PC brings them back. The PC is not
+# restarted by itself: where another system starts first, that one would come up. Nothing of that path reads the
+# drive: this script is in memory since "start", and it uses the shell alone (a picture would have to be read).
 #   kodi-failed-notice start   (ExecStartPre: when Kodi starts)
 #   kodi-failed-notice stop    (ExecStopPost: reads SERVICE_RESULT, EXIT_CODE and EXIT_STATUS from systemd)
 
@@ -24,6 +31,9 @@ NOTICE=/usr/lib/kodi/notice
 STARTED=/run/kodi-failed-notice.start
 COUNT=/run/kodi-failed-notice.count
 SHOWN=/run/kodi-failed-notice.shown
+DRIVE=/run/kodi-failed-notice.drive
+MOUNTS=/proc/self/mountinfo
+SYSDEV=/sys/dev/block
 QUICK=60
 SHOW_AT=3
 
@@ -31,12 +41,74 @@ now() {
   awk '{ printf "%d\n", $1 }' /proc/uptime
 }
 
+# The devices of this computer that the system runs from, as their numbers (8:2): the one of the storage, and the one
+# of the boot partition while the system is read from it (with "toram" the system is in memory, and the drive may be
+# taken out). A storage of the network or in memory has none: its number is of no device (0:).
+drives() {
+  storage="" flash="" root=""
+  while read -r _ _ dev _ dir _; do
+    case "${dir}" in
+      /) root=${dev} ;;
+      /flash) flash=${dev} ;;
+      /storage) storage=${dev} ;;
+    esac
+  done <${MOUNTS} 2>/dev/null
+  image=""
+  [ -r ${SYSDEV}/${root}/loop/backing_file ] && read -r image <${SYSDEV}/${root}/loop/backing_file
+  [ "${image}" = "/dev/SYSTEM" ] && flash=""
+  for dev in ${storage} ${flash}; do
+    [ "${dev%%:*}" = 0 ] || echo "${dev}"
+  done
+}
+
+# Is one of them gone? Its number leaves /sys with the device, while the mount stays; a SCSI device that the kernel
+# gave up on (as every USB drive is one) stays there as "offline". Nothing is read from the drive: a drive that does
+# not answer could keep a read for minutes.
+drive_gone() {
+  drives >${DRIVE}.now
+  while read -r dev; do
+    [ -e ${SYSDEV}/${dev} ] || return 0
+    for state in ${SYSDEV}/${dev}/device/state ${SYSDEV}/${dev}/../device/state; do
+      [ -r ${state} ] && read -r state <${state} && [ "${state}" = "offline" ] && return 0
+    done
+  done <${DRIVE}.now
+  return 1
+}
+
 if [ "$1" = "start" ]; then
   now >${STARTED}
+  # the name of the drive, for the notice: once the drive is gone, nobody knows it
+  drives | while read -r dev; do
+    for model in ${SYSDEV}/${dev}/device/model ${SYSDEV}/${dev}/../device/model; do
+      [ -r ${model} ] && read -r model <${model} && [ -n "${model}" ] && echo "${model}" && break 2
+    done
+  done >${DRIVE}
   exit 0
 fi
 
 [ "$1" = "stop" ] || exit 0
+
+if drive_gone; then
+  name=""
+  [ -r ${DRIVE} ] && read -r name <${DRIVE}
+  name=${name:+ (${name})}
+  {
+    printf '\033[2J\033[H\n\n'
+    printf '    The drive that LibreELEC Hades runs from%s stopped answering, and its interface\n' "${name}"
+    printf '    (Kodi) cannot go on without it.\n'
+    printf '    Check how it is connected (for a USB drive, another USB port may help), and restart the PC:\n'
+    printf '    Ctrl+Alt+Del, or its power button.\n\n'
+    printf '    La unidad desde la que funciona LibreELEC Hades%s ha dejado de responder, y su interfaz\n' "${name}"
+    printf '    (Kodi) no puede seguir sin ella.\n'
+    printf '    Comprueba cómo está conectada (si es USB, prueba con otro puerto) y reinicia el PC:\n'
+    printf '    Ctrl+Alt+Supr, o su botón de encendido.\n'
+  } >${TTY} 2>/dev/null
+  echo text >${SHOWN}
+  echo "kodi-failed-notice: the drive that the system runs from${name} is gone: the notice is on the console, and Kodi is not started again"
+  # (it may not be in memory: then systemd tries again every 2 s, and the notice stays)
+  systemctl --no-block stop kodi.service
+  exit 0
+fi
 
 ran=""
 if [ -f ${STARTED} ]; then

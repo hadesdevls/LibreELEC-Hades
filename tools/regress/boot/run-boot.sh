@@ -12,7 +12,7 @@
 # (installer-bootmenus takes older menus and gives them the words of today), so the older forms stay under test.
 # Also:
 #   notice       kodi-failed-notice (packages/mediacenter/kodi/scripts) as kodi.service runs it, with the busybox of
-#                the image (failed_notice_test.sh); a script that does nothing must fail its 7 checks
+#                the image (failed_notice_test.sh); a script that does nothing must fail 12 of its checks
 #   themeupdate  the theme of the boot menu in an update in place (update.sh, theme_update) through the busybox of
 #                the initramfs, the menus of today and the theme of REGRESS_LE_OLD (default v1.0) as the one updated
 #                from (theme_update_test.sh), and with Secure Boot (sb_update) GRUB first, shim and MokManager only
@@ -411,7 +411,7 @@ stage_notice() {
   : > "$RG_W/empty-notice"
   L=$RG_W/logs/failed-notice-empty.log
   rg_log "$L" bash "$HERE/failed_notice_test.sh" "$bb" "$RG_W/empty-notice"
-  v=$(rg_fails "$L" 7 '^FAIL ')
+  v=$(rg_fails "$L" 12 "^FAIL ")
   rg_item failed-notice.empty "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 
