@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:27:27 +0000
+Subject: [PATCH] [Hades][Scopes] Make one program of the analyser in each
+ frame
+
+The three compute programs of the analyser were all made in the frame in
+which it was first looked at. A driver may take its time in the calls
+themselves, also one that says that it makes them apart: with NVIDIA, the
+first time after a start, that frame came 90 ms late.
+
+Each of them is now made in a frame of its own, and the status is asked for
+once all three are there, without waiting where the driver can tell.
+---
+ .../VideoRenderers/HadesScopesGL.cpp          | 62 ++++++++-----------
+ .../VideoRenderers/HadesScopesGL.h            |  6 +-
+ 2 files changed, 29 insertions(+), 39 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+index 43061aa6fb6c5ad0f9bfe3d1d5e627a77be0cc15..b075b4740fd4f0fc876dace56d692e24d0f8febc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -452,7 +452,7 @@ void main()
+ }
+ )";
+ 
+-GLuint Compile(const std::string& body, bool input, bool parallel)
++GLuint Compile(const std::string& body, bool input)
+ {
+   std::string source = "#version 310 es\nprecision highp float;\nprecision highp int;\n";
+   if (input)
+@@ -472,7 +472,7 @@ GLuint Compile(const std::string& body, bool input, bool parallel)
+   glLinkProgram(program);
+   glDetachShader(program, shader);
+   glDeleteShader(shader);
+-  (void)parallel; // (the status is asked for in Ready(): not here, where it would wait)
++  // (the status is asked for in Ready(): not here, where it would wait)
+   Made(1);
+   return program;
+ }
+@@ -547,7 +547,7 @@ bool CEngine::Init(std::string& why)
+     why = "compute shared memory of " + std::to_string(shared) + " bytes";
+     return false;
+   }
+-  m_polls = m_parallel = HasExtension("GL_KHR_parallel_shader_compile");
++  m_polls = HasExtension("GL_KHR_parallel_shader_compile");
+   // the GPU's time of a pass: timestamps at its start and its end (EXT_disjoint_timer_query), as the
+   // window system times its own passes; never a query of elapsed time, which cannot be nested with
+   // those that libplacebo may begin inside the pass (native Dolby Vision's capture makes its picture
+@@ -570,11 +570,6 @@ bool CEngine::Init(std::string& why)
+     m_timer = bits > 0;
+   }
+   m_init = true;
+-  if (!MakePrograms(why))
+-  {
+-    Release();
+-    return false;
+-  }
+   CKeepState keep;
+   glGenBuffers(1, &m_table);
+   glBindBuffer(GL_UNIFORM_BUFFER, m_table);
+@@ -609,49 +604,43 @@ bool CEngine::Init(std::string& why)
+   return true;
+ }
+ 
+-bool CEngine::MakePrograms(std::string& why)
+-{
+-  m_clear = Compile(CLEAR, false, m_parallel);
+-  m_rgb = Compile(COUNT, false, m_parallel);
+-  m_planes = Compile(COUNT, true, m_parallel);
+-  if (!m_clear || !m_rgb || !m_planes)
+-  {
+-    why = "no compute shader could be made";
+-    return false;
+-  }
+-  if (!m_parallel)
+-  {
+-    std::string log;
+-    for (GLuint p : {m_clear, m_rgb, m_planes})
+-      if (!Linked(p, &log))
+-      {
+-        why = "a compute shader did not link: " + log;
+-        return false;
+-      }
+-  }
+-  return true;
+-}
+-
+ bool CEngine::Ready()
+ {
+   if (!m_init)
+     return false;
+-  if (!m_parallel)
++  if (m_linked)
+     return true;
++  // One program for each frame that asks: a driver may take its time in the calls themselves, also where it says that it
++  // makes them apart, and the three at once held a picture of the film up for 90 ms the first time after a start.
++  struct Program
++  {
++    GLuint& id;
++    const char* body;
++    bool input;
++  };
++  for (const Program& p : {Program{m_clear, CLEAR, false}, Program{m_rgb, COUNT, false}, Program{m_planes, COUNT, true}})
++    if (!p.id)
++    {
++      p.id = Compile(p.body, p.input);
++      if (!p.id)
++        Release();
++      return false;
++    }
+   for (GLuint p : {m_clear, m_rgb, m_planes})
+   {
+-    GLint done = 0;
+-    glGetProgramiv(p, GL_COMPLETION_STATUS_KHR, &done);
++    GLint done = 1;
++    if (m_polls)
++      glGetProgramiv(p, GL_COMPLETION_STATUS_KHR, &done);
+     if (!done)
+       return false;
+   }
+-  m_parallel = false; // (linked or not: from now on the status no longer waits)
+   for (GLuint p : {m_clear, m_rgb, m_planes})
+     if (!Linked(p, nullptr))
+     {
+       Release();
+       return false;
+     }
++  m_linked = true;
+   return true;
+ }
+ 
+@@ -741,6 +730,7 @@ void CEngine::Release()
+   m_building = -1;
+   m_timing = false;
+   m_timingWhich = -1;
++  m_linked = false;
+   m_init = false;
+ }
+ 
+@@ -948,7 +938,7 @@ void CEngine::MakeSmall(GLuint texture, double x0, double y0, double x1, double
+   if (!m_small)
+   {
+     // (made when somebody looks from elsewhere for the first time, and never where nobody does)
+-    m_small = Compile(SMALL, false, m_polls);
++    m_small = Compile(SMALL, false);
+     m_smallFailed = !m_small;
+     if (m_polls || m_smallFailed)
+       return;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+index 628928b06e765f78be95cbeeb0b02719aa316541..ffa37242068366dfa333f1cefef038d6ba43137f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+@@ -99,7 +99,8 @@ public:
+   bool Init(std::string& why);
+   void Release();
+   bool Initialised() const { return m_init; }
+-  //! The programs are linked (made without blocking where the driver can)
++  //! The programs are linked: asked once a frame, it makes one of them for each frame that asks, without waiting for
++  //! them where the driver can say whether they are there. Where one cannot be made, everything is let go (Initialised())
+   bool Ready();
+   //! No pass can start: all of them in flight
+   bool Busy() const;
+@@ -172,7 +173,6 @@ private:
+     double cpuUs = 0.0;
+   };
+ 
+-  bool MakePrograms(std::string& why);
+   bool Count(unsigned int program, unsigned int counters, unsigned int readback, const Params& params);
+   void SetCommon(unsigned int program, const Params& params);
+   bool EnsureCopy(int width, int height);
+@@ -183,7 +183,7 @@ private:
+   void EndTime(int which);
+ 
+   bool m_init = false;
+-  bool m_parallel = false;
++  bool m_linked = false; //!< (Ready())
+   bool m_polls = false; //!< the driver says whether a program is there without waiting for it
+   bool m_timer = false;
+   using QueryCounter = void (*)(unsigned int id, unsigned int target);
