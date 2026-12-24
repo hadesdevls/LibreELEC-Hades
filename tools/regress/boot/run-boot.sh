@@ -144,6 +144,10 @@
 #                page; the first page has every language that the add-on has and the image can write, and its texts come whole,
 #                in English the ones that a language does not have. Without 9973, and with 32 copies that do it wrong, it must
 #                fail
+#   checkfromskin (3.0) "Check this setup" asked for from the settings of the skin of Hades (LibreELEC-settings-9979,
+#                check_from_skin_test.py): what the add-on asks of its service, the window instead of it where that is locked or
+#                there is nothing to check with, one check at a time, and the window back only after a check started in it.
+#                Without 9979, and with 7 copies that do it wrong, it must fail
 #   wakeonlan    (3.0) turning the computer on over the network: wake-on-lan of packages/network/ethtool/scripts, which
 #                the rule of udev runs for each wired adapter, with the busybox of the image and a stand-in for ethtool:
 #                on for every one without a choice, as the rule had it before, and off only for the adapter of the
@@ -394,7 +398,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              screens installerscreens scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows wakeonlan
+#                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan
 #                                                              internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
@@ -1468,6 +1472,22 @@ EOF
   rg_rm "$T"
 }
 
+# (3.0) the check of the picture and the sound asked for from the settings of the skin (check_from_skin_test.py)
+stage_checkfromskin() {
+  local T=$RG_W/le-checkfromskin X=packages/mediacenter/kodi-theme-Hades/overlay/xml
+  rg_le_tree "$T" $X
+  addon_part checkfromskin check_from_skin_test.py 9979 "$T/$X" <<'EOF'
+always-the-window~default.py~sys.argv[1:] == ['check']~sys.argv[1:] == ['checks']
+always-the-check~default.py~if sys.argv[1:] == ['check'] else~if True else
+past-the-code~service.py~if oe.PIN.isEnabled() or system is None~if system is None
+with-nothing-to-check-with~service.py~ or not system.can_check():~:
+over-the-window~service.py~        if getattr(oe, 'winOeMain', None) is not None:~        if False:
+two-at-a-time~resources/lib/modules/system.py~if not self.CHECKING.acquire(blocking=False):~if self.CHECKING.locked() and False:
+window-after-it~service.py~system.run_check(back=False)~system.run_check()
+EOF
+  rg_rm "$T"
+}
+
 # (3.0) the explanation of the row that is chosen in the settings add-on (settings_help_test.py, with stand-ins for Kodi),
 # and the same without 9969
 stage_settingshelp() {
@@ -2384,4 +2404,4 @@ stage_growstorage() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
