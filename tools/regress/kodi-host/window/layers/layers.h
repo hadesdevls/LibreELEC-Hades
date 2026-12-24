@@ -70,6 +70,29 @@ int main()
       return 2;
     w.Rebuild(false, false, true, false, false, sdr);
     expect(key("rebuilt-after-seek"), w.Publish(), mode + "/MELSKIP/MEL");
+    // (3.0) A picture that was drawn into the window itself is said as one that was copied, but nothing of it is left:
+    // not for the next one when that one is not made, nor for another window or another place.
+    w.Rebuild(true, false, false, true, false, sdr);
+    w.layer.m_convertAtOnce = true;
+    for (const auto& [name, framebuffer, shift] :
+         {std::tuple{"at-once-other-window", 7u, 0}, std::tuple{"at-once-moved", 0u, 960}})
+    {
+      if (w.layer.Copy(true, framebuffer, shift))
+        w.m_dvConvertShown = w.stamp;
+      else
+        w.CopyFailed();
+      expect(key(name), w.Publish(), clear);
+    }
+    w.Rebuild(true, false, false, true, false, sdr);
+    expect(key("at-once"), w.Publish(), mode + "/FEL/FEL");
+    w.layer.m_convertDrawn = false;
+    if (w.layer.Copy(true))
+      w.m_dvConvertShown = w.stamp;
+    else
+      w.CopyFailed();
+    expect(key("at-once-next-not-made"), w.Publish(), clear);
+    w.layer.m_convertAtOnce = false;
+    w.Rebuild(false, false, true, false, false, sdr);
     w.ClearConversionInfo();
     expect(key("kodi-base"), w.Publish(), clear);
     w.stamp = Clock::time_point{100ms};
@@ -109,7 +132,7 @@ int main()
     w.Output(false, true, true, false, false);
     expect(key("native-wins"), w.Publish(), "native/MELSKIP/MEL");
   }
-  if (ok + errors != 59)
+  if (ok + errors != 67)
     return 2;
   std::cout << "PICTURE LAYERS " << (errors ? "FAILED" : "PASSED")
             << " (" << errors << " failed)\n";

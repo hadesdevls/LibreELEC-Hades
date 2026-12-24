@@ -2235,7 +2235,7 @@ check_built() {
   elif [ "$t" = libraryselection ]; then
     v=$(rg_exact_checks "$L" 52 0 "LIBRARY SELECTION PASSED (0 failed)")
   elif [ "$t" = picturelayers ]; then
-    v=$(rg_exact_checks "$L" 59 0 "PICTURE LAYERS PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 67 0 "PICTURE LAYERS PASSED (0 failed)")
   elif [ "$t" = steporder ]; then
     v=$(rg_exact_checks "$L" 15 0 "STEP ORDER PASSED (46495 records, 0 failed)")
   elif [ "$t" = skinchoice ]; then
@@ -2431,7 +2431,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 52 "$want" "LIBRARY SELECTION FAILED ($want failed)" \
               "$H/window/selection/expected.tsv" "$name")
       elif [ "$t" = picturelayers ]; then
-        v=$(rg_exact_checks "$D/run.log" 59 "$want" "PICTURE LAYERS FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 67 "$want" "PICTURE LAYERS FAILED ($want failed)" \
               "$H/window/layers/expected.tsv" "$name")
       elif [ "$t" = steporder ]; then
         v=$(rg_exact_checks "$D/run.log" 15 "$want" "STEP ORDER FAILED (46495 records, $want failed)" \

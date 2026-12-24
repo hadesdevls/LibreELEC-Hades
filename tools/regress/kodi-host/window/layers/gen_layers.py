@@ -62,6 +62,7 @@ def fixture(root):
 #include <optional>
 #include <string>
 #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackInfo.h"
+#include "cores/VideoPlayer/VideoRenderers/DVConversionWay.h"
 namespace KODI::WINDOWING::GBM::HDR10_TUNNEL {
 '''
     yield method(tunnel, 'constexpr bool InfoNativeDolbyVision(')
@@ -93,6 +94,9 @@ struct CDVBridgeGLES {
   bool m_convertDrawn = false, m_convertDrawnNow = false;
   const char* m_convertLayers = "";
   unsigned m_convertInfo = 0;
+  DVBRIDGE::CConversionWay m_convertWay;
+  unsigned m_convertFramebuffer = 0;
+  bool m_convertAtOnce = false; // (3.0: drawn into the window itself, with nothing left to copy)
   Setting m_convertMapping;
   static unsigned int ContentMappingVideo() { return g_cm40Video.load(); }
 '''
@@ -111,14 +115,14 @@ struct CDVBridgeGLES {
 '''
     yield cut(converted, '    m_convertLayers =', '    // Hades: and what the blocks')
     yield cut(converted, '    const bool sdr =', '    Layer importedLayer')
-    yield cut(converted, '  m_convertPath = m_convertRequest;', '  m_convertDrawnNow = !dvbridge_render_reused')
-    yield '  }\n  void Map(unsigned video, ConversionPath path) {\n    RequestConversion(video, path);\n'
+    yield cut(converted, '  m_convertPath = m_convertRequest;', '  m_convertDrawnNow = ')
+    yield '  }\n  bool Map(unsigned video, ConversionPath path, bool repeat = false) {\n    RequestConversion(video, path);\n'
     yield cut(plain, '  m_convertInfo = 0;', '  if (!m_plainMapped')
-    yield cut(plain, '  m_convertPath = m_convertRequest;', '  m_convertDrawnNow = !dvbridge_render_reused')
-    yield '  }\n  bool Copy(bool success) {\n'
+    yield cut(plain, '  m_convertPath = m_convertRequest;', '  m_convertDrawnNow = ')
+    yield '    return true;\n  }\n  bool Copy(bool success, unsigned framebuffer = 0, int shiftX = 0, int shiftY = 0) {\n'
     yield cut(copy, '  if (m_convertPath != m_convertRequest', '  const pl_tex picture')
     yield '  if (!success)\n    return false;\n'
-    yield cut(copy, '  m_convertCopied = true;', '\n}')
+    yield cut(copy, '\n  m_convertCopied = true;', '\n}')
     yield '\n  }\n};\n'
     yield r'''
 struct Screen {
