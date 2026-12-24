@@ -91,8 +91,12 @@ manager = read('xbmc/guilib/GUIWindowManager.cpp')
 for draws, times in (('void CGUIWindowManager::RenderPassSingle() const', 2), ('void CGUIWindowManager::RenderPassDual() const', 4)):
     b = body(manager, draws)
     need(b.count('DrawWindow(') == times and 'DoRender(' not in b, f'{draws}: a window that is not cut to the shape of the screen')
-need('CCutToScreenShape cut(window->GetID() != WINDOW_FULLSCREEN_VIDEO);' in body(manager, 'void DrawWindow('),
+cut = body(manager, 'explicit CCutToScreenShape(int window)')
+need('CCutToScreenShape cut(window->GetID());' in body(manager, 'void DrawWindow(') and 'if (window == WINDOW_FULLSCREEN_VIDEO ||' in cut,
      'the shape of the screen cuts the picture of the video, or not the menus')
+need('picture = window == WINDOW_SLIDESHOW || window == WINDOW_VISUALISATION || window == WINDOW_FULLSCREEN_GAME;' in cut and
+     'beside = picture ? EdgeInsets{} : info.guiInsets;' in cut and all(f'beside.{edge}' in cut for edge in ('left', 'top', 'right', 'bottom')),
+     'what a skin draws beside the menus is seen, or a photograph is cut')
 fillers = read('xbmc/settings/Settings.cpp')
 for sid in FILM:
     name = (xml[sid].findtext('constraints/options') or '').strip() if xml.get(sid) is not None else None
