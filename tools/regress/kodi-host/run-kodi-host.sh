@@ -2106,7 +2106,7 @@ check_built() {
   elif [ "$t" = steporder ]; then
     v=$(rg_exact_checks "$L" 15 0 "STEP ORDER PASSED (46495 records, 0 failed)")
   elif [ "$t" = skinchoice ]; then
-    v=$(rg_exact_checks "$L" 206 0 "SKIN CHOICE PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 209 0 "SKIN CHOICE PASSED (0 failed)")
   elif [ "$t" = replacement ]; then
     v=$(rg_exact_checks "$L" 65 0 "REPLACEMENT PASSED (0 failed)")
   elif [ "$t" = install ]; then
@@ -2304,7 +2304,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 15 "$want" "STEP ORDER FAILED (46495 records, $want failed)" \
               "$H/window/step_order_expected.tsv" "$name")
       elif [ "$t" = skinchoice ]; then
-        v=$(rg_exact_checks "$D/run.log" 206 "$want" "SKIN CHOICE FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 209 "$want" "SKIN CHOICE FAILED ($want failed)" \
               "$H/window/skin_choice.tsv" "$name")
       elif [ "$t" = replacement ]; then
         v=$(rg_exact_checks "$D/run.log" 65 "$want" "REPLACEMENT FAILED ($want failed)" \

@@ -88,6 +88,12 @@ bool LangContext::SetLanguage(const string&, bool reloadServices)
         language = method(lang, 'bool CLangInfo::SetLanguage(')
         print(language[language.rindex('  if (reloadServices)'):], file=out)
         print(method(app, 'bool CApplication::LoadLanguage('), file=out)
+        # The end of the start, which says whether the interface is ready.
+        boot = method(app, 'bool CApplication::Initialize()')
+        print('template<class T>\n'
+              'bool CApplication::EndOfStart(bool guiCreated, bool uiInitializationFinished, T* profileManager)\n{',
+              file=out)
+        print(boot[boot.index('  // if the user interfaces has been fully initialized'):], file=out)
         windows = (xbmc / 'guilib/GUIWindowManager.cpp').read_text(encoding='utf-8')
         # Use the real add/remove and deferred-delete paths. A profile
         # switch happens after UI_READY has retired the initial splash.

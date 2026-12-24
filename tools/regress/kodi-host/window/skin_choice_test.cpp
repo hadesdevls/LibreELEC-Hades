@@ -1057,6 +1057,8 @@ struct CApplication
   }
   void ConfigureAndEnableAddons() { ++configured; }
   void DoneInitializing() { init = false; }
+  template<class T>
+  bool EndOfStart(bool guiCreated, bool uiInitializationFinished, T* profileManager);
   bool OnAction(const CAction&);
   void SetLoggingIn(bool);
   bool LoadLanguage(bool);
@@ -1832,6 +1834,30 @@ void checkProfileTiming()
   check("the profile still opens after startup readiness",
         active == WINDOW_HOME && viewed == vector<string>{"beta"} && ready == 1 &&
         !windows.IsSwitchingProfile());
+
+  struct
+  {
+    bool UsingLoginScreen() const { return login; }
+    bool login;
+  } atStart{true};
+  start("skin.previous");
+  windows.CreateWindows();
+  app->init = true;
+  active = WINDOW_LOGIN_SCREEN;
+  app->EndOfStart(true, false, &atStart);
+  check("the login screen of the start does not say that the interface is ready", !ready);
+  disk[key(1, "skin.estuary")] = "beta";
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  app->handling->ProcessPendingSkinReload();
+  check("a profile chosen in the login screen of the start opens",
+        active == WINDOW_HOME && viewed == vector<string>{"beta"} && ready == 1 &&
+        !windows.IsSwitchingProfile());
+  start("skin.previous");
+  app->init = true;
+  atStart.login = false;
+  app->EndOfStart(true, false, &atStart);
+  check("a start window of the skin still has to end", app->init && !ready);
 
   start("skin.previous");
   answer.confirmed = true;
