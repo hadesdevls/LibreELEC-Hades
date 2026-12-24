@@ -1,0 +1,1366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:39:57 +0000
+Subject: [PATCH] [Hades][AudioEngine] Set the size, level and distance of
+ speakers
+
+For speakers that have no receiver in front. A small speaker gives what
+is below its crossover to the subwoofer, with Linkwitz-Riley filters of
+fourth order, that add up to an even sound. Everything goes down by as
+much as the speaker that is raised most, so nothing gets louder. The
+nearer speakers wait for the farthest.
+
+Also the sound that helps to set them: noise without deep bass for the
+speakers, and only deep bass for the subwoofer, one after another or on
+the one that is being changed.
+
+Nothing plays this yet.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   4 +
+ .../cores/AudioEngine/Utils/AESpeakerTest.cpp | 108 +++++
+ xbmc/cores/AudioEngine/Utils/AESpeakerTest.h  |  49 +++
+ xbmc/cores/AudioEngine/Utils/AESpeakers.cpp   | 380 ++++++++++++++++++
+ xbmc/cores/AudioEngine/Utils/AESpeakers.h     | 149 +++++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   3 +
+ .../AudioEngine/Utils/test/TestAEPcmStore.cpp | 121 ++++++
+ .../Utils/test/TestAESpeakerTest.cpp          | 116 ++++++
+ .../AudioEngine/Utils/test/TestAESpeakers.cpp | 322 +++++++++++++++
+ 9 files changed, 1252 insertions(+)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AESpeakerTest.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AESpeakerTest.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AESpeakers.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AESpeakers.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAEPcmStore.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAESpeakerTest.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAESpeakers.cpp
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index d0270eb80e849869b050e81db5677e97adb1acf6..d02eb243a9b1c8e20bce8126d6f864edb62662b9 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -24,6 +24,8 @@ set(SOURCES AEResampleFactory.cpp
+             Utils/AERoomDesign.cpp
+             Utils/AERoomFile.cpp
+             Utils/AERoomProcessor.cpp
++            Utils/AESpeakerTest.cpp
++            Utils/AESpeakers.cpp
+             Utils/AEStreamInfo.cpp
+             Utils/AEUtil.cpp
+             Utils/PackerMAT.cpp)
+@@ -79,6 +81,8 @@ set(HEADERS AEResampleFactory.h
+             Utils/AERoomDesign.h
+             Utils/AERoomFile.h
+             Utils/AERoomProcessor.h
++            Utils/AESpeakerTest.h
++            Utils/AESpeakers.h
+             Utils/AEStreamData.h
+             Utils/AEStreamInfo.h
+             Utils/AEUtil.h
+diff --git a/xbmc/cores/AudioEngine/Utils/AESpeakerTest.cpp b/xbmc/cores/AudioEngine/Utils/AESpeakerTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c37cc21b92035f156cdb4c631863df92f2f75229
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AESpeakerTest.cpp
+@@ -0,0 +1,108 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AESpeakerTest.h"
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <complex>
++#include <numbers>
++#include <random>
++#include <utility>
++
++extern "C"
++{
++#include <libavutil/tx.h>
++}
++
++namespace AE::SPEAKERS
++{
++namespace
++{
++constexpr double FADE_SECONDS = 0.06;
++constexpr double SUBWOOFER_DB = 10;
++} // namespace
++
++std::vector<float> Noise(unsigned int sampleRate, double low, double high, double db)
++{
++  // More than a second: the ear does not hear that it repeats. (FFmpeg has no fast way for
++  // anything longer than this.)
++  const size_t length =
++      std::min<size_t>(std::bit_ceil(static_cast<size_t>(sampleRate) * 2), 262144);
++  std::vector<float> noise(length);
++  AVTXContext* context = nullptr;
++  av_tx_fn run{};
++  const double unit = 1;
++  if (av_tx_init(&context, &run, AV_TX_DOUBLE_RDFT, 1, static_cast<int>(length), &unit,
++                 AV_TX_UNALIGNED) < 0)
++    return noise;
++  // As many tones as fit, with the same power in each octave, and each at its own moment.
++  std::vector<std::complex<double>> tones(length / 2 + 16);
++  std::vector<double> time(length + 16);
++  std::mt19937 dice(1);
++  const auto bin = [&](double frequency)
++  { return static_cast<size_t>(std::lround(frequency * length / sampleRate)); };
++  for (size_t i = std::max<size_t>(bin(low), 1); i <= bin(high) && i < length / 2; ++i)
++    tones[i] = std::polar(1 / std::sqrt(i), 2 * std::numbers::pi * dice() / 4294967296.);
++  run(context, time.data(), tones.data(), sizeof(std::complex<double>));
++  av_tx_uninit(&context);
++
++  double power = 0;
++  for (size_t i = 0; i < length; ++i)
++    power += time[i] * time[i];
++  if (power <= 0)
++    return noise;
++  const double scale = std::pow(10., db / 20) / std::sqrt(power / length);
++  for (size_t i = 0; i < length; ++i)
++    noise[i] = static_cast<float>(time[i] * scale);
++  return noise;
++}
++
++TestSound::TestSound(std::vector<AEChannel> speakers, unsigned int sampleRate, bool louder)
++  : m_speakers(std::move(speakers)),
++    m_hiss(Noise(sampleRate, 500, 2000, TEST_DB)),
++    m_rumble(Noise(sampleRate, 40, 80, TEST_DB - (louder ? SUBWOOFER_DB : 0))),
++    m_step(static_cast<float>(1 / (FADE_SECONDS * sampleRate)))
++{
++}
++
++void TestSound::Play(std::optional<AEChannel> speaker)
++{
++  m_next.reset();
++  if (const auto found =
++          speaker ? std::find(m_speakers.begin(), m_speakers.end(), *speaker) : m_speakers.end();
++      found != m_speakers.end())
++    m_next = found - m_speakers.begin();
++}
++
++bool TestSound::Fill(float* to, size_t frames)
++{
++  const size_t count = m_speakers.size();
++  std::fill_n(to, frames * count, 0.f);
++  bool heard = false;
++  for (size_t n = 0; n < frames; ++n)
++  {
++    if (m_now != m_next)
++    {
++      m_level = std::max(0.f, m_level - m_step);
++      if (m_level == 0)
++        m_now = m_next;
++    }
++    else if (m_now)
++      m_level = std::min(1.f, m_level + m_step);
++    if (!m_now)
++      continue;
++    const auto& noise = m_speakers[*m_now] == AE_CH_LFE ? m_rumble : m_hiss;
++    to[n * count + *m_now] = noise[m_at % noise.size()] * m_level;
++    ++m_at;
++    heard = true;
++  }
++  return heard;
++}
++} // namespace AE::SPEAKERS
+diff --git a/xbmc/cores/AudioEngine/Utils/AESpeakerTest.h b/xbmc/cores/AudioEngine/Utils/AESpeakerTest.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa7135da876bd2ff6e5652e64c3aa4a3f83692f1
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AESpeakerTest.h
+@@ -0,0 +1,49 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEChannelData.h"
++
++#include <cstddef>
++#include <optional>
++#include <vector>
++
++namespace AE::SPEAKERS
++{
++// As loud as people talking in a film (dB under full scale, RMS). No speaker nor ear is
++// surprised by it, and it can be compared with what will play.
++constexpr double TEST_DB = -27;
++
++// Pink noise with nothing outside of two frequencies, that can be repeated without a seam.
++[[nodiscard]] std::vector<float> Noise(unsigned int sampleRate, double low, double high, double db);
++
++// A sound to compare the speakers of an output: a soft hiss of the tones that the ear knows
++// best (500 to 2000 Hz), and a rumble for the subwoofer (40 to 80 Hz). It goes from one to
++// another little by little, without a click.
++class TestSound
++{
++public:
++  // Louder: what this subwoofer gets, it plays 10 dB louder than the others (SpeakerSet).
++  TestSound(std::vector<AEChannel> speakers, unsigned int sampleRate, bool louder);
++  // Which one sounds from now on. None: silence.
++  void Play(std::optional<AEChannel> speaker);
++  // The next frames, interleaved. False: they are silent, and so will be the next ones.
++  bool Fill(float* to, size_t frames);
++
++private:
++  std::vector<AEChannel> m_speakers;
++  std::vector<float> m_hiss;
++  std::vector<float> m_rumble;
++  size_t m_at{0};
++  std::optional<size_t> m_now;
++  std::optional<size_t> m_next;
++  float m_level{0};
++  float m_step;
++};
++} // namespace AE::SPEAKERS
+diff --git a/xbmc/cores/AudioEngine/Utils/AESpeakers.cpp b/xbmc/cores/AudioEngine/Utils/AESpeakers.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..292312cec602a60b6581c659ce1ec769051a444e
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AESpeakers.cpp
+@@ -0,0 +1,380 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AESpeakers.h"
++
++#include "AEPeqProcessor.h"
++
++#include <algorithm>
++#include <charconv>
++#include <cmath>
++#include <numbers>
++#include <utility>
++
++namespace AE::SPEAKERS
++{
++namespace
++{
++constexpr std::pair<AEChannel, std::string_view> NAMES[]{
++    {AE_CH_FL, "FL"}, {AE_CH_FR, "FR"},     {AE_CH_FC, "FC"},    {AE_CH_LFE, "LFE"},
++    {AE_CH_BL, "BL"}, {AE_CH_BR, "BR"},     {AE_CH_BC, "BC"},    {AE_CH_SL, "SL"},
++    {AE_CH_SR, "SR"}, {AE_CH_FLOC, "FLOC"}, {AE_CH_FROC, "FROC"}};
++constexpr std::string_view GROUPS[]{"front", "centre", "side", "back"};
++// The channel of the subwoofer is played this much louder than the others.
++constexpr double SUBWOOFER_DB = 10;
++// Two channels with the same bass, at full level, still fit in it.
++constexpr double ROOM_DB = 6;
++constexpr double SETTLE_SECONDS = 0.1;
++constexpr size_t PART = 1024;
++
++PEQ::Biquad Half(double frequency, unsigned int rate, bool high)
++{
++  // From the Audio EQ Cookbook by Robert Bristow-Johnson, with the Q of Butterworth.
++  const double angle = 2 * std::numbers::pi * frequency / rate;
++  const double alpha = std::sin(angle) / std::numbers::sqrt2;
++  const double cosine = std::cos(angle);
++  const double scale = 1 / (1 + alpha);
++  const double side = (high ? 1 + cosine : 1 - cosine) / 2 * scale;
++  return {side, high ? -2 * side : 2 * side, side, -2 * cosine * scale, (1 - alpha) * scale};
++}
++
++// The time between a speaker and the farthest one, in frames.
++size_t Wait(double metres, double farthest, unsigned int rate)
++{
++  return static_cast<size_t>(std::lround((farthest - metres) / METRES_PER_SECOND * rate));
++}
++} // namespace
++
++std::optional<Group> GroupOf(AEChannel speaker)
++{
++  switch (speaker)
++  {
++    case AE_CH_FL:
++    case AE_CH_FR:
++    case AE_CH_FLOC:
++    case AE_CH_FROC:
++      return Group::FRONT;
++    case AE_CH_FC:
++      return Group::CENTRE;
++    case AE_CH_SL:
++    case AE_CH_SR:
++      return Group::SIDE;
++    case AE_CH_BL:
++    case AE_CH_BR:
++    case AE_CH_BC:
++      return Group::BACK;
++    default:
++      return {};
++  }
++}
++
++std::string_view NameOf(AEChannel speaker)
++{
++  for (const auto& [known, name] : NAMES)
++    if (known == speaker)
++      return name;
++  return {};
++}
++
++SpeakerSet::Speaker SpeakerSet::Of(AEChannel speaker) const
++{
++  const auto found = speakers.find(speaker);
++  return found == speakers.end() ? Speaker{} : found->second;
++}
++
++void SpeakerSet::Put(AEChannel speaker, const Speaker& how)
++{
++  if (how == Speaker{})
++    speakers.erase(speaker);
++  else
++    speakers[speaker] = how;
++}
++
++bool SpeakerSet::MovesBass() const
++{
++  return std::any_of(cuts.begin(), cuts.end(), [](unsigned int cut) { return cut != 0; });
++}
++
++double SpeakerSet::LoweredDb() const
++{
++  double loudest = 0;
++  for (const auto& [speaker, how] : speakers)
++    loudest = std::max(loudest, how.db);
++  return loudest + (MovesBass() && !louder ? ROOM_DB : 0);
++}
++
++bool SpeakerSet::ChangesSound() const
++{
++  return !speakers.empty() || MovesBass();
++}
++
++Bass::Bass(const SpeakerSet& setup, std::span<const AEChannel> speakers, unsigned int sampleRate)
++  : m_count(speakers.size()),
++    m_level(setup.louder ? std::pow(10., -SUBWOOFER_DB / 20) : 1)
++{
++  const auto subwoofer = std::find(speakers.begin(), speakers.end(), AE_CH_LFE);
++  // Without one, each speaker keeps its bass.
++  if (subwoofer == speakers.end())
++    return;
++  m_subwoofer = subwoofer - speakers.begin();
++  std::vector<unsigned int> cuts;
++  for (size_t i = 0; i < speakers.size(); ++i)
++  {
++    const auto group = GroupOf(speakers[i]);
++    const unsigned int cut = group ? setup.cuts[static_cast<size_t>(*group)] : 0;
++    if (cut == 0)
++      continue;
++    const size_t place = std::find(cuts.begin(), cuts.end(), cut) - cuts.begin();
++    if (place == cuts.size())
++    {
++      cuts.push_back(cut);
++      m_low.push_back({Half(cut, sampleRate, false)});
++    }
++    m_speakers.push_back({i, place, {Half(cut, sampleRate, true)}});
++  }
++  m_sums.resize(cuts.size());
++}
++
++double Bass::Filter::Next(double value)
++{
++  for (auto& state : states)
++  {
++    const double out = section.b0 * value + state[0];
++    state[0] = section.b1 * value + state[1] - section.a1 * out;
++    state[1] = section.b2 * value - section.a2 * out;
++    value = out;
++  }
++  return value;
++}
++
++void Bass::Filter::Settle()
++{
++  // What is left of a sound that ended long ago would only make the filter slow.
++  for (auto& state : states)
++    if (std::abs(state[0]) < 1.e-60 && std::abs(state[1]) < 1.e-60)
++      state[0] = state[1] = 0;
++}
++
++void Bass::Process(std::span<float* const> planes, size_t frames)
++{
++  if (Neutral())
++    return;
++  const size_t stride = planes.size() == 1 ? m_count : 1;
++  const auto sample = [&](size_t speaker, size_t n) -> float&
++  { return planes.size() == 1 ? planes[0][n * stride + speaker] : planes[speaker][n]; };
++  for (size_t n = 0; n < frames; ++n)
++  {
++    std::fill(m_sums.begin(), m_sums.end(), 0.);
++    for (auto& speaker : m_speakers)
++    {
++      float& place = sample(speaker.place, n);
++      // One damaged sample must not stay in the filters.
++      const double value = std::isfinite(place) ? static_cast<double>(place) : 0;
++      m_sums[speaker.cut] += value;
++      place = static_cast<float>(speaker.high.Next(value));
++    }
++    double bass = 0;
++    for (size_t i = 0; i < m_low.size(); ++i)
++      bass += m_low[i].Next(m_sums[i]);
++    float& subwoofer = sample(m_subwoofer, n);
++    subwoofer = static_cast<float>(static_cast<double>(subwoofer) + m_level * bass);
++  }
++  for (auto& speaker : m_speakers)
++    speaker.high.Settle();
++  for (auto& low : m_low)
++    low.Settle();
++}
++
++void Bass::Discontinuity()
++{
++  const auto clear = [](Filter& filter)
++  {
++    for (auto& state : filter.states)
++      state[0] = state[1] = 0;
++  };
++  for (auto& speaker : m_speakers)
++    clear(speaker.high);
++  for (auto& low : m_low)
++    clear(low);
++}
++
++Processor::Processor(const SpeakerSet& setup,
++                     std::span<const AEChannel> speakers,
++                     unsigned int sampleRate)
++  : m_bass(std::make_unique<Bass>(setup, speakers, sampleRate)),
++    m_count(speakers.size()),
++    m_settle(static_cast<size_t>(SETTLE_SECONDS * sampleRate)),
++    m_fade(static_cast<size_t>(PEQ::FADE_SECONDS * sampleRate))
++{
++  double farthest = 0;
++  for (const auto speaker : speakers)
++    farthest = std::max(farthest, setup.Of(speaker).metres);
++  // The same for every output of this place, whatever speakers it opens with.
++  const double lowered = setup.LoweredDb();
++  ROOM::Plan plan;
++  for (const auto speaker : speakers)
++  {
++    const auto how = setup.Of(speaker);
++    const size_t wait = Wait(how.metres, farthest, sampleRate);
++    const double db = how.db - lowered;
++    plan.speakers.push_back({wait, db == 0 ? 1.f : static_cast<float>(std::pow(10., db / 20))});
++    plan.length = std::max(plan.length, wait + 1);
++  }
++  m_neutral = m_bass->Neutral() && plan.Neutral();
++  m_trim = std::make_unique<ROOM::Processor>(std::move(plan), sampleRate);
++  m_samples.resize(m_count * PART);
++}
++
++std::unique_ptr<Processor> Processor::Follow(std::unique_ptr<Processor> previous, bool fade)
++{
++  auto trim = m_trim->Follow(previous ? std::move(previous->m_trim) : nullptr, fade);
++  if (previous)
++    previous->m_trim = std::move(trim);
++  const bool last = previous && !previous->m_bass->Neutral();
++  if (fade && (last || !m_bass->Neutral()))
++  {
++    if (last)
++      m_last = std::move(previous->m_bass);
++    m_left = m_settle + m_fade;
++  }
++  return previous;
++}
++
++void Processor::MoveBass(std::span<float* const> planes, size_t frames)
++{
++  const size_t stride = planes.size() == 1 ? m_count : 1;
++  std::array<float*, AE_CH_MAX> now;
++  std::array<float*, AE_CH_MAX> next;
++  size_t done = 0;
++  const auto rest = [&]
++  {
++    for (size_t i = 0; i < planes.size(); ++i)
++      now[i] = planes[i] + done * stride;
++    return std::span<float* const>(now.data(), planes.size());
++  };
++  // The new one plays a copy, unheard until its low filters are as they should.
++  while (m_left > 0 && done < frames)
++  {
++    const size_t part = std::min({frames - done, m_left, PART});
++    const auto last = rest();
++    for (size_t i = 0; i < m_count; ++i)
++    {
++      next[i] = &m_samples[i * PART];
++      const float* from = planes.size() == 1 ? now[0] + i : now[i];
++      for (size_t n = 0; n < part; ++n)
++        next[i][n] = from[n * stride];
++    }
++    if (m_last)
++      m_last->Process(last, part);
++    m_bass->Process({next.data(), m_count}, part);
++    for (size_t i = 0; i < m_count; ++i)
++    {
++      float* sample = planes.size() == 1 ? now[0] + i : now[i];
++      for (size_t n = m_left > m_fade ? m_left - m_fade : 0; n < part; ++n)
++      {
++        const float t = 1 - static_cast<float>(m_left - n) / static_cast<float>(m_fade);
++        float& value = sample[n * stride];
++        value += t * t * (3 - 2 * t) * (next[i][n] - value);
++      }
++    }
++    m_left -= part;
++    done += part;
++  }
++  if (done < frames)
++    m_bass->Process(rest(), frames - done);
++}
++
++void Processor::Discontinuity()
++{
++  m_left = 0;
++  m_bass->Discontinuity();
++  m_trim->Discontinuity();
++}
++
++std::unique_ptr<Processor> Trimmed::Make(const SpeakerSet* setup, const SOUND::Output& output)
++{
++  return std::make_unique<Processor>(setup ? *setup : SpeakerSet{}, output.speakers,
++                                     output.sampleRate);
++}
++
++namespace
++{
++std::string Text(double value)
++{
++  char text[32];
++  const auto [end, error] = std::to_chars(text, text + sizeof(text), value);
++  return {text, end};
++}
++
++std::string_view Word(std::string_view& text)
++{
++  const auto word = text.substr(0, text.find(' '));
++  text.remove_prefix(std::min(text.size(), word.size() + 1));
++  return word;
++}
++} // namespace
++
++// "level FL -2.5", "metres FL 3.1", "small front 80" and "subwoofer 0", one in each line.
++std::string Trimmed::Write(const Choice& choice)
++{
++  const SpeakerSet& setup = *choice.filters;
++  std::string text = choice.on ? " on\n" : " off\n";
++  for (const auto& [speaker, how] : setup.speakers)
++  {
++    const std::string name(NameOf(speaker));
++    text +=
++        "level " + name + ' ' + Text(how.db) + "\nmetres " + name + ' ' + Text(how.metres) + '\n';
++  }
++  for (size_t i = 0; i < setup.cuts.size(); ++i)
++    if (setup.cuts[i])
++      text += "small " + std::string(GROUPS[i]) + ' ' + std::to_string(setup.cuts[i]) + '\n';
++  if (!setup.louder)
++    text += "subwoofer 0\n";
++  return text;
++}
++
++std::optional<Choice> Trimmed::Parse(std::string file)
++{
++  std::string_view text = file;
++  const bool on = text.starts_with(" on\n");
++  if (!on && !text.starts_with(" off\n"))
++    return {};
++  text.remove_prefix(on ? 4 : 5);
++  SpeakerSet setup;
++  while (!text.empty())
++  {
++    auto line = text.substr(0, text.find('\n'));
++    if (line.size() == text.size())
++      return {};
++    text.remove_prefix(line.size() + 1);
++    const auto what = Word(line);
++    const auto which = what == "subwoofer" ? std::string_view() : Word(line);
++    double value = 0;
++    const auto [end, error] = std::from_chars(line.data(), line.data() + line.size(), value);
++    if (error != std::errc() || end != line.data() + line.size() || !std::isfinite(value))
++      return {};
++    const auto speaker = std::find_if(std::begin(NAMES), std::end(NAMES),
++                                      [&](const auto& name) { return name.second == which; });
++    const auto group = std::find(std::begin(GROUPS), std::end(GROUPS), which);
++    if (what == "level" && speaker != std::end(NAMES) && std::abs(value) <= MAX_DB)
++      setup.speakers[speaker->first].db = value;
++    else if (what == "metres" && speaker != std::end(NAMES) && value >= MIN_METRES &&
++             value <= MAX_METRES)
++      setup.speakers[speaker->first].metres = value;
++    else if (what == "small" && group != std::end(GROUPS) && value >= MIN_CUT && value <= MAX_CUT)
++      setup.cuts[group - std::begin(GROUPS)] = static_cast<unsigned int>(value);
++    else if (what == "subwoofer" && value == 0)
++      setup.louder = false;
++    else
++      return {};
++  }
++  return Choice{std::make_shared<const SpeakerSet>(std::move(setup)), on};
++}
++} // namespace AE::SPEAKERS
++
++template class AE::SOUND::Control<AE::SPEAKERS::Trimmed>;
+diff --git a/xbmc/cores/AudioEngine/Utils/AESpeakers.h b/xbmc/cores/AudioEngine/Utils/AESpeakers.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2c113aa15e3d839672eff58bd6930814f67adb6
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AESpeakers.h
+@@ -0,0 +1,149 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPcmControl.h"
++#include "AEPeqDesign.h"
++#include "AERoomProcessor.h"
++
++#include <array>
++#include <map>
++#include <memory>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace AE::SPEAKERS
++{
++constexpr double MAX_DB = 12;
++constexpr double MIN_METRES = 0.3;
++constexpr double MAX_METRES = 20;
++constexpr double USUAL_METRES = 3;
++constexpr double METRES_PER_SECOND = 343; // Sound, in air at 20 degrees.
++constexpr unsigned int MIN_CUT = 40;
++constexpr unsigned int MAX_CUT = 200;
++
++// The speakers that are of the same kind in a room.
++enum class Group
++{
++  FRONT,
++  CENTRE,
++  SIDE,
++  BACK,
++  COUNT
++};
++[[nodiscard]] std::optional<Group> GroupOf(AEChannel speaker); // None: the subwoofer.
++// "FL", as the files of this name them. None: it is not one that an output can have.
++[[nodiscard]] std::string_view NameOf(AEChannel speaker);
++
++// What the user says of the speakers of one output.
++struct SpeakerSet
++{
++  struct Speaker
++  {
++    double db{0};
++    double metres{USUAL_METRES}; // From where people sit.
++    bool operator==(const Speaker&) const = default;
++  };
++  std::map<AEChannel, Speaker> speakers; // Those that are not as usual.
++  // Small ones: under this frequency (Hz) their sound goes to the subwoofer. 0: it stays.
++  std::array<unsigned int, static_cast<size_t>(Group::COUNT)> cuts{};
++  // Films and receivers count on a subwoofer that plays its channel 10 dB louder than the
++  // others: what comes from them goes in that much lower. False: this one does not.
++  bool louder{true};
++
++  Speaker Of(AEChannel speaker) const;
++  void Put(AEChannel speaker, const Speaker& how);
++  // Small speakers, and what their bass needs.
++  bool MovesBass() const;
++  // How far down everything goes, so that none gets louder than it was.
++  double LoweredDb() const;
++  bool ChangesSound() const;
++  bool operator==(const SpeakerSet&) const = default;
++};
++
++// Moves the bass of the small speakers to the subwoofer, in place. Two filters of fourth
++// order (Linkwitz and Riley) split it: what they leave in each one adds up to the same level
++// at every frequency.
++class Bass
++{
++public:
++  Bass(const SpeakerSet& setup, std::span<const AEChannel> speakers, unsigned int sampleRate);
++  bool Neutral() const { return m_low.empty(); }
++  // One plane of interleaved samples, or one for each speaker.
++  void Process(std::span<float* const> planes, size_t frames);
++  void Discontinuity();
++
++private:
++  struct Filter // One section after another, twice the same.
++  {
++    PEQ::Biquad section;
++    double states[2][2]{};
++    double Next(double value);
++    void Settle();
++  };
++  struct Speaker
++  {
++    size_t place;
++    size_t cut;
++    Filter high;
++  };
++  size_t m_count;
++  size_t m_subwoofer{0};
++  double m_level{1};
++  std::vector<Speaker> m_speakers;
++  std::vector<Filter> m_low; // One for each frequency.
++  std::vector<double> m_sums;
++};
++
++// All of it, before and after what the other parts do to the sound: the bass first, and at
++// the end the level and the distance. A nearer speaker waits for the farthest one, which
++// does not: nothing gets later for the picture.
++class Processor
++{
++public:
++  Processor(const SpeakerSet& setup, std::span<const AEChannel> speakers, unsigned int sampleRate);
++  std::unique_ptr<Processor> Follow(std::unique_ptr<Processor> previous, bool fade);
++  bool Fading() const { return m_left > 0 || m_trim->Fading(); }
++  bool Neutral() const { return m_neutral; }
++  void MoveBass(std::span<float* const> planes, size_t frames);
++  void Trim(std::span<float* const> planes, size_t frames) { m_trim->Process(planes, frames); }
++  size_t Rest() const { return m_trim->Rest(); }
++  void Discontinuity();
++
++private:
++  bool m_neutral;
++  std::unique_ptr<Bass> m_bass;
++  std::unique_ptr<Bass> m_last; // The one that fades out.
++  std::unique_ptr<ROOM::Processor> m_trim;
++  size_t m_count;
++  size_t m_settle; // The low filters start from nothing, and need this to be as they should.
++  size_t m_fade;
++  size_t m_left{0};
++  std::vector<float> m_samples; // Room for a part of a block.
++};
++
++struct Trimmed
++{
++  using Content = SpeakerSet;
++  using Processor = SPEAKERS::Processor;
++  static std::unique_ptr<Processor> Make(const SpeakerSet* setup, const SOUND::Output& output);
++
++  static constexpr std::string_view TITLE = "# LibreELEC Hades PCM speakers 1 ";
++  static constexpr size_t MAX_FILE = 4096;
++  static std::string Write(const SOUND::Choice<SpeakerSet>& choice);
++  static std::optional<SOUND::Choice<SpeakerSet>> Parse(std::string text);
++};
++using Choice = SOUND::Choice<SpeakerSet>;
++using Control = SOUND::Control<Trimmed>;
++} // namespace AE::SPEAKERS
++
++extern template class AE::SOUND::Control<AE::SPEAKERS::Trimmed>;
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index f027b895ad652c359da693c73ad556a2ae8b34af..14f9963ca093c3cb39b6351ffc49a7bd6b2dd9e9 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEChannelLayout.cpp
+             TestAEPackIEC61937.cpp
+             TestAEPcmChannels.cpp
++            TestAEPcmStore.cpp
+             TestAEPeqControl.cpp
+             TestAEPeqDesign.cpp
+             TestAEPeqImport.cpp
+@@ -13,6 +14,8 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAERoomFile.cpp
+             TestAERoomProcessor.cpp
+             TestAESoftClamp.cpp
++            TestAESpeakerTest.cpp
++            TestAESpeakers.cpp
+             TestAEStreamParser.cpp
+             TestDTSFirstFrame.cpp
+             TestEAC3Burst.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPcmStore.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmStore.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e74da04d3020e9a0cd2997a395374c4dddd453fb
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmStore.cpp
+@@ -0,0 +1,121 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEPcmStore.h"
++#include "cores/AudioEngine/Utils/AERoomDesign.h"
++#include "cores/AudioEngine/Utils/AESpeakers.h"
++
++#if defined(TARGET_LINUX)
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <memory>
++#include <stdlib.h>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++// The files of the room correction and of the speakers. Those of the equalizer, and what they
++// have in common, are in TestAEPeqStore.
++namespace
++{
++using namespace AE;
++using namespace AE::SOUND;
++namespace fs = std::filesystem;
++
++ROOM::Choice Chosen(const ROOM::Correction*)
++{
++  ROOM::Version version{48000, {{0.5f, -0.25f, 1.e-9f}, {1}}, {{AE_CH_FL, AE_CH_FL, 0, 0.5, 2.5}}};
++  return {std::make_shared<const ROOM::Room>(ROOM::Room{"room\n48.wav", {std::move(version)}, 3.5}),
++          true};
++}
++
++SPEAKERS::Choice Chosen(const SPEAKERS::Trimmed*)
++{
++  SPEAKERS::SpeakerSet set;
++  set.cuts[0] = 80;
++  set.Put(AE_CH_FL, {-2.5, 2.4});
++  return {std::make_shared<const SPEAKERS::SpeakerSet>(set), true};
++}
++
++template<class Kind>
++struct TestAEPcmStore : testing::Test
++{
++  void SetUp() override
++  {
++    auto pattern = (fs::temp_directory_path() / "pcm-XXXXXX").string();
++    ASSERT_NE(nullptr, mkdtemp(pattern.data()));
++    folder = pattern;
++    file = folder / "sound.bin";
++  }
++  void TearDown() override
++  {
++    if (!folder.empty())
++      fs::remove_all(folder);
++  }
++  static std::string Bytes(const fs::path& path)
++  {
++    std::ifstream input(path, std::ios::binary);
++    return {std::istreambuf_iterator<char>(input), {}};
++  }
++
++  fs::path folder, file;
++};
++using Kinds = testing::Types<ROOM::Correction, SPEAKERS::Trimmed>;
++TYPED_TEST_SUITE(TestAEPcmStore, Kinds);
++
++TYPED_TEST(TestAEPcmStore, EachOutputHasItsFile)
++{
++  auto chosen = Chosen(static_cast<const TypeParam*>(nullptr));
++  const std::string file = this->file, key = "0123456789abcdef";
++  const auto own = OwnFile(file, key);
++  EXPECT_EQ(this->folder / ("sound-" + key + ".bin"), own);
++  EXPECT_FALSE(LoadChoice<TypeParam>(own).damaged);
++  for (const bool on : {true, false})
++  {
++    chosen.on = on;
++    ASSERT_TRUE(SaveChoice<TypeParam>(own, chosen));
++    std::vector<std::string> damaged;
++    const auto all = LoadOwn<TypeParam>(file, damaged);
++    EXPECT_TRUE(damaged.empty());
++    ASSERT_EQ(1u, all.size());
++    EXPECT_EQ(on, all.at(key).on);
++    ASSERT_TRUE(all.at(key).filters);
++    EXPECT_EQ(*chosen.filters, *all.at(key).filters);
++  }
++  // Removed: no file either.
++  SaveNewest<TypeParam> saves;
++  saves.Want(own, {});
++  EXPECT_TRUE(saves.Write());
++  EXPECT_FALSE(fs::exists(own));
++}
++
++TYPED_TEST(TestAEPcmStore, NothingDamagedIsUsed)
++{
++  const std::string file = this->file;
++  ASSERT_TRUE(SaveChoice<TypeParam>(file, Chosen(static_cast<const TypeParam*>(nullptr))));
++  const auto whole = this->Bytes(file);
++  for (size_t i = 0; i < whole.size(); ++i)
++    for (const bool cut : {true, false})
++    {
++      auto bytes = cut ? whole.substr(0, i) : whole;
++      if (!cut)
++        bytes[i] ^= 1;
++      std::ofstream(file, std::ios::binary) << bytes;
++      const auto saved = LoadChoice<TypeParam>(file);
++      ASSERT_TRUE(saved.damaged) << i;
++      ASSERT_FALSE(saved.choice.filters) << i;
++    }
++  // The next choice takes its place, and it is kept apart.
++  ASSERT_TRUE(SaveChoice<TypeParam>(file, Chosen(static_cast<const TypeParam*>(nullptr))));
++  EXPECT_EQ(whole, this->Bytes(file));
++  EXPECT_TRUE(fs::exists(file + ".damaged"));
++}
++} // namespace
++#endif
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAESpeakerTest.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAESpeakerTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6e3d96acf64e1c1dd09b32184c8d11ef967c17f
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAESpeakerTest.cpp
+@@ -0,0 +1,116 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AESpeakerTest.h"
++
++#include <algorithm>
++#include <cmath>
++#include <complex>
++#include <numbers>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace AE::SPEAKERS;
++
++namespace
++{
++double Db(double power)
++{
++  return 10 * std::log10(std::max(power, 1.e-30));
++}
++
++double Power(const std::vector<float>& noise)
++{
++  double sum = 0;
++  for (const float value : noise)
++    sum += static_cast<double>(value) * value;
++  return sum / noise.size();
++}
++
++// Of the tones between two frequencies.
++double Band(const std::vector<float>& noise, unsigned int rate, double low, double high)
++{
++  const double length = noise.size();
++  double sum = 0;
++  for (auto bin = std::lround(low * length / rate); bin < std::lround(high * length / rate); ++bin)
++  {
++    const auto turn = std::polar(1., -2 * std::numbers::pi * bin / length);
++    std::complex<double> total = 0;
++    for (const float value : noise)
++      total = total * turn + static_cast<double>(value);
++    sum += 2 * std::norm(total) / (length * length);
++  }
++  return sum;
++}
++} // namespace
++
++// The same level at every rate, as much in each octave, and nothing else.
++TEST(TestAESpeakerTest, SoftPinkNoise)
++{
++  for (const unsigned int rate : {44100u, 48000u, 192000u})
++  {
++    const auto noise = Noise(rate, 500, 2000, TEST_DB);
++    EXPECT_NEAR(TEST_DB, Db(Power(noise)), 0.01) << rate;
++    // (a surprise for nobody)
++    const auto [least, most] = std::minmax_element(noise.begin(), noise.end());
++    EXPECT_LT(20 * std::log10(std::max(-*least, *most)), TEST_DB + 15) << rate;
++  }
++  const auto rumble = Noise(8000, 40, 80, TEST_DB);
++  const double all = Power(rumble);
++  EXPECT_NEAR(all, Band(rumble, 8000, 39, 81), all * 1.e-3);
++  EXPECT_NEAR(Band(rumble, 8000, 39, 56.5), Band(rumble, 8000, 56.5, 81), all * 0.03);
++}
++
++TEST(TestAESpeakerTest, OneSpeakerAtATime)
++{
++  const std::vector<AEChannel> speakers{AE_CH_FL, AE_CH_FR, AE_CH_LFE};
++  TestSound sound(speakers, 48000, true);
++  std::vector<float> all;
++  const auto play = [&](double seconds)
++  {
++    std::vector<float> block(480 * speakers.size());
++    bool heard = false;
++    for (int i = 0; i < seconds * 100; ++i)
++    {
++      heard = sound.Fill(block.data(), 480);
++      all.insert(all.end(), block.begin(), block.end());
++    }
++    return heard;
++  };
++  const auto level = [&](size_t speaker, double from, double to)
++  {
++    std::vector<float> part;
++    for (auto n = static_cast<size_t>(from * 48000); n < static_cast<size_t>(to * 48000); ++n)
++      part.push_back(all[n * speakers.size() + speaker]);
++    return Db(Power(part));
++  };
++  EXPECT_FALSE(play(0.1));
++  sound.Play(AE_CH_FR);
++  EXPECT_TRUE(play(1.5));
++  sound.Play(AE_CH_LFE);
++  EXPECT_TRUE(play(2.4));
++  sound.Play(AE_CH_BL); // It is not there: silence.
++  EXPECT_FALSE(play(0.5));
++
++  EXPECT_NEAR(TEST_DB, level(1, 0.2, 1.6), 1);
++  EXPECT_NEAR(TEST_DB - 10, level(2, 1.8, 4), 1); // It plays it 10 dB louder.
++  EXPECT_LT(level(0, 0, 4.5), -200);
++  EXPECT_LT(level(1, 1.7, 4.5), -200);
++  EXPECT_LT(level(2, 0, 1.6), -200);
++  EXPECT_LT(level(2, 4.1, 4.5), -200);
++  // Little by little at both ends, and a hiss cannot step by more than it would by itself.
++  EXPECT_LT(level(1, 0.1, 0.105), TEST_DB - 15);
++  EXPECT_LT(level(1, 1.655, 1.66), TEST_DB - 15);
++  float step = 0;
++  for (size_t n = 1; n < all.size() / speakers.size(); ++n)
++    for (size_t i = 0; i < speakers.size(); ++i)
++      step = std::max(step,
++                      std::abs(all[n * speakers.size() + i] - all[(n - 1) * speakers.size() + i]));
++  EXPECT_LT(step, 0.06);
++}
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAESpeakers.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAESpeakers.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fda0dc2f079a5556bb19f04587132679601a07b9
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAESpeakers.cpp
+@@ -0,0 +1,322 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEPcmStore.h"
++#include "cores/AudioEngine/Utils/AESpeakers.h"
++
++#include <cmath>
++#include <numbers>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace AE::SPEAKERS;
++constexpr unsigned int RATE = 48000;
++using Sound = std::vector<std::vector<float>>;
++
++const std::vector<AEChannel> FIVE{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_SL, AE_CH_SR};
++
++SpeakerSet Small(unsigned int front, bool louder = true)
++{
++  SpeakerSet setup;
++  setup.cuts = {front, 0, 0, 0};
++  setup.louder = louder;
++  return setup;
++}
++
++Sound Tone(size_t speakers, size_t which, double frequency, size_t frames, double level = 0.1)
++{
++  Sound sound(speakers, std::vector<float>(frames));
++  for (size_t n = 0; n < frames; ++n)
++    sound[which][n] =
++        static_cast<float>(level * std::sin(2 * std::numbers::pi * frequency * n / RATE));
++  return sound;
++}
++
++void Play(Processor& processor, Sound& sound, bool interleaved = false, size_t block = 700)
++{
++  const size_t frames = sound[0].size();
++  for (size_t at = 0; at < frames; at += block)
++  {
++    const size_t count = std::min(block, frames - at);
++    std::vector<float*> planes;
++    std::vector<float> together(count * sound.size());
++    for (size_t i = 0; i < sound.size(); ++i)
++    {
++      planes.push_back(&sound[i][at]);
++      for (size_t n = 0; n < count; ++n)
++        together[n * sound.size() + i] = sound[i][at + n];
++    }
++    if (interleaved)
++      planes = {together.data()};
++    processor.MoveBass(planes, count);
++    processor.Trim(planes, count);
++    for (size_t i = 0; interleaved && i < sound.size(); ++i)
++      for (size_t n = 0; n < count; ++n)
++        sound[i][at + n] = together[n * sound.size() + i];
++  }
++}
++
++// Of the last half, in dB of the tone that went in.
++double Level(const std::vector<float>& sound, double level = 0.1)
++{
++  double sum = 0;
++  for (size_t n = sound.size() / 2; n < sound.size(); ++n)
++    sum += static_cast<double>(sound[n]) * sound[n];
++  return 10 * std::log10(sum / (sound.size() / 2.) * 2 / (level * level) + 1.e-30);
++}
++
++TEST(TestAESpeakers, NothingToSayLeavesEveryBit)
++{
++  SpeakerSet setup;
++  EXPECT_FALSE(setup.ChangesSound());
++  for (const bool fade : {false, true})
++    for (const bool interleaved : {false, true})
++    {
++      Processor processor(setup, FIVE, RATE);
++      processor.Follow(nullptr, fade);
++      auto sound = Tone(6, 2, 50, 20000);
++      sound[1][3] = 1.e-40f;
++      const auto same = sound;
++      EXPECT_TRUE(processor.Neutral());
++      Play(processor, sound, interleaved);
++      EXPECT_EQ(same, sound);
++      EXPECT_FALSE(processor.Fading());
++    }
++}
++
++TEST(TestAESpeakers, TheBassGoesToTheSubwoofer)
++{
++  for (const bool louder : {true, false})
++    for (const double frequency : {20., 40., 80., 160., 400.})
++    {
++      SCOPED_TRACE(testing::Message() << frequency << ' ' << louder);
++      Processor processor(Small(80, louder), FIVE, RATE);
++      auto sound = Tone(6, 1, frequency, 48000);
++      Play(processor, sound);
++      // Each filter of fourth order: 6 dB under at the cut, and 24 dB for each octave.
++      const double ratio = std::pow(frequency / 80, 4);
++      const double lowered = louder ? 0 : -6;
++      EXPECT_NEAR(20 * std::log10(ratio / (1 + ratio)) + lowered, Level(sound[1]), 0.05);
++      EXPECT_NEAR(20 * std::log10(1 / (1 + ratio)) + (louder ? -10 : 0) + lowered, Level(sound[3]),
++                  0.05);
++      // Together, once the subwoofer has played its channel as loud as it does, all of it.
++      std::vector<float> sum;
++      for (size_t n = 0; n < sound[1].size(); ++n)
++        sum.push_back(sound[1][n] +
++                      static_cast<float>(sound[3][n] * std::pow(10, louder ? 0.5 : 0)));
++      EXPECT_NEAR(lowered, Level(sum), 0.02);
++      EXPECT_LT(Level(sound[0]), -200);
++      EXPECT_LT(Level(sound[4]), -200);
++    }
++}
++
++TEST(TestAESpeakers, EachKindOfSpeakerHasItsOwn)
++{
++  SpeakerSet setup;
++  setup.cuts = {0, 60, 120, 200};
++  const std::vector<AEChannel> speakers{AE_CH_FL, AE_CH_FC, AE_CH_LFE, AE_CH_SL, AE_CH_BR};
++  const double bass[]{-200, -10 - 1.566, -10 - 0.107, -10 - 0.014};
++  const size_t places[]{0, 1, 3, 4};
++  for (size_t i = 0; i < 4; ++i)
++  {
++    Processor processor(setup, speakers, RATE);
++    auto sound = Tone(5, places[i], 40, 48000);
++    Play(processor, sound);
++    if (i == 0)
++    {
++      EXPECT_NEAR(0, Level(sound[0]), 0.01);
++      EXPECT_LT(Level(sound[2]), -200);
++    }
++    else
++      EXPECT_NEAR(bass[i], Level(sound[2]), 0.02) << i;
++  }
++  // What the subwoofer already had stays in it.
++  Processor processor(setup, speakers, RATE);
++  auto sound = Tone(5, 2, 40, 48000);
++  Play(processor, sound);
++  EXPECT_NEAR(0, Level(sound[2]), 0.001);
++}
++
++TEST(TestAESpeakers, WithoutASubwooferTheyKeepTheirBass)
++{
++  Processor processor(Small(80), std::vector<AEChannel>{AE_CH_FL, AE_CH_FR}, RATE);
++  auto sound = Tone(2, 0, 40, 9000);
++  const auto same = sound;
++  Play(processor, sound);
++  EXPECT_EQ(same, sound);
++  EXPECT_TRUE(processor.Neutral());
++}
++
++TEST(TestAESpeakers, LevelsNeverGoUp)
++{
++  SpeakerSet setup;
++  setup.Put(AE_CH_FC, {4, USUAL_METRES});
++  setup.Put(AE_CH_SL, {-2.5, USUAL_METRES});
++  EXPECT_EQ(4, setup.LoweredDb());
++  const double wanted[]{-4, -4, 0, -4, -6.5, -4};
++  for (size_t i = 0; i < 6; ++i)
++  {
++    Processor processor(setup, FIVE, RATE);
++    auto sound = Tone(6, i, 1000, 9600);
++    Play(processor, sound);
++    EXPECT_NEAR(wanted[i], Level(sound[i]), 0.001);
++  }
++  // The same in stereo, where nobody hears the centre: the volume does not jump.
++  Processor processor(setup, std::vector<AEChannel>{AE_CH_FL, AE_CH_FR}, RATE);
++  auto sound = Tone(2, 0, 1000, 9600);
++  Play(processor, sound);
++  EXPECT_NEAR(-4, Level(sound[0]), 0.001);
++  setup.Put(AE_CH_FC, {});
++  EXPECT_EQ(0, setup.LoweredDb());
++  EXPECT_EQ(1U, setup.speakers.size());
++}
++
++TEST(TestAESpeakers, NearerSpeakersWait)
++{
++  SpeakerSet setup;
++  setup.Put(AE_CH_FC, {0, 2.314}); // 2 ms nearer than the others.
++  setup.Put(AE_CH_SL, {0, 4.029}); // The farthest one, by 3 ms.
++  Processor processor(setup, FIVE, RATE);
++  Sound sound(6, std::vector<float>(3000));
++  for (auto& speaker : sound)
++    speaker[1000] = 1;
++  Play(processor, sound);
++  const size_t waits[]{144, 144, 240, 144, 0, 144};
++  for (size_t i = 0; i < 6; ++i)
++    for (size_t n = 0; n < 3000; ++n)
++      ASSERT_EQ(n == 1000 + waits[i] ? 1 : 0, sound[i][n]) << i << ' ' << n;
++}
++
++TEST(TestAESpeakers, AsOnePlaneOrAsMany)
++{
++  SpeakerSet setup = Small(80);
++  setup.Put(AE_CH_FR, {-3, 2});
++  Sound results[2];
++  for (const bool interleaved : {false, true})
++  {
++    Processor processor(setup, FIVE, RATE);
++    processor.Follow(nullptr, true);
++    auto& sound = results[interleaved];
++    sound = Tone(6, 1, 90, 20000);
++    Play(processor, sound, interleaved, interleaved ? 1500 : 311);
++  }
++  EXPECT_EQ(results[0], results[1]);
++}
++
++TEST(TestAESpeakers, AChangeIsNotHeardAsAClick)
++{
++  const auto tone = Tone(6, 0, 45, 60000, 0.5);
++  double usual = 0;
++  for (size_t n = 1; n < tone[0].size(); ++n)
++    usual = std::max(usual, std::abs(static_cast<double>(tone[0][n]) - tone[0][n - 1]));
++  auto sound = tone;
++  std::unique_ptr<Processor> processor;
++  size_t at = 0;
++  const auto play = [&](size_t frames)
++  {
++    Sound part(6);
++    for (size_t i = 0; i < 6; ++i)
++      part[i].assign(sound[i].begin() + at, sound[i].begin() + at + frames);
++    if (processor)
++      Play(*processor, part);
++    for (size_t i = 0; i < 6; ++i)
++      std::copy(part[i].begin(), part[i].end(), sound[i].begin() + at);
++    at += frames;
++  };
++  play(10000);
++  SpeakerSet louder = Small(120);
++  louder.Put(AE_CH_FR, {-6, USUAL_METRES});
++  bool neutral = true;
++  for (const auto& setup : {Small(80), louder, Small(0), Small(0), Small(60)})
++  {
++    auto next = std::make_unique<Processor>(setup, FIVE, RATE);
++    next->Follow(std::move(processor), true);
++    processor = std::move(next);
++    // (from nothing to nothing there is nothing to do)
++    EXPECT_EQ(!neutral || !processor->Neutral(), processor->Fading());
++    neutral = processor->Neutral();
++    play(10000);
++    EXPECT_FALSE(processor->Fading());
++  }
++  for (const size_t speaker : {0, 3})
++    for (size_t n = 1; n < sound[speaker].size(); ++n)
++      ASSERT_LT(std::abs(static_cast<double>(sound[speaker][n]) - sound[speaker][n - 1]),
++                usual * 1.6)
++          << speaker << ' ' << n;
++}
++
++TEST(TestAESpeakers, ADamagedSampleDoesNotStay)
++{
++  Processor processor(Small(80), FIVE, RATE);
++  auto sound = Tone(6, 0, 50, 20000);
++  sound[0][100] = std::nanf("");
++  sound[1][200] = INFINITY;
++  Play(processor, sound);
++  for (const auto& speaker : sound)
++    for (size_t n = 0; n < speaker.size(); ++n)
++      ASSERT_TRUE(std::isfinite(speaker[n]));
++}
++
++// A level that follows the remote is one change, however many steps it takes.
++TEST(TestAESpeakers, TheStepsOfAChangeAreUndoneTogether)
++{
++  const auto level = [](double db)
++  {
++    SpeakerSet setup;
++    setup.Put(AE_CH_FL, {db, USUAL_METRES});
++    return Choice{std::make_shared<const SpeakerSet>(setup), true};
++  };
++  Control control;
++  const auto session = control.Get().session;
++  const auto first = level(-1);
++  ASSERT_TRUE(control.Set(session, "tv", first));
++  const auto last = level(-4);
++  ASSERT_TRUE(control.Set(session, "tv", level(-2)));
++  ASSERT_TRUE(control.Set(session, "tv", level(-3), true));
++  ASSERT_TRUE(control.Set(session, "tv", last, true));
++  EXPECT_EQ(last, control.For("tv"));
++  EXPECT_FALSE(control.For("phones").filters);
++  const auto undone = control.Undo(session, "tv");
++  ASSERT_TRUE(undone);
++  EXPECT_EQ(first, undone->choice);
++  EXPECT_EQ(first, control.For("tv"));
++  // The first step of all has something to go back to as well.
++  ASSERT_TRUE(control.Set(session, "bar", last, true));
++  ASSERT_TRUE(control.Undo(session, "bar"));
++  EXPECT_FALSE(control.For("bar").filters);
++}
++
++TEST(TestAESpeakers, InATextAndBack)
++{
++  SpeakerSet setup;
++  setup.cuts = {80, 0, 100, 0};
++  setup.louder = false;
++  setup.Put(AE_CH_FL, {-2.5, 3.1});
++  setup.Put(AE_CH_LFE, {6, USUAL_METRES});
++  for (const bool on : {true, false})
++  {
++    const Choice choice{std::make_shared<const SpeakerSet>(setup), on};
++    const auto text = Trimmed::Write(choice);
++    const auto back = Trimmed::Parse(text);
++    ASSERT_TRUE(back) << text;
++    EXPECT_EQ(on, back->on);
++    EXPECT_EQ(setup, *back->filters);
++  }
++  EXPECT_EQ(" on\nlevel FL -2.5\nmetres FL 3.1\nlevel LFE 6\nmetres LFE 3\nsmall front 80\n"
++            "small side 100\nsubwoofer 0\n",
++            Trimmed::Write({std::make_shared<const SpeakerSet>(setup), true}));
++  for (const char* text : {"", " on", "on\n", " on\nlevel FL 13\n", " on\nlevel XX 1\n",
++                           " on\nmetres FL 0\n", " on\nmetres FL 30\n", " on\nlevel FL nan\n",
++                           " on\nsmall front 300\n", " on\nsmall top 80\n", " on\nlevel FL 1",
++                           " on\nlevel FL 1 2\n", " on\nsubwoofer 1\n", " on\n\n"})
++    EXPECT_FALSE(Trimmed::Parse(text)) << text;
++}
++} // namespace
