@@ -63,6 +63,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
 : "${REGRESS_KODI_GIT:?set REGRESS_KODI_GIT}" "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD}"
 rg_init hades-web
+. "$RG_LIB/each.sh"
 K=$RG_W/kodi
 S=$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr
 ROUNDS=${REGRESS_WEB_ROUNDS:-200000}
@@ -247,27 +248,33 @@ check() {
   rg_log "$L" timeout 900 bash -c "$(declare -f one rg_fresh rg_rm); HERE='$HERE' REGRESS_WORK='$REGRESS_WORK' ROUNDS=$ROUNDS; one $t '$O/bin' '$K'"
   # shellcheck disable=SC2046
   rg_item "$t" $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  rg_each_start
   for m in $($RG_PY "$HERE/mutants.py" list "$t"); do
-    rg_fresh "$O/$m"
-    cp -r "$K/." "$O/$m/tree"
-    L=$RG_W/logs/$t-$m.log
-    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$O/$m/tree" > "$L.build" 2>&1 ||
-      ! rg_log "$L.build" build "$O/$m/tree" "$O/$m/bin" "$(program "$t")"; then
-      rg_item "$t.$m" FAILED "the mutant cannot be made: $(tail -n 2 "$L.build" | head -n 1 | cut -c1-200)"
-      continue
-    fi
-    rg_log "$L" timeout 900 bash -c "$(declare -f one rg_fresh rg_rm); HERE='$HERE' REGRESS_WORK='$REGRESS_WORK' ROUNDS=$ROUNDS; one $t '$O/$m/bin' '$O/$m/tree'"
-    own=$($RG_PY "$HERE/mutants.py" own "$m")
-    if [ "$own" = SANITIZER ]; then
-      v="FAILED no report of a sanitizer: $(rg_last "$L")"
-      [ "$(rg_san "$L")" -gt 0 ] && v="PASSED a sanitizer finds it: $(grep -a -m1 -E 'ERROR: |runtime error' "$L" | cut -c1-120)"
-    else
-      v=$(rg_fails "$L" - '^FAIL:' "$own")
-    fi
-    # shellcheck disable=SC2086
-    rg_item "$t.$m" $v
-    rg_rm "$O/$m"
+    rg_each_slot
+    (
+      RG_JOBS=2
+      rg_fresh "$O/$m"
+      cp -r "$K/." "$O/$m/tree"
+      L=$RG_W/logs/$t-$m.log
+      if ! $RG_PY "$HERE/mutants.py" apply "$m" "$O/$m/tree" > "$L.build" 2>&1 ||
+        ! rg_log "$L.build" build "$O/$m/tree" "$O/$m/bin" "$(program "$t")"; then
+        rg_item "$t.$m" FAILED "the mutant cannot be made: $(tail -n 2 "$L.build" | head -n 1 | cut -c1-200)"
+        exit 0
+      fi
+      rg_log "$L" timeout 900 bash -c "$(declare -f one rg_fresh rg_rm); HERE='$HERE' REGRESS_WORK='$REGRESS_WORK' ROUNDS=$ROUNDS; one $t '$O/$m/bin' '$O/$m/tree'"
+      own=$($RG_PY "$HERE/mutants.py" own "$m")
+      if [ "$own" = SANITIZER ]; then
+        v="FAILED no report of a sanitizer: $(rg_last "$L")"
+        [ "$(rg_san "$L")" -gt 0 ] && v="PASSED a sanitizer finds it: $(grep -a -m1 -E 'ERROR: |runtime error' "$L" | cut -c1-120)"
+      else
+        v=$(rg_fails "$L" - '^FAIL:' "$own")
+      fi
+      # shellcheck disable=SC2086
+      rg_item "$t.$m" $v
+      rg_rm "$O/$m"
+    ) > "$RG_EACH_OUT" 2>&1 &
   done
+  rg_each_end
   rg_rm "$O"
 }
 
@@ -322,7 +329,7 @@ porter_build() {
   gcc $flags -DHADES_WEB_TEST_CARD='"web"' "$from" "$lib" $more -lpthread -o "$2"
 }
 porter_run() { # <test> <program> <log> [filter]
-  local O=$RG_W/porter-run
+  local O=${PORTER_RUN:-$RG_W/porter-run}
   rg_fresh "$O"
   rg_log "$3" timeout 300 unshare -rn python3 -B "$HERE/tests/${1}_test.py" "$2" "$RG_W/porter-kodi/phone_stand_in" "$RG_W/page" "$O" ${4:-}
 }
@@ -349,28 +356,35 @@ check_porter() { # porter | confine
     # shellcheck disable=SC2046
     rg_item porter-filter $(rg_pass "$L" '^PASSED: 0 failed of [1-9]') "($(grep -a -m1 '^memory' "$L"))"
   fi
+  rg_each_start
   for m in $($RG_PY "$HERE/mutants.py" list "$t"); do
-    rg_fresh "$RG_W/porter-mutant"
-    cp "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/porter-mutant/"
-    L=$RG_W/logs/$t-$m.log
-    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/porter-mutant" > "$L.build" 2>&1 ||
-      ! porter_build "$RG_W/porter-mutant/hades-web.c" "$RG_W/porter-bin" $kind > "$L.build" 2>&1; then
-      rg_item "$t.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L.build" | cut -c1-200)"
-      continue
-    fi
-    porter_run "$t" "$RG_W/porter-bin" "$L"
-    own=$($RG_PY "$HERE/mutants.py" own "$m")
-    if [ "$own" = SANITIZER ]; then
-      v="FAILED no report of a sanitizer: $(rg_last "$L")"
-      cat "$RG_W/porter-run/porter.log" >> "$L" 2> /dev/null
-      [ "$(rg_san "$L")" -gt 0 ] && v="PASSED a sanitizer finds it: $(grep -a -m1 -E 'ERROR: |runtime error' "$L" | cut -c1-120)"
-    else
-      v=$(rg_fails "$L" - '^FAIL:' "$own")
-    fi
-    # shellcheck disable=SC2086
-    rg_item "$t.$m" $v
+    rg_each_slot
+    (
+      RG_JOBS=2
+      rg_fresh "$RG_W/porter-mutant.$m"
+      cp "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/porter-mutant.$m/"
+      L=$RG_W/logs/$t-$m.log
+      if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/porter-mutant.$m" > "$L.build" 2>&1 ||
+        ! porter_build "$RG_W/porter-mutant.$m/hades-web.c" "$RG_W/porter-mutant.$m/bin" $kind > "$L.build" 2>&1; then
+        rg_item "$t.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L.build" | cut -c1-200)"
+        exit 0
+      fi
+      PORTER_RUN=$RG_W/run.$RG_EACH_N porter_run "$t" "$RG_W/porter-mutant.$m/bin" "$L"
+      own=$($RG_PY "$HERE/mutants.py" own "$m")
+      if [ "$own" = SANITIZER ]; then
+        v="FAILED no report of a sanitizer: $(rg_last "$L")"
+        cat "$RG_W/run.$RG_EACH_N/porter.log" >> "$L" 2> /dev/null
+        [ "$(rg_san "$L")" -gt 0 ] && v="PASSED a sanitizer finds it: $(grep -a -m1 -E 'ERROR: |runtime error' "$L" | cut -c1-120)"
+      else
+        v=$(rg_fails "$L" - '^FAIL:' "$own")
+      fi
+      # shellcheck disable=SC2086
+      rg_item "$t.$m" $v
+      rg_rm "$RG_W/porter-mutant.$m" "$RG_W/run.$RG_EACH_N"
+    ) > "$RG_EACH_OUT" 2>&1 &
   done
-  rg_rm "$RG_W/porter-mutant" "$RG_W/porter-run" "$RG_W/porter-kodi" "$RG_W/porter-bin"
+  rg_each_end
+  rg_rm "$RG_W/porter-run" "$RG_W/porter-kodi" "$RG_W/porter-bin"
 }
 
 stage_page() {
@@ -477,18 +491,18 @@ rescue_plain() {
 }
 # rescue_one <tree of Kodi> <rescue-do> <log> [<another build of it>]
 rescue_one() {
-  local O=$RG_W/rescue-run
+  local O=${RESCUE_RUN:-$RG_W/rescue-run}
   rg_fresh "$O"
   rg_log "$3" timeout 300 unshare -rn python3 -B "$HERE/tests/rescue_test.py" "$1/bin/phone_stand_in" "${4:-$1/bin/hades-rescue}" "$2" "$BB" "$O"
 }
 # key_one <hades-rescue> <folder with rescue-key and init> <log>
 key_one() {
-  local O=$RG_W/key-run
+  local O=${KEY_RUN:-$RG_W/key-run}
   rg_fresh "$O"
   rg_log "$3" timeout 300 unshare -rn python3 -B "$HERE/tests/key_test.py" "$1" "$2/rescue-key" "$2/init" "$BB" "$O"
 }
 stage_key() {
-  local L=$RG_W/logs/key.log m own T=$RG_W/rescue-tree D=$RG_W/key-scripts M=$RG_W/key-mutant
+  local L=$RG_W/logs/key.log m own T=$RG_W/rescue-tree D=$RG_W/key-scripts
   prepare && rg_fresh "$RG_W/porter-tree" "$RG_W/rescue-plain" "$D" "$T" && rg_le_tree "$RG_W/porter-tree" $PORTER packages/sysutils/busybox/scripts/init ||
     { rg_item key FAILED "no $PORTER or $H"; return 1; }
   cp "$RG_W/porter-tree/$PORTER/scripts/rescue-key" "$RG_W/porter-tree/packages/sysutils/busybox/scripts/init" "$D/"
@@ -507,24 +521,32 @@ stage_key() {
   key_one "$T/bin/hades-rescue-plain" "$D" "$L"
   # shellcheck disable=SC2046
   rg_item key-filter $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  rg_each_start
   for m in $($RG_PY "$HERE/mutants.py" list key); do
-    rg_fresh "$M"
-    cp -r "$K/." "$M/"
-    cp "$D"/* "$M/"
-    L=$RG_W/logs/key-$m.log
-    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$M" > "$L.build" 2>&1 || ! rg_log "$L.build" key_mutant; then
-      rg_item "key.$m" FAILED "the mutant cannot be made: $(tail -n 2 "$L.build" | head -n 1 | cut -c1-200)"
-      continue
-    fi
-    key_one "$M/bin/hades-rescue" "$M" "$L"
-    own=$($RG_PY "$HERE/mutants.py" own "$m")
-    # shellcheck disable=SC2046
-    rg_item "key.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+    rg_each_slot
+    (
+      RG_JOBS=2
+      M=$RG_W/key-mutant.$m KEY_RUN=$RG_W/run.$RG_EACH_N
+      rg_fresh "$M"
+      cp -r "$K/." "$M/"
+      cp "$D"/* "$M/"
+      L=$RG_W/logs/key-$m.log
+      if ! $RG_PY "$HERE/mutants.py" apply "$m" "$M" > "$L.build" 2>&1 || ! rg_log "$L.build" key_mutant; then
+        rg_item "key.$m" FAILED "the mutant cannot be made: $(tail -n 2 "$L.build" | head -n 1 | cut -c1-200)"
+        exit 0
+      fi
+      key_one "$M/bin/hades-rescue" "$M" "$L"
+      own=$($RG_PY "$HERE/mutants.py" own "$m")
+      # shellcheck disable=SC2046
+      rg_item "key.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+      rg_rm "$M" "$KEY_RUN"
+    ) > "$RG_EACH_OUT" 2>&1 &
   done
-  rg_rm "$M" "$RG_W/key-run" "$D" "$T" "$RG_W/rescue-plain"
+  rg_each_end
+  rg_rm "$RG_W/key-run" "$D" "$T" "$RG_W/rescue-plain"
 }
 key_mutant() {
-  local M=$RG_W/key-mutant T=$RG_W/rescue-tree
+  local T=$RG_W/rescue-tree
   mkdir -p "$M/bin" && cp "$T"/bin/{Noise,Phones,Channel,Service}.o "$T/bin/hades-rescue" "$M/bin/" || return 1
   if [ -n "$(diff -rq -x rescue "$T/$H" "$M/$H")" ]; then
     build "$M" "$M/bin" && rescue_build "$M" "$M/bin"
@@ -561,29 +583,37 @@ stage_rescue() {
   rg_log "$L" $RG_PY "$HERE/tests/safe_signal_check.py" "$K"
   # shellcheck disable=SC2046
   rg_item rescue.safe $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  rg_each_start
   for m in $($RG_PY "$HERE/mutants.py" list rescue); do
-    rg_fresh "$RG_W/rescue-mutant"
-    cp -r "$K/." "$RG_W/rescue-mutant/"
-    cp "$D" "$RG_W/rescue-mutant/"
-    L=$RG_W/logs/$m.log
-    # (the objects that the edit does not change are those of before)
-    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/rescue-mutant" > "$L.build" 2>&1 || ! rg_log "$L.build" rescue_mutant; then
-      rg_item "rescue.$m" FAILED "the mutant cannot be made: $(tail -n 2 "$L.build" | head -n 1 | cut -c1-200)"
-      continue
-    fi
-    if cmp -s "$T/xbmc/settings/HadesSafeSignal.h" "$RG_W/rescue-mutant/xbmc/settings/HadesSafeSignal.h"; then
-      rescue_one "$RG_W/rescue-mutant" "$RG_W/rescue-mutant/rescue-do" "$L"
-    else
-      rg_log "$L" $RG_PY "$HERE/tests/safe_signal_check.py" "$RG_W/rescue-mutant"
-    fi
-    own=$($RG_PY "$HERE/mutants.py" own "$m")
-    # shellcheck disable=SC2046
-    rg_item "rescue.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+    rg_each_slot
+    (
+      RG_JOBS=2
+      M=$RG_W/rescue-mutant.$m RESCUE_RUN=$RG_W/run.$RG_EACH_N
+      rg_fresh "$M"
+      cp -r "$K/." "$M/"
+      cp "$D" "$M/"
+      L=$RG_W/logs/$m.log
+      # (the objects that the edit does not change are those of before)
+      if ! $RG_PY "$HERE/mutants.py" apply "$m" "$M" > "$L.build" 2>&1 || ! rg_log "$L.build" rescue_mutant; then
+        rg_item "rescue.$m" FAILED "the mutant cannot be made: $(tail -n 2 "$L.build" | head -n 1 | cut -c1-200)"
+        exit 0
+      fi
+      if cmp -s "$T/xbmc/settings/HadesSafeSignal.h" "$M/xbmc/settings/HadesSafeSignal.h"; then
+        rescue_one "$M" "$M/rescue-do" "$L"
+      else
+        rg_log "$L" $RG_PY "$HERE/tests/safe_signal_check.py" "$M"
+      fi
+      own=$($RG_PY "$HERE/mutants.py" own "$m")
+      # shellcheck disable=SC2046
+      rg_item "rescue.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+      rg_rm "$M" "$RESCUE_RUN"
+    ) > "$RG_EACH_OUT" 2>&1 &
   done
-  rg_rm "$RG_W/rescue-mutant" "$RG_W/rescue-run" "$T"
+  rg_each_end
+  rg_rm "$RG_W/rescue-run" "$T"
 }
 rescue_mutant() {
-  local M=$RG_W/rescue-mutant T=$RG_W/rescue-tree
+  local T=$RG_W/rescue-tree
   # (what is of its own alone needs no more than itself built again)
   if [ -n "$(diff -rq -x rescue "$T/$H" "$M/$H")" ]; then
     build "$M" "$M/bin" phone_stand_in && rescue_build "$M" "$M/bin"

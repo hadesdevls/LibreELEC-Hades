@@ -1520,15 +1520,25 @@ stage_lut3d() {
   v=$(rg_pass "$O/tree.check" '^LUT3D-CHECK PASSED: 0 failed$')
   rg_item lut3d-reference "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/tree.check") checks against the LUT applied in Python; sdr $(grep -a -m1 'sdr (tint)' "$O/tree.check" | grep -o 'at most [^ ]* apart'); ll $(grep -a -m1 '^ok:   ll (tint)' "$O/tree.check" | grep -o 'at most [^ ]* apart')"
   # the mutants: <name> <edit file> <file under tools/dvbridge> <FAIL lines of the test> <of the check>
-  for m in "3dl-order mut-lut-3dl-order.py dvbridge_lut.c 0 3" "range mut-lut-range.py dvbridge_lut.c 3 2"            "bars mut-lut-bars.py dvbridge_render.c 2 0" "codes mut-lut-codes.py dvbridge_render.c 0 1"            "tunnel mut-lut-tunnel.py dvbridge_render.c 2 0" "retry mut-lut-retry.py dvbridge_render.c 3 0"            "curve mut-lut-curve.py dvbridge_lut.c 5 4" "curve-channel mut-lut-curve-channel.py dvbridge_lut.c 5 4"            "cal-fields mut-lut-cal-fields.py dvbridge_lut.c 2 4" \
+  # (their pictures at the same time, and then what each of them says)
+  local all=("3dl-order mut-lut-3dl-order.py dvbridge_lut.c 0 3" "range mut-lut-range.py dvbridge_lut.c 3 2"            "bars mut-lut-bars.py dvbridge_render.c 2 0" "codes mut-lut-codes.py dvbridge_render.c 0 1"            "tunnel mut-lut-tunnel.py dvbridge_render.c 2 0" "retry mut-lut-retry.py dvbridge_render.c 3 0"            "curve mut-lut-curve.py dvbridge_lut.c 5 4" "curve-channel mut-lut-curve-channel.py dvbridge_lut.c 5 4"            "cal-fields mut-lut-cal-fields.py dvbridge_lut.c 2 4" \
            "half mut-lut-half.py dvbridge_render.c 2 0" "half-key mut-lut-half-key.py dvbridge_render.c 2 0" "shows mut-lut-shows.py dvbridge_lut.c 2 0" \
-           "says-range mut-lut-says-range.py dvbridge_lut.c 2 0"; do
+           "says-range mut-lut-says-range.py dvbridge_lut.c 2 0")
+  for m in "${all[@]}"; do
+    set -- $m
+    while [ "$(jobs -rp | wc -l)" -ge "${REGRESS_EACH:-2}" ]; do wait -n; done
+    {
+      if mutant "lut3d-$1" "$TS/$2" "$3"; then
+        lt "$RG_W/mut/lut3d-$1" "m-$1" > "$O/m-$1.build" 2>&1
+        rg_rm "$RG_W/mut/lut3d-$1"
+      else echo "mutant $1: no longer applies"; touch "$O/m-$1.old"; fi
+    } &
+  done
+  wait
+  for m in "${all[@]}"; do
     set -- $m
     n=$((n + 1))
-    if mutant "lut3d-$1" "$TS/$2" "$3"; then
-      lt "$RG_W/mut/lut3d-$1" "m-$1" > "$O/m-$1.build" 2>&1
-      rg_rm "$RG_W/mut/lut3d-$1"
-    else echo "mutant $1: no longer applies"; continue; fi
+    [ ! -e "$O/m-$1.old" ] || continue
     got="$(grep -a -c '^FAIL' "$O/m-$1.log") $(grep -a -c '^FAIL' "$O/m-$1.check")"
     if [ "$got" = "$4 $5" ]; then ok=$((ok + 1)); else echo "mutant $1: $got lines FAIL (test, check), $4 $5 expected"; fi
   done

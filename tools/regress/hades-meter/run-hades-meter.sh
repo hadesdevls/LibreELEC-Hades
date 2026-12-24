@@ -44,6 +44,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
 rg_init hades-meter
+. "$RG_LIB/each.sh"
 export PYTHONDONTWRITEBYTECODE=1
 ROUNDS=${REGRESS_METER_ROUNDS:-300}
 PACKAGE=packages/mediacenter/hades-meter
@@ -221,27 +222,34 @@ check() {
   rg_log "$L" one "$t" "$T" "$O"
   # shellcheck disable=SC2046
   rg_item "$t" $(rg_pass "$L" "$SAYS")
+  rg_each_start
   for m in $($RG_PY "$HERE/mutants.py" list "$t"); do
-    L=$RG_W/logs/$t-$m.log
-    rg_fresh "$O-mutant"
-    cp -r "$T/." "$O-mutant/tree"
-    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$O-mutant/tree" > "$L.build" 2>&1 ||
-      ! rg_log "$L.build" make_one "$t" "$O-mutant/tree" "$O-mutant/out"; then
-      rg_item "$t.$m" FAILED "the mutant cannot be made: $(grep -a -v '^==' "$L.build" | tail -n 1 | cut -c1-200)"
-      continue
-    fi
-    VM_SHORT=short FEW=8 rg_log "$L" one "$t" "$O-mutant/tree" "$O-mutant/out"
-    own=$($RG_PY "$HERE/mutants.py" own "$m")
-    if [ "$own" = SANITIZER ]; then
-      v="FAILED no report of a sanitizer: $(rg_last "$L")"
-      [ "$(rg_san "$L")" -gt 0 ] && v="PASSED a sanitizer finds it: $(grep -a -m1 -E 'ERROR: |runtime error' "$L" | cut -c1-120)"
-    else
-      v=$(rg_fails "$L" - '^FAIL:' "$own")
-    fi
-    # shellcheck disable=SC2086
-    rg_item "$t.$m" $v
+    rg_each_slot
+    (
+      RG_JOBS=2
+      L=$RG_W/logs/$t-$m.log
+      rg_fresh "$O-mutant.$m"
+      cp -r "$T/." "$O-mutant.$m/tree"
+      if ! $RG_PY "$HERE/mutants.py" apply "$m" "$O-mutant.$m/tree" > "$L.build" 2>&1 ||
+        ! rg_log "$L.build" make_one "$t" "$O-mutant.$m/tree" "$O-mutant.$m/out"; then
+        rg_item "$t.$m" FAILED "the mutant cannot be made: $(grep -a -v '^==' "$L.build" | tail -n 1 | cut -c1-200)"
+        exit 0
+      fi
+      VM_SHORT=short FEW=8 rg_log "$L" one "$t" "$O-mutant.$m/tree" "$O-mutant.$m/out"
+      own=$($RG_PY "$HERE/mutants.py" own "$m")
+      if [ "$own" = SANITIZER ]; then
+        v="FAILED no report of a sanitizer: $(rg_last "$L")"
+        [ "$(rg_san "$L")" -gt 0 ] && v="PASSED a sanitizer finds it: $(grep -a -m1 -E 'ERROR: |runtime error' "$L" | cut -c1-120)"
+      else
+        v=$(rg_fails "$L" - '^FAIL:' "$own")
+      fi
+      # shellcheck disable=SC2086
+      rg_item "$t.$m" $v
+      rg_rm "$O-mutant.$m"
+    ) > "$RG_EACH_OUT" 2>&1 &
   done
-  rg_rm "$O-mutant" "$O" "$RG_W/fuzz-program" "$RG_W/samples-of"
+  rg_each_end
+  rg_rm "$O" "$RG_W/fuzz-program" "$RG_W/samples-of"
 }
 
 stage_lists() { check lists; }
@@ -256,22 +264,29 @@ stage_codes() {
   rg_log "$L" python3 -I -B "$HERE/codes_test.py" "$tb" "$RG_W/codes"
   # shellcheck disable=SC2046
   rg_item codes $(rg_pass "$L" "$SAYS")
+  rg_each_start
   for m in $($RG_PY "$HERE/mutants.py" list codes); do
-    L=$RG_W/logs/codes-$m.log
-    rg_fresh "$RG_W/codes-mutant"
-    mkdir -p "$RG_W/codes-mutant/tools/regress/hades-meter" "$RG_W/codes-mutant/packages/graphics/argyll"
-    cp "$HERE"/codes_*.py "$RG_W/codes-mutant/tools/regress/hades-meter/"
-    cp "$HERE/../../../packages/graphics/argyll/without_codes.py" "$RG_W/codes-mutant/packages/graphics/argyll/"
-    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/codes-mutant" > "$L" 2>&1; then
-      rg_item "codes.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L" | cut -c1-200)"
-      continue
-    fi
-    rg_log "$L" python3 -I -B "$RG_W/codes-mutant/tools/regress/hades-meter/codes_test.py" "$tb" "$RG_W/codes"
-    own=$($RG_PY "$HERE/mutants.py" own "$m")
-    # shellcheck disable=SC2046
-    rg_item "codes.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+    rg_each_slot
+    (
+      RG_JOBS=2
+      L=$RG_W/logs/codes-$m.log
+      rg_fresh "$RG_W/codes-mutant.$m"
+      mkdir -p "$RG_W/codes-mutant.$m/tools/regress/hades-meter" "$RG_W/codes-mutant.$m/packages/graphics/argyll"
+      cp "$HERE"/codes_*.py "$RG_W/codes-mutant.$m/tools/regress/hades-meter/"
+      cp "$HERE/../../../packages/graphics/argyll/without_codes.py" "$RG_W/codes-mutant.$m/packages/graphics/argyll/"
+      if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/codes-mutant.$m" > "$L" 2>&1; then
+        rg_item "codes.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L" | cut -c1-200)"
+        exit 0
+      fi
+      rg_log "$L" python3 -I -B "$RG_W/codes-mutant.$m/tools/regress/hades-meter/codes_test.py" "$tb" "$RG_W/codes-mutant.$m/work"
+      own=$($RG_PY "$HERE/mutants.py" own "$m")
+      # shellcheck disable=SC2046
+      rg_item "codes.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+      rg_rm "$RG_W/codes-mutant.$m"
+    ) > "$RG_EACH_OUT" 2>&1 &
   done
-  rg_rm "$RG_W/codes-mutant" "$RG_W/codes"
+  rg_each_end
+  rg_rm "$RG_W/codes"
 }
 stage_reader() { check reader; }
 stage_meters() { check meters; }
@@ -290,6 +305,8 @@ stage_vm() {
     rg_item vm FAILED "no image in the build folder, or no KVM on this computer"
     return 1
   fi
+  # (one virtual machine at a time)
+  local RG_EACH_MOST=1
   check vm
 }
 

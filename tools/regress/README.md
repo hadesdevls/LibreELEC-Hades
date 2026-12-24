@@ -91,6 +91,7 @@ The runners of `dvbridge`, `playerinfo`, `kodi-host`, `fel`, `ffmpeg`, `boot`, `
 | `REGRESS_UPDATE_PUBLISHED` | for `update`: the published releases whose clients are rebuilt, as `<commit>=<version>` (default: 1.2 to 1.3.2) |
 | `REGRESS_INPUTS` | folders of the inputs, named by their SHA256 (required by the groups that have inputs; a folder of hard links, one per input, named by SHA256 and extension, is enough) |
 | `REGRESS_JOBS` | compile jobs (default 8) |
+| `REGRESS_EACH` | how many mutants of a stage run at the same time in `hades-web`, `hades-meter` (default: as many as `REGRESS_JOBS`) and `lut3d` of `dvbridge` (default 2) |
 | `REGRESS_LANES`, `REGRESS_MEM` | for `run-regress.sh`: groups at once (default 3) and the memory scope of each (default 5G) |
 | `REGRESS_AUDIO_CCACHE` | Set to 1 to reuse identical audio engine objects within this run (default off). Requires ccache from the build folder. |
 | `REGRESS_AUDIO_PIPELINE` | Set to 1 to prepare the next audio tests during playback. Only one test plays at a time. |
