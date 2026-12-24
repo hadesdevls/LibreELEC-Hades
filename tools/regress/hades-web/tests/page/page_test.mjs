@@ -179,6 +179,19 @@ const LAYOUT = `(() => {
       const a = art.getBoundingClientRect(), b = sys.getBoundingClientRect();
       if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) bad.push('the picture under a button');
     }
+    // (what is over the page, on a phone on its side: the sections beside it, and the buttons at the top before it is moved)
+    const nav = document.querySelector('.nav')?.getBoundingClientRect(), low = innerWidth > innerHeight && innerHeight <= 500;
+    if (low && nav?.width) {
+      if (nav.width > nav.height || nav.height < innerHeight - 1) bad.push('the sections are not at the side');
+      const over = [nav, ...scrollY ? [] : [...document.querySelectorAll('.head button')].filter(shown).map(b => b.getBoundingClientRect())];
+      for (const e of [...document.querySelectorAll('main *')].filter(e => shown(e) && !moves(e) && (e.matches('button, input, canvas, .art, .group, .stage') || !e.children.length && e.textContent.trim()))) {
+        const range = document.createRange();
+        range.selectNodeContents(e);
+        const r = (e.matches('button, input, canvas, .art, .group, .stage') ? e : range).getBoundingClientRect();
+        if (over.some(o => r.width && r.left < o.right - 1 && o.left < r.right - 1 && r.top < o.bottom - 1 && o.top < r.bottom - 1))
+          bad.push('something is over it: ' + e.className + ' ' + (e.ariaLabel || e.textContent).slice(0, 30));
+      }
+    }
     for (const b of [...document.querySelectorAll('#app button')].filter(shown)) {
       const r = b.getBoundingClientRect();
       if (r.width < 40 || r.height < 40) bad.push('small for a finger: ' + (b.ariaLabel || b.textContent) + ' ' + Math.round(r.width) + ' x ' + Math.round(r.height));

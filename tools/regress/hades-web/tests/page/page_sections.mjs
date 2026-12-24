@@ -2200,6 +2200,60 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       return [page];
     },
 
+    /** A phone on its side: the sections beside the page, clear of the camera, and all of the height for what is read */
+    async lying(far, browser) {
+      const most = await longer(far), page = await enters(far, await browser.page({width: 844, height: 390}), 4);
+      film(far);
+      await house(far, browser);
+      const box = what => page.run(`(() => { const r = document.querySelector('${what}').getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })()`);
+      const safe = (left, right, bottom) => page.ask('Emulation.setSafeAreaInsetsOverride', {insets: {left, right, bottom}});
+      // (iPhone 15, 14 Pro Max, SE; two of Android; and the camera at one side, at the other, and with nothing at any)
+      for (const [width, height, side] of [[844, 390, 47], [932, 430, 59], [667, 375, 0], [740, 360, 0], [915, 412, 40], [568, 320, 0]]) {
+        await page.size(width, height, true, 2);
+        await safe(side, side, side ? 21 : 0);
+        for (const code of ['es_es', 'he_il']) {
+          await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
+          await page.go(URL_);
+          await phase(page, 'in');
+          for (const [id, part] of [['now'], ['remote'], ['library'], ['picture', 'look'], ['sound'], ['pc']]) {
+            const what = `lying: ${width} x ${height}, ${code}, ${id}`;
+            await section(page, id, '*');
+            if (part)
+              await click(page, part, code === 'he_il' ? most : words(code));
+            await sleep(350);
+            const out = await page.run(LAYOUT);
+            check(out.length === 0, `${what}: ${out.join('; ')}`);
+            const [nav, first] = [await box('.nav'), await box('.tabs button')], rtl = code === 'he_il';
+            check(rtl ? Math.round(nav[2]) === width && width - first[2] >= side : nav[0] === 0 && first[0] >= side, `${what}: the sections, clear of the camera: ${nav} ${first}`);
+            const far_ = await page.run(`Math.${rtl ? 'min' : 'max'}(...[...document.querySelectorAll('main button, .head button')].filter(b => b.offsetParent && !b.closest('.pills, .seg, .shelf')).map(b => b.getBoundingClientRect().${rtl ? 'left' : 'right'}))`);
+            check(rtl ? far_ >= side - 1 : far_ <= width - side + 1, `${what}: and what is at the other side: ${far_}`);
+            await page.run(`scrollTo(0, 1e5)`);
+            await sleep(60);
+            const last = await page.run(`Math.max(...[...document.querySelectorAll('main button')].filter(b => b.offsetParent && !b.closest('.save')).map(b => b.getBoundingClientRect().bottom))`);
+            check(last <= height - (side ? 21 : 0) + 1, `${what}: and the end of the page is reached: ${last}`);
+            check(id === 'remote' || (await box('.head'))[3] <= 0 || await page.run('scrollY < 40'), `${what}: what is at the top goes with it`);
+            if (side === 47)
+              await page.shot(join(pictures, `lying-${id}-${code}.png`));
+          }
+        }
+      }
+      await safe(0, 0, 0);
+      await page.run(`localStorage.setItem('hades-web-language', 'en_gb')`);
+      await page.size(844, 390, true, 2);
+      await page.go(URL_);
+      await phase(page, 'in');
+      for (const id of ['remote', 'library', 'picture', 'sound', 'now']) {
+        await page.tap(`.tabs [data-tab=${id}]`);
+        check(await page.until(`document.querySelector('main.${id}, main[data-section=${id}]') || document.querySelector('.tabs [data-tab=${id}]').ariaCurrent === 'page'`), `lying: a finger opens ${id}`);
+      }
+      // (and stood up again: at the bottom, as always)
+      await page.size(390, 844, true, 2);
+      await sleep(200);
+      const nav = await box('.tabs');
+      check(nav[1] > 700 && nav[2] - nav[0] > 300, `lying: stood up, the sections are at the bottom: ${nav}`);
+      return [page];
+    },
+
     /** Every section holds what it says: the four languages and a longer one from the right, on a phone, lying down, a tablet and a computer */
     async fits(far, browser) {
       const codes = readdirSync(join(tree, 'lang')).filter(f => f !== 'index.json').map(f => f.slice(0, -5));
@@ -2694,6 +2748,10 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
 
   // [the scenario, the file, what is there once, what is put, what has to fail]
   const MUTANTS = {
+    'bar-at-the-bottom': ['lying', 'page.css', `inset-block:0;inset-inline:0 auto;width:var(--nav);`, `inset-inline:0;`, /the sections are not at the side|something is over it/],
+    'under-the-camera': ['lying', 'page.css', `padding-inline-start:calc(var(--side) + 5px);background`, `background`, /clear of the camera/],
+    'top-stays': ['lying', 'page.css', `.head{position:absolute;inset-inline-start:var(--nav)`, `.head{inset-inline-start:var(--nav)`, /what is at the top goes with it/],
+    'art-at-the-end': ['lying', 'page.css', `top:12px;inset-inline-start:var(--g);height:calc(38svh`, `top:12px;inset-inline-end:var(--g);height:calc(38svh`, /the picture under a button|something is over it/],
     'sorts-under-finger': ['sorts', 'queue.js', `if (held)\n      return; // (nothing changes`, `if (false)\n      return; // (nothing changes`, /nothing changes under a finger|the list changes meanwhile/],
     'sorts-narrow': ['sorts', 'page.css', `.group.moves .row[data-at]>:first-child{display:none}`, ``, /room for the title on a phone/],
     'sorts-by-place': ['sorts', 'queue.js', `const place = after < at ? after + 1 : after;`, `const place = to;`, /the list changes meanwhile|among those that there are/],
