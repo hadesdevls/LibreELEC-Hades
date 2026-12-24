@@ -21,28 +21,9 @@ import time
 
 import phone as P
 from phone import Kodi, Line, Phone, Refused
+from rescue_parts import System, check, edid, ends, news, output, put, root, state
 
 stand_in, program, script, busybox, work = sys.argv[1:6]
-root = os.path.join(work, 'root')
-failed = checks = 0
-
-
-def check(good, what):
-    global failed, checks
-    checks += 1
-    if not good:
-        failed += 1
-        print('FAIL: ' + what, flush=True)
-
-
-def put(path, text, mode=0o644):
-    path = root + path
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'wb') as f:
-        f.write(text if isinstance(text, bytes) else text.encode())
-    os.chmod(path, mode)
-
-
 def let_in(kodi, way, level, name):
     p = Phone(way, name)
     p.meet(kodi.window())
@@ -62,55 +43,16 @@ secret = os.urandom(32)
 check(kodi.ask('key lamps123 %s off,suspend,pause,play,toggle,stop,home,mute,louder,softer,moment-2 Lamps' % secret.hex(), 'made') is not None, 'in: a key')
 kept = kodi.ask('phones', 'phones').split(' ', 1)[1].replace('|', '\n')
 kodi.quit()
+# (what systemd gives it is the first of the two files that Kodi writes, which has no key for home automation)
+given = kept[:kept.index('action ')]
 os.makedirs(os.path.join(work, 'given'))
 
 
 # ------------------------------------------------------------------------------- what it asks the system for
-class System:
-    """In the place of hades-rescue-do.socket: the words that come, and what each one is answered"""
-
-    def __init__(self):
-        path = root + '/run/hades-rescue/do.sock'
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.s.bind(path)
-        self.s.listen(8)
-        self.path, self.words, self.says, self.wait = path, [], {}, 0
-        threading.Thread(target=self.reads, daemon=True).start()
-
-    def reads(self):
-        while True:
-            try:
-                c, _ = self.s.accept()
-            except OSError:
-                return
-            threading.Thread(target=self.one, args=(c,), daemon=True).start()
-
-    def one(self, c):
-        got = b''
-        while not got.endswith(b'\n'):
-            more = c.recv(1000)
-            if not more:
-                break
-            got += more
-        word = got.decode()
-        self.words.append(word)
-        time.sleep(self.wait)
-        try:
-            c.sendall(self.says.get(word, b'ok\n'))
-        except OSError:
-            pass
-        c.close()
-
-    def took(self):
-        out, self.words[:] = list(self.words), []
-        return out
-
-
 class Rescue:
     """The program, started as systemd starts it: its socket as descriptor 3"""
 
-    def __init__(self, text=kept):
+    def __init__(self, text=given):
         self.path = os.path.join(work, 'rescue.sock')
         if os.path.exists(self.path):
             os.unlink(self.path)
@@ -133,40 +75,7 @@ class Rescue:
             return None
 
 
-def state(running=True, up=1000, started=None, failed_=None):
-    put('/sys/fs/cgroup/system.slice/kodi.service/cgroup.events', 'populated %d\nfrozen 0\n' % running)
-    put('/proc/uptime', '%d.55 100.00\n' % up)
-    for name, value in (('start', started), ('count', failed_)):
-        path = '/run/kodi-failed-notice.' + name
-        if value is None:
-            if os.path.exists(root + path):
-                os.unlink(root + path)
-        else:
-            put(path, '%d\n' % value)
-
-
-def edid(name):
-    out = bytearray(b'\0\xff\xff\xff\xff\xff\xff\0' + bytes(120))
-    out[54:72] = b'\0\0\0\xfc\0' + name.ljust(13)[:13]
-    return bytes(out)
-
-
-def output(name, status, enabled, dpms, data=b''):
-    for what, value in (('status', status), ('enabled', enabled), ('dpms', dpms)):
-        put('/sys/class/drm/%s/%s' % (name, what), value + '\n')
-    put('/sys/class/drm/%s/edid' % name, data)
-
-
-def news(p, name, wanted=lambda v: True, seconds=6):
-    """What it is told of that section, once it is what is wanted"""
-    end = time.monotonic() + seconds
-    while not (name in p.state and wanted(p.state[name])) and time.monotonic() < end:
-        if p.told(1) is False:
-            break
-    return p.state.get(name)
-
-
-system = System()
+system = System('/run/hades-rescue/do.sock')
 state(started=940)
 output('card0-HDMI-A-1', 'connected', 'enabled', 'On', edid(b'LG "TV"\\\x01\n'))
 output('card0-DP-2', 'connected', 'disabled', 'Off', b'\0' * 256)
@@ -248,8 +157,9 @@ for code, number in ((87, 3), (87, -1), (105, 0), (163, -1), (163, 4097), (193, 
     check(said in ('form', 'not') and not system.took(), 'list: %d with %d is taken: %s' % (code, number, said))
 for action in ('off', 'suspend', 'pause', 'play', 'toggle', 'stop', 'home', 'mute', 'louder', 'softer', 'moment-2'):
     said = line.say(P.act('lamps123', secret, action))
-    check(said in ('nothing', 'level') and not system.took(), 'list: a key for home automation, %s: %s' % (action, said))
-check(line.say(P.act('lamps123', os.urandom(32), 'off')) == 'no', 'list: a key that is not one')
+    check(said == 'no' and not system.took(), 'list: a key for home automation, %s: %s' % (action, said))
+for p, level in ((admin, 4), (picture, 3), (remote, 2)):
+    check(p.order(66, (0, b'x' * 32768)) == ('nothing' if level >= 3 else 'level'), 'file: one of a phone of level %d is kept' % level)
 check(news(guest, 'rescue', lambda v: v.get('safe')) == {'state': 'silent', 'safe': True}, 'state: that the safe picture was asked for')
 
 # ------------------------------------------------------------------------------- what the system answers, or does not
@@ -320,7 +230,7 @@ picture.hello()
 check(isinstance(remote.order(187), bytes), 'noise: and after it')
 
 # ------------------------------------------------------------------------------- how it ends, and begins
-check(picture.order(0xF1) == 'done' and open(os.path.join(work, 'given/phones')).read() == kept, 'end: a phone that leaves here is left in the list of Kodi')
+check(picture.order(0xF1) == 'done' and open(os.path.join(work, 'given/phones')).read() == given, 'end: a phone that leaves here is left in the list of Kodi')
 remote.listen()
 end = time.monotonic() + 9
 while time.monotonic() < end:
@@ -332,7 +242,7 @@ other.p.send_signal(signal.SIGTERM)
 check(other.ended(2) == 0, 'end: at once, when the system says so: %s' % other.p.poll())
 remote.stream.close()
 check(rescue.ended(12) == 0, 'end: when nobody does: %s' % rescue.p.poll())
-for what, text in (('no phones', ''), ('a file that is not whole', kept[:-9]), ('a file of a Kodi that let nobody in', '')):
+for what, text in (('no phones', ''), ('a file that is not whole', given[:-9]), ('a file of a Kodi that let nobody in', '')):
     rescue = Rescue(text)
     late = Line(rescue.path)
     late.send(1, hello)
@@ -355,6 +265,12 @@ kodi.do('later 600000 ' + os.path.join(work, 'given/phones'))
 check(not os.path.exists(kodi.path), 'door: much before its time')
 kodi.do('come')
 check(kodi.expect('door', 2) is not None and os.path.exists(kodi.path), 'door: Kodi comes when somebody at the TV wants a phone in')
+# (a Kodi that stood still for some seconds: the porter is with who answers in its place, though its door was open all the time)
+kodi.lines[:] = []
+kodi.do('level %s 2' % phones[4].id.hex())
+kodi.do_at_once('wait 1000', 'remove ' + phones[2].id.hex(), 'come')
+said = kodi.expect('door', 2)
+check(said == str(kept.count('\nphone ') - 1), 'door: who answered meanwhile is told to go once the phone is out: %s' % said)
 line = Line(kodi.path)
 admin.way = line
 admin.hello()
@@ -363,7 +279,7 @@ admin.told()
 kodi.do('freeze')
 time.sleep(17)
 check(not line.closed and admin.order('up') == 'done', 'stuck: before its time')
-end = time.monotonic() + 8
+end = time.monotonic() + 25  # (it is said to take less than a minute)
 while not line.closed and time.monotonic() < end:
     time.sleep(0.1)
 check(line.closed and not os.path.exists(kodi.path), 'stuck: a Kodi that does not move leaves the door')
@@ -400,10 +316,10 @@ for name in subprocess.run([busybox, '--list'], stdout=subprocess.PIPE, text=Tru
     os.symlink(os.path.abspath(busybox), root + '/bb/' + name)
 
 
-def word(line_, raw_=False):
+def word(line_, raw_=False, args=()):
     if os.path.exists(RAN):
         os.unlink(RAN)
-    r = subprocess.run([root + '/bb/sh', root + '/rescue-do'], input=line_ if raw_ else line_.encode() + b'\n', stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    r = subprocess.run([root + '/bb/sh', root + '/rescue-do', *args], input=line_ if raw_ else line_.encode() + b'\n', stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                        env={'PATH': root + '/bin:' + root + '/bb'}, timeout=20)
     ran = open(RAN).read().split('\n')[:-1] if os.path.exists(RAN) else []
     return r.stdout, ran
@@ -437,6 +353,13 @@ for bad in ('', 'KODI', 'kodi ', ' kodi', 'kodi x', 'kodi;reboot', 'log', 'log w
     check(got == (b'no\n', []), 'words: %.20r does something: %s' % (bad, got))
 check(word(b'\0kodi\0;reboot\n', True)[1] in ([], AGAIN), 'words: what is not text')
 check(word(b'kodi', True)[1] == [], 'words: a line that is not whole')
+# of a phone that came with a key, fewer
+for line_ in ('kodi', 'restart', 'clean', 'log all', 'log wrong', 'part', 'part x', 'part 1 2', 'safe ', 'report now', 'key', ''):
+    got = word(line_, args=('key',))
+    check(got == (b'no\n', []), 'words: with a key, %r does something: %s' % (line_, got))
+got = word('safe', args=('key',))
+check(got == (b'ok\n', AGAIN), 'words: with a key: safe: %s' % (got,))
+check(word('report', args=('key',))[0].startswith(b'ok\t5\t') and word('part 1', args=('key',))[0] == b'ok\nthe end', 'words: with a key: the report')
 put('/usr/lib/hades-diag/redact.sh', 'cat; exit 1')
 check(word('log all') == (b'no\n', []) and word('log wrong')[0] == b'no\n', 'words: the log with a filter that fails')
 os.unlink(root + '/usr/lib/hades-diag/redact.sh')
@@ -457,5 +380,4 @@ check(got == (b'ok\n', ['systemctl stop kodi.service', 'safe-mode']), 'words: cl
 
 said = open(os.path.join(work, 'rescue.log'), errors='replace').read()
 check('Sanitizer' not in said and 'runtime error' not in said, 'a sanitizer: ' + said[-900:])
-print(('PASSED' if not failed else 'FAILED') + ': %d failed of %d checks' % (failed, checks))
-sys.exit(failed != 0)
+ends()

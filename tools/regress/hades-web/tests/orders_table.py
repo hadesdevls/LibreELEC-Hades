@@ -77,3 +77,6 @@ ORDERS = {
     'SCREEN_SEEN': (191, PICTURE, 'NUMBER', 'NOTHING', ''), 'START_CLEAN': (193, ADMINISTER, 'NUMBER', 'NOTHING', ''),
     'RESTART_KODI': (192, REMOTE, 'NONE', 'NOTHING', 'while Kodi answers, of who may restart the PC'),
 }
+#: all that a phone has that came with a key made on another computer (3.0): what a TV that shows nothing needs, and what
+#: it takes to bring the report whole. Whoever adds one gives it to somebody that nobody at the TV let in
+BY_KEY = ['SCREEN', 'PICTURE_SAFE', 'REPORT', 'REPORT_PART', 'MORE']

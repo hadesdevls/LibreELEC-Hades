@@ -13,6 +13,7 @@
 #include "network/hadesweb/Displays.h"
 #include "network/hadesweb/History.h"
 #include "network/hadesweb/InputLevel.h"
+#include "network/hadesweb/rescue/Key.h"
 #include "network/hadesweb/Moments.h"
 #include "network/hadesweb/SentFiles.h"
 #include "network/hadesweb/SettingsList.h"
@@ -344,6 +345,13 @@ static void File()
             back.FindKey("lamps123")->secret == a.pub && back.FindKey("lamps123")->may == lamps.may &&
             back.FindKey("lamps123")->name == "Lamps of the room",
         "file: read as it was written");
+  const std::string whole = phones.Text();
+  const auto [first, second] = InTwo(whole);
+  CPhones without;
+  Check(without.Read(first) && without.All().size() == 2 && without.HasKey() && without.Keys().empty() && second.starts_with("action lamps123 ") &&
+            std::string(first) + std::string(second) == phones.Text() && !without.Read(second),
+        "file: the phones and the keys for home automation, apart");
+  Check(InTwo(first) == std::pair(first, std::string_view()), "file: phones with no such key, apart");
   // cut or changed anywhere: nothing of it is used, or it is another file that is whole
   const std::string text = phones.Text();
   int taken = 0;
@@ -740,6 +748,64 @@ static void Safe()
         "edid: a name where there is none");
 }
 
+//! A phone that came with a key made on another computer: what it may, and the file of the key (rescue/Key.h)
+void ByKey()
+{
+  const std::set<int> may{65, 87, 162, 163, 187};
+  for (int op = 0; op < 256; ++op)
+    Check(May(Level::RESCUE, static_cast<Op>(op)) == may.contains(op), "key: a phone with a key and the order " + std::to_string(op));
+  for (const Action& action : ACTIONS)
+    Check(!May(Level::RESCUE, action.op), "key: a phone with a key does what a key for home automation does: " + std::string(action.name));
+  Check(!AsLevel(0), "key: its permission is one that Kodi gives");
+
+  const std::string first(KEY::FIRST_LINE), good = "ABCDEFGHIJKLMNOPQRSTUV";
+  const auto secret = KEY::SecretOf(good);
+  const std::array<uint8_t, 16> is{0x00, 0x10, 0x83, 0x10, 0x51, 0x87, 0x20, 0x92, 0x8B, 0x30, 0xD3, 0x8F, 0x41, 0x14, 0x93, 0x51};
+  Check(secret && *secret == is, "key: the bytes of its letters");
+  Check(KEY::SecretOf("ABCDEFGHIJ" + std::string(12, 'A')) && !KEY::SecretOf("ABCDEFGHI" + std::string(13, 'A')) && !KEY::SecretOf(std::string(22, 'x')),
+        "key: one that nobody made at random");
+  for (const std::string& bad : {std::string(), good.substr(1), good + "A", good.substr(1) + "+", good.substr(1) + "/", good.substr(1) + " ", good.substr(1) + "\xC3",
+                                 good.substr(1) + '\0'})
+    Check(!KEY::SecretOf(bad), "key: \"" + bad + "\" is one");
+  const auto waits = KEY::Read(first + "key " + good + "\n");
+  Check(waits && waits->secret == secret && waits->phones.All().empty(), "key: one that waits");
+
+  CPhones phones, other;
+  KeyPair a, b;
+  a.Make();
+  b.Make();
+  Check(phones.MakeKey() && phones.Add(a.pub, "Ana", Level::RESCUE, 5), "key: a phone that came with it");
+  const std::string text = KEY::Text(phones.Text());
+  const auto in = KEY::Read(text);
+  Check(in && !in->secret && in->phones.All().size() == 1 && in->phones.All()[0].level == Level::RESCUE && in->phones.All()[0].name == "Ana" &&
+            KEY::Text(in->phones.Text()) == text,
+        "key: read as it was written");
+  Check(!other.Read(phones.Text()) && !other.HasKey() && other.All().empty(), "key: its phone in the list of Kodi");
+  for (const Level level : {Level::GUEST, Level::REMOTE, Level::PICTURE, Level::ADMINISTER})
+  {
+    CPhones kodis;
+    kodis.MakeKey();
+    kodis.Add(a.pub, "Ana", level, 5);
+    Check(other.Read(kodis.Text()) && !KEY::Read(KEY::Text(kodis.Text())), "key: a phone of Kodi of level " + std::to_string(static_cast<int>(level)));
+  }
+  int taken = 0;
+  for (size_t i = 0; i < text.size(); ++i)
+  {
+    if (const auto cut = KEY::Read(text.substr(0, i)); cut && !cut->phones.All().empty())
+      ++taken;
+    for (const char c : {'\n', ' ', 'x', '9', '4', '\0'})
+    {
+      std::string changed = text;
+      changed[i] = c;
+      if (const auto read = KEY::Read(changed); read && (read->secret || KEY::Text(read->phones.Text()) != changed))
+        ++taken;
+    }
+  }
+  Check(taken == 0, "key: " + std::to_string(taken) + " files that are not whole are taken");
+  Check(phones.Add(b.pub, "Bea", Level::RESCUE, 5) && !KEY::Read(KEY::Text(phones.Text())), "key: two phones");
+  Check(!KEY::Read(text + std::string(KEY::MOST_BYTES, 'x')) && !KEY::Read(phones.Text()) && !KEY::Read(""), "key: a file that is not one");
+}
+
 int main(int argc, char** argv)
 {
   if (argc != 3)
@@ -752,6 +818,7 @@ int main(int argc, char** argv)
   File();
   Calibrations();
   Hands();
+  ByKey();
   Lines();
   Hours();
   Sent();

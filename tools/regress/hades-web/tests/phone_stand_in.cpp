@@ -5,6 +5,8 @@
 // says: commands on its standard input, one a line, and what happens on its standard output.
 //   window | nowindow | left       opens the window to let a phone in ("secret <hex>"), closes it, how long it has left
 //   answer <serial> <level>        what who is at the TV says of a phone that asks (0: no)
+//   bykey <hex>                    the window of a key that was made on another computer, and with "answer <serial> key" the
+//                                  permission of who comes with it
 //   level <id> <level> | remove <id>
 //   tell <section> <least> <json>  a part of what the phones are told
 //   front <ids, comma> [system] [keyboard]    what the TV has in front (a window of an add-on: 13000)
@@ -21,6 +23,7 @@
 //   off | on [<file of the phones>]    turned off, and on again
 //   later <ms> <file of the phones>    ... at its door after so long ("door": it is there now)
 //   come                           somebody at the TV wants a phone in: it is there at once
+//   wait <ms>                      its thread for the phones is busy: what comes meanwhile is done in one go
 //   freeze | thaw                  Kodi does not move, and then it does
 //   quit
 // An order: its number, its argument, its text in hex, the level of the phone and what came of it; and, of one that has
@@ -77,7 +80,10 @@ public:
     const std::lock_guard lock(mutex);
     const auto act = [this, ticket, level, order]
     {
-      Result result = HADESWEB::Check(level, order.op, Front{front, system, keyboard});
+      // (one that came with a key never gets to the player: who answers it has no windows to look at)
+      Result result = level != Level::RESCUE ? HADESWEB::Check(level, order.op, Front{front, system, keyboard})
+                      : HADESWEB::May(level, order.op) ? Result::DONE
+                                                       : Result::LEVEL;
       const bool takes = FindRule(static_cast<uint8_t>(order.op))->takes;
       if (takes)
         std::ofstream(file, std::ios::binary)
@@ -141,7 +147,15 @@ public:
   }
   int64_t Time() override { return time ? time.load() : ::time(nullptr); }
   int64_t Watching() override { return watching; }
-  void AtTheDoor() override { Print("door"); }
+  //! ... and how many phones there were in what was saved last
+  void AtTheDoor() override
+  {
+    const std::lock_guard lock(mutex);
+    size_t there = 0;
+    for (size_t at = 0; (at = saved.find("\nphone ", at)) != std::string::npos; ++at)
+      ++there;
+    Print("door " + std::to_string(there));
+  }
   void Look() override
   {
     looks = true;
@@ -194,6 +208,14 @@ int main(int argc, char** argv)
             const auto secret = c.OpenWindow(now);
             Print("secret " + (secret ? Hex(*secret) : std::string("none")));
           });
+    else if (what == "bykey")
+    {
+      in >> a;
+      std::array<uint8_t, 16> secret{};
+      for (size_t i = 0; i < secret.size() && a.size() == 32; ++i)
+        secret[i] = static_cast<uint8_t>(std::stoi(a.substr(2 * i, 2), nullptr, 16));
+      service.Run([secret](CChannel& c, int64_t) { c.OpenWindow(secret); });
+    }
     else if (what == "nowindow")
       service.Run([](CChannel& c, int64_t) { c.CloseWindow(); });
     else if (what == "left")
@@ -201,9 +223,9 @@ int main(int argc, char** argv)
     else if (what == "answer")
     {
       uint64_t serial = 0;
-      int level = 0;
-      in >> serial >> level;
-      service.Run([serial, level](CChannel& c, int64_t) { Print(c.Answer(serial, AsLevel(level)) ? "in" : "out"); });
+      in >> serial >> a;
+      const auto level = a == "key" ? std::optional(Level::RESCUE) : AsLevel(std::atoi(a.c_str()));
+      service.Run([serial, level](CChannel& c, int64_t) { Print(c.Answer(serial, level) ? "in" : "out"); });
     }
     else if (what == "name")
     {
@@ -230,7 +252,7 @@ int main(int argc, char** argv)
       service.Run(
           [a, least, b](CChannel& c, int64_t now)
           {
-            c.Tell(a, *AsLevel(least), b);
+            c.Tell(a, AsLevel(least).value_or(Level::RESCUE), b);
             c.Flush(now);
           });
     }
@@ -358,6 +380,12 @@ int main(int argc, char** argv)
     }
     else if (what == "come")
       service.Come();
+    else if (what == "wait")
+    {
+      int ms = 0;
+      in >> ms;
+      service.Run([ms](CChannel&, int64_t) { usleep(static_cast<useconds_t>(ms) * 1000); });
+    }
     else if (what == "freeze")
       app.frozen = true;
     else if (what == "thaw")

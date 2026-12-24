@@ -10,7 +10,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from orders_table import ORDERS
+from orders_table import BY_KEY, ORDERS
 
 ROOT = sys.argv[1]
 FILES = ('xbmc/addons/ContextMenus.cpp', 'xbmc/addons/AddonInstaller.cpp', 'xbmc/interfaces/builtins/AddonBuiltins.cpp',
@@ -116,6 +116,8 @@ check(source.count('Rule{') == len(rules), f'orders: {source.count("Rule{")} rul
 for name in sorted(ORDERS.keys() | numbers.keys() | rules.keys()):
     want, got = ORDERS.get(name, ())[:4], (numbers.get(name), *rules.get(name, ()))
     check(want == got, f'orders: {name} is {got}, and was decided as {want}: orders_table.py')
+by_key = re.search(r'BY_KEY\{([^}]*)\}', source)
+check(by_key and re.findall(r'Op::(\w+)', by_key[1]) == BY_KEY, f'orders: a phone that came with a key has {by_key and by_key[1]}')
 
 # ... and what more of some of them asks, where it is carried out
 pc = {name: ' '.join(all_[0][1].split()) for name, all_ in functions('xbmc/network/hadesweb/WebPc.cpp').items()}

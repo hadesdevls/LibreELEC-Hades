@@ -470,6 +470,12 @@ class Kodi:
         self.p.stdin.write(line + '\n')
         assert self.expect('.') is not None, line
 
+    def do_at_once(self, *lines):
+        """One after the other, without waiting for what comes of each"""
+        self.p.stdin.write(''.join(line + '\n' for line in lines))
+        for line in lines:
+            assert self.expect('.') is not None, line
+
     def ask(self, line, start):
         self.p.stdin.write(line + '\n')
         got = self.expect(start)

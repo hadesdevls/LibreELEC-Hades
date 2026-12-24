@@ -9,7 +9,7 @@ import {connect, createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-export const NAME = 'hades-tv.local', PORT = 8420;
+export const NAME = 'hades-tv.local', PORT = 8420, KEYED = 8421;
 export const sleep = ms => new Promise(done => setTimeout(done, ms));
 
 /** The far side: its command, with its arguments */
@@ -34,8 +34,9 @@ export class Far {
           this.open.get(number)?.end();
       }
     });
-    this.server = createServer(s => {
-      const number = ++this.next;
+    // (the door of a phone with a key is another one: far.py)
+    [this.server, this.other] = [0, 1 << 30].map(of => createServer(s => {
+      const number = ++this.next | of;
       this.open.set(number, s);
       s.on('data', data => this.send(number, data));
       s.on('error', () => {});
@@ -43,7 +44,7 @@ export class Far {
         this.open.delete(number);
         this.send(number, Buffer.alloc(0));
       });
-    });
+    }));
   }
   send(number, data) {
     const head = Buffer.alloc(8);
@@ -53,7 +54,8 @@ export class Far {
   }
   async listen() {
     await new Promise(done => this.server.listen(0, '127.0.0.1', done));
-    this.port = this.server.address().port;
+    await new Promise(done => this.other.listen(0, '127.0.0.1', done));
+    this.port = [this.server, this.other].map(s => s.address().port);
     if (!await this.expect('ready', 10000))
       throw new Error(`the far side did not begin (${this.p.exitCode ?? 'still running'}): ${this.lines.join(' ')}`);
   }
@@ -87,6 +89,7 @@ export class Far {
     for (const s of this.open.values())
       s.destroy();
     this.server.close();
+    this.other.close();
     this.p.stdin.end();
   }
 }
@@ -94,15 +97,15 @@ export class Far {
 export class Browser {
   constructor(program) {
     this.program = program;
-    // (the browser is told once where the TV is: a door here, that gives on the far side of the moment)
-    this.door = createServer(s => {
-      const to = connect(this.to, '127.0.0.1');
+    // (the browser is told once where the TV is: a door here for each of its ports, that gives on the far side of the moment)
+    this.doors = [0, 1].map(n => createServer(s => {
+      const to = connect(this.to[n], '127.0.0.1');
       s.pipe(to).pipe(s);
       for (const [one, other] of [[s, to], [to, s]]) {
         one.on('error', () => {});
         one.on('close', () => other.destroy());
       }
-    });
+    }));
   }
   reach(port) {
     this.to = port;
@@ -113,11 +116,12 @@ export class Browser {
     this.p = spawn(program, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${this.home}`, '--no-first-run',
       '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions',
       '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable', '--mute-audio', '--force-color-profile=srgb', '--lang=en-GB',
-      `--host-resolver-rules=MAP ${NAME}:${PORT} 127.0.0.1:${port}, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`, 'about:blank'], {stdio: 'ignore'});
+      `--host-resolver-rules=MAP ${NAME}:${PORT} 127.0.0.1:${port[0]}, MAP ${NAME}:${KEYED} 127.0.0.1:${port[1]}, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`, 'about:blank'], {stdio: 'ignore'});
   }
   async ready() {
-    await new Promise(done => this.door.listen(0, '127.0.0.1', done));
-    this.start(this.door.address().port);
+    for (const door of this.doors)
+      await new Promise(done => door.listen(0, '127.0.0.1', done));
+    this.start(this.doors.map(door => door.address().port));
     const file = join(this.home, 'DevToolsActivePort');
     for (let i = 0; i < 200 && !existsSync(file); ++i)
       await sleep(50);
@@ -152,7 +156,7 @@ export class Browser {
     return page;
   }
   async close() {
-    this.door.close();
+    this.doors.forEach(door => door.close());
     await this.ask('Browser.close').catch(() => {});
     if (this.p.exitCode === null)
       await new Promise(done => this.p.once('exit', done));

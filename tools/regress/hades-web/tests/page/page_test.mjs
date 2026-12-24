@@ -640,7 +640,7 @@ Object.assign(SCENARIOS, more.SCENARIOS);
 /** name: [scenario, file, text, in its place, a check that must fail] */
 const MUTANTS = {
   'code-stays': ['in', 'enter.js', `history.replaceState(null, '', location.pathname);`, '', /the code is not left/],
-  'kept-after-no': ['in', 'link.js', `const mine = ++turn;\n  trying = null;`, `const mine = ++turn;\n  trying = null;\n  keep({own: random(32), kodi: random(32)});`,
+  'kept-after-no': ['in', 'link.js', `const mine = ++turn;\n  trying = instead = null;`, `const mine = ++turn;\n  trying = instead = null;\n  keep({own: random(32), kodi: random(32)});`,
     /after a no nothing is kept/],
   'other-number': ['in', 'channel.js', 'commitment', 'Commitment', /./],
   'still-kept': ['lost', 'link.js', `if (bye === 'removed' || bye === 'ended' || bye === 'left')\n      keep(null);`, '', /and nothing is kept/],

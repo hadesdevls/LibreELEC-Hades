@@ -4,11 +4,12 @@
 # The far side of page_test.mjs: Kodi's service (phone_stand_in) and the porter, in a network of their own (unshare
 # -rn), for a browser that is somewhere else (the bench has none): the connections of the browser come in the standard
 # input and go out in the standard output, so nothing listens in a real network. In packets, both ways: the number of
-# the connection and the size (4 bytes each, little endian) and what goes in it; size 0: it ended. Connection 0 is the
-# lines of the test: "kodi <command of phone_stand_in>" (@NOW: the clock of the player in ms, and @IN9000 nine seconds
-# later; @FAR: the folder of what follows), "porter off" and "porter on", "pack" (each file of the page packed beside it, as the
-# package does), and "file <name> <base64>", a file of the page or
-# the picture of what plays, in a folder of this run; and what phone_stand_in says back.
+# the connection (with OTHER: it goes to the door of a phone with a key, that has a porter of its own) and the size (4
+# bytes each, little endian) and what goes in it; size 0: it ended. Connection 0 is the lines of the test: "kodi <command
+# of phone_stand_in>" (@NOW: the clock of the player in ms, and @IN9000 nine seconds later; @FAR: the folder of what
+# follows), "porter off" and "porter on", "keyed on" (the porter of a phone with a key, in place of the other), "pack"
+# (each file of the page packed beside it, as the package does), and "file <name> <base64>", a file of the page or the
+# picture of what plays, in a folder of this run; and what phone_stand_in says back.
 # usage: unshare -rn python3 far.py <folder with phone_stand_in, hades-web and page/>
 import base64
 import gzip
@@ -24,7 +25,8 @@ import threading
 import time
 
 folder = sys.argv[1]
-HOME, PHONE, PORT, NAME = '192.168.77.1', '192.168.77.10', 8420, 'hades-tv'
+HOME, PHONE, PORT, KEYED, NAME = '192.168.77.1', '192.168.77.10', 8420, 8421, 'hades-tv'
+OTHER = 1 << 30
 back, lock = sys.stdout.buffer, threading.Lock()
 
 
@@ -45,10 +47,12 @@ ip('link', 'add', 'web0', 'type', 'dummy')
 ip('addr', 'add', HOME + '/24', 'dev', 'web0')
 ip('link', 'set', 'web0', 'up')
 ip('addr', 'add', PHONE + '/32', 'dev', 'lo')
-listening = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-listening.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-listening.bind(('0.0.0.0', PORT))
-listening.listen(32)
+doors = {}
+for port in (PORT, KEYED):
+    doors[port] = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    doors[port].setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    doors[port].bind(('0.0.0.0', port))
+    doors[port].listen(32)
 
 path = os.path.join(mine, 'sock')
 kodi = subprocess.Popen([os.path.join(folder, 'phone_stand_in'), path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -56,12 +60,14 @@ kodi = subprocess.Popen([os.path.join(folder, 'phone_stand_in'), path], stdin=su
 log = open(os.path.join(folder, 'porter.log'), 'ab')
 
 
-def start():
-    """The porter, as systemd starts it: the socket as descriptor 3"""
+def start(port):
+    """The porter, as systemd starts it: the socket as descriptor 3. The one of a phone with a key does not look for the player"""
+    listening = doors[port]
     code = ('import os,sys; os.dup2(%d, 3); os.set_inheritable(3, True); os.environ["LISTEN_FDS"]="1"; '
             'os.execv(sys.argv[1], sys.argv[1:])' % listening.fileno())
     return subprocess.Popen(['unshare', '-u', 'sh', '-c', 'hostname %s; exec "$@"' % NAME, 'sh', sys.executable, '-c', code,
-                             os.path.join(folder, 'hades-web'), path, os.path.join(mine, 'page'), path + '.no'],
+                             os.path.join(folder, 'hades-web'), path if port == PORT else '!' + path, os.path.join(mine, 'page'),
+                             path + '.no' if port == PORT else path],
                             pass_fds=[listening.fileno()], stderr=log)
 
 
@@ -72,16 +78,16 @@ def lines():
 
 
 threading.Thread(target=lines, daemon=True).start()
-porter, wanted = None, False
+porters, wanted = {}, False
 
 
 def again():
     """(it ends by itself when nobody comes, and systemd starts it for the next one)"""
-    global porter
     while True:
         time.sleep(0.1)
-        if wanted and porter and porter.poll() is not None:
-            porter = start()
+        for port, porter in list(porters.items()):
+            if wanted and porters.get(port) is porter and porter.poll() is not None:
+                porters[port] = start(port)
 
 
 threading.Thread(target=again, daemon=True).start()
@@ -122,10 +128,17 @@ while True:
         line = data.decode()
         if line == 'porter off':
             wanted = False
-            porter.kill()
-            porter.wait()
-        elif line == 'porter on':
-            porter = start()
+            for porter in porters.values():
+                porter.kill()
+                porter.wait()
+        elif line in ('porter on', 'keyed on'):
+            # (the player that is behind them speaks with one at a time)
+            for port in list(porters):
+                porter = porters.pop(port)
+                porter.kill()
+                porter.wait()
+            port = PORT if line == 'porter on' else KEYED
+            porters[port] = start(port)
             wanted = True
         elif line == 'pack':
             for at, _, names in os.walk(os.path.join(mine, 'page')):
@@ -153,14 +166,14 @@ while True:
     if not s:
         s = open_now[number] = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind((PHONE, 0))
-        s.connect((HOME, PORT))
+        s.connect((HOME, KEYED if number & OTHER else PORT))
         threading.Thread(target=reads, args=(number, s), daemon=True).start()
     try:
         s.sendall(data)
     except OSError:
         pass
 wanted = False
-if porter:
+for porter in porters.values():
     porter.kill()
 kodi.stdin.write('quit\n')
 kodi.stdin.close()

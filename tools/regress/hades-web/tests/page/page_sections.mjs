@@ -3,9 +3,10 @@
 //
 // The sections of the page that are for more than the remote control, used: Library, Picture, Sound, The PC, the settings
 // and Picture tuning, with the answers of kodi.mjs. sections(tools): the scenarios and the mutants, for page_test.mjs.
+import {createHash, randomBytes} from 'node:crypto';
 import {readFileSync, readdirSync} from 'node:fs';
 import {join} from 'node:path';
-import {sleep} from './browser.mjs';
+import {KEYED, NAME, sleep} from './browser.mjs';
 import {CORRECTION, answers, pixels, told} from './kodi.mjs';
 
 export function sections({LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
@@ -101,6 +102,74 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
   const those = (...keys) => keys.map(k => T[`unseen.${k}`] ?? T[k]);
 
   const SCENARIOS = {
+    /** A phone that nobody at the TV let in, with a key made on another computer: its own door, and what it has there */
+    async keyed(far, browser) {
+      const there = `http://${NAME}:${KEYED}/`, secret = randomBytes(16), url = `${there}#${secret.toString('base64url')}`;
+      const over = async (page, what) => check(await reads(page, 'h1', T['key.over']) && await reads(page, 'p', T['key.over.why']), `keyed: ${what}`);
+      far.say('keyed on');
+      gives(far, '187', FACTS);
+      far.tell('rescue', 0, {state: 'runs', key: 23});
+      far.tell('pc', 0, {report: {state: 'none'}});
+      const page = await browser.page(), other = await browser.page();
+      await page.go(there);
+      await over(page, 'with the address and no key');
+      check((await page.run(`[...document.querySelectorAll('.pair .btn')].map(b => b.textContent)`)).length === 0, 'keyed: with no key there is nothing to try again');
+      far.kodi(`bykey ${secret.toString('hex')}`);
+      await page.go('about:blank');
+      await page.go(url);
+      const ask = (await far.expect('ask ') || '0 0 0').split(' ');
+      await sleep(200);
+      check(await page.run(`!document.querySelector('.code') && document.body.textContent.includes(${JSON.stringify(T.start)})`), 'keyed: there is no number to compare');
+      // (from here on the page gets nothing that it asks for: it listens already)
+      await sleep(1000);
+      await page.run(`(() => { const asks = window.fetch, gate = new Promise(open => window.opens = open); window.fetch = (...a) => gate.then(() => asks(...a)); })()`);
+      far.kodi(`answer ${ask[1]} key`);
+      check(await page.until(`localStorage.getItem('hades-web') !== null`), 'keyed: that it is in is kept as soon as it is told so: the key is spent');
+      await page.run('window.opens()');
+      check(await titled(page, 'unseen') && await reads(page, '.lead', T['unseen.runs.why']), 'keyed: it is in, and is told what happens');
+      check(await reads(page, '.cap', text('key.left', {n: 23})) && await reads(page, '.cap', T['key.may']) && await reads(page, '.cap', T['key.whole']),
+        'keyed: what it may, how long, and how to have the rest');
+      check(await page.run('location.href') === there, 'keyed: the key is not left in the address');
+      check(await reads(page, '.group', 'LG TV SSCR2, on HDMI 1'), 'keyed: what the PC knows');
+      check(await page.run(`!document.querySelector('[data-tab]') && !document.querySelector('.tabs')`), 'keyed: there is no other section');
+      await offered(page, 'keyed: what can be done', 'safe', 'report.make');
+      await page.shot(join(pictures, '390-keyed.png'));
+      await does(far, 'keyed: the safe picture', [['safe', 1]], () => press(page, 'unseen.safe'));
+      check(!await page.run(`!!document.querySelector('.ask')`), 'keyed: nothing is asked that only the player could use');
+      far.tell('rescue', 0, {state: 'starting', safe: true, key: 23});
+      check(await reads(page, '.lead', T['unseen.safe.waits']), 'keyed: it starts with the safe picture');
+      far.tell('rescue', 0, {state: 'failing', n: 4, key: 22});
+      check(await titled(page, 'unseen.failing') && await reads(page, '.cap', text('key.left', {n: 22})), 'keyed: a player that closes');
+      await offered(page, 'keyed: what can be done with it', 'safe', 'report.make');
+      await does(far, 'keyed: the report', [['report']], async () => {
+        await press(page, 'report.make');
+        await page.until(`document.querySelector('.report .btn')`);
+        await page.run(`document.querySelector('.report .btn').click()`);
+      });
+      const inReport = () => page.run(`JSON.stringify([...document.querySelectorAll('.report button')].map(b => b.textContent))`);
+      check(await inReport() === JSON.stringify([T['report.make']]), `keyed: in the report, what a phone with a key can do: ${await inReport()}`);
+      far.tell('pc', 0, {report: {state: 'ready', files: 21, bytes: 1500000, part: 1 << 20, name: 'hades-report.zip'}});
+      await page.until(`document.querySelectorAll('.report button').length > 1`);
+      check(await inReport() === JSON.stringify([T['report.keep'], T['report.again']]), `keyed: with the report made, it is offered no log: ${await inReport()}`);
+      await page.go('about:blank');
+      await page.go(url);
+      check(await titled(page, 'unseen.failing'), 'keyed: the same code read again on the phone that is in');
+      await press(page, '.sys:last-child');
+      check(await reads(page, '.veil b', T.key) && await reads(page, '.veil small', T['key.may']), 'keyed: what is said of this phone');
+      await page.shot(join(pictures, '390-keyed-about.png'));
+      await other.go(url);
+      await over(other, 'the same key on another phone');
+      await other.shot(join(pictures, '390-keyed-over.png'));
+      check(await reads(other, '.pair .btn', T.retry), 'keyed: that can try again');
+      far.kodi('phones');
+      const pub = (await far.expect('phones ')).split('|').filter(l => l.startsWith('phone ')).at(-1).split(' ');
+      check(pub[2] === '0', `keyed: its permission: ${pub[2]}`);
+      far.kodi(`remove ${createHash('sha256').update('hades-web phone').update(Buffer.from(pub[1], 'hex')).digest('hex').slice(0, 32)}`);
+      await over(page, 'taken away at the TV');
+      check(await page.run('localStorage.getItem("hades-web")') === null, 'keyed: and nothing is kept');
+      return [page, other];
+    },
+
     /** A TV that shows nothing: with the player there, by permission, and with who answers in its place */
     async unseen(far, browser) {
       const page = await enters(far, await browser.page(), 4);
@@ -1299,6 +1368,11 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
 
   // [the scenario, the file, what is there once, what is put, what has to fail]
   const MUTANTS = {
+    'keyed-compares': ['keyed', 'link.js', `if (!keyed)\n      change({phase: 'number', digits});`, `change({phase: 'number', digits});`, /there is no number to compare/],
+    'keyed-again': ['keyed', 'enter.js', 'if (secret && keyed && isKnown())', 'if (false)', /the same code read again/],
+    'keyed-more': ['keyed', 'unseen.js', `(rescue || l >= 4) && !keyed && mine(t('unseen.kodi')`, `(rescue || l >= 4) && mine(t('unseen.kodi')`, /keyed: what can be done/],
+    'keyed-log': ['keyed', 'pc.js', "!keyed && button({name: t('report.read')", "button({name: t('report.read')", /keyed: with the report made/],
+    'keyed-late': ['keyed', 'link.js', 'entered !== undefined || more.me', 'entered || more.me', /as soon as it is told so/],
     'proposes-all': ['proposes', 'library.js', `const guest = level() < 2, big =`, `const guest = false, big =`, /nothing else can be done with it/],
     'next-unsaid': ['proposes', 'library.js', `busy: () => t('lib.enough')`, `busy: () => ''`, /proposes: too many/],
     'one-press-off': ['film', 'tracks.js', `const ask = (name, text, yes, op, n) => () => sure(name, text, yes, async () => {`,

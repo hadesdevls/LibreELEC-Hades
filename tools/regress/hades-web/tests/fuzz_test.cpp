@@ -80,6 +80,12 @@ public:
           m_channel.CloseWindow();
           m_asked.reset();
         }
+        else if (One(6)) // (of a key that was made on another computer: whoever comes with it asks when it listens)
+        {
+          CRYPTO::Random(m_secret);
+          m_channel.OpenWindow(m_secret);
+          m_asked.reset();
+        }
         break;
       case 2:
         AnswerAtTv();

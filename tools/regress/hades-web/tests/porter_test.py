@@ -73,7 +73,7 @@ class Porter:
                 'os.execv(sys.argv[1], sys.argv[1:])' % listening.fileno())
         self.log = open(os.path.join(work, 'porter.log'), 'ab')
         self.p = subprocess.Popen(['unshare', '-u', 'sh', '-c', 'hostname %s; exec "$@"' % NAME, 'sh', sys.executable, '-c', code,
-                                   porter, sock or os.path.join(work, 'kodi.sock'), page, os.path.join(work, 'rescue.sock')],
+                                   porter, os.path.join(work, 'kodi.sock') if sock is None else sock, page, os.path.join(work, 'rescue.sock')],
                                   pass_fds=[listening.fileno()], stderr=self.log)
 
     def ended(self, seconds=5):
@@ -211,10 +211,11 @@ for method in ('PUT', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT', 'PATCH', 'FOO'):
     check(status(method, '/') in (405, 400, 501, None), 'served: ' + method)
 
 # ------------------------------------------------------------------------------- who is answered
-for host in (HOME + ':8420', NAME + ':8420', NAME + '.local:8420', NAME.upper() + '.LOCAL:8420'):
+for host in (HOME + ':8420', NAME + ':8420', NAME + '.local:8420', NAME.upper() + '.LOCAL:8420', NAME + '-2.local:8420', NAME + '-14.local:8420'):
     check(status(host=host) == 200, 'who: by ' + host)
 for host in ('evil.example:8420', 'evil.example', '192.168.77.1.evil.example:8420', '192.168.77.10:8420', '10.55.0.1:8420', NAME + '.evil.example:8420',
-             NAME + 'x:8420', HOME + ':80', HOME, NAME + '.localx:8420', '[::1]:8420', HOME + ':8420, evil.example', '', 'a' * 1000):
+             NAME + 'x:8420', NAME + '-2:8420', NAME + '-.local:8420', NAME + '-x.local:8420', NAME + '-2x.local:8420', NAME + '-1234.local:8420', NAME + '-2-3.local:8420',
+             NAME + '-2.evil.example:8420', NAME + '-2.local.evil.example:8420', HOME + ':8421', HOME + ':80', HOME, NAME + '.localx:8420', '[::1]:8420', HOME + ':8420, evil.example', '', 'a' * 1000):
     check(status(host=host) in (421, 400, 431), 'who: by the name "%s": %s' % (host[:40], status(host=host)))
 check(status(source='203.0.113.9') is None, 'who: an address that is not of the network')
 check(status(to='10.55.0.1', source='10.55.0.9') is None, 'who: the network of a container')
@@ -460,6 +461,26 @@ except (Refused, AssertionError, OSError, http.client.HTTPException) as e:
     check(False, 'still: who answers in its place: %r' % (e,))
 kodi.p.send_signal(signal.SIGCONT)
 check(p.ended(8) == 0, 'still: the player is not asked again')
+# (and when somebody waits for an answer all the time)
+kodi.p.send_signal(signal.SIGSTOP)
+os.waitid(os.P_PID, kodi.p.pid, os.WSTOPPED)
+p = Porter()
+time.sleep(5.5)
+eva.way = Way('192.168.77.13')
+try:
+    eva.hello()
+    rescue.p.send_signal(signal.SIGSTOP)
+    os.waitid(os.P_PID, rescue.p.pid, os.WSTOPPED)
+    kodi.p.send_signal(signal.SIGCONT)
+    try:
+        eva.order('up')
+        check(False, 'still: an answer of who does not move')
+    except (Refused, OSError, http.client.HTTPException):
+        pass
+except (AssertionError, OSError, http.client.HTTPException) as e:
+    check(False, 'still: who answers in its place, before it stands still: %r' % (e,))
+check(p.ended(8) == 0, 'still: who waits for an answer keeps the rest from the player')
+rescue.p.send_signal(signal.SIGCONT)
 p = Porter()
 time.sleep(0.3)
 eva.way = Way('192.168.77.13')
@@ -468,6 +489,23 @@ try:
     check(eva.order('up') == 'done', 'still: the player, that moves again')
 except (Refused, AssertionError, OSError, http.client.HTTPException) as e:
     check(False, 'still: the player, that moves again: %r' % (e,))
+# (that of a phone with a key, hades-key-web.service: the player is there, and it does not go to it)
+p.p.terminate()
+p.ended()
+p = Porter('!' + os.path.join(work, 'kodi.sock'))
+time.sleep(0.3)
+eva.way = Way('192.168.77.13')
+kodi.lines[:], rescue.lines[:] = [], []
+try:
+    eva.hello()
+    check(eva.order('down') == 'done' and rescue.expect('order 2 ') is not None and not [x for x in kodi.lines if x.startswith('order')], 'key: who answers a phone with a key')
+except (Refused, AssertionError, OSError, http.client.HTTPException) as e:
+    check(False, 'key: who answers a phone with a key: %r' % (e,))
+p.p.terminate()
+p.ended()
+p = Porter()
+time.sleep(0.3)
+check(status() == 200, 'end: with the player there')
 kodi.quit()
 check(p.ended() == 0, 'end: when the player ends')
 rescue.quit()
@@ -489,6 +527,8 @@ except socket.timeout:
 check(said == b'\x03' + struct.pack('<I', 7777), 'phone: what is said to who went away long ago: %s' % said)
 end.close()
 check(p.ended() == 0, 'end: when that player goes away')
+p = Porter('!' + os.path.join(work, 'kodi.sock'))
+check(p.ended() not in (None, 0), 'key: with nobody there it stays')
 said = open(os.path.join(work, 'porter.log'), errors='replace').read()
 check('Sanitizer' not in said and 'runtime error' not in said, 'a sanitizer: ' + said[-600:])
 print(('PASSED' if not failed else 'FAILED') + ': %d failed of %d checks' % (failed, checks))

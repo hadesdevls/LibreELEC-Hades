@@ -662,6 +662,32 @@ kodi.do('time %d' % (T + 182 * DAY + 7))
 line4 = Line(kodi.path)
 sam.way = line4
 refused('unknown', 'on again: a phone that is not in the file any more', sam.hello)
+
+# ------------------------------------------------------------------------------- a key that was made on another computer
+rest()
+secret = os.urandom(16)
+kodi.lines[:] = []
+kodi.do('bykey ' + secret.hex())
+refused('closed', 'key: a phone with the address', Phone(line4).meet)
+refused('closed', 'key: a phone with another key', Phone(line4).meet, os.urandom(16))
+lost = Phone(line4, 'Lost')
+lost.meet(secret)
+refused('closed', 'key: a second one while the first comes in', Phone(line4).meet, secret)
+check(kodi.expect('ask', 0.3) is None, 'key: one that is on its way is asked about')
+line5 = Line(kodi.path)  # (the porter begins again: whoever was on the way is not there)
+mine = Phone(line5, 'Mine')
+try:
+    mine.meet(secret)
+    mine.compare()
+    ask = kodi.expect('ask').split(' ', 3)
+    check(ask[2:] == ['code', 'Mine'], 'key: asked %s' % ask)
+    kodi.do('answer %s key' % ask[0])
+    check(mine.wait_in() == 0, 'key: its permission: %s' % mine.state)
+    refused('closed', 'key: the same key again', Phone(line5).meet, secret)
+    mine.hello()
+    check(mine.order('up') == 'level' and mine.order('playpause') == 'level', 'key: what it may')
+except Refused as e:
+    check(False, 'key: a phone that is lost on the way spends the key: %s' % e)
 check(kodi.quit() == 0, 'kodi: it ends with an error (a sanitizer?)')
 check(not os.path.exists(kodi.path), 'kodi: the socket is left')
 print(('PASSED' if not failed else 'FAILED') + ': %d failed of %d checks' % (failed, checks))
