@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:06:42 +0000
+Subject: [PATCH] [Hades][Audio] Let the equalizer be chosen without its dialog
+
+StateNow(), Choose(), ChooseOwn(), ChooseGeneral() and Undo() of the PCM
+equalizer, for "Hades in your browser". What is chosen is heard at once
+and saved a moment later by a job, as the dialog does it, and only for
+the user that is signed in.
+
+Who gives an output an equalizer of its own, or takes it away, says the
+name of the output that was shown: where another one is in use by then,
+nothing changes.
+---
+ xbmc/settings/HadesEqualizer.cpp | 75 ++++++++++++++++++++++++++++++++
+ xbmc/settings/HadesEqualizer.h   | 18 ++++++++
+ 2 files changed, 93 insertions(+)
+
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index b0e33525df25d4b39d60db7454a605c4dc782b29..79feb47be01d425d1c1bf8e9abb17c7a5ce60a8b 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -19,6 +19,7 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
++#include "jobs/JobManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "messaging/helpers/DialogHelper.h"
+ #include "messaging/helpers/DialogOKHelper.h"
+@@ -275,6 +276,80 @@ struct Dialog
+ };
+ } // namespace
+ 
++namespace
++{
++//! After what was chosen is heard: the disk can take a while. The job saves what is wanted when it runs.
++void SaveSoon(const Control::Change& change)
++{
++#if defined(TARGET_LINUX)
++  const auto file = File(change.whose);
++  g_saves.Want(file, change.choice);
++  CServiceBroker::GetJobManager()->Submit(
++      [file]
++      {
++        if (!g_saves.Write(file))
++          CLog::Log(LOGWARNING, "PCM equalizer: cannot save {}", file);
++      },
++      CJob::PRIORITY_NORMAL);
++#endif
++}
++
++//! What an order changed: true if there was something to change
++bool Kept(const std::optional<Control::Change>& change)
++{
++  if (change)
++    SaveSoon(*change);
++  return change.has_value();
++}
++
++Control* Usable()
++{
++  const auto settings = CServiceBroker::GetSettingsComponent();
++  const auto profiles = settings ? settings->GetProfileManager() : nullptr;
++  return Session() && profiles && profiles->GetReadyProfileId() >= 0 ? Equalizer() : nullptr;
++}
++} // namespace
++
++std::optional<Control::State> StateNow()
++{
++  const auto* control = Usable();
++  return control ? std::optional(control->Get()) : std::nullopt;
++}
++
++bool Choose(Choice choice)
++{
++  auto* control = Usable();
++  return control && Kept(control->Set(control->Get().session, std::move(choice)));
++}
++
++bool ChooseOwn(const std::string& name, std::optional<Choice> choice)
++{
++  auto* control = Usable();
++  if (!control)
++    return false;
++  const auto state = control->Get();
++  if (state.place.key.empty() || state.place.name != name || state.own)
++    return false;
++  if (!choice)
++    choice = state.choice;
++  return choice->filters && Kept(control->Set(state.session, state.place.key, std::move(*choice)));
++}
++
++bool ChooseGeneral(const std::string& name)
++{
++  auto* control = Usable();
++  if (!control)
++    return false;
++  const auto state = control->Get();
++  return state.own && state.place.name == name && Kept(control->Set(state.session, state.place.key, {}));
++}
++
++bool Undo()
++{
++  auto* control = Usable();
++  return control && Kept(control->Undo(control->Get().session));
++}
++
+ CEqualizerSettings& CEqualizerSettings::GetInstance()
+ {
+   static CEqualizerSettings callbacks;
+diff --git a/xbmc/settings/HadesEqualizer.h b/xbmc/settings/HadesEqualizer.h
+index 3f88cde81614e96032bef615873cd16e7cd1e7e4..6296d5a185cfd987c8991596e766dcd16a427be4 100644
+--- a/xbmc/settings/HadesEqualizer.h
++++ b/xbmc/settings/HadesEqualizer.h
+@@ -8,8 +8,12 @@
+ 
+ #pragma once
+ 
++#include "cores/AudioEngine/Utils/AEPeqControl.h"
+ #include "settings/lib/ISettingCallback.h"
+ 
++#include <optional>
++#include <string>
++
+ namespace AE::PEQ
+ {
+ inline constexpr auto SETTING = "audiooutput.hadesequalizer";
+@@ -23,6 +27,20 @@ void EnterProfile();
+ // stop, and what a dialog or a file still being read brings later is refused.
+ void LeaveProfile();
+ 
++/*!
++ * For whoever changes it elsewhere than on the TV ("Hades in your browser"), of the user that is signed in; the
++ * application thread. What is chosen is heard at once, and kept as the dialog keeps it.
++ */
++std::optional<Control::State> StateNow(); //!< nothing: there is no user, or no engine for it
++bool Choose(Choice choice); //!< for whichever plays: the output's own, or the general one
++/*!
++ * The output with this name gets one of its own, a copy of what it plays if no other is given, or goes back to the
++ * general one. False, and nothing changes, if the sound goes to another output by now.
++ */
++bool ChooseOwn(const std::string& name, std::optional<Choice> choice = {});
++bool ChooseGeneral(const std::string& name);
++bool Undo();
++
+ class CEqualizerSettings final : public ISettingCallback
+ {
+ public:
