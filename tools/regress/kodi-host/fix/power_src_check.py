@@ -71,7 +71,8 @@ blt = read('xbmc/interfaces/builtins/SystemBuiltins.cpp')
 for name, post, word in (('Hibernate', 'TMSG_HIBERNATE', 'hibernate'), ('Powerdown', 'TMSG_POWERDOWN', 'power off'),
                          ('Quit', 'TMSG_QUIT', 'quit'), ('Reboot', 'TMSG_RESTART', 'reboot'),
                          ('RestartApp', 'TMSG_RESTARTAPP', 'restart'), ('Shutdown', 'TMSG_SHUTDOWN', 'shutdown'),
-                         ('Suspend', 'TMSG_SUSPEND', 'suspend'), ('RebootToWindows', 'TMSG_RESTART', 'Windows')):
+                         ('Suspend', 'TMSG_SUSPEND', 'suspend'), ('RebootToWindows', 'TMSG_RESTART', 'Windows'),
+                         ('RebootToOtherSystem', 'TMSG_RESTART', 'another system')):
     need(logs_before(body(blt, f'static int {name}('), post, [word, f'builtin {name}()']),
          f'the builtin {name}() does not say itself before it posts {post}')
 ops = read('xbmc/interfaces/json-rpc/SystemOperations.cpp')
