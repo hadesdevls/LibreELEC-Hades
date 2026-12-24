@@ -38,6 +38,8 @@ makeinstall_target() {
       $(get_build_dir noble-hashes) ${INSTALL}/usr/share/hades-web/noble.js || die "hades-web: the library of the page cannot be made"
     # the letters of the page are those of Hades everywhere else (Jost, OFL-1.1)
     install -m 0644 $(get_pkg_directory kodi)/brand/src/Jost-VariableFont_wght.ttf ${INSTALL}/usr/share/hades-web/jost.ttf
+    # and each file packed beside it: a phone brings a third of the bytes
+    find ${INSTALL}/usr/share/hades-web -type f -exec gzip -9 -n -k {} + || die "hades-web: the files of the page cannot be packed"
 
   mkdir -p ${INSTALL}/usr/share/licenses/noble
     local p

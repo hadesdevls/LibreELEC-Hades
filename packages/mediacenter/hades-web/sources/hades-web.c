@@ -13,7 +13,8 @@
  *
  * Who is answered: a browser on a network that a card of this system is on (not one of a virtual machine or a
  * container, not one that a router sends here from elsewhere), that names this system by its address or its name (a web
- * page of the Internet that has its own name point here does not), and that sends a box from this very page.
+ * page of the Internet that has its own name point here does not), and that sends a box from this very page. A program
+ * of the house may send a line too (home automation), and a page may not: whether its key is good is for the player.
  *
  * With the player, in packets (xbmc/network/hadesweb/Channel.h): a byte that says what it is, the number of the
  * exchange (4, little endian), the rest.
@@ -48,26 +49,30 @@
 
 #define KODI_SOCKET "/run/hades-web/kodi.sock"
 #define PAGE_FOLDER "/usr/share/hades-web"
-#define MOST_CONNECTIONS 32
-#define MOST_OF_AN_ADDRESS 8
-#define MOST_BODY 4096
+/* A browser opens up to six at once. Several share an address: two windows of a phone, the phones behind a router of
+   the house. So an address may have those of four browsers, and never more than half of them all. */
+#define MOST_CONNECTIONS 48
+#define MOST_OF_AN_ADDRESS 24
+#define MOST_BODY (40 * 1024) /* a piece of a file that a phone sends, closed (Orders.h) */
+#define MOST_LINE 256 /* of home automation */
 #define MOST_PACKET (64 * 1024)
 #define MOST_WAITING (256 * 1024) /* of a stream whose browser does not take it */
 #define SECONDS_FOR_A_REQUEST 15
 #define SECONDS_WITH_NOBODY 300
 #define BOX_TYPE "application/x-hades-box"
 
-enum { CALL = 1, STREAM = 2, GONE = 3 };
+enum { CALL = 1, STREAM = 2, GONE = 3, LINE = 4 };
 enum { REPLY = 1, PART = 2, END = 3 };
 
 /* The whole of the page, as the folder of the image had it when this began: nothing else has a name here */
-#define MOST_FILES 160
+#define MOST_FILES 320
 #define MOST_OF_A_FILE (4 * 1024 * 1024)
 #define MOST_OF_THE_PAGE (12 * 1024 * 1024)
 static struct file
 {
   char path[96];
   const char* type;
+  bool packed; /* what a browser that takes gzip gets in the place of the file of this path (NAME.gz in the folder) */
   char* data;
   size_t size;
   char tag[24];
@@ -88,7 +93,7 @@ struct request
   struct request* next;
   struct MHD_Connection* connection;
   int fd;
-  int kind; /* 0: a file; CALL, STREAM */
+  int kind; /* CALL, STREAM, LINE */
   uint32_t exchange; /* 0: not handed to the player yet, or it is done with it */
   bool suspended;
   bool gone; /* the browser closed its end */
@@ -96,12 +101,13 @@ struct request
   bool answered; /* the player's whole answer is in data */
   bool parts; /* the player answers in parts */
   bool ended;
-  unsigned char body[MOST_BODY];
-  size_t bodySize;
+  unsigned char* body;
+  size_t bodySize, bodyRoom;
   unsigned char* data;
   size_t size, room;
 };
 static struct request* g_requests;
+static char g_aFile; /* what the state of a connection says where a file is asked for: that has no request of these */
 static uint32_t g_exchange;
 static int g_kodi = -1;
 static int g_routes = -1;
@@ -142,12 +148,20 @@ static const char* type_of(const char* name)
 
 static bool read_file(const char* folder, const char* below, const char* name)
 {
+  if (g_fileCount == MOST_FILES)
+  {
+    say("%s has too many files", folder);
+    return false;
+  }
   struct file* f = &g_files[g_fileCount];
-  char path[512];
-  f->type = type_of(name);
-  if (g_fileCount == MOST_FILES || !f->type || strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_@.-") != strlen(name) ||
+  char path[512], plain[96];
+  const size_t length = strlen(name);
+  f->packed = length > 3 && strcmp(name + length - 3, ".gz") == 0;
+  snprintf(plain, sizeof plain, "%.*s", (int)(f->packed ? length - 3 : length), name);
+  f->type = type_of(plain);
+  if (!f->type || strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_@.-") != strlen(name) ||
       snprintf(path, sizeof path, "%s%s%s", folder, below, name) >= (int)sizeof path ||
-      snprintf(f->path, sizeof f->path, "%s%s", below, name) >= (int)sizeof f->path)
+      length >= sizeof plain || snprintf(f->path, sizeof f->path, "%s%s", below, plain) >= (int)sizeof f->path)
   {
     say("%s%s%s is not of a page", folder, below, name);
     return false;
@@ -322,6 +336,28 @@ static void wake(struct request* r)
   }
 }
 
+/* What a browser sends, as it comes: false when it is more than this kind may have */
+static bool take(struct request* r, const char* data, size_t size)
+{
+  const size_t most = r->kind == LINE ? MOST_LINE : MOST_BODY;
+  if (size > most - r->bodySize)
+    return false;
+  if (r->bodySize + size > r->bodyRoom)
+  {
+    size_t room = r->bodyRoom ? r->bodyRoom * 2 : 1024;
+    while (room < r->bodySize + size)
+      room *= 2;
+    unsigned char* more = realloc(r->body, room);
+    if (!more)
+      return false;
+    r->body = more;
+    r->bodyRoom = room;
+  }
+  memcpy(r->body + r->bodySize, data, size);
+  r->bodySize += size;
+  return true;
+}
+
 static bool keep(struct request* r, const unsigned char* data, size_t size)
 {
   if (r->size + size > MOST_WAITING)
@@ -460,6 +496,39 @@ static bool from_this_page(struct MHD_Connection* connection, const char* host)
          (!site || strcmp(site, "same-origin") == 0) && type && strcmp(type, BOX_TYPE) == 0;
 }
 
+/* A line comes from a program of the house (home automation), never from a page: a browser always says that it is one */
+static bool from_a_program(struct MHD_Connection* connection)
+{
+  static const char* const OF_A_BROWSER[] = {"Origin", "Referer", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"};
+  for (size_t i = 0; i < sizeof(OF_A_BROWSER) / sizeof(OF_A_BROWSER[0]); ++i)
+    if (MHD_lookup_connection_value(connection, MHD_HEADER_KIND, OF_A_BROWSER[i]))
+      return false;
+  return true;
+}
+
+/* Those of a browser say "gzip, deflate"; one that says anything of its own about gzip gets the file as it is */
+static bool takes_packed(struct MHD_Connection* connection)
+{
+  const char* takes = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Accept-Encoding");
+  const char* gzip = takes ? strstr(takes, "gzip") : NULL;
+  return gzip && (gzip == takes || gzip[-1] == ' ' || gzip[-1] == ',') && (gzip[4] == '\0' || gzip[4] == ',');
+}
+
+static const struct file* file_of(struct MHD_Connection* connection, const char* url)
+{
+  const bool packed = takes_packed(connection);
+  const struct file* plain = NULL;
+  for (size_t i = 0; i < g_fileCount; ++i)
+    if (strcmp(url, g_files[i].path) == 0)
+    {
+      if (!g_files[i].packed)
+        plain = &g_files[i];
+      else if (packed)
+        return &g_files[i];
+    }
+  return plain;
+}
+
 static enum MHD_Result give_file(struct MHD_Connection* connection, const struct file* f)
 {
   const char* has = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "If-None-Match");
@@ -469,8 +538,11 @@ static enum MHD_Result give_file(struct MHD_Connection* connection, const struct
   {
     MHD_add_response_header(response, "ETag", f->tag);
     MHD_add_response_header(response, "Cache-Control", "no-cache");
+    MHD_add_response_header(response, "Vary", "Accept-Encoding");
     if (!same)
       MHD_add_response_header(response, "Content-Type", f->type);
+    if (!same && f->packed)
+      MHD_add_response_header(response, "Content-Encoding", "gzip");
   }
   return answer(connection, same ? MHD_HTTP_NOT_MODIFIED : MHD_HTTP_OK, response);
 }
@@ -479,8 +551,10 @@ static ssize_t give_parts(void* cls, uint64_t position, char* buffer, size_t mos
 {
   struct request* r = cls;
   (void)position;
+  /* (said to nobody, but it frees the connection. With an error the library, 1.0.11, closes it and does not count it
+     off until the older ones time out: every page that somebody left kept one of the places of its address) */
   if (r->gone)
-    return MHD_CONTENT_READER_END_WITH_ERROR;
+    return MHD_CONTENT_READER_END_OF_STREAM;
   if (r->size == 0)
   {
     if (r->ended)
@@ -509,7 +583,7 @@ static enum MHD_Result give_answer(struct request* r)
     return refuse(r->connection, MHD_HTTP_BAD_GATEWAY);
   if (response)
   {
-    MHD_add_response_header(response, "Content-Type", BOX_TYPE);
+    MHD_add_response_header(response, "Content-Type", r->kind == LINE ? "text/plain; charset=utf-8" : BOX_TYPE);
     MHD_add_response_header(response, "Cache-Control", "no-store");
   }
   return answer(r->connection, MHD_HTTP_OK, response);
@@ -520,18 +594,17 @@ static enum MHD_Result handle(void* cls, struct MHD_Connection* connection, cons
 {
   (void)cls;
   (void)version;
+  if (*state == &g_aFile)
+  {
+    const struct file* f = *uploadSize ? NULL : file_of(connection, url);
+    return f ? give_file(connection, f) : MHD_NO;
+  }
   struct request* r = *state;
   if (r)
   {
     if (*uploadSize)
     {
-      if (r->bodySize + *uploadSize > sizeof r->body)
-        r->refuse = true;
-      else
-      {
-        memcpy(r->body + r->bodySize, upload, *uploadSize);
-        r->bodySize += *uploadSize;
-      }
+      r->refuse = r->refuse || !take(r, upload, *uploadSize);
       *uploadSize = 0;
       return MHD_YES;
     }
@@ -544,7 +617,11 @@ static enum MHD_Result handle(void* cls, struct MHD_Connection* connection, cons
     if (++g_exchange == 0)
       ++g_exchange;
     r->exchange = g_exchange;
-    if (!to_kodi((uint8_t)r->kind, r->exchange, r->body, r->bodySize))
+    const bool handed = to_kodi((uint8_t)r->kind, r->exchange, r->body, r->bodySize);
+    free(r->body); /* (a stream lasts for hours) */
+    r->body = NULL;
+    r->bodySize = r->bodyRoom = 0;
+    if (!handed)
     {
       r->exchange = 0;
       return refuse(connection, MHD_HTTP_SERVICE_UNAVAILABLE);
@@ -570,17 +647,19 @@ static enum MHD_Result handle(void* cls, struct MHD_Connection* connection, cons
 
   if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0)
   {
-    for (size_t i = 0; i < g_fileCount; ++i)
-      if (strcmp(url, g_files[i].path) == 0)
-        return give_file(connection, &g_files[i]);
-    return refuse(connection, MHD_HTTP_NOT_FOUND);
+    if (!file_of(connection, url))
+      return refuse(connection, MHD_HTTP_NOT_FOUND);
+    /* (given in the next call: the library closes the connection after what is given in the first one, and a browser
+       would need one for each file) */
+    *state = &g_aFile;
+    return MHD_YES;
   }
   if (strcmp(method, "POST") != 0)
     return refuse(connection, MHD_HTTP_METHOD_NOT_ALLOWED);
-  const int kind = strcmp(url, "/k") == 0 ? CALL : strcmp(url, "/s") == 0 ? STREAM : 0;
+  const int kind = strcmp(url, "/k") == 0 ? CALL : strcmp(url, "/s") == 0 ? STREAM : strcmp(url, "/a") == 0 ? LINE : 0;
   if (!kind)
     return refuse(connection, MHD_HTTP_NOT_FOUND);
-  if (!from_this_page(connection, host))
+  if (kind == LINE ? !from_a_program(connection) : !from_this_page(connection, host))
     return refuse(connection, MHD_HTTP_FORBIDDEN);
   r = calloc(1, sizeof *r);
   if (!r)
@@ -599,7 +678,8 @@ static void completed(void* cls, struct MHD_Connection* connection, void** state
   (void)cls;
   (void)connection;
   (void)why;
-  struct request* r = *state;
+  struct request* r = *state == &g_aFile ? NULL : *state;
+  *state = NULL;
   if (!r)
     return;
   if (r->exchange)
@@ -610,9 +690,9 @@ static void completed(void* cls, struct MHD_Connection* connection, void** state
       *at = r->next;
       break;
     }
+  free(r->body);
   free(r->data);
   free(r);
-  *state = NULL;
 }
 
 static enum MHD_Result welcome(void* cls, const struct sockaddr* address, socklen_t size)
