@@ -4,7 +4,7 @@
 // One setting of Kodi, as Kodi tells it (WebSettings.cpp, Told()): the control that fits it, its value in words, whether
 // it is as it comes, and its help. Nothing here knows any setting by its name: a new one of Kodi has its control already.
 import {el, set, fill, button, sheet, say} from './dom.js';
-import {row, toggle, slider, num, choose} from './kit.js';
+import {row, toggle, slider, num, signed, choose} from './kit.js';
 import {order} from './link.js';
 import {t} from './text.js';
 
@@ -29,8 +29,8 @@ export function words(told, v = told.v) {
   return told.o.find(o => o[0] === v)?.[1] || String(v);
 }
 function figure(told, v) {
-  const [before, after, places] = told.say || [];
-  return places === undefined ? num(v, digits(told.step)) : before + num(v, places) + after;
+  const [before, after, places, plus] = told.say || [];
+  return places === undefined ? num(v, digits(told.step)) : before + (plus ? signed : num)(v, places) + after;
 }
 
 function many(told, put) {

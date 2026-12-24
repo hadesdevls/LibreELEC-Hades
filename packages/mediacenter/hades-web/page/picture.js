@@ -6,7 +6,7 @@ import {el, set, fill, button, hide} from './dom.js';
 import {state} from './link.js';
 import {page, part, seg, toggle, row, note, cap} from './kit.js';
 import {analyser, screen, curve, curveWords, graph, stats, past, apart} from './meters.js';
-import {profiles, controls, isFirst, chips, hold, saving, route, advanced} from './look.js';
+import {profiles, controls, isFirst, chips, hold, saving, route, advanced, inUse} from './look.js';
 import {rules} from './rules.js';
 import {halves} from './halves.js';
 import {plays} from './now.js';
@@ -20,6 +20,9 @@ function look(shell, node, told) {
   const some = chips(shell), first = controls((main, here) => main && here), more = controls((main, here) => !main && here);
   const others = controls((main, here) => !here), bar = saving(() => told.now()), way = el('p', {class: 'lead'}), none = el('div');
   const beam = row({icon: 'beam', name: t('projector'), help: t('projector.short'), run: shell.projector});
+  // (for who looks for it; and for everybody, once something of it is in use)
+  const byHand = row({icon: 'tune', name: t('hand'), help: t('hand.short'), run: () => shell.open('hand')});
+  const fine = el('div', {class: 'group'}, byHand.node);
   const open = button({name: '', class: 'btn wide', 'aria-expanded': String(advanced.on()), run: () => {
     advanced.use(!advanced.on());
     show();
@@ -29,11 +32,12 @@ function look(shell, node, told) {
     set(open, {'aria-expanded': String(advanced.on())});
     set(open.lastChild, {text: advanced.on() ? t('advanced.less') : t('advanced')});
     hide(deep, !advanced.on());
+    hide(fine, !advanced.on() && !inUse());
   };
   show();
   node.append(el('div', {class: 'wide2'},
     el('div', {}, view.node, el('div', {class: 'acts'}, hold()), cap(t('look.hold.why')), part(t('profile'), some.node)),
-    el('div', {}, part(t('curve.title'), way, bend.node, words), el('section', {}, none, first.node, open, deep),
+    el('div', {}, part(t('curve.title'), way, bend.node, words), el('section', {}, none, first.node, open, fine, deep),
       el('section', {class: 'group'}, row({icon: 'link', name: t('signal'), help: t('signal.short'), run: shell.signal}).node,
         beam.node, row({icon: 'timer', name: t('moments'), help: t('moments.short'), run: shell.moments}).node,
         row({icon: 'tune', name: t('look.all'), help: t('look.all.why'), run: () => shell.open('settings')}).node))), bar.node);
@@ -53,6 +57,8 @@ function look(shell, node, told) {
   }, update() {
     set(way, {text: route(), hidden: !route()});
     hide(beam.node, !state.projector?.brand);
+    byHand.set({help: inUse() || t('hand.short')});
+    hide(fine, !advanced.on() && !inUse());
     bar.update();
   }};
 }

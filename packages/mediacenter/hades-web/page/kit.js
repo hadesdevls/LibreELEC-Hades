@@ -104,11 +104,21 @@ export function seg(name, options, pick, now) {
 /** The same in one line that moves: for names that somebody wrote, of which there may be many */
 export function pills(name, pick) {
   const node = el('div', {class: 'pills', role: 'group', 'aria-label': name});
+  let was = null;
+  // (the one that is chosen comes into sight; and then the line stays where a finger leaves it)
+  const show = () => {
+    const one = node.querySelector('[aria-pressed=true]')?.getBoundingClientRect(), all = node.getBoundingClientRect();
+    if (one && (one.left < all.left + 12 || one.right > all.right - 12))
+      node.scrollLeft += (one.left + one.right - all.left - all.right) / 2;
+  };
   return {node, set(options, now) {
-    fill(node, options, () => options.map(([id, text]) =>
+    const made = fill(node, options, () => options.map(([id, text]) =>
       el('button', {type: 'button', 'data-id': id, text, dir: 'auto', on: {click: () => pick(id)}})));
     for (const one of node.children)
       set(one, {'aria-pressed': String(one.dataset.id === String(now))});
+    if (made || was !== now)
+      requestAnimationFrame(show);
+    was = now;
   }};
 }
 

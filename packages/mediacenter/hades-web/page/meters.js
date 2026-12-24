@@ -7,17 +7,8 @@ import {el, set, fill, draw, hide} from './dom.js';
 import {state, pull, position} from './link.js';
 import {clamp, num, some, drawing, line, bytes, every, INK} from './kit.js';
 import {hms} from './now.js';
+import {pq, nits, lightOf} from './shape.js';
 import {t, has} from './text.js';
-
-/** Light and its place in the scale of HDR (SMPTE ST 2084), which is how the eye tells it apart */
-export const pq = n => {
-  const y = (Math.max(n, 0) / 1e4) ** .1593017578125;
-  return ((.8359375 + 18.8515625 * y) / (1 + 18.6875 * y)) ** 78.84375;
-};
-export const nits = e => {
-  const p = Math.max(e, 0) ** (1 / 78.84375);
-  return 1e4 * (Math.max(p - .8359375, 0) / (18.8515625 - 18.6875 * p)) ** (1 / .1593017578125);
-};
 
 // (a PC short of time with this film: what is measured gives way to it)
 const why = now => t({none: 'screen.none', nogl: 'screen.nogl', plane: 'screen.plane', stop: 'screen.stop'}[now?.late ? 'stop' : now?.state] ||
@@ -72,14 +63,19 @@ export function analyser(node) {
   };
 }
 
-/** The picture of the TV, small: twice a second at most. cut: with what it was before, up to a line that is moved */
-export function screen({cut = false, meters}) {
+/**
+ * The picture of the TV, small: twice a second at most. cut: with what it was before, up to a line that is moved; spot:
+ * somebody can point at a place of it, and spot() is given the light that the screen has there with each picture
+ */
+export function screen({cut = false, meters, spot = null}) {
   const canvas = el('canvas', {width: 480, height: 201, role: 'img', 'aria-label': t('screen')});
   const word = el('p', {class: 'why', role: 'status'}), left = el('span', {class: 'tag a'}),
     right = el('span', {class: 'tag b', text: t('screen.now')});
   const handle = el('div', {class: 'cut', role: 'slider', tabindex: 0, 'aria-label': t('screen.cut'), 'aria-valuemin': 0,
     'aria-valuemax': 100, hidden: true});
-  const node = el('div', {class: 'screen', dir: 'ltr'}, canvas, word, left, right, handle);
+  const ring = el('div', {class: 'spot', role: 'button', tabindex: 0, 'aria-label': t('spot'), hidden: true});
+  const node = el('div', {class: 'screen', dir: 'ltr'}, canvas, word, left, right, spot && ring, handle);
+  let there = null;
   let at = .5, number = 0, now = null, was = null, wasNumber = 0, quiet = 0;
   const tried = () => cut && !state.pic?.held && Object.keys(state.pic?.try || {}).length > 0;
   const paint = () => {
@@ -99,7 +95,45 @@ export function screen({cut = false, meters}) {
     set(left, {text: split ? t('screen.before') : meters.frozen() ? t('screen.frozen') : t('screen.live')});
     handle.style.left = at * 100 + '%';
     set(handle, {'aria-valuenow': Math.round(at * 100)});
+    if (there)
+      look();
   };
+  /** The light where somebody points: of what there is now, also under what there was before */
+  const look = () => {
+    const small = meters.now()?.small, side = 5;
+    hide(ring, !now || !there);
+    if (!there || !now || !small)
+      return spot?.(null);
+    const x = new Plate(side, side).x;
+    x.drawImage(now, clamp(Math.round(there[0] * now.width) - 2, 0, now.width - side), clamp(Math.round(there[1] * now.height) - 2, 0,
+      now.height - side), side, side, 0, 0, side, side);
+    const all = x.getImageData(0, 0, side, side).data;
+    spot(lightOf([0, 1, 2].map(c => all.reduce((sum, v, i) => i % 4 === c ? sum + v : sum, 0) / (side * side)), small));
+  };
+  const point = to => {
+    there = to && to.map(v => clamp(v, .01, .99));
+    if (there)
+      [ring.style.left, ring.style.top] = there.map(v => v * 100 + '%');
+    look();
+  };
+  if (spot) {
+    canvas.addEventListener('click', e => {
+      const r = canvas.getBoundingClientRect();
+      if (now)
+        point([(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]);
+    });
+    ring.addEventListener('keydown', e => {
+      const step = {ArrowLeft: [-.02, 0], ArrowRight: [.02, 0], ArrowUp: [0, -.03], ArrowDown: [0, .03]}[e.key];
+      if (step)
+        point(there.map((v, i) => v + step[i]));
+      else if (e.key !== 'Escape' && e.key !== 'Delete')
+        return;
+      else
+        point(null);
+      e.preventDefault();
+      e.stopPropagation();
+    });
+  }
   const move = to => {
     at = clamp(to, .02, .98);
     paint();
@@ -156,54 +190,86 @@ export function screen({cut = false, meters}) {
     set(node, {'data-empty': now ? null : 'yes'});
     set(word, {text: now ? '' : why(meters.now()), hidden: !!now});
     hide(left, !now);
-    if (!now)
-      [right, handle].forEach(one => hide(one, true));
+    if (!now) {
+      [right, handle, ring].forEach(one => hide(one, true));
+      spot?.(null);
+    }
     paint();
   });
-  return {node, paint};
+  return {node, paint, there: () => !!there, point(to = [.5, .5]) {
+    point(to);
+    if (to)
+      ring.focus({preventScroll: true});
+  }};
 }
 
-const TICKS = [.1, 1, 10, 100, 1000, 4000];
+const TICKS = [.1, 1, 10, 100, 1000, 4000, 10000];
 const label = n => some(n);
+/**
+ * Where the light goes: that of the film along the foot, that of the screen up the left side, both as the eye tells them
+ * apart, and behind, how much of the scene is at each light (histogram: 256 bytes). least, inMost, outMost: what is in
+ * sight, in nits; limit: how far the screen reaches; left: what the left side is, if it is not the screen.
+ * {b: its box, X, Y: where a light is, and nitsX, nitsY the other way}
+ */
+export function plane(x, w, h, {least = .05, inMost, outMost, limit = 0, histogram = null, left = ''}) {
+  const b = {l: 48, r: w - 16, t: 16, b: h - 44}, lo = pq(least), last = pq(inMost), top = pq(outMost);
+  const X = v => b.l + (pq(Math.max(v, least)) - lo) / (last - lo) * (b.r - b.l);
+  const Y = v => b.b - (pq(Math.max(v, least)) - lo) / (top - lo) * (b.b - b.t);
+  if (histogram) {
+    x.beginPath();
+    x.moveTo(b.l, b.b);
+    for (let i = Math.floor(lo * 256); i < 256 && i / 256 <= last; ++i)
+      x.lineTo(clamp(b.l + (i / 256 - lo) / (last - lo) * (b.r - b.l), b.l, b.r), b.b - histogram[i] / 255 * (b.b - b.t) * .4);
+    x.lineTo(b.r, b.b);
+    x.fillStyle = '#ffffff14';
+    x.fill();
+  }
+  x.fillStyle = INK.ash;
+  x.textAlign = 'center';
+  let free = 0;
+  for (const n of TICKS.filter(n => n <= inMost)) {
+    line(x, [[X(n), b.t], [X(n), b.b]], INK.grid, 1);
+    const wide = x.measureText(label(n)).width / 2, at = clamp(X(n), b.l, Math.min(b.r, w - wide - 2));
+    // (where two would be one over the other, the second is left out)
+    if (at - wide >= free) {
+      x.fillText(label(n), at, b.b + 19);
+      free = at + wide + 5;
+    }
+  }
+  x.fillText(t('curve.film'), (b.l + b.r) / 2, h - 7, w - 16);
+  x.textAlign = 'right';
+  for (const n of TICKS.filter(n => n >= Math.min(1, least * 20) && n <= outMost && Math.abs(Y(n) - Y(limit || 1e9)) > 16)) {
+    line(x, [[b.l, Y(n)], [b.r, Y(n)]], INK.grid, 1);
+    x.fillText(label(n), b.l - 8, Y(n) + 5);
+  }
+  if (limit && Y(limit) > b.t) {
+    line(x, [[b.l, Y(limit)], [b.r, Y(limit)]], '#FFDEB380', 1, [3, 5]);
+    x.fillStyle = INK.light;
+    x.fillText(label(limit), b.l - 8, Y(limit) + 5);
+    x.textAlign = 'left';
+    x.fillText(t('curve.limit'), b.l + 8, Y(limit) - 7, b.r - b.l - 12);
+  }
+  if (left) {
+    x.fillStyle = INK.ash;
+    x.textAlign = 'left';
+    x.fillText(left, b.l + 8, b.t + 14, b.r - b.l - 12);
+  }
+  return {b, X, Y, nitsX: at => nits(lo + clamp((at - b.l) / (b.r - b.l), 0, 1) * (last - lo)),
+    nitsY: at => nits(lo + clamp((b.b - at) / (b.b - b.t), 0, 1) * (top - lo))};
+}
+/** What the scene has at each light, 256 bytes, from what the player measured of the film as it comes; or null */
+export const behind = now => {
+  const from = now?.state === 'on' && (now.histin || (now.out?.t === 'PQ' ? now.hist : null));
+  return from ? bytes(from) : null;
+};
 /** What the light of the film became: measured in this scene, and the light that the scene has behind it */
 export function curve(ratio) {
   let now = null, points = null, histogram = null;
   const graph = drawing(t('curve'), ratio, (x, w, h) => {
-    const b = {l: 48, r: w - 16, t: 16, b: h - 44}, sdr = now?.out?.t === 'SDR';
-    const inMost = Math.max(1000, now?.in?.peak || 0, points?.at(-1)?.[0] || 0), limit = now?.limit > 0 ? now.limit : 0;
+    const sdr = now?.out?.t === 'SDR', limit = now?.limit > 0 ? now.limit : 0;
+    const inMost = Math.max(1000, now?.in?.peak || 0, points?.at(-1)?.[0] || 0);
     const outMost = Math.max(sdr ? 100 : limit ? limit * 1.3 : 1000, ...(points || []).map(p => p[1]));
-    const lo = pq(.05), X = v => b.l + (pq(Math.max(v, .05)) - lo) / (pq(inMost) - lo) * (b.r - b.l);
-    const Y = v => b.b - (pq(Math.max(v, .05)) - lo) / (pq(outMost) - lo) * (b.b - b.t);
-    if (histogram) {
-      const last = pq(inMost), first = Math.floor(lo * 256);
-      x.beginPath();
-      x.moveTo(b.l, b.b);
-      for (let i = first; i < 256 && i / 256 <= last; ++i)
-        x.lineTo(clamp(b.l + (i / 256 - lo) / (last - lo) * (b.r - b.l), b.l, b.r), b.b - histogram[i] / 255 * (b.b - b.t) * .4);
-      x.lineTo(b.r, b.b);
-      x.fillStyle = '#ffffff14';
-      x.fill();
-    }
-    x.fillStyle = INK.ash;
-    x.textAlign = 'center';
-    for (const n of TICKS.filter(n => n <= inMost)) {
-      line(x, [[X(n), b.t], [X(n), b.b]], INK.grid, 1);
-      if (w > 300 || n !== 1000)
-        x.fillText(label(n), clamp(X(n), b.l, b.r - 12), b.b + 19);
-    }
-    x.fillText(t('curve.film'), (b.l + b.r) / 2, h - 7, w - 16);
-    x.textAlign = 'right';
-    for (const n of TICKS.filter(n => n >= 1 && n <= outMost && Math.abs(Y(n) - Y(limit || 1e9)) > 16)) {
-      line(x, [[b.l, Y(n)], [b.r, Y(n)]], INK.grid, 1);
-      x.fillText(label(n), b.l - 8, Y(n) + 5);
-    }
-    if (limit && Y(limit) > b.t) {
-      line(x, [[b.l, Y(limit)], [b.r, Y(limit)]], '#FFDEB380', 1, [3, 5]);
-      x.fillStyle = INK.light;
-      x.fillText(label(limit), b.l - 8, Y(limit) + 5);
-      x.textAlign = 'left';
-      x.fillText(t('curve.limit'), b.l + 8, Y(limit) - 7, b.r - b.l - 12);
-    }
+    const {b, X, Y} = plane(x, w, h, {inMost, outMost, limit, histogram}), lo = pq(.05);
     // (as it came, for whoever wants to know what changes; what it became is not drawn until it is measured)
     const as = Array.from({length: 41}, (_, i) => nits(lo + (pq(inMost) - lo) * i / 40)).filter(n => n <= outMost);
     line(x, as.map(n => [X(n), Y(n)]), points || !now ? '#ffffff55' : INK.paper, points || !now ? 1.5 : 2.5, points || !now ? [2, 5] : []);
@@ -214,8 +280,7 @@ export function curve(ratio) {
     const on = next.state === 'on';
     now = on ? next : null;
     points = on && next.curve?.length > 1 ? next.curve : null;
-    const from = on && (next.histin || (next.out?.t === 'PQ' ? next.hist : null));
-    histogram = from ? bytes(from) : null;
+    histogram = behind(next);
     graph.paint();
   }};
 }

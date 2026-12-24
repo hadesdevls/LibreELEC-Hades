@@ -16,10 +16,12 @@ export const bare = text => text.normalize('NFD').replace(/\p{M}/gu, '').toLower
 const said = () => t('find.words').split(';').map(line => line.split(':')).filter(l => l.length === 2)
   .map(([words, ids]) => ({words: bare(words), ids: ids.trim().split(/\s+/)}));
 
-/** The places of the page: [name, more words, what opens it, the permission] */
+/** The places of the page: [name, more words, what opens it, the permission, whether it is for few] */
 const places = shell => [
   [t('profile'), t('find.look'), () => shell.open('picture', 'look'), 3],
   [t('meters'), t('find.meters'), () => shell.open('picture', 'meters'), 3],
+  [t('hand.title.film'), t('find.hand'), () => shell.open('hand', 'film'), 3, true],
+  [t('hand.title.screen'), t('find.display'), () => shell.open('hand', 'screen'), 3, true],
   [t('rules'), t('find.rules'), () => shell.open('picture', 'rules'), 3],
   [t('tests'), t('find.tests'), () => shell.open('picture', 'tests'), 3],
   [t('signal'), t('find.signal'), shell.signal, 3],
@@ -58,9 +60,10 @@ export function find(shell) {
   const search = () => {
     const wanted = bare(input.value).split(/\s+/).filter(Boolean), hits = [];
     if (wanted.length) {
-      for (const [name, more, run, needs] of places(shell))
+      // (what is for few comes after the plain settings that people mean by those words)
+      for (const [name, more, run, needs, few] of places(shell))
         if (level() >= needs && wanted.every(w => bare(`${name} ${more}`).includes(w)))
-          hits.push({name, help: t('find.place'), run, at: 0});
+          hits.push({name, help: t('find.place'), run, at: few && !wanted.every(w => bare(name).includes(w)) ? 2.5 : 0});
       for (const s of among(told, wanted))
         hits.push({...s, run: () => shell.open('settings', `${s.cat}/${s.id}`)});
     }

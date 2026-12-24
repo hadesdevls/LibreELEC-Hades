@@ -8,9 +8,12 @@ import {toggle} from './kit.js';
 import {t} from './text.js';
 
 let half = null, beat = 0;
+/** Whether something of the screen is applied to what plays: its file, or what was set by hand (display.js) */
+const applied = () => state.lut?.now?.s === 'applied' ||
+  ['fine', 'greys', 'colours'].some(of => state.lut?.hand?.[of]?.s === 'applied');
 /** For as long as one of the panels that show it is there: the player forgets it by itself a few seconds later */
 async function pulse() {
-  if (!half?.isConnected || !['applied', 'loading'].includes(state.lut?.now?.s)) {
+  if (!half?.isConnected || !applied() && state.lut?.now?.s !== 'loading') {
     half = null;
     return order('calibrationhalf', 0);
   }
@@ -25,7 +28,7 @@ export function halves() {
     pulse();
   }});
   return {node: one.node, update() {
-    const can = state.lut?.now?.s === 'applied', on = half === one.node || !!state.lut?.half;
+    const can = applied(), on = half === one.node || !!state.lut?.half;
     one.set({on: on && can, off: !can, help: can ? t('lut.half.why') : t('lut.half.not')});
   }};
 }

@@ -87,9 +87,9 @@ for name in always:
     always += [f for f in re.findall(r"^\s*import\b[^;(]*?'\./([^']+)'", scripts.get(name, ''), re.M) if f not in always]
 check(sorted(ahead) == sorted(always), 'files: asked for at once, and what is always needed: %s' % sorted(set(ahead) ^ set(always)))
 OF_THE_BROWSER = set('''if for while switch catch return import super function constructor
-    AbortController ArrayBuffer Blob DataView Error Event IntersectionObserver Map Promise ResizeObserver Set String TextDecoder TextEncoder
-    URL Uint8Array WeakMap addEventListener atob btoa clearInterval clearTimeout createImageBitmap fetch matchMedia open queueMicrotask
-    removeEventListener scrollTo setInterval setTimeout'''.split())
+    AbortController ArrayBuffer Blob DataView Error Event IntersectionObserver Map Number Promise ResizeObserver Set String TextDecoder
+    TextEncoder URL Uint8Array WeakMap addEventListener atob btoa clearInterval clearTimeout createImageBitmap fetch matchMedia open
+    queueMicrotask removeEventListener requestAnimationFrame scrollTo setInterval setTimeout'''.split())
 for name, text in scripts.items():
     bare = re.sub(r'(?m)^\s*//.*$', '', text)
     for bad in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function', 'srcdoc', "'style'", '"style"',

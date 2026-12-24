@@ -5,7 +5,7 @@
 // Picture and Picture tuning are made of this. A change is tried in what plays, and stays only if somebody saves it.
 import {el, set, fill, button, sheet, shut, say, buzz, hide} from './dom.js';
 import {state, pull, order} from './link.js';
-import {row, pills, named, kept, keep} from './kit.js';
+import {row, pills, seg, named, kept, keep} from './kit.js';
 import {control, putSetting, help} from './setting.js';
 import {t} from './text.js';
 
@@ -37,8 +37,19 @@ export function profiles(node, told) {
   }, again: () => now && told(now)};
 }
 
+/** What has a page of its own (hand.js), and is not among the rest */
+export const byHand = id => /^videoscreen\.hades(map|scene(rise|fall)|filmpeak|raisedblack|curve|sat|hue)/.test(id);
+
+const PARTS = {curve: 'hand.part.curve', speed: 'hand.part.speed', peak: 'hand.part.peak', colour: 'hand.part.colour',
+  black: 'hand.part.black', fine: 'hand.part.fine', greys: 'hand.part.greys', colours: 'hand.part.colours', screen: 'hand.part.screen'};
+/** What of it is not in the middle, in a line: for the rows that go there */
+export const inUse = () => {
+  const on = Object.keys(PARTS).filter(of => state.lut?.hand?.[of]);
+  return on.length ? t('hand.on', {what: on.map(of => t(PARTS[of])).join(', ')}) : '';
+};
+
 /** Tries a value in this film; with none on (or with the profiles off), it is the setting itself, for every film */
-async function put(one, value) {
+export async function put(one, value) {
   if (!state.pic?.can)
     return putSetting(one.id, value);
   const came = await order('try', [one.id, value === 'true' ? '1' : value === 'false' ? '0' : value]);
@@ -47,7 +58,7 @@ async function put(one, value) {
   return came;
 }
 
-const SOURCE = {try: () => t('from.try'), profile: () => t('from.profile', {name: state.pic?.name || ''}), set: () => t('from.set'),
+export const SOURCE = {try: () => t('from.try'), profile: () => t('from.profile', {name: state.pic?.name || ''}), set: () => t('from.set'),
   normal: () => t('from.normal')};
 /** The controls of a profile. groups: ['first'], ['more'] or both; from: whether each says where its value comes from */
 export function controls(which, from = false) {
@@ -55,7 +66,8 @@ export function controls(which, from = false) {
   let made = [];
   return {node, set(told) {
     // (an SDR film has few of them, and none in those words: all at once. One that is only of the profiles needs a film)
-    const some = told.controls.filter(c => which(short(c.id) in FIRST || c.here && told.film?.f === 'sdr', c.here) && (!c.only || state.pic?.can));
+    const some = told.controls.filter(c => !byHand(c.id) && which(short(c.id) in FIRST || c.here && told.film?.f === 'sdr', c.here) &&
+      (!c.only || state.pic?.can));
     fill(node, some.map(c => [c.id, c.n, c.o]), () => (made = some.map(c => {
       const [name, why] = FIRST[short(c.id)]?.() || [c.n, c.h], one = control(c, value => put(c, value), name);
       const says = el('p', {class: 'from'});
@@ -130,7 +142,16 @@ export function hold(short = false) {
   return node;
 }
 
+/** Two tries of the same film, that Kodi keeps apart: one is in use, and the other as it was left */
+export function tries() {
+  const side = seg(t('tuning.tries'), [[0, t('tuning.a')], [1, t('tuning.b')]],
+    n => order('tryside', n).then(came => came !== 'done' && say(t('look.wait'))), 0);
+  return {node: side.node, update: () => side.set(state.pic?.side || 0)};
+}
+
 export function save(told) {
+  // (a curve that was drawn and that nobody named: Kodi keeps it with the rest, and gives it a name)
+  const drawn = state.pic?.try?.['videoscreen.hadescurve'] >= 800;
   const alone = told?.controls.find(c => c.only && c.id in (state.pic?.try || {}));
   const at = state.pic?.profile ?? -1, name = state.pic?.name, close = async (...what) => {
     shut();
@@ -145,7 +166,7 @@ export function save(told) {
       named(t('save.name'), '', '', t('save'), n => close('new', n));
     }}).node,
     !alone && row({icon: 'screen', name: t('save.all'), help: t('save.all.why'), run: () => close('all', '')}).node),
-  alone && el('p', {class: 'cap', text: t('save.all.not', {name: alone.n})})]);
+  alone && el('p', {class: 'cap', text: t('save.all.not', {name: alone.n})}), drawn && el('p', {class: 'cap', text: t('hand.save.with')})]);
 }
 /** What says that something is being tried, with its two ways out */
 export function saving(told) {

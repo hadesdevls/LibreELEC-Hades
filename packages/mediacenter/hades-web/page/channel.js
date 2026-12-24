@@ -46,6 +46,7 @@ export const OPS = {
   keys: [184], keyadd: [185, 'text'], keyout: [186, 'named'],
   screen: [187], screenlast: [188], screenlink: [189], screenother: [190], screenseen: [191, 'number'], restartkodi: [192],
   startclean: [193, 'number'],
+  hand: [210], handput: [211, 'named'], handcurve: [212, 'named'], handlines: [213, 'text'], trymany: [214, 'text'],
 };
 /** The most of a file that goes in one order */
 export const PIECE = 32 * 1024;
