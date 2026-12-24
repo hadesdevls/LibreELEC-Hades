@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:23:02 +0000
+Subject: [PATCH] rpc: finish each UDP client reply before reading the next one
+
+A local server search keeps a request queued across replies. Its
+callback needs the current request, but once it returns the queue
+alone should own it. Otherwise closing the context treats the same
+request as both in progress and pending. A unicast instead removes
+its request from the queue and needs to complete it immediately.
+
+Remember the kind of lookup before dispatch, while the destination
+is still the one that determined the queue operation. Drop the
+borrowed reference after a broadcast reply. Finish a unicast as a
+complete record before releasing the input buffer. The completion
+helper now receives only requests that are no longer queued.
+---
+ lib/socket.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/lib/socket.c b/lib/socket.c
+index 3f8ac87e0337a03a833d61f6f079dcdcbb3bbec7..a53e9a360672094f8f16009309c6ebec3326ecc3 100644
+--- a/lib/socket.c
++++ b/lib/socket.c
+@@ -803,7 +803,7 @@ void rpc_finished_pdu(struct rpc_context *rpc)
+         }
+         rpc->state = READ_RM;
+         rpc->inpos  = 0;
+-        if (rpc->pdu && (rpc->is_udp == 0 || rpc->is_broadcast == 0)) {
++        if (rpc->pdu) {
+ #ifdef HAVE_NFS4_2
+                 if (rpc->pdu->nfs4_delay_until) {
+                         nfs4_defer_pdu(rpc, rpc->pdu);
+@@ -838,6 +838,8 @@ rpc_read_from_socket(struct rpc_context *rpc)
+                 return 0;
+         }
+ 	if (rpc->is_udp) {
++		const int queued = rpc->is_broadcast;
++		int result;
+ 		socklen_t socklen = sizeof(rpc->udp_src);
+                 char *buf = NULL;
+ 
+@@ -920,7 +922,20 @@ rpc_read_from_socket(struct rpc_context *rpc)
+ 		if (rpc->pdu) {
+ 			rpc->pdu->resp_size = count;
+ 		}
+-		if (rpc_process_pdu(rpc, buf, count) != 0) {
++		result = rpc_process_pdu(rpc, buf, count);
++		if (!rpc->is_server_context) {
++			/*
++			 * rpc_find_pdu leaves a broadcast in the wait queue
++			 * for the next responder. Only borrow it during dispatch.
++			 * A unicast reply, like a complete record on a stream,
++			 * owns its request. Finish it before dropping the buffer.
++			 */
++			if (queued)
++				rpc->pdu = NULL;
++			else
++				rpc_finished_pdu(rpc);
++		}
++		if (result != 0) {
+ 			rpc_set_error(rpc, "Invalid/garbage pdu received from "
+                                       "server. Ignoring PDU");
+ 			free(buf);
