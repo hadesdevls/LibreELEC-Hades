@@ -75,7 +75,7 @@ PANEL = read('addons/skin.estuary/xml/DialogPlayerProcessInfo.xml')
 # (the words that the dialog draws itself, or offers to the window of a skin)
 OWN_DRAWN = {'limit', 'lost', 'without.peak', 'without.average'}
 
-# ---- the setting: for experts, off by default
+# ---- the setting: for experts, and on: it does nothing until it is opened
 root = ET.fromstring(read('system/settings/settings.xml'))
 s = root.find(".//setting[@id='videoplayer.hadesscopes']")
 need(s is not None, 'settings.xml: videoplayer.hadesscopes')
@@ -83,7 +83,7 @@ if s is not None:
     need(s.get('type') == 'boolean' and s.get('label') == '60750' and s.get('help') == '67249',
          'the setting: a switch, label #60750, help #67249')
     need(s.findtext('level') == '3', 'the setting: at the expert level (3)')
-    need(s.findtext('default') == 'false', 'the setting: off by default')
+    need(s.findtext('default') == 'true', 'the setting: on by default, so that the key and the buttons open it at once')
     conds = [c.text for c in s.findall('./requirement/and/condition')]
     need(sorted(conds) == ['HAS_GLES', 'HAVE_GBM'], 'the setting: GBM and GLES only (the platform of the bridge)')
 reset = body(read('xbmc/settings/DisplaySettings.cpp'), 'constexpr std::string_view HADES_RESET[] = {')

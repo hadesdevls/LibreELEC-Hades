@@ -14,6 +14,7 @@ print(r'''
 #include <cstdint>
 using GLuint=unsigned;using GLuint64=uint64_t;
 constexpr int GL_QUERY_RESULT_AVAILABLE_EXT=1,GL_QUERY_RESULT_EXT=2;
+namespace HADES_SCOPES{enum class FilmFrame{DIRECT};unsigned told=0;void FrameTimed(double,FilmFrame,bool){++told;}}
 struct Timer{
  GLuint begin=0,end=0;
  bool pending=false,invalid=false,path=true,layered=false;
@@ -53,12 +54,12 @@ int main(){
  for(auto fn:{&Check::DV,&Check::converted,&Check::chroma}){
    ++n;
    for(bool delayed:{false,true})for(bool lost:{false,true}){
-     Check t;
+     Check t;HADES_SCOPES::told=0;
      t.slots[0]={1,99,true};t.idx=1;t.ready=!delayed;
      (t.*fn)(lost);
      t.slots[1]={2,7,true};t.idx=2;t.ready=true;
      (t.*fn)(false);
-     bool ok=t.sum==(lost?5:103)&&t.valid==(lost?1u:2u)&&t.waits==0&&t.invalid==unsigned(lost&&n==1);
+     bool ok=t.sum==(lost?5:103)&&t.valid==(lost?1u:2u)&&t.waits==0&&t.invalid==unsigned(lost&&n==1)&&HADES_SCOPES::told==(n==2?t.valid:0);
      errors+=!ok;
      std::cout<<(ok?"PASS":"FAIL")<<" path="<<n<<" delayed="<<delayed<<" lost="<<lost<<" total="<<t.sum<<" waits="<<t.waits<<" untimed="<<t.invalid<<"\n";
    }

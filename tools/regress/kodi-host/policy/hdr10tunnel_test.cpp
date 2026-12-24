@@ -421,7 +421,8 @@ void AtOnce()
 
   const std::string ctx = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
   const std::string bridge = Read("xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp");
-  Check(ctx.find("m_hdr10TunnelAtOnce.Takes(serial, PictureAlone(FrameCaptured()), m_hdr10TunnelGuard.KeepsUp());") !=
+  Check(ctx.find("const bool alone = PictureAlone(FrameCaptured());") != std::string::npos &&
+            ctx.find("m_hdr10TunnelAtOnce.Takes(serial, alone && !analysed, m_hdr10TunnelGuard.KeepsUp());") !=
                 std::string::npos &&
             ctx.find("m_dvBridge->PrepareTunnel(layer, plain, view, serial, atOnce);") != std::string::npos,
         "RenderHdr10Tunnel(): asked for the picture, what is over it and the guard");

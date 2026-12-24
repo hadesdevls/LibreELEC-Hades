@@ -8786,15 +8786,15 @@ MUTANTS = [
     m('scopes-src-input-unguarded', EGLES,
       [('  if (HADES_SCOPES::IsActive() && layer.stereo == 0 &&\n', '  if (layer.stereo == 0 &&\n', 3)],
       {'scopes_src': 4}),
-    m('scopes-src-on-by-default', 'system/settings/settings.xml',
+    m('scopes-src-off-by-default', 'system/settings/settings.xml',
       [('<setting id="videoplayer.hadesscopes" type="boolean" label="60750" help="67249">\n'
         '        <requirement>\n          <and>\n            <condition>HAVE_GBM</condition>\n'
         '            <condition>HAS_GLES</condition>\n          </and>\n        </requirement>\n'
-        '        <level>3</level>\n        <default>false</default>\n',
+        '        <level>3</level>\n        <default>true</default>\n',
         '<setting id="videoplayer.hadesscopes" type="boolean" label="60750" help="67249">\n'
         '        <requirement>\n          <and>\n            <condition>HAVE_GBM</condition>\n'
         '            <condition>HAS_GLES</condition>\n          </and>\n        </requirement>\n'
-        '        <level>2</level>\n        <default>true</default>\n')], {'scopes_src': 2}),
+        '        <level>2</level>\n        <default>false</default>\n')], {'scopes_src': 2}),
     m('scopes-src-not-reset', 'xbmc/settings/DisplaySettings.cpp', [('    "videoplayer.hadesscopes",\n', '')],
       {'scopes_src': 1}),
     m('scopes-src-modal', 'xbmc/dialogs/GUIDialogHadesScopes.cpp',
