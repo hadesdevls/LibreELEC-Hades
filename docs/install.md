@@ -37,7 +37,20 @@ It also does, as the installer for Windows does:
 - `--diagnostics` with `write`: the diagnostics are on from the first start ([diagnostics](diagnostics.md));
 - `verify` says what vouches for a file, and `list` lists the drives and which can be written.
 
-It speaks 15 languages and follows the language of the system; `--language` chooses one. It never writes the disk that your Linux runs from, nor the drive that holds the image or the program, and goes to the network only for `download`, only to the release page of LibreELEC Hades on GitHub. Not tried on hardware yet.
+It speaks 15 languages and follows the language of the system; `--language` chooses one. It never writes the disk that your Linux runs from, nor the drive that holds the image or the program, and goes to the network only for `download`, only to the release page of LibreELEC Hades on GitHub.
+
+## From a Mac
+
+LibreELEC Hades runs on 64-bit PCs, with a processor of Intel or AMD. It does not run on a Mac with an Apple chip, and there is no installer for macOS.
+
+A Mac can still prepare the drive for your PC:
+
+1. Download the image and `SHA256SUMS` into one folder.
+2. Check the image: `shasum -a 256` and its name in the Terminal must give the same number as its line in `SHA256SUMS`.
+3. Write it to the USB drive with any program for macOS that writes disk images. Choose the drive with care: everything on it is erased.
+4. Start the PC from the drive.
+
+A drive made so starts with Secure Boot turned off. For Secure Boot, use the installer for Windows or for Linux.
 
 ## The first start
 
