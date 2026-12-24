@@ -33,6 +33,8 @@ struct Trace
   std::vector<std::pair<int, int>> heard;
   std::vector<unsigned int> leading;
   std::function<void()> onError;
+  std::function<void()> onPacket;
+  bool redirect{false};
   SteadyClock::time_point failedAt;
 };
 
@@ -40,9 +42,11 @@ struct Output : IAESink
 {
   explicit Output(Trace& t) : trace(t) {}
   const char* GetName() override { return "DIRECTED"; }
-  bool Initialize(AEAudioFormat& format, std::string&) override
+  bool Initialize(AEAudioFormat& format, std::string& device) override
   {
     ++trace.opens;
+    if (trace.redirect)
+      device = "other"; // Same format and requested name, different endpoint.
     if (trace.failures)
     {
       EXPECT_TRUE(trace.stats.Stopped());
@@ -108,6 +112,8 @@ struct Output : IAESink
     }
     if (id)
     {
+      if (trace.onPacket)
+        trace.onPacket();
       trace.heard.emplace_back(trace.opens, id);
       if (fault == Fault::SHORT && !trace.partial)
       {
@@ -218,6 +224,16 @@ protected:
     ASSERT_TRUE(m_sink);
     ASSERT_EQ(t.opens, 1);
     ASSERT_EQ(NeedIecPack(), raw);
+    EXPECT_FALSE(MatchesPcmOpening(0));
+    auto opening = PcmOpening();
+    ASSERT_EQ(static_cast<bool>(opening), !raw);
+    if (opening)
+    {
+      EXPECT_TRUE(MatchesPcmOpening(opening->generation));
+      EXPECT_EQ(opening->sampleRate, f.m_sampleRate);
+      EXPECT_TRUE(opening->channels == f.m_channelLayout);
+      EXPECT_TRUE(opening->MatchesRoute("DIRECTED:dev", "DIRECTED:dev"));
+    }
     pool = std::make_unique<CActiveAEBufferPool>(f);
     ASSERT_TRUE(pool->Create(0));
   }
@@ -263,11 +279,31 @@ protected:
   void Recover(bool passthrough, Fault fault, bool resume, bool suspended = false)
   {
     ASSERT_NO_FATAL_FAILURE(Open(passthrough));
+    // Both packets are prepared for the original handle. Check at the first write and the
+    // next, even when only the silence failed and the same SAMPLE is dispatched again.
+    const auto before = PcmOpening();
+    t.onPacket = [this, before]
+    {
+      auto current = PcmOpening();
+      ASSERT_EQ(static_cast<bool>(current), !raw);
+      if (before && current)
+      {
+        EXPECT_EQ(MatchesPcmOpening(before->generation), t.opens == 1);
+        EXPECT_TRUE(MatchesPcmOpening(current->generation));
+        EXPECT_TRUE(current->MatchesRoute("DIRECTED:dev",
+                                          t.redirect ? "DIRECTED:other" : "DIRECTED:dev"));
+        EXPECT_TRUE(before->MatchesRoute("DIRECTED:dev", "DIRECTED:dev"));
+      }
+    };
     if (suspended)
     {
+      t.redirect = !raw;
       StateMachine(Control::TIMEOUT, nullptr, nullptr);
       CountPriming();
       ASSERT_FALSE(m_sink);
+      EXPECT_FALSE(PcmOpening());
+      if (before)
+        EXPECT_FALSE(MatchesPcmOpening(before->generation));
     }
     if (resume)
       Resume();
@@ -343,6 +379,7 @@ protected:
       EXPECT_EQ(t.stats.Started(), started);
     EXPECT_FALSE(t.stats.Held());
     EXPECT_FALSE(m_sink);
+    EXPECT_FALSE(PcmOpening());
     Step(m_dataPort);
     Answer(m_dataPort, Data::RETURNSAMPLE, second);
     EXPECT_EQ(t.opens, 2);
@@ -370,6 +407,7 @@ protected:
     EXPECT_TRUE(t.stats.Stopped());
     EXPECT_EQ(t.opens, 1);
     EXPECT_FALSE(m_sink);
+    EXPECT_FALSE(PcmOpening());
     AEDelayStatus delay;
     t.stats.GetDelay(delay);
     EXPECT_NEAR(delay.delay, raw ? 0.064 : 0.006, 1e-9);
