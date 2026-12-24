@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dom Cobley <popcornmix@gmail.com>
+Date: Mon, 27 Jul 2026 18:58:54 +0100
+Subject: [PATCH] VideoLayerBridgeDRMPRIME: don't align the CRTC rect to even
+ coordinates
+
+The video plane's CRTC rectangle is rounded to even coordinates - the
+position down, the size up. That is unnecessary and makes some placements
+unreachable.
+
+CRTC_X/Y/W/H address the composited output, which is not subsampled, so no
+alignment applies to them. The constraint that motivates even coordinates
+belongs to a subsampled source, where SRC_* would have to carry it.
+Rounding the position down while rounding the size up also leaves the two
+disagreeing - the rect can end a pixel beyond where the position implies,
+stretching an odd-sized video by a pixel.
+
+Any odd destination coordinate is moved a line or a column, so a vertical
+shift, an overscan calibration or a centred odd-height letterbox all land
+one off.
+
+Future frame-packing support would require odd alignment: the second eye
+starts at vdisplay + vblank, which is odd for 1080p24 (1080 + 45 = 1125).
+
+Program the rounded edges instead, so the position and the size stay
+consistent with each other.
+
+Fixes: 987b94da2e ("RendererDRMPRIME: align render area")
+(cherry picked from commit aaf8474f8c93853abf6a322c4cd11197bed90dac)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ .../HwDecRender/VideoLayerBridgeDRMPRIME.cpp      | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
+index 2959e055a768c873ef93dc23fc4f014eea5c32c9..426086858c9e0df09b2796ddd02cf6c0d988244f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
+@@ -10,11 +10,13 @@
+ 
+ #include "ServiceBroker.h"
+ #include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
++#include "utils/MathUtils.h"
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+ #include "windowing/gbm/drm/DRMAtomic.h"
+ #include "windowing/gbm/drm/FbModifiers.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ using namespace KODI::WINDOWING::GBM;
+@@ -228,10 +230,15 @@ bool CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer, cons
+   m_DRM->AddProperty(plane, "SRC_Y", 0);
+   m_DRM->AddProperty(plane, "SRC_W", buffer->GetWidth() << 16);
+   m_DRM->AddProperty(plane, "SRC_H", buffer->GetHeight() << 16);
+-  m_DRM->AddProperty(plane, "CRTC_X", static_cast<int32_t>(destRect.x1) & ~1);
+-  m_DRM->AddProperty(plane, "CRTC_Y", static_cast<int32_t>(destRect.y1) & ~1);
+-  m_DRM->AddProperty(plane, "CRTC_W", (static_cast<uint32_t>(destRect.Width()) + 1) & ~1);
+-  m_DRM->AddProperty(plane, "CRTC_H", (static_cast<uint32_t>(destRect.Height()) + 1) & ~1);
++  const int32_t dstX1 = MathUtils::round_int(destRect.x1);
++  const int32_t dstY1 = MathUtils::round_int(destRect.y1);
++  const int32_t dstX2 = MathUtils::round_int(destRect.x2);
++  const int32_t dstY2 = MathUtils::round_int(destRect.y2);
++
++  m_DRM->AddProperty(plane, "CRTC_X", dstX1);
++  m_DRM->AddProperty(plane, "CRTC_Y", dstY1);
++  m_DRM->AddProperty(plane, "CRTC_W", static_cast<uint32_t>(std::max(0, dstX2 - dstX1)));
++  m_DRM->AddProperty(plane, "CRTC_H", static_cast<uint32_t>(std::max(0, dstY2 - dstY1)));
+   return true;
+ }
+ 
