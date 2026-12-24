@@ -137,6 +137,17 @@ struct Device
   }
 };
 
+// waits until the device has at least that much left to play
+inline bool WaitDeviceHolds(double ms)
+{
+  for (const double end = NowMs() + 2000; NowMs() < end; std::this_thread::sleep_for(std::chrono::milliseconds(1)))
+  {
+    std::lock_guard<std::mutex> l(Device::Get().lock);
+    if (Device::Get().endsAt - NowMs() >= ms)
+      return true;
+  }
+  return false;
+}
 inline bool Sounds(const Piece& p)
 {
   if (p.raw)

@@ -4854,7 +4854,7 @@ MUTANTS = [
       [('  // (a stopped output starts when the device takes the write, SinkStarts(); the silence that it\n'
         '  // was to put first is this write)\n  m_sinkPrimes = 0.0;', '  SinkStarts();')],
       {'audio-pause_pcm': '-'}),
-    m('audio-flush-reset-drops-the-sink-write', AAE, [('  if (!sinkFlushed)\n  {', '  {')],
+    m('audio-flush-reset-drops-the-sink-write', AAE, [('  if (!sinkAnswered)\n  {', '  {')],
       {'audio-pause_pcm': '-'}),
     m('audio-flush-not-told-by-the-sink', AAS, [('            if (m_stats)\n              m_stats->SinkFlushed();\n', '')],
       {'audio-pause_pcm': '-'}),
@@ -4985,10 +4985,15 @@ MUTANTS = [
     m('audio-short-pause-as-a-packet', AAE,
       [('  return pkt.nb_samples > 0 ? 0.0 : (packetMs - pkt.pause_burst_ms) / 1000;\n', '  return 0.0;\n')],
       {'audio-sync_raw': '-'}),
-    # (3.0: a pause of a fast forward is none at 1, however short a time ago the clock was read)
+    # (3.0: a pause of a fast forward is none at 1, however short a time ago the clock was read;
+    # and a pause that leaves the device alone leaves what it holds in the delay)
     m('audio-speed-kept-after-a-reading', AAST,
       [('  if (runs && fabs(m_pClock->GetClockSpeed() - 1.0) > 0.05)\n', '  if (false)\n')],
       {'audio-speed': '-'}),
+    m('audio-flush-forgets-the-device', AAE,
+      [('  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, flushed);\n',
+        '  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, discardOutput && flushed);\n')],
+      {'audio-pause_pcm': '-', 'audio-sync_raw': '-'}),
     # The audio thread can report a timeout while the player checks for a stall.
     m('vpaudio-stall-before', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h',
       [('std::atomic_bool m_stalled;', 'bool m_stalled;')], {'vpaudio-src': 1}),

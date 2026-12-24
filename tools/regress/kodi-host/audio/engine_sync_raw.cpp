@@ -191,13 +191,16 @@ struct SyncRaw : EngineTest
   }
   // a seek as the player makes it: the clock stopped, the stream flushed and paused (in that order, as
   // CVideoPlayerAudio has it at GENERAL_FLUSH: a flush lets a paused stream go on), and started again at pts after
-  // refillMs (the demuxer's time to the new place) and its cache
-  void Seek(double pts, double refillMs = 0, double busyMs = 0)
+  // refillMs (the demuxer's time to the new place) and its cache (outputHoldsMs: its thread is switched out
+  // between the flush and the pause until the output has that much silence)
+  void Seek(double pts, double refillMs = 0, double busyMs = 0, double outputHoldsMs = 0)
   {
     if (!m_places.empty())
       m_places.back().leftAt = NowMs();
     m_clock.Run(false);
     m_stream->Flush();
+    if (outputHoldsMs > 0)
+      ASSERT_TRUE(WaitDeviceHolds(outputHoldsMs));
     m_stream->Pause();
     std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(refillMs));
     Start(pts, 0, busyMs);
@@ -326,6 +329,7 @@ struct SyncRaw : EngineTest
   void Stepped(const RawFormat& f, int frames);
   void RapidSeeks(const RawFormat& f, int keepAlive);
   void SeeksWithAStoppedOutputThatIsLate(const RawFormat& f);
+  void SeeksWithTheOutputFull(const RawFormat& f);
   enum class Paused
   {
     NOT,
@@ -734,6 +738,34 @@ void SyncRaw::SeeksWithAStoppedOutputThatIsLate(const RawFormat& f)
   // (each place is a case of its own, and the five of them went wrong before: a loaded host may stop a thread in one)
   EXPECT_GE(inPlace, 4);
 }
+
+// Seeks whose pause reaches an output that has filled up with its own silence since the flush: that pause empties the
+// engine and not the device, and the new place is measured against what the device holds. It was measured against
+// nothing until the sink's next write ended, and a pause as long as what the device held went out before the sound
+void SyncRaw::SeeksWithTheOutputFull(const RawFormat& f)
+{
+  CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE, 1);
+  Make(f);
+  Start(10000);
+  Feed(600);
+  for (int i = 1; i <= 5; ++i)
+  {
+    Seek(10000 + 100000 * i, 0, 0, 100);
+    Feed(600);
+  }
+  std::this_thread::sleep_for(100ms);
+  const auto ls = Landings(100);
+  if (getenv("PP_TOLD"))
+    Report(ls);
+  for (size_t k = 1; k < ls.size(); ++k)
+  {
+    printf("RAWFULL %s: first heard packet %u, %+.2f ms against the video, then %zu packets %.2f ms off at most\n", f.name,
+           ls[k].firstHeard, ls[k].firstError, ls[k].landed, ls[k].worst);
+    EXPECT_LE(ls[k].firstHeard, 1u);
+    EXPECT_GE(ls[k].landed, 5u);
+    EXPECT_LE(ls[k].worst, LANDED_MS);
+  }
+}
 namespace
 {
 const RawFormat AC3{"AC-3", CAEStreamInfo::STREAM_TYPE_AC3, 2, 2560, 32};
@@ -904,6 +936,9 @@ void SyncRaw::AheadFor(const RawFormat& f, double aheadMs, bool atTheStart)
   EXPECT_LE(std::fabs(end), LANDED_MS) << "the sound was moved off its place again";
 }
 
+TEST_F(SyncRaw, SeeksWithTheOutputFullTrueHD) { SeeksWithTheOutputFull(TRUEHD); }
+TEST_F(SyncRaw, SeeksWithTheOutputFullEAc3) { SeeksWithTheOutputFull(EAC3); }
+TEST_F(SyncRaw, SeeksWithTheOutputFullDts) { SeeksWithTheOutputFull(DTS); }
 TEST_F(SyncRaw, SeeksWithAStoppedOutputThatIsLateEAc3) { SeeksWithAStoppedOutputThatIsLate(EAC3); }
 TEST_F(SyncRaw, SeeksWithAStoppedOutputThatIsLateTrueHD) { SeeksWithAStoppedOutputThatIsLate(TRUEHD); }
 TEST_F(SyncRaw, ReopenedAsItStartsTrueHD) { Reopened(TRUEHD, 40, 150); }

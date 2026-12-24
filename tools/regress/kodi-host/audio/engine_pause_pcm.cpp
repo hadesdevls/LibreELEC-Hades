@@ -144,13 +144,16 @@ public:
     m_feed = false;
     return m_s->GetDelay() * 1000;
   }
-  // a seek: the frames go on from pts; returns when the order was given
-  double Seek(double pts)
+  // a seek: the frames go on from pts; returns when the order was given (outputHoldsMs: the thread of the player is
+  // switched out between the flush and the pause that follows it, until the output has that much silence)
+  double Seek(double pts, double outputHoldsMs = 0)
   {
     std::lock_guard<std::mutex> l(m_mutex);
     const double t = NowMs();
     m_clock.Run(false);
     m_s->Flush();
+    if (outputHoldsMs > 0)
+      EXPECT_TRUE(WaitDeviceHolds(outputHoldsMs));
     m_s->Pause();
     m_running = false;
     m_done = 0;
@@ -488,7 +491,7 @@ struct PausePcm : EngineTest
     return m_stream.get();
   }
   // a seek while paused, the sink's first write after the flush that late (ms)
-  void Seeks(const Case& c, double sinkLateMs = 0);
+  void Seeks(const Case& c, double sinkLateMs = 0, double outputHoldsMs = 0);
   void RapidPauses(const Case& c);
   void Stepped(const Case& c, int frames, double within = START_MS);
   void RapidSeeks(const Case& c);
@@ -744,7 +747,28 @@ TEST_F(PausePcm, SeekWhilePausedWithTheSinkLate)
   Seeks({"PCM 48 kHz, seek while paused, the sink 250 ms late", 48000, 1}, 250);
 }
 
-void PausePcm::Seeks(const Case& c, double sinkLateMs)
+// and when the output has filled up with its own silence by the time the pause that follows the flush reaches it (the
+// player's thread switched out in between): the pause empties the engine and not the device, which holds 200 ms. The
+// engine took it to hold nothing until the sink's next write ended, a period later, which was after the first measures
+// of the new place: it heard the sound 113 ms ahead, put silence before it, and left it 100 ms late in some runs
+TEST_F(PausePcm, SeekWhilePausedWithTheOutputFull)
+{
+  Seeks({"PCM 48 kHz, seek while paused, the output full", 48000, 1}, 0, 150);
+}
+
+// what the engine measured at its starts, ms, in order
+static std::vector<double> AverageErrors()
+{
+  std::vector<double> v;
+  const std::string text = "average error of ";
+  std::lock_guard<std::mutex> l(TestLogLock());
+  for (auto& [level, line] : TestLog())
+    if (const size_t at = line.find(text); at != std::string::npos)
+      v.push_back(strtod(line.c_str() + at + text.size(), nullptr));
+  return v;
+}
+
+void PausePcm::Seeks(const Case& c, double sinkLateMs, double outputHoldsMs)
 {
   Fresh(c);
   Device::Get().lateAfterFlushMs = sinkLateMs;
@@ -757,7 +781,8 @@ void PausePcm::Seeks(const Case& c, double sinkLateMs)
   std::this_thread::sleep_for(1500ms);
   const double tPause = player.Pause();
   std::this_thread::sleep_for(500ms);
-  const double tSeek = player.Seek(60000);
+  const size_t measured = AverageErrors().size();
+  const double tSeek = player.Seek(60000, outputHoldsMs);
   ASSERT_GT(player.Start(), 0);
   std::this_thread::sleep_for(1500ms);
   unsigned int outRate = 0;
@@ -785,6 +810,9 @@ void PausePcm::Seeks(const Case& c, double sinkLateMs)
   EXPECT_LE(heard, HEARD_MAX_MS);
   EXPECT_EQ(oldAfter, 0.0);
   EXPECT_LE(std::fabs(err), 1.0);
+  const auto errors = AverageErrors();
+  for (size_t i = measured; i < errors.size(); ++i)
+    EXPECT_LE(std::fabs(errors[i]), 5.0) << "the new place was measured off the picture";
   if (sinkLateMs > 0)
   {
     // the device took the sink's first write after the flush (the late one) ...
