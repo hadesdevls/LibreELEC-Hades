@@ -168,6 +168,10 @@ Since 3.0. A skin that asks for none of this, as Estuary, works as it does in Ko
 
 **The first item instead of "..".** With `<views skipparent="true">50,500</views>` in the XML of a window, a folder that is opened for the first time has the first item after ".." selected. The selection of a folder that one comes back to is kept, and the first unwatched episode still comes first where that is set.
 
+**No ".." among the covers.** `<views hideparent="movies,tvshows">50,500</views>` leaves ".." out of the lists with that content, where it would be a card without a cover among the others. *Back* goes up as always, a list with nothing else keeps it, and the setting *Show parent folder items* still rules in the rest.
+
+**The language of a track by its name.** `System.LanguageName(ListItem.AudioLanguage)` is what the language of the interface calls the language of a code: "Inglés" and not "eng". It takes a code, a tag or another label. `VideoPlayer.AudioLanguageEx` and `VideoPlayer.SubtitlesLanguageEx` say the same of what plays. The labels without it keep the code, for the conditions of a skin.
+
 **A row with one line or with several.** In the selection dialog (`DialogSelect.xml`), each row of the list with details has the property `hades.oneline`: true where the text under its name fits in one line, so that a skin can center the two. To measure it with your own letter, give the dialog a label with the id 9 that nobody sees, with the font and the width of that line. Without it, Kodi goes by the number of letters.
 
 **A row that does not fit whole.** With `<fadepartial>true</fadepartial>` in a control of the type `grouplist`, a row of which only a part fits fades while the list moves, and is gone before the edge of the list reaches its text. The row that has the focus is always seen, and so is one that is taller than the list.
