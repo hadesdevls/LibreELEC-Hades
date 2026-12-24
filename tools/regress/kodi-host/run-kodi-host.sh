@@ -4541,13 +4541,16 @@ STAGES="$STAGES scanend"
 # (2.1) what the person sees around a video and in System information (viewing/): the fans and temperatures that the
 # kernel gives, on a /sys of files (hwmon_test.cpp: HwmonSensors.h), read away from the thread that draws and without
 # writing anything, in the source (hwmon_src.py); the wait for a slow display after a change of mode
-# (display_wait_test.cpp: DisplayWait.h; how it is wired, display_wait_src.py); the badges of a video that starts
+# (display_wait_test.cpp: DisplayWait.h; how it is wired, display_wait_src.py; when only the kind of signal changes, in
+# the code of CWinSystemGbm, display_signal.py); the badges of a video that starts
 # (start_badges_test.cpp: StartBadges.h; how they are wired, start_badges_src.py); and their mutants
 eval "build_before_viewing() $(declare -f build | tail -n +2)"
 build() {
   case $1 in
     hwmon|display_wait|start_badges) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -I "$2/xbmc" $H/viewing/$1_test.cpp \
                           -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
+    display_signal) mkdir -p "$3" && { $RG_PY $H/viewing/display_signal.py "$2" > "$3/t.cpp" &&
+                      $CXX ${WERR:-} -Wshadow $SAN -I "$2/xbmc" "$3/t.cpp" -o "$3/t"; } > "$3/build.log" 2>&1 < /dev/null ;;
     hwmon_src|display_wait_src|start_badges_src) mkdir -p "$3" && cp $H/viewing/$1.py "$3/t" ;;
     *) build_before_viewing "$@" ;;
   esac
@@ -4555,7 +4558,7 @@ build() {
 eval "run_before_viewing() $(declare -f run | tail -n +2)"
 run() {
   case $1 in
-    hwmon|display_wait|start_badges) "$3/t" ;;
+    hwmon|display_wait|display_signal|start_badges) "$3/t" ;;
     hwmon_src|display_wait_src|start_badges_src) $RG_PY "$3/t" "$2" ;;
     *) run_before_viewing "$@" ;;
   esac
@@ -4563,16 +4566,16 @@ run() {
 eval "pass_re_before_viewing() $(declare -f pass_re | tail -n +2)"
 pass_re() {
   case $1 in
-    hwmon|display_wait|start_badges) echo '^ALL PASSED$' ;;
+    hwmon|display_wait|display_signal|start_badges) echo '^ALL PASSED$' ;;
     hwmon_src|display_wait_src|start_badges_src) echo '-SRC PASSED$' ;;
     *) pass_re_before_viewing "$@" ;;
   esac
 }
 eval "fail_re_before_viewing() $(declare -f fail_re | tail -n +2)"
-fail_re() { case $1 in hwmon|hwmon_src|display_wait|display_wait_src|start_badges|start_badges_src) echo '^FAIL ' ;; *) fail_re_before_viewing "$@" ;; esac; }
+fail_re() { case $1 in hwmon|hwmon_src|display_wait|display_wait_src|display_signal|start_badges|start_badges_src) echo '^FAIL ' ;; *) fail_re_before_viewing "$@" ;; esac; }
 stage_viewing() {
-  check hwmon hwmon_src display_wait display_wait_src start_badges start_badges_src
-  mutants hwmon hwmon_src display_wait display_wait_src start_badges start_badges_src
+  check hwmon hwmon_src display_wait display_wait_src display_signal start_badges start_badges_src
+  mutants hwmon hwmon_src display_wait display_wait_src display_signal start_badges start_badges_src
   mutants_clean
 }
 STAGES="$STAGES viewing"

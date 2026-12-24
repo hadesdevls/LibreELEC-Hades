@@ -9454,6 +9454,13 @@ MUTANTS += [
       [('      !CServiceBroker::GetGUI()->GetWindowManager().HasModalDialog(true) &&\n'
         '      CServiceBroker::GetWinSystem()->EndDisplayWait())',
         '      CServiceBroker::GetWinSystem()->EndDisplayWait())')], {'display_wait_src': 1}),
+    m('dwait-spent-on-the-menus-before', WSG, [('DisplayWaitMs() > 0 && VideoShown() &&', 'DisplayWaitMs() > 0 && VideoOpen() &&')],
+      {'display_signal': 1}),
+    m('dwait-second-change-before', WSG, [('(m_signalChange.FirstOf(video) || m_dispReset)', 'm_signalChange.FirstOf(video)')],
+      {'display_signal': 1}),
+    m('dwait-of-each-profile-before', WSG, [('"special://masterprofile/hades-display-waits.txt"', '"special://profile/hades-display-waits.txt"')],
+      {'display_wait_src': 1}),
+    m('dwait-of-the-profile-before', WSG, [('    m_displayWaitShown.clear();\n', '')], {'display_wait_src': 1}),
     m('dwait-on', 'system/settings/settings.xml',
       [('<setting id="videoscreen.hadesdisplaywait" type="integer" label="65900" help="65901">\n'
         '          <requirement>HAVE_GBM</requirement>\n          <level>2</level>\n          <default>0<',

@@ -2,7 +2,8 @@
 # Copyright (C) 2026 LibreELEC Hades
 """In the source, how the wait for a slow display (DisplayWait.h) is wired: every place that tells of a loss of the
 display starts it, nothing reads Kodi's own delay past it, the setting is off by default and bounded as the header is,
-and the only keys that end it are OK and Play, never those of a question.
+it is kept for all profiles and shown again with each, and the only keys that end it are OK and Play, never those of a
+question.
 
 Usage: display_wait_src.py <Kodi tree>
 """
@@ -41,6 +42,15 @@ check(not missing, "each change that is told of starts it" + (": not " + ", ".jo
 due = body(gles, "void CWinSystemGbmGLESContext::SendDisplayReset()")
 check(due.count("DisplayResetDue(DVBRIDGE::VideoNumber())") == 1 and "IsTimePast" not in due and
       "DisplayResetDue(0)" in code["WinSystemGbmGLContext.cpp"], "the return of the display is told by it")
+
+waits = re.findall(r"special://\w+/hades-display-waits\.txt",
+                   "".join((gbm / name).read_text(encoding="utf-8") for name in ("WinSystemGbm.cpp", "DisplayWait.h")))
+check(waits == ["special://masterprofile/hades-display-waits.txt"] * 2, "the wait of a display is one for all profiles")
+loaded = win[win.index("void CWinSystemGbm::OnSettingsLoaded()"):] if "::OnSettingsLoaded()" in win else ""
+loaded = loaded[:loaded.find("\n}\n")]
+check("m_displayWaitShown.clear();" in loaded and "DisplayWaitFollow();" in loaded and
+      win.count("->RegisterSettingsHandler(") == win.count("->UnregisterSettingsHandler(this)") == 1,
+      "the settings of another profile show it again")
 
 root = ET.parse(tree / "system/settings/settings.xml").getroot()
 setting = next(s for s in root.iter("setting") if s.get("id") == "videoscreen.hadesdisplaywait")
