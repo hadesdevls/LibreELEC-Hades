@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:57:33 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Show the picture kept through a pause
+
+When the clock stands for longer than 500 ms, the renderer has no buffer
+free for the next picture. The video thread keeps that picture and offers
+it again, and takes priority messages only. It remembered that for one
+message. Once any had come (the end of the pause, a change of speed, the
+clock's resync, a question for its state), the next one could be a packet,
+and the picture decoded from it took the place of the one kept. That one
+was never shown nor counted as dropped, so the video skipped a picture as
+it went on: after a pause, or after the display changed its mode.
+
+Leave the packets in the queue while a picture is kept, whatever messages
+come. A flush, a reset or another stream lets it go as before.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt       |  1 +
+ xbmc/cores/VideoPlayer/PendingPicture.h     | 66 +++++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp | 25 +++-----
+ 3 files changed, 76 insertions(+), 16 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/PendingPicture.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index f59ab965e573d7317a5a9124e07c69cbf6c3d1b2..c2b7ed19d6e0a5b869c6bac32dfc9174305af866 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -93,6 +93,7 @@ set(HEADERS AudioSinkAE.h
+             Interface/InputStreamConstants.h
+             Interface/TimingConstants.h
+             BufferWait.h
++            PendingPicture.h
+             LiveBitrateGap.h)
+ 
+ if("webos" IN_LIST CORE_PLATFORM_NAME_LC)
+diff --git a/xbmc/cores/VideoPlayer/PendingPicture.h b/xbmc/cores/VideoPlayer/PendingPicture.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..88ccb67dd1c52b5ff2d3180f2988141256aa093a
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/PendingPicture.h
+@@ -0,0 +1,66 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <chrono>
++
++namespace KODI
++{
++namespace VIDEOPLAYER
++{
++namespace PENDING_PICTURE
++{
++
++/*!
++ * \brief Hades: a picture that waits for the renderer goes out before another packet is taken
++ *
++ * The renderer has no buffer free for a picture when the clock stands for longer than the wait for one
++ * (500 ms: a pause, a change of the display's mode, a reset of the display). The video thread then keeps
++ * the picture (OUTPUT_AGAIN) and offers it again each time its wait for a message runs out, taking
++ * priority messages only. That was remembered for one message: once any had come (the end of the pause, a
++ * change of speed, the clock's resync, a question for the thread's state), the next one taken could be a
++ * packet, whose picture took the place of the one kept. That one was never shown, nor counted as dropped:
++ * the video skipped a picture as it went on.
++ *
++ * While a picture waits, packets are left in the queue whatever messages come. A flush, a reset or
++ * another stream lets the picture go (its buffer is released), and packets are taken again.
++ */
++struct Take
++{
++  int priority; //!< the least priority of the message to take: 1 leaves the packets in the queue
++  std::chrono::milliseconds timeout;
++};
++
++/*!
++ * \param waitSync the first picture is out and the clock's message is waited for
++ * \param paused GENERAL_PAUSE
++ * \param priorityOnly what was last done asks for priority messages only (a packet that the decoder
++ *        refused, a picture that the renderer did not take)
++ * \param pictureWaits a picture is kept for the renderer
++ * \param timeout the wait for a message otherwise
++ */
++constexpr Take NextMessage(bool waitSync,
++                           bool paused,
++                           bool priorityOnly,
++                           bool pictureWaits,
++                           std::chrono::milliseconds timeout)
++{
++  constexpr std::chrono::milliseconds SOON{1};
++  if (priorityOnly)
++    return {1, SOON};
++  if (waitSync || paused)
++    return {1, timeout};
++  if (pictureWaits)
++    return {1, SOON};
++  return {0, timeout};
++}
++
++} // namespace PENDING_PICTURE
++} // namespace VIDEOPLAYER
++} // namespace KODI
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 52623e604c2a4ff672f1d8350377f83690af8077..c8893dfc9438d5ed5f17959cd72ed5e584b9143c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -15,6 +15,7 @@
+ #include "LiveBitrateGap.h"
+ #include "OverlayFrameMatch.h"
+ #include "OverlaySelection.h"
++#include "PendingPicture.h"
+ #include "RepeatedField.h"
+ #include "ServiceBroker.h"
+ #include "StereoEyeSize.h"
+@@ -421,24 +422,16 @@ void CVideoPlayerVideo::Process()
+ 
+   while (!m_bStop)
+   {
+-    auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
++    const auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+         std::chrono::duration<double, std::micro>(m_stalled ? frametime : frametime * 10));
+-    int iPriority = 0;
+-
+-    if (m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC)
+-      iPriority = 1;
+-
+-    if (m_paused)
+-      iPriority = 1;
+-
+-    if (onlyPrioMsgs)
+-    {
+-      iPriority = 1;
+-      timeout = 1ms;
+-    }
++    // Hades: a picture kept for the renderer goes out before another packet is taken, whatever messages
++    // come meanwhile (PendingPicture.h); otherwise as before
++    auto take = KODI::VIDEOPLAYER::PENDING_PICTURE::NextMessage(
++        m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC, m_paused, onlyPrioMsgs,
++        m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer, timeout);
+ 
+     std::shared_ptr<CDVDMsg> pMsg;
+-    MsgQueueReturnCode ret = GetMessage(pMsg, timeout, iPriority);
++    MsgQueueReturnCode ret = GetMessage(pMsg, take.timeout, take.priority);
+ 
+     onlyPrioMsgs = false;
+ 
+@@ -488,7 +481,7 @@ void CVideoPlayerVideo::Process()
+       }
+ 
+       // if we only wanted priority messages, this isn't a stall
+-      if (iPriority)
++      if (take.priority)
+         continue;
+ 
+       // Hades: a stream of stills (CDVDStreamInfo::hadesStills): its next picture is in the decoder or the
