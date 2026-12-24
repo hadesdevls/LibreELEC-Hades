@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 6 Oct 2026 21:35:12 +0100
+Subject: [PATCH] [Video][Bluray] Save a playlist chosen for an extra against
+ its movie.
+
+Playing an extra from Manage extras and choosing one of its disc's
+playlists passed the extra's row id, which is its file, where
+SetFileForMedia() expects its movie. The extra stayed on the whole
+disc, while its stream details and resume point moved to a file row
+that nothing used. Find the movie owning the file first.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 34a4f028c4e84a4615d241ff4fd4f766794ff147)
+
+Hades: a resume point that could not be saved still keeps the old file.
+---
+ xbmc/utils/SaveFileStateJob.cpp       | 22 +++++++++++---
+ xbmc/video/test/TestVideoDatabase.cpp | 41 +++++++++++++++++++++++++++
+ 2 files changed, 59 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/utils/SaveFileStateJob.cpp b/xbmc/utils/SaveFileStateJob.cpp
+index cbb04be7a64edf0c6979a7183027b38545a51ede..9fc9cf2e50516d762089b7f8c3ba6512331bd1aa 100644
+--- a/xbmc/utils/SaveFileStateJob.cpp
++++ b/xbmc/utils/SaveFileStateJob.cpp
+@@ -19,6 +19,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "log.h"
++#include "media/MediaType.h"
+ #include "music/MusicDatabase.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "music/tags/MusicInfoTag.h"
+@@ -29,6 +30,7 @@
+ #include "video/PlayedVideoHdr.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoFileItemClassify.h"
++#include "video/VideoManagerTypes.h"
+ 
+ using namespace KODI;
+ using namespace KODI::VIDEO;
+@@ -335,6 +337,18 @@ void CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
+           }
+         }
+ 
++        // An asset played from its own row (eg. an extra) is identified by its file
++        std::string mediaType{tag ? tag->m_type : MediaTypeNone};
++        int idMedia{tag ? tag->m_iDbId : -1};
++        if (updateNeeded && mediaType == MediaTypeVideoVersion)
++        {
++          CVideoInfoTag oldFile;
++          mediaType = MediaTypeMovie;
++          idMedia = videodatabase.GetFileInfo("", oldFile, tag->m_iFileId)
++                        ? videodatabase.GetVideoVersionInfo(oldFile.m_strFileNameAndPath).m_idMedia
++                        : -1;
++        }
++
+         int replacedFileId{-1};
+         if (updateNeeded && !resumePointWritten)
+         {
+@@ -350,7 +364,7 @@ void CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
+           // in the movie table entry if it's a non-default video version
+           const int oldFileId{tag->m_iFileId};
+           const int newFileId{videodatabase.SetFileForMedia(
+-              progressTrackingFile, item.GetVideoContentType(), tag->m_iDbId,
++              progressTrackingFile, item.GetVideoContentType(), idMedia,
+               CVideoDatabase::FileRecord{.m_idFile = oldFileId,
+                                          .m_playCount = tag->GetPlayCount(),
+                                          .m_lastPlayed = tag->m_lastPlayed,
+@@ -361,8 +375,8 @@ void CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
+             item.GetVideoInfoTag()->m_iFileId = newFileId;
+             if (newFileId != oldFileId)
+             {
+-              CLog::LogF(LOGDEBUG, "{} {} now uses file {} ({}) instead of file {}", tag->m_type,
+-                         tag->m_iDbId, newFileId, redactPath, oldFileId);
++              CLog::LogF(LOGDEBUG, "{} {} now uses file {} ({}) instead of file {}", mediaType,
++                         idMedia, newFileId, redactPath, oldFileId);
+               replacedFileId = oldFileId;
+               updateListing = true;
+             }
+@@ -393,7 +407,7 @@ void CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
+ 
+           // Widgets reload on the announcement, which must follow the file change
+           if (replacedFileId > 0)
+-            CVideoDatabase::AnnounceUpdate(tag->m_type, tag->m_iDbId);
++            CVideoDatabase::AnnounceUpdate(mediaType, idMedia);
+         }
+ 
+         CLog::LogF(LOGDEBUG, "Finished saving file state for video item {} (listing update {})",
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index d74358ce11a1c4807a4e6c61b702d5ab8d0382a2..caa53ea2aebb826b2029c308feb844e261211328 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -2084,6 +2084,47 @@ TEST_F(TestVideoDatabase, ExtrasOnADiscAreItsPlaylists)
+   EXPECT_EQ(extras, (std::set<int>{1244, 1245}));
+ }
+ 
++TEST_F(TestVideoDatabase, SetFileForMediaRepointsAnExtra)
++{
++  const int idMovie{AddMovie("/movies/Movie (2020)/movie.mkv")};
++  ASSERT_GT(idMovie, 0);
++
++  const std::string disc{"/movies/Movie (2020)/Extras/Disc 1/BDMV/index.bdmv"};
++  const int idType{
++      m_db.AddVideoVersionType("Disc 1", VideoAssetTypeOwner::AUTO, VideoAssetType::EXTRA)};
++  CFileItem extra{disc, false};
++  ASSERT_TRUE(m_db.AddVideoAsset(VideoDbContentType::MOVIES, idMovie, idType, VideoAssetType::EXTRA,
++                                 extra));
++  const int oldFile{m_db.GetVideoVersionInfo(disc).m_idFile};
++  ASSERT_GT(oldFile, 0);
++
++  CStreamDetails streams;
++  auto* video{new CStreamDetailVideo()};
++  video->m_iDuration = 600;
++  streams.AddStream(video);
++  ASSERT_TRUE(m_db.SetStreamDetailsForFileId(streams, oldFile));
++  ASSERT_TRUE(m_db.SetArtForItem(oldFile, MediaTypeVideoVersion, "thumb", "thumb.jpg"));
++
++  const std::string playlist{URIUtils::GetBlurayPlaylistPath(disc, 12)};
++  m_db.BeginTransaction();
++  const int newFile{m_db.SetFileForMedia(playlist, VideoDbContentType::MOVIES, idMovie,
++                                         CVideoDatabase::FileRecord{.m_idFile = oldFile})};
++  m_db.CommitTransaction();
++  ASSERT_GT(newFile, 0);
++
++  const VideoAssetInfo asset{m_db.GetVideoVersionInfo(playlist)};
++  EXPECT_EQ(asset.m_idMedia, idMovie);
++  EXPECT_EQ(asset.m_assetType, VideoAssetType::EXTRA);
++  EXPECT_LT(m_db.GetVideoVersionInfo(disc).m_idFile, 0);
++
++  CStreamDetails moved;
++  EXPECT_TRUE(m_db.GetStreamDetails(playlist, moved));
++  EXPECT_EQ(moved.GetVideoDuration(), 600);
++  KODI::ART::Artwork art;
++  EXPECT_TRUE(m_db.GetArtForItem(newFile, MediaTypeVideoVersion, art));
++  EXPECT_EQ(art["thumb"], "thumb.jpg");
++}
++
+ TEST_F(TestVideoDatabase, ExtrasBesideADiscNoticeANewVideo)
+ {
+   const std::string root{CSpecialProtocol::TranslatePath("special://temp/ScannerExtras/")};
