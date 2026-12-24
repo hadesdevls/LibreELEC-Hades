@@ -1,0 +1,42 @@
+From 88fde4b8740c7bc2b9623eca966b72fd12111985 Mon Sep 17 00:00:00 2001
+From: sgmihai <sgmihai@gmail.com>
+Date: Sun, 20 Dec 2026 04:24:33 +0200
+Subject: [PATCH] avcodec/aacdec_usac: zero dmix_im before complex-stereo
+ interpolation
+
+Decoding stereo xHE-AAC (USAC, plain CPE, stereo_config_index=0, no SBR)
+streams whose frames use complex stereo (ms_mask_mode == 3) produces
+isolated loud out-of-phase bursts (peaks of up to +17 dBFS in the float
+output, even though the source peaks at -3.7 dBFS) at scattered frames.
+
+In spectrum_decode() (libavcodec/aac/aacdec_usac.c), the ms_mask_mode==3
+path computes the imaginary downmix prediction into us->dmix_im via
+complex_stereo_interpolate_imag(), which accumulates with += (intended
+for the cur+prev two-call accumulation within one frame). us->dmix_im is
+never zeroed between frames, so it grows without bound over the stream.
+
+Repro: any stereo xHE-AAC CBR encode at >=96 kbps from the Fraunhofer
+encoder (e.g. EZ CD Audio Converter, CBR96/128, 44.1 kHz) played.
+Spikes appear within the first ~7 s and occur throughout. Decode to
+float WAV and check for samples above 0 dBFS / out-of-phase bursts.
+
+Fix is to zero the buffer once per complex-stereo frame, before the
+interpolate calls.
+
+Signed-off-by: sgmihai <sgmihai@gmail.com>
+---
+ libavcodec/aac/aacdec_usac.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/libavcodec/aac/aacdec_usac.c b/libavcodec/aac/aacdec_usac.c
+index 63eaff3ed7f11..8e5fef317303a 100644
+--- a/libavcodec/aac/aacdec_usac.c
++++ b/libavcodec/aac/aacdec_usac.c
+@@ -1552,6 +1552,7 @@ static void spectrum_decode(AACDecContext *ac, AACUSACConfig *usac,
+             complex_stereo_downmix_cur(ac, cpe, us->dmix_re);
+             complex_stereo_downmix_prev(ac, cpe, us->prev_dmix_re);
+ 
++            memset(us->dmix_im, 0, sizeof(us->dmix_im));
+             filt = complex_stereo_get_filter(cpe, 0);
+             complex_stereo_interpolate_imag(us->dmix_im, us->dmix_re, filt,
+                                             usac->core_frame_len, 1, 1);
