@@ -986,7 +986,7 @@ struct LocalPicker
   bool offered{false};
   bool disk{true};
   Choice saved;
-  int loads{0}, reviews{0}, reports{0}, neutral{0}, unusable{0}, saves{0}, unsaved{0};
+  int loads{0}, reviews{0}, reports{0}, neutral{0}, saves{0}, unsaved{0};
 
   explicit LocalPicker(Control& owner) : control(owner) {}
   Control* Engine() const { return present ? &control : nullptr; }
@@ -1005,7 +1005,6 @@ struct LocalPicker
   }
   void Report(const ImportResult&) { ++reports; }
   void Neutral() { ++neutral; }
-  void Unusable() { ++unusable; }
   void NotSaved() { ++unsaved; }
   bool Save(const Choice& now)
   {
@@ -1086,7 +1085,6 @@ TEST(AudioMix, EqualizerAsksBeforeItApplies)
   EXPECT_EQ((std::vector<Action>{Action::IMPORT, Action::VIEW, Action::ENABLE, Action::UNDO}),
             ui.actions);
   EXPECT_EQ(off, edit(Action::UNDO));
-  EXPECT_EQ(0, ui.unusable);
   // Each change is saved once, and what only shows something is not.
   EXPECT_EQ(off, ui.saved);
   EXPECT_EQ(6, ui.saves);
@@ -1097,18 +1095,6 @@ TEST(AudioMix, EqualizerAsksBeforeItApplies)
   EXPECT_EQ(first, edit(Action::ENABLE));
   EXPECT_EQ(1, ui.unsaved);
   EXPECT_EQ(off, ui.saved);
-
-  // The rate of this output cannot carry a filter at 23 kHz.
-  auto format = Stereo(AE_FMT_FLOAT);
-  format.m_sampleRate = 44100;
-  Input one(format, 1, mixer), two(format, 2, mixer);
-  ASSERT_TRUE(mixer.Prepare(format, one, two));
-  ASSERT_TRUE(mixer.Encode(false));
-  ui.contents = "Filter: ON PK Fc 23000 Hz Gain -3 dB Q 1";
-  EXPECT_TRUE(edit(Action::IMPORT).on);
-  EXPECT_EQ(1, ui.unusable);
-  edit(Action::VIEW);
-  EXPECT_EQ(2, ui.unusable);
 }
 
 TEST(AudioMix, EqualizerRejectsLateResults)

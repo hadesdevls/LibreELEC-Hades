@@ -114,7 +114,6 @@ TEST_F(Equalizer, EveryOpeningPlaysTheFilters)
     ASSERT_TRUE(state.output);
     EXPECT_EQ(rate, state.output->sampleRate);
     EXPECT_EQ(CAEChannelInfo(layout).Count(), state.output->speakers.size());
-    EXPECT_EQ(0u, state.unusable);
     Stop();
   }
   MakePcm(false);

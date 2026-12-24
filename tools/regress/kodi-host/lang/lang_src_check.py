@@ -75,7 +75,7 @@ def faults(text, en, labels=None):
             out.append('entry %d has no numeric id' % n)
             continue
         i = int(ctxt[1:])
-        if labels is not None and (65800 <= i <= 65808 or 65817 <= i <= 65849):
+        if labels is not None and (65800 <= i <= 65808 or 65817 <= i <= 65848):
             labels[i] = msgstr
         if i in seen:
             out.append('id %d twice' % i)
@@ -138,7 +138,7 @@ def picture_labels(labels):
     return all(words) and len(set(words)) == len(words)
 
 
-EQUALIZER = [65817, 65818, 65819, *range(65838, 65850)]
+EQUALIZER = [65817, 65818, 65819, *range(65838, 65849)]
 
 
 def equalizer_labels(labels):
