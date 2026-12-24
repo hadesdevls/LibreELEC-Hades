@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:59:47 +0000
+Subject: [PATCH] [Hades][DVBridge] Draw the chroma weight on SDR as the studio
+ does
+
+A colourist's trims of Dolby Vision have a chroma weight, which makes
+the colours brighter or darker and leaves the greys. The bridge took it
+from the example of ST 2094-10 Annex B.3, where it acts only together
+with the saturation gain: with that one at neutral it did nothing.
+
+The versions of an open test film (CC BY 4.0), set pixel by pixel against
+its master, show what the studio's tool does with it: the intensity of a
+colour moves by the weight times its saturation, in IPT with the curve of
+PQ, and neither its hue nor its saturation changes. An SDR output now
+draws that. What leaves the gamut of the display comes back with its hue
+kept, and what goes over its peak is scaled down whole, with no step.
+
+On the SDR version of another film, the seven scenes with a chroma weight
+go from 31.00 to 25.80 from the studio's (Delta E ITP); six are nearer
+and one, a dissolve that any colour trim takes further, is not. The trims
+on SDR stay an option that is off by default.
+
+Low-Latency keeps what it had: the same law came out further from the
+studio's version in five scenes of ten. HDR10 takes no colour trims, as
+before. The pixels of both are the same bytes as before, and so are those
+of SDR with a neutral chroma weight.
+---
+ tools/dvbridge/dvbridge_render.c |   6 +
+ tools/dvbridge/dvbridge_trims.h  | 225 +++++++++++++++++++++++++------
+ 2 files changed, 189 insertions(+), 42 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index f0c122342af8cb6ca545a9a6d0a9e230e3a1233c..0008d0b923d70b64b97ef9bbbebbd2f63cf5db26 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -812,6 +812,12 @@ static void trim_variables(struct trim_pass *t, struct pl_shader_var *v)
+     v[7] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from1"), .data = &t->v.from[3], .dynamic = true};
+     v[8] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from2"), .data = &t->v.from[6], .dynamic = true};
+     v[9] = (struct pl_shader_var){.var = pl_var_vec2("dvbridge_trim_c"), .data = t->v.c, .dynamic = true};
++    v[10] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms0"), .data = &t->v.lms[0], .dynamic = true};
++    v[11] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms1"), .data = &t->v.lms[3], .dynamic = true};
++    v[12] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms2"), .data = &t->v.lms[6], .dynamic = true};
++    v[13] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_rgb0"), .data = &t->v.rgb[0], .dynamic = true};
++    v[14] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_rgb1"), .data = &t->v.rgb[3], .dynamic = true};
++    v[15] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_rgb2"), .data = &t->v.rgb[6], .dynamic = true};
+ }
+ 
+ /* Hades: the test pattern of Low-Latency (dvbridge_render_set_ll_pattern()), in the converted
+diff --git a/tools/dvbridge/dvbridge_trims.h b/tools/dvbridge/dvbridge_trims.h
+index 34c79cdfc2253816f3f2f50d19ec5bec38b51532..d148c1ce9224afd4fdbb435a6ccbbe7be0010776 100644
+--- a/tools/dvbridge/dvbridge_trims.h
++++ b/tools/dvbridge/dvbridge_trims.h
+@@ -37,16 +37,42 @@
+  * target's peak, as SMPTE ST 2094-10 Annex B.3 equation (8) gives it as an example (informative), and not over the PQ
+  * of the target's peak: either put the decoder's tables tens to hundreds of codes away. The decoder applies the trim
+  * to the intensity of the picture and has a chroma table follow it; this pass applies it to each component of the
+- * display's RGB, which is the same on a grey and is not verified on a colour. Chroma weight and saturation gain
+- * changed none of the decoder's tables at 1000 cd/m2 (an HDR10 output), and its chroma tables, not its tone table,
+- * at 100 cd/m2 (SDR) and at 1202 (Low-Latency; read with blocks for 4000 cd/m2 only), in a way that was not read
+- * further: the pass applies them to an SDR or a Low-Latency output and not to an HDR10 one, as Annex B.3 gives them
+- * (their effect not verified against the decoder), on the components F in linear light over y3, the target_max_PQ of
+- * the block:
+- *   G_i = F_i * ( (1 + CW) * F_i / Y ) ^ SG,  Y = the luminance of F from the primaries    (9)
++ * display's RGB, which is the same on a grey; on colours the intensity came out further from the studio's SDR grade
++ * in 26 of 43 scenes (26.98 against 25.91 in Delta E ITP) and 0.05 nearer to the one for 1000 cd/m2, so the
++ * components stay.
++ *
++ * Chroma weight and saturation gain changed none of the decoder's tables at 1000 cd/m2 (an HDR10 output) and its
++ * chroma tables at 100 cd/m2 (SDR) and at 1202 (Low-Latency): the pass applies them to an SDR or a Low-Latency
++ * output and not to an HDR10 one.
++ *
++ * Hades: the chroma weight of an SDR output (DVBRIDGE_TRIM_COLOR_IPT) is what the studio's own tool made of it. In
++ * the version for 1000 cd/m2 of an open test film (CC BY 4.0: its master, its version and its colourist's trims are
++ * all published), pixel by pixel against the master, the intensity of a colour is
++ *   I' = I + CW * S,   S = sqrt( P^2 + T^2 )                                                     (10)
++ * in IPT (Ebner and Fairchild) with the curve of ST 2084 for its power and 2 % of crosstalk of the cones: the factor of
++ * CW * S came out at 0.99 to 1.06 in each of seven shots with a chroma weight of -0.058 to +0.227, the same for every
++ * hue, with what is left at 0.0001 of I or less but for one shot (0.0003); P and T do not change with it. On another
++ * such film (10) puts the SDR scenes that have a chroma weight at 25.80 from the studio's SDR grade, and (9), which
++ * moves nothing where SG is 0, at 31.00 (Delta E ITP on average over seven scenes: six nearer, and one further, a
++ * dissolve that any colour trim takes further).
++ * (10) comes after (1) and before the saturation gain. What it takes out of the display's gamut comes back toward the
++ * grey of its new intensity (three steps in IPT, which keep the hue, and the rest in linear light), and what it takes
++ * above the peak is scaled down whole, which keeps its chromaticity; neither has a step.
++ *
++ * The saturation gain, on both outputs, is that of ST 2094-10 Annex B.3, on the components F in linear light over y3,
++ * the target_max_PQ of the block:
++ *   G_i = F_i * ( F_i / Y ) ^ SG,  Y = the luminance of F from the primaries                      (9)
+  * (Y = 0.22897 R + 0.69174 G + 0.07929 B for DCI-P3 primaries with a D65 white, ST 2094-10 Annex
+  * B.3
+- * quoting SMPTE EG 432-1; here from the primaries of the display it is mapped to.)
++ * quoting SMPTE EG 432-1; here from the primaries of the display it is mapped to.) The studio's tool multiplies P and
++ * T by 1 + SG; on this bridge's picture that came out the same at 1000 cd/m2 and further from the SDR grade in 29 of
++ * 43 scenes (25.45 against 24.00), so (9) stays.
++ *
++ * A Low-Latency output keeps (9) as Annex B.3 writes it, with (1 + CW) * F_i / Y inside the power
++ * (DVBRIDGE_TRIM_COLOR_B3): (10) is as true there, but the bridge's curve leaves the mid-tones brighter than the
++ * studio's, and a chroma weight that brightens colours adds to that. Of ten scenes at 1000 cd/m2 five came out
++ * further with it (24.30 to 30.34 at most) and three nearer (12.47 to 8.26 at most); with the greys of the two
++ * pictures made equal, eight came out nearer (7.30 to 6.14 on average).
+  *
+  * Which block: the standard defines no way to take a trim pass to a display that is not the one it
+  * was made for (ST 2094-1 only says that a receiver can select the sets that fit the display best,
+@@ -273,30 +299,6 @@ static inline bool dvbridge_trim_decode(struct dvbridge_trim *t, unsigned level,
+     return true;
+ }
+ 
+-/* The pass on a pixel in linear light, normalised so that 1 is the target's peak (E / y3), in the RGB of the
+- * display: S, O and P on the PQ of each component (E in cd/m2), (1) or (1'), then, where chroma (an SDR or a
+- * Low-Latency output), equation (9) with the luminance coefficients yc of its primaries. Double precision: the
+- * reference the GLSL of the renderer is tested against. */
+-static inline void dvbridge_trim_apply(const struct dvbridge_trim *t, const double yc[3], bool chroma,
+-                                       const double in[3], double out[3])
+-{
+-    const double y3 = (double)t->target_nits, lo = (double)t->range_lo, w = (double)t->range_hi - lo;
+-    double f[3];
+-    for (int i = 0; i < 3; ++i) {
+-        const double q = dvbridge_trim_nits_to_pq(in[i] * y3);
+-        double v = (q - lo) / w * (double)t->gain + (double)t->offset;
+-        v = v < 0 ? 0 : v > (1.0 - lo) / w ? (1.0 - lo) / w : v;
+-        f[i] = dvbridge_trim_pq_to_nits(lo + w * pow(v, (double)t->power)) / y3;
+-    }
+-    const double y = yc[0] * f[0] + yc[1] * f[1] + yc[2] * f[2];
+-    for (int i = 0; i < 3; ++i)
+-        /* a component or a luminance of 0 stays 0: (0/0)^SG and 0^-SG are not numbers a pixel has
+-            */
+-        out[i] = chroma && f[i] > 0 && y > 0
+-                     ? f[i] * pow((1.0 + (double)t->chroma) * f[i] / y, (double)t->saturation)
+-                     : f[i];
+-}
+-
+ /* The rows of the matrix that takes linear RGB of primaries a (CIE 1931 xy of red, green, blue,
+    white) to
+  * XYZ, as SMPTE RP 177 derives it; row 1 is the luminance coefficients. false: primaries that are
+@@ -370,7 +372,26 @@ static inline void dvbridge_trim_mul(const double a[9], const double b[9], doubl
+  *  */
+ struct dvbridge_trim_space {
+     double to_display[9], from_display[9], luma[3];
++    /* Hades: the display's RGB into the LMS of IPT-PQ (dvbridge_trim_lms()), and back */
++    double to_lms[9], from_lms[9];
+ };
++
++/* Hades: the matrix from linear RGB, whose matrix to XYZ is d, to the LMS that IPT-PQ takes: the cone
++ * responses of Hunt, Pointer and Estevez for a D65 white, with 2 % of each of the other two in every
++ * one of them; each row over its sum, so that a grey of the display is the same number three times. */
++static inline void dvbridge_trim_lms(const double d[9], double m[9])
++{
++    static const double hpe[9] = {0.4002, 0.7075, -0.0807, -0.2280, 1.1500, 0.0612, 0, 0, 0.9184};
++    static const double mix[9] = {0.96, 0.02, 0.02, 0.02, 0.96, 0.02, 0.02, 0.02, 0.96};
++    double a[9];
++    dvbridge_trim_mul(mix, hpe, a);
++    dvbridge_trim_mul(a, d, m);
++    for (int r = 0; r < 3; ++r) {
++        const double sum = m[3 * r] + m[3 * r + 1] + m[3 * r + 2];
++        for (int c = 0; c < 3; ++c)
++            m[3 * r + c] /= sum;
++    }
++}
+ static inline bool dvbridge_trim_space(const float container_xy[8], const float display_xy[8],
+                                        struct dvbridge_trim_space *s)
+ {
+@@ -380,22 +401,109 @@ static inline bool dvbridge_trim_space(const float container_xy[8], const float
+         return false;
+     dvbridge_trim_mul(di, c, s->to_display);
+     dvbridge_trim_inverse(s->to_display, s->from_display);
++    dvbridge_trim_lms(d, s->to_lms);
++    if (!dvbridge_trim_inverse(s->to_lms, s->from_lms))
++        return false;
+     s->luma[0] = d[3];
+     s->luma[1] = d[4];
+     s->luma[2] = d[5];
+     return true;
+ }
+ 
++/* Hades: how the pass draws chroma weight and saturation gain, by the output (see the top) */
++enum dvbridge_trim_color {
++    DVBRIDGE_TRIM_COLOR_NONE = 0, /* HDR10: neither */
++    DVBRIDGE_TRIM_COLOR_B3 = 1,   /* Low-Latency: both in (9), as Annex B.3 writes it */
++    DVBRIDGE_TRIM_COLOR_IPT = 2,  /* SDR: chroma weight as (10), saturation gain as (9) */
++};
++static inline enum dvbridge_trim_color dvbridge_trim_color_of(float sdr_power, bool low_latency)
++{
++    return sdr_power > 0.0f ? DVBRIDGE_TRIM_COLOR_IPT
++           : low_latency    ? DVBRIDGE_TRIM_COLOR_B3
++                            : DVBRIDGE_TRIM_COLOR_NONE;
++}
++
++/* Hades: (10) on linear RGB of the display over y3, in place. IPT is LMS' = I + (a sum of P and T), so a
++ * move of I alone is the same number added to the three LMS', and a change of saturation alone is
++ * their distance to I. */
++static inline void dvbridge_trim_chroma_weight(const struct dvbridge_trim_space *s, double y3,
++                                               double cw, double f[3])
++{
++    double k[3];
++    for (int r = 0; r < 3; ++r)
++        k[r] = dvbridge_trim_nits_to_pq(
++            y3 * (s->to_lms[3 * r] * f[0] + s->to_lms[3 * r + 1] * f[1] + s->to_lms[3 * r + 2] * f[2]));
++    const double i = 0.4 * k[0] + 0.4 * k[1] + 0.2 * k[2];
++    const double p = 4.455 * k[0] - 4.851 * k[1] + 0.396 * k[2];
++    const double q = 0.8056 * k[0] + 0.3572 * k[1] - 1.1628 * k[2];
++    double i1 = i + cw * sqrt(p * p + q * q), m = 1.0, lo = 0.0;
++    i1 = i1 < 0 ? 0 : i1 > 1 ? 1 : i1;
++    const double grey = dvbridge_trim_pq_to_nits(i1) / y3;
++    for (int n = 0; n < 4; ++n) {
++        double l[3];
++        for (int r = 0; r < 3; ++r)
++            l[r] = dvbridge_trim_pq_to_nits(i1 + m * (k[r] - i)) / y3;
++        for (int r = 0; r < 3; ++r)
++            f[r] = s->from_lms[3 * r] * l[0] + s->from_lms[3 * r + 1] * l[1] + s->from_lms[3 * r + 2] * l[2];
++        lo = f[0] < f[1] ? f[0] : f[1];
++        lo = lo < f[2] ? lo : f[2];
++        if (!(lo < 0))
++            break;
++        if (n < 3)
++            m *= grey / (grey - lo);
++    }
++    const double back = lo < 0 ? grey / (grey - lo) : 1.0;
++    double hi = 1.0;
++    for (int r = 0; r < 3; ++r) {
++        f[r] = grey + (f[r] - grey) * back;
++        f[r] = f[r] < 0 ? 0 : f[r];
++        hi = f[r] > hi ? f[r] : hi;
++    }
++    for (int r = 0; r < 3; ++r)
++        f[r] /= hi;
++}
++
++/* The pass on a pixel in linear light, normalised so that 1 is the target's peak (E / y3), in the RGB of the
++ * display (s): S, O and P on the PQ of each component (E in cd/m2), (1) or (1'), then chroma weight and
++ * saturation gain as the output takes them (color). Double precision: the reference the GLSL of the
++ * renderer is tested against. */
++static inline void dvbridge_trim_apply(const struct dvbridge_trim *t, const struct dvbridge_trim_space *s,
++                                       enum dvbridge_trim_color color, const double in[3], double out[3])
++{
++    const double y3 = (double)t->target_nits, lo = (double)t->range_lo, w = (double)t->range_hi - lo;
++    double f[3];
++    for (int i = 0; i < 3; ++i) {
++        const double q = dvbridge_trim_nits_to_pq(in[i] * y3);
++        double v = (q - lo) / w * (double)t->gain + (double)t->offset;
++        v = v < 0 ? 0 : v > (1.0 - lo) / w ? (1.0 - lo) / w : v;
++        f[i] = dvbridge_trim_pq_to_nits(lo + w * pow(v, (double)t->power)) / y3;
++    }
++    if (color == DVBRIDGE_TRIM_COLOR_IPT && t->chroma != 0.0f)
++        dvbridge_trim_chroma_weight(s, y3, (double)t->chroma, f);
++    const double w9 = color == DVBRIDGE_TRIM_COLOR_B3 ? 1.0 + (double)t->chroma : 1.0;
++    const double y = s->luma[0] * f[0] + s->luma[1] * f[1] + s->luma[2] * f[2];
++    for (int i = 0; i < 3; ++i)
++        /* a component or a luminance of 0 stays 0: (0/0)^SG and 0^-SG are not numbers a pixel has
++            */
++        out[i] = color != DVBRIDGE_TRIM_COLOR_NONE && f[i] > 0 && y > 0
++                     ? f[i] * pow(w9 * f[i] / y, (double)t->saturation)
++                     : f[i];
++}
++
+ /* GLSL of the pass, as a body of a libplacebo custom shader over the signal in color.rgb (encoded: PQ, or for an SDR
+  * output the power law of its EOTF). Variables, all dynamic (dvbridge_trim_variables_of()): vec4 dvbridge_trim_a =
+  * (S, O, P, 1 / y3 with y3 in cd/m2), vec4 dvbridge_trim_b = (CW, SG, the power of an SDR output's EOTF or 0 for PQ,
+- * 1 where CW and SG act or else 0), vec2 dvbridge_trim_c = the range of PQ that S, O and P act over (range_lo,
+- * range_hi), vec3 dvbridge_trim_luma, and the rows of the two matrices, vec3 dvbridge_trim_to0..2 (the container's
+- * linear RGB into the display's) and dvbridge_trim_from0..2 (back). CW and SG act on an SDR or a Low-Latency output,
+- * not on an HDR10 one. The pixel comes out held within [0, 1] (the peak of the display: what a gain or a saturation
+- * gain can push above it is clipped there, as the display clamp that follows does for everything else); a component
+- * is taken to PQ within PQ's range, 0 to 10000 cd/m2, as dvbridge_trim_nits_to_pq() takes it. */
+-#define DVBRIDGE_TRIM_VARIABLES 10
++ * the enum dvbridge_trim_color of the output), vec2 dvbridge_trim_c = the range of PQ that S, O and P act over
++ * (range_lo, range_hi), vec3 dvbridge_trim_luma, and the rows of the matrices, vec3 dvbridge_trim_to0..2 (the
++ * container's linear RGB into the display's), dvbridge_trim_from0..2 (back), dvbridge_trim_lms0..2 (the display's
++ * linear RGB into the LMS of IPT-PQ) and dvbridge_trim_rgb0..2 (back). CW and SG act on an SDR or a Low-Latency
++ * output, not on an HDR10 one. The way back from a moved L'M'S' is written as its change from the one that came
++ * (c4 = c2 - c1 * c3): through PQ and back whole, the 32 bits of the GPU lose up to 4e-4 of the peak, which a dark
++ * component beside two bright ones shows as tens of 12-bit codes. The pixel comes out held within [0, 1] (the peak
++ * of the display: what a gain or a saturation gain can push above it is clipped there, as the display clamp that
++ * follows does for everything else); a component is taken to PQ within PQ's range, 0 to 10000 cd/m2, as
++ * dvbridge_trim_nits_to_pq() takes it. */
++#define DVBRIDGE_TRIM_VARIABLES 16
+ #define DVBRIDGE_TRIM_GLSL \
+     "{\n" \
+     "    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;\n" \
+@@ -416,10 +524,41 @@ static inline bool dvbridge_trim_space(const float container_xy[8], const float
+     "    q = clamp(lo + w * pow(u, vec3(dvbridge_trim_a.z)), 0.0, 1.0);\n" \
+     "    vec3 p2 = pow(q, vec3(1.0 / m2));\n" \
+     "    vec3 f = pow(max(p2 - c1, 0.0) / (c2 - c3 * p2), vec3(1.0 / m1)) * (10000.0 * dvbridge_trim_a.w);\n" \
++    "    bool ipt = dvbridge_trim_b.w > 1.5;\n" \
++    "    if (ipt && dvbridge_trim_b.x != 0.0) {\n" \
++    "        const float c4 = 3.22998046875;\n" \
++    "        float nits = 1.0 / (10000.0 * dvbridge_trim_a.w);\n" \
++    "        vec3 l = vec3(dot(dvbridge_trim_lms0, f), dot(dvbridge_trim_lms1, f), dot(dvbridge_trim_lms2, f));\n" \
++    "        vec3 yl = pow(clamp(l * nits, 0.0, 1.0), vec3(m1)), num = c1 + c2 * yl;\n" \
++    "        vec3 k = pow(num / (1.0 + c3 * yl), vec3(m2));\n" \
++    "        float i0 = dot(vec3(0.4, 0.4, 0.2), k);\n" \
++    "        vec3 d = k - i0;\n" \
++    "        vec2 pt = vec2(dot(vec3(4.455, -4.851, 0.396), d), dot(vec3(0.8056, 0.3572, -1.1628), d));\n" \
++    "        float i1 = clamp(i0 + dvbridge_trim_b.x * length(pt), 0.0, 1.0);\n" \
++    "        float p3 = pow(i1, 1.0 / m2);\n" \
++    "        float grey = pow(max(p3 - c1, 0.0) / (c2 - c3 * p3), 1.0 / m1) / nits;\n" \
++    "        float low = 0.0, m = 1.0;\n" \
++    "        for (int n = 0; n < 4; n++) {\n" \
++    "            vec3 x = log(max(1.0 + (i1 - i0 + (m - 1.0) * d) / k, 1e-6)) / m2;\n" \
++    "            x *= num * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x / 24.0)));\n" \
++    "            l = pow(max(yl * c4 + x, 0.0) / (c4 - c3 * x), vec3(1.0 / m1)) / nits;\n" \
++    "            f = vec3(dot(dvbridge_trim_rgb0, l), dot(dvbridge_trim_rgb1, l), dot(dvbridge_trim_rgb2, l));\n" \
++    "            low = min(f.r, min(f.g, f.b));\n" \
++    "            if (low >= 0.0)\n" \
++    "                break;\n" \
++    "            if (n < 3)\n" \
++    "                m *= grey / (grey - low);\n" \
++    "        }\n" \
++    "        if (low < 0.0)\n" \
++    "            f = grey + (f - grey) * (grey / (grey - low));\n" \
++    "        f = max(f, 0.0);\n" \
++    "        f /= max(1.0, max(f.r, max(f.g, f.b)));\n" \
++    "    }\n" \
+     "    float y = dot(dvbridge_trim_luma, f);\n" \
++    "    float w9 = ipt ? 1.0 : 1.0 + dvbridge_trim_b.x;\n" \
+     "    vec3 g = f;\n" \
+     "    if (dvbridge_trim_b.w > 0.0 && y > 0.0)\n" \
+-    "        g = mix(f, f * pow((1.0 + dvbridge_trim_b.x) * f / y, vec3(dvbridge_trim_b.y)), greaterThan(f, vec3(0.0)));\n" \
++    "        g = mix(f, f * pow(w9 * f / y, vec3(dvbridge_trim_b.y)), greaterThan(f, vec3(0.0)));\n" \
+     "    lin = clamp(vec3(dot(dvbridge_trim_from0, g), dot(dvbridge_trim_from1, g), dot(dvbridge_trim_from2, g)), 0.0, 1.0);\n" \
+     "    if (pq) {\n" \
+     "        vec3 y2 = pow(lin * (1.0 / (10000.0 * dvbridge_trim_a.w)), vec3(m1));\n" \
+@@ -434,7 +573,7 @@ static inline bool dvbridge_trim_space(const float container_xy[8], const float
+  * shader and the tests to theirs. Chroma weight and saturation gain act on an SDR or a Low-Latency output, not on an
+  * HDR10 one: where the licensed decoder measured above changed its chroma tables for them. */
+ struct dvbridge_trim_variables {
+-    float a[4], b[4], c[2], luma[3], to[9], from[9]; /* the matrices by rows */
++    float a[4], b[4], c[2], luma[3], to[9], from[9], lms[9], rgb[9]; /* the matrices by rows */
+ };
+ static inline void dvbridge_trim_variables_of(const struct dvbridge_trim *t, const struct dvbridge_trim_space *s,
+                                               float sdr_power, bool low_latency,
+@@ -447,7 +586,7 @@ static inline void dvbridge_trim_variables_of(const struct dvbridge_trim *t, con
+     v->b[0] = t->chroma;
+     v->b[1] = t->saturation;
+     v->b[2] = sdr_power;
+-    v->b[3] = sdr_power > 0.0f || low_latency ? 1.0f : 0.0f;
++    v->b[3] = (float)dvbridge_trim_color_of(sdr_power, low_latency);
+     v->c[0] = t->range_lo;
+     v->c[1] = t->range_hi;
+     for (int i = 0; i < 3; ++i)
+@@ -455,6 +594,8 @@ static inline void dvbridge_trim_variables_of(const struct dvbridge_trim *t, con
+     for (int i = 0; i < 9; ++i) {
+         v->to[i] = (float)s->to_display[i];
+         v->from[i] = (float)s->from_display[i];
++        v->lms[i] = (float)s->to_lms[i];
++        v->rgb[i] = (float)s->from_lms[i];
+     }
+ }
+ 
