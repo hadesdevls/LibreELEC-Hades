@@ -128,7 +128,7 @@ export function answers(l = 0) {
   // (a projector of JVC that is on, asked for by somebody who looks: xbmc/network/hadesweb/WebProjector.cpp)
   const LEVELS = [['0', w('Low', 'Bajo')], ['2', w('Mid', 'Medio')], ['1', w('High', 'Alto')]], SWITCH = [['0', w('Off', 'Apagado')], ['1', w('On', 'Encendido')]];
   const MODES = [['01', 'Cinema'], ['03', 'Natural'], ['04', 'HDR10', 1], ['0B', 'Frame Adapt HDR'], ['14', 'HLG'], ['15', 'HDR10+'], ['17', 'Filmmaker Mode'], ['0C', 'User 1']];
-  const thing = (id, en, es, more) => ({id, n: w(en, es), ...more});
+  const thing = (id, en, es, more) => ({id, n: w(en, es), at: {mode: 'picture', gamma: 'picture', hdrlevel: 'picture', eshift: 'picture', latency: 'more', mask: 'lens', lenslock: 'aid', pattern: 'aid'}[id] ?? 'light', ...more});
   const ofIt = [thing('light', 'Light output', 'Potencia de la luz', {values: LEVELS}), thing('laser', 'Laser power, by number', 'Potencia del láser, por número', {least: 109, most: 219}),
     thing('dynamic', 'Dynamic light control', 'Control dinámico de la luz', {values: [['0', w('Off', 'Apagado')], ['1', w('Low', 'Bajo')], ['3', w('Balanced', 'Equilibrado')], ['2', w('High', 'Alto')]]}),
     thing('black', 'Deep Black', 'Negro profundo', {values: SWITCH, sw: ['0', '1']}), thing('gamma', 'Gamma', 'Gamma', {values: [['00', '2.2'], ['08', '2.4'], ['15', 'HDR (auto)'], ['04', 'Custom 1']]}),

@@ -2,8 +2,8 @@
 // Copyright (C) 2026-present Hades
 //
 // The projector's own controls: its light, its picture, its lens, what goes with each kind of film, and its power. What
-// it has, how each thing is called and what it can be come from the player (WebProjector.cpp), which has it from the
-// projector itself and from the manual of its maker: nothing here knows any model.
+// it has, how each thing is called, where it goes and what it can be come from the player (WebProjector.cpp), which has
+// it from the projector itself and from the manual of its maker: nothing here knows any model.
 import {el, set, fill, hide, button, sheet, shut, say, buzz} from './dom.js';
 import {order, pull} from './link.js';
 import {row, toggle, seg, slider, radios, radio, every, note, cap, num} from './kit.js';
@@ -14,9 +14,6 @@ import {advanced} from './look.js';
 import {plays} from './now.js';
 import {t} from './text.js';
 
-const LIGHT = ['light', 'laser', 'dynamic', 'aperture', 'black', 'clearblack'];
-// Of the picture, what is worth having in sight; and what only helps to place the lens
-const FIRST = ['mode', 'profile', 'gamma', 'temperature', 'hdrlevel', 'eshift'], AIDS = ['lenslock', 'pattern'], LENS = ['mask', 'anamorphic'];
 const ID = 'videoscreen.hadesprojector';
 
 const words = came => ({level: t('no.level'), busy: t('no.busy'), nothing: t('beam.none'), not: t('set.not'), late: ''})[came] ?? t('lost');
@@ -204,7 +201,7 @@ export function projector(shell) {
       hide(inside, !open);
       if (!open)
         return;
-      const may = now.may.filter(i => advanced.on() || LIGHT.includes(i.id) || i.id in one.extras);
+      const may = now.may.filter(i => advanced.on() || i.at === 'light' || i.id in one.extras);
       fill(inside, may.map(i => [i.id, i.values]), () => {
         const set1 = (item, value) => order('projectorkind', [`${kind.id}.${item.id}`, value]).then(came => {
           rest = 0;
@@ -239,7 +236,7 @@ export function projector(shell) {
   function paint() {
     if (!now)
       return;
-    const on = now.power === 'on', of = ids => now.items.filter(i => ids.includes(i.id));
+    const on = now.power === 'on', of = place => now.items.filter(i => i.at === place);
     const at = (name, value) => value && el('div', {}, el('dt', {text: name}), el('dd', {text: value, dir: 'auto'}));
     const off = on && now.in.w ? changed(now.in, now.out) : [];
     fill(facts, [now.state, now.model, now.hours, now.in, off], () => [at(t('beam.is'), now.state), at(t('beam.hours'), now.hours !== undefined
@@ -250,15 +247,15 @@ export function projector(shell) {
       !now.allowed && note(t('beam.address'), ' ', toIt()),
       now.allowed && now.problem && note(t('beam.silent'), ' ', toIt()),
       now.allowed && now.reading && !now.items.length && el('p', {class: 'soft', role: 'status'}, el('span', {class: 'spin'}), t('beam.asking'))]);
-    show(light, of(LIGHT));
-    show(first, of(FIRST));
-    const others = now.items.filter(i => ![...LIGHT, ...FIRST, ...AIDS, ...LENS].includes(i.id));
+    show(light, of('light'));
+    show(first, of('picture'));
+    const others = of('more');
     show(deep, advanced.on() ? others : []);
     set(more, {'aria-expanded': String(advanced.on())});
     set(more.lastChild, {text: advanced.on() ? t('advanced.less') : t('advanced')});
     hide(more, !others.length);
-    show(lens, of(LENS));
-    show(aids, now.lens > 0 ? of(AIDS) : []);
+    show(lens, of('lens'));
+    show(aids, now.lens > 0 ? of('aid') : []);
     fill(memories, now.memories, () => now.memories.map((name, i) => button({name, class: 'btn', 'aria-label': t('beam.memory', {name}),
       run: () => ask('projectordo', 'memory', String(i + 1))})));
     hide(hand, now.lens < 0);

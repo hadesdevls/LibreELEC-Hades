@@ -118,6 +118,27 @@ int main()
       all = all && ModeNameOf(model == MODEL::EPSON ? Brand::EPSON : Brand::JVC, mode.code) != nullptr;
   Check(all, "each of them is one that the settings and the session know");
 
+  // ---- where each control is, at the TV and in a page: those of the light together, and in sight what most people look for
+  std::string places[5];
+  for (size_t i = 0; i < SETTABLE; ++i)
+    places[static_cast<size_t>(PartOf(static_cast<Item>(i)))] += std::string(" ") + ITEM_IDS[i];
+  Check(places[0] == " light laser dynamic aperture black clearblack" &&
+            places[1] == " mode gamma temperature profile hdrlevel eshift" && places[3] == " mask anamorphic" &&
+            places[4] == " lenslock pattern" && places[2].find(" motion") != std::string::npos,
+        "each control has its place");
+  bool film = true;
+  for (size_t i = 0; i < SETTABLE; ++i)
+    if (const auto item = static_cast<Item>(i); PartOf(item) == Part::LENS || PartOf(item) == Part::AID)
+      film = film && !OfAFilm(item);
+  Check(film, "and what is of the lens goes with no kind of film");
+  std::string switches;
+  for (size_t i = 0; i < SETTABLE; ++i)
+    if (const Row* row = RowOf(static_cast<Item>(i), MODEL::NZ800); row && IsSwitch(*row))
+      switches += std::string(" ") + ITEM_IDS[i];
+  Check(switches == " black optimizer eshift latency mask lenslock pattern", "an NZ800 has these switches (" + switches + ")");
+  Check(NumberText(Brand::JVC, 200) == "00C8" && NumberText(Brand::EPSON, 200) == "200" && NumberOf(Brand::JVC, "00C8") == 200,
+        "a number as each brand writes it");
+
   // ---- what goes with each kind of film
   const std::string text = "sdr.light=0 hdr10.light=1 hdr10.dynamic=3 dv.gamma=15";
   KindExtras kinds = ReadKinds(text);
