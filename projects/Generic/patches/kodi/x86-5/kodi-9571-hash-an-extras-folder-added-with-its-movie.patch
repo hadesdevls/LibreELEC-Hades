@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 27 Oct 2026 20:34:26 +0000
+Subject: [PATCH] [VideoInfoScanner] Hash an extras folder added with its
+ movie.
+
+The extras of a movie folder being scanned were added without their
+folder's hash, which only the look at an unchanged folder's extras
+stored. The next scan to find the movie folder unchanged added its
+extras folders again for nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 51c2e4f025ddd43711ee755f997ba037e3bba408)
+---
+ xbmc/video/VideoInfoScanner.cpp          |  1 +
+ xbmc/video/VideoInfoScannerExtras.cpp    | 28 +++++++++++++++++-------
+ xbmc/video/VideoInfoScannerExtras.h      |  7 ++++++
+ xbmc/video/test/TestVideoInfoScanner.cpp | 15 +++++++++++++
+ 4 files changed, 43 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index b0491ae7a408df024aa8258e8c043c050cef578d..6b6c5b7ae3829dafe6a26daa72c308369723f0ee 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -865,6 +865,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       }
+ 
+       m_extras.AddVideoExtras(dbId, extrasFolder);
++      m_extras.SetVideoExtrasHash(extrasFolder);
+       CLog::Log(LOGDEBUG, "VideoInfoScanner: Finished adding video extras from dir {}",
+                 CURL::GetRedacted(extrasFolder));
+     }
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index eeef28909ec6e2238017101a4931ae210d90bf3c..c063e031c86c1a12a6e077dc54073bb7768ff5d6 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -109,6 +109,19 @@ bool GetExportedAsset(CVideoDatabase& db,
+   return loader && loader->Load(tag, false) == CInfoScanner::InfoType::FULL && IsExportedAsset(tag);
+ }
+ 
++//! The hash of the extras in a folder and in the folders below it, rather than of the folder's time
++//! or listing, as a file added or removed in a folder below changes neither
++std::string HashVideoExtras(const std::string& folder)
++{
++  CFileItemList items;
++  UTILS::EnumerateVideoExtras(folder, [&items](const std::shared_ptr<CFileItem>& item)
++                              { items.Add(item); });
++  items.Sort(SortBy::FILE, SortOrder::ASCENDING, SortAttributeNone);
++  std::string hash;
++  UTILS::GetPathHash(items, hash);
++  return hash;
++}
++
+ //! Whether a movie already has an extra on a bluray, either the whole disc or one of its playlists
+ bool HasExtraOnDisc(CVideoDatabase& db, const std::string& disc, int dbId)
+ {
+@@ -336,14 +349,7 @@ bool CVideoInfoScannerExtras::AddVideoExtrasBesideDisc(const std::string& discFo
+     if (m_database.GetScraperForPath(folder, settings, foundDirectly) && foundDirectly)
+       continue;
+ 
+-    // The extras are hashed, rather than the folder's time or listing, as a file added or removed
+-    // in a folder below changes neither
+-    CFileItemList items;
+-    UTILS::EnumerateVideoExtras(folder, [&items](const std::shared_ptr<CFileItem>& item)
+-                                { items.Add(item); });
+-    items.Sort(SortBy::FILE, SortOrder::ASCENDING, SortAttributeNone);
+-    std::string hash;
+-    UTILS::GetPathHash(items, hash);
++    const std::string hash{HashVideoExtras(folder)};
+     if (std::string dbHash; !rescan && !hash.empty() && m_database.GetPathHash(folder, dbHash) &&
+                             StringUtils::EqualsNoCase(hash, dbHash))
+       continue;
+@@ -371,6 +377,12 @@ bool CVideoInfoScannerExtras::AddVideoExtrasBesideDisc(const std::string& discFo
+   return added;
+ }
+ 
++void CVideoInfoScannerExtras::SetVideoExtrasHash(const std::string& folder)
++{
++  if (const std::string hash{HashVideoExtras(folder)}; !hash.empty())
++    m_database.SetPathHash(folder, hash);
++}
++
+ std::vector<std::string> CVideoInfoScannerExtras::GetKnownFolders(CVideoDatabase& db,
+                                                                   const std::string& folder)
+ {
+diff --git a/xbmc/video/VideoInfoScannerExtras.h b/xbmc/video/VideoInfoScannerExtras.h
+index c4d162439eac4ebc439823e3ed8dd3a6309cd6c6..5604a5e8b7c4484bab6eae9b24e1caa90e966469 100644
+--- a/xbmc/video/VideoInfoScannerExtras.h
++++ b/xbmc/video/VideoInfoScannerExtras.h
+@@ -67,6 +67,13 @@ public:
+                                 bool discChanged,
+                                 bool rescan = false);
+ 
++  /*!
++   \brief Record the extras of an extras folder as added, so that it is looked at again only once
++   they change.
++   \param folder the extras folder
++   */
++  void SetVideoExtrasHash(const std::string& folder);
++
+   /*!
+    \brief The folders below a folder the library knows of. The extras of a disc are known only
+    by the paths of its playlists (bluray://), which are taken as the folder holding the disc.
+diff --git a/xbmc/video/test/TestVideoInfoScanner.cpp b/xbmc/video/test/TestVideoInfoScanner.cpp
+index 16e6d00ca63f628781b18ab6c4619ed414a0f6b2..5d9ee3282387835348e56a26806328cacefb03ac 100644
+--- a/xbmc/video/test/TestVideoInfoScanner.cpp
++++ b/xbmc/video/test/TestVideoInfoScanner.cpp
+@@ -1663,6 +1663,21 @@ TEST_F(TestVideoInfoScanner, AMovieFolderGetsItsExtras)
+   EXPECT_EQ(1, CountExtras());
+ }
+ 
++// The extras folder is recorded as added with the movie, so the next scan doesn't add it again
++TEST_F(TestVideoInfoScanner, AnExtrasFolderAddedWithItsMovieIsHashed)
++{
++  const std::string folder{Folder(m_root, "Film (2010)")};
++  FolderMovie(folder, "Film (2010).mkv");
++  const std::string extras{Folder(folder, "Extras")};
++  File(extras, "Trailer.mkv");
++
++  Scan();
++
++  std::string hash;
++  EXPECT_TRUE(m_db.GetPathHash(extras, hash));
++  EXPECT_FALSE(hash.empty());
++}
++
+ TEST_F(TestVideoInfoScanner, AVideoAddedBesideTheExtrasOfABonusDiscIsAdded)
+ {
+   VideoAddedBesideABonusDisc(false);
