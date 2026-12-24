@@ -1,0 +1,1196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:06:43 +0000
+Subject: [PATCH] [Hades][Web] Let the channel carry data, files and lines of a
+ key
+
+The answer to an order can be data of up to 4 MB, that a phone asks for
+a packet at a time (MORE), and a phone can send a small file before the
+order that takes it (UPLOAD). Both are inside the same sealed boxes.
+
+Actions.h: a key for home automation. It is not a phone: it signs one
+line with HMAC-SHA-256, that counts once and only within a minute of its
+time, and does only what was ticked for it, out of a closed list.
+
+Orders.h has the rest of what a page may ask for, and Windows.h which
+permission each needs. An order with a value out of its range is refused
+whole. A question that only the TV may answer stops the orders of every
+phone while it is open.
+
+Phones.h: two phones of the same make get a number after the name, and
+the last use of each is known at once, and written once an hour.
+---
+ xbmc/network/hadesweb/Actions.h      | 113 +++++++++++++
+ xbmc/network/hadesweb/CMakeLists.txt |   3 +-
+ xbmc/network/hadesweb/Channel.cpp    | 131 +++++++++++++--
+ xbmc/network/hadesweb/Channel.h      |  27 ++-
+ xbmc/network/hadesweb/HadesWeb.cpp   |   3 +-
+ xbmc/network/hadesweb/InputLevel.h   |  12 ++
+ xbmc/network/hadesweb/Orders.h       | 242 ++++++++++++++++++++++++++-
+ xbmc/network/hadesweb/Phones.cpp     | 139 ++++++++++-----
+ xbmc/network/hadesweb/Phones.h       |  28 +++-
+ xbmc/network/hadesweb/Service.cpp    |   2 +
+ xbmc/network/hadesweb/Windows.h      |   4 +
+ 11 files changed, 639 insertions(+), 65 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/Actions.h
+
+diff --git a/xbmc/network/hadesweb/Actions.h b/xbmc/network/hadesweb/Actions.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7402c74c669a0dc9177122ad383f12979dc3241c
+--- /dev/null
++++ b/xbmc/network/hadesweb/Actions.h
+@@ -0,0 +1,113 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++
++#pragma once
++
++#include "Orders.h"
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: the keys for home automation ("Hades in your browser"). Who has one may do a few things that were
++ *        chosen when it was made, and nothing else: it sees nothing, and has no session. Whoever makes no key has none.
++ *
++ * What is sent to /a of the page is a line of text:
++ *
++ *   <key> <time> <word> <action> <HMAC-SHA256 of all before the last space, with the secret of the key, in hex>
++ *
++ * the time in seconds since 1970, and a word of letters and digits that is another one each time. A line counts once,
++ * and only within a minute of its time: one that somebody saw in the network does nothing again. What is asked for is
++ * seen there; the secret is not.
++ */
++namespace HADESWEB
++{
++
++struct Action
++{
++  std::string_view name;
++  Op op;
++  int32_t number{0};
++};
++
++//! For Op::PLAY_PAUSE, in Order::number: only one way of the two
++inline constexpr int32_t ONLY_PAUSE = 1;
++inline constexpr int32_t ONLY_PLAY = 2;
++
++//! What a remote control does too (Level::REMOTE), and "moment-<n>", one of the moments that were made (Op::MOMENT)
++inline constexpr std::array ACTIONS{
++    Action{"play", Op::PLAY_PAUSE, ONLY_PLAY}, Action{"pause", Op::PLAY_PAUSE, ONLY_PAUSE},
++    Action{"toggle", Op::PLAY_PAUSE},          Action{"stop", Op::STOP},
++    Action{"home", Op::HOME},                  Action{"mute", Op::MUTE},
++    Action{"louder", Op::VOLUME_BY, 5},        Action{"softer", Op::VOLUME_BY, -5},
++    Action{"suspend", Op::REST, 1},            Action{"off", Op::REST, 2},
++};
++inline constexpr std::string_view MOMENT_ACTION = "moment-";
++
++inline std::optional<Action> FindAction(std::string_view name)
++{
++  if (name.starts_with(MOMENT_ACTION))
++  {
++    const std::string_view digits = name.substr(MOMENT_ACTION.size());
++    int32_t n = 0;
++    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), n);
++    if (error != std::errc() || end != digits.data() + digits.size() || n < 1 || digits.front() == '0')
++      return std::nullopt;
++    return Action{MOMENT_ACTION, Op::MOMENT, n};
++  }
++  const auto found = std::ranges::find(ACTIONS, name, &Action::name);
++  return found == ACTIONS.end() ? std::nullopt : std::optional(*found);
++}
++
++//! A line as it came, in its parts; signed: all before the last space
++struct Line
++{
++  std::string_view key;
++  int64_t time{0};
++  std::string_view word;
++  std::string_view action;
++  std::string_view mac;
++  std::string_view of; //!< what the mac is of
++};
++
++inline std::optional<Line> ParseLine(std::string_view text)
++{
++  if (!text.empty() && text.back() == '\n')
++    text.remove_suffix(1);
++  if (text.size() > 256)
++    return std::nullopt;
++  std::array<std::string_view, 5> parts;
++  std::string_view rest = text;
++  for (size_t i = 0; i < parts.size(); ++i)
++  {
++    const size_t at = rest.find(' ');
++    if ((at == std::string_view::npos) != (i == parts.size() - 1))
++      return std::nullopt;
++    parts[i] = rest.substr(0, at);
++    if (parts[i].empty() || !std::ranges::all_of(parts[i], [](char c)
++                                                 { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; }))
++      return std::nullopt;
++    if (at != std::string_view::npos)
++      rest.remove_prefix(at + 1);
++  }
++  Line line{parts[0], 0, parts[2], parts[3], parts[4], text.substr(0, text.rfind(' '))};
++  const auto [end, error] = std::from_chars(parts[1].data(), parts[1].data() + parts[1].size(), line.time);
++  if (error != std::errc() || end != parts[1].data() + parts[1].size() || line.word.size() > 32 || line.mac.size() != 64)
++    return std::nullopt;
++  return line;
++}
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index 55c995fe4a1e6e08d65988df895fa443e0ab4025..6f92046e2e4ff03d34897ba383d6e96ba0db925b 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -4,7 +4,8 @@ set(SOURCES Channel.cpp
+             Phones.cpp
+             Service.cpp)
+ 
+-set(HEADERS Channel.h
++set(HEADERS Actions.h
++            Channel.h
+             HadesWeb.h
+             InputLevel.h
+             Noise.h
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+index 28d0e4201d6be82a4de3f44217b7be9cb49e12c5..ed61e62096ce003abe5543258abed6840bce4404 100644
+--- a/xbmc/network/hadesweb/Channel.cpp
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "Channel.h"
+ 
++#include "Actions.h"
++
+ #include <algorithm>
+ #include <utility>
+ 
+@@ -18,7 +20,7 @@ namespace
+ constexpr std::string_view PROLOGUE = "hades-web 1";
+ 
+ // with the porter
+-constexpr uint8_t CALL = 1, STREAM = 2, GONE = 3;
++constexpr uint8_t CALL = 1, STREAM = 2, GONE = 3, LINE = 4;
+ constexpr uint8_t REPLY = 1, PART = 2, END = 3;
+ // from a phone
+ constexpr uint8_t HELLO = 1, CODE = 2, NUMBER = 3, NAME = 4, ORDER = 5, LISTEN = 6;
+@@ -37,6 +39,9 @@ constexpr size_t MOST_MEETINGS = 4;
+ constexpr int MOST_WAITING = 4;
+ constexpr double HANDSHAKES_A_SECOND = 5.0;
+ constexpr double HANDSHAKES_AT_ONCE = 20.0;
++// of a line of a key for home automation: how far its time may be from Kodi's, and how many are remembered meanwhile
++constexpr int64_t LINE_SECONDS = 60;
++constexpr size_t MOST_LINES = 512;
+ 
+ template<typename T>
+ void Put(Bytes& out, T value)
+@@ -132,6 +137,8 @@ void CChannel::FromPorter(View packet, int64_t now)
+     Call(exchange, box, now);
+   else if (packet[0] == STREAM)
+     Stream(exchange, box, now);
++  else if (packet[0] == LINE)
++    Act(exchange, box, now);
+   else if (packet[0] == GONE)
+   {
+     for (const auto& session : m_sessions)
+@@ -168,6 +175,7 @@ void CChannel::End()
+   m_sessions.clear();
+   m_waiting.clear();
+   m_sections.clear();
++  m_lines.clear();
+ }
+ 
+ void CChannel::Call(uint32_t exchange, View box, int64_t now)
+@@ -386,54 +394,153 @@ void CChannel::Ordered(uint32_t exchange, View box, int64_t now)
+   if (session->stranger)
+     return Compare(*session, exchange, *message, now);
+ 
+-  const auto result = [&](Result r)
+-  {
+-    Answer(*session, exchange,
+-           AsView("j{\"re\":" + std::to_string(n) + ",\"result\":\"" + ResultName(r) + "\"}"));
+-  };
++  const auto result = [&](Result r) { AnswerWith(*session, exchange, n, r); };
+   if (message->size() == 1 && (*message)[0] == LEAVE)
+   {
+     result(Result::DONE);
+     return DropPhone(PhoneId(session->phone), "left");
+   }
+-  const auto order = ParseOrder(*message);
++  auto order = ParseOrder(*message);
+   if (!order)
+     return Refuse(exchange, Refusal::FORM);
+   const Phone* phone = m_phones.Find(session->phone);
+   if (!phone || !May(phone->level, order->op))
+     return result(Result::LEVEL);
++  if (order->op == Op::MORE)
++    return session->rest.empty() ? result(Result::NOTHING) : AnswerWithRest(*session, exchange, n);
++  if (order->op == Op::UPLOAD)
++  {
++    // (one file at a time, from its beginning: the first piece leaves the one before)
++    const auto at = static_cast<size_t>(order->number);
++    if (at == 0)
++      session->upload.clear();
++    if (at != session->upload.size() || at + order->file.size() > MOST_UPLOAD)
++      return result(Result::NOT_THAT);
++    session->upload.insert(session->upload.end(), order->file.begin(), order->file.end());
++    return result(Result::DONE);
++  }
+   if (session->waiting >= MOST_WAITING)
+     return result(Result::BUSY);
++  if (FindRule(static_cast<uint8_t>(order->op))->takes)
++    order->file = std::exchange(session->upload, {});
++  order->level = phone->level;
++  order->from = phone->id;
++  order->by = phone->name;
+   ++session->waiting;
+   const uint64_t ticket = ++m_ticket;
+   m_waiting[ticket] = {session->sid, exchange, n};
+   m_host.Carry(ticket, phone->level, *order);
+ }
+ 
+-void CChannel::Done(uint64_t ticket, Result result, View image)
++void CChannel::AnswerWith(Session& session, uint32_t exchange, uint64_t n, Result result)
++{
++  Answer(session, exchange, AsView("j{\"re\":" + std::to_string(n) + ",\"result\":\"" + ResultName(result) + "\"}"));
++}
++
++//! The next piece of what this phone asked for
++void CChannel::AnswerWithRest(Session& session, uint32_t exchange, uint64_t n)
++{
++  const size_t size = std::min(session.rest.size() - session.restAt, MOST_PACKET - 64);
++  const bool more = session.restAt + size < session.rest.size();
++  Bytes plain{'d'};
++  Put(plain, n);
++  plain.push_back(more ? 1 : 0);
++  const auto from = session.rest.begin() + static_cast<std::ptrdiff_t>(session.restAt);
++  plain.insert(plain.end(), from, from + static_cast<std::ptrdiff_t>(size));
++  session.restAt += size;
++  if (!more)
++  {
++    session.rest = Bytes();
++    session.restAt = 0;
++  }
++  Answer(session, exchange, plain);
++}
++
++void CChannel::Done(uint64_t ticket, Result result, Bytes&& given, What what)
+ {
+   const auto waiting = m_waiting.find(ticket);
+   if (waiting == m_waiting.end())
+     return;
+   const Waiting order = waiting->second;
+   m_waiting.erase(waiting);
++  if (order.line)
++    return AnswerLine(order.exchange, result);
+   Session* session = Find(order.sid);
+   if (!session)
+     return Refuse(order.exchange, Refusal::SESSION);
+   --session->waiting;
+-  if (result == Result::DONE && !image.empty() && image.size() <= MOST_PACKET - 64)
++  if (result == Result::DONE && what == What::DATA && given.size() <= MOST_DATA)
++  {
++    session->rest = std::move(given);
++    session->restAt = 0;
++    return AnswerWithRest(*session, order.exchange, order.n);
++  }
++  if (result == Result::DONE && !given.empty() && given.size() <= MOST_PACKET - 64)
+   {
+     Bytes plain{'i'};
+     Put(plain, order.n);
+-    plain.insert(plain.end(), image.begin(), image.end());
++    plain.insert(plain.end(), given.begin(), given.end());
+     return Answer(*session, order.exchange, plain);
+   }
+-  Answer(*session, order.exchange,
+-         AsView("j{\"re\":" + std::to_string(order.n) + ",\"result\":\"" + ResultName(result) + "\"}"));
++  AnswerWith(*session, order.exchange, order.n, result);
+ }
+ 
+ // ---------------------------------------------------------------------------------------------- what the phones are told
+ 
++// ---------------------------------------------------------------------------------------------- home automation
++
++void CChannel::AnswerLine(uint32_t exchange, Result result)
++{
++  Send(REPLY, exchange, AsView(std::string(ResultName(result)) + "\n"));
++}
++
++void CChannel::Act(uint32_t exchange, View box, int64_t now)
++{
++  const auto line = ParseLine({reinterpret_cast<const char*>(box.data()), box.size()});
++  const ActionKey* key = line ? m_phones.FindKey(line->key) : nullptr;
++  Key mac{}, theirs{};
++  // (one answer for all that is not of a key: it says nothing to who tries)
++  const auto no = [&] { return Send(REPLY, exchange, AsView("no\n")); };
++  if (!key || !Unhex(line->mac, theirs) || !CRYPTO::HmacSha256(key->secret, {AsView(line->of)}, mac) ||
++      !CRYPTO::Same(mac, theirs))
++    return no();
++  const int64_t time = m_host.Time();
++  if (time < CLOCK_IS_SET || line->time < time - LINE_SECONDS || line->time > time + LINE_SECONDS)
++    return Send(REPLY, exchange, AsView("clock\n"));
++  std::erase_if(m_lines, [now](const auto& one) { return one.second <= now; });
++  if (m_lines.contains(std::string(line->mac)))
++    return Send(REPLY, exchange, AsView("again\n"));
++  if (m_lines.size() >= MOST_LINES)
++    return AnswerLine(exchange, Result::BUSY);
++  m_lines[std::string(line->mac)] = now + 2 * LINE_SECONDS * 1000 + 1000;
++  const auto action = FindAction(line->action);
++  if (!action || std::ranges::find(key->may, line->action) == key->may.end())
++    return AnswerLine(exchange, Result::LEVEL);
++  Order order;
++  order.op = action->op;
++  order.number = action->number;
++  // (a moment was chosen, with what is in it, by who made the key)
++  order.level = action->op == Op::MOMENT ? Level::PICTURE : Level::REMOTE;
++  order.by = key->name;
++  const uint64_t ticket = ++m_ticket;
++  m_waiting[ticket] = {{}, exchange, 0, true};
++  m_host.Carry(ticket, order.level, order);
++}
++
++bool CChannel::AddKey(const ActionKey& key)
++{
++  if (!m_phones.AddKey(key))
++    return false;
++  m_host.PhonesChanged();
++  return true;
++}
++
++void CChannel::RemoveKey(const std::string& id)
++{
++  if (m_phones.RemoveKey(id))
++    m_host.PhonesChanged();
++}
++
+ void CChannel::Stream(uint32_t exchange, View box, int64_t now)
+ {
+   Bytes plain;
+diff --git a/xbmc/network/hadesweb/Channel.h b/xbmc/network/hadesweb/Channel.h
+index 8470541fc111dacfe974731e9fc3d2f447f5092a..d7abd3259c40779c1455ada55fadde57425e8194 100644
+--- a/xbmc/network/hadesweb/Channel.h
++++ b/xbmc/network/hadesweb/Channel.h
+@@ -42,7 +42,7 @@
+  *   2 CODE    first message of Noise XXpsk0                      answer 18: sid, second message
+  *   3 NUMBER  first message of Noise XX                          answer 18: sid, second message
+  *   4 NAME    sid, third message, with the name of the phone     answer 21 (below): 'c' and a commitment (32)
+- *   5 ORDER   sid, n (8), sealed                                 answer 21: n (8), sealed
++ *   5 ORDER   sid, n (8), sealed                                 answer 21: n (8), sealed (below)
+  *   6 LISTEN  sid, n (8), sealed, empty (a STREAM)               parts: length (4), n (8), sealed
+  *   any of them, where it is not taken: 31 and why (Refusal), which nobody signs: the phone only tells it
+  *
+@@ -50,6 +50,12 @@
+  * its additional data. The n of a phone only goes up; those of Kodi start at 0 in LISTEN and at 2^56 in the answers, one
+  * by one. What a phone seals is its length (2) and itself, filled up with zeros to a multiple of 64: a key and a letter
+  * look the same from outside.
++ *
++ * What Kodi seals for an order is 'j' and what came of it, in JSON; or 'i', the n of the order (8) and a picture; or
++ * 'd', the n of the order (8), whether there is more (1) and data. What does not go in one packet is asked for with
++ * MORE. A file of the phone comes before the order that takes it, in pieces (UPLOAD).
++ *
++ * Besides, a line of who has a key for home automation (Actions.h), and a line back: "done", or why not.
+  */
+ namespace HADESWEB
+ {
+@@ -133,11 +139,19 @@ public:
+   void Flush(int64_t now);
+   bool Listened() const;
+ 
+-  void Done(uint64_t ticket, Result result, View image = {});
++  enum class What
++  {
++    PICTURE,
++    DATA, //!< of any size up to MOST_DATA
++  };
++  static constexpr size_t MOST_DATA = 4 * 1024 * 1024;
++  void Done(uint64_t ticket, Result result, Bytes&& given = {}, What what = What::PICTURE);
+ 
+   void Remove(const PhoneId& id);
+   void SetLevel(const PhoneId& id, Level level);
+   void SetName(const PhoneId& id, std::string_view name);
++  bool AddKey(const ActionKey& key);
++  void RemoveKey(const std::string& id);
+ 
+ private:
+   static constexpr uint32_t NO_EXCHANGE = 0;
+@@ -156,6 +170,9 @@ private:
+     int waiting{0}; //!< orders that are being carried out
+     std::map<std::string, uint64_t, std::less<>> told; //!< the revision of each section
+     std::string me;
++    Bytes rest; //!< of an answer that did not go in one packet, from restAt on
++    size_t restAt{0};
++    Bytes upload; //!< a file that came in pieces, for the order that takes it
+     // of a phone that asks to be let in
+     bool stranger{false};
+     Key ownNonce{};
+@@ -188,6 +205,7 @@ private:
+     SessionId sid{};
+     uint32_t exchange{0};
+     uint64_t n{0};
++    bool line{false}; //!< of a key for home automation, that has no session
+   };
+ 
+   void Call(uint32_t exchange, View box, int64_t now);
+@@ -197,11 +215,15 @@ private:
+   void Name(uint32_t exchange, View box, int64_t now);
+   void Ordered(uint32_t exchange, View box, int64_t now);
+   void Compare(Session& session, uint32_t exchange, View message, int64_t now);
++  void Act(uint32_t exchange, View line, int64_t now);
++  void AnswerLine(uint32_t exchange, Result result);
+ 
+   void Send(uint8_t kind, uint32_t exchange, View data);
+   void Refuse(uint32_t exchange, Refusal why);
+   bool Seal(Session& session, uint8_t type, uint8_t way, View plain, Bytes& box);
+   void Answer(Session& session, uint32_t exchange, View plain);
++  void AnswerWith(Session& session, uint32_t exchange, uint64_t n, Result result);
++  void AnswerWithRest(Session& session, uint32_t exchange, uint64_t n);
+   void Say(Session& session, std::string json, int64_t now);
+   void Update(Session& session, int64_t now);
+   Session* Opened(View box, uint8_t type, Bytes& plain, int64_t now);
+@@ -219,6 +241,7 @@ private:
+   std::optional<Window> m_window;
+   std::map<std::string, Section, std::less<>> m_sections;
+   std::map<uint64_t, Waiting> m_waiting;
++  std::map<std::string, int64_t> m_lines; //!< the last ones, by their mac: until when they could come again
+   uint64_t m_revision{0};
+   uint64_t m_ticket{0};
+   uint64_t m_serial{0};
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 7c2f78ab45c00a5641cd0f785840b59fba07c45d..e17beb6602dc934a90b848fec97ee41ee8ada9bf 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -517,7 +517,8 @@ void CHadesWeb::Look()
+ 
+ void CHadesWeb::Done(uint64_t ticket, Result result, Bytes&& image)
+ {
+-  m_service.Run([ticket, result, image = std::move(image)](CChannel& channel, int64_t) { channel.Done(ticket, result, image); });
++  m_service.Run([ticket, result, image = std::move(image)](CChannel& channel, int64_t) mutable
++                { channel.Done(ticket, result, std::move(image)); });
+ }
+ 
+ // ---------------------------------------------------------------------------------------------- orders
+diff --git a/xbmc/network/hadesweb/InputLevel.h b/xbmc/network/hadesweb/InputLevel.h
+index b2882f64086aa627b5770ed9f3eff284920299e4..18f021180890d8134a2fa414359f73b7da84d4d4 100644
+--- a/xbmc/network/hadesweb/InputLevel.h
++++ b/xbmc/network/hadesweb/InputLevel.h
+@@ -52,6 +52,17 @@ public:
+   };
+   static bool SystemAsks() { return m_asks > 0; }
+ 
++  //! A question that a phone asked for and that only who is at the TV answers, for as long as it lives
++  class CTvAsks
++  {
++  public:
++    CTvAsks() { ++m_tvAsks; }
++    ~CTvAsks() { --m_tvAsks; }
++    CTvAsks(const CTvAsks&) = delete;
++    CTvAsks& operator=(const CTvAsks&) = delete;
++  };
++  static bool TvAsks() { return m_tvAsks > 0; }
++
+   //! A window that an add-on made: whether that add-on came with the system
+   static void Made(int window, bool ofSystem)
+   {
+@@ -72,6 +83,7 @@ private:
+   inline static std::atomic<int> m_next{NOT_A_PHONE};
+   inline static std::atomic<int> m_last{NOT_A_PHONE};
+   inline static std::atomic<int> m_asks{0};
++  inline static std::atomic<int> m_tvAsks{0};
+   inline static std::mutex m_mutex;
+   inline static std::vector<int> m_windows;
+ };
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 0a3f8584b38e5c881685f3355f2908decac74975..c47ffd50955a5bb0ed785d0f048f7a5495c6710f 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -18,7 +18,8 @@
+ #include <string_view>
+ 
+ //! Hades: what a phone may ask of Kodi, and which phone may ask it. This list is all there is: an order is one byte
+-//! of it with a number or a text, never a path, an address or the name of a function.
++//! of it with a number, a text, or one of the names that Kodi itself told; never a path, an address or the name of a
++//! function. What a name may be, for the settings, is a list of its own (SettingsList.h).
+ namespace HADESWEB
+ {
+ 
+@@ -65,6 +66,92 @@ enum class Op : uint8_t
+   TYPED = 48, //!< what the text that the TV asks for is so far
+   TEXT_DONE = 49, //!< ... and it is whole
+   COVER = 64, //!< the picture of what plays
++  MORE = 65, //!< the rest of an answer that was too long for one packet (CChannel keeps it)
++  UPLOAD = 66, //!< a piece of a file, for the order that takes it (CChannel keeps it)
++
++  // the settings of the picture, the sound and the subtitles (SettingsList.h)
++  SETTINGS = 80, //!< those of a category, with their texts and values
++  SETTING_TO = 81, //!< id, value
++  SETTING_NORMAL = 82, //!< as it comes: one
++  SETTINGS_NORMAL = 83, //!< ... all those of a category
++  SETTING_KEEP = 84, //!< what the TV asks after one that can leave the screen black: 1 it looks well, 0 it does not
++  CHANGE_STEP = 85, //!< -1 undoes what was changed last from here, 1 does it again
++  SETTINGS_FIND = 86, //!< all of them, in a few words each, to look for one
++  PICTURE_SAFE = 87, //!< the screen went black: all that may do that, as it comes
++
++  // the film
++  AUDIO_TRACK = 96,
++  SUBTITLE_TRACK = 97, //!< -1: none
++  AUDIO_DELAY = 98, //!< ms
++  SUBTITLE_DELAY = 99, //!< ms
++  SUBTITLE_SEARCH = 100, //!< with the add-ons that are for it
++  SUBTITLE_TAKE = 101, //!< one of those found
++  SUBTITLE_ADD = 102, //!< a file of the phone: its kind, its name; it takes what was uploaded
++  SLEEP = 103, //!< in minutes; 0 not any longer; -1 when the chapter ends; -2 when the film ends
++  REST = 104, //!< 1 suspend, 2 power off
++  RESTART = 105, //!< 1 the same, 2 Windows
++
++  // what there is to watch, by the numbers that Kodi gives to what it told
++  ROWS = 112,
++  ART = 113,
++  CARD = 114,
++  PLAY = 115, //!< from where it was left
++  PLAY_ANEW = 116,
++  NEXT = 117, //!< after what plays; of a guest, only a proposal
++  QUEUE_OUT = 118,
++  QUEUE_PLAY = 119,
++  PROPOSAL = 120, //!< the proposal n: yes with n, no with -n
++  FIND = 121,
++  FIND_THERE = 122, //!< in the add-ons, on the TV
++  CARD_ART = 123, //!< the wide picture of one
++
++  // the picture
++  METERS = 128, //!< what the analyser measured: which graphs, in the last four bits, and the one that the page has
++  LOOK = 129, //!< the picture itself, small: the last bit, without what is being tried; and the one that it has
++  TRY = 130, //!< a value of the picture, only for this film and until it is saved: id, value
++  TRY_SAVE = 131, //!< where to, and the name of a new profile
++  TRY_DROP = 132,
++  TRY_SIDE = 133, //!< two tries beside each other: 0, 1
++  PROFILE = 134, //!< for this film: which one; -1 by the rules, -2 none
++  ORIGINAL = 135, //!< while it is held: 1, again every few seconds; 0
++  PATTERN = 136, //!< a test picture; 0 none
++  PROFILES = 137, //!< the profiles, their rules and what they can set
++  PROFILES_OUT = 138, //!< ... as a file
++  PROFILES_IN = 139, //!< a file of them: it takes what was uploaded
++  RULE_MOVE = 140, //!< the profile n one place up; -n down
++  RULE_OUT = 141,
++  SIGNAL = 142, //!< what the screen says, what Hades sends and how the link is
++  PAST = 143, //!< the light of the film so far
++  PROFILE_PUT = 150, //!< a profile whole: which one, or "0" for a new one, and what it is
++
++  // the sound
++  EQUALIZER = 144,
++  EQUALIZER_ON = 145,
++  EQUALIZER_IN = 146, //!< a file of filters: it takes what was uploaded
++  EQUALIZER_UNDO = 147,
++  SPEAKER = 148, //!< a voice in that speaker
++  EQUALIZER_OWN = 149, //!< "own": one for this output alone, or "general"; and the output that the page showed
++
++  // the PC
++  PC = 160,
++  LOG = 161, //!< 0 what went wrong, 1 all
++  REPORT = 162, //!< made, without what is private
++  REPORT_PART = 163,
++  PHONES = 164,
++  PHONE_LEVEL = 165,
++  PHONE_OUT = 166,
++  UPDATE = 167, //!< 0 looks for one, 1 installs it: with a yes at the TV
++
++  // several values at once
++  MOMENTS = 176,
++  MOMENT = 177,
++  MOMENT_SAVE = 178, //!< its name; it takes what was uploaded
++  MOMENT_OUT = 179,
++
++  // the keys for home automation (Actions.h)
++  KEYS = 184,
++  KEY_ADD = 185, //!< its name and what it may do: with a yes at the TV
++  KEY_OUT = 186,
+ };
+ 
+ enum class Arg : uint8_t
+@@ -72,6 +159,8 @@ enum class Arg : uint8_t
+   NONE,
+   NUMBER, //!< 4 bytes, little endian, signed
+   WORDS, //!< UTF-8 to the end of the message
++  NAMED, //!< the length of a name (1), the name, and UTF-8 to the end of the message
++  PIECE, //!< where in the file it goes (4 bytes, little endian), and bytes to the end of the message
+ };
+ 
+ //! What has to be in front on the TV
+@@ -91,10 +180,15 @@ struct Rule
+   Needs needs;
+   int32_t least{0};
+   int32_t most{0};
++  bool takes{false}; //!< what was uploaded before goes with it
+ };
+ 
+ inline constexpr size_t MOST_TEXT = 2048;
++inline constexpr size_t MOST_NAME_OF = 80; //!< bytes of a name (Arg::NAMED)
++inline constexpr size_t MOST_PIECE = 32 * 1024;
++inline constexpr size_t MOST_UPLOAD = 2 * 1024 * 1024;
+ inline constexpr int32_t DAY = 24 * 60 * 60;
++inline constexpr int32_t MOST_DELAY = 60 * 1000; //!< ms, of the sound and of the subtitles
+ 
+ inline constexpr std::array RULES{
+     Rule{Op::UP, Level::REMOTE, Arg::NONE, Needs::PLACE},
+@@ -117,6 +211,84 @@ inline constexpr std::array RULES{
+     Rule{Op::TYPED, Level::REMOTE, Arg::WORDS, Needs::KEYBOARD},
+     Rule{Op::TEXT_DONE, Level::REMOTE, Arg::WORDS, Needs::KEYBOARD},
+     Rule{Op::COVER, Level::GUEST, Arg::NONE, Needs::NOTHING},
++    Rule{Op::MORE, Level::GUEST, Arg::NONE, Needs::NOTHING},
++    Rule{Op::UPLOAD, Level::PICTURE, Arg::PIECE, Needs::NOTHING},
++
++    Rule{Op::SETTINGS, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::SETTING_TO, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::SETTING_NORMAL, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::SETTINGS_NORMAL, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::SETTING_KEEP, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 1},
++    Rule{Op::CHANGE_STEP, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, -1, 1},
++    Rule{Op::SETTINGS_FIND, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::PICTURE_SAFE, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++
++    Rule{Op::AUDIO_TRACK, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 0, 255},
++    Rule{Op::SUBTITLE_TRACK, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -1, 255},
++    Rule{Op::AUDIO_DELAY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -MOST_DELAY, MOST_DELAY},
++    Rule{Op::SUBTITLE_DELAY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -MOST_DELAY, MOST_DELAY},
++    Rule{Op::SUBTITLE_SEARCH, Level::REMOTE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::SUBTITLE_TAKE, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 0, 199},
++    Rule{Op::SUBTITLE_ADD, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, true},
++    Rule{Op::SLEEP, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -2, 600},
++    Rule{Op::REST, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, 2},
++    Rule{Op::RESTART, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 1, 2},
++
++    Rule{Op::ROWS, Level::GUEST, Arg::NONE, Needs::NOTHING},
++    Rule{Op::ART, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::CARD, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::PLAY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::PLAY_ANEW, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::NEXT, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::QUEUE_OUT, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::QUEUE_PLAY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::PROPOSAL, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -INT32_MAX, INT32_MAX},
++    Rule{Op::FIND, Level::GUEST, Arg::WORDS, Needs::NOTHING},
++    Rule{Op::FIND_THERE, Level::REMOTE, Arg::WORDS, Needs::PLACE},
++    Rule{Op::CARD_ART, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++
++    Rule{Op::METERS, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
++    Rule{Op::LOOK, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
++    Rule{Op::TRY, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::TRY_SAVE, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::TRY_DROP, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::TRY_SIDE, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 1},
++    Rule{Op::PROFILE, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, -2, 15},
++    Rule{Op::ORIGINAL, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 1},
++    Rule{Op::PATTERN, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 4},
++    Rule{Op::PROFILES, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::PROFILES_OUT, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::PROFILES_IN, Level::PICTURE, Arg::NONE, Needs::NOTHING, 0, 0, true},
++    Rule{Op::RULE_MOVE, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, -16, 16},
++    Rule{Op::RULE_OUT, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 1, 16},
++    Rule{Op::SIGNAL, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::PAST, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
++    Rule{Op::PROFILE_PUT, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++
++    Rule{Op::EQUALIZER, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::EQUALIZER_ON, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 1},
++    Rule{Op::EQUALIZER_IN, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, true},
++    Rule{Op::EQUALIZER_UNDO, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::EQUALIZER_OWN, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::SPEAKER, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 15},
++
++    Rule{Op::PC, Level::ADMINISTER, Arg::NONE, Needs::NOTHING},
++    Rule{Op::LOG, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 1},
++    Rule{Op::REPORT, Level::ADMINISTER, Arg::NONE, Needs::NOTHING},
++    Rule{Op::REPORT_PART, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 4096},
++    Rule{Op::PHONES, Level::ADMINISTER, Arg::NONE, Needs::NOTHING},
++    Rule{Op::PHONE_LEVEL, Level::ADMINISTER, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::PHONE_OUT, Level::ADMINISTER, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::UPDATE, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 1},
++
++    Rule{Op::MOMENTS, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::MOMENT, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::MOMENT_SAVE, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, true},
++    Rule{Op::MOMENT_OUT, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++
++    Rule{Op::KEYS, Level::ADMINISTER, Arg::NONE, Needs::NOTHING},
++    Rule{Op::KEY_ADD, Level::ADMINISTER, Arg::WORDS, Needs::NOTHING},
++    Rule{Op::KEY_OUT, Level::ADMINISTER, Arg::NAMED, Needs::NOTHING},
+ };
+ 
+ inline const Rule* FindRule(uint8_t op)
+@@ -157,15 +329,42 @@ struct Order
+   Op op{Op::UP};
+   int32_t number{0};
+   std::string text;
++  std::string name; //!< Arg::NAMED
++  Bytes file; //!< a piece (Arg::PIECE), or what was uploaded, where the order takes it (Rule::takes)
++  // whose it is, that CChannel fills in
++  Level level{Level::GUEST};
++  std::array<uint8_t, 16> from{};
++  std::string by; //!< the name of the phone
+ };
+ 
++//! The names that Kodi gives to its settings and what else a phone may name: nothing else is one
++inline bool IsName(std::string_view name)
++{
++  return !name.empty() && name.size() <= MOST_NAME_OF &&
++         std::ranges::all_of(name, [](char c)
++                             { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'; });
++}
++
++//! One line of text that a phone wrote: UTF-8, and nothing that a keyboard does not type
++inline bool IsLine(std::string_view text)
++{
++  return text.size() <= MOST_TEXT && IsUtf8(text) &&
++         std::ranges::none_of(text, [](char c) { return static_cast<uint8_t>(c) < 0x20 || c == 0x7F; });
++}
++
++inline int32_t Number(View four)
++{
++  return static_cast<int32_t>(static_cast<uint32_t>(four[0]) | static_cast<uint32_t>(four[1]) << 8 |
++                              static_cast<uint32_t>(four[2]) << 16 | static_cast<uint32_t>(four[3]) << 24);
++}
++
+ //! The order in an opened message; none: it has not exactly the form of one of RULES
+ inline std::optional<Order> ParseOrder(View message)
+ {
+   const Rule* rule = message.empty() ? nullptr : FindRule(message[0]);
+   if (!rule)
+     return std::nullopt;
+-  const View rest = message.subspan(1);
++  View rest = message.subspan(1);
+   Order order;
+   order.op = rule->op;
+   switch (rule->arg)
+@@ -177,24 +376,46 @@ inline std::optional<Order> ParseOrder(View message)
+     case Arg::NUMBER:
+       if (rest.size() != 4)
+         return std::nullopt;
+-      order.number = static_cast<int32_t>(static_cast<uint32_t>(rest[0]) | static_cast<uint32_t>(rest[1]) << 8 |
+-                                          static_cast<uint32_t>(rest[2]) << 16 | static_cast<uint32_t>(rest[3]) << 24);
++      order.number = Number(rest);
+       if (order.number < rule->least || order.number > rule->most)
+         return std::nullopt;
+       break;
+-    case Arg::WORDS:
+-      if (rest.size() > MOST_TEXT)
++    case Arg::NAMED:
++      if (rest.empty() || rest.size() < 1u + rest[0])
+         return std::nullopt;
++      order.name.assign(rest.begin() + 1, rest.begin() + 1 + rest[0]);
++      if (!IsName(order.name))
++        return std::nullopt;
++      rest = rest.subspan(1u + rest[0]);
++      [[fallthrough]];
++    case Arg::WORDS:
+       order.text.assign(rest.begin(), rest.end());
+-      // (one line of it: nothing that a keyboard does not type)
+-      if (!IsUtf8(order.text) ||
+-          std::ranges::any_of(order.text, [](char c) { return static_cast<uint8_t>(c) < 0x20 || c == 0x7F; }))
++      if (!IsLine(order.text))
++        return std::nullopt;
++      break;
++    case Arg::PIECE:
++      if (rest.size() <= 4 || rest.size() > 4 + MOST_PIECE)
+         return std::nullopt;
++      order.number = Number(rest);
++      if (order.number < 0 || order.number >= static_cast<int32_t>(MOST_UPLOAD))
++        return std::nullopt;
++      order.file.assign(rest.begin() + 4, rest.end());
+       break;
+   }
+   return order;
+ }
+ 
++//! What only asks how things are: a page that is left open does not keep the TV awake
++inline bool OnlyLooks(Op op)
++{
++  constexpr std::array LOOKS{Op::COVER,  Op::MORE,   Op::SETTINGS,     Op::SETTINGS_FIND, Op::ROWS, Op::ART,
++                             Op::CARD,   Op::FIND,   Op::CARD_ART,     Op::METERS,        Op::LOOK, Op::PROFILES,
++                             Op::SIGNAL, Op::PAST,   Op::PROFILES_OUT, Op::EQUALIZER,     Op::PC,   Op::LOG,
++                             Op::REPORT, Op::PHONES, Op::REPORT_PART,  Op::MOMENTS,
++                             Op::KEYS};
++  return std::ranges::find(LOOKS, op) != LOOKS.end();
++}
++
+ inline bool May(Level level, Op op)
+ {
+   const Rule* rule = FindRule(static_cast<uint8_t>(op));
+@@ -210,6 +431,7 @@ enum class Result : uint8_t
+   QUESTION, //!< the TV asks something that only who is at it may answer
+   NOTHING, //!< there is nothing to do it to: nothing plays, no text is asked for
+   BUSY, //!< too many at once
++  NOT_THAT, //!< it is not one of what may be named, or not a value that it takes
+ };
+ 
+ inline const char* ResultName(Result result)
+@@ -226,6 +448,8 @@ inline const char* ResultName(Result result)
+       return "question";
+     case Result::NOTHING:
+       return "nothing";
++    case Result::NOT_THAT:
++      return "not";
+     case Result::BUSY:
+       break;
+   }
+diff --git a/xbmc/network/hadesweb/Phones.cpp b/xbmc/network/hadesweb/Phones.cpp
+index 74d430d6a1bc1a98734808842341e51978a1581b..7e4b98f405b8222dad588bc9c9559cd383f7d796 100644
+--- a/xbmc/network/hadesweb/Phones.cpp
++++ b/xbmc/network/hadesweb/Phones.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "Phones.h"
+ 
++#include "Actions.h"
++
+ #include <algorithm>
+ #include <charconv>
+ #include <span>
+@@ -17,40 +19,8 @@ namespace HADESWEB
+ namespace
+ {
+ constexpr std::string_view FIRST_LINE = "hades-web 1";
+-constexpr size_t NAME_LETTERS = 24;
+ constexpr int64_t SAVE_USE_EVERY = 60 * 60;
+ 
+-std::string Hex(View data)
+-{
+-  constexpr std::string_view digits = "0123456789abcdef";
+-  std::string out;
+-  for (const uint8_t b : data)
+-  {
+-    out += digits[b >> 4];
+-    out += digits[b & 15];
+-  }
+-  return out;
+-}
+-
+-bool Unhex(std::string_view text, std::span<uint8_t> out)
+-{
+-  if (text.size() != out.size() * 2)
+-    return false;
+-  for (size_t i = 0; i < out.size(); ++i)
+-  {
+-    int value = 0;
+-    for (const char c : text.substr(i * 2, 2))
+-    {
+-      const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+-      if (digit < 0)
+-        return false;
+-      value = value * 16 + digit;
+-    }
+-    out[i] = static_cast<uint8_t>(value);
+-  }
+-  return true;
+-}
+-
+ template<typename T>
+ bool Number(std::string_view text, T& out)
+ {
+@@ -94,6 +64,37 @@ bool Shows(uint32_t c)
+ }
+ } // namespace
+ 
++std::string Hex(View data)
++{
++  constexpr std::string_view digits = "0123456789abcdef";
++  std::string out;
++  for (const uint8_t b : data)
++  {
++    out += digits[b >> 4];
++    out += digits[b & 15];
++  }
++  return out;
++}
++
++bool Unhex(std::string_view text, std::span<uint8_t> out)
++{
++  if (text.size() != out.size() * 2)
++    return false;
++  for (size_t i = 0; i < out.size(); ++i)
++  {
++    int value = 0;
++    for (const char c : text.substr(i * 2, 2))
++    {
++      const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
++      if (digit < 0)
++        return false;
++      value = value * 16 + digit;
++    }
++    out[i] = static_cast<uint8_t>(value);
++  }
++  return true;
++}
++
+ PhoneId IdOf(const Key& pub)
+ {
+   Key hash{};
+@@ -103,13 +104,13 @@ PhoneId IdOf(const Key& pub)
+   return id;
+ }
+ 
+-std::string CleanName(std::string_view name)
++std::string CleanName(std::string_view name, size_t most)
+ {
+   std::string out;
+   size_t letters = 0;
+   if (!IsUtf8(name))
+     return out;
+-  while (!name.empty() && letters < NAME_LETTERS)
++  while (!name.empty() && letters < most)
+   {
+     const auto [c, size] = Letter(name);
+     const bool space = c == ' ' || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A);
+@@ -155,6 +156,21 @@ bool CPhones::Read(std::string_view text)
+   while (!text.empty())
+   {
+     line = Take(text, '\n');
++    if (line.starts_with("action "))
++    {
++      ActionKey key;
++      Take(line, ' ');
++      key.id = Take(line, ' ');
++      const bool secret = Unhex(Take(line, ' '), key.secret);
++      std::string_view may = Take(line, ' ');
++      const bool cut = may.ends_with(',');
++      while (!may.empty())
++        key.may.emplace_back(Take(may, ','));
++      key.name = line;
++      if (!secret || cut || !read.AddKey(key))
++        return no();
++      continue;
++    }
+     Phone phone;
+     int level = 0;
+     if (Take(line, ' ') != "phone" || !Unhex(Take(line, ' '), phone.pub) || !Number(Take(line, ' '), level) ||
+@@ -162,6 +178,7 @@ bool CPhones::Read(std::string_view text)
+         read.m_phones.size() == MOST)
+       return no();
+     phone.level = *AsLevel(level);
++    phone.saved = phone.used;
+     phone.id = IdOf(phone.pub);
+     phone.name = CleanName(line);
+     if (phone.name != line || read.Find(phone.id))
+@@ -179,9 +196,39 @@ std::string CPhones::Text() const
+   for (const Phone& phone : m_phones)
+     out += "phone " + Hex(phone.pub) + " " + std::to_string(static_cast<int>(phone.level)) + " " +
+            std::to_string(phone.since) + " " + std::to_string(phone.used) + " " + phone.name + "\n";
++  for (const ActionKey& key : m_keys)
++  {
++    out += "action " + key.id + " " + Hex(key.secret) + " ";
++    for (size_t i = 0; i < key.may.size(); ++i)
++      out += (i ? "," : "") + key.may[i];
++    out += " " + key.name + "\n";
++  }
+   return out;
+ }
+ 
++const ActionKey* CPhones::FindKey(std::string_view id) const
++{
++  const auto key = std::ranges::find(m_keys, id, &ActionKey::id);
++  return key == m_keys.end() ? nullptr : &*key;
++}
++
++bool CPhones::AddKey(const ActionKey& key)
++{
++  const bool good = key.id.size() == 8 && std::ranges::all_of(key.id, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); });
++  if (!good || m_keys.size() >= MOST_KEYS || FindKey(key.id) || key.name.empty() || CleanName(key.name) != key.name ||
++      key.may.empty() || key.may.size() > MOST_ACTIONS ||
++      !std::ranges::all_of(key.may, [&key](const std::string& name)
++                           { return FindAction(name) && std::ranges::count(key.may, name) == 1; }))
++    return false;
++  m_keys.push_back(key);
++  return true;
++}
++
++bool CPhones::RemoveKey(std::string_view id)
++{
++  return std::erase_if(m_keys, [id](const ActionKey& key) { return key.id == id; }) > 0;
++}
++
+ bool CPhones::MakeKey()
+ {
+   m_hasKey = m_own.Make();
+@@ -199,6 +246,19 @@ Phone* CPhones::Get(const PhoneId& id)
+   return const_cast<Phone*>(Find(id));
+ }
+ 
++std::string CPhones::OwnName(const std::string& name, const PhoneId& id) const
++{
++  std::string own = name;
++  for (size_t n = 2; n < MOST + 2; ++n)
++  {
++    if (std::ranges::none_of(m_phones, [&](const Phone& p) { return p.name == own && p.id != id; }))
++      break;
++    const std::string number = " " + std::to_string(n);
++    own = CleanName(name, LETTERS - number.size()) + number;
++  }
++  return own;
++}
++
+ bool CPhones::Add(const Key& pub, std::string_view name, Level level, int64_t now)
+ {
+   const int64_t when = now >= CLOCK_IS_SET ? now : 0;
+@@ -211,10 +271,10 @@ bool CPhones::Add(const Key& pub, std::string_view name, Level level, int64_t no
+     phone->pub = pub;
+     phone->id = IdOf(pub);
+   }
+-  phone->name = CleanName(name);
++  phone->name = OwnName(CleanName(name), phone->id);
+   phone->level = level;
+   phone->since = when;
+-  phone->used = when;
++  phone->used = phone->saved = when;
+   return true;
+ }
+ 
+@@ -241,7 +301,7 @@ bool CPhones::SetName(const PhoneId& id, std::string_view name)
+   const std::string clean = CleanName(name);
+   if (!phone || clean.empty())
+     return false;
+-  phone->name = clean;
++  phone->name = OwnName(clean, id);
+   return true;
+ }
+ 
+@@ -257,9 +317,10 @@ bool CPhones::Used(const PhoneId& id, int64_t now)
+     phone->since = now;
+     save = true;
+   }
+-  if (phone->used > now || now - phone->used >= SAVE_USE_EVERY)
++  phone->used = now;
++  if (phone->saved > now || now - phone->saved >= SAVE_USE_EVERY)
+   {
+-    phone->used = now;
++    phone->saved = now;
+     save = true;
+   }
+   return save;
+diff --git a/xbmc/network/hadesweb/Phones.h b/xbmc/network/hadesweb/Phones.h
+index 9c921b0a1bd8e68d68fd334f2fd59b7f7332a995..a205b771013f887871f456d840220c6dd9abe726 100644
+--- a/xbmc/network/hadesweb/Phones.h
++++ b/xbmc/network/hadesweb/Phones.h
+@@ -13,6 +13,7 @@
+ #include <array>
+ #include <cstdint>
+ #include <optional>
++#include <span>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -26,6 +27,15 @@ using PhoneId = std::array<uint8_t, 16>;
+ inline constexpr int64_t GUEST_LASTS = 24 * 60 * 60; //!< from when it was let in: until the next day
+ inline constexpr int64_t UNUSED_LASTS = 90 * 24 * 60 * 60; //!< the others, from when it was last used
+ 
++//! A key for home automation (Actions.h): of a program in the house, not of a phone
++struct ActionKey
++{
++  std::string id; //!< eight letters and digits
++  Key secret{};
++  std::string name;
++  std::vector<std::string> may; //!< the names of its actions
++};
++
+ //! A clock that says a time before this one was not set yet: nothing ends by it, and nothing is noted
+ inline constexpr int64_t CLOCK_IS_SET = 1767225600; // 2026-01-01
+ 
+@@ -36,14 +46,19 @@ struct Phone
+   Level level{Level::GUEST};
+   int64_t since{0}; //!< when it was let in, in seconds since 1970; 0: not known
+   int64_t used{0}; //!< when it was last used
++  int64_t saved{0}; //!< ... of that, what the file knows: it is not written each time
+   std::string name;
+ };
+ 
+ PhoneId IdOf(const Key& pub);
+ 
++std::string Hex(View data);
++bool Unhex(std::string_view text, std::span<uint8_t> out);
++
+ //! A name that a phone gives itself, as the TV can show it: one short line, with nothing that Kodi's labels or the
+ //! writing from right to left would take for more than letters
+-std::string CleanName(std::string_view name);
++constexpr size_t LETTERS = 24;
++std::string CleanName(std::string_view name, size_t most = LETTERS);
+ 
+ /*!
+  * \brief Whether what a phone is allowed has ended
+@@ -80,12 +95,23 @@ public:
+   //! \return it changed enough to be saved: once an hour, not at each order
+   bool Used(const PhoneId& id, int64_t now);
+ 
++  static constexpr size_t MOST_KEYS = 8;
++  static constexpr size_t MOST_ACTIONS = 24;
++  const std::vector<ActionKey>& Keys() const { return m_keys; }
++  const ActionKey* FindKey(std::string_view id) const;
++  //! \return false: there are too many, or it is not one
++  bool AddKey(const ActionKey& key);
++  bool RemoveKey(std::string_view id);
++
+ private:
+   Phone* Get(const PhoneId& id);
++  //! That name, with a number after it if another phone has it already: two phones of the same make are told apart
++  std::string OwnName(const std::string& name, const PhoneId& id) const;
+ 
+   bool m_hasKey{false};
+   KeyPair m_own;
+   std::vector<Phone> m_phones;
++  std::vector<ActionKey> m_keys;
+ };
+ 
+ } // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Service.cpp b/xbmc/network/hadesweb/Service.cpp
+index bf16ff9ae0b9dbf08980e8b20e66ed5a964f96a6..297ba22cbb58104db380ff67e4331cdde0bd944b 100644
+--- a/xbmc/network/hadesweb/Service.cpp
++++ b/xbmc/network/hadesweb/Service.cpp
+@@ -15,6 +15,7 @@
+ #include <utility>
+ 
+ #include <poll.h>
++#include <pthread.h>
+ #include <sys/eventfd.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -230,6 +231,7 @@ void CService::NextLook(int64_t now)
+ 
+ void CService::Process()
+ {
++  pthread_setname_np(pthread_self(), "HadesWeb");
+   bool listened = false;
+   while (!m_stop)
+   {
+diff --git a/xbmc/network/hadesweb/Windows.h b/xbmc/network/hadesweb/Windows.h
+index ecbf140f9b9c08a135daae7d41f782dd33a06403..80b306e8b4d2c4877e093ce9b7e09bfd11827bd7 100644
+--- a/xbmc/network/hadesweb/Windows.h
++++ b/xbmc/network/hadesweb/Windows.h
+@@ -247,6 +247,8 @@ struct Front
+   bool systemAsks{false};
+   //! A text is asked for
+   bool keyboard{false};
++  //! A question for who is at the TV and nobody else is open
++  bool tvAsks{false};
+ };
+ 
+ //! Whether an order may be carried out with what the TV has in front: asked where it is carried out, on the application
+@@ -258,6 +260,8 @@ inline Result Check(Level level, Op op, const Front& front)
+     return Result::LEVEL;
+   if (rule->needs == Needs::NOTHING)
+     return Result::DONE;
++  if (front.tvAsks)
++    return Result::QUESTION;
+   Result result = front.systemAsks && level < SETTINGS_AND_ADDONS ? Result::WINDOW : Result::DONE;
+   for (const InFront& window : front.windows)
+   {
