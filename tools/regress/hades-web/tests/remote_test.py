@@ -72,6 +72,8 @@ class Kodi:
         end = time.monotonic() + 2
         while sum(line.startswith('carried out: ') for line in self.said) < of and time.monotonic() < end:
             time.sleep(0.002)
+        # (what it says on being asked comes after all that it said before: none is left for the next one)
+        self.tell('sync')
         done = [line[len('carried out: '):] for line in self.said if line.startswith('carried out: ')]
         self.said[:] = [line for line in self.said if not line.startswith('carried out: ')]
         return done

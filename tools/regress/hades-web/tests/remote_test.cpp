@@ -31,6 +31,9 @@ std::vector<SOCKET> CreateTCPServerSocket(int port, bool local, int backlog, con
   return {fd};
 }
 
+//! One line at a time, from whichever thread
+static std::mutex g_said;
+
 namespace JSONRPC
 {
 namespace
@@ -45,8 +48,7 @@ CVariant Call(const CVariant& call, ITransportLayer* transport, IClient* client)
   answer["id"] = call["id"];
   if (reads || (client->GetPermissionFlags() & ~ReadData))
   {
-    static std::mutex mutex;
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(g_said);
     std::cout << "carried out: " << (transport->GetCapabilities() & Announcing ? "tcp " : "web ") << method;
     // (what was to be typed: whether it is the same that was sent)
     if (const std::string text = call["params"]["text"].asString(); !text.empty())
@@ -108,6 +110,7 @@ int main(int, char** v)
       while (words >> word)
         allowed.push_back(word);
     }
+    std::lock_guard lock(g_said);
     std::cout << "ready" << std::endl;
   }
   locked.Stop();
