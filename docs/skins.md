@@ -177,7 +177,7 @@ Since 3.0. The built-in function `Action(switchdisplay)` moves the picture to th
 
 `System.CanRebootToWindows` is true where the next start of the PC can be Windows, for this once, and the built-in function `RebootToWindows` does it. Since 3.0 there is the same for another system, such as SteamOS or another Linux: `System.CanRebootToOtherSystem` says whether there is one, `System.RebootToOtherSystemLabel` is the text for its button, with the name of the system, or "Restart into another system" where there are several, and `RebootToOtherSystem` does it, after a list where there are several. A system that nobody has allowed yet is asked about at the PC first.
 
-The rows of add-ons on Home and the search in several of them are parts of the Hades look and work only in it. Home of any other skin can list a folder of an add-on as in Kodi.
+The rows of add-ons on Home and the search in several of them are parts of the Hades look and work only in it ([below](#folders-of-add-ons-on-home-and-the-search-in-several-add-ons)). Home of any other skin can list a folder of an add-on as in Kodi.
 
 ## The commentary of a disc
 
@@ -200,6 +200,34 @@ The windows that Hades supplies to every skin, such as the player information, u
 | `HadesHeading` | 33, bold | The main line of a card |
 
 Their rounded shapes are the pictures in `special://xbmc/system/hades/shapes`. A skin can use them too, with the border that is in the name of each one: `r37.png` with `border="37"`.
+
+## Folders of add-ons on Home, and the search in several add-ons
+
+Since 3.0. Kodi fills these only in the Hades look (`skin.hades`), and not while a profile has its videos, its files or its add-ons locked. They are listed here for whoever changes that look. What an add-on says of itself reaches them as plain text.
+
+**On Home,** the folder of an add-on that is shown now is in properties of the Home window. The group or button that names it has the id 28112, and the list of a row 28113.
+
+| Property | Value |
+| --- | --- |
+| `Hades.Home.Count` | How many folders the profile has on Home; empty with none |
+| `Hades.Home.Search` | `1` where the profile has a folder in the search |
+| `Hades.Home.Index` | The position of the folder that is shown, from 1; empty with none |
+| `Hades.Home.Type` | `row` or `shortcut` |
+| `Hades.Home.Label`, `Hades.Home.Icon` | Its name and its picture |
+| `Hades.Home.State` | Of a row: `loading`, `slow` (after 8 seconds), `ready`, `empty` or `failed` |
+| `Hades.Home.Message` | What to tell the user about that state, in the language of Kodi; empty where there is nothing to say |
+
+`Skin.HadesHome(...)` works them: `next` and `previous` change the folder, `open` opens it, `retry` asks the add-on again, `back` and `clear` leave the folders (`back` moves the focus too), `search` asks for the words and searches, and `edit` opens the editor.
+
+**The search** is a window of its own, `HadesSearch.xml`. A button with the id 28200 has the words. Each add-on N, from 1 to 12, has a list with the id 28200 + N and a button with the id 28220 + N. The window fills the lists, two at a time, as the user gets near them.
+
+| Property | Value |
+| --- | --- |
+| `Hades.Search.Text`, `Hades.Search.Count` | The words, and how many rows there are |
+| `Hades.Search.N.Label`, `Hades.Search.N.Icon` | The name and the picture of row N |
+| `Hades.Search.N.State` | `waiting`, `loading`, `slow`, `ready`, `empty`, `failed`, `open` (the search opens in the add-on, as the first time) or `gone` (the add-on was removed or turned off) |
+| `Hades.Search.N.Message` | What to tell the user about that state |
+| `Hades.Search.N.Action` | The text of the button of the row; empty where it has nothing to do |
 
 ## The badges of a video that starts
 
