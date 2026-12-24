@@ -1,0 +1,1002 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 11 Dec 2026 21:21:39 +0000
+Subject: [PATCH] [WSDiscovery] Use one XAddrs URL and list only computers
+
+A device can list several transport addresses in XAddrs, e.g. a printer
+sending "http://<ipv4>:3911/ http://[<ipv6>]:3911/ http://[fe80::..]:3911/".
+The whole list was posted to curl as one URL, which fails with "URL using
+bad/illegal format", so the metadata Get never ran. Pick the first URL
+with an IPv4 host instead, as the listener is IPv4 only.
+
+Printers and scanners also answer a Probe for wsdp:Device, and every
+device was added to the smb:// server list, by IP if it had no computer
+name. Only list devices whose Types include Computer or whose metadata
+has a Computer name, with any namespace prefix for both. A device
+without Types whose metadata request failed is still listed by IP, as
+nothing shows it is something else.
+
+A device is first stored from whichever message arrives first, which may
+have no Types. A later message for the same endpoint now adds its Types
+if the device had none or if they show a computer, instead of being
+dropped as a duplicate.
+
+The list rules move to SMBWSDiscoveryUtils with tests. A Bye now removes
+every entry with its endpoint address.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4cf89d0159db24a299a84170b6b10ecce5867c43)
+---
+ xbmc/platform/posix/filesystem/CMakeLists.txt |   6 +-
+ .../posix/filesystem/SMBWSDiscovery.cpp       |  14 +-
+ .../posix/filesystem/SMBWSDiscovery.h         |  17 +-
+ .../filesystem/SMBWSDiscoveryListener.cpp     | 110 +++----
+ .../posix/filesystem/SMBWSDiscoveryListener.h |  11 +-
+ .../posix/filesystem/SMBWSDiscoveryUtils.cpp  | 217 ++++++++++++++
+ .../posix/filesystem/SMBWSDiscoveryUtils.h    | 121 ++++++++
+ .../posix/filesystem/test/CMakeLists.txt      |   3 +-
+ .../test/TestSMBWSDiscoveryUtils.cpp          | 282 ++++++++++++++++++
+ 9 files changed, 675 insertions(+), 106 deletions(-)
+ create mode 100644 xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.cpp
+ create mode 100644 xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.h
+ create mode 100644 xbmc/platform/posix/filesystem/test/TestSMBWSDiscoveryUtils.cpp
+
+diff --git a/xbmc/platform/posix/filesystem/CMakeLists.txt b/xbmc/platform/posix/filesystem/CMakeLists.txt
+index f1e6e735aefbbed17519b86aa09b23373dff9b46..37da2732d086675d3abdf2da340cf0bfe19c6624 100644
+--- a/xbmc/platform/posix/filesystem/CMakeLists.txt
++++ b/xbmc/platform/posix/filesystem/CMakeLists.txt
+@@ -9,11 +9,13 @@ if(TARGET ${APP_NAME_LC}::SmbClient)
+   list(APPEND SOURCES SMBDirectory.cpp
+                       SMBFile.cpp
+                       SMBWSDiscovery.cpp
+-                      SMBWSDiscoveryListener.cpp)
++                      SMBWSDiscoveryListener.cpp
++                      SMBWSDiscoveryUtils.cpp)
+   list(APPEND HEADERS SMBDirectory.h
+                       SMBFile.h
+                       SMBWSDiscovery.h
+-                      SMBWSDiscoveryListener.h)
++                      SMBWSDiscoveryListener.h
++                      SMBWSDiscoveryUtils.h)
+ endif()
+ 
+ core_add_library(platform_posix_filesystem)
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscovery.cpp b/xbmc/platform/posix/filesystem/SMBWSDiscovery.cpp
+index e7cb7123cacaed6aec3d2cd5098879314e8349ee..cca8efdb4be53263732d19dcbbb264dc639ca815 100644
+--- a/xbmc/platform/posix/filesystem/SMBWSDiscovery.cpp
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscovery.cpp
+@@ -16,6 +16,7 @@
+ #include "utils/log.h"
+ 
+ #include "platform/posix/filesystem/SMBWSDiscoveryListener.h"
++#include "platform/posix/filesystem/SMBWSDiscoveryUtils.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -76,19 +77,8 @@ bool CWSDiscoveryPosix::GetServerList(CFileItemList& items)
+   {
+     std::unique_lock lock(m_critWSD);
+ 
+-    for (const auto& item : m_vecWSDInfo)
++    for (const auto& host : GetServerHosts(m_vecWSDInfo))
+     {
+-      auto found = item.computer.find('/');
+-      std::string host;
+-      if (found != std::string::npos)
+-        host = item.computer.substr(0, found);
+-      else
+-      {
+-        if (item.xaddrs_host.empty())
+-          continue;
+-        host = item.xaddrs_host;
+-      }
+-
+       CFileItemPtr pItem = std::make_shared<CFileItem>(host);
+       pItem->SetPath("smb://" + host + '/');
+       pItem->SetFolder(true);
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscovery.h b/xbmc/platform/posix/filesystem/SMBWSDiscovery.h
+index 568534e58d870c061fb1c7bbe1588ec972bb6e6c..de29cd9a4e0bc1710434aa4deb7b4a019f9d43d3 100644
+--- a/xbmc/platform/posix/filesystem/SMBWSDiscovery.h
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscovery.h
+@@ -13,6 +13,7 @@
+ #include "threads/SingleLock.h"
+ 
+ #include "platform/posix/filesystem/SMBWSDiscoveryListener.h"
++#include "platform/posix/filesystem/SMBWSDiscoveryUtils.h"
+ 
+ #include <memory>
+ #include <string>
+@@ -27,22 +28,6 @@ class CWSDiscoveryListenerUDP;
+ 
+ namespace WSDiscovery
+ {
+-struct wsd_req_info
+-{
+-  std::string action; // ToDo: Action probably isnt required to be stored
+-  std::string msgid;
+-  std::string types; // ToDo: Types may not be needed.
+-  std::string address;
+-  std::string xaddrs;
+-  std::string xaddrs_host;
+-  std::string computer;
+-
+-  bool operator==(const wsd_req_info& item) const
+-  {
+-    return ((item.xaddrs == xaddrs) && (item.address == address));
+-  }
+-};
+-
+ class CWSDiscoveryPosix : public WSDiscovery::IWSDiscovery
+ {
+ public:
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp b/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp
+index dbf09c166509a90bc2493a39d7a48e5fb42ff144..26f0183f8a0e0839becb57d9ab9a8d018351c41d 100644
+--- a/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp
+@@ -16,8 +16,8 @@
+ #include "utils/log.h"
+ 
+ #include "platform/posix/filesystem/SMBWSDiscovery.h"
++#include "platform/posix/filesystem/SMBWSDiscoveryUtils.h"
+ 
+-#include <algorithm>
+ #include <array>
+ #include <cerrno>
+ #include <chrono>
+@@ -148,9 +148,6 @@ static constexpr std::string_view get_msg =
+     "<soap:Body /> "
+     "</soap:Envelope>";
+ 
+-static const std::array<std::pair<std::string, std::string>, 1> computer_tag{
+-    {{"<pub:Computer>", "</pub:Computer>"}}};
+-
+ CWSDiscoveryListenerUDP::CWSDiscoveryListenerUDP()
+   : CThread("WSDiscoveryListenerUDP"), wsd_instance_address(StringUtils::CreateUUID())
+ {
+@@ -427,10 +424,10 @@ void CWSDiscoveryListenerUDP::ParseBuffer(const std::string& buffer)
+   info.types = types;
+   std::string address = wsd_tag_find(buffer, address_tag);
+   info.address = address;
+-  std::string xaddrs = wsd_tag_find(buffer, xaddrs_tag);
+-  info.xaddrs = xaddrs;
++  // XAddrs can list several URLs (e.g. one per IPv4 and IPv6 address), keep one we can use
++  info.xaddrs = SelectXAddr(wsd_tag_find(buffer, xaddrs_tag));
+ 
+-  if (xaddrs.empty() && (action != WSD_ACT_BYE))
++  if (info.xaddrs.empty() && (action != WSD_ACT_BYE))
+   {
+     // Do a resolve against address to hopefully receive an xaddrs field. A ResolveMatches is the
+     // answer to a Resolve: some devices answer every one without XAddrs, and resolving it again
+@@ -446,63 +443,45 @@ void CWSDiscoveryListenerUDP::ParseBuffer(const std::string& buffer)
+     return;
+   }
+ 
+-  const std::string delim1 = "://";
+-  const std::string delim2 = ":";
+-  size_t found = info.xaddrs.find(delim1);
+-  if (found != std::string::npos)
++  info.xaddrs_host = GetXAddrHost(info.xaddrs);
++
++  std::unique_lock lock(crit_wsdqueue);
++  CWSDiscoveryPosix& WSInstance =
++      dynamic_cast<CWSDiscoveryPosix&>(CServiceBroker::GetWSDiscovery());
++
++  // WSD_ACT_BYE does not include an xaddrs tag, match the address only
++  if (info.action == WSD_ACT_BYE)
+   {
+-    std::string tmpxaddrs = info.xaddrs.substr(found + delim1.size());
+-    if (tmpxaddrs[0] != '[')
++    if (RemoveDevice(m_vecWSDInfo, info.address))
+     {
+-      found = std::min(tmpxaddrs.find(delim2), tmpxaddrs.find('/'));
+-      info.xaddrs_host = tmpxaddrs.substr(0, found);
++      CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
++                "CWSDiscoveryListenerUDP::ParseBuffer - BYE action - removing entry");
++      PrintWSDInfo(info);
++      WSInstance.SetItems(m_vecWSDInfo);
+     }
++    return;
+   }
+ 
++  switch (AddDevice(m_vecWSDInfo, info,
++                    [this](const wsd_req_info& device) { return UnicastGet(device); }))
+   {
+-    std::unique_lock lock(crit_wsdqueue);
+-    auto searchitem = std::find_if(m_vecWSDInfo.begin(), m_vecWSDInfo.end(),
+-                                   [info](const wsd_req_info& item) { return item == info; });
+-
+-    if (searchitem == m_vecWSDInfo.end())
+-    {
+-      CWSDiscoveryPosix& WSInstance =
+-          dynamic_cast<CWSDiscoveryPosix&>(CServiceBroker::GetWSDiscovery());
+-      if (info.action != WSD_ACT_BYE)
+-      {
+-        // Acceptable request received, add to our server list
+-        CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
+-                  "CWSDiscoveryListenerUDP::ParseBuffer - Actionable message");
+-        UnicastGet(info);
+-        m_vecWSDInfo.emplace_back(info);
+-        WSInstance.SetItems(m_vecWSDInfo);
+-        PrintWSDInfo(info);
+-        return;
+-      }
+-      else
+-      {
+-        // WSD_ACT_BYE does not include an xaddrs tag
+-        // We only want to match the address when receiving a WSD_ACT_BYE message to
+-        // remove from our maintained list
+-        auto searchbye = std::find_if(
+-            m_vecWSDInfo.begin(), m_vecWSDInfo.end(),
+-            [info, this](const wsd_req_info& item) { return equalsAddress(item, info); });
+-        if (searchbye != m_vecWSDInfo.end())
+-        {
+-          CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
+-                    "CWSDiscoveryListenerUDP::ParseBuffer - BYE action -"
+-                    " removing entry");
+-          m_vecWSDInfo.erase(searchbye);
+-          PrintWSDInfo(info);
+-          WSInstance.SetItems(m_vecWSDInfo);
+-          return;
+-        }
+-      }
+-    }
++    case DeviceUpdate::ADDED:
++      // Acceptable request received, added to our server list
++      CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
++                "CWSDiscoveryListenerUDP::ParseBuffer - Actionable message");
++      PrintWSDInfo(m_vecWSDInfo.back());
++      WSInstance.SetItems(m_vecWSDInfo);
++      break;
++    case DeviceUpdate::UPDATED:
++      CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
++                "CWSDiscoveryListenerUDP::ParseBuffer - Types updated for known entry");
++      PrintWSDInfo(info);
++      WSInstance.SetItems(m_vecWSDInfo);
++      break;
++    case DeviceUpdate::NONE:
++      // Duplicate, silently drop
++      break;
+   }
+-
+-  // Only duplicate items get this far, silently drop
+-  return;
+ }
+ 
+ bool CWSDiscoveryListenerUDP::buildSoapMessage(const std::string& action,
+@@ -569,11 +548,6 @@ const std::string CWSDiscoveryListenerUDP::wsd_tag_find(
+   return "";
+ }
+ 
+-bool CWSDiscoveryListenerUDP::equalsAddress(const wsd_req_info& lhs, const wsd_req_info& rhs) const
+-{
+-  return lhs.address == rhs.address;
+-}
+-
+ void CWSDiscoveryListenerUDP::PrintWSDInfo(const wsd_req_info& info)
+ {
+   CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
+@@ -587,13 +561,13 @@ void CWSDiscoveryListenerUDP::PrintWSDInfo(const wsd_req_info& info)
+             info.action, info.msgid, info.address, info.types, info.xaddrs, info.computer);
+ }
+ 
+-void CWSDiscoveryListenerUDP::UnicastGet(wsd_req_info& info)
++std::optional<std::string> CWSDiscoveryListenerUDP::UnicastGet(const wsd_req_info& info)
+ {
+   if (INADDR_NONE == inet_addr(info.xaddrs_host.c_str()))
+   {
+     CLog::Log(LOGDEBUG, LOGWSDISCOVERY, "CWSDiscoveryListenerUDP::UnicastGet - No IP address in {}",
+               info.xaddrs);
+-    return;
++    return std::nullopt;
+   }
+ 
+   std::string msg =
+@@ -609,15 +583,15 @@ void CWSDiscoveryListenerUDP::UnicastGet(wsd_req_info& info)
+   {
+     CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
+               "CWSDiscoveryListenerUDP::UnicastGet - Could not fetch from {}", info.xaddrs);
+-    return;
++    return std::nullopt;
+   }
+-  info.computer = wsd_tag_find(html, computer_tag);
+-  if (info.computer.empty())
++  std::string computer = FindComputer(html);
++  if (computer.empty())
+   {
+     CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
+               "CWSDiscoveryListenerUDP::UnicastGet - No computer tag found");
+-    return;
+   }
++  return computer;
+ }
+ 
+ } // namespace WSDiscovery
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.h b/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.h
+index fcc108d5874f34bf54b69747aad3f2e2e2e55dc5..dfd650e6b38bf0275f86da7cdde6f28e39eefde2 100644
+--- a/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.h
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.h
+@@ -12,6 +12,7 @@
+ #include "threads/Thread.h"
+ 
+ #include <atomic>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -81,10 +82,10 @@ private:
+ 
+   /*
+    * Use unicast Get to request computer name
+-   * in/out    (wsd_req_info&) host info to be updated
+-   * return    (void)
++   * in        (wsd_req_info&) host info
++   * return    (string) pub:Computer value, empty if not found, nullopt if the request failed
+    */
+-  void UnicastGet(wsd_req_info& info);
++  std::optional<std::string> UnicastGet(const wsd_req_info& info);
+ 
+ private:
+   template<std::size_t SIZE>
+@@ -94,10 +95,6 @@ private:
+   // Debug print WSD packet data
+   void PrintWSDInfo(const WSDiscovery::wsd_req_info& info);
+ 
+-  // compare WSD entry address
+-  bool equalsAddress(const WSDiscovery::wsd_req_info& lhs,
+-                     const WSDiscovery::wsd_req_info& rhs) const;
+-
+   // Socket FD for send/recv
+   int fd;
+ 
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.cpp b/xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b544e5a57bd62772ccac96119b73f4946c06ee11
+--- /dev/null
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.cpp
+@@ -0,0 +1,217 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "SMBWSDiscoveryUtils.h"
++
++#include <algorithm>
++#include <cctype>
++#include <utility>
++#include <vector>
++
++#include <arpa/inet.h>
++
++namespace
++{
++std::vector<std::string_view> SplitOnWhitespace(std::string_view value)
++{
++  constexpr std::string_view whitespace = " \t\r\n";
++
++  std::vector<std::string_view> tokens;
++  size_t start = value.find_first_not_of(whitespace);
++  while (start != std::string_view::npos)
++  {
++    const size_t end = value.find_first_of(whitespace, start);
++    tokens.emplace_back(value.substr(start, end == std::string_view::npos ? end : end - start));
++    start = value.find_first_not_of(whitespace, end);
++  }
++  return tokens;
++}
++
++bool IsWhitespace(char c)
++{
++  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
++}
++
++bool IsIPv4Address(const std::string& host)
++{
++  in_addr address;
++  return inet_pton(AF_INET, host.c_str(), &address) == 1;
++}
++} // unnamed namespace
++
++namespace WSDiscovery
++{
++std::string SelectXAddr(std::string_view xaddrs)
++{
++  const std::vector<std::string_view> urls = SplitOnWhitespace(xaddrs);
++  if (urls.empty())
++    return {};
++
++  const auto ipv4 = std::ranges::find_if(urls, [](std::string_view url)
++                                         { return IsIPv4Address(GetXAddrHost(url)); });
++
++  return std::string(ipv4 != urls.end() ? *ipv4 : urls.front());
++}
++
++std::string GetXAddrHost(std::string_view xaddr)
++{
++  constexpr std::string_view schemeEnd = "://";
++
++  const size_t found = xaddr.find(schemeEnd);
++  if (found == std::string_view::npos)
++    return {};
++
++  const std::string_view rest = xaddr.substr(found + schemeEnd.size());
++  if (rest.starts_with('['))
++    return {};
++
++  return std::string(rest.substr(0, std::min(rest.find(':'), rest.find('/'))));
++}
++
++bool IsComputer(std::string_view types, std::string_view computer)
++{
++  if (!computer.empty())
++    return true;
++
++  return std::ranges::any_of(SplitOnWhitespace(types),
++                             [](std::string_view type)
++                             {
++                               const size_t colon = type.rfind(':');
++                               const std::string_view name =
++                                   colon == std::string_view::npos ? type : type.substr(colon + 1);
++                               return name == "Computer";
++                             });
++}
++
++std::string FindComputer(std::string_view metadata)
++{
++  // <pub:Computer>NAME/Workgroup:WORKGROUP</pub:Computer>, the sender chooses the prefix.
++  // One pass over untrusted input: each tag, then the text after it, is read once.
++  constexpr std::string_view computer = "Computer";
++  // Comments, CDATA sections and processing instructions, which can hold quotes and '>'
++  constexpr std::pair<std::string_view, std::string_view> skipped[] = {
++      {"<!--", "-->"}, {"<![CDATA[", "]]>"}, {"<?", "?>"}};
++
++  size_t tagStart = metadata.find('<');
++  while (tagStart != std::string_view::npos)
++  {
++    const auto skip =
++        std::ranges::find_if(skipped, [&](const auto& markup)
++                             { return metadata.substr(tagStart).starts_with(markup.first); });
++    if (skip != std::ranges::end(skipped))
++    {
++      const size_t skipEnd = metadata.find(skip->second, tagStart + skip->first.size());
++      if (skipEnd == std::string_view::npos)
++        return {};
++      tagStart = metadata.find('<', skipEnd + skip->second.size());
++      continue;
++    }
++
++    size_t nameEnd = tagStart + 1;
++    while (nameEnd < metadata.size() && !IsWhitespace(metadata[nameEnd]) &&
++           metadata[nameEnd] != '>' && metadata[nameEnd] != '/' && metadata[nameEnd] != '<')
++      ++nameEnd;
++    const std::string_view name = metadata.substr(tagStart + 1, nameEnd - tagStart - 1);
++
++    // The end of the tag, skipping quoted attribute values
++    size_t tagEnd = nameEnd;
++    char quote = 0;
++    for (; tagEnd < metadata.size(); ++tagEnd)
++    {
++      const char c = metadata[tagEnd];
++      if (quote)
++        quote = (c == quote) ? 0 : quote;
++      else if (c == '"' || c == '\'')
++        quote = c;
++      else if (c == '>')
++        break;
++    }
++    if (tagEnd == metadata.size())
++      return {};
++
++    const bool isComputer =
++        name.ends_with(computer) &&
++        (name.size() == computer.size() || name[name.size() - computer.size() - 1] == ':') &&
++        (std::isalpha(static_cast<unsigned char>(name.front())) || name.front() == '_');
++    if (!isComputer || metadata[tagEnd - 1] == '/')
++    {
++      tagStart = metadata.find('<', tagEnd + 1);
++      continue;
++    }
++
++    // The text up to the next tag, which must end this element
++    const size_t textEnd = metadata.find('<', tagEnd + 1);
++    if (textEnd == std::string_view::npos)
++      return {};
++
++    std::string_view endTag = metadata.substr(textEnd);
++    if (endTag.starts_with("</") && endTag.substr(2).starts_with(name))
++    {
++      endTag.remove_prefix(2 + name.size());
++      while (!endTag.empty() && IsWhitespace(endTag.front()))
++        endTag.remove_prefix(1);
++      if (endTag.starts_with('>'))
++        return std::string(metadata.substr(tagEnd + 1, textEnd - tagEnd - 1));
++    }
++    tagStart = textEnd;
++  }
++  return {};
++}
++
++DeviceUpdate AddDevice(
++    std::vector<wsd_req_info>& devices,
++    wsd_req_info device,
++    const std::function<std::optional<std::string>(const wsd_req_info&)>& getComputer)
++{
++  const auto known = std::ranges::find(devices, device);
++  if (known == devices.end())
++  {
++    const std::optional<std::string> computer = getComputer(device);
++    device.computer = computer.value_or("");
++    device.metadata_failed = !computer;
++    devices.emplace_back(std::move(device));
++    return DeviceUpdate::ADDED;
++  }
++
++  if (!device.types.empty() &&
++      (known->types.empty() ||
++       (!IsComputer(known->types, known->computer) && IsComputer(device.types, {}))))
++  {
++    known->types = std::move(device.types);
++    return DeviceUpdate::UPDATED;
++  }
++
++  return DeviceUpdate::NONE;
++}
++
++bool RemoveDevice(std::vector<wsd_req_info>& devices, std::string_view address)
++{
++  return std::erase_if(devices, [address](const wsd_req_info& device)
++                       { return device.address == address; }) > 0;
++}
++
++std::vector<std::string> GetServerHosts(const std::vector<wsd_req_info>& devices)
++{
++  std::vector<std::string> hosts;
++  for (const auto& device : devices)
++  {
++    // Nothing shows a device without Types is something else if its metadata request failed
++    if (!IsComputer(device.types, device.computer) &&
++        !(device.types.empty() && device.metadata_failed))
++      continue;
++
++    // pub:Computer is "NAME/Workgroup:WORKGROUP" or "NAME/Domain:DOMAIN"
++    const size_t slash = device.computer.find('/');
++    if (slash != std::string::npos)
++      hosts.emplace_back(device.computer.substr(0, slash));
++    else if (!device.xaddrs_host.empty())
++      hosts.emplace_back(device.xaddrs_host);
++  }
++  return hosts;
++}
++} // namespace WSDiscovery
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.h b/xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..72c23405458be0754c1b1800e2a3aeccc687e7b5
+--- /dev/null
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.h
+@@ -0,0 +1,121 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <functional>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace WSDiscovery
++{
++struct wsd_req_info
++{
++  std::string action; // ToDo: Action probably isn't required to be stored
++  std::string msgid;
++  std::string types;
++  std::string address;
++  std::string xaddrs;
++  std::string xaddrs_host;
++  std::string computer;
++  //! The metadata request failed, so computer being empty doesn't show this isn't a computer
++  bool metadata_failed = false;
++
++  bool operator==(const wsd_req_info& item) const
++  {
++    return ((item.xaddrs == xaddrs) && (item.address == address));
++  }
++};
++
++/*!
++ * \brief Choose the transport address to use from a WS-Discovery XAddrs value.
++ *
++ * XAddrs is a space separated list of URLs, for example one per IP address of the device.
++ * Kodi's WS-Discovery client is IPv4 only, so the first URL with an IPv4 host is chosen.
++ *
++ * \param xaddrs Content of the wsd:XAddrs element
++ * \return The first URL with an IPv4 host, else the first URL, else empty
++ */
++std::string SelectXAddr(std::string_view xaddrs);
++
++/*!
++ * \brief Get the host of a transport address URL.
++ *
++ * \param xaddr A single URL, e.g. "http://192.168.1.2:5357/uuid"
++ * \return The host, or empty if the URL has no scheme or an IPv6 host
++ */
++std::string GetXAddrHost(std::string_view xaddr);
++
++/*!
++ * \brief Check whether a WS-Discovery device is a computer, so it can have SMB shares.
++ *
++ * Printers and scanners also answer a probe for wsdp:Device.
++ *
++ * \param types Content of the wsd:Types element, e.g. "wsdp:Device pub:Computer"
++ * \param computer The pub:Computer value from the device metadata, empty if unknown
++ * \return True if types has a Computer type (any namespace prefix) or computer is set
++ */
++bool IsComputer(std::string_view types, std::string_view computer);
++
++/*!
++ * \brief Get the computer name from the metadata of a device.
++ *
++ * \param metadata The response to a metadata Get
++ * \return The content of the Computer element (any namespace prefix), e.g.
++ *         "NAME/Workgroup:WORKGROUP", or empty if there is none
++ */
++std::string FindComputer(std::string_view metadata);
++
++enum class DeviceUpdate
++{
++  NONE,
++  ADDED,
++  UPDATED,
++};
++
++/*!
++ * \brief Add the device from a Hello, ProbeMatches or ResolveMatches message.
++ *
++ * A device is known by its endpoint address and XAddrs. A new device gets its computer name
++ * from getComputer. Types are optional in ResolveMatches, so a known device takes the Types of
++ * the message if it had none, or if they show it is a computer and its own didn't.
++ *
++ * \param devices The known devices
++ * \param device The device from the message, with xaddrs and xaddrs_host set
++ * \param getComputer Fetches the pub:Computer value of a new device: empty if the metadata has
++ *                    none, nullopt if the request failed
++ * \return What changed in devices
++ */
++DeviceUpdate AddDevice(
++    std::vector<wsd_req_info>& devices,
++    wsd_req_info device,
++    const std::function<std::optional<std::string>(const wsd_req_info&)>& getComputer);
++
++/*!
++ * \brief Remove the device a Bye message is for.
++ *
++ * \param devices The known devices
++ * \param address The endpoint address of the device
++ * \return True if a device was removed
++ */
++bool RemoveDevice(std::vector<wsd_req_info>& devices, std::string_view address);
++
++/*!
++ * \brief Get the hosts to list under smb:// for the known devices.
++ *
++ * Computers are listed by computer name, else by the IPv4 address they were found at. Other
++ * devices are hidden, but only if their Types or metadata show what they are: a device with
++ * no Types whose metadata request failed is listed by address.
++ *
++ * \param devices The known devices
++ * \return One host per listed device
++ */
++std::vector<std::string> GetServerHosts(const std::vector<wsd_req_info>& devices);
++} // namespace WSDiscovery
+diff --git a/xbmc/platform/posix/filesystem/test/CMakeLists.txt b/xbmc/platform/posix/filesystem/test/CMakeLists.txt
+index 88e335ff8b412ef2cb65d2bcc6834d0aa1afa5bb..7ca73e37d19c09a707050b725d56fcfb5ed908d0 100644
+--- a/xbmc/platform/posix/filesystem/test/CMakeLists.txt
++++ b/xbmc/platform/posix/filesystem/test/CMakeLists.txt
+@@ -2,7 +2,8 @@ set(SOURCES)
+ set(HEADERS)
+ 
+ if(TARGET ${APP_NAME_LC}::SmbClient)
+-  list(APPEND SOURCES TestSMBFile.cpp)
++  list(APPEND SOURCES TestSMBFile.cpp
++                      TestSMBWSDiscoveryUtils.cpp)
+ endif()
+ 
+ if(SOURCES)
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBWSDiscoveryUtils.cpp b/xbmc/platform/posix/filesystem/test/TestSMBWSDiscoveryUtils.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..833c4a36a234a7fc03bd27cbab902e5903b085d9
+--- /dev/null
++++ b/xbmc/platform/posix/filesystem/test/TestSMBWSDiscoveryUtils.cpp
+@@ -0,0 +1,282 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "platform/posix/filesystem/SMBWSDiscoveryUtils.h"
++
++#include <functional>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace WSDiscovery;
++
++TEST(TestSMBWSDiscoveryUtils, SelectXAddrSingleUrl)
++{
++  EXPECT_EQ("http://192.0.2.21:5357/d70f62b4-fd3a-0e13-9407-40cbd549fd52",
++            SelectXAddr("http://192.0.2.21:5357/d70f62b4-fd3a-0e13-9407-40cbd549fd52"));
++}
++
++TEST(TestSMBWSDiscoveryUtils, SelectXAddrPrefersIPv4)
++{
++  // As sent by a printer: one URL per address
++  EXPECT_EQ("http://192.0.2.20:3911/",
++            SelectXAddr("http://192.0.2.20:3911/ http://[2001:db8::20]:3911/ "
++                        "http://[fe80::20]:3911/"));
++  EXPECT_EQ("http://192.0.2.20:3911/",
++            SelectXAddr("http://[2001:db8::20]:3911/ http://192.0.2.20:3911/"));
++  EXPECT_EQ("http://192.0.2.20/", SelectXAddr("http://printer.local/ http://192.0.2.20/"));
++}
++
++TEST(TestSMBWSDiscoveryUtils, SelectXAddrFallsBackToFirstUrl)
++{
++  EXPECT_EQ("http://[2001:db8::20]:3911/",
++            SelectXAddr("http://[2001:db8::20]:3911/ http://[fe80::20]:3911/"));
++  EXPECT_EQ("http://server.local:5357/", SelectXAddr("http://server.local:5357/"));
++}
++
++TEST(TestSMBWSDiscoveryUtils, SelectXAddrIgnoresSurroundingWhitespace)
++{
++  EXPECT_EQ("http://192.0.2.21:5357/", SelectXAddr("\n  http://192.0.2.21:5357/\t\r\n"));
++  EXPECT_EQ("http://192.0.2.21:5357/",
++            SelectXAddr("http://[2001:db8::21]:5357/\n\thttp://192.0.2.21:5357/"));
++}
++
++TEST(TestSMBWSDiscoveryUtils, SelectXAddrEmpty)
++{
++  EXPECT_EQ("", SelectXAddr(""));
++  EXPECT_EQ("", SelectXAddr(" \t\r\n"));
++}
++
++TEST(TestSMBWSDiscoveryUtils, GetXAddrHost)
++{
++  EXPECT_EQ("192.0.2.20", GetXAddrHost("http://192.0.2.20:3911/"));
++  EXPECT_EQ("192.0.2.21", GetXAddrHost("http://192.0.2.21/d70f62b4"));
++  EXPECT_EQ("192.0.2.21", GetXAddrHost("http://192.0.2.21"));
++  EXPECT_EQ("server.local", GetXAddrHost("https://server.local:5358/uuid"));
++  EXPECT_EQ("", GetXAddrHost("http://[2001:db8::20]:3911/"));
++  EXPECT_EQ("", GetXAddrHost("192.0.2.20:3911"));
++  EXPECT_EQ("", GetXAddrHost(""));
++}
++
++TEST(TestSMBWSDiscoveryUtils, IsComputerFromTypes)
++{
++  EXPECT_TRUE(IsComputer("wsdp:Device pub:Computer", ""));
++  EXPECT_TRUE(IsComputer("pub:Computer wsdp:Device", ""));
++  // The namespace prefix is chosen by the sender
++  EXPECT_TRUE(IsComputer("d:Device c:Computer", ""));
++  EXPECT_TRUE(IsComputer("Computer", ""));
++  EXPECT_TRUE(IsComputer("\twsdp:Device\n pub:Computer ", ""));
++}
++
++TEST(TestSMBWSDiscoveryUtils, IsComputerRejectsOtherDevices)
++{
++  EXPECT_FALSE(IsComputer("wsdp:Device wprt:PrintDeviceType wscn:ScanDeviceType", ""));
++  EXPECT_FALSE(IsComputer("wsdp:Device", ""));
++  EXPECT_FALSE(IsComputer("wsdp:Device pub:ComputerSystem", ""));
++  EXPECT_FALSE(IsComputer("", ""));
++}
++
++TEST(TestSMBWSDiscoveryUtils, IsComputerFromMetadata)
++{
++  // Types are optional in ResolveMatches, the metadata names the computer
++  EXPECT_TRUE(IsComputer("", "SERVER/Workgroup:WORKGROUP"));
++  EXPECT_TRUE(IsComputer("wsdp:Device", "SERVER/Domain:example.com"));
++}
++
++TEST(TestSMBWSDiscoveryUtils, FindComputer)
++{
++  // As in wsdd's metadata response
++  EXPECT_EQ("SERVER/Workgroup:WORKGROUP",
++            FindComputer("<wsdp:Relationship Type=\"http://schemas.xmlsoap.org/ws/2006/02/devprof/"
++                         "host\"><wsdp:Host><wsa:EndpointReference><wsa:Address>urn:uuid:2"
++                         "</wsa:Address></wsa:EndpointReference><wsdp:Types>pub:Computer"
++                         "</wsdp:Types><wsdp:ServiceId>urn:uuid:2</wsdp:ServiceId>"
++                         "<pub:Computer>SERVER/Workgroup:WORKGROUP</pub:Computer></wsdp:Host>"
++                         "</wsdp:Relationship>"));
++  // The namespace prefix is chosen by the sender
++  EXPECT_EQ("SERVER/Domain:example.com",
++            FindComputer("<c:Computer>SERVER/Domain:example.com</c:Computer>"));
++  EXPECT_EQ("SERVER/Workgroup:WORKGROUP",
++            FindComputer("<pub:Computer xmlns:pub=\"http://schemas.microsoft.com/windows/pub/"
++                         "2005/07\">SERVER/Workgroup:WORKGROUP</pub:Computer>"));
++  EXPECT_EQ("SERVER", FindComputer("<Computer>SERVER</Computer>"));
++  EXPECT_EQ("SERVER", FindComputer("<pub:Computer note='>'>SERVER</pub:Computer >"));
++  EXPECT_EQ("SERVER", FindComputer("<pub:Computer/><pub:Computer>SERVER</pub:Computer>"));
++}
++
++TEST(TestSMBWSDiscoveryUtils, FindComputerSkipsCommentsAndCData)
++{
++  EXPECT_EQ("SERVER", FindComputer("<!-- user's host --><pub:Computer>SERVER</pub:Computer>"));
++  EXPECT_EQ("SERVER", FindComputer("<!-- <pub:Computer>OLD</pub:Computer> -->"
++                                   "<pub:Computer>SERVER</pub:Computer>"));
++  EXPECT_EQ("SERVER", FindComputer("<x><![CDATA[ it's <pub:Computer>OLD</pub:Computer>]]></x>"
++                                   "<pub:Computer>SERVER</pub:Computer>"));
++  EXPECT_EQ("SERVER", FindComputer("<?note it's > 1?><pub:Computer>SERVER</pub:Computer>"));
++  EXPECT_EQ("", FindComputer("<!-- <pub:Computer>OLD</pub:Computer>"));
++}
++
++TEST(TestSMBWSDiscoveryUtils, FindComputerLargeValue)
++{
++  // The metadata comes from any host on the network, so its size has no limit
++  const std::string name(1024 * 1024, 'A');
++  EXPECT_EQ(name, FindComputer("<pub:Computer>" + name + "</pub:Computer>"));
++  EXPECT_EQ("", FindComputer("<pub:Computer>" + name));
++}
++
++TEST(TestSMBWSDiscoveryUtils, FindComputerWithoutComputerElement)
++{
++  EXPECT_EQ("", FindComputer("<wsdp:FriendlyName>Printer</wsdp:FriendlyName>"));
++  // A type name is not the element
++  EXPECT_EQ("", FindComputer("<wsd:Types>wsdp:Device pub:Computer</wsd:Types>"));
++  EXPECT_EQ("", FindComputer("<pub:ComputerName>SERVER</pub:ComputerName>"));
++  EXPECT_EQ("", FindComputer("<pub:MyComputer>SERVER</pub:MyComputer>"));
++  EXPECT_EQ("", FindComputer("<pub:Computer/>SERVER</pub:Computer>"));
++  EXPECT_EQ("", FindComputer("<a:Computer>SERVER</b:Computer>"));
++  EXPECT_EQ("", FindComputer("<pub:Computer><x>SERVER</x></pub:Computer>"));
++  EXPECT_EQ("", FindComputer("<pub:Computer note=\"SERVER>"));
++  EXPECT_EQ("", FindComputer(""));
++}
++
++namespace
++{
++wsd_req_info Device(std::string types, std::string address, std::string host)
++{
++  wsd_req_info device;
++  device.types = std::move(types);
++  device.address = std::move(address);
++  device.xaddrs = "http://" + host + ":5357/" + device.address;
++  device.xaddrs_host = std::move(host);
++  return device;
++}
++
++// Default: the metadata request fails
++struct GetComputer
++{
++  std::optional<std::string> computer;
++  int calls = 0;
++
++  std::optional<std::string> operator()(const wsd_req_info&)
++  {
++    ++calls;
++    return computer;
++  }
++};
++} // unnamed namespace
++
++TEST(TestSMBWSDiscoveryUtils, ServerHostsListComputersOnly)
++{
++  std::vector<wsd_req_info> devices;
++  GetComputer named{"SERVER/Workgroup:WORKGROUP"};
++  GetComputer failed;
++
++  // A printer whose metadata has no computer name
++  AddDevice(devices, Device("wsdp:Device wprt:PrintDeviceType", "urn:uuid:1", "192.0.2.20"),
++            std::ref(failed));
++  AddDevice(devices, Device("wsdp:Device pub:Computer", "urn:uuid:2", "192.0.2.21"),
++            std::ref(named));
++  // A computer whose metadata request failed is listed by IP
++  AddDevice(devices, Device("wsdp:Device pub:Computer", "urn:uuid:3", "192.0.2.22"),
++            std::ref(failed));
++  // A computer with no IPv4 address can't be listed
++  AddDevice(devices, Device("wsdp:Device pub:Computer", "urn:uuid:4", ""), std::ref(failed));
++
++  EXPECT_EQ((std::vector<std::string>{"SERVER", "192.0.2.22"}), GetServerHosts(devices));
++}
++
++TEST(TestSMBWSDiscoveryUtils, AddDeviceFetchesComputerOnce)
++{
++  std::vector<wsd_req_info> devices;
++  GetComputer named{"SERVER/Workgroup:WORKGROUP"};
++  const wsd_req_info device = Device("wsdp:Device pub:Computer", "urn:uuid:2", "192.0.2.21");
++
++  EXPECT_EQ(DeviceUpdate::ADDED, AddDevice(devices, device, std::ref(named)));
++  EXPECT_EQ(DeviceUpdate::NONE, AddDevice(devices, device, std::ref(named)));
++  EXPECT_EQ(1, named.calls);
++  EXPECT_EQ(1U, devices.size());
++  EXPECT_EQ("SERVER/Workgroup:WORKGROUP", devices.front().computer);
++}
++
++TEST(TestSMBWSDiscoveryUtils, AddDeviceListsUnknownDeviceByAddress)
++{
++  // A Hello with Types but no XAddrs only triggers a Resolve. Its ResolveMatches has no Types,
++  // and the metadata request fails, so nothing shows this isn't a computer.
++  std::vector<wsd_req_info> devices;
++  GetComputer failed;
++  EXPECT_EQ(DeviceUpdate::ADDED,
++            AddDevice(devices, Device("", "urn:uuid:2", "192.0.2.21"), std::ref(failed)));
++  EXPECT_EQ((std::vector<std::string>{"192.0.2.21"}), GetServerHosts(devices));
++  EXPECT_EQ(DeviceUpdate::NONE,
++            AddDevice(devices, Device("", "urn:uuid:2", "192.0.2.21"), std::ref(failed)));
++
++  // Metadata without a Computer element does show it
++  GetComputer none{""};
++  AddDevice(devices, Device("", "urn:uuid:3", "192.0.2.22"), std::ref(none));
++  EXPECT_EQ((std::vector<std::string>{"192.0.2.21"}), GetServerHosts(devices));
++}
++
++TEST(TestSMBWSDiscoveryUtils, AddDeviceListsComputerFromLaterTypes)
++{
++  std::vector<wsd_req_info> devices;
++  GetComputer none{""};
++
++  // A ResolveMatches without Types, and metadata without a Computer element
++  EXPECT_EQ(DeviceUpdate::ADDED,
++            AddDevice(devices, Device("", "urn:uuid:2", "192.0.2.21"), std::ref(none)));
++  EXPECT_TRUE(GetServerHosts(devices).empty());
++
++  // A later Hello for the same endpoint has them
++  EXPECT_EQ(DeviceUpdate::UPDATED,
++            AddDevice(devices, Device("wsdp:Device pub:Computer", "urn:uuid:2", "192.0.2.21"),
++                      std::ref(none)));
++  EXPECT_EQ(1, none.calls);
++  EXPECT_EQ((std::vector<std::string>{"192.0.2.21"}), GetServerHosts(devices));
++}
++
++TEST(TestSMBWSDiscoveryUtils, AddDeviceHidesUnknownDeviceFromLaterTypes)
++{
++  std::vector<wsd_req_info> devices;
++  GetComputer failed;
++  AddDevice(devices, Device("", "urn:uuid:1", "192.0.2.20"), std::ref(failed));
++
++  EXPECT_EQ(DeviceUpdate::UPDATED,
++            AddDevice(devices,
++                      Device("wsdp:Device wprt:PrintDeviceType", "urn:uuid:1", "192.0.2.20"),
++                      std::ref(failed)));
++  EXPECT_TRUE(GetServerHosts(devices).empty());
++}
++
++TEST(TestSMBWSDiscoveryUtils, AddDeviceKeepsOtherDevicesHidden)
++{
++  std::vector<wsd_req_info> devices;
++  GetComputer failed;
++  const wsd_req_info printer =
++      Device("wsdp:Device wprt:PrintDeviceType", "urn:uuid:1", "192.0.2.20");
++
++  EXPECT_EQ(DeviceUpdate::ADDED, AddDevice(devices, printer, std::ref(failed)));
++  EXPECT_EQ(DeviceUpdate::NONE, AddDevice(devices, printer, std::ref(failed)));
++  EXPECT_EQ(DeviceUpdate::NONE,
++            AddDevice(devices, Device("", "urn:uuid:1", "192.0.2.20"), std::ref(failed)));
++  EXPECT_TRUE(GetServerHosts(devices).empty());
++}
++
++TEST(TestSMBWSDiscoveryUtils, RemoveDeviceByAddress)
++{
++  std::vector<wsd_req_info> devices;
++  GetComputer named{"SERVER/Workgroup:WORKGROUP"};
++  AddDevice(devices, Device("wsdp:Device pub:Computer", "urn:uuid:2", "192.0.2.21"),
++            std::ref(named));
++
++  EXPECT_FALSE(RemoveDevice(devices, "urn:uuid:9"));
++  EXPECT_EQ(1U, devices.size());
++  EXPECT_TRUE(RemoveDevice(devices, "urn:uuid:2"));
++  EXPECT_TRUE(devices.empty());
++  EXPECT_TRUE(GetServerHosts(devices).empty());
++}
