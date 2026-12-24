@@ -185,6 +185,13 @@ pk = read('xbmc/settings/HadesProfilesKodi.cpp')
 need(re.search(r'return !si->GetTranslatableOptions\(\)\.empty\(\) \|\| si->GetStep\(\) <= 1 \|\|\n'
                r'\s*\(value - si->GetMinimum\(\)\) % si->GetStep\(\) == 0;', body(pk, 'bool ValidFor(')) is not None,
      'a profile takes a number of a setting only on the step of the setting')
+on_import = body(pk, 'void ImportProfiles(')
+failed = on_import.partition('case FILES::Outcome::FAILED:')[2]
+need('settings.SetString(SETTING_TEXT, previous) && settings.GetString(SETTING_TEXT) == previous'
+     in on_import and 'if (result.restorationFailed)' in failed and
+     'profiles = Saved(settings, nullptr);' in failed and 'Tell(VideoLabel(65837));' in failed and
+     'FileText(60796)' not in failed and failed.find('Tell(VideoLabel(65837));') < failed.find('break;'),
+     'a failed restore reloads the actual profiles and warns before leaving the import dialog')
 editor = body(pk, 'void EditProfile(')
 need('const int settingsAt = static_cast<int>(items.size());\n    for (const Set& s : p.sets)' in editor and
      'else if (chosen >= settingsAt && chosen < addAt)' in editor and

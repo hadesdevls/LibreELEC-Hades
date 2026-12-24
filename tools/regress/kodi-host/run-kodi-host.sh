@@ -339,8 +339,9 @@
 #             (profiles/profiles_src.py: the settings, the decision of each video with its first picture, every
 #             reader of the settings that a profile sets, the player information, kodi.log, the text refused, the
 #             reset of Hades, the question of the button, the strings), with their mutants; and the profile chosen
-#             by first-picture conditions (profiles/video_test.cpp), and the profile chosen
-#             by hand for a film (profiles/chosen_test.cpp: kept by its name, "none", the memory of the films) and
+#             by first-picture conditions (profiles/video_test.cpp), failed imports (profiles/undo_test.cpp)
+#             and the profile chosen by hand for a film (profiles/chosen_test.cpp: kept by its name, "none",
+#             the memory of the films) and
 #             in the source (profiles/chosen_src.py: the entry in the video settings of the player, the film kept
 #             by the key of its output, the video decided again, what native output read of it read again)
 #   scopes    (2.0) the video analyser: its arithmetic with pictures made here (scopes/scopes_test.cpp:
@@ -692,6 +693,7 @@ build() {
                   /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       profiles) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/profiles_test.cpp -o $D/t ;;
       profilevideo) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/video_test.cpp -o $D/t ;;
+      profileundo) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/undo_test.cpp -o $D/t ;;
       profiles_src) cp $S/profiles/profiles_src.py $D/t ;;
       # (2.0) the video analyser: its arithmetic, its engine (Kodi's file with the GLES headers of the build folder,
       # on llvmpipe), its source; the picture profiles in a file
@@ -1423,7 +1425,7 @@ run() {
     jobmanager-tsan|largetexture-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 600 $D/t ;;
     jobmanager|largetexture) timeout 600 $D/t ;;
     # (its files in a folder of its own under the test's)
-    profilesio|profilevideo) TMPDIR=$D timeout 120 $D/t ;;
+    profilesio|profilevideo|profileundo) TMPDIR=$D timeout 120 $D/t ;;
     linebreak) $D/t $D/ref.txt ;;
     # (its files in a folder of its own under the test's)
     lang-overlay) timeout 120 $D/t $D/work ;;
@@ -1596,6 +1598,7 @@ pass_re() {
     deeprgb) echo '^DEEPRGB-TEST PASSED$' ;;
     deeprgb_gl) echo '^0 failed$' ;;
     profilevideo) echo '^ALL PASSED: 88 of 88$' ;;
+    profileundo) echo '^ALL PASSED: 22 of 22$' ;;
     profiles) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     profiles_src) echo '^PROFILES-SRC PASSED$' ;;
     scopes|scopes_gl) echo '^PASSED$' ;;
@@ -3240,8 +3243,8 @@ STAGES="$STAGES deeprgb"
 # manual selection (profiles/chosen_test.cpp, profiles/chosen_src.py), both lists across account switches
 # (profiles/filmfiles_test.cpp), and their mutants
 stage_profiles() {
-  check profiles profiles_src chosen chosen_src filmfiles profilevideo
-  mutants profiles profiles_src chosen chosen_src filmfiles profilevideo
+  check profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo
+  mutants profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo
   mutants_clean
 }
 STAGES="$STAGES profiles"

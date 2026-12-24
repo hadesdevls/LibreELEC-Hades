@@ -75,7 +75,7 @@ def faults(text, en, labels=None):
             out.append('entry %d has no numeric id' % n)
             continue
         i = int(ctxt[1:])
-        if labels is not None and (65800 <= i <= 65808 or 65820 <= i <= 65836):
+        if labels is not None and (65800 <= i <= 65808 or 65820 <= i <= 65837):
             labels[i] = msgstr
         if i in seen:
             out.append('id %d twice' % i)
@@ -134,7 +134,7 @@ def bitmap_labels(labels):
 
 
 def picture_labels(labels):
-    words = [(labels.get(i) or '').strip() for i in range(65830, 65837)]
+    words = [(labels.get(i) or '').strip() for i in range(65830, 65838)]
     return all(words) and len(set(words)) == len(words)
 
 
@@ -189,12 +189,12 @@ def main():
     self_test(core)
     rate_options(k, core)
     check(picture_labels(core), 'missing or ambiguous English picture profile conditions')
-    for key in range(65830, 65837):
+    for key in range(65830, 65838):
         missing = dict(core)
         missing.pop(key, None)
         check(not picture_labels(missing), 'missing picture profile label accepted: #%d' % key)
         same = dict(core)
-        same[key] = core.get(key + 1 if key < 65836 else 65830)
+        same[key] = core.get(key + 1 if key < 65837 else 65830)
         check(not picture_labels(same), 'duplicate picture profile label accepted: #%d' % key)
     check(bitmap_labels(core), 'incomplete English bitmap controls')
     for key in range(65820, 65830):
