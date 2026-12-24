@@ -2409,8 +2409,8 @@ MUTANTS = [
       [('      <menu mod="longpress">PlayerProcessInfo</menu>\n', '      <menu>PlayerProcessInfo</menu>\n', 2)],
       {'keymap_check': 4}),
     # ---- the sentence of the player information and the frames that Kodi loses (CLostFrames, Notes())
-    m('lost-never-said', PI, [('  if (in.lostSustained && (in.dropped > 0 || in.skipped > 0) && in.rateFit != "mismatch")',
-                               '  if (false)')], {'verdict': 4}),
+    m('lost-never-said', PI, [('  else if (in.lostSustained && (in.dropped > 0 || in.skipped > 0) && in.rateFit != "mismatch")',
+                               '  else if (false)')], {'verdict': 4}),
     m('lost-burst-sustained', PI, [('  static constexpr int MIN_PARTS = 2;', '  static constexpr int MIN_PARTS = 1;')],
       {'verdict': 4}),
     m('lost-no-settling', PI, [('    if (m_last.valid && now >= m_settleUntil)', '    if (m_last.valid)')],
