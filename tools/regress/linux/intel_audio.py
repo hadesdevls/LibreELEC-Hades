@@ -67,7 +67,7 @@ def one(expr, body):
 
 
 def functions(source, names):
-    return "\n\n".join(one(r"^(?:static )?(?:void|int) " + name + r"\([^;{]*\)\n\{.*?^\}",
+    return "\n\n".join(one(r"^(?:static )?(?:void|int|bool) " + name + r"\([^;{]*\)\n\{.*?^\}",
                            source) for name in names.split())
 
 
@@ -95,6 +95,7 @@ def driver(files):
                           hdmi_get_pin_cvt_mux hdmi_pcm_setup_pin hdmi_pcm_reset_pin update_eld
                           snd_hda_hdmi_generic_pcm_prepare snd_hda_hdmi_generic_pcm_cleanup
                           hdmi_pcm_close"""),
+        functions(intel, "intel_dev_selected") if "static bool intel_dev_selected(" in intel else "",
         functions(intel, "intel_pin_hbr_setup") if "static int intel_pin_hbr_setup(" in intel else "",
         functions(intel, f"{restore} i915_pin_cvt_fixup i915_hsw_prepare i915_hsw_setup_stream "
                          "intel_hsw_common_init"),
@@ -138,18 +139,18 @@ def main():
         ]
         before = run(work, "Before the fixes", driver(base), ept + [
             "tiger-lake", "read-count", "entry", "eligibility", "failed-commands", "rejected-open", "stale-eld",
-            "playback", "mode-change", "reset", "reprepare",
+            "playback", "mode-change", "reset", "reprepare", "single-restore",
         ])
         intermediate = run(work, "Before checking pin encoding", driver(unverified), ept)
         code = driver(fixed)
         checks = run(work, "Current driver", code)
-        require(checks == before == intermediate and checks >= 17577, "Incomplete comparison")
+        require(checks == before == intermediate and checks >= 17595, "Incomplete comparison")
         for why, old, new, expected in [
             ("Select EPT on DG1", "codec->core.vendor_id == 0x80862812 ||",
              "codec->core.vendor_id == 0x80862814 || codec->core.vendor_id == 0x80862812 ||",
              ["other-ept"]),
             ("Accept a failed entry read", "entry < 0 || dev_id < 0", "dev_id < 0", ["entry-read"]),
-            ("Skip EPT device confirmation", "snd_hda_get_dev_select(codec, nid) != dev_id",
+            ("Skip EPT device confirmation", "!intel_dev_selected(codec, nid, dev_id)",
              "false", ["reselect", "select-lost", "entry-confirm", "failed-prepare"]),
             ("Accept a malformed control", "if (ctl > 0xff)", "if (ctl == ~0U)",
              ["pin-invalid", "failed-prepare"]),
@@ -174,8 +175,12 @@ def main():
             ("Include DG1", "codec->core.vendor_id != 0x80862812 &&",
              "codec->core.vendor_id != 0x80862814 && codec->core.vendor_id != 0x80862812 &&",
              ["other-codecs", "read-count"]),
-            ("Skip device confirmation", "snd_hda_get_dev_select(codec, nid) != per_pin->dev_id",
+            ("Skip device confirmation", "!intel_dev_selected(codec, nid, per_pin->dev_id)",
              "false", ["entry", "read-count"]),
+            ("Trust the entry of a port with only one", "if (entry > 0 && !dev_id)", "if (false)",
+             ["single-prepare", "single-restore"]),
+            ("Take any entry for the first", "return !snd_hda_get_num_devices(codec, nid);",
+             "return true;", ["select-lost", "failed-prepare"]),
             ("Ignore monitor presence", "!per_pin->sink_eld.monitor_present ||", "",
              ["eligibility"]),
             ("Lose a control bit", " ctl | PIN_OUT);", " (ctl & ~0x80) | PIN_OUT);",

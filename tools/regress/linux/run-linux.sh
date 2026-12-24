@@ -142,7 +142,7 @@ stage_intelhdmi() {
      ! grep -aq '^FAIL' "$L" && awk -F ' Checks ' '
        NF == 2 {
          split($2, words, " ")
-         if ($1 in seen || words[1] !~ /^[0-9]+$/ || words[1] + 0 < 17577) exit 1
+         if ($1 in seen || words[1] !~ /^[0-9]+$/ || words[1] + 0 < 17595) exit 1
          if (!checks) checks = words[1]
          if (words[1] != checks) exit 1
          if ($1 == "Current driver" ? $2 != checks : $2 !~ /^[0-9]+ caught .+/) exit 1
@@ -150,7 +150,7 @@ stage_intelhdmi() {
          n++
        }
        END {
-         if (n != 19 || !seen["Current driver"] || !seen["Before the fixes"] ||
+         if (n != 21 || !seen["Current driver"] || !seen["Before the fixes"] ||
              !seen["Before checking pin encoding"]) exit 1
        }' "$L"; then
     rg_item intelhdmi PASSED "Intel HDMI audio, hotplug and stream setup"

@@ -14,17 +14,42 @@ PCM tied to that converter. Confirm selection before writing and
 read back the result before reporting recovery. Keep every other
 control bit without polling or adding a delay.
 
+snd_hda_set_dev_select() does nothing on a port with a single device
+entry, so the codec may still report the entry of a DisplayPort hub
+that was there before. Entry 0 is the one in use on such a port.
+
 Thanks to zhang1yun1 for the Tiger Lake case in
 https://github.com/flhs0606/LibreELEC-Hades/pull/2.
 ---
- sound/hda/codecs/hdmi/intelhdmi.c | 72 ++++++++++++++++--------
- 1 file changed, 47 insertions(+), 25 deletions(-)
+ sound/hda/codecs/hdmi/intelhdmi.c | 86 ++++++++++++++++++++++---------
+ 1 file changed, 61 insertions(+), 25 deletions(-)
 
 diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi.c
-index cffa060..d51413b 100644
+index cffa060..36f39bd 100644
 --- a/sound/hda/codecs/hdmi/intelhdmi.c
 +++ b/sound/hda/codecs/hdmi/intelhdmi.c
-@@ -476,41 +476,63 @@ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+@@ -440,6 +440,20 @@ static void i915_hsw_prepare(struct hda_codec *codec,
+ 	}
+ }
+ 
++/*
++ * Whether the port uses this device entry. A port that leaves a DisplayPort
++ * hub for a single display ignores selection from then on, but can still
++ * report the entry that the hub used last.
++ */
++static bool intel_dev_selected(struct hda_codec *codec, hda_nid_t nid, int dev_id)
++{
++	int entry = snd_hda_get_dev_select(codec, nid);
++
++	if (entry > 0 && !dev_id)
++		return !snd_hda_get_num_devices(codec, nid);
++	return entry == dev_id;
++}
++
+ /* setup_stream ops override for HSW+ */
+ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+ 				 hda_nid_t pin_nid, int dev_id, u32 stream_tag,
+@@ -476,41 +490,63 @@ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
  }
  
  /*
@@ -68,36 +93,36 @@ index cffa060..d51413b 100644
 +	    per_pin->pcm != get_hdmi_pcm(spec, idx) || per_pin->dev_id < 0 ||
 +	    !per_pin->sink_eld.monitor_present || !per_pin->sink_eld.eld_valid)
 +		return;
-+
-+	pcm = get_pcm_rec(spec, idx);
-+	if (!pcm || pcm->stream->nid != per_pin->cvt_nid)
-+		return;
  
 -	if (codec->core.vendor_id != 0x8086281c)
-+	ctl = snd_hda_codec_read(codec, nid, 0, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
-+	if (ctl > 0xff || (ctl & PIN_OUT))
++	pcm = get_pcm_rec(spec, idx);
++	if (!pcm || pcm->stream->nid != per_pin->cvt_nid)
  		return;
 -	if (per_pin->pcm_idx < 0 ||
 -	    !test_bit(per_pin->pcm_idx, &spec->pcm_in_use) ||
 -	    !per_pin->sink_eld.eld_valid)
 +
-+	/* A single-entry port can accept device selection as a no-op. */
-+	if (snd_hda_get_dev_select(codec, nid) != per_pin->dev_id)
++	ctl = snd_hda_codec_read(codec, nid, 0, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
++	if (ctl > 0xff || (ctl & PIN_OUT))
  		return;
  
 -	pinctl = snd_hda_codec_read(codec, per_pin->pin_nid, 0,
 -				    AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
 -	if (pinctl < 0 || (pinctl & PIN_OUT))
++	/* Selection can succeed without effect. */
++	if (!intel_dev_selected(codec, nid, per_pin->dev_id))
+ 		return;
+ 
+-	snd_hda_codec_write(codec, per_pin->pin_nid, 0,
+-			    AC_VERB_SET_PIN_WIDGET_CONTROL, pinctl | PIN_OUT);
 +	err = snd_hda_codec_write(codec, nid, 0, AC_VERB_SET_PIN_WIDGET_CONTROL,
 +				  ctl | PIN_OUT);
 +	if (err < 0) {
 +		codec_warn(codec, "HDMI pin 0x%x device %d: output enable failed (%d)\n",
 +			   nid, per_pin->dev_id, err);
- 		return;
++		return;
 +	}
- 
--	snd_hda_codec_write(codec, per_pin->pin_nid, 0,
--			    AC_VERB_SET_PIN_WIDGET_CONTROL, pinctl | PIN_OUT);
++
 +	/* A successful write only means the command was sent. */
 +	after = snd_hda_codec_read(codec, nid, 0, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
 +	if (after != (ctl | PIN_OUT)) {
@@ -112,7 +137,7 @@ index cffa060..d51413b 100644
  }
  
  /* pin_cvt_fixup ops override for HSW+ and VLV+ */
-@@ -522,7 +544,7 @@ static void i915_pin_cvt_fixup(struct hda_codec *codec,
+@@ -522,7 +558,7 @@ static void i915_pin_cvt_fixup(struct hda_codec *codec,
  		haswell_verify_D0(codec, per_pin->cvt_nid, per_pin->pin_nid);
  		if (!snd_hda_set_dev_select(codec, per_pin->pin_nid,
  					    per_pin->dev_id))

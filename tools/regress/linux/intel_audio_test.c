@@ -114,7 +114,7 @@ static struct {
 	bool selection_failed, stale_entry, write_error, dropped, no_hbr, non_pcm, wrong_entry;
 	int selected, expected, fail_read, verify_entry;
 	enum ept_fault fault;
-	bool ept, invalid_write;
+	bool ept, invalid_write, single_entry;
 	unsigned int other_ctl;
 	unsigned int probes, selects, pin_reads, streams, cleanups, digital_writes;
 	hda_nid_t cleaned;
@@ -195,8 +195,21 @@ static unsigned int snd_hda_query_pin_caps(struct hda_codec *codec, hda_nid_t ni
 	return hw.no_hbr ? 0 : AC_PINCAP_HBR;
 }
 
+static inline unsigned int snd_hda_get_num_devices(struct hda_codec *codec, hda_nid_t nid)
+{
+	return hw.single_entry ? 0 : 1; /* AC_PAR_DEVLIST_LEN counts from 0. */
+}
+
+/* Verbs reach the entry that is selected, if the port has more than one. */
+static bool other_entry(void)
+{
+	return !hw.single_entry && hw.selected != hw.expected;
+}
+
 static int snd_hda_set_dev_select(struct hda_codec *codec, int nid, int dev)
 {
+	if (hw.single_entry)
+		return 0; /* As in the kernel, without a verb. */
 	if (hw.ept) {
 		hw.selects++;
 		if (hw.fault == BAD_SELECTION)
@@ -231,12 +244,12 @@ static unsigned int snd_hda_codec_read(struct hda_codec *codec, int nid, int fla
 		return hw.digital << 16;
 	if (verb != AC_VERB_GET_PIN_WIDGET_CONTROL)
 		abort();
-	if (hw.selected != hw.expected || nid != 5)
+	if (other_entry() || nid != 5)
 		hw.wrong_entry = true;
 	hw.reads++;
 	if (hw.ept) {
 		hw.pin_reads++;
-		if (hw.selected != hw.expected)
+		if (other_entry())
 			return hw.other_ctl;
 		if (hw.pin_reads == 1 && hw.fault == INVALID_PIN)
 			return 0x100;
@@ -261,14 +274,14 @@ static int snd_hda_codec_write(struct hda_codec *codec, int nid, int flags,
 		return 0;
 	if (verb != AC_VERB_SET_PIN_WIDGET_CONTROL)
 		abort();
-	if (hw.selected != hw.expected || nid != 5)
+	if (other_entry() || nid != 5)
 		hw.wrong_entry = true;
 	hw.writes++;
 	if (hw.ept && value > 0xff) {
 		hw.invalid_write = true;
 		return -EINVAL;
 	}
-	if (hw.ept && hw.selected != hw.expected) {
+	if (hw.ept && other_entry()) {
 		hw.other_ctl = value;
 		return 0;
 	}
@@ -772,6 +785,29 @@ static void test_pending(unsigned int id, bool to_hbr, int path)
 	release_pcm();
 }
 
+/* The port had a DisplayPort hub and now has a single display. Selection does
+ * nothing there, and the last entry of the hub is still the one reported.
+ */
+static void test_single_entry(unsigned int id)
+{
+	const unsigned int formats[] = { 0x11, 0x9817, 0x11 };
+	struct hdmi_spec_per_pin *p = active_pin(id, 0, false);
+
+	hw.single_entry = true;
+	hw.selected = 1;
+	check("single-prepare", !open_pcm());
+	for (size_t i = 0; i < ARRAY_SIZE(formats); i++) {
+		unsigned int fmt = formats[i], ctl = fmt == 0x9817 ? 0x63 : 0x60;
+
+		check("single-prepare", !prepare_pcm(fmt, 4) && p->setup && hw.ctl == ctl &&
+		      hw.format == fmt && hw.digital == (0xa0U | (fmt == 0x9817)) && !hw.wrong_entry);
+		reconnect(p, ctl & ~PIN_OUT);
+		check("single-restore", hw.ctl == ctl && hw.recovered == i + 1 && !hw.wrong_entry);
+		hw.ctl |= PIN_OUT; /* Do not let one check depend on the other. */
+	}
+	release_pcm();
+}
+
 int main(void)
 {
 	test_models();
@@ -791,6 +827,8 @@ int main(void)
 		}
 	test_faults(TGL);
 	test_faults(ADLP);
+	test_single_entry(TGL);
+	test_single_entry(ADLP);
 	test_open();
 	test_caps();
 	test_playback(TGL, false);

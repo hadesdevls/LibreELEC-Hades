@@ -11,9 +11,12 @@ can start in HBR with a native pin, or in PCM with an HBR pin.
 On the Tiger Lake and Alder Lake-P codecs that check PIN_OUT, verify
 the selected entry and the full pin control after an encoding change.
 A stable entry takes one query in place of the usual selection, with
-no new write or wait. Leave the converter untouched on failure. Clear
-the failed prepare state after balancing keep-alive. Keep the PCM and
-converter reserved, so a retry or close can still use them.
+no new write or wait. A port with a single entry takes no selection
+and is not refused for the entry that it reports.
+
+Leave the converter untouched on failure. Clear the failed prepare
+state after balancing keep-alive. Keep the PCM and converter reserved,
+so a retry or close can still use them.
 
 An ELD notification may reattach the open PCM even before a retry.
 Keep the failure with the PCM across device changes. Restore routing
@@ -96,11 +99,11 @@ index be14b08f0d52..d7e630dcb0f1 100644
  
  enum {
 diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi.c
-index d51413ba9592..06c947ae1b68 100644
+index 36f39bdaa669..b23ff49957ba 100644
 --- a/sound/hda/codecs/hdmi/intelhdmi.c
 +++ b/sound/hda/codecs/hdmi/intelhdmi.c
-@@ -440,6 +440,48 @@ static void i915_hsw_prepare(struct hda_codec *codec,
- 	}
+@@ -454,6 +454,48 @@ static bool intel_dev_selected(struct hda_codec *codec, hda_nid_t nid, int dev_i
+ 	return entry == dev_id;
  }
  
 +/*
@@ -125,7 +128,7 @@ index d51413ba9592..06c947ae1b68 100644
 +		err = snd_hda_set_dev_select(codec, nid, dev_id);
 +		if (err < 0)
 +			return err;
-+		if (snd_hda_get_dev_select(codec, nid) != dev_id)
++		if (!intel_dev_selected(codec, nid, dev_id))
 +			return -EIO;
 +	}
 +
@@ -148,7 +151,7 @@ index d51413ba9592..06c947ae1b68 100644
  /* setup_stream ops override for HSW+ */
  static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
  				 hda_nid_t pin_nid, int dev_id, u32 stream_tag,
-@@ -472,6 +514,17 @@ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+@@ -486,6 +528,17 @@ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
  		silent_stream_set_kae(codec, per_pin, true);
  	}
  
@@ -166,7 +169,7 @@ index d51413ba9592..06c947ae1b68 100644
  	return res;
  }
  
-@@ -693,6 +746,9 @@ static int intel_hsw_common_init(struct hda_codec *codec, hda_nid_t vendor_nid,
+@@ -707,6 +760,9 @@ static int intel_hsw_common_init(struct hda_codec *codec, hda_nid_t vendor_nid,
  
  	spec->ops.prepare = i915_hsw_prepare;
  	spec->ops.setup_stream = i915_hsw_setup_stream;
