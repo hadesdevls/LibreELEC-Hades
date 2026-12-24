@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 21 Sep 2026 19:10:12 +0100
+Subject: [PATCH] [Disc] Report whether a tray operation moved the drive.
+
+A rejected eject leaves the disc where it was, yet everything cached about
+it was discarded and read again, and a job still identifying the disc was
+told to stop. IDiscDriveHandler now reports whether the drive actually
+moved, and both only happen when it did.
+
+(cherry picked from commit 5ea85c611cdfbb248b4bab2434e8c8d4f534f4cf)
+
+Hades: the drive of this tree also says in the log why an eject failed,
+and the disc is unmounted before the tray is asked to open.
+---
+ .../storage/discs/DiscDriveHandlerPosix.cpp   | 26 +++++++-------
+ .../storage/discs/DiscDriveHandlerPosix.h     |  6 ++--
+ xbmc/platform/win32/WIN32Util.cpp             |  4 +--
+ .../storage/discs/Win32DiscDriveHandler.cpp   | 19 ++++++-----
+ .../storage/discs/Win32DiscDriveHandler.h     |  6 ++--
+ xbmc/storage/MediaManager.cpp                 | 34 ++++++++++---------
+ xbmc/storage/MediaManager.h                   |  4 +--
+ xbmc/storage/discs/IDiscDriveHandler.h        |  9 +++--
+ xbmc/test/TestMediaManager.cpp                |  6 ++--
+ 9 files changed, 61 insertions(+), 53 deletions(-)
+
+diff --git a/xbmc/platform/posix/storage/discs/DiscDriveHandlerPosix.cpp b/xbmc/platform/posix/storage/discs/DiscDriveHandlerPosix.cpp
+index 7e7ed404dedc7a26584ab685e9edfeef8110f508..26e8d2fcc565612b8d1e3a30653181d13a4e90c9 100644
+--- a/xbmc/platform/posix/storage/discs/DiscDriveHandlerPosix.cpp
++++ b/xbmc/platform/posix/storage/discs/DiscDriveHandlerPosix.cpp
+@@ -102,13 +102,13 @@ TrayState CDiscDriveHandlerPosix::GetTrayState(const std::string& devicePath)
+   return trayStatus;
+ }
+ 
+-void CDiscDriveHandlerPosix::EjectDriveTray(const std::string& devicePath)
++bool CDiscDriveHandlerPosix::EjectDriveTray(const std::string& devicePath)
+ {
+   const std::shared_ptr<CLibcdio> libCdio = CLibcdio::GetInstance();
+   if (!libCdio)
+   {
+     CLog::LogF(LOGERROR, "Failed to obtain libcdio handler");
+-    return;
++    return false;
+   }
+ 
+   driver_return_code_t ret{DRIVER_OP_UNINIT};
+@@ -122,17 +122,21 @@ void CDiscDriveHandlerPosix::EjectDriveTray(const std::string& devicePath)
+   }
+   libCdio->cdio_destroy(cdio);
+   if (ret != DRIVER_OP_SUCCESS)
++  {
+     CLog::LogF(LOGERROR, "Ejecting tray failed for device {}: {}", devicePath,
+                libCdio->cdio_driver_errmsg(ret));
++    return false;
++  }
++  return true;
+ }
+ 
+-void CDiscDriveHandlerPosix::CloseDriveTray(const std::string& devicePath)
++bool CDiscDriveHandlerPosix::CloseDriveTray(const std::string& devicePath)
+ {
+   const std::shared_ptr<CLibcdio> libCdio = CLibcdio::GetInstance();
+   if (!libCdio)
+   {
+     CLog::LogF(LOGERROR, "Failed to obtain libcdio handler");
+-    return;
++    return false;
+   }
+ 
+   const driver_return_code_t ret = libCdio->cdio_close_tray(devicePath.c_str(), nullptr);
+@@ -140,17 +144,15 @@ void CDiscDriveHandlerPosix::CloseDriveTray(const std::string& devicePath)
+   {
+     CLog::LogF(LOGERROR, "Closing tray failed for device {}: {}", devicePath,
+                libCdio->cdio_driver_errmsg(ret));
++    return false;
+   }
++  return true;
+ }
+ 
+-void CDiscDriveHandlerPosix::ToggleDriveTray(const std::string& devicePath)
++bool CDiscDriveHandlerPosix::ToggleDriveTray(const std::string& devicePath)
+ {
+   if (GetDriveState(devicePath) == DriveState::OPEN)
+-  {
+-    CloseDriveTray(devicePath);
+-  }
+-  else
+-  {
+-    EjectDriveTray(devicePath);
+-  }
++    return CloseDriveTray(devicePath);
++
++  return EjectDriveTray(devicePath);
+ }
+diff --git a/xbmc/platform/posix/storage/discs/DiscDriveHandlerPosix.h b/xbmc/platform/posix/storage/discs/DiscDriveHandlerPosix.h
+index af5d0d60d227975c294f340b114eee67dce4a9ef..9c3fd745d77432b1b10ac61173b351e680e886f1 100644
+--- a/xbmc/platform/posix/storage/discs/DiscDriveHandlerPosix.h
++++ b/xbmc/platform/posix/storage/discs/DiscDriveHandlerPosix.h
+@@ -38,13 +38,13 @@ public:
+   /*! \brief Eject the provided drive device
+   * \param devicePath the path for the device drive (e.g. /dev/sr0)
+   */
+-  void EjectDriveTray(const std::string& devicePath) override;
++  bool EjectDriveTray(const std::string& devicePath) override;
+ 
+   /*! \brief Close the provided drive device
+   * \note Some drives support closing apart from opening/eject
+   * \param devicePath the path for the device drive (e.g. /dev/sr0)
+   */
+-  void CloseDriveTray(const std::string& devicePath) override;
++  bool CloseDriveTray(const std::string& devicePath) override;
+ 
+   /*! \brief Toggle the state of a given drive device
+   *
+@@ -54,5 +54,5 @@ public:
+   *
+   * \param devicePath the path for the device drive (e.g. /dev/sr0)
+   */
+-  void ToggleDriveTray(const std::string& devicePath) override;
++  bool ToggleDriveTray(const std::string& devicePath) override;
+ };
+diff --git a/xbmc/platform/win32/WIN32Util.cpp b/xbmc/platform/win32/WIN32Util.cpp
+index ca425ea50b05c28cc486e836b927eb3b7f9875a7..2d18741f7c34b580fad1e92e0361fa0e60704341 100644
+--- a/xbmc/platform/win32/WIN32Util.cpp
++++ b/xbmc/platform/win32/WIN32Util.cpp
+@@ -610,7 +610,7 @@ HRESULT CWIN32Util::EjectTray(const char cDriveLetter)
+   if(GetDriveStatus(strVolFormat, true) != 1)
+     return ToggleTray(cDL);
+   else
+-    return S_OK;
++    return S_FALSE;
+ }
+ 
+ HRESULT CWIN32Util::CloseTray(const char cDriveLetter)
+@@ -629,7 +629,7 @@ HRESULT CWIN32Util::CloseTray(const char cDriveLetter)
+   if(GetDriveStatus(strVolFormat, true) == 1)
+     return ToggleTray(cDL);
+   else
+-    return S_OK;
++    return S_FALSE;
+ }
+ 
+ BOOL CWIN32Util::IsCurrentUserLocalAdministrator()
+diff --git a/xbmc/platform/win32/storage/discs/Win32DiscDriveHandler.cpp b/xbmc/platform/win32/storage/discs/Win32DiscDriveHandler.cpp
+index 449cf0976278e23b56c0a0ed581a07ccac7dc0cb..3b0332d8e95232365e72dac51b8aaf26b0de38a3 100644
+--- a/xbmc/platform/win32/storage/discs/Win32DiscDriveHandler.cpp
++++ b/xbmc/platform/win32/storage/discs/Win32DiscDriveHandler.cpp
+@@ -78,32 +78,33 @@ TrayState CWin32DiscDriveHandler::GetTrayState(const std::string& devicePath)
+   return trayState;
+ }
+ 
+-void CWin32DiscDriveHandler::EjectDriveTray(const std::string& devicePath)
++bool CWin32DiscDriveHandler::EjectDriveTray(const std::string& devicePath)
+ {
+   if (devicePath.empty())
+   {
+     CLog::LogF(LOGERROR, "Invalid/Empty devicePath provided");
+-    return;
++    return false;
+   }
+-  CWIN32Util::EjectTray(devicePath[0]);
++  // S_FALSE means the tray was already there, the drive refused or the request failed
++  return CWIN32Util::EjectTray(devicePath[0]) == S_OK;
+ }
+ 
+-void CWin32DiscDriveHandler::CloseDriveTray(const std::string& devicePath)
++bool CWin32DiscDriveHandler::CloseDriveTray(const std::string& devicePath)
+ {
+   if (devicePath.empty())
+   {
+     CLog::LogF(LOGERROR, "Invalid/Empty devicePath provided");
+-    return;
++    return false;
+   }
+-  CWIN32Util::CloseTray(devicePath[0]);
++  return CWIN32Util::CloseTray(devicePath[0]) == S_OK;
+ }
+ 
+-void CWin32DiscDriveHandler::ToggleDriveTray(const std::string& devicePath)
++bool CWin32DiscDriveHandler::ToggleDriveTray(const std::string& devicePath)
+ {
+   if (devicePath.empty())
+   {
+     CLog::LogF(LOGERROR, "Invalid/Empty devicePath provided");
+-    return;
++    return false;
+   }
+-  CWIN32Util::ToggleTray(devicePath[0]);
++  return CWIN32Util::ToggleTray(devicePath[0]) == S_OK;
+ }
+diff --git a/xbmc/platform/win32/storage/discs/Win32DiscDriveHandler.h b/xbmc/platform/win32/storage/discs/Win32DiscDriveHandler.h
+index 10d337e61343d521f423621ff2948cc98626a19c..41b80d303b95edd95e5953cb0d5b73272d05b5c2 100644
+--- a/xbmc/platform/win32/storage/discs/Win32DiscDriveHandler.h
++++ b/xbmc/platform/win32/storage/discs/Win32DiscDriveHandler.h
+@@ -38,17 +38,17 @@ public:
+   /*! \brief Eject the provided drive device
+   * \param devicePath the path for the device drive (e.g. D\://)
+   */
+-  void EjectDriveTray(const std::string& devicePath) override;
++  bool EjectDriveTray(const std::string& devicePath) override;
+ 
+   /*! \brief Close the provided drive device
+   * \note Some drives support closing apart from opening/eject
+   * \param devicePath the path for the device drive (e.g. D\://)
+   */
+-  void CloseDriveTray(const std::string& devicePath) override;
++  bool CloseDriveTray(const std::string& devicePath) override;
+ 
+   /*! \brief Toggle the state of a given drive device
+   *
+   * \param devicePath the path for the device drive (e.g. D\://)
+   */
+-  void ToggleDriveTray(const std::string& devicePath) override;
++  bool ToggleDriveTray(const std::string& devicePath) override;
+ };
+diff --git a/xbmc/storage/MediaManager.cpp b/xbmc/storage/MediaManager.cpp
+index 48ea01d2c242514b4b55c29c7edb6768146dd681..c61e381d3d1bcdf3d8c618d775c1e6c6fe8900e3 100644
+--- a/xbmc/storage/MediaManager.cpp
++++ b/xbmc/storage/MediaManager.cpp
+@@ -1221,9 +1221,8 @@ void CMediaManager::EjectTray(const bool bEject, const std::string& devicePath)
+       [bEject](IDiscDriveHandler& handler, const std::string& path)
+       {
+         if (bEject)
+-          handler.EjectDriveTray(path);
+-        else
+-          handler.CloseDriveTray(path);
++          return handler.EjectDriveTray(path);
++        return handler.CloseDriveTray(path);
+       },
+       bEject);
+ #endif
+@@ -1234,7 +1233,7 @@ void CMediaManager::CloseTray(const std::string& devicePath)
+ #ifdef HAS_OPTICAL_DRIVE
+   OperateTray(
+       devicePath, [](IDiscDriveHandler& handler, const std::string& path)
+-      { handler.CloseDriveTray(path); }, false);
++      { return handler.CloseDriveTray(path); }, false);
+ #endif
+ }
+ 
+@@ -1243,7 +1242,7 @@ void CMediaManager::ToggleTray(const std::string& devicePath)
+ #ifdef HAS_OPTICAL_DRIVE
+   OperateTray(
+       devicePath, [](IDiscDriveHandler& handler, const std::string& path)
+-      { handler.ToggleDriveTray(path); }, true);
++      { return handler.ToggleDriveTray(path); }, true);
+ #endif
+ }
+ 
+@@ -1266,7 +1265,7 @@ std::set<std::string> CMediaManager::GetRemovableDrivePaths() const
+ #ifdef HAS_OPTICAL_DRIVE
+ void CMediaManager::OperateTray(
+     const std::string& devicePath,
+-    const std::function<void(IDiscDriveHandler&, const std::string&)>& operation,
++    const std::function<bool(IDiscDriveHandler&, const std::string&)>& operation,
+     bool mayOpen)
+ {
+   if (!m_platformDiscDriveHander)
+@@ -1325,16 +1324,19 @@ void CMediaManager::OperateTray(
+ #endif
+         }
+ 
+-        operation(*handler, trayDevicePath);
+-        // Bumped on the application thread, so it cannot land between a job's generation check
+-        // and the work that check guards
+-        RunOnAppThread(
+-            [this, trayDevicePath]()
+-            {
+-              BumpDiscGeneration(trayDevicePath);
+-              ResetBlurayPlaylistStatus();
+-            });
+-        ResetDriveCaches(trayDevicePath);
++        // Only when the drive actually moved - a rejected eject leaves the disc where it was
++        if (operation(*handler, trayDevicePath))
++        {
++          // Bumped on the application thread, so it cannot land between a job's generation check
++          // and the work that check guards
++          RunOnAppThread(
++              [this, trayDevicePath]()
++              {
++                BumpDiscGeneration(trayDevicePath);
++                ResetBlurayPlaylistStatus();
++              });
++          ResetDriveCaches(trayDevicePath);
++        }
+ 
+         std::unique_lock lock(m_muAutoSource);
+         m_trayBusy.erase(trayDevicePath);
+diff --git a/xbmc/storage/MediaManager.h b/xbmc/storage/MediaManager.h
+index bd03235332a4c9d52e68a33c51746df40017ced4..1e7a0fa11977018a56568f7cb1c08e1150a8ccad 100644
+--- a/xbmc/storage/MediaManager.h
++++ b/xbmc/storage/MediaManager.h
+@@ -239,12 +239,12 @@ private:
+    * Both deciding what to do and doing it wait on the drive, so neither can happen on the
+    * application thread. \sa EjectTray \sa CloseTray \sa ToggleTray
+    * \param devicePath Path of the drive, empty for the first available optical drive
+-   * \param operation What to ask the handler to do
++   * \param operation What to ask the handler to do, reporting whether the drive moved
+    * \param mayOpen Whether the tray may open, so the player has to let go of the disc and the disc
+    * has to be unmounted first
+    */
+   void OperateTray(const std::string& devicePath,
+-                   const std::function<void(IDiscDriveHandler&, const std::string&)>& operation,
++                   const std::function<bool(IDiscDriveHandler&, const std::string&)>& operation,
+                    bool mayOpen);
+ 
+   /*! \brief Whether the player is playing something from the disc in a drive
+diff --git a/xbmc/storage/discs/IDiscDriveHandler.h b/xbmc/storage/discs/IDiscDriveHandler.h
+index d6a7f406d15a48a7dc69710d09b031c4a0a534f2..40955b445addb715326d0ffca11ef84cd2d6faf9 100644
+--- a/xbmc/storage/discs/IDiscDriveHandler.h
++++ b/xbmc/storage/discs/IDiscDriveHandler.h
+@@ -62,14 +62,16 @@ public:
+ 
+   /*! \brief Eject the provided drive device
+   * \param devicePath the path for the device drive (e.g. /dev/sr0)
++  * \return True if the tray moved
+   */
+-  virtual void EjectDriveTray(const std::string& devicePath) = 0;
++  virtual bool EjectDriveTray(const std::string& devicePath) = 0;
+ 
+   /*! \brief Close the provided drive device
+   * \note Some drives support closing apart from opening/eject
+   * \param devicePath the path for the device drive (e.g. /dev/sr0)
++  * \return True if the tray moved
+   */
+-  virtual void CloseDriveTray(const std::string& devicePath) = 0;
++  virtual bool CloseDriveTray(const std::string& devicePath) = 0;
+ 
+   /*! \brief Toggle the state of a given drive device
+   *
+@@ -78,8 +80,9 @@ public:
+   * if closed -> EjectDriveTray)
+   *
+   * \param devicePath the path for the device drive (e.g. /dev/sr0)
++  * \return True if the tray moved
+   */
+-  virtual void ToggleDriveTray(const std::string& devicePath) = 0;
++  virtual bool ToggleDriveTray(const std::string& devicePath) = 0;
+ 
+   /*! \brief Called to create platform-specific disc drive handler
+   *
+diff --git a/xbmc/test/TestMediaManager.cpp b/xbmc/test/TestMediaManager.cpp
+index 85634d502a76892563c05565ec605dc42c959d44..7b236acdf3130d80c2c36ee387ece2aa5f1cf50d 100644
+--- a/xbmc/test/TestMediaManager.cpp
++++ b/xbmc/test/TestMediaManager.cpp
+@@ -43,9 +43,9 @@ public:
+     return state;
+   }
+   TrayState GetTrayState(const std::string& devicePath) override { return TrayState::UNDEFINED; }
+-  void EjectDriveTray(const std::string& devicePath) override {}
+-  void CloseDriveTray(const std::string& devicePath) override {}
+-  void ToggleDriveTray(const std::string& devicePath) override {}
++  bool EjectDriveTray(const std::string& devicePath) override { return true; }
++  bool CloseDriveTray(const std::string& devicePath) override { return true; }
++  bool ToggleDriveTray(const std::string& devicePath) override { return true; }
+ 
+   DriveState state{DriveState::CLOSED_MEDIA_PRESENT};
+   int probes{0};
