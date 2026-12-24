@@ -308,6 +308,7 @@ struct MusicPlayerTest : EngineTest
     EngineTest::TearDown();
     CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE, 0);
   }
+  void CheckMusicPause(bool queued);
   std::unique_ptr<RecordingAE> m_recording;
 };
 
@@ -338,7 +339,7 @@ TEST_F(HighRateMusic, SamePcmRateFromANativeTrack)
 // has. It fed the stream nothing once the speed was 0: the fade went only as far as the sound did, the pause waited
 // for the player's fail-safe of a second (the GUI's thread, which asks for it), and the engine flushed the stream, as
 // it does with one still fading.
-TEST_F(MusicPlayerTest, APauseWhileTheStreamHoldsLessThanTheFade)
+void MusicPlayerTest::CheckMusicPause(bool queued)
 {
   Callback callback;
   bool held = false, low = false;
@@ -351,6 +352,11 @@ TEST_F(MusicPlayerTest, APauseWhileTheStreamHoldsLessThanTheFade)
     std::this_thread::sleep_for(1500ms);
     IAEStream* s = m_recording->made;
     ASSERT_TRUE(s) << "the player made no stream";
+    if (queued)
+    {
+      ASSERT_TRUE(player.QueueNextFile(CFileItem("next.test")));
+      ASSERT_NE(m_recording->made.load(), s);
+    }
     {
       std::unique_lock<std::mutex> l(g_hold.lock);
       g_hold.asked = true;
@@ -413,7 +419,24 @@ TEST_F(MusicPlayerTest, APauseWhileTheStreamHoldsLessThanTheFade)
   EXPECT_LT(pauseTookMs, 500.0) << "the pause waited for the player's fail-safe";
   EXPECT_LE(lostMs, Device::Get().periodMs + 5.0);
   EXPECT_EQ(twice, 0);
-  EXPECT_EQ(Logged("faded itself out before its pause"), 1u);
+  if (!queued)
+    EXPECT_EQ(Logged("faded itself out before its pause"), 1u);
+  ASSERT_EQ(outRate, RATE);
+  // The primed stream would play on top of the current song.
+  if (queued)
+    EXPECT_TRUE(std::ranges::all_of(h, [](const MusicFrame& frame) { return frame.volume <= 1.001; }));
+  EXPECT_NEAR(fadeMs, 0.9 * FADE_MS, 0.1);
+  EXPECT_EQ(Device::Get().flushes, 0);
+}
+
+TEST_F(MusicPlayerTest, APauseWhileTheStreamHoldsLessThanTheFade)
+{
+  CheckMusicPause(false);
+}
+
+TEST_F(MusicPlayerTest, PauseWithTheNextTrackReady)
+{
+  CheckMusicPause(true);
 }
 
 // A CUE sheet describes consecutive intervals in one file. The decoder
