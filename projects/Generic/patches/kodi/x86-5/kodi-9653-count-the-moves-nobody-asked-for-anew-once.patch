@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:20:45 +0000
+Subject: [PATCH] [Hades][GBM] Count the moves nobody asked for anew once Kodi
+ was used
+
+Kodi goes to the panel of the machine when the display of its output
+went, and back when it is there again, twice at most and once for an
+output, so that a display that comes and goes does not move it without
+end. That was counted for the whole run of the system: whoever unplugged
+AR glasses from a laptop for the second time had every display dark until
+they were plugged in again (issue #61).
+
+The moves are counted anew once a key was pressed after the last of them,
+5 s after it at the earliest: someone is there. Where the count is spent,
+Kodi waits for such a key rather than staying for good, so that any key
+pressed in the dark brings the picture to the panel.
+---
+ xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp | 35 ++++++++++++++++++++--
+ xbmc/windowing/gbm/drm/DRMOutputChoice.h   | 34 +++++++++++++++++++--
+ 2 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+index 524aec020c930ff9e291b9a79d3e499b754e3462..982fcbd37063395199f98a8f006ba6e9a17bde38 100644
+--- a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
++++ b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+@@ -93,7 +93,8 @@ constexpr std::chrono::seconds ASK_AGAIN_MAX_TIME = 120s;
+ constexpr unsigned int LOOK_TRIES = 6;
+ // How often Kodi is started again without anyone having said so, in one run of the system (the
+ // file is in memory and goes when the system stops), and never twice for one output. (Hades: a
+-// move while Kodi runs counts as one: the same rules decide when it is made.)
++// move while Kodi runs counts as one: the same rules decide when it is made. And they are counted
++// anew once someone has used Kodi: UsedSince().)
+ constexpr std::size_t UNASKED_MOVES = 2;
+ constexpr const char* MOVES_FILE = "/run/hades-display-moves";
+ // Hades: what Kodi, started on the panel of the machine for a display that went, knows of that
+@@ -209,11 +210,37 @@ struct AppCall
+ 
+ // The functions from here to the end of this namespace run on the application thread.
+ 
++// Hades: since when a key counts as a use of Kodi (UsedSince()): its start, or its last move that
++// nobody asked for
++std::atomic<int64_t> movesSince{0};
++
++int64_t NowMs()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++// Hades: the moves that nobody asked for are counted anew once someone has used Kodi after them
++void ForgetMovesOnceUsed()
++{
++  const auto power = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
++  const int64_t now = NowMs();
++  if (!power || !UsedSince(now, power->GlobalIdleTime() * int64_t{1000}, movesSince.load()))
++    return;
++  movesSince.store(now);
++  if (unlink(MOVES_FILE) == 0)
++    CLog::LogF(LOGINFO, "Kodi was used since it was last started again or moved unasked: those "
++                        "moves are counted anew");
++}
++
+ int StateNow()
+ {
+   if (g_application.IsStopping())
+     return STATE_STOPPING;
+ 
++  ForgetMovesOnceUsed();
++
+   int state = 0;
+   const auto gui = CServiceBroker::GetGUI();
+   if (gui && gui->GetSkinInfo())
+@@ -240,7 +267,7 @@ int StateNow()
+ }
+ 
+ // The outputs that Kodi was started again or moved for without anyone having said so, in this run
+-// of the system
++// of the system (Hades: since Kodi was last used, ForgetMovesOnceUsed())
+ std::vector<std::string> MovesMade()
+ {
+   std::vector<std::string> made;
+@@ -267,6 +294,7 @@ bool SpendUnaskedMove(const std::string& output)
+   if (!CanMoveUnasked(output))
+     return false;
+ 
++  movesSince.store(NowMs());
+   std::ofstream file(MOVES_FILE, std::ios::app);
+   file << output << '\n';
+   file.flush();
+@@ -1035,6 +1063,7 @@ CDRMDisplayWatch::CDRMDisplayWatch(DRMOutput inUse,
+     m_asked(std::move(asked)),
+     m_videoSeen(Now())
+ {
++  movesSince.store(Now());
+   Create();
+ }
+ 
+@@ -1399,6 +1428,8 @@ bool CDRMDisplayWatch::GoneToPanel()
+     m_goneQuietFrom = now;
+   m_goneQuietFrom = std::max(m_goneQuietFrom, m_videoSeen.load(std::memory_order_relaxed));
+   facts.quietMs = now - m_goneQuietFrom;
++  // (known before the outputs are looked at: none is probed again and again while it is so)
++  facts.spent = MovesMade().size() + 2 > UNASKED_MOVES;
+   // (the lid is read only where nothing else keeps Kodi from the panel now)
+   std::string lidHow = "not read";
+   if (!facts.playing && !facts.asleep && !facts.busy && facts.quietMs >= GONE_PANEL_MS)
+diff --git a/xbmc/windowing/gbm/drm/DRMOutputChoice.h b/xbmc/windowing/gbm/drm/DRMOutputChoice.h
+index 3abda043fe99db4cc28a0a6223e1ff0e48761012..f6b98d72a82e0c2b3df4cb977119ff1c5aa26b0b 100644
+--- a/xbmc/windowing/gbm/drm/DRMOutputChoice.h
++++ b/xbmc/windowing/gbm/drm/DRMOutputChoice.h
+@@ -1081,6 +1081,9 @@ struct DRMGoneFacts
+   DRMLid lid{DRMLid::UNKNOWN};
+   //! how long the display has been away with nothing played and Kodi's display awake
+   int64_t quietMs{0};
++  //! nobody asked for as many moves already, with no use of Kodi since, that the way to the panel and
++  //! back would not both be left (UsedSince())
++  bool spent{false};
+   bool looked{false}; //!< the outputs were looked at for this: what follows is known
+   bool gone{false}; //!< nothing is connected to the output in use
+   bool panel{false}; //!< a panel of the machine with its display, on the device in use
+@@ -1120,8 +1123,9 @@ enum class DRMGoneStep
+  *   (GONE_PANEL_DIALOG_MS): it waits for an answer on a display that is not there, and would keep
+  *   every display dark for good;
+  * - the display that went is known by its EDID, which tells its way back from another display,
+- *   and Kodi may still be started again unasked twice in this run of the system, for neither of
+- *   the two outputs yet: to the panel, and back (RoomToPanelAndBack()).
++ *   and Kodi may still be started again unasked twice, for neither of the two outputs yet: to the
++ *   panel, and back (RoomToPanelAndBack()). Where it may not, a key is enough: whoever finds every
++ *   display dark presses one, and the count starts anew (UsedSince()).
+  */
+ inline DRMGoneStep WhenInUseGone(const DRMGoneFacts& f, const char*& why)
+ {
+@@ -1168,6 +1172,13 @@ inline DRMGoneStep WhenInUseGone(const DRMGoneFacts& f, const char*& why)
+                    : "not away for long enough yet";
+     return DRMGoneStep::WAIT;
+   }
++  if (f.spent)
++  {
++    why = "Kodi was started again or moved unasked already (twice at most, once for an output) and "
++          "nobody has used it since: the way to the panel and back would not both be left; a key "
++          "takes it there";
++    return DRMGoneStep::WAIT;
++  }
+   if (!f.looked)
+     return DRMGoneStep::LOOK;
+   if (!f.gone)
+@@ -1189,6 +1200,25 @@ inline DRMGoneStep WhenInUseGone(const DRMGoneFacts& f, const char*& why)
+   return DRMGoneStep::PANEL;
+ }
+ 
++//! Hades: how long after Kodi started, or moved, a key counts as a use of it (UsedSince())
++inline constexpr int64_t USED_AFTER_MS = 5000;
++
++/*!
++ * \brief Hades: whether someone has used Kodi since the last move that nobody asked for
++ * \param now, \param idle the time, and how long ago the last key was pressed (in ms)
++ * \param since the last of those moves, or the start of Kodi where that was later
++ *
++ * Kodi is started again, or moves, unasked twice at most, and once for an output, so that a display
++ * that comes and goes does not move it without end where nobody is. That was counted for the whole
++ * run of the system: AR glasses unplugged from a laptop for a second time left every display dark
++ * until they were plugged in again (issue #61). Whoever presses a key is there, and the count is of
++ * the moves since.
++ */
++inline bool UsedSince(int64_t now, int64_t idle, int64_t since)
++{
++  return now - idle > since + USED_AFTER_MS;
++}
++
+ /*!
+  * \brief Hades: whether Kodi may still be started again unasked to the panel and back
+  * \param made the outputs that Kodi was started again or moved for unasked in this run of the
