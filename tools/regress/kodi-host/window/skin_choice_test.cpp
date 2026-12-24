@@ -1486,6 +1486,8 @@ void checkPendingDocuments()
         !starts && queue.empty());
 }
 
+// (whose key it is, network/hadesweb/InputLevel.h: input_test.cpp has that)
+namespace HADESWEB { struct CInputLevel { static void Taken() {} }; }
 #include "skin_profile.inc"
 
 void checkProfileSession()
