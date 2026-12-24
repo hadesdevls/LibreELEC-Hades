@@ -61,6 +61,7 @@ struct Hold
 } g_hold;
 
 std::atomic<int64_t> g_trackTime{-1};
+std::atomic<float> g_trackSpeed{1.0f};
 
 // the engine of the test, through which the player makes its stream: the last one made is kept
 class RecordingAE : public IAE
@@ -164,6 +165,7 @@ void CDataCacheCore::SetPlayTimes(time_t, int64_t position, int64_t, int64_t)
 }
 void CDataCacheCore::SetSpeed(float, float speed)
 {
+  g_trackSpeed = speed;
   if (speed != 0)
     return;
   std::lock_guard<std::mutex> l(g_hold.lock);
@@ -465,6 +467,8 @@ TEST_F(MusicPlayerTest, PauseWithTheNextTrackReady)
 class CuePlayback : public MusicPlayerTest
 {
 protected:
+  void ReusePausedPlayer(bool closeFirst);
+
   static CFileItem Track(int start, int end, unsigned int rate = RATE,
                          const std::string& path = "album.test")
   {
@@ -804,4 +808,43 @@ TEST_F(MusicPlayerTest, SpeedChangesDuringNotification)
   EXPECT_TRUE(WaitFor([&] { return cb.done.load(); }, 1000));
   player.CloseFile();
   EXPECT_EQ(cb.reported, (std::vector<int>{2, 1}));
+}
+
+void CuePlayback::ReusePausedPlayer(bool closeFirst)
+{
+  SeekListener cb;
+  PAPlayer player(cb);
+  ASSERT_NO_FATAL_FAILURE(PauseMusic(player, Track(800, 8800)));
+  if (closeFirst)
+    ASSERT_TRUE(player.CloseFile());
+  else
+    player.SeekTime(2050);
+  EXPECT_EQ(g_trackSpeed.load(), 0.0f);
+  ASSERT_TRUE(player.OpenFile(Track(1200, 9200, RATE, "other.test"), CPlayerOptions{}));
+  EXPECT_TRUE(WaitFor([] {
+    return std::ranges::count_if(Device::Get().Pieces(), Sounds) >= 14;
+  }, 2200));
+  unsigned int rate = 0;
+  const auto played = MusicPlayed(Device::Get().Pieces(), rate);
+  player.CloseFile();
+  ASSERT_GT(played.size(), 24000u);
+  EXPECT_EQ(rate, RATE);
+  double maxError = 0;
+  for (size_t i = 0; i < played.size(); ++i)
+    maxError = std::max(maxError, std::abs(played[i].n - (57600 + i)));
+  EXPECT_LE(maxError, 0.125);
+  printf("New song after pause: %zu frames, max error %.4f\n", played.size(), maxError);
+  EXPECT_GT(g_trackTime.load(), 300);
+  EXPECT_EQ(g_trackSpeed.load(), 1.0f);
+  EXPECT_EQ(cb.resumes, 0u);
+}
+
+TEST_F(CuePlayback, OpenNextSongDuringPause)
+{
+  ReusePausedPlayer(false);
+}
+
+TEST_F(CuePlayback, ReopenAfterCloseDuringPause)
+{
+  ReusePausedPlayer(true);
 }
