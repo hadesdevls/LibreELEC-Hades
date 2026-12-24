@@ -101,6 +101,8 @@ namespace Hades.Installer
             foreach (CheckRow r in c.Rows) say("   " + r.Name + ": " + r.Text);
             check(what + ": the check of a drive reads this disk, only to read, and finds the system of the image on it",
                   !c.Files.Broken && c.Files.Text == L.F("Read whole, and the same as that of {0}.", facts.Name) && !(alone && c.Start.Broken));
+            DiagCopy diag = DiagCopy.Of(d);
+            check("... and that there are no diagnostics on it to copy yet", diag.Files == 0 && diag.LeftOut == 0 && diag.Damaged == 0);
         }
 
         // A program that does not let go of a partition. All the time it does three things: it opens one of

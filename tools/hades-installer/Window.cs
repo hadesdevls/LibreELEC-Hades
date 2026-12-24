@@ -27,7 +27,7 @@ namespace Hades.Installer
     }
 
     // What the window shows, one at a time next to the bar at the left; from Tools on, the pages of WindowTools.cs
-    enum Page { Install, Options, Work, Done, Tools, Look, Check }
+    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag }
 
     sealed partial class MainForm : Form
     {
@@ -1102,6 +1102,7 @@ namespace Hades.Installer
             public Enroll.Look Look = new Enroll.Look();               // what the PC says (BitLocker, the CA of Microsoft)
             public PcReading This = new PcReading();                   // ... of its graphics card and of its displays
             public DriveCheck Check;   // what the check of a drive found
+            public DiagCopy Diag;      // what its diagnostics saved
         }
         public static TestData Test;
 #pragma warning restore 649

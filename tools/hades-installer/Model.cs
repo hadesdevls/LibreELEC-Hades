@@ -391,6 +391,22 @@ namespace Hades.Installer
             return Take(name, CreateNew, true, share);
         }
 
+        // A new folder of that name in this one, open in the same way; IOException where there is something of that name already
+        public OwnFolder MakeFolder(string name)
+        {
+            if (name.Length == 0 || name == "." || name == ".." || name.IndexOfAny(new[] { '\\', '/', ':' }) >= 0)
+                throw new ArgumentException("not a name of a folder: " + name);
+            string path = Path.Combine(Where, name);
+            if (Directory.Exists(path) || File.Exists(path)) throw new IOException(path + " is there already");
+            Directory.CreateDirectory(path);
+            var made = new OwnFolder(path);
+            // (never into another folder that took its name in between: it is where it was made, and empty)
+            if (string.Equals(made.final.TrimEnd('\\'), final.TrimEnd('\\') + "\\" + name, StringComparison.OrdinalIgnoreCase) &&
+                Directory.GetFileSystemEntries(path).Length == 0) return made;
+            made.Dispose();
+            throw new IOException(path + " is not the folder that was made");
+        }
+
         // The file of that name that is there: null where there is none of that name; NotPlainFile where it is not a plain file
         // with one name in this folder (and nothing of it is touched)
         public FileStream Existing(string name, bool write, FileShare share = FileShare.Read)

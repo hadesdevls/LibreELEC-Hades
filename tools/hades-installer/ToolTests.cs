@@ -415,6 +415,18 @@ namespace Hades.Installer
                     form.Go(Page.Tools);
                     form.Go(Page.Check);
                     Save(form, Path.Combine(directory, "47-check-repair.png"));
+                    // the diagnostics: none, some, and copied
+                    data.Diag = new DiagCopy();
+                    form.Go(Page.Diag);
+                    Save(form, Path.Combine(directory, "48-diagnostics-none.png"));
+                    data.Diag = new DiagCopy { Folder = DiagTree(), Files = 214, Starts = 8, Bytes = 37L << 20, LeftOut = 1 };
+                    form.Go(Page.Tools);
+                    form.Go(Page.Diag);
+                    Save(form, Path.Combine(directory, "49-diagnostics.png"));
+                    data.Diag.Where = "C:\\Users\\Hades\\Desktop\\hades-diag-2026-12-22-05.06.07";
+                    form.Go(Page.Tools);
+                    form.Go(Page.Diag);
+                    Save(form, Path.Combine(directory, "50-diagnostics-copied.png"));
                     data.Disks.Clear();
                     form.Go(Page.Tools);
                     Save(form, Path.Combine(directory, "44-tools-no-drive.png"));

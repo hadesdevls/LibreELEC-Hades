@@ -20,6 +20,7 @@ namespace Hades.Installer
             {
                 case Page.Look: return new LookPage(this);
                 case Page.Check: return new CheckPage(this);
+                case Page.Diag: return new DiagPage(this);
                 default: return new ToolsPage(this);
             }
         }

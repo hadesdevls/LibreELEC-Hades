@@ -150,6 +150,7 @@ namespace Hades.Installer
             {
                 ChecksIn(directory);
                 RepairsAsUpdate(directory);
+                DiagCopies(directory);
             }
             finally { L.Language = language; }
         }
@@ -271,6 +272,68 @@ namespace Hades.Installer
             Check("... and leaves it as it was", Sha(now, 0, now.Length) == before);
             foreach (string f in new[] { file, packed, own }) File.Delete(f);
             foreach (string s in new[] { c.Storage.Text, c.Space.Text, c.Start.Text }) Check("... said without sending anybody away: " + s, !SendsAway(s));
+        }
+
+        // ---- the copy of the diagnostics
+
+        static DiagItem Start(int n, string filter, params DiagItem[] more)
+        {
+            DiagItem s = Item("start-" + n, ("START-" + n + "           ").Substring(0, 11), 0x08, false, null, more);
+            s.Items.Add(Item("start.txt", "START   TXT", 0x18, false, Encoding.ASCII.GetBytes("start " + n + "\n")));
+            if (filter != null) s.Items.Add(Item(".filtered", "FILTER~1   ", 0, true, Encoding.ASCII.GetBytes(filter)));
+            return s;
+        }
+
+        static void DiagCopies(string directory)
+        {
+            string into = Path.Combine(directory, "a folder"), language = L.Language;
+            L.Language = "en";
+            Directory.CreateDirectory(into);
+            try
+            {
+                byte[] blank = Fat16Partition(4200, 30), journal = Noise(9000, 41);
+                DiagItem tree = Item("hades-diag", "HADES-~1   ", 0, true, null, Item("README.txt", "README  TXT", 0x10, false, Noise(300, 1)),
+                    Start(1, null), Start(2, "4\n"),
+                    Start(3, "5\n", Item("previous-boot", "PREVIO~1   ", 0, true, null, Item("journal.txt.gz", "JOURNA~1GZ ", 0, true, journal)),
+                          Item("..\\..\\out.txt", "OUT~1   TXT", 0, true, Noise(20, 3)), Item("NUL.txt", "NUL~1   TXT", 0, true, Noise(21, 3)), Item("a.", "A~1        ", 0, true, Noise(22, 3)),
+                          Item("Empty.txt", "EMPTY   TXT", 0, true, new byte[0])),
+                    Start(4, "5\n"), Item("start-5.part", "START-~1PAR", 0, true, null, Item("half.txt", "HALF    TXT", 0x18, false, Noise(20, 3))));
+                byte[] part = WithDiag(blank, tree);
+                string before = Sha(part, 0, part.Length);
+                DiagCopy c = DiagCopy.Of(new SectorStream(part), part.Length);
+                Check("the diagnostics of a drive: what Hades has not put through its filter is left there, and counted", c.Starts == 2 && c.LeftOut == 2 && c.Damaged == 0 && c.Files == 10);
+                var at = new DateTime(2026, 12, 22, 5, 6, 7);
+                c.Save(into, at, null);
+                string made = Path.Combine(into, "hades-diag-2026-12-22-05.06.07");
+                var got = new List<string>(Directory.GetFiles(into, "*", SearchOption.AllDirectories));
+                got.Sort(StringComparer.Ordinal);
+                string names = string.Join("|", got.ConvertAll(delegate(string f) { return f.Substring(made.Length + 1).Replace('\\', '/'); }).ToArray());
+                Check("... the copy is a new folder with all the rest, under names that Windows takes, and nothing outside it: " + names, c.Where == made &&
+                      names == "README.txt|SHA256SUMS.txt|start-3/.._.._out.txt|start-3/.filtered|start-3/Empty.txt|start-3/_NUL.txt|start-3/a_|start-3/previous-boot/journal.txt.gz|start-3/start.txt|start-4/.filtered|start-4/start.txt");
+                int right = 0;
+                foreach (string line in File.ReadAllLines(Path.Combine(made, "SHA256SUMS.txt")))
+                {
+                    byte[] b = File.ReadAllBytes(Path.Combine(made, line.Substring(66).Replace('/', '\\')));
+                    if (Sha(b, 0, b.Length).ToLowerInvariant() == line.Substring(0, 64)) ++right;
+                }
+                byte[] copied = File.ReadAllBytes(made + "\\start-3\\previous-boot\\journal.txt.gz");
+                Check("... file by file, the same", right == 10 && Sha(copied, 0, copied.Length) == Sha(journal, 0, journal.Length));
+                Check("... and the drive as it was", Sha(part, 0, part.Length) == before);
+                Check("a folder of that name that is there is not touched", Throws(delegate { c.Save(into, at, null); }) && Directory.GetFiles(into, "*", SearchOption.AllDirectories).Length == got.Count);
+                int asked = 0;
+                bool stopped = Throws(delegate { c.Save(into, at.AddSeconds(1), delegate { return ++asked > 6; }); });
+                Check("a copy that is stopped half way leaves nothing behind", stopped && Directory.GetFileSystemEntries(into).Length == 1);
+                c = DiagCopy.Of(new SectorStream(blank), blank.Length);
+                Check("a drive without diagnostics has none", c.Folder == null && c.Files == 0 && c.Starts == 0);
+                Check("a partition that cannot be read is said, not taken for one without them", Throws(delegate { DiagCopy.Of(new SectorStream(new byte[1 << 20]), 1 << 20); }));
+                var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                Check("two names that Windows takes for one get two files", DiagCopy.Safe("a?", taken) == "a_" && DiagCopy.Safe("A*", taken) == "A_-2" && DiagCopy.Safe("com1.log", taken) == "_com1.log" && DiagCopy.Safe("", taken) == "_");
+            }
+            finally
+            {
+                L.Language = language;
+                Directory.Delete(into, true);
+            }
         }
 
         // The repair of a drive is its update, with its questions: from the page of the check, the window asks for the very same
