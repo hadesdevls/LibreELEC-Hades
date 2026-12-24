@@ -123,7 +123,8 @@ int main()
   const size_t field = dcH.find("int64_t fileBitRate;");
   const size_t videoEnd = dcH.find("} m_playerVideoInfo;");
   check(videoInfo < field && field < videoEnd, "CDataCacheCore: in the video's information");
-  check(Count(Body(dc, "void CDataCacheCore::Reset()"), "m_playerVideoInfo = {};") == 1,
+  check(Count(Body(dc, "void CDataCacheCore::Reset()"), "ResetForPlayer(nullptr);") == 1 &&
+            Count(Body(dc, "bool CDataCacheCore::ResetForPlayer(const IPlayer* player)"), "m_playerVideoInfo = {};") == 1,
         "CDataCacheCore::Reset(): the video's information cleared, the average with it");
   check(Count(Body(dc, "void CDataCacheCore::SetFileBitRate(int64_t bitRate)"),
               "m_playerVideoInfo.fileBitRate = bitRate;") == 1 &&
