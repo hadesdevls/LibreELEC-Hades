@@ -2,11 +2,13 @@
 # Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="kernel-firmware"
-PKG_VERSION="20261124"
-PKG_SHA256="2cabe10253005f55bf4bbc0ebb25c0964d66f7c4121ffa47853ff1e70ea1aa54"
+PKG_VERSION="b50f6f2c307df1b7338fae0122ba8fc37df819e7"
+PKG_SHA256="f624d3f8696e7f77a7f6f0edb20a9b1e135cc050fe88fe3cdcedbf7c1e503be6"
 PKG_LICENSE="LicenseRef-linux-firmware"
 PKG_SITE="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/"
-PKG_URL="https://cdn.kernel.org/pub/linux/kernel/firmware/linux-firmware-${PKG_VERSION}.tar.xz"
+# Hades: the main branch after the release of November (20261124), until the next one: newer firmware of
+# MediaTek, Qualcomm and Realtek Wi-Fi and Bluetooth, and of AMD and Intel graphics
+PKG_URL="https://gitlab.com/kernel-firmware/linux-firmware/-/archive/${PKG_VERSION}/linux-firmware-${PKG_VERSION}.tar.gz"
 PKG_NEED_UNPACK="${PROJECT_DIR}/${PROJECT}/packages/${PKG_NAME} ${PROJECT_DIR}/${PROJECT}/devices/${DEVICE}/packages/${PKG_NAME}"
 # makeinstall_target() selects firmware from these lists, so a change to one
 # has to invalidate the stamp - they live outside the paths calculate_stamp()
