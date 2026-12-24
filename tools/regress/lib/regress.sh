@@ -440,6 +440,14 @@ rg_lp_shared() {
   echo "$RG_SHARED/lp/prefix"
 }
 
+# rg_unwritten: the library that makes no number of what a program of the software GPU leaves unwritten in its memory and
+# its textures (lib/unwritten.c), for LD_PRELOAD: not with a sanitizer
+rg_unwritten() {
+  [ "$RG_SHARED/unwritten.so" -nt "$RG_LIB/unwritten.c" ] ||
+    rg_locked unwritten gcc -shared -fPIC -O1 -Wall -Werror -o "$RG_SHARED/unwritten.so" "$RG_LIB/unwritten.c" -ldl >&2 || return 1
+  echo "$RG_SHARED/unwritten.so"
+}
+
 # --------------------------------------------------------------------------------------------------- FFmpeg
 # rg_ff_patches <tree>: the patch files of FFmpeg's recipe in a tree made by rg_le_tree, in the order scripts/unpack
 # applies them for PROJECT=Generic (postproc, libreelec, projects/Generic/patches/ffmpeg), without ffmpeg-9913 (it

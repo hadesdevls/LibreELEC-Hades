@@ -21,12 +21,13 @@ static bool dvbridge_hdr10_mapping_valid(const struct dvbridge_hdr10_mapping *m)
 }
 #include "sdr_display.inc"
 struct dvbridge_renderer {
-    struct dvbridge_picture_info picture_info[2];
+    struct dvbridge_picture_info picture_info[2], direct_info;
     struct dvbridge_hdr10_mapping hdr10_mapping;
-    bool hdr10_whole, upscaled, curve_given, curve_fits;
+    bool hdr10_whole, upscaled, curve_given, curve_fits, direct_drawn;
     int hdr10_shown;
 };
 struct upscaler { int method; };
+static const void *direct; // the framebuffer of the window, for a picture that is drawn into it at once
 #include "cache_get.inc"
 static void draw(struct dvbridge_renderer *r, int into, int kept, bool sdr, int method)
 {
@@ -118,6 +119,20 @@ int main(void)
     assert(dvbridge_render_picture_info(&r)->fits);
     r.hdr10_whole = false;
     assert(!dvbridge_render_picture_info(&r));
+    // (3.0) drawn at once: its own facts, those of the textures as they were, and none of them the last picture
+    const struct dvbridge_picture_info kept[2] = {r.picture_info[0], r.picture_info[1]};
+    r.hdr10_mapping.enabled = r.curve_given = false;
+    r.upscaled = true;
+    direct = &r;
+    draw(&r,0,-1,true,5);
+    direct = NULL;
+    p = dvbridge_render_picture_info(&r);
+    assert(p && p != &r.picture_info[0] && p != &r.picture_info[1] && p->upscaler==5 && !p->hdr && !p->mapped);
+    assert(r.picture_info[0].hdr==kept[0].hdr && r.picture_info[0].fits==kept[0].fits && !r.hdr10_whole);
+    draw(&r,1,1,true,7);
+    p = dvbridge_render_picture_info(&r);
+    assert(p==&r.picture_info[1] && p->hdr10plus==kept[1].hdr10plus);
+    r.upscaled = false;
     targets(&r);
-    puts("ok: mapped SDR whites, transfers and gamuts, no picture, active and failed shader, two cached views, HDR10+ retained, fitting scene, lost texture");
+    puts("ok: mapped SDR whites, transfers and gamuts, no picture, active and failed shader, two cached views, HDR10+ retained, fitting scene, lost texture, drawn at once");
 }
