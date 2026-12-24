@@ -481,14 +481,16 @@ void Source()
         "source: interlaced interleaves the framebuffer that goes out");
 
   const std::string ctx = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
-  check(Count(ctx, "if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))") == 3 &&
+  // (3.0: an SDR video sent in HDR10 is drawn into the framebuffer that is converted into it)
+  check(Count(ctx, "if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))") == 2 &&
+            Has(ctx, "if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()) && !sdrAsHdr10)") &&
             !Has(ctx, "if (target != 0)") && !Has(ctx, "SetConversionTarget(0,") && !Has(ctx, "CopyConversion(0,"),
         "source: the Dolby Vision bridge draws into the framebuffer that goes out, in its three ways");
   const std::string gles = Read("xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp");
   check(!Has(gles, "target != 0)") && !Has(gles, "target == 0)") &&
             Count(gles, "static_cast<GLint>(KODI::RENDERING::OutputFramebuffer())") == 2 &&
             Has(Function(gles, "void CLinuxRendererGLES::Lut3dTake("),
-                "if (!window || target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))") &&
+                "if (!window || m_sdrAsHdr10 || target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))") &&
             Has(Function(gles, "void CLinuxRendererGLES::LinkDitherTake("),
                 "if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))"),
         "source: the renderer uses the output framebuffer for the 3D LUT and Intel link dither");
