@@ -10,6 +10,12 @@ To open the Hades pages directly, assign `ActivateWindow(hadesplayerinfo)` to a 
 
 In 2.1 a skin that provides the full set of pages, including the overview and Dolby Vision, can use `<window hadesplayerinfo="full">` in `DialogPlayerProcessInfo.xml`. Set `hadesplayerinfo="partial"` to keep the second press available, for example when a page depends on an optional add-on. Without this attribute Hades recognizes the original Estuary and standalone page layouts after resolving includes. A badge or a single property alone keeps the second press available.
 
+### Picture profiles in player information
+
+`hades.pic.reason` describes the current selection in the language of the interface. It includes the position in the list for a selected profile. For an automatic match it gives the conditions that mattered, such as 23.976 fps or the mastering peak range. A manual choice can apply even if the video does not meet those conditions. If no profile applies, the line distinguishes an automatic miss from a manual choice to keep each setting as it is.
+
+Label the reason **Picture profile** even when `hades.pic.profile` (the name) is empty. Both are details of the current video. A match can leave `hades.pic.changed` empty. Use the [same sample](#reading-details-from-a-python-add-on) for all three fields. Treat the reason as display text and leave room for it to scroll.
+
 ### SDR output in the Video tab
 
 While the player information is open, `hades.video.sdrwhite` gives the white in cd/m² and `hades.video.sdrgamma` gives the display gamma used to convert the picture to SDR. For example, the Projector preset gives `100` and `2.4`. These values describe the target of the last picture drawn by the bridge. They do not measure the screen. Both are empty when Hades has no such conversion to report, including video that was already SDR.

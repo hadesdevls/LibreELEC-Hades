@@ -244,9 +244,17 @@ vs = body(read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp'), 'void CGUIDialo
 need('home->GetProperty("hades.pic.profile").asString()' in vs and 'GetHadesString(60661, 52661)' in vs and
      'text += "[CR][CR]" + profileNote;' in vs and 'ShowOKDialogText(' in vs,
      'the question of the button says that the profile goes on setting its values')
-need('$INFO[Window(Home).Property(hades.pic.profile), ($ADDON[skin.estuary 52576]: ,)]' in
-     read('addons/skin.estuary/xml/DialogPlayerProcessInfo.xml'),
-     'the overview page names the profile after the line')
+
+
+def names_and_reasons(panel):
+    prefix = '$INFO[Window(Home).Property(hades.pic.reason),  ·  $ADDON[skin.estuary 52576]  ,]'
+    name = '$INFO[Window(Home).Property(hades.pic.profile),  ·  ,]'
+    changed = '$ADDON[skin.estuary 54448] $INFO[Window(Home).Property(hades.pic.changed)]'
+    more = '+ $INFO[Window(Home).Property(hades.sum.more)] $ADDON[skin.estuary 52737]'
+    plain = '$ADDON[skin.estuary 52576]  $INFO[Window(Home).Property(hades.pic.reason)]'
+    lines = [n.text for n in panel.iter('label')]
+    return all(lines.count(row + name) == 1 for row in (changed + prefix, more + prefix, plain))
+
 
 need('{"hades.pic.reason", ""}' in ws and
      'info["hades.pic.reason"] = KODI::SETTINGS::PROFILES::ProfileReason(*decision, word);' in ws,
@@ -257,6 +265,8 @@ def explanations(path):
     panel = ET.fromstring(read(path) or '<window/>')
     labels = [c for c in panel.iter('control') if c.get('type') == 'label' and
               'Property(hades.pic.reason)' in (c.findtext('label') or '')]
+    if not names_and_reasons(panel):
+        return False
     if len(labels) != 3 or not all('String.IsEmpty(Window(Home).Property(hades.sum.todo)) +' in
                                   (c.findtext('visible') or '') and c.findtext('scroll') == 'true'
                                   for c in labels):

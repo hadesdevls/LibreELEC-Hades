@@ -102,13 +102,13 @@ static void CheckReasons(const P::Facts& facts, const std::vector<P::Profile>& p
   Need(why(selected) == "1/2 · Automatic · DV · 1920×1080i · 59.94 fps · Mastering peak: ≤1000 cd/m² · Display",
        "only the criteria of the first matching rule, without the profile or display name");
   Need(why(choose(1)) == "2/2 · Manual", "a manual selection does not claim a rule matched");
-  Need(why(choose(P::NO_PROFILE)) == "Manual · None", "distinguish the explicit opt-out");
+  Need(why(choose(P::NO_PROFILE)) == "Manual · None (each setting as it is)", "distinguish the explicit opt-out");
   Need(why(P::Decide(facts, list, false, Valid, Current)).empty() &&
            why(P::Decide(facts, {}, true, Valid, Current)).empty(),
        "no explanation while disabled or before any rules exist");
   auto unknown = facts;
   unknown.kind = P::Kind::SDR;
-  Need(why(P::Decide(unknown, list, true, Valid, Current)) == "Automatic · None",
+  Need(why(P::Decide(unknown, list, true, Valid, Current)) == "Automatic · None (each setting as it is)",
        "distinguish an automatic miss");
   list[0].format = Format::DV5;
   Need(why(choose()) == "2/2 · Automatic · DV", "do not include failed or unspecified conditions");
