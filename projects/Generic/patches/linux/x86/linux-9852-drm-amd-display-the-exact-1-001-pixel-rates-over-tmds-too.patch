@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:21:29 +0000
+Subject: [PATCH] drm/amd/display: the exact /1.001 pixel rates over TMDS too
+
+DRM keeps the pixel clock of a mode in whole kHz, and the rates of 23.976,
+29.97 and 59.94 Hz are never whole kHz. From DCN 3 on DC takes the exact one
+for the DTO of FRL and DisplayPort from its table of rates. Over TMDS, the
+link of HDMI up to 600 MHz, the rounding of DRM went to the PLL and to the
+clock of the audio:
+
+  1080p at 23.976, 29.97, 47.952 and 59.94 Hz   +2.37 ppm
+  2160p at 23.976 and 29.97 Hz                  -1.00 ppm
+  2160p at 47.952 and 59.94 Hz                  +0.69 ppm
+  720p at 23.976 Hz                             +5.74 ppm
+
+The audio of HDMI counts the pixel clock (dce_aud_wall_dto_setup(): 24 MHz
+from the clock that DC says), so a player that follows the sound repeats a
+frame each time that the error adds up to one: every 4.9 hours in 1080p at
+23.976 Hz.
+
+amdgpu_dm now asks for the exact rate of the same table, to the 100 Hz that
+the timing of DC, the DTO of the audio and SetPixelClock of the video BIOS
+count in (atomfirmware.h, set_pixel_clock_parameter_v1_7). The errors above
+become 0.33, 0.01, 0.01 and 0.69 ppm. The exact rate only takes the place of
+its own rounding: a mode of the display with another clock keeps it, and so
+does every rate that is whole kHz. Whatever the video BIOS makes of the last
+digit, picture and sound come from the same clock, and the DTO of the audio,
+which DC programs itself, has the exact rate.
+
+FRL and DisplayPort ask for what they asked for. DCE 11.0 and before compute
+their PLL from a clock in 10 kHz and get only the clock of the audio.
+
+Not tried on hardware.
+---
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   |  9 ++++++++
+ .../drm/amd/display/dc/dce/dce_clock_source.c | 21 +++++++++++++++++++
+ .../drm/amd/display/dc/dce/dce_clock_source.h |  1 +
+ 3 files changed, 31 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 3b1cda2..1444638 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -30,6 +30,7 @@
+ #include "dc/dc_stat.h"
+ #include "dc/dc_state.h"
+ #include "dc/dc_stream.h"
++#include "dc/dce/dce_clock_source.h"
+ #include "dc/inc/core_types.h"
+ #include "dc/inc/hw/ipp.h" /* Hades: amdgpu_dm_dvbridge_dce_pipe_why() */
+ #include "link_enc_cfg.h"
+@@ -1557,6 +1558,14 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
+ 		timing_out->pix_clk_100hz = mode_in->crtc_clock * 10;
+ 	}
+ 
++	/*
++	 * Hades: the exact /1.001 rate over TMDS, where the PLL and the clock of the audio take
++	 * this one. Over FRL and DisplayPort DC finds it itself, for the DTO.
++	 */
++	if (dc_is_hdmi_tmds_signal(stream->signal))
++		timing_out->pix_clk_100hz =
++			get_video_optimized_pix_clk_100hz(timing_out->pix_clk_100hz / 10);
++
+ 	timing_out->aspect_ratio = get_aspect_ratio(mode_in);
+ 
+ 	stream->out_transfer_func.type = TF_TYPE_PREDEFINED;
+diff --git a/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.c b/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.c
+index c9a9a9c..922cf94 100644
+--- a/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.c
++++ b/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.c
+@@ -1366,6 +1366,27 @@ const struct pixel_rate_range_table_entry *look_up_in_video_optimized_rate_tlb(
+ 	return NULL;
+ }
+ 
++/*
++ * The rate of a mode, which DRM keeps in whole kHz, in the 100 Hz of the display core. No rate
++ * of the table is whole kHz but those of 27 MHz: the exact one takes the place of its own
++ * rounding (0.5 kHz, or 1 kHz where the mode has both eyes of frame packed 3D), and of no other
++ * rate in its range.
++ */
++unsigned int get_video_optimized_pix_clk_100hz(unsigned int pixel_rate_khz)
++{
++	const struct pixel_rate_range_table_entry *e =
++			look_up_in_video_optimized_rate_tlb(pixel_rate_khz);
++	unsigned int rate = pixel_rate_khz * 10;
++	unsigned int exact;
++
++	if (!e)
++		return rate;
++
++	exact = (unsigned int)div_u64((uint64_t)e->target_pixel_rate_khz * 10 * e->mult_factor +
++				      e->div_factor / 2, e->div_factor);
++	return exact <= rate + 10 && rate <= exact + 10 ? exact : rate;
++}
++
+ static bool dcn20_program_pix_clk(
+ 		struct clock_source *clock_source,
+ 		struct pixel_clk_params *pix_clk_params,
+diff --git a/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.h b/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.h
+index 6eca94e..de09d44 100644
+--- a/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.h
++++ b/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.h
+@@ -360,5 +360,6 @@ struct pixel_rate_range_table_entry {
+ extern const struct pixel_rate_range_table_entry video_optimized_pixel_rates[];
+ const struct pixel_rate_range_table_entry *look_up_in_video_optimized_rate_tlb(
+ 		unsigned int pixel_rate_khz);
++unsigned int get_video_optimized_pix_clk_100hz(unsigned int pixel_rate_khz);
+ 
+ #endif
+-- 
+2.53.0
+

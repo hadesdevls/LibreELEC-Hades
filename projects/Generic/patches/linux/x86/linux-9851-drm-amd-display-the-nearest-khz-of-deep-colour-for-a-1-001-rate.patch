@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:21:29 +0000
+Subject: [PATCH] drm/amd/display: the nearest kHz of deep colour for a /1.001
+ rate
+
+DCE 11.2 to DCN 2 ask the video BIOS for the PHY clock of deep colour in
+whole kHz, and take the kHz below. For the exact /1.001 rates that amdgpu_dm
+asks for over TMDS from the next patch on, that one can be further from the
+exact clock than the rate in whole kHz was: 1080p at 23.976 Hz and 10 bits
+would go from +2.4 to -8.4 ppm.
+
+A rate that is not whole kHz takes the nearest. Every other one keeps its
+clock to the unit. DCN 3 and later ask in 100 Hz and have no such step.
+
+Not tried on hardware.
+---
+ .../drm/amd/display/dc/dce/dce_clock_source.c | 20 +++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.c b/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.c
+index 16534fe..c9a9a9c 100644
+--- a/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.c
++++ b/drivers/gpu/drm/amd/display/dc/dce/dce_clock_source.c
+@@ -531,6 +531,20 @@ static uint32_t dce110_get_pix_clk_dividers_helper (
+ 	return pll_calc_error;
+ }
+ 
++/*
++ * The clock of the PHY for deep colour, in whole kHz. A rate that is not whole kHz itself is an
++ * exact /1.001 one, or half of one: the nearest, as the kHz below would take the rate further
++ * from exact than its own kHz do.
++ */
++static uint32_t dce112_deep_color_clk_100hz(uint32_t pix_clk_100hz, uint32_t quarters)
++{
++	uint32_t clk_100hz = (pix_clk_100hz * quarters) >> 2;
++
++	if (pix_clk_100hz % 10)
++		clk_100hz += 5;
++	return clk_100hz - clk_100hz % 10;
++}
++
+ static void dce112_get_pix_clk_dividers_helper (
+ 		struct dce110_clk_src *clk_src,
+ 		struct pll_settings *pll_settings,
+@@ -544,12 +558,10 @@ static void dce112_get_pix_clk_dividers_helper (
+ 	if (pix_clk_params->signal_type == SIGNAL_TYPE_HDMI_TYPE_A) {
+ 		switch (pix_clk_params->color_depth) {
+ 		case COLOR_DEPTH_101010:
+-			actual_pixel_clock_100hz = (actual_pixel_clock_100hz * 5) >> 2;
+-			actual_pixel_clock_100hz -= actual_pixel_clock_100hz % 10;
++			actual_pixel_clock_100hz = dce112_deep_color_clk_100hz(actual_pixel_clock_100hz, 5);
+ 			break;
+ 		case COLOR_DEPTH_121212:
+-			actual_pixel_clock_100hz = (actual_pixel_clock_100hz * 6) >> 2;
+-			actual_pixel_clock_100hz -= actual_pixel_clock_100hz % 10;
++			actual_pixel_clock_100hz = dce112_deep_color_clk_100hz(actual_pixel_clock_100hz, 6);
+ 			break;
+ 		case COLOR_DEPTH_161616:
+ 			actual_pixel_clock_100hz = actual_pixel_clock_100hz * 2;
+-- 
+2.53.0
+
