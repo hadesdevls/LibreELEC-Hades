@@ -16,6 +16,9 @@ public:
   static CDataCacheCore& GetInstance();
   void ResetAudioCache() {}
   void Reset() {}
+  bool ResetForPlayer(const void*) { return true; }
+  uint64_t BeginPlayerAudio(bool = false) { return 1; }
+  void SetPlayerAudioStarted(uint64_t, bool) {}
   void SignalAudioInfoChange() {}
   void SetAudioDecoderName(std::string) {}
   void SetAudioChannels(std::string) {}

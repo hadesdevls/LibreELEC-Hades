@@ -79,6 +79,7 @@ struct Device
   std::atomic<bool> takeBack{true};
   std::atomic<double> keepMs{1.0};
   bool hdmi = false;
+  bool acceptPcm16 = false; // otherwise, the simulated device always converts PCM to float
   // it gives back the device with parameters added, as ALSA gives back the name of what it opened
   // ("hdmi:CARD=HDMI,DEV=1,AES0=0x06,AES1=0x82,AES2=0x00,AES3=0x09" for "hdmi:CARD=HDMI,DEV=1")
   std::atomic<bool> renames{false};
@@ -152,7 +153,7 @@ public:
     d.rawOpens.push_back(m_raw);
     if (d.renames)
       device += ",AES0=0x06,AES3=0x02";
-    if (m_raw)
+    if (m_raw || (d.acceptPcm16 && format.m_dataFormat == AE_FMT_S16NE))
       format.m_dataFormat = AE_FMT_S16NE;
     else
       format.m_dataFormat = AE_FMT_FLOAT;
@@ -369,6 +370,7 @@ protected:
       d.flushedAt = 0;
       d.asked.clear();
       d.rawOpens.clear();
+      d.acceptPcm16 = false;
     }
     d.renames = false;
     d.failOpens = 0;
