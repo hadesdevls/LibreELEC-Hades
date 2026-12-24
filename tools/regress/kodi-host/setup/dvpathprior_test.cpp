@@ -131,6 +131,12 @@ int main()
     Check(!CDVPathMemory::Prior("0123456789abcdef.0123=s1,1/", gpuA, plain, layered), "a short gpu is not read");
   }
 
+  // ---- the two ways of drawing are compared but where the direct one is a part of the other: in the source transport,
+  // which a frame of Low-Latency never goes out in, whatever the setting says
+  Check(DVSourceWay(true, false, true), "a picture in the source transport is drawn directly without a comparison");
+  Check(!DVSourceWay(true, true, true), "the two ways of Low-Latency are compared");
+  Check(!DVSourceWay(false, false, true) && !DVSourceWay(true, false, false), "those of a converted picture too");
+
   std::printf("DVPATHPRIOR: %d checks, %d failed\n", checks, fails);
   if (fails)
     return 1;

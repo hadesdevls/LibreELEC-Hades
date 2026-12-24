@@ -3876,6 +3876,8 @@ MUTANTS = [
         "      if (!Well(entry) || entry.compare(0, name.size(), name) == 0)")], {'dvpathprior': 'exit'}),
     m('dvpathprior-versions-kept', 'xbmc/windowing/gbm/DVPathChoice.h', [(
         '    if (!item.empty() && !versioned(item))', '    if (!item.empty())')], {'dvpathprior': 'exit'}),
+    m('dvpathprior-low-latency-never-compared', 'xbmc/windowing/gbm/DVPathChoice.h', [(
+        '  return wanted && !lowLatency && fits;', '  return wanted && fits;')], {'dvpathprior': 'exit'}),
 
     # ---- the network control of a projector (xbmc/network/Projector*): each rule of its protocols, of its policy and
     # of the addresses it takes, changed
