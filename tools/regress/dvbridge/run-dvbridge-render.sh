@@ -3072,9 +3072,10 @@ M
 }
 
 # The mapping to a display (tone curve, film response, gamut) against the same mapping computed in double precision
-# (tonelight_test.c, libplacebo-9990: the curve read from light to light): the mean distance of each display within its
-# limit. Three mutants must each fail: the curve in PQ from 256 values, as before; the cells of the table as lines; the
-# table of a scene kept for the next ones.
+# (tonelight_test.c, libplacebo-9991: the curve read from light to light): the mean distance of each display within its
+# limit; and a scene that the display holds as it went in, to the last bit (libplacebo-9992). Five mutants must each
+# fail: the curve in PQ from 256 values, as before; the cells of the table as lines; the table of a scene kept for the
+# next ones; the scene that nothing maps taken to light and back; the gamut of such a scene left out.
 stage_tonelight() {
   local K L F O v m text
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -3089,7 +3090,7 @@ stage_tonelight() {
     if ! { v=$(lpvar "tonelight-$m" "$TS/lp-mut-tonelight-$m.py") && rg_bridge "$K" "$v" "$F" "$TS/tonelight_test.c" "$O/$m"; }; then
       rg_item "tonelight-mutant-$m" FAILED "the mutant no longer applies or does not build"; continue; fi
     rg_log "$O/$m.log" gpu nice -n 19 timeout 1200 "$O/$m"
-    if grep -a -q '^FAIL: .* from the double precision' "$O/$m.log"; then
+    if grep -a -q '^FAIL: .*\( from the double precision\|: nothing to map\)' "$O/$m.log"; then
       rg_item "tonelight-mutant-$m" PASSED "$text: caught, $(grep -a -c '^FAIL:' "$O/$m.log") checks fail"
     else rg_item "tonelight-mutant-$m" FAILED "$text: NOT CAUGHT: $(rg_last "$O/$m.log")"; fi
     rg_rm "$O/$m" "$RG_W/lp-tonelight-$m"
@@ -3097,6 +3098,8 @@ stage_tonelight() {
 pq;the curve in PQ from 256 values, as before
 line;the cells of the table as lines
 stale;the table of a scene kept for the next ones
+kept;a scene that nothing maps to light and back, as before
+gamut;the gamut of a scene that the display holds left out
 M
 }
 

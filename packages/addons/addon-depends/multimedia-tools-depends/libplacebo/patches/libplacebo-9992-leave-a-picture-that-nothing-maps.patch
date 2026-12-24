@@ -1,0 +1,47 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:09:10 +0000
+Subject: [PATCH] colorspace: leave a picture that nothing maps as it is
+
+A scene whose brightest light the display holds, in a gamut that the
+display holds, needs no tone mapping and no gamut mapping. The color map
+still took each pixel of it from PQ to light and back to PQ (six reads of
+the tables of 9982, or six powers): the same value but for the rounding of
+the two ways.
+
+Where the two sides are in PQ and in the same primaries, and neither
+mapping does anything, the values now stay as they came, clamped to 0..1 as
+the tables of PQ clamped them. The caller that hands over light
+(prelinearized) is served as before.
+
+Measured on Mesa's software OpenGL ES (llvmpipe through zink): of a chart
+of 786432 values, 30862 came back as a neighbour of what went in (0.00012
+of a 12-bit code at most), and now none; of a 1920x1080 picture of a film
+made HDR10 in 3840x2160 and 10 bits, one code of 24.9 million changes, by
+one. The pass that maps a 3840x2160 picture takes 173 to 224 ms of
+processor time instead of 374 to 385 where it is also made larger, and 325
+to 392 instead of 534 to 550 where it is not.
+---
+
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+index 07939bc..48261d6 100644
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -2868,6 +2868,18 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+                          dt_exposure != 1.0f;
+     bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
+ 
++    // Hades: a picture that nothing maps, in PQ and in the same primaries on
++    // both sides, is what it was. Taking it to light and back gave the same
++    // values but for the rounding of the two ways, read from tables per channel.
++    if (!need_tone_map && !need_gamut_map && !args->prelinearized &&
++        src.transfer == PL_COLOR_TRC_PQ && dst.transfer == PL_COLOR_TRC_PQ &&
++        src.primaries == dst.primaries)
++    {
++        GLSL("color.rgb = clamp(color.rgb, 0.0, 1.0); \n"
++             "}\n");
++        return;
++    }
++
+     // Hades: PQ from the tables (pq_tables_use()), up to the end of the mapping
+     pq_tables_use(sh, obj);
+     if (!args->prelinearized)

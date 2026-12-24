@@ -14,6 +14,9 @@
 // the double precision, in codes of 12 bits of the output's own signal: the mean, which has a limit for each display
 // (with the curve in a table of 256 values, as before libplacebo-9991, the mean is past it), how many values are past
 // a tenth of a code, and the furthest, which is of values next to 0, where the matrix cancels the light of the cones.
+//
+// And a scene that the display holds, in the gamut of the display too, comes out as it went in, to the last bit
+// (libplacebo-9992): PQ to light and back is not the same value in single precision.
 // Usage: tonelight_test [<the limits times this, 1 by default>]
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -307,6 +310,25 @@ static int Draw(const struct Gpu* g, const struct Mapping* m, pl_shader_obj* sta
          pl_tex_download(g->gl->gpu, pl_tex_transfer_params(.tex = g->to, .ptr = px));
 }
 
+// a picture that nothing maps: how many values are not what went in
+static void Kept(const char* id, const float* in, const float* px)
+{
+  long other = 0;
+  double most = 0;
+  for (long i = 0; i < 4 * N * N; ++i)
+  {
+    const float want = fminf(fmaxf(in[i], 0), 1);
+    if (i % 4 == 3 || px[i] == want)
+      continue;
+    ++other;
+    most = fmax(most, fabs((double)px[i] - want) * 4095);
+  }
+  char what[200];
+  snprintf(what, sizeof what, "nothing to map: %ld of %d values are not the ones that went in, by %.5f of a 12-bit code "
+           "at most", other, 3 * N * N, most);
+  Check(other == 0, id, what);
+}
+
 static const float P3[8] = {.680f, .320f, .265f, .690f, .150f, .060f, .3127f, .3290f};
 
 int main(int argc, char** argv)
@@ -316,7 +338,7 @@ int main(int argc, char** argv)
     const char* name;
     float peak; // 0: SDR with its white at 100, -1: at 203
     enum dvbridge_hdr10_curve curve;
-    int wide; // the film in DCI-P3 (else in BT.709)
+    int wide; // the film in DCI-P3 (0: in BT.709, 2: in BT.2020)
     double mean; // the furthest that the mean may be from the double precision, in codes
   } displays[] = {
       {"hdr10-1000-spline", 1000, DVBRIDGE_HDR10_CURVE_SPLINE, 1, 0.001},
@@ -329,6 +351,7 @@ int main(int argc, char** argv)
       {"sdr-203-spline", -1, DVBRIDGE_HDR10_CURVE_SPLINE, 0, 0.002},
       {"gamut-sdr-100-shadows", 0, DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS, 1, 0.004},
       {"gamut-sdr-203-bt2390", -1, DVBRIDGE_HDR10_CURVE_BT2390, 1, 0.004},
+      {"gamut-hdr10-1000-spline", 1000, DVBRIDGE_HDR10_CURVE_SPLINE, 2, 0.004},
   };
   static const unsigned scenes[][2] = {{2900, 300}, {3200, 1100}, {3696, 1900}, {4095, 1500}};
   static const int size[3] = {48, 32, 256};
@@ -342,14 +365,15 @@ int main(int argc, char** argv)
   float* in = malloc(N * N * 4 * sizeof *in);
   float* px = malloc(N * N * 4 * sizeof *px);
   pl_shader_obj state = NULL;
-  int cases = 0;
+  int cases = 0, kept = 0;
   for (size_t d = 0; d < sizeof displays / sizeof *displays; ++d)
     for (size_t s = 0; s < sizeof scenes / sizeof *scenes; ++s)
     {
       struct dvbridge_hdr10_mapping map;
       const bool sdr = displays[d].peak <= 0;
       static const float r709[8] = {.640f, .330f, .300f, .600f, .150f, .060f, .3127f, .3290f};
-      const float* film = displays[d].wide ? P3 : r709;
+      static const float r2020[8] = {.708f, .292f, .170f, .797f, .131f, .046f, .3127f, .3290f};
+      const float* film = displays[d].wide == 2 ? r2020 : displays[d].wide ? P3 : r709;
       if (sdr)
         map = dvbridge_sdr_mapping_custom(displays[d].peak < 0 ? 203.0f : 100.0f, 2.4f, NULL);
       else
@@ -377,12 +401,18 @@ int main(int argc, char** argv)
                                                             PL_INTENT_RELATIVE_COLORIMETRIC);
       Chart(&back, m.film_space, m.tone.input_max * 1.01, in);
       memcpy(px, in, N * N * 4 * sizeof *px);
-      if (!m.mapped)
-        continue; // (a scene that the display holds)
+      char id[80], what[400];
+      snprintf(id, sizeof id, "%s-%u-%u", displays[d].name, scenes[s][0], scenes[s][1]);
       if (!Draw(&g, &m, &state, px))
       {
         Check(0, displays[d].name, "not drawn");
         free(m.table);
+        continue;
+      }
+      if (!m.mapped && !m.table)
+      {
+        Kept(id, in, px);
+        ++kept;
         continue;
       }
       double worst = 0, sum = 0, dark = 0;
@@ -407,8 +437,6 @@ int main(int argc, char** argv)
       }
       sum /= 3.0 * N * N;
       free(m.table);
-      char id[80], what[400];
-      snprintf(id, sizeof id, "%s-%u-%u", displays[d].name, scenes[s][0], scenes[s][1]);
       snprintf(what, sizeof what, "%.5f of a 12-bit code from the double precision in the mean (limit %.4f); past 0.1: "
                "%ld of %d; the furthest %.4f (line %ld), of the greys below 1 cd/m2 %.4f", sum, displays[d].mean * scale,
                far, 3 * N * N, worst, at / N, dark);
@@ -417,6 +445,7 @@ int main(int argc, char** argv)
     }
   printf("cases: %d mappings of %d pixels\n", cases, N * N);
   Check(cases >= 20, "cases", "the mappings that map");
+  Check(kept >= 1, "cases", "a scene that the display holds");
   printf("%s: %d failed\n", g_failures ? "FAILED" : "PASSED", g_failures);
   return g_failures != 0;
 }
