@@ -405,6 +405,13 @@
 #                and 200, with "encrypt decrypt keys mutants"). cryptstart and cryptcut need a build folder with cryptsetup, or
 #                REGRESS_CRYPT_FROM: the folders, with colons, of packages of cryptsetup, libdevmapper and json-c installed for
 #                the image (NOT-RUN without them)
+#   cryptseal    (3.0) an encrypted storage in a sealed start (linux-9847: crypt_seal_test.py), on the kernel and the system of
+#                the last image (REGRESS_LE_IMAGE, as growstorage) in QEMU with KVM: the secret of the drive is made and
+#                proven in the sectors of the partition, the key of the PC and that secret are not read by any device, the
+#                device of the storage stays as it is, and those of a person are opened and closed as ever; also with the
+#                storage half encrypted, and not encrypted. REGRESS_CRYPT_KERNELS: kernels, with colons, without that patch or
+#                with a defect in it, each of which must fail. With an image older than cryptsetup, REGRESS_CRYPT_FROM has it
+#                and the .ko of dm-crypt
 #   cryptsettings  (3.0) the encryption of the storage in the settings add-on (its patches 9956 and 9957, with stand-ins for
 #                Kodi: crypt_settings_test.py): what it shows in each state, what it says and asks before it asks anything of
 #                the next start, the recovery key, which is in no file and in no log, and the words that hades-crypt and the
@@ -426,7 +433,7 @@
 #                                                              fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed
 #                                                              powercut bootnext bootallow systemsmenu systemssettings grubpatches
 #                                                              protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks
-#                                                              installerdisk versionfile growstorage cryptstart cryptcut
+#                                                              installerdisk versionfile growstorage cryptstart cryptcut cryptseal
 #                                                              cryptsettings cryptplaces
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -2454,6 +2461,29 @@ stage_cryptstart() {
   rg_rm "$RG_W/crypt-start" "$T"
 }
 
+# (3.0) an encrypted storage in a sealed start, on the kernel of an image (crypt_seal_test.py)
+stage_cryptseal() {
+  local L v k image=${REGRESS_LE_IMAGE:-} n=0 from
+  [ -n "$image" ] || image=$(ls -t "${REGRESS_LE_BUILD:-}"/../target/*.system 2> /dev/null | head -n 1)
+  image=${image%.system}
+  if [ ! -f "$image.kernel" ] || [ ! -f "$image.system" ] || [ ! -w /dev/kvm ]; then
+    rg_item crypt-seal FAILED "no image (REGRESS_LE_IMAGE), or no KVM on this computer"; return 1
+  fi
+  from=$(echo "${REGRESS_CRYPT_FROM:-}" | tr : ' ')
+  L=$RG_W/logs/crypt-seal.log
+  rg_log "$L" python3 -I "$HERE/crypt_seal_test.py" "$image.kernel" "$image.system" "$RG_W/crypt-seal" $from
+  v=$(rg_pass "$L" '^ALL PASSED$' '^FAIL: ')
+  rg_item crypt-seal "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
+  [ -n "${REGRESS_CRYPT_KERNELS:-}" ] || rg_item crypt-seal.without NOT-RUN "no kernel without linux-9847 (REGRESS_CRYPT_KERNELS)"
+  for k in $(echo "${REGRESS_CRYPT_KERNELS:-}" | tr : ' '); do
+    n=$((n + 1)) L=$RG_W/logs/crypt-seal-$n.log
+    rg_log "$L" python3 -I "$HERE/crypt_seal_test.py" "$k" "$image.system" "$RG_W/crypt-seal" $from
+    if grep -a -q '^FAILED: [1-9]' "$L"; then rg_item crypt-seal.${k##*/} PASSED "$(grep -a -m1 '^FAIL: ' "$L" | cut -c1-150)"
+    else rg_item crypt-seal.${k##*/} FAILED "nothing failed with this kernel"; fi
+  done
+  rg_rm "$RG_W/crypt-seal"
+}
+
 stage_cryptcut() {
   local L v m U T=$RG_W/le-cryptcut
   rg_le_tree "$T" $LAB_TREE
@@ -2521,4 +2551,4 @@ stage_cryptplaces() {
   rg_rm "$T"
 }
 
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"
