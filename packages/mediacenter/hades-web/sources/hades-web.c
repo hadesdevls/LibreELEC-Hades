@@ -60,7 +60,11 @@
 #define MOST_LINE 256 /* of home automation */
 #define MOST_PACKET (64 * 1024)
 #define MOST_WAITING (256 * 1024) /* of a stream whose browser does not take it */
-#define SECONDS_FOR_A_REQUEST 15
+#define SECONDS_FOR_A_REQUEST 15 /* without a letter of it */
+/* ... and however little by little it comes, or what is given is taken: one letter now and then would keep a place of
+   those above for ever */
+#define SECONDS_FOR_THE_WHOLE 30
+#define SECONDS_TO_TAKE_IT 60
 #define SECONDS_WITH_NOBODY 300
 /* A player that stands still, all of it, can still have a line open to it, and does not read it: who answers in its place
    is asked then, for a while. (One whose picture alone stands still leaves its door by itself: Service.h) */
@@ -120,6 +124,14 @@ struct request
   size_t size, room;
 };
 static struct request* g_requests;
+/* A connection, from when it is opened */
+struct seat
+{
+  struct seat* next;
+  int fd;
+  int64_t until; /* 0: it waits for the player, or listens */
+};
+static struct seat* g_seats;
 static char g_aFile; /* what the state of a connection says where a file is asked for: that has no request of these */
 static uint32_t g_exchange;
 static int g_kodi = -1;
@@ -145,6 +157,13 @@ static void say(const char* format, ...)
   line[size++] = '\n';
   if (write(STDERR_FILENO, line, (size_t)size) < 0)
     return;
+}
+
+static int64_t now_ms(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 /* ------------------------------------------------------------------------------------------- before anybody comes */
@@ -354,6 +373,15 @@ static void wake(struct request* r)
   }
 }
 
+/* How long this connection has from now on for what it is at; 0: as long as it takes */
+static void give_time(struct MHD_Connection* connection, int seconds)
+{
+  const union MHD_ConnectionInfo* about = MHD_get_connection_info(connection, MHD_CONNECTION_INFO_SOCKET_CONTEXT);
+  struct seat* seat = about ? about->socket_context : NULL;
+  if (seat)
+    seat->until = seconds ? now_ms() + seconds * 1000 : 0;
+}
+
 /* What a browser sends, as it comes: false when it is more than this kind may have */
 static bool take(struct request* r, const char* data, size_t size)
 {
@@ -392,13 +420,6 @@ static bool keep(struct request* r, const unsigned char* data, size_t size)
     memcpy(r->data + r->size, data, size);
   r->size += size;
   return true;
-}
-
-static int64_t now_ms(void)
-{
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 /* An empty call is not of any phone, and is refused: that is an answer */
@@ -591,12 +612,13 @@ static ssize_t give_parts(void* cls, uint64_t position, char* buffer, size_t mos
   (void)position;
   /* (said to nobody, but it frees the connection. With an error the library, 1.0.11, closes it and does not count it
      off until the older ones time out: every page that somebody left kept one of the places of its address) */
-  if (r->gone)
+  if (r->gone || (r->size == 0 && r->ended))
+  {
+    give_time(r->connection, SECONDS_TO_TAKE_IT);
     return MHD_CONTENT_READER_END_OF_STREAM;
+  }
   if (r->size == 0)
   {
-    if (r->ended)
-      return MHD_CONTENT_READER_END_OF_STREAM;
     r->suspended = true;
     MHD_suspend_connection(r->connection);
     return 0;
@@ -613,6 +635,8 @@ static enum MHD_Result give_answer(struct request* r)
   if (r->gone)
     return MHD_NO;
   struct MHD_Response* response = NULL;
+  if (!r->parts)
+    give_time(r->connection, SECONDS_TO_TAKE_IT);
   if (r->answered)
     response = MHD_create_response_from_buffer_copy(r->size, r->data);
   else if (r->parts)
@@ -635,6 +659,7 @@ static enum MHD_Result handle(void* cls, struct MHD_Connection* connection, cons
   if (*state == &g_aFile)
   {
     const struct file* f = *uploadSize ? NULL : file_of(connection, url);
+    give_time(connection, SECONDS_TO_TAKE_IT);
     return f ? give_file(connection, f) : MHD_NO;
   }
   struct request* r = *state;
@@ -666,6 +691,7 @@ static enum MHD_Result handle(void* cls, struct MHD_Connection* connection, cons
       r->exchange = 0;
       return refuse(connection, MHD_HTTP_SERVICE_UNAVAILABLE);
     }
+    give_time(connection, 0);
     r->suspended = true;
     MHD_suspend_connection(connection);
     return MHD_YES;
@@ -716,8 +742,8 @@ static enum MHD_Result handle(void* cls, struct MHD_Connection* connection, cons
 static void completed(void* cls, struct MHD_Connection* connection, void** state, enum MHD_RequestTerminationCode why)
 {
   (void)cls;
-  (void)connection;
   (void)why;
+  give_time(connection, SECONDS_FOR_THE_WHOLE); /* (for the next one) */
   struct request* r = *state == &g_aFile ? NULL : *state;
   *state = NULL;
   if (!r)
@@ -747,9 +773,27 @@ static enum MHD_Result welcome(void* cls, const struct sockaddr* address, sockle
 static void count(void* cls, struct MHD_Connection* connection, void** state, enum MHD_ConnectionNotificationCode code)
 {
   (void)cls;
-  (void)connection;
-  (void)state;
   g_connections += code == MHD_CONNECTION_NOTIFY_STARTED ? 1 : -1;
+  if (code == MHD_CONNECTION_NOTIFY_STARTED)
+  {
+    const union MHD_ConnectionInfo* about = MHD_get_connection_info(connection, MHD_CONNECTION_INFO_CONNECTION_FD);
+    struct seat* seat = about ? calloc(1, sizeof *seat) : NULL;
+    if (!seat)
+      return;
+    seat->fd = about->connect_fd;
+    seat->until = now_ms() + SECONDS_FOR_THE_WHOLE * 1000;
+    seat->next = g_seats;
+    g_seats = seat;
+    *state = seat;
+    return;
+  }
+  for (struct seat** at = &g_seats; *at; at = &(*at)->next)
+    if (*at == *state)
+    {
+      *at = (*at)->next;
+      free(*state);
+      break;
+    }
 }
 
 /* ------------------------------------------------------------------------------------------- */
@@ -781,6 +825,22 @@ static void look_at_networks(void)
     if (known != (m->nlmsg_type == RTM_NEWADDR))
       g_stop = true;
   }
+}
+
+/* The connections whose time is over; how long it is until that of the next one is */
+static int64_t cut_slow(void)
+{
+  const int64_t now = now_ms();
+  int64_t next = SECONDS_TO_TAKE_IT * 1000;
+  for (struct seat* s = g_seats; s; s = s->next)
+    if (s->until && s->until <= now)
+    {
+      shutdown(s->fd, SHUT_RDWR); /* (the library sees it as one that the browser closed) */
+      s->until = 0;
+    }
+    else if (s->until && s->until - now < next)
+      next = s->until - now;
+  return next;
 }
 
 static int serve(struct MHD_Daemon* daemon)
@@ -816,7 +876,8 @@ static int serve(struct MHD_Daemon* daemon)
       if (r->suspended)
         fds[used++] = (struct pollfd){r->fd, POLLRDHUP, 0};
     MHD_UNSIGNED_LONG_LONG most = 0;
-    int64_t wait = rest;
+    const int64_t slow = cut_slow();
+    int64_t wait = slow < rest ? slow : rest;
     if (g_player && patience < wait)
       wait = patience;
     if (g_beside && wait > 1000)
