@@ -121,7 +121,7 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 - A 64-bit PC, and a USB drive of 8 GB or more (a USB SSD runs more smoothly than a stick).
 - For Dolby Vision:
   - **A TV that offers Dolby Vision "Standard" on the HDMI input you use.** Many TVs offer only Low-Latency Dolby Vision on an input set up for games or a PC; LibreELEC Hades says so, and can send Low-Latency to such an input with *Dolby Vision for TVs in game mode (Low-Latency)*, which is off by default. On an LG C5, "Quick Frame Transport" has to be off on that input.
-  - **Graphics:** NVIDIA GeForce GTX 16, RTX 20 or newer, and the GeForce GTX 900 and GTX 10 cards and the TITAN V with NVIDIA's driver 580; AMD Radeon graphics with display hardware DCN 1.0 or newer, and the Radeon RX 400, RX 500 and Vega cards as an experimental choice; Intel graphics of display version 9 or newer (UHD 6xx and later). [Known limits](docs/known-limits.md#graphics) has the details.
+  - **Graphics:** NVIDIA GeForce GTX 16, RTX 20 or newer, and the GeForce GTX 900 and GTX 10 cards and the TITAN V with NVIDIA's driver 580; AMD Radeon graphics with display hardware DCN 1.0 or newer, and the Radeon RX 400 and RX 500 cards; on Radeon RX Vega and Radeon VII cards it is a setting, off by default; Intel graphics of display version 9 or newer (UHD 6xx and later). [Known limits](docs/known-limits.md#graphics) has the details.
   - **The PC connected by HDMI straight to the TV** is best. A sound bar or AV receiver in between has to pass Dolby Vision through.
 - Your own videos or add-ons: LibreELEC Hades comes with no films, add-ons or media sources.
 
