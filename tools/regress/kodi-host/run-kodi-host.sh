@@ -2468,7 +2468,7 @@ bitmap_result() {
 hdr_frame_inventory() {
   local task=$2 total
   case $task in
-    hdr_frame) total=30 ;;
+    hdr_frame) total=31 ;;
     hdr_tunnel) total=24 ;;
     dv_signal) total=4 ;;
     first_draw) total=30 ;;

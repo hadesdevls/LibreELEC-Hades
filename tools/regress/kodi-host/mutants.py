@@ -5114,6 +5114,8 @@ MUTANTS = [
       {'hdr_frame': 15}),
     m('content-mastering-peak', 'xbmc/windowing/HDRFrame.h',
       [('    frame.max_display_mastering_luminance = display.max;\n', '')], {'hdr_frame': 11}),
+    m('content-mastering-order', 'xbmc/windowing/HDRFrame.h',
+      [('      const int primary = (i + 1) % 3;', '      const int primary = i;')], {'hdr_frame': 1}),
     m('content-mastering-limit', 'xbmc/windowing/HDRFrame.h',
       [('std::min(display.max, limit)', 'display.max')], {'hdr_frame': 1}),
     m('content-mastering-refused', WSG,

@@ -1093,8 +1093,17 @@ void Mastering()
     const auto& t = v.Told();
     Check(!v.made && t.max_display_mastering_luminance == 4000 && t.min_display_mastering_luminance == 1,
           "another mastering display is told with its picture, and the renderer stays");
-    Check(t.display_primaries[0].x == 4000 && t.display_primaries[2].y == 4021 && t.white_point.x == 15635 &&
-              t.white_point.y == 16450, "its primaries and white point");
+    // The InfoFrame has them low byte first after its EOTF and type: green, blue, red and the white point
+    std::array<uint8_t, 18> bytes;
+    std::memcpy(bytes.data(), &t, bytes.size());
+    std::array<uint8_t, 18> say{2, 0};
+    size_t at = 2;
+    for (const int code : {4010, 4011, 4020, 4021, 4000, 4001, 15635, 16450})
+    {
+      say[at++] = code & 0xff;
+      say[at++] = code >> 8;
+    }
+    Check(bytes == say, "its primaries and white point");
     Check(t.eotf == first.eotf && t.max_cll == first.max_cll && t.max_fall == first.max_fall,
           "nothing else of the InfoFrame changes");
     Picture cap;
