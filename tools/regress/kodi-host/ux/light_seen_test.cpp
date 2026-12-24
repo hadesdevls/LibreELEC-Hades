@@ -78,8 +78,9 @@ int main()
   seen.Picture(9999, 9999);
   seen.Look(7, 2, 1.6, true);
   is(seen.Series().buckets[1].maxPq, 4095, "a code past 12 bits");
-  // a live stream whose clock is not a film's
-  Half(seen, 1.7e9, 3000, 3000, 2);
+  // a live stream whose clock is not a film's (that of a day of the year has 1.7e9 seconds, for which nothing here has the
+  // memory where they are taken: these eleven days are as much of none)
+  Half(seen, 1.0e6, 3000, 3000, 2);
   is(static_cast<long>(seen.Series().buckets.size()), 3001, "a clock that is not a film's");
 
   // the image: dark where nothing has played, the line of the brightest and the light under it where it has
