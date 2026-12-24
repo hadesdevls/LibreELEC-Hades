@@ -649,7 +649,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
 
       // ---- a place of the picture
       player({now: 0, draft: undefined});
-      const told1 = `document.querySelector('main .screen + .cap').textContent`;
+      const told1 = `document.querySelector('main .stage + .cap').textContent`;
       hand.goes(far, 9);
       check(await page.until(`document.querySelector('main .screen:not([data-empty])')`), 'hand: the picture');
       await press(page, 'hand.spot');
