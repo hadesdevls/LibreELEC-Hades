@@ -302,6 +302,16 @@ const SCENARIOS = {
     check(await page.text('.hero .soft') === '2025 · Chapter 4, A light far out', `now: its chapter: ${await page.text('.hero .soft')}`);
     check(await page.run(`document.querySelectorAll('.track .bar > *').length`) === 6, 'now: a piece of the bar for each chapter');
     check(await page.until(`document.querySelector('img.art')?.naturalWidth === 480`), 'now: its picture');
+    // the original, when the player has it: larger than what goes at once, and the small one is there until it comes
+    const large = Buffer.from(await page.run(`(() => { const c = document.createElement('canvas'), g = c.getContext('2d'); c.width = 1080; c.height = 1620;
+      const d = g.createImageData(1080, 1620); for (let i = 0; i < d.data.length; ++i) d.data[i] = i % 4 === 3 ? 255 : (i * 2654435761 >>> 24); g.putImageData(d, 0, 0);
+      window.gone = 0; new MutationObserver(() => { const art = document.querySelector('img.art'); gone += art.hidden || !art.getAttribute('src'); }).observe(document.querySelector('.hero'), {subtree: true, attributes: true});
+      return c.toDataURL('image/jpeg', .8).split(',')[1]; })()`), 'base64');
+    far.file('give-64', large);
+    far.kodi('give 64 data @FAR/give-64');
+    far.tell('now', 1, {...FILM, cover: 'a1+'});
+    check(large.length > 200000 && await page.until(`document.querySelector('img.art')?.naturalWidth === 1080`), `now: its picture, from the original: ${large.length}`);
+    check(await page.run('gone') === 0, 'now: and there was one all the time');
     const [at, left] = await page.run(`[...document.querySelectorAll('.times span')].map(s => s.textContent)`);
     check(/^1:1(7:59|8:0[0-4])$/.test(at), `now: where it is: ${at}`);
     check(await page.until(`document.querySelector('.times span').textContent !== '${at}'`, 2500), 'now: the time goes on by itself');
@@ -706,6 +716,7 @@ const MUTANTS = {
   'dark-taps': ['dark', 'dark.js', `} else if (!n && !held && q.type === 'pointerup')`, `} else if (q.type === 'pointerup')`, /dark: a swipe|dark: held/],
   'password-shown': ['write', 'write.js', `type: hidden ? 'password' : 'text'`, `type: 'text'`, /a password is not shown/],
   'guest-moves': ['guest', 'now.js', `const may = () => level() >= 2 && state.now?.seek;`, `const may = () => state.now?.seek;`, /nor does it look as if it did/],
+  'cover-gone-meanwhile': ['now', 'link.js', `url: better ? old.url : null`, `url: null`, /and there was one all the time/],
   'through-panel': ['keyboard', 'remote.js', `level() >= least && !covered()`, `level() >= least`, /nothing goes through a panel/],
   'wide-everywhere': ['wide', 'page.js', `(!s.wide || wide.matches)`, `true`, /a phone does not get it/],
   'one-picture': ['wide', 'link.js', `mine.tell.forEach(tell => tell());`, `[...mine.tell].slice(0, 1).forEach(tell => tell());`, /in both places at once/],

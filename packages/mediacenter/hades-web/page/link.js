@@ -371,28 +371,40 @@ export function position() {
   return Math.max(0, now.d > 0 ? Math.min(at, now.d) : at);
 }
 
-let cover = {id: null, url: null, tell: new Set()};
-/** The picture of what plays, once for each: an address of this page, or null, and then ready() when there is one */
+let cover = {id: null, of: null, url: null, wanted: false, tell: new Set()};
+/**
+ * The picture of what plays, once for each: an address of this page, or null, and then ready() when there is one. What
+ * comes at once is small; when the player has the original its name gets a "+", and the small one stays until that is here.
+ */
 export function picture(ready) {
   const id = state.now?.cover || null;
   if (id !== cover.id && !state.lost && state.phase === 'in') {
-    const old = cover, mine = cover = {id, url: null, tell: new Set()};
+    const old = cover, of = id && id.replace('+', ''), better = !!of && of === old.of && !!old.url;
+    const mine = cover = {id, of, url: better ? old.url : null, wanted: !!id, tell: new Set()};
     if (id)
-      order('cover').then(image => {
-        if (mine !== cover)
-          return;
+      order('cover').then(async image => {
         if (image instanceof Uint8Array) {
-          mine.url = URL.createObjectURL(new Blob([image], {type: 'image/jpeg'}));
+          const url = URL.createObjectURL(new Blob([image], {type: 'image/jpeg'}));
+          // (ready to be drawn before it takes the place of the other one)
+          if (better)
+            await Object.assign(new Image(), {src: url}).decode().catch(() => { /* it is shown as it is */ });
+          if (mine !== cover)
+            return drop(url);
+          mine.url = url;
+          mine.wanted = false;
           mine.tell.forEach(tell => tell());
           mine.tell.clear();
-        } else if (image !== 'nothing')
+          if (better)
+            drop(old.url);
+        } else if (mine === cover && image !== 'nothing')
           mine.id = undefined; // (asked again with the next news)
       });
-    if (old.url)
-      setTimeout(() => URL.revokeObjectURL(old.url), 3000);
+    if (!better)
+      drop(old.url);
   }
   // (all that show it at once, not only the one that asked for it)
-  if (!cover.url)
+  if (cover.wanted)
     cover.tell.add(ready);
   return cover.url;
 }
+const drop = url => url && setTimeout(() => URL.revokeObjectURL(url), 3000);
