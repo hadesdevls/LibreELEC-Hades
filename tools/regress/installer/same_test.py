@@ -11,7 +11,8 @@ A scene is a command line, what the person types, and a PC made of files: disks 
 variables, a channel signed with keys of the test. The program runs its own main() with them; only what needs a real
 disk, root or the network is put in its place, the same for the two. Compared: every byte printed, what is asked and in
 which order, what main() gives back, every file left (each disk, each EFI variable, each file downloaded or copied, with
-its SHA-256), and the lines of the log. The number of the program's own version is written VERSION in both.
+its SHA-256), and the lines of the log. The number of the program's own version is written VERSION in both, and in the
+log of the program of before the folder of the person as [user], that 3.0 does not say.
 Of the help (--help, or a command that is not one) every line of before has to be there, in its order: new commands may
 be added to it.'''
 
@@ -790,6 +791,8 @@ def play(program, folder, language):
             with open(os.path.join(here, 'LibreELEC-Hades-Installer.log'), encoding='utf-8') as f:
                 logged = [line[21:] for line in f.read().splitlines()]
             logged[0] = version.sub('VERSION', logged[0], count=1)
+            if not hasattr(m, '_USER_FOLDER'):  # (2.0.1: 3.0 writes it so by itself, and its own self-test looks at every form)
+                logged = [re.sub(r'(?<![\w.])(/home/|/media/)[^/\s\'"]+', r'\1[user]', line) for line in logged]
         out[name] = {'rc': rc, 'said': text, 'log': logged, 'left': left(here), 'restarted': s.restarted, 'not asked': rest}
         shutil.rmtree(here)
     return out
