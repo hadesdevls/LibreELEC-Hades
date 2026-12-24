@@ -36,10 +36,23 @@ need('if (!viewDefault.empty() && control->IsContainer())' in factory, 'and give
 media = read('xbmc/windows/GUIMediaWindow.cpp')
 need('m_skipParentItem = skipParent && StringUtils::EqualsNoCase(skipParent, "true");' in
      body(media, 'bool CGUIMediaWindow::Load('), 'each window reads skipparent, and forgets that of another skin')
+need('  m_hideParentOf.clear();\n  if (hideParent)\n    m_hideParentOf = StringUtils::Split(hideParent, ",");' in
+     body(media, 'bool CGUIMediaWindow::Load('), 'each window reads hideparent, and forgets that of another skin')
+update = body(media, 'bool CGUIMediaWindow::Update(')
+hidden = """  if (!m_vecItems->IsEmpty() && m_vecItems->Get(0)->IsParentFolder() &&
+      std::ranges::find(m_hideParentOf, m_vecItems->GetContent()) != m_hideParentOf.end())
+    m_vecItems->Remove(0);
+"""
+places = [update.find(x) for x in ('if (!GetDirectory(pathNoFilter, *m_vecItems))', hidden, 'm_unfilteredItems->Assign(*m_vecItems)',
+                                   'OnFilterItems(GetProperty("filter").asString());')]
+need(-1 not in places and places == sorted(places), '".." leaves a list once its content is known, and before it is kept')
+need('if (m_vecItems->IsEmpty())\n  {\n    CFileItemPtr pItem(new CFileItem(".."));' in
+     body(media, 'void CGUIMediaWindow::OnFilterItems('), 'a list with nothing else has ".."')
 
 estuary = [ET.parse(p).getroot() for p in sorted((root / 'addons/skin.estuary/xml').glob('*.xml'))]
 need(not any(v.get('default') for x in estuary for v in x.iter('viewtype')), 'Estuary names no view for a content')
 need(not any(v.get('skipparent') for x in estuary for v in x.iter('views')), 'Estuary opens a folder on its first item')
+need(not any(v.get('hideparent') for x in estuary for v in x.iter('views')), 'Estuary has ".." in every list')
 info = ET.parse(root / 'addons/skin.estuary/xml/SettingsSystemInfo.xml').getroot()
 need(not any(c.get('id', '').startswith('2') and len(c.get('id')) == 3 for c in info.iter('control')),
      'Estuary shows System information in one column')

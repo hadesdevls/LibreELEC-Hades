@@ -321,9 +321,20 @@ check('if (m_following || !setting)\n    return;' in body(dialog, D + 'OnSetting
       'what the projector says is not asked of it again')
 check('NotTaken(id, done.ask, done.outcome);' in refresh and 'OutcomeText(outcome)' in body(dialog, D + 'NotTaken('),
       'what it does not take says why')
-kept = body(dialog, D + 'AddKept(') + body(dialog, D + 'AddKind(') + body(dialog, D + 'AddKindItem(') + body(dialog, D + 'AddPower(')
-check(kept.count('return Unlocked();') == dialog.count('return Unlocked();') == 5 and dialog.count('Settings()->Set') == 4,
+kept = ''.join(body(dialog, D + part + '(') for part in ('AddKept', 'AddKind', 'AddKindItem', 'AddPower', 'AddSetUp'))
+check(kept.count('return Unlocked();') == dialog.count('return Unlocked();') == 7 and dialog.count('Settings()->Set') == 6,
       f'what is kept in the settings of Kodi asks for their code, where they are locked ({kept.count("return Unlocked();")})')
+# without a projector, or with one that does not answer, it is chosen here and its address written
+rows = body(dialog, D + 'InitializeSettings(')
+check('if (!IsSetUp())\n    AddSetUp(Part(category, 62700));' in rows and
+      re.search(r'AddAll\(category\);\s*(?://[^\n]*\n\s*)?if \(IsLost\(\)\)\s*AddSetUp\(Part\(category, 62700\)\);', rows) and
+      'IsSetUp(), IsLost()' in re.sub(r'\s+', ' ', body(dialog, D + 'Shape(')), 'its window lets one choose the projector')
+address = [set_[1] for set_ in re.findall(r'<setting id="videoscreen\.hadesprojector(address|password)".*?<control type="edit"([^>]*)>', (
+    tree / 'system/settings/settings.xml').read_text(encoding='utf-8'), re.S)]
+check(len(address) == 2 and all('delayed="true"' in a for a in address) and
+      'true, hidden, label, true, true, label + 1)' in re.sub(r'\s+', ' ', body(dialog, D + 'AddSetUp(')) and
+      'any_of(m_settingControls, typed) ? TYPING : DELAY' in body(dialog, D + 'GetDelayMs('),
+      'an address that is typed with a keyboard is looked at once it is whole')
 ids = sorted({int(x) for x in re.findall(r'(?<![\d.])(6[36]\d{3})(?!\d)', dialog)})
 check(len(ids) > 30 and all(entry(core, i) for i in ids), f'its {len(ids)} texts are those of Kodi')
 # where it opens from
