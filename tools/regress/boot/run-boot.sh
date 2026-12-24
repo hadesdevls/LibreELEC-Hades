@@ -405,6 +405,10 @@
 #                and 200, with "encrypt decrypt keys mutants"). cryptstart and cryptcut need a build folder with cryptsetup, or
 #                REGRESS_CRYPT_FROM: the folders, with colons, of packages of cryptsetup, libdevmapper and json-c installed for
 #                the image (NOT-RUN without them)
+#   cryptsettings  (3.0) the encryption of the storage in the settings add-on (its patches 9956 and 9957, with stand-ins for
+#                Kodi: crypt_settings_test.py): what it shows in each state, what it says and asks before it asks anything of
+#                the next start, the recovery key, which is in no file and in no log, and the words that hades-crypt and the
+#                init of the tree read and write; each of its 12 mutations must fail a check, and the same without 9956
 #   cryptplaces  (3.0) what looks for the disk of the storage finds it under the mapping of an encrypted one
 #                (crypt_places_test.sh): the disks that the settings may keep away, and the record of the drive in the
 #                diagnostics; each of the two without it must fail (kodi-failed-notice is in notice)
@@ -2470,6 +2474,30 @@ stage_cryptcut() {
   rg_rm "$RG_W/crypt-cut" "$T"
 }
 
+# (3.0) the encryption of the storage in the settings add-on (9956 and 9957)
+stage_cryptsettings() {
+  local L v m T=$RG_W/le-cryptsettings S=$RG_W/cryptsettings I=packages/sysutils/busybox/scripts/init C=packages/sysutils/hades-crypt/scripts/hades-crypt
+  rg_le_tree "$T" $I $C
+  rg_fresh $S/src
+  [ -f "$T/$I" ] && [ -f "$T/$C" ] || { rg_item crypt-settings FAILED "no init or no hades-crypt at $REGRESS_LE_REF"; return 1; }
+  addon_of_recipe $S/src crypt-settings || return 1
+  L=$RG_W/logs/crypt-settings.log
+  rg_log "$L" python3 -I -B "$HERE/crypt_settings_test.py" $S/src "$T/$I" "$T/$C"
+  v=$(rg_pass "$L" '^ALL PASSED$' '^FAIL')
+  rg_item crypt-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(sed -n "s/^    ('\(C[0-9]*\)', .*/\1/p" "$HERE/crypt_settings_test.py"); do
+    if grep -a -q "^ok:   mutation $m caught" "$L"; then rg_item crypt-settings.mut.$m PASSED "it fails as it must"
+    else rg_item crypt-settings.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+  if addon_without $S/src 9956 $S/without; then
+    L=$RG_W/logs/crypt-settings.without-9956.log
+    rg_log "$L" python3 -I -B "$HERE/crypt_settings_test.py" $S/without "$T/$I" "$T/$C"
+    [ "$(rg_exit $L)" != 0 ] && rg_item crypt-settings.without-9956 PASSED "it fails without 9956: $(grep -m1 '^FAIL\|Error' $L | cut -c1-120)" ||
+      rg_item crypt-settings.without-9956 FAILED "it passes without 9956"
+  else rg_item crypt-settings.without-9956 FAILED "it does not reverse"; fi
+  rg_rm $S "$T"
+}
+
 # (3.0) what looks for the disk of the storage, with an encrypted one
 stage_cryptplaces() {
   local L v m bb T=$RG_W/le-cryptplaces C=packages/sysutils/busybox/scripts/internal-disk-choice W=packages/sysutils/hades-diag/scripts/watch-dv.sh
@@ -2493,4 +2521,4 @@ stage_cryptplaces() {
   rg_rm "$T"
 }
 
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings" "$@"

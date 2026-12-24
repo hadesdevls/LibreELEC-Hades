@@ -50,6 +50,7 @@ def read(path):
 # ---- which texts are named, and where
 
 INIT = 'packages/sysutils/busybox/scripts/'
+CRYPT = 'packages/sysutils/hades-crypt/scripts/hades-crypt'
 NAMED = {
     # (the calls of the shell scripts: screen_line, screen_steps, and what a function of the init hands on to them)
     'sh': (INIT + 'init', INIT + 'fs-resize', 'packages/mediacenter/LibreELEC-settings/scripts/factory-reset',
@@ -59,7 +60,7 @@ NAMED = {
            'projects/Generic/filesystem/usr/lib/libreelec/hades-confirm',
            'projects/Generic/filesystem/usr/lib/libreelec/hades_screen.py',
            'projects/Generic/filesystem/usr/lib/libreelec/hades-systems-menu', 'packages/tools/grub/theme/src/make-boot-theme.py',
-           'packages/tools/installer/scripts/hades-installer-screen', 'packages/tools/installer/scripts/hades-beside'),
+           'packages/tools/installer/scripts/hades-installer-screen', 'packages/tools/installer/scripts/hades-beside', CRYPT),
     'c': ('packages/sysutils/hades-verity/src/hades-ask.c', 'packages/sysutils/hades-picture/src/menu.c'),
 }
 
@@ -270,6 +271,33 @@ SCREENS['ask-again'] = ['layout\tside', 'title\t34775', 'line\t31661', 'card\ten
                         'cardline\t31667\t60', KEYS, 'card\tinfo\tplain', 'cardline\t31668', 'count\t60']
 SCREENS['ask-locked'] = ['layout\tside', 'title\t34775', 'line\t31661', 'card\tbutton\ton', 'cardline\t31671',
                          'cardline\t31673\t60', 'count\t60']
+# (the encryption of the storage: hades-crypt, its Asker and its Progress)
+OPENS, ASKS = ('34820', '34821\t600'), ('34822\t300',)
+
+
+def typed(title, lines, digits, ends, *said):
+    return ['layout\tside', 'title\t%d' % title, *('line\t%d' % n for n in lines), 'card\tenter\ton', *('cardline\t%d' % n for n in said),
+            *('cardline\t=' + d for d in digits), 'cardline\t34816', 'card\tinfo\tplain', *('cardline\t' + e for e in ends),
+            'count\t' + ends[-1].split('\t')[1]]
+
+
+GROUPS = ['   '.join(['123456'] * 4), '   '.join(['123456'] * 3 + ['12345[6]'])]
+SCREENS.update({
+    'crypt-open': typed(34812, (34818, 34814, 34813), GROUPS, OPENS, 34817),
+    'crypt-pin': typed(34812, (34819, 34815), ['\u2022' * 32], OPENS),
+    'crypt-again': typed(34823, (34818, 34838, 34811), GROUPS, ASKS, 34817),
+    'crypt-first': typed(34810, (34818, 34811), GROUPS, ASKS, 34817),
+    'crypt-new': typed(34836, (34818, 34837), GROUPS, ASKS, 34817),
+    'crypt-new-pin': typed(34810, (34839, 34833), ['\u2022' * 32], ASKS),
+    'crypt-same-pin': typed(34812, (34835, 34833), ['\u2022' * 32], ASKS),
+    'crypt-pin-again': typed(34812, (34834,), ['\u2022' * 32], ASKS),
+    'crypt-wait': ['layout\tside', 'title\t34812', 'line\t34818', 'card\tenter\ton', 'cardline\t34840\t60', 'count\t60'],
+    'crypt-keep': ['layout\tside', 'title\t34812', 'line\t34831', 'card\tenter\ton', 'cardline\t34832', 'count\t60'],
+    'crypt-keep-pin': ['layout\tside', 'title\t34812', 'line\t34841', 'card\tenter\ton', 'cardline\t34832', 'count\t60'],
+    'crypt-failed': ['layout\tside', 'title\t34842', 'line\t34844', 'card\tenter\ton', 'cardline\t34843', 'count\t60'],
+    'crypt-on': ['layout\tring', 'title\t34823', 'line\t34825', 'line\t34826', 'step\tdone\t34827', 'step\tnow\t34828', 'step\tnext\t34829', 'percent\t42'],
+    'crypt-off': ['layout\tring', 'title\t34824', 'line\t34825', 'step\tnow\t34827', 'step\tnext\t34828', 'step\tnext\t34829', 'spin'],
+})
 
 
 def draw(kit, wanted):
@@ -447,6 +475,9 @@ def main():
     unused = sorted(n for n in english if n in OWN and n not in where)
     check('every text of the screens is used', not unused, ' '.join(map(str, unused)) or 'all of them')
     shown = {int(n) for s in SCREENS.values() for line in s for n in re.findall(r'\t(3[14]\d{3})(?!\d)', line)}
+    crypt = {int(n) for n in re.findall(r'(?m)^    (348\d\d): ', read(CRYPT))} if os.path.exists(os.path.join(TREE, CRYPT)) else set()
+    check('the texts of the encryption of the storage are there, and each one is on a screen of this test', crypt and crypt <= set(english) and crypt <= shown,
+          f'{len(crypt)}; {sorted(crypt - set(english) or crypt - shown)}')
     left = sorted(n for n in english if n in OWN and n not in INSTALLER and n not in MENU and n not in shown)
     check('every text of the screens is on a screen of this test', not left, ' '.join(map(str, left)) or 'all of them')
     spoiled = dict(english)

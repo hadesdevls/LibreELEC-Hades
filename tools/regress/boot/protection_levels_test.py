@@ -222,7 +222,7 @@ os.path.exists = lambda p: p == '/dev/.hades_clean' or real(p)
 clean = types.ModuleType('defaults_clean')
 exec(compile(open(os.path.join(LIB, 'defaults.py'), encoding='utf-8').read(), 'defaults.py', 'exec'), clean.__dict__)
 os.path.exists = real
-moved = {'SEAL_REQUESTS', 'AUTORUN_ROOT', 'STARTS', 'XBMC_RESET_FILE', 'LIBREELEC_RESET_FILE', 'BACKUP_DESTINATION', 'RESTORE_DIR'}
+moved = {'SEAL_REQUESTS', 'AUTORUN_ROOT', 'STARTS', 'CRYPT_REQUEST', 'XBMC_RESET_FILE', 'LIBREELEC_RESET_FILE', 'BACKUP_DESTINATION', 'RESTORE_DIR'}
 moved_too = {'LOCAL_UPDATE_DIR', 'HADES_STATE', 'HADES_MANUAL', 'HADES_APPROVAL', 'HADES_TRUST', 'HADES_RESTORE_DIR', 'HADES_DRIVE'}
 for mine, theirs, want in ((clean.system, d, moved), (clean.updates, defaults.updates, moved_too)):
     differ = {k for k in theirs if mine[k] != theirs[k]}
