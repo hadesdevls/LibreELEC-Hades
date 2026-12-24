@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 6 Oct 2026 15:21:19 +0100
+Subject: [PATCH] [VideoInfoScanner] Add a disc in an extras folder as one
+ extra.
+
+Every file below an extras folder with a video extension was added as an
+extra, so a BDMV or VIDEO_TS disc there became one extra per index.bdmv,
+playlist, stream and backup file. An extras folder that is itself a disc
+was listed by Stack() as the disc's file and scraped as a movie.
+
+List a disc in an extras folder as the one file that plays it, named
+after the folder holding it, and take an extras folder that is a disc
+out of the listing to be added once its movie is in the library.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+(cherry picked from commit dbd107220455293a4fd246f258a885e53c3874f6)
+
+Hades: the includes of the test.
+---
+ xbmc/video/VideoInfoScanner.cpp               | 49 ++++++++--
+ xbmc/video/VideoInfoScannerExtras.cpp         | 11 +--
+ xbmc/video/VideoUtils.cpp                     | 29 ++++++
+ xbmc/video/VideoUtils.h                       | 11 +++
+ .../dialogs/GUIDialogVideoManagerExtras.cpp   | 12 +++
+ xbmc/video/test/TestVideoUtils.cpp            | 94 +++++++++++++++++++
+ 6 files changed, 190 insertions(+), 16 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 22f877b5fa3b5cbef66a330d654d7b0999c3f665..4ac5616cfa181d1086e0271ecdba5f262c34de70 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -615,6 +615,46 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       }
+     }
+ 
++    // Video extras folders whose movie is found once this listing has been scanned. Stack() lists
++    // an extras folder holding a disc structure as the disc's file, which is taken out here rather
++    // than scraped as a movie.
++    std::vector<std::string> extrasFolders;
++    // As Process() does for the folders a scan leaves
++    const auto removeExtrasFolder{
++        [this](const std::string& folder)
++        {
++          RemoveSubDirectories(m_pathsToScan, folder,
++                               [this](const std::string& dir)
++                               {
++                                 if (m_bClean)
++                                   m_pathsToClean.insert(m_database.GetPathId(dir));
++                               });
++        }};
++    if (!m_ignoreVideoExtras && content == ContentType::MOVIES && settings.parent_name)
++    {
++      for (int i = items.Size() - 1; i >= 0; --i)
++      {
++        if (items[i]->IsFolder())
++          continue;
++
++        const std::string extrasFolder{GetExtrasFolder(strDirectory, items[i]->GetPath())};
++        if (extrasFolder.empty())
++          continue;
++
++        SScanSettings extrasSettings;
++        bool extrasFoundDirectly{false};
++        if (m_database.GetScraperForPath(extrasFolder, extrasSettings, extrasFoundDirectly,
++                                         &m_scraperCache) &&
++            extrasFoundDirectly)
++          continue;
++
++        removeExtrasFolder(extrasFolder);
++        if (!bSkip)
++          extrasFolders.emplace_back(extrasFolder);
++        items.Remove(i);
++      }
++    }
++
+     bool foundSomething = false;
+     // The directory's hash stands for its own items and the archives in it, so it isn't stored
+     // where a lookup failed in either, and the next scan tries them again
+@@ -668,7 +708,6 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       OnDirectoryScanned(strDirectory);
+ 
+     bool foundSomethingInArchive = false;
+-    std::vector<std::string> extrasFolders;
+     for (int i = 0; i < items.Size(); ++i)
+     {
+       CFileItemPtr pItem = items[i];
+@@ -690,13 +729,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       }
+       if (addAsExtras)
+       {
+-        // As Process() does for the folders a scan leaves
+-        RemoveSubDirectories(m_pathsToScan, pItem->GetPath(),
+-                             [this](const std::string& dir)
+-                             {
+-                               if (m_bClean)
+-                                 m_pathsToClean.insert(m_database.GetPathId(dir));
+-                             });
++        removeExtrasFolder(pItem->GetPath());
+         if (foundSomething)
+         {
+           if (m_extras.AddVideoExtras(items, pItem->GetPath()))
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index e921e9d5ab87803439c2a58f796997a3e8970cbc..1bbb7896401c8394a40b5737171a29c0a914da4b 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -10,12 +10,10 @@
+ 
+ #include "FileItem.h"
+ #include "FileItemList.h"
+-#include "InfoScanner.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "addons/Scraper.h"
+ #include "cores/VideoPlayer/DVDFileInfo.h"
+-#include "filesystem/Directory.h"
+ #include "filesystem/DiscDirectoryHelper.h"
+ #include "filesystem/StackDirectory.h"
+ #include "resources/LocalizeStrings.h"
+@@ -24,7 +22,6 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/DiscsUtils.h"
+-#include "utils/FileExtensionProvider.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+@@ -33,6 +30,7 @@
+ #include "video/VideoInfoScannerArt.h"
+ #include "video/VideoInfoTag.h"
+ #include "video/VideoManagerTypes.h"
++#include "video/VideoUtils.h"
+ #include "video/dialogs/GUIDialogVideoManagerExtras.h"
+ 
+ #include <algorithm>
+@@ -127,7 +125,7 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+   // function would not have been called if it existed.
+ 
+   // Add video extras to library
+-  CDirectory::EnumerateDirectory(
++  UTILS::EnumerateVideoExtras(
+       path,
+       [this, dbId, path](const std::shared_ptr<CFileItem>& item)
+       {
+@@ -175,10 +173,7 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+           m_database.ConvertVideoToVersion(VideoDbContentType::MOVIES, idMovie, dbId,
+                                            idVideoAssetType, VideoAssetType::EXTRA);
+         }
+-      },
+-      [](const std::shared_ptr<CFileItem>& dirItem)
+-      { return !CInfoScanner::HasNoMedia(dirItem->GetPath()); }, true,
+-      CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(), DIR_FLAG_DEFAULTS);
++      });
+ }
+ 
+ void CVideoInfoScannerExtras::AddMovieDiscExtras(const CFileItem& item)
+diff --git a/xbmc/video/VideoUtils.cpp b/xbmc/video/VideoUtils.cpp
+index b745de11eee02b5caf4db78eb2e337427e1ea1ed..6a6da882e637dd6e026d8846aed63bfdfa50db9a 100644
+--- a/xbmc/video/VideoUtils.cpp
++++ b/xbmc/video/VideoUtils.cpp
+@@ -11,6 +11,7 @@
+ #include "FileItem.h"
+ #include "FileItemList.h"
+ #include "GUIPassword.h"
++#include "InfoScanner.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
+@@ -211,6 +212,34 @@ std::string GetOpticalMediaPath(const CFileItem& item)
+   return std::string{};
+ }
+ 
++void EnumerateVideoExtras(const std::string& folder,
++                          const std::function<void(const std::shared_ptr<CFileItem>&)>& callback)
++{
++  if (const std::string disc{GetOpticalMediaPath(CFileItem{folder, true})}; !disc.empty())
++  {
++    callback(std::make_shared<CFileItem>(disc, false));
++    return;
++  }
++
++  CFileItemList items;
++  if (!XFILE::CDirectory::GetDirectory(
++          folder, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
++          XFILE::DIR_FLAG_DEFAULTS))
++    return;
++
++  for (const auto& item : items)
++  {
++    if (!item->IsFolder())
++      callback(item);
++  }
++
++  for (const auto& item : items)
++  {
++    if (item->IsFolder() && !CInfoScanner::HasNoMedia(item->GetPath()))
++      EnumerateVideoExtras(item->GetPath(), callback);
++  }
++}
++
+ bool IsAutoPlayNextItem(const CFileItem& item)
+ {
+   if (!item.HasVideoInfoTag())
+diff --git a/xbmc/video/VideoUtils.h b/xbmc/video/VideoUtils.h
+index 0c52fc204b1e51135de9317b458b995773d09be7..5cc2078358dc1995cdf46b0915adc4512970fa49 100644
+--- a/xbmc/video/VideoUtils.h
++++ b/xbmc/video/VideoUtils.h
+@@ -12,6 +12,7 @@
+ #include "video/Bookmark.h"
+ 
+ #include <cstdint>
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -56,6 +57,16 @@ bool HasMovieFolder(CVideoDatabase& database, const std::string& videoPath);
+  */
+ std::string GetOpticalMediaPath(const CFileItem& item);
+ 
++/*!
++ \brief Call back for each video in a folder of video extras, and in the folders below it.
++  A disc (BDMV or VIDEO_TS) is one video, its index.bdmv or VIDEO_TS.IFO, however many files it
++  holds. The folder may itself be a disc. A folder below it holding a .nomedia file is skipped.
++ \param folder [in] the folder of video extras
++ \param callback [in] called for each video
++ */
++void EnumerateVideoExtras(const std::string& folder,
++                          const std::function<void(const std::shared_ptr<CFileItem>&)>& callback);
++
+ /*! \brief Check whether auto play next item is set for the media type of the given item.
+   \param item [in] the item to check
+   \return True if auto play next item is active, false otherwise.
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp b/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
+index c179a14df35cbdd890d6c3af4b0c641b739a8863..661ff190d7bbcc413bc2fa88837c0cafbf75b61e 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
+@@ -292,6 +292,18 @@ std::string CGUIDialogVideoManagerExtras::GenerateVideoExtra(const std::string&
+ {
+   // generate a video extra version string from its file path
+ 
++  // A disc is named after the folder holding it, which may be the extras folder itself
++  if (URIUtils::IsOpticalMediaFile(extrasPath))
++  {
++    std::string disc{URIUtils::RemoveDiscPath(extrasPath)};
++    URIUtils::RemoveSlashAtEnd(disc);
++    std::string root{extrasRoot};
++    URIUtils::RemoveSlashAtEnd(root);
++    if (disc.size() <= root.size())
++      return URIUtils::GetFileName(root);
++    return disc.substr(root.size() + 1);
++  }
++
+   // remove the root path from its path
+   const std::string extrasVersion{extrasPath.substr(extrasRoot.size())};
+ 
+diff --git a/xbmc/video/test/TestVideoUtils.cpp b/xbmc/video/test/TestVideoUtils.cpp
+index f36be7623bce531e552fff6894e28ecdc6cbfaca..5a7ac2a9a01a68bb7434f17b26153546c625b7fa 100644
+--- a/xbmc/video/test/TestVideoUtils.cpp
++++ b/xbmc/video/test/TestVideoUtils.cpp
+@@ -25,14 +25,18 @@
+ #include "utils/Artwork.h"
+ #include "utils/FileUtils.h"
+ #include "utils/SaveFileStateJob.h"
++#include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "video/Bookmark.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoInfoTag.h"
+ #include "video/VideoUtils.h"
++#include "video/dialogs/GUIDialogVideoManagerExtras.h"
+ 
+ #include <array>
+ #include <fstream>
++#include <memory>
++#include <set>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -877,3 +881,93 @@ TEST(TestVideoUtils, ItemResumeInformationOfNextPartBookmark)
+   EXPECT_EQ(info.startOffset, 0);
+   EXPECT_EQ(info.partNumber, 3);
+ }
++
++namespace
++{
++//! The videos EnumerateVideoExtras() finds below root, as paths relative to it
++std::set<std::string> GetVideoExtras(const std::string& root, const std::string& folder)
++{
++  std::set<std::string> videos;
++  VIDEO::UTILS::EnumerateVideoExtras(URIUtils::AddFileToFolder(root, folder),
++                                     [&root, &videos](const std::shared_ptr<CFileItem>& item)
++                                     {
++                                       std::string video{item->GetPath().substr(root.size())};
++                                       StringUtils::Replace(video, '\\', '/');
++                                       videos.emplace(video);
++                                     });
++  return videos;
++}
++
++void CreateFiles(const std::string& root, const std::vector<std::string>& files)
++{
++  for (const std::string& file : files)
++  {
++    const std::string path{URIUtils::AddFileToFolder(root, file)};
++    ASSERT_TRUE(CUtil::CreateDirectoryEx(URIUtils::GetDirectory(path)));
++    std::ofstream of(path);
++  }
++}
++} // namespace
++
++TEST(TestVideoUtils, EnumerateVideoExtrasTakesADiscAsOneVideo)
++{
++  std::error_code ec;
++  std::string root{fs::create_temp_directory(ec)};
++  ASSERT_FALSE(ec);
++  URIUtils::AddSlashAtEnd(root);
++
++  CreateFiles(root, {
++                        "Extras/Trailer.mkv",
++                        "Extras/Featurettes/Making Of.mkv",
++                        "Extras/Hidden/.nomedia",
++                        "Extras/Hidden/Hidden.mkv",
++                        "Extras/DVD/VIDEO_TS/VIDEO_TS.IFO",
++                        "Extras/DVD/VIDEO_TS/VTS_01_1.VOB",
++#ifdef HAVE_LIBBLURAY
++                        "Extras/Disc 2/BDMV/index.bdmv",
++                        "Extras/Disc 2/BDMV/MovieObject.bdmv",
++                        "Extras/Disc 2/BDMV/PLAYLIST/00001.mpls",
++                        "Extras/Disc 2/BDMV/STREAM/00001.m2ts",
++                        "Extras/Disc 2/BDMV/BACKUP/index.bdmv",
++                        "Bonus Disc/BDMV/index.bdmv",
++                        "Bonus Disc/BDMV/STREAM/00001.m2ts",
++#endif
++                    });
++
++  const std::set<std::string> extras{
++      "Extras/Trailer.mkv",
++      "Extras/Featurettes/Making Of.mkv",
++      "Extras/DVD/VIDEO_TS/VIDEO_TS.IFO",
++#ifdef HAVE_LIBBLURAY
++      "Extras/Disc 2/BDMV/index.bdmv",
++#endif
++  };
++  EXPECT_EQ(GetVideoExtras(root, "Extras"), extras);
++#ifdef HAVE_LIBBLURAY
++  // The extras folder may itself be the disc
++  EXPECT_EQ(GetVideoExtras(root, "Bonus Disc"),
++            std::set<std::string>{"Bonus Disc/BDMV/index.bdmv"});
++#endif
++
++  XFILE::CDirectory::RemoveRecursive(root);
++}
++
++TEST(TestVideoUtils, VideoExtrasAreNamedAfterTheirFileOrDisc)
++{
++  const std::string extras{"/movies/Movie/Extras/"};
++  EXPECT_EQ(CGUIDialogVideoManagerExtras::GenerateVideoExtra(extras,
++                                                             extras + "Featurettes/Making Of.mkv"),
++            "Featurettes/Making Of");
++  EXPECT_EQ(CGUIDialogVideoManagerExtras::GenerateVideoExtra(extras, extras + "Bonus.iso"),
++            "Bonus");
++  EXPECT_EQ(
++      CGUIDialogVideoManagerExtras::GenerateVideoExtra(extras, extras + "Disc 2/BDMV/index.bdmv"),
++      "Disc 2");
++  EXPECT_EQ(CGUIDialogVideoManagerExtras::GenerateVideoExtra(extras,
++                                                             extras + "DVD/VIDEO_TS/VIDEO_TS.IFO"),
++            "DVD");
++
++  const std::string bonus{"/movies/Movie/Bonus Disc/"};
++  EXPECT_EQ(CGUIDialogVideoManagerExtras::GenerateVideoExtra(bonus, bonus + "BDMV/index.bdmv"),
++            "Bonus Disc");
++}
