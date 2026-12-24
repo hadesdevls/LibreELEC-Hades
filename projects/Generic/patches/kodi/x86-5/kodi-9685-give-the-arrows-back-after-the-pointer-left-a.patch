@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:18:15 +0000
+Subject: [PATCH] [Hades][guilib] Give the arrows back after the pointer left a
+ menu
+
+Around the dialogs of a skin there is a button with nothing to see,
+which closes them with a click outside. It has no id and nowhere to go
+from it. When the pointer passes over it, the focus stays there, and the
+arrows do nothing more until the pointer comes back to the dialog. With
+an air mouse, pointer and arrows are on the same remote, and the pointer
+goes over the ground with any movement of the hand.
+
+The first arrow now gives the focus back to the control that had it, or
+to the default one of the window where that one is gone, as Kodi does
+where nothing has the focus. OK is still a click where the pointer is.
+Sliders, and buttons with an id or with a way out, are as they were.
+---
+ xbmc/guilib/GUIWindow.cpp | 35 +++++++++++++++++++++++++++++++++++
+ xbmc/guilib/GUIWindow.h   |  2 ++
+ 2 files changed, 37 insertions(+)
+
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index ea2cbe1b71c30d5f4809ad059fb66cf70be34a2b..f2ef5a8e956c52b191ff6983bca659b6e0701749 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -34,6 +34,7 @@
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <chrono>
+ #include <mutex>
+@@ -63,6 +64,25 @@ struct OpenOverVideo
+ };
+ std::array<OpenOverVideo, 4> g_opensOverVideo;
+ 
++bool IsArrow(int action)
++{
++  return action == ACTION_MOVE_LEFT || action == ACTION_MOVE_RIGHT || action == ACTION_MOVE_UP ||
++         action == ACTION_MOVE_DOWN;
++}
++
++/*!
++ * Hades: a button that only the pointer can reach, such as the ground around a dialog, which closes it. It has no id,
++ * so nothing goes to it, and nowhere to go from it. With an air mouse the pointer passes over it all the time, and
++ * then the arrows of the same remote did nothing more in the dialog.
++ */
++bool OnlyForThePointer(const CGUIControl& control)
++{
++  if (control.GetID() != 0 || control.GetControlType() != CGUIControl::GUICONTROL_BUTTON)
++    return false;
++  return std::ranges::none_of(std::array{ACTION_MOVE_LEFT, ACTION_MOVE_RIGHT, ACTION_MOVE_UP, ACTION_MOVE_DOWN},
++                              [&control](int arrow) { return control.GetAction(arrow).HasAnyActions(); });
++}
++
+ //! the open of this window being timed, if any
+ OpenOverVideo* OpenOverVideoOf(const CGUIWindow* window)
+ {
+@@ -536,6 +556,18 @@ bool CGUIWindow::OnAction(const CAction &action)
+     return EVENT_RESULT_UNHANDLED != OnMouseAction(action);
+ 
+   CGUIControl *focusedControl = GetFocusedControl();
++  // Hades: the arrows go back to where the focus was before the pointer took it away
++  if (focusedControl && IsArrow(action.GetID()) && OnlyForThePointer(*focusedControl))
++  {
++    int id = m_focusBeforePointer;
++    if (!id || !GetFirstFocusableControl(id))
++      id = m_defaultControl;
++    if (id && GetFirstFocusableControl(id))
++    {
++      CGUIMessage msg(GUI_MSG_SETFOCUS, GetID(), id);
++      return OnMessage(msg);
++    }
++  }
+   if (focusedControl)
+   {
+     while (focusedControl && focusedControl != this)
+@@ -642,6 +674,8 @@ EVENT_RESULT CGUIWindow::OnMouseAction(const CAction &action)
+     }
+   }
+ 
++  if (const int focused = GetFocusedControlID())
++    m_focusBeforePointer = focused;
+   UnfocusFromPoint(mousePoint);
+ 
+   return SendMouseEvent(mousePoint, event);
+@@ -674,6 +708,7 @@ void CGUIWindow::OnInitWindow()
+   m_hasProcessed = false;
+   m_closing = false;
+   m_active = true;
++  m_focusBeforePointer = 0;
+   // CGUIWindowManager::DeInitialize() turns them off to close every window at once, and a window
+   // without a skin file isn't loaded again, which would turn them back on: its close animation then
+   // never ends, and the window stays open
+diff --git a/xbmc/guilib/GUIWindow.h b/xbmc/guilib/GUIWindow.h
+index bf3f1428450fea2c10b00d06b817dc054374cb3a..753126c7eb4b9f00762ec118de5e5af88c261ac5 100644
+--- a/xbmc/guilib/GUIWindow.h
++++ b/xbmc/guilib/GUIWindow.h
+@@ -323,6 +323,8 @@ protected:
+ 
+   int m_menuControlID;
+   int m_menuLastFocusedControlID;
++  //! Hades: the control with an id that had the focus when the pointer last moved or clicked
++  int m_focusBeforePointer{0};
+   bool m_custom;
+ 
+ private:
