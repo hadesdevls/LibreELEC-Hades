@@ -257,8 +257,10 @@
 #                the results and the status of its hades-sb-renew): System > Seal > Secure Boot key, hidden where there
 #                is nothing to do and named after where a replacement is, its questions with "No" preselected and its
 #                lists with nothing preselected, its requests, what came of them and the notice at the start of Kodi, on
-#                the add-on of the recipe; each of its 7 mutations must fail a check, and the same with 9795 reversed
-#                must fail
+#                the add-on of the recipe; (3.0) "Keep the Secure Boot key in the TPM", off as it comes, shown only where
+#                it can be done, its two questions, what it says of a TPM that did not give the key, once, and an update
+#                that could not be signed not downloaded; each of its 7 and 15 mutations must fail a check, and the same
+#                with 9795 reversed, and with 9955 reversed, must fail
 #   flashclear   (2.0) the free clusters of the boot partition written over with zeros before the seal, with Secure
 #                Boot (usr/lib/libreelec/hades-flash-clear: flash_clear_test.py, on FAT12, FAT16 and FAT32 file systems
 #                that the mkfs.fat and the mtools of the toolchain of the build folder make over random bytes, one as
@@ -1792,16 +1794,18 @@ stage_sbkeysettings() {
   rg_log "$L" python3 -I -B "$HERE/sbkey_settings_test.py" $S/src "$T/$I" "$T/$P" "$T/hades-verity"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item sbkey-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in M1 M2 M3 M4 M5 M6 M7; do
+  for m in M1 M2 M3 M4 M5 M6 M7 T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15; do
     if grep -a -q "^ok:   mutation $m caught" "$L"; then rg_item sbkey-settings.mut.$m PASSED "it fails as it must"
     else rg_item sbkey-settings.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
-  if addon_without $S/src 9795 $S/without; then
-    L=$RG_W/logs/sbkey-settings.without-9795.log
-    rg_log "$L" python3 -I -B "$HERE/sbkey_settings_test.py" $S/without "$T/$I" "$T/$P" "$T/hades-verity"
-    [ "$(rg_exit $L)" != 0 ] && rg_item sbkey-settings.without-9795 PASSED "it fails without 9795: $(rg_last $L | cut -c1-120)" ||
-      rg_item sbkey-settings.without-9795 FAILED "it passes without 9795"
-  else rg_item sbkey-settings.without-9795 FAILED "it does not reverse"; fi
+  for m in 9955 9795; do
+    if addon_without $S/src $m $S/without; then
+      L=$RG_W/logs/sbkey-settings.without-$m.log
+      rg_log "$L" python3 -I -B "$HERE/sbkey_settings_test.py" $S/without "$T/$I" "$T/$P" "$T/hades-verity"
+      [ "$(rg_exit $L)" != 0 ] && rg_item sbkey-settings.without-$m PASSED "it fails without $m: $(rg_last $L | cut -c1-120)" ||
+        rg_item sbkey-settings.without-$m FAILED "it passes without $m"
+    else rg_item sbkey-settings.without-$m FAILED "it does not reverse"; fi
+  done
   rg_rm $S "$T"
 }
 

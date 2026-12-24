@@ -468,7 +468,7 @@ MUTANTS = [
      "        if True:\n            settings['seal_scripts'].pop('hidden', None)\n"),
     ('W20', "self.seal_request('scripts', 'ask')", "self.seal_request('scripts', 'yes')"),
     ('W21', "        ('sbkey forget: the firmware asks', None),\n", ""),
-    ('W22', "        if self.seal_pending('sbkey') and not self.sbkey_leaving():\n", "        if self.seal_pending('sbkey'):\n"),
+    ('W22', "        if self.seal_pending('sbkey') and not self.sbkey_leaving() and not", "        if self.seal_pending('sbkey') and not"),
 ]
 if os.environ.get('PROTECTION_SETTINGS_MUTANT') != '1' and not fails:
     src = open(os.path.join(LIB, 'modules', 'system.py'), encoding='utf-8').read()
