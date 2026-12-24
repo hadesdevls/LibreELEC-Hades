@@ -57,6 +57,8 @@ struct CWinSystemGbmGLESContext {
     return layers;
   }
   Info m_playerInfoPublished;
+  unsigned m_detailsHomeEpoch{},detailsEpoch{1};
+  std::string m_readerPicture;
   struct Home {
     Info fields;
     unsigned int writes{};
@@ -74,8 +76,11 @@ struct CWinSystemGbmGLESContext {
     const struct { bool values, flash; } publishing{open, false};
 #include "processing_call.inc"
     info["hades.video.hdr10plus"]=plus?"yes":"";
+    std::string readerPicture;
 #include "picture_call.inc"
+#include "picture_epoch.inc"
 #include "processing_publish.inc"
+#include "picture_publish.inc"
     return window.fields;
   }
   std::pair<std::string,std::string> labels() {
@@ -182,6 +187,7 @@ static void pictureDetails() {
     return it==fields.end()?std::string{}:it->second;
   };
   assert(details().empty());
+  assert(!w.m_playerInfoPublished.contains("hades.video.picture"));
   w.checking=true;
   w.hdrType="irrelevant:profile";
   w.input.signal="unused|field";
@@ -228,6 +234,22 @@ static void pictureDetails() {
   const auto writes=w.window.writes;
   assert(details()==automatic);
   assert(w.window.writes==writes);
+  assert(!w.m_playerInfoPublished.contains("hades.video.picture"));
+  assert(details(false,true)==automatic);
+  assert(w.window.writes==writes);
+  w.window.fields.clear();
+  ++w.detailsEpoch;
+  assert(details()==automatic);
+  w.checking=false;
+  const auto afterReset=w.window.writes;
+  assert(details().empty());
+  assert(w.window.writes==afterReset+1);
+  assert(details().empty());
+  assert(w.window.writes==afterReset+1);
+  w.checking=true;
+  assert(details()==automatic);
+  assert(details(false).empty());
+  assert(details()==automatic);
   select(0);
   w.layers="MELSKIP";
   b.data.transport=3;

@@ -33,6 +33,8 @@ types+=block((b/'dvbridge_upscale.c').read_text(),'const char *dvbridge_upscale_
 (d/'processing_call.inc').write_text(block(f,'    PictureProcessing processing;','VideoProcessing(info, processing);'))
 (d/'picture_call.inc').write_text(block(f,'      if (checking && publishing.values)',
                                        'videoFps, processing, input.signal, modeHz, decision.get());'))
+(d/'picture_epoch.inc').write_text(block(f,'  if (detailsEpoch != m_detailsHomeEpoch)','\n  }'))
+(d/'picture_publish.inc').write_text(block(f,'  if ((!summary || publishing.values) && readerPicture != m_readerPicture)','\n  }'))
 (d/'processing_publish.inc').write_text(block(f,'  for (const auto& [key, value] : info)\n  {\n    if (!publishing.values)','\n  }'))
 (d/'menu_methods.inc').write_text(''.join(block(f,'void CWinSystemGbmGLESContext::SdrMenus'+name+'(','\n}') for name in ('KeepStep','AskKeep','Revert','Try','Check','End')))
 (d/'menu_present.inc').write_text(block(f,'  if (m_sdrMenus && rendered &&','    m_sdrMenusCheck = true;'))
