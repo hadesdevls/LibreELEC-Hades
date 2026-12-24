@@ -391,6 +391,31 @@ namespace Hades.Installer
                           written.Take(2048).SequenceEqual(fs.Take(2048)));
                     Check("... a slot that is not empty is not written again",
                           Throws(delegate { SbSlot.WriteTo(new MemoryStream(written), written.Length, pem); }));
+                    // a key that only the TPM of the computer opens (hades-tpm.c): alone, next to the one that takes its place, or in the place of
+                    // the one that takes the place of a key in the clear
+                    byte[] record = TpmRecord(key, 700);
+                    foreach (int form in new[] { 0, 1, 2, 3 })
+                    {
+                        var kept = (byte[])fs.Clone();
+                        byte[] with = form == 2 ? SbSlot.Fill(pem) : SbSlot.Fill("");
+                        if (form < 2) Buffer.BlockCopy(record, 0, with, SbSlot.FirstLine.Length, record.Length);
+                        if (form > 0) Buffer.BlockCopy(record, 0, with, SbSlot.Second, record.Length);
+                        foreach (Patch p in slot.Patches(with, 0)) Buffer.BlockCopy(p.Bytes, 0, kept, (int)p.Offset, p.Bytes.Length);
+                        SbSlot has = SbSlot.Read(DiagFolder.Reader(kept), kept.Length);
+                        if (form == 2)
+                        {
+                            Check("a key in the clear, and next to it one that the TPM will keep: the first one is the key, and it is not written over",
+                                  has.Valid && !has.Kept && !has.Empty && has.KeyPem == pem && Throws(delegate { SbSlot.WriteTo(new MemoryStream(kept), kept.Length, pem); }));
+                            continue;
+                        }
+                        var over = new MemoryStream((byte[])kept.Clone());
+                        SbSlot.WriteTo(over, kept.Length, pem);
+                        byte[] now = over.ToArray();
+                        SbSlot renewed = SbSlot.Read(DiagFolder.Reader(now), now.Length);
+                        Check("a key that the TPM keeps (" + (form == 0 ? "alone" : form == 1 ? "and the one that takes its place" : "only the one that takes its place") +
+                              "): it is seen as that, with no key to sign with; a new key goes over all of it",
+                              has.Valid && has.Kept && !has.Empty && has.KeyPem == null && !renewed.Kept && renewed.Content.SequenceEqual(SbSlot.Fill(pem)));
+                    }
                     // not clean: state without its valid bit, or a journal to replay
                     foreach (int mutation in new[] { 0, 1 })
                     {
@@ -966,6 +991,16 @@ namespace Hades.Installer
                   build.System.Where(p => !p.Layered).All(p => p.Offset - plan.System.Start >= plan.Sb.DataAt));
         }
 
+        // A key that the TPM of a computer keeps, as the slot has it, of the size given (hades-tpm.c; what is encrypted, at random)
+        static byte[] TpmRecord(SbKey key, int size)
+        {
+            byte[] record = Noise(size, 31), head = Encoding.ASCII.GetBytes(SbSlot.KeptLine);
+            Buffer.BlockCopy(head, 0, record, 0, head.Length);
+            new byte[] { (byte)(size >> 8), (byte)size, 0, 1, 0, 34, 0, 11 }.CopyTo(record, head.Length);
+            using (var h = System.Security.Cryptography.SHA256.Create()) h.ComputeHash(key.Spki()).CopyTo(record, head.Length + 6 + 34);
+            return record;
+        }
+
         // The update of a Hades that has Secure Boot, and its four ways of not having its key.
         static void UpdateParts(string directory, SbSynth s)
         {
@@ -1026,6 +1061,40 @@ namespace Hades.Installer
                     Check("... where the firmware refuses it, nothing is left in the firmware, no code is shown, and the key is enrolled from the disk instead",
                           !again.Enrolled && again.Manual && again.Code == null && nofw.Vars.Count == 0);
                     again.Dispose();
+                }
+                // (b2) it has its certificate, and the TPM of the PC keeps its key: a new key, only if the user says yes, over it; and a key in the clear
+                // whose place one of those is to take still signs
+                byte[] inTpm = (byte[])emptySlot.Clone(), next = (byte[])withKey.Clone();
+                byte[] slotTpm = SbSlot.Fill(""), slotNext = SbSlot.Fill(key.Pem()), one = TpmRecord(key, 700);
+                Buffer.BlockCopy(one, 0, slotTpm, SbSlot.FirstLine.Length, one.Length);
+                Buffer.BlockCopy(one, 0, slotNext, SbSlot.Second, one.Length);
+                foreach (Patch p in empty.Patches(slotTpm, 0)) Buffer.BlockCopy(p.Bytes, 0, inTpm, (int)p.Offset, p.Bytes.Length);
+                foreach (Patch p in empty.Patches(slotNext, 0)) Buffer.BlockCopy(p.Bytes, 0, next, (int)p.Offset, p.Bytes.Length);
+                SbSlot keptSlot = SbSlot.Read(DiagFolder.Reader(inTpm), inTpm.Length), nextSlot = SbSlot.Read(DiagFolder.Reader(next), next.Length);
+                using (var job = new SbJob())
+                {
+                    job.Enabled = true; job.SigningTime = "261118120000Z";
+                    SecureKeyException asked = null;
+                    try { job.PrepareUpdate(plan, cert, keptSlot, out writeSlot); } catch (SecureKeyException e) { asked = e; }
+                    Check("a certificate and a key that the TPM keeps: the update asks first, says why, and nothing is made",
+                          asked != null && asked.Kind == 1 && asked.Message.Contains("TPM") && job.Key == null);
+                    job.AllowNewKey = true;
+                    SbBuild b = job.PrepareUpdate(plan, cert, keptSlot, out writeSlot);
+                    Check("... and with a yes a new key is made, to be written into the slot, with a code to enrol it",
+                          writeSlot && job.NewKey && !job.KeyKept && job.Code != null && job.Code.Length == 4 && !b.Cert.SequenceEqual(cert));
+                }
+                using (var job = new SbJob())
+                {
+                    job.Enabled = true; job.SigningTime = "261118120000Z";
+                    SbBuild b = job.PrepareUpdate(plan, cert, nextSlot, out writeSlot);
+                    Check("... a key in the clear whose place one of those is to take: it signs, and the slot is not written",
+                          job.KeyKept && !job.NewKey && !writeSlot && b.Cert.SequenceEqual(cert));
+                }
+                using (var job = new SbJob())
+                {
+                    job.Enabled = true; job.SigningTime = "261118120000Z";
+                    job.PrepareUpdate(plan, null, keptSlot, out writeSlot);
+                    Check("... and one that has no certificate: its key is of no use, and a new one is made, as with an empty slot", writeSlot && job.NewKey && job.Code != null);
                 }
                 // (c) its slot holds another key than the certificate's: it is never overwritten; the update does not go on with Secure Boot
                 using (var job = new SbJob())

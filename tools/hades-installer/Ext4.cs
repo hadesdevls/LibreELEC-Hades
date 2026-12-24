@@ -248,20 +248,26 @@ namespace Hades.Installer
     }
 
     // The slot for the private key of Secure Boot, in the storage of Hades: /.hades-secureboot/key, 4096 bytes. Its first line is
-    // "hades-secureboot-slot 1"; empty, the rest is LF; with a key, the key as PKCS#8 PEM and LF to fill it up.
+    // "hades-secureboot-slot 1"; empty, the rest is LF; with a key, the key as PKCS#8 PEM and LF to fill it up. It has two places, the
+    // second one 2048 bytes in, for the key that takes the place of the first one (hades-sb-renew). Since 3.0 a place may hold a key that
+    // only the TPM of the computer opens, and only to LibreELEC Hades as it starts (hades-tpm.c): its record, which starts with
+    // "hades-tpm-key 1".
     sealed class SbSlot
     {
         public const string Path = ".hades-secureboot/key";
         public const int Bytes = 4096;
+        public const int Second = 2048;
         public const string FirstLine = "hades-secureboot-slot 1\n";
+        public const string KeptLine = "hades-tpm-key 1\n";
 
         public Ext4File File;      // where it is (null: there is no slot that this reader accepts)
         public string Why;         // why not
         public byte[] Content;
         public bool Empty;         // the slot has no key
         public string KeyPem;      // the key, as text, when it has one
+        public bool Kept;          // its key is one that the TPM of a computer keeps: this program cannot have it
         public bool Clean;         // the file system is clean: nothing has to be replayed (a write needs it)
-        public bool Valid { get { return File != null && Content != null && (Empty || KeyPem != null); } }
+        public bool Valid { get { return File != null && Content != null && (Empty || Kept || KeyPem != null); } }
 
         // The slot of an ext4 that is read through "read". Never throws.
         public static SbSlot Read(Func<long, int, byte[]> read, long size)
@@ -278,9 +284,18 @@ namespace Hades.Installer
                 byte[] content = fs.ReadFile(f);
                 string text = Encoding.ASCII.GetString(content);
                 if (!text.StartsWith(FirstLine, StringComparison.Ordinal)) { s.Why = "the slot does not start with its first line"; return s; }
-                string rest = text.Substring(FirstLine.Length);
-                string body = rest.TrimEnd('\n');
-                for (int i = 0; i < content.Length; ++i) if (content[i] >= 0x80) { s.Why = "the slot has bytes that are not text"; return s; }
+                // (a key in the clear, whose place takes one that the TPM keeps: the first one is in force until then)
+                bool second = string.CompareOrdinal(text, Second, KeptLine, 0, KeptLine.Length) == 0;
+                int end = second ? Second : content.Length;
+                string body = text.Substring(FirstLine.Length, end - FirstLine.Length).TrimEnd('\n');
+                if (body.StartsWith(KeptLine, StringComparison.Ordinal) || (second && body.Length == 0))
+                {
+                    s.Kept = true;
+                    s.File = f;
+                    s.Content = content;
+                    return s;
+                }
+                for (int i = 0; i < end; ++i) if (content[i] >= 0x80) { s.Why = "the slot has bytes that are not text"; return s; }
                 if (body.Length == 0) s.Empty = true;
                 else
                 {
@@ -329,7 +344,7 @@ namespace Hades.Installer
         }
 
         // A key into the slot of a partition of a disk, which is read and written through "partition" (a stream of the partition from its
-        // start). Only into a slot that is empty, of a file system that is clean, and by writing whole 4096-byte stretches
+        // start). Only into a slot that is empty, or whose key only the TPM opens, of a file system that is clean, and by writing whole 4096-byte stretches
         // (read, changed where the slot is, written, read again), so that it works whatever the sector of the disk is. Throws,
         // having written nothing, when the slot is not as it has to be; throws after having put the old bytes back, when what is read
         // back is not what was written.
@@ -338,7 +353,7 @@ namespace Hades.Installer
             Func<long, int, byte[]> reader = DiagFolder.Reader(partition, size);
             SbSlot slot = Read(reader, size);
             if (!slot.Valid) throw new InvalidOperationException("the key slot of that storage cannot be used: " + slot.Why);
-            if (!slot.Empty) throw new InvalidOperationException("the key slot of that storage is not empty");
+            if (!slot.Empty && !slot.Kept) throw new InvalidOperationException("the key slot of that storage is not empty");
             if (!slot.Clean) throw new InvalidOperationException("the file system of that storage was not shut down cleanly: it is not written");
             byte[] content = Fill(pem);
             var originals = new List<long[]>();

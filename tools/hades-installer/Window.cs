@@ -147,6 +147,7 @@ namespace Hades.Installer
         bool diskDiagnostics;    // the Hades of the chosen disk has its diagnostics on
         bool? diagnosticsAsked;  // what the user set the box of the diagnostics to; null: not touched, it follows the disk
         bool diskSecure;         // the Hades of the chosen disk has its certificate of Secure Boot (HADES-SB.CER on its system partition)
+        bool diskKeyInTpm;       // ... and the TPM of the computer keeps the key of it
         bool? secureAsked;       // what the user set the box of Secure Boot to; null: not touched, it follows the disk
         SbJob doneSecure;        // what the last panel says of Secure Boot (null: it was not asked for)
         bool doneSetup;          // whether it was written with answers for its first start
@@ -677,6 +678,7 @@ namespace Hades.Installer
                         d.Hades = system;
                         d.DiagnosticsOn = Disks.DiagnosticsOn(d.Number, system);
                         d.HasCertificate = SbDisk.CertOnDisk(d.Number, system) != null;
+                        d.KeyInTpm = d.HasCertificate && SbDisk.KeptByTpm(d.Number, storage);
                     }
                     read.Disks.Add(d);
                 }
@@ -749,6 +751,7 @@ namespace Hades.Installer
             // (And whether it has its certificate of Secure Boot: the box then starts ticked, and an update keeps it.)
             diskDiagnostics = disk != null && disk.HasHades && disk.DiagnosticsOn;
             diskSecure = disk != null && disk.HasHades && disk.HasCertificate;
+            diskKeyInTpm = diskSecure && disk.KeyInTpm;
             if (disk != null && Where == Place.Internal)
             {
                 // Any NTFS volume of the disk can give room, also the one that this program, the image or

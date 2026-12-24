@@ -1086,7 +1086,8 @@ def verify(folder, sums):
 
 def secure(flash, dest=None):
     '''The key of this PC in the storage of the medium (the partition after its /flash, on the same drive, that its boot
-    menu names) is there, and is the one of its certificate; written to dest, for its owner only. Nothing of it is said.'''
+    menu names) is there, and is the one of its certificate; written to dest, for its owner only. Nothing of it is said. One
+    that the TPM of this PC keeps goes as it is: the TPM gives it to this Hades as it starts, on whatever drive it is.'''
     try:
         with open(os.path.join(flash, 'HADES-SB.CER'), 'rb') as f:
             cert = f.read(65536)
@@ -1104,8 +1105,10 @@ def secure(flash, dest=None):
                     if sb[0x38:0x3A] == b'\x53\xef' and str(uuid.UUID(bytes=sb[0x68:0x78])) == want:
                         fs = H.Ext4(read, size)
                         slot = fs.read_runs(fs.find('.hades-secureboot/key', 4096))
-        key = H.SbKey.from_pem(slot.decode('ascii')) if slot and slot.startswith(b'hades-secureboot-slot 1\n') else None
-        ok = key is not None and H.sb_cert_parts(cert)['spki'] == key.spki()
+        spki = H.sb_cert_parts(cert)['spki']
+        kept = H.slot_kept(slot) if slot else None
+        key = H.SbKey.from_pem(slot.decode('ascii')) if slot and not kept and slot.startswith(b'hades-secureboot-slot 1\n') else None
+        ok = kept == hashlib.sha256(spki).digest() if kept else key is not None and spki == key.spki()
     except (OSError, ValueError, TypeError, KeyError, H.SbError):
         ok = False
     if not ok:

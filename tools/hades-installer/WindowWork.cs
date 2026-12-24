@@ -222,8 +222,8 @@ namespace Hades.Installer
             return answers == null ? "" : L.F("Left ready for its first start: {0}.", L.List(answers.Said()));
         }
 
-        // What the questions before writing say of Secure Boot ("" when the box is off and the Hades of the disk had none)
-        string SecureNote(bool updating)
+        // What the questions before writing say of Secure Boot ("" when the box is off and the Hades of the disk had none). (For the tests as well.)
+        internal string SecureNote(bool updating)
         {
             bool on = secureBox.Checked && plan != null && plan.SecureState == 1;
             if (!on)
@@ -231,6 +231,9 @@ namespace Hades.Installer
                     ? L.T("Secure Boot is turned off for this update: the boot of Hades goes back to the one without Secure Boot, and the PC needs " +
                           "Secure Boot turned off in the BIOS until you update with the option ticked again.")
                     : "";
+            if (updating && diskKeyInTpm)
+                return L.T("Secure Boot: the TPM of this PC keeps the key of this Hades, and gives it only to Hades as it starts. From here, the update can " +
+                           "only make a new key, to accept once on the blue screen. To keep the key, update from inside Hades.");
             return updating && diskSecure
                 ? L.T("Secure Boot: GRUB and the kernel are signed again with the key that this Hades already keeps. There is nothing to accept again " +
                       "on the blue screen.")
@@ -262,7 +265,7 @@ namespace Hades.Installer
                             using (ConfirmForm ask = new ConfirmForm(L.T("A new Secure Boot key"), false, key.Message,
                                                                     null, L.T("Make a new key and update")))
                                 again = ask.ShowDialog(this) == DialogResult.OK;
-                            Log.Line("secure boot: the key of the disk is not in its storage: the user " + (again ? "has a new one made" : "does not"));
+                            Log.Line("secure boot: the key of the disk is not in its storage, or only its TPM has it: the user " + (again ? "has a new one made" : "does not"));
                             if (again) RunUpdate(disk, chosen, place, diagnose, image, take, true, twin);
                             else LoadDisks();
                             return true;

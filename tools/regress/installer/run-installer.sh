@@ -62,7 +62,7 @@
 #            (beside_test.py): what is refused (Windows, RAID, a table that is not whole twice...), that nothing of the
 #            other system changes, its entry the last of the boot order, the power cut at each write of each step, a medium
 #            or a firmware that is full, Secure Boot; and that the disk and the firmware are as they were once it is removed;
-#            each of its 16 mutations must fail
+#            each of its 19 mutations must fail
 #   besideuml the installer of the image whole (its windows answered by a list) doing the same in User-Mode Linux, with the
 #            programs of the system tree of REGRESS_LE_BUILD (beside_uml_test.py): installed and removed, the power cut
 #            while it is copied and then finished, a damaged medium, a medium that starts with Secure Boot; each of its 6
@@ -264,7 +264,7 @@ stage_beside() {
   rg_log "$L" $RG_PY "$HERE/beside_test.py" "$T/$BESIDE/hades-beside" "$T/$SCRIPT" "$RG_W/beside"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item beside "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
-  mutations beside "$L" B 18
+  mutations beside "$L" B 19
   rg_rm "$T"
 }
 

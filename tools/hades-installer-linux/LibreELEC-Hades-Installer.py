@@ -4648,10 +4648,30 @@ def sb_starts(read, size):
 SLOT_PATH = '.hades-secureboot/key'
 SLOT_BYTES = 4096
 SLOT_FIRST = 'hades-secureboot-slot 1\n'
+# Its second place, for the key that takes the place of the first one, and the first line of a key that only the TPM of
+# the computer opens, and only to LibreELEC Hades as it starts (since 3.0: hades-tpm.c). After it: the size (u16), the
+# parent (u16) with its name (u16 and its bytes), and the SHA-256 of the public key.
+SLOT_SECOND = 2048
+SLOT_KEPT = b'hades-tpm-key 1\n'
+
+
+def slot_kept(content):
+    '''The SHA-256 of the public key of a slot whose key the TPM of a computer keeps, or None (slot_state says what it has).
+    A key in the clear that waits for one that the TPM will keep is the one in force.'''
+    if len(content) != SLOT_BYTES or not content.startswith(SLOT_FIRST.encode()):
+        return None
+    first, second = content[len(SLOT_FIRST):SLOT_SECOND], content[SLOT_SECOND:]
+    place = first if first.strip(b'\n') else second
+    if not place.startswith(SLOT_KEPT):
+        return None
+    at = len(SLOT_KEPT) + 6 + struct.unpack_from('>H', place, len(SLOT_KEPT) + 4)[0]
+    return place[at:at + 32]
 
 
 def slot_state(content):
     ''''' for an empty slot, the PEM of the key for one with a key. Raises ValueError for anything else.'''
+    if content[SLOT_SECOND:].startswith(SLOT_KEPT):  # (the one that takes its place: slot_kept)
+        content = content[:SLOT_SECOND] + b'\n' * SLOT_SECOND
     if len(content) != SLOT_BYTES or any(c >= 0x80 for c in content):
         raise ValueError('the slot has bytes that are not text')
     text = content.decode('ascii')
@@ -5736,11 +5756,12 @@ def sb_say_done(job):
                   'before it goes on.')))
 
 
-def sb_check_update(disk_read, system, storage, store_path, clean=True):
+def sb_check_update(disk_read, system, storage, store_path, clean=True, sign=False):
     '''For update --secure-boot, before anything is changed: (key, certificate) of the LibreELEC Hades of a drive,
     read only (disk_read(offset, length) of the disk; system, storage: (first byte, size, number) of its partitions;
     store_path: the device of its storage, which is not mounted; clean: it has to have been shut down cleanly, for what is
-    written there). Raises Stop, having changed nothing.'''
+    written there; sign: this program signs with the key). The key is None where the TPM of a computer keeps it: LibreELEC
+    Hades signs with it there. Raises Stop, having changed nothing.'''
     cert = sb_disk_cert(lambda o, n: disk_read(system[0] + o, n), system[1])
     if cert is None:
         raise Stop(T('This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that '
@@ -5756,7 +5777,9 @@ def sb_check_update(disk_read, system, storage, store_path, clean=True):
 
         try:
             fs = Ext4(read, storage[1])
-            pem = slot_state(fs.read_runs(fs.find(SLOT_PATH, SLOT_BYTES)))
+            slot = fs.read_runs(fs.find(SLOT_PATH, SLOT_BYTES))
+            kept = slot_kept(slot)
+            pem = '' if kept else slot_state(slot)
         except ValueError as e:
             raise Stop(sentences(T('The storage of this Hades does not have its key slot yet. Start Hades once with this '
                                    'version, shut it down, and come back to update with Secure Boot. Nothing was '
@@ -5766,6 +5789,19 @@ def sb_check_update(disk_read, system, storage, store_path, clean=True):
                          'again. Nothing was changed.'))
     finally:
         os.close(fd)
+    if kept and kept == hashlib.sha256(sb_cert_parts(cert)['spki']).digest():
+        if sign:
+            raise Stop(T('The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, '
+                         'so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the '
+                         'image with --secure-boot (it erases the drive), or use the installer for Windows, which can make '
+                         'it a new key. Nothing was changed.'))
+        log('secure boot, update: the TPM of a PC keeps the key of the drive, the one of its certificate')
+        say(T('The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and '
+              'installs the update as usual.'))
+        return None, cert
+    if kept:
+        raise Stop(F('The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was '
+                     'changed. Update it from inside LibreELEC Hades.', 'TPM'))
     if not pem:
         raise Stop(T('The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its '
                      'storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the '
@@ -9100,7 +9136,7 @@ def command_repair(args):
             unread = 1
         key = None
         if cert:
-            key, cert = sb_check_update(read, system, storage, parts[storage[0]].path, clean=False)
+            key, cert = sb_check_update(read, system, storage, parts[storage[0]].path, clean=False, sign=True)
     finally:
         close()
     if serial is None or fs is None:
@@ -17322,6 +17358,39 @@ def selftest_sb_write(t):
             pass
     t.check('update --secure-boot refuses a drive that does not start with Secure Boot, a slot without its key and a '
             f'storage that was not shut down cleanly ({refused or "all refused"})', not refused)
+    # a key that the TPM of a PC keeps (hades-tpm.c; what is encrypted, at random): alone, of another certificate, and
+    # waiting to take the place of the key in the clear
+    where = system, storage, store
+
+    def in_tpm(*at, of=None):
+        record = SLOT_KEPT + struct.pack('>HHHH', 700, 1, 34, 11) + b'\x91' * 32 + (of or hashlib.sha256(key.spki()).digest())
+        content = bytearray(slot_fill('' if len(SLOT_FIRST) in at else key.pem()))
+        for a in at:
+            content[a:a + 700] = record + b'\xa7' * (700 - len(record))
+        other = bytearray(st)
+        for a, n in key_runs:
+            other[a:a + n], content = content[:n], content[n:]
+        _write(store, bytes(other))
+
+    def asked(**how):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                return sb_check_update(lambda o, n: made[o:o + n], *where, **how), out.getvalue()
+            except Stop as e:
+                return None, str(e)
+
+    in_tpm(len(SLOT_FIRST))
+    got, said = asked()
+    t.check('update --secure-boot: a key that the TPM of a PC keeps is the one of the certificate: the update goes on, and it is said '
+            'where it is signed', got == (None, cert) and 'TPM' in said)
+    got, said = asked(clean=False, sign=True)
+    t.check('... and repair, which signs, says that it cannot', got is None and 'TPM' in said and '--secure-boot' in said)
+    in_tpm(len(SLOT_FIRST), of=bytes(32))
+    t.check('... one that is not the one of the certificate is refused', asked()[0] is None)
+    in_tpm(SLOT_SECOND)
+    got = asked(clean=False, sign=True)[0]
+    t.check('... a key in the clear whose place one of those is to take: it is the one that signs',
+            got is not None and got[0] is not None and got[0].pem() == key.pem())
     if openssl_path():
         other = bytearray(st)
         content = slot_fill(SbKey.generate().pem())
@@ -21482,6 +21551,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Primero hay que arreglar el sistema de esa unidad: usa «{0}» con ella y vuelve.',
         'The system partition could not be read whole.': 'La partición del sistema no se pudo leer entera.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'La partición de sistema de ese disco mide {0} y la de esta imagen {1}: no se puede actualizar, hay que instalar de cero. No se ha tocado nada.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'El TPM de un PC guarda la clave de Secure Boot de este LibreELEC Hades y solo se la da a él mientras arranca, así que este programa no puede firmar su sistema con ella. Actualízalo desde dentro de LibreELEC Hades, escribe la imagen con --secure-boot (borra la unidad), o usa el instalador para Windows, que puede crearle una clave nueva. No se ha cambiado nada.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': 'El TPM de un PC guarda la clave de Secure Boot de este LibreELEC Hades: arranca la unidad en ese PC, y él firma e instala la actualización como siempre.',
         'The two copies of its table of files are not the same.': 'Las dos copias de su tabla de archivos no son iguales.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'No se pudo copiar la actualización a la unidad: {0}. No se dejó nada de ella.',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'La unidad USB conectada no se puede usar aquí: «¿No aparece tu unidad?» dice por qué.',
@@ -22115,6 +22186,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Zuerst muss das System dieses Laufwerks in Ordnung gebracht werden: Verwenden Sie „{0}“ damit und kommen Sie zurück.',
         'The system partition could not be read whole.': 'Die Systempartition konnte nicht vollständig gelesen werden.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'Die Systempartition dieses Datenträgers ist {0} groß und die dieses Abbilds {1}: Es kann nicht aktualisiert werden, es muss neu installiert werden. Es wurde nichts angetastet.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'Das TPM eines PCs bewahrt den Secure-Boot-Schlüssel dieses LibreELEC Hades auf und gibt ihn nur ihm, während es startet; dieses Programm kann sein System also nicht damit signieren. Aktualisieren Sie es aus LibreELEC Hades heraus, schreiben Sie das Abbild mit --secure-boot (das Laufwerk wird gelöscht), oder verwenden Sie das Installationsprogramm für Windows, das ihm einen neuen Schlüssel erstellen kann. Es wurde nichts geändert.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': 'Das TPM eines PCs bewahrt den Secure-Boot-Schlüssel dieses LibreELEC Hades auf: Starten Sie das Laufwerk an diesem PC, dann signiert und installiert es das Update wie gewohnt.',
         'The two copies of its table of files are not the same.': 'Die beiden Kopien ihrer Dateitabelle sind nicht gleich.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Das Update konnte nicht auf das Laufwerk kopiert werden: {0}. Davon ist nichts zurückgeblieben.',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Das angeschlossene USB-Laufwerk kann hier nicht verwendet werden: „Ihr Laufwerk wird nicht angezeigt?“ nennt den Grund.',
@@ -22748,6 +22821,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': "Le système de ce lecteur doit d'abord être remis en ordre : utilisez « {0} » avec lui, puis revenez.",
         'The system partition could not be read whole.': "La partition système n'a pas pu être lue en entier.",
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': "La partition système de ce disque fait {0} et celle de cette image fait {1}\xa0: elle ne peut pas être mise à jour, il faut l'installer à neuf. Rien n'a été touché.",
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': "Le TPM d'un PC garde la clé Secure Boot de ce LibreELEC Hades et ne la donne qu'à lui pendant son démarrage : ce programme ne peut donc pas signer son système avec elle. Mettez-le à jour depuis LibreELEC Hades, écrivez l'image avec --secure-boot (cela efface le lecteur), ou utilisez le programme d'installation pour Windows, qui peut lui créer une nouvelle clé. Rien n'a été modifié.",
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': "Le TPM d'un PC garde la clé Secure Boot de ce LibreELEC Hades : démarrez le lecteur sur ce PC, et il signe et installe la mise à jour comme d'habitude.",
         'The two copies of its table of files are not the same.': 'Les deux copies de sa table de fichiers ne sont pas identiques.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': "La mise à jour n'a pas pu être copiée sur le lecteur : {0}. Rien n'en a été laissé.",
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Le lecteur USB branché ne peut pas être utilisé ici\xa0: «\xa0Vous ne voyez pas votre lecteur\xa0?\xa0» explique pourquoi.',
@@ -23381,6 +23456,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': "Prima va sistemato il sistema di quell'unità: usa «{0}» con essa e torna qui.",
         'The system partition could not be read whole.': 'La partizione di sistema non ha potuto essere letta per intero.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'La partizione di sistema di quel disco è {0} e quella di questa immagine è {1}: non può essere aggiornato, deve essere installato da zero. Non è stato toccato nulla.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': "Il TPM di un PC conserva la chiave di Secure Boot di questo LibreELEC Hades e la dà solo a lui mentre si avvia, quindi questo programma non può firmare il suo sistema con essa. Aggiornalo dall'interno di LibreELEC Hades, scrivi l'immagine con --secure-boot (cancella l'unità), oppure usa il programma di installazione per Windows, che può creargli una nuova chiave. Non è stato modificato nulla.",
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': "Il TPM di un PC conserva la chiave di Secure Boot di questo LibreELEC Hades: avvia l'unità su quel PC, e lui firma e installa l'aggiornamento come al solito.",
         'The two copies of its table of files are not the same.': 'Le due copie della sua tabella dei file non sono uguali.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': "Non è stato possibile copiare l'aggiornamento sull'unità: {0}. Non ne è rimasto nulla.",
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': "L'unità USB collegata non può essere usata qui: «Non vedi la tua unità?» ne spiega il motivo.",
@@ -24014,6 +24091,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Primeiro é preciso consertar o sistema dessa unidade: use "{0}" com ela e volte.',
         'The system partition could not be read whole.': 'A partição do sistema não pôde ser lida por inteiro.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'A partição de sistema desse disco tem {0} e a desta imagem tem {1}: ele não pode ser atualizado, precisa ser instalado do zero. Nada foi tocado.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'O TPM de um PC guarda a chave do Secure Boot deste LibreELEC Hades e só a entrega a ele enquanto inicia, então este programa não pode assinar o sistema dele com ela. Atualize-o de dentro do LibreELEC Hades, grave a imagem com --secure-boot (isso apaga a unidade) ou use o instalador para Windows, que pode criar uma chave nova para ele. Nada foi alterado.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': 'O TPM de um PC guarda a chave do Secure Boot deste LibreELEC Hades: inicie a unidade nesse PC, e ele assina e instala a atualização como sempre.',
         'The two copies of its table of files are not the same.': 'As duas cópias da tabela de arquivos dela não são iguais.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Não foi possível copiar a atualização para a unidade: {0}. Nada dela ficou na unidade.',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'A unidade USB conectada não pode ser usada aqui: "Não vê a sua unidade?" explica o motivo.',
@@ -24647,6 +24726,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Primeiro é preciso pôr em ordem o sistema dessa unidade: use "{0}" com ela e volte.',
         'The system partition could not be read whole.': 'Não foi possível ler a partição do sistema por inteiro.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'A partição de sistema desse disco tem {0} e a desta imagem tem {1}: não pode ser atualizado, tem de ser instalado de raiz. Não foi tocado em nada.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'O TPM de um PC guarda a chave do Secure Boot deste LibreELEC Hades e só a entrega a ele enquanto arranca, por isso este programa não pode assinar o sistema dele com ela. Atualize-o a partir do LibreELEC Hades, grave a imagem com --secure-boot (apaga a unidade) ou utilize o instalador para Windows, que lhe pode criar uma chave nova. Não foi alterado nada.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': 'O TPM de um PC guarda a chave do Secure Boot deste LibreELEC Hades: arranque a unidade nesse PC, e ele assina e instala a atualização como sempre.',
         'The two copies of its table of files are not the same.': 'As duas cópias da tabela de ficheiros dela não são iguais.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Não foi possível copiar a atualização para a unidade: {0}. Não ficou nada dela.',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'A unidade USB ligada não pode ser usada aqui: "Não vê a sua unidade?" explica porquê.',
@@ -25280,6 +25361,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Het systeem van dat station moet eerst in orde worden gebracht: gebruik “{0}” ermee en kom terug.',
         'The system partition could not be read whole.': 'De systeempartitie kon niet helemaal worden gelezen.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'De systeempartitie van die schijf is {0} en die van dit image is {1}: hij kan niet worden bijgewerkt, hij moet helemaal opnieuw worden geïnstalleerd. Er is niets aangeraakt.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'De TPM van een pc bewaart de Secure Boot-sleutel van deze LibreELEC Hades en geeft die alleen daaraan terwijl het start, dus dit programma kan het systeem er niet mee ondertekenen. Werk het bij vanuit LibreELEC Hades, schrijf het image met --secure-boot (dit wist het station), of gebruik het installatieprogramma voor Windows, dat er een nieuwe sleutel voor kan maken. Er is niets gewijzigd.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': 'De TPM van een pc bewaart de Secure Boot-sleutel van deze LibreELEC Hades: start het station op die pc, dan wordt de update daar zoals altijd ondertekend en geïnstalleerd.',
         'The two copies of its table of files are not the same.': 'De twee kopieën van de bestandstabel zijn niet gelijk.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'De update kon niet naar het station worden gekopieerd: {0}. Er is niets van achtergebleven.',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Het aangesloten USB-station kan hier niet worden gebruikt: "Ziet u uw station niet?" legt uit waarom.',
@@ -25913,6 +25996,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Najpierw trzeba naprawić system tego napędu: użyj na nim „{0}” i wróć tutaj.',
         'The system partition could not be read whole.': 'Nie udało się odczytać całej partycji systemowej.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'Partycja systemowa tego dysku ma {0}, a partycja tego obrazu {1}: nie można go zaktualizować, trzeba zainstalować od nowa. Niczego nie dotknięto.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'Moduł TPM pewnego komputera przechowuje klucz Secure Boot tego LibreELEC Hades i podaje go tylko jemu podczas uruchamiania, więc ten program nie może podpisać nim jego systemu. Zaktualizuj go z poziomu LibreELEC Hades, zapisz obraz z --secure-boot (wymaże to napęd) albo użyj instalatora dla Windows, który może utworzyć mu nowy klucz. Nic nie zostało zmienione.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': 'Moduł TPM pewnego komputera przechowuje klucz Secure Boot tego LibreELEC Hades: uruchom napęd na tym komputerze, a aktualizacja zostanie tam podpisana i zainstalowana jak zwykle.',
         'The two copies of its table of files are not the same.': 'Dwie kopie jej tabeli plików nie są takie same.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Nie udało się skopiować aktualizacji na napęd: {0}. Nic z niej nie zostało.',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Podłączony napęd USB nie może być tu użyty: „Nie widzisz swojego napędu?” wyjaśnia, dlaczego.',
@@ -26546,6 +26631,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Сначала нужно привести в порядок систему этого накопителя: используйте с ним «{0}» и вернитесь.',
         'The system partition could not be read whole.': 'Раздел системы не удалось прочитать целиком.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'Системный раздел этого диска — {0}, а у этого образа — {1}: обновить его нельзя, нужно установить с нуля. Ничего не затронуто.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'TPM одного из компьютеров хранит ключ Secure Boot этого LibreELEC Hades и отдаёт его только ему во время запуска, поэтому эта программа не может подписать им его систему. Обновите его изнутри LibreELEC Hades, запишите образ с --secure-boot (это сотрёт накопитель) или воспользуйтесь установщиком для Windows, который может создать ему новый ключ. Ничего не изменено.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': 'TPM одного из компьютеров хранит ключ Secure Boot этого LibreELEC Hades: запустите накопитель на том компьютере, и обновление будет там подписано и установлено как обычно.',
         'The two copies of its table of files are not the same.': 'Две копии его таблицы файлов не одинаковы.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Не удалось скопировать обновление на накопитель: {0}. От него ничего не осталось.',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Подключённый USB-накопитель нельзя использовать здесь: «Не видите свой накопитель?» объясняет почему.',
@@ -27179,6 +27266,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': 'Önce o sürücünün sistemi düzeltilmeli: onunla “{0}” kullanın ve geri gelin.',
         'The system partition could not be read whole.': 'Sistem bölümü tam olarak okunamadı.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'O diskin sistem bölümü {0}, bu görüntüninki {1}: güncellenemez, sıfırdan yüklenmesi gerekir. Hiçbir şeye dokunulmadı.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': "Bir bilgisayarın TPM'si bu LibreELEC Hades'in Secure Boot anahtarını saklıyor ve onu yalnızca başlarken ona veriyor; bu yüzden bu program sistemini onunla imzalayamaz. LibreELEC Hades'in içinden güncelleyin, görüntüyü --secure-boot ile yazın (sürücüyü siler) ya da ona yeni bir anahtar oluşturabilen Windows yükleyicisini kullanın. Hiçbir şey değiştirilmedi.",
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': "Bir bilgisayarın TPM'si bu LibreELEC Hades'in Secure Boot anahtarını saklıyor: sürücüyü o bilgisayarda başlatın, güncelleme orada her zamanki gibi imzalanıp kurulur.",
         'The two copies of its table of files are not the same.': 'Dosya tablosunun iki kopyası aynı değil.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Güncelleme sürücüye kopyalanamadı: {0}. Ondan hiçbir şey bırakılmadı.',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Takılı USB sürücü burada kullanılamaz: "Sürücünüzü görmüyor musunuz?" nedenini söyler.',
@@ -27812,6 +27901,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': '需要先修好该驱动器的系统：请对它使用“{0}”，然后再回来。',
         'The system partition could not be read whole.': '系统分区未能完整读取。',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': '该磁盘的系统分区为 {0}，而此镜像的为 {1}：无法更新，必须全新安装。未改动任何内容。',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': '某台电脑的 TPM 保存着此 LibreELEC Hades 的 Secure Boot 密钥，并且只在它启动时交给它，因此本程序无法用该密钥为其系统签名。请在 LibreELEC Hades 内更新，或用 --secure-boot 写入镜像（会清除驱动器），或者使用 Windows 版安装程序，它可以为其生成新密钥。未做任何更改。',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': '某台电脑的 TPM 保存着此 LibreELEC Hades 的 Secure Boot 密钥：请在那台电脑上启动该驱动器，更新会像往常一样在那里签名并安装。',
         'The two copies of its table of files are not the same.': '其文件表的两份副本不一致。',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '无法将更新复制到驱动器：{0}。未留下任何部分。',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': '已插入的 USB 驱动器无法在这里使用：“没有看到你的驱动器？”会说明原因。',
@@ -28445,6 +28536,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': '需要先修好該磁碟機的系統：請對它使用「{0}」，然後再回來。',
         'The system partition could not be read whole.': '系統分割區未能完整讀取。',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': '該磁碟的系統分割區為 {0}，而此映像檔的為 {1}：無法更新，必須全新安裝。未變更任何內容。',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': '某台電腦的 TPM 保存著此 LibreELEC Hades 的 Secure Boot 金鑰，並且只在它啟動時交給它，因此本程式無法用該金鑰為其系統簽署。請在 LibreELEC Hades 內更新，或用 --secure-boot 寫入映像檔（會清除磁碟機），或使用 Windows 版安裝程式，它可以為其產生新金鑰。未做任何變更。',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': '某台電腦的 TPM 保存著此 LibreELEC Hades 的 Secure Boot 金鑰：請在那台電腦上啟動該磁碟機，更新會像平常一樣在那裡簽署並安裝。',
         'The two copies of its table of files are not the same.': '其檔案表的兩份副本不一致。',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '無法將更新複製到磁碟機：{0}。未留下任何部分。',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': '已插入的 USB 磁碟機無法在這裡使用：「沒有看到您的磁碟機嗎？」會說明原因。',
@@ -29078,6 +29171,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': '先に、そのドライブのシステムを直す必要があります。「{0}」を使ってから、もう一度お試しください。',
         'The system partition could not be read whole.': 'システムのパーティションをすべて読み取ることができませんでした。',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'そのディスクのシステムパーティションは {0} で、このイメージのものは {1} です。更新できないため、新規インストールが必要です。何も変更されていません。',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'ある PC の TPM がこの LibreELEC Hades の Secure Boot のキーを保管していて、起動中にだけ渡すため、このプログラムはそのキーでシステムに署名できません。LibreELEC Hades の中から更新するか、--secure-boot を付けてイメージを書き込む（ドライブは消去されます）か、新しいキーを作成できる Windows 用インストーラーを使ってください。何も変更されていません。',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': 'ある PC の TPM がこの LibreELEC Hades の Secure Boot のキーを保管しています。その PC でドライブを起動すると、更新はいつもどおりそこで署名され、インストールされます。',
         'The two copies of its table of files are not the same.': 'ファイルテーブルの 2 つのコピーが一致しません。',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '更新をドライブにコピーできませんでした: {0}。その一部も残していません。',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': '接続されている USB ドライブは、ここでは使えません。理由は「ドライブが表示されませんか?」に表示されます。',
@@ -29711,6 +29806,8 @@ TEXTS = {
         'The system of that drive has to be put right first: use “{0}” with it, and come back.': '먼저 그 드라이브의 시스템을 바로잡아야 합니다. “{0}”을(를) 사용한 뒤 다시 오세요.',
         'The system partition could not be read whole.': '시스템 파티션을 전부 읽을 수 없었습니다.',
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': '그 디스크의 시스템 파티션은 {0}이고 이 이미지의 것은 {1}입니다. 업데이트할 수 없으며 새로 설치해야 합니다. 아무것도 건드리지 않았습니다.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades and gives it only to it as it starts, so this program cannot sign its system with it. Update it from inside LibreELEC Hades, write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': '어떤 PC의 TPM이 이 LibreELEC Hades의 Secure Boot 키를 보관하며 시작되는 동안에만 넘겨주므로, 이 프로그램은 그 키로 시스템에 서명할 수 없습니다. LibreELEC Hades 안에서 업데이트하거나, --secure-boot로 이미지를 쓰거나(드라이브가 지워집니다), 새 키를 만들어 줄 수 있는 Windows용 설치 프로그램을 사용하세요. 아무것도 변경하지 않았습니다.',
+        'The TPM of a PC keeps the Secure Boot key of this LibreELEC Hades: start the drive on that PC, and it signs and installs the update as usual.': '어떤 PC의 TPM이 이 LibreELEC Hades의 Secure Boot 키를 보관하고 있습니다. 그 PC에서 드라이브를 시작하면 업데이트가 평소처럼 서명되고 설치됩니다.',
         'The two copies of its table of files are not the same.': '파일 테이블의 두 사본이 서로 다릅니다.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '업데이트를 드라이브에 복사하지 못했습니다: {0}. 그 일부도 남기지 않았습니다.',
         'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': '연결된 USB 드라이브는 여기서 사용할 수 없습니다. 이유는 “드라이브가 보이지 않나요?”에 나와 있습니다.',

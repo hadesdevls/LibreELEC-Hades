@@ -56,6 +56,8 @@ namespace Hades.Installer
                 form.SelectDisk(has);
                 Pump(delegate { return true; }, 1);
                 followsDisk = form.SecureTicked;
+                // (what the question of the update says of its key: as every Hades has it, and where the TPM of the PC keeps it)
+                bool clear = form.SecureNote(true).Contains(L.T("Secure Boot: GRUB and the kernel are signed again with the key that this Hades already keeps. There is nothing to accept again on the blue screen."));
                 Save(form, Path.Combine(directory, "23-secure-update.png"));
                 form.SelectDisk(stick);
                 Pump(delegate { return true; }, 1);
@@ -132,6 +134,23 @@ namespace Hades.Installer
                 form.ShowDone(stick, Place.Usb, false, null, null);
                 Save(form, Path.Combine(directory, "31-done-no-secure.png"));
                 form.HideDone();
+                // the TPM of the PC keeps the key: the update says it, and asks before it makes a new one
+                has.KeyInTpm = true;
+                form.SelectDisk(stick);
+                form.SelectDisk(has);
+                Pump(delegate { return true; }, 1);
+                MainForm.SecureAnswer = delegate { return true; };
+                if (!form.SecureTicked) form.ClickSecure();
+                MainForm.SecureAnswer = null;
+                string inTpm = form.SecureNote(true);
+                wording &= clear && inTpm.Contains("TPM") && inTpm == L.T("Secure Boot: the TPM of this PC keeps the key of this Hades, and gives it only to Hades as it starts. From here, the update can only make a new key, to accept once on the blue screen. To keep the key, update from inside Hades.");
+                using (ConfirmForm c = MainForm.AskUpdate(has, "image.img.gz", false, inTpm))
+                {
+                    c.Show();
+                    Save(c, Path.Combine(directory, "32-secure-confirm-update-tpm.png"));
+                    wording &= c.Said.Contains(inTpm);
+                }
+                has.KeyInTpm = false;
                 bool ok = offWithout && texted && offered && noticeOff && noticeOn && staysWithNo && ticksWithYes && followsDisk && keepsUnticked && askedOnce && wording;
                 if (!ok) ++captureFailures;
                 File.WriteAllText(Path.Combine(directory, "20-secure-state.txt"),

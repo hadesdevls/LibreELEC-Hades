@@ -11,6 +11,7 @@ usage: beside_test.py <hades-beside> <LibreELEC-Hades-Installer.py> <work folder
 import binascii
 import contextlib
 import errno
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -566,6 +567,20 @@ def everything(program, quiet=False):
     dest = os.path.join(pc.folder, 'key')
     m.secure(flash, dest)
     ok(open(dest, 'rb').read() == slot and os.stat(dest).st_mode & 0o777 == 0o600, 'the key of this PC goes from the medium to the new storage, for root only')
+    # (a key that only the TPM of this PC opens, in the storage of the medium: as hades-tpm.c leaves it, what is encrypted at random)
+    whole = open(storage, 'rb').read()
+    ids = hashlib.sha256(key.spki()).digest()
+    for what, one, good in (('is the one of the certificate: it goes to the new storage as it is', ids, True), ('is not: nothing is installed', bytes(32), False)):
+        record = H.SLOT_KEPT + bytes((2, 188, 0, 1, 0, 34, 0, 11)) + b'\x91' * 32 + one
+        kept = (b'hades-secureboot-slot 1\n' + record + b'\xa7' * (700 - len(record))).ljust(4096, b'\n')
+        assert whole.count(slot) == 1
+        open(storage, 'wb').write(whole.replace(slot, kept))
+        os.unlink(dest)
+        done = not refused(m, lambda: m.secure(flash, dest))
+        ok(done == good and (not good or open(dest, 'rb').read() == kept), 'a key that the TPM of this PC keeps, which ' + what)
+        if not good:
+            open(dest, 'wb').close()
+    open(storage, 'wb').write(whole)
     open(flash + '/HADES-SB.CER', 'wb').write(H.sb_cert_make(H.SbKey.from_pem(subprocess.run(
         ['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048'], capture_output=True).stdout.decode()), m.time.gmtime(1790000000)))
     ok(refused(m, lambda: m.secure(flash), 'nothing was written'), 'a medium whose key is not the one of its certificate installs nothing')
@@ -750,6 +765,7 @@ MUTATIONS = (
     ('the key of the PC is left on the disk', '        forget_key(fd, read, pair[1], sector)\n', ''),
     ('the drive stays in the list of the PC', '        if i >= 0:\n            rest', '        if False:\n            rest'),
     ('a disk that is in use is not shown', 'if d.size and not any(', 'if d.size and not d.system and not any('),
+    ('any key that the TPM keeps is taken', 'ok = kept == hashlib.sha256(spki).digest() if kept else', 'ok = True if kept else'),
     ('what was written is not compared', '        if sha256(os.path.join(folder, n)) != s:', '        if False:'),
 )
 

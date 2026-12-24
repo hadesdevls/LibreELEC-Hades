@@ -8,7 +8,8 @@ using System.IO;
 
 namespace Hades.Installer
 {
-    // The key of this Hades cannot be used as it is: Kind 1, it is not in its storage but a new one could be made (the user is asked); Kind 2,
+    // The key of this Hades cannot be used as it is: Kind 1, it is not in its storage, or the TPM of the computer keeps it, but a new one could be
+    // made (the user is asked); Kind 2,
     // nothing is changed on the disk and the update has to go on without Secure Boot, or be done from inside Hades.
     sealed class SecureKeyException : Exception
     {
@@ -93,12 +94,24 @@ namespace Hades.Installer
             using (FileStream raw = Native.OpenDisk(disk, false))
                 return SbSlot.Read(DiagFolder.Reader(new DiskSlice(raw, storage.Offset, storage.Size), storage.Size), storage.Size);
         }
+
+        // Whether the TPM of a computer keeps the key of the Hades with that storage. Never throws: what cannot be read is said as the update starts.
+        public static bool KeptByTpm(int disk, PartitionInfo storage)
+        {
+            try { return SlotOnDisk(disk, storage).Kept; }
+            catch (Exception e)
+            {
+                Log.Line("secure boot: disk " + disk + ": the key slot could not be read: " + e.Message);
+                return false;
+            }
+        }
     }
 
     sealed class SbJob : IDisposable
     {
         public bool Enabled;               // the box was ticked
-        public bool AllowNewKey;           // an update: a new key may be made where the Hades of the disk has its certificate but not its key
+        public bool AllowNewKey;           // an update: a new key may be made where the Hades of the disk has its certificate but not its key,
+                                           // or the TPM of the computer keeps it
 #pragma warning disable 649 // (set only by the tests, which the published program does not carry: there they stay null)
         public string SigningTime;         // for the tests: the time that the signatures say
         public IFirmware Firmware;         // for the tests: a firmware in memory; null: the one of this PC (only where WindowsFirmware.Allowed)
@@ -131,7 +144,8 @@ namespace Hades.Installer
         }
 
         // An update. oldCert: HADES-SB.CER of the system partition that is replaced (null: it has none); slot: the key slot of the storage that
-        // is kept. writeSlot: the key has to be written into the slot of the disk, which is empty. See SecureKeyException.
+        // is kept. writeSlot: the key has to be written into the slot of the disk, which is empty or has one that only the TPM opens. See
+        // SecureKeyException.
         public SbBuild PrepareUpdate(ImagePlan plan, byte[] oldCert, SbSlot slot, out bool writeSlot)
         {
             writeSlot = false;
@@ -168,6 +182,12 @@ namespace Hades.Installer
             }
             else
             {
+                if (oldCert != null && !AllowNewKey && slot.Kept)
+                    throw new SecureKeyException(1, L.T(
+                        "The TPM of this PC keeps the Secure Boot key of this Hades and gives it only to Hades as it starts, so this program cannot " +
+                        "sign with it. A new key can be made: it is kept on the drive, and you accept it once on the blue screen. The TPM can keep it " +
+                        "again if you turn that on in Settings > LibreELEC > System > Seal. To keep the key you have, cancel and update from inside " +
+                        "Hades."));
                 if (oldCert != null && !AllowNewKey)
                     throw new SecureKeyException(1, L.T(
                         "The Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage. A new key can be made for it, " +
@@ -181,7 +201,7 @@ namespace Hades.Installer
                 NewKey = true;
                 writeSlot = true;
                 Code = Mok.NewCode();
-                Log.Line("secure boot, update: a new key (" + Key.Short() + ")" + (oldCert != null ? " for a Hades whose slot was empty" : ""));
+                Log.Line("secure boot, update: a new key (" + Key.Short() + ")" + (slot.Kept ? " in the place of one that the TPM keeps" : oldCert != null ? " for a Hades whose slot was empty" : ""));
             }
             SbBuild b = SecureBoot.Build(plan, Key, Cert, false, signingTime);
             Log.Line("secure boot, update: " + b.Summary);

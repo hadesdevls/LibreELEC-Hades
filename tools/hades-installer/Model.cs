@@ -81,6 +81,7 @@ namespace Hades.Installer
         public bool HasHades;   // a system partition of Hades is on it
         public PartitionInfo Hades; // ... that one, where it was read (the storage is right after it); null: not read
         public bool DiagnosticsOn, HasCertificate; // ... which has its diagnostics on; which has its certificate of Secure Boot
+        public bool KeyInTpm;        // ... whose key of Secure Boot the TPM of the computer keeps
 
         public bool SameAs(DiskInfo other)
         {
