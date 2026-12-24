@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:06:42 +0000
+Subject: [PATCH] [Hades][Scopes] Measure in pause where the video left no time
+
+Late frames make the video analyser rest, and with some GPUs it never
+got a turn. In pause no frame comes late: a pass a second runs then,
+also where they were stopped.
+---
+ xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index dcd559c72fd403c691f210ce87062672c6a1650d..5e2c0865dc81cb780925f57d80da18895e300071 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -686,7 +686,7 @@ private:
+  * gets, rarer; below 3 % it gets denser again. Late frames that keep following passes at the
+  * lightest, rarest passes stop them: Stopped(), and the dialog says why. Late frames that hold every
+  * pass off for more than a second, one after the other (Late()), the dialog says too: what it shows is
+- * from before them.
++ * from before them. In pause no frame comes late: a pass a second runs also where they were stopped.
+  */
+ class Cadence
+ {
+@@ -720,7 +720,8 @@ public:
+   Skip Frame(int64_t now, double periodUs, bool paused, bool busy, bool ready)
+   {
+     m_frames++;
+-    if (m_lastFrame >= 0 && periodUs > 0.0 &&
++    // (in pause no frame of the video can come late: a GPU that has no time while it plays has it then)
++    if (!paused && m_lastFrame >= 0 && periodUs > 0.0 &&
+         static_cast<double>(now - m_lastFrame) > 1.5 * periodUs)
+     {
+       m_lates++;
+@@ -733,10 +734,10 @@ public:
+       }
+       Lighter(now);
+     }
+-    m_lastFrame = now;
++    m_lastFrame = paused ? -1 : now;
+     if (m_framesSincePass >= 0)
+       m_framesSincePass++;
+-    if (m_stopped)
++    if (m_stopped && !paused)
+       return Count(Skip::STOPPED, now);
+     if (m_backedOffAt >= 0 && now - m_backedOffAt >= CLEAN_US)
+     {
+@@ -746,9 +747,9 @@ public:
+     }
+     if (!ready)
+       return Count(Skip::NOT_READY, now);
+-    if (m_lateAt >= 0 && now - m_lateAt < COOL_US)
++    if (!paused && m_lateAt >= 0 && now - m_lateAt < COOL_US)
+       return Count(Skip::LATE, now);
+-    const int64_t interval = std::max(m_interval, paused ? PAUSED_US : BASE_US);
++    const int64_t interval = paused ? PAUSED_US : std::max(m_interval, BASE_US);
+     if (m_lastPass >= 0 && now - m_lastPass < interval)
+       return Count(Skip::WAIT, now);
+     if (busy)
