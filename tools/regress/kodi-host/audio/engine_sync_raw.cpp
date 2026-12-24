@@ -1082,3 +1082,32 @@ TEST_F(SyncRaw, StartsAheadForLongDts)
 }
 TEST_F(SyncRaw, GoesAheadForLongTrueHD) { AheadFor(TRUEHD, 1500, false); }
 TEST_F(SyncRaw, GoesAheadForLongEAc3) { AheadFor(EAC3, 1500, false); }
+
+// The figures of the engine for a packet that is measured with others before it: the output holds its silence until that
+// one goes, and not until the next of them (CEngineStats::SinkTakes())
+TEST(EngineStats, SilenceIsHeldUntilTheMeasuredPacketGoes)
+{
+  constexpr int PACKET = 480;
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, true);
+  AEDelayStatus device;
+  device.SetDelay(0.05);
+  stats.UpdateSinkDelay(device, 0);
+  stats.AddSamples(PACKET, {});
+  stats.AddSamples(PACKET, {});
+  AEDelayStatus delay;
+  stats.GetDelayHoldingSilence(delay);
+  // (the device plays on between those lines)
+  EXPECT_LE(delay.GetDelay(), 0.07 + 1e-9);
+  EXPECT_GT(delay.GetDelay(), 0.05);
+  stats.AddSamples(PACKET, {});
+  for (int before = 1; before <= 2; ++before)
+  {
+    EXPECT_EQ(stats.SinkTakes(true), 0.0);
+    stats.UpdateSinkDelay(device, PACKET);
+    EXPECT_FALSE(stats.SinkSilenceMayStart(0.05)) << "silence after packet " << before << " of the 2 before the one measured";
+  }
+  EXPECT_EQ(stats.SinkTakes(true), 0.0);
+  stats.UpdateSinkDelay(device, PACKET);
+  EXPECT_TRUE(stats.SinkSilenceMayStart(0.05)) << "silence still held after the packet that was measured";
+}

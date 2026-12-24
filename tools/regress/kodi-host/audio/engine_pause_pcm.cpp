@@ -529,6 +529,7 @@ struct PausePcm : EngineTest
   void Overtaken(const Case& c, int times, double mostMs);
   void Reopened(const Case& c, int playedMs, int closedMs, bool inPause = false);
   void StartsOff(const Case& c, double aheadMs);
+  double m_within{30}; //!< StartsOff(): what may be left of the error at the end (ms)
   // pauses of these lengths (ms), each after `between` ms of sound; every one checked
   void Pauses(const Case& c, const std::vector<int>& pauses, int between = 1500)
   {
@@ -1338,6 +1339,7 @@ void PausePcm::StartsOff(const Case& c, double aheadMs)
          "the player moved its clock %zu times\n",
          c.name, aheadMs, lost, gaps, cuts, end, player.Moves().size());
   EXPECT_LE(std::fabs(end), 30); // (Kodi's band for PCM)
+  EXPECT_LE(std::fabs(end), m_within);
   EXPECT_LE(gaps, 1) << "more was left out than the sound was late by";
   // (silent for the 100 ms of the measure and the 200 that the output holds by then, and no longer for what a filter
   // had taken in: it is put right with the rest)
@@ -1347,6 +1349,14 @@ void PausePcm::StartsOff(const Case& c, double aheadMs)
 TEST_F(PausePcm, StartsOffForLong)
 {
   for (const double ms : {200, 500, 1500, -300, -1500, -2500})
+    StartsOff({"PCM 48 kHz", 48000, 1}, ms);
+}
+
+// Silence for longer than an average takes, and as long as the error, whenever that average ends
+TEST_F(PausePcm, StartsAheadForLong)
+{
+  m_within = 15;
+  for (const double ms : {200, 500, 800, 1100})
     StartsOff({"PCM 48 kHz", 48000, 1}, ms);
 }
 

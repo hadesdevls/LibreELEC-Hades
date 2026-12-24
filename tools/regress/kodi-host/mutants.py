@@ -5627,7 +5627,10 @@ MUTANTS = [
       [('  const double movedMs = (clockMs - hold.clockMs) / stream->GetForwardClockSpeed();',
         '  const double movedMs = clockMs - hold.clockMs;', 2)],
       {'audio-speed': '-'}),
-    m('audio-speed-fast-forward-kept', AAST, [('clockMs, runs ? 1.0 : GetForwardClockSpeed());', 'clockMs, GetForwardClockSpeed());')],
+    # (its speed says that it is one, and what the clock ran as well: without either)
+    m('audio-speed-fast-forward-kept', AAST,
+      [('clockMs, runs ? 1.0 : GetForwardClockSpeed());', 'clockMs, GetForwardClockSpeed());'),
+       ('  if (runs && fabs(m_pClock->GetClockSpeed() - 1.0) > 0.05)\n', '  if (false)\n')],
       {'audio-speed': '-'}),
     m('audio-speed-delay-told-as-time', AAE, [('      str.m_followsClock = follows;', '      str.m_followsClock = false;')],
       {'audio-speed': '-'}),

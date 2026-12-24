@@ -414,6 +414,16 @@ struct EngineSpeed : EngineTest
     if (held)
       held->For(engineHeldMs);
   }
+  // as a player that asks for the delay alone (IAEStream::GetDelay()), and so holds no silence of the output
+  void StartByTheDelayAlone()
+  {
+    ASSERT_TRUE(WaitFor([&] { return m_stream->GetCacheTime() >= 0.75 * m_stream->GetCacheTotal(); }, 3000));
+    std::unique_lock<std::mutex> hold;
+    const double next = m_feeder->Next(hold);
+    m_clock->Start(next - m_stream->GetDelay() * 1000);
+    m_stream->Resume();
+    m_startedAt = NowMs();
+  }
   // from the first sound to now, in sync and without a hole
   void PlaysInSync(int ms, double within = IN_SYNC)
   {
@@ -469,6 +479,24 @@ TEST_P(AtASpeed, SeeksWithTheOutputNotKept)
   // (an engine as slow as ThreadSanitizer makes it gives its first packet past the 25 ms that the output waits for it:
   // the output fills up with its silence, 200 ms, and the resampler takes some seconds to put that right)
   PlaysInSync(1500, SLOWER > 1 ? 210 : IN_SYNC);
+}
+// The same where nothing holds the silence of the output from the reading of the delay on: the sink itself waits for the
+// first packet of the stream, which a tempo makes a few ms late, before it puts any more.
+TEST_F(EngineSpeed, SeeksWithNobodyHoldingTheSilence)
+{
+  KeepAlive(0);
+  m_ae->OnSettingsChange();
+  Make(0.8);
+  Start();
+  for (int i = 1; i <= 3; ++i)
+  {
+    SCOPED_TRACE(i);
+    std::this_thread::sleep_for(600ms);
+    m_clock->Run(false);
+    m_feeder->Seek(100000 * i);
+    StartByTheDelayAlone();
+    PlaysInSync(600);
+  }
 }
 // A stopped output has a period of silence to put first, 50 ms, and the player starts its clock by it. The sink is
 // late to hear that the stream goes on, and finds its first packet waiting: the period goes before it all the same.
