@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:55:26 +0000
+Subject: [PATCH] [Hades][Projector] Show at once what was asked of a projector
+
+What somebody changes is told as it was asked for while it waits, and
+what became of the last eight things, not of the last one alone: a
+control that follows the projector neither goes back for a moment nor
+misses a refusal. What it took is known at once, and read back after.
+
+A step of the lens is not kept where two to the same side wait: a button
+that is held asks for them faster than the lens moves, and it went on
+after it was released.
+---
+ xbmc/network/ProjectorPanel.cpp | 42 +++++++++++++++++++++++++++------
+ xbmc/network/ProjectorPanel.h   | 17 +++++++++++++
+ 2 files changed, 52 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/network/ProjectorPanel.cpp b/xbmc/network/ProjectorPanel.cpp
+index ab65ec0a80804dc27cceed9db0ae5e20ae270625..a3663fb44f8929314aefc46ec6ff9cbb53776bb0 100644
+--- a/xbmc/network/ProjectorPanel.cpp
++++ b/xbmc/network/ProjectorPanel.cpp
+@@ -156,12 +156,21 @@ Outcome CPanel::Put(Ask ask, double now)
+       if (now >= m_lensUntil)
+         return Outcome::LOCKED;
+       m_lensUntil = now + LENS_SECONDS;
++      // (a button that is held asks for them faster than the lens moves)
++      if (std::ranges::count_if(m_asked, [&ask](const Ask& a)
++                                { return a.what == Ask::What::LENS && a.number == ask.number; }) >= MOST_STEPS)
++        return Outcome::WAITS;
+       break;
+     case Ask::What::POWER:
+       break;
+   }
++  if (m_asked.size() >= MOST_ASKED && !(ask.what == Ask::What::SET && AsksFor(ask.item)))
++    return Outcome::BUSY;
+   // (a finger that slides asks for many values: only the last one counts)
+   if (ask.what == Ask::What::SET)
++  {
++    m_told.wanted[ask.item] = ask.value;
++    ++m_told.revision;
+     if (const auto same = std::ranges::find_if(m_asked, [&ask](const Ask& a)
+                                                { return a.what == Ask::What::SET && a.item == ask.item; });
+         same != m_asked.end())
+@@ -169,12 +178,24 @@ Outcome CPanel::Put(Ask ask, double now)
+       *same = ask;
+       return Outcome::WAITS;
+     }
+-  if (m_asked.size() >= MOST_ASKED)
+-    return Outcome::BUSY;
++  }
+   m_asked.push_back(ask);
+   return Outcome::WAITS;
+ }
+ 
++bool CPanel::AsksFor(Item item) const
++{
++  return std::ranges::any_of(m_asked, [item](const Ask& a) { return a.what == Ask::What::SET && a.item == item; });
++}
++
++std::string CPanel::Told::ValueOf(Item item) const
++{
++  if (const auto asked = wanted.find(item); asked != wanted.end())
++    return asked->second;
++  const Reading& has = items[At(item)];
++  return has.known ? has.value : "";
++}
++
+ CPanel::Told CPanel::Now(double now) const
+ {
+   std::lock_guard lock(m_lock);
+@@ -278,8 +299,10 @@ void CPanel::Unreachable(const Result& result, double now)
+   m_why = result.detail;
+   while (!m_asked.empty())
+   {
+-    Say(m_asked.front(), Outcome::SILENT, now);
++    // (first out of those that wait: Say() leaves the value of one that waits in sight)
++    const Ask ask = std::move(m_asked.front());
+     m_asked.pop_front();
++    Say(ask, Outcome::SILENT, now);
+   }
+   // (what it was asked last is not what it is silent about: it is gone)
+   if (m_suspect >= 0)
+@@ -298,6 +321,12 @@ void CPanel::Say(const Ask& ask, Outcome outcome, double now)
+   m_told.outcome = outcome;
+   ++m_told.number;
+   ++m_told.revision;
++  m_told.lately.push_back({m_told.number, ask, outcome});
++  if (m_told.lately.size() > MOST_LATELY)
++    m_told.lately.pop_front();
++  // (another value may have been asked for meanwhile)
++  if (ask.what == Ask::What::SET && !AsksFor(ask.item))
++    m_told.wanted.erase(ask.item);
+   if (m_run && m_run->outcome == outcome && SameThing(m_run->ask, ask))
+     m_run = Run{ask, outcome, m_run->times + 1, now};
+   else
+@@ -566,10 +595,9 @@ Outcome CPanel::Do(CSession& session, const Ask& ask, double now, Turned& turned
+     Reading& reading = m_told.items[At(ask.item)];
+     if (result.Ok())
+     {
+-      // (what cannot be read back is as it was set; the rest is read, as the projector may have taken another)
+-      if (!CanRead(m_told.brand, model, ask.item))
+-        reading = {ask.value, true};
+-      else
++      // (it has it now; and it is read back, where it can be, as the projector may have taken another)
++      reading = {ask.value, true};
++      if (CanRead(m_told.brand, model, ask.item))
+         m_stale[At(ask.item)] = true;
+       m_told.refused.erase({ask.item, ask.value});
+       if (ask.item == Item::MODE || ask.item == Item::CONTENT)
+diff --git a/xbmc/network/ProjectorPanel.h b/xbmc/network/ProjectorPanel.h
+index 8fdc5f08a5a592eab8115e9dc7de45550b8f62d3..be64640f83eb09a24915225eb3d1c3352ee3816c 100644
+--- a/xbmc/network/ProjectorPanel.h
++++ b/xbmc/network/ProjectorPanel.h
+@@ -32,6 +32,7 @@
+ #include <cstdint>
+ #include <deque>
+ #include <functional>
++#include <map>
+ #include <mutex>
+ #include <optional>
+ #include <set>
+@@ -84,6 +85,16 @@ public:
+   static constexpr int ANSWER_MS = 2000;
+   static constexpr double RUN_SECONDS = 2.0; //!< the same thing changed again within this is one line of the diary
+   static constexpr size_t MOST_ASKED = 12;
++  static constexpr size_t MOST_LATELY = 8;
++  static constexpr int MOST_STEPS = 2; //!< of the lens to one side that wait: it stops when the button is released
++
++  //! Something that was asked, and what became of it
++  struct Done
++  {
++    unsigned int number{0};
++    Ask ask;
++    Outcome outcome{Outcome::DONE};
++  };
+ 
+   struct Reading
+   {
+@@ -101,12 +112,17 @@ public:
+     Failure problem{Failure::NONE}; //!< it does not answer
+     std::array<Reading, ITEMS> items;
+     std::set<std::pair<Item, std::string>> refused; //!< values that it did not take, with the picture mode that it has
++    std::map<Item, std::string> wanted; //!< values asked for that wait, or are being done
+     double lensSeconds{0.0}; //!< the lens by hand is unlocked for this long
+     bool reading{false}; //!< there is more to ask it
+     unsigned int number{0}; //!< of what was asked last and is done, or is not
+     Ask last;
+     Outcome outcome{Outcome::DONE};
++    std::deque<Done> lately; //!< ... with the ones before it, the last one at the end
+     unsigned int revision{0}; //!< another one: something above changed
++
++    //! What an item has, or will have in a moment; "": it is not known
++    std::string ValueOf(Item item) const;
+   };
+ 
+   // ---- any thread
+@@ -161,6 +177,7 @@ public:
+ 
+ private:
+   bool Watched(double now) const { return now < m_watchedUntil; }
++  bool AsksFor(Item item) const; //!< it waits
+   void Say(const Ask& ask, Outcome outcome, double now);
+   void Stale(Item first, Item last);
+   void ForgetRefused();
