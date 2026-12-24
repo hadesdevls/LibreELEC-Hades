@@ -1024,6 +1024,22 @@ MUTANTS = [
         '    result.attenuation = static_cast<int>(core.dialnorm);\n')], {'dialnorm': 19}),
     m('dts-other-version-rewritten', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
       [('    else if (core.vernum != 6 && core.vernum != 7)\n', '    else if (false)\n')], {'dialnorm': 4}),
+    # (3.0) the dialogue normalisation of AC-3 and E-AC-3 at 0 dB: the substreams after the first left, the crc1 of
+    # AC-3 left, a crc2 that is the syncword, an Atmos flag read in the first substream alone, no object metadata
+    # looked for, and Atmos forgotten at the next frame
+    m('dialnorm-first-substream', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('      ++result.syncframes;\n', '      ++result.syncframes;\n      break;\n')], {'dialnorm': 10}),
+    m('dialnorm-crc1-left', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('        DETAIL::WriteCrc1(frame, f.bytes);\n', '        (void)0;\n')], {'dialnorm': 2}),
+    m('dialnorm-crc2-syncword', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('  if (c == 0x0B77)\n', '  if (false)\n')], {'dialnorm': 1}),
+    m('dialnorm-atmos-first-substream', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('      if (f.extensionTypeA ||\n', '      if ((f.extensionTypeA && at == 0) ||\n')], {'dialnorm': 2}),
+    m('dialnorm-atmos-metadata', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('          (f.eac3 && KODI::AE::PRESENTATION::DETAIL::FindOAMD(data + at, f.bytes)))\n', '          false)\n')],
+      {'dialnorm': 4}),
+    m('dialnorm-atmos-forgotten', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('      m_atmos = true;\n', '      m_atmos = false;\n')], {'dialnorm': 4}),
     # (2.0, #51) the cache of a video read in three places or more by turns: its memory never shared among four zones
     # (as before), shared at the first return to a dropped place (a seek back of the user), the count of misses not
     # ended by a zone that had the place, shared where a zone would hold less than two chunks ahead, a new zone with

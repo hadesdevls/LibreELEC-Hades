@@ -1,8 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 LibreELEC Hades
  *
- * dialnorm_test.cpp: the dialogue normalisation of passed-through DTS (DialnormOverride.h of the tree), on core
- * frames made here as ETSI TS 102 114 V1.6.1 5.4.2 lays them out. The gain is carried by VERNUM and DIALNORM
+ * dialnorm_test.cpp: the dialogue normalisation of passed-through sound at 0 dB (DialnormOverride.h of the tree).
+ *
+ * AC-3 and E-AC-3, on syncframes made here as ATSC A/52 lays them out, with CRCs computed here bit by bit: dialnorm
+ * (and dialnorm2 of 1+1) goes out as 31 in every syncframe of the unit, its CRCs hold as a receiver checks them
+ * (AC-3: the first 5/8 and the whole; E-AC-3: the whole, and a crc2 that is not the syncword), and every other bit is
+ * as it came. Left as they come: a unit with a syncframe that fails its CRC, and Dolby Atmos in any of its
+ * substreams, and from then on the rest of the stream.
+ *
+ * DTS, on core frames made here as ETSI TS 102 114 V1.6.1 5.4.2 lays them out. The gain is carried by VERNUM and DIALNORM
  * together (table 5-20: -DIALNORM dB with VERNUM 7, -(16 + DIALNORM) dB with VERNUM 6); with the setting on, every
  * core of VERNUM 6 or 7 whose gain is not 0 dB goes out as VERNUM 7 and DIALNORM 0, and nothing else of it changes:
  * every other bit of the frame, and a DTS-HD extension substream after it, byte for byte. The gain is read again by
@@ -50,6 +57,386 @@ struct Writer
     }
   }
 };
+
+using Bytes = std::vector<uint8_t>;
+
+// the remainder of data by x^16 + x^15 + x^2 + 1, one bit at a time (A/52 7.10.1)
+uint16_t Crc(const uint8_t* data, size_t size, uint16_t crc = 0)
+{
+  for (size_t bit = 0; bit < size * 8; ++bit)
+  {
+    const bool in = (data[bit >> 3] >> (7 - (bit & 7))) & 1;
+    crc = static_cast<uint16_t>((crc << 1) ^ ((in != (crc >> 15 != 0)) ? 0x8005 : 0));
+  }
+  return crc;
+}
+
+void PutWord(Bytes& d, size_t at, uint16_t word)
+{
+  d[at] = static_cast<uint8_t>(word >> 8);
+  d[at + 1] = static_cast<uint8_t>(word);
+}
+
+// the word that, at the front of a stretch, makes its remainder 0
+uint16_t FrontWord(const uint8_t* rest, size_t size)
+{
+  const uint16_t wanted = Crc(rest, size);
+  uint16_t bits[16];
+  for (int i = 0; i < 16; ++i)
+  {
+    const uint8_t zero[2] = {static_cast<uint8_t>(1 << i >> 8), static_cast<uint8_t>(1 << i)};
+    bits[i] = Crc(zero, 2);
+    for (size_t k = 0; k < size; ++k)
+    {
+      const uint8_t none = 0;
+      bits[i] = Crc(&none, 1, bits[i]);
+    }
+  }
+  for (uint32_t word = 0; word < 0x10000; ++word)
+  {
+    uint16_t sum = 0;
+    for (int i = 0; i < 16; ++i)
+      if (word >> i & 1)
+        sum ^= bits[i];
+    if (sum == wanted)
+      return static_cast<uint16_t>(word);
+  }
+  return 0;
+}
+
+struct Dolby
+{
+  unsigned int dialnorm = 27;
+  unsigned int acmod = 7; // 3/2; 0: 1+1
+  unsigned int fscod = 0;
+  unsigned int frmsizecod = 0; // AC-3
+  size_t bytes = 128; // E-AC-3
+  unsigned int strmtyp = 0;
+  unsigned int numblkscod = 3;
+  bool compr = false;
+  bool typeA = false; // joint object coding
+  bool oamd = false; // object audio metadata
+};
+
+Bytes Noise(size_t bytes, uint32_t seed)
+{
+  Bytes d(bytes);
+  for (auto& b : d)
+  {
+    seed = seed * 1103515245u + 12345u;
+    b = static_cast<uint8_t>(seed >> 16);
+  }
+  return d;
+}
+
+// where the fields are, for the comparison: the bits that may change
+struct Unit
+{
+  Bytes d;
+  Bytes mask;
+};
+
+void Allow(Unit& u, size_t bit, unsigned int n)
+{
+  Writer{u.mask, bit}.Put(n, 0xFFFFFFFFu >> (32 - n));
+}
+
+Unit MakeAC3(const Dolby& c)
+{
+  static constexpr unsigned int kbps[19] = {32,  40,  48,  56,  64,  80,  96,  112, 128, 160,
+                                            192, 224, 256, 320, 384, 448, 512, 576, 640};
+  // A/52 table 5.18: 1536 samples of that rate in 16-bit words
+  const unsigned int rate = kbps[c.frmsizecod / 2];
+  const size_t words = c.fscod == 0   ? 2 * rate
+                       : c.fscod == 1 ? 96000 * rate / 44100 + (c.frmsizecod & 1)
+                                      : 3 * rate;
+  Unit u{Noise(words * 2, 77 + c.frmsizecod), Bytes(words * 2)};
+  Writer w{u.d};
+  w.Put(16, 0x0B77);
+  Allow(u, w.pos, 16); // crc1
+  w.Put(16, 0);
+  w.Put(2, c.fscod);
+  w.Put(6, c.frmsizecod);
+  w.Put(5, 8); // bsid
+  w.Put(3, 0); // bsmod
+  w.Put(3, c.acmod);
+  if ((c.acmod & 1) && c.acmod != 1)
+    w.Put(2, 1); // cmixlev
+  if (c.acmod & 4)
+    w.Put(2, 1); // surmixlev
+  if (c.acmod == 2)
+    w.Put(2, 2); // dsurmod
+  w.Put(1, 1); // lfeon
+  for (int program = 0; program < (c.acmod ? 1 : 2); ++program)
+  {
+    Allow(u, w.pos, 5);
+    w.Put(5, program ? 20 : c.dialnorm);
+    w.Put(1, c.compr);
+    if (c.compr)
+      w.Put(8, 0x5A);
+    w.Put(1, c.compr); // langcode
+    if (c.compr)
+      w.Put(8, 0xFF);
+    w.Put(1, c.compr); // audprodie
+    if (c.compr)
+      w.Put(7, 0x2A);
+  }
+  const size_t first = (words / 2 + words / 8) * 2;
+  PutWord(u.d, 2, FrontWord(u.d.data() + 4, first - 4));
+  PutWord(u.d, words * 2 - 2, Crc(u.d.data() + 2, words * 2 - 4));
+  return u;
+}
+
+void SealEAC3(Bytes& d)
+{
+  PutWord(d, d.size() - 2, Crc(d.data() + 2, d.size() - 4));
+}
+
+Unit MakeEAC3(const Dolby& c)
+{
+  Unit u{Noise(c.bytes, 99 + c.dialnorm), Bytes(c.bytes)};
+  Writer w{u.d};
+  w.Put(16, 0x0B77);
+  w.Put(2, c.strmtyp);
+  w.Put(3, 0); // substreamid
+  w.Put(11, static_cast<uint32_t>(c.bytes / 2 - 1));
+  w.Put(2, c.fscod);
+  w.Put(2, c.numblkscod);
+  w.Put(3, c.acmod);
+  w.Put(1, 1); // lfeon
+  w.Put(5, 16); // bsid
+  for (int program = 0; program < (c.acmod ? 1 : 2); ++program)
+  {
+    Allow(u, w.pos, 5);
+    w.Put(5, program ? 20 : c.dialnorm);
+    w.Put(1, c.compr);
+    if (c.compr)
+      w.Put(8, 0x5A);
+  }
+  if (c.strmtyp == 1)
+  {
+    w.Put(1, 1); // chanmape: the back pair
+    w.Put(16, 0x0200);
+  }
+  w.Put(1, 0); // mixmdate
+  w.Put(1, 0); // infomdate
+  if (c.strmtyp == 0 && c.numblkscod != 3)
+    w.Put(1, 1); // convsync
+  w.Put(1, c.typeA); // addbsie
+  if (c.typeA)
+  {
+    w.Put(6, 1); // addbsil: 2 bytes
+    w.Put(7, 0);
+    w.Put(1, 1); // flag_ec3_extension_type_a
+    w.Put(8, 16); // complexity_index_type_a
+  }
+  if (c.oamd)
+  {
+    // an EMDF container at an odd bit, with object audio metadata of 16 objects and an LFE bed
+    w.pos = 60 * 8 + 3;
+    w.Put(16, 0x5838);
+    w.Put(16, 8);
+    const size_t start = w.pos;
+    w.Put(5, 0); // version, key_id
+    w.Put(5, 11); // payload: OAMD
+    w.Put(4, 0); // no offset, duration, group or codec data
+    w.Put(1, 1); // discard_unknown_payload
+    w.Put(9, 2 << 1); // 2 bytes
+    w.Put(2, 0); // its version
+    w.Put(5, 15); // 16 objects
+    w.Put(2, 3); // only dynamic ones, and an LFE bed
+    w.Put(7, 0);
+    w.Put(5, 0); // the last payload
+    w.Put(2, 1); // protection
+    w.Put(static_cast<unsigned int>(start + 64 - w.pos), 0);
+  }
+  Allow(u, (c.bytes - 2) * 8 - 1, 17); // crcrsv and crc2
+  SealEAC3(u.d);
+  return u;
+}
+
+Unit Join(const Unit& a, const Unit& b)
+{
+  Unit u = a;
+  u.d.insert(u.d.end(), b.d.begin(), b.d.end());
+  u.mask.insert(u.mask.end(), b.mask.begin(), b.mask.end());
+  return u;
+}
+
+// what a receiver checks and reads of the syncframe of size bytes at d: its CRCs, and -31 dB
+bool Reads0dB(const uint8_t* d, size_t size, const Dolby& c, bool eac3)
+{
+  if (Crc(d + 2, size - 2) != 0 || (d[size - 2] == 0x0B && d[size - 1] == 0x77 && eac3))
+    return false;
+  if (!eac3 && Crc(d + 2, (size / 2 / 2 + size / 2 / 8) * 2 - 2) != 0)
+    return false;
+  const Bytes frame(d, d + size);
+  size_t at = 45;
+  if (!eac3)
+    at = 51 + 1 + ((c.acmod & 1) && c.acmod != 1 ? 2 : 0) + (c.acmod & 4 ? 2 : 0) + (c.acmod == 2 ? 2 : 0);
+  const auto read = [&](size_t bit) { return DIALNORM::DETAIL::ReadBits(frame.data(), size, bit, 5); };
+  if (read(at) != 31)
+    return false;
+  if (c.acmod)
+    return true;
+  const size_t extra = eac3 ? (c.compr ? 9 : 1) : (c.compr ? 26 : 3);
+  return read(at + 5 + extra) == 31;
+}
+
+bool OnlyMaskDiffers(const Unit& before, const Bytes& after)
+{
+  if (before.d.size() != after.size())
+    return false;
+  for (size_t i = 0; i < after.size(); ++i)
+    if ((before.d[i] ^ after[i]) & ~before.mask[i])
+      return false;
+  return true;
+}
+
+void DolbyFrames()
+{
+  // ---- AC-3: every size of the three rates, every arrangement of channels, with and without what is optional
+  {
+    int wrong = 0;
+    std::string first;
+    for (unsigned int fscod = 0; fscod < 3; ++fscod)
+      for (unsigned int size = 0; size < 38; ++size)
+        for (bool compr : {false, true})
+        {
+          Dolby c;
+          c.fscod = fscod;
+          c.frmsizecod = size;
+          c.compr = compr;
+          c.acmod = size % 8;
+          c.dialnorm = 1 + size % 30;
+          const Unit before = MakeAC3(c);
+          Bytes frame = before.d;
+          const DIALNORM::SResult r = DIALNORM::CRewriter().Rewrite(frame.data(), frame.size());
+          if (r.codec != DIALNORM::Codec::AC3 || !r.changed || r.syncframes != 1 ||
+              r.attenuation != 31 - static_cast<int>(c.dialnorm) || !OnlyMaskDiffers(before, frame) ||
+              !Reads0dB(frame.data(), frame.size(), c, false))
+          {
+            ++wrong;
+            if (first.empty())
+              first = " (fscod " + std::to_string(fscod) + ", frmsizecod " + std::to_string(size) + ")";
+          }
+        }
+    Need(wrong == 0, "AC-3 at 0 dB with valid CRCs and nothing else changed, 228 frames: " + std::to_string(wrong) +
+                         " wrong" + first);
+  }
+  // ---- E-AC-3: the same, in frames of 1, 2, 3 and 6 blocks
+  {
+    int wrong = 0;
+    for (unsigned int acmod = 0; acmod < 8; ++acmod)
+      for (unsigned int blocks = 0; blocks < 4; ++blocks)
+        for (bool compr : {false, true})
+        {
+          Dolby c;
+          c.acmod = acmod;
+          c.numblkscod = blocks;
+          c.compr = compr;
+          c.dialnorm = 5 + acmod;
+          const Unit before = MakeEAC3(c);
+          Bytes frame = before.d;
+          const DIALNORM::SResult r = DIALNORM::CRewriter().Rewrite(frame.data(), frame.size());
+          wrong += r.codec != DIALNORM::Codec::EAC3 || !r.changed || r.syncframes != 1 ||
+                   r.attenuation != 26 - static_cast<int>(acmod) || !OnlyMaskDiffers(before, frame) ||
+                   !Reads0dB(frame.data(), frame.size(), c, true);
+        }
+    Need(wrong == 0, "E-AC-3 at 0 dB with a valid CRC and nothing else changed, 64 frames: " + std::to_string(wrong) +
+                         " wrong");
+  }
+  // ---- a crc2 that would be the syncword: crcrsv flipped with it, as an encoder does
+  {
+    Dolby c;
+    c.dialnorm = 31;
+    Unit before = MakeEAC3(c);
+    const size_t n = before.d.size();
+    const uint16_t front = Crc(before.d.data() + 2, n - 6);
+    for (uint32_t word = 0; word < 0x10000; ++word)
+    {
+      PutWord(before.d, n - 4, static_cast<uint16_t>(word));
+      if (Crc(before.d.data() + n - 4, 2, front) == 0x0B77)
+        break;
+    }
+    Writer{before.d, 45}.Put(5, 27);
+    SealEAC3(before.d);
+    Bytes frame = before.d;
+    const DIALNORM::SResult r = DIALNORM::CRewriter().Rewrite(frame.data(), frame.size());
+    Need(r.changed && Reads0dB(frame.data(), n, c, true) && OnlyMaskDiffers(before, frame) &&
+             (frame[n - 3] ^ before.d[n - 3]) == 1,
+         "E-AC-3 whose new crc2 would be the syncword: crcrsv flipped, the CRC holds");
+  }
+  // ---- 7.1: the independent substream (E-AC-3, or the AC-3 of a Blu-ray) and its dependent one, both at 0 dB
+  Dolby dependent;
+  dependent.strmtyp = 1;
+  dependent.acmod = 6;
+  dependent.dialnorm = 24;
+  for (bool ac3 : {false, true})
+  {
+    Dolby c;
+    c.frmsizecod = 30;
+    const Unit front = ac3 ? MakeAC3(c) : MakeEAC3(c);
+    const Unit before = Join(front, MakeEAC3(dependent));
+    Bytes frame = before.d;
+    const DIALNORM::SResult r = DIALNORM::CRewriter().Rewrite(frame.data(), frame.size());
+    const size_t at = front.d.size();
+    Need(r.codec == DIALNORM::Codec::EAC3 && r.changed && r.syncframes == 2 && r.attenuation == 4 &&
+             OnlyMaskDiffers(before, frame) && Reads0dB(frame.data(), at, c, !ac3) &&
+             Reads0dB(frame.data() + at, frame.size() - at, dependent, true),
+         std::string(ac3 ? "AC-3" : "E-AC-3") + " with a dependent substream (7.1): both at 0 dB");
+  }
+  // ---- already at -31 dB, and the reserved code
+  for (unsigned int code : {31u, 0u})
+  {
+    Dolby c;
+    c.dialnorm = code;
+    const Unit before = MakeEAC3(c);
+    Bytes frame = before.d;
+    const DIALNORM::SResult r = DIALNORM::CRewriter().Rewrite(frame.data(), frame.size());
+    Need(r.attenuation == 0 && r.skip == DIALNORM::Skip::NONE && r.changed == (code == 0) &&
+             r.reservedCode == (code == 0) && Reads0dB(frame.data(), frame.size(), c, true) &&
+             (code == 0 || frame == before.d),
+         "E-AC-3 of dialnorm code " + std::to_string(code) + ": no attenuation");
+  }
+  // ---- left as they came: a syncframe that fails its CRC, alone or behind a good one
+  for (bool second : {false, true})
+  {
+    Unit before = Join(MakeEAC3({}), MakeEAC3(dependent));
+    before.d[second ? 200 : 100] ^= 0x10;
+    Bytes frame = before.d;
+    const DIALNORM::SResult r = DIALNORM::CRewriter().Rewrite(frame.data(), frame.size());
+    Need(r.skip == DIALNORM::Skip::BAD_CRC && !r.changed && frame == before.d,
+         std::string("E-AC-3 with a CRC that fails in its ") + (second ? "dependent" : "independent") +
+             " substream: left as it came");
+  }
+  // ---- Dolby Atmos: told by the flag or by the metadata, in either substream; then the rest of the stream is left
+  for (int form = 0; form < 4; ++form)
+  {
+    Dolby c, d = dependent;
+    ((form & 1) ? d : c).typeA = form < 2;
+    ((form & 1) ? d : c).oamd = form >= 2;
+    const Unit plain = Join(MakeEAC3({}), MakeEAC3(dependent));
+    const Unit objects = Join(MakeEAC3(c), MakeEAC3(d));
+    const std::string name = std::string("E-AC-3 with objects told by ") + (form < 2 ? "the flag" : "the metadata") +
+                             " of its " + ((form & 1) ? "dependent" : "independent") + " substream: ";
+    DIALNORM::CStream stream;
+    Bytes frame = plain.d;
+    stream.Apply(frame.data(), frame.size());
+    Need(stream.Rewritten() == 1 && stream.Sent() == -31 && frame != plain.d, name + "at 0 dB before them");
+    frame = objects.d;
+    const std::optional<std::string> line = stream.Apply(frame.data(), frame.size());
+    Need(frame == objects.d && !stream.Sent() && line && line->find("Dolby Atmos") != std::string::npos,
+         name + "left as it came, and the log says it");
+    frame = plain.d;
+    Need(!stream.Apply(frame.data(), frame.size()) && frame == plain.d && !stream.Sent(),
+         name + "a frame without them after it is left too, and the volume stays");
+    stream.Reset();
+    frame = plain.d;
+    stream.Apply(frame.data(), frame.size());
+    Need(stream.Rewritten() == 1 && frame != plain.d, name + "another stream is at 0 dB again");
+  }
+}
 
 struct Core
 {
@@ -160,6 +547,8 @@ std::string Name(const Core& c)
 
 int main()
 {
+  DolbyFrames();
+
   // ---- VERNUM 6 and 7, every DIALNORM: 0 dB out, nothing else changed, the same again leaves it
   for (unsigned int vernum : {6u, 7u})
     for (unsigned int dialnorm = 0; dialnorm < 16; ++dialnorm)
