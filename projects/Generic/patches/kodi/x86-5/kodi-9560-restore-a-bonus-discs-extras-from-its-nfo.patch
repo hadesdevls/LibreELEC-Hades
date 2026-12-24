@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 8 Oct 2026 00:23:56 +0100
+Subject: [PATCH] [VideoInfoScanner][Bluray] Restore a bonus disc's extras from
+ its nfo.
+
+An export writes the playlists of a bonus disc given to a movie as its
+extras into the disc's nfo, and the disc itself where it is one extra
+as a whole, but the scanner never read the nfo of a disc in an extras
+folder. A disc without an authoring project naming its extras, whose
+playlists were chosen by hand, came back as a whole.
+
+Where the nfo of such a disc records it, or any of its playlists, as
+extras, add those, with their names and the art the export wrote beside
+the disc, before trying the names on the disc. One the nfo records as a
+version of the movie is added as a version, with the art its nfo holds.
+While a scan restores a movie from its nfos, a disc in its extras
+folder without such an nfo is not read for its extras, nor added as a
+whole.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8bbe99a444360b014b7f8f94f74ddfdadb450e89)
+
+Hades: with the names of this branch.
+---
+ xbmc/video/VideoInfoScannerExtras.cpp | 123 +++++++++++++++++++++++++-
+ xbmc/video/VideoInfoScannerExtras.h   |   9 ++
+ 2 files changed, 130 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index 95cc257b865299019c1c8f12b429aaab2ae14352..b97ff0389bb8960ad22cfb523f2a6974f2333ff5 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -23,6 +23,7 @@
+ #include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/Artwork.h"
+ #include "utils/DiscsUtils.h"
+ #include "utils/FileExtensionProvider.h"
+ #include "utils/StringUtils.h"
+@@ -37,11 +38,14 @@
+ #include "video/VideoManagerTypes.h"
+ #include "video/VideoUtils.h"
+ #include "video/dialogs/GUIDialogVideoManagerExtras.h"
++#include "video/tags/IVideoInfoTagLoader.h"
++#include "video/tags/VideoInfoTagLoaderFactory.h"
+ 
+ #include <algorithm>
+ #include <cstdlib>
+ #include <memory>
+ #include <set>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -73,6 +77,27 @@ int GetDiscMovieId(CVideoDatabase& db, const std::string& disc)
+   return movies.size() == 1 ? *movies.begin() : -1;
+ }
+ 
++//! The loader of what an export wrote beside a video in an extras folder, read with its scraper.
++//! The loader keeps a reference to video, which must outlive it.
++std::unique_ptr<IVideoInfoTagLoader> CreateExportLoader(CVideoDatabase& db,
++                                                        const CFileItem& video,
++                                                        const std::string& folder)
++{
++  const ADDON::ScraperPtr info{db.GetScraperForPath(folder)};
++  if (!info)
++    return nullptr;
++  return std::unique_ptr<IVideoInfoTagLoader>{
++      CVideoInfoTagLoaderFactory::CreateLoader(video, info, false)};
++}
++
++//! Whether an export records a video as a version or an extra of its movie
++bool IsExportedAsset(const CVideoInfoTag& tag)
++{
++  const VideoAssetType type{tag.GetAssetInfo().GetType()};
++  return (type == VideoAssetType::VERSION || type == VideoAssetType::EXTRA) &&
++         !tag.GetAssetInfo().GetTitle().empty();
++}
++
+ //! Whether a movie already has an extra on a bluray, either the whole disc or one of its playlists
+ bool HasExtraOnDisc(CVideoDatabase& db, const std::string& disc, int dbId)
+ {
+@@ -138,9 +163,11 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+         // A movie restored from its nfos has only the extras an export records
+         const bool restored{m_restoredFromNfo.contains(dbId)};
+ 
+-        // A bluray is added as the extras it names, or failing that as a whole. One already
+-        // there may since have been given a playlist, so it is not added as a whole again.
++        // A bluray is added as the versions and extras its exported nfo records, or as the extras
++        // it names, or failing that as a whole. One already there may since have been given a
++        // playlist, so it is not added as a whole again.
+         if (IsBluray(item->GetPath()) && (HasExtraOnDisc(m_database, item->GetPath(), dbId) ||
++                                          AddNfoDiscExtras(item->GetPath(), path, dbId) ||
+                                           restored || AddDiscExtras(item->GetPath(), dbId)))
+           return;
+ 
+@@ -313,6 +340,98 @@ bool CVideoInfoScannerExtras::AddVideoExtrasBesideDisc(const std::string& discFo
+   return added;
+ }
+ 
++bool CVideoInfoScannerExtras::AddNfoDiscExtras(const std::string& disc,
++                                               const std::string& folder,
++                                               int dbId)
++{
++  const CFileItem discItem{disc, false};
++  const std::unique_ptr<IVideoInfoTagLoader> loader{
++      CreateExportLoader(m_database, discItem, folder)};
++  if (!loader)
++    return false;
++
++  const std::shared_ptr<CAdvancedSettings> advancedSettings{
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
++
++  // The export writes each playlist of the disc as a <movie> of the nfo, and the disc as a whole as
++  // one without a playlist
++  bool recorded{false};
++  CVideoInfoTag tag;
++  int index{1};
++  for (CInfoScanner::InfoType result{loader->Load(tag, false)};
++       result != CInfoScanner::InfoType::NONE; result = loader->LoadVersion(++index, tag))
++  {
++    const int playlist{loader->GetBlurayPlaylist()};
++    const std::string title{tag.GetAssetInfo().GetTitle()};
++    const VideoAssetType assetType{tag.GetAssetInfo().GetType()};
++    if (result != CInfoScanner::InfoType::FULL || !IsExportedAsset(tag))
++    {
++      tag.Reset();
++      continue;
++    }
++    recorded = true;
++    const std::string_view kind{assetType == VideoAssetType::VERSION ? "version" : "extra"};
++
++    const std::string path{playlist < 0 ? disc : URIUtils::GetBlurayPlaylistPath(disc, playlist)};
++    CFileItem asset{path, false};
++    *asset.GetVideoInfoTag() = tag;
++    asset.GetVideoInfoTag()->m_strFileNameAndPath = path;
++    tag.Reset();
++
++    if (m_database.GetVideoVersionInfo(path).m_assetTypeId != -1)
++    {
++      CLog::LogF(LOGDEBUG, "The {} '{}' ({}) is already in the library", kind, title,
++                 CURL::GetRedacted(path));
++      continue;
++    }
++
++    // Keep the play state only if advancedsettings.xml says so, as for a movie's nfo
++    CVideoInfoTag& assetTag{*asset.GetVideoInfoTag()};
++    if (!advancedSettings->m_bVideoLibraryImportWatchedState)
++      assetTag.ResetPlayCount();
++    if (!advancedSettings->m_bVideoLibraryImportResumePoint)
++      assetTag.SetResumePoint(CBookmark());
++    if (!assetTag.HasStreamDetails() && playlist >= 0)
++      CDiscDirectoryHelper::ReadResolvedPlaylist(asset);
++
++    // The art the export wrote beside the disc is an extra's own, the nfo's the movie's. A
++    // version's nfo holds its own, as for one beside the movie.
++    if (assetType == VideoAssetType::EXTRA)
++    {
++      assetTag.m_strPictureURL.Clear();
++      assetTag.m_fanart.Clear();
++    }
++    m_art.GetArtwork(&asset, ADDON::ContentType::MOVIES, false, true, "");
++
++    // An export names the art of each entry of a disc holding several after its playlist. The
++    // flags asking for that are set on a copy, so as not to be stored with the asset.
++    if (playlist >= 0)
++    {
++      CFileItem playlistArt{asset};
++      playlistArt.SetProperty("bluray_playlist", playlist);
++      playlistArt.GetVideoInfoTag()->SetHasVideoVersions(true);
++      m_art.GetArtwork(&playlistArt, ADDON::ContentType::MOVIES, false, true, "");
++      asset.SetArt(playlistArt.GetArt());
++    }
++    ART::Artwork art{asset.GetArt()};
++    std::erase_if(art, [](const auto& image) { return image.second.starts_with("image://video"); });
++    asset.SetArt(art);
++
++    const int idType{m_database.AddOrValidateVideoVersionType(title, assetType)};
++    if (idType < 0 ||
++        !m_database.AddVideoAsset(VideoDbContentType::MOVIES, dbId, idType, assetType, asset))
++    {
++      CLog::LogF(LOGERROR, "Failed to add {} '{}' ({})", kind, title, CURL::GetRedacted(path));
++      continue;
++    }
++
++    CLog::LogF(LOGDEBUG, "Added {} '{}' ({}) from its nfo", kind, title, CURL::GetRedacted(path));
++    if (assetTag.GetResumePoint().IsSet())
++      m_database.AddBookMarkToFile(path, assetTag.GetResumePoint(), CBookmark::RESUME);
++  }
++  return recorded;
++}
++
+ const CFileItem* FindExtraOnAnotherDisc(const CFileItemList& existing, const CFileItem& extra)
+ {
+   const auto letters{[](const std::string& name)
+diff --git a/xbmc/video/VideoInfoScannerExtras.h b/xbmc/video/VideoInfoScannerExtras.h
+index d6b148333056ac58bfcbfe078e8eb002d6ff6b34..0e9ad237a895a27d69ba2a557db40b45eeaf7893 100644
+--- a/xbmc/video/VideoInfoScannerExtras.h
++++ b/xbmc/video/VideoInfoScannerExtras.h
+@@ -94,6 +94,15 @@ private:
+    */
+   bool AddDiscExtras(const std::string& disc, int dbId);
+ 
++  /*!
++   \brief Add the versions and extras an exported nfo of a bluray records, each with its playlist.
++   \param disc path of the disc (index.bdmv or an .iso)
++   \param folder the extras folder holding it, whose scraper reads the nfo
++   \param dbId the movie
++   \return true if the nfo records any of the disc's playlists as versions or extras
++   */
++  bool AddNfoDiscExtras(const std::string& disc, const std::string& folder, int dbId);
++
+   CVideoDatabase& m_database;
+   const CVideoInfoScannerArt& m_art;
+ };
