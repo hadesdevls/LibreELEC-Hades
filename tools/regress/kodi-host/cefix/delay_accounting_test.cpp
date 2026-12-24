@@ -141,8 +141,9 @@ int main()
   // packet whole before it reads the device's delay, and the passthrough codec labels each packet with its own time
   const std::string K = KODI_TREE;
   const std::string ae = Read(K + "/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp");
-  expect(ae.find("        static_cast<double>(m_bufferedSamples) * m_sinkFormat.m_streamInfo.GetDuration() / 1000;") !=
-             std::string::npos,
+  // (3.0: less what a pause that corrects the sync is shorter than a packet, RawBuffered())
+  expect(ae.find("  return static_cast<double>(m_bufferedSamples) * m_sinkFormat.m_streamInfo.GetDuration() / 1000 -\n"
+                 "         std::accumulate(m_rawShort.begin(), m_rawShort.end(), 0.0);") != std::string::npos,
          "ActiveAE.cpp: a passthrough packet on its way to the device is counted as its duration");
   expect(ae.find("          delay += static_cast<float>(m_sinkFormat.m_streamInfo.GetDuration() / 1000.0);") !=
              std::string::npos,
