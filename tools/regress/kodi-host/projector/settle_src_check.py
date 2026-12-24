@@ -32,7 +32,8 @@ test = body(pc, 'std::string CProjectorControl::RunTest(')
 check(bool(tick) and bool(send) and bool(failed) and bool(test), 'Tick(), Send(), Failed() and RunTest() found')
 check(re.search(r'm_signal\.Update\(now, kind, fed\.mode\)', tick) is not None,
       'Tick() gives the signal follower the mode of the output')
-check(re.search(r'now >= m_retryAt && now >= m_talkAfter\)\s*\n\s*Send\(', tick) is not None,
+check(re.search(r'now >= m_retryAt\)\s*\n\s*\{[^{}]*EndTalk\(\);\s*\n\s*if \(now >= m_talkAfter\)\s*\n\s*Send\(', tick) is not None and
+      tick.count('Send(') == 1,
       'Tick() sends nothing before the gap after the last talk')
 check('const TalkEnd end(*this);' in send and 'const TalkEnd end(*this);' in test,
       'Send() and the test of the connection set the gap when their talk ends')

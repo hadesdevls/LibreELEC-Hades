@@ -63,11 +63,13 @@ for at in calls:
         continue
     # (the English of a word of the player information is its fallback only)
     rest = re.sub(r'Word\(\d+,\s*"(?:[^"\\]|\\.)*"\)', 'Word()', arg)
-    texts = re.findall(r'"(?:[^"\\]|\\.)*"', rest)
+    # (": " between two of them is no text)
+    texts = [x for x in re.findall(r'"(?:[^"\\]|\\.)*"', rest) if re.search(r'[A-Za-z]', x)]
     check(not texts, f'line {line}: the notice has no English text of its own'
                      f'{": " + ", ".join(texts) if texts else ""}')
     ids = [int(x) for x in re.findall(r'Text\((\d+)\)', arg)]
-    check(all(62700 <= i <= 62769 for i in ids), f'line {line}: its strings are strings of the control ({ids})')
+    check(all(62700 <= i <= 62769 or 66358 <= i <= 66427 for i in ids),
+          f'line {line}: its strings are strings of the control ({ids})')
 
 
 # Hades: the thread of the control sleeps while it is off, and the test of the connection can be cancelled and is
@@ -89,12 +91,13 @@ def body(text, signature):
 
 
 process = body(src, 'void CProjectorControl::Process(')
-check(re.search(r'ControlWaitMs\(!m_configRead \|\| m_config\.Active\(\)\); ms < 0\)\s*m_wake\.Wait\(\);', process),
+check(re.search(r'int ms = ControlWaitMs\(!m_configRead \|\| m_config\.Active\(\) \|\| m_testAsked != 0\);', process) and
+      re.search(r'if \(ms < 0\)\s*m_wake\.Wait\(\);', process),
       'while the control is off its thread waits until it is woken (ControlWaitMs(), m_wake.Wait())')
 # (Hades 1.2.3: ... and it runs, with no projector, while the player controls are always kept in a band)
 hdr = (pathlib.Path(sys.argv[1]) / 'xbmc/network/ProjectorControl.h').read_text(encoding='utf-8')
 check(re.search(r'return brand != Brand::NONE \|\| osd == static_cast<int>\(OsdSafe::ALWAYS\);', hdr) and
-      'CSettings::SETTING_VIDEOSCREEN_HADESPROJECTOROSD});' in src,
+      re.search(r'RegisterCallback\([^;]*CSettings::SETTING_VIDEOSCREEN_HADESPROJECTOROSD,', src),
       'the thread runs with no projector where the player controls are always kept in a band, and that setting wakes it')
 changed = body(src, 'void CProjectorControl::OnSettingChanged(')
 check(changed.rstrip('}').rstrip().endswith('m_wake.Set();') and 'SETTING_VIDEOSCREEN_HADESPROJECTOR,' in src,
@@ -110,8 +113,9 @@ check('m_testAsked.compare_exchange_strong(asked, 0)' in action and re.search(r'
 check('if (m_testDoneNumber == number)' in action, 'the answer of a test given up is never shown for the next one')
 check('MakeSession(config, &m_testStop)' in body(src, 'std::string CProjectorControl::RunTest('),
       'the talk of the test stops when it is given up')
-check(re.search(r'm_bStop = true;\s*m_testStop = true;', body(src, 'CProjectorControl::~CProjectorControl(')),
-      'a test that runs while Kodi stops is stopped')
+check(re.search(r'm_bStop = true;\s*m_stopTalk = true;\s*m_testStop = true;\s*m_wake\.Set\(\);\s*StopThread\(true\);',
+                body(src, 'CProjectorControl::~CProjectorControl(')),
+      'a talk or a test that runs while Kodi stops is stopped')
 # every string of the control, in the core and in Estuary, translated
 tree = pathlib.Path(sys.argv[1])
 core = (tree / 'addons/resource.language.en_gb/resources/strings.po').read_text(encoding='utf-8')
@@ -125,13 +129,22 @@ def entry(t, i):
 
 
 ids = sorted({int(x) for x in re.findall(r'\bText\((\d+)\)', src)})
+# (3.0: those from 66358 are in the core alone, translated by the files that Hades lays over those of Kodi)
+overlays = {l: (tree / f'system/language-overlay/resource.language.{l}/strings.po').read_text(encoding='utf-8')
+            for l in ('es_es', 'es_ar', 'es_mx')}
 bad = []
 for i in ids:
     c = entry(core, i)
+    if i >= 66358:
+        bad += [f'{i}/{l}' for l, t in overlays.items() if not c or not entry(t, i) or entry(t, i)[0] != c[0] or not entry(t, i)[1]]
+        continue
     for l, t in langs.items():
         e = entry(t, 54700 + i - 62700)
         if not c or not e or e[0] != c[0] or (l != 'en_gb' and not e[1]):
             bad.append(f'{i}/{l}')
+dialog = (tree / 'xbmc/network/ProjectorDialog.cpp').read_text(encoding='utf-8')
+bad += [f'{i}/{l}' for i in range(66358, 66428) for l, t in overlays.items()
+        if not entry(core, i) or not entry(t, i) or entry(t, i)[0] != entry(core, i)[0] or not entry(t, i)[1]]
 check(ids and not bad, f'the {len(ids)} strings of the control are in the core and in Estuary, translated'
                        f'{": not " + ", ".join(bad) if bad else ""}')
 # ... and the words of the player information that it uses (Word(): Estuary's alone), translated
@@ -237,6 +250,39 @@ check(all('<condition setting="videoscreen.hadesprojector" operator="is">1</cond
                     'videoscreen.hadesprojectoranamorphicwidest')), 'the anamorphic modes are shown for JVC only')
 check('<dependency type' not in setting('videoscreen.hadesprojectorosd'),
       'the player controls inside a scope picture is shown with no projector chosen too (always, by hand)')
+# ---- 3.0: the projector's own controls, and the projector with the PC
+app = (tree / 'xbmc/application/ApplicationMessageHandling.cpp').read_text(encoding='utf-8')
+for msg, does in (('POWERDOWN', 'if (m_app.SetExitCode(EXITCODE_POWERDOWN))'), ('HIBERNATE', 'CServiceBroker::GetPowerManager().Hibernate();'),
+                  ('SUSPEND', 'CServiceBroker::GetPowerManager().Suspend();')):
+    check(re.search(r'case TMSG_%s:\s*(?://[^\n]*\n\s*)?if \(PROJECTOR::HoldPower\(TMSG_%s\)\)\s*break;\s*%s' % (msg, msg, re.escape(does)), app),
+          f'{msg.lower()}: the projector is told first')
+check(re.search(r'case TMSG_RESET:\s*PROJECTOR::PcRestarts\(\);\s*if \(m_app\.SetExitCode\(EXITCODE_REBOOT\)\)', app),
+      'a restart is no going off')
+power = (tree / 'xbmc/powermanagement/PowerManager.cpp').read_text(encoding='utf-8')
+wake = body(power, 'void CPowerManager::OnWake(')
+check(0 <= wake.find('WaitForNet()') < wake.find('PROJECTOR::PcWoke();'), 'the projector is turned on once the network is back')
+for sid, default in (('poweron', 'false'), ('poweroff', 'false'), ('hours', 'false'), ('hourslimit', '0')):
+    check(f'<default>{default}</default>' in setting('videoscreen.hadesprojector' + sid),
+          f'videoscreen.hadesprojector{sid}: default {default}: nothing is sent that nobody chose')
+check(re.search(r'<default></default>|<default/>|<default />', setting('videoscreen.hadesprojectorkinds')) and
+      '<level>4</level>' in setting('videoscreen.hadesprojectorkinds'),
+      'videoscreen.hadesprojectorkinds: nothing by default, and never shown as it is written')
+display = (tree / 'xbmc/settings/DisplaySettings.cpp').read_text(encoding='utf-8')
+where = (tree / 'xbmc/settings/Settings.h').read_text(encoding='utf-8')
+own = re.findall(r'SETTING_VIDEOSCREEN_HADESPROJECTOR(?:CONTROLS|KINDS|POWERON|POWEROFF|HOURS|HOURSLIMIT)\s*=\s*"([^"]+)"', where)
+check(len(own) == 6 and all(f'"{n}"' in display for n in own),
+      f'each of them is among those that a reset of the picture settings knows ({len(own)})')
+# the question at the TV when a projector that is of somebody else would be turned off: no answer is no
+ask = body(src, 'void CProjectorControl::AskAtTheTv(')
+check(re.search(r'ASK_SECONDS \* 1000\) ==\s*KODI::MESSAGING::HELPERS::DialogResponse::CHOICE_YES;', ask) and 'm_answer = yes ? 1 : -1;' in ask,
+      'turned off only by a yes')
+# a list marks the value that something has, and never the row where it begins again
+marks = re.findall(r'= Choose\(((?:[^()]|\([^()]*\))*), (true|false)\)', dialog)
+check(len(marks) == 6 and all((m == 'true') == ('list' not in a and 'memories' not in a) for a, m in marks) and
+      'if (selected >= 0 && value)\n    dialog->SetSelected(selected);\n  else\n    dialog->SetFocusedRow(selected);' in dialog,
+      f'only the value of now is marked in a list ({len(marks)})')
+# by hand at the TV: turning it off asks first
+check(re.search(r'ShowYesNoDialogText\([^;]*66412', dialog), 'turning it off by hand asks first')
 print(f'{checks} checks')
 print('PROJECTOR-SRC PASSED' if not fails else f'PROJECTOR-SRC FAILED ({fails})')
 sys.exit(1 if fails else 0)

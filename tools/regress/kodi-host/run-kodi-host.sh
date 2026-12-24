@@ -251,7 +251,13 @@
 #             1.3 (list point 58, a JVC that did not answer now and then): nothing sent until the output has lasted
 #             3 s, its mode too, and a projector that locks onto a new signal asked again quietly
 #             (projector_settle_test.cpp: ProjectorPolicy.h; settle_src_check.py: ProjectorControl.cpp and the window
-#             system)
+#             system); 3.0: what else a projector has and what goes with each kind of film, with the power and the hours
+#             of its light (projector_commands_test.cpp: ProjectorCommands.h, ProjectorPanel.cpp), and the same against
+#             projectors made from the documents of JVC and Epson, that answer late, half, something else or nothing
+#             (projector_panel_test.py driving projector_panel_cli.cpp); and the control itself, with the PC that goes off
+#             and comes back, a film, somebody who looks and the hours (projector_control_test.py driving
+#             projector_control_cli.cpp: ProjectorControl.cpp as it is, over projector_control_stub.py), once more under
+#             ThreadSanitizer
 #   surface   1.3 (list point 89): the window's surface made again while Kodi runs (gbm_surface_test.cpp, with
 #             GBMUtils.cpp, DRMFramebuffer.h and the destroy callback of DRMUtils.cpp, against a GBM and a libdrm of
 #             the test that destroy every buffer with the EGL surface as Mesa and NVIDIA's egl-gbm do): the old
@@ -1550,7 +1556,20 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       projector_policy) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/projector/projector_policy_test.cpp \
                           $X/network/ProjectorFeed.cpp $X/network/ProjectorLink.cpp -o $D/t ;;
       projector_link) $CXX ${WERR:-} -Wshadow $SAN -I $X/network $S/projector/projector_cli.cpp \
-                        $X/network/ProjectorLink.cpp -o $D/cli && cp $S/projector/projector_link_test.py $D/t ;;
+                        $X/network/ProjectorLink.cpp -o $D/cli && cp $S/projector/projector_sims.py $D/ &&
+                        cp $S/projector/projector_link_test.py $D/t ;;
+      projector_commands) $CXX ${WERR:-} -Wshadow $SAN -I $X/network $S/projector/projector_commands_test.cpp \
+                            $X/network/ProjectorPanel.cpp $X/network/ProjectorLink.cpp -o $D/t ;;
+      projector_panel) $CXX ${WERR:-} -Wshadow $SAN -I $X/network $S/projector/projector_panel_cli.cpp \
+                         $X/network/ProjectorPanel.cpp $X/network/ProjectorLink.cpp -o $D/cli &&
+                         cp $S/projector/projector_sims.py $D/ && cp $S/projector/projector_panel_test.py $D/t ;;
+      projector_control|projector_control-tsan)
+        $RG_PY $S/projector/projector_control_stub.py $K $D/stub &&
+        $CXX ${WERR:-} -Wshadow -Wno-unused-parameter \
+          $(case $t in *-tsan) echo -fsanitize=thread -g -O1 ;; *) echo "$SAN" ;; esac) -I $D/stub -I $X/network -I $X \
+          $S/projector/projector_control_cli.cpp $X/network/ProjectorControl.cpp $X/network/ProjectorFeed.cpp \
+          $X/network/ProjectorPanel.cpp $X/network/ProjectorLink.cpp -o $D/cli &&
+          cp $S/projector/projector_sims.py $D/ && cp $S/projector/projector_control_test.py $D/t ;;
       projector_src) cp $S/projector/projector_src_check.py $D/t ;;
       projector_settle) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/projector/projector_settle_test.cpp \
                           $X/network/ProjectorLink.cpp -o $D/t ;;
@@ -1656,7 +1675,8 @@ run() {
     hdr_frame|hdr_tunnel|dv_signal|first_draw) timeout 35 "$D/t" ;;
     limited_range|limited_range-old-rule) env $RG_GPU_ENV timeout 300 $D/t ;;
     settle_src) $RG_PY $D/t $K ;;
-    projector_link) timeout 600 $RG_PY $D/t $D/cli ;;
+    projector_link|projector_panel|projector_control) timeout 600 $RG_PY $D/t $D/cli ;;
+    projector_control-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
@@ -1842,6 +1862,9 @@ pass_re() {
     copy_moved) echo '^COPY-MOVED PASSED$' ;;
     projector_policy) echo '^PROJECTOR-POLICY PASSED$' ;;
     projector_link) echo '^PROJECTOR-LINK PASSED$' ;;
+    projector_commands) echo '^PROJECTOR-COMMANDS PASSED$' ;;
+    projector_panel) echo '^PROJECTOR-PANEL PASSED$' ;;
+    projector_control|projector_control-tsan) echo '^PROJECTOR-CONTROL PASSED$' ;;
     projector_src) echo '^PROJECTOR-SRC PASSED$' ;;
     projector_settle) echo '^PROJECTOR-SETTLE PASSED$' ;;
     settle_src) echo '^SETTLE-SRC PASSED$' ;;
@@ -3343,8 +3366,10 @@ stage_setup() {
 
 # the network control of a projector (xbmc/network/Projector*): its policy, and its protocols against simulators
 stage_projector() {
-  check projector_policy projector_link projector_src projector_settle settle_src
-  mutants projector_policy projector_link projector_src projector_settle settle_src
+  check projector_policy projector_link projector_commands projector_panel projector_control projector_control-tsan \
+    projector_src projector_settle settle_src
+  mutants projector_policy projector_link projector_commands projector_panel projector_control projector_src \
+    projector_settle settle_src
   mutants_clean
 }
 

@@ -5,12 +5,14 @@
 // driven from the command line, against the simulators of projector_link_test.py.
 // usage: projector_cli <jvc|adcp|sdcp|epson> <port> <password|-> [option|op]...
 //   options: hash (JVC: the hashed password first), lens-ms=N, mode-ms=N, answer-ms=N, gap-ms=N
-//   ops:     open, power, model, lens=N, mode=N (decimal), anamorphic=N (Hades 1.2.3), close
+//   ops:     open, power, model, lens=N, mode=N (decimal), anamorphic=N (Hades 1.2.3), on, off,
+//            endby=N (nothing waits beyond N ms from then on), close
 // Every line of the session's log is printed as "LOG <line>", every result as "RESULT <op> <failure> <detail>",
 // and at the end "HASHED yes|no". The SHA-256 here is the test's own (FIPS 180-4), which the simulators check
 // against Python's hashlib: Kodi gives its own (CDigest).
 #include "ProjectorLink.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -154,6 +156,13 @@ int main(int argc, char** argv)
       Say("mode", session.SetPictureMode(std::atoi(a.c_str() + 5)));
     else if (a.rfind("anamorphic=", 0) == 0)
       Say("anamorphic", session.SetAnamorphic(std::atoi(a.c_str() + 11)));
+    else if (a == "on" || a == "off")
+      Say(a.c_str(), session.SetPower(a == "on"));
+    else if (a.rfind("endby=", 0) == 0)
+      session.EndBy(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count() +
+                    std::atoi(a.c_str() + 6));
     else if (a == "close")
       session.Close();
     std::fflush(stdout);

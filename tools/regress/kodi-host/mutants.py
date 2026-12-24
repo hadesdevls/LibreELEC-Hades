@@ -53,6 +53,8 @@ FT = 'xbmc/guilib/GUIFontTTFGLES.cpp'
 TEXTBOX = 'xbmc/guilib/GUITextBox.cpp'
 VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
+PRO, PRN = 'xbmc/network/ProjectorCommands.h', 'xbmc/network/ProjectorPanel.cpp'
+PRT = 'xbmc/network/ProjectorControl.cpp'
 FM = 'xbmc/cores/VideoPlayer/FilmMemory.cpp'
 CROP = 'xbmc/cores/VideoPlayer/ContainerCrop.h'
 LBRK = 'xbmc/guilib/TextLineBreak.h'
@@ -4159,6 +4161,58 @@ MUTANTS = [
         '          <dependency type="visible">\n            <and>\n'
         '              <condition setting="videoscreen.hadesprojector" operator="!is">0</condition>')],
       {'projector_src': 1}),
+    # (3.0) what else a projector has: a command of another, a value that its document does not give, a number past its ends
+    m('projector-light-by-another-command', PRO, [('"PMLP", MODEL::LASER', '"PMLL", MODEL::LASER')], {'projector_commands': 1, 'projector_panel': 7}),
+    m('projector-laser-past-its-end', PRO, [('Form::NUMBER, {}, 109, 219}', 'Form::NUMBER, {}, 109, 255}')],
+      {'projector_commands': 1, 'projector_panel': 2}),
+    m('projector-eshift-of-every-laser', PRO, [('"PMUS", MODEL::OF_2015 | MODEL::NX9 | MODEL::OF_2025',
+                                                '"PMUS", MODEL::OF_2015 | MODEL::NX9 | MODEL::LASER')],
+      {'projector_commands': 1, 'projector_panel': 3}),
+    m('projector-unknown-model-as-any', PRO, [('  return model == MODEL::JVC_OTHER ? (models & MODEL::JVC) == MODEL::JVC : ',
+                                               '  return model == MODEL::JVC_OTHER ? (models & MODEL::JVC) != 0 : ')],
+      {'projector_commands': 3, 'projector_panel': 6}),
+    # ... by hand: what is not in the list goes out, the lens is never locked, more waits than it should, off is on
+    m('projector-any-value-goes', PRN, [('      if (!row || !Takes(*row, m_told.is, ask.value))\n        return Outcome::NOT_THAT;',
+                                         '      if (!row)\n        return Outcome::NOT_THAT;')], {'projector_panel': 5}),
+    m('projector-lens-never-locked', PRN, [('      if (now >= m_lensUntil)\n        return Outcome::LOCKED;\n', '')],
+      {'projector_panel': 3}),
+    m('projector-slider-every-value', PRN, [('a.what == Ask::What::SET && a.item == ask.item; });\n        same',
+                                             'a.what == Ask::What::POWER && a.item == ask.item; });\n        same')],
+      {'projector_panel': 2}),
+    m('projector-off-takes-all', PRN, [('  else if (m_told.power == Power::STANDBY || m_told.power == Power::ERROR)\n',
+                                        '  else if (m_told.power == Power::ERROR)\n')], {'projector_panel': 1}),
+    # ... a projector that says nothing, or says it late: its talk goes on, and it is asked for ever
+    m('projector-late-answer-of-another', PRL,
+      [('  if (result.failure == Failure::NO_ANSWER || result.failure == Failure::PROTOCOL)\n    Close();\n  return result;',
+        '  return result;')], {'projector_panel': 3}),
+    m('projector-silence-asked-for-ever', PRN, [('const bool again = ++m_silences[which] < 2;',
+                                                 'const bool again = ++m_silences[which] < 200;')], {'projector_panel': 1}),
+    m('projector-looked-at-by-nobody', PRN, [('  if (!Watched(now))\n    return false;\n  if (now - m_powerAt',
+                                              '  if (now - m_powerAt')], {'projector_panel': 3}),
+    # ... with each kind of film, and the hours
+    m('projector-kinds-of-the-room', PRN, [('!item || !OfAFilm(*item) || value.empty()', '!item || value.empty()')],
+      {'projector_commands': 1}),
+    m('projector-hours-each-time', PRN, [('  said.hundreds = step;\n', '')], {'projector_commands': 4}),
+    # ... and the control: the projector with the PC, and what it does not take
+    m('projector-off-whoever-turned-it-on', PRT, [('power == Power::ON && (mine || m_answer == 1))', 'power == Power::ON)')],
+      {'projector_control': 4}),
+    m('projector-the-pc-waits-for-the-lens', PRT, [('  m_stopTalk = true;\n  m_goes = message;', '  m_goes = message;')],
+      {'projector_control': 1}),
+    m('projector-on-at-every-start', PRT, [('  if (boot.empty() || boot == m_memory.boot)', '  if (boot.empty())')],
+      {'projector_control': 1}),
+    m('projector-restart-forgotten', PRT, [('  m_memory.mine = m_memory.mine && m_memory.restarts;', '  m_memory.mine = false;')],
+      {'projector_control': 1}),
+    m('projector-refused-each-film', PRT, [('    if (m_refusedExtras.contains(refusal))', '    if (false)')],
+      {'projector_control': 2}),
+    m('projector-the-lens-waits-for-the-rest', PRT, [('        m_extrasLast = true;\n', '')], {'projector_control': 2}),
+    m('projector-one-talk-over-another', PRT,
+      [('    EndTalk();\n    if (now >= m_talkAfter)\n      Send(', '    if (now >= m_talkAfter)\n      Send(')],
+      {'projector_control': 2}),
+    m('projector-nobody-confirmed', PRT, [('         (address.home || config.address == config.confirmed);', '         true;')],
+      {'projector_control': 1}),
+    m('projector-off-by-hand-unasked', 'xbmc/network/ProjectorDialog.cpp', [('CVariant{Text(66411)}, CVariant{Text(66412)}',
+                                                                            'CVariant{Text(66411)}, CVariant{Text(66411)}')],
+      {'projector_src': 1}),
     # (Hades 1.2.3) the menus and SDR in BT.2020 and DCI-P3, each with a picture mode of its own where the user set one
     m('projector-menus-mode-ignored', PRP, [('    return ownMenus ? Signal::MENUS : Signal::SDR;', '    return Signal::SDR;')],
       {'projector_policy': 2}),
@@ -4230,7 +4284,7 @@ MUTANTS = [
     m('projector-settle-no-gap', PRP, [('  return Timeouts{}.gapMs / 1000.0;', '  return 0.0;')],
       {'projector_settle': 1}),
     m('projector-settle-gap-not-waited', 'xbmc/network/ProjectorControl.cpp',
-      [('now >= m_retryAt && now >= m_talkAfter)', 'now >= m_retryAt)')], {'settle_src': 1}),
+      [('    if (now >= m_talkAfter)\n      Send(', '    if (true)\n      Send(')], {'settle_src': 1}),
     m('projector-settle-said-at-once', 'xbmc/network/ProjectorControl.cpp',
       [('  if (QuietRetry(result.failure, settling))', '  if (false)')], {'settle_src': 2}),
     m('projector-settle-mode-not-given', EGLES,
