@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Sat, 14 Nov 2026 17:45:43 +0000
+Subject: [PATCH] [JSON-RPC][VideoLibrary] Keep an item's metadata in
+ Player.GetItem once it has been played (#29766)
+
+From its second play, an item the library does not hold, such as an
+add-on's episode, came back from Player.GetItem with an empty title, no
+type and the wrong paths. Its own description is now kept and only its
+playback state is added.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+(cherry picked from commit 80caf3cf9f824f3b524f71d5c067818d59bcf2d2)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/interfaces/json-rpc/VideoLibrary.cpp     |  60 ++++++-
+ xbmc/interfaces/json-rpc/VideoLibrary.h       |  10 ++
+ .../test/TestVideoLibraryPlaybackState.cpp    | 168 ++++++++++++++++++
+ 3 files changed, 237 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/interfaces/json-rpc/VideoLibrary.cpp b/xbmc/interfaces/json-rpc/VideoLibrary.cpp
+index 072a138fcbe22c793277d33c5a5f4da70c8c9031..88e14c8b0901040b7389ed6172c206f408426c12 100644
+--- a/xbmc/interfaces/json-rpc/VideoLibrary.cpp
++++ b/xbmc/interfaces/json-rpc/VideoLibrary.cpp
+@@ -27,7 +27,10 @@
+ #include "video/VideoDbUrl.h"
+ #include "video/VideoLibraryQueue.h"
+ 
++#include <algorithm>
+ #include <memory>
++#include <string>
++#include <vector>
+ 
+ using namespace JSONRPC;
+ 
+@@ -1143,6 +1146,44 @@ std::optional<CVideoLibrary::PlaybackUpdate> CVideoLibrary::EpisodePlaybackUpdat
+   return PlaybackUpdate{count, updateLastplayed ? show.m_lastPlayed : episode.m_lastPlayed};
+ }
+ 
++void CVideoLibrary::ApplyPlaybackState(const CVideoInfoTag& fileDetails, CVideoInfoTag& details)
++{
++  details.m_iFileId = fileDetails.m_iFileId;
++  details.SetPlayCount(std::max(details.GetPlayCount(), fileDetails.GetPlayCount()));
++  if (fileDetails.m_lastPlayed.IsValid() &&
++      (!details.m_lastPlayed.IsValid() || details.m_lastPlayed < fileDetails.m_lastPlayed))
++    details.m_lastPlayed = fileDetails.m_lastPlayed;
++  if (!details.m_dateAdded.IsValid())
++    details.m_dateAdded = fileDetails.m_dateAdded;
++  if (!details.GetResumePoint().IsSet())
++    details.SetResumePoint(fileDetails.GetResumePoint());
++  if (!details.m_streamDetails.HasItems())
++    details.m_streamDetails = fileDetails.m_streamDetails;
++}
++
++bool CVideoLibrary::GetTvShowOfFolder(CVideoDatabase& videodatabase,
++                                      const std::string& path,
++                                      CVideoInfoTag& details,
++                                      CFileItem* item)
++{
++  const int idShow{videodatabase.GetTvShowId(path)};
++  if (idShow < 0)
++    return false;
++
++  std::vector<std::string> folders;
++  if (!videodatabase.GetPathsLinkedToTvShow(idShow, folders) ||
++      std::ranges::none_of(folders, [&path](const std::string& folder)
++                           { return URIUtils::PathEquals(folder, path, true); }))
++    return false;
++
++  if (!videodatabase.GetTvShowInfo(path, details, idShow, item))
++    return false;
++
++  // A show's details carry only the first of its folders
++  details.m_strPath = path;
++  return true;
++}
++
+ bool CVideoLibrary::FillFileItem(
+     const std::string& strFilename,
+     std::shared_ptr<CFileItem>& item,
+@@ -1155,13 +1196,30 @@ bool CVideoLibrary::FillFileItem(
+   bool filled = false;
+   if (videodatabase.Open())
+   {
++    // Only a library row describes the item; the files table knows anything ever played.
++    // A tv show is keyed on its folder, so it is only asked about for a folder entry.
+     CVideoInfoTag details;
+-    if (videodatabase.LoadVideoInfo(strFilename, details))
++    if (videodatabase.GetMovieInfo(strFilename, details) ||
++        videodatabase.GetEpisodeInfo(strFilename, details) ||
++        videodatabase.GetMusicVideoInfo(strFilename, details) ||
++        (item->IsFolder() && GetTvShowOfFolder(videodatabase, strFilename, details, item.get())))
+     {
+       item->SetFromVideoInfoTag(details);
+       item->SetDynPath(strFilename);
+       filled = true;
+     }
++    else
++    {
++      // Not a library item: add the files table's playback state to what the entry already says.
++      CVideoInfoTag fileDetails;
++      if (videodatabase.GetFileInfo(strFilename, fileDetails))
++      {
++        ApplyPlaybackState(fileDetails, *item->GetVideoInfoTag());
++        if (item->GetPath().empty())
++          item->SetPath(strFilename);
++        filled = true;
++      }
++    }
+   }
+ 
+   if (item->GetLabel().empty())
+diff --git a/xbmc/interfaces/json-rpc/VideoLibrary.h b/xbmc/interfaces/json-rpc/VideoLibrary.h
+index d6c902a8671f89d0a789d7d4aa5e331af77e3cc1..0a6b566448b0b0949bd8f40e783b939f5b73d2d4 100644
+--- a/xbmc/interfaces/json-rpc/VideoLibrary.h
++++ b/xbmc/interfaces/json-rpc/VideoLibrary.h
+@@ -94,6 +94,16 @@ namespace JSONRPC
+     static int GetDetailsFromJsonParameters(const CVariant& parameterObject);
+ 
+   protected:
++    //! Adds the files table's playback state to an item that already says what it is.
++    static void ApplyPlaybackState(const CVideoInfoTag& fileDetails, CVideoInfoTag& details);
++
++    //! Describes a folder as the TV show it is one of the folders of. A folder beneath a
++    //! show's own resolves to the show as well, and is left as it is.
++    static bool GetTvShowOfFolder(CVideoDatabase& videodatabase,
++                                  const std::string& path,
++                                  CVideoInfoTag& details,
++                                  CFileItem* item);
++
+     struct PlaybackUpdate
+     {
+       int playCount;
+diff --git a/xbmc/interfaces/json-rpc/test/TestVideoLibraryPlaybackState.cpp b/xbmc/interfaces/json-rpc/test/TestVideoLibraryPlaybackState.cpp
+index 08fbfa5580af52fc47d508e991e8eb201b50804d..962c9c3c3cdd762d1ba84746bea172db04be7589 100644
+--- a/xbmc/interfaces/json-rpc/test/TestVideoLibraryPlaybackState.cpp
++++ b/xbmc/interfaces/json-rpc/test/TestVideoLibraryPlaybackState.cpp
+@@ -6,7 +6,13 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "FileItem.h"
++#include "XBDateTime.h"
++#include "dbwrappers/test/DatabaseTestUtils.h"
++#include "filesystem/File.h"
+ #include "interfaces/json-rpc/VideoLibrary.h"
++#include "utils/StringUtils.h"
++#include "video/VideoDatabase.h"
+ #include "video/VideoInfoTag.h"
+ 
+ #include <gtest/gtest.h>
+@@ -18,9 +24,159 @@ namespace
+ class CTestVideoLibrary : public CVideoLibrary
+ {
+ public:
++  using CVideoLibrary::ApplyPlaybackState;
+   using CVideoLibrary::EpisodePlaybackUpdate;
++  using CVideoLibrary::GetTvShowOfFolder;
+ };
+ 
++//! \brief A tag as CVideoDatabase::GetFileInfo fills it: bookkeeping, not what the item is
++CVideoInfoTag FileRow()
++{
++  CVideoInfoTag fileDetails;
++  fileDetails.m_iFileId = 42;
++  fileDetails.m_strPath = "plugin://plugin.video.example/";
++  fileDetails.m_strFileNameAndPath = "plugin://plugin.video.example/?play=1";
++  fileDetails.SetPlayCount(3);
++  fileDetails.m_lastPlayed.SetFromDBDateTime("2026-08-10 21:49:28");
++  fileDetails.m_dateAdded.SetFromDBDateTime("2026-08-01 10:00:00");
++  fileDetails.SetResumePoint(120.0, 1800.0, "");
++  return fileDetails;
++}
++
++/*! \brief A tag as an add-on's ListItem supplies it: a description, with no playback history. */
++CVideoInfoTag PluginDescription()
++{
++  CVideoInfoTag details;
++  details.m_type = "episode";
++  details.m_strTitle = "Extraterrestrial Girl";
++  details.m_strShowTitle = "Planetes";
++  details.m_iSeason = 1;
++  details.m_iEpisode = 7;
++  details.m_strFileNameAndPath = "http://stream.example/real-stream.mkv";
++  return details;
++}
++} // unnamed namespace
++
++TEST(TestVideoLibraryPlaybackState, KeepsTheDescriptionItIsAppliedTo)
++{
++  CVideoInfoTag details = PluginDescription();
++  CTestVideoLibrary::ApplyPlaybackState(FileRow(), details);
++
++  EXPECT_EQ("episode", details.m_type);
++  EXPECT_EQ("Extraterrestrial Girl", details.m_strTitle);
++  EXPECT_EQ("Planetes", details.m_strShowTitle);
++  EXPECT_EQ(1, details.m_iSeason);
++  EXPECT_EQ(7, details.m_iEpisode);
++}
++
++TEST(TestVideoLibraryPlaybackState, AddsTheStateTheFileRowCarries)
++{
++  CVideoInfoTag details = PluginDescription();
++  CTestVideoLibrary::ApplyPlaybackState(FileRow(), details);
++
++  EXPECT_EQ(42, details.m_iFileId);
++  EXPECT_EQ(3, details.GetPlayCount());
++  EXPECT_EQ("2026-08-10 21:49:28", details.m_lastPlayed.GetAsDBDateTime());
++  EXPECT_EQ("2026-08-01 10:00:00", details.m_dateAdded.GetAsDBDateTime());
++  EXPECT_TRUE(details.GetResumePoint().IsSet());
++  EXPECT_EQ(120.0, details.GetResumePoint().timeInSeconds);
++}
++
++TEST(TestVideoLibraryPlaybackState, LeavesThePathsAlone)
++{
++  // The row's paths are the plugin URL it is keyed on, not the file that plays.
++  CVideoInfoTag details = PluginDescription();
++  CTestVideoLibrary::ApplyPlaybackState(FileRow(), details);
++
++  EXPECT_EQ("http://stream.example/real-stream.mkv", details.m_strFileNameAndPath);
++  EXPECT_TRUE(details.m_strPath.empty());
++}
++
++TEST(TestVideoLibraryPlaybackState, DoesNotDowngradeStateTheItemAlreadyHas)
++{
++  CVideoInfoTag details = PluginDescription();
++  details.SetPlayCount(9);
++  details.m_lastPlayed.SetFromDBDateTime("2026-08-10 23:00:00");
++  details.SetResumePoint(600.0, 1800.0, "");
++
++  CTestVideoLibrary::ApplyPlaybackState(FileRow(), details);
++
++  EXPECT_EQ(9, details.GetPlayCount());
++  EXPECT_EQ("2026-08-10 23:00:00", details.m_lastPlayed.GetAsDBDateTime());
++  EXPECT_EQ(600.0, details.GetResumePoint().timeInSeconds);
++}
++
++TEST(TestVideoLibraryPlaybackState, TakesALaterLastPlayedThanTheItemHas)
++{
++  CVideoInfoTag details = PluginDescription();
++  details.m_lastPlayed.SetFromDBDateTime("2026-08-01 09:00:00");
++
++  CTestVideoLibrary::ApplyPlaybackState(FileRow(), details);
++
++  EXPECT_EQ("2026-08-10 21:49:28", details.m_lastPlayed.GetAsDBDateTime());
++}
++
++TEST(TestVideoLibraryTvShowFolder, AFolderBeneathAShowIsNotDescribedAsTheShow)
++{
++  const std::string name{"TestVideoLibraryTvShowFolder"};
++  CVideoDatabase db;
++  ASSERT_EQ(CDatabase::ConnectionState::STATE_CONNECTED,
++            db.Connect(name, TestDatabaseSettings(), true));
++
++  const std::string showFolder{"/tv/Planetes/"};
++  const std::string seasonFolder{"/tv/Planetes/Season 1/"};
++  const int idShowPath{db.AddPath(showFolder)};
++  ASSERT_GE(idShowPath, 0);
++  ASSERT_GE(db.AddPath(seasonFolder), 0);
++  ASSERT_TRUE(db.ExecuteQuery("INSERT INTO tvshow (idShow, c00) VALUES (1, 'Planetes')"));
++  ASSERT_TRUE(db.ExecuteQuery(StringUtils::Format(
++      "INSERT INTO tvshowlinkpath (idShow, idPath) VALUES (1, {})", idShowPath)));
++
++  CVideoInfoTag show;
++  CFileItem showItem;
++  EXPECT_TRUE(CTestVideoLibrary::GetTvShowOfFolder(db, showFolder, show, &showItem));
++  EXPECT_EQ("Planetes", show.m_strTitle);
++
++  CVideoInfoTag season;
++  CFileItem seasonItem;
++  EXPECT_FALSE(CTestVideoLibrary::GetTvShowOfFolder(db, seasonFolder, season, &seasonItem));
++  EXPECT_TRUE(season.m_strTitle.empty());
++
++  db.Close();
++  XFILE::CFile::Delete(TestDatabaseSettings().host + name + ".db");
++}
++
++TEST(TestVideoLibraryTvShowFolder, AShowInTwoFoldersIsDescribedAtTheFolderAskedAbout)
++{
++  const std::string name{"TestVideoLibraryTvShowTwoFolders"};
++  CVideoDatabase db;
++  ASSERT_EQ(CDatabase::ConnectionState::STATE_CONNECTED,
++            db.Connect(name, TestDatabaseSettings(), true));
++
++  const std::string firstFolder{"/tv1/Planetes/"};
++  const std::string secondFolder{"/tv2/Planetes/"};
++  const int idFirstPath{db.AddPath(firstFolder)};
++  const int idSecondPath{db.AddPath(secondFolder)};
++  ASSERT_GE(idFirstPath, 0);
++  ASSERT_GT(idSecondPath, idFirstPath);
++  ASSERT_TRUE(db.ExecuteQuery("INSERT INTO tvshow (idShow, c00) VALUES (1, 'Planetes')"));
++  ASSERT_TRUE(db.ExecuteQuery(StringUtils::Format(
++      "INSERT INTO tvshowlinkpath (idShow, idPath) VALUES (1, {})", idFirstPath)));
++  ASSERT_TRUE(db.ExecuteQuery(StringUtils::Format(
++      "INSERT INTO tvshowlinkpath (idShow, idPath) VALUES (1, {})", idSecondPath)));
++
++  CVideoInfoTag show;
++  CFileItem showItem;
++  EXPECT_TRUE(CTestVideoLibrary::GetTvShowOfFolder(db, secondFolder, show, &showItem));
++  EXPECT_EQ("Planetes", show.m_strTitle);
++  EXPECT_EQ(secondFolder, show.GetPath());
++
++  db.Close();
++  XFILE::CFile::Delete(TestDatabaseSettings().host + name + ".db");
++}
++
++namespace
++{
+ CVideoInfoTag Show(int playCount, const char* lastPlayed)
+ {
+   CVideoInfoTag show;
+@@ -73,3 +229,15 @@ TEST(TestVideoLibraryEpisodePlaybackUpdate, ALastPlayedUpdateAppliesTheShowsTime
+   EXPECT_EQ(2, update->playCount);
+   EXPECT_EQ("2026-09-02 20:00:00", update->lastPlayed.GetAsDBDateTime());
+ }
++
++TEST(TestVideoLibraryPlaybackState, FillsAnItemThatSaysNothingAboutItself)
++{
++  // Files.GetFileDetails on a file no add-on described: the row is all there is, and it must
++  // still come through.
++  CVideoInfoTag details;
++  CTestVideoLibrary::ApplyPlaybackState(FileRow(), details);
++
++  EXPECT_EQ(42, details.m_iFileId);
++  EXPECT_EQ(3, details.GetPlayCount());
++  EXPECT_TRUE(details.GetResumePoint().IsSet());
++}
