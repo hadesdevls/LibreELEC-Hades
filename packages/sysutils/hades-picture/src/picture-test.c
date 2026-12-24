@@ -4,7 +4,7 @@
 /*
  * The test of picture.c on the build host (tools/regress/boot, stage picture): not part of the image.
  *
- *   picture-test <splash folder> <theme folder of GRUB> <notice folder> <empty folder>
+ *   picture-test <splash folder> <theme folder of GRUB> <empty folder>
  *
  * Built with ply-image.c of plymouth-lite with the patches of its recipe (PLY_IMAGE_C, its main() renamed), so that
  * the pictures that picture_draw() makes are compared, pixel by pixel, with those that ply-image itself makes, on
@@ -112,20 +112,19 @@ int main(int argc, char **argv)
 					  { 1680, 1050 }, { 7680, 4320 } };
 	char path[600], err[600], what[256], dir[600];
 	struct picture p, q;
-	const char *splash, *theme, *notice, *tmp;
+	const char *splash, *theme, *tmp;
 	long nw, nh, left, top, d;
-	unsigned i, j;
+	unsigned i;
 	int sw, sh;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	if (argc != 5) {
-		fprintf(stderr, "usage: %s <splash folder> <theme folder of GRUB> <notice folder> <empty folder>\n", argv[0]);
+	if (argc != 4) {
+		fprintf(stderr, "usage: %s <splash folder> <theme folder of GRUB> <empty folder>\n", argv[0]);
 		return 2;
 	}
 	splash = argv[1];
 	theme = argv[2];
-	notice = argv[3];
-	tmp = argv[4];
+	tmp = argv[3];
 	snprintf(dir, sizeof(dir), "%s/splash/splash", splash);
 
 	/* where a picture goes: the numbers of plymouth-lite-9000 */
@@ -188,7 +187,7 @@ int main(int argc, char **argv)
 		snprintf(path, sizeof(path), "%s/%dx%d/boot.png", theme, sw, sh);
 		if (picture_load(path, &q, err, sizeof(err)))
 			continue;
-		check(!picture_make(dir, NULL, NULL, sh, &p, what, sizeof(what), err, sizeof(err)), "the picture for %d lines: %s",
+		check(!picture_make(dir, sh, &p, what, sizeof(what), err, sizeof(err)), "the picture for %d lines: %s",
 		      sh, what);
 		ours = screen(sw, sh);
 		picture_draw(&p, PICTURE_FIT, (uint8_t *)ours, sw, sh, (size_t)sw * 4, 0);
@@ -199,118 +198,6 @@ int main(int argc, char **argv)
 		free(ours);
 		picture_free(&p);
 		picture_free(&q);
-	}
-
-	/* a card is laid over the bottom of the picture of its height, and only there */
-	for (i = 0; i < sizeof(heights) / sizeof(heights[0]); i++) {
-		const char *names[] = { "display", "failed-off", "failed-on" };
-
-		for (j = 0; j < 3; j++) {
-			char card[600];
-			struct picture s, c;
-			long y, diff = 0, x;
-
-			snprintf(card, sizeof(card), "%s/%s", notice, names[j]);
-			if (picture_make(dir, card, NULL, heights[i], &p, what, sizeof(what), err, sizeof(err))) {
-				check(0, "%s on %d lines: %s", names[j], heights[i], err);
-				continue;
-			}
-			snprintf(path, sizeof(path), "%s/splash/splash-%d.png", splash, heights[i]);
-			picture_load(path, &s, err, sizeof(err));
-			snprintf(path, sizeof(path), "%s-%d.png", card, heights[i]);
-			picture_load(path, &c, err, sizeof(err));
-			for (y = 0; y < p.h; y++)
-				for (x = 0; x < p.w; x++) {
-					uint32_t want = y < p.h - c.h ? s.px[y * s.w + x] : c.px[(y - (p.h - c.h)) * c.w + x];
-
-					if (p.px[y * p.w + x] != want)
-						diff++;
-				}
-			/* the splash screen is black where the card goes: the card is all that changes */
-			for (y = p.h - c.h; y < p.h; y++)
-				for (x = 0; x < s.w; x++)
-					if (s.px[y * s.w + x])
-						diff++;
-			check(diff == 0 && c.w == s.w && c.h < s.h / 3, "%s on %d lines (%s): %ld pixels not as they must be",
-			      names[j], heights[i], what, diff);
-			picture_free(&p);
-			picture_free(&s);
-			picture_free(&c);
-		}
-	}
-	snprintf(path, sizeof(path), "%s/wrong-1080.png", tmp);
-	write_png(path, 1000, 100, 0xffffffff, 0);
-	snprintf(path, sizeof(path), "%s/wrong", tmp);
-	check(picture_make(dir, path, NULL, 1080, &p, what, sizeof(what), err, sizeof(err)) == -1 && strstr(err, "is not a card"),
-	      "a card of another width is refused: %s", err);
-
-	/* the version of the system on the card of the notice that Kodi could not start, at every height: only the line
-	 * that the card has for it changes, every character is written; the one of 1080 lines goes to <empty folder> for
-	 * the check against the typeface itself (tools/regress/boot/version_check.py) */
-	for (i = 0; i < sizeof(heights) / sizeof(heights[0]); i++) {
-		static const char v[] = "LibreELEC (Hades 1.1): devel-20261118180313-3ea7eec";
-		char card[600], want[64];
-		struct picture a = { 0 }, c = { 0 };
-		long changed = 0, y, x, top = -1, bottom = -1, outside = 0, strip;
-
-		snprintf(card, sizeof(card), "%s/failed-off", notice);
-		if (picture_make(dir, card, NULL, heights[i], &a, what, sizeof(what), err, sizeof(err)) ||
-		    picture_make(dir, card, v, heights[i], &p, what, sizeof(what), err, sizeof(err))) {
-			check(0, "the version on %d lines: %s", heights[i], err);
-			continue;
-		}
-		snprintf(path, sizeof(path), "%s-%d.png", card, heights[i]);
-		picture_load(path, &c, err, sizeof(err));
-		strip = p.h - c.h;
-		for (y = 0; y < p.h; y++)
-			for (x = 0; x < p.w; x++)
-				if (p.px[y * p.w + x] != a.px[y * p.w + x]) {
-					changed++;
-					if (top < 0)
-						top = y;
-					bottom = y;
-					if (y < strip)
-						outside++;
-				}
-		snprintf(want, sizeof(want), "%zu of %zu characters", strlen(v), strlen(v));
-		check(strstr(what, want) && changed > 100 && outside == 0 && bottom - top < 40 * heights[i] / 1080 + 4,
-		      "the version on %d lines (%s): %ld pixels in rows %ld to %ld, %ld outside the card", heights[i], what,
-		      changed, top, bottom, outside);
-		if (heights[i] == 1080) {
-			uint8_t *rgb = malloc((size_t)p.w * p.h * 3);
-			png_image img;
-			long k;
-
-			for (k = 0; k < (long)p.w * p.h; k++) {
-				rgb[k * 3] = p.px[k] >> 16;
-				rgb[k * 3 + 1] = p.px[k] >> 8;
-				rgb[k * 3 + 2] = p.px[k];
-			}
-			memset(&img, 0, sizeof(img));
-			img.version = PNG_IMAGE_VERSION;
-			img.width = (png_uint_32)p.w;
-			img.height = (png_uint_32)p.h;
-			img.format = PNG_FORMAT_RGB;
-			snprintf(path, sizeof(path), "%s/version-1080.png", tmp);
-			check(png_image_write_to_file(&img, path, 0, rgb, 0, NULL) != 0, "the card with the version: %s", path);
-			free(rgb);
-		}
-		picture_free(&a);
-		picture_free(&c);
-		picture_free(&p);
-	}
-	{
-		char card[600];
-
-		snprintf(card, sizeof(card), "%s/failed-on", notice);
-		check(!picture_make(dir, card, "a\x01\xc3\xa9" "b", 1080, &p, what, sizeof(what), err, sizeof(err)) &&
-		      strstr(what, "5 of 5 characters"), "a byte that is not printable ASCII is written as a question mark: %s",
-		      what);
-		picture_free(&p);
-		snprintf(card, sizeof(card), "%s/display", notice);
-		check(picture_make(dir, card, "x", 1080, &p, what, sizeof(what), err, sizeof(err)) == -1 &&
-		      strstr(err, "not on this one"), "a card without the line: no picture (%s)", err);
-		picture_free(&p);
 	}
 
 	/* a picture with transparency, over black */

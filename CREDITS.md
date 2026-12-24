@@ -93,6 +93,7 @@ Patch names such as `kodi-9110` or `linux-9935` are files of the version in whos
 - **Estuary**, Kodi's skin (phil65 and Team Kodi): the player information of Hades is made from its files for every skin, with four of its images.
 - **Jost**, a typeface by indestructible type*: the name of the build in its pictures.
 - **Noto** (the Noto project): nine fonts of Noto Sans, the fallback fonts of Kodi for the scripts that its own fonts do not have, and, since 3.0, Noto Sans Symbols 2, for symbols, as Kodi's `master` takes it.
+- **HarfBuzz** and **GNU FriBidi**: since 3.0, the letters of the screens before the interface, in every script and direction.
 - **Twemoji Mozilla** (Mozilla, with the drawings of Twemoji by Twitter and its contributors): the emoji in color, as Kodi's `master` takes them.
 - **Little CMS** (Marti Maria and contributors): the colors of photos that carry their own profile.
 - **shim and MokManager** (Red Hat and the contributors of shim), as Debian 13 builds and signs them, for the optional start with Secure Boot.

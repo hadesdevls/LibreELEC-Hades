@@ -24,11 +24,12 @@
 #                v1.0), which leaves out NVIDIA only, must fail its 3 checks
 #   picture      the pictures of hades-picture (packages/sysutils/hades-picture/src/picture.c, picture-test.c), built
 #                with the toolchain of the build folder together with ply-image.c of its plymouth-lite: each picture
-#                on screens of 17 sizes pixel for pixel as ply-image draws it, each boot.png of the theme of GRUB, the
-#                cards of the notices over the splash screens, the version written on the card of "Kodi could not
-#                start" with the letters of notice/font-*, and that line against the typeface itself
-#                (version_check.py); a picture.c that puts the picture one pixel off, and one that spaces the letters
-#                a pixel wider, must fail
+#                on screens of 17 sizes pixel for pixel as ply-image draws it, each boot.png of the theme of GRUB,
+#                and a picture that is not there; a picture.c that puts the picture one pixel off must fail
+#   screens      (3.0) the screens that say what is going on before the interface, and the writing of the boot menu,
+#                drawn for this computer (screens_build.sh, screens_test.py): every screen in every language on four sizes
+#                with no text cut, the progress, the code for a phone read back, every text named and used, and the
+#                pictures of the menu that the tree keeps
 #   termfont     the frame of GRUB's editor of an entry drawn as gfxterm draws it with the terminal's font of every
 #                theme of the boot menu (term_font_test.py: packages/tools/grub/theme/hades, its theme.txt and
 #                fonts/mono-*.pf2): every line glyph fills its cell, the top and bottom lines and the sides straight and
@@ -376,7 +377,7 @@
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
 # folder ($REGRESS_LE_BUILD/install_pkg/busybox-*).
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
-#                                                              scripts netwait notreturned codecs afternvidia nvidiasleep
+#                                                              screens scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
@@ -556,19 +557,16 @@ stage_picture() {
   sr=$B/toolchain/x86_64-libreelec-linux-gnu/sysroot
   ld=$sr/usr/lib/ld-linux-x86-64.so.2
   ply=$(ls -d "$B"/build/plymouth-lite-* 2> /dev/null | sort | tail -n 1)
-  rg_le_tree "$T" packages/sysutils/hades-picture/src distributions/LibreELEC/splash packages/tools/grub/theme/hades \
-    packages/mediacenter/kodi/brand/notice packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf
+  rg_le_tree "$T" packages/sysutils/hades-picture/src distributions/LibreELEC/splash packages/tools/grub/theme/hades
   S=$T/packages/sysutils/hades-picture/src
   if [ ! -x "$cc" ] || [ ! -x "$ld" ] || ! grep -q ply_image_fit "$ply/ply-image.c" 2> /dev/null || [ ! -f "$S/picture.c" ]; then
     rg_item picture FAILED "no toolchain, no plymouth-lite with plymouth-lite-9000 in $B, or no hades-picture at $REGRESS_LE_REF"
     rg_item picture.mutant FAILED "the same"; return 1
   fi
-  # (the mutants: the picture one pixel to the right of where ply-image puts it; the letters a pixel further apart)
+  # (the mutant: the picture one pixel to the right of where ply-image puts it)
   sed 's#\*left = (sw - \*nw) / 2;#*left = (sw - *nw) / 2 + 1;#' "$S/picture.c" > "$RG_W/picture-mutant.c"
-  sed 's#pen += adv\[c\];#pen += adv[c] + 256;#' "$S/picture.c" > "$RG_W/picture-textmutant.c"
   cmp -s "$S/picture.c" "$RG_W/picture-mutant.c" && { rg_item picture.mutant FAILED "the mutant is not made"; return 1; }
-  cmp -s "$S/picture.c" "$RG_W/picture-textmutant.c" && { rg_item picture.version-mutant FAILED "the mutant is not made"; return 1; }
-  for x in picture:"$S/picture.c" mutant:"$RG_W/picture-mutant.c" textmutant:"$RG_W/picture-textmutant.c"; do
+  for x in picture:"$S/picture.c" mutant:"$RG_W/picture-mutant.c"; do
     "$cc" -O2 -std=gnu11 -I"$S" -I"$ply" "-DPLY_IMAGE_C=\"$ply/ply-image.c\"" -o "$RG_W/test-${x%%:*}" \
       "$S/picture-test.c" "${x#*:}" "$ply/ply-frame-buffer.c" -lpng16 -lz -lm > "$RG_W/logs/build-${x%%:*}.log" 2>&1 ||
       { rg_item picture FAILED "the test did not build: $(rg_last "$RG_W/logs/build-${x%%:*}.log")"; return 1; }
@@ -576,31 +574,45 @@ stage_picture() {
   rg_fresh "$RG_W/tmp-picture"
   L=$RG_W/logs/picture.log
   rg_log "$L" "$ld" --library-path "$sr/usr/lib" "$RG_W/test-picture" "$T/distributions/LibreELEC" \
-    "$T/packages/tools/grub/theme/hades" "$T/packages/mediacenter/kodi/brand/notice" "$RG_W/tmp-picture"
+    "$T/packages/tools/grub/theme/hades" "$RG_W/tmp-picture"
   v=$(rg_pass "$L" '^picture: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item picture "$(rg_say "$v")" "$(rg_rest "$v")"
-  L=$RG_W/logs/picture-version.log
-  rg_log "$L" $RG_PY "$HERE/version_check.py" "$RG_W/tmp-picture/version-1080.png" \
-    "$T/packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf" "$T/packages/mediacenter/kodi/brand/notice" \
-    "LibreELEC (Hades 1.1): devel-20261118180313-3ea7eec"
-  v=$(rg_pass "$L" '^version-check: PASSED$' '^version-check: FAILED')
-  rg_item picture.version "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a '^the line' "$L" | cut -c1-120)"
-  rg_fresh "$RG_W/tmp-picture"
-  L=$RG_W/logs/picture-textmutant.log
-  rg_log "$L" "$ld" --library-path "$sr/usr/lib" "$RG_W/test-textmutant" "$T/distributions/LibreELEC" \
-    "$T/packages/tools/grub/theme/hades" "$T/packages/mediacenter/kodi/brand/notice" "$RG_W/tmp-picture"
-  L=$RG_W/logs/picture-version-mutant.log
-  rg_log "$L" $RG_PY "$HERE/version_check.py" "$RG_W/tmp-picture/version-1080.png" \
-    "$T/packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf" "$T/packages/mediacenter/kodi/brand/notice" \
-    "LibreELEC (Hades 1.1): devel-20261118180313-3ea7eec"
-  v=$(rg_fails "$L" 1 '^version-check: FAILED')
-  rg_item picture.version-mutant "$(rg_say "$v")" "$(rg_rest "$v") (the letters a pixel further apart)"
   rg_fresh "$RG_W/tmp-picture"
   L=$RG_W/logs/picture-mutant.log
   rg_log "$L" "$ld" --library-path "$sr/usr/lib" "$RG_W/test-mutant" "$T/distributions/LibreELEC" \
-    "$T/packages/tools/grub/theme/hades" "$T/packages/mediacenter/kodi/brand/notice" "$RG_W/tmp-picture"
+    "$T/packages/tools/grub/theme/hades" "$RG_W/tmp-picture"
   v=$(rg_fails "$L" - '^FAIL ')
   rg_item picture.mutant "$(rg_say "$v")" "$(rg_rest "$v") (the picture one pixel off)"
+}
+
+# (3.0) what draws the screens before the interface, made of the tree at REGRESS_LE_REF for this computer (screens_build.sh),
+# into $RG_W/screens: made once for the stages that need it, again when what it is made of changes. The reason that it
+# cannot be made on stdout, and status 1
+SCREENS_OF="packages/sysutils/hades-picture packages/mediacenter/LibreELEC-settings packages/mediacenter/kodi/brand/src packages/mediacenter/kodi/fonts tools/regress/boot/screens_build.sh"
+screens_made() {
+  local key T=$RG_W/le-screens-made O=$RG_W/screens p
+  : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"
+  key=$REGRESS_LE_BUILD$(for p in $SCREENS_OF; do git -C "$REGRESS_LE_GIT" rev-parse "$REGRESS_LE_REF:$p" 2>&1; done; sha256sum < "$HERE/screens_build.sh")
+  [ "$(cat "$O/made" 2> /dev/null)" = "$key" ] && [ -x "$O/screens-test" ] && return 0
+  rg_le_tree "$T" ${SCREENS_OF% *}
+  rg_fresh "$O"; rg_fresh "$T.settings"
+  addon_of_recipe "$T.settings" screens-made > "$O/why" || { sed 's/^REGRESS-ITEM [^|]*| *//' "$O/why"; return 1; }
+  rg_log "$RG_W/logs/screens-build.log" bash "$HERE/screens_build.sh" "$T" "$T.settings" "$REGRESS_LE_BUILD" "$O" ||
+    { echo "what draws the screens did not build: $(rg_last "$RG_W/logs/screens-build.log")"; return 1; }
+  echo "$key" > "$O/made"
+  rg_rm "$T" "$T.settings" "$T.settings.le"
+}
+
+stage_screens() {
+  local L v why T=$RG_W/le-screens
+  why=$(screens_made) || { rg_item screens FAILED "${why:-the build folder}"; return 1; }
+  python3 -I -c 'import PIL' 2> /dev/null || { rg_item screens NOT-RUN "no Pillow in the Python of the host"; return 0; }
+  rg_le_tree "$T" packages/sysutils packages/mediacenter projects/Generic/filesystem packages/tools/grub/theme docs
+  L=$RG_W/logs/screens.log
+  rg_log "$L" python3 -I -B "$HERE/screens_test.py" "$T" "$RG_W/screens/kit" "$RG_W/screens-work" "$RG_W/screens/screens-test"
+  v=$(rg_pass "$L" '^screens: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
+  rg_item screens "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$RG_W/screens-work" "$T"
 }
 
 stage_scripts() {
@@ -2251,4 +2263,4 @@ stage_growstorage() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"

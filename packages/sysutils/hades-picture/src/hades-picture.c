@@ -2,8 +2,8 @@
 // Copyright (C) 2026-present Hades
 
 /*
- * hades-picture: the picture of the start, and the notices that the start of Kodi lays over it, on every display at
- * the size of that display.
+ * hades-picture: the picture of the start, the notices that the start of Kodi lays over it, and the screens before the
+ * interface (an update, the first start, a question), on every display at the size of that display.
  *
  * The console's frame buffer (fbdev) is one picture for all the displays of a graphics card: the kernel makes it as
  * large as the smallest of them (drm_fb_helper.c, __drm_fb_helper_find_sizes()), and every display shows it from its
@@ -21,23 +21,32 @@
  * Where every display that is on shows the console's frame buffer at its full size (one display, or several of one
  * size), the picture goes into that frame buffer as ply-image draws it, and nothing is held.
  *
- *   hades-picture serve                                       the service (hades-picture.service, through its socket)
- *   hades-picture show <fit|stretch> <boot|kodi> <picture> [<card>]   asks the service to show a picture
- *   hades-picture release                                     Kodi starts: the service lets go of the displays (once a
- *                                                             picture that it is drawing is shown: BUSY_FLAG)
- *   hades-picture stop                                        the service gives the displays back to the console
- *   hades-picture fb <fit|stretch> <picture> [<card>]         draws into the console's frame buffer (fb0) and shows it
- *   hades-picture fb black                                    the same, black
- *   hades-picture init <fit|stretch> <picture>                the init of the initramfs: the picture of the start, as
- *                                                             "show", without the service (see init_mode())
- * "show" and "fb" with a card take text=<a line>, last: the line written on the card where it has a place for it (the
- * version of the system on the notice that Kodi could not start: picture_text()).
+ *   hades-picture serve                              the service (hades-picture.service, through its socket)
+ *   hades-picture show <fit|stretch> <boot|kodi> <picture>   asks the service to show a picture
+ *   hades-picture show scene <boot|kodi>             asks the service to show the scene that is on the standard input
+ *   hades-picture release                            Kodi starts: the service lets go of the displays (once a picture
+ *                                                    that it is drawing is shown: BUSY_FLAG)
+ *   hades-picture stop                               the service gives the displays back to the console
+ *   hades-picture fb <fit|stretch> <picture>         draws into the console's frame buffer (fb0) and shows it
+ *   hades-picture fb scene                           the same, with the scene that is on the standard input
+ *   hades-picture fb black                           the same, black
+ *   hades-picture init <fit|stretch> <picture>       the init of the initramfs: the picture of the start, as "show",
+ *                                                    without the service (see init_mode())
+ *   hades-picture init scene                         the same, with the scene that is on the standard input
+ *   hades-picture screen <folder>                    a screen that moves (a progress), for a script: see screen_mode()
+ *   hades-picture screen -                           the same, for a program that asks something: its scenes come
+ *                                                    through the standard input
+ *   hades-picture text                               the console shows its text again (what "screen" does at its end)
+ *   hades-picture menu <language> <theme> <folder> [<systems>]   what the boot menu says, in pictures for GRUB (menu.h)
  *
- * <picture> and <card> name files without their ending (picture.h, picture_choose()). "fit" keeps the proportions of
- * the picture, "stretch" makes it as large as the screen (a picture of the user: oemsplash). "boot" is the picture of
- * the start, which is not drawn once Kodi was started ("release" leaves /run/hades-picture.kodi); "kodi", a notice of
- * the start of Kodi. Each command prints one line that starts with "ok", "none" (no display is on: status 3) or "no"
- * (status 1; 2 where the service did not answer).
+ * A scene is the title, the lines, the cards and the progress of a screen, in the lines of text that screens.h
+ * describes, drawn at the size of each display with the typefaces and the texts of KIT.
+ *
+ * <picture> names files without their ending (picture.h, picture_choose()). "fit" keeps the proportions of the
+ * picture, "stretch" makes it as large as the screen (a picture of the user: oemsplash). "boot" is the picture of the
+ * start, or a scene over it, which is not drawn once Kodi was started ("release" leaves /run/hades-picture.kodi);
+ * "kodi", a notice of the start of Kodi. Each command prints one line that starts with "ok", "none" (no display is on:
+ * status 3) or "no" (status 1; 2 where the service did not answer).
  */
 
 #define _GNU_SOURCE
@@ -59,16 +68,20 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <linux/fb.h>
+#include <linux/kd.h>
 
 #include <drm_fourcc.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "menu.h"
 #include "picture.h"
+#include "screens.h"
 
 #define SOCK_PATH "/run/hades-picture.sock"
 #define HELD_FLAG "/run/hades-picture.held"
@@ -80,15 +93,33 @@
 #define MAX_OUT 16
 #define LINE_MAX_LEN 1024
 #define REPLY_LEN 4096
+#define SCENE_LEN 24576 /* the longest scene */
+#ifndef KIT
+#define KIT "/usr/share/hades-picture"
+#endif
 
 enum { P_FB_ID, P_CRTC_ID, P_SRC_X, P_SRC_Y, P_SRC_W, P_SRC_H, P_CRTC_X, P_CRTC_Y, P_CRTC_W, P_CRTC_H, P_N };
 static const char *const plane_prop_names[P_N] = { "FB_ID",  "CRTC_ID", "SRC_X",  "SRC_Y",  "SRC_W",
 						   "SRC_H",  "CRTC_X",  "CRTC_Y", "CRTC_W", "CRTC_H" };
 
+/* a scene as it is drawn for one display: kept while its progress moves (screen_mode()) */
+struct view {
+	struct canvas c;
+	struct scene sc;
+	struct moving m;
+};
+
 struct buffer {
-	uint32_t fb, handle;
+	uint32_t fb, handle, pitch;
 	void *map;
 	uint64_t size;
+	struct view *view;
+};
+
+/* what is drawn on the displays: a picture (picture.h), a scene (screens.h: its lines), or black */
+struct job {
+	enum picture_mode mode;
+	const char *prefix, *scene;
 };
 
 /* a display that is on: a CRTC with its mode, and the primary plane that shows on it */
@@ -98,6 +129,7 @@ struct output {
 	uint64_t saved[P_N]; /* the plane as it was before this program put a picture on it */
 	int w, h;
 	char name[40];
+	char full[64]; /* with its card, as /sys/class/drm names it (card0-HDMI-A-1): what a scene names a display by */
 	struct buffer buf; /* the picture of this program on it (fb 0: none) */
 };
 
@@ -159,6 +191,71 @@ static void touch(const char *path)
 		close(fd);
 }
 
+/* ---------------------------------------------------------------- scenes */
+
+static struct studio studio;
+
+/* the typefaces and the texts, opened when the first scene is drawn. 0, or -1 with why in err */
+static int studio_ready(char *err, size_t errlen)
+{
+	return studio.type ? 0 : studio_open(&studio, KIT, err, errlen);
+}
+
+static void view_free(struct view *v)
+{
+	if (!v)
+		return;
+	moving_free(&v->m);
+	canvas_free(&v->c);
+	free(v);
+}
+
+/* The scene of the display name, drawn at w by h. NULL, with why in err. */
+static struct view *view_make(const char *scene, const char *name, int w, int h, char *err, size_t errlen)
+{
+	static double count, began;
+	static enum how how;
+	struct view *v = calloc(1, sizeof(*v));
+
+	if (!v || canvas_make(&v->c, w, h, 0xff000000)) {
+		snprintf(err, errlen, "no memory");
+		view_free(v);
+		return NULL;
+	}
+	if (studio_ready(err, errlen) || scene_read(&studio, scene, name, &v->sc, err, errlen) ||
+	    scene_draw(&studio, &v->sc, &v->c, &v->m, err, errlen)) {
+		view_free(v);
+		return NULL;
+	}
+	/* (the same count, or the same turning light, on a screen that is drawn again goes on from where it was) */
+	if (v->sc.how == how && v->sc.count == count)
+		v->m.began = began;
+	scene_move(&studio, &v->sc, &v->c, &v->m, now_ms() / 1000.0);
+	how = v->sc.how;
+	count = v->sc.count;
+	began = v->m.began;
+	return v;
+}
+
+/* a part of the scene (w 0: all of it) onto a screen, as picture_draw() puts a picture there */
+static void view_put(const struct view *v, uint8_t *dst, size_t pitch, uint32_t alpha, int x, int y, int w, int h)
+{
+	int i, j;
+
+	if (!w) {
+		x = y = 0;
+		w = v->c.w;
+		h = v->c.h;
+	}
+	for (j = y; j < y + h; j++) {
+		const uint32_t *from = v->c.px + (size_t)j * v->c.w;
+		uint32_t *to = (uint32_t *)(dst + (size_t)j * pitch);
+
+		for (i = x; i < x + w; i++)
+			to[i] = (from[i] & 0xffffff) | alpha;
+	}
+}
+
 /* ---------------------------------------------------------------- the console's frame buffer */
 
 static void fb_name(char *name, size_t len)
@@ -173,80 +270,116 @@ static void fb_name(char *name, size_t len)
 	}
 }
 
-/* Draws into fb0 at its visible size (a picture with its card), or makes all of it black, and with pan pans to where
- * it is, which makes the driver of a DRM device show it (plymouth-lite-9001 says why); refused while a program owns
- * the display, and by a frame buffer that is the screen itself (efifb), which shows it as it is. 0, or -1; what was
- * done in msg. */
-static int fb_draw(enum picture_mode mode, const char *prefix, const char *card, const char *text, int black, int pan,
-		   char *msg, size_t len)
-{
+/* fb0, mapped */
+struct frame {
+	int fd;
 	struct fb_var_screeninfo var;
 	struct fb_fix_screeninfo fix;
-	struct picture p = { 0 };
-	char what[256] = "black", err[600], name[64];
-	uint8_t *map, *base;
-	uint32_t alpha = 0;
-	size_t need;
-	int fd, y, x;
+	char name[64];
+	uint8_t *map, *base; /* base: the first pixel that is shown */
+	uint32_t alpha;
+};
 
-	fb_name(name, sizeof(name));
-	fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
-	if (fd < 0) {
+static void frame_close(struct frame *f)
+{
+	if (f->map)
+		munmap(f->map, f->fix.smem_len);
+	if (f->fd >= 0)
+		close(f->fd);
+	memset(f, 0, sizeof(*f));
+	f->fd = -1;
+}
+
+static int frame_open(struct frame *f, char *msg, size_t len)
+{
+	struct fb_var_screeninfo *var = &f->var;
+	size_t need;
+
+	memset(f, 0, sizeof(*f));
+	fb_name(f->name, sizeof(f->name));
+	f->fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+	if (f->fd < 0) {
 		snprintf(msg, len, "no fb0: %s", strerror(errno));
 		return -1;
 	}
-	if (ioctl(fd, FBIOGET_VSCREENINFO, &var) || ioctl(fd, FBIOGET_FSCREENINFO, &fix)) {
-		snprintf(msg, len, "no fb0 (%s): %s", name, strerror(errno));
-		close(fd);
+	if (ioctl(f->fd, FBIOGET_VSCREENINFO, var) || ioctl(f->fd, FBIOGET_FSCREENINFO, &f->fix)) {
+		snprintf(msg, len, "no fb0 (%s): %s", f->name, strerror(errno));
+		goto fail;
+	}
+	if (var->bits_per_pixel != 32 || var->red.offset != 16 || var->red.length != 8 || var->green.offset != 8 ||
+	    var->green.length != 8 || var->blue.offset != 0 || var->blue.length != 8 || var->xres < 1 || var->yres < 1 ||
+	    var->xres > PICTURE_MAX || var->yres > PICTURE_MAX) {
+		snprintf(msg, len, "no fb0 (%s): %ux%u at %u bits is not a frame buffer of 32-bit RGB", f->name, var->xres,
+			 var->yres, var->bits_per_pixel);
+		goto fail;
+	}
+	if (var->transp.length == 8 && var->transp.offset == 24)
+		f->alpha = 0xffu << 24;
+	need = ((size_t)var->yoffset + var->yres) * f->fix.line_length;
+	if (f->fix.line_length < var->xres * 4 || need > f->fix.smem_len || (size_t)var->xoffset * 4 >= f->fix.line_length) {
+		snprintf(msg, len, "no fb0 (%s): its memory does not hold %ux%u", f->name, var->xres, var->yres);
+		goto fail;
+	}
+	f->map = mmap(NULL, f->fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, f->fd, 0);
+	if (f->map == MAP_FAILED) {
+		f->map = NULL;
+		snprintf(msg, len, "nothing drawn on fb0 (%s): %s", f->name, strerror(errno));
+		goto fail;
+	}
+	f->base = f->map + (size_t)var->yoffset * f->fix.line_length + (size_t)var->xoffset * 4;
+	return 0;
+fail:
+	frame_close(f);
+	return -1;
+}
+
+/* Draws into fb0 at its visible size, or makes all of it black (job NULL), and with pan pans to where it is, which
+ * makes the driver of a DRM device show it (plymouth-lite-9001 says why); refused while a program owns the display,
+ * and by a frame buffer that is the screen itself (efifb), which shows it as it is. keep, where it is not NULL, is given
+ * the scene that was drawn. 0, or -1; what was done in msg. */
+static int fb_draw(const struct job *job, int pan, struct view **keep, char *msg, size_t len)
+{
+	struct picture p = { 0 };
+	struct view *v = NULL;
+	struct frame f;
+	char what[256] = "black", err[600];
+	int y, x, w, h;
+
+	if (frame_open(&f, msg, len))
+		return -1;
+	w = (int)f.var.xres;
+	h = (int)f.var.yres;
+	if (job && job->scene) {
+		v = view_make(job->scene, NULL, w, h, err, sizeof(err));
+		snprintf(what, sizeof(what), "a scene");
+	}
+	if (job && (job->scene ? !v : picture_make(job->prefix, h, &p, what, sizeof(what), err, sizeof(err)))) {
+		snprintf(msg, len, "nothing drawn on fb0 (%s): %s", f.name, err);
+		frame_close(&f);
 		return -1;
 	}
-	if (var.bits_per_pixel != 32 || var.red.offset != 16 || var.red.length != 8 || var.green.offset != 8 ||
-	    var.green.length != 8 || var.blue.offset != 0 || var.blue.length != 8 || var.xres < 1 || var.yres < 1 ||
-	    var.xres > PICTURE_MAX || var.yres > PICTURE_MAX) {
-		snprintf(msg, len, "no fb0 (%s): %ux%u at %u bits is not a frame buffer of 32-bit RGB", name, var.xres,
-			 var.yres, var.bits_per_pixel);
-		close(fd);
-		return -1;
-	}
-	if (var.transp.length == 8 && var.transp.offset == 24)
-		alpha = 0xffu << 24;
-	need = ((size_t)var.yoffset + var.yres) * fix.line_length;
-	if (fix.line_length < var.xres * 4 || need > fix.smem_len || (size_t)var.xoffset * 4 >= fix.line_length) {
-		snprintf(msg, len, "no fb0 (%s): its memory does not hold %ux%u", name, var.xres, var.yres);
-		close(fd);
-		return -1;
-	}
-	if (!black && picture_make(prefix, card, text, (int)var.yres, &p, what, sizeof(what), err, sizeof(err))) {
-		snprintf(msg, len, "nothing drawn on fb0 (%s): %s", name, err);
-		close(fd);
-		return -1;
-	}
-	map = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (map == MAP_FAILED) {
-		snprintf(msg, len, "nothing drawn on fb0 (%s): %s", name, strerror(errno));
-		picture_free(&p);
-		close(fd);
-		return -1;
-	}
-	base = map + (size_t)var.yoffset * fix.line_length + (size_t)var.xoffset * 4;
-	if (black) {
+	if (!job) {
 		/* (all of it: a display larger than the visible part shows more of it from its upper left corner) */
-		for (y = 0; y < (int)(fix.smem_len / fix.line_length); y++)
-			for (x = 0; x < (int)(fix.line_length / 4); x++)
-				((uint32_t *)(map + (size_t)y * fix.line_length))[x] = alpha;
+		for (y = 0; y < (int)(f.fix.smem_len / f.fix.line_length); y++)
+			for (x = 0; x < (int)(f.fix.line_length / 4); x++)
+				((uint32_t *)(f.map + (size_t)y * f.fix.line_length))[x] = f.alpha;
+	} else if (v) {
+		view_put(v, f.base, f.fix.line_length, f.alpha, 0, 0, 0, 0);
 	} else {
-		picture_draw(&p, mode, base, (int)var.xres, (int)var.yres, fix.line_length, alpha);
+		picture_draw(&p, job->mode, f.base, w, h, f.fix.line_length, f.alpha);
 	}
-	munmap(map, fix.smem_len);
 	picture_free(&p);
-	if (!pan)
-		snprintf(msg, len, "fb0 (%s, %ux%u): %s", name, var.xres, var.yres, what);
-	else if (ioctl(fd, FBIOPAN_DISPLAY, &var))
-		snprintf(msg, len, "fb0 (%s, %ux%u): %s; it was not panned: %s", name, var.xres, var.yres, what,
-			 strerror(errno));
+	if (keep)
+		*keep = v;
 	else
-		snprintf(msg, len, "fb0 (%s, %ux%u): %s; it is shown", name, var.xres, var.yres, what);
-	close(fd);
+		view_free(v);
+	if (!pan)
+		snprintf(msg, len, "fb0 (%s, %dx%d): %s", f.name, w, h, what);
+	else if (ioctl(f.fd, FBIOPAN_DISPLAY, &f.var))
+		snprintf(msg, len, "fb0 (%s, %dx%d): %s; it was not panned: %s", f.name, w, h, what, strerror(errno));
+	else
+		snprintf(msg, len, "fb0 (%s, %dx%d): %s; it is shown", f.name, w, h, what);
+	frame_close(&f);
 	return 0;
 }
 
@@ -389,10 +522,11 @@ static void buffer_free(int fd, struct buffer *b)
 
 		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
 	}
+	view_free(b->view);
 	memset(b, 0, sizeof(*b));
 }
 
-static int buffer_make(int fd, int w, int h, struct buffer *b, uint32_t *pitch)
+static int buffer_make(int fd, int w, int h, struct buffer *b)
 {
 	struct drm_mode_create_dumb cr = { .width = (uint32_t)w, .height = (uint32_t)h, .bpp = 32 };
 	struct drm_mode_map_dumb mp = { 0 };
@@ -403,7 +537,7 @@ static int buffer_make(int fd, int w, int h, struct buffer *b, uint32_t *pitch)
 		return -1;
 	b->handle = cr.handle;
 	b->size = cr.size;
-	*pitch = cr.pitch;
+	b->pitch = cr.pitch;
 	mp.handle = cr.handle;
 	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mp))
 		goto fail;
@@ -586,8 +720,7 @@ struct made {
 	char err[600];
 };
 
-static const struct picture *made_for(struct made *m, int *nm, int sh, const char *prefix, const char *card,
-				      const char *text, const char **what)
+static const struct picture *made_for(struct made *m, int *nm, int sh, const char *prefix, const char **what)
 {
 	int i;
 
@@ -600,8 +733,7 @@ static const struct picture *made_for(struct made *m, int *nm, int sh, const cha
 			return NULL;
 		}
 		m[i].sh = sh;
-		m[i].ok = !picture_make(prefix, card, text, sh, &m[i].p, m[i].what, sizeof(m[i].what), m[i].err,
-					sizeof(m[i].err));
+		m[i].ok = !picture_make(prefix, sh, &m[i].p, m[i].what, sizeof(m[i].what), m[i].err, sizeof(m[i].err));
 		(*nm)++;
 	}
 	*what = m[i].ok ? m[i].what : m[i].err;
@@ -669,7 +801,9 @@ static void init_saved(const char *node, struct output *o, int n)
 
 static int let_go(void);
 
-static int show(enum picture_mode mode, int boot, const char *prefix, const char *card, const char *text)
+/* Draws job on every display that is on. boot: the picture of the start, or a scene over it, which is not drawn once
+ * Kodi was started. fbkeep: the scene that was drawn into the console's frame buffer, where it went there. */
+static int show(const struct job *job, int boot, struct view **fbkeep)
 {
 	static struct found f[MAX_CARDS];
 	static struct made m[MAX_OUT];
@@ -690,6 +824,7 @@ static int show(enum picture_mode mode, int boot, const char *prefix, const char
 	for (i = 0; i < 16 && nf < MAX_CARDS; i++) {
 		struct card *held;
 		struct found *x = &f[nf];
+		int k;
 
 		snprintf(node, sizeof(node), "/dev/dri/card%d", i);
 		if (access(node, F_OK))
@@ -708,6 +843,8 @@ static int show(enum picture_mode mode, int boot, const char *prefix, const char
 			continue;
 		}
 		x->n = outputs_of(x->fd, x->out, MAX_OUT);
+		for (k = 0; k < x->n; k++)
+			snprintf(x->out[k].full, sizeof(x->out[k].full), "card%d-%s", i, x->out[k].name);
 		if (!held)
 			init_saved(node, x->out, x->n);
 		total += x->n;
@@ -720,8 +857,9 @@ static int show(enum picture_mode mode, int boot, const char *prefix, const char
 		goto out;
 	}
 
-	/* every display that is on shows the console's frame buffer at its full size: drawn there, nothing held */
-	fbpath = !held_count() && !fb0_visible(&fbw, &fbh);
+	/* every display that is on shows the console's frame buffer at its full size: drawn there, nothing held (not a
+	 * scene that says something else on one of them) */
+	fbpath = !held_count() && !fb0_visible(&fbw, &fbh) && !(total > 1 && job->scene && strstr(job->scene, "\non\t"));
 	for (i = 0; i < nf && fbpath; i++)
 		for (j = 0; j < f[i].n; j++)
 			if (!fb0_on(f[i].node) || f[i].out[j].w != fbw || f[i].out[j].h != fbh)
@@ -731,7 +869,7 @@ static int show(enum picture_mode mode, int boot, const char *prefix, const char
 			if (f[i].mine)
 				close(f[i].fd);
 		nf = 0;
-		if (fb_draw(mode, prefix, card, text, 0, 1, msg, sizeof(msg))) {
+		if (fb_draw(job, 1, fbkeep, msg, sizeof(msg))) {
 			say("no %s", msg);
 			return 1;
 		}
@@ -771,23 +909,39 @@ static int show(enum picture_mode mode, int boot, const char *prefix, const char
 		req = drmModeAtomicAlloc();
 		for (j = 0; j < x->n && req; j++) {
 			struct output *o = &x->out[j];
-			const struct picture *p;
-			const char *what;
-			uint32_t pitch;
+			const struct picture *p = NULL;
+			struct view *view = NULL;
+			const char *what = "a scene";
+			char err[600];
 			uint64_t v[P_N];
 
-			p = made_for(m, &nm, o->h, prefix, card, text, &what);
-			if (!p) {
+			if (!job->scene) {
+				p = made_for(m, &nm, o->h, job->prefix, &what);
+			} else {
+				view = view_make(job->scene, o->full, o->w, o->h, err, sizeof(err));
+				what = view ? what : err;
+			}
+			if (!p && !view) {
 				failed = 1;
 				say("no %s %s %dx%d: %s", x->node, o->name, o->w, o->h, what);
 				break;
 			}
-			if (buffer_make(c->fd, o->w, o->h, &nb[j], &pitch)) {
+			if (buffer_make(c->fd, o->w, o->h, &nb[j])) {
 				failed = 1;
+				view_free(view);
 				say("no %s %s: no buffer of %dx%d: %s", x->node, o->name, o->w, o->h, strerror(errno));
 				break;
 			}
-			picture_draw(p, mode, nb[j].map, o->w, o->h, pitch, 0);
+			if (view) {
+				view_put(view, nb[j].map, nb[j].pitch, 0, 0, 0, 0, 0);
+				/* (kept only where its progress is going to move: screen_mode()) */
+				if (fbkeep)
+					nb[j].view = view;
+				else
+					view_free(view);
+			} else {
+				picture_draw(p, job->mode, nb[j].map, o->w, o->h, nb[j].pitch, 0);
+			}
 			used = strlen(desc);
 			snprintf(desc + used, sizeof(desc) - used, "%s%s %dx%d: %s", used ? ", " : "", o->name, o->w,
 				 o->h, what);
@@ -851,7 +1005,7 @@ static int show(enum picture_mode mode, int boot, const char *prefix, const char
 	 * at its end), is made black: a picture in it would sit small in a corner of the larger displays. Not shown now:
 	 * the displays show the pictures of this program */
 	for (i = 0; i < ncards; i++)
-		if (fb0_on(cards[i].node) && !fb_draw(PICTURE_FIT, NULL, NULL, NULL, 1, 0, msg, sizeof(msg)))
+		if (fb0_on(cards[i].node) && !fb_draw(NULL, 0, NULL, msg, sizeof(msg)))
 			logline("%s, under the pictures", msg);
 	/* The start of Kodi may have come while this picture of the start was being made, after the look at KODI_FLAG
 	 * above: its "release" (client()) writes KODI_FLAG and then asks this service only where HELD_FLAG or BUSY_FLAG is
@@ -909,38 +1063,26 @@ static int valid_path(const char *s)
 	return s && (!strncmp(s, "/usr/", 5) || !strncmp(s, "/flash/", 7)) && !strstr(s, "..") && strlen(s) < 400;
 }
 
-/* a line of text for a card: at most 160 characters, printable ASCII as it is, any other byte as "?" */
-static char *text_of(char *s)
-{
-	char *c;
-
-	if (!s)
-		return NULL;
-	if (strlen(s) > 160)
-		s[160] = 0;
-	for (c = s; *c; c++)
-		if ((unsigned char)*c < 32 || (unsigned char)*c > 126)
-			*c = '?';
-	return s;
-}
-
+/* A command: its line, and for "show scene" the scene after it, up to the end of what was sent. */
 static int dispatch(char *line)
 {
-	char *arg[8], *save = NULL, *t, *text = strstr(line, " text=");
+	char *arg[8], *save = NULL, *t, *rest = strchr(line, '\n');
+	struct job job = { PICTURE_FIT, NULL, NULL };
 	int n = 0;
 
-	/* (the text is the rest of the line, spaces and all) */
-	if (text) {
-		*text = 0;
-		text += 6;
-		text[strcspn(text, "\r\n")] = 0;
-	}
+	if (rest)
+		*rest++ = 0;
 	for (t = strtok_r(line, " \t\r\n", &save); t && n < 8; t = strtok_r(NULL, " \t\r\n", &save))
 		arg[n++] = t;
-	if (n >= 4 && n <= 5 && !strcmp(arg[0], "show") && (!strcmp(arg[1], "fit") || !strcmp(arg[1], "stretch")) &&
-	    (!strcmp(arg[2], "boot") || !strcmp(arg[2], "kodi")) && valid_path(arg[3]) && (n == 4 || valid_path(arg[4]))) {
+	if (n == 3 && !strcmp(arg[0], "show") && !strcmp(arg[1], "scene") && rest && *rest)
+		job.scene = rest;
+	else if (n == 4 && !strcmp(arg[0], "show") && (!strcmp(arg[1], "fit") || !strcmp(arg[1], "stretch")) &&
+		 valid_path(arg[3]))
+		job.prefix = arg[3];
+	if ((job.scene || job.prefix) && (!strcmp(arg[2], "boot") || !strcmp(arg[2], "kodi"))) {
 		int r;
 
+		job.mode = !strcmp(arg[1], "stretch") ? PICTURE_STRETCH : PICTURE_FIT;
 		/* While a picture is being drawn, this service holds the DRM master of the devices that it opened (from the
 		 * open, before the picture is even read, until it lets go of them), and Kodi needs it: Kodi gives up its
 		 * displays where it cannot get it ("Failed to authorize drm magic", and Kodi runs on no display). "release"
@@ -951,8 +1093,7 @@ static int dispatch(char *line)
 		 * while a picture of the start was still being drawn, and Kodi could start inside that time (issue 14 of
 		 * LibreELEC Hades, 2026-11-22). */
 		touch(BUSY_FLAG);
-		r = show(!strcmp(arg[1], "fit") ? PICTURE_FIT : PICTURE_STRETCH, !strcmp(arg[2], "boot"), arg[3],
-			 n == 5 ? arg[4] : NULL, n == 5 ? text_of(text) : NULL);
+		r = show(&job, !strcmp(arg[2], "boot"), NULL);
 		unlink(BUSY_FLAG);
 		return r;
 	}
@@ -972,28 +1113,27 @@ static int dispatch(char *line)
 static void handle(int cfd)
 {
 	struct timeval tv = { .tv_sec = 5 };
-	char line[LINE_MAX_LEN];
+	static char line[LINE_MAX_LEN + SCENE_LEN];
+	char asked[LINE_MAX_LEN];
 	size_t used = 0;
 	ssize_t r;
-	int code;
 
 	setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	/* (a command of one line is answered at once; a scene ends where its sender ends) */
 	while (used < sizeof(line) - 1 && (r = read(cfd, line + used, sizeof(line) - 1 - used)) > 0) {
 		used += (size_t)r;
-		if (memchr(line, '\n', used))
+		if (memchr(line, '\n', used) && strncmp(line, "show scene ", 11))
 			break;
 	}
 	line[used] = 0;
 	reply[0] = 0;
-	{
-		char asked[LINE_MAX_LEN];
-
-		snprintf(asked, sizeof(asked), "%s", line);
-		asked[strcspn(asked, "\n")] = 0;
-		code = dispatch(line);
-		logline("%s -> %s", asked, reply);
-	}
-	(void)code;
+	snprintf(asked, sizeof(asked), "%.*s", (int)sizeof(asked) - 1, line);
+	asked[strcspn(asked, "\n")] = 0;
+	if (used < sizeof(line) - 1)
+		dispatch(line);
+	else
+		say("no the scene is too long");
+	logline("%s -> %s", asked, reply);
 	say("\n");
 	if (write(cfd, reply, strlen(reply)) < 0)
 		logline("the answer was not sent: %s", strerror(errno));
@@ -1103,14 +1243,49 @@ static void end_init_holder(void)
 		printf("the pictures of the init (process %ld) go back to the console; ", pid);
 }
 
+/* The scene on the standard input, up to its end; NULL, with a line that starts with "no" printed, where it is empty
+ * or too long. */
+static char *scene_in(void)
+{
+	static char s[SCENE_LEN];
+	size_t used = 0;
+	ssize_t r;
+
+	while (used < sizeof(s) - 1 && (r = read(0, s + used, sizeof(s) - 1 - used)) > 0)
+		used += (size_t)r;
+	s[used] = 0;
+	if (used && used < sizeof(s) - 1)
+		return s;
+	puts(used ? "no the scene is too long" : "no scene");
+	return NULL;
+}
+
+static int put_all(int fd, const char *s)
+{
+	size_t n = strlen(s);
+
+	while (n) {
+		ssize_t r = send(fd, s, n, MSG_NOSIGNAL);
+
+		if (r <= 0)
+			return -1;
+		s += r;
+		n -= (size_t)r;
+	}
+	return 0;
+}
+
 static int client(int argc, char **argv)
 {
 	struct sockaddr_un a = { .sun_family = AF_UNIX };
 	struct timeval tv = { .tv_sec = 30 };
-	char line[LINE_MAX_LEN] = "", answer[REPLY_LEN];
+	char line[LINE_MAX_LEN] = "", answer[REPLY_LEN], *scene = NULL;
 	size_t used = 0;
 	ssize_t r;
 	int i, s;
+
+	if (!strcmp(argv[1], "show") && !strcmp(argv[2], "scene") && !(scene = scene_in()))
+		return 1;
 
 	if (!strcmp(argv[1], "release")) {
 		/* (also where nothing is held: the picture of the start is not drawn once Kodi was started). Where the service
@@ -1145,7 +1320,7 @@ static int client(int argc, char **argv)
 		return 2;
 	}
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	if (write(s, line, strlen(line)) < 0) {
+	if (put_all(s, line) || (scene && put_all(s, scene))) {
 		printf("no the service did not answer: %s\n", strerror(errno));
 		close(s);
 		return 2;
@@ -1199,85 +1374,92 @@ static void init_end_signal(int sig)
 	init_end = 1;
 }
 
-/* The init draws the picture of the start (packages/sysutils/busybox/scripts/init, load_splash). As "show" does: into
- * the console's frame buffer where every display shows it at its full size, else each display its own picture (and,
- * where no display is on yet, the console lights them black first). Pictures of its own on the displays are then held
- * by a process of this program that the init leaves behind, without the DRM master, so that the console takes the
- * screen as soon as it has text to show and the service takes them over without a change (init_saved()): it ends as
- * soon as none of its pictures is on a display any more, or when "stop" asks it to (Kodi's end, or a shutdown) after
- * it has put back what each display showed before; or, after 120 s, as soon as it can put that back. */
-static int init_mode(enum picture_mode mode, const char *prefix)
+/* The console's text is drawn (KD_TEXT) or not (KD_GRAPHICS, as under any program that draws). What is written on the
+ * console meanwhile is kept by the kernel, and drawn when the text comes back: a screen that fails, or that ends,
+ * leaves on the display what a start without screens has there. clear: with nothing on it. */
+static void console_mode(int graphics, int clear)
+{
+	int fd = open("/dev/tty0", O_RDWR | O_NOCTTY | O_CLOEXEC), is = KD_TEXT;
+
+	if (fd < 0)
+		return;
+	if (clear && write(fd, "\033[H\033[2J\033[3J", 11) < 0)
+		logline("the console was not cleared: %s", strerror(errno));
+	if (ioctl(fd, KDGETMODE, &is) || is != (graphics ? KD_GRAPHICS : KD_TEXT))
+		if (ioctl(fd, KDSETMODE, graphics ? KD_GRAPHICS : KD_TEXT))
+			logline("the mode of the console was not changed: %s", strerror(errno));
+	close(fd);
+}
+
+/* job on every display, also where none is on yet: the console lights them (drm_lastclose()) */
+static int show_lit(const struct job *job, struct view **fbkeep)
 {
 	char msg[1024];
-	int r, i, j, kmsg;
-	pid_t pid;
-	FILE *f;
+	int r = show(job, 0, fbkeep);
 
-	long long t0 = now_ms();
-
-	no_flag = 1;
-	/* (its lines into the kernel log: what the init reads of it is the answer alone) */
-	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
-	if (kmsg >= 0)
-		dup2(kmsg, 2);
-	r = show(mode, 0, prefix, NULL, NULL);
-	if (r == 3) {
-		/* (no display is on: the console lit them in the meantime, drm_lastclose()) */
-		if (connected() >= 2) {
-			fb_draw(mode, NULL, NULL, NULL, 1, 1, msg, sizeof(msg));
-			logline("init: no display was on: lit black after %lld ms (%s)", now_ms() - t0, msg);
-			reply[0] = 0;
-			r = show(mode, 0, prefix, NULL, NULL);
-		} else {
-			reply[0] = 0;
-			r = fb_draw(mode, prefix, NULL, NULL, 0, 1, msg, sizeof(msg)) ? 1 : 0;
-			say("%s %s", r ? "no" : "ok fb", msg);
-		}
-	}
-	logline("init: %s after %lld ms", r ? "nothing drawn" : "drawn", now_ms() - t0);
-	if (r || !held_count()) {
-		puts(reply);
+	if (r != 3)
 		return r;
+	if (connected() >= 2) {
+		fb_draw(NULL, 1, NULL, msg, sizeof(msg));
+		logline("no display was on: lit black (%s)", msg);
+		reply[0] = 0;
+		return show(job, 0, fbkeep);
 	}
-	/* held: without the master from now on */
+	reply[0] = 0;
+	r = fb_draw(job, 1, fbkeep, msg, sizeof(msg)) ? 1 : 0;
+	say("%s %s", r ? "no" : "ok fb", msg);
+	return r;
+}
+
+/* lets go of the DRM master of every device: the console takes the screen as soon as it has text to show, and the next
+ * program that draws takes the pictures over (init_saved()) */
+static void leave_masters(void)
+{
+	int i;
+
 	for (i = 0; i < ncards; i++)
 		if (cards[i].master) {
 			drmDropMaster(cards[i].fd);
 			cards[i].master = 0;
 		}
 	released = 1;
-	fflush(stdout);
-	pid = fork();
-	if (pid < 0) {
-		stop_all("no process to hold the pictures");
-		puts("no no process to hold the pictures");
-		return 1;
-	}
-	if (pid > 0) {
-		f = fopen(INIT_FILE, "w");
-		if (f) {
-			fprintf(f, "pid %ld\n", (long)pid);
-			for (i = 0; i < ncards; i++)
-				for (j = 0; j < cards[i].n; j++) {
-					const struct output *o = &cards[i].out[j];
+}
 
-					fprintf(f, "%s %u %u %u %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu\n", cards[i].node, o->crtc,
-						o->plane, o->buf.fb, o->saved[0], o->saved[1], o->saved[2], o->saved[3],
-						o->saved[4], o->saved[5], o->saved[6], o->saved[7], o->saved[8], o->saved[9]);
-				}
-			fclose(f);
+/* which process holds the pictures, and what each display showed before them (init_saved()) */
+static void init_file(pid_t pid)
+{
+	FILE *f = fopen(INIT_FILE, "w");
+	int i, j;
+
+	if (!f)
+		return;
+	fprintf(f, "pid %ld\n", (long)pid);
+	for (i = 0; i < ncards; i++)
+		for (j = 0; j < cards[i].n; j++) {
+			const struct output *o = &cards[i].out[j];
+
+			fprintf(f, "%s %u %u %u %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu\n", cards[i].node, o->crtc, o->plane,
+				o->buf.fb, o->saved[0], o->saved[1], o->saved[2], o->saved[3], o->saved[4], o->saved[5],
+				o->saved[6], o->saved[7], o->saved[8], o->saved[9]);
 		}
-		printf("%s; held by process %ld\n", reply, (long)pid);
-		return 0;
-	}
-	/* the holder: nothing on the console (text there would take the screen), its lines into the kernel log */
+	fclose(f);
+}
+
+/* Holds the pictures that are on the displays until something puts its own in their place (init_mode() says how); it
+ * does not come back. */
+static void hold_pictures(void) __attribute__((noreturn));
+static void hold_pictures(void)
+{
+	long long until = now_ms() + INIT_WAIT_MS;
+	struct timespec t = { 0, 200000000 };
+	int i, n = held_count(), r;
+
+	/* nothing on the console (text there would take the screen) */
 	r = open("/dev/null", O_RDWR | O_CLOEXEC);
 	if (r >= 0) {
 		dup2(r, 0);
 		dup2(r, 1);
 	}
-	if (kmsg < 0)
-		dup2(r, 2);
 	setsid();
 	prctl(PR_SET_NAME, "hades-pic-init");
 	if (chdir("/"))
@@ -1285,85 +1467,545 @@ static int init_mode(enum picture_mode mode, const char *prefix)
 	signal(SIGTERM, init_end_signal);
 	signal(SIGINT, init_end_signal);
 	signal(SIGHUP, SIG_IGN);
-	{
-		long long until = now_ms() + INIT_WAIT_MS;
-		struct timespec t = { 0, 200000000 };
-		int n = held_count();
-
-		logline("init: %d picture(s) of the start held until something shows its own in their place", n);
-		while (held_count() && !init_end) {
-			nanosleep(&t, NULL);
-			check_released();
-			if (now_ms() >= until && held_count()) {
-				/* each device that can be given back is, and closed; the master of one that cannot is let go
-				 * of again at once (another program has a display there: wait on) */
-				for (i = 0; i < ncards;) {
-					if (card_restore(&cards[i]) == 0) {
-						logline("init: %s: nothing took its pictures in %d s: its displays go back to the "
-							"console", cards[i].node, INIT_WAIT_MS / 1000);
-						card_drop(&cards[i]);
-						continue;
-					}
-					if (cards[i].master) {
-						drmDropMaster(cards[i].fd);
-						cards[i].master = 0;
-					}
-					i++;
+	init_end = 0;
+	logline("init: %d picture(s) of the start held until something shows its own in their place", n);
+	while (held_count() && !init_end) {
+		nanosleep(&t, NULL);
+		check_released();
+		if (now_ms() >= until && held_count()) {
+			/* each device that can be given back is, and closed; the master of one that cannot is let go
+			 * of again at once (another program has a display there: wait on) */
+			for (i = 0; i < ncards;) {
+				if (card_restore(&cards[i]) == 0) {
+					logline("init: %s: nothing took its pictures in %d s: its displays go back to the "
+						"console", cards[i].node, INIT_WAIT_MS / 1000);
+					card_drop(&cards[i]);
+					continue;
 				}
-				until = now_ms() + 5000;
+				if (cards[i].master) {
+					drmDropMaster(cards[i].fd);
+					cards[i].master = 0;
+				}
+				i++;
 			}
+			until = now_ms() + 5000;
 		}
-		if (init_end && held_count())
-			stop_all("init: asked to end");
-		else
+	}
+	if (init_end && held_count())
+		stop_all("init: asked to end");
+	else
+		while (ncards)
+			card_drop(&cards[0]);
+	/* (after the start of systemd, its /run is the one of the system: /proc/1/root; the file may be another's by now) */
+	{
+		const char *path[2] = { INIT_FILE, "/proc/1/root" INIT_FILE };
+
+		for (i = 0; i < 2; i++) {
+			FILE *f = fopen(path[i], "r");
+			long pid = 0;
+
+			if (!f)
+				continue;
+			if (fscanf(f, "pid %ld", &pid) == 1 && pid == (long)getpid())
+				unlink(path[i]);
+			fclose(f);
+		}
+	}
+	logline("init: ends");
+	_exit(0);
+}
+
+/* The lines of this program into the kernel log, where there is one: what a script reads of it is its answer alone. */
+static void log_to_kernel(void)
+{
+	int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return;
+	dup2(fd, 2);
+	close(fd);
+}
+
+/* The init draws the picture of the start (packages/sysutils/busybox/scripts/init, load_splash), and what it says over
+ * it. As "show" does: into the console's frame buffer where every display shows it at its full size, else each display
+ * its own picture (and, where no display is on yet, the console lights them black first). Pictures of its own on the
+ * displays are then held by a process of this program that the init leaves behind, without the DRM master, so that the
+ * console takes the screen as soon as it has text to show and the service takes them over without a change
+ * (init_saved()): it ends as soon as none of its pictures is on a display any more, or when "stop" asks it to (Kodi's
+ * end, or a shutdown) after it has put back what each display showed before; or, after 120 s, as soon as it can put
+ * that back. */
+static int init_mode(const struct job *job)
+{
+	long long t0 = now_ms();
+	pid_t pid;
+	int r;
+
+	no_flag = 1;
+	log_to_kernel();
+	/* (before the picture: a console that has the screen draws its text when it is let to) */
+	console_mode(0, 0);
+	r = show_lit(job, NULL);
+	logline("init: %s after %lld ms", r ? "nothing drawn" : "drawn", now_ms() - t0);
+	if (r || !held_count()) {
+		puts(reply);
+		return r;
+	}
+	leave_masters();
+	fflush(stdout);
+	pid = fork();
+	if (pid < 0) {
+		stop_all("no process to hold the pictures");
+		puts("no no process to hold the pictures");
+		return 1;
+	}
+	if (!pid)
+		hold_pictures();
+	init_file(pid);
+	printf("%s; held by process %ld\n", reply, (long)pid);
+	return 0;
+}
+
+/* ---------------------------------------------------------------- a screen that moves */
+
+/*
+ * hades-picture screen <folder>: for a script (packages/sysutils/busybox/scripts/functions, screen_on). It draws
+ * <folder>/scene, again each time that another file of that name is put there, and its progress some twenty times a
+ * second; <folder>/up is there from its first drawing until its end. It ends when <folder>/end is there, which says how:
+ *   text                   the console shows its text again, all of what was written on it meanwhile
+ *   next                   another screen follows: what is on the displays stays
+ *   start <fit|stretch> <picture>   the start goes on: the picture of the start again, over a console without text
+ * hades-picture screen -: the same for a program that asks (hades-ask, hades-confirm): its scenes come through the
+ * standard input, each followed by a line "show", and its end as a line "end" and those words; "up" is written on the
+ * standard output after the first drawing. Where the input ends without that line, it is "text".
+ *
+ * The console writes nothing on the displays meanwhile (KD_GRAPHICS), and its text is kept (console_mode()). A process
+ * of its own draws, and this one waits for it: where that one ends without having said so, the text comes back.
+ *
+ * A graphics driver that loads takes the frame buffer of the firmware away and has another (nvidia-drm): the screen is
+ * drawn again there. Where there is none for ten seconds, it is given up.
+ */
+#define FRAME_MS 50
+#define GIVE_UP_MS 10000
+
+struct source {
+	const char *dir; /* NULL: the standard input */
+	struct timespec seen;
+	ino_t inode;
+	char in[SCENE_LEN];
+	size_t used;
+	char scene[SCENE_LEN];
+	char end[600];
+};
+
+/* Something new to draw (1), the end (2: src->end) or nothing yet (0), waiting for at most ms. */
+static int source_next(struct source *src, int ms)
+{
+	char path[300];
+	struct stat st;
+	FILE *f;
+	size_t n;
+
+	if (src->dir) {
+		if (ms)
+			poll(NULL, 0, ms);
+		snprintf(path, sizeof(path), "%s/end", src->dir);
+		f = fopen(path, "r");
+		if (f) {
+			if (!fgets(src->end, sizeof(src->end), f))
+				strcpy(src->end, "text");
+			src->end[strcspn(src->end, "\n")] = 0;
+			fclose(f);
+			return 2;
+		}
+		snprintf(path, sizeof(path), "%s/scene", src->dir);
+		if (stat(path, &st) || (st.st_ino == src->inode && st.st_mtim.tv_sec == src->seen.tv_sec &&
+					st.st_mtim.tv_nsec == src->seen.tv_nsec))
+			return 0;
+		f = fopen(path, "r");
+		if (!f)
+			return 0;
+		n = fread(src->scene, 1, sizeof(src->scene) - 1, f);
+		fclose(f);
+		src->scene[n] = 0;
+		src->inode = st.st_ino;
+		src->seen = st.st_mtim;
+		return 1;
+	}
+	for (;;) {
+		struct pollfd p = { .fd = 0, .events = POLLIN };
+		char *line = src->in, *nl;
+		ssize_t r;
+
+		/* (whole lines only: "show" ends a scene, "end" the program) */
+		src->in[src->used] = 0;
+		while ((nl = strchr(line, '\n'))) {
+			if (!strncmp(line, "end ", 4)) {
+				snprintf(src->end, sizeof(src->end), "%.*s", (int)(nl - line - 4), line + 4);
+				return 2;
+			}
+			if (!strncmp(line, "show\n", 5)) {
+				memcpy(src->scene, src->in, (size_t)(line - src->in));
+				src->scene[line - src->in] = 0;
+				src->used -= (size_t)(nl + 1 - src->in);
+				memmove(src->in, nl + 1, src->used);
+				return 1;
+			}
+			line = nl + 1;
+		}
+		if (poll(&p, 1, ms) <= 0)
+			return 0;
+		r = src->used < sizeof(src->in) - 1 ? read(0, src->in + src->used, sizeof(src->in) - 1 - src->used) : 0;
+		if (r <= 0) {
+			strcpy(src->end, "text");
+			return 2;
+		}
+		src->used += (size_t)r;
+		ms = 0;
+	}
+}
+
+/* what there is to draw on: another frame buffer, or another graphics card, is another answer */
+static void drawn_on(char *s, size_t len)
+{
+	char path[PATH_MAX];
+	int fb = -1, i;
+	size_t n = 0;
+
+	s[0] = 0;
+	if (!realpath("/sys/class/graphics/fb0", path))
+		path[0] = 0;
+	fb_name(s, len);
+	n = strlen(s);
+	n += (size_t)snprintf(s + n, len - n, " %s", path);
+	for (i = 0; i < 16 && n < len; i++) {
+		snprintf(path, sizeof(path), "/sys/class/drm/card%d", i);
+		if (!access(path, F_OK))
+			n += (size_t)snprintf(s + n, len - n, " %d", i);
+	}
+	fb = open("/dev/fb0", O_RDONLY | O_CLOEXEC);
+	if (fb >= 0) {
+		struct fb_var_screeninfo var;
+
+		if (n < len && !ioctl(fb, FBIOGET_VSCREENINFO, &var))
+			snprintf(s + n, len - n, " %ux%u+%u", var.xres, var.yres, var.yoffset);
+		close(fb);
+	}
+}
+
+/* are two scenes the same but for how far they are? then only their moving part is drawn */
+static int same_still(const struct scene *a, const struct scene *b)
+{
+	static struct scene x, y;
+
+	x = *a;
+	y = *b;
+	if (x.how == H_NONE || y.how == H_NONE)
+		return 0;
+	x.how = y.how = H_SPIN;
+	x.percent = y.percent = x.count = y.count = x.bytes = y.bytes = 0;
+	memset(x.path, 0, sizeof(x.path));
+	memset(y.path, 0, sizeof(y.path));
+	return !memcmp(&x, &y, sizeof(x));
+}
+
+/* the views that are on the displays: those of each display, or the one of the console's frame buffer */
+static int views(struct view *fbview, struct view **v, struct output **on, int *fd, int max)
+{
+	int i, j, n = 0;
+
+	if (fbview) {
+		v[0] = fbview;
+		on[0] = NULL;
+		return 1;
+	}
+	for (i = 0; i < ncards; i++)
+		for (j = 0; j < cards[i].n && n < max; j++)
+			if (cards[i].out[j].buf.view) {
+				fd[n] = cards[i].fd;
+				on[n] = &cards[i].out[j];
+				v[n++] = cards[i].out[j].buf.view;
+			}
+	return n;
+}
+
+/* the first drawing is on the displays: <folder>/up, or "up" on the standard output */
+static int told_up;
+
+static void tell_up(const struct source *src)
+{
+	char path[300];
+	FILE *f;
+
+	if (told_up)
+		return;
+	told_up = 1;
+	if (!src->dir) {
+		if (write(1, "up\n", 3) < 0)
+			logline("screen: %s", strerror(errno));
+		return;
+	}
+	snprintf(path, sizeof(path), "%s/up", src->dir);
+	f = fopen(path, "w");
+	if (f) {
+		fprintf(f, "%ld\n", (long)getpid());
+		fclose(f);
+	}
+}
+
+static void screen_draw(const char *from, int done) __attribute__((noreturn));
+static void screen_draw(const char *from, int done)
+{
+	static struct source src;
+	static struct frame fr = { .fd = -1 };
+	struct job job = { PICTURE_FIT, NULL, src.scene };
+	struct view *fbview = NULL, *v[MAX_CARDS * MAX_OUT];
+	struct output *on[MAX_CARDS * MAX_OUT];
+	int fd[MAX_CARDS * MAX_OUT], what = 0, drawn = 0, fresh, i, n;
+	char is[PATH_MAX + 256] = "", was[PATH_MAX + 256] = "", path[300], word[16] = "", mode[16] = "", prefix[500] = "";
+	long long lost = 0, looked = 0;
+
+	prctl(PR_SET_PDEATHSIG, SIGTERM);
+	signal(SIGTERM, init_end_signal);
+	signal(SIGINT, init_end_signal);
+	signal(SIGHUP, SIG_IGN);
+	signal(SIGPIPE, SIG_IGN);
+	no_flag = 1;
+	src.dir = strcmp(from, "-") ? from : NULL;
+	while (!init_end && !(what = source_next(&src, FRAME_MS)))
+		;
+	while (what != 2 && !init_end) {
+		fresh = what == 1;
+		if (now_ms() - looked >= 500) {
+			drawn_on(is, sizeof(is));
+			looked = now_ms();
+		}
+		if (drawn && strcmp(is, was)) {
+			logline("screen: there is another frame buffer or graphics card (%s): drawn again", is);
+			frame_close(&fr);
+			view_free(fbview);
+			fbview = NULL;
 			while (ncards)
 				card_drop(&cards[0]);
-		/* (after the start of systemd, its /run is the one of the system: /proc/1/root) */
-		unlink(INIT_FILE);
-		unlink("/proc/1/root" INIT_FILE);
-		logline("init: ends");
+			drawn = 0;
+		}
+		if (drawn && fresh) {
+			/* (only how far it is may have changed) */
+			static struct scene sc;
+			char err[300];
+			int same = 1;
+
+			n = views(fbview, v, on, fd, MAX_CARDS * MAX_OUT);
+			for (i = 0; i < n && same; i++)
+				same = !scene_read(&studio, src.scene, on[i] ? on[i]->full : NULL, &sc, err, sizeof(err)) &&
+				       same_still(&sc, &v[i]->sc);
+			for (i = 0; i < n && same; i++) {
+				scene_read(&studio, src.scene, on[i] ? on[i]->full : NULL, &sc, err, sizeof(err));
+				if (sc.how != v[i]->sc.how || sc.count != v[i]->sc.count)
+					v[i]->m.began = 0;
+				if (sc.how != H_COUNT && strcmp(sc.path, v[i]->sc.path))
+					v[i]->m.shown = 0;
+				v[i]->sc = sc;
+			}
+			fresh = !same;
+		}
+		if (!drawn || fresh) {
+			struct view *nv = NULL;
+			char msg[1024];
+
+			if (!drawn)
+				console_mode(1, 0);
+			reply[0] = 0;
+			i = show_lit(&job, &nv);
+			if (i) {
+				logline("screen: %s", reply);
+				i = fb_draw(&job, 1, &nv, msg, sizeof(msg));
+				if (i)
+					logline("screen: %s", msg);
+			}
+			if (i) {
+				/* (nothing to draw on, as while a graphics driver loads: tried again for a while) */
+				drawn = 0;
+				lost = lost ? lost : now_ms();
+				if (now_ms() - lost >= GIVE_UP_MS || !told_up) {
+					strcpy(src.end, "text");
+					break;
+				}
+				what = source_next(&src, 250);
+				looked = 0;
+				continue;
+			}
+			view_free(fbview);
+			fbview = nv;
+			frame_close(&fr);
+			if (fbview && frame_open(&fr, msg, sizeof(msg))) {
+				logline("screen: %s", msg);
+				strcpy(src.end, "text");
+				break;
+			}
+			drawn_on(was, sizeof(was));
+			strcpy(is, was);
+			drawn = 1;
+			lost = 0;
+			tell_up(&src);
+		}
+		n = views(fbview, v, on, fd, MAX_CARDS * MAX_OUT);
+		for (i = 0; i < n; i++) {
+			struct moving *m = &v[i]->m;
+
+			if (!m->w)
+				continue;
+			scene_move(&studio, &v[i]->sc, &v[i]->c, m, now_ms() / 1000.0);
+			if (on[i]) {
+				drmModeClip clip = { (unsigned short)m->x, (unsigned short)m->y, (unsigned short)(m->x + m->w),
+						     (unsigned short)(m->y + m->h) };
+
+				view_put(v[i], on[i]->buf.map, on[i]->buf.pitch, 0, m->x, m->y, m->w, m->h);
+				/* (for the drivers that show what they are told is new; the others say no) */
+				drmModeDirtyFB(fd[i], on[i]->buf.fb, &clip, 1);
+			} else {
+				view_put(v[i], fr.base, fr.fix.line_length, fr.alpha, m->x, m->y, m->w, m->h);
+			}
+		}
+		what = source_next(&src, FRAME_MS);
 	}
+	frame_close(&fr);
+	if (init_end)
+		strcpy(src.end, "text");
+	sscanf(src.end, "%15s %15s %499s", word, mode, prefix);
+	logline("screen: ends (%s)", src.end);
+	if (!strcmp(word, "start") && *prefix) {
+		struct job start = { !strcmp(mode, "stretch") ? PICTURE_STRETCH : PICTURE_FIT, prefix, NULL };
+
+		console_mode(0, 1);
+		reply[0] = 0;
+		if (show_lit(&start, NULL))
+			logline("screen: %s", reply);
+	} else if (strcmp(word, "next") || !drawn) {
+		stop_all("the screen ends");
+		console_mode(0, 0);
+	}
+	if (src.dir) {
+		snprintf(path, sizeof(path), "%s/up", src.dir);
+		unlink(path);
+	}
+	prctl(PR_SET_PDEATHSIG, 0);
+	n = held_count();
+	if (n) {
+		leave_masters();
+		init_file(getpid());
+	}
+	if (write(done, "", 1) < 0)
+		logline("screen: %s", strerror(errno));
+	close(done);
+	if (n)
+		hold_pictures();
 	_exit(0);
+}
+
+static pid_t screen_child;
+
+static void screen_signal(int sig)
+{
+	(void)sig;
+	if (screen_child > 0)
+		kill(screen_child, SIGTERM);
+}
+
+static int screen_mode(const char *from)
+{
+	char path[300], word;
+	int done[2];
+	ssize_t r;
+
+	log_to_kernel();
+	if (strlen(from) > 200 || pipe2(done, O_CLOEXEC))
+		return 1;
+	screen_child = fork();
+	if (screen_child < 0)
+		return 1;
+	if (!screen_child) {
+		close(done[0]);
+		screen_draw(from, done[1]);
+	}
+	close(done[1]);
+	/* (the pipes of the program that asks are of the one that draws: that one's end is seen there) */
+	close(0);
+	close(1);
+	signal(SIGTERM, screen_signal);
+	signal(SIGINT, screen_signal);
+	signal(SIGHUP, SIG_IGN);
+	do
+		r = read(done[0], &word, 1);
+	while (r < 0 && errno == EINTR);
+	if (r == 1)
+		return 0;
+	logline("screen: the process that draws has gone: the console shows its text");
+	console_mode(0, 0);
+	if (strcmp(from, "-")) {
+		snprintf(path, sizeof(path), "%s/up", from);
+		unlink(path);
+	}
+	return 1;
 }
 
 static int usage(void)
 {
-	fputs("usage: hades-picture serve | show <fit|stretch> <boot|kodi> <picture> [<card> [text=<line>]] | release |\n"
-	      "       stop | fb <fit|stretch> <picture> [<card> [text=<line>]] | fb black | init <fit|stretch> <picture>\n",
+	fputs("usage: hades-picture serve | show <fit|stretch> <boot|kodi> <picture> | show scene <boot|kodi> | release | stop |\n"
+	      "       fb <fit|stretch> <picture> | fb scene | fb black | init <fit|stretch> <picture> | init scene |\n"
+	      "       screen <folder>|- | text\n",
 	      stderr);
 	return 2;
 }
 
 int main(int argc, char **argv)
 {
-	char msg[1024];
+	struct job job = { PICTURE_FIT, NULL, NULL };
+	int picture, scene;
 
 	if (argc < 2)
 		return usage();
+	picture = argc >= 4 && (!strcmp(argv[2], "fit") || !strcmp(argv[2], "stretch"));
+	scene = argc >= 3 && !strcmp(argv[2], "scene");
 	if (!strcmp(argv[1], "serve") && argc == 2)
 		return serve();
-	if (!strcmp(argv[1], "init") && argc == 4 && (!strcmp(argv[2], "fit") || !strcmp(argv[2], "stretch")))
-		return init_mode(!strcmp(argv[2], "fit") ? PICTURE_FIT : PICTURE_STRETCH, argv[3]);
-	if (!strcmp(argv[1], "fb") && argc == 3 && !strcmp(argv[2], "black")) {
-		int r = fb_draw(PICTURE_FIT, NULL, NULL, NULL, 1, 1, msg, sizeof(msg));
-
-		printf("%s %s\n", r ? "no" : "ok", msg);
-		return r ? 1 : 0;
+	if (!strcmp(argv[1], "screen") && argc == 3)
+		return screen_mode(argv[2]);
+	if (!strcmp(argv[1], "text") && argc == 2) {
+		console_mode(0, 0);
+		return 0;
 	}
-	if (!strcmp(argv[1], "fb") && argc >= 4 && argc <= 6 &&
-	    (!strcmp(argv[2], "fit") || !strcmp(argv[2], "stretch"))) {
-		char *text = argc == 6 && !strncmp(argv[5], "text=", 5) ? text_of(argv[5] + 5) : NULL;
-		int r;
+	if (!strcmp(argv[1], "menu") && (argc == 5 || argc == 6)) {
+		char err[1024] = "";
+		bool cut = false;
+		int n = studio_ready(err, sizeof(err)) ? -1 : menu_draw(&studio, argv[2], argv[3], argv[4], argv[5], &cut, err, sizeof(err));
 
-		if (argc == 6 && !text)
+		if (n > 0)
+			printf("ok %d screens%s\n", n, cut ? ", with a text cut short" : "");
+		else
+			printf("no %s\n", n ? err : "screen in the theme");
+		return n > 0 ? 0 : 1;
+	}
+	if (!strcmp(argv[1], "init") || !strcmp(argv[1], "fb")) {
+		int black = !strcmp(argv[1], "fb") && argc == 3 && !strcmp(argv[2], "black"), r;
+		char msg[1024];
+
+		if (scene && argc == 3) {
+			job.scene = scene_in();
+			if (!job.scene)
+				return 1;
+		} else if (picture && argc == 4) {
+			job.mode = !strcmp(argv[2], "fit") ? PICTURE_FIT : PICTURE_STRETCH;
+			job.prefix = argv[3];
+		} else if (!black) {
 			return usage();
-		r = fb_draw(!strcmp(argv[2], "fit") ? PICTURE_FIT : PICTURE_STRETCH, argv[3], argc >= 5 ? argv[4] : NULL,
-			    text, 0, 1, msg, sizeof(msg));
-
+		}
+		if (!strcmp(argv[1], "init"))
+			return init_mode(&job);
+		r = fb_draw(black ? NULL : &job, 1, NULL, msg, sizeof(msg));
 		printf("%s %s\n", r ? "no" : "ok", msg);
 		return r ? 1 : 0;
 	}
-	if ((!strcmp(argv[1], "show") && argc >= 5 && argc <= 7 && (argc < 7 || !strncmp(argv[6], "text=", 5))) ||
+	if ((!strcmp(argv[1], "show") && ((picture && argc == 5) || (scene && argc == 4))) ||
 	    ((!strcmp(argv[1], "release") || !strcmp(argv[1], "stop")) && argc == 2))
 		return client(argc, argv);
 	return usage();

@@ -52,8 +52,6 @@ pgrep -f '^qemu-system-x86_64' > /dev/null && early "another qemu-system-x86_64 
 log "# image $(basename "$IMGGZ") sha256 $(sha256sum "$IMGGZ" | cut -c1-16)... tree $(git -C "$TREE" log -1 --format=%h 2> /dev/null) start $(date -u +%FT%TZ)"
 
 # --- hades-picture of the tree and its mutant, with the toolchain of the build folder (as package.mk builds it)
-SR=$B/toolchain/x86_64-libreelec-linux-gnu/sysroot
-CC=$B/toolchain/bin/x86_64-libreelec-linux-gnu-gcc
 S=$TREE/packages/sysutils/hades-picture/src
 rm -rf pay; mkdir pay
 python3 -I - "$S/hades-picture.c" mutant.c nowait.c << 'PY' || early "the mutants could not be made (their text is no longer in hades-picture.c: write it again)"
@@ -66,11 +64,9 @@ nowait = s.replace(busy, "if (access(HELD_FLAG, F_OK)) {")
 open(sys.argv[3], "w").write(nowait)
 open(sys.argv[2], "w").write(nowait.replace(look, "\tif (0) {\n\t\tint n = let_go();"))
 PY
-for v in tree mutant nowait; do
-  src=$S/hades-picture.c; [ $v != tree ] && src=$v.c
-  "$CC" -O2 -std=gnu11 -Wall -Wextra -I"$SR/usr/include/libdrm" -I"$SR/usr/include" -I"$S" -o pay/hades-picture-$v "$src" \
-    "$S/picture.c" -L"$SR/usr/lib" -ldrm -Wl,-Bstatic -lpng16 -lz -Wl,-Bdynamic -lm > cc-$v.log 2>&1 || early "hades-picture ($v) did not compile: $W/cc-$v.log"
-done
+bash "$KIT/screens_build.sh" program "$TREE" "$B" "$W/pay" hades-picture-tree="$S/hades-picture.c" hades-picture-mutant="$W/mutant.c" \
+  hades-picture-nowait="$W/nowait.c" > cc.log 2>&1 || early "hades-picture did not compile: $W/cc.log"
+rm -f pay/hb.o
 # a picture of the start that takes seconds to load: 12000x12000, one colour (a small file)
 python3 -I - pay/slow.png << 'PY' || early "cannot make the slow picture"
 import sys, zlib, struct

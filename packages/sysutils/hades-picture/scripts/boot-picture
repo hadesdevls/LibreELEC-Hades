@@ -17,9 +17,15 @@
 #
 # Not where the console has taken the screen (it had text to show: an error, a check of a disk, or a BIOS start, whose
 # console is not deferred), nor once Kodi was started (hades-picture release). The journal says what was done.
+#
+# Where the init had a screen of its own in this start (an update that did not go in, a question at the computer), it left
+# the picture of the start on the displays after it, and /dev/.hades_picture (its hades_screen_back): the console has had
+# the screen then, but has nothing to show. That file has what the init laid over the picture (what starts by itself and is
+# new, a clean start) as a scene, or nothing: the same is drawn here.
 
 KODI=/run/hades-picture.kodi
 SPLASH=/usr/share/splash/splash
+SCENE=/dev/.hades_picture
 
 say() {
   echo "hades-boot-picture: $*"
@@ -52,7 +58,16 @@ while :; do
 done
 fb="$(cat /sys/class/graphics/fb0/name 2>/dev/null)"
 
-if console_shown; then
+# $1: show, asked of the service (which does not draw once Kodi was started), or fb, into the frame buffer
+draw() {
+  if [ -s ${SCENE} ]; then
+    if [ "$1" = show ]; then hades-picture show scene boot <${SCENE}; else hades-picture fb scene <${SCENE}; fi && return 0
+    # (without what is laid over it, sooner than nothing)
+  fi
+  if [ "$1" = show ]; then hades-picture show ${mode} boot ${picture}; else hades-picture fb ${mode} ${picture}; fi
+}
+
+if [ ! -e ${SCENE} ] && console_shown; then
   say "the console has the screen (it had text to show): left as it is"
   exit 0
 fi
@@ -73,23 +88,23 @@ for status in /sys/class/drm/card*-*/status; do
   [ "$(cat "${status}" 2>/dev/null)" = "connected" ] && connected=$((connected + 1))
 done
 
-said="$(hades-picture show ${mode} boot ${picture})"
+said="$(draw show)"
 r=$?
 if [ ${r} = 3 ]; then
   # no display is on yet (the driver lights them when its frame buffer is first shown): one display shows the
   # frame buffer at its full size; several are lit black first, and each then gets its own picture
   if [ ${connected} -ge 2 ]; then
     hades-picture fb black >/dev/null
-    said="$(hades-picture show ${mode} boot ${picture})"
+    said="$(draw show)"
     r=$?
   else
-    said="$(hades-picture fb ${mode} ${picture})"
+    said="$(draw fb)"
     r=$?
   fi
 fi
 if [ ${r} != 0 ] && [ ! -e ${KODI} ] && [ -n "${said##no Kodi was started*}" ]; then
   # (as the init draws it: one picture in the frame buffer, at its size)
-  said="${said}; then $(hades-picture fb ${mode} ${picture})"
+  said="${said}; then $(draw fb)"
 fi
 say "fb0 (${fb}) after $((waited / 10)) s, ${connected} connected display(s): ${said}"
 exit 0

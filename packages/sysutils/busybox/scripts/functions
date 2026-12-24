@@ -24,6 +24,196 @@ hidecursor() {
   fi
 }
 
+# LibreELEC Hades: a screen (packages/sysutils/hades-picture) over the text of the console: what is going on, in the
+# language of the person, with how far it is come. The text is written on the console all the same, letter by letter,
+# and it is what shows wherever a screen cannot be drawn, and as soon as one fails: nothing here stops a script or
+# changes what it does.
+#
+#   screen_new <layout> [<language>]     begins the lines of a scene (src/screens.h of hades-picture has them all)
+#   screen_line <word> <field>...        one of its lines; screen_text makes a field out of any text, and screen_word
+#                                        what goes into a text of the catalogs
+#   screen_steps <text>...               the steps of the whole, the first one now; screen_step <n>: the n-th
+#   screen_on [<progress> ...]           shows it (from now on StartProgress says there how far it is). 1: not drawn
+#   screen_put <progress> ...            "spin", "percent <n>", "file <bytes> <path>", "count <seconds>" or nothing
+#   screen_off text                      the console shows its text, all that was written on it
+#   screen_off next                      another screen follows
+#   screen_off start <fit|stretch> <picture>   the start goes on, behind its picture
+SCREEN_DIR=/dev/.hades_screen
+SCREEN_KIT=/usr/share/hades-picture
+SCREEN_TAB="$(echo -e "\t")"
+SCREEN=""
+SCREEN_HEAD="" SCREEN_STEPS="" SCREEN_STEP=1
+
+# Can a screen be drawn, and is it wanted? Not where the kernel line asks for the text (nosplash, progress, debugging,
+# textmode), nor where the text goes to a serial port. (The first look is by the shell itself: at the very end of the
+# init, /sys is in the system already, and no applet is found)
+screen_can() {
+  local w
+  [ -e /sys/class/graphics/fb0 ] && [ -d $SCREEN_KIT/fonts ] && [ -x /usr/bin/hades-picture ] || return 1
+  for w in $(cat /proc/cmdline 2>/dev/null); do
+    case "$w" in
+      nosplash | progress | debugging | textmode | systemd.unit=*) return 1 ;;
+    esac
+  done
+  case "$(cat /sys/class/tty/console/active 2>/dev/null)" in
+    *tty[0-9]) return 0 ;;
+  esac
+  return 1
+}
+
+screen_new() {
+  SCREEN_HEAD="layout$SCREEN_TAB$1
+lang$SCREEN_TAB${2:-en_gb}
+"
+  SCREEN_STEPS="" SCREEN_STEP=1
+}
+
+screen_line() {
+  local l="$1" f
+  shift
+  for f in "$@"; do
+    l="$l$SCREEN_TAB$f"
+  done
+  SCREEN_HEAD="$SCREEN_HEAD$l
+"
+}
+
+screen_text() {
+  echo "=$(screen_word "$1")"
+}
+
+# (what goes into a text of the catalogs, as the name of a disk: without "=")
+screen_word() {
+  printf '%s' "$1" | tr '\t\n' '  '
+}
+
+# The language that the person chose: the one of Kodi (locale.language of its settings), wherever the storage is now;
+# before the storage is there, the one that the boot menu is drawn in (EFI/BOOT/hades-lang/ready: the init,
+# hades_menu_lang). Nothing where nobody chose one: Kodi starts in English, so English is a choice once the assistant of
+# the first start, which asks for the language, was gone through. (Only regular files that are not links, their first
+# MiB: the busybox of the initramfs has no head -c.)
+screen_lang_chosen() {
+  local f l=""
+  for f in /sysroot/storage/.kodi/userdata/guisettings.xml /storage/.kodi/userdata/guisettings.xml; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      l=$(dd if="$f" bs=1048576 count=1 2>/dev/null |
+        sed -n 's/.*<setting id="locale\.language"[^>]*>resource\.language\.\([a-z_@]*\)<\/setting>.*/\1/p' | head -n 1)
+      f=${f%/*}/addon_data/service.libreelec.settings/oe_settings.xml
+      [ "$l" != en_gb ] || { [ -f "$f" ] && [ ! -L "$f" ] &&
+        dd if="$f" bs=1048576 count=1 2>/dev/null | grep -q '<wizard_completed>True</wizard_completed>'; } || l=""
+      break
+    fi
+  done
+  for f in /sysroot/flash/EFI/BOOT/hades-lang/ready /flash/EFI/BOOT/hades-lang/ready; do
+    [ -z "$l" ] && [ -f "$f" ] && [ ! -L "$f" ] && l=$(dd if="$f" bs=64 count=1 2>/dev/null | sed -n '1s/ .*//p')
+  done
+  case "$l" in
+    *[!a-z_@]* | *_*_* | ??????????????*) ;;
+    [a-z][a-z] | [a-z][a-z][a-z] | [a-z][a-z]_* | [a-z][a-z][a-z]_*) echo "$l" ;;
+  esac
+}
+
+# The language of the screens: that one, or English
+screen_lang() {
+  local l
+  l=$(screen_lang_chosen)
+  echo "${l:-en_gb}"
+}
+
+# The languages of a notice that a person has to understand whether or not one was chosen yet (that the interface is on
+# another screen, that it does not start): the one that was chosen, or English and Spanish
+screen_langs() {
+  local l
+  l=$(screen_lang_chosen)
+  echo "${l:-en_gb es_es}"
+}
+
+# A title and the line under it, in each of those languages:
+#   screen_each "<languages>" title|cardtitle <text> [<text of the line> [<what goes into it>]]
+screen_each() {
+  local l w="$2" langs="$1" sub=subtitle rest=line
+  [ "$w" = title ] || { sub=cardsubtitle; rest=cardline; }
+  shift 2
+  for l in $langs; do
+    screen_line lang "$l"
+    screen_line $w "$1"
+    [ -z "$2" ] || screen_line $rest "$2" ${3:+"$(screen_word "$3")"}
+    w=$sub
+  done
+}
+
+screen_steps() {
+  SCREEN_STEPS="$*" SCREEN_STEP=1
+}
+
+screen_step() {
+  SCREEN_STEP=$1
+}
+
+# (whole or not at all: the file is put in its place once it is written)
+screen_put() {
+  local n=0 s f l="$1"
+  [ -n "$SCREEN" ] || return 0
+  shift
+  for f in "$@"; do
+    l="$l$SCREEN_TAB$f"
+  done
+  {
+    echo "$SCREEN_HEAD"
+    for s in $SCREEN_STEPS; do
+      n=$((n + 1))
+      if [ $n -lt $SCREEN_STEP ]; then f=done; elif [ $n -eq $SCREEN_STEP ]; then f=now; else f=next; fi
+      echo "step$SCREEN_TAB$f$SCREEN_TAB$s"
+    done
+    echo "$l"
+  } >$SCREEN/scene.new 2>/dev/null && mv -f $SCREEN/scene.new $SCREEN/scene 2>/dev/null
+  return 0
+}
+
+screen_on() {
+  local n=0 pid
+  if [ -n "$SCREEN" ] && [ -e $SCREEN/up ]; then
+    screen_put "$@"
+    return 0
+  fi
+  SCREEN=""
+  screen_can || return 1
+  rm -rf $SCREEN_DIR
+  ( umask 077 && mkdir -p $SCREEN_DIR ) 2>/dev/null || return 1
+  SCREEN=$SCREEN_DIR
+  screen_put "$@"
+  hades-picture screen $SCREEN_DIR </dev/null >/dev/null 2>&1 &
+  pid=$!
+  # (a moment; three seconds at the most, and the text stays)
+  while [ ! -e $SCREEN/up ]; do
+    n=$((n + 1))
+    if [ $n -gt 60 ] || ! kill -0 $pid 2>/dev/null; then
+      screen_off text
+      return 1
+    fi
+    usleep 50000
+  done
+  return 0
+}
+
+screen_off() {
+  local n=0
+  [ -n "$SCREEN" ] || return 0
+  SCREEN=""
+  echo "$*" >$SCREEN_DIR/end.new 2>/dev/null && mv -f $SCREEN_DIR/end.new $SCREEN_DIR/end 2>/dev/null
+  while [ -e $SCREEN_DIR/up ]; do
+    n=$((n + 1))
+    if [ $n -gt 60 ]; then
+      # (it does not answer: without it, the console shows its text)
+      kill -9 $(cat $SCREEN_DIR/up) 2>/dev/null
+      rm -f $SCREEN_DIR/up
+      hades-picture text
+    fi
+    usleep 50000
+  done
+  return 0
+}
+
 # Start a progress meter
 # $1: spinner, percent, countdown
 # $2: message to display
