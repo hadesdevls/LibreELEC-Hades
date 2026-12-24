@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:06:43 +0000
+Subject: [PATCH] [Hades][Web] Take two names that TinyXML leaves alone
+
+XBMCTinyXML.h defines TEXT as TINYXML_TEXT, so Op::TEXT and Arg::TEXT
+had another name in the files that read XML first, and LTO said so: the
+same type was not the same in all of them. The numbers were, so nothing
+that a phone asked for went wrong.
+---
+ xbmc/network/hadesweb/HadesWeb.cpp |  2 +-
+ xbmc/network/hadesweb/Orders.h     | 10 +++++-----
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index ba711147b40af728557554812c2e6e7f586a0329..7c2f78ab45c00a5641cd0f785840b59fba07c45d 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -587,7 +587,7 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+       // (nor can sound that goes out as it is in the file be made silent here)
+       return !Receiver() && Player()->IsPassthrough() ? Done(ticket, Result::NOTHING)
+                                                       : act(true, CAction(ACTION_MUTE));
+-    case Op::TEXT:
++    case Op::TYPED:
+     case Op::TEXT_DONE:
+       CInputLevel::Next(level);
+       CInputLevel::Taken();
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index d64ff0a49deff57cdca15ce49a2c4314923b37fb..0a3f8584b38e5c881685f3355f2908decac74975 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -62,7 +62,7 @@ enum class Op : uint8_t
+   VOLUME_BY = 32, //!< steps, signed
+   VOLUME_TO = 33, //!< in hundredths
+   MUTE = 34,
+-  TEXT = 48, //!< what the text that the TV asks for is so far
++  TYPED = 48, //!< what the text that the TV asks for is so far
+   TEXT_DONE = 49, //!< ... and it is whole
+   COVER = 64, //!< the picture of what plays
+ };
+@@ -71,7 +71,7 @@ enum class Arg : uint8_t
+ {
+   NONE,
+   NUMBER, //!< 4 bytes, little endian, signed
+-  TEXT, //!< UTF-8 to the end of the message
++  WORDS, //!< UTF-8 to the end of the message
+ };
+ 
+ //! What has to be in front on the TV
+@@ -114,8 +114,8 @@ inline constexpr std::array RULES{
+     Rule{Op::VOLUME_BY, Level::GUEST, Arg::NUMBER, Needs::NOTHING, -20, 20},
+     Rule{Op::VOLUME_TO, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, 100},
+     Rule{Op::MUTE, Level::GUEST, Arg::NONE, Needs::NOTHING},
+-    Rule{Op::TEXT, Level::REMOTE, Arg::TEXT, Needs::KEYBOARD},
+-    Rule{Op::TEXT_DONE, Level::REMOTE, Arg::TEXT, Needs::KEYBOARD},
++    Rule{Op::TYPED, Level::REMOTE, Arg::WORDS, Needs::KEYBOARD},
++    Rule{Op::TEXT_DONE, Level::REMOTE, Arg::WORDS, Needs::KEYBOARD},
+     Rule{Op::COVER, Level::GUEST, Arg::NONE, Needs::NOTHING},
+ };
+ 
+@@ -182,7 +182,7 @@ inline std::optional<Order> ParseOrder(View message)
+       if (order.number < rule->least || order.number > rule->most)
+         return std::nullopt;
+       break;
+-    case Arg::TEXT:
++    case Arg::WORDS:
+       if (rest.size() > MOST_TEXT)
+         return std::nullopt;
+       order.text.assign(rest.begin(), rest.end());
