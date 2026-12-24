@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 19 Dec 2026 14:58:19 +0000
+Subject: [PATCH] [Video] Look in a .tar.gz beside a video, not play it as its
+ audio.
+
+The scans for external audio and subtitles list files with the VFS
+add-ons' extensions too, so that archives beside a video are looked in.
+A file was taken as an archive when its extension was in the archive
+list, but URIUtils::GetExtension() gives .tar.gz, .tar.bz2 and .tar.xz,
+which only the compound list has. Such an archive named for the video
+was then added as an external audio stream and subtitle of it.
+
+With vfs.libarchive, a movie in Film.tar.gz played with the archive as
+an extra audio stream, which ffmpeg took for E-AC3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5e6d695eef2a097eb2eccc49f11da25ec9434f31)
+---
+ xbmc/Util.cpp          | 10 ++++------
+ xbmc/test/TestUtil.cpp | 19 +++++++++++++++++++
+ 2 files changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/Util.cpp b/xbmc/Util.cpp
+index 85b5a406829929093cd2533d47b12f08d1c4199d..fdaa3539bbb29e91c9a0d21883e5581fa4c433c6 100644
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -2002,13 +2002,11 @@ int CUtil::DetermineArchiveAndScanForAssociatedItems(const std::string& path,
+                                                      std::vector<std::string>& associatedFiles,
+                                                      int depth /* = 0 */)
+ {
+-  std::string archiveExtensions{CServiceBroker::GetFileExtensionProvider().GetArchiveExtensions()};
+-  if (!archiveExtensions.empty() && archiveExtensions.back() != '|')
+-    archiveExtensions += '|';
+-  const std::string extension{URIUtils::GetExtension(path)};
+-
++  // .tar.gz and the like are only in the compound list
++  const auto& extensions{CServiceBroker::GetFileExtensionProvider()};
+   if (URIUtils::IsRAR(path) || URIUtils::IsZIP(path) ||
+-      (!extension.empty() && archiveExtensions.find(extension + "|") != std::string::npos))
++      URIUtils::HasExtension(path, extensions.GetArchiveExtensions() + '|' +
++                                       extensions.GetCompoundArchiveExtensions()))
+   {
+     return ScanArchiveForAssociatedItems(path, videoName, item_exts, associatedFiles, depth);
+   }
+diff --git a/xbmc/test/TestUtil.cpp b/xbmc/test/TestUtil.cpp
+index 250793c893d812908df2d57e6a6605cc1aa9ae66..ab27564c01a239201e7c53cc9c4755eb1a52f271 100644
+--- a/xbmc/test/TestUtil.cpp
++++ b/xbmc/test/TestUtil.cpp
+@@ -1315,6 +1315,25 @@ TEST(TestUtil, IsAnotherVersionsFile)
+                                             "/movies/M3GAN/M3GAN.mkv"));
+ }
+ 
++namespace
++{
++class CUtilArchiveCheck : public CUtil
++{
++public:
++  using CUtil::DetermineArchiveAndScanForAssociatedItems;
++};
++} // namespace
++
++// A video's .tar.gz is an archive to look in, not its audio or subtitle
++TEST(TestUtil, ACompoundArchiveIsLookedIn)
++{
++  std::vector<std::string> found;
++  EXPECT_NE(-1, CUtilArchiveCheck::DetermineArchiveAndScanForAssociatedItems(
++                    "/movies/Film.tar.gz", "Film", {".srt"}, found));
++  EXPECT_EQ(-1, CUtilArchiveCheck::DetermineArchiveAndScanForAssociatedItems(
++                    "/movies/Film.ac3", "Film", {".srt"}, found));
++}
++
+ //! The external audio found for playlist 800 of the disc, sorted
+ class TestVersionAudio : public TestVersionSubtitles
+ {
