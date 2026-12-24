@@ -313,6 +313,12 @@ stage_gamut() {
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
   rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
   O=$RG_W/gamut; rg_fresh "$O" "$O/out"
+  if $RG_PY "$TS/gamut_queue/queue.py" "$K/tools/dvbridge/dvbridge_render.c" "$O" > "$O/queue.log" 2>&1 &&
+     [ "$(tail -n 1 "$O/queue.log")" = "GAMUT QUEUE PASSED" ]; then
+    rg_item gamut-queue PASSED "79 checks and six negative controls, including concurrent readers"
+  else
+    rg_item gamut-queue FAILED "see $O/queue.log"
+  fi
   # --- gamut-table: the test made from hdrsdr_test.c; the bridge as it is, with a finer table it cannot make, mutants
   if ! $RG_PY "$TS/gamut_table_mktest.py" "$TS/hdrsdr_test.c" "$O/gamut_table_test.c" > "$O/mktest.log" 2>&1; then
     rg_item gamut-table FAILED "gamut_table_mktest.py no longer applies to hdrsdr_test.c: $(tail -n 1 "$O/mktest.log")"
