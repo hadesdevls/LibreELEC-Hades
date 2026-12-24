@@ -17,16 +17,23 @@
 #include "video/Bookmark.h"
 
 #include <algorithm>
+#include <utility>
 
 extern IAE* g_testActiveAE;
 
 namespace
 {
 // every frame carries its number, as those of engine_pause_pcm.cpp, so that it says it at any volume: left / right =
-// 2 (n + 1) / SCALE
+// 2 (n + 1) / SCALE, with reversed left polarity on the second disc.
 constexpr double SCALE = 524288.0;
 constexpr unsigned int RATE = 48000;
 constexpr double FADE_MS = 80; // PAPlayer's FAST_XFADE_TIME
+
+// The servers have the same share and file name. The decoder records its
+// source once, at open, so a later playlist notification cannot change it.
+constexpr char FIRST_DISC[] = "smb://one.invalid/music/album.flac";
+constexpr char SECOND_DISC[] = "smb://two.invalid/music/album.flac";
+std::atomic<unsigned int> g_discOpens{0};
 
 // where the decoder is
 class TestCodec : public ICodec
@@ -45,6 +52,7 @@ public:
   }
   bool CanInit() override { return true; }
   long next = 0;
+  int polarity = 1;
   bool alternate{false};
   int stream{0};
 };
@@ -192,6 +200,12 @@ bool CAudioDecoder::Create(const CFileItem& item, int64_t seekOffset, int, const
 {
   auto* codec = new TestCodec;
   codec->alternate = item.GetPath() == "alternate.test";
+  if (item.GetDynPath() == FIRST_DISC || item.GetDynPath() == SECOND_DISC)
+  {
+    ++g_discOpens;
+    if (item.GetDynPath() == SECOND_DISC)
+      codec->polarity = -1;
+  }
   codec->m_format.m_dataFormat = AE_FMT_FLOAT;
   codec->m_format.m_sampleRate = RATE;
   if (item.HasProperty("test_rate"))
@@ -260,7 +274,7 @@ void* CAudioDecoder::GetData(unsigned int samples)
   auto* codec = static_cast<TestCodec*>(m_codec);
   for (unsigned int i = 0; i + 1 < samples; i += 2, ++codec->next)
   {
-    m_outputBuffer[i] = static_cast<float>((codec->next + 1) / SCALE);
+    m_outputBuffer[i] = static_cast<float>(codec->polarity * (codec->next + 1) / SCALE);
     m_outputBuffer[i + 1] = 0.5f;
   }
   return m_outputBuffer;
@@ -486,12 +500,17 @@ protected:
     PAPlayer* player{nullptr};
     std::vector<CFileItem> next;
     std::vector<int64_t> started;
+    std::vector<std::string> sources;
     bool deferred{false};
     std::atomic<unsigned int> pending{0};
     unsigned int requests{0};
     std::atomic<bool> ended{false};
 
-    void OnAVStarted(const CFileItem& item) override { started.push_back(item.GetStartOffset()); }
+    void OnAVStarted(const CFileItem& item) override
+    {
+      started.push_back(item.GetStartOffset());
+      sources.push_back(item.GetDynPath());
+    }
     void OnPlayBackEnded() override { ended = true; }
     void OnQueueNextItem() override
     {
@@ -510,14 +529,23 @@ protected:
     }
   };
 
-  void Play(CFileItem item, std::vector<CFileItem> next, long first, long end, bool deferred = false)
+  void Play(CFileItem item,
+            std::vector<CFileItem> next,
+            long first,
+            long end,
+            bool deferred = false,
+            std::pair<long, long> secondDisc = {})
   {
     Playlist queue;
     queue.deferred = deferred;
     queue.next = std::move(next);
     std::vector<int64_t> starts{item.GetStartOffset()};
+    std::vector<std::string> sources{item.GetDynPath()};
     for (const auto& track : queue.next)
+    {
       starts.push_back(track.GetStartOffset());
+      sources.push_back(track.GetDynPath());
+    }
     {
       PAPlayer player(queue);
       queue.player = &player;
@@ -542,6 +570,7 @@ protected:
       player.CloseFile();
     }
     EXPECT_EQ(queue.started, starts);
+    EXPECT_EQ(queue.sources, sources);
     EXPECT_EQ(queue.requests, starts.size());
 
     // Check the samples in device order. A leading or trailing silent
@@ -550,6 +579,7 @@ protected:
     long cursor = first;
     size_t quiet = 0;
     size_t gaps = 0;
+    size_t wrongSource = 0;
     double error = 0;
     for (const auto& piece : Device::Get().Pieces())
     {
@@ -572,7 +602,12 @@ protected:
         ASSERT_TRUE(std::isfinite(l));
         gaps += quiet;
         quiet = 0;
-        const double n = l / r * SCALE / 2 - 1;
+        // Check the sign against the requested interval independently of the
+        // decoder and the callbacks. Its magnitude still identifies each frame.
+        const bool other = cursor >= secondDisc.first && cursor < secondDisc.second;
+        if (std::signbit(l) != other)
+          ++wrongSource;
+        const double n = (other ? -l : l) / r * SCALE / 2 - 1;
         error = std::max(error, std::abs(n - cursor));
         ++cursor;
       }
@@ -581,6 +616,8 @@ protected:
            first, end, cursor - first, error, gaps);
     EXPECT_EQ(cursor, end);
     EXPECT_EQ(gaps, 0u);
+    printf("CUE frames from another source %zu\n", wrongSource);
+    EXPECT_EQ(wrongSource, 0u);
     EXPECT_LE(error, 0.125);
   }
 };
@@ -630,6 +667,38 @@ TEST_F(CuePlayback, AtTheEnd)
 TEST_F(CuePlayback, PlaylistAnswersOnAnotherThread)
 {
   Play(Track(1000, 1740), {Track(1740, 2213), Track(2213, 2280)}, 48000, 2280 * 48, true);
+}
+
+TEST_F(CuePlayback, SamePathOnAnotherServerAndBack)
+{
+  auto first = Track(1000, 1700, RATE, FIRST_DISC);
+  auto middle = Track(1700, 2250, RATE, "musicdb://songs/2.flac");
+  middle.SetDynPath(SECOND_DISC);
+  auto last = Track(2250, 2650, RATE, FIRST_DISC);
+  ASSERT_EQ(first.GetDynURL().GetFileName(), middle.GetDynURL().GetFileName());
+  ASSERT_NE(first.GetDynPath(), middle.GetDynPath());
+
+  // The test thread supplies each next song while the player is running.
+  // Only frames [81600, 108000) should carry the second decoder's polarity.
+  const auto before = g_discOpens.load();
+  Play(first, {middle, last}, 48000, 127200, true, {81600, 108000});
+  EXPECT_EQ(g_discOpens.load() - before, 3u);
+}
+
+TEST_F(CuePlayback, LibraryTracksShareTheSameSource)
+{
+  auto first = Track(1000, 1740, RATE, "musicdb://songs/1.flac");
+  auto next = Track(1740, 2213, RATE, "musicdb://songs/2.flac");
+  first.SetDynPath(FIRST_DISC);
+  next.SetDynPath(FIRST_DISC);
+  ASSERT_NE(first.GetPath(), next.GetPath());
+  ASSERT_EQ(first.GetDynPath(), next.GetDynPath());
+
+  // Reopening at the right position could give identical samples. Count
+  // actual decoder opens to verify that one decoder served both tracks.
+  const auto before = g_discOpens.load();
+  Play(first, {next}, 48000, 106224);
+  EXPECT_EQ(g_discOpens.load() - before, 1u);
 }
 
 TEST_F(CuePlayback, AdjacentTracksAtCdRate)

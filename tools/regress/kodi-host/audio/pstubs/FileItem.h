@@ -25,8 +25,9 @@ public:
   CFileItem() = default;
   explicit CFileItem(const std::string& path) : m_path(path) {}
   const std::string& GetPath() const { return m_path; }
-  const std::string& GetDynPath() const { return m_path; }
-  CURL GetDynURL() const { return CURL(m_path); }
+  void SetDynPath(const std::string& path) { m_dynPath = path; }
+  const std::string& GetDynPath() const { return m_dynPath.empty() ? m_path : m_dynPath; }
+  CURL GetDynURL() const { return CURL(GetDynPath()); }
   int64_t GetStartOffset() const { return m_start; }
   void SetStartOffset(int64_t value) { m_start = value; }
   int64_t GetEndOffset() const { return m_end; }
@@ -44,6 +45,7 @@ public:
 
 private:
   std::string m_path;
+  std::string m_dynPath;
   int64_t m_start{0};
   int64_t m_end{0};
   MUSIC_INFO::CMusicInfoTag m_tag;

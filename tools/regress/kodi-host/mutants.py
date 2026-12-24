@@ -4089,6 +4089,17 @@ MUTANTS = [
     m('audio-music-fade-feed-seeks', PAP,
       [('  if (!fadingToPause && !si->m_playNextTriggered && ', '  if (!si->m_playNextTriggered && ')],
       {'audio-paplayer': '-'}),
+    # Two servers can have the same file name. Conversely, separate library entries
+    # can share one decoder when the effective source and track boundaries agree.
+    m('audio-music-cue-share-filename', PAP,
+      [('      const auto& nextPath = file.GetDynPath();\n', ''),
+       ('!nextPath.empty() && nextPath == m_currentStream->m_fileItem->GetDynPath())',
+        'file.GetDynURL().GetFileName() == m_currentStream->m_fileItem->GetDynURL().GetFileName())')],
+      {'audio-paplayer': '-'}),
+    m('audio-music-cue-library-id', PAP,
+      [('!nextPath.empty() && nextPath == m_currentStream->m_fileItem->GetDynPath())',
+        '!nextPath.empty() && file.GetPath() == m_currentStream->m_fileItem->GetPath())')],
+      {'audio-paplayer': '-'}),
     # A failed prime or resume gap leaves the application's packet untouched. The driver
     # in engine_recovery.cpp records the exact opening, packet, clock and accounting.
     m('audio-recovery-gap', AAS,
