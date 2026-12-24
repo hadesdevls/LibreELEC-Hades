@@ -143,7 +143,7 @@ export function volume() {
   }};
 }
 
-const FORMATS = {dv: 'Dolby Vision', hdr10plus: 'HDR10+', pq: 'HDR10', hlg: 'HLG', sdr: 'SDR', hdrgamma: 'HDR'};
+export const FORMATS = {dv: 'Dolby Vision', hdr10plus: 'HDR10+', pq: 'HDR10', hlg: 'HLG', sdr: 'SDR', hdrgamma: 'HDR'};
 const kindOf = badge => Object.keys(FORMATS).find(k => badge.split(',')[0] === FORMATS[k]);
 /** What the TV gets, in a sentence, in three steps and in figures: of what the player says of it, and nothing more */
 function story() {

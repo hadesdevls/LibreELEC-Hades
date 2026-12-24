@@ -19,9 +19,11 @@ import {t, computer, begin as language} from './text.js';
 const STORE = 'hades-web-section';
 const wide = matchMedia('(min-width: 1180px) and (min-height: 560px)');
 const app = document.getElementById('app');
-const mine = () => SECTIONS.filter(s => level() >= s.level && (!s.wide || wide.matches));
-let section = null, within, parts = [], built = '';
-const what = () => (state.phase === 'in' ? ['in', level(), wide.matches]
+// (while the player does not answer there is one, for every phone that is in: what happens, and what can be done)
+const mine = () => state.rescue ? SECTIONS.filter(s => s.id === 'unseen')
+  : SECTIONS.filter(s => level() >= s.level && (!s.wide || wide.matches));
+let section = null, within, parts = [], built = '', worse = false;
+const what = () => (state.phase === 'in' ? ['in', level(), wide.matches, !!state.rescue]
   : [state.phase, !!state.lost, state.digits, level(), state.me?.until, state.me?.soon]).join();
 
 const shell = {
@@ -80,9 +82,10 @@ async function build() {
     app.querySelector('[tabindex="-1"]').focus({preventScroll: true});
     return;
   }
-  if (!mine().some(s => s.id === section))
+  if (!state.rescue && !mine().some(s => s.id === section))
     section = first();
-  const one = mine().find(s => s.id === section), docked = wide.matches && level() >= 2 && section !== 'remote' && !one.wide;
+  const alone = !!state.rescue, one = alone ? mine()[0] : mine().find(s => s.id === section);
+  const docked = wide.matches && level() >= 2 && section !== 'remote' && !one.wide && !alone;
   const shown = mine().filter(s => !s.quiet), feet = shown.filter(s => !s.aside && !s.wide), aside = shown.filter(s => s.aside);
   const tab = s => button({name: t(s.name), icon: s.icon, 'data-tab': s.id, 'aria-current': s.id === section ? 'page' : null,
     run: () => shell.open(s.id)});
@@ -94,14 +97,14 @@ async function build() {
   const mini = el('div', {class: 'mini'}, film.pic,
     el('button', {type: 'button', class: 't', on: {click: () => shell.open('now')}}, film.title, film.rest), pp);
   const dock = docked && [focusBox(), disc(), keys(shell)];
-  set(app, {class: ['in', docked ? 'docked' : '', `on-${section}`].join(' ')});
+  set(app, {class: ['in', docked ? 'docked' : '', `on-${one.id}`].join(' ')});
   app.replaceChildren(
     el('nav', {class: 'rail', 'aria-label': t('sections')}, el('span', {class: 'ecl'}), ...shown.map(tab),
-      level() >= 3 && button({name: t('find'), icon: 'search', class: 'end', run: shell.find}),
+      level() >= 3 && !alone && button({name: t('find'), icon: 'search', class: 'end', run: shell.find}),
         button({name: t('about'), icon: computer() ? 'laptop' : 'phone', class: 'end', run: more})),
     el('div', {class: 'body'},
       el('header', {class: 'head'}, el('span', {class: 'ecl'}), el('div', {class: 'where'}, 'Hades', name),
-        level() >= 3 && button({name: t('find.setting'), icon: 'search', bare: true, class: 'round sys', run: shell.find}),
+        level() >= 3 && !alone && button({name: t('find.setting'), icon: 'search', bare: true, class: 'round sys', run: shell.find}),
         ...aside.map(s => button({name: t(s.name), icon: s.icon, bare: true, class: 'round sys', 'data-tab': s.id,
           'aria-current': s.id === section ? 'page' : null, run: () => shell.open(s.id)})),
         button({name: t('about'), icon: computer() ? 'laptop' : 'phone', bare: true, class: 'round sys', run: more})), main),
@@ -113,8 +116,9 @@ async function build() {
     set(app, {'data-lost': state.lost ? 'yes' : null});
     hide(lost, !state.lost);
     if (state.lost)
-      set(lost.lastChild, {text: Date.now() - state.lost > 20000 ? t('lost.long') : t('lost')});
-    hide(mini, !plays() || section === 'now' || section === 'remote');
+      set(lost.lastChild, {text: Date.now() - state.lost > (alone || one.id === 'unseen' ? 120000 : 20000) ? t('lost.long')
+        : alone || one.id === 'unseen' ? t('unseen.waits') : t('lost')});
+    hide(mini, alone || !plays() || section === 'now' || section === 'remote');
     if (!mini.hidden) {
       const url = picture(refresh), s = state.now.s === 'play';
       set(film.title, {text: plain(state.now.title)});
@@ -141,6 +145,14 @@ function refresh() {
     part.update();
 }
 watch(() => {
+  // (after more than a start, one is taken to where it is asked whether there is a picture)
+  if (state.rescue)
+    worse ||= state.rescue.state !== 'starting' || !!state.rescue.safe;
+  else if (worse && state.phase === 'in' && !state.lost) {
+    worse = false;
+    if (level() >= 2)
+      return shell.open('unseen');
+  }
   if (what() !== built) {
     // (what was open over the page was of what there was before)
     if (what().split(',')[0] !== built.split(',')[0])

@@ -42,5 +42,6 @@ export function about(shell) {
     sure = true;
     e.currentTarget.lastChild.textContent = t('leave.sure');
   }});
-  sheet(t('about'), [mine, keys, el('section', {}, out)]);
+  // (the list of the phones is the player's: while it does not answer nobody could take this one off it)
+  sheet(t('about'), [mine, keys, !state.rescue && el('section', {}, out)]);
 }

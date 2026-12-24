@@ -23,7 +23,7 @@ export const OPS = {
   volumeby: [32, 'number'], volumeto: [33, 'number'], mute: [34],
   text: [48, 'text'], textdone: [49, 'text'], cover: [64], more: [65], upload: [66, 'piece'],
   settings: [80, 'named'], settingto: [81, 'named'], settingnormal: [82, 'named'], settingsnormal: [83, 'named'],
-  settingkeep: [84, 'number'], step: [85, 'number'], settingsfind: [86], safe: [87],
+  settingkeep: [84, 'number'], step: [85, 'number'], settingsfind: [86], safe: [87, 'number'],
   audio: [96, 'number'], subtitle: [97, 'number'], audiodelay: [98, 'number'], subtitledelay: [99, 'number'],
   subtitlesearch: [100], subtitletake: [101, 'number'], subtitleadd: [102, 'named'], sleep: [103, 'number'],
   rest: [104, 'number'], restart: [105, 'number'],
@@ -43,6 +43,8 @@ export const OPS = {
   phonelevel: [165, 'named'], phoneout: [166, 'named'], update: [167, 'number'],
   moments: [176], moment: [177, 'number'], momentsave: [178, 'named'], momentout: [179, 'number'],
   keys: [184], keyadd: [185, 'text'], keyout: [186, 'named'],
+  screen: [187], screenlast: [188], screenlink: [189], screenother: [190], screenseen: [191, 'number'], restartkodi: [192],
+  startclean: [193, 'number'],
 };
 /** The most of a file that goes in one order */
 export const PIECE = 32 * 1024;

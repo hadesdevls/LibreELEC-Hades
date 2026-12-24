@@ -23,7 +23,7 @@ const TAKEN = [[/\[(?:lan-ip|ip|mac)-/g, () => t('taken.address')], [/\[ssid-/g,
   [/\[(?:serial|uuid)-/g, () => t('taken.numbers')], [/\[(?:redacted(?:-line|-long)?|ssh-key[^\]]*)\]/g, () => t('taken.keys')],
     [/\[email\]/g, () => t('taken.mail')]];
 
-export function report() {
+export function report(shell) {
   const inside = el('div', {class: 'report'});
   let got = 0, all = 0, busy = false;
   const down = async one => {
@@ -56,7 +56,10 @@ export function report() {
               cap(t('report.nobody'))]
           : [one.state === 'failed' && note(REASONS[one.why]?.() || t('report.failed')), el('p', {text: t('report.what')}),
             button({name: t('report.make'), class: 'btn on wide', run: make}), cap(t('report.nobody')), cap(t('report.black')),
-            button({name: t('safe'), class: 'link', run: safe})]);
+            button({name: t('unseen'), class: 'link', run: () => {
+              shut();
+              shell.open('unseen');
+            }})]);
   };
   const make = async () => {
     const came = await order('report');
@@ -66,8 +69,6 @@ export function report() {
   sheet(t('report'), [inside]);
   follow(inside, paint);
 }
-/** Back to a picture that every screen shows, from here: for a TV that is black */
-export const safe = () => sure(t('safe'), t('safe.why'), t('safe.yes'), async () => said(await order('safe'), t('safe.done')));
 
 // ------------------------------------------------------------------------------------------- the log
 
@@ -231,7 +232,7 @@ function clocks(told) {
 }
 
 const LOW = 2e9; // free bytes under which covers, updates and downloads begin to fail
-function looks(told) {
+function looks(told, shell) {
   const all = [], net = told.net || {}, clock = clocks(told);
   if (clock)
     all.push({icon: 'timer', name: t('pc.clock', clock), help: t('pc.clock.why')});
@@ -242,7 +243,7 @@ function looks(told) {
   if (told.room?.free < LOW)
     all.push({icon: 'save', name: t('pc.room', {size: size(told.room.free)}), help: t('pc.room.why')});
   if (told.crash)
-    all.push({icon: 'restart', name: t('pc.crash', {when: ago(told.crash)}), help: t('pc.crash.why'), run: report});
+    all.push({icon: 'restart', name: t('pc.crash', {when: ago(told.crash)}), help: t('pc.crash.why'), run: () => report(shell)});
   if (told.cpu?.warm >= 92 || told.gpu?.warm >= 88)
     all.push({icon: 'warn', name: t('pc.hot'), help: t('pc.hot.why')});
   return all;
@@ -255,7 +256,7 @@ export default function pc(shell, arg) {
   const paint = () => {
     if (!told)
       return;
-    const odd = looks(told), u = state.pc?.update, sealed = told.seal?.seal, up = Math.round(told.up / 60);
+    const odd = looks(told, shell), u = state.pc?.update, sealed = told.seal?.seal, up = Math.round(told.up / 60);
     set(title, {text: t('pc.fine')});
     const time = up < 120 ? t('pc.up.minutes', {n: up}) : t('pc.up.hours', {n: num(up / 60)});
     set(lead, {text: `LibreELEC Hades ${told.version || ''}. ${time}`});
@@ -289,9 +290,9 @@ export default function pc(shell, arg) {
   const lang = languages().find(l => l.code === language.code)?.name;
   const node = page('', title, lead, el('div', {class: 'two t'},
     el('div', {}, el('section', {}, rows), space, part(t('pc.wrong'), el('div', {class: 'group'},
-      row({icon: 'report', name: t('report.make'), help: t('report.short'), run: report}).node,
+      row({icon: 'report', name: t('report.make'), help: t('report.short'), run: () => report(shell)}).node,
         row({icon: 'options', name: t('log'), help: t('log.short'), run: log}).node,
-      row({icon: 'screen', name: t('safe'), help: t('safe.short'), run: safe}).node)), part(t('pc.figures'), figures)),
+      row({icon: 'screen', name: t('unseen'), help: t('unseen.short'), run: () => shell.open('unseen')}).node)), part(t('pc.figures'), figures)),
     el('div', {}, others.node, steps.node, el('section', {class: 'group'},
       row({icon: 'home', name: t('homes'), help: t('homes.short'), run: homes}).node,
         row({icon: 'bulb', name: t('programs'), help: t('programs.short'), run: programs}).node,
@@ -310,7 +311,7 @@ export default function pc(shell, arg) {
     }
   });
   if (arg === 'report')
-    queueMicrotask(report);
+    queueMicrotask(() => report(shell));
   if (arg === 'phones')
     setTimeout(() => others.node.scrollIntoView({block: 'start'}), 400);
   return {node, update() {

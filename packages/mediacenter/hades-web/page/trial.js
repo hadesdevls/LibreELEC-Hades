@@ -19,14 +19,16 @@ export function update() {
     return;
   node?.remove();
   clearInterval(timer);
-  // (what a screen reader says once is the question; the figure is for who sees it)
+  // (with no name it is not one setting: it is several, or the picture that there was in the place of the safe one.
+  // What a screen reader says once is the question; the figure is for who sees it)
   const left = el('span', {class: 'num', 'aria-hidden': 'true'}), mine = {until: trial.until};
   const count = () => {
     const s = Math.max(0, Math.ceil(((state.set?.trial || mine).until - clock()) / 1000));
     set(left, {text: s.toLocaleString(locale())});
   };
   node = el('div', {class: 'trial', role: 'alertdialog', 'aria-label': t('trial'), 'data-id': trial.id}, left,
-    el('div', {role: 'alert'}, el('b', {text: t('trial')}), el('small', {text: t('trial.why', {name: trial.n})})),
+    el('div', {role: 'alert'}, el('b', {text: t('trial')}), el('small', {text: trial.n ? t('trial.why', {name: trial.n})
+      : t(trial.id === 'safe' ? 'trial.mine' : 'trial.many')})),
     button({name: t('trial.back'), class: 'btn', run: () => order('settingkeep', 0)}),
       button({name: t('trial.keep'), class: 'btn on', run: () => order('settingkeep', 1)}));
   document.body.append(node);
