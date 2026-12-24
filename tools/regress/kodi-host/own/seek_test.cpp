@@ -299,6 +299,56 @@ static std::string BodyOf(const std::string& text, const char* head)
   return text.substr(at, end == std::string::npos ? std::string::npos : end - at);
 }
 
+// A resync and a manual seek may land on the same millisecond. The request
+// that reached the renderer determines the label, even if no frame followed.
+static void TestAudioResync()
+{
+  CSeekTrace t;
+  const auto manual = MakeSeek(12345, 12345, 12000);
+  auto automatic = manual;
+  automatic.audioResync = true;
+  const std::string target = "Seek: from 00:00:12.345 to 00:00:12.345";
+  const std::string reason = " (audio resync at 0% queue level)";
+  CHECK(CSeekTrace::Request(manual) == target);
+  CHECK(CSeekTrace::Request(automatic) == target + reason);
+
+  t.Handled(automatic, 10);
+  const auto first = t.Handled(manual, 10);
+  CHECK(first.starts_with(target + reason + ": "));
+  CHECK(Has(first, "before the next seek"));
+  const auto ordinary = t.Shown(11, 2000000000);
+  CHECK(ordinary.starts_with(target + ": "));
+  CHECK(!Has(ordinary, "resync"));
+
+  t.Handled(automatic, 11);
+  const auto shown = t.Shown(12, 2000000000);
+  CHECK(ordinary.starts_with(target) && shown == target + reason + ordinary.substr(target.size()));
+
+  automatic.toMs += 2;
+  automatic.landedMs = NAN;
+  t.Handled(automatic, 12);
+  const auto ended = t.Ended();
+  CHECK(Has(ended, "00:00:12.347 (audio resync at 0% queue level)"));
+  CHECK(Has(ended, "could not seek there"));
+  CHECK(Has(ended, "before the playback ended"));
+
+  const auto player = ReadTree("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
+  const auto message = ReadTree("xbmc/cores/VideoPlayer/DVDMessage.h");
+  const auto speed = BodyOf(player, "void CVideoPlayer::HandlePlaySpeed()");
+  const auto handler = BodyOf(player, "void CVideoPlayer::HandleMessages()");
+  CHECK(Has(message, "bool audioResync = false;"));
+  CHECK(Has(message, "bool IsAudioResync() const { return m_mode.audioResync; }"));
+  const auto mark = speed.find("mode.audioResync = true;");
+  const auto send = speed.find("m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode))");
+  CHECK(speed.find("m_VideoPlayerAudio->GetLevel() == 0)") < mark && mark < send &&
+        send != std::string::npos);
+  CHECK(player.find("mode.audioResync") == player.rfind("mode.audioResync"));
+  const auto use = handler.find("trace.audioResync = msg.IsAudioResync();");
+  const auto skip = handler.find("const auto leftOut");
+  CHECK(handler.find("CDVDMsgPlayerSeek& msg(") < use && use < skip && skip != std::string::npos);
+  CHECK(Has(handler, "CSeekTrace::Request(trace), why"));
+}
+
 static void TestSourceRate()
 {
   namespace R = SOURCE_RATE;
@@ -353,6 +403,7 @@ int main()
 {
   TestTime();
   TestTrace();
+  TestAudioResync();
   TestPending();
   TestModeChange();
   TestRelativeWhilePending();
