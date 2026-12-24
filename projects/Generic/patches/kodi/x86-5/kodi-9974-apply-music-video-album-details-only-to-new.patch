@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec cadr <letrec@gmail.com>
+Date: Tue, 22 Dec 2026 12:52:46 -0600
+Subject: [PATCH] [VideoDatabase] Apply music video album details only to new
+ items
+
+A music video album listing can add to a result list that already
+contains items. The details loop consumed queued metadata for those
+pre-existing entries and eventually used empty queues.
+
+Start the loop at the first item added by the current call.
+
+(cherry picked from commit edd36988048c111f8947cc6ee9b157ec25337b00)
+---
+ xbmc/video/VideoDatabase.cpp          |  4 +++-
+ xbmc/video/test/TestVideoDatabase.cpp | 21 +++++++++++++++++++++
+ 2 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index d8166bc2eca5095635922ce70c69e50c2eb9f941..15f2973246cd64928c1e8ee42d9bcf78535cd3fa 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -7588,6 +7588,8 @@ bool CVideoDatabase::GetMusicVideoAlbumsNav(const std::string& strBaseDir, CFile
+     std::list <int> idMVideoList;
+     std::list <std::pair<std::string, std::string>> idData;
+ 
++    const int firstNewItem{items.Size()};
++
+     while (!m_pDS->eof())
+     {
+       bool isAlbum = true;
+@@ -7639,7 +7641,7 @@ bool CVideoDatabase::GetMusicVideoAlbumsNav(const std::string& strBaseDir, CFile
+     }
+     m_pDS->close();
+ 
+-    for (int i = 0; i < items.Size(); i++)
++    for (int i = firstNewItem; i < items.Size(); i++)
+     {
+       CVideoInfoTag details;
+ 
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 76b2ff11e9df0ae14eb9fd782b926be311fe6c04..59349417de5bc727fbe262c4fef4e7b8d9ca8bfd 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -2484,3 +2484,24 @@ TEST_F(TestVideoDatabase, ARefreshAddsTheExtrasOfAnUnchangedFolder)
+   XFILE::CDirectory::RemoveRecursive(root);
+   XFILE::CDirectory::RemoveRecursive(elsewhere);
+ }
++
++TEST_F(TestVideoDatabase, AMusicVideoAlbumListingIsNotDuplicatedWhenRepeated)
++{
++  CVideoInfoTag tag{Tag("/musicvideos/Song.mkv")};
++  tag.m_strAlbum = "Album";
++  tag.m_artist = {"Singer"};
++  const int idVideo{m_db.SetDetailsForMusicVideo(tag, KODI::ART::Artwork{})};
++  ASSERT_GT(idVideo, 0);
++
++  CFileItemList items;
++  ASSERT_TRUE(
++      m_db.GetMusicVideoAlbumsNav("videodb://musicvideos/albums/", items, CDatabase::Filter()));
++  ASSERT_EQ(1, items.Size());
++  EXPECT_EQ("videodb://musicvideos/albums/" + std::to_string(idVideo) + "/", items[0]->GetPath());
++  EXPECT_EQ("Album", items[0]->GetLabel());
++  EXPECT_TRUE(items[0]->IsFolder());
++
++  ASSERT_TRUE(
++      m_db.GetMusicVideoAlbumsNav("videodb://musicvideos/albums/", items, CDatabase::Filter()));
++  EXPECT_EQ(1, items.Size());
++}
