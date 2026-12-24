@@ -173,7 +173,8 @@ static int LoadRaw(const char* spec, struct fid_picture* p)
 #ifdef DVBRIDGE_SOURCE_ENTRY
 // --- GB_CHECK=1: the scaled picture of the source transport against a reference on the CPU: the composer's codes
 // scaled with the tables of the bridge (dvbridge_source_axis(), the weights) but with this file's own integer
-// arithmetic, then the transport read back compared code by code in the active picture.
+// arithmetic, then the transport read back compared code by code in the active picture. A part of the picture that is drawn
+// at its own size goes out as the whole does: its chroma takes the filter of the whole (DVBRIDGE_SOURCE_LANCZOS).
 static long long FloorDiv(long long a, long long b)
 {
   long long q = a / b;
@@ -241,10 +242,13 @@ static long ScaleCheck(const char* what, const uint8_t* transport, const uint16_
   for (int i = 0; i < 4; ++i)
     t[i] = malloc((size_t)n[i] * DVBRIDGE_SOURCE_ENTRY * sizeof(int));
   const double sx = ((double)view[2] - view[0]) / w, sy = ((double)view[3] - view[1]) / h;
+  const int whole = view[2] - view[0] == (float)w && view[3] - view[1] == (float)h && view[0] == rintf(view[0]) &&
+                    view[1] == rintf(view[1]) && !((x - (int)view[0]) & 1);
+  const int ca = whole ? DVBRIDGE_SOURCE_LANCZOS : DVBRIDGE_SOURCE_SCALE_CHROMA_LANCZOS;
   int ok = dvbridge_source_axis(t[0], w, view[0], sx, 1, 0.0, 1, DVBRIDGE_SOURCE_LUMA_LANCZOS) &&
            dvbridge_source_axis(t[1], h, view[1], sy, 1, 0.0, 1, DVBRIDGE_SOURCE_LUMA_LANCZOS) &&
-           dvbridge_source_axis(t[2], w / 2, view[0], sx, 2, 0.5 + shx, 2, DVBRIDGE_SOURCE_SCALE_CHROMA_LANCZOS) &&
-           dvbridge_source_axis(t[3], h, view[1], sy, 1, 0.5 + shy, 2, DVBRIDGE_SOURCE_SCALE_CHROMA_LANCZOS);
+           dvbridge_source_axis(t[2], w / 2, view[0], sx, 2, 0.5 + shx, 2, ca) &&
+           dvbridge_source_axis(t[3], h, view[1], sy, 1, 0.5 + shy, 2, ca);
   int* ly = malloc((size_t)sw * sh * sizeof(int));
   int* lc = malloc((size_t)scw * sch * 2 * sizeof(int));
   for (size_t i = 0; i < (size_t)sw * sh; ++i)
