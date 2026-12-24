@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:25:41 +0000
+Subject: [PATCH] bluetooth: stop discovery and pairing workers once
+
+Both workers could clear a stop request made between start and run.
+Discovery then read a control from the closing menu. On expiry the
+pairing timer tried to join itself and left the prompt open.
+
+Keep cancellation latched. Tie each scan to its window and adapter,
+serialize scans off the menu callback and wake on cancellation. Let
+only the owner close a pairing prompt, even during show or when a
+different device arrives. Keep the existing confirmation and timeouts.
+---
+ resources/lib/modules/bluetooth.py | 266 ++++++++++++---------
+ 1 file changed, 149 insertions(+), 117 deletions(-)
+
+diff --git a/resources/lib/modules/bluetooth.py b/resources/lib/modules/bluetooth.py
+index e258dcb..26222cc 100644
+--- a/resources/lib/modules/bluetooth.py
++++ b/resources/lib/modules/bluetooth.py
+@@ -75,7 +75,9 @@ class bluetooth(modules.Module):
+         self.visible = False
+         self.listItems = {}
+         self.dbusBluezAdapter = None
+-        self.discovering = False
++        # Only protect worker ownership. Do not wait for Kodi or BlueZ under this lock.
++        self._worker_lock = threading.Lock()
++        self._shutting_down = False
+         self.found_devices = frozenset()
+ 
+     @log.log_function()
+@@ -92,29 +94,30 @@ class bluetooth(modules.Module):
+ 
+     @log.log_function()
+     def stop_service(self):
+-        if hasattr(self, 'dbusBluezAdapter') and self.dbusBluezAdapter is not None:
++        with self._worker_lock:
++            self._shutting_down = True
++        self._leave_menu()
++        self.close_pinkey_window()
++        if self.dbusBluezAdapter is not None:
+             self.bluez_agent.unregister_agent()
+-        if hasattr(self, 'discovery_thread'):
+-            try:
+-                self.discovery_thread.stop()
+-                self.discovery_thread.join()
+-                del self.discovery_thread
+-            except AttributeError:
+-                pass
+-        if hasattr(self, 'dbusBluezAdapter'):
+-            self.dbusBluezAdapter = None
++        self.dbusBluezAdapter = None
+ 
+     @log.log_function()
+     def exit(self):
+-        if hasattr(self, 'discovery_thread'):
+-            try:
+-                self.discovery_thread.stop()
+-                self.discovery_thread.join()
+-                del self.discovery_thread
+-            except AttributeError:
+-                pass
++        self._leave_menu()
+         self.clear_list()
+-        self.visible = False
++
++    def _leave_menu(self):
++        with self._worker_lock:
++            self.visible = False
++            worker = getattr(self, 'discovery_thread', None)
++            if worker is None:
++                return
++            worker.stop()
++        worker.join()
++        with self._worker_lock:
++            if getattr(self, 'discovery_thread', None) is worker:
++                del self.discovery_thread
+ 
+     # ###################################################################
+     # # Bluetooth Adapter
+@@ -131,20 +134,6 @@ class bluetooth(modules.Module):
+         dbus_bluez.adapter_set_alias(self.dbusBluezAdapter, hostname.get_hostname())
+         dbus_bluez.adapter_set_powered(self.dbusBluezAdapter, True)
+ 
+-    @log.log_function()
+-    def start_discovery(self):
+-        if self.discovering:
+-            return
+-
+-        self.discovering = True
+-        dbus_bluez.adapter_start_discovery(self.dbusBluezAdapter)
+-
+-    @log.log_function()
+-    def stop_discovery(self):
+-        if self.discovering:
+-            dbus_bluez.adapter_stop_discovery(self.dbusBluezAdapter)
+-            self.discovering = False
+-
+     # ###################################################################
+     # # Bluetooth Device
+     # ###################################################################
+@@ -275,13 +264,22 @@ class bluetooth(modules.Module):
+ 
+     @log.log_function()
+     def menu_connections(self, focusItem=None):
++        window = getattr(oe, 'winOeMain', None)
+         self.discover_devices()
+-        if self.dbusBluezAdapter is not None and (not hasattr(self, 'discovery_thread') or self.discovery_thread.stopped):
+-            if hasattr(self, 'discovery_thread') and self.discovery_thread.stopped:
+-                del self.discovery_thread
+-            self.start_discovery()
+-            self.discovery_thread = discoveryThread(self)
+-            self.discovery_thread.start()
++        if not self._current_window(window):
++            return
++        with self._worker_lock:
++            if not self.visible or self._shutting_down or self.dbusBluezAdapter is None:
++                return
++            previous = getattr(self, 'discovery_thread', None)
++            if previous is not None:
++                if previous.current(window, self.dbusBluezAdapter):
++                    previous.recheck = True
++                    return
++                previous.stop()
++            worker = discoveryThread(self, window, self.dbusBluezAdapter, previous)
++            worker.start()
++            self.discovery_thread = worker
+ 
+     @log.log_function()
+     def rssi_to_percentage(self, rssi):
+@@ -295,9 +293,8 @@ class bluetooth(modules.Module):
+ 
+         return round((ratio ** 1.8) * 100)
+ 
+-    @staticmethod
+-    def _current_window(window):
+-        return (window is not None and window is getattr(oe, 'winOeMain', None)
++    def _current_window(self, window):
++        return (self.visible and window is not None and window is getattr(oe, 'winOeMain', None)
+                 and window.visible and not oe.xbmcm.abortRequested())
+ 
+     @log.log_function()
+@@ -468,25 +465,47 @@ class bluetooth(modules.Module):
+         if result >= 0:
+             getattr(self, actions[result])(listItem)
+ 
+-    @log.log_function()
+-    def open_pinkey_window(self, runtime=60, title=32343):
+-        self.pinkey_window = oeWindows.pinkeyWindow('service-LibreELEC-Settings-getPasskey.xml', oe.__cwd__, 'Default')
+-        self.pinkey_window.show()
+-        self.pinkey_window.set_title(oe._(title))
+-        self.pinkey_timer = pinkeyTimer(self, runtime)
+-        self.pinkey_timer.start()
+-
+-    @log.log_function()
+-    def close_pinkey_window(self):
+-        if hasattr(self, 'pinkey_timer'):
+-            self.pinkey_timer.stop()
+-            self.pinkey_timer.join()
+-            self.pinkey_timer = None
++    def open_pinkey_window(self, runtime=60, title=32343, *, device='', label=''):
++        window = oeWindows.pinkeyWindow('service-LibreELEC-Settings-getPasskey.xml', oe.__cwd__, 'Default')
++        window.device = device
++        timer = pinkeyTimer(self, window, runtime)
++        with self._worker_lock:
++            if self._shutting_down or hasattr(self, 'pinkey_timer'):
++                return
++            self.pinkey_timer = timer
++            self.pinkey_window = window
++        # Cancel can arrive during show(). Only the opener closes an unstarted timer.
++        try:
++            window.show()
++            if timer.stopped:
++                return
++            window.set_title(oe._(title))
++            if timer.stopped:
++                return
++            window.set_label1(label)
++            with self._worker_lock:
++                if getattr(self, 'pinkey_timer', None) is timer and not self._shutting_down:
++                    timer.start()
++        finally:
++            if timer.ident is None:
++                self.close_pinkey_window(timer)
++                window.close()
++
++    @log.log_function()
++    def close_pinkey_window(self, owner=None, *, device=None):
++        with self._worker_lock:
++            timer = getattr(self, 'pinkey_timer', None)
++            if timer is None or (owner is not None and timer is not owner):
++                return
++            if device is not None and device != timer.window.device:
++                return
+             del self.pinkey_timer
+-        if hasattr(self, 'pinkey_window'):
+-            self.pinkey_window.close()
+-            self.pinkey_window = None
+             del self.pinkey_window
++            timer.stop()
++        if timer.ident is not None:
++            if timer is not threading.current_thread():
++                timer.join()
++            timer.window.close()
+ 
+     def standby_devices(self):
+         if self.dbusBluezAdapter:
+@@ -570,8 +589,7 @@ class Bluez_Listener(dbus_bluez.Listener):
+             self.parent.dbusBluezAdapter = path
+             self.parent.init_adapter()
+         if hasattr(self.parent, 'pinkey_window'):
+-            if path == self.parent.pinkey_window.device:
+-                self.parent.close_pinkey_window()
++            self.parent.close_pinkey_window(device=path)
+         if self.parent.visible:
+             self.parent.discover_devices()
+ 
+@@ -579,7 +597,8 @@ class Bluez_Listener(dbus_bluez.Listener):
+     def on_interfaces_removed(self, path, interfaces):
+         if dbus_bluez.INTERFACE_ADAPTER in interfaces:
+             self.parent.dbusBluezAdapter = None
+-        if self.parent.visible and not hasattr(self.parent, 'discovery_thread'):
++        worker = getattr(self.parent, 'discovery_thread', None)
++        if self.parent.visible and (worker is None or worker.stopped or self.parent.dbusBluezAdapter is None):
+             self.parent.discover_devices()
+ 
+     @log.log_function()
+@@ -701,17 +720,13 @@ class Bluez_Agent(dbus_bluez.Agent):
+     @log.log_function()
+     def display_passkey(self, device, passkey, entered):
+         if not hasattr(self.parent, 'pinkey_window'):
+-            self.parent.open_pinkey_window()
+-            self.parent.pinkey_window.device = device
+-            self.parent.pinkey_window.set_label1('Passkey: %06u' % passkey)
++            self.parent.open_pinkey_window(device=device, label='Passkey: %06u' % passkey)
+ 
+     @log.log_function()
+     def display_pincode(self, device, pincode):
+         if hasattr(self.parent, 'pinkey_window'):
+             self.parent.close_pinkey_window()
+-        self.parent.open_pinkey_window(runtime=30)
+-        self.parent.pinkey_window.device = device
+-        self.parent.pinkey_window.set_label1(f'PIN code: {pincode}')
++        self.parent.open_pinkey_window(runtime=30, device=device, label=f'PIN code: {pincode}')
+ 
+     @log.log_function()
+     def request_confirmation(self, device, passkey):
+@@ -778,80 +793,97 @@ class Obex_Agent(dbus_obex.Agent):
+ 
+ class discoveryThread(threading.Thread):
+ 
+-    def __init__(self, parent):
++    def __init__(self, parent, window, adapter, previous):
+         super().__init__()
+         self.parent = weakref.proxy(parent)
+-        self.last_run = 0
++        self.window = window
++        self.adapter = adapter
++        self.previous = previous
++        self.recheck = False
+         self._stop_event = threading.Event()
+-        self.stopped = False
+-        self.main_menu = oe.winOeMain.getControl(oe.winOeMain.guiMenList)
+ 
+     @property
+     def stopped(self):
+         return self._stop_event.is_set()
+ 
+-    @stopped.setter
+-    def stopped(self, value):
+-        if value:
+-            self._stop_event.set()
+-        else:
+-            self._stop_event.clear()
++    def stop(self):
++        self._stop_event.set()
++
++    def current(self, window, adapter):
++        return not self.stopped and window is self.window and adapter == self.adapter
++
++    def _active(self):
++        return (not self.stopped and self.adapter == self.parent.dbusBluezAdapter
++                and self.parent._current_window(self.window))
+ 
+     @log.log_function()
+-    def stop(self):
+-        self.stopped = True
+-        self.parent.stop_discovery()
++    def _start_scan(self):
++        dbus_bluez.adapter_start_discovery(self.adapter)
++        return True
+ 
+     @log.log_function()
+     def run(self):
+-        self._stop_event.clear()
+-        while not self.stopped and not oe.xbmcm.abortRequested():
+-            current_time = time.monotonic()
+-            if (self.main_menu.getSelectedItem().getProperty('modul') == 'bluetooth'
+-                    and current_time > self.last_run + BT_DEVICES_LIST_REFRESH_INTERVAL_SECONDS):
+-                self.parent.discover_devices()
+-                self.last_run = current_time
+-            elif self.main_menu.getSelectedItem().getProperty('modul') != 'bluetooth':
+-                self.stop()
+-            oe.xbmcm.waitForAbort(1)
++        scanning = False
++        try:
++            # Reopening the menu may overlap StopDiscovery. Let the previous
++            # scan finish here, without blocking the window callback.
++            if self.previous is not None:
++                self.previous.join()
++                self.previous = None
++            last_run = None
++            while self._active():
++                self.recheck = False
++                item = self.window.getControl(self.window.guiMenList).getSelectedItem()
++                if item is None or item.getProperty('modul') != 'bluetooth':
++                    with self.parent._worker_lock:
++                        if self.recheck:
++                            continue
++                        self.stop()
++                    break
++                if not self._active():
++                    break
++                if last_run is None:
++                    scanning = self._start_scan()
++                now = time.monotonic()
++                if self._active() and (last_run is None or
++                                       now - last_run >= BT_DEVICES_LIST_REFRESH_INTERVAL_SECONDS):
++                    self.parent.discover_devices()
++                    last_run = now
++                if self._stop_event.wait(1):
++                    break
++        finally:
++            self.stop()
++            self.window = None
++            if scanning:
++                dbus_bluez.adapter_stop_discovery(self.adapter)
+ 
+ 
+ class pinkeyTimer(threading.Thread):
+ 
+-    def __init__(self, parent, runtime=60):
++    def __init__(self, parent, window, runtime):
++        super().__init__()
+         self.parent = weakref.proxy(parent)
+-        self.start_time = time.monotonic()
+-        self.last_run = time.monotonic()
+-        self._stop_event = threading.Event()
+-        self.stopped = False
++        self.window = window
+         self.runtime = runtime
+-        super().__init__()
++        self._stop_event = threading.Event()
+ 
+     @property
+     def stopped(self):
+         return self._stop_event.is_set()
+ 
+-    @stopped.setter
+-    def stopped(self, value):
+-        if value:
+-            self._stop_event.set()
+-        else:
+-            self._stop_event.clear()
+-
+-    @log.log_function()
+     def stop(self):
+-        self.stopped = True
++        self._stop_event.set()
+ 
+     @log.log_function()
+     def run(self):
+-        self._stop_event.clear()
+-        self.endtime = self.start_time + self.runtime
+-        while not self.stopped and not oe.xbmcm.abortRequested():
+-            current_time = time.monotonic()
+-            percent = round(100 / self.runtime * (self.endtime - current_time), 0)
+-            self.parent.pinkey_window.getControl(1704).setPercent(percent)
+-            if current_time >= self.endtime:
+-                self.stopped = True
+-                self.parent.close_pinkey_window()
+-            else:
+-                oe.xbmcm.waitForAbort(1)
++        try:
++            end = time.monotonic() + self.runtime
++            while not self.stopped and not oe.xbmcm.abortRequested():
++                left = end - time.monotonic()
++                if left <= 0:
++                    break
++                self.window.getControl(1704).setPercent(round(100 * left / self.runtime))
++                if self._stop_event.wait(min(1, left)):
++                    break
++        finally:
++            self.parent.close_pinkey_window(self)
