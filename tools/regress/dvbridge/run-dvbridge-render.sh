@@ -9,7 +9,8 @@
 # geometry of a view, the composed planes in 16 bits, the composer with a base layer in BT.1886, HDR mapped to SDR in
 # BT.2020 and DCI-P3, the step-down levels of Dolby Vision rebuilt as HDR10 and SDR, the 3D LUT of a display (in the
 # bridge, and in the video shaders of Kodi's own renderer: stage lutsdr), the picture by hand: the colour, the fine
-# adjustment of a display, its greys, a .clf and the curve of the mapping (stage hand), a 3D picture drawn a view at a time (stage
+# adjustment of a display, its greys, a .clf and the curve of the mapping (stage hand), the colour that a
+# colour meter reads, which goes out as a film does (stage meter), a 3D picture drawn a view at a time (stage
 # stereo3d) and the refreshes that show it again, which draw each view once a picture (stage stereo3drepeat), an
 # 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
 # again with the GUI over it, which takes what its frame before made of it (stage reuse), HDR over the tunnel packed as
@@ -57,7 +58,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes atonce plainchroma tonelight raster1080 inshape"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand meter stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes atonce plainchroma tonelight raster1080 inshape"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1603,6 +1604,44 @@ stage_hand() {
   done
   unset HAND_BRIEF
   rg_item hand-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed as expected"
+}
+
+# The window of one colour that a colour meter reads (Kodi: xbmc/windowing/gbm/measure/Picture.h), over a black video:
+# asked for a colour of a film, it goes out as that film, bare and with the corrections of a calibration, in every
+# output that Hades corrects (measured_colour_test.c, on what hand_test.c draws with). Kodi's part is in a library of its own, so that
+# the altered variants change it alone.
+stage_meter() {
+  local K L F O v m f n=0 ok=0
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  [ -f "$DATA/p3/meta.bin" ] || { rg_item meter FAILED "no pictures (stage data)"; return 1; }
+  O=$RG_W/meter; rg_fresh "$O" "$O/so"
+  library() { # <Picture.cpp> <folder>
+    mkdir -p "$2" && g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fPIC -shared -Wl,-soname,libmeasured.so -I"$K/xbmc/windowing/gbm/measure" \
+      -I"$K/tools/dvbridge" -I"$L/include" "$1" "$TS/measured_colour.cpp" -o "$2/libmeasured.so"
+  }
+  library "$K/xbmc/windowing/gbm/measure/Picture.cpp" "$O/so" > "$O/so.log" 2>&1 &&
+    LDEXTRA="-rdynamic $O/so/libmeasured.so" rg_bridge "$K" "$L" "$F" "$TS/measured_colour_test.c" "$O/t" "$SRC:$TS" ||
+    { rg_item meter FAILED "it does not build: $(cat "$O/so.log" "$O/t.build.log" 2> /dev/null | grep -a -m1 -E 'error|FAIL' | cut -c1-200)"; return 1; }
+  HAND_KODI="$K" LD_LIBRARY_PATH="$O/so" rg_log "$O/tree.log" gpu nice -n 19 timeout 2400 "$O/t" "$IN/chart-pq.yuv" "$DATA/p3"
+  v=$(rg_pass "$O/tree.log" '^PASSED: 0 failed$')
+  rg_item meter "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/tree.log") checks; $(grep -a -m1 -E '^FAIL' "$O/tree.log" | cut -c1-200)"
+  # the variants: what is changed in Picture.cpp
+  while IFS='|' read -r m f; do
+    n=$((n + 1)); mkdir -p "$O/$m"
+    sed "$f" "$K/xbmc/windowing/gbm/measure/Picture.cpp" > "$O/$m/Picture.cpp"
+    cmp -s "$K/xbmc/windowing/gbm/measure/Picture.cpp" "$O/$m/Picture.cpp" && { echo "$m: nothing altered"; continue; }
+    library "$O/$m/Picture.cpp" "$O/$m" > "$O/$m.log" 2>&1 || { echo "$m: does not build"; continue; }
+    METER_BRIEF=1 HAND_KODI="$K" LD_LIBRARY_PATH="$O/$m" rg_log "$O/$m.log" gpu nice -n 19 timeout 1200 "$O/t" "$IN/chart-pq.yuv" "$DATA/p3" < /dev/null
+    if grep -a -q '^FAILED: ' "$O/$m.log"; then ok=$((ok + 1)); else echo "$m: $(tail -n 1 "$O/$m.log")"; fi
+  done <<'X'
+bare|s/if (picture.patch.with != With::NOTHING)/if (false)/
+levels|s/static_cast<float>(std::clamp(patch.signal\[i\], 0.0, 1.0))/static_cast<float>(std::clamp(patch.signal[i], 0.0, 1.0) * 219.0 \/ 255.0)/
+share|s/std::sqrt(std::clamp(patch.window, 0.0, 1.0)) \/ 2.0/std::clamp(patch.window, 0.0, 1.0) \/ 2.0/
+after|s/chain.part\[DVBRIDGE_LUT_PART_GREYS\] = picture.greys.get();/chain.part[DVBRIDGE_LUT_PART_GREYS] = \&window;/
+X
+  rg_item meter-mutants "$([ $ok = $n ] && [ $n = 4 ] && echo PASSED || echo FAILED)" "$ok of $n altered variants fail as they should (the corrections left out, video levels, the side of the window for its area, the window over the corrections)"
+  rm -f "$O/t"; rg_rm "$O/so"
 }
 
 # The 3D LUT of a display in the video shaders of Kodi's own renderer, the way SDR videos that Kodi draws itself take it
