@@ -287,8 +287,8 @@ stage_skinpasses() {
   each_language "$J" languages-hades
   rg_item skin-check-languages-hades "$([ "$EACH" -ge 60 ] && [ -z "$CUT" ] && echo PASSED || echo FAILED)" "$EACH languages, with the letter of the Hades skin; with something cut: ${CUT:-none}"
   language_mutant skin-check-language-cut 's2 = s.replace("<scroll>true</scroll>", "")' "the texts that do not fit cut instead of scrolled" 'px in a label of' fr_fr
-  language_mutant skin-check-language-room 's2 = s.replace(" + !String.IsEqual(Window(Home).Property(hades.out.signal),dv) + String.IsEmpty(Window(Home).Property(hades.out.cll))", " + String.IsEmpty(Window(Home).Property(hades.out.cll))")' \
-    "that the video has no light data beside that Dolby Vision has its own" 'reaches' fr_fr
+  language_mutant skin-check-language-room 's2 = s.replace("!String.IsEmpty(VideoPlayer.VideoAspect) + String.IsEmpty(Player.Process(videodar))", "!String.IsEmpty(VideoPlayer.VideoAspect)")' \
+    "the shape of the picture said twice" '12 rows take 588 of its 576 px' fr_fr
   # a copy with that letter at 30 px must be found to cut
   $RG_PY - "$J/addons/skin.estuary/xml/Font.xml" <<'PY'
 import re, sys
@@ -362,7 +362,7 @@ PY
     rg_item skin-check-page-button-bar NOT-RUN "the panel of this tree has no button of the upscaler"
   fi
   # the graph of the light of a film over the rows of the Dolby Vision page, as it was up to 2.0
-  sc_mutant skin-check-row-rule 's2 = s.replace("name=\"ruletop\" value=\"-2.5\"", "name=\"ruletop\" value=\"-3.5\"")' \
+  sc_mutant skin-check-row-rule 's2 = s.replace("name=\"ruletop\" value=\"-1.5\"", "name=\"ruletop\" value=\"-3.5\"")' \
     "the rule of the rows of more lines two pixels higher than that of the others, as it was" 'a row of' \
     addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
   sc_mutant skin-check-graph-over-rows 's2 = s.replace("<visible>!Skin.HasSetting(HadesPanelAllValues)</visible>", "")' \
@@ -448,10 +448,14 @@ PY
   rg_rm "$M"
   focus_mutant focus-term-unsaid 's2 = re.sub(r"(<param name=\"term\" value=\")\w+(\")", r"\g<1>other\g<2>", s, count=1)' \
     "a row whose term has no words" 'terms without words'
-  focus_mutant focus-help-left-out 's2 = s.replace(" + Control.IsVisible(5600) + ", " + false + Control.IsVisible(5600) + ")' \
+  focus_mutant focus-help-left-out 's2 = re.sub(r"\t*<ondown condition=\"[^\"]*\">5600</ondown>\n", "", s)' \
     'the tabs that no longer lead to "?"' 'neither down nor right'
   focus_mutant focus-change-unreached 's2 = re.sub(r"\t*<ondown condition=\"Control.IsVisible\(5564\)\">5564</ondown>\n", "", s)' \
     "the button of the advice that nothing leads to" '5564'
+  focus_mutant focus-help-closes 's2 = re.sub(r"(<control type=\"togglebutton\" id=\"5600\">.*?<ondown>)0(</ondown>)", r"\g<1>Close\g<2>", s, flags=re.S)' \
+    'the panel closed from "?" by who goes down through the rows' 'ondown from 5600 closes the panel'
+  focus_mutant focus-card-unexplained 's2 = re.sub(r"(<include content=\"HadesPanelCard\w*\">\s*<param name=\"explained\" value=\")true", r"\g<1>false", s)' \
+    "the cards without the focus and without words, as before 3.0" 'which is not there'
   focus_mutant focus-row-lost 's2 = re.sub(r"(<param name=\"before\" value=\")\d+(\")", r"\g<1>5550\g<2>", s)' \
     "rows whose left leaves for the tabs" 'leaves the rows'
 }

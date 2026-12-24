@@ -295,14 +295,12 @@ need('home->GetProperty("hades.pic.profile").asString()' in vs and 'GetHadesStri
 
 def names_and_reasons(panel):
     prefix = '$INFO[Window(Home).Property(hades.pic.reason),  ·  $ADDON[skin.estuary 52576]  ,]'
-    under = '$INFO[Window(Home).Property(hades.pic.reason),$ADDON[skin.estuary 52576]  ,]'
     name = '$INFO[Window(Home).Property(hades.pic.profile),  ·  ,]'
     changed = '$ADDON[skin.estuary 54448] $INFO[Window(Home).Property(hades.pic.changed)]'
     more = '+ $INFO[Window(Home).Property(hades.sum.more)] $ADDON[skin.estuary 52737]'
     plain = '$ADDON[skin.estuary 52576]  $INFO[Window(Home).Property(hades.pic.reason)]'
     lines = [n.text for n in panel.iter('label')]
-    return (lines.count(changed) == 1 and
-            all(lines.count(row + name) == 1 for row in (under, more + prefix, plain)))
+    return all(lines.count(row + name) == 1 for row in (changed + prefix, more + prefix, plain))
 
 
 need('{"hades.pic.reason", ""}' in ws and
@@ -316,19 +314,17 @@ def explanations(path):
               'Property(hades.pic.reason)' in (c.findtext('label') or '')]
     if not names_and_reasons(panel):
         return False
-    changes = [c for c in panel.iter('control') if c.get('type') == 'label' and
-               'Property(hades.pic.changed)]' in (c.findtext('label') or '')]
 
     # nothing of a long line is lost: it takes the two lines there are, or it moves
     def whole(c):
         two = c.findtext('wrapmultiline') == 'true' and int(c.findtext('height')) >= 60
         return two or c.findtext('scroll') == 'true'
-    if len(labels) != 3 or len(changes) != 1 or not all(
+    if len(labels) != 3 or not all(
             'String.IsEmpty(Window(Home).Property(hades.sum.todo)) +' in (c.findtext('visible') or '') and whole(c)
-            for c in labels + changes):
+            for c in labels):
         return False
-    rows = {c.findtext('visible'): c for c in labels + changes}
-    if len(rows) != 4:
+    rows = {c.findtext('visible'): c for c in labels}
+    if len(rows) != 3:
         return False
 
     def text(when):
@@ -339,13 +335,10 @@ def explanations(path):
     changed = empty + 'pic.changed))'
     more = empty + 'sum.more))'
     zero = 'String.IsEqual(Window(Home).Property(hades.sum.more),0)'
-    why, name = empty + 'pic.reason))', empty + 'pic.profile))'
-    first, second = clear + '!' + changed, clear + '!' + changed + ' + [!' + why + ' | !' + name + ']'
-    # the changes, and under them, never over them, the reason and the name of the profile
-    apart = first in rows and second in rows and (int(rows[first].findtext('top')) +
-                                                  int(rows[first].findtext('height')) <=
-                                                  int(rows[second].findtext('top')))
-    return (apart and 'Property(hades.pic.changed)' in text(first) and 'Property(hades.pic.reason)' in text(second) and
+    why, first = empty + 'pic.reason))', text(clear + '!' + changed)
+    # the changes, and after them the reason and the name of the profile
+    return (0 <= first.find('Property(hades.pic.changed)') < first.find('Property(hades.pic.reason)') <
+            first.find('Property(hades.pic.profile)') and
             'Property(hades.sum.more)' in text(clear + changed + ' + !' + more + ' + !' + zero) and
             'Property(hades.pic.profile)' in text(clear + changed + ' + [' + more + ' | ' + zero + '] + !' + why))
 

@@ -11,9 +11,9 @@ condition holds runs, then the first number is followed; a control that cannot h
 to it in the same direction, and its actions run too. In many states of what the panel shows (each condition true or
 false by a fixed draw), from every control that can have the focus:
 
-  - no move closes the panel but: up from a tab; down from the button of the output or from "?"; and, where the page has
-    neither (live TV), down from the last there is, the button of the advice or the tab;
-  - "?" is there on every page but live TV; up from it goes to a row with a term where the page shows one, else to a tab;
+  - no move closes the panel but: up from a tab; and down from the button of the output (not from "?", where who goes
+    down through the rows ends);
+  - "?" is there on every page; up from it goes to a card or a row where the page shows one, else to a tab;
   - down through the rows of a column passes by every one of them that is shown and ends at "?"; up ends at the tab of
     the page; left and right stay in the rows;
   - "?" can be reached from the tab of the page with down, or with right from the button of the output; and every
@@ -26,7 +26,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
-LIVE_TV, HELP, OUTPUT, CHANGE, TABS = "5551", "5600", "5561", "5564", "5550"
+LIVE_TV, HELP, OUTPUT, TABS = "5551", "5600", "5561", "5550"
 STATES = 400
 fails = []
 
@@ -197,7 +197,7 @@ def main():
             if c.get("id") in IDS:
                 fail("two controls have the id %s" % c.get("id"))
             IDS[c.get("id")] = c
-    rows = {i: c for i, c in IDS.items() if 5601 <= int(i) <= 5699}
+    rows = {i: c for i, c in IDS.items() if 5801 <= int(i) <= 5999}
     if not rows or HELP not in IDS or TABS not in IDS:
         fail('there is no "?", no tabs, or no row with a term')
         return 0
@@ -212,10 +212,8 @@ def main():
         here = "page %s, state %d" % (page, number)
         shown = [i for i, c in rows.items() if visible(c, state)]
         output, help_shown = visible(IDS[OUTPUT], state), visible(IDS[HELP], state)
-        # (live TV without the button of the output: the last of the way down is the button of the advice, or the tab)
-        last = None if output or help_shown else CHANGE if visible(IDS[CHANGE], state) else page
-        if help_shown == (page == LIVE_TV):
-            fail('%s: "?" is %s' % (here, "shown" if help_shown else "not there"))
+        if not help_shown:
+            fail('%s: "?" is not there' % here)
         # every move from everything that can have the focus: where it goes, and that it closes nothing it should not
         for i, c in IDS.items():
             if c.get("type") not in ("button", "togglebutton") or not visible(c, state) or \
@@ -224,8 +222,7 @@ def main():
             for direction in ("onup", "ondown", "onleft", "onright"):
                 target, ran = move(c, direction, state)
                 moves += 1
-                may = (i in tabs and direction == "onup") or (i in (OUTPUT, HELP) and direction == "ondown") or \
-                    (i == last and direction == "ondown")
+                may = (i in tabs and direction == "onup") or (i == OUTPUT and direction == "ondown")
                 closes = "Close" in ran
                 if ran and ran != ["Close"]:
                     fail("%s: %s from %s runs %s" % (here, direction, i, ran))
@@ -283,6 +280,8 @@ def main():
         source = parse(sys.argv[3] if len(sys.argv) > 3 else sys.argv[2])
         words = [v for v in source.iter("variable") if v.get("name") == "HadesTermVar"]
         said = set(re.findall(r"HadesPanelTerm\),(\w+)\)", ET.tostring(words[0], encoding="unicode"))) if words else set()
+        if LIVE_TV not in IDS:
+            said.discard("live")  # (the page of live TV is not in the generated dialog)
         if terms != said:
             fail("terms without words: %s; words without a row: %s" % (" ".join(sorted(terms - said)) or "none",
                                                                       " ".join(sorted(said - terms)) or "none"))

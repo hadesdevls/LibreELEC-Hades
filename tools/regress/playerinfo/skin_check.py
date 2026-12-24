@@ -68,6 +68,7 @@ DIALOG = "DialogPlayerProcessInfo.xml"
 FIT = ("en_gb", "es_es", "es_ar", "es_mx", "de_de", "ru_ru")
 LANGS = tuple(os.environ.get("HADES_LANGS", "").split()) or FIT
 ROWS = ("HadesPanelRow", "HadesPanelRowFlash", "HadesPanelRowWide", "HadesPanelRowText")
+CARDS = ("HadesPanelCard", "HadesPanelCardFlash", "HadesPanelCardGround")
 KEEP = 4  # the widest texts kept of each part of a label at each step (widths add up: the widest whole is among them)
 fails = []
 
@@ -263,8 +264,8 @@ SAMPLES = {
     "hades.conn.emptyin": "02:20:00",
     "hades.conn.out": [("$LOCALIZE[66116]", "02:20:00"), ("$LOCALIZE[66115]", "02:20:00", "100"), "$LOCALIZE[13170]"],
     "hades.conn.note": "$LOCALIZE[66118]",
-    "hades.ev.lost": [("$LOCALIZE[66121]", "9999")],
-    "hades.ev.lostcount": "9999",
+    "hades.ev.lost": [("$LOCALIZE[67439]", "9999", ("$LOCALIZE[14044]", "600"))],
+    "hades.ev.lostearly": [("$LOCALIZE[67440]", "999")],
     # what happened (PlaybackWatch.cpp EventText(); the output as WatchPlayback() says it)
     **{"hades.ev.%d.time" % n: "09:20:00" for n in range(1, 9)},
     **{"hades.ev.%d.text" % n: [("$LOCALIZE[66121]", "9999"), "$LOCALIZE[66122]", "$LOCALIZE[66123]",
@@ -446,7 +447,7 @@ def samples_of(info, lang):
             # which may be strings of the interface too)
             text = localize(x[0], lang)
             for i, a in enumerate(x[1:]):
-                a = localize(a, lang)
+                a = one(a) if isinstance(a, tuple) else localize(a, lang)
                 text = text.replace("{%d}" % i, a)
                 text = text.replace("{}", a, 1)  # (fmt's automatic numbering)
             return text
@@ -1246,6 +1247,10 @@ FACTS = [
      "not, for one in PQ (HDR10Adapt.h Decide(): NOT_HDR10, whose Code() is empty)",
      ("hades.video.bands", "hades.out.adapt"),
      lambda s: not s.get("hades.video.bands") or not s.get("hades.out.adapt")),
+    ("the bands are of an SDR video (PictureExtras.h Decide(): HDR is said of no other) and the SDR display is that of a "
+     "picture mapped down from HDR (W ProcessingInfo(): picture->mapped)",
+     ("hades.video.bands", "hades.video.sdrwhite"),
+     lambda s: not s.get("hades.video.bands") or not s.get("hades.video.sdrwhite")),
     ("how a 3D output goes is said where its mode is (W PublishPlayerInfo: both of GetSelectedMode())",
      ("hades.out.stereo", "hades.out.mode"),
      lambda s: not s.get("hades.out.stereo") or bool(s.get("hades.out.mode"))),
@@ -1536,66 +1541,52 @@ nothing_over_rows()
 
 # Both lines share the strip with the upscaler button, even if that button is absent.
 def processing_boxes():
-    lines = []
-    for key in ("scaling", "tonemap"):
-        nodes = [c for c in labels if c.findtext("label") == "$INFO[Window(Home).Property(hades.video.%s)]" % key]
-        if len(nodes) != 1 or named_pages(nodes[0])[0] != {"5557"}:
+    """The scaling and the tone mapping are the two lines of the card of Hades on the Video page: each once, in a card
+    that is always shown, the first thing of its column, and wide enough for the longest that it says"""
+    for key, line in (("scaling", "line1"), ("tonemap", "line2")):
+        value = "$INFO[Window(Home).Property(hades.video.%s)]" % key
+        nodes = [c for c in labels if c.findtext("label") == value]
+        if len(nodes) != 1 or page_of(nodes[0]) != "5557":
             fail("missing or misplaced Video processing line " + key)
             continue
-        line = nodes[0]
-        box = abs_box(line)
-        if not box or box[0] < 0 or box[2] > 1920 or box[1] < 0 or box[3] > 1080:
-            fail("unreadable or off-screen processing line " + key)
+        cards = [(gl, list(gl.findall("control")).index(k)) for gl in dialog.iter("control") if gl.get("type") == "grouplist"
+                 for k in gl.findall("control") if nodes[0] in list(k.iter("control"))]
+        source = [i for i in ET.fromstring((XML / DIALOG).read_text(encoding="utf-8")).iter("include") if i.get("content") in CARDS
+                  and any(p.get("name") == line and p.get("value") == value for p in i.findall("param"))]
+        if len(cards) != 1 or cards[0][1] != 0 or len(source) != 1:
+            fail("the Video processing line %s is not a line of the card of a column" % key)
             continue
-        cols = [col for col in dialog.iter("control") if col.get("type") == "grouplist" and
-                not is_auto(col) and page_of(col) == "5557" and
-                (col.findtext("orientation") or "vertical").strip() == "vertical" and abs_box(col)]
-        if not cols or box[3] > max(abs_box(c)[3] for c in cols):
-            fail("processing line outside the Video columns: " + key)
-        for col in cols:
-            bounds = abs_box(col)
-            if bounds[0] < box[2] and box[0] < bounds[2] and bounds[1] + worst_of(col, "true") > box[1]:
-                fail("Video column reaches the processing line " + key)
-        for other in lines + buttons:
-            pids, _ = named_pages(other)
-            if pids and "5557" not in pids:
-                continue
-            b = abs_box(other)
-            if b and b[0] < box[2] and box[0] < b[2] and b[1] < box[3] and box[1] < b[3]:
-                fail("processing line overlaps another control: " + key)
-        lines.append(line)
-        font = default(line, "font", "font13")
-        widest_px = max(measure(clean(s), font) for lang in LANGS for s in samples_of("hades.video." + key, lang))
-        print("Widest text for", key, widest_px, "of", box[2] - box[0])
-        print("Video processing line", key, box)
+        if any(p.get("name") in ("visible", line + "visible") for p in source[0].findall("param")):
+            fail("the Video processing line %s can be hidden" % key)
+        room = num(nodes[0].findtext("width"))
+        font = default(nodes[0], "font", "font13")
+        widest_px = max(measure(clean(t), font) for lang in LANGS for t in samples_of("hades.video." + key, lang))
+        print("Widest text for", key, widest_px, "of", room)
+        if widest_px > room:
+            fail("the Video processing line %s is wider than its card: %s of %s px" % (key, widest_px, room))
 
 
 processing_boxes()
 
-# Show the two effective SDR values as a group on Video. A partial update, no
-# mapping or a transition to HDR10+ output must never leave a lone SDR label.
+# Show the two effective SDR values together, in one row of Video. A partial update, no
+# mapping or a transition to HDR10+ output must never leave one of them alone.
 def sdr_rows():
-    roles = [("$ADDON[skin.estuary 64551]",),
-             ("$LOCALIZE[742]", "$INFO[Window(Home).Property(hades.video.sdrwhite),, cd/m²]"),
-             ("$LOCALIZE[466]", "$INFO[Window(Home).Property(hades.video.sdrgamma)]")]
+    role = ("$ADDON[skin.estuary 64551]", "$INFO[Window(Home).Property(hades.video.sdrwhite),, cd/m²]"
+            "$INFO[Window(Home).Property(hades.video.sdrgamma),$COMMA $LOCALIZE[466] ,]")
     cols = [c for c in dialog.iter("control") if c.get("type") == "grouplist" and page_of(c) == "5557"]
-    matches = []
-    for role in roles:
-        found = [(col, n, row) for col in cols for n, row in enumerate(col.findall("control"))
-                 if tuple(label.text for label in row.iter("label")) == role]
-        if len(found) != 1:
-            fail("missing or ambiguous SDR target on Video: %s" % (role,))
-            return
-        matches.append(found[0])
-    col, start, _ = matches[0]
-    for i, (parent, pos, row) in enumerate(matches):
-        if parent is not col or pos != start + i:
-            fail("separated SDR fields on Video")
-        condition, _ = visible_expr(row)
-        for white, gamma, sent in itertools.product(("", "100"), ("", "2.4"), ("", "yes")):
-            state = {"hades.video.sdrwhite": white, "hades.video.sdrgamma": gamma, "hades.out.hdr10plus": sent}
-            if eval(condition, {"__builtins__": {}}, {"s": state}) != bool(white and gamma and not sent):
-                fail("wrong SDR target visibility on Video: %d %s" % (i, state))
+    found = [row for col in cols for row in col.findall("control")
+             if tuple(label.text for label in row.iter("label"))[:2] == role]
+    if len(found) != 1:
+        fail("missing or ambiguous SDR target on Video: %s" % (role,))
+        return
+    if any(sum(key in (label.text or "") for label in dialog.iter("label")) != 1
+           for key in ("hades.video.sdrwhite", "hades.video.sdrgamma")):
+        fail("an SDR value outside its row on Video")
+    condition, _ = visible_expr(found[0])
+    for white, gamma, sent in itertools.product(("", "100"), ("", "2.4"), ("", "yes")):
+        state = {"hades.video.sdrwhite": white, "hades.video.sdrgamma": gamma, "hades.out.hdr10plus": sent}
+        if eval(condition, {"__builtins__": {}}, {"s": state}) != bool(white and gamma and not sent):
+            fail("wrong SDR target visibility on Video: %s" % state)
 
 
 sdr_rows()

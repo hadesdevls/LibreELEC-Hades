@@ -85,9 +85,9 @@ mutants = [
      'Estuary shows the Dolby Vision button for unrelated video'),
     ('a string id that does not exist', lambda: edit(V, '$ADDON[skin.estuary 52700]', '$ADDON[skin.estuary 39999]')),
     ('a $LOCALIZE of an id of Estuary above 31999', lambda: edit(V, '$ADDON[skin.estuary 52700]', '$LOCALIZE[52700]')),
-    ('a $LOCALIZE of an id of Estuary above 31999 in the dialog', lambda: edit(D, '$ADDON[skin.estuary 52740]', '$LOCALIZE[52740]')),
+    ('a $LOCALIZE of an id of Estuary above 31999 in the dialog', lambda: edit(D, '$ADDON[skin.estuary 52741]', '$LOCALIZE[52741]')),
     ('a variable that does not exist', lambda: edit(D, '$VAR[HadesSumSubVar]', '$VAR[HadesSumNoSuchVar]')),
-    ('a parameter that the include does not declare', lambda: edit(D, '<param name="kicker" value="$ADDON[skin.estuary 52740]"/>', '<param name="kicker" value="$ADDON[skin.estuary 52740]"/><param name="nonsense" value="1"/>')),
+    ('a parameter that the include does not declare', lambda: edit(D, '<param name="name" value="$ADDON[skin.estuary 52741]"/>', '<param name="name" value="$ADDON[skin.estuary 52741]"/><param name="nonsense" value="1"/>')),
     ('a property that no one publishes', lambda: edit(D, 'hades.video.area', 'hades.video.nothing')),
     # (1.3: one that a publisher outside the window system no longer publishes)
     ('a property of the brightness graph that its reader no longer publishes',

@@ -2495,6 +2495,12 @@ MUTANTS = [
       [('return hasTab && hasContent;',
         'return hasTab;')],
       {'panel': 1}),
+    # (3.0: the pages as they are drawn now, and Estuary, which says that it has them)
+    m('panel-table-unseen', 'xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp',
+      [('      if (childPage && condition.find(childPage->content) != std::string_view::npos)',
+        '      if (false)')], {'panel': 1}),
+    m('panel-estuary-silent', 'addons/skin.estuary/xml/DialogPlayerProcessInfo.xml',
+      [('<window hadesplayerinfo="full">', '<window>')], {'panel': 5}),
     m('panel-over-music', 'xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp',
       [('if (!m_showsHades && !m_afterHades && player && player->IsPlayingVideo())',
         'if (!m_showsHades && !m_afterHades && player)')],

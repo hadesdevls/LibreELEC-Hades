@@ -239,6 +239,48 @@ void Replace(TiXmlElement& root, const std::string& before, const std::string& a
   root = *Parse(xml.replace(pos, before.size(), after));
 }
 
+// What the resolver leaves of a card or a row of the panel (Includes_HadesPlayerInfo.xml): the label with its value,
+// shown by its condition.
+void Resolve(TiXmlElement& root)
+{
+  const auto escaped = [](const TiXmlElement& call, const char* name)
+  {
+    for (auto* p = call.FirstChildElement("param"); p; p = p->NextSiblingElement("param"))
+    {
+      const char* is = p->Attribute("name");
+      const char* value = p->Attribute("value");
+      if (is && value && std::string_view{is} == name)
+        return std::string{value};
+    }
+    return std::string{};
+  };
+  const auto add = [](TiXmlElement& to, const char* tag, const std::string& text)
+  {
+    auto* e = new TiXmlElement(tag);
+    e->LinkEndChild(new TiXmlText(text));
+    to.LinkEndChild(e);
+  };
+  for (auto* c = root.FirstChildElement(); c;)
+  {
+    if (c->ValueStr() != "include" || !c->Attribute("content"))
+    {
+      Resolve(*c);
+      c = c->NextSiblingElement();
+      continue;
+    }
+    std::string value = escaped(*c, "value");
+    if (value.empty())
+      value = escaped(*c, "line1");
+    const std::string visible = escaped(*c, "visible");
+    TiXmlElement label("control");
+    label.SetAttribute("type", "label");
+    add(label, "label", value);
+    if (!visible.empty())
+      add(label, "visible", visible);
+    c = root.ReplaceChild(c, label)->NextSiblingElement();
+  }
+}
+
 void Navigation(const std::string& root)
 {
   CGUIDialogPlayerProcessInfo dialog;
@@ -252,7 +294,13 @@ void Navigation(const std::string& root)
                      "</control></controls></window>");
 
   // R refreshes the display, X closes the skin dialog, H opens Hades, B delegates.
+  Check(full->Attribute("hadesplayerinfo") != nullptr, "Estuary says that it has the pages");
   Check(Action(dialog, *full, "RX"), "Estuary closes once");
+  // From here on, a copy of its panel in another skin, which does not say it.
+  full->RemoveAttribute("hadesplayerinfo");
+  Resolve(*full);
+  Resolve(*other);
+  Check(Action(dialog, *full, "RX"), "a copy of Estuary's panel is told by its pages");
   Check(Action(dialog, *original, "RXH"), "the original Kodi dialog has a second page");
   Check(Action(dialog, *badge, "RXH"), "a badge keeps the second press");
   Check(Action(dialog, *Parse("<window><!-- Property(hades.dv.sent) --></window>"), "RXH"),
@@ -288,6 +336,8 @@ void Navigation(const std::string& root)
           "<enable>false</enable><onfocus>SetProperty(PlayerInfoDialogFocus,5556,Home)");
   Check(Action(dialog, changed, "RXH"), "the overview needs an enabled tab");
   changed = *full;
+  Replace(changed, "<visible>!String.IsEmpty(Window(Home).Property(hades.dv.lvhead))</visible>",
+          "<visible>false</visible>");
   Replace(changed, "<visible>String.IsEmpty(Window(Home).Property(hades.dv.lvhead))</visible>",
           "<visible>false</visible>");
   Check(Action(dialog, changed, "RXH"), "the Dolby Vision page needs content");
