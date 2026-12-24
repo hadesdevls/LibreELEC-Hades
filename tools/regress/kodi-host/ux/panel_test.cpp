@@ -1,0 +1,327 @@
+/*
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  Copyright (C) 2026 LibreELEC Hades
+ */
+
+// Real Kodi dialog methods and TinyXML. Replace the window manager, player,
+// settings, temperature requests and the contents of one named include.
+#include <tinyxml.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace
+{
+enum
+{
+  ACTION_PLAYER_PROCESS_INFO = 1,
+  WINDOW_DIALOG_HADES_PLAYER_INFO,
+  SYSTEM_CPU_TEMPERATURE,
+  SYSTEM_GPU_TEMPERATURE,
+  LOGINFO
+};
+namespace INFO
+{
+constexpr int DEFAULT_CONTEXT = 0;
+}
+struct CSettings
+{
+  static constexpr int SETTING_VIDEOSCREEN_HADESKODIPLAYERINFO = 1;
+};
+struct CLog
+{
+  template<class... Args>
+  static void Log(Args&&...) {}
+};
+struct StringUtils
+{
+  static bool EqualsNoCase(std::string_view a, std::string_view b)
+  {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+        [](unsigned char l, unsigned char r) { return std::tolower(l) == std::tolower(r); });
+  }
+};
+using Root = std::unique_ptr<TiXmlElement>;
+Root Parse(const std::string& xml)
+{
+  TiXmlDocument doc;
+  doc.Parse(xml.c_str());
+  if (doc.Error() || !doc.RootElement())
+    throw std::runtime_error(doc.ErrorDesc());
+  return std::make_unique<TiXmlElement>(*doc.RootElement());
+}
+
+Root File(const std::string& path)
+{
+  TiXmlDocument doc;
+  if (!doc.LoadFile(path.c_str()) || !doc.RootElement())
+    throw std::runtime_error(path);
+  return std::make_unique<TiXmlElement>(*doc.RootElement());
+}
+
+struct CAction
+{
+  int id;
+  int GetID() const { return id; }
+};
+std::string events;
+struct CApplicationPlayer
+{
+  bool video{true};
+  bool IsPlayingVideo() const { return video; }
+};
+struct Context
+{
+  CApplicationPlayer player;
+  const TiXmlElement* included{nullptr};
+  bool playing{true};
+  bool original{false};
+  bool hasOriginal{true};
+  unsigned int cpu{0};
+  unsigned int gpu{0};
+  Context& GetWindowManager() { return *this; }
+  Context& GetInfoManager() { return *this; }
+  Context* GetSkinInfo() { return this; }
+  Context* GetSettings() { return this; }
+  std::string GetSkinPath(const std::string& name) const { return name; }
+  bool GetBool(int setting) const
+  {
+    return setting == CSettings::SETTING_VIDEOSCREEN_HADESKODIPLAYERINFO && original;
+  }
+  void ActivateWindow(int id) { events += id == WINDOW_DIALOG_HADES_PLAYER_INFO ? 'H' : '?'; }
+  void GetLabel(int label, int)
+  {
+    if (label == SYSTEM_CPU_TEMPERATURE)
+      ++cpu;
+    if (label == SYSTEM_GPU_TEMPERATURE)
+      ++gpu;
+  }
+  template<class T>
+  const T* GetComponent() const { return playing ? &player : nullptr; }
+  void ResolveIncludes(TiXmlElement* root, int*)
+  {
+    auto* controls = root->FirstChildElement("controls");
+    if (controls && controls->FirstChildElement("include") && included)
+      root->ReplaceChild(controls, *included->FirstChildElement("controls"));
+  }
+} context;
+struct CServiceBroker
+{
+  static Context* GetGUI() { return &context; }
+  static Context* GetSettingsComponent() { return &context; }
+  static Context& GetAppComponents() { return context; }
+};
+namespace XFILE
+{
+struct CFile
+{
+  static bool Exists(const std::string& name)
+  {
+    return name == "DialogPlayerProcessInfoKodi.xml" && context.hasOriginal;
+  }
+};
+}
+struct CGUIWindow
+{
+  int m_xmlIncludeConditions{};
+  Root m_windowXMLRootElement;
+  Root Prepare(const Root& rootElement);
+};
+struct CGUIDialog : CGUIWindow
+{
+  struct Refresh
+  {
+    void Now() { events += 'R'; }
+  } m_refresh;
+  struct Property
+  {
+    std::string value{"DialogPlayerProcessInfo.xml"};
+    std::string asString() const { return value; }
+  } file;
+  bool m_windowLoaded{true};
+  bool reloaded{false};
+  int loads{0};
+  void Close() { events += 'X'; }
+  bool OnAction(const CAction&) { events += 'B'; return false; }
+  const Property& GetProperty(const char*) { return file; }
+  void SetProperty(const char*, const std::string& value) { file.value = value; }
+  void AllocResources(bool force) { reloaded = force; }
+  bool Load(TiXmlElement* root) { ++loads; return root != nullptr; }
+};
+struct CGUIDialogPlayerProcessInfo : CGUIDialog
+{
+  bool m_showsHades{false};
+  void AllocResources(bool force);
+  bool Load(TiXmlElement* root);
+  bool OnAction(const CAction& action);
+  static void ReadTemperaturesAhead(const TiXmlElement& root);
+};
+struct CGUIDialogHadesPlayerInfo : CGUIDialog
+{
+  bool Load(TiXmlElement* root);
+  bool OnAction(const CAction& action);
+};
+
+#include <panel.inc>
+
+int failures = 0;
+void Check(bool ok, const char* message)
+{
+  failures += !ok;
+  std::printf("%s: %s\n", ok ? "ok" : "FAIL", message);
+}
+
+bool Action(CGUIDialogPlayerProcessInfo& dialog, const TiXmlElement& source,
+            std::string_view expected, bool info = true)
+{
+  dialog.m_windowXMLRootElement = std::make_unique<TiXmlElement>(source);
+  const int loads = dialog.loads;
+  if (!dialog.Load(dialog.Prepare(dialog.m_windowXMLRootElement).get()) || dialog.loads != loads + 1)
+    return false;
+  events.clear();
+  return dialog.OnAction({info ? ACTION_PLAYER_PROCESS_INFO : 0}) == info && events == expected;
+}
+
+void Replace(TiXmlElement& root, const std::string& before, const std::string& after)
+{
+  TiXmlPrinter out;
+  root.Accept(&out);
+  std::string xml(out.CStr());
+  const auto pos = xml.find(before);
+  if (pos == std::string::npos)
+    throw std::runtime_error(before);
+  root = *Parse(xml.replace(pos, before.size(), after));
+}
+
+void Navigation(const std::string& root)
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  const std::string skin = root + "/addons/skin.estuary/xml/";
+  auto full = File(skin + "DialogPlayerProcessInfo.xml");
+  auto original = File(skin + "DialogPlayerProcessInfoKodi.xml");
+  auto other = File(root + "/system/hades/DialogHadesPlayerInfo.xml");
+  auto indirect = Parse("<window><controls><include>Pages</include></controls></window>");
+  auto badge = Parse("<window><controls><control type='label'>"
+                     "<label>$INFO[Window(Home).Property(hades.sum.vbadge)]</label>"
+                     "</control></controls></window>");
+
+  // R refreshes the display, X closes the skin dialog, H opens Hades, B delegates.
+  Check(Action(dialog, *full, "RX"), "Estuary closes once");
+  Check(Action(dialog, *original, "RXH"), "the original Kodi dialog has a second page");
+  Check(Action(dialog, *badge, "RXH"), "a badge keeps the second press");
+  Check(Action(dialog, *Parse("<window><!-- Property(hades.dv.sent) --></window>"), "RXH"),
+        "comments are inert");
+  context.included = full.get();
+  Check(Action(dialog, *indirect, "RX"), "an imported Estuary panel closes once");
+  Check(dialog.m_windowXMLRootElement->FirstChildElement("controls")->FirstChildElement("include"),
+        "an include leaves the cached copy intact");
+  context.included = other.get();
+  Check(Action(dialog, *indirect, "RX"), "imported standalone pages close once");
+  context.included = badge.get();
+  Check(Action(dialog, *indirect, "RXH"), "changing the include restores the second press");
+  context.included = nullptr;
+  Check(Action(dialog, *indirect, "RXH"), "an absent include cannot hide the panel");
+  Check(Action(dialog, *Parse("<window hadesplayerinfo='full'/>"), "RX"),
+        "a custom layout can declare full navigation");
+  Check(!dialog.Load(nullptr) && !dialog.m_showsHades, "a failed load clears the previous decision");
+  Check(Action(dialog, *Parse("<window hadesplayerinfo='unknown'/>"), "RXH"),
+        "an unknown declaration keeps the panel available");
+  auto partial = *full;
+  partial.SetAttribute("hadesplayerinfo", "partial");
+  Check(Action(dialog, partial, "RXH"), "a skin can opt out of legacy detection");
+  auto hidden = *full;
+  hidden.FirstChildElement("controls")->FirstChildElement("control")->LinkEndChild(
+      new TiXmlElement(*Parse("<visible>false</visible>")));
+  Check(Action(dialog, hidden, "RXH"), "a hidden panel keeps the second press");
+  auto changed = *full;
+  Replace(changed, "SetProperty(PlayerInfoDialogFocus,5555,Home)",
+          "SetProperty(HadesPlayerInfoPage,5555,Home)");
+  Check(Action(dialog, changed, "RXH"), "tabs from different layouts do not combine");
+  changed = *full;
+  Replace(changed, "<onfocus>SetProperty(PlayerInfoDialogFocus,5556,Home)",
+          "<enable>false</enable><onfocus>SetProperty(PlayerInfoDialogFocus,5556,Home)");
+  Check(Action(dialog, changed, "RXH"), "the overview needs an enabled tab");
+  changed = *full;
+  Replace(changed, "<visible>String.IsEmpty(Window(Home).Property(hades.dv.lvhead))</visible>",
+          "<visible>false</visible>");
+  Check(Action(dialog, changed, "RXH"), "the Dolby Vision page needs content");
+  context.player.video = false;
+  Check(Action(dialog, *badge, "RX"), "audio alone closes the dialog");
+  context.player.video = true;
+  context.playing = false;
+  Check(Action(dialog, *original, "RX"), "playback can stop before the second press");
+  context.playing = true;
+  Check(Action(dialog, *badge, "RB", false), "other keys reach the base dialog");
+  Check(Action(dialog, *full, "RX"), "returning to Estuary restores its own navigation");
+
+  CGUIDialogHadesPlayerInfo standalone;
+  events.clear();
+  Check(standalone.OnAction({ACTION_PLAYER_PROCESS_INFO}) && events == "RX",
+        "the next press closes the standalone dialog");
+  events.clear();
+  Check(!standalone.OnAction({0}) && events == "RB", "the standalone dialog delegates other keys");
+}
+
+void Preference()
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  context.original = true;
+  dialog.AllocResources(false);
+  Check(dialog.reloaded && dialog.file.value == "DialogPlayerProcessInfoKodi.xml",
+        "the preference selects Kodi when the file is present");
+  dialog.AllocResources(false);
+  Check(!dialog.reloaded, "the same choice avoids another load");
+  context.hasOriginal = false;
+  dialog.AllocResources(false);
+  Check(dialog.reloaded && dialog.file.value == "DialogPlayerProcessInfo.xml",
+        "a skin without the alternate file keeps its own dialog");
+  context.hasOriginal = true;
+  context.original = false;
+  dialog.AllocResources(true);
+  Check(dialog.reloaded && dialog.file.value == "DialogPlayerProcessInfo.xml",
+        "a forced skin reload still reloads");
+}
+
+void Temperatures()
+{
+  CGUIDialogPlayerProcessInfo dialog;
+  auto labels = Parse("<window><controls><control type='label'>"
+                      "<label>$INFO[System.cputEMPERature]$INFO[System.CpuTemperature]</label>"
+                      "<onclick condition='!String.IsEmpty(System.GpuTemperature)'>Back</onclick>"
+                      "</control></controls></window>");
+  context.cpu = context.gpu = 0;
+  context.included = labels.get();
+  auto raw = Parse("<window><controls><include>Pages</include></controls></window>");
+  Check(Action(dialog, *raw, "RXH") && context.cpu == 1 && context.gpu == 1,
+        "included text and attributes request each temperature once");
+  context.included = nullptr;
+  CGUIDialogHadesPlayerInfo standalone;
+  context.cpu = context.gpu = 0;
+  Check(standalone.Load(labels.get()) && context.cpu == 1 && context.gpu == 1,
+        "the standalone dialog also requests both readings once");
+  context.cpu = context.gpu = 0;
+  auto unused = Parse("<window><!-- System.CPUTemperature --><label>System.GPUTemperatur</label></window>");
+  Check(standalone.Load(unused.get()) && !context.cpu && !context.gpu,
+        "comments and incomplete names request no readings");
+  auto gpu = Parse("<window><label>System.GpuTemperature</label></window>");
+  Check(standalone.Load(gpu.get()) && !context.cpu && context.gpu == 1,
+        "a GPU reading alone needs no CPU reading");
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+  if (argc != 2)
+    return 2;
+  Navigation(argv[1]);
+  Preference();
+  Temperatures();
+  std::printf("PANEL %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
+  return failures ? 1 : 0;
+}
