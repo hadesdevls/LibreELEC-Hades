@@ -14,6 +14,8 @@ PKG_DEPENDS_HOST="toolchain"
 PKG_DEPENDS_TARGET+=" hades-patterns"
 # Hades: the fonts for the letters that the fonts of Kodi have no glyph for (media/Fonts/fallback)
 PKG_DEPENDS_TARGET+=" hades-fonts"
+# Hades: the colours of a photo with an ICC profile, such as the Display P3 of telephones
+PKG_DEPENDS_TARGET+=" lcms2"
 PKG_LONGDESC="A free and open source cross-platform media player."
 PKG_BUILD_FLAGS="+speed"
 
@@ -306,7 +308,7 @@ configure_package() {
                          -DENABLE_APP_AUTONAME=OFF \
                          -DENABLE_TESTING=OFF \
                          -DENABLE_BLUETOOTH=OFF \
-                         -DENABLE_LCMS2=OFF \
+                         -DENABLE_LCMS2=ON \
                          -DENABLE_FVAD=ON \
                          -DADDONS_CONFIGURE_AT_STARTUP=OFF \
                          -DPCRE2_USE_STATIC_LIBS=ON \

@@ -12,7 +12,9 @@ PKG_DEPENDS_TARGET="toolchain pybind11:host Python3 zlib freetype libjpeg-turbo 
 PKG_LONGDESC="The Python Imaging Library adds image processing capabilities to your Python interpreter."
 PKG_TOOLCHAIN="python"
 
-PKG_PYTHON_OPTS_TARGET="-C--build-option=build_ext -C--build-option=--disable-platform-guessing"
+# Hades: Kodi brings lcms2 to the sysroot, where Pillow would find it or not by the order of the
+# build. PIL.ImageCms stays out of the image, as in LibreELEC
+PKG_PYTHON_OPTS_TARGET="-C--build-option=build_ext -C--build-option=--disable-platform-guessing -C--build-option=--disable-lcms"
 
 post_makeinstall_target() {
   python_remove_source
