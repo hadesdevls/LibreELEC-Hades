@@ -448,7 +448,9 @@
 #             more fetches at once than before, each image fetched once, a release cancelling its fetch, a cached
 #             copy that does not load fetched as before), each with address and undefined and with thread
 #             sanitizers (jobs/jobs_build.sh), with their mutants. The shutdown reporter runs on a test clock
-#             with the same two sanitizers (jobs/stop_steps_test.cpp).
+#             with the same two sanitizers (jobs/stop_steps_test.cpp). What the window of the videos does with the
+#             changes that arrive while a thumbnail loads (jobs/video_updates_test.cpp, with the code that
+#             jobs/video_updates_gen.py takes from the tree): no item in use is read, each change once and in order.
 #   kept      (2.0) in the source, what an update took away and Hades keeps (fix/kept_src.py): with the
 #             protocol option verifypeer=false, curl's host name check off together with the peer check, and
 #             only then (curl 8.24.0 no longer takes the name from the common name of a certificate); on x86, the
@@ -1434,6 +1436,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
               -e 's/std::condition_variable/Alarm/g' -e 's/^        LogThreads();$/        CLog::Snapshot();/' \
           > "$D/stop_steps.h" &&
           $CXX ${WERR:-} $flags -pthread -I "$D" "$S/jobs/stop_steps_test.cpp" -o "$D/t" ;;
+      videoupdates) $RG_PY "$S/jobs/video_updates_gen.py" "$K" "$D" &&
+        $CXX ${WERR:-} $SAN -I "$D" "$S/jobs/video_updates_test.cpp" -o "$D/t" ;;
       jobmanager|jobmanager-tsan|largetexture|largetexture-tsan)
         GTO=$RG_SHARED/gtest bash $S/jobs/jobs_build.sh "$K" $t "$D" ;;
       *) echo "no test $t"; false ;;
@@ -1730,6 +1734,7 @@ pass_re() {
     summary_src) echo '^SUMMARY-SRC PASSED$' ;;
     jobmanager|jobmanager-tsan) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
     stopsteps|stopsteps-tsan) echo '^SHUTDOWN REPORT PASSED$' ;;
+    videoupdates) echo '^VIDEO UPDATES PASSED$' ;;
     largetexture|largetexture-tsan) echo '^PASSED$' ;;
     *) echo '^ALL PASSED' ;;
   esac
@@ -3741,8 +3746,8 @@ stage_jobs() {
     REGRESS_JOBS_CACHE=$(mktemp -d "$RG_W/tmp/jobs.XXXXXXXX") || rg_fail "job manager cache"
     export REGRESS_JOBS_CACHE RG_JOBS
   fi
-  local -a positive=(jobmanager jobmanager-tsan largetexture largetexture-tsan stopsteps stopsteps-tsan)
-  local -a negative=(jobmanager largetexture stopsteps)
+  local -a positive=(jobmanager jobmanager-tsan largetexture largetexture-tsan stopsteps stopsteps-tsan videoupdates)
+  local -a negative=(jobmanager largetexture stopsteps videoupdates)
   queued_checks "${REGRESS_JOBS_CCACHE:-0}"
   mutants_clean
 }

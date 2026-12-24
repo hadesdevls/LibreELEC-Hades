@@ -7329,6 +7329,23 @@ MUTANTS = [
     m('stopsteps-extra-snapshot', 'xbmc/application/Application.cpp',
       [('      if (first)\n        LogThreads();', '      if (true)\n        LogThreads();')],
       {'stopsteps': 1}),
+    # The changes of the list of videos wait for the item that the loader uses.
+    m('videoupdates-early-before', 'xbmc/video/windows/GUIWindowVideoBase.cpp',
+      [('message.GetItem() && (m_videoUpdates || m_thumbLoader.IsLoading()))', 'message.GetItem() && false)')],
+      {'videoupdates': 24}),
+    m('videoupdates-let-go', 'xbmc/video/windows/GUIWindowVideoBase.cpp',
+      [('if (m_videoUpdates && !m_videoUpdates->applying &&', 'if (m_videoUpdates &&')], {'videoupdates': 2}),
+    m('videoupdates-late-notice', 'xbmc/video/windows/GUIWindowVideoBase.cpp',
+      [('m_videoUpdates->id == message.GetParam1AsI64())', 'true)')], {'videoupdates': 2}),
+    m('videoupdates-controls-wait', 'xbmc/video/windows/GUIWindowVideoBase.cpp',
+      [('          return CGUIWindow::OnMessage(message);\n        return true;', '          return false;\n        return true;')],
+      {'videoupdates': 8}),
+    m('videoupdates-last-first', 'xbmc/video/windows/GUIWindowVideoBase.cpp',
+      [('messages, messages.begin());', 'messages, std::prev(messages.end()));')], {'videoupdates': 1}),
+    m('videoupdates-shared-item', 'xbmc/video/windows/GUIWindowVideoBase.cpp',
+      [('  if (!reading)\n    saved.SetItem(', '  if (false)\n    saved.SetItem(')], {'videoupdates': 2}),
+    m('videoupdates-every-item', 'xbmc/windows/GUIMediaWindow.cpp',
+      [('if (!item || current->IsSamePath(item))', 'if (true)')], {'videoupdates': 4}),
     # ---- the zoom to the active area of a Dolby Vision video (issue #63; stage activearea): Kodi's
     # TestActiveAreaZoom.cpp and video/activearea3d_test.cpp, googletest (a failed test is said twice: its line and
     # the summary)
