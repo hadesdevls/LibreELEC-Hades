@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:28:31 +0000
+Subject: [PATCH] [Hades][GBM] Keep the wait of a display for every profile
+
+The wait is of a display and its connection, but it was kept in the
+folder of the profile, which is read once. After a change of profile
+the display went on with the wait of the profile before, while the
+settings showed the value of the new one, and a change of it was
+written over what the other profile knew of other displays.
+
+Keep it in the folder of the master profile, and show it again when
+the settings of another profile are loaded.
+
+Fixes: 515cadab670c ("[Hades][GBM] Offer a wait for a slow display, for each display")
+---
+ xbmc/windowing/gbm/DisplayWait.h    |  5 +++--
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 20 +++++++++++++++++---
+ xbmc/windowing/gbm/WinSystemGbm.h   |  4 +++-
+ 3 files changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/DisplayWait.h b/xbmc/windowing/gbm/DisplayWait.h
+index aa3cbdac14b409e12fefcb5ff284f6d63eda5beb..ba13cf7404145d1ec72ac8e30f243fd3fc965c5a 100644
+--- a/xbmc/windowing/gbm/DisplayWait.h
++++ b/xbmc/windowing/gbm/DisplayWait.h
+@@ -31,8 +31,9 @@ namespace KODI::WINDOWING::GBM::DISPLAY_WAIT
+  * output, or the same projector on another one, does not wait. It is only for a video: once none is open it ends, and
+  * OK or Play ends it at any time.
+  *
+- * Kept in special://profile/hades-display-waits.txt, lines of "connector: make / model<TAB>seconds"
+- * (DISPLAY_MODES::CDisplayModeMemory). Pure: a test runs it on the host (viewing/display_wait_test.cpp).
++ * Kept for all profiles in special://masterprofile/hades-display-waits.txt, lines of "connector: make /
++ * model<TAB>seconds" (DISPLAY_MODES::CDisplayModeMemory). Pure: a test runs it on the host
++ * (viewing/display_wait_test.cpp).
+  */
+ 
+ //! The longest wait, that of Kodi's own delay: what waits for the display counts on no longer one (CDVStartSignal)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 126de151a77237b158691de1285376528a55d356..b5ab2558414e3dc1e027895f70006ff1dfa1afc1 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -194,12 +194,25 @@ CWinSystemGbm::CWinSystemGbm()
+       this, {SETTING_VIDEOSCREEN_LIMITGUISIZE, CSettings::SETTING_VIDEOSCREEN_HADESLUT3DSDR,
+              CSettings::SETTING_VIDEOSCREEN_HADESLUT3DHDR,
+              CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYWAIT, AVI_UNDERSCAN::SETTING});
++  CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterSettingsHandler(
++      this);
+ }
+ 
+ CWinSystemGbm::~CWinSystemGbm()
+ {
+-  CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->UnregisterCallback(
+-      this);
++  const auto manager = CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager();
++  manager->UnregisterSettingsHandler(this);
++  manager->UnregisterCallback(this);
++}
++
++void CWinSystemGbm::OnSettingsLoaded()
++{
++  // Hades: another profile brings the value of its own settings: that of the display in use is shown again
++  {
++    std::unique_lock lock(m_displayWaitsLock);
++    m_displayWaitShown.clear();
++  }
++  DisplayWaitFollow();
+ }
+ 
+ const std::string CWinSystemGbm::GetName()
+@@ -5771,7 +5784,8 @@ void CWinSystemGbm::ShowDisplayLuts(void* userptr)
+ 
+ namespace
+ {
+-constexpr const char* DISPLAY_WAITS_FILE = "special://profile/hades-display-waits.txt";
++// (of the display, not of who watches it: the same for every profile)
++constexpr const char* DISPLAY_WAITS_FILE = "special://masterprofile/hades-display-waits.txt";
+ //! The notice of the wait (CGUIDialogKaiToast's group)
+ constexpr const char* DISPLAY_WAIT_NOTICE = "hadesdisplaywait";
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 9f01706790b8cf0e9218bee2256a194f13337e5d..d6c091557ce422c7d956530500d09de841cf8bc5 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -36,6 +36,7 @@
+ #include "drm/LinkStatus.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "settings/lib/ISettingCallback.h"
++#include "settings/lib/ISettingsHandler.h"
+ #include "threads/CriticalSection.h"
+ #include "threads/SystemClock.h"
+ #include "utils/DisplayInfo.h"
+@@ -83,7 +84,7 @@ class COutputHandover;
+ class CDRMAtomic;
+ class CDRMDisplayWatch;
+ 
+-class CWinSystemGbm : public CWinSystemBase, public ISettingCallback
++class CWinSystemGbm : public CWinSystemBase, public ISettingCallback, public ISettingsHandler
+ {
+ public:
+   CWinSystemGbm();
+@@ -306,6 +307,7 @@ public:
+   void UpdateResolutions() override;
+ 
+   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
++  void OnSettingsLoaded() override; //!< Hades: at Kodi's start, and with each profile
+ 
+   bool UseLimitedColor() override;
+ 
