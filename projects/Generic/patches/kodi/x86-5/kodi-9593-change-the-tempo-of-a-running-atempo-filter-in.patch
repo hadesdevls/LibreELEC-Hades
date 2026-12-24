@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Noacco <francesco.noacco2000@gmail.com>
+Date: Wed, 11 Nov 2026 21:31:29 +0100
+Subject: [PATCH] [ActiveAE] Change the tempo of a running atempo filter in
+ place
+
+Every change of the tempo drained the atempo filter, padded the last
+packet with silence and created a new one. Sync corrections at a tempo
+change it every second, which made audio crackle. atempo takes a new
+tempo as a command, so change it in place and only drain the filter to
+switch it on or off.
+
+The output position is accounted frame by frame at the tempo each frame
+was produced at, so a change in place doesn't scale earlier output.
+
+(cherry picked from commit bc78fa78b5f43b4b93788bbfbe4392f803eb32b5)
+
+Hades: in this tree the output of the filter already ended where its
+last frame ends, so a frame is counted as it comes out, at the tempo of
+the filter then, and the test expects that. A filter that could not be
+opened (GetTempo() is 1.0 then) is still tried again when the tempo
+changes.
+---
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |   3 +-
+ .../Engines/ActiveAE/ActiveAEFilter.cpp       |  22 ++-
+ .../Engines/ActiveAE/ActiveAEFilter.h         |  15 ++
+ .../Engines/ActiveAE/test/CMakeLists.txt      |   1 +
+ .../ActiveAE/test/TestActiveAEFilter.cpp      | 160 ++++++++++++++++++
+ 5 files changed, 198 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 4e48bb76930a14ffe690200eb3abb6e2b31c3321..1d34c2c13fc4f6880bd9ff063a364114a19a0058 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -803,7 +803,8 @@ void CActiveAEBufferPoolAtempo::SetTempo(float tempo)
+   else if (tempo < 0.5f)
+     tempo = 0.5;
+ 
+-  if (tempo != m_tempo)
++  // Drain and re-create the filter only when the tempo can't be changed in place
++  if (tempo != m_tempo && (m_changeFilter || !m_pTempoFilter->ChangeTempo(tempo)))
+     m_changeFilter = true;
+ 
+   m_tempo = tempo;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+index 762b4bf00f2793a0535516fe6b88a13bd94ba018..06f0351e97f260d4230918e7cbc0537f46e945cc 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+@@ -61,6 +61,20 @@ bool CActiveAEFilter::SetTempo(float tempo)
+   return true;
+ }
+ 
++bool CActiveAEFilter::ChangeTempo(float tempo)
++{
++  if (!IsActive() || m_tempo == 1.0f || tempo == 1.0f)
++    return false;
++
++  const std::string arg = StringUtils::Format("{:f}", tempo);
++  if (avfilter_graph_send_command(m_pFilterGraph, "atempo", "tempo", arg.c_str(), nullptr, 0, 0) <
++      0)
++    return false;
++
++  m_tempo = tempo;
++  return true;
++}
++
+ bool CActiveAEFilter::CreateFilterGraph()
+ {
+   const char* format = av_get_sample_fmt_name(m_sampleFormat);
+@@ -185,6 +199,7 @@ void CActiveAEFilter::CloseFilter()
+   m_pFilterCtxAtempo = nullptr;
+   m_SamplesIn = 0;
+   m_SamplesOut = 0;
++  m_samplesConsumed = 0.0;
+   m_tempo = 1.0f;
+   m_hasData = false;
+   m_filterEof = false;
+@@ -299,7 +314,10 @@ int CActiveAEFilter::ProcessFilter(uint8_t **dst_buffer, int dst_samples, uint8_
+     // handed out (GetBufferedSamples()); with the pts alone, the frame in hand was counted inside
+     // the filter as well, and every buffer of a stream through atempo was stamped a frame early
+     // (50 ms at 48 kHz): the sync by resampling read the sound 50 ms behind where it played.
+-    m_SamplesOut = outFrame->pts + outFrame->nb_samples;
++    const int64_t samplesOut = outFrame->pts + outFrame->nb_samples;
++    m_samplesConsumed +=
++        static_cast<double>(samplesOut - m_SamplesOut) * static_cast<double>(m_tempo);
++    m_SamplesOut = samplesOut;
+ 
+     if (m_needConvert)
+     {
+@@ -367,7 +385,7 @@ bool CActiveAEFilter::IsActive() const
+ 
+ int CActiveAEFilter::GetBufferedSamples() const
+ {
+-  int ret = m_SamplesIn - (m_SamplesOut * m_tempo);
++  int ret = static_cast<int>(static_cast<double>(m_SamplesIn) - m_samplesConsumed);
+   if (m_hasData)
+   {
+     ret += (m_pOutFrame->nb_samples - m_sampleOffset);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h
+index 8cb15e7e009e91d5ec89d6a0db0b696641f28bec..31d66294053808958b62d1936a8cf55abfe6d8d0 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h
+@@ -26,6 +26,19 @@ public:
+   void Init(AVSampleFormat fmt, int sampleRate, uint64_t channelLayout);
+   int ProcessFilter(uint8_t **dst_buffer, int dst_samples, uint8_t **src_buffer, int src_samples, int src_bufsize);
+   bool SetTempo(float tempo);
++  /*!
++   * \brief Change the tempo of the running filter, keeping what it has buffered.
++   *
++   * FFmpeg keeps the output frame it is filling across the change, and the part of it produced
++   * at the old tempo is counted at the new one. Each change shifts the buffered samples by at
++   * most one output frame times the change of tempo, and the shifts add up until the filter is
++   * re-created.
++   *
++   * \param tempo the new tempo
++   * \return false if the tempo can't be changed in place and the filter has to be re-created
++   *         with SetTempo, true otherwise
++   */
++  bool ChangeTempo(float tempo);
+   bool NeedData() const;
+   bool IsEof() const;
+   bool IsActive() const;
+@@ -56,6 +69,8 @@ protected:
+   int m_sampleOffset;
+   int64_t m_SamplesIn;
+   int64_t m_SamplesOut;
++  // Input samples covered by the output so far, each frame at its own tempo
++  double m_samplesConsumed{0.0};
+ };
+ 
+ }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+index 4a538b4cdc81a714e267615d98265b9ec3e34a33..c17851c61bfa962fff069d887731a0f26226effd 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES TestActiveAEBufferTimes.cpp
+             TestActiveAEEngineStats.cpp
++            TestActiveAEFilter.cpp
+             TestActiveAEFlushRequest.cpp
+             TestActiveAEResampleFFMPEG.cpp
+             TestActiveAEStream.cpp
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fa70d4477d9e72db7885be148843d0c82eaef05
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
+@@ -0,0 +1,160 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h"
++
++#include <cmath>
++#include <cstdint>
++#include <numbers>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++extern "C"
++{
++#include <libavutil/channel_layout.h>
++}
++
++using namespace ActiveAE;
++
++namespace
++{
++constexpr int SAMPLE_RATE = 48000;
++constexpr int CHUNK = 1024;
++constexpr int MAX_OUTPUT = 16384;
++
++struct OutputFrame
++{
++  int samples;
++  float tempo;
++};
++
++void InitStereoFloat(CActiveAEFilter& filter)
++{
++  filter.Init(AV_SAMPLE_FMT_FLT, SAMPLE_RATE, AV_CH_LAYOUT_STEREO);
++}
++
++/*!
++ * \brief Feed a 440 Hz tone in chunks and take every frame the filter puts out
++ *
++ * \return The samples fed
++ */
++int Feed(CActiveAEFilter& filter, int samples, float tempo, std::vector<OutputFrame>& frames)
++{
++  std::vector<float> src(2 * CHUNK);
++  std::vector<float> dst(2 * MAX_OUTPUT);
++  uint8_t* srcPlanes[] = {reinterpret_cast<uint8_t*>(src.data())};
++  uint8_t* dstPlanes[] = {reinterpret_cast<uint8_t*>(dst.data())};
++
++  int fed = 0;
++  while (fed < samples)
++  {
++    for (int i = 0; i < CHUNK; ++i)
++    {
++      const auto value =
++          static_cast<float>(std::sin(2.0 * std::numbers::pi * 440.0 * (fed + i) / SAMPLE_RATE));
++      src[2 * i] = value;
++      src[2 * i + 1] = value;
++    }
++
++    int out = filter.ProcessFilter(dstPlanes, MAX_OUTPUT, srcPlanes, CHUNK,
++                                   CHUNK * 2 * static_cast<int>(sizeof(float)));
++    fed += CHUNK;
++    while (out > 0)
++    {
++      frames.push_back({out, tempo});
++      if (filter.NeedData() || filter.IsEof())
++        break;
++      out = filter.ProcessFilter(dstPlanes, MAX_OUTPUT, nullptr, 0, 0);
++    }
++  }
++  return fed;
++}
++
++class CTestFilter : public CActiveAEFilter
++{
++public:
++  void SetSampleCounts(int64_t in, double consumed)
++  {
++    m_SamplesIn = in;
++    m_samplesConsumed = consumed;
++    m_hasData = false;
++  }
++};
++} // namespace
++
++TEST(TestActiveAEFilter, ChangeTempoNeedsARunningFilter)
++{
++  CActiveAEFilter filter;
++  InitStereoFloat(filter);
++  EXPECT_FALSE(filter.ChangeTempo(1.5f));
++
++  ASSERT_TRUE(filter.SetTempo(1.5f));
++  EXPECT_FALSE(filter.ChangeTempo(1.0f));
++}
++
++TEST(TestActiveAEFilter, ChangeTempoKeepsWhatTheFilterBuffered)
++{
++  CActiveAEFilter filter;
++  InitStereoFloat(filter);
++  ASSERT_TRUE(filter.SetTempo(1.5f));
++
++  std::vector<OutputFrame> frames;
++  Feed(filter, SAMPLE_RATE / 2, 1.5f, frames);
++  const int buffered = filter.GetBufferedSamples();
++  ASSERT_GT(buffered, 0);
++
++  EXPECT_TRUE(filter.ChangeTempo(1.6f));
++  EXPECT_TRUE(filter.IsActive());
++  EXPECT_EQ(filter.GetBufferedSamples(), buffered);
++}
++
++TEST(TestActiveAEFilter, SetTempoStartsAnEmptyFilter)
++{
++  // A flush relies on this to drop what the filter buffered
++  CActiveAEFilter filter;
++  InitStereoFloat(filter);
++  ASSERT_TRUE(filter.SetTempo(1.5f));
++
++  std::vector<OutputFrame> frames;
++  Feed(filter, SAMPLE_RATE / 2, 1.5f, frames);
++  ASSERT_GT(filter.GetBufferedSamples(), 0);
++
++  ASSERT_TRUE(filter.SetTempo(1.5f));
++  EXPECT_EQ(filter.GetBufferedSamples(), 0);
++}
++
++TEST(TestActiveAEFilter, BufferedSamplesCountOutputAtTheTempoItCameOutAt)
++{
++  CActiveAEFilter filter;
++  InitStereoFloat(filter);
++  ASSERT_TRUE(filter.SetTempo(1.5f));
++
++  std::vector<OutputFrame> frames;
++  int fed = Feed(filter, SAMPLE_RATE, 1.5f, frames);
++  ASSERT_TRUE(filter.ChangeTempo(2.0f));
++  fed += Feed(filter, SAMPLE_RATE, 2.0f, frames);
++  ASSERT_GE(frames.size(), 2u);
++
++  // (Hades: an output frame counts as consumed input as it comes out)
++  double consumed = 0.0;
++  for (const OutputFrame& frame : frames)
++    consumed += frame.samples * static_cast<double>(frame.tempo);
++
++  EXPECT_NEAR(filter.GetBufferedSamples(), fed - consumed, 1.0);
++}
++
++TEST(TestActiveAEFilter, BufferedSamplesBeyondIntMax)
++{
++  // Over 12 hours at 48 kHz without re-creating the filter
++  CTestFilter filter;
++  InitStereoFloat(filter);
++  filter.SetSampleCounts(3'000'000'000, 2'999'999'000.0);
++
++  EXPECT_EQ(filter.GetBufferedSamples(), 1000);
++}
