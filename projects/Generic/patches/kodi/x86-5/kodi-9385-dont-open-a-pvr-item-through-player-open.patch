@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Thu, 8 Oct 2026 20:42:02 +0100
+Subject: [PATCH] [JSON-RPC] Don't open a PVR item through Player.Open before
+ PVR has started (#29627)
+
+The PVR containers exist from startup but are not loaded until PVR
+starts, and searching the channel groups before then dereferences a
+group that is not there: Player.Open {"item": {"channelid": n}} with PVR
+off faulted in CPVRChannelGroup::GetByChannelID and took Kodi down.
+
+Every PVR branch of Player.Open (broadcastid, channelid, recordingid,
+and a pvr:// channel or recording path) now answers FailedToExecute
+until PVR has started, as the PVR namespace's methods already do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 76efd7eccd095c813ed74031d3fb70ce55baa0bc)
+---
+ xbmc/interfaces/json-rpc/PlayerOperations.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/xbmc/interfaces/json-rpc/PlayerOperations.cpp b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+index c8bb16a8c07b69f088f6a7787e07c0f5b448051e..05a13f694384f5f42366dd199edc592109fb7432 100644
+--- a/xbmc/interfaces/json-rpc/PlayerOperations.cpp
++++ b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+@@ -941,6 +941,9 @@ JSONRPC_STATUS CPlayerOperations::Open(const std::string &method, ITransportLaye
+   }
+   else if (parameterObject["item"].isMember("broadcastid"))
+   {
++    if (!CServiceBroker::GetPVRManager().IsStarted())
++      return FailedToExecute;
++
+     const std::shared_ptr<CPVREpgInfoTag> epgTag =
+         CServiceBroker::GetPVRManager().EpgContainer().GetTagByDatabaseId(
+             static_cast<unsigned int>(parameterObject["item"]["broadcastid"].asInteger()));
+@@ -955,6 +958,10 @@ JSONRPC_STATUS CPlayerOperations::Open(const std::string &method, ITransportLaye
+   }
+   else if (parameterObject["item"].isMember("channelid"))
+   {
++    // the containers exist before PVR has loaded them, and are not safe to search until then
++    if (!CServiceBroker::GetPVRManager().IsStarted())
++      return FailedToExecute;
++
+     const std::shared_ptr<const CPVRChannelGroupsContainer> channelGroupContainer =
+         CServiceBroker::GetPVRManager().ChannelGroups();
+     if (!channelGroupContainer)
+@@ -978,6 +985,9 @@ JSONRPC_STATUS CPlayerOperations::Open(const std::string &method, ITransportLaye
+   }
+   else if (parameterObject["item"].isMember("recordingid"))
+   {
++    if (!CServiceBroker::GetPVRManager().IsStarted())
++      return FailedToExecute;
++
+     const std::shared_ptr<const CPVRRecordings> recordingsContainer =
+         CServiceBroker::GetPVRManager().Recordings();
+     if (!recordingsContainer)
+@@ -1023,11 +1033,16 @@ JSONRPC_STATUS CPlayerOperations::Open(const std::string &method, ITransportLaye
+       }
+       else if (list.Size() == 1 && URIUtils::IsPVRChannel(list[0]->GetPath()))
+       {
++        if (!CServiceBroker::GetPVRManager().IsStarted())
++          return FailedToExecute;
+         if (!CServiceBroker::GetPVRManager().Get<PVR::GUI::Playback>().PlayMedia(*list[0]))
+           return FailedToExecute;
+       }
+       else if (list.Size() == 1 && URIUtils::IsPVRRecording(list[0]->GetPath()))
+       {
++        if (!CServiceBroker::GetPVRManager().IsStarted())
++          return FailedToExecute;
++
+         const std::shared_ptr<const CPVRRecordings> recordingsContainer{
+             CServiceBroker::GetPVRManager().Recordings()};
+         if (!recordingsContainer)
