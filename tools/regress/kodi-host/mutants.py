@@ -5373,6 +5373,33 @@ MUTANTS = [
       [('  m_extPaused = paused;\n', '  m_extPaused = m_extPaused || paused;\n'),
        ('          m_extPaused = false; // (Hades)\n', '', 2)],
       {'audio-pause_long': 2, 'keepalive-src': 2}),
+    # ---- the sounds of the menu of a Blu-ray disc (IAE::MakeContentSound(), DVDInputStreamBluray.cpp)
+    # (as those of the interface: not while the disc plays; played with the sounds turned off; asked of a passthrough
+    # that has no place for them; waiting for the audio of a menu that ended; played long after the key; the one before
+    # cut in one step, or left to go on; only read from the disc, as before; asked of the disc at each key)
+    m('discsounds-only-when-idle', AE,
+      [('          if (sound && sound->IsContent())\n', '          if (sound && sound->IsContent() && m_streams.empty())\n')],
+      {'audio-disc': 8}),
+    m('discsounds-with-never', AE,
+      [('  // (Never: no sound but that of the video itself)\n  if (m_settings.guisoundmode == AE_SOUND_OFF)\n    return;\n',
+        '')], {'audio-disc': 2}),
+    m('discsounds-passthrough-not-told', AE,
+      [('  if (m_mode == MODE_RAW)\n  {\n    if (!m_contentSoundRawTold)', '  if (false)\n  {\n    if (!m_contentSoundRawTold)')],
+      {'audio-disc': 2}),
+    m('discsounds-wait-for-the-stream', AE,
+      [('    if (!state.alone && state.sound->SinceAsked() >= CONTENT_SOUND_ALONE)\n', '    if (false)\n')],
+      {'audio-disc': 2}),
+    m('discsounds-late', AE,
+      [('        it->sound->SinceAsked() > CONTENT_SOUND_LATE)\n', '        false)\n')], {'audio-disc': 2}),
+    m('discsounds-cut-in-a-step', AE,
+      [('                { return state.sound->IsContent() && state.samples_played == 0; });\n',
+        '                { return state.sound->IsContent(); });\n')], {'audio-disc': 2}),
+    m('discsounds-over-each-other', AE,
+      [('    if (state.sound->IsContent() && !state.fading)\n', '    if (false)\n')], {'audio-disc': 2}),
+    m('discsounds-only-read', BDI,
+      [('    if (sound)\n      sound->Play();\n    break;\n', '')], {'discsounds-src': 1}),
+    m('discsounds-asked-at-each-key', BDI,
+      [('  IAE::SoundPtr& sound = m_menuSounds[id];\n', '  static IAE::SoundPtr sound;\n')], {'discsounds-src': 1}),
     # ---- 48 and 48/1.001 fps are common rates (DVDCodecUtils.cpp, DVDDemuxUtils.cpp)
     # (as before: neither of them in NormalizeFrameduration(), nor in the snap of Matroska rates)
     m('rate48-not-common', CUTIL,

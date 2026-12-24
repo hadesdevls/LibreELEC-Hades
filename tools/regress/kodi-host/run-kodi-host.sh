@@ -1455,6 +1455,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (2.0: a pause keeps the output open, what engine_pause_long.cpp cannot reach: the sink's own handling of a new
       # time of "Keep audio device alive" set in a pause)
       keepalive-src) cp $S/audio/keepalive_src_check.py $D/t ;;
+      # (3.0: the sounds of the buttons of a Blu-ray menu, from the disc to the engine)
+      discsounds-src) cp $S/audio/discsounds_src_check.py $D/t ;;
       # (1.3: the audio engine of the tree, CActiveAE with its sink, streams, buffers and threads, on the
       # simulated device of audio/engine.h, with the tests of the audio fronts and Kodi's own of the engine, built by
       # audio/engine_build.sh with FFmpeg of the recipe built for the host with the same sanitizer. audio-sinkae: the
@@ -1465,7 +1467,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       audio-sinkae-asan|audio-sinkae-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-sinkae-} \
                     "$(ff_audio ${t#audio-sinkae-})" "$GT" -DHADES_ABORT_FOR_CLOSE engine_sinkae.cpp \
                     cores/VideoPlayer/AudioSinkAE.cpp cores/VideoPlayer/DVDClock.cpp ;;
-      audio-sync|audio-remap|audio-sink|audio-mix|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long|audio-close|audio-equalizer) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+      audio-sync|audio-remap|audio-sink|audio-mix|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long|audio-close|audio-equalizer|audio-disc) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
@@ -1597,7 +1599,7 @@ run() {
     chroma_shader) env $RG_GPU_ENV timeout 600 $D/t $K ;;
     copy_dither) env $RG_GPU_ENV timeout 600 $D/t ;;
     copy_moved) env $RG_GPU_ENV timeout 600 $D/t ;;
-    stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src|keepalive-src|keptposition-src|forcedstandin-src|\
+    stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src|keepalive-src|discsounds-src|keptposition-src|forcedstandin-src|\
     bdpglang-src) $RG_PY $D/t $K ;;
     ae_link) $RG_PY $D/t $K "$REGRESS_LE_BUILD" $H/fix/stubs ;;
     edidpath) $D/t $IN/edid/lg-c5-direct.bin $IN/edid/lg-c5-sound-bar.bin $IN/edid/receiver-denon.bin \
@@ -1714,6 +1716,7 @@ pass_re() {
     devchange-src) echo '^DEVCHANGE-SRC PASSED$' ;;
     vpaudio-src) echo '^VPAUDIO-SRC PASSED$' ;;
     keepalive-src) echo '^KEEPALIVE-SRC PASSED$' ;;
+    discsounds-src) echo '^DISCSOUNDS-SRC PASSED$' ;;
     aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|limited_range|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|fontbatch_gl*|osdgui_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
     fpown_src) echo '^FPOWN-SRC PASSED$' ;;
     bdimage*) echo '^BD-IMAGE PASSED' ;;
@@ -2351,7 +2354,7 @@ mutant_item() { # <mutant> <test> <expected>
           v=$(rg_fails "$D/run.log" "${want#*/}" "$(fail_re "$t")")
         else v="FAILED expected a clean rejection in ${want%/*}, exit $e"; fi
       elif [[ ( $t = audio-* && $t != audio-follow && $t != audio-kept ) || $t = vpaudio-src ||
-              $t = keepalive-src || $t = jobmanager || $t = largetexture || $t = filecache ||
+              $t = keepalive-src || $t = discsounds-src || $t = jobmanager || $t = largetexture || $t = filecache ||
               $t = cacheturns || $t = mode48 || $t = mode48_src ]]; then
         if [ "$e" = 1 ] && [ "$(rg_san "$D/run.log")" = 0 ]; then
           v=$(rg_fails "$D/run.log" "$want" "$(fail_re "$t")")
@@ -3276,7 +3279,7 @@ stage_permemory() {
 # stage runs, with address and undefined, and with thread sanitizers; the mutants put back a rule that a fix of the
 # engine replaced, each one caught by the file of tests named there
 AUDIO_TESTS="engine_start.cpp engine_orders.cpp engine_more.cpp engine_sink.cpp engine_recovery.cpp
-  engine_sounds.cpp engine_close.cpp engine_mix.cpp engine_equalizer.cpp
+  engine_sounds.cpp engine_disc.cpp engine_close.cpp engine_mix.cpp engine_equalizer.cpp
   engine_after_raw.cpp engine_rates.cpp engine_beyond.cpp engine_follow.cpp engine_races.cpp engine_remap.cpp
   engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp engine_sync_raw.cpp engine_speed.cpp"
 AUDIO_SPEED="engine_speed.cpp cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
@@ -3394,9 +3397,10 @@ stage_audio() {
   # (2.0: audio-pause_long, a pause longer than the time the output is kept alive, three minutes: alone, not in the
   # whole of audio-asan and audio-tsan)
   local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
-                     audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
+                     audio-pause_long keepalive-src discsounds-src dtspackets matpackets musicpackets alsawrites flacseek)
   local -a negative=(audio-sync audio-races audio-remap audio-sink audio-mix audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
-                     audio-close audio-equalizer audio-speed audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
+                     audio-close audio-equalizer audio-disc audio-speed audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src
+                     discsounds-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   must_fail audio-speed-without-9962 -
   mutants_clean
