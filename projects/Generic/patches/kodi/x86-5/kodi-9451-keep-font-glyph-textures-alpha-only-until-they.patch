@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dom Cobley <popcornmix@gmail.com>
+Date: Thu, 5 Nov 2026 22:15:49 +0000
+Subject: [PATCH] [guilib] Keep font glyph textures alpha only until they hold
+ an emoji
+
+Since emoji are drawn in their own colors, every glyph texture is RGBA,
+four times the size of the alpha only texture it replaced, although
+only fonts that draw a color emoji need it. On a Raspberry Pi 5 with
+Estuary, the glyph textures of the home screen take 4.6 MB of CPU
+memory at a 1080p GUI and 18.4 MB at 4K, and the same again on the GPU.
+
+Start each glyph texture as alpha only again, and convert it to RGBA
+the first time the font caches a color glyph.
+
+(cherry picked from commit 40be25908bc0322480b0dbbd30d00a177a69fc9c)
+
+Hades: with the shaders of the set-up of each batch at LastEnd()
+(Hades).
+---
+ xbmc/guilib/GUIFontTTF.cpp     | 72 ++++++++++++++++++++++++++++++++++
+ xbmc/guilib/GUIFontTTF.h       | 14 ++++++-
+ xbmc/guilib/GUIFontTTFGL.cpp   | 35 +++++++----------
+ xbmc/guilib/GUIFontTTFGLES.cpp | 40 +++++++------------
+ 4 files changed, 114 insertions(+), 47 deletions(-)
+
+diff --git a/xbmc/guilib/GUIFontTTF.cpp b/xbmc/guilib/GUIFontTTF.cpp
+index 4941a521b02714e32e35b950ab4a23bbd63cf03d..02e363b549e2fb9fb87577e7dee529ab9485516c 100644
+--- a/xbmc/guilib/GUIFontTTF.cpp
++++ b/xbmc/guilib/GUIFontTTF.cpp
+@@ -544,6 +544,7 @@ void CGUIFontTTF::ClearCharacterCache()
+   m_char.reserve(CHAR_CHUNK);
+   for (auto& table : m_charquick)
+     table.reset();
++  m_colorTexture = false;
+   // set the posX and posY so that our texture will be created on first character write.
+   m_posX = m_textureWidth;
+   m_posY = -static_cast<int>(GetTextureLineHeight());
+@@ -557,6 +558,7 @@ void CGUIFontTTF::Clear()
+   m_texture = nullptr;
+   for (auto& table : m_charquick)
+     table.reset();
++  m_colorTexture = false;
+   m_posX = 0;
+   m_posY = 0;
+   m_nestedBeginCount = 0;
+@@ -1552,6 +1554,24 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, bool color,
+     bitGlyph->top += m_borderRadius;
+   }
+ 
++  if (color && !isEmptyGlyph && !m_colorTexture)
++  {
++    m_colorTexture = true;
++    if (m_texture)
++    {
++      unsigned int height = m_textureHeight;
++      std::unique_ptr<CTexture> newTexture = ReallocTexture(height);
++      if (!newTexture)
++      {
++        m_colorTexture = false;
++        FT_Done_Glyph(glyph);
++        CLog::LogF(LOGDEBUG, "Failed to allocate a color texture of height {}", height);
++        return false;
++      }
++      m_texture = std::move(newTexture);
++    }
++  }
++
+   if (!isEmptyGlyph)
+   {
+     if (bitGlyph->left < 0)
+@@ -1662,6 +1682,58 @@ void CGUIFontTTF::ClearTexturePixels(uint8_t* pixels, size_t size)
+   }
+ }
+ 
++void CGUIFontTTF::FillNewTexture(CTexture& newTexture) const
++{
++  if (m_colorTexture)
++    ClearTexturePixels(newTexture.GetPixels(), newTexture.GetRows() * newTexture.GetPitch());
++  else
++    memset(newTexture.GetPixels(), 0, newTexture.GetRows() * newTexture.GetPitch());
++
++  if (!m_texture)
++    return;
++
++  const bool expand = m_colorTexture && m_texture->GetPitch() < m_texture->GetWidth() * 4;
++  const unsigned int width = std::min(m_texture->GetWidth(), newTexture.GetWidth());
++  const unsigned int rows = std::min(m_texture->GetRows(), newTexture.GetRows());
++  for (unsigned int y = 0; y < rows; y++)
++  {
++    const uint8_t* src = m_texture->GetPixels() + y * m_texture->GetPitch();
++    uint8_t* dst = newTexture.GetPixels() + y * newTexture.GetPitch();
++    if (!expand)
++    {
++      memcpy(dst, src, std::min(m_texture->GetPitch(), newTexture.GetPitch()));
++      continue;
++    }
++    for (unsigned int x = 0; x < width; x++)
++      dst[4 * x + 3] = src[x];
++  }
++}
++
++void CGUIFontTTF::WriteCharPixels(const uint8_t* pixels,
++                                  unsigned int pitch,
++                                  unsigned int x1,
++                                  unsigned int y1,
++                                  unsigned int x2,
++                                  unsigned int y2)
++{
++  const unsigned int bpp = m_colorTexture ? 4 : 1;
++  uint8_t* target = m_texture->GetPixels() + y1 * m_texture->GetPitch() + x1 * bpp;
++  for (unsigned int y = y1; y < y2; y++)
++  {
++    if (m_colorTexture)
++    {
++      memcpy(target, pixels, (x2 - x1) * 4);
++    }
++    else
++    {
++      for (unsigned int x = 0; x < x2 - x1; x++)
++        target[x] = pixels[4 * x + 3];
++    }
++    pixels += pitch;
++    target += m_texture->GetPitch();
++  }
++}
++
+ void CGUIFontTTF::RenderCharacter(CGraphicContext& context,
+                                   float posX,
+                                   float posY,
+diff --git a/xbmc/guilib/GUIFontTTF.h b/xbmc/guilib/GUIFontTTF.h
+index c5c58e628862d2d8a8a0ae0bf4aed35670481c26..ad79b3d361d48fe3fb77917550b0f569f29cd7bd 100644
+--- a/xbmc/guilib/GUIFontTTF.h
++++ b/xbmc/guilib/GUIFontTTF.h
+@@ -202,12 +202,24 @@ protected:
+ 
+   // Fills RGBA pixels with transparent white, so that filtering at glyph edges keeps the color
+   static void ClearTexturePixels(uint8_t* pixels, size_t size);
++  // Clears newTexture and copies the glyphs of m_texture into it, converting them to RGBA if
++  // m_texture is alpha only and newTexture is not
++  void FillNewTexture(CTexture& newTexture) const;
++  // Writes RGBA glyph pixels to m_texture, only their alpha if m_texture is alpha only
++  void WriteCharPixels(const uint8_t* pixels,
++                       unsigned int pitch,
++                       unsigned int x1,
++                       unsigned int y1,
++                       unsigned int x2,
++                       unsigned int y2);
+ 
+   // modifying glyphs
+   void SetGlyphStrength(FT_GlyphSlot slot, int glyphStrength);
+   static void ObliqueGlyph(FT_GlyphSlot slot);
+ 
+-  std::unique_ptr<CTexture> m_texture; // texture that holds our rendered characters (RGBA)
++  std::unique_ptr<CTexture> m_texture; // texture that holds our rendered characters
++  // m_texture is RGBA once it holds color glyphs, and alpha only before
++  bool m_colorTexture{false};
+ 
+   unsigned int m_textureWidth{0}; // width of our texture
+   unsigned int m_textureHeight{0}; // height of our texture
+diff --git a/xbmc/guilib/GUIFontTTFGL.cpp b/xbmc/guilib/GUIFontTTFGL.cpp
+index 08e2de11f2fabc7f866ea1837f79e42ee59ba631..0f0acba50d080ee9f3999546ef012634ca39ae0a 100644
+--- a/xbmc/guilib/GUIFontTTFGL.cpp
++++ b/xbmc/guilib/GUIFontTTFGL.cpp
+@@ -61,8 +61,16 @@ bool CGUIFontTTFGL::FirstBegin()
+   GLenum pixformat = GL_RGBA;
+   GLenum internalFormat = GL_RGBA8;
+   CRenderSystemGL* renderSystem = dynamic_cast<CRenderSystemGL*>(CServiceBroker::GetRenderSystem());
++  if (!m_colorTexture)
++  {
++    unsigned int major, minor;
++    renderSystem->GetRenderVersion(major, minor);
++    pixformat = GL_RED;
++    internalFormat = major >= 3 ? GL_R8 : GL_LUMINANCE;
++  }
+ 
+-  renderSystem->EnableShader(ShaderMethodGL::SM_FONTS_RGBA);
++  renderSystem->EnableShader(m_colorTexture ? ShaderMethodGL::SM_FONTS_RGBA
++                                            : ShaderMethodGL::SM_FONTS);
+   if (renderSystem->ScissorsCanEffectClipping())
+   {
+     m_scissorClip = true;
+@@ -71,7 +79,8 @@ bool CGUIFontTTFGL::FirstBegin()
+   {
+     m_scissorClip = false;
+     renderSystem->ResetScissors();
+-    renderSystem->EnableShader(ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP);
++    renderSystem->EnableShader(m_colorTexture ? ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP
++                                              : ShaderMethodGL::SM_FONTS_SHADER_CLIP);
+   }
+ 
+   if (m_textureStatus == TEXTURE_REALLOCATED)
+@@ -334,7 +343,7 @@ std::unique_ptr<CTexture> CGUIFontTTFGL::ReallocTexture(unsigned int& newHeight)
+   newHeight = CTexture::PadPow2(newHeight);
+ 
+   std::unique_ptr<CTexture> newTexture =
+-      CTexture::CreateTexture(m_textureWidth, newHeight, XB_FMT_RGBA8);
++      CTexture::CreateTexture(m_textureWidth, newHeight, m_colorTexture ? XB_FMT_RGBA8 : XB_FMT_A8);
+ 
+   if (!newTexture || !newTexture->GetPixels())
+   {
+@@ -352,20 +361,11 @@ std::unique_ptr<CTexture> CGUIFontTTFGL::ReallocTexture(unsigned int& newHeight)
+   m_staticCache.Flush();
+   m_dynamicCache.Flush();
+ 
+-  ClearTexturePixels(newTexture->GetPixels(), m_textureHeight * newTexture->GetPitch());
++  FillNewTexture(*newTexture);
+   if (m_texture)
+   {
+     m_updateY1 = 0;
+     m_updateY2 = m_texture->GetHeight();
+-
+-    unsigned char* src = m_texture->GetPixels();
+-    unsigned char* dst = newTexture->GetPixels();
+-    for (unsigned int y = 0; y < m_texture->GetHeight(); y++)
+-    {
+-      memcpy(dst, src, m_texture->GetPitch());
+-      src += m_texture->GetPitch();
+-      dst += newTexture->GetPitch();
+-    }
+   }
+ 
+   m_textureStatus = TEXTURE_REALLOCATED;
+@@ -380,14 +380,7 @@ bool CGUIFontTTFGL::CopyCharToTexture(const uint8_t* pixels,
+                                       unsigned int x2,
+                                       unsigned int y2)
+ {
+-  unsigned char* target = m_texture->GetPixels() + y1 * m_texture->GetPitch() + x1 * 4;
+-
+-  for (unsigned int y = y1; y < y2; y++)
+-  {
+-    memcpy(target, pixels, (x2 - x1) * 4);
+-    pixels += pitch;
+-    target += m_texture->GetPitch();
+-  }
++  WriteCharPixels(pixels, pitch, x1, y1, x2, y2);
+ 
+   switch (m_textureStatus)
+   {
+diff --git a/xbmc/guilib/GUIFontTTFGLES.cpp b/xbmc/guilib/GUIFontTTFGLES.cpp
+index d9c3e8cb22aa4b8acd4c06eb97005223f8fa7f59..9adcb76c05b5ecb3b42101ca1c2f0d26505df902 100644
+--- a/xbmc/guilib/GUIFontTTFGLES.cpp
++++ b/xbmc/guilib/GUIFontTTFGLES.cpp
+@@ -61,9 +61,10 @@ bool CGUIFontTTFGLES::FirstBegin()
+ {
+   CRenderSystemGLES* renderSystem =
+       dynamic_cast<CRenderSystemGLES*>(CServiceBroker::GetRenderSystem());
+-  renderSystem->EnableGUIShader(ShaderMethodGLES::SM_FONTS_RGBA);
+-  GLenum pixformat = GL_RGBA;
+-  GLenum internalFormat = GL_RGBA;
++  renderSystem->EnableGUIShader(m_colorTexture ? ShaderMethodGLES::SM_FONTS_RGBA
++                                               : ShaderMethodGLES::SM_FONTS);
++  GLenum pixformat = m_colorTexture ? GL_RGBA : GL_ALPHA;
++  GLenum internalFormat = pixformat;
+ 
+   if (renderSystem->ScissorsCanEffectClipping())
+   {
+@@ -72,7 +73,8 @@ bool CGUIFontTTFGLES::FirstBegin()
+   else
+   {
+     m_scissorClip = false;
+-    renderSystem->EnableGUIShader(ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP);
++    renderSystem->EnableGUIShader(m_colorTexture ? ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP
++                                                 : ShaderMethodGLES::SM_FONTS_SHADER_CLIP);
+   }
+ 
+   if (m_textureStatus == TEXTURE_REALLOCATED)
+@@ -145,8 +147,12 @@ void CGUIFontTTFGLES::LastEnd()
+   // yet, and other draws may have run since, so set up the batch's shader, texture and blending.
+   // (The attribute locations below were otherwise those of whatever shader was current: the
+   // default one after a texture, which has no colour or texture coordinate inputs.)
+-  renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS_RGBA
+-                                              : ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP);
++  if (m_colorTexture)
++    renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS_RGBA
++                                                : ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP);
++  else
++    renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS
++                                                : ShaderMethodGLES::SM_FONTS_SHADER_CLIP);
+ 
+   // Accumulate coverage; the HDR composite shader squares it to compensate for blending in PQ/HLG.
+   glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_ONE);
+@@ -342,7 +348,7 @@ std::unique_ptr<CTexture> CGUIFontTTFGLES::ReallocTexture(unsigned int& newHeigh
+   newHeight = CTexture::PadPow2(newHeight);
+ 
+   std::unique_ptr<CTexture> newTexture =
+-      CTexture::CreateTexture(m_textureWidth, newHeight, XB_FMT_RGBA8);
++      CTexture::CreateTexture(m_textureWidth, newHeight, m_colorTexture ? XB_FMT_RGBA8 : XB_FMT_A8);
+ 
+   if (!newTexture || !newTexture->GetPixels())
+   {
+@@ -360,20 +366,11 @@ std::unique_ptr<CTexture> CGUIFontTTFGLES::ReallocTexture(unsigned int& newHeigh
+   m_staticCache.Flush();
+   m_dynamicCache.Flush();
+ 
+-  ClearTexturePixels(newTexture->GetPixels(), m_textureHeight * newTexture->GetPitch());
++  FillNewTexture(*newTexture);
+   if (m_texture)
+   {
+     m_updateY1 = 0;
+     m_updateY2 = m_texture->GetHeight();
+-
+-    unsigned char* src = m_texture->GetPixels();
+-    unsigned char* dst = newTexture->GetPixels();
+-    for (unsigned int y = 0; y < m_texture->GetHeight(); y++)
+-    {
+-      memcpy(dst, src, m_texture->GetPitch());
+-      src += m_texture->GetPitch();
+-      dst += newTexture->GetPitch();
+-    }
+   }
+ 
+   m_textureStatus = TEXTURE_REALLOCATED;
+@@ -388,14 +385,7 @@ bool CGUIFontTTFGLES::CopyCharToTexture(const uint8_t* pixels,
+                                         unsigned int x2,
+                                         unsigned int y2)
+ {
+-  unsigned char* target = m_texture->GetPixels() + y1 * m_texture->GetPitch() + x1 * 4;
+-
+-  for (unsigned int y = y1; y < y2; y++)
+-  {
+-    memcpy(target, pixels, (x2 - x1) * 4);
+-    pixels += pitch;
+-    target += m_texture->GetPitch();
+-  }
++  WriteCharPixels(pixels, pitch, x1, y1, x2, y2);
+ 
+   switch (m_textureStatus)
+   {
