@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:02:40 +0000
+Subject: [PATCH] [Hades][Audio] Give the curve that a room correction makes
+
+What a correction does to each speaker, in dB at each frequency, for
+whoever draws it: of the own sound of that speaker, with what is around
+each point, as it is heard. What an output would do with a correction
+is for others than the menu of the TV too.
+---
+ xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp | 60 ++++++++++++++++---
+ xbmc/cores/AudioEngine/Utils/AERoomDesign.h   |  9 +++
+ .../Utils/test/TestAERoomDesign.cpp           | 50 ++++++++++++++++
+ xbmc/settings/HadesRoom.cpp                   | 34 ++++-------
+ xbmc/settings/HadesRoom.h                     | 11 ++++
+ 5 files changed, 134 insertions(+), 30 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp b/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp
+index 67f3f48073ddc1e51d0d443135b011c687428ac4..fe425da8cefe7c5c1a162a96f7438470de400bdb 100644
+--- a/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp
+@@ -114,14 +114,11 @@ std::vector<float> Resample(const std::vector<float>& filter, unsigned int from,
+   return made;
+ }
+ 
+-// How loud a filter makes each frequency, on top of what `levels` has: the first half of a
+-// transform of `length` points. FFmpeg has no fast way for more than PART of them, so that a
++// What a filter makes of each frequency: the first `count` of a transform of `length` points,
++// one after another in groups. FFmpeg has no fast way for more than PART of them, so that a
+ // longer one is made of several.
+ constexpr int PART = 65536;
+-bool AddLevels(const std::vector<float>& filter,
+-               double gain,
+-               int length,
+-               std::vector<double>& levels)
++bool Transform(const std::vector<float>& filter, int length, size_t count, const auto& use)
+ {
+   const int part = std::min(length, PART);
+   const int parts = length / part;
+@@ -145,8 +142,8 @@ bool AddLevels(const std::vector<float>& filter,
+       now *= turn;
+     }
+     run(context, bins.data(), time.data(), sizeof(std::complex<double>));
+-    for (int i = 0; i < part && i * parts + first < static_cast<int>(levels.size()); ++i)
+-      levels[i * parts + first] += gain * std::abs(bins[i]);
++    for (int i = 0; i < part && i * parts + first < static_cast<int>(count); ++i)
++      use(i * parts + first, bins[i]);
+   }
+   av_tx_uninit(&context);
+   return true;
+@@ -163,7 +160,9 @@ double Loudest(const Version& version, const std::vector<const Route*>& routes)
+     length *= 2;
+   std::vector<double> levels(length / 2 + 1);
+   for (const auto* route : routes)
+-    if (!AddLevels(version.filters[route->filter], std::abs(route->level), length, levels))
++    if (!Transform(version.filters[route->filter], length, levels.size(),
++                   [&](int i, std::complex<double> value)
++                   { levels[i] += std::abs(route->level) * std::abs(value); }))
+       return 1;
+ 
+   const auto top = std::max_element(levels.begin(), levels.end());
+@@ -302,6 +301,49 @@ std::optional<Plan> Prepare(const Room& room,
+   return plan;
+ }
+ 
++std::vector<double> Response(const Heard& heard, size_t speaker, std::span<const double> hertz)
++{
++  const auto& all = heard.speakers[speaker];
++  if (all.empty())
++    return {};
++  const auto own = [](const Route* route)
++  { return route->from == AE_CH_NULL || route->from == route->to; };
++  const auto first = std::find_if(all.begin(), all.end(), own);
++  const auto* one = first == all.end() ? all.front() : *first;
++
++  const double rate = heard.version->sampleRate;
++  int length = PART;
++  while (length < rate)
++    length *= 2;
++  std::vector<std::complex<double>> sum(length / 2 + 1);
++  for (const auto* route : all)
++  {
++    if (route != one && !(own(one) ? own(route) : route->from == one->from))
++      continue;
++    const double turn = -2 * std::numbers::pi * route->delayMs / 1000 * rate / length;
++    if (!Transform(heard.version->filters[route->filter], length, sum.size(),
++                   [&](int i, std::complex<double> value)
++                   { sum[i] += route->level * std::polar(1., turn * i) * value; }))
++      return {};
++  }
++
++  std::vector<double> levels;
++  const double half = std::exp2(1. / 24);
++  for (const double frequency : hertz)
++  {
++    const double place = frequency * length / rate;
++    const auto last = std::min<int64_t>(std::llround(place * half), length / 2);
++    double power = 0;
++    int64_t count = 0;
++    for (auto i = std::llround(place / half); i <= last; ++i, ++count)
++      power += std::norm(sum[i]);
++    levels.push_back(count == 0 || power == 0
++                         ? SILENCE_DB
++                         : std::max(SILENCE_DB, 10 * std::log10(power / count)));
++  }
++  return levels;
++}
++
+ double MissingDb(const Room& room)
+ {
+   double loudest = 1;
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomDesign.h b/xbmc/cores/AudioEngine/Utils/AERoomDesign.h
+index d1941cb00441c4614cb9e14667f5fd2834643a22..7d4ecb5873a1bed3fccf0b4588047351f427ccd8 100644
+--- a/xbmc/cores/AudioEngine/Utils/AERoomDesign.h
++++ b/xbmc/cores/AudioEngine/Utils/AERoomDesign.h
+@@ -17,6 +17,7 @@
+ #include <span>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ namespace AE::ROOM
+ {
+@@ -37,6 +38,14 @@ struct Heard
+                                           std::span<const AEChannel> speakers,
+                                           unsigned int sampleRate);
+ 
++// What a speaker of those makes of its own sound at some frequencies, for a drawing: in dB, each
++// one with a twelfth of an octave around it. One that has only the sound of others: of the
++// first of these. Not for the GUI thread. Empty: it has no filter.
++constexpr double SILENCE_DB = -60; // And nothing less.
++[[nodiscard]] std::vector<double> Response(const Heard& heard,
++                                           size_t speaker,
++                                           std::span<const double> hertz);
++
+ // How far the volume has to go down, in steps of 0.1 dB, so that no speaker gets louder
+ // at any frequency.
+ [[nodiscard]] double MissingDb(const Room& room);
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp
+index 0eb15fd5c1396348b6d408b8973ef2b009716f1a..f3689c5815eae56f5fa7dd6a461977ed108ac5be 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp
+@@ -193,6 +193,56 @@ TEST(TestAERoomDesign, NoFrequencyGetsLouder)
+   EXPECT_NEAR(6.1, MissingDb(room), 1.e-9);
+ }
+ 
++// What people see of it.
++TEST(TestAERoomDesign, TheCurveOfASpeaker)
++{
++  const std::vector<double> points{20, 100, 1000, 10000, 20000};
++  const auto curve = [&](const Room& room, size_t speaker = 0)
++  { return Response(*Listen(room, STEREO, 48000), speaker, points); };
++  const auto flat = [&](double db, const std::vector<double>& levels)
++  {
++    ASSERT_EQ(points.size(), levels.size());
++    for (const double level : levels)
++      EXPECT_NEAR(db, level, 0.01);
++  };
++  flat(0, curve(One(48000, {Beat(9, 1)}, {{AE_CH_NULL, AE_CH_NULL, 0}})));
++  // At its level, upside down or not, and at any rate.
++  flat(-6.02, curve(One(48000, {Beat(9, 1)}, {{AE_CH_FL, AE_CH_FL, 0, -0.5}})));
++  flat(-6.02, curve(One(192000, {Beat(9, 1, 0.5f)}, {{AE_CH_NULL, AE_CH_NULL, 0}})));
++  flat(SILENCE_DB, curve(One(48000, {Beat(9, 1, 1.e-9f)}, {{AE_CH_NULL, AE_CH_NULL, 0}})));
++  // It has none.
++  EXPECT_TRUE(curve(One(48000, {Beat(9, 1)}, {{AE_CH_FL, AE_CH_FL, 0}}), 1).empty());
++
++  // Of its own sound, whatever else comes out of it. Or of the first one, if it has none.
++  const std::vector<std::vector<float>> beats{Beat(9, 1), Beat(9, 1, 0.5f), Beat(9, 1, 0.25f)};
++  const auto mixed = One(48000, beats,
++                         {{AE_CH_FR, AE_CH_FL, 0}, {AE_CH_FL, AE_CH_FL, 1},
++                          {AE_CH_FL, AE_CH_FR, 1}, {AE_CH_FL, AE_CH_FR, 2}});
++  flat(-6.02, curve(mixed));
++  flat(20 * std::log10(0.75), curve(mixed, 1));
++
++  // Two parts of one sound that come together, and two that are half a wave of 1 kHz apart.
++  const auto two = [&](double delay)
++  {
++    return curve(One(48000, {Beat(9, 1, 0.5f)},
++                     {{AE_CH_FL, AE_CH_FL, 0}, {AE_CH_FL, AE_CH_FL, 0, 1, delay}}));
++  };
++  flat(0, two(0));
++  const auto apart = two(0.5);
++  EXPECT_NEAR(0, apart[0], 0.05);
++  EXPECT_LT(apart[2], -20);
++
++  // A narrow hole is as deep as it is heard: with what is around it.
++  std::vector<float> comb(4801);
++  comb[0] = comb[4800] = 0.5; // 100 ms: a hole every 10 Hz.
++  const auto echo = curve(One(48000, {comb}, {{AE_CH_NULL, AE_CH_NULL, 0}}));
++  EXPECT_NEAR(-3.01, echo[3], 0.05);
++  // Above what its file has there is nothing.
++  const auto low = curve(One(16000, {Beat(9, 1)}, {{AE_CH_NULL, AE_CH_NULL, 0}}));
++  EXPECT_NEAR(0, low[2], 0.01);
++  EXPECT_EQ(SILENCE_DB, low[3]);
++}
++
+ TEST(TestAERoomDesign, AnotherRateSoundsTheSame)
+ {
+   // An echo makes a comb: what it does at each frequency is known.
+diff --git a/xbmc/settings/HadesRoom.cpp b/xbmc/settings/HadesRoom.cpp
+index c2676b5feab3f68b99144ba12008f146b850a80e..5b7f9a34f07eceb2edcdd34c831ecddb29ee4cfb 100644
+--- a/xbmc/settings/HadesRoom.cpp
++++ b/xbmc/settings/HadesRoom.cpp
+@@ -29,21 +29,6 @@ std::string KiloHertz(unsigned int rate)
+   return StringUtils::Format("{:g}", rate / 1000.);
+ }
+ 
+-// What an output would do with it. It takes a while: not for the GUI thread.
+-struct Look
+-{
+-  bool known{false};
+-  bool refused{false};
+-  double delayMs{0};
+-};
+-Look LookAt(const Room& room, const SOUND::Output& output)
+-{
+-  if (!Listen(room, output.speakers, output.sampleRate))
+-    return {};
+-  const auto processor = Correction::Make(&room, output);
+-  return {true, processor->Refused(), 1000. * processor->Needs() / output.sampleRate};
+-}
+-
+ std::string Explain(const Problem& problem)
+ {
+   switch (problem.code)
+@@ -87,12 +72,6 @@ struct Dialog
+     return StringUtils::Format("{} ({})", Label(66560), state.place.name);
+   }
+ 
+-  // What plays now, or what a film would.
+-  static SOUND::Output OutputOf(const Control::State& state)
+-  {
+-    return state.output.value_or(SOUND::Output{48000, SpeakersOf({})});
+-  }
+-
+   std::optional<Action> Choose(const std::vector<Action>& actions, const Control::State& state)
+   {
+     std::vector<Row> rows;
+@@ -244,6 +223,19 @@ struct Dialog
+ };
+ } // namespace
+ 
++Look LookAt(const Room& room, const SOUND::Output& output)
++{
++  if (!Listen(room, output.speakers, output.sampleRate))
++    return {};
++  const auto processor = Correction::Make(&room, output);
++  return {true, processor->Refused(), 1000. * processor->Needs() / output.sampleRate};
++}
++
++SOUND::Output OutputOf(const Control::State& state)
++{
++  return state.output.value_or(SOUND::Output{48000, SpeakersOf({})});
++}
++
+ std::optional<Control::State> StateNow()
+ {
+   return SOUND::MENU::StateNow<Correction>();
+diff --git a/xbmc/settings/HadesRoom.h b/xbmc/settings/HadesRoom.h
+index 72dc42ee797f3d8facdd2be2416bb6f62311c641..c6eb2f94fa8767a331a5d33de6130480cd21dc55 100644
+--- a/xbmc/settings/HadesRoom.h
++++ b/xbmc/settings/HadesRoom.h
+@@ -15,6 +15,17 @@
+ 
+ namespace AE::ROOM
+ {
++// What an output would do with a correction. It takes a while: not for the GUI thread.
++struct Look
++{
++  bool known{false}; // It is for the speakers of this output.
++  bool refused{false};
++  double delayMs{0};
++};
++[[nodiscard]] Look LookAt(const Room& room, const SOUND::Output& output);
++// What plays now, or what a film would.
++[[nodiscard]] SOUND::Output OutputOf(const Control::State& state);
++
+ /*!
+  * As those of HadesEqualizer.h, without the menu. A correction is always of one output, the one with this name: false,
+  * and nothing changes, if the sound goes to another one by now. LoadRoom() reads one; a choice without one takes it away.
