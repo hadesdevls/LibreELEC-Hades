@@ -119,6 +119,9 @@ TEST_F(Room, AFilmThatRunsDryIsHeardToTheLastOfIt)
       }
     EXPECT_NEAR(600, Heard(0.5f), 0.1);
     EXPECT_LT(end, dry);
+    // (asked as soon as the device took some: just before it takes more, what is fed is late for that)
+    const size_t taken = Device::Get().Pieces().size();
+    ASSERT_TRUE(WaitFor([&] { return Device::Get().Pieces().size() > taken; }, 1000));
     const double told = m_stream->GetDelay() * 1000;
     const double asked = NowMs();
     FeedPcm(400, 0.25f);
