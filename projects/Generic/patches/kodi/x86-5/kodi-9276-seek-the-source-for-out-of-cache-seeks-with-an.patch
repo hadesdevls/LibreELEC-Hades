@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Fri, 20 Nov 2026 16:53:59 -0600
+Subject: [PATCH] [filesystem][CFileCache] Seek the source for out-of-cache
+ seeks with an unknown file size
+
+With an unknown or zero file size, the seek clamp computed a negative
+target and the EOF shortcut treated cached position 0 as end of file,
+so seeks were silently clamped to the start. The source is now asked to
+seek whenever the requested position is outside the cached range.
+
+(cherry picked from commit ae5f0662e769ed41d3fa885ce8fd20064df5ad19)
+
+Hades: the same change; only the context of the tests differs.
+---
+ xbmc/filesystem/FileCache.cpp          |  5 ++--
+ xbmc/filesystem/test/TestFileCache.cpp | 32 ++++++++++++++++++++++++++
+ 2 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index 84ab596467a16cae05614a2dc63f60dd8890523d..3aa4083f2e87dca2b7195835c23a0a876fe9d4dd 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -412,7 +412,7 @@ void CFileCache::Process()
+     if (seekRequested)
+     {
+       const int64_t cacheMaxPos = m_pCache->CachedDataEndPosIfSeekTo(m_seekPos);
+-      const bool cacheReachEOF = (cacheMaxPos == m_fileSize);
++      const bool cacheReachEOF = m_fileSize > 0 && cacheMaxPos == m_fileSize;
+ 
+       bool sourceSeekFailed = false;
+       if (!cacheReachEOF || !m_sourcePositionValid)
+@@ -934,7 +934,8 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
+     }
+ 
+     // Never request closer to end than one chunk. Speeds up tag reading
+-    m_seekPos = std::min(iTarget, std::max((int64_t)0, m_fileSize - m_chunkSize));
++    m_seekPos = m_fileSize > 0 ? std::min(iTarget, std::max((int64_t)0, m_fileSize - m_chunkSize))
++                               : iTarget;
+ 
+     m_nSeekResult = -1;
+     m_seekError = 0;
+diff --git a/xbmc/filesystem/test/TestFileCache.cpp b/xbmc/filesystem/test/TestFileCache.cpp
+index e09e7483cfb32a1cbc774fba33596eec761e7dec..ee8010faeff1c00f8137a0a66f19807671f49b05 100644
+--- a/xbmc/filesystem/test/TestFileCache.cpp
++++ b/xbmc/filesystem/test/TestFileCache.cpp
+@@ -130,6 +130,7 @@ public:
+   }
+   void SetLength(int64_t length) { m_length = length; }
+   void SetFirstReadSize(size_t size) { m_firstReadSize = size; }
++  int64_t GetSourcePosition() const { return m_position; }
+   std::future<Operation> GetNextOperation() { return m_nextOperation.get_future(); }
+   bool WaitForFirstRead(std::chrono::milliseconds timeout)
+   {
+@@ -422,3 +423,34 @@ TEST(TestFileCache, EOFDoesNotReplayCompletedSeek)
+   EXPECT_EQ(1, cache.GetPosition());
+   cache.Close();
+ }
++
++TEST(TestFileCache, UnknownSizeSeekSeeksSource)
++{
++  using namespace std::chrono_literals;
++
++  auto source = std::make_unique<CGatedFileCacheSource>();
++  auto* sourcePtr = source.get();
++  sourcePtr->SetLength(0);
++  TestFileCache cache{READ_AUDIO_VIDEO, std::move(source)};
++
++  ASSERT_TRUE(cache.Open(CURL{"mock://server/movie.mkv"}));
++  const bool readEntered = sourcePtr->WaitForFirstRead(5s);
++  auto seekResult =
++      std::async(std::launch::async, [&]() { return cache.Seek(256 * 1024, SEEK_SET); });
++  sourcePtr->AllowFirstRead();
++  const bool seekReady = seekResult.wait_for(5s) == std::future_status::ready;
++  if (!seekReady)
++  {
++    cache.Close();
++    ASSERT_TRUE(seekReady);
++  }
++  const int64_t forwardSeek = seekResult.get();
++  // Position 0 is no longer cached after the full reset to 256 KiB
++  const int64_t startSeek = cache.Seek(0, SEEK_SET);
++  cache.Close();
++
++  ASSERT_TRUE(readEntered);
++  EXPECT_EQ(256 * 1024, forwardSeek);
++  EXPECT_EQ(0, startSeek);
++  EXPECT_EQ(0, sourcePtr->GetSourcePosition());
++}
