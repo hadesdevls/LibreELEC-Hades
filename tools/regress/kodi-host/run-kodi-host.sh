@@ -493,6 +493,8 @@
 #             that answer WS-Discovery without the printers, and the ones that mDNS announces, each once
 #   photos    (2.1) the moving photos of a phone (Live Photo, Motion Photo): Kodi's MotionPhoto.cpp with its own tests, and
 #             what Hades adds (photos/photos_test.cpp): asked once, the clips off, nothing in the library, the clip in SDR
+#   discextras (2.1) the extras of a Blu-ray: what its titles play (MovieObject.bdmv), the names of its project, and an
+#             image read once and without holding up its menu, with Kodi's own tests of each (disc/extras_build.sh)
 #   nfs       (2.1) Kodi's NFS client with the libnfs of the image, over an NFSv3 server made here (nfs/nfs_test.cpp): its
 #             reads ahead, its connections, a server that takes one, and the links of a folder in the libraries
 #   compare   (2.1) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
@@ -4808,6 +4810,29 @@ stage_photos() {
   mutants_clean
 }
 STAGES="$STAGES photos"
+
+# ---- (2.1) the extras of a Blu-ray
+eval "build_before_discextras() $(declare -f build | tail -n +2)"
+build() {
+  local GT
+  case $1 in
+    discextras) mkdir -p "$3" && { GT=$(gtest) && bash "$H/disc/extras_build.sh" "$2" "$3" "$GT" "$RG_SHARED/gtest" $CXX ${WERR:-} $SAN; } \
+                    > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_discextras "$@" ;;
+  esac
+}
+eval "run_before_discextras() $(declare -f run | tail -n +2)"
+run() { case $1 in discextras) mkdir -p "$3/tmp" && TMPDIR="$3/tmp" timeout 60 "$3/t" ;; *) run_before_discextras "$@" ;; esac; }
+eval "pass_re_before_discextras() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in discextras) echo '^\[  PASSED  \] 26 tests\.$' ;; *) pass_re_before_discextras "$@" ;; esac; }
+eval "fail_re_before_discextras() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in discextras) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;; *) fail_re_before_discextras "$@" ;; esac; }
+stage_discextras() {
+  check discextras
+  mutants discextras
+  mutants_clean
+}
+STAGES="$STAGES discextras"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

@@ -112,6 +112,9 @@ SMBW = 'xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.cpp'
 SMBZ = 'xbmc/platform/posix/filesystem/SMBZeroconfServers.cpp'
 MOTION = 'xbmc/pictures/MotionPhoto.cpp'
 SLIDES = 'xbmc/pictures/GUIWindowSlideShow.cpp'
+MOBJ = 'xbmc/filesystem/bluray/MovieObjectParser.cpp'
+HINTS = 'xbmc/filesystem/bluray/BlurayPlaylistHints.cpp'
+IMAGE = 'xbmc/video/DiscImageProbe.cpp'
 MUTANTS = [
     # ---- a 3D video and the Dolby Vision bridge (Stereo3DVideo.h and its callers)
     # (Hades: only the pictures whose base layer is no picture by itself: 3D in Automatic would be tone mapped by Kodi's
@@ -9655,6 +9658,17 @@ MUTANTS += [
     m('photos-clip-in-hdr', SLIDES, [('  play.SetProperty(PICTURE::PLAY_AS_SDR, true);\n', '')], {'photos': 2}),
     m('photos-sdr-not-checked', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', [('  g_dvOutputChoice = static_cast<int>(OutputChoice::SDR);\n  g_dvChoiceKept = true;\n', '  g_dvOutputChoice = static_cast<int>(OutputChoice::SDR);\n')], {'photos': 2}),
     m('photos-clip-anywhere', MOTION, [('std::string_view(boxHeader.data() + 4, 4) != "ftyp"', 'false')], {'photos': 2}),
+    # ---- (2.1) the extras of a Blu-ray
+    m('extras-title-twice', MOBJ, [('if (found.insert(playlist).second)', 'if (found.insert(playlist).second || true)')], {'discextras': 2}),
+    m('extras-registers-lost', MOBJ, [('pending.emplace_back(*target, registers);', 'pending.emplace_back(*target, CRegisterFile{});')], {'discextras': 4}),
+    m('extras-counts-for-ever', MOBJ, [('states.size() >= MAX_REGISTER_STATES || ', '')], {'discextras': 2}),
+    m('extras-cut-table', MOBJ, [('  if (buffer.size() < static_cast<uint64_t>(dataLength) + HEADER_OFFSET)\n', '  if (buffer.empty())\n'), ('const unsigned int end = HEADER_OFFSET + dataLength;', 'const unsigned int end = static_cast<unsigned int>(buffer.size());'), ('      return false;\n    }\n\n    MovieObject movieObject;', '      return true;\n    }\n\n    MovieObject movieObject;')], {'discextras': 2}),
+    m('extras-copy-as-another', HINTS, [('        hint.basePresentation = extra.base;\n', '        hint.basePresentation = true;\n')], {'discextras': 2}),
+    m('extras-name-with-codes', HINTS, [('IsCode(*token); ++token)', 'false; ++token)')], {'discextras': 4}),
+    m('image-holds-the-menu', IMAGE, [('return answer->done.Wait(wait) && answer', 'answer->done.Wait();\n  return answer')], {'discextras': 2}),
+    m('image-read-each-time', IMAGE, [('      m_answers->images.emplace(key, answer);\n', '')], {'discextras': 4}),
+    m('image-unread-kept', IMAGE, [('              answers->images.erase(it);\n', '              it->second->isBluray = false;\n')], {'discextras': 2}),
+    m('image-of-the-internet', IMAGE, [('IsReadForMenu(path) ? probe(path) : false', 'probe(path)')], {'discextras': 2}),
 ]
 
 # ---- the playback page of the player information (playpage/)
