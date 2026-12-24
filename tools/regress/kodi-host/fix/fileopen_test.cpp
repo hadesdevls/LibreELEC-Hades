@@ -15,6 +15,8 @@
  *   it (CUDFBlockInput::Suspend()).
  * - udf-image-read-after-failure: CUDFBlockInput: the image is opened, read, closed while nothing reads it, the server
  *   fails once when it is opened again for a read, and the next read must open it and read the right blocks.
+ * - cached-position: whether a place of the file is in the cache (IOControl::CACHED_POSITION): what was just read, what
+ *   the cache cannot hold yet, and a file without a cache, which does not say (-1).
  * Prints one line a check, "FAIL: <check>: <what>" for each failed one, and "ALL PASSED: <n> of <n>".
  */
 #include "filesystem/Directory.h"
@@ -344,6 +346,21 @@ int main()
               (LoggedAlreadyOpen() ? " (logged: already open)" : ""));
     if (bi)
       bi->close(bi);
+  }
+
+  {
+    g_next = {How::OPENS, How::OPENS};
+    XFILE::CFile cached, plain;
+    const bool open = cached.Open("http://server/film.mkv", XFILE::READ_CACHED) && plain.Open(IMAGE);
+    const bool reads = open && ReadsRight(cached, 0, 64 * 1024);
+    const auto at = [](XFILE::CFile& file, int64_t position)
+    { return file.IoControl(XFILE::IOControl::CACHED_POSITION, &position); };
+    const int read = at(cached, 32 * 1024), end = at(cached, LENGTH - 1), none = at(plain, 0);
+    Check("cached-position", reads && read == 1 && end == 0 && none == -1,
+          "read " + std::to_string(read) + ", the end of the file " + std::to_string(end) + ", without a cache " +
+              std::to_string(none));
+    cached.Close();
+    plain.Close();
   }
 
   if (g_failed == 0)

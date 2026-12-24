@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
 
-"""Emit a C++ test of the fast forward and rewind that start from a pause.
+"""Emit a C++ test of the fast forward and rewind that start from a pause, and of play after them.
 
 The actions of CApplication, the built-in function and the change of speed of CVideoPlayer are the code of the
-tree. The queue of messages, the clock and the demuxer are modeled: a file with a keyframe every ten seconds,
-sought as av_seek_frame() does, to the keyframe before the time or to the one after it.
+tree, and so is what tells whether play goes on from the picture on screen (CVideoPlayer::GoesOnFromPicture(),
+PlayFromPicture.h). The queue of messages, the clock and the demuxer are modeled: a file with a keyframe every
+ten seconds, sought as av_seek_frame() does, to the keyframe before the time or to the one after it. Its real
+index, that of FFmpeg, is that of playkeys.py.
 """
 from pathlib import Path
 import re
@@ -46,6 +48,7 @@ print(r'''
 #include <memory>
 #include <string>
 #include <vector>
+#include "cores/VideoPlayer/PlayFromPicture.h"
 ''' + ffwd + r'''
 #define THREAD_ACTION(x)
 constexpr double DVD_NOPTS_VALUE = -4503599627370496.0;
@@ -55,7 +58,7 @@ enum {ACTION_PAUSE = 1, ACTION_PLAYER_PLAY, ACTION_PLAYER_FORWARD, ACTION_PLAYER
       ACTION_ANALOG_REWIND, ACTION_PLAYER_INCREASE_TEMPO, ACTION_PLAYER_DECREASE_TEMPO};
 enum ECacheState {CACHESTATE_DONE, CACHESTATE_FLUSH};
 enum {DVDSTREAM_TYPE_FILE, DVDSTREAM_TYPE_PVRMANAGER};
-enum {LOGDEBUG};
+enum {LOGDEBUG, LOGINFO};
 struct CLog { template<class... T> static void Log(T&&...) {} };
 struct CAction
 {
@@ -83,8 +86,34 @@ struct CDVDMsgPlayerSeek : CDVDMsg
   } m;
   explicit CDVDMsgPlayerSeek(CMode x) : m(x) {}
 };
+namespace PFP = KODI::VIDEOPLAYER::PLAY_FROM_PICTURE;
 struct CInputStreamPVRBase { void Pause(bool) {} };
-struct InputStream : CInputStreamPVRBase { bool IsStreamType(int t) const { return t == DVDSTREAM_TYPE_FILE; } };
+struct InputStream : CInputStreamPVRBase
+{
+  bool IsStreamType(int t) const { return t == DVDSTREAM_TYPE_FILE; }
+  // the first byte that the cache holds; NAN: how the file is read is not known
+  double cacheFrom = 0;
+  bool disc = false;
+  void* GetIPosTime() { return disc ? this : nullptr; }
+  PFP::Cached InCache(int64_t position) const
+  { return std::isnan(cacheFrom) ? PFP::Cached::UNKNOWN : position >= cacheFrom ? PFP::Cached::YES : PFP::Cached::NO; }
+};
+struct Demuxer { virtual ~Demuxer() = default; };
+constexpr double RATE = 1e6; // bytes a second of the film
+// the index of the modeled file
+struct CDVDDemuxFFmpeg : Demuxer
+{
+  bool index = true;
+  bool KeyFramesAround(double time, PFP::KeyFrames& keys)
+  {
+    if (!index)
+      return false;
+    const double before = std::floor(time / 10000) * 10, after = std::ceil(time / 10000) * 10;
+    keys = {time / 1000 - before, after - time / 1000, static_cast<int64_t>(before * RATE), static_cast<int64_t>(after * RATE)};
+    return true;
+  }
+};
+struct CDVDStreamInfo { int fpsrate = 24000, fpsscale = 1000; };
 
 struct Callback
 {
@@ -106,6 +135,8 @@ struct ProcessInfo
   void SetSpeed(float) {}
   void SetFrameAdvance(bool) {}
   void SeekFinished(int64_t) {}
+  bool interlaced = false;
+  bool GetVideoInterlaced() const { return interlaced; }
 };
 struct Clock
 {
@@ -121,6 +152,8 @@ struct StreamPlayer
   double shown = 0;
   void SetSpeed(int s) { speed = s; }
   double GetCurrentPts() const { return shown; }
+  double pace = 0; // not known, as before the decoder has shown any
+  double GetDecodePace() const { return pace; }
 };
 struct Queue
 {
@@ -141,6 +174,11 @@ public:
   Queue m_messenger;
   struct { double timestamp = 0, time = 0, time_offset = 0; } m_State;
   double m_stateClock = 0;
+  std::shared_ptr<Demuxer> m_pDemuxer = std::make_shared<CDVDDemuxFFmpeg>();
+  struct { CDVDStreamInfo hint; } m_CurrentVideo;
+  struct { bool jumps = false; bool HasJumps() const { return jumps; } } m_timeline;
+  uint32_t m_cacheReadRate = 0;
+  bool GoesOnFromPicture();
   int m_playSpeed = DVD_PLAYSPEED_NORMAL, m_streamPlayerSpeed = DVD_PLAYSPEED_NORMAL, m_caching = CACHESTATE_DONE;
   bool canSeek = true, canPause = true, inMenu = false;
   std::vector<CDVDMsgPlayerSeek::CMode> seeks;
@@ -187,7 +225,9 @@ public:
     'void CVideoPlayer::Pause()', 'void CVideoPlayer::SetSpeed(float speed)', 'void CVideoPlayer::SetTempo(float tempo)',
     'void CVideoPlayer::SetPlaySpeed(int speed)', 'CVideoPlayer::SpeedChangeNotifications CVideoPlayer::GetSpeedChangeNotifications('))
     .replace('void ', 'void CVideoPlayer::')
-    .replace('SpeedChangeNotifications GetSpeed', 'CVideoPlayer::SpeedChangeNotifications CVideoPlayer::GetSpeed') + r'''
+    .replace('SpeedChangeNotifications GetSpeed', 'CVideoPlayer::SpeedChangeNotifications CVideoPlayer::GetSpeed') +
+    method('bool CVideoPlayer::GoesOnFromPicture()').replace('bool GoesOn', 'bool CVideoPlayer::GoesOn')
+    .replace('  namespace PFP = KODI::VIDEOPLAYER::PLAY_FROM_PICTURE;\n', '') + r'''
 
 struct AudioManager { bool on = false; void Enable(bool b) { on = b; } };
 struct CGUIComponent { AudioManager audio; AudioManager& GetAudioManager() { return audio; } };
@@ -329,6 +369,107 @@ int main()
     a.Press(ACTION_PAUSE);
     a.Function("forward");
     Check(a.All(2000) && a.P().m_callback.resumed == 2, "the forward button from a pause");
+  }
+  // play after fast forward: from the picture on screen where the wait for it is short. The picture at 160 s and
+  // `after` more, of 24 a second; the decoder gave `pace` a second
+  struct Play
+  {
+    App a;
+    Play(double after, double pace) { P().m_VideoPlayerVideo->pace = pace; at = 160 + after; }
+    CVideoPlayer& P() { return a.P(); }
+    double at;
+    // true: from the picture; false: from the next key frame, as before
+    bool FromPicture(int start = ACTION_PLAYER_FORWARD, int end = ACTION_PLAYER_PLAY)
+    {
+      a.Press(start);
+      a.Shown(at);
+      a.Press(end);
+      const auto& s = P().seeks;
+      const bool picture = std::abs(a.Picture() - at) < 1e-6 && s.size() == 1 && s[0].backward;
+      const bool next = std::abs(a.Picture() - 170) < 1e-6 && s.size() == 1 && !s[0].backward;
+      if (picture == next || !s[0].accurate || !s[0].sync || !s[0].trickplay)
+      {
+        std::cout << "neither: " << a.Picture() << std::endl;
+        std::abort();
+      }
+      return picture;
+    }
+  };
+  // 36 pictures at 200 a second are 180 ms; 48 are 240
+  Check(Play(1.5, 200).FromPicture(), "from the picture, 180 ms from its key frame");
+  Check(!Play(2, 200).FromPicture(), "240 ms from it, at the next key frame");
+  Check(Play(2, 400).FromPicture(), "... and from it with a decoder twice as fast");
+  Check(Play(0, 48).FromPicture(), "a key frame on screen");
+  Check(!Play(1.5, 0).FromPicture(), "the pace of the decoder is not known");
+  {
+    Play p(1.5, 200);
+    p.a.Press(ACTION_PLAYER_FORWARD);
+    p.a.Shown(p.at);
+    p.P().SetTempo(1.2f);
+    p.P().Handle();
+    Check(p.P().seeks.size() == 1 && p.P().seeks[0].backward, "to play at another tempo, the same");
+  }
+  Check(Play(9, 24).FromPicture(ACTION_PLAYER_REWIND), "from a rewind always from the picture, as before");
+  Check(Play(9, 24).FromPicture(ACTION_PLAYER_FORWARD, ACTION_PAUSE), "and to a pause");
+  {
+    Play p(1.5, 200);
+    p.P().m_processInfo->interlaced = true;
+    Check(!p.FromPicture(), "a video of fields");
+    Play q(1.5, 200);
+    q.P().m_timeline.jumps = true;
+    Check(!q.FromPicture(), "a file whose times jump");
+    Play d(1.5, 200);
+    d.P().m_pInputStream->disc = true;
+    Check(!d.FromPicture(), "a disc, which seeks in its own way");
+    Play n(1.5, 200);
+    std::static_pointer_cast<CDVDDemuxFFmpeg>(n.P().m_pDemuxer)->index = false;
+    Check(!n.FromPicture(), "a file without an index");
+    Play o(1.5, 200);
+    o.P().m_pDemuxer = std::make_shared<Demuxer>();
+    Check(!o.FromPicture(), "a demuxer that is not FFmpeg's");
+    Play f(1.5, 200);
+    f.P().m_CurrentVideo.hint.fpsrate = 0;
+    Check(!f.FromPicture(), "no frame rate");
+  }
+  {
+    // where the file is read from: 1.5 MB from the key frame to the picture, and 180 ms to decode it
+    const auto read = [](double cacheFrom, uint32_t rate, double after = 1.5, double pace = 200)
+    {
+      Play p(after, pace);
+      p.P().m_pInputStream->cacheFrom = cacheFrom;
+      p.P().m_cacheReadRate = rate;
+      return p.FromPicture();
+    };
+    Check(!read(NAN, 1000000000), "how the file is read is not known");
+    Check(read(160e6, 0), "the cache holds the key frame before");
+    Check(!read(161e6, 1000000000), "only the next key frame is in the cache: nothing is asked for again");
+    Check(read(171e6, 100000000), "neither is: 15 ms more to read what is before the picture");
+    Check(!read(171e6, 50000000), "... and 30 ms more are too many");
+    Check(!read(171e6, 0), "... or are not known");
+  }
+  { // the pace of the decoder
+    using Clock = PFP::CPace::Clock;
+    PFP::CPace pace;
+    Clock::time_point now{std::chrono::hours(1)};
+    const auto give = [&](int pictures, double perSecond)
+    {
+      for (int i = 0; i < pictures; ++i)
+        pace.Picture(now += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1 / perSecond)));
+    };
+    give(20, 24);
+    Check(pace.Best() == 0, "less than a second of pictures tells no pace");
+    give(100, 24);
+    Check(std::abs(pace.Best() - 24) < .5, "playing");
+    give(16, 2000);
+    give(100, 24);
+    Check(pace.Best() < 24 + 17, "sixteen pictures at once, as a decoder with threads gives them, are no pace");
+    give(600, 192);
+    Check(std::abs(pace.Best() - 192) < 2, "at eight times the speed");
+    now += std::chrono::seconds(60);
+    give(100, 24);
+    Check(std::abs(pace.Best() - 192) < 2, "the best is kept over a pause");
+    pace.Reset();
+    Check(pace.Best() == 0, "another video starts again");
   }
   std::cout << "PAUSEDSEEK: " << checks << " checks, " << failed << " failed" << std::endl;
   return failed != 0;

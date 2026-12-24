@@ -4541,13 +4541,22 @@ stage_emojifont() {
 STAGES="$STAGES emojifont"
 
 # (2.1) fast forward and rewind from a pause: the actions of CApplication, the built-in function and the change of speed of
-# CVideoPlayer on a modeled file (own/pausedseek.py), the buttons of both skins (own/pausedseek_skin.py), and their mutants
+# CVideoPlayer on a modeled file (own/pausedseek.py), the buttons of both skins (own/pausedseek_skin.py), and their mutants;
+# (3.0) and play after fast forward, from the picture on screen where the wait for it is short (own/pausedseek.py too), with
+# the key frames that CDVDDemuxFFmpeg::KeyFramesAround() finds in the index of Matroska and MP4 files that the test makes,
+# against where av_seek_frame() goes in each (own/playkeys.py)
 eval "build_before_pausedseek() $(declare -f build | tail -n +2)"
 build() {
   case $1 in
     pausedseek)
       mkdir -p "$3" && {
-        $RG_PY "$H/own/pausedseek.py" "$2" > "$3/t.cpp" && $CXX ${WERR:-} $SAN "$3/t.cpp" -o "$3/t"
+        $RG_PY "$H/own/pausedseek.py" "$2" > "$3/t.cpp" && $CXX ${WERR:-} $SAN -I "$2/xbmc" "$3/t.cpp" -o "$3/t"
+      } > "$3/build.log" 2>&1 < /dev/null ;;
+    playkeys)
+      mkdir -p "$3" && {
+        FFB=${FFB:-$(rg_ff_bridge)} && $RG_PY "$H/own/playkeys.py" "$2" > "$3/t.cpp" &&
+          $CXX ${WERR:-} $SAN -I "$2/xbmc" -isystem "$FFB/include" "$3/t.cpp" "$FFB/lib/libavformat.a" \
+            "$FFB/lib/libavcodec.a" "$FFB/lib/libavutil.a" -lm -pthread -o "$3/t"
       } > "$3/build.log" 2>&1 < /dev/null ;;
     pausedseek_skin)
       local f
@@ -4563,6 +4572,7 @@ eval "run_before_pausedseek() $(declare -f run | tail -n +2)"
 run() {
   case $1 in
     pausedseek) timeout 60 "$3/t" ;;
+    playkeys) timeout 120 "$3/t" "$3" ;;
     pausedseek_skin) $RG_PY "$3/t" "$2" "$3" ;;
     *) run_before_pausedseek "$@" ;;
   esac
@@ -4570,16 +4580,17 @@ run() {
 eval "pass_re_before_pausedseek() $(declare -f pass_re | tail -n +2)"
 pass_re() {
   case $1 in
-    pausedseek) echo '^PAUSEDSEEK: 28 checks, 0 failed$' ;;
+    pausedseek) echo '^PAUSEDSEEK: 54 checks, 0 failed$' ;;
+    playkeys) echo '^PLAYKEYS: [0-9]+ checks, 0 failed$' ;;
     pausedseek_skin) echo '^PAUSEDSEEK-SKIN PASSED$' ;;
     *) pass_re_before_pausedseek "$@" ;;
   esac
 }
 eval "fail_re_before_pausedseek() $(declare -f fail_re | tail -n +2)"
-fail_re() { case $1 in pausedseek|pausedseek_skin) echo '^FAIL: ' ;; *) fail_re_before_pausedseek "$@" ;; esac; }
+fail_re() { case $1 in pausedseek|pausedseek_skin|playkeys) echo '^FAIL: ' ;; *) fail_re_before_pausedseek "$@" ;; esac; }
 stage_pausedseek() {
-  check pausedseek pausedseek_skin
-  mutants pausedseek pausedseek_skin
+  check pausedseek pausedseek_skin playkeys
+  mutants pausedseek pausedseek_skin playkeys
   mutants_clean
 }
 STAGES="$STAGES pausedseek"
