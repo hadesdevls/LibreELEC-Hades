@@ -6,8 +6,8 @@
 // table of the tone curve (pl_tone_map_generate(), with the parameters as libplacebo's colour mapping sets them):
 // - in one direction, nothing changes: a minimum of 0 (with or without level 3), and no level 1 at all, keep
 //   libplacebo's BT.2390 itself and its table bit for bit; so do every other mapping with a minimum above 0
-//   (libplacebo's spline and SMPTE ST 2094-10 to SDR, and HDR displays), and from the scene's average up the table
-//   is that of BT.2390, bit for bit;
+//   (libplacebo's spline, SMPTE ST 2094-10 and the automatic curve at 100 cd/m2 to SDR, and HDR displays), and from the
+//   scene's average up the table is that of BT.2390, bit for bit;
 // - in the other, the tables of a minimum above 0 mapped to SDR by BT.2390 (either knee) change, and are printed
 //   ("lut" lines, with the parameters each was made with) for l1min_ref.py, which computes the response apart, in
 //   double precision, from its definition and libplacebo's BT.2390;
@@ -168,6 +168,7 @@ int main(void)
       {"sdr203-auto", 1, 203.0f, DVBRIDGE_HDR10_CURVE_BT2390, 1, 1},
       {"sdr100-spline", 1, 100.0f, DVBRIDGE_HDR10_CURVE_SPLINE, 0, 0},
       {"sdr100-st2094", 1, 100.0f, DVBRIDGE_HDR10_CURVE_ST2094_10, 0, 0},
+      {"sdr100-auto", 1, 100.0f, DVBRIDGE_HDR10_CURVE_BT2390, 1, 0},
       {"hdr1000-spline", 0, 1000.0f, DVBRIDGE_HDR10_CURVE_SPLINE, 0, 0},
       {"hdr1000-bt", 0, 1000.0f, DVBRIDGE_HDR10_CURVE_BT2390, 0, 0},
       {"hdr1202-spline", 0, 1202.3f, DVBRIDGE_HDR10_CURVE_SPLINE, 0, 0},
@@ -186,13 +187,16 @@ int main(void)
   char id[160], what[400];
   static struct Made none, zero, with;
 
-  // the automatic curve at 203 cd/m2 is BT.2390 with libplacebo's knee
+  // the automatic curve at 203 cd/m2 is BT.2390 with libplacebo's knee; at 100, the spline with its shadows (3.0)
   {
     struct dvbridge_hdr10_mapping m = MappingOf(&displays[2]);
     Check(m.curve == DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO, "auto-203", "the automatic curve at 203 cd/m2, gamma 2.4, is BT.2390 with libplacebo's knee");
+    m = MappingOf(&displays[5]);
+    Check(m.curve == DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS, "auto-100", "the automatic curve at 100 cd/m2, gamma 2.4, is the spline with the shadows of BT.2390");
   }
 
-  // a minimum of 0, and no level 1: libplacebo's function and its table, bit for bit
+  // a minimum of 0, and no level 1: libplacebo's function (or the automatic curve's at 100 cd/m2) and its table, bit for
+  // bit
   for (size_t d = 0; d < sizeof(displays) / sizeof(*displays); ++d)
   {
     const struct dvbridge_hdr10_mapping m = MappingOf(&displays[d]);
@@ -207,9 +211,11 @@ int main(void)
       Make(&m, &zeros[z], NULL, &none);
       Make(&m, &zeros[z], &l1, &zero);
       const int base = none.function == &pl_tone_map_bt2390 || none.function == &pl_tone_map_spline ||
-                       none.function == &pl_tone_map_st2094_10;
+                       none.function == &pl_tone_map_st2094_10 ||
+                       (m.curve == DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS && none.function &&
+                        !strcmp(none.function->name, "hades-spline-shadows"));
       snprintf(id, sizeof id, "zero-%s-%s", displays[d].name, zeros[z].name);
-      snprintf(what, sizeof what, "minimum 0: libplacebo's %s as without level 1, the table of %zu values the same, bit for bit",
+      snprintf(what, sizeof what, "minimum 0: %s as without level 1, the table of %zu values the same, bit for bit",
                none.function ? none.function->name : "(none)", zero.tone.lut_size);
       Check(base && zero.function == none.function && zero.tone.lut_size == none.tone.lut_size &&
                 !memcmp(zero.lut, none.lut, sizeof(float) * zero.tone.lut_size),
@@ -240,7 +246,7 @@ int main(void)
       snprintf(id, sizeof id, "%s-%s-%s", displays[d].responds ? "responds" : "same", displays[d].name, s->name);
       if (!displays[d].responds)
       {
-        snprintf(what, sizeof what, "minimum code %d: libplacebo's %s and its table as at minimum 0, bit for bit", code,
+        snprintf(what, sizeof what, "minimum code %d: %s and its table as at minimum 0, bit for bit", code,
                  zero.function->name);
         Check(with.function == zero.function && !memcmp(with.lut, zero.lut, sizeof(float) * n), id, what);
         continue;

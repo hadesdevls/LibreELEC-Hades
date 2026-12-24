@@ -152,7 +152,10 @@ static void sdr() {
     assert(w.window.fields.at("hades.video.tonemap")==curve);
   };
   play(P::Kind::DV7,-1,false,"64579  SMPTE ST 2094-10");
+  play(P::Kind::DV7,P::NO_PROFILE,false,"64580  Spline, shadows kept");
+  target.peak=203;
   play(P::Kind::DV7,P::NO_PROFILE,false,"64580  BT.2390 (libplacebo)");
+  target.peak=100;
   play(P::Kind::DV7,0,true,"64578  BT.2390 (libplacebo)");
   for (auto kind : {P::Kind::HDR10,P::Kind::HLG,P::Kind::HDR10PLUS})
     play(kind,-1,false,"64580  BT.2390");
@@ -330,7 +333,8 @@ int main() {
   puts("ok: 1080p to 1080p, 1.30x, one axis only, 2160p, all seven names and geometry checks");
   p.hdr=true; verify(64568,64575);
   p.mapped=true;
-  for(const char* name : {"libplacebo spline","BT.2390","BT.2390 (libplacebo)","SMPTE ST 2094-10"}) {
+  for(const char* name : {"libplacebo spline","BT.2390","BT.2390 (libplacebo)","SMPTE ST 2094-10",
+                          "Spline, shadows kept"}) {
     verify(64568,64580,name);
     ++p.curve;
   }
@@ -342,7 +346,7 @@ int main() {
   verify(64568,64578,"BT.2390 (libplacebo)");
   p.hdr10plus=true; verify(64568,64577);
   p.fits=true; verify(64568,64576);
-  puts("ok: HDR passthrough, all four curves, unknown, profile, video override, HDR10+ applied and fitting");
+  puts("ok: HDR passthrough, all five curves, unknown, profile, video override, HDR10+ applied and fitting");
   w.failed=true; verify(64567,64576);
   w.failed=false; b.whole=false; verify(64571,64574);
   b.whole=true; w.m_conversionCopied=false;

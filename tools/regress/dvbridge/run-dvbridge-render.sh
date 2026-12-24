@@ -15,7 +15,8 @@
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), the response of Dolby Vision mapped to SDR to the
-# scene's minimum (stage l1min), a level 1 that contradicts itself (stage l1order), how far the spline takes a bright
+# scene's minimum (stage l1min), its curve that keeps the shadows, of an SDR display of 100 cd/m2 (stage sdrshadows), a
+# level 1 that contradicts itself (stage l1order), how far the spline takes a bright
 # scene (stage scenebright),
 # the clip trim of level 8 in the mapping to a display (stage cliptrim), the HDR10
 # metadata told of Dolby Vision for each kind of level 6 block (stage
@@ -51,7 +52,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside passes"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside passes"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1639,10 +1640,11 @@ stage_llcurve() {
 # the Kodi tree and the bridge have them: the automatic curve of Dolby Vision mapped to an HDR display (libplacebo's
 # spline; BT.2390 for HDR10, HDR10+ and HLG; SMPTE ST 2094-10 an option of its own), the trim pass by output (on by
 # default for an HDR display, off for SDR, and why it is off where it is), and the automatic curve of Dolby Vision mapped
-# to SDR (libplacebo's knee or the report's by the white and the gamma of the display) at every display measured, the
+# to SDR (libplacebo's knee or the report's, or the spline with the shadows of BT.2390, by the white and the gamma of
+# the display) at every display measured, the
 # three named ones and custom ones of their values, a white between two measured, the per-video method "BT.2390,
 # libplacebo's knee" first and HDR10, HDR10+ and HLG keeping their curve. Each mutant must break the check named after
-# it: ten of the bridge's header (built again) and three of settings.xml (the same test on an edited copy).
+# it: twelve of the bridge's header (built again) and three of settings.xml (the same test on an edited copy).
 stage_dvdefaults() {
   local K L F O v m name x file want n
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -1658,6 +1660,7 @@ stage_dvdefaults() {
            sdr-knees-swapped:dvbridge_placebo.h:sdr-presets sdr-edges-open:dvbridge_placebo.h:sdr-measured \
            sdr-gamma-ignored:dvbridge_placebo.h:sdr-measured sdr-gamma22-ignored:dvbridge_placebo.h:sdr-gamma \
            sdr-on-plain:dvbridge_placebo.h:sdr-plain sdr-knee-ignored:dvbridge_placebo.h:sdr-knee \
+           sdr-shadows-gone:dvbridge_placebo.h:sdr-presets sdr-shadows-wide:dvbridge_placebo.h:sdr-between \
            xml-trimpasshdr-off:settings.xml:trim-hdr-default xml-sdrcurve-bt2390:settings.xml:sdr-default \
            xml-hdr10curve-no-st2094:settings.xml:hdr-st2094; do
     name=${m%%:*}; x=${m#*:}; file=${x%%:*}; want=${x#*:}
@@ -1751,7 +1754,8 @@ stage_scenebright() {
 # every mapping but BT.2390 to SDR keep libplacebo's function and its table bit for bit (and BT.2390's values from the
 # scene's average up); in the other, the tables of BT.2390 to SDR with a minimum, both knees and the automatic curve
 # at 203 cd/m2, against the response computed apart in double precision (l1min_ref.py). Two mutants: the response
-# given to every curve to SDR (the test must fail it in the spline's and ST 2094-10's checks and no other), and the
+# given to every curve to SDR (the test must fail it in the checks of the spline, of ST 2094-10 and of the automatic
+# curve at 100 cd/m2 and no other), and the
 # input read along a line instead of a square between the minimum and the average (the reference must fail it in the
 # tables with a response, the test pass).
 stage_l1min() {
@@ -1771,9 +1775,9 @@ stage_l1min() {
   if mutant l1min-any-curve "$TS/mut-l1min-any-curve.py" dvbridge_placebo.c &&
     rg_bridge "$RG_W/mut/l1min-any-curve" "$L" "$F" "$TS/l1min_test.c" "$O/ma"; then
     rg_log "$O/ma.log" nice -n 19 timeout 600 "$O/ma"
-    n=$(grep -a -c -E '^FAIL: same-sdr100-(spline|st2094)-' "$O/ma.log"); o=$(grep -a '^FAIL:' "$O/ma.log" | grep -a -c -v -E '^FAIL: same-sdr100-(spline|st2094)-')
-    if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then rg_item l1min-mutant-any-curve PASSED "the response on every curve to SDR: caught, $n checks of the spline and ST 2094-10 fail and no other"
-    else rg_item l1min-mutant-any-curve FAILED "the response on every curve to SDR: $n checks of the spline and ST 2094-10 fail, $o others"; fi
+    n=$(grep -a -c -E '^FAIL: same-sdr100-(spline|st2094|auto)-' "$O/ma.log"); o=$(grep -a '^FAIL:' "$O/ma.log" | grep -a -c -v -E '^FAIL: same-sdr100-(spline|st2094|auto)-')
+    if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then rg_item l1min-mutant-any-curve PASSED "the response on every curve to SDR: caught, $n checks of the spline, ST 2094-10 and the automatic curve at 100 cd/m2 fail and no other"
+    else rg_item l1min-mutant-any-curve FAILED "the response on every curve to SDR: $n checks of the spline, ST 2094-10 and the automatic curve at 100 cd/m2 fail, $o others"; fi
   else rg_item l1min-mutant-any-curve FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/l1min-any-curve" "$O/ma"
   # the input read along a line: the test passes, the reference fails the tables with a response
@@ -1787,6 +1791,51 @@ stage_l1min() {
     else rg_item l1min-mutant-phi-linear FAILED "the input read along a line: $n tables fail the reference; the test: $(grep -a -m1 -E '^(PASSED|FAILED)' "$O/mp.log")"; fi
   else rg_item l1min-mutant-phi-linear FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/l1min-phi-linear" "$O/mp"
+  rg_rm "$O/t"
+}
+
+# The curve of Dolby Vision mapped to SDR that keeps the shadows (sdrshadows_test.c, 3.0: shadows_map() of
+# dvbridge_placebo.c), on libplacebo's own table of the tone curve: the tables of 63 scenes and displays against the
+# curve computed apart in double precision (sdrshadows_ref.py), a grid of scenes whose tables never go down, go from
+# black to the white and bring a higher average out higher, and what does not take it (a scene without an average, one that
+# the display holds, an HDR display, the scene's minimum, the other curves). Five mutants: the shadows, a bright scene
+# or the pivot left to the spline, which the reference must fail in the scenes of each, a scene without an average taken
+# and an HDR display taken, which the test must fail in that check and no other.
+stage_sdrshadows() {
+  local K L F O v r m n f want
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/sdrshadows; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/sdrshadows_test.c" "$O/t" ||
+    { rg_item sdrshadows FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/sdrshadows.log" nice -n 19 timeout 600 "$O/t"
+  rg_log "$O/ref.log" $RG_PY "$TS/sdrshadows_ref.py" "$O/sdrshadows.log"
+  v=$(rg_pass "$O/sdrshadows.log" '^PASSED: 0 failed$')
+  r=$(rg_pass "$O/ref.log" '^PASSED: 0 failed$')
+  if [ "$(rg_say "$v")" = PASSED ] && [ "$(rg_say "$r")" = PASSED ]; then
+    rg_item sdrshadows PASSED "$(grep -a -c '^ok:' "$O/sdrshadows.log") checks of the bridge; reference: $(grep -a -m1 '^REF ' "$O/ref.log" | cut -c5-)"
+  else rg_item sdrshadows FAILED "bridge: $(rg_rest "$v"); reference: $(rg_rest "$r")"; fi
+  # <mutant>:<what must fail: a check of the test, or the tables of the reference with an average in this range>
+  for m in toe:0-2199 whole:2001-4095 adapt:1-4095 average:no-average hdr:sdr-only; do
+    n=${m%%:*}; want=${m#*:}
+    if mutant "sdrshadows-$n" "$TS/mut-sdrshadows-$n.py" dvbridge_placebo.c &&
+      rg_bridge "$RG_W/mut/sdrshadows-$n" "$L" "$F" "$TS/sdrshadows_test.c" "$O/m"; then
+      rg_log "$O/m-$n.log" nice -n 19 timeout 600 "$O/m"
+      rg_log "$O/m-$n-ref.log" $RG_PY "$TS/sdrshadows_ref.py" "$O/m-$n.log"
+      case $want in
+        [0-9]*)
+          f=$(grep -a '^FAIL: [0-9]' "$O/m-$n-ref.log" | awk -v lo="${want%-*}" -v hi="${want#*-}" \
+            '{ sub(":", "", $2); split($2, s, "-"); if (s[3] >= lo && s[3] <= hi) i++; else o++ } END { print i + 0, o + 0 }')
+          if [ "${f% *}" -ge 9 ] && [ "${f#* }" = 0 ]; then
+            rg_item "sdrshadows-mutant-$n" PASSED "caught by the reference in ${f% *} tables of averages $want and no other"
+          else rg_item "sdrshadows-mutant-$n" FAILED "tables of averages $want and others that fail the reference: $f"; fi ;;
+        *)
+          f=$(grep -a '^FAIL:' "$O/m-$n.log" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')
+          if [ "${f% }" = "$want" ]; then rg_item "sdrshadows-mutant-$n" PASSED "caught: ${f% }"
+          else rg_item "sdrshadows-mutant-$n" FAILED "failing: ${f:-none}"; fi ;;
+      esac
+    else rg_item "sdrshadows-mutant-$n" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/sdrshadows-$n" "$O/m"
+  done
   rg_rm "$O/t"
 }
 

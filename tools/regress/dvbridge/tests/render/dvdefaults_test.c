@@ -94,6 +94,7 @@ static int OffersExactly(const struct Setting* s, const int* values, int n)
 static const char* Name(enum dvbridge_hdr10_curve c)
 {
   return c == DVBRIDGE_HDR10_CURVE_BT2390               ? "BT.2390"
+         : c == DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS    ? "spline with the shadows of BT.2390"
          : c == DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO ? "BT.2390 with libplacebo's knee"
          : c == DVBRIDGE_HDR10_CURVE_ST2094_10         ? "SMPTE ST 2094-10"
          : c == DVBRIDGE_HDR10_CURVE_SPLINE            ? "spline"
@@ -102,7 +103,9 @@ static const char* Name(enum dvbridge_hdr10_curve c)
 
 // the displays measured: the white (cd/m2) and the gamma of a custom SDR display, and the curve of Dolby Vision that
 // came closer to the studios' own SDR grades of two open films seen on it (Delta E ITP; the rule: closer on average in
-// each film, no band of brightness of the master further by 1 or more; else the curve of before, BT.2390)
+// each film, no band of brightness of the master further by 1 or more; else the curve of before, BT.2390). At 100 cd/m2
+// and gamma 2.4 (3.0), the spline with the shadows of BT.2390: closer than libplacebo's knee in each film and to a
+// licensed decoder, and further in no band of brightness; at 203 it was further
 static const struct
 {
   float white, gamma;
@@ -132,7 +135,7 @@ static const struct
     {400.0f, 2.2f, DVBRIDGE_HDR10_CURVE_BT2390},
     {500.0f, 2.2f, DVBRIDGE_HDR10_CURVE_BT2390},
     {50.0f, 2.4f, DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO},
-    {100.0f, 2.4f, DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO},
+    {100.0f, 2.4f, DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS},
     {150.0f, 2.4f, DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO},
     {203.0f, 2.4f, DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO},
     {250.0f, 2.4f, DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO},
@@ -266,9 +269,11 @@ int main(int argc, char** argv)
   snprintf(what, sizeof what, "videoscreen.hadesdvsdrcurve is there, its default the automatic curve "
            "(DVBRIDGE_SDR_CURVE_SETTING_AUTO, %d): %d", DVBRIDGE_SDR_CURVE_SETTING_AUTO, sdr.def);
   Check(sdr.found && sdr.def == DVBRIDGE_SDR_CURVE_SETTING_AUTO, "sdr-default", what);
-  const int sdrValues[] = {DVBRIDGE_SDR_CURVE_SETTING_AUTO, 1, 2, 0, DVBRIDGE_SDR_CURVE_SETTING_ST2094};
-  Check(OffersExactly(&sdr, sdrValues, 5), "sdr-options",
-        "five options, each once: automatic, BT.2390, BT.2390 with libplacebo's knee, spline, SMPTE ST 2094-10");
+  const int sdrValues[] = {DVBRIDGE_SDR_CURVE_SETTING_AUTO, 1, 2, 0, DVBRIDGE_SDR_CURVE_SETTING_ST2094,
+                           DVBRIDGE_SDR_CURVE_SETTING_SPLINE_SHADOWS};
+  Check(OffersExactly(&sdr, sdrValues, 6), "sdr-options",
+        "six options, each once: automatic, BT.2390, BT.2390 with libplacebo's knee, spline, SMPTE ST 2094-10, spline "
+        "with the shadows of BT.2390");
   const struct dvbridge_hdr10_mapping reference = dvbridge_sdr_mapping_for(DVBRIDGE_SDR_TARGET_REFERENCE, NULL);
   const struct dvbridge_hdr10_mapping bright = dvbridge_sdr_mapping_for(DVBRIDGE_SDR_TARGET_BRIGHT_ROOM, NULL);
   const struct dvbridge_hdr10_mapping projector = dvbridge_sdr_mapping_for(DVBRIDGE_SDR_TARGET_PROJECTOR, NULL);
@@ -276,12 +281,14 @@ int main(int argc, char** argv)
   const char* names[3] = {"Reference", "Bright room", "Projector"};
   for (int t = 0; t < 3; ++t)
   {
-    snprintf(what, sizeof what, "%s: 1 BT.2390, 2 libplacebo's knee, 0 the spline, 4 SMPTE ST 2094-10", names[t]);
+    snprintf(what, sizeof what, "%s: 1 BT.2390, 2 libplacebo's knee, 0 the spline, 4 SMPTE ST 2094-10, 5 the spline with "
+             "the shadows of BT.2390", names[t]);
     Check(Sdr(1, named[t], 0, 1) == REPORT && Sdr(2, named[t], 0, 1) == LPKNEE &&
               Sdr(0, named[t], 0, 1) == DVBRIDGE_HDR10_CURVE_SPLINE &&
-              Sdr(DVBRIDGE_SDR_CURVE_SETTING_ST2094, named[t], 0, 1) == DVBRIDGE_HDR10_CURVE_ST2094_10,
+              Sdr(DVBRIDGE_SDR_CURVE_SETTING_ST2094, named[t], 0, 1) == DVBRIDGE_HDR10_CURVE_ST2094_10 &&
+              Sdr(DVBRIDGE_SDR_CURVE_SETTING_SPLINE_SHADOWS, named[t], 0, 1) == DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS,
           "sdr-values", what);
-    const int other[] = {5, -1, 255};
+    const int other[] = {6, -1, 255};
     for (size_t i = 0; i < sizeof(other) / sizeof(*other); ++i)
     {
       snprintf(what, sizeof what, "%s: %d, a value the setting does not offer, is the automatic curve", names[t],
@@ -298,8 +305,8 @@ int main(int argc, char** argv)
     Check(r == LPKNEE, "sdr-presets", what);
     snprintf(what, sizeof what, "by default, Bright room (300, 2.2) the report's knee, as before: %s", Name(b));
     Check(b == REPORT, "sdr-presets", what);
-    snprintf(what, sizeof what, "by default, Projector (100, 2.4) libplacebo's knee: %s", Name(p));
-    Check(p == LPKNEE, "sdr-presets", what);
+    snprintf(what, sizeof what, "by default, Projector (100, 2.4) the spline with the shadows of BT.2390: %s", Name(p));
+    Check(p == DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS, "sdr-presets", what);
     const struct dvbridge_hdr10_mapping unknown = dvbridge_sdr_mapping_for(7, NULL);
     Check(Sdr(sdr.def, unknown, 0, 1) == r, "sdr-presets", "a display the bridge does not know (7) is the Reference's");
     // the same displays set as custom ones: the same curve
@@ -322,7 +329,8 @@ int main(int argc, char** argv)
           "sdr-gamma", what);
   }
   // every display measured, by default (the automatic curve); a white between two measured at one gamma: libplacebo's
-  // knee only where both were closer with it; below the dimmest and above the brightest measured at a gamma, the curve
+  // knee only where both were closer with it (at 100 cd/m2 and gamma 2.4 it was, and the curve taken there is for that
+  // white alone); below the dimmest and above the brightest measured at a gamma, the curve
   // of that one
   const size_t measured = sizeof(kMeasured) / sizeof(*kMeasured);
   for (size_t i = 0; i < measured; ++i)
@@ -344,7 +352,7 @@ int main(int argc, char** argv)
     if (above >= 0)
     {
       const float between = kMeasured[i].white + (kMeasured[above].white - kMeasured[i].white) / 2.0f;
-      const enum dvbridge_hdr10_curve want = kMeasured[i].curve == LPKNEE && kMeasured[above].curve == LPKNEE
+      const enum dvbridge_hdr10_curve want = kMeasured[i].curve != REPORT && kMeasured[above].curve != REPORT
                                                  ? LPKNEE
                                                  : REPORT;
       const enum dvbridge_hdr10_curve cb = Sdr(sdr.def, dvbridge_sdr_mapping_custom(between, g, NULL), 0, 1);
@@ -379,7 +387,7 @@ int main(int argc, char** argv)
   }
   // the tone mapping method of the video "BT.2390, libplacebo's knee" decides first, as before
   for (int t = 0; t < 3; ++t)
-    for (int v = -1; v <= 5; ++v)
+    for (int v = -1; v <= 6; ++v)
     {
       snprintf(what, sizeof what, "%s, setting %d, the method of the video libplacebo's knee: libplacebo's knee, for "
                "Dolby Vision and for the others", names[t], v);
@@ -387,7 +395,7 @@ int main(int argc, char** argv)
     }
   // HDR10, HDR10+ and HLG mapped to SDR keep the curve of the mapping (BT.2390), whatever the setting says
   for (int t = 0; t < 3; ++t)
-    for (int v = -1; v <= 5; ++v)
+    for (int v = -1; v <= 6; ++v)
     {
       snprintf(what, sizeof what, "%s, setting %d, a picture that is not Dolby Vision: BT.2390, the mapping's own: %s",
                names[t], v, Name(Sdr(v, named[t], 0, 0)));

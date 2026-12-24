@@ -227,7 +227,8 @@ SAMPLES = {
     "hades.video.sdrgamma": ["1.8", "2.0", "2.2", "2.4", "2.6", "2.8"],
     "hades.video.tonemap": [f"$ADDON[skin.estuary {n}]" for n in range(64572, 64578)] +
                            [f"$ADDON[skin.estuary {n}]  {name}" for n in range(64578, 64581)
-                            for name in ("BT.2390 (libplacebo)", "BT.2390", "libplacebo spline", "SMPTE ST 2094-10")],
+                            for name in ("BT.2390 (libplacebo)", "BT.2390", "libplacebo spline", "SMPTE ST 2094-10",
+                                         "Spline, shadows kept")],
     "hades.video.upscalerscope": ["$ADDON[skin.estuary 54076]", "$ADDON[skin.estuary 54077]", "$ADDON[skin.estuary 54078]",
                                   "$ADDON[skin.estuary 60005]"],
     "hades.video.upscaler": ["$ADDON[skin.estuary 54066]", "$ADDON[skin.estuary 54067]", "$ADDON[skin.estuary 54068]",
