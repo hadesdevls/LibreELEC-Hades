@@ -50,6 +50,60 @@ def hashes(root):
     return paths
 
 
+def check_stream_navigation(xml, parts, choices):
+    dialogs = ET.parse(xml / "Includes_DialogSelect.xml")
+
+    def links(node, key):
+        return [(event.get("condition"), event.text) for event in node.findall(key)]
+
+    # Kodi skips hidden controls in the direction of travel. A fixed target
+    # of 3 walks past the hidden simple list and misses the detailed list.
+    active = [(f"Control.IsVisible({i})", str(i)) for i in (3, 6)]
+    for kind in ("Audio", "Subtitle", "Video"):
+        layout = dialogs.find(f"./include[@name='VideoDialogSelect{kind}Layout']")
+        buttons = layout.find(".//control[@id='9001']")
+        scroll = layout.find(".//control[@id='61']")
+        check(links(buttons, "onright") == links(scroll, "onleft") == active,
+              f"{kind} return to active list")
+        check(links(buttons, "onleft") == [(None, "61")] and
+              links(scroll, "onright") == [(None, "9001")], f"{kind} scrollbar")
+        for i in (3, 6):
+            listing = layout.find(f".//control[@id='{i}']")
+            check(links(listing, "onleft") == [(None, "9001")] and
+                  links(listing, "onright") == [(None, "61")], f"{kind} list {i}")
+        check(not layout.findall(".//onback") and
+              buttons.find("include/param[@name='id'][@value='7']") is not None,
+              f"{kind} native Back and Cancel")
+
+    # Keep the three status rows. Offer player information in place of
+    # the disabled video picker only when none of the streams can change.
+    rows = choices.findall("control")
+    check(not choices.findall(".//onback") and
+          [row.get("id") for row in rows] == ["22106", "22105", "22110", "22111"],
+          "stream status rows")
+    subs, audio, video, info = rows
+    guards = [row.findtext("enable") for row in (subs, audio, video)]
+    check(guards[2] == "Integer.IsGreater(VideoPlayer.VideoStreamCount,1)" and
+          links(video, "onclick") == [(None, "DialogSelectVideo")], "video selector")
+    check(parts.findtext("./expression[@name='HadesStreamChoice']") == " | ".join(guards) and
+          video.findtext("visible") == "$EXP[HadesStreamChoice]" and
+          info.findtext("visible") == "!$EXP[HadesStreamChoice]" and info.find("enable") is None and
+          info.findtext("label") == "$LOCALIZE[31597]" and
+          info.findtext("label2") == video.findtext("label2") == "$VAR[HadesStreamVideo]" and
+          links(info, "onclick") == [(None, "Dialog.Close(1101)"),
+                                      (None, "ActivateWindow(playerprocessinfo)")],
+          "stream status without choices")
+    summary = parts.find("./variable[@name='HadesStreamAudio']")
+    check(audio.findtext("label2") == "$VAR[HadesStreamAudio]" and summary is not None and
+          summary.find("value").get("condition") == "Integer.IsGreater(VideoPlayer.AudioStreamCount,0)" and
+          summary.findtext("value[2]") == "[B]$LOCALIZE[36623][/B]", "silent audio row")
+    hint = parts.find("./variable[@name='HadesTrackHint']")
+    combined = [v for v in hint.findall("value") if "Control.HasFocus(70046)" in v.get("condition", "")]
+    check(combined and combined[0].get("condition") ==
+          "Control.HasFocus(70046) + VideoPlayer.HasSubtitles + !Integer.IsGreater(VideoPlayer.AudioStreamCount,0)" and
+          combined[0].text == "$LOCALIZE[287] $VAR[HadesOvSubtitlesVar]", "subtitle hint without audio")
+
+
 def check_playback(skin):
     xml = skin / "xml"
     osd = ET.parse(xml / "VideoOSD.xml")
@@ -94,6 +148,7 @@ def check_playback(skin):
         node = widget(osd, number)
         check(actions(node) == [(None, "Dialog.Close(VideoOSD)"), (None, command)] and
               node.findtext("visible") == guard, command)
+    check_stream_navigation(xml, parts, choices)
     check(actions(widget(osd, 87), "onright") == [
         ("!Player.Paused", "StepForward"), ("Player.Paused", "PlayerControl(FrameAdvance(1))")],
         "seek or advance one frame")
