@@ -30,7 +30,7 @@
 #   image    the same self-test with the Python of the image (the system tree of REGRESS_LE_BUILD), in a namespace of
 #            its own; NOT-RUN without REGRESS_LE_BUILD
 #   outside  installer_test.py: OpenSSL both ways, its keys against those of the tree and of the installer for Windows,
-#            and Python 3.8 (its grammar, and no call of the standard library that is newer)
+#            the drawings of its window against those of that one, and Python 3.8 (its grammar, and no call of the standard library that is newer)
 #   same     same_test.py: the commands of before (write, update, forget, boot-next, download, verify, list, keys and the
 #            help) against the installer of 2.0.1 (REGRESS_INSTALLER_BEFORE, a commit), in English, Spanish and German: every
 #            byte that they print, what they ask, what they give back, the files and the EFI variables that they leave and
@@ -49,7 +49,8 @@
 #            move-*: Hades moved to another disk, its identifiers, its menus and what a stop leaves; overwrite-*: what it held
 #            written over as it is taken off a drive; key-*: the code for one phone, its letters, its picture, the order in
 #            which it is written, and the log; locked-*: a storage that a person encrypted, which is not empty, damaged nor of
-#            somebody else, goes whole, and leaves no key behind as it is taken off a drive)
+#            somebody else, goes whole, and leaves no key behind as it is taken off a drive; icon-*: a drawing of the
+#            bar at the side)
 #   moved    the space for films and the move to another disk, checked with programs of others (moved_test.py: sgdisk,
 #            e2fsprogs, and the exfatprogs of the system tree of REGRESS_LE_BUILD): the partition table, the file systems,
 #            every file, the menus, and the first drive as it was, between USB and a disk inside the PC, with blocks of
@@ -181,10 +182,12 @@ stage_outside() {
   rg_fresh "$T/keys"
   take "$T" || { rg_item outside FAILED "no installer"; return 1; }
   git -C "$REGRESS_LE_GIT" archive "$REGRESS_LE_REF" packages/sysutils/hades-update-channel/keys \
-    packages/sysutils/hades-update-channel/roots tools/hades-installer/Signature.cs tools/hades-installer/Download.cs |
+    packages/sysutils/hades-update-channel/roots tools/hades-installer/Signature.cs tools/hades-installer/Download.cs \
+    tools/hades-installer/Parts.cs |
     tar -x -C "$T/keys" &&
     mv "$T/keys/packages/sysutils/hades-update-channel/keys" "$T/keys/packages/sysutils/hades-update-channel/roots" \
-      "$T/keys/tools/hades-installer/Signature.cs" "$T/keys/tools/hades-installer/Download.cs" "$T/keys/" ||
+      "$T/keys/tools/hades-installer/Signature.cs" "$T/keys/tools/hades-installer/Download.cs" \
+      "$T/keys/tools/hades-installer/Parts.cs" "$T/keys/" ||
     { rg_item outside FAILED "no keys of the update channel at $REGRESS_LE_REF"; return 1; }
   rg_log "$RG_W/logs/outside.log" $RG_PY "$HERE/installer_test.py" "$T/inst.py" "$T/work" "$T/keys"
   v=$(rg_pass "$RG_W/logs/outside.log" '^ALL PASSED$')

@@ -167,6 +167,13 @@ def main(installer, work, keys_dir):
     windows = re.findall(r'"([A-Za-z0-9+/=]{44})"', m.group(1)) if m else []
     check('... and the same root keys', windows == mine['root'])
 
+    # ---- the drawings of its window (that of the appearance has none there: the installer for Windows takes it from Windows)
+    cs = open(os.path.join(keys_dir, 'Parts.cs'), encoding='utf-8').read()
+    windows = dict(re.findall(r'\{ "([a-z]+)", "([A-Z][^"]*)" \}', cs))
+    other = [n for n, strokes in h.ICONS.items() if n != 'light' and windows.get(n) != strokes]
+    check(f'the drawings of its bar at the side are those of the installer for Windows ({len(h.ICONS) - 1}) {other or ""}',
+          not other and len(h.ICONS) == 5)
+
     # ---- Python 3.8
     text = open(installer, encoding='utf-8').read()
     try:

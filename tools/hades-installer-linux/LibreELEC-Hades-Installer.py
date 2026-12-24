@@ -11870,6 +11870,18 @@ DARK = {'back': '#0B0B0D', 'rail': '#101114', 'surface': '#15161A', 'surface2': 
         'focus': '#FFDEB3', 'warm': '#FFDEB3', 'danger': '#FF968C', 'off': '#9CA1AB'}
 HERO = {'surface': '#000000', 'text': '#F7F6F2', 'soft': '#D6D8DD', 'faint': '#9CA1AB',
         'main': '#F7F6F2', 'main_on': '#DDDCD8', 'main_text': '#0B0B0D', 'focus': '#FFDEB3', 'warm': '#FFDEB3', 'off': '#9CA1AB'}
+# The drawings of the bar at the side, those of the installer for Windows (Parts.cs, Art: a grid of 24, one stroke for each item: L a
+# line through its points, E a circle (centre, radius), A an arc (centre, radius, start, sweep, in degrees), B a curve (four points)),
+# and the one of the appearance, which that one takes from Windows.
+ICONS = {
+    'install': 'L 12 3.5 12 13.5;L 8 9.5 12 13.5 16 9.5;L 4 14.5 4 17.5;A 7 17.5 3 180 -90;L 7 20.5 17 20.5;A 17 17.5 3 90 -90;'
+               'L 20 17.5 20 14.5',
+    'tools': 'L 4 7 13 7;L 18 7 20 7;L 4 17 6 17;L 11 17 20 17;E 15.5 7 2.5;E 8.5 17 2.5',
+    'restart': 'L 12 3.5 12 10.5;A 12 12.5 8 231 -282',
+    'globe': 'E 12 12 8.5;L 3.5 12 20.5 12;B 12 3.5 17 8.5 17 15.5 12 20.5;B 12 20.5 7 15.5 7 8.5 12 3.5',
+    'light': 'E 12 12 3.9;L 12 3.5 12 5.3;L 12 18.7 12 20.5;L 3.5 12 5.3 12;L 18.7 12 20.5 12;L 6 6 7.25 7.25;L 16.75 16.75 18 18;'
+             'L 6 18 7.25 16.75;L 16.75 7.25 18 6',
+}
 
 
 # ---- PICTURES: tools/hades-installer-linux/make-pictures.py writes them (not by hand)
@@ -13952,6 +13964,45 @@ def corner_rows(radius, outside, fill, ring, width):
     return out
 
 
+def icon_strokes(name):
+    '''The strokes of that drawing of ICONS, on its grid of 24: the points of each, a curve or an arc as short lines.'''
+    out = []
+    for stroke in ICONS[name].split(';'):
+        kind, *n = stroke.split()
+        n = [float(x) for x in n]
+        if kind == 'L':
+            out.append(list(zip(n[::2], n[1::2])))
+        elif kind == 'B':
+            parts = [i / 16 for i in range(17)]
+            out.append([tuple((1 - t) ** 3 * n[i] + 3 * (1 - t) ** 2 * t * n[i + 2] + 3 * (1 - t) * t * t * n[i + 4] + t ** 3 * n[i + 6]
+                              for i in (0, 1)) for t in parts])
+        else:
+            x, y, r, start, sweep = n if kind == 'A' else n + [0, 360]
+            many = math.ceil(abs(sweep) / 12)
+            turns = [math.radians(start + sweep * i / many) for i in range(many + 1)]
+            out.append([(x + r * math.cos(a), y + r * math.sin(a)) for a in turns])
+    return out
+
+
+def icon_rows(name, size, ink):
+    '''That drawing of ICONS, size pixels wide, in that colour on nothing: rows of RGBA. Its line is 1.6 of its 24 wide, with round
+    ends, its edge smooth.'''
+    scale, colour = size / 24, mixed(ink, ink, 0)
+    half = max(0.8 * scale, 0.55)
+    there = [[0.0] * size for _ in range(size)]
+    for points in icon_strokes(name):
+        points = [(x * scale, y * scale) for x, y in points]
+        for (ax, ay), (bx, by) in zip(points, points[1:]):
+            long = (bx - ax) ** 2 + (by - ay) ** 2
+            for y in range(max(0, int(min(ay, by) - half - 1)), min(size, int(max(ay, by) + half + 2))):
+                for x in range(max(0, int(min(ax, bx) - half - 1)), min(size, int(max(ax, bx) + half + 2))):
+                    px, py = x + 0.5 - ax, y + 0.5 - ay
+                    t = min(1, max(0, (px * (bx - ax) + py * (by - ay)) / long)) if long else 0
+                    far = math.hypot(px - t * (bx - ax), py - t * (by - ay))
+                    there[y][x] = max(there[y][x], min(1, max(0, half + 0.5 - far)))
+    return [b''.join(bytes(colour + (round(255 * v),)) for v in row) for row in there]
+
+
 NO_SPACES = ('zh_cn', 'zh_tw', 'ja')  # (written without spaces between the words)
 
 
@@ -14499,40 +14550,44 @@ class Window:
         size = min(PICTURES['disc'], key=lambda n: abs(n - self.px(50)))
         disc = self.picture(('disc', size), lambda: base64.b64decode(PICTURES['disc'][size]))
         self.tk.Label(rail, image=disc, bg=c['rail'], bd=0).pack(pady=(self.px(20), self.px(14)))
-        busy = self.half is not None
+        busy, self.rail_items = self.half is not None, []
         installing = self.page in ('install', 'more', 'ready', 'pick', 'films', 'missing', 'releases') or (
             self.page not in ('tools', 'pc', 'copy', 'move', 'checked', 'phone') and self.origin == 'install')
 
-        def item(text, press, chosen=False, **pack):
+        def item(icon, text, press, chosen=False, **pack):
             fill, room = c['main'] if chosen else c['rail'], self.px(RAIL_WIDE - 2 * 8 - 2 * 18)
             b = Press(self, rail, fill, c['main'] if chosen else tint(c['rail'], c['text'], 0.08), press, radius=18, pad=(18, 0),
                       focus=c['focus'], known=text)
             # (a longer word than there is room for, in a wider letter: a little smaller, never cut)
             font = next((f for f in (self.font(s, chosen) for s in (13, 12, 11)) if self.longest(text, f) <= room), self.font(11, chosen))
             b.label = self.tk.Label(b.inside, text=text, font=font, bg=fill, bd=0, justify='center',
-                                    fg=c['main_text'] if chosen else c['soft'], wraplength=room, padx=0)
-            b.label.pack(ipady=self.px(11), fill='x')
+                                    fg=c['main_text'] if chosen else c['soft'], wraplength=room, padx=0, pady=0)
+            size, ink = self.px(22), c['off'] if busy else b.label.cget('fg')
+            drawing = self.picture(('icon', icon, size, ink), lambda: png(size, icon_rows(icon, size, ink), True))
+            self.tk.Label(b.inside, image=drawing, bg=fill, bd=0, padx=0, pady=0).pack(pady=(self.px(9), self.px(5)))
+            b.label.pack(pady=(0, self.px(9)), fill='x')
             b.colours = (b.label.cget('fg'), c['off'])
             b.ready()
             b.enable(not busy)
             b.pack(fill='x', padx=self.px(8), pady=self.px(3), **pack)
+            self.rail_items.append(b)
             return b
 
         def go(page):
             self.note = ''
             self.show(page)
 
-        item(T('Install'), lambda: go('install'), installing)
-        item(T('Tools'), lambda: go('tools'), not installing)
-        languages = item(NAMES[LANGUAGES.index(LANGUAGE)], lambda: self.menu(languages, [
+        item('install', T('Install'), lambda: go('install'), installing)
+        item('tools', T('Tools'), lambda: go('tools'), not installing)
+        languages = item('globe', NAMES[LANGUAGES.index(LANGUAGE)], lambda: self.menu(languages, [
             (name, lambda n=name: self.speak(LANGUAGES[NAMES.index(n)]),
              name == NAMES[LANGUAGES.index(LANGUAGE)]) for name in NAMES]),
             side='bottom')
-        looks = item(T('Appearance'), lambda: self.menu(looks, [
+        looks = item('light', T('Appearance'), lambda: self.menu(looks, [
             # Translators: the colours of the window
             (T('Light'), lambda: self.lit(False), not self.dark), (T('Dark'), lambda: self.lit(True), self.dark), None] + [
             (F('{0}%', s), lambda s=s: self.resize(s), round(self.scale * 100) == s) for s in SCALES]), side='bottom')
-        item(T('Restart into Hades'), lambda: self.do('boot-next', {}), side='bottom')
+        item('restart', T('Restart into Hades'), lambda: self.do('boot-next', {}), side='bottom')
 
     def menu(self, by, items):
         c = self.c
@@ -22203,6 +22258,24 @@ def selftest_window(t):
             at += 12 + long
         good += data[:8] == b'\x89PNG\r\n\x1a\n' and seen[0] == b'IHDR' and seen[-1] == b'IEND' and b'' not in seen
     t.check(f'its {len(whole)} pictures are whole', good == len(whole))
+    # (where the line of a drawing goes, on its grid of 24, and where it does not: read off the installer for Windows)
+    on = {'install': ((12, 8), (4.88, 19.62), (19.12, 19.62), (8, 9.5)), 'tools': ((15.5, 4.5), (18, 7), (8.5, 14.5), (5, 17)),
+          'restart': ((12, 7), (12, 20.5), (6.97, 6.28), (17.03, 6.28), (4, 12.5)),
+          'globe': ((3.5, 12), (12, 12), (12, 3.5), (15.75, 12), (8.25, 12)), 'light': ((12, 4.4), (8.1, 12), (6.6, 6.6))}
+    off = {'install': ((3.9, 20.6), (12, 17), (20.1, 20.6)), 'tools': ((15.5, 7), (8.5, 17), (8.5, 10)),
+           'restart': ((9.26, 4.98), (14.74, 4.98), (12, 13)), 'globe': ((17.4, 10), (6.6, 14), (2, 12)), 'light': ((12, 12), (12, 6.7), (4, 4))}
+    bad = []
+    for name in ICONS:
+        for size in (22, 48):
+            rows = icon_rows(name, size, '#102030')
+            there = [r[3::4] for r in rows]
+            lit = lambda x, y: there[int(y * size / 24)][int(x * size / 24)]
+            if (len(rows) != size or any(len(r) != 4 * size or set(zip(r[::4], r[1::4], r[2::4])) != {(16, 32, 48)} for r in rows) or
+                    any(lit(*p) < 110 for p in on[name]) or size == 48 and any(lit(*p) for p in off[name]) or
+                    any(there[0] + there[-1]) or any(r[0] or r[-1] for r in there) or not {v for r in there for v in r} - {0, 255}):
+                bad.append(f'{name} at {size}')
+    t.check(f'the drawings of the bar at the side go where they have to, whole and with a smooth edge {bad or ""}',
+            not bad and set(on) == set(off) == set(ICONS))
     disks = _window_disks()
     t.check('a drive that looks like one of Hades is told', [looks_hades(d) for d in disks] == [False, False, False, True, False])
     odd = _window_disks()[3]
@@ -22266,6 +22339,19 @@ def selftest_window(t):
             say('    ' + x)
         t.check(f'its {len(WINDOW_STATES)} pages in all the languages, at 100 and {round(100 * w.scale)} %: {count} drawn, '
                 f'each text whole', count and not problems and not errors)
+        w.sized(100)
+        least, short = root.minsize(), []
+        root.geometry('%dx%d' % least)
+        for LANGUAGE in LANGUAGES:
+            w.show(_window_state(w, 'install'))
+            root.update()
+            items = [x for x in w.rail_items if x.winfo_ismapped() and x.winfo_height() >= x.winfo_reqheight()]
+            drawn = [x for x in w.rail_items for drawing, name in [x.inside.pack_slaves()] if drawing.cget('image') and
+                     name.cget('text') == x.known and drawing.winfo_y() + drawing.winfo_height() <= name.winfo_y()]
+            if len(items) != 5 or len(drawn) != 5:
+                short.append(f'{LANGUAGE}: {len(items)}, {len(drawn)}')
+        t.check(f'the bar at the side has its drawings, each over its name, whole in the lowest window ({least[1]}) in every language'
+                + ''.join('; ' + x for x in short), not short)
         LANGUAGE = 'en'
         w.sized(100)
         _window_keys(t, w)
