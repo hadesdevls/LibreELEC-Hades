@@ -16,7 +16,7 @@ BRAND = {
     "resources/hades.png": "icon256x256.png",
 }
 LAYOUT = re.compile(r"addon\.xml|(?:colors|xml)/[\w.-]+\.xml|playlists/[\w.-]+\.xsp|"
-                    r"media/hades/[\w.-]+\.png", re.ASCII)
+                    r"media/(?:hades/[\w.-]+|OverlaySpoiler)\.png", re.ASCII)
 LOCAL = re.compile(rb'^msgctxt "#(31[0-9]{3})"\r?$', re.MULTILINE)
 
 

@@ -348,6 +348,9 @@ def check_assets(estuary, skin, system, local):
     for name in re.findall(r"special://skin/([\w./-]+\.(?:xsp|png|jpg))", documents):
         check((skin / name).is_file(), name)
     names = set(re.findall(r"hades/([\w.-]+\.png)", documents))
+    numbered = {"ring-": 101, "stars-": 6}
+    check(set(re.findall(r"hades/([\w-]+-),\.png\]", documents)) == set(numbered), "numbered Hades artwork")
+    names |= {f"{name}{number}.png" for name, count in numbered.items() for number in range(count)}
     check(names and names == {p.name for p in (skin / "media/hades").glob("*.png")},
           "missing or unused Hades artwork")
     common = (estuary / "language/resource.language.en_gb/strings.po").read_text()
