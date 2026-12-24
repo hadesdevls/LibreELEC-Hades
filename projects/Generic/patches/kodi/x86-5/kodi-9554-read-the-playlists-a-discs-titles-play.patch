@@ -1,0 +1,1454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Wed, 7 Oct 2026 00:40:10 +0100
+Subject: [PATCH] [Bluray] Read the playlists a disc's titles play.
+
+A disc's titles are what its menu can start. Where a title is an HDMV
+movie object, index.bdmv and MovieObject.bdmv say which playlists it
+plays, so read them, following the jumps between objects and the
+registers an object sets for itself. A title of a BD-J application
+plays nothing that can be seen from here.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 46b76fb5d0fc5394a230c768d40947687b2708f0)
+
+Hades: the list of the tests of this branch.
+---
+ xbmc/filesystem/bluray/CMakeLists.txt         |   5 +
+ xbmc/filesystem/bluray/IndexParser.cpp        | 172 +++++++++
+ xbmc/filesystem/bluray/IndexParser.h          |  71 ++++
+ xbmc/filesystem/bluray/MovieObjectParser.cpp  | 271 ++++++++++++++
+ xbmc/filesystem/bluray/MovieObjectParser.h    |  62 ++++
+ xbmc/filesystem/bluray/NavigationCommand.h    | 334 ++++++++++++++++++
+ xbmc/filesystem/test/CMakeLists.txt           |   2 +
+ .../filesystem/test/TestMovieObjectParser.cpp | 230 ++++++++++++
+ .../filesystem/test/TestNavigationCommand.cpp | 202 +++++++++++
+ 9 files changed, 1349 insertions(+)
+ create mode 100644 xbmc/filesystem/bluray/IndexParser.cpp
+ create mode 100644 xbmc/filesystem/bluray/IndexParser.h
+ create mode 100644 xbmc/filesystem/bluray/MovieObjectParser.cpp
+ create mode 100644 xbmc/filesystem/bluray/MovieObjectParser.h
+ create mode 100644 xbmc/filesystem/bluray/NavigationCommand.h
+ create mode 100644 xbmc/filesystem/test/TestMovieObjectParser.cpp
+ create mode 100644 xbmc/filesystem/test/TestNavigationCommand.cpp
+
+diff --git a/xbmc/filesystem/bluray/CMakeLists.txt b/xbmc/filesystem/bluray/CMakeLists.txt
+index fc23ad409c12b792df4cf2e2445f8311ed7978dd..bfd43edf2e58992c1b24748d830f83b37f2f82ba 100644
+--- a/xbmc/filesystem/bluray/CMakeLists.txt
++++ b/xbmc/filesystem/bluray/CMakeLists.txt
+@@ -1,13 +1,18 @@
+ if(TARGET ${APP_NAME_LC}::Bluray)
+   set(SOURCES BlurayPlaylistHints.cpp
++              IndexParser.cpp
+               M2TSParser.cpp
++              MovieObjectParser.cpp
+               MPLSParser.cpp
+               ProjectParser.cpp
+               StreamParser.cpp)
+   set(HEADERS BitReader.h
+               BlurayPlaylistHints.h
++              IndexParser.h
+               M2TSParser.h
++              MovieObjectParser.h
+               MPLSParser.h
++              NavigationCommand.h
+               PlaylistStructure.h
+               ProjectParser.h
+               StreamParser.h)
+diff --git a/xbmc/filesystem/bluray/IndexParser.cpp b/xbmc/filesystem/bluray/IndexParser.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b42ab9783669d8bcc0715813b9279228ebf5b04
+--- /dev/null
++++ b/xbmc/filesystem/bluray/IndexParser.cpp
+@@ -0,0 +1,172 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "IndexParser.h"
++
++#include "BitReader.h"
++#include "URL.h"
++#include "filesystem/File.h"
++#include "utils/URIUtils.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace XFILE
++{
++namespace
++{
++constexpr std::string_view INDX_HEADER = "INDX";
++constexpr unsigned int HEADER_SIZE = 12; // magic, version and indexes start address
++constexpr unsigned int INDEXES_START_OFFSET = 8;
++
++// Each index entry is 12 bytes - 4 bytes of flags followed by an 8 byte object reference
++constexpr unsigned int INDEX_ENTRY_SIZE = 12;
++constexpr unsigned int OFFSET_ENTRY_OBJECT = 4;
++constexpr unsigned int OFFSET_HDMV_MOVIE_OBJECT = 2;
++constexpr unsigned int OFFSET_BDJ_NAME = 2;
++constexpr unsigned int BDJ_NAME_LENGTH = 5;
++
++// index.bdmv is a small table of contents - anything larger is not one
++constexpr int64_t MAX_FILE_SIZE = 64 * 1024;
++
++/*!
++ \brief Parse one 12 byte index entry.
++ \param isTitle title entries carry an access type in the flags where the first playback and top
++        menu entries have only the object type.
++ */
++IndexObjectInformation ParseIndexEntry(const std::span<const std::byte> buffer,
++                                       unsigned int offset,
++                                       bool isTitle)
++{
++  IndexObjectInformation information;
++
++  const uint8_t flags{GetByte(buffer, offset)};
++  information.objectType = static_cast<BLURAY_OBJECT_TYPE>((flags >> 6) & 0x03);
++  if (isTitle)
++    information.accessType = (flags >> 4) & 0x03;
++
++  const unsigned int object{offset + OFFSET_ENTRY_OBJECT};
++  switch (information.objectType)
++  {
++    case BLURAY_OBJECT_TYPE::HDMV:
++      information.playbackType =
++          static_cast<BLURAY_TITLE_PLAYBACK_TYPE>((GetByte(buffer, object) >> 6) & 0x03);
++      information.movieObject = GetWord(buffer, object + OFFSET_HDMV_MOVIE_OBJECT);
++      break;
++
++    case BLURAY_OBJECT_TYPE::BDJ:
++      information.playbackType =
++          static_cast<BLURAY_TITLE_PLAYBACK_TYPE>((GetByte(buffer, object) >> 6) & 0x03);
++      information.bdjObject = GetString(buffer, object + OFFSET_BDJ_NAME, BDJ_NAME_LENGTH);
++      break;
++
++    default:
++      break;
++  }
++
++  return information;
++}
++
++bool ParseIndex(const std::span<const std::byte> buffer, IndexInformation& indexInformation)
++{
++  if (buffer.size() < HEADER_SIZE || !std::equal(INDX_HEADER.begin(), INDX_HEADER.end(),
++                                                 reinterpret_cast<const char*>(buffer.data())))
++  {
++    CLog::LogF(LOGDEBUG, "Invalid index.bdmv header");
++    return false;
++  }
++
++  indexInformation.version = GetString(buffer, INDX_HEADER.size(), 4);
++
++  // The first playback and top menu entries are followed by the title count and the titles
++  unsigned int offset{GetDWord(buffer, INDEXES_START_OFFSET)};
++  offset += 4; // length of the indexes section
++
++  indexInformation.firstPlayback = ParseIndexEntry(buffer, offset, false);
++  offset += INDEX_ENTRY_SIZE;
++  indexInformation.topMenu = ParseIndexEntry(buffer, offset, false);
++  offset += INDEX_ENTRY_SIZE;
++
++  const uint16_t numberOfTitles{GetWord(buffer, offset)};
++  offset += 2;
++
++  if (buffer.size() <
++      static_cast<uint64_t>(offset) + static_cast<uint64_t>(numberOfTitles) * INDEX_ENTRY_SIZE)
++  {
++    CLog::LogF(LOGDEBUG, "Truncated index.bdmv - {} titles do not fit", numberOfTitles);
++    return false;
++  }
++
++  indexInformation.titles.reserve(numberOfTitles);
++  for (uint16_t i = 0; i < numberOfTitles; ++i, offset += INDEX_ENTRY_SIZE)
++    indexInformation.titles.emplace_back(ParseIndexEntry(buffer, offset, true));
++
++  return true;
++}
++} // namespace
++
++bool IndexInformation::HasHdmvObjects() const
++{
++  return firstPlayback.objectType == BLURAY_OBJECT_TYPE::HDMV ||
++         topMenu.objectType == BLURAY_OBJECT_TYPE::HDMV ||
++         std::ranges::any_of(titles, [](const IndexObjectInformation& title)
++                             { return title.objectType == BLURAY_OBJECT_TYPE::HDMV; });
++}
++
++bool CIndexParser::ReadIndex(const CURL& url, IndexInformation& indexInformation)
++{
++  const std::string indexFile{URIUtils::AddFileToFolder(url.GetHostName(), "BDMV", "index.bdmv")};
++
++  CFile file;
++  if (!file.Open(indexFile))
++  {
++    CLog::LogF(LOGDEBUG, "Could not open index.bdmv");
++    return false;
++  }
++
++  const int64_t size{file.GetLength()};
++  if (size < HEADER_SIZE || size > MAX_FILE_SIZE)
++  {
++    CLog::LogF(LOGDEBUG, "Invalid index.bdmv size {}", size);
++    return false;
++  }
++
++  std::vector<std::byte> buffer(static_cast<size_t>(size));
++  size_t total{0};
++  while (total < buffer.size())
++  {
++    const ssize_t read{file.Read(buffer.data() + total, buffer.size() - total)};
++    if (read <= 0)
++      break;
++    total += static_cast<size_t>(read);
++  }
++
++  if (total != buffer.size())
++  {
++    CLog::LogF(LOGDEBUG, "Could not read index.bdmv");
++    return false;
++  }
++
++  try
++  {
++    return ParseIndex(buffer, indexInformation);
++  }
++  catch (const std::exception& e)
++  {
++    CLog::LogF(LOGERROR, "index.bdmv parsing failed - error {}", e.what());
++    return false;
++  }
++}
++} // namespace XFILE
+diff --git a/xbmc/filesystem/bluray/IndexParser.h b/xbmc/filesystem/bluray/IndexParser.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac69482f777a2312a4a8c37aba53dae78fde583b
+--- /dev/null
++++ b/xbmc/filesystem/bluray/IndexParser.h
+@@ -0,0 +1,71 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++class CURL;
++
++namespace XFILE
++{
++/*! \brief Value of an HDMV object reference meaning 'no object'. */
++constexpr unsigned int MOVIE_OBJECT_NONE = 0xFFFF;
++
++/*! \brief The kind of navigation object a title in index.bdmv refers to. */
++enum class BLURAY_OBJECT_TYPE : uint8_t
++{
++  NONE = 0,
++  HDMV = 1,
++  BDJ = 2
++};
++
++/*! \brief How a title behaves when it reaches its end. */
++enum class BLURAY_TITLE_PLAYBACK_TYPE : uint8_t
++{
++  MOVIE = 0, // plays through and stops
++  INTERACTIVE = 1 // presents a menu or runs an application
++};
++
++/*!
++ \brief One entry of index.bdmv - the first playback object, the top menu object or a title.
++ */
++struct IndexObjectInformation
++{
++  BLURAY_OBJECT_TYPE objectType{BLURAY_OBJECT_TYPE::NONE};
++  BLURAY_TITLE_PLAYBACK_TYPE playbackType{BLURAY_TITLE_PLAYBACK_TYPE::MOVIE};
++  unsigned int movieObject{MOVIE_OBJECT_NONE}; // HDMV only - index into MovieObject.bdmv
++  std::string bdjObject; // BD-J only - name of the BDMV/BDJO/<name>.bdjo file
++  unsigned int accessType{0}; // titles only
++};
++
++/*!
++ \brief Parsed contents of index.bdmv.
++ This is the disc's table of contents - it names the first playback and top menu objects and maps
++ each title to the HDMV movie object or BD-J object that implements it.
++ */
++struct IndexInformation
++{
++  std::string version;
++  IndexObjectInformation firstPlayback;
++  IndexObjectInformation topMenu;
++  std::vector<IndexObjectInformation> titles; // titles[0] is title 1
++
++  /*! \brief Whether any object on the disc is HDMV, ie. whether MovieObject.bdmv is used at all. */
++  bool HasHdmvObjects() const;
++};
++
++class CIndexParser
++{
++public:
++  /*! \brief Parse the disc's BDMV/index.bdmv into indexInformation. */
++  static bool ReadIndex(const CURL& url, IndexInformation& indexInformation);
++};
++} // namespace XFILE
+diff --git a/xbmc/filesystem/bluray/MovieObjectParser.cpp b/xbmc/filesystem/bluray/MovieObjectParser.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..74bbba47c6ea505a301d5b5695441333f19e3d05
+--- /dev/null
++++ b/xbmc/filesystem/bluray/MovieObjectParser.cpp
+@@ -0,0 +1,271 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "MovieObjectParser.h"
++
++#include "IndexParser.h"
++#include "NavigationCommand.h"
++#include "URL.h"
++#include "filesystem/File.h"
++#include "utils/URIUtils.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <set>
++#include <span>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace XFILE
++{
++namespace
++{
++constexpr std::string_view MOBJ_HEADER = "MOBJ";
++constexpr unsigned int MIN_BUFFER_SIZE = 50;
++constexpr unsigned int HEADER_OFFSET = 44;
++constexpr unsigned int DATA_LENGTH_OFFSET = 40;
++constexpr unsigned int NUM_OBJECTS_OFFSET = 48;
++constexpr unsigned int INITIAL_OFFSET = 50;
++
++// MovieObject.bdmv is a small index file - anything larger is not worth reading
++constexpr int64_t MAX_FILE_SIZE = 4 * 1024 * 1024;
++
++/*! \brief Walk the movie objects, recording what each one plays and branches to. */
++bool ParseMovieObject(const std::span<const std::byte> buffer, MovieObjectInformation& information)
++{
++  if (buffer.size() < MIN_BUFFER_SIZE)
++  {
++    CLog::LogF(LOGDEBUG, "Invalid MovieObject.bdmv - too small");
++    return false;
++  }
++
++  const std::byte* const data = buffer.data();
++
++  if (!std::equal(MOBJ_HEADER.begin(), MOBJ_HEADER.end(), reinterpret_cast<const char*>(data)))
++  {
++    CLog::LogF(LOGDEBUG, "Invalid MovieObject.bdmv header");
++    return false;
++  }
++
++  // Big endian reads without a per-access bounds check - every offset used below is
++  // validated against the declared table size first.
++  const auto readWord = [data](unsigned int offset) -> uint16_t
++  {
++    return static_cast<uint16_t>(std::to_integer<uint16_t>(data[offset + 1]) |
++                                 std::to_integer<uint16_t>(data[offset]) << 8);
++  };
++  const auto readDWord = [data](unsigned int offset) -> uint32_t
++  {
++    return std::to_integer<uint32_t>(data[offset + 3]) |
++           std::to_integer<uint32_t>(data[offset + 2]) << 8 |
++           std::to_integer<uint32_t>(data[offset + 1]) << 16 |
++           std::to_integer<uint32_t>(data[offset]) << 24;
++  };
++
++  const uint32_t dataLength = readDWord(DATA_LENGTH_OFFSET);
++  const uint16_t numberOfObjects = readWord(NUM_OBJECTS_OFFSET);
++
++  if (buffer.size() < static_cast<uint64_t>(dataLength) + HEADER_OFFSET)
++  {
++    CLog::LogF(LOGDEBUG, "Invalid MovieObject.bdmv - too small");
++    return false;
++  }
++
++  const unsigned int end = HEADER_OFFSET + dataLength;
++
++  information.movieObjects.reserve(numberOfObjects);
++
++  unsigned int offset = INITIAL_OFFSET;
++  for (uint32_t object = 0; object < numberOfObjects; ++object)
++  {
++    if (offset + 4 > end)
++    {
++      CLog::LogF(LOGDEBUG, "Truncated MovieObject.bdmv - object {} is incomplete", object);
++      return false;
++    }
++
++    const uint16_t numberOfCommands = readWord(offset + 2);
++    offset += 4;
++
++    // The command block is fixed stride, so one check covers the whole inner loop
++    if (static_cast<uint64_t>(offset) +
++            static_cast<uint64_t>(numberOfCommands) * NAVIGATION_COMMAND_SIZE >
++        end)
++    {
++      CLog::LogF(LOGDEBUG, "Truncated MovieObject.bdmv - object {} is incomplete", object);
++      return false;
++    }
++
++    MovieObject movieObject;
++    movieObject.object = object;
++
++    for (uint32_t i = 0; i < numberOfCommands; ++i, offset += NAVIGATION_COMMAND_SIZE)
++    {
++      const NavigationCommand command{DecodeNavigationCommand(data + offset)};
++
++      if (command.IsJumpObject() || command.IsPlayPlaylist() || command.IsSetRegister())
++        movieObject.commands.push_back(command);
++    }
++
++    information.movieObjects.emplace_back(std::move(movieObject));
++  }
++  return true;
++}
++
++//! \brief The disc's movie objects by object number.
++using ObjectMap = std::map<unsigned int, const MovieObject*>;
++
++ObjectMap MapObjects(const MovieObjectInformation& information)
++{
++  ObjectMap byObject;
++  for (const MovieObject& movieObject : information.movieObjects)
++    byObject[movieObject.object] = &movieObject;
++  return byObject;
++}
++
++//! \brief Every playlist reachable from an object, by following the jumps from it
++void CollectPlaylists(const ObjectMap& byObject,
++                      unsigned int startObject,
++                      std::set<unsigned int>& playlists,
++                      size_t& budget)
++{
++  // What an object plays can depend on the registers it is reached with, so it is followed again
++  // with registers it has not been followed with yet. Objects call each other in cycles, and a cycle
++  // counting in a register would never end, hence the limit.
++  constexpr size_t MAX_REGISTER_STATES{16};
++  std::map<unsigned int, std::set<std::map<unsigned int, uint32_t>>> visited;
++  std::vector<std::pair<unsigned int, CRegisterFile>> pending{{startObject, {}}};
++
++  while (!pending.empty())
++  {
++    auto [object, registers] = std::move(pending.back());
++    pending.pop_back();
++    if (auto& states{visited[object]};
++        states.size() >= MAX_REGISTER_STATES || !states.insert(registers.GetValues()).second)
++      continue;
++
++    const auto it{byObject.find(object)};
++    if (it == byObject.end())
++      continue;
++
++    for (const NavigationCommand& command : it->second->commands)
++    {
++      if (budget == 0)
++        return;
++      --budget;
++
++      if (command.IsJumpObject())
++      {
++        // The object jumped to carries registers, which a crafted disc can make many of
++        if (const std::optional<uint32_t> target{registers.ResolveDestination(command)})
++        {
++          const size_t cost{1 + registers.GetValues().size()};
++          if (cost > budget)
++            return;
++          budget -= cost;
++          pending.emplace_back(*target, registers);
++        }
++        continue;
++      }
++
++      if (!command.IsPlayPlaylist())
++      {
++        registers.Apply(command);
++        continue;
++      }
++
++      if (const std::optional<uint32_t> playlist{registers.ResolveDestination(command)})
++        playlists.insert(*playlist);
++    }
++  }
++}
++
++//! \brief The playlists the disc's titles play, in the order of the titles
++void FindTitlePlaylists(MovieObjectInformation& information)
++{
++  const ObjectMap byObject{MapObjects(information)};
++
++  // Shared by all the titles, so a crafted disc can't make the work unbounded
++  size_t budget{1'000'000};
++  std::set<unsigned int> found;
++  for (const IndexObjectInformation& title : information.index.titles)
++  {
++    if (title.objectType != BLURAY_OBJECT_TYPE::HDMV || title.movieObject == MOVIE_OBJECT_NONE)
++      continue; // a BD-J title plays nothing this parser can see
++
++    std::set<unsigned int> playlists;
++    CollectPlaylists(byObject, title.movieObject, playlists, budget);
++    for (const unsigned int playlist : playlists)
++    {
++      if (found.insert(playlist).second)
++        information.titlePlaylists.emplace_back(playlist);
++    }
++  }
++}
++} // namespace
++
++bool CMovieObjectParser::GetMovieObject(const CURL& url, MovieObjectInformation& information)
++{
++  information = {};
++
++  // index.bdmv is the disc's table of contents. It says whether MovieObject.bdmv is used at all,
++  // and gives the real title numbers, which the movie objects themselves do not carry.
++  if (!CIndexParser::ReadIndex(url, information.index))
++    return false;
++  information.indexRead = true;
++
++  // A disc that navigates entirely through BD-J has nothing in MovieObject.bdmv to describe
++  if (!information.index.HasHdmvObjects())
++    return true;
++
++  const std::string movieObjectFile{
++      URIUtils::AddFileToFolder(url.GetHostName(), "BDMV", "MovieObject.bdmv")};
++
++  CFile file;
++  if (!file.Open(movieObjectFile))
++    return true;
++
++  const int64_t size{file.GetLength()};
++  if (size < MIN_BUFFER_SIZE || size > MAX_FILE_SIZE)
++  {
++    CLog::LogF(LOGDEBUG, "Invalid MovieObject.bdmv size {}", size);
++    return true;
++  }
++
++  std::vector<std::byte> buffer(static_cast<size_t>(size));
++  size_t total{0};
++  while (total < buffer.size())
++  {
++    const ssize_t read{file.Read(buffer.data() + total, buffer.size() - total)};
++    if (read <= 0)
++      break;
++    total += static_cast<size_t>(read);
++  }
++
++  if (total != buffer.size())
++  {
++    CLog::LogF(LOGDEBUG, "Could not read MovieObject.bdmv");
++    return true;
++  }
++
++  if (!ParseMovieObject(buffer, information))
++    return true;
++  information.movieObjectsRead = true;
++
++  FindTitlePlaylists(information);
++
++  return true;
++}
++
++} // namespace XFILE
+diff --git a/xbmc/filesystem/bluray/MovieObjectParser.h b/xbmc/filesystem/bluray/MovieObjectParser.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e5903102db9e43d5dd33a43948dcc5f848fc5e6
+--- /dev/null
++++ b/xbmc/filesystem/bluray/MovieObjectParser.h
+@@ -0,0 +1,62 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "IndexParser.h"
++#include "NavigationCommand.h"
++
++#include <vector>
++
++class CURL;
++
++namespace XFILE
++{
++/*! \brief One object of MovieObject.bdmv. */
++struct MovieObject
++{
++  unsigned int object{0};
++
++  //! The commands that branch, play or set a register, in the order the object runs them.
++  //! What an object plays often depends on a register another one set, so following it means
++  //! re-running the sequence with those values.
++  std::vector<NavigationCommand> commands;
++};
++
++/*!
++ \brief How a disc navigates - its table of contents and its movie objects.
++ */
++struct MovieObjectInformation
++{
++  //! Whether index.bdmv could be read. Nothing else here means anything when it could not.
++  bool indexRead{false};
++
++  //! Whether MovieObject.bdmv was read. False on a disc that navigates entirely through BD-J,
++  //! where there is nothing in it to describe.
++  bool movieObjectsRead{false};
++
++  IndexInformation index;
++  std::vector<MovieObject> movieObjects;
++
++  //! The playlists the disc's HDMV titles play, followed through the branches between objects, in
++  //! the order of the titles. A title's playlist chosen through a register set before the title
++  //! starts, by a menu say, is not found.
++  std::vector<unsigned int> titlePlaylists;
++};
++
++class CMovieObjectParser
++{
++public:
++  /*!
++   \brief Read how the disc navigates - index.bdmv, MovieObject.bdmv and the playlists its titles
++   play.
++   \return true if index.bdmv could be read, whatever it then turned out to say
++   */
++  static bool GetMovieObject(const CURL& url, MovieObjectInformation& information);
++};
++} // namespace XFILE
+diff --git a/xbmc/filesystem/bluray/NavigationCommand.h b/xbmc/filesystem/bluray/NavigationCommand.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..593fd54d43228f29a6e09fa2d628560239b76c54
+--- /dev/null
++++ b/xbmc/filesystem/bluray/NavigationCommand.h
+@@ -0,0 +1,334 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <optional>
++
++namespace XFILE
++{
++//
++// HDMV navigation command - 12 bytes:
++//
++//   byte 0:  [operandCount:3][group:2][subGroup:3]
++//   byte 1:  [immediate1:1][immediate2:1][reserved:2][branchOption:4]
++//   byte 2:  [reserved:4][compareOption:4]
++//   byte 3:  [reserved:3][setOption:5]
++//   bytes 4-7:   destination operand (big endian)
++//   bytes 8-11:  source operand (big endian)
++//
++// The nibble carrying the opcode depends on the group, so a command cannot be recognised by
++// matching its whole first word - the group has to be decoded first.
++//
++constexpr unsigned int NAVIGATION_COMMAND_SIZE = 12;
++
++enum class HDMV_GROUP : uint8_t
++{
++  BRANCH = 0,
++  COMPARE,
++  SET
++};
++
++enum class HDMV_BRANCH_SUBGROUP : uint8_t
++{
++  GOTO = 0,
++  JUMP,
++  PLAY
++};
++
++enum class HDMV_JUMP_OPTION : uint8_t
++{
++  JUMP_OBJECT = 0,
++  JUMP_TITLE,
++  CALL_OBJECT,
++  CALL_TITLE,
++  RESUME
++};
++
++enum class HDMV_PLAY_OPTION : uint8_t
++{
++  PLAY_PLAYLIST = 0,
++  PLAY_PLAYLIST_PLAYITEM,
++  PLAY_PLAYLIST_PLAYMARK,
++  TERMINATE_PLAYLIST,
++  LINK_PLAYITEM,
++  LINK_PLAYMARK
++};
++
++enum class HDMV_SET_SUBGROUP : uint8_t
++{
++  SET = 0,
++  SETSYSTEM
++};
++
++//! The operations of the SET sub-group
++enum class HDMV_SET_OPERATION : uint8_t
++{
++  MOVE = 0x01,
++  SWAP,
++  ADD,
++  SUB,
++  MUL,
++  DIV,
++  MOD,
++  RND,
++  AND,
++  OR,
++  XOR,
++  BITSET,
++  BITCLR,
++  SHL,
++  SHR
++};
++
++// An operand is either an immediate value or a register reference. A reference with the top bit set
++// is a player status register - the player's own state, which is not known here. The rest are
++// general purpose registers.
++constexpr uint32_t REGISTER_IS_PSR = 0x80000000;
++constexpr uint32_t REGISTER_NUMBER_MASK = 0x00000FFF;
++constexpr uint32_t PSR_NUMBER_MASK = 0x0000007F;
++
++constexpr bool IsPlayerStatusRegister(uint32_t operand)
++{
++  return (operand & REGISTER_IS_PSR) != 0;
++}
++
++constexpr bool IsValidRegister(uint32_t operand)
++{
++  return IsPlayerStatusRegister(operand) ? (operand & ~(REGISTER_IS_PSR | PSR_NUMBER_MASK)) == 0
++                                         : (operand & ~REGISTER_NUMBER_MASK) == 0;
++}
++
++//! The register an operand names. Only meaningful where IsValidRegister.
++constexpr unsigned int RegisterNumber(uint32_t operand)
++{
++  return operand & (IsPlayerStatusRegister(operand) ? PSR_NUMBER_MASK : REGISTER_NUMBER_MASK);
++}
++
++struct NavigationCommand
++{
++  //! How many of the two operands the command actually carries. One it does not carry is not
++  //! there to be read - the bytes it would occupy say nothing.
++  uint8_t operandCount{0};
++
++  HDMV_GROUP group{HDMV_GROUP::BRANCH};
++  uint8_t subGroup{0};
++  uint8_t option{0};
++  bool immediateDestination{false};
++  bool immediateSource{false};
++  uint32_t destination{0};
++  uint32_t source{0};
++
++  bool HasDestination() const { return operandCount > 0; }
++  bool HasSource() const { return operandCount > 1; }
++
++  bool IsPlayPlaylist() const
++  {
++    return group == HDMV_GROUP::BRANCH &&
++           subGroup == static_cast<uint8_t>(HDMV_BRANCH_SUBGROUP::PLAY) &&
++           (option == static_cast<uint8_t>(HDMV_PLAY_OPTION::PLAY_PLAYLIST) ||
++            option == static_cast<uint8_t>(HDMV_PLAY_OPTION::PLAY_PLAYLIST_PLAYITEM) ||
++            option == static_cast<uint8_t>(HDMV_PLAY_OPTION::PLAY_PLAYLIST_PLAYMARK));
++  }
++
++  /*! \brief Whether the command branches to another movie object rather than a title. */
++  bool IsJumpObject() const
++  {
++    return group == HDMV_GROUP::BRANCH &&
++           subGroup == static_cast<uint8_t>(HDMV_BRANCH_SUBGROUP::JUMP) &&
++           (option == static_cast<uint8_t>(HDMV_JUMP_OPTION::JUMP_OBJECT) ||
++            option == static_cast<uint8_t>(HDMV_JUMP_OPTION::CALL_OBJECT));
++  }
++
++  bool IsSetRegister() const
++  {
++    return group == HDMV_GROUP::SET && subGroup == static_cast<uint8_t>(HDMV_SET_SUBGROUP::SET);
++  }
++};
++
++/*! \brief Decode one 12 byte navigation command. */
++inline NavigationCommand DecodeNavigationCommand(const std::byte* command)
++{
++  const auto byte = [command](unsigned int offset)
++  { return std::to_integer<uint8_t>(command[offset]); };
++  const auto dword = [command](unsigned int offset)
++  {
++    return std::to_integer<uint32_t>(command[offset + 3]) |
++           std::to_integer<uint32_t>(command[offset + 2]) << 8 |
++           std::to_integer<uint32_t>(command[offset + 1]) << 16 |
++           std::to_integer<uint32_t>(command[offset]) << 24;
++  };
++
++  NavigationCommand decoded;
++  decoded.operandCount = (byte(0) >> 5) & 0x07;
++  decoded.group = static_cast<HDMV_GROUP>((byte(0) >> 3) & 0x03);
++  decoded.subGroup = byte(0) & 0x07;
++  decoded.immediateDestination = (byte(1) & 0x80) != 0;
++  decoded.immediateSource = (byte(1) & 0x40) != 0;
++  switch (decoded.group)
++  {
++    case HDMV_GROUP::BRANCH:
++      decoded.option = byte(1) & 0x0F;
++      break;
++    case HDMV_GROUP::COMPARE:
++      decoded.option = byte(2) & 0x0F;
++      break;
++    case HDMV_GROUP::SET:
++      decoded.option = byte(3) & 0x1F;
++      break;
++  }
++  decoded.destination = dword(4);
++  decoded.source = dword(8);
++  return decoded;
++}
++
++/*!
++ \brief The general purpose registers of one command sequence, tracked while walking it.
++
++ Playlists and titles are frequently reached indirectly - the sequence moves a number into a
++ register and then plays or jumps to the register. Following the moves resolves those, where
++ matching a single preceding instruction does not, since the value can arrive through a chain of
++ register to register moves.
++
++ This is a linear walk rather than an interpreter, so a register written on both sides of a branch
++ holds whichever value was written last. Anything not written by a plain move is left unknown, so
++ an unresolved operand is reported as such rather than guessed.
++ */
++class CRegisterFile
++{
++public:
++  //! Apply a command's effect on the registers. Anything but a SET/SET leaves them alone.
++  void Apply(const NavigationCommand& command)
++  {
++    if (!command.IsSetRegister())
++      return;
++
++    // Every operation of the sub-group takes two operands. One carrying fewer is malformed, and
++    // whatever it leaves in the destination cannot be known.
++    if (!command.HasSource())
++    {
++      Store(command.immediateDestination, command.destination, std::nullopt);
++      return;
++    }
++
++    const std::optional<uint32_t> destination{
++        Resolve(command.immediateDestination, command.destination)};
++    const std::optional<uint32_t> source{Resolve(command.immediateSource, command.source)};
++
++    // A swap writes both registers.
++    if (command.option == static_cast<uint8_t>(HDMV_SET_OPERATION::SWAP))
++    {
++      Store(command.immediateDestination, command.destination, source);
++      Store(command.immediateSource, command.source, destination);
++      return;
++    }
++
++    Store(command.immediateDestination, command.destination,
++          Evaluate(command.option, destination, source));
++  }
++
++  //! \brief The value of an operand, or nullopt when it is not known.
++  std::optional<uint32_t> Resolve(bool immediate, uint32_t operand) const
++  {
++    if (immediate)
++      return operand;
++
++    // A reference naming no register reads nothing, and a player status register holds state this
++    // is in no position to know
++    if (!IsValidRegister(operand) || IsPlayerStatusRegister(operand))
++      return std::nullopt;
++
++    // Only registers a write has been seen to make are known - the rest hold their power-on value
++    const auto it = m_values.find(RegisterNumber(operand));
++    return it != m_values.end() ? std::optional<uint32_t>{it->second} : std::nullopt;
++  }
++
++  //! \brief The command's destination operand, or nullopt where it does not carry one.
++  std::optional<uint32_t> ResolveDestination(const NavigationCommand& command) const
++  {
++    return command.HasDestination() ? Resolve(command.immediateDestination, command.destination)
++                                    : std::nullopt;
++  }
++
++  /*! \brief Every register this sequence has been seen to set to a known value. */
++  const std::map<unsigned int, uint32_t>& GetValues() const { return m_values; }
++
++private:
++  //! \brief The result of an operation, or nullopt where it cannot be known.
++  static std::optional<uint32_t> Evaluate(uint8_t option,
++                                          const std::optional<uint32_t>& destination,
++                                          const std::optional<uint32_t>& source)
++  {
++    // A move is the one operation that does not read the destination first
++    if (option == static_cast<uint8_t>(HDMV_SET_OPERATION::MOVE))
++      return source;
++
++    if (!destination || !source)
++      return std::nullopt;
++
++    const uint32_t d{*destination};
++    const uint32_t s{*source};
++    constexpr uint32_t SATURATED = 0xFFFFFFFF;
++
++    switch (static_cast<HDMV_SET_OPERATION>(option))
++    {
++      case HDMV_SET_OPERATION::ADD:
++        return static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(d) + s, SATURATED));
++      case HDMV_SET_OPERATION::SUB:
++        return d > s ? d - s : 0;
++      case HDMV_SET_OPERATION::MUL:
++        return static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(d) * s, SATURATED));
++      case HDMV_SET_OPERATION::DIV:
++        return s > 0 ? d / s : SATURATED;
++      case HDMV_SET_OPERATION::MOD:
++        return s > 0 ? d % s : SATURATED;
++      case HDMV_SET_OPERATION::AND:
++        return d & s;
++      case HDMV_SET_OPERATION::OR:
++        return d | s;
++      case HDMV_SET_OPERATION::XOR:
++        return d ^ s;
++      case HDMV_SET_OPERATION::BITSET:
++        return s < 32 ? std::optional<uint32_t>{d | (1U << s)} : std::nullopt;
++      case HDMV_SET_OPERATION::BITCLR:
++        return s < 32 ? std::optional<uint32_t>{d & ~(1U << s)} : std::nullopt;
++      case HDMV_SET_OPERATION::SHL:
++        return s < 32 ? std::optional<uint32_t>{d << s} : std::nullopt;
++      case HDMV_SET_OPERATION::SHR:
++        return s < 32 ? std::optional<uint32_t>{d >> s} : std::nullopt;
++
++      // A random number is a different one each time the disc is played, so nothing can be said
++      // about what it will be
++      case HDMV_SET_OPERATION::RND:
++      default:
++        return std::nullopt;
++    }
++  }
++
++  //! Write a register, or forget it where the value is not known. Immediates and player status
++  //! registers are not written - the player owns the latter.
++  void Store(bool immediate, uint32_t operand, std::optional<uint32_t> value)
++  {
++    if (immediate || !IsValidRegister(operand) || IsPlayerStatusRegister(operand))
++      return;
++
++    const unsigned int reg{RegisterNumber(operand)};
++    if (value)
++      m_values[reg] = *value;
++    else
++      m_values.erase(reg);
++  }
++
++  // Sparse - a command sequence touches a handful of the 4096 general purpose registers
++  std::map<unsigned int, uint32_t> m_values;
++};
++} // namespace XFILE
+diff --git a/xbmc/filesystem/test/CMakeLists.txt b/xbmc/filesystem/test/CMakeLists.txt
+index d14f107d73ea8099f9bdc240437a96ee797e839c..7c34cdc32c60f9cf47649f9dddb852d2b6c26f28 100644
+--- a/xbmc/filesystem/test/CMakeLists.txt
++++ b/xbmc/filesystem/test/CMakeLists.txt
+@@ -17,6 +17,8 @@ if(TARGET ${APP_NAME_LC}::Bluray)
+                       TestBlurayPlaylistHints.cpp
+                       TestDiscDirectoryHelperProject.cpp
+                       TestM2TSParser.cpp
++                      TestMovieObjectParser.cpp
++                      TestNavigationCommand.cpp
+                       TestProjectParser.cpp
+                       TestStreamParser.cpp)
+ endif()
+diff --git a/xbmc/filesystem/test/TestMovieObjectParser.cpp b/xbmc/filesystem/test/TestMovieObjectParser.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca713cc90abd5ec4851efa20efc6f6bacb464dc3
+--- /dev/null
++++ b/xbmc/filesystem/test/TestMovieObjectParser.cpp
+@@ -0,0 +1,230 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "URL.h"
++#include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
++#include "filesystem/bluray/MovieObjectParser.h"
++#include "utils/URIUtils.h"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace XFILE;
++
++namespace
++{
++using Bytes = std::vector<uint8_t>;
++
++void Put16(Bytes& bytes, unsigned int value)
++{
++  bytes.push_back(static_cast<uint8_t>(value >> 8));
++  bytes.push_back(static_cast<uint8_t>(value));
++}
++
++void Put32(Bytes& bytes, uint32_t value)
++{
++  for (int shift = 24; shift >= 0; shift -= 8)
++    bytes.push_back(static_cast<uint8_t>(value >> shift));
++}
++
++//! A 12 byte navigation command - the first four bytes, then the destination and source
++Bytes Command(uint8_t b0, uint8_t b1, uint8_t b3, uint32_t destination, uint32_t source = 0)
++{
++  Bytes bytes{b0, b1, 0, b3};
++  Put32(bytes, destination);
++  Put32(bytes, source);
++  return bytes;
++}
++
++Bytes PlayPlaylist(uint32_t playlist)
++{
++  return Command(0x22, 0x80, 0, playlist);
++}
++
++Bytes PlayPlaylistInRegister(uint32_t gpr)
++{
++  return Command(0x22, 0x00, 0, gpr);
++}
++
++Bytes JumpObject(uint32_t object)
++{
++  return Command(0x21, 0x80, 0, object);
++}
++
++Bytes MoveToRegister(uint32_t gpr, uint32_t value)
++{
++  return Command(0x50, 0x40, 0x01, gpr, value);
++}
++
++//! An index entry. A title of an HDMV object names the object, one of a BD-J object names its file.
++Bytes IndexEntry(bool hdmv, unsigned int object)
++{
++  Bytes bytes{static_cast<uint8_t>(hdmv ? 0x40 : 0x80), 0, 0, 0, 0, 0};
++  if (hdmv)
++    Put16(bytes, object);
++  else
++    bytes.insert(bytes.end(), {'0', '0', '0', '0', '1'});
++  bytes.resize(12);
++  return bytes;
++}
++
++void Write(const std::string& path, const Bytes& bytes)
++{
++  CFile file;
++  ASSERT_TRUE(file.OpenForWrite(path, true));
++  ASSERT_EQ(file.Write(bytes.data(), bytes.size()), static_cast<ssize_t>(bytes.size()));
++  file.Close();
++}
++
++//! A disc in special://temp whose first playback is object 4, with these titles and objects
++void WriteDisc(const std::string& disc,
++               const std::vector<Bytes>& titles,
++               const std::vector<std::vector<Bytes>>& objects)
++{
++  CDirectory::RemoveRecursive(disc);
++  ASSERT_TRUE(CDirectory::Create(disc));
++  ASSERT_TRUE(CDirectory::Create(URIUtils::AddFileToFolder(disc, "BDMV")));
++
++  Bytes index{'I', 'N', 'D', 'X', '0', '2', '0', '0'};
++  Put32(index, 16); // indexes start
++  Put32(index, 0); // extension data start
++  Put32(index, 0); // indexes length
++  for (const Bytes& entry : {IndexEntry(true, 4), IndexEntry(true, MOVIE_OBJECT_NONE)})
++    index.insert(index.end(), entry.begin(), entry.end());
++  Put16(index, static_cast<unsigned int>(titles.size()));
++  for (const Bytes& entry : titles)
++    index.insert(index.end(), entry.begin(), entry.end());
++  Write(URIUtils::AddFileToFolder(disc, "BDMV", "index.bdmv"), index);
++
++  Bytes table;
++  Put32(table, 0); // reserved
++  Put16(table, static_cast<unsigned int>(objects.size()));
++  for (const auto& commands : objects)
++  {
++    Put16(table, 0); // flags
++    Put16(table, static_cast<unsigned int>(commands.size()));
++    for (const Bytes& command : commands)
++      table.insert(table.end(), command.begin(), command.end());
++  }
++  Bytes movieObject{'M', 'O', 'B', 'J', '0', '2', '0', '0'};
++  movieObject.resize(40);
++  Put32(movieObject, static_cast<uint32_t>(table.size()));
++  movieObject.insert(movieObject.end(), table.begin(), table.end());
++  Write(URIUtils::AddFileToFolder(disc, "BDMV", "MovieObject.bdmv"), movieObject);
++}
++
++std::vector<unsigned int> GetTitlePlaylists(const std::string& disc)
++{
++  CURL url;
++  url.SetProtocol("bluray");
++  url.SetHostName(disc);
++  MovieObjectInformation information;
++  EXPECT_TRUE(CMovieObjectParser::GetMovieObject(url, information));
++  EXPECT_TRUE(information.movieObjectsRead);
++  return information.titlePlaylists;
++}
++} // namespace
++
++TEST(TestMovieObjectParser, TitlesArePlayedInTheirOrder)
++{
++  const std::string disc{CSpecialProtocol::TranslatePath("special://temp/MovieObjectParser/")};
++
++  // Title 1 plays the feature, title 2 jumps to an object that plays an extra and the feature,
++  // title 3 is BD-J and title 4 plays from a register it set itself
++  WriteDisc(disc,
++            {IndexEntry(true, 0), IndexEntry(true, 1), IndexEntry(false, 0), IndexEntry(true, 3)},
++            {{PlayPlaylist(800)},
++             {JumpObject(2)},
++             {PlayPlaylist(5), PlayPlaylist(800)},
++             {MoveToRegister(1, 7), PlayPlaylistInRegister(1)},
++             {PlayPlaylist(99)}});
++
++  EXPECT_EQ(GetTitlePlaylists(disc), (std::vector<unsigned int>{800, 5, 7}));
++  EXPECT_TRUE(CDirectory::RemoveRecursive(disc));
++}
++
++TEST(TestMovieObjectParser, AnObjectPlaysWhatEachCallerSetsItToPlay)
++{
++  const std::string disc{CSpecialProtocol::TranslatePath("special://temp/MovieObjectParser/")};
++
++  // A "play all" title has object 1 play each scene in turn from the register it set
++  WriteDisc(disc, {IndexEntry(true, 0)},
++            {{MoveToRegister(1, 5), JumpObject(1), MoveToRegister(1, 7), JumpObject(1)},
++             {PlayPlaylistInRegister(1)},
++             {},
++             {},
++             {}});
++
++  EXPECT_EQ(GetTitlePlaylists(disc), (std::vector<unsigned int>{5, 7}));
++  EXPECT_TRUE(CDirectory::RemoveRecursive(disc));
++}
++
++TEST(TestMovieObjectParser, AnObjectCountingInALoopEnds)
++{
++  const std::string disc{CSpecialProtocol::TranslatePath("special://temp/MovieObjectParser/")};
++
++  // Object 1 plays the register, adds one to it and jumps back to itself
++  WriteDisc(disc, {IndexEntry(true, 0)},
++            {{MoveToRegister(1, 1), JumpObject(1)},
++             {PlayPlaylistInRegister(1), Command(0x50, 0x40, 0x03, 1, 1), JumpObject(1)},
++             {},
++             {},
++             {}});
++
++  EXPECT_EQ(GetTitlePlaylists(disc).size(), 16u);
++  EXPECT_TRUE(CDirectory::RemoveRecursive(disc));
++}
++
++TEST(TestMovieObjectParser, ATruncatedMovieObjectIsNotRead)
++{
++  const std::string disc{CSpecialProtocol::TranslatePath("special://temp/MovieObjectParser/")};
++  WriteDisc(disc, {IndexEntry(true, 0)}, {{PlayPlaylist(800)}});
++
++  // The table now declares a command the file does not hold
++  const std::string file{URIUtils::AddFileToFolder(disc, "BDMV", "MovieObject.bdmv")};
++  Bytes bytes;
++  ASSERT_GT(CFile().LoadFile(file, bytes), 0);
++  bytes.resize(bytes.size() - NAVIGATION_COMMAND_SIZE);
++  Write(file, bytes);
++
++  CURL url;
++  url.SetProtocol("bluray");
++  url.SetHostName(disc);
++  MovieObjectInformation information;
++  EXPECT_TRUE(CMovieObjectParser::GetMovieObject(url, information));
++  EXPECT_TRUE(information.indexRead);
++  EXPECT_FALSE(information.movieObjectsRead);
++  EXPECT_TRUE(information.titlePlaylists.empty());
++  EXPECT_TRUE(CDirectory::RemoveRecursive(disc));
++}
++
++TEST(TestMovieObjectParser, ATruncatedIndexIsNotRead)
++{
++  const std::string disc{CSpecialProtocol::TranslatePath("special://temp/MovieObjectParser/")};
++  WriteDisc(disc, {IndexEntry(true, 0)}, {{PlayPlaylist(800)}});
++
++  // The last title's entry is cut short
++  const std::string file{URIUtils::AddFileToFolder(disc, "BDMV", "index.bdmv")};
++  Bytes bytes;
++  ASSERT_GT(CFile().LoadFile(file, bytes), 0);
++  bytes.resize(bytes.size() - 6);
++  Write(file, bytes);
++
++  CURL url;
++  url.SetProtocol("bluray");
++  url.SetHostName(disc);
++  MovieObjectInformation information;
++  EXPECT_FALSE(CMovieObjectParser::GetMovieObject(url, information));
++  EXPECT_FALSE(information.indexRead);
++  EXPECT_TRUE(CDirectory::RemoveRecursive(disc));
++}
+diff --git a/xbmc/filesystem/test/TestNavigationCommand.cpp b/xbmc/filesystem/test/TestNavigationCommand.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b12d0ff220dd462ed494e002d3623d25d299f9b2
+--- /dev/null
++++ b/xbmc/filesystem/test/TestNavigationCommand.cpp
+@@ -0,0 +1,202 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "filesystem/bluray/NavigationCommand.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++
++#include <gtest/gtest.h>
++
++using namespace XFILE;
++
++namespace
++{
++// The 12 bytes of a navigation command, as MovieObject.bdmv stores them. The layout follows
++// libbluray's mobj_parse_cmd.
++std::array<std::byte, NAVIGATION_COMMAND_SIZE> MakeCommand(unsigned int operandCount,
++                                                           HDMV_GROUP group,
++                                                           uint8_t subGroup,
++                                                           uint8_t option,
++                                                           bool immediateDestination,
++                                                           bool immediateSource,
++                                                           uint32_t destination,
++                                                           uint32_t source)
++{
++  std::array<std::byte, NAVIGATION_COMMAND_SIZE> command{};
++  const auto set{[&command](unsigned int index, unsigned int value)
++                 { command[index] = static_cast<std::byte>(value); }};
++
++  set(0, (operandCount & 0x07) << 5 | (static_cast<unsigned int>(group) & 0x03) << 3 |
++             (subGroup & 0x07));
++  set(1, (immediateDestination ? 0x80 : 0) | (immediateSource ? 0x40 : 0) |
++             (group == HDMV_GROUP::BRANCH ? option & 0x0F : 0));
++  set(2, group == HDMV_GROUP::COMPARE ? option & 0x0F : 0);
++  set(3, group == HDMV_GROUP::SET ? option & 0x1F : 0);
++  for (unsigned int i = 0; i < 4; ++i)
++  {
++    set(4 + i, (destination >> (24 - 8 * i)) & 0xFF);
++    set(8 + i, (source >> (24 - 8 * i)) & 0xFF);
++  }
++  return command;
++}
++
++NavigationCommand SetCommand(HDMV_SET_OPERATION operation,
++                             uint32_t destination,
++                             uint32_t source,
++                             bool immediateSource = true,
++                             unsigned int operandCount = 2)
++{
++  const auto bytes{
++      MakeCommand(operandCount, HDMV_GROUP::SET, static_cast<uint8_t>(HDMV_SET_SUBGROUP::SET),
++                  static_cast<uint8_t>(operation), false, immediateSource, destination, source)};
++  return DecodeNavigationCommand(bytes.data());
++}
++
++//! The value left in general purpose register 0 after moving seed into it and then operating
++std::optional<uint32_t> Operate(HDMV_SET_OPERATION operation, uint32_t seed, uint32_t operand)
++{
++  CRegisterFile registers;
++  registers.Apply(SetCommand(HDMV_SET_OPERATION::MOVE, 0, seed));
++  registers.Apply(SetCommand(operation, 0, operand));
++  return registers.Resolve(false, 0);
++}
++} // namespace
++
++TEST(TestNavigationCommand, Decode_FieldsFollowTheBitLayout)
++{
++  const auto bytes{MakeCommand(
++      2, HDMV_GROUP::BRANCH, static_cast<uint8_t>(HDMV_BRANCH_SUBGROUP::PLAY),
++      static_cast<uint8_t>(HDMV_PLAY_OPTION::PLAY_PLAYLIST), true, false, 0x12345678, 0x9ABCDEF0)};
++  const NavigationCommand command{DecodeNavigationCommand(bytes.data())};
++
++  EXPECT_EQ(command.operandCount, 2);
++  EXPECT_EQ(command.group, HDMV_GROUP::BRANCH);
++  EXPECT_EQ(command.subGroup, static_cast<uint8_t>(HDMV_BRANCH_SUBGROUP::PLAY));
++  EXPECT_TRUE(command.immediateDestination);
++  EXPECT_FALSE(command.immediateSource);
++  EXPECT_EQ(command.destination, 0x12345678u);
++  EXPECT_EQ(command.source, 0x9ABCDEF0u);
++  EXPECT_TRUE(command.IsPlayPlaylist());
++}
++
++TEST(TestNavigationCommand, Decode_OptionComesFromTheGroupsOwnByte)
++{
++  // The opcode does not live in the same nibble for every group
++  const auto set{MakeCommand(2, HDMV_GROUP::SET, static_cast<uint8_t>(HDMV_SET_SUBGROUP::SET),
++                             static_cast<uint8_t>(HDMV_SET_OPERATION::ADD), false, true, 0, 1)};
++  EXPECT_EQ(DecodeNavigationCommand(set.data()).option,
++            static_cast<uint8_t>(HDMV_SET_OPERATION::ADD));
++
++  const auto compare{MakeCommand(2, HDMV_GROUP::COMPARE, 0, 0x05, false, true, 0, 1)};
++  EXPECT_EQ(DecodeNavigationCommand(compare.data()).option, 0x05);
++}
++
++TEST(TestNavigationCommand, Registers_OnlyValidReferencesNameARegister)
++{
++  EXPECT_TRUE(IsValidRegister(0x00000FFF)); // the highest general purpose register
++  EXPECT_FALSE(IsValidRegister(0x00001000)); // a bit outside the mask names no register
++  EXPECT_TRUE(IsValidRegister(0x8000007F)); // the highest player status register
++  EXPECT_FALSE(IsValidRegister(0x80000080));
++
++  EXPECT_FALSE(IsPlayerStatusRegister(0x0000000F));
++  EXPECT_TRUE(IsPlayerStatusRegister(0x8000000F));
++  EXPECT_EQ(RegisterNumber(0x8000000F), 0x0Fu);
++}
++
++TEST(TestNavigationCommand, Resolve_ImmediateAndUnwrittenRegisters)
++{
++  const CRegisterFile registers;
++  EXPECT_EQ(registers.Resolve(true, 42), 42u); // an immediate is its own value
++  EXPECT_FALSE(registers.Resolve(false, 7)); // never written, so its value is unknown
++  EXPECT_FALSE(registers.Resolve(false, 0x80000004)); // the player owns its own state
++  EXPECT_FALSE(registers.Resolve(false, 0x00001000)); // names no register
++}
++
++TEST(TestNavigationCommand, Resolve_DestinationHonoursTheOperandCount)
++{
++  CRegisterFile registers;
++  registers.Apply(SetCommand(HDMV_SET_OPERATION::MOVE, 0, 900));
++
++  // Carrying no operands, the bytes a destination would occupy say nothing
++  const auto none{
++      MakeCommand(0, HDMV_GROUP::BRANCH, static_cast<uint8_t>(HDMV_BRANCH_SUBGROUP::PLAY),
++                  static_cast<uint8_t>(HDMV_PLAY_OPTION::PLAY_PLAYLIST), false, false, 0, 0)};
++  EXPECT_FALSE(registers.ResolveDestination(DecodeNavigationCommand(none.data())));
++
++  const auto one{
++      MakeCommand(1, HDMV_GROUP::BRANCH, static_cast<uint8_t>(HDMV_BRANCH_SUBGROUP::PLAY),
++                  static_cast<uint8_t>(HDMV_PLAY_OPTION::PLAY_PLAYLIST), false, false, 0, 0)};
++  EXPECT_EQ(registers.ResolveDestination(DecodeNavigationCommand(one.data())), 900u);
++}
++
++TEST(TestNavigationCommand, Apply_Move)
++{
++  CRegisterFile registers;
++  registers.Apply(SetCommand(HDMV_SET_OPERATION::MOVE, 3, 800));
++  EXPECT_EQ(registers.Resolve(false, 3), 800u);
++}
++
++TEST(TestNavigationCommand, Apply_SwapWritesBothRegisters)
++{
++  CRegisterFile registers;
++  registers.Apply(SetCommand(HDMV_SET_OPERATION::MOVE, 1, 100));
++  registers.Apply(SetCommand(HDMV_SET_OPERATION::MOVE, 2, 200));
++
++  // Register to register, so the source is not an immediate
++  registers.Apply(SetCommand(HDMV_SET_OPERATION::SWAP, 1, 2, false));
++
++  EXPECT_EQ(registers.Resolve(false, 1), 200u);
++  EXPECT_EQ(registers.Resolve(false, 2), 100u); // must not keep what it held before the swap
++}
++
++TEST(TestNavigationCommand, Apply_ArithmeticFollowsLibbluray)
++{
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::ADD, 10, 5), 15u);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::ADD, 0xFFFFFFFF, 1), 0xFFFFFFFFu); // saturates
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::SUB, 10, 5), 5u);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::SUB, 5, 10), 0u); // clamps rather than wrapping
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::MUL, 0x10000, 0x10000), 0xFFFFFFFFu); // saturates
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::DIV, 10, 3), 3u);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::DIV, 10, 0), 0xFFFFFFFFu); // libbluray's answer
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::MOD, 10, 3), 1u);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::MOD, 10, 0), 0xFFFFFFFFu);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::AND, 0xF0, 0x3C), 0x30u);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::OR, 0xF0, 0x0F), 0xFFu);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::XOR, 0xFF, 0x0F), 0xF0u);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::BITSET, 0, 4), 0x10u);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::BITCLR, 0xFF, 4), 0xEFu);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::SHL, 1, 4), 0x10u);
++  EXPECT_EQ(Operate(HDMV_SET_OPERATION::SHR, 0x10, 4), 1u);
++}
++
++TEST(TestNavigationCommand, Apply_UnknowableResultsAreForgotten)
++{
++  // A random number differs every time the disc is played
++  EXPECT_FALSE(Operate(HDMV_SET_OPERATION::RND, 10, 5));
++
++  // A shift wider than the register has no defined answer
++  EXPECT_FALSE(Operate(HDMV_SET_OPERATION::SHL, 1, 32));
++
++  // Operating on a register that was never written cannot give a known result, and must not leave
++  // the earlier value in place
++  CRegisterFile registers;
++  registers.Apply(SetCommand(HDMV_SET_OPERATION::MOVE, 0, 50));
++  registers.Apply(SetCommand(HDMV_SET_OPERATION::ADD, 0, 9, false)); // register 9, never written
++  EXPECT_FALSE(registers.Resolve(false, 0));
++}
++
++TEST(TestNavigationCommand, Apply_PlayerStatusRegistersAreNotWritten)
++{
++  CRegisterFile registers;
++  registers.Apply(SetCommand(HDMV_SET_OPERATION::MOVE, 0x80000004, 7));
++  EXPECT_FALSE(registers.Resolve(false, 0x80000004));
++  EXPECT_TRUE(registers.GetValues().empty());
++}
