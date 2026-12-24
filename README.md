@@ -34,7 +34,7 @@ LibreELEC Hades is a build of [LibreELEC](https://libreelec.tv) for 64-bit PCs. 
 
 ## What it does
 
-LibreELEC Hades keeps everything LibreELEC does and adds what a home cinema asks of a PC. This is an overview; **[Extras of Hades](docs/features.md) explains every feature, one by one, with the setting that controls it.**
+This is an overview; **[Extras of Hades](docs/features.md) explains every feature, one by one, with the setting that controls it.**
 
 ### Dolby Vision
 
@@ -65,6 +65,7 @@ LibreELEC Hades keeps everything LibreELEC does and adds what a home cinema asks
 - **Dolby TrueHD and Dolby Digital Plus with Atmos, and DTS-HD, passed to your receiver untouched,** and kept through a pause and a seek.
 - **A plan of your speakers** in the player information: which ones get sound, and what your receiver declares.
 - **Passthrough, proposed:** LibreELEC Hades asks once whether to play test chimes in the formats that your receiver declares, and switches on only those you hear.
+- **An equalizer, room correction and the settings of each speaker** for the sound that the PC decodes, from the files of REW, AutoEq, Peace or Equalizer APO.
 - **Bluetooth headphones and speakers in aptX, aptX HD or LDAC.**
 - **Surround on a TV that takes only stereo PCM,** encoded to Dolby Digital Plus 5.1 where the TV takes Dolby Digital.
 
@@ -80,6 +81,11 @@ LibreELEC Hades keeps everything LibreELEC does and adds what a home cinema asks
 - **The picture-in-picture commentary of a Blu-ray:** its window over the film, its sound with the film's, and its subtitles (off until you turn it on).
 - **Streams:** a network that stops for a while no longer ends the film; the settings of a film (its tracks, delays and zoom) come back when it plays from another source; and the variety of a language that you prefer plays first (Spanish of Spain or of Latin America, and the same for Portuguese, French and Chinese).
 
+### The menus, and a remote in your browser
+
+- **Two looks:** Kodi's Estuary, and Hades, with rounded cards, a home screen led by the artwork of what is selected, folders of your add-ons on Home and one search for several of them. The first start shows both and asks.
+- **Hades in your browser:** a phone, a tablet or a computer of your home as the remote, with nothing to install: what plays, the library, the picture and the sound adjusted with the film in front of you, and the state of the PC. Off until you turn it on.
+
 ### A home cinema
 
 - **A projector on your network** (JVC, Sony or Epson): its lens memory follows the shape of the picture, its picture mode follows the kind of signal, and the player controls stay inside the picture of a scope film.
@@ -90,7 +96,7 @@ LibreELEC Hades keeps everything LibreELEC does and adds what a home cinema asks
 - **Sealed while it runs:** until a restart, nothing on the system, root and add-ons included, can change how the computer starts, the system disk or the firmware of its devices.
 - **Installers for Windows and for Linux** that list only the drives they may write, ask you to type a confirmation, and read back what they wrote. Secure Boot if you want it.
 - **Windows keeps its clock:** LibreELEC Hades never writes the clock of the PC.
-- **Kodi starts on the TV,** on a PC with several graphics chips or a laptop.
+- **Kodi starts on the TV,** on a PC with several graphics chips or a laptop, and the picture can move from the power menu to another display on the same graphics card.
 
 ### Easy to set up and to check
 
@@ -117,7 +123,7 @@ LibreELEC Hades keeps everything LibreELEC does and adds what a home cinema asks
 
 Download from the [releases](https://github.com/hadesdevls/LibreELEC-Hades/releases/latest) the image (`LibreELEC-Hades-...img.gz`) with `SHA256SUMS` and `SHA256SUMS.sig`, and an installer: with them the installer checks that the image is the one I published.
 
-1. **Write the image to a USB drive.** On Windows, run `LibreELEC-Hades-Installer.exe`; on Linux, `sudo python3 LibreELEC-Hades-Installer.py write` and the image. Each lists only the drives that it may write, asks you to type a confirmation before it touches anything, and reads back what it wrote. The drive is erased.
+1. **Write the image to a USB drive.** On Windows, run `LibreELEC-Hades-Installer.exe`; on Linux, `python3 LibreELEC-Hades-Installer.py`. Both open a window; on Linux without one, a menu in the terminal. Each lists only the drives that it may write, asks you to type a confirmation before it touches anything, and reads back what it wrote. The drive is erased.
 2. **Start the PC from the drive.** Restart the PC, open its boot menu (F8, F11, F12 or Esc on most PCs) and choose the USB drive.
 3. **Choose "Run"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
 4. **Answer the first-run wizard:** the language, the network and the services, and *Your display*, which says what LibreELEC Hades found and asks only whether it is a projector and whether you want HDR videos as HDR or SDR.
@@ -138,7 +144,7 @@ LibreELEC Hades tells you when a new version is out ("New version: Settings > Li
 
 ## Safety and defaults
 
-LibreELEC is made for a box that does nothing else; a PC that also holds your other disks and your Windows needs more care. LibreELEC Hades removes nothing of LibreELEC, but it starts with safe values for what is unsafe by default, and each one can be turned back on: the internal disks are hidden when it runs from USB, file sharing is off until you turn it on and then has a password (without one, only the media shares open), SSH takes only keys while root has the default password, and updates come only from LibreELEC Hades, signed. Since 2.0 the system is sealed while it runs: until a restart, nothing on it can change how the computer starts, the system disk or the firmware of its devices, and what lowers the protection waits at the next start for a person at the computer. [Security and defaults](docs/security-and-defaults.md) lists each default with its reason; [SECURITY.md](SECURITY.md) says how to report a security problem.
+LibreELEC is made for a box that does nothing else; a PC that also holds your other disks and your Windows needs more care. LibreELEC Hades removes nothing of LibreELEC, but it starts with safe values for what is unsafe by default, and each one can be turned back on: the internal disks are hidden when it runs from USB, file sharing is off until you turn it on and then has a password (without one, only the media shares open), SSH takes only keys while root has the default password, and updates come only from LibreELEC Hades, signed. Since 2.0 the system is sealed while it runs: until a restart, nothing on it can change how the computer starts, the system disk or the firmware of its devices, and what lowers the protection waits at the next start for a person at the computer. Since 3.0 the system file is also checked as it is read, and you can still change it or use a build of your own. [Security and defaults](docs/security-and-defaults.md) lists each default with its reason; [SECURITY.md](SECURITY.md) says how to report a security problem.
 
 ## Known limits
 
@@ -172,7 +178,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 - [Building from source](docs/building.md).
 - [Changelog](CHANGELOG.md), [Credits](CREDITS.md), [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
-Hades 2.0.1 uses LibreELEC `master` through d372c9bebd6b (13.0 in development), Kodi 22 (`Piers` through c482bfbaa174) and Linux 7.4-rc7 (a release candidate). It includes FFmpeg 9.1 through c04ebf51dcbb, Mesa 26.3.2, libplacebo through 56c9a572529f and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
+Hades 3.0 uses LibreELEC `master` through 6175c11 (13.0 in development), Kodi 22 (`Piers` through c045261a53b2) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, Mesa 26.3.2, libplacebo through aaafef9d3f42 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
 
 ## Why the screen says "LibreELEC Hades"
 
@@ -187,7 +193,7 @@ LibreELEC Hades is built on LibreELEC and Kodi, and on the work of many people. 
 - **CroqueMr's Dolby Vision fork of LibreELEC, and its contributors** ([CroqueMr/libreelec-CB1](https://github.com/CroqueMr/libreelec-CB1)), where Dolby Vision on a PC began and where this work started: its Dolby Vision module for Kodi, from which the Dolby Vision output of LibreELEC Hades grew, its Dolby Vision output for Intel graphics, its changes to FFmpeg and libplacebo, and the ideas of several features.
 - **Dom Cobley (popcornmix)** and **cinemaONE**, for the decoding of 3D Blu-ray video and 3D over HDMI on AMD graphics.
 - **quietvoid** ([dovi_tool](https://github.com/quietvoid/dovi_tool) and [hdr10plus_tool](https://github.com/quietvoid/hdr10plus_tool)), the references for the Dolby Vision and HDR10+ metadata, and **CoreELEC**, read for the layouts of the HDMI packets.
-- **YBLOD and big-fella**, **Felix Oghină**, **harment**, **Rudi Heitbaum**, **Daniil Gentili**, **Stephan Sundermann**, **78andyp**, and **pannal, avdvplus, SamuriHL, matthane, primez, v-lix and Portisch** of the CoreELEC builds, for code, findings and ideas; **CorentinB, ashlar, fandangos, ht2tweak, mephis, zhang1yun1, Bald PI, LIANG 945** and others for ideas and findings.
+- **YBLOD and big-fella**, **Felix Oghină**, **harment**, **Rudi Heitbaum**, **Daniil Gentili**, **Stephan Sundermann**, **78andyp**, **Mykyta Bozhenko**, **Francesco Noacco**, and **pannal, avdvplus, SamuriHL, matthane, primez, v-lix and Portisch** of the CoreELEC builds, for code, findings and ideas; **CorentinB, ashlar, fandangos, ht2tweak, mephis, zhang1yun1, zombie10k, Bald PI, LIANG 945** and others for ideas and findings.
 - **Bin Jin, igv, Alexkral and TianZerL**, whose upscalers are shipped unchanged, and **João Chrisóstomo**, whose ArtCNN is shipped laid out again for OpenGL ES, with the same network and weights.
 - **Daniel Pirch**, whose libfvad finds the speech that subtitles are matched to.
 - **Everyone who tried LibreELEC Hades and said what they saw**: their results are in [What has been tested](docs/tested.md).
@@ -197,7 +203,7 @@ LibreELEC Hades is built on LibreELEC and Kodi, and on the work of many people. 
 - LibreELEC's build system is under the GNU General Public License, version 2; each patch has the license of the program it changes. Kodi is GPL-2.0-or-later, and so is the code that this build adds to it. As LibreELEC builds it, Kodi is linked with the Samba client (GPL-3.0-or-later), FFmpeg built under version 3 of the GPL and OpenSSL (Apache-2.0), so the Kodi built here is distributed under GPL-3.0-or-later. The upscalers are LGPL-3.0-or-later (RAVU, FSRCNNX), GPL-3.0 (AiUpscale) and MIT (ArtCNN, ACNet), with their license texts beside them.
 - The NVIDIA user-space libraries and firmware, and the closed core of the kernel module of driver 580, are proprietary and come under the NVIDIA Driver License Agreement. Some firmware files for other hardware have their own licenses.
 - The complete source of a build is this repository at the commit named in `BUILD_ID` in `/etc/os-release` of the running system, plus the source archives that its recipes name. [NOTICE.md](NOTICE.md) has the license of each part, the trademarks and how to obtain the source, and LibreELEC's own README is kept as [README.LibreELEC.md](README.LibreELEC.md).
-- [hadesdevls/xbmc, branch `hades-2.0.1`](https://github.com/hadesdevls/xbmc/tree/hades-2.0.1) contains the Kodi changes, with one commit per change and the reason for it.
+- [hadesdevls/xbmc, branch `hades-3.0`](https://github.com/hadesdevls/xbmc/tree/hades-3.0) contains the Kodi changes, with one commit per change and the reason for it.
 
 There is no warranty of any kind. You use this at your own risk.
 
