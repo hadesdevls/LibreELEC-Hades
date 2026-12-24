@@ -20,6 +20,8 @@ LibreELEC Hades is running and the interface (Kodi) has stopped three times in a
 4. **If the clean start works,** something that you installed or set is what stops the interface. In that start, open *Settings > LibreELEC > System > Seal > Things that start by themselves*, turn off what you added last and restart. Or put back a copy of your settings from before the problem.
 5. **If the clean start does not work either,** try another HDMI socket and another cable, and take out the USB devices that you do not need to start. Then [report it](#reporting-it): this one is for LibreELEC Hades to solve, not for you.
 
+**From a phone.** A phone that you let in before ([Hades in your browser](features.md#hades-in-your-browser)) works also now: *Now > The TV shows nothing* says what happens, starts the interface or the PC again, and saves a report in the phone.
+
 To ask for a clean start without waiting for the question, put the drive in another computer and make an empty folder named `clean-start` on the partition `LIBREELEC`. More in [A clean start](security-and-defaults.md#a-clean-start).
 
 ## LibreELEC Hades stopped before it started

@@ -125,7 +125,7 @@ Download from the [releases](https://github.com/hadesdevls/LibreELEC-Hades/relea
 
 1. **Write the image to a USB drive.** On Windows, run `LibreELEC-Hades-Installer.exe`; on Linux, `python3 LibreELEC-Hades-Installer.py`. Both open a window; on Linux without one, a menu in the terminal. Each lists only the drives that it may write, asks you to type a confirmation before it touches anything, and reads back what it wrote. The drive is erased.
 2. **Start the PC from the drive.** Restart the PC, open its boot menu (F8, F11, F12 or Esc on most PCs) and choose the USB drive.
-3. **Choose "Run"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
+3. **Choose "Start LibreELEC Hades"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
 4. **Answer the first-run wizard:** the language, the network and the services, and *Your display*, which says what LibreELEC Hades found and asks only whether it is a projector and whether you want HDR videos as HDR or SDR.
 
 [Installing](docs/install.md) has the rest: Secure Boot, the installer for Linux, a disk inside the PC, a PC for LibreELEC Hades alone, and going between Windows and LibreELEC Hades.
@@ -157,7 +157,7 @@ Report problems with LibreELEC Hades in the [issues](https://github.com/hadesdev
 - the build (*Settings > System information*);
 - the graphics, the TV model and how they are connected;
 - what you played and what you saw;
-- a diagnostic report: *Settings > LibreELEC > System > Submit Log > Create a diagnostic report* makes one file and can copy it to a USB drive. Look through it first: it is filtered, but it is yours to check. If Kodi does not start at all, write the drive with the diagnostics on ([diagnostics](docs/diagnostics.md)).
+- a diagnostic report: *Settings > LibreELEC > System > Submit Log > Create a diagnostic report* makes one file and can copy it to a USB drive. Look through it first: it is filtered, but it is yours to check. If Kodi does not start at all, the diagnostics turn on by themselves at the third try, and [this page](docs/screens.md) says how to take them out.
 
 If the same problem happens with an official LibreELEC image, it belongs to LibreELEC or Kodi and can be reported there. To share what you see or ask how others set up their hardware, the [thread of LibreELEC Hades](https://forum.libreelec.tv/thread/30682-x86-64-hadesdevls-builds-libreelec-hades-native-dolby-vision-hdr10-and-3d/) on the LibreELEC forum is the place. A security problem goes by email, not in an issue: see [SECURITY.md](SECURITY.md).
 
@@ -171,6 +171,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 - [Security and defaults](docs/security-and-defaults.md): the seal, and each default that differs from LibreELEC, with its reason.
 - [How updates are kept safe](docs/updates.md).
 - [How it works](docs/how-it-works.md): the path of a video to the TV, plainly first and in technical detail further down.
+- [Help with what the screen says](docs/screens.md): the screens before the interface, and what to do at each.
 - [Diagnostics and logs](docs/diagnostics.md): how to get them, and what to look for.
 - [Bluetooth](docs/bluetooth.md): disconnections, a device used in Windows and in LibreELEC Hades, and the codecs.
 - [For skins](docs/skins.md): what LibreELEC Hades publishes for skins and add-ons.

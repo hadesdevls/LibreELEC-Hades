@@ -818,9 +818,11 @@ Hades is made for a PC that also holds your other disks and your Windows. The in
 
 ### Boot menu
 
-**What it does.** Four entries (Run, Run with the internal disks read-only, Live, Installer), a wait of 5 seconds by default (10, 5, 3 or 1, in *Settings > LibreELEC > System > Boot menu*, kept by every update), and no second menu after an update. Run and Live keep each device to its own memory where the PC has an IOMMU.
+**What it does.** Four entries (start, start and see the disks of the PC, try without saving anything, install on a disk), a wait of 5 seconds by default (10, 5, 3 or 1, in *Settings > LibreELEC > System > Boot menu*, kept by every update), and no second menu after an update. The first and the third keep each device to its own memory where the PC has an IOMMU.
 
-Since 1.1, on a UEFI PC, the picture of the start (the eclipse over the name, on black) stays on the screen from the moment an entry starts until Kodi shows its interface, with no black box, cursor or line of text, on every display at its own size, also where the NVIDIA driver loads after the start; the line of the version shows only with an error. If Kodi stops three times in a row, every display shows a card that says so, with what to do and the version.
+Since 1.1, on a UEFI PC, the picture of the start (the eclipse over the name, on black) stays on the screen from the moment an entry starts until Kodi shows its interface, with no black box, cursor or line of text, on every display at its own size, also where the NVIDIA driver loads after the start; the line of the version shows only with an error. If Kodi stops three times in a row, every display says so, with what to do and the version.
+
+Since 3.0 everything that comes before the interface has the look of the rest: the boot menu, an update and how far it is, the first start of a drive, the factory settings, a backup put back, the questions at the PC and the notices. They are in the language that you chose, and in English before that. Where a screen may leave you without a next step, it has a code for your phone that leads to [the steps, one by one](screens.md). With several displays, the one that the interface takes says so, and the others name it, where that is known beforehand. No start is longer for it, and where a screen cannot be drawn there is the text of before.
 
 ![The boot menu of LibreELEC Hades](images/boot-menu.png)
 

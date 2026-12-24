@@ -81,23 +81,25 @@ A drive made so starts with Secure Boot turned off. For Secure Boot, use the ins
 ## The first start
 
 1. **Start the PC from the drive.** Restart the PC, open its boot menu (F8, F11, F12 or Esc on most PCs) and choose the drive.
-2. **Choose "Run"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
+2. **Choose "Start LibreELEC Hades"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
 3. **Answer the first-run wizard** (only what you did not [leave ready](#leave-it-ready)): language, the name of the system, the network and the services. If you want to copy files to the system over the network, turn Samba on here; the wizard then shows the address, the user and the password that you need. SSH is a separate switch.
 4. **Tell LibreELEC Hades about your display.** *Your display* says what it found (the display, what it takes, a sound bar or receiver in between, the TV remote over HDMI-CEC) and asks only whether it is a projector (and how bright) and whether you want HDR videos as HDR or SDR. Going on without an answer changes nothing.
 
 **If the TV shows nothing,** your phone can say why, and ask for a picture that any TV shows. Open the installer on a computer, choose the drive in *Tools*, then *The TV shows nothing*, and read its code with the camera of the phone ([how](diagnostics.md#a-key-for-a-phone-that-was-never-let-in), since 3.0).
 
 <p align="center">
-  <img alt="The boot menu of LibreELEC Hades: the eclipse on the right, and four entries with a line each: Run (recommended), Run (internal disks read-only), Live and Installer, with the wait of 5 seconds below them" src="images/boot-menu.png" width="760">
+  <img alt="The boot menu of LibreELEC Hades: the eclipse on the right, and four entries with a line each: Start LibreELEC Hades, Start and see the disks of the PC, Try without saving anything and Install on a disk, with the ring that counts the wait of 5 seconds" src="images/boot-menu.png" width="760">
   <br><sub>The boot menu on a UEFI PC (a capture of the real menu in a virtual machine).</sub>
 </p>
 
 | Entry | What it does |
 | --- | --- |
-| Run (recommended) | The normal start. The PC's internal disks stay hidden, and each device reaches only its own memory. |
-| Run (internal disks read-only) | Shows the internal disks, mounted read-only, and starts devices as LibreELEC does. Since 2.0 it needs a yes at the computer. |
-| Live | Settings and add-ons stay in memory only and are gone at power off. |
-| Installer | Installs LibreELEC Hades on a disk that you choose, erasing it, or, since 3.0, in the free space of a disk that has [another Linux](#beside-another-linux-on-one-disk). It asks twice first, it is never the entry that starts by itself, and since 2.0 it needs a yes at the computer. |
+| Start LibreELEC Hades | The normal start. The PC's internal disks stay hidden, and each device reaches only its own memory. |
+| Start and see the disks of the PC | Shows the internal disks, mounted read-only, and starts devices as LibreELEC does. Since 2.0 it needs a yes at the computer. |
+| Try without saving anything | Settings and add-ons stay in memory only and are gone at power off. |
+| Install on a disk | Installs LibreELEC Hades on a disk that you choose, erasing it, or, since 3.0, in the free space of a disk that has [another Linux](#beside-another-linux-on-one-disk). It asks twice first, it is never the entry that starts by itself, and since 2.0 it needs a yes at the computer. |
+
+The menu is in English until you choose another language in LibreELEC Hades; from the next start it is in yours. An arrow stops the count. Where the menus are written as plain text ([*Boot menus as plain text*](settings.md)), and up to 2.0, the entries are called *Run*, *Run (internal disks read-only)*, *Live* and *Installer*, in the same order. If a screen of the start shows a code for your phone, it leads to [Help with what the screen says](screens.md).
 
 ## A PC for LibreELEC Hades alone
 

@@ -16,6 +16,7 @@ If you try Hades, please say what you see in the [forum](https://forum.libreelec
 Each of these was checked on the host, with the code that the image runs, or in a virtual machine. What is missing is a real display, receiver, phone or drive. More of 3.0 is under [Not tried on hardware yet](#not-tried-on-hardware-yet), beside what it belongs to.
 
 - **The Hades look:** the question of the first start, the rows of add-ons on Home and the search in several add-ons, on a TV and with the add-ons that people use.
+- **The screens before the interface:** the boot menu, an update, the first start, the factory settings, a backup put back, the questions at the PC and the notices, on real displays and at their own sizes; with several displays, that the one named is the one that the interface takes; and the code for the phone read from the couch. They were seen in virtual machines.
 - **The player information:** the *Playback* page, the line over the video, the badges when a video starts, and two picture profiles compared on the film that plays, with the time that a real graphics card takes to change from one to the other.
 - **Hades in your browser:** real phones, tablets and computers in a home network, how a calibration file sent from one looks on a display, and whether iPhones and Android phones find the PC by its name (`.local`) for the key of a phone that was never let in.
 - **The equalizer** with real speakers.
