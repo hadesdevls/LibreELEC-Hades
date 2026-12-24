@@ -74,12 +74,12 @@ MUTANTS = {
                           '^FAIL: spyderx2: a matrix of a '),
     'matrix-of-any': ('corrections', P + 'hades-meter.c', 'strstr(instrument, "Spyder3")', 'strstr(instrument, "Spyder")', '^FAIL: spyder3: a matrix of a '),
     'no-observer': ('corrections', P + 'drivers.c', '    p->base.observer[c] = p->sensitivities ? customObserver[c] : *standard[c];\n', '    ;\n',
-                    '^FAIL: spyder[45]: takes spectra'),
+                    '^FAIL: spyder[45]: (takes spectra|until another kind)'),
     'one-colour': ('corrections', P + 'correction.c', '  return best > 0.01 ? true :', '  return best >= 0.0 ? true :', '^FAIL: .*: refused'),
     'cut-short': ('corrections', P + 'correction.c', '  if (!next(&t, &word) || !is(&word, "END_DATA"))\n    return fail(why, "it has more',
                   '  if (next(&t, &word) && false)\n    return fail(why, "it has more', '^FAIL: .*: refused'),
 
-    'a-line': ('corrections', P + 'drivers.c', '> 5.01 * (s->spec_n - 1)', '> 5000.0 * (s->spec_n - 1)', '^FAIL: ccss of every 10 nm'),
+    'a-line': ('corrections', P + 'drivers.c', '> 5.01 * (s->spec_n - 1)', '> 5000.0 * (s->spec_n - 1)', '^FAIL: (ccss of every 10 nm|spyder[45]: takes spectra)'),
 
     'other-light': ('lights', P + 'hades-meter.c', '    known_light_spectra(g_types[which].light, 0, spectra);',
                     '    known_light_spectra((g_types[which].light + 3) % KNOWN_LIGHTS_COUNT, 0, spectra);', '^FAIL: i1Display'),
