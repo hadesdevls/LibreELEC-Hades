@@ -1,0 +1,481 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:21:57 +0000
+Subject: [PATCH] [Hades][Video] Track the profile used by a presented picture
+
+A choice can be visible in the details before the renderer has read
+it, or while its first frame is queued. Keep a private record for the
+same reader and output. Use the flip waits that already exist. Count
+each switch, including a return to the same object on pause.
+---
+ xbmc/guilib/GUIWindow.cpp                     | 14 ++-
+ xbmc/guilib/GUIWindow.h                       |  6 +-
+ xbmc/settings/HadesProfilePreview.h           |  5 +-
+ xbmc/settings/HadesProfilesKodi.cpp           | 15 +++
+ xbmc/utils/CMakeLists.txt                     |  1 +
+ xbmc/utils/PlayerInfoComparison.h             | 18 ++++
+ xbmc/utils/PlayerInfoFrame.h                  | 98 +++++++++++++++++++
+ xbmc/utils/PlayerInfoPublishing.h             | 23 ++++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 32 +++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  1 +
+ 10 files changed, 206 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/utils/PlayerInfoFrame.h
+
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index ea2cbe1b71c30d5f4809ad059fb66cf70be34a2b..cbc5cc1871adc0fd51e7b890dc80f300f4e856cd 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -1273,11 +1273,21 @@ uint64_t CGUIWindow::PausePlayerInfo()
+   return m_playerInfoReaders ? m_playerInfoReaders->Pause() : 0;
+ }
+ 
+-void CGUIWindow::FinishPlayerInfo(uint64_t epoch, bool settled)
++void CGUIWindow::FinishPlayerInfo(uint64_t epoch,
++                                  bool settled,
++                                  const KODI::UTILS::PLAYERINFO::PresentedProfile* profile)
+ {
+   std::unique_lock<CCriticalSection> lock(*this);
+   if (m_playerInfoReaders)
+-    m_playerInfoReaders->Finish(epoch, settled);
++    m_playerInfoReaders->Finish(epoch, settled, profile);
++}
++
++KODI::UTILS::PLAYERINFO::PresentedProfile CGUIWindow::PresentedPlayerProfile(uint64_t revision)
++{
++  std::unique_lock<CCriticalSection> lock(*this);
++  if (m_playerInfoReaders)
++    return m_playerInfoReaders->Presented(revision);
++  return {};
+ }
+ 
+ std::vector<std::string> CGUIWindow::GetPropertyNames() const
+diff --git a/xbmc/guilib/GUIWindow.h b/xbmc/guilib/GUIWindow.h
+index bf3f1428450fea2c10b00d06b817dc054374cb3a..7e0eea0f1fd365ff91380536cae201bfbb3a3aa5 100644
+--- a/xbmc/guilib/GUIWindow.h
++++ b/xbmc/guilib/GUIWindow.h
+@@ -45,6 +45,7 @@ namespace KODI::UTILS::PLAYERINFO
+ {
+ class CReaders;
+ struct ScopedRequest;
++struct PresentedProfile;
+ }
+ 
+ class COrigin
+@@ -211,7 +212,10 @@ public:
+   uint64_t PlayerInfoEpoch() const;
+   uint64_t BeginPlayerInfo();
+   uint64_t PausePlayerInfo();
+-  void FinishPlayerInfo(uint64_t epoch, bool settled);
++  void FinishPlayerInfo(uint64_t epoch,
++                        bool settled,
++                        const KODI::UTILS::PLAYERINFO::PresentedProfile* profile = nullptr);
++  KODI::UTILS::PLAYERINFO::PresentedProfile PresentedPlayerProfile(uint64_t revision);
+ 
+   /*! \brief Retrieve names of all properties of this window
+    \return the property names
+diff --git a/xbmc/settings/HadesProfilePreview.h b/xbmc/settings/HadesProfilePreview.h
+index 0ec9c9799beb2765a97fb731f7f40494a24ec8ed..4b1c0eb51ef00664399cdbdcea32c0d78ac27e0f 100644
+--- a/xbmc/settings/HadesProfilePreview.h
++++ b/xbmc/settings/HadesProfilePreview.h
+@@ -17,9 +17,10 @@ using Comparison = UTILS::PLAYERINFO::CProfileComparison;
+ //! Local TV owner only. The movie is the engine's video number, the account is
+ //! the generation returned by ChoicesInUse and the display is the generation of
+ //! the active output. Supply monotonic milliseconds and complete samples only.
+-//! Retain the original decision for current. The one read back from DecisionOf
+-//! after drawing the picture belongs in shown. Slots are numbered from one.
++//! Retain the original decision for current. Bind the TV's PresentedPlayerProfile
++//! to each reading for shown. Slots are numbered from one.
+ uint64_t Rules();
++UTILS::PLAYERINFO::ProfileRead ForRender(unsigned int video);
+ std::optional<Comparison::View> Begin(const Comparison::Reading& picture, int slot, uint64_t now);
+ std::optional<Comparison::View> Observe(const Comparison::Reading& picture, uint64_t now);
+ uint64_t Switch(const Comparison::Reading& picture, uint64_t now, uint64_t action, bool preview);
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index fe14d7114c421fec8bbcc4d76c092691c06e2d03..4876f7a998c77d793ee1c07fcf2781f22aeb156d 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -100,6 +100,7 @@ std::atomic<bool> g_comparing{false};
+ std::atomic<uint64_t> g_rules{1};
+ uint64_t g_decidedRules{};
+ uint64_t g_decidedGeneration{};
++uint64_t g_frameSequence{}; // under g_lock, including a return to the same choice
+ 
+ // Declare before acquiring either lock. Notify only after releasing both.
+ struct Reread
+@@ -120,6 +121,7 @@ struct Reread
+     if (g_kept[0].decision == g_preview->alternate)
+     {
+       g_kept[0].decision = g_preview->picture.current;
++      ++g_frameSequence;
+       changed = true;
+     }
+     g_preview.reset();
+@@ -251,6 +253,7 @@ static void DecideProfile(unsigned int video,
+       if (!g_kept[0].decision || g_kept[0].video != video)
+         g_kept[1] = std::move(g_kept[0]);
+       g_kept[0] = {video, decision, facts};
++      ++g_frameSequence;
+       g_decidedRules = rules;
+       g_decidedGeneration = generation;
+     }
+@@ -435,6 +438,17 @@ bool Enabled()
+ }
+ } // namespace
+ 
++UTILS::PLAYERINFO::ProfileRead ForRender(unsigned int video)
++{
++  std::unique_lock lock(g_lock);
++  const auto& choice = g_kept[0].decision;
++  if (!video || !choice || !choice->on || !g_fileDecided || g_kept[0].video != video ||
++      !g_fileDirectory || g_fileDirectory != CSpecialProtocol::ProfileDirectory() ||
++      g_decidedGeneration != g_chosenGeneration || g_decidedRules != Rules())
++    return {};
++  return {choice, g_frameSequence, g_decidedGeneration, g_decidedRules, video};
++}
++
+ std::optional<Comparison::View> Begin(const Comparison::Reading& picture, int slot, uint64_t now)
+ {
+   Facts facts;
+@@ -512,6 +526,7 @@ uint64_t Switch(const Comparison::Reading& picture, uint64_t now, uint64_t actio
+     state.picture = picture;
+     state.picture.signal = "dv";
+     g_kept[0].decision = state.comparison.Resolve(picture, now);
++    ++g_frameSequence;
+     update.changed = true;
+   }
+   return ticket;
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index b4d687f67d8803955f14f8f5c27aaa2e3ee61f59..62c1c61678550e8029812c5665affc13a2abf554 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -174,6 +174,7 @@ set(HEADERS ActorProtocol.h
+             PlaybackMode.h
+             PlaybackSummary.h
+             PlayerInfoComparison.h
++            PlayerInfoFrame.h
+             PlayerInfoPicture.h
+             PlayerInfoPublishing.h
+             PlayerUtils.h
+diff --git a/xbmc/utils/PlayerInfoComparison.h b/xbmc/utils/PlayerInfoComparison.h
+index 610ae06f10ad93730a6fe96e1763e92f1d05163a..7f032033971b8fbb78533118e22cf46ed104967b 100644
+--- a/xbmc/utils/PlayerInfoComparison.h
++++ b/xbmc/utils/PlayerInfoComparison.h
+@@ -61,6 +61,24 @@ public:
+     uint64_t revision{};
+     uint64_t stamp{}; //!< TV monotonic milliseconds of publication
+     bool settled{};
++
++    //! Call on the TV with the private record of this completed detail sample.
++    //! Missing evidence is not an observation. Keep waiting for a later sample.
++    bool Bind(const PresentedProfile& profile)
++    {
++      shown.reset();
++      stamp = 0;
++      const auto request = reader.lock();
++      if (!settled || !request || !request->valid || request != profile.reader.lock() ||
++          !revision || revision != sample || revision != profile.revision ||
++          !profile.read.decision || !profile.read.sequence ||
++          profile.read.movie != context.movie || profile.display != context.display ||
++          profile.read.account != context.account || profile.read.rules != context.rules)
++        return false;
++      shown = profile.read.decision;
++      stamp = profile.stamp;
++      return true;
++    }
+   };
+ 
+   enum class Availability
+diff --git a/xbmc/utils/PlayerInfoFrame.h b/xbmc/utils/PlayerInfoFrame.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..782d1f61e15718f2f41710f6a3a2b2c38b6b2e86
+--- /dev/null
++++ b/xbmc/utils/PlayerInfoFrame.h
+@@ -0,0 +1,98 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <memory>
++
++namespace KODI::SETTINGS::PROFILES
++{
++struct Decision;
++}
++
++namespace KODI::UTILS::PLAYERINFO
++{
++struct ScopedRequest;
++
++//! The exact choice whose settings were read. A preview can restore the very
++//! same object. Its sequence distinguishes those two uses of a choice.
++struct ProfileRead
++{
++  std::shared_ptr<const SETTINGS::PROFILES::Decision> decision;
++  uint64_t sequence{};
++  uint64_t account{};
++  uint64_t rules{};
++  unsigned int movie{};
++};
++
++//! Private to native readers. No decision, name or handle is a Home property.
++struct PresentedProfile
++{
++  ProfileRead read;
++  unsigned int display{};
++  uint64_t stamp{};
++  std::weak_ptr<const ScopedRequest> reader;
++  uint64_t revision{};
++};
++
++//! Render thread only. Never wait for a flip here. Use the existing waits,
++//! including the wait after a commit that exhausted the free buffers.
++class CProfileFrames
++{
++public:
++  void Load(const ProfileRead& read)
++  {
++    m_read = read;
++    m_prepared = m_pending = m_display = 0;
++  }
++
++  bool Tracking() const { return static_cast<bool>(m_read.decision); }
++
++  void Prepare(unsigned int video, unsigned int display)
++  {
++    m_prepared = video && video == m_read.movie ? display : 0;
++  }
++
++  void Commit(bool accepted, bool pending)
++  {
++    const auto display = accepted ? m_prepared : 0;
++    m_prepared = 0;
++    m_pending = pending ? display : 0;
++    // While another frame with that same decision is queued, the previous
++    // flip still proves it. A new Load or a different output starts empty.
++    if (!pending || display != m_display)
++      m_display = pending ? 0 : display;
++  }
++
++  void Flipped()
++  {
++    if (m_pending)
++    {
++      m_display = m_pending;
++      m_pending = 0;
++    }
++  }
++
++  PresentedProfile Sample(const ProfileRead& current, unsigned int display, uint64_t now) const
++  {
++    if (!display || display != m_display || !current.decision || !current.sequence ||
++        current.decision != m_read.decision || current.sequence != m_read.sequence ||
++        current.movie != m_read.movie || current.rules != m_read.rules ||
++        current.account != m_read.account)
++      return {};
++    return {m_read, display, now, {}, 0};
++  }
++
++private:
++  ProfileRead m_read;
++  unsigned int m_prepared{};
++  unsigned int m_pending{};
++  unsigned int m_display{};
++};
++} // namespace KODI::UTILS::PLAYERINFO
+diff --git a/xbmc/utils/PlayerInfoPublishing.h b/xbmc/utils/PlayerInfoPublishing.h
+index f32542d804bd9c4373f2bb85913e15e115acf303..4450bdc15e3a49479a5296b577ae05b35fea4881 100644
+--- a/xbmc/utils/PlayerInfoPublishing.h
++++ b/xbmc/utils/PlayerInfoPublishing.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "utils/PlayerInfoFrame.h"
++
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
+@@ -101,6 +103,7 @@ public:
+   {
+     Invalidate();
+     m_request.reset();
++    m_profile = {};
+     m_named.clear();
+     m_sample = m_revision = 0;
+     m_epoch.store(Next(), std::memory_order_release);
+@@ -113,6 +116,7 @@ public:
+   uint64_t Begin()
+   {
+     m_sample = m_revision = 0;
++    m_profile = {};
+     return Epoch();
+   }
+ 
+@@ -128,16 +132,32 @@ public:
+ 
+   //! A completed sample is useful even for audio and before a video
+   //! settles. Only settled video details get a revision.
+-  void Finish(uint64_t epoch, bool settled)
++  void Finish(uint64_t epoch, bool settled, const PresentedProfile* profile = nullptr)
+   {
+     if (epoch == Epoch())
+     {
+       m_sample = Next();
+       if (settled)
+         m_revision = m_sample;
++      m_profile = {};
++      if (settled && profile && profile->read.decision && !m_request.expired())
++      {
++        m_profile = *profile;
++        m_profile.reader = m_request;
++        m_profile.revision = m_revision;
++      }
+     }
+   }
+ 
++  //! A new reader cannot inherit a sample from its predecessor.
++  PresentedProfile Presented(uint64_t revision) const
++  {
++    if (!revision || revision != m_sample || revision != m_revision ||
++        revision != m_profile.revision || m_profile.reader.expired())
++      return {};
++    return m_profile;
++  }
++
+ private:
+   static uint64_t Next()
+   {
+@@ -169,6 +189,7 @@ private:
+   std::weak_ptr<const ScopedRequest> m_request;
+   std::map<std::string, Time> m_named;
+   std::atomic<uint64_t> m_epoch{Next()};
++  PresentedProfile m_profile;
+   uint64_t m_revision{0};
+   uint64_t m_sample{0};
+ };
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 03135f4dca7c6b07780cc6aba2c449694963abc9..3f773cacf79e8c8f443d9337198fadb12c43fca0 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -1006,6 +1006,10 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       m_dvBridge->Presented(presented);
+     // Hades: what the next frames can keep on the screen instead of drawing it again
+     m_dvShown = presented ? m_dvPrepared : DVPicture{};
++    if (m_dvProfileFrames.Tracking())
++      m_dvProfileFrames.Commit(m_dvShown.valid && !m_dvMenus && !m_outputHandover.HeldLowLatency() &&
++                                   !m_outputHandover.HeldHdr10Tunnel(),
++                               m_dvAheadPending);
+     // ... and whether what the screen shows is what the check copied last
+     m_dvVerifyShownCopied = presented && copied && m_dvPrepared.clean;
+     m_dvVerifyShownDirect = shownDirect;
+@@ -9256,6 +9260,9 @@ void CWinSystemGbmGLESContext::DVProfileReread()
+   // profile. (The mapping of Low-Latency, which Hades makes, is set up with the video: its curve, trim
+   // pass and brighter than mastered follow the profile from the next video, and the log says so.)
+   CDVEngineSettings::Read read;
++  // A paused picture of the same serial must be drawn again with the new settings.
++  m_dvShown = {};
++  m_dvProfileFrames.Load(KODI::SETTINGS::PROFILES::PREVIEW::ForRender(DVBRIDGE::VideoNumber()));
+   DVProfileEngineRead(SettingsNow(), read);
+   const CDVEngineSettings resolved = CDVEngineSettings::Resolve(read, CDVEngineSettings::Advanced{});
+   m_dvEngine.trims = resolved.trims;
+@@ -9377,6 +9384,7 @@ void CWinSystemGbmGLESContext::DVNativeOutputEnds(bool restored)
+ 
+ void CWinSystemGbmGLESContext::DVEngineRead()
+ {
++  m_dvProfileFrames.Load(KODI::SETTINGS::PROFILES::PREVIEW::ForRender(DVBRIDGE::VideoNumber()));
+   // The expert settings of native output (System > Display, "Dolby Vision engine"), with what
+   // advancedsettings.xml says: <dvaheadalways>, <dvstepdown>, <dvkeeprepeats>, as before. (Hades: the
+   // transport has no override there.)
+@@ -10487,6 +10495,10 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+     frame.tooSmall = upMethod != 0 && !upscaling;
+     frame.upscaler = upscaling && m_dvBridge->Upscaled() ? upMethod : 0;
+     m_dvPrepared = frame;
++    // Use the decoded picture's own video, never the one the player may already be opening.
++    if (m_dvProfileFrames.Tracking())
++      m_dvProfileFrames.Prepare(measuredPicture || hdr10Plus ? 0 : layer.video,
++                                m_displayDeclaresGen.load(std::memory_order_relaxed));
+   }
+   else
+     m_dvShown = {};
+@@ -15438,6 +15450,7 @@ bool CWinSystemGbmGLESContext::DVAheadFence()
+ 
+ void CWinSystemGbmGLESContext::DVAheadFlipped(int64_t ns)
+ {
++  m_dvProfileFrames.Flipped();
+   // Hades: that frame was the first after a seek: the time since the flip before it is the seek's
+   const bool afterSeek = std::exchange(m_dvAheadFlipSeek, false);
+   // Hades: that frame reached the display in time (CDVPresentStall)
+@@ -15934,7 +15947,10 @@ void CWinSystemGbmGLESContext::WaitDVBridgeFlip()
+   if (!m_dvAheadPending)
+     return;
+   if (const int flip = m_DRM->TakeOutFenceFd(); flip >= 0 && WaitFence(flip, DV_FLIP_WAIT_MS))
++  {
++    m_dvProfileFrames.Flipped();
+     m_dvAheadPending = false;
++  }
+ }
+ 
+ bool CWinSystemGbmGLESContext::WaitDVBridgeVBlank(bool absolute,
+@@ -16414,6 +16430,8 @@ bool CWinSystemGbmGLESContext::DVPresentStalled(bool plain, double presentMs, bo
+   const auto verdict = m_dvPresentStall.Presented(plain, presentMs, ahead);
+   if (verdict == CDVPresentStall::Verdict::NONE)
+     return false;
++  // A driver's timeout is not evidence that the flip happened.
++  m_dvProfileFrames.Commit(false, false);
+   if (verdict == CDVPresentStall::Verdict::STALLED)
+   {
+     CLog::Log(LOGWARNING,
+@@ -16922,6 +16940,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<boo
+ 
+ #ifdef HAVE_DVBRIDGE
+   const unsigned int detailsVideo = publishing.values ? DVBRIDGE::VideoNumber() : 0;
++  KODI::UTILS::PLAYERINFO::PresentedProfile readerProfile;
+ #endif
+   // Keep the reader record outside the page map. A page alone or a summary
+   // should not allocate or look up a key for it.
+@@ -17781,6 +17800,17 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<boo
+         readerPicture = PictureDetails(
+             hdrType, info["hades.video.hdr10plus"] == "yes", profile, compat, dv("hades.dv.layers"),
+             videoWidth, videoHeight, videoFps, processing, input.signal, modeHz, decision.get());
++      // A selection can already be in the details while its first frame is still queued.
++      if (checking && publishing.values && decision && decision->on && hdrType == "dolbyvision" &&
++          input.signal == "dv" && processing.transport == 1 && m_dvShown.valid && m_dvSignalling &&
++          !m_displayAsleep && !m_dvMenus && !m_dvProfileChanged && video == detailsVideo)
++      {
++        const auto read = KODI::SETTINGS::PROFILES::PREVIEW::ForRender(video);
++        if (read.decision == decision)
++          readerProfile = m_dvProfileFrames.Sample(
++              read, m_displayDeclaresGen.load(),
++              std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
++      }
+ #endif
+       info["hades.pic.profile"] = decision && decision->profile >= 0 ? decision->name : "";
+       if (decision)
+@@ -17840,7 +17870,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<boo
+       detailsVideo == DVBRIDGE::VideoNumber())
+   {
+     const bool settled = m_playSummary.GetState() == KODI::UTILS::PLAYBACK_SUMMARY::State::READY;
+-    home->FinishPlayerInfo(detailsEpoch, settled);
++    home->FinishPlayerInfo(detailsEpoch, settled, &readerProfile);
+   }
+ #else
+   if (publishing.values)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index dc1e8759af8baa5e64d95dda6a20bd0c72082dbe..74426c94149392e1144f43b43c2599e7575dade6 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1775,6 +1775,7 @@ private:
+   //! Hades: ... that reading, on the render thread (BeginDVBridge())
+   void DVProfileReread();
+   std::atomic<bool> m_dvProfileChanged{false};
++  KODI::UTILS::PLAYERINFO::CProfileFrames m_dvProfileFrames;
+   void DVNativeOutputEnds(bool restored);
+   //! Hades: a change of mode for the video that opens (VideoPlayer) is held for the output of that
+   //! video (CModeChangeHold, START): it is the one that VideoPlayer told of, and res is that change
