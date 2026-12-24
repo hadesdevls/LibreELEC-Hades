@@ -14,6 +14,8 @@ PKG_DEPENDS_HOST="toolchain"
 PKG_DEPENDS_TARGET+=" hades-patterns"
 # Hades: the page that controls the TV from a phone's browser (setting services.hadesweb, off by default)
 PKG_DEPENDS_TARGET+=" hades-web"
+# Hades: the program that reads a colour meter, for the calibration of the display (it runs only then)
+PKG_DEPENDS_TARGET+=" hades-meter"
 # Hades: the fonts for the letters that the fonts of Kodi have no glyph for (media/Fonts/fallback)
 PKG_DEPENDS_TARGET+=" hades-fonts"
 # Hades: the colours of a photo with an ICC profile, such as the Display P3 of telephones

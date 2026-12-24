@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026-present Hades
+ */
+#include "usb.h"
+
+/* (udev.d/70-hades-meter.rules has the same ones: only they can be opened by this program's user) */
+const struct meter_id METERS[] = {
+    {0x0765, 0x5020, METER_I1D3}, /* i1Display Pro, ColorMunki Display, ColorChecker Display and their other makes */
+    {0x085c, 0x0a00, METER_SPYDX}, /* SpyderX */
+    {0x085c, 0x0a0a, METER_SPYDX2}, /* SpyderX2 */
+    {0x085c, 0x0a0b, METER_SPYD2024}, /* Spyder, SpyderPro (2024) */
+    {0x273f, 0x1001, METER_COLORHUG}, /* ColorHug */
+    {0x273f, 0x1004, METER_COLORHUG2}, /* ColorHug2 */
+};
+const int METERS_COUNT = sizeof METERS / sizeof METERS[0];

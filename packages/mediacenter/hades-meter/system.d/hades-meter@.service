@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+#
+# What reads a colour meter for the player (sources/hades-meter.c): one for each connection to hades-meter.socket, that
+# is, for each calibration. It ends when the connection does.
+#
+# What a USB device says is what whoever made it wanted to say. What can be reached from here if one takes the program
+# over: the files of the image (read only), that device, and the player's connection, which takes a few words and
+# numbers from it. Not the player's files (/storage), the boot partition, other processes, the network, or any other
+# device: of all of them only those of USB may be opened (DeviceAllow=), and of those only the meters are its user's
+# (udev.d/70-hades-meter.rules). LibreELEC builds systemd without seccomp, so SystemCallFilter= and the like would do
+# nothing: the program applies a filter of its own before it asks the meter anything. From then on it cannot open a
+# file, a device or a connection, nor start a program.
+
+[Unit]
+Description=A colour meter
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/hades-meter/hades-meter
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+User=hadesmeter
+Group=hadesmeter
+UMask=0077
+# (it keeps nothing: there is nothing to end well)
+KillSignal=SIGKILL
+TimeoutStopSec=5s
+
+# no privileges, no other users
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SecureBits=noroot-locked
+PrivateUsers=yes
+RemoveIPC=yes
+KeyringMode=private
+
+# no other processes, no network, and of the devices those of USB
+PrivatePIDs=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+DevicePolicy=closed
+DeviceAllow=char-usb_device rw
+PrivateIPC=yes
+ProtectHostname=yes
+
+# files: the image read only, nothing of the player's, and nowhere to write
+ProtectSystem=strict
+ProtectHome=yes
+TemporaryFileSystem=/storage:ro /flash:ro /var:ro /run:ro /media:ro /tmp:ro
+InaccessiblePaths=-/sys/firmware -/dev/shm -/dev/mqueue
+NoExecPaths=/
+ExecPaths=/usr
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+
+# it takes nothing from the video
+MemoryMax=32M
+MemorySwapMax=0
+TasksMax=4
+LimitNOFILE=16
+LimitCORE=0
+OOMScoreAdjust=800
+Nice=5
+CPUQuota=50%
+# the longest that a calibration may last: it cuts none, and ends one that a player that is stuck has open
+RuntimeMaxSec=6h
