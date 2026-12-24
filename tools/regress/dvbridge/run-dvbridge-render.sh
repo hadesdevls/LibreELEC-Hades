@@ -254,13 +254,17 @@ fid_count() { diff "$2" "$1" | grep -c '^>'; }
 
 # R5/R6 (libplacebo-9970, 9971: the rows of the enhancement layer read once, kept in half floats): that they change no
 # byte is shown by fid-src0/src1/src2/cnv0/gui, whose references were made before them. Here: what the bench sees
-# when they are wrong (two mutants), and the control that tells the half floats from the rest.
+# when they are wrong (two mutants), and the control that tells the half floats from the rest. The rows have two readers,
+# libplacebo's horizontal pass and the packing that makes the luma of a native picture: what is added to them is taken
+# away in both.
 stage_r56() {
-  local K F n e c lp rc v ok=1 detail="" want
-  K=$(rg_kodi) || rg_fail "Kodi tree"; F=$(ff) || rg_fail "FFmpeg"
+  local K R F n e c lp rc v ok=1 detail="" want
+  R=$(rg_kodi) || rg_fail "Kodi tree"; F=$(ff) || rg_fail "FFmpeg"
+  mutant r56-rows "$TS/mut-rows-4096.py" dvbridge_source.c || { rg_item r56 FAILED "the edit mut-rows-4096.py no longer applies"; return 1; }
   [ -f "$DATA/p3/meta.bin" ] || { rg_item r56 FAILED "no pictures (stage data)"; return 1; }
   for v in "weight:lp-mut-weight.py:56" "4096:lp-mut-4096.py:65" "float4096:lp-rows-float-4096.py:0"; do
     IFS=: read -r n e want <<< "$v"
+    K=$R; [ "$n" = weight ] || K=$RG_W/mut/r56-rows
     lp=$(lpvar "r56-$n" "$TS/$e"); rc=$?
     if [ $rc != 0 ]; then
       ok=0; detail="$detail $n: $([ $rc = 3 ] && echo "the edit $e no longer applies" || echo "libplacebo did not build");"; continue
@@ -275,6 +279,7 @@ stage_r56() {
     detail="$detail $n: $c of $(wc -l < "$RG_W/logs/r56-$n.log.sums") files differ from f-src0.sums ($want expected);"
     rg_rm "$RG_W/bin-r56-$n" "$RG_W/lp-r56-$n"
   done
+  rg_rm "$RG_W/mut/r56-rows"
   rg_item r56 "$([ $ok = 1 ] && echo PASSED || echo FAILED)" "libplacebo mutants, fidbench src0:$detail"
 }
 
