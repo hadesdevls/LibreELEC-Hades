@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:51:39 +0000
+Subject: [PATCH] [Hades][DVBridge] Smooth the bands of an 8-bit picture
+
+A sky, fog or a dark wall of an 8-bit video shows steps: a slow gradient
+is rounded to whole codes, and a low bit rate leaves nothing of the
+grain that hid them. The pass writes the planes of the picture again
+with the values in between. It touches a sample only on a plateau, where
+the twelve around it are all within one code of it and most are the
+same, and gives it the mean of what lies on both sides of it along four
+directions, up to 32 samples away and no further than the first step of
+more than a code.
+
+Nothing moves further than half a code from what the video carries, so
+rounding the result gives the video back; edges, textures and grain are
+no plateau and keep their values. The planes given back have 16 bits:
+they are of use only where what comes after keeps them, or dithers.
+---
+ tools/dvbridge/CMakeLists.txt       |   2 +-
+ tools/dvbridge/dvbridge_gl_deband.c | 253 ++++++++++++++++++++++++++++
+ tools/dvbridge/dvbridge_gl_deband.h |  47 ++++++
+ 3 files changed, 301 insertions(+), 1 deletion(-)
+ create mode 100644 tools/dvbridge/dvbridge_gl_deband.c
+ create mode 100644 tools/dvbridge/dvbridge_gl_deband.h
+
+diff --git a/tools/dvbridge/CMakeLists.txt b/tools/dvbridge/CMakeLists.txt
+index 82bf9f4a25a77bbafab7e7f128116cfd57e16c2d..07ab0a9b72a2a6dead269f7be6ab0571ea7bd3a8 100644
+--- a/tools/dvbridge/CMakeLists.txt
++++ b/tools/dvbridge/CMakeLists.txt
+@@ -21,7 +21,7 @@ add_library(dvbridge_core STATIC dvbridge_core.c dvbridge_placebo.c dvbridge_ren
+                                 dvbridge_dvplus.c dvbridge_dvplus_gl.c dvbridge_graphics.c
+                                 dvbridge_upscale.c dvbridge_scene_map.c dvbridge_l5area.c
+                                 dvbridge_lut.c dvbridge_lut_atlas.c dvbridge_gl_part.c
+-                                dvbridge_gl_widen.c)
++                                dvbridge_gl_widen.c dvbridge_gl_deband.c)
+ set_target_properties(dvbridge_core PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11)
+ target_include_directories(dvbridge_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+ target_link_libraries(dvbridge_core PUBLIC PkgConfig::DVPlacebo PkgConfig::DVAvutil
+diff --git a/tools/dvbridge/dvbridge_gl_deband.c b/tools/dvbridge/dvbridge_gl_deband.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b47ad45d9a4cbdd4e16fa6736903847a4d36875d
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_gl_deband.c
+@@ -0,0 +1,253 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++/* Hades: the bands of an 8-bit SDR picture (dvbridge_gl_deband.h). */
++#include "dvbridge_gl_deband.h"
++#include "dvbridge_gl_pack.h"
++#include <GLES3/gl3.h>
++#include <stdio.h>
++#include <string.h>
++
++/* GL_EXT_texture_norm16, as dvbridge_gl_frame_import() names them */
++#define DEBAND_R16 0x822A
++#define DEBAND_RG16 0x822C
++
++static const char DEBAND_VERTEX[] = "#version 300 es\n"
++                                    "void main() {\n"
++                                    "  vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0,\n"
++                                    "                float((gl_VertexID & 2) << 1) - 1.0);\n"
++                                    "  gl_Position = vec4(p, 0.0, 1.0);\n"
++                                    "}\n";
++
++/* Two channels at once (CbCr; a plane of one has the same value in both), in codes of 255. pick: which channels of the
++ * texture they are. limits: the last column and row. reach: the four distances looked at, in samples of the plane
++ * (those of chroma half of those of luma: the same place in the picture).
++ * The value written is a quarter of a step of 16 bits above the one meant, which an output that cuts off its values
++ * and one that rounds them both take for that one. */
++static const char DEBAND_FRAGMENT[] =
++    "#version 300 es\n"
++    "precision highp float;\n"
++    "precision highp int;\n"
++    "uniform highp sampler2D plane;\n"
++    "uniform ivec2 pick;\n"
++    "uniform ivec2 limits;\n"
++    "uniform vec4 reach;\n"
++    "out highp vec4 color;\n"
++    "const ivec2 AROUND[12] = ivec2[12](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(2, 1),\n"
++    "                                   ivec2(-2, -1), ivec2(1, -2), ivec2(-1, 2), ivec2(3, 0), ivec2(-3, 0),\n"
++    "                                   ivec2(0, 3), ivec2(0, -3));\n"
++    "const float SAME = 0.3;\n"  /* of a code: the same one */
++    "const float STEP = 1.3;\n"  /* ... the next one at most */
++    "const float HALF = 128.0 / 257.0;\n" /* half a code, in whole steps of the planes given back */
++    "vec2 at(ivec2 p) {\n"
++    "  vec4 t = texelFetch(plane, clamp(p, ivec2(0), limits), 0);\n"
++    "  return vec2(t[pick.x], t[pick.y]) * 255.0;\n"
++    "}\n"
++    "float next(inout uint s) {\n" /* (a permuted congruential generator, PCG RXS-M-XS) */
++    "  s = s * 747796405u + 2891336453u;\n"
++    "  uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;\n"
++    "  return float((w >> 22u) ^ w) / 4294967295.0;\n"
++    "}\n"
++    "void main() {\n"
++    "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
++    "  vec2 v = at(p), same = vec2(0.0), near = vec2(1.0);\n"
++    "  for (int k = 0; k < 12; ++k) {\n"
++    "    vec2 d = abs(at(p + AROUND[k]) - v);\n"
++    "    same += vec2(lessThan(d, vec2(SAME)));\n"
++    "    near *= vec2(lessThan(d, vec2(STEP)));\n"
++    "    if (near.x + near.y == 0.0)\n" /* (most of a picture ends here, with one or two lookups) */
++    "      break;\n"
++    "  }\n"
++    "  vec2 plateau = clamp((same - 7.0) / 3.0, 0.0, 1.0) * near;\n"
++    "  vec2 r = v;\n"
++    "  if (plateau.x > 0.0 || plateau.y > 0.0) {\n"
++    "    uint s = uint(p.x) * 1973u + uint(p.y) * 9277u;\n"
++    "    float turn = next(s) * 0.7853982;\n"
++    "    vec2 sum = vec2(0.0), count = vec2(0.0);\n"
++    "    for (int k = 0; k < 4; ++k) {\n" /* (eight give the same, for twice the lookups: measured) */
++    "      float a = turn + float(k) * 0.7853982;\n"
++    "      vec2 u = vec2(cos(a), sin(a)), going = vec2(1.0);\n"
++    "      for (int d = 0; d < 4; ++d) {\n"
++    "        ivec2 o = ivec2(round(u * reach[d] * (0.75 + 0.5 * next(s))));\n"
++    "        vec2 x = at(p + o) - v, y = at(p - o) - v;\n"
++    "        going *= vec2(lessThanEqual(max(abs(x), abs(y)), vec2(STEP)));\n"
++    "        if (going.x + going.y == 0.0)\n"
++    "          break;\n"
++    "        sum += (x + y) * going;\n"
++    "        count += 2.0 * going;\n"
++    "      }\n"
++    "    }\n"
++    "    r = v + clamp(sum / max(count, vec2(1.0)), -HALF, HALF) * plateau;\n"
++    "  }\n"
++    "  color = vec4((floor(r * 257.0 + 0.5) + 0.25) / 65535.0, 0.0, 1.0);\n"
++    "}\n";
++
++static const float REACH[4] = {2.7f, 6.4f, 14.5f, 32.0f};
++
++static GLuint shader(GLenum type, const char *source)
++{
++    GLuint s = glCreateShader(type);
++    if (!s)
++        return 0;
++    glShaderSource(s, 1, &source, NULL);
++    glCompileShader(s);
++    GLint ok = GL_FALSE;
++    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++    if (ok != GL_TRUE) {
++        char log[1024] = "";
++        glGetShaderInfoLog(s, sizeof(log), NULL, log);
++        fprintf(stderr, "Bands: the shader could not be made: %s\n", log);
++        glDeleteShader(s);
++        return 0;
++    }
++    return s;
++}
++
++static bool make_program(struct dvbridge_gl_deband *d)
++{
++    if (d->program)
++        return true;
++    GLuint vs = shader(GL_VERTEX_SHADER, DEBAND_VERTEX);
++    GLuint fs = shader(GL_FRAGMENT_SHADER, DEBAND_FRAGMENT);
++    GLuint p = vs && fs ? glCreateProgram() : 0;
++    GLint ok = GL_FALSE;
++    if (p) {
++        glAttachShader(p, vs);
++        glAttachShader(p, fs);
++        glLinkProgram(p);
++        glGetProgramiv(p, GL_LINK_STATUS, &ok);
++    }
++    if (vs)
++        glDeleteShader(vs);
++    if (fs)
++        glDeleteShader(fs);
++    if (ok != GL_TRUE) {
++        if (p)
++            glDeleteProgram(p);
++        return false;
++    }
++    d->program = p;
++    d->plane = glGetUniformLocation(p, "plane");
++    d->pick = glGetUniformLocation(p, "pick");
++    d->limits = glGetUniformLocation(p, "limits");
++    d->reach = glGetUniformLocation(p, "reach");
++    glGenVertexArrays(1, &d->vao);
++    glGenFramebuffers(1, &d->framebuffer);
++    return d->plane >= 0 && d->pick >= 0 && d->limits >= 0 && d->reach >= 0 && d->vao && d->framebuffer &&
++           glGetError() == GL_NO_ERROR;
++}
++
++/* A texture of a plane, made again where its size or its reading changes. Kodi's shaders take the luma, and Cb, in the
++ * green of a texture of luminance, and Cr in the alpha; or both where GL_RG8 has them: the textures read the same. */
++static bool make_texture(struct dvbridge_gl_deband *d, int i, int width, int height, int components, bool cr_alpha)
++{
++    if (d->textures[i] && d->widths[i] == width && d->heights[i] == height && d->components[i] == components &&
++        d->cr_alpha == cr_alpha)
++        return true;
++    if (d->textures[i])
++        glDeleteTextures(1, &d->textures[i]);
++    d->textures[i] = 0;
++    glGenTextures(1, &d->textures[i]);
++    glBindTexture(GL_TEXTURE_2D, d->textures[i]);
++    glTexStorage2D(GL_TEXTURE_2D, 1, components == 2 ? DEBAND_RG16 : DEBAND_R16, width, height);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    if (components == 1 || cr_alpha) {
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_RED);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, components == 2 ? GL_GREEN : i == 2 ? GL_RED : GL_ONE);
++    }
++    d->widths[i] = width;
++    d->heights[i] = height;
++    d->components[i] = components;
++    return glGetError() == GL_NO_ERROR;
++}
++
++bool dvbridge_gl_deband_draw(struct dvbridge_gl_deband *d, int width, int height,
++                             const struct dvbridge_gl_plane in[3], bool planar, bool cr_alpha,
++                             struct dvbridge_gl_plane out[3])
++{
++    if (!out)
++        return false;
++    memset(out, 0, 3 * sizeof(*out));
++    if (!d || d->failed || !in || width <= 0 || height <= 0)
++        return false;
++    const int planes = planar ? 3 : 2;
++    for (int i = 0; i < planes; ++i)
++        if (!in[i].texture || in[i].width != (i ? (width + 1) / 2 : width) ||
++            in[i].height != (i ? (height + 1) / 2 : height))
++            return false;
++    dvbridge_gl_drain_errors();
++    struct dvbridge_gl_state state;
++    dvbridge_gl_state_save(&state);
++    static const GLenum off[] = {GL_BLEND, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_SCISSOR_TEST, GL_DITHER,
++                                 GL_CULL_FACE, GL_RASTERIZER_DISCARD, GL_SAMPLE_ALPHA_TO_COVERAGE,
++                                 GL_SAMPLE_COVERAGE};
++    for (unsigned i = 0; i < sizeof(off) / sizeof(*off); ++i)
++        glDisable(off[i]);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    glActiveTexture(GL_TEXTURE0);
++    glBindSampler(0, 0);
++    bool ok = make_program(d);
++    for (int i = 0; ok && i < planes; ++i)
++        ok = make_texture(d, i, in[i].width, in[i].height, !planar && i ? 2 : 1, cr_alpha);
++    d->cr_alpha = cr_alpha;
++    if (ok) {
++        glUseProgram(d->program);
++        glBindVertexArray(d->vao);
++        glBindFramebuffer(GL_FRAMEBUFFER, d->framebuffer);
++        glUniform1i(d->plane, 0);
++    }
++    for (int i = 0; ok && i < planes; ++i) {
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d->textures[i], 0);
++        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++            ok = false;
++            break;
++        }
++        glBindTexture(GL_TEXTURE_2D, in[i].texture);
++        /* (Cr alone in the alpha of its plane: twice, as the luma and Cb in their red) */
++        const int first = planar && i == 2 && cr_alpha ? 3 : 0;
++        const int second = planar || !i ? first : cr_alpha ? 3 : 1;
++        glUniform2i(d->pick, first, second);
++        glUniform2i(d->limits, in[i].width - 1, in[i].height - 1);
++        const float part = i ? 0.5f : 1.0f;
++        glUniform4f(d->reach, REACH[0] * part, REACH[1] * part, REACH[2] * part, REACH[3] * part);
++        glViewport(0, 0, in[i].width, in[i].height);
++        glDrawArrays(GL_TRIANGLES, 0, 3);
++        out[i] = (struct dvbridge_gl_plane){d->textures[i], in[i].width, in[i].height};
++    }
++    if (d->framebuffer && ok)
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
++    ok = glGetError() == GL_NO_ERROR && ok;
++    dvbridge_gl_state_restore(&state);
++    if (!ok) {
++        /* (a GPU that cannot once is not asked with each picture) */
++        dvbridge_gl_deband_free(d);
++        d->failed = true;
++        memset(out, 0, 3 * sizeof(*out));
++        dvbridge_gl_drain_errors();
++    }
++    return ok;
++}
++
++void dvbridge_gl_deband_free(struct dvbridge_gl_deband *d)
++{
++    if (!d)
++        return;
++    for (int i = 0; i < 3; ++i)
++        if (d->textures[i])
++            glDeleteTextures(1, &d->textures[i]);
++    if (d->program)
++        glDeleteProgram(d->program);
++    if (d->vao)
++        glDeleteVertexArrays(1, &d->vao);
++    if (d->framebuffer)
++        glDeleteFramebuffers(1, &d->framebuffer);
++    memset(d, 0, sizeof(*d));
++}
+diff --git a/tools/dvbridge/dvbridge_gl_deband.h b/tools/dvbridge/dvbridge_gl_deband.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9448d806d5e809935f000d3bee8f1ea3b47daca1
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_gl_deband.h
+@@ -0,0 +1,47 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_GL_DEBAND_H
++#define DVBRIDGE_GL_DEBAND_H
++/* Hades: the bands of an 8-bit SDR picture, taken out of its planes before anything else draws them.
++ *
++ * An 8-bit picture has rounded a slow gradient (a sky, a wall, a fade) to steps of a whole code, and a low bit rate
++ * leaves nothing of the grain that hid them. What the disc had before it was rounded is somewhere within half a code
++ * of what it carries: this pass looks for it there and nowhere else. A sample is touched only where the twelve
++ * around it are all within one code of it and most of them the same (a plateau: grain, texture and edges are not),
++ * and takes the mean of what lies on both sides of it along four directions, up to 32 samples away and no further
++ * than the first step of more than a code, never more than half a code from its own. Everything else keeps its value:
++ * c of 255 is exactly 257 c of the 65535 of the planes given back.
++ *
++ * The planes given back are of 16 bits, so whoever draws them has the values between the codes; they are of use only
++ * where the output has more than 8 bits, or is dithered. Current GL context required (OpenGL ES 3 with
++ * GL_EXT_texture_norm16). The GL state of the caller is kept. */
++#include "dvbridge_gl_frame.h"
++#include <stdbool.h>
++
++/* zero it before the first use */
++struct dvbridge_gl_deband {
++    unsigned program, vao, framebuffer;
++    int plane, pick, limits, reach;
++    bool failed;       /* the GPU did not take the pass: it is not tried again */
++    unsigned textures[3];
++    int widths[3], heights[3], components[3];
++    bool cr_alpha;
++};
++
++/* The 4:2:0 picture of width x height in in[] (the chroma of half its size, rounded up): planar, Y, Cb and Cr in three
++ * planes, or Y and CbCr in two. cr_alpha: Cr is read in the alpha of its plane (GL_LUMINANCE_ALPHA, GL_ALPHA), not in
++ * the green of it (GL_RG8) or in the red (GL_R8). The planes without bands are given in out[], of the same sizes and
++ * read as the ones given are: by Kodi's shaders, which take each channel where these textures have it, and by the
++ * bridge. False, and nothing in out[], where the planes are not of those sizes or the pass cannot be made or fails. */
++bool dvbridge_gl_deband_draw(struct dvbridge_gl_deband *deband, int width, int height,
++                             const struct dvbridge_gl_plane in[3], bool planar, bool cr_alpha,
++                             struct dvbridge_gl_plane out[3]);
++
++/* Everything of the pass deleted, and *deband zeroed (current GL context required). */
++void dvbridge_gl_deband_free(struct dvbridge_gl_deband *deband);
++#endif
