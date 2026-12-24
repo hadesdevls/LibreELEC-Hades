@@ -236,7 +236,7 @@ def scenario_14():
           'the last eight of them (%s)' % many['lately'])
     # (and it stops answering while one waits: that one is not shown as if the projector had it)
     a = panel('jvc', free_port(), 'look=1', 'for=1', 'set=mode:01', 'told', 'for=1', 'told')
-    check(a.told[0]['wanted'] == {'mode': '01'} and a.told[1]['wanted'] == {} and a.told[1]['lately'] == ['1 mode no answer'],
+    check(a.told[0]['wanted'] == {'mode': '01'} and a.told[1]['wanted'] == {} and a.told[1]['lately'] == ['1 mode silent'],
           'one that does not answer: what was asked is not left in sight (%s, %s)' % (a.told[0]['wanted'], a.told[1]))
 
 
