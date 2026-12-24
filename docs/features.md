@@ -390,7 +390,7 @@ How it is done, and how far it is from the exact result: [The picture by hand](h
 
 **The film is always whole.** Nothing of it is cut: at an edge that you hide, the film becomes a little smaller. A subtitle that the film carries in its black bar is seen and kept too. 3D works the same, in each eye.
 
-**Where it does not act.** Native Dolby Vision goes out bit for bit, so that film stays where it is, and the menus and subtitles go inside. To fit the film as well, choose HDR10 in *Dolby Vision output (this video)* while it plays. The window and Hades in your browser say it.
+**Native Dolby Vision goes in too, where nothing of it is lost.** A film as wide as your screen keeps its size and every one of its pixels, and is only moved to where your screen is. A film in 1080p, which is enlarged anyway, is enlarged a little less. A film in 4K that fills a 16:9 picture would have to be made smaller, and that costs some of its finest detail, so it stays where it is and the menus and subtitles go inside. To have it whole and still in Dolby Vision, turn on *Make native Dolby Vision smaller* (off by default, at the Expert level). The player information, the window and Hades in your browser say what is being done. In 3D, native Dolby Vision is not used, and the film goes in as any other.
 
 **Where.** *Settings > System > Picture calibration > The shape of your screen*. *Adjust it over the picture* opens a small window with the same values, also in the video settings while a film plays, so that you see it move. Each display keeps its own.
 

@@ -488,7 +488,13 @@ Fine controls over the picture that Hades maps or draws (since 3.0). What correc
 
 **The film.** `ActiveAreaZoom.h` fits the active area of the film in the shape: the one that its Dolby Vision metadata state, or the bars that `SubtitleBarsGLES` measures 8 times a second while a shape is set. A row of a bar in which anything was seen twice (a subtitle burnt there) is counted as part of the film. A film as wide as the screen but for 2 rows on each side is drawn one to one, with those rows at the edge, and not made smaller for them. In 3D, each eye is fitted on its own and cut to its half; the depth of the whole 3D picture is then applied to what is left of it, and to its subtitles.
 
-**Native Dolby Vision** goes out bit for bit, at the size and place that the display expects, so the shape is not applied to it: `GetWholeViewWindow()` gives its renderer the whole screen, and the menus and subtitles still go inside the shape.
+**Native Dolby Vision** goes out in the codes of its own composer, for the display to map, so its place is worked out by a rule of its own (`ACTIVEAREA::ForNative()`), from the same area of the film:
+
+- **At the size at which it comes,** where that is within a hundredth of the size that the screen takes: where it is, or moved by an even number of pixels, never beyond the edge of what is sent. A film of 2.39:1 leaves four rows at each side on the edge of a screen of 2.40:1 instead of being made of other pixels. Every pixel goes out with the codes that it had, and the metadata are the same, block by block, but for the active area, which says where the film is now.
+- **Larger than its own samples, or than it comes,** as any other film: one of 1920x1080 is enlarged a little less, in the composer's codes as before.
+- **Otherwise it stays where it comes.** With *Make native Dolby Vision smaller* (`videoscreen.hadesscreendv`, off), it is made smaller by Catmull-Rom in linear light and goes out converted, as every native picture that is scaled down, with the same metadata. Seen from near and from a seat, that filter came closer to the original in two photographs than Hermite, the usual one of the library that scales, and in a test chart closer than Lanczos, which holds photographs as well but leaves more around hard lines. No filter keeps everything: some of the finest detail is lost.
+
+The rules for a film that changes format are those of the other outputs, so it never changes place in the middle of a scene. Until its area is known it stays where it comes. A film that is made smaller costs more of the GPU, so its frames are timed on their own: where they do not keep up, the film goes back to where it was until the video ends, with its enhancement layer and at its own rate, and the player information says so (`windowing/gbm/NativeFit.h`). 3D does not use native Dolby Vision.
 
 ## What a film was made with: its black, and its burnt subtitles
 

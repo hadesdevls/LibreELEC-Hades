@@ -392,13 +392,14 @@ What changes the film (since 3.0). A picture profile can give any of these to th
 
 ## System > Picture calibration > The shape of your screen
 
-For a projector screen wider than 16:9, or a screen whose edges are hidden (since 3.0). Each display keeps its own, by the make and model in its EDID. Native Dolby Vision goes out as it is: the film stays where it is, and the menus and subtitles go inside.
+For a projector screen wider than 16:9, or a screen whose edges are hidden (since 3.0). Each display keeps its own, by the make and model in its EDID. Native Dolby Vision goes in too where nothing of the film is lost by it. A film that only goes in made smaller stays where it is unless you turn on *Make native Dolby Vision smaller*, and the menus and subtitles go inside in both cases.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Screen shape (`videoscreen.hadesscreenshape`) | The whole picture | 2.00, 2.20, 2.35, 2.37, 2.40, or *Another shape*, a number from 1 to 4 that you type. The film is fitted whole in it, without the black bars it carries, and the menus, the subtitles and the photographs go inside too. Advanced. |
 | Its place (`videoscreen.hadesscreenat`) | In the middle | Where your screen is within the picture that the projector sends: in the middle, at the top or at the bottom. Advanced. |
 | Hidden at the top, the bottom, the left and the right (`videoscreen.hadesedgetop`, `videoscreen.hadesedgebottom`, `videoscreen.hadesedgeleft`, `videoscreen.hadesedgeright`) | 0 % | 0 to 15 %, in steps of 0.1. How much of the picture is not seen at that edge. Nothing is drawn there: the film becomes a little smaller and stays whole. Advanced. |
+| Make native Dolby Vision smaller (`videoscreen.hadesscreendv`) | Off | For a film in native Dolby Vision that does not fit in your screen at its own size, such as one of 16:9 on a screen of 2.35:1. On: it is made smaller to go in whole, still in Dolby Vision. Some of its finest detail is lost, as it is when it goes out in HDR10. Off: it stays where it is, with every detail, and part of it falls outside your screen. A film that fits without losing anything goes in by itself. Expert. |
 | Adjust it over the picture (`videoscreen.hadesscreenadjust`) |  | The same values in a small window, with the film behind it. Advanced. |
 
 ## System > Picture calibration > Test patterns
