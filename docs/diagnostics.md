@@ -110,7 +110,7 @@ A motherboard with an AMD chipset can have its SATA ports in RAID mode. Since 3.
 | it has no table of partitions | A part of a RAID, or an empty disk: nothing on it says which |
 | the two copies of its GPT are not both whole and equal, or its table does not follow the rules of a GPT | It may be part of a RAID, so it is left alone |
 | an MBR has no copy that shows that the disk is on its own | The older kind of partition table is at the start of the disk only, and a disk of a RAID can start the same way. Nothing is wrong with the disk |
-| a volume here lacks disks, and this may be one of them | Another disk starts a volume that is larger than all the parts found, so a disk that looks whole may be one of its parts |
+| a volume here lacks disks, and this may be one of them | Another disk starts a volume that is larger than all the parts found, or could not be read, so a disk that looks whole may be a part of that volume |
 | it could not be read | The disk gave an error, or did not answer in 15 seconds |
 
 If the disks of the PC are not used as a RAID, its firmware settings may offer AHCI instead of RAID for the SATA ports, and LibreELEC Hades then sees them as it does on any PC. Do not change it only for this: a Windows that was installed in RAID mode may not start until it is changed back, and a RAID needs that mode.
