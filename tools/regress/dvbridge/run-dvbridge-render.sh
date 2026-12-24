@@ -30,7 +30,8 @@
 # mastered in standard output, its pixels and its level 1 block (stage brighter), HDR10 mapped scene by scene and the
 # trades a viewer can ask for (stage dtm), the picture drawn aside for Kodi's video analyser (stage scopeaside), a look
 # at the picture of a frame that goes out natively, composed or drawn aside (stage preview), how many passes draw a
-# frame of Dolby Vision, and that those left out change no byte (stage passes).
+# frame of Dolby Vision, and that those left out change no byte (stage passes), and Dolby Vision
+# at 1920x1080 for an output that has no 3840x2160 (stage raster1080).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -53,7 +54,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes raster1080"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -2885,6 +2886,64 @@ luma-drawn;(converted|low-latency|pattern|lut)-passes;4;the luma of a mapped pic
 reader-fails;(converted|low-latency|pattern|lut)-passes;4;a GPU that refuses the shader that makes the luma as it reads it (the frame drawn again, the same bytes)
 branch;(converted|low-latency|lut)-bytes;3;the enhancement layer filtered with a branch in a shader that reads its neighbours
 M
+}
+
+# Dolby Vision at 1920x1080 (dvbridge_render_set_raster(), dvbridge_gl_packer_create_1080()): the packer and its frame of
+# black read by the independent reader of CCM 001 (raster1080_test.c), and pictures of the engine against the same
+# pictures in the raster of 3840x2160 (geom_bench, GB_RASTER=1080)
+raster1080_engine() { # <binary> <log>: every picture; the checks that failed are its FAIL lines
+  local t
+  { while IFS=';' read -r t env pic; do
+      echo "== $t"; gpu $env GB_RASTER=1080 nice -n 19 timeout 1200 "$1" "$O" "$t" "$pic" < /dev/null
+    done <<P
+chart;GB_RECT=0,0,1920,1080;raw:$IN/p5-chart.meta:$O/chart.yuv:1920:1080:1
+bars;GB_RECT=0,138,1920,804 GB_VIEW=0,138,1920,942;raw:$IN/p5-chart.meta:$O/chart.yuv:1920:1080:1
+inside;GB_RECT=160,90,1600,900;raw:$IN/p5-chart.meta:$O/chart.yuv:1920:1080:1
+fel;GB_RECT=0,0,1920,1080;fid:$DATA/p3
+felbars;GB_RECT=0,0,1920,1080;fid:$DATA/p960
+felview;GB_RECT=0,132,1920,816 GB_VIEW=0,264,3840,1896;fid:$DATA/p960
+P
+  } > "$2" 2>&1
+}
+stage_raster1080() {
+  local K L F O v m want n o text b file
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  [ -f "$DATA/p960/meta.bin" ] || { rg_item raster1080 FAILED "no pictures (stage data)"; return 1; }
+  O=$RG_W/raster1080; rg_fresh "$O"
+  $RG_PY "$TS/geom_prep.py" "$O/chart.yuv" 1 "$IN/p5-chart-bl.yuv" > /dev/null || { rg_item raster1080 FAILED "no chart"; return 1; }
+  rg_bridge "$K" "$L" "$F" "$TS/raster1080_test.c" "$O/packer" "$SRC" &&
+    EXTRA_CF=-DGB_ORACLE=1 rg_bridge "$K" "$L" "$F" "$SRC/geom_bench.c" "$O/engine" "$SRC" ||
+    { rg_item raster1080 FAILED "not built: $(tail -n 3 "$O"/*.build.log | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/packer.log" gpu nice -n 19 timeout 900 "$O/packer"
+  v=$(rg_pass "$O/packer.log" '^ALL PASSED$')
+  rg_item raster1080-packer "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/packer.log") checks"
+  raster1080_engine "$O/engine" "$O/engine.log"
+  grep -a '^FAIL:' "$O/engine.log" | head -n 5
+  n=$(grep -a -c '^RASTER1080-OK' "$O/engine.log"); o=$(grep -a -c '^FAIL' "$O/engine.log")
+  rg_item raster1080-engine "$([ "$n" = 6 ] && [ "$o" = 0 ] && echo PASSED || echo FAILED)" \
+    "$n of 6 pictures at 1920x1080 are those of the raster of 3840x2160, code by code, and the reader of CCM 001 reads them: $(grep -a -c '^ok:' "$O/engine.log") checks, $o failed"
+  while IFS=';' read -r m b file want text; do
+    if mutant "raster1080-$m" "$TS/mut-raster1080-$m.py" "$file" &&
+      if [ "$b" = packer ]; then rg_bridge "$RG_W/mut/raster1080-$m" "$L" "$F" "$TS/raster1080_test.c" "$O/$m" "$SRC"
+      else EXTRA_CF=-DGB_ORACLE=1 rg_bridge "$RG_W/mut/raster1080-$m" "$L" "$F" "$SRC/geom_bench.c" "$O/$m" "$SRC"; fi; then
+      if [ "$b" = packer ]; then rg_log "$O/$m.log" gpu nice -n 19 timeout 900 "$O/$m"; else raster1080_engine "$O/$m" "$O/$m.log"; fi
+      n=$(grep -a '^FAIL' "$O/$m.log" | grep -a -c -E -- "$want")
+      if [ "$n" -gt 0 ]; then rg_item "raster1080-mutant-$m" PASSED "$text: caught, $(grep -a -c '^FAIL' "$O/$m.log") checks fail"
+      else rg_item "raster1080-mutant-$m" FAILED "$text: not caught: $(rg_last "$O/$m.log")"; fi
+    else rg_item "raster1080-mutant-$m" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/raster1080-$m" "$O/$m"
+  done <<'M'
+width;packer;pack_gles300.frag;R1;the rows of 1920x1080 numbered as those of 3840x2160
+row;packer;pack_gles300.frag;R1;the raster turned over about the last row of the other
+gui;packer;pack_gles300.frag;R3;the GUI read as that of 3840x2160
+eos;packer;dvbridge_gl_pack.c;R4;the frame of black numbered as that of 3840x2160
+area;engine;dvbridge_metadata.h;active area|raster 1920x1080;the active area sent as that of 3840x2160
+place;engine;dvbridge_core.c;beyond 1920x1080;a picture placed beyond what is sent
+source;engine;dvbridge_render.c;converted transport|drawn for the raster;the source transport of 3840x2160 taken
+pack;engine;dvbridge_render.c;other raster;a frame packed for a raster that is not its own
+form;engine;dvbridge_metadata.h;as they are given;the offsets of the RPU sent as they are
+M
+  rg_rm "$O/chart.yuv"
 }
 
 rg_main "$STAGES" "$@"

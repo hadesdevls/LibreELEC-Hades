@@ -15,6 +15,9 @@
 // x,y,w,h (the place in the raster; default: the picture's own size at 0,0 with GB_NATIVE=1, else the whole
 // raster), GB_SOURCE (1: the source transport asked for), GB_CCM (1), GB_NOEL (0), GB_VIEW x0,y0,x1,y1 (the part of
 // the picture shown, where the bridge under test takes it: DVBRIDGE_GEOMETRY_VIEW).
+// GB_RASTER=1080, with GB_ORACLE defined: the picture, in its GB_RECT, in the converted transport of a raster of
+// 1920x1080 (dvbridge_render_set_raster()) against the same place of the one of 3840x2160 (Raster1080()), and nothing
+// else.
 // Built with GB_ORACLE defined, every transport is also read by the independent reader of CCM 001
 // (ccm001_oracle.h). Usage: geom_bench <out dir> <tag> <picture>
 #include <EGL/egl.h>
@@ -285,6 +288,192 @@ static long ScaleCheck(const char* what, const uint8_t* transport, const uint16_
 
 #endif
 
+#if defined(GB_ORACLE) && defined(DVBRIDGE_GL_PACKER_1080)
+// GB_RASTER=1080: the pictures of a raster of 1920x1080. What goes out in it is what the raster of 3840x2160 has in its
+// top left 1920x1080, code by code, and its metadata the same but for the level 5 block, whose offsets count from the
+// edges of what is sent (ETSI GS CCM 001 V1.1.1 6.2.2); both are read by the independent reader of the clause.
+static int ReadCodes(GLuint fbo, int w, int h, uint8_t* into)
+{
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, into);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  return glGetError() == GL_NO_ERROR;
+}
+
+static int OracleReads(const uint8_t* bytes, int w, int h, struct ccm_oracle_result* res, const char* what)
+{
+  struct ccm_oracle_opts o;
+  ccm_oracle_defaults(&o);
+  o.width = w;
+  o.height = h;
+  o.depth = 12;
+  const int ok = ccm_oracle_read(bytes, &o, res);
+  char line[512];
+  ccm_oracle_describe(res, line, sizeof line);
+  printf("%s: %s: %s\n", ok ? "ok" : "FAIL", what, line);
+  return ok;
+}
+
+// the codes of the smaller raster against those of the same pixels of the larger one (both read from the bottom); the
+// chroma's last bit is the metadata's where either has packets
+static long RasterDiffers(const uint8_t* small, const uint8_t* large, unsigned small_packets, unsigned large_packets,
+                          long* first)
+{
+  long differ = 0;
+  for (int y = 0; y < 1080; ++y)
+    for (int x = 0; x < 1920; ++x)
+    {
+      const uint8_t* a = small + ((size_t)(1079 - y) * 1920 + x) * 4;
+      const uint8_t* b = large + ((size_t)(2159 - y) * 3840 + x) * 4;
+      const int meta = (long)y * 1920 + x < small_packets * 3072L || (long)y * 3840 + x < large_packets * 3072L;
+      const int ac = a[0] << 4 | a[2] >> 4, bc = b[0] << 4 | b[2] >> 4;
+      if (a[1] != b[1] || (a[2] & 15) != (b[2] & 15) || (meta ? ac >> 1 != bc >> 1 : ac != bc))
+      {
+        if (!differ++)
+          *first = (long)y * 1920 + x;
+      }
+    }
+  return differ;
+}
+
+static int Raster1080(struct dvbridge_renderer* r, struct dvbridge_gl_packer* packer, const struct pl_frame* frame,
+                      const void* meta, size_t size, double pts, double elPts, struct dvbridge_geometry g, GLuint fbo)
+{
+  int bad = 0;
+#define RCHECK(cond, ...) \
+  do \
+  { \
+    const int ok_ = (cond); \
+    printf("%s: ", ok_ ? "ok" : "FAIL"); \
+    printf(__VA_ARGS__); \
+    printf("\n"); \
+    bad += !ok_; \
+  } while (0)
+  struct dvbridge_gl_packer* small = dvbridge_gl_packer_create_1080(PACK_VERTEX, PACK_FRAGMENT);
+  uint8_t* large_bytes = malloc((size_t)W * H * 4);
+  uint8_t* again = malloc((size_t)W * H * 4);
+  uint8_t* small_bytes = malloc((size_t)1920 * 1080 * 4);
+  static struct ccm_oracle_result big, res;
+  if (!small || !large_bytes || !small_bytes || !again)
+    return 1;
+  // the frame twice, so that the scene refresh of the first is no difference between them
+  dvbridge_render_use_source_transport(r, false);
+  Fill(fbo, 0.25f);
+  int drawn = 1;
+  for (int i = 0; i < 2; ++i)
+    drawn = drawn && dvbridge_render_rgb(r, frame, meta, size, pts, elPts, g) &&
+            dvbridge_render_pack(r, packer, fbo, W, H, true, DVBRIDGE_COVER_NONE) && dvbridge_render_commit(r);
+  RCHECK(drawn && ReadCodes(fbo, W, H, large_bytes), "the picture in the raster of 3840x2160 (%s, %s)",
+         dvbridge_render_refused(r) ? dvbridge_render_refused(r) : "not refused",
+         dvbridge_render_not_drawn(r) ? dvbridge_render_not_drawn(r) : "drawn");
+  bad += !OracleReads(large_bytes, W, H, &big, "raster 3840x2160");
+
+  // the raster of 1920x1080: with everything asked for that it has not
+  dvbridge_render_use_source_transport(r, true);
+  RCHECK(!dvbridge_render_set_raster(r, 1280, 720) && dvbridge_render_set_raster(r, 1920, 1080),
+         "a raster is 3840x2160 or 1920x1080");
+  RCHECK(!dvbridge_render_direct_fits(r, g) && !dvbridge_render_source_scales(r, g),
+         "nothing drawn into its target, nor scaled by the source transport");
+  RCHECK(!dvbridge_render_set_tunnel(r, true), "no HDR over the tunnel");
+  const struct dvbridge_hdr10_mapping map = {.enabled = true, .peak = 800.0f};
+  RCHECK(!dvbridge_render_set_low_latency(r, &map), "no Low-Latency");
+  Fill(fbo, 0.75f);
+  RCHECK(dvbridge_render_rgb(r, frame, meta, size, pts, elPts, g), "the picture drawn for the raster of 1920x1080");
+  const char* why = NULL;
+  RCHECK(!dvbridge_render_source(r, &why) && why && strstr(why, "1920x1080"), "in the converted transport (%s)",
+         why ? why : "-");
+  RCHECK(!dvbridge_render_pack(r, packer, fbo, W, H, true, DVBRIDGE_COVER_NONE), "not packed for the other raster");
+  int packed = dvbridge_render_pack(r, small, fbo, 1920, 1080, true, DVBRIDGE_COVER_NONE);
+  // (its metadata are of its level 5 block's edges in both)
+  dvbridge_render_commit(r);
+  packed = packed && dvbridge_render_rgb(r, frame, meta, size, pts, elPts, g) &&
+           dvbridge_render_pack(r, small, fbo, 1920, 1080, true, DVBRIDGE_COVER_NONE) && dvbridge_render_commit(r);
+  RCHECK(packed && ReadCodes(fbo, 1920, 1080, small_bytes), "packed at 1920x1080");
+  const int read = OracleReads(small_bytes, 1920, 1080, &res, "raster 1920x1080");
+  bad += !read;
+  long first = -1;
+  const long differ = RasterDiffers(small_bytes, large_bytes, res.packets, big.packets, &first);
+  RCHECK(read && !differ, "every code is that of the same pixel of the raster of 3840x2160: %ld differ (first at %ld)",
+         differ, first);
+  // the level 5 block: the larger raster's, counted from the nearer edges; none, or all 0, where the picture fills it
+  const unsigned* a = res.l5_offsets;
+  const unsigned* b = big.l5_offsets;
+  const unsigned right = b[1] > 1920 ? b[1] - 1920 : 0, bottom = b[3] > 1080 ? b[3] - 1080 : 0;
+  RCHECK(big.l5 == 1 && a[0] == b[0] && a[1] == right && a[2] == b[2] && a[3] == bottom &&
+             (res.l5 == 1 || !(a[0] | right | a[2] | bottom)),
+         "the active area counts from the edges of what is sent: %u %u %u %u of 1920x1080, %u %u %u %u of 3840x2160", a[0],
+         a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+  struct dvbridge_reading reading;
+  RCHECK(dvbridge_candidate_reading(dvbridge_render_candidate(r), &reading) && reading.margins[0] == a[0] &&
+             reading.margins[1] == right && reading.margins[2] == a[2] && reading.margins[3] == bottom,
+         "and so they are said: %u %u %u %u", reading.margins[0], reading.margins[1], reading.margins[2],
+         reading.margins[3]);
+  // the rest of the metadata: the same blocks
+  RCHECK(res.l1 == big.l1 && res.l2 == big.l2 && res.cm40 == big.cm40 && res.depth == big.depth &&
+             res.color_space == big.color_space && !memcmp(res.black, big.black, sizeof(res.black)) &&
+             !memcmp(res.structure + 2, big.structure + 2, 68),
+         "the rest of the metadata are the same");
+  // something drawn over the picture: what is measured over its bars (nothing), and the area taken out where it is not
+  // measured
+  static struct ccm_oracle_result cover[2];
+  for (int i = 0; i < 2; ++i)
+  {
+    const int ok = dvbridge_render_rgb(r, frame, meta, size, pts, elPts, g) &&
+                   dvbridge_render_pack(r, small, fbo, 1920, 1080, true, i ? DVBRIDGE_COVER_BARS : DVBRIDGE_COVER_MEASURE) &&
+                   ReadCodes(fbo, 1920, 1080, small_bytes) &&
+                   OracleReads(small_bytes, 1920, 1080, &cover[i], i ? "bars taken as covered" : "bars measured");
+    const unsigned* c = cover[i].l5_offsets;
+    RCHECK(ok && (i ? !(c[0] | c[1] | c[2] | c[3]) : !memcmp(c, res.l5_offsets, sizeof(res.l5_offsets))),
+           "the active area with %s: %u %u %u %u", i ? "its bars covered" : "nothing over its bars", c[0], c[1], c[2], c[3]);
+  }
+  // the offsets sent as they are given (dvbridge_render_set_form()), which describe the picture's own raster: the place
+  dvbridge_render_set_form(r, DVBRIDGE_L5_AS_GIVEN, 0);
+  static struct ccm_oracle_result given;
+  const int form = dvbridge_render_rgb(r, frame, meta, size, pts, elPts, g) &&
+                   dvbridge_render_pack(r, small, fbo, 1920, 1080, true, DVBRIDGE_COVER_NONE) &&
+                   ReadCodes(fbo, 1920, 1080, small_bytes) &&
+                   OracleReads(small_bytes, 1920, 1080, &given, "raster 1920x1080, offsets as given");
+  RCHECK(form && (!given.l5 || !memcmp(given.l5_offsets, res.l5_offsets, sizeof(res.l5_offsets))),
+         "the offsets are never sent as they are given: %u %u %u %u", given.l5_offsets[0], given.l5_offsets[1],
+         given.l5_offsets[2], given.l5_offsets[3]);
+  dvbridge_render_set_form(r, DVBRIDGE_L5_PLACED, 0);
+  // a picture whose place reaches beyond what is sent is refused; the test pattern is of the raster
+  struct dvbridge_geometry beyond = g;
+  beyond.x = 1920 - g.width + 2;
+  RCHECK(!dvbridge_render_rgb(r, frame, meta, size, pts, elPts, beyond), "a place beyond 1920x1080 is refused");
+  const char* signal_why = NULL;
+  RCHECK(dvbridge_render_signal(r, meta, size, &signal_why) || frame->enhancement_layer, "metadata alone: %s",
+         signal_why ? signal_why : "-");
+  // and back: the bytes of before
+  RCHECK(dvbridge_render_set_raster(r, W, H), "back to the raster of 3840x2160");
+  dvbridge_render_use_source_transport(r, false);
+  Fill(fbo, 0.25f);
+  drawn = 1;
+  for (int i = 0; i < 2; ++i)
+    drawn = drawn && dvbridge_render_rgb(r, frame, meta, size, pts, elPts, g) &&
+            dvbridge_render_pack(r, packer, fbo, W, H, true, DVBRIDGE_COVER_NONE) && dvbridge_render_commit(r);
+  static struct ccm_oracle_result back;
+  drawn = drawn && ReadCodes(fbo, W, H, again) && OracleReads(again, W, H, &back, "raster 3840x2160 again");
+  long codes = 0;
+  for (long i = 0; drawn && i < (long)W * H; ++i)
+  {
+    const uint8_t* c = again + (((size_t)H - 1 - i / W) * W + i % W) * 4;
+    const uint8_t* d = c - again + large_bytes;
+    // (the chroma's last bit is the metadata's in the packets, whose identifiers go on from frame to frame)
+    codes += c[0] != d[0] || c[1] != d[1] || ((c[2] ^ d[2]) & (i < big.packets * 3072L ? 0xEF : 0xFF));
+  }
+  RCHECK(drawn && !codes && !memcmp(back.l5_offsets, big.l5_offsets, sizeof(back.l5_offsets)),
+         "the raster of 3840x2160 is as it was: %ld codes differ", codes);
+  dvbridge_gl_packer_destroy(small);
+  free(large_bytes);
+  free(small_bytes);
+  free(again);
+#undef RCHECK
+  return bad;
+}
+#endif
+
 static int Ints(const char* name, int* out, int n)
 {
   const char* v = getenv(name);
@@ -396,6 +585,15 @@ int main(int argc, char** argv)
   }
 #endif
   const AVDOVIMetadata* meta = p.meta;
+#if defined(GB_ORACLE) && defined(DVBRIDGE_GL_PACKER_1080)
+  if (envi("GB_RASTER", 2160) == 1080)
+  {
+    const int bad = Raster1080(renderer, packer, &b.frame, meta, p.meta_size, pts, elPts, geometry, fbo);
+    printf("%s %s: %d failed\n", bad ? "RASTER1080-FAILED" : "RASTER1080-OK", tag, bad);
+    fflush(stdout);
+    _Exit(bad ? 1 : 0);
+  }
+#endif
   char text[4096];
   int n = 0;
   n += snprintf(text + n, sizeof text - n, "picture %s step %d: %dx%d at %d,%d %dx%d of the raster\n", spec, step,
