@@ -3113,6 +3113,7 @@ line;the cells of the table as lines
 stale;the table of a scene kept for the next ones
 kept;a scene that nothing maps to light and back, as before
 gamut;the gamut of a scene that the display holds left out
+end;the last entry of the table as the memory was found
 M
 }
 

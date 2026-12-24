@@ -378,8 +378,8 @@ rg_treesum() {
 # changes), and what it is built with: the host's tools, the GL and Vulkan headers and glad
 rg_lp_stamp() {
   local f
-  { echo "$1 $2 $3 v4"
-    rg_hosttools
+  { echo "$1 $2 $3 v5"
+    rg_hosttools; cat "$RG_LIB/lp-unwritten.py"
     echo "headers $(rg_treesum "$5" "$6") glad $(rg_treesum "$7/glad" "$7"/glad2-*.dist-info)"
     [ "$4" = - ] || $RG_PY -c 'import runpy, sys; g = runpy.run_path(sys.argv[1]); print(repr((g["FILE"], g["PAIRS"])))' "$4" || echo "edit unreadable"
     for f in $(git -C "$REGRESS_LE_GIT" ls-tree --name-only "$REGRESS_LE_REF" $RG_LPDIR/patches/); do
@@ -390,7 +390,7 @@ rg_lp_stamp() {
 # for the host (OpenGL, dovi; no Vulkan, no lcms) into <dest>/prefix. Made again only when the archive, the patches,
 # the edit, the options, the host's tools (rg_hosttools) or the GL and Vulkan headers and glad of the build folder
 # changed; the archive is checked every time, before a build is taken again. The edit file defines FILE (path under
-# the source) and PAIRS (see rg_edit).
+# the source) and PAIRS (see rg_edit). What a table of a shader leaves unwritten is no number (lp-unwritten.py).
 rg_libplacebo() {
   local D=$1 edit=${2:--} skip=${3:-^$} ver sha tb stamp f p out n=0 inc vk glinc sp
   ver=$(rg_pkgvar $RG_LPDIR PKG_VERSION); sha=$(rg_pkgvar $RG_LPDIR PKG_SHA256)
@@ -416,6 +416,7 @@ rg_libplacebo() {
     out=$(patch -d "$D/src" -p1 -F0 --no-backup-if-mismatch < "$p" 2>&1) || { echo "$out" | tail -n 5; echo "LP: PATCH FAILED $(basename "$p")"; return 1; }
     n=$((n + 1))
   done
+  rg_edit "$D/src/src/shaders/lut.c" "$RG_LIB/lp-unwritten.py" || { echo "LP: EDIT NOT APPLIED lp-unwritten.py"; return 1; }
   if [ "$edit" != - ]; then
     f=$($RG_PY -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["FILE"])' "$edit") || return 1
     rg_edit "$D/src/$f" "$edit" || { echo "LP: EDIT NOT APPLIED $edit"; return 3; }
