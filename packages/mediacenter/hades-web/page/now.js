@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026-present Hades
+//
+// The section Now: what plays, its time, its keys, its volume, and what the TV is getting.
+import {el, set, button, icon} from './dom.js';
+import {state, level, picture, position, order} from './link.js';
+import {act} from './act.js';
+import {t, locale} from './text.js';
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+/** 1:18:00, 4:05 */
+export function hms(ms) {
+  const s = Math.floor(ms / 1000), two = n => String(n).padStart(2, '0');
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}` : `${Math.floor(s / 60)}:${two(s % 60)}`;
+}
+export const hour = when => new Intl.DateTimeFormat(locale(), {hour: 'numeric', minute: '2-digit'}).format(when);
+/** What Kodi writes inside a label for itself: colours, bold */
+export const plain = text => (text || '').replace(/\[\/?(?:B|I|LIGHT|UPPERCASE|LOWERCASE|CAPITALIZE|COLOR|CR|TABS)\b[^\]]*\]/gi, '').trim();
+
+export const plays = () => state.now !== undefined && state.now?.s !== 'none';
+export function left() {
+  const now = state.now, rest = now.d - position();
+  if (!(now.d > 0))
+    return '';
+  const minutes = Math.ceil(rest / 60000);
+  return now.speed === 1 || now.speed === 0
+    ? t('now.left', {minutes, hour: hour(Date.now() + rest)})
+    : t('now.minutes', {minutes});
+}
+
+/** The bar of the time, in the pieces that the chapters make: a finger, or the arrows and the page keys, move it */
+function track(moved) {
+  const bar = el('div', {class: 'bar'}), bead = el('span', {class: 'bead'}), says = el('span', {class: 'tip num'});
+  const node = el('div', {class: 'track', role: 'slider', tabindex: 0, 'aria-label': t('now.position'), 'aria-valuemin': 0}, bar, bead, says);
+  let marks = null, pieces = [], dragging = null, asked = null;
+  const from = () => state.marks?.length > 1 ? state.marks.map(m => m[0] * 1000) : [0];
+  const show = ms => {
+    const all = state.now.d, starts = from();
+    if (marks !== JSON.stringify([starts, all])) {
+      marks = JSON.stringify([starts, all]);
+      pieces = starts.filter(s => s < all).map((s, i, some) => ({s: i ? s : 0, e: some[i + 1] ?? all, fill: el('u')}));
+      bar.replaceChildren(...pieces.map(p => {
+        const piece = el('i', {}, p.fill);
+        piece.style.flexGrow = (p.e - p.s) / all;
+        return piece;
+      }));
+    }
+    for (const p of pieces)
+      p.fill.style.width = clamp((ms - p.s) / (p.e - p.s), 0, 1) * 100 + '%';
+    bead.style.left = says.style.left = ms / all * 100 + '%';
+    set(node, {'aria-valuemax': Math.round(all / 1000), 'aria-valuenow': Math.round(ms / 1000), 'aria-valuetext': hms(ms)});
+  };
+  const go = ms => {
+    asked = {ms, until: performance.now() + 1500};
+    show(ms);
+    moved();
+    act('seekto', Math.round(ms / 1000));
+  };
+  const may = () => level() >= 2 && state.now?.seek;
+  set(node, {on: {
+    pointerdown: e => {
+      if (!may() || e.button)
+        return;
+      node.setPointerCapture(e.pointerId);
+      const at = q => {
+        const r = node.getBoundingClientRect();
+        dragging = clamp((q.clientX - r.left) / r.width, 0, 1) * state.now.d;
+        says.textContent = hms(dragging);
+        show(dragging);
+        moved();
+      };
+      const end = q => {
+        node.removeEventListener('pointermove', at);
+        node.classList.remove('held');
+        const to = dragging;
+        dragging = null;
+        if (q.type === 'pointerup')
+          go(to);
+      };
+      node.classList.add('held');
+      node.addEventListener('pointermove', at);
+      node.addEventListener('pointerup', end, {once: true});
+      node.addEventListener('pointercancel', end, {once: true});
+      at(e);
+    },
+    keydown: e => {
+      const step = {ArrowLeft: -10, ArrowRight: 10, ArrowDown: -10, ArrowUp: 10, PageDown: -300, PageUp: 300}[e.key];
+      if (!step || !may())
+        return;
+      e.preventDefault();
+      go(clamp(at() + step * 1000, 0, state.now.d));
+    },
+  }});
+  // (while a finger holds it, and until the player is there: what was asked for)
+  const at = () => dragging ?? (asked && performance.now() < asked.until ? asked.ms : position());
+  return {node, at, update() {
+    if (!(state.now?.d > 0) || dragging !== null)
+      return;
+    show(at());
+    set(node, {'aria-disabled': may() ? null : 'true', class: may() ? 'track' : 'track still'});
+  }};
+}
+
+/** The volume, as it is: hundredths; steps that nobody counts, of a receiver; or of what plays the sound */
+export function volume() {
+  const slider = el('input', {type: 'range', min: 0, max: 100, step: 1, id: 'volume', 'aria-label': t('volume')});
+  const says = el('output', {for: 'volume', class: 'num'}), word = el('p', {class: 'small'});
+  const less = button({name: t('volume.down'), icon: 'minus', bare: true, class: 'round', run: () => act('volumeby', -1)});
+  const more = button({name: t('volume.up'), icon: 'plus', bare: true, class: 'round', run: () => act('volumeby', 1)});
+  const mute = button({name: t('mute'), icon: 'speaker', bare: true, class: 'round', run: () => act('mute')});
+  const node = el('div', {class: 'group volume'}, el('div', {class: 'l'}, el('span', {text: t('volume')}), says),
+    el('div', {class: 'line'}, mute, slider, less, more), word);
+  let until = 0;
+  const paint = v => {
+    slider.style.setProperty('--p', v + '%');
+    says.textContent = state.vol.muted ? t('muted') : v;
+  };
+  slider.addEventListener('input', () => {
+    until = performance.now() + 1200;
+    state.vol.muted = false;
+    paint(+slider.value);
+    order('volumeto', +slider.value);
+  });
+  return {node, update() {
+    const {form, muted, level: at = 0} = state.vol || {};
+    if (!form)
+      return;
+    slider.hidden = form !== 'level';
+    less.hidden = more.hidden = form !== 'steps';
+    mute.hidden = form === 'theirs';
+    set(word, {text: form === 'theirs' ? t('volume.why') : form === 'steps' ? t('volume.steps') : '', hidden: form === 'level'});
+    set(mute, {'aria-pressed': String(!!muted)});
+    if (form === 'level') {
+      if (performance.now() > until) {
+        slider.value = at;
+        paint(at);
+      }
+    } else
+      says.textContent = muted ? t('muted') : '';
+  }};
+}
+
+const FORMATS = {dv: 'Dolby Vision', hdr10plus: 'HDR10+', pq: 'HDR10', hlg: 'HLG', sdr: 'SDR', hdrgamma: 'HDR'};
+const kindOf = badge => Object.keys(FORMATS).find(k => badge.split(',')[0] === FORMATS[k]);
+/** What the TV gets, in a sentence, in three steps and in figures: of what the player says of it, and nothing more */
+function story() {
+  const say = el('p', {class: 'say'}), path = el('div', {class: 'path'}), facts = el('dl', {class: 'facts num', id: 'facts'});
+  let open = false, shown = '';
+  const toggle = button({name: '', class: 'link', 'aria-controls': 'facts', run: () => {
+    open = !open;
+    shown = '';
+    update();
+  }});
+  const node = el('section', {class: 'story'}, el('h2', {text: t('tv')}), say, path, toggle, facts);
+  const stop = (small, big, more) => el('div', {class: 'stop'}, el('i'),
+    el('div', {}, el('small', {text: small}), el('b', {text: big}), more && el('p', {text: more})));
+  function update() {
+    const out = state.out || {}, key = JSON.stringify([out, state.now?.kind]);
+    node.hidden = !out.signal;
+    if (!out.signal || shown === key)
+      return;
+    shown = key;
+    const has = out.video || '', gets = FORMATS[out.signal], same = kindOf(has) === out.signal;
+    const mode = (out.mode || '').replace(/(\d)x(\d)/, '$1 × $2').replace(' @ ', ', ');
+    const sound = out.path === 'bitstream' ? t('tv.sound.whole') : out.path === 'pcm' ? t('tv.sound.decoded') : '';
+    say.textContent = same ? t('tv.same', {format: gets}) : t('tv.other', {from: has.split(',')[0], format: gets});
+    path.replaceChildren(
+      stop(t('tv.brings'), has, [out.size?.replace('x', ' × '), out.audio].filter(Boolean).join(', ')),
+      stop(t('tv.hades'), same ? t('tv.passes', {format: gets}) : t('tv.turns', {format: gets}), sound),
+      stop(t('tv.gets'), [gets, mode].filter(Boolean).join(', '), ''));
+    toggle.lastChild.textContent = open ? t('tv.less') : t('tv.more');
+    set(toggle, {'aria-expanded': String(open)});
+    facts.hidden = !open;
+    facts.replaceChildren(...[[t('tv.mode'), mode], [t('tv.depth'), out.depth && t('tv.bits', {bits: out.depth})],
+      [t('tv.size'), out.size?.replace('x', ' × ')], [t('tv.audio'), out.audio],
+      [t('tv.channels'), out.channels], [t('tv.rate'), out.rate]]
+      .filter(f => f[1]).map(f => el('div', {}, el('dt', {text: f[0]}), el('dd', {text: f[1]}))));
+  }
+  return {node, update};
+}
+
+/** When a guest's permission ends, in words */
+export function until() {
+  const end = state.me?.until;
+  if (!end)
+    return '';
+  const day = new Date(end * 1000), days = Math.round((new Date(day).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 864e5);
+  const word = new Intl.RelativeTimeFormat(locale(), {numeric: 'auto'}).format(days, 'day');
+  return t('guest.until', {day: word, hour: hour(day)});
+}
+
+export function now({open}) {
+  const guest = level() < 2, bar = track(() => tick()), sound = volume(), tv = story();
+  const back = el('img', {class: 'back', alt: '', hidden: true}), art = el('img', {class: 'art', alt: '', hidden: true});
+  const title = el('h1'), more = el('p', {class: 'soft'});
+  const hero = el('div', {class: 'hero'}, back, art, el('span', {class: 'ecl huge'}), el('div', {class: 'txt'}, title, more));
+  const at = el('span'), rest = el('span', {dir: 'auto'});
+  const time = el('div', {class: 'time', dir: 'ltr'}, bar.node, el('div', {class: 'times num'}, at, rest));
+  const press = (name, drawn, op, arg, cls) => button({name: t(name), icon: drawn, bare: true, class: cls, run: () => act(op, arg)});
+  const pp = press('play', 'play', 'playpause', undefined, 'big');
+  const chapters = [press('chapter.back', 'prev', 'chapter', -1), press('chapter.on', 'next', 'chapter', 1)];
+  const skips = [press('skip.back', 'back10', 'seekby', -10), press('skip.on', 'on10', 'seekby', 10)];
+  for (const skip of skips)
+    skip.append(el('em', {text: '10', 'aria-hidden': 'true'}));
+  const keys = el('div', {class: 'trans', dir: 'ltr'}, ...guest ? [pp] : [chapters[0], skips[0], pp, skips[1], chapters[1]]);
+  const stop = !guest && el('button', {class: 'row', type: 'button', on: {click: () => act('stop')}}, icon('stop'),
+    el('span', {class: 'm'}, el('b', {text: t('stop')}), el('small', {text: t('stop.more')})));
+  const ends = guest && el('p', {class: 'note'}, icon('info'), el('span', {text: `${t('guest.may')} ${until()}`}));
+  const pad = el('div', {class: 'pad two'}, el('section', {}, ends, sound.node, stop && el('div', {class: 'group'}, stop)), tv.node);
+  const remote = !guest && button({name: t('now.choose'), icon: 'remote', class: 'btn on', run: () => open('remote')});
+  const none = el('div', {class: 'none pad'}, el('p', {class: 'soft', text: t(guest ? 'now.none.guest' : 'now.none.more')}), remote);
+  const node = el('div', {class: 'now'}, hero, none, time, keys, pad);
+  const tick = () => {
+    if (!plays())
+      return;
+    bar.update();
+    set(at, {text: state.now.d > 0 ? hms(bar.at()) : ''});
+    set(rest, {text: left()});
+  };
+  const update = () => {
+    const is = state.now || {}, on = plays();
+    set(node, {class: on ? 'now' : 'now empty'});
+    set(title, {text: on ? plain(is.title) : t('now.none')});
+    title.dir = 'auto';
+    title.classList.toggle('long', title.textContent.length > 24);
+    const part = is.chapters ? t('now.chapter', {chapter: is.chapter, name: state.marks?.[is.chapter - 1]?.[1] || ''}).replace(/,\s*$/, '') : '';
+    const words = on ? [plain(is.more), part].filter(Boolean) : [];
+    if (more.textContent !== words.join(' · '))
+      more.replaceChildren(...words.flatMap((word, i) => [i ? ' · ' : '', el('bdi', {text: word})]));
+    const url = on ? picture(update) : null;
+    for (const img of [back, art])
+      if (url ? img.getAttribute('src') !== url : !img.hidden) {
+        img.hidden = !url;
+        url ? img.src = url : img.removeAttribute('src');
+      }
+    hero.classList.toggle('bare', !url);
+    none.hidden = on;
+    time.hidden = !on || !(is.d > 0);
+    keys.hidden = !on;
+    if (stop)
+      stop.parentNode.hidden = !on;
+    pp.replaceChildren(icon(is.s === 'play' ? 'pause' : 'play'));
+    set(pp, {'aria-label': is.s === 'play' ? t('pause') : t('play')});
+    for (const one of chapters)
+      one.disabled = !(is.chapters > 1);
+    for (const one of skips)
+      one.disabled = !is.seek;
+    sound.update();
+    tv.update();
+    tick();
+  };
+  return {node, update, tick};
+}

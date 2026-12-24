@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026-present Hades
+//
+// The page: its sections, and where each thing goes on a phone, a tablet and a wide screen. page.css has the shapes.
+import {el, set, button, icon, shortcut, covered, shut} from './dom.js';
+import {state, level, watch, hurry, picture} from './link.js';
+import {start, gate} from './enter.js';
+import {about, tongues} from './about.js';
+import {plays, plain, left} from './now.js';
+import {focusBox, disc, keys, begin} from './remote.js';
+import {SECTIONS} from './sections.js';
+import {dark} from './dark.js';
+import {write, update as writing, afterwards} from './write.js';
+import {act} from './act.js';
+import {t, begin as language} from './text.js';
+
+const STORE = 'hades-web-section';
+const wide = matchMedia('(min-width: 1180px) and (min-height: 560px)');
+const app = document.getElementById('app');
+const mine = () => SECTIONS.filter(s => level() >= s.level && (!s.wide || wide.matches));
+let section = null, parts = [], built = '';
+const what = () => (state.phase === 'in' ? ['in', level(), wide.matches]
+  : [state.phase, !!state.lost, state.digits, level(), state.me?.until]).join();
+
+const shell = {
+  section: () => section,
+  open(id) {
+    section = id;
+    try {
+      localStorage.setItem(STORE, id);
+    } catch { /* (nothing is kept) */ }
+    build();
+    scrollTo(0, 0);
+  },
+  dark,
+  write,
+  rebuild: () => build(),
+};
+
+function first() {
+  let last = null;
+  try {
+    last = localStorage.getItem(STORE);
+  } catch { /* (nothing is kept) */ }
+  return mine().find(s => s.id === last)?.id || (level() === 2 ? 'remote' : 'now');
+}
+
+/** Everything again, for this language, this permission, this section and this width */
+async function build() {
+  const kept = document.activeElement?.dataset?.tab;
+  parts = [];
+  built = what();
+  if (state.phase !== 'in') {
+    set(app, {class: 'gate'});
+    app.replaceChildren(gate(), button({name: t('language'), icon: 'globe', bare: true, class: 'round corner', run: () => tongues(shell)}));
+    app.querySelector('[tabindex="-1"]').focus({preventScroll: true});
+    return;
+  }
+  if (!mine().some(s => s.id === section))
+    section = first();
+  const one = mine().find(s => s.id === section), docked = wide.matches && level() >= 2 && section !== 'remote' && !one.wide;
+  const tab = s => button({name: t(s.name), icon: s.icon, 'data-tab': s.id, 'aria-current': s.id === section ? 'page' : null,
+    run: () => shell.open(s.id)});
+  const name = el('small', {dir: 'auto'}), more = () => about(shell);
+  const main = el('main', {class: one.id});
+  const lost = el('div', {class: 'lost', role: 'status', hidden: true}, el('span', {class: 'spin'}), el('span'));
+  const film = {pic: el('span', {class: 'ph'}), title: el('b', {dir: 'auto'}), rest: el('span', {class: 'num'})};
+  const pp = button({name: '', icon: 'play', bare: true, class: 'round', run: () => act('playpause')});
+  const mini = el('div', {class: 'mini'}, film.pic,
+    el('button', {type: 'button', class: 't', on: {click: () => shell.open('now')}}, film.title, film.rest), pp);
+  const dock = docked && [focusBox(), disc(), keys(shell)];
+  set(app, {class: ['in', docked ? 'docked' : '', `on-${section}`].join(' ')});
+  app.replaceChildren(
+    el('nav', {class: 'rail', 'aria-label': t('sections')}, el('span', {class: 'ecl'}), ...mine().map(tab),
+      button({name: t('about'), icon: 'phone', class: 'end', run: more})),
+    el('div', {class: 'body'},
+      el('header', {class: 'head'}, el('span', {class: 'ecl'}), el('div', {class: 'where'}, 'Hades', name),
+        button({name: t('about'), icon: 'phone', bare: true, class: 'round sys', run: more})), main),
+    ...dock ? [el('aside', {class: 'dock', 'aria-label': t('remote')}, ...dock.map(p => p.node))] : [],
+    el('div', {class: 'nav'}, mini, mine().length > 1 && el('nav', {class: 'tabs', 'aria-label': t('sections')}, ...mine().map(tab))),
+    lost);
+  parts.push(...dock || [], {update() {
+    set(name, {text: state.tv?.name || ''});
+    set(app, {'data-lost': state.lost ? 'yes' : null});
+    lost.hidden = !state.lost;
+    if (state.lost)
+      set(lost.lastChild, {text: Date.now() - state.lost > 20000 ? t('lost.long') : t('lost')});
+    mini.hidden = !plays() || section === 'now' || section === 'remote';
+    if (!mini.hidden) {
+      const url = picture(refresh), s = state.now.s === 'play';
+      set(film.title, {text: plain(state.now.title)});
+      set(film.rest, {text: left()});
+      film.pic.replaceChildren(url ? el('img', {src: url, alt: ''}) : icon('play'));
+      pp.replaceChildren(icon(s ? 'pause' : 'play'));
+      set(pp, {'aria-label': s ? t('pause') : t('play')});
+    }
+  }});
+  const make = one.make || (await one.load()).default;
+  if (!main.isConnected)
+    return; // (another one was opened while this one came)
+  const part = make(shell);
+  main.append(part.node);
+  parts.push(part);
+  refresh();
+  solid();
+  if (kept)
+    app.querySelector(`[data-tab="${kept}"]:not([hidden])`)?.focus({preventScroll: true});
+}
+
+function refresh() {
+  for (const part of parts)
+    part.update();
+}
+watch(() => {
+  if (what() !== built) {
+    // (what was open over the page was of what there was before)
+    if (what().split(',')[0] !== built.split(',')[0])
+      shut();
+    build();
+  } else
+    refresh();
+  if (state.phase !== 'in')
+    return;
+  const black = !!document.querySelector('.dark');
+  writing();
+  if (black)
+    afterwards(dark);
+});
+wide.addEventListener('change', () => state.phase === 'in' && build());
+setInterval(() => !document.hidden && state.phase === 'in' && refresh(), 500);
+const solid = () => app.querySelector('.head')?.classList.toggle('solid', scrollY > 30);
+addEventListener('scroll', solid, {passive: true});
+addEventListener('pointerdown', () => state.lost && hurry());
+shortcut({keys: ['?'], when: () => !covered() && state.phase === 'in', run: () => about(shell), name: 'keys', shows: '?'});
+
+begin(shell);
+await language();
+document.title = 'LibreELEC Hades';
+start();
