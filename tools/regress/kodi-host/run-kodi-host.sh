@@ -2213,6 +2213,9 @@ mutant_item() { # <mutant> <test> <expected>
       if [ "$want" = exit ] && [[ $t = audio-* ]]; then
         if [ "$e" = 66 ] && audio_race "$D/run.log" "$name"; then
           v="PASSED ThreadSanitizer reports a data race, exit $e"
+        elif [ "$t" = audio-close ] && [ "$e" = 1 ] &&
+             grep -a -q '^SUMMARY: AddressSanitizer: heap-use-after-free .* in ActiveAE::' "$D/run.log"; then
+          v="PASSED AddressSanitizer reports a use of freed memory, exit $e"
         else v="FAILED expected a ThreadSanitizer data race, exit $e"; fi
       elif [ "$want" = exit ]; then
         if [ -n "$e" ] && [ "$e" != 0 ]; then v="PASSED it fails as it must: exit $e; $(grep -a -m1 -E 'ERROR: [A-Za-z]+Sanitizer|WARNING: ThreadSanitizer|^FAIL' $D/run.log | cut -c1-120)"
