@@ -1,0 +1,972 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:52 +0000
+Subject: [PATCH] [Hades][Video] Add the windows of the picture by hand
+
+Sliders at the side of the film that plays, as the controls of a
+projector are, from the settings and from the video menu: the film's,
+and the display's for the kind of picture that is seen. Each one says
+whether it acts now and, if not, why, and what it does. One button takes
+everything back to the centre. Another shows half of the film without
+the adjustment of the display, and the window moves out of the way while
+it does: at the side of the film it covered the other half. The box of
+the help has the lines that these texts need, for the projector too.
+---
+ addons/skin.estuary/xml/DialogSettings.xml    |   4 +-
+ .../xml/Includes_SettingsDialog.xml           |  12 +-
+ addons/skin.estuary/xml/Timers.xml            |   4 +-
+ addons/skin.estuary/xml/VideoOSD.xml          |   2 +-
+ xbmc/dialogs/CMakeLists.txt                   |   6 +
+ xbmc/dialogs/GUIDialogHadesPicture.cpp        | 529 ++++++++++++++++++
+ xbmc/dialogs/GUIDialogHadesPicture.h          |  91 +++
+ xbmc/guilib/GUIWindowManager.cpp              |   3 +
+ xbmc/guilib/WindowIDs.h                       |   2 +
+ xbmc/input/WindowTranslator.cpp               |   1 +
+ xbmc/network/hadesweb/Windows.h               |   1 +
+ xbmc/settings/DisplaySettings.cpp             |   6 +
+ xbmc/settings/Settings.cpp                    |  10 +
+ xbmc/settings/dialogs/GUIDialogSettingsBase.h |   2 +-
+ xbmc/video/dialogs/GUIDialogVideoOSD.cpp      |   1 +
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp |  16 +
+ 16 files changed, 678 insertions(+), 12 deletions(-)
+ create mode 100644 xbmc/dialogs/GUIDialogHadesPicture.cpp
+ create mode 100644 xbmc/dialogs/GUIDialogHadesPicture.h
+
+diff --git a/addons/skin.estuary/xml/DialogSettings.xml b/addons/skin.estuary/xml/DialogSettings.xml
+index b397d7f42ef3f038bc5a9cbc5a170946e3c7a535..dcc6f5c3f2dc7da5af1e83d127ab19745b23617e 100644
+--- a/addons/skin.estuary/xml/DialogSettings.xml
++++ b/addons/skin.estuary/xml/DialogSettings.xml
+@@ -3,7 +3,7 @@
+ 	<defaultcontrol>5</defaultcontrol>
+ 	<include>Animation_DialogPopupOpenClose</include>
+ 	<controls>
+-		<include condition="!$EXP[HadesProjectorOverFilm]">DialogSettingsMiddle</include>
+-		<include condition="$EXP[HadesProjectorOverFilm]">DialogSettingsAside</include>
++		<include condition="!$EXP[HadesControlsOverFilm]">DialogSettingsMiddle</include>
++		<include condition="$EXP[HadesControlsOverFilm]">DialogSettingsAside</include>
+ 	</controls>
+ </window>
+diff --git a/addons/skin.estuary/xml/Includes_SettingsDialog.xml b/addons/skin.estuary/xml/Includes_SettingsDialog.xml
+index ed7760461a7bd816689d6dceae4a1c59b82ebe3b..8f411a7421f4c11bf91fce7e11b06cd389074fdd 100644
+--- a/addons/skin.estuary/xml/Includes_SettingsDialog.xml
++++ b/addons/skin.estuary/xml/Includes_SettingsDialog.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+ <includes>
+-	<!-- Hades: the controls of a projector are used with the film in view: at the side of it, and nothing darkened -->
+-	<expression name="HadesProjectorOverFilm">Window.IsActive(hadesprojector) + Player.HasVideo</expression>
++	<!-- Hades: the controls of a projector and the picture by hand are used with the film in view: at the side of it, and nothing darkened -->
++	<expression name="HadesControlsOverFilm">[Window.IsActive(hadesprojector) + Player.HasVideo] | [Window.IsActive(hadespicture) + Player.HasVideo]</expression>
+ 	<include name="DialogSettingsMiddle">
+ 		<control type="group">
+ 			<top>105</top>
+@@ -120,13 +120,13 @@
+ 	<include name="DialogSettingsAside">
+ 		<control type="group">
+ 			<right>40</right>
+-			<top>105</top>
++			<top>88</top>
+ 			<width>960</width>
+ 			<include>Animation_DialogPopupVisible</include>
+ 			<visible>!Window.IsVisible(sliderdialog)</visible>
+ 			<include content="DialogBackgroundCommons">
+ 				<param name="width" value="960" />
+-				<param name="height" value="870" />
++				<param name="height" value="905" />
+ 				<param name="header_label" value="" />
+ 				<param name="header_id" value="2" />
+ 				<param name="darken_bg" value="false" />
+@@ -192,8 +192,8 @@
+ 				<description>description area</description>
+ 				<left>40</left>
+ 				<top>704</top>
+-				<width>560</width>
+-				<height>150</height>
++				<width>590</width>
++				<height>187</height>
+ 				<font>font10</font>
+ 				<textcolor>button_focus</textcolor>
+ 				<autoscroll time="3000" delay="5000" repeat="5000">true</autoscroll>
+diff --git a/addons/skin.estuary/xml/Timers.xml b/addons/skin.estuary/xml/Timers.xml
+index bb7ced36c36066b9a0db8232821e460b701394c7..0580546278a3f3e9d8b4803e0063e8fc4e08e3f3 100644
+--- a/addons/skin.estuary/xml/Timers.xml
++++ b/addons/skin.estuary/xml/Timers.xml
+@@ -3,8 +3,8 @@
+     <timer>
+         <name>autoclosevideoosd</name>
+         <description>Timer to auto close the video OSD (if enabled in the skin settings)</description>
+-        <start reset="true">Window.IsActive(videoosd) + Skin.HasSetting(OSDAutoClose) + !String.IsEqual(window(home).Property(settingsdialog_content),osd) + !Window.IsActive(osdsubtitlesettings) + !Window.IsActive(osdaudiosettings) + !Window.IsActive(osdvideosettings) + !Window.IsActive(hadesprojector) + !Window.IsActive(OSDCMSSettings)</start>
+-        <reset>Window.IsActive(videoosd) + !System.IdleTime(1) + Integer.IsGreaterOrEqual(Skin.TimerElapsedSecs(autoclosevideoosd), 1) | String.IsEqual(window(home).Property(settingsdialog_content),osd) | Window.IsActive(osdsubtitlesettings) | Window.IsActive(osdaudiosettings) | Window.IsActive(osdvideosettings) | Window.IsActive(hadesprojector) | Window.IsActive(OSDCMSSettings)</reset>
++        <start reset="true">Window.IsActive(videoosd) + Skin.HasSetting(OSDAutoClose) + !String.IsEqual(window(home).Property(settingsdialog_content),osd) + !Window.IsActive(osdsubtitlesettings) + !Window.IsActive(osdaudiosettings) + !Window.IsActive(osdvideosettings) + !Window.IsActive(hadesprojector) + !Window.IsActive(hadespicture) + !Window.IsActive(OSDCMSSettings)</start>
++        <reset>Window.IsActive(videoosd) + !System.IdleTime(1) + Integer.IsGreaterOrEqual(Skin.TimerElapsedSecs(autoclosevideoosd), 1) | String.IsEqual(window(home).Property(settingsdialog_content),osd) | Window.IsActive(osdsubtitlesettings) | Window.IsActive(osdaudiosettings) | Window.IsActive(osdvideosettings) | Window.IsActive(hadesprojector) | Window.IsActive(hadespicture) | Window.IsActive(OSDCMSSettings)</reset>
+         <stop>!Window.IsActive(videoosd) | String.IsEmpty(Skin.String(OSDAutoCloseTime)) + Integer.IsGreaterOrEqual(Skin.TimerElapsedSecs(autoclosevideoosd), 4) | !String.IsEmpty(Skin.String(OSDAutoCloseTime)) + Integer.IsGreaterOrEqual(Skin.TimerElapsedSecs(autoclosevideoosd),Skin.Numeric(OSDAutoCloseTime))</stop>
+         <onstop>Dialog.Close(videoosd)</onstop>
+     </timer>
+diff --git a/addons/skin.estuary/xml/VideoOSD.xml b/addons/skin.estuary/xml/VideoOSD.xml
+index 880f24f5b941cb9d45fff3c1489b31b53ed43afd..bacf2ed5ce416678176989ea219c8a960d255bd8 100644
+--- a/addons/skin.estuary/xml/VideoOSD.xml
++++ b/addons/skin.estuary/xml/VideoOSD.xml
+@@ -21,7 +21,7 @@
+ 			<include>HadesOsdInsetUp</include>
+ 			<bottom>0</bottom>
+ 			<height>180</height>
+-			<visible>![Window.IsVisible(SliderDialog) | Window.IsVisible(1110) | Window.IsVisible(osdaudiosettings) | Window.IsVisible(osdvideosettings) | Window.IsVisible(hadesprojector) | Window.IsVisible(VideoBookmarks) | Window.IsVisible(playerprocessinfo) | Window.IsVisible(osdcmssettings) | Window.IsVisible(PVROSDChannels) | Window.IsVisible(pvrchannelguide)]</visible>
++			<visible>![Window.IsVisible(SliderDialog) | Window.IsVisible(1110) | Window.IsVisible(osdaudiosettings) | Window.IsVisible(osdvideosettings) | Window.IsVisible(hadesprojector) | Window.IsVisible(hadespicture) | Window.IsVisible(VideoBookmarks) | Window.IsVisible(playerprocessinfo) | Window.IsVisible(osdcmssettings) | Window.IsVisible(PVROSDChannels) | Window.IsVisible(pvrchannelguide)]</visible>
+ 			<animation effect="fade" time="200">VisibleChange</animation>
+ 			<control type="label">
+ 				<animation effect="slide" end="0,-20" time="150" condition="VideoPlayer.Content(LiveTV)">conditional</animation>
+diff --git a/xbmc/dialogs/CMakeLists.txt b/xbmc/dialogs/CMakeLists.txt
+index c2c3cc568b152ca0b8ce57d9f5d40e2fd91797eb..3b2c9da9ec549f50bf20df5832c098ac08252ab9 100644
+--- a/xbmc/dialogs/CMakeLists.txt
++++ b/xbmc/dialogs/CMakeLists.txt
+@@ -78,6 +78,7 @@ if(ENABLE_DVBRIDGE)
+                       GUIDialogHadesMiniInfo.cpp
+                       GUIDialogHadesOverlay.cpp
+                       GUIDialogHadesPhone.cpp
++                      GUIDialogHadesPicture.cpp
+                       GUIDialogHadesScopes.cpp
+                       HadesPanelActions.cpp)
+   list(APPEND HEADERS GUIDialogHadesBadges.h
+@@ -85,8 +86,13 @@ if(ENABLE_DVBRIDGE)
+                       GUIDialogHadesMiniInfo.h
+                       GUIDialogHadesOverlay.h
+                       GUIDialogHadesPhone.h
++                      GUIDialogHadesPicture.h
+                       GUIDialogHadesScopes.h
+                       HadesPanelActions.h)
+ endif()
+ 
+ core_add_library(dialogs)
++if(ENABLE_DVBRIDGE)
++  # Hades: the picture by hand (windowing/gbm/PictureByHandKodi.h)
++  target_link_libraries(${CORE_LIBRARY} PRIVATE dvbridge_core)
++endif()
+diff --git a/xbmc/dialogs/GUIDialogHadesPicture.cpp b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfc949ff1cfd494a73ba99ae5a11564c509c8154
+--- /dev/null
++++ b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+@@ -0,0 +1,529 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "GUIDialogHadesPicture.h"
++
++#include "GUIDialogKaiToast.h"
++#include "ServiceBroker.h"
++#include "addons/Skin.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "input/actions/Action.h"
++#include "input/actions/ActionIDs.h"
++#include "messaging/ApplicationMessenger.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "settings/HadesProfiles.h"
++#include "settings/HadesProfilesKodi.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
++#include "settings/lib/SettingDefinitions.h"
++#include "settings/lib/SettingsManager.h"
++#include "settings/windows/GUIControlSettings.h"
++#include "utils/StringUtils.h"
++#include "windowing/gbm/WinSystemGbmGLESContext.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++
++namespace BY_HAND = KODI::WINDOWING::GBM::BY_HAND;
++using KODI::WINDOWING::GBM::CWinSystemGbmGLESContext;
++using namespace std::chrono_literals;
++
++namespace
++{
++constexpr const char* RESET = "hades.back";
++constexpr const char* HALF = "hades.half";
++//! The numbers of the display's colours, one by one: "hades.colour0" to 7
++constexpr const char* COLOUR = "hades.colour";
++//! White of the films, where nothing was typed yet
++constexpr std::array<float, 8> PRIMARIES_709{0.64f, 0.33f, 0.30f, 0.60f, 0.15f, 0.06f, 0.3127f, 0.3290f};
++
++const CLocalizeStrings& Strings()
++{
++  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++}
++
++std::shared_ptr<CSettings> Settings()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  return component ? component->GetSettings() : nullptr;
++}
++
++CWinSystemGbmGLESContext* Window()
++{
++  return dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++}
++
++bool Playing()
++{
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  return player && player->IsPlayingVideo();
++}
++
++//! The labels and the helps of the fine adjustment, in the order of BY_HAND::FineValues(), and how a value is written
++struct FineWords
++{
++  int label;
++  int help;
++  const char* format;
++};
++constexpr std::array<FineWords, 11> FINE_WORDS{{{66785, 66796, "{:+.1f} %"},
++                                                {66786, 66797, "{:+.1f} %"},
++                                                {66787, 66798, "{:+.2f}"},
++                                                {66788, 66799, "{:+.1f} %"},
++                                                {66789, 66799, "{:+.1f} %"},
++                                                {66790, 66799, "{:+.1f} %"},
++                                                {66791, 66800, "{:+.1f} %"},
++                                                {66792, 66800, "{:+.1f} %"},
++                                                {66793, 66800, "{:+.1f} %"},
++                                                {66794, 66801, "{:.0f} K"},
++                                                {66795, 66802, "{:+.1f}"}}};
++
++//! The settings of the film, in the order of the window
++constexpr std::array<const char*, 23> FILM{
++    CSettings::SETTING_VIDEOSCREEN_HADESMAPMIDTONES, CSettings::SETTING_VIDEOSCREEN_HADESMAPSHADOWS,
++    CSettings::SETTING_VIDEOSCREEN_HADESMAPSHOULDER, CSettings::SETTING_VIDEOSCREEN_HADESMAPSTART,
++    CSettings::SETTING_VIDEOSCREEN_HADESMAPCOLOUR,   CSettings::SETTING_VIDEOSCREEN_HADESCURVE,
++    CSettings::SETTING_VIDEOSCREEN_HADESSCENERISE,   CSettings::SETTING_VIDEOSCREEN_HADESSCENEFALL,
++    CSettings::SETTING_VIDEOSCREEN_HADESFILMPEAK,    CSettings::SETTING_VIDEOSCREEN_HADESSATURATION,
++    CSettings::SETTING_VIDEOSCREEN_HADESHUE,         CSettings::SETTING_VIDEOSCREEN_HADESSATRED,
++    CSettings::SETTING_VIDEOSCREEN_HADESSATYELLOW,   CSettings::SETTING_VIDEOSCREEN_HADESSATGREEN,
++    CSettings::SETTING_VIDEOSCREEN_HADESSATCYAN,     CSettings::SETTING_VIDEOSCREEN_HADESSATBLUE,
++    CSettings::SETTING_VIDEOSCREEN_HADESSATMAGENTA,  CSettings::SETTING_VIDEOSCREEN_HADESHUERED,
++    CSettings::SETTING_VIDEOSCREEN_HADESHUEYELLOW,   CSettings::SETTING_VIDEOSCREEN_HADESHUEGREEN,
++    CSettings::SETTING_VIDEOSCREEN_HADESHUECYAN,     CSettings::SETTING_VIDEOSCREEN_HADESHUEBLUE,
++    CSettings::SETTING_VIDEOSCREEN_HADESHUEMAGENTA};
++
++using Filler = void (*)(const std::shared_ptr<const CSetting>&, std::vector<IntegerSettingOption>&, int&);
++Filler FillerOf(const std::string& id)
++{
++  return id == CSettings::SETTING_VIDEOSCREEN_HADESCURVE       ? &CGUIDialogHadesPicture::CurvesFiller
++         : id == CSettings::SETTING_VIDEOSCREEN_HADESSCENERISE ? &CGUIDialogHadesPicture::RisesFiller
++         : id == CSettings::SETTING_VIDEOSCREEN_HADESSCENEFALL ? &CGUIDialogHadesPicture::FallsFiller
++         : id == CSettings::SETTING_VIDEOSCREEN_HADESFILMPEAK  ? &CGUIDialogHadesPicture::PeaksFiller
++                                                               : nullptr;
++}
++
++const char* FineSetting(bool sdr)
++{
++  return sdr ? CSettings::SETTING_VIDEOSCREEN_HADESFINESDR : CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR;
++}
++
++void Times(std::vector<IntegerSettingOption>& list, int first)
++{
++  list.emplace_back(Strings().Get(first), 0);
++  // (finer where it is short)
++  for (int tenths = 1; tenths <= 100; tenths += tenths < 20 ? 1 : tenths < 50 ? 5 : 10)
++    list.emplace_back(StringUtils::Format(Strings().Get(66764), static_cast<float>(tenths) / 10.0f), tenths);
++}
++} // namespace
++
++CGUIDialogHadesPicture::CGUIDialogHadesPicture()
++  : CGUIDialogSettingsManualBase(WINDOW_DIALOG_HADES_PICTURE, "DialogSettings.xml")
++{
++}
++
++void CGUIDialogHadesPicture::Show(What what)
++{
++  auto* gui = CServiceBroker::GetGUI();
++  auto* dialog = gui ? gui->GetWindowManager().GetWindow<CGUIDialogHadesPicture>(WINDOW_DIALOG_HADES_PICTURE) : nullptr;
++  if (!dialog || dialog->IsDialogRunning())
++    return;
++  dialog->m_what = what;
++  dialog->Open();
++}
++
++void CGUIDialogHadesPicture::ShowNext(What what)
++{
++  auto* gui = CServiceBroker::GetGUI();
++  auto* dialog = gui ? gui->GetWindowManager().GetWindow<CGUIDialogHadesPicture>(WINDOW_DIALOG_HADES_PICTURE) : nullptr;
++  if (!dialog || dialog->IsDialogRunning())
++    return;
++  dialog->m_what = what;
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTIVATE_WINDOW, WINDOW_DIALOG_HADES_PICTURE, 0);
++}
++
++CGUIDialogHadesPicture::What CGUIDialogHadesPicture::Display()
++{
++  const auto* window = Window();
++  return window && window->OutputTakesSdrAdjustment() ? What::DISPLAY_SDR : What::DISPLAY_HDR;
++}
++
++bool CGUIDialogHadesPicture::ShowOf(const std::string& setting)
++{
++  if (setting == CSettings::SETTING_VIDEOSCREEN_HADESFINESDR)
++    Show(What::DISPLAY_SDR);
++  else if (setting == CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR)
++    Show(What::DISPLAY_HDR);
++  else if (setting == CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS)
++    Show(What::COLOURS);
++  else
++    return false;
++  return true;
++}
++
++void CGUIDialogHadesPicture::SetupView()
++{
++  CGUIDialogSettingsManualBase::SetupView();
++  SetHeading(m_what == What::DISPLAY_SDR   ? 66732
++             : m_what == What::DISPLAY_HDR ? 66734
++             : m_what == What::COLOURS     ? 66739
++                                           : 66817);
++  // (every change acts at once: there is nothing to accept nor to take back, but the button that puts all of it back)
++  SET_CONTROL_HIDDEN(CONTROL_SETTINGS_OKAY_BUTTON);
++  SET_CONTROL_HIDDEN(CONTROL_SETTINGS_CUSTOM_BUTTON);
++  SET_CONTROL_LABEL(CONTROL_SETTINGS_CANCEL_BUTTON, 15067);
++}
++
++void CGUIDialogHadesPicture::InitializeSettings()
++{
++  CGUIDialogSettingsManualBase::InitializeSettings();
++  const std::shared_ptr<CSettingCategory> category = AddCategory("hadespicture", -1);
++  const std::shared_ptr<CSettingGroup> values = category ? AddGroup(category) : nullptr;
++  const std::shared_ptr<CSettingGroup> actions = category ? AddGroup(category) : nullptr;
++  if (!values || !actions)
++    return;
++  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++  const bool popup = skin && skin->HasSkinFile("DialogSlider.xml");
++  switch (m_what)
++  {
++    case What::DISPLAY_SDR:
++    case What::DISPLAY_HDR:
++      InitializeDisplay(values, popup);
++      // (with a film to compare)
++      if (Playing())
++        AddButton(actions, HALF, 66805, SettingLevel::Basic, "", false, true, 66806);
++      break;
++    case What::COLOURS:
++      InitializeColours(values);
++      break;
++    case What::FILM:
++      InitializeFilm(values, popup);
++      break;
++  }
++  AddButton(actions, RESET, 66803, SettingLevel::Basic, "", false, true, 66804);
++}
++
++void CGUIDialogHadesPicture::InitializeDisplay(const std::shared_ptr<CSettingGroup>& group, bool popup)
++{
++  using KODI::WINDOWING::GBM::DISPLAY_LUT::Kind;
++  dvbridge_fine fine = BY_HAND::Fine(m_what == What::DISPLAY_SDR ? Kind::SDR : Kind::HDR);
++  for (size_t i = 0; i < FINE_WORDS.size(); ++i)
++  {
++    const BY_HAND::FineValue& value = BY_HAND::FineValues()[i];
++    AddSlider(group, value.name, FINE_WORDS[i].label, SettingLevel::Basic, value.of(fine), FINE_WORDS[i].format,
++              value.low, value.step, value.high, FINE_WORDS[i].label, popup, false, true, FINE_WORDS[i].help);
++  }
++}
++
++void CGUIDialogHadesPicture::InitializeColours(const std::shared_ptr<CSettingGroup>& group)
++{
++  // (typed, one by one: a meter gives them with four decimals)
++  const BY_HAND::Colours colours = BY_HAND::DisplayColours().value_or(PRIMARIES_709);
++  for (int i = 0; i < static_cast<int>(colours.size()); ++i)
++    AddEdit(group, COLOUR + std::to_string(i), 66807 + i, SettingLevel::Basic, BY_HAND::Number(colours[i], 4), false,
++            false, 66807 + i, false, true, 66815);
++}
++
++void CGUIDialogHadesPicture::InitializeFilm(const std::shared_ptr<CSettingGroup>& group, bool popup)
++{
++  const auto settings = Settings();
++  if (!settings)
++    return;
++  for (const char* id : FILM)
++  {
++    const auto now = std::dynamic_pointer_cast<CSettingInt>(settings->GetSetting(id));
++    if (!now)
++      continue;
++    // (what a profile gives the film that plays is changed in the profile: moved here, it would do nothing)
++    const std::optional<int> given = KODI::SETTINGS::PROFILES::Override(id, 0);
++    const int value = given.value_or(now->GetValue());
++    const int help = given ? 66819 : now->GetHelp();
++    std::shared_ptr<CSetting> made;
++    if (const Filler filler = FillerOf(id))
++      made = AddList(group, id, now->GetLabel(), SettingLevel::Basic, value, filler, now->GetLabel(), true, help);
++    else
++      made = AddSlider(group, id, now->GetLabel(), SettingLevel::Basic, value,
++                       std::string_view(id).find("hue") == std::string_view::npos ? 66765 : 66766, now->GetMinimum(),
++                       now->GetStep(), now->GetMaximum(), now->GetLabel(), popup, false, true, help);
++    if (made && given)
++      made->SetEnabled(false);
++  }
++}
++
++void CGUIDialogHadesPicture::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
++{
++  if (!setting)
++    return;
++  // (its control shows the new value, also one that the window sets itself)
++  CGUIDialogSettingsManualBase::OnSettingChanged(setting);
++  if (m_putting)
++    return;
++  const auto settings = Settings();
++  if (!settings)
++    return;
++  const std::string& id = setting->GetId();
++  if (m_what == What::FILM)
++  {
++    if (const auto value = std::dynamic_pointer_cast<const CSettingInt>(setting))
++      settings->SetInt(id, value->GetValue());
++    return;
++  }
++  if (m_what == What::COLOURS)
++  {
++    BY_HAND::Colours colours = BY_HAND::DisplayColours().value_or(PRIMARIES_709);
++    const auto text = std::dynamic_pointer_cast<const CSettingString>(setting);
++    if (!text || !id.starts_with(COLOUR))
++      return;
++    const size_t at = static_cast<size_t>(id.back() - '0');
++    std::string typed = text->GetValue();
++    // (a comma where the language writes one)
++    StringUtils::Replace(typed, ',', '.');
++    const auto value = BY_HAND::NumberOf(typed);
++    if (at >= colours.size() || !value || !(*value > 0.0) || !(*value < 1.0))
++    {
++      CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, Strings().Get(66739), Strings().Get(66816));
++      return;
++    }
++    colours[at] = static_cast<float>(*value);
++    settings->SetString(CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS, BY_HAND::ColoursText(colours));
++    return;
++  }
++  const auto value = std::dynamic_pointer_cast<const CSettingNumber>(setting);
++  if (!value)
++    return;
++  const bool sdr = m_what == What::DISPLAY_SDR;
++  using KODI::WINDOWING::GBM::DISPLAY_LUT::Kind;
++  dvbridge_fine fine = BY_HAND::Fine(sdr ? Kind::SDR : Kind::HDR);
++  for (const BY_HAND::FineValue& v : BY_HAND::FineValues())
++    if (id == v.name)
++      v.of(fine) = static_cast<float>(value->GetValue());
++  settings->SetString(FineSetting(sdr), BY_HAND::FineText(fine));
++}
++
++void CGUIDialogHadesPicture::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
++{
++  if (!setting)
++    return;
++  CGUIDialogSettingsManualBase::OnSettingAction(setting);
++  if (setting->GetId() == RESET)
++    BackToNormal();
++  else if (setting->GetId() == HALF)
++  {
++    if (auto* window = Window(); window && Playing())
++    {
++      window->ShowLutHalf(15s);
++      Aside(true);
++    }
++  }
++}
++
++std::string CGUIDialogHadesPicture::StateText(const CSetting& setting) const
++{
++  using BY_HAND::Part;
++  using BY_HAND::State;
++  const auto* window = Window();
++  if (!window)
++    return {};
++  const std::string& id = setting.GetId();
++  Part part = Part::COLOURS;
++  if (m_what == What::FILM)
++  {
++    const auto* value = dynamic_cast<const CSettingInt*>(&setting);
++    if (!value || value->GetValue() == 0)
++      return {};
++    part = id == CSettings::SETTING_VIDEOSCREEN_HADESSCENERISE || id == CSettings::SETTING_VIDEOSCREEN_HADESSCENEFALL
++               ? Part::SPEED
++           : id == CSettings::SETTING_VIDEOSCREEN_HADESFILMPEAK ? Part::PEAK
++           : id == CSettings::SETTING_VIDEOSCREEN_HADESCURVE || id.starts_with("videoscreen.hadesmap") ? Part::CURVE
++                                                                                                        : Part::COLOUR;
++  }
++  else if (m_what != What::COLOURS)
++  {
++    // (the other adjustment, for the kind of picture that does not go out now: nothing to say of it)
++    if (window->OutputTakesSdrAdjustment() != (m_what == What::DISPLAY_SDR))
++      return {};
++    const auto* value = dynamic_cast<const CSettingNumber*>(&setting);
++    const auto known = std::ranges::find_if(BY_HAND::FineValues(), [&id](const auto& v) { return id == v.name; });
++    if (!value || known == BY_HAND::FineValues().end() ||
++        std::abs(value->GetValue() - static_cast<double>(known->centre)) < 0.5 * static_cast<double>(known->step))
++      return {};
++    part = Part::FINE;
++  }
++  else if (!id.starts_with(COLOUR))
++    return {};
++  const State state = window->HandNow()[static_cast<size_t>(part)].state;
++  return state == State::CENTRE || state == State::NO_VIDEO ? "" : Strings().Get(BY_HAND::StateWord(state));
++}
++
++CVariant CGUIDialogHadesPicture::HadesHelp(const std::shared_ptr<CSetting>& setting) const
++{
++  m_stateTold = StateText(*setting);
++  const std::string help = setting->GetHelp() >= 0 ? GetLocalizedString(setting->GetHelp()) : "";
++  return CVariant{m_stateTold.empty() ? help : "[B]" + m_stateTold + "[/B][CR]" + help};
++}
++
++void CGUIDialogHadesPicture::Aside(bool aside)
++{
++  if (m_aside == aside)
++    return;
++  m_aside = aside;
++  CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
++}
++
++void CGUIDialogHadesPicture::Render()
++{
++  // (beside the film it covers the half that has the adjustments)
++  if (!m_aside)
++    CGUIDialogSettingsManualBase::Render();
++}
++
++bool CGUIDialogHadesPicture::OnAction(const CAction& action)
++{
++  if (m_aside)
++    switch (action.GetID())
++    {
++      // (the key that brings the window back does nothing else: what has the focus was not seen)
++      case ACTION_MOVE_LEFT:
++      case ACTION_MOVE_RIGHT:
++      case ACTION_MOVE_UP:
++      case ACTION_MOVE_DOWN:
++      case ACTION_PAGE_UP:
++      case ACTION_PAGE_DOWN:
++      case ACTION_SELECT_ITEM:
++      case ACTION_PREVIOUS_MENU:
++      case ACTION_NAV_BACK:
++      case ACTION_MOUSE_LEFT_CLICK:
++      case ACTION_MOUSE_RIGHT_CLICK:
++        if (auto* window = Window())
++          window->ShowLutHalf(0s);
++        Aside(false);
++        return true;
++      default:
++        break;
++    }
++  return CGUIDialogSettingsManualBase::OnAction(action);
++}
++
++void CGUIDialogHadesPicture::OnDeinitWindow(int nextWindowID)
++{
++  Aside(false);
++  CGUIDialogSettingsManualBase::OnDeinitWindow(nextWindowID);
++}
++
++void CGUIDialogHadesPicture::FrameMove()
++{
++  if (m_aside)
++    if (const auto* window = Window(); !window || !window->LutHalf() || !Playing())
++      Aside(false);
++  // (a change is in the picture a frame or two after it is made, and a video can begin or end behind the window)
++  if (const auto now = std::chrono::steady_clock::now(); now - m_stateWhen >= 250ms)
++  {
++    m_stateWhen = now;
++    const auto control = GetSettingControl(GetFocusedControlID());
++    if (const auto setting = control ? control->GetSetting() : nullptr; setting && StateText(*setting) != m_stateTold)
++      SetDescription(HadesHelp(setting));
++  }
++  CGUIDialogSettingsManualBase::FrameMove();
++}
++
++void CGUIDialogHadesPicture::BackToNormal()
++{
++  const auto settings = Settings();
++  if (!settings)
++    return;
++  m_putting = true;
++  if (m_what == What::FILM)
++    for (const char* id : FILM)
++    {
++      if (const auto shown = GetSettingsManager()->GetSetting(id); shown && shown->IsEnabled())
++      {
++        settings->SetInt(id, 0);
++        GetSettingsManager()->SetInt(id, 0);
++      }
++    }
++  else if (m_what == What::COLOURS)
++  {
++    settings->SetString(CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS, "");
++    for (int i = 0; i < static_cast<int>(PRIMARIES_709.size()); ++i)
++      GetSettingsManager()->SetString(COLOUR + std::to_string(i), BY_HAND::Number(PRIMARIES_709[i], 4));
++  }
++  else
++  {
++    settings->SetString(FineSetting(m_what == What::DISPLAY_SDR), "");
++    for (const BY_HAND::FineValue& value : BY_HAND::FineValues())
++      GetSettingsManager()->SetNumber(value.name, value.centre);
++  }
++  m_putting = false;
++}
++
++bool CGUIDialogHadesPicture::OnBack(int actionID)
++{
++  Save();
++  return CGUIDialogSettingsBase::OnBack(actionID);
++}
++
++bool CGUIDialogHadesPicture::Save()
++{
++  const auto settings = Settings();
++  if (!settings)
++    return true;
++  // (the colours are looked at all together: one by one, they pass through what no display has)
++  if (m_what == What::COLOURS)
++    if (!BY_HAND::ColoursWhy().empty())
++      CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, Strings().Get(66739), Strings().Get(66816));
++  settings->Save();
++  return true;
++}
++
++void CGUIDialogHadesPicture::CurvesFiller(const std::shared_ptr<const CSetting>& /*setting*/,
++                                          std::vector<IntegerSettingOption>& list,
++                                          int& current)
++{
++  list.emplace_back(Strings().Get(66760), 0);
++  bool found = current == 0;
++  for (const BY_HAND::Curve& curve : BY_HAND::Curves())
++  {
++    list.emplace_back(curve.name, curve.id);
++    found = found || curve.id == current;
++  }
++  // (one that was deleted: the automatic one is what is used)
++  if (!found)
++    current = 0;
++}
++
++void CGUIDialogHadesPicture::RisesFiller(const std::shared_ptr<const CSetting>& /*setting*/,
++                                         std::vector<IntegerSettingOption>& list,
++                                         int& /*current*/)
++{
++  Times(list, 66762);
++}
++
++void CGUIDialogHadesPicture::FallsFiller(const std::shared_ptr<const CSetting>& /*setting*/,
++                                         std::vector<IntegerSettingOption>& list,
++                                         int& /*current*/)
++{
++  Times(list, 66763);
++}
++
++void CGUIDialogHadesPicture::PeaksFiller(const std::shared_ptr<const CSetting>& /*setting*/,
++                                         std::vector<IntegerSettingOption>& list,
++                                         int& /*current*/)
++{
++  list.emplace_back(Strings().Get(66761), 0);
++  // (finer where it is low: what a display of a cinema or of a studio has)
++  for (int peak = 100; peak <= 10000; peak += peak < 1000 ? 50 : peak < 2000 ? 100 : peak < 4000 ? 250 : 500)
++    list.emplace_back(StringUtils::Format("{} cd/m²", peak), peak);
++}
+diff --git a/xbmc/dialogs/GUIDialogHadesPicture.h b/xbmc/dialogs/GUIDialogHadesPicture.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..72fccff4b026de54ce646de0f0734e23c0c91ac1
+--- /dev/null
++++ b/xbmc/dialogs/GUIDialogHadesPicture.h
+@@ -0,0 +1,91 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "settings/dialogs/GUIDialogSettingsManualBase.h"
++
++#include <chrono>
++#include <string>
++#include <vector>
++
++struct IntegerSettingOption;
++
++/*!
++ * \brief Hades (3.0): the picture by hand (windowing/gbm/PictureByHand.h) in a window of sliders over the film, in every
++ *        skin (DialogSettings.xml): what corrects the display, for SDR or for HDR, its own colours as a meter gives them,
++ *        or what changes the film. Each slider acts as it is moved, and says in its help whether it does and, if not, why.
++ *        One button puts all of the window back.
++ */
++class CGUIDialogHadesPicture : public CGUIDialogSettingsManualBase
++{
++public:
++  enum class What
++  {
++    DISPLAY_SDR,
++    DISPLAY_HDR,
++    COLOURS,
++    FILM,
++  };
++
++  CGUIDialogHadesPicture();
++  ~CGUIDialogHadesPicture() override = default;
++
++  static void Show(What what);
++  //! The same from the video settings of the player: in their place, over the film, once they are closed
++  static void ShowNext(What what);
++  //! ... that of the display for what it is shown now, SDR or HDR
++  static What Display();
++  //! The window that a setting opens (videoscreen.hadesfinesdr...); false: none of them
++  static bool ShowOf(const std::string& setting);
++
++  //! The values of the settings that offer more than an XML can say: the curves that the user drew, times and light
++  static void CurvesFiller(const std::shared_ptr<const CSetting>& setting,
++                           std::vector<IntegerSettingOption>& list,
++                           int& current);
++  static void RisesFiller(const std::shared_ptr<const CSetting>& setting,
++                          std::vector<IntegerSettingOption>& list,
++                          int& current);
++  static void FallsFiller(const std::shared_ptr<const CSetting>& setting,
++                          std::vector<IntegerSettingOption>& list,
++                          int& current);
++  static void PeaksFiller(const std::shared_ptr<const CSetting>& setting,
++                          std::vector<IntegerSettingOption>& list,
++                          int& current);
++
++protected:
++  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
++  void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;
++  bool AllowResettingSettings() const override { return false; }
++  bool Save() override;
++  bool OnBack(int actionID) override;
++  void SetupView() override;
++  void InitializeSettings() override;
++  void FrameMove() override;
++  void Render() override;
++  bool OnAction(const CAction& action) override;
++  void OnDeinitWindow(int nextWindowID) override;
++  //! The help of a value, after what became of it in the picture of now
++  CVariant HadesHelp(const std::shared_ptr<CSetting>& setting) const override;
++
++private:
++  //! ... empty where it is in its centre, or no video plays
++  std::string StateText(const CSetting& setting) const;
++  void InitializeDisplay(const std::shared_ptr<CSettingGroup>& group, bool popup);
++  void InitializeColours(const std::shared_ptr<CSettingGroup>& group);
++  void InitializeFilm(const std::shared_ptr<CSettingGroup>& group, bool popup);
++  void BackToNormal();
++
++  What m_what = What::FILM;
++  void Aside(bool aside);
++
++  bool m_putting = false; //!< the window sets its own sliders
++  bool m_aside = false; //!< the film is compared: nothing of the window is drawn over it
++  std::chrono::steady_clock::time_point m_stateWhen{}; //!< when the state was looked at last, and what is said of it
++  mutable std::string m_stateTold;
++};
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 1dc0f1c0e75aacd8e7ecedeeb79845d0b2b70e68..d0c49b1772ee23cc2a7850371eed8cbcdb75bfb5 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -135,6 +135,7 @@ void DiscardPayload(KODI::MESSAGING::ThreadMessage& msg)
+ #include "dialogs/GUIDialogHadesCompare.h"
+ #include "dialogs/GUIDialogHadesMiniInfo.h"
+ #include "dialogs/GUIDialogHadesPhone.h"
++#include "dialogs/GUIDialogHadesPicture.h"
+ #include "dialogs/GUIDialogHadesScopes.h"
+ #endif
+ #include "dialogs/GUIDialogPlayerProcessInfo.h"
+@@ -317,6 +318,7 @@ void CGUIWindowManager::CreateWindows()
+   Add(new CGUIDialogHadesCompare);
+   Add(new CGUIDialogHadesMiniInfo);
+   Add(new CGUIDialogHadesPhone);
++  Add(new CGUIDialogHadesPicture);
+ #endif
+   Add(new CGUIDialogSlider);
+   Add(new CGUIDialogMusicOSD);
+@@ -471,6 +473,7 @@ bool CGUIWindowManager::DestroyWindows()
+     DestroyWindow(WINDOW_DIALOG_HADES_BADGES);
+     DestroyWindow(WINDOW_DIALOG_HADES_COMPARE);
+     DestroyWindow(WINDOW_DIALOG_HADES_MINI_INFO);
++    DestroyWindow(WINDOW_DIALOG_HADES_PICTURE);
+ #endif
+     DestroyWindow(WINDOW_DIALOG_MUSIC_OSD);
+     DestroyWindow(WINDOW_DIALOG_VIS_PRESET_LIST);
+diff --git a/xbmc/guilib/WindowIDs.h b/xbmc/guilib/WindowIDs.h
+index 5461e0164afadd84fa504cce666f28fade88ea42..4c76fc6f2091fd876ad4fd73f97916695dbbdedf 100644
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -77,6 +77,8 @@
+ #define WINDOW_DIALOG_HADES_MINI_INFO 10194
+ //! Hades: letting a phone in to the page in its browser (CGUIDialogHadesPhone)
+ #define WINDOW_DIALOG_HADES_PHONE 10200
++//! Hades: the picture by hand, in a window of sliders (CGUIDialogHadesPicture)
++#define WINDOW_DIALOG_HADES_PICTURE 10193
+ //! Hades: the projector's own controls (CGUIDialogHadesProjector)
+ #define WINDOW_DIALOG_HADES_PROJECTOR 10201
+ #define WINDOW_DIALOG_MUSIC_OSD           10120
+diff --git a/xbmc/input/WindowTranslator.cpp b/xbmc/input/WindowTranslator.cpp
+index ea49b2421be86aacda1fadcdce772af821c5079c..9a46eb1fc3a5ee36a13eafa44b05d8452ea5904d 100644
+--- a/xbmc/input/WindowTranslator.cpp
++++ b/xbmc/input/WindowTranslator.cpp
+@@ -91,6 +91,7 @@ const CWindowTranslator::WindowMapByName CWindowTranslator::WindowMappingByName
+     {"playerprocessinfo", WINDOW_DIALOG_PLAYER_PROCESS_INFO},
+     {"hadesplayerinfo", WINDOW_DIALOG_HADES_PLAYER_INFO},
+     {"hadesscopes", WINDOW_DIALOG_HADES_SCOPES},
++    {"hadespicture", WINDOW_DIALOG_HADES_PICTURE},
+     {"hadesprojector", WINDOW_DIALOG_HADES_PROJECTOR},
+     {"hadessearch", WINDOW_HADES_SEARCH},
+     {"seekbar", WINDOW_DIALOG_SEEK_BAR},
+diff --git a/xbmc/network/hadesweb/Windows.h b/xbmc/network/hadesweb/Windows.h
+index 3557030ab8c04e91e493c976f24b78ae2764bf70..9468681c604b3f0f23820a334cb16f26894063da 100644
+--- a/xbmc/network/hadesweb/Windows.h
++++ b/xbmc/network/hadesweb/Windows.h
+@@ -148,6 +148,7 @@ inline constexpr std::array WINDOWS{
+     Window{WINDOW_DIALOG_CMS_OSD_SETTINGS, Place::PICTURE},
+     Window{WINDOW_DIALOG_HADES_SCOPES, Place::PICTURE},
+     Window{WINDOW_DIALOG_HADES_COMPARE, Place::PICTURE},
++    Window{WINDOW_DIALOG_HADES_PICTURE, Place::PICTURE},
+     Window{WINDOW_DIALOG_HADES_PROJECTOR, Place::PICTURE},
+     // the settings, the add-ons (their manager, not what they show), the files, and what restarts the PC
+     Window{WINDOW_SETTINGS_MENU, Place::SETUP},
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 7c2e639c4dd5b6ea4e3876bafb4aeed10c15c792..f60ea384f0d77e7fb7b872eac99727c57b054e37 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -13,6 +13,7 @@
+ #include "ServiceBroker.h"
+ #include "cores/VideoPlayer/VideoRenderers/ColorManager.h"
+ #include "dialogs/GUIDialogFileBrowser.h"
++#include "dialogs/GUIDialogHadesPicture.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "dialogs/GUIDialogSelect.h"
+ #include "filesystem/File.h"
+@@ -669,6 +670,11 @@ void CDisplaySettings::OnSettingAction(const std::shared_ptr<const CSetting>& se
+     ShowHadesPatterns();
+     return;
+   }
++#ifdef HAVE_DVBRIDGE
++  // Hades (3.0): the picture by hand: its window of sliders
++  if (CGUIDialogHadesPicture::ShowOf(settingId))
++    return;
++#endif
+   // Hades: the test of Dolby Vision through the converter behind the output (the window system has
+   // the output: CWinSystemGbm::TestDVConverter())
+   if (settingId == CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST)
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index f145e769a2ead7fcc6f9fc49b039f664851bc742..727f1a6e3e6f18347b7e5438f10fb544e1414686 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -66,6 +66,7 @@
+ #endif
+ #ifdef HAVE_DVBRIDGE
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++#include "dialogs/GUIDialogHadesPicture.h"
+ #include "windowing/gbm/DVEngineSettings.h"
+ #endif
+ #ifdef HAVE_GBM
+@@ -633,6 +634,13 @@ void CSettings::InitializeOptionFillers()
+       "playerqueuedatasizes", CPlayerSettings::SettingOptionsQueueDataSizesFiller);
+   GetSettingsManager()->RegisterSettingOptionsFiller(
+       "playerfastforwardspeeds", CPlayerSettings::SettingOptionsFastForwardSpeeds);
++#ifdef HAVE_DVBRIDGE
++  // Hades (3.0): the picture by hand (windowing/gbm/PictureByHand.h): the curves that the user drew, times and light
++  GetSettingsManager()->RegisterSettingOptionsFiller("hadescurves", CGUIDialogHadesPicture::CurvesFiller);
++  GetSettingsManager()->RegisterSettingOptionsFiller("hadesscenerises", CGUIDialogHadesPicture::RisesFiller);
++  GetSettingsManager()->RegisterSettingOptionsFiller("hadesscenefalls", CGUIDialogHadesPicture::FallsFiller);
++  GetSettingsManager()->RegisterSettingOptionsFiller("hadesfilmpeaks", CGUIDialogHadesPicture::PeaksFiller);
++#endif
+   // Hades: the picture modes and lens memories of the projector chosen (network/ProjectorControl.h)
+   GetSettingsManager()->RegisterSettingOptionsFiller("hadesprojectormodes",
+                                                      PROJECTOR::CProjectorControl::ModesFiller);
+@@ -798,6 +806,8 @@ void CSettings::InitializeISettingCallbacks()
+        CSettings::SETTING_VIDEOSCREEN_BLANKDISPLAYS, CSettings::SETTING_VIDEOSCREEN_WHITELIST,
+        CSettings::SETTING_VIDEOSCREEN_10BITSURFACES, CSettings::SETTING_VIDEOSCREEN_HADESRESET,
+        CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS,
++       CSettings::SETTING_VIDEOSCREEN_HADESFINESDR, CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR,
++       CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS,
+        CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST,
+        CSettings::SETTING_VIDEOSCREEN_HADESTRY48HZ,
+        CSettings::SETTING_VIDEOSCREEN_HADESDV1080,
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.h b/xbmc/settings/dialogs/GUIDialogSettingsBase.h
+index 6dff51737dad8e44ac44cd082e53ce4be3b8d46d..11774f732a05fb68a093e648e67a8559ed3e7f59 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.h
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.h
+@@ -147,7 +147,7 @@ protected:
+   /*!
+    \brief Hades: the help of a setting; a setting of Hades that is not at its default says its default after it
+    */
+-  CVariant HadesHelp(const std::shared_ptr<CSetting>& setting) const;
++  virtual CVariant HadesHelp(const std::shared_ptr<CSetting>& setting) const;
+   /*!
+    \brief Hades: the default of a setting as its control shows a value; empty where it cannot be said
+    */
+diff --git a/xbmc/video/dialogs/GUIDialogVideoOSD.cpp b/xbmc/video/dialogs/GUIDialogVideoOSD.cpp
+index bef35959a1e1c3bc5e7d98a5026259526c387661..ab5bd1a730d62d964d41d871e55c89ea0fadf051 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoOSD.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoOSD.cpp
+@@ -44,6 +44,7 @@ void CGUIDialogVideoOSD::UpdateVisibility()
+         windows.IsWindowActive(WINDOW_DIALOG_SUBTITLE_OSD_SETTINGS) ||
+         windows.IsWindowActive(WINDOW_DIALOG_VIDEO_OSD_SETTINGS) ||
+         windows.IsWindowActive(WINDOW_DIALOG_CMS_OSD_SETTINGS) ||
++        windows.IsWindowActive(WINDOW_DIALOG_HADES_PICTURE) ||
+         windows.IsWindowActive(WINDOW_DIALOG_VIDEO_BOOKMARKS) ||
+         windows.IsWindowActive(WINDOW_DIALOG_PVR_OSD_CHANNELS) ||
+         windows.IsWindowActive(WINDOW_DIALOG_PVR_CHANNEL_GUIDE) ||
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index b04af66f03739b6752e227ad461f5228631f7cce..3aabb3ab95bc3a5acbc8cacd1b152db103f8b3c8 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -41,6 +41,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+ #include "dialogs/GUIDialogHadesCompare.h"
++#include "dialogs/GUIDialogHadesPicture.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "dialogs/GUIDialogSelect.h"
+ #include "guilib/GUIUtils.h"
+@@ -90,6 +91,9 @@
+ #define SETTING_VIDEO_HADES_FOLDER_PROFILE "video.hadesfolderprofile"
+ // Hades: two of the picture profiles, one and then the other over the video (dialogs/GUIDialogHadesCompare.h)
+ #define SETTING_VIDEO_HADES_COMPARE_PROFILES "video.hadescompareprofiles"
++// Hades (3.0): the picture by hand (CGUIDialogHadesPicture)
++#define SETTING_VIDEO_HADES_FILM "video.hadesfilm"
++#define SETTING_VIDEO_HADES_DISPLAY "video.hadesdisplay"
+ #endif
+ 
+ CGUIDialogVideoSettings::CGUIDialogVideoSettings()
+@@ -276,6 +280,12 @@ void CGUIDialogVideoSettings::OnSettingAction(const std::shared_ptr<const CSetti
+     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTIVATE_WINDOW, WINDOW_DIALOG_HADES_PROJECTOR, 0);
+   }
+ #ifdef HAVE_DVBRIDGE
++  else if (settingId == SETTING_VIDEO_HADES_FILM || settingId == SETTING_VIDEO_HADES_DISPLAY)
++  {
++    Close();
++    CGUIDialogHadesPicture::ShowNext(settingId == SETTING_VIDEO_HADES_FILM ? CGUIDialogHadesPicture::What::FILM
++                                                                          : CGUIDialogHadesPicture::Display());
++  }
+   else if (settingId == SETTING_VIDEO_HADES_COMPARE_PROFILES)
+   {
+     // (the video alone, without the menus that this one was opened from)
+@@ -539,6 +549,12 @@ void CGUIDialogVideoSettings::InitializeSettings()
+               visible);
+   }
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades (3.0): the picture by hand, over the film
++  AddButton(groupVideo, SETTING_VIDEO_HADES_FILM, 66817, SettingLevel::Basic);
++  AddButton(groupVideo, SETTING_VIDEO_HADES_DISPLAY, 66818, SettingLevel::Basic);
++#endif
++
+   // stereoscopic settings
+   entries.clear();
+   entries.emplace_back(16316, static_cast<int>(RenderStereoMode::OFF));
