@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:38 +0000
+Subject: [PATCH] [Hades][Web] Search for subtitles once at a time
+
+Each search asks every add-on for subtitles again, and each of them the
+Internet. While the one of this film has not ended, another is answered
+with "busy", for a minute at most.
+
+Fixes: fc19f566ccb2 ("[Hades][Web] Change the tracks and subtitles, and sleep at an hour")
+---
+ xbmc/network/hadesweb/WebFilm.cpp | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index ca49c4bb726e74af7cd5f467352b45912c1a5f69..3d3ccb6ff4fbc6001428305921b135b479df1561 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -53,6 +53,7 @@ constexpr int MOST_TRACKS = 256;
+ //! Subtitles that came from a phone: of this start only, where nothing else is
+ constexpr const char* SUBTITLES = "/run/hades-subtitles";
+ constexpr int64_t WARN_MS = 60 * 1000;
++constexpr int64_t SEARCH_MS = 60 * 1000; //!< a search that somebody else asked for is waited for so long
+ 
+ std::shared_ptr<CApplicationPlayer> Player()
+ {
+@@ -159,6 +160,7 @@ struct Found
+ struct Search
+ {
+   int serial{0};
++  int64_t since{0};
+   std::string film;
+   int waiting{0}; //!< the add-ons that have not answered yet
+   bool none{false}; //!< there is no add-on for it
+@@ -172,7 +174,10 @@ void SearchSubtitles(const CAnswer& answer)
+   if (!Player()->HasVideo())
+     return answer(Result::NOTHING);
+   const std::string film = g_application.CurrentFileItem().GetPath();
+-  g_search = {g_search.serial + 1, film, 0, false, {}, -1};
++  // (each one asks every add-on again, and they ask the Internet: one at a time)
++  if (g_search.waiting > 0 && g_search.film == film && Clock() - g_search.since < SEARCH_MS)
++    return answer(Result::BUSY);
++  g_search = {g_search.serial + 1, Clock(), film, 0, false, {}, -1};
+   ADDON::VECADDONS services;
+   CServiceBroker::GetAddonMgr().GetAddons(services, ADDON::AddonType::SUBTITLE_MODULE);
+   g_search.none = services.empty();
+@@ -462,7 +467,7 @@ void StopFilm()
+ {
+   Wake();
+   g_tick.reset();
+-  g_search = {g_search.serial + 1, "", 0, false, {}, -1};
++  g_search = {g_search.serial + 1, 0, "", 0, false, {}, -1};
+ }
+ 
+ } // namespace HADESWEB::PARTS
