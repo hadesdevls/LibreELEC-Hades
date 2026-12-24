@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:04:59 +0000
+Subject: [PATCH] [Hades][DV] Send a part of a picture at its own size as it
+ comes
+
+Native Dolby Vision goes out in the codes of its own composer when the
+picture is drawn whole at its own size. A part of it at that size, which
+is what a film moved up or down is once its bars fall outside the
+picture that goes out, was taken for a scaled one: it could not be
+enlarged, so it went out converted, though none of its pixels changes.
+
+own_size() now tells both: every pixel of the place is one sample of the
+picture, its even columns on even ones, as the chroma of 4:2:2 goes. The
+packer is told where the first sample falls, which may be off the
+raster, and its programs read nothing outside the active area. The rows
+of the bars are left out of the composition as before: libplacebo does
+that only for a picture that comes at the top of its target, and as
+nothing is drawn into it here, it is told that place. So a film that was
+moved costs the GPU what it did.
+
+A whole picture is drawn as before, also one at an odd column, which is
+refused as before. The window asks for the same when it chooses the way
+to draw.
+
+The stage inshape of tools/regress/dvbridge moves five pictures, with
+and without an enhancement layer: every code in its new place, black
+around it, every block of metadata but the active area the same, and as
+many rows composed. Three altered variants must fail.
+---
+ tools/dvbridge/dvbridge_render.c              | 63 ++++++++++++++-----
+ tools/dvbridge/dvbridge_render.h              |  3 +
+ tools/dvbridge/dvbridge_source.c              | 12 +++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  5 +-
+ 4 files changed, 61 insertions(+), 22 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 2e0e09f942c6ea707623b6b78eef4512aab223f2..b6a317d3cac5347b22b48d5a2fcf8e2fea78aecf 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -313,6 +313,7 @@ struct dvbridge_renderer {
+      * picture that is scaled (dvbridge_source_scale()) at the size it is drawn at */
+     unsigned pack_luma;
+     int pack_w, pack_h;
++    int pack_x, pack_y; /* (3.0) where its first sample falls (own_size()) */
+     /* Hades: the level of the conversion under the GUI that the last frame packed was drawn at
+      * (dvbridge_render_gui_drawn()) */
+     int gui_drawn;
+@@ -1503,11 +1504,33 @@ static enum pl_color_transfer base_transfer(const struct dvbridge_renderer *r)
+                                                    : PL_COLOR_TRC_UNKNOWN;
+ }
+ 
+-/* Hades: a picture drawn at another size than its own, or a part of it (its view) */
++/* Hades (3.0): whether every pixel of the place of a picture is one of its samples: the whole of it at its own size, or a
++ * part of it sample by sample (a film moved into the shape of the user's screen, whose bars fall outside the raster), its
++ * even columns on even ones (the chroma of 4:2:2; a whole one that is not is refused as before, picture_fits() of
++ * dvbridge_source.c). Where the first sample of the picture falls then into at, off the raster where that part does not
++ * begin with it; the place itself otherwise */
++static bool own_size(struct dvbridge_geometry g, int at[2])
++{
++    float v[4];
++    dvbridge_geometry_view(&g, v);
++    at[0] = g.x;
++    at[1] = g.y;
++    for (int i = 0; i < 4; ++i)
++        if (!(v[i] >= 0.0f && v[i] <= 4096.0f) || v[i] != rintf(v[i]))
++            return false;
++    if (v[2] - v[0] != (float)g.width || v[3] - v[1] != (float)g.height ||
++        (((g.x - (int)v[0]) & 1) && !dvbridge_geometry_whole(&g)))
++        return false;
++    at[0] -= (int)v[0];
++    at[1] -= (int)v[1];
++    return true;
++}
++
++/* Hades: a picture drawn at another size than its own */
+ static bool scaled(struct dvbridge_geometry g)
+ {
+-    return g.width != g.source_width || g.height != g.source_height ||
+-           !dvbridge_geometry_whole(&g);
++    int at[2];
++    return !own_size(g, at);
+ }
+ 
+ /* Hades: the view of a geometry for the packer: NULL for the whole picture */
+@@ -1807,10 +1830,10 @@ static bool source_pack(struct dvbridge_renderer *r, unsigned layer, unsigned fr
+         luma && (r->own_luma ? !layer && dvbridge_source_pack_own(
+                                              r->source_packer, transport_params(r),
+                                              r->own_luma == LUMA_CODES ? &r->own_codes : NULL, r->pack_w, r->pack_h,
+-                                             r->geometry.x, r->geometry.y, margins, framebuffer, packets, count, flip)
++                                             r->pack_x, r->pack_y, margins, framebuffer, packets, count, flip)
+                              : dvbridge_source_pack(r->source_packer, transport_params(r), luma,
+-                                                    r->pack_w, r->pack_h, r->geometry.x,
+-                                                    r->geometry.y, layer, margins, framebuffer,
++                                                    r->pack_w, r->pack_h, r->pack_x,
++                                                    r->pack_y, layer, margins, framebuffer,
+                                                     packets, count, flip));
+     timer_end(r, TIMER_PACK_SOURCE);
+     /* Hades: the pixels drawn over a profile 5 picture converted by the transport itself */
+@@ -2212,11 +2235,14 @@ static bool render_source(struct dvbridge_renderer *r, const struct pl_frame *so
+     /* the rows of the bars are not composed: the packer writes them black without reading them,
+      * and its filter reads at most 6 chroma rows beyond the active ones, which the composer
+      * composes (dvbridge_source.h) */
+-    if (active_rows && !scaled(geometry) && geometry.source_height == 2160 && !geometry.x &&
+-        !geometry.y && geometry.width == 3840 && geometry.height == 2160 &&
+-        (margins[2] || margins[3])) {
+-        params.active_rows[0] = (int)margins[2];
+-        params.active_rows[1] = 2160 - (int)margins[3];
++    /* (Hades, 3.0: also of one that was moved, by its own rows: libplacebo leaves rows out only where a row of the
++     * picture is a row of the target, into which nothing is drawn here, so it is told the place at which it comes) */
++    int at[2];
++    if (active_rows && own_size(geometry, at) && geometry.source_width == 3840 &&
++        geometry.source_height == 2160 && (margins[2] || margins[3])) {
++        frame.crop = (pl_rect2df){0, 0, 3840, 2160};
++        params.active_rows[0] = (int)margins[2] - at[1];
++        params.active_rows[1] = 2160 - (int)margins[3] - at[1];
+         r->early_mask = true;
+     }
+     /* Hades: the decoder's planes where they are the composer's (identity_planes()) */
+@@ -2265,6 +2291,9 @@ static bool render_source(struct dvbridge_renderer *r, const struct pl_frame *so
+     r->pack_luma = 0;
+     r->pack_w = geometry.source_width;
+     r->pack_h = geometry.source_height;
++    own_size(geometry, at);
++    r->pack_x = at[0];
++    r->pack_y = at[1];
+ #ifdef PL_DOVI_CCM_LUMA_READ
+     /* Hades: (the composer drew the luma itself where that is not a look-up of codes: a base layer in BT.1886) */
+     if (r->own_luma == LUMA_CODES && !(ok && own_codes_of(r, &from)))
+@@ -2317,13 +2346,13 @@ static bool render_source(struct dvbridge_renderer *r, const struct pl_frame *so
+     } else
+         ok = composed_luma && chroma &&
+              dvbridge_source_rows(r->source_packer, &r->source_params, chroma,
+-                                  geometry.source_width, geometry.source_height, geometry.x,
+-                                  geometry.y, margins, r->all_rows);
++                                  geometry.source_width, geometry.source_height, r->pack_x,
++                                  r->pack_y, margins, r->all_rows);
+     /* Hades: the codes of the IPT tunnel (pass 9 of dvbridge_source.c), timed with the rows */
+     if (ok && r->ipt && !reuse) {
+         unsigned ipt_luma = 0;
+         ok = dvbridge_source_to_ipt(r->source_packer, &r->source_params, luma, r->pack_w,
+-                                    r->pack_h, geometry.x, geometry.y, margins, &ipt_luma);
++                                    r->pack_h, r->pack_x, r->pack_y, margins, &ipt_luma);
+         luma = ipt_luma;
+         if (!ok)
+             r->source_why = "the codes of the IPT tunnel could not be made";
+@@ -2363,7 +2392,7 @@ static bool render_source(struct dvbridge_renderer *r, const struct pl_frame *so
+         if (fbo)
+             timer_begin(r, TIMER_PICTURE);
+         ok = fbo && dvbridge_source_picture(r->source_packer, transport_params(r), r->pack_luma,
+-                                            r->pack_w, r->pack_h, geometry.x, geometry.y,
++                                            r->pack_w, r->pack_h, r->pack_x, r->pack_y,
+                                             margins, fbo);
+         timer_end(r, TIMER_PICTURE);
+         /* it writes the whole raster, and outside the place of the picture the alpha is 2: not
+@@ -6045,7 +6074,7 @@ bool dvbridge_render_complete(struct dvbridge_renderer *r)
+     /* (Hades: the luma at the size it is packed at, render_source()) */
+     return fbo && r->pack_luma &&
+            dvbridge_source_complete(r->source_packer, transport_params(r), r->pack_luma,
+-                                    r->pack_w, r->pack_h, r->geometry.x, r->geometry.y, margins,
++                                    r->pack_w, r->pack_h, r->pack_x, r->pack_y, margins,
+                                     fbo);
+ }
+ 
+@@ -6118,6 +6147,8 @@ bool dvbridge_render_direct_fits(const struct dvbridge_renderer *r, struct dvbri
+            (!scaled(g) || dvbridge_render_source_scales(r, g));
+ }
+ 
++bool dvbridge_render_own_size(struct dvbridge_geometry g) { return !scaled(g); }
++
+ bool dvbridge_render_source_scales(const struct dvbridge_renderer *r, struct dvbridge_geometry g)
+ {
+     float v[4];
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 0416b5600e1ab17dd59f85f3a6fb982f5fc73da8..f2c76f9202911f0c2b9762c2dd15bd2118b5515e 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -1058,6 +1058,9 @@ bool dvbridge_render_complete(struct dvbridge_renderer *renderer);
+  * dvbridge_render_source_scales()) */
+ bool dvbridge_render_direct_fits(const struct dvbridge_renderer *renderer,
+                                  struct dvbridge_geometry geometry);
++/* Hades (3.0): whether every pixel of the place of a picture of this geometry is one of its samples: the whole of it at its
++ * own size, or a part of it sample by sample, which the source transport sends as it sends the whole */
++bool dvbridge_render_own_size(struct dvbridge_geometry geometry);
+ /* Hades: whether the source transport, where it is asked for, would take a picture of this geometry
+  * that is not drawn at its own size: scaled up in the composer's representation
+  * (dvbridge_source_scale(); the passes made on this GPU, the composer of CCM 001 on). Its metadata
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index 88ac532e6697aebb5955767145b7a01ab1d36978..0cd820a5e10d7b9388892eecaa16e14d0285c8aa 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -3128,9 +3128,15 @@ static bool picture_fits(const struct dvbridge_source_packer *p,
+                          const struct dvbridge_source_params *params, int width, int height,
+                          int x, int y, const unsigned margins[4])
+ {
+-    return p && params && margins && width >= 2 && height >= 2 && x >= 0 && y >= 0 && !(x & 1) &&
+-           x <= 3840 - width && y <= 2160 - height && margins[0] + margins[1] < 3840 &&
+-           margins[2] + margins[3] < 2160 && params->bits == 12;
++    if (!p || !params || !margins || width < 2 || height < 2 || (x & 1) || margins[0] + margins[1] >= 3840 ||
++        margins[2] + margins[3] >= 2160 || params->bits != 12)
++        return false;
++    /* (3.0) one that reaches beyond the raster is read in its active part alone, which lies on both: nothing outside
++     * active_rect is (the programs), but for the rows and columns that the filters of the chroma read next to it, which
++     * are those of the picture there and are held to its edges */
++    return (x >= 0 && y >= 0 && x <= 3840 - width && y <= 2160 - height) ||
++           ((int)margins[0] >= x && 3840 - (int)margins[1] <= x + width && (int)margins[2] >= y &&
++            2160 - (int)margins[3] <= y + height);
+ }
+ 
+ /* the rows were made for this picture */
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 1df0909194592624045aa3ca5e0150ce8fbff200..b1254cbc75518da1606be516da17ecb4034497ea 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -11269,9 +11269,8 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   // that transport too: dvbridge_source_scale())
+   const bool sourceWay =
+       DVSourceWay(m_dvBridge->SourceTransportWanted(), m_dvBridge->LowLatency(),
+-                  (geometry.width == geometry.source_width &&
+-                   geometry.height == geometry.source_height) ||
+-                      m_dvBridge->SourceScales(geometry));
++                  // (3.0: or a part of it at its own size: a film moved into the shape of the user's screen)
++                  dvbridge_render_own_size(geometry) || m_dvBridge->SourceScales(geometry));
+   const bool direct = sourceWay ? m_dvEngine.path != CDVEngineSettings::Path::COMPOSED
+                                 : m_dvPath.Now()[layered].Direct(foreseen);
+   // (the two ways of drawing its load are being compared: its time says nothing of its level)
