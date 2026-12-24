@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:38:31 +0000
+Subject: [PATCH] [Hades][DVBridge] Sum the rows of the chroma as they are
+ fetched
+
+Pass 2 of the source transport makes two rows of 4:2:2 chroma from the
+12 or 13 rows of 4:2:0 around them. It fetched those rows into an array
+and then went through it twice, once for each of the two filters, by
+indices that the GPU only knows as it runs: an array in a shader that is
+indexed so is often kept in memory, not in registers.
+
+Each row now goes into both sums as it is fetched, with its weight in
+either filter (0 where it is not of that filter), so there is no array
+and one loop in place of three. The integers are the same and so is
+their sum: 16 pictures (profiles 5, 7 with MEL and FEL, 8.1 with
+polynomials and MMR, whole, moved and at 1920x1080 in the middle of the
+raster) come out byte for byte as before.
+
+On Mesa's software OpenGL ES the pass takes 178 ms of processor time in
+place of 237 for a FEL picture of 3840x2160, and 166 in place of 229 for
+one with MMR. Not measured on a graphics card.
+---
+ tools/dvbridge/dvbridge_source.c | 71 +++++++++++++++-----------------
+ 1 file changed, 33 insertions(+), 38 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index 8ad90eb1aecac09d5f2393179735607b36190726..ebb5082f55bd953bdac8a37a661f36eddef42a33 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -368,7 +368,8 @@ static const char RESITE[] =
+ /* 2. The rows of 4:2:2 at a row of 4:2:0: fragment row i of the draw is rows 2 i (rg) and 2 i + 1
+  * (ba) of the picture. Each is the filter of its parity over rows i + first ... of 4:2:0, as the
+  * draw of each parity computed it before, in the same integer sums; the rows that the two read,
+- * i + lo ... i + lo + span - 1 (13 at most, ROWS_SPAN), are fetched once. Only the columns and rows
++ * i + lo ... i + lo + span - 1 (13 at most, ROWS_SPAN), are fetched once, and go into both sums as they
++ * come, each with its weight in either (0: not of that one's filter). Only the columns and rows
+  * that the transport reads (the active picture) are computed; the others are 0, as before. */
+ #define ROWS_SPAN 13
+ static const char ROWS[] =
+@@ -379,8 +380,8 @@ static const char ROWS[] =
+     "uniform float chroma_read;\n" /* the factor from a chroma value to an integer */
+     "uniform int chroma_shift;\n"  /* 14 + the fractional bits of the chroma read */
+     "uniform int lo, span;\n"      /* the rows read, from i + lo, relative to row i of 4:2:0 */
+-    "uniform int taps0, first0, taps1, first1, last_row, code_max;\n"
+-    "uniform int weights0[12], weights1[12];\n"
++    "uniform int last_row, code_max;\n"
++    "uniform ivec2 weights[" DRAWN_STRING(ROWS_SPAN) "];\n" /* of row i + lo + k in row 2 i and in row 2 i + 1 */
+     "uniform ivec4 needed;\n" /* columns x0..x1 and rows y0..y1 (of the picture) read */
+     "out uvec4 color;\n"
+     "void main()\n"
+@@ -393,22 +394,14 @@ static const char ROWS[] =
+     "        color = uvec4(0u);\n"
+     "        return;\n"
+     "    }\n"
+-    "    ivec2 v[" DRAWN_STRING(ROWS_SPAN) "];\n"
++    "    ivec4 acc = ivec4(1 << (chroma_shift - 1));\n"
+     "    for (int k = 0; k < span; k++) {\n"
+     "        int row = clamp(q.y + lo + k, 0, last_row);\n"
+     "        vec2 c = texelFetch(chroma_plane, ivec2(q.x, row), 0).rg;\n"
+-    "        v[k] = ivec2(floor(c * chroma_read + 0.5));\n"
++    "        acc += weights[k].xxyy * ivec2(floor(c * chroma_read + 0.5)).xyxy;\n"
+     "    }\n"
+-    "    ivec2 a0 = ivec2(0), a1 = ivec2(0);\n"
+-    "    for (int k = 0; k < taps0; k++)\n"
+-    "        a0 += weights0[k] * v[first0 - lo + k];\n"
+-    "    for (int k = 0; k < taps1; k++)\n"
+-    "        a1 += weights1[k] * v[first1 - lo + k];\n"
+-    "    a0 = (a0 + (1 << (chroma_shift - 1))) >> chroma_shift;\n"
+-    "    a1 = (a1 + (1 << (chroma_shift - 1))) >> chroma_shift;\n"
+-    "    uvec2 c0 = even ? uvec2(clamp(a0, ivec2(0), ivec2(code_max))) : uvec2(0u);\n"
+-    "    uvec2 c1 = odd ? uvec2(clamp(a1, ivec2(0), ivec2(code_max))) : uvec2(0u);\n"
+-    "    color = uvec4(c0, c1);\n"
++    "    uvec4 made = uvec4(clamp(acc >> chroma_shift, 0, code_max));\n"
++    "    color = uvec4(even ? made.xy : uvec2(0u), odd ? made.zw : uvec2(0u));\n"
+     "}\n";
+ 
+ /* 2c. Hades: pass 2 as a compute shader (dvbridge_source_compute_rows()), with the technique of the
+@@ -2282,8 +2275,7 @@ struct dvbridge_source_packer {
+         GLint chroma, code_scale, taps, first, last_col, weights;
+     } h;
+     struct {
+-        GLint chroma, chroma_read, chroma_shift, lo, span, taps0, first0, taps1, first1, last_row,
+-            code_max, weights0, weights1, needed;
++        GLint chroma, chroma_read, chroma_shift, lo, span, last_row, code_max, weights, needed;
+     } v;
+     /* Hades: a picture that is scaled (dvbridge_source_scale()): passes 1s, 2s and 3s and their
+      * uniforms (all three or none: without them a scaled picture goes converted, as before); the
+@@ -2562,6 +2554,8 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     static const char *const resite[] = {"chroma_plane", "code_scale", "taps", "first", "last_col",
+                                          "weights"};
+     static const char *const rows[] = {"chroma_plane", "chroma_read", "chroma_shift", "lo", "span",
++        "last_row", "code_max", "weights", "needed"};
++    static const char *const rows_compute[] = {"chroma_plane", "chroma_read", "chroma_shift", "lo", "span",
+         "taps0", "first0", "taps1", "first1", "last_row", "code_max", "weights0", "weights1",
+         "needed"};
+     _Static_assert(sizeof(struct common_uniforms) == COUNT(COMMON_NAMES) * sizeof(GLint),
+@@ -2860,11 +2854,11 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     }
+     /* Hades: pass 2 as a compute shader (2c), where the GL makes it; without it, pass 2 */
+     {
+-        _Static_assert(sizeof(p->vc) == sizeof(p->v), "the uniforms of 2c are those of pass 2");
++        _Static_assert(sizeof(p->vc) == COUNT(rows_compute) * sizeof(GLint), "the uniforms of 2c");
+         p->rows_compute = link_compute(ROWS_COMPUTE);
+         p->vc_size = p->rows_compute ? glGetUniformLocation(p->rows_compute, "size") : -1;
+         if (p->rows_compute &&
+-            (p->vc_size < 0 || !locate(p->rows_compute, &p->vc.chroma, rows, COUNT(rows)))) {
++            (p->vc_size < 0 || !locate(p->rows_compute, &p->vc.chroma, rows_compute, COUNT(rows_compute)))) {
+             glDeleteProgram(p->rows_compute);
+             p->rows_compute = 0;
+         }
+@@ -3181,29 +3175,30 @@ bool dvbridge_source_rows(struct dvbridge_source_packer *p,
+     for (;;) {
+         glUseProgram(compute ? p->rows_compute : p->rows);
+         bind(p, 0, chroma_in);
+-        /* (the uniforms of pass 2, in their order: of either program) */
+-        const GLint *const u = compute ? &p->vc.chroma : &p->v.chroma;
+-        enum { CHROMA, CHROMA_READ, CHROMA_SHIFT, LO, SPAN, TAPS0, FIRST0, TAPS1, FIRST1, LAST_ROW,
+-               CODE_MAX, WEIGHTS0, WEIGHTS1, NEEDED };
+-        glUniform1i(u[CHROMA], 0);
+-        glUniform1f(u[CHROMA_READ], params->htaps ? 1.0f : (float)(1 << params->bits));
+-        glUniform1i(u[CHROMA_SHIFT], DVBRIDGE_SOURCE_WEIGHT_BITS +
+-                                         (params->htaps ? DVBRIDGE_SOURCE_FRAC_BITS : 0));
+-        glUniform1i(u[LAST_ROW], ch - 1);
+-        glUniform1i(u[CODE_MAX], params->code_max);
+-        glUniform4i(u[NEEDED], needed[0], needed[1], needed[2], needed[3]);
+-        glUniform1i(u[LO], lo);
+-        glUniform1i(u[SPAN], span);
+-        glUniform1i(u[TAPS0], params->vtaps[0]);
+-        glUniform1i(u[FIRST0], params->vfirst[0]);
+-        glUniform1i(u[TAPS1], params->vtaps[1]);
+-        glUniform1i(u[FIRST1], params->vfirst[1]);
+-        glUniform1iv(u[WEIGHTS0], DVBRIDGE_SOURCE_TAPS, params->vweights[0]);
+-        glUniform1iv(u[WEIGHTS1], DVBRIDGE_SOURCE_TAPS, params->vweights[1]);
++        glUniform1i(compute ? p->vc.chroma : p->v.chroma, 0);
++        glUniform1f(compute ? p->vc.chroma_read : p->v.chroma_read, params->htaps ? 1.0f : (float)(1 << params->bits));
++        glUniform1i(compute ? p->vc.chroma_shift : p->v.chroma_shift,
++                    DVBRIDGE_SOURCE_WEIGHT_BITS + (params->htaps ? DVBRIDGE_SOURCE_FRAC_BITS : 0));
++        glUniform1i(compute ? p->vc.last_row : p->v.last_row, ch - 1);
++        glUniform1i(compute ? p->vc.code_max : p->v.code_max, params->code_max);
++        glUniform4i(compute ? p->vc.needed : p->v.needed, needed[0], needed[1], needed[2], needed[3]);
++        glUniform1i(compute ? p->vc.lo : p->v.lo, lo);
++        glUniform1i(compute ? p->vc.span : p->v.span, span);
+         if (!compute) {
++            GLint both[ROWS_SPAN][2] = {{0}};
++            for (int k = 0; k < 2; ++k)
++                for (int i = 0; i < params->vtaps[k]; ++i)
++                    both[params->vfirst[k] - lo + i][k] = params->vweights[k][i];
++            glUniform2iv(p->v.weights, ROWS_SPAN, both[0]);
+             glDrawArrays(GL_TRIANGLES, 0, 3);
+             break;
+         }
++        glUniform1i(p->vc.taps0, params->vtaps[0]);
++        glUniform1i(p->vc.first0, params->vfirst[0]);
++        glUniform1i(p->vc.taps1, params->vtaps[1]);
++        glUniform1i(p->vc.first1, params->vfirst[1]);
++        glUniform1iv(p->vc.weights0, DVBRIDGE_SOURCE_TAPS, params->vweights[0]);
++        glUniform1iv(p->vc.weights1, DVBRIDGE_SOURCE_TAPS, params->vweights[1]);
+         glUniform2i(p->vc_size, cw, half);
+         /* what the GPU did before (the composer that wrote the plane, the passes of the frame before
+          * that read these rows) done first; the rows written for the passes that sample them */
