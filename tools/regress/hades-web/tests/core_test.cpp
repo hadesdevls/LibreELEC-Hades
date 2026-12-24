@@ -396,6 +396,7 @@ static void File()
   const std::map<std::string, std::string> names{
       {"[COLOR red]Kodi[/COLOR]", "COLOR redKodi/COLOR"}, {"$LOCALIZE[13]", "LOCALIZE13"}, {"a\nphone 00 4 0 0 b", "aphone 00 4 0 0 b"},
       {"\xE2\x80\xAE" "abc", "abc"}, {"   ", ""}, {"\xFF", ""}, {"\xE2\x80\x8B", ""}, {"a\xE3\x80\x80" "b", "a b"},
+      {"A\xCD\x8Fna\xE2\xA0\x80", "Ana"}, {"\xEF\xBE\xA0", ""}, {"\xE1\xA0\x8E" "Ana\xEF\xB8\x8F", "Ana"},
       {"123456789012345678901234567890", "123456789012345678901234"}, {"\xF0\x9F\x93\xB1 Ana", "\xF0\x9F\x93\xB1 Ana"}};
   for (const auto& [from, to] : names)
     Check(CleanName(from) == to, "names: \"" + from + "\" is \"" + CleanName(from) + "\"");

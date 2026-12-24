@@ -85,6 +85,7 @@ MUTANTS = {
     'order-anywhere': ('guards', H + 'Orders.h', 'Rule{Op::FIND_THERE, Level::REMOTE, Arg::WORDS, Needs::PLACE}', 'Rule{Op::FIND_THERE, Level::REMOTE, Arg::WORDS, Needs::NOTHING}',
                        '^FAIL: orders: FIND_THERE is'),
     'administrator-unasked': ('guards', H + 'WebPc.cpp', '  if (*level != Level::ADMINISTER)\n', '  if (true)\n', '^FAIL: orders: what is done without asking'),
+    'blank-letters': ('core', H + 'Phones.cpp', ' || c == 0x2800 || c == 0x034F', '', '^FAIL: names: '),
     'key-unasked': ('guards', H + 'WebPc.cpp', '  if (AskTheTv(StringUtils::Format(Text(66353), NameOf(order.by), key.name)))\n', '', '^FAIL: orders: who is at the TV says yes to what gives a key'),
     'guest-queues': ('guards', H + 'WebLibrary.cpp', 'order.level < Level::REMOTE ? Propose(order, item) : Next(item)', 'Next(item)', '^FAIL: orders: a guest only proposes'),
     'search-again': ('guards', H + 'WebFilm.cpp', '  if (g_search.waiting > 0 && ', '  if (false && ', '^FAIL: again: the add-ons'),
