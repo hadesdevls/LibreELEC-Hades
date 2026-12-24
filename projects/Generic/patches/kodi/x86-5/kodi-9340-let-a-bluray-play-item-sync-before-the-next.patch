@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: matthane <matthan.evans@icloud.com>
+Date: Fri, 9 Oct 2026 00:14:52 -0500
+Subject: [PATCH] VideoPlayer: let a bluray play item sync before the next
+ stream
+
+In Blu-ray navigation mode the demuxer EOF of a play item asks for the
+next stream in the same loop pass. A short item can be demuxed whole
+before its players have synced. The close then skips the drain for
+players not in sync, and their queued packets are dropped unplayed.
+(cherry picked from commit d5ee79b4d09d5ac3a0b55c92aa9bbaf405589c3a)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 41 ++++++++++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  3 ++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 569b5ef305600016929c1edb3a24bfc87b2b88f2..8b1f381f012179323274e2a8775dbb2215b8c060 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1887,6 +1887,9 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
+ 
+   if (packet)
+   {
++    // a play item wait ends once the main demuxer reads again
++    m_syncWait.reset();
++
+     // stream changed, update and open defaults
+     if (packet->iStreamId == DMX_SPECIALID_STREAMCHANGE)
+     {
+@@ -2758,6 +2761,15 @@ void CVideoPlayer::PlayLoop()
+       if (SkipStillAtDeadline())
+         continue;
+ 
++      // closing the old streams drops the queue of a player that is not in sync
++      if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) &&
++          m_State.menuType == MenuType::NATIVE &&
++          ShouldWaitForSync(std::chrono::steady_clock::now()))
++      {
++        CThread::Sleep(10ms);
++        continue;
++      }
++
+       // if there is another stream available, reopen demuxer
+       CDVDInputStream::ENextStream next = m_pInputStream->NextStream();
+       if(next == CDVDInputStream::NEXTSTREAM_OPEN)
+@@ -3376,6 +3388,34 @@ bool CVideoPlayer::ShouldDeferSync(bool ready, std::chrono::steady_clock::time_p
+   return true;
+ }
+ 
++bool CVideoPlayer::ShouldWaitForSync(std::chrono::steady_clock::time_point now)
++{
++  // a resync that HandlePlaySpeed deferred ends within its own bound
++  if (m_syncStartPtsWait)
++    return true;
++
++  const auto starting = [](const CCurrentStream& current)
++  {
++    return current.id >= 0 && current.packets > 0 &&
++           current.syncState == IDVDStreamPlayer::SYNC_STARTING;
++  };
++  const bool busy = (starting(m_CurrentAudio) && m_VideoPlayerAudio->HasData()) ||
++                    (starting(m_CurrentVideo) &&
++                     (m_VideoPlayerVideo->HasData() || !m_VideoPlayerVideo->IsStalled())) ||
++                    m_messenger.GetPacketCount(CDVDMsg::PLAYER_STARTED) > 0;
++  if (!busy)
++  {
++    m_syncWait.reset();
++    return false;
++  }
++
++  // a player that does not sync within the bound gets the drop at the close
++  constexpr auto NAV_SYNC_WAIT_MAX = 2000ms;
++  if (!m_syncWait)
++    m_syncWait = now;
++  return now - *m_syncWait < NAV_SYNC_WAIT_MAX;
++}
++
+ void CVideoPlayer::OnInputWait(std::chrono::milliseconds waited)
+ {
+   // Hades: called by the input on this thread, inside m_pDemuxer->Read(), while a read waits for a
+@@ -7734,6 +7774,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+   // Hades: the end of a file of the test patterns drains its decoder again after this
+   m_hadesStillsDrained = false;
+   m_syncStartPtsWait.reset();
++  m_syncWait.reset();
+ #ifdef HAVE_DVBRIDGE
+   // Hades: nothing read before the flush is read again after it
+   if (m_videoOnly.active)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 19f4272c27b00bb8222c62f6cc62904f8dd8bcc4..c3b7a598bbfd7842b77f2e54d0cac0561e259dfe 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -476,6 +476,7 @@ protected:
+ 
+   void Prepare();
+   bool ShouldDeferSync(bool ready, std::chrono::steady_clock::time_point now);
++  bool ShouldWaitForSync(std::chrono::steady_clock::time_point now);
+   bool OpenStream(CCurrentStream& current, int64_t demuxerId, int iStream, int source, bool reset = true);
+   bool OpenAudioStream(CDVDStreamInfo& hint, bool reset = true);
+   bool OpenVideoStream(CDVDStreamInfo& hint, bool reset = true);
+@@ -959,6 +960,8 @@ protected:
+   XbmcThreads::EndTime<> m_syncTimer;
+ 
+   std::optional<std::chrono::steady_clock::time_point> m_syncStartPtsWait;
++
++  std::optional<std::chrono::steady_clock::time_point> m_syncWait;
+   //! Hades: the stream players that the last flush did not wait for, their stream not open
+   //! (SYNCSOURCE_AUDIO, SYNCSOURCE_VIDEO), as the log said it last (FlushBuffers())
+   unsigned int m_flushNotOpenTold{0};
