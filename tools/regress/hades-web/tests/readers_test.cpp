@@ -413,7 +413,7 @@ int main(int argc, char** argv)
                      80 * 1024);
   CChanged saved(seed + 3, SAVED, {";", ",", "+", "=", "*", ":", "-", "%", "%5B", "%00", "%C3%A1", "%C3", "v1", "v2", SET, SET + "=1", "\n", "\r\n", "1-10000", "p", "i"},
                  20 * 1024);
-  CChanged names(seed + 4, {"A display.cube", "C:\\Users\\me\\a.3dl", "../../etc/passwd", "\xC3\xA1\xC3\xA9.cal", ".hidden.cube"},
+  CChanged names(seed + 4, {"A display.cube", "C:\\Films\\tv\\a.3dl", "../../etc/passwd", "\xC3\xA1\xC3\xA9.cal", ".hidden.cube"},
                  {".", "..", "/", "\\", ".cube", ".CUBE", ".3dlut", std::string(1, '\0'), "\n", "\xF0\x9F\x98\x80", "\xC3", "\xE2\x80\xAE", ":", "*", " "}, 400);
   const auto keep = [last](const std::string& file)
   {
