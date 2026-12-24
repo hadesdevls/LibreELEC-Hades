@@ -381,6 +381,12 @@ theme_update() {
     say "the theme of the boot menu is left as it is: the boot partition could not be made writable"
     return 0
   fi
+  # (the pictures of the menu in the language of the person, EFI/BOOT/hades-lang, which the init draws, hades_menu_lang,
+  # are of the theme of before: out of use first, and the next start draws them again)
+  if [ -f "${dir%/*}/hades-lang/ready" ]; then
+    rm -f "${dir%/*}/hades-lang/ready"
+    sync
+  fi
   # (theme.cfg is last in the list: it is written only when nothing before it failed)
   for f in $todo; do
     case "$f" in

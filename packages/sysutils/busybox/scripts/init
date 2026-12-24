@@ -6530,6 +6530,63 @@ away"
   hades_systems_say on "$kept"
 }
 
+# What the boot menu says, in the language that the person chose (Kodi's own), as this start finds it: GRUB can show an
+# alphabet only as a picture, so the program of these screens draws the pictures of the theme that have writing in them
+# (hades-picture menu) and a theme.txt that takes the others from the theme, into EFI/BOOT/hades-lang. The theme itself,
+# in English, stays as it is, and is what GRUB shows without the file ready, which goes in last and says the language and
+# the build that drew it: drawn again when either is another. In English there is no folder. It is drawn in memory first:
+# the boot partition is opened only for what is whole and has room there. It changes nothing of how a start is made.
+HADES_MENU_LANG=EFI/BOOT/hades-lang
+hades_menu_lang() {
+  local f=/sysroot/flash d=/run/hades-lang lang now="" had="" out free
+  [ "$LIVE" != yes ] && [ -f $f/EFI/BOOT/hades/theme.cfg ] && [ -x /sysroot/usr/bin/hades-picture ] &&
+    [ -f /sysroot/storage/.kodi/userdata/guisettings.xml ] || return 0
+  lang=$(screen_lang)
+  if [ "$lang" != en_gb ]; then
+    now="$lang $(grep '^BUILD_ID=' /sysroot/etc/os-release 2>/dev/null | md5sum | awk '{ print $1 }')"
+  elif [ ! -d $f/$HADES_MENU_LANG ]; then
+    return 0
+  fi
+  [ ! -f $f/$HADES_MENU_LANG/ready ] || had=$(head -n 1 $f/$HADES_MENU_LANG/ready 2>/dev/null)
+  [ -z "$now" ] || [ "$now" != "$had" ] || return 0
+  if [ -n "$now" ]; then
+    rm -rf $d
+    if ! mkdir $d || ! out=$(hades_system /usr/bin/hades-picture menu "$lang" /flash/EFI/BOOT/hades $d 2>&1) ||
+       ! echo "$now" >$d/ready; then
+      hades_seal_say "the boot menu stays as it is: it could not be drawn in the language $lang ($(echo "$out" | tail -n 1))"
+      rm -rf $d
+      return 0
+    fi
+    free=$(df -Pk $f 2>/dev/null | awk 'NR == 2 { print $4 }')
+    if [ "${free:-0}" -lt $(($(hades_system /usr/bin/du -sk $d | awk '{ print $1 }') + 2048)) ]; then
+      hades_seal_say "the boot menu stays as it is: the boot partition has no room for it in the language $lang"
+      rm -rf $d
+      return 0
+    fi
+  fi
+  if hades_flash_open hades_menu_lang_put $f/$HADES_MENU_LANG $d; then
+    hades_seal_say "the boot menu is now in the language $lang"
+  else
+    hades_seal_say "the boot menu is in English: it could not be written in the language $lang"
+  fi
+  rm -rf $d
+  return 0
+}
+
+# the folder FROM in the place of TO on the boot partition; no FROM: neither. ready is the first to go and the last to
+# come, so that a power cut leaves the menu in English and never half of one, and the next start draws it again
+hades_menu_lang_put() {
+  rm -f "$1/ready"
+  sync
+  rm -rf "$1" "$1.new"
+  [ -d "$2" ] || return 0
+  if mkdir "$1.new" && cp -r "$2"/[0-9]* "$1.new" && sync && mv "$1.new" "$1" && sync && cp "$2/ready" "$1/ready"; then
+    return 0
+  fi
+  rm -rf "$1" "$1.new"
+  return 1
+}
+
 # what is so, for the settings (/dev/.hades_systems)
 hades_systems_say() {
   local text=off
@@ -7429,7 +7486,7 @@ hades_seal_prepare() {
       HADES_REQ_RESTART=yes
     fi
     hades_menu_label
-    [ -n "$HADES_BOOT_CHOSEN" ] || hades_systems
+    [ -n "$HADES_BOOT_CHOSEN" ] || { hades_menu_lang; hades_systems; }
     if [ -z "$HADES_SEAL_SKIP" ] && hades_unsealed_always; then
       HADES_SEAL_SKIP="chosen in the settings for every start, and allowed at the computer (hades-unsealed)"
       hades_off && HADES_SEAL_SKIP="every protection is off, chosen in the settings and allowed at the computer (hades-protection)"
