@@ -67,7 +67,7 @@ prepare() {
     local k
     k=$(rg_kodi) || return 1
     mkdir "$T/kodi" && cp -r "$k/xbmc/windowing/gbm/measure" "$k/tools/dvbridge" "$T/kodi/" &&
-      cp "$k/addons/resource.language.en_gb/resources/strings.po" "$T/kodi/" &&
+      cp "$k/addons/resource.language.en_gb/resources/strings.po" "$k/system/hades/overlays/DialogHadesMeter.xml" "$T/kodi/" &&
       cp "$k/system/language-overlay/resource.language.es_es/strings.po" "$T/kodi/es_es.po" || return 1
   fi
   for p in "$RG_W"/le/packages/graphics/argyll/patches/*.patch; do
@@ -124,9 +124,9 @@ build_fuzz() { # <tree> <out>
 # sheets <tree> <built folder>: what the test of the page has for the screens of the guide is what the guide says
 sheets() {
   STALE=
-  "$2/guide_test" "$1/kodi/strings.po" sheets "$1/kodi/es_es.po" > "$2/sheets.json" &&
+  "$2/guide_test" "$1/kodi/strings.po" sheets "$1/kodi/es_es.po" "$1/kodi/DialogHadesMeter.xml" > "$2/sheets.json" &&
     cmp "$2/sheets.json" "$HERE/../hades-web/tests/page/sheets.json" && echo "ok: the page is tested with the screens of this guide" && return
-  echo "FAIL: hades-web/tests/page/sheets.json is not what guide_test says: write it again with 'guide_test <en_gb> sheets <es_es>'"
+  echo "FAIL: hades-web/tests/page/sheets.json is not what guide_test says: write it again with 'guide_test <en_gb> sheets <es_es> <its window>'"
   STALE=1
   [ -n "${FEW:-}" ] # (of a variant, what has to fail may come after)
 }

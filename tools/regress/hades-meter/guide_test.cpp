@@ -1229,6 +1229,25 @@ void Offered(int many)
 // Some of its screens, as a phone is told them (WebMeter.cpp), in JSON: the test of the page has them for Kodi's
 // (hades-web/tests/page/sheets.json)
 bool g_tight = false;
+std::string g_window;
+// How many lines have room in the textboxes of its window (system/hades/overlays/DialogHadesMeter.xml) that show <what>,
+// this wide and in the case of <when>: in the skin of Hades, whose lines are the taller ones. The rest would be scrolled
+int Room(const std::string& what, int width, std::initializer_list<std::string_view> when = {})
+{
+  int least = 0;
+  for (size_t at = 0; (at = g_window.find("<control type=\"textbox\">", at)) != std::string::npos; ++at)
+  {
+    const std::string one = g_window.substr(at, g_window.find("</control>", at) - at);
+    const auto has = [&one](std::string_view part) { return one.find(part) != std::string::npos; };
+    const size_t height = one.find("<height>");
+    if (!has("<label>$INFO[" + what + "]<") || !has("<width>" + std::to_string(width) + '<') || !std::ranges::all_of(when, has) ||
+        height == std::string::npos)
+      continue;
+    const int lines = std::atoi(one.c_str() + height + 8) / (has("<font>font12<") ? 38 : 45);
+    least = least ? std::min(least, lines) : lines;
+  }
+  return least;
+}
 void Sheets()
 {
   const auto words = [](unsigned int id) { return g_words[id]; };
@@ -1239,7 +1258,7 @@ void Sheets()
       out += c == '"' || c == '\\' ? std::string("\\") + c : c == '\n' ? "\\n" : std::string(1, c);
     return out + '"';
   };
-  // What the window of the TV has room for (system/hades/overlays/DialogHadesMeter.xml). A line of its width takes 36
+  // What the window of the TV has room for. A line of its width takes 36
   // letters or more of the font of its text, by the widths of each text in every language with the fonts of both skins,
   // and 43 of the smaller one; the one that is beside the square, 32
   const auto room = [&](const char* name, const Sheet& sheet)
@@ -1267,19 +1286,22 @@ void Sheets()
       if (lines(text, width) > most)
         std::fprintf(stderr, "FAIL: of \"%s\", \"%s\" has no room\n", name, text.c_str()), g_tight = true;
     };
-    const bool numbers = !sheet.numbers.empty();
+    const std::string text = "Window.Property(text)", note = "Window.Property(note)", of = "Container(50).ListItem.Label2";
     if (sheet.look == Sheet::Look::SIDE)
     {
-      fits(sheet.text, 32, 6);
-      fits(sheet.note, 32, 3);
+      fits(sheet.text, 32, Room(text, 488));
+      fits(sheet.note, 32, Room(note, 488));
       return;
     }
-    fits(sheet.text, 36, numbers ? 2 : 9);
-    fits(sheet.note, numbers ? 43 : 36, numbers ? 2 : sheet.text.empty() ? 9 : 5);
+    const bool numbers = !sheet.numbers.empty();
+    const std::string_view when = numbers ? "<visible>String.IsEqual(Window.Property(numbers),yes)" : "<visible>!String.IsEqual(Window.Property(numbers),yes)";
+    const std::string_view beside = numbers ? "" : sheet.text.empty() ? "+ String.IsEmpty(Window.Property(text))" : "+ !String.IsEmpty(Window.Property(text))";
+    fits(sheet.text, 36, Room(text, 540, {when}));
+    fits(sheet.note, numbers ? 43 : 36, Room(note, 540, {when}));
     for (const Choice& one : sheet.choices)
     {
       fits(one.label, 36, 1);
-      fits(one.note, numbers ? 43 : 36, numbers ? 2 : sheet.text.empty() ? 9 : 5);
+      fits(one.note, numbers ? 43 : 36, Room(of, 540, {when, beside}));
     }
   };
   const auto put = [&](const char* name, const State& s, const char* more = "")
@@ -1369,8 +1391,10 @@ int main(int argc, char** argv)
     std::printf("FAIL: no texts\n");
     return 2;
   }
-  if (argc > 3 && std::string_view(argv[2]) == "sheets")
+  if (argc > 4 && std::string_view(argv[2]) == "sheets")
   {
+    std::ifstream window(argv[4]);
+    g_window.assign(std::istreambuf_iterator<char>(window), {});
     std::printf("{\n \"en_gb\":\n");
     Sheets();
     const bool there = ReadWords(argv[3], "msgstr \"");
