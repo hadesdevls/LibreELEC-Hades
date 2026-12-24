@@ -18,8 +18,8 @@
 //                yuv420p10, each half its view), and how long a picture takes
 //   disparity    each eye moved by half of a disparity adjustment, both signs and none, limited and full range, in
 //                yuv420p10, P010 and NV12, sample by sample, the edge black and without colour
-//   pace         pictures that go out while the player is behind: the second view is given up as the processor that
-//                does not keep up, and the pace starts anew after a seek
+//   pace         distinguish sustained player delay from a slow decoder, including at high frame rates.
+//                A seek resets both measurements.
 // usage: mvhevc_pack_test <folder of MVHEVCS_*.bit and .md5> [<file> <md5 of view 0> <md5 of view 1>]...
 #include "MultiviewPacker.h"
 
@@ -602,7 +602,41 @@ static void Pacing()
   }
   CHECK(at == static_cast<int>(PACE_GRACE + 2 * PACE_WINDOW - 1) && packer.Slow(),
         "always late: given up at %d, slow %d", at, packer.Slow());
-  CHECK(std::strstr(packer.Reason(), "processor") != nullptr, "reason: %s", packer.Reason());
+  constexpr const char* delay =
+      "playback fell behind on at least 12 of 96 pictures in each of 2 consecutive windows";
+  CHECK(std::strcmp(packer.Reason(), delay) == 0, "reason: %s", packer.Reason());
+  for (const double fps : {24000.0 / 1001, 24.0, 48000.0 / 1001, 48.0, 0.0})
+  {
+    CMultiviewPacker late(BaseEye::LEFT, true);
+    for (unsigned int i = 0; i < 240; ++i)
+    {
+      // Ineligible pictures do not count toward either window.
+      late.Paced(true, false, 100.0, fps);
+      late.Paced(i % 8 == 0, true, 0.01, fps);
+      CHECK(late.GivenUp() == (i == 239), "playback at %.3f fps, picture %u", fps, i);
+    }
+    CHECK(late.Slow() && std::strcmp(late.Reason(), delay) == 0, "%.3f fps: %s", fps, late.Reason());
+
+    CMultiviewPacker busy(BaseEye::LEFT, true);
+    for (unsigned int i = 0; i < 56; ++i)
+      busy.Paced(false, true, 88.0, fps);
+    busy.Reset();
+    for (unsigned int i = 0; i < 104; ++i)
+    {
+      busy.Paced(false, true, i < 56 ? 88.0 : 55.0, fps);
+      CHECK(busy.GivenUp() == (fps > 0.0 && i == 103), "decoder at %.3f fps, picture %u", fps, i);
+    }
+    if (fps > 0.0)
+    {
+      char expected[192];
+      std::snprintf(expected, sizeof(expected),
+                    "decoder wait exceeded the limit in 2 consecutive windows of 48 pictures "
+                    "(last window 55.00 ms per picture, video %.3f fps)", fps);
+      CHECK(busy.Slow() && std::strcmp(busy.Reason(), expected) == 0, "wait: %s", busy.Reason());
+    }
+    else
+      CHECK(!busy.Slow(), "decoder work judged without a frame rate");
+  }
   // after a seek the pace starts anew, and a seek alone gives nothing up
   CMultiviewPacker again(BaseEye::LEFT, true);
   for (unsigned int i = 0; i < PACE_GRACE + PACE_WINDOW; ++i)
