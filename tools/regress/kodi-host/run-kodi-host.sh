@@ -2014,7 +2014,7 @@ check_built() {
   elif [ "$t" = skinchoice ]; then
     v=$(rg_exact_checks "$L" 204 0 "SKIN CHOICE PASSED (0 failed)")
   elif [ "$t" = replacement ]; then
-    v=$(rg_exact_checks "$L" 55 0 "REPLACEMENT PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 64 0 "REPLACEMENT PASSED (0 failed)")
   elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
     v=$(bitmap_result "$L" 0 reference "$t")
   elif [[ $t = crop_src || $t = crop_gl ]]; then
@@ -2221,7 +2221,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 204 "$want" "SKIN CHOICE FAILED ($want failed)" \
               "$H/window/skin_choice.tsv" "$name")
       elif [ "$t" = replacement ]; then
-        v=$(rg_exact_checks "$D/run.log" 55 "$want" "REPLACEMENT FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 64 "$want" "REPLACEMENT FAILED ($want failed)" \
               "$H/addoncache/replacement.tsv" "$name")
       elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
         v=$(bitmap_result "$D/run.log" "$want" "$name" "$t")
@@ -4182,7 +4182,9 @@ STAGES="$STAGES eldparse"
 # or version before it touches the one installed, and keeps the mark, in the source (addoncache/package_cache_src.py);
 # and their mutants
 # Also exercise directory rescans overlapping a file replacement or removal,
-# including interrupted updates. The fixtures use no real packages.
+# including interrupted updates and add-ons whose library is in use, and the
+# game clients kept while one is updated (gameclients). The fixtures use no
+# real packages.
 eval "build_before_addoncache() $(declare -f build | tail -n +2)"
 build() {
   case $1 in
@@ -4195,6 +4197,12 @@ build() {
           $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -pthread -I "$3" -I "$2/xbmc/addons" \
             "$H/addoncache/replacement_test.cpp" -o "$3/t"
       } > "$3/build.log" 2>&1 < /dev/null ;;
+    gameclients)
+      mkdir -p "$3" && {
+        $RG_PY "$H/addoncache/replacement_gen.py" "$2" "$3" clients &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$3" \
+            "$H/addoncache/game_clients_test.cpp" -o "$3/t"
+      } > "$3/build.log" 2>&1 < /dev/null ;;
     *) build_before_addoncache "$@" ;;
   esac
 }
@@ -4203,7 +4211,7 @@ run() {
   case $1 in
     addoncache) "$3/t" ;;
     addoncache_src) $RG_PY "$3/t" "$2" ;;
-    replacement) timeout 30 "$3/t" ;;
+    replacement|gameclients) timeout 30 "$3/t" ;;
     *) run_before_addoncache "$@" ;;
   esac
 }
@@ -4212,14 +4220,15 @@ pass_re() {
   case $1 in
     addoncache) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     addoncache_src) echo '^ADDONCACHE-SRC PASSED$' ;;
+    gameclients) echo '^GAMECLIENTS PASSED \(0 failed\)$' ;;
     *) pass_re_before_addoncache "$@" ;;
   esac
 }
 eval "fail_re_before_addoncache() $(declare -f fail_re | tail -n +2)"
-fail_re() { case $1 in addoncache|addoncache_src) echo '^FAIL: ' ;; *) fail_re_before_addoncache "$@" ;; esac; }
+fail_re() { case $1 in addoncache|addoncache_src|gameclients) echo '^FAIL: ' ;; *) fail_re_before_addoncache "$@" ;; esac; }
 stage_addoncache() {
-  check addoncache addoncache_src replacement
-  mutants addoncache addoncache_src replacement
+  check addoncache addoncache_src replacement gameclients
+  mutants addoncache addoncache_src replacement gameclients
   mutants_clean
 }
 STAGES="$STAGES addoncache"

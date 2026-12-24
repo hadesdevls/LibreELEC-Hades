@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""Extract the update path, without package downloads or user interface code."""
+"""Extract the update path, without package downloads or user interface code.
+
+With 'clients' as a third argument, the cache of the game clients and the list it is filled from."""
 
 from pathlib import Path
 import sys
@@ -11,6 +13,18 @@ def method(text, signature):
         raise ValueError(signature)
     start = text.index(signature)
     return text[start:text.index('\n}', start) + 2]
+
+
+def clients(tree, output):
+    base = tree / 'xbmc/addons'
+    header = (base / 'BinaryAddonCache.h').read_text(encoding='utf-8')
+    (output / 'cache_h.inc').write_text(header[header.index('namespace ADDON'):], encoding='utf-8')
+    manager = (base / 'AddonManager.cpp').read_text(encoding='utf-8')
+    cache = (base / 'BinaryAddonCache.cpp').read_text(encoding='utf-8')
+    (output / 'cache.inc').write_text(
+        cache[cache.index('namespace ADDON'):] + '\nnamespace ADDON\n{\n' +
+        method(manager, 'bool CAddonMgr::GetAddonsInternal(') + '\n} // namespace ADDON\n',
+        encoding='utf-8')
 
 
 def main(tree, output):
@@ -25,6 +39,7 @@ def main(tree, output):
                 'bool CAddonMgr::GetAddon(const std::string& str,\n',
                 'bool CAddonMgr::GetAddon(const std::string& str, AddonPtr& addon, OnlyEnabled onlyEnabled)',
                 'bool CAddonMgr::IsAddonDisabled(const std::string& ID) const',
+                'bool CAddonMgr::GetAddonsInternal(',
                 'bool CAddonMgr::IsAddonInstalled(const std::string& ID) const',
                 'AddonInfoPtr CAddonMgr::GetAddonInfo(',
                 'bool CAddonMgr::FindAddon(',
@@ -51,4 +66,4 @@ def main(tree, output):
 
 
 if __name__ == '__main__':
-    main(*map(Path, sys.argv[1:]))
+    (clients if sys.argv[3:] == ['clients'] else main)(*map(Path, sys.argv[1:3]))

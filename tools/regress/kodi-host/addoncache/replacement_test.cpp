@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 using namespace std;
 using Names = set<string, less<>>;
 struct CSpecialProtocol
@@ -67,7 +68,13 @@ struct UI
 } ui;
 enum class AddonDisabledReason
 {
-  USER
+  USER,
+  INCOMPATIBLE
+};
+enum class CheckIncompatible
+{
+  CHOICE_YES,
+  CHOICE_NO
 };
 struct Info
 {
@@ -84,6 +91,7 @@ struct Info
   {
     return type == AddonType::UNKNOWN || id.starts_with("skin.");
   }
+  AddonType MainType() const { return AddonType::SKIN; }
   bool IsBinary() const { return busy; }
   bool IsInUse() const { return busy || ui.selected == id; }
   void OnPostInstall(bool, bool)
@@ -101,6 +109,7 @@ struct Info
 using AddonInfoPtr = shared_ptr<Info>;
 using AddonPtr = AddonInfoPtr;
 using AddonInfoMap = map<string, AddonInfoPtr, less<>>;
+using VECADDONS = vector<AddonPtr>;
 struct CAddonBuilder
 {
   static AddonPtr Generate(AddonInfoPtr p, AddonType) { return p; }
@@ -273,6 +282,11 @@ struct CAddonMgr
   void OnPostUnInstall(const string&);
   void RemoveAllUpdateRulesFromList(const string& id) { m_database->rules.erase(id); }
   bool IsAddonDisabled(const string&) const;
+  bool IsAddonDisabledExcept(const string& id, AddonDisabledReason) const
+  {
+    return IsAddonDisabled(id);
+  }
+  bool GetAddonsInternal(AddonType, VECADDONS&, OnlyEnabled, CheckIncompatible) const;
   bool IsAddonInstalled(const string&) const;
   bool activate = true;
   int attempts = 0;
@@ -533,7 +547,7 @@ void step(string name, Order when, bool same = false, bool fresh = false, bool c
   CAddonMgr restart(s.db, disk);
   assert(restart.FindAddons());
   bool events = (!cancel || fresh || (ui.open && ui.loaded == 1)) && unload == (!fresh) &&
-                load == (!cancel || !fresh) && notified == (!cancel);
+                load == (!cancel || !fresh) && notified == (!cancel || !fresh);
   bool good = rc == !cancel && visible == -1 && diskValue == expected && saved == expected &&
               chosen == (cancel ? -1 : 2) && others && state && events &&
               ver(restart.GetAddonInfo(A)) == expected;
@@ -618,7 +632,7 @@ void additional()
     io.package.version = 3;
     check("mismatched version restores old selection",
           !job.DoWork() && ver(m.GetAddonInfo(A)) == 1 && s.store.disk.contains(A) &&
-              s.store.disk.at(A).variant == 1 && ui.loaded == 1 && m.m_events.installed == 0 &&
+              s.store.disk.at(A).variant == 1 && ui.loaded == 1 && m.m_events.installed == 1 &&
               m.m_unloadEvents.load == 1 && m.m_unloadEvents.unload == 1);
     CAddonInstallJob later({A, 2, 2});
     check("retry allowed", later.DoWork() && ver(m.GetAddonInfo(A)) == 2);
@@ -750,31 +764,48 @@ void uninstall()
     check("failed uninstall restores the catalog",
           !job.DoWork() && m.m_changing.empty() && m.m_unloadEvents.load == 1 &&
               m.m_events.removed == 0 && s.db.rules.contains(A) && ver(m.GetAddonInfo(A)) == 1);
+    check("after a failed uninstall the add-on starts again", m.m_events.installed == 1);
   }
 }
 void activation()
 {
+  // Something has the library of the add-on loaded before the update, or loads it meanwhile.
+  for (const bool before : {true, false})
   {
     Case s(false);
+    auto& m = s.mgr;
+    const auto old = make_shared<Info>(Info{A, 1, 1});
+    const auto listed = [&m]
+    {
+      VECADDONS all;
+      m.GetAddonsInternal(AddonType::UNKNOWN, all, OnlyEnabled::CHOICE_YES,
+                          CheckIncompatible::CHOICE_YES);
+      const auto it = ranges::find(all, A, &Info::id);
+      return it == all.end() ? nullptr : *it;
+    };
     CAddonInstallJob job({A, 2, 2});
-    Info::running = make_shared<Info>(Info{A, 1, 1});
+    if (before)
+    {
+      Info::running = old;
+      assert(listed() == old);
+    }
+    else
+      m.m_unloadEvents.onLoad = [&old] { Info::running = old; };
     const bool result = job.DoWork();
+    const string when = before ? "an add-on in use" : "an add-on loaded during its update";
+    check(when + " is updated",
+          result && m.m_unloadEvents.load == 1 && m.m_unloadEvents.unload == 1 &&
+              m.m_events.installed == 1 && ver(m.GetAddonInfo(A)) == 2 && s.store.disk.contains(A) &&
+              s.store.disk.at(A).variant == 2 && m.m_changing.empty() && io.staged.empty());
+    check(when + ": the installer goes on with the new version",
+          job.loaded && job.loaded->version == 2);
+    check(when + ": the list has the version installed", listed() && listed()->version == 2);
+    AddonPtr used;
+    check(when + ": who has it keeps it",
+          m.GetAddon(A, used, OnlyEnabled::CHOICE_YES) && used == old);
     Info::running.reset();
-    check("a previous binary version cannot be accepted",
-          !result && s.mgr.m_unloadEvents.load == 1 && s.mgr.m_unloadEvents.unload == 1 &&
-              !s.mgr.m_events.installed && ver(s.mgr.GetAddonInfo(A)) == 1 &&
-              s.store.disk.contains(A) && s.store.disk.at(A).variant == 1);
-  }
-  {
-    Case s(false);
-    CAddonInstallJob job({A, 2, 2});
-    s.mgr.m_unloadEvents.onLoad = [] { Info::running = make_shared<Info>(Info{A, 1, 1}); };
-    const bool result = job.DoWork();
-    Info::running.reset();
-    check("a different binary after load is withdrawn",
-          !result && s.mgr.m_unloadEvents.load == 2 && s.mgr.m_unloadEvents.unload == 2 &&
-              !s.mgr.m_events.installed && ver(s.mgr.GetAddonInfo(A)) == 1 &&
-              s.store.disk.contains(A) && s.store.disk.at(A).variant == 1);
+    check(when + ": the next use has the new version",
+          m.GetAddon(A, used, OnlyEnabled::CHOICE_YES) && used->version == 2);
   }
   {
     Case s(false);
