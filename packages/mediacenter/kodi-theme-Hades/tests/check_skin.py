@@ -747,6 +747,25 @@ def check_scrolling(roots):
                       f"{call.get('content')} scrolls without the focus")
 
 
+def check_sliders(roots, media):
+    """Kodi draws the knob of a slider as much higher than the slider as its picture is than the one of the line."""
+    height = lambda name: int.from_bytes((media / name).read_bytes()[20:24], "big")
+    defaults = {d.get("type"): d for root in roots for d in root.findall("default")}
+    found = 0
+    for root in roots:
+        for control in root.iter("control"):
+            kind = control.get("type")
+            if kind not in ("slider", "sliderex"):
+                continue
+            texture = lambda name: next(e.text for e in (control.find(name), defaults[kind].find(name)) if e is not None)
+            line = texture("texturesliderbar")
+            for knob in ("textureslidernib", "textureslidernibfocus", "textureslidernibdisabled"):
+                if line and texture(knob):
+                    found += 1
+                    check(height(texture(knob)) <= height(line), f"{texture(knob)} on a slider with {line}")
+    check(found > 40, "sliders with their pictures")
+
+
 def check_conditions(folder):
     """Kodi takes a condition that it no longer has as false, and says nothing."""
     gone = re.compile(r"System\.HasModalDialog|Player\.(DisplayAfterSeek|ShowCodec|Cutlist)|ListItem\.(ChannelNumber|StarRating)\b|"
@@ -928,6 +947,13 @@ def exercise(tmp, estuary, system, before):
     marks = next(i for root in cut for i in root.iter("include") if i.get("name") == "HadesCardMarks")
     marks.find(".//control[@type='group']").set("type", "button")
     rejected(lambda: check_layouts(cut))
+    check_sliders(roots, skin / "media")
+    for kind in ("slider", "sliderex"):
+        cut = copy.deepcopy(roots)
+        for root in cut:
+            for node in root.findall(f"default[@type='{kind}']/textureslidernib"):
+                node.text = "hades/dot.png"
+        rejected(lambda: check_sliders(cut, skin / "media"))
     check_scrolling(roots)
     check_conditions(skin / "xml")
     dead = tmp / "dead-condition"

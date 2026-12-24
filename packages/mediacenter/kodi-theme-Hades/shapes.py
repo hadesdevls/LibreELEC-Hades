@@ -17,6 +17,9 @@ over.png               the ground above the rows, once they move under the menu
 fade.png               the darkness below the name on a picture
 guide-veil.png         the darkness on the picture behind the guide: the left side and all below the words
 bar.png                a thin line with round ends, border="5"
+rail.png               the line of a slider, as high as its knob, border="13,0,13,0"
+knob.png               the knob of a slider, which is seen on a dark row and on the light plate of the focus
+knob-held.png          the same while the arrows move it
 stripe.png             a line that stands, with round ends, for the kind of a programme, border="3"
 now.png, now-down.png  the moment on the guide, border="4,48,20,20" and "156,4,20,20"
 switch-*.png           the switch of a setting, also as it looks on the light plate of the focus"""
@@ -90,6 +93,13 @@ save("over.png", np.repeat(1 - np.clip((y - 150) / 80, 0, 1) ** 0.8, 8, 1))
 wide = cover(edge(1520 + 80, 732, 40))[:, 80:]
 save("mask-continue.png", wide * np.clip((np.arange(1520)[None, :] + 0.5) / 420, 0, 1) ** 1.5)
 save("bar.png", cover(edge(16, 10, 5)))
+save("rail.png", np.pad(cover(edge(26, 8, 4)), ((10, 10), (1, 1))))
+for name, face in (("knob", (255, 255, 255)), ("knob-held", (255, 222, 179))):
+    alpha, inside = cover(edge(28, 28, 14)), cover(edge(28, 28, 10, 4))[..., None]
+    pixels = np.empty((28, 28, 4), np.uint8)
+    pixels[..., :3] = np.round(np.array((11, 11, 13)) * (1 - inside) + np.array(face) * inside)
+    pixels[..., 3] = np.round(alpha * 255)
+    Image.fromarray(pixels).save(out / f"{name}.png", optimize=True)
 save("stripe.png", cover(edge(6, 16, 3)))
 # a key has its own room around it: the rows of the keyboard have none between them
 save("key-face.png", np.pad(cover(edge(56, 56, 18)), 4))
