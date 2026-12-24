@@ -85,7 +85,8 @@
 #                (LibreELEC-settings-9095, 9096, 9545, 9880, 9882 and 9891, with stand-ins for Kodi:
 #                services_settings_test.py); the same with 9891 reversed, with 9882 reversed, with 9880 reversed, with
 #                9545 reversed, with 9096 reversed, and with 9095 reversed, must fail, and so must each of its 13
-#                mutations of the add-on
+#                mutations of the add-on. ConnMan and Bluetooth notifications are also checked with fake Kodi
+#                controls, with their fixes applied and reversed.
 #   flash        how the init finds and mounts the boot partition and the storage (hades_find_disks and mount_flash of
 #                packages/sysutils/busybox/scripts/init): the wait, the USB controllers taken out of DMA translation for
 #                that start when it is not there (after the wait, or after a shorter one on a fault of the IOMMU for one
@@ -649,6 +650,52 @@ addon_without() {
   done
 }
 
+# The add-on enables ConnMan on every page. Only Network and Connections
+# should consume their signals, including the network step of the wizard.
+check_connman_pages() {
+  local S=$1 L v check
+  L=$RG_W/logs/connman-pages.log
+  rg_log "$L" timeout 30 python3 -IB "$HERE/connman_pages_test.py" "$S/src"
+  v=$(rg_pass "$L" '^Ran 26 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
+  if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] ||
+     [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 26 ] || [ "$(grep -c '^Ran ' "$L")" != 1 ]; then
+    v="FAILED incomplete ConnMan page checks"
+  fi
+  for check in close_and_shutdown fast_unchanged_list focus_after_switch hidden_change keep_focus keep_selection \
+               late_reply leave_and_return network_labels_after_switch network_reply_after_switch network_setting \
+               other_pages overlapping_replies reentrant_row_insertion refresh_after_error \
+               refresh_recovers_after_control_error translation_after_switch updates_position visible_list \
+               network_control_overlap network_signal_during_query service_and_property_selection \
+               service_query_updates system_during_network_insert window_replaced wizard; do
+    if ! grep -q "^test_$check (.*) \.\.\. ok$" "$L"; then
+      v="FAILED missing ConnMan check $check"
+    fi
+  done
+  rg_item connman-pages "$(rg_say "$v")" "$(rg_rest "$v")"
+  if addon_without "$S/src" 9905 "$S/without"; then
+    L=$RG_W/logs/connman-pages.without-9905.log
+    rg_log "$L" timeout 30 python3 -IB "$HERE/connman_pages_test.py" "$S/without" \
+      ConnectionPages.test_other_pages ConnectionPages.test_updates_position \
+      ConnectionPages.test_keep_focus ConnectionPages.test_window_replaced
+    if [ "$(rg_exit "$L")" = 1 ] && [ "$(grep -c '^== exit ' "$L")" = 1 ] &&
+       [ "$(rg_last "$L")" = 'FAILED (failures=4)' ] && [ "$(rg_san "$L")" = 0 ] &&
+       [ "$(grep -c '^Ran ' "$L")" = 1 ] && grep -q '^Ran 4 tests in ' "$L" &&
+       [ "$(grep -c '^FAIL: ' "$L")" = 4 ] && ! grep -qE '^ERROR:|skipped=' "$L" &&
+       grep -q '^FAIL: test_other_pages ' "$L" && grep -q '^FAIL: test_updates_position ' "$L" &&
+       grep -q '^FAIL: test_keep_focus ' "$L" && grep -q '^FAIL: test_window_replaced ' "$L" &&
+       grep -q '^AssertionError: .*queried services from another page$' "$L" &&
+       grep -q '^AssertionError: .*a technology change reloaded Updates$' "$L" &&
+       grep -q '^AssertionError: .*stole focus from System$' "$L" &&
+       grep -q '^AssertionError: .*reset the replacement window$' "$L"; then
+      rg_item connman-pages.without-9905 PASSED "refreshes hidden controls, Updates and a replacement window"
+    else
+      rg_item connman-pages.without-9905 FAILED "unexpected result: $(rg_last "$L")"
+    fi
+  else
+    rg_item connman-pages.without-9905 FAILED "the patch does not reverse"
+  fi
+}
+
 # Services of the LibreELEC settings add-on (9095, 9096, 9545, 9880, 9882, 9891): the add-on of the recipe, the
 # same without 9891, without 9882, without 9880, without 9545, without 9096 and without 9095, and mutations of the
 # patched add-on
@@ -656,6 +703,7 @@ stage_servicessettings() {
   local S=$RG_W/servicessettings L n v m
   rg_fresh $S/src
   addon_of_recipe $S/src services-settings || return 1
+  check_connman_pages "$S"
   # A device query, translation or control update may outlive the window.
   # Check all refresh cases on the recipe and exercise failures without
   # the fixes even if an older bug masks one of the individual calls.

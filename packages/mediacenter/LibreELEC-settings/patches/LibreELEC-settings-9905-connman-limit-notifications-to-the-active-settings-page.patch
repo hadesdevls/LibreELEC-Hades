@@ -1,0 +1,553 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:20:58 +0000
+Subject: [PATCH] connman: limit notifications to the active settings page
+
+Opening Settings enables all modules. A state change could read
+the service list synchronously and move focus while System was open.
+A technology update could also reload Updates at menu index one.
+
+Use the selected module and loader, including the wizard. Refresh on
+return, keep selection by service path and discard replies from prior
+visits. Order overlapping refreshes without holding a lock across a
+call to Kodi or D-Bus. Keep changes received during a query or a
+redraw with the affected service. Use the signaled technology value
+directly. System and Network share one control, so finish with just
+the newest menu if a page changes during insertion.
+---
+ resources/lib/modules/connman.py | 312 +++++++++++++++++++++++--------
+ resources/lib/oeWindows.py       |  75 +++++++-
+ 2 files changed, 309 insertions(+), 78 deletions(-)
+
+diff --git a/resources/lib/modules/connman.py b/resources/lib/modules/connman.py
+index c7d21f2..f3d873e 100644
+--- a/resources/lib/modules/connman.py
++++ b/resources/lib/modules/connman.py
+@@ -9,6 +9,8 @@ import random
+ import string
+ import subprocess
+ import tempfile
++import threading
++from collections import namedtuple
+ 
+ import xbmc
+ import xbmcgui
+@@ -476,6 +478,9 @@ class connmanService(object):
+ ## Connman main class
+ ####################################################################
+ 
++_Services = namedtuple('_Services', 'window page services force updates')
++
++
+ class connman(modules.Module):
+ 
+     ENABLED = False
+@@ -676,13 +681,18 @@ class connman(modules.Module):
+         self.listItems = {}
+         self.busy = 0
+         self.visible = False
++        self._refresh_rows = False
++        self._query = 0
++        self._accepted = 0
++        # No Kodi or D-Bus calls while holding this lock.
++        self._refresh_lock = threading.Lock()
++        self._display = None
++        self._queries = {}
++        self._network_query = None
+ 
+     @log.log_function()
+     def clear_list(self):
+-        remove = [entry for entry in self.listItems]
+-        for entry in remove:
+-            self.listItems[entry] = None
+-            del self.listItems[entry]
++        self.listItems = {}
+ 
+     @log.log_function()
+     def do_init(self):
+@@ -764,8 +774,101 @@ class connman(modules.Module):
+         else:
+             setting['hidden'] = 'true'
+ 
++    def _set_property(self, window, page, row, name, value):
++        if name == 'IPv4':
++            if 'Address' in value:
++                value = str(value['Address'])
++                row.setProperty('Address', value)
++            if 'Method' in value:
++                value = str(value['Method'])
++                row.setProperty('Address', value)
++        else:
++            row.setProperty(name, str(value) if name == 'State' else str(int(value)))
++
++    def current_page(self, window, loader='menu_connections'):
++        # All modules are visible while Settings is open. Only one owns
++        # the active page, including the network step of the wizard.
++        if (not self.visible or window is None or not window.visible or
++                window is not getattr(oe, 'winOeMain', None)):
++            return None
++        page = window.activePage
++        if page == ('connman', loader) or (loader == 'menu_connections' and page == ('connman', 'do_wizard')):
++            return page
++
+     @log.log_function()
+     def menu_connections(self, focusItem, services={}, removed={}, force=False):
++        window = getattr(oe, 'winOeMain', None)
++        page = self.current_page(window)
++        if page is None or oe.xbmcm.abortRequested():
++            return
++
++        updates = {}
++        with self._refresh_lock:
++            self._query += 1
++            order = self._query
++            self._queries[order] = (page, updates)
++        try:
++            result = dbus_connman.manager_get_services()
++            if result is None or oe.xbmcm.abortRequested() or page is not self.current_page(window):
++                return
++
++            # A visit from Kodi and a signal may overlap. Only one caller
++            # writes the rows. Keep the newest successful reply for it.
++            with self._refresh_lock:
++                if order <= self._accepted:
++                    return
++                self._accepted = order
++                busy = self._display is not None
++                reply = _Services(window, page, result, force or busy, updates)
++                self._display = reply
++                if busy:
++                    return
++        finally:
++            with self._refresh_lock:
++                del self._queries[order]
++        error = selection = changes = None
++        try:
++            while True:
++                try:
++                    if changes is None:
++                        selection = self._display_connections(*reply[:4], selection)
++                    else:
++                        self._apply_changes(reply.window, reply.page, changes)
++                except Exception as exc:
++                    error = exc
++                with self._refresh_lock:
++                    if self._display is not reply:
++                        reply, changes = self._display, None
++                    elif reply.updates:
++                        changes = reply.updates.copy()
++                        reply.updates.clear()
++                    else:
++                        self._display = None
++                        break
++        except BaseException:
++            with self._refresh_lock:
++                self._display = None
++            raise
++        if error is not None:
++            raise error
++
++    def _apply_changes(self, window, page, changes):
++        # The rows can be temporarily absent while the list is being
++        # rebuilt. Replay new properties by path without moving focus.
++        for (path, name), value in changes.items():
++            if page is not self.current_page(window):
++                break
++            row = self.listItems.get(path)
++            if row is not None:
++                self._set_property(window, page, row, name, value)
++
++    def _display_connections(self, window, page, dbusServices, force, selection):
++        def current():
++            return page is self.current_page(window)
++
++        if oe.xbmcm.abortRequested() or not current():
++            return
++
+         # type 1=int, 2=string, 3=array
+         properties = {
+             0: {
+@@ -814,28 +917,40 @@ class connman(modules.Module):
+                 'values': ['Ethernet', 'Interface'],
+                 },
+             }
+-        dbusServices = dbus_connman.manager_get_services()
+-        dbusConnmanManager = None
+-        rebuildList = 0
+-        if len(dbusServices) != len(self.listItems) or force:
+-            rebuildList = 1
+-            oe.winOeMain.getControl(int(oe.listObject['netlist'])).reset()
+-        else:
+-            for (dbusServicePath, dbusServiceValues) in dbusServices:
+-                if dbusServicePath not in self.listItems:
+-                    rebuildList = 1
+-                    oe.winOeMain.getControl(int(oe.listObject['netlist'])).reset()
+-                    break
++        rebuildList = (force or self._refresh_rows or
++                       [path for path, _ in dbusServices] != list(self.listItems))
++        items = self.listItems
++        selected = None
++        if rebuildList:
++            # Resolve translations before resetting any control.
++            hidden = oe._(32208) if any('Name' not in props and props.get('Security')
++                                        for _, props in dbusServices) else ''
++            if not current():
++                return
++            control = window.getControl(int(oe.listObject['netlist']))
++            if not current():
++                return
++            if selection and selection[0] is page:
++                selected = selection[1]
++            else:
++                item = control.getSelectedItem()
++                selected = item.getProperty('entry') if item else None
++            if not current():
++                return
++            control.reset()
++            if not current():
++                return
++            items = {}
++            self.listItems = items
++            self._refresh_rows = False
+         for (dbusServicePath, dbusServiceProperties) in dbusServices:
++            if not current() or items is not self.listItems:
++                return
+             dictProperties = {}
+-            if rebuildList == 1:
+-                if 'Name' in dbusServiceProperties:
+-                    apName = dbusServiceProperties['Name']
+-                else:
+-                    if 'Security' in dbusServiceProperties:
+-                        apName = oe._(32208) + ' (' + str(dbusServiceProperties['Security'][0]) + ')'
+-                    else:
+-                        apName = ''
++            if rebuildList:
++                apName = dbusServiceProperties.get('Name', '')
++                if 'Name' not in dbusServiceProperties and dbusServiceProperties.get('Security'):
++                    apName = hidden + ' (' + str(dbusServiceProperties['Security'][0]) + ')'
+                 if apName != '':
+                     dictProperties['entry'] = dbusServicePath
+                     dictProperties['modul'] = self.__class__.__name__
+@@ -862,20 +977,52 @@ class connman(modules.Module):
+                             result = str('0')
+                         else:
+                             result = str('-1')
+-                    if rebuildList == 1:
++                    if rebuildList:
+                         dictProperties[value] = result
+-                    else:
+-                        if self.listItems[dbusServicePath] != None:
+-                            self.listItems[dbusServicePath].setProperty(value, result)
+-            if rebuildList == 1:
+-                self.listItems[dbusServicePath] = oe.winOeMain.addConfigItem(apName, dictProperties, oe.listObject['netlist'])
++                    elif current() and items.get(dbusServicePath) is not None:
++                        items[dbusServicePath].setProperty(value, result)
++            if rebuildList:
++                row = window.addConfigItem(apName, dictProperties, oe.listObject['netlist'])
++                if not current():
++                    return
++                items[dbusServicePath] = row
++        if selected and selected in items and current():
++            control.selectItem(list(items).index(selected))
++            return page, selected
+ 
+     @log.log_function()
+     def menu_loader(self, menuItem=None):
+-        if menuItem == None:
+-            menuItem = oe.winOeMain.getControl(oe.winOeMain.guiMenList).getSelectedItem()
+-        self.technologie_properties = dbus_connman.manager_get_technologies()
+-        self.clock_properties = dbus_connman.clock_get_properties()
++        window = getattr(oe, 'winOeMain', None)
++        page = self.current_page(window, 'menu_loader')
++        if page is None or oe.xbmcm.abortRequested():
++            return
++        request = (page, {})
++        with self._refresh_lock:
++            self._network_query = request
++        try:
++            technologies = dbus_connman.manager_get_technologies()
++            if technologies is None or oe.xbmcm.abortRequested() or page is not self.current_page(window, 'menu_loader'):
++                return
++            clock = dbus_connman.clock_get_properties()
++            if clock is None or oe.xbmcm.abortRequested() or page is not self.current_page(window, 'menu_loader'):
++                return
++            with self._refresh_lock:
++                if self._network_query is not request:
++                    return
++                for path, values in technologies:
++                    values.update(request[1].get(path, {}))
++                self.technologie_properties = technologies
++                self.clock_properties = clock
++                self._load_network_settings()
++                self._network_query = None
++        finally:
++            with self._refresh_lock:
++                if self._network_query is request:
++                    self._network_query = None
++        if page is self.current_page(window, 'menu_loader'):
++            window.build_menu(self.struct, page=page)
++
++    def _load_network_settings(self):
+         self.struct[dbus_connman.PATH_TECH_WIFI]['hidden'] = 'true'
+         self.struct[dbus_connman.PATH_TECH_ETHERNET]['hidden'] = 'true'
+         for (path, technologie) in self.technologie_properties:
+@@ -891,7 +1038,6 @@ class connman(modules.Module):
+                     self.struct['Timeservers']['settings'][setting]['value'] = self.clock_properties['Timeservers'][int(setting)]
+             else:
+                 self.struct['Timeservers']['settings'][setting]['value'] = ''
+-        oe.winOeMain.build_menu(self.struct)
+ 
+     @log.log_function()
+     def open_context_menu(self, listItem):
+@@ -1257,48 +1403,68 @@ class Listener(dbus_connman.Listener):
+ 
+     @log.log_function()
+     async def on_technology_changed(self, name, value, path):
+-        if self.parent.visible:
+-            if oe.winOeMain.lastMenu == 1:
+-                oe.winOeMain.lastMenu = -1
+-                oe.winOeMain.onFocus(oe.winOeMain.guiMenList)
+-            else:
+-                self.updateGui(name, value, path)
++        # A menu index can refer to Updates. The signal already carries
++        # the new value, so there is no need for another D-Bus round trip.
++        window = getattr(oe, 'winOeMain', None)
++        page = self.parent.current_page(window, 'menu_loader')
++        if page is None or oe.xbmcm.abortRequested() or page is not self.parent.current_page(window, 'menu_loader'):
++            return
++        with self.parent._refresh_lock:
++            setting = self.parent.struct.get(path, {}).get('settings', {}).get(name)
++            if setting is None:
++                return
++            request = self.parent._network_query
++            if request and request[0] is page:
++                request[1].setdefault(path, {})[name] = value
++                return
++            if setting.get('value') == str(value):
++                return
++            setting['value'] = str(value)
++            for key, properties in getattr(self.parent, 'technologie_properties', []):
++                if key == path:
++                    properties[name] = value
++        window.build_menu(self.parent.struct, page=page)
+ 
+     @log.log_function()
+     async def on_services_changed(self, services, removed):
+-        if self.parent.visible:
++        if self.parent.current_page(getattr(oe, 'winOeMain', None)) is not None:
+             self.parent.menu_connections(None, services, removed, force=True)
++        elif self.parent.visible:
++            self.parent._refresh_rows = True
+ 
+     @log.log_function()
+     def updateGui(self, name, value, path):
+-        try:
+-            if name == 'Strength':
+-                value = str(int(value))
+-                self.parent.listItems[path].setProperty(name, value)
+-                self.forceRender()
+-            elif name == 'State':
+-                value = str(value)
+-                self.parent.listItems[path].setProperty(name, value)
+-                self.forceRender()
+-            elif name == 'IPv4':
+-                if 'Address' in value:
+-                    value = str(value['Address'])
+-                    self.parent.listItems[path].setProperty('Address', value)
+-                if 'Method' in value:
+-                    value = str(value['Method'])
+-                    self.parent.listItems[path].setProperty('Address', value)
+-                self.forceRender()
+-            elif name == 'Favorite':
+-                value = str(int(value))
+-                self.parent.listItems[path].setProperty(name, value)
+-                self.forceRender()
+-            if hasattr(self.parent, 'is_wizard'):
+-                self.parent.menu_connections(None, {}, {}, force=True)
+-        except KeyError:
+-            self.parent.menu_connections(None, {}, {}, force=True)
+-
+-    @log.log_function()
+-    def forceRender(self):
+-            focusId = oe.winOeMain.getFocusId()
+-            oe.winOeMain.setFocusId(oe.listObject['netlist'])
+-            oe.winOeMain.setFocusId(focusId)
++        window = getattr(oe, 'winOeMain', None)
++        page = self.parent.current_page(window)
++        if page is None:
++            self.parent._refresh_rows = True
++            return
++        if name not in ('Strength', 'Favorite', 'State', 'IPv4'):
++            return
++        if oe.xbmcm.abortRequested() or page is not self.parent.current_page(window):
++            return
++        pending = False
++        if path != '/':
++            with self.parent._refresh_lock:
++                for owner, changes in self.parent._queries.values():
++                    if owner is page:
++                        changes[path, name] = value
++                        pending = True
++                drawing = self.parent._display
++                if drawing is not None and drawing.page is page:
++                    drawing.updates[path, name] = value
++                    return
++        row = self.parent.listItems.get(path)
++        if row is None and pending:
++            return
++        if row is None:
++            self.parent.menu_connections(None, force=True)
++            return
++        self.parent._set_property(window, page, row, name, value)
++        if page is not self.parent.current_page(window):
++            return
++        focus = window.getFocusId()
++        if page is self.parent.current_page(window):
++            window.setFocusId(oe.listObject['netlist'])
++            if page is self.parent.current_page(window):
++                window.setFocusId(focus)
+diff --git a/resources/lib/oeWindows.py b/resources/lib/oeWindows.py
+index c5388ad..1a43716 100644
+--- a/resources/lib/oeWindows.py
++++ b/resources/lib/oeWindows.py
+@@ -5,7 +5,7 @@
+ 
+ import ipaddress
+ import re
+-from threading import Thread
++from threading import Lock, Thread
+ 
+ import xbmc
+ import xbmcgui
+@@ -38,9 +38,13 @@ class mainWindow(xbmcgui.WindowXMLDialog):
+ 
+     def __init__(self, *args, **kwargs):
+         self.visible = False
++        self.activePage = None
+         self.lastMenu = -1
+         self.lastEntry = -1
+         self.guiMenList = 1000
++        self._menu_lock = Lock()
++        self._menu_request = None
++        self._pending_menu = None
+         self.guiList = 1100
+         self.guiNetList = 1200
+         self.guiBtList = 1300
+@@ -118,8 +122,16 @@ class mainWindow(xbmcgui.WindowXMLDialog):
+         return lstItem
+ 
+     @log.log_function()
+-    def build_menu(self, struct, fltr=[], optional='0'):
+-        self.getControl(1100).reset()
++    def build_menu(self, struct, fltr=[], optional='0', page=None):
++        if page is None:
++            page = getattr(self, 'activePage', None)
++        if page is not None and self.isChild:
++            page = None
++        if page is not None:
++            with self._menu_lock:
++                if page is not self.activePage:
++                    return
++                ticket = self._menu_request = object()
+         m_menu = []
+         for category in sorted(struct, key=lambda x: struct[x]['order']):
+             if not 'hidden' in struct[category]:
+@@ -169,8 +181,53 @@ class mainWindow(xbmcgui.WindowXMLDialog):
+                                     m_entry['properties'] = dictProperties
+                                     m_entry['list'] = 1100
+                                     m_menu.append(m_entry)
+-        for m_entry in m_menu:
+-            self.addConfigItem(m_entry['name'], m_entry['properties'], m_entry['list'])
++        if page is None:
++            self._draw_menu(m_menu)
++            return
++        # The list is shared by System, Network and other modules. Resolve
++        # labels first. If a callback arrives during insertion, only one
++        # caller writes, and the last complete menu replaces the old one.
++        with self._menu_lock:
++            if self._menu_request is not ticket or self.activePage is not page:
++                return
++            busy = self._pending_menu is not None
++            batch = self._pending_menu = (m_menu, page, ticket)
++            if busy:
++                return
++        error = None
++        try:
++            while True:
++                try:
++                    self._draw_menu(*batch)
++                except Exception as exc:
++                    error = exc
++                with self._menu_lock:
++                    if self._pending_menu is batch:
++                        self._pending_menu = None
++                        break
++                    batch = self._pending_menu
++        except BaseException:
++            with self._menu_lock:
++                self._pending_menu = None
++            raise
++        if error is not None:
++            raise error
++
++    def _draw_menu(self, entries, page=None, ticket=None):
++        def current():
++            return page is None or (self._menu_request is ticket and self.activePage is page
++                                    and self.visible and self is getattr(oe, 'winOeMain', None))
++
++        if not current():
++            return
++        control = self.getControl(1100)
++        if not current():
++            return
++        control.reset()
++        for entry in entries:
++            if not current():
++                return
++            self.addConfigItem(entry['name'], entry['properties'], entry['list'])
+ 
+     @log.log_function()
+     def showButton(self, number, name, module, action, onup=None, onleft=None):
+@@ -393,6 +450,7 @@ class mainWindow(xbmcgui.WindowXMLDialog):
+             selectedMenuItem = self.getControl(controlID).getSelectedItem()
+             self.setProperty('InfoText', selectedMenuItem.getProperty('InfoText'))
+             if lastMenu != self.lastMenu:
++                self.activePage = None
+                 if self.lastListType == int(selectedMenuItem.getProperty('listTyp')):
+                     self.getControl(int(selectedMenuItem.getProperty('listTyp'))).setAnimations([('conditional',
+                             'effect=fade start=100 end=0 time=100 condition=True')])
+@@ -407,6 +465,9 @@ class mainWindow(xbmcgui.WindowXMLDialog):
+                 strMenuLoader = selectedMenuItem.getProperty('menuLoader')
+                 objList = self.getControl(int(selectedMenuItem.getProperty('listTyp')))
+                 self.getControl(controlID).controlRight(objList)
++                # A new identity even on returning to the same page. A D-Bus
++                # signal can arrive during selection or outlive this visit.
++                self.activePage = (self.lastModul, strMenuLoader)
+                 if strMenuLoader != '':
+                     if hasattr(oe.dictModules[selectedMenuItem.getProperty('modul')], strMenuLoader):
+                         getattr(oe.dictModules[selectedMenuItem.getProperty('modul')], strMenuLoader)(selectedMenuItem)
+@@ -446,6 +507,7 @@ class wizard(xbmcgui.WindowXMLDialog):
+ 
+     def __init__(self, *args, **kwargs):
+         self.visible = False
++        self.activePage = None
+         self.lastMenu = -1
+         self.guiMenList = 1000
+         self.guiNetList = 1200
+@@ -650,6 +712,8 @@ class wizard(xbmcgui.WindowXMLDialog):
+                 if hasattr(oe.dictModules[self.last_wizard], selectedItem.getProperty('action')):
+                     getattr(oe.dictModules[self.last_wizard], selectedItem.getProperty('action'))(selectedItem)
+                     return
++        if controlID in (1500, 1501):
++            self.activePage = None
+         if controlID == 1501:
+             self.wizards.remove(strModule)
+             oe.remove_node(strModule)
+@@ -710,6 +774,7 @@ class wizard(xbmcgui.WindowXMLDialog):
+                         if hasattr(oe.dictModules[strModule], 'do_init'):
+                             oe.dictModules[strModule].do_init()
+                         self.getControl(1390).setLabel('')
++                        self.activePage = (strModule, 'do_wizard')
+                         oe.dictModules[strModule].do_wizard()
+                         self.wizards.append(strModule)
+                         oe.write_setting(strModule, 'wizard_completed', 'True')
