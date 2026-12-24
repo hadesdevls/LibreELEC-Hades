@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:44:02 +0000
+Subject: [PATCH] [AE] Tie PCM filter previews to one output and import request
+
+Read the expected bytes plus an end probe. A valid prefix alone can
+otherwise replace a user's filters after a short read. Keep preview
+and confirmation separate so a late result cannot replace a newer
+choice, even after switching away from and back to the same output.
+
+Keep one undo step on the owner thread. Failed and cancelled imports
+preserve both the selected profile and the previous one. Clear both
+on logout, reorder, rate change or a new PCM opening.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   2 +
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp  | 140 +++++++++++++++
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.h    | 105 ++++++++++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
+ .../Utils/test/TestAEPeqImport.cpp            | 160 ++++++++++++++++++
+ 5 files changed, 408 insertions(+)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index be70484877902dd4e8783e74d4da0d3e0770f281..458f9c2b57a0157c0694fac3a0d289bddbc3397d 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -15,6 +15,7 @@ set(SOURCES AEResampleFactory.cpp
+             Utils/AELimiter.cpp
+             Utils/AEPackIEC61937.cpp
+             Utils/AEPeqDesign.cpp
++            Utils/AEPeqImport.cpp
+             Utils/AEStreamInfo.cpp
+             Utils/AEUtil.cpp
+             Utils/PackerMAT.cpp)
+@@ -56,6 +57,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AEPackIEC61937.h
+             Utils/AEPcmChannels.h
+             Utils/AEPeqDesign.h
++            Utils/AEPeqImport.h
+             Utils/AEPeqText.h
+             Utils/AERingBuffer.h
+             Utils/AEStreamData.h
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..58954805cb3dd0361c294612c93eec5c9277bdc0
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+@@ -0,0 +1,140 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AEPeqImport.h"
++
++#include <istream>
++#include <string>
++
++namespace AE::PEQ
++{
++Import::Import(Output output, const Limits& limits) : m_output(std::move(output)), m_limits(limits)
++{
++}
++
++Import::Candidate::Candidate(std::stop_token token, Preview view)
++  : m_token(std::move(token)), m_view(std::make_shared<const Preview>(std::move(view)))
++{
++}
++
++Import::Result Import::Load(std::istream& input, uint64_t length) const
++{
++  const auto stop = m_cancel.get_token();
++  if (stop.stop_requested())
++    return DesignError{DesignError::Reason::CANCELLED, AE_CH_NULL, 0};
++  if (m_started.test_and_set(std::memory_order_relaxed))
++    return InputError::ALREADY_READ;
++  if (length > MAX_BYTES)
++    return InputError::TOO_LARGE;
++  if (!input.good())
++    return InputError::UNREADABLE;
++
++  // A prefix can be a perfectly valid profile. Require the complete file
++  // and probe one more byte, even when the reported size equals the limit.
++  std::string text(static_cast<size_t>(length) + 1, '\0');
++  try
++  {
++    input.read(text.data(), static_cast<std::streamsize>(text.size()));
++  }
++  catch (const std::ios_base::failure&)
++  {
++    if (!input.eof() || input.bad())
++      return InputError::UNREADABLE;
++  }
++  if (input.bad())
++    return InputError::UNREADABLE;
++  if (!input.eof())
++    return InputError::EXTRA_DATA;
++  if (input.gcount() != static_cast<std::streamsize>(length))
++    return InputError::SHORT_READ;
++
++  text.pop_back();
++  auto result = Prepare(text, m_output.layout, m_output.sampleRate, m_limits, stop);
++  if (auto* failure = std::get_if<Failure>(&result))
++    return *failure;
++  if (auto* failure = std::get_if<DesignError>(&result))
++    return *failure;
++  return Candidate(stop, std::get<Preview>(std::move(result)));
++}
++
++void Selection::Bind(std::optional<Output> output)
++{
++  if (output && (output->account < 0 || !output->opening || !output->sampleRate ||
++                 output->layout.empty()))
++    output.reset();
++  if (m_output == output)
++    return;
++  Cancel();
++  m_output = std::move(output);
++  m_current.reset();
++  m_previous.reset();
++  m_canUndo = false;
++}
++
++Selection::Ticket Selection::Begin(const Limits& limits)
++{
++  Cancel();
++  if (!m_output)
++    return {};
++  m_pending.reset(new Import(*m_output, limits));
++  return m_pending;
++}
++
++bool Selection::Pending(const Ticket& ticket) const
++{
++  return ticket && ticket == m_pending;
++}
++
++void Selection::Cancel()
++{
++  if (m_pending)
++  {
++    m_pending->m_cancel.request_stop();
++    m_pending.reset();
++  }
++}
++
++bool Selection::Cancel(const Ticket& ticket)
++{
++  if (!Pending(ticket))
++    return false;
++  Cancel();
++  return true;
++}
++
++bool Selection::Confirm(const Import::Candidate& candidate)
++{
++  if (!m_pending || !candidate.m_view || m_pending->m_cancel.get_token() != candidate.m_token)
++    return false;
++  Cancel();
++  m_previous = std::move(m_current);
++  m_current = candidate.m_view;
++  m_canUndo = true;
++  return true;
++}
++
++bool Selection::Disable()
++{
++  Cancel();
++  if (!m_current)
++    return false;
++  m_previous = std::move(m_current);
++  m_canUndo = true;
++  return true;
++}
++
++bool Selection::Undo()
++{
++  Cancel();
++  if (!m_canUndo)
++    return false;
++  m_current = std::move(m_previous);
++  m_canUndo = false;
++  return true;
++}
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c4d15be33435ad321d26ce72d7452ef704f2102
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+@@ -0,0 +1,105 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPeqDesign.h"
++
++#include <atomic>
++#include <cstdint>
++#include <iosfwd>
++#include <memory>
++#include <optional>
++
++namespace AE::PEQ
++{
++// A confirmed PCM opening. The account is the persistent Kodi profile ID.
++// Opening zero denotes an unavailable, ambiguous or unconfirmed output.
++struct Output
++{
++  int account;
++  uint64_t opening;
++  unsigned int sampleRate;
++  std::vector<AEChannel> layout;
++  bool operator==(const Output&) const = default;
++};
++
++enum class InputError
++{
++  TOO_LARGE,
++  SHORT_READ,
++  EXTRA_DATA,
++  UNREADABLE,
++  ALREADY_READ
++};
++
++class Selection;
++
++// The worker receives one request and a fresh, already opened local stream.
++// It never holds a reference to the dialog, the selection or an audio buffer.
++class Import
++{
++public:
++  class Candidate
++  {
++  public:
++    const Preview& Contents() const { return *m_view; }
++
++  private:
++    friend class Import;
++    friend class Selection;
++    Candidate(std::stop_token token, Preview view);
++    std::stop_token m_token;
++    std::shared_ptr<const Preview> m_view;
++  };
++
++  using Result = std::variant<InputError, Failure, DesignError, Candidate>;
++  [[nodiscard]] Result Load(std::istream& input, uint64_t length) const;
++  const Output& Destination() const { return m_output; }
++
++private:
++  friend class Selection;
++  Import(Output output, const Limits& limits);
++  Output m_output;
++  Limits m_limits;
++  std::stop_source m_cancel;
++  mutable std::atomic_flag m_started{};
++};
++
++// All selection operations run on the owner thread. The worker only calls Load.
++// Bind again on a device or user change, and unbind during logout and reopen.
++class Selection
++{
++public:
++  using Ticket = std::shared_ptr<const Import>;
++  using View = std::shared_ptr<const Preview>;
++
++  Selection() = default;
++  Selection(const Selection&) = delete;
++  Selection& operator=(const Selection&) = delete;
++  ~Selection() { Cancel(); }
++
++  void Bind(std::optional<Output> output);
++  [[nodiscard]] Ticket Begin(const Limits& limits);
++  bool Pending(const Ticket& ticket) const;
++  bool Cancel(const Ticket& ticket);
++  bool Confirm(const Import::Candidate& candidate);
++  bool Disable();
++  bool Undo();
++  bool CanUndo() const { return m_canUndo; }
++  View Current() const { return m_current; }
++
++private:
++  void Cancel();
++  std::optional<Output> m_output;
++  std::shared_ptr<Import> m_pending;
++  View m_current;
++  View m_previous;
++  bool m_canUndo{};
++};
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index f245b552aaf0a2fea4b90c5903432db53cbdec21..67498f1e3539fe5e06989eb8c369a8d68bdde0fd 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEPackIEC61937.cpp
+             TestAEPcmChannels.cpp
+             TestAEPeqDesign.cpp
++            TestAEPeqImport.cpp
+             TestAEPeqText.cpp
+             TestAESoftClamp.cpp
+             TestAEStreamParser.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e427fb69b1df727388c2bd7353fd0bdb20c1598
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp
+@@ -0,0 +1,160 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEPeqImport.h"
++
++#include <future>
++#include <sstream>
++#include <string>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace AE::PEQ;
++constexpr Limits LIMITS{6, 20, 0.1, 20, 18, -60, 0};
++const Output OUTPUT{0, 11, 48000, {AE_CH_FL, AE_CH_FR}};
++const std::string FIRST = "Channel: R\nPreamp: -10 dB";
++
++Import::Result Load(const Selection::Ticket& ticket, const std::string& text)
++{
++  std::istringstream input(text);
++  return ticket->Load(input, text.size());
++}
++
++TEST(TestAEPeqImport, RequiresTheWholeFileIncludingTheLastByte)
++{
++  Selection selection;
++  selection.Bind(OUTPUT);
++  auto read = [&](uint64_t length) {
++    std::istringstream file(FIRST);
++    return selection.Begin(LIMITS)->Load(file, length);
++  };
++  EXPECT_EQ(InputError::EXTRA_DATA, std::get<InputError>(read(FIRST.size() - 1)));
++  EXPECT_EQ(InputError::SHORT_READ, std::get<InputError>(read(FIRST.size() + 1)));
++  EXPECT_EQ(InputError::TOO_LARGE, std::get<InputError>(read(UINT64_MAX)));
++  std::istringstream bad(FIRST);
++  bad.setstate(std::ios::badbit);
++  EXPECT_EQ(InputError::UNREADABLE,
++            std::get<InputError>(selection.Begin(LIMITS)->Load(bad, FIRST.size())));
++  const auto limit = std::string(MAX_BYTES - FIRST.size(), '\n') + FIRST;
++  std::istringstream extra(limit + "x");
++  EXPECT_EQ(InputError::EXTRA_DATA,
++            std::get<InputError>(selection.Begin(LIMITS)->Load(extra, MAX_BYTES)));
++  std::istringstream exact(limit);
++  exact.exceptions(std::ios::badbit | std::ios::failbit);
++  const auto ticket = selection.Begin(LIMITS);
++  const auto valid = ticket->Load(exact, MAX_BYTES);
++  ASSERT_TRUE(std::holds_alternative<Import::Candidate>(valid));
++  EXPECT_EQ(InputError::ALREADY_READ, std::get<InputError>(Load(ticket, FIRST)));
++  const auto& preview = std::get<Import::Candidate>(valid).Contents();
++  EXPECT_EQ(0, preview.profile.channels[0].preDb);
++  EXPECT_EQ(-10, preview.profile.channels[1].preDb);
++  EXPECT_FALSE(selection.Current());
++  EXPECT_FALSE(selection.CanUndo());
++}
++
++TEST(TestAEPeqImport, RejectedOrCancelledEditsKeepTheActiveProfileAndUndo)
++{
++  Selection selection;
++  EXPECT_FALSE(selection.Begin(LIMITS));
++  selection.Bind(OUTPUT);
++  auto first = Load(selection.Begin(LIMITS), FIRST);
++  ASSERT_TRUE(selection.Confirm(std::get<Import::Candidate>(first)));
++  EXPECT_FALSE(selection.Confirm(std::get<Import::Candidate>(first)));
++  const auto initial = selection.Current();
++  ASSERT_TRUE(initial);
++  auto broken = Load(selection.Begin(LIMITS), FIRST + "\nUnknown: 1");
++  EXPECT_EQ(3u, std::get<Failure>(broken).line);
++  auto loud = Load(selection.Begin(LIMITS), "Filter: ON PK Fc 1000 Hz Gain 12 dB Q 1");
++  EXPECT_EQ(DesignError::Reason::INSUFFICIENT_HEADROOM, std::get<DesignError>(loud).reason);
++  const auto edit = selection.Begin(LIMITS);
++  auto candidate = Load(edit, "Preamp: -30 dB");
++  EXPECT_TRUE(selection.Cancel(edit));
++  EXPECT_FALSE(selection.Confirm(std::get<Import::Candidate>(candidate)));
++  EXPECT_EQ(initial, selection.Current());
++  ASSERT_TRUE(selection.Undo());
++  EXPECT_FALSE(selection.Current());
++  EXPECT_FALSE(selection.Undo());
++}
++
++TEST(TestAEPeqImport, APreviewBelongsOnlyToItsOriginalRequest)
++{
++  Selection first, second;
++  first.Bind(OUTPUT);
++  second.Bind(OUTPUT);
++  const auto old = first.Begin(LIMITS);
++  const auto stale = Load(old, FIRST);
++  const auto current = first.Begin(LIMITS);
++  ASSERT_TRUE(second.Begin(LIMITS));
++  EXPECT_FALSE(first.Cancel(old));
++  EXPECT_FALSE(first.Confirm(std::get<Import::Candidate>(stale)));
++  EXPECT_FALSE(second.Confirm(std::get<Import::Candidate>(stale)));
++  first.Bind(OUTPUT);
++  EXPECT_TRUE(first.Pending(current));
++  const auto ready = Load(current, "Preamp: -3 dB");
++  ASSERT_TRUE(first.Confirm(std::get<Import::Candidate>(ready)));
++  const auto previous = first.Current();
++  const auto other = Load(first.Begin(LIMITS), FIRST);
++  ASSERT_TRUE(first.Confirm(std::get<Import::Candidate>(other)));
++  EXPECT_NE(previous, first.Current());
++  EXPECT_TRUE(first.Undo());
++  EXPECT_EQ(previous, first.Current());
++  EXPECT_TRUE(first.Disable());
++  EXPECT_FALSE(first.Current());
++  EXPECT_TRUE(first.Undo());
++  EXPECT_EQ(previous, first.Current());
++}
++
++TEST(TestAEPeqImport, ChangingTheDestinationDropsThePreviewAndBothSelections)
++{
++  for (const Output& target : {Output{1, 11, 48000, OUTPUT.layout},
++                               Output{0, 12, 48000, OUTPUT.layout},
++                               Output{0, 11, 44100, OUTPUT.layout},
++                               Output{0, 11, 48000, {AE_CH_FR, AE_CH_FL}}})
++  {
++    Selection selection;
++    selection.Bind(OUTPUT);
++    const auto ready = Load(selection.Begin(LIMITS), FIRST);
++    ASSERT_TRUE(selection.Confirm(std::get<Import::Candidate>(ready)));
++    ASSERT_TRUE(selection.Disable());
++    const auto pending = selection.Begin(LIMITS);
++    const auto early = Load(pending, FIRST);
++    selection.Bind(target);
++    EXPECT_FALSE(selection.Pending(pending));
++    EXPECT_FALSE(selection.Undo());
++    selection.Bind(OUTPUT);
++    EXPECT_FALSE(selection.Current());
++    ASSERT_TRUE(selection.Begin(LIMITS));
++    EXPECT_FALSE(selection.Confirm(std::get<Import::Candidate>(early)));
++  }
++  Selection selection;
++  selection.Bind(Output{0, 0, 48000, OUTPUT.layout});
++  EXPECT_FALSE(selection.Begin(LIMITS));
++  selection.Bind(Output{-1, 11, 48000, OUTPUT.layout});
++  EXPECT_FALSE(selection.Begin(LIMITS));
++}
++
++TEST(TestAEPeqImport, AWorkerCanOutliveTheDialogWithoutPublishingItsResult)
++{
++  std::future<Import::Result> future;
++  std::promise<void> start;
++  {
++    Selection selection;
++    selection.Bind(OUTPUT);
++    const auto request = selection.Begin(LIMITS);
++    future = std::async(std::launch::async, [request, gate = start.get_future()] {
++      gate.wait();
++      return Load(request, FIRST);
++    });
++  }
++  start.set_value();
++  const auto result = future.get();
++  EXPECT_EQ(DesignError::Reason::CANCELLED, std::get<DesignError>(result).reason);
++}
++} // namespace
