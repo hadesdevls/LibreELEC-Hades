@@ -656,9 +656,9 @@ check_connman_pages() {
   local S=$1 L v check
   L=$RG_W/logs/connman-pages.log
   rg_log "$L" timeout 30 python3 -IB "$HERE/connman_pages_test.py" "$S/src"
-  v=$(rg_pass "$L" '^Ran 26 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
+  v=$(rg_pass "$L" '^Ran 31 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
   if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] ||
-     [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 26 ] || [ "$(grep -c '^Ran ' "$L")" != 1 ]; then
+     [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 31 ] || [ "$(grep -c '^Ran ' "$L")" != 1 ]; then
     v="FAILED incomplete ConnMan page checks"
   fi
   for check in close_and_shutdown fast_unchanged_list focus_after_switch hidden_change keep_focus keep_selection \
@@ -666,7 +666,8 @@ check_connman_pages() {
                other_pages overlapping_replies reentrant_row_insertion refresh_after_error \
                refresh_recovers_after_control_error translation_after_switch updates_position visible_list \
                network_control_overlap network_signal_during_query service_and_property_selection \
-               service_query_updates system_during_network_insert window_replaced wizard; do
+               service_query_updates system_during_network_insert window_replaced wizard \
+               ipv4_address_and_method ipv4_method_only ipv4_page_change ipv4_during_insert ipv4_interleaved_changes; do
     if ! grep -q "^test_$check (.*) \.\.\. ok$" "$L"; then
       v="FAILED missing ConnMan check $check"
     fi
@@ -693,6 +694,28 @@ check_connman_pages() {
     fi
   else
     rg_item connman-pages.without-9905 FAILED "the patch does not reverse"
+  fi
+  if addon_without "$S/src" 9906 "$S/without"; then
+    L=$RG_W/logs/connman-pages.without-9906.log
+    rg_log "$L" timeout 30 python3 -IB "$HERE/connman_pages_test.py" "$S/without" \
+      ConnectionPages.test_ipv4_address_and_method ConnectionPages.test_ipv4_method_only \
+      ConnectionPages.test_ipv4_interleaved_changes
+    if [ "$(rg_exit "$L")" = 1 ] && [ "$(grep -c '^== exit ' "$L")" = 1 ] &&
+       [ "$(rg_last "$L")" = 'FAILED (failures=4)' ] && [ "$(rg_san "$L")" = 0 ] &&
+       [ "$(grep -c '^Ran ' "$L")" = 1 ] && grep -q '^Ran 3 tests in ' "$L" &&
+       [ "$(grep -c '^FAIL: ' "$L")" = 4 ] && ! grep -qE '^ERROR:|skipped=' "$L" &&
+       grep -q '^FAIL: test_ipv4_address_and_method ' "$L" && grep -q '^FAIL: test_ipv4_method_only ' "$L" &&
+       grep -q "^FAIL: test_ipv4_interleaved_changes .* (during='query')$" "$L" &&
+       grep -q "^FAIL: test_ipv4_interleaved_changes .* (during='insertion')$" "$L" &&
+       [ "$(grep -Fxc "AssertionError: '' != 'dhcp'" "$L")" = 2 ] &&
+       grep -Fxq "AssertionError: '' != 'manual'" "$L" &&
+       grep -Fxq "AssertionError: 'dhcp' != '192.0.2.1'" "$L"; then
+      rg_item connman-pages.without-9906 PASSED "loses the IPv4 method or writes it over the address"
+    else
+      rg_item connman-pages.without-9906 FAILED "unexpected result: $(rg_last "$L")"
+    fi
+  else
+    rg_item connman-pages.without-9906 FAILED "the patch does not reverse"
   fi
 }
 

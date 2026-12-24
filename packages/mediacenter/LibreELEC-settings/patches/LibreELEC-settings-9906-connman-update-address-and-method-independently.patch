@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:20:58 +0000
+Subject: [PATCH] connman: update the IPv4 address and method independently
+
+A method-only notification put the method in the address field.
+With both fields, consuming the address replaced the dictionary
+before reading the method. Update each supplied property on its
+own without changing the other one or querying the service list.
+Combine partial changes that arrive while rebuilding a row.
+---
+ resources/lib/modules/connman.py | 22 ++++++++++++++--------
+ 1 file changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/resources/lib/modules/connman.py b/resources/lib/modules/connman.py
+index f3d873e..7d87449 100644
+--- a/resources/lib/modules/connman.py
++++ b/resources/lib/modules/connman.py
+@@ -774,14 +774,20 @@ class connman(modules.Module):
+         else:
+             setting['hidden'] = 'true'
+ 
++    @staticmethod
++    def _remember(changes, path, name, value):
++        if name == 'IPv4':
++            changes.setdefault((path, name), {}).update(value)
++        else:
++            changes[path, name] = value
++
+     def _set_property(self, window, page, row, name, value):
+         if name == 'IPv4':
+-            if 'Address' in value:
+-                value = str(value['Address'])
+-                row.setProperty('Address', value)
+-            if 'Method' in value:
+-                value = str(value['Method'])
+-                row.setProperty('Address', value)
++            for key in ('Address', 'Method'):
++                if key in value:
++                    if page is not self.current_page(window):
++                        return
++                    row.setProperty(key, str(value[key]))
+         else:
+             row.setProperty(name, str(value) if name == 'State' else str(int(value)))
+ 
+@@ -1448,11 +1454,11 @@ class Listener(dbus_connman.Listener):
+             with self.parent._refresh_lock:
+                 for owner, changes in self.parent._queries.values():
+                     if owner is page:
+-                        changes[path, name] = value
++                        self.parent._remember(changes, path, name, value)
+                         pending = True
+                 drawing = self.parent._display
+                 if drawing is not None and drawing.page is page:
+-                    drawing.updates[path, name] = value
++                    self.parent._remember(drawing.updates, path, name, value)
+                     return
+         row = self.parent.listItems.get(path)
+         if row is None and pending:

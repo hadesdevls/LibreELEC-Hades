@@ -499,5 +499,96 @@ class ConnectionPages(unittest.TestCase):
         self.assertEqual(row.getProperty('State'), 'ready')
         self.assertEqual(bus.manager_get_services.call_count, 2)
 
+    def test_ipv4_method_only(self):
+        self.show(3)
+        row = self.network.listItems[service]
+        row.setProperty('Address', '192.0.2.1')
+        self.prop('IPv4', {'Method': 'dhcp'})
+        self.assertEqual(row.getProperty('Address'), '192.0.2.1', 'method overwrote the address')
+        self.assertEqual(row.getProperty('Method'), 'dhcp')
+
+    def test_ipv4_address_and_method(self):
+        self.show(3)
+        row = self.network.listItems[service]
+        self.prop('IPv4', {'Address': '192.0.2.1', 'Method': 'manual'})
+        self.assertEqual(row.getProperty('Address'), '192.0.2.1')
+        self.assertEqual(row.getProperty('Method'), 'manual', 'method was dropped')
+        self.prop('IPv4', {'Address': '192.0.2.2'})
+        self.assertEqual(row.getProperty('Address'), '192.0.2.2')
+        self.assertEqual(row.getProperty('Method'), 'manual')
+        self.assertEqual(self.window.setFocusId.call_count, 4)
+        bus.manager_get_services.assert_called_once_with()
+
+    def test_ipv4_page_change(self):
+        self.show(3)
+        row = self.network.listItems[service]
+        original = row.setProperty
+
+        def switch(name, value):
+            original(name, value)
+            self.show(0)
+
+        row.setProperty = switch
+        self.prop('IPv4', {'Address': '192.0.2.9', 'Method': 'manual'})
+        self.assertEqual(row.getProperty('Address'), '192.0.2.9')
+        self.assertEqual(row.getProperty('Method'), '')
+        self.window.setFocusId.assert_not_called()
+
+    def test_ipv4_during_insert(self):
+        self.show(3)
+
+        def insert(row):
+            self.listener.updateGui('IPv4', {'Method': 'manual'}, service)
+            self.listener.updateGui('IPv4', {'Address': '192.0.2.3'}, service)
+
+        self.rows.addItem.side_effect = insert
+        self.signal()
+        row = self.network.listItems[service]
+        self.assertEqual(row.getProperty('Address'), '192.0.2.3')
+        self.assertEqual(row.getProperty('Method'), 'manual')
+        self.assertEqual(self.rows.addItem.call_count, 2)
+        self.window.setFocusId.assert_not_called()
+
+    def test_ipv4_interleaved_changes(self):
+        other = '/net/connman/service/other'
+        paths = services() + services('Second', other)
+        bus.manager_get_services.return_value = paths
+        self.show(3)
+        self.rows.getSelectedItem.return_value = self.network.listItems[other]
+
+        def notify(index):
+            # Opposite field order on two paths. Repeat each field with
+            # a newer value, different for each refresh and service.
+            for path, change in (
+                    (service, {'Method': 'manual'}), (other, {'Address': '192.0.2.20'}),
+                    (service, {'Address': '192.0.2.10'}), (other, {'Method': 'dhcp'}),
+                    (service, {'Method': 'dhcp'}), (other, {'Address': '192.0.2.2' + index}),
+                    (service, {'Address': '192.0.2.1' + index}), (other, {'Method': 'manual'})):
+                self.listener.updateGui('IPv4', change, path)
+
+        def query():
+            notify('1')
+            return paths
+
+        def insert(row):
+            self.rows.addItem.side_effect = None
+            notify('2')
+
+        for stage in ('1', '2'):
+            with self.subTest(during='query' if stage == '1' else 'insertion'):
+                bus.manager_get_services.side_effect = query if stage == '1' else None
+                self.rows.addItem.side_effect = insert if stage == '2' else None
+                self.signal()
+                first = self.network.listItems[service]
+                second = self.network.listItems[other]
+                self.assertEqual(first.getProperty('Address'), '192.0.2.1' + stage)
+                self.assertEqual(first.getProperty('Method'), 'dhcp')
+                self.assertEqual(second.getProperty('Address'), '192.0.2.2' + stage)
+                self.assertEqual(second.getProperty('Method'), 'manual')
+                self.assertEqual(self.rows.selectItem.call_args.args, (1,))
+        self.assertEqual(bus.manager_get_services.call_count, 3)
+        self.assertEqual(self.rows.addItem.call_count, 6)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
