@@ -1,0 +1,1947 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 30 Nov 2026 18:51:14 +0000
+Subject: [PATCH] [posix][smb] Let a server have several libsmbclient contexts,
+ used at once.
+
+A server now gets up to <network><smbmaxconnections> contexts (1 to 16,
+4 by default, beside nfsmaxconnections), where libsmbclient has thread
+support, and one where it hasn't (CSMB::MaxContextsPerServer()). A
+listing or a stat takes a context of the server without users, else a
+new one while the server has fewer than that, else shares the one with
+the fewest users, whose calls then take turns. A file stays on the
+context it was opened on. Where an extra context can't be made, a call
+goes on one the server has. A negative setting is taken as 1, and one
+that isn't a number leaves what an earlier file set.
+
+Each context is a session of its own on the server for each share it
+connects to, and the server's budget of 15 connections is shared by all
+of them, so one context alone can still keep 15 shares connected. The
+budget is kept before a connection is made rather than after: a call
+that needs one reserves it, so that contexts connecting at once can't
+take the server over between them, and where the server has none to
+spare, it first evicts the least recently used connection no file is
+open on, one of its own context's, else one of another of the server's
+contexts not in a call. Where there is none, it waits for one, up to
+3 s, then connects all the same. Evicting only after a connection was
+made left a server that refuses sessions over a limit, as desktop
+Windows does over 20, refusing every new one, as a refused connection
+is never made and so evicts nothing. A server may also take fewer
+sessions than Kodi would make, as a small NAS or Samba's 'max
+connections' does, so an extra context goes to no other call until the
+server has taken it (a stat of the share). Where that fails, the same
+stat is made on a context the server took already: if it succeeds there,
+the server refused the session, so the extra context is dropped and the
+server is left at the contexts it has until its last one closes, the
+call going on one of those instead of failing; if it fails there too,
+the share or the credentials are at fault, and the extra context is
+kept. As a share may limit its sessions too, any context the server
+has others beside, its first too, is asked again the first time it is
+used for another share; where the share won't take it, the call goes
+on a context that holds the share, each tried in turn, and an extra
+one goes the same way
+as above, the server's first still serving its other shares. A refusal
+of a context retired meanwhile limits nothing. A server's share list
+goes on a context the server has, or on its first, in one checkout,
+rather than on an extra one, which would log on for the list itself,
+unchecked.
+
+Tests: the pool's extra contexts, their confirmation and the limits
+(TestSmbContextPool), the setting (TestAdvancedSettingsNetwork), and
+against a real server many threads listing, stating and reading at once,
+with Samba logging too, and a missing share leaving the server's
+contexts alone (TestSMBServer);
+where KODI_TEST_SMB_LIMITED_ROOT names a folder of a share of two
+sessions, more files open at once than it takes, and one more on a
+context the server took for another share, an extra one or its first
+(TestSMBLimitedServer);
+and where KODI_TEST_SMB_SERVER names a server with 17 or more shares
+named many*, one browsing keeping 15 of them connected, calls at once
+never taking it over 15, share lists asked for at once going on one
+context, its name, its address and its URLs with and without port
+445 sharing them, connections that fail giving back the room
+they reserved, and contexts connecting while another keeps 15 shares
+connected, one of them in use, evicting its idle ones first, and on
+one context a call evicting an idle connection it doesn't use
+(TestSMBManyShares).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7360feb679ca02bbebd97c8b0557484261e613a5)
+---
+ .../posix/filesystem/SMBContextPool.cpp       | 110 +++-
+ .../posix/filesystem/SMBContextPool.h         |  35 +-
+ xbmc/platform/posix/filesystem/SMBFile.cpp    | 540 ++++++++++++++----
+ xbmc/platform/posix/filesystem/SMBFile.h      |  23 +-
+ .../filesystem/test/TestSMBContextPool.cpp    | 145 ++++-
+ .../posix/filesystem/test/TestSMBServer.cpp   | 511 +++++++++++++++++
+ xbmc/settings/AdvancedSettings.cpp            |  15 +
+ xbmc/settings/AdvancedSettings.h              |   1 +
+ xbmc/settings/test/TestAdvancedSettings.cpp   |  74 +++
+ 9 files changed, 1330 insertions(+), 124 deletions(-)
+
+diff --git a/xbmc/platform/posix/filesystem/SMBContextPool.cpp b/xbmc/platform/posix/filesystem/SMBContextPool.cpp
+index 52e73df6b7c188d2e7e159d0d2fd424bcbb56946..f8f8d654f8c42639b30292008f2be2873feab37d 100644
+--- a/xbmc/platform/posix/filesystem/SMBContextPool.cpp
++++ b/xbmc/platform/posix/filesystem/SMBContextPool.cpp
+@@ -9,6 +9,7 @@
+ #include "SMBContextPool.h"
+ 
+ #include <algorithm>
++#include <iterator>
+ #include <mutex>
+ #include <utility>
+ 
+@@ -80,23 +81,40 @@ CSmbContextLease CSmbContextPool::Checkout(const std::string& key,
+   }
+ 
+   auto& contexts = m_contexts[key];
++  if (const auto limit = m_limits.find(key); limit != m_limits.end())
++    maxContexts = std::min(maxContexts, limit->second);
+   std::shared_ptr<CSmbContext> context;
+-  const auto leastUsed = std::ranges::min_element(contexts, {}, [](const auto& candidate)
+-                                                  { return candidate->m_users; });
+-  if (leastUsed != contexts.end() && ((*leastUsed)->m_users == 0 || contexts.size() >= maxContexts))
++  const std::shared_ptr<CSmbContext> leastUsed = LeastUsedConfirmed(contexts);
++  if (leastUsed && (leastUsed->m_users == 0 || contexts.size() >= maxContexts))
+   {
+-    context = *leastUsed;
++    context = leastUsed;
+   }
+-  else
++  else if (contexts.size() < maxContexts)
+   {
+     context = create();
+-    if (!context)
++    if (context)
++    {
++      context->m_extra = !contexts.empty();
++      context->m_confirmed = !context->m_extra;
++      contexts.push_back(context);
++    }
++    // where another can't be made, the server's own takes the call
++    else if (leastUsed)
++    {
++      context = leastUsed;
++    }
++    else
+     {
+       if (contexts.empty())
+         m_contexts.erase(key);
+       return {};
+     }
+-    contexts.push_back(context);
++  }
++  else
++  {
++    // at its limit with none confirmed: the least used, rather than none
++    context = *std::ranges::min_element(contexts, {},
++                                        [](const auto& candidate) { return candidate->m_users; });
+   }
+ 
+   context->m_users++;
+@@ -145,7 +163,78 @@ void CSmbContextPool::Retire(const CSmbContext& context)
+     unused = std::move(*it);
+   contexts.erase(it);
+   if (contexts.empty())
++  {
++    m_limits.erase(entry->first);
+     m_contexts.erase(entry);
++  }
++}
++
++void CSmbContextPool::Refused(const CSmbContext& context)
++{
++  std::unique_lock lock(m_lock);
++  const auto entry = m_contexts.find(context.m_key);
++  if (entry == m_contexts.end())
++    return;
++  // One retired meanwhile, as by RetireAll(), says nothing of the contexts its server has now
++  if (std::ranges::find_if(entry->second, [&context](const auto& candidate)
++                           { return candidate.get() == &context; }) == entry->second.end())
++    return;
++  const auto others = std::ranges::count_if(entry->second, [&context](const auto& candidate)
++                                            { return candidate.get() != &context; });
++
++  // The lock is recursive, and the caller's use keeps the context from being closed in there
++  Retire(context);
++  if (others > 0)
++    m_limits[context.m_key] = static_cast<unsigned int>(others);
++}
++
++void CSmbContextPool::Confirm(CSmbContext& context)
++{
++  std::unique_lock lock(m_lock);
++  context.m_confirmed = true;
++}
++
++CSmbContextLease CSmbContextPool::ShareConfirmed(
++    const std::string& key, const std::function<bool(const CSmbContext&)>& preferred)
++{
++  std::unique_lock lock(m_lock);
++  const auto entry = m_contexts.find(key);
++  if (entry == m_contexts.end())
++    return {};
++  std::shared_ptr<CSmbContext> context;
++  if (preferred)
++  {
++    std::vector<std::shared_ptr<CSmbContext>> picked;
++    std::ranges::copy_if(entry->second, std::back_inserter(picked),
++                         [&preferred](const auto& candidate) { return preferred(*candidate); });
++    context = LeastUsedConfirmed(picked);
++  }
++  if (!context)
++    context = LeastUsedConfirmed(entry->second);
++  if (!context)
++    return {};
++  context->m_users++;
++  context->m_lastUsed = std::chrono::steady_clock::now();
++  return CSmbContextLease(*this, std::move(context));
++}
++
++size_t CSmbContextPool::Count(const std::string& key) const
++{
++  std::unique_lock lock(m_lock);
++  const auto entry = m_contexts.find(key);
++  return entry == m_contexts.end() ? 0 : entry->second.size();
++}
++
++std::shared_ptr<CSmbContext> CSmbContextPool::LeastUsedConfirmed(
++    const std::vector<std::shared_ptr<CSmbContext>>& contexts)
++{
++  std::shared_ptr<CSmbContext> leastUsed;
++  for (const auto& candidate : contexts)
++  {
++    if (candidate->m_confirmed && (!leastUsed || candidate->m_users < leastUsed->m_users))
++      leastUsed = candidate;
++  }
++  return leastUsed;
+ }
+ 
+ void CSmbContextPool::RetireAll()
+@@ -153,6 +242,7 @@ void CSmbContextPool::RetireAll()
+   decltype(m_contexts) contexts; // the unused ones are closed after m_lock is released
+   std::unique_lock lock(m_lock);
+   contexts.swap(m_contexts);
++  m_limits.clear();
+ 
+   for (auto& entry : contexts)
+   {
+@@ -218,7 +308,10 @@ std::shared_ptr<CSmbContext> CSmbContextPool::TakeOneUnused(TimePoint now)
+         ++m_closing[entry->first];
+         contexts.erase(it);
+         if (contexts.empty())
++        {
++          m_limits.erase(entry->first);
+           m_contexts.erase(entry);
++        }
+         return unused;
+       }
+     }
+@@ -248,7 +341,10 @@ std::vector<std::shared_ptr<CSmbContext>> CSmbContextPool::TakeUnused(TimePoint
+     }
+ 
+     if (contexts.empty())
++    {
++      m_limits.erase(entry->first);
+       entry = m_contexts.erase(entry);
++    }
+     else
+       ++entry;
+   }
+diff --git a/xbmc/platform/posix/filesystem/SMBContextPool.h b/xbmc/platform/posix/filesystem/SMBContextPool.h
+index 1d9ae79e834abc156a19a5690e2f80a1ed34f66b..f142aff4ed359ff2ae570d9d5b326fd992d3c308 100644
+--- a/xbmc/platform/posix/filesystem/SMBContextPool.h
++++ b/xbmc/platform/posix/filesystem/SMBContextPool.h
+@@ -44,6 +44,8 @@ public:
+   const std::string& GetKey() const { return m_key; }
+   //! Whether the pool has stopped handing it out
+   bool IsRetired() const { return m_retired; }
++  //! Whether it was made while its server had others, rather than as its first
++  bool IsExtra() const { return m_extra; }
+ 
+ private:
+   friend class CSmbContextPool;
+@@ -56,6 +58,9 @@ private:
+   unsigned int m_users = 0;
+   std::chrono::steady_clock::time_point m_lastUsed;
+   std::atomic<bool> m_retired{false};
++  bool m_extra = false;
++  //! An extra context is handed out only once its server has taken it
++  bool m_confirmed = true;
+ };
+ 
+ /*!
+@@ -105,8 +110,10 @@ public:
+ 
+   /*!
+    \brief Takes a use of a context of a server: one without users, else a new one from create(),
+-   called with the pool's lock held, while the server has fewer than maxContexts, else the one
+-   with the fewest users, whose calls then take turns.
++   or the least used where create() makes none,
++   called with the pool's lock held, while the server has fewer than maxContexts, or than it took
++   before it Refused() one, else the one with the fewest users, whose calls then take turns. An
++   extra context, one made while its server had others, goes to no other call until Confirm().
+    \return the use, empty where create() made none
+    */
+   CSmbContextLease Checkout(const std::string& key,
+@@ -118,6 +125,25 @@ public:
+   //! \brief Retires every context
+   void RetireAll();
+ 
++  /*!
++   \brief Retires a context its server wouldn't take, as a server does that limits its sessions,
++   and gives the server no more contexts than it has left, until it has none. The caller holds a
++   use of the context.
++   */
++  void Refused(const CSmbContext& context);
++
++  //! \brief Lets an extra context, which its server has taken, go to other calls too
++  void Confirm(CSmbContext& context);
++
++  //! \brief A use of the context of a server that goes to other calls with the fewest users, if any
++  //! \param preferred where given, the least used of the contexts it picks, if any, rather than
++  //! of all; called with the pool's lock held
++  CSmbContextLease ShareConfirmed(const std::string& key,
++                                  const std::function<bool(const CSmbContext&)>& preferred = {});
++
++  //! \brief The contexts a server has
++  size_t Count(const std::string& key) const;
++
+   /*!
+    \brief Takes out the contexts without users that were last used longer ago than their timeout,
+    or every context without users if all, for the caller to close
+@@ -147,6 +173,9 @@ public:
+ private:
+   friend class CSmbContextLease;
+   void Release(CSmbContext& context);
++  //! The confirmed context with the fewest users, the oldest of those with as few, if any
++  static std::shared_ptr<CSmbContext> LeastUsedConfirmed(
++      const std::vector<std::shared_ptr<CSmbContext>>& contexts);
+ 
+   mutable CCriticalSection m_lock;
+   // server -> contexts, oldest first
+@@ -155,5 +184,7 @@ private:
+   std::map<std::string, unsigned int> m_closing;
+   size_t m_waitingForClose = 0;
+   XbmcThreads::ConditionVariable m_closed;
++  // server -> the most contexts it takes, where it refused one
++  std::map<std::string, unsigned int> m_limits;
+   std::vector<std::shared_ptr<CSmbContext>> m_retired; // until their last user leaves
+ };
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.cpp b/xbmc/platform/posix/filesystem/SMBFile.cpp
+index 89f59219291478e4b8136dfceef623d5d457dd06..94f64d0d132ece2d3fbd091f619fc1e1e65ee972 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/SMBFile.cpp
+@@ -34,6 +34,7 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstring>
+ #include <inttypes.h>
+ #include <limits>
+@@ -45,6 +46,7 @@
+ #include <regex>
+ #include <thread>
+ #include <unordered_map>
++#include <vector>
+ 
+ #include <arpa/inet.h>
+ #include <dlfcn.h>
+@@ -182,29 +184,40 @@ bool TurnOnThreadSupport()
+ // This implementation overrides all four libsmbclient cache hooks
+ // (get / add / remove / purge) so that an LRU-based cache of each
+ // context is the sole, authoritative owner of that context's server
+-// connections. MAX_CACHED_SERVERS (15) caps the number of sessions
+-// a server's contexts track between them.
++// connections. MAX_CACHED_SERVERS (15) is the budget of sessions a
++// server's contexts hold between them, counting those being made, not
++// a cap: a call that needs a connection reserves it before
++// libsmbclient connects, and where the server has none to spare, first
++// evicts the least recently used connection no file is open on - one
++// of its own context's, else one of another of the server's contexts
++// not in a call. Where there is none, it waits for one, for a while,
++// then connects over the budget, at once where the server has one
++// context (MakeRoom()). So contexts connecting at once can't take the
++// server over between them, and none waits for a connection to fail
++// before another is let go.
+ //
+-// Eviction is synchronous - when the cache is full, the least recently
+-// used entry is torn down immediately via remove_unused_server().
+-// The call is made without holding g_cacheMutex, because on success
+-// the library calls back into our own remove_cached_srv_fn which needs
+-// to acquire that mutex (avoiding a self-deadlock). If the server
+-// is still busy (open files), it is rotated to the front of the LRU
+-// so that the next eviction picks a different victim.
++// Eviction is synchronous, via remove_unused_server(). The call is
++// made without holding the cache's mutex, because on success the
++// library calls back into our own remove_cached_srv_fn which needs to
++// acquire that mutex (avoiding a self-deadlock).
+ //
+ // libsmbclient adds a small overhead of 1-3 sessions (transport,
+ // IPC$, etc.) that are not visible to our cache.
+-// WithMAX_CACHED_SERVERS = 15 the total remains well below
+-// the Windows 20-session limit.
++// With MAX_CACHED_SERVERS = 15 the total stays below the Windows
++// 20-session limit, unless MakeRoom() connects over the budget, as
++// where every connection is in use.
+ // ---------------------------------------------------------------
+ namespace
+ {
+-// 15 is a safe value - the total stays under 20 even with the library's
+-// additional overhead.
++// 15 leaves room under 20 for the library's additional overhead, unless
++// MakeRoom() connects over the budget.
+ constexpr size_t MAX_CACHED_SERVERS = 15;
+ // SMB over TCP, which libsmbclient tries first where a URL gives no port
+ constexpr int SMB_TCP_PORT = 445;
++// How long a call waits for room for a connection, where every connection of its server has a file
++// open on it or is on a context in a call, before it connects all the same
++constexpr std::chrono::seconds MAKE_ROOM_TIMEOUT{3};
++constexpr std::chrono::milliseconds MAKE_ROOM_RETRY{5};
+ constexpr std::array<std::chrono::milliseconds, 3> SMB_RECONNECT_BACKOFF{
+     std::chrono::milliseconds{100}, std::chrono::milliseconds{250}, std::chrono::milliseconds{500}};
+ 
+@@ -393,8 +406,10 @@ struct CacheEntry
+   SMBCSRV* srv = nullptr;
+ };
+ 
+-// The connections a server's contexts keep between them, up to MAX_CACHED_SERVERS. One context may
+-// keep all of them, so that browsing, which mostly runs on one, keeps as many shares connected as
++class CServerCache;
++
++// The connections a server's contexts hold between them, up to MAX_CACHED_SERVERS. One context may
++// hold all of them, so that browsing, which mostly runs on one, keeps as many shares connected as
+ // when a server had one context.
+ struct CServerBudget
+ {
+@@ -402,6 +417,18 @@ struct CServerBudget
+ 
+   const size_t m_limit;
+   std::atomic<size_t> m_tracked{0};
++
++  // m_lock guards the members below, and the m_evictions of its caches. It is taken before a
++  // cache's lock, never after it, and a context's lock is only tried while it is held.
++  std::mutex m_lock;
++  // signalled as a call ends an eviction from another context's cache
++  std::condition_variable m_evicted;
++  // connections being made, each reserved by the call that needs it before libsmbclient connects
++  size_t m_connecting{0};
++  // the most held and being made at once
++  size_t m_most{0};
++  // the caches of the server's contexts, for a call that needs room to evict from
++  std::vector<CServerCache*> m_caches;
+ };
+ 
+ // server key -> its budget, while it has contexts. Guarded by the CSMB lock.
+@@ -413,10 +440,24 @@ std::map<std::string, std::weak_ptr<CServerBudget>> g_budgets;
+ class CServerCache
+ {
+ public:
+-  explicit CServerCache(std::shared_ptr<CServerBudget> budget) : m_budget(std::move(budget)) {}
++  CServerCache(std::shared_ptr<CServerBudget> budget, SMBCCTX* context)
++    : m_budget(std::move(budget)),
++      m_context(context)
++  {
++  }
+ 
+   // shared with the server's other contexts
+   const std::shared_ptr<CServerBudget> m_budget;
++  SMBCCTX* const m_context;
++  // the context whose lock every call on m_context holds, set as it is made
++  CCriticalSection* m_owner{nullptr};
++  // a connection the call on the context reserved and hasn't made yet, under the owner's lock
++  bool m_reserved{false};
++  // calls on other contexts evicting from this one, under the budget's lock: it isn't freed
++  // meanwhile
++  unsigned int m_evictions{0};
++  // the connections the call on the context has used, under the owner's lock
++  std::vector<SMBCSRV*> m_callUses;
+   // m_lock protects the members below. In practice every caller already
+   // holds the context's lock, so this mutex is not doing independent
+   // serialisation work - it is kept as cheap future-proofing in case a code
+@@ -436,12 +477,207 @@ CServerCache* GetServerCache(SMBCCTX* c)
+   return c ? static_cast<CServerCache*>(smbc_getOptionUserData(c)) : nullptr;
+ }
+ 
++// The share url names, empty for a server's share list
++std::string ShareOf(const CURL& url)
++{
++  const std::string& path = url.GetFileName();
++  return path.substr(0, path.find('/'));
++}
++
++// Whether context holds a connection to share, made with whatever credentials
++bool HoldsShare(const CSmbContext& context, const std::string& share)
++{
++  CServerCache* cache = GetServerCache(context.Get());
++  if (!cache)
++    return false;
++  std::lock_guard<std::mutex> lock(cache->m_lock);
++  return std::ranges::any_of(cache->m_lru,
++                             [&share](const CacheEntry& entry)
++                             {
++                               // the key is server\share\user\workgroup
++                               const size_t start = entry.key.find('\\');
++                               const size_t end = entry.key.find('\\', start + 1);
++                               return end != std::string::npos &&
++                                      StringUtils::EqualsNoCase(
++                                          entry.key.substr(start + 1, end - start - 1), share);
++                             });
++}
++
++// -----------------------------------------------------------------
++// With the lock of c's context held: evicts the least recently used
++// of its connections that no file is open on, and returns whether
++// there was one. Where keepCallUses, never one the call under way has
++// used, which it may still be using. remove_unused_server() closes the
++// connection, a network call, so it runs WITHOUT the cache's mutex
++// held: on success it calls back into xb_smbc_cache_remove(), which
++// takes that mutex itself (std::mutex isn't recursive).
++// -----------------------------------------------------------------
++bool EvictIdle(SMBCCTX* c, bool keepCallUses)
++{
++  CServerCache* cache = GetServerCache(c);
++  const smbc_remove_unused_server_fn removeUnused = smbc_getFunctionRemoveUnusedServer(c);
++  if (!cache || !removeUnused)
++    return false;
++
++  std::vector<CacheEntry> candidates; // the least recently used first
++  {
++    std::lock_guard<std::mutex> lock(cache->m_lock);
++    candidates.assign(cache->m_lru.rbegin(), cache->m_lru.rend());
++  }
++  if (keepCallUses)
++    std::erase_if(
++        candidates, [cache](const CacheEntry& candidate)
++        { return std::ranges::find(cache->m_callUses, candidate.srv) != cache->m_callUses.end(); });
++
++  for (const CacheEntry& candidate : candidates)
++  {
++    const auto start = std::chrono::steady_clock::now();
++    // fails, without a network call, where a file is open on it
++    if (removeUnused(c, candidate.srv) != 0)
++      continue;
++    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++                               std::chrono::steady_clock::now() - start)
++                               .count();
++    if (elapsedMs > 50)
++      CLog::LogF(LOGWARNING, "[SMB_SESSION_LIMIT] '{}' eviction took {} ms", candidate.key,
++                 elapsedMs);
++    else
++      CLog::LogF(LOGDEBUG, "[SMB_SESSION_LIMIT] '{}' evicted (cache full)", candidate.key);
++    return true;
++  }
++  return false;
++}
++
++// Evicts an idle connection of another of the server's contexts than cache's, one not in a call.
++// The budget's lock is let go while the connection closes, a network call, so that a server that
++// stalls holds up no other context's call, and the context is marked meanwhile so that
++// FreeContext() waits for it.
++bool EvictIdleOfAnother(const CServerCache& cache)
++{
++  CServerBudget& budget = *cache.m_budget;
++  std::vector<const CServerCache*> tried;
++  while (true)
++  {
++    CServerCache* other = nullptr;
++    std::unique_lock<CCriticalSection> call;
++    {
++      std::lock_guard<std::mutex> lock(budget.m_lock);
++      for (CServerCache* candidate : budget.m_caches)
++      {
++        if (candidate == &cache || !candidate->m_owner ||
++            std::ranges::find(tried, candidate) != tried.end())
++          continue;
++        tried.push_back(candidate);
++        // Tried, never waited for: its call may be waiting for room too
++        std::unique_lock<CCriticalSection> owner(*candidate->m_owner, std::try_to_lock);
++        if (!owner.owns_lock())
++          continue;
++        other = candidate;
++        call = std::move(owner);
++        ++other->m_evictions;
++        break;
++      }
++    }
++    if (!other)
++      return false;
++
++    const bool evicted = EvictIdle(other->m_context, false);
++    // its lock is let go before FreeContext() may go on and free the context
++    call.unlock();
++    {
++      std::lock_guard<std::mutex> lock(budget.m_lock);
++      --other->m_evictions;
++    }
++    budget.m_evicted.notify_all();
++    if (evicted)
++      return true;
++  }
++}
++
++// -----------------------------------------------------------------
++// With the lock of cache's context held, as libsmbclient is about to
++// connect for the call on it: reserves the connection within the
++// server's budget. Where the server has none to spare, evicts an idle
++// connection first, one of the context's own, else one of another of
++// the server's contexts; where there is none, as where every one has
++// a file open on it, waits for one, up to MAKE_ROOM_TIMEOUT, then
++// connects all the same. Only another context can free a connection
++// while this one waits, holding its lock, so a server with one
++// context doesn't wait. A call can't be failed from here, and waiting
++// without end could hold up the UI thread. A connection over the
++// budget so serves a call made while every one the server had was in
++// use, by a file open on it or by a call under way on its context; the
++// next call to connect once some are idle again evicts down to the
++// budget. So the overage is bounded by the connections in use at once,
++// not by the timeouts, and each is logged.
++// -----------------------------------------------------------------
++void MakeRoom(CServerCache& cache)
++{
++  CServerBudget& budget = *cache.m_budget;
++  const auto start = std::chrono::steady_clock::now();
++  bool waited = false;
++  while (true)
++  {
++    {
++      std::lock_guard<std::mutex> lock(budget.m_lock);
++      if (budget.m_tracked + budget.m_connecting < budget.m_limit)
++      {
++        ++budget.m_connecting;
++        budget.m_most = std::max(budget.m_most, budget.m_tracked + budget.m_connecting);
++        cache.m_reserved = true;
++        break;
++      }
++    }
++    if (EvictIdle(cache.m_context, true) || EvictIdleOfAnother(cache))
++      continue;
++
++    {
++      std::lock_guard<std::mutex> lock(budget.m_lock);
++      if (budget.m_caches.size() < 2 ||
++          std::chrono::steady_clock::now() - start >= MAKE_ROOM_TIMEOUT)
++      {
++        CLog::LogF(LOGWARNING,
++                   "[SMB_SESSION_LIMIT] No connection could be let go, connecting over the budget "
++                   "(held: {}, being made: {})",
++                   budget.m_tracked.load(), budget.m_connecting);
++        ++budget.m_connecting;
++        budget.m_most = std::max(budget.m_most, budget.m_tracked + budget.m_connecting);
++        cache.m_reserved = true;
++        return;
++      }
++    }
++    waited = true;
++    std::this_thread::sleep_for(MAKE_ROOM_RETRY);
++  }
++  if (waited)
++    CLog::LogF(LOGDEBUG, "[SMB_SESSION_LIMIT] Waited {} ms for room for a connection",
++               std::chrono::duration_cast<std::chrono::milliseconds>(
++                   std::chrono::steady_clock::now() - start)
++                   .count());
++}
++
++// After a call on c: forgets the connections it used, and lets go of one it reserved and didn't
++// make, as where connecting failed
++void EndCall(SMBCCTX* c)
++{
++  CServerCache* cache = GetServerCache(c);
++  if (!cache)
++    return;
++  cache->m_callUses.clear();
++  if (!cache->m_reserved)
++    return;
++  cache->m_reserved = false;
++  std::lock_guard<std::mutex> lock(cache->m_budget->m_lock);
++  --cache->m_budget->m_connecting;
++}
++
+ // -----------------------------------------------------------------
+ // get_cached_srv_fn - pure lookup against our own tracking.
+ // Because we own all four hooks, an entry that is not in the map
+ // genuinely does not exist yet; libsmbclient's SMBC_server()
+ // will create a new connection and report it back via
+-// xb_smbc_cache_add(). No network call happens here, ever.
++// xb_smbc_cache_add(). The call makes room for it first, which may
++// evict a connection.
+ // -----------------------------------------------------------------
+ SMBCSRV* xb_smbc_cache_get(
+     SMBCCTX* c, const char* server, const char* share, const char* workgroup, const char* username)
+@@ -449,18 +685,27 @@ SMBCSRV* xb_smbc_cache_get(
+   CServerCache* cache = GetServerCache(c);
+   if (!cache)
+     return nullptr;
+-  std::lock_guard<std::mutex> lock(cache->m_lock);
++  {
++    std::lock_guard<std::mutex> lock(cache->m_lock);
+ 
+-  const std::string key = MakeKey(server ? server : "", share ? share : "",
+-                                  username ? username : "", workgroup ? workgroup : "");
++    const std::string key = MakeKey(server ? server : "", share ? share : "",
++                                    username ? username : "", workgroup ? workgroup : "");
+ 
+-  auto it = cache->m_map.find(key);
+-  if (it == cache->m_map.end())
+-    return nullptr;
++    auto it = cache->m_map.find(key);
++    if (it != cache->m_map.end())
++    {
++      // Move to front (most recently used)
++      cache->m_lru.splice(cache->m_lru.begin(), cache->m_lru, it->second);
++      if (std::ranges::find(cache->m_callUses, it->second->srv) == cache->m_callUses.end())
++        cache->m_callUses.push_back(it->second->srv);
++      return it->second->srv;
++    }
++  }
+ 
+-  // Move to front (most recently used)
+-  cache->m_lru.splice(cache->m_lru.begin(), cache->m_lru, it->second);
+-  return it->second->srv;
++  // libsmbclient may look again, as after asking for credentials: one reservation will do
++  if (!cache->m_reserved)
++    MakeRoom(*cache);
++  return nullptr;
+ }
+ 
+ // -----------------------------------------------------------------
+@@ -475,6 +720,7 @@ int xb_smbc_cache_remove(SMBCCTX* c, SMBCSRV* srv)
+     return 0;
+   std::lock_guard<std::mutex> lock(cache->m_lock);
+ 
++  std::erase(cache->m_callUses, srv);
+   auto keyIt = cache->m_srvToKey.find(srv);
+   if (keyIt == cache->m_srvToKey.end())
+     return 0; // not tracked - already gone, or never entered our cache
+@@ -505,85 +751,12 @@ int xb_smbc_cache_purge(SMBCCTX* c)
+   return cache->m_lru.empty() ? 0 : 1;
+ }
+ 
+-// -----------------------------------------------------------------
+-// Evict the LRU tail immediately.
+-// remove_unused_server() is a synchronous network call (tree
+-// disconnect + socket close), so it must run WITHOUT the cache's mutex
+-// held: on success it calls back into xb_smbc_cache_remove(),
+-// which needs to take that mutex itself - holding it here too
+-// would self-deadlock (std::mutex isn't recursive).
+-// Must be called with the context's lock held, same as any other
+-// libsmbclient call on it.
+-// The budget is the server's, shared by its contexts, but a context
+-// can only evict its own servers, and never the one just added,
+-// which the call that added it is about to use. Where that leaves
+-// none, the server stays over its budget until another of its
+-// contexts adds a server, or closes.
+-// -----------------------------------------------------------------
+-void EvictIfOverCapacity(SMBCCTX* c, const SMBCSRV* added)
+-{
+-  CServerCache* cache = GetServerCache(c);
+-  const smbc_remove_unused_server_fn removeUnused = smbc_getFunctionRemoveUnusedServer(c);
+-  if (!cache)
+-    return;
+-
+-  // Try a few candidates - busy checks are cheap (no network I/O),
+-  // so we can skip over busy entries to keep the tracked count tight.
+-  constexpr int kMaxCandidates = 5;
+-  for (int attempt = 0; attempt < kMaxCandidates; ++attempt)
+-  {
+-    // May perform more than one network round-trip if we've drifted over capacity.
+-    SMBCSRV* victim = nullptr;
+-    std::string victimKey;
+-    {
+-      std::lock_guard<std::mutex> lock(cache->m_lock);
+-      if (cache->m_budget->m_tracked <= cache->m_budget->m_limit)
+-        return;
+-      const auto oldest =
+-          std::find_if(cache->m_lru.rbegin(), cache->m_lru.rend(),
+-                       [added](const CacheEntry& entry) { return entry.srv != added; });
+-      if (oldest == cache->m_lru.rend())
+-        return;
+-      victim = oldest->srv;
+-      victimKey = oldest->key;
+-    }
+-
+-    if (!removeUnused || !victim)
+-      return;
+-
+-    auto start = std::chrono::steady_clock::now(); // measures elapsed time
+-    int rc = removeUnused(c, victim);
+-    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+-                         std::chrono::steady_clock::now() - start)
+-                         .count();
+-
+-    if (rc == 0)
+-    {
+-      if (elapsedMs > 50)
+-        CLog::LogF(LOGWARNING, "[SMB_SESSION_LIMIT] '{}' eviction took {} ms", victimKey,
+-                   elapsedMs);
+-      else
+-        CLog::LogF(LOGDEBUG, "[SMB_SESSION_LIMIT] '{}' evicted (cache full)", victimKey);
+-      // xb_smbc_cache_remove() already erased the entry for us.
+-      continue; // re-check size; loop exits once back at/under capacity
+-    }
+-
+-    // Still busy - rotate to front and try the next candidate.
+-    {
+-      std::lock_guard<std::mutex> lock(cache->m_lock);
+-      auto it = cache->m_map.find(victimKey);
+-      if (it != cache->m_map.end() && it->second->srv == victim)
+-        cache->m_lru.splice(cache->m_lru.begin(), cache->m_lru, it->second);
+-    }
+-    CLog::LogF(LOGDEBUG, "[SMB_SESSION_LIMIT] '{}' still busy, trying next candidate", victimKey);
+-  }
+-}
+-
+ // -----------------------------------------------------------------
+ // add_cached_srv_fn - called by libsmbclient exactly once,
+ // right after it creates a genuinely new connection.
+ // This is the single correct point for a new entry to enter our cache.
+-// Eviction is performed immediately if we are over capacity.
++// The call reserved it, unless it waited for room in vain: then an
++// idle one is evicted, as one may have been let go meanwhile.
+ // -----------------------------------------------------------------
+ int xb_smbc_cache_add(SMBCCTX* c,
+                       SMBCSRV* srv,
+@@ -595,6 +768,17 @@ int xb_smbc_cache_add(SMBCCTX* c,
+   CServerCache* cache = GetServerCache(c);
+   if (!cache)
+     return 0;
++  {
++    std::lock_guard<std::mutex> lock(cache->m_budget->m_lock);
++    ++cache->m_budget->m_tracked;
++    if (cache->m_reserved)
++    {
++      cache->m_reserved = false;
++      --cache->m_budget->m_connecting;
++    }
++    cache->m_budget->m_most = std::max(cache->m_budget->m_most,
++                                       cache->m_budget->m_tracked + cache->m_budget->m_connecting);
++  }
+   {
+     std::lock_guard<std::mutex> lock(cache->m_lock);
+     const std::string key = MakeKey(server ? server : "", share ? share : "",
+@@ -602,14 +786,16 @@ int xb_smbc_cache_add(SMBCCTX* c,
+     cache->m_lru.push_front({key, srv});
+     cache->m_map[key] = cache->m_lru.begin();
+     cache->m_srvToKey[srv] = key;
+-    ++cache->m_budget->m_tracked;
++    cache->m_callUses.push_back(srv);
+     CLog::LogF(LOGDEBUG,
+                "[SMB_SESSION_LIMIT] Server cache ADD '{}' (cached for the server: {}, on this "
+                "context: {})",
+                key, cache->m_budget->m_tracked.load(), cache->m_lru.size());
+   }
+ 
+-  EvictIfOverCapacity(c, srv);
++  while (cache->m_budget->m_tracked > cache->m_budget->m_limit && EvictIdle(c, true))
++  {
++  }
+   return 0;
+ }
+ 
+@@ -618,7 +804,7 @@ int xb_smbc_cache_add(SMBCCTX* c,
+ // it still tracks before the context goes.
+ // Snapshot the servers first, then call remove_unused_server()
+ // WITHOUT the cache's mutex held to avoid the deadlock described
+-// in EvictIfOverCapacity. Entries that still fail (busy)
++// in EvictIdle(). Entries that still fail (busy)
+ // are left tracked; purge will then report "not fully purged" and
+ // smbc_free_context()'s own force-close fallback will finish them.
+ // -----------------------------------------------------------------
+@@ -731,12 +917,117 @@ std::string CSMB::GetServerKey(const CURL& url)
+   return key;
+ }
+ 
++unsigned int CSMB::MaxContextsPerServer()
++{
++  // before libsmbclient's first call
++  static const bool threadSupport = TurnOnThreadSupport();
++  smb.m_threadSupport = threadSupport;
++
++  // Several contexts of a server only take calls at once where libsmbclient has thread support
++  if (!threadSupport)
++    return 1;
++  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
++  const auto advancedSettings =
++      settingsComponent ? settingsComponent->GetAdvancedSettings() : nullptr;
++  return advancedSettings ? std::max(advancedSettings->m_smbMaxConnections, 1u) : 1;
++}
++
+ CSmbContextLease CSMB::GetContext(const CURL& url)
+ {
+   // By the address the name resolves to, which libsmbclient connects to: a server's name and its
+   // address share its contexts, and so its budget
+   const std::string key = GetServerKey(GetResolvedUrl(url));
+-  return m_pool.Checkout(key, 1, [this, &key] { return NewContext(key); });
++  // A server's share list is no call to run beside others, and an extra context would first log on
++  // (to IPC$) for the list itself, unchecked: it goes on a context the server has, or on its first,
++  // in one checkout, which a limit of one gives
++  const std::string share = ShareOf(url);
++  // whatever the URL, as it turns libsmbclient's thread support on before its first call
++  const unsigned int contexts = MaxContextsPerServer();
++  const unsigned int maxContexts = share.empty() ? 1 : contexts;
++  bool made = false;
++  CSmbContextLease context = m_pool.Checkout(key, maxContexts,
++                                             [this, &key, &made]
++                                             {
++                                               std::shared_ptr<CSmbContext> context =
++                                                   NewContext(key);
++                                               made = context != nullptr;
++                                               return context;
++                                             });
++  // Each context is a session of its own on each share it connects to, and a server, or a share,
++  // may limit the sessions it takes, as a small NAS or Samba's 'max connections' does. A server's
++  // first context is taken as the server is. An extra one goes to no other call until the server
++  // has taken it, and any context the server has others beside, its first too, is asked again the
++  // first time it is used for another share. Where one isn't taken, the call goes on a context that
++  // holds the share rather than failing, and an extra one leaves the server at the contexts it has.
++  if (!context || share.empty() || (made && !context->IsExtra()) ||
++      (!made && (HoldsShare(*context, share) || m_pool.Count(key) == 1)))
++    return context;
++  if (TakesSession(*context, url))
++  {
++    if (made)
++      m_pool.Confirm(*context);
++    return context;
++  }
++  // The share may be one the server doesn't have, or won't open with these credentials, rather
++  // than a session it won't take: then each context that holds the share, tried in turn, as one
++  // may hold another user's session, or else one the server took already, fails on it too
++  std::vector<const CSmbContext*> tried{&*context};
++  const auto untried = [&tried](const CSmbContext& other)
++  { return std::ranges::find(tried, &other) == tried.end(); };
++  CSmbContextLease taken;
++  bool holders = true;
++  while (!taken)
++  {
++    // the contexts that hold the share, then the least used of the others not tried, once
++    CSmbContextLease candidate =
++        m_pool.ShareConfirmed(key, [&](const CSmbContext& other)
++                              { return untried(other) && (!holders || HoldsShare(other, share)); });
++    if (!candidate || !untried(*candidate))
++    {
++      if (!holders)
++        break;
++      holders = false;
++      continue;
++    }
++    const bool holds = HoldsShare(*candidate, share);
++    tried.push_back(&*candidate);
++    if (TakesSession(*candidate, url))
++      taken = std::move(candidate);
++    else if (!holds)
++      break;
++  }
++  if (!taken)
++  {
++    if (made)
++      m_pool.Confirm(*context);
++    return context;
++  }
++  CLog::Log(LOGINFO, "SMB: {} didn't take another session on {}, its calls go on the ones it has",
++            key, share);
++  // the server's first context still serves its other shares
++  if (context->IsExtra())
++    m_pool.Refused(*context);
++  return taken;
++}
++
++size_t CSMB::GetContexts(const CURL& url)
++{
++  return m_pool.Count(GetServerKey(GetResolvedUrl(url)));
++}
++
++bool CSMB::TakesSession(CSmbContext& context, const CURL& url)
++{
++  // the share of url, as url's credentials reach it
++  const std::string share = ShareOf(url);
++  CURL shareUrl(GetResolvedUrl(url));
++  shareUrl.SetFileName(share);
++  CPasswordManager::GetInstance().AuthenticateURL(shareUrl);
++  const std::string encoded = URLEncode(shareUrl);
++
++  struct stat info = {};
++  int result = -1;
++  Call(context, [&](SMBCCTX* c) { result = smbc_getFunctionStat(c)(c, encoded.c_str(), &info); });
++  return result == 0;
+ }
+ 
+ bool CSMB::CallsOneAtATime() const
+@@ -752,6 +1043,7 @@ void CSMB::Call(CSmbContext& context, const std::function<void(SMBCCTX*)>& call)
+   std::unique_lock lock(context);
+ 
+   call(context.Get());
++  EndCall(context.Get());
+ 
+   const int error = errno;
+   lock.unlock();
+@@ -868,10 +1160,6 @@ std::shared_ptr<CSmbContext> CSMB::NewContext(const std::string& key)
+   if (IsSleeping())
+     return {};
+ 
+-  // before libsmbclient's first call
+-  static const bool threadSupport = TurnOnThreadSupport();
+-  m_threadSupport = threadSupport;
+-
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+ 
+   // libsmbclient sets itself up as its first context is made, from the smb.conf in $HOME/.smb,
+@@ -921,7 +1209,7 @@ std::shared_ptr<CSmbContext> CSMB::NewContext(const std::string& key)
+     budget = std::make_shared<CServerBudget>(MAX_CACHED_SERVERS);
+     g_budgets[key] = budget;
+   }
+-  smbc_setOptionUserData(context, new CServerCache(budget));
++  smbc_setOptionUserData(context, new CServerCache(budget, context));
+   smbc_setFunctionGetCachedServer(context, xb_smbc_cache_get);
+   smbc_setFunctionAddCachedServer(context, xb_smbc_cache_add);
+   smbc_setFunctionRemoveCachedServer(context, xb_smbc_cache_remove);
+@@ -960,11 +1248,28 @@ std::shared_ptr<CSmbContext> CSMB::NewContext(const std::string& key)
+   IsFirstInit = false;
+   ++m_contexts;
+   CLog::Log(LOGDEBUG, "SMB: Made a context for {} ({} now)", key, m_contexts);
+-  return std::make_shared<CSmbContext>(key, context, [this](SMBCCTX* c) { FreeContext(c); });
++  auto made = std::make_shared<CSmbContext>(key, context, [this](SMBCCTX* c) { FreeContext(c); });
++  // a call on another of the server's contexts that needs room may evict from this one, under its
++  // lock
++  CServerCache* cache = GetServerCache(context);
++  cache->m_owner = made.get();
++  {
++    std::lock_guard<std::mutex> budgetLock(budget->m_lock);
++    budget->m_caches.push_back(cache);
++  }
++  return made;
+ }
+ 
+ void CSMB::FreeContext(SMBCCTX* context)
+ {
++  // no call on another context evicts from it now, and one that is has finished
++  if (CServerCache* cache = GetServerCache(context))
++  {
++    std::unique_lock<std::mutex> budgetLock(cache->m_budget->m_lock);
++    cache->m_budget->m_evicted.wait(budgetLock, [cache] { return cache->m_evictions == 0; });
++    std::erase(cache->m_budget->m_caches, cache);
++  }
++
+   // Closing its servers waits on them. Where libsmbclient takes calls on several threads, the lock
+   // isn't needed for that, as the context has no users left.
+   std::unique_lock lock(*this, std::defer_lock);
+@@ -1040,6 +1345,19 @@ void CSMB::CloseIdleContexts()
+   }
+ }
+ 
++size_t CSMB::GetMostConnections(const CURL& url)
++{
++  const std::string key = GetServerKey(GetResolvedUrl(url));
++  std::unique_lock lock(*this);
++  const auto entry = g_budgets.find(key);
++  const std::shared_ptr<CServerBudget> budget =
++      entry != g_budgets.end() ? entry->second.lock() : nullptr;
++  if (!budget)
++    return 0;
++  std::lock_guard<std::mutex> budgetLock(budget->m_lock);
++  return budget->m_most;
++}
++
+ size_t CSMB::GetCachedServers(const CURL& url)
+ {
+   const std::string key = GetServerKey(GetResolvedUrl(url));
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.h b/xbmc/platform/posix/filesystem/SMBFile.h
+index 14290b0964f4eb1eea58b36c53f6595f11cc1acd..0a6c750650b97229439b4245b2747ac61893d4c3 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.h
++++ b/xbmc/platform/posix/filesystem/SMBFile.h
+@@ -55,13 +55,27 @@ public:
+   //! \brief Closes the contexts that have been unused for long enough, on a job
+   void CheckIfIdle();
+ 
+-  //! \brief A use of a context of url's server, empty where none could be made
++  /*!
++   \brief A use of a context of url's server, empty where none could be made. A server gets up to
++   <network><smbmaxconnections> contexts, where libsmbclient takes calls on several threads at
++   once, and one where it doesn't.
++   */
+   CSmbContextLease GetContext(const CURL& url);
+   //! \brief The key the contexts of url's server are pooled under: its host in lower case, an IPv6
+   //! address in brackets, and its port where it has one other than 445, SMB's own
+   static std::string GetServerKey(const CURL& url);
+-  //! \brief The connections the contexts of url's server keep between them
++  /*!
++   \brief The most contexts a server is given: <network><smbmaxconnections> where libsmbclient
++   takes calls on several threads at once, else one
++   */
++  static unsigned int MaxContextsPerServer();
++  //! \brief The contexts url's server has
++  size_t GetContexts(const CURL& url);
++  //! \brief The connections the contexts of url's server hold between them
+   size_t GetCachedServers(const CURL& url);
++  //! \brief The most connections the contexts of url's server held at once, those being made
++  //! included, since it got its first
++  size_t GetMostConnections(const CURL& url);
+ 
+   /*!
+    \brief Runs call on context, with what a call needs held: the context's lock, and where calls
+@@ -76,7 +90,8 @@ public:
+    */
+   bool CallsOneAtATime() const;
+ 
+-  //! Whether libsmbclient may take calls on several threads at once, each on its own context
++  //! Whether libsmbclient may take calls on several threads at once, each on its own context, as
++  //! known once a context has been asked for
+   bool HasThreadSupport() const { return m_threadSupport; }
+   //! Hades: a call now may wait for that of another thread (a read, a listing...) to a server that
+   //! does not answer, or for a context
+@@ -92,6 +107,8 @@ private:
+   class CMaintenanceJob;
+   void CloseIdleContexts();
+   std::shared_ptr<CSmbContext> NewContext(const std::string& key);
++  //! Whether context's server takes it, as a session of its own, on url's share
++  bool TakesSession(CSmbContext& context, const CURL& url);
+   void FreeContext(SMBCCTX* context);
+   void WriteConfig(const std::string& home);
+ 
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp b/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp
+index 499af0184eca1706ef45d426a7e4e020118c589f..a92aee61201a7b343c234ce74f8481e03563a60e 100644
+--- a/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp
++++ b/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp
+@@ -30,7 +30,18 @@ constexpr auto KEY = "server";
+ class TestSmbContextPool : public testing::Test
+ {
+ protected:
++  // As CSMB::GetContext() checks out, where the server takes every context
+   CSmbContextLease Checkout(const std::string& key = KEY, unsigned int maxContexts = MAX_CONTEXTS)
++  {
++    CSmbContextLease lease = CheckoutUnconfirmed(key, maxContexts);
++    if (lease)
++      m_pool.Confirm(*lease);
++    return lease;
++  }
++
++  // An extra context made is left to be confirmed
++  CSmbContextLease CheckoutUnconfirmed(const std::string& key = KEY,
++                                       unsigned int maxContexts = MAX_CONTEXTS)
+   {
+     return m_pool.Checkout(key, maxContexts,
+                            [this, &key]
+@@ -90,7 +101,13 @@ TEST_F(TestSmbContextPool, ConcurrentCheckoutsTakeDistinctContexts)
+ 
+ TEST_F(TestSmbContextPool, SaturatedPoolSharesContextsEvenly)
+ {
+-  const auto leases = CheckoutConcurrently(MAX_CONTEXTS * 3);
++  // the contexts made and confirmed first, as an extra one goes to no other call until then
++  std::vector<CSmbContextLease> leases;
++  for (unsigned int i = 0; i < MAX_CONTEXTS; ++i)
++    leases.push_back(Checkout());
++  for (auto& lease : CheckoutConcurrently(MAX_CONTEXTS * 2))
++    leases.push_back(std::move(lease));
++
+   const auto users = CountUsers(leases);
+   EXPECT_EQ(MAX_CONTEXTS, users.size());
+   for (const auto& [context, count] : users)
+@@ -363,3 +380,129 @@ TEST(TestSmbContext, ItsLibsmbclientContextIsFreedWithIt)
+   ASSERT_EQ(1u, freed.size());
+   EXPECT_EQ(handle, freed.front());
+ }
++
++TEST_F(TestSmbContextPool, AServersFirstContextIsNotExtraItsOthersAre)
++{
++  const CSmbContextLease first = Checkout();
++  const CSmbContextLease second = Checkout();
++  EXPECT_FALSE(first->IsExtra());
++  EXPECT_TRUE(second->IsExtra());
++}
++
++// As a server does that limits the sessions it takes
++TEST_F(TestSmbContextPool, ARefusedContextLeavesItsServerAtTheContextsItHas)
++{
++  std::vector<CSmbContextLease> leases;
++  for (unsigned int i = 0; i < 3; ++i)
++    leases.push_back(Checkout());
++  m_pool.Refused(*leases.back());
++  EXPECT_TRUE(leases.back()->IsRetired());
++  leases.pop_back();
++
++  for (unsigned int i = 0; i < MAX_CONTEXTS * 2; ++i)
++    leases.push_back(Checkout());
++  EXPECT_EQ(2u, CountUsers(leases).size());
++  EXPECT_EQ(3u, m_created);
++}
++
++TEST_F(TestSmbContextPool, AServerTakesMoreContextsOnceItsLastHasClosed)
++{
++  {
++    CSmbContextLease first = Checkout();
++    CSmbContextLease refused = Checkout();
++    m_pool.Refused(*refused);
++  }
++  m_pool.TakeUnused(std::chrono::steady_clock::now(), true);
++
++  const auto leases = CheckoutConcurrently(MAX_CONTEXTS);
++  EXPECT_EQ(MAX_CONTEXTS, CountUsers(leases).size());
++}
++
++// As the idle job closes them, one at a time
++TEST_F(TestSmbContextPool, AServerTakesMoreContextsOnceTheIdleJobHasClosedItsLast)
++{
++  {
++    CSmbContextLease first = Checkout();
++    CSmbContextLease refused = Checkout();
++    m_pool.Refused(*refused);
++  }
++  const auto later = std::chrono::steady_clock::now() + 1h;
++  while (const std::shared_ptr<CSmbContext> unused = m_pool.TakeOneUnused(later))
++    m_pool.Closed(unused->GetKey());
++
++  const auto leases = CheckoutConcurrently(MAX_CONTEXTS);
++  EXPECT_EQ(MAX_CONTEXTS, CountUsers(leases).size());
++}
++
++// It belongs to the call that made it until its server has taken it
++TEST_F(TestSmbContextPool, AnExtraContextGoesToNoOtherCallUntilConfirmed)
++{
++  const CSmbContextLease first = Checkout(KEY, 2);
++  const CSmbContextLease extra = CheckoutUnconfirmed(KEY, 2);
++  ASSERT_TRUE(extra->IsExtra());
++
++  // at the limit: the first is shared, not the extra
++  const CSmbContextLease shared = CheckoutUnconfirmed(KEY, 2);
++  EXPECT_EQ(&*first, &*shared);
++  EXPECT_EQ(&*first, &*m_pool.ShareConfirmed(KEY));
++
++  m_pool.Confirm(*extra);
++  EXPECT_EQ(&*extra, &*CheckoutUnconfirmed(KEY, 2));
++  EXPECT_EQ(2u, m_created);
++}
++
++TEST_F(TestSmbContextPool, AnExtraContextThatCantBeMadeLeavesTheCallToTheServersOwn)
++{
++  const CSmbContextLease first = Checkout(KEY, 2);
++  const CSmbContextLease lease =
++      m_pool.Checkout(KEY, 2, [] { return std::shared_ptr<CSmbContext>(); });
++  ASSERT_TRUE(lease);
++  EXPECT_EQ(&*first, &*lease);
++  EXPECT_EQ(1u, m_pool.Count(KEY));
++}
++
++// As for the share a call is for, where one context holds a session on it
++TEST_F(TestSmbContextPool, ASharedContextIsOneTheCallerPrefersWhereAnyIs)
++{
++  const CSmbContextLease first = Checkout();
++  const CSmbContextLease second = Checkout();
++  const CSmbContextLease third = Checkout();
++  CSmbContext* const preferred = &*second;
++  const CSmbContextLease shared = m_pool.ShareConfirmed(KEY, [preferred](const CSmbContext& context)
++                                                        { return &context == preferred; });
++  EXPECT_EQ(preferred, &*shared);
++  const CSmbContextLease any = m_pool.ShareConfirmed(KEY, [](const CSmbContext&) { return false; });
++  EXPECT_TRUE(any);
++}
++
++TEST_F(TestSmbContextPool, NoContextIsSharedForAServerWithout)
++{
++  EXPECT_FALSE(m_pool.ShareConfirmed(KEY));
++  EXPECT_EQ(0u, m_pool.Count(KEY));
++}
++
++// As RetireAll() can run while a server is asked whether it takes an extra context
++TEST_F(TestSmbContextPool, TheRefusalOfARetiredContextLimitsNoneOfTheNewOnes)
++{
++  const CSmbContextLease first = Checkout();
++  const CSmbContextLease extra = CheckoutUnconfirmed();
++  m_pool.RetireAll();
++
++  const CSmbContextLease next = Checkout();
++  m_pool.Refused(*extra);
++  // the server isn't held to the one it has
++  EXPECT_NE(&*next, &*Checkout());
++  EXPECT_EQ(2u, m_pool.Count(KEY));
++}
++
++TEST_F(TestSmbContextPool, ARefusedContextLimitsOnlyItsServer)
++{
++  CSmbContextLease first = Checkout();
++  CSmbContextLease refused = Checkout();
++  m_pool.Refused(*refused);
++
++  std::vector<CSmbContextLease> leases;
++  for (unsigned int i = 0; i < MAX_CONTEXTS; ++i)
++    leases.push_back(Checkout("other"));
++  EXPECT_EQ(MAX_CONTEXTS, CountUsers(leases).size());
++}
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp b/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp
+index 01125736444cceac829e85cb60c5fc1c9b9e218f..c2675047cf047ac6940d2f1223e94fe9e9bd50a4 100644
+--- a/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp
++++ b/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp
+@@ -8,18 +8,30 @@
+ 
+ #include "FileItem.h"
+ #include "FileItemList.h"
++#include "ServiceBroker.h"
+ #include "URL.h"
++#include "network/DNSNameCache.h"
++#include "settings/AdvancedSettings.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
++#include "utils/Variant.h"
++#include "utils/log.h"
+ 
+ #include "platform/posix/filesystem/SMBDirectory.h"
+ #include "platform/posix/filesystem/SMBFile.h"
+ 
++#include <algorithm>
+ #include <array>
++#include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <map>
++#include <memory>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -142,6 +154,8 @@ protected:
+     return ::testing::AssertionSuccess();
+   }
+ 
++  int ManyThreadsAtOnce();
++
+   std::string m_folder;
+ };
+ } // namespace
+@@ -190,3 +204,500 @@ TEST_F(TestSMBServer, AFileSeeksAndReadsWhereItWasTold)
+   }
+   EXPECT_EQ(0, reader.Read(buffer.data(), buffer.size()));
+ }
++
++namespace
++{
++//! Kodi's SMB component logging on, for as long as it lives
++class CSambaLogging
++{
++public:
++  CSambaLogging()
++    : m_settings(CServiceBroker::GetSettingsComponent()->GetSettings()),
++      m_extraLogging(m_settings->GetBool(CSettings::SETTING_DEBUG_EXTRALOGGING)),
++      m_components(m_settings->GetList(CSettings::SETTING_DEBUG_SETEXTRALOGLEVEL))
++  {
++    m_settings->SetBool(CSettings::SETTING_DEBUG_EXTRALOGGING, true);
++    m_settings->SetList(CSettings::SETTING_DEBUG_SETEXTRALOGLEVEL, {CVariant{LOGSAMBA}});
++    CServiceBroker::GetLogging().OnSettingsLoaded();
++  }
++  ~CSambaLogging()
++  {
++    m_settings->SetBool(CSettings::SETTING_DEBUG_EXTRALOGGING, m_extraLogging);
++    m_settings->SetList(CSettings::SETTING_DEBUG_SETEXTRALOGLEVEL, m_components);
++    CServiceBroker::GetLogging().OnSettingsLoaded();
++  }
++  CSambaLogging(const CSambaLogging&) = delete;
++  CSambaLogging& operator=(const CSambaLogging&) = delete;
++
++private:
++  const std::shared_ptr<CSettings> m_settings;
++  const bool m_extraLogging;
++  const std::vector<CVariant> m_components;
++};
++} // namespace
++
++// Listings, stats, opens and reads on many threads at once, on a server's several contexts
++TEST_F(TestSMBServer, ManyThreadsListStatAndReadAtOnce)
++{
++  EXPECT_EQ(0, ManyThreadsAtOnce());
++}
++
++// As above, with Samba logging what it does through the one buffer of the process's it formats in,
++// which the calls take turns at
++TEST_F(TestSMBServer, ManyThreadsListStatAndReadAtOnceWhileSambaLogs)
++{
++  smb.Deinit(); // contexts that log
++  {
++    const CSambaLogging logging;
++    EXPECT_EQ(0, ManyThreadsAtOnce());
++    EXPECT_TRUE(smb.CallsOneAtATime());
++  }
++  smb.Deinit();
++}
++
++//! Listings, stats, opens and reads on many threads at once \return the failures
++int TestSMBServer::ManyThreadsAtOnce()
++{
++  constexpr int THREADS = 8;
++  constexpr int ROUNDS = 6;
++  std::atomic<int> failures{0};
++  std::vector<std::thread> threads;
++  for (int thread = 0; thread < THREADS; ++thread)
++  {
++    threads.emplace_back(
++        [this, thread, &failures]
++        {
++          for (int round = 0; round < ROUNDS; ++round)
++          {
++            const size_t file = static_cast<size_t>(thread + round) % FILES;
++            CSMBDirectory directory;
++            CFileItemList items;
++            if (!directory.GetDirectory(CURL{m_folder}, items) ||
++                items.Size() != static_cast<int>(FILES))
++              ++failures;
++            CSMBFile stat;
++            struct __stat64 info = {};
++            if (stat.Stat(CURL{FilePath(file)}, &info) != 0 ||
++                info.st_size != static_cast<int64_t>(FILE_SIZE))
++              ++failures;
++            if (!ReadsBack(FilePath(file), file, (thread % 2 == 0 ? 64 : 1024) * 1024))
++              ++failures;
++          }
++        });
++  }
++  for (auto& thread : threads)
++    thread.join();
++  return failures;
++}
++
++// A share the server doesn't have says nothing of the sessions it takes
++TEST_F(TestSMBServer, AMissingShareLimitsNoneOfTheServersContexts)
++{
++  if (CSMB::MaxContextsPerServer() < 3)
++    GTEST_SKIP() << "the server's third context would never be asked for";
++  smb.Deinit(); // the contexts start afresh
++
++  {
++    // each holds its context, so the stat that follows asks for a third
++    std::vector<std::unique_ptr<CSMBFile>> files;
++    for (size_t file = 0; file < 2; ++file)
++    {
++      files.push_back(std::make_unique<CSMBFile>());
++      ASSERT_TRUE(files.back()->Open(CURL{FilePath(file)}));
++    }
++    CURL missing{Root()};
++    missing.SetFileName("kodi-test-no-such-share/file.bin");
++    CSMBFile stat;
++    struct __stat64 info = {};
++    EXPECT_NE(0, stat.Stat(missing, &info));
++
++    // the third context is kept for the next call, rather than the server held to two
++    files.push_back(std::make_unique<CSMBFile>());
++    ASSERT_TRUE(files.back()->Open(CURL{FilePath(2)}));
++    EXPECT_EQ(3u, smb.GetContexts(CURL{Root()}));
++  }
++  smb.Deinit();
++}
++
++// A server with more shares than Kodi keeps connected to, as a desktop Windows one with its limit of
++// 20 sessions can be, where KODI_TEST_SMB_SERVER names one with 17 or more shares named many*
++class TestSMBManyShares : public testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    const char* server = std::getenv("KODI_TEST_SMB_SERVER");
++    if (!server)
++      GTEST_SKIP() << "KODI_TEST_SMB_SERVER names no server with many shares";
++    m_server = server;
++    smb.Deinit(); // the contexts start afresh
++
++    CSMBDirectory directory;
++    CFileItemList items;
++    ASSERT_TRUE(directory.GetDirectory(CURL{m_server}, items));
++    for (const auto& item : items)
++    {
++      if (item->GetLabel().starts_with("many"))
++        m_shares.push_back(item->GetPath());
++    }
++    if (m_shares.size() < 17)
++      GTEST_SKIP() << "the server has " << m_shares.size() << " shares named many*, not 17";
++  }
++
++  void TearDown() override { smb.Deinit(); }
++
++  static bool List(const std::string& share)
++  {
++    CSMBDirectory directory;
++    CFileItemList items;
++    return directory.GetDirectory(CURL{share}, items);
++  }
++
++  std::string m_server;
++  std::vector<std::string> m_shares;
++};
++
++// Browsing mostly runs on one of a server's contexts, which keeps as many shares connected as when
++// the server had one
++TEST_F(TestSMBManyShares, BrowsingKeepsAsManySharesConnectedAsTheBudget)
++{
++  for (const std::string& share : m_shares)
++    ASSERT_TRUE(List(share)) << CURL::GetRedacted(share);
++
++  EXPECT_EQ(15u, smb.GetCachedServers(CURL{m_server}));
++}
++
++// A server's name and its address, and its URLs with and without 445, SMB's own port, share its
++// contexts and its budget, as libsmbclient connects to the same address and port each way
++TEST_F(TestSMBManyShares, AServersNameAndItsAddressShareItsBudget)
++{
++  // Kodi registers a name cache, kodi-test doesn't
++  struct CNameCache
++  {
++    CNameCache() : m_registered(!CServiceBroker::GetDNSNameCache())
++    {
++      if (m_registered)
++        CServiceBroker::RegisterDNSNameCache(std::make_shared<CDNSNameCache>());
++    }
++    ~CNameCache()
++    {
++      if (m_registered)
++        CServiceBroker::UnregisterDNSNameCache();
++    }
++    const bool m_registered;
++  } names;
++
++  const std::string address = CSMB::GetResolvedUrl(CURL{m_server}).GetHostName();
++  const std::string alias = StringUtils::Format("kodi-test-{}-alias", getpid());
++  CServiceBroker::GetDNSNameCache()->Add(alias, address);
++  CURL aliased{m_server};
++  aliased.SetHostName(alias);
++  CURL withPort{m_server};
++  withPort.SetPort(445);
++
++  for (size_t share = 0; share < 16; ++share)
++  {
++    CURL url{m_shares[share]};
++    if (share % 3 == 1)
++      url.SetHostName(alias);
++    else if (share % 3 == 2)
++      url.SetPort(445);
++    ASSERT_TRUE(List(url.Get())) << CURL::GetRedacted(url.Get());
++  }
++  EXPECT_EQ(15u, smb.GetCachedServers(CURL{m_server}));
++  EXPECT_EQ(15u, smb.GetCachedServers(aliased));
++  EXPECT_EQ(15u, smb.GetCachedServers(withPort));
++  EXPECT_EQ(smb.GetContexts(CURL{m_server}), smb.GetContexts(aliased));
++  EXPECT_EQ(smb.GetContexts(CURL{m_server}), smb.GetContexts(withPort));
++}
++
++// A server's share list goes on its first context, or one it has, in one checkout: lists asked for
++// at once on a server without a context don't make others
++TEST_F(TestSMBManyShares, ShareListsAtOnceGoOnOneContext)
++{
++  constexpr int THREADS = 8;
++  for (int round = 0; round < 10; ++round)
++  {
++    smb.Deinit();
++    std::atomic<int> ready{0};
++    std::atomic<int> failures{0};
++    std::vector<std::thread> threads;
++    for (int thread = 0; thread < THREADS; ++thread)
++    {
++      threads.emplace_back(
++          [this, &ready, &failures]
++          {
++            ++ready;
++            while (ready < THREADS)
++              std::this_thread::yield();
++            if (!List(m_server))
++              ++failures;
++          });
++    }
++    for (auto& thread : threads)
++      thread.join();
++    EXPECT_EQ(0, failures);
++    EXPECT_EQ(1u, smb.GetContexts(CURL{m_server})) << "round " << round;
++  }
++}
++
++// A server's share list may be the first SMB call, as in SetUp() here: libsmbclient's thread
++// support is turned on before it, not by a later call while it may still run. Telling only where
++// this test is the first in its process to make an SMB call.
++TEST_F(TestSMBManyShares, ThreadSupportIsOnBeforeAShareListAsTheFirstCall)
++{
++  const bool before = smb.HasThreadSupport();
++  CSMB::MaxContextsPerServer();
++  EXPECT_EQ(before, smb.HasThreadSupport());
++}
++
++// Each call reserves the connection it makes, so contexts connecting at once keep the server to its
++// budget between them, at any time
++TEST_F(TestSMBManyShares, CallsAtOnceKeepTheServerToItsBudget)
++{
++  constexpr int THREADS = 8;
++  std::atomic<int> failures{0};
++  std::vector<std::thread> threads;
++  for (int thread = 0; thread < THREADS; ++thread)
++  {
++    threads.emplace_back(
++        [this, thread, &failures]
++        {
++          for (size_t i = 0; i < m_shares.size(); ++i)
++          {
++            if (!List(m_shares[(i * 7 + thread * 3) % m_shares.size()]))
++              ++failures;
++          }
++        });
++  }
++  for (auto& thread : threads)
++    thread.join();
++
++  EXPECT_EQ(0, failures);
++  EXPECT_LE(smb.GetMostConnections(CURL{m_server}), 15u);
++  EXPECT_LE(smb.GetCachedServers(CURL{m_server}), 15u);
++}
++
++// A connection that fails, as to a share the server hasn't, gives back the room it reserved
++TEST_F(TestSMBManyShares, ConnectionsThatFailLeaveTheBudgetWhole)
++{
++  for (size_t share = 0; share < 15; ++share)
++    ASSERT_TRUE(List(m_shares[share]));
++  const std::string missing = URIUtils::AddFileToFolder(m_server, "kodi-test-no-such-share");
++  for (int attempt = 0; attempt < 16; ++attempt)
++    EXPECT_FALSE(List(missing));
++
++  for (size_t share = 0; share < 15; ++share)
++    ASSERT_TRUE(List(m_shares[share]));
++  EXPECT_EQ(15u, smb.GetCachedServers(CURL{m_server}));
++}
++
++// A file the many* shares have, for tests that hold connections in use. These need 18 many* shares,
++// and KODI_TEST_SMB_ROOT too, naming a folder of a share that the many* shares export the folder of:
++// the file is written there and opened in the same folder of each.
++class TestSMBManySharesWithAFile : public TestSMBManyShares
++{
++protected:
++  void SetUp() override
++  {
++    TestSMBManyShares::SetUp();
++    if (IsSkipped() || HasFatalFailure())
++      return;
++    if (m_shares.size() < 18)
++      GTEST_SKIP() << "the server has " << m_shares.size() << " shares named many*, not 18";
++    const char* root = std::getenv("KODI_TEST_SMB_ROOT");
++    if (!root)
++      GTEST_SKIP() << "needs KODI_TEST_SMB_ROOT";
++    m_root = root;
++    // the folder KODI_TEST_SMB_ROOT names within its share
++    const std::string path = CURL{m_root}.GetFileName();
++    const size_t slash = path.find('/');
++    m_within = slash == std::string::npos ? "" : path.substr(slash + 1);
++    m_name = StringUtils::Format("kodi-test-{}-budget.bin", StringUtils::CreateUUID());
++    CSMBFile writer;
++    ASSERT_TRUE(writer.OpenForWrite(CURL{URIUtils::AddFileToFolder(m_root, m_name)}, true));
++    m_written = true;
++    ASSERT_EQ(4, writer.Write("kodi", 4));
++    writer.Close();
++    smb.Deinit();
++  }
++
++  void TearDown() override
++  {
++    m_files.clear();
++    if (m_written)
++      CSMBFile().Delete(CURL{URIUtils::AddFileToFolder(m_root, m_name)});
++    TestSMBManyShares::TearDown();
++  }
++
++  bool Open(size_t share)
++  {
++    m_files.push_back(std::make_unique<CSMBFile>());
++    const std::string folder = URIUtils::AddFileToFolder(m_shares[share], m_within);
++    return m_files.back()->Open(CURL{URIUtils::AddFileToFolder(folder, m_name)});
++  }
++
++  std::string m_root;
++  std::string m_within;
++  std::string m_name;
++  bool m_written{false};
++  std::vector<std::unique_ptr<CSMBFile>> m_files;
++};
++
++// A context that connects while another keeps the server's budget of shares connected evicts one of
++// those first, even where it has no connection of its own to let go
++class TestSMBManySharesInUse : public TestSMBManySharesWithAFile
++{
++protected:
++  void SetUp() override
++  {
++    TestSMBManySharesWithAFile::SetUp();
++    if (IsSkipped() || HasFatalFailure())
++      return;
++    if (CSMB::MaxContextsPerServer() < 4)
++      GTEST_SKIP() << "needs four contexts a server";
++
++    // The first context keeps 15 shares connected, then one of them in use
++    for (size_t share = 0; share < 15; ++share)
++      ASSERT_TRUE(List(m_shares[share]));
++    ASSERT_TRUE(Open(0));
++    ASSERT_EQ(15u, smb.GetCachedServers(CURL{m_server}));
++  }
++};
++
++// With one context a server, as where libsmbclient has no thread support
++class TestSMBManySharesOnOneContext : public TestSMBManySharesWithAFile
++{
++protected:
++  void SetUp() override
++  {
++    uint32_t& contexts =
++        CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_smbMaxConnections;
++    m_contexts = contexts;
++    contexts = 1;
++    TestSMBManySharesWithAFile::SetUp();
++  }
++
++  void TearDown() override
++  {
++    TestSMBManySharesWithAFile::TearDown();
++    CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_smbMaxConnections = m_contexts;
++  }
++
++  uint32_t m_contexts{0};
++};
++
++// A call evicts an idle connection it doesn't use, however recently another call used it
++TEST_F(TestSMBManySharesOnOneContext, ACallEvictsAnIdleConnectionItDoesntUse)
++{
++  // 14 connections in use, and the one used last idle
++  for (size_t share = 0; share < 14; ++share)
++    ASSERT_TRUE(Open(share));
++  ASSERT_TRUE(List(m_shares[14]));
++
++  ASSERT_TRUE(List(m_shares[15]));
++  EXPECT_LE(smb.GetMostConnections(CURL{m_server}), 15u);
++  EXPECT_EQ(15u, smb.GetCachedServers(CURL{m_server}));
++}
++
++TEST_F(TestSMBManySharesInUse, ContextsConnectingMakeRoomFirst)
++{
++  // each of these goes on a context of its own, as every other has a user
++  for (size_t share = 15; share < 18; ++share)
++  {
++    ASSERT_TRUE(Open(share));
++    EXPECT_LE(smb.GetCachedServers(CURL{m_server}), 15u);
++  }
++  EXPECT_EQ(4u, smb.GetContexts(CURL{m_server}));
++}
++
++// A server's share list goes on a context the server has, here the first, which has a user
++TEST_F(TestSMBManySharesInUse, AServersShareListGoesOnAContextItHas)
++{
++  ASSERT_TRUE(List(m_server));
++  EXPECT_EQ(1u, smb.GetContexts(CURL{m_server}));
++}
++
++// A server that takes fewer sessions than Kodi would make, where KODI_TEST_SMB_LIMITED_ROOT names a
++// folder of a share that takes two at most (Samba's max connections = 2)
++TEST(TestSMBLimitedServer, FilesOpenAtOnceShareTheSessionsTheServerTakes)
++{
++  const char* root = std::getenv("KODI_TEST_SMB_LIMITED_ROOT");
++  if (!root)
++    GTEST_SKIP() << "KODI_TEST_SMB_LIMITED_ROOT names no folder of a share of two sessions";
++  // as many as each file would have a context of its own
++  const unsigned int contexts =
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_smbMaxConnections;
++  if (contexts < 3)
++    GTEST_SKIP() << "the server's third context would never be asked for";
++  smb.Deinit(); // the contexts start afresh
++
++  const std::string path = URIUtils::AddFileToFolder(
++      root, StringUtils::Format("kodi-test-{}-limited.bin", StringUtils::CreateUUID()));
++  // removed however the test ends, once the files below are closed
++  struct CRemove
++  {
++    ~CRemove() { CSMBFile().Delete(CURL{m_path}); }
++    const std::string m_path;
++  } const removal{path};
++  {
++    CSMBFile writer;
++    ASSERT_TRUE(writer.OpenForWrite(CURL{path}, true));
++    const std::string content(4096, 'k');
++    ASSERT_EQ(static_cast<ssize_t>(content.size()), writer.Write(content.data(), content.size()));
++  }
++  // known once a context has been asked for
++  if (!smb.HasThreadSupport())
++    GTEST_SKIP() << "libsmbclient takes one call at a time here: a server has one context";
++
++  {
++    // each holds its context, so each next asks for another
++    std::vector<std::unique_ptr<CSMBFile>> files;
++    for (unsigned int i = 0; i < contexts; ++i)
++    {
++      files.push_back(std::make_unique<CSMBFile>());
++      ASSERT_TRUE(files.back()->Open(CURL{path})) << "file " << i;
++    }
++    std::array<char, 100> buffer{};
++    for (const auto& file : files)
++      EXPECT_EQ(static_cast<ssize_t>(buffer.size()), file->Read(buffer.data(), buffer.size()));
++  }
++
++  // A context the server took for another share isn't one the limited share takes, an extra one or
++  // the server's first: a file opened on it goes on one of the two sessions the share has. Where
++  // KODI_TEST_SMB_ROOT is on the same server.
++  if (const char* other = std::getenv("KODI_TEST_SMB_ROOT");
++      other && CSMB::GetServerKey(CURL{other}) == CSMB::GetServerKey(CURL{path}))
++  {
++    {
++      smb.Deinit();
++      CSMBFile first;
++      CSMBFile second;
++      CSMBFile third;
++      ASSERT_TRUE(first.Open(CURL{path}));
++      ASSERT_TRUE(second.Open(CURL{path}));
++      ASSERT_TRUE(CSMBDirectory().Exists(CURL{other}));
++      ASSERT_EQ(3u, smb.GetContexts(CURL{path}));
++      EXPECT_TRUE(third.Open(CURL{path}));
++    }
++    {
++      smb.Deinit();
++      ASSERT_TRUE(CSMBDirectory().Exists(CURL{other}));
++      CSmbContextLease first = smb.GetContext(CURL{other});
++      ASSERT_TRUE(first);
++      CSMBFile second;
++      CSMBFile third;
++      CSMBFile fourth;
++      ASSERT_TRUE(second.Open(CURL{path}));
++      ASSERT_TRUE(third.Open(CURL{path}));
++      ASSERT_EQ(3u, smb.GetContexts(CURL{path}));
++      first.Reset();
++      ASSERT_TRUE(fourth.Open(CURL{path}));
++      std::array<char, 100> buffer{};
++      EXPECT_EQ(static_cast<ssize_t>(buffer.size()), fourth.Read(buffer.data(), buffer.size()));
++      // and the first still serves the other share
++      EXPECT_EQ(3u, smb.GetContexts(CURL{path}));
++    }
++  }
++  smb.Deinit();
++}
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index b95ccb0a8773e6a43876ff0eb5637ddec3692dde..ec179175f03ba214f581eea49c901c90ded5301e 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <charconv>
+ #include <climits>
+ #include <regex>
+ #include <string>
+@@ -650,6 +651,7 @@ void CAdvancedSettings::Initialize()
+   m_nfsTimeout = 30;
+   m_nfsRetries = -1;
+   m_nfsMaxConnections = 4;
++  m_smbMaxConnections = 4;
+ 
+   m_initialized = true;
+ }
+@@ -1136,6 +1138,19 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
+     XMLUtils::GetUInt(pElement, "nfstimeout", m_nfsTimeout, 0, 3600);
+     XMLUtils::GetInt(pElement, "nfsretries", m_nfsRetries, -1, 30);
+     XMLUtils::GetUInt(pElement, "nfsmaxconnections", m_nfsMaxConnections, 1, 16);
++    // a number, read as signed so that a negative one is taken as 1, else what an earlier file set
++    if (std::string text; XMLUtils::GetString(pElement, "smbmaxconnections", text))
++    {
++      StringUtils::Trim(text);
++      int connections = 0;
++      const char* end = text.data() + text.size();
++      if (const auto [last, error] = std::from_chars(text.data(), end, connections);
++          error == std::errc() && last == end)
++        m_smbMaxConnections = static_cast<uint32_t>(std::clamp(connections, 1, 16));
++      else
++        CLog::Log(LOGWARNING, "advancedsettings.xml: <smbmaxconnections> '{}' isn't a number",
++                  text);
++    }
+   }
+ 
+   pElement = pRootElement->FirstChildElement("jsonrpc");
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index 961e2918911a141286d21436a5b0549a7bbb8ea9..59bbf8c13e9596ad9ac4781c77629e1bd2c9c3d7 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -595,6 +595,7 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     uint32_t m_nfsTimeout;
+     int m_nfsRetries;
+     uint32_t m_nfsMaxConnections; // per export
++    uint32_t m_smbMaxConnections; // per server, where libsmbclient takes calls on several threads
+ 
+   private:
+     void Initialize();
+diff --git a/xbmc/settings/test/TestAdvancedSettings.cpp b/xbmc/settings/test/TestAdvancedSettings.cpp
+index b0cde4fff7b6cca94e8b21357962d1d3013ed3c8..b53c197ff96ecc6e54853de3ed3dad389e1144fc 100644
+--- a/xbmc/settings/test/TestAdvancedSettings.cpp
++++ b/xbmc/settings/test/TestAdvancedSettings.cpp
+@@ -102,3 +102,77 @@ TEST_F(TestAdvancedSettingsMetadataSources, RemoveSourceAddedByEarlierFile)
+         "</metadatasources></videoscanner></advancedsettings>"});
+   EXPECT_EQ(m_settings.m_videoScannerMetadataSources, DEFAULT_METADATA_SOURCES);
+ }
++
++namespace
++{
++class TestAdvancedSettingsNetwork : public TestAdvancedSettingsMetadataSources
++{
++};
++} // namespace
++
++TEST_F(TestAdvancedSettingsNetwork, SmbMaxConnectionsIsFourWithoutASetting)
++{
++  Load({"<advancedsettings><network></network></advancedsettings>"});
++  EXPECT_EQ(4u, m_settings.m_smbMaxConnections);
++}
++
++TEST_F(TestAdvancedSettingsNetwork, SmbMaxConnectionsIsRead)
++{
++  Load({"<advancedsettings><network><smbmaxconnections>2</smbmaxconnections></network>"
++        "</advancedsettings>"});
++  EXPECT_EQ(2u, m_settings.m_smbMaxConnections);
++}
++
++TEST_F(TestAdvancedSettingsNetwork, SmbMaxConnectionsIsKeptFromOneToSixteen)
++{
++  Load({"<advancedsettings><network><smbmaxconnections>40</smbmaxconnections></network>"
++        "</advancedsettings>"});
++  EXPECT_EQ(16u, m_settings.m_smbMaxConnections);
++
++  CAdvancedSettings settings;
++  XFILE::CFile* file = XBMC_CREATETEMPFILE(".xml");
++  ASSERT_NE(file, nullptr);
++  m_files.push_back(file);
++  const std::string xml{"<advancedsettings><network><smbmaxconnections>0</smbmaxconnections>"
++                        "</network></advancedsettings>"};
++  ASSERT_EQ(file->Write(xml.data(), xml.size()), static_cast<ssize_t>(xml.size()));
++  file->Close();
++  settings.AddSettingsFile(XBMC_TEMPFILEPATH(file));
++  ASSERT_TRUE(settings.Load(*CServiceBroker::GetSettingsComponent()->GetProfileManager()));
++  EXPECT_EQ(1u, settings.m_smbMaxConnections);
++}
++
++TEST_F(TestAdvancedSettingsNetwork, AnSmbMaxConnectionsThatIsntANumberLeavesTheOneBefore)
++{
++  Load({"<advancedsettings><network><smbmaxconnections>9</smbmaxconnections></network>"
++        "</advancedsettings>",
++        "<advancedsettings><network><smbmaxconnections>typo</smbmaxconnections></network>"
++        "</advancedsettings>"});
++  EXPECT_EQ(9u, m_settings.m_smbMaxConnections);
++}
++
++TEST_F(TestAdvancedSettingsNetwork, ANegativeSmbMaxConnectionsIsOne)
++{
++  Load({"<advancedsettings><network><smbmaxconnections>-1</smbmaxconnections></network>"
++        "</advancedsettings>"});
++  EXPECT_EQ(1u, m_settings.m_smbMaxConnections);
++}
++
++// A profile's advancedsettings.xml that doesn't set it leaves it at four, whatever the last set
++TEST_F(TestAdvancedSettingsNetwork, LoadingAgainWithoutItResetsSmbMaxConnections)
++{
++  Load({"<advancedsettings><network><smbmaxconnections>9</smbmaxconnections></network>"
++        "</advancedsettings>"});
++  ASSERT_EQ(9u, m_settings.m_smbMaxConnections);
++
++  // as the profile is unloaded, and the next one's file doesn't set it
++  XFILE::CFile file;
++  const std::string xml{"<advancedsettings></advancedsettings>"};
++  ASSERT_TRUE(file.OpenForWrite(XBMC_TEMPFILEPATH(m_files.back()), true));
++  ASSERT_EQ(static_cast<ssize_t>(xml.size()), file.Write(xml.data(), xml.size()));
++  file.Close();
++  m_settings.OnSettingsUnloaded();
++  ASSERT_TRUE(m_settings.Load(*CServiceBroker::GetSettingsComponent()->GetProfileManager()));
++
++  EXPECT_EQ(4u, m_settings.m_smbMaxConnections);
++}
