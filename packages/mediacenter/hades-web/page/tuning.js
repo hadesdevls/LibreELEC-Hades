@@ -7,7 +7,7 @@
 import {el, set, fill, hide, button} from './dom.js';
 import {state} from './link.js';
 import {seg, cap, some, row, opener, kept, keep} from './kit.js';
-import {analyser, screen, curve, curveWords, graph, stats, past} from './meters.js';
+import {analyser, screen, stage, curve, curveWords, graph, stats, past} from './meters.js';
 import {profiles, controls, chips, hold, tries, saving, route} from './look.js';
 import {hands, bend as drawn} from './bend.js';
 import {because} from './why.js';
@@ -20,16 +20,16 @@ import {t} from './text.js';
 
 const COLOUR = ['system.hdr', 'system.picturecalibration', 'system.display'];
 export default function tuning(shell) {
-  const node = el('div', {class: 'tuning'}), eyes = analyser(node), numbers = stats(() => false);
+  const node = el('div', {class: 'tuning'}), eyes = analyser(node);
   let byHand = kept('tuning.curve', 'seen') === 'hand';
   const tools = choice(eyes, () => {}), place = graph(() => tools.own.which, () => tools.own.rgb, .62), bend = curve(0),
     words = el('p', {class: 'cap'});
   const light = past(0, s => act('seekto', Math.round(s))), undo = steps(), some = chips(shell), told = profiles(node, now => paint(now));
-  eyes.add(place, numbers, bend, {show: now => set(words, {text: curveWords(now)})});
+  eyes.add(place, bend, {show: now => set(words, {text: curveWords(now)})});
   // (the curve by hand takes the place of the measured one, for who asks for it)
   const have = hands(), mine = drawn(have, eyes, told.now, 0), reason = because(shell, told.now), why = el('div');
   const said = el('p', {class: 'cap', role: 'status', text: t('hand.spot.how')});
-  const view = screen({cut: true, meters: eyes, spot: one => set(said, {text: pointed(mine, one)})});
+  const view = screen({cut: true, meters: eyes, spot: one => set(said, {text: pointed(mine, one)})}), numbers = stats(() => false, view);
   const hand = el('div', {class: 'st-hand'}, mine.parts.key, mine.parts.pick, mine.parts.point, mine.parts.more);
   const curves = seg(t('curve.title'), [['seen', t('tuning.measured')], ['hand', t('tuning.hand')]], id => {
     keep('tuning.curve', id);
@@ -42,7 +42,7 @@ export default function tuning(shell) {
     eyes.again();
   };
   const shape = knobs([...SHAPE, ...SCENE]), colours = knobs(['saturation', 'hue']), around = wheel();
-  eyes.add(around);
+  eyes.add(around, numbers);
   const [film, display] = [['film', 'hand.title.film'], ['screen', 'hand.title.screen']].map(([which, name]) =>
     el('div', {class: 'group'}, row({icon: 'tune', name: t(name), help: t('hand'), run: () => shell.open('hand', which)}).node));
   const taste = opener(t('hand.shape'), t('hand.shape.why'), shape.node);
@@ -70,7 +70,7 @@ export default function tuning(shell) {
       go(t('signal'), 'link', shell.signal), el('button', {type: 'button', class: 'btn', 'aria-keyshortcuts': 'Control+K', on: {click: shell.find}},
         el('span', {text: t('find.setting')}), el('kbd', {text: /Mac/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'})))),
     el('div', {class: 'st-body'},
-      el('div', {class: 'st-left'}, view.node, said, tools.pick.node, place.node, el('div', {class: 'acts'}, tools.freeze, tools.colours,
+      el('div', {class: 'st-left'}, stage(view), said, tools.pick.node, place.node, el('div', {class: 'acts'}, tools.freeze, tools.colours,
         button({name: t('meter.window'), icon: 'window', bare: true, class: 'round', run: () => own()})), numbers.node),
       el('div', {class: 'st-mid'}, el('div', {class: 'st-curve'}, el('h2', {text: t('curve.title')}), curves.node), way, why, bend.node,
         mine.graph, words, hand, bar.node,

@@ -7,7 +7,7 @@
 import {el, set, fill, hide, button} from './dom.js';
 import {state} from './link.js';
 import {seg, part, row, note, cap, some} from './kit.js';
-import {analyser, screen} from './meters.js';
+import {analyser, screen, stage} from './meters.js';
 import {profiles, hold, tries, saving, put, route, SOURCE} from './look.js';
 import {control, help} from './setting.js';
 import {steps} from './settings.js';
@@ -68,7 +68,7 @@ function film(shell, node, have) {
   eyes.add(around);
   set(words, {text: t('hand.spot.how')});
   node.append(el('div', {class: 'wide2'},
-    el('div', {}, view.node, words, el('div', {class: 'acts'}, point, hold()), el('section', {}, el('h2', {text: t('hand.curve')}), says.curve, way,
+    el('div', {}, stage(view), words, el('div', {class: 'acts'}, point, hold()), el('section', {}, el('h2', {text: t('hand.curve')}), says.curve, way,
       curve.graph, curve.parts.key, curve.parts.pick, curve.parts.point, el('div', {class: 'group'}, curve.parts.more)),
     part(t('tuning.tries'), side.node, cap(t('tuning.tries.why')))),
     el('div', {}, part(t('hand.shape'), cap(t('hand.shape.why')), shape.node), part(t('hand.colour'), says.colour, whole.node, cap(t('wheel.why')),

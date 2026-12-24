@@ -5,7 +5,7 @@
 import {el, set, fill, button, hide} from './dom.js';
 import {state} from './link.js';
 import {page, part, seg, toggle, row, note, cap} from './kit.js';
-import {analyser, screen, curve, curveWords, graph, stats, past, apart} from './meters.js';
+import {analyser, screen, stage, curve, curveWords, graph, stats, past, apart} from './meters.js';
 import {profiles, controls, isFirst, chips, hold, saving, route, advanced, inUse} from './look.js';
 import {rules} from './rules.js';
 import {halves} from './halves.js';
@@ -36,7 +36,7 @@ function look(shell, node, told) {
   };
   show();
   node.append(el('div', {class: 'wide2'},
-    el('div', {}, view.node, el('div', {class: 'acts'}, hold()), cap(t('look.hold.why')), part(t('profile'), some.node)),
+    el('div', {}, stage(view), el('div', {class: 'acts'}, hold()), cap(t('look.hold.why')), part(t('profile'), some.node)),
     el('div', {}, part(t('curve.title'), way, bend.node, words), el('section', {}, none, first.node, open, fine, deep),
       el('section', {class: 'group'}, row({icon: 'link', name: t('signal'), help: t('signal.short'), run: shell.signal}).node,
         beam.node, row({icon: 'timer', name: t('moments'), help: t('moments.short'), run: shell.moments}).node,
@@ -91,7 +91,8 @@ export function choice(eyes, redraw) {
 }
 
 function meters(shell, node) {
-  const eyes = analyser(node), view = screen({meters: eyes}), numbers = stats(advanced.on), why = el('p', {class: 'cap', text: meterWords('wave')});
+  const eyes = analyser(node), view = screen({meters: eyes}), numbers = stats(advanced.on, view),
+    why = el('p', {class: 'cap', text: meterWords('wave')});
   const tools = choice(eyes, own => set(why, {text: meterWords(own.which)}));
   const place = graph(() => tools.own.which, () => tools.own.rgb, w => tools.own.which === 'chart' ? .8 : w < 520 ? .74 : .56);
   eyes.add(place, numbers);
@@ -103,7 +104,7 @@ function meters(shell, node) {
   }});
   more.set({on: advanced.on()});
   node.append(el('div', {class: 'wide2'},
-    el('div', {}, view.node, el('div', {class: 'acts'}, tools.freeze, tools.colours,
+    el('div', {}, stage(view), el('div', {class: 'acts'}, tools.freeze, tools.colours,
       wide && button({name: t('meter.window'), icon: 'window', bare: true, class: 'round', run: own})), numbers.node,
       el('div', {class: 'group'}, more.node)),
     el('div', {}, el('section', {}, tools.pick.node, place.node, why), part(t('past'), light.node, light.says, cap(t('past.why'))))));

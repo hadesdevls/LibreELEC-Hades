@@ -3,26 +3,43 @@
 //
 // What the picture has in it, measured by Hades as it leaves for the screen (WebPicture.cpp): the picture itself, small,
 // and its figures drawn here. Nothing is asked for while nobody looks, and the player stops measuring by itself then.
-import {el, set, fill, draw, hide} from './dom.js';
+import {el, set, fill, hide, button} from './dom.js';
 import {state, pull, position} from './link.js';
-import {clamp, num, some, drawing, line, bytes, every, INK} from './kit.js';
+import {clamp, num, some, drawing, line, bytes, every, kept, keep, INK} from './kit.js';
 import {hms} from './now.js';
 import {pq, nits, lightOf} from './shape.js';
+import {columns, lights, Reach} from './measured.js';
 import {t, has} from './text.js';
 
 // (a PC short of time with this film: what is measured gives way to it)
 const why = now => t({none: 'screen.none', nogl: 'screen.nogl', plane: 'screen.plane', stop: 'screen.stop'}[now?.late ? 'stop' : now?.state] ||
   'screen.wait');
 
+const NUMBERS = 0x7FFFFF; // the number of what was measured, as it is told (WebPicture.cpp)
 /**
  * The figures, asked for once for all the drawings of a page. Each one is {wants(): which graphs it needs, as in
- * Orders.h; show(now): draws them}. now.state: 'on', or why there is nothing.
+ * Meters() of WebPicture.cpp; show(now): draws them}. now.state: 'on', or why there is nothing; now.reach: how far up the
+ * drawings go (Reach).
  */
 export function analyser(node) {
-  const views = [];
-  let g = 0, asked = 0, now = null, frozen = false;
-  every(480, node, async () => {
+  const views = [], reach = new Reach();
+  let g = 0, asked = 0, now = null, frozen = false, photo = null;
+  reach.fixed = kept('meters.fixed', false);
+  const ask = async () => {
     const wants = views.reduce((all, v) => all | (v.wants?.() || 0), 0);
+    // (other graphs of the same picture: it is asked for as if there was none)
+    const came = await pull('meters', (wants === asked ? g : 0) * 256 | wants);
+    asked = wants;
+    return came;
+  };
+  const show = next => {
+    now = next;
+    if (now.state === 'on')
+      now.reach = reach.see(now, performance.now());
+    for (const view of views)
+      view.show(now);
+  };
+  every(480, node, async () => {
     if (frozen || !views.length)
       return;
     const none = {state: 'none'};
@@ -34,20 +51,14 @@ export function analyser(node) {
       g = 0;
       return;
     }
-    // (other graphs of the same picture: it is asked for as if there was none)
-    const came = await pull('meters', (wants === asked ? g : 0) * 16 | wants);
+    const came = await ask();
     if (frozen)
       return;
-    asked = wants;
-    if (came === 'nothing')
-      now = none;
-    else if (came?.state) {
+    if (came?.state)
       g = came.g;
-      now = came;
-    } else if (!came?.g)
+    else if (came !== 'nothing' && !came?.g)
       return;
-    for (const view of views)
-      view.show(now);
+    show(came === 'nothing' ? none : came.state ? came : now);
   });
   return {
     add(...some) {
@@ -55,14 +66,35 @@ export function analyser(node) {
       if (now)
         some.forEach(v => v.show(now));
     },
-    freeze(on) {
+    /** Stops, or goes on. It stops at one picture: what is seen of it and what was measured in it are of the same */
+    async freeze(on) {
       frozen = on;
+      g = 0;
+      for (let i = 0; on && photo && i < 6; ++i) {
+        const n = await photo(), came = n && frozen ? await ask() : null;
+        if (!came?.state || !frozen)
+          return;
+        if (came.g === n)
+          return show(came);
+        await new Promise(done => setTimeout(done, 60));
+      }
     },
+    /** The small picture: take() asks for the newest one, shows it, and gives its number */
+    seen: take => photo = take,
+    /** Always up to 10000 nits, to compare one scene with another */
+    fix(on) {
+      keep('meters.fixed', reach.fixed = on);
+      if (now?.state === 'on')
+        show(now);
+    },
+    fixed: () => reach.fixed,
     frozen: () => frozen, now: () => now,
     again: () => now && views.forEach(v => v.show(now)),
   };
 }
 
+const SIZES = [480, 960, 1440]; // the widths that the player makes it in (HadesScopesNumbers.h)
+const COLUMNS = 128, ROWS = 72; // the cells of where it is at its limit (HadesScopes.h)
 /**
  * The picture of the TV, small: twice a second at most. cut: with what it was before, up to a line that is moved; spot:
  * somebody can point at a place of it, and spot() is given the light that the screen has there with each picture
@@ -74,8 +106,9 @@ export function screen({cut = false, meters, spot = null}) {
   const handle = el('div', {class: 'cut', role: 'slider', tabindex: 0, 'aria-label': t('screen.cut'), 'aria-valuemin': 0,
     'aria-valuemax': 100, hidden: true});
   const ring = el('div', {class: 'spot', role: 'button', tabindex: 0, 'aria-label': t('spot'), hidden: true});
-  const node = el('div', {class: 'screen', dir: 'ltr'}, canvas, word, left, right, spot && ring, handle);
-  let there = null;
+  const over = el('canvas', {class: 'limits', 'aria-hidden': 'true', hidden: true});
+  const node = el('div', {class: 'screen', dir: 'ltr'}, canvas, over, word, left, right, spot && ring, handle);
+  let there = null, marked = null, cells = null;
   let at = .5, number = 0, now = null, was = null, wasNumber = 0, quiet = 0;
   const tried = () => cut && !state.pic?.held && Object.keys(state.pic?.try || {}).length > 0;
   const paint = () => {
@@ -85,27 +118,32 @@ export function screen({cut = false, meters, spot = null}) {
       canvas.width = now.width;
       canvas.height = now.height;
       node.style.aspectRatio = `${now.width} / ${now.height}`;
+      node.style.setProperty('--wide', now.width / now.height);
     }
     const x = canvas.getContext('2d'), split = tried() && was ? Math.round(at * now.width) : 0;
     x.drawImage(now, 0, 0);
     if (split)
-      x.drawImage(was, 0, 0, split, was.height, 0, 0, split, now.height);
+      x.drawImage(was, 0, 0, at * was.width, was.height, 0, 0, split, now.height);
     hide(handle, !split);
     hide(right, !split);
     set(left, {text: split ? t('screen.before') : meters.frozen() ? t('screen.frozen') : t('screen.live')});
     handle.style.left = at * 100 + '%';
     set(handle, {'aria-valuenow': Math.round(at * 100)});
+    hide(over, !marked || !cells);
+    if (marked && cells)
+      hatch(over, node, cells, marked, split ? at : 0);
     if (there)
       look();
   };
   /** The light where somebody points: of what there is now, also under what there was before */
   const look = () => {
-    const small = meters.now()?.small, side = 5;
+    // (as much of the picture as a finger points at, whatever the size it came in)
+    const small = meters.now()?.small, half = Math.max(2, Math.round((now?.width || 480) / 240)), side = 2 * half + 1;
     hide(ring, !now || !there);
     if (!there || !now || !small)
       return spot?.(null);
     const x = new Plate(side, side).x;
-    x.drawImage(now, clamp(Math.round(there[0] * now.width) - 2, 0, now.width - side), clamp(Math.round(there[1] * now.height) - 2, 0,
+    x.drawImage(now, clamp(Math.round(there[0] * now.width) - half, 0, now.width - side), clamp(Math.round(there[1] * now.height) - half, 0,
       now.height - side), side, side, 0, 0, side, side);
     const all = x.getImageData(0, 0, side, side).data;
     spot(lightOf([0, 1, 2].map(c => all.reduce((sum, v, i) => i % 4 === c ? sum + v : sum, 0) / (side * side)), small));
@@ -156,25 +194,49 @@ export function screen({cut = false, meters, spot = null}) {
       handle.addEventListener(end, () => handle.removeEventListener('pointermove', drag), {once: true});
   });
   // (the number of a picture goes before it: the page says which one it has, and gets nothing until there is another)
-  const get = async (has, before) => {
-    const came = await pull('look', has * 2 + (before ? 1 : 0));
+  const get = async (has, before, limits = false) => {
+    const came = await pull('look', has * 16 + (limits ? 8 : 0) + size() * 2 + (before ? 1 : 0));
     if (!(came instanceof Uint8Array))
       return came === 'nothing' ? null : undefined;
-    const n = new DataView(came.buffer, came.byteOffset).getUint32(0, true);
-    return {n, image: came.length > 4 ? await createImageBitmap(new Blob([came.subarray(4)], {type: 'image/jpeg'})) : null};
+    const told = new DataView(came.buffer, came.byteOffset, came.length), one = {n: told.getUint32(0, true), cells: null};
+    let from = 4;
+    if (limits && told.getUint8(from++)) {
+      const rows = [told.getUint16(from, true) / 65535, told.getUint16(from + 2, true) / 65535];
+      from += 4 + COLUMNS * ROWS / 4;
+      one.cells = {rows, of: came.slice(9, from)};
+    }
+    return {...one, image: came.length > from ? await createImageBitmap(new Blob([came.subarray(from)], {type: 'image/jpeg'})) : null};
   };
+  /** The size to ask for: the least that is as large as it is shown; a phone in the hand has enough with the first */
+  const size = () => {
+    const win = node.ownerDocument.defaultView || window, wide = node.clientWidth * (win.devicePixelRatio || 1);
+    const enough = win.innerWidth < 600 ? 0 : SIZES.findIndex(w => wide <= w * 1.15);
+    return enough < 0 ? SIZES.length - 1 : enough;
+  };
+  const use = one => {
+    now?.close();
+    now = one.image;
+    number = one.n;
+    cells = one.cells;
+    quiet = 0;
+  };
+  meters.seen(async () => {
+    const one = await get(0, false, true).catch(() => null);
+    if (!one?.image)
+      return 0;
+    use(one);
+    paint();
+    return one.n & NUMBERS;
+  });
   every(500, node, async () => {
-    if (meters.frozen())
+    if (meters.frozen() || !node.clientWidth)
       return;
     const none = state.now?.s === 'none';
     try {
-      const one = none ? null : await get(number, false);
-      if (one?.image && !meters.frozen()) {
-        now?.close();
-        now = one.image;
-        number = one.n;
-        quiet = 0;
-      } else
+      const one = none ? null : await get(number, false, !!marked);
+      if (one?.image && !meters.frozen())
+        use(one);
+      else
         ++quiet;
       if (!none && tried() && wasNumber !== number) {
         const other = await get(0, true);
@@ -200,7 +262,80 @@ export function screen({cut = false, meters, spot = null}) {
     point(to);
     if (to)
       ring.focus({preventScroll: true});
+  }, marked: () => marked, mark(which) {
+    marked = which;
+    if (!cells && !meters.frozen())
+      number = 0; // (the same picture again, with them)
+    paint();
   }};
+}
+
+/**
+ * Where the picture is at its limit (which: 'high', 'low'), over it: lines across those places, that let the picture be
+ * seen, with an edge. Dark under light, so that they show on any picture; and the two ways lean each to its side, for who
+ * does not tell the colours apart. from: the part of its width before which nothing is drawn.
+ */
+function hatch(canvas, node, {rows, of}, which, from) {
+  const r = Math.min(3, devicePixelRatio || 1), w = node.clientWidth, h = node.clientHeight, x = canvas.getContext('2d');
+  canvas.width = Math.round(w * r);
+  canvas.height = Math.round(h * r);
+  x.setTransform(r, 0, 0, r, 0, 0);
+  const X = c => c / COLUMNS * w, Y = l => (rows[0] + (rows[1] - rows[0]) * l / ROWS) * h, first = Math.ceil(from * COLUMNS);
+  // (1: the brightest, 2: black, 3: the brightest, and what was past it is lost)
+  const cell = (c, l) => c < first || c >= COLUMNS || l < 0 || l >= ROWS ? 0 : of[(l * COLUMNS + c) >> 2] >> (6 - (c & 3) * 2) & 3;
+  const is = which === 'low' ? (c, l) => cell(c, l) === 2 : (c, l) => (cell(c, l) & 1) === 1;
+  const inside = new Path2D(), lost = new Path2D(), edge = new Path2D();
+  for (let l = 0; l < ROWS; ++l)
+    for (let c = first; c < COLUMNS; ++c) {
+      if (!is(c, l))
+        continue;
+      const place = [X(c), Y(l), X(c + 1), Y(l + 1)];
+      inside.rect(place[0], place[1], place[2] - place[0], place[3] - place[1]);
+      if (cell(c, l) === 3)
+        lost.rect(place[0], place[1], place[2] - place[0], place[3] - place[1]);
+      const beside = [[is(c - 1, l), 0, 1, 0, 3], [is(c + 1, l), 2, 1, 2, 3], [is(c, l - 1), 0, 1, 2, 1], [is(c, l + 1), 0, 3, 2, 3]];
+      for (const [there, a, b, d, e] of beside)
+        if (!there) {
+          edge.moveTo(place[a], place[b]);
+          edge.lineTo(place[d], place[e]);
+        }
+    }
+  const ink = which === 'low' ? '#B9C6DC' : INK.light;
+  const draw = path => [['#000000b0', 3], [ink, 1.3]].forEach(([color, width]) => {
+    x.strokeStyle = color;
+    x.lineWidth = width;
+    x.stroke(path);
+  });
+  const across = (place, way) => {
+    const all = new Path2D();
+    for (let at = -h; at < w + h; at += 8) {
+      all.moveTo(way > 0 ? at : at + h, h);
+      all.lineTo(way > 0 ? at + h : at, 0);
+    }
+    x.save();
+    x.clip(place);
+    draw(all);
+    x.restore();
+  };
+  across(inside, which === 'low' ? -1 : 1);
+  across(lost, -1);
+  draw(edge);
+}
+/** Its place, that can be made as large as the screen of this device, where the browser lets a page do that */
+export function stage(view) {
+  // (the window of the meters has a document of its own)
+  const node = el('div', {class: 'stage'}, view.node), is = () => node.ownerDocument.fullscreenElement === node;
+  const name = () => t(is() ? 'screen.small' : 'screen.large');
+  const large = document.fullscreenEnabled && button({name: name(), icon: 'full', bare: true, class: 'round large', run: () =>
+    (is() ? node.ownerDocument.exitFullscreen() : node.requestFullscreen()).catch(() => {})});
+  if (large) {
+    node.append(large);
+    node.addEventListener('fullscreenchange', () => {
+      set(large, {'aria-label': name()});
+      view.paint();
+    });
+  }
+  return node;
 }
 
 const TICKS = [.1, 1, 10, 100, 1000, 4000, 10000];
@@ -257,10 +392,10 @@ export function plane(x, w, h, {least = .05, inMost, outMost, limit = 0, histogr
   return {b, X, Y, nitsX: at => nits(lo + clamp((at - b.l) / (b.r - b.l), 0, 1) * (last - lo)),
     nitsY: at => nits(lo + clamp((b.b - at) / (b.b - b.t), 0, 1) * (top - lo))};
 }
-/** What the scene has at each light, 256 bytes, from what the player measured of the film as it comes; or null */
+/** What the scene has at each light, 256 steps of the scale of the eye, from what was measured of the film as it comes; or null */
 export const behind = now => {
-  const from = now?.state === 'on' && (now.histin || (now.out?.t === 'PQ' ? now.hist : null));
-  return from ? bytes(from) : null;
+  const [from, one] = now?.state !== 'on' ? [] : now.histin ? [now.histin, now.in] : now.out?.t === 'PQ' ? [now.hist, now.out] : [];
+  return from ? columns(bytes(from), one, 256, nits) : null;
 };
 /** What the light of the film became: measured in this scene, and the light that the scene has behind it */
 export function curve(ratio) {
@@ -287,24 +422,17 @@ export function curve(ratio) {
 /** The same in words, under it */
 export const curveWords = now => now?.state !== 'on' ? '' : now.tvmaps ? t('curve.tv') : now.curve?.length > 1 ? t('curve.scene') : t('curve.same');
 
-function scale(now, lists) {
-  // (up to where there is something, and to the last figure of the scale)
-  const last = Math.max(...lists.map(l => l.reduce((most, v, i) => v ? i : most, 0) / l.length), 0);
-  const marks = (now.marks || []).filter(m => m[0] <= Math.max(last, .78) + .01);
-  return {marks, top: Math.min(1, Math.max(last, marks.at(-1)?.[0] || 1) + .025)};
+/** The marks of the scale that are in sight, and how far up it goes: as all the drawings (Reach) */
+function scale(now) {
+  const top = now.reach && now.out?.t !== 'SDR' ? lights(now.out).at(now.reach) : 1;
+  return {marks: (now.marks || []).filter(m => m[0] <= top + .01), top: Math.min(1, top + .02)};
 }
-const unit = now => now?.out?.t === 'SDR' ? '%' : 'nits';
-
 /** The one that is chosen: wave, hist or chart */
 export function graph(which, byColour, ratio) {
   let now = null, data = null;
   const wave = (x, w, h) => {
     const b = {l: 46, r: w - 12, t: 14, b: h - 14}, planes = byColour() ? 3 : 1, across = (b.r - b.l) / planes;
-    const levels = new Uint8Array(64);
-    for (let i = 0; i < planes * 8192; ++i)
-      if (i % 2 ? data[i >> 1] & 15 : data[i >> 1] >> 4)
-        levels[i % 64] = 1;
-    const {marks, top} = scale(now, [levels]), Y = p => b.b - p / top * (b.b - b.t);
+    const {marks, top} = scale(now), Y = p => b.b - p / top * (b.b - b.t);
     axis(x, b, marks, Y);
     const picture = new Plate(planes * 128, 64), p = picture.x.createImageData(planes * 128, 64);
     const tint = planes === 1 ? [[247, 246, 242]] : [[255, 118, 104], [122, 232, 142], [120, 168, 255]];
@@ -336,7 +464,7 @@ export function graph(which, byColour, ratio) {
   const limit = (x, b, Y) => now.top && Y(now.top) > b.t && line(x, [[b.l, Y(now.top)], [b.r, Y(now.top)]], '#FFDEB3a0', 1, [3, 5]);
   const hist = (x, w, h) => {
     const b = {l: 16, r: w - 16, t: 14, b: h - 32}, from = now.histin && now.in?.t === now.out?.t ? bytes(now.histin) : null;
-    const {marks, top} = scale(now, from ? [data, from] : [data]), X = p => b.l + p / top * (b.r - b.l), bars = w < 500 ? 64 : 128;
+    const {marks, top} = scale(now), X = p => b.l + p / top * (b.r - b.l), bars = w < 500 ? 64 : 128;
     x.textAlign = 'center';
     x.fillStyle = INK.ash;
     for (const [p, text] of marks) {
@@ -377,6 +505,10 @@ export function graph(which, byColour, ratio) {
     x.textAlign = 'left';
     for (const [name, points, ink, dash, at] of GAMUTS) {
       line(x, [...points, points[0]].map(p => [X(p[0]), Y(p[1])]), ink, 1.6, dash);
+      // (its name over the lines that go by it)
+      x.strokeStyle = '#0e0f12';
+      x.lineWidth = 4;
+      x.strokeText(name, X(at[0]), Y(at[1]));
       x.fillStyle = ink;
       x.fillText(name, X(at[0]), Y(at[1]));
     }
@@ -390,12 +522,12 @@ export function graph(which, byColour, ratio) {
     if (data)
       ({wave, hist, chart})[which()](x, w, h);
   });
-  return {node: place.node, wants: () => ({hist: 1, chart: 4, wave: byColour() ? 8 : 2})[which()], show(next) {
+  return {node: place.node, wants: () => place.node.clientWidth ? {hist: 1, chart: 4, wave: byColour() ? 8 : 2}[which()] : 0, show(next) {
     const text = next.state === 'on' && next[which() === 'wave' && byColour() ? 'rgb' : which()];
     now = next;
     data = text ? bytes(text) : null;
     place.tell(next.out?.peak === undefined ? t('meters')
-      : `${t('meters')}. ${figures(next).slice(0, 3).map(f => `${f[2]}: ${f[0]} ${f[1]}`).join(', ')}`);
+      : `${t('meters')}. ${figures(next).slice(0, 3).map(f => `${f.name}: ${told(f)}`).join(', ')}`);
     place.paint();
   }};
 }
@@ -423,26 +555,70 @@ function colour(x, y) {
   return rgb.map(v => Math.round(255 * (v / most) ** (1 / 2.2))).join();
 }
 
-/** [figure, unit, what it is], the first three for everybody */
+/**
+ * {id, name, at: [figure, unit] on the screen, was: the same in the film, where it was measured}, the first three for
+ * everybody. A TV that fits the film by itself has not said what it shows: what goes to it is the film.
+ */
 function figures(now, all = false) {
-  const o = now.out, u = unit(now);
-  const some3 = [[some(o.peak), u, t('stat.peak')], [some(o.avg), u, t('stat.avg')], [some(o.high ?? 0), '%', t('stat.limit')]];
-  return !all ? some3 : [...some3, [some(o.p99), u, t('stat.p99')], [some(o.low ?? 0), '%', t('stat.low')], [num(now.lost || 0), '', t('stat.late')],
-    [num(now.gpu || 0, 2), 'ms', t('stat.cost')], [o.t, '', t('stat.signal')], [o.c, '', t('stat.colours')]];
+  const {out: o, in: film} = now, unit = one => one.t === 'SDR' ? '%' : 'nits';
+  const before = id => film?.[id] >= 0 && !now.tvmaps ? [some(film[id]), unit(film)] : null;
+  const pair = (id, name) => ({id, name: t(name), at: [some(o[id]), unit(o)], was: before(id)});
+  const share = (id, name) => !now.tvmaps && {id, name: t(name), at: now.pending ? ['…', ''] : [num(o[id] ?? 0, 1), '%']};
+  const some3 = [pair('peak', 'stat.peak'), pair('avg', 'stat.avg'), share('high', 'stat.limit'), o.lost !== undefined && share('lost', 'stat.lost')];
+  return [...some3, ...all ? [pair('p99', 'stat.p99'), share('low', 'stat.low'), {name: t('stat.late'), at: [num(now.lost || 0), '']},
+    {name: t('stat.cost'), at: [num(now.gpu || 0, 2), 'ms']}, {name: t('stat.signal'), at: [o.t, '']}, {name: t('stat.colours'), at: [o.c, '']}] : []]
+    .filter(Boolean);
 }
-export function stats(all) {
-  const node = el('dl', {class: 'stats num'});
-  return {node, show(now) {
+const told = f => [f.was && `${f.was.join(' ')} → `, f.at.join(' ')].filter(Boolean).join('').trim();
+/** all(): whether every figure is shown; view: the small picture, over which the ones of a limit show where they are */
+export function stats(all, view) {
+  const node = el('dl', {class: 'stats num'}), says = el('p', {class: 'cap', role: 'status', hidden: true});
+  const whole = el('div', {class: 'figures'}, node, says);
+  let now = null;
+  const words = () => {
+    const which = view?.marked(), on = now?.state === 'on', where = on && which && !now.tvmaps && !now.pending;
+    const text = !on || !view || !(which || now.tvmaps) ? '' : now.tvmaps ? t('limit.tv') : now.pending ? t('limit.bars')
+      : which === 'low' ? t('limit.low') : t('limit.high') + (now.out?.lost > 0 ? ` ${t('limit.lost')}` : '');
+    hide(says, !text);
+    set(says, {text});
+    set(says, {class: where ? `cap ${which}` : 'cap'});
+    for (const one of node.querySelectorAll('button'))
+      set(one, {'aria-pressed': String(one.dataset.id === which)});
+  };
+  const press = id => {
+    view.mark(view.marked() === id ? null : id);
+    words();
+  };
+  const figure = f => {
+    // (which is which goes before each one, for who listens)
+    const inside = [f.was && el('span', {class: 'sr', text: `${t('light.film')}:`}), el('span', {class: 'was'}), ' ',
+      el('span', {class: 'to', 'aria-hidden': 'true', text: '→'}), ' ', f.was && el('span', {class: 'sr', text: `${t('light.shown')}:`}),
+      el('span', {class: 'at-now'}), ' ', el('small')].filter(Boolean);
+    const goes = view && ['high', 'low'].includes(f.id);
+    return el('div', {class: f.was ? 'goes' : null}, el('dt', {text: f.name}), el('dd', {}, ...goes ? [el('button', {type: 'button', class: 'at',
+      'data-id': f.id, 'aria-pressed': 'false', on: {click: () => press(f.id)}}, ...inside, el('span', {class: 'sr', text: t('limit.where')}))]
+      : inside));
+  };
+  return {node: whole, show(next) {
+    now = next;
     const list = now.state === 'on' && now.out?.peak !== undefined ? figures(now, all()) : [];
-    fill(node, list.map(f => f[2]), () => list.map(f => el('div', {}, el('dt', {text: f[2]}), el('dd', {}, el('span'), ' ', el('small')))));
-    list.forEach(([figure, u], i) => {
-      const [, dd] = node.children[i].children;
-      set(dd.firstChild, {text: figure});
-      set(dd.lastChild, {text: u});
+    // (a limit that is not known now is not left on over the picture)
+    if (now.state === 'on' && now.tvmaps && view?.marked())
+      view.mark(null);
+    fill(node, list.map(f => [f.name, !!f.was, f.was?.[1] === f.at[1]]), () => list.map(figure));
+    list.forEach((f, i) => {
+      const [was, to, at, unit] = [...node.children[i].querySelectorAll('.was, .to, .at-now, small')];
+      hide(was, !f.was);
+      hide(to, !f.was);
+      set(was, {text: f.was ? f.was[1] === f.at[1] ? f.was[0] : f.was.join(' ') : ''});
+      set(at, {text: f.at[0]});
+      set(unit, {text: f.at[1]});
     });
+    words();
   }};
 }
 
+const BEFORE = 46, AFTER = 12; // at its left, for the lights, and at its right
 /** The light of the film from its start to its end, as far as somebody saw it; and the pictures that came late */
 export function past(ratio, seek) {
   const seen = new Map(), says = el('p', {class: 'small num past-says'});
@@ -456,22 +632,31 @@ export function past(ratio, seek) {
   const graph = drawing(t('past'), ratio, (x, w, h) => {
     if (!length)
       return;
-    const b = {l: 10, r: w - 10, t: 10, b: h - 12}, X = s => b.l + s / length * (b.r - b.l);
+    const b = {l: BEFORE, r: w - AFTER, t: 14, b: h - 14}, X = s => b.l + s / length * (b.r - b.l);
     const Y = v => b.b - (pq(v) / pq(4000)) ** 1.7 * (b.b - b.t);
+    x.textAlign = 'right';
+    x.fillStyle = INK.ash;
+    for (const n of h < 110 ? [100, 1000] : [10, 100, 1000]) {
+      line(x, [[b.l, Y(n)], [b.r, Y(n)]], INK.grid, 1);
+      x.fillText(some(n), b.l - 8, Y(n) + 5);
+    }
     for (const [start] of state.marks || [])
       line(x, [[X(start), b.t], [X(start), b.b]], '#ffffff22', 1);
     line(x, [[b.l, b.b], [b.r, b.b]], '#ffffff24', 2);
-    const columns = new Map();
-    for (const [s, peak, avg, , , late] of seen.values()) {
-      const c = Math.floor(X(s)), one = columns.get(c) || [0, 0, 0];
-      columns.set(c, [Math.max(one[0], peak), Math.max(one[1], avg), one[2] + late]);
+    const there = new Map();
+    for (const [s, peak, avg, film, , late] of seen.values()) {
+      const c = Math.floor(X(s)), one = there.get(c) || [0, 0, 0, 0];
+      there.set(c, [Math.max(one[0], peak), Math.max(one[1], avg), Math.max(one[2], film), one[3] + late]);
     }
-    const thick = Math.max(1, (b.r - b.l) / length);
-    for (const [c, [peak, avg, late]] of columns) {
-      x.fillStyle = '#F7F6F2b8';
-      x.fillRect(c, Y(peak), thick, b.b - Y(peak));
-      x.fillStyle = INK.light;
-      x.fillRect(c, Y(avg), thick, b.b - Y(avg));
+    // (each one as wide as from it to the next; and what the film has over what the screen shows of it is behind)
+    const all = [...seen.keys()].sort((a, c) => a - c), steps = all.slice(1).map((s, i) => s - all[i]).sort((a, c) => a - c);
+    const thick = Math.ceil((b.r - b.l) / length * (steps[steps.length >> 1] || 1));
+    for (const [c, [peak, avg, film, late]] of there) {
+      for (const [light, ink] of [[film, '#8E99AD'], [peak, '#F7F6F2'], [avg, INK.light]])
+        if (light > 0) {
+          x.fillStyle = ink;
+          x.fillRect(c, Y(light), thick, b.b - Y(light));
+        }
       if (late > 0)
         x.fillRect(c - 1, b.b + 4, 3, 6);
     }
@@ -482,7 +667,7 @@ export function past(ratio, seek) {
   });
   const when = e => {
     const r = graph.node.getBoundingClientRect();
-    return Math.round(clamp((e.clientX - r.left - 10) / (r.width - 20), 0, 1) * length);
+    return Math.round(clamp((e.clientX - r.left - BEFORE) / (r.width - BEFORE - AFTER), 0, 1) * length);
   };
   graph.node.addEventListener('pointermove', e => {
     if (e.pointerType !== 'mouse' || !length)
@@ -498,6 +683,8 @@ export function past(ratio, seek) {
   if (seek)
     graph.node.addEventListener('click', e => length && seek(when(e)));
   every(2000, graph.node, async () => {
+    if (!graph.node.clientWidth)
+      return;
     // (another film: nothing of the one before is of it)
     const mine = `${state.now?.title} ${state.now?.d}`;
     if (mine !== film) {
@@ -526,7 +713,7 @@ export function past(ratio, seek) {
 
 /** The drawings in a window of their own, for another screen: the same connection and the same figures */
 export function apart(title, draw) {
-  const other = open('', 'hades-meters', 'popup,width=760,height=520');
+  const other = open('', 'hades-meters', 'popup,width=1180,height=720');
   if (!other)
     return null;
   const doc = other.document;
