@@ -940,6 +940,18 @@ int main()
     return 1;
   }
   std::printf("while open: %d GL objects, %zu bytes\n", CEngine::LiveObjects(), CEngine::ReservedBytes());
+  {
+    // (3.0) one program for each frame that asks: the three in one frame held a picture of the film up
+    bool one = true;
+    for (int i = 0; i < 3; ++i)
+    {
+      const int before = CEngine::LiveObjects();
+      one = !e.Ready() && CEngine::LiveObjects() == before + 1 && one;
+    }
+    const int all = CEngine::LiveObjects();
+    e.Ready();
+    expect(one && CEngine::LiveObjects() == all, "the programs: one a frame, three of them");
+  }
   bool ready = false;
   for (int i = 0; i < 20000 && !ready; ++i)
   {

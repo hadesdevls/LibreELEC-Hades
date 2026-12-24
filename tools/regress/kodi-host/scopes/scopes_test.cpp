@@ -969,6 +969,81 @@ static void TheCadence()
     expect(passes == 10, "from afar in pause: one a second, as before");
   }
   {
+    // (3.0) ... and the film on the screen goes first, on a GPU that has no time for both: the second frame that comes
+    // late right after a pass is the last one that somebody afar costs, and the first one if they look again
+    const auto look = [&](Cadence& c, int64_t& t, bool seek)
+    {
+      // passes, each with the frame after it late; how many before it stops, in 100 of them
+      for (int late = 1; late <= 100; ++late)
+      {
+        for (int f = 0; f < 600; ++f)
+          if (c.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000) == Cadence::Skip::NONE)
+            break;
+        c.Frame(t += static_cast<int64_t>(period * 2.5), period, false, false, true, 480000);
+        if (seek)
+        {
+          const bool stopped = c.Stopped();
+          if (c.Cut(false, true) != stopped)
+            return -1;
+        }
+        if (c.Stopped())
+          return late;
+      }
+      return 0;
+    };
+    Cadence c;
+    int64_t t = 0;
+    expect(look(c, t, false) == 2 && c.StoppedNow(), "from afar: stopped at the second late frame after a pass");
+    expect(c.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000) == Cadence::Skip::STOPPED &&
+               !c.StoppedNow(),
+           "... it stays so, and only that frame is the one that stopped it");
+    Cadence again;
+    again.Wary();
+    t = 0;
+    expect(look(again, t, false) == 1, "looked at again in the same video: at the first one");
+    again.Cut(true, false);
+    expect(!again.Stopped() && look(again, t, false) == 2, "another video begins anew");
+    Cadence rare;
+    t = 0;
+    for (int i = 0; i < 20; ++i)
+    {
+      while (rare.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000) != Cadence::Skip::NONE)
+        ;
+      rare.Frame(t += static_cast<int64_t>(period * 2.5), period, false, false, true, 480000);
+      for (const int64_t end = t + Cadence::CLEAN_US + 1000000; t < end;)
+        rare.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000);
+    }
+    expect(!rare.Stopped(), "one now and then, of something else: not stopped");
+    Cadence seeks;
+    t = 0;
+    expect(look(seeks, t, true) == 0 && look(seeks, t, false) == 2,
+           "a frame late because of a seek is not a pass's: none of a hundred stops it, nor counts for the next one");
+    Cadence before;
+    t = 0;
+    int stopped = 0;
+    for (int i = 0; i < 50; ++i)
+    {
+      while (before.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000) != Cadence::Skip::NONE &&
+             !before.Stopped())
+        ;
+      before.Cut(false, false);
+      before.Frame(t += 700000, period, false, false, true, 480000);
+      stopped += before.Stopped();
+    }
+    expect(stopped == 0 && before.Lates() == 0, "... nor one whose seek is known before it is told");
+    Cadence dialog;
+    t = 0;
+    int lates = 0;
+    while (!dialog.Stopped() && lates < 100)
+    {
+      while (dialog.Frame(t += static_cast<int64_t>(period), period, false, false, true) != Cadence::Skip::NONE)
+        ;
+      dialog.Frame(t += static_cast<int64_t>(period * 2.5), period, false, false, true);
+      ++lates;
+    }
+    expect(lates == 7, "the dialog, that somebody opened over the film, makes its passes lighter first, as before");
+  }
+  {
     Cadence c;
     expect(c.Frame(0, 16667, false, true, true) == Cadence::Skip::BUSY, "busy: no pass");
     expect(c.Frame(16667, 16667, false, false, false) == Cadence::Skip::NOT_READY, "not ready: no pass");

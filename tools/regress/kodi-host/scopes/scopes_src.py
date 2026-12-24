@@ -371,7 +371,7 @@ need(0 <= tap.find('const bool ownPlane = renderer.VideoBypassesFramebuffer();')
      'return the costs of old GPU passes without publishing a picture from a lost plane')
 need('s.Unavailable(State::NO_COMPUTE, s.why);' in tap and
      's.Unavailable(State::NO_COMPUTE, s.why);' in body(SERVICE, 'bool Decide(Service& s)') and
-     'if (skip == Cadence::Skip::STOPPED)\n    s.Unavailable(State::STOPPED, "");' in SERVICE,
+     'if (skip == Cadence::Skip::STOPPED)\n  {\n    s.Unavailable(State::STOPPED, "");' in SERVICE,
      'both compute failures and a cost stop invalidate older passes')
 
 # ---- the profiles in a file
@@ -487,9 +487,15 @@ need(re.search(r'\{\n  if \(!IsActive\(\)\)\n    return false;\n  Service& s = G
      '  return Decide(s);' in needs, 'NeedsPicture(): nothing while it is closed; else what the cadence says')
 decides = body(SERVICE, 'bool Decide(Service& s)')
 need(re.search(r's\.cadence\.Frame\(now, PeriodUs\(\), Paused\(\), s\.engine->Busy\(\), s\.engine->Ready\(\),\s+'
-               r's\.drawer\.m_for == AFAR \? AFAR_EVERY_US : 0\);', decides) is not None and
+               r'afar \? AFAR_EVERY_US : 0\);', decides) is not None and
+     '  const bool afar = s.drawer.m_for == AFAR;\n  if (afar && s.stoppedIn == VideoNow())\n    s.cadence.Wary();\n'
+     in decides and '    if (afar && s.cadence.StoppedNow())\n      s.stoppedIn = VideoNow();\n' in decides and
      'AFAR_EVERY_US)\n    return false;' not in decides,
-     'every frame told to the cadence, whoever looks: one that is not is taken for a late one')
+     'every frame told to the cadence, whoever looks: one that is not is taken for a late one; the video where it was '
+     'stopped for somebody afar remembered')
+need(re.search(r'if \(video != videoNumber \|\| boundary != discardedThrough\)\n    \{\n'
+               r'      if \(cadence\.Cut\(video != videoNumber, decided\)\)\n        stoppedIn\.reset\(\);\n', SERVICE) is not None,
+     'a seek and another video told to the cadence')
 aside = body(SERVICE, 'bool TapAside(')
 need(re.search(r'\)\n\{\n  if \(!IsActive\(\)\)\n    return false;\n  Service& s = Get\(\);\n'
                r'  if \(!s\.open \|\| !s\.engine \|\| s\.failed\)\n    return false;\n', aside) is not None,
