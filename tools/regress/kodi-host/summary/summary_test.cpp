@@ -125,6 +125,29 @@ int main()
          "one whole TrueHD burst in either family, E-AC-3 and DTS");
   }
 
+  {
+    namespace T = KODI::UTILS::AUDIO_TIME;
+    Need(T::RelativeSeek(30000, 60000, true, 60, 60, 10) == 36000 &&
+             T::RelativeSeek(30000, 60000, true, 60, -60, -10) == 24000 &&
+             T::RelativeSeek(30000, 60000, true, 60, 10, 1) == 30600,
+         "music: the default skips on a one-minute track use percentage points");
+    Need(T::RelativeSeek(60000, 120000, true, 60, 60, 10) == 72000 &&
+             T::RelativeSeek(60000, 120001, true, 60, 60, 10) == 120000 &&
+             T::RelativeSeek(60000, 120001, false, 60, 60, 10) == 72000 &&
+             T::RelativeSeek(30000, 60000, true, 20, 10, 1) == 40000,
+         "music: use seconds only above twice the configured large step");
+    Need(T::RelativeSeek(660, 60000, false, 60, 10, 1) == 1260 &&
+             T::RelativeSeek(780, 60000, false, 60, -10, -1) == 180 &&
+             T::RelativeSeek(5999999, 11999999, false, 6000, -6000, -10) == 4799999,
+         "music: truncate the final target once, including backward fractional skips");
+    constexpr int64_t end = std::numeric_limits<int64_t>::max();
+    Need(T::RelativeSeek(end - 1, end, true, 60, 10, 1) == end &&
+             T::RelativeSeek(end, end, false, 60, -60, -100) == 0 &&
+             T::RelativeSeek(0, end, false, 60, 60, 100) == end &&
+             T::RelativeSeek(1234, 0, true, 60, 60, 10) == 0,
+         "music: stop at track bounds without overflowing or inventing a duration");
+  }
+
   // ---- the keys
   {
     std::set<std::string> keys;

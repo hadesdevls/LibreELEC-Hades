@@ -201,10 +201,16 @@ need(0 < direct.find('AudioTime::TrackPosition(time - si->m_startOffset,') <
      'CUE: only publish the current track and keep the decoder in file time')
 relative = body(music, 'void PAPlayer::Seek(bool')
 need(0 < relative.find('std::unique_lock lock(m_streamsLock);') <
-     relative.find('m_playerGUIData.m_totalTime') < relative.find('seek += m_playerGUIData.m_time;') <
-     relative.find('GetPercentage() + percent') and
+     relative.find('SeekTime(AudioTime::RelativeSeek(m_playerGUIData.m_time, m_playerGUIData.m_totalTime,') <
+     relative.find('settings->m_musicUseTimeSeeking,') <
+     relative.find('settings->m_musicTimeSeekForwardBig, seconds, percent)') and
      'AudioTime::TrackPosition(iTime, m_playerGUIData.m_totalTime)' in body(music, 'void PAPlayer::SeekTime('),
      'music: a relative jump reads the position and duration of the same track')
+need('if (bLargeStep)' in relative and all(
+     f'{variable} = bPlus ? settings->m_music{kind}SeekForward{suffix} : '
+     f'settings->m_music{kind}SeekBackward{suffix};' in relative
+     for variable, kind in (('seconds', 'Time'), ('percent', 'Percent')) for suffix in ('Big', '')),
+     'music: retain separate small and large steps in both directions')
 need('std::atomic<int> m_cacheLevel{0};' in music_h and
      'std::atomic<bool> m_canSeek{false};' in music_h and
      'memset(&m_playerGUIData' not in music and
