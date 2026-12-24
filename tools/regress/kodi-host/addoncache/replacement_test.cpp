@@ -19,6 +19,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <ranges>
 #include <set>
 #include <string>
 #include <thread>
@@ -57,7 +59,8 @@ enum class OnlyEnabled
 enum class AddonType
 {
   UNKNOWN,
-  SKIN
+  SKIN,
+  REPOSITORY
 };
 struct UI
 {
@@ -92,6 +95,7 @@ struct Info
     return type == AddonType::UNKNOWN || id.starts_with("skin.");
   }
   AddonType MainType() const { return AddonType::SKIN; }
+  bool HasMainType(AddonType) const { return false; }
   bool IsBinary() const { return busy; }
   bool IsInUse() const { return busy || ui.selected == id; }
   void OnPostInstall(bool, bool)
@@ -116,6 +120,8 @@ struct CAddonBuilder
 };
 namespace ADDON
 {
+using IAddon = Info;
+using CRepository = Info;
 void OnPreUnInstall(const AddonPtr&)
 {
 }
@@ -270,18 +276,34 @@ struct CAddonMgr
   CAddonMgr(Database& d, Store& s) : m_database(&d), store(s) {}
   mutable recursive_mutex m_critSection;
   AddonInfoMap m_installedAddons;
-  AddonInfoMap m_changing;
+  struct Change
+  {
+    AddonInfoPtr previous;
+    bool loaded{false};
+    bool inserted{false};
+    bool disabled{false};
+  };
+  map<string, Change, less<>> m_changing;
   uint64_t m_latestScan{0};
   uint64_t m_publishedScan{0};
   std::map<std::string, uint64_t, std::less<>> m_changedThrough;
   void FinishChange(const std::string& id);
   void CancelAddonChange(const std::string& id, bool restored);
+  void RejectAddon(const std::string& id);
+  void FinishAddonChange(const std::string& id);
   map<string, AddonDisabledReason, less<>> m_disabled;
   Names m_systemAddons, m_optionalSystemAddons;
   Events m_unloadEvents, m_events;
   void OnPostUnInstall(const string&);
   void RemoveAllUpdateRulesFromList(const string& id) { m_database->rules.erase(id); }
   bool IsAddonDisabled(const string&) const;
+  optional<AddonDisabledReason> GetDisabledReason(const string&) const;
+  bool DisableAddon(const string& id, AddonDisabledReason reason)
+  {
+    m_database->disabled[id] = m_disabled[id] = reason;
+    return true;
+  }
+  bool UpdateDisabledReason(const string& id, AddonDisabledReason reason) { return DisableAddon(id, reason); }
   bool IsAddonDisabledExcept(const string& id, AddonDisabledReason) const
   {
     return IsAddonDisabled(id);
@@ -304,13 +326,7 @@ struct CAddonMgr
   bool GetAddon(const string&, AddonPtr&, OnlyEnabled) const;
   AddonInfoPtr GetAddonInfo(const string&, AddonType = AddonType::UNKNOWN) const;
   bool FindAddon(const string&, const string&, const CAddonVersion&);
-  struct PendingLoad
-  {
-    AddonPtr addon;
-    bool inserted{false};
-    bool disabled{false};
-  };
-  bool RegisterAddon(const string&, const string&, const CAddonVersion&, PendingLoad*);
+  bool RegisterAddon(const string&, const string&, const CAddonVersion&, AddonPtr*);
   bool FindAddons();
   bool UnloadAddon(const string&);
   bool LoadAddon(const string&, const string&, const CAddonVersion&, AddonPtr* = nullptr);
@@ -405,24 +421,31 @@ bool UnpackArchive(const string&, const string&)
   return !io.incomplete;
 }
 
+constexpr const char *STAGED = ".new", *PREVIOUS = ".old";
 #include <FilesystemInstaller.h>
 #include <folders.inc>
+
+// What it writes, and what the next start does with it, is in install_test.cpp
+class CAddonInstallJournal
+{
+public:
+  struct Entry
+  {
+    string id, name;
+    bool isInstalled;
+  };
+  bool Write(const vector<Entry>&, const auto&) { return true; }
+  bool Remove() { return true; }
+};
 
 struct CAddonInstallJob
 {
   AddonPtr m_addon, loaded;
-  string installFrom = "local";
-  int m_repo = 0;
-  bool dependencies = true;
   bool canceled = false;
-  bool ShouldCancel(unsigned int, unsigned int) const { return canceled; }
   explicit CAddonInstallJob(Info wanted) : m_addon(make_shared<Info>(wanted))
   {
     io.package = wanted;
   }
-  bool InstallDependencies(int) { return dependencies; }
-  void SetProgress(int) {}
-  void ReportInstallError(const string&, const string&) {}
   bool DoWork();
 };
 
@@ -432,6 +455,15 @@ struct CAddonUnInstallJob
   bool DoWork();
 };
 #include <replacement.inc>
+
+bool CAddonInstallJob::DoWork()
+{
+  ADDON::CAddonInstallTransaction transaction;
+  if (!transaction.AddBefore(m_addon, nullptr, "local") || canceled || !transaction.Apply({}))
+    return false;
+  loaded = transaction.GetItems().front().addon;
+  return true;
+}
 
 const string A = "skin.local", B = "service.local", C = "other.local";
 int ver(const AddonPtr& a)
@@ -601,6 +633,7 @@ void additional()
     g2.ready.wait();
     s.store.put({A, 2, 2});
     assert(m.LoadAddon(A, "repository.local", {2}));
+    m.FinishAddonChange(A);
     g1.release.count_down();
     first.join();
     bool ok = ver(m.GetAddonInfo(A)) == 2;
@@ -618,6 +651,7 @@ void additional()
     bool a = m.UnloadAddon(A), b = m.UnloadAddon(A), other = m.UnloadAddon(B);
     s.store.put({B, 2, 2});
     assert(m.LoadAddon(B, "second", {2}));
+    m.FinishAddonChange(B);
     assert(m.FindAddons());
     check("only competing changes to the same ID rejected",
           a && !b && other && !m.GetAddonInfo(A) && ver(m.GetAddonInfo(B)) == 2);
@@ -684,8 +718,8 @@ void rollback()
     io.fail = {2, 3};
     check("old files survive a failed restore",
           !job.DoWork() && !s.store.disk.contains(A) && !s.mgr.GetAddonInfo(A) && !ui.loaded &&
-              io.staged.size() == 1 && io.staged.contains("temp/2") &&
-              io.staged.at("temp/2").variant == 1);
+              io.staged.size() == 2 && io.staged.contains("temp/1.old") &&
+              io.staged.at("temp/1.old").variant == 1 && io.staged.contains("temp/1.new"));
   }
   {
     Case s(false);
@@ -706,26 +740,18 @@ void rollback()
   {
     Case s(false);
     CAddonInstallJob job({A, 2, 2});
-    job.dependencies = false;
-    check("failed dependency leaves running skin alone", !job.DoWork() && ui.open &&
-                                                             !s.mgr.m_unloadEvents.unload &&
-                                                             !io.moves && io.staged.empty());
-  }
-  {
-    Case s(false);
-    CAddonInstallJob job({A, 2, 2});
     io.keepBackup = true;
     check("cleanup error keeps the accepted version",
           job.DoWork() && ver(s.mgr.GetAddonInfo(A)) == 2 && s.store.disk.contains(A) &&
               s.store.disk.at(A).variant == 2 && io.staged.size() == 1 &&
-              io.staged.contains("temp/2") && io.staged.at("temp/2").variant == 1);
+              io.staged.contains("temp/1.old") && io.staged.at("temp/1.old").variant == 1);
   }
   {
     Case s(false);
     CAddonInstallJob job({A, 2, 2});
-    io.staged.emplace("temp/1", Info{B, 4, 4});
+    io.staged.emplace("temp/1.new", Info{B, 4, 4});
     check("existing temporary folder is never ours",
-          !job.DoWork() && io.staged.contains("temp/1") && io.staged.at("temp/1").id == B &&
+          !job.DoWork() && io.staged.contains("temp/1.new") && io.staged.at("temp/1.new").id == B &&
               ui.open && !s.mgr.m_unloadEvents.unload);
   }
 }

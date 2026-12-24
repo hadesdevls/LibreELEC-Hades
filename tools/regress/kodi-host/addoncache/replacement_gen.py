@@ -2,9 +2,11 @@
 # Copyright (C) 2026 LibreELEC Hades
 """Extract the update path, without package downloads or user interface code.
 
-With 'clients' as a third argument, the cache of the game clients and the list it is filled from."""
+With 'clients' as a third argument, the cache of the game clients and the list it is filled from.
+With 'install', the installation of an add-on with all that it needs, for install_test.cpp."""
 
 from pathlib import Path
+import re
 import sys
 
 
@@ -13,6 +15,26 @@ def method(text, signature):
         raise ValueError(signature)
     start = text.index(signature)
     return text[start:text.index('\n}', start) + 2]
+
+
+REPLACEMENT = (
+    'bool CAddonMgr::GetAddon(const std::string& str,\n',
+    'bool CAddonMgr::GetAddon(const std::string& str, AddonPtr& addon, OnlyEnabled onlyEnabled)',
+    'bool CAddonMgr::IsAddonDisabled(const std::string& ID) const',
+    'bool CAddonMgr::GetAddonsInternal(',
+    'bool CAddonMgr::IsAddonInstalled(const std::string& ID) const',
+    'AddonInfoPtr CAddonMgr::GetAddonInfo(',
+    'bool CAddonMgr::FindAddon(',
+    'bool CAddonMgr::RegisterAddon(',
+    'bool CAddonMgr::FindAddons()',
+    'void CAddonMgr::FinishChange(',
+    'void CAddonMgr::CancelAddonChange(',
+    'void CAddonMgr::RejectAddon(',
+    'void CAddonMgr::FinishAddonChange(',
+    'std::optional<AddonDisabledReason> CAddonMgr::GetDisabledReason(',
+    'bool CAddonMgr::UnloadAddon(',
+    'void CAddonMgr::OnPostUnInstall(',
+    'bool CAddonMgr::LoadAddon(')
 
 
 def clients(tree, output):
@@ -33,30 +55,17 @@ def main(tree, output):
     installer = (base / 'AddonInstaller.cpp').read_text(encoding='utf-8')
     folders = (base / 'FilesystemInstaller.cpp').read_text(encoding='utf-8')
     with (output / 'folders.inc').open('w', encoding='utf-8') as out:
-        out.write(folders[folders.index('CFilesystemInstaller::CFilesystemInstaller()'):])
+        # What the next start does with these folders is in install_test.cpp
+        start, undo = folders.index('CFilesystemInstaller::CFilesystemInstaller()'), folders.index('bool CFilesystemInstaller::Undo(')
+        out.write(folders[start:undo] + folders[folders.index('bool CFilesystemInstaller::UnInstallFromFilesystem('):])
     with (output / 'replacement.inc').open('w', encoding='utf-8') as out:
-        for signature in (
-                'bool CAddonMgr::GetAddon(const std::string& str,\n',
-                'bool CAddonMgr::GetAddon(const std::string& str, AddonPtr& addon, OnlyEnabled onlyEnabled)',
-                'bool CAddonMgr::IsAddonDisabled(const std::string& ID) const',
-                'bool CAddonMgr::GetAddonsInternal(',
-                'bool CAddonMgr::IsAddonInstalled(const std::string& ID) const',
-                'AddonInfoPtr CAddonMgr::GetAddonInfo(',
-                'bool CAddonMgr::FindAddon(',
-                'bool CAddonMgr::RegisterAddon(',
-                'bool CAddonMgr::FindAddons()',
-                'void CAddonMgr::FinishChange(',
-                'void CAddonMgr::CancelAddonChange(',
-                'bool CAddonMgr::UnloadAddon(',
-                'void CAddonMgr::OnPostUnInstall(',
-                'bool CAddonMgr::LoadAddon('):
+        for signature in REPLACEMENT:
             print(method(manager, signature), file=out)
-        body = method(installer, 'bool CAddonInstallJob::DoWork()')
-        start = body.index('  if (!InstallDependencies(m_repo))')
-        end = body.index('  CServiceBroker::GetResourcesComponent().GetLocalizeStrings().LoadAddonStrings(', start)
-        out.write('bool CAddonInstallJob::DoWork()\n{\n')
-        out.write(body[start:end])
-        out.write('  loaded = m_addon;\n  return true;\n}\n')
+        # Its namespace, without the declarations: the test has its own add-on in place of IAddon
+        transaction = (base / 'AddonInstallTransaction.h').read_text(encoding='utf-8')
+        out.write('namespace ADDON\n{\n' + transaction[transaction.index('class CAddonInstallTransaction\n{'):])
+        transaction = (base / 'AddonInstallTransaction.cpp').read_text(encoding='utf-8')
+        out.write(transaction[transaction.index('namespace ADDON\n'):])
         # Leave profile data, favorites, repositories and UI notifications to Kodi.
         body = method(installer, 'bool CAddonUnInstallJob::DoWork()')
         start = body.index('  CServiceBroker::GetAddonMgr().OnPostUnInstall(')
@@ -65,5 +74,54 @@ def main(tree, output):
         out.write('  return true;\n}\n')
 
 
+def install(tree, output):
+    """The installer with real folders: headers for install_world.h, and the functions of the job and the manager"""
+    base = tree / 'xbmc/addons'
+    own = ('AddonDependencies', 'AddonInstallTransaction', 'AddonInstallJournal', 'FilesystemInstaller')
+    includes = set()
+    for name in own:
+        for kind in ('.h', '.cpp'):
+            includes |= set(re.findall(r'^#include "(.+)"$', (base / (name + kind)).read_text(encoding='utf-8'), re.M))
+    for name in includes:
+        path = output / 'stubs' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        real = base / Path(name).name
+        path.write_text('#include "{}"\n'.format(real if real.stem in own else 'install_world.h'), encoding='utf-8')
+    manager = (base / 'AddonManager.cpp').read_text(encoding='utf-8')
+    installer = (base / 'AddonInstaller.cpp').read_text(encoding='utf-8')
+    repos = (base / 'AddonRepos.cpp').read_text(encoding='utf-8')
+    with (output / 'install.inc').open('w', encoding='utf-8') as out:
+        start = installer.index('class CReservation\n')
+        print(installer[start:installer.index('\n};', start) + 3], file=out)
+        for signature in (
+                'CAddonInstaller::Reservation CAddonInstaller::ReserveDependencies(',
+                'void CAddonInstaller::ReleaseDependencies(',
+                'bool CAddonInstallJob::DoWork()',
+                'bool CAddonInstallJob::FindDependencies(',
+                'void CAddonInstallJob::ReportPackageError(',
+                'std::string CAddonInstallJob::GetParentRepoId()'):
+            print(method(installer, signature), file=out)
+        for signature in (
+                'bool CAddonRepos::GetLatestVersionByMap(',
+                'bool CAddonRepos::FindDependency(',
+                'bool CAddonRepos::FindDependencyByParentRepo('):
+            print(method(repos, signature), file=out)
+        for signature in REPLACEMENT + (
+                'static void ResolveDependencies(',
+                'bool CAddonMgr::EnableAddon(',
+                'bool CAddonMgr::EnableSingle(',
+                'bool CAddonMgr::DisableAddon(',
+                'bool CAddonMgr::UpdateDisabledReason(',
+                'bool CAddonMgr::CanAddonBeDisabled(',
+                'bool CAddonMgr::IsSystemAddon(',
+                'bool CAddonMgr::IsRequiredSystemAddon(',
+                'bool CAddonMgr::IsOptionalSystemAddon(',
+                'bool CAddonMgr::IsCompatible(const std::shared_ptr<const IAddon>& addon)',
+                'void CAddonMgr::SortByDependencies('):
+            if 'GetAddonsInternal' not in signature and 'OnPostUnInstall' not in signature \
+                    and 'FindAddon(' not in signature:
+                print(method(manager, signature), file=out)
+
+
 if __name__ == '__main__':
-    (clients if sys.argv[3:] == ['clients'] else main)(*map(Path, sys.argv[1:3]))
+    {'': main, 'clients': clients, 'install': install}[''.join(sys.argv[3:])](*map(Path, sys.argv[1:3]))

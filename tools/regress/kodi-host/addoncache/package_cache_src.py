@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""package_cache_src.py <kodi tree>: where CAddonInstallJob::DoWork() (addons/AddonInstaller.cpp) takes
+"""package_cache_src.py <kodi tree>: where CAddonInstallJob::FetchPackage() (addons/AddonInstaller.cpp) takes
 addons/PackageCacheMark.h, checked in the source (package_cache_test.cpp checks the header itself). A package of the
 cache that its repository gave no digest for is installed as it is only when the mark kept for it is the one of this
 add-on, version, repository and address and of the file there now; otherwise its row and its file are removed and it
 is fetched again, also when the file could not be removed. The package fetched must hold the add-on and version asked
-for, before the add-on installed is unloaded, and only then is its mark kept, after the row of whatever was kept under
-that file name before. Where the repository gives a digest, nothing changes, and the versions to go back to are still
-only the packages whose digest is that of the file. One line per check, "ok: <check>" or "FAIL: <check>: <why>", then
-ADDONCACHE-SRC PASSED or ADDONCACHE-SRC FAILED (n). Each mutant of mutants.py that names this check takes one rule out,
-and the check of that rule must fail."""
+for, before the add-on installed is unloaded (addons/AddonInstallTransaction.cpp), and only then is its mark kept,
+after the row of whatever was kept under that file name before. Where the repository gives a digest, nothing changes,
+and the versions to go back to are still only the packages whose digest is that of the file. One line per check,
+"ok: <check>" or "FAIL: <check>: <why>", then ADDONCACHE-SRC PASSED or ADDONCACHE-SRC FAILED (n). Each mutant of mutants.py
+that names this check takes one rule out, and the check of that rule must fail."""
 import re
 import sys
 
@@ -64,7 +64,9 @@ def in_order(text, *parts):
 
 
 inst = read('xbmc/addons/AddonInstaller.cpp')
-work = body(inst, 'bool CAddonInstallJob::DoWork()')
+job = body(inst, 'bool CAddonInstallJob::DoWork()')
+work = body(inst, 'bool CAddonInstallJob::FetchPackage(')
+transaction = read('xbmc/addons/AddonInstallTransaction.cpp')
 fwork = flat(work)
 DIGEST = 'CUtil::GetFileDigest(package, KODI::UTILITY::CDigest::Type::SHA256)'
 
@@ -76,7 +78,7 @@ check('digest-path-as-kodi',
       flat('''if (!hash.Empty())
       {
         std::string hashExisting;
-        if (db.GetPackageHash(m_addon->ID(), package, hashExisting) && hash.value != hashExisting)
+        if (db.GetPackageHash(addon->ID(), package, hashExisting) && hash.value != hashExisting)
         {
           db.RemovePackage(package);
         }
@@ -84,52 +86,50 @@ check('digest-path-as-kodi',
         {
           CFile::Delete(package);
         }
-      }''') in fwork and fwork.count('db.AddPackage(m_addon->ID(), package, hash.value);') == 1,
+      }''') in fwork and fwork.count('db.AddPackage(addon->ID(), package, hash.value);') == 1,
       'the package of a repository that gives a digest is no longer fetched again and checked as Kodi does it')
 
 # ---- what the package is fetched for
 check('source-of-the-package',
-      'const PACKAGE_CACHE::Source source{m_addon->ID(), m_addon->Version().asString(), '
-      'm_repo ? m_repo->ID() : std::string{}, path};' in fwork,
+      'const PACKAGE_CACHE::Source source{addon->ID(), addon->Version().asString(), '
+      'repo ? repo->ID() : std::string{}, path};' in fwork,
       'the mark is not made of the add-on, its version, its repository and the address it is fetched from')
 check('source-is-the-cache', 'const bool sourceIsCache = path == package;' in fwork,
       'a package whose address is the file of the cache itself is not told from a copy in the cache')
 
 # ---- a package of the cache without a digest: its mark, or it is fetched again
-reuse = flat(body(work, '      if (hash.Empty() && !sourceIsCache && CFile::Exists(package))\n'))
+reuse = flat(body(work, '  if (hash.Empty() && !sourceIsCache && CFile::Exists(package))\n'))
 check('cache-checked-before-use',
-      in_order(reuse, 'std::string kept;', 'db.GetPackageHash(m_addon->ID(), package, kept);',
+      in_order(reuse, 'std::string kept;', 'db.GetPackageHash(addon->ID(), package, kept);',
                'if (!PACKAGE_CACHE::MayReuse( kept, source, ' + DIGEST + '))',
                'db.RemovePackage(package);', 'CFile::Delete(package);', 'fetchAgain = true;'),
       'a package of the cache without a digest is installed without its mark compared, or is not fetched again')
 check('fetched-again',
-      'if ((fetchAgain || !CFile::Exists(package)) && !DownloadPackage(path, packagePath))' in fwork and
+      'if ((fetchAgain || !CFile::Exists(package)) && !DownloadPackage(addon, path, packagePath))' in fwork and
       in_order(fwork, 'if (hash.Empty() && !sourceIsCache && CFile::Exists(package))',
-               'if ((fetchAgain || !CFile::Exists(package)) && !DownloadPackage(path, packagePath))'),
+               'if ((fetchAgain || !CFile::Exists(package)) && !DownloadPackage(addon, path, packagePath))'),
       'a package whose mark does not match is not fetched again (or is compared after the download)')
 
 # ---- the package fetched is the add-on and version asked for, before the one installed is touched
-ident = 'if (temp->ID() != m_addon->ID() || temp->Version() != m_addon->Version())'
+ident = 'if (temp->ID() != addon->ID() || temp->Version() != addon->Version())'
 check('identity-checked',
-      all(fwork.count(op) == 1 for op in ('.Prepare(', '.UnloadAddon(', '.Replace(')) and
       in_order(fwork, 'LoadAddonDescription(archivedFiles[0]->GetPath(), temp))', ident,
-               'installFrom = package;', 'if (!InstallDependencies(m_repo))',
-               'if (!files.Prepare(installFrom, m_addon->ID()))',
-               'auto& manager = CServiceBroker::GetAddonMgr();',
-               'const std::string id = m_addon->ID();', 'ADDON::OnPreInstall(m_addon);',
-               'if (!manager.UnloadAddon(id))', 'if (!files.Replace() ||',
-               '!manager.LoadAddon(id, m_addon->Origin(), m_addon->Version(), &installed))',
-               'files.Commit();') and
-      in_order(flat(body(work, '      ' + ident + '\n')), 'db.RemovePackage(package);', 'CFile::Delete(package);',
-               'ReportInstallError(m_addon->ID(), URIUtils::GetFileName(package));', 'return false;'),
+               'db.AddPackage(addon->ID(), package, mark);') and
+      in_order(flat(body(work, '  ' + ident + '\n')), 'db.RemovePackage(package);', 'CFile::Delete(package);',
+               'ReportPackageError(addon, URIUtils::GetFileName(package));', 'return false;') and
+      in_order(flat(job), 'if (!FetchPackage(addon, repo, package)) return false;',
+               'transaction.AddBefore(addon, repo, package)', 'transaction.Apply(') and
+      not any(op in job + work for op in ('.Prepare(', '.UnloadAddon(', '.Replace(')) and
+      in_order(flat(transaction), '.files->Prepare(package, addon->ID())', '.UnloadAddon(', '.files->Replace()',
+               '.LoadAddon(', '.files->Commit();'),
       'a package of another add-on or version is not refused before the add-on installed is unloaded')
 
 # ---- the mark kept, after the check of what the package holds
-mark = flat(body(work, '      if (hash.Empty() && !sourceIsCache)\n'))
+mark = flat(body(work, '  if (hash.Empty() && !sourceIsCache)\n'))
 check('mark-kept',
       in_order(mark, 'db.RemovePackage(package);', 'const std::string mark = PACKAGE_CACHE::Mark( source, ' + DIGEST + ');',
-               'if (!mark.empty())', 'db.AddPackage(m_addon->ID(), package, mark);') and
-      in_order(fwork, 'if (temp->ID() != m_addon->ID()', 'if (hash.Empty() && !sourceIsCache) {', 'installFrom = package;'),
+               'if (!mark.empty())', 'db.AddPackage(addon->ID(), package, mark);') and
+      in_order(fwork, 'if (temp->ID() != addon->ID()', 'if (hash.Empty() && !sourceIsCache) {', '} return true; }'),
       'the mark of a package fetched without a digest is not kept, kept before what it holds is checked, or kept '
       'beside the row of what was there before')
 
@@ -137,6 +137,11 @@ check('mark-kept',
 info = read('xbmc/addons/gui/GUIDialogAddonInfo.cpp')
 check('rollback-by-digest-only', 'if (StringUtils::EqualsNoCase(sha256, hash) && !version.empty())' in info,
       'the versions to go back to are no longer only the packages whose digest is that of the file')
+
+# ---- what an installation cut short has left is undone before anybody looks for add-ons (install_test.cpp does the same)
+init = body(read('xbmc/addons/AddonManager.cpp'), 'bool CAddonMgr::Init()')
+check('undone-before-the-first-scan', in_order(init, 'CAddonInstallJournal::Recover(*m_database);', 'FindAddons()'),
+      'the start looks for add-ons without undoing first an installation that was cut short')
 
 check('cmake-lists', re.search(r'^\s+PackageCacheMark\.h$', read('xbmc/addons/CMakeLists.txt'), re.M) is not None,
       'PackageCacheMark.h is not in the headers of its folder')
