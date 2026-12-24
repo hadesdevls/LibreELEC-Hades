@@ -52,9 +52,12 @@ function edit(told, i) {
     : []],
     p?.dn ? 'same' : 'any');
   const like = film.w && `${film.w} × ${film.h}${film.r ? `, ${num(film.r / 1000, film.r % 1000 ? 3 : 0)}` : ''}`;
-  const video = pick(t('rule.video'), [['any', t('any')], ...p?.v ? [['same', p.vn]] : [], ...like && like !== p?.vn
+  // (its size and its rate, and apart whether it is shown in 3D: the TV writes them together)
+  const size = p?.v && p.vn.split(' · ').filter(word => !/^[23]D$/.test(word)).join(' · ');
+  const video = pick(t('rule.video'), [['any', t('any')], ...size ? [['same', size]] : [], ...like && like !== size
     ? [['now', t('rule.like', {video: like})]] : []],
-    p?.v ? 'same' : 'any');
+    size ? 'same' : 'any');
+  const seen = pick(t('rule.seen'), [['0', t('any')], ['1', '2D'], ['2', '3D']], String(p?.v?.e || 0));
   // (a line has at least one value: a new one takes those of another, those that are tried now, or says that nothing is changed)
   const tried = Object.entries(state.pic?.try || {}), plain = told.controls.filter(c => c.here
     || !film.w).map(c => [c.id, c.d === 'true' ? 1 : +c.d || 0]);
@@ -76,11 +79,11 @@ function edit(told, i) {
       : peak.get() ? peak.get().split(',').map(Number) : null;
     const s = p ? values.map(v => [v[0], v[1]]) : from.get() === 'try' ? tried : from.get() === 'plain' ? plain
       : told.list[+from.get()].s.map(v => [v[0], v[1]]);
-    const v = video.get() === 'now' ? {w: film.w, h: film.h, r: 0, s: 0} : video.get() === 'same' ? p.v : null;
+    const v = {w: 0, h: 0, r: 0, s: 0, ...video.get() === 'now' ? {w: film.w, h: film.h} : video.get() === 'same' ? p.v : {}, e: +seen.get()};
     if (range && !range[0] && !range[1] || range?.[1] && range[1] <= range[0])
       return say(t('rule.peak.no'));
     const came = await put(i === null ? 0 : i + 1, {n: name.value.trim() || told.formats.find(f => f[0] === format.get())[1], f: format.get(),
-      ...range ? {p: range} : {}, d: display.get(), ...v ? {v} : {}, s: Object.fromEntries(s)});
+      ...range ? {p: range} : {}, d: display.get(), v, s: Object.fromEntries(s)});
     if (came === 'done')
       shut();
   };
@@ -89,7 +92,8 @@ function edit(told, i) {
       shut();
   };
   sheet(p ? t('rule') : t('rule.new'), [el('form', {class: 'form', on: {submit: go}},
-    el('label', {class: 'pick'}, el('span', {text: t('rule.name')}), name), format.node, peak.node, both, display.node, video.node, from && from.node,
+    el('label', {class: 'pick'}, el('span', {text: t('rule.name')}), name), format.node, peak.node, both, display.node, video.node, seen.node,
+    from && from.node,
     p && el('h3', {text: t('rule.does')}), p && list, p && cap(t('rule.does.why')),
     el('button', {class: 'btn on wide', text: t('save')})),
   p && el('div', {class: 'acts'}, i > 0 && button({name: t('rule.up'), icon: 'up', class: 'btn', run: () => act('rulemove', i + 1)}),
