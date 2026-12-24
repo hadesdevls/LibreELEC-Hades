@@ -639,14 +639,15 @@ def check_home(home, includes):
 def check_home_search(dialog, includes):
     items = dialog.findall(".//control[@id='9000']/content/item")
     check([i.findtext("label") for i in items] == [
-        "$LOCALIZE[137] / $LOCALIZE[1037]", "$LOCALIZE[31113]", "$LOCALIZE[31145]",
+        "$LOCALIZE[137] / $LOCALIZE[1037]", "$LOCALIZE[66006]", "$LOCALIZE[31113]", "$LOCALIZE[31145]",
         "$LOCALIZE[31114]"], "source search keeps the existing search options")
-    check(items[0].findtext("visible") ==
-          "!String.IsEmpty(Window(Home).Property(Hades.Home.Search))" and
-          all(i.find("visible") is None for i in items[1:]), "optional search only")
+    chosen = "!String.IsEmpty(Window(Home).Property(Hades.Home.Search))"
+    check([i.findtext("visible") for i in items[:2]] == [chosen, chosen[1:]] and
+          all(i.find("visible") is None for i in items[2:]), "search in add-ons, or the way to choose one")
     check([(v.get("condition"), v.text) for v in items[0].findall("onclick")] ==
-          [(None, "Dialog.Close(all)"), (None, "Skin.HadesHome(search)")],
-          "native search action without a URL")
+          [(None, "Dialog.Close(all)"), (None, "Skin.HadesHome(search)")] and
+          [v.text for v in items[1].findall("onclick")] ==
+          ["Dialog.Close(all)", "Skin.HadesHome(edit)"], "native search action without a URL")
     group = dialog.find("./controls/control[@type='group']")
     panel = group.find("./control[@id='9000']")
     check(dialog.findtext("defaultcontrol") == "9000" and
@@ -666,14 +667,11 @@ def check_home_search(dialog, includes):
     check(all(item.get("width") == panel.findtext("width") and item.get("height") == "83"
               for item in layouts), "consistent search rows")
     frames = group.findall("include[@content='HadesSearchFrame']")
-    present = items[0].findtext("visible")
-    check(len(frames) == 2 and {f.get("condition") for f in frames} == {present, present[1:]},
-          "one search frame per profile state")
-    for call in frames:
-        count = len(items) if call.get("condition") == present else len(items) - 1
-        height = int(call.find("param[@name='height']").get("value"))
-        space = height - int(panel.findtext("top")) - int(panel.findtext("bottom"))
-        check(height <= 1080 and space == count * int(layouts[0].get("height")) + 9,
+    check(len(frames) == 1 and frames[0].get("condition") is None, "one search frame")
+    height = int(frames[0].find("param[@name='height']").get("value"))
+    space = height - int(panel.findtext("top")) - int(panel.findtext("bottom"))
+    # one of the first two is there
+    check(height <= 1080 and space == (len(items) - 1) * int(layouts[0].get("height")) + 9,
               "show every available search action without scrolling")
 
 
@@ -697,6 +695,25 @@ def check_variables(roots):
                 names = {name.replace(part[0], v) for v in calls.get((scope, part[1]), ())} if part else {name}
                 missing = names - defined["variable" if kind == "VAR" else "expression"]
                 check(not missing, f"undefined in {scope or 'a window'}: {sorted(missing)}")
+
+
+def check_search_page(page, rows):
+    """The controls that CGUIWindowHadesSearch fills: the words, and a list and a button for each add-on."""
+    check(page.findtext("defaultcontrol") == "28200", "the words come first on the search page")
+    calls = [{p.get("name"): p.get("value") for p in call.findall("param")}
+             for call in page.findall(".//include[@content='HadesSearchRow']")]
+    check([(c["n"], c["list"], c["button"]) for c in calls] ==
+          [(str(n), str(28200 + n), str(28220 + n)) for n in range(1, 13)], "rows of the search page")
+    row = rows.find("./include[@name='HadesSearchRow']/definition")
+    lists = row.findall(".//control[@id='$PARAM[list]']")
+    check(len(lists) == 1 and lists[0].find("content") is None, "Kodi fills the lists of the search page")
+    buttons = row.findall(".//control[@id='$PARAM[button]']")
+    check(len(buttons) == 2 and not any(b.findall("onclick") for b in buttons) and
+          not page.find(".//control[@id='28200']").findall("onclick"), "Kodi answers those buttons")
+    # A list has no titles until it is shown, and the focus needs a button also while an add-on answers.
+    check("NumItems" not in lists[0].findtext("visible"), "a list of the search page is shown before its titles")
+    check(buttons[0].find("visible") is None and buttons[0].find("label").get("fallback") == "194",
+          "the button of a row that is asked")
 
 
 def check_home_sections(home, includes, settings):
@@ -730,13 +747,16 @@ def check_home_sections(home, includes, settings):
           (active, "Skin.HadesHome(clear)") in actions(9000, "onfocus"),
           "page arrows and leaving Home with a pointer")
     missing = "String.IsEmpty(Window(Home).Property(Hades.Home.Type))"
+    failed = "String.IsEqual(Window(Home).Property(Hades.Home.State),failed)"
     first = includes.find("./variable[@name='HadesHomeOpen']/value")
     check((first.get("condition"), first.text) == (missing, "$LOCALIZE[10000]"),
           "unavailable sources keep a route to Home and the editor")
     check(control(6141, settings).findtext("onclick") == "Skin.HadesHome(edit)" and
           actions(28117, "onclick") == [(None, "Skin.HadesHome(edit)")] and
           actions(28112, "onclick") == [
-              ("!" + missing + " + ![$EXP[HadesHomeBusy]]", "Skin.HadesHome(open)"),
+              (failed, "Skin.HadesHome(retry)"),
+              ("!" + missing + " + !" + failed + " + ![$EXP[HadesHomeBusy]]",
+               "Skin.HadesHome(open)"),
               (missing, "Skin.HadesHome(back)")],
           "fixed Home and settings commands")
     for key in (28112, 28113, 28116, 28117):
@@ -831,12 +851,14 @@ def exercise(tmp, estuary, system, before):
     print("OK Home title layout, playback actions, contrast and missing artwork")
     roots = [ET.parse(path).getroot() for path in sorted((skin / "xml").glob("*.xml"))]
     check_variables(roots)
-    for variable in ("HadesRailSoundVar", "HadesHomeOpen"):
+    for variable in ("HadesRailSoundVar", "HadesSearchWords"):
         cut = copy.deepcopy(roots)
         for root in cut:
             for node in root.findall(f"variable[@name='{variable}']"):
                 root.remove(node)
         rejected(lambda: check_variables(cut))
+    check_search_page(ET.parse(skin / "xml/HadesSearch.xml").getroot(),
+                      ET.parse(skin / "xml/Includes_HadesSearch.xml").getroot())
     check_home_sections(home, ET.parse(skin / "xml/Includes.xml"),
                         ET.parse(skin / "xml/SkinSettings.xml"))
     check_home_search(ET.parse(skin / "xml/Custom_1107_SearchDialog.xml"),
