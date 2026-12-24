@@ -146,6 +146,18 @@ export function answers(l = 0) {
   const lamps = category('system.projector', w('Projector', 'Proyector'), [[w('Projector', 'Proyector'), bool('hadesprojectorlens', w('Lens memory by the shape of the film', 'Memoria de lente según la forma'), '', true, false),
     bool('hadesprojectorpoweron', w('Turn it on with the PC', 'Encenderlo con el PC'), '', false, false), bool('hadesprojectorpoweroff', w('Turn it off with the PC', 'Apagarlo con el PC'), '', false, false),
     bool('hadesprojectorhours', w('Notices of the hours of its light', 'Avisos de las horas de su luz'), '', true, false)]]);
+  // (the calibration of a screen: xbmc/network/hadesweb/WebCalibration.cpp)
+  const greys = (...by) => Array.from({length: 17}, (_, i) => by.map(f => Math.round(10000 * i / 16 + 100 * f(i / 16)))).flat();
+  const warm = greys(v => -1.6 * v * v, v => .9 * Math.sin(v * 3), v => -2.8 * v ** 3), plain = greys(() => 0, () => 0, () => 0);
+  const cube = (f, points, more) => ({f, size: points ** 3 * 27, kind: '.cube', points, curve: 0, signal: '', gamut: '', title: '', greys: warm, ...more});
+  const lut = {sdr: {f: 'C5 Cinema 2.4.cube'}, hdr: {f: ''}, on: true, now: {}, display: 'LG TV SSCR2', kept: true, half: false, most: 24, more: [
+    pick('hadeslut3drange', w('Signal range of the file', 'Rango de señal del archivo'), w('What the numbers of the file mean.', 'Qué significan los números del archivo.'), 0, 0,
+      [w('As the file says', 'Como diga el archivo'), w('Full', 'Completo'), w('Limited', 'Limitado')]),
+    pick('hadeslut3dsdrgamut', w('Colours of the file, SDR', 'Colores del archivo, SDR'), w('The colours that the file was made for.', 'Los colores para los que se hizo el archivo.'), 0, 0,
+      [w('As the file says', 'Como diga el archivo'), 'BT.709', 'DCI-P3', 'BT.2020'])],
+    files: [cube('C5 Cinema 2.4.cube', 33, {signal: 'sdr', gamut: 'BT.709', title: 'LG C5, Cinema, 2.4'}), cube('C5 HDR.cube', 65, {signal: 'pq', gamut: 'BT.2020', greys: plain}),
+      {f: 'Night.cal', size: 11200, kind: '.cal', points: 0, curve: 256, signal: '', gamut: '', title: '', greys: warm},
+      {f: 'old.3dl', size: 73000, bad: 'line 14: 4 numbers'}]};
   const now = Math.floor(Date.now() / 1000);
   const flat = f => Array.from({length: 97}, (_, i) => +f(20 * 2 ** (i * Math.log2(1000) / 96)).toFixed(2));
   const bell = (at, db, wide) => hz => db * Math.exp(-((Math.log2(hz / at) / wide) ** 2));
@@ -177,6 +189,7 @@ export function answers(l = 0) {
       '2026-12-22 08:02:40.007 T:902   error <general>: Repository: [redacted] could not be read'].join('\n'),
     164: [{id: 'aa11', name: w('My phone', 'Mi móvil'), level: 4, used: now, me: true}, {id: 'bb22', name: w('Ana’s phone', 'Móvil de Ana'), level: 1, used: now - 7200, ends: now + 40000},
       {id: 'cc33', name: 'iPad, Safari', level: 3, used: now - 90000}],
+    172: lut, 173: {ok: true, file: cube('C5 after 500 h.cube', 33, {gamut: 'BT.709'})},
     176: [{id: 1, name: w('Night', 'Noche'), at: '23:00', profile: w('Dark room', 'Sala a oscuras'), values: [[S.level.id, '100'], [S.white.id, '40']], told: [{...S.level}, {...S.white, v: '40'}]}],
     184: [{id: 'k1', name: w('Living room lights', 'Luces del salón'), secret: '5f'.repeat(32), may: ['pause', 'play']}],
   };
@@ -193,5 +206,6 @@ export const told = (l = 0) => [
   ['sound', 3, {v: 1, eq: 'on', asis: false, speaks: -1, speakers: ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR', 'BL', 'BR']}],
   ['moments', 3, {v: 1, last: 0, all: [{id: 1, name: l ? 'Noche' : 'Night', at: '23:00'}]}],
   ['projector', 3, {brand: 'JVC'}],
+  ['lut', 3, {sdr: {f: 'C5 Cinema 2.4.cube'}, hdr: {f: ''}, on: true, now: {k: 'hdr', s: 'tvled', f: '', d: ''}, half: false, n: 1}],
   ['pc', 4, {report: {state: 'none'}, update: {state: 'current', version: '3.0'}, asking: false}],
 ];

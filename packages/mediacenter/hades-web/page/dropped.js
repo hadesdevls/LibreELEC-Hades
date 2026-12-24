@@ -13,7 +13,7 @@ function clear() {
   shade?.remove();
   shade = null;
 }
-export function begin() {
+export function begin(shell) {
   addEventListener('dragenter', e => {
     if (!has(e))
       return;
@@ -30,6 +30,6 @@ export function begin() {
     clear();
     const file = e.dataTransfer.files[0];
     if (file)
-      import('./drop.js').then(m => m.take(file), () => say(t('part.no')));
+      import('./drop.js').then(m => m.take(file, shell), () => say(t('part.no')));
   });
 }

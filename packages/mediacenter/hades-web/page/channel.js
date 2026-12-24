@@ -35,6 +35,8 @@ export const OPS = {
   profilesout: [138, null, 'words'], profilesin: [139], rulemove: [140, 'number'], ruleout: [141, 'number'], signal: [142],
   past: [143, 'number'], profileput: [150, 'named'],
   projector: [168], projectorset: [169, 'named'], projectordo: [170, 'named'], projectorkind: [171, 'named'],
+  calibration: [172], calibrationadd: [173, 'named'], calibrationuse: [174, 'named'], calibrationout: [175, 'text'],
+  calibrationhalf: [180, 'number'],
   equalizer: [144], equalizeron: [145, 'number'], equalizerin: [146, 'named'], equalizerundo: [147], speaker: [148, 'number'],
   equalizerown: [149, 'named'],
   pc: [160], log: [161, 'number', 'words'], report: [162], reportpart: [163, 'number', 'bytes'], phones: [164],

@@ -122,7 +122,7 @@ const OPS = Object.fromEntries([...readFileSync(join(tree, 'channel.js'), 'utf8'
   .matchAll(/(\w+): \[(\d+)(?:, '(\w+)')?/g)].map(([, name, code, kind]) => [code, [name, kind]]));
 // (what only asks how things are)
 const LOOKS = ['cover', 'more', 'settings', 'settingsfind', 'rows', 'art', 'card', 'cardart', 'meters', 'look', 'profiles', 'signal', 'past', 'projector',
-  'equalizer', 'pc', 'phones', 'moments', 'keys'];
+  'calibration', 'equalizer', 'pc', 'phones', 'moments', 'keys'];
 /** The orders that came to the player in a while, without those that only look: [['up'], ['seekby', -10], ['try', id, value]] */
 async function orders(far, ms = 350, all = false) {
   await sleep(ms);

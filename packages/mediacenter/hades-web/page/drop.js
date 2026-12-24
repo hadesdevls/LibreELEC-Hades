@@ -11,6 +11,8 @@ import {bring} from './rules.js';
 import {t} from './text.js';
 
 const MOST = 2 << 20;
+// (one of calibration is much larger, and its own panel looks at it and says what it is)
+const CALIBRATION = /\.(cube|3dl|3dlut|cal)$/i;
 /** [what it is, what it would do, how] of a file, or null */
 export function kindOf(bytes, name) {
   const end = name.split('.').pop().toLowerCase(), text = new TextDecoder().decode(bytes.subarray(0, 65536));
@@ -23,7 +25,9 @@ export function kindOf(bytes, name) {
   return null;
 }
 
-export function take(file) {
+export function take(file, shell) {
+  if (CALIBRATION.test(file.name))
+    return shell.calibration(file);
   readFile(file, MOST, (bytes, name) => {
     const what = kindOf(bytes, name);
     if (!what)

@@ -222,20 +222,21 @@ export function named(title, text, before, yes, run) {
 }
 
 /** A file of this phone; what the browser shows first is of accept, and what it is is looked at anyway */
-export async function pickFile(accept, most, take) {
+export async function pickFile(accept, most, take, large) {
   const input = el('input', {type: 'file', accept, hidden: true});
   input.addEventListener('change', () => {
     input.remove();
     if (input.files[0])
-      readFile(input.files[0], most, take);
+      readFile(input.files[0], most, take, large);
   });
   input.addEventListener('cancel', () => input.remove());
   document.body.append(input);
   input.click();
 }
-export async function readFile(file, most, take) {
+/** \param large what to say of one that is too large, where there is more to say than that */
+export async function readFile(file, most, take, large = () => say(t('file.large', {most: size(most)}))) {
   if (file.size > most)
-    return say(t('file.large', {most: size(most)}));
+    return large();
   try {
     take(new Uint8Array(await file.arrayBuffer()), file.name);
   } catch {

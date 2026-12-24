@@ -45,6 +45,7 @@ const shell = {
   // (with none chosen, where one chooses it)
   projector: () => state.projector?.brand ? brought(import('./projector.js')).then(m => m?.projector(shell))
     : shell.open('settings', 'system.projector'),
+  calibration: file => brought(import('./calibration.js')).then(m => m?.calibration(shell, file)),
 };
 const brought = one => one.catch(() => say(t('part.no')));
 /** The file of a section: asked for once more when it did not come, for a wifi that was cut for a moment */
@@ -171,7 +172,7 @@ addEventListener('keydown', e => {
 });
 
 begin(shell);
-drop();
+drop(shell);
 await language();
 document.title = 'LibreELEC Hades';
 start();

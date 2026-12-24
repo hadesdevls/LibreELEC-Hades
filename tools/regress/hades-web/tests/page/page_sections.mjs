@@ -83,7 +83,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     ['power', 'now', 'power.now'], ['own', 'now', 'own.add'], ['_meters', 'picture', 'meters'], ['_rules', 'picture', 'rules'],
     ['rule', 'picture', 'rules', 'rule.add'], ['_tests', 'picture', 'tests'], ['save', 'picture', 'look', 'save'], ['signal', 'picture', 'look', 'signal'],
     ['moments', 'picture', 'look', 'moments'], ['projector', 'picture', 'look', 'projector'],
-    ['update', 'pc', 'update'], ['seal', 'pc', 'seal'], ['report', 'pc', 'report.make'], ['log', 'pc', 'log'],
+    ['calibration', 'picture', 'tests', 'test.lut'], ['update', 'pc', 'update'], ['seal', 'pc', 'seal'], ['report', 'pc', 'report.make'], ['log', 'pc', 'log'],
     ['add', 'pc', 'phone.add'], ['homes', 'pc', 'homes'], ['programs', 'pc', 'programs'], ['power2', 'pc', 'power.all'], ['language', 'pc', 'language'],
     ['_settings', 'pc', 'settings'], ['_dv', 'pc', 'settings', 'Dolby Vision'], ['_subtitles', 'pc', 'settings', 'track.subs'],
     ['pick', 'pc', 'settings', 'Dolby Vision', '[data-id="videoscreen.hadesdvbrighter"] .row'], ['find', 'now', '.sys, .rail .end'],
@@ -803,6 +803,98 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       return [page];
     },
 
+    /** The calibration files: one that comes from here, the one of each kind of film, with and without it, and what is wrong */
+    async calibration(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      film(far);
+      const all = await house(far, browser), kept = all[172];
+      const is = more => far.tell('lut', 3, {sdr: kept.sdr, hdr: kept.hdr, on: true, now: {}, half: false, n: 1, ...more});
+      const change = more => gives(far, '172', Object.assign(kept, more));
+      const radio = (n, name) => page.run(`(() => { const o = [...document.querySelectorAll('.cards section:nth-of-type(${n}) [role=radio]')].find(r => r.querySelector('b').textContent === ${
+        JSON.stringify(name)}); o?.click(); return !!o; })()`);
+      const chosen = n => page.run(`document.querySelector('.cards section:nth-of-type(${n}) [role=radio][aria-checked=true] b')?.textContent`);
+      const names = n => page.run(`[...document.querySelectorAll('.cards section:nth-of-type(${n}) [role=radio] b')].map(b => b.textContent).join()`);
+      const numbers = text => page.run(`(() => { const n = document.querySelector('.sheet textarea'); n.value = ${JSON.stringify(text)}; n.dispatchEvent(new Event('input', {bubbles: true})); })()`);
+      await section(page, 'picture');
+      await press(page, 'tests');
+      await press(page, 'test.lut');
+      check(await reads(page, '.note', T['lut.now.tvled']), 'calibration: with native Dolby Vision it says why no file acts');
+      check(await names(1) === `${T['lut.none']},C5 Cinema 2.4.cube,Night.cal` && await chosen(1) === 'C5 Cinema 2.4.cube', `calibration: what can be for SDR: ${await names(1)}`);
+      check(await names(2) === `${T['lut.none']},C5 HDR.cube,Night.cal` && await chosen(2) === T['lut.none'], `calibration: and for HDR: ${await names(2)}`);
+      check(await page.run(`[...document.querySelectorAll('.sheet [role=switch]')].at(-1).disabled`), 'calibration: with and without it, not where it does not act');
+      await does(far, 'calibration: a file for each kind of film, and none', [['calibrationuse', 'hdr', 'C5 HDR.cube'], ['calibrationuse', 'sdr', '']], async () => {
+        await radio(2, 'C5 HDR.cube');
+        await sleep(100);
+        await radio(1, T['lut.none']);
+      });
+      // (as the player says it, not as it was asked for)
+      check(await chosen(1) === 'C5 Cinema 2.4.cube', 'calibration: what is in use is what the player says');
+      change({sdr: {f: ''}, hdr: {f: 'C5 HDR.cube'}});
+      is({n: 2, now: {k: 'hdr', s: 'applied', f: 'C5 HDR.cube', d: ''}});
+      check(await page.until(`document.querySelector('.cards section:nth-of-type(2) [role=radio][aria-checked=true] b').textContent === 'C5 HDR.cube'`) &&
+        await reads(page, '.done', 'corrected with C5 HDR.cube'), 'calibration: and what it does to the film');
+      await does(far, 'calibration: with and without it, for as long as it is asked for', o => o.length >= 2 && o.every(q => same(q, ['calibrationhalf', 1])), () => press(page, 'lut.half'), 3500);
+      await does(far, 'calibration: and it ends', [['calibrationhalf', 0]], () => press(page, 'lut.half'), 3500);
+      await does(far, 'calibration: off, without losing which', [['settingto', 'videoscreen.hadeslut3d', 'false']], () => press(page, 'lut.on'));
+      // a file of here: whole, with its name, and used only when somebody says so
+      const drop = (name, body, times = 1) => page.run(`(() => { const d = new DataTransfer();
+        d.items.add(new File([${JSON.stringify(body)}.repeat(${times})], ${JSON.stringify(name)}));
+        for (const type of ['dragenter', 'dragover', 'drop']) document.body.dispatchEvent(new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: d})); })()`);
+      const line = '0.123456 0.234567 0.345678\n', times = 35937;
+      await does(far, 'calibration: a file of here, whole, and nothing else', o => same(o.at(-1), ['calibrationadd', 'file', 'C5 after 500 h.cube', `${line.length * times} bytes`]) &&
+        o.slice(0, -1).every(q => q[0] === 'upload'), () => drop('C5 after 500 h.cube', line, times), 3000);
+      check(await reads(page, '.came p', T['lut.came.both']) && await page.run(`!!document.querySelector('.came canvas')`), 'calibration: what came, and what it does');
+      await page.shot(join(pictures, '390-calibration-came.png'));
+      await does(far, 'calibration: and it is used where it was measured', [['calibrationuse', 'sdr', 'C5 after 500 h.cube']], () => press(page, 'lut.use.sdr'));
+      gives(far, '173', {ok: false, why: 'black', d: 'white goes to 2 %'});
+      await drop('dark.cube', 'LUT_3D_SIZE 2\n');
+      check(await reads(page, '.note', T['lut.why.black']), 'calibration: one that would leave the screen black is not kept, and it says so');
+      await does(far, 'calibration: one that is too large is not even sent', [], async () => {
+        await drop('huge.cube', line, 700000);
+        check(await reads(page, '.sheet p', '16'), 'calibration: and what can be done');
+      }, 600);
+      await page.key('Escape');
+      // the nine numbers of a matrix
+      await press(page, 'test.lut');
+      await press(page, 'lut.matrix');
+      await numbers('1 0 0 0 1 0 0 0');
+      check(await page.run(`[...document.querySelectorAll('.sheet button')].find(b => b.textContent === ${JSON.stringify(T['lut.matrix.make'])}).disabled`), 'calibration: eight numbers are no matrix');
+      const nine = '0,98 0,02 0\n0 1 0\n0,01 0 0,95';
+      await numbers('1.1 0 0 0 1 0 0 0 1');
+      check(await reads(page, '.note', T['lut.matrix.clips']), 'calibration: a matrix that goes over white says so');
+      await numbers(nine);
+      check(!await page.run(`document.querySelector('.sheet').innerText.includes(${JSON.stringify(T['lut.matrix.clips'])})`), 'calibration: and one that does not, does not');
+      await does(far, 'calibration: a matrix, for the signal that was measured', o => same(o.at(-1), ['calibrationadd', 'matrix-pq', T['lut.matrix.short'], `${nine.length} bytes`]), async () => {
+        await press(page, 'PQ');
+        await press(page, 'lut.matrix.make');
+      }, 700);
+      // its files
+      await does(far, 'calibration: a file is deleted, asked twice', [['calibrationout', 'Night.cal']], async () => {
+        await page.run(`[...document.querySelectorAll('.sheet .opener > .row')].find(r => r.textContent.startsWith('Night.cal')).click()`);
+        check(await page.until(`!!document.querySelector('.opens canvas')`), 'calibration: what a file does, drawn');
+        await press(page, 'lut.out');
+        check((await later(far, 200)).every(o => o[0] !== 'calibrationout'), 'calibration: not with one press');
+        await press(page, 'lut.out');
+      });
+      // (closed with the two halves on: it ends by itself)
+      await press(page, 'lut.half');
+      await later(far, 200);
+      await page.key('Escape');
+      const after = (await later(far, 6500)).filter(o => o[0].startsWith('calibration'));
+      check(same(after, [['calibrationhalf', 0]]), `calibration: closed, nothing is asked of it: ${JSON.stringify(after)}`);
+      // the test pictures, one by one, with the two halves at hand
+      far.tell('pic', 3, pic({pattern: 1}));
+      far.tell('marks', 1, [[0, 'Black 0 %'], [3600, 'Grey 50 %'], [7200, 'Skin: light']]);
+      await press(page, 'test.all');
+      await does(far, 'calibration: a patch of the list', [['seekto', 7201]], () => press(page, 'Skin: light'));
+      check(await page.run(`[...document.querySelectorAll('main [role=switch]')].some(s => s.checkVisibility() && s.textContent.startsWith(${JSON.stringify(T['lut.half'])}))`), 'calibration: the two halves beside the patches');
+      // a PC that cannot, and one that says that it is another file
+      far.kodi('comes 172 nothing');
+      await press(page, 'test.lut');
+      check(await reads(page, '.note', T['lut.no']), 'calibration: a PC that cannot says so');
+      return [page];
+    },
+
     /** A file of the page that does not come: it is asked for again; and if it does not either, that is what is said */
     async missing(far, browser) {
       const page = await enters(far, await browser.page(), 3), block = (...urls) => page.ask('Network.setBlockedURLs', {urls});
@@ -863,6 +955,13 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'beam-refused-stays': ['projector', 'projector.js', `[came.last.item]`, `[]`, /is said, and is not there/],
     'beam-changed-unsaid': ['projector', 'projector.js', `out.push(rate(here));`, ``, /what gets there is not what goes out/],
     'beam-all-in-sight': ['projector', 'projector.js', `advanced.on() ? others : []`, `others`, /what is for few/],
+    'lut-half-stays': ['calibration', 'halves.js', `if (!half?.isConnected ||`, `if (!half ||`, /closed, nothing is asked of it/],
+    'lut-half-once': ['calibration', 'halves.js', `beat = setTimeout(pulse, 3000);`, ``, /for as long as it is asked for/],
+    'lut-large-sent': ['calibration', 'calibration.js', `const MOST = 16 << 20;`, `const MOST = 64 << 20;`, /and what can be done/],
+    'lut-out-at-once': ['calibration', 'calibration.js', `fill(ask, 'sure', () => note(`, `order('calibrationout', f.f);\n      fill(ask, 'sure', () => note(`,
+      /not with one press/],
+    'lut-any-signal': ['calibration', 'calibration.js', `!['sdr', 'hlg'].includes(f.signal)`, `true`, /and for HDR/],
+    'lut-clips-unsaid': ['calibration', 'calibration.js', `> 1.0005)`, `> 9)`, /goes over white says so/],
     'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],
   };
   return {SCENARIOS, MUTANTS, house, section};

@@ -289,8 +289,8 @@ export function pull(op, arg) {
   return wanted.find(o => o.key === key)?.result || add(wanted, {op, arg, key});
 }
 let sending = Promise.resolve();
-/** A file (Uint8Array) and the order that takes it, one after another: what came of it, as with order() */
-export function send(op, bytes, arg) {
+/** A file (Uint8Array) and the order that takes it, one after another: what came of it, as with order(); part(0 to 1) */
+export function send(op, bytes, arg, part = () => {}) {
   const doing = async () => {
     if (state.phase !== 'in' || state.lost)
       return 'lost';
@@ -298,6 +298,7 @@ export function send(op, bytes, arg) {
       const came = await add(wanted, {op: 'upload', arg: [at, bytes.slice(at, at + PIECE)]});
       if (came !== 'done')
         return came;
+      part(Math.min(1, (at + PIECE) / bytes.length));
     }
     return add(wanted, {op, arg});
   };

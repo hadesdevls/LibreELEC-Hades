@@ -25,9 +25,9 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 OPS = dict(up=1, down=2, left=3, right=4, ok=5, back=6, home=7, options=8, info=9, playpause=16, stop=17, seekby=18, seekto=19,
            chapter=20, volumeby=32, volumeto=33, mute=34, text=48, textdone=49, cover=64, more=65, upload=66)
 NUMBERS = {18, 19, 20, 32, 33, 84, 85, 96, 97, 98, 99, 101, 103, 104, 105, 113, 114, 115, 116, 117, 118, 119, 120, 123, 128, 129, 133,
-           134, 135, 136, 140, 141, 143, 145, 148, 161, 163, 167, 177, 179}
-TEXTS = {48, 49, 121, 122, 185}
-NAMED = {80, 81, 82, 83, 102, 130, 131, 146, 149, 150, 165, 166, 169, 170, 171, 178, 186}  # (their argument: a name and a text)
+           134, 135, 136, 140, 141, 143, 145, 148, 161, 163, 167, 177, 179, 180}
+TEXTS = {48, 49, 121, 122, 175, 185}
+NAMED = {80, 81, 82, 83, 102, 130, 131, 146, 149, 150, 165, 166, 169, 170, 171, 173, 174, 178, 186}  # (their argument: a name and a text)
 PIECE = 32 * 1024
 
 

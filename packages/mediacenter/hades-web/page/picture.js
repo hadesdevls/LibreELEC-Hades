@@ -8,6 +8,7 @@ import {page, part, seg, toggle, row, note, cap} from './kit.js';
 import {analyser, screen, curve, curveWords, graph, stats, past, apart} from './meters.js';
 import {profiles, controls, isFirst, chips, hold, saving, route, advanced} from './look.js';
 import {rules} from './rules.js';
+import {halves} from './halves.js';
 import {plays} from './now.js';
 import {act} from './act.js';
 import {t} from './text.js';
@@ -127,14 +128,22 @@ function tests(shell, node) {
     }});
     return {n, one};
   });
-  const step = n => button({name: n < 0 ? t('chapter.back') : t('chapter.on'), icon: n < 0 ? 'prev' : 'next', class: 'btn',
+  const step = n => button({name: n < 0 ? t('test.back') : t('test.on'), icon: n < 0 ? 'prev' : 'next', class: 'btn',
     run: () => act('chapter', n)});
   list.append(...rows.map(r => r.one.node));
-  node.append(el('div', {class: 'two t'}, part(t('test.title'), cap(t('test.what')), now, list),
+  // (one by one, in any order: each one is a chapter, that stays until the next)
+  const sides = halves(), names = el('div', {class: 'opens tall', hidden: true});
+  const all = row({name: t('test.all'), 'aria-expanded': 'false', run: () => {
+    set(all.node, {'aria-expanded': String(names.hidden)});
+    hide(names, !names.hidden);
+    names.querySelector('.sel')?.scrollIntoView({block: 'nearest'});
+  }});
+  const more = el('div', {class: 'group', hidden: true}, el('div', {class: 'opener'}, all.node, names), sides.node);
+  node.append(el('div', {class: 'two t'}, part(t('test.title'), cap(t('test.what')), now, more, list),
     part(t('test.screen'), cap(t('test.screen.why')), el('div', {class: 'group'},
       row({icon: 'picture', name: t('test.peak'), help: t('test.peak.why'),
         run: () => shell.open('settings', 'system.dolbyvision/videoscreen.hadesdvhdr10peak')}).node,
-      row({icon: 'picture', name: t('test.lut'), help: t('test.lut.why'), run: () => shell.open('settings', 'system.picturecalibration')}).node,
+      row({icon: 'picture', name: t('test.lut'), help: t('test.lut.why'), run: () => shell.calibration()}).node,
       row({icon: 'screen', name: t('test.display'), help: t('test.display.why'), run: () => shell.open('settings', 'system.display')}).node,
       row({icon: 'beam', name: t('projector'), help: t('projector.why'), run: shell.projector}).node))));
   return {update() {
@@ -146,6 +155,14 @@ function tests(shell, node) {
         el('b', {text: state.marks?.[is.chapter - 1]?.[1] || '', dir: 'auto'}),
         el('small', {text: t('test.of', {n: is.chapter || 1, all: is.chapters || 1})}))),
       el('div', {class: 'acts in'}, step(-1), step(1), button({name: t('test.end'), icon: 'stop', class: 'btn on', run: () => act('pattern', 0)}))));
+    const marks = on ? state.marks || [] : [];
+    hide(more, !marks.length);
+    fill(names, marks, () => marks.map(([from, name]) => row({name, go: false, run: () => act('seekto', Math.ceil(from) + 1)}).node));
+    [...names.children].forEach((one, i) => {
+      const at = i + 1 === is.chapter;
+      set(one, {class: at ? 'row sel' : 'row', 'aria-pressed': String(at)});
+    });
+    sides.update();
   }};
 }
 

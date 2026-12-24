@@ -5,7 +5,7 @@
 // comes from, and the light of the whole film, at once. It is made of the same parts as the section Picture.
 import {el, set, button, say} from './dom.js';
 import {state, order} from './link.js';
-import {seg, cap, some} from './kit.js';
+import {seg, cap, some, row} from './kit.js';
 import {analyser, screen, curve, curveWords, graph, stats, past} from './meters.js';
 import {profiles, controls, chips, hold, saving, route} from './look.js';
 import {choice, own} from './picture.js';
@@ -25,12 +25,14 @@ export default function tuning(shell) {
   const side = seg(t('tuning.tries'), [[0, t('tuning.a')], [1, t('tuning.b')]],
     n => order('tryside', n).then(came => came !== 'done' && say(t('look.wait'))), 0);
   const way = el('p', {class: 'lead'}), right = el('div', {class: 'st-in'});
+  const files = el('div', {class: 'group'}, row({icon: 'picture', name: t('lut.title'), help: t('lut.anywhere'),
+    run: () => shell.calibration()}).node);
   let shown = [];
   const open = which => {
     shown = which === 'light' ? [] : which === 'colour' ? COLOUR.map(name => category(name))
       : [category(which === 'detail' ? 'player.videoplayer' : 'player.subtitles')];
     right.replaceChildren(...which === 'light' ? [here.node, el('h3', {text: t('look.others')}), others.node, cap(t('look.others.why'))]
-      : shown.flatMap(one => one.nodes));
+      : [which === 'colour' && files, ...shown.flatMap(one => one.nodes)].filter(Boolean));
     right.scrollTop = 0;
     shown.forEach(one => one.update());
   };
