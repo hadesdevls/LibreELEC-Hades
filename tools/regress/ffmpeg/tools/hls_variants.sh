@@ -121,4 +121,4 @@ if san goneall "the variant missing, all variants"; then
   check goneall "exit" "$(cat goneall.rc)" 0
   check goneall "video width" "$(widths goneall)" 160
 fi
-[ $fail = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
+if [ "$fail" = 0 ]; then echo "ALL PASSED"; else echo "SOME FAILED"; exit 1; fi

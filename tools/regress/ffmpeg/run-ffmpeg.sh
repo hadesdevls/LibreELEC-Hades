@@ -7,8 +7,8 @@
 #   fate      FATE, the test suite of FFmpeg, on what the patches change: ac3/eac3 (ffmpeg-9945, 9946), IMF (9934),
 #             Matroska (9932-01, 9940, 9950, 9953), FLV (9932-02), Ogg (9932-03 to 05), the coded bitstreams and LCEVC
 #             (9932-06 to 08), CDXL (9933-01), G2M (9933-02), Sun raster (9933-03, 06), PCX (9933-04), HuffYUV
-#             (9933-05); every test of each that can run with the samples of inputs-ffmpeg.tsv passes, and those that
-#             cannot are named. The two references of ffmpeg-9946 must give the new output (and the old _v2 ones a
+#             (9933-05). Every selected test needs a fresh, matching report. Missing samples fail the group.
+#             The two references of ffmpeg-9946 must give the new output (and the old _v2 ones a
 #             difference), and the reference of the IMF unit test of before ffmpeg-9934 must fail.
 #   hls       ffmpeg-9972 (the HLS demuxer loads one variant of a master playlist with load_all_variants=0, the one
 #             that max_bandwidth selects): tools/hls_variants.sh with FFmpeg built with AddressSanitizer, with all the
@@ -89,9 +89,39 @@ stage_build() {
 ffbin() { case $1 in after2) echo "$RG_SHARED/ff-bridge/prefix/bin" ;; *) echo "$V/$1/prefix/bin" ;; esac; }
 
 # ------------------------------------------------------------------------------------------------- FATE
+# Pin the selected names as well as their groups. make -k can run the other
+# tests when one fails. Never count a partial run or a leftover .rep as a pass.
+fate_catalog() {
+  [ -s "$1" ] && cmp -s "$1" "$2" &&
+    awk 'NF != 2 || $2 !~ /^fate-[A-Za-z0-9_.+-]+$/ || seen[$2]++ { exit 1 }' "$1"
+}
+
+fate_finished() {
+  local expected=$1 log=$2
+  [ -s "$expected" ] && [ -s "$log" ] && [ "$(rg_san "$log")" = 0 ] &&
+    awk '
+      NR == FNR { if (NF != 1 || $1 in runs) bad = 1; runs[$1] = 0; next }
+      /^TEST[[:space:]]/ {
+        name = "fate-" $2
+        if (NF != 2 || !(name in runs) || ++runs[name] != 1) bad = 1
+      }
+      /^== exit / { ends++ }
+      END {
+        if (bad || ends != 1 || $0 !~ /^== exit 0 after [0-9]+ s$/) exit 1
+        for (name in runs) if (runs[name] != 1) exit 1
+      }' "$expected" "$log"
+}
+
+fate_passed() {
+  local name=$1 rep=$2 marker=$3 lines
+  [ -s "$marker" ] && [ -f "$rep" ] && [ ! -L "$rep" ] && [ "$rep" -nt "$marker" ] || return 1
+  mapfile -t lines < "$rep" || return 1
+  [ "${#lines[@]}" -eq 1 ] && [ "${lines[0]}" = "${name#fate-}:0::" ]
+}
+
 stage_fate() {
   local B=$F/build W=$RG_W/fate-run g p re ts t r pass fail nos nor tot v
-  [ -x "$B/ffmpeg" ] || { for g in $(printf '%s\n' "$FGROUPS" | cut -d: -f1) ac3-new-refs ac3-old-refs-fail imf-old-ref-fails; do
+  [ -x "$B/ffmpeg" ] || { for g in fate-run $(printf '%s\n' "$FGROUPS" | cut -d: -f1) ac3-new-refs ac3-old-refs-fail imf-old-ref-fails; do
     rg_item "$g" FAILED "no FFmpeg built for FATE"; done; return 1; }
   rg_fresh "$W"
   make -C "$B" fate-list < /dev/null 2> /dev/null | grep '^fate-' | sort -u > "$W/list-all.txt"
@@ -99,8 +129,22 @@ stage_fate() {
   printf '%s\n' "$FGROUPS" | while IFS=: read -r g p re; do grep -E "$re" "$W/list-all.txt" | sed "s/^/$g /"; done > "$W/selected.txt"
   awk '{print $2}' "$W/selected.txt" | sort -u > "$W/tests.txt"
   echo "FATE: $(wc -l < "$W/list-all.txt") tests with the samples, $(wc -l < "$W/list-nosamples.txt") without; $(wc -l < "$W/tests.txt") selected"
-  # shellcheck disable=SC2046
-  rg_log "$RG_W/logs/fate.log" nice -n 19 make -C "$B" -k -j"$RG_JOBS" $(cat "$W/tests.txt")
+  if ! fate_catalog "$HERE/ref/fate-tests.txt" "$W/selected.txt"; then
+    rg_item fate-run FAILED "the selected FATE tests changed; compare selected.txt with ref/fate-tests.txt"
+    return 1
+  fi
+  local -a jobs
+  mapfile -t jobs < "$W/tests.txt"
+  if [ "${#jobs[@]}" -ne "$(wc -l < "$W/selected.txt")" ]; then
+    rg_item fate-run FAILED "the FATE queue is incomplete"
+    return 1
+  fi
+  if rg_log "$RG_W/logs/fate.log" nice -n 19 make -C "$B" -k -j"$RG_JOBS" "${jobs[@]}" &&
+     fate_finished "$W/tests.txt" "$RG_W/logs/fate.log"; then
+    rg_item fate-run PASSED "${#jobs[@]} selected tests ran once, make succeeded"
+  else
+    rg_item fate-run FAILED "make failed or its test list is incomplete, repeated or unexpected (logs/fate.log)"
+  fi
   # each test: its .rep (field 2: 0 = passed). One that did not pass is NOSAMPLE only when FATE itself says it needs
   # samples and a sample is not there: one that its recipe names, or one that FFmpeg itself named in the test's error
   # output as a file it could not open (the files an IMF composition playlist leads to: its ASSETMAP.xml and track files,
@@ -111,13 +155,18 @@ stage_fate() {
       case $f in *%*) ls "$(dirname "$f")"/* > /dev/null 2>&1 || echo "${f#"$FS"/}" ;; *) [ -e "$f" ] || echo "${f#"$FS"/}" ;; esac
     done
   }
-  res() {
+  failed_report() {
     local rep=$B/tests/data/fate/${1#fate-}.rep
-    if [ -f "$rep" ] && [ "$(cut -d: -f2 "$rep")" = 0 ]; then echo PASS; return; fi
     if ! grep -q -x "$1" "$W/list-nosamples.txt" && [ -n "$(missing "$1")" ]; then echo NOSAMPLE; return; fi
     [ -f "$rep" ] && echo FAIL || echo NORUN
   }
-  while read -r t; do echo "$t $(res "$t")"; done < "$W/tests.txt" > "$W/results.txt"
+  local -A outcomes=()
+  for t in "${jobs[@]}"; do
+    if fate_passed "$t" "$B/tests/data/fate/${t#fate-}.rep" "$W/tests.txt"; then r=PASS
+    else r=$(failed_report "$t"); fi
+    outcomes["$t"]=$r
+    echo "$t $r"
+  done > "$W/results.txt"
   awk '$2 == "NOSAMPLE" {print $1}' "$W/results.txt" | while read -r t; do echo "$t: $(missing "$t" | tr '\n' ' ')"; done \
     > "$RG_W/logs/missing-samples.txt"
   cp "$W/results.txt" "$RG_W/logs/fate-results.txt"
@@ -127,16 +176,16 @@ stage_fate() {
     [ -n "$ts" ] || { rg_item "$g" FAILED "no FATE test of the build matches /$re/ (the tests of what $p changes)"; continue; }
     pass=0; fail=""; nos=""; nor=""
     for t in $ts; do
-      r=$(awk -v t="$t" '$1 == t {print $2}' "$W/results.txt")
+      r=${outcomes[$t]:-NORUN}
       case $r in PASS) pass=$((pass + 1)) ;; FAIL) fail="$fail ${t#fate-}" ;; NOSAMPLE) nos="$nos ${t#fate-}" ;; *) nor="$nor ${t#fate-}" ;; esac
     done
     tot=$(echo $ts | wc -w)
     if [ -n "$fail" ] || [ -n "$nor" ]; then
       rg_item "$g" FAILED "$pass of $tot passed;${fail:+ failed:$fail;}${nor:+ did not run:$nor;}${nos:+ no sample:$nos} ($p)"
-    elif [ $pass = 0 ]; then
-      rg_item "$g" NOT-RUN "all $tot need samples that inputs-ffmpeg.tsv does not have ($p): $(echo $nos | cut -c1-200)"
+    elif [ -n "$nos" ] || [ "$pass" != "$tot" ]; then
+      rg_item "$g" FAILED "$pass of $tot passed; missing samples:$nos (logs/missing-samples.txt) ($p)"
     else
-      rg_item "$g" PASSED "$pass of $tot passed ($p)${nos:+; for want of a sample, not run:$(echo $nos | wc -w) (logs/missing-samples.txt)}"
+      rg_item "$g" PASSED "$pass of $tot passed ($p)"
     fi
   done < <(printf '%s\n' "$FGROUPS")
   # ffmpeg-9946: the new references (_v3, which the tree's ac3.mak names) pass; with the old ones (_v2) the same tests
@@ -382,12 +431,12 @@ stage_hls() {
   export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0}
   if [ -x "$RG_W/hls-after/prefix/bin/ffprobe" ]; then
     rg_log "$L/hls.log" bash "$HERE/tools/hls_variants.sh" "$RG_W/hls-after/prefix/bin" "$RG_W/hls-run"
-    v=$(rg_pass "$L/hls.log" '^ALL PASSED$' '^FAIL')
+    v=$(rg_exact_checks "$L/hls.log" 24 0 "ALL PASSED")
     rg_item hls-one-variant "$(rg_say "$v")" "ffmpeg-9972: $(grep -c '^ok:' "$L/hls.log") ok; $(rg_rest "$v")"
   else rg_item hls-one-variant FAILED "no FFmpeg built with ffmpeg-9972"; fi
   if [ -x "$RG_W/hls-before/prefix/bin/ffprobe" ]; then
     rg_log "$L/hls-before.log" bash "$HERE/tools/hls_variants.sh" "$RG_W/hls-before/prefix/bin" "$RG_W/hls-run-before"
-    v=$(rg_fails "$L/hls-before.log" "$HLS_FAILS_WITHOUT" '^FAIL')
+    v=$(rg_exact_checks "$L/hls-before.log" 24 "$HLS_FAILS_WITHOUT" "SOME FAILED" "$HERE/ref/failures.expected" hls-before)
     rg_item hls-one-variant.without-9972 "$(rg_say "$v")" "$(rg_rest "$v")"
   else rg_item hls-one-variant.without-9972 FAILED "no FFmpeg built without ffmpeg-9972"; fi
   rg_rm "$RG_W/hls-run" "$RG_W/hls-run-before"
@@ -622,7 +671,7 @@ sl_lists() {
 
 # slcheck <variant>: the checks of a variant against "before" ("before" itself is checked as a premise)
 slcheck() {
-  local v=$1 s fr lists gfa gfb kept t gf fc kp ctx o b
+  local v=$1 s fr lists gfa gfb kept t gf fc kp ctx o b fail=0
   while IFS=: read -r s fr lists gfa gfb kept; do
     for t in 1 4; do
       sl_run "$v" "$s" "$t"
@@ -631,21 +680,22 @@ slcheck() {
       read -r gf fc kp <<< "$(sl_sum "$o")"; ctx=$(sl_ctx "$o")
       if [ "$gf $ctx $kp $fc" = "$gfa $gfa $kept $fr" ]; then
         echo "ok: $v $s (frame threads: $t): get_format() $gf, hardware decoders $ctx, kept $kp times, $fc pictures"
-      else echo "FAIL: $v $s (frame threads: $t): get_format() $gf, hardware decoders $ctx, kept $kp times, $fc pictures (want $gfa, $gfa, $kept, $fr)"; fi
+      else echo "FAIL: $v $s (frame threads: $t): get_format() $gf, hardware decoders $ctx, kept $kp times, $fc pictures (want $gfa, $gfa, $kept, $fr)"; fail=1; fi
       read -r gf fc kp <<< "$(sl_sum "$b")"; ctx=$(sl_ctx "$b")
       if [ "$gf $ctx $kp $fc" = "$gfb $gfb 0 $fr" ]; then
         echo "ok: before $s (frame threads: $t): get_format() $gf, hardware decoders $ctx, $fc pictures"
-      else echo "FAIL: before $s (frame threads: $t): get_format() $gf, hardware decoders $ctx, kept $kp times, $fc pictures (want $gfb, $gfb, 0, $fr)"; fi
+      else echo "FAIL: before $s (frame threads: $t): get_format() $gf, hardware decoders $ctx, kept $kp times, $fc pictures (want $gfb, $gfb, 0, $fr)"; fail=1; fi
       if [ "$(sl_bufs "$o" | grep -c '^PIC')" = "$fr" ] && cmp -s <(sl_bufs "$o") <(sl_bufs "$b") &&
          [ "$(sl_lists "$o")" = "$lists" ]; then
         echo "ok: $v $s (frame threads: $t): the buffers of the $fr pictures are those without the patch; scaling lists $lists"
-      else echo "FAIL: $v $s (frame threads: $t): $(sl_bufs "$o" | grep -c '^PIC') pictures, buffers $(cmp -s <(sl_bufs "$o") <(sl_bufs "$b") && echo same || echo different) from those without the patch, scaling lists $(sl_lists "$o") (want $fr, the same, $lists)"; fi
+      else echo "FAIL: $v $s (frame threads: $t): $(sl_bufs "$o" | grep -c '^PIC') pictures, buffers $(cmp -s <(sl_bufs "$o") <(sl_bufs "$b") && echo same || echo different) from those without the patch, scaling lists $(sl_lists "$o") (want $fr, the same, $lists)"; fail=1; fi
       if [ "$(grep -c '^FRAME .* md5 ' "$o.sw")" = "$fr" ] && cmp -s <(grep '^FRAME' "$o.sw") <(grep '^FRAME' "$SL/out/before-$s-t1.sw"); then
         echo "ok: $v $s (frame threads: $t): the $fr pictures of the software decoder are those without the patch with one thread"
-      else echo "FAIL: $v $s (frame threads: $t): the pictures of the software decoder differ from those without the patch with one thread"; fi
+      else echo "FAIL: $v $s (frame threads: $t): the pictures of the software decoder differ from those without the patch with one thread"; fail=1; fi
     done
   done < <(printf '%s\n' "$SL_STREAMS")
   echo "$(grep -c . <<< "$SL_STREAMS") streams, 1 and 4 threads"
+  return "$fail"
 }
 
 stage_slkeep() {
@@ -665,14 +715,15 @@ stage_slkeep() {
   done
   if [ -x "$SL/after/slkeep" ] && [ -x "$SL/before/slkeep" ] && [ -f "$SL/va/drivers/hadesfake_drv_video.so" ]; then
     rg_log "$L/slkeep.log" slcheck after
-    v=$(rg_pass "$L/slkeep.log" '^[1-9][0-9]* streams, 1 and 4 threads$' '^FAIL')
+    v=$(rg_exact_checks "$L/slkeep.log" 24 0 "3 streams, 1 and 4 threads")
     rg_item slkeep "$(rg_say "$v")" "ffmpeg-9977: $(grep -c '^ok:' "$L/slkeep.log") ok; $(rg_rest "$v")"
   else rg_item slkeep FAILED "no libva and fakeva.c, or no FFmpeg with and without ffmpeg-9977"; fi
   while IFS=: read -r m n what; do
     rg_log "$L/build-slkeep-mutant-$m.log" sl_ff "$SL/mutant-$m" - "$HERE/mutants/slkeep-$m.py"
     if [ -x "$SL/mutant-$m/slkeep" ]; then
       rg_log "$L/slkeep-mutant-$m.log" slcheck "mutant-$m"
-      v=$(rg_fails "$L/slkeep-mutant-$m.log" "$n" '^FAIL')
+      v=$(rg_exact_checks "$L/slkeep-mutant-$m.log" 24 "$n" "3 streams, 1 and 4 threads" \
+        "$HERE/ref/failures.expected" "slkeep-mutant-$m")
       rg_item "slkeep.mutant-$m" "$(rg_say "$v")" "$what: $(rg_rest "$v")"
     else
       rg_item "slkeep.mutant-$m" FAILED "the mutant does not build or its edit is no longer in the patch: $(grep -a -m1 -E '^FF: |EDIT NOT' "$L/build-slkeep-mutant-$m.log")"
