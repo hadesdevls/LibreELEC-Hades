@@ -63,6 +63,7 @@ VISC = 'xbmc/video/VideoInfoScanner.cpp'
 FTTF = 'xbmc/guilib/GUIFontTTF.cpp'
 FPO, OWN = G + 'FramePackedOwn.h', G + 'OwnScanout.cpp'
 HWMON = 'xbmc/platform/linux/HwmonSensors.h'
+DWAIT = 'xbmc/windowing/gbm/DisplayWait.h'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
 LS, WSG, EGLES = G + 'drm/LinkStatus.h', G + 'WinSystemGbm.cpp', G + 'WinSystemGbmGLESContext.cpp'
 FPO_GATE = '  return framePackedByOffsets && gles && window == Asked::REFUSED;'
@@ -9633,4 +9634,27 @@ MUTANTS += [
       {'hwmon': 1}),
     m('hwmon-gui-waits', 'xbmc/windows/GUIWindowSystemInfo.cpp',
       [('m_sensors.Get(false)', 'm_sensors.Get(true)')], {'hwmon_src': 1}),
+    # ---- the wait for a slow display after a change of mode (DisplayWait.h)
+    m('dwait-sum', DWAIT, [('    m_backForVideo = now + std::clamp', '    m_backForVideo = m_back + std::clamp')],
+      {'display_wait': 2}),
+    m('dwait-no-limit', DWAIT,
+      [('std::clamp<int64_t>(wait, 0, MAX_SECONDS * 1000)', 'std::max<int64_t>(wait, 0)')], {'display_wait': 1}),
+    m('dwait-any-connection', DWAIT, [('connector + ": " + display', 'display')], {'display_wait': 1}),
+    m('dwait-without-video', DWAIT, [('return video && now >= m_back', 'return now >= m_back')],
+      {'display_wait': 2}),
+    m('dwait-ok-ends-delay', DWAIT, [('m_backForVideo = m_back; }', 'm_backForVideo = m_back = 0; }')],
+      {'display_wait': 1}),
+    m('dwait-every-signal', DWAIT, [('return std::exchange(m_video, video) != video;', 'return m_video = video, true;')],
+      {'display_wait': 2}),
+    m('dwait-not-after-stall', EGLES, [('    StartDisplayReset();\n', '')], {'display_wait_src': 1}),
+    m('dwait-takes-ok-of-question', 'xbmc/application/Application.cpp',
+      [('      !CServiceBroker::GetGUI()->GetWindowManager().HasModalDialog(true) &&\n'
+        '      CServiceBroker::GetWinSystem()->EndDisplayWait())',
+        '      CServiceBroker::GetWinSystem()->EndDisplayWait())')], {'display_wait_src': 1}),
+    m('dwait-on', 'system/settings/settings.xml',
+      [('<setting id="videoscreen.hadesdisplaywait" type="integer" label="65900" help="65901">\n'
+        '          <requirement>HAVE_GBM</requirement>\n          <level>2</level>\n          <default>0<',
+        '<setting id="videoscreen.hadesdisplaywait" type="integer" label="65900" help="65901">\n'
+        '          <requirement>HAVE_GBM</requirement>\n          <level>2</level>\n          <default>3<')],
+      {'display_wait_src': 1}),
 ]

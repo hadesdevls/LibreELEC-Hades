@@ -404,7 +404,7 @@ void TheSource()
                         "if (!RESOLUTION_IN_PLACE::InPlace(facts))\n    return false;",
                         "if (!m_DRM->SetMode(res))\n    return false;"})
     Has(sip, s, "CWinSystemGbm::SetResolutionInPlace()");
-  for (const char* s : {"OnLostDevice", "SetVideoMode", "FlipPage", "m_dispResetTimer", "QueueLinkDepth",
+  for (const char* s : {"OnLostDevice", "SetVideoMode", "FlipPage", "DisplayReset", "QueueLinkDepth",
                         "AllowModeset", "SetActive"})
     Lacks(sip, s, "CWinSystemGbm::SetResolutionInPlace()");
   const std::string facts = Body(gbm, "RESOLUTION_IN_PLACE::Facts CWinSystemGbm::ResolutionInPlaceFacts(");
@@ -431,7 +431,7 @@ void TheSource()
   // (SetFullScreen() as it was: it tells the loss, selects, commits)
   const std::string sfs = Body(gbm, "bool CWinSystemGbm::SetFullScreen(");
   for (const char* s : {"if (!std::exchange(m_displayLostSent, false))\n    OnLostDevice();",
-                        "auto result = m_DRM->SetVideoMode(res, bo);", "m_dispResetTimer.Set(delay);"})
+                        "auto result = m_DRM->SetVideoMode(res, bo);", "StartDisplayReset();"})
     Has(sfs, s, "CWinSystemGbm::SetFullScreen()");
 
   const std::string gles = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
