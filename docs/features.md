@@ -544,6 +544,12 @@ Nothing gets louder than it was. A change is heard without a click, and can be u
 
 **Where.** Ctrl+Shift+E on a keyboard, or the blue key of a remote held down, while the video is on the screen; *Swap the eyes* in the 3D menu of the player and in its video settings; or the action `StereoSwapEyes` on any key of a keymap. For a film whose own two pictures are the wrong way round, use *Invert stereoscopic 3D mode (flip eyes)* in the player's video settings instead: it changes only the film, is kept with it, and works for every 3D video, also for 3D Blu-ray and MV-HEVC.
 
+### Test patterns for 3D
+
+**What it does.** Eight cards for a 3D television or projector and its glasses, with a sentence that says what each one must look like. Which eye sees what: an arrow to the left with an L, and an arrow to the right with an R, so nobody needs to tell colors apart. What leaks from one eye to the other: red against green, and white against black beside patches of 1, 2, 3, 5 and 10 % of the light of white, to read how much. Lines of one, two and four pixels, upright and lying, beside an even grey: where the lines look like the grey, that detail does not reach the eye. Five boxes from the farthest to the nearest. And black, white and a grey ramp, to set the picture as it is seen through the glasses.
+
+**Where.** *System > Picture calibration > Show test patterns*. They come in the three shapes of 3D films: a whole 1920x1080 picture for each eye, side by side, and top and bottom. They are sent as any 3D film is, so they show what *Switch the display to 3D (HDMI)* does on your display.
+
 ### The depth of the whole 3D picture
 
 **What it does.** Moves all of a 3D film nearer or farther, with its subtitles and menus. A film is made for one size of screen: on a wide one everything stands farther back, and on a small one nearer. Below 0 the picture goes back behind the screen, which also calms things that leave it too much or are cut by its edges; above 0 it comes towards you. It works for every 3D video (3D Blu-ray, MV-HEVC, side by side, top and bottom) and in every 3D output.

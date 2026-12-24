@@ -1168,6 +1168,7 @@ build() {
                          $S/stereo/pc3d_test.cpp -o $D/t ;;
       # (1.2.3: 3D subtitles and bitmaps of their shape, the stop of 3D, fewer lines told, the waits of a source)
       # (3.0: the eyes of a 3D output swapped, and those of a film inverted)
+      ui3d_src) cp $S/stereo/ui3d_src.py $D/t ;;
       swapeyes) $RG_PY $S/stereo/swapeyes_gen.py $K $D/gen && $CXX ${WERR:-} $SAN -DKODI_TREE="\"$K\"" \
                   -I $D/gen -I $X $S/stereo/swapeyes_test.cpp -o $D/t ;;
       # (3.0: the depth of the whole 3D picture)
@@ -1717,6 +1718,7 @@ run() {
     projector_control-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
     by_hand_src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
+    ui3d_src) $RG_PY $D/t $K $H/../../../packages/mediacenter ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|hdr10plusdp_src|dvtrydisplay_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
@@ -1875,6 +1877,7 @@ pass_re() {
     signal_src) echo '^SIGNAL-SRC PASSED$' ;;
     sdr_gamut_src) echo '^SDR-GAMUT-SRC PASSED$' ;;
     subtitle_bars_src) echo '^SUBTITLE-BARS-SRC PASSED$' ;;
+    ui3d_src) echo '^UI3D-SRC PASSED$' ;;
     settings_default_src) echo '^SETTINGS-DEFAULT-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
     filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
@@ -3171,7 +3174,7 @@ stage_stereo() {
   inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
   GT=$(gtest) || rg_fail "googletest of the build folder"
   check offsets aus depth autodepth autodepth_gl hdr3d_gl hdrdepth_gl stereo3d fpown_gl fpown_src fpdumb_gl fpeyes_gl \
-    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d swapeyes picturedepth libasspar
+    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d swapeyes picturedepth ui3d_src libasspar
   must_fail autodepth-old-rule 3
   must_fail hdr3d_gl-old-rule 19
   # (2.0, issue #50: and a 2D picture placed as Kodi gives it in every eye, 5 more; and native output that steps
@@ -3191,7 +3194,7 @@ stage_stereo() {
   # (1.2.3: the kernel's rule with another alignment: Kodi would draw the right eye where nvidia-drm does not read it)
   must_fail fpeyes_gl-kernel-mutant 1
   mutants offsets aus depth autodepth autodepth_gl hdr3d_gl hdrdepth_gl stereo3d fpown_gl fpown_src fpdumb_gl fpeyes_gl \
-    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d swapeyes picturedepth libasspar
+    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d swapeyes picturedepth ui3d_src libasspar
   mutants_clean
 }
 

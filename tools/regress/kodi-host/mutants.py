@@ -2817,6 +2817,17 @@ MUTANTS = [
     m('swapeyes-invert-by-hand-only-before', 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp',
       [('    if (m_processInfo.GetVideoSettings().m_StereoInvert)\n', '    if (m_processInfo.GetVideoSettings().m_StereoInvert &&\n        m_processInfo.GetVideoSettings().m_StereoMode != 0)\n')],
       {'swapeyes': 18}),
+    # (3.0: the test patterns of 3D and the 3D menu of the two skins; ui3d_src.py)
+    m('ui3d-cards-in-another-order', 'xbmc/settings/HadesPatterns3D.h',
+      [('    Card{66975, 66976}, // crosstalk, by colour\n    Card{66977, 66978}, // crosstalk, measured\n',
+        '    Card{66977, 66978}, // crosstalk, measured\n    Card{66975, 66976}, // crosstalk, by colour\n')],
+      {'ui3d_src': 1}),
+    m('ui3d-a-card-less', 'xbmc/settings/HadesPatterns3D.h',
+      [('    Card{66987, 66988}, // greys\n', '')], {'ui3d_src': 2}),
+    m('ui3d-always-the-first-card', 'xbmc/settings/DisplaySettings.cpp',
+      [('    item.SetStartOffset(start);', '    item.SetStartOffset(0);')], {'ui3d_src': 1}),
+    m('ui3d-menu-of-one-skin', 'addons/skin.estuary/xml/Includes_SettingsDialog.xml',
+      [('<onclick>StereoSwapEyes</onclick>', '<onclick>noop</onclick>')], {'ui3d_src': 2}),
     # (3.0: the depth of the whole 3D picture; picturedepth_test.cpp, and the meter in autodepth_gl_test.cpp)
     m('picturedepth-the-other-way', 'xbmc/cores/VideoPlayer/VideoRenderers/StereoPictureDepth.h',
       [('  return view == RenderStereoView::LEFT ? move : -move;', '  return view == RenderStereoView::LEFT ? -move : move;')],

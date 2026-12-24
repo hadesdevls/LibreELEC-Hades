@@ -7,7 +7,7 @@ PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE="https://github.com/hadesdevls/LibreELEC-Hades"
 PKG_URL=""
 PKG_DEPENDS_TARGET="toolchain Python3:host x265:host"
-PKG_LONGDESC="The test patterns of Kodi (System > Picture calibration > Test patterns) in SDR, HDR10 and Dolby Vision, made at build time."
+PKG_LONGDESC="The test patterns of Kodi (System > Picture calibration > Test patterns) in SDR, HDR10, Dolby Vision and 3D, made at build time."
 PKG_TOOLCHAIN="manual"
 # the clips of "Check this setup" give the colour maths, the HEVC and Matroska writers and the RPU writer
 # (their files, not their build): a change in them makes these patterns again
@@ -17,7 +17,7 @@ PKG_NEED_UNPACK="$(get_pkg_directory hades-check)/clips"
 # without loss by x265, which runs on the build host only (x265:host, outside the toolchain's PATH, as
 # for hades-check); no encoder goes into the image. The host test of the files is
 # tests/check_patterns_tests.py (it does not run in the build): every sample decodes to the code asked
-# for, the chapters, the colour, the HDR metadata and the level 1 of every RPU. It reads the RPUs with
+# for, the chapters, the colour, the HDR metadata, the level 1 of every RPU, and in 3D what each eye gets. It reads the RPUs with
 # hades-check's tests/dovi_blocks.c, built as hades-check's tests/run_tests.sh builds it. Two more host tests take
 # Kodi's own code on a software OpenGL ES, built as tools/regress/dvbridge builds its tests (rg_bridge):
 #  - tests/patterns_bridge_test.c: the Dolby Vision file through Kodi's Dolby Vision bridge (tools/dvbridge): the

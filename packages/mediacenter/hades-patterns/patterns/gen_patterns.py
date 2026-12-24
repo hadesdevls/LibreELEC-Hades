@@ -7,7 +7,9 @@ regions and their codes). And one more of Dolby Vision, "Dolby Vision black": th
 for 4000 cd/m2, brighter than the peak any TV declares, so that a TV that maps the picture itself maps them and
 applies to them the black adjustment of Hades (videoscreen.hadesdvblackstep, which moves the trim offset of the
 metadata; issue #37: a TV applies trims only to a video mastered brighter than its own target). And two for the
-trials of a way of sending a signal (CWinSystemGbm::RunDVTrial()): one card in Dolby Vision, and in HDR10+. Runs at build time on the build host: x265 encodes, the rest is Python of this
+trials of a way of sending a signal (CWinSystemGbm::RunDVTrial()): one card in Dolby Vision, and in HDR10+. And
+three of 3D (3.0; views_3d()): a picture of its own for each eye, side by side with every pixel of each, side by
+side at half the width, and top and bottom at half the height. Runs at build time on the build host: x265 encodes, the rest is Python of this
 directory and of the clips of "Check this setup" (hades-check: card.py, hevc.py, mkv.py, dovi.py), standard
 library only. Deterministic: the same bytes on every run.
 
@@ -21,6 +23,7 @@ as the others.
 usage: gen_patterns.py --clips <hades-check clips dir> --x265 <x265> --out <dir> [--only <id,...>]
 """
 import argparse
+import collections
 import hashlib
 import json
 import math
@@ -60,6 +63,17 @@ FORMATS = [
     {"id": "hdr10plus", "label": "HDR10+ trial", "file": "hades-trial-hdr10plus.mkv",
      "width": 3840, "height": 2160, "bits": 10, "signal": "pq", "matrix": 9, "transfer": 16,
      "primaries": 9, "hdr10plus": True},
+    # (3D: "eye" is the size of the picture of each eye, "views" where the right one starts, "stereo" Matroska's
+    # StereoMode: 1 side by side, 3 top and bottom, both with the left eye first)
+    {"id": "3dfull", "label": "3D, side by side, whole", "file": "hades-patterns-3d-full.mkv", "width": 3840,
+     "height": 1080, "bits": 8, "signal": "sdr", "matrix": 1, "transfer": 1, "primaries": 1,
+     "eye": (1920, 1080), "right": (1920, 0), "stereo": 1},
+    {"id": "3dsbs", "label": "3D, side by side, half", "file": "hades-patterns-3d-sbs.mkv", "width": 1920,
+     "height": 1080, "bits": 8, "signal": "sdr", "matrix": 1, "transfer": 1, "primaries": 1,
+     "eye": (960, 1080), "right": (960, 0), "stereo": 1},
+    {"id": "3dtab", "label": "3D, top and bottom, half", "file": "hades-patterns-3d-tab.mkv", "width": 1920,
+     "height": 1080, "bits": 8, "signal": "sdr", "matrix": 1, "transfer": 1, "primaries": 1,
+     "eye": (1920, 540), "right": (0, 540), "stereo": 3},
 ]
 
 # grid of 1920x1080 (as card.py): rectangles in grid pixels, multiples of 8, doubled at 3840x2160
@@ -274,9 +288,114 @@ def patterns_black():
     return out
 
 
+# ------------------------------------------------------------------------------------------------- 3D
+
+# a region of lines instead of one colour: "upright" (columns) or "lying" (rows), n pixels of a and n of b in turn from
+# its corner (x0, y0), of the same chroma
+Lines = collections.namedtuple("Lines", "way a b n x0 y0")
+DIGITS = {"2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
+          "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010")}
+
+
+def glyphs(text, x, y, dot):
+    """the dots of a text from (x, y) on, as rectangles of the grid"""
+    out = []
+    for n, ch in enumerate(text):
+        for row, bits in enumerate(DIGITS.get(ch) or card.FONT[ch]):
+            for col, on in enumerate(bits):
+                if on == "1":
+                    x0, y0 = x + (n * card.ADVANCE + col) * dot, y + row * dot
+                    out.append((x0, y0, x0 + dot, y0 + dot))
+    return out
+
+
+def outline(c):
+    """a frame on the screen itself, the same for both eyes: what they hold on to"""
+    x0, y0, x1, y1, t = 80, 40, 1840, 1040, 8
+    return [((x0, y0, x1, y0 + t), c), ((x0, y1 - t, x1, y1), c), ((x0, y0, x0 + t, y1), c), ((x1 - t, y0, x1, y1), c)]
+
+
+def arrow(left, c):
+    """an arrow to the left on the left side with an L under it, or its mirror with an R"""
+    rects = [(240 + 8 * i, 440 - 8 * (i + 1), 248 + 8 * i, 440 + 8 * (i + 1)) for i in range(30)]
+    rects.append((480, 360, 800, 520))
+    if not left:
+        rects = [(GW - x1, y0, GW - x0, y1) for x0, y0, x1, y1 in rects]
+    return [(r, c) for r in rects + glyphs("L" if left else "R", 520 if left else GW - 640, 744, 24)]
+
+
+# the light of the patches of "Crosstalk, measured", in % of that of white
+LEAKS = (1, 2, 3, 5, 10)
+# how far to the right the picture of the left eye is of that of the right one for each box of "Depth", in pixels of a
+# picture 1920 wide: less than 0 is behind the screen, more is before it
+DISPARITIES = (-16, -8, 0, 8, 16)
+
+
+def cards_3d():
+    """[(name, rects for the left eye, rects for the right eye)] on black, on the grid of one eye (1920x1080)"""
+    white, frame = grey_sdr(100), outline(grey_sdr(40))
+    out = [("Which eye: arrow to the left and L for the left eye, arrow to the right and R for the right eye",
+            frame + arrow(True, white), frame + arrow(False, white))]
+    out.append(("Crosstalk by colour: red for the left eye, green for the right eye",
+                frame + [(centred(0.25), colour_sdr((1, 0, 0), "red"))],
+                frame + [(centred(0.25), colour_sdr((0, 1, 0), "green"))]))
+
+    # white for one eye where the other one has black, with patches of known light beside it for that other eye
+    # (the light that they give on a display of gamma 2.4)
+    def leak(y):
+        patches = [((1032 + 136 * k, y, 1032 + 136 * k + 120, y + 248), grey_sdr(100.0 * (v / 100.0) ** (1 / 2.4)))
+                   for k, v in enumerate(LEAKS)]
+        for k, v in enumerate(LEAKS):
+            wide = (len(str(v)) * card.ADVANCE - 1) * 8
+            patches += [(r, white) for r in glyphs(str(v), 1032 + 136 * k + r8((120 - wide) / 2.0), y + 288, 8)]
+        return patches
+
+    block = lambda y: [((200, y, 960, y + 360), white)]
+    out.append(("Crosstalk, measured: patches of %s and %d %% of the light of white" %
+                (", ".join("%d" % v for v in LEAKS[:-1]), LEAKS[-1]),
+                frame + block(120) + leak(600), frame + leak(120) + block(600)))
+    # (the last column: an even grey of the same light as the lines, which is what lines that are lost look like)
+    lines = []
+    for k, n in enumerate((1, 2, 4)):
+        x = 112 + 448 * k
+        lines += [((x, 104, x + 352, 456), Lines("upright", white, grey_sdr(0), n, 0, 0)),
+                  ((x, 520, x + 352, 872), Lines("lying", white, grey_sdr(0), n, 0, 0))]
+        lines += [(r, white) for r in glyphs(str(n), x + 152, 928, 8)]
+    lines.append(((1456, 104, 1808, 872), grey_sdr(100.0 * 0.5 ** (1 / 2.4))))
+    out.append(("Resolution of each eye: lines of 1, 2 and 4 pixels, upright and lying, and an even grey of their light",
+                frame + lines, frame + lines))
+    eyes = ([], [])
+    for k, d in enumerate(DISPARITIES):
+        for rects, move in zip(eyes, (d // 2, -(d // 2))):
+            x = 168 + 336 * k + move
+            rects.append(((x, 400, x + 240, 640), grey_sdr(75)))
+            rects.extend((r, grey_sdr(0)) for r in glyphs(str(k + 1), x + 64, 440, 24))
+    out.append(("Depth: 1 is the farthest, 3 is on the screen, 5 is the nearest", frame + eyes[0], frame + eyes[1]))
+    # the black, the white and the greys of the SDR patterns, the same in both eyes: through the glasses 3D is darker
+    sdr = patterns_sdr()
+    for k in (0, 2, 3):
+        out.append(("Both eyes: " + sdr[k][0], sdr[k][2], sdr[k][2]))
+    return out
+
+
+def patterns_3d(f):
+    """the cards of 3D as the frame of a format, in its pixels"""
+    (ew, eh), out = f["eye"], []
+    for name, left, right in cards_3d():
+        rects = []
+        for view, (dx, dy) in ((left, (0, 0)), (right, f["right"])):
+            for (x0, y0, x1, y1), c in view:
+                r = (dx + x0 * ew // GW, dy + y0 * eh // GH, dx + x1 * ew // GW, dy + y1 * eh // GH)
+                rects.append((r, c._replace(x0=r[0], y0=r[1]) if isinstance(c, Lines) else c))
+        out.append((name, grey_sdr(0), rects))
+    return out
+
+
 # --------------------------------------------------------------------------------------------- raster
 
 def scaled(f, rect):
+    if "eye" in f:  # (already in its pixels: patterns_3d())
+        return rect
     s = f["width"] // GW
     return tuple(v * s for v in rect)
 
@@ -308,17 +427,32 @@ def spans(f, bg, rects):
 
 def planes(f, bg, rects):
     """the picture as three planes of codes (8 bits, or 16-bit little endian), 4:2:0; every edge is even, so
-    each chroma sample belongs to one region"""
+    each chroma sample belongs to one region (of lines, both have the same chroma)"""
     big = f["bits"] > 8
 
     def run(code, n):
         return (code.to_bytes(2, "little") if big else bytes((code,))) * n
 
+    def luma(v, a, b, y):
+        if not isinstance(v, Lines):
+            return run(v[0], b - a)
+        if v.way == "lying":
+            return run((v.a, v.b)[(y - v.y0) // v.n % 2][0], b - a)
+        first = (a - v.x0) % (2 * v.n) * (2 if big else 1)
+        pair = run(v.a[0], v.n) + run(v.b[0], v.n)
+        return (pair * ((b - a) // (2 * v.n) + 2))[first:first + (b - a) * (2 if big else 1)]
+
     y_plane, cb_plane, cr_plane = [], [], []
     for y0, y1, row in spans(f, bg, rects):
         if y0 % 2 or y1 % 2 or any(a % 2 or b % 2 for a, b, _ in row):
             raise SystemExit("an edge of a pattern is not even")
-        y_plane.append(b"".join(run(v[0], b - a) for a, b, v in row) * (y1 - y0))
+        if any(isinstance(v, Lines) and v.a[1:] != v.b[1:] for _, _, v in row):
+            raise SystemExit("lines of two chromas")
+        if any(isinstance(v, Lines) and v.way == "lying" for _, _, v in row):
+            y_plane.extend(b"".join(luma(v, a, b, y) for a, b, v in row) for y in range(y0, y1))
+        else:
+            y_plane.append(b"".join(luma(v, a, b, y0) for a, b, v in row) * (y1 - y0))
+        row = [(a, b, v.a if isinstance(v, Lines) else v) for a, b, v in row]
         cb_plane.append(b"".join(run(v[1], (b - a) // 2) for a, b, v in row) * ((y1 - y0) // 2))
         cr_plane.append(b"".join(run(v[2], (b - a) // 2) for a, b, v in row) * ((y1 - y0) // 2))
     return b"".join(y_plane), b"".join(cb_plane), b"".join(cr_plane)
@@ -430,6 +564,7 @@ def encode(x265, f, pats, path, log, master_display=None, cll=None):
 CHAPTERS, EDITION, EDITION_UID, EDITION_DEFAULT = 0x1043A770, 0x45B9, 0x45BC, 0x45DB
 ATOM, CHAPTER_UID, TIME_START, TIME_END, DISPLAY, CHAP_STRING, CHAP_LANGUAGE = \
     0xB6, 0x73C4, 0x91, 0x92, 0x80, 0x85, 0x437C
+DISPLAY_WIDTH, DISPLAY_HEIGHT = 0x54B0, 0x54BA
 
 
 def write_mkv(path, f, hv, aus, names, colour, mastering, cll, dv):
@@ -453,8 +588,11 @@ def write_mkv(path, f, hv, aus, names, colour, mastering, cll, dv):
         xy = [c for p in prim for c in p] + list(white)
         col += m.master(m.MASTERING, *[m.flt(i, v) for i, v in zip(m.MASTERING_IDS, xy)],
                         m.flt(m.LUMINANCE_MAX, lmax), m.flt(m.LUMINANCE_MIN, lmin))
+    # (3D: how the two views lie, and the size that each is shown at)
+    stereo = [m.uint(m.STEREO_MODE, f["stereo"]), m.uint(DISPLAY_WIDTH, GW), m.uint(DISPLAY_HEIGHT, GH)] \
+        if "stereo" in f else []
     video = m.master(m.VIDEO, m.uint(m.PIXEL_WIDTH, f["width"]), m.uint(m.PIXEL_HEIGHT, f["height"]),
-                     m.uint(m.FLAG_INTERLACED, 2), m.master(m.COLOUR, col))
+                     m.uint(m.FLAG_INTERLACED, 2), *stereo, m.master(m.COLOUR, col))
     entry = [m.uint(m.TRACK_NUMBER, 1), m.uint(m.TRACK_UID, 1), m.uint(m.TRACK_TYPE, 1), m.uint(m.FLAG_LACING, 0),
              m.text(m.LANGUAGE, "und"), m.text(m.CODEC_ID, "V_MPEGH/ISO/HEVC"), m.el(m.CODEC_PRIVATE, hv),
              m.uint(m.DEFAULT_DURATION, (2 * 1000000000 * den + num) // (2 * num))]
@@ -517,6 +655,9 @@ def make(f, pats, x265, out_dir, tmp):
     entry = {"file": f["file"], "format": f["id"], "label": f["label"], "width": f["width"],
              "height": f["height"], "bit_depth": f["bits"], "range": "limited", "fps": list(FPS), "hold_ms": HOLD_MS,
              "colour": {"matrix": f["matrix"], "transfer": f["transfer"], "primaries": f["primaries"]}}
+    if "eye" in f:
+        (ew, eh), (rx, ry) = f["eye"], f["right"]
+        entry["views"] = {"left": [0, 0, ew, eh], "right": [rx, ry, rx + ew, ry + eh]}
     md = cll = mastering = None
     lights = []
     if f["signal"] == "pq":
@@ -569,7 +710,9 @@ def make(f, pats, x265, out_dir, tmp):
     chapters = []
     for k, (name, bg, rects) in enumerate(pats):
         c = {"name": name, "start_ms": k * HOLD_MS, "background": list(bg),
-             "regions": [{"rect": list(scaled(f, r)), "codes": list(v)} for r, v in rects]}
+             "regions": [{"rect": list(scaled(f, r)), "codes": list(v.a), "lines": v.way, "other": list(v.b),
+                          "pixels": v.n} if isinstance(v, Lines) else {"rect": list(scaled(f, r)), "codes": list(v)}
+                         for r, v in rects]}
         if lights:
             c["max_nits"] = round(lights[k][0], 3)
             c["mean_nits"] = round(lights[k][1], 3)
@@ -592,6 +735,9 @@ def load_clips(d):
 
 
 def all_patterns(fid):
+    for f in FORMATS:
+        if f["id"] == fid and "eye" in f:
+            return patterns_3d(f)
     return {"sdr": patterns_sdr, "dv81black": patterns_black, "converter": converter_card,
             "hdr10plus": converter_card}.get(fid, patterns_hdr)()
 

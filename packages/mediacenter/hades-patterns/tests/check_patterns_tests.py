@@ -9,11 +9,16 @@
     (1000 cd/m2, and 4000 for "Dolby Vision black") and the light levels of patterns.json; in Dolby Vision the
     configuration record (profile 8, compatibility 1, an RPU) and, in each picture, the RPU's level 1 as
     patterns.json has it, and its mastering display: source_max_pq and the level 6 of that peak;
-  - patterns.json lists what was made, with the right size and SHA256.
+  - patterns.json lists what was made, with the right size and SHA256;
+  - in 3D (3.0) FFmpeg takes the file for a video of two views with the left one first, and each card gives each eye
+    what its name says, read from the decoded picture alone (eyes_of_card()): the arrows and what is beside them, the
+    red and the green, the light of the patches where the other eye has white, the lines pixel by pixel, how far each
+    box of the depth is from one eye to the other, and the same picture in both where it has to be.
 MUTATE=1 changes one code of what is expected (pattern 2 or the last if shorter, first region, Y + 1): every format must then fail.
+MUTATE=eyes gives each eye the view of the other one, and MUTATE=flat the left view to both: every format of 3D must fail.
 
 usage: check_patterns_tests.py --clips <hades-check clips> --ffmpeg <ffmpeg> --ffprobe <ffprobe> --dir <dir>
-                               --dovi-blocks <dovi_blocks of hades-check/tests>
+                               --dovi-blocks <dovi_blocks of hades-check/tests> [--only <id,...>]
 Prints "ok:"/"FAIL:" lines and "PASSED"/"FAILED: n".
 """
 import argparse
@@ -52,8 +57,106 @@ def probe(ffprobe, path, *args):
     return json.loads(out)
 
 
+# the frames of 3D, written here: the size of each view, where the right one starts, and how FFmpeg calls the layout
+VIEWS = {"3dfull": ((1920, 1080), (1920, 0), "side by side"), "3dsbs": ((960, 1080), (960, 0), "side by side"),
+         "3dtab": ((1920, 540), (0, 540), "top and bottom")}
+
+
+class View:
+    """the picture of one eye in a decoded frame (4:2:0 of 8 bits), read at the places of a picture of 1920x1080"""
+
+    def __init__(self, pic, w, h, size, at):
+        self.pic, self.w, self.h, self.size, self.at = pic, w, h, size, at
+
+    def y(self, x, y):  # the luma at a pixel of the view
+        return self.pic[(self.at[1] + y) * self.w + self.at[0] + x]
+
+    def code(self, x, y):  # the code at a place of the picture of 1920x1080
+        fx, fy = self.at[0] + x * self.size[0] // 1920, self.at[1] + y * self.size[1] // 1080
+        c = self.w * self.h + fy // 2 * (self.w // 2) + fx // 2
+        return (self.pic[fy * self.w + fx], self.pic[c], self.pic[c + self.w * self.h // 4])
+
+    def lit(self, y, above=60, x0=100, x1=1820):  # the runs of a row brighter than that, in places of 1920
+        out, step = [], 1920 // self.size[0]
+        for x in range(x0, x1, step):
+            on = self.code(x, y)[0] > above
+            if on and (not out or out[-1][1] != x):
+                out.append([x, x])
+            if on:
+                out[-1][1] = x + step
+        return out
+
+    def bytes(self):
+        (w, h), (x, y) = self.size, self.at
+        rows = [self.pic[(y + r) * self.w + x:(y + r) * self.w + x + w] for r in range(h)]
+        for plane in (0, 1):
+            base = self.w * self.h + plane * (self.w * self.h // 4)
+            rows += [self.pic[base + ((y + r) // 2) * (self.w // 2) + x // 2:][:w // 2] for r in range(0, h, 2)]
+        return b"".join(rows)
+
+
+def eyes_of_card(k, left, right):
+    """what is wrong with what card k gives each eye ([] for nothing)"""
+    bad = []
+
+    def want(ok, what):
+        if not ok:
+            bad.append("card %d: %s" % (k + 1, what))
+
+    def light(code):  # % of the light of white on a display of gamma 2.4
+        return 100.0 * (max(code[0] - 16, 0) / 219.0) ** 2.4
+
+    if k == 0:
+        for eye, name in ((left, "left"), (right, "right")):
+            spans = [eye.lit(y) for y in (240, 320, 440, 556, 636)]
+            want(all(len(s) == 1 for s in spans), "the %s eye has one arrow" % name)
+            if any(len(s) != 1 for s in spans):
+                continue
+            ends = [s[0][0 if name == "left" else 1] for s in spans]
+            tips = ends if name == "left" else [1920 - e for e in ends]
+            want(tips[2] < tips[1] == tips[3] < tips[0] == tips[4] and abs(tips[2] - 240) <= 2,
+                 "the arrow of the %s eye points %s (%s)" % (name, name, ends))
+            want(all((s[0][1] <= 960) if name == "left" else (s[0][0] >= 960) for s in spans),
+                 "the arrow of the %s eye is on its side" % name)
+        # (what is under them: an L has its foot, an R the two strokes of its top)
+        want(len(left.lit(744 + 12)) == 1 and left.lit(744 + 12)[0][1] - left.lit(744 + 12)[0][0] <= 28 and
+             left.lit(744 + 156)[0][1] - left.lit(744 + 156)[0][0] >= 116, "an L for the left eye")
+        want(len(right.lit(744 + 36)) == 2 and len(right.lit(744 + 156)) == 2, "an R for the right eye")
+    elif k == 1:
+        want(left.code(960, 540) == (63, 102, 240), "red for the left eye (%s)" % (left.code(960, 540),))
+        want(right.code(960, 540) == (173, 42, 26), "green for the right eye (%s)" % (right.code(960, 540),))
+    elif k == 2:
+        for y, white, dark, name in ((300, left, right, "above"), (780, right, left, "below")):
+            want({white.code(x, y)[0] for x in range(208, 952, 8)} == {235} and
+                 {dark.code(x, y)[0] for x in range(208, 952, 8)} == {16}, "white for one eye on black %s" % name)
+            got = [light(dark.code(1032 + 136 * i + 60, y - 100)) for i in range(5)]
+            want(all(abs(g_ - w_) <= 0.12 for g_, w_ in zip(got, (1, 2, 3, 5, 10))),
+                 "the light of the patches %s, %% of white: %s" % (name, ["%.2f" % v for v in got]))
+            want({white.code(x, y - 100)[0] for x in range(1000, 1800, 8)} == {16}, "only one eye has patches %s" % name)
+    elif k == 3:
+        want(left.bytes() == right.bytes(), "the same lines for both eyes")
+        w, h = left.size
+        for i, n in enumerate((1, 2, 4)):
+            x, y = (112 + 448 * i) * w // 1920, 104 * h // 1080
+            row = [left.y(x + p, y + 5) for p in range(352 * w // 1920)]
+            want(row == [(235, 16)[p // n % 2] for p in range(len(row))], "upright lines of %d of its pixels" % n)
+            y = 520 * h // 1080
+            column = [left.y(x + 5, y + p) for p in range(352 * h // 1080)]
+            want(column == [(235, 16)[p // n % 2] for p in range(len(column))], "lying lines of %d of its pixels" % n)
+        want(abs(light(left.code(1600, 500)) - 50) <= 0.6, "a grey of half the light beside them")
+    elif k == 4:
+        a, b = left.lit(420), right.lit(420)
+        got = [p[0] - q[0] for p, q in zip(a, b)]
+        want(got == [-16, -8, 0, 8, 16] and [p[1] - q[1] for p, q in zip(a, b)] == got and len(a) == len(b) == 5,
+             "the boxes from the farthest to the nearest (%s)" % got)
+    else:
+        want(left.bytes() == right.bytes(), "the same picture for both eyes")
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--only", default="")
     ap.add_argument("--clips", required=True)
     ap.add_argument("--ffmpeg", required=True)
     ap.add_argument("--ffprobe", required=True)
@@ -62,13 +165,18 @@ def main():
     a = ap.parse_args()
     g.load_clips(os.path.abspath(a.clips))
     mutate = os.environ.get("MUTATE") == "1"
+    eyes = os.environ.get("MUTATE") if os.environ.get("MUTATE") in ("eyes", "flat") else ""
+    only = [s for s in a.only.split(",") if s]
     meta = json.load(open(os.path.join(a.dir, "patterns.json"), encoding="utf-8"))
     check(meta["hold_ms"] == g.HOLD_MS, "patterns.json: hold of %d ms" % meta["hold_ms"])
     made = {e["format"]: e for e in meta["formats"]}
-    check(set(made) == {"sdr", "hdr10", "dv81", "dv81black", "converter", "hdr10plus"} and
-          len(meta["formats"]) == 6, "one file for each calibration format and the two trials")
-    check(sorted(made) == sorted(f["id"] for f in g.FORMATS), "patterns.json lists %s" % ", ".join(sorted(made)))
+    check(only or set(made) == {"sdr", "hdr10", "dv81", "dv81black", "converter", "hdr10plus", "3dfull", "3dsbs", "3dtab"}
+          and len(meta["formats"]) == 9, "one file for each calibration format, the two trials and the three of 3D")
+    check(sorted(made) == sorted(f["id"] for f in g.FORMATS if not only or f["id"] in only),
+          "patterns.json lists %s" % ", ".join(sorted(made)))
     for f in g.FORMATS:
+        if only and f["id"] not in only:
+            continue
         e = made.get(f["id"])
         if e is None:
             continue
@@ -97,6 +205,14 @@ def main():
         got = {k: st.get(k) for k in want}
         check(got == want, "%s: the stream: %s" % (f["id"], got))
         sd = {d.get("side_data_type"): d for d in st.get("side_data_list", [])}
+        view, both = VIEWS.get(f["id"]), sd.get("Stereo 3D")
+        check((both or {}).get("type") == (view[2] if view else None) and not (both or {}).get("inverted"),
+              "%s: %s" % (f["id"], "two views, %s, the left one first" % view[2] if view else "one view"))
+        if view:
+            check(st.get("sample_aspect_ratio") == {"3dfull": "1:1", "3dsbs": "2:1", "3dtab": "1:2"}[f["id"]] and
+                  e["views"] == {"left": [0, 0] + list(view[0]),
+                                 "right": list(view[1]) + [view[1][i] + view[0][i] for i in (0, 1)]},
+                  "%s: each view shown at 1920x1080 (%s)" % (f["id"], st.get("sample_aspect_ratio")))
         if hdr:
             md = sd.get("Mastering display metadata", {})
             cl = sd.get("Content light level metadata", {})
@@ -181,7 +297,7 @@ def main():
         p = subprocess.Popen([a.ffmpeg, "-nostdin", "-v", "error", "-i", path, "-map", "0:v", "-fps_mode", "passthrough",
                               "-f", "rawvideo", "-pix_fmt", pix, "-"], stdout=subprocess.PIPE)
         size = f["width"] * f["height"] * 3 // 2 * (2 if f["bits"] > 8 else 1)
-        wrong, k = [], 0
+        wrong, k, unseen = [], 0, []
         while True:
             pic = p.stdout.read(size)
             if not pic:
@@ -192,10 +308,16 @@ def main():
                 rects = [(r0, (v0[0] + 1, v0[1], v0[2]))] + rects[1:]
             if len(pic) != size or pic != b"".join(g.planes(f, bg, rects)):
                 wrong.append(k)
+            if view and len(pic) == size:
+                l, r = (View(pic, f["width"], f["height"], view[0], at) for at in ((0, 0), view[1]))
+                unseen += eyes_of_card(min(k, n - 1), *{"eyes": (r, l), "flat": (l, l)}.get(eyes, (l, r)))
             k += 1
         decoded = p.wait() == 0
         check(decoded and k == n + 1 and not wrong, "%s: %d pictures decoded, every sample the code asked for (wrong: %s)"
               % (f["id"], k, wrong[:8]))
+        if view:
+            check(n == 8 and not unseen, "%s: each eye gets what each card says%s" %
+                  (f["id"], ": " + "; ".join(unseen[:4]) if unseen else ""))
     print("PASSED" if not fails else "FAILED: %d" % fails)
     sys.exit(1 if fails else 0)
 
