@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:30:28 +0000
+Subject: [PATCH] [Python] Keep each selection dialog with its caller
+
+Two add-ons could reset the same selector before the GUI thread
+noticed that it was busy. The visible choices and the indices
+returned to the first caller could then belong to different lists.
+
+Copy the items once on the calling thread. Set up the window and
+collect its answer together on the GUI thread. Decline a second
+request until the first has its result, including during close.
+Let a stopped caller release its wait without touching a later list.
+
+Fixes: eb6676a6b3eb ("[python] add multiselect dialog")
+---
+ xbmc/dialogs/GUIDialogSelect.cpp        |  34 +++++++
+ xbmc/dialogs/GUIDialogSelect.h          |  15 ++++
+ xbmc/guilib/GUIWindowManager.cpp        |  16 ++++
+ xbmc/interfaces/legacy/Dialog.cpp       | 114 ++++++++++++++----------
+ xbmc/messaging/ApplicationMessenger.cpp |   7 +-
+ xbmc/messaging/ApplicationMessenger.h   |   1 +
+ 6 files changed, 138 insertions(+), 49 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogSelect.cpp b/xbmc/dialogs/GUIDialogSelect.cpp
+index e03d928a2a6e24aa28c2ad3f5c080324ace8629f..b0bc21884a385a0b78e945a481bb0f96e09f24d3 100644
+--- a/xbmc/dialogs/GUIDialogSelect.cpp
++++ b/xbmc/dialogs/GUIDialogSelect.cpp
+@@ -18,6 +18,7 @@
+ #include "utils/StringUtils.h"
+ 
+ #include <memory>
++#include <utility>
+ 
+ #define CONTROL_HEADING         1
+ #define CONTROL_NUMBER_OF_ITEMS 2
+@@ -181,6 +182,39 @@ bool CGUIDialogSelect::OnBack(int actionID)
+   return CGUIDialogBoxBase::OnBack(actionID);
+ }
+ 
++bool CGUIDialogSelect::ShowSelection(Request& request, const std::atomic<bool>* abandoned)
++{
++  // The modal loop can dispatch another request, even after Close() has
++  // cleared the active flag but before the caller has received its answer.
++  if (m_handlingRequest || IsDialogRunning() || (abandoned && abandoned->load()))
++    return false;
++
++  m_handlingRequest = true;
++  struct Release
++  {
++    bool& busy;
++    ~Release() { busy = false; }
++  } release{m_handlingRequest};
++
++  Reset();
++  SetMultiSelection(request.multiple);
++  if (request.multiple || !request.heading.empty())
++    SetHeading(CVariant{request.heading});
++  m_vecList->AddItems(std::move(request.items));
++  if (request.autoClose > 0)
++    SetAutoClose(request.autoClose);
++  SetUseDetails(request.useDetails);
++  SetSelected(request.selected);
++  Open(true, "", abandoned);
++
++  if (IsDialogRunning() || (abandoned && abandoned->load()) ||
++      (request.multiple && !IsConfirmed()))
++    return false;
++
++  request.selected = GetSelectedItems();
++  return true;
++}
++
+ void CGUIDialogSelect::Reset()
+ {
+   m_bButtonEnabled = false;
+diff --git a/xbmc/dialogs/GUIDialogSelect.h b/xbmc/dialogs/GUIDialogSelect.h
+index ef32aa7e3cd51c0e7cda1e71245788fde7bc0309..3829532b0a3987f0d199ac88e2d693c386c0a5f5 100644
+--- a/xbmc/dialogs/GUIDialogSelect.h
++++ b/xbmc/dialogs/GUIDialogSelect.h
+@@ -11,6 +11,7 @@
+ #include "GUIDialogBoxBase.h"
+ #include "view/GUIViewControl.h"
+ 
++#include <atomic>
+ #include <string>
+ #include <vector>
+ 
+@@ -26,6 +27,19 @@ public:
+   bool OnMessage(CGUIMessage& message) override;
+   bool OnBack(int actionID) override;
+ 
++  // The caller owns its input and receives only the result of this request.
++  struct Request
++  {
++    std::string heading;
++    std::vector<CFileItemPtr> items;
++    std::vector<int> selected;
++    int autoClose{0};
++    bool multiple{false};
++    bool useDetails{false};
++  };
++
++  bool ShowSelection(Request& request, const std::atomic<bool>* abandoned);
++
+   void Reset();
+   int  Add(const std::string& strLabel);
+   int  Add(const CFileItem& item);
+@@ -71,6 +85,7 @@ private:
+   bool m_useDetails;
+   bool m_multiSelection;
+   bool m_focusToButton{};
++  bool m_handlingRequest{false};
+ 
+   std::vector<int> m_selectedItems;
+ };
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index ad631e8ce86b8a0041c3183ac70f392c8e2dc363..8e9923886ff40cd70562587d6bf5e65f24fe6259 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -1178,6 +1178,22 @@ void CGUIWindowManager::OnApplicationMessage(ThreadMessage* pMsg)
+   }
+   break;
+ 
++  case TMSG_GUI_DIALOG_SELECT:
++  {
++    if (!Initialized() || !pMsg->lpVoid)
++      break;
++
++    auto* dialog = GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
++    if (!dialog)
++    {
++      pMsg->SetResult(-2);
++      break;
++    }
++    auto& request = *static_cast<CGUIDialogSelect::Request*>(pMsg->lpVoid);
++    pMsg->SetResult(dialog->ShowSelection(request, pMsg->DialogAbandoned()));
++  }
++  break;
++
+   case TMSG_GUI_WINDOW_CLOSE:
+   {
+     CGUIWindow *window = static_cast<CGUIWindow *>(pMsg->lpVoid);
+diff --git a/xbmc/interfaces/legacy/Dialog.cpp b/xbmc/interfaces/legacy/Dialog.cpp
+index 280c943b55d86f5446c092f83d17de56be93d3f1..455c03ea2af648120a4046f474d77dd0fe5bb069 100644
+--- a/xbmc/interfaces/legacy/Dialog.cpp
++++ b/xbmc/interfaces/legacy/Dialog.cpp
+@@ -24,10 +24,13 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIKeyboardFactory.h"
+ #include "guilib/GUIWindowManager.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "messaging/helpers/DialogOKHelper.h"
+ #include "music/dialogs/GUIDialogMusicInfo.h"
+ #include "settings/MediaSourceSettings.h"
+ #include "storage/MediaManager.h"
++#include "threads/Event.h"
++#include "threads/Thread.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/XTimeUtils.h"
+@@ -35,6 +38,7 @@
+ #include "video/dialogs/GUIDialogVideoInfo.h"
+ 
+ #include <memory>
++#include <utility>
+ 
+  using namespace KODI::MESSAGING;
+ 
+@@ -122,61 +126,77 @@ namespace XBMCAddon
+     }
+ 
+ 
+-    int Dialog::select(const String& heading, const std::vector<Alternative<String, const ListItem* > > & list, int autoclose, int preselect, bool useDetails)
++    namespace
+     {
+-      DelayedCallGuard dcguard(languageHook);
+-      CGUIDialogSelect* pDialog= CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
+-      if (pDialog == NULL)
+-        throw WindowException("Error: Window is NULL, this is not possible :-)");
+-
+-      pDialog->Reset();
+-      if (!heading.empty())
+-        pDialog->SetHeading(CVariant{heading});
+-      for (const auto& item : list)
++      bool ShowSelection(const std::shared_ptr<CGUIDialogSelect::Request>& request,
++                         const String& heading,
++                         const std::vector<Alternative<String, const ListItem*>>& options,
++                         int autoclose,
++                         bool useDetails)
+       {
+-        AddonClass::Ref<ListItem> ritem = item.which() == XBMCAddon::first ? ListItem::fromString(item.former()) : AddonClass::Ref<ListItem>(item.later());
+-        CFileItemPtr& fileItem = ritem->item;
+-        pDialog->Add(*fileItem);
++        request->heading = heading;
++        request->autoClose = autoclose;
++        request->useDetails = useDetails;
++        request->items.reserve(options.size());
++        for (const auto& option : options)
++        {
++          AddonClass::Ref<ListItem> item = option.which() == XBMCAddon::first
++                                               ? ListItem::fromString(option.former())
++                                               : AddonClass::Ref<ListItem>(option.later());
++          request->items.emplace_back(std::make_shared<CFileItem>(*item->item));
++        }
++
++        // Keep the window and the selected indices on the GUI thread.
++        // A stopped script may leave before that thread finishes closing it.
++        const auto send = [&](CEvent& stop)
++        {
++          return CServiceBroker::GetAppMessenger()->SendMsgAbortable(
++              TMSG_GUI_DIALOG_SELECT, -1, -1, request, stop);
++        };
++        int result;
++        if (CThread* thread = CThread::GetCurrentThread())
++          result = send(thread->GetStopWaitEvent());
++        else
++        {
++          CEvent noThread;
++          result = send(noThread);
++        }
++        if (result == -2)
++          throw WindowException("Error: Window is NULL");
++        return result == 1;
+       }
+-      if (preselect > -1)
+-        pDialog->SetSelected(preselect);
+-      if (autoclose > 0)
+-        pDialog->SetAutoClose(autoclose);
+-      pDialog->SetUseDetails(useDetails);
+-      pDialog->Open();
++    } // namespace
+ 
+-      return pDialog->GetSelectedItem();
++    int Dialog::select(const String& heading,
++                       const std::vector<Alternative<String, const ListItem*>>& list,
++                       int autoclose,
++                       int preselect,
++                       bool useDetails)
++    {
++      DelayedCallGuard dcguard(languageHook);
++      auto request = std::make_shared<CGUIDialogSelect::Request>();
++      if (preselect >= 0)
++        request->selected.push_back(preselect);
++      if (!ShowSelection(request, heading, list, autoclose, useDetails) ||
++          request->selected.empty())
++        return -1;
++      return request->selected.front();
+     }
+ 
+-
+-    std::unique_ptr<std::vector<int>> Dialog::multiselect(const String& heading,
+-        const std::vector<Alternative<String, const ListItem* > > & options, int autoclose, const std::vector<int>& preselect, bool useDetails)
++    std::unique_ptr<std::vector<int>> Dialog::multiselect(
++        const String& heading,
++        const std::vector<Alternative<String, const ListItem*>>& options,
++        int autoclose,
++        const std::vector<int>& preselect,
++        bool useDetails)
+     {
+       DelayedCallGuard dcguard(languageHook);
+-      CGUIDialogSelect* pDialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
+-      if (pDialog == nullptr)
+-        throw WindowException("Error: Window is NULL");
+-
+-      pDialog->Reset();
+-      pDialog->SetMultiSelection(true);
+-      pDialog->SetHeading(CVariant{heading});
+-
+-      for (const auto& item : options)
+-      {
+-        AddonClass::Ref<ListItem> ritem = item.which() == XBMCAddon::first ? ListItem::fromString(item.former()) : AddonClass::Ref<ListItem>(item.later());
+-        CFileItemPtr& fileItem = ritem->item;
+-        pDialog->Add(*fileItem);
+-      }
+-      if (autoclose > 0)
+-        pDialog->SetAutoClose(autoclose);
+-      pDialog->SetUseDetails(useDetails);
+-      pDialog->SetSelected(preselect);
+-      pDialog->Open();
+-
+-      if (pDialog->IsConfirmed())
+-        return std::make_unique<std::vector<int>>(pDialog->GetSelectedItems());
+-      else
+-        return std::unique_ptr<std::vector<int>>();
++      auto request = std::make_shared<CGUIDialogSelect::Request>();
++      request->multiple = true;
++      request->selected = preselect;
++      if (!ShowSelection(request, heading, options, autoclose, useDetails))
++        return {};
++      return std::make_unique<std::vector<int>>(std::move(request->selected));
+     }
+ 
+     bool Dialog::ok(const String& heading, const String& message)
+diff --git a/xbmc/messaging/ApplicationMessenger.cpp b/xbmc/messaging/ApplicationMessenger.cpp
+index 268c1b93bc5776fbd087ec0c79995470796db2b3..865888d93934430ad81485710cf96fb5d7e22b5e 100644
+--- a/xbmc/messaging/ApplicationMessenger.cpp
++++ b/xbmc/messaging/ApplicationMessenger.cpp
+@@ -339,7 +339,9 @@ int CApplicationMessenger::SendMsgAbortable(uint32_t messageId,
+   // The cancellation belongs to the message. The window can be reused or
+   // already open for a different thread when this request is dispatched.
+   const auto abandoned =
+-      messageId == TMSG_GUI_DIALOG_OPEN ? std::make_shared<std::atomic<bool>>(false) : nullptr;
++      messageId == TMSG_GUI_DIALOG_OPEN || messageId == TMSG_GUI_DIALOG_SELECT
++          ? std::make_shared<std::atomic<bool>>(false)
++          : nullptr;
+   ThreadMessage* msg =
+       new ThreadMessage{messageId, param1, param2, payload.get(), std::move(strParam), {}};
+   msg->dialogAbandoned = abandoned;
+@@ -462,7 +464,8 @@ void CApplicationMessenger::ProcessMessage(ThreadMessage *pMsg)
+   {
+     // Stop() may be called before this returns, and must let go whoever waits for it
+     const std::shared_ptr<CEvent> dialogEvent{pMsg->dwMessage == TMSG_GUI_DIALOG_YESNO ||
+-                                                      pMsg->dwMessage == TMSG_GUI_DIALOG_OK
++                                                      pMsg->dwMessage == TMSG_GUI_DIALOG_OK ||
++                                                      pMsg->dwMessage == TMSG_GUI_DIALOG_SELECT
+                                                   ? pMsg->waitEvent
+                                                   : nullptr};
+     if (dialogEvent)
+diff --git a/xbmc/messaging/ApplicationMessenger.h b/xbmc/messaging/ApplicationMessenger.h
+index 3834aa716161b8fc56269776345cbb7ec91cb859..94493a0f27a0a054c1f841cf5fdfb49ed9dd144f 100644
+--- a/xbmc/messaging/ApplicationMessenger.h
++++ b/xbmc/messaging/ApplicationMessenger.h
+@@ -142,6 +142,7 @@
+   all configured parameters, like startup directory.
+ */
+ #define TMSG_GUI_PREVIOUS_WINDOW          TMSG_MASK_WINDOWMANAGER + 10
++#define TMSG_GUI_DIALOG_SELECT            TMSG_MASK_WINDOWMANAGER + 11
+ 
+ 
+ #define TMSG_CALLBACK                     800
