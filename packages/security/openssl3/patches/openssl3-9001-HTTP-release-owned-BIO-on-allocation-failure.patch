@@ -1,0 +1,37 @@
+From fc458a6b6a9791b5785c66b5ae4b02864d20355f Mon Sep 17 00:00:00 2001
+From: ndossche <niels.dossche@ugent.be>
+Date: Sat, 12 Dec 2026 15:24:34 +0100
+Subject: [PATCH] Fix connection BIO leak in OSSL_HTTP_open() on allocation
+ failure
+
+If OSSL_HTTP_REQ_CTX_new() fails in http_req_ctx_new(),
+the BIO created by OSSL_HTTP_open() leaks.
+It should be freed on the error path like the other function's code
+paths do.
+
+Reviewed-by: Paul Yang <paulyang.inf@gmail.com>
+Reviewed-by: Matt Caswell <matt@openssl.foundation>
+Merge-date: Fri Dec 18 10:09:14 2026
+Merged-from: https://github.com/openssl/openssl/pull/34382
+(cherry picked from commit f66301d46af52627f68254ed4cb0afad9edd3597)
+---
+ crypto/http/http_client.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/crypto/http/http_client.c b/crypto/http/http_client.c
+index 701efe86d2d24e856acc4f0ba90bac8e1ebb9d95..cb8f9eedd200112849ff8069e836db405e680552 100644
+--- a/crypto/http/http_client.c
++++ b/crypto/http/http_client.c
+@@ -418,8 +418,11 @@ static OSSL_HTTP_REQ_CTX *http_req_ctx_new(int free_wbio, BIO *wbio, BIO *rbio,
+ {
+     OSSL_HTTP_REQ_CTX *rctx = OSSL_HTTP_REQ_CTX_new(wbio, rbio, buf_size);
+ 
+-    if (rctx == NULL)
++    if (rctx == NULL) {
++        if (free_wbio)
++            BIO_free_all(wbio);
+         return NULL;
++    }
+     rctx->free_wbio = free_wbio;
+     rctx->upd_fn = bio_update_fn;
+     rctx->upd_arg = arg;
