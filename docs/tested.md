@@ -21,6 +21,7 @@ If you try Hades, please say what you see in the [forum](https://forum.libreelec
 - **The boot menu on the right screen:** with two outputs, the menu goes to one that has a display. I still need to see it on a graphics card that offers one output for each connector.
 - **SATA disks of a motherboard with an AMD chipset in RAID mode** (issue #77): which are shown and which are left alone is tested on simulated disks, and in a virtual machine with a controller that presents itself as that of AMD, where not one byte of the disks on it changed. I still need to know, from a real one, that the driver for AHCI runs the controller.
 - **DisplayPort converters** have separate checks for the output mode and the exact picture codes. A successful Standard Dolby Vision test does not qualify a converter for Low-Latency Dolby Vision.
+- **Room correction and the speakers** (level, distance and small speakers with a subwoofer) are tested with filters that I made, on a simulated output that measures when each sample plays. Nobody has listened to them yet, and files exported by REW and Convolver have not been tried.
 - **Video analyzer and chroma** still need a check on a display, including the time each frame takes on integrated graphics.
 
 ## On my PC (author)

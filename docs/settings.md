@@ -363,7 +363,7 @@ A 3D LUT made by a calibration program for one display, in one picture mode, cor
 | --- | --- | --- |
 | Keep the display of the audio output on (`audiooutput.hadeslightforsound`) | Off | The audio output chosen above keeps its sound while its device is there, also on another output than the picture, such as an AV receiver on its own HDMI output: that output is kept on, black, for its sound. Otherwise Hades lights only the display that shows the picture (System > Display > Monitor), and the sound goes to the audio output of that display, whatever number that output has today. Turn this on to keep the chosen output, and its display on, also while its device is off or not there: if it was off, it comes on with the next video that changes the display mode. Off by default. Expert. |
 | Limit PCM to what the display declares (`audiooutput.hadespcmlimit`) | On | On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. Hades checks the channel count, sample rate and bit depth together when the display lists those combinations. For example, a receiver that accepts 192 kHz in stereo and up to 48 kHz in 5.1 gets a 96 kHz 5.1 track at 48 kHz. By default, Hades chooses the nearest supported rate that keeps the precision of the mix when possible. A display that reports only 16 or 20 bits gets 16 bits. Off: decoded sound follows 'Number of channels' alone, in as many bits and at the rates that the output offers, for a display that takes more than it declares. Passthrough is not affected. Expert. |
-| [PCM equalizer](#pcm-equalizer) (`audiooutput.hadesequalizer`) | Off | Apply your own filters to individual speakers, on every PCM output or with separate ones for one of them. They are saved in your profile. Passthrough stays unchanged. You can also open it from Audio settings during a video. |
+| [Equalizer, room and speakers](#equalizer-room-and-speakers) (`audiooutput.hadesequalizer`) | Off | Tune the sound to your speakers and your room: your own filters, a room correction, and the size, level and distance of each speaker. It works on the sound that Hades decodes. Passthrough stays unchanged. You can also open it from the audio settings during a video. Advanced. |
 | Downsampling from 352.8 kHz (`audiooutput.hadespcmdivide`) | Off | On HDMI or DisplayPort, choose DSD64, PCM or both. DSD64 applies when the decoder produces 352.8 kHz PCM. PCM includes linear PCM, FLAC and ALAC at that rate. Hades tries 176.4 kHz first, then 88.2 kHz, keeping the channel count and bit depth. If neither rate fits, the usual selection applies. Requires the display limit above and an output configuration of Best match or Optimized. Fixed output, S/PDIF and passthrough are unchanged. Expert. |
 | Multichannel PCM whatever the display declares (this output) (`audiooutput.hadesbeyondeld`) | Off | Off (the default): sound that Hades decodes goes out in no more channels of PCM than the display declares, with 'Limit PCM to what the display declares'. On: for the audio output in use now and the display it has, PCM goes out in the channels of 'Number of channels' whatever the display declares, and the system is asked to open the output for them. It is for an adaptor, or a display, that declares stereo in front of a receiver that takes 5.1 or 7.1. It does not apply to another output, nor to another display on this one: turn it off and on again there. Warning: if the display, adaptor or receiver does not take those channels, the sound is silent or mixed wrong. Passthrough, sample rates and bits do not change. Expert. |
 | Lip sync with the sound on another output (`audiooutput.hadeslipsync`) | Off | Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset. Expert. |
@@ -371,11 +371,25 @@ A 3D LUT made by a calibration program for one display, in one picture mode, cor
 | Centre channel level when downmixing (`audiooutput.hadescentrelevel`) | 0.0 dB | Makes the dialogue louder or quieter when a 5.1 or 7.1 track plays on fewer speakers (a TV, a stereo sound bar, headphones), in steps of 0.5 dB. 0.0 dB (the default, as in Kodi) changes nothing. It is added to the level the track asks for and to that of each video (in its audio settings). Not for sound that is passed through, nor for sound that plays on as many speakers as it has. Takes effect at once. Advanced. |
 | Use the track's centre level when downmixing (`audiooutput.hadesdownmixlevels`) | On | On (the default, as in Kodi): when a track plays on fewer speakers than it has, the centre channel (the dialogue) is mixed in at the level the track asks for (AC-3 and E-AC-3 tracks carry one). Off: at -3 dB, as for a track that asks for none. In both, the level of the video and 'Centre channel level when downmixing' are added to it. Not for sound that is passed through, nor for sound that plays on as many speakers as it has. Takes effect at once. Expert. |
 
+### Equalizer, room and speakers
+
+One menu for all that Hades can do to the sound that it decodes. Everything in it is off until you set it, and then the sound is the same, byte for byte. Open *Settings > System > Audio > Equalizer, room and speakers* at the Advanced level, or the audio settings of a video. It has three parts, and you can use any of them alone:
+
+- **[PCM equalizer](#pcm-equalizer):** a few filters for each speaker, from a text file.
+- **[Room correction](#room-correction):** a long filter that makes up for what your room does to the sound, from a file that you make with a microphone.
+- **[Speakers](#speakers):** which ones are small, and the level and distance of each one, for when there is no receiver that takes care of it.
+
+**When it works.** On sound that goes out as PCM: music, TV, and films too when passthrough is off. Dolby and DTS sound in passthrough reaches your receiver as it is, and sound that Hades encodes for a receiver does not change either. To use this with every film, turn off *Allow passthrough*. Dolby Atmos and DTS:X then play as surround sound, without their height effects. The last row of the menu, *When does this work?*, says so too, and tells you if what is playing now is in passthrough.
+
+**To go back.** Every part has a row that turns it off, another that undoes the last change, and the sound is as before.
+
+**In what order.** The bass of small speakers moves first, then come the equalizer and the room correction, and the level and distance of each speaker at the end. None of them makes anything louder than it was: if a filter raises something, all the speakers go down by that much. With a room correction or the speaker settings on, a moment that would still be too loud is turned down instead of cut. The sounds of the menus are not filtered.
+
 ### PCM equalizer
 
 Applies your own filters to each speaker, for example to correct a room or headphones. It is off until you import a file. It works on the sound that Kodi decodes to PCM. Passthrough, and sound that Hades encodes for a receiver, never change.
 
-Open *Settings > System > Audio > PCM equalizer* at the Advanced level, or the audio settings of a video. Choose *Import filters from a text file* and pick a local `.txt` file, up to 64 KiB. For a USB drive, select the drive directly. The reader skips network locations and symbolic links.
+Choose *PCM equalizer* in the menu, and there *Import filters from a text file* and pick a local `.txt` file, up to 64 KiB. For a USB drive, select the drive directly. The reader skips network locations and symbolic links.
 
 This example lowers the level of the front left and right speakers by 6 dB and cuts another 2 dB at 125 Hz. The other speakers keep their original levels.
 
@@ -385,9 +399,9 @@ Preamp: -6 dB
 Filter 1: ON PK Fc 125 Hz Gain -2 dB Q 1
 ```
 
-Select a speaker to see its filters. The two counts show how many are on and how many the file contains for that speaker. Choose *Apply these filters?* and confirm, or go back to keep the current sound. *Turn off equalizer*, *Turn on equalizer* and *Undo last change* are in the same menu. A change passes from one sound to the other in 20 ms, without a click. During playback you hear it a moment later, after the sound that was already waiting to play.
+The list that opens has *Use these filters* first. Under it is each speaker, with how many filters it has and its preamp: select one to see them. Go back to keep the current sound. *Turn off equalizer*, *Turn on equalizer* and *Undo last change* are in the same menu. A change passes from one sound to the other in 20 ms, without a click. During playback you hear it a moment later, after the sound that was already waiting to play.
 
-**Volume.** A filter that raises a frequency needs room above it, and the `Preamp` line of the file makes that room. If it is not enough, Hades says how many dB are missing and asks whether to lower the volume of all speakers by that amount. If you say no, nothing changes. A peak that still passes the limit is cut there, as without the equalizer.
+**Volume.** A filter that raises a frequency needs room above it, and the `Preamp` line of the file makes that room. If it is not enough, all the speakers go down by what is missing, and *Use these filters* says by how many dB before you accept. A peak that still passes the limit is cut there, as without the equalizer.
 
 **One for each output.** The filters that you import are the general equalizer, and every output uses them. If your headphones need other filters than your receiver, play through the headphones, open the menu and choose *Use a separate equalizer for ...*. It starts as a copy of the general one, so the sound stays the same until you import other filters. If there is no general one yet, Hades asks for a file. From then on the title of the menu says which one you are hearing: *Equalizer for ...* or *General equalizer*. *Go back to the general equalizer* asks first, and *Undo last change* brings the separate one back until Kodi closes. If you change the output while a film plays, its filters change with it, without a click.
 
@@ -401,9 +415,86 @@ Hades knows a TV or receiver on HDMI or DisplayPort by its model, whatever conne
 - `Preamp:` in dB. Several of them add up for each speaker, from -60 to +30 dB in total.
 - `Filter:` with a peak (`PK`, `PEQ` or `Modal`) or a shelf (`LSC` or `HSC`), always with a `Q`. The frequency goes from 10 Hz to 96 kHz, the gain from -30 to +30 dB and the Q from 0.1 to 100. Each speaker can have 32 filters on.
 
-Comments, the heading before the first setting and filters that are `OFF` are passed over. Capital letters do not matter. A decimal comma works too, but a number such as `1,000 Hz` is refused, because it could mean one or one thousand. If any other line could change the sound, the whole file is refused and Hades shows the number of that line. This includes `GraphicEQ`, `Include`, `Delay`, `Copy`, `Convolution`, shelves without a `Q`, and low-pass or high-pass filters that are on.
+Comments, the heading before the first setting and filters that are `OFF` are passed over. Capital letters do not matter. A decimal comma works too, but a number such as `1,000 Hz` is refused, because it could mean one or one thousand. If any other line could change the sound, the whole file is refused and Hades shows the number of that line. This includes `GraphicEQ`, `Include`, `Delay`, `Copy`, `Convolution`, shelves without a `Q`, and low-pass or high-pass filters that are on. The WAV file of a convolution goes in [Room correction](#room-correction).
 
 The reader was tested with files written by hand in those formats. Files exported by the programs themselves and playback on hardware have not been verified.
+
+### Room correction
+
+A room changes the sound: some bass notes boom and others disappear, and each speaker sounds a little different. A room correction is a long filter for each speaker that makes up for that.
+
+**What you need.** A measurement microphone and [REW](https://www.roomeqwizard.com/), a free program for your computer. With them:
+
+1. REW plays a sweep through each speaker, and the microphone listens from your seat.
+2. REW compares what it heard with what you want to hear, and makes the filters.
+3. In the *File* menu of REW, choose *Export filters impulse response as WAV*, with 32-bit float and 48 kHz. A stereo file has the filters of the left and the right speaker. For more speakers, export one file for each and write a small text file too ([below](#one-wav-file-for-each-speaker)).
+4. Copy the files to a USB drive, and choose *Room correction > Load a correction from a file* in Hades.
+5. Hades shows which filter each speaker gets, how much lower everything plays and how long the sound is held. Choose *Use this correction*.
+
+Then listen. *Turn off room correction* gives you the sound as it was, so you can compare, and *Remove the correction* deletes it. Hades saves the filters in your Kodi profile: you can take the USB drive away.
+
+**For this output only.** A correction is for the speakers of one room, so it belongs to the output that you load it for. Your headphones do not play it.
+
+**The picture.** Many corrections need to hold the sound for a moment, up to a few hundred milliseconds. Hades counts that time and the picture stays in step. A film starts, pauses and jumps as fast as without it.
+
+**If the computer cannot keep up.** Long filters at high sample rates are a lot of work. If this computer cannot do one with time to spare, the sound plays without it and Hades says so. If it starts to fall behind later, the correction turns itself off before the sound breaks up. [What it costs](#what-a-room-correction-costs) is below.
+
+**Files.** Local files of up to 64 MB, with filters of up to 3 seconds:
+
+- **WAV,** 16, 24 or 32 bits, or 32-bit or 64-bit float. One channel is for all the speakers, two are for the front left and right, and six or eight are for 5.1 and 7.1 in the usual order of a WAV file. A file that says which speaker each channel is for can have any of them. A speaker whose channel is silent plays as it is.
+- **The text file of [Convolver](https://convolver.sourceforge.net/config.html),** the program for Windows, with its WAV files in the same folder. It can mix the sound of several speakers into one, and delay each one.
+- **One file for each sample rate.** With `Room 48 kHz.wav` and `Room 44.1 kHz.wav` in the same folder, load either: Hades finds the others by their names and uses the one that fits what plays. A text file with the names of the files, one in each line, works too, as in Convolver. For any other rate, Hades converts the closest one.
+
+If a file cannot be used, Hades says why, and the sound stays as it was.
+
+#### One WAV file for each speaker
+
+Put them in one folder with a text file such as `Room.txt`, and load that one. For two speakers:
+
+```text
+48000 2 2 3
+0 0
+0 0
+Left.wav
+0
+0.0
+0.0
+Right.wav
+0
+1.0
+1.0
+```
+
+The first line has the sample rate, how many channels come in, how many go out, and a code for the speakers: 3 for stereo, 3F for 5.1 and 63F for 7.1. The two lines of zeros are the delay in milliseconds of each channel, before and after the filters, with one number for each channel. Then come four lines for each filter: its file, the channel of that file (0 is the first), the speaker whose sound goes in, and the speaker that it goes to. The speakers count from 0: front left, front right, center, subwoofer, back left, back right, side left, side right. The `.0` means all of it, and `1.5` would be half of the front right. If your filters have delays of their own, leave the zeros.
+
+I tested this with filters that I made myself, on a simulated output. Files exported by REW and Convolver, and real speakers, have not been tried yet.
+
+#### What a room correction costs
+
+How much of one processor core the filters take while they play, on a Ryzen 9 7950X3D that was busy with other work. A processor that is five times slower needs five times as much. Hades uses a correction if it takes less than half of one core.
+
+| Points of each filter | Stereo, 48 kHz | 5.1, 48 kHz | 7.1, 48 kHz | 7.1, 96 kHz | 7.1, 192 kHz |
+|---|---|---|---|---|---|
+| 4,096 | 0.1 % | 0.2 % | 0.3 % | 0.5 % | 1.0 % |
+| 16,384 | 0.1 % | 0.4 % | 0.6 % | 1.0 % | 2.0 % |
+| 65,536 | 0.2 % | 0.8 % | 1.1 % | 2.2 % | 4.4 % |
+| 131,072 | 0.3 % | 1.2 % | 1.8 % | 3.1 % | 7.0 % |
+| 262,144 | longer than 3 s | longer than 3 s | longer than 3 s | 4.9 % | 10.2 % |
+
+A correction that mixes speakers into each other has more filters, and costs more.
+
+### Speakers
+
+A receiver knows the size, level and distance of each speaker. If your speakers or your amplifier are connected straight to the PC, nobody does that, and this part does it.
+
+- **Large or small.** A small speaker cannot play deep bass. Say so, choose a frequency from 40 to 200 Hz (80 Hz is the usual one), and the subwoofer plays what is below it. Both are filtered so that together they sound even. It needs a subwoofer: with *Number of channels* at 2.1, 5.1 or 7.1, for example. Music in stereo then goes out with a subwoofer channel too.
+- **The subwoofer channel plays 10 dB louder.** Films are mixed for that, and receivers and most subwoofers for films do it. Leave it on in that case. If your subwoofer is only as loud as the other speakers, turn it off: it then gets the bass of the small speakers 10 dB stronger. The subwoofer channel of the films themselves does not change, so raise the level of the subwoofer if it is too quiet there.
+- **Level,** from -12 to +12 dB in steps of 0.5. If you raise a speaker, the others go down instead, so nothing gets louder than it was.
+- **Distance to your seat,** in meters and feet. The nearer speakers wait for the farthest one, so all the sound reaches you at the same time. The menu also shows the time that the sound takes.
+
+You hear each change as you make it. If nothing is playing, a test sound plays while you move the level or the distance. *Test every speaker, one after another* helps to check that each cable is in its place. The test sound goes through all that you have on, as a film does.
+
+These settings belong to one output, as the room correction does. Leave this part alone if a receiver or sound bar takes care of the speakers: both would do the same work twice.
 
 ## System > Audio > Audio Passthrough
 

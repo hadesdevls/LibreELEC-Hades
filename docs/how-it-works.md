@@ -700,6 +700,24 @@ Placing a subtitle by the disparity nearest to the viewer in the area it covers,
 - Do not use Kodi's screen calibration while a picture is shown in frame packing: its controls are for the ordinary mode, and what is changed there is not kept.
 - If a 3D video shows a black or broken picture, turn off "Switch the display to 3D (HDMI)": the two halves then go out as an ordinary picture and the display is switched to 3D by hand, as in LibreELEC.
 
+## Equalizer, room correction and speakers
+
+*Settings > System > Audio > Equalizer, room and speakers* works on the mixed program in the audio engine, in 32-bit float, only where the output takes PCM. The parts are in one chain (`AEPcmChain`), and each one is a choice of the user that the engine takes between two blocks (`AEPcmControl.h`):
+
+1. **The bass of small speakers** goes to the subwoofer, with fourth-order Linkwitz-Riley filters (`AESpeakers`).
+2. **The equalizer:** second-order sections in double precision (`AEPeqProcessor`).
+3. **The room correction:** partitioned convolution with FFmpeg's transform (`AERoomConvolver`). A block that is not complete yet is worked out with the samples that there are, and again when the rest comes, so the convolution adds no delay. The delay is the one of the filter: the time of the main peak of the first speaker (`AERoomDesign`).
+4. **Level and distance** of each speaker (`AESpeakers`).
+5. **Peaks:** the filters are lowered beforehand, by their exact response, so that no frequency gets louder. What still goes over at one moment, once the volume is applied, goes through Kodi's limiter. Sounds of the interface are mixed in after all this.
+
+**The delay** is counted in one place, `CEngineStats::GetDelayLocked()`, with the rest of the output, and it changes in the same step as the sound that leaves the chain. A start or a seek does not wait for it: the filter takes in, ahead of time, the sound that it needs, and sound whose moment has passed is left out. A pause of music fades what comes out of the chain and the resume goes on from there; at the end of a program, or when a film runs dry, what the filter still holds is played, and a flush empties it.
+
+**A change** of the correction plays both for 20 ms, each at the same moment of the program, also when their delays are different.
+
+**Time.** Before it is used, a correction is measured on this computer at the rate and with the speakers of the output, and it is not used if it would take more than half of one processor core. While it plays, its time is added up every quarter of a second.
+
+**The files** are in the Kodi profile, one for each output, with a checksum: `hades-pcm-room-*.bin` and `hades-pcm-speakers-*.txt`, beside the filters of the equalizer. A file that is damaged is not used, and is kept with `.damaged` at the end of its name.
+
 ## Other parts
 
 - **Exact refresh rates on NVIDIA.** NVIDIA's driver offers many TV modes only at 23.976, 29.97, 59.94 or 119.88 Hz. `nvidia-open-kernel-modules-9002` adds the twin at exactly 24, 30, 60 and 120 Hz of each such mode, with the exact clock, as Linux's own EDID code does.
