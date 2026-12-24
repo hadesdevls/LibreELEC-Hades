@@ -686,7 +686,7 @@ void Unplugged()
     World w;
     w.gone = at;
     w.goneIn = step;
-    w.says["again"] = {"absent", "absent", "wrong"};
+    w.says["again"] = {"absent", "wrong", "another"};
     Person p(w);
     const bool there = p.To(Step::UNPLUGGED);
     std::set<std::string> said;
@@ -1046,7 +1046,7 @@ void Offered(int many)
   // (each word that can stop it has something to say, and what is said never is that nothing can be done)
   std::set<std::string> texts;
   for (const char* word : {"same", "dances", "room", "moved", "odd", "screen", "clip", "way", "locked", "light", "position", "bright", "file", "unsupported",
-                           "write", "full", "codes-net", "codes-bad", "codes-write", "wrong", "none", "absent", "gone", "silent", "busy", "internal"})
+                           "write", "full", "codes-net", "codes-bad", "codes-write", "another", "wrong", "none", "absent", "gone", "silent", "busy", "internal"})
   {
     State s;
     s.step = Step::TROUBLE;
@@ -1065,6 +1065,15 @@ void Offered(int many)
     s.result.before.mean = away;
     return SheetOf(s, [](unsigned int id) { return std::to_string(id); }).title;
   };
+  s.step = Step::UNPLUGGED;
+  const auto unplugged = [&s](const char* word)
+  {
+    s.trouble = word;
+    return SheetOf(s, [](unsigned int id) { return std::to_string(id); }).text;
+  };
+  Say(unplugged("another") == "67158" && unplugged("wrong") == unplugged("absent") && unplugged("wrong") != "67158",
+      "that it is another meter is said of another meter, and not of one that does not answer well yet");
+  s.step = Step::RESULT;
   Say(title(0.8) == "67160" && title(14.0) == "67162", "that a display was right already is said of one that is, and not of one that nothing made better");
   bool scares = false;
   for (const unsigned int id : used)

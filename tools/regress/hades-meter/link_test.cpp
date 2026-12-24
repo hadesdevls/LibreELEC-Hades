@@ -127,7 +127,7 @@ std::vector<std::string> Changed(size_t at, const std::string& line)
 }
 
 const std::set<std::string> WORDS{"", "none", "busy", "wrong", "codes", "locked", "gone", "silent", "black", "light", "position", "bright", "misread", "impossible", "unsupported", "file", "internal",
-                                  "absent", "stopped", "nonsense"};
+                                  "absent", "stopped", "nonsense", "another"};
 
 bool Can(const Reading& reading)
 {
@@ -209,7 +209,7 @@ int main(int argc, char** argv)
       before = link.Open().empty() && link.Choose("lcd").empty() && link.Correct("abc", what).empty() && link.Read().error == "gone";
     }
     for (const auto& [lines, word] : std::vector<std::pair<std::vector<std::string>, std::string>>{
-             {{GOOD[0], "error none\n"}, "none"}, {{}, "busy"}, {{GOOD[0], "ok model=spyderx black=must ambient=0 lights=0 version=1 name=SpyderX\n", GOOD[2]}, "wrong"}, {{GOOD[0], GOOD[1], GOOD[2], "error gone\n"}, "gone"}})
+             {{GOOD[0], "error none\n"}, "none"}, {{}, "busy"}, {{GOOD[0], "ok model=spyderx black=must ambient=0 lights=0 version=1 name=SpyderX\n", GOOD[2]}, "another"}, {{GOOD[0], "error wrong\n"}, "wrong"}, {{GOOD[0], GOOD[1], GOOD[2], "error gone\n"}, "gone"}})
     {
       Server server(lines, true);
       waits = waits && link.Again() == word && !link.IsOpen() && link.What().model == "i1d3" && link.Chosen() == "lcd";

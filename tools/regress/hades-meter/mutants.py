@@ -122,6 +122,8 @@ MUTANTS = {
 
     'written-late': ('guide', M + 'Kept.cpp', "  if (!shelf.Write(records.Text()))\n    return false;\n  bool good = true;\n  for (const Value& value : after)",
                      '  bool good = true;\n  for (const Value& value : after)', '^FAIL: '),
+    'another-one': ('guide', M + 'GuideWords.cpp', 's.trouble == "another"', 's.trouble != "absent"',
+                    r'^FAIL: (that it is another meter is said|hades-web/tests/page/sheets\.json)'),
     'none-at-first': ('guide', M + 'Guide.cpp', '  Clean();\n  for (bool there = false;; there = true)', '  Clean();\n  Enter(Step::WELCOME);\n  for (bool there = false;; there = true)',
                       r'^FAIL: (\.\.\. from the first moment|[a-z]+ says ")'),
     'by-the-first': ('guide', M + 'Guide.cpp', 'constexpr double SAID = 0.3;', 'constexpr double SAID = 0.0;',
