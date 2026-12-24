@@ -1,0 +1,166 @@
+From 4dd2c3324776c44a7de259bd70386147f1ac7d11 Mon Sep 17 00:00:00 2001
+From: liuhongt <hongtao.liu@intel.com>
+Date: Mon, 14 Dec 2026 23:39:43 -0800
+Subject: [PATCH] vect: Use the operand's signedness when narrowing FLOAT_EXPR
+ [PR129557]
+
+When a vector FLOAT_EXPR has no direct target support, the vectorizer
+converts through a narrower signed integer type if the value range of
+the operand fits.  The check used wi::min_precision with SIGNED for
+any operand type, so an unsigned range such as [2, 0xfffffffffffffffe]
+was read as [2, -2] and accepted, and the result was wrong.
+
+Use the signedness of the operand.  The narrowed type is signed, so an
+unsigned operand has to fit in one bit less.  Do the same in
+supportable_indirect_convert_operation.
+
+	PR tree-optimization/129557
+	* tree-vect-stmts.cc (vectorizable_conversion): Check the range
+	of an unsigned operand as unsigned when narrowing a FLOAT_EXPR.
+	(supportable_indirect_convert_operation): Likewise.
+
+	* gcc.dg/vect/pr129557.c: New test.
+	* gcc.target/i386/pr129557.c: New test.
+
+(cherry picked from commit 3e8fea4bdbe43570f8a8c576f2f631c93c14ed40)
+(cherry picked from commit 4dd2c3324776c44a7de259bd70386147f1ac7d11)
+---
+ gcc/testsuite/gcc.dg/vect/pr129557.c     | 35 ++++++++++++++++++++++++
+ gcc/testsuite/gcc.target/i386/pr129557.c | 32 ++++++++++++++++++++++
+ gcc/tree-vect-stmts.cc                   | 24 ++++++++++------
+ 3 files changed, 82 insertions(+), 9 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/vect/pr129557.c
+ create mode 100644 gcc/testsuite/gcc.target/i386/pr129557.c
+
+diff --git a/gcc/testsuite/gcc.dg/vect/pr129557.c b/gcc/testsuite/gcc.dg/vect/pr129557.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/vect/pr129557.c
+@@ -0,0 +1,35 @@
++/* PR tree-optimization/129557 */
++
++#include "tree-vect.h"
++
++static unsigned long long in[5] = { 0xfffffffffffffffeULL, 2, 3, 4, 5 };
++
++__attribute__((noipa)) void
++f (float *p, unsigned long long *q, int n)
++{
++  for (int i = 0; i < n; i++)
++    p[i] = q[i] | 2;
++}
++
++int
++main (void)
++{
++  float a[8];
++  float *p = a;
++  static unsigned long long b[8] = { 0x8000000000000000ULL,
++				     0xfffffffffffffffcULL,
++				     0, 1, 0x7fffffffULL, 5, 6, 7 };
++
++  check_vect ();
++
++  for (int i = 0; i < 5; i++)
++    p[i] = in[i];
++  if (a[0] != 0x1p64f)
++    __builtin_abort ();
++
++  f (a, b, 8);
++  if (a[0] != 0x1p63f || a[1] != 0x1p64f || a[2] != 2 || a[3] != 3
++      || a[4] != 0x1p31f)
++    __builtin_abort ();
++  return 0;
++}
+diff --git a/gcc/testsuite/gcc.target/i386/pr129557.c b/gcc/testsuite/gcc.target/i386/pr129557.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/pr129557.c
+@@ -0,0 +1,32 @@
++/* PR tree-optimization/129557 */
++/* { dg-do compile } */
++/* { dg-options "-O3 -mavx2 -mavx512fp16 -mavx512vl -mno-avx512dq -fdump-tree-vect-details" } */
++/* { dg-final { scan-tree-dump-times "vectorized \[1-3] loops" 2 "vect" } } */
++
++void
++f1 (float *restrict p, unsigned long long *restrict q, int n)
++{
++  for (int i = 0; i < n; i++)
++    p[i] = q[i] | 2;
++}
++
++void
++f2 (float *restrict p, unsigned long long *restrict q, int n)
++{
++  for (int i = 0; i < n; i++)
++    p[i] = q[i] & 0x7fffffff;
++}
++
++void
++f3 (_Float16 *restrict p, unsigned long long *restrict q, int n)
++{
++  for (int i = 0; i < n; i++)
++    p[i] = q[i] | 2;
++}
++
++void
++f4 (_Float16 *restrict p, unsigned long long *restrict q, int n)
++{
++  for (int i = 0; i < n; i++)
++    p[i] = q[i] & 0x7fff;
++}
+diff --git a/gcc/tree-vect-stmts.cc b/gcc/tree-vect-stmts.cc
+--- a/gcc/tree-vect-stmts.cc
++++ b/gcc/tree-vect-stmts.cc
+@@ -5690,10 +5690,13 @@ vectorizable_conversion (vec_info *vinfo,
+ 		  || !vect_get_range_info (def, &op_min_value, &op_max_value))
+ 		goto unsupported;
+ 
+-	      if ((wi::min_precision (op_max_value, SIGNED)
+-		   > GET_MODE_BITSIZE (lhs_mode))
+-		  || (wi::min_precision (op_min_value, SIGNED)
+-		      > GET_MODE_BITSIZE (lhs_mode)))
++	      /* The narrowed type is signed, so an unsigned operand has to
++		 fit in one bit less.  */
++	      signop sgn = TYPE_SIGN (TREE_TYPE (def));
++	      unsigned int prec = (GET_MODE_BITSIZE (lhs_mode)
++				   - (sgn == UNSIGNED));
++	      if (wi::min_precision (op_max_value, sgn) > prec
++		  || wi::min_precision (op_min_value, sgn) > prec)
+ 		goto unsupported;
+ 	    }
+ 
+@@ -14607,13 +14610,13 @@ supportable_indirect_convert_operation (code_helper code,
+ 	  if (demotion && float_expr_p)
+ 	    {
+ 	      wide_int op_min_value, op_max_value;
++	      tree def = op0;
+ 	      /* For vector form, it looks like op0 doesn't have RANGE_INFO.
+ 		 In the future, if it is supported, changes may need to be made
+ 		 to this part, such as checking the RANGE of each element
+ 		 in the vector.  */
+ 	      if (slp_op0)
+ 		{
+-		  tree def;
+ 		  /* ???  Merge ranges in case of more than one lane.  */
+ 		  if (SLP_TREE_LANES (slp_op0) != 1
+ 		      || !(def = vect_get_slp_scalar_def (slp_op0, 0))
+@@ -14628,11 +14631,14 @@ supportable_indirect_convert_operation (code_helper code,
+ 						&op_max_value))
+ 		break;
+ 
++	      /* The intermediate type is signed, so an unsigned operand has to
++		 fit in one bit less.  */
++	      signop sgn = TYPE_SIGN (TREE_TYPE (def));
++	      unsigned int prec = (GET_MODE_BITSIZE (cvt_mode)
++				   - (sgn == UNSIGNED));
+ 	      if (cvt_type == NULL_TREE
+-		  || (wi::min_precision (op_max_value, SIGNED)
+-		      > TYPE_PRECISION (cvt_type))
+-		  || (wi::min_precision (op_min_value, SIGNED)
+-		      > TYPE_PRECISION (cvt_type)))
++		  || wi::min_precision (op_max_value, sgn) > prec
++		  || wi::min_precision (op_min_value, sgn) > prec)
+ 		continue;
+ 	    }
+ 
