@@ -202,7 +202,18 @@ stage_choice() {
   try_choice p20-two-views '  return dvProfile == 20 && dvCompatibility == 0 && !rebuiltIn3D;' '  return dvProfile == 20 && dvCompatibility == 0 && !rebuiltIn3D && false;'
   try_choice p20-kept-before '  return dvProfile == 20 && dvCompatibility == 0 && !rebuiltIn3D;' '  return dvProfile == 20 && dvCompatibility == 0 && (rebuiltIn3D || true);'
   try_choice pace-no-grace '  if (pace.seen < PACE_GRACE)' '  if (false)'
-  try_choice pace-not-in-a-row '  pace.slowWindows = pace.lateInWindow >= PACE_LATE_IN_WINDOW ? pace.slowWindows + 1 : 0;' '  pace.slowWindows = pace.lateInWindow >= PACE_LATE_IN_WINDOW ? pace.slowWindows + 1 : pace.slowWindows;'
+  try_choice pace-not-in-a-row '  pace.slowWindows = pace.heldBy == HeldBy::DECODER ? pace.slowWindows + 1 : 0;' '  pace.slowWindows = pace.heldBy == HeldBy::DECODER ? pace.slowWindows + 1 : pace.slowWindows;'
+  try_choice pace-anyone-to-blame '  pace.slowWindows = pace.heldBy == HeldBy::DECODER ? pace.slowWindows + 1 : 0;' '  pace.slowWindows = pace.heldBy != HeldBy::NOTHING ? pace.slowWindows + 1 : 0;'
+  try_choice held-draw-ignored '  if (elsewhere >= HELD_BY_DRAW_SHARE * times.elapsedMs)' '  if (false && elsewhere >= HELD_BY_DRAW_SHARE * times.elapsedMs)'
+  try_choice held-copy-as-draw '  const double elsewhere = times.elapsedMs - times.decoderMs - times.copyMs;' '  const double elsewhere = times.elapsedMs - times.decoderMs;'
+  try_choice held-copy-as-decoder '  return times.decoderMs >= HELD_BY_DECODER_SHARE * times.elapsedMs ? HeldBy::DECODER' '  return true ? HeldBy::DECODER'
+  try_choice pace-pause-counts '  if (times.elapsedMs > 0.0 && times.elapsedMs < PAIR_GAP_MS)' '  if (times.elapsedMs > 0.0)'
+  try_choice pace-jump-forgets '  if (behind)
+    after.slowWindows = pace.slowWindows;' '  if (behind && false)
+    after.slowWindows = pace.slowWindows;'
+  try_choice pace-seek-remembers '  if (behind)
+    after.slowWindows = pace.slowWindows;' '  if (behind || true)
+    after.slowWindows = pace.slowWindows;'
   try_choice pace-judged-ignored '  if (!judged)
     return false;' '  if (!judged && false)
     return false;'
@@ -259,7 +270,9 @@ stage_pack() {
   }
   try_pack eye-of-picture-ignored '    eye = EyeOfBaseView(m_baseEye, EyeOf(base));' '    eye = EyeOf(base) == PictureEye::LEFT ? m_baseEye : m_baseEye;'
   try_pack stereo3d-left '  av_frame_remove_side_data(m_packed, AV_FRAME_DATA_STEREO3D);' ''
-  try_pack pace-not-reset '  m_pace = {};' ''
+  try_pack pace-not-reset '  m_pace = PaceAfterFlush(m_pace, behind);' '  (void)behind;'
+  try_pack pace-jump-forgets '  m_pace = PaceAfterFlush(m_pace, behind);' '  m_pace = PaceAfterFlush(m_pace, behind && false);'
+  try_pack join-not-timed '  times.copyMs += std::exchange(m_packMs, 0.0);' '  m_packMs = 0.0;'
   try_pack halves-swapped '  const AVFrame* halves[2] = {BaseOnLeft(eye) ? base : second, BaseOnLeft(eye) ? second : base};' '  const AVFrame* halves[2] = {BaseOnLeft(eye) ? second : base, BaseOnLeft(eye) ? base : second};'
   try_pack hevc-decoder-none '  if (codecId != AV_CODEC_ID_HEVC)
     return nullptr;' '  return nullptr;'

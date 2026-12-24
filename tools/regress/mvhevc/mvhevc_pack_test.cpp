@@ -35,6 +35,8 @@ extern "C"
 #include <libavutil/time.h>
 }
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -692,6 +694,38 @@ static void Pacing()
     again.Paced(true, true);
   CHECK(!again.GivenUp(), "the pace was not judged anew after a seek");
   CHECK(!again.Slow(), "slow without giving up");
+  // ... but where the sound ran out for the picture that fell behind, what was found stands
+  again.Reset(true);
+  for (unsigned int i = 0; i < PACE_GRACE + PACE_WINDOW; ++i)
+    again.Paced(true, true);
+  CHECK(again.GivenUp() && again.Slow(), "a jump of the sound forgot the slow window before it");
+  // the drawing holds the playback back: the decoder stays, and it is said
+  CMultiviewPacker drawn(BaseEye::LEFT, true);
+  for (unsigned int i = 0; i < 5000; ++i)
+    drawn.Paced(true, true, PairTimes{0.12, 0.0, 28.0}, 48000.0 / 1001);
+  CHECK(!drawn.GivenUp() && !drawn.Slow() && drawn.HeldBack() == HeldBy::DRAW, "the drawing: slow %d, held by %d",
+        drawn.Slow(), static_cast<int>(drawn.HeldBack()));
+  // ... and the time of joining the views, which the packer adds, is no time of the drawing
+  CMultiviewPacker joined(BaseEye::LEFT, true);
+  double worst = 1.0e9;
+  for (unsigned int i = 0; i < PACE_GRACE + PACE_WINDOW; ++i)
+  {
+    AVFrame* b = Made(1920, 1080, 0, i, 1, 0);
+    AVFrame* o = Made(1920, 1080, 1, i, 2, 0);
+    // (references that outlive the call, so that freeing the views is not in its time)
+    AVFrame* kept[2] = {av_frame_clone(b), av_frame_clone(o)};
+    joined.Add(b);
+    const auto start = std::chrono::steady_clock::now();
+    joined.Add(o);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    for (AVFrame* f : {b, o, kept[0], kept[1]})
+      av_frame_free(&f);
+    worst = std::min(worst, ms);
+    // (nothing but the join took time)
+    joined.Paced(true, true, PairTimes{0.0, 0.0, 1.02 * ms}, 0.0);
+  }
+  CHECK(joined.HeldBack() == HeldBy::COPY, "only the join: held by %d (the quickest %.3f ms)",
+        static_cast<int>(joined.HeldBack()), worst);
 }
 
 int main(int argc, char** argv)

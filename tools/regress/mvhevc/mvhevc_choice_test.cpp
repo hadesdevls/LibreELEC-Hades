@@ -10,7 +10,9 @@
 //     or cut short;
 //   - the eye of the base view by the container and by the stream, Dolby Vision profile 20 kept to one view,
 //     TwoViews() as a whole, and Paced(): the processor that does not keep up; Worked(): the same, found sooner by
-//     the work of the decoder (two windows in a row under nine tenths of the rate of the video, after a skip).
+//     the work of the decoder (two windows in a row under nine tenths of the rate of the video, after a skip);
+//     WhoHoldsBack(): whether it is the decoder, the copies or the drawing that a playback waits for, and only the
+//     decoder is left for it; PaceAfterFlush(): found also where the sound jumps before two whole windows.
 //   - the private data of files that FFmpeg wrote and read back (an MP4 with 'lhvC', a Matroska file made of it):
 //     the layer of the second view, or nothing;
 //   - the parameter sets of the second view looked for in packets (LookInPacket(), HvccWithSets()), the choice of
@@ -381,6 +383,106 @@ static void Pacing()
   }
 }
 
+// WhoHoldsBack(), Paced() with the times, PaceAfterFlush(): only a decoder that holds the playback back is left
+static void HeldBack()
+{
+  struct Case
+  {
+    const char* what;
+    PairTimes times;
+    HeldBy by;
+  };
+  const Case cases[] = {
+      {"not measured", {}, HeldBy::DECODER},
+      // a processor that is short: the player waits for the decoder and for nothing else
+      {"the processor alone, 40 pairs a second", {24.6, 0.0, 25.0}, HeldBy::DECODER},
+      {"the processor, the views joined by it too", {15.0, 9.5, 25.0}, HeldBy::DECODER},
+      // a Radeon 780M, 3D of 4K at 48 (its log): drawing at its lowest clock
+      {"the drawing, the decoder ahead", {0.12, 0.0, 28.0}, HeldBy::DRAW},
+      {"the drawing, the views joined", {0.12, 12.0, 28.0}, HeldBy::DRAW},
+      // the base view by the graphics card, one picture at a time, and a drawing slower than that
+      {"the drawing, a decoder that takes half of the time", {17.0, 0.0, 31.0}, HeldBy::DRAW},
+      {"the graphics card's decoder", {19.5, 0.0, 21.5}, HeldBy::DECODER},
+      // a memory kept busy: joining the two views takes all the time
+      {"the copies", {0.2, 25.0, 29.0}, HeldBy::COPY},
+      {"NVDEC: the copies out of the card", {1.0, 23.0, 25.0}, HeldBy::COPY},
+      {"NVDEC: the decoder", {18.0, 5.0, 25.0}, HeldBy::DECODER},
+  };
+  for (const Case& c : cases)
+  {
+    CHECK(WhoHoldsBack(c.times) == c.by, "%s: %d", c.what, static_cast<int>(WhoHoldsBack(c.times)));
+    Pace p;
+    int at = -1;
+    for (int i = 0; i < 5000 && at < 0; ++i)
+      if (Paced(p, true, true, c.times))
+        at = i;
+    if (c.by == HeldBy::DECODER)
+      CHECK(at == static_cast<int>(PACE_GRACE + 2 * PACE_WINDOW - 1), "%s: given up at %d, not as ever", c.what, at);
+    else
+      CHECK(at < 0, "%s: the decoder left at %d", c.what, at);
+    CHECK(p.heldBy == c.by || at >= 0, "%s: held by %d", c.what, static_cast<int>(p.heldBy));
+  }
+  // what a window says: its pictures late and its times a picture; nothing where it keeps up
+  {
+    Pace p;
+    for (unsigned int i = 0; i < PACE_GRACE + PACE_WINDOW; ++i)
+      Paced(p, i % 2 == 0, true, {1.0, 2.0, 30.0});
+    CHECK(p.saidLate == PACE_WINDOW / 2 && p.said.elapsedMs > 29.99 && p.said.elapsedMs < 30.01 &&
+              p.said.decoderMs > 0.99 && p.said.decoderMs < 1.01 && p.said.copyMs > 1.99 && p.said.copyMs < 2.01,
+          "said: %u late, %.2f %.2f %.2f ms", p.saidLate, p.said.decoderMs, p.said.copyMs, p.said.elapsedMs);
+    CHECK(p.heldBy == HeldBy::DRAW, "held by %d", static_cast<int>(p.heldBy));
+    for (unsigned int i = 0; i < PACE_WINDOW; ++i)
+      Paced(p, false, true, {1.0, 2.0, 20.8});
+    CHECK(p.heldBy == HeldBy::NOTHING, "keeping up, held by %d", static_cast<int>(p.heldBy));
+  }
+  // a pause in a window of a short processor does not hide it: the picture after it does not count
+  {
+    Pace p;
+    int at = -1;
+    for (int i = 0; i < 1000 && at < 0; ++i)
+      if (Paced(p, true, true, {24.0, 0.0, i % 50 == 0 ? 60000.0 : 25.0}))
+        at = i;
+    CHECK(at == static_cast<int>(PACE_GRACE + 2 * PACE_WINDOW - 1), "with pauses: given up at %d", at);
+  }
+  // the decoder in one window and the drawing in the next: not two in a row
+  {
+    Pace p;
+    bool gave = false;
+    for (unsigned int i = 0; i < 20000; ++i)
+      gave = gave || Paced(p, true, true, i / PACE_WINDOW % 2 ? PairTimes{24.0, 0.0, 25.0} : PairTimes{0.1, 0.0, 28.0});
+    CHECK(!gave, "held by the decoder in one window of two: given up");
+  }
+  // the sound jumps every 190 pictures (one window and a half), as on that Radeon: found at the second jump where
+  // the player was behind, never where it was not (a user who moves about in a video that keeps up between)
+  for (const bool behind : {true, false})
+  {
+    Pace p;
+    int at = -1;
+    for (int i = 0; i < 20000 && at < 0; ++i)
+    {
+      if (i && i % 190 == 0)
+        p = PaceAfterFlush(p, behind);
+      if (Paced(p, true, true, {24.0, 0.0, 25.0}))
+        at = i;
+    }
+    if (behind)
+      CHECK(at == static_cast<int>(190 + PACE_GRACE + PACE_WINDOW - 1), "jumps of the sound: given up at %d", at);
+    else
+      CHECK(at < 0, "seeks: given up at %d", at);
+  }
+  // nothing else goes through a flush
+  {
+    Pace p;
+    for (unsigned int i = 0; i < PACE_GRACE + PACE_WINDOW + 20; ++i)
+      Paced(p, true, true, {24.0, 0.0, 25.0});
+    const Pace after = PaceAfterFlush(p, true);
+    CHECK(after.slowWindows == 1 && after.seen == 0 && after.inWindow == 0 && after.lateInWindow == 0 &&
+              after.timed == 0 && after.heldBy == HeldBy::NOTHING,
+          "after a flush: %u windows, %u seen, %u in the window, %u late", after.slowWindows, after.seen,
+          after.inWindow, after.lateInWindow);
+  }
+}
+
 // Worked(): the processor that cannot keep up found by the work of the decoder, sooner than Paced()
 static void Working()
 {
@@ -673,6 +775,7 @@ int main(int argc, char** argv)
   Eyes();
   Tracks(argv[1]);
   Pacing();
+  HeldBack();
   Working();
   InBandSets(argv[1]);
   NvdecChoice();
