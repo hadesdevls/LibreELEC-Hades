@@ -192,7 +192,7 @@ need('settings.SetString(SETTING_TEXT, previous) && settings.GetString(SETTING_T
      'profiles = Saved(settings, nullptr);' in failed and 'Tell(VideoLabel(65837));' in failed and
      'FileText(60796)' not in failed and failed.find('Tell(VideoLabel(65837));') < failed.find('break;'),
      'a failed restore reloads the actual profiles and warns before leaving the import dialog')
-editor = body(pk, 'void EditProfile(')
+editor = body(pk, 'size_t EditProfile(')
 need('const int settingsAt = static_cast<int>(items.size());\n    for (const Set& s : p.sets)' in editor and
      'else if (chosen >= settingsAt && chosen < addAt)' in editor and
      'const size_t at = static_cast<size_t>(chosen - settingsAt);' in editor,

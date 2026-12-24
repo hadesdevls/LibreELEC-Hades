@@ -66,6 +66,7 @@ std::deque<Answer> steps;
 std::vector<std::string> notices, questions;
 std::vector<std::vector<std::string>> menus;
 std::vector<int> offered; // the row that each menu opens on, -1 where it has none
+std::vector<std::pair<std::string, int>> focused; // and the one it opens on without a mark
 bool switched{}, late{}, wrong{}, switching{}, login{};
 std::string folder, input;
 int Reply(const std::string& dialog)
@@ -85,19 +86,21 @@ struct CGUIDialogSelect
 {
   std::string title;
   std::vector<std::string> rows;
-  int result{}, selected{-1};
+  int result{}, selected{-1}, row{-1};
   void Reset()
   {
     rows.clear();
-    selected = -1;
+    selected = row = -1;
   }
   void SetHeading(const std::string& name) { title = name; }
   void Add(const std::string& name) { rows.push_back(name); }
-  void SetSelected(int row) { selected = row; }
+  void SetSelected(int at) { selected = at; }
+  void SetFocusedRow(int at) { row = at; }
   void Open()
   {
     menus.push_back(rows);
     offered.push_back(selected);
+    focused.push_back({title, row});
     result = Reply(title);
     if (result >= static_cast<int>(rows.size()))
       throw std::runtime_error("Choice outside the offered list");
@@ -338,6 +341,7 @@ void Begin()
   questions.clear();
   menus.clear();
   offered.clear();
+  focused.clear();
   CSpecialProtocol::SetProfilePath(firstDir);
   *store = {};
   store->text = Rule("First");
@@ -549,6 +553,18 @@ void TestConditions()
   std::swap(two[0], two[1]);
   Need(store->text == Serialize(two) && store->writes == 1 && menus.at(2).front() == "60577 Second",
        "a rule moves up and stays open");
+
+  // Each list opens again where it was left, and never on "Remove" by itself
+  using Opened = std::vector<std::pair<std::string, int>>;
+  Need(focused == Opened{{"60570", 0}, {"Second", 0}, {"Second", 0}, {"60570", 0}},
+       "at the top the rule opens on its first row, and the list on the rule");
+  two.push_back(Parse(Rule("Third", 2))->front());
+  Begin();
+  store->text = Serialize(two);
+  Run({{"60570", 2}, {"Third", 4}, {"65830", 3}, {"Third", 5}, {"65831", -1}, {"Third", 10}});
+  Need(focused == Opened{{"60570", 0}, {"Third", 0}, {"65830", 0}, {"Third", 4}, {"65831", 0}, {"Third", 5},
+                         {"Third", 10}, {"60570", 1}},
+       "a rule opens again on the row just used, changed or not, and the list on that rule");
 }
 
 void BeginPeaks()
