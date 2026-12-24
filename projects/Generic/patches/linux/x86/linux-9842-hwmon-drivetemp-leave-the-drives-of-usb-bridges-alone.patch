@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:43:06 +0000
+Subject: [PATCH] hwmon: (drivetemp) Leave the drives of USB bridges alone
+
+drivetemp sends SMART and SCT commands to every drive whose VPD page 89h
+says that it is a SATA drive, as soon as it is loaded or the drive
+appears. The kernel reads that page from UAS bridges, so a USB drive can
+be one of them. Some of these bridges stop answering when they get an
+ATA PASS-THROUGH command (drivers/usb/storage/unusual_uas.h has the list
+of those known, US_FL_NO_ATA_1X), and the drive behind one may be the
+one that the system runs from.
+
+Take only the drives whose host is not on the USB bus. Those of a SATA
+port are read as before; a USB drive has no temperature, as without this
+driver.
+
+Not for upstream: there the driver is loaded by hand, by someone who can
+see what it does to their drives.
+---
+ drivers/hwmon/drivetemp.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/drivers/hwmon/drivetemp.c b/drivers/hwmon/drivetemp.c
+--- a/drivers/hwmon/drivetemp.c
++++ b/drivers/hwmon/drivetemp.c
+@@ -102,9 +102,11 @@
+ #include <linux/kernel.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
++#include <linux/string.h>
+ #include <scsi/scsi_cmnd.h>
+ #include <scsi/scsi_device.h>
+ #include <scsi/scsi_driver.h>
++#include <scsi/scsi_host.h>
+ #include <scsi/scsi_proto.h>
+ 
+ struct drivetemp_data {
+@@ -429,6 +431,18 @@
+ 	return drivetemp_get_smarttemp(st, hwmon_temp_input, &temp);
+ }
+ 
++/*
++ * The bridge of a USB drive may say that it translates ATA commands and then
++ * stop answering when it gets the SMART ones, which are sent to every drive
++ * when this driver is loaded.
++ */
++static bool drivetemp_behind_usb(const struct scsi_device *sdev)
++{
++	const struct device *parent = sdev->host->shost_gendev.parent;
++
++	return parent && !strcmp(dev_bus_name(parent), "usb");
++}
++
+ static int drivetemp_identify(struct drivetemp_data *st)
+ {
+ 	struct scsi_device *sdev = st->sdev;
+@@ -441,6 +455,9 @@
+ 	if (sdev->type != TYPE_DISK && sdev->type != TYPE_ZBC)
+ 		return -ENODEV;
+ 
++	if (drivetemp_behind_usb(sdev))
++		return -ENODEV;
++
+ 	return drivetemp_identify_sata(st);
+ }
+ 
+-- 
+2.51.0
+
