@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:47:06 +0000
+Subject: [PATCH] [AE] Identify each PCM opening across independent sink
+ retries
+
+The sink can replace a device without another configuration reply.
+A matching format alone cannot tell whether queued audio is still
+destined for the same handle. Publish a snapshot for setup and a
+generation for the sink to check before writing a packet.
+
+Revoke the generation before a drain or close, including the idle
+and error paths. Do not identify reserved outputs or passthrough
+carriers as PCM. Preserve the existing retry and GPU clock policy.
+---
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 55 ++++++++++++++-----
+ .../Engines/ActiveAE/ActiveAESink.h           | 50 +++++++++++++++++
+ 2 files changed, 90 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 1a56515a1136c2b854e00d77d8d03122dcf4143b..5889fb9ea548360bd86df7fb11af95f14906f3bb 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -619,9 +619,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             const auto delay = OutputSamples(&m_sampleOfSilence);
+             if (m_extError)
+             {
+-              m_sink->Deinitialize();
+-              m_sink.reset();
+-              ReleaseGpuHold();
++              CloseSink(false);
+               m_state = S_TOP_CONFIGURED_SUSPEND;
+               m_extTimeout = 0ms;
+             }
+@@ -698,9 +696,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+           if (m_extError)
+           {
+-            m_sink->Deinitialize();
+-            m_sink.reset();
+-            ReleaseGpuHold();
++            CloseSink(false);
+             m_state = S_TOP_CONFIGURED_SUSPEND;
+             m_extTimeout = 0ms;
+           }
+@@ -785,9 +781,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         switch (signal)
+         {
+         case CSinkControlProtocol::TIMEOUT:
+-          m_sink->Deinitialize();
+-          m_sink.reset();
+-          ReleaseGpuHold();
++          CloseSink(false);
+           m_state = S_TOP_CONFIGURED_SUSPEND;
+           m_extTimeout = 10s;
+           return;
+@@ -848,9 +842,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           OutputSamples(&m_sampleOfSilence);
+           if (m_extError)
+           {
+-            m_sink->Deinitialize();
+-            m_sink.reset();
+-            ReleaseGpuHold();
++            CloseSink(false);
+             m_state = S_TOP_CONFIGURED_SUSPEND;
+           }
+           else
+@@ -1576,9 +1568,6 @@ void CActiveAESink::OpenSink(bool drain)
+   m_reopening = true;
+   CloseSink(drain);
+   m_reopening = false;
+-  // Hades: (an output opened anew holds nothing: also where it went without CloseSink(), after an
+-  // error)
+-  m_sound.Closed();
+ 
+   // get the display name of the device
+   GetDeviceFriendlyName(dev.name);
+@@ -1725,6 +1714,38 @@ void CActiveAESink::OpenSink(bool drain)
+             m_sinkFormat.m_frames);
+   else
+     m_written.Reset(0, 0);
++
++  // A carrier opened as PCM for IEC bursts still belongs to a raw stream.
++  if (!passthrough && !m_extReserved)
++    PublishPcmOpening(device);
++}
++
++void CActiveAESink::PublishPcmOpening(const std::string& opened)
++{
++  if (m_device.empty() || opened.empty() || !m_sinkFormat.m_sampleRate ||
++      !m_sinkFormat.m_channelLayout.Count() || m_sinkFormat.m_dataFormat == AE_FMT_RAW ||
++      m_sinkFormat.m_dataFormat == AE_FMT_INVALID)
++    return;
++
++  // A generation names one handle, even if the engine itself has been replaced.
++  static std::atomic<uint64_t> last{0};
++  uint64_t id = last.load(std::memory_order_relaxed);
++  do
++  {
++    if (id == UINT64_MAX)
++      return;
++  } while (!last.compare_exchange_weak(id, id + 1, std::memory_order_relaxed));
++
++  try
++  {
++    auto opening = std::make_shared<const SinkPcmOpening>(id + 1, m_device, opened, m_sinkFormat);
++    m_pcmOpening.store(std::move(opening), std::memory_order_release);
++    m_pcmGeneration.store(id + 1, std::memory_order_release);
++  }
++  catch (const std::bad_alloc&)
++  {
++    // Keep ordinary playback available without identifying this opening.
++  }
+ }
+ 
+ void CActiveAESink::CloseSink(const bool drain)
+@@ -1732,6 +1753,10 @@ void CActiveAESink::CloseSink(const bool drain)
+   if (!m_sink)
+     return;
+ 
++  // Revoke before draining or releasing the handle, including on an idle timeout or a write error.
++  m_pcmGeneration.store(0, std::memory_order_release);
++  m_pcmOpening.store(nullptr, std::memory_order_release);
++
+   // Hades: played out only where it may hold a sound; the silence that the sink writes itself is
+   // let go of at once (CSinkSound)
+   if (drain && m_sound.Holds(std::chrono::steady_clock::now()))
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index e8d2eab1ddc140563c684017696bd5cae0bb0841..0411607b0a06c739671b606b2c58b4dbafd803b7 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -24,8 +24,11 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <string>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -76,6 +79,37 @@ struct SinkHeldPcm
+   bool canTakeBack{false}; //!< whether it can give back (IAESink::TakeBack()); else it plays out
+ };
+ 
++//! One successful PCM opening. Neither device name proves the physical identity of a display
++//! or a sound card. Check that separately before binding a saved choice to this generation.
++class SinkPcmOpening
++{
++public:
++  SinkPcmOpening(uint64_t id,
++                 const std::string& listed,
++                 const std::string& opened,
++                 const AEAudioFormat& format)
++    : generation(id),
++      sampleRate(format.m_sampleRate),
++      channels(format.m_channelLayout),
++      m_listed(listed),
++      m_opened(opened)
++  {
++  }
++
++  bool MatchesRoute(std::string_view listed, std::string_view opened) const
++  {
++    return listed == m_listed && opened == m_opened;
++  }
++
++  const uint64_t generation;
++  const unsigned int sampleRate;
++  const CAEChannelInfo channels;
++
++private:
++  const std::string m_listed;
++  const std::string m_opened;
++};
++
+ class CSinkControlProtocol : public Protocol
+ {
+ public:
+@@ -217,6 +251,19 @@ public:
+   bool SupportsFormat(const std::string &device, AEAudioFormat &format);
+   bool DeviceExist(std::string driver, const std::string& device);
+   bool NeedIecPack() const { return m_needIecPack; }
++  //! For setup only. An autonomous reopen does not send another SinkReply.
++  std::shared_ptr<const SinkPcmOpening> PcmOpening() const
++  {
++    auto current = m_pcmOpening.load(std::memory_order_acquire);
++    if (!current || !MatchesPcmOpening(current->generation))
++      return {};
++    return current;
++  }
++  //! Check again on the sink thread before using queued audio prepared for this opening.
++  bool MatchesPcmOpening(uint64_t generation) const
++  {
++    return generation != 0 && generation == m_pcmGeneration.load(std::memory_order_acquire);
++  }
+   //! Hades: the engine is about to pause a PCM stream with its sound kept (HOLDPCM): the sink stops
+   //! waiting for room in the device, and writes nothing more of the engine's until then (any
+   //! thread; PcmPause.h)
+@@ -349,6 +396,9 @@ protected:
+       std::make_shared<const SinkInfoList>()};
+   std::shared_ptr<const SinkInfoList> SinkInfo() const;
+   std::unique_ptr<IAESink> m_sink;
++  std::atomic<std::shared_ptr<const SinkPcmOpening>> m_pcmOpening;
++  std::atomic<uint64_t> m_pcmGeneration{0};
++  void PublishPcmOpening(const std::string& opened);
+   //! Hades: the clocks of an NVIDIA card held while HD audio plays through it (GpuClockHold.h);
+   //! made when the setting is first on, on the thread of the sink, or by Start() before that thread
+   //! is made, where a crash left a lock to let go
