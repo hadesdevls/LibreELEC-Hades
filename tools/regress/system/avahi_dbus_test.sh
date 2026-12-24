@@ -53,8 +53,10 @@ cat >"$out/bus.conf" <<X
   </policy>
 </busconfig>
 X
-run "$sys/usr/bin/dbus-daemon" --config-file="$out/bus.conf" --nofork --nopidfile >"$out/bus.log" 2>&1 &
-trap 'kill %1 2>/dev/null; wait 2>/dev/null' EXIT
+# (not with run: the shell that a function gets in the background would be the one to end, and the daemon would stay)
+"$sys/usr/lib/ld-linux-x86-64.so.2" --library-path "$sys/usr/lib" \
+  "$sys/usr/bin/dbus-daemon" --config-file="$out/bus.conf" --nofork --nopidfile >"$out/bus.log" 2>&1 &
+trap "kill $! 2>/dev/null; wait 2>/dev/null" EXIT
 for i in $(seq 50); do [ -S "$out/bus" ] && break; sleep 0.1; done
 [ -S "$out/bus" ] || { cat "$out/bus.log"; exit 2; }
 e=0
