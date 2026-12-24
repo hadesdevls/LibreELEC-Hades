@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:49:55 +0000
+Subject: [PATCH] [Hades][ActiveAE] Keep what the device holds at a pause
+
+A pause that keeps nothing of its stream, as the one of a seek, empties
+the engine and not the device, which plays on what it has: up to 200 ms
+of the silence that keeps it open. The figures of the engine were put
+back to an empty device all the same, until the next write of the sink
+ended, a period later. A stream that went on before that was measured
+against nothing: PCM was heard 113 to 132 ms ahead, had that much
+silence put before it and was up to 132 ms late from there on, and a
+passthrough start went out behind a pause as long as what the device
+held, up to 228 ms late.
+
+The figures of the sink are its own after a flush that it answered,
+whether it emptied the device or not. Only an output that is opened
+again starts from nothing.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp  | 18 +++++++++++-------
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h    |  6 +++---
+ 2 files changed, 14 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index bc794c23fc238349d5f8e6540ad1a5168785276b..858aa4f229e8c32acba98998216e7232ab56c2bc 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -276,21 +276,24 @@ bool IsPreferredDeviceAvailable(const AESinkDevice& configured, const AESinkDevi
+ }
+ } // unnamed namespace
+ 
+-void CEngineStats::Reset(unsigned int sampleRate, bool pcm, bool sinkFlushed)
++void CEngineStats::Reset(unsigned int sampleRate, bool pcm, bool sinkAnswered)
+ {
+   std::unique_lock lock(m_lock);
+-  // Hades: not the figures of the sink after a flush that it told first (SinkFlushed()): once it
+-  // has answered, it may have started to write its own silence into the empty device, and this
+-  // would leave that write out of the delay
+-  if (!sinkFlushed)
++  // Hades: not the figures of the sink after a flush that it answered. Where it emptied the device,
++  // it told so first (SinkFlushed()), and may have started to write its own silence since, which
++  // this would leave out of the delay. Where it did not (the pause of a stream that keeps nothing),
++  // the device plays what it holds, up to 200 ms, and the sink tells it anew only when its next
++  // write ends: a stream that went on before that, as at a seek while paused, was measured against
++  // an empty device, and that much silence was put before its sound.
++  if (!sinkAnswered)
+   {
+     m_sinkDelay.SetDelay(0.0);
+     m_sinkOwnPending = 0.0;
++    m_silenceHeld = false;
+   }
+   m_sinkSampleRate = sampleRate;
+   m_bufferedSamples = 0;
+   m_rawShort.clear();
+-  m_silenceHeld = false;
+   // Hades: not m_suspended: a reset of the figures of the output is no end of a suspension. A flush
+   // of the only stream resets them (FlushEngine()), and the player flushes its audio as it closes a
+   // video: while the display was lost for the end of native Dolby Vision, the engine stayed
+@@ -391,6 +394,7 @@ void CEngineStats::SinkFlushed()
+   std::unique_lock lock(m_lock);
+   m_sinkDelay.SetDelay(0.0);
+   m_sinkOwnPending = 0.0;
++  m_silenceHeld = false; // (what was measured is gone)
+   if (m_sinkStopped)
+     return;
+   m_sinkStopped = true;
+@@ -2680,7 +2684,7 @@ void CActiveAE::FlushEngine(bool discardOutput)
+     m_extError = true;
+   }
+   // (Hades: the sink told the flush of the device first, CEngineStats::SinkFlushed())
+-  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, discardOutput && flushed);
++  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, flushed);
+ }
+ 
+ bool CActiveAE::SinkHold(SinkHeldRaw& held, std::deque<CSampleBuffer*>& unwritten)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index a54d9f8759f7954070694e368deab6d5eb17d701..607538d6f433b1c33fb29812f847a937e80aa597 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -219,9 +219,9 @@ struct MsgStreamFFmpegInfo
+ class CEngineStats
+ {
+ public:
+-  //! Hades: sinkFlushed: after a flush in which the sink discarded what the device held and said so
+-  //! first (SinkFlushed()); the figures of the sink are then its own, and kept
+-  void Reset(unsigned int sampleRate, bool pcm, bool sinkFlushed = false);
++  //! Hades: sinkAnswered: after a flush that the sink answered. What the device holds is then as the
++  //! sink told it, nothing where it discarded that (SinkFlushed()), and is kept
++  void Reset(unsigned int sampleRate, bool pcm, bool sinkAnswered = false);
+   void UpdateSinkDelay(const AEDelayStatus& status, int samples, double ownPending = 0.0);
+   //! Hades: the sink is writing this much (s) of its own sound (m_sinkOwnPending)
+   void SinkWrites(double ownPending);
