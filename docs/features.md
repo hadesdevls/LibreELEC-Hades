@@ -57,7 +57,7 @@ On the Dolby Vision page, a row for each part says where each level of the metad
 
 ### What arrives, and what happened: the Playback page
 
-**What it does.** The last page of the player information is about the playback itself. *Connection* says where the video is read from (this device, the home network or the Internet), and in plain words whether what arrives is more than enough, just enough or not enough. Beside it, two bars compare what arrives with what the film needs, and under it is how much is held ahead; if the video ran out of data, when. What cannot be known is not shown: an HLS stream or an input stream add-on does not say what it reads. *Since it began* says how many pictures were lost, and lists what went wrong with the minute of the film (pictures lost, waits for data, a new synchronization of sound and picture, another output). What a start, a seek or a pause loses by design does not count.
+**What it does.** The last page of the player information is about the playback itself. *Connection* says where the video is read from (this device, the home network or the Internet), and in plain words whether what arrives is more than enough, just enough or not enough. Beside it, two bars compare what arrives with what the film needs, and under it is how much is held ahead; if the video ran out of data, when. What cannot be known is not shown: an HLS stream or an input stream add-on does not say what it reads. *Pictures lost* says how many and in how long ("8 in 8 min"), and how many of them were at the start or just after a jump or a pause, which is normal. Under it is what happened with the film under way, with its minute (pictures lost, waits for data, a new synchronization of sound and picture, another output).
 
 <p align="center">
   <img alt="The Playback page of the player information: whether what arrives is enough for the film, how much is held ahead, and what has gone wrong since it began" src="images/player-information-playback.jpg" width="760">
@@ -66,7 +66,7 @@ On the Dolby Vision page, a row for each part says where each level of the metad
 
 Where the first line of the panel names something that one setting of Kodi or Hades decides, *Change it here* opens that setting over the video, without stopping it. It is offered only for settings that the chosen level of settings shows, and asks for the code where the settings are locked.
 
-The rows with a technical term (FEL, L1, L5, dialogue level, FRL and others) explain it at the foot of the panel when they have the focus: go to the "?" in the corner, then up.
+Every row and every card of the six pages says in plain words what it is, at the foot of the panel, when it has the focus: press the "?" in the corner, and move through them with the arrows.
 
 *Share this playback* writes what the panel shows in a short text, `/storage/logfiles/hades-playback-<date>.txt`, and shows it as a QR code for a phone. It has no title, file name, address, user name or network name, and nothing is sent anywhere.
 
@@ -100,7 +100,7 @@ The other views are *Waveform* (the light by areas, from left to right as the pi
 
 The black bars above and below a film never count. For an SDR video the figures are in percent of the signal, for HDR in nits. With Dolby Vision that the TV itself adapts, it shows the film as it is sent and says so. It measures on the graphics card a few times a second and never changes the picture or the Dolby Vision signal. Closed, nothing of it runs.
 
-**Where.** The player information (O) offers it. To have it on a key, turn on *Settings > Player > Videos > Video analyser* (Expert): then Shift+V on a keyboard, or its button in the bar of the video in Estuary and LibreELEC Hades. Left and right change the view, up and down the size (small in a corner, normal, large), and Back closes it. It opens on the view you left it on. If it is open when you change the picture by hand over a film, it goes on small in a corner, so you see what each step does.
+**Where.** Shift+V on a keyboard, its button in the bar of the video in Estuary and LibreELEC Hades, or the one of the player information (O, page *Playback*). It comes turned off: the first time, any of them asks whether to turn it on, and opens it (*Settings > Player > Videos > Video analyser*, Expert). Left and right change the view, up and down the size (small in a corner, normal, large), and Back closes it. It opens on the view you left it on. If it is open when you change the picture by hand over a film, it goes on small in a corner, so you see what each step does.
 
 ### The light of a whole film
 
@@ -769,7 +769,7 @@ The first start shows the two side by side, a picture of each, and asks once. A 
 
 Nothing is there until you add it, and no add-on runs when you turn the PC on. A row asks its add-on only when you get to it, and says so if the add-on is slow or does not answer, with a button to try again. Going back to a row shows what it had at once. A locked profile does not show them.
 
-**Where.** In the Hades look, open the menu of a folder of the add-on (*C* on a keyboard, a long press of OK on many remotes) and choose *Show on Home*. To arrange them: *Edit widgets* on the home screen or in the settings of the skin.
+**Where.** In the Hades look, open the menu of a folder of the add-on (*C* on a keyboard, a long press of OK on many remotes) and choose *Show on Home*. Or do it from Home: the button on the right, over the row of what is new, takes you to the folder of an add-on. To arrange them: *Edit widgets* on the home screen or in the settings of the skin.
 
 ### One search for the add-ons that you choose
 

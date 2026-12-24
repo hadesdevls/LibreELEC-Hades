@@ -42,7 +42,8 @@ Since 3.0, while the player information is open:
 | `hades.conn.code` | `plenty`, `tight`, `short`, `waiting` (the player waits for it) or `complete` (all of the file is here); empty where the source does not say. `hades.conn.state` is the same in words |
 | `hades.conn.from`, `.arriving`, `.takes`, `.fastest`, `.ahead`, `.least`, `.emptyin`, `.out`, `.note` | Where the video is read from, what arrives, what the film takes on average, the most that arrived, how much is held ahead, the least that was, when it would run out, the times it did, and why nothing is known |
 | `hades.conn.arrivingbar`, `.takesbar` | What arrives and what the film takes, as two bars of the same scale: whole numbers from 0 to 100, the larger one 100. A `progress` control takes them with `<info>Window(Home).Property(...)</info>` |
-| `hades.ev.lost` | The pictures lost since the video began, in words |
+| `hades.ev.lost` | The pictures lost since the video began, and the time played, in words |
+| `hades.ev.lostearly` | How many of them were at the start or just after a jump or a pause, in words; empty where none was |
 | `hades.ev.1.time`, `hades.ev.1.text` to `hades.ev.8.*` | The last events, the newest first |
 | `hades.fix.name`, `hades.fix.value` | The setting that decides what the first line says, and its value; empty where there is none to change |
 | `hades.mini.corner`, `hades.mini.gaveway` | The corner of the line over the video, and `yes` where it went away for this video |
@@ -101,7 +102,7 @@ For example, `1|sdr:0:0:-:1920:1080:23976|64568:3:64574:0|sdr:0:47952|-` describ
 
 ## Controlling the video analyzer
 
-The analyzer is a window of Hades, the same in every skin: a skin does not have to draw it, only to offer it. Since 3.0 a skin or a remote can also open one view directly. Enable the analyzer under *Settings > Player > Videos* at the Expert level and play a video full screen. With the setting off only the player information opens it, for the video that plays.
+The analyzer is a window of Hades, the same in every skin: a skin does not have to draw it, only to offer it. Since 3.0 a skin or a remote can also open one view directly. Play a video full screen. While its setting is off (*Settings > Player > Videos*, Expert), `HadesScopes` and the button of the player information ask whether to turn it on, and open it; the others do nothing.
 
 | Action | Result |
 | --- | --- |
@@ -224,7 +225,7 @@ Since 3.0. Kodi fills these only in the Hades look (`skin.hades`), and not while
 | `Hades.Home.State` | Of a row: `loading`, `slow` (after 8 seconds), `ready`, `empty` or `failed` |
 | `Hades.Home.Message` | What to tell the user about that state, in the language of Kodi; empty where there is nothing to say |
 
-`Skin.HadesHome(...)` works them: `next` and `previous` change the folder, `open` opens it, `retry` asks the add-on again, `back` and `clear` leave the folders (`back` moves the focus too), `search` asks for the words and searches, and `edit` opens the editor.
+`Skin.HadesHome(...)` works them: `next` and `previous` change the folder, `open` opens it, `retry` asks the add-on again, `back` and `clear` leave the folders (`back` moves the focus too), `search` asks for the words and searches, `add` asks which folder of an add-on to show and shows it, and `edit` opens the editor.
 
 **The search** is a window of its own, `HadesSearch.xml`. A button with the id 28200 has the words. Each add-on N, from 1 to 12, has a list with the id 28200 + N and a button with the id 28220 + N. The window fills the lists, two at a time, as the user gets near them.
 
