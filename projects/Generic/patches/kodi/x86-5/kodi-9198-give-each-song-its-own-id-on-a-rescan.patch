@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:15:25 +0000
+Subject: [PATCH] [Hades][Music] Give each song its own ID when a folder is
+ rescanned
+
+A rescan takes the songs of a folder out of the library and adds them
+again with the ID they had. Two songs could end up with the same one,
+and the second was then missing from the library.
+
+A cue sheet added to a file that was one song gave its ID to every
+track. Hand it over once, with the play count and the rating.
+
+SQLite numbers a new song after the largest ID left in the table. That
+could be the ID of a removed song that was still to be added. Number
+new songs after those too, until the scan commits. MySQL never goes
+back to an ID that was used.
+---
+ xbmc/music/MusicDatabase.cpp                | 15 +++++++++++++--
+ xbmc/music/MusicDatabase.h                  |  2 ++
+ xbmc/music/infoscanner/MusicInfoScanner.cpp |  5 +++--
+ 3 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/music/MusicDatabase.cpp b/xbmc/music/MusicDatabase.cpp
+index 8259c17eac452c6cae6471221bd3af91b1877fb1..a43b68a6cab40480ec564d260e957373d283b187 100644
+--- a/xbmc/music/MusicDatabase.cpp
++++ b/xbmc/music/MusicDatabase.cpp
+@@ -1174,8 +1174,16 @@ int CMusicDatabase::AddSong(const int idSong,
+                "lastplayed, rating, userrating, votes, comment, mood, strReplayGain) ";
+ 
+       if (idSong <= 0)
+-        // Song ID is autoincremented and dateNew set by trigger
+-        strSQL += PrepareSQL("VALUES (NULL, NULL, ");
++      {
++        // Song ID is autoincremented and dateNew set by trigger. SQLite counts from the largest ID in
++        // the table, so it could give out that of a removed song that a rescan has yet to add again.
++        if (m_reservedSongId > 0)
++          strSQL += PrepareSQL("VALUES ((SELECT CASE WHEN COALESCE(MAX(idSong), 0) < %i "
++                               "THEN %i + 1 END FROM song), NULL, ",
++                               m_reservedSongId, m_reservedSongId);
++        else
++          strSQL += PrepareSQL("VALUES (NULL, NULL, ");
++      }
+       else
+         //Reuse song Id and original date when the Id added
+         strSQL += PrepareSQL("VALUES (%i, '%s', ", idSong, dtDateNew.GetAsDBDateTime().c_str());
+@@ -4164,6 +4172,7 @@ void CMusicDatabase::EmptyCache()
+ {
+   m_genreCache.erase(m_genreCache.begin(), m_genreCache.end());
+   m_pathCache.erase(m_pathCache.begin(), m_pathCache.end());
++  m_reservedSongId = 0;
+ }
+ 
+ bool CMusicDatabase::Search(const std::string& search, CFileItemList& items)
+@@ -11321,6 +11330,8 @@ bool CMusicDatabase::RemoveSongsFromPath(const std::string& path1,
+         }
+         song.strThumb = GetArtForItem(song.idSong, MediaTypeSong, "thumb");
+         songs.emplace_back(song);
++        if (exact && m_sqlite && song.idSong > m_reservedSongId)
++          m_reservedSongId = song.idSong;
+         songIds.push_back(PrepareSQL("%i", song.idSong));
+         filename = song.strFileName;
+ 
+diff --git a/xbmc/music/MusicDatabase.h b/xbmc/music/MusicDatabase.h
+index 267459ac41d3a23554ae8b62434bfefee71587c4..2f4a367100c68c52a960031beb4ab977ea8d5510 100644
+--- a/xbmc/music/MusicDatabase.h
++++ b/xbmc/music/MusicDatabase.h
+@@ -977,6 +977,8 @@ private:
+ 
+   std::map<std::string, int, std::less<>> m_genreCache;
+   std::map<std::string, int, std::less<>> m_pathCache;
++  // Largest ID of the songs that a rescan removed and may add again (SQLite)
++  int m_reservedSongId{0};
+   bool m_translateBlankArtist{true};
+ 
+   // Fields should be ordered as they
+diff --git a/xbmc/music/infoscanner/MusicInfoScanner.cpp b/xbmc/music/infoscanner/MusicInfoScanner.cpp
+index 33537ac274d961af5aaea3594fb086e6d068d561..036c51d04a866fc55f09338c0b4b7df264217e0c 100644
+--- a/xbmc/music/infoscanner/MusicInfoScanner.cpp
++++ b/xbmc/music/infoscanner/MusicInfoScanner.cpp
+@@ -737,9 +737,10 @@ void CMusicInfoScanner::FileItemsToAlbums(
+           foundsong = std::find_if(songlist->second.begin(), songlist->second.end(),
+                                    [&](const CSong& song) { return disctrack == song.iTrack; });
+         }
+-        if (foundsong != songlist->second.end())
++        if (foundsong != songlist->second.end() && foundsong->idSong > 0)
+         {
+-          song.idSong = foundsong->idSong; // Reuse ID
++          // Reuse ID, once: a new cue sheet can split one song into several
++          song.idSong = std::exchange(foundsong->idSong, -1);
+           song.dateNew = foundsong->dateNew; // Keep date originally created
+           song.iTimesPlayed = foundsong->iTimesPlayed;
+           song.lastPlayed = foundsong->lastPlayed;
