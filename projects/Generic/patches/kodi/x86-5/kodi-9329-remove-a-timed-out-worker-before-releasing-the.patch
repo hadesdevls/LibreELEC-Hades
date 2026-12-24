@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Cl=C3=A9ment=20P=C3=A9ron?= <peron.clem@gmail.com>
+Date: Thu, 10 Dec 2026 10:49:00 +0100
+Subject: [PATCH] [jobs] Remove a timed-out worker before releasing the lock
+
+A worker left m_workers only in its destructor, so a job added in between
+saw it as free and waited for the next StartWorkers().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 50fa48ed9c121331b22550a5a78c915136972ddc)
+---
+ xbmc/jobs/JobManager.cpp | 12 ++++++++----
+ xbmc/jobs/JobManager.h   | 13 +++++++------
+ 2 files changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/jobs/JobManager.cpp b/xbmc/jobs/JobManager.cpp
+index 717f3a20b74905b8757a21a31d9e52169d385d22..010499f6df368b6d59d6b6e01ad5d26e9f7693b4 100644
+--- a/xbmc/jobs/JobManager.cpp
++++ b/xbmc/jobs/JobManager.cpp
+@@ -46,7 +46,6 @@ public:
+ 
+   ~CJobWorker() override
+   {
+-    m_jobManager.RemoveWorker(this);
+     if (!IsAutoDelete())
+       StopThread();
+   }
+@@ -57,7 +56,7 @@ public:
+     while (true)
+     {
+       // request an item from our manager (this call is blocking)
+-      CJob* job{m_jobManager.GetNextJob()};
++      CJob* job{m_jobManager.GetNextJob(this)};
+       if (!job)
+         break;
+ 
+@@ -484,7 +483,7 @@ int CJobManager::IsProcessing(const std::string& type) const
+       }));
+ }
+ 
+-CJob* CJobManager::GetNextJob()
++CJob* CJobManager::GetNextJob(const CJobWorker* worker)
+ {
+   std::unique_lock lock(m_section);
+   while (m_running)
+@@ -502,7 +501,12 @@ CJob* CJobManager::GetNextJob()
+   }
+   // ensure no jobs have come in during the period after
+   // timeout and before we held the lock
+-  return PopJob();
++  CJob* job{PopJob()};
++
++  // Under the same lock, so that StartWorkers() never counts an exiting worker as free
++  if (!job)
++    RemoveWorker(worker);
++  return job;
+ }
+ 
+ bool CJobManager::OnJobProgress(unsigned int progress, unsigned int total, const CJob* job)
+diff --git a/xbmc/jobs/JobManager.h b/xbmc/jobs/JobManager.h
+index b7679f13baccb04c4bcae7e48f1cfddd924871e6..0d2496a734d41d2aacc153005d663b3cfeb91bfd 100644
+--- a/xbmc/jobs/JobManager.h
++++ b/xbmc/jobs/JobManager.h
+@@ -237,12 +237,6 @@ public:
+    */
+   bool OnJobProgress(unsigned int progress, unsigned int total, const CJob* job);
+ 
+-  /*!
+-   \brief Get a new job to process. Blocks until a new job is available, or a timeout has occurred.
+-   \sa CJob
+-   */
+-  CJob* GetNextJob();
+-
+   /*!
+    \brief Get the number of pending callbacks for a job during completion.
+    \param job pointer to the job to check.
+@@ -258,6 +252,13 @@ private:
+   class CJobWorker;
+   struct JobFinder;
+ 
++  /*!
++   \brief Get a new job to process. Blocks until a new job is available, or a timeout has occurred.
++   \param worker the worker asking, removed from the workers when there is no job for it.
++   \sa CJob
++   */
++  CJob* GetNextJob(const CJobWorker* worker);
++
+   class CWorkItem
+   {
+   public:
