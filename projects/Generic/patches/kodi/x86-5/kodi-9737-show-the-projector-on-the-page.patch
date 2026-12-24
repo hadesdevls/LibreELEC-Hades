@@ -1,0 +1,458 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:37:22 +0000
+Subject: [PATCH] [Hades][Web] Show the projector on the page
+
+The page shows what the projector has, with its own values, and changes
+it as the TV does, for a phone that may change the picture. The
+projector is asked how it is only while the page shows it.
+---
+ xbmc/network/hadesweb/CMakeLists.txt   |   1 +
+ xbmc/network/hadesweb/HadesWeb.cpp     |   3 +
+ xbmc/network/hadesweb/Orders.h         |  16 +-
+ xbmc/network/hadesweb/Parts.h          |   4 +
+ xbmc/network/hadesweb/WebProjector.cpp | 340 +++++++++++++++++++++++++
+ 5 files changed, 362 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/WebProjector.cpp
+
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index a4214cc2bf6bb681aa5e4f2e8e0258a060f9df9b..b3a7d1aea2abce1420c78a308c4049541915d1ee 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(SOURCES Channel.cpp
+             WebMoments.cpp
+             WebPc.cpp
+             WebPicture.cpp
++            WebProjector.cpp
+             WebSettings.cpp
+             WebSound.cpp)
+ 
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index a167302360000ff22b6450e12660277aeeb2b701..86f0b0f6067e621cac9be936629cf9a3cdf2558c 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -608,6 +608,8 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return PARTS::Pc(order, answer);
+   if (in(Op::KEYS, Op::KEY_OUT))
+     return PARTS::Pc(order, answer);
++  if (in(Op::PROJECTOR, Op::PROJECTOR_KIND))
++    return PARTS::Projector(order, answer);
+   if (in(Op::MOMENTS, Op::MOMENT_OUT))
+     return PARTS::Moments(order, answer);
+   const char* key = KeyOf(order.op);
+@@ -900,6 +902,7 @@ void CHadesWeb::Gather()
+   PARTS::TellSound(tell);
+   PARTS::TellPc(tell);
+   PARTS::TellMoments(tell);
++  PARTS::TellProjector(tell);
+ 
+   m_service.Looked(
+       [sections = std::move(sections)](CChannel& channel, int64_t)
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index c47ffd50955a5bb0ed785d0f048f7a5495c6710f..377cdb584f9104eb1977db5e4e2be1e4fec27c66 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -142,6 +142,12 @@ enum class Op : uint8_t
+   PHONE_OUT = 166,
+   UPDATE = 167, //!< 0 looks for one, 1 installs it: with a yes at the TV
+ 
++  // the projector (network/ProjectorPanel.h)
++  PROJECTOR = 168, //!< how it is, what it has, and what it says it receives; it is asked while a page looks
++  PROJECTOR_SET = 169, //!< something that it has, to a value
++  PROJECTOR_DO = 170, //!< "memory" n, "lens" a step, "unlock" the lens by hand, "power" 1 or 0
++  PROJECTOR_KIND = 171, //!< what goes with a kind of film: "hdr10.light", and the value; none: it is left as it is
++
+   // several values at once
+   MOMENTS = 176,
+   MOMENT = 177,
+@@ -281,6 +287,11 @@ inline constexpr std::array RULES{
+     Rule{Op::PHONE_OUT, Level::ADMINISTER, Arg::NAMED, Needs::NOTHING},
+     Rule{Op::UPDATE, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 1},
+ 
++    Rule{Op::PROJECTOR, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::PROJECTOR_SET, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::PROJECTOR_DO, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::PROJECTOR_KIND, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++
+     Rule{Op::MOMENTS, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::MOMENT, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
+     Rule{Op::MOMENT_SAVE, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, true},
+@@ -405,14 +416,15 @@ inline std::optional<Order> ParseOrder(View message)
+   return order;
+ }
+ 
+-//! What only asks how things are: a page that is left open does not keep the TV awake
++//! What only asks how things are, or says again that a page looks at them: one that is left open does not keep the TV
++//! awake
+ inline bool OnlyLooks(Op op)
+ {
+   constexpr std::array LOOKS{Op::COVER,  Op::MORE,   Op::SETTINGS,     Op::SETTINGS_FIND, Op::ROWS, Op::ART,
+                              Op::CARD,   Op::FIND,   Op::CARD_ART,     Op::METERS,        Op::LOOK, Op::PROFILES,
+                              Op::SIGNAL, Op::PAST,   Op::PROFILES_OUT, Op::EQUALIZER,     Op::PC,   Op::LOG,
+                              Op::REPORT, Op::PHONES, Op::REPORT_PART,  Op::MOMENTS,
+-                             Op::KEYS};
++                             Op::KEYS,   Op::PROJECTOR};
+   return std::ranges::find(LOOKS, op) != LOOKS.end();
+ }
+ 
+diff --git a/xbmc/network/hadesweb/Parts.h b/xbmc/network/hadesweb/Parts.h
+index 776c5ebec31229db85e48282cf19cd7c74e25d5c..73025902933769ae6609157f51359063742d9bed 100644
+--- a/xbmc/network/hadesweb/Parts.h
++++ b/xbmc/network/hadesweb/Parts.h
+@@ -133,6 +133,10 @@ void Pc(const Order& order, const CAnswer& answer);
+ void TellPc(const Tell& tell);
+ void StopPc();
+ 
++// ---- the projector: its own controls, and what goes with each kind of film (WebProjector.cpp)
++void Projector(const Order& order, const CAnswer& answer);
++void TellProjector(const Tell& tell);
++
+ // ---- several values at once, by hand or at an hour (WebMoments.cpp)
+ void StartMoments();
+ void Moments(const Order& order, const CAnswer& answer);
+diff --git a/xbmc/network/hadesweb/WebProjector.cpp b/xbmc/network/hadesweb/WebProjector.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..26d4daabdd3f690fb6714a2f4c65379064b53243
+--- /dev/null
++++ b/xbmc/network/hadesweb/WebProjector.cpp
+@@ -0,0 +1,340 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Parts.h"
++#include "ServiceBroker.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIWindow.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "network/ProjectorControl.h"
++#include "network/ProjectorDialog.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/Variant.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++#include <charconv>
++#include <cmath>
++#include <string>
++#include <utility>
++
++namespace HADESWEB::PARTS
++{
++namespace
++{
++using namespace PROJECTOR;
++
++const char* PowerId(Power power)
++{
++  switch (power)
++  {
++    case Power::ON:
++      return "on";
++    case Power::STANDBY:
++      return "standby";
++    case Power::WARMING:
++      return "warming";
++    case Power::COOLING:
++      return "cooling";
++    case Power::ERROR:
++      return "error";
++    case Power::UNKNOWN:
++      break;
++  }
++  return "";
++}
++
++CVariant Pair(CVariant first, CVariant second)
++{
++  CVariant pair(CVariant::VariantTypeArray);
++  pair.push_back(std::move(first));
++  pair.push_back(std::move(second));
++  return pair;
++}
++
++//! What an item of that model can be set to: [code, name], and a third where the projector did not take it
++CVariant Values(Item item, const CPanel::Told& told)
++{
++  CVariant values(CVariant::VariantTypeArray);
++  const auto add = [&](const std::string& code, const std::string& name)
++  {
++    CVariant value = Pair(code, name);
++    if (told.refused.contains({item, code}))
++      value.push_back(1);
++    values.push_back(std::move(value));
++  };
++  if (item == Item::MODE)
++    for (const ModeName& mode : CPanel::Modes(told.brand, told.is))
++      add(CPanel::ModeText(told.brand, mode.code), mode.name);
++  else if (const Row* row = RowOf(item, told.is))
++    for (const Value* value : ValuesOf(*row, told.is))
++      if (!value->said)
++        add(value->code, ValueText(*value));
++  return values;
++}
++
++//! What there is of an item: its name, what it can be, or between which numbers
++CVariant ItemTold(Item item, const CPanel::Told& told)
++{
++  CVariant one(CVariant::VariantTypeObject);
++  one["id"] = IdOf(item);
++  one["n"] = ItemText(item);
++  const Row* row = item == Item::MODE ? nullptr : RowOf(item, told.is);
++  if (row && row->form == Form::NUMBER)
++  {
++    one["least"] = row->least;
++    one["most"] = row->most;
++  }
++  else
++    one["values"] = Values(item, told);
++  // (off and on, and nothing else: which is which)
++  if (row && row->values.size() == 2 && row->values[0].term == Term::OFF && row->values[1].term == Term::ON)
++    one["sw"] = Pair(row->values[0].code, row->values[1].code);
++  return one;
++}
++
++//! ... and how it is now
++CVariant Items(const CPanel::Told& told)
++{
++  CVariant items(CVariant::VariantTypeArray);
++  for (size_t i = 0; i < SETTABLE; ++i)
++  {
++    const auto item = static_cast<Item>(i);
++    const CPanel::Reading& reading = told.items[i];
++    const bool blind = item == Item::MODE && !CPanel::CanRead(told.brand, told.is, item);
++    if (!reading.known && !blind)
++      continue;
++    CVariant one = ItemTold(item, told);
++    if (reading.known)
++    {
++      one["t"] = ValueText(item, told.is, told.brand, reading.value);
++      if (one.isMember("least"))
++        one["v"] = NumberOf(told.brand, reading.value).value_or(0);
++      else
++        one["v"] = reading.value;
++    }
++    items.push_back(std::move(one));
++  }
++  return items;
++}
++
++//! What goes with each kind of film: its picture mode, a setting of Kodi, and what else of the projector
++CVariant Kinds(const CPanel::Told& told)
++{
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const KindExtras kinds = ReadKinds(settings->GetString(CSettings::SETTING_VIDEOSCREEN_HADESPROJECTORKINDS));
++  CVariant out(CVariant::VariantTypeArray);
++  for (const auto& [kind, id] : KIND_IDS)
++  {
++    CVariant one(CVariant::VariantTypeObject), extras(CVariant::VariantTypeObject);
++    one["id"] = id;
++    one["n"] = KindText(kind);
++    one["mode"] = SettingTold(std::string("videoscreen.hadesprojectormode") + id);
++    for (const auto& [item, value] : kinds[static_cast<size_t>(kind)])
++    {
++      CVariant extra = Pair(value, ValueText(item, told.is, told.brand, value));
++      if (const Row* row = RowOf(item, told.is); row && row->form == Form::NUMBER)
++        extra[0] = NumberOf(told.brand, value).value_or(0);
++      extras[IdOf(item)] = std::move(extra);
++    }
++    one["extras"] = std::move(extras);
++    out.push_back(std::move(one));
++  }
++  return out;
++}
++
++//! What the projector says that it receives, and what Hades sends, to compare the two
++CVariant Receives(const CPanel::Told& told)
++{
++  const Received received = ReceivedOf(told);
++  CVariant in(CVariant::VariantTypeObject);
++  const auto add = [&in](const char* name, const std::string& value)
++  {
++    if (!value.empty())
++      in[name] = value;
++  };
++  if (received.width && received.height)
++  {
++    in["w"] = received.width;
++    in["h"] = received.height;
++  }
++  if (received.rate)
++    in["r"] = received.rate;
++  add("depth", received.depth);
++  add("space", received.space);
++  add("colorimetry", received.colorimetry);
++  add("hdr", received.hdr);
++  add("link", received.link);
++  add("why", received.why);
++  return in;
++}
++CVariant Sends()
++{
++  CVariant out(CVariant::VariantTypeObject);
++  auto* window = CServiceBroker::GetWinSystem();
++  auto* gui = CServiceBroker::GetGUI();
++  if (!window || !gui)
++    return out;
++  const RESOLUTION_INFO mode = window->GetGfxContext().GetResInfo();
++  out["w"] = mode.iScreenWidth;
++  out["h"] = mode.iScreenHeight;
++  out["r"] = static_cast<int>(std::lround(mode.fRefreshRate * 100.0f));
++  // (while a video plays: what the player information says of it)
++  if (const CGUIWindow* home = gui->GetWindowManager().GetWindow(WINDOW_HOME))
++    for (const auto& [name, key] : {std::pair{"signal", "hades.out.signal"}, std::pair{"depth", "hades.out.depth"},
++                                    std::pair{"space", "hades.out.pixelformat"}})
++      if (const std::string value = home->GetProperty(key).asString(); !value.empty())
++        out[name] = value;
++  return out;
++}
++
++CVariant Whole(const PROJECTOR::Look& look)
++{
++  const CPanel::Told& told = look.told;
++  CVariant out(CVariant::VariantTypeObject);
++  out["rev"] = static_cast<int>(told.revision & 0x3FFFFFFF);
++  out["brand"] = BrandName(look.brand);
++  out["allowed"] = look.allowed;
++  out["model"] = told.model == "?" ? "" : told.model;
++  out["state"] = StateText(told);
++  out["power"] = PowerId(told.power);
++  out["problem"] = told.problem != Failure::NONE;
++  out["switch"] = CanSwitch(look.brand);
++  out["mine"] = look.mine;
++  out["reading"] = told.reading;
++  out["lens"] = look.brand == Brand::JVC ? static_cast<int>(std::ceil(told.lensSeconds)) : -1;
++  out["items"] = told.power == Power::ON ? Items(told) : CVariant(CVariant::VariantTypeArray);
++  CVariant memories(CVariant::VariantTypeArray);
++  for (int memory = 1; memory <= MemoriesOf(told.brand, told.is); ++memory)
++    memories.push_back(MemoryText(told, memory));
++  out["memories"] = std::move(memories);
++  for (const auto& [name, item] : {std::pair{"hours", Item::HOURS}, std::pair{"iris", Item::IRIS}})
++    if (const CPanel::Reading& reading = told.items[static_cast<size_t>(item)]; reading.known)
++      out[name] = NumberOf(told.brand, reading.value).value_or(0);
++  out["in"] = Receives(told);
++  out["out"] = Sends();
++  // (what may go with a kind of film, also while it is off: it is of the model)
++  CVariant may(CVariant::VariantTypeArray);
++  for (size_t i = 0; i < SETTABLE; ++i)
++    if (const auto item = static_cast<Item>(i); OfAFilm(item) && RowOf(item, told.is))
++      may.push_back(ItemTold(item, told));
++  out["may"] = std::move(may);
++  out["kinds"] = Kinds(told);
++  if (told.number)
++  {
++    CVariant last(CVariant::VariantTypeObject);
++    last["n"] = static_cast<int>(told.number & 0x3FFFFFFF);
++    last["ok"] = told.outcome == Outcome::DONE;
++    last["text"] = OutcomeText(told.outcome);
++    last["item"] = told.last.what == Ask::What::SET ? IdOf(told.last.item) : "";
++    out["last"] = std::move(last);
++  }
++  return out;
++}
++
++//! What a page asks for by a number, or by a text that is one
++int NumberIn(const std::string& text)
++{
++  int number = -1;
++  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
++  return error == std::errc() && end == text.data() + text.size() ? number : -1;
++}
++
++//! A value as it goes over the wire: a number that has a range is a number for a page
++std::string Coded(Item item, uint16_t model, Brand brand, const std::string& text)
++{
++  const Row* row = item == Item::MODE ? nullptr : RowOf(item, model);
++  if (!row || row->form != Form::NUMBER || text.empty())
++    return text;
++  const int number = NumberIn(text);
++  return number < 0 ? "" : brand == Brand::JVC ? NumberText(number) : std::to_string(number);
++}
++
++void Put(const Ask& ask, const CAnswer& answer)
++{
++  const Outcome outcome = Request(ask);
++  CVariant out(CVariant::VariantTypeObject);
++  out["waits"] = outcome == Outcome::WAITS;
++  out["text"] = OutcomeText(outcome);
++  answer(out);
++}
++} // namespace
++
++void Projector(const Order& order, const CAnswer& answer)
++{
++  if (ChosenBrand() == Brand::NONE)
++    return answer(Result::NOTHING);
++  switch (order.op)
++  {
++    case Op::PROJECTOR:
++    {
++      const PROJECTOR::Look look = LookAtIt();
++      return answer(Whole(look));
++    }
++    case Op::PROJECTOR_SET:
++    {
++      const std::optional<Item> item = ItemOf(order.name);
++      if (!item)
++        return answer(Result::NOT_THAT);
++      const CPanel::Told told = LookAtIt().told;
++      return Put({Ask::What::SET, *item, Coded(*item, told.is, told.brand, order.text), 0}, answer);
++    }
++    case Op::PROJECTOR_DO:
++    {
++      LookAtIt();
++      if (order.name == "memory")
++        return Put({Ask::What::MEMORY, Item::MODE, "", NumberIn(order.text)}, answer);
++      if (order.name == "power" && (order.text == "0" || order.text == "1"))
++        return Put({Ask::What::POWER, Item::MODE, "", NumberIn(order.text)}, answer);
++      if (order.name == "unlock" && (order.text == "0" || order.text == "1"))
++      {
++        UnlockLens(order.text == "1");
++        return answer(Result::DONE);
++      }
++      if (order.name == "lens")
++        if (const auto move = LensMoveOf(order.text))
++          return Put({Ask::What::LENS, Item::MODE, "", static_cast<int>(*move)}, answer);
++      return answer(Result::NOT_THAT);
++    }
++    case Op::PROJECTOR_KIND:
++    {
++      // ("hdr10.light", and the value; none: Hades leaves it as it is)
++      const size_t dot = order.name.find('.');
++      const std::string_view name = order.name;
++      const Signal kind = KindNamed(name.substr(0, dot));
++      const std::optional<Item> item =
++          dot == std::string::npos ? std::nullopt : ItemOf(name.substr(dot + 1));
++      const CPanel::Told told = LookAtIt().told;
++      const Row* row = item && OfAFilm(*item) ? RowOf(*item, told.is) : nullptr;
++      const std::string value = item ? Coded(*item, told.is, told.brand, order.text) : "";
++      if (kind == Signal::NONE || !row || (order.text.empty() ? false : !Takes(*row, told.is, value)))
++        return answer(Result::NOT_THAT);
++      const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++      constexpr auto SETTING = CSettings::SETTING_VIDEOSCREEN_HADESPROJECTORKINDS;
++      settings->SetString(SETTING, KindsWith(settings->GetString(SETTING), kind, *item, value));
++      settings->Save();
++      return answer(Result::DONE);
++    }
++    default:
++      return answer(Result::NOT_THAT);
++  }
++}
++
++void TellProjector(const Tell& tell)
++{
++  // (only which one is chosen: nothing is asked of it until a page looks at it)
++  const Brand brand = ChosenBrand();
++  CVariant out(CVariant::VariantTypeObject);
++  if (brand != Brand::NONE)
++    out["brand"] = BrandName(brand);
++  tell("projector", Level::PICTURE, out);
++}
++
++} // namespace HADESWEB::PARTS
