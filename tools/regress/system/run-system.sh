@@ -49,6 +49,9 @@
 #              avahi-core (avahi_sched_test.sh), with the patches of the recipe: little processor time, and the
 #              questions and answers that somebody else has just sent still not repeated. Without the patch that
 #              bounds them, exactly the 3 checks of the time must fail
+#              Then what the other programs of the system bus can do to it (avahi_dbus_test.sh, with the libraries and
+#              the dbus-daemon of the image): only the daemon tells a client of the library what was found, and a group
+#              takes no more services than its limit. Without the two patches for that, exactly their 5 checks must fail
 #   systemd   the programs and private libraries of a single build, from Meson through install_pkg to the image,
 #              including the units that start Kodi and reset the system. No program from the image runs here.
 # What is tested comes from the tree (REGRESS_LE_REF, by git archive); the tools, from REGRESS_LE_BUILD and the system
@@ -454,6 +457,20 @@ stage_avahi() {
   rg_log "$L" bash "$HERE/avahi_sched_test.sh" "$D/src" "$D/before"
   v=$(rg_fails "$L" 3 '^  FAIL ' '^  FAIL 7[abc] ')
   rg_item avahi.before "$(rg_say "$v")" "$(rg_rest "$v")"
+  # and what the other programs of the system bus can do to it
+  [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item avahi.bus FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
+  L=$RG_W/logs/avahi.bus.log
+  rg_log "$L" bash "$HERE/avahi_dbus_test.sh" "$D/src" "$D/bus" "$REGRESS_LE_BUILD" "$SYS"
+  v=$(rg_pass "$L" '^AVAHI-DBUS: 3 checks passed, 0 failed$' '^  FAIL ')
+  rg_item avahi.bus "$(rg_say "$v")" "$(rg_rest "$v")"
+  for p in 9056 9055; do
+    patch -d "$D/src" -R -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/avahi-$p-*.patch)" ||
+      { rg_item avahi.bus.before FAILED "avahi-$p cannot be taken out"; return 1; }
+  done
+  L=$RG_W/logs/avahi.bus.before.log
+  rg_log "$L" bash "$HERE/avahi_dbus_test.sh" "$D/src" "$D/busbefore" "$REGRESS_LE_BUILD" "$SYS"
+  v=$(rg_fails "$L" 5 '^  FAIL ' '^  FAIL (3[abc]|4[bc]) ')
+  rg_item avahi.bus.before "$(rg_say "$v")" "$(rg_rest "$v")"
   rg_rm "$D"
 }
 

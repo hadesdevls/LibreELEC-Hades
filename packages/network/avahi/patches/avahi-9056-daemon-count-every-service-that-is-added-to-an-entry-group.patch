@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:54:48 +0000
+Subject: [PATCH] daemon: count every service that is added to an entry group
+
+An entry group takes entries-per-entry-group-max entries (32), but a
+request with AVAHI_PUBLISH_UPDATE is neither counted nor refused, since
+an update takes the place of a record that is there. That is so for
+AddAddress and AddRecord. AddService and AddServiceSubtype also accept
+the flag, and yet the server drops it and adds their records as new
+ones each time (avahi_server_add_service_strlst() and
+avahi_server_add_service_subtype() in avahi-core/entry.c). So a program
+that asks for updates was able to fill the memory of the daemon with
+records, all of them announced on the network.
+
+Count those two always. What does update a service, UpdateServiceTxt,
+is not limited, as before.
+
+CVE-2026-145354
+---
+ avahi-daemon/dbus-entry-group.c | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/avahi-daemon/dbus-entry-group.c b/avahi-daemon/dbus-entry-group.c
+index aa23d4b6b4e002b22f88d4c796f0245ddd44c6d5..3fb243ac2588d97fb5f608f4f1e3526ecbad6a70 100644
+--- a/avahi-daemon/dbus-entry-group.c
++++ b/avahi-daemon/dbus-entry-group.c
+@@ -187,7 +187,9 @@ DBusHandlerResult avahi_dbus_msg_entry_group_impl(DBusConnection *c, DBusMessage
+             goto fail;
+         }
+ 
+-        if (!(flags & AVAHI_PUBLISH_UPDATE) && i->n_entries >= server->n_entries_per_entry_group_max) {
++        /* A service is never updated by adding it again: the flag is taken,
++         * and yet its records are added each time */
++        if (i->n_entries >= server->n_entries_per_entry_group_max) {
+             avahi_string_list_free(strlst);
+             return avahi_dbus_respond_error(c, m, AVAHI_ERR_TOO_MANY_ENTRIES, NULL);
+         }
+@@ -203,8 +205,7 @@ DBusHandlerResult avahi_dbus_msg_entry_group_impl(DBusConnection *c, DBusMessage
+             return avahi_dbus_respond_error(c, m, avahi_server_errno(avahi_server), NULL);
+         }
+ 
+-        if (!(flags & AVAHI_PUBLISH_UPDATE))
+-            i->n_entries ++;
++        i->n_entries ++;
+ 
+         avahi_string_list_free(strlst);
+ 
+@@ -230,7 +231,8 @@ DBusHandlerResult avahi_dbus_msg_entry_group_impl(DBusConnection *c, DBusMessage
+             goto fail;
+         }
+ 
+-        if (!(flags & AVAHI_PUBLISH_UPDATE) && i->n_entries >= server->n_entries_per_entry_group_max)
++        /* The same as above, a subtype is always one more record */
++        if (i->n_entries >= server->n_entries_per_entry_group_max)
+             return avahi_dbus_respond_error(c, m, AVAHI_ERR_TOO_MANY_ENTRIES, NULL);
+ 
+         if (domain && !*domain)
+@@ -239,8 +241,7 @@ DBusHandlerResult avahi_dbus_msg_entry_group_impl(DBusConnection *c, DBusMessage
+         if (avahi_server_add_service_subtype(avahi_server, i->entry_group, (AvahiIfIndex) interface, (AvahiProtocol) protocol, (AvahiPublishFlags) flags, name, type, domain, subtype) < 0)
+             return avahi_dbus_respond_error(c, m, avahi_server_errno(avahi_server), NULL);
+ 
+-        if (!(flags & AVAHI_PUBLISH_UPDATE))
+-            i->n_entries ++;
++        i->n_entries ++;
+ 
+         return avahi_dbus_respond_ok(c, m);
+ 

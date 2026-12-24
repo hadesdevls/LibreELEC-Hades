@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:54:48 +0000
+Subject: [PATCH] client: take signals only from the bus and from the daemon
+
+Every program can send a signal straight to another one of the same bus:
+the match rules of the receiver are not asked, and avahi_client never
+looked at who sent what it handles. So any program of the system that
+can reach the bus was able to tell a client of the library that a
+service, a host or an address had been found, with the name, the address
+and the port of its choice, that the daemon was gone, or that it had
+another state. The daemon already looks at the sender of the only signal
+that it handles.
+
+The bus writes in each message who sent it. Remember who answered as the
+daemon when the client connected, and ignore the signals that come from
+neither it nor the bus itself. When the name of the daemon changes hands
+the bus says so, and the client starts again from the new one, as before.
+
+CVE-2026-145353
+---
+ avahi-client/client.c   | 22 ++++++++++++++++++++++
+ avahi-client/internal.h |  3 +++
+ 2 files changed, 25 insertions(+)
+
+diff --git a/avahi-client/client.c b/avahi-client/client.c
+index 70cc35d9e9290b9ecd1878ddc295fcd60c70a4b8..1d4b031522fe6b0996c5d9d4d76ffad7ca3b585b 100644
+--- a/avahi-client/client.c
++++ b/avahi-client/client.c
+@@ -100,6 +100,15 @@ static void client_set_state(AvahiClient *client, AvahiClientState state) {
+         client->callback (client, state, client->userdata);
+ }
+ 
++/* The bus writes in every message who sent it, and nobody can forge that. But
++ * anybody can send a signal straight to our connection, whatever our match
++ * rules ask for, so a signal is worth what its sender is. */
++static int is_from(DBusMessage *message, const char *name) {
++    const char *sender = dbus_message_get_sender(message);
++
++    return sender && name && strcmp(sender, name) == 0;
++}
++
+ static DBusHandlerResult filter_func(DBusConnection *bus, DBusMessage *message, void *userdata) {
+     AvahiClient *client = userdata;
+     DBusError error;
+@@ -120,6 +129,12 @@ static DBusHandlerResult filter_func(DBusConnection *bus, DBusMessage *message,
+         avahi_client_set_errno(client, AVAHI_ERR_DISCONNECTED);
+         goto fail;
+ 
++    } else if (!is_from(message, DBUS_SERVICE_DBUS) &&
++               !(avahi_client_is_connected(client) && is_from(message, client->server_name))) {
++
++        /* Neither the bus nor the daemon we are connected to sent this */
++        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++
+     } else if (dbus_message_is_signal(message, DBUS_INTERFACE_DBUS, "NameAcquired")) {
+ 
+         /* Ignore this message */
+@@ -324,6 +339,11 @@ static int get_server_state(AvahiClient *client, int *ret_error) {
+         dbus_error_is_set (&error))
+         goto fail;
+ 
++    /* From now on only who answered this is the daemon */
++    avahi_free(client->server_name);
++    if (!(client->server_name = avahi_strdup(dbus_message_get_sender(reply))))
++        goto fail;
++
+     client_set_state(client, (AvahiClientState) state);
+ 
+     dbus_message_unref(message);
+@@ -497,6 +517,7 @@ AvahiClient *avahi_client_new(const AvahiPoll *poll_api, AvahiClientFlags flags,
+     client->state = (AvahiClientState) -1;
+     client->flags = flags;
+ 
++    client->server_name = NULL;
+     client->host_name = NULL;
+     client->host_name_fqdn = NULL;
+     client->domain_name = NULL;
+@@ -661,6 +682,7 @@ void avahi_client_free(AvahiClient *client) {
+     if (client->bus)
+         dbus_connection_unref(client->bus);
+ 
++    avahi_free(client->server_name);
+     avahi_free(client->version_string);
+     avahi_free(client->host_name);
+     avahi_free(client->host_name_fqdn);
+diff --git a/avahi-client/internal.h b/avahi-client/internal.h
+index e5f3beb30112ff81ef7f4c764aead391c6707eba..cdebfbc3a64156da6c2745b346cd864aa0386b15 100644
+--- a/avahi-client/internal.h
++++ b/avahi-client/internal.h
+@@ -33,6 +33,9 @@ struct AvahiClient {
+     AvahiClientState state;
+     AvahiClientFlags flags;
+ 
++    /* The unique name on the bus of the daemon that we talk to */
++    char *server_name;
++
+     /* Cache for some seldom changing server data */
+     char *version_string, *host_name, *host_name_fqdn, *domain_name;
+     uint32_t local_service_cookie;
