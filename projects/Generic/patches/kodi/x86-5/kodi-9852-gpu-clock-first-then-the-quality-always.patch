@@ -1,0 +1,1033 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:21:53 +0000
+Subject: [PATCH] [Hades][VideoPlayer] GPU clock first, then the quality,
+ always
+
+An AMD card may play a video at a low clock and not keep up. Hades then
+raises its clock ("Raise the clock of the graphics card when a video
+falls behind"), but only two of the things that are lowered where the
+GPU does not keep up waited for it: the fidelity of native Dolby Vision
+and that of its conversion. The debanding, the sharpness and the
+adjustments by hand, the upscaler, the way the chroma is enlarged, the
+menus over Dolby Vision and the scene-by-scene HDR10 were lowered or
+turned off for the video at the clock that was about to be raised.
+
+Each of them asks first now, in the bridge and in Kodi's own shaders
+(CLOCK_FIRST, CGPUPowerProfile::Waits()): while the clock may still go
+up, or is being tried, it stays as it is and another window is measured,
+for as long as the fidelity of Dolby Vision waits (HOLD_WINDOWS). What
+the higher clock does not mend is lowered as before.
+
+Nothing waits on another GPU, with the setting off, with the clock high
+already, or once a higher clock did not help: it goes down with the very
+picture that it went down with before.
+---
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |   1 +
+ .../VideoRenderers/ChromaStepDown.h           |  47 +++++--
+ .../VideoPlayer/VideoRenderers/ClockFirst.h   |  73 ++++++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  10 ++
+ .../VideoRenderers/PictureExtras.h            |   4 +
+ .../VideoRenderers/UpscalerChoice.h           |  32 +++++
+ xbmc/windowing/gbm/DVGuiLevel.h               |  21 ++-
+ xbmc/windowing/gbm/DVGuiStep.h                |  20 ++-
+ xbmc/windowing/gbm/DVStepDown.h               |   4 +-
+ xbmc/windowing/gbm/GPUClockRaise.h            |  16 ++-
+ xbmc/windowing/gbm/GPUPowerProfile.h          |  57 +++++---
+ xbmc/windowing/gbm/HDR10TunnelGuard.h         |  28 ++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 132 ++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  29 ++++
+ 14 files changed, 404 insertions(+), 70 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/ClockFirst.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index bd61de7c5a14fa8166f03aca9cbb04830d1533e6..322a6cdf84ae08ad956a679baaa62e6824f08743 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -13,6 +13,7 @@ set(SOURCES ActiveAreaZoom.cpp
+ 
+ set(HEADERS ActiveAreaZoom.h
+             BaseRenderer.h
++            ClockFirst.h
+             ColorManager.h
+             DebugInfo.h
+             OverlayRenderer.h
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+index 5882dbc8ce206e2bf75b9114a4c8b7f9ffd35300..d99912621cb3ecb2e47d71b659f5741f073d2afe 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+@@ -24,10 +24,13 @@
+ // No GL here: the policy is a plain class, so that the host tests build it alone
+ // (tools/regress/kodi-host, chroma).
+ 
++#include "ClockFirst.h"
++
+ #include <algorithm>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
+ #include <limits>
+ #include <utility>
+ 
+@@ -170,6 +173,11 @@ inline const char* LocationName(int location)
+  * known (a decoder, the processor), so one window never decides alone. A GPU with a timer is measured by its GPU time
+  * alone. Where neither can be read (no fence of the flips), nothing is
+  * measured (NONE), and the log says so.
++ *
++ * Hades: a GPU of amdgpu can be late only because its clock is low. Who measures is told of each window
++ * (AskBefore()), and where a higher clock may do, the level that would go down stays and another window is
++ * measured, at most CLOCK_FIRST::HOLD_WINDOWS of them in a row. Nothing of that where nobody asks for it, nor on
++ * another GPU: the level goes down with the picture that it goes down with otherwise.
+  */
+ class CStepDown
+ {
+@@ -200,6 +208,11 @@ public:
+     bool behind = false;
+   };
+ 
++  //! Told of each window that ends, and whether the level would go down with it: what is waited for before it does
++  //! (kept from one video to the next)
++  using Ask = std::function<CLOCK_FIRST::Answer(const Window& window, bool down)>;
++  void AskBefore(Ask ask) { m_ask = std::move(ask); }
++
+   //! A new video: from the most faithful level, or from the level that advancedsettings.xml forces
+   //! (0 to 3; any other value: none), measured as measure says
+   void Start(int forced = -1, Measure measure = Measure::GPU_TIME)
+@@ -210,6 +223,7 @@ public:
+     m_edgesOut = false;
+     m_windows = 0;
+     m_last = {};
++    m_hold.Reset();
+     Restart();
+   }
+ 
+@@ -248,6 +262,8 @@ public:
+     if (!Timing() || !(ms >= 0) || !(periodMs > 0) ||
+         std::max(ms, periodMs) > std::numeric_limits<double>::max())
+       return false;
++    if (m_hold.Asking() && periodMs == m_last.periodMs)
++      return Ended(true);
+     if (m_skip > 0)
+     {
+       --m_skip;
+@@ -299,14 +315,7 @@ public:
+     ++m_windows;
+     const bool down = cannot || (w.behind && m_behindBefore);
+     m_behindBefore = w.behind;
+-    if (!down)
+-      return false;
+-    Down();
+-    Restart();
+-    // Finish the original window before counting the next level's warm-up.
+-    // A long burst at startup must not be charged to both levels.
+-    m_skip += WINDOW - w.frames;
+-    return true;
++    return Ended(down);
+   }
+ 
+   /*!
+@@ -321,6 +330,8 @@ public:
+       return false;
+     if (!std::isfinite(periodMs))
+       return false;
++    if (m_hold.Asking() && periodMs == m_last.periodMs)
++      return Ended(true);
+     if (m_skip > 0)
+     {
+       --m_skip;
+@@ -353,14 +364,30 @@ public:
+     // (the cause of a missed refresh is not known without the GPU time: never one window alone)
+     const bool down = w.behind && m_behindBefore;
+     m_behindBefore = w.behind;
++    return Ended(down);
++  }
++
++private:
++  //! A window ended (m_last), and the level goes down with it or not, unless a higher clock goes first. \return it did
++  bool Ended(bool down)
++  {
++    const CLOCK_FIRST::Answer answer = m_ask ? m_ask(m_last, down) : CLOCK_FIRST::Answer::NO;
+     if (!down)
++    {
++      if (!m_last.behind)
++        m_hold.Reset();
++      return false;
++    }
++    if (m_hold.Answered(answer) != CLOCK_FIRST::CHold::Then::DOWN)
+       return false;
+     Down();
+     Restart();
++    // Finish the original window before counting the next level's warm-up.
++    // A long burst at startup must not be charged to both levels.
++    m_skip += WINDOW - m_last.frames;
+     return true;
+   }
+ 
+-private:
+   void Down()
+   {
+     if (Edges())
+@@ -393,6 +420,8 @@ private:
+   bool m_behindBefore = false;
+   unsigned int m_windows = 0;
+   Window m_last;
++  Ask m_ask;
++  CLOCK_FIRST::CHold m_hold;
+ };
+ 
+ /*!
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ClockFirst.h b/xbmc/cores/VideoPlayer/VideoRenderers/ClockFirst.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b78545b246991b84a1cedc6e88ef38ca7dacdfa5
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ClockFirst.h
+@@ -0,0 +1,73 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI
++{
++/*!
++ * \brief What a picture has goes down where the graphics do not keep up. A GPU that is merely at a low clock could draw
++ * it whole: the clock goes first, and what goes down waits for it (GPUPOWER::CGPUPowerProfile::Waits(), amdgpu alone)
++ */
++namespace CLOCK_FIRST
++{
++
++enum class Answer
++{
++  NO, //!< nothing is waited for: down now. On every GPU but one of amdgpu whose clock is low
++  ASKED, //!< the clock is being read: asked again with the next picture
++  YES, //!< a higher clock may do, and is being tried: another window is measured
++};
++
++//! The windows in a row that something is kept at most, whatever is answered (CClockRaise tries for 12 s, twice)
++constexpr unsigned int HOLD_WINDOWS = 16;
++//! The pictures that an answer is waited for
++constexpr unsigned int ASKED_PICTURES = 48;
++
++/*!
++ * \brief The two limits of the wait, for one thing that can go down
++ */
++class CHold
++{
++public:
++  enum class Then
++  {
++    DOWN, //!< it goes down
++    AGAIN, //!< asked again with the next picture, with the same window
++    ANOTHER, //!< it stays: another window is measured
++  };
++
++  //! It would go down now, and that was answered
++  Then Answered(Answer answer)
++  {
++    if (answer == Answer::ASKED && m_asked < ASKED_PICTURES)
++    {
++      ++m_asked;
++      return Then::AGAIN;
++    }
++    m_asked = 0;
++    if (answer == Answer::YES && m_held < HOLD_WINDOWS)
++    {
++      ++m_held;
++      return Then::ANOTHER;
++    }
++    m_held = 0;
++    return Then::DOWN;
++  }
++  //! A window that kept up, or another thing to measure
++  void Reset() { *this = CHold(); }
++  //! Whether the answer to the last window is still waited for
++  bool Asking() const { return m_asked > 0; }
++
++private:
++  unsigned int m_asked = 0;
++  unsigned int m_held = 0;
++};
++
++} // namespace CLOCK_FIRST
++} // namespace KODI
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 03cd1c93ee75ce9023a2083323d979bbfbd11d28..ce05fb24230d20899d10b90bbd3002c5ded03dbe 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -407,6 +407,16 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   // Hades: the chroma of this video, where it places its samples: from Lanczos 3 again (or the level
+   // that advancedsettings.xml forces), said in the log once its shaders are made (LoadShaders())
+   m_chromaLocation = picture.chroma_position;
++#ifdef HAVE_DVBRIDGE
++  // Hades: where the graphics do not keep up, a higher clock of the GPU goes before what the pictures have
++  if (auto* window =
++          dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
++  {
++    using From = KODI::WINDOWING::GBM::GPUPOWER::PaceReport::From;
++    m_chroma.AskBefore(window->ClockBefore(From::CHROMA));
++    m_extras.AskBefore(window->ClockBefore(From::EXTRAS));
++  }
++#endif
+   m_chroma.Start(CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoChromaStep,
+                  ChromaMeasure());
+   m_chromaTold = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
+index e70488f98d6a6839d950ea3a5552479b481e0f92..3bfd4e68930f80ca31e75024937db7321dc206bc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
+@@ -14,6 +14,7 @@
+ #include <array>
+ #include <cmath>
+ #include <optional>
++#include <utility>
+ 
+ /*!
+  * \file
+@@ -246,6 +247,9 @@ class CMeter
+ public:
+   using Measure = KODI::CHROMA::CStepDown::Measure;
+ 
++  //! What is waited for before one of them goes (CStepDown::AskBefore())
++  void AskBefore(KODI::CHROMA::CStepDown::Ask ask) { m_steps.AskBefore(std::move(ask)); }
++
+   //! A new video
+   void Start(Measure measure)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h b/xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h
+index 7984deb2f4505a4818f545152e89f830df24561c..cc37dd89ccaa5e475f03be226734b62a0f124ea6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h
+@@ -276,6 +276,38 @@ struct SlowRun
+   bool TooSlow() const { return pictures >= PICTURES && gpuMs >= GPU_MS; }
+ };
+ 
++//! The most that a picture drawn with the upscaler may take on average of a refresh: over it, the upscaler goes
++constexpr double LIMIT = 0.85;
++
++//! Pictures drawn with the upscaler, by PICTURES of them (2 s of film): what a higher clock of the GPU is judged by
++//! where the upscaler waits for it (GPUPOWER::CClockRaise): its average of 10 s comes too late for a try of 12 s
++struct PaceRun
++{
++  static constexpr unsigned int PICTURES = 48;
++
++  unsigned int pictures = 0;
++  unsigned int over = 0;
++  double gpuMs = 0.0;
++  double lateBefore = 1.0; //!< the part of the last PICTURES that took more than LIMIT (none yet: all of them)
++
++  //! \return whether they are all there with this one (then Next())
++  bool Add(double ms, double periodMs)
++  {
++    ++pictures;
++    over += periodMs > 0.0 && ms > LIMIT * periodMs ? 1 : 0;
++    gpuMs += ms;
++    return pictures >= PICTURES;
++  }
++  double Average() const { return pictures ? gpuMs / pictures : 0.0; }
++  double Late() const { return pictures ? static_cast<double>(over) / pictures : 0.0; }
++  void Next()
++  {
++    const double late = Late();
++    *this = {};
++    lateBefore = late;
++  }
++};
++
+ namespace DETAIL
+ {
+ inline std::string Lower(const std::string& text)
+diff --git a/xbmc/windowing/gbm/DVGuiLevel.h b/xbmc/windowing/gbm/DVGuiLevel.h
+index f627f6d960497fb37426746fa4d61a8a6b9cddef..3dbef59c812ef8424386967a350c1e86803617da 100644
+--- a/xbmc/windowing/gbm/DVGuiLevel.h
++++ b/xbmc/windowing/gbm/DVGuiLevel.h
+@@ -111,6 +111,8 @@ public:
+     unsigned int over = 0;
+     unsigned int presented = 0;
+     unsigned int lost = 0;
++    bool behind = false; //!< Hades: the frames of the window did not keep up
++    bool held = false; //!< Hades: ... and the level would have changed for it, but was told to wait
+     double estimateMs = 0; //!< DOWN: what the level below would take now; NO_GAIN: what it took
+   };
+ 
+@@ -123,7 +125,8 @@ public:
+ 
+   //! The GPU time of a frame with GUI elements whose picture the bridge can draw above level 0, up
+   //! to top, drawn at the level drawn, while the video played, presented at that pace
+-  Step Measured(uint64_t format, int step, int drawn, int top, double ms, double periodMs, Pace pace)
++  Step Measured(uint64_t format, int step, int drawn, int top, double ms, double periodMs, Pace pace,
++                bool hold = false)
+   {
+     if (format == 0 || !(ms > 0) || !std::isfinite(ms) || !(periodMs > 0) || !std::isfinite(periodMs))
+       return Step();
+@@ -157,7 +160,7 @@ public:
+     w.over += ms > LOADED_WAITING * periodMs ? 1 : 0;
+     if (++w.count < WINDOW)
+       return Step();
+-    return Decide(f, std::clamp(top, 0, LEVELS - 1));
++    return Decide(f, std::clamp(top, 0, LEVELS - 1), hold);
+   }
+ 
+   //! A frame with GUI elements whose picture the bridge can draw above level 0 was presented, at
+@@ -253,6 +256,7 @@ private:
+     unsigned int sinceLevel = 0; //!< measured frames at its level since it was reached
+     std::array<unsigned int, LEVELS> wait{0, RELEASE_WAIT, RELEASE_WAIT};
+     unsigned int behind = 0; //!< windows in a row that were behind
++    unsigned int held = 0; //!< Hades: ... of those, the ones that it was held for
+     //! measured frames still to pass before each level may be raised to again (it saved nothing)
+     std::array<unsigned int, LEVELS> blocked{};
+     unsigned int skip = SKIP;
+@@ -323,7 +327,7 @@ private:
+     return step;
+   }
+ 
+-  Step Decide(Format& f, int top)
++  Step Decide(Format& f, int top, bool hold)
+   {
+     const Window w = f.window;
+     f.window = Window();
+@@ -382,12 +386,22 @@ private:
+     }
+     f.knownMs[level] = average;
+ 
++    step.behind = behind;
+     if (behind)
+     {
+       // frame ahead comes first; one window could have been slow for another reason
+       if (level >= top || w.pace == Pace::PENDING || f.blocked[level + 1] > 0 ||
+           (!beyond && ++f.behind < 2))
+         return step;
++      // Hades: a higher clock of the GPU first, as CDVStepDown
++      if (hold && f.held < CDVStepDown::HOLD_WINDOWS)
++      {
++        ++f.held;
++        f.behind = 1;
++        step.held = true;
++        return step;
++      }
++      f.held = 0;
+       f.behind = 0;
+       // it came down from the level above and does not keep up after all: that level waits
+       // longer before it comes down again
+@@ -398,6 +412,7 @@ private:
+       return To(f, level + 1, Change::UP, step);
+     }
+     f.behind = 0;
++    f.held = 0;
+     // it kept up for a minute of film after coming down: the wait of the level above is back to
+     // its start
+     if (known && f.downFrom == level + 1 && (f.downKept += w.count) >= RELEASE_WAIT)
+diff --git a/xbmc/windowing/gbm/DVGuiStep.h b/xbmc/windowing/gbm/DVGuiStep.h
+index 386a5b0f5ea6b2ad32003ef71964c76eb204eda1..51ff5f1aa7ff70db96b31f3d72c1b9b18de9e0b9 100644
+--- a/xbmc/windowing/gbm/DVGuiStep.h
++++ b/xbmc/windowing/gbm/DVGuiStep.h
+@@ -95,6 +95,8 @@ public:
+     unsigned int over = 0;
+     unsigned int presented = 0;
+     unsigned int lost = 0;
++    bool behind = false; //!< Hades: the frames of the window did not keep up
++    bool held = false; //!< Hades: ... and the level would have changed for it, but was told to wait
+     double estimateMs = 0; //!< FITS: what the level above would take now
+     std::array<double, LEVELS> knownMs{}; //!< what each level took (0: not known)
+   };
+@@ -123,7 +125,7 @@ public:
+    *        drawn
+    */
+   Step Measured(uint64_t format, int base, unsigned int ladder, int drawn, double ms, double periodMs,
+-                Pace pace)
++                Pace pace, bool hold = false)
+   {
+     if (format == 0 || !Applies(base, ladder) || !(ms > 0) || !std::isfinite(ms) ||
+         !(periodMs > 0) || !std::isfinite(periodMs))
+@@ -157,7 +159,7 @@ public:
+     w.over += ms > LOADED_WAITING * periodMs ? 1 : 0;
+     if (++w.count < WINDOW)
+       return Step();
+-    return Decide(f);
++    return Decide(f, hold);
+   }
+ 
+   //! A frame with GUI elements whose picture did not stand still was presented, at that pace, and
+@@ -249,6 +251,7 @@ private:
+     Window window;
+     unsigned int skip = SKIP;
+     unsigned int behind = 0; //!< windows in a row that were behind, at its level
++    unsigned int held = 0; //!< Hades: ... of those, the ones that it was held for
+     //! no level keeps up, at the pace of then: it is at the fastest
+     bool exhausted = false;
+     Pace exhaustedPace = Pace::PENDING;
+@@ -383,7 +386,7 @@ private:
+   }
+ 
+   //! A window of the format has ended (as CDVStepDown::Decide(), from the base down)
+-  Step Decide(Format& f)
++  Step Decide(Format& f, bool hold)
+   {
+     const Window w = f.window;
+     f.window = Window();
+@@ -439,6 +442,7 @@ private:
+     if (f.exhausted && w.pace != Pace::PENDING && f.exhaustedPace != w.pace)
+       f.exhausted = false;
+ 
++    step.behind = behind;
+     if (behind)
+     {
+       // frame ahead comes first; one window could have been slow for another reason
+@@ -446,6 +450,15 @@ private:
+         return step;
+       if (!beyond && ++f.behind < 2)
+         return step;
++      // Hades: a higher clock of the GPU first, as CDVStepDown
++      if (hold && f.held < CDVStepDown::HOLD_WINDOWS)
++      {
++        ++f.held;
++        f.behind = 1;
++        step.held = true;
++        return step;
++      }
++      f.held = 0;
+       f.behind = 0;
+       // a level it went up to that does not keep up after all: it waits longer before it goes up
+       // again
+@@ -474,6 +487,7 @@ private:
+     }
+ 
+     f.behind = 0;
++    f.held = 0;
+     if (!known)
+       return step;
+     // it keeps up here
+diff --git a/xbmc/windowing/gbm/DVStepDown.h b/xbmc/windowing/gbm/DVStepDown.h
+index 1615430c7c64874fe527d736c743677ca7b739e5..927eb13f66737150366645dbf3f7ce00e2d83cdf 100644
+--- a/xbmc/windowing/gbm/DVStepDown.h
++++ b/xbmc/windowing/gbm/DVStepDown.h
+@@ -114,6 +114,8 @@ class CDVStepDown
+ public:
+   static constexpr int LEVELS = 4; //!< DVBRIDGE_STEP_LEVELS
+   static constexpr unsigned int WINDOW = 48; //!< measured frames of a window (two seconds of film)
++  //! Hades: the windows in a row that a format is held at most (CClockRaise tries for 12 s, twice)
++  static constexpr unsigned int HOLD_WINDOWS = 16;
+ 
+   //! How the frames are presented: what a frame may take of the refresh period
+   enum class Pace
+@@ -541,8 +543,6 @@ private:
+   //! when the level it went up to did not keep up, up to about an hour of film
+   static constexpr unsigned int RELEASE_WAIT = 1440;
+   static constexpr unsigned int RELEASE_MAX_WAIT = 64 * RELEASE_WAIT;
+-  //! Hades: the windows in a row that a format is held at most (CClockRaise tries for 12 s, twice)
+-  static constexpr unsigned int HOLD_WINDOWS = 16;
+   //! the most that Known() writes for a time, in hundredths of a millisecond (a second)
+   static constexpr uint64_t MAX_HUNDREDTHS = 100000;
+ 
+diff --git a/xbmc/windowing/gbm/GPUClockRaise.h b/xbmc/windowing/gbm/GPUClockRaise.h
+index 1349e8c60e6e9c06243df665bccc633ad35f1726..6a33b47499e9c67eaaf4d6f2924110e76ec56512 100644
+--- a/xbmc/windowing/gbm/GPUClockRaise.h
++++ b/xbmc/windowing/gbm/GPUClockRaise.h
+@@ -29,10 +29,18 @@ struct PaceReport
+   {
+     BRIDGE, //!< a window of the fidelity step-down (CDVStepDown): GPU times and missed refreshes
+     RENDERER, //!< a second of the render queue (CPaceWindow): pictures skipped while others wait
++    // ... and a window of what else goes down where the graphics do not keep up (CGPUPowerProfile::Waits()). What one
++    // of them measures is never compared with what another did
++    EXTRAS, //!< bands, sharpness and the colour set by hand (PICTURE_EXTRAS::CMeter)
++    CHROMA, //!< the filter of the chroma (CHROMA::CStepDown)
++    UPSCALER,
++    GUI, //!< native Dolby Vision under menus (CDVGuiStep)
++    GUI_LEVEL, //!< ... and its conversion there (CDVGuiLevel)
++    TUNNEL, //!< HDR over the transport of Dolby Vision (CHdr10TunnelGuard)
+   };
+   From from{From::RENDERER};
+   bool behind{false}; //!< the pictures did not keep up
+-  bool lowers{false}; //!< BRIDGE: the fidelity would be lowered for it now
++  bool lowers{false}; //!< all but RENDERER: something of the picture would go down for it now
+   bool lowered{false}; //!< BRIDGE: the pictures are drawn with the fidelity lowered already
+   double late{0.0}; //!< the part of the pictures that were late or skipped
+   double gpuMs{0.0}; //!< the GPU time of a picture; 0: not known
+@@ -181,10 +189,10 @@ public:
+   {
+     if (m_state == State::WATCHING)
+     {
+-      const bool bridge = report.from == PaceReport::From::BRIDGE;
+-      if (!bridge)
++      const bool renderer = report.from == PaceReport::From::RENDERER;
++      if (renderer)
+         m_behind = report.behind ? m_behind + 1 : 0;
+-      const bool wanted = bridge ? report.lowers || report.lowered : m_behind >= IN_A_ROW;
++      const bool wanted = renderer ? m_behind >= IN_A_ROW : report.lowers || report.lowered;
+       if (!wanted || !m_low)
+         return Action::NOTHING;
+       m_state = State::TRYING;
+diff --git a/xbmc/windowing/gbm/GPUPowerProfile.h b/xbmc/windowing/gbm/GPUPowerProfile.h
+index 142c7f5028e2148d553a5b66a3441d9c3de46ba1..83a18272ef076e014a5e0ea8eec475135db4aec5 100644
+--- a/xbmc/windowing/gbm/GPUPowerProfile.h
++++ b/xbmc/windowing/gbm/GPUPowerProfile.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "GPUClockRaise.h"
++#include "cores/VideoPlayer/VideoRenderers/ClockFirst.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -954,8 +955,10 @@ public:
+   };
+ 
+   CGPUPowerProfile(Config config, dev_t node)
+-    : m_config(std::move(config)), m_controller(m_config.files, m_config.options), m_node(node)
++    : m_config(std::move(config)), m_controller(m_config.files, m_config.options)
+   {
++    // (which driver it is does not change: on another GPU nobody waits for anything, not for one picture)
++    m_other = !m_controller.Open(node);
+     if (m_config.files.exists(m_config.options.record))
+       Start(true);
+   }
+@@ -1025,6 +1028,37 @@ public:
+   //! Whether a higher clock may still make the video keep up (CClockRaise::MayHelp()): its fidelity
+   //! is not lowered meanwhile. Never where nothing can be raised
+   bool MayHelp() const { return m_mayHelp.load(std::memory_order_relaxed); }
++
++  /*!
++   * \brief Pace(), from what lowers something of the picture: whether that waits, a higher clock going first
++   *
++   * NO at once on another GPU, with the setting off, for a window that lowers nothing, and where the clock is not low
++   * or raising it did not help. With no session yet (a video that Kodi draws) the clock is not known: the report
++   * begins one, and the answer is asked for again with the next picture, some milliseconds later.
++   */
++  CLOCK_FIRST::Answer Waits(const PaceReport& report)
++  {
++    using CLOCK_FIRST::Answer;
++    if (m_other.load(std::memory_order_relaxed))
++      return Answer::NO;
++    if (!report.lowers)
++    {
++      Pace(report);
++      return Answer::NO;
++    }
++    if (!m_inSession.load())
++    {
++      if (!m_config.wanted || !m_config.wanted().raise)
++        return Answer::NO;
++      Pace(report);
++      return Answer::ASKED;
++    }
++    if (!m_known.load())
++      return Answer::ASKED;
++    const bool may = MayHelp();
++    Pace(report);
++    return may ? Answer::YES : Answer::NO;
++  }
+   //! Whether the clock is raised for the video that plays
+   bool Raised() const { return m_raised.load(std::memory_order_relaxed); }
+ 
+@@ -1219,7 +1253,6 @@ private:
+   void Run()
+   {
+     pthread_setname_np(pthread_self(), "GPUPower");
+-    bool opened = false;
+     bool session = false;
+     bool canRaise = false;
+     Wanted wantedNow;
+@@ -1258,21 +1291,6 @@ private:
+       const auto now = std::chrono::steady_clock::now();
+       if (begin && !session && !stop)
+       {
+-        if (!opened)
+-        {
+-          opened = true;
+-          if (!m_controller.Open(m_node))
+-          {
+-            // not amdgpu: nothing is done for this GPU, and its frames are not looked at again
+-            m_other = true;
+-            m_inSession = false;
+-            if (stop)
+-              break;
+-            continue;
+-          }
+-          std::unique_lock lock(m_clockLock);
+-          m_clock.opened = true;
+-        }
+         session = true;
+         // (a video whose end came as the frames of another began: the frames are what counts)
+         end = false;
+@@ -1290,6 +1308,7 @@ private:
+           Log(m_controller.Raise(wanted, "this video goes on, and a higher clock helped it"));
+         m_raised = m_raise.Kept() && m_controller.Set() != Kind::NONE;
+         std::unique_lock lock(m_clockLock);
++        m_clock.opened = true;
+         m_clock.Reset();
+         m_clock.set = SetText();
+       }
+@@ -1340,6 +1359,7 @@ private:
+         Act(m_raise.Tick(nowMs), wantedNow, highest);
+       }
+       m_mayHelp = !stop && !end && canRaise && m_raise.MayHelp();
++      m_known = true;
+       const auto last = std::chrono::steady_clock::time_point(
+           std::chrono::steady_clock::duration(m_last.load(std::memory_order_relaxed)));
+       // Native output has a line of its own every 10 s, which takes the clock (TakeClockText(),
+@@ -1366,6 +1386,7 @@ private:
+         m_raise.Stopped();
+         m_raised = false;
+         m_mayHelp = false;
++        m_known = false;
+         canRaise = false;
+         session = false;
+         m_inSession = false;
+@@ -1393,7 +1414,6 @@ private:
+ 
+   Config m_config;
+   CController m_controller;
+-  dev_t m_node;
+   std::thread m_thread;
+   std::mutex m_lock;
+   std::condition_variable m_wake;
+@@ -1409,6 +1429,7 @@ private:
+   std::atomic<bool> m_other{false}; //!< not amdgpu, or no thread: nothing to do
+   std::atomic<bool> m_own{false}; //!< the session is of a video that Kodi draws, not the bridge
+   std::atomic<bool> m_mayHelp{false};
++  std::atomic<bool> m_known{false}; //!< m_mayHelp is of the session that goes on: its clock was read
+   std::atomic<bool> m_raised{false};
+   std::atomic<std::chrono::steady_clock::rep> m_last{0};
+   std::atomic<int> m_drawing{0};
+diff --git a/xbmc/windowing/gbm/HDR10TunnelGuard.h b/xbmc/windowing/gbm/HDR10TunnelGuard.h
+index 9a7ed09dbe68d5d03c87694811365fd6abc30f9a..59e1b90b1cb91aa31cfd094dad2300cfb3b560c7 100644
+--- a/xbmc/windowing/gbm/HDR10TunnelGuard.h
++++ b/xbmc/windowing/gbm/HDR10TunnelGuard.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "cores/VideoPlayer/VideoRenderers/ClockFirst.h"
++
+ #include <array>
+ #include <cstdint>
+ 
+@@ -87,6 +89,31 @@ public:
+   }
+ 
+   bool Tripped() const { return m_tripped; }
++
++  /*!
++   * \brief Hades: it would give the tunnel up with this frame, and a higher clock of the GPU goes first where it may
++   * help (GPUPOWER::CClockRaise): the window begins again. \return it does, HOLD_WINDOWS times in a row at most
++   */
++  bool Hold(bool mayHelp)
++  {
++    if (!m_tripped)
++      return false;
++    if (m_hold.Answered(mayHelp ? CLOCK_FIRST::Answer::YES : CLOCK_FIRST::Answer::NO) !=
++        CLOCK_FIRST::CHold::Then::ANOTHER)
++      return false;
++    m_tripped = false;
++    m_next = m_count = m_late = 0;
++    m_sum = m_max = 0.0;
++    return true;
++  }
++  //! ... a whole window ended with this frame, and it kept up
++  bool Ended()
++  {
++    if (m_tripped || m_count < WINDOW || m_next % WINDOW != 0)
++      return false;
++    m_hold.Reset();
++    return true;
++  }
+   const Numbers& Last() const { return m_numbers; }
+ 
+ private:
+@@ -126,6 +153,7 @@ private:
+   std::array<double, WINDOW> m_ms{};
+   std::array<bool, WINDOW> m_lateFlag{};
+   Numbers m_numbers;
++  CLOCK_FIRST::CHold m_hold;
+ };
+ 
+ } // namespace KODI::WINDOWING::GBM::HDR10_TUNNEL
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 8bd51ab23a8fcd4d8208ddf3bc880dcc88e861c1..30503e5e09d5af4f08b6559b7dde0b6db2f1f09d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -5501,6 +5501,18 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerMark(bool begin,
+   }
+ }
+ 
++void CWinSystemGbmGLESContext::UpscaleTimed(double ms, double periodMs)
++{
++  m_upscaleStats.Add(ms, periodMs);
++  // Hades: ... and, by fewer of them, for a higher clock of the GPU that is being tried
++  if (!m_upscalePace.Add(ms, periodMs))
++    return;
++  const auto& p = m_upscalePace;
++  ClockFirst(GPUPOWER::PaceReport::From::UPSCALER, false, p.Average() >= KODI::UPSCALER::LIMIT * periodMs,
++             p.Late(), p.Average());
++  m_upscalePace.Next();
++}
++
+ void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect()
+ {
+   if (!m_glGetQueryObjectuivEXT || !m_hdr10AdaptTimers[0].begin)
+@@ -5536,17 +5548,10 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect()
+     if (finish <= start)
+       continue;
+     const double ms = static_cast<double>(finish - start) / 1e6;
+-    const auto record = [ms, period](Hdr10AdaptStats& stats)
+-    {
+-      stats.slow.Add(ms, period);
+-      ++stats.timed;
+-      stats.gpuSumMs += ms;
+-      stats.gpuMaxMs = std::max(stats.gpuMaxMs, ms);
+-    };
+     if (timer.upscaled)
+-      record(m_upscaleStats);
++      UpscaleTimed(ms, period);
+     if (timer.adapted)
+-      record(m_hdr10AdaptStats);
++      m_hdr10AdaptStats.Add(ms, period);
+     // Hades: ... and to what the picture has besides, where that is still what is measured
+     if (timer.extras && timer.extras == m_bridgeExtras.Generation())
+       if (const auto extra = m_bridgeExtras.Timed(ms, period))
+@@ -5562,6 +5567,7 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect()
+ 
+ void CWinSystemGbmGLESContext::PictureExtrasStart()
+ {
++  m_bridgeExtras.AskBefore(ClockBefore(GPUPOWER::PaceReport::From::EXTRAS));
+   m_bridgeExtras.Start(GpuTimestampBits() > 0 ? KODI::PICTURE_EXTRAS::CMeter::Measure::GPU_TIME
+                                               : KODI::PICTURE_EXTRAS::CMeter::Measure::NONE);
+   m_bridgeExtrasSerial = 0;
+@@ -7532,6 +7538,8 @@ void CWinSystemGbmGLESContext::TakeUpscaler(int method,
+     m_upscaleStats = {};
+     m_upscaleConfirmOverload = false;
+     m_upscaleStats.start = std::chrono::steady_clock::now();
++    m_upscalePace = {};
++    m_upscaleHold.Reset();
+     for (auto& timer : m_hdr10AdaptTimers)
+       timer.upscaled = false;
+     for (auto& timer : m_dvGpuTimers)
+@@ -8507,6 +8515,30 @@ void CWinSystemGbmGLESContext::UpscaleStatsLog(
+   const double period = DVRefreshPeriodMs();
+   bool confirm = false;
+   bool again = false;
++  // A single slow start followed by a pause can dominate a short set of
++  // timings. Keep every measurement. Check one more window only when one
++  // frame cost more than all others together and they kept up without it.
++  // A second overload or a sustained one still stops the scaler here.
++  const double limit = KODI::UPSCALER::LIMIT * period;
++  const bool over = period > 0 && s.timed >= 24 && s.gpuSumMs / s.timed >= limit;
++  const double rest = s.gpuSumMs - s.gpuMaxMs;
++  const bool oneFrame =
++      !end && !m_upscaleConfirmOverload && s.gpuMaxMs > rest && rest < limit * (s.timed - 1);
++  // Hades: a higher clock of the GPU first, where it may do: before the upscaler, and before what goes before it
++  bool waits = false;
++  if (!end && method != 0 && (slow.TooSlow() || (over && (m_bridgeExtras.Any() || !oneFrame))))
++  {
++    using Then = KODI::CLOCK_FIRST::CHold::Then;
++    const double average = slow.TooSlow() ? slow.gpuMs / slow.pictures : s.gpuSumMs / s.timed;
++    const Then then = m_upscaleHold.Answered(
++        ClockFirst(GPUPOWER::PaceReport::From::UPSCALER, true, true,
++                   slow.TooSlow() ? 1.0 : m_upscalePace.lateBefore, average));
++    if (then == Then::AGAIN)
++      return;
++    waits = then == Then::ANOTHER;
++  }
++  else if (!end && !over)
++    m_upscaleHold.Reset();
+   if (s.mapped || s.kept || s.notMapped)
+   {
+     // (its passes are in the line of the pictures of the conversion bridge: ConversionPassTimes())
+@@ -8520,14 +8552,14 @@ void CWinSystemGbmGLESContext::UpscaleStatsLog(
+                                       s.gpuSumMs / s.timed, s.gpuMaxMs, s.timed)
+                 : "not timed (" + GpuTimerAbsence() + ")",
+         period);
+-    // A single slow start followed by a pause can dominate a short set of
+-    // timings. Keep every measurement. Check one more window only when one
+-    // frame cost more than all others together and they kept up without it.
+-    // A second overload or a sustained one still stops the scaler here.
+-    const double limit = 0.85 * period;
++    if (waits)
++    {
++      CLog::Log(LOGINFO, "DVBridge: its pictures take too long, and the clock of the GPU is low: a higher one is "
++                         "tried before anything is taken from the picture");
++      again = true;
++    }
+     // Hades: what the pictures have besides goes before the upscaler, one thing at a time and measured again after it
+-    if (method != 0 && m_bridgeExtras.Any() &&
+-        (slow.TooSlow() || (period > 0 && s.timed >= 24 && s.gpuSumMs / s.timed >= limit)))
++    else if (method != 0 && m_bridgeExtras.Any() && (slow.TooSlow() || over))
+     {
+       const std::string why = StringUtils::Format(
+           "with the upscaler, {:.1f} ms of GPU time on average for a refresh of {:.1f} ms",
+@@ -8541,10 +8573,9 @@ void CWinSystemGbmGLESContext::UpscaleStatsLog(
+                                           slow.pictures, slow.gpuMs / slow.pictures, period)
+                           .c_str(),
+                       true);
+-    else if (method != 0 && period > 0 && s.timed >= 24 && s.gpuSumMs / s.timed >= limit)
++    else if (method != 0 && over)
+     {
+-      const double rest = s.gpuSumMs - s.gpuMaxMs;
+-      confirm = !end && !m_upscaleConfirmOverload && s.gpuMaxMs > rest && rest < limit * (s.timed - 1);
++      confirm = oneFrame;
+       if (confirm)
+         CLog::Log(LOGINFO, "DVBridge: one frame dominated the upscaler timings, checking the next window");
+       else
+@@ -9519,6 +9550,20 @@ void CWinSystemGbmGLESContext::Hdr10TunnelGuardFrame(double gpuMs, bool missed)
+   const double period = DVRefreshPeriodMs();
+   const bool trip =
+       missed ? m_hdr10TunnelGuard.Missed(period) : m_hdr10TunnelGuard.Frame(gpuMs, period);
++  // Hades: a higher clock of the GPU first, where it may help
++  if (m_gpuPower && !m_hdr10TunnelSlowTold)
++  {
++    const bool holds = m_hdr10TunnelGuard.Hold(m_gpuPower->MayHelp());
++    if (holds || m_hdr10TunnelGuard.Ended())
++    {
++      const auto& w = m_hdr10TunnelGuard.Last();
++      ClockFirst(GPUPOWER::PaceReport::From::TUNNEL, holds, holds,
++                 static_cast<double>(w.late) / KODI::WINDOWING::GBM::HDR10_TUNNEL::CHdr10TunnelGuard::WINDOW,
++                 w.avgMs);
++    }
++    if (holds)
++      return;
++  }
+   if (!trip || m_hdr10TunnelSlowTold)
+     return;
+   m_hdr10TunnelSlowTold = true;
+@@ -16431,10 +16476,7 @@ void CWinSystemGbmGLESContext::DVGpuTimerCollect()
+     // step-down and the levels under the GUI it is no measure (DVGpuTimerTag(): not measured, below)
+     if (timer.upscaled)
+     {
+-      ++m_upscaleStats.timed;
+-      m_upscaleStats.gpuSumMs += ms;
+-      m_upscaleStats.gpuMaxMs = std::max(m_upscaleStats.gpuMaxMs, ms);
+-      m_upscaleStats.slow.Add(ms, DVRefreshPeriodMs());
++      UpscaleTimed(ms, DVRefreshPeriodMs());
+     }
+     // Hades: the level of the conversion under the GUI (CDVGuiLevel), where Kodi chooses the
+     // fidelity: the frames with GUI elements whose picture the bridge can draw above level 0 are
+@@ -16442,20 +16484,28 @@ void CWinSystemGbmGLESContext::DVGpuTimerCollect()
+     // plays leaves out the first ones that come after it
+     if (m_dvStepForced < 0 && m_dvStepAuto)
+     {
++      // (Hades: a higher clock of the GPU first, where it may help: GPUPOWER::CClockRaise)
++      const bool hold = m_gpuPower && m_gpuPower->MayHelp();
+       if (timer.gui)
+-        DVGuiLevelReport(m_dvGuiLevel.Measured(timer.load, timer.base, timer.drawn, timer.top, ms,
+-                                               DVRefreshPeriodMs(),
+-                                               timer.paced ? timer.pace : DVStepPace()),
+-                         timer.load, timer.base, timer.converts);
++      {
++        const auto step = m_dvGuiLevel.Measured(timer.load, timer.base, timer.drawn, timer.top, ms,
++                                                DVRefreshPeriodMs(),
++                                                timer.paced ? timer.pace : DVStepPace(), hold);
++        GpuPowerGuiPace(GPUPOWER::PaceReport::From::GUI_LEVEL, step);
++        DVGuiLevelReport(step, timer.load, timer.base, timer.converts);
++      }
+       else if (timer.guiFree)
+         m_dvGuiLevel.Plain();
+       // Hades: ... and the step-down level of the frames with GUI elements (CDVGuiStep), of the
+       // same frames presented the same ways
+       if (timer.guiStep)
+-        DVGuiStepReport(m_dvGuiStep.Measured(timer.load, timer.base, timer.ladder, timer.step, ms,
+-                                             DVRefreshPeriodMs(),
+-                                             timer.paced ? timer.pace : DVStepPace()),
+-                        timer.load);
++      {
++        const auto step = m_dvGuiStep.Measured(timer.load, timer.base, timer.ladder, timer.step, ms,
++                                               DVRefreshPeriodMs(),
++                                               timer.paced ? timer.pace : DVStepPace(), hold);
++        GpuPowerGuiPace(GPUPOWER::PaceReport::From::GUI, step);
++        DVGuiStepReport(step, timer.load);
++      }
+       else if (timer.guiFree)
+         m_dvGuiStep.Plain();
+     }
+@@ -16792,6 +16842,26 @@ void CWinSystemGbmGLESContext::VideoPicturesEnded()
+     m_gpuPower->VideoEnded();
+ }
+ 
++KODI::CLOCK_FIRST::Answer CWinSystemGbmGLESContext::ClockFirst(
++    GPUPOWER::PaceReport::From from, bool down, bool behind, double late, double gpuMs)
++{
++  if (!m_gpuPower)
++    return KODI::CLOCK_FIRST::Answer::NO;
++  GPUPOWER::PaceReport report;
++  report.from = from;
++  report.behind = behind;
++  report.lowers = down;
++  report.late = late;
++  report.gpuMs = gpuMs;
++  return m_gpuPower->Waits(report);
++}
++
++KODI::CHROMA::CStepDown::Ask CWinSystemGbmGLESContext::ClockBefore(GPUPOWER::PaceReport::From from)
++{
++  return [this, from](const KODI::CHROMA::CStepDown::Window& w, bool down)
++  { return ClockFirst(from, down, w.behind, static_cast<double>(w.lost + w.over) / w.frames, w.averageMs); };
++}
++
+ void CWinSystemGbmGLESContext::GpuPowerPace(const CDVStepDown::Step& step)
+ {
+   // (only a window that ended has something to say)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 5d98c5067836cd4332e412a1a445469495c20a03..cbdacbc5631f2b6dc3dbf75702c36c895c83be3e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -530,6 +530,16 @@ public:
+   //! keep up with it: the picture goes without it for the rest of the video (render thread)
+   bool HandColour() const { return m_handChain.part[DVBRIDGE_LUT_PART_COLOUR] != nullptr; }
+   void HandColourTooSlow();
++  /*!
++   * \brief Hades: whether something of the picture that would go down, for the graphics do not keep up, waits: a
++   * higher clock of the GPU goes first where it may help (GPUPOWER::CGPUPowerProfile::Waits(): amdgpu alone)
++   * \param from what measured the pictures \param down it would go down now \param behind they did not keep up
++   * \param late the part of them that were late \param gpuMs the GPU time of each, 0: not known
++   */
++  KODI::CLOCK_FIRST::Answer ClockFirst(
++      GPUPOWER::PaceReport::From from, bool down, bool behind, double late, double gpuMs);
++  //! ... for what is measured by the windows of CHROMA::CStepDown (AskBefore())
++  KODI::CHROMA::CStepDown::Ask ClockBefore(GPUPOWER::PaceReport::From from);
+   //! Hades: ... whether it was taken back, where the graphics did not keep up with the pictures of the bridge
+   bool PictureExtraOut(KODI::PICTURE_EXTRAS::Extra extra) const { return m_bridgeExtras.Out(extra); }
+   //! Hades: ... whether an SDR picture leaves an Intel pipe at 8 bits, which drops what the window has between them
+@@ -1187,6 +1197,14 @@ private:
+   GPUPOWER::CPaceWindow m_paceWindow;
+   //! A window of the fidelity step-down, for the clock of the GPU
+   void GpuPowerPace(const CDVStepDown::Step& step);
++  //! ... and of the levels under the GUI (CDVGuiStep, CDVGuiLevel)
++  template<typename Step>
++  void GpuPowerGuiPace(GPUPOWER::PaceReport::From from, const Step& step)
++  {
++    if (step.frames)
++      ClockFirst(from, step.held, step.behind,
++                 step.presented ? static_cast<double>(step.lost) / step.presented : 0.0, step.averageMs);
++  }
+   std::unique_ptr<CDVBridgeGLES> m_dvBridge;
+   //! Hades: HDR10 measured as Dolby Vision (DVMeasurePicture(), DVMeasuredMetadata()): the
+   //! measurement on the GPU and the decisions made of it, the epoch that tells the measurements of
+@@ -1376,6 +1394,13 @@ private:
+     unsigned int mapped = 0, kept = 0, notMapped = 0, timed = 0;
+     double gpuSumMs = 0, gpuMaxMs = 0;
+     KODI::UPSCALER::SlowRun slow; //!< (the upscaler's: too slow before its 10 s are over)
++    void Add(double ms, double periodMs)
++    {
++      slow.Add(ms, periodMs);
++      ++timed;
++      gpuSumMs += ms;
++      gpuMaxMs = std::max(gpuMaxMs, ms);
++    }
+   };
+   Hdr10AdaptStats m_hdr10AdaptStats{};
+   struct Hdr10AdaptTimer
+@@ -1422,6 +1447,10 @@ private:
+   std::atomic<int> m_upscaleMethod{0};
+   std::atomic<bool> m_upscaleDisabled{false};
+   bool m_upscaleConfirmOverload = false; //!< renderer only, one frame dominated the previous window
++  KODI::UPSCALER::PaceRun m_upscalePace; //!< what a higher clock is judged by (UpscaleTimed())
++  KODI::CLOCK_FIRST::CHold m_upscaleHold; //!< the upscaler waits for it (UpscaleStatsLog())
++  //! A picture drawn with the upscaler took that of the GPU
++  void UpscaleTimed(double ms, double periodMs);
+   std::string m_upscaleTold;
+   // Player information. Never infer what ran from the preferences button.
+   bool m_conversionCopied{false};
