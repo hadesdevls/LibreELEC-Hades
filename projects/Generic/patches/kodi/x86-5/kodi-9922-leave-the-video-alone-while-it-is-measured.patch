@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:16:07 +0000
+Subject: [PATCH] [Hades][GUI] Leave the video alone while it is measured
+
+A colour meter that is on the screen reads whatever is under it: a clock,
+a notice or the controls over the colour would go into the reading, and
+from there into the correction of every film.
+
+While the video is alone nothing else is drawn, whatever is open, and the
+notices wait. They all come back as soon as it is not.
+---
+ xbmc/application/Application.cpp           |  4 ++-
+ xbmc/guilib/CMakeLists.txt                 |  1 +
+ xbmc/guilib/GUIWindowManager.cpp           |  7 +++++
+ xbmc/guilib/VideoAlone.h                   | 33 ++++++++++++++++++++++
+ xbmc/video/windows/GUIWindowFullScreen.cpp |  7 +++++
+ 5 files changed, 51 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/guilib/VideoAlone.h
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 86044732edb64fd87009e49df0b69fccea7530f1..aa1deead4d4803434d672dab0e9cdc19a5532ab7 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -91,6 +91,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/StereoscopicsManager.h"
+ #include "guilib/TextureManager.h"
++#include "guilib/VideoAlone.h"
+ #include "input/InertialScrollingHandler.h"
+ #include "input/InputManager.h"
+ #include "input/actions/Action.h"
+@@ -1749,7 +1750,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
+       std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+       // check if there are notifications to display
+       CGUIDialogKaiToast *toast = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogKaiToast>(WINDOW_DIALOG_KAI_TOAST);
+-      if (toast && toast->DoWork())
++      // (Hades: they wait while the video is alone on the screen: CVideoAlone)
++      if (toast && !KODI::GUILIB::CVideoAlone::Is() && toast->DoWork())
+       {
+         // also reopens the dialog if it is still running its close animation
+         toast->Open();
+diff --git a/xbmc/guilib/CMakeLists.txt b/xbmc/guilib/CMakeLists.txt
+index c05c9606a6a998a0695e63f7d3e74f2765cf1d63..b35a19ce0cdc96376e596cb7cc8b9b5c788f4631 100644
+--- a/xbmc/guilib/CMakeLists.txt
++++ b/xbmc/guilib/CMakeLists.txt
+@@ -171,6 +171,7 @@ set(HEADERS AspectRatio.h
+             TextureManager.h
+             TextureScaling.h
+             Tween.h
++            VideoAlone.h
+             VisibleEffect.h
+             WindowIDs.h
+             XBTF.h
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index d500dfde44d0e2cdb09f7279d5cbc9b87f0e8a1a..32a4d676aa0145ffeb3cd5140e5c9c82e3faa4cd 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -17,6 +17,7 @@
+ #include "GUIProcessPass.h"
+ #include "GUITexture.h"
+ #include "ServiceBroker.h"
++#include "VideoAlone.h"
+ #include "WindowIDs.h"
+ #include "addons/Skin.h"
+ #include "addons/gui/GUIWindowAddonBrowser.h"
+@@ -1595,6 +1596,9 @@ void CGUIWindowManager::RenderPassSingle() const
+     pWindow->ClearBackground();
+     DrawWindow(pWindow);
+   }
++  // Hades: nothing over the video while a colour meter reads it (CVideoAlone)
++  if (KODI::GUILIB::CVideoAlone::Is())
++    return;
+ 
+   // we render the dialogs based on their render order.
+   auto renderList = m_activeDialogs;
+@@ -1614,6 +1618,9 @@ void CGUIWindowManager::RenderPassDual() const
+     pWindow->ClearBackground();
+ 
+   auto renderList = m_activeDialogs;
++  // Hades: nothing over the video while a colour meter reads it (CVideoAlone)
++  if (KODI::GUILIB::CVideoAlone::Is())
++    renderList.clear();
+   stable_sort(renderList.begin(), renderList.end(), RenderOrderSortFunction);
+ 
+   // Hades: over the full-screen video, the dialogs of the opaque pass are placed in depth as those
+diff --git a/xbmc/guilib/VideoAlone.h b/xbmc/guilib/VideoAlone.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ade88cbf8c34cb24373d470e825846e7c4d28a57
+--- /dev/null
++++ b/xbmc/guilib/VideoAlone.h
+@@ -0,0 +1,33 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <atomic>
++
++namespace KODI::GUILIB
++{
++
++/*!
++ * \brief Hades: the video is alone on the screen: no window, dialog, notification or control is drawn over it, whatever
++ *        is open, and the notifications wait
++ *
++ * For a colour meter that reads the screen (windowing/gbm/measure): a clock or a notice over the colour that it reads
++ * would be in the reading. They are all where they were, and are drawn again as soon as it is not alone.
++ */
++class CVideoAlone
++{
++public:
++  static bool Is() { return s_alone.load(std::memory_order_relaxed); }
++  static void Set(bool alone) { s_alone.store(alone, std::memory_order_relaxed); }
++
++private:
++  static inline std::atomic<bool> s_alone{false};
++};
++
++} // namespace KODI::GUILIB
+diff --git a/xbmc/video/windows/GUIWindowFullScreen.cpp b/xbmc/video/windows/GUIWindowFullScreen.cpp
+index 580b2a224176a99b8bf2e90578e70839b927ce67..8c76d290ae24608c207b7a88d3cc042bdddf27a2 100644
+--- a/xbmc/video/windows/GUIWindowFullScreen.cpp
++++ b/xbmc/video/windows/GUIWindowFullScreen.cpp
+@@ -18,6 +18,7 @@
+ #include "cores/IPlayer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "guilib/VideoAlone.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "input/mouse/MouseEvent.h"
+@@ -427,6 +428,12 @@ void CGUIWindowFullScreen::Render()
+     CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderingResolution(m_coordsRes,
+                                                                            m_needsScaling);
+   }
++  // Hades: nothing over the video while a colour meter reads it (CVideoAlone)
++  if (KODI::GUILIB::CVideoAlone::Is())
++  {
++    CServiceBroker::GetWinSystem()->GetGfxContext().NoteGuiOverVideo(false);
++    return;
++  }
+   // Hades: what is drawn from here on in this eye's pass (the controls of this window, and the
+   // dialogs over it) is over the video, and is placed in front of what a 3D video shows
+   // (CGraphicContext::SetGuiDepthOverVideo()); whether any of it is shown chooses that depth
