@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:20:34 +0000
+Subject: [PATCH] [Hades][Scopes] Say what light the small picture stands for
+
+The small picture of a phone is in SDR, with the highlights of HDR taken
+down into its white. Three numbers say how: who points at a place of it
+can be told the light that the display has there.
+---
+ .../VideoRenderers/HadesScopesNumbers.h         | 17 +++++++++++++++--
+ .../VideoRenderers/HadesScopesService.cpp       |  7 -------
+ xbmc/network/hadesweb/WebPicture.cpp            |  6 ++++++
+ 3 files changed, 21 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+index c22e45201bdcfc7eda869f6ac702e9407cf84b2b..ccd8ecb10bbb68880c35edcf90261293fe10ced9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+@@ -29,6 +29,19 @@ constexpr int SMALL_WIDTH = 480;
+ constexpr int SMALL_MOST_HEIGHT = 480;
+ constexpr int SMALL_TAPS = 4; //!< samples of the picture each way for each pixel of the small one
+ constexpr double SMALL_WHITE = 203.0; //!< cd/m2 of HDR that SDR shows as its white (BT.2408)
++constexpr double SMALL_KNEE = 0.5; //!< ... and the light from which HDR is taken down into it: 1 is that white
++
++//! The brightest that the small picture leaves room for, cd/m2: what the display gives, where it is known. The same in
++//! every frame, or it would change with each scene
++inline double SmallPeakOf(double limitNits)
++{
++  return limitNits > 0.0 ? std::clamp(limitNits, 600.0, 4000.0) : 1000.0;
++}
++//! ... where 1 is its white
++inline double SmallTop(double peakNits)
++{
++  return std::max(peakNits, SMALL_WHITE * 1.5) / SMALL_WHITE;
++}
+ 
+ //! Red, green, blue and nothing of each pixel, the first row the top; empty where there is none
+ struct SmallPicture
+@@ -76,8 +89,8 @@ inline Small SmallOf(const Signal& s, int width, int height, double peakNits)
+     }
+   if (s.Hdr())
+   {
+-    small.peak = static_cast<float>(std::max(peakNits, SMALL_WHITE * 1.5) / SMALL_WHITE);
+-    small.knee = 0.5f;
++    small.peak = static_cast<float>(SmallTop(peakNits));
++    small.knee = static_cast<float>(SMALL_KNEE);
+   }
+   return small;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index d74c1389c788badabef413362e0405c33f5c65c3..646e348ebd30fdde2e4d15351abe195f566e75e1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -569,13 +569,6 @@ bool MeasureIn(Service& s, const InputSource& in, const Signal& signal, bool com
+       in, ParamsOf(signal, density, RowsFor(density, in.x1 - in.x0, in.y1 - in.y0), 0.0), compare);
+ }
+ 
+-//! The brightest that the small picture leaves room for: what the display gives, where it is known. The same in every
+-//! frame, or it would change with each scene
+-double SmallPeakOf(double limitNits)
+-{
+-  return limitNits > 0.0 ? std::clamp(limitNits, 600.0, 4000.0) : 1000.0;
+-}
+-
+ Signal OutputSignal(CWinSystemBase& ws, double& limitNits)
+ {
+   const ImageColorMetadata color = KODI::RENDERING::CAPTURE::GetOutputColorMetadata(ws);
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 93211ce2a129455cfaec10cf8600fb1a3a1fc7b4..58c43192e088fe73fdbc3fe89f1d868b564320dc 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -729,6 +729,12 @@ CVariant Meters(int which)
+   out["marks"] = std::move(marks);
+   if (s.output.Hdr() && s.limitNits > 0.0)
+     out["top"] = CodeOfNits(s.output, s.limitNits) / 1023.0;
++  // (what a pixel of the small picture is of the light of the display, for who points at one of them: Op::LOOK)
++  CVariant small(CVariant::VariantTypeArray);
++  small.push_back(s.output.Hdr() ? SMALL_WHITE : s.output.sdrWhite);
++  small.push_back(s.output.Hdr() ? SMALL_KNEE : 1.0);
++  small.push_back(s.output.Hdr() ? SmallTop(SmallPeakOf(s.limitNits)) : 1.0);
++  out["small"] = std::move(small);
+   if (which & 1)
+   {
+     out["hist"] = Coded(afar.numbers.histogram);
