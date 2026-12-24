@@ -514,6 +514,11 @@ struct CWinSystemGbm : CWinSystemBase
     const auto& model = m_DRM->outputs[static_cast<size_t>(g_pc.output)].model;
     return model.empty() ? "" : "maker / " + model;
   }
+  std::string DisplayWaitKey() const
+  {
+    const std::string key = DisplayModeKey();
+    return key.empty() ? key : m_DRM->outputs[static_cast<size_t>(g_pc.output)].name + ": " + key;
+  }
 #include "display_switch_winsystem.h" // the declarations of WinSystemGbm.h
 };
 } // namespace KODI::WINDOWING::GBM

@@ -432,12 +432,22 @@ static void Whole(const Strings& strings)
           "refused " + std::to_string(what) + ": " + Told() + " / " + Log());
   }
 
-  // two displays of one model: told by their outputs; a display plugged in while a film plays, of which Kodi has
-  // read nothing yet: by its output
+  // two displays of one model: told by their outputs, and the second one is asked about too, once; a display plugged in
+  // while a film plays, of which Kodi has read nothing yet: by its output
+  g_files.clear();
   Start(strings);
   Gbm().m_DRM->outputs[2].model = "LG TV SSCR2";
   Check(Gbm().SwitchDisplayLabel() == "Show on LG TV SSCR2 (HDMI-A-2)",
         "two of a model: " + Gbm().SwitchDisplayLabel());
+  Gbm().SwitchDisplay();
+  Frames();
+  Check(g_pc.output == 2 && CGUIDialogYesNo::asked.size() == 1, "two of a model: the second one is asked about");
+  for (int i = 0; i < 2; ++i)
+  {
+    Gbm().SwitchDisplay();
+    Frames();
+  }
+  Check(g_pc.output == 2 && CGUIDialogYesNo::asked.size() == 1, "... once");
   Start(strings);
   Connected("DP-1", true);
   Check(Gbm().SwitchDisplayLabel() == "Show on DP-1", "one that was just plugged in: " + Gbm().SwitchDisplayLabel());

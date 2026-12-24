@@ -5752,7 +5752,7 @@ MUTANTS = [
     # given up and closes later; the menu of a disc closed; the kernel asked for its displays while a film plays; the menus
     # that keep HDR on the way, or take it again)
     m('displayswitch-headset', DSW, [('        !outputs[static_cast<std::size_t>(at)].nonDesktop)\n', '        true)\n')],
-      {'displayswitch': 6}),
+      {'displayswitch': 7}),
     m('displayswitch-under-the-film', DSW, [('        if (!facts.outputBusy && !facts.modeChange && m_frames >= END_FRAMES)\n',
                                              '        if (!facts.modeChange && m_frames >= END_FRAMES)\n')], {'displayswitch': 6}),
     m('displayswitch-under-a-mode-change', DSW,
@@ -5762,7 +5762,9 @@ MUTANTS = [
     m('displayswitch-nothing-asked', DSW, [('    if (!seen && !m_back)\n', '    if (false)\n')], {'displayswitch': '-'}),
     m('displayswitch-asked-each-time', DSC,
       [('m_displaySwitch.HasMoved(moved, DisplaySeen(false), NowMs())', 'm_displaySwitch.HasMoved(moved, false, NowMs())')],
-      {'displayswitch': 3}),
+      {'displayswitch': 4}),
+    m('displayswitch-two-of-a-model-taken-for-one', DSC,
+      [('  const std::string key = DisplayWaitKey();\n', '  const std::string key = DisplayModeKey();\n')], {'displayswitch': 2}),
     m('displayswitch-no-answer-is-a-yes', DSC, [('== CGUIDialogYesNo::DIALOG_RESULT_YES;', '!= CGUIDialogYesNo::DIALOG_RESULT_CANCEL;')],
       {'displayswitch': 12}),
     m('displayswitch-film-stays-closed', DSW, [('    return m_video ? Do::OPEN : Do::DONE;\n', '    return Do::WAIT;\n')],
