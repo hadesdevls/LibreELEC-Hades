@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Mon, 7 Dec 2026 22:18:25 -0600
+Subject: [PATCH] [filesystem][CCircularCache] Restore read position after a
+ failed seek wait
+
+Seeking slightly past the cached end makes all cached data back-cache
+so the wait for the missing bytes has room to succeed, but the
+mutation was kept when the wait failed. For sources that cannot seek,
+CFileCache then returns without a cache reset, leaving the cache read
+position ahead of the file position: subsequent reads either serve
+data at the wrong offset or report end of input while unread cached
+data still exists.
+
+A failed wait means fewer bytes arrived than the gap to the target,
+which is bounded well below the cache size, so the original data is
+almost always still intact and the position can simply be restored.
+
+(cherry picked from commit 2bbbff19811fb810898cfb5f6e776eefb2d6e960)
+---
+ xbmc/filesystem/CircularCache.cpp | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/filesystem/CircularCache.cpp b/xbmc/filesystem/CircularCache.cpp
+index efe70ab902a555d66baf9051a7503fa4675a40f9..2a1b26a589f5c91cd6041fb0ded4ac5e3c9cfb9e 100644
+--- a/xbmc/filesystem/CircularCache.cpp
++++ b/xbmc/filesystem/CircularCache.cpp
+@@ -222,6 +222,7 @@ int64_t CCircularCache::Seek(int64_t pos)
+      * there's sufficient forward space. Increasing it with only 100000 may not be
+      * sufficient due to variable filesystem chunksize
+      */
++    const int64_t originalCur = m_cur;
+     m_cur = m_end;
+ 
+     lock.unlock();
+@@ -229,9 +230,19 @@ int64_t CCircularCache::Seek(int64_t pos)
+     lock.lock();
+ 
+     if (pos < m_beg || pos > m_end)
++    {
+       CLog::Log(LOGDEBUG,
+                 "CCircularCache::{} - ({}) Wait for data failed for pos {}, ended up at {}",
+-                __FUNCTION__, fmt::ptr(this), pos, m_cur);
++                __FUNCTION__, fmt::ptr(this), pos, m_end);
++
++      /* Restore the read position so callers that cannot reseek the source
++       * keep reading correct data. If the buffer wrapped past it the data
++       * is gone, and the beginning of the cache is the closest valid
++       * position.
++       */
++      m_cur = std::max(originalCur, m_beg);
++      return CACHE_RC_ERROR;
++    }
+   }
+ 
+   if (pos >= m_beg && pos <= m_end)
