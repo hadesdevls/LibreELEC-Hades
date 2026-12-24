@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:00:26 +0000
+Subject: [PATCH] [Hades][Pictures] Keep a photo's clip out of the library and
+ in SDR
+
+The slideshow plays the clip of a moving photo, and the still that Hades
+makes of an HDR photo, as it plays a video. Closing them saved their
+state like that of a film: a row for a file in the temporary folder that
+is gone when the slideshow ends, one more for each photo looked at.
+Nothing of their playback is kept now.
+
+A clip plays in the place of its photo, which is in SDR (one that goes
+out in HDR is a slide of the video player and its clip does not play).
+A clip in HLG, HDR10 or Dolby Vision would take the display to HDR and
+back within three seconds, with a black screen each way on most of them.
+It goes out as SDR, as if "As SDR" had been chosen for it, and that
+choice is not kept for the file.
+
+Fixes: 0f60434c0ec7 ("[pictures] Play the moving part of Live Photos and Motion Photos")
+---
+ xbmc/application/ApplicationPlayerCallback.cpp            | 6 ++++++
+ xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h | 7 +++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp                    | 4 ++++
+ xbmc/pictures/GUIWindowSlideShow.cpp                      | 7 ++++++-
+ xbmc/pictures/MotionPhoto.h                               | 6 ++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp            | 6 ++++++
+ 6 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index 223758801dc0be95b1ee18781ef54953affbf0bf..b4762851f0eae37a72f7e0fcacd45331cf07b0a3 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -29,6 +29,7 @@
+ #include "jobs/JobManager.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "network/NetworkFileItemClassify.h"
++#include "pictures/MotionPhoto.h"
+ #include "profiles/ProfileManager.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/MediaSettings.h"
+@@ -439,6 +440,11 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
+   if (bookmark.timeInSeconds == 0.0)
+     return;
+ 
++  // Hades: the clip of a moving photo and the still of a photo of HDR, which the slideshow plays, are
++  // no videos of the library: most are files of a moment, whose rows would stay in it for ever
++  if (file.GetProperty(KODI::PICTURE::PART_OF_PHOTO).asBoolean(false))
++    return;
++
+   bool partlyTimedStack{false};
+ 
+   if (VIDEO::IsVideo(fileItem))
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index bac4fddc1c027ddd5778d5f17c8d1240686eb3ff..11846f9a18b9989ecdb4e83f2e3177bc955a2c9f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -1984,6 +1984,13 @@ OutputChoice ListedOutputChoice();
+ //! output chosen for it before, if any (DVOutputMemory.h), is the choice for it again, until its
+ //! video stream says whether it still holds (KeptChoiceHolds(), in VideoStreamOpened())
+ void FileOpened(const std::string& path, const std::shared_ptr<const std::string>& directory);
++
++/*!
++ * \brief Hades: the file that opens goes out as SDR (OutputChoice::SDR), whatever was kept for it: the clip of a
++ *        moving photo (pictures/MotionPhoto.h). Called after FileOpened(); it is not kept for the file, and it is
++ *        checked as a choice kept is, when the video stream opens: an SDR clip plays as any other.
++ */
++void PlayFileAsSdr();
+ //! Hades: the choice for the video that plays is kept for its file (AUTOMATIC forgets it): the
+ //! video settings of the player, once the choice is taken
+ void KeepOutputChoice();
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 47a2a016a5e5ca966871d776f42d7579ab1eeb0f..b1f2ffa385efddd015ce53a818304855a687c84d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -68,6 +68,7 @@
+ #include "jobs/JobQueue.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "pictures/HdrPicture.h"
++#include "pictures/MotionPhoto.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
+@@ -2247,6 +2248,9 @@ void CVideoPlayer::Prepare()
+                             m_item.GetPath(), m_item.GetDynPath(),
+                             m_item.GetProperty("original_listitem_url").asString());
+   KODI::SETTINGS::PROFILES::FileOpened(keptBy, directory, pictureFolder);
++  // Hades: the clip of a moving photo goes out as SDR, as the photo that it plays in place of
++  if (m_item.GetProperty(KODI::PICTURE::PLAY_AS_SDR).asBoolean(false))
++    DVBRIDGE::PlayFileAsSdr();
+   m_dvNewFile = true;
+   // Hades: and whether it is animation, by its genres or by the folder of animation of the settings
+   // (2.0), for the upscaler of animation (videoplayer.hadesupscaleranime, UpscalerChoice.h)
+diff --git a/xbmc/pictures/GUIWindowSlideShow.cpp b/xbmc/pictures/GUIWindowSlideShow.cpp
+index 81ddb020d9d729a6e4a66a1f8c23bf1ea0f26ed9..12ea6f7aa6b28364a66d46021d5eafce1805594d 100644
+--- a/xbmc/pictures/GUIWindowSlideShow.cpp
++++ b/xbmc/pictures/GUIWindowSlideShow.cpp
+@@ -1390,6 +1390,7 @@ bool CGUIWindowSlideShow::PlayVideo()
+     }
+     play = CFileItem(still, false);
+     play.SetLabel(item->GetLabel());
++    play.SetProperty(PICTURE::PART_OF_PHOTO, true);
+   }
+   // The clip plays inside the slideshow, so it mustn't switch the display mode like a film
+   const bool startWindowed = CMediaSettings::GetInstance().DoesMediaStartWindowed();
+@@ -1423,7 +1424,11 @@ bool CGUIWindowSlideShow::PlayMotion()
+   // The clip is part of the photo, so it mustn't switch the display mode like a film
+   const bool startWindowed = CMediaSettings::GetInstance().DoesMediaStartWindowed();
+   CMediaSettings::GetInstance().SetMediaStartWindowed(true);
+-  const bool ret = g_application.PlayFile(CFileItem(clip, false), "");
++  // Hades: ... nor leave a trace in the library, nor take the display to HDR and back
++  CFileItem play(clip, false);
++  play.SetProperty(PICTURE::PART_OF_PHOTO, true);
++  play.SetProperty(PICTURE::PLAY_AS_SDR, true);
++  const bool ret = g_application.PlayFile(play, "");
+   CMediaSettings::GetInstance().SetMediaStartWindowed(startWindowed);
+   if (!ret)
+     EndMotion();
+diff --git a/xbmc/pictures/MotionPhoto.h b/xbmc/pictures/MotionPhoto.h
+index 63fc3cfec6b67fa144f39ae1d4c4ffad08562cae..0b29f2a40090499592c1a1279057542418636321 100644
+--- a/xbmc/pictures/MotionPhoto.h
++++ b/xbmc/pictures/MotionPhoto.h
+@@ -14,6 +14,12 @@ class CFileItemList;
+ 
+ namespace KODI::PICTURE
+ {
++//! Hades: the property of an item that the slideshow plays for a photo: its clip, or the still made of a photo of HDR
++//! (HdrPicture.h). It is no video of the user's: nothing of its playback is kept in the library.
++inline constexpr const char* PART_OF_PHOTO = "partofphoto";
++//! Hades: ... and of the clip, which plays where an SDR photo is: it goes out as SDR, as the photo does
++inline constexpr const char* PLAY_AS_SDR = "playassdr";
++
+ /*!
+  * \brief Hide the clip of each Live Photo (a .mov named like a picture next to it, which Apple's
+  * maker note marks as a Live Photo) and store its path in the picture's "motionclip" property.
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index fcafc106f3f9ac401d0335141d48dadefeba79a7..e269138303c1b9b6f3f668d07025c61d893f88b3 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4288,6 +4288,12 @@ void DVBRIDGE::FileOpened(const std::string& path,
+             DVChoiceName(GetOutputChoice()));
+ }
+ 
++void DVBRIDGE::PlayFileAsSdr()
++{
++  g_dvOutputChoice = static_cast<int>(OutputChoice::SDR);
++  g_dvChoiceKept = true;
++}
++
+ void DVBRIDGE::KeepOutputChoice()
+ {
+   std::unique_lock lock(g_dvMemoryLock);
