@@ -1706,7 +1706,7 @@ stage_factoryreset() {
   rg_log "$L" bash "$HERE/factory_reset_test.sh" "$bb" "$RG_W/le-reset/$F" "$RG_W/factory-reset"
   v=$(rg_pass "$L" '^factory-reset: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item factory-reset "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 8); do
+  for m in $(seq 1 10); do
     if grep -a -q "^mutation R$m caught" "$L"; then rg_item factory-reset.mut.R$m PASSED "$(grep -a -m1 "^mutation R$m caught" "$L" | cut -c1-150)"
     else rg_item factory-reset.mut.R$m FAILED "$(grep -a -m1 "MUTATION R$m " "$L" || echo 'no line of it')"; fi
   done

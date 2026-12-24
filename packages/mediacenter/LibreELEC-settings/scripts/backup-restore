@@ -47,6 +47,30 @@ except ImportError:
     pass
 
 
+# Hades: the screen of the restore (hades_screen.py of the system), over the same text: None where it cannot be drawn
+SCREEN_LIB = "/usr/lib/libreelec"
+SCREEN = None
+
+
+def screen_start():
+    # (its language is that of the settings of now, which the restore takes away)
+    global SCREEN
+    try:
+        if SCREEN_LIB not in sys.path:
+            sys.path.insert(0, SCREEN_LIB)
+        import hades_screen
+        if hades_screen.can():
+            SCREEN = hades_screen.Screen(hades_screen.language())
+    except Exception as err:
+        print(f"No screen for the restore: {err!r}")
+    screen_show(("title", 34732), ("line", 34733), ("spin",))
+
+
+def screen_show(*lines):
+    if SCREEN is not None:
+        SCREEN.show(*lines)
+
+
 def remove_dir(path):
     if os.path.exists(path):
         try:
@@ -209,6 +233,7 @@ def report_refused(file_path, refused):
             for name, why in refused.items():
                 out.write(f"{name!r}: {why}\n")
         print(f"The list: {report}")
+        return report
     except OSError as err:
         print(f"Error: Unable to keep the list in {REFUSED_DIR}: {err}")
 
@@ -323,7 +348,8 @@ def set_aside(kept):
     return True
 
 
-def countdown_and_reboot(seconds):
+def countdown_and_reboot(seconds, said=(("title", 34732), ("line", 34733))):
+    screen_show(*said, ("count", seconds))
     for i in range(seconds, 0, -1):
         print(f"\rRebooting in {i} seconds...", end="", flush=True)
         time.sleep(1)
@@ -338,6 +364,8 @@ def countdown_and_reboot(seconds):
 
 
 def restore_backup():
+    screen_start()
+    not_restored = (("title", 34792), ("line", 34793))
     backup_file_path = find_backup_file()
     # validate restore tarball
     if backup_file_path and tarfile.is_tarfile(backup_file_path):
@@ -348,17 +376,18 @@ def restore_backup():
         kept = []
         refused = refused_entries(backup_file_path, kept)
         if refused is None or refused:
-            if refused:
-                report_refused(backup_file_path, refused)
+            report = report_refused(backup_file_path, refused) if refused else None
             print("RESTORE ABORTED: nothing was changed.")
-            restore_end(backup_file_path, SLEEP_FAILURE)
+            if report:
+                not_restored += (("line", 34794, report),)
+            restore_end(backup_file_path, SLEEP_FAILURE, not_restored)
             return
         # Hades: (what a restore that lost the power had set aside: this one starts from the beginning)
         put_back(KEPT_DATA)
         keep_settings_of_now(backup_file_path)
         if not set_aside(kept):
             print("RESTORE ABORTED: nothing was changed.")
-            restore_end(backup_file_path, SLEEP_FAILURE)
+            restore_end(backup_file_path, SLEEP_FAILURE, not_restored)
             return
         # delete where the tarball will be extracted so only restore file contents will be present
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
@@ -367,9 +396,11 @@ def restore_backup():
         backup_restored = extract_backup(backup_file_path) if False not in delete_results else False
         kept_whole = put_back(kept)
         if backup_restored:
+            not_restored = ()
             print("RESTORE COMPLETE")
             sleep_timer = SLEEP_SUCCESS if kept_whole else SLEEP_FAILURE
         else:
+            not_restored = (("title", 34792), ("line", 34795))
             print("RESTORE ABORTED")
             sleep_timer = SLEEP_FAILURE
     else:
@@ -377,16 +408,19 @@ def restore_backup():
         print("RESTORE ABORTED")
         sleep_timer = SLEEP_FAILURE
 
-    restore_end(backup_file_path, sleep_timer)
+    restore_end(backup_file_path, sleep_timer, not_restored)
 
 
-def restore_end(backup_file_path, sleep_timer):
+def restore_end(backup_file_path, sleep_timer, said=()):
     print("Removing backup file to allow normal startup...")
     if backup_file_path and os.path.exists(backup_file_path):
         os.remove(backup_file_path)
         os.sync()
 
-    countdown_and_reboot(sleep_timer)
+    if said:
+        countdown_and_reboot(sleep_timer, said)
+    else:
+        countdown_and_reboot(sleep_timer)
 
 
 if __name__ == "__main__":

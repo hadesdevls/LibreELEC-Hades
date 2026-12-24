@@ -18,7 +18,7 @@
 # that is not there is no error, nor a line in the journal), one that cannot remove all of it; a hard reset of an ext4 storage, which the init
 # makes before the seal (nothing here writes the partition: no umount, mke2fs nor tune2fs, as under the seal it could
 # not), and one of another storage, whose files are removed, and one that cannot remove all of them. What could not be
-# removed is what is left: the find of busybox says it, but its status stays 0. Then each mutation of the script (below) must fail a
+# removed is what is left: the find of busybox says it, but its status stays 0. And what the screen says meanwhile. Then each mutation of the script (below) must fail a
 # check: "mutation Rn caught", or "MUTATION Rn ... not caught". The last line: "factory-reset: N checks passed, M
 # failed".
 set -u
@@ -67,8 +67,9 @@ copy() {
   local c=$W/whole
   rm -rf -- "$c"
   mkdir -p "$c/lib" "$c/run" "$c/proc" "$c/storage"
-  printf '%s\n' 'hidecursor() { :; }' 'StartProgress() { echo "start $2" >> $C/progress; }' \
-    'StopProgress() { echo "stop $1" >> $C/progress; }' > "$c/lib/functions"
+  printf '%s\n' 'hidecursor() { :; }' 'StartProgress() { echo "start $2" >> $C/progress; echo "$1" >> $C/screen; }' \
+    'StopProgress() { echo "stop $1" >> $C/progress; }' 'screen_lang() { echo es_es; }' 'screen_on() { :; }' \
+    'screen_new() { echo "$*" >> $C/screen; }' 'screen_line() { echo "$*" >> $C/screen; }' > "$c/lib/functions"
   : > "$c/lib/hades-bootnext"
   {
     echo 'C=$C'
@@ -88,7 +89,7 @@ copy() {
 # one start of the copy: the storage of the case, mounted from /dev/sdc2, its file system $1; then the mark $2
 whole() {
   local c=$W/whole
-  rm -rf -- "$c/storage" "$c/progress" "$c/journal" "$c/events" "$c/run/"*
+  rm -rf -- "$c/storage" "$c/progress" "$c/screen" "$c/journal" "$c/events" "$c/run/"*
   mkdir -p "$c/storage/.cache" "$c/storage/.config/x" "$c/storage/.kodi/addons"
   echo a > "$c/storage/.config/x/a"; echo b > "$c/storage/.kodi/addons/b"; echo d > "$c/storage/data"
   echo "boot=UUID=0A1B-2C3D disk=UUID=0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d quiet" > "$c/proc/cmdline"
@@ -103,6 +104,7 @@ said() { # what it showed, what went to the journal and to Kodi, what wrote the 
     "kodi=$(cat "$c/storage/.hades-requests/result" 2>/dev/null)" \
     "partition=$(cat "$c/events" 2>/dev/null | grep -c -v reboot)"
 }
+shown() { tr '\n' ',' < "$W/whole/screen"; } # (the numbers of its texts: LibreELEC-settings)
 left() { (cd "$W/whole/storage" && find . -mindepth 1 ! -path './.hades-requests*' | sort | tr '\n' ' '); }
 
 whole_checks() {
@@ -114,6 +116,8 @@ whole_checks() {
   whole ext4 reset_soft; run_whole
   check "whole 1 a soft reset: the settings removed, the rest kept; done" \
     "stop done!|journal=0 kodi= partition=0 ./.cache ./.config ./.kodi ./data " "$(said) $(left)"
+  check "whole 1 on the screen: what goes on, and what the count is for" \
+    "ring es_es,title 34730,line 34731,spinner,ring es_es,title 34730,line 34729,countdown," "$(shown)"
   whole ext4 reset_soft; rm -r "$c/storage/.kodi"; run_whole
   check "whole 2 a soft reset without Kodi's folder: no error" "stop done!|journal=0 kodi= partition=0" "$(said)"
   whole ext4 reset_soft; rm -r "$c/storage/.kodi"
@@ -121,6 +125,8 @@ whole_checks() {
   run_whole; chmod 755 "$c/storage/.config/kept"
   check "whole 3 a soft reset that cannot remove all: failed, in the journal and for Kodi, never done" \
     "stop FAILED (the journal says why)|journal=2 kodi=reset: failed (not all of the settings could be removed) partition=0" "$(said)"
+  check "whole 3 on the screen: that not everything went, and that stays with the count" \
+    "ring es_es,title 34730,line 34731,spinner,ring es_es,title 34730,line 34778,countdown," "$(shown)"
   check "whole 3 the journal: what could not be removed, not Kodi's folder that is not there" "kept/k 0" \
     "$(grep -o 'kept/k' "$c/journal" | head -n 1) $(grep -c 'No such file' "$c/journal")"
   whole ext4 reset_hard; run_whole
@@ -157,6 +163,8 @@ R5|s/^  ( umask 077 \&\& mkdir -p \/storage\/.hades-requests \&\& echo "reset: f
 R6|s/^      \[ -d "\$d" \] \&\& set -- "\$@" "\$d"$/      set -- "$@" "$d"/
 R7|s/^  \[ -z "\$(find "\$@" -mindepth 1 2>\/dev\/null | head -n 1)" \]$/  :/
 R8|s/^      failed "not all of the storage could be removed"$/      :/
+R9|s/^    \[ -n "\$FAILED" \] || show_reset_screen 34730 34729$/    :/
+R10|s/^    \[ -n "\$FAILED" \] || show_reset_screen 34730 34729$/    show_reset_screen 34730 34729/
 MUT
 PASS=$TOTAL_PASS FAILS=$TOTAL_FAILS
 echo "factory-reset: $PASS checks passed, $FAILS failed"

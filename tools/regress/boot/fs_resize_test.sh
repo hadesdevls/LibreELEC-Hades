@@ -124,7 +124,7 @@ case_new() { # <name> <how>
   ln -s ../../devices/sdc/sdc2 "$TC/sys/class/block/sdc2"
   : > "$TC/sys/kernel/security/hades/drive"
   echo "/dev/sdc2 $TC/storage ext4 rw,noatime 0 0" > "$TC/proc/mounts"
-  printf '%s\n' 'hidecursor() { :; }' 'StartProgress() { [ "$1" = spinner ] && [ -n "${3:-}" ] && eval "$3"; return 0; }' > "$TC/lib/functions"
+  printf '%s\n' 'hidecursor() { :; }' 'screen_new() { :; }' 'screen_line() { :; }' 'screen_on() { :; }' 'StartProgress() { [ "$1" = spinner ] && [ -n "${3:-}" ] && eval "$3"; return 0; }' > "$TC/lib/functions"
   : > "$TC/lib/hades-bootnext"
   cp "$W/first-setup" "$TC/lib/hades-first-setup"
   [ -n "$2" ] && echo "$2" > "$TC/dev/.hades_drive_how"
