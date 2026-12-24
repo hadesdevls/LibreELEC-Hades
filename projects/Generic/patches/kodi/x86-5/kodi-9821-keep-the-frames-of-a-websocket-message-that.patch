@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:48:48 +0000
+Subject: [PATCH] [Hades][Network] Keep the frames of a WebSocket message that
+ goes on
+
+The frames of a message in several are kept until the last one comes,
+each with a copy of its own of its data. A message in one frame is read
+where it is, as before.
+---
+ xbmc/network/websocket/WebSocket.cpp | 14 ++++++++++++++
+ xbmc/network/websocket/WebSocket.h   |  3 +++
+ 2 files changed, 17 insertions(+)
+
+diff --git a/xbmc/network/websocket/WebSocket.cpp b/xbmc/network/websocket/WebSocket.cpp
+index 93ae80e2a7b854081a3348221ea192e507b007f5..48b21622f3d062af1b2b01980dcee5d00b46087a 100644
+--- a/xbmc/network/websocket/WebSocket.cpp
++++ b/xbmc/network/websocket/WebSocket.cpp
+@@ -240,6 +240,18 @@ CWebSocketFrame::~CWebSocketFrame()
+   }
+ }
+ 
++void CWebSocketFrame::Keep()
++{
++  if (!m_valid || m_free)
++    return;
++  char* own = new char[m_lengthFrame];
++  std::memcpy(own, m_data, m_lengthFrame);
++  if (m_applicationData)
++    m_applicationData = own + (m_applicationData - m_data);
++  m_data = own;
++  m_free = true;
++}
++
+ void CWebSocketFrame::reset()
+ {
+   m_free = false;
+@@ -367,6 +379,8 @@ const CWebSocketMessage* CWebSocket::Handle(const char* &buffer, size_t &length,
+         m_message->AddFrame(frame);
+         if (!m_message->IsComplete())
+         {
++          // The caller's buffer is used again before the rest of the message comes
++          frame->Keep();
+           if (length > 0)
+             continue;
+           else
+diff --git a/xbmc/network/websocket/WebSocket.h b/xbmc/network/websocket/WebSocket.h
+index 9b7ca7ff386140c1a445a7acfa6881ddce8e37d1..ed9beabf988ff477f8a58bf38768714e82e7f788 100644
+--- a/xbmc/network/websocket/WebSocket.h
++++ b/xbmc/network/websocket/WebSocket.h
+@@ -65,6 +65,9 @@ public:
+   virtual const char* GetFrameData() const { return m_data; }
+   virtual const char* GetApplicationData() const { return m_applicationData; }
+ 
++  //! From now on it has a copy of its own of the data that it was read from
++  void Keep();
++
+ protected:
+   bool m_free;
+   const char *m_data;
