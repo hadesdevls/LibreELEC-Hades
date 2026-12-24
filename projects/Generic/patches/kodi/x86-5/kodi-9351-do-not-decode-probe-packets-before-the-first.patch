@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexander Golovanov <sasha_spb_ru@yahoo.com>
+Date: Sun, 15 Nov 2026 18:41:15 +0300
+Subject: [PATCH] [VideoPlayer] Do not decode probe packets before the first
+ keyframe
+
+After the seek the probe reads on to the first keyframe and passes only
+the packets from it to the decoder. A demuxer that does not flag
+keyframes, see CDVDDemux::ReportsKeyFrames(), is decoded from the seek
+point as before.
+(cherry picked from commit ec4cc8ee57fa03871a564b024ba93ae8429a5189)
+
+Hades: the same change in DVDFileInfo.cpp, for the thumbnail and for the
+HDR details of a file; the packets of this tree tell the keyframe in
+DemuxPacket::keyFrame.
+---
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h  |  5 +++++
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h   |  1 +
+ xbmc/cores/VideoPlayer/DVDFileInfo.cpp         | 18 ++++++++++++++++++
+ 3 files changed, 24 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+index 78ef44019e1e1fc64a453516ef9090563074c39f..8c67808d321db10e90cd68043bb6eea765bfb6b1 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+@@ -436,6 +436,11 @@ public:
+ 
+   virtual bool IsStreaming() const { return false; }
+ 
++  /*
++   * Whether the packets tell if they are keyframes, see DemuxPacket::keyFrame
++   */
++  virtual bool ReportsKeyFrames() const { return false; }
++
+ #ifdef HAVE_DVBRIDGE
+   /*!
+    * \brief Hades: the user chose another output for the video that plays (DVBRIDGE::OutputChoice):
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 516f9ecf3d08cffc4b9f1004677e69429664cf33..086563cce5d94f63b0d3caf9328cb746cac679cb 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -169,6 +169,7 @@ public:
+   std::string GetStreamCodecName(int iStreamId) override;
+ 
+   bool IsStreaming() const override;
++  bool ReportsKeyFrames() const override { return true; }
+ 
+ #ifdef HAVE_DVBRIDGE
+   void DVOutputChoiceChanged() override;
+diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+index ba7caf0838ad2ef2d6692821dc557124d2f2a057..012a7331696e08ae3711e3a423abdf1556410922 100644
+--- a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+@@ -154,6 +154,7 @@ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+ 
+   int videoPacketsLeft = MAX_VIDEO_PACKETS;
+   int64_t bytesLeft = MAX_READ_BYTES;
++  bool keyFrameSeen = !demuxer.ReportsKeyFrames();
+   while (videoPacketsLeft > 0 && bytesLeft > 0)
+   {
+     DemuxPacket* pPacket = demuxer.Read();
+@@ -176,6 +177,14 @@ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+ 
+     --videoPacketsLeft;
+ 
++    // A seek can land between keyframes, nothing before the first one can be decoded
++    keyFrameSeen = keyFrameSeen || pPacket->keyFrame;
++    if (!keyFrameSeen)
++    {
++      CDVDDemuxUtils::FreeDemuxPacket(pPacket);
++      continue;
++    }
++
+     codec.AddData(*pPacket);
+     CDVDDemuxUtils::FreeDemuxPacket(pPacket);
+ 
+@@ -973,6 +982,7 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+ 
+   int videoPacketsLeft = MAX_VIDEO_PACKETS;
+   int64_t bytesLeft = MAX_READ_BYTES;
++  bool keyFrameSeen = !demuxer->ReportsKeyFrames();
+ 
+   // Hades: of a profile 7 stream, the RPU of each access unit read is read as the bridge reads it
+   // before it decodes the enhancement layer (KODI::UTILS::DOLBYVISION::StreamElType())
+@@ -1016,6 +1026,14 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+       dvbridge_residual_probe_packet(probe.get(), packet->pData,
+                                      static_cast<size_t>(std::max(packet->iSize, 0)));
+ #endif
++    // As in SeekAndDecodeFirstPicture()
++    keyFrameSeen = keyFrameSeen || packet->keyFrame;
++    if (!keyFrameSeen)
++    {
++      CDVDDemuxUtils::FreeDemuxPacket(packet);
++      continue;
++    }
++
+     videoCodec->AddData(*packet);
+     CDVDDemuxUtils::FreeDemuxPacket(packet);
+ 
