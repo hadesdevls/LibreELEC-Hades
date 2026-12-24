@@ -6,7 +6,7 @@
 // it from the projector itself and from the manual of its maker: nothing here knows any model.
 import {el, set, fill, hide, button, sheet, shut, say, buzz} from './dom.js';
 import {order, pull} from './link.js';
-import {row, toggle, seg, slider, radios, radio, every, note, cap, num} from './kit.js';
+import {row, toggle, seg, slider, radios, radio, every, note, cap, num, question} from './kit.js';
 import {putSetting} from './setting.js';
 import {only} from './settings.js';
 import {follow} from './tracks.js';
@@ -54,17 +54,6 @@ function control(item, put) {
   }
   const one = pick(item.n, put);
   return {node: one.node, set: (v, text) => one.set(item.values, v, text)};
-}
-
-/** Before what surprises: asked in its place, as the rest of the panel stays where it is */
-function question(place, text, yes, run) {
-  const close = () => fill(place, '', () => null);
-  fill(place, [text, yes], () => note(text, el('div', {class: 'acts'}, button({name: t('cancel'), class: 'btn', run: close}),
-    button({name: yes, class: 'btn on', run: () => {
-      close();
-      run();
-    }}))));
-  place.querySelector('button').focus();
 }
 
 /** Goes on while a finger is on it, one step after the answer to the one before */

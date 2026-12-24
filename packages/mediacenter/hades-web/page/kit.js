@@ -3,7 +3,7 @@
 //
 // The controls that the sections share. Each one is {node, set(...)}: what it shows is given to it with set(), and it
 // touches only what changes. What it does is given to it with run.
-import {el, set, fill, button, icon, sheet, shut, say, buzz, draw} from './dom.js';
+import {el, set, fill, hide, button, icon, sheet, shut, say, buzz, draw} from './dom.js';
 import {state} from './link.js';
 import {locale, t} from './text.js';
 
@@ -75,6 +75,16 @@ export function toggle({name, help = '', run, icon: drawn}) {
     set(b, {text: n});
     set(small, {text: h, hidden: !h});
   }};
+}
+
+/** A line that opens what is in it, in its place */
+export function opener(name, help, ...inside) {
+  const opens = el('div', {class: 'opens', hidden: true}, ...inside);
+  const line = row({name, help, 'aria-expanded': 'false', run: () => {
+    line.set({'aria-expanded': String(opens.hidden)});
+    hide(opens, !opens.hidden);
+  }});
+  return el('div', {class: 'opener'}, line.node, opens);
 }
 
 /** One of a few, in sight: options [[id, name]] */
@@ -206,6 +216,17 @@ export function sure(title, text, yes, run) {
     }}))]);
 }
 
+/** The same in a place of a panel, that stays where it is */
+export function question(place, text, yes, run) {
+  const close = () => fill(place, '', () => null);
+  fill(place, [text, yes], () => note(text, el('div', {class: 'acts'}, button({name: t('cancel'), class: 'btn', run: close}),
+    button({name: yes, class: 'btn on', run: () => {
+      close();
+      run();
+    }}))));
+  place.querySelector('button').focus();
+}
+
 /** A name, as somebody writes it; the most: as Kodi takes it */
 export function named(title, text, before, yes, run) {
   const input = el('input', {type: 'text', value: before, maxlength: 60, autocomplete: 'off', enterkeyhint: 'done', autofocus: true,
@@ -221,18 +242,20 @@ export function named(title, text, before, yes, run) {
   input.select();
 }
 
-/** A file of this phone; what the browser shows first is of accept, and what it is is looked at anyway */
-export async function pickFile(accept, most, take, large) {
-  const input = el('input', {type: 'file', accept, hidden: true});
+/** Files of this phone, for take([File]); what the browser shows first is of accept, and what they are is looked at anyway */
+export function pickFiles(accept, take, multiple = true) {
+  const input = el('input', {type: 'file', accept, multiple, hidden: true});
   input.addEventListener('change', () => {
     input.remove();
-    if (input.files[0])
-      readFile(input.files[0], most, take, large);
+    if (input.files.length)
+      take([...input.files]);
   });
   input.addEventListener('cancel', () => input.remove());
   document.body.append(input);
   input.click();
 }
+/** One, with what is in it */
+export const pickFile = (accept, most, take, large) => pickFiles(accept, ([file]) => readFile(file, most, take, large), false);
 /** \param large what to say of one that is too large, where there is more to say than that */
 export async function readFile(file, most, take, large = () => say(t('file.large', {most: size(most)}))) {
   if (file.size > most)
