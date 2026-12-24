@@ -650,7 +650,7 @@ MUTANTS = [
     m('library-same-slot', 'xbmc/video/windows/GUIWindowVideoBase.cpp',
       [('sameSlot && sameSlot->GetPath() == selectedPath',
         'sameSlot')],
-      {'libraryselection': 12}),
+      {'libraryselection': 14}),
     m('library-segment', 'xbmc/video/windows/GUIWindowVideoBase.cpp',
       [('(selected->GetStartOffset() == STARTOFFSET_RESUME ||\n             selected->GetEndOffset() <= selected->GetStartOffset())',
         'true')],
