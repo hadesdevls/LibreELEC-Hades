@@ -412,6 +412,21 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     languages = sorted(os.listdir(os.path.join(KIT, 'texts')))
     english = texts(KIT, 'en_gb')
+    # -- what the console writes where no picture can be drawn
+    told = {}
+    for lang in os.listdir(os.path.join(KIT, 'console')):
+        with open(os.path.join(KIT, 'console', lang), encoding='utf-8') as f:
+            told[lang] = {int(n): t for n, t in (line.rstrip('\n').split(' ', 1) for line in f)}
+    scripts = [os.path.join(TREE, 'packages/mediacenter/kodi/scripts', n) for n in ('kodi-display-notice', 'kodi-failed-notice')]
+    asked = {int(n) for p in scripts for n in re.findall(r'screen_say "\$\{told\}" (\d+)', open(p, encoding='utf-8').read())}
+    check('the console has what the scripts write on it, in English and the three Spanish',
+          len(asked) == 11 and all(asked <= set(told.get(x, {})) for x in ('en_gb', 'es_es', 'es_ar', 'es_mx')),
+          f'{sorted(asked)}, {sorted(told)}')
+    whole = {x for x in languages if asked <= set(texts(KIT, x)) and
+             not any(c.encode('cp437', 'ignore') == b'' for n in asked for c in texts(KIT, x)[n])}
+    check('the console writes a language that has it all and whose letters it has, and no other', set(told) == whole,
+          f'{sorted(set(told) ^ whole)}')
+    check('and says in it what the screens say', all(t == texts(KIT, x)[n] for x in told for n, t in told[x].items()), '')
 
     # -- the texts
     where = named()

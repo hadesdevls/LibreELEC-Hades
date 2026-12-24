@@ -13,7 +13,7 @@
 # (functions: packages/sysutils/busybox/scripts, which makes the lines of a screen; switch.sh: packages/sysutils/hades-diag/
 # scripts, the switch of the diagnostics.) What the screens say is asked of what they are drawn from, the lines that the
 # scripts hand to hades-picture; screens_test.py draws them.
-# With scripts that do nothing, 28 of its 40 checks fail. Exit 0 when every check passes, 1 when one fails, 2 when the test
+# With scripts that do nothing, 29 of its 41 checks fail. Exit 0 when every check passes, 1 when one fails, 2 when the test
 # could not run.
 set -u
 BBI=${1:-}; BP=${2:-}; DN=${3:-}; FN=${4:-}; FU=${5:-}; SW=${6:-}
@@ -66,11 +66,14 @@ chmod +x "$T/bb/hades-picture" "$T/bb/which-display" "$T/bb/mount" "$T/bb/system
 place() {
   sed -e "s#/sys/#$T/sys/#g" -e "s#/run/#$T/run/#g" -e "s#/dev/tty1#$T/tty1#g" -e "s#cat /dev/zero >/dev/fb0#echo zeroed >$T/fb0#" \
       -e "s#/flash/#$T/flash/#g" -e "s#^FLASH=/flash\$#FLASH=$T/flash#" -e "s#^RUNDIR=/run\$#RUNDIR=$T/run#" -e "s#/proc/uptime#$T/uptime#" \
-      -e "s#/usr/lib/libreelec/functions#$T/functions.sh#" -e "s#/usr/lib/kodi/kodi-which-display#$PWD/bb/which-display#" \
+      -e "s#/usr/lib/libreelec/functions#$T/functions.sh#" -e "s#/usr/share/hades-picture#$T/kit#" -e "s#/usr/lib/kodi/kodi-which-display#$PWD/bb/which-display#" \
       -e "s#/usr/lib/hades-diag/switch.sh#$T/switch.sh#" -e "s#/usr/lib/hades-diag/#$T/diag/#" -e "s#/proc/mounts#$T/mounts#" \
       -e "s#/storage/#$T/storage/#g" -e "s#/dev/\.#$T/dev/.#g" -e 's#^PATH=/usr/bin:/usr/sbin$#PATH=$PATH#' \
       -e "s#/etc/os-release#$T/etc/os-release#" -e "s#-ge 300 \]#-ge 3 ]#" "$1" > "$2"
 }
+# what the console writes in each language that has it all (make-kit.py); Czech is one that its font cannot write
+mkdir -p "$T/kit/console"; echo "https://example.org/help" > "$T/kit/help.address"
+for l in en_gb es_mx; do for n in 34755 34756 34757 34758 34759 34760 34761 34762 34807 34808 34809; do echo "$n $l says $n"; done > "$T/kit/console/$l"; done
 place "$BP" "$T/bp.sh"; place "$DN" "$T/dn.sh"; place "$FN" "$T/fn.sh"
 place "$FU" "$T/functions.sh"; place "$SW" "$T/switch.sh"
 ok=0; bad=0
@@ -147,10 +150,12 @@ check "notice: clear lets go of a picture held and makes the frame buffer black"
 system 3; echo "no a driver refused" > "$T/answer-show"; ARG= run dn
 check "notice: not on each display: into the frame buffer" "$(calls)/$([ -f "$T/run/kodi-display-notice.drawn" ] && echo drawn)" "show scene kodi|fb scene|/drawn"
 system 2; echo "no a driver refused" > "$T/answer-show"; echo "no no fb0" > "$T/answer-fb"; ARG= run dn
-text() { echo "$(grep -c "$1" "$T/tty1" 2>/dev/null)/$(grep -c "$2" "$T/tty1" 2>/dev/null)"; }
-check "notice: no picture at all: the text, in English" "$(text 'shows on one display' 'una sola pantalla')" "1/0"
+text() { sed 's/\x1b\[[?0-9]*[A-Za-z]//g' "$T/tty1" 2>/dev/null | sed -n 's/^    //p' | tr '\n' '|'; }
+check "notice: no picture at all: the text, in English" "$(text)" "en_gb says 34755|en_gb says 34756|"
 system 2; language es_mx; echo "no a driver refused" > "$T/answer-show"; echo "no no fb0" > "$T/answer-fb"; ARG= run dn
-check "notice: the text in Spanish where it was chosen" "$(text 'shows on one display' 'una sola pantalla')" "0/1"
+check "notice: the text in the language that was chosen" "$(text)" "es_mx says 34755|es_mx says 34756|"
+system 2; language cs_cz; echo "no a driver refused" > "$T/answer-show"; echo "no no fb0" > "$T/answer-fb"; ARG= run dn
+check "notice: the text in English for a language that the console cannot write" "$(text)" "en_gb says 34755|en_gb says 34756|"
 system 2; echo kms > "$T/run/kodi-failed-notice.shown"; ARG= run dn; ARG=clear run dn
 check "notice: the notice that Kodi could not start stays, also at clear" "$(calls)" ""
 
@@ -194,8 +199,8 @@ system 2; : > "$T/flash/DIAG-OFF.TXT"; mkdir -p "$T/storage/.cache"; : > "$T/sto
 check "switch: not on by itself where that cannot be noted" "$(sw on by-itself | tail -n 1)/$(diag)" "20/DIAG-OFF.TXT "
 system 2; echo "no a driver refused" > "$T/answer-show"; echo "no no fb0" > "$T/answer-fb"
 fstart 40; fstop 42 exit-code; fstart 44; fstop 46 exit-code; fstart 48; fstop 50 exit-code
-check "failed: no picture at all: the text, with the count" "$(grep -c 'it stopped 3 times in a row' "$T/tty1" 2>/dev/null)/$(cat "$T/run/kodi-failed-notice.shown" 2>/dev/null)" "1/text"
+check "failed: no picture at all: the text, with the count" "$(grep -c '^    Kodi (3): ' "$T/tty1" 2>/dev/null)/$(cat "$T/run/kodi-failed-notice.shown" 2>/dev/null)" "1/text"
 ARG=clear run dn
-check "failed: clear leaves the text of the notice" "$(grep -c 'it stopped 3 times' "$T/tty1" 2>/dev/null)" "1"
+check "failed: clear leaves the text of the notice" "$(grep -c '^    Kodi (3): ' "$T/tty1" 2>/dev/null)" "1"
 echo "picture-scripts: $ok checks passed, $bad failed"
 [ $bad = 0 ]
