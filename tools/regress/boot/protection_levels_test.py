@@ -702,7 +702,7 @@ MUTANTS = [
     ('H2', 'hades_update.py', "            return 'secureboot=no' not in f.read().split()\n    except (OSError, UnicodeDecodeError):\n        return True\n",
      "            return 'secureboot=no' not in f.read().split()\n    except (OSError, UnicodeDecodeError):\n        return False\n"),
     ('D1', 'defaults.py', "    'SEAL_REQUESTS': f'{DRIVE}/.hades-requests',\n", "    'SEAL_REQUESTS': '/storage/.hades-requests',\n"),
-    ('V1', '../../service.py', "    if is_clean():\n        return\n    propose_skin()\n", "    propose_skin()\n"),
+    ('V1', '../../service.py', "    if is_clean():\n        return\n    put_language()\n", "    put_language()\n"),
 ]
 if os.environ.get('PROTECTION_LEVELS_MUTANT') != '1' and (not fails or os.environ.get('PROTECTION_LEVELS_DRAFT') == '1'):
     for name, where, old, new in MUTANTS:
