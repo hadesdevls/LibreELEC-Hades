@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:31:27 +0000
+Subject: [PATCH] [Hades][Web] Let a phone change the order of what comes next
+
+A phone could take a title out of what comes next and play one of them, but not put them in another order.
+QUEUE_MOVE (215, for a phone that may use the remote) moves one of them after another one, or to the first
+place.
+
+The order says which titles they are, and not only their places. The list may have changed since the phone
+saw it, on the TV or from another phone, and what is in that place now may be another film. With the same
+film twice, it is the one nearest to where the phone saw it. If the title is not there any more, nothing
+moves and the phone is told so. If the one that it goes after has begun meanwhile, it goes first.
+
+What was played and what is being watched stay where they are. It is moved one place after another, as the
+list on the TV does it: to take a title out and put it in again would shuffle a list that is shuffled.
+NextUp.h has what is decided, apart from the player, so that it can be tried without it.
+---
+ xbmc/network/hadesweb/CMakeLists.txt |  1 +
+ xbmc/network/hadesweb/HadesWeb.cpp   |  2 +-
+ xbmc/network/hadesweb/NextUp.h       | 91 ++++++++++++++++++++++++++++
+ xbmc/network/hadesweb/Orders.h       |  5 ++
+ xbmc/network/hadesweb/WebLibrary.cpp | 38 ++++++++++++
+ 5 files changed, 136 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/network/hadesweb/NextUp.h
+
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index 2517c324a08050e2a544db686c1ff114e0c3c43e..0af7200adf1c838c959868842221fcce1c4b30ed 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -28,6 +28,7 @@ set(HEADERS Actions.h
+             History.h
+             InputLevel.h
+             Moments.h
++            NextUp.h
+             Noise.h
+             Orders.h
+             Parts.h
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index a4ae0437bc9d9d199d1b26a4c32fc2de9897f42b..ca7ddf6f997d60728ecdfa8d40c11abf56635ee6 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -686,7 +686,7 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+   { return op >= static_cast<int>(first) && op <= static_cast<int>(last); };
+   if (in(Op::AUDIO_TRACK, Op::RESTART))
+     return PARTS::Film(order, answer);
+-  if (in(Op::ROWS, Op::CARD_ART))
++  if (in(Op::ROWS, Op::CARD_ART) || order.op == Op::QUEUE_MOVE)
+     return PARTS::Library(order, answer);
+   if (in(Op::METERS, Op::PAST) || order.op == Op::PROFILE_PUT)
+     return PARTS::Picture(order, answer);
+diff --git a/xbmc/network/hadesweb/NextUp.h b/xbmc/network/hadesweb/NextUp.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..19c8c24e6f9fcc10876f9c35dc29b7fd474b79be
+--- /dev/null
++++ b/xbmc/network/hadesweb/NextUp.h
+@@ -0,0 +1,91 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <array>
++#include <charconv>
++#include <cstddef>
++#include <cstdlib>
++#include <optional>
++#include <span>
++#include <string_view>
++#include <system_error>
++#include <utility>
++
++//! Hades: what comes next, in the order that somebody gives it from a phone (WebLibrary.cpp)
++namespace HADESWEB
++{
++
++//! A title that was moved, as the phone saw the list. It says which ones they are, and not only where they were: the list
++//! may have changed since, on the TV or from another phone, and what is in that place now may be another one
++struct QueueMove
++{
++  int title{0}; //!< its number
++  int place{0}; //!< its place in what comes next, from 0
++  int after{0}; //!< the number of the one that it goes after; 0: it goes first
++  int afterPlace{0}; //!< ... and the place of that one
++};
++
++//! "title place after place"; none: it is not one
++inline std::optional<QueueMove> ParseQueueMove(std::string_view text)
++{
++  std::array<int, 4> all{};
++  const char* at = text.data();
++  const char* const end = at + text.size();
++  for (size_t i = 0; i < all.size(); ++i)
++  {
++    if (i && (at == end || *at++ != ' '))
++      return std::nullopt;
++    if (at == end || *at < '0' || *at > '9')
++      return std::nullopt;
++    const auto [next, wrong] = std::from_chars(at, end, all[i]);
++    if (wrong != std::errc())
++      return std::nullopt;
++    at = next;
++  }
++  const QueueMove move{all[0], all[1], all[2], all[3]};
++  // (the same film may be there twice, and one of them go after the other)
++  if (at != end || !move.title || (move.title == move.after && move.place == move.afterPlace))
++    return std::nullopt;
++  return move;
++}
++
++/*!
++ * \brief From where to where it goes, in what comes next now; none: it is not there any more, or the one that it goes
++ *        after is not
++ * \param next the numbers of what comes next
++ * \param watched the number of what is being watched, that is before all of them
++ */
++inline std::optional<std::pair<int, int>> PlacesOf(const QueueMove& move,
++                                                   std::span<const int> next,
++                                                   int watched)
++{
++  // (of the same film twice, the one nearest to where the phone saw it)
++  const auto find = [next](int title, int place, int but)
++  {
++    int found = -1;
++    for (int i = 0; i < static_cast<int>(next.size()); ++i)
++      if (next[i] == title && i != but &&
++          (found < 0 || std::abs(i - place) < std::abs(found - place)))
++        found = i;
++    return found;
++  };
++  const int from = find(move.title, move.place, -1);
++  if (from < 0)
++    return std::nullopt;
++  if (!move.after)
++    return std::pair(from, 0);
++  const int after = find(move.after, move.afterPlace, from);
++  if (after >= 0)
++    return std::pair(from, after < from ? after + 1 : after);
++  // (it began while the finger moved: what goes after it is the first)
++  return move.after == watched ? std::optional(std::pair(from, 0)) : std::nullopt;
++}
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index fd73fedd5b7d8f1335e269819a7e0c5ec492f82e..28fc140c7d47e55cecd1157069d2e9146b9b8166 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -198,6 +198,9 @@ enum class Op : uint8_t
+   HAND_CURVE = 212, //!< "draw" a curve in the film, "drag" it on; "keep.0", "keep.3", "name.3", "out.3"
+   HAND_LINES = 213, //!< the tone curve of the picture of now: "peak of another film;profile;profile"
+   TRY_MANY = 214, //!< "id=value;id=value...": several values at once, that are undone together
++
++  // what there is to watch, after Op::CARD_ART
++  QUEUE_MOVE = 215, //!< "title place after place": a title of what comes next goes after another one (NextUp.h)
+ };
+ 
+ enum class Arg : uint8_t
+@@ -377,6 +380,8 @@ inline constexpr std::array RULES{
+     Rule{Op::HAND_CURVE, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+     Rule{Op::HAND_LINES, Level::PICTURE, Arg::WORDS, Needs::NOTHING},
+     Rule{Op::TRY_MANY, Level::PICTURE, Arg::WORDS, Needs::NOTHING},
++
++    Rule{Op::QUEUE_MOVE, Level::REMOTE, Arg::WORDS, Needs::NOTHING},
+ };
+ 
+ // A permission that is left out would be 0, which every phone has: each order says one, and once
+diff --git a/xbmc/network/hadesweb/WebLibrary.cpp b/xbmc/network/hadesweb/WebLibrary.cpp
+index df7e35c8280f3fa88cf84107b2d2ca947b82c0d7..b7ea517eac1c2004629a8d7ffbde01f5ae4c9c16 100644
+--- a/xbmc/network/hadesweb/WebLibrary.cpp
++++ b/xbmc/network/hadesweb/WebLibrary.cpp
+@@ -9,6 +9,7 @@
+ #include "FileItem.h"
+ #include "FileItemList.h"
+ #include "GUIPassword.h"
++#include "NextUp.h"
+ #include "Parts.h"
+ #include "PlayListPlayer.h"
+ #include "ServiceBroker.h"
+@@ -539,6 +540,41 @@ int AtQueue(int number)
+       return i;
+   return -1;
+ }
++
++//! A title of what comes next goes after another one, or first. What is being watched is before them, and is not touched
++Result Move(const std::string& text)
++{
++  const auto move = ParseQueueMove(text);
++  if (!move)
++    return Result::NOT_THAT;
++  auto& queue = Queue();
++  const int first = NextAt();
++  // (one without a number was never told to a phone)
++  const auto number = [&queue](int i)
++  {
++    const auto it = g_numbers.find(NameOf(*queue[i]));
++    return it == g_numbers.end() ? 0 : it->second;
++  };
++  std::vector<int> next;
++  for (int i = first; i < queue.size(); ++i)
++    next.push_back(number(i));
++  const auto places = PlacesOf(*move, next, first ? number(first - 1) : 0);
++  if (!places)
++    return Result::NOTHING;
++  // One place after another, as the list on the TV does it, so that the others keep their order: to take it out and put
++  // it in again would shuffle a list that is shuffled. The windows are told once, with the last one
++  const int to = first + places->second;
++  for (int at = first + places->first; at != to;)
++  {
++    const int beside = at < to ? at + 1 : at - 1;
++    if (beside == to)
++      CServiceBroker::GetPlaylistPlayer().Swap(KODI::PLAYLIST::Id::TYPE_VIDEO, at, beside);
++    else
++      queue.Swap(at, beside);
++    at = beside;
++  }
++  return Result::DONE;
++}
+ } // namespace
+ 
+ std::string LabelOf(const CFileItem& item)
+@@ -617,6 +653,8 @@ void Library(const Order& order, const CAnswer& answer)
+         g_proposals.erase(it);
+       return answer(result);
+     }
++    case Op::QUEUE_MOVE:
++      return answer(Move(order.text));
+     default:
+       break;
+   }
