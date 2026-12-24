@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:22:15 +0000
+Subject: [PATCH] nvkms, nvidia-drm: NV_OUTPUT_LINK, the colorimetry, range and
+ signal
+
+NV_OUTPUT_LINK says how NVKMS drives a display now: the link, the rate of
+FRL and the pixel format. What the display is told of the colours was
+known to a client only as what it had asked for, and NVKMS decides part of
+it: the range of the output, the colorimetry of a YCbCr output that nobody
+named, and whether the HDR InfoFrame goes out.
+
+Bits 24-30, that were 0, tell it: the colorimetry that the AVI InfoFrame
+or the VSC SDP names, the range of the output, and the signal: SDR, HDR
+with a traditional gamma, PQ, HLG, HDR10+ or Dolby Vision, from the HDR and
+vendor InfoFrames that the head sends. Its other bits stay as they were.
+
+It is asked for as before, where a commit changes what it depends on, and
+now also where the vendor InfoFrame of Dolby Vision or the
+HDR10+ metadata comes or goes. Never for the scenes of HDR10+.
+---
+ kernel-open/common/inc/nvkms-kapi.h           |  3 +-
+ kernel-open/nvidia-drm/nvidia-drm-modeset.c   | 19 ++++-
+ src/nvidia-modeset/include/nvkms-hades.h      | 84 +++++++++++++++++++
+ src/nvidia-modeset/interface/nvkms-api.h      |  6 +-
+ .../kapi/interface/nvkms-kapi.h               |  3 +-
+ src/nvidia-modeset/src/nvkms-attributes.c     | 26 +++++-
+ src/nvidia-modeset/src/nvkms-hdmi.c           |  4 +-
+ 7 files changed, 137 insertions(+), 8 deletions(-)
+
+diff --git a/kernel-open/common/inc/nvkms-kapi.h b/kernel-open/common/inc/nvkms-kapi.h
+index 0b86e8e..fc3a61b 100644
+--- a/kernel-open/common/inc/nvkms-kapi.h
++++ b/kernel-open/common/inc/nvkms-kapi.h
+@@ -1843,7 +1843,8 @@ struct NvKmsKapiFunctionsTable {
+      * Hades: how NVKMS drives a display now
+      * (NV_KMS_DPY_ATTRIBUTE_HADES_OUTPUT_LINK): 0 where no head drives it;
+      * bits 0-7 1 TMDS, 2 TMDS scrambled, 3 HDMI FRL, 4 DisplayPort; bits 8-15
+-     * the FRL rate; bits 16-23 0 RGB, 1 YCbCr 4:4:4, 2 4:2:2, 3 4:2:0.
++     * the FRL rate; bits 16-23 0 RGB, 1 YCbCr 4:4:4, 2 4:2:2, 3 4:2:0; bits
++     * 24-30 the colorimetry, the range and the signal (nvkms-api.h).
+      *
+      * \return NV_TRUE on success, NV_FALSE on failure.
+      */
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-modeset.c b/kernel-open/nvidia-drm/nvidia-drm-modeset.c
+index 0d9f8d6..e9dd80a 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-modeset.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-modeset.c
+@@ -536,8 +536,25 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
+                     to_nv_crtc_state(head_crtc->state);
+                 struct nv_drm_encoder *nv_encoder =
+                     to_nv_encoder(connector_state->best_encoder);
++                const struct nv_drm_connector_state *nv_new =
++                    to_nv_drm_connector_state_const(connector_state);
++                const struct nv_drm_connector_state *nv_old =
++                    to_nv_drm_connector_state_const(
++                        drm_atomic_get_old_connector_state(state, connector));
+ 
+-                if (!nv_head_state->req_config.flags.activeChanged &&
++                /*
++                 * Hades: the vendor InfoFrame of Dolby Vision comes and goes
++                 * without any of those; the metadata of HDR10+ changes with
++                 * the frames, and only that it is there or not is asked for
++                 */
++                const bool vsif_changed =
++                    !nv_drm_blobs_equal(nv_old->hdmi_vsif_metadata,
++                                        nv_new->hdmi_vsif_metadata) ||
++                    (nv_old->hdr10plus_vsif != NULL) !=
++                        (nv_new->hdr10plus_vsif != NULL);
++
++                if (!vsif_changed &&
++                    !nv_head_state->req_config.flags.activeChanged &&
+                     !nv_head_state->req_config.flags.displaysChanged &&
+                     !nv_head_state->req_config.flags.modeChanged &&
+                     !nv_head_state->req_config.flags.colorimetryChanged &&
+diff --git a/src/nvidia-modeset/include/nvkms-hades.h b/src/nvidia-modeset/include/nvkms-hades.h
+index b3a5b33..97523fa 100644
+--- a/src/nvidia-modeset/include/nvkms-hades.h
++++ b/src/nvidia-modeset/include/nvkms-hades.h
+@@ -30,6 +30,7 @@
+ #define __NVKMS_HADES_H__
+ 
+ #include "nvtypes.h"
++#include "nvkms-api-types.h"
+ 
+ /*
+  * Whether a vendor-specific InfoFrame that a client gives (HDMI VSIF
+@@ -1741,4 +1742,87 @@ static inline NvBool nvHadesAviUnderscanned(NvBool dolbyVision, NvBool always)
+     return dolbyVision || always;
+ }
+ 
++/*
++ * Hades: whether a client's VSIF is that of Dolby Vision Low-Latency: the
++ * Dolby one with the Dolby Vision signal and low_latency set (PB4 bits 1 and
++ * 0); see HdmiDolbyLowLatencyAvi().
++ */
++static inline NvBool nvHadesIsDolbyLowLatencyVsif(const NvU8 *payload,
++                                                  NvU32 size)
++{
++    return (size == 27) && nvHadesIsDolbyVsif(payload, size) &&
++           ((payload[3] & 0x3) == 0x3);
++}
++
++/*
++ * Hades: the colour part of NV_KMS_DPY_ATTRIBUTE_HADES_OUTPUT_LINK
++ * (nvkms-api.h), bits 24-30: what the head sends to the display and what its
++ * packets say of it, from the state that they are made of.
++ *
++ *  - Colorimetry, as the AVI InfoFrame and the VSC SDP have it
++ *    (CalculateVideoInfoFrameColorFormat(), GetVscSdpColorimetry()): RGB
++ *    names BT.2020 alone; YCbCr always names one, by the timings where the
++ *    client asked for none; and Dolby Vision Low-Latency BT.2020.
++ *  - The signal, in the order in which the display takes it: Dolby Vision
++ *    wins over the HDR InfoFrame, HDR10+ is PQ with its dynamic metadata, and
++ *    without an HDR InfoFrame that is sent (hdrInfoFrame) it is SDR.
++ */
++#define NV_HADES_OUTPUT_COLORIMETRY_SHIFT  24
++#define NV_HADES_OUTPUT_COLORIMETRY_NONE   1 /* sent, but not named: the display's default */
++#define NV_HADES_OUTPUT_COLORIMETRY_BT601  2
++#define NV_HADES_OUTPUT_COLORIMETRY_BT709  3
++#define NV_HADES_OUTPUT_COLORIMETRY_BT2020 4
++
++#define NV_HADES_OUTPUT_LIMITED            (1u << 27)
++
++#define NV_HADES_OUTPUT_SIGNAL_SHIFT       28
++#define NV_HADES_OUTPUT_SIGNAL_SDR         1
++#define NV_HADES_OUTPUT_SIGNAL_HDR_GAMMA   2
++#define NV_HADES_OUTPUT_SIGNAL_PQ          3
++#define NV_HADES_OUTPUT_SIGNAL_HLG         4
++#define NV_HADES_OUTPUT_SIGNAL_HDR10PLUS   5
++#define NV_HADES_OUTPUT_SIGNAL_DV          6
++
++static inline NvU32 nvHadesOutputColour(NvBool rgb,
++                                        enum NvKmsOutputColorimetry colorimetry,
++                                        NvBool hdTimings,
++                                        NvBool limited,
++                                        NvBool hdrInfoFrame,
++                                        enum NvKmsInfoFrameEOTF eotf,
++                                        NvBool hdr10Plus,
++                                        NvBool dolbyVision,
++                                        NvBool dolbyLowLatency)
++{
++    NvU32 named, signal;
++
++    if (dolbyLowLatency || (colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100)) {
++        named = NV_HADES_OUTPUT_COLORIMETRY_BT2020;
++    } else if (rgb) {
++        named = NV_HADES_OUTPUT_COLORIMETRY_NONE;
++    } else if (colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT601) {
++        named = NV_HADES_OUTPUT_COLORIMETRY_BT601;
++    } else if ((colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT709) || hdTimings) {
++        named = NV_HADES_OUTPUT_COLORIMETRY_BT709;
++    } else {
++        named = NV_HADES_OUTPUT_COLORIMETRY_BT601;
++    }
++
++    if (dolbyVision) {
++        signal = NV_HADES_OUTPUT_SIGNAL_DV;
++    } else if (!hdrInfoFrame || (eotf == NVKMS_INFOFRAME_EOTF_SDR_GAMMA)) {
++        signal = NV_HADES_OUTPUT_SIGNAL_SDR;
++    } else if (eotf == NVKMS_INFOFRAME_EOTF_HLG) {
++        signal = NV_HADES_OUTPUT_SIGNAL_HLG;
++    } else if (eotf == NVKMS_INFOFRAME_EOTF_HDR_GAMMA) {
++        signal = NV_HADES_OUTPUT_SIGNAL_HDR_GAMMA;
++    } else {
++        signal = hdr10Plus ? NV_HADES_OUTPUT_SIGNAL_HDR10PLUS :
++                             NV_HADES_OUTPUT_SIGNAL_PQ;
++    }
++
++    return (named << NV_HADES_OUTPUT_COLORIMETRY_SHIFT) |
++           (limited ? NV_HADES_OUTPUT_LIMITED : 0) |
++           (signal << NV_HADES_OUTPUT_SIGNAL_SHIFT);
++}
++
+ #endif /* __NVKMS_HADES_H__ */
+diff --git a/src/nvidia-modeset/interface/nvkms-api.h b/src/nvidia-modeset/interface/nvkms-api.h
+index 8024a7a..6c94de8 100644
+--- a/src/nvidia-modeset/interface/nvkms-api.h
++++ b/src/nvidia-modeset/interface/nvkms-api.h
+@@ -2863,7 +2863,11 @@ enum NvKmsDpyAttribute {
+      * drives it. Bits 0-7: 1 TMDS not scrambled, 2 TMDS scrambled (a TMDS
+      * character rate above 340 MHz), 3 HDMI FRL, 4 DisplayPort; bits 8-15: the
+      * HDMI_FRL_DATA_RATE of FRL (1..6), 0 otherwise; bits 16-23: the pixel
+-     * format, 0 RGB, 1 YCbCr 4:4:4, 2 YCbCr 4:2:2, 3 YCbCr 4:2:0. Read-only.
++     * format, 0 RGB, 1 YCbCr 4:4:4, 2 YCbCr 4:2:2, 3 YCbCr 4:2:0; bits 24-26:
++     * the colorimetry that its packets name, 1 none, 2 BT.601, 3 BT.709, 4
++     * BT.2020; bit 27: limited range; bits 28-30: the signal, 1 SDR, 2 HDR
++     * with a traditional gamma, 3 PQ, 4 HLG, 5 HDR10+, 6 Dolby Vision
++     * (nvHadesOutputColour(), nvkms-hades.h). Read-only.
+      */
+     NV_KMS_DPY_ATTRIBUTE_HADES_OUTPUT_LINK,
+ 
+diff --git a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+index 0b86e8e..fc3a61b 100644
+--- a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
++++ b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+@@ -1843,7 +1843,8 @@ struct NvKmsKapiFunctionsTable {
+      * Hades: how NVKMS drives a display now
+      * (NV_KMS_DPY_ATTRIBUTE_HADES_OUTPUT_LINK): 0 where no head drives it;
+      * bits 0-7 1 TMDS, 2 TMDS scrambled, 3 HDMI FRL, 4 DisplayPort; bits 8-15
+-     * the FRL rate; bits 16-23 0 RGB, 1 YCbCr 4:4:4, 2 4:2:2, 3 4:2:0.
++     * the FRL rate; bits 16-23 0 RGB, 1 YCbCr 4:4:4, 2 4:2:2, 3 4:2:0; bits
++     * 24-30 the colorimetry, the range and the signal (nvkms-api.h).
+      *
+      * \return NV_TRUE on success, NV_FALSE on failure.
+      */
+diff --git a/src/nvidia-modeset/src/nvkms-attributes.c b/src/nvidia-modeset/src/nvkms-attributes.c
+index b38ee87..9765ab6 100644
+--- a/src/nvidia-modeset/src/nvkms-attributes.c
++++ b/src/nvidia-modeset/src/nvkms-attributes.c
+@@ -24,6 +24,7 @@
+ #include "nvkms-evo.h"
+ #include "nvkms-types.h"
+ #include "nvkms-attributes.h"
++#include "nvkms-hades.h"
+ #include "nvkms-dpy.h"
+ #include "nvkms-framelock.h"
+ #include "nvkms-vrr.h"
+@@ -1195,6 +1196,7 @@ static NvBool GetHadesOutputLink(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
+     const NVDispHeadStateEvoRec *pHeadState;
+     const NVHwModeTimingsEvo *pTimings;
+     NvU32 head, kind, rate = 0, format, bpc;
++    NvBool dolby, lowLatency, hdr10Plus;
+ 
+     *pValue = 0;
+     if (apiHead == NV_INVALID_HEAD) {
+@@ -1242,7 +1244,29 @@ static NvBool GetHadesOutputLink(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
+     default:
+         return TRUE;
+     }
+-    *pValue = (NvS64)(kind | (rate << 8) | (format << 16));
++
++    /* The client's vendor InfoFrame: Dolby Vision goes out over HDMI alone */
++    dolby = (kind != 4) &&
++            nvHadesIsDolbyVisionVsif(pHeadState->hdmiVsifMetadata.payload,
++                                     pHeadState->hdmiVsifMetadata.payloadSize);
++    lowLatency = dolby && (format == 0) &&
++                 (bpc == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8) &&
++                 nvHadesIsDolbyLowLatencyVsif(pHeadState->hdmiVsifMetadata.payload,
++                                              pHeadState->hdmiVsifMetadata.payloadSize);
++    hdr10Plus = nvHadesIsHdr10PlusVsif(pHeadState->hdmiVsifMetadata.payload,
++                                       pHeadState->hdmiVsifMetadata.payloadSize);
++
++    *pValue = (NvS64)(kind | (rate << 8) | (format << 16) |
++                      nvHadesOutputColour(
++                          format == 0,
++                          pApiHeadState->attributes.color.colorimetry,
++                          pApiHeadState->infoFrame.hdTimings,
++                          pApiHeadState->attributes.color.range ==
++                              NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED,
++                          pHeadState->hdrInfoFrame.state ==
++                              NVKMS_HDR_INFOFRAME_STATE_ENABLED,
++                          pHeadState->hdrInfoFrame.eotf,
++                          hdr10Plus, dolby, lowLatency));
+     return TRUE;
+ }
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-hdmi.c b/src/nvidia-modeset/src/nvkms-hdmi.c
+index d63a67b..f5f0649 100644
+--- a/src/nvidia-modeset/src/nvkms-hdmi.c
++++ b/src/nvidia-modeset/src/nvkms-hdmi.c
+@@ -533,9 +533,7 @@ static void UpdateInfoFrameFlipStatePost(NvEvoInfoFrameTransmitControl *currentT
+  */
+ static NvBool HdmiIsDolbyLowLatencyVsif(const struct NvKmsHdmiVsifMetadata *pVsif)
+ {
+-    return (pVsif->payloadSize == 27) && (pVsif->payload[0] == 0x46) &&
+-           (pVsif->payload[1] == 0xd0) && (pVsif->payload[2] == 0x00) &&
+-           ((pVsif->payload[3] & 0x3) == 0x3);
++    return nvHadesIsDolbyLowLatencyVsif(pVsif->payload, pVsif->payloadSize);
+ }
+ 
+ static NvBool HdmiDolbyLowLatencyAvi(const struct NvKmsHdmiVsifMetadata *pVsif,
