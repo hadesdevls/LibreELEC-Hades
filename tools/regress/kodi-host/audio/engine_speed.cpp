@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <optional>
 #include <vector>
 
 extern "C"
@@ -36,12 +37,20 @@ public:
   double GetClock() override
   {
     std::lock_guard<std::mutex> l(m_lock);
+    if (m_readAt)
+      return *m_readAt += 0.001;
     return Value(NowMs());
   }
   double GetClockSpeed() override
   {
     std::lock_guard<std::mutex> l(m_lock);
     return m_speed;
+  }
+  // it still runs, and each reading comes right after the one before it: a microsecond on
+  void ReadAtOnce()
+  {
+    std::lock_guard<std::mutex> l(m_lock);
+    m_readAt = Value(NowMs());
   }
   void Start(double value)
   {
@@ -93,6 +102,7 @@ private:
   std::vector<Segment> m_segments;
   double m_speed{1.0};
   bool m_running{false};
+  std::optional<double> m_readAt;
 };
 
 // What the frames hold
@@ -648,3 +658,23 @@ TEST_F(EngineSpeed, FastForwardKeepsNothing)
   EXPECT_EQ(0u, Logged("are kept for the resume"));
   EXPECT_EQ(1u, Logged("is paused as before"));
 }
+// The same where the engine has just read the clock as it hears of the pause: at 4 times it has not
+// run a millisecond more than time yet, and it was taken for the clock of a picture that had stopped
+// (1 run of 18 of the test above, on a loaded host: 420 ms of sound were kept). Rewinding too.
+struct NotAPause : EngineSpeed, testing::WithParamInterface<double>
+{
+};
+TEST_P(NotAPause, KeepsNothingRightAfterAReading)
+{
+  Make(1.0);
+  Start();
+  std::this_thread::sleep_for(1000ms);
+  m_clock->SetSpeed(GetParam());
+  m_clock->ReadAtOnce();
+  std::this_thread::sleep_for(60ms);
+  m_stream->Pause();
+  std::this_thread::sleep_for(300ms);
+  EXPECT_EQ(0u, Logged("are kept for the resume"));
+  EXPECT_EQ(1u, Logged("is paused as before"));
+}
+INSTANTIATE_TEST_SUITE_P(Speeds, NotAPause, testing::Values(4.0, 2.0, -4.0));
