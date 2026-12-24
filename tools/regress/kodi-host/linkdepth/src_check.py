@@ -326,5 +326,28 @@ check('SETTING_VIDEOSCREEN_HADESPASSIVEDEEP = "videoscreen.hadespassivedeep";' i
       "<level>3</level>" in pd.group(1) and "<default>false</default>" in pd.group(1) and
       'name="supportspassivedeep"' in pd.group(1),
       "S4 ... which is Expert, off by default, and shown where an amdgpu DisplayPort output is")
+# S5 (3.0) the depth that amdgpu, i915 and xe say they send (LinkBpc.h): the page says it where it is known, before the
+# limit, and what the kernel said of HDR with its format after it; it is asked with every publication of what goes out,
+# so that the summary has it too, and the file is read by the reader's task alone, on a thread of the job manager.
+ob = nocomm(body(gles, "unsigned int CWinSystemGbmGLESContext::OutputBpcSaid("))
+pi = nocomm(body(gles, "void CWinSystemGbmGLESContext::PublishPlayerInfo("))
+pd2 = nocomm(body(gles, "void CWinSystemGbmGLESContext::PublishDVInfo("))
+check(before(pi, 'm_playerInfoDriver == "nvidia-drm"', "OutputBpcSaid(publishing.values)", 'depthkind"] = "reported"',
+             'depthkind"] = "upto"', 'depthkind"] = "link"', 'depthkind"] = "dv"') and
+      re.search(r'else if \(const unsigned int said = OutputBpcSaid\(publishing\.values\)\)\s*\{\s*'
+                r'info\["hades\.out\.depthkind"\] = "reported";\s*info\["hades\.out\.depth"\] = std::to_string\(said\);\s*\}'
+                r'\s*else if \(bpc\)', pi) is not None,
+      "S5 the page says the depth that the driver says before the limit")
+check(before(pd2, "PublishDisplayDeclares();", "OutputBpcSaid(false);", "PublishPlaybackSummary("),
+      "S5 ... it is asked with every publication, before the summary")
+check("GetJobManager()->Submit(" in ob and "LB::Read(" not in ob and gles.count("LINK_BPC::Read(") == 0 and
+      gles.count("_current_bpc") == 0,
+      "S5 ... and read only by the reader, on a thread of the job manager")
+check(before(ob, "!drm->SelectedModeOnOutput()", "return 0;", "GetPropertyValue(name)"),
+      "S5 ... not while a mode waits for its commit")
+check(all(x in ob for x in ("mode->clock", "mode->htotal", "mode->vtotal", 'value("max bpc")',
+                            'value("HDR_OUTPUT_METADATA") != 0', 'value("Colorspace")',
+                            'value("color format")', "m_displayDeclaresGen", "HoldsOutput()")),
+      "S5 ... for the output as it is: its display, mode, limit, HDR, colour and transport")
 print("%s: %d failed" % ("SRC-CHECK PASSED" if not failures else "SRC-CHECK FAILED", failures))
 sys.exit(1 if failures else 0)

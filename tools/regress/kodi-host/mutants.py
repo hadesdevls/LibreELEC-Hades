@@ -1539,6 +1539,26 @@ MUTANTS = [
         '  if (CServiceBroker::GetWinSystem()->UseLimitedColor())\n    col[0] = (235 - 16) * col[0] / 255 + 16;\n'
         '  for (int i = 0; i < 4; i++)\n')], {'limited_range_src': 1}),
     # ---- the depth of the link (LinkDepth.h)
+    # (3.0) the depth that amdgpu, i915 and xe say they send (LinkBpc.h, linkdepth/linkbpc_test.cpp)
+    m('linkbpc-xe-of-its-own', G + 'LinkBpc.h', [('driver == "i915" || driver == "xe" ? "i915_current_bpc"',
+                                                  'driver == "i915" ? "i915_current_bpc"')], {'linkbpc': 1}),
+    m('linkbpc-any-number', G + 'LinkBpc.h', [('  return bpc == 6 || bpc == 8 || bpc == 10 || bpc == 12 || bpc == 16 ? bpc : 0;',
+                                               '  return bpc;')], {'linkbpc': 2}),
+    m('linkbpc-of-the-output-before', G + 'LinkBpc.h', [('      m_state->read = false;\n      m_state->bpc = 0;\n',
+                                                         '      m_state->read = false;\n')], {'linkbpc': 4}),
+    m('linkbpc-overtaken-reading-kept', G + 'LinkBpc.h', [('          if (change != state->change)\n            return;\n', '')],
+      {'linkbpc': 1}),
+    m('linkbpc-read-by-the-asker', G + 'LinkBpc.h', [('    const unsigned int bpc = m_state->bpc;\n',
+                                                      '    m_state->read = true;\n    m_state->bpc = Read(file);\n'
+                                                      '    const unsigned int bpc = m_state->bpc;\n')], {'linkbpc': '-'}),
+    m('linkbpc-read-for-ever', G + 'LinkBpc.h', [('(m_state->read && !again)', '(m_state->read && m_state->bpc && !again)')],
+      {'linkbpc': 2}),
+    m('linkbpc-limit-first', EGLES, [('      else if (const unsigned int said = OutputBpcSaid(publishing.values))\n',
+                                      '      else if (const unsigned int said = bpc ? 0u : OutputBpcSaid(publishing.values))\n')],
+      {'src_check': 1}),
+    m('linkbpc-of-a-mode-that-waits', EGLES, [('  if (!connector || !crtc || !mode || !drm->SelectedModeOnOutput())\n    return 0;\n  const std::string driver',
+                                               '  if (!connector || !crtc || !mode)\n    return 0;\n  const std::string driver')], {'src_check': 1}),
+    m('linkbpc-not-for-the-summary', EGLES, [('  OutputBpcSaid(false);\n', '')], {'src_check': 1}),
     m('linkdepth-sdr-at-maximum', L, [('return out.sdrAt8 ? 8 : out.maximum;', 'return out.maximum;')], {'linkdepth': 997}),
     m('linkdepth-sdr-at-8-everywhere', L, [('return out.sdrAt8 ? 8 : out.maximum;', 'return 8;')], {'linkdepth': 660}),
     m('linkdepth-hdr-setting-ignored', L, [('return hdrSetting == 8 ? 8 : out.maximum;', 'return out.maximum;')], {'linkdepth': 222}),
