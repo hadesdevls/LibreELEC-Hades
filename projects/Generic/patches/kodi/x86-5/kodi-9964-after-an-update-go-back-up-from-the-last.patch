@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:41:16 +0000
+Subject: [PATCH] [Hades][GBM] After an update, go back up from the last
+ build's levels
+
+After an update the first Dolby Vision video starts at the fidelity
+step-down levels that the last build, or another driver, found with the
+same GPU. What the levels took there was taken too, and it says whether
+the level above would fit: a GPU that went down with the shaders of one
+build stayed there with the lighter ones of the next, held by times that
+were not those of this build any more.
+
+Only the levels are taken now, as the place to start from. The level above
+has then no time here, and it is measured once, as soon as the level in use
+leaves the room to spare that going up asks for; if it does not keep up,
+the format comes back down with what both take, as after any trial. What
+the same build and driver found is taken with its times, as before.
+
+With the times of a Low-Latency picture with an enhancement layer (FEL) on
+the integrated GPU of a Ryzen 9 7950X3D (through Mesa's d3d12, which has no
+quad operations: derivatives in their place), with the shaders of before
+and with those of now: a GPU 2.9 to 3.1 times slower than that one goes
+back to the faithful picture and one 3.3 to 3.5 times slower to level 2,
+where both stayed at level 3. No frame is late for it, but for up to 54 of
+a single trial on one 3.6 to 3.9 times slower. Simulated: not seen on such
+a GPU.
+
+Fixes: 3fa353e2fb82 ("[Hades][GBM] After an update, Dolby Vision keeps the last build's data")
+---
+ xbmc/windowing/gbm/DVStepDown.h               | 25 +++++++++++++++----
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 15 ++++++++---
+ 2 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/DVStepDown.h b/xbmc/windowing/gbm/DVStepDown.h
+index fa2f6071b105ebd9536e284d82996fa0ba9c6bdc..8abc7f4a5d7dff51a9326920c34cf9191832c0fb 100644
+--- a/xbmc/windowing/gbm/DVStepDown.h
++++ b/xbmc/windowing/gbm/DVStepDown.h
+@@ -104,7 +104,11 @@ namespace GBM
+  * What is known stays from one video to the next, and Known() and Recall() keep it from one
+  * session to the next for the same GPU, driver and build, as the ways of drawing are kept: the
+  * frames of a format that a GPU cannot draw faithfully in time are drawn at the level found before
+- * from the first one.
++ * from the first one. Hades (3.0): of what another driver or build found with that GPU only the
++ * level is taken, as the place to start from: what the levels took there says nothing of what they
++ * take here. The level above it is then measured once, as soon as the level in use fits with room
++ * to spare; without that, a GPU that went down with the shaders of one build stayed there with the
++ * lighter ones of the next, held by what the level above had taken for this one before.
+  *
+  * This class only decides. The window system draws each frame at the level of Draw(), tells it the
+  * GPU times and the presentations, and logs what changes.
+@@ -133,6 +137,9 @@ public:
+     NO_GAIN, //!< no level keeps up, and this one is the fastest that was measured
+     NOTHING_KEEPS_UP, //!< ... and it is the level in use already (the level does not change)
+     FITS, //!< what the level above would take now fits with room to spare: a level up
++    //! Hades (3.0): the level in use, found by another driver or build, fits with room to spare, and
++    //! the level above has not been measured with these: a level up, to measure it
++    UNTRIED,
+     //! the levels that change anything are others: the level found for that ladder (the faithful
+     //! picture where none was)
+     LADDER,
+@@ -441,8 +448,10 @@ public:
+    * For a new session, before its first frame: it takes the place of what this one knew. The
+    * formats taken are drawn at their level from their first frame (if the renderer gives them the
+    * same ladder), and count as formats that have been away and that last went down long ago.
++   * \param elsewhere Hades (3.0): another driver or build found it, whose times are not those of
++   *        this one: the levels are taken, and not what they took
+    */
+-  bool Recall(const std::string& text)
++  bool Recall(const std::string& text, bool elsewhere = false)
+   {
+     std::array<Format, FORMATS> formats{};
+     size_t count = 0;
+@@ -467,6 +476,8 @@ public:
+             (!In(static_cast<unsigned int>(ladder), static_cast<int>(n)) && ms[n] != 0))
+           return false;
+       }
++      if (elsewhere)
++        ms.fill(0);
+       // (Hades: a format can be there once for each ladder)
+       for (size_t n = 0; n < count; ++n)
+       {
+@@ -853,14 +864,18 @@ private:
+     const int above = Above(f.ladder, f.level);
+     if (above < 0 || f.sinceDown < f.releaseWait)
+       return step;
+-    // Up: what the level above would take now, by what it took for what this one took
++    // Up: what the level above would take now, by what it took for what this one took. Hades (3.0):
++    // where that was never measured here (the level is another build's: Recall()), it is measured
++    // once this level itself leaves that room; if it does not keep up, the format comes back down
++    // with what the two take here
+     const double estimate = Now(f)[static_cast<size_t>(above)];
+-    if (estimate > 0 && estimate <= Release(w.pace) * w.periodMs)
++    const bool untried = !(estimate > 0);
++    if ((untried ? average : estimate) <= Release(w.pace) * w.periodMs)
+     {
+       step.estimateMs = estimate;
+       f.exhausted = false;
+       f.upToKeep = true;
+-      return Change(f, above, Why::FITS, step);
++      return Change(f, above, untried ? Why::UNTRIED : Why::FITS, step);
+     }
+     return step;
+   }
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 4fadd0d2f1ce7b837df372ea58d7e8f610ddab3a..6b8a1d27a3c11d1408f04de34c61e585800c7491 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -16581,6 +16581,12 @@ void CWinSystemGbmGLESContext::DVStepReport(const CDVStepDown::Step& step,
+                                 "refresh with room to spare ({})",
+                                 step.to, step.estimateMs, step.periodMs, window);
+       break;
++    case Why::UNTRIED:
++      why =
++          StringUtils::Format("level {} was found with another driver or build and leaves room to "
++                              "spare here, and level {} has not been measured with these ({})",
++                              step.from, step.to, window);
++      break;
+     default:
+       why = "the levels that change anything for these frames are others now (another "
+             "transport or another renderer): they go on at what was found for those levels (the "
+@@ -16754,9 +16760,11 @@ void CWinSystemGbmGLESContext::DVPathRecall()
+   // same way in a setting of their own
+   // (what this GPU, driver and build found; else what the last driver or build found with this GPU: the place to
+   // start from, measured again as anything found is, CDVPathMemory::Prior())
+-  const auto recall = [this](const std::string& all, std::array<std::string, 2>& texts)
++  bool elsewhere = false; // (the last one that was read: another driver or build found it)
++  const auto recall = [this, &elsewhere](const std::string& all, std::array<std::string, 2>& texts)
+   {
+-    if (CDVPathMemory::Get(all, m_dvPathKey, texts[0], texts[1]))
++    elsewhere = !CDVPathMemory::Get(all, m_dvPathKey, texts[0], texts[1]);
++    if (!elsewhere)
+       return "an earlier session found with this GPU, driver and build";
+     if (CDVPathMemory::Prior(all, m_dvPathGpu, texts[0], texts[1]))
+       return "the last session of another driver or build found with this GPU";
+@@ -16771,7 +16779,8 @@ void CWinSystemGbmGLESContext::DVPathRecall()
+   {
+     for (size_t layered = 0; layered < steps.size(); ++layered)
+     {
+-      if (m_dvStep.Kept()[layered].Recall(steps[layered]))
++      // (of another driver or build the levels, and not what they took there)
++      if (m_dvStep.Kept()[layered].Recall(steps[layered], elsewhere))
+         CLog::Log(LOGINFO,
+                   "DVBridge: frames {} an enhancement layer start at the fidelity step-down levels "
+                   "that {} for their formats ({})",
