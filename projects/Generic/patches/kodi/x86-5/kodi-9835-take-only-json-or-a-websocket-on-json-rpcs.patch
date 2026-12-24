@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:48:49 +0000
+Subject: [PATCH] [Hades][Network] Take only JSON or a WebSocket on JSON-RPC's
+ port
+
+What a connection is for is decided by the first that comes of it, in as
+many pieces as it comes: "{" or "[", after spaces or the mark of UTF-8,
+is JSON, and stays so. A letter begins a request of HTTP, which is
+gathered up to its empty line, 16 KB at most, and has to be the
+handshake of a WebSocket. Anything else gets its answer and the
+connection is closed; nothing that comes after it is read.
+
+Clients of plain JSON and of WebSockets see no change, nor does one that
+says nothing and listens to the notifications.
+---
+ xbmc/network/TCPServer.cpp | 102 +++++++++++++++++++++++++++++--------
+ xbmc/network/TCPServer.h   |   7 +++
+ 2 files changed, 89 insertions(+), 20 deletions(-)
+
+diff --git a/xbmc/network/TCPServer.cpp b/xbmc/network/TCPServer.cpp
+index 61158ca5f1c0dd897d477105989442d32a26d444..e624e3858d2e56ca6d80b19276f91686d7f8c45d 100644
+--- a/xbmc/network/TCPServer.cpp
++++ b/xbmc/network/TCPServer.cpp
+@@ -25,6 +25,7 @@
+ #include <mutex>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string_view>
+ #include <thread>
+ #include <utility>
+ 
+@@ -77,6 +78,38 @@ constexpr size_t maxRequestBufferLength = 4 * 1024 * 1024;
+ // Output queued for a peer that has stopped reading, beyond which it is dropped
+ constexpr size_t maxQueuedOutput = 16 * 1024 * 1024;
+ 
++// Hades: the head of the request for a WebSocket, with what a browser puts in it
++constexpr size_t maxHead = 16 * 1024;
++
++enum class Opening
++{
++  NOTHING_YET,
++  JSON,
++  HTTP,
++  OTHER,
++};
++
++/*!
++ * \brief Hades: what a connection begins with, and where that is.
++ *
++ * A browser can be made to send anything that is not JSON here: a request of HTTP with JSON in its body, or the first
++ * message of TLS, with what a page chose inside. So JSON is only what is JSON from the first letter on.
++ */
++Opening OpeningOf(std::string_view first, size_t& at)
++{
++  constexpr std::string_view BOM = "\xEF\xBB\xBF";
++  at = first.starts_with(BOM) ? BOM.size() : 0;
++  if (!at && BOM.starts_with(first))
++    return Opening::NOTHING_YET;
++  at = first.find_first_not_of(std::string_view(" \t\r\n\0", 5), at);
++  if (at == std::string_view::npos)
++    return Opening::NOTHING_YET;
++  const char c = first[at];
++  if (c == '{' || c == '[')
++    return Opening::JSON;
++  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ? Opening::HTTP : Opening::OTHER;
++}
++
+ // The server the calling thread runs requests for, if it is a request worker
+ thread_local const CTCPServer* currentWorkerOf = nullptr;
+ 
+@@ -308,27 +341,10 @@ void CTCPServer::Process()
+           bool close = false;
+           if (nread > 0)
+           {
+-            std::string response;
+-            if (m_connections[i]->IsNew())
+-            {
+-              CWebSocket *websocket = CWebSocketManager::Handle(buffer, nread, response);
+-
+-              if (!response.empty())
+-                m_connections[i]->Send(response.c_str(), response.size());
+-
+-              if (websocket != NULL)
+-              {
+-                // Replace the CTCPClient with a CWebSocketClient
+-                auto upgraded = std::make_shared<CWebSocketClient>(websocket, *(m_connections[i]));
+-                m_connections[i]->HandOver(*upgraded);
+-                m_connections[i] = std::move(upgraded);
+-              }
+-            }
+-
+-            if (response.empty())
+-            {
++            if (!m_connections[i]->m_opened)
++              Open(m_connections[i], buffer, nread);
++            else
+               m_connections[i]->Enqueue(m_connections[i], this, buffer, nread);
+-            }
+           }
+           else if (nread == 0)
+           {
+@@ -410,6 +426,52 @@ void CTCPServer::Process()
+   Deinitialize();
+ }
+ 
++void CTCPServer::Open(std::shared_ptr<CTCPClient>& client, const char* buffer, int length)
++{
++  client->m_first.append(buffer, length);
++  size_t at = 0;
++  const Opening opening = OpeningOf(client->m_first, at);
++  if (opening == Opening::JSON)
++  {
++    const std::string first = std::exchange(client->m_first, {});
++    client->m_opened = true;
++    client->Enqueue(client, this, first.data(), static_cast<int>(first.size()));
++    return;
++  }
++
++  std::string response;
++  const size_t end = opening == Opening::HTTP ? client->m_first.find("\r\n\r\n", at) : std::string::npos;
++  if (end != std::string::npos)
++  {
++    const std::string first = std::exchange(client->m_first, {});
++    CWebSocket* websocket = CWebSocketManager::Handle(first.data() + at, end + 4 - at, response);
++    if (websocket && !response.empty())
++    {
++      client->Send(response.c_str(), response.size());
++      // Replace the CTCPClient with a CWebSocketClient
++      auto upgraded = std::make_shared<CWebSocketClient>(websocket, *client);
++      client->HandOver(*upgraded);
++      client = std::move(upgraded);
++      client->m_opened = true;
++      if (first.size() > end + 4)
++        client->Enqueue(client, this, first.data() + end + 4, static_cast<int>(first.size() - end - 4));
++      return;
++    }
++    delete websocket;
++  }
++  else if (opening != Opening::OTHER && client->m_first.size() <= maxHead)
++    return;
++
++  // Nothing of what comes after it is read, and the connection goes once this is written
++  CLog::Log(LOGINFO, "JSONRPC Server: closed a connection that is neither JSON nor a WebSocket");
++  if (response.empty() && opening == Opening::HTTP)
++    response = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
++  client->m_first.clear();
++  if (!response.empty())
++    client->Send(response.c_str(), response.size());
++  client->EndInput();
++}
++
+ bool CTCPServer::PrepareDownload(const char *path, CVariant &details, std::string &protocol)
+ {
+   return false;
+diff --git a/xbmc/network/TCPServer.h b/xbmc/network/TCPServer.h
+index b88c9f3479059d9c73b61836f3725770fc6c369f..4ad0ac0e649a0d781b72b614c6839bcd26965092 100644
+--- a/xbmc/network/TCPServer.h
++++ b/xbmc/network/TCPServer.h
+@@ -62,6 +62,10 @@ namespace JSONRPC
+     bool InitializeTCP();
+     void Deinitialize();
+ 
++    class CTCPClient;
++    //! Hades: what a connection is for, by the first that comes of it: JSON, a WebSocket, or neither, and then it ends
++    void Open(std::shared_ptr<CTCPClient>& client, const char* buffer, int length);
++
+     class CTCPClient : public IClient
+     {
+     public:
+@@ -143,6 +147,9 @@ namespace JSONRPC
+       sockaddr_storage m_cliaddr;
+       socklen_t m_addrlen;
+       CCriticalSection m_critSection;
++      // Hades: the server thread's alone, CTCPServer::Open()
++      std::string m_first; //!< what came, until it is known what it is for
++      bool m_opened{false}; //!< it is known
+ 
+     protected:
+       void Copy(const CTCPClient& client);
