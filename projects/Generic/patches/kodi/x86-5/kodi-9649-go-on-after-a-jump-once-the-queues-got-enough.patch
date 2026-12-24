@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:01:50 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Go on after a jump once the queues got
+ enough
+
+After a jump, and at the start, the player waits until what the cache
+holds at the rate that the source sends, plus the fuller queue, passes the
+queue time: 4 s, or what the user chose. Kodi 20 went on at once where the
+source sent more than the video took. So a source several times faster
+than the video is waited for as long as it takes to fill a queue whole,
+and with a long queue that is most of the wait (issue #51).
+
+CRefill (SourceRate.h) measures how fast the emptier queue fills and what
+the source itself sent meanwhile, against what the video takes. Where the
+slower of the two is three times the video or more, the player goes on
+with half of the queue, and the source keeps filling it; up to twice, all
+of it is waited for by Kodi's rule, as before. What the cache held already
+fills a queue at once and does not make its source a fast one. Once the
+video stopped for want of data, the whole queue is waited for until the
+file ends. A queue of 2 s or less, and a live source, wait as before.
+
+Half is measured: over sources of 0.7 to 12 times the video that stop for
+up to half of the queue (queues of 4, 8 and 16 s, from each moment of the
+stops, with up to 6 s held where the jump goes), it is the least that
+never stopped the video where the whole queue did not. With longer stops
+it did in at most one of 100. A jump over a fast source takes 0.46 s in
+them instead of 0.79 with 4 s, 0.84 instead of 1.55 with 8, and 1.6
+instead of 3.0 with 16.
+
+What the queues got also gives the level of the buffering circle, which
+took the read-ahead of the cache: after a jump that goes to nothing and
+from one place of the file to another, and the circle went back and forth.
+
+kodi.log says the queue time with each buffering of a second or more.
+---
+ xbmc/cores/VideoPlayer/SourceRate.h    | 121 +++++++++++++++++++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp |  41 +++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |   5 +
+ 3 files changed, 153 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/SourceRate.h b/xbmc/cores/VideoPlayer/SourceRate.h
+index 986025529b2d8511cdecdeb92b34c912c43a042c..877ef9ffdb419bd17552bd033eb8af67c8296887 100644
+--- a/xbmc/cores/VideoPlayer/SourceRate.h
++++ b/xbmc/cores/VideoPlayer/SourceRate.h
+@@ -49,18 +49,125 @@ constexpr double Mbits(int64_t bytes, int64_t ms)
+ }
+ 
+ /*!
+- * \brief The level that the skin shows while the player buffers, [0, 1]
+- * \param level the read-ahead level of the cache (CacheInfo::level; -1 where Kodi found the source
+- *        too slow once the cache was full)
+- * \param time the seconds that the cache and the queues hold (CacheInfo::time)
++ * \brief The level that the skin shows while the player buffers, [0, 1]: how far it got to going on
++ *
++ * Only what the queues hold, which grows until then. The read-ahead of the cache goes up and down
++ * meanwhile, from what it held before a jump to nothing and from one place of the file to another,
++ * and the circle went with it (#51).
++ *
++ * \param lowSeconds what the emptier queue got since the buffering began
++ * \param highSeconds what the fuller one did (where a stream sends nothing, one full queue is enough)
++ * \param toPlay SecondsToPlay()
+  * \param queueSeconds the queue time that the player waits for (m_messageQueueTimeSize)
+  */
+-constexpr double Progress(double level, double time, double queueSeconds)
++constexpr double Progress(double lowSeconds, double highSeconds, double toPlay, double queueSeconds)
+ {
+-  const double toPlay = queueSeconds > 0 ? time / queueSeconds : 0.0;
+-  return std::clamp(std::max(level, toPlay), 0.0, 1.0);
++  const double low = toPlay > 0 ? lowSeconds / toPlay : 0.0;
++  const double high = queueSeconds > 0 ? highSeconds / queueSeconds : 0.0;
++  return std::clamp(std::max(low, high), 0.0, 1.0);
+ }
+ 
++/*!
++ * \brief The seconds that every queue has to get for the video to go on, after a jump or a stall
++ *
++ * Kodi 20 went on at once where the source sent more than the video took. Since then it waits until
++ * a queue is full (4 s, or what the user chose), however fast the source is, and where the tracks lie
++ * apart in the file for all that lies between them too (#51). A source several times faster than the
++ * video goes on filling the queues while it plays: half of them is enough.
++ *
++ * A part of what the user chose, because a long queue is chosen for a source that stops now and then.
++ * What is not waited for is what is missing when it does: over sources of 0.7 to 12 times the video
++ * with stops of up to half the queue, from each moment of them and with up to 6 s held already where
++ * the jump goes, half of the queue from 3 times the video on, and all of it up to twice, is the least
++ * that never stopped the video where the whole queue did not. With longer stops it did in one of 100
++ * at most.
++ *
++ * \param queueSeconds the queue time that the player waits for (m_messageQueueTimeSize)
++ * \param speed how fast the queues fill, in seconds of the video a second (CRefill)
++ */
++constexpr double SecondsToPlay(double queueSeconds, double speed)
++{
++  constexpr double PART = 0.5; // of the queue
++  constexpr double LEAST = 2.0; // seconds: a queue that the user made that short is waited for whole
++  constexpr double ALL_UP_TO = 2.0; // times as fast as the video plays
++  constexpr double LEAST_FROM = 3.0;
++  const double least = std::max(LEAST, queueSeconds * PART);
++  if (least >= queueSeconds)
++    return queueSeconds;
++  const double spare = std::clamp((speed - ALL_UP_TO) / (LEAST_FROM - ALL_UP_TO), 0.0, 1.0);
++  return queueSeconds - spare * (queueSeconds - least);
++}
++
++/*!
++ * \brief A buffering of the player, as far as it decides when the video goes on
++ *
++ * How fast the queues fill counts what the video needs of the source, wherever that lies in the file,
++ * and the time that the source took to answer. But they fill from the cache as well, at once and
++ * whatever the source is, where it holds the place already or a part of what follows it. So what the
++ * source itself sent counts too, against what the video takes on average, and the slower of the two
++ * is taken.
++ */
++class CRefill
++{
++public:
++  /*!
++   * \brief It begins
++   * \param queueSeconds the queue time that the player waits for
++   * \param sourceBytes what the source has sent since the file was opened (< 0: not known)
++   */
++  void Begin(double queueSeconds, int64_t sourceBytes)
++  {
++    m_queue = m_low = m_high = queueSeconds;
++    m_sourceBytes = sourceBytes;
++    m_onItsWay = true;
++    m_level = 0.0;
++  }
++  //! The video stopped for want of data: from then on the whole queue is waited for, in this file
++  void RanDry() { m_dry = true; }
++  /*!
++   * \brief Each pass of it
++   * \param low what the emptier queue holds (seconds), \param high what the fuller one does
++   * \param needed the bytes a second that the video takes on average (0: not known)
++   * \param elapsedMs since it began
++   * \return whether the video goes on before the queue is full; never where all of it is waited
++   *         for, which Kodi's own rule ends (CVideoPlayer::HandlePlaySpeed())
++   */
++  bool Pass(double low, double high, int64_t sourceBytes, uint32_t needed, int64_t elapsedMs)
++  {
++    // from the least they held in it: after a jump, until the threads of the players flush their
++    // queues, the levels are those of before
++    m_low = std::min(m_low, low);
++    m_high = std::min(m_high, high);
++    // the first that came was on its way before
++    if (m_onItsWay && sourceBytes != m_sourceBytes)
++    {
++      m_onItsWay = false;
++      m_sourceBytes = sourceBytes;
++    }
++    const double gained = low - m_low;
++    double speed = 0.0;
++    if (!m_dry && elapsedMs > 0 && needed > 0 && sourceBytes >= 0)
++    {
++      const double sent = static_cast<double>(sourceBytes - m_sourceBytes) / needed;
++      speed = std::min(gained, sent) * 1000.0 / static_cast<double>(elapsedMs);
++    }
++    const double toPlay = SecondsToPlay(m_queue, speed);
++    m_level = std::max(m_level, Progress(gained, high - m_high, toPlay, m_queue));
++    return toPlay < m_queue && gained >= toPlay;
++  }
++  //! How far it got to playing on, which the skin shows [0, 1] and does not go back
++  double Level() const { return m_level; }
++
++private:
++  double m_queue{0.0};
++  double m_low{0.0}; // the least that the queues held in it, the emptier and the fuller one
++  double m_high{0.0};
++  int64_t m_sourceBytes{-1};
++  bool m_onItsWay{true};
++  bool m_dry{false};
++  double m_level{0.0};
++};
++
+ //! A buffering that lasts this long, with a source slower than the video, is told to the user
+ constexpr int64_t TELL_AFTER_MS = 3000;
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 3dd68c48cde550fcfce797cbd8cebda2ef1751be..bf27c35588fee497f2b9ae504fc2e416d1383324 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3519,6 +3519,7 @@ void CVideoPlayer::OnInputWait(std::chrono::milliseconds waited)
+   {
+     SetCaching(CACHESTATE_FULL);
+     m_sourceRead.outOfData++; // (Hades)
++    m_buffering.refill.RanDry(); // (Hades)
+     m_inputWait.paused = true;
+     CLog::Log(LOGINFO,
+               "VideoPlayer: the input waits for its source ({} ms so far) and the players ran "
+@@ -3556,6 +3557,23 @@ void CVideoPlayer::InputWaitEnded()
+   m_inputWait = InputWaitState{};
+ }
+ 
++bool CVideoPlayer::FilledToPlay()
++{
++  if (!m_buffering.since)
++    return false;
++  const int audio = m_CurrentAudio.id >= 0 ? m_VideoPlayerAudio->GetLevel() : -1;
++  const int video = m_CurrentVideo.id >= 0 ? m_processInfo->GetLevelVQ() : -1;
++  const double level = m_messageQueueTimeSize / 100.0;
++  const double high = std::max({audio, video, 0}) * level;
++  const double low = audio < 0 || video < 0 ? high : std::min(audio, video) * level;
++  // (the rate that the cache was given is that of the video where its duration is known)
++  return m_buffering.refill.Pass(
++      low, high, m_buffering.sourceBytes, DemuxStreamLength() > 0 ? m_buffering.needed : 0,
++      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
++                                                            *m_buffering.since)
++          .count());
++}
++
+ void CVideoPlayer::WatchBuffering(bool ends)
+ {
+   // Hades: SourceRate.h. What came from the source: where the input is, and what the cache holds
+@@ -3572,12 +3590,15 @@ void CVideoPlayer::WatchBuffering(bool ends)
+   const bool counted = status.sourceCounted;
+   const int64_t bytes = counted ? static_cast<int64_t>(status.sourceBytes)
+                                 : position + static_cast<int64_t>(status.forward);
++  m_buffering.sourceBytes = counted ? bytes : -1;
++  m_buffering.needed = status.maxrate;
+   const auto now = std::chrono::steady_clock::now();
+   if (!m_buffering.since || m_buffering.counted != counted)
+   {
+     m_buffering.since.reset();
+     if (!ends)
+     {
++      m_buffering.refill.Begin(m_messageQueueTimeSize, m_buffering.sourceBytes);
+       m_buffering.since = now;
+       m_buffering.startBytes = bytes;
+       m_buffering.startWaitMs = static_cast<int64_t>(status.sourceWaitMs);
+@@ -3603,9 +3624,10 @@ void CVideoPlayer::WatchBuffering(bool ends)
+     const uint32_t fills = counted ? status.sourceFillSeeks - m_buffering.startFillSeeks : 0;
+     if (ms >= 1000 && sent >= 0)
+       CLog::Log(LOGINFO,
+-                "VideoPlayer: the player buffered for {} ms; its source sent {:.1f} MB meanwhile "
++                "VideoPlayer: the player buffered for {} ms (its queues hold {:.1f} s); its source "
++                "sent {:.1f} MB meanwhile "
+                 "({:.1f} Mbit/s{}){}, and this video takes {:.1f} Mbit/s on average{}",
+-                ms, static_cast<double>(sent) / 1e6, rate,
++                ms, m_messageQueueTimeSize, static_cast<double>(sent) / 1e6, rate,
+                 counted ? StringUtils::Format(
+                               "; the cache waited for the source {} ms of it, {:.1f} Mbit/s while it "
+                               "did",
+@@ -3652,6 +3674,7 @@ void CVideoPlayer::HandlePlaySpeed()
+   {
+     // Hades: what the source sends while the player buffers (SourceRate.h)
+     WatchBuffering(false);
++    const bool filled = FilledToPlay();
+     CacheInfo cache = GetCachingTimes();
+     if (cache.valid)
+     {
+@@ -3665,6 +3688,10 @@ void CVideoPlayer::HandlePlaySpeed()
+       // Talk link: https://github.com/xbmc/xbmc/pull/23760
+       if (cache.time > m_messageQueueTimeSize)
+         SetCaching(CACHESTATE_INIT);
++      // Hades: a source that fills the queues faster than they are played goes on doing it while the
++      // video plays: it does not wait for all of them (SourceRate.h)
++      else if (filled && !m_pInputStream->IsRealtime())
++        SetCaching(CACHESTATE_INIT);
+     }
+     else
+     {
+@@ -3758,6 +3785,7 @@ void CVideoPlayer::HandlePlaySpeed()
+           {
+             SetCaching(CACHESTATE_FULL);
+             m_sourceRead.outOfData++; // (Hades)
++            m_buffering.refill.RanDry(); // (Hades)
+           }
+           else if (m_CurrentAudio.id >= 0 && m_CurrentAudio.inited &&
+                    m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+@@ -9322,11 +9350,10 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+ 
+   if (cache.valid)
+   {
+-    // Hades: while the player buffers, how far it got to playing on; the read-ahead level of the
+-    // cache alone stays at 0 while a slow source sends, and the skin showed nothing (SourceRate.h)
+-    state.cache_level = state.caching
+-                            ? SOURCE_RATE::Progress(cache.level, cache.time, m_messageQueueTimeSize)
+-                            : std::max(0.0, std::min(1.0, cache.level));
++    // Hades: while the player buffers, how far it got to playing on (FilledToPlay()); the read-ahead
++    // level of the cache alone stays at 0 while a slow source sends, and the skin showed nothing
++    state.cache_level =
++        state.caching ? m_buffering.refill.Level() : std::max(0.0, std::min(1.0, cache.level));
+     state.cache_offset = cache.offset;
+     state.cache_time = cache.time;
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 65ec3c80eab082819fca3a57ceace9c590d3e22c..33e8426129b680c673627dd8589844698f7e9219 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -1014,7 +1014,12 @@ protected:
+     uint32_t startFillSeeks{0};
+     bool counted{false};
+     bool told{false}; // the user was told that the source is slower than the video (once a file)
++    int64_t sourceBytes{-1}; // what the cache took from its source, at the last pass (-1: not counted)
++    uint32_t needed{0}; // and the bytes a second that it was told that the video takes
++    SOURCE_RATE::CRefill refill; // when the video goes on, and what the skin shows until then
+   } m_buffering;
++  //! Hades: the queues got what the video needs to go on, on each pass of a buffering (SourceRate.h)
++  bool FilledToPlay();
+   //! Hades: on each pass of a buffering (ends: false), and as it ends (true)
+   void WatchBuffering(bool ends);
+   //! Hades: what the player information says of the source (CDataCacheCore::SSourceRead), with each
