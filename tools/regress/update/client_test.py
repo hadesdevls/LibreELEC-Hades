@@ -300,7 +300,8 @@ check('update_policy: the signature without its policy: not taken, said so, the 
       t2f.policy.serial == 1 and 'is not there, its signature is' in (note or ''), note)
 SERVED.pop(base + 'hades-policy.json.sig')
 # (a newer policy, taken, that cannot be kept (a storage that is full): it rules this look all the same, what it
-# withdraws is not offered; it is kept at the next look)
+# withdraws is not offered, and since 3.0 it says that it is not kept, so that nothing is taken with it (ui_test.py);
+# it is kept at the next look)
 TD2K = fresh('trust2k')
 SERVED[base + 'hades-policy.json'], SERVED[base + 'hades-policy.json.sig'] = policy(1, 'c', 'b', floor=1030299)
 hu.update_policy(ch, TD2K)
@@ -320,9 +321,11 @@ finally:
     hu.keep_policy = real_keep_policy
 check('update_policy: a newer one that cannot be kept rules this look all the same, said so', t2g.policy is not None
       and t2g.policy.serial == 4 and hu.withdrawn(t2g, 2000199) and 'cannot be kept' in (note or ''), note)
+check('update_policy: and it says that it is not kept, and why', 'No space left' in (getattr(t2g, 'unkept', None) or ''), note)
 check('update_policy: the one kept stays until then', hu.trust(ch, TD2K).policy.serial == 1)
 t2h, note = hu.update_policy(ch, TD2K)
 check('update_policy: kept at the next look', t2h.policy.serial == 4 and hu.trust(ch, TD2K).policy.serial == 4
+      and not getattr(t2h, 'unkept', None)
       and 'taken' in (note or ''), note)
 SERVED.pop(base + 'hades-policy.json')
 SERVED.pop(base + 'hades-policy.json.sig')

@@ -17,13 +17,15 @@
 #            taken) and 9867 (the Spanish texts written again next to those of 9798)) it must fail, and without 9730
 #            alone too (9796 and 9797, made on top of it, leave with it), on a check of its own
 #            (9870 to 9873, made on the client as these leave it, leave with them; 9873, made on 9797, with 9730
-#            alone too)
+#            alone too; and 9910 to 9925, made on those pages and texts, with both, but 9923, which leaves only with
+#            the first)
 #   network  what the client takes from a server (network_test.py: an HTTPS server of its own on 127.0.0.1, with a
 #            certificate that the openssl of the host makes for it, in a network namespace without any other): the
 #            redirects, the answers cut, held back or of another file, the download that goes on from where it stopped,
 #            each field of what is signed, and what a manifest gives; and mutations of the client, each caught
 #   ui       Settings > LibreELEC > Updates (modules/updates.py) with ui_test.py, the same way; without 9200, 9201, 9610
-#            and 9612 (and 9613, 9730, 9731 and the patches made on top of them) it must fail
+#            and 9612 (and 9613, 9730, 9731 and the patches made on top of them) it must fail, and without 9923 alone too
+#            (a policy of the root keys that the storage cannot keep), on its own checks
 #   init     what the init of the initramfs adds to an update (init_test.sh, with the busybox of the initramfs of the
 #            build folder and the hades-verity of the tree): every check, and each of its mutations caught; the init of
 #            REGRESS_UPDATE_BEFORE must fail
@@ -132,8 +134,12 @@ must_fail() {
 # (9613 changes texts of the seal next to texts that 9612 changes: it applies only after 9612, and leaves with it;
 # 9730 changes the client of 9200, and 9731 texts of 9613; the patches made on top of these leave with them: 9720 (on
 # 9200), 9740, 9790, 9791, 9795 and 9798 (on 9731), 9796 and 9797 (on 9730), and 9867 (on 9798))
-# (and 9870 to 9873, and 9907, on the client as these leave it; 9910 and 9911, whose texts go after those of 9893)
-WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893 9907 9910 9911"
+# (and 9870 to 9873, 9907 and 9923, on the client as these leave it; 9910, 9911, 9921, 9922, 9924 and 9925, on the pages and
+# the texts of 9795, 9798 and 9893)
+WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893 9907 9910 9911 9921 9922
+  9923 9924 9925"
+# (made on top of the pages and the texts of the patches that these tests leave out, and nothing that they look at)
+LATER="9910 9911 9921 9922 9924 9925"
 # (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
 # top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {
@@ -153,7 +159,7 @@ addon_stage() {
   v=$(rg_pass "$RG_W/logs/$name-with.log" '^ALL PASSED$')
   rg_item "$name" "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$RG_W/logs/$name-with.log") checks"
   v=$(must_fail "$RG_W/logs/$name-without.log")
-  rg_item "$name.without" "$(rg_say "$v")" "without LibreELEC-settings-${WITHOUT// /, }: $(rg_rest "$v")"
+  rg_item "$name.without" "$(rg_say "$v")" "without LibreELEC-settings-$(echo $WITHOUT | sed 's/ /, /g'): $(rg_rest "$v")"
   if [ -n "$alone" ]; then
     v=$(must_fail "$RG_W/logs/$name-alone.log")
     if [ -n "$own" ] && [ "${v%% *}" = PASSED ] && ! grep -a -q "^FAIL: $own" "$RG_W/logs/$name-alone.log"; then
@@ -165,9 +171,10 @@ addon_stage() {
   rg_rm "$T"
 }
 # (9730: the folder of the trust read and written only as a folder of its own; 9796, 9797, 9873 and 9907 are made on top
-# of it, and 9910 and 9911 on 9893)
-stage_client() { addon_stage client client_test.py 9730 "9796 9797 9873 9893 9907 9910 9911" 'trust folder: '; }
-stage_ui() { addon_stage ui ui_test.py; }
+# of it, and 9910 to 9925, but 9923, on the texts of these)
+stage_client() { addon_stage client client_test.py 9730 "9796 9797 9873 9893 9907 $LATER" 'trust folder: '; }
+# (9923: a policy that the storage cannot keep)
+stage_ui() { addon_stage ui ui_test.py 9923 "" 'policy not kept: '; }
 
 stage_network() {
   local T=$RG_W/network L v m prog why F=resources/lib/hades_update.py
@@ -210,7 +217,7 @@ stage_restore() {
       why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $([ $kind = with ] || echo 9907)) &&
         git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$SP/scripts/backup-restore" >"$T/$kind/backup-restore"
     else
-      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9612 9613 9731 9740 9790 9791 9795 9798 9867 9872 9893 9907 9910 9911) &&
+      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9612 9613 9731 9740 9790 9791 9795 9798 9867 9872 9893 9907 $LATER) &&
         git -C "$REGRESS_LE_GIT" show "$BEFORE:$SP/scripts/backup-restore" >"$T/$kind/backup-restore"
     fi || { rg_item restore FAILED "${why:-backup-restore not read}"; rg_rm "$T"; return 1; }
     cp "$HERE/restore_test.py" "$T/$kind/"
@@ -222,7 +229,7 @@ stage_restore() {
   rg_item restore "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$RG_W/logs/restore-with.log") checks"
   v=$(must_fail "$RG_W/logs/restore-without.log")
   rg_item restore.without "$(rg_say "$v")" \
-    "without LibreELEC-settings-9612, 9613, 9731, 9740, 9790, 9791, 9795, 9798, 9867, 9872, 9893, 9907, 9910 and 9911, backup-restore of $BEFORE: $(rg_rest "$v")"
+    "without LibreELEC-settings-9612, 9613, 9731, 9740, 9790, 9791, 9795, 9798, 9867, 9872, 9893, 9907, ${LATER// /, }, backup-restore of $BEFORE: $(rg_rest "$v")"
   v=$(must_fail "$RG_W/logs/restore-alone.log")
   rg_item restore.without-9907 "$(rg_say "$v")" "without LibreELEC-settings-9907 alone: $(rg_rest "$v")"
   rg_rm "$T"

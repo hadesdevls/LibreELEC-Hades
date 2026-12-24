@@ -32,6 +32,10 @@ CLIENT = (
     "trust folder: what the link points at as it was",
     "trust folder: a file in its place is not read",
 )
+UNKEPT = (
+    "policy not kept: nothing taken from the channel by itself, and nothing on the screen",
+    "policy not kept: Available Versions says why, and offers none",
+)
 LOCALES = ("en_gb", "es_es", "es_ar", "es_mx")
 UI = tuple(f"{lang}: the strings of the update channel of 2.0, once each" for lang in LOCALES)
 RESTORE = tuple(f"{lang}: the strings of undoing a restore, once each" for lang in LOCALES) + (
@@ -66,7 +70,7 @@ def lines(path, status):
 
 def check(path):
     group, variant = path.stem.split("-")
-    totals = {"client": 175, "ui": 43, "restore": 73}
+    totals = {"client": 176, "ui": 46, "restore": 73}
     need(group in totals and path.suffix == ".log", "unknown test")
     good = lines(path.with_name(group + "-with.log"), 0)
     names = [row[4:] for row in good if row.startswith("ok: ")]
@@ -75,6 +79,8 @@ def check(path):
     cause = None
     if group == "client" and variant == "alone":
         order, missing = names, CLIENT
+    elif group == "ui" and variant == "alone":
+        order, missing = names, UNKEPT
     elif group == "restore" and variant == "alone":
         missing = RESTORE[8:9]
         order = [name for name in names if name in missing or not name.startswith("docker: ")]

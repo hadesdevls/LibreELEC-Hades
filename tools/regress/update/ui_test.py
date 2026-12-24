@@ -479,6 +479,34 @@ said = u.hades_tell_result(), u.hades_tell_result()
 check('no copy: said once, with what was missing', said == (True, False) and SHOWN == [
     ('notification', 'LibreELEC Hades', english[30013] % '420')], SHOWN)
 
+# ---- (3.0) a newer policy of the root keys that the storage cannot keep: the next start would prove an update with the
+# one of before, so nothing is offered nor downloaded; it is said why, and it is asked for again at the next look
+SERVED[BASE + 'hades-policy.json'], SERVED[BASE + 'hades-policy.json.sig'] = policy(5, floor=1030299)
+u = fresh_module('m14')
+u.struct['update']['settings']['AutoUpdate']['value'] = 'auto'
+keep_policy = hu.keep_policy
+
+
+def storage_full(*args, **kw):
+    raise OSError(28, 'No space left on device')
+
+
+hu.keep_policy = storage_full
+SHOWN.clear()
+SCRIPT[:] = []
+got = u.hades_check()
+check('policy not kept: nothing taken from the channel by itself, and nothing on the screen', got is None and SHOWN == []
+      and not os.path.exists(u.LOCAL_UPDATE_DIR) and getattr(u, 'hades_release', None) is None, (got, SHOWN))
+SCRIPT[:] = [True, True]
+u.hades_manual_update()
+check('policy not kept: Available Versions says why, and offers none', SHOWN == [('ok', '<32013>', '<34025>')]
+      and not os.path.exists(u.LOCAL_UPDATE_DIR), SHOWN)
+hu.keep_policy = keep_policy
+SHOWN.clear()
+SCRIPT[:] = []
+check('policy not kept: kept at the next look, and the update downloaded', u.hades_check() == hu.OFFER
+      and os.path.exists(os.path.join(u.LOCAL_UPDATE_DIR, E201['file']['name'])), SHOWN)
+
 shutil.rmtree(T, ignore_errors=True)
 print('ALL PASSED' if not FAILS else f'FAILED: {len(FAILS)} checks')
 sys.exit(0 if not FAILS else 1)

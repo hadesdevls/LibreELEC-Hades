@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:27:19 +0000
+Subject: [PATCH] updates: no update with a policy that cannot be kept
+
+A newer policy of the root keys that this system takes but its storage
+cannot keep (full, or read-only) was the trust of that look alone. The
+release was then downloaded with it, and the next start, which proves the
+update again before it writes anything, would do so with the policy of
+before: it could take a release that the new policy withdraws, or refuse
+one signed with a key that only the new policy names.
+
+Take no update in that look: it says that the storage could not be written,
+as for a download, and the policy is asked for again at the next one.
+---
+ resources/lib/hades_update.py    | 21 ++++++++++++++-------
+ resources/lib/modules/updates.py |  7 +++++++
+ 2 files changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index 3df32f0..6480a5f 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -351,6 +351,10 @@ class Transient(ChannelError):
+         self.tries = tries
+ 
+ 
++class NotKept(ChannelError):
++    '''(3.0) A newer policy of the root keys that this system takes, and that its storage cannot keep.'''
++
++
+ class BadFile(ChannelError):
+     '''The file that came is not the one of the manifest: another size or another SHA-256.'''
+ 
+@@ -988,10 +992,12 @@ def anchor(anchor_in, anchor_out, channel_dir=None, trust_dir=None):
+ class Trust:
+     '''What this system trusts of the channel: the keys that may sign what a release publishes, the floor and the revoked
+     release serials, and the Policy that says so (None: the keys of the image, no floor). note: why a policy kept was
+-    not taken (the log says it), or None.'''
++    not taken (the log says it), or None. unkept: why its policy, newer than the one kept, could not be kept, or None;
++    nothing is offered nor downloaded with it (updates.py), and it is asked for again at the next look.'''
+ 
+-    def __init__(self, keys, floor=0, revoked=frozenset(), policy=None, note=None):
++    def __init__(self, keys, floor=0, revoked=frozenset(), policy=None, note=None, unkept=None):
+         self.keys, self.floor, self.revoked, self.policy, self.note = keys, floor, revoked, policy, note
++        self.unkept = unkept
+ 
+     def roots(self, channel):
+         '''The root keys that this system trusts: the policy's, or the image's.'''
+@@ -1024,8 +1030,8 @@ def update_policy(channel, trust_dir=None, timeout=30, context=None):
+     nothing changed). Never raises ChannelError: a policy that cannot be had, or is not one to take (older, not signed
+     by a root key that this system trusts), leaves the trust as it was, the newest that this system holds (a network
+     that stops the policy stops the manifest too). A newer policy taken that cannot be kept (a storage that is full,
+-    say) is the trust of this look all the same: what it withdraws is not offered nor downloaded, and the keys it gives
+-    are the ones that sign; it is kept at the next look.'''
++    say) is the trust of this look all the same, and says so (unkept): no update is offered nor downloaded in it, as the
++    next start, which proves it again, would do so with the policy of before; it is asked for again at the next look.'''
+     t = trust(channel, trust_dir)
+     if not channel.roots:
+         return t, None
+@@ -1042,9 +1048,10 @@ def update_policy(channel, trust_dir=None, timeout=30, context=None):
+     try:
+         keep_policy(p, trust_dir, channel.roots)
+     except OSError as e:
+-        return Trust(p.keys, p.floor, p.revoked, p), (
+-            f'policy {p.serial} of the root keys taken for this look, but it cannot be kept: {e}; it is kept at the '
+-            f'next look ({len(p.keys)} release keys, floor {p.floor}, {len(p.revoked)} releases revoked)')
++        return Trust(p.keys, p.floor, p.revoked, p, unkept=str(e)), (
++            f'policy {p.serial} of the root keys cannot be kept: {e}; no update is taken in this look, and it is asked '
++            f'for again at the next one ({len(p.keys)} release keys, floor {p.floor}, {len(p.revoked)} releases '
++            f'revoked)')
+     new = trust(channel, trust_dir)
+     return new, (f'policy {p.serial} of the root keys taken: {len(p.keys)} release keys, floor {p.floor}, '
+                  f'{len(p.revoked)} releases revoked')
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 5b5c4ce..abb72fe 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -915,6 +915,8 @@ class updates(modules.Module):
+             return oe._(34028)
+         if isinstance(e, hades_update.BadFile):
+             return oe._(34024)
++        if isinstance(e, hades_update.NotKept):
++            return oe._(34025)
+         if isinstance(e, (hades_update.Refused, hades_update.Missing)) and e.detail:
+             if e.detail.startswith('HTTP '):
+                 return oe._(34022 if download else 34029) % e.detail
+@@ -1061,6 +1063,11 @@ class updates(modules.Module):
+         try:
+             # (the policy of the root keys first: the keys that may sign the manifest, and what is withdrawn)
+             trust = self.hades_policy(interactive)
++            if trust.unkept:
++                # (the next start proves an update with the policy that was kept: with the one of before, it could take
++                # what this one withdraws)
++                raise hades_update.NotKept(f'policy {trust.policy.serial} of the root keys cannot be kept '
++                                           f'({trust.unkept}): no update without it')
+             try:
+                 manifest = hades_update.fetch(channel.url, hades_update.MANIFEST_MAX)
+             except hades_update.Missing as e:
