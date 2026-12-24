@@ -8,6 +8,7 @@ Run with the patched settings add-on, init and the initramfs BusyBox. No disk
 images are mounted, no hardware is used and no payload code is executed.
 """
 import ast
+import fcntl
 import gzip
 import hashlib
 import importlib.util
@@ -102,6 +103,32 @@ class Switch(unittest.TestCase):
             with self.assertRaises(other.Refused, msg=uri):
                 other.filename(uri)
 
+    def test_local_names(self):
+        # A drive or the storage of this computer, moved under the private folder.
+        def under(path):
+            return str(self.root) + path
+
+        disk = self.root / 'var/media/USB'
+        disk.mkdir(parents=True)
+        (self.root / 'media').symlink_to('var/media')
+        (self.root / 'etc').mkdir()
+        for f in (disk / 'File.tar', self.storage / 'File.img.gz', self.root / 'etc/File.tar'):
+            f.write_bytes(b'x')
+        (disk / 'link.tar').symlink_to('File.tar')
+        (disk / 'folder.tar').mkdir()
+        (disk / 'away').symlink_to(self.root / 'etc')
+        place = SimpleNamespace(
+            realpath=lambda p: os.path.realpath(under(p)).removeprefix(os.path.realpath(self.root)),
+            islink=lambda p: os.path.islink(under(p)), isfile=lambda p: os.path.isfile(under(p)),
+            basename=os.path.basename)
+        with patch.object(other, 'os', SimpleNamespace(path=place)):
+            for path in ('/var/media/USB/File.tar', '/media/USB/File.tar', '/storage/File.img.gz'):
+                self.assertEqual(other.filename(path), path.rsplit('/', 1)[1])
+            for path in ('/etc/File.tar', '/var/media/USB/link.tar', '/var/media/USB/folder.tar',
+                         '/var/media/USB/away/File.tar', '/var/media/USB/none.tar'):
+                with self.assertRaises(other.Refused, msg=path):
+                    other.filename(path)
+
     def test_cancel_and_short_copy(self):
         with self.assertRaises(other.Cancelled):
             self.put(ask=lambda _: False)
@@ -135,6 +162,38 @@ class Switch(unittest.TestCase):
             self.take()
         self.assertFalse((self.stage / 'ready').exists())
         self.assertEqual((self.updates / 'regular.tar').read_bytes(), b'keep')
+
+    def test_update_during_the_copy(self):
+        def ask(text):
+            (self.updates / 'regular.tar').write_bytes(b'keep')
+            return True
+
+        with self.assertRaises(other.Busy):
+            self.put(ask=ask)
+        self.assertEqual(list(self.stage.iterdir()), [])
+        self.assertEqual((self.updates / 'regular.tar').read_bytes(), b'keep')
+
+    def test_private_folder(self):
+        self.stage.mkdir(mode=0o700)
+        self.stage.chmod(0o755)
+        with self.assertRaises(other.Refused):
+            self.put()
+        self.stage.chmod(0o700)
+        fd = os.open(self.stage, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with self.assertRaises(BlockingIOError):
+            self.put()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        note = self.stage / 'notes.txt'
+        note.write_text('keep')
+        with self.assertRaises(other.Refused):
+            self.put()
+        self.assertEqual([p.name for p in self.stage.iterdir()], ['notes.txt'])
+        note.unlink()
+        (self.stage / 'selected.img.gz').write_bytes(b'left by an earlier start')
+        self.put()
+        self.assertEqual(sorted(p.name for p in self.stage.iterdir()), ['ready', 'selected.tar'])
 
     def test_links(self):
         self.stage.symlink_to(self.updates, target_is_directory=True)
