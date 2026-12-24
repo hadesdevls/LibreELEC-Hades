@@ -410,6 +410,35 @@ private:
   std::atomic<unsigned> m_reads{0};
 };
 
+// The delay that the player starts its clock from (IAEStream::GetStartDelay(); the trees before it have GetDelay())
+template<typename Stream>
+double StartDelay(Stream* stream)
+{
+  if constexpr (requires { stream->GetStartDelay(); })
+    return stream->GetStartDelay();
+  else
+    return stream->GetDelay();
+}
+
+// The engine hears of no order while this is there, and the output runs on: its thread switched out, on a loaded host
+class EngineHeld
+{
+public:
+  explicit EngineHeld(ActiveAE::CActiveAE& ae) : m_port(Engine::Port(ae)) { m_port.Lock(); }
+  ~EngineHeld() { m_port.Unlock(); }
+  void For(double ms) { std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ms)); }
+
+private:
+  struct Engine : ActiveAE::CActiveAE
+  {
+    static ActiveAE::CActiveAEControlProtocol& Port(ActiveAE::CActiveAE& ae) { return ae.*(&Engine::m_controlPort); }
+  };
+  ActiveAE::CActiveAEControlProtocol& m_port;
+};
+// How long it is held between the reading of the delay and the resume that it hears of, ms: past the end of a period of
+// the output (50), so that there is one that would start meanwhile, and past all but the last of what the output holds
+constexpr double ENGINE_LATE_MS = 60, ENGINE_LATEST_MS = 185;
+
 class EngineTest : public testing::Test
 {
 protected:

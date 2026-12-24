@@ -106,5 +106,18 @@ check('the end of the playback closes the audio as the end', bool(onexit and re.
       r'\n  CloseStream\(m_CurrentAudio, !m_bAbortRequest\);', onexit.group(1))),
       'OnExit() no longer closes the audio as the end: the output stays away from the interface after the playback')
 
+# The clock starts from the delay that the audio has as it starts, not from the one that its start message told: the
+# output takes silence meanwhile, a period (50 ms) after another (engine_sinkae.cpp, StartOfTheClock)
+handled = re.search(r'void CVideoPlayer::HandlePlaySpeed\(\)(.*?)\n\}', vp, re.S)
+check('the clock starts from the delay of that moment', bool(handled and re.search(
+      r'std::optional<double> delay;\s*if \(m_playSpeed != DVD_PLAYSPEED_PAUSE &&\s*'
+      r'm_CurrentAudio\.syncState == IDVDStreamPlayer::SYNC_WAITSYNC\)\s*'
+      r'delay = m_VideoPlayerAudio->GetStartDelay\(\);\s*'
+      r'clock = m_CurrentAudio\.starttime - delay\.value_or\(m_CurrentAudio\.cachetime\);', handled.group(1))),
+      'HandlePlaySpeed() starts it from the delay of the start message alone')
+check('the audio thread tells the delay that the start goes on from', src.count('msg.cachetime = ') == 1 and
+      'msg.cachetime = m_audioSink.GetDelayToStart();' in src,
+      'the start message has a delay that GetStartDelay() does not know of')
+
 print('VPAUDIO-SRC %s' % ('PASSED' if fails == 0 else 'FAILED'))
 sys.exit(1 if fails else 0)

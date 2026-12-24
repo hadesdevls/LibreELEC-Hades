@@ -398,16 +398,21 @@ struct EngineSpeed : EngineTest
   }
   // as VideoPlayer starts a video once the sound is cached (CVideoPlayer, SYNC_STARTING): its clock at
   // the pts after the last frame given, less the delay that the stream tells
-  void Start(double sinkBusyMs = 0)
+  void Start(double sinkBusyMs = 0, double engineHeldMs = 0)
   {
     ASSERT_TRUE(WaitFor([&] { return m_stream->GetCacheTime() >= 0.75 * m_stream->GetCacheTotal(); }, 3000));
     if (sinkBusyMs > 0)
       ASSERT_NO_FATAL_FAILURE(KeepSinkBusy(sinkBusyMs));
     std::unique_lock<std::mutex> hold;
     const double next = m_feeder->Next(hold);
-    m_clock->Start(next - m_stream->GetDelay() * 1000);
+    std::optional<EngineHeld> held;
+    if (engineHeldMs > 0)
+      held.emplace(*m_ae);
+    m_clock->Start(next - StartDelay(m_stream.get()) * 1000);
     m_stream->Resume();
     m_startedAt = NowMs();
+    if (held)
+      held->For(engineHeldMs);
   }
   // from the first sound to now, in sync and without a hole
   void PlaysInSync(int ms, double within = IN_SYNC)
@@ -481,6 +486,21 @@ TEST_F(EngineSpeed, SeeksWithAStoppedOutputThatIsLate)
     m_feeder->Seek(100000 * i);
     Start(12);
     PlaysInSync(400);
+  }
+}
+// The engine is late to hear of the start, and a period of the silence that keeps the output going ends meanwhile: the
+// next one would go before the sound, in no count of the player (a start 50 ms late, times the speed, that was left to
+// the resampler: 3 starts of 18, on a loaded host). It waits for the sound; or, where the output runs low before that
+// comes, it is taken back.
+TEST_F(EngineSpeed, StartsWithTheEngineLateToHearOfIt)
+{
+  for (const double late : {ENGINE_LATE_MS, ENGINE_LATEST_MS})
+  {
+    SCOPED_TRACE(late);
+    TearDown(), SetUp();
+    Make(1.0);
+    Start(0, late);
+    PlaysInSync(1500);
   }
 }
 // a pause and a resume: the clock of the player keeps its speed while it stands still. None of the sound

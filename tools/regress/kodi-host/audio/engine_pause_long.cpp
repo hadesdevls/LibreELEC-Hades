@@ -113,7 +113,7 @@ struct PauseLong : EngineTest
   void Play(double ms)
   {
     Feed(-1);
-    m_clock.Set(m_pts - m_stream->GetDelay() * 1000, true);
+    m_clock.Set(m_pts - StartDelay(m_stream.get()) * 1000, true);
     m_stream->Resume();
     Feed(ms);
   }

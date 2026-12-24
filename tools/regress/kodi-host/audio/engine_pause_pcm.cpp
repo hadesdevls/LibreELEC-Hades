@@ -107,7 +107,7 @@ public:
         std::lock_guard<std::mutex> l(m_mutex);
         if (m_done == 0 && m_s->GetCacheTime() >= 0.75 * m_s->GetCacheTotal())
         {
-          m_clock.Set(NextPts() - m_s->GetDelay() * 1000, true);
+          m_clock.Set(NextPts() - StartDelay(m_s) * 1000, true);
           m_s->Resume();
           m_running = true;
           return NowMs();

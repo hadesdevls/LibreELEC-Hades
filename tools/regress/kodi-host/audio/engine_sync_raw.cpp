@@ -237,17 +237,23 @@ struct SyncRaw : EngineTest
   }
   // the start, or the end of a seek: fed to three quarters of the cache, the clock started and the stream resumed
   // (busyMs: the output is that late to hear of it, with the first packet already on its way)
-  void Start(double pts, double aheadMs = 0, double busyMs = 0)
+  // (heldMs: the engine is that late to hear of it)
+  void Start(double pts, double aheadMs = 0, double busyMs = 0, double heldMs = 0)
   {
     m_pts = pts;
     const uint32_t first = m_next;
     Feed(-1);
     if (busyMs > 0)
       KeepSinkBusy(busyMs);
+    std::optional<EngineHeld> held;
+    if (heldMs > 0)
+      held.emplace(*m_ae);
     const double at = NowMs();
-    m_clock.Set(m_pts - m_stream->GetDelay() * 1000 - aheadMs, true);
+    m_clock.Set(m_pts - StartDelay(m_stream.get()) * 1000 - aheadMs, true);
     m_stream->Resume();
     m_places.push_back({first, pts, at});
+    if (held)
+      held->For(heldMs);
   }
   // a seek as the player makes it: the clock stopped, the stream flushed and paused (in that order, as
   // CVideoPlayerAudio has it at GENERAL_FLUSH: a flush lets a paused stream go on), and started again at pts after
@@ -262,6 +268,8 @@ struct SyncRaw : EngineTest
     if (outputHoldsMs > 0)
       ASSERT_TRUE(WaitDeviceHolds(outputHoldsMs));
     m_stream->Pause();
+    if (m_waitForSilence)
+      ASSERT_TRUE(WaitDeviceHolds(5));
     std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(refillMs));
     Start(pts, 0, busyMs);
   }
@@ -390,6 +398,9 @@ struct SyncRaw : EngineTest
   void RapidSeeks(const RawFormat& f, int keepAlive);
   void SeeksWithAStoppedOutputThatIsLate(const RawFormat& f);
   void SeeksWithTheOutputFull(const RawFormat& f);
+  // a seek of the demuxer takes longer than the sink takes to write its silence after the flush: fed before that, on a
+  // loaded host, the packet and the silence come to an empty device together, and the packet is left out for it
+  bool m_waitForSilence = false;
   enum class Paused
   {
     NOT,
@@ -412,10 +423,10 @@ struct SyncRaw : EngineTest
 };
 
 // what is lost, and where the stream lands, at a start
-static void StartOf(SyncRaw& t, const RawFormat& f, double aheadMs = 0)
+static void StartOf(SyncRaw& t, const RawFormat& f, double aheadMs = 0, double engineHeldMs = 0)
 {
   t.Make(f);
-  t.Start(10000, aheadMs);
+  t.Start(10000, aheadMs, 0, engineHeldMs);
   t.Feed(2500);
   std::this_thread::sleep_for(300ms);
   const auto ls = t.Landings(300);
@@ -436,6 +447,25 @@ TEST_F(SyncRaw, EAc3StartHeardFromItsFirstPacket)
 {
   StartOf(*this, EAC3);
 }
+
+// the engine late to hear of the start: the pause that would keep the output going meanwhile waits for the first packet,
+// or, once the output runs low, packets are left out for it, and the rest is in its place
+static void StartsLate(SyncRaw& t, const RawFormat& f, double engineHeldMs, uint32_t leftOut)
+{
+  t.Make(f);
+  t.Start(10000, 0, 0, engineHeldMs);
+  t.Feed(1000);
+  std::this_thread::sleep_for(300ms);
+  const auto ls = t.Landings(100);
+  t.Report(ls);
+  ASSERT_EQ(1u, ls.size());
+  EXPECT_LE(ls[0].firstHeard, leftOut) << f.name << ": the beginning of the stream was not heard";
+  EXPECT_GE(ls[0].landed, 20u);
+  EXPECT_LT(std::max(ls[0].worst, std::fabs(ls[0].firstError)), LANDED_MS) << f.name;
+}
+TEST_F(SyncRaw, TrueHDStartWithTheEngineLateToHearOfIt) { StartsLate(*this, TRUEHD, ENGINE_LATE_MS, 0); }
+TEST_F(SyncRaw, EAc3StartWithTheEngineLateToHearOfIt) { StartsLate(*this, EAC3, ENGINE_LATE_MS, 0); }
+TEST_F(SyncRaw, EAc3StartWithTheEngineLateAndTheOutputLow) { StartsLate(*this, EAC3, ENGINE_LATEST_MS, 3); }
 
 // three seeks as in a kodi.log of 1.3: the second one made while the sync of the first is still measured, the third
 // one with the new place already read (the stream fed at once), right after the correction of the second one was
@@ -734,6 +764,7 @@ void SyncRaw::RapidSeeks(const RawFormat& f, int keepAlive)
   Feed(1000);
   const int opens = Device::Get().Opens();
   double pts = 20000;
+  m_waitForSilence = keepAlive > 0;
   for (const int ms : RAPID_SEEKS)
   {
     if (ms == 0)
@@ -770,14 +801,11 @@ void SyncRaw::RapidSeeks(const RawFormat& f, int keepAlive)
   EXPECT_GE(l.landed, 40u);
   EXPECT_LE(l.worst, LANDED_MS);
   // (a first packet is only left out where the sound started late against the clock, from 1 ms on: a host that stops the
-  // player between its reading of the delay and the start of its clock, 1 run in 144 on a loaded one, by 1.14 ms. And an
-  // output that is kept alive has silence written to it all along: a pause of it that starts between that reading and the
-  // packet goes before it. The player of Kodi reads the delay well before it starts its clock, CVideoPlayerAudio's
-  // SYNC_WAITSYNC, so that much is the engine's to put right. An output that is not kept alive has none, and the packets
-  // lost for want of a place in it were a pause late, 32 ms)
+  // player between its reading of the delay and the start of its clock, 1 run in 144 on a loaded one, by 1.14 ms. The
+  // packets lost for want of a place in the output were a pause late, 11 to 32 ms, and with an output that is kept alive
+  // half of the places were: a pause that keeps it going started between that reading and the packet)
   const auto starts = LoggedAfter("is placed at its start: ");
-  const auto late =
-      std::ranges::count_if(starts, [&](double ms) { return ms <= -1 && (keepAlive || ms > -LANDED_MS); });
+  const auto late = std::ranges::count_if(starts, [](double ms) { return ms <= -1 && ms > -LANDED_MS; });
   EXPECT_LE(beheaded, late);
   EXPECT_LE(beheaded, static_cast<std::ptrdiff_t>(ls.size() / 3));
   EXPECT_EQ(opens, Device::Get().Opens());

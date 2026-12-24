@@ -84,6 +84,109 @@ TEST_F(HighRateVideo, SamePcmFormatFromDifferentDecoders)
   sink.Destroy(true);
 }
 
+// Where the sound starts, started as the player does it: its audio thread gives the stream sound to three quarters of
+// its cache and tells the player the time and the delay of the last frame (CVideoPlayerAudio, SYNC_WAITSYNC); the player
+// starts its clock from both once the video is ready too (CVideoPlayer, HandlePlaySpeed()), some time later
+struct StartOfTheClock : SinkAE
+{
+  static constexpr unsigned int FRAMES = 1024; // of AAC
+  static constexpr double SCALE = 1048576.0;
+  static void KeepAlive(int minutes)
+  {
+    CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE, minutes);
+  }
+  void SetUp() override
+  {
+    KeepAlive(1);
+    SinkAE::SetUp();
+  }
+  void TearDown() override
+  {
+    SinkAE::TearDown();
+    KeepAlive(0);
+  }
+  // how far ahead of the clock the sound plays a second after a start that waited waitMs for the video, ms
+  template<typename Sink>
+  double ErrorOfAStart(double waitMs)
+  {
+    CDVDClock clock;
+    Sink sink(&clock);
+    std::vector<float> data;
+    DVDAudioFrame frame = Frame(data);
+    frame.nb_frames = FRAMES;
+    frame.duration = FRAMES * DVD_TIME_BASE / 48000.0;
+    frame.pts = 10 * DVD_TIME_BASE;
+    frame.hasTimestamp = true;
+    if (!sink.Create(frame, AV_CODEC_ID_AAC, false))
+      return NAN;
+    long n = 0;
+    const auto give = [&]
+    {
+      for (unsigned int i = 0; i < FRAMES; ++i, ++n)
+      {
+        data[2 * i] = static_cast<float>((n + 1) / SCALE);
+        data[2 * i + 1] = 0.5f;
+      }
+      frame.framesOut = 0;
+      frame.framesOut += sink.AddPackets(frame);
+    };
+    give();
+    while (sink.GetCacheTime() < sink.GetCacheTotal() * 0.75)
+    {
+      frame.pts += frame.duration;
+      give();
+    }
+    const double starttime = frame.pts;
+    double cachetime;
+    if constexpr (requires { sink.GetDelayToStart(); })
+      cachetime = sink.GetDelayToStart();
+    else
+      cachetime = sink.GetDelay();
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(waitMs));
+    if constexpr (requires { sink.GetStartDelay(); })
+      cachetime = sink.GetStartDelay().value_or(cachetime);
+    clock.Discontinuity(starttime - cachetime);
+    sink.Resume();
+    const double end = NowMs() + 1000;
+    while (NowMs() < end)
+    {
+      frame.pts += frame.duration;
+      give();
+    }
+    // (the clock ran at 1 all along)
+    const double clockMs = clock.GetClock() * 1000 / DVD_TIME_BASE, at = NowMs();
+    double error = NAN;
+    for (const Piece& p : Device::Get().Pieces())
+      for (size_t i = 0; i + p.frameSize <= p.data.size() && p.playsAt <= at; i += p.frameSize)
+      {
+        float left, right;
+        memcpy(&left, &p.data[i], sizeof(left));
+        memcpy(&right, &p.data[i + sizeof(left)], sizeof(right));
+        if (right > 0.25f)
+          error = 10000 + (left * SCALE - 1) * 1000 / 48000 -
+                  (clockMs - at + p.playsAt + static_cast<double>(i / p.frameSize) * 1000 / p.rate);
+      }
+    sink.Destroy(true);
+    return error;
+  }
+};
+// The output takes a period of silence (50 ms) after another while the stream waits: the delay of the start message is
+// the one of its own moment, and the sound was as much as a period off the clock, ahead or late, by how long the video
+// took to be ready. All of these waits start it at the same place
+TEST_F(StartOfTheClock, DoesNotDependOnHowLongItWaited)
+{
+  double least = 1e9, most = -1e9;
+  for (const double wait : {100.0, 113.0, 126.0, 139.0, 152.0})
+  {
+    TearDown(), SetUp();
+    const double error = ErrorOfAStart<CAudioSinkAE>(wait);
+    printf("STARTCLOCK the video ready %.0f ms after the audio: the sound plays %+.2f ms ahead of the clock\n", wait, error);
+    ASSERT_FALSE(std::isnan(error)) << "no sound";
+    least = std::min(least, error), most = std::max(most, error);
+  }
+  EXPECT_LE(most - least, 3.0 * SLOWER);
+}
+
 // The audio thread gives packets as the player has it; the stream is closed as
 // CVideoPlayerAudio::CloseStream() closes it when the end is not played out
 TEST_F(SinkAE, AStreamBeingClosedWhileTheEngineIsSuspended)

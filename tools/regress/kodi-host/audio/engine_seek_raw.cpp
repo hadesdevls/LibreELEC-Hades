@@ -137,7 +137,7 @@ struct SeekRaw : EngineTest
 
     // the start, as the player makes it, and a second of sound
     double pts = Feed(f, 0x55, 10000, -1);
-    clock.Set(pts - m_stream->GetDelay() * 1000, true);
+    clock.Set(pts - StartDelay(m_stream.get()) * 1000, true);
     m_stream->Resume();
     pts = Feed(f, 0x55, pts, 1000);
 
@@ -176,7 +176,7 @@ struct SeekRaw : EngineTest
     std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(refillMs));
     const uint32_t firstOfPlace = m_next;
     pts = Feed(f, 0x66, 60000, -1);
-    clock.Set(pts - m_stream->GetDelay() * 1000, true);
+    clock.Set(pts - StartDelay(m_stream.get()) * 1000, true);
     m_stream->Resume();
     Feed(f, 0x66, pts, 1200);
 
@@ -335,7 +335,7 @@ struct JoinRaw : SeekRaw
     if (!m_stream)
       return seen;
     double pts = Feed(f, 0x55, 10000, -1);
-    clock.Set(pts - m_stream->GetDelay() * 1000, true);
+    clock.Set(pts - StartDelay(m_stream.get()) * 1000, true);
     m_stream->Resume();
     Feed(f, 0x55, pts, 400);
     Device& d = Device::Get();
@@ -363,7 +363,7 @@ struct JoinRaw : SeekRaw
     m_next = 0;
     clock.Run(false);
     pts = Feed(f, 0x66, 60000, -1);
-    clock.Set(pts - m_stream->GetDelay() * 1000, true);
+    clock.Set(pts - StartDelay(m_stream.get()) * 1000, true);
     m_stream->Resume();
     Feed(f, 0x66, pts, 300);
     {
@@ -515,7 +515,7 @@ struct StartRaw : SeekRaw
       m_stream.reset();
       return b;
     }
-    clock.Set(pts - m_stream->GetDelay() * 1000, true);
+    clock.Set(pts - StartDelay(m_stream.get()) * 1000, true);
     const double startedAt = NowMs();
     m_stream->Resume();
     Feed(f, 0x55, pts, 800);

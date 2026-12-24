@@ -4987,11 +4987,11 @@ MUTANTS = [
     m('audio-short-pause-as-a-packet', AAE,
       [('  return pkt.nb_samples > 0 ? 0.0 : (packetMs - pkt.pause_burst_ms) / 1000;\n', '  return 0.0;\n')],
       {'audio-sync_raw': '-'}),
-    # (3.0: a resume a period of the output's own silence off its place. What must hold: a pause of a fast
+    # (3.0: a start or a resume a period of the output's own silence off its place. What must hold: a pause of a fast
     # forward is none at 1, however short a time ago the clock was read; the delay of a placed start is from after a stop of
     # the engine; the silence that has to go out before a packet already measured is made up for, by that packet and by
-    # none from before the measure, and voids a measure from before it; and a pause that leaves the device alone leaves
-    # what it holds in the delay)
+    # none from before the measure, and voids a measure from before it; a pause that leaves the device alone leaves what
+    # it holds in the delay; and no such silence follows the reading that the player starts its clock from)
     m('audio-speed-kept-after-a-reading', AAST,
       [('  if (runs && fabs(m_pClock->GetClockSpeed() - 1.0) > 0.05)\n', '  if (false)\n')],
       {'audio-speed': '-'}),
@@ -5019,6 +5019,15 @@ MUTANTS = [
       [('  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, flushed);\n',
         '  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, discardOutput && flushed);\n')],
       {'audio-pause_pcm': '-', 'audio-sync_raw': '-'}),
+    m('audio-start-silence-not-held', AAE,
+      [('  if (holdSilence)\n    HoldSilence();\n', '')],
+      {'audio-speed': '-', 'audio-sync_raw': '-'}),
+    m('audio-clock-from-the-start-message', 'xbmc/cores/VideoPlayer/AudioSinkAE.cpp',
+      [('  if (!lock || !m_pAudioStream || !m_bPaused || !m_cachedToStart)\n', '  if (true)\n')],
+      {'audio-sinkae-asan': '-'}),
+    m('audio-player-clock-from-the-start-message', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp',
+      [('            delay = m_VideoPlayerAudio->GetStartDelay();\n', '            delay.reset();\n')],
+      {'vpaudio-src': 1}),
     # The audio thread can report a timeout while the player checks for a stall.
     m('vpaudio-stall-before', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h',
       [('std::atomic_bool m_stalled;', 'bool m_stalled;')], {'vpaudio-src': 1}),
