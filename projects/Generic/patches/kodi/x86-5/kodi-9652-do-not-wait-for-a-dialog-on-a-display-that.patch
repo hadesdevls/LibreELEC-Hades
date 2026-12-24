@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:20:45 +0000
+Subject: [PATCH] [Hades][GBM] Do not wait for a dialog on a display that went
+ away
+
+AR glasses switched from 3D to 2D, or unplugged from a laptop, while the
+settings of LibreELEC were open left every display dark until the PC was
+switched off (issue #61). Those settings are a dialog, and an open dialog
+held back all that gives the picture back: the look at the modes, which
+turns the output off so that i915 finds the glasses again and takes their
+new modes, the look for another display, and the start of Kodi on the
+panel of the laptop. The dialog could only be closed on a display that
+did not show it any more.
+
+After a hot-plug event with a dialog open, and nothing else in the way,
+the display is probed once. The dialog is waited for, as before, where
+the display may still show it: the same EDID, one that cannot be read,
+another display that takes the mode of the output, or one that went from
+an output for which the look does nothing. Else the look goes on under
+it. Kodi goes to the panel of the machine with a dialog open too, after
+30 s in place of 10 s, and no question is put on a display that went.
+
+What a look waits for is in the log without debug logging.
+---
+ xbmc/windowing/gbm/ModeListRefresh.h       | 40 ++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp        | 54 ++++++++++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbm.h          | 11 +++--
+ xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp | 36 ++++++++++-----
+ xbmc/windowing/gbm/drm/DRMOutputChoice.h   | 19 +++++---
+ 5 files changed, 134 insertions(+), 26 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/ModeListRefresh.h b/xbmc/windowing/gbm/ModeListRefresh.h
+index 7eddc777a49b586683c01f73e2b87fb260b19007..d36a6f776ccda32888eecb10b675b381a17e4985 100644
+--- a/xbmc/windowing/gbm/ModeListRefresh.h
++++ b/xbmc/windowing/gbm/ModeListRefresh.h
+@@ -128,6 +128,16 @@ inline const char* InTheWay(const Busy& busy)
+   return nullptr;
+ }
+ 
++//! Whether a dialog is all that stands in the way of a look at the modes (DialogSeen() then says
++//! whether it is waited for)
++inline bool OnlyDialogInTheWay(Busy busy)
++{
++  if (!busy.dialog || busy.stopping)
++    return false;
++  busy.dialog = false;
++  return InTheWay(busy) == nullptr;
++}
++
+ //! When the display in use is looked at for its modes
+ enum class When
+ {
+@@ -223,6 +233,36 @@ inline bool TakesBack(bool released, Found found)
+   return released && found != Found::NOT_CONNECTED && found != Found::NO_EDID;
+ }
+ 
++/*!
++ * \brief Whether the user can still see a dialog that is open after a hot-plug event of the device
++ *        in use, and so close it: a look at the modes waits for that (InTheWay()). Where nobody can,
++ *        it waits for nothing.
++ * \param released the output was turned off for a display that went (HoldsGonePort())
++ * \param connected, \param edidRead, \param sameEdid what a look found, as for Of()
++ * \param holdsPort HoldsGonePort()
++ * \param modeListed the display takes the mode that the output sends
++ *
++ * A dialog that was open as AR glasses were switched from 3D to 2D, or unplugged, held back all
++ * that gives the picture back: the look that turns the output off so that the driver finds the
++ * glasses again, their new modes, and Kodi on the panel of the laptop. It could only be closed on a
++ * display that no longer showed it, and the PC had to be switched off (issue #61, with the settings
++ * of LibreELEC open, which are a dialog).
++ *
++ * It is waited for, as before, where the display is the one that shows it, or may be: the same EDID
++ * (also with other modes, which the driver offers as it assesses the link again), no EDID that can
++ * be read (a display that wakes up), another display that takes the mode of the output, and a
++ * display that is not connected on any other output, for which a look does nothing.
++ */
++inline bool DialogSeen(
++    bool released, bool connected, bool edidRead, bool sameEdid, bool holdsPort, bool modeListed)
++{
++  if (released)
++    return false;
++  if (!connected)
++    return !holdsPort;
++  return !edidRead || sameEdid || modeListed;
++}
++
+ //! Two modes are one where they are the same timing (what the output sends)
+ template<typename Mode>
+ bool SameTiming(const Mode& a, const Mode& b)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 3c7db2d92fb23ae2cea57233d24c95c50a4c37c6..7961e5dc5a92bae4d1687b0d2a55e0089fc2ab39 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -4360,7 +4360,7 @@ void PostModesLook()
+ }
+ } // namespace
+ 
+-const char* CWinSystemGbm::ModesInTheWay()
++const char* CWinSystemGbm::ModesInTheWay(bool* onlyDialog)
+ {
+   MODELIST::Busy busy;
+   busy.stopping = g_application.IsStopping();
+@@ -4389,9 +4389,35 @@ const char* CWinSystemGbm::ModesInTheWay()
+   busy.twoPictures = ShowsTwoPictures();
+   const auto power = components.GetComponent<CApplicationPowerHandling>();
+   busy.dark = power && !power->GetRenderGUI();
++  if (onlyDialog)
++    *onlyDialog = MODELIST::OnlyDialogInTheWay(busy);
+   return MODELIST::InTheWay(busy);
+ }
+ 
++bool CWinSystemGbm::DialogStillSeen()
++{
++  if (m_goneReleased)
++    return false;
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
++  if (!connector)
++    return true;
++  drmModeConnector* probed =
++      drmModeGetConnector(drm->GetFileDescriptor(), *connector->GetConnectorId());
++  if (!probed)
++    return true;
++  const std::vector<uint8_t> edid =
++      EdidOfProbed(drm->GetFileDescriptor(), *probed, connector->GetPropertyId("EDID"));
++  const std::vector<drmModeModeInfo> modes(probed->modes, probed->modes + probed->count_modes);
++  const bool connected = probed->connection == DRM_MODE_CONNECTED;
++  drmModeFreeConnector(probed);
++  const drmModeModeInfo* screen = drm->GetSelectedMode();
++  return MODELIST::DialogSeen(
++      false, connected, !edid.empty(), !edid.empty() && edid == m_modesEdid,
++      MODELIST::HoldsGonePort(drm->DriverName(), connector->GetType() == "DP") && drm->IsActive(),
++      !screen || MODELIST::PlaceOf(modes, *screen) != -1);
++}
++
+ void CWinSystemGbm::AskFrameForCommit(bool frameComes)
+ {
+   if (frameComes || NativeDVOutputInUse())
+@@ -4427,14 +4453,19 @@ void CWinSystemGbm::LookAtModes()
+     return;
+   m_modesNext = now + std::chrono::seconds(1);
+ 
+-  const char* inTheWay = ModesInTheWay();
++  bool onlyDialog = false;
++  const char* inTheWay = ModesInTheWay(&onlyDialog);
++  // Hades: a dialog is waited for only while the display shows it: a look is taken under it, once
++  // for each event, and as often as one is due at a display that went (DialogStillSeen())
++  const bool underDialog = onlyDialog && (hotplugs != m_modesDialogHotplugs || GoneLookDue());
+   if (MODELIST::WhenToLook(true, m_displayWatch->SinceHotplugMs(), m_displayWatch->SinceVideoMs(),
+-                           inTheWay) != MODELIST::When::NOW)
++                           underDialog ? nullptr : inTheWay) != MODELIST::When::NOW)
+   {
+     if (inTheWay && m_modesWaitTold != inTheWay)
+     {
+       m_modesWaitTold = inTheWay;
+-      CLog::Log(LOGDEBUG,
++      // (without debug logging: a display that stays dark is asked about with the log at hand)
++      CLog::Log(LOGINFO,
+                 "Modes: a hot-plug event of the device came: the display is looked at for its "
+                 "modes once nothing is in the way ({})",
+                 inTheWay);
+@@ -4593,8 +4624,20 @@ void CWinSystemGbm::RefreshModes()
+     return;
+   const unsigned int hotplugs = m_displayWatch->Hotplugs();
+   // (what came between the post and now is looked at again by a later frame)
+-  if ((hotplugs == m_modesHotplugs && !GoneLookDue()) || ModesInTheWay())
++  bool onlyDialog = false;
++  const char* inTheWay = ModesInTheWay(&onlyDialog);
++  if ((hotplugs == m_modesHotplugs && !GoneLookDue()) || (inTheWay && !onlyDialog))
+     return;
++  // Hades: under a dialog, the look goes on only where the display no longer shows it, so that
++  // nobody could close it (MODELIST::DialogSeen()); else it is owed until the dialog closes
++  if (onlyDialog)
++  {
++    m_modesDialogHotplugs = hotplugs;
++    if (DialogStillSeen())
++      return;
++    CLog::Log(LOGINFO, "Modes: a dialog is open that the display no longer shows after a hot-plug "
++                       "event: it is not waited for");
++  }
+   m_modesHotplugs = hotplugs;
+ 
+   // Hades (issue #43): the other outputs of the device first, each probed: a display plugged into
+@@ -5572,6 +5615,7 @@ void CWinSystemGbm::AdoptOutput()
+   m_modesEdid = edid;
+   m_modesRefusedEdid.clear();
+   m_modesHotplugs = m_displayWatch ? m_displayWatch->Hotplugs() : 0;
++  m_modesDialogHotplugs = m_modesHotplugs;
+ #ifdef HAVE_DVBRIDGE
+   // Another display: as when a video finds the display changed (DVNewVideo()), and a failure of
+   // native output on the display before counts no more (under the lock of the looks at the
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 5fdba671c17bef1dda3fca2d271e6ef24ac185e2..0fea028582675ada3076749df42946332e3e1b32 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -1393,10 +1393,15 @@ private:
+   //! else the one of the mode on the screen, as at a start
+   void MakeResolutions(const RESOLUTION_INFO* desktop);
+   //! Hades: what stands in the way of a look at the modes now (MODELIST::InTheWay()); nullptr:
+-  //! nothing
+-  const char* ModesInTheWay();
+-  //! Hades: the hot-plug events of the device in use that the last look at the modes was for
++  //! nothing. \param[out] onlyDialog whether that is a dialog and nothing else
++  const char* ModesInTheWay(bool* onlyDialog = nullptr);
++  //! Hades: whether the display may still show a dialog that is open, looked at with a probe
++  //! (MODELIST::DialogSeen())
++  bool DialogStillSeen();
++  //! Hades: the hot-plug events of the device in use that the last look at the modes was for, and
++  //! the ones that the last look under a dialog was for
+   unsigned int m_modesHotplugs{0};
++  unsigned int m_modesDialogHotplugs{0};
+   //! Hades: the EDID of the display that the resolutions were made with
+   std::vector<uint8_t> m_modesEdid;
+   //! Hades: an EDID whose modes could not be matched, which the user was told of
+diff --git a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+index 9a82330b3e5cb4fe54868cab59f2e04008a2d1d0..524aec020c930ff9e291b9a79d3e499b754e3462 100644
+--- a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
++++ b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+@@ -348,12 +348,18 @@ int PutNotice(const std::vector<std::string>& outputs)
+ //
+ // Hades: where Kodi takes the display while it runs (take, HowToTake()), the question does not
+ // say that it restarts, and an answer moves it there (TakeDisplay()).
++//
++// Hades: where the display that Kodi shows itself on has gone (\param unseen), nobody sees the
++// question, nor a dialog that is open: it is as with a display that sleeps.
+ int PutQuestion(const std::string& output,
+                 const std::string& qualified,
+                 DRMTake take,
+-                const CDRMDisplayWatch::LiveMover& mover)
++                const CDRMDisplayWatch::LiveMover& mover,
++                bool unseen)
+ {
+-  const int state = StateNow();
++  int state = StateNow();
++  if (unseen)
++    state = (state & ~STATE_MODAL) | STATE_DARK;
+   if (state & STATE_STOPPING)
+     return ANSWER_STOPPING;
+   if (!(state & STATE_UP) || (state & (STATE_VIDEO | STATE_MODAL)))
+@@ -479,14 +485,16 @@ int RestartUnasked(const std::string& qualified)
+ // Hades: Kodi is started again, which takes the panel of the machine, for a display that has
+ // stayed away (CDRMDisplayWatch::GoneToPanel()): never under something that plays, a dialog or a
+ // display that sleeps, and only where its way back is left too. What tells the display is noted
+-// down first: without it, its way back would be a question.
+-int MoveToPanel(const DRMGoneNote& note)
++// down first: without it, its way back would be a question. \param dialog a dialog was open as that
++// was decided, which nobody sees (GONE_PANEL_DIALOG_MS): it is not in the way
++int MoveToPanel(const DRMGoneNote& note, bool dialog)
+ {
+   const int state = StateNow();
+   if (state & STATE_STOPPING)
+     return GONE_STOPPING;
+   if (!(state & STATE_UP) ||
+-      (state & (STATE_PLAYING | STATE_VIDEO | STATE_MODAL | STATE_BUSY | STATE_DARK)))
++      (state & (STATE_PLAYING | STATE_VIDEO | STATE_BUSY | STATE_DARK)) ||
++      (!dialog && (state & STATE_MODAL)))
+     return GONE_LATER;
+   if (!RoomToPanelAndBack(MovesMade(), UNASKED_MOVES, note.panel, note.gone))
+     return GONE_SPENT;
+@@ -1218,8 +1226,9 @@ int CDRMDisplayWatch::Offer(const DRMOutput& output, DRMTake take, const char* w
+                name, m_inUse.name, how);
+ 
+   const LiveMover mover = m_moveLive;
+-  const int answer =
+-      CallApp([plain, name, take, mover] { return PutQuestion(plain, name, take, mover); }, 30s);
++  const bool unseen = m_goneAt.load(std::memory_order_acquire) != 0;
++  const int answer = CallApp([plain, name, take, mover, unseen]
++                             { return PutQuestion(plain, name, take, mover, unseen); }, 30s);
+   if (m_bStop)
+     return settled(OFFER_SETTLED);
+ 
+@@ -1383,7 +1392,8 @@ bool CDRMDisplayWatch::GoneToPanel()
+   }
+   facts.playing = (state & (STATE_PLAYING | STATE_VIDEO)) != 0;
+   facts.asleep = (state & STATE_DARK) != 0;
+-  facts.busy = !(state & STATE_UP) || (state & (STATE_MODAL | STATE_BUSY)) != 0;
++  facts.busy = !(state & STATE_UP) || (state & STATE_BUSY) != 0;
++  facts.dialog = (state & STATE_MODAL) != 0;
+   // (the time away counts from the end of what played, and from the waking of the display)
+   if (facts.playing || facts.asleep)
+     m_goneQuietFrom = now;
+@@ -1450,7 +1460,8 @@ bool CDRMDisplayWatch::GoneToPanel()
+   }
+ 
+   const DRMGoneNote note{QualifiedOutputName(panel), QualifiedOutputName(inUse), m_inUseEdid};
+-  const int result = CallApp([note] { return MoveToPanel(note); }, 5s);
++  const bool dialog = facts.dialog;
++  const int result = CallApp([note, dialog] { return MoveToPanel(note, dialog); }, 5s);
+   if (m_bStop)
+     return false;
+ 
+@@ -1702,9 +1713,12 @@ void CDRMDisplayWatch::Watch()
+       continue;
+     }
+ 
+-    // (with no output there is no interface to wait for, and no dialog that anyone sees)
++    // (with no output there is no interface to wait for, and no dialog that anyone sees; Hades: nor
++    // where the display of the output in use has gone)
++    const bool unseen = m_goneAt.load(std::memory_order_acquire) != 0;
+     if (state < 0 || (state & STATE_STOPPING) ||
+-        (!m_inUse.name.empty() && (!(state & STATE_UP) || (state & STATE_MODAL))))
++        (!m_inUse.name.empty() &&
++         (!(state & STATE_UP) || ((state & STATE_MODAL) && !unseen))))
+     {
+       notBefore = now + RETRY_TIME;
+       continue;
+diff --git a/xbmc/windowing/gbm/drm/DRMOutputChoice.h b/xbmc/windowing/gbm/drm/DRMOutputChoice.h
+index e4f3231a904a63a1a95279a914d2715b4acd29d6..3abda043fe99db4cc28a0a6223e1ff0e48761012 100644
+--- a/xbmc/windowing/gbm/drm/DRMOutputChoice.h
++++ b/xbmc/windowing/gbm/drm/DRMOutputChoice.h
+@@ -1060,6 +1060,9 @@ inline DRMOutput PanelOfDevice(const DRMLook& look, const std::string& node)
+  *        the panel of the machine (WhenInUseGone())
+  */
+ inline constexpr int64_t GONE_PANEL_MS = 10000;
++//! ... and while a dialog is open, which nobody sees by then: longer, as it may be the one of
++//! something that goes on by itself (a stream that is being opened)
++inline constexpr int64_t GONE_PANEL_DIALOG_MS = 30000;
+ 
+ /*!
+  * \brief Hades: what decides whether Kodi shows itself on the panel of the machine while the
+@@ -1072,9 +1075,9 @@ struct DRMGoneFacts
+   bool knownDisplay{false}; //!< what tells the display that went from another is known (EdidSum())
+   bool playing{false}; //!< something plays, or a video is being set up
+   bool asleep{false}; //!< Kodi has put its display to sleep
+-  //! the interface is not up, a dialog waits for the user, a library is being updated, a
+-  //! recording runs or is about to
++  //! the interface is not up, a library is being updated, a recording runs or is about to
+   bool busy{false};
++  bool dialog{false}; //!< a dialog is open that waits for the user
+   DRMLid lid{DRMLid::UNKNOWN};
+   //! how long the display has been away with nothing played and Kodi's display awake
+   int64_t quietMs{0};
+@@ -1113,7 +1116,9 @@ enum class DRMGoneStep
+  *   open);
+  * - away for GONE_PANEL_MS with nothing played: never while something plays, the time counting
+  *   from its end and from the waking of a display that Kodi put to sleep; never while Kodi is busy
+- *   (a dialog that waits for the user, a library that is updated, a recording);
++ *   (a library that is updated, a recording). A dialog that is open only makes it longer
++ *   (GONE_PANEL_DIALOG_MS): it waits for an answer on a display that is not there, and would keep
++ *   every display dark for good;
+  * - the display that went is known by its EDID, which tells its way back from another display,
+  *   and Kodi may still be started again unasked twice in this run of the system, for neither of
+  *   the two outputs yet: to the panel, and back (RoomToPanelAndBack()).
+@@ -1149,8 +1154,7 @@ inline DRMGoneStep WhenInUseGone(const DRMGoneFacts& f, const char*& why)
+   }
+   if (f.busy)
+   {
+-    why = "Kodi is busy (a dialog waits for the user, a library is being updated, a recording, or "
+-          "the interface is not up)";
++    why = "Kodi is busy (a library is being updated, a recording, or the interface is not up)";
+     return DRMGoneStep::WAIT;
+   }
+   if (f.lid == DRMLid::CLOSED)
+@@ -1158,9 +1162,10 @@ inline DRMGoneStep WhenInUseGone(const DRMGoneFacts& f, const char*& why)
+     why = "the lid of the machine is closed";
+     return DRMGoneStep::WAIT;
+   }
+-  if (f.quietMs < GONE_PANEL_MS)
++  if (f.quietMs < (f.dialog ? GONE_PANEL_DIALOG_MS : GONE_PANEL_MS))
+   {
+-    why = "not away for long enough yet";
++    why = f.dialog ? "not away for long enough yet, with a dialog open"
++                   : "not away for long enough yet";
+     return DRMGoneStep::WAIT;
+   }
+   if (!f.looked)
