@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dom Cobley <popcornmix@gmail.com>
+Date: Thu, 5 Nov 2026 22:33:55 +0000
+Subject: [PATCH] [guilib] Allocate the glyph lookup table of each font style
+ on use
+
+Every font has a lookup table for the first 4096 glyphs in all 7
+styles, 229 kB that is mostly empty, as a font is usually drawn in one
+or two styles. With Estuary on a Raspberry Pi 5 the 17 fonts of the
+home screen hold 3.9 MB of these tables.
+
+Allocate the table of a style when its first glyph is cached. This
+saves 3.5 MB on the home screen.
+
+(cherry picked from commit 78baeb17ad7b1401be1a272029e40e196b383543)
+---
+ xbmc/guilib/GUIFontTTF.cpp | 28 ++++++++++++++++------------
+ xbmc/guilib/GUIFontTTF.h   |  6 +++---
+ 2 files changed, 19 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/guilib/GUIFontTTF.cpp b/xbmc/guilib/GUIFontTTF.cpp
+index b8f59730d64b9b8d76cc4467fa267bff8c048c48..4941a521b02714e32e35b950ab4a23bbd63cf03d 100644
+--- a/xbmc/guilib/GUIFontTTF.cpp
++++ b/xbmc/guilib/GUIFontTTF.cpp
+@@ -542,7 +542,8 @@ void CGUIFontTTF::ClearCharacterCache()
+   m_texture = nullptr;
+   m_char.clear();
+   m_char.reserve(CHAR_CHUNK);
+-  memset(m_charquick, 0, sizeof(m_charquick));
++  for (auto& table : m_charquick)
++    table.reset();
+   // set the posX and posY so that our texture will be created on first character write.
+   m_posX = m_textureWidth;
+   m_posY = -static_cast<int>(GetTextureLineHeight());
+@@ -554,7 +555,8 @@ void CGUIFontTTF::Clear()
+ {
+   m_texture.reset();
+   m_texture = nullptr;
+-  memset(m_charquick, 0, sizeof(m_charquick));
++  for (auto& table : m_charquick)
++    table.reset();
+   m_posX = 0;
+   m_posY = 0;
+   m_nestedBeginCount = 0;
+@@ -1399,12 +1401,11 @@ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr,
+     style = 0;
+ 
+   // quick access to the most frequently used glyphs
+-  if (glyphIndex < MAX_GLYPH_IDX)
++  if (glyphIndex < MAX_GLYPH_IDX && style < m_charquick.size())
+   {
+-    character_t ch = (style << 12) | glyphIndex; // 2^12 = 4096
+-
+-    if (ch < LOOKUPTABLE_SIZE && m_charquick[ch])
+-      return m_charquick[ch];
++    const auto& table = m_charquick[style];
++    if (table && table[glyphIndex])
++      return table[glyphIndex];
+   }
+ 
+   // letters are stored based on style and glyph
+@@ -1470,11 +1471,14 @@ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr,
+   {
+     if (m_char[i].m_glyphIndex < MAX_GLYPH_IDX)
+     {
+-      // >> 16 is style (0-6), then 16 - 12 (>> 4) is equivalent to style * 4096
+-      character_t ch = ((m_char[i].m_glyphAndStyle & 0xffff0000) >> 4) | m_char[i].m_glyphIndex;
+-
+-      if (ch < LOOKUPTABLE_SIZE)
+-        m_charquick[ch] = m_char.data() + i;
++      const size_t charStyle = (m_char[i].m_glyphAndStyle & 0xffff0000) >> 16;
++      if (charStyle < m_charquick.size())
++      {
++        auto& table = m_charquick[charStyle];
++        if (!table)
++          table = std::make_unique<Character*[]>(MAX_GLYPH_IDX);
++        table[m_char[i].m_glyphIndex] = m_char.data() + i;
++      }
+     }
+   }
+ 
+diff --git a/xbmc/guilib/GUIFontTTF.h b/xbmc/guilib/GUIFontTTF.h
+index 8158107fd35b16b22ddfd5d54e39d60af75df1f6..c5c58e628862d2d8a8a0ae0bf4aed35670481c26 100644
+--- a/xbmc/guilib/GUIFontTTF.h
++++ b/xbmc/guilib/GUIFontTTF.h
+@@ -12,6 +12,7 @@
+ #include "utils/ColorUtils.h"
+ #include "utils/Geometry.h"
+ 
++#include <array>
+ #include <memory>
+ #include <stdint.h>
+ #include <string>
+@@ -78,7 +79,6 @@ class CGUIFontTTF
+   // use lookup table for the first 4096 glyphs (almost any letter or symbol) to
+   // speed up GUI rendering and decrease CPU usage and less memory reallocations
+   static constexpr int MAX_GLYPH_IDX = 4096;
+-  static constexpr size_t LOOKUPTABLE_SIZE = MAX_GLYPH_IDX * FONT_STYLES_COUNT;
+ 
+   friend class CGUIFont;
+ 
+@@ -224,8 +224,8 @@ protected:
+ 
+   std::vector<Character> m_char; // our characters
+ 
+-  // room for the first MAX_GLYPH_IDX glyphs in 7 styles
+-  Character* m_charquick[LOOKUPTABLE_SIZE]{nullptr};
++  // room for the first MAX_GLYPH_IDX glyphs of each style, allocated when the style is first used
++  std::array<std::unique_ptr<Character*[]>, FONT_STYLES_COUNT> m_charquick;
+ 
+   bool m_ellipseCached{false};
+   float m_ellipsesWidth{0.0f}; // this is used every character (width of '.')
