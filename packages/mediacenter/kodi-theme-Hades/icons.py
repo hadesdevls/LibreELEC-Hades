@@ -213,6 +213,27 @@ Icon().box(10, 18, 110, 102, 10).line((10, 44), (110, 44)).line((40, 44), (40, 1
 Icon().box(26, 54, 94, 106, 10).arc(60, 40, 24, 180, 360, 28).line((36, 40), (36, 54)).line((84, 40), (84, 54)).dot(60, 80, 7).save("lock")
 Icon().line((14, 28), (106, 28)).line((14, 60), (106, 60)).line((14, 92), (106, 92)).dot(40, 28, 13).dot(78, 60, 13).dot(48, 92, 13).save("tune")
 
+# what a folder holds: the kinds of the library and of the add-ons, and the drives
+Icon().line((14, 56), (14, 14), (56, 14), (106, 64), (64, 106), closed=True).dot(37, 37, 7).save("tag")
+Icon().ring(60, 60, 46).line((14, 60), (106, 60)).arc(98, 60, 60, 130, 230).arc(22, 60, 60, -50, 50).save("globe")
+Icon().box(26, 12, 94, 108, 8).line((52, 108), (52, 88), (68, 88), (68, 108)).dot(46, 34, 5).dot(74, 34, 5).dot(46, 60, 5).dot(74, 60, 5).save("studio")
+Icon().box(12, 34, 108, 86, 10).line((28, 60), (64, 60)).dot(90, 60, 6).save("drive")
+Icon().line((60, 100), (60, 20)).line((48, 34), (60, 18), (72, 34)).line((60, 84), (34, 66), (34, 52)).line((60, 72), (86, 56), (86, 44)) \
+    .dot(60, 102, 9).dot(34, 48, 7).block(79, 32, 93, 46, 2).save("usb")
+Icon().ring(60, 60, 46).dot(38, 50, 6).dot(60, 36, 6).dot(82, 50, 6).ring(70, 80, 9).save("palette")
+Icon().arc(60, 60, 46, 9.2, 267.5).arc(78, 44, 36, 40.4, 236.3).save("moon")
+Icon().box(38, 8, 82, 112, 14).ring(60, 36, 10).line((52, 66), (68, 66)).line((52, 84), (68, 84)).save("remote")
+Icon().arc(62, 60, 44, 160, -135).line((31, 29), (10, 49)).line((10, 21), (10, 49), (38, 49)).line((62, 60), (62, 36)).line((62, 60), (79, 70)).save("history")
+Icon().line((22, 104), (22, 66)).line((60, 104), (60, 16)).line((98, 104), (98, 42)).save("ranking")
+Icon().line((70, 12), (30, 12)).arc(30, 22, 10, 270, 180).line((20, 22), (20, 98)).arc(30, 98, 10, 180, 90).line((30, 108), (90, 108)) \
+    .arc(90, 98, 10, 90, 0).line((100, 98), (100, 42), (70, 12), (70, 42), (100, 42)).save("file")
+word("Aa").save("letters")
+
+# the disc of a notification: what it is about, cut out of it
+Icon().dot(60, 60, 50).line((60, 56), (60, 88), width=11, fill=0).dot(60, 34, 7, 0).save("notice-info")
+Icon().dot(60, 60, 50).line((60, 30), (60, 66), width=11, fill=0).dot(60, 87, 7, 0).save("notice-warning")
+Icon().dot(60, 60, 50).line((43, 43), (77, 77), width=11, fill=0).line((77, 43), (43, 77), width=11, fill=0).save("notice-error")
+
 # the player
 Icon().block(30, 18, 50, 102, 5).block(70, 18, 90, 102, 5).save("pause")
 Icon().block(22, 22, 98, 98, 10).save("stop")
