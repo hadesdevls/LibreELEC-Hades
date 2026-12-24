@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Fri, 9 Oct 2026 20:05:23 +0100
+Subject: [PATCH] [VideoPlayer] Keep a hidden subtitle selected when its stream
+ is closed (#29624)
+
+Player.GetProperties reported currentsubtitle as an empty object, permanently,
+after a sequence a client cannot avoid: select a subtitle, hide it, then change
+any other stream.
+
+Hiding a bitmap subtitle whose language differs from the audio's closes its
+stream, in the PLAYER_SET_SUBTITLESTREAM_VISIBLE handler. That is deliberate -
+image subtitles are only kept open to parse the forced flag on each image. But
+the stream is closed while the subtitle is still the selected one, and
+UpdateContentState derives all three reported indices from the streams that are
+open. It runs at the tail of every OpenStream, so the next stream open of any
+type - an audio change, a seek - recomputed the subtitle index as -1 and the
+selection was gone.
+
+Nothing brought it back, because the re-enable path spells recovery as
+SetSubtitle(GetSubtitle()): once the index was -1 it re-selected -1, so turning
+subtitles back on could not restore it. That is the "never changes" of
+xbmc/xbmc#20290 and xbmc/xbmc#16770.
+
+The selected index now outlives the stream. It is remembered whenever it
+resolves to an open stream, used as the fallback when it does not, bounded by
+the current subtitle count, and reset per playback in OnStartup so it cannot
+leak into the next item. Recovery then works on its own, since GetSubtitle no
+longer returns -1 for a subtitle that is merely hidden.
+
+The condition is narrow, which is why this survived so long: the closing branch
+is reachable only for DVD, PGS and DVB subtitles, so no text subtitle
+reproduces it.
+
+CApplicationPlayer caches the three stream indices for a second, and the cache
+was not invalidated when a subtitle was hidden - the one operation that changes
+the index without going through SetSubtitle. Its cached members were also
+uninitialised and never reset, so they outlived the player they described, and
+with no player at all the accessors reported stream 0 rather than none.
+
+The null guards in UpdateContentState are unreachable in production, where it is
+only ever called from OpenStream, but they let the case be covered by a test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a2de12747a94ca79e929914b4fc5269385c2a203)
+
+Hades: the choice is kept where this tree already keeps the one of a stream
+read in place of a hidden one (m_subtitleStandInFor), by its stream and not
+by its index, so it also survives a change of the list. The test of the
+original is not taken, as it checks the index it keeps.
+---
+ xbmc/application/ApplicationPlayer.cpp | 17 ++++++++++++++---
+ xbmc/application/ApplicationPlayer.h   |  6 +++---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 10 +++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  7 ++++++-
+ 4 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 8fdcb3371b2adcdea637147edbba4548bfdc0487..1e0298ae93a279b03a64e42bc33a0edb2694d395 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -75,6 +75,15 @@ std::shared_ptr<IPlayer> CApplicationPlayer::LetGoOfPlayer()
+     CDataCacheCore::GetInstance().SetPlayerOwner(nullptr);
+   std::shared_ptr<IPlayer> player = std::move(m_pPlayer);
+   m_pPlayer.reset();
++
++  // the cached stream indices describe the player that has just gone away
++  m_iAudioStream = -1;
++  m_iVideoStream = -1;
++  m_iSubtitleStream = -1;
++  m_audioStreamUpdate.SetExpired();
++  m_videoStreamUpdate.SetExpired();
++  m_subtitleStreamUpdate.SetExpired();
++
+   if (player && player.use_count() > 1)
+   {
+     CLog::LogF(LOGINFO, "another thread still holds the player: it is destroyed once it lets go");
+@@ -588,7 +597,7 @@ int CApplicationPlayer::GetAudioStream()
+     return m_iAudioStream;
+   }
+   else
+-    return 0;
++    return -1;
+ }
+ 
+ int CApplicationPlayer::GetSubtitle()
+@@ -604,7 +613,7 @@ int CApplicationPlayer::GetSubtitle()
+     return m_iSubtitleStream;
+   }
+   else
+-    return 0;
++    return -1;
+ }
+ 
+ bool CApplicationPlayer::GetSubtitleVisible() const
+@@ -774,7 +783,7 @@ int CApplicationPlayer::GetVideoStream()
+     return m_iVideoStream;
+   }
+   else
+-    return 0;
++    return -1;
+ }
+ 
+ int CApplicationPlayer::GetVideoStreamCount() const
+@@ -821,6 +830,8 @@ void CApplicationPlayer::SetSubtitleVisible(bool bVisible)
+   if (player)
+   {
+     player->SetSubtitleVisible(bVisible);
++    // hiding a subtitle can close its stream, which changes the reported index
++    m_subtitleStreamUpdate.SetExpired();
+   }
+ }
+ 
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index 67565165ae12c1474d28631d6f0cc2e032f9d041..dd602fd7d7e520787e1501d92289b682ab6c190e 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -251,11 +251,11 @@ private:
+ 
+   // cache player state
+   XbmcThreads::EndTime<> m_audioStreamUpdate;
+-  int m_iAudioStream;
++  int m_iAudioStream{-1};
+   XbmcThreads::EndTime<> m_videoStreamUpdate;
+-  int m_iVideoStream;
++  int m_iVideoStream{-1};
+   XbmcThreads::EndTime<> m_subtitleStreamUpdate;
+-  int m_iSubtitleStream;
++  int m_iSubtitleStream{-1};
+ 
+   struct SNextItem
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index e353cc5a9133633359baf5617fe03ac7a4c148a4..1cf4b106d3b14ffd1ed31166bb06ed9182c66e15 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1716,6 +1716,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+         if (!forcedRead && !visible && StreamUtils::IsCodecSupportForcedOverlay(stream.codecId) &&
+             !stream.language.Matches(as.language))
+         {
++          KeepHiddenChoice(stream);
+           valid = false;
+         }
+       }
+@@ -5440,6 +5441,7 @@ void CVideoPlayer::HandleMessages()
+       if (!forcedRead && !isVisible && StreamUtils::IsCodecSupportForcedOverlay(chosen.codecId) &&
+           !chosen.language.Matches(as.language))
+       {
++        KeepHiddenChoice(chosen);
+         CloseStream(m_CurrentSubtitle, false);
+       }
+     }
+@@ -7545,6 +7547,12 @@ void CVideoPlayer::ForgetForcedStandIn()
+   UpdateContentState();
+ }
+ 
++void CVideoPlayer::KeepHiddenChoice(const SelectionStream& chosen)
++{
++  if (STREAM_SOURCE_MASK(chosen.source) != STREAM_SOURCE_NAV)
++    m_subtitleStandInFor = {chosen.source, chosen.demuxerId, chosen.id};
++}
++
+ bool CVideoPlayer::OpenTeletextStream(CDVDStreamInfo& hint)
+ {
+   if (!m_VideoPlayerTeletext->CheckStream(hint))
+@@ -9628,7 +9636,7 @@ void CVideoPlayer::UpdateContentState()
+       m_SelectionStreams.TypeIndexOf(StreamType::SUBTITLE, m_CurrentSubtitle.source,
+                                      m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id);
+   // Hades: the stream chosen, where another one stands in for it while the subtitles are hidden
+-  // (ReadForcedInAudioLanguage())
++  // (ReadForcedInAudioLanguage()) or its own is closed (KeepHiddenChoice())
+   if (m_subtitleStandInFor.source != STREAM_SOURCE_NONE)
+   {
+     const int chosen{m_SelectionStreams.TypeIndexOf(
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 1933d78650524b7cbbc24d2779ba2afee38dd5d2..19f4272c27b00bb8222c62f6cc62904f8dd8bcc4 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -540,6 +540,9 @@ protected:
+   void EndForcedStandIn();
+   //! Hades: the stream that stands in is forgotten: the one read becomes the one chosen
+   void ForgetForcedStandIn();
++  //! Hades: the hidden stream \p chosen is about to be closed, with none read in its place, and
++  //! stays the one chosen. A DVD's navigator keeps the choice of its own streams.
++  void KeepHiddenChoice(const SelectionStream& chosen);
+ 
+   enum SubtitleChange
+   {
+@@ -829,7 +832,9 @@ protected:
+    * \brief Hades: the subtitle stream chosen while another one, in the language of the audio, is
+    *        read in its place with the subtitles hidden (ReadForcedInAudioLanguage()): the one the
+    *        player reports as chosen, and the one shown when the subtitles are turned on again.
+-   *        Its source is STREAM_SOURCE_NONE where none stands in.
++   *        Also the one chosen where its stream was closed as it was hidden, with none read in its
++   *        place (KeepHiddenChoice()). Its source is STREAM_SOURCE_NONE where the stream open is
++   *        the one chosen.
+    */
+   struct
+   {
