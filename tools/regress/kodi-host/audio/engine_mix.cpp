@@ -39,7 +39,11 @@ public:
 
   bool Queue(CSampleBuffer* buffer, float value)
   {
-    if (!buffer || !m_processingBuffers->Create(10, false, false))
+    if (!buffer)
+      return false;
+    if (!m_prepared)
+      m_prepared = m_processingBuffers->Create(10, false, false);
+    if (!m_prepared)
       return false;
     auto& packet = *buffer->pkt;
     if (packet.max_nb_samples != FRAMES || !packet.data || !packet.data[0])
@@ -76,6 +80,10 @@ public:
 
   int FadeRemaining() const { return m_fadingSamples; }
   size_t Queued() const { return m_processingBuffers->m_outputSamples.size(); }
+  const CSampleBuffer& NextBuffer() const { return *m_processingBuffers->m_outputSamples.front(); }
+
+private:
+  bool m_prepared{false};
 };
 
 class Mixer final : public CActiveAE
@@ -208,5 +216,150 @@ TEST(AudioMix, DelayBehindAnotherStream)
     ExpectSamples(*out, 0, FRAMES, delayedFirst ? SECOND : FIRST);
     out->Return();
     EXPECT_EQ(available, mixer.Available());
+  }
+}
+
+// After a shorter first packet, the next mix must start on the exact
+// remaining frame of the second input, without inserting a silent gap.
+TEST(AudioMix, LongerSecondInputKeepsItsTimeAndSamples)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    for (int skip : {1, 48, 95, 96})
+    {
+      for (bool gain : {false, true})
+      {
+        auto format = Stereo(layout);
+        Mixer mixer;
+        CActiveAEBufferPool pool(format);
+        Input first(format, 1, mixer);
+        Input second(format, 2, mixer);
+        ASSERT_TRUE(pool.Create(10));
+        ASSERT_TRUE(mixer.Prepare(format, first, second));
+        if (gain)
+          second.Amplify();
+        const auto value = [](int frame, int speaker) {
+          return static_cast<float>(frame + 1) / (speaker ? -1024.f : 1024.f);
+        };
+        int consumed = 0;
+        for (int block = 0; block < 3; ++block)
+        {
+          auto* lead = pool.GetFreeBuffer();
+          ASSERT_TRUE(first.Queue(lead, 0));
+          lead->pkt->nb_samples = block == 0 ? FRAMES - skip : (block == 1 ? FRAMES : skip);
+          if (block != 2)
+          {
+            auto* track = pool.GetFreeBuffer();
+            ASSERT_TRUE(second.Queue(track, 0));
+            track->timestamp = 1000 + block * 2.0 + 0.25;
+            track->pkt_start_offset = 12;
+            auto& pkt = *track->pkt;
+            for (int i = 0; i < FRAMES; ++i)
+              for (int ch = 0; ch < 2; ++ch)
+                reinterpret_cast<float*>(pkt.data[ch % pkt.planes])[i * 2 / pkt.planes +
+                                                                    ch / pkt.planes] =
+                    value(block * FRAMES + i, ch);
+          }
+          auto* buf = mixer.Step();
+          ASSERT_NE(nullptr, buf);
+          const auto& packet = *buf->pkt;
+          ASSERT_EQ(lead->pkt->nb_samples, packet.nb_samples);
+          for (int i = 0; i < packet.nb_samples; ++i)
+            for (int ch = 0; ch < 2; ++ch)
+              ASSERT_FLOAT_EQ(value(consumed + i, ch) * (gain ? 2.f : 1.f),
+                              reinterpret_cast<const float*>(
+                                  packet.data[ch % packet.planes])[i * 2 / packet.planes +
+                                                                  ch / packet.planes]);
+          consumed += packet.nb_samples;
+          buf->Return();
+          ASSERT_EQ(block == 2 ? 0u : 1u, second.Queued());
+          if (block != 2)
+          {
+            const auto& remaining = second.NextBuffer();
+            ASSERT_TRUE(remaining.timestamp.has_value());
+            EXPECT_NEAR(1000 + consumed / 48.0,
+                        *remaining.timestamp - remaining.pkt_start_offset / 48.0, 1.e-9);
+            EXPECT_EQ(skip, remaining.pkt->nb_samples);
+          }
+        }
+        EXPECT_EQ(2 * FRAMES, consumed);
+        EXPECT_EQ(pool.m_allSamples.size(), pool.m_freeSamples.size());
+      }
+    }
+  }
+}
+
+TEST(AudioMix, SyncAndMixAdvanceTheSameSourceClock)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    auto format = Stereo(layout);
+    Mixer mixer;
+    CActiveAEBufferPool pool(format);
+    Input first(format, 1, mixer);
+    Input second(format, 2, mixer);
+    ASSERT_TRUE(pool.Create(10));
+    ASSERT_TRUE(mixer.Prepare(format, first, second));
+    auto* lead = pool.GetFreeBuffer();
+    auto* track = pool.GetFreeBuffer();
+    ASSERT_TRUE(first.Queue(lead, 0));
+    ASSERT_TRUE(second.Queue(track, SECOND));
+    lead->pkt->nb_samples = 24;
+    second.Adjust(-1.0);
+    track->timestamp = 0.25;
+    track->pkt_start_offset = 12;
+    auto* out = mixer.Step();
+    ASSERT_NE(nullptr, out);
+    ASSERT_EQ(24, out->pkt->nb_samples);
+    out->Return();
+    ASSERT_EQ(1u, second.Queued());
+    const auto& tail = second.NextBuffer();
+    EXPECT_EQ(24, tail.pkt->nb_samples);
+    ASSERT_TRUE(tail.timestamp.has_value());
+    EXPECT_NEAR(1.5, *tail.timestamp - tail.pkt_start_offset / 48.0, 1.e-9);
+  }
+}
+
+TEST(AudioMix, ADiscontinuityStaysSeparateFromAFadingTail)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    for (bool timed : {false, true})
+    {
+      auto format = Stereo(layout);
+      Mixer mixer;
+      CActiveAEBufferPool pool(format);
+      Input first(format, 1, mixer);
+      Input second(format, 2, mixer);
+      ASSERT_TRUE(pool.Create(10));
+      ASSERT_TRUE(mixer.Prepare(format, first, second));
+      auto* lead = pool.GetFreeBuffer();
+      auto* track = pool.GetFreeBuffer();
+      auto* next = pool.GetFreeBuffer();
+      ASSERT_TRUE(first.Queue(lead, 0));
+      ASSERT_TRUE(second.Queue(track, SECOND));
+      ASSERT_TRUE(second.Queue(next, -SECOND));
+      lead->pkt->nb_samples = 48;
+      if (timed)
+        track->timestamp = 0.;
+      next->timestamp = 900.;
+      second.Fade();
+      auto* out = mixer.Step();
+      ASSERT_NE(nullptr, out);
+      EXPECT_EQ(144, second.FadeRemaining());
+      out->Return();
+      EXPECT_EQ(2u, second.Queued());
+      ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), 0));
+      out = mixer.Step();
+      ASSERT_NE(nullptr, out);
+      EXPECT_EQ(96, second.FadeRemaining());
+      ExpectSamples(*out, 48, 96, 0);
+      out->Return();
+      ASSERT_EQ(1u, second.Queued());
+      EXPECT_EQ(next, &second.NextBuffer());
+      EXPECT_EQ(FRAMES, next->pkt->nb_samples);
+      EXPECT_EQ(900., next->timestamp);
+      EXPECT_FALSE(track->mixTail);
+    }
   }
 }

@@ -4132,6 +4132,18 @@ MUTANTS = [
     m('audio-mix-length-before', AAE,
       [('            nb_loops = std::min(nb_loops, mix->pkt->nb_samples);\n', '')],
       {'audio-mix': 2}),
+    m('audio-mix-fill-tail', AAE,
+      [('      KeepMixTail(next, count);', '      next.mixTail = false;')], {'audio-mix': 2}),
+    m('audio-mix-early-time', AAE,
+      [('        ConsumeFrames(*buf, framesToSkip);',
+        '        const auto prior = buf->timestamp;\n'
+        '        const int offset = buf->pkt_start_offset;\n'
+        '        ConsumeFrames(*buf, framesToSkip);\n'
+        '        buf->timestamp = prior;\n'
+        '        buf->pkt_start_offset = offset;')], {'audio-mix': 2}),
+    m('audio-mix-join-gap', AAE,
+      [('if (!std::isfinite(gap) || std::abs(gap) > 0.5)', 'if (!std::isfinite(gap))')],
+      {'audio-mix': 2}),
     m('audio-mix-reserve-before', AAE,
       [('            else\n'
         '              tmp->Return(); // The mix already has a buffer. This pause will not reach the sink.\n', '')],

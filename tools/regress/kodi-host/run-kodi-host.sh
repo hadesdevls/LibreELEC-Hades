@@ -1791,6 +1791,9 @@ mix_cases() {
     positive) ;;
     audio-mix-length-before) failed=ShorterAfterSync ;;
     audio-mix-reserve-before) failed=DelayBehindAnotherStream ;;
+    audio-mix-fill-tail) failed=LongerSecondInputKeepsItsTimeAndSamples ;;
+    audio-mix-early-time) failed=SyncAndMixAdvanceTheSameSourceClock ;;
+    audio-mix-join-gap) failed=ADiscontinuityStaysSeparateFromAFadingTail ;;
     *) return 1 ;;
   esac
   awk -v bad="$failed" '
@@ -1807,7 +1810,7 @@ mix_cases() {
       else exit 1
     }
     END {
-      if (count!=3 || (bad!="" && !(bad in tests))) exit 1
+      if (count!=6 || (bad!="" && !(bad in tests))) exit 1
       for (t in tests)
         if (tests[t]!=1 || run[t]!=1 || failed[t]+0!=2*(t==bad) || ok[t]+0!=(t!=bad)) exit 1
     }
