@@ -7,11 +7,12 @@
 // decoder that keeps ahead (the player waited 0, 0.06 and 13.5 ms a picture: 17000 and 74 "pictures a second" in the
 // log before), one that holds the playback back, and a video whose rate is not known; Worked() itself is unchanged
 // (the same slow windows and the same verdict); and, in the source of the tree, the periodic line of
-// CMultiviewPacker::Paced() says it so.
+// CMultiviewPacker::Paced() says it so. Time the same pairs separately with a simulated clock.
 // Built with -DOLD_RULE (the figure as a rate of pictures a second), which must fail.
 // Prints a FAIL line for each failed check, then "MV-WORK PASSED|FAILED (<n> failed)".
 #include "cores/VideoPlayer/MultiviewChoice.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -72,6 +73,72 @@ bool Near(double a, double b)
 {
   return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b));
 }
+#ifndef OLD_RULE
+void TestSpan()
+{
+  using namespace std::chrono;
+  constexpr double rate = 48000.0 / 1001.0;
+  MV::Work work;
+  MV::WorkSpan span;
+  steady_clock::time_point time{};
+  unsigned int reads = 0;
+  bool slow = false;
+  const auto pair = [&](bool judged, double fps, double busyMs)
+  {
+    slow = MV::Worked(work, busyMs, fps, judged);
+    return span.Advance(work, judged && fps > 0.0, [&]
+    {
+      ++reads;
+      return time;
+    });
+  };
+  const auto window = [&](int ms, double busyMs)
+  {
+    for (unsigned int i = 1; i < MV::WORK_WINDOW; ++i)
+    {
+      time += milliseconds(1);
+      check(!pair(true, rate, busyMs), "a partial window has no time to report");
+    }
+    time += milliseconds(ms - static_cast<int>(MV::WORK_WINDOW) + 1);
+    return pair(true, rate, busyMs);
+  };
+  for (unsigned int i = 0; i < MV::WORK_SKIP; ++i)
+  {
+    time += seconds(1);
+    check(!pair(true, rate, 200.0), "grace: exclude startup time");
+  }
+  check(reads == 1, "one clock read at the end of the grace period");
+  for (const int ms : {1837, 1757, 1001})
+  {
+    const auto elapsed = window(ms, 17.0);
+    const auto said = MV::SayWork(work, rate);
+    check(elapsed && Near(*elapsed, ms), "time the whole window, including waits outside FFmpeg");
+    check(!slow && !said.holdsBack && Near(said.waitedMs, 17.0) &&
+              Near(said.pictureMs * MV::WORK_WINDOW, 1001.0),
+          "a long interval alone cannot force a fallback");
+  }
+  check(reads == 4, "read the clock only at window boundaries");
+  for (const bool judged : {false, true})
+  {
+    const auto before = reads;
+    time += seconds(5);
+    check(!pair(judged, judged ? 0.0 : rate, 500.0) && reads == before,
+          "an excluded pair cannot start a timer");
+    check(!window(1001, 17.0), "omit the span across an interruption");
+    const auto next = window(1001, 17.0);
+    check(next && Near(*next, 1001.0), "resume on the next complete interval");
+  }
+  check(!window(0, 17.0) && !window(-1, 17.0), "discard zero and negative intervals");
+  work = {};
+  span = {};
+  for (unsigned int i = 0; i < MV::WORK_SKIP; ++i)
+    check(!pair(true, rate, 1.0), "a seek starts a fresh interval");
+  const auto first = window(1520, 30.0);
+  check(first && Near(*first, 1520.0) && !slow, "one slow decoder window after a seek");
+  const auto second = window(1523, 30.0);
+  check(second && Near(*second, 1523.0) && slow, "the original decoder limit still applies");
+}
+#endif
 } // namespace
 
 int main()
@@ -126,6 +193,10 @@ int main()
   }
 #endif
 
+#ifndef OLD_RULE
+  TestSpan();
+#endif
+
   // the source
   const std::string packer = Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp");
   check(Count(packer, "KODI::MULTIVIEW::SayWork(m_work, fps)") == 1 &&
@@ -133,6 +204,14 @@ int main()
         "Paced(): the log says the time waited a picture (SayWork())");
   check(Count(packer, "\"CMultiviewPacker: the decoder of both views gives {:.1f} pictures of two views a \"") == 0,
         "Paced(): no rate that is not one");
+
+#ifndef OLD_RULE
+  check(Count(packer, "m_workSpan = {};") == 1 &&
+            Count(packer, "m_workSpan.Advance(m_work, judged && fps > 0.0,") == 1 &&
+            Count(packer, "*elapsed, WORK_WINDOW * said.pictureMs") == 1 &&
+            Count(packer, "the decoder keeps ahead") == 0,
+        "report elapsed time separately and reset on a seek");
+#endif
 
   std::printf("%d checks\n", checks);
   std::printf("MV-WORK %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
