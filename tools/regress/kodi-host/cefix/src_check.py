@@ -134,13 +134,17 @@ check('decoded-layout-one-translation',
 smbh = read('xbmc/platform/posix/filesystem/SMBFile.h')
 check('smb-power-state', re.search(r'class CSMB : public CCriticalSection, public CPowerState', smbh) is not None,
       'CSMB is no CPowerState')
-b = body(read('xbmc/platform/posix/filesystem/SMBFile.cpp'), r'^void CSMB::Init\(\)')
-check('smb-no-context-asleep', has(b, 'if (!m_context && !IsSleeping())'), 'Init() makes a context while asleep')
+smbf = read('xbmc/platform/posix/filesystem/SMBFile.cpp')
+b = body(smbf, r'^std::shared_ptr<CSmbContext> CSMB::NewContext\(')
+check('smb-no-context-asleep', b is not None and 0 <= b.find('  if (IsSleeping())\n    return {};\n') < b.find('smbc_new_context()'),
+      'NewContext() makes a context while asleep')
+check('smb-busy-of-the-pool', has(body(smbf, r'^bool CSMB::IsBusy\(\)'), 'return m_pool.WouldWait(MaxContextsPerServer());'),
+      'IsBusy() does not ask whether a call would wait')
 smbd = read('xbmc/platform/posix/filesystem/SMBDirectory.cpp')
 ok = True
 for f in ('Create', 'Remove', 'Exists'):
     b = body(smbd, r'^bool CSMBDirectory::%s\(' % f)
-    ok = ok and b is not None and re.search(r'smb\.Init\(\);\s+if \(!smb\.IsSmbValid\(\)\)\s+return false;', b) is not None
+    ok = ok and b is not None and re.search(r'context = smb\.GetContext\(url2\);\s+if \(!context\)\s+return false;', b) is not None
 check('smb-directory-checks-context', ok, 'Create(), Remove() or Exists() goes on without a context')
 pm = read('xbmc/powermanagement/PowerManager.cpp')
 b = body(pm, r'^void CPowerManager::OnSleep\(\)')

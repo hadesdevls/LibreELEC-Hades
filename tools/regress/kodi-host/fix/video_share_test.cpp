@@ -277,22 +277,36 @@ namespace fmt
 string runtime(const string& s) { return s; }
 string format(const string&, int) { return {}; }
 }
-struct Client : std::mutex
+struct SMBCCTX
 {
-  bool IsSmbValid() { return true; }
+};
+struct SMBCFILE
+{
+} opened;
+struct Client
+{
+  template<typename Function>
+  void Call(SMBCCTX& context, const Function& call)
+  {
+    call(&context);
+  }
 } smb;
-int smbc_opendir(const char*)
+SMBCFILE* OpenDir(SMBCCTX*, const char*)
 {
   ++session.attempts;
   if (session.attempts > 8)
     throw std::logic_error("Unbounded retry");
   if (session.replies.empty())
-    return 1;
+    return &opened;
   const int error = session.replies.front().error;
   session.replies.pop_front();
   if (error >= 0)
     errno = error;
-  return error ? -1 : 1;
+  return error ? nullptr : &opened;
+}
+auto smbc_getFunctionOpendir(SMBCCTX*)
+{
+  return OpenDir;
 }
 
 struct IDirectory
@@ -327,13 +341,14 @@ struct IDirectory
   }
   int Open(CURL urlIn)
   {
-    int fd = -1;
+    SMBCCTX context;
+    SMBCFILE* dir = nullptr;
     bool guest = true;
     string s;
     constexpr int DIR_FLAG_ALLOW_PROMPT = 4, m_flags = DIR_FLAG_ALLOW_PROMPT;
     errno = ECONNRESET;
     // @error@
-    return fd;
+    return dir ? 1 : -1;
   }
 };
 

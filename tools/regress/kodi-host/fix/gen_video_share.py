@@ -67,7 +67,8 @@ def generate():
                    body(account, "std::string CPasswordManager::GetServerLookup("),
         "retry": part((root / "filesystem/IDirectory.h").read_text(),
                       "  bool CanRetryListing()", "\n  }") + "\n  }",
-        "error": part(smb, "  int openErrno = 0;", "\n  if (fd < 0)\n  {\n    // write error"),
+        "error": part(smb, "  smb.Call(context,\n           [&](SMBCCTX* c)\n           {\n             errno = 0;",
+                      "\n  if (!dir)\n  {\n    // write error"),
         "listing": part(listing, "  // the listing owns all it uses:", "\n}\n"),
         "history": part(history, "const std::string& CDirectoryHistory::CPathHistoryItem::GetPath(",
                         "bool CDirectoryHistory::IsMusicSearchUrl(") +

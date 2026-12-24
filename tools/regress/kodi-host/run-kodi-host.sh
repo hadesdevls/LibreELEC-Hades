@@ -502,7 +502,8 @@
 #             renderer made here: replies that are late or never come, one stop, the deadline, the next song queued; and
 #             the playlists folder that its server and the remote access look for
 #   smbservers (2.1) the servers that smb:// lists (Kodi's TestSMBWSDiscoveryUtils and TestSMBZeroconfServers): the ones
-#             that answer WS-Discovery without the printers, and the ones that mDNS announces, each once
+#             that answer WS-Discovery without the printers, and the ones that mDNS announces, each once; and the
+#             connections of a server (Kodi's TestSMBContextPool): how many, whose, and when a call would wait
 #   photos    (2.1) the moving photos of a phone (Live Photo, Motion Photo): Kodi's MotionPhoto.cpp with its own tests, and
 #             what Hades adds (photos/photos_test.cpp): asked once, the clips off, nothing in the library, the clip in SDR
 #   discextras (2.1) the extras of a Blu-ray: what its titles play (MovieObject.bdmv), the names of its project, and an
@@ -4932,18 +4933,23 @@ build() {
     smbservers) mkdir -p "$3" && { GT=$(gtest) && $CXX ${WERR:-} $SAN -pthread -I "$GT" -I "$2/xbmc" "$F/SMBWSDiscoveryUtils.cpp" \
                     "$F/SMBZeroconfServers.cpp" "$F/test/TestSMBWSDiscoveryUtils.cpp" "$F/test/TestSMBZeroconfServers.cpp" \
                     "$RG_SHARED/gtest/main.o" "$RG_SHARED/gtest/gtest-all.o" -o "$3/t"; } > "$3/build.log" 2>&1 < /dev/null ;;
+    smbpool) mkdir -p "$3" && { GT=$(gtest) && $CXX ${WERR:-} $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I "$2/xbmc" \
+                 -I "$2/xbmc/platform/posix" -isystem "$GT" "$F/SMBContextPool.cpp" "$F/test/TestSMBContextPool.cpp" \
+                 "$2/xbmc/platform/posix/threads/RecursiveMutex.cpp" "$RG_SHARED/gtest/main.o" "$RG_SHARED/gtest/gtest-all.o" \
+                 -o "$3/t"; } > "$3/build.log" 2>&1 < /dev/null ;;
     *) build_before_smbservers "$@" ;;
   esac
 }
 eval "run_before_smbservers() $(declare -f run | tail -n +2)"
-run() { case $1 in smbservers) timeout 60 "$3/t" ;; *) run_before_smbservers "$@" ;; esac; }
+run() { case $1 in smbservers|smbpool) timeout 60 "$3/t" ;; *) run_before_smbservers "$@" ;; esac; }
 eval "pass_re_before_smbservers() $(declare -f pass_re | tail -n +2)"
-pass_re() { case $1 in smbservers) echo '^\[  PASSED  \] 39 tests\.$' ;; *) pass_re_before_smbservers "$@" ;; esac; }
+pass_re() { case $1 in smbservers) echo '^\[  PASSED  \] 39 tests\.$' ;; smbpool) echo '^\[  PASSED  \] 36 tests\.$' ;; *) pass_re_before_smbservers "$@" ;; esac; }
 eval "fail_re_before_smbservers() $(declare -f fail_re | tail -n +2)"
-fail_re() { case $1 in smbservers) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;; *) fail_re_before_smbservers "$@" ;; esac; }
+fail_re() { case $1 in smbservers|smbpool) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;; *) fail_re_before_smbservers "$@" ;; esac; }
 stage_smbservers() {
   check smbservers
-  mutants smbservers
+  check smbpool
+  mutants smbservers smbpool
   mutants_clean
 }
 STAGES="$STAGES smbservers"

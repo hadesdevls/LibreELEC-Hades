@@ -114,6 +114,7 @@ UPNPP = 'xbmc/network/upnp/UPnPPlayer.cpp'
 UPNPC = 'xbmc/network/upnp/UPnPPlayerController.h'
 SMBW = 'xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.cpp'
 SMBZ = 'xbmc/platform/posix/filesystem/SMBZeroconfServers.cpp'
+SMBP = 'xbmc/platform/posix/filesystem/SMBContextPool.cpp'
 MOTION = 'xbmc/pictures/MotionPhoto.cpp'
 SLIDES = 'xbmc/pictures/GUIWindowSlideShow.cpp'
 MOBJ = 'xbmc/filesystem/bluray/MovieObjectParser.cpp'
@@ -3984,11 +3985,13 @@ MUTANTS = [
       [('class CSMB : public CCriticalSection, public CPowerState', 'class CSMB : public CCriticalSection')],
       {'cefix-src': 1}),
     m('cefix-smb-init-before', 'xbmc/platform/posix/filesystem/SMBFile.cpp',
-      [('  if (!m_context && !IsSleeping())', '  if (!m_context)')], {'cefix-src': 1}),
+      [('  if (IsSleeping())\n    return {};\n', '')], {'cefix-src': 1}),
+    m('cefix-smb-busy-before', 'xbmc/platform/posix/filesystem/SMBFile.cpp',
+      [('  return m_pool.WouldWait(MaxContextsPerServer());', '  return CallsOneAtATime();')], {'cefix-src': 1}),
     m('cefix-smb-dir-before', 'xbmc/platform/posix/filesystem/SMBDirectory.cpp',
-      [('bool CSMBDirectory::Remove(const CURL& url2)\n{\n  std::unique_lock lock(smb);\n  smb.Init();\n'
-        '  if (!smb.IsSmbValid())\n    return false;\n',
-        'bool CSMBDirectory::Remove(const CURL& url2)\n{\n  std::unique_lock lock(smb);\n  smb.Init();\n')],
+      [('  if (!context)\n    return false;\n  int result = -1;\n  smb.Call(*context,\n'
+        '           [&](SMBCCTX* c) { result = smbc_getFunctionRmdir',
+        '  int result = -1;\n  smb.Call(*context,\n           [&](SMBCCTX* c) { result = smbc_getFunctionRmdir')],
       {'cefix-src': 1}),
     m('cefix-smb-sleep-before', 'xbmc/powermanagement/PowerManager.cpp', [('  smb.OnSleep();\n', '')], {'cefix-src': 1}),
     m('cefix-smb-wake-before', 'xbmc/powermanagement/PowerManager.cpp', [('  smb.OnWake();\n', '')], {'cefix-src': 1}),
@@ -10296,6 +10299,17 @@ MUTANTS += [
     m('smb-link-address', SMBZ, [('(group & 0xffc0) == 0xfe80', '(group & 0xffc0) == 0xffff')], {'smbservers': 2}),
     m('smb-pass-lost', SMBZ, [('      m_state->again = true;\n', '')], {'smbservers': 2}),
     m('smb-no-refresh', SMBZ, [('  changed();\n', '')], {'smbservers': 10}),
+    # (3.0) the connections of a server
+    m('smb-busy-while-read', SMBP, [('                               return !contexts.empty() && contexts.size() >= most &&\n'
+                                    '                                      std::ranges::all_of(contexts, held);',
+                                    '                               return most > 0 && std::ranges::any_of(contexts, held);')], {'smbpool': 2}),
+    m('smb-busy-with-room', SMBP, [('contexts.size() >= most &&', 'most > 0 &&')], {'smbpool': 2}),
+    m('smb-busy-limit-unknown', SMBP, [(': std::min(maxContexts, limit->second);\n                               return', ': maxContexts;\n                               return')], {'smbpool': 2}),
+    m('smb-busy-stall-unseen', SMBP, [('                               if (std::ranges::any_of(contexts, stalled))\n                                 return true;\n', '')], {'smbpool': 4}),
+    m('smb-busy-retired-unseen', SMBP, [(' ||\n         std::ranges::any_of(m_retired, stalled);', ';')], {'smbpool': 2}),
+    m('smb-busy-waits-for-the-pool', SMBP, [('  std::unique_lock lock(m_lock, std::try_to_lock);\n  if (!lock.owns_lock())\n    return true;\n', '  std::unique_lock lock(m_lock);\n')], {'smbpool': 2}),
+    m('smb-busy-inner-lock', SMBP, [('  if (--m_holds == 0)\n    m_heldSince = 0;', '  --m_holds;\n  m_heldSince = 0;')], {'smbpool': 2}),
+    m('smb-one-connection', SMBP, [('leastUsed->m_users == 0 || contexts.size() >= maxContexts', 'true')], {'smbpool': 14}),
     # ---- (2.1) the moving photos of a phone
     m('photos-asked-each-time', MOTION, [('      if (livePhoto)\n        livePhotoMemory.Keep(m_pictures[i].key, *livePhoto);\n', '')], {'photos': 2}),
     m('photos-changed-not-asked', MOTION, [('"{}|{}|{}", item.GetPath(), item.GetSize(),', '"{}|{}", item.GetPath(),'), ('                               item.GetDateTime().GetAsDBDateTime());', '                               0);')], {'photos': 2}),
