@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 13 Dec 2026 01:39:25 +0000
+Subject: [PATCH] [GUI] Ask for a login again in the file browser
+
+Since #27627 the file browser lists on another thread, under
+CGUIDialogBusy::Wait. CDirectory::GetDirectory only processes what a
+directory needs from the user (the login prompt, the error dialog) on the
+GUI thread, so a server that refuses a guest listing now just fails: the
+browser goes back to the parent and never asks for a user name and password.
+
+The media windows handle this after their wait. Do the same here: keep the
+directory implementation, process what it needs on the GUI thread and list
+again until the listing works or the user cancels, as CDirectory did before.
+This also shows the error dialog again for listings that fail for other
+reasons.
+
+The prompt opens while m_listing is set, so path updates that arrive while
+it is open are deferred like those that arrive during the listing. Only the
+outermost listing asks and releases the implementation, as a sources or
+media change can list the root while it waits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 01050a70be4a48dcdd73347e0c670f8d4ff56cbc)
+
+Hades: the same change around this tree's GetDirectoryKeepingGuiAlive().
+---
+ xbmc/dialogs/GUIDialogFileBrowser.cpp | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogFileBrowser.cpp b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+index 72d08dcbb33ab7049dc77ce1c041d6749f6edc9f..d5ac5e49ab6d61fd82788ca78e3dab8377d1b50e 100644
+--- a/xbmc/dialogs/GUIDialogFileBrowser.cpp
++++ b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+@@ -435,23 +435,32 @@ void CGUIDialogFileBrowser::Update(const std::string &strDirectory)
+     std::string strParentPath;
+ 
+     // A sources or media change lists the root while this listing waits, which doesn't use the
+-    // directory implementation: only the outermost listing ends the deferral
++    // directory implementation: only the outermost listing asks, releases it and ends the deferral
+     const bool nested = m_listing;
+     m_listing = true;
+     // Hades: for a server, a cancel (Back) does not wait for the listing to end
+-    const CVirtualDirectory::ListingResult listed =
+-        m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, m_useFileDirectories, false);
++    // Keeps the directory implementation, which holds what it needs from the user (a login)
++    using ListingResult = CVirtualDirectory::ListingResult;
++    ListingResult listed =
++        m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, m_useFileDirectories, true);
++    // The listing runs on another thread, which can't ask, so ask here and list again until it
++    // works or the user cancels
++    while (!nested && listed == ListingResult::FAILED &&
++           CServiceBroker::GetAppMessenger()->IsProcessThread() && m_rootDir.GetDirImpl() &&
++           m_rootDir.GetDirImpl()->ProcessRequirements())
++      listed = m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, m_useFileDirectories, true);
+     if (!nested)
+     {
++      m_rootDir.ReleaseDirImpl();
+       m_listing = false;
+       ResendDeferredPathUpdates();
+     }
+-    if (listed == CVirtualDirectory::ListingResult::CANCELLED)
++    if (listed == ListingResult::CANCELLED)
+     {
+       // cancelled
+       return;
+     }
+-    else if (listed == CVirtualDirectory::ListingResult::FAILED)
++    else if (listed == ListingResult::FAILED)
+     {
+       CLog::Log(LOGERROR, "CGUIDialogFileBrowser::GetDirectory({}) failed",
+                 pathToUrl.GetRedacted());
