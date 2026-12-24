@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Noacco <francesco.noacco2000@gmail.com>
+Date: Thu, 12 Nov 2026 09:27:22 +0100
+Subject: [PATCH] [ActiveAE] Convert the sync error at the speed audio was
+ produced at
+
+The buffer offset and the output delay are converted to media time at
+the clock's current speed. Right after a change of the tempo, the
+samples queued up to the sink's output were produced at the old speed,
+so for that moment the conversion is off by the difference. Going from
+2x to 1x the queued audio is ahead of the video, but the error read as
+behind (-202 ms at 24 fps on 100 Hz) and was corrected by skipping
+samples, the wrong way, until the queue had played out. Smaller errors
+than that are not adjusted for but still steer the resampling, the same
+wrong way.
+
+Record the speed each buffer was produced at and keep track of the
+speeds of the samples between the engine and the sink's output, so the
+offset is converted at its buffer's speed and the delay at the speed of
+the audio it is made of. The same change of tempo then reads as ahead
+(+304 ms) and is corrected by inserting silence. Each stage records the
+speed as it produces a buffer: the resampler its ratio, the tempo stage
+the tempo of the filter's output, which stays the old one while a
+filter that can't change in place drains. A packet filled over several
+calls, with several streams or when transcoding, gets the average speed
+of its samples.
+
+This only makes the measurement exact during a change of the speed, the
+fixes before it don't depend on it.
+
+(cherry picked from commit 074988c6be5ce322714fae2aa2cabe71a2da5583)
+
+Hades: the offset of a buffer and the samples that a correction leaves out
+are converted at the speed of their buffer, as here, and so are the time of
+a buffer that is split or joined for a mix, for the end of a fade and for a
+placed start. The delay is not: the time until this buffer plays is time in
+which the clock moves on at its own speed, whatever speed the audio queued
+before it was made at. With that, the error is the one that this buffer
+will have as it plays, known at once at a change. With the speeds of the
+queue it is the error of what plays now, and each correction shows in it
+only once the queue has played out: on the simulated output of the
+regression bank it went 105 ms past the video after 1x to 1.5x, against
+56 ms. So the statistics keep no queue of speeds here. Sound that is not
+resampled to the clock (passthrough, and PCM that the player's clock
+follows) is measured as it was before this series.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  49 +++++---
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |  21 +++-
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |   4 +
+ .../Engines/ActiveAE/ActiveAEFilter.cpp       |   5 +
+ .../Engines/ActiveAE/ActiveAEFilter.h         |   5 +
+ .../Engines/ActiveAE/ActiveAEStream.h         |   4 +
+ .../ActiveAE/test/TestActiveAEFilter.cpp      |   5 +
+ .../ActiveAE/test/TestActiveAEStream.cpp      | 112 ++++++++++++++++++
+ 8 files changed, 184 insertions(+), 21 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 1de1536320b69ffb486e0e907f83c1408af09254..9952843e65f83a8e3078ab4ff43faad047813dad 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -100,7 +100,7 @@ void ConsumeFrames(CSampleBuffer& buffer, int frames)
+       std::memmove(packet.data[p], packet.data[p] + frames * stride, packet.nb_samples * stride);
+     if (buffer.timestamp && packet.nb_samples > 0)
+       *buffer.timestamp += static_cast<double>(frames - buffer.pkt_start_offset) * 1000.0 /
+-                           packet.config.sample_rate;
++                           packet.config.sample_rate * buffer.mediaSpeed;
+     buffer.pkt_start_offset = 0;
+   }
+ }
+@@ -133,7 +133,8 @@ void FillMixTail(std::deque<CSampleBuffer*>& queue)
+     if (head.timestamp)
+     {
+       const double gap = (*next.timestamp - *head.timestamp) * dst.config.sample_rate / 1000.0 -
+-                         next.pkt_start_offset + head.pkt_start_offset - dst.nb_samples;
++                         next.pkt_start_offset * next.mediaSpeed +
++                         (head.pkt_start_offset - dst.nb_samples) * head.mediaSpeed;
+       if (!std::isfinite(gap) || std::abs(gap) > 0.5)
+         break;
+     }
+@@ -142,6 +143,9 @@ void FillMixTail(std::deque<CSampleBuffer*>& queue)
+     const int stride = dst.bytes_per_sample * dst.config.channels / dst.planes;
+     for (int p = 0; p < dst.planes; ++p)
+       std::memcpy(dst.data[p] + dst.nb_samples * stride, src.data[p], count * stride);
++    if (next.mediaSpeed != head.mediaSpeed)
++      head.mediaSpeed = (dst.nb_samples * head.mediaSpeed + count * next.mediaSpeed) /
++                        (dst.nb_samples + count);
+     dst.nb_samples += count;
+     if (count < src.nb_samples)
+     {
+@@ -3671,10 +3675,11 @@ bool CActiveAE::LimitPauseFade(CActiveAEStream* stream)
+                 tail->pkt->nb_samples * stride);
+   tail->centerMixLevel = current->centerMixLevel;
+   tail->surroundMixLevel = current->surroundMixLevel;
++  tail->mediaSpeed = current->mediaSpeed;
+   tail->timestamp = current->timestamp;
+   if (tail->timestamp)
+     *tail->timestamp += static_cast<double>(frames - current->pkt_start_offset) * 1000.0 /
+-                        packet.config.sample_rate;
++                        packet.config.sample_rate * current->mediaSpeed;
+   tail->pkt_start_offset = 0;
+   packet.nb_samples = frames;
+   queue.front() = tail;
+@@ -3829,12 +3834,14 @@ bool CActiveAE::RunStages()
+       {
+         AEDelayStatus status;
+         m_stats.GetDelay(status);
+-        // The offset and delay are output time, which covers media at the clock's speed
+-        // (Hades: in fractions of a ms; the offset in whole ms was up to 1 ms off in PCM)
+-        const double speed = (*it)->GetForwardClockSpeed();
++        // The offset is output time, which covers media at the speed it was produced at
++        // (Hades: in fractions of a ms; the offset in whole ms was up to 1 ms off in PCM). The delay
++        // is the time until this buffer plays, in which the clock moves on at its own speed,
++        // whatever speed the audio before it was produced at: the error is the one that this buffer
++        // will have as it plays.
+         double pts = *buf->timestamp - static_cast<double>(buf->pkt_start_offset) * 1000 /
+-                                           buf->pkt->config.sample_rate * speed;
+-        double delay = status.GetDelay() * 1000 * speed;
++                                           buf->pkt->config.sample_rate * buf->mediaSpeed;
++        double delay = status.GetDelay() * 1000 * (*it)->GetSyncSpeed();
+         double playingPts = pts - delay;
+         double maxError = ((*it)->m_syncState == CAESyncInfo::SYNC_INSYNC) ? 1000 : 5000;
+         const double clock = (*it)->m_pClock->GetClock();
+@@ -4387,9 +4394,9 @@ std::optional<double> CActiveAE::StartError(CActiveAEStream* stream)
+   AEDelayStatus status;
+   // (Hades: no period of the sink's own silence goes before the packet after this measure)
+   m_stats.GetDelayHoldingSilence(status);
+-  const double speed = stream->GetForwardClockSpeed();
++  const double speed = stream->GetSyncSpeed();
+   const double pts = *buf->timestamp - static_cast<double>(buf->pkt_start_offset) * 1000 /
+-                                           buf->pkt->config.sample_rate * speed;
++                                           buf->pkt->config.sample_rate * buf->mediaSpeed;
+   // Hades: the delay of the output is a value at a time (AEDelayStatus), and the clock of the player
+   // is read at its own: both are taken at the time that the clock was read, the middle of two
+   // readings of the host counter around it. A start is placed from this one measure, not from an
+@@ -4511,10 +4518,12 @@ CSampleBuffer* CActiveAE::PlacePcmStart(CActiveAEStream* stream)
+   }
+   const double error = *measured;
+   CSampleBuffer* buf = stream->m_processingBuffers->m_outputSamples.front();
+-  // (the error is media time, of which a frame covers as much as the clock runs meanwhile)
++  // (the error is media time: the clock runs by pauseMs while a frame of a pause plays, and a frame
++  // of the stream covers frameMs of it)
+   const double sampleMs = 1000.0 / buf->pkt->config.sample_rate;
+-  const double frameMs = sampleMs * stream->GetForwardClockSpeed();
+-  if (fabs(error) < frameMs)
++  const double pauseMs = sampleMs * stream->GetSyncSpeed();
++  const double frameMs = sampleMs * buf->mediaSpeed;
++  if (fabs(error) < (error > 0 ? pauseMs : frameMs))
+   {
+     inPlace(error, false);
+     return nullptr;
+@@ -4536,7 +4545,7 @@ CSampleBuffer* CActiveAE::PlacePcmStart(CActiveAEStream* stream)
+     }
+     // (the error is a sample or more: one frame at least)
+     silence->pkt->nb_samples =
+-        std::min(silence->pkt->max_nb_samples, std::max(1, static_cast<int>(error / frameMs)));
++        std::min(silence->pkt->max_nb_samples, std::max(1, static_cast<int>(error / pauseMs)));
+     silence->pkt->pause_burst_ms = 0;
+     for (int i = 0; i < silence->pkt->planes; i++)
+       memset(silence->pkt->data[i], 0, silence->pkt->linesize);
+@@ -4872,8 +4881,9 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+   }
+   else if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_ADJUST)
+   {
+-    // The error is media time, output frames cover media at the clock's speed
+-    const double speed = stream->GetForwardClockSpeed();
++    // The error is media time. Silence holds audio back while the clock moves on at its speed,
++    // skipped samples cover media at the speed they were produced at.
++    const double speed = stream->GetSyncSpeed();
+     if (error > 0)
+     {
+       auto*& ret = sync.replacement;
+@@ -4952,8 +4962,8 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+     }
+     else
+     {
+-      CSampleBuffer *buf = stream->m_processingBuffers->m_outputSamples.front();
+-      int framesToSkip = -error / speed / 1000 * buf->pkt->config.sample_rate;
++      CSampleBuffer* buf = stream->m_processingBuffers->m_outputSamples.front();
++      int framesToSkip = -error / buf->mediaSpeed / 1000 * buf->pkt->config.sample_rate;
+       if (framesToSkip > buf->pkt->nb_samples)
+         framesToSkip = buf->pkt->nb_samples;
+       if (m_mode == MODE_TRANSCODE)
+@@ -4982,7 +4992,8 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+       else
+       {
+         ConsumeFrames(*buf, framesToSkip);
+-        const double skipped = framesToSkip * 1000.0 / buf->pkt->config.sample_rate * speed;
++        const double skipped =
++            framesToSkip * 1000.0 / buf->pkt->config.sample_rate * buf->mediaSpeed;
+         stream->m_syncError.Correction(skipped);
+         error += skipped;
+       }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index e41f6d0f91f70d5c5e4c95cdb1ab91629bdb92b6..7ffbf5efd74c818d718479a674c2d5522dc8abd0 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -31,6 +31,18 @@ std::string SampleConfigText(const SampleConfig& config)
+          std::to_string(config.channel_layout) + "), " + (format ? format : "no format") + ", " +
+          std::to_string(config.sample_rate) + " Hz";
+ }
++
++// Adds samples produced at speed to a buffer. A buffer filled over several calls can hold samples
++// produced at different speeds, its speed is their average weighted by the samples.
++void AddSamples(CSampleBuffer& buffer, int samples, double speed)
++{
++  if (samples <= 0)
++    return;
++
++  const int filled = buffer.pkt->nb_samples;
++  buffer.mediaSpeed = (filled * buffer.mediaSpeed + samples * speed) / (filled + samples);
++  buffer.pkt->nb_samples += samples;
++}
+ } // namespace
+ 
+ CSoundPacket::CSoundPacket(const SampleConfig& conf, int samples) : config(conf)
+@@ -93,6 +105,7 @@ CSampleBuffer* CActiveAEBufferPool::GetFreeBuffer()
+     buf->refCount = 1;
+     buf->centerMixLevel = M_SQRT1_2;
+     buf->surroundMixLevel = M_SQRT1_2;
++    buf->mediaSpeed = 1.0;
+   }
+   return buf;
+ }
+@@ -348,7 +361,7 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+         m_changeResampler = true;
+       }
+ 
+-      m_procSample->pkt->nb_samples += out_samples;
++      AddSamples(*m_procSample, out_samples, 1.0 / m_resampleRatio);
+       busy = true;
+       m_empty = (out_samples == 0);
+ 
+@@ -667,7 +680,6 @@ bool CActiveAEBufferPoolAtempo::ProcessBuffers()
+         m_changeFilter = true;
+       }
+ 
+-      m_procSample->pkt->nb_samples += out_samples;
+       busy = true;
+       m_empty = m_pTempoFilter->IsEof();
+ 
+@@ -682,8 +694,13 @@ bool CActiveAEBufferPoolAtempo::ProcessBuffers()
+         if (m_lastSamplePts)
+           *m_lastSamplePts += static_cast<double>(in->pkt->nb_samples - in->pkt_start_offset) *
+                               1000 / m_format.m_sampleRate;
++        m_inputSpeed = in->mediaSpeed;
+       }
+ 
++      // The filter drains at its old tempo before it changes to a new one
++      AddSamples(*m_procSample, out_samples,
++                 m_inputSpeed * static_cast<double>(m_pTempoFilter->GetOutputTempo()));
++
+       // calculate pts for last sample in m_procSample
+       int bufferedSamples = m_pTempoFilter->GetBufferedSamples();
+       m_procSample->pkt_start_offset = m_procSample->pkt->nb_samples;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index a00ca5438993f61d596d98c83d767106a64d8bca..9dd82119d358e1b570079e92d7a8f5cd51d628b1 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -64,6 +64,8 @@ public:
+   bool mixTail{false}; //!< Unmixed PCM suffix at the head of a stream queue.
+   double centerMixLevel;
+   double surroundMixLevel; //!< Hades: of the surround channels in a downmix
++  // Media time the samples cover per output time, the speed they were produced at
++  double mediaSpeed = 1.0;
+ };
+ 
+ class CActiveAEBufferPool
+@@ -169,6 +171,8 @@ protected:
+   bool m_filterFailed{false};
+   float m_tempo;
+   std::optional<double> m_lastSamplePts;
++  // Speed the last input was produced at
++  double m_inputSpeed = 1.0;
+   bool m_fillPackets;
+ };
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+index 9004220162cfdf635df6a5bb853ebe3a6dcf388a..546ac6974696c07728496d6ab1025bcd9980d79c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+@@ -360,6 +360,11 @@ int CActiveAEFilter::ProcessFilter(uint8_t **dst_buffer, int dst_samples, uint8_
+   return 0;
+ }
+ 
++float CActiveAEFilter::GetOutputTempo() const
++{
++  return m_frameTempo;
++}
++
+ bool CActiveAEFilter::IsEof() const
+ {
+   return m_filterEof;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h
+index 0d148f6d9849a15d9fc26057cf8af69d2c4fd153..dd2506b5ca2afb4d04799c26770c09c1c5a45e32 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h
+@@ -39,6 +39,11 @@ public:
+    *         with SetTempo, true otherwise
+    */
+   bool ChangeTempo(float tempo);
++  /*!
++   * \brief The tempo the samples ProcessFilter returned last were produced at. It differs from
++   *        the tempo set while the filter drains for a new one.
++   */
++  float GetOutputTempo() const;
+   bool NeedData() const;
+   bool IsEof() const;
+   bool IsActive() const;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 56dc32e32d5f0af6a96c1bc2e0060a7653e7eac9..749dbe98ca2a0865aa8c55785cd419ee6f57dc41 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -264,6 +264,10 @@ protected:
+    * forward.
+    */
+   double GetForwardClockSpeed() const;
++  //! Hades: how fast the clock is taken to run while the output of the stream plays: at its own
++  //! speed for a stream that is resampled to it. The rest play as they are, passthrough and PCM that
++  //! the player's clock follows, and are measured as they always were.
++  double GetSyncSpeed() const { return m_resampleMode ? GetForwardClockSpeed() : 1.0; }
+   /*!
+    * \brief A clock speed if the clock runs forward, 1.0 otherwise.
+    *
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
+index c3d6946b5f636e9713309313614d492aaec3ae85..855ed6f12d9ec70ea126e5d948914f9661ffb2c6 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
+@@ -179,6 +179,7 @@ TEST(TestActiveAEFilter, FrameReturnedAcrossAChangeKeepsItsTempo)
+ 
+   ASSERT_EQ(TakeANewFrame(), PART);
+   ASSERT_TRUE(filter.HasFrame());
++  EXPECT_EQ(filter.GetOutputTempo(), 1.5f);
+ 
+   const int buffered = filter.GetBufferedSamples();
+   ASSERT_TRUE(filter.ChangeTempo(2.0f));
+@@ -186,7 +187,11 @@ TEST(TestActiveAEFilter, FrameReturnedAcrossAChangeKeepsItsTempo)
+   while (filter.HasFrame())
+     rest += filter.ProcessFilter(dstPlanes, PART, nullptr, 0, 0);
+   ASSERT_GT(rest, 0);
++  EXPECT_EQ(filter.GetOutputTempo(), 1.5f);
+   EXPECT_NEAR(filter.GetBufferedSamples(), buffered - rest * 1.5, 1.0);
++
++  ASSERT_GT(TakeANewFrame(), 0);
++  EXPECT_EQ(filter.GetOutputTempo(), 2.0f);
+ }
+ 
+ TEST(TestActiveAEFilter, BufferedSamplesBeyondIntMax)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp
+index 2396b984cbef939aefbc5cef1c1fdf9d3e568fec..01c732d1dadde7c22d022547b3517fe1ab73f762 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp
+@@ -8,6 +8,11 @@
+ 
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++#include <vector>
++
+ #include <gtest/gtest.h>
+ 
+ using namespace ActiveAE;
+@@ -20,8 +25,115 @@ struct StreamHelpers : public CActiveAEStream
+   using CActiveAEStream::ForwardSpeed;
+   using CActiveAEStream::RatioForSpeed;
+ };
++
++// Processes a tone at fromSpeed, then at toSpeed, and returns the speeds the output after the
++// change is stamped with. With fillPackets, packets are filled as with several streams or
++// transcoding.
++std::vector<double> SpeedsAfterAChange(double fromSpeed, double toSpeed, bool fillPackets = false)
++{
++  constexpr unsigned int SAMPLE_RATE = 48000;
++  constexpr unsigned int CHUNK = 1024;
++  constexpr double ATEMPO_THRESHOLD = 0.02;
++
++  AEAudioFormat format;
++  format.m_dataFormat = AE_FMT_FLOAT;
++  format.m_sampleRate = SAMPLE_RATE;
++  format.m_channelLayout = AE_CH_LAYOUT_2_0;
++  format.m_frames = CHUNK;
++  format.m_frameSize = format.m_channelLayout.Count() * sizeof(float);
++
++  // The engine processes planar audio, so a stream's audio always goes through its resampler
++  AEAudioFormat outputFormat = format;
++  outputFormat.m_dataFormat = AE_FMT_FLOATP;
++  outputFormat.m_frameSize = sizeof(float);
++
++  std::vector<double> speeds;
++  CActiveAEBufferPool input(format);
++  CActiveAEStreamBuffers buffers(format, outputFormat, AE_QUALITY_MID);
++  // As for a stream synced by resampling
++  buffers.ForceResampler(true);
++  if (fillPackets)
++    buffers.FillBuffer();
++  if (!input.Create(400) || !buffers.Create(400, false, false))
++  {
++    ADD_FAILURE() << "creating the buffers failed";
++    return speeds;
++  }
++  buffers.SetRR(1.0 / fromSpeed, ATEMPO_THRESHOLD);
++
++  uint64_t frame = 0;
++  for (int i = 0; i < 100; ++i)
++  {
++    if (i == 50)
++      buffers.SetRR(1.0 / toSpeed, ATEMPO_THRESHOLD);
++
++    while (CSampleBuffer* in = input.GetFreeBuffer())
++    {
++      auto* samples = reinterpret_cast<float*>(in->pkt->data[0]);
++      for (unsigned int j = 0; j < CHUNK; ++j)
++      {
++        const auto value = static_cast<float>(
++            0.1 * std::sin(2.0 * std::numbers::pi * 440.0 * (frame + j) / SAMPLE_RATE));
++        samples[2 * j] = value;
++        samples[2 * j + 1] = value;
++      }
++      in->pkt->nb_samples = CHUNK;
++      in->timestamp = static_cast<int64_t>(frame * 1000 / SAMPLE_RATE);
++      in->pkt_start_offset = 0;
++      frame += CHUNK;
++      buffers.m_inputSamples.push_back(in);
++    }
++
++    buffers.ProcessBuffers();
++
++    while (!buffers.m_outputSamples.empty())
++    {
++      CSampleBuffer* out = buffers.m_outputSamples.front();
++      buffers.m_outputSamples.pop_front();
++      if (i >= 50)
++        speeds.push_back(out->mediaSpeed);
++      out->Return();
++    }
++  }
++  return speeds;
++}
++
++// A filter that can't change its tempo in place drains at the old one before it changes, so the
++// output after a change has to be stamped with the old speed until then
++void ExpectTheOldSpeedUntilTheFilterChanges(double fromSpeed, double toSpeed)
++{
++  const std::vector<double> speeds = SpeedsAfterAChange(fromSpeed, toSpeed);
++  const auto changed = std::find_if(speeds.begin(), speeds.end(),
++                                    [&](double speed) { return std::abs(speed - toSpeed) < 1e-6; });
++  EXPECT_GT(std::distance(speeds.begin(), changed), 0) << "buffers drained at the old speed";
++  EXPECT_GT(std::distance(changed, speeds.end()), 0) << "buffers produced at the new speed";
++  for (auto it = speeds.begin(); it != changed; ++it)
++    EXPECT_NEAR(*it, fromSpeed, 1e-6);
++  for (auto it = changed; it != speeds.end(); ++it)
++    EXPECT_NEAR(*it, toSpeed, 1e-6);
++}
+ } // namespace
+ 
++TEST(TestActiveAEStream, StampsTheOldSpeedOnWhatIsLeftAtTheEndOfATempo)
++{
++  ExpectTheOldSpeedUntilTheFilterChanges(2.0, 1.0);
++}
++
++TEST(TestActiveAEStream, StampsAPacketFilledAcrossAChangeWithTheAverageSpeed)
++{
++  // The tempo changes in place, while a packet is being filled
++  const std::vector<double> speeds = SpeedsAfterAChange(1.5, 1.8, true);
++  ASSERT_FALSE(speeds.empty());
++  for (const double speed : speeds)
++  {
++    EXPECT_GE(speed, 1.5 - 1e-6);
++    EXPECT_LE(speed, 1.8 + 1e-6);
++  }
++  EXPECT_TRUE(std::any_of(speeds.begin(), speeds.end(),
++                          [](double speed) { return speed > 1.5 + 1e-6 && speed < 1.8 - 1e-6; }))
++      << "no packet holds output at both speeds";
++}
++
+ TEST(TestActiveAEStream, ForwardSpeedKeepsAClockRunningForward)
+ {
+   EXPECT_DOUBLE_EQ(StreamHelpers::ForwardSpeed(1.0), 1.0);
