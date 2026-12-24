@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexander Golovanov <sasha_spb_ru@yahoo.com>
+Date: Sun, 29 Nov 2026 17:26:39 +0300
+Subject: [PATCH] [music][view] Honour the order of artist smart playlists
+
+The database orders the artists of a smart playlist as requested
+(random order, limit, ...), but the window then sorted them by label
+again. There was no smart playlist view state for artists, so they got
+the generic one, which knows nothing about the order of the playlist.
+A random artist playlist always showed the artists alphabetically,
+with or without limit.
+
+Use the smart playlist view state for artists too, with the sort
+methods of the artist node. The artists stay alphabetical, unless
+the playlist asks for an order that applies to artists: name, date
+added or random.
+
+The view state of an artist playlist is only saved for the playlist.
+As the global state of the artists node it would also change the view
+and the sort order of Library > Artists.
+(cherry picked from commit bb9935fc8b39eaf9acefa01f442f6e713a33816d)
+
+Hades: the same change; the contents and the view states are named as in
+this tree.
+---
+ xbmc/music/GUIViewStateMusic.cpp | 32 ++++++++++++++++++++++++++++++--
+ xbmc/view/GUIViewState.cpp       | 11 +++++++++++
+ xbmc/view/GUIViewState.h         |  6 ++++++
+ 3 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/music/GUIViewStateMusic.cpp b/xbmc/music/GUIViewStateMusic.cpp
+index 7993ab78def946befe5efaa608e710ff3f578984..80aa9282a316f2e5a305199b8a4605ed6c5bfbec 100644
+--- a/xbmc/music/GUIViewStateMusic.cpp
++++ b/xbmc/music/GUIViewStateMusic.cpp
+@@ -512,9 +512,32 @@ CGUIViewStateMusicSmartPlaylist::CGUIViewStateMusicSmartPlaylist(const CFileItem
+ 
+     SetViewAsControl(CViewStateSettings::GetInstance().Get("musicnavalbums")->m_viewMode);
+   }
++  else if (items.GetContent() == "artists")
++  {
++    AddSortMethod(SortBy::ARTIST, sortAttribute, 557,
++                  LABEL_MASKS("%F", "", "%A", "")); // Filename, empty | Artist, empty
++    AddSortMethod(SortBy::DATE_ADDED, sortAttribute, 570,
++                  LABEL_MASKS("%F", "", "%A", "%a")); // Filename, empty | Artist, dateAdded
++
++    // The artists are listed alphabetically unless the playlist defines an order of its own that
++    // applies to artists, e.g. a random one. Otherwise that order is lost when sorting the list.
++    const SortBy playlistOrder = GetPlaylistSortBy(items);
++    if ((PLAYLIST::IsSmartPlayList(items) || items.IsLibraryFolder()) &&
++        (playlistOrder == SortBy::ARTIST || playlistOrder == SortBy::DATE_ADDED ||
++         playlistOrder == SortBy::RANDOM))
++      AddPlaylistOrder(items, LABEL_MASKS("%F", "", "%A", ""));
++    else
++    {
++      const CViewState* artistViewState = CViewStateSettings::GetInstance().Get("musicnavartists");
++      SetSortMethod(SortBy::ARTIST);
++      SetSortOrder(artistViewState->m_sortDescription.sortOrder);
++    }
++
++    SetViewAsControl(CViewStateSettings::GetInstance().Get("musicnavartists")->m_viewMode);
++  }
+   else
+   {
+-    CLog::Log(LOGERROR,"Music Smart Playlist must be one of songs, mixed or albums");
++    CLog::Log(LOGERROR, "Music Smart Playlist must be one of songs, mixed, albums or artists");
+   }
+ 
+   LoadViewState(items.GetPath(), WINDOW_MUSIC_NAV);
+@@ -522,7 +545,12 @@ CGUIViewStateMusicSmartPlaylist::CGUIViewStateMusicSmartPlaylist(const CFileItem
+ 
+ void CGUIViewStateMusicSmartPlaylist::SaveViewState()
+ {
+-  SaveViewToDb(m_items.GetPath(), WINDOW_MUSIC_NAV, CViewStateSettings::GetInstance().Get("musicnavsongs"));
++  // The view state of an artist playlist is only saved for the playlist. As the global state
++  // of the artists node it would also change the view and the sort order of Library > Artists.
++  SaveViewToDb(m_items.GetPath(), WINDOW_MUSIC_NAV,
++               m_items.GetContent() == "artists"
++                   ? nullptr
++                   : CViewStateSettings::GetInstance().Get("musicnavsongs"));
+ }
+ 
+ CGUIViewStateMusicPlaylist::CGUIViewStateMusicPlaylist(const CFileItemList& items) : CGUIViewStateWindowMusic(items)
+diff --git a/xbmc/view/GUIViewState.cpp b/xbmc/view/GUIViewState.cpp
+index b142baa83e36cedb122674aa3311c5af15d1a95b..bee90b84555b111a33a93026a43fea28259f77fe 100644
+--- a/xbmc/view/GUIViewState.cpp
++++ b/xbmc/view/GUIViewState.cpp
+@@ -82,6 +82,9 @@ CGUIViewState* CGUIViewState::GetViewState(int windowId, const CFileItemList& it
+         items.GetContent() == "albums" ||
+         items.GetContent() == "mixed")
+       return new CGUIViewStateMusicSmartPlaylist(items);
++    // The artists of an UPnP server are browsed like any other list of folders
++    else if (items.GetContent() == "artists" && !url.IsProtocol("upnp"))
++      return new CGUIViewStateMusicSmartPlaylist(items);
+     else if (items.GetContent() == "musicvideos")
+       return new CGUIViewStateVideoMusicVideos(items);
+     else if (items.GetContent() == "tvshows")
+@@ -571,6 +574,14 @@ void CGUIViewState::AddPlaylistOrder(const CFileItemList& items, const LABEL_MAS
+   SetSortMethod(sortBy, sortOrder);
+ }
+ 
++SortBy CGUIViewState::GetPlaylistSortBy(const CFileItemList& items)
++{
++  if (!items.HasProperty(PROPERTY_SORT_ORDER))
++    return SortBy::NONE;
++
++  return static_cast<SortBy>(items.GetProperty(PROPERTY_SORT_ORDER).asInteger());
++}
++
+ CGUIViewStateGeneral::CGUIViewStateGeneral(const CFileItemList& items) : CGUIViewState(items)
+ {
+   AddSortMethod(SortBy::LABEL, 551,
+diff --git a/xbmc/view/GUIViewState.h b/xbmc/view/GUIViewState.h
+index bfc4ac54974bfd4e0500d172ca9b09d1652fb292..5ae6c1f97f7c35468a9a587e2b4e9bc539ef45f3 100644
+--- a/xbmc/view/GUIViewState.h
++++ b/xbmc/view/GUIViewState.h
+@@ -76,6 +76,12 @@ protected:
+    */
+   void AddPlaylistOrder(const CFileItemList& items, const LABEL_MASKS& label_masks);
+ 
++  /*! \brief Get the sort order defined in a smartplaylist
++   \param items the list of items for the view state.
++   \return the sort order defined in the smartplaylist, SortBy::NONE if there is none.
++   */
++  static SortBy GetPlaylistSortBy(const CFileItemList& items);
++
+   void AddSortMethod(SortBy sortBy,
+                      int buttonLabel,
+                      const LABEL_MASKS& labelMasks,
