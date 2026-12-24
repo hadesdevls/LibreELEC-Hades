@@ -34,6 +34,10 @@
 #            said; image-*, update-by-name: the file that was checked; same-disk-*, update-again-*, mount-*,
 #            sb-update-device: the drive that was confirmed; sector-*: a disk of sectors of 4096 bytes; policy-half*:
 #            a policy published in part)
+#   raidinfo tools/hades-raid-info/hades-raid-info.py, which reads how the RAID of an AMD motherboard describes itself, on
+#            disks that are files (raid_info_test.py): it opens them to read only and reads the two areas that it says; the
+#            marks and numbers of a description come out, and no name, serial number or text of the disks; each of its 7
+#            mutations must fail
 # The installer writes nothing outside the folder of its self-test, and the tests no drive. In QEMU against an image
 # (installer_qemu.sh, not a stage): it writes a USB drive that is then started, and updates it; and it refuses a drive
 # of sectors of 4096 bytes, and a drive put in the place of the one that was confirmed.
@@ -153,4 +157,17 @@ stage_mutants() {
   rg_rm "$T"
 }
 
-rg_main "texts host image outside mutants" "$@"
+stage_raidinfo() {
+  local T=$RG_W/le-raidinfo S=tools/hades-raid-info/hades-raid-info.py L=$RG_W/logs/raid-info.log v m
+  rg_le_tree "$T" $S || { rg_item raid-info FAILED "no $S at $REGRESS_LE_REF"; return 1; }
+  rg_log "$L" $RG_PY "$HERE/raid_info_test.py" "$T/$S" "$RG_W/raid-info"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item raid-info "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(seq 1 7); do
+    if grep -a -q "^ok: mutation R$m caught" "$L"; then rg_item raid-info.mut.R$m PASSED "$(grep -a -m1 "^ok: mutation R$m caught" "$L" | cut -c5-150)"
+    else rg_item raid-info.mut.R$m FAILED "$(grep -a -m1 "mutation R$m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$T"
+}
+
+rg_main "texts host image outside mutants raidinfo" "$@"
