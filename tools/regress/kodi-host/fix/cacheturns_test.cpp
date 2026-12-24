@@ -5,7 +5,7 @@
  * tree, over CCircularCache; issue #51). A file read in several places by turns has a zone for each place; by turns
  * the reader goes from zone to zone by itself and the cache thread fills one zone at a time, in long runs.
  * - A jump of the user, where a move of the source is a request (HTTP) and where it is free (SMB, NFS), and how much
- *   each read of the source asks for (ReadSize.h).
+ *   each read of the source asks for (ReadSize.h). Each new place of a reader that takes ahead misses once.
  * - PlanTurns(), the choice of the zone to fill: the zone filled keeps the source until it holds its time, unless
  *   another runs short once it is safe; then the shortest of those under half of their time; none while all hold
  *   enough; never a full zone, nor one that holds the file to its end; the reader's zone on a tie, and where it
@@ -1048,6 +1048,44 @@ void Jumps()
   std::printf("a jump: %s\n", what.c_str());
 }
 
+// a jump of the user in a video read in four places by turns by a reader that takes ahead (FFmpeg's buffer for an
+// MP4): it asks for 16 MiB at once, gets the chunk or two that are there, and goes on elsewhere; it comes back some
+// 170 KiB past where it went to. Each new place misses once and takes a zone of the places that were left
+void JumpAhead()
+{
+  constexpr int64_t USED = 170 << 10;
+  Driver d(true, 256 * MIB);
+  d.cache().FreeMoves(true);
+  d.cache().SetStreamRate(5 * MIB);
+  const auto round = [&d](std::vector<int64_t>& at)
+  {
+    for (int64_t& p : at)
+    {
+      d.Seek(p);
+      if (d.cache().InTurns())
+        d.Step();
+      else
+        d.Write(MIB);
+      d.Take(p, 16 * MIB);
+      p += USED;
+    }
+  };
+  std::vector<int64_t> at{0, 24 * MIB, 48 * MIB, 72 * MIB};
+  for (int i = 0; i < 12; ++i)
+    round(at);
+  Need(d.cache().InTurns() && d.cache().Zones() == 4, "a jump of a reader that takes ahead: by turns before it");
+  for (int64_t to : {FILE_SIZE / 2, FILE_SIZE / 4})
+  {
+    at = {to, to + 24 * MIB, to + 48 * MIB, to + 72 * MIB};
+    const int before = d.handshakes;
+    for (int i = 0; i < 12; ++i)
+      round(at);
+    Need(d.handshakes - before == 4, "a jump of a reader that takes ahead: each new place misses once (" +
+                                         std::to_string(d.handshakes - before) + " in 48 visits)");
+  }
+  Need(d.dataOk, "a jump of a reader that takes ahead: the bytes are the file's");
+}
+
 // how much each read of the source asks for (ReadSize.h)
 void ReadSizes()
 {
@@ -1093,6 +1131,7 @@ int main()
 {
   Plans();
   Jumps();
+  JumpAhead();
   ReadSizes();
   Holds();
   Turns();

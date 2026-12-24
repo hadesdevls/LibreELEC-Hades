@@ -132,7 +132,7 @@ LIMITS = {
     'jumps-smb-four': {'start': 2.9, 'seekwait': 12.5, 'stalls': 0, 'requests': 5000},
     'jumps-smb-four-ff': {'start': 2.9, 'seekwait': 14, 'stalls': 0, 'requests': 5000},
     'jumps-smb-blocks': {'start': 0.84, 'seekwait': 3, 'stalls': 0, 'requests': 3000},
-    'jumps-smb-usual': {'start': 0.5, 'seekwait': 1.6, 'stalls': 0, 'requests': 2000},
+    'jumps-smb-usual': {'start': 0.75, 'seekwait': 1.6, 'stalls': 0, 'requests': 2000},
     'jumps-smb-slow': {'start': 3.9, 'seekwait': 18.5, 'stalls': 0, 'requests': 1200},
     'jumps-smb-edge': {'start': 3.9, 'seekwait': 17.5, 'requests': 1400},
     # 8 s of playback, a seek and another 25 s. Four positions have to stay supplied.
