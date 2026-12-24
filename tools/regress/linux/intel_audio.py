@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 AUDIO = Path("sound/hda/codecs/hdmi")
-FILES = ("hdmi.c", "intelhdmi.c", "eld.c", "hdmi_eld_transport.h")
+FILES = ("hdmi.c", "intelhdmi.c", "eld.c", "hdmi_local.h", "hdmi_eld_transport.h")
 
 
 def require(condition, reason):
@@ -30,7 +30,7 @@ def patched(tree, clean, work):
     (work / AUDIO).mkdir(parents=True)
     for name in FILES[:-1]:
         shutil.copyfile(clean / AUDIO / name, work / AUDIO / name)
-    baseline = None
+    baseline = unverified = None
     fixes = []
     for directory in ("packages/linux/patches", "projects/Generic/patches/linux"):
         for subdir in ("", "x86", "default"):
@@ -48,11 +48,16 @@ def patched(tree, clean, work):
                         if baseline is None:
                             baseline = sources(work)
                         fixes.append(name)
+                    if path.name.startswith("linux-9903-"):
+                        if unverified is None:
+                            unverified = sources(work)
+                        fixes.append(name)
                     print(f"Applying {path.name} to {name}", flush=True)
                     subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1",
                                     "--no-backup-if-mismatch"], check=True, input=diff, cwd=work)
-    require(fixes == ["hdmi.c", "intelhdmi.c"], f"HDMI fixes missing or reordered: {fixes}")
-    return baseline, sources(work)
+    expected = ["hdmi.c", "intelhdmi.c", "hdmi.c", "hdmi_local.h", "intelhdmi.c"]
+    require(baseline and unverified and fixes == expected, f"HDMI fixes missing or reordered: {fixes}")
+    return baseline, unverified, sources(work)
 
 
 def one(expr, body):
@@ -80,6 +85,7 @@ def driver(files):
     return "\n\n".join([
         "static const unsigned int models[] = {" + ", ".join(i for i, _ in ids) + "};",
         re.sub(r"^#include .*$", "", files["hdmi_eld_transport.h"], flags=re.M),
+        one(r"^struct hdmi_pcm \{.*?^\};", files["hdmi_local.h"]),
         functions(files["eld.c"], "snd_hdmi_eld_update_pcm_info"),
         one(r"^#define is_hbr_format\(format\) \\\n[^\n]+", hdmi),
         functions(hdmi, """snd_hda_hdmi_pin_id_to_pin_index hinfo_to_pcm_index hinfo_to_pin_index
@@ -87,13 +93,19 @@ def driver(files):
                           hdmi_choose_cvt pin_cvt_fixup hdmi_pcm_open_no_pin hdmi_pcm_open
                           hdmi_find_pcm_slot hdmi_attach_hda_pcm hdmi_detach_hda_pcm
                           hdmi_get_pin_cvt_mux hdmi_pcm_setup_pin hdmi_pcm_reset_pin update_eld
-                          snd_hda_hdmi_generic_pcm_prepare hdmi_pcm_close"""),
-        functions(intel, f"{restore} i915_pin_cvt_fixup i915_hsw_prepare i915_hsw_setup_stream"),
+                          snd_hda_hdmi_generic_pcm_prepare snd_hda_hdmi_generic_pcm_cleanup
+                          hdmi_pcm_close"""),
+        functions(intel, "intel_pin_hbr_setup") if "static int intel_pin_hbr_setup(" in intel else "",
+        functions(intel, f"{restore} i915_pin_cvt_fixup i915_hsw_prepare i915_hsw_setup_stream "
+                         "intel_hsw_common_init"),
     ]) + "\n"
 
 
 def run(work, name, code, expected=()):
-    (work / "driver.inc").write_text(code)
+    pcm = one(r"^struct hdmi_pcm \{.*?^\};", code)
+    field = "(p)->prepare_failed" if "bool prepare_failed;" in pcm else "false"
+    (work / "pcm.inc").write_text(f"{pcm}\n#define pcm_failed(p) {field}\n")
+    (work / "driver.inc").write_text(code.replace(pcm, ""))
     exe = work / "intel-audio-test"
     subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                     "-O1", "-fsanitize=undefined", "-fno-sanitize-recover=all",
@@ -118,15 +130,47 @@ def main():
     clean = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="intel-audio-", dir=clean) as scratch:
         work = Path(scratch)
-        base, fixed = patched(tree, clean, work)
-        before = run(work, "Before the fixes", driver(base), [
+        base, unverified, fixed = patched(tree, clean, work)
+        ept = [
+            "ept-cost", "reselect", "select-error", "select-lost", "entry-read", "entry-confirm",
+            "pin-read", "pin-invalid", "pin-write", "pin-lost", "pin-confirm", "pin-bits",
+            "failed-prepare", "unsupported-state", "pending-state", "failed-eld", "failed-attach",
+        ]
+        before = run(work, "Before the fixes", driver(base), ept + [
             "tiger-lake", "read-count", "entry", "eligibility", "failed-commands", "rejected-open", "stale-eld",
             "playback", "mode-change", "reset", "reprepare",
         ])
+        intermediate = run(work, "Before checking pin encoding", driver(unverified), ept)
         code = driver(fixed)
         checks = run(work, "Current driver", code)
-        require(checks == before and checks >= 14400, "Incomplete comparison")
+        require(checks == before == intermediate and checks >= 17577, "Incomplete comparison")
         for why, old, new, expected in [
+            ("Select EPT on DG1", "codec->core.vendor_id == 0x80862812 ||",
+             "codec->core.vendor_id == 0x80862814 || codec->core.vendor_id == 0x80862812 ||",
+             ["other-ept"]),
+            ("Accept a failed entry read", "entry < 0 || dev_id < 0", "dev_id < 0", ["entry-read"]),
+            ("Skip EPT device confirmation", "snd_hda_get_dev_select(codec, nid) != dev_id",
+             "false", ["reselect", "select-lost", "entry-confirm", "failed-prepare"]),
+            ("Accept a malformed control", "if (ctl > 0xff)", "if (ctl == ~0U)",
+             ["pin-invalid", "failed-prepare"]),
+            ("Ignore the pin write error", "if (err < 0)\n\t\treturn err;\n\tctl =",
+             "if (err > 0)\n\t\treturn err;\n\tctl =", ["pin-write"]),
+            ("Ignore EPT readback", "return ctl == wanted ? 0 : -EIO;", "return 0;",
+             ["pin-lost", "pin-confirm", "pin-bits", "failed-prepare",
+              "pending-state", "failed-eld", "failed-attach"]),
+            ("Retain a failed prepare", "if (res < 0) {\n\t\t\tguard(mutex)",
+             "if (false) {\n\t\t\tguard(mutex)",
+             ["failed-prepare", "unsupported-state", "pending-state", "failed-eld", "failed-attach"]),
+            ("Restore a rejected format", "if (get_hdmi_pcm(spec, per_pin->pcm_idx)->prepare_failed)",
+             "if (false)", ["failed-eld", "failed-attach"]),
+            ("Retain the failure on retry", "prepare_failed = res < 0;",
+             "prepare_failed |= res < 0;", ["retry-active"]),
+            ("Retain the failure without a pin",
+             "if (pcm_idx >= 0)\n\t\t\tget_hdmi_pcm(spec, pcm_idx)->prepare_failed",
+             "if (false)\n\t\t\tget_hdmi_pcm(spec, pcm_idx)->prepare_failed", ["detached-retry"]),
+            ("Retain the failure after close", "clear_bit(pcm_idx, &spec->pcm_in_use);\n"
+             "\t\tget_hdmi_pcm(spec, pcm_idx)->prepare_failed = false;",
+             "clear_bit(pcm_idx, &spec->pcm_in_use);", ["slot-close"]),
             ("Include DG1", "codec->core.vendor_id != 0x80862812 &&",
              "codec->core.vendor_id != 0x80862814 && codec->core.vendor_id != 0x80862812 &&",
              ["other-codecs", "read-count"]),

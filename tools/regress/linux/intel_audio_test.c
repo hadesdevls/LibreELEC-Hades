@@ -55,7 +55,7 @@ struct snd_pcm_runtime { struct hda_pcm_stream hw; unsigned int channels, rate; 
 struct snd_pcm_substream { struct snd_pcm_runtime *runtime; int stripe; };
 struct snd_pcm { struct { struct snd_pcm_substream *substream; } streams[1]; };
 struct hda_pcm { struct snd_pcm *pcm; struct hda_pcm_stream stream[1]; };
-struct hdmi_pcm { struct hda_pcm *pcm; unsigned int channels_beyond_eld; };
+#include <pcm.inc>
 struct hdmi_spec_per_cvt {
 	bool assigned, silent_stream;
 	hda_nid_t cvt_nid;
@@ -73,6 +73,9 @@ struct hdmi_spec_per_pin {
 	bool setup, non_pcm, silent_stream, chmap_set;
 };
 struct hdmi_spec {
+	hda_nid_t vendor_nid;
+	const int *port_map;
+	int port_num, dev_num;
 	int pcm_used, pcm_lock, num_pins, num_cvts, silent_stream_type;
 	bool static_pcm_mapping, intel_hsw_fixup, dyn_pin_out;
 	unsigned long pcm_in_use, pcm_bitmap;
@@ -82,11 +85,16 @@ struct hdmi_spec {
 	struct {
 		void (*pin_cvt_fixup)(struct hda_codec *, struct hdmi_spec_per_pin *, hda_nid_t);
 		int (*pin_hbr_setup)(struct hda_codec *, hda_nid_t, int, bool);
+		void (*silent_stream)(void);
 		void (*prepare)(struct hda_codec *, struct hdmi_spec_per_pin *);
 		int (*setup_stream)(struct hda_codec *, hda_nid_t, hda_nid_t, int, u32, int);
 	} ops;
 };
-struct hda_codec { struct hdmi_spec *spec; struct { unsigned int vendor_id; } core; };
+struct hda_codec {
+	struct hdmi_spec *spec;
+	struct { unsigned int vendor_id; } core;
+	int dp_mst, display_power_control, depop_delay, auto_runtime_pm;
+};
 
 static struct hdmi_spec state;
 static struct hda_codec card = { .spec = &state };
@@ -95,11 +103,21 @@ static struct snd_pcm_substream stream = { .runtime = &runtime };
 static struct snd_pcm pcm = { .streams = { { &stream } } };
 static struct hda_pcm records[2];
 static bool static_hdmi_pcm;
+
+enum ept_fault {
+	OK, RESELECT, BAD_SELECTION, LOST_SELECTION, BAD_ENTRY_READ, BAD_ENTRY_CONFIRM,
+	BAD_PIN_READ, INVALID_PIN, BAD_PIN_WRITE, LOST_PIN_WRITE, BAD_PIN_CONFIRM, OTHER_BIT
+};
 static struct {
 	unsigned int ctl, digital, reads, writes, warnings, recovered, frames, routing, sync_rate;
 	unsigned int stream_tag, format, waits, disabled, enabled, no_pin;
 	bool selection_failed, stale_entry, write_error, dropped, no_hbr, non_pcm, wrong_entry;
 	int selected, expected, fail_read, verify_entry;
+	enum ept_fault fault;
+	bool ept, invalid_write;
+	unsigned int other_ctl;
+	unsigned int probes, selects, pin_reads, streams, cleanups, digital_writes;
+	hda_nid_t cleaned;
 } hw;
 
 #define get_pin(s, i) (&(s)->pins[i])
@@ -121,7 +139,10 @@ static struct {
 #define snd_hda_spdif_ctls_unassign(...) ((void)hw.routing++)
 #define snd_hdac_get_stream_stripe_ctl(...) 1
 #define check_non_pcm_per_cvt(c, nid) hw.non_pcm
-#define snd_hda_query_pin_caps(c, nid) (hw.no_hbr ? 0 : AC_PINCAP_HBR)
+#define intel_haswell_enable_all_pins(...) ((void)0)
+#define intel_haswell_fixup_enable_dp12(...) ((void)0)
+#define i915_set_silent_stream NULL
+#define parse_intel_hdmi(c) 0
 #define snd_parse_eld(...) 0
 #define snd_show_eld(...) ((void)0)
 #define snd_ctl_notify(...) ((void)0)
@@ -131,7 +152,7 @@ static struct {
 #define codec_has_acomp(c) true
 #define snd_hdac_sync_audio_rate(c, nid, dev, hz) ((void)(hw.sync_rate = (hz)))
 #define pin_id_to_pin_index snd_hda_hdmi_pin_id_to_pin_index
-#define haswell_verify_D0(...) ((void)0)
+#define haswell_verify_D0(...) ((void)(hw.ept = false))
 #define intel_verify_pin_cvt_connect(...) ((void)0)
 #define intel_not_share_assigned_cvt(...) ((void)0)
 #define intel_not_share_assigned_cvt_nid(...) ((void)hw.no_pin++)
@@ -150,12 +171,39 @@ static void snd_hda_hdmi_setup_audio_infoframe(struct hda_codec *codec,
 static void snd_hda_codec_setup_stream(struct hda_codec *codec, int nid,
 				       u32 tag, int channel, int format)
 {
+	hw.streams++;
+	hw.ept = false;
 	hw.stream_tag = tag;
 	hw.format = format;
 }
 
+static void snd_hda_codec_cleanup_stream(struct hda_codec *codec, hda_nid_t nid)
+{
+	/* Cleanup can leave the converter values latched until the next prepare. */
+	hw.cleaned = nid;
+	hw.cleanups++;
+}
+
+static unsigned int snd_hda_query_pin_caps(struct hda_codec *codec, hda_nid_t nid)
+{
+	/* Inject faults here, after fixup and the audio infoframe, not at open. */
+	hw.ept = true;
+	hw.probes = hw.selects = hw.pin_reads = 0;
+	if (hw.fault == RESELECT || hw.fault == BAD_SELECTION ||
+	    hw.fault == LOST_SELECTION || hw.fault == BAD_ENTRY_CONFIRM)
+		hw.selected = hw.expected ^ 1;
+	return hw.no_hbr ? 0 : AC_PINCAP_HBR;
+}
+
 static int snd_hda_set_dev_select(struct hda_codec *codec, int nid, int dev)
 {
+	if (hw.ept) {
+		hw.selects++;
+		if (hw.fault == BAD_SELECTION)
+			return -EINVAL;
+		if (hw.fault == LOST_SELECTION)
+			return 0;
+	}
 	if (hw.selection_failed)
 		return -EIO;
 	if (!hw.stale_entry)
@@ -163,7 +211,18 @@ static int snd_hda_set_dev_select(struct hda_codec *codec, int nid, int dev)
 	return 0;
 }
 
-#define snd_hda_get_dev_select(c, nid) (++hw.verify_entry, hw.selected)
+static inline int snd_hda_get_dev_select(struct hda_codec *codec, hda_nid_t nid)
+{
+	if (hw.ept) {
+		hw.probes++;
+		if (hw.fault == BAD_ENTRY_READ || (hw.selects && hw.fault == BAD_ENTRY_CONFIRM))
+			return -1;
+		if (!hw.selects)
+			return hw.selected; /* Initial lookup instead of setting the entry. */
+	}
+	hw.verify_entry++;
+	return hw.selected;
+}
 
 static unsigned int snd_hda_codec_read(struct hda_codec *codec, int nid, int flags,
 				       int verb, int value)
@@ -174,13 +233,27 @@ static unsigned int snd_hda_codec_read(struct hda_codec *codec, int nid, int fla
 		abort();
 	if (hw.selected != hw.expected || nid != 5)
 		hw.wrong_entry = true;
-	return ++hw.reads == (unsigned int)hw.fail_read ? ~0U : hw.ctl;
+	hw.reads++;
+	if (hw.ept) {
+		hw.pin_reads++;
+		if (hw.selected != hw.expected)
+			return hw.other_ctl;
+		if (hw.pin_reads == 1 && hw.fault == INVALID_PIN)
+			return 0x100;
+		if ((hw.pin_reads == 1 && hw.fault == BAD_PIN_READ) ||
+		    (hw.pin_reads == 2 && hw.fault == BAD_PIN_CONFIRM))
+			return ~0U;
+		if (hw.pin_reads == 2 && hw.fault == OTHER_BIT)
+			return hw.ctl ^ 0x20;
+	}
+	return hw.reads == (unsigned int)hw.fail_read ? ~0U : hw.ctl;
 }
 
 static int snd_hda_codec_write(struct hda_codec *codec, int nid, int flags,
 			       int verb, unsigned int value)
 {
 	if (verb == AC_VERB_SET_DIGI_CONVERT_3) {
+		hw.digital_writes++;
 		hw.digital = value;
 		return 0;
 	}
@@ -191,6 +264,18 @@ static int snd_hda_codec_write(struct hda_codec *codec, int nid, int flags,
 	if (hw.selected != hw.expected || nid != 5)
 		hw.wrong_entry = true;
 	hw.writes++;
+	if (hw.ept && value > 0xff) {
+		hw.invalid_write = true;
+		return -EINVAL;
+	}
+	if (hw.ept && hw.selected != hw.expected) {
+		hw.other_ctl = value;
+		return 0;
+	}
+	if (hw.ept && hw.fault == BAD_PIN_WRITE)
+		return -ETIMEDOUT;
+	if (hw.ept && hw.fault == LOST_PIN_WRITE)
+		return 0;
 	if (hw.write_error)
 		return -EIO;
 	if (!hw.dropped)
@@ -230,12 +315,11 @@ static struct hdmi_spec_per_pin *reset(unsigned int id, unsigned int control)
 	state.pcm_used = state.num_pins = state.num_cvts = 2;
 	state.pcm_bitmap = BIT(0) | BIT(1);
 	state.pcm_in_use = BIT(0);
-	state.intel_hsw_fixup = true;
-	state.silent_stream_type = id == ADLP ? SILENT_STREAM_KAE : SILENT_STREAM_I915;
-	state.ops.pin_cvt_fixup = i915_pin_cvt_fixup;
 	state.ops.pin_hbr_setup = hdmi_pin_hbr_setup;
-	state.ops.prepare = i915_hsw_prepare;
-	state.ops.setup_stream = i915_hsw_setup_stream;
+	if (intel_hsw_common_init(&card, 2, NULL, 0, 4, true))
+		abort();
+	if (id == ADLP)
+		state.silent_stream_type = SILENT_STREAM_KAE;
 	for (int i = 0; i < 2; ++i) {
 		state.slots[i].pcm = &records[i];
 		state.pins[i].codec = &card;
@@ -465,6 +549,7 @@ static void test_playback(unsigned int id, bool silent)
 	hw.no_hbr = true;
 	check("unsupported-hbr", snd_hda_hdmi_generic_pcm_prepare(records[1].stream, &card,
 	      4, 0x9817, &stream) == -EINVAL && hw.format == 0x11 && hw.disabled == hw.enabled);
+	check("unsupported-state", !p->setup && !p->channels && !p->non_pcm);
 	close_pcm();
 	unsigned int before = hw.writes;
 	reconnect(p, 0);
@@ -505,9 +590,205 @@ static void test_transport(unsigned int id, unsigned int coding, bool family44)
 	close_pcm();
 }
 
+/* Successive sinks reuse the same active pin and ELD. The physical
+ * converter may retain its last format even after cleanup and close.
+ */
+static struct hdmi_spec_per_pin *active_pin(unsigned int id, int dev, bool silent)
+{
+	struct hdmi_spec_per_pin *p = reset(id, PIN_OUT | 0x20);
+
+	p->dev_id = hw.expected = dev;
+	state.pins[0].dev_id = dev ^ 1;
+	p->sink_eld.info.sad[0].channels = 8;
+	p->sink_eld.info.sad[0].rates = state.cvts[1].rates;
+	if (silent) {
+		p->silent_stream = state.cvts[1].silent_stream = true;
+		p->cvt_nid = 3;
+		p->mux_idx = 1;
+	}
+	return p;
+}
+
+static int prepare_pcm(unsigned int format, unsigned int tag)
+{
+	runtime.channels = 1 + (format & AC_FMT_CHAN_MASK);
+	runtime.rate = format == 0xd817 ? 176400 : (format & 0x1800) ? 192000 : 48000;
+	hw.non_pcm = !!(format & AC_FMT_TYPE_NON_PCM);
+	return snd_hda_hdmi_generic_pcm_prepare(records[1].stream, &card, tag, format, &stream);
+}
+
+static void release_pcm(void)
+{
+	unsigned int cleanups = hw.cleanups;
+
+	check("cleanup", !snd_hda_hdmi_generic_pcm_cleanup(records[1].stream, &card, &stream) &&
+	      hw.cleaned == 3 && hw.cleanups == cleanups + 1 && state.cvts[1].assigned);
+	close_pcm();
+}
+
+static void test_reopen(unsigned int id, int dev)
+{
+	/* PCM, AC-3, E-AC-3, TrueHD, PCM, eight-channel PCM, PCM, HBR 44.1 family, PCM. */
+	const unsigned int formats[] = {
+		0x11, 0x8011, 0x9811, 0x9817, 0x11, 0x17, 0x11, 0xd817, 0x11
+	};
+	struct hdmi_spec_per_pin *p = active_pin(id, dev, false);
+	bool affected = id == TGL || id == ADLP;
+	bool previous = false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(formats); i++) {
+		unsigned int fmt = formats[i], tag = 2 + i;
+		bool hbr = fmt == 0x9817 || fmt == 0xd817;
+		unsigned int writes = hw.writes;
+		unsigned int ctl = hbr ? 0x63 : 0x60;
+
+		check("reopen", !open_pcm() && state.cvts[1].assigned && p->cvt_nid == 3 &&
+		      !p->setup && runtime.hw.rates == state.cvts[1].rates &&
+		      runtime.hw.channels_max == 8 && hw.writes == writes);
+		/* snd_pcm_hw_params prepares the stream. Kodi may prepare it again. */
+		for (int pass = 0; pass < 2; pass++) {
+			bool change = hbr != previous;
+			int rc = prepare_pcm(fmt, tag);
+
+			check("reopen", !rc && hw.ctl == ctl && hw.writes == writes + change &&
+			      hw.digital == (0xa0U | hbr) && hw.format == fmt && hw.stream_tag == tag &&
+			      hw.sync_rate == runtime.rate && p->setup && p->non_pcm == hw.non_pcm &&
+			      p->channels == (int)runtime.channels && !hw.wrong_entry && !hw.waits &&
+			      !hw.recovered && hw.frames == 2 * i + pass + 1 && hw.streams == hw.frames);
+			check(affected ? "ept-cost" : "other-ept",
+			      hw.selects == (unsigned int)!affected && hw.probes == affected &&
+			      hw.pin_reads == 1U + (affected && change) && !hw.verify_entry);
+			writes += change;
+			previous = hbr;
+		}
+		release_pcm();
+		check("reopen", p->sink_eld.monitor_present && p->sink_eld.eld_valid &&
+		      !p->channels && hw.ctl == ctl && hw.writes == writes);
+	}
+}
+
+static void test_ept_fault(unsigned int id, int dev, bool to_hbr, enum ept_fault fault)
+{
+	static const char *const cases[] = {
+		"ok", "reselect", "select-error", "select-lost", "entry-read", "entry-confirm",
+		"pin-read", "pin-invalid", "pin-write", "pin-lost", "pin-confirm", "pin-bits"
+	};
+	const bool kae = id == ADLP && dev == 1;
+	struct hdmi_spec_per_pin *p = active_pin(id, dev, kae);
+	unsigned int old = to_hbr ? 0x9811 : 0x9817, next = to_hbr ? 0x9817 : 0x11;
+	unsigned int before = to_hbr ? 0x60 : 0x63, after = to_hbr ? 0x63 : 0x60;
+	bool applied = fault == RESELECT || fault == BAD_PIN_CONFIRM || fault == OTHER_BIT;
+	bool sent = fault == RESELECT || fault >= BAD_PIN_WRITE;
+	int expected = fault == RESELECT ? 0 : fault == BAD_SELECTION ? -EINVAL :
+		       fault == BAD_PIN_WRITE ? -ETIMEDOUT : -EIO;
+	unsigned int written;
+
+	check("source", !open_pcm() && !prepare_pcm(old, 3) && hw.ctl == before);
+	release_pcm();
+	written = hw.writes;
+	check("source", !open_pcm() && !p->setup && hw.ctl == before);
+	/* Even an entry with the desired EPT is wrong if it belongs to a sibling. */
+	hw.other_ctl = after;
+	hw.fault = fault;
+	int rc = prepare_pcm(next, 4);
+	unsigned int selects = fault == RESELECT || fault == BAD_SELECTION ||
+			       fault == LOST_SELECTION || fault == BAD_ENTRY_CONFIRM;
+	unsigned int probes = 1 + (selects && fault != BAD_SELECTION);
+	check(cases[fault], rc == expected && hw.ctl == (applied ? after : before) &&
+	      hw.writes == written + sent && !hw.wrong_entry && !hw.invalid_write &&
+	      hw.other_ctl == after && hw.probes == probes && hw.selects == selects &&
+	      hw.streams == 1U + !expected && hw.digital_writes == hw.streams &&
+	      hw.digital == (0xa0U | (expected ? !to_hbr : to_hbr)) &&
+	      hw.stream_tag == (expected ? 3U : 4U) && hw.format == (expected ? old : next));
+	check("failed-prepare", p->setup == !expected &&
+	      p->channels == (expected ? 0 : (int)runtime.channels) &&
+	      p->non_pcm == (!expected && hw.non_pcm) && p->cvt_nid == 3 &&
+	      state.cvts[1].assigned && state.pcm_in_use == 3 && records[1].stream->nid == 3 &&
+	      hw.enabled == 2U * kae && hw.disabled == hw.enabled && hw.waits == 2 * hw.enabled);
+
+	/* Exercise both a direct retry and closing a failed PCM before reopening. */
+	hw.fault = OK;
+	hw.wrong_entry = false;
+	if (dev && expected) {
+		unsigned int pending = hw.ctl;
+		release_pcm();
+		check("reopen-failed", !open_pcm() && !p->setup && hw.ctl == pending);
+	}
+	written = hw.writes;
+	unsigned int previous = hw.ctl;
+	rc = prepare_pcm(next, 5);
+	check("ept-retry", !rc && hw.ctl == after && hw.writes == written + (previous != after) &&
+	      !hw.wrong_entry && hw.stream_tag == 5 && hw.format == next &&
+	      hw.digital == (0xa0U | to_hbr) && p->setup && p->non_pcm == hw.non_pcm &&
+	      p->channels == (int)runtime.channels && hw.enabled == 3U * kae &&
+	      hw.enabled == hw.disabled && hw.waits == 2 * hw.enabled);
+	release_pcm();
+}
+
+/* An ELD notification can arrive after a failed prepare, even when
+ * the receiver never disconnected. Preserve routing for a retry, but
+ * never advertise the rejected format as a running stream.
+ */
+static void test_pending(unsigned int id, bool to_hbr, int path)
+{
+	struct hdmi_spec_per_pin *p = active_pin(id, path & 1, false);
+	unsigned int old = to_hbr ? 0x11 : 0x9817, next = to_hbr ? 0x9817 : 0x11;
+	struct hdmi_eld valid = p->sink_eld, gone = {0};
+
+	check("pending-source", !open_pcm() && !prepare_pcm(old, 3));
+	release_pcm();
+	check("pending-source", !open_pcm());
+	hw.fault = LOST_PIN_WRITE;
+	int rc = prepare_pcm(next, 4);
+	hw.fault = OK;
+	hw.ept = false;
+	unsigned int frames = hw.frames;
+	check("pending-state", rc == -EIO && !p->setup && !p->channels && !p->non_pcm);
+
+	update_eld(&card, p, &valid, 0);
+	check("failed-eld", !p->setup && !p->channels && !p->non_pcm && hw.frames == frames);
+	reconnect(p, hw.ctl);
+	check("failed-attach", !p->setup && !p->channels && !p->non_pcm && hw.frames == frames &&
+	      p->pcm == &state.slots[1] && p->cvt_nid == 3 && p->mux_idx == 1 &&
+	      state.pcm_in_use == 3 && state.cvts[1].assigned);
+
+	if (path == 0) {
+		check("retry-active", !prepare_pcm(next, 5) && p->setup);
+		frames = hw.frames;
+		update_eld(&card, p, &valid, 0);
+		check("retry-active", p->setup && hw.frames == frames + 1 && hw.format == next);
+	} else if (path == 1) {
+		release_pcm();
+		check("slot-close", !pcm_failed(&state.slots[1]));
+		check("slot-reopen", !open_pcm() && !p->setup);
+		check("slot-reopen", !prepare_pcm(next, 5) && p->setup && hw.format == next);
+	} else {
+		update_eld(&card, p, &gone, 0);
+		check("detached-retry", !p->pcm && !prepare_pcm(old, 5) && hw.format == old);
+		update_eld(&card, p, &valid, 0);
+		check("detached-retry", p->setup && p->pcm_idx == 1 && p->cvt_nid == 3 &&
+		      p->channels == (int)runtime.channels && p->non_pcm == hw.non_pcm);
+	}
+	release_pcm();
+}
+
 int main(void)
 {
 	test_models();
+	for (size_t i = 0; i < ARRAY_SIZE(models); i++)
+		for (int dev = 0; dev < 2; dev++)
+			test_reopen(models[i], dev);
+	for (int dev = 0; dev < 2; dev++)
+		for (int direction = 0; direction < 2; direction++)
+			for (enum ept_fault f = RESELECT; f <= OTHER_BIT; f++) {
+				test_ept_fault(TGL, dev, direction, f);
+				test_ept_fault(ADLP, dev, direction, f);
+			}
+	for (int path = 0; path < 3; path++)
+		for (int direction = 0; direction < 2; direction++) {
+			test_pending(TGL, direction, path);
+			test_pending(ADLP, direction, path);
+		}
 	test_faults(TGL);
 	test_faults(ADLP);
 	test_open();

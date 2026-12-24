@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:27:50 +0000
+Subject: [PATCH] ALSA: hda/hdmi: verify Intel pin encoding before stream setup
+
+An enabled HDMI pin can keep its previous encoding across PCM opens.
+The generic HBR callback ignores selection and write errors and accepts
+a failed pin read on the way back to PCM. With a lost write the converter
+can start in HBR with a native pin, or in PCM with an HBR pin.
+
+On the Tiger Lake and Alder Lake-P codecs that check PIN_OUT, verify
+the selected entry and the full pin control after an encoding change.
+A stable entry takes one query in place of the usual selection, with
+no new write or wait. Leave the converter untouched on failure. Clear
+the failed prepare state after balancing keep-alive. Keep the PCM and
+converter reserved, so a retry or close can still use them.
+
+An ELD notification may reattach the open PCM even before a retry.
+Keep the failure with the PCM across device changes. Restore routing
+but leave the rejected stream idle until a successful prepare or close.
+
+Reproduced with simulated HDA commands and a continuously valid ELD.
+---
+ sound/hda/codecs/hdmi/hdmi.c       | 14 +++++-
+ sound/hda/codecs/hdmi/hdmi_local.h |  1 +
+ sound/hda/codecs/hdmi/intelhdmi.c  | 56 ++++++++++++++++++++++
+ 3 files changed, 69 insertions(+), 2 deletions(-)
+
+diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
+index 3ed359b7b292..2d7e636b3c84 100644
+--- a/sound/hda/codecs/hdmi/hdmi.c
++++ b/sound/hda/codecs/hdmi/hdmi.c
+@@ -799,7 +799,8 @@ int snd_hda_hdmi_setup_stream(struct hda_codec *codec,
+ 				      is_hbr_format(format));
+ 
+ 	if (err) {
+-		codec_dbg(codec, "hdmi_setup_stream: HBR is not supported\n");
++		codec_dbg(codec, "HDMI pin 0x%x device %d: EPT setup failed (%d)\n",
++			  pin_nid, dev_id, err);
+ 		return err;
+ 	}
+ 
+@@ -1186,12 +1187,16 @@ static void hdmi_pcm_setup_pin(struct hdmi_spec *spec,
+ 				mux_idx);
+ 	}
+ 	snd_hda_spdif_ctls_assign(codec, per_pin->pcm_idx, hinfo->nid);
++	per_pin->mux_idx = mux_idx;
++
++	/* Restore the route for a retry, but do not replay a failed prepare. */
++	if (get_hdmi_pcm(spec, per_pin->pcm_idx)->prepare_failed)
++		return;
+ 
+ 	non_pcm = check_non_pcm_per_cvt(codec, hinfo->nid);
+ 	if (substream->runtime)
+ 		per_pin->channels = substream->runtime->channels;
+ 	per_pin->setup = true;
+-	per_pin->mux_idx = mux_idx;
+ 
+ 	snd_hda_hdmi_setup_audio_infoframe(codec, per_pin, non_pcm);
+ }
+@@ -1746,12 +1751,16 @@ int snd_hda_hdmi_generic_pcm_prepare(struct hda_pcm_stream *hinfo,
+ 	guard(mutex)(&spec->pcm_lock);
+ 	pin_idx = hinfo_to_pin_index(codec, hinfo);
+ 	if (pin_idx < 0) {
++		int pcm_idx = hinfo_to_pcm_index(codec, hinfo);
++
+ 		/* when pcm is not bound to a pin skip pin setup and return 0
+ 		 * to make audio playback be ongoing
+ 		 */
+ 		pin_cvt_fixup(codec, NULL, cvt_nid);
+ 		snd_hda_codec_setup_stream(codec, cvt_nid,
+ 					stream_tag, 0, format);
++		if (pcm_idx >= 0)
++			get_hdmi_pcm(spec, pcm_idx)->prepare_failed = false;
+ 		return 0;
+ 	}
+ 
+@@ -1842,6 +1851,7 @@ static int hdmi_pcm_close(struct hda_pcm_stream *hinfo,
+ 
+ 		snd_hda_spdif_ctls_unassign(codec, pcm_idx);
+ 		clear_bit(pcm_idx, &spec->pcm_in_use);
++		get_hdmi_pcm(spec, pcm_idx)->prepare_failed = false;
+ 		pin_idx = hinfo_to_pin_index(codec, hinfo);
+ 		/*
+ 		 * In such a case, return 0 to match the behavior in
+diff --git a/sound/hda/codecs/hdmi/hdmi_local.h b/sound/hda/codecs/hdmi/hdmi_local.h
+index be14b08f0d52..d7e630dcb0f1 100644
+--- a/sound/hda/codecs/hdmi/hdmi_local.h
++++ b/sound/hda/codecs/hdmi/hdmi_local.h
+@@ -98,6 +98,7 @@ struct hdmi_pcm {
+ 	struct snd_kcontrol *eld_ctl;
+ 	/* Hades: "Playback Channels Beyond ELD" of the device (0: as the ELD says) */
+ 	unsigned int channels_beyond_eld;
++	bool prepare_failed; /* Do not restore a rejected format on ELD changes. */
+ };
+ 
+ enum {
+diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi.c
+index d51413ba9592..06c947ae1b68 100644
+--- a/sound/hda/codecs/hdmi/intelhdmi.c
++++ b/sound/hda/codecs/hdmi/intelhdmi.c
+@@ -440,6 +440,48 @@ static void i915_hsw_prepare(struct hda_codec *codec,
+ 	}
+ }
+ 
++/*
++ * PIN_OUT may stay set across close/open while the encoding still belongs
++ * to the previous stream. Check EPT before programming the converter.
++ * Device selection normally survived the preceding infoframe setup. A
++ * lookup in that case replaces the device-count query and possible SET.
++ */
++static int intel_pin_hbr_setup(struct hda_codec *codec, hda_nid_t nid,
++			       int dev_id, bool hbr)
++{
++	unsigned int ctl, wanted;
++	int entry, err;
++
++	if (!(snd_hda_query_pin_caps(codec, nid) & AC_PINCAP_HBR))
++		return hbr ? -EINVAL : 0;
++
++	entry = snd_hda_get_dev_select(codec, nid);
++	if (entry < 0 || dev_id < 0)
++		return -EIO;
++	if (entry != dev_id) {
++		err = snd_hda_set_dev_select(codec, nid, dev_id);
++		if (err < 0)
++			return err;
++		if (snd_hda_get_dev_select(codec, nid) != dev_id)
++			return -EIO;
++	}
++
++	ctl = snd_hda_codec_read(codec, nid, 0, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
++	if (ctl > 0xff)
++		return -EIO;
++
++	wanted = (ctl & ~AC_PINCTL_EPT) |
++		 (hbr ? AC_PINCTL_EPT_HBR : AC_PINCTL_EPT_NATIVE);
++	if (ctl == wanted)
++		return 0;
++
++	err = snd_hda_codec_write(codec, nid, 0, AC_VERB_SET_PIN_WIDGET_CONTROL, wanted);
++	if (err < 0)
++		return err;
++	ctl = snd_hda_codec_read(codec, nid, 0, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
++	return ctl == wanted ? 0 : -EIO;
++}
++
+ /* setup_stream ops override for HSW+ */
+ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+ 				 hda_nid_t pin_nid, int dev_id, u32 stream_tag,
+@@ -472,6 +514,17 @@ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+ 		silent_stream_set_kae(codec, per_pin, true);
+ 	}
+ 
++	/* A failed prepare leaves the PCM open for a retry or close. */
++	if (per_pin && per_pin->pcm && spec->ops.pin_hbr_setup == intel_pin_hbr_setup) {
++		per_pin->pcm->prepare_failed = res < 0;
++		if (res < 0) {
++			guard(mutex)(&per_pin->lock);
++			per_pin->setup = false;
++			per_pin->channels = 0;
++			per_pin->non_pcm = false;
++		}
++	}
++
+ 	return res;
+ }
+ 
+@@ -693,6 +746,9 @@ static int intel_hsw_common_init(struct hda_codec *codec, hda_nid_t vendor_nid,
+ 
+ 	spec->ops.prepare = i915_hsw_prepare;
+ 	spec->ops.setup_stream = i915_hsw_setup_stream;
++	if (codec->core.vendor_id == 0x80862812 ||
++	    codec->core.vendor_id == 0x8086281c)
++		spec->ops.pin_hbr_setup = intel_pin_hbr_setup;
+ 	spec->ops.pin_cvt_fixup = i915_pin_cvt_fixup;
+ 	spec->ops.silent_stream = i915_set_silent_stream;
+ 
+-- 
+2.53.0
+

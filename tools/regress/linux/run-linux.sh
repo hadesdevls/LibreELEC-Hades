@@ -12,7 +12,8 @@
 #           looked at, as many as in 7.4-rc5. And the other way: without what the patch that adds hdr10plus to
 #           dcn60_dio_stream_encoder.c (found by its content, not by its number) changes in that file, as it was
 #           before 1.3, the two functions of DCN 6.0 must be found.
-#   intelhdmi  Test HDMI audio with a simulated codec. Exercise the display driver's HPD, SCDC and
+#   intelhdmi  Check HDMI audio setup and pin encoding on a simulated codec (linux-9894, 9895 and 9903).
+#           Exercise the display driver's HPD, SCDC and
 #           port timing on a system resume, a normal mode change and an input change (linux-9902).
 #   pconpolicy  Dolby Vision through a DisplayPort to HDMI converter on i915 (intel_dv_pcon_policy.h: linux-9976,
 #           9890, 9900, 9901): the header, which only the patches make, from every part of them for it in the order of
@@ -113,7 +114,7 @@ kernel_archive() {
     mkdir "$subset/source" &&
       tar -xf "$tb" --strip-components=1 -C "$subset/source" --wildcards \
           '*/drivers/gpu/drm/amd/display/*' '*/drivers/gpu/drm/amd/include/*' '*/include/linux/hdmi.h' \
-          '*/sound/hda/codecs/hdmi/'{hdmi,intelhdmi,eld}.c \
+          '*/sound/hda/codecs/hdmi/'{hdmi.c,intelhdmi.c,eld.c,hdmi_local.h} \
           '*/drivers/gpu/drm/i915/display/intel_'{audio,ddi,dp,hdmi,lspcon,color,display_driver}.c \
           '*/drivers/gpu/drm/i915/display/intel_display_types.h' &&
       tar -cf "$subset/part" -C "$subset" source &&
@@ -131,13 +132,27 @@ stage_intelhdmi() {
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item intelhdmi FAILED "no kernel recipe"; return 1; }
   tb=$(kernel_archive "$T") || { rg_item intelhdmi FAILED "$tb"; return 1; }
   rg_fresh "$S"
-  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/sound/hda/codecs/hdmi/'{hdmi,intelhdmi,eld}.c \
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/sound/hda/codecs/hdmi/'{hdmi.c,intelhdmi.c,eld.c,hdmi_local.h} \
     '*/drivers/gpu/drm/i915/display/intel_'{ddi,hdmi,display_driver}.c \
     '*/drivers/gpu/drm/i915/display/intel_display_types.h' ||
     { rg_item intelhdmi FAILED "unpack $tb"; return 1; }
   rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/intel_audio.py" "$S"
   if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_last "$L")" = 'PASS: Intel HDMI audio' ] &&
-     ! grep -aq '^FAIL' "$L"; then
+     [ "$(grep -c '^== exit ' "$L")" = 1 ] && [ "$(rg_san "$L")" = 0 ] &&
+     ! grep -aq '^FAIL' "$L" && awk -F ' Checks ' '
+       NF == 2 {
+         split($2, words, " ")
+         if ($1 in seen || words[1] !~ /^[0-9]+$/ || words[1] + 0 < 17577) exit 1
+         if (!checks) checks = words[1]
+         if (words[1] != checks) exit 1
+         if ($1 == "Current driver" ? $2 != checks : $2 !~ /^[0-9]+ caught .+/) exit 1
+         seen[$1] = 1
+         n++
+       }
+       END {
+         if (n != 19 || !seen["Current driver"] || !seen["Before the fixes"] ||
+             !seen["Before checking pin encoding"]) exit 1
+       }' "$L"; then
     rg_item intelhdmi PASSED "Intel HDMI audio, hotplug and stream setup"
   else
     rg_item intelhdmi FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
