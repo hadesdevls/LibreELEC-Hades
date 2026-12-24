@@ -10986,6 +10986,41 @@ def forget_partition(fd, number):
     fcntl.ioctl(fd, BLKPG, struct.pack('@iiiP', BLKPG_DEL_PARTITION, 0, len(body), ctypes.addressof(body)))
 
 
+def forget_partitions(fd, numbers, wait=10.0):
+    '''forget_partition for each of numbers, again while one of them is in use, for that many seconds: the kernel keeps a
+    partition that anything has open, and the desktop looks at one that was just written to. Gives back None, or why it keeps
+    one (OSError).'''
+    end, left = time.monotonic() + wait, list(numbers)
+    while True:
+        why = None
+        for n in list(left):
+            try:
+                forget_partition(fd, n)
+            except OSError as e:
+                if e.errno != errno.ENXIO:  # (it has no such partition any more)
+                    why = e
+                    continue
+            left.remove(n)
+        if why is None or why.errno != errno.EBUSY or time.monotonic() > end:
+            for n in left:
+                log(f'remove: the kernel keeps partition {n} until the disk is connected again: {why}')
+            return why
+        time.sleep(0.1)
+
+
+def udev_waits(fd, wait=5.0):
+    '''udev, which opens a partition as soon as somebody who wrote to it closes it, leaves those of the disk open at fd alone until
+    fd is closed: it takes no disk that another program has locked (https://systemd.io/BLOCK_DEVICE_LOCKING).'''
+    end = time.monotonic() + wait
+    while True:
+        try:
+            return fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno != errno.EWOULDBLOCK or time.monotonic() > end:
+                return log(f'remove: the disk is not locked: {e}')
+        time.sleep(0.05)
+
+
 def plain_table(size, sign):
     '''The first sector of a USB drive with one partition for exFAT, from its first MiB to its end (sign: 4 bytes at random).'''
     first = HEAD // SECTOR
@@ -11322,14 +11357,11 @@ def remove_two(d, r, gone, look, over=None):
             take_out(fd, r.table, [p.number for p in gone])
             if over:
                 over.rest(storage, 0, r.found[1][1], [(system, 0, r.found[0][1])])
+            udev_waits(fd)
             for h in held:
                 os.close(h)
             held = []
-            for p in gone:
-                try:
-                    forget_partition(fd, p.number)
-                except OSError as e:
-                    log(f'remove: the kernel keeps partition {p.number} until the disk is connected again: {e}')
+            kept = forget_partitions(fd, [p.number for p in gone])
         except OSError as e:
             raise write_failed(e)
         finally:
@@ -11337,7 +11369,10 @@ def remove_two(d, r, gone, look, over=None):
     finally:
         for h in held:
             os.close(h)
-    return T('Its space is free: the disks program of this system can use it for a partition.')
+    if kept and not inside(d):
+        return F('(The system did not read the new partitions of the drive yet ({0}): unplug it and plug it again to see them.)', kept.strerror)
+    return sentences(T('Its space is free: the disks program of this system can use it for a partition.'),
+                     stopped(T('Restart the PC')) if kept else '')
 
 
 # ------------------------------------------------------------------------------------------------- the two halves of the window
@@ -20254,6 +20289,7 @@ def _overwrite_command(t):
     the window. What it writes over is counted, not written.'''
     global FRONT
     path, names, front, counts, wrong = os.path.join(t.fresh('overwrite-command'), 'drive.img'), globals(), FRONT, [], []
+    opened, taken = [], []
 
     class Counted(Overwrite):
         def __init__(self, total, progress=None):
@@ -20267,9 +20303,30 @@ def _overwrite_command(t):
         def holds(self, fd, at, n):
             return True
 
+    def alone(path):
+        opened.append(os.open(d.path, os.O_RDWR))
+        return opened[-1]
+
+    def closed(fd):
+        try:
+            return os.fstat(fd) is None
+        except OSError:
+            return True
+
+    def forget(fd, number):
+        '''The kernel, which lets go of a partition that nobody has open: neither this program nor udev, which looks at the lock.'''
+        udev = os.open(d.path, os.O_RDONLY)
+        try:
+            fcntl.flock(udev, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            locked = False
+        except OSError:
+            locked = True
+        os.close(udev)
+        taken.append((number, locked and all(closed(x) for x in opened if x != fd)))
+
     fakes = {'need_root': lambda *a: None, 'list_disks': lambda keep=(): [d], 'log_open': lambda folders=None: None, 'free_part': lambda *a: None,
-             'open_alone': lambda path: os.open(d.path, os.O_RDWR), 'open_confirmed': lambda d, *a: os.open(d.path, os.O_RDWR),
-             'update_drive_check': lambda *a: None, 'storage_still': lambda *a: lambda fd: None, 'forget_partition': lambda *a: None,
+             'open_alone': alone, 'open_confirmed': lambda d, *a: os.open(d.path, os.O_RDWR),
+             'update_drive_check': lambda *a: None, 'storage_still': lambda *a: lambda fd: None, 'forget_partition': forget,
              'reread': lambda path: None, 'format_exfat': lambda d: True, 'efi_of_this_pc': lambda: None, 'Overwrite': Counted}
     kept = {k: names[k] for k in fakes}
     try:
@@ -20281,7 +20338,8 @@ def _overwrite_command(t):
                 d = _made_disk('sdz', 'A stick', made.size, 'usb', [(made.found[0][1], HADES_LABEL, 'vfat'), (made.found[1][1], 'STORAGE', 'ext4')] +
                                [(n, 'Films', 'exfat') for _, n in others])
                 d.path = path
-                counts.clear()
+                for x in (counts, opened, taken):
+                    x.clear()
                 if window:
                     out = io.BytesIO()
                     FRONT = Front(io.BytesIO(b'{"answer": "remove", "ticked": true}\n'), out, disk_shown(d))
@@ -20296,13 +20354,42 @@ def _overwrite_command(t):
                 all_of_it = made.size - 2 * HEAD if not others else held  # (a drive that is erased is written over whole, but for its ends)
                 if rc != 0 or [(x.given, x.done, x.total) for x in counts] != [(held, all_of_it, all_of_it)] or \
                         F('Everything it held was overwritten ({0}).', human(all_of_it)) not in said or \
-                        left != [(p.start, p.size) for p in d.partitions[2:]]:
-                    wrong.append(f'{"shared" if others else "alone"}, {"window" if window else "terminal"}: {rc} {said[-120:]!r} {left}')
+                        left != [(p.start, p.size) for p in d.partitions[2:]] or taken != ([(1, True), (2, True)] if others else []):
+                    wrong.append(f'{"shared" if others else "alone"}, {"window" if window else "terminal"}: {rc} {said[-120:]!r} {left} {taken}')
     finally:
         FRONT = front
         names.update(kept)
     t.check('the command whole, alone on a drive and beside another partition, from a terminal and from the window: it counts its two '
-            'partitions, writes over all of it and takes it off' + ''.join('; ' + x for x in wrong), not wrong)
+            'partitions, writes over all of it and takes it off, with nothing of it open as the kernel lets go of them' +
+            ''.join('; ' + x for x in wrong), not wrong)
+    _forget_partitions(t)
+
+
+def _forget_partitions(t):
+    '''Partitions that something else has open as the kernel is to let go of them.'''
+    kept, busy, asked = globals()['forget_partition'], {}, []
+
+    def forget(fd, number):
+        asked.append(number)
+        error, times = busy.get(number, (0, 0))
+        if times:
+            busy[number] = error, times - 1
+            raise OSError(error, os.strerror(error))
+
+    try:
+        globals()['forget_partition'] = forget
+        busy.update({2: (errno.EBUSY, 3)})
+        soon, first = forget_partitions(None, [2, 3], 5), asked[:]
+        busy.update({2: (errno.EBUSY, 10 ** 9), 3: (errno.ENXIO, 1)})
+        never = forget_partitions(None, [2, 3], 0.2)
+        asked.clear()
+        busy.update({2: (errno.EACCES, 10 ** 9)})
+        refused = forget_partitions(None, [2], 5)
+    finally:
+        globals()['forget_partition'] = kept
+    t.check('a partition that something has open for a moment goes when it is closed; one that stays open, or that the kernel does not '
+            'let go of, is said', soon is None and first == [2, 3, 2, 2, 2] and never is not None and never.errno == errno.EBUSY and
+            refused is not None and refused.errno == errno.EACCES and asked == [2])
 
 
 def _parts_of(made):
@@ -22572,6 +22659,7 @@ TEXTS = {
         'Restart into Hades': 'Reiniciar en Hades',
         'Restart into LibreELEC Hades': 'Reiniciar en LibreELEC Hades',
         'Restart now': 'Reiniciar ahora',
+        'Restart the PC': 'Reinicia el PC',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Reinicia el PC y, en cuanto salga su logotipo, pulsa la tecla de su menú de arranque; después elige la unidad con LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Reinicia el PC y, en cuanto salga su logotipo, pulsa {0} (la tecla del menú de arranque de este PC); después elige la unidad con LibreELEC Hades.',
         'Restart the PC now? (yes/no)': '¿Reiniciar el PC ahora? (sí/no)',
@@ -23253,6 +23341,7 @@ TEXTS = {
         'Restart into Hades': 'In Hades neu starten',
         'Restart into LibreELEC Hades': 'In LibreELEC Hades neu starten',
         'Restart now': 'Jetzt neu starten',
+        'Restart the PC': 'Den PC neu starten',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Starten Sie den PC neu und drücken Sie, sobald sein Logo erscheint, die Taste seines Bootmenüs; wählen Sie dann das Laufwerk mit LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Starten Sie den PC neu und drücken Sie, sobald sein Logo erscheint, {0} (die Taste des Bootmenüs dieses PCs); wählen Sie dann das Laufwerk mit LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Den PC jetzt neu starten? (ja/nein)',
@@ -23934,6 +24023,7 @@ TEXTS = {
         'Restart into Hades': 'Redémarrer dans Hades',
         'Restart into LibreELEC Hades': 'Redémarrer dans LibreELEC Hades',
         'Restart now': 'Redémarrer maintenant',
+        'Restart the PC': 'Redémarrer le PC',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': "Redémarrez le PC et, dès que son logo s'affiche, appuyez sur la touche de son menu de démarrage\xa0; puis choisissez le lecteur avec LibreELEC Hades.",
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': "Redémarrez le PC et, dès que son logo s'affiche, appuyez sur {0} (la touche du menu de démarrage de ce PC)\xa0; puis choisissez le lecteur avec LibreELEC Hades.",
         'Restart the PC now? (yes/no)': 'Redémarrer le PC maintenant\xa0? (oui/non)',
@@ -24615,6 +24705,7 @@ TEXTS = {
         'Restart into Hades': 'Riavvia in Hades',
         'Restart into LibreELEC Hades': 'Riavvia in LibreELEC Hades',
         'Restart now': 'Riavvia ora',
+        'Restart the PC': 'Riavvia il PC',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': "Riavvia il PC e, appena compare il suo logo, premi il tasto del suo menu di avvio; poi scegli l'unità con LibreELEC Hades.",
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': "Riavvia il PC e, appena compare il suo logo, premi {0} (il tasto del menu di avvio di questo PC); poi scegli l'unità con LibreELEC Hades.",
         'Restart the PC now? (yes/no)': 'Riavviare il PC ora? (sì/no)',
@@ -25296,6 +25387,7 @@ TEXTS = {
         'Restart into Hades': 'Reiniciar no Hades',
         'Restart into LibreELEC Hades': 'Reiniciar no LibreELEC Hades',
         'Restart now': 'Reiniciar agora',
+        'Restart the PC': 'Reiniciar o PC',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Reinicie o PC e, assim que o logotipo aparecer, pressione a tecla do menu de inicialização; depois escolha a unidade com o LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Reinicie o PC e, assim que o logotipo aparecer, pressione {0} (a tecla do menu de inicialização deste PC); depois escolha a unidade com o LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Reiniciar o PC agora? (sim/não)',
@@ -25977,6 +26069,7 @@ TEXTS = {
         'Restart into Hades': 'Reiniciar no Hades',
         'Restart into LibreELEC Hades': 'Reiniciar no LibreELEC Hades',
         'Restart now': 'Reiniciar agora',
+        'Restart the PC': 'Reiniciar o PC',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Reinicie o PC e, assim que o logótipo aparecer, prima a tecla do menu de arranque; depois escolha a unidade com o LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Reinicie o PC e, assim que o logótipo aparecer, prima {0} (a tecla do menu de arranque deste PC); depois escolha a unidade com o LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Reiniciar o PC agora? (sim/não)',
@@ -26658,6 +26751,7 @@ TEXTS = {
         'Restart into Hades': 'Opnieuw opstarten in Hades',
         'Restart into LibreELEC Hades': 'Opnieuw opstarten in LibreELEC Hades',
         'Restart now': 'Nu opnieuw opstarten',
+        'Restart the PC': 'De pc opnieuw opstarten',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Start de pc opnieuw op en druk, zodra het logo verschijnt, op de toets van het opstartmenu; kies dan het station met LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Start de pc opnieuw op en druk, zodra het logo verschijnt, op {0} (de toets van het opstartmenu van deze pc); kies dan het station met LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'De pc nu opnieuw opstarten? (ja/nee)',
@@ -27339,6 +27433,7 @@ TEXTS = {
         'Restart into Hades': 'Uruchom ponownie w Hades',
         'Restart into LibreELEC Hades': 'Uruchom ponownie w LibreELEC Hades',
         'Restart now': 'Uruchom ponownie teraz',
+        'Restart the PC': 'Uruchom ponownie komputer',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Uruchom ponownie komputer i zaraz po pojawieniu się logo naciśnij klawisz jego menu rozruchowego; potem wybierz napęd z LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Uruchom ponownie komputer i zaraz po pojawieniu się logo naciśnij {0} (klawisz menu rozruchowego tego komputera); potem wybierz napęd z LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Uruchomić teraz ponownie komputer? (tak/nie)',
@@ -28020,6 +28115,7 @@ TEXTS = {
         'Restart into Hades': 'Перезагрузить в Hades',
         'Restart into LibreELEC Hades': 'Перезагрузить в LibreELEC Hades',
         'Restart now': 'Перезагрузить сейчас',
+        'Restart the PC': 'Перезагрузите компьютер',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Перезагрузите компьютер и, как только появится логотип, нажмите клавишу его меню загрузки; затем выберите накопитель с LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Перезагрузите компьютер и, как только появится логотип, нажмите {0} (клавишу меню загрузки этого компьютера); затем выберите накопитель с LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Перезагрузить компьютер сейчас? (да/нет)',
@@ -28701,6 +28797,7 @@ TEXTS = {
         'Restart into Hades': "Hades'e yeniden başlat",
         'Restart into LibreELEC Hades': "LibreELEC Hades'e yeniden başlat",
         'Restart now': 'Şimdi yeniden başlat',
+        'Restart the PC': 'Bilgisayarı yeniden başlatın',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Bilgisayarı yeniden başlatın ve logosu görünür görünmez önyükleme menüsünün tuşuna basın; sonra LibreELEC Hades olan sürücüyü seçin.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Bilgisayarı yeniden başlatın ve logosu görünür görünmez {0} tuşuna basın (bu bilgisayarın önyükleme menüsü tuşu); sonra LibreELEC Hades olan sürücüyü seçin.',
         'Restart the PC now? (yes/no)': 'Bilgisayar şimdi yeniden başlatılsın mı? (evet/hayır)',
@@ -29382,6 +29479,7 @@ TEXTS = {
         'Restart into Hades': '重启进入 Hades',
         'Restart into LibreELEC Hades': '重启进入 LibreELEC Hades',
         'Restart now': '立即重启',
+        'Restart the PC': '重启电脑',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': '重启电脑，并在出现其徽标时立即按下其引导菜单的按键；然后选择含有 LibreELEC Hades 的驱动器。',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': '重启电脑，并在出现其徽标时立即按下 {0}（这台电脑引导菜单的按键）；然后选择含有 LibreELEC Hades 的驱动器。',
         'Restart the PC now? (yes/no)': '现在重启电脑吗？（是/否）',
@@ -30063,6 +30161,7 @@ TEXTS = {
         'Restart into Hades': '重新啟動並進入 Hades',
         'Restart into LibreELEC Hades': '重新啟動並進入 LibreELEC Hades',
         'Restart now': '立即重新啟動',
+        'Restart the PC': '重新啟動電腦',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': '重新啟動電腦，並在出現其標誌時立即按下其開機選單的按鍵；然後選擇含有 LibreELEC Hades 的磁碟機。',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': '重新啟動電腦，並在出現其標誌時立即按下 {0}（這台電腦開機選單的按鍵）；然後選擇含有 LibreELEC Hades 的磁碟機。',
         'Restart the PC now? (yes/no)': '現在重新啟動電腦嗎？（是/否）',
@@ -30744,6 +30843,7 @@ TEXTS = {
         'Restart into Hades': 'Hades で再起動',
         'Restart into LibreELEC Hades': 'LibreELEC Hades で再起動',
         'Restart now': '今すぐ再起動',
+        'Restart the PC': 'PC を再起動',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'PC を再起動し、ロゴが表示されたらすぐにブートメニューのキーを押します。続けて、LibreELEC Hades が入っているドライブを選択してください。',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'PC を再起動し、ロゴが表示されたらすぐに {0}（この PC のブートメニューのキー）を押します。続けて、LibreELEC Hades が入っているドライブを選択してください。',
         'Restart the PC now? (yes/no)': '今すぐ PC を再起動しますか?（はい/いいえ）',
@@ -31425,6 +31525,7 @@ TEXTS = {
         'Restart into Hades': 'Hades로 다시 시작',
         'Restart into LibreELEC Hades': 'LibreELEC Hades로 다시 시작',
         'Restart now': '지금 다시 시작',
+        'Restart the PC': 'PC 다시 시작',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'PC를 다시 시작하고, 로고가 표시되면 바로 부팅 메뉴 키를 누르세요. 그런 다음 LibreELEC Hades가 있는 드라이브를 선택하세요.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'PC를 다시 시작하고, 로고가 표시되면 바로 {0}(이 PC의 부팅 메뉴 키)을(를) 누르세요. 그런 다음 LibreELEC Hades가 있는 드라이브를 선택하세요.',
         'Restart the PC now? (yes/no)': '지금 PC를 다시 시작할까요? (예/아니요)',
