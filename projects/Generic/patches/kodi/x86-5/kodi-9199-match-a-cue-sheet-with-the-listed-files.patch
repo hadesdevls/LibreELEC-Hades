@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:17:55 +0000
+Subject: [PATCH] [Hades][Music] Match the files of a cue sheet with their
+ listing
+
+A cue sheet often names its file in other capitals. On a local disk
+the file was then not found and its tracks did not show. On a share
+that ignores the case it was found, but no track had the path in the
+listing, and the file itself was left out of the music library.
+
+Look for the name in the listing, first as it is and then in any
+capitals, and give the tracks the path found there. Two files that
+only differ in their case are not guessed between.
+
+This also asks the share less. Each file named by a sheet was looked
+for twice, and its whole folder was listed again when it was missing.
+---
+ xbmc/CueDocument.cpp  | 33 ++--------------
+ xbmc/CueDocument.h    |  1 -
+ xbmc/FileItemList.cpp | 90 +++++++++++++++++++++----------------------
+ 3 files changed, 48 insertions(+), 76 deletions(-)
+
+diff --git a/xbmc/CueDocument.cpp b/xbmc/CueDocument.cpp
+index d9305981d3c8ece025672c3078e986a0a466958a..bceb086d5230f0a53ba9e339dd0a2978fa813661 100644
+--- a/xbmc/CueDocument.cpp
++++ b/xbmc/CueDocument.cpp
+@@ -46,7 +46,6 @@
+ #include "FileItemList.h"
+ #include "ServiceBroker.h"
+ #include "Util.h"
+-#include "filesystem/Directory.h"
+ #include "filesystem/File.h"
+ #include "music/tags/MusicInfoTag.h"
+ #include "settings/AdvancedSettings.h"
+@@ -385,9 +384,10 @@ bool CCueDocument::Parse(CueReader& reader, const std::string& strFile)
+ 
+       strCurrentFile = ExtractInfo(strLine.substr(4));
+ 
+-      // Resolve absolute paths (if needed).
++      // The file is in the folder of the sheet, whatever path it had when the sheet was made
+       if (!strFile.empty() && !strCurrentFile.empty())
+-        ResolvePath(strCurrentFile, strFile);
++        strCurrentFile = URIUtils::AddFileToFolder(URIUtils::GetDirectory(strFile),
++                                                   URIUtils::GetFileName(strCurrentFile));
+     }
+     else if (StringUtils::StartsWithNoCase(strLine, "REM DATE"))
+     {
+@@ -495,33 +495,6 @@ int CCueDocument::ExtractNumericInfo(const std::string &info)
+   return atoi(number.c_str());
+ }
+ 
+-////////////////////////////////////////////////////////////////////////////////////
+-// Function: ResolvePath()
+-// Determines whether strPath is a relative path or not, and if so, converts it to an
+-// absolute path using the path information in strBase
+-////////////////////////////////////////////////////////////////////////////////////
+-bool CCueDocument::ResolvePath(std::string &strPath, const std::string &strBase)
+-{
+-  std::string strDirectory = URIUtils::GetDirectory(strBase);
+-  std::string strFilename = URIUtils::GetFileName(strPath);
+-
+-  strPath = URIUtils::AddFileToFolder(strDirectory, strFilename);
+-
+-  if (!CFile::Exists(strPath))
+-  {
+-    CFileItemList items;
+-    CDirectory::GetDirectory(strDirectory, items, "", DIR_FLAG_DEFAULTS);
+-    const auto it =
+-        std::ranges::find_if(items, [&strPath](const auto& item) { return item->IsPath(strPath); });
+-    if (it == items.end())
+-      CLog::Log(LOGERROR, "Could not find '{}' referenced in cue, case sensitivity issue?",
+-                strPath);
+-    return it != items.end();
+-  }
+-
+-  return true;
+-}
+-
+ KODI::UTILS::AUDIO_TIME::CueIndices CCueDocument::GetTrackIndices(const CFileItem& file)
+ {
+   const auto* tag = file.GetMusicInfoTag();
+diff --git a/xbmc/CueDocument.h b/xbmc/CueDocument.h
+index e668b8d1daff943ee630465564d705a8bc07f492..42d0c5dbdc3d61eeaf667c09f780241dcc910471 100644
+--- a/xbmc/CueDocument.h
++++ b/xbmc/CueDocument.h
+@@ -78,5 +78,4 @@ private:
+   std::string ExtractInfo(const std::string &line);
+   static int ExtractTimeFromIndex(std::string_view index, int& tick);
+   int ExtractNumericInfo(const std::string &info);
+-  bool ResolvePath(std::string &strPath, const std::string &strBase);
+ };
+diff --git a/xbmc/FileItemList.cpp b/xbmc/FileItemList.cpp
+index e587d883ab54ab6b4fa5916613b4d836155ae36b..1c82ad032560fc00beb56dbafa713db6118d6eda 100644
+--- a/xbmc/FileItemList.cpp
++++ b/xbmc/FileItemList.cpp
+@@ -578,6 +578,28 @@ int CFileItemList::GetSelectedCount() const
+       std::ranges::count_if(m_items, [](const auto& pItem) { return pItem->IsSelected(); }));
+ }
+ 
++namespace
++{
++//! The listed file that a cue sheet names. The sheet can have the name in other capitals, which some
++//! shares accept, but its tracks are found by the path in the listing.
++std::shared_ptr<CFileItem> FindCueMedia(const std::vector<std::shared_ptr<CFileItem>>& items,
++                                        const std::string& path)
++{
++  std::shared_ptr<CFileItem> found;
++  bool ambiguous{false};
++  for (const auto& item : items)
++  {
++    if (item->IsFolder() || !StringUtils::EqualsNoCase(item->GetPath(), path))
++      continue;
++    if (item->GetPath() == path)
++      return item;
++    ambiguous = found != nullptr;
++    found = item;
++  }
++  return ambiguous ? nullptr : found;
++}
++} // namespace
++
+ void CFileItemList::FilterCueItems()
+ {
+   std::unique_lock lock(m_lock);
+@@ -595,59 +617,37 @@ void CFileItemList::FilterCueItems()
+           std::vector<std::string> MediaFileVec;
+           cuesheet->GetMediaFiles(MediaFileVec);
+ 
+-          // queue the cue sheet and the underlying media file for deletion
+-          for (const auto& itMedia : MediaFileVec)
++          for (const auto& file : MediaFileVec)
+           {
+-            std::string strMediaFile = itMedia;
+-            std::string fileFromCue =
+-                strMediaFile; // save the file from the cue we're matching against,
+-            // as we're going to search for others here...
+-            bool bFoundMediaFile = CFile::Exists(strMediaFile);
+-            if (!bFoundMediaFile)
++            auto media = FindCueMedia(m_items, file);
++            if (!media && !CFile::Exists(file))
+             {
+-              // try file in same dir, not matching case...
+-              if (Contains(strMediaFile))
++              // try removing the .cue extension...
++              std::string strMediaFile = pItem->GetPath();
++              URIUtils::RemoveExtension(strMediaFile);
++              if (MUSIC::IsAudio(CFileItem(strMediaFile, false)))
++                media = FindCueMedia(m_items, strMediaFile);
++
++              // try replacing the extension with one of our allowed ones.
++              const std::vector<std::string> extensions = StringUtils::Split(
++                  CServiceBroker::GetFileExtensionProvider().GetMusicExtensions(), "|");
++              for (auto ext = extensions.begin(); !media && ext != extensions.end(); ++ext)
+               {
+-                bFoundMediaFile = true;
+-              }
+-              else
+-              {
+-                // try removing the .cue extension...
+-                strMediaFile = pItem->GetPath();
+-                URIUtils::RemoveExtension(strMediaFile);
+-                CFileItem item(strMediaFile, false);
+-                if (MUSIC::IsAudio(item) && Contains(strMediaFile))
+-                {
+-                  bFoundMediaFile = true;
+-                }
+-                else
+-                { // try replacing the extension with one of our allowed ones.
+-                  std::vector<std::string> extensions = StringUtils::Split(
+-                      CServiceBroker::GetFileExtensionProvider().GetMusicExtensions(), "|");
+-                  for (const auto& ext : extensions)
+-                  {
+-                    strMediaFile = URIUtils::ReplaceExtension(pItem->GetPath(), ext);
+-                    CFileItem media_item(strMediaFile, false);
+-                    if (!MUSIC::IsCUESheet(media_item) && !PLAYLIST::IsPlayList(media_item) &&
+-                        Contains(strMediaFile))
+-                    {
+-                      bFoundMediaFile = true;
+-                      break;
+-                    }
+-                  }
+-                }
++                strMediaFile = URIUtils::ReplaceExtension(pItem->GetPath(), *ext);
++                const CFileItem item(strMediaFile, false);
++                if (!MUSIC::IsCUESheet(item) && !PLAYLIST::IsPlayList(item))
++                  media = FindCueMedia(m_items, strMediaFile);
+               }
+             }
+-            if (bFoundMediaFile)
++            if (media)
+             {
+-              cuesheet->UpdateMediaFile(fileFromCue, strMediaFile);
+               // apply CUE for later processing
+-              for (const auto& inner_item : m_items)
+-              {
+-                if (StringUtils::CompareNoCase(inner_item->GetPath(), strMediaFile) == 0)
+-                  inner_item->SetCueDocument(cuesheet);
+-              }
++              cuesheet->UpdateMediaFile(file, media->GetPath());
++              media->SetCueDocument(cuesheet);
+             }
++            else
++              CLog::Log(LOGWARNING, "Could not find '{}' of a cue sheet in its folder",
++                        CURL::GetRedacted(file));
+           }
+         }
+         itemstodelete.emplace_back(pItem->GetPath());
