@@ -16,6 +16,8 @@ LibreELEC Hades on a drive with the update file of a release (.tar), keeping its
        python3 LibreELEC-Hades-Installer.py this-pc
   sudo python3 LibreELEC-Hades-Installer.py check  [IMAGE] [--to DEVICE]
   sudo python3 LibreELEC-Hades-Installer.py diagnostics [--to DEVICE] [--folder FOLDER]
+  sudo python3 LibreELEC-Hades-Installer.py repair [IMAGE] [--to DEVICE] [--diagnostics]
+  sudo python3 LibreELEC-Hades-Installer.py remove [--to DEVICE]
        python3 LibreELEC-Hades-Installer.py --selftest FOLDER
        python3 LibreELEC-Hades-Installer.py --drive-secret DISK.img --efivars FOLDER   (tests: see command_drive_secret)
        python3 LibreELEC-Hades-Installer.py write [IMAGE] --to-file DISK.img [--efivars FOLDER] [--secure-boot]
@@ -99,6 +101,13 @@ What only reads (the drive is opened for reading, by a descriptor that cannot wr
   - check: the partition table, the boot menus and what they start, the system by its own checksums (or against an image),
     the storage as its file system says of itself, the space that is left and how fast it reads;
   - diagnostics: what LibreELEC Hades saved on its drive (its logs), copied into a folder of this PC.
+
+And what puts a drive of LibreELEC Hades right, or takes it off, once the drive is the same one as for a write:
+  - repair: its system partition is written again from an image, with the identifiers and the choices that the drive has,
+    byte for byte as the installer for Windows writes an update; its storage is not opened. Its first MiB goes last;
+  - remove: LibreELEC Hades is taken off a drive. A USB drive that is only of Hades is left with one empty exFAT volume;
+    from a disk inside the PC only its two partitions go, by both copies of the partition table, and nothing else on it is
+    written. What the firmware keeps of the drive for Secure Boot goes too, as with forget.
 '''
 
 import array
@@ -2392,9 +2401,10 @@ class ImageScan:
     def __init__(self):
         self.diag, self.ids = DiagPlan(), IdScan()
         self.sb = None     # SbSystem, where Secure Boot was asked for
+        self.menus = None  # BootScan, for what writes the system partition of a drive again (repair)
 
 
-def scan_image(image, progress=None, secure=False):
+def scan_image(image, progress=None, secure=False, menus=False):
     '''ImageScan of an image (Image), read through once, whole. Its system partition is the first partition of its GPT
     that has a Linux partition right after it (within 16 MiB), and its storage that one. The diagnostics where the system
     partition is a FAT with the label of LibreELEC Hades (is_hades_system()): the switch in the root directory, and the
@@ -2402,8 +2412,11 @@ def scan_image(image, progress=None, secure=False):
     partition and the storage, the superblocks of the storage, the two copies of the GPT; and where the menus hide the
     disks inside the PC. Raises Stop for an image that is not as long as it says, and Changed for a bound image (Image.bind)
     whose file is not the one that was checked, in this read or in one that Secure Boot reads again. secure: what Secure
-    Boot needs is collected too (SbCollector: plan.sb).'''
+    Boot needs is collected too (SbCollector: plan.sb); menus: where the menus say their wait and their options
+    (plan.menus).'''
     plan = ImageScan()
+    if menus:
+        plan.menus = BootScan()
     diag, ids = plan.diag, plan.ids
     gpt = read_gpt(lambda o, n: image.head[o:o + n]) or []
     pair = next(((a, b) for a, b in zip(gpt, gpt[1:]) if b[0] == LINUX_TYPE and b[1] >= a[1] + a[2] and
@@ -2465,6 +2478,8 @@ def scan_image(image, progress=None, secure=False):
                             if word != STORAGE_NAME or UUID_RE.fullmatch(text):
                                 into[where] = text
                         i = buf.find(word, i + 1)
+                if menus:
+                    plan.menus.feed(buf, buf_at, start, end)
                 i = buf.find(HIDE_INTERNAL)
                 while i >= 0:
                     if buf_at + i >= start and buf_at + i + len(HIDE_INTERNAL) <= end:
@@ -5340,10 +5355,11 @@ def sb_say_done(job):
                   'before it goes on.')))
 
 
-def sb_check_update(disk_read, system, storage, store_path):
+def sb_check_update(disk_read, system, storage, store_path, clean=True):
     '''For update --secure-boot, before anything is changed: (key, certificate) of the LibreELEC Hades of a drive,
     read only (disk_read(offset, length) of the disk; system, storage: (first byte, size, number) of its partitions;
-    store_path: the device of its storage, which is not mounted). Raises Stop, having changed nothing.'''
+    store_path: the device of its storage, which is not mounted; clean: it has to have been shut down cleanly, for what is
+    written there). Raises Stop, having changed nothing.'''
     cert = sb_disk_cert(lambda o, n: disk_read(system[0] + o, n), system[1])
     if cert is None:
         raise Stop(T('This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that '
@@ -5364,7 +5380,7 @@ def sb_check_update(disk_read, system, storage, store_path):
             raise Stop(sentences(T('The storage of this Hades does not have its key slot yet. Start Hades once with this '
                                    'version, shut it down, and come back to update with Secure Boot. Nothing was '
                                    'changed.'), F('({0})', str(e))))
-        if not fs.clean:
+        if clean and not fs.clean:
             raise Stop(T('The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update '
                          'again. Nothing was changed.'))
     finally:
@@ -7451,10 +7467,11 @@ class CheckRow:
 
 class ImageFacts:
     '''What an image says of its two large files, to compare those of a drive with: their MD5 (KERNEL.md5, SYSTEM.md5); its
-    name; whether something signed by LibreELEC Hades vouches for it.'''
+    name; whether something signed by LibreELEC Hades vouches for it; and its version (version_told), or None.'''
 
-    def __init__(self, kernel, system, name, signed):
+    def __init__(self, kernel, system, name, signed, version=None):
         self.md5, self.name, self.signed = {'KERNEL': kernel, 'SYSTEM': system}, name, signed
+        self.version = version
 
 
 def image_facts(image, name, signed):
@@ -7463,7 +7480,7 @@ def image_facts(image, name, signed):
     system = next((a for a, b in zip(gpt, gpt[1:]) if b[0] == LINUX_TYPE), None)
     if system is None:
         return None
-    start, size, got = system[1], system[2], {}
+    start, size = system[1], system[2]
     with image.open() as src:
         src.seek(start)
         meta = src.read(HEAD)
@@ -7475,22 +7492,26 @@ def image_facts(image, name, signed):
             files = SystemFiles(read, size)
         except (ValueError, struct.error, IndexError):
             return None
-        wanted = []
-        for n in ('KERNEL', 'SYSTEM'):
-            e = files.find(n + '.md5')
-            if e is not None and 32 <= e.size <= files.fat.cluster_bytes and files.fat.chain(e.first, 1):
-                wanted.append((files.fat.cluster_at(e.first), n))
-        for at, n in sorted(wanted):
-            if at + 32 <= len(meta):
-                text = meta[at:at + 32]
+        wanted, got = [], {}
+        for n, most in (('KERNEL.md5', 32), ('SYSTEM.md5', 32), (VERSION_NAME, VERSION_MOST + 1), ('SYSTEM', VERSION_HEAD)):
+            e = files.find(n)
+            chain = files.chain(e) or []
+            most = min(most, e.size if chain else 0)
+            pieces = list(files.pieces(chain[:(most + files.fat.cluster_bytes - 1) // files.fat.cluster_bytes], most))
+            wanted += [(at, length, n, i) for i, (at, length) in enumerate(pieces)]
+            got[n] = [b''] * len(pieces)
+        for at, length, n, i in sorted(wanted):  # (the image is read forwards: it may be compressed)
+            if at + length <= len(meta):
+                got[n][i] = meta[at:at + length]
             else:
                 src.seek(start + at)
-                text = src.read(32)
-            if re.fullmatch(rb'[0-9a-fA-F]{32}', text):
-                got[n] = text.decode().lower()
+                got[n][i] = src.read(length)
         while src.read(CHUNK):  # (to its end: a bound image says there whether it is the file that was checked)
             pass
-    return ImageFacts(got['KERNEL'], got['SYSTEM'], name, signed) if len(got) == 2 else None
+    kernel, whole, version, head = (b''.join(x) for x in got.values())
+    if not all(re.fullmatch(rb'[0-9a-fA-F]{32}', x) for x in (kernel, whole)):
+        return None
+    return ImageFacts(kernel.decode().lower(), whole.decode().lower(), name, signed, version_told(version, head))
 
 
 class DriveCheck:
@@ -7989,6 +8010,588 @@ def command_diagnostics(args):
     say(P(copy.count, '{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'))
     say(T('Nothing was sent. No filter is perfect: look at the files before you give them to anyone.'))
     return 0
+
+
+# ------------------------------------------------------------------------------------------------- repair
+# The system partition of a drive written again from an image, whole, as an update of the installer for Windows writes it
+# (Operations.Update): its storage is not touched. What the drive has of its own goes on: the serial number of the
+# partition, the storage that its menus name, how long they wait and the options of the display that are on in them
+# (BootMenus.cs), its key of Secure Boot, the switch of the diagnostics and what they saved.
+
+BOOT_WAITS = ((b'\nTIMEOUT ', 3, b'\n'), (b'\nset timeout="', 2, b'"'),
+              (b'\nSAY Wait for run mode to start automatically in ', 13, b'\n'))
+BOOT_WAIT_BEFORE = 10  # (seconds, of the menus before 1.0, which nobody chose: not kept)
+
+
+def wait_words(seconds):
+    '''The three ways in which the menus say how long they wait (BOOT_WAITS).'''
+    return (b'%03d' % (seconds * 10), b'%02d' % seconds,
+            (f'{seconds} second...' if seconds == 1 else f'{seconds} seconds...').ljust(13).encode())
+
+
+class BootChoices:
+    '''What a person chose in the boot menus of a drive (the bytes of syslinux.cfg and grub.cfg, None: not there): wait
+    (seconds; 0: not told) and options (those on in every entry that starts the system).'''
+
+    def __init__(self, syslinux, grub):
+        self.wait, self.options, self.marked = 0, [], False
+        texts = [t.decode('ascii', 'replace').replace('\r\n', '\n') for t in (syslinux, grub) if t]
+        # (what is there for one start alone, after an update, and the systems of this PC are not choices)
+        texts = [re.sub(r'(?ms)^# hades-(once|systems)-begin\n.*?^# hades-\1-end\n', '', t) for t in texts]
+        waits = set()
+        for t in texts:
+            self.marked |= t.startswith(BOOT_FEATURE.decode())
+            found = re.findall(r'^TIMEOUT ([0-9]{1,5})0$|^set timeout="([0-9]{1,6})"$', t, re.M)
+            waits.add(int(''.join(found[0])) if len(found) == 1 else 0)
+        if len(waits) == 1 and 1 <= max(waits) <= 30:
+            self.wait = max(waits)
+        lines = [line for t in texts for entry, line in re.findall(
+            r'(?m)^(?:LABEL |menuentry ")(run|internal|live|Run|Run \(internal disks read-only\)|Live)(?:"[^\n]*)?\n'
+            r'(?:(?!LABEL |\})[^\n]*\n)*?[ \t]*((?:APPEND|linux) [^\n]*)', t)]
+        for o in BOOT_OPTIONS:
+            if lines and all([w for w in line.split() if w.startswith(o + '=')] == [o + '=1'] for line in lines):
+                self.options.append(o)
+
+    def patches(self, menus):
+        '''What keeps them in an image (BootScan): [(offset, bytes)]. Raises Stop for menus that this program does not know.'''
+        if not menus.choices:
+            return []
+        if [len(w) for w in menus.waits] != [1, 1, 1] or [len(o) for o in menus.options] not in ([6, 6, 6], [6, 6, 0]):
+            raise Stop(T('The boot menus of this image are not the ones this installer knows (the lines of their wait and '
+                         'options). It cannot be used to update.'))
+        out = []
+        if self.wait and (self.marked or self.wait != BOOT_WAIT_BEFORE):
+            out = [(at, text) for places, text in zip(menus.waits, wait_words(self.wait)) for at in places]
+        return out + [(at, b'1') for o, places in zip(BOOT_OPTIONS, menus.options) if o in self.options for at in sorted(places)]
+
+
+class BootScan:
+    '''Where the menus of an image say their wait and their options, in the image (scan_image, menus).'''
+
+    def __init__(self):
+        self.choices, self.waits, self.options = False, (set(), set(), set()), (set(), set(), set())
+
+    def feed(self, buf, at, start, end):
+        '''buf: bytes of the image from at; the system partition is from start to end.'''
+        def each(word, length):
+            i = buf.find(word)
+            while i >= 0:
+                value = i + len(word)
+                if value + length < len(buf) and start <= at + i and at + value + length < end:
+                    yield at + value, buf[value:value + length], buf[value + length:value + length + 1]
+                i = buf.find(word, i + 1)
+
+        self.choices |= any(True for _ in each(BOOT_FEATURE[:-1], 0))
+        for i, (word, length, after) in enumerate(BOOT_WAITS):
+            known = [wait_words(s)[i] for s in range(1, 31)]
+            self.waits[i].update(where for where, text, then in each(word, length) if then == after and text in known)
+        for i, o in enumerate(BOOT_OPTIONS):
+            self.options[i].update(where for where, text, then in each(f' {o}='.encode(), 1) if text in b'01' and then in b' \n')
+
+
+class KeptIds:
+    '''The identifiers that a repair leaves on a drive (as DriveIds): those that it has.'''
+    disk = system = storage = None
+
+    def __init__(self, serial, storage_fs):
+        self.serial, self.storage_fs = serial, storage_fs
+
+
+def repair_patches(plan, serial, storage_fs, in_pc, choices=None, diagnostics=False, build=None):
+    '''[(offset in the image, bytes)] of the system partition of an image (ImageScan with its menus) for a drive whose boot
+    partition has the serial number serial and whose storage has the UUID storage_fs; in_pc: a disk inside the PC; choices:
+    BootChoices of its menus; build: SbBuild with its key.'''
+    ids, start = plan.ids, plan.ids.system[0]
+    if not ids.knows_serial():
+        raise Stop(F('The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, '
+                     '8 or 12 were expected). It cannot be used to update.', len(ids.boot_names) + len(ids.searches)))
+    if not ids.knows_storage():
+        raise Stop(F('The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 '
+                     'were expected). It cannot be used to update.', len(ids.storage_names)))
+    out = id_patches(ids, KeptIds(serial, storage_fs)) + (hide_patches(ids) if in_pc else [])
+    out += choices.patches(plan.menus) if choices else []
+    out += plan.diag.patches() if diagnostics else []
+    if build:
+        if overlapping(build.system, out):
+            raise Stop(sb_cannot(why='another change of the write covers it'))
+        out += build.system
+    return [(at, data) for at, data in out if start <= at < start + ids.system[1]]
+
+
+def write_system(image, fd, start, size, patches, progress=None):
+    '''The system partition of an image (size bytes from start), with patches, onto the partition open at fd, and read back.
+    Its first MiB goes last: until then the partition says that it is that of LibreELEC Hades, and a repair that was cut
+    short can be done again. (SHA-256 written, SHA-256 read back.) Raises OSError, also where the image is not the one that
+    was checked.'''
+    digest, first, done = hashlib.sha256(), b'', 0
+    try:
+        with image.open() as src:
+            src.seek(start)
+            while done < size:
+                piece = src.read(min(CHUNK, size - done))
+                if not piece:
+                    raise OSError(errno.EIO, f'the image ended after {start + done} bytes, not {image.size}')
+                piece = patched(piece, start + done, patches)
+                digest.update(piece)
+                keep = min(len(piece), max(0, HEAD - done))
+                first += piece[:keep]
+                if keep < len(piece):
+                    _pwrite_all(fd, memoryview(piece)[keep:], done + keep)
+                done += len(piece)
+                if progress:
+                    progress(T('Writing: {0}% ({1} / {2})'), done, size)
+            while src.read(CHUNK):  # (to its end: a bound image says there whether it is the file that was checked)
+                pass
+    except Changed:
+        raise OSError(errno.EIO, 'the image file changed after it was checked') from None
+    os.fsync(fd)
+    _pwrite_all(fd, first, 0)
+    os.fsync(fd)
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    back, n = hashlib.sha256(), 0
+    while n < size:
+        piece = os.pread(fd, min(CHUNK, size - n), n)
+        if not piece:
+            break
+        back.update(piece)
+        n += len(piece)
+        if progress:
+            progress(T('Checking: {0}% ({1} / {2})'), n, size)
+    return digest.hexdigest(), back.hexdigest()
+
+
+def diagnostics_back(tree, point):
+    '''What the diagnostics had saved (fat_folder), into the new system partition mounted at point, each file read back; the
+    newest starts first, while there is room for them. (files written, starts for which there was none.)'''
+    count = left = 0
+    room = os.statvfs(point)
+    room = room.f_bavail * room.f_frsize - COPY_MARGIN
+
+    def size(x):
+        return sum(size(y) + 65536 for y in x.values()) if isinstance(x, dict) else len(x) + 65536
+
+    def put(folder, name, x):
+        path = os.path.join(folder, name)
+        if isinstance(x, dict):
+            os.makedirs(path, exist_ok=True)
+            return sum(put(path, n, y) for n, y in x.items())
+        with open(path, 'xb') as f:
+            f.write(x)
+            f.flush()
+            os.fsync(f.fileno())
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        if _read_bytes(path, len(x) + 1) != x:
+            raise OSError(errno.EIO, F('What was read back of {0} is not what was written.', name))
+        return 1
+
+    top = os.path.join(point, DIAG_FOLDER)
+    os.mkdir(top)
+    for name in sorted(tree, key=lambda n: (isinstance(tree[n], dict), n), reverse=True):
+        if size(tree[name]) > room:
+            left += isinstance(tree[name], dict)
+            continue
+        room -= size(tree[name])
+        count += put(top, name, tree[name])
+    return count, left
+
+
+def command_repair(args):
+    '''repair [IMAGE] [--to DEVICE] [--diagnostics]: the system partition of a drive written again from an image.'''
+    need_root()
+    path, image, v = checked_image(args.get('file'), 'repair')
+    keep = (path, os.path.abspath(__file__))
+    disks = list_disks(keep)
+    hades = drives_with_hades(disks)
+
+    def problem(d):
+        return (update_problem(d) or (F('It holds {0}.', listed(*d.keep)) if d.keep else None) or
+                (None if d.name in hades else T('It has no LibreELEC Hades.')))
+
+    d = choose_disk(disks, problem, args.get('to'), lambda path, p: F('{0} cannot be updated. {1}', path, p))
+    found, partuuids = hades[d.name]
+    system, storage = found
+    parts = {p.start: p for p in d.partitions}
+    if system[0] not in parts or storage[0] not in parts:
+        raise Stop(T('The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it '
+                     'again.'))
+    sys_part = parts[system[0]]
+    read, close = only_reads(d.path)
+    try:
+        serial, fs, _ = hades_marks(read, found)
+        cert = sb_disk_cert(lambda o, n: read(system[0] + o, n), system[1])
+        menus, switch, saved, unread, old = (None, None), None, None, 0, None
+        try:
+            files = SystemFiles(lambda o, n: read(system[0] + o, n), system[1])
+            menus = tuple(files.data(n, 256 * 1024) for n in ('syslinux.cfg', 'EFI/BOOT/grub.cfg'))
+            switch, old = read_switch(files.fat.root)[0], files.version()
+            saved, unread = fat_folder(files, DIAG_FOLDER)
+        except (OSError, ValueError, struct.error, IndexError) as e:
+            log(f'repair: the partition of before: {e}')
+            unread = 1
+        key = None
+        if cert:
+            key, cert = sb_check_update(read, system, storage, parts[storage[0]].path, clean=False)
+    finally:
+        close()
+    if serial is None or fs is None:
+        raise Stop(T('The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the '
+                     'expected format). Nothing was touched.'))
+    bar = Progress()
+    try:
+        plan = scan_image(image, bar, secure=key is not None, menus=True)
+        facts = image_facts(image, os.path.basename(path), v.signed)
+    except Changed:
+        raise Stop(T('The image file changed after it was checked. Nothing was written: run this again.')) from None
+    if plan.ids.system is None or facts is None:
+        raise Stop(F('{0}: {1}', path, T('The image does not have the partition table of a Hades image.')))
+    size = plan.ids.system[1]
+    if size > system[1]:
+        raise Stop(F('The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to '
+                     'be installed from scratch. Nothing was touched.', human(system[1]), human(size)))
+    build = None
+    if key:
+        try:
+            build = sb_build(plan.ids.system, plan.ids.storage, plan.sb, key, cert, False, signing_time_now())
+        except (SbError, ValueError) as e:
+            raise Stop(str(e) if isinstance(e, SbError) else sb_cannot(why=str(e)))
+    choices = BootChoices(*menus)
+    diagnostics = bool(args.get('diagnostics')) or switch == 'on'
+    patches = repair_patches(plan, serial, fs, inside(d), choices, diagnostics, build)
+    say()
+    show_disk(d)
+    say()
+    say(sentences(T('Its system partition is written again from the image. What you put in that partition by hand is lost.'),
+                  T('Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.')))
+    # (an image that Hades signed and that does not say its version is of before 3.0, the first one that does)
+    if old and (facts.version[1] < old[1] if facts.version else v.signed):
+        say(F('{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the '
+              'newer one knows.', facts.version[0] if facts.version else facts.name, old[0]))
+    log(f'repair: with {facts.version}, {d.path} ({d.size} bytes, {d.model or "no model"}, serial {d.serial or "none"}), which has '
+        f'{old}: wait {choices.wait}, options {choices.options}, diagnostics {diagnostics}, Secure Boot '
+        f'{key.short() if key else "no"}; {len(patches)} patches')
+    # Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
+    word = T('UPDATE')
+    if not ask_word(F('To continue, type {0}:', word), ('UPDATE', word)):
+        raise Stop(T('Cancelled. Nothing was written.'))
+    free_part(d, sys_part)
+    update_drive_check(d, found, partuuids, keep)
+    fd = open_alone(sys_part.path)
+    try:
+        if not same_device(fd, d):
+            raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
+        storage_still(d, sys_part, found, partuuids, path)(fd)
+        say(T('Writing. Do not unplug the drive until this says it is done.'))
+        try:
+            written, back = write_system(image, fd, plan.ids.system[0], size, patches, bar)
+        except KeyboardInterrupt:
+            raise Stop(sentences(T('Stopped.'), T('Your settings are as they were: repair the drive again.')))
+        except OSError as e:
+            log(f'repair: {e}')
+            raise Stop(sentences(T('Writing failed. The drive is left without a valid system.'),
+                                 T('Your settings are as they were: repair the drive again.'), log_says_why()))
+    finally:
+        os.close(fd)
+    log(f'repair: {size} bytes written, SHA-256 {written}; read back {back}')
+    if written != back:
+        raise Stop(T('What was read back does NOT match the image: the drive may be failing. Do not use it; write it '
+                     'again, or use another drive.'))
+    said = ''
+    if saved:
+        try:
+            with Mounted(sys_part.path, sys_part.dev, 'vfat', False) as new:
+                count, left = diagnostics_back(saved, new.point)
+            said = sentences(P(count, 'What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system '
+                                      'partition, checked file by file.',
+                               'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, '
+                               'checked file by file.'),
+                             F('There was no room for its oldest starts, which are lost: {0}.', left) if left else '')
+        except (OSError, Stop) as e:
+            log(f'repair: hades-diag: {e}')
+            said = T('What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.')
+    if unread:
+        said = sentences(said, P(unread, '{0} file or folder could not be read on the old partition, and is lost.',
+                                 '{0} files or folders could not be read on the old partition, and are lost.'))
+    say()
+    say(T('LibreELEC Hades is updated'))
+    say(F('On {0}, with your settings as they were. Checked by reading back what was written.', d.model or d.path))
+    if said:
+        say(said)
+    if key:
+        say(T('This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.'))
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------- remove
+# LibreELEC Hades taken off a drive, as the installer for Windows does it (Operations.Uninstall). Its two partitions go; a
+# drive that has nothing else is erased, and a USB one is left with one empty volume. Nothing is done but on partitions that
+# are one LibreELEC Hades, on a disk that this system does not use, and only what the person was told.
+
+RESERVED_TYPE = 'e3c9e316-0b5c-4db8-817d-f92df00215ae'  # (a partition that Windows reserves, with no files)
+BLKPG, BLKPG_DEL_PARTITION = 0x1269, 2
+MKFS_EXFAT = ('/usr/sbin/mkfs.exfat', '/sbin/mkfs.exfat', '/usr/bin/mkfs.exfat', '/bin/mkfs.exfat')
+MBR_MOST = 1 << 41  # (2 TiB: what a partition table of the old kind can say)
+
+
+def removal_problem(d):
+    '''Why LibreELEC Hades is not taken off the disk d from here, or None.'''
+    if d.running or d.system:
+        return sentences(F('This Linux system uses it ({0}).', listed(*(d.system or d.running)[:3])),
+                         T('Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another '
+                           'system.'))
+    if d.keep:
+        return F('It holds {0}.', listed(*d.keep))
+    if d.holders:
+        return F('{0} is built on it: this program does not erase it.', listed(*d.holders))
+    return update_problem(d)
+
+
+class Removal:
+    '''What taking LibreELEC Hades off a disk deletes: found (find_hades), its PARTUUIDs, whole (the disk has nothing else, and
+    is erased). Raises Stop where the partitions are not surely one LibreELEC Hades.'''
+
+    def __init__(self, read):
+        gpt = read_gpt(read) or []
+        self.found = find_hades(read)
+        if not self.found:
+            raise Stop(T('It has no LibreELEC Hades.'))
+        system, storage = self.found
+        self.partuuids = hades_partuuids(read, self.found)
+        self.whole = all(p[3] in (system[2], storage[2]) or p[0] == RESERVED_TYPE for p in gpt)
+        self.table = gpt_copies(read)
+        if sum(1 for p in gpt if is_hades_system(read(p[1], SECTOR), p[2])) != 1:
+            why = 'more than one partition of its kind'
+        else:
+            try:
+                fs, files = hades_marks(read, self.found)[1], SystemFiles(lambda o, n: read(system[0] + o, n), system[1])
+                why = menus_miss(files, fs) if fs else 'its storage has no ext4'
+            except (OSError, ValueError, struct.error, IndexError) as e:
+                why = str(e)
+        if why:
+            log(f'remove: refused: not seen as one Hades: {why}')
+            raise Stop(T('The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not '
+                         'start it with the partition after it. To be safe, nothing was deleted.'))
+        if not self.whole and not self.table:
+            raise Stop(T('One of the two copies of the partition table of that disk is not whole. To be safe, nothing was '
+                         'deleted.'))
+
+    def key(self):
+        return self.found, self.partuuids, self.whole, self.table and bytes(self.table[1])
+
+
+def without_partitions(table, numbers):
+    '''[Renewal, Renewal]: the changes of the spare copy of a partition table (gpt_copies), and then of the main one, that take
+    the partitions numbers out of it.'''
+    main, entries, at, back, back_at, back_entries_at = table
+    new = bytearray(entries)
+    for n in numbers:
+        new[(n - 1) * 128:n * 128] = bytes(128)
+    out = []
+    for header, header_at, entries_at in ((back, back_at, back_entries_at), (main, SECTOR, at)):
+        h = bytearray(header)
+        struct.pack_into('<I', h, 88, binascii.crc32(new))
+        h[16:20] = bytes(4)
+        struct.pack_into('<I', h, 16, binascii.crc32(bytes(h[:_u32(h, 12)])))
+        plan = Renewal()
+        plan.system = [(entries_at, bytes(entries), bytes(new)), (header_at, bytes(header), bytes(h))]
+        out.append(plan)
+    return out
+
+
+def take_out(fd, table, numbers, **how):
+    '''Writes without_partitions(): the spare copy first, each read back. Where the main one cannot be, both are as they were,
+    and it raises OSError.'''
+    spare, main = without_partitions(table, numbers)
+    renew(spare, fd, fd, **how)
+    try:
+        renew(main, fd, fd, **how)
+    except OSError:
+        undo = Renewal()
+        undo.system = [(at, new, old) for at, old, new in reversed(spare.system)]
+        renew(undo, fd, fd)
+        raise
+
+
+def forget_partition(fd, number):
+    '''The kernel lets go of a partition that is no longer in the table (BLKPG), also while others of the disk are in use.'''
+    import ctypes
+    body = ctypes.create_string_buffer(struct.pack('<qqi64s64s4x', 0, 0, number, b'', b''))
+    fcntl.ioctl(fd, BLKPG, struct.pack('@iiiP', BLKPG_DEL_PARTITION, 0, len(body), ctypes.addressof(body)))
+
+
+def plain_table(size, sign):
+    '''The first sector of a USB drive with one partition for exFAT, from its first MiB to its end (sign: 4 bytes at random).'''
+    first = HEAD // SECTOR
+    b = bytearray(SECTOR)
+    b[440:444] = sign
+    b[446:462] = struct.pack('<B3sB3sII', 0, b'\xfe\xff\xff', 7, b'\xfe\xff\xff', first, min(size // SECTOR - first, 0xFFFFFFFF))
+    b[510:512] = b'\x55\xaa'
+    return bytes(b)
+
+
+def format_exfat(d, wait=15.0):
+    '''Whether the one partition of the drive d was formatted as exFAT, by the program of this system.'''
+    program = next((p for p in MKFS_EXFAT if os.path.isfile(p)), None)
+    if program is None:
+        log('remove: this system has no mkfs.exfat')
+        return False
+    end = time.monotonic() + wait
+    while True:
+        now = next((x for x in list_disks() if x.name == d.name), None)
+        part = now.partitions[0] if now and len(now.partitions) == 1 else None
+        if part and part.start == HEAD and now.dev == d.dev and now.size == d.size and part_is(part, now):
+            break
+        if time.monotonic() > end:
+            log('remove: the new partition did not appear')
+            return False
+        time.sleep(0.5)
+    r = subprocess.run([program, part.path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    log(f'remove: {program} {part.path}: {r.returncode}' + (f': {r.stdout.strip()[-300:]}' if r.returncode else ''))
+    return r.returncode == 0
+
+
+def forget_storage(efi, partuuid):
+    '''The storage that went, out of the list of the drives of this PC (HadesDrives), where it is in it.'''
+    try:
+        v = efi.get(DRIVES_NAME, HADES_GUID) if efi else None
+        n = drives_count(v[1]) if v else -1
+        i = drives_find(v[1], n, partuuid) if n > 0 else -1
+        if i < 0:
+            return log('remove: this PC does not list the drive')
+        rest = drives_without(v[1], n, i)
+        if rest is None:
+            efi.delete(DRIVES_NAME, HADES_GUID)
+        else:
+            efi.set(DRIVES_NAME, HADES_GUID, EFI_NV_BS_RT, rest)
+        log(f'remove: the drive is out of HadesDrives, {n - 1} left')
+    except (OSError, ValueError) as e:
+        log(f'remove: HadesDrives is left as it is: {e}')
+
+
+def clear_pending(efi):
+    '''A request of this program to enrol its key that is still waiting in the firmware is deleted, if the person wants. The key
+    that was accepted already stays: it is harmless once its storage is gone.'''
+    if efi is None or not mok_pending(efi):
+        return
+    say()
+    if ask_yes(T('A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next '
+                 'start. Delete that request? (yes/no)')):
+        for name in ('MokNew', 'MokAuth', 'MokTimeout'):
+            try:
+                efi.delete(name, SHIM_GUID)
+            except OSError as e:
+                log(f'remove: {name}: {e}')
+        log(f'remove: the request that was waiting: {"still there" if mok_pending(efi) else "deleted"}')
+
+
+def command_remove(args):
+    '''remove [--to DEVICE]: LibreELEC Hades off a drive.'''
+    need_root()
+    keep = (os.path.abspath(__file__),)
+    disks = list_disks(keep)
+    hades = drives_with_hades(disks)
+    d = choose_disk(disks, lambda d: (T('It has no LibreELEC Hades.') if d.name not in hades else None) or removal_problem(d),
+                    args.get('to'), lambda path, p: F('{0}: {1}', path, p))
+
+    def look():
+        read, close = only_reads(d.path)
+        try:
+            return Removal(read)
+        finally:
+            close()
+
+    r = look()
+    if r.whole and inside(d) and d.members:
+        raise Stop(F('{0}: {1}', d.path, writable_problem(d, 0)))
+    gone = [p for p in d.partitions if r.whole or p.start in (r.found[0][0], r.found[1][0])]
+    say()
+    show_disk(d)
+    say()
+    say(T('The whole disk is erased, with these partitions:') if r.whole else T('These partitions are deleted:'))
+    for p in gone:
+        # Translators: one partition that removing Hades deletes: {0} its number, {1} its size, {2} its label
+        say('  ' + F('Partition {0}: {1}, {2}', p.number, human(p.size), p.label or p.fstype or '-'))
+    say(sentences(T('With them goes everything that LibreELEC Hades saved: its settings and its add-ons.'),
+                  '' if r.whole else T('What else is on that disk stays as it is.'), T('No other disk of this PC is touched.')))
+    log(f'remove: {d.path} ({d.size} bytes, {d.model or "no model"}, serial {d.serial or "none"}): '
+        + ('the whole disk' if r.whole else f'partitions {[p.number for p in gone]}'))
+    # Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
+    word = T('REMOVE')
+    if not ask_word(F('To continue, type {0}:', word), ('REMOVE', word)):
+        raise Stop(T('Cancelled. Nothing was changed.'))
+    efi = efi_of_this_pc()
+    left = remove_whole(d, r, keep) if r.whole else remove_two(d, r, gone, look)
+    if r.partuuids and r.partuuids[1] and not drives_with_hades([d]):
+        forget_storage(efi, r.partuuids[1])
+    say()
+    say(sentences(stopped(T('LibreELEC Hades is removed')), left))
+    clear_pending(efi)
+    return 0
+
+
+def remove_whole(d, r, keep):
+    '''Erases the drive d, which has LibreELEC Hades alone; says what is left on it.'''
+    unmount_all(d)
+    fd = open_confirmed(d, keep, removal_problem)
+    try:
+        read = fd_reader(fd)
+        if Removal(read).key() != r.key():
+            raise Stop(T('The disk has changed since you chose it. Nothing was written: choose it again.'))
+        say(T('Erasing the disk...'))
+        try:
+            _pwrite_all(fd, bytes(HEAD), 0)
+            _pwrite_all(fd, bytes(HEAD), (d.size - HEAD) // SECTOR * SECTOR)
+            plain = not inside(d) and HEAD * 16 <= d.size <= MBR_MOST
+            if plain:
+                _pwrite_all(fd, plain_table(d.size, os.urandom(4)), 0)
+            os.fsync(fd)
+        except OSError as e:
+            raise write_failed(e)
+    finally:
+        os.close(fd)
+    reread(d.path)
+    if plain and format_exfat(d):
+        return T('It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.')
+    return T('The disk is empty: format it with the tools of this system before you use it for something else.')
+
+
+def remove_two(d, r, gone, look):
+    '''Takes the two partitions of LibreELEC Hades out of the disk d, which has others; says what is left.'''
+    held = []
+    try:
+        for p in gone:
+            free_part(d, p)
+        update_drive_check(d, r.found, r.partuuids, (os.path.abspath(__file__),))
+        # (nothing else has them open while they go; the other partitions of the disk may be in use)
+        for p in gone:
+            held.append(open_alone(p.path))
+            storage_still(d, p, r.found, r.partuuids, __file__)(held[-1])
+        if look().key() != r.key():
+            raise Stop(T('The disk has changed since you chose it. Nothing was written: choose it again.'))
+        say(T('Deleting the Hades partitions...'))
+        try:
+            fd = os.open(d.path, os.O_RDWR | os.O_CLOEXEC)
+        except OSError as e:
+            raise Stop(open_problem(d.path, e, hades_sealed()))
+        try:
+            if not same_device(fd, d):
+                raise Stop(T('The disk has changed since you chose it. Nothing was written: choose it again.'))
+            take_out(fd, r.table, [p.number for p in gone])
+            for h in held:
+                os.close(h)
+            held = []
+            for p in gone:
+                try:
+                    forget_partition(fd, p.number)
+                except OSError as e:
+                    log(f'remove: the kernel keeps partition {p.number} until the disk is connected again: {e}')
+        except OSError as e:
+            raise write_failed(e)
+        finally:
+            os.close(fd)
+    finally:
+        for h in held:
+            os.close(h)
+    return T('Its space is free: the disks program of this system can use it for a partition.')
 
 
 # ------------------------------------------------------------------------------------------------------- self-test
@@ -11458,7 +12061,7 @@ def selftest(folder):
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
                  selftest_source, selftest_download, selftest_diag, selftest_ids, selftest_copies, selftest_log, selftest_language,
                  selftest_reasons, selftest_secure_boot, selftest_drive_secret, selftest_sb_write, selftest_inside,
-                 selftest_same_drive, selftest_inside_write, selftest_forget, selftest_boot_next, selftest_this_pc, selftest_check, selftest_diagnostics):
+                 selftest_same_drive, selftest_inside_write, selftest_forget, selftest_boot_next, selftest_this_pc, selftest_check, selftest_diagnostics, selftest_repair, selftest_remove):
         try:
             part(t)
         except Exception as e:
@@ -11836,6 +12439,18 @@ def selftest_check(t):
             'the same as that of x.img.gz, which Hades signed' in look(facts=same).files.text and
             'own checksums' in look(facts=other).files.text and not look(facts=other).broken)
 
+    def facts_of(change=None):
+        return image_facts(Image(_Made(os.path.join(d, 'image'), change).path), 'x.img', True)
+
+    def long_text(tree, storage):
+        tree[VERSION_NAME] += b' ' * VERSION_MOST
+
+    said = facts_of()
+    t.check('what an image says of itself: the checksums of its two large files, and its version, where it says it whole',
+            (said.md5, said.version) == (sums, ('3.0', 300)) and facts_of(drop(VERSION_NAME)).version is None and
+            facts_of(long_text).version is None and facts_of(flip('SYSTEM')).version == ('3.0', 300) and
+            facts_of(drop('SYSTEM.md5')) is None)
+
     def first_start(tree, storage):
         tree['FIRSTRUN.TXT'] = b'x'
 
@@ -11962,6 +12577,268 @@ def selftest_diagnostics(t):
     t.check('a copy that cannot be whole leaves nothing', said == 'no room' and os.listdir(full) == [])
 
 
+def _repair_image(path, **menus):
+    '''An image with the menus of _menus, in clusters of 512 bytes (small, so that the tests read it whole): (Image, fs).'''
+    storage = bytearray(8 << 20)
+    for group, at in ((0, 1024), (1, 2049 * 1024), (3, 6145 * 1024)):
+        storage[at:at + SUPER] = _superblock(IMAGE_FS, group)
+    menu, grub = _menus(IMAGE_FS, **menus)
+    size = 8 << 20
+    raw = _gpt_image(HEAD + size + len(storage) + HEAD, [(ESP_TYPE_TEST, HEAD, size), (LINUX_TYPE, HEAD + size, len(storage))])
+    for at, data in _fat_pieces({'DIAG-OFF.TXT': b'off', 'syslinux.cfg': menu, 'SYSTEM': bytes(range(256)) * 5000,
+                                 'EFI': {'BOOT': {'grub.cfg': grub}}}, size):
+        raw[HEAD + at:HEAD + at + len(data)] = data
+    raw[HEAD + size:HEAD + size + len(storage)] = storage
+    _write(path, bytes(raw))
+    return Image(path), raw
+
+
+def selftest_repair(t):
+    '''The system partition of a drive written again from an image: what it keeps, and what it never touches.'''
+    d = t.fresh('repair')
+    image, raw = _repair_image(os.path.join(d, 'new.img'))
+    large, globals()['is_hades_system'] = is_hades_system, lambda boot, size: True  # (it is small, for the test)
+    try:
+        plan = scan_image(image, menus=True)
+    finally:
+        globals()['is_hades_system'] = large
+    fs, serial = '0f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f0', 0xCAFEF00D
+    old = BootChoices(*_menus(fs, wait='20', options=('amdgpu.dvbridge_dce',)))
+    t.check('the choices of the old menus are read: how long they wait, and the option that is on in every entry',
+            old.wait == 20 and old.options == ['amdgpu.dvbridge_dce'] and old.marked)
+    once = '# hades-once-begin\nLABEL run\n  APPEND x i915.hdmi_hdr_gmp=1\n# hades-once-end\n'
+    t.check('... but not what is there for one start; and menus that say two waits say none',
+            BootChoices(*_menus(fs, wait='20', extra=once)).options == [] and
+            BootChoices(_menus(fs, wait='20')[0], _menus(fs, wait='10')[1]).wait == 0)
+    size = plan.ids.system[1]
+    target = os.path.join(d, 'partition')
+
+    def write(patches):
+        _write(target, b'\xaa' * size)
+        fd = os.open(target, os.O_RDWR)
+        try:
+            written, back = write_system(image, fd, plan.ids.system[0], size, patches)
+        finally:
+            os.close(fd)
+        return written == back, _read_bytes(target, size + 1)
+
+    patches = repair_patches(plan, serial, fs, True, old, True)
+    ok, got = write(patches)
+    files = _tree(SystemFiles(lambda o, n: got[o:o + n], size))
+    want_menu, want_grub = (m.replace(b'1234-5678', b'CAFE-F00D') for m in _menus(fs, wait='20', options=('amdgpu.dvbridge_dce',)))
+    want_menu, want_grub = (m.replace(HIDE_INTERNAL, HIDE_OTHERS.ljust(len(HIDE_INTERNAL))) for m in (want_menu, want_grub))
+    t.check('what is written: the system of the image, whose menus name this drive, wait and start as its own did, and see on a disk '
+            'inside the PC what they should; the diagnostics on',
+            ok and files.get('syslinux.cfg') == want_menu and files.get('EFI/BOOT/grub.cfg') == want_grub and
+            files.get('SYSTEM') == bytes(range(256)) * 5000 and 'DIAG-ON.TXT' in files and 'DIAG-OFF.TXT' not in files and
+            serial_text(_u32(got, 39)) == 'CAFE-F00D')
+    _, usb = write(repair_patches(plan, serial, fs, False))
+    usb = _tree(SystemFiles(lambda o, n: usb[o:o + n], size))
+    t.check('... on a USB drive the disks inside the PC stay hidden; with nothing chosen before, the image decides',
+            usb['syslinux.cfg'] == _menus(fs)[0].replace(b'1234-5678', b'CAFE-F00D') and 'DIAG-OFF.TXT' in usb)
+    old_menu = BootChoices(*_menus(fs, features=False, wait='10'))
+    new_menu = BootChoices(*_menus(fs, wait='10'))
+    t.check('the wait of 10 seconds that nobody chose (menus before boot-choices) is not kept; the one that somebody did is',
+            old_menu.patches(plan.menus) == [] and len(new_menu.patches(plan.menus)) == 3)
+    t.check('every change is inside the system partition', all(plan.ids.system[0] <= at and at + len(x) <= plan.ids.system[0] + size
+                                                                 for at, x in patches))
+    plain_image, _ = _repair_image(os.path.join(d, 'old.img'), features=False)
+    t.check('an image whose menus have no choices of their own gets none', old.patches(scan_image(plain_image,
+                                                                                                  menus=True).menus) == [])
+    menu, grub = _menus(IMAGE_FS)
+    wrong = []
+    for what, change in (('entries that name the storage', lambda m: m.replace(b'disk=UUID=', b'disk=uuid=')),
+                         ('places that name the boot partition', lambda m: m.replace(b'boot=UUID=', b'boot=uuid=', 1)),
+                         ('wait and options', lambda m: m.replace(b'dvbridge_dce=0', b'dvbridge_dce=2', 1))):
+        bad = bytes(raw).replace(menu, change(menu))
+        _write(os.path.join(d, 'bad.img'), bad)
+        try:
+            repair_patches(scan_image(Image(os.path.join(d, 'bad.img')), menus=True), serial, fs, False, old)
+            wrong.append(what)
+        except Stop as e:
+            if what not in str(e):
+                wrong.append(f'{what}: {e}')
+    t.check('an image whose menus are others is refused, and why is said' + ''.join(': ' + w for w in wrong), not wrong)
+
+    # a repair that is cut short, and an image that changes under it
+    order = []
+    real = globals()['_pwrite_all']
+
+    def noted(fd, data, at):
+        order.append((at, len(data)))
+        real(fd, data, at)
+
+    globals()['_pwrite_all'] = noted
+    try:
+        write(patches)
+    finally:
+        globals()['_pwrite_all'] = real
+    t.check('the first MiB, by which the partition is known, goes last', order[-1] == (0, HEAD) and
+            all(at >= HEAD for at, _ in order[:-1]))
+    image.bind('0' * 64)
+    _write(target, b'\xaa' * size)
+    fd = os.open(target, os.O_RDWR)
+    try:
+        write_system(image, fd, plan.ids.system[0], size, patches)
+        said = 'written'
+    except OSError as e:
+        said = str(e)
+    finally:
+        os.close(fd)
+    t.check('an image that is not the one that was checked: that first MiB is never written',
+            'changed' in said and _read_bytes(target, HEAD) == b'\xaa' * HEAD)
+
+    saved = {'2026-12-20_a': {'.filtered': b'7\n', 'x': b'1' * 100}, '2026-12-21_b': {'x': b'2'}, 'README.txt': b'r'}
+    point = t.fresh('repair/mounted')
+    count, left = diagnostics_back(saved, point)
+    back = {os.path.relpath(os.path.join(p, f), point): _read_bytes(os.path.join(p, f))
+               for p, _, fs_ in os.walk(point) for f in fs_}
+    t.check('what the diagnostics had saved is put back, whole', count == 4 and left == 0 and back == {
+        f'{DIAG_FOLDER}/2026-12-20_a/.filtered': b'7\n', f'{DIAG_FOLDER}/2026-12-20_a/x': b'1' * 100,
+        f'{DIAG_FOLDER}/2026-12-21_b/x': b'2',
+        f'{DIAG_FOLDER}/README.txt': b'r'})
+
+    class Little:
+        f_bavail, f_frsize = 1, COPY_MARGIN + 200000
+
+    real, os.statvfs = os.statvfs, lambda p: Little
+    try:
+        point = t.fresh('repair/little')
+        count, left = diagnostics_back(saved, point)
+        kept = os.listdir(os.path.join(point, DIAG_FOLDER))
+    finally:
+        os.statvfs = real
+    t.check('... or the newest starts, where there is no room for all', sorted(kept) == ['2026-12-21_b', 'README.txt'] and
+            left == 1)
+
+
+def selftest_remove(t):
+    '''LibreELEC Hades taken off a drive: what is recognised, and the bytes that change.'''
+    d = t.fresh('remove')
+    basic = 'ebd0a0a2-b9e5-4433-87c0-68b99b26c7c7'
+
+    def look(name, change=None, spoil=None, **how):
+        made = _Made(os.path.join(d, name), change, **how)
+        if spoil:
+            with open(made.path, 'r+b') as f:
+                spoil(f, made)
+        fd, read = disk_reader(made.path)
+        try:
+            return made, Removal(read)
+        except Stop as e:
+            return made, str(e)
+        finally:
+            os.close(fd)
+
+    _, alone = look('alone')
+    _, reserved = look('reserved', more=[(RESERVED_TYPE, HEAD)])
+    shared, two = look('shared', more=[(basic, 3 * HEAD), (LINUX_TYPE, 2 * HEAD)])
+    t.check('a drive that has Hades alone, or with a partition that Windows reserves, is erased whole; one that has more loses its two '
+            'partitions', alone.whole and reserved.whole and not two.whole and two.found == shared.found and all(two.partuuids))
+
+    def others(tree, storage):
+        tree['syslinux.cfg'], tree['EFI']['BOOT']['grub.cfg'] = _menus(IMAGE_FS)
+
+    def spoil_copy(f, made):
+        f.seek(made.size - SECTOR + 40)
+        f.write(b'\xff')
+
+    def second(f, made):
+        f.seek(made.found[1][0] + made.found[1][1])
+        f.write(_fat_pieces({}, 600 << 20, 32)[0][1])
+
+    refused = [('menus that name another storage', look('a', others)[1], 'not seen as one'),
+               ('two system partitions', look('b', more=[(basic, 600 << 20), (LINUX_TYPE, HEAD)], spoil=second)[1],
+                'not seen as one'),
+               ('a copy of the table that is damaged', look('c', more=[(basic, HEAD)], spoil=spoil_copy)[1], 'not whole'),
+               ('no ext4 after it', look('d', lambda tree, storage: storage.__setitem__(1024 + 0x38, 0))[1], 'not seen as one')]
+    for what, said, word in refused:
+        t.check(f'{what}: nothing is deleted ({said})', isinstance(said, str) and word in said and 'nothing was deleted' in said)
+    t.check('... but a drive that is erased whole does not need the second copy', look('e', spoil=spoil_copy)[1].whole)
+
+    before = _parts_of(shared)
+    fd = os.open(shared.path, os.O_RDWR)
+    try:
+        take_out(fd, two.table, [1, 2])
+        read = fd_reader(fd)
+        gpt, copies = read_gpt(read), gpt_copies(read)
+    finally:
+        os.close(fd)
+    after = _parts_of(shared)
+    entries = 2 * SECTOR
+    changed = _changed(before[0], after[0])
+    t.check('the two entries go out of both copies of the table, whose checksums hold; the others, and everything else, stay as they are',
+            [(p[0], p[3]) for p in gpt] == [(basic, 3), (LINUX_TYPE, 4)] and copies is not None and
+            all(16 <= i - SECTOR < 20 or 88 <= i - SECTOR < 92 or entries <= i < entries + 256 for i in changed) and
+            before[1:3] == after[1:3])
+    with open(shared.path, 'r+b') as f:
+        f.write(before[0])
+        f.seek(-HEAD, os.SEEK_END)
+        f.write(before[3])
+    fd, writes = os.open(shared.path, os.O_RDWR), [0]
+
+    def cut(fd, data, at):
+        writes[0] += 1
+        return os.pwrite(fd, data, at) if writes[0] != 4 else os.pwrite(fd, data[:7], at)
+
+    try:
+        take_out(fd, two.table, [1, 2], write=cut)
+        said = 'done'
+    except OSError as e:
+        said = str(e)
+    finally:
+        os.close(fd)
+    t.check('a write of the table that fails leaves both copies as they were', 'cut short' in said and _parts_of(shared) == before)
+
+    sector = plain_table(32 << 30, b'abcd')
+    kind, first, count = sector[450], _u32(sector, 454), _u32(sector, 458)
+    t.check('a USB drive that is erased gets one partition from its first MiB to its end',
+            sector[510:] == b'\x55\xaa' and kind == 7 and first == 2048 and (first + count) * SECTOR == 32 << 30 and
+            sector[466:510] == bytes(44) and
+            _u32(plain_table(3 << 40, b'abcd'), 458) == 0xFFFFFFFF)
+
+    def disk(**how):
+        x = Disk('sdz')
+        x.path, x.size, x.sector, x.transport, x.known, x.serial = '/dev/sdz', 32 << 30, 512, 'usb', True, 'SERIAL'
+        for k, v in how.items():
+            setattr(x, k, v)
+        return x
+
+    ways = {'a USB drive': (disk(), None), 'the disk that this system starts from': (disk(running=['/']), 'USB drive'),
+            'one that it uses': (disk(system=['/home']), 'USB drive'), 'one that holds this program': (disk(keep=['x.py']),
+                                                                                                       'It holds'),
+            'one with something built on it': (disk(holders=['md0']), 'built on it'),
+            'one that is read only': (disk(readonly=True), 'read only'),
+            'one of sectors of 4096 bytes': (disk(sector=4096), '4096')}
+    wrong = [what for what, (x, want) in ways.items() if (removal_problem(x) is not None) != bool(want) or want and
+             want not in removal_problem(x)]
+    t.check('which disks Hades is taken off from here' + ''.join(': ' + w for w in wrong), not wrong)
+
+    mine, other = str(uuid.uuid4()), str(uuid.uuid4())
+    folder = t.fresh('remove/efi')
+    efi = EfiVars(folder)
+    _, data = drives_with(b'', 0, mine, b'\1' * 32, 1)
+    _, data = drives_with(data, 1, other, b'\2' * 32, 2)
+    efi.set(DRIVES_NAME, HADES_GUID, EFI_NV_BS_RT, data)
+    forget_storage(efi, mine)
+    left = efi.get(DRIVES_NAME, HADES_GUID)[1]
+    forget_storage(efi, mine)
+    same = efi.get(DRIVES_NAME, HADES_GUID)[1] == left
+    forget_storage(efi, other)
+    t.check('the drive goes out of the list of this PC, and the others stay in it',
+            drives_count(left) == 1 and drive_uuid(left, 0) == other and same and efi.get(DRIVES_NAME, HADES_GUID) is None)
+
+
+def _parts_of(made):
+    '''The bytes of a made drive by what they are: the table, the system partition, the storage and the rest.'''
+    with open(made.path, 'rb') as f:
+        head = f.read(HEAD)
+        system = hashlib.sha256(f.read(8 << 20)).digest()
+        f.seek(made.found[1][0])
+        rest = hashlib.sha256(f.read(made.size - HEAD - made.found[1][0])).digest()
+        return head, system, rest, f.read(HEAD)
+
+
 # ------------------------------------------------------------------------------------------------------- main
 
 def usage():
@@ -12003,6 +12880,11 @@ def usage():
                           'from, it compares the two.'),
              f'  sudo python3 {me} diagnostics [--to {device}] [--folder {folder}]',
              '      ' + T('Copies what Hades saved into a folder of this PC, also from a disk inside it'),
+             f'  sudo python3 {me} repair [{image}] [--to {device}] [--diagnostics]',
+             '      ' + T('Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. '
+                          'Its settings stay.'),
+             f'  sudo python3 {me} remove [--to {device}]',
+             '      ' + T('Deletes it and leaves its space free'),
              '  --language ' + '|'.join(LANGUAGES),
              '      ' + T('The language of the texts (else that of the system).')]
     return '\n'.join(lines)
@@ -12053,7 +12935,8 @@ def main(argv):
         return 0
     commands = {'write': command_write, 'update': command_update, 'download': command_download,
                 'verify': command_verify, 'list': command_list, 'forget': command_forget, 'boot-next': command_boot_next,
-                'this-pc': command_this_pc, 'check': command_check, 'diagnostics': command_diagnostics}
+                'this-pc': command_this_pc, 'check': command_check, 'diagnostics': command_diagnostics,
+                'repair': command_repair, 'remove': command_remove}
     command = commands.get(args.get('command'))
     if args.get('help') or command is None or args.get('extra'):
         say(usage())
@@ -12095,6 +12978,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: arranca con Secure Boot, con una clave de este PC que se crea aquí y se guarda solo en el almacenamiento de la unidad (hace falta el programa openssl).',
         '4K up to {0} Hz': '4K hasta {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Una versión que LibreELEC Hades ha retirado: no se escribe',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'En el firmware de este PC espera una petición para aceptar la clave de Secure Boot de un LibreELEC Hades, para su próximo arranque. ¿Borrar esa petición? (sí/no)',
         'A sound bar or a receiver counts here when it is on.': 'Una barra de sonido o un receptor cuentan aquí cuando están encendidos.',
         'An update is the .tar file of a release.': 'Una actualización es el archivo .tar de una versión.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Una actualización quedó a medias: Hades la termina, o vuelve a la anterior, al arrancar.',
@@ -12116,6 +13000,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copia lo que guardó Hades en una carpeta de este PC, también desde un disco interno',
         'Copying...': 'Copiando...',
         'Delete the damaged list of this PC? (yes/no)': '¿Borrar la lista dañada de este PC? (sí/no)',
+        'Deletes it and leaves its space free': 'Lo borra y deja libre su espacio',
+        'Deleting the Hades partitions...': 'Borrando las particiones de Hades...',
         'DEVICE': 'DISPOSITIVO',
         'Display': 'Pantalla',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Hecho: la unidad ya no está en la lista de este PC (leída de vuelta); queda {0} unidad en ella.', 'Hecho: la unidad ya no está en la lista de este PC (leída de vuelta); quedan {0} unidades en ella.',),
@@ -12130,6 +13016,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Cada unidad conserva LibreELEC Hades y todo lo que tiene: solo ha cambiado la lista de este PC. Para usar una unidad para otra cosa, formatéala con las herramientas de este sistema.',
         'entry “{0}” of the boot menu of the PC': 'entrada «{0}» del menú de arranque del PC',
         'ERASE': 'BORRAR',
+        'Erasing the disk...': 'Borrando el disco...',
         'Every release of the list has been withdrawn.': 'Todas las versiones de la lista están retiradas.',
         'Everything is in its place': 'Todo está en su sitio',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Se pierde todo lo que tenga. Escribe el nombre de la unidad ({0}) para borrarla y escribir la imagen:',
@@ -12159,6 +13046,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Instala {0} en su próximo arranque, por sí solo: el {1} firmado se copia junto al archivo, y el sistema lo comprueba.',
         'It is a boot area of a memory chip.': 'Es un área de arranque de un chip de memoria.',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'Es un disco dentro del PC: se pierde todo lo que tenga; no se toca ningún otro disco. Escribe {0}, un espacio y los 4 últimos caracteres de su número de serie para borrarlo y escribir la imagen:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': 'Vuelve a ser una unidad USB normal, con un volumen exFAT vacío, que leen Windows, Mac, Linux y la mayoría de las teles.',
         'It is not an image of a disk (its size).': 'No es una imagen de un disco (su tamaño).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'No es una imagen de un disco con tabla de particiones GPT, como las de LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'No se copia: LibreELEC Hades no instalaría una versión retirada.',
@@ -12173,8 +13061,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'No se puede leer su tabla de particiones.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Sus sectores son de {0} bytes: LibreELEC Hades solo arranca desde un disco con sectores de 512 bytes.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Su número de serie no se puede leer: un disco dentro del PC solo se escribe cuando su número de serie lo distingue.',
+        'Its space is free: the disks program of this system can use it for a partition.': 'Su espacio queda libre: el programa de discos de este sistema puede usarlo para una partición.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Su partición del sistema se vuelve a escribir desde la imagen. Lo que hayas puesto a mano en esa partición se pierde.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ha RETIRADO esta versión ({0}): su política ya no deja instalarla (lo más probable, un problema de seguridad). Usa una más nueva.',
         'LibreELEC Hades installer for Linux {0}': 'Instalador de LibreELEC Hades para Linux {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades se ha quitado',
+        'LibreELEC Hades is updated': 'LibreELEC Hades está actualizado',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades que tiene: aquí no se puede leer su versión',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades que tiene: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -12186,6 +13078,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'No hay ninguna unidad que se pueda usar. Conecta la unidad USB o la tarjeta de memoria, espera unos segundos y vuelve a ejecutarlo.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': 'No hay ninguna unidad con LibreELEC Hades conectada a este PC. Conecta la unidad con LibreELEC Hades y vuelve a intentarlo.',
         'No image was found here: give its path, or download one first ("download").': 'No se encontró ninguna imagen aquí: indica su ruta, o descárgala antes ("download").',
+        'No other disk of this PC is touched.': 'No se toca ningún otro disco de este PC.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Aún no hay publicada una política de las claves raíz: se usan las claves escritas en este programa.',
         'No update file was found here: give its path, or download one first ("download").': 'No se encontró ningún archivo de actualización aquí: indica su ruta, o descárgalo antes ("download").',
         'Not as it was written: {0}.': 'No está como se escribió: {0}.',
@@ -12202,10 +13095,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'En esta entrada, la pantalla declara Dolby Vision versión {0} con baja latencia, como hacen los modos de juego: enciéndelo en los ajustes de Hades, o quita ese modo en la tele.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'En estos gráficos Intel, las películas en HDR10 salen como Dolby Vision, o como HDR10 si lo enciendes en los ajustes.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'En estos gráficos Intel, el HDR10 sale en cuanto lo enciendas en los ajustes de Hades.',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': 'En {0}, con tus ajustes como estaban. Comprobado releyendo lo escrito.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Una de las dos copias de la tabla de particiones de ese disco no está entera. Por seguridad, no se borró nada.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Aquí solo se pudo leer una parte de lo que declara esta pantalla: Hades lo lee todo cuando arranca.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Continúa solo si sabes de dónde viene (una compilación tuya, por ejemplo). Escribe {0} para seguir:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Solo para ese arranque: la próxima vez que el PC arranque, arrancará como siempre. No se cambia nada más del PC.',
         'Only the keys written in this program are used.': 'Solo se usan las claves escritas en este programa.',
+        'Partition {0}: {1}, {2}': 'Partición {0}: {1}, {2}',
         'Partitions and start': 'Particiones y arranque',
         'Picture': 'Imagen',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} de las claves raíz: {1} claves, suelo {2}, versiones retiradas: {3}.',
@@ -12239,6 +13135,7 @@ TEXTS = {
         'Sound': 'Sonido',
         'Space': 'Espacio',
         'Speed': 'Velocidad',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': 'Arranca LibreELEC Hades desde una unidad USB: su instalador lo quita de un disco que comparte con otro sistema.',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Arranca el PC desde ese disco (el menú de arranque del PC: F8, F11, F12 o Esc, según el fabricante). El primer arranque hace el almacenamiento tan grande como el disco.',
         'Start with Secure Boot': 'Arrancar con Secure Boot',
         'Starting': 'Arranque',
@@ -12255,11 +13152,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': 'El menú de arranque del PC no tiene ahora ninguna entrada para la partición de LibreELEC Hades de la unidad, y este programa solo usa una entrada así (no crea ninguna). Muchos PC solo incluyen una unidad USB si estaba conectada cuando arrancaron, y una actualización de la BIOS puede vaciar la lista: deja la unidad conectada, reinicia el PC una vez y vuelve a intentarlo desde aquí. No se ha cambiado nada.',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': 'El menú de arranque del PC tiene la unidad con LibreELEC Hades ({0}, entrada «{1}»), pero está desactivada en la configuración del PC (su BIOS). No se ha cambiado nada: este programa no cambia esa configuración.',
         'The boot menus name the storage of another drive.': 'Los menús de arranque nombran el almacenamiento de otra unidad.',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': 'Los menús de arranque de esta imagen no son los que este instalador conoce (las líneas de su espera y de sus opciones). No se puede actualizar con ella.',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': 'Los menús de arranque de esta imagen no son los que este instalador conoce ({0} entradas que ocultan los discos internos, se esperaban 4). No se puede instalar en un disco interno con ella.',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': 'Los menús de arranque de esta imagen no son los que este instalador conoce ({0} entradas que nombran el almacenamiento, se esperaban 4). No se puede actualizar con ella.',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': 'Los menús de arranque de esta imagen no son los que este instalador conoce ({0} lugares que nombran la partición de arranque, se esperaban 8 o 12). No se puede actualizar con ella.',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'No se puede leer la configuración de arranque del PC. No se ha cambiado nada.',
         'The channel has no release to offer.': 'El canal no tiene ninguna versión que ofrecer.',
         'The copy was not made: {0}': 'No se hizo la copia: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'El diagnóstico está encendido: LibreELEC Hades guarda lo que encuentra en la carpeta hades-diag, en la parte de la unidad llamada LIBREELEC, y no envía nada a ningún sitio. Para apagarlo, vuelve a llamar DIAG-OFF.TXT al archivo DIAG-ON.TXT de ahí.',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': 'El disco ha cambiado desde que lo elegiste. No se ha escrito nada: vuelve a elegirlo.',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'El disco está vacío: formatéalo con las herramientas de este sistema antes de usarlo para otra cosa.',
         'The download failed: {0}': 'La descarga falló: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'La unidad cambió mientras se preparaba. No se escribió nada: vuelve a empezar.',
         'The drive could not be read': 'No se pudo leer la unidad',
@@ -12272,9 +13174,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'El firmware de este PC no tiene el certificado de Microsoft que usan los programas de arranque de Linux («Microsoft 3rd Party UEFI CA»), así que Hades no arrancará con Secure Boot activado. En la BIOS busca «Allow Microsoft 3rd Party UEFI CA» o parecido, y actívalo.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'La primera vez que arranque Hades sale una pantalla azul (es normal). Elige «Enroll MOK», «Continue», «Yes», escribe el código de 4 cifras que te mostrará este instalador al terminar, y elige «Reboot». Se hace una vez; después Hades arranca sin preguntas.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'La primera vez que arranque Hades sale una pantalla azul. Elige «Enroll MOK», «Continue», «Yes», escribe este código y elige «Reboot». Solo se pide una vez. Guarda el código hasta entonces.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': 'No se puede leer el almacenamiento de Hades de ese disco (la partición que guarda tus ajustes no tiene el formato esperado). No se ha tocado nada.',
         'The heaviest films in 4K need {0} MB/s at most.': 'Las películas en 4K más pesadas necesitan {0} MB/s como mucho.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'No se pudieron cambiar los identificadores de la unidad y se quedan como estaban: no arranques este PC con las dos unidades conectadas.',
         'The image does not fit on the drive.': 'La imagen no cabe en la unidad.',
+        'The image does not have the partition table of a Hades image.': 'La imagen no tiene la tabla de particiones de una imagen de Hades.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'La imagen terminó a los {0} bytes, no a los {1}: no está entera.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'El archivo de imagen cambió después de comprobarlo. No se escribió nada: vuelve a ejecutar la orden.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'El archivo de imagen cambió mientras se escribía. La unidad se queda sin un sistema válido: vuelve a escribir la imagen.',
@@ -12296,6 +13200,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Los controladores de NVIDIA de Hades empiezan en la GeForce GTX 750. Si el procesador lleva gráficos propios, conecta la tele a la toma de la placa base.',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Las otras copias que hay allí (como SHA256SUMS (1)) tampoco son de este archivo.',
         'The partition table, the boot menus and everything that starts Hades are in place.': 'La tabla de particiones, los menús de arranque y todo lo que arranca Hades están en su sitio.',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': 'Las particiones de ese disco que parecen LibreELEC Hades no se ven como una sola: sus menús de arranque no lo inician con la partición que va después. Por seguridad, no se borró nada.',
         'The PC did not restart. Nothing is left set: run this again when you want.': 'El PC no se ha reiniciado. No queda nada cambiado: vuelve a ejecutarlo cuando quieras.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'El PC no lo ha aceptado. No se ha cambiado nada, y el PC no se reinicia.',
         'The PC restarts and starts LibreELEC Hades from:': 'El PC se reinicia y arranca LibreELEC Hades desde:',
@@ -12314,8 +13219,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'El almacenamiento de este Hades no se apagó limpiamente: arranca Hades, apágalo y vuelve a actualizar. No se ha cambiado nada.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'El sistema aún no muestra las particiones de LibreELEC Hades de esta unidad: desconéctala y vuelve a conectarla.',
         'The system partition could not be read whole.': 'La partición del sistema no se pudo leer entera.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'La partición de sistema de ese disco mide {0} y la de esta imagen {1}: no se puede actualizar, hay que instalar de cero. No se ha tocado nada.',
         'The two copies of its table of files are not the same.': 'Las dos copias de su tabla de archivos no son iguales.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'No se pudo copiar la actualización a la unidad: {0}. No se dejó nada de ella.',
+        'The whole disk is erased, with these partitions:': 'Se borra el disco entero, con estas particiones:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Hay un SHA256SUMS.sig junto a este archivo, pero ningún SHA256SUMS.',
         'There is no drive {0}.': 'No hay ninguna unidad {0}.',
         'There is no file {0}.': 'No existe el archivo {0}.',
@@ -12325,7 +13232,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': 'No hay sitio suficiente en la partición de sistema de la imagen para Secure Boot.',
         'There is nothing saved': 'No hay nada guardado',
         'There is nothing to repair.': 'No hay nada que reparar.',
+        'There was no room for its oldest starts, which are lost: {0}.': 'No cupieron sus arranques más antiguos, que se pierden: {0}.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'En su carpeta de actualizaciones hay estas otras, y el sistema instalaría una de ellas en lugar de esta: {0}. Escribe {1} para quitarlas:',
+        'These partitions are deleted:': 'Se borran estas particiones:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'Desde aquí no se pudieron leer. Hades los comprueba cuando arranca, y desde aquí no se tocan.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Salen tal cual en cuanto permitas el paso directo en los ajustes de audio de Hades.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Esta pantalla declara Dolby Vision versión {0}, con su primera señal: enciéndelo en los ajustes de Hades.',
@@ -12334,6 +13243,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'Esta pantalla admite Dolby Vision, y Hades lo envía por HDMI: conéctala a una toma HDMI de este PC.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Esta unidad se BORRARÁ entera y quedará solo para LibreELEC Hades:',
         'This graphics card can send {0} to your TV.': 'Esta gráfica puede enviar {0} a tu tele.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'Este Hades guarda su llave: GRUB y el kernel se firmaron otra vez con ella, y el PC ya la acepta.',
         'This image cannot start with Secure Boot.': 'Esta imagen no puede arrancar con Secure Boot.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Esta imagen no puede arrancar con Secure Boot: no trae los programas que Secure Boot necesita (shimx64.efi y mmx64.efi, en la carpeta /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Esta imagen no puede arrancar con Secure Boot: ya tiene {0}, así que ya se preparó antes para arrancar con Secure Boot. Usa la imagen tal como se descargó.',
@@ -12357,6 +13267,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'Este sistema funciona en una máquina virtual: esto es lo que tiene la máquina, no un PC y su tele.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Esta actualización da a {0} un identificador nuevo. Tus ajustes y tus complementos se quedan.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Con un adaptador, Hades tiene en sus ajustes una prueba que enseña si llega.',
+        'To continue, type {0}:': 'Para continuar, escribe {0}:',
         'To repair it: {0}': 'Para repararla: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Enciende la tele y mira otra vez: esto se lee de ella. Hades también lo lee solo al arrancar.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Dos unidades conectadas son copias una de la otra: {0} y {1}. Tu PC puede confundirlas al arrancar.',
@@ -12368,9 +13279,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Para actualizar desde Hades hacen falta unos {0} libres; desde este programa, nada.',
         'Use {0}? (yes/no)': '¿Usar {0}? (sí/no)',
         'VERSION': 'VERSIÓN',
+        'What else is on that disk stays as it is.': 'Lo demás que hay en ese disco se queda como está.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Lo que dio GitHub NO está firmado por LibreELEC Hades, y no se descarga nada: {0}',
         'What it took out': 'Lo que quitó',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Lo que escribe en el firmware de este PC, una vez, al terminar: una petición de 1 KB más o menos para que el programa de arranque de Hades (shim) ofrezca esa clave al arrancar Hades la próxima vez, y la entrada de esta unidad en la lista de las unidades de Hades que arranca este PC (HadesDrives), para que la reconozca en su primer arranque. Nada más: no cambia las listas de Secure Boot del PC (db, KEK, PK, dbx), el orden de arranque ni el arranque de otro sistema, y no deja nada en marcha.',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Lo que había guardado su diagnóstico (la carpeta hades-diag) no se pudo conservar, y se pierde.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('Lo que había guardado su diagnóstico (la carpeta hades-diag, {0} archivo) está en la nueva partición de sistema, comprobado archivo por archivo.', 'Lo que había guardado su diagnóstico (la carpeta hades-diag, {0} archivos) está en la nueva partición de sistema, comprobado archivo por archivo.',),
         'What stays, because it tells one PC from another': 'Lo que se queda, porque distingue un PC de otro',
         'What this graphics card sends is seen when Hades starts.': 'Lo que envía esta gráfica se ve cuando arranca Hades.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Lo que se leyó de vuelta NO coincide con la imagen: puede que la unidad esté fallando. No la uses; vuelve a escribirla o usa otra unidad.',
@@ -12383,7 +13297,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Con el diagnóstico encendido, arranca el PC con Hades, espera cinco minutos, apágalo desde su menú y vuelve aquí.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y la línea del kernel del diagnóstico como la tiene la imagen ({0} y {1} sitios, 8 de cada uno esperados): el sistema la enciende desde el arranque siguiente al primero.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y la línea del kernel del diagnóstico en sus 8 entradas (initcall_debug=1 log_buf_len=1M), desde el primer arranque.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'Con ellas se va todo lo que LibreELEC Hades guardó: sus ajustes y sus complementos.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Escribe una imagen en una unidad USB, una tarjeta de memoria o un disco dentro del PC que este sistema no use (lo borra entero); --diagnostics: con el diagnóstico encendido.',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'Vuelve a escribir el sistema de una unidad de LibreELEC Hades desde una imagen, para repararla o actualizarla. Sus ajustes se quedan.',
         'Writing failed. The drive is left without a valid system.': 'Falló la escritura. La unidad queda sin un sistema válido.',
         'Writing. Do not unplug the drive until this says it is done.': 'Escribiendo. No desconectes la unidad hasta que esto diga que ha terminado.',
         'Writing: {0}% ({1} / {2})': 'Escribiendo: {0} % ({1} / {2})',
@@ -12393,6 +13309,8 @@ TEXTS = {
         'Your settings and add-ons': 'Tus ajustes y tus addons',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'Tus ajustes y complementos se conservan. Escribe {0} para copiar la actualización a la unidad:',
         'Your settings and your add-ons stay as they are': 'Tus ajustes y tus addons se quedan como están',
+        'Your settings are as they were: repair the drive again.': 'Tus ajustes están como estaban: vuelve a reparar la unidad.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': 'Tus ajustes, tus addons y lo que tengas guardado en Hades no se tocan. Ningún otro disco se toca.',
         'Your TV': 'Tu tele',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} no se puede instalar sobre el LibreELEC Hades de la unidad (es demasiado antigua para ella): escribe su imagen en su lugar ("write": borra la unidad).',
@@ -12405,6 +13323,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': 'No se puede actualizar {0}. {1}',
         '{0} cannot be written. {1}': 'No se puede escribir en {0}. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': 'No se pudo desmontar {0}: {1}. Desmóntalo antes de desconectar la unidad.',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('{0} archivo o carpeta no se pudo leer en la partición anterior, y se pierde.', '{0} archivos o carpetas no se pudieron leer en la partición anterior, y se pierden.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('No se pudo leer {0} archivo o carpeta.', 'No se pudieron leer {0} archivos o carpetas.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} archivo, comprobado con el de la unidad', '{0} archivos, comprobados uno a uno con los de la unidad',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} carpeta se queda en la unidad: Hades todavía no le ha quitado los nombres y las direcciones. Arráncalo una vez y lo hace.', '{0} carpetas se quedan en la unidad: Hades todavía no les ha quitado los nombres y las direcciones. Arráncalo una vez y lo hace.',),
@@ -12419,6 +13338,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} no es una carpeta.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} no es un nombre de archivo de actualización (letras, cifras, ".", "_" y "-", terminado en .tar).',
         '{0} is not one of the releases offered.': '{0} no es una de las versiones que se ofrecen.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} no es la versión más nueva ({1}). Volver atrás en una unidad que tiene una más nueva puede perder ajustes que solo conoce la más nueva.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} no es la versión más nueva. No está verificado que volver a ella conserve todo lo que guardó una más nueva: los ajustes que solo conoce una versión más nueva pueden perderse o no tenerse en cuenta.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} es más antigua que el LibreELEC Hades de la unidad: una versión anterior no se instala desde un archivo puesto a mano. Para volver atrás, usa Ajustes > LibreELEC > Actualizaciones > Versiones disponibles en LibreELEC Hades, o escribe la imagen de esa versión ("write": borra la unidad).',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0} es la versión que ya está en la unidad: LibreELEC Hades con Secure Boot solo instala desde un archivo puesto a mano una versión más nueva. No se copió nada.',
@@ -12447,6 +13367,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Es startet mit Secure Boot, mit einem Schlüssel dieses PCs, der hier erstellt und nur im Speicher des Laufwerks aufbewahrt wird (dafür wird das Programm openssl benötigt).',
         '4K up to {0} Hz': '4K bis {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Eine Version, die LibreELEC Hades zurückgezogen hat: Sie wird nicht geschrieben',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'In der Firmware dieses PCs wartet eine Anforderung, beim nächsten Start den Secure-Boot-Schlüssel eines LibreELEC Hades anzunehmen. Diese Anforderung löschen? (ja/nein)',
         'A sound bar or a receiver counts here when it is on.': 'Eine Soundbar oder ein Receiver zählt hier, wenn sie eingeschaltet sind.',
         'An update is the .tar file of a release.': 'Ein Update ist die .tar-Datei einer Version.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Ein Update wurde unterbrochen: Hades schließt es beim Start ab oder kehrt zum vorherigen Stand zurück.',
@@ -12468,6 +13389,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Kopiert, was Hades gespeichert hat, in einen Ordner dieses PCs, auch von einem internen Datenträger',
         'Copying...': 'Kopieren...',
         'Delete the damaged list of this PC? (yes/no)': 'Die beschädigte Liste dieses PCs löschen? (ja/nein)',
+        'Deletes it and leaves its space free': 'Löscht es und gibt seinen Platz frei',
+        'Deleting the Hades partitions...': 'Die Hades-Partitionen werden gelöscht...',
         'DEVICE': 'GERÄT',
         'Display': 'Bildschirm',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Fertig: Das Laufwerk ist nicht mehr in der Liste dieses PCs (zurückgelesen); {0} Laufwerk bleibt darin.', 'Fertig: Das Laufwerk ist nicht mehr in der Liste dieses PCs (zurückgelesen); {0} Laufwerke bleiben darin.',),
@@ -12482,6 +13405,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Jedes Laufwerk behält LibreELEC Hades und alles darauf: Nur die Liste dieses PCs wurde geändert. Um ein Laufwerk für etwas anderes zu verwenden, formatieren Sie es mit den Werkzeugen dieses Systems.',
         'entry “{0}” of the boot menu of the PC': 'Eintrag „{0}“ des Bootmenüs des PCs',
         'ERASE': 'LÖSCHEN',
+        'Erasing the disk...': 'Der Datenträger wird gelöscht...',
         'Every release of the list has been withdrawn.': 'Jede Version der Liste wurde zurückgezogen.',
         'Everything is in its place': 'Alles ist an seinem Platz',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Alles darauf geht verloren. Geben Sie den Namen des Laufwerks ({0}) ein, um es zu löschen und das Abbild zu schreiben:',
@@ -12511,6 +13435,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Es installiert {0} beim nächsten Start von selbst: Das signierte {1} wird neben die Update-Datei kopiert, und das System prüft es.',
         'It is a boot area of a memory chip.': 'Es ist ein Boot-Bereich eines Speicherchips.',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'Es ist ein Datenträger im PC: Alles darauf geht verloren; kein anderer Datenträger wird angetastet. Geben Sie {0}, ein Leerzeichen und die letzten 4 Zeichen seiner Seriennummer ein, um ihn zu löschen und das Abbild zu schreiben:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': 'Es ist wieder ein normales USB-Laufwerk mit einem leeren exFAT-Volume, das Windows, Mac, Linux und die meisten Fernseher lesen können.',
         'It is not an image of a disk (its size).': 'Es ist kein Abbild eines Datenträgers (seine Größe).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Es ist kein Abbild eines Datenträgers mit GPT-Partitionstabelle, wie es die von LibreELEC Hades haben.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Es wird nicht kopiert: LibreELEC Hades würde keine Version installieren, die zurückgezogen wurde.',
@@ -12525,8 +13450,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'Seine Partitionstabelle kann nicht gelesen werden.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Seine Sektoren sind {0} Byte groß: LibreELEC Hades startet nur von einem Datenträger mit Sektoren von 512 Byte.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Seine Seriennummer lässt sich nicht lesen: Ein Datenträger im PC wird nur beschrieben, wenn ihn seine Seriennummer unterscheidet.',
+        'Its space is free: the disks program of this system can use it for a partition.': 'Sein Platz ist frei: Das Datenträgerprogramm dieses Systems kann ihn für eine Partition verwenden.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Seine Systempartition wird vom Abbild neu geschrieben. Was Sie selbst in diese Partition gelegt haben, geht verloren.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades hat diese Version ({0}) ZURÜCKGEZOGEN: Seine Richtlinie erlaubt ihre Installation nicht mehr (höchstwahrscheinlich ein Sicherheitsproblem). Verwenden Sie eine neuere.',
         'LibreELEC Hades installer for Linux {0}': 'Installationsprogramm von LibreELEC Hades für Linux {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades ist entfernt',
+        'LibreELEC Hades is updated': 'LibreELEC Hades ist aktualisiert',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades darauf: Seine Version kann hier nicht gelesen werden',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades darauf: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -12538,6 +13467,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'Es kann kein Laufwerk verwendet werden. Schließen Sie das USB-Laufwerk oder die Speicherkarte an, warten Sie ein paar Sekunden und führen Sie das Programm erneut aus.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': 'An diesen PC ist kein Laufwerk mit LibreELEC Hades angeschlossen. Schließen Sie das Laufwerk mit LibreELEC Hades an und versuchen Sie es erneut.',
         'No image was found here: give its path, or download one first ("download").': 'Hier wurde kein Abbild gefunden: Geben Sie seinen Pfad an, oder laden Sie zuerst eines herunter („download“).',
+        'No other disk of this PC is touched.': 'Kein anderer Datenträger dieses PCs wird angetastet.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Es ist noch keine Richtlinie der Stammschlüssel veröffentlicht: Die in diesem Programm eingetragenen Schlüssel werden verwendet.',
         'No update file was found here: give its path, or download one first ("download").': 'Hier wurde keine Update-Datei gefunden: Geben Sie ihren Pfad an, oder laden Sie zuerst eine herunter („download“).',
         'Not as it was written: {0}.': 'Nicht so, wie es geschrieben wurde: {0}.',
@@ -12554,10 +13484,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'An diesem Eingang gibt der Bildschirm Dolby Vision Version {0} mit niedriger Latenz an, wie es Spielmodi tun: Schalten Sie es in den Einstellungen von Hades ein, oder verlassen Sie diesen Modus des Fernsehers.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'Auf dieser Intel-Grafik werden Filme in HDR10 als Dolby Vision ausgegeben, oder als HDR10, wenn Sie es in den Einstellungen einschalten.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Auf dieser Intel-Grafik wird HDR10 ausgegeben, sobald Sie es in den Einstellungen von Hades einschalten.',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': 'Auf {0}, mit Ihren Einstellungen wie zuvor. Geprüft durch Zurücklesen des Geschriebenen.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Eine der beiden Kopien der Partitionstabelle dieses Datenträgers ist nicht vollständig. Sicherheitshalber wurde nichts gelöscht.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Hier ließ sich nur ein Teil dessen lesen, was dieser Bildschirm angibt: Hades liest beim Start alles.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Fahren Sie nur fort, wenn Sie wissen, woher sie stammt (zum Beispiel Ihr eigener Build). Geben Sie {0} ein, um fortzufahren:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Nur für diesen Start: Beim nächsten Start des PCs startet er wie immer. Sonst wird am PC nichts geändert.',
         'Only the keys written in this program are used.': 'Es werden nur die in diesem Programm eingetragenen Schlüssel verwendet.',
+        'Partition {0}: {1}, {2}': 'Partition {0}: {1}, {2}',
         'Partitions and start': 'Partitionen und Start',
         'Picture': 'Bild',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Richtlinie {0} der Stammschlüssel: {1} Schlüssel, Untergrenze {2}, zurückgezogene Versionen: {3}.',
@@ -12591,6 +13524,7 @@ TEXTS = {
         'Sound': 'Ton',
         'Space': 'Speicherplatz',
         'Speed': 'Geschwindigkeit',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': 'Starten Sie LibreELEC Hades von einem USB-Laufwerk: Sein Installationsprogramm entfernt es von einem Datenträger, den es sich mit einem anderen System teilt.',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Starten Sie den PC von diesem Datenträger (das Bootmenü des PCs: F8, F11, F12 oder Esc, je nach Hersteller). Beim ersten Start wird der Speicher so groß wie der Datenträger.',
         'Start with Secure Boot': 'Mit Secure Boot starten',
         'Starting': 'Start',
@@ -12607,11 +13541,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': 'Das Bootmenü des PCs hat gerade keinen Eintrag für die Partition von LibreELEC Hades auf dem Laufwerk, und dieses Programm verwendet nur einen solchen Eintrag (es legt keinen an). Viele PCs führen ein USB-Laufwerk nur auf, wenn es beim Start des PCs angeschlossen war, und ein BIOS-Update kann die Liste löschen: Lassen Sie das Laufwerk angeschlossen, starten Sie den PC einmal neu und versuchen Sie es von hier aus erneut. Es wurde nichts geändert.',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': 'Das Bootmenü des PCs enthält das Laufwerk mit LibreELEC Hades ({0}, Eintrag „{1}“), aber es ist in den Einstellungen des PCs (seinem BIOS) ausgeschaltet. Es wurde nichts geändert: Dieses Programm ändert diese Einstellungen nicht.',
         'The boot menus name the storage of another drive.': 'Die Bootmenüs nennen den Speicher eines anderen Laufwerks.',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': 'Die Bootmenüs dieses Abbilds sind nicht die, die dieses Installationsprogramm kennt (die Zeilen für Wartezeit und Optionen). Es kann nicht zum Aktualisieren verwendet werden.',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': 'Die Bootmenüs dieses Abbilds sind nicht die, die dieses Installationsprogramm kennt ({0} Einträge, die die internen Datenträger ausblenden, erwartet wurden 4). Es kann nicht zum Installieren auf einem internen Datenträger verwendet werden.',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': 'Die Bootmenüs dieses Abbilds sind nicht die, die dieses Installationsprogramm kennt ({0} Einträge, die den Speicher benennen, erwartet wurden 4). Es kann nicht zum Aktualisieren verwendet werden.',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': 'Die Bootmenüs dieses Abbilds sind nicht die, die dieses Installationsprogramm kennt ({0} Stellen, die die Boot-Partition benennen, erwartet wurden 8 oder 12). Es kann nicht zum Aktualisieren verwendet werden.',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'Die Starteinstellungen des PCs lassen sich nicht lesen. Es wurde nichts geändert.',
         'The channel has no release to offer.': 'Der Kanal hat keine Version anzubieten.',
         'The copy was not made: {0}': 'Die Kopie wurde nicht erstellt: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Die Diagnose ist eingeschaltet: LibreELEC Hades speichert, was es findet, im Ordner hades-diag auf dem Teil des Laufwerks namens LIBREELEC und sendet nichts irgendwohin. Um sie auszuschalten, nennen Sie die Datei DIAG-ON.TXT dort wieder DIAG-OFF.TXT.',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': 'Der Datenträger hat sich geändert, seit Sie ihn gewählt haben. Es wurde nichts geschrieben: Wählen Sie ihn erneut aus.',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'Der Datenträger ist leer: Formatieren Sie ihn mit den Werkzeugen dieses Systems, bevor Sie ihn für etwas anderes verwenden.',
         'The download failed: {0}': 'Der Download ist fehlgeschlagen: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Das Laufwerk hat sich während der Vorbereitung geändert. Es wurde nichts geschrieben: Beginnen Sie von vorn.',
         'The drive could not be read': 'Das Laufwerk konnte nicht gelesen werden',
@@ -12624,9 +13563,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'Der Firmware dieses PCs fehlt das Microsoft-Zertifikat, das Linux-Bootprogramme verwenden („Microsoft 3rd Party UEFI CA“), daher startet Hades mit eingeschaltetem Secure Boot nicht. Suchen Sie im BIOS nach „Allow Microsoft 3rd Party UEFI CA“ oder Ähnlichem und schalten Sie es ein.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Beim ersten Start von Hades erscheint ein blauer Bildschirm (das ist normal). Wählen Sie „Enroll MOK“, „Continue“, „Yes“, geben Sie den 4-stelligen Code ein, den Ihnen dieses Installationsprogramm nach Abschluss anzeigt, und wählen Sie „Reboot“. Das geschieht nur einmal; danach startet Hades ohne Rückfragen.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Beim ersten Start von Hades erscheint ein blauer Bildschirm. Wählen Sie „Enroll MOK“, „Continue“, „Yes“, geben Sie diesen Code ein und wählen Sie „Reboot“. Das wird nur einmal verlangt. Bewahren Sie den Code bis dahin auf.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': 'Der Hades-Speicher auf diesem Datenträger kann nicht gelesen werden (die Partition mit Ihren Einstellungen hat nicht das erwartete Format). Es wurde nichts angetastet.',
         'The heaviest films in 4K need {0} MB/s at most.': 'Die größten Filme in 4K brauchen höchstens {0} MB/s.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Die Kennungen des Laufwerks konnten nicht geändert werden und bleiben, wie sie waren: Starten Sie diesen PC nicht mit beiden Laufwerken.',
         'The image does not fit on the drive.': 'Das Abbild passt nicht auf das Laufwerk.',
+        'The image does not have the partition table of a Hades image.': 'Das Abbild hat nicht die Partitionstabelle eines Hades-Abbilds.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Das Abbild endete nach {0} Bytes statt {1}: Es ist nicht vollständig.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Die Abbilddatei hat sich nach der Prüfung geändert. Es wurde nichts geschrieben: Führen Sie den Befehl erneut aus.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Die Abbilddatei hat sich während des Schreibens geändert. Das Laufwerk bleibt ohne gültiges System: Schreiben Sie das Abbild erneut.',
@@ -12648,6 +13589,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Die NVIDIA-Treiber von Hades beginnen bei der GeForce GTX 750. Hat der Prozessor eine eigene Grafik, schließen Sie den Fernseher an den Anschluss der Hauptplatine an.',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Die anderen Kopien davon dort (etwa SHA256SUMS (1)) gehören auch nicht zu dieser Datei.',
         'The partition table, the boot menus and everything that starts Hades are in place.': 'Die Partitionstabelle, die Bootmenüs und alles, was Hades startet, sind an ihrem Platz.',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': 'Die Partitionen auf diesem Datenträger, die wie LibreELEC Hades aussehen, werden nicht als eine zusammengehörige Installation erkannt: Ihre Bootmenüs starten sie nicht mit der Partition dahinter. Sicherheitshalber wurde nichts gelöscht.',
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Der PC wurde nicht neu gestartet. Es bleibt nichts eingestellt: Führen Sie es erneut aus, wann immer Sie möchten.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'Der PC hat es nicht übernommen. Es wurde nichts geändert, und der PC wird nicht neu gestartet.',
         'The PC restarts and starts LibreELEC Hades from:': 'Der PC startet neu und startet LibreELEC Hades von:',
@@ -12666,8 +13608,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Der Speicher dieses Hades wurde nicht sauber heruntergefahren: Starten Sie Hades, fahren Sie es herunter und aktualisieren Sie erneut. Es wurde nichts geändert.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Das System zeigt die Partitionen von LibreELEC Hades auf diesem Laufwerk noch nicht an: Ziehen Sie es ab und stecken Sie es erneut an.',
         'The system partition could not be read whole.': 'Die Systempartition konnte nicht vollständig gelesen werden.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'Die Systempartition dieses Datenträgers ist {0} groß und die dieses Abbilds {1}: Es kann nicht aktualisiert werden, es muss neu installiert werden. Es wurde nichts angetastet.',
         'The two copies of its table of files are not the same.': 'Die beiden Kopien ihrer Dateitabelle sind nicht gleich.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Das Update konnte nicht auf das Laufwerk kopiert werden: {0}. Davon ist nichts zurückgeblieben.',
+        'The whole disk is erased, with these partitions:': 'Der gesamte Datenträger wird gelöscht, mit diesen Partitionen:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Neben dieser Datei liegt eine SHA256SUMS.sig, aber keine SHA256SUMS.',
         'There is no drive {0}.': 'Es gibt kein Laufwerk {0}.',
         'There is no file {0}.': 'Es gibt keine Datei {0}.',
@@ -12677,7 +13621,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': 'In der Systempartition des Abbilds ist nicht genug Platz für Secure Boot.',
         'There is nothing saved': 'Es ist nichts gespeichert',
         'There is nothing to repair.': 'Es gibt nichts zu reparieren.',
+        'There was no room for its oldest starts, which are lost: {0}.': 'Für die ältesten Starts war kein Platz, sie gehen verloren: {0}.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Diese anderen Updates liegen in seinem Update-Ordner, und das System würde eines davon anstelle dieses installieren: {0}. Geben Sie {1} ein, um sie zu entfernen:',
+        'These partitions are deleted:': 'Diese Partitionen werden gelöscht:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'Sie ließen sich hier nicht lesen. Hades prüft sie beim Start, und von hier aus werden sie nicht angetastet.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Sie werden unverändert ausgegeben, sobald Sie Passthrough in den Audioeinstellungen von Hades erlauben.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Dieser Bildschirm gibt Dolby Vision Version {0} mit seinem ersten Signal an: Schalten Sie es in den Einstellungen von Hades ein.',
@@ -12686,6 +13632,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'Dieser Bildschirm nimmt Dolby Vision an, und Hades sendet es über HDMI: Schließen Sie ihn an einen HDMI-Anschluss dieses PCs an.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Dieses Laufwerk wird ganz GELÖSCHT und gehört dann allein LibreELEC Hades:',
         'This graphics card can send {0} to your TV.': 'Diese Grafikkarte kann {0} an Ihren Fernseher senden.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'Dieses Hades behält seinen Schlüssel: GRUB und der Kernel wurden erneut damit signiert, und der PC akzeptiert ihn bereits.',
         'This image cannot start with Secure Boot.': 'Dieses Abbild kann nicht mit Secure Boot starten.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Dieses Abbild kann nicht mit Secure Boot starten: Es enthält die Programme nicht, die Secure Boot braucht (shimx64.efi und mmx64.efi im Ordner /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Dieses Abbild kann nicht mit Secure Boot starten: Es hat bereits {0}, wurde also schon zuvor für den Start mit Secure Boot eingerichtet. Verwenden Sie das Abbild so, wie es heruntergeladen wurde.',
@@ -12709,6 +13656,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'Dieses System läuft in einer virtuellen Maschine: Das ist, was die Maschine hat, nicht ein PC mit seinem Fernseher.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Dieses Update gibt {0} eine neue Kennung. Ihre Einstellungen und Add-ons bleiben erhalten.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Für einen Adapter hat Hades in seinen Einstellungen einen Test, der zeigt, ob es ankommt.',
+        'To continue, type {0}:': 'Geben Sie zum Fortfahren {0} ein:',
         'To repair it: {0}': 'So reparieren Sie es: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Schalten Sie den Fernseher ein und sehen Sie erneut nach: Das wird von ihm gelesen. Hades liest es beim Start auch von selbst.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Zwei angeschlossene Laufwerke sind Kopien voneinander: {0} und {1}. Ihr PC kann sie beim Start verwechseln.',
@@ -12720,9 +13668,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Ein Update aus Hades heraus braucht etwa {0} freien Platz; aus diesem Programm keinen.',
         'Use {0}? (yes/no)': '{0} verwenden? (ja/nein)',
         'VERSION': 'VERSION',
+        'What else is on that disk stays as it is.': 'Alles andere auf diesem Datenträger bleibt, wie es ist.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Was GitHub geliefert hat, ist NICHT von LibreELEC Hades signiert, und es wird nichts heruntergeladen: {0}',
         'What it took out': 'Was es entfernt hat',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Was es in die Firmware dieses PCs schreibt, einmalig, wenn es fertig ist: eine Anforderung von etwa 1 KB an das Boot-Programm von Hades (shim), diesen Schlüssel beim nächsten Start von Hades anzubieten, und den Eintrag dieses Laufwerks in der Liste der Hades-Laufwerke, die dieser PC startet (HadesDrives), damit er das Laufwerk bei seinem ersten Start erkennt. Sonst nichts: Es ändert weder die Secure-Boot-Listen des PCs (db, KEK, PK, dbx) noch die Startreihenfolge oder den Start eines anderen Systems, und nichts davon bleibt laufend.',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Was seine Diagnose gespeichert hatte (der Ordner hades-diag), konnte nicht behalten werden und ist verloren.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('Was seine Diagnose gespeichert hatte (der Ordner hades-diag, {0} Datei), befindet sich in der neuen Systempartition, Datei für Datei geprüft.', 'Was seine Diagnose gespeichert hatte (der Ordner hades-diag, {0} Dateien), befindet sich in der neuen Systempartition, Datei für Datei geprüft.',),
         'What stays, because it tells one PC from another': 'Was bleibt, weil es einen PC vom anderen unterscheidet',
         'What this graphics card sends is seen when Hades starts.': 'Was diese Grafikkarte sendet, zeigt sich, wenn Hades startet.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Was zurückgelesen wurde, stimmt NICHT mit dem Abbild überein: Das Laufwerk könnte defekt sein. Verwenden Sie es nicht; schreiben Sie es erneut, oder verwenden Sie ein anderes Laufwerk.',
@@ -12735,7 +13686,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Starten Sie den PC bei eingeschalteter Diagnose mit Hades, warten Sie fünf Minuten, schalten Sie ihn über das Menü aus und kommen Sie hierher zurück.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Bei eingeschalteter Diagnose: die Datei DIAG-ON.TXT und die Kernelzeile der Diagnose, wie das Abbild sie hat ({0} und {1} Stellen, erwartet waren je 8): Das System schaltet sie ab dem Start nach dem ersten ein.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Bei eingeschalteter Diagnose: die Datei DIAG-ON.TXT und die Kernelzeile der Diagnose in seinen 8 Einträgen (initcall_debug=1 log_buf_len=1M), vom allerersten Start an.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'Mit ihnen verschwindet alles, was LibreELEC Hades gespeichert hat: seine Einstellungen und seine Add-ons.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Schreibt ein Abbild auf ein USB-Laufwerk, eine Speicherkarte oder einen Datenträger im PC, den dieses System nicht verwendet (und löscht ihn dabei ganz); --diagnostics: mit eingeschalteter Diagnose.',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'Schreibt das System eines Laufwerks mit LibreELEC Hades von einem Abbild neu, um es zu reparieren oder zu aktualisieren. Seine Einstellungen bleiben.',
         'Writing failed. The drive is left without a valid system.': 'Das Schreiben ist fehlgeschlagen. Das Laufwerk bleibt ohne gültiges System zurück.',
         'Writing. Do not unplug the drive until this says it is done.': 'Es wird geschrieben. Ziehen Sie das Laufwerk nicht ab, bis hier steht, dass es fertig ist.',
         'Writing: {0}% ({1} / {2})': 'Schreiben: {0} % ({1} / {2})',
@@ -12745,6 +13698,8 @@ TEXTS = {
         'Your settings and add-ons': 'Ihre Einstellungen und Add-ons',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'Ihre Einstellungen und Add-ons bleiben erhalten. Geben Sie {0} ein, um das Update auf das Laufwerk zu kopieren:',
         'Your settings and your add-ons stay as they are': 'Ihre Einstellungen und Add-ons bleiben, wie sie sind',
+        'Your settings are as they were: repair the drive again.': 'Ihre Einstellungen sind, wie sie waren: Reparieren Sie das Laufwerk noch einmal.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': 'Ihre Einstellungen, Ihre Add-ons und alles, was Sie in Hades gespeichert haben, werden nicht angetastet. Kein anderer Datenträger wird angetastet.',
         'Your TV': 'Ihr Fernseher',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} kann nicht über das LibreELEC Hades auf dem Laufwerk installiert werden (dieses ist dafür zu alt): Schreiben Sie stattdessen sein Abbild („write“: Das Laufwerk wird gelöscht).',
@@ -12757,6 +13712,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0} kann nicht aktualisiert werden. {1}',
         '{0} cannot be written. {1}': '{0} kann nicht geschrieben werden. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '{0} konnte nicht ausgehängt werden: {1}. Hängen Sie es aus, bevor Sie das Laufwerk abziehen.',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('{0} Datei oder Ordner konnte auf der alten Partition nicht gelesen werden und ist verloren.', '{0} Dateien oder Ordner konnten auf der alten Partition nicht gelesen werden und sind verloren.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('{0} Datei oder Ordner konnte nicht gelesen werden.', '{0} Dateien oder Ordner konnten nicht gelesen werden.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} Datei, mit der des Laufwerks verglichen', '{0} Dateien, einzeln mit denen des Laufwerks verglichen',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} Ordner bleibt auf dem Laufwerk: Hades hat die Namen und Adressen noch nicht daraus entfernt. Starten Sie es einmal, dann tut es das.', '{0} Ordner bleiben auf dem Laufwerk: Hades hat die Namen und Adressen noch nicht daraus entfernt. Starten Sie es einmal, dann tut es das.',),
@@ -12771,6 +13727,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} ist kein Ordner.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} ist kein Name einer Update-Datei (Buchstaben, Ziffern, „.“, „_“ und „-“, endend auf .tar).',
         '{0} is not one of the releases offered.': '{0} gehört nicht zu den angebotenen Versionen.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} ist nicht die neueste Version ({1}). Ein Zurückgehen auf einem Laufwerk, das eine neuere hat, kann Einstellungen verlieren, die nur die neuere kennt.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} ist nicht die neueste Version. Es ist nicht geprüft, dass ein Zurückgehen darauf alles behält, was eine neuere Version gespeichert hat: Einstellungen, die nur eine neuere Version kennt, können verloren gehen oder ignoriert werden.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} ist älter als das LibreELEC Hades auf dem Laufwerk: Eine ältere Version wird nicht aus einer von Hand abgelegten Datei installiert. Um zurückzugehen, verwenden Sie in LibreELEC Hades Einstellungen > LibreELEC > Aktualisierungen > Verfügbare Versionen, oder schreiben Sie das Abbild dieser Version („write“: Das Laufwerk wird gelöscht).',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0} ist bereits die Version auf dem Laufwerk: LibreELEC Hades mit Secure Boot installiert aus einer von Hand abgelegten Datei nur eine neuere Version. Es wurde nichts kopiert.',
@@ -12799,6 +13756,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot : il démarre avec Secure Boot, avec une clé de ce PC créée ici et conservée uniquement dans le stockage du lecteur (le programme openssl est nécessaire).',
         '4K up to {0} Hz': "4K jusqu'à {0} Hz",
         'A release that LibreELEC Hades has withdrawn: it is not written': "Une version retirée par LibreELEC Hades\xa0: elle n'est pas écrite",
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': "Une demande d'accepter la clé Secure Boot d'un LibreELEC Hades attend dans le microprogramme de ce PC, pour son prochain démarrage. Supprimer cette demande ? (oui/non)",
         'A sound bar or a receiver counts here when it is on.': 'Une barre de son ou un ampli compte ici quand il est allumé.',
         'An update is the .tar file of a release.': "Une mise à jour est le fichier .tar d'une version.",
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Une mise à jour a été interrompue : Hades la termine, ou revient à la précédente, à son démarrage.',
@@ -12820,6 +13778,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copie ce que Hades a enregistré dans un dossier de ce PC, même depuis un disque interne',
         'Copying...': 'Copie...',
         'Delete the damaged list of this PC? (yes/no)': 'Supprimer la liste endommagée de ce PC\xa0? (oui/non)',
+        'Deletes it and leaves its space free': "L'efface et libère son espace",
+        'Deleting the Hades partitions...': 'Suppression des partitions Hades...',
         'DEVICE': 'PÉRIPHÉRIQUE',
         'Display': 'Écran',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Terminé\xa0: le lecteur ne figure plus dans la liste de ce PC (relue)\xa0; il y reste {0} lecteur.', 'Terminé\xa0: le lecteur ne figure plus dans la liste de ce PC (relue)\xa0; il y reste {0} lecteurs.',),
@@ -12834,6 +13794,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': "Chaque lecteur conserve LibreELEC Hades et tout ce qu'il contient\xa0: seule la liste de ce PC a changé. Pour utiliser un lecteur à autre chose, formatez-le avec les outils de ce système.",
         'entry “{0}” of the boot menu of the PC': 'entrée «\xa0{0}\xa0» du menu de démarrage du PC',
         'ERASE': 'EFFACER',
+        'Erasing the disk...': 'Effacement du disque...',
         'Every release of the list has been withdrawn.': 'Toutes les versions de la liste ont été retirées.',
         'Everything is in its place': 'Tout est en place',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': "Tout ce qu'il contient sera perdu. Saisissez le nom du lecteur ({0}) pour l'effacer et écrire l'image\xa0:",
@@ -12863,6 +13824,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Il installe {0} à son prochain démarrage, tout seul\xa0: le fichier {1} signé est copié à côté du fichier de mise à jour, et le système le vérifie.',
         'It is a boot area of a memory chip.': "C'est une zone de démarrage d'une puce mémoire.",
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': "C'est un disque interne du PC\xa0: tout ce qu'il contient sera perdu\xa0; aucun autre disque n'est touché. Saisissez {0}, une espace et les 4 derniers caractères de son numéro de série pour l'effacer et écrire l'image\xa0:",
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': "C'est de nouveau un lecteur USB normal, avec un volume exFAT vide, que Windows, Mac, Linux et la plupart des téléviseurs savent lire.",
         'It is not an image of a disk (its size).': "Ce n'est pas une image de disque (sa taille).",
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': "Ce n'est pas une image de disque avec une table de partitions GPT, comme celles de LibreELEC Hades.",
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': "Il n'est pas copié\xa0: LibreELEC Hades n'installerait pas une version retirée.",
@@ -12877,8 +13839,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'Sa table de partitions est illisible.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Ses secteurs font {0} octets : LibreELEC Hades ne démarre que depuis un disque à secteurs de 512 octets.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': "Son numéro de série est illisible\xa0: un disque interne du PC n'est écrit que si son numéro de série permet de le distinguer.",
+        'Its space is free: the disks program of this system can use it for a partition.': "Son espace est libre : le programme de disques de ce système peut l'utiliser pour une partition.",
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': "Sa partition système est réécrite à partir de l'image. Ce que vous avez mis vous-même dans cette partition est perdu.",
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': "LibreELEC Hades a RETIRÉ cette version ({0})\xa0: sa politique ne permet plus de l'installer (très probablement un problème de sécurité). Utilisez-en une plus récente.",
         'LibreELEC Hades installer for Linux {0}': "Programme d'installation de LibreELEC Hades pour Linux {0}",
+        'LibreELEC Hades is removed': 'LibreELEC Hades est supprimé',
+        'LibreELEC Hades is updated': 'LibreELEC Hades est mis à jour',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades dessus\xa0: sa version ne peut pas être lue ici',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades dessus\xa0: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -12890,6 +13856,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': "Aucun lecteur n'est utilisable. Branchez la clé USB ou la carte mémoire, attendez quelques secondes et relancez cette commande.",
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': "Aucun lecteur avec LibreELEC Hades n'est connecté à ce PC. Branchez le lecteur avec LibreELEC Hades et réessayez.",
         'No image was found here: give its path, or download one first ("download").': "Aucune image trouvée ici\xa0: indiquez son chemin, ou téléchargez-en une d'abord («\xa0download\xa0»).",
+        'No other disk of this PC is touched.': "Aucun autre disque de ce PC n'est touché.",
         'No policy of the root keys is published yet: the keys written in this program are used.': "Aucune politique des clés racines n'est encore publiée\xa0: les clés écrites dans ce programme sont utilisées.",
         'No update file was found here: give its path, or download one first ("download").': "Aucun fichier de mise à jour trouvé ici\xa0: indiquez son chemin, ou téléchargez-en un d'abord («\xa0download\xa0»).",
         'Not as it was written: {0}.': 'Différent de ce qui avait été écrit : {0}.',
@@ -12906,10 +13873,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': "Sur cette entrée, l'écran annonce Dolby Vision version {0} à faible latence, comme le font les modes de jeu : activez-le dans les réglages de Hades, ou quittez ce mode du téléviseur.",
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': "Avec cette puce graphique Intel, les films en HDR10 sortent en Dolby Vision, ou en HDR10 si vous l'activez dans les réglages.",
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': "Avec cette puce graphique Intel, le HDR10 sort dès que vous l'activez dans les réglages de Hades.",
+        'On {0}, with your settings as they were. Checked by reading back what was written.': 'Sur {0}, avec vos réglages comme avant. Vérifié en relisant ce qui a été écrit.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': "L'une des deux copies de la table de partitions de ce disque n'est pas entière. Par sécurité, rien n'a été supprimé.",
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Seule une partie de ce que cet écran déclare a pu être lue ici : Hades lit le tout au démarrage.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': "Ne continuez que si vous savez d'où il vient (votre propre version compilée, par exemple). Saisissez {0} pour continuer\xa0:",
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': "Uniquement pour ce démarrage\xa0: au prochain démarrage, le PC démarre comme toujours. Rien d'autre sur le PC n'est modifié.",
         'Only the keys written in this program are used.': 'Seules les clés écrites dans ce programme sont utilisées.',
+        'Partition {0}: {1}, {2}': 'Partition {0} : {1}, {2}',
         'Partitions and start': 'Partitions et démarrage',
         'Picture': 'Image',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Politique {0} des clés racines\xa0: {1} clés, plancher {2}, versions retirées\xa0: {3}.',
@@ -12943,6 +13913,7 @@ TEXTS = {
         'Sound': 'Son',
         'Space': 'Espace',
         'Speed': 'Vitesse',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': "Démarrez LibreELEC Hades depuis un lecteur USB : son installateur le retire d'un disque qu'il partage avec un autre système.",
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Démarrez le PC sur ce disque (le menu de démarrage du PC\xa0: F8, F11, F12 ou Échap, selon le fabricant). Au premier démarrage, le stockage prend la taille du disque.',
         'Start with Secure Boot': 'Démarrer avec Secure Boot',
         'Starting': 'Démarrage',
@@ -12959,11 +13930,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': "Le menu de démarrage du PC n'a pour l'instant aucune entrée pour la partition LibreELEC Hades du lecteur, et ce programme n'utilise qu'une telle entrée (il n'en crée aucune). De nombreux PC ne listent un lecteur USB que s'il était branché au démarrage du PC, et une mise à jour du BIOS peut vider la liste\xa0: laissez le lecteur branché, redémarrez le PC une fois et réessayez depuis ici. Rien n'a été modifié.",
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': "Le menu de démarrage du PC contient le lecteur avec LibreELEC Hades ({0}, entrée «\xa0{1}\xa0»), mais il est désactivé dans les réglages du PC (son BIOS). Rien n'a été modifié\xa0: ce programme ne modifie pas ces réglages.",
         'The boot menus name the storage of another drive.': "Les menus de démarrage désignent le stockage d'un autre lecteur.",
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': "Les menus de démarrage de cette image ne sont pas ceux que connaît ce programme d'installation (les lignes de leur attente et de leurs options). Elle ne peut pas servir à une mise à jour.",
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': "Les menus de démarrage de cette image ne sont pas ceux que connaît ce programme d'installation ({0} entrées qui masquent les disques internes, 4 étaient attendues). Elle ne peut pas servir à une installation sur un disque interne.",
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': "Les menus de démarrage de cette image ne sont pas ceux que connaît ce programme d'installation ({0} entrées qui nomment le stockage, 4 étaient attendues). Elle ne peut pas servir à une mise à jour.",
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': "Les menus de démarrage de cette image ne sont pas ceux que connaît ce programme d'installation ({0} endroits qui nomment la partition de démarrage, 8 ou 12 étaient attendus). Elle ne peut pas servir à une mise à jour.",
         'The boot settings of the PC cannot be read. Nothing was changed.': "Les paramètres de démarrage du PC sont illisibles. Rien n'a été modifié.",
         'The channel has no release to offer.': "Le canal n'a aucune version à proposer.",
         'The copy was not made: {0}': "La copie n'a pas été faite : {0}",
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': "Les diagnostics sont activés\xa0: LibreELEC Hades conserve ce qu'il trouve dans le dossier hades-diag, sur la partie du lecteur nommée LIBREELEC, et n'envoie rien nulle part. Pour les désactiver, renommez de nouveau le fichier DIAG-ON.TXT en DIAG-OFF.TXT à cet endroit.",
+        'The disk has changed since you chose it. Nothing was written: choose it again.': "Le disque a changé depuis que vous l'avez choisi. Rien n'a été écrit\xa0: choisissez-le de nouveau.",
+        'The disk is empty: format it with the tools of this system before you use it for something else.': "Le disque est vide : formatez-le avec les outils de ce système avant de l'utiliser pour autre chose.",
         'The download failed: {0}': 'Le téléchargement a échoué\xa0: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': "Le lecteur a changé pendant sa préparation. Rien n'a été écrit\xa0: recommencez.",
         'The drive could not be read': "Le lecteur n'a pas pu être lu",
@@ -12976,9 +13952,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': "Le microprogramme de ce PC n'a pas le certificat Microsoft qu'utilisent les programmes de démarrage de Linux («\xa0Microsoft 3rd Party UEFI CA\xa0»), donc Hades ne démarrera pas avec Secure Boot activé. Dans le BIOS, cherchez «\xa0Allow Microsoft 3rd Party UEFI CA\xa0» ou similaire, et activez-le.",
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': "La première fois que Hades démarre, un écran bleu apparaît (c'est normal). Choisissez «\xa0Enroll MOK\xa0», «\xa0Continue\xa0», «\xa0Yes\xa0», saisissez le code à 4 chiffres que ce programme d'installation vous montre à la fin, puis choisissez «\xa0Reboot\xa0». Cela ne se fait qu'une fois\xa0; ensuite Hades démarre sans aucune question.",
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': "La première fois que Hades démarre, un écran bleu apparaît. Choisissez «\xa0Enroll MOK\xa0», «\xa0Continue\xa0», «\xa0Yes\xa0», saisissez ce code puis choisissez «\xa0Reboot\xa0». Il n'est demandé qu'une seule fois. Conservez le code jusque-là.",
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': "Le stockage Hades de ce disque est illisible (la partition qui conserve vos réglages n'a pas le format attendu). Rien n'a été touché.",
         'The heaviest films in 4K need {0} MB/s at most.': 'Les films 4K les plus lourds demandent {0} Mo/s au maximum.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': "Les identifiants du disque n'ont pas pu être changés et restent tels quels : ne démarrez pas ce PC avec les deux disques connectés.",
         'The image does not fit on the drive.': "L'image ne tient pas sur le lecteur.",
+        'The image does not have the partition table of a Hades image.': "L'image n'a pas la table de partitions d'une image Hades.",
         'The image ended after {0} bytes, not {1}: it is not whole.': "L'image s'est arrêtée après {0} octets, et non {1}\xa0: elle n'est pas entière.",
         'The image file changed after it was checked. Nothing was written: run this again.': "Le fichier image a changé après sa vérification. Rien n'a été écrit : relancez la commande.",
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': "Le fichier image a changé pendant son écriture. Le lecteur reste sans système valide : écrivez de nouveau l'image.",
@@ -13000,6 +13978,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Les pilotes NVIDIA de Hades commencent à la GeForce GTX 750. Si le processeur a sa propre partie graphique, branchez le téléviseur sur le port de la carte mère.',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': "Les autres copies qui s'y trouvent (comme SHA256SUMS (1)) ne sont pas non plus de ce fichier.",
         'The partition table, the boot menus and everything that starts Hades are in place.': 'La table des partitions, les menus de démarrage et tout ce qui démarre Hades sont en place.',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': "Les partitions de ce disque qui ressemblent à LibreELEC Hades ne sont pas reconnues comme une seule installation : ses menus de démarrage ne le démarrent pas avec la partition qui suit. Par sécurité, rien n'a été supprimé.",
         'The PC did not restart. Nothing is left set: run this again when you want.': "Le PC n'a pas redémarré. Rien n'est resté configuré\xa0: relancez la commande quand vous le voulez.",
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': "Le PC ne l'a pas pris en compte. Rien n'a été modifié, et le PC n'est pas redémarré.",
         'The PC restarts and starts LibreELEC Hades from:': 'Le PC redémarre et lance LibreELEC Hades depuis\xa0:',
@@ -13018,8 +13997,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "Le stockage de ce Hades n'a pas été arrêté proprement\xa0: démarrez Hades, éteignez-le, puis mettez à jour de nouveau. Rien n'a été modifié.",
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': "Le système n'affiche pas encore les partitions de LibreELEC Hades sur ce lecteur\xa0: débranchez-le puis rebranchez-le.",
         'The system partition could not be read whole.': "La partition système n'a pas pu être lue en entier.",
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': "La partition système de ce disque fait {0} et celle de cette image fait {1}\xa0: elle ne peut pas être mise à jour, il faut l'installer à neuf. Rien n'a été touché.",
         'The two copies of its table of files are not the same.': 'Les deux copies de sa table de fichiers ne sont pas identiques.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': "La mise à jour n'a pas pu être copiée sur le lecteur : {0}. Rien n'en a été laissé.",
+        'The whole disk is erased, with these partitions:': 'Le disque entier est effacé, avec ces partitions :',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Il y a un SHA256SUMS.sig à côté de ce fichier, mais pas de SHA256SUMS.',
         'There is no drive {0}.': "Il n'y a pas de lecteur {0}.",
         'There is no file {0}.': "Il n'y a pas de fichier {0}.",
@@ -13029,7 +14010,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': "Il n'y a pas assez de place dans la partition système de l'image pour Secure Boot.",
         'There is nothing saved': "Rien n'est enregistré",
         'There is nothing to repair.': "Il n'y a rien à réparer.",
+        'There was no room for its oldest starts, which are lost: {0}.': "Il n'y avait pas de place pour ses plus anciens démarrages, qui sont perdus\xa0: {0}.",
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Ces autres mises à jour se trouvent dans son dossier de mises à jour, et le système en installerait une à la place de celle-ci\xa0: {0}. Saisissez {1} pour les supprimer\xa0:',
+        'These partitions are deleted:': 'Ces partitions sont supprimées :',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': "Ils n'ont pas pu être lus d'ici. Hades les vérifie au démarrage, et d'ici ils ne sont pas touchés.",
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Ils sortent tels quels dès que vous autorisez le passthrough dans les réglages audio de Hades.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Cet écran annonce Dolby Vision version {0}, avec son premier signal : activez-le dans les réglages de Hades.',
@@ -13038,6 +14021,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': "Cet écran accepte Dolby Vision, et Hades l'envoie en HDMI : branchez-le sur un port HDMI de ce PC.",
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Ce lecteur sera EFFACÉ, en entier, et réservé à LibreELEC Hades seul\xa0:',
         'This graphics card can send {0} to your TV.': 'Cette carte graphique peut envoyer {0} à votre téléviseur.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': "Ce Hades conserve sa clé\xa0: GRUB et le noyau ont été signés de nouveau avec elle, et le PC l'accepte déjà.",
         'This image cannot start with Secure Boot.': 'Cette image ne peut pas démarrer avec Secure Boot.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Cette image ne peut pas démarrer avec Secure Boot\xa0: elle ne contient pas les programmes dont Secure Boot a besoin (shimx64.efi et mmx64.efi, dans le dossier /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': "Cette image ne peut pas démarrer avec Secure Boot\xa0: elle contient déjà {0}, elle a donc déjà été préparée pour démarrer avec Secure Boot. Utilisez l'image telle qu'elle a été téléchargée.",
@@ -13061,6 +14045,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': "Ce système tourne dans une machine virtuelle : c'est ce qu'a la machine, pas un PC et son téléviseur.",
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Cette mise à jour donne un nouvel identifiant à {0}. Vos réglages et vos extensions restent.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': "Avec un adaptateur, Hades a dans ses réglages un test qui montre s'il arrive.",
+        'To continue, type {0}:': 'Pour continuer, saisissez {0}\xa0:',
         'To repair it: {0}': 'Pour le réparer : {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Allumez le téléviseur et regardez de nouveau : cela se lit sur lui. Hades le lit aussi tout seul à son démarrage.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': "Deux disques connectés sont des copies l'un de l'autre : {0} et {1}. Votre PC peut les confondre au démarrage.",
@@ -13072,9 +14057,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Une mise à jour depuis Hades demande environ {0} libres ; depuis ce programme, rien.',
         'Use {0}? (yes/no)': 'Utiliser {0}\xa0? (oui/non)',
         'VERSION': 'VERSION',
+        'What else is on that disk stays as it is.': 'Tout le reste de ce disque reste tel quel.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': "Ce que GitHub a fourni n'est PAS signé par LibreELEC Hades, et rien n'est téléchargé\xa0: {0}",
         'What it took out': "Ce qu'il en a retiré",
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': "Ce qu'il écrit dans le microprogramme de ce PC, une seule fois, à la fin : une demande d'environ 1 Ko pour que le programme de démarrage de Hades (shim) propose cette clé au prochain démarrage de Hades, et l'entrée de ce lecteur dans la liste des lecteurs Hades que ce PC démarre (HadesDrives), pour qu'il reconnaisse le lecteur à son premier démarrage. Rien d'autre : il ne modifie pas les listes Secure Boot du PC (db, KEK, PK, dbx), l'ordre de démarrage ni le démarrage d'un autre système, et rien de lui ne reste en cours d'exécution.",
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': "Ce que ses diagnostics avaient enregistré (le dossier hades-diag) n'a pas pu être conservé, et il est perdu.",
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('Ce que ses diagnostics avaient enregistré (le dossier hades-diag, {0} fichier) se trouve dans la nouvelle partition système, vérifié fichier par fichier.', 'Ce que ses diagnostics avaient enregistré (le dossier hades-diag, {0} fichiers) se trouve dans la nouvelle partition système, vérifié fichier par fichier.',),
         'What stays, because it tells one PC from another': "Ce qui reste, car cela distingue un PC d'un autre",
         'What this graphics card sends is seen when Hades starts.': 'Ce que cette carte graphique envoie se voit quand Hades démarre.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': "Ce qui a été relu ne correspond PAS à l'image\xa0: le lecteur est peut-être défaillant. Ne l'utilisez pas\xa0; écrivez-le de nouveau, ou utilisez un autre lecteur.",
@@ -13087,7 +14075,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Avec les diagnostics activés, démarrez le PC avec Hades, attendez cinq minutes, éteignez-le depuis son menu et revenez ici.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': "Avec les diagnostics activés\xa0: le fichier DIAG-ON.TXT, et la ligne de noyau des diagnostics telle que l'image l'a ({0} et {1} emplacements, 8 de chaque attendus)\xa0: le système l'active à partir du démarrage qui suit le premier.",
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Avec les diagnostics activés\xa0: le fichier DIAG-ON.TXT, et la ligne de noyau des diagnostics sur ses 8 entrées (initcall_debug=1 log_buf_len=1M), dès le tout premier démarrage.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'Avec elles disparaît tout ce que LibreELEC Hades a enregistré : ses réglages et ses extensions.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': "Écrit une image sur un lecteur USB, une carte mémoire ou un disque interne du PC que ce système n'utilise pas (en l'effaçant entièrement)\xa0; --diagnostics\xa0: avec les diagnostics activés.",
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': "Réécrit le système d'un lecteur de LibreELEC Hades à partir d'une image, pour le réparer ou le mettre à jour. Ses réglages restent.",
         'Writing failed. The drive is left without a valid system.': "L'écriture a échoué. Le lecteur reste sans système valide.",
         'Writing. Do not unplug the drive until this says it is done.': "Écriture en cours. Ne débranchez pas le lecteur avant que ce message indique que c'est terminé.",
         'Writing: {0}% ({1} / {2})': 'Écriture\xa0: {0}\xa0% ({1} / {2})',
@@ -13097,6 +14087,8 @@ TEXTS = {
         'Your settings and add-ons': 'Vos réglages et vos greffons',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'Vos réglages et vos greffons sont conservés. Saisissez {0} pour copier la mise à jour sur le lecteur\xa0:',
         'Your settings and your add-ons stay as they are': 'Vos réglages et vos greffons restent tels quels',
+        'Your settings are as they were: repair the drive again.': 'Vos réglages sont comme ils étaient : réparez de nouveau le lecteur.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': "Vos réglages, vos greffons et tout ce que vous avez enregistré dans Hades ne sont pas touchés. Aucun autre disque n'est touché.",
         'Your TV': 'Votre téléviseur',
         '{0} B': '{0} o',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} ne peut pas être installé par-dessus le LibreELEC Hades du lecteur (il est trop ancien pour cela)\xa0: écrivez plutôt son image («\xa0write\xa0»\xa0: cela efface le lecteur).',
@@ -13109,6 +14101,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0} ne peut pas être mis à jour. {1}',
         '{0} cannot be written. {1}': '{0} ne peut pas être écrit. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': "{0} n'a pas pu être démonté\xa0: {1}. Démontez-le avant de débrancher le lecteur.",
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ("{0} fichier ou dossier n'a pas pu être lu sur l'ancienne partition, et est perdu.", "{0} fichiers ou dossiers n'ont pas pu être lus sur l'ancienne partition, et sont perdus.",),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ("{0} fichier ou dossier n'a pas pu être lu.", "{0} fichiers ou dossiers n'ont pas pu être lus.",),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} fichier, comparé à celui du lecteur', '{0} fichiers, comparés un par un à ceux du lecteur',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ("{0} dossier reste sur le lecteur : Hades n'en a pas encore retiré les noms et les adresses. Démarrez-le une fois, et il le fera.", "{0} dossiers restent sur le lecteur : Hades n'en a pas encore retiré les noms et les adresses. Démarrez-le une fois, et il le fera.",),
@@ -13123,6 +14116,7 @@ TEXTS = {
         '{0} is not a folder.': "{0} n'est pas un dossier.",
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': "{0} n'est pas un nom de fichier de mise à jour (lettres, chiffres, «\xa0.\xa0», «\xa0_\xa0» et «\xa0-\xa0», se terminant par .tar).",
         '{0} is not one of the releases offered.': '{0} ne fait pas partie des versions proposées.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': "{0} n'est pas la version la plus récente ({1}). Revenir en arrière sur un lecteur qui en a une plus récente peut faire perdre des réglages que seule la plus récente connaît.",
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': "{0} n'est pas la version la plus récente. Il n'est pas vérifié que revenir à elle conserve tout ce qu'une version plus récente a enregistré\xa0: les réglages que seule une version plus récente connaît peuvent être perdus ou ignorés.",
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': "La version {0} est plus ancienne que le LibreELEC Hades du lecteur\xa0: une version plus ancienne n'est pas installée depuis un fichier placé à la main. Pour revenir en arrière, utilisez Paramètres > LibreELEC > Mises à jour > Versions disponibles dans LibreELEC Hades, ou écrivez l'image de cette version («\xa0write\xa0»\xa0: cela efface le lecteur).",
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': "La version {0} est déjà celle du lecteur : avec Secure Boot, LibreELEC Hades n'installe depuis un fichier placé à la main qu'une version plus récente. Rien n'a été copié.",
@@ -13151,6 +14145,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': "--secure-boot: si avvia con Secure Boot, con una chiave di questo PC creata qui e conservata solo nell'archivio dell'unità (serve il programma openssl).",
         '4K up to {0} Hz': '4K fino a {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Una versione ritirata da LibreELEC Hades: non viene scritta',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'Nel firmware di questo PC è in attesa, per il prossimo avvio, una richiesta di accettare la chiave Secure Boot di un LibreELEC Hades. Eliminare quella richiesta? (sì/no)',
         'A sound bar or a receiver counts here when it is on.': 'Una soundbar o un ricevitore conta qui quando è acceso.',
         'An update is the .tar file of a release.': 'Un aggiornamento è il file .tar di una versione.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': "Un aggiornamento è rimasto a metà: Hades lo completa, o torna a quello precedente, all'avvio.",
@@ -13172,6 +14167,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copia ciò che ha salvato Hades in una cartella di questo PC, anche da un disco interno',
         'Copying...': 'Copia in corso...',
         'Delete the damaged list of this PC? (yes/no)': "Eliminare l'elenco danneggiato di questo PC? (sì/no)",
+        'Deletes it and leaves its space free': 'Lo cancella e lascia libero il suo spazio',
+        'Deleting the Hades partitions...': 'Eliminazione delle partizioni Hades...',
         'DEVICE': 'DISPOSITIVO',
         'Display': 'Schermo',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ("Fatto: l'unità non è più nell'elenco di questo PC (riletto); vi resta {0} unità.", "Fatto: l'unità non è più nell'elenco di questo PC (riletto); vi restano {0} unità.",),
@@ -13186,6 +14183,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': "Ogni unità conserva LibreELEC Hades e tutto ciò che contiene: è cambiato solo l'elenco di questo PC. Per usare un'unità per altro, formattala con gli strumenti di questo sistema.",
         'entry “{0}” of the boot menu of the PC': 'voce «{0}» del menu di avvio del PC',
         'ERASE': 'CANCELLA',
+        'Erasing the disk...': 'Cancellazione del disco...',
         'Every release of the list has been withdrawn.': "Tutte le versioni dell'elenco sono state ritirate.",
         'Everything is in its place': 'Tutto è al suo posto',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': "Tutto ciò che contiene andrà perso. Scrivi il nome dell'unità ({0}) per cancellarla e scrivere l'immagine:",
@@ -13215,6 +14213,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Installa {0} al prossimo avvio, da solo: il {1} firmato viene copiato accanto al file di aggiornamento e il sistema lo verifica.',
         'It is a boot area of a memory chip.': "È un'area di avvio di un chip di memoria.",
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': "È un disco interno del PC: tutto ciò che contiene andrà perso; nessun altro disco viene toccato. Scrivi {0}, uno spazio e gli ultimi 4 caratteri del suo numero di serie per cancellarlo e scrivere l'immagine:",
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': 'È di nuovo una normale unità USB, con un volume exFAT vuoto, che Windows, Mac, Linux e la maggior parte delle TV sanno leggere.',
         'It is not an image of a disk (its size).': "Non è un'immagine di disco (la sua dimensione).",
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': "Non è un'immagine di disco con tabella delle partizioni GPT, come quelle di LibreELEC Hades.",
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Non viene copiato: LibreELEC Hades non installerebbe una versione ritirata.',
@@ -13229,8 +14228,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'La sua tabella delle partizioni non può essere letta.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'I suoi settori sono di {0} byte: LibreELEC Hades si avvia solo da un disco con settori di 512 byte.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Il suo numero di serie non si può leggere: un disco interno del PC viene scritto solo quando il suo numero di serie lo distingue.',
+        'Its space is free: the disks program of this system can use it for a partition.': 'Il suo spazio è libero: il programma dei dischi di questo sistema può usarlo per una partizione.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': "La sua partizione di sistema viene riscritta dall'immagine. Ciò che hai messo a mano in quella partizione va perso.",
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ha RITIRATO questa versione ({0}): la sua politica non permette più di installarla (molto probabilmente un problema di sicurezza). Usa una versione più recente.',
         'LibreELEC Hades installer for Linux {0}': 'Programma di installazione di LibreELEC Hades per Linux {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades è stato rimosso',
+        'LibreELEC Hades is updated': 'LibreELEC Hades è aggiornato',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades al suo interno: la versione non può essere letta qui',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades al suo interno: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -13242,6 +14245,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'Nessuna unità è utilizzabile. Collega la chiavetta USB o la scheda di memoria, attendi qualche secondo ed esegui di nuovo il comando.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': "Nessuna unità con LibreELEC Hades è collegata a questo PC. Collega l'unità con LibreELEC Hades e riprova.",
         'No image was found here: give its path, or download one first ("download").': 'Qui non è stata trovata nessuna immagine: indica il suo percorso, oppure scaricane prima una («download»).',
+        'No other disk of this PC is touched.': 'Nessun altro disco di questo PC viene toccato.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Non è ancora pubblicata nessuna politica delle chiavi radice: vengono usate le chiavi scritte in questo programma.',
         'No update file was found here: give its path, or download one first ("download").': 'Qui non è stato trovato nessun file di aggiornamento: indica il suo percorso, oppure scaricane prima uno («download»).',
         'Not as it was written: {0}.': 'Non è come era stato scritto: {0}.',
@@ -13258,10 +14262,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'Su questo ingresso lo schermo dichiara Dolby Vision versione {0} a bassa latenza, come fanno le modalità gioco: attivalo nelle impostazioni di Hades, o esci da quella modalità della TV.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'Su questa grafica Intel, i film in HDR10 escono come Dolby Vision, o come HDR10 se lo attivi nelle impostazioni.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': "Su questa grafica Intel, l'HDR10 esce appena lo attivi nelle impostazioni di Hades.",
+        'On {0}, with your settings as they were. Checked by reading back what was written.': "Su {0}, con le tue impostazioni com'erano. Verificato rileggendo ciò che è stato scritto.",
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Una delle due copie della tabella delle partizioni di quel disco non è integra. Per sicurezza non è stato eliminato nulla.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Qui si è potuta leggere solo una parte di ciò che questo schermo dichiara: Hades legge tutto quando si avvia.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Continua solo se sai da dove viene (una tua compilazione, per esempio). Scrivi {0} per procedere:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': "Solo per quell'avvio: la prossima volta che il PC si avvia, si avvia come sempre. Nient'altro del PC viene modificato.",
         'Only the keys written in this program are used.': 'Vengono usate solo le chiavi scritte in questo programma.',
+        'Partition {0}: {1}, {2}': 'Partizione {0}: {1}, {2}',
         'Partitions and start': 'Partizioni e avvio',
         'Picture': 'Immagine',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Politica {0} delle chiavi radice: {1} chiavi, soglia minima {2}, versioni ritirate: {3}.',
@@ -13295,6 +14302,7 @@ TEXTS = {
         'Sound': 'Audio',
         'Space': 'Spazio',
         'Speed': 'Velocità',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': "Avvia LibreELEC Hades da un'unità USB: il suo programma di installazione lo toglie da un disco che condivide con un altro sistema.",
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': "Avvia il PC da quel disco (il menu di avvio del PC: F8, F11, F12 o Esc, a seconda del produttore). Il primo avvio rende l'archivio grande quanto il disco.",
         'Start with Secure Boot': 'Avvia con Secure Boot',
         'Starting': 'Avvio',
@@ -13311,11 +14319,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': "Il menu di avvio del PC al momento non ha nessuna voce per la partizione di LibreELEC Hades sull'unità, e questo programma usa solo una voce del genere (non ne crea). Molti PC elencano un'unità USB solo se era collegata all'avvio del PC, e un aggiornamento del BIOS può svuotare l'elenco: lascia l'unità collegata, riavvia il PC una volta e riprova da qui. Non è stato modificato nulla.",
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': "Il menu di avvio del PC contiene l'unità con LibreELEC Hades ({0}, voce «{1}»), ma è disattivata nelle impostazioni del PC (il suo BIOS). Non è stato modificato nulla: questo programma non modifica quelle impostazioni.",
         'The boot menus name the storage of another drive.': "I menu di avvio indicano l'archivio di un'altra unità.",
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': 'I menu di avvio di questa immagine non sono quelli che questo programma di installazione conosce (le righe della loro attesa e delle opzioni). Non può essere usata per aggiornare.',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': 'I menu di avvio di questa immagine non sono quelli che questo programma di installazione conosce ({0} voci che nascondono i dischi interni, ne erano previste 4). Non può essere usata per installare su un disco interno.',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': "I menu di avvio di questa immagine non sono quelli che questo programma di installazione conosce ({0} voci che nominano l'archivio, ne erano previste 4). Non può essere usata per aggiornare.",
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': 'I menu di avvio di questa immagine non sono quelli che questo programma di installazione conosce ({0} punti che nominano la partizione di avvio, ne erano previsti 8 o 12). Non può essere usata per aggiornare.',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'Le impostazioni di avvio del PC non si possono leggere. Non è stato modificato nulla.',
         'The channel has no release to offer.': 'Il canale non ha nessuna versione da proporre.',
         'The copy was not made: {0}': 'La copia non è stata fatta: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': "La diagnostica è attiva: LibreELEC Hades conserva ciò che trova nella cartella hades-diag, nella parte dell'unità chiamata LIBREELEC, e non invia nulla da nessuna parte. Per disattivarla, rinomina di nuovo il file DIAG-ON.TXT in DIAG-OFF.TXT lì.",
+        'The disk has changed since you chose it. Nothing was written: choose it again.': "Il disco è cambiato da quando l'hai scelto. Non è stato scritto nulla: sceglilo di nuovo.",
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'Il disco è vuoto: formattalo con gli strumenti di questo sistema prima di usarlo per altro.',
         'The download failed: {0}': 'Il download non è riuscito: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': "L'unità è cambiata durante la preparazione. Non è stato scritto nulla: ricomincia.",
         'The drive could not be read': "Non è stato possibile leggere l'unità",
@@ -13328,9 +14341,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'Il firmware di questo PC non ha il certificato Microsoft che usano i programmi di avvio di Linux («Microsoft 3rd Party UEFI CA»), quindi Hades non partirà con Secure Boot attivo. Nel BIOS cerca «Allow Microsoft 3rd Party UEFI CA» o simile e attivalo.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'La prima volta che Hades parte compare una schermata blu (è normale). Scegli «Enroll MOK», «Continue», «Yes», digita il codice di 4 cifre che questo programma di installazione ti mostra a lavoro finito e scegli «Reboot». Si fa una volta sola; poi Hades parte senza domande.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'La prima volta che Hades parte compare una schermata blu. Scegli «Enroll MOK», «Continue», «Yes», digita questo codice e scegli «Reboot». Viene chiesto una volta sola. Conserva il codice fino ad allora.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': "L'archivio Hades di quel disco non può essere letto (la partizione che conserva le tue impostazioni non ha il formato previsto). Non è stato toccato nulla.",
         'The heaviest films in 4K need {0} MB/s at most.': 'I film in 4K più pesanti ne richiedono al massimo {0} MB/s.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': "Non è stato possibile cambiare gli identificatori dell'unità, che restano com'erano: non avviare questo PC con le due unità collegate.",
         'The image does not fit on the drive.': "L'immagine non entra nell'unità.",
+        'The image does not have the partition table of a Hades image.': "L'immagine non ha la tabella delle partizioni di un'immagine Hades.",
         'The image ended after {0} bytes, not {1}: it is not whole.': "L'immagine è terminata dopo {0} byte, non {1}: non è integra.",
         'The image file changed after it was checked. Nothing was written: run this again.': 'Il file immagine è cambiato dopo il controllo. Non è stato scritto nulla: ripeti il comando.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': "Il file immagine è cambiato durante la scrittura. L'unità resta senza un sistema valido: scrivi di nuovo l'immagine.",
@@ -13352,6 +14367,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'I driver NVIDIA di Hades partono dalla GeForce GTX 750. Se il processore ha una grafica propria, collega la TV alla porta della scheda madre.',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Anche le altre copie di essi lì (come SHA256SUMS (1)) non sono di questo file.',
         'The partition table, the boot menus and everything that starts Hades are in place.': 'La tabella delle partizioni, i menu di avvio e tutto ciò che avvia Hades sono al loro posto.',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': "Le partizioni di quel disco che sembrano LibreELEC Hades non risultano un'unica installazione: i suoi menu di avvio non lo avviano con la partizione che segue. Per sicurezza non è stato eliminato nulla.",
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Il PC non si è riavviato. Non resta impostato nulla: eseguilo di nuovo quando vuoi.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': "Il PC non l'ha accettato. Non è stato modificato nulla e il PC non viene riavviato.",
         'The PC restarts and starts LibreELEC Hades from:': 'Il PC si riavvia e avvia LibreELEC Hades da:',
@@ -13370,8 +14386,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "L'archivio di questo Hades non è stato chiuso correttamente: avvia Hades, spegnilo e aggiorna di nuovo. Non è stato modificato nulla.",
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Il sistema non mostra ancora le partizioni di LibreELEC Hades su questa unità: scollegala e ricollegala.',
         'The system partition could not be read whole.': 'La partizione di sistema non ha potuto essere letta per intero.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'La partizione di sistema di quel disco è {0} e quella di questa immagine è {1}: non può essere aggiornato, deve essere installato da zero. Non è stato toccato nulla.',
         'The two copies of its table of files are not the same.': 'Le due copie della sua tabella dei file non sono uguali.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': "Non è stato possibile copiare l'aggiornamento sull'unità: {0}. Non ne è rimasto nulla.",
+        'The whole disk is erased, with these partitions:': "Viene cancellato l'intero disco, con queste partizioni:",
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': "Accanto a questo file c'è un SHA256SUMS.sig, ma non un SHA256SUMS.",
         'There is no drive {0}.': "Non esiste l'unità {0}.",
         'There is no file {0}.': 'Non esiste il file {0}.',
@@ -13381,7 +14399,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': "Nella partizione di sistema dell'immagine non c'è abbastanza spazio per Secure Boot.",
         'There is nothing saved': "Non c'è niente di salvato",
         'There is nothing to repair.': "Non c'è niente da riparare.",
+        'There was no room for its oldest starts, which are lost: {0}.': "Non c'era spazio per i suoi avvii più vecchi, che sono andati persi: {0}.",
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Questi altri aggiornamenti sono nella sua cartella degli aggiornamenti e il sistema ne installerebbe uno al posto di questo: {0}. Scrivi {1} per rimuoverli:',
+        'These partitions are deleted:': 'Vengono eliminate queste partizioni:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'Da qui non si sono potute leggere. Hades le controlla quando si avvia, e da qui non si toccano.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Escono così come sono appena consenti il passthrough nelle impostazioni audio di Hades.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Questo schermo dichiara Dolby Vision versione {0}, con il suo primo segnale: attivalo nelle impostazioni di Hades.',
@@ -13390,6 +14410,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'Questo schermo accetta Dolby Vision, e Hades lo invia via HDMI: collegalo a una porta HDMI di questo PC.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Questa unità verrà CANCELLATA, per intero, e lasciata solo per LibreELEC Hades:',
         'This graphics card can send {0} to your TV.': 'Questa scheda grafica può inviare {0} alla tua TV.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'Questo Hades conserva la sua chiave: GRUB e il kernel sono stati firmati di nuovo con essa e il PC la accetta già.',
         'This image cannot start with Secure Boot.': 'Questa immagine non può avviarsi con Secure Boot.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Questa immagine non può avviarsi con Secure Boot: non contiene i programmi di cui Secure Boot ha bisogno (shimx64.efi e mmx64.efi, nella cartella /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': "Questa immagine non può avviarsi con Secure Boot: ha già {0}, quindi è già stata preparata in precedenza per avviarsi con Secure Boot. Usa l'immagine così come è stata scaricata.",
@@ -13413,6 +14434,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'Questo sistema gira in una macchina virtuale: questo è ciò che ha la macchina, non un PC con la sua TV.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Questo aggiornamento assegna un nuovo identificatore a {0}. Le impostazioni e gli add-on restano.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Con un adattatore, Hades ha nelle sue impostazioni un test che mostra se arriva.',
+        'To continue, type {0}:': 'Per continuare, digita {0}:',
         'To repair it: {0}': 'Per ripararla: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': "Accendi la TV e guarda di nuovo: questo si legge da lei. Hades lo legge anche da solo all'avvio.",
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': "Due unità collegate sono copie l'una dell'altra: {0} e {1}. Il PC può confonderle all'avvio.",
@@ -13424,9 +14446,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Per aggiornare da Hades servono circa {0} liberi; da questo programma, niente.',
         'Use {0}? (yes/no)': 'Usare {0}? (sì/no)',
         'VERSION': 'VERSIONE',
+        'What else is on that disk stays as it is.': "Il resto di quel disco resta com'è.",
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Ciò che GitHub ha fornito NON è firmato da LibreELEC Hades e non viene scaricato nulla: {0}',
         'What it took out': 'Che cosa ha tolto',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': "Ciò che scrive nel firmware di questo PC, una volta, quando finisce: una richiesta di circa 1 KB perché il programma di avvio di Hades (shim) proponga quella chiave al prossimo avvio di Hades, e la voce di questa unità nell'elenco delle unità di Hades che questo PC avvia (HadesDrives), perché riconosca l'unità al suo primo avvio. Nient'altro: non modifica gli elenchi di Secure Boot del PC (db, KEK, PK, dbx), l'ordine di avvio né l'avvio di un altro sistema, e nulla di esso resta in esecuzione.",
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Ciò che la sua diagnostica aveva salvato (la cartella hades-diag) non ha potuto essere conservato ed è andato perso.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('Ciò che la sua diagnostica aveva salvato (la cartella hades-diag, {0} file) si trova nella nuova partizione di sistema, verificato file per file.', 'Ciò che la sua diagnostica aveva salvato (la cartella hades-diag, {0} file) si trova nella nuova partizione di sistema, verificato file per file.',),
         'What stays, because it tells one PC from another': 'Che cosa resta, perché distingue un PC da un altro',
         'What this graphics card sends is seen when Hades starts.': 'Ciò che invia questa scheda grafica si vede quando Hades si avvia.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': "Ciò che è stato riletto NON corrisponde all'immagine: l'unità potrebbe essere in avaria. Non usarla; scrivila di nuovo, oppure usa un'altra unità.",
@@ -13439,7 +14464,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Con la diagnostica attiva, avvia il PC con Hades, aspetta cinque minuti, spegnilo dal suo menu e torna qui.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': "Con la diagnostica attiva: il file DIAG-ON.TXT e la riga del kernel della diagnostica come l'ha l'immagine ({0} e {1} posizioni, 8 di ciascuna previste): il sistema la attiva dall'avvio successivo al primo.",
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Con la diagnostica attiva: il file DIAG-ON.TXT e la riga del kernel della diagnostica sulle sue 8 voci (initcall_debug=1 log_buf_len=1M), fin dal primissimo avvio.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'Con esse se ne va tutto ciò che LibreELEC Hades ha salvato: le sue impostazioni e i suoi componenti aggiuntivi.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': "Scrive un'immagine su un'unità USB, una scheda di memoria o un disco interno del PC che questo sistema non usa (lo cancella per intero); --diagnostics: con la diagnostica attiva.",
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': "Riscrive il sistema di un'unità di LibreELEC Hades da un'immagine, per ripararla o aggiornarla. Le sue impostazioni restano.",
         'Writing failed. The drive is left without a valid system.': "Scrittura non riuscita. L'unità resta senza un sistema valido.",
         'Writing. Do not unplug the drive until this says it is done.': "Scrittura in corso. Non scollegare l'unità finché non dice che è finita.",
         'Writing: {0}% ({1} / {2})': 'Scrittura: {0}% ({1} / {2})',
@@ -13449,6 +14476,8 @@ TEXTS = {
         'Your settings and add-ons': 'Le tue impostazioni e i tuoi add-on',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': "Le tue impostazioni e i tuoi add-on vengono conservati. Scrivi {0} per copiare l'aggiornamento sull'unità:",
         'Your settings and your add-ons stay as they are': 'Le tue impostazioni e i tuoi add-on restano come sono',
+        'Your settings are as they were: repair the drive again.': "Le tue impostazioni sono com'erano: ripara di nuovo l'unità.",
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': 'Le tue impostazioni, i tuoi add-on e tutto ciò che hai salvato in Hades non vengono toccati. Nessun altro disco viene toccato.',
         'Your TV': 'La tua TV',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': "{0} non può essere installato sopra il LibreELEC Hades dell'unità (è troppo vecchio): scrivi invece la sua immagine («write»: cancella l'unità).",
@@ -13461,6 +14490,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0} non può essere aggiornato. {1}',
         '{0} cannot be written. {1}': '{0} non può essere scritto. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': "Non è stato possibile smontare {0}: {1}. Smontalo prima di scollegare l'unità.",
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('{0} file o cartella non ha potuto essere letto sulla vecchia partizione ed è andato perso.', '{0} file o cartelle non hanno potuto essere letti sulla vecchia partizione e sono andati persi.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('Non è stato possibile leggere {0} file o cartella.', 'Non è stato possibile leggere {0} file o cartelle.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ("{0} file, confrontato con quello dell'unità", "{0} file, confrontati uno per uno con quelli dell'unità",),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ("{0} cartella resta sull'unità: Hades non ne ha ancora tolto i nomi e gli indirizzi. Avvialo una volta, e lo fa.", "{0} cartelle restano sull'unità: Hades non ne ha ancora tolto i nomi e gli indirizzi. Avvialo una volta, e lo fa.",),
@@ -13475,6 +14505,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} non è una cartella.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} non è un nome valido di file di aggiornamento (lettere, cifre, «.», «_» e «-», che termina in .tar).',
         '{0} is not one of the releases offered.': '{0} non è una delle versioni proposte.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': "{0} non è la versione più recente ({1}). Tornare indietro su un'unità che ne ha una più recente può far perdere impostazioni che solo quella più recente conosce.",
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} non è la versione più recente. Non è verificato che tornare ad essa conservi tutto ciò che una versione più recente ha salvato: le impostazioni che solo una versione più recente conosce possono andare perse o essere ignorate.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': "La versione {0} è più vecchia del LibreELEC Hades sull'unità: una versione più vecchia non viene installata da un file messo a mano. Per tornare indietro, usa Impostazioni > LibreELEC > Aggiornamenti > Versioni disponibili in LibreELEC Hades, oppure scrivi l'immagine di quella versione («write»: cancella l'unità).",
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': "La versione {0} è già quella sull'unità: con Secure Boot, LibreELEC Hades installa da un file messo a mano solo una versione più recente. Non è stato copiato nulla.",
@@ -13503,6 +14534,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: ele inicia com o Secure Boot, com uma chave deste PC que é criada aqui e guardada só no armazenamento da unidade (é preciso o programa openssl).',
         '4K up to {0} Hz': '4K até {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Uma versão retirada pelo LibreELEC Hades: ela não é gravada',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'No firmware deste PC há uma solicitação aguardando a próxima inicialização, para aceitar a chave do Secure Boot de um LibreELEC Hades. Excluir essa solicitação? (sim/não)',
         'A sound bar or a receiver counts here when it is on.': 'Uma soundbar ou um receiver conta aqui quando está ligado.',
         'An update is the .tar file of a release.': 'Uma atualização é o arquivo .tar de uma versão.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Uma atualização foi interrompida: o Hades a conclui, ou volta à anterior, ao iniciar.',
@@ -13524,6 +14556,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copia o que o Hades salvou para uma pasta deste PC, também de um disco interno',
         'Copying...': 'Copiando...',
         'Delete the damaged list of this PC? (yes/no)': 'Excluir a lista danificada deste PC? (sim/não)',
+        'Deletes it and leaves its space free': 'Apaga-o e deixa livre o espaço dele',
+        'Deleting the Hades partitions...': 'Excluindo as partições do Hades...',
         'DEVICE': 'DISPOSITIVO',
         'Display': 'Tela',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Concluído: a unidade saiu da lista deste PC (relida); resta {0} unidade nela.', 'Concluído: a unidade saiu da lista deste PC (relida); restam {0} unidades nela.',),
@@ -13538,6 +14572,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Cada unidade mantém o LibreELEC Hades e tudo o que há nela: só a lista deste PC mudou. Para usar uma unidade para outra coisa, formate-a com as ferramentas deste sistema.',
         'entry “{0}” of the boot menu of the PC': 'entrada "{0}" do menu de inicialização do PC',
         'ERASE': 'APAGAR',
+        'Erasing the disk...': 'Apagando o disco...',
         'Every release of the list has been withdrawn.': 'Todas as versões da lista foram retiradas.',
         'Everything is in its place': 'Tudo está no lugar',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Tudo o que há nela será perdido. Digite o nome da unidade ({0}) para apagá-la e gravar a imagem:',
@@ -13567,6 +14602,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Ele instala {0} na próxima inicialização, sozinho: o {1} assinado é copiado ao lado do arquivo de atualização, e o sistema o verifica.',
         'It is a boot area of a memory chip.': 'É uma área de inicialização de um chip de memória.',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'É um disco interno do PC: tudo o que há nele será perdido; nenhum outro disco é tocado. Digite {0}, um espaço e os 4 últimos caracteres do número de série dele para apagá-lo e gravar a imagem:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': 'Voltou a ser uma unidade USB normal, com um volume exFAT vazio, que Windows, Mac, Linux e a maioria das TVs conseguem ler.',
         'It is not an image of a disk (its size).': 'Não é uma imagem de disco (o tamanho dela).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Não é uma imagem de disco com tabela de partições GPT, como as do LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Não é copiado: o LibreELEC Hades não instalaria uma versão que foi retirada.',
@@ -13581,8 +14617,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'A tabela de partições dele não pode ser lida.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Os setores dele têm {0} bytes: o LibreELEC Hades só inicia a partir de um disco com setores de 512 bytes.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Não é possível ler o número de série dele: um disco interno do PC só é gravado quando o número de série o distingue.',
+        'Its space is free: the disks program of this system can use it for a partition.': 'O espaço dele está livre: o programa de discos deste sistema pode usá-lo para uma partição.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'A partição do sistema é gravada de novo a partir da imagem. O que você colocou nessa partição por conta própria se perde.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'O LibreELEC Hades RETIROU esta versão ({0}): a política dele não permite mais instalá-la (provavelmente um problema de segurança). Use uma mais recente.',
         'LibreELEC Hades installer for Linux {0}': 'Instalador do LibreELEC Hades para Linux {0}',
+        'LibreELEC Hades is removed': 'O LibreELEC Hades foi removido',
+        'LibreELEC Hades is updated': 'O LibreELEC Hades está atualizado',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades nela: a versão não pode ser lida aqui',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades nela: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -13594,6 +14634,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'Nenhuma unidade pode ser usada. Conecte o pendrive USB ou o cartão de memória, aguarde alguns segundos e execute isto de novo.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': 'Nenhuma unidade com o LibreELEC Hades está conectada a este PC. Conecte a unidade com o LibreELEC Hades e tente de novo.',
         'No image was found here: give its path, or download one first ("download").': 'Nenhuma imagem foi encontrada aqui: informe o caminho dela ou baixe uma primeiro ("download").',
+        'No other disk of this PC is touched.': 'Nenhum outro disco deste PC é tocado.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Ainda não há uma política das chaves raiz publicada: são usadas as chaves escritas neste programa.',
         'No update file was found here: give its path, or download one first ("download").': 'Nenhum arquivo de atualização foi encontrado aqui: informe o caminho dele ou baixe um primeiro ("download").',
         'Not as it was written: {0}.': 'Não está como foi gravado: {0}.',
@@ -13610,10 +14651,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'Nesta entrada, a tela declara Dolby Vision versão {0} com baixa latência, como fazem os modos de jogo: ative-o nas configurações do Hades, ou saia desse modo da TV.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'Neste vídeo Intel, os filmes em HDR10 saem como Dolby Vision, ou como HDR10 se você ativar isso nas configurações.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Neste vídeo Intel, o HDR10 sai assim que você o ativa nas configurações do Hades.',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': 'Em {0}, com as suas configurações como estavam. Verificado relendo o que foi gravado.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Uma das duas cópias da tabela de partições desse disco não está inteira. Por segurança, nada foi excluído.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Aqui só foi possível ler uma parte do que esta tela declara: o Hades lê tudo quando inicia.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Só continue se souber de onde ele vem (uma compilação sua, por exemplo). Digite {0} para prosseguir:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Só para essa inicialização: na próxima vez que o PC ligar, ele inicia como sempre. Nada mais do PC é alterado.',
         'Only the keys written in this program are used.': 'São usadas apenas as chaves escritas neste programa.',
+        'Partition {0}: {1}, {2}': 'Partição {0}: {1}, {2}',
         'Partitions and start': 'Partições e inicialização',
         'Picture': 'Imagem',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} das chaves raiz: {1} chaves, piso {2}, versões retiradas: {3}.',
@@ -13647,6 +14691,7 @@ TEXTS = {
         'Sound': 'Som',
         'Space': 'Espaço',
         'Speed': 'Velocidade',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': 'Inicie o LibreELEC Hades a partir de uma unidade USB: o instalador dele o remove de um disco que ele divide com outro sistema.',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Inicie o PC por esse disco (o menu de inicialização do PC: F8, F11, F12 ou Esc, conforme o fabricante). A primeira inicialização deixa o armazenamento do tamanho do disco.',
         'Start with Secure Boot': 'Iniciar com Secure Boot',
         'Starting': 'Inicialização',
@@ -13663,11 +14708,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': 'O menu de inicialização do PC não tem no momento nenhuma entrada para a partição do LibreELEC Hades na unidade, e este programa só usa uma entrada assim (não cria nenhuma). Muitos PCs só listam uma unidade USB se ela estava conectada quando o PC iniciou, e uma atualização da BIOS pode limpar a lista: deixe a unidade conectada, reinicie o PC uma vez e tente de novo daqui. Nada foi alterado.',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': 'O menu de inicialização do PC tem a unidade com o LibreELEC Hades ({0}, entrada "{1}"), mas ela está desativada nas configurações do PC (a BIOS). Nada foi alterado: este programa não altera essas configurações.',
         'The boot menus name the storage of another drive.': 'Os menus de inicialização indicam o armazenamento de outra unidade.',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': 'Os menus de inicialização desta imagem não são os que este instalador conhece (as linhas da espera e das opções deles). Ela não pode ser usada para atualizar.',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': 'Os menus de inicialização desta imagem não são os que este instalador conhece ({0} entradas que ocultam os discos internos, eram esperadas 4). Ela não pode ser usada para instalar em um disco interno.',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': 'Os menus de inicialização desta imagem não são os que este instalador conhece ({0} entradas que nomeiam o armazenamento, eram esperadas 4). Ela não pode ser usada para atualizar.',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': 'Os menus de inicialização desta imagem não são os que este instalador conhece ({0} lugares que nomeiam a partição de inicialização, eram esperados 8 ou 12). Ela não pode ser usada para atualizar.',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'Não é possível ler as configurações de inicialização do PC. Nada foi alterado.',
         'The channel has no release to offer.': 'O canal não tem nenhuma versão para oferecer.',
         'The copy was not made: {0}': 'A cópia não foi feita: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'O diagnóstico está ativado: o LibreELEC Hades guarda o que encontra na pasta hades-diag, na parte da unidade chamada LIBREELEC, e não envia nada a lugar nenhum. Para desativá-lo, renomeie de novo o arquivo DIAG-ON.TXT para DIAG-OFF.TXT lá.',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': 'O disco mudou desde que você o escolheu. Nada foi gravado: escolha-o de novo.',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'O disco está vazio: formate-o com as ferramentas deste sistema antes de usá-lo para outra coisa.',
         'The download failed: {0}': 'O download falhou: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'A unidade mudou enquanto era preparada. Nada foi gravado: comece de novo.',
         'The drive could not be read': 'Não foi possível ler a unidade',
@@ -13680,9 +14730,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'O firmware deste PC não tem o certificado da Microsoft que os programas de inicialização do Linux usam ("Microsoft 3rd Party UEFI CA"), então o Hades não vai iniciar com o Secure Boot ativado. Na BIOS, procure "Allow Microsoft 3rd Party UEFI CA" ou algo parecido e ative.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Na primeira vez que o Hades inicia, aparece uma tela azul (é normal). Escolha "Enroll MOK", "Continue", "Yes", digite o código de 4 dígitos que este instalador mostra ao terminar e escolha "Reboot". Isso é feito uma vez; depois o Hades inicia sem perguntas.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Na primeira vez que o Hades inicia, aparece uma tela azul. Escolha "Enroll MOK", "Continue", "Yes", digite este código e escolha "Reboot". Isso só é pedido uma vez. Guarde o código até lá.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': 'O armazenamento do Hades nesse disco não pode ser lido (a partição que guarda as suas configurações não tem o formato esperado). Nada foi tocado.',
         'The heaviest films in 4K need {0} MB/s at most.': 'Os filmes em 4K mais pesados precisam de {0} MB/s no máximo.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Não foi possível mudar os identificadores da unidade, e eles ficam como estavam: não inicie este PC com as duas unidades conectadas.',
         'The image does not fit on the drive.': 'A imagem não cabe na unidade.',
+        'The image does not have the partition table of a Hades image.': 'A imagem não tem a tabela de partições de uma imagem do Hades.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'A imagem terminou após {0} bytes, não {1}: não está inteira.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'O arquivo de imagem mudou depois de ser verificado. Nada foi gravado: execute o comando de novo.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'O arquivo de imagem mudou enquanto era gravado. A unidade fica sem um sistema válido: grave a imagem de novo.',
@@ -13704,6 +14756,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Os drivers NVIDIA do Hades começam na GeForce GTX 750. Se o processador tiver vídeo próprio, conecte a TV à porta da placa-mãe.',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'As outras cópias deles lá (como SHA256SUMS (1)) também não são deste arquivo.',
         'The partition table, the boot menus and everything that starts Hades are in place.': 'A tabela de partições, os menus de inicialização e tudo o que inicia o Hades estão no lugar.',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': 'As partições desse disco que parecem ser do LibreELEC Hades não são reconhecidas como uma só instalação: os menus de inicialização dele não o iniciam com a partição seguinte. Por segurança, nada foi excluído.',
         'The PC did not restart. Nothing is left set: run this again when you want.': 'O PC não reiniciou. Nada ficou configurado: execute de novo quando quiser.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'O PC não aceitou. Nada foi alterado, e o PC não é reiniciado.',
         'The PC restarts and starts LibreELEC Hades from:': 'O PC reinicia e inicia o LibreELEC Hades a partir de:',
@@ -13722,8 +14775,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'O armazenamento deste Hades não foi desligado corretamente: inicie o Hades, desligue-o e atualize de novo. Nada foi alterado.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'O sistema ainda não mostra as partições do LibreELEC Hades nesta unidade: desconecte-a e conecte-a de novo.',
         'The system partition could not be read whole.': 'A partição do sistema não pôde ser lida por inteiro.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'A partição de sistema desse disco tem {0} e a desta imagem tem {1}: ele não pode ser atualizado, precisa ser instalado do zero. Nada foi tocado.',
         'The two copies of its table of files are not the same.': 'As duas cópias da tabela de arquivos dela não são iguais.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Não foi possível copiar a atualização para a unidade: {0}. Nada dela ficou na unidade.',
+        'The whole disk is erased, with these partitions:': 'O disco inteiro é apagado, com estas partições:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Há um SHA256SUMS.sig ao lado deste arquivo, mas não há SHA256SUMS.',
         'There is no drive {0}.': 'Não existe a unidade {0}.',
         'There is no file {0}.': 'Não existe o arquivo {0}.',
@@ -13733,7 +14788,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': 'Não há espaço suficiente na partição de sistema da imagem para o Secure Boot.',
         'There is nothing saved': 'Não há nada salvo',
         'There is nothing to repair.': 'Não há nada para reparar.',
+        'There was no room for its oldest starts, which are lost: {0}.': 'Não havia espaço para as inicializações mais antigas dele, que foram perdidas: {0}.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Estas outras atualizações estão na pasta de atualizações dele, e o sistema instalaria uma delas no lugar desta: {0}. Digite {1} para removê-las:',
+        'These partitions are deleted:': 'Estas partições são excluídas:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'Não foi possível lê-los daqui. O Hades os verifica quando inicia, e daqui eles não são tocados.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Eles saem como são assim que você permite o passthrough nas configurações de áudio do Hades.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Esta tela declara Dolby Vision versão {0}, com seu primeiro sinal: ative-o nas configurações do Hades.',
@@ -13742,6 +14799,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'Esta tela aceita Dolby Vision, e o Hades o envia por HDMI: conecte-a a uma porta HDMI deste PC.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Esta unidade será APAGADA, inteira, e ficará só para o LibreELEC Hades:',
         'This graphics card can send {0} to your TV.': 'Esta placa de vídeo pode enviar {0} para a sua TV.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'Este Hades guarda a sua chave: o GRUB e o kernel foram assinados de novo com ela, e o PC já a aceita.',
         'This image cannot start with Secure Boot.': 'Esta imagem não pode iniciar com o Secure Boot.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Esta imagem não pode iniciar com o Secure Boot: ela não traz os programas de que o Secure Boot precisa (shimx64.efi e mmx64.efi, na pasta /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Esta imagem não pode iniciar com o Secure Boot: ela já tem {0}, então já foi preparada antes para iniciar com o Secure Boot. Use a imagem como ela foi baixada.',
@@ -13765,6 +14823,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'Este sistema funciona em uma máquina virtual: isto é o que a máquina tem, não um PC e sua TV.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Esta atualização dá um novo identificador a {0}. Suas configurações e seus complementos ficam.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Com um adaptador, o Hades tem um teste nas configurações que mostra se ele chega.',
+        'To continue, type {0}:': 'Para continuar, digite {0}:',
         'To repair it: {0}': 'Para repará-la: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Ligue a TV e olhe de novo: isto é lido dela. O Hades também lê isso sozinho ao iniciar.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Duas unidades conectadas são cópias uma da outra: {0} e {1}. O PC pode confundi-las ao iniciar.',
@@ -13776,9 +14835,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Atualizar a partir do Hades precisa de cerca de {0} livres; a partir deste programa, nada.',
         'Use {0}? (yes/no)': 'Usar {0}? (sim/não)',
         'VERSION': 'VERSÃO',
+        'What else is on that disk stays as it is.': 'O resto desse disco fica como está.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'O que o GitHub entregou NÃO está assinado pelo LibreELEC Hades, e nada é baixado: {0}',
         'What it took out': 'O que ele retirou',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'O que ele grava no firmware deste PC, uma vez, ao terminar: uma solicitação de cerca de 1 KB para o programa de inicialização do Hades (shim) oferecer essa chave na próxima inicialização do Hades, e a entrada desta unidade na lista das unidades do Hades que este PC inicia (HadesDrives), para que ele reconheça a unidade na primeira inicialização. Nada mais: ele não altera as listas do Secure Boot do PC (db, KEK, PK, dbx), a ordem de inicialização nem a inicialização de outro sistema, e nada dele continua em execução.',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'O que o diagnóstico dele tinha salvo (a pasta hades-diag) não pôde ser mantido e foi perdido.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('O que o diagnóstico dele tinha salvo (a pasta hades-diag, {0} arquivo) está na nova partição de sistema, verificado arquivo por arquivo.', 'O que o diagnóstico dele tinha salvo (a pasta hades-diag, {0} arquivos) está na nova partição de sistema, verificado arquivo por arquivo.',),
         'What stays, because it tells one PC from another': 'O que fica, porque distingue um PC de outro',
         'What this graphics card sends is seen when Hades starts.': 'O que esta placa de vídeo envia se vê quando o Hades inicia.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'O que foi relido NÃO confere com a imagem: a unidade pode estar falhando. Não a use; grave-a de novo ou use outra unidade.',
@@ -13791,7 +14853,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Com o diagnóstico ativado, inicie o PC com o Hades, espere cinco minutos, desligue-o pelo menu dele e volte aqui.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Com o diagnóstico ativado: o arquivo DIAG-ON.TXT e a linha do kernel do diagnóstico como a imagem a tem ({0} e {1} lugares, eram esperados 8 de cada): o sistema a ativa a partir da inicialização seguinte à primeira.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Com o diagnóstico ativado: o arquivo DIAG-ON.TXT e a linha do kernel do diagnóstico nas 8 entradas dela (initcall_debug=1 log_buf_len=1M), desde a primeiríssima inicialização.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'Com elas vai embora tudo o que o LibreELEC Hades salvou: as configurações e os complementos.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Grava uma imagem em uma unidade USB, em um cartão de memória ou em um disco interno do PC que este sistema não usa (apagando-o por inteiro); --diagnostics: com o diagnóstico ativado.',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'Grava de novo o sistema de uma unidade do LibreELEC Hades a partir de uma imagem, para repará-la ou atualizá-la. As configurações ficam.',
         'Writing failed. The drive is left without a valid system.': 'Falha na gravação. A unidade ficou sem um sistema válido.',
         'Writing. Do not unplug the drive until this says it is done.': 'Gravando. Não desconecte a unidade até isto dizer que terminou.',
         'Writing: {0}% ({1} / {2})': 'Gravação: {0}% ({1} / {2})',
@@ -13801,6 +14865,8 @@ TEXTS = {
         'Your settings and add-ons': 'Suas configurações e seus add-ons',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'Suas configurações e add-ons são mantidos. Digite {0} para copiar a atualização para a unidade:',
         'Your settings and your add-ons stay as they are': 'Suas configurações e seus add-ons ficam como estão',
+        'Your settings are as they were: repair the drive again.': 'Suas configurações estão como estavam: repare a unidade de novo.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': 'Suas configurações, seus add-ons e tudo o que você salvou no Hades não são tocados. Nenhum outro disco é tocado.',
         'Your TV': 'Sua TV',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': 'A versão {0} não pode ser instalada sobre o LibreELEC Hades da unidade (ela é antiga demais para isso): grave a imagem dela em vez disso ("write": apaga a unidade).',
@@ -13813,6 +14879,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0} não pode ser atualizado. {1}',
         '{0} cannot be written. {1}': '{0} não pode ser gravado. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '{0} não pôde ser desmontado: {1}. Desmonte-o antes de desconectar a unidade.',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('{0} arquivo ou pasta não pôde ser lido na partição antiga e foi perdido.', '{0} arquivos ou pastas não puderam ser lidos na partição antiga e foram perdidos.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('{0} arquivo ou pasta não pôde ser lido.', '{0} arquivos ou pastas não puderam ser lidos.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} arquivo, conferido com o da unidade', '{0} arquivos, conferidos um a um com os da unidade',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} pasta fica na unidade: o Hades ainda não tirou dela os nomes e os endereços. Inicie-o uma vez, e ele faz isso.', '{0} pastas ficam na unidade: o Hades ainda não tirou delas os nomes e os endereços. Inicie-o uma vez, e ele faz isso.',),
@@ -13827,6 +14894,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} não é uma pasta.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} não é um nome de arquivo de atualização (letras, dígitos, ".", "_" e "-", terminando em .tar).',
         '{0} is not one of the releases offered.': '{0} não é uma das versões oferecidas.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} não é a versão mais recente ({1}). Voltar em uma unidade que tem uma mais nova pode fazer perder configurações que só a mais nova conhece.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} não é a versão mais recente. Não está verificado que voltar a ela mantenha tudo o que uma versão mais nova salvou: configurações que só uma versão mais nova conhece podem ser perdidas ou ignoradas.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': 'A versão {0} é mais antiga que o LibreELEC Hades da unidade: uma versão mais antiga não é instalada a partir de um arquivo colocado à mão. Para voltar, use Ajustes > LibreELEC > Atualizações > Versões Disponíveis no LibreELEC Hades, ou grave a imagem dessa versão ("write": apaga a unidade).',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': 'A versão {0} já é a que está na unidade: com Secure Boot, o LibreELEC Hades só instala a partir de um arquivo colocado à mão uma versão mais nova. Nada foi copiado.',
@@ -13855,6 +14923,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: arranca com o Secure Boot, com uma chave deste PC que é criada aqui e guardada só no armazenamento da unidade (é preciso o programa openssl).',
         '4K up to {0} Hz': '4K até {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Uma versão retirada pelo LibreELEC Hades: não é gravada',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'No firmware deste PC está um pedido à espera do próximo arranque, para aceitar a chave do Secure Boot de um LibreELEC Hades. Eliminar esse pedido? (sim/não)',
         'A sound bar or a receiver counts here when it is on.': 'Uma barra de som ou um recetor conta aqui quando está ligado.',
         'An update is the .tar file of a release.': 'Uma atualização é o ficheiro .tar de uma versão.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Uma atualização ficou a meio: o Hades conclui-a, ou volta à anterior, ao arrancar.',
@@ -13876,6 +14945,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copia o que o Hades guardou para uma pasta deste PC, também de um disco interno',
         'Copying...': 'A copiar...',
         'Delete the damaged list of this PC? (yes/no)': 'Eliminar a lista danificada deste PC? (sim/não)',
+        'Deletes it and leaves its space free': 'Apaga-o e deixa livre o espaço dele',
+        'Deleting the Hades partitions...': 'A eliminar as partições do Hades...',
         'DEVICE': 'DISPOSITIVO',
         'Display': 'Ecrã',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Concluído: a unidade saiu da lista deste PC (relida); fica {0} unidade nela.', 'Concluído: a unidade saiu da lista deste PC (relida); ficam {0} unidades nela.',),
@@ -13890,6 +14961,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Cada unidade mantém o LibreELEC Hades e tudo o que contém: só mudou a lista deste PC. Para usar uma unidade para outra coisa, formate-a com as ferramentas deste sistema.',
         'entry “{0}” of the boot menu of the PC': 'entrada "{0}" do menu de arranque do PC',
         'ERASE': 'APAGAR',
+        'Erasing the disk...': 'A apagar o disco...',
         'Every release of the list has been withdrawn.': 'Todas as versões da lista foram retiradas.',
         'Everything is in its place': 'Está tudo no sítio',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Tudo o que ela contém será perdido. Escreva o nome da unidade ({0}) para a apagar e gravar a imagem:',
@@ -13919,6 +14991,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Instala {0} no próximo arranque, sozinho: o {1} assinado é copiado para junto do ficheiro de atualização, e o sistema verifica-o.',
         'It is a boot area of a memory chip.': 'É uma área de arranque de um chip de memória.',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'É um disco interno do PC: tudo o que ele contém será perdido; nenhum outro disco é tocado. Escreva {0}, um espaço e os 4 últimos caracteres do respetivo número de série para o apagar e gravar a imagem:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': 'Voltou a ser uma unidade USB normal, com um volume exFAT vazio, que o Windows, o Mac, o Linux e a maioria das TV conseguem ler.',
         'It is not an image of a disk (its size).': 'Não é uma imagem de disco (o tamanho).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Não é uma imagem de disco com tabela de partições GPT, como as do LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Não é copiado: o LibreELEC Hades não instalaria uma versão que foi retirada.',
@@ -13933,8 +15006,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'A sua tabela de partições não pode ser lida.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Os setores dele têm {0} bytes: o LibreELEC Hades só arranca a partir de um disco com setores de 512 bytes.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Não é possível ler o respetivo número de série: um disco interno do PC só é gravado quando o número de série o distingue.',
+        'Its space is free: the disks program of this system can use it for a partition.': 'O espaço dele está livre: o programa de discos deste sistema pode usá-lo para uma partição.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'A partição do sistema é escrita de novo a partir da imagem. O que colocou nessa partição por sua conta perde-se.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'O LibreELEC Hades RETIROU esta versão ({0}): a sua política já não permite instalá-la (provavelmente um problema de segurança). Use uma mais recente.',
         'LibreELEC Hades installer for Linux {0}': 'Instalador do LibreELEC Hades para Linux {0}',
+        'LibreELEC Hades is removed': 'O LibreELEC Hades foi removido',
+        'LibreELEC Hades is updated': 'O LibreELEC Hades está atualizado',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades nela: a versão não pode ser lida aqui',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades nela: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -13946,6 +15023,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'Nenhuma unidade pode ser usada. Ligue a pen USB ou o cartão de memória, aguarde alguns segundos e execute isto de novo.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': 'Nenhuma unidade com o LibreELEC Hades está ligada a este PC. Ligue a unidade com o LibreELEC Hades e tente de novo.',
         'No image was found here: give its path, or download one first ("download").': 'Não foi encontrada aqui nenhuma imagem: indique o caminho dela ou transfira uma primeiro ("download").',
+        'No other disk of this PC is touched.': 'Nenhum outro disco deste PC é tocado.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Ainda não há nenhuma política das chaves de raiz publicada: são usadas as chaves escritas neste programa.',
         'No update file was found here: give its path, or download one first ("download").': 'Não foi encontrado aqui nenhum ficheiro de atualização: indique o caminho dele ou transfira um primeiro ("download").',
         'Not as it was written: {0}.': 'Não está como foi escrito: {0}.',
@@ -13962,10 +15040,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'Nesta entrada, o ecrã declara Dolby Vision versão {0} com baixa latência, como fazem os modos de jogo: ative-o nas definições do Hades, ou saia desse modo da TV.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'Nestes gráficos Intel, os filmes em HDR10 saem como Dolby Vision, ou como HDR10 se o ativar nas definições.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Nestes gráficos Intel, o HDR10 sai assim que o ativar nas definições do Hades.',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': 'Em {0}, com as suas definições como estavam. Verificado a reler o que foi gravado.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Uma das duas cópias da tabela de partições desse disco não está inteira. Por segurança, não foi eliminado nada.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Aqui só foi possível ler uma parte do que este ecrã declara: o Hades lê tudo quando arranca.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Só continue se souber de onde vem (uma compilação sua, por exemplo). Escreva {0} para prosseguir:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Apenas para esse arranque: da próxima vez que o PC arrancar, arranca como sempre. Nada mais do PC é alterado.',
         'Only the keys written in this program are used.': 'São usadas apenas as chaves escritas neste programa.',
+        'Partition {0}: {1}, {2}': 'Partição {0}: {1}, {2}',
         'Partitions and start': 'Partições e arranque',
         'Picture': 'Imagem',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} das chaves de raiz: {1} chaves, mínimo {2}, versões retiradas: {3}.',
@@ -13999,6 +15080,7 @@ TEXTS = {
         'Sound': 'Som',
         'Space': 'Espaço',
         'Speed': 'Velocidade',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': 'Arranque o LibreELEC Hades a partir de uma unidade USB: o instalador dele remove-o de um disco que partilha com outro sistema.',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Arranque o PC a partir desse disco (o menu de arranque do PC: F8, F11, F12 ou Esc, consoante o fabricante). O primeiro arranque dá ao armazenamento o tamanho do disco.',
         'Start with Secure Boot': 'Arrancar com Secure Boot',
         'Starting': 'Arranque',
@@ -14015,11 +15097,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': 'Neste momento, o menu de arranque do PC não tem nenhuma entrada para a partição do LibreELEC Hades na unidade, e este programa só usa uma entrada desse tipo (não cria nenhuma). Muitos PCs só listam uma unidade USB se estava ligada quando o PC arrancou, e uma atualização da BIOS pode limpar a lista: deixe a unidade ligada, reinicie o PC uma vez e tente de novo a partir daqui. Não foi alterado nada.',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': 'O menu de arranque do PC tem a unidade com o LibreELEC Hades ({0}, entrada "{1}"), mas está desativada nas definições do PC (a BIOS). Não foi alterado nada: este programa não altera essas definições.',
         'The boot menus name the storage of another drive.': 'Os menus de arranque indicam o armazenamento de outra unidade.',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': 'Os menus de arranque desta imagem não são os que este instalador conhece (as linhas da espera e das opções deles). Não pode ser usada para atualizar.',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': 'Os menus de arranque desta imagem não são os que este instalador conhece ({0} entradas que ocultam os discos internos, eram esperadas 4). Não pode ser usada para instalar num disco interno.',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': 'Os menus de arranque desta imagem não são os que este instalador conhece ({0} entradas que indicam o armazenamento, eram esperadas 4). Não pode ser usada para atualizar.',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': 'Os menus de arranque desta imagem não são os que este instalador conhece ({0} sítios que indicam a partição de arranque, eram esperados 8 ou 12). Não pode ser usada para atualizar.',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'Não é possível ler as definições de arranque do PC. Não foi alterado nada.',
         'The channel has no release to offer.': 'O canal não tem nenhuma versão para oferecer.',
         'The copy was not made: {0}': 'A cópia não foi feita: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Os diagnósticos estão ativados: o LibreELEC Hades guarda o que encontra na pasta hades-diag, na parte da unidade chamada LIBREELEC, e não envia nada para lado nenhum. Para os desativar, volte a dar ao ficheiro DIAG-ON.TXT o nome DIAG-OFF.TXT, lá.',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': 'O disco mudou desde que o escolheu. Não foi gravado nada: escolha-o de novo.',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'O disco está vazio: formate-o com as ferramentas deste sistema antes de o usar para outra coisa.',
         'The download failed: {0}': 'A transferência falhou: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'A unidade mudou enquanto era preparada. Não foi gravado nada: comece de novo.',
         'The drive could not be read': 'Não foi possível ler a unidade',
@@ -14032,9 +15119,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'O firmware deste PC não tem o certificado da Microsoft que os programas de arranque do Linux usam ("Microsoft 3rd Party UEFI CA"), pelo que o Hades não arranca com o Secure Boot ativado. Na BIOS, procure "Allow Microsoft 3rd Party UEFI CA" ou algo semelhante e ative-o.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Na primeira vez que o Hades arranca, aparece um ecrã azul (é normal). Escolha "Enroll MOK", "Continue", "Yes", escreva o código de 4 dígitos que este instalador mostra quando acabar e escolha "Reboot". Faz-se uma vez; depois disso o Hades arranca sem perguntas.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Na primeira vez que o Hades arranca, aparece um ecrã azul. Escolha "Enroll MOK", "Continue", "Yes", escreva este código e escolha "Reboot". Só é pedido uma vez. Guarde o código até lá.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': 'O armazenamento do Hades nesse disco não pode ser lido (a partição que guarda as suas definições não tem o formato esperado). Não foi tocado em nada.',
         'The heaviest films in 4K need {0} MB/s at most.': 'Os filmes em 4K mais pesados precisam de {0} MB/s no máximo.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Não foi possível mudar os identificadores da unidade, que ficam como estavam: não arranque este PC com as duas unidades ligadas.',
         'The image does not fit on the drive.': 'A imagem não cabe na unidade.',
+        'The image does not have the partition table of a Hades image.': 'A imagem não tem a tabela de partições de uma imagem do Hades.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'A imagem terminou após {0} bytes, e não {1}: não está inteira.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'O ficheiro de imagem mudou depois de ser verificado. Não foi gravado nada: execute o comando de novo.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'O ficheiro de imagem mudou enquanto era gravado. A unidade fica sem um sistema válido: grave a imagem de novo.',
@@ -14056,6 +15145,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Os controladores NVIDIA do Hades começam na GeForce GTX 750. Se o processador tiver gráficos próprios, ligue a TV à porta da placa-mãe.',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'As outras cópias deles aí (como SHA256SUMS (1)) também não são deste ficheiro.',
         'The partition table, the boot menus and everything that starts Hades are in place.': 'A tabela de partições, os menus de arranque e tudo o que arranca o Hades estão no sítio.',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': 'As partições desse disco que parecem ser do LibreELEC Hades não são reconhecidas como uma só instalação: os menus de arranque dele não o iniciam com a partição seguinte. Por segurança, não foi eliminado nada.',
         'The PC did not restart. Nothing is left set: run this again when you want.': 'O PC não reiniciou. Não ficou nada configurado: execute de novo quando quiser.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'O PC não o aceitou. Não foi alterado nada, e o PC não é reiniciado.',
         'The PC restarts and starts LibreELEC Hades from:': 'O PC reinicia e arranca o LibreELEC Hades a partir de:',
@@ -14074,8 +15164,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'O armazenamento deste Hades não foi encerrado corretamente: inicie o Hades, desligue-o e atualize de novo. Não foi alterado nada.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'O sistema ainda não mostra as partições do LibreELEC Hades nesta unidade: retire-a e ligue-a de novo.',
         'The system partition could not be read whole.': 'Não foi possível ler a partição do sistema por inteiro.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'A partição de sistema desse disco tem {0} e a desta imagem tem {1}: não pode ser atualizado, tem de ser instalado de raiz. Não foi tocado em nada.',
         'The two copies of its table of files are not the same.': 'As duas cópias da tabela de ficheiros dela não são iguais.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Não foi possível copiar a atualização para a unidade: {0}. Não ficou nada dela.',
+        'The whole disk is erased, with these partitions:': 'O disco inteiro é apagado, com estas partições:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Junto deste ficheiro há um SHA256SUMS.sig, mas não há SHA256SUMS.',
         'There is no drive {0}.': 'Não existe a unidade {0}.',
         'There is no file {0}.': 'Não existe o ficheiro {0}.',
@@ -14085,7 +15177,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': 'Não há espaço suficiente na partição de sistema da imagem para o Secure Boot.',
         'There is nothing saved': 'Não há nada guardado',
         'There is nothing to repair.': 'Não há nada para reparar.',
+        'There was no room for its oldest starts, which are lost: {0}.': 'Não havia espaço para os arranques mais antigos dele, que se perderam: {0}.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Estas outras atualizações estão na pasta de atualizações dele, e o sistema instalaria uma delas em vez desta: {0}. Escreva {1} para as remover:',
+        'These partitions are deleted:': 'São eliminadas estas partições:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'Não foi possível lê-los daqui. O Hades verifica-os quando arranca, e daqui não são tocados.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Saem tal como são assim que permitir o passthrough nas definições de áudio do Hades.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Este ecrã declara Dolby Vision versão {0}, com o seu primeiro sinal: ative-o nas definições do Hades.',
@@ -14094,6 +15188,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'Este ecrã aceita Dolby Vision, e o Hades envia-o por HDMI: ligue-o a uma porta HDMI deste PC.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Esta unidade vai ser APAGADA, por inteiro, e ficará só para o LibreELEC Hades:',
         'This graphics card can send {0} to your TV.': 'Esta placa gráfica pode enviar {0} para a sua TV.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'Este Hades guarda a sua chave: o GRUB e o kernel foram assinados de novo com ela, e o PC já a aceita.',
         'This image cannot start with Secure Boot.': 'Esta imagem não pode arrancar com o Secure Boot.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Esta imagem não pode arrancar com o Secure Boot: não traz os programas de que o Secure Boot precisa (shimx64.efi e mmx64.efi, na pasta /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Esta imagem não pode arrancar com o Secure Boot: já tem {0}, por isso já foi preparada antes para arrancar com o Secure Boot. Use a imagem tal como foi transferida.',
@@ -14117,6 +15212,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'Este sistema corre numa máquina virtual: isto é o que a máquina tem, não um PC e a sua TV.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Esta atualização dá um novo identificador a {0}. As suas definições e os seus extras ficam.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Com um adaptador, o Hades tem um teste nas definições que mostra se chega.',
+        'To continue, type {0}:': 'Para continuar, escreva {0}:',
         'To repair it: {0}': 'Para a reparar: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Ligue a TV e veja de novo: isto é lido dela. O Hades também o lê sozinho ao arrancar.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Duas unidades ligadas são cópias uma da outra: {0} e {1}. O PC pode confundi-las ao arrancar.',
@@ -14128,9 +15224,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Atualizar a partir do Hades precisa de cerca de {0} livres; a partir deste programa, nada.',
         'Use {0}? (yes/no)': 'Usar {0}? (sim/não)',
         'VERSION': 'VERSÃO',
+        'What else is on that disk stays as it is.': 'O resto desse disco fica como está.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'O que o GitHub devolveu NÃO está assinado pelo LibreELEC Hades, e não é transferido nada: {0}',
         'What it took out': 'O que retirou',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'O que escreve no firmware deste PC, uma vez, quando acaba: um pedido de cerca de 1 KB para o programa de arranque do Hades (shim) oferecer essa chave no próximo arranque do Hades, e a entrada desta unidade na lista das unidades do Hades que este PC arranca (HadesDrives), para que reconheça a unidade no primeiro arranque. Nada mais: não altera as listas do Secure Boot do PC (db, KEK, PK, dbx), a ordem de arranque nem o arranque de outro sistema, e nada dele fica em execução.',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'O que os diagnósticos dele tinham guardado (a pasta hades-diag) não pôde ser mantido e perdeu-se.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('O que os diagnósticos dele tinham guardado (a pasta hades-diag, {0} ficheiro) está na nova partição de sistema, verificado ficheiro a ficheiro.', 'O que os diagnósticos dele tinham guardado (a pasta hades-diag, {0} ficheiros) está na nova partição de sistema, verificado ficheiro a ficheiro.',),
         'What stays, because it tells one PC from another': 'O que fica, porque distingue um PC de outro',
         'What this graphics card sends is seen when Hades starts.': 'O que esta placa gráfica envia vê-se quando o Hades arranca.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'O que foi relido NÃO corresponde à imagem: a unidade pode estar a falhar. Não a use; grave-a de novo ou use outra unidade.',
@@ -14143,7 +15242,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Com os diagnósticos ativados, arranque o PC com o Hades, espere cinco minutos, desligue-o pelo menu dele e volte aqui.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Com os diagnósticos ativados: o ficheiro DIAG-ON.TXT e a linha do kernel dos diagnósticos tal como a imagem a tem ({0} e {1} sítios, eram esperados 8 de cada): o sistema ativa-a a partir do arranque seguinte ao primeiro.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Com os diagnósticos ativados: o ficheiro DIAG-ON.TXT e a linha do kernel dos diagnósticos nas 8 entradas dela (initcall_debug=1 log_buf_len=1M), desde o primeiríssimo arranque.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'Com elas vai-se tudo o que o LibreELEC Hades guardou: as definições e os suplementos.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Grava uma imagem numa unidade USB, num cartão de memória ou num disco interno do PC que este sistema não usa (apagando-o por inteiro); --diagnostics: com os diagnósticos ativados.',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'Escreve de novo o sistema de uma unidade do LibreELEC Hades a partir de uma imagem, para a reparar ou atualizar. As definições ficam.',
         'Writing failed. The drive is left without a valid system.': 'A gravação falhou. A unidade ficou sem um sistema válido.',
         'Writing. Do not unplug the drive until this says it is done.': 'A gravar. Não retire a unidade até isto dizer que terminou.',
         'Writing: {0}% ({1} / {2})': 'Gravação: {0}% ({1} / {2})',
@@ -14153,6 +15254,8 @@ TEXTS = {
         'Your settings and add-ons': 'As suas definições e add-ons',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'As suas definições e add-ons são mantidos. Escreva {0} para copiar a atualização para a unidade:',
         'Your settings and your add-ons stay as they are': 'As suas definições e os seus add-ons ficam como estão',
+        'Your settings are as they were: repair the drive again.': 'As suas definições estão como estavam: repare a unidade de novo.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': 'As suas definições, os seus add-ons e tudo o que guardou no Hades não são tocados. Nenhum outro disco é tocado.',
         'Your TV': 'A sua TV',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': 'A versão {0} não pode ser instalada sobre o LibreELEC Hades da unidade (é demasiado antiga para isso): grave antes a imagem dela ("write": apaga a unidade).',
@@ -14165,6 +15268,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0} não pode ser atualizado. {1}',
         '{0} cannot be written. {1}': '{0} não pode ser gravado. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '{0} não pôde ser desmontado: {1}. Desmonte-o antes de retirar a unidade.',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('{0} ficheiro ou pasta não pôde ser lido na partição antiga e perdeu-se.', '{0} ficheiros ou pastas não puderam ser lidos na partição antiga e perderam-se.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('Não foi possível ler {0} ficheiro ou pasta.', 'Não foi possível ler {0} ficheiros ou pastas.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} ficheiro, comparado com o da unidade', '{0} ficheiros, comparados um a um com os da unidade',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} pasta fica na unidade: o Hades ainda não lhe tirou os nomes e os endereços. Arranque-o uma vez, e ele fá-lo.', '{0} pastas ficam na unidade: o Hades ainda não lhes tirou os nomes e os endereços. Arranque-o uma vez, e ele fá-lo.',),
@@ -14179,6 +15283,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} não é uma pasta.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} não é um nome de ficheiro de atualização (letras, dígitos, ".", "_" e "-", terminando em .tar).',
         '{0} is not one of the releases offered.': '{0} não é uma das versões oferecidas.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} não é a versão mais recente ({1}). Voltar atrás numa unidade que tem uma mais nova pode fazer perder definições que só a mais nova conhece.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} não é a versão mais recente. Não está verificado que voltar a ela mantenha tudo o que uma versão mais nova guardou: as definições que só uma versão mais nova conhece podem perder-se ou ser ignoradas.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': 'A versão {0} é mais antiga do que o LibreELEC Hades da unidade: uma versão mais antiga não é instalada a partir de um ficheiro colocado à mão. Para voltar atrás, use Definições > LibreELEC > Atualizações > Versões Disponíveis no LibreELEC Hades, ou grave a imagem dessa versão ("write": apaga a unidade).',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': 'A versão {0} já é a que está na unidade: com Secure Boot, o LibreELEC Hades só instala a partir de um ficheiro colocado à mão uma versão mais recente. Não foi copiado nada.',
@@ -14207,6 +15312,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: het start met Secure Boot, met een sleutel van deze pc die hier wordt gemaakt en alleen in de opslag van het station wordt bewaard (hiervoor is het programma openssl nodig).',
         '4K up to {0} Hz': '4K tot {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Een release die LibreELEC Hades heeft ingetrokken: wordt niet geschreven',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'In de firmware van deze pc wacht een verzoek om bij de volgende start de Secure Boot-sleutel van een LibreELEC Hades te accepteren. Dat verzoek verwijderen? (ja/nee)',
         'A sound bar or a receiver counts here when it is on.': 'Een soundbar of een receiver telt hier mee wanneer die aanstaat.',
         'An update is the .tar file of a release.': 'Een update is het .tar-bestand van een release.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Een update is afgebroken: Hades maakt die af, of gaat terug naar de vorige, wanneer het start.',
@@ -14228,6 +15334,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Kopieert wat Hades heeft opgeslagen naar een map op deze pc, ook vanaf een interne schijf',
         'Copying...': 'Kopiëren...',
         'Delete the damaged list of this PC? (yes/no)': 'De beschadigde lijst van deze pc verwijderen? (ja/nee)',
+        'Deletes it and leaves its space free': 'Wist het en laat de ruimte vrij',
+        'Deleting the Hades partitions...': 'De Hades-partities verwijderen...',
         'DEVICE': 'APPARAAT',
         'Display': 'Scherm',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Klaar: het station staat niet meer in de lijst van deze pc (teruggelezen); er blijft {0} station in staan.', 'Klaar: het station staat niet meer in de lijst van deze pc (teruggelezen); er blijven {0} stations in staan.',),
@@ -14242,6 +15350,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Elk station behoudt LibreELEC Hades en alles wat erop staat: alleen de lijst van deze pc is gewijzigd. Om een station voor iets anders te gebruiken, formatteert u het met de hulpmiddelen van dit systeem.',
         'entry “{0}” of the boot menu of the PC': 'item “{0}” van het opstartmenu van de pc',
         'ERASE': 'WISSEN',
+        'Erasing the disk...': 'De schijf wordt gewist...',
         'Every release of the list has been withdrawn.': 'Elke release van de lijst is ingetrokken.',
         'Everything is in its place': 'Alles staat op zijn plaats',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Alles erop gaat verloren. Typ de naam van het station ({0}) om het te wissen en het image te schrijven:',
@@ -14271,6 +15380,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Het installeert {0} bij de volgende start, vanzelf: de ondertekende {1} wordt naast het updatebestand gekopieerd, en het systeem controleert die.',
         'It is a boot area of a memory chip.': 'Het is een opstartgebied van een geheugenchip.',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'Het is een schijf in de pc: alles erop gaat verloren; geen enkele andere schijf wordt aangeraakt. Typ {0}, een spatie en de laatste 4 tekens van het serienummer om de schijf te wissen en het image te schrijven:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': "Het is weer een gewoon USB-station met één leeg exFAT-volume, dat Windows, Mac, Linux en de meeste tv's kunnen lezen.",
         'It is not an image of a disk (its size).': 'Het is geen image van een schijf (de grootte).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Het is geen image van een schijf met een GPT-partitietabel, zoals die van LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Het wordt niet gekopieerd: LibreELEC Hades zou een ingetrokken release niet installeren.',
@@ -14285,8 +15395,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'De partitietabel ervan kan niet worden gelezen.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'De sectoren ervan zijn {0} bytes groot: LibreELEC Hades start alleen vanaf een schijf met sectoren van 512 bytes.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Het serienummer is niet te lezen: een schijf in de pc wordt alleen beschreven als het serienummer hem onderscheidt.',
+        'Its space is free: the disks program of this system can use it for a partition.': 'De ruimte is vrij: het schijfprogramma van dit systeem kan er een partitie van maken.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'De systeempartitie wordt opnieuw geschreven vanaf het image. Wat u zelf in die partitie hebt gezet, gaat verloren.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades heeft deze release ({0}) INGETROKKEN: volgens het beleid mag ze niet meer worden geïnstalleerd (hoogstwaarschijnlijk een beveiligingsprobleem). Gebruik een nieuwere.',
         'LibreELEC Hades installer for Linux {0}': 'LibreELEC Hades-installatieprogramma voor Linux {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades is verwijderd',
+        'LibreELEC Hades is updated': 'LibreELEC Hades is bijgewerkt',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades erop: de versie kan hier niet worden gelezen',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades erop: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -14298,6 +15412,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'Er kan geen station worden gebruikt. Sluit het USB-station of de geheugenkaart aan, wacht een paar seconden en voer dit opnieuw uit.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': 'Er is geen station met LibreELEC Hades op deze pc aangesloten. Sluit het station met LibreELEC Hades aan en probeer het opnieuw.',
         'No image was found here: give its path, or download one first ("download").': 'Hier is geen image gevonden: geef het pad op, of download er eerst een ("download").',
+        'No other disk of this PC is touched.': 'Geen enkele andere schijf van deze pc wordt aangeraakt.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Er is nog geen beleid voor de rootsleutels gepubliceerd: de sleutels die in dit programma staan worden gebruikt.',
         'No update file was found here: give its path, or download one first ("download").': 'Hier is geen updatebestand gevonden: geef het pad op, of download er eerst een ("download").',
         'Not as it was written: {0}.': 'Niet zoals het is geschreven: {0}.',
@@ -14314,10 +15429,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'Op deze ingang geeft het scherm Dolby Vision versie {0} met lage latentie op, zoals spelmodi doen: zet het aan in de instellingen van Hades, of verlaat die modus van de tv.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'Met deze Intel-graphics gaan films in HDR10 naar buiten als Dolby Vision, of als HDR10 als u dat aanzet in de instellingen.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Met deze Intel-graphics gaat HDR10 naar buiten zodra u het aanzet in de instellingen van Hades.',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': 'Op {0}, met uw instellingen zoals ze waren. Gecontroleerd door het geschrevene terug te lezen.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Een van de twee kopieën van de partitietabel van die schijf is niet heel. Voor de veiligheid is er niets verwijderd.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Hier kon maar een deel worden gelezen van wat dit scherm opgeeft: Hades leest alles wanneer het start.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Ga alleen verder als u weet waar het vandaan komt (bijvoorbeeld uw eigen build). Typ {0} om door te gaan:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Alleen voor die start: de volgende keer dat de pc start, start hij zoals altijd. Verder wordt er niets aan de pc gewijzigd.',
         'Only the keys written in this program are used.': 'Alleen de sleutels die in dit programma staan worden gebruikt.',
+        'Partition {0}: {1}, {2}': 'Partitie {0}: {1}, {2}',
         'Partitions and start': 'Partities en opstarten',
         'Picture': 'Beeld',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Beleid {0} van de rootsleutels: {1} sleutels, ondergrens {2}, ingetrokken releases: {3}.',
@@ -14351,6 +15469,7 @@ TEXTS = {
         'Sound': 'Geluid',
         'Space': 'Ruimte',
         'Speed': 'Snelheid',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': 'Start LibreELEC Hades vanaf een USB-station: het installatieprogramma ervan haalt het van een schijf die het met een ander systeem deelt.',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Start de pc van die schijf (het opstartmenu van de pc: F8, F11, F12 of Esc, afhankelijk van de fabrikant). Bij de eerste start wordt de opslag zo groot als de schijf.',
         'Start with Secure Boot': 'Starten met Secure Boot',
         'Starting': 'Opstarten',
@@ -14367,11 +15486,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': "Het opstartmenu van de pc heeft nu geen item voor de partitie van LibreELEC Hades op het station, en dit programma gebruikt alleen zo'n item (het maakt er geen aan). Veel pc's tonen een USB-station alleen als het was aangesloten toen de pc startte, en een BIOS-update kan de lijst wissen: laat het station aangesloten, start de pc één keer opnieuw op en probeer het vanaf hier opnieuw. Er is niets gewijzigd.",
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': 'Het opstartmenu van de pc heeft het station met LibreELEC Hades ({0}, item “{1}”), maar het staat uit in de instellingen van de pc (het BIOS). Er is niets gewijzigd: dit programma wijzigt die instellingen niet.',
         'The boot menus name the storage of another drive.': "De opstartmenu's noemen de opslag van een ander station.",
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': "De opstartmenu's van dit image zijn niet die welke dit installatieprogramma kent (de regels voor wachttijd en opties). Het kan niet worden gebruikt om bij te werken.",
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': "De opstartmenu's van dit image zijn niet die welke dit installatieprogramma kent ({0} items die de interne schijven verbergen, 4 werden verwacht). Het kan niet worden gebruikt om op een interne schijf te installeren.",
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': "De opstartmenu's van dit image zijn niet die welke dit installatieprogramma kent ({0} items die de opslag noemen, 4 werden verwacht). Het kan niet worden gebruikt om bij te werken.",
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': "De opstartmenu's van dit image zijn niet die welke dit installatieprogramma kent ({0} plaatsen die de opstartpartitie noemen, 8 of 12 werden verwacht). Het kan niet worden gebruikt om bij te werken.",
         'The boot settings of the PC cannot be read. Nothing was changed.': 'De opstartinstellingen van de pc zijn niet te lezen. Er is niets gewijzigd.',
         'The channel has no release to offer.': 'Het kanaal heeft geen release om aan te bieden.',
         'The copy was not made: {0}': 'De kopie is niet gemaakt: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'De diagnose staat aan: LibreELEC Hades bewaart wat het vindt in de map hades-diag, op het deel van het station dat LIBREELEC heet, en verstuurt niets naar buiten. Om haar uit te zetten, geeft u het bestand DIAG-ON.TXT daar weer de naam DIAG-OFF.TXT.',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': 'De schijf is veranderd sinds u hem koos. Er is niets geschreven: kies hem opnieuw.',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'De schijf is leeg: formatteer hem met het gereedschap van dit systeem voordat u hem voor iets anders gebruikt.',
         'The download failed: {0}': 'De download is mislukt: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Het station is veranderd terwijl het werd voorbereid. Er is niets geschreven: begin opnieuw.',
         'The drive could not be read': 'Het station kon niet worden gelezen',
@@ -14384,9 +15508,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': "De firmware van deze pc heeft het Microsoft-certificaat niet dat Linux-opstartprogramma's gebruiken (“Microsoft 3rd Party UEFI CA”), dus Hades start niet met Secure Boot aan. Zoek in het BIOS naar “Allow Microsoft 3rd Party UEFI CA” of iets dergelijks en schakel het in.",
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'De eerste keer dat Hades start, verschijnt er een blauw scherm (dat is normaal). Kies “Enroll MOK”, “Continue”, “Yes”, typ de code van 4 cijfers die dit installatieprogramma u toont als het klaar is, en kies “Reboot”. Dit gebeurt één keer; daarna start Hades zonder vragen.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'De eerste keer dat Hades start, verschijnt er een blauw scherm. Kies “Enroll MOK”, “Continue”, “Yes”, typ deze code en kies “Reboot”. Het wordt maar één keer gevraagd. Bewaar de code tot dan.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': 'De Hades-opslag op die schijf kan niet worden gelezen (de partitie met uw instellingen heeft niet de verwachte indeling). Er is niets aangeraakt.',
         'The heaviest films in 4K need {0} MB/s at most.': 'De zwaarste films in 4K hebben hoogstens {0} MB/s nodig.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'De identificaties van de schijf konden niet worden gewijzigd en blijven zoals ze waren: start deze pc niet met beide schijven aangesloten.',
         'The image does not fit on the drive.': 'Het image past niet op het station.',
+        'The image does not have the partition table of a Hades image.': 'Het image heeft niet de partitietabel van een Hades-image.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Het image eindigde na {0} bytes, niet {1}: het is niet compleet.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Het imagebestand is veranderd nadat het werd gecontroleerd. Er is niets geschreven: voer de opdracht opnieuw uit.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Het imagebestand is veranderd terwijl het werd geschreven. Het station blijft zonder geldig systeem: schrijf het image opnieuw.',
@@ -14408,6 +15534,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': "De NVIDIA-stuurprogramma's van Hades beginnen bij de GeForce GTX 750. Heeft de processor eigen graphics, sluit de tv dan aan op de poort van het moederbord.",
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'De andere exemplaren ervan daar (zoals SHA256SUMS (1)) zijn ook niet van dit bestand.',
         'The partition table, the boot menus and everything that starts Hades are in place.': "De partitietabel, de opstartmenu's en alles wat Hades start, staan op hun plaats.",
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': "De partities op die schijf die op LibreELEC Hades lijken, worden niet als één installatie herkend: de opstartmenu's starten het niet met de partitie erna. Voor de veiligheid is er niets verwijderd.",
         'The PC did not restart. Nothing is left set: run this again when you want.': 'De pc is niet opnieuw opgestart. Er blijft niets ingesteld: voer dit opnieuw uit wanneer u wilt.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'De pc nam het niet over. Er is niets gewijzigd, en de pc wordt niet opnieuw opgestart.',
         'The PC restarts and starts LibreELEC Hades from:': 'De pc start opnieuw op en start LibreELEC Hades vanaf:',
@@ -14426,8 +15553,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'De opslag van deze Hades is niet netjes afgesloten: start Hades, sluit het af en werk opnieuw bij. Er is niets gewijzigd.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Het systeem toont de partities van LibreELEC Hades op dit station nog niet: koppel het los en sluit het opnieuw aan.',
         'The system partition could not be read whole.': 'De systeempartitie kon niet helemaal worden gelezen.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'De systeempartitie van die schijf is {0} en die van dit image is {1}: hij kan niet worden bijgewerkt, hij moet helemaal opnieuw worden geïnstalleerd. Er is niets aangeraakt.',
         'The two copies of its table of files are not the same.': 'De twee kopieën van de bestandstabel zijn niet gelijk.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'De update kon niet naar het station worden gekopieerd: {0}. Er is niets van achtergebleven.',
+        'The whole disk is erased, with these partitions:': 'De hele schijf wordt gewist, met deze partities:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Er staat een SHA256SUMS.sig naast dit bestand, maar geen SHA256SUMS.',
         'There is no drive {0}.': 'Er is geen station {0}.',
         'There is no file {0}.': 'Er is geen bestand {0}.',
@@ -14437,7 +15566,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': 'Er is niet genoeg ruimte in de systeempartitie van het image voor Secure Boot.',
         'There is nothing saved': 'Er is niets opgeslagen',
         'There is nothing to repair.': 'Er valt niets te repareren.',
+        'There was no room for its oldest starts, which are lost: {0}.': 'Er was geen ruimte voor de oudste starts, die verloren zijn gegaan: {0}.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Deze andere updates staan in de updatemap, en het systeem zou er een van installeren in plaats van deze: {0}. Typ {1} om ze te verwijderen:',
+        'These partitions are deleted:': 'Deze partities worden verwijderd:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'Ze konden hier niet worden gelezen. Hades controleert ze wanneer het start, en vanaf hier worden ze niet aangeraakt.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Ze gaan ongewijzigd naar buiten zodra u passthrough toestaat in de audio-instellingen van Hades.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Dit scherm geeft Dolby Vision versie {0} op, met zijn eerste signaal: zet het aan in de instellingen van Hades.',
@@ -14446,6 +15577,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'Dit scherm neemt Dolby Vision aan, en Hades stuurt het via HDMI: sluit het aan op een HDMI-poort van deze pc.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Dit station wordt GEWIST, helemaal, en blijft over voor LibreELEC Hades alleen:',
         'This graphics card can send {0} to your TV.': 'Deze grafische kaart kan {0} naar uw tv sturen.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'Deze Hades bewaart zijn sleutel: GRUB en de kernel zijn er opnieuw mee ondertekend, en de pc accepteert hem al.',
         'This image cannot start with Secure Boot.': 'Dit image kan niet starten met Secure Boot.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': "Dit image kan niet starten met Secure Boot: het bevat de programma's niet die Secure Boot nodig heeft (shimx64.efi en mmx64.efi, in de map /secureboot).",
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Dit image kan niet starten met Secure Boot: het heeft al {0}, dus het is al eerder klaargemaakt om met Secure Boot te starten. Gebruik het image zoals het is gedownload.',
@@ -14469,6 +15601,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'Dit systeem draait in een virtuele machine: dit is wat de machine heeft, niet een pc met een tv.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Deze update geeft {0} een nieuwe identificatie. Je instellingen en add-ons blijven.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Voor een adapter heeft Hades in zijn instellingen een test die laat zien of het aankomt.',
+        'To continue, type {0}:': 'Typ {0} om door te gaan:',
         'To repair it: {0}': 'Zo herstelt u het: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Zet de tv aan en kijk opnieuw: dit wordt van de tv gelezen. Hades leest het ook zelf wanneer het start.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Twee aangesloten schijven zijn kopieën van elkaar: {0} en {1}. Je pc kan ze bij het opstarten verwisselen.',
@@ -14480,9 +15613,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Bijwerken vanuit Hades zelf vraagt ongeveer {0} vrije ruimte; vanuit dit programma niets.',
         'Use {0}? (yes/no)': '{0} gebruiken? (ja/nee)',
         'VERSION': 'VERSIE',
+        'What else is on that disk stays as it is.': 'De rest van die schijf blijft zoals hij is.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Wat GitHub gaf is NIET ondertekend door LibreELEC Hades, en er wordt niets gedownload: {0}',
         'What it took out': 'Wat het eruit heeft gehaald',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Wat het in de firmware van deze pc schrijft, eenmalig, als het klaar is: een verzoek van ongeveer 1 KB voor het opstartprogramma van Hades (shim) om die sleutel bij de volgende start van Hades aan te bieden, en de vermelding van dit station in de lijst van Hades-stations die deze pc start (HadesDrives), zodat het station bij de eerste start wordt herkend. Verder niets: het wijzigt de Secure Boot-lijsten van de pc (db, KEK, PK, dbx), de opstartvolgorde of de start van een ander systeem niet, en er blijft niets van actief.',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Wat de diagnose had opgeslagen (de map hades-diag) kon niet worden bewaard en is verloren.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('Wat de diagnose had opgeslagen (de map hades-diag, {0} bestand) staat in de nieuwe systeempartitie, bestand voor bestand gecontroleerd.', 'Wat de diagnose had opgeslagen (de map hades-diag, {0} bestanden) staat in de nieuwe systeempartitie, bestand voor bestand gecontroleerd.',),
         'What stays, because it tells one PC from another': 'Wat blijft, omdat het de ene pc van de andere onderscheidt',
         'What this graphics card sends is seen when Hades starts.': 'Wat deze grafische kaart verstuurt, ziet u wanneer Hades start.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Wat is teruggelezen komt NIET overeen met het image: het station gaat misschien kapot. Gebruik het niet; schrijf het opnieuw, of gebruik een ander station.',
@@ -14495,7 +15631,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Start de pc met Hades terwijl de diagnose aanstaat, wacht vijf minuten, zet hem uit via het menu en kom hier terug.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Met de diagnose aan: het bestand DIAG-ON.TXT, en de kernelregel van de diagnose zoals het image die heeft ({0} en {1} plaatsen, 8 van elk verwacht): het systeem schakelt die in vanaf de start na de eerste.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Met de diagnose aan: het bestand DIAG-ON.TXT, en de kernelregel van de diagnose in de 8 items (initcall_debug=1 log_buf_len=1M), vanaf de allereerste start.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'Daarmee verdwijnt alles wat LibreELEC Hades heeft opgeslagen: de instellingen en de add-ons.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Schrijft een image naar een USB-station, een geheugenkaart of een schijf in de pc die dit systeem niet gebruikt (en wist die helemaal); --diagnostics: met de diagnose aan.',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'Schrijft het systeem van een station met LibreELEC Hades opnieuw vanaf een image, om het te herstellen of bij te werken. De instellingen blijven.',
         'Writing failed. The drive is left without a valid system.': 'Schrijven mislukt. Het station heeft geen geldig systeem meer.',
         'Writing. Do not unplug the drive until this says it is done.': 'Bezig met schrijven. Koppel het station niet los voordat hier staat dat het klaar is.',
         'Writing: {0}% ({1} / {2})': 'Schrijven: {0}% ({1} / {2})',
@@ -14505,6 +15643,8 @@ TEXTS = {
         'Your settings and add-ons': 'Uw instellingen en uw add-ons',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'Uw instellingen en add-ons blijven behouden. Typ {0} om de update naar het station te kopiëren:',
         'Your settings and your add-ons stay as they are': 'Uw instellingen en uw add-ons blijven zoals ze zijn',
+        'Your settings are as they were: repair the drive again.': 'Uw instellingen zijn zoals ze waren: herstel het station nog eens.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': 'Uw instellingen, uw add-ons en wat u in Hades hebt opgeslagen worden niet aangeraakt. Geen enkele andere schijf wordt aangeraakt.',
         'Your TV': 'Uw tv',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} kan niet over de LibreELEC Hades op het station heen worden geïnstalleerd (het is er te oud voor): schrijf in plaats daarvan het image ervan ("write": het wist het station).',
@@ -14517,6 +15657,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0} kan niet worden bijgewerkt. {1}',
         '{0} cannot be written. {1}': '{0} kan niet worden geschreven. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '{0} kon niet worden ontkoppeld: {1}. Koppel het los voordat u het station losmaakt.',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('{0} bestand of map kon op de oude partitie niet worden gelezen en is verloren.', '{0} bestanden of mappen konden op de oude partitie niet worden gelezen en zijn verloren.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('{0} bestand of map kon niet worden gelezen.', '{0} bestanden of mappen konden niet worden gelezen.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} bestand, vergeleken met dat op het station', '{0} bestanden, één voor één vergeleken met die op het station',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} map blijft op het station: Hades heeft de namen en adressen er nog niet uitgehaald. Start het één keer, dan doet het dat.', '{0} mappen blijven op het station: Hades heeft de namen en adressen er nog niet uitgehaald. Start het één keer, dan doet het dat.',),
@@ -14531,6 +15672,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} is geen map.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} is geen naam van een updatebestand (letters, cijfers, ".", "_" en "-", eindigend op .tar).',
         '{0} is not one of the releases offered.': '{0} is niet een van de aangeboden releases.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} is niet de nieuwste release ({1}). Teruggaan op een station met een nieuwere kan instellingen doen verliezen die alleen de nieuwere kent.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} is niet de nieuwste release. Er is niet geverifieerd dat teruggaan ernaar alles behoudt wat een nieuwere release heeft opgeslagen: instellingen die alleen een nieuwere release kent, kunnen verloren gaan of worden genegeerd.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} is ouder dan de LibreELEC Hades op het station: een oudere release wordt niet geïnstalleerd vanuit een met de hand geplaatst bestand. Om terug te gaan, gebruikt u Instellingen > LibreELEC > Updates > Beschikbare versies in LibreELEC Hades, of schrijft u het image van die release ("write": het wist het station).',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0} is al de release op het station: LibreELEC Hades met Secure Boot installeert vanuit een met de hand geplaatst bestand alleen een nieuwere release. Er is niets gekopieerd.',
@@ -14559,6 +15701,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: uruchamia się z Secure Boot, z kluczem tego komputera, który jest tworzony tutaj i przechowywany tylko w magazynie napędu (wymaga to programu openssl).',
         '4K up to {0} Hz': '4K do {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Wydanie wycofane przez LibreELEC Hades: nie zostanie zapisane',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'W oprogramowaniu układowym tego komputera czeka na następne uruchomienie żądanie przyjęcia klucza Secure Boot systemu LibreELEC Hades. Usunąć to żądanie? (tak/nie)',
         'A sound bar or a receiver counts here when it is on.': 'Soundbar lub amplituner liczy się tutaj, gdy jest włączony.',
         'An update is the .tar file of a release.': 'Aktualizacja to plik .tar wydania.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Aktualizacja została przerwana: Hades dokończy ją albo wróci do poprzedniej wersji przy uruchomieniu.',
@@ -14580,6 +15723,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Kopiuje to, co zapisał Hades, do folderu na tym komputerze, także z dysku wewnętrznego',
         'Copying...': 'Kopiowanie...',
         'Delete the damaged list of this PC? (yes/no)': 'Usunąć uszkodzoną listę tego komputera? (tak/nie)',
+        'Deletes it and leaves its space free': 'Usuwa go i zostawia wolne miejsce',
+        'Deleting the Hades partitions...': 'Usuwanie partycji Hades...',
         'DEVICE': 'URZĄDZENIE',
         'Display': 'Ekran',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Gotowe: napęd usunięto z listy tego komputera (odczytana z powrotem); pozostał na niej {0} napęd.', 'Gotowe: napęd usunięto z listy tego komputera (odczytana z powrotem); pozostały na niej {0} napędy.', 'Gotowe: napęd usunięto z listy tego komputera (odczytana z powrotem); pozostało na niej {0} napędów.',),
@@ -14594,6 +15739,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Każdy napęd zachowuje LibreELEC Hades i wszystko, co na nim jest: zmieniła się tylko lista tego komputera. Aby użyć napędu do czegoś innego, sformatuj go narzędziami tego systemu.',
         'entry “{0}” of the boot menu of the PC': 'pozycja „{0}” menu rozruchowego komputera',
         'ERASE': 'WYMAŻ',
+        'Erasing the disk...': 'Wymazywanie dysku...',
         'Every release of the list has been withdrawn.': 'Każde wydanie z listy zostało wycofane.',
         'Everything is in its place': 'Wszystko jest na swoim miejscu',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Wszystko na nim zostanie utracone. Wpisz nazwę napędu ({0}), aby go wymazać i zapisać obraz:',
@@ -14623,6 +15769,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Zainstaluje {0} przy następnym uruchomieniu, samo: podpisany {1} jest kopiowany obok pliku aktualizacji, a system go sprawdza.',
         'It is a boot area of a memory chip.': 'To obszar rozruchowy układu pamięci.',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'To dysk wewnątrz komputera: wszystko na nim zostanie utracone; żaden inny dysk nie jest dotykany. Wpisz {0}, spację i ostatnie 4 znaki jego numeru seryjnego, aby go wymazać i zapisać obraz:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': 'To znowu zwykły napęd USB z jednym pustym woluminem exFAT, który odczyta Windows, Mac, Linux i większość telewizorów.',
         'It is not an image of a disk (its size).': 'To nie jest obraz dysku (jego rozmiar).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'To nie jest obraz dysku z tablicą partycji GPT, jak obrazy LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Nie zostanie skopiowany: LibreELEC Hades nie zainstalowałby wycofanego wydania.',
@@ -14637,8 +15784,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'Nie można odczytać jego tablicy partycji.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Jego sektory mają {0} bajtów: LibreELEC Hades uruchamia się tylko z dysku z sektorami po 512 bajtów.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Nie da się odczytać jego numeru seryjnego: dysk wewnątrz komputera jest zapisywany tylko wtedy, gdy numer seryjny go odróżnia.',
+        'Its space is free: the disks program of this system can use it for a partition.': 'Jego miejsce jest wolne: program do obsługi dysków tego systemu może utworzyć na nim partycję.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Jego partycja systemowa zostanie zapisana od nowa z obrazu. To, co ręcznie umieszczono na tej partycji, przepadnie.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades WYCOFAŁ to wydanie ({0}): jego zasady nie pozwalają już go instalować (najpewniej problem z bezpieczeństwem). Użyj nowszego.',
         'LibreELEC Hades installer for Linux {0}': 'Instalator LibreELEC Hades dla Linuksa {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades został usunięty',
+        'LibreELEC Hades is updated': 'LibreELEC Hades jest zaktualizowany',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades na nim: nie można tu odczytać jego wersji',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades na nim: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -14650,6 +15801,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'Żaden napęd nie może być użyty. Podłącz napęd USB lub kartę pamięci, poczekaj kilka sekund i uruchom to ponownie.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': 'Do tego komputera nie jest podłączony żaden napęd z LibreELEC Hades. Podłącz napęd z LibreELEC Hades i spróbuj ponownie.',
         'No image was found here: give its path, or download one first ("download").': 'Nie znaleziono tu obrazu: podaj jego ścieżkę lub najpierw jeden pobierz („download”).',
+        'No other disk of this PC is touched.': 'Żaden inny dysk tego komputera nie jest dotykany.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Nie opublikowano jeszcze żadnych zasad kluczy głównych: używane są klucze zapisane w tym programie.',
         'No update file was found here: give its path, or download one first ("download").': 'Nie znaleziono tu pliku aktualizacji: podaj jego ścieżkę lub najpierw jeden pobierz („download”).',
         'Not as it was written: {0}.': 'Inne niż to, co zapisano: {0}.',
@@ -14666,10 +15818,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'Na tym wejściu ekran podaje Dolby Vision w wersji {0} z małym opóźnieniem, jak robią to tryby gry: włącz je w ustawieniach Hades albo wyłącz ten tryb telewizora.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'Na tej grafice Intel filmy w HDR10 są wysyłane jako Dolby Vision albo jako HDR10, jeśli włączysz to w ustawieniach.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Na tej grafice Intel HDR10 jest wysyłane, gdy włączysz je w ustawieniach Hades.',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': 'Na {0}, z Twoimi ustawieniami bez zmian. Sprawdzono, odczytując z powrotem to, co zapisano.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Jedna z dwóch kopii tablicy partycji tego dysku nie jest cała. Dla bezpieczeństwa nic nie zostało usunięte.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Tutaj dało się odczytać tylko część tego, co podaje ten ekran: Hades odczytuje wszystko przy uruchomieniu.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Kontynuuj tylko wtedy, gdy wiesz, skąd pochodzi (na przykład własna kompilacja). Wpisz {0}, aby przejść dalej:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Tylko na ten jeden start: przy następnym uruchomieniu komputer startuje jak zwykle. Nic innego w komputerze nie jest zmieniane.',
         'Only the keys written in this program are used.': 'Używane są tylko klucze zapisane w tym programie.',
+        'Partition {0}: {1}, {2}': 'Partycja {0}: {1}, {2}',
         'Partitions and start': 'Partycje i uruchamianie',
         'Picture': 'Obraz',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Zasady {0} kluczy głównych: kluczy {1}, dolny próg {2}, wycofanych wydań: {3}.',
@@ -14703,6 +15858,7 @@ TEXTS = {
         'Sound': 'Dźwięk',
         'Space': 'Miejsce',
         'Speed': 'Szybkość',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': 'Uruchom LibreELEC Hades z napędu USB: jego instalator usunie go z dysku, który dzieli z innym systemem.',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Uruchom komputer z tego dysku (menu rozruchowe komputera: F8, F11, F12 lub Esc, zależnie od producenta). Pierwszy start powiększa magazyn do rozmiaru dysku.',
         'Start with Secure Boot': 'Uruchamiaj z Secure Boot',
         'Starting': 'Uruchamianie',
@@ -14719,11 +15875,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': 'Menu rozruchowe komputera nie ma teraz pozycji dla partycji LibreELEC Hades na napędzie, a ten program używa tylko takiej pozycji (nie tworzy żadnej). Wiele komputerów wyświetla napęd USB tylko wtedy, gdy był podłączony w chwili uruchomienia, a aktualizacja BIOS może wyczyścić listę: zostaw napęd podłączony, uruchom raz ponownie komputer i spróbuj ponownie stąd. Nic nie zostało zmienione.',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': 'Menu rozruchowe komputera zawiera napęd z LibreELEC Hades ({0}, pozycja „{1}”), ale jest on wyłączony w ustawieniach komputera (jego BIOS). Nic nie zostało zmienione: ten program nie zmienia tych ustawień.',
         'The boot menus name the storage of another drive.': 'Menu rozruchowe wskazują pamięć innego napędu.',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': 'Menu rozruchowe tego obrazu nie są tymi, które zna ten instalator (wiersze ich czasu oczekiwania i opcji). Nie można go użyć do aktualizacji.',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': 'Menu rozruchowe tego obrazu nie są tymi, które zna ten instalator ({0} pozycji ukrywających dyski wewnętrzne, oczekiwano 4). Nie można go użyć do instalacji na dysku wewnętrznym.',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': 'Menu rozruchowe tego obrazu nie są tymi, które zna ten instalator ({0} pozycji wskazujących magazyn, oczekiwano 4). Nie można go użyć do aktualizacji.',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': 'Menu rozruchowe tego obrazu nie są tymi, które zna ten instalator ({0} miejsc wskazujących partycję rozruchową, oczekiwano 8 lub 12). Nie można go użyć do aktualizacji.',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'Nie da się odczytać ustawień rozruchu komputera. Nic nie zostało zmienione.',
         'The channel has no release to offer.': 'Kanał nie ma żadnego wydania do zaoferowania.',
         'The copy was not made: {0}': 'Kopia nie została wykonana: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Diagnostyka jest włączona: LibreELEC Hades zapisuje to, co znajdzie, w folderze hades-diag, na części napędu o nazwie LIBREELEC, i nigdzie niczego nie wysyła. Aby ją wyłączyć, zmień tam nazwę pliku DIAG-ON.TXT z powrotem na DIAG-OFF.TXT.',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': 'Dysk zmienił się od chwili, gdy go wybrano. Nic nie zostało zapisane: wybierz go ponownie.',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'Dysk jest pusty: sformatuj go narzędziami tego systemu, zanim użyjesz go do czegoś innego.',
         'The download failed: {0}': 'Pobieranie nie powiodło się: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Napęd zmienił się podczas przygotowywania. Nic nie zostało zapisane: zacznij od nowa.',
         'The drive could not be read': 'Nie udało się odczytać napędu',
@@ -14736,9 +15897,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'Oprogramowanie układowe tego komputera nie ma certyfikatu Microsoftu, którego używają programy rozruchowe Linuksa („Microsoft 3rd Party UEFI CA”), więc Hades nie wystartuje z włączonym Secure Boot. W BIOS poszukaj „Allow Microsoft 3rd Party UEFI CA” lub podobnej pozycji i ją włącz.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Przy pierwszym uruchomieniu Hades pojawia się niebieski ekran (to normalne). Wybierz „Enroll MOK”, „Continue”, „Yes”, wpisz 4-cyfrowy kod, który ten instalator pokaże po zakończeniu, i wybierz „Reboot”. Robi się to raz; potem Hades startuje bez pytań.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Przy pierwszym uruchomieniu Hades pojawia się niebieski ekran. Wybierz „Enroll MOK”, „Continue”, „Yes”, wpisz ten kod i wybierz „Reboot”. Jest to wymagane tylko raz. Zachowaj kod do tego czasu.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': 'Nie można odczytać magazynu Hades na tym dysku (partycja przechowująca Twoje ustawienia nie ma oczekiwanego formatu). Niczego nie dotknięto.',
         'The heaviest films in 4K need {0} MB/s at most.': 'Najcięższe filmy w 4K potrzebują najwyżej {0} MB/s.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Nie udało się zmienić identyfikatorów dysku i pozostają bez zmian: nie uruchamiaj tego komputera z podłączonymi oboma dyskami.',
         'The image does not fit on the drive.': 'Obraz nie mieści się na napędzie.',
+        'The image does not have the partition table of a Hades image.': 'Obraz nie ma tablicy partycji obrazu Hades.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Obraz skończył się po {0} bajtach, a nie {1}: nie jest kompletny.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Plik obrazu zmienił się po sprawdzeniu. Nic nie zostało zapisane: uruchom polecenie ponownie.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Plik obrazu zmienił się podczas zapisywania. Na napędzie nie ma teraz prawidłowego systemu: zapisz obraz ponownie.',
@@ -14760,6 +15923,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Sterowniki NVIDIA w Hades zaczynają się od GeForce GTX 750. Jeśli procesor ma własną grafikę, podłącz telewizor do złącza płyty głównej.',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Inne ich kopie tam (takie jak SHA256SUMS (1)) również nie pochodzą od tego pliku.',
         'The partition table, the boot menus and everything that starts Hades are in place.': 'Tablica partycji, menu rozruchowe i wszystko, co uruchamia Hades, są na swoim miejscu.',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': 'Partycje na tym dysku, które wyglądają jak LibreELEC Hades, nie są rozpoznawane jako jedna instalacja: jego menu rozruchowe nie uruchamiają go z następną partycją. Dla bezpieczeństwa nic nie zostało usunięte.',
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Komputer nie uruchomił się ponownie. Nic nie pozostaje ustawione: uruchom to ponownie, kiedy zechcesz.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'Komputer tego nie przyjął. Nic nie zostało zmienione, a komputer nie jest uruchamiany ponownie.',
         'The PC restarts and starts LibreELEC Hades from:': 'Komputer uruchamia się ponownie i startuje LibreELEC Hades z:',
@@ -14778,8 +15942,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Magazyn tego Hades nie został poprawnie wyłączony: uruchom Hades, wyłącz go i zaktualizuj ponownie. Nic nie zostało zmienione.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'System nie pokazuje jeszcze partycji LibreELEC Hades na tym napędzie: odłącz go i podłącz ponownie.',
         'The system partition could not be read whole.': 'Nie udało się odczytać całej partycji systemowej.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'Partycja systemowa tego dysku ma {0}, a partycja tego obrazu {1}: nie można go zaktualizować, trzeba zainstalować od nowa. Niczego nie dotknięto.',
         'The two copies of its table of files are not the same.': 'Dwie kopie jej tabeli plików nie są takie same.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Nie udało się skopiować aktualizacji na napęd: {0}. Nic z niej nie zostało.',
+        'The whole disk is erased, with these partitions:': 'Cały dysk zostanie wymazany, razem z tymi partycjami:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Obok tego pliku jest SHA256SUMS.sig, ale nie ma SHA256SUMS.',
         'There is no drive {0}.': 'Nie ma napędu {0}.',
         'There is no file {0}.': 'Nie ma pliku {0}.',
@@ -14789,7 +15955,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': 'W partycji systemowej obrazu nie ma dość miejsca na Secure Boot.',
         'There is nothing saved': 'Nic nie zapisano',
         'There is nothing to repair.': 'Nie ma nic do naprawy.',
+        'There was no room for its oldest starts, which are lost: {0}.': 'Zabrakło miejsca na jego najstarsze uruchomienia, które zostały utracone: {0}.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Te inne aktualizacje są w jego folderze aktualizacji, a system zainstalowałby jedną z nich zamiast tej: {0}. Wpisz {1}, aby je usunąć:',
+        'These partitions are deleted:': 'Te partycje zostaną usunięte:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'Stąd nie dało się ich odczytać. Hades sprawdza je przy uruchomieniu, a stąd nie są ruszane.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Są wysyłane bez zmian, gdy zezwolisz na passthrough w ustawieniach dźwięku Hades.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Ten ekran podaje Dolby Vision w wersji {0}, z jego pierwszym sygnałem: włącz je w ustawieniach Hades.',
@@ -14798,6 +15966,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'Ten ekran przyjmuje Dolby Vision, a Hades wysyła je przez HDMI: podłącz go do złącza HDMI tego komputera.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Ten napęd zostanie WYMAZANY w całości i przeznaczony wyłącznie dla LibreELEC Hades:',
         'This graphics card can send {0} to your TV.': 'Ta karta graficzna może wysyłać {0} do Twojego telewizora.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'Ten Hades przechowuje swój klucz: GRUB i jądro zostały nim podpisane ponownie, a komputer już go akceptuje.',
         'This image cannot start with Secure Boot.': 'Ten obraz nie może startować z Secure Boot.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Ten obraz nie może startować z Secure Boot: nie zawiera programów potrzebnych do Secure Boot (shimx64.efi i mmx64.efi w folderze /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Ten obraz nie może startować z Secure Boot: ma już {0}, więc został już wcześniej przygotowany do startu z Secure Boot. Użyj obrazu w takiej postaci, w jakiej został pobrany.',
@@ -14821,6 +15990,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'Ten system działa w maszynie wirtualnej: to jest to, co ma ta maszyna, a nie komputer i jego telewizor.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Ta aktualizacja nadaje {0} nowy identyfikator. Twoje ustawienia i dodatki pozostają.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Dla przejściówki Hades ma w ustawieniach test, który pokazuje, czy sygnał dociera.',
+        'To continue, type {0}:': 'Aby kontynuować, wpisz {0}:',
         'To repair it: {0}': 'Aby go naprawić: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Włącz telewizor i sprawdź jeszcze raz: to jest odczytywane z niego. Hades odczyta to też sam przy uruchomieniu.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Dwa podłączone dyski są swoimi kopiami: {0} i {1}. Komputer może je pomylić podczas uruchamiania.',
@@ -14832,9 +16002,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Aktualizacja z poziomu Hades wymaga około {0} wolnego miejsca; z tego programu – nic.',
         'Use {0}? (yes/no)': 'Użyć {0}? (tak/nie)',
         'VERSION': 'WERSJA',
+        'What else is on that disk stays as it is.': 'Reszta tego dysku zostaje bez zmian.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'To, co dał GitHub, NIE jest podpisane przez LibreELEC Hades i nic nie jest pobierane: {0}',
         'What it took out': 'Co usunął',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Co zapisuje w oprogramowaniu układowym tego komputera, jednorazowo, na końcu: żądanie o rozmiarze około 1 KB, aby program rozruchowy Hades (shim) zaoferował ten klucz przy następnym uruchomieniu Hades, oraz wpis tego napędu na liście napędów Hades, które uruchamia ten komputer (HadesDrives), aby rozpoznał napęd przy jego pierwszym uruchomieniu. Nic poza tym: nie zmienia list Secure Boot komputera (db, KEK, PK, dbx), kolejności rozruchu ani startu innego systemu, i nic z tego nie pozostaje uruchomione.',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Tego, co zapisała jego diagnostyka (folder hades-diag), nie udało się zachować i zostało utracone.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('To, co zapisała jego diagnostyka (folder hades-diag, {0} plik), jest w nowej partycji systemowej, sprawdzone plik po pliku.', 'To, co zapisała jego diagnostyka (folder hades-diag, {0} pliki), jest w nowej partycji systemowej, sprawdzone plik po pliku.', 'To, co zapisała jego diagnostyka (folder hades-diag, {0} plików), jest w nowej partycji systemowej, sprawdzone plik po pliku.',),
         'What stays, because it tells one PC from another': 'Co zostaje, bo odróżnia jeden komputer od drugiego',
         'What this graphics card sends is seen when Hades starts.': 'Co wysyła ta karta graficzna, widać, gdy Hades się uruchomi.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'To, co odczytano z powrotem, NIE zgadza się z obrazem: napęd może się psuć. Nie używaj go; zapisz go ponownie albo użyj innego napędu.',
@@ -14847,7 +16020,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Z włączoną diagnostyką uruchom komputer z Hades, odczekaj pięć minut, wyłącz go z jego menu i wróć tutaj.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Z włączoną diagnostyką: plik DIAG-ON.TXT i wiersz jądra diagnostyki taki, jaki ma obraz ({0} i {1} miejsc, oczekiwano po 8): system włącza ją od startu po pierwszym.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Z włączoną diagnostyką: plik DIAG-ON.TXT i wiersz jądra diagnostyki w jego 8 pozycjach (initcall_debug=1 log_buf_len=1M), od samego pierwszego startu.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'Wraz z nimi zniknie wszystko, co zapisał LibreELEC Hades: jego ustawienia i dodatki.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Zapisuje obraz na napędzie USB, karcie pamięci lub dysku wewnątrz komputera, którego ten system nie używa (wymazuje go w całości); --diagnostics: z włączoną diagnostyką.',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'Zapisuje od nowa system napędu z LibreELEC Hades z obrazu, aby go naprawić lub zaktualizować. Jego ustawienia zostają.',
         'Writing failed. The drive is left without a valid system.': 'Zapis nie powiódł się. Napęd został bez prawidłowego systemu.',
         'Writing. Do not unplug the drive until this says it is done.': 'Zapisywanie. Nie odłączaj napędu, dopóki nie pojawi się informacja, że skończono.',
         'Writing: {0}% ({1} / {2})': 'Zapis: {0}% ({1} / {2})',
@@ -14857,6 +16032,8 @@ TEXTS = {
         'Your settings and add-ons': 'Twoje ustawienia i dodatki',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'Twoje ustawienia i dodatki zostają zachowane. Wpisz {0}, aby skopiować aktualizację na napęd:',
         'Your settings and your add-ons stay as they are': 'Twoje ustawienia i dodatki zostają bez zmian',
+        'Your settings are as they were: repair the drive again.': 'Twoje ustawienia są takie jak były: napraw napęd jeszcze raz.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': 'Twoje ustawienia, dodatki i wszystko, co zapisano w Hades, nie są dotykane. Żaden inny dysk nie jest dotykany.',
         'Your TV': 'Twój telewizor',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} nie można zainstalować na LibreELEC Hades na napędzie (jest dla niego za stary): zamiast tego zapisz jego obraz („write”: wymazuje napęd).',
@@ -14869,6 +16046,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': 'Nie można zaktualizować {0}. {1}',
         '{0} cannot be written. {1}': 'Nie można zapisać {0}. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': 'Nie udało się odmontować {0}: {1}. Odmontuj go przed odłączeniem napędu.',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('{0} pliku lub folderu nie udało się odczytać na starej partycji i został utracony.', '{0} plików lub folderów nie udało się odczytać na starej partycji i zostały utracone.', '{0} plików lub folderów nie udało się odczytać na starej partycji i zostało utraconych.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('Nie udało się odczytać {0} pliku lub folderu.', 'Nie udało się odczytać {0} plików lub folderów.', 'Nie udało się odczytać {0} plików lub folderów.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} plik, porównany z tym na napędzie', '{0} pliki, porównane jeden po drugim z tymi na napędzie', '{0} plików, porównanych jeden po drugim z tymi na napędzie',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} folder zostaje na napędzie: Hades nie usunął z niego jeszcze nazw i adresów. Uruchom go raz, a zrobi to.', '{0} foldery zostają na napędzie: Hades nie usunął z nich jeszcze nazw i adresów. Uruchom go raz, a zrobi to.', '{0} folderów zostaje na napędzie: Hades nie usunął z nich jeszcze nazw i adresów. Uruchom go raz, a zrobi to.',),
@@ -14883,6 +16061,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} nie jest folderem.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} nie jest nazwą pliku aktualizacji (litery, cyfry, „.”, „_” i „-”, kończąca się na .tar).',
         '{0} is not one of the releases offered.': '{0} nie jest jednym z oferowanych wydań.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} nie jest najnowszym wydaniem ({1}). Powrót na napędzie, który ma nowsze, może spowodować utratę ustawień znanych tylko nowszemu.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} nie jest najnowszym wydaniem. Nie sprawdzono, czy powrót do niego zachowuje wszystko, co zapisało nowsze wydanie: ustawienia znane tylko nowszemu wydaniu mogą zostać utracone lub zignorowane.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} jest starsze niż LibreELEC Hades na napędzie: starsze wydanie nie jest instalowane z pliku umieszczonego ręcznie. Aby wrócić, użyj Ustawienia > LibreELEC > Aktualizacje > Dostępne wersje w LibreELEC Hades albo zapisz obraz tego wydania („write”: wymazuje napęd).',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0} to wydanie, które już jest na napędzie: LibreELEC Hades z Secure Boot instaluje z pliku umieszczonego ręcznie tylko nowsze wydanie. Nic nie skopiowano.',
@@ -14911,6 +16090,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: он запускается с Secure Boot, с ключом этого компьютера, который создаётся здесь и хранится только в хранилище накопителя (для этого нужна программа openssl).',
         '4K up to {0} Hz': '4K до {0} Гц',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Выпуск, отозванный LibreELEC Hades: он не записывается',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'В микропрограмме этого компьютера ожидает следующего запуска запрос на принятие ключа Secure Boot системы LibreELEC Hades. Удалить этот запрос? (да/нет)',
         'A sound bar or a receiver counts here when it is on.': 'Саундбар или ресивер учитывается здесь, когда он включён.',
         'An update is the .tar file of a release.': 'Обновление — это файл .tar выпуска.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Обновление было прервано: Hades завершит его или вернётся к предыдущему при запуске.',
@@ -14932,6 +16112,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Копирует сохранённое Hades в папку на этом компьютере, в том числе с внутреннего диска',
         'Copying...': 'Копирование...',
         'Delete the damaged list of this PC? (yes/no)': 'Удалить повреждённый список этого компьютера? (да/нет)',
+        'Deletes it and leaves its space free': 'Удаляет его и освобождает место',
+        'Deleting the Hades partitions...': 'Удаление разделов Hades...',
         'DEVICE': 'УСТРОЙСТВО',
         'Display': 'Экран',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Готово: накопитель удалён из списка этого компьютера (список прочитан обратно); в нём остаётся {0} накопитель.', 'Готово: накопитель удалён из списка этого компьютера (список прочитан обратно); в нём остаются {0} накопителя.', 'Готово: накопитель удалён из списка этого компьютера (список прочитан обратно); в нём остаётся {0} накопителей.',),
@@ -14946,6 +16128,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Каждый накопитель сохраняет LibreELEC Hades и всё, что на нём есть: изменился только список этого компьютера. Чтобы использовать накопитель для чего-то другого, отформатируйте его средствами этой системы.',
         'entry “{0}” of the boot menu of the PC': 'пункт «{0}» меню загрузки компьютера',
         'ERASE': 'СТЕРЕТЬ',
+        'Erasing the disk...': 'Стирание диска...',
         'Every release of the list has been withdrawn.': 'Все выпуски из списка отозваны.',
         'Everything is in its place': 'Всё на своих местах',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Всё на нём будет потеряно. Введите имя накопителя ({0}), чтобы стереть его и записать образ:',
@@ -14975,6 +16158,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Он установит {0} при следующем запуске сам: подписанный {1} копируется рядом с файлом обновления, и система проверяет его.',
         'It is a boot area of a memory chip.': 'Это загрузочная область микросхемы памяти.',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'Это диск внутри компьютера: всё на нём будет потеряно; ни один другой диск не затрагивается. Введите {0}, пробел и последние 4 символа его серийного номера, чтобы стереть его и записать образ:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': 'Это снова обычный USB-накопитель с одним пустым томом exFAT, который читают Windows, Mac, Linux и большинство телевизоров.',
         'It is not an image of a disk (its size).': 'Это не образ диска (его размер).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Это не образ диска с таблицей разделов GPT, как у образов LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Он не копируется: LibreELEC Hades не установил бы отозванный выпуск.',
@@ -14989,8 +16173,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'Его таблицу разделов не удаётся прочитать.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Его секторы имеют размер {0} байт: LibreELEC Hades запускается только с диска с секторами по 512 байт.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Его серийный номер не читается: диск внутри компьютера записывается, только если серийный номер позволяет его отличить.',
+        'Its space is free: the disks program of this system can use it for a partition.': 'Его место свободно: программа для работы с дисками этой системы может создать на нём раздел.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Его системный раздел записывается заново из образа. То, что вы сами положили в этот раздел, будет потеряно.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ОТОЗВАЛ этот выпуск ({0}): его политика больше не позволяет его устанавливать (скорее всего, проблема безопасности). Используйте более новый.',
         'LibreELEC Hades installer for Linux {0}': 'Установщик LibreELEC Hades для Linux {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades удалён',
+        'LibreELEC Hades is updated': 'LibreELEC Hades обновлён',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades на нём: его версию здесь прочитать нельзя',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades на нём: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -15002,6 +16190,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'Ни один накопитель нельзя использовать. Подключите USB-накопитель или карту памяти, подождите несколько секунд и запустите это снова.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': 'К этому компьютеру не подключён ни один накопитель с LibreELEC Hades. Подключите накопитель с LibreELEC Hades и повторите попытку.',
         'No image was found here: give its path, or download one first ("download").': 'Здесь образ не найден: укажите путь к нему или сначала скачайте его («download»).',
+        'No other disk of this PC is touched.': 'Ни один другой диск этого компьютера не затрагивается.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Политика корневых ключей ещё не опубликована: используются ключи, записанные в этой программе.',
         'No update file was found here: give its path, or download one first ("download").': 'Здесь файл обновления не найден: укажите путь к нему или сначала скачайте его («download»).',
         'Not as it was written: {0}.': 'Не такое, каким было записано: {0}.',
@@ -15018,10 +16207,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'На этом входе экран сообщает о Dolby Vision версии {0} с низкой задержкой, как это делают игровые режимы: включите её в настройках Hades или отключите этот режим телевизора.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'На этой графике Intel фильмы в HDR10 выводятся как Dolby Vision или как HDR10, если включить это в настройках.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'На этой графике Intel HDR10 выводится, как только вы включите его в настройках Hades.',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': 'На {0}, с вашими настройками без изменений. Проверено чтением записанного обратно.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Одна из двух копий таблицы разделов этого диска не цела. В целях безопасности ничего не удалено.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Здесь удалось прочитать только часть того, что сообщает этот экран: Hades читает всё при запуске.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Продолжайте, только если знаете, откуда он (например, ваша собственная сборка). Введите {0}, чтобы продолжить:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Только для этого запуска: при следующем включении компьютер запустится как обычно. Больше ничего в компьютере не меняется.',
         'Only the keys written in this program are used.': 'Используются только ключи, записанные в этой программе.',
+        'Partition {0}: {1}, {2}': 'Раздел {0}: {1}, {2}',
         'Partitions and start': 'Разделы и запуск',
         'Picture': 'Изображение',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Политика {0} корневых ключей: ключей {1}, нижний порог {2}, отозванных выпусков: {3}.',
@@ -15055,6 +16247,7 @@ TEXTS = {
         'Sound': 'Звук',
         'Space': 'Место',
         'Speed': 'Скорость',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': 'Запустите LibreELEC Hades с USB-накопителя: его установщик уберёт его с диска, который он делит с другой системой.',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Запустите компьютер с этого диска (меню загрузки компьютера: F8, F11, F12 или Esc, в зависимости от производителя). При первом запуске хранилище становится размером с диск.',
         'Start with Secure Boot': 'Запускать с Secure Boot',
         'Starting': 'Запуск',
@@ -15071,11 +16264,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': 'Сейчас в меню загрузки компьютера нет пункта для раздела LibreELEC Hades на накопителе, а эта программа использует только такой пункт (сама она их не создаёт). Многие компьютеры показывают USB-накопитель, только если он был подключён при включении, а обновление BIOS может очистить список: оставьте накопитель подключённым, один раз перезагрузите компьютер и повторите отсюда. Ничего не изменено.',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': 'В меню загрузки компьютера есть накопитель с LibreELEC Hades ({0}, пункт «{1}»), но он выключен в настройках компьютера (его BIOS). Ничего не изменено: эта программа не меняет эти настройки.',
         'The boot menus name the storage of another drive.': 'Меню загрузки указывают на хранилище другого накопителя.',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': 'Меню загрузки этого образа — не те, которые знает этот установщик (строки их ожидания и параметров). Его нельзя использовать для обновления.',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': 'Меню загрузки этого образа — не те, которые знает этот установщик ({0} пунктов, скрывающих внутренние диски, ожидалось 4). Его нельзя использовать для установки на внутренний диск.',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': 'Меню загрузки этого образа — не те, которые знает этот установщик ({0} пунктов, называющих хранилище, ожидалось 4). Его нельзя использовать для обновления.',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': 'Меню загрузки этого образа — не те, которые знает этот установщик ({0} мест, называющих загрузочный раздел, ожидалось 8 или 12). Его нельзя использовать для обновления.',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'Не удаётся прочитать параметры загрузки компьютера. Ничего не изменено.',
         'The channel has no release to offer.': 'В канале нет выпуска, который можно предложить.',
         'The copy was not made: {0}': 'Копия не сделана: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Диагностика включена: LibreELEC Hades сохраняет то, что находит, в папке hades-diag, на части накопителя с именем LIBREELEC, и ничего никуда не отправляет. Чтобы отключить её, снова назовите там файл DIAG-ON.TXT именем DIAG-OFF.TXT.',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': 'Диск изменился с тех пор, как вы его выбрали. Ничего не записано: выберите его снова.',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'Диск пуст: отформатируйте его средствами этой системы, прежде чем использовать для чего-то другого.',
         'The download failed: {0}': 'Не удалось скачать: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Накопитель изменился во время подготовки. Ничего не записано: начните заново.',
         'The drive could not be read': 'Накопитель не удалось прочитать',
@@ -15088,9 +16286,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'В микропрограмме этого компьютера нет сертификата Microsoft, который используют загрузчики Linux («Microsoft 3rd Party UEFI CA»), поэтому Hades не запустится при включённом Secure Boot. В BIOS найдите «Allow Microsoft 3rd Party UEFI CA» или подобный пункт и включите его.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'При первом запуске Hades появляется синий экран (это нормально). Выберите «Enroll MOK», «Continue», «Yes», введите 4-значный код, который этот установщик покажет по завершении, и выберите «Reboot». Это делается один раз; после этого Hades запускается без вопросов.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'При первом запуске Hades появляется синий экран. Выберите «Enroll MOK», «Continue», «Yes», введите этот код и выберите «Reboot». Это спрашивается только один раз. Сохраните код до тех пор.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': 'Хранилище Hades на этом диске не удаётся прочитать (раздел с вашими настройками имеет не тот формат, который ожидается). Ничего не затронуто.',
         'The heaviest films in 4K need {0} MB/s at most.': 'Самым тяжёлым фильмам в 4K нужно не больше {0} МБ/с.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Не удалось изменить идентификаторы накопителя, они остались прежними: не запускайте этот компьютер с двумя подключёнными накопителями.',
         'The image does not fit on the drive.': 'Образ не помещается на накопитель.',
+        'The image does not have the partition table of a Hades image.': 'У образа нет таблицы разделов образа Hades.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Образ закончился после {0} байт, а не {1}: он неполный.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Файл образа изменился после проверки. Ничего не записано: запустите команду снова.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Файл образа изменился во время записи. На накопителе не осталось рабочей системы: запишите образ снова.',
@@ -15112,6 +16312,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Драйверы NVIDIA в Hades начинаются с GeForce GTX 750. Если у процессора есть своя графика, подключите телевизор к разъёму материнской платы.',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Другие их копии там (например, SHA256SUMS (1)) тоже не от этого файла.',
         'The partition table, the boot menus and everything that starts Hades are in place.': 'Таблица разделов, меню загрузки и всё, что запускает Hades, на месте.',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': 'Разделы на этом диске, похожие на LibreELEC Hades, не распознаны как одна установка: его меню загрузки не запускают его со следующим разделом. В целях безопасности ничего не удалено.',
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Компьютер не перезагрузился. Ничего не осталось настроенным: запустите это снова, когда захотите.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'Компьютер этого не принял. Ничего не изменено, и компьютер не перезагружается.',
         'The PC restarts and starts LibreELEC Hades from:': 'Компьютер перезагружается и запускает LibreELEC Hades с:',
@@ -15130,8 +16331,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Хранилище этого Hades было выключено некорректно: запустите Hades, выключите его и обновите снова. Ничего не изменено.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Система ещё не показывает разделы LibreELEC Hades на этом накопителе: отключите его и подключите снова.',
         'The system partition could not be read whole.': 'Раздел системы не удалось прочитать целиком.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'Системный раздел этого диска — {0}, а у этого образа — {1}: обновить его нельзя, нужно установить с нуля. Ничего не затронуто.',
         'The two copies of its table of files are not the same.': 'Две копии его таблицы файлов не одинаковы.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Не удалось скопировать обновление на накопитель: {0}. От него ничего не осталось.',
+        'The whole disk is erased, with these partitions:': 'Будет стёрт весь диск вместе с этими разделами:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Рядом с этим файлом есть SHA256SUMS.sig, но нет SHA256SUMS.',
         'There is no drive {0}.': 'Накопителя {0} нет.',
         'There is no file {0}.': 'Файла {0} нет.',
@@ -15141,7 +16344,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': 'В системном разделе образа недостаточно места для Secure Boot.',
         'There is nothing saved': 'Ничего не сохранено',
         'There is nothing to repair.': 'Исправлять нечего.',
+        'There was no room for its oldest starts, which are lost: {0}.': 'Для его самых старых запусков не хватило места, они потеряны: {0}.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Эти другие обновления лежат в его папке обновлений, и система установила бы одно из них вместо этого: {0}. Введите {1}, чтобы удалить их:',
+        'These partitions are deleted:': 'Будут удалены эти разделы:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'Отсюда их прочитать не удалось. Hades проверяет их при запуске, а отсюда они не затрагиваются.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Они выводятся без изменений, как только вы разрешите сквозной вывод (passthrough) в настройках звука Hades.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Этот экран сообщает о Dolby Vision версии {0} с его первым сигналом: включите его в настройках Hades.',
@@ -15150,6 +16355,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'Этот экран принимает Dolby Vision, а Hades передаёт его по HDMI: подключите экран к разъёму HDMI этого компьютера.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Этот накопитель будет СТЁРТ целиком и отдан только LibreELEC Hades:',
         'This graphics card can send {0} to your TV.': 'Эта видеокарта может передавать {0} на ваш телевизор.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'Этот Hades хранит свой ключ: GRUB и ядро снова подписаны им, и компьютер его уже принимает.',
         'This image cannot start with Secure Boot.': 'Этот образ не может запускаться с Secure Boot.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Этот образ не может запускаться с Secure Boot: в нём нет программ, которые нужны Secure Boot (shimx64.efi и mmx64.efi в папке /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Этот образ не может запускаться с Secure Boot: в нём уже есть {0}, значит, он уже был подготовлен к запуску с Secure Boot. Используйте образ в том виде, в каком он был скачан.',
@@ -15173,6 +16379,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'Эта система работает в виртуальной машине: это то, что есть у неё, а не у компьютера с телевизором.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Это обновление даёт {0} новый идентификатор. Ваши настройки и дополнения остаются.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Для переходника у Hades в настройках есть проверка, которая показывает, доходит ли сигнал.',
+        'To continue, type {0}:': 'Чтобы продолжить, введите {0}:',
         'To repair it: {0}': 'Чтобы исправить его: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Включите телевизор и посмотрите ещё раз: это читается с него. Hades тоже прочитает это сам при запуске.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Два подключённых накопителя — копии друг друга: {0} и {1}. Компьютер может перепутать их при запуске.',
@@ -15184,9 +16391,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Для обновления из самого Hades нужно около {0} свободного места; из этой программы — нисколько.',
         'Use {0}? (yes/no)': 'Использовать {0}? (да/нет)',
         'VERSION': 'ВЕРСИЯ',
+        'What else is on that disk stays as it is.': 'Всё остальное на этом диске остаётся как есть.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'То, что дал GitHub, НЕ подписано LibreELEC Hades, и ничего не скачивается: {0}',
         'What it took out': 'Что он убрал',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Что он записывает в микропрограмму этого компьютера, один раз, по завершении: запрос размером около 1 КБ, чтобы загрузчик Hades (shim) предложил этот ключ при следующем запуске Hades, и запись об этом накопителе в списке накопителей Hades, которые запускает этот компьютер (HadesDrives), чтобы он узнал накопитель при первом запуске. Больше ничего: он не меняет списки Secure Boot компьютера (db, KEK, PK, dbx), порядок загрузки или запуск другой системы, и ничего из него не остаётся работать.',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'То, что сохранила его диагностика (папка hades-diag), не удалось сохранить, и оно потеряно.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('То, что сохранила его диагностика (папка hades-diag, {0} файл), находится в новом системном разделе, проверено файл за файлом.', 'То, что сохранила его диагностика (папка hades-diag, {0} файла), находится в новом системном разделе, проверено файл за файлом.', 'То, что сохранила его диагностика (папка hades-diag, {0} файлов), находится в новом системном разделе, проверено файл за файлом.',),
         'What stays, because it tells one PC from another': 'Что остаётся, потому что отличает один компьютер от другого',
         'What this graphics card sends is seen when Hades starts.': 'Что передаёт эта видеокарта, видно, когда запускается Hades.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Прочитанное обратно НЕ совпадает с образом: накопитель может выходить из строя. Не используйте его; запишите снова или используйте другой накопитель.',
@@ -15199,7 +16409,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'С включённой диагностикой запустите компьютер с Hades, подождите пять минут, выключите его из меню и вернитесь сюда.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'С включённой диагностикой: файл DIAG-ON.TXT и строка ядра диагностики, как она есть в образе ({0} и {1} мест, ожидалось по 8): система включает её с запуска после первого.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'С включённой диагностикой: файл DIAG-ON.TXT и строка ядра диагностики в его 8 пунктах (initcall_debug=1 log_buf_len=1M), с самого первого запуска.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'Вместе с ними исчезнет всё, что сохранил LibreELEC Hades: его настройки и дополнения.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Записывает образ на USB-накопитель, карту памяти или диск внутри компьютера, который эта система не использует (стирая его целиком); --diagnostics: с включённой диагностикой.',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'Записывает заново из образа систему накопителя с LibreELEC Hades, чтобы исправить или обновить его. Его настройки остаются.',
         'Writing failed. The drive is left without a valid system.': 'Запись не удалась. На накопителе нет допустимой системы.',
         'Writing. Do not unplug the drive until this says it is done.': 'Идёт запись. Не отключайте накопитель, пока здесь не будет сказано, что всё готово.',
         'Writing: {0}% ({1} / {2})': 'Запись: {0}% ({1} / {2})',
@@ -15209,6 +16421,8 @@ TEXTS = {
         'Your settings and add-ons': 'Ваши настройки и дополнения',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'Ваши настройки и дополнения сохраняются. Введите {0}, чтобы скопировать обновление на накопитель:',
         'Your settings and your add-ons stay as they are': 'Ваши настройки и дополнения остаются как есть',
+        'Your settings are as they were: repair the drive again.': 'Ваши настройки такие же, как были: исправьте накопитель ещё раз.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': 'Ваши настройки, дополнения и всё, что вы сохранили в Hades, не затрагиваются. Ни один другой диск не затрагивается.',
         'Your TV': 'Ваш телевизор',
         '{0} B': '{0} Б',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} нельзя установить поверх LibreELEC Hades на накопителе (он для этого слишком стар): вместо этого запишите его образ («write»: он стирает накопитель).',
@@ -15221,6 +16435,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0} нельзя обновить. {1}',
         '{0} cannot be written. {1}': '{0} нельзя записать. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '{0} не удалось размонтировать: {1}. Размонтируйте его перед отключением накопителя.',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('Не удалось прочитать {0} файл или папку на старом разделе, и он потерян.', 'Не удалось прочитать {0} файла или папки на старом разделе, и они потеряны.', 'Не удалось прочитать {0} файлов или папок на старом разделе, и они потеряны.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('Не удалось прочитать {0} файл или папку.', 'Не удалось прочитать {0} файла или папки.', 'Не удалось прочитать {0} файлов или папок.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} файл, сверен с файлом на накопителе', '{0} файла, сверены по одному с файлами на накопителе', '{0} файлов, сверены по одному с файлами на накопителе',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} папка остаётся на накопителе: Hades ещё не убрал из неё имена и адреса. Запустите его один раз, и он это сделает.', '{0} папки остаются на накопителе: Hades ещё не убрал из них имена и адреса. Запустите его один раз, и он это сделает.', '{0} папок остаются на накопителе: Hades ещё не убрал из них имена и адреса. Запустите его один раз, и он это сделает.',),
@@ -15235,6 +16450,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} — не папка.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} — не имя файла обновления (буквы, цифры, «.», «_» и «-», заканчивающееся на .tar).',
         '{0} is not one of the releases offered.': '{0} — не один из предлагаемых выпусков.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} — не самый новый выпуск ({1}). Возврат на накопителе, где есть более новый, может привести к потере настроек, известных только более новому.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} — не самый новый выпуск. Не проверено, что возврат к нему сохраняет всё, что сохранил более новый выпуск: настройки, известные только более новому выпуску, могут быть потеряны или проигнорированы.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} старше, чем LibreELEC Hades на накопителе: более старый выпуск не устанавливается из файла, положенного вручную. Чтобы вернуться, используйте Настройки > LibreELEC > Обновления > Доступные версии в LibreELEC Hades или запишите образ этого выпуска («write»: он стирает накопитель).',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0} — это выпуск, который уже есть на накопителе: LibreELEC Hades с Secure Boot устанавливает из файла, положенного вручную, только более новый выпуск. Ничего не скопировано.',
@@ -15263,6 +16479,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot ile, burada oluşturulan ve yalnızca sürücünün deposunda saklanan bu bilgisayara ait bir anahtarla başlar (openssl programı gerekir).',
         '4K up to {0} Hz': "4K, {0} Hz'ye kadar",
         'A release that LibreELEC Hades has withdrawn: it is not written': "LibreELEC Hades'in geri çektiği bir sürüm: yazılmaz",
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': "Bu bilgisayarın belleniminde, bir LibreELEC Hades'in Secure Boot anahtarını kabul etmek için sonraki başlatmayı bekleyen bir istek var. Bu istek silinsin mi? (evet/hayır)",
         'A sound bar or a receiver counts here when it is on.': 'Ses çubuğu ya da alıcı, açıkken burada sayılır.',
         'An update is the .tar file of a release.': 'Güncelleme, bir sürümün .tar dosyasıdır.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Bir güncelleme yarıda kaldı: Hades başlarken onu tamamlar ya da öncekine döner.',
@@ -15284,6 +16501,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': "Hades'in kaydettiklerini bu bilgisayardaki bir klasöre kopyalar, iç diskten de",
         'Copying...': 'Kopyalanıyor...',
         'Delete the damaged list of this PC? (yes/no)': 'Bu bilgisayarın bozuk listesi silinsin mi? (evet/hayır)',
+        'Deletes it and leaves its space free': 'Siler ve alanını boş bırakır',
+        'Deleting the Hades partitions...': 'Hades bölümleri siliniyor...',
         'DEVICE': 'AYGIT',
         'Display': 'Ekran',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Tamam: sürücü bu bilgisayarın listesinden çıkarıldı (geri okundu); listede {0} sürücü kaldı.', 'Tamam: sürücü bu bilgisayarın listesinden çıkarıldı (geri okundu); listede {0} sürücü kaldı.',),
@@ -15298,6 +16517,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': "Her sürücü LibreELEC Hades'i ve üzerindeki her şeyi korur: yalnızca bu bilgisayarın listesi değişti. Bir sürücüyü başka bir şey için kullanmak için onu bu sistemin araçlarıyla biçimlendirin.",
         'entry “{0}” of the boot menu of the PC': 'bilgisayarın önyükleme menüsünün “{0}” girdisi',
         'ERASE': 'SİL',
+        'Erasing the disk...': 'Disk siliniyor...',
         'Every release of the list has been withdrawn.': 'Listedeki her sürüm geri çekildi.',
         'Everything is in its place': 'Her şey yerinde',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Üzerindeki her şey kaybolur. Silmek ve görüntüyü yazmak için sürücünün adını ({0}) yazın:',
@@ -15327,6 +16547,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '{0} sürümünü bir sonraki başlatmada kendi kendine yükler: imzalı {1}, güncelleme dosyasının yanına kopyalanır ve sistem onu denetler.',
         'It is a boot area of a memory chip.': 'Bir bellek yongasının önyükleme alanıdır.',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'Bilgisayarın içindeki bir disk: üzerindeki her şey kaybolur; başka hiçbir diske dokunulmaz. Silmek ve görüntüyü yazmak için {0}, bir boşluk ve seri numarasının son 4 karakterini yazın:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': 'Yeniden normal bir USB sürücü oldu; Windows, Mac, Linux ve çoğu televizyonun okuyabildiği boş bir exFAT birimi var.',
         'It is not an image of a disk (its size).': 'Bir disk görüntüsü değil (boyutu).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'LibreELEC Hades görüntüleri gibi GPT bölüm tablolu bir disk görüntüsü değil.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Kopyalanmaz: LibreELEC Hades geri çekilmiş bir sürümü yüklemezdi.',
@@ -15341,8 +16562,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'Bölüm tablosu okunamıyor.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'Sektörleri {0} bayt uzunluğunda: LibreELEC Hades yalnızca 512 baytlık sektörleri olan bir diskten başlar.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Seri numarası okunamıyor: bilgisayarın içindeki bir disk yalnızca seri numarası onu ayırt ettiğinde yazılır.',
+        'Its space is free: the disks program of this system can use it for a partition.': 'Alanı boş: bu sistemin disk programı onu bir bölüm için kullanabilir.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Sistem bölümü görüntüden yeniden yazılır. O bölüme elle koyduklarınız kaybolur.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades bu sürümü ({0}) GERİ ÇEKTİ: ilkesi artık yüklenmesine izin vermiyor (büyük olasılıkla bir güvenlik sorunu). Daha yenisini kullanın.',
         'LibreELEC Hades installer for Linux {0}': 'Linux için LibreELEC Hades yükleyicisi {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades kaldırıldı',
+        'LibreELEC Hades is updated': 'LibreELEC Hades güncellendi',
         'LibreELEC Hades on it: its version cannot be read here': 'Üzerinde LibreELEC Hades var: sürümü burada okunamıyor',
         'LibreELEC Hades on it: {0}': 'Üzerinde LibreELEC Hades var: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -15354,6 +16579,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': 'Hiçbir sürücü kullanılamıyor. USB sürücüyü veya bellek kartını takın, birkaç saniye bekleyin ve bunu yeniden çalıştırın.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': 'Bu bilgisayara LibreELEC Hades olan hiçbir sürücü bağlı değil. LibreELEC Hades olan sürücüyü takın ve yeniden deneyin.',
         'No image was found here: give its path, or download one first ("download").': 'Burada görüntü bulunamadı: yolunu verin veya önce bir tane indirin ("download").',
+        'No other disk of this PC is touched.': 'Bu bilgisayarın hiçbir başka diskine dokunulmaz.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Kök anahtarların ilkesi henüz yayımlanmadı: bu programda yazılı anahtarlar kullanılır.',
         'No update file was found here: give its path, or download one first ("download").': 'Burada güncelleme dosyası bulunamadı: yolunu verin veya önce bir tane indirin ("download").',
         'Not as it was written: {0}.': 'Yazıldığı gibi değil: {0}.',
@@ -15370,10 +16596,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'Bu girişte ekran, oyun modlarının yaptığı gibi düşük gecikmeli Dolby Vision sürüm {0} bildiriyor: Hades ayarlarında açın ya da televizyonu o moddan çıkarın.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'Bu Intel grafikte HDR10 filmler Dolby Vision olarak, ayarlarda açarsanız HDR10 olarak çıkar.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Bu Intel grafikte HDR10, Hades ayarlarında açtığınızda çıkar.',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': '{0} üzerinde, ayarlarınız olduğu gibi. Yazılanlar geri okunarak denetlendi.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Bu diskin bölüm tablosunun iki kopyasından biri tam değil. Güvenlik için hiçbir şey silinmedi.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Bu ekranın bildirdiklerinin burada yalnızca bir kısmı okunabildi: Hades başladığında hepsini okur.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Yalnızca nereden geldiğini biliyorsanız devam edin (örneğin kendi derlemeniz). Devam etmek için {0} yazın:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Yalnızca o başlatma için: bilgisayar bir sonraki açıldığında her zamanki gibi başlar. Bilgisayarda başka hiçbir şey değiştirilmez.',
         'Only the keys written in this program are used.': 'Yalnızca bu programda yazılı anahtarlar kullanılır.',
+        'Partition {0}: {1}, {2}': 'Bölüm {0}: {1}, {2}',
         'Partitions and start': 'Bölümler ve başlatma',
         'Picture': 'Görüntü',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Kök anahtarların {0} ilkesi: {1} anahtar, alt sınır {2}, geri çekilen sürümler: {3}.',
@@ -15407,6 +16636,7 @@ TEXTS = {
         'Sound': 'Ses',
         'Space': 'Alan',
         'Speed': 'Hız',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': "LibreELEC Hades'i bir USB sürücüden başlatın: yükleyicisi, onu başka bir sistemle paylaştığı diskten kaldırır.",
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Bilgisayarı o diskten başlatın (bilgisayarın önyükleme menüsü: üreticiye göre F8, F11, F12 veya Esc). İlk başlatma depoyu disk kadar büyük yapar.',
         'Start with Secure Boot': 'Secure Boot ile başlat',
         'Starting': 'Başlatma',
@@ -15423,11 +16653,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': 'Bilgisayarın önyükleme menüsünde şu anda sürücüdeki LibreELEC Hades bölümü için bir girdi yok ve bu program yalnızca böyle bir girdiyi kullanır (kendisi girdi oluşturmaz). Birçok bilgisayar bir USB sürücüyü yalnızca bilgisayar başlarken takılıysa listeler ve bir BIOS güncellemesi listeyi silebilir: sürücüyü takılı bırakın, bilgisayarı bir kez yeniden başlatın ve buradan yeniden deneyin. Hiçbir şey değiştirilmedi.',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': "Bilgisayarın önyükleme menüsünde LibreELEC Hades olan sürücü var ({0}, “{1}” girdisi), ancak bilgisayarın ayarlarında (BIOS'unda) kapalı. Hiçbir şey değiştirilmedi: bu program o ayarları değiştirmez.",
         'The boot menus name the storage of another drive.': 'Önyükleme menüleri başka bir sürücünün depolama alanını gösteriyor.',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': 'Bu görüntünün önyükleme menüleri, bu yükleyicinin tanıdıkları değil (bekleme ve seçenek satırları). Güncelleme için kullanılamaz.',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': 'Bu görüntünün önyükleme menüleri, bu yükleyicinin tanıdıkları değil (iç diskleri gizleyen {0} girdi, 4 bekleniyordu). Bir iç diske yüklemek için kullanılamaz.',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': 'Bu görüntünün önyükleme menüleri, bu yükleyicinin tanıdıkları değil (depolamayı adlandıran {0} girdi, 4 bekleniyordu). Güncelleme için kullanılamaz.',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': 'Bu görüntünün önyükleme menüleri, bu yükleyicinin tanıdıkları değil (önyükleme bölümünü adlandıran {0} yer, 8 veya 12 bekleniyordu). Güncelleme için kullanılamaz.',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'Bilgisayarın önyükleme ayarları okunamıyor. Hiçbir şey değiştirilmedi.',
         'The channel has no release to offer.': 'Kanalda sunulacak bir sürüm yok.',
         'The copy was not made: {0}': 'Kopya yapılamadı: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Tanılama açık: LibreELEC Hades bulduklarını sürücünün LIBREELEC adlı bölümündeki hades-diag klasöründe saklar ve hiçbir yere bir şey göndermez. Kapatmak için oradaki DIAG-ON.TXT dosyasının adını yeniden DIAG-OFF.TXT yapın.',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': 'Disk, onu seçtiğinizden beri değişti. Hiçbir şey yazılmadı: yeniden seçin.',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'Disk boş: başka bir iş için kullanmadan önce bu sistemin araçlarıyla biçimlendirin.',
         'The download failed: {0}': 'İndirme başarısız oldu: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Sürücü hazırlanırken değişti. Hiçbir şey yazılmadı: baştan başlayın.',
         'The drive could not be read': 'Sürücü okunamadı',
@@ -15440,9 +16675,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': "Bu bilgisayarın bellenimi, Linux önyükleme programlarının kullandığı Microsoft sertifikasına (“Microsoft 3rd Party UEFI CA”) sahip değil, bu yüzden Hades Secure Boot açıkken başlamaz. BIOS'ta “Allow Microsoft 3rd Party UEFI CA” veya benzerini bulun ve açın.",
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades ilk kez başladığında mavi bir ekran görünür (normaldir). “Enroll MOK”, “Continue”, “Yes” seçin, bu yükleyicinin bitince size gösterdiği 4 haneli kodu yazın ve “Reboot” seçin. Bir kez yapılır; bundan sonra Hades soru sormadan başlar.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades ilk kez başladığında mavi bir ekran görünür. “Enroll MOK”, “Continue”, “Yes” seçin, bu kodu yazın ve “Reboot” seçin. Yalnızca bir kez sorulur. Kodu o zamana kadar saklayın.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': 'O diskteki Hades deposu okunamıyor (ayarlarınızı tutan bölüm beklenen biçimde değil). Hiçbir şeye dokunulmadı.',
         'The heaviest films in 4K need {0} MB/s at most.': 'En ağır 4K filmler en çok {0} MB/sn ister.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Sürücünün kimlikleri değiştirilemedi ve olduğu gibi kaldı: bu bilgisayarı iki sürücü de bağlıyken başlatmayın.',
         'The image does not fit on the drive.': 'Görüntü sürücüye sığmıyor.',
+        'The image does not have the partition table of a Hades image.': 'Görüntünün bir Hades görüntüsünün bölüm tablosu yok.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Görüntü {1} değil, {0} bayttan sonra bitti: tam değil.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Görüntü dosyası denetlendikten sonra değişti. Hiçbir şey yazılmadı: komutu yeniden çalıştırın.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Görüntü dosyası yazılırken değişti. Sürücüde geçerli bir sistem kalmadı: görüntüyü yeniden yazın.',
@@ -15464,6 +16701,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': "Hades'in NVIDIA sürücüleri GeForce GTX 750 ile başlar. İşlemcinin kendi grafiği varsa televizyonu anakartın bağlantı noktasına bağlayın.",
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Orada bunların diğer kopyaları (SHA256SUMS (1) gibi) de bu dosyaya ait değil.',
         'The partition table, the boot menus and everything that starts Hades are in place.': "Bölüm tablosu, önyükleme menüleri ve Hades'i başlatan her şey yerinde.",
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': "Bu diskte LibreELEC Hades'e benzeyen bölümler tek bir kurulum olarak görülmüyor: önyükleme menüleri onu sonraki bölümle başlatmıyor. Güvenlik için hiçbir şey silinmedi.",
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Bilgisayar yeniden başlamadı. Hiçbir şey ayarlı kalmadı: istediğinizde bunu yeniden çalıştırın.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'Bilgisayar bunu kabul etmedi. Hiçbir şey değiştirilmedi ve bilgisayar yeniden başlatılmıyor.',
         'The PC restarts and starts LibreELEC Hades from:': "Bilgisayar yeniden başlar ve LibreELEC Hades'i şuradan başlatır:",
@@ -15482,8 +16720,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "Bu Hades'in deposu düzgün kapatılmamış: Hades'i başlatın, kapatın ve yeniden güncelleyin. Hiçbir şey değiştirilmedi.",
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Sistem bu sürücüdeki LibreELEC Hades bölümlerini henüz göstermiyor: sürücüyü çıkarıp yeniden takın.',
         'The system partition could not be read whole.': 'Sistem bölümü tam olarak okunamadı.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'O diskin sistem bölümü {0}, bu görüntüninki {1}: güncellenemez, sıfırdan yüklenmesi gerekir. Hiçbir şeye dokunulmadı.',
         'The two copies of its table of files are not the same.': 'Dosya tablosunun iki kopyası aynı değil.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Güncelleme sürücüye kopyalanamadı: {0}. Ondan hiçbir şey bırakılmadı.',
+        'The whole disk is erased, with these partitions:': 'Diskin tamamı şu bölümlerle birlikte silinir:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Bu dosyanın yanında bir SHA256SUMS.sig var, ancak SHA256SUMS yok.',
         'There is no drive {0}.': '{0} sürücüsü yok.',
         'There is no file {0}.': '{0} dosyası yok.',
@@ -15493,7 +16733,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': 'Görüntünün sistem bölümünde Secure Boot için yeterli yer yok.',
         'There is nothing saved': 'Kaydedilmiş bir şey yok',
         'There is nothing to repair.': 'Onarılacak bir şey yok.',
+        'There was no room for its oldest starts, which are lost: {0}.': 'En eski başlatmaları için yer yoktu, bunlar kayboldu: {0}.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Bu diğer güncellemeler güncelleme klasöründe ve sistem bunun yerine onlardan birini yüklerdi: {0}. Kaldırmak için {1} yazın:',
+        'These partitions are deleted:': 'Şu bölümler silinir:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'Buradan okunamadılar. Hades başladığında onları denetler; buradan onlara dokunulmaz.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': "Hades'in ses ayarlarında doğrudan geçişe (passthrough) izin verdiğinizde oldukları gibi çıkarlar.",
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'Bu ekran, ilk sinyaliyle Dolby Vision sürüm {0} bildiriyor: Hades ayarlarında açın.',
@@ -15502,6 +16744,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'Bu ekran Dolby Vision kabul ediyor ve Hades onu HDMI ile gönderir: ekranı bu bilgisayarın bir HDMI çıkışına bağlayın.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Bu sürücü bütünüyle SİLİNECEK ve yalnızca LibreELEC Hades için bırakılacak:',
         'This graphics card can send {0} to your TV.': 'Bu ekran kartı televizyonunuza {0} gönderebilir.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'Bu Hades anahtarını saklıyor: GRUB ve çekirdek onunla yeniden imzalandı ve bilgisayar onu zaten kabul ediyor.',
         'This image cannot start with Secure Boot.': 'Bu görüntü Secure Boot ile başlayamaz.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': "Bu görüntü Secure Boot ile başlayamaz: Secure Boot'un ihtiyaç duyduğu programları içermiyor (/secureboot klasöründeki shimx64.efi ve mmx64.efi).",
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Bu görüntü Secure Boot ile başlayamaz: içinde zaten {0} var, yani daha önce Secure Boot ile başlayacak şekilde hazırlanmış. Görüntüyü indirildiği haliyle kullanın.',
@@ -15525,6 +16768,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'Bu sistem bir sanal makinede çalışıyor: bunlar o makinenin özellikleri, bir bilgisayarın ve televizyonunun değil.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Bu güncelleme {0} sürücüsüne yeni bir kimlik verir. Ayarlarınız ve eklentileriniz kalır.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': "Adaptör için Hades'in ayarlarında, ulaşıp ulaşmadığını gösteren bir test var.",
+        'To continue, type {0}:': 'Devam etmek için {0} yazın:',
         'To repair it: {0}': 'Onarmak için: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Televizyonu açın ve yeniden bakın: bu ondan okunur. Hades de başlarken bunu kendisi okur.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Bağlı iki sürücü birbirinin kopyası: {0} ve {1}. Bilgisayarınız açılırken bunları karıştırabilir.',
@@ -15536,9 +16780,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': "Hades'in içinden güncellemek için yaklaşık {0} boş alan gerekir; bu programdan ise hiç gerekmez.",
         'Use {0}? (yes/no)': '{0} kullanılsın mı? (evet/hayır)',
         'VERSION': 'SÜRÜM',
+        'What else is on that disk stays as it is.': 'O diskteki diğer her şey olduğu gibi kalır.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': "GitHub'ın verdiği LibreELEC Hades tarafından İMZALANMAMIŞ ve hiçbir şey indirilmiyor: {0}",
         'What it took out': 'Çıkardıkları',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': "Bitince bu bilgisayarın bellenimine bir kez yazdığı şey: Hades'in önyükleme programının (shim) bu anahtarı Hades'in bir sonraki başlatılışında sunması için yaklaşık 1 KB'lık bir istek ve bu sürücünün, bu bilgisayarın başlattığı Hades sürücüleri listesindeki kaydı (HadesDrives); böylece sürücüyü ilk başlatılışında tanır. Başka hiçbir şey: bilgisayarın Secure Boot listelerini (db, KEK, PK, dbx), önyükleme sırasını veya başka bir sistemin başlatılmasını değiştirmez ve hiçbir parçası çalışır durumda kalmaz.",
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Tanılamasının kaydettikleri (hades-diag klasörü) saklanamadı ve kayboldu.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('Tanılamasının kaydettikleri (hades-diag klasörü, {0} dosya) yeni sistem bölümünde, dosya dosya denetlendi.', 'Tanılamasının kaydettikleri (hades-diag klasörü, {0} dosya) yeni sistem bölümünde, dosya dosya denetlendi.',),
         'What stays, because it tells one PC from another': 'Bir bilgisayarı diğerinden ayırdığı için kalanlar',
         'What this graphics card sends is seen when Hades starts.': 'Bu ekran kartının gönderdikleri Hades başlayınca görülür.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Geri okunan görüntüyle EŞLEŞMİYOR: sürücü bozuluyor olabilir. Kullanmayın; yeniden yazın veya başka bir sürücü kullanın.',
@@ -15551,7 +16798,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Tanılama açıkken bilgisayarı Hades ile başlatın, beş dakika bekleyin, menüsünden kapatın ve buraya dönün.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Tanılama açık: DIAG-ON.TXT dosyası ve tanılamanın çekirdek satırı görüntüdeki haliyle ({0} ve {1} yerde, her birinden 8 bekleniyordu): sistem onu ilk başlatmadan sonraki başlatmadan itibaren açar.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Tanılama açık: DIAG-ON.TXT dosyası ve tanılamanın çekirdek satırı 8 girdisinde (initcall_debug=1 log_buf_len=1M), en ilk başlatmadan itibaren.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': "Onlarla birlikte LibreELEC Hades'in kaydettiği her şey gider: ayarları ve eklentileri.",
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Bir görüntüyü USB sürücüye, bellek kartına veya bilgisayarın içinde bu sistemin kullanmadığı bir diske yazar (tamamen siler); --diagnostics: tanılama açık olarak.',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'LibreELEC Hades bulunan bir sürücünün sistemini, onarmak veya güncellemek için bir görüntüden yeniden yazar. Ayarları kalır.',
         'Writing failed. The drive is left without a valid system.': 'Yazma başarısız oldu. Sürücüde geçerli bir sistem kalmadı.',
         'Writing. Do not unplug the drive until this says it is done.': 'Yazılıyor. Burada bittiği yazana kadar sürücüyü çıkarmayın.',
         'Writing: {0}% ({1} / {2})': 'Yazılıyor: %{0} ({1} / {2})',
@@ -15561,6 +16810,8 @@ TEXTS = {
         'Your settings and add-ons': 'Ayarlarınız ve eklentileriniz',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': 'Ayarlarınız ve eklentileriniz korunur. Güncellemeyi sürücüye kopyalamak için {0} yazın:',
         'Your settings and your add-ons stay as they are': 'Ayarlarınız ve eklentileriniz olduğu gibi kalır',
+        'Your settings are as they were: repair the drive again.': 'Ayarlarınız olduğu gibi duruyor: sürücüyü yeniden onarın.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': "Ayarlarınıza, eklentilerinize ve Hades'te kaydettiğiniz her şeye dokunulmaz. Hiçbir başka diske dokunulmaz.",
         'Your TV': 'Televizyonunuz',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0}, sürücüdeki LibreELEC Hades\'in üzerine yüklenemez (ona göre çok eski): bunun yerine görüntüsünü yazın ("write": sürücüyü siler).',
@@ -15573,6 +16824,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0} güncellenemez. {1}',
         '{0} cannot be written. {1}': '{0} yazılamaz. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '{0} bağlantısı kesilemedi: {1}. Sürücüyü çıkarmadan önce bağlantısını kesin.',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('{0} dosya veya klasör eski bölümde okunamadı ve kayboldu.', '{0} dosya veya klasör eski bölümde okunamadı ve kayboldu.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('{0} dosya ya da klasör okunamadı.', '{0} dosya ya da klasör okunamadı.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} dosya, sürücüdekiyle karşılaştırıldı', '{0} dosya, sürücüdekilerle tek tek karşılaştırıldı',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} klasör sürücüde kalıyor: Hades adları ve adresleri henüz çıkarmadı. Bir kez başlatın, çıkarır.', '{0} klasör sürücüde kalıyor: Hades adları ve adresleri henüz çıkarmadı. Bir kez başlatın, çıkarır.',),
@@ -15587,6 +16839,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} bir klasör değil.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} bir güncelleme dosyası adı değil (harfler, rakamlar, ".", "_" ve "-"; .tar ile biter).',
         '{0} is not one of the releases offered.': '{0} sunulan sürümlerden biri değil.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} en yeni sürüm ({1}) değil. Daha yenisi olan bir sürücüde geri gitmek, yalnızca daha yeninin bildiği ayarları kaybettirebilir.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} en yeni sürüm değil. Ona geri dönmenin daha yeni bir sürümün kaydettiği her şeyi koruduğu doğrulanmadı: yalnızca daha yeni bir sürümün bildiği ayarlar kaybolabilir veya yok sayılabilir.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0}, sürücüdeki LibreELEC Hades\'ten eski: eski bir sürüm elle konan dosyadan yüklenmez. Geri dönmek için LibreELEC Hades\'te Ayarlar > LibreELEC > Güncellemeler > Kullanılabilir Sürümler\'i kullanın veya o sürümün görüntüsünü yazın ("write": sürücüyü siler).',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0}, sürücüde zaten bulunan sürüm: Secure Boot ile LibreELEC Hades, elle konan bir dosyadan yalnızca daha yeni bir sürümü yükler. Hiçbir şey kopyalanmadı.',
@@ -15615,6 +16868,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot：以 Secure Boot 启动，使用这台电脑的密钥，该密钥在此生成，只保存在驱动器的存储中（需要 openssl 程序）。',
         '4K up to {0} Hz': '4K，最高 {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'LibreELEC Hades 已撤回的版本：不会写入',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': '这台电脑的固件中有一个请求在等待下次启动：接受某个 LibreELEC Hades 的 Secure Boot 密钥。要删除该请求吗？（是/否）',
         'A sound bar or a receiver counts here when it is on.': '回音壁或功放开启时也计算在内。',
         'An update is the .tar file of a release.': '更新是某个版本的 .tar 文件。',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '有一次更新中途中断：Hades 启动时会完成它，或恢复到之前的版本。',
@@ -15636,6 +16890,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': '将 Hades 保存的内容复制到此电脑的文件夹中，也可从内部磁盘复制',
         'Copying...': '正在复制……',
         'Delete the damaged list of this PC? (yes/no)': '要删除这台电脑已损坏的列表吗？（是/否）',
+        'Deletes it and leaves its space free': '将其删除，并腾出空间',
+        'Deleting the Hades partitions...': '正在删除 Hades 分区……',
         'DEVICE': '设备',
         'Display': '显示器',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('完成：该驱动器已从这台电脑的列表中移除（已回读验证）；列表中还剩 {0} 个驱动器。',),
@@ -15650,6 +16906,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '每个驱动器都保留 LibreELEC Hades 及其上的所有内容：只有这台电脑的列表改变了。要把驱动器用于其他用途，请用此系统的工具将其格式化。',
         'entry “{0}” of the boot menu of the PC': '电脑引导菜单中的“{0}”项',
         'ERASE': '清除',
+        'Erasing the disk...': '正在清除磁盘……',
         'Every release of the list has been withdrawn.': '列表中的所有版本均已被撤回。',
         'Everything is in its place': '一切就位',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': '其上的所有内容都将丢失。请输入该驱动器的名称（{0}）以清除它并写入镜像：',
@@ -15679,6 +16936,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '下次启动时它会自动安装 {0}：已签名的 {1} 会复制到更新文件旁边，系统会对其进行检查。',
         'It is a boot area of a memory chip.': '它是存储芯片的引导区。',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': '这是电脑内部的磁盘：其上的所有内容都将丢失；其他磁盘都不会被改动。请输入 {0}、一个空格和其序列号的最后 4 个字符，以清除它并写入镜像：',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': '它又是一个普通的 USB 驱动器了，带有一个空的 exFAT 卷，Windows、Mac、Linux 和大多数电视都能读取。',
         'It is not an image of a disk (its size).': '它不是磁盘镜像（根据其大小判断）。',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': '它不是带有 GPT 分区表的磁盘镜像，而 LibreELEC Hades 的镜像都是如此。',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': '未复制：LibreELEC Hades 不会安装已被撤回的版本。',
@@ -15693,8 +16951,12 @@ TEXTS = {
         'Its partition table cannot be read.': '无法读取其分区表。',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': '它的扇区为 {0} 字节：LibreELEC Hades 只能从扇区为 512 字节的磁盘启动。',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': '无法读取其序列号：只有当序列号能区分电脑内部的磁盘时，才会写入它。',
+        'Its space is free: the disks program of this system can use it for a partition.': '其空间已腾出：可以用本系统的磁盘程序在上面创建分区。',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': '其系统分区会用镜像重新写入。你手动放进该分区的内容会丢失。',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades 已撤回此版本（{0}）：其策略不再允许安装它（很可能是存在安全问题）。请使用较新的版本。',
         'LibreELEC Hades installer for Linux {0}': '适用于 Linux 的 LibreELEC Hades 安装程序 {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades 已移除',
+        'LibreELEC Hades is updated': 'LibreELEC Hades 已更新',
         'LibreELEC Hades on it: its version cannot be read here': '其中的 LibreELEC Hades：在此处无法读取其版本',
         'LibreELEC Hades on it: {0}': '其中的 LibreELEC Hades：{0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}。',
@@ -15706,6 +16968,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': '没有可用的驱动器。请插入 USB 驱动器或存储卡，等待几秒钟后再次运行。',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': '这台电脑上没有连接含有 LibreELEC Hades 的驱动器。请插入含有 LibreELEC Hades 的驱动器后重试。',
         'No image was found here: give its path, or download one first ("download").': '这里没有找到镜像：请提供其路径，或先下载一个（“download”）。',
+        'No other disk of this PC is touched.': '这台电脑的其他磁盘都不会被改动。',
         'No policy of the root keys is published yet: the keys written in this program are used.': '尚未发布根密钥的策略：使用写在本程序中的密钥。',
         'No update file was found here: give its path, or download one first ("download").': '这里没有找到更新文件：请提供其路径，或先下载一个（“download”）。',
         'Not as it was written: {0}.': '与写入时不一致：{0}。',
@@ -15722,10 +16985,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': '在此输入端口上，显示器声明的是低延迟的 Dolby Vision 版本 {0}，游戏模式即是如此：请在 Hades 的设置中打开它，或退出电视的该模式。',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': '在此 Intel 显卡上，HDR10 影片以 Dolby Vision 输出；如果在设置中打开，则以 HDR10 输出。',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': '在此 Intel 显卡上，在 Hades 的设置中打开后即可输出 HDR10。',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': '在 {0} 上，你的设置保持原样。已通过回读写入的内容进行检查。',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': '该磁盘分区表的两个副本中有一个不完整。为安全起见，未删除任何内容。',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': '在这里只能读取此显示器所声明内容的一部分：Hades 启动时会全部读取。',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '只有在你知道它的来源时才继续（例如你自己构建的镜像）。输入 {0} 继续：',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': '仅限这一次启动：电脑下次启动时会像往常一样启动。电脑的其他设置不会改变。',
         'Only the keys written in this program are used.': '仅使用写在本程序中的密钥。',
+        'Partition {0}: {1}, {2}': '分区 {0}：{1}，{2}',
         'Partitions and start': '分区与启动',
         'Picture': '画面',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': '根密钥策略 {0}：{1} 个密钥，下限 {2}，已撤回的版本：{3}。',
@@ -15759,6 +17025,7 @@ TEXTS = {
         'Sound': '声音',
         'Space': '空间',
         'Speed': '速度',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': '请从 USB 驱动器启动 LibreELEC Hades：它的安装程序会将其从与其他系统共用的磁盘上移除。',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': '从该磁盘启动电脑（电脑的引导菜单：F8、F11、F12 或 Esc，视厂商而定）。首次启动会把存储扩大到磁盘的大小。',
         'Start with Secure Boot': '以 Secure Boot 启动',
         'Starting': '启动',
@@ -15775,11 +17042,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': '电脑的引导菜单中目前没有该驱动器上 LibreELEC Hades 分区的条目，而此程序只使用这样的条目（它不会创建条目）。许多电脑只有在启动时已插入 USB 驱动器的情况下才会列出它，而且更新 BIOS 可能会清除该列表：请让驱动器保持插着，重启一次电脑，然后从这里重试。未做任何更改。',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': '电脑的引导菜单中有含 LibreELEC Hades 的驱动器（{0}，条目“{1}”），但它在电脑的设置（BIOS）中被关闭了。未做任何更改：本程序不会更改这些设置。',
         'The boot menus name the storage of another drive.': '引导菜单指向了另一个驱动器的存储。',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': '此镜像的引导菜单与本安装程序所识别的不一致（其等待时间和选项所在的行）。无法用它来更新。',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': '此镜像的引导菜单与本安装程序所识别的不一致（隐藏内部磁盘的条目有 {0} 个，预期为 4 个）。无法用它来安装到内部磁盘。',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': '此镜像的引导菜单与本安装程序所识别的不一致（指明存储位置的条目有 {0} 个，预期为 4 个）。无法用它来更新。',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': '此镜像的引导菜单与本安装程序所识别的不一致（指明引导分区的位置有 {0} 处，预期为 8 处或 12 处）。无法用它来更新。',
         'The boot settings of the PC cannot be read. Nothing was changed.': '无法读取电脑的启动设置。未做任何更改。',
         'The channel has no release to offer.': '该频道没有可提供的版本。',
         'The copy was not made: {0}': '未能复制：{0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': '诊断已开启：LibreELEC Hades 会把发现的内容保存在驱动器上名为 LIBREELEC 的部分的 hades-diag 文件夹中，不会向任何地方发送任何内容。要关闭它，请把那里的 DIAG-ON.TXT 文件重新命名为 DIAG-OFF.TXT。',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': '自你选择以来，该磁盘已发生变化。未写入任何内容：请重新选择。',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': '磁盘是空的：用于其他用途之前，请先用本系统的工具将其格式化。',
         'The download failed: {0}': '下载失败：{0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': '驱动器在准备过程中发生了变化。未写入任何内容：请重新开始。',
         'The drive could not be read': '无法读取驱动器',
@@ -15792,9 +17064,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': '这台电脑的固件没有 Linux 引导程序所使用的 Microsoft 证书（“Microsoft 3rd Party UEFI CA”），因此开启 Secure Boot 时 Hades 无法启动。请在 BIOS 中查找“Allow Microsoft 3rd Party UEFI CA”或类似选项，并将其开启。',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades 首次启动时会出现一个蓝色屏幕（这是正常的）。请选择“Enroll MOK”、“Continue”、“Yes”，输入安装程序完成时向你显示的 4 位数字代码，然后选择“Reboot”。这只需做一次；此后 Hades 启动时不再有任何提问。',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades 首次启动时会出现一个蓝色屏幕。请选择“Enroll MOK”、“Continue”、“Yes”，输入此代码，然后选择“Reboot”。只会询问一次。在此之前请保管好该代码。',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': '无法读取该磁盘上的 Hades 存储（保存你的设置的分区不是预期的格式）。未改动任何内容。',
         'The heaviest films in 4K need {0} MB/s at most.': '码率最高的 4K 影片最多需要 {0} MB/s。',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': '无法更改驱动器的标识符，它们保持原样：请不要在两个驱动器都连接时启动这台电脑。',
         'The image does not fit on the drive.': '镜像无法放入该驱动器。',
+        'The image does not have the partition table of a Hades image.': '该镜像没有 Hades 镜像的分区表。',
         'The image ended after {0} bytes, not {1}: it is not whole.': '镜像在 {0} 字节后就结束了，而不是 {1} 字节：它不完整。',
         'The image file changed after it was checked. Nothing was written: run this again.': '镜像文件在检查后发生了变化。未写入任何内容：请重新运行该命令。',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': '镜像文件在写入过程中发生了变化。驱动器上已没有有效的系统：请重新写入镜像。',
@@ -15816,6 +17090,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Hades 的 NVIDIA 驱动程序从 GeForce GTX 750 开始支持。如果处理器自带显卡，请将电视连接到主板上的接口。',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': '那里的其他副本（例如 SHA256SUMS (1)）同样不属于此文件。',
         'The partition table, the boot menus and everything that starts Hades are in place.': '分区表、引导菜单以及启动 Hades 所需的一切都已就位。',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': '该磁盘上看起来像 LibreELEC Hades 的分区未被识别为同一个安装：其引导菜单并不会用其后的分区来启动它。为安全起见，未删除任何内容。',
         'The PC did not restart. Nothing is left set: run this again when you want.': '电脑没有重启。没有留下任何设置：需要时请再次运行。',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': '电脑没有接受它。未做任何更改，电脑也不会重启。',
         'The PC restarts and starts LibreELEC Hades from:': '电脑将重启，并从以下位置启动 LibreELEC Hades：',
@@ -15834,8 +17109,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '此 Hades 的存储没有被正常关闭：请启动 Hades，将其关机，然后再次更新。未做任何更改。',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': '系统尚未显示此驱动器上的 LibreELEC Hades 分区：请拔出后重新插入。',
         'The system partition could not be read whole.': '系统分区未能完整读取。',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': '该磁盘的系统分区为 {0}，而此镜像的为 {1}：无法更新，必须全新安装。未改动任何内容。',
         'The two copies of its table of files are not the same.': '其文件表的两份副本不一致。',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '无法将更新复制到驱动器：{0}。未留下任何部分。',
+        'The whole disk is erased, with these partitions:': '将清除整个磁盘，包括以下分区：',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': '此文件旁边有 SHA256SUMS.sig，但没有 SHA256SUMS。',
         'There is no drive {0}.': '没有驱动器 {0}。',
         'There is no file {0}.': '没有文件 {0}。',
@@ -15845,7 +17122,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': '镜像的系统分区中没有足够的空间来支持 Secure Boot。',
         'There is nothing saved': '没有保存任何内容',
         'There is nothing to repair.': '没有需要修复的内容。',
+        'There was no room for its oldest starts, which are lost: {0}.': '没有足够的空间容纳其最早的几次启动，它们已丢失：{0}。',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': '更新文件夹中还有这些其他更新，系统会安装其中之一，而不是这个：{0}。输入 {1} 将它们移除：',
+        'These partitions are deleted:': '将删除以下分区：',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': '在这里无法读取它们。Hades 启动时会进行检查，从这里不会触碰它们。',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': '在 Hades 的音频设置中允许直通（passthrough）后，它们会原样输出。',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': '此显示器声明支持 Dolby Vision 版本 {0}，使用其最初的信号：请在 Hades 的设置中打开它。',
@@ -15854,6 +17133,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': '此显示器接受 Dolby Vision，而 Hades 通过 HDMI 发送：请将它连接到此电脑的 HDMI 接口。',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': '此驱动器将被整个清除，并仅留给 LibreELEC Hades 使用：',
         'This graphics card can send {0} to your TV.': '此显卡可以向你的电视发送 {0}。',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': '此 Hades 保存着自己的密钥：GRUB 和内核已用它重新签名，电脑已经接受了它。',
         'This image cannot start with Secure Boot.': '此镜像无法以 Secure Boot 启动。',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': '此镜像无法以 Secure Boot 启动：它不含 Secure Boot 所需的程序（/secureboot 文件夹中的 shimx64.efi 和 mmx64.efi）。',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': '此镜像无法以 Secure Boot 启动：它已经含有 {0}，说明之前已被处理为以 Secure Boot 启动。请使用下载时的原始镜像。',
@@ -15877,6 +17157,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': '本系统正在虚拟机中运行：这里显示的是虚拟机的情况，而不是一台电脑及其电视。',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': '此更新会为 {0} 设置新的标识符。您的设置和插件会保留。',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': '如果使用转接器，Hades 的设置中有一项测试，可显示信号是否到达。',
+        'To continue, type {0}:': '要继续，请输入 {0}：',
         'To repair it: {0}': '修复方法：{0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': '请打开电视并重新查看：这些信息是从电视读取的。Hades 启动时也会自行读取。',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '两个已连接的驱动器互为副本：{0} 和 {1}。电脑启动时可能会把它们弄混。',
@@ -15888,9 +17169,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': '从 Hades 内部更新约需 {0} 可用空间；用本程序更新则不需要。',
         'Use {0}? (yes/no)': '使用 {0}？（是/否）',
         'VERSION': '版本',
+        'What else is on that disk stays as it is.': '该磁盘上的其他内容保持不变。',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'GitHub 返回的内容没有 LibreELEC Hades 的签名，因此不会下载任何内容：{0}',
         'What it took out': '去除了什么',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '它在完成时会向这台电脑的固件写入一次的内容：一个约 1 KB 的请求，要求 Hades 的引导程序（shim）在 Hades 下次启动时提供该密钥；以及此驱动器在这台电脑所启动的 Hades 驱动器列表（HadesDrives）中的条目，以便在首次启动时认出该驱动器。仅此而已：它不会更改电脑的 Secure Boot 列表（db、KEK、PK、dbx）、启动顺序或其他系统的启动，也不会有任何东西继续运行。',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': '其诊断程序保存的内容（文件夹 hades-diag）无法保留，已丢失。',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('其诊断程序保存的内容（文件夹 hades-diag，{0} 个文件）已在新的系统分区中，并已逐个文件检查。',),
         'What stays, because it tells one PC from another': '保留了什么（用于区分不同的电脑）',
         'What this graphics card sends is seen when Hades starts.': '此显卡发送什么，要在 Hades 启动时才能看到。',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': '回读的内容与镜像不一致：驱动器可能正在损坏。请不要使用它；请重新写入，或使用另一个驱动器。',
@@ -15903,7 +17187,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': '打开诊断后，用 Hades 启动电脑，等待五分钟，从其菜单关机，然后回到这里。',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': '已开启诊断：文件 DIAG-ON.TXT，以及镜像中的诊断内核行（{0} 处和 {1} 处，各应有 8 处）：系统从第一次启动之后就会开启它。',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': '已开启诊断：文件 DIAG-ON.TXT，以及其 8 个条目上的诊断内核行（initcall_debug=1 log_buf_len=1M），从第一次启动起就生效。',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'LibreELEC Hades 保存的所有内容也会随之删除：它的设置和插件。',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': '把镜像写入 USB 驱动器、存储卡或此系统未使用的电脑内部磁盘（会将其整个清除）；--diagnostics：开启诊断。',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': '用镜像重新写入装有 LibreELEC Hades 的驱动器的系统，以进行修复或更新。其设置会保留。',
         'Writing failed. The drive is left without a valid system.': '写入失败。驱动器上没有有效的系统。',
         'Writing. Do not unplug the drive until this says it is done.': '正在写入。在这里显示完成之前，请不要拔出驱动器。',
         'Writing: {0}% ({1} / {2})': '正在写入：{0}%（{1} / {2}）',
@@ -15913,6 +17199,8 @@ TEXTS = {
         'Your settings and add-ons': '你的设置和附加组件',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': '你的设置和附加组件会保留。输入 {0} 将更新复制到驱动器：',
         'Your settings and your add-ons stay as they are': '你的设置和附加组件保持不变',
+        'Your settings are as they were: repair the drive again.': '你的设置保持原样：请再次修复驱动器。',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': '你的设置、附加组件以及你在 Hades 中保存的任何内容都不会被改动。不会改动其他任何磁盘。',
         'Your TV': '你的电视',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '无法把 {0} 安装到驱动器上的 LibreELEC Hades 之上（驱动器上的版本太旧）：请改为写入它的镜像（“write”：它会清除驱动器）。',
@@ -15925,6 +17213,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '无法更新 {0}。{1}',
         '{0} cannot be written. {1}': '无法写入 {0}。{1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '无法卸载 {0}：{1}。请在拔出驱动器之前先卸载它。',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('旧分区上有 {0} 个文件或文件夹无法读取，已丢失。',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('{0} 个文件或文件夹无法读取。',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} 个文件，已逐一与驱动器上的文件比对',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} 个文件夹留在驱动器上：Hades 尚未去除其中的名称和地址。启动一次即可完成。',),
@@ -15939,6 +17228,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} 不是文件夹。',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} 不是有效的更新文件名（字母、数字、“.”、“_”和“-”，以 .tar 结尾）。',
         '{0} is not one of the releases offered.': '{0} 不是所提供的版本之一。',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} 不是最新版本（{1}）。在已有较新版本的驱动器上回退，可能会丢失只有较新版本才认识的设置。',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} 不是最新版本。回退到它并不保证能保留较新版本保存的所有内容：只有较新版本才认识的设置可能会丢失或被忽略。',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} 比驱动器上的 LibreELEC Hades 更旧：不会根据手动放置的文件安装较旧的版本。要回退，请在 LibreELEC Hades 中使用 设置 > LibreELEC > 更新 > 可用版本，或者写入该版本的镜像（“write”：它会清除驱动器）。',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0} 就是驱动器上已有的版本：启用 Secure Boot 的 LibreELEC Hades 只会根据手动放置的文件安装更新的版本。未复制。',
@@ -15967,6 +17257,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot：以 Secure Boot 啟動，使用這台電腦的金鑰，該金鑰在此產生，只保存在磁碟機的儲存空間中（需要 openssl 程式）。',
         '4K up to {0} Hz': '4K，最高 {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'LibreELEC Hades 已撤回的版本：不會寫入',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': '這台電腦的韌體中有一個要求在等待下次啟動：接受某個 LibreELEC Hades 的 Secure Boot 金鑰。要刪除該要求嗎？（是/否）',
         'A sound bar or a receiver counts here when it is on.': '聲霸或擴大機開啟時也計算在內。',
         'An update is the .tar file of a release.': '更新檔就是某個版本的 .tar 檔案。',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '有一次更新中途中斷：Hades 啟動時會完成它，或回復到先前的版本。',
@@ -15988,6 +17279,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': '將 Hades 儲存的內容複製到此電腦的資料夾中，也可從內部磁碟複製',
         'Copying...': '正在複製……',
         'Delete the damaged list of this PC? (yes/no)': '要刪除這台電腦已損壞的清單嗎？（是/否）',
+        'Deletes it and leaves its space free': '將其刪除，並騰出空間',
+        'Deleting the Hades partitions...': '正在刪除 Hades 分割區……',
         'DEVICE': '裝置',
         'Display': '顯示器',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('完成：該磁碟機已從這台電腦的清單中移除（已讀回驗證）；清單中還剩 {0} 個磁碟機。',),
@@ -16002,6 +17295,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '每個磁碟機都保留 LibreELEC Hades 及其中的所有內容：只有這台電腦的清單變更了。要將磁碟機用於其他用途，請用此系統的工具將其格式化。',
         'entry “{0}” of the boot menu of the PC': '電腦開機選單中的「{0}」項目',
         'ERASE': '清除',
+        'Erasing the disk...': '正在清除磁碟……',
         'Every release of the list has been withdrawn.': '清單中的所有版本都已被撤回。',
         'Everything is in its place': '一切就緒',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': '其中所有內容都會遺失。請輸入該磁碟機的名稱（{0}）以清除它並寫入映像檔：',
@@ -16031,6 +17325,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '下次啟動時它會自動安裝 {0}：已簽署的 {1} 會複製到更新檔旁邊，系統會對其進行檢查。',
         'It is a boot area of a memory chip.': '它是記憶體晶片的開機區。',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': '這是電腦內部的磁碟：其中所有內容都會遺失；其他磁碟都不會被變更。請輸入 {0}、一個空格及其序號的最後 4 個字元，以清除它並寫入映像檔：',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': '它又是一個普通的 USB 磁碟機了，帶有一個空的 exFAT 磁碟區，Windows、Mac、Linux 和大多數電視都能讀取。',
         'It is not an image of a disk (its size).': '它不是磁碟映像檔（依其大小判斷）。',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': '它不是具有 GPT 分割表的磁碟映像檔，而 LibreELEC Hades 的映像檔皆是如此。',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': '未複製：LibreELEC Hades 不會安裝已被撤回的版本。',
@@ -16045,8 +17340,12 @@ TEXTS = {
         'Its partition table cannot be read.': '無法讀取其分割表。',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': '它的磁區為 {0} 位元組：LibreELEC Hades 只能從磁區為 512 位元組的磁碟啟動。',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': '無法讀取其序號：只有在序號能區分電腦內部的磁碟時，才會寫入它。',
+        'Its space is free: the disks program of this system can use it for a partition.': '其空間已騰出：可以用本系統的磁碟程式在上面建立分割區。',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': '其系統分割區會用映像檔重新寫入。您手動放進該分割區的內容會遺失。',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades 已撤回此版本（{0}）：其原則不再允許安裝它（很可能是有安全性問題）。請使用較新的版本。',
         'LibreELEC Hades installer for Linux {0}': '適用於 Linux 的 LibreELEC Hades 安裝程式 {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades 已移除',
+        'LibreELEC Hades is updated': 'LibreELEC Hades 已更新',
         'LibreELEC Hades on it: its version cannot be read here': '其中的 LibreELEC Hades：在此處無法讀取其版本',
         'LibreELEC Hades on it: {0}': '其中的 LibreELEC Hades：{0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}。',
@@ -16058,6 +17357,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': '沒有可用的磁碟機。請插入 USB 磁碟機或記憶卡，等待幾秒鐘後再執行一次。',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': '這台電腦上沒有連接含有 LibreELEC Hades 的磁碟機。請插入含有 LibreELEC Hades 的磁碟機後再試一次。',
         'No image was found here: give its path, or download one first ("download").': '這裡找不到映像檔：請提供其路徑，或先下載一個（「download」）。',
+        'No other disk of this PC is touched.': '這台電腦的其他磁碟都不會被變更。',
         'No policy of the root keys is published yet: the keys written in this program are used.': '尚未發布根金鑰的原則：使用寫在本程式中的金鑰。',
         'No update file was found here: give its path, or download one first ("download").': '這裡找不到更新檔：請提供其路徑，或先下載一個（「download」）。',
         'Not as it was written: {0}.': '與寫入時不一致：{0}。',
@@ -16074,10 +17374,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': '在此輸入端子上，顯示器宣告的是低延遲的 Dolby Vision 版本 {0}，遊戲模式即是如此：請在 Hades 的設定中開啟它，或離開電視的該模式。',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': '在此 Intel 顯示晶片上，HDR10 影片以 Dolby Vision 輸出；如果在設定中開啟，則以 HDR10 輸出。',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': '在此 Intel 顯示晶片上，在 Hades 的設定中開啟後即可輸出 HDR10。',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': '在 {0} 上，您的設定維持原狀。已透過讀回所寫入的內容進行檢查。',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': '該磁碟分割區表的兩個副本中有一個不完整。為安全起見，未刪除任何內容。',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': '在這裡只能讀取此顯示器所宣告內容的一部分：Hades 啟動時會全部讀取。',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '只有在您知道它的來源時才繼續（例如您自己建置的映像檔）。輸入 {0} 即可繼續：',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': '僅限這一次啟動：電腦下次啟動時會照常啟動。電腦的其他設定不會改變。',
         'Only the keys written in this program are used.': '僅使用寫在本程式中的金鑰。',
+        'Partition {0}: {1}, {2}': '分割區 {0}：{1}，{2}',
         'Partitions and start': '分割區與啟動',
         'Picture': '畫面',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': '根金鑰原則 {0}：{1} 個金鑰，下限 {2}，已撤回的版本：{3}。',
@@ -16111,6 +17414,7 @@ TEXTS = {
         'Sound': '聲音',
         'Space': '空間',
         'Speed': '速度',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': '請從 USB 磁碟機啟動 LibreELEC Hades：它的安裝程式會將其從與其他系統共用的磁碟上移除。',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': '從該磁碟啟動電腦（電腦的開機選單：F8、F11、F12 或 Esc，視廠商而定）。第一次啟動會把儲存空間擴大到磁碟的大小。',
         'Start with Secure Boot': '以 Secure Boot 啟動',
         'Starting': '啟動',
@@ -16127,11 +17431,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': '電腦的開機選單目前沒有該磁碟機上 LibreELEC Hades 分割區的項目，而此程式只使用這樣的項目（它不會建立項目）。許多電腦只有在開機時已插入 USB 磁碟機的情況下才會列出它，而更新 BIOS 也可能清除該清單：請讓磁碟機保持插著，重新啟動電腦一次，然後從這裡再試一次。未做任何變更。',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': '電腦的開機選單中有含 LibreELEC Hades 的磁碟機（{0}，項目「{1}」），但它在電腦的設定（BIOS）中被關閉了。未做任何變更：本程式不會變更這些設定。',
         'The boot menus name the storage of another drive.': '開機選單指向了另一個磁碟機的儲存空間。',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': '此映像檔的開機選單與本安裝程式所認得的不一致（其等待時間與選項所在的行）。無法用它來更新。',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': '此映像檔的開機選單與本安裝程式所認得的不一致（隱藏內部磁碟的項目有 {0} 個，預期為 4 個）。無法用它來安裝到內部磁碟。',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': '此映像檔的開機選單與本安裝程式所認得的不一致（指明儲存空間的項目有 {0} 個，預期為 4 個）。無法用它來更新。',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': '此映像檔的開機選單與本安裝程式所認得的不一致（指明開機分割區的位置有 {0} 處，預期為 8 處或 12 處）。無法用它來更新。',
         'The boot settings of the PC cannot be read. Nothing was changed.': '無法讀取電腦的開機設定。未做任何變更。',
         'The channel has no release to offer.': '該更新頻道沒有可提供的版本。',
         'The copy was not made: {0}': '未能複製：{0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': '診斷已開啟：LibreELEC Hades 會把發現的內容儲存在磁碟機上名為 LIBREELEC 的部分的 hades-diag 資料夾中，不會把任何內容傳送到任何地方。要關閉它，請把那裡的 DIAG-ON.TXT 檔案重新命名為 DIAG-OFF.TXT。',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': '自您選擇之後，該磁碟已有變動。未寫入任何內容：請重新選擇。',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': '磁碟是空的：用於其他用途之前，請先用本系統的工具將其格式化。',
         'The download failed: {0}': '下載失敗：{0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': '磁碟機在準備過程中發生了變動。未寫入任何內容：請重新開始。',
         'The drive could not be read': '無法讀取磁碟機',
@@ -16144,9 +17453,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': '這台電腦的韌體沒有 Linux 開機程式所使用的 Microsoft 憑證（「Microsoft 3rd Party UEFI CA」），因此開啟 Secure Boot 時 Hades 無法啟動。請在 BIOS 中尋找「Allow Microsoft 3rd Party UEFI CA」或類似的選項，並將其開啟。',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades 第一次啟動時會出現藍色畫面（這是正常的）。請選擇「Enroll MOK」、「Continue」、「Yes」，輸入安裝程式完成時向您顯示的 4 位數代碼，然後選擇「Reboot」。這只需要做一次；之後 Hades 啟動時不會再有任何詢問。',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades 第一次啟動時會出現藍色畫面。請選擇「Enroll MOK」、「Continue」、「Yes」，輸入此代碼，然後選擇「Reboot」。只會詢問一次。在此之前請保管好該代碼。',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': '無法讀取該磁碟上的 Hades 儲存空間（保存您設定的分割區不是預期的格式）。未變更任何內容。',
         'The heaviest films in 4K need {0} MB/s at most.': '位元率最高的 4K 影片最多需要 {0} MB/s。',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': '無法變更磁碟機的識別碼，它們維持原樣：請勿在兩個磁碟機都連接時啟動這部電腦。',
         'The image does not fit on the drive.': '映像檔放不進該磁碟機。',
+        'The image does not have the partition table of a Hades image.': '該映像檔沒有 Hades 映像檔的分割表。',
         'The image ended after {0} bytes, not {1}: it is not whole.': '映像檔在 {0} 位元組後就結束了，而不是 {1} 位元組：它不完整。',
         'The image file changed after it was checked. Nothing was written: run this again.': '映像檔在檢查後發生了變動。未寫入任何內容：請重新執行該命令。',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': '映像檔在寫入過程中發生了變動。磁碟機上已沒有有效的系統：請重新寫入映像檔。',
@@ -16168,6 +17479,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Hades 的 NVIDIA 驅動程式從 GeForce GTX 750 開始支援。如果處理器內建顯示功能，請將電視連接到主機板上的連接埠。',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': '那裡的其他複本（例如 SHA256SUMS (1)）同樣不屬於此檔案。',
         'The partition table, the boot menus and everything that starts Hades are in place.': '分割表、開機選單以及啟動 Hades 所需的一切都已就緒。',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': '該磁碟上看起來像 LibreELEC Hades 的分割區未被識別為同一個安裝：其開機選單並不會用其後的分割區來啟動它。為安全起見，未刪除任何內容。',
         'The PC did not restart. Nothing is left set: run this again when you want.': '電腦沒有重新啟動。沒有留下任何設定：需要時請再次執行。',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': '電腦沒有接受它。未做任何變更，電腦也不會重新啟動。',
         'The PC restarts and starts LibreELEC Hades from:': '電腦將重新啟動，並從以下位置啟動 LibreELEC Hades：',
@@ -16186,8 +17498,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '此 Hades 的儲存空間沒有被正常關閉：請啟動 Hades，將其關機，然後再更新一次。未做任何變更。',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': '系統尚未顯示此磁碟機上的 LibreELEC Hades 分割區：請拔除後再重新插入。',
         'The system partition could not be read whole.': '系統分割區未能完整讀取。',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': '該磁碟的系統分割區為 {0}，而此映像檔的為 {1}：無法更新，必須全新安裝。未變更任何內容。',
         'The two copies of its table of files are not the same.': '其檔案表的兩份副本不一致。',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '無法將更新複製到磁碟機：{0}。未留下任何部分。',
+        'The whole disk is erased, with these partitions:': '將清除整個磁碟，包括下列分割區：',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': '此檔案旁邊有 SHA256SUMS.sig，但沒有 SHA256SUMS。',
         'There is no drive {0}.': '沒有磁碟機 {0}。',
         'There is no file {0}.': '沒有檔案 {0}。',
@@ -16197,7 +17511,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': '映像檔的系統分割區中沒有足夠的空間來支援 Secure Boot。',
         'There is nothing saved': '沒有儲存任何內容',
         'There is nothing to repair.': '沒有需要修復的內容。',
+        'There was no room for its oldest starts, which are lost: {0}.': '沒有足夠的空間容納其最早的幾次啟動，它們已遺失：{0}。',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': '更新資料夾中還有這些其他更新，系統會安裝其中之一，而不是這個：{0}。輸入 {1} 將它們移除：',
+        'These partitions are deleted:': '將刪除下列分割區：',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': '在這裡無法讀取它們。Hades 啟動時會進行檢查，從這裡不會更動它們。',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': '在 Hades 的音訊設定中允許直通（passthrough）後，它們會原樣輸出。',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': '此顯示器宣告支援 Dolby Vision 版本 {0}，使用其最初的訊號：請在 Hades 的設定中開啟它。',
@@ -16206,6 +17522,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': '此顯示器接受 Dolby Vision，而 Hades 透過 HDMI 傳送：請將它連接到此電腦的 HDMI 連接埠。',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': '此磁碟機將被整個清除，並僅留給 LibreELEC Hades 使用：',
         'This graphics card can send {0} to your TV.': '此顯示卡可以向您的電視傳送 {0}。',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': '此 Hades 保存著自己的金鑰：GRUB 與核心已用它重新簽署，電腦也已經接受了它。',
         'This image cannot start with Secure Boot.': '此映像檔無法以 Secure Boot 啟動。',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': '此映像檔無法以 Secure Boot 啟動：它不含 Secure Boot 所需的程式（/secureboot 資料夾中的 shimx64.efi 與 mmx64.efi）。',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': '此映像檔無法以 Secure Boot 啟動：它已經含有 {0}，表示先前已被處理為以 Secure Boot 啟動。請使用下載時的原始映像檔。',
@@ -16229,6 +17546,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': '本系統正在虛擬機器中執行：這裡顯示的是虛擬機器的情況，而不是一台電腦及其電視。',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': '此更新會為 {0} 設定新的識別碼。您的設定和附加元件會保留。',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': '如果使用轉接器，Hades 的設定中有一項測試，可顯示訊號是否到達。',
+        'To continue, type {0}:': '若要繼續，請輸入 {0}：',
         'To repair it: {0}': '修復方法：{0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': '請開啟電視並重新查看：這些資訊是從電視讀取的。Hades 啟動時也會自行讀取。',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '兩個已連接的磁碟機互為副本：{0} 與 {1}。電腦啟動時可能會將它們搞混。',
@@ -16240,9 +17558,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': '從 Hades 內部更新約需 {0} 可用空間；用本程式更新則不需要。',
         'Use {0}? (yes/no)': '使用 {0}？（是/否）',
         'VERSION': '版本',
+        'What else is on that disk stays as it is.': '該磁碟上的其他內容保持不變。',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'GitHub 傳回的內容沒有 LibreELEC Hades 的簽署，因此不會下載任何內容：{0}',
         'What it took out': '移除了什麼',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '它在完成時會向這台電腦的韌體寫入一次的內容：一個約 1 KB 的要求，請 Hades 的開機程式（shim）在 Hades 下次啟動時提供該金鑰；以及此磁碟機在這台電腦所啟動的 Hades 磁碟機清單（HadesDrives）中的項目，以便在第一次啟動時認出該磁碟機。僅此而已：它不會變更電腦的 Secure Boot 清單（db、KEK、PK、dbx）、開機順序或其他系統的啟動，也不會有任何東西繼續執行。',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': '其診斷功能儲存的內容（資料夾 hades-diag）無法保留，已遺失。',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('其診斷功能儲存的內容（資料夾 hades-diag，{0} 個檔案）已在新的系統分割區中，並已逐一檔案檢查。',),
         'What stays, because it tells one PC from another': '保留了什麼（用於區分不同的電腦）',
         'What this graphics card sends is seen when Hades starts.': '此顯示卡傳送什麼，要在 Hades 啟動時才能看到。',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': '讀回的內容與映像檔不一致：磁碟機可能正在損壞。請不要使用它；請重新寫入，或使用另一個磁碟機。',
@@ -16255,7 +17576,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': '開啟診斷後，用 Hades 啟動電腦，等候五分鐘，從其選單關機，然後回到這裡。',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': '已開啟診斷：檔案 DIAG-ON.TXT，以及映像檔中的診斷核心行（{0} 處與 {1} 處，各應有 8 處）：系統從第一次啟動之後就會開啟它。',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': '已開啟診斷：檔案 DIAG-ON.TXT，以及其 8 個項目上的診斷核心行（initcall_debug=1 log_buf_len=1M），從第一次啟動起就生效。',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'LibreELEC Hades 儲存的所有內容也會隨之刪除：它的設定和附加元件。',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': '將映像檔寫入 USB 磁碟機、記憶卡或此系統未使用的電腦內部磁碟（會將其整個清除）；--diagnostics：開啟診斷。',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': '用映像檔重新寫入裝有 LibreELEC Hades 的磁碟機的系統，以進行修復或更新。其設定會保留。',
         'Writing failed. The drive is left without a valid system.': '寫入失敗。磁碟機上沒有有效的系統。',
         'Writing. Do not unplug the drive until this says it is done.': '正在寫入。在這裡顯示完成之前，請不要拔除磁碟機。',
         'Writing: {0}% ({1} / {2})': '正在寫入：{0}%（{1} / {2}）',
@@ -16265,6 +17588,8 @@ TEXTS = {
         'Your settings and add-ons': '您的設定與附加元件',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': '您的設定與附加元件會保留。輸入 {0} 將更新複製到磁碟機：',
         'Your settings and your add-ons stay as they are': '您的設定與附加元件保持不變',
+        'Your settings are as they were: repair the drive again.': '您的設定保持原樣：請再次修復磁碟機。',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': '您的設定、附加元件，以及您在 Hades 中儲存的任何內容都不會被變更。不會變更其他任何磁碟。',
         'Your TV': '您的電視',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '無法把 {0} 安裝到磁碟機上的 LibreELEC Hades 之上（磁碟機上的版本太舊）：請改為寫入它的映像檔（「write」：它會清除磁碟機）。',
@@ -16277,6 +17602,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '無法更新 {0}。{1}',
         '{0} cannot be written. {1}': '無法寫入 {0}。{1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '無法卸載 {0}：{1}。請在拔除磁碟機之前先卸載它。',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('舊分割區上有 {0} 個檔案或資料夾無法讀取，已遺失。',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('{0} 個檔案或資料夾無法讀取。',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} 個檔案，已逐一與磁碟機上的檔案比對',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} 個資料夾留在磁碟機上：Hades 尚未移除其中的名稱和位址。啟動一次即可完成。',),
@@ -16291,6 +17617,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} 不是資料夾。',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} 不是有效的更新檔名稱（字母、數字、「.」、「_」與「-」，以 .tar 結尾）。',
         '{0} is not one of the releases offered.': '{0} 不是所提供的版本之一。',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} 不是最新版本（{1}）。在已有較新版本的磁碟機上退回舊版，可能會遺失只有較新版本才認得的設定。',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} 不是最新版本。退回到它並不保證能保留較新版本儲存的所有內容：只有較新版本才認得的設定可能會遺失或被忽略。',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} 比磁碟機上的 LibreELEC Hades 更舊：不會根據手動放置的檔案安裝較舊的版本。要退回舊版，請在 LibreELEC Hades 中使用 設定 > LibreELEC > 更新 > 可用版本，或寫入該版本的映像檔（「write」：它會清除磁碟機）。',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0} 就是磁碟機上已有的版本：啟用 Secure Boot 的 LibreELEC Hades 只會根據手動放置的檔案安裝較新的版本。未複製。',
@@ -16319,6 +17646,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot で起動します。この PC のキーを使います。キーはここで作成され、ドライブのストレージにのみ保存されます（openssl プログラムが必要です）。',
         '4K up to {0} Hz': '4K、最大 {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'LibreELEC Hades が取り下げたリリースです。書き込まれません',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'この PC のファームウェアに、LibreELEC Hades の Secure Boot キーを受け入れる要求が次回の起動を待っています。この要求を削除しますか?（はい/いいえ）',
         'A sound bar or a receiver counts here when it is on.': 'サウンドバーやレシーバーは、電源が入っているときにここに反映されます。',
         'An update is the .tar file of a release.': '更新とは、リリースの .tar ファイルのことです。',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '更新が途中で中断されています。Hades が起動時に完了するか、前の状態に戻します。',
@@ -16340,6 +17668,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Hades が保存したものを、この PC のフォルダーにコピーします（内蔵ディスクからも可能）',
         'Copying...': 'コピーしています...',
         'Delete the damaged list of this PC? (yes/no)': 'この PC の破損した一覧を削除しますか?（はい/いいえ）',
+        'Deletes it and leaves its space free': '削除して、その領域を空けます',
+        'Deleting the Hades partitions...': 'Hades のパーティションを削除しています...',
         'DEVICE': 'デバイス',
         'Display': '画面',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('完了: ドライブをこの PC の一覧から外しました（読み戻して確認済み）。一覧には {0} 台のドライブが残っています。',),
@@ -16354,6 +17684,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '各ドライブには LibreELEC Hades とその中のものがすべて残っています。変更されたのはこの PC の一覧だけです。ドライブを別の用途に使うには、このシステムのツールでフォーマットしてください。',
         'entry “{0}” of the boot menu of the PC': 'PC のブートメニューの「{0}」エントリ',
         'ERASE': '消去',
+        'Erasing the disk...': 'ディスクを消去しています...',
         'Every release of the list has been withdrawn.': '一覧のすべてのリリースが取り下げられています。',
         'Everything is in its place': 'すべてそろっています',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'その中のものはすべて失われます。消去してイメージを書き込むには、ドライブの名前（{0}）を入力してください:',
@@ -16383,6 +17714,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '次回の起動時に、{0} が自動でインストールされます。署名済みの {1} が更新ファイルの隣にコピーされ、システムがそれを確認します。',
         'It is a boot area of a memory chip.': 'メモリチップのブート領域です。',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'PC 内部のディスクです。その中のものはすべて失われます。他のディスクには手を加えません。消去してイメージを書き込むには、{0}、スペース、シリアル番号の末尾 4 文字を入力してください:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': '空の exFAT ボリュームが 1 つある普通の USB ドライブに戻りました。Windows、Mac、Linux、ほとんどのテレビで読み取れます。',
         'It is not an image of a disk (its size).': 'ディスクのイメージではありません（サイズ）。',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'LibreELEC Hades のイメージのような GPT パーティションテーブルを持つディスクのイメージではありません。',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'コピーされません。LibreELEC Hades は、取り下げられたリリースをインストールしません。',
@@ -16397,8 +17729,12 @@ TEXTS = {
         'Its partition table cannot be read.': 'パーティションテーブルを読み取れません。',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': 'セクターが {0} バイトです。LibreELEC Hades は、セクターが 512 バイトのディスクからしか起動しません。',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'シリアル番号を読み取れません。PC 内部のディスクは、シリアル番号で見分けられる場合にのみ書き込みます。',
+        'Its space is free: the disks program of this system can use it for a partition.': '領域は空いています。このシステムのディスク用プログラムで、パーティションの作成に使えます。',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'システムパーティションはイメージから書き直されます。このパーティションに自分で入れたものは失われます。',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades はこのリリース（{0}）を取り下げました。ポリシーによりインストールできなくなっています（おそらくセキュリティ上の問題です）。新しいものを使ってください。',
         'LibreELEC Hades installer for Linux {0}': 'Linux 用 LibreELEC Hades インストーラー {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades を削除しました',
+        'LibreELEC Hades is updated': 'LibreELEC Hades を更新しました',
         'LibreELEC Hades on it: its version cannot be read here': 'その LibreELEC Hades: ここではバージョンを読み取れません',
         'LibreELEC Hades on it: {0}': 'その LibreELEC Hades: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}。',
@@ -16410,6 +17746,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': '使用できるドライブがありません。USB ドライブまたはメモリカードを接続し、数秒待ってからもう一度実行してください。',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': 'LibreELEC Hades が入っているドライブがこの PC に接続されていません。LibreELEC Hades が入っているドライブを接続して、もう一度お試しください。',
         'No image was found here: give its path, or download one first ("download").': 'ここにはイメージが見つかりませんでした。パスを指定するか、先にダウンロードしてください（「download」）。',
+        'No other disk of this PC is touched.': 'この PC の他のディスクには手を加えません。',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'ルートキーのポリシーはまだ公開されていません。このプログラムに書かれているキーを使用します。',
         'No update file was found here: give its path, or download one first ("download").': 'ここには更新ファイルが見つかりませんでした。パスを指定するか、先にダウンロードしてください（「download」）。',
         'Not as it was written: {0}.': '書き込んだときと異なります: {0}。',
@@ -16426,10 +17763,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': 'この入力では、ゲームモードと同様に、画面が低遅延の Dolby Vision バージョン {0} を通知しています。Hades の設定でオンにするか、テレビのそのモードを解除してください。',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': 'この Intel グラフィックスでは、HDR10 の映画は Dolby Vision として出力されます。設定でオンにすると、HDR10 として出力されます。',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'この Intel グラフィックスでは、Hades の設定でオンにすると HDR10 が出力されます。',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': '{0} に。設定は以前のままです。書き込んだ内容を読み戻して確認しました。',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'そのディスクのパーティションテーブルの 2 つのコピーのうち、1 つが完全ではありません。安全のため、何も削除していません。',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'ここでは、このディスプレイが申告する内容の一部しか読み取れませんでした。Hades は起動時にすべて読み取ります。',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '入手元がわかっている場合（たとえば自分でビルドしたもの）にのみ続けてください。続けるには {0} と入力してください:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'その 1 回の起動のみです。次に PC を起動したときは、いつもどおりに起動します。PC のその他の設定は変更されません。',
         'Only the keys written in this program are used.': 'このプログラムに書かれているキーだけを使用します。',
+        'Partition {0}: {1}, {2}': 'パーティション {0}: {1}、{2}',
         'Partitions and start': 'パーティションと起動',
         'Picture': '映像',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'ルートキーのポリシー {0}: キー {1} 個、下限 {2}、取り下げられたリリース: {3}。',
@@ -16463,6 +17803,7 @@ TEXTS = {
         'Sound': '音声',
         'Space': '容量',
         'Speed': '速度',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': 'LibreELEC Hades を USB ドライブから起動してください。ほかのシステムと共有しているディスクからは、そのインストーラーが削除します。',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'そのディスクから PC を起動してください（PC のブートメニュー: メーカーにより F8、F11、F12、Esc）。初回起動でストレージがディスクいっぱいに拡張されます。',
         'Start with Secure Boot': 'Secure Boot で起動',
         'Starting': '起動',
@@ -16479,11 +17820,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': 'PC のブートメニューには、現在、ドライブ上の LibreELEC Hades のパーティションを指すエントリがありません。このプログラムはそのようなエントリしか使いません（エントリは作成しません）。多くの PC は、起動時に接続されていた USB ドライブしか一覧に表示せず、BIOS を更新すると一覧が消えることもあります。ドライブを接続したまま PC を一度再起動してから、もう一度ここからお試しください。何も変更されていません。',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': 'PC のブートメニューには LibreELEC Hades が入っているドライブ（{0}、エントリ「{1}」）がありますが、PC の設定（BIOS）でオフになっています。何も変更されていません。このプログラムはそれらの設定を変更しません。',
         'The boot menus name the storage of another drive.': 'ブートメニューが別のドライブのストレージを指しています。',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': 'このイメージのブートメニューは、このインストーラーが認識するものと異なります（待ち時間とオプションの行）。更新には使用できません。',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': 'このイメージのブートメニューは、このインストーラーが認識するものと異なります（内蔵ディスクを隠すエントリが {0} 個あり、想定は 4 個）。内蔵ディスクへのインストールには使用できません。',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': 'このイメージのブートメニューは、このインストーラーが認識するものと異なります（ストレージを指定するエントリが {0} 個あり、想定は 4 個）。更新には使用できません。',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': 'このイメージのブートメニューは、このインストーラーが認識するものと異なります（ブートパーティションを指定する箇所が {0} 個あり、想定は 8 個または 12 個）。更新には使用できません。',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'PC の起動設定を読み取れません。何も変更されていません。',
         'The channel has no release to offer.': 'このチャネルには、提供できるリリースがありません。',
         'The copy was not made: {0}': 'コピーできませんでした: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': '診断はオンです。LibreELEC Hades は、見つけた内容をドライブの LIBREELEC という名前の部分にある hades-diag フォルダーに保存し、どこにも何も送信しません。オフにするには、そこにある DIAG-ON.TXT というファイルの名前を DIAG-OFF.TXT に戻してください。',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': '選択した後で、ディスクが変更されました。何も書き込まれていません。もう一度選択してください。',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': 'ディスクは空です。ほかの用途に使う前に、このシステムのツールでフォーマットしてください。',
         'The download failed: {0}': 'ダウンロードに失敗しました: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': '準備中にドライブが変更されました。何も書き込まれていません。最初からやり直してください。',
         'The drive could not be read': 'ドライブを読み取れませんでした',
@@ -16496,9 +17842,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'この PC のファームウェアには、Linux のブートプログラムが使う Microsoft の証明書（「Microsoft 3rd Party UEFI CA」）がないため、Secure Boot をオンにした状態では Hades は起動しません。BIOS で「Allow Microsoft 3rd Party UEFI CA」またはそれに類する項目を探し、オンにしてください。',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades の初回起動時に青い画面が表示されます（正常です）。「Enroll MOK」、「Continue」、「Yes」を選択し、完了時にこのインストーラーが表示する 4 桁のコードを入力して、「Reboot」を選択してください。操作は 1 回だけです。以降、Hades は何も尋ねずに起動します。',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades の初回起動時に青い画面が表示されます。「Enroll MOK」、「Continue」、「Yes」を選択し、このコードを入力して、「Reboot」を選択してください。求められるのは 1 回だけです。それまでコードを保管しておいてください。',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': 'そのディスクの Hades のストレージを読み取れません（設定を保持するパーティションが想定した形式ではありません）。何も変更されていません。',
         'The heaviest films in 4K need {0} MB/s at most.': '最も重い 4K 映画でも、必要なのは最大 {0} MB/s です。',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'ドライブの識別子を変更できず、元のままです。2 台のドライブを接続したままこの PC を起動しないでください。',
         'The image does not fit on the drive.': 'イメージがドライブに収まりません。',
+        'The image does not have the partition table of a Hades image.': 'イメージに Hades のイメージのパーティションテーブルがありません。',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'イメージは {1} バイトではなく {0} バイトで終わっています。完全ではありません。',
         'The image file changed after it was checked. Nothing was written: run this again.': '確認後にイメージファイルが変更されました。何も書き込まれていません。コマンドをもう一度実行してください。',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': '書き込み中にイメージファイルが変更されました。ドライブには有効なシステムがありません。イメージをもう一度書き込んでください。',
@@ -16520,6 +17868,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Hades の NVIDIA ドライバーは GeForce GTX 750 以降に対応しています。プロセッサーにグラフィックス機能がある場合は、テレビをマザーボードの端子に接続してください。',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'そこにある他のコピー（SHA256SUMS (1) など）も、このファイルのものではありません。',
         'The partition table, the boot menus and everything that starts Hades are in place.': 'パーティションテーブル、ブートメニュー、Hades の起動に必要なものは、すべてそろっています。',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': 'そのディスク上の LibreELEC Hades に見えるパーティションは、1 つのインストールとして認識されません。ブートメニューが、後に続くパーティションを使って起動するようになっていません。安全のため、何も削除していません。',
         'The PC did not restart. Nothing is left set: run this again when you want.': 'PC は再起動しませんでした。設定は何も残っていません。必要なときにもう一度実行してください。',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'PC が受け付けませんでした。何も変更されておらず、PC は再起動されません。',
         'The PC restarts and starts LibreELEC Hades from:': 'PC は再起動して、次から LibreELEC Hades を起動します:',
@@ -16538,8 +17887,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'この Hades のストレージは正常にシャットダウンされていません。Hades を起動してシャットダウンし、もう一度更新してください。何も変更されていません。',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'システムはこのドライブの LibreELEC Hades のパーティションをまだ認識していません。ドライブを取り外して、もう一度接続してください。',
         'The system partition could not be read whole.': 'システムのパーティションをすべて読み取ることができませんでした。',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'そのディスクのシステムパーティションは {0} で、このイメージのものは {1} です。更新できないため、新規インストールが必要です。何も変更されていません。',
         'The two copies of its table of files are not the same.': 'ファイルテーブルの 2 つのコピーが一致しません。',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '更新をドライブにコピーできませんでした: {0}。その一部も残していません。',
+        'The whole disk is erased, with these partitions:': 'ディスク全体が消去されます。対象のパーティション:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'このファイルの隣に SHA256SUMS.sig はありますが、SHA256SUMS がありません。',
         'There is no drive {0}.': 'ドライブ {0} はありません。',
         'There is no file {0}.': 'ファイル {0} はありません。',
@@ -16549,7 +17900,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': 'イメージのシステムパーティションに、Secure Boot 用の十分な空きがありません。',
         'There is nothing saved': '保存されたものはありません',
         'There is nothing to repair.': '修復するものはありません。',
+        'There was no room for its oldest starts, which are lost: {0}.': '古い起動の記録を入れる空きがなく、失われました: {0}。',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': '更新フォルダーには、これ以外の更新もあります。システムはこれではなく、そのうちの 1 つをインストールします: {0}。削除するには {1} と入力してください:',
+        'These partitions are deleted:': '次のパーティションが削除されます:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': 'ここでは読み取れませんでした。Hades が起動時に確認します。ここから触れることはありません。',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Hades のオーディオ設定でパススルーを許可すると、そのまま出力されます。',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': 'この画面は、最初の方式の信号による Dolby Vision バージョン {0} を通知しています。Hades の設定でオンにしてください。',
@@ -16558,6 +17911,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': 'この画面は Dolby Vision を受け付け、Hades はそれを HDMI で送ります。この PC の HDMI 端子に接続してください。',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'このドライブは全体が消去され、LibreELEC Hades 専用になります:',
         'This graphics card can send {0} to your TV.': 'このグラフィックカードは、テレビに {0} を送ることができます。',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': 'この Hades は自分のキーを保持しています。GRUB とカーネルはそれで署名し直されており、PC はすでにそれを受け入れています。',
         'This image cannot start with Secure Boot.': 'このイメージは Secure Boot では起動できません。',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'このイメージは Secure Boot では起動できません。Secure Boot に必要なプログラム（/secureboot フォルダーの shimx64.efi と mmx64.efi）が含まれていません。',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'このイメージは Secure Boot では起動できません。すでに {0} があり、以前に Secure Boot で起動するよう変更されています。ダウンロードしたままのイメージを使ってください。',
@@ -16581,6 +17935,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': 'このシステムは仮想マシンで動作しています。表示されるのは仮想マシンのもので、PC とテレビのものではありません。',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'この更新で {0} に新しい識別子が付きます。設定とアドオンはそのまま残ります。',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'アダプターを使う場合は、信号が届くかどうかを確かめるテストが Hades の設定にあります。',
+        'To continue, type {0}:': '続けるには、{0} と入力してください:',
         'To repair it: {0}': '修復するには: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'テレビの電源を入れて、もう一度調べてください。この情報はテレビから読み取ります。Hades も起動時に自動的に読み取ります。',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '接続されている 2 台のドライブは互いのコピーです: {0} と {1}。PC の起動時に取り違えられることがあります。',
@@ -16592,9 +17947,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Hades から更新するには約 {0} の空きが必要です。このプログラムからの更新には不要です。',
         'Use {0}? (yes/no)': '{0} を使用しますか?（はい/いいえ）',
         'VERSION': 'バージョン',
+        'What else is on that disk stays as it is.': 'そのディスクにあるほかのものは、そのまま残ります。',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'GitHub から返された内容は LibreELEC Hades によって署名されていないため、何もダウンロードしません: {0}',
         'What it took out': '取り除いたもの',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '完了時に、この PC のファームウェアに 1 回だけ書き込む内容: Hades の次回の起動時に、Hades のブートプログラム（shim）がそのキーを提示するようにする約 1 KB の依頼と、この PC が起動する Hades のドライブの一覧（HadesDrives）へのこのドライブの項目です。これにより、初回の起動時にドライブを認識します。それ以外は何もしません。PC の Secure Boot の一覧（db、KEK、PK、dbx）、起動順序、ほかのシステムの起動は変更せず、常駐するものもありません。',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': '診断が保存していた内容（フォルダー hades-diag）を保持できず、失われました。',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('診断が保存していた内容（フォルダー hades-diag、{0} ファイル）は、新しいシステムパーティションにあり、ファイルごとに確認済みです。',),
         'What stays, because it tells one PC from another': 'PC を見分けるために残るもの',
         'What this graphics card sends is seen when Hades starts.': 'このグラフィックカードが何を送るかは、Hades の起動時に分かります。',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': '読み戻した内容がイメージと一致しません。ドライブが故障しかけている可能性があります。使用せず、もう一度書き込むか、別のドライブを使ってください。',
@@ -16607,7 +17965,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': '診断をオンにした状態で PC を Hades で起動し、5 分待ってから、メニューから電源を切って、ここに戻ってください。',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': '診断がオンの場合: ファイル DIAG-ON.TXT と、イメージにある診断のカーネル行（{0} 箇所と {1} 箇所。それぞれ 8 箇所が想定）。システムは最初の起動の後から診断をオンにします。',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': '診断がオンの場合: ファイル DIAG-ON.TXT と、8 つのエントリすべてにある診断のカーネル行（initcall_debug=1 log_buf_len=1M）。最初の起動から有効です。',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'LibreELEC Hades が保存したもの（設定とアドオン）も、すべて一緒に消えます。',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'イメージを USB ドライブ、メモリカード、またはこのシステムが使っていない PC 内部のディスクに書き込みます（全体が消去されます）。--diagnostics: 診断をオンにします。',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'LibreELEC Hades のドライブのシステムを、修復または更新のためにイメージから書き直します。設定は残ります。',
         'Writing failed. The drive is left without a valid system.': '書き込みに失敗しました。ドライブには有効なシステムがありません。',
         'Writing. Do not unplug the drive until this says it is done.': '書き込み中です。完了と表示されるまで、ドライブを取り外さないでください。',
         'Writing: {0}% ({1} / {2})': '書き込み中: {0}% ({1} / {2})',
@@ -16617,6 +17977,8 @@ TEXTS = {
         'Your settings and add-ons': '設定とアドオン',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': '設定とアドオンは保持されます。更新をドライブにコピーするには、{0} と入力してください:',
         'Your settings and your add-ons stay as they are': '設定とアドオンはそのまま残ります',
+        'Your settings are as they were: repair the drive again.': '設定は元のままです。もう一度ドライブを修復してください。',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': '設定、アドオン、Hades に保存したものには手を加えません。他のディスクにも手を加えません。',
         'Your TV': 'テレビ',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} は、ドライブ上の LibreELEC Hades に上書きしてインストールできません（ドライブ上のものが古すぎます）。代わりにそのイメージを書き込んでください（「write」: ドライブが消去されます）。',
@@ -16629,6 +17991,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0} は更新できません。{1}',
         '{0} cannot be written. {1}': '{0} は書き込めません。{1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '{0} をアンマウントできませんでした: {1}。ドライブを取り外す前にアンマウントしてください。',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('古いパーティション上の {0} 個のファイルまたはフォルダーを読み取れず、失われました。',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('{0} 個のファイルまたはフォルダーを読み取れませんでした。',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('{0} 個のファイル（ドライブのものと 1 つずつ照合済み）',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('{0} 個のフォルダーはドライブに残ります。Hades がまだ名前とアドレスを取り除いていません。一度起動すると、取り除かれます。',),
@@ -16643,6 +18006,7 @@ TEXTS = {
         '{0} is not a folder.': '{0} はフォルダーではありません。',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0} は更新ファイルの名前として使えません（英数字、「.」、「_」、「-」で、末尾が .tar）。',
         '{0} is not one of the releases offered.': '{0} は、表示されているリリースのいずれでもありません。',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0} は最新のリリース（{1}）ではありません。より新しいものが入っているドライブで古いものに戻すと、新しいものだけが認識する設定が失われることがあります。',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} は最新のリリースではありません。そこに戻した場合、より新しいリリースが保存したものがすべて保持されることは確認されていません。新しいリリースだけが認識する設定は、失われたり無視されたりすることがあります。',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} はドライブ上の LibreELEC Hades より古いものです。古いリリースは、手動で置いたファイルからはインストールされません。戻すには、LibreELEC Hades の 設定 > LibreELEC > 更新情報 > 入手可能なバージョン を使うか、そのリリースのイメージを書き込んでください（「write」: ドライブが消去されます）。',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0} は、すでにドライブにあるリリースです。Secure Boot が有効な LibreELEC Hades は、手動で置いたファイルからは、より新しいリリースしかインストールしません。コピーされませんでした。',
@@ -16671,6 +18035,7 @@ TEXTS = {
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot로 시작하며, 여기서 만들어 드라이브의 저장소에만 보관하는 이 PC의 키를 사용합니다(openssl 프로그램이 필요합니다).',
         '4K up to {0} Hz': '4K, 최대 {0} Hz',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'LibreELEC Hades가 철회한 릴리스입니다: 쓰지 않습니다',
+        'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': '이 PC의 펌웨어에 LibreELEC Hades의 Secure Boot 키를 받아들이라는 요청이 다음 시작을 기다리고 있습니다. 이 요청을 삭제할까요? (예/아니요)',
         'A sound bar or a receiver counts here when it is on.': '사운드바나 리시버는 켜져 있을 때 여기에 반영됩니다.',
         'An update is the .tar file of a release.': '업데이트는 릴리스의 .tar 파일입니다.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '업데이트가 도중에 중단되었습니다. Hades가 시작할 때 완료하거나 이전 상태로 돌아갑니다.',
@@ -16692,6 +18057,8 @@ TEXTS = {
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Hades가 저장한 것을 이 PC의 폴더로 복사합니다. 내장 디스크에서도 가능합니다',
         'Copying...': '복사하는 중...',
         'Delete the damaged list of this PC? (yes/no)': '이 PC의 손상된 목록을 삭제할까요? (예/아니요)',
+        'Deletes it and leaves its space free': '삭제하고 공간을 비워 둡니다',
+        'Deleting the Hades partitions...': 'Hades 파티션을 삭제하는 중...',
         'DEVICE': '장치',
         'Display': '화면',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('완료: 드라이브를 이 PC의 목록에서 뺐습니다(다시 읽어 확인함). 목록에 드라이브 {0}개가 남아 있습니다.',),
@@ -16706,6 +18073,7 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '각 드라이브에는 LibreELEC Hades와 그 안의 모든 것이 그대로 남아 있습니다. 바뀐 것은 이 PC의 목록뿐입니다. 드라이브를 다른 용도로 쓰려면 이 시스템의 도구로 포맷하세요.',
         'entry “{0}” of the boot menu of the PC': 'PC 부팅 메뉴의 “{0}” 항목',
         'ERASE': '지우기',
+        'Erasing the disk...': '디스크를 지우는 중...',
         'Every release of the list has been withdrawn.': '목록의 모든 릴리스가 철회되었습니다.',
         'Everything is in its place': '모든 것이 제자리에 있습니다',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': '그 안의 모든 것이 사라집니다. 지우고 이미지를 쓰려면 드라이브 이름({0})을 입력하세요:',
@@ -16735,6 +18103,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '다음에 시작할 때 {0}을(를) 자동으로 설치합니다. 서명된 {1}이(가) 업데이트 파일 옆에 복사되고, 시스템이 이를 확인합니다.',
         'It is a boot area of a memory chip.': '메모리 칩의 부팅 영역입니다.',
         'It is a disk inside the PC: everything on it is lost; no other disk is touched. Type {0}, a space and the last 4 characters of its serial number to erase it and write the image:': 'PC 내부의 디스크입니다. 그 안의 모든 것이 사라지며, 다른 디스크는 건드리지 않습니다. 지우고 이미지를 쓰려면 {0}, 공백, 일련 번호의 마지막 4자를 입력하세요:',
+        'It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, Linux and most TVs can read.': '빈 exFAT 볼륨 하나가 있는 일반 USB 드라이브로 돌아왔습니다. Windows, Mac, Linux와 대부분의 TV에서 읽을 수 있습니다.',
         'It is not an image of a disk (its size).': '디스크 이미지가 아닙니다(크기).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'LibreELEC Hades의 이미지처럼 GPT 파티션 테이블이 있는 디스크 이미지가 아닙니다.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': '복사하지 않았습니다. LibreELEC Hades는 철회된 릴리스를 설치하지 않습니다.',
@@ -16749,8 +18118,12 @@ TEXTS = {
         'Its partition table cannot be read.': '파티션 테이블을 읽을 수 없습니다.',
         'Its sectors are {0} bytes long: LibreELEC Hades starts only from a disk with sectors of 512 bytes.': '섹터 크기가 {0}바이트입니다. LibreELEC Hades는 섹터가 512바이트인 디스크에서만 시작됩니다.',
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': '일련 번호를 읽을 수 없습니다. PC 내부의 디스크는 일련 번호로 구별될 때만 씁니다.',
+        'Its space is free: the disks program of this system can use it for a partition.': '공간이 비었습니다. 이 시스템의 디스크 프로그램으로 파티션을 만드는 데 쓸 수 있습니다.',
+        'Its system partition is written again from the image. What you put in that partition by hand is lost.': '시스템 파티션이 이미지에서 다시 기록됩니다. 그 파티션에 직접 넣은 것은 사라집니다.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades가 이 릴리스({0})를 철회했습니다. 정책상 더 이상 설치할 수 없습니다(아마 보안 문제). 더 최신 릴리스를 사용하세요.',
         'LibreELEC Hades installer for Linux {0}': 'Linux용 LibreELEC Hades 설치 프로그램 {0}',
+        'LibreELEC Hades is removed': 'LibreELEC Hades를 제거했습니다',
+        'LibreELEC Hades is updated': 'LibreELEC Hades가 업데이트되었습니다',
         'LibreELEC Hades on it: its version cannot be read here': '그 안의 LibreELEC Hades: 여기서는 버전을 읽을 수 없습니다',
         'LibreELEC Hades on it: {0}': '그 안의 LibreELEC Hades: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
@@ -16762,6 +18135,7 @@ TEXTS = {
         'No drive can be used. Plug in the USB drive or the memory card, wait a few seconds and run this again.': '사용할 수 있는 드라이브가 없습니다. USB 드라이브나 메모리 카드를 연결하고 몇 초 기다린 뒤 다시 실행하세요.',
         'No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try again.': '이 PC에 LibreELEC Hades가 있는 드라이브가 연결되어 있지 않습니다. LibreELEC Hades가 있는 드라이브를 연결하고 다시 시도하세요.',
         'No image was found here: give its path, or download one first ("download").': '여기서 이미지를 찾지 못했습니다. 경로를 지정하거나 먼저 다운로드하세요(“download”).',
+        'No other disk of this PC is touched.': '이 PC의 다른 디스크는 건드리지 않습니다.',
         'No policy of the root keys is published yet: the keys written in this program are used.': '루트 키의 정책이 아직 게시되지 않았습니다. 이 프로그램에 적힌 키를 사용합니다.',
         'No update file was found here: give its path, or download one first ("download").': '여기서 업데이트 파일을 찾지 못했습니다. 경로를 지정하거나 먼저 다운로드하세요(“download”).',
         'Not as it was written: {0}.': '기록한 것과 다릅니다: {0}.',
@@ -16778,10 +18152,13 @@ TEXTS = {
         'On this input the display declares Dolby Vision version {0} with low latency, as game modes do: turn it on in the settings of Hades, or leave that mode of the TV.': '이 입력에서 화면은 게임 모드처럼 저지연 Dolby Vision 버전 {0}을(를) 알립니다. Hades의 설정에서 켜거나 TV의 해당 모드를 끄세요.',
         'On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.': '이 Intel 그래픽에서 HDR10 영화는 Dolby Vision으로 출력되며, 설정에서 켜면 HDR10으로 출력됩니다.',
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': '이 Intel 그래픽에서는 Hades의 설정에서 켜면 HDR10이 출력됩니다.',
+        'On {0}, with your settings as they were. Checked by reading back what was written.': '{0}에. 설정은 그대로입니다. 쓴 내용을 다시 읽어 확인했습니다.',
+        'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': '그 디스크의 파티션 테이블 사본 두 개 중 하나가 온전하지 않습니다. 안전을 위해 아무것도 삭제하지 않았습니다.',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': '여기서는 이 디스플레이가 알리는 내용의 일부만 읽을 수 있었습니다. Hades는 시작할 때 모두 읽습니다.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '출처를 아는 경우(예: 직접 빌드한 것)에만 계속하세요. 계속하려면 {0}을(를) 입력하세요:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': '그 한 번의 시작에만 해당합니다. PC를 다음에 시작할 때는 평소처럼 시작됩니다. PC의 다른 설정은 바뀌지 않습니다.',
         'Only the keys written in this program are used.': '이 프로그램에 적힌 키만 사용합니다.',
+        'Partition {0}: {1}, {2}': '파티션 {0}: {1}, {2}',
         'Partitions and start': '파티션과 시작',
         'Picture': '영상',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': '루트 키의 정책 {0}: 키 {1}개, 하한 {2}, 철회된 릴리스: {3}.',
@@ -16815,6 +18192,7 @@ TEXTS = {
         'Sound': '소리',
         'Space': '공간',
         'Speed': '속도',
+        'Start LibreELEC Hades from a USB drive: its installer takes it off a disk that it shares with another system.': 'USB 드라이브에서 LibreELEC Hades를 시작하세요. 다른 시스템과 함께 쓰는 디스크에서는 그 설치 프로그램이 제거합니다.',
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': '그 디스크로 PC를 시작하세요(PC의 부팅 메뉴: 제조사에 따라 F8, F11, F12 또는 Esc). 처음 시작하면 저장소가 디스크 크기만큼 커집니다.',
         'Start with Secure Boot': 'Secure Boot로 시작',
         'Starting': '시작',
@@ -16831,11 +18209,16 @@ TEXTS = {
         'The boot menu of the PC has no entry for the partition of LibreELEC Hades on the drive right now, and this program uses only such an entry (it makes none). Many PCs list a USB drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: leave the drive plugged in, restart the PC once, and try again from here. Nothing was changed.': 'PC의 부팅 메뉴에 지금 드라이브의 LibreELEC Hades 파티션을 가리키는 항목이 없으며, 이 프로그램은 그런 항목만 사용합니다(항목을 만들지 않습니다). 많은 PC는 PC가 시작될 때 연결되어 있던 USB 드라이브만 나열하며, BIOS를 업데이트하면 목록이 지워질 수 있습니다. 드라이브를 연결한 채로 PC를 한 번 다시 시작한 뒤 여기서 다시 시도하세요. 아무것도 변경하지 않았습니다.',
         'The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those settings.': 'PC의 부팅 메뉴에 LibreELEC Hades가 있는 드라이브({0}, 항목 “{1}”)가 있지만 PC의 설정(BIOS)에서 꺼져 있습니다. 아무것도 변경하지 않았습니다. 이 프로그램은 그 설정을 바꾸지 않습니다.',
         'The boot menus name the storage of another drive.': '부팅 메뉴가 다른 드라이브의 저장소를 가리킵니다.',
+        'The boot menus of this image are not the ones this installer knows (the lines of their wait and options). It cannot be used to update.': '이 이미지의 부팅 메뉴는 이 설치 프로그램이 아는 것과 다릅니다(대기 시간과 옵션이 있는 줄). 업데이트에 사용할 수 없습니다.',
         'The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.': '이 이미지의 부팅 메뉴는 이 설치 프로그램이 아는 것과 다릅니다(내장 디스크를 숨기는 항목이 {0}개이며, 예상은 4개). 내장 디스크에 설치하는 데 사용할 수 없습니다.',
+        'The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were expected). It cannot be used to update.': '이 이미지의 부팅 메뉴는 이 설치 프로그램이 아는 것과 다릅니다(저장소를 지정하는 항목이 {0}개이며, 예상은 4개). 업데이트에 사용할 수 없습니다.',
+        'The boot menus of this image are not the ones this installer knows ({0} places that name the boot partition, 8 or 12 were expected). It cannot be used to update.': '이 이미지의 부팅 메뉴는 이 설치 프로그램이 아는 것과 다릅니다(부팅 파티션을 지정하는 곳이 {0}개이며, 예상은 8개 또는 12개). 업데이트에 사용할 수 없습니다.',
         'The boot settings of the PC cannot be read. Nothing was changed.': 'PC의 부팅 설정을 읽을 수 없습니다. 아무것도 변경하지 않았습니다.',
         'The channel has no release to offer.': '이 채널에는 제공할 릴리스가 없습니다.',
         'The copy was not made: {0}': '복사하지 못했습니다: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': '진단이 켜져 있습니다. LibreELEC Hades는 찾은 내용을 드라이브의 LIBREELEC이라는 부분에 있는 hades-diag 폴더에 보관하며, 어디로도 보내지 않습니다. 끄려면 그곳의 파일 이름 “DIAG-ON.TXT”를 다시 “DIAG-OFF.TXT”로 바꾸세요.',
+        'The disk has changed since you chose it. Nothing was written: choose it again.': '선택한 이후 디스크가 변경되었습니다. 아무것도 쓰지 않았습니다. 다시 선택하세요.',
+        'The disk is empty: format it with the tools of this system before you use it for something else.': '디스크가 비어 있습니다. 다른 용도로 쓰기 전에 이 시스템의 도구로 포맷하세요.',
         'The download failed: {0}': '다운로드에 실패했습니다: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': '준비하는 동안 드라이브가 변경되었습니다. 아무것도 쓰지 않았습니다. 처음부터 다시 시작하세요.',
         'The drive could not be read': '드라이브를 읽을 수 없었습니다',
@@ -16848,9 +18231,11 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': '이 PC의 펌웨어에는 Linux 부팅 프로그램이 사용하는 Microsoft 인증서(“Microsoft 3rd Party UEFI CA”)가 없으므로, Secure Boot가 켜져 있으면 Hades가 시작되지 않습니다. BIOS에서 “Allow Microsoft 3rd Party UEFI CA” 또는 비슷한 항목을 찾아 켜세요.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades를 처음 시작하면 파란 화면이 나타납니다(정상입니다). “Enroll MOK”, “Continue”, “Yes”를 선택하고, 설치 프로그램이 완료 후 보여 주는 4자리 코드를 입력한 다음 “Reboot”를 선택하세요. 한 번만 하면 되며, 이후에는 Hades가 아무것도 묻지 않고 시작합니다.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades를 처음 시작하면 파란 화면이 나타납니다. “Enroll MOK”, “Continue”, “Yes”를 선택하고, 이 코드를 입력한 다음 “Reboot”를 선택하세요. 한 번만 묻습니다. 그때까지 코드를 보관하세요.',
+        'The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the expected format). Nothing was touched.': '그 디스크의 Hades 저장소를 읽을 수 없습니다(설정을 보관하는 파티션이 예상한 형식이 아닙니다). 아무것도 건드리지 않았습니다.',
         'The heaviest films in 4K need {0} MB/s at most.': '가장 용량이 큰 4K 영화도 최대 {0} MB/s이면 충분합니다.',
         'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': '드라이브의 식별자를 바꿀 수 없어 그대로 두었습니다. 두 드라이브를 모두 연결한 채 이 PC를 시작하지 마세요.',
         'The image does not fit on the drive.': '이미지가 드라이브에 들어가지 않습니다.',
+        'The image does not have the partition table of a Hades image.': '이미지에 Hades 이미지의 파티션 테이블이 없습니다.',
         'The image ended after {0} bytes, not {1}: it is not whole.': '이미지가 {1}바이트가 아니라 {0}바이트 뒤에 끝났습니다. 완전하지 않습니다.',
         'The image file changed after it was checked. Nothing was written: run this again.': '확인한 뒤에 이미지 파일이 변경되었습니다. 아무것도 쓰지 않았습니다. 명령을 다시 실행하세요.',
         'The image file changed while it was being written. The drive is left without a valid system: write it again.': '쓰는 동안 이미지 파일이 변경되었습니다. 드라이브에 유효한 시스템이 남아 있지 않습니다. 이미지를 다시 쓰세요.',
@@ -16872,6 +18257,7 @@ TEXTS = {
         'The NVIDIA drivers of Hades start at the GeForce GTX 750. If the processor has graphics of its own, connect the TV to the port of the motherboard.': 'Hades의 NVIDIA 드라이버는 GeForce GTX 750부터 지원합니다. 프로세서에 자체 그래픽이 있으면 TV를 메인보드 단자에 연결하세요.',
         'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': '그곳에 있는 다른 사본(예: SHA256SUMS (1))도 이 파일의 것이 아닙니다.',
         'The partition table, the boot menus and everything that starts Hades are in place.': '파티션 테이블, 부팅 메뉴, Hades를 시작하는 모든 것이 제자리에 있습니다.',
+        'The partitions on that disk that look like LibreELEC Hades are not seen as one: its boot menus do not start it with the partition after it. To be safe, nothing was deleted.': '그 디스크에서 LibreELEC Hades처럼 보이는 파티션들이 하나의 설치로 인식되지 않습니다. 부팅 메뉴가 그 뒤의 파티션으로 시작하지 않습니다. 안전을 위해 아무것도 삭제하지 않았습니다.',
         'The PC did not restart. Nothing is left set: run this again when you want.': 'PC가 다시 시작되지 않았습니다. 설정은 아무것도 남아 있지 않습니다. 원할 때 다시 실행하세요.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'PC가 받아들이지 않았습니다. 아무것도 변경하지 않았고 PC도 다시 시작하지 않습니다.',
         'The PC restarts and starts LibreELEC Hades from:': 'PC를 다시 시작하고 다음에서 LibreELEC Hades를 시작합니다:',
@@ -16890,8 +18276,10 @@ TEXTS = {
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '이 Hades의 저장소가 정상적으로 종료되지 않았습니다. Hades를 시작해 종료한 다음 다시 업데이트하세요. 아무것도 변경하지 않았습니다.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': '시스템이 아직 이 드라이브의 LibreELEC Hades 파티션을 표시하지 않습니다. 드라이브를 뺐다가 다시 연결하세요.',
         'The system partition could not be read whole.': '시스템 파티션을 전부 읽을 수 없었습니다.',
+        'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': '그 디스크의 시스템 파티션은 {0}이고 이 이미지의 것은 {1}입니다. 업데이트할 수 없으며 새로 설치해야 합니다. 아무것도 건드리지 않았습니다.',
         'The two copies of its table of files are not the same.': '파일 테이블의 두 사본이 서로 다릅니다.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '업데이트를 드라이브에 복사하지 못했습니다: {0}. 그 일부도 남기지 않았습니다.',
+        'The whole disk is erased, with these partitions:': '디스크 전체가 지워지며, 다음 파티션도 함께 지워집니다:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': '이 파일 옆에 SHA256SUMS.sig 파일은 있지만 SHA256SUMS 파일이 없습니다.',
         'There is no drive {0}.': '드라이브 {0}이(가) 없습니다.',
         'There is no file {0}.': '파일 {0}이(가) 없습니다.',
@@ -16901,7 +18289,9 @@ TEXTS = {
         'There is not enough room in the system partition of the image for Secure Boot.': '이미지의 시스템 파티션에 Secure Boot용 공간이 충분하지 않습니다.',
         'There is nothing saved': '저장된 것이 없습니다',
         'There is nothing to repair.': '복구할 것이 없습니다.',
+        'There was no room for its oldest starts, which are lost: {0}.': '가장 오래된 시작 기록을 넣을 공간이 없어 사라졌습니다: {0}.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': '업데이트 폴더에 다음과 같은 다른 업데이트가 있으며, 시스템은 이 파일 대신 그중 하나를 설치하게 됩니다: {0}. 제거하려면 {1}을(를) 입력하세요:',
+        'These partitions are deleted:': '다음 파티션이 삭제됩니다:',
         'They could not be read here. Hades checks them when it starts, and from here they are not touched.': '여기서는 읽을 수 없었습니다. Hades가 시작할 때 확인하며, 여기서는 건드리지 않습니다.',
         'They go out as they are once you allow passthrough in the audio settings of Hades.': 'Hades의 오디오 설정에서 패스스루를 허용하면 그대로 출력됩니다.',
         'This display declares Dolby Vision version {0}, with its first signal: turn it on in the settings of Hades.': '이 화면은 첫 번째 방식의 신호로 Dolby Vision 버전 {0}을(를) 알립니다. Hades의 설정에서 켜세요.',
@@ -16910,6 +18300,7 @@ TEXTS = {
         'This display takes Dolby Vision, and Hades sends it over HDMI: connect it to an HDMI port of this PC.': '이 화면은 Dolby Vision을 받으며, Hades는 HDMI로 보냅니다. 이 PC의 HDMI 단자에 연결하세요.',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': '이 드라이브는 전체가 지워지고 LibreELEC Hades 전용으로 남습니다:',
         'This graphics card can send {0} to your TV.': '이 그래픽 카드는 TV로 {0}을(를) 보낼 수 있습니다.',
+        'This Hades keeps its key: GRUB and the kernel were signed again with it, and the PC already accepts it.': '이 Hades는 자체 키를 보관합니다. GRUB과 커널은 그 키로 다시 서명되었으며, PC는 이미 그 키를 수락했습니다.',
         'This image cannot start with Secure Boot.': '이 이미지는 Secure Boot로 시작할 수 없습니다.',
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': '이 이미지는 Secure Boot로 시작할 수 없습니다. Secure Boot에 필요한 프로그램(/secureboot 폴더의 shimx64.efi 및 mmx64.efi)이 들어 있지 않습니다.',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': '이 이미지는 Secure Boot로 시작할 수 없습니다. 이미 {0} 파일이 있어, 이전에 Secure Boot로 시작하도록 만들어진 것입니다. 다운로드한 그대로의 이미지를 사용하세요.',
@@ -16933,6 +18324,7 @@ TEXTS = {
         'This system is running in a virtual machine: this is what the machine has, not a PC and its TV.': '이 시스템은 가상 머신에서 실행 중입니다. 표시되는 것은 가상 머신의 것이며, PC와 TV의 것이 아닙니다.',
         'This update gives the {0} a new identifier. Your settings and add-ons stay.': '이 업데이트는 {0}에 새 식별자를 부여합니다. 설정과 애드온은 그대로 유지됩니다.',
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': '어댑터를 쓰는 경우, 신호가 도착하는지 보여 주는 테스트가 Hades의 설정에 있습니다.',
+        'To continue, type {0}:': '계속하려면 {0}을(를) 입력하세요:',
         'To repair it: {0}': '복구하려면: {0}',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'TV를 켜고 다시 살펴보세요. 이 정보는 TV에서 읽습니다. Hades도 시작할 때 스스로 읽습니다.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '연결된 두 드라이브가 서로의 복사본입니다: {0}, {1}. PC가 시작할 때 둘을 혼동할 수 있습니다.',
@@ -16944,9 +18336,12 @@ TEXTS = {
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Hades 안에서 업데이트하려면 약 {0}의 여유 공간이 필요합니다. 이 프로그램에서는 필요 없습니다.',
         'Use {0}? (yes/no)': '{0}을(를) 사용할까요? (예/아니요)',
         'VERSION': '버전',
+        'What else is on that disk stays as it is.': '그 디스크에 있는 다른 것은 그대로 남습니다.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'GitHub가 준 내용은 LibreELEC Hades의 서명이 아니므로 아무것도 다운로드하지 않습니다: {0}',
         'What it took out': '제거한 것',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '완료될 때 이 PC의 펌웨어에 한 번 쓰는 내용: Hades의 다음 시작 때 Hades의 부팅 프로그램(shim)이 그 키를 제시하게 하는 약 1 KB의 요청과, 이 PC가 시작하는 Hades 드라이브 목록(HadesDrives)에 들어갈 이 드라이브의 항목입니다. 이 항목으로 첫 시작 때 드라이브를 알아봅니다. 그 외에는 아무것도 하지 않습니다. PC의 Secure Boot 목록(db, KEK, PK, dbx), 부팅 순서, 다른 시스템의 시작은 바꾸지 않으며, 계속 실행되는 것도 없습니다.',
+        'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': '진단이 저장했던 내용(폴더 hades-diag)을 보존할 수 없어 사라졌습니다.',
+        ('What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, checked file by file.', 'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, checked file by file.'): ('진단이 저장했던 내용(폴더 hades-diag, 파일 {0}개)이 새 시스템 파티션에 있으며, 파일별로 확인했습니다.',),
         'What stays, because it tells one PC from another': 'PC를 구분하기 위해 남는 것',
         'What this graphics card sends is seen when Hades starts.': '이 그래픽 카드가 무엇을 보내는지는 Hades가 시작될 때 알 수 있습니다.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': '다시 읽은 내용이 이미지와 일치하지 않습니다. 드라이브가 고장 나는 중일 수 있습니다. 사용하지 말고 다시 쓰거나 다른 드라이브를 사용하세요.',
@@ -16959,7 +18354,9 @@ TEXTS = {
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': '진단을 켠 상태로 PC를 Hades로 시작하고 5분 기다린 다음, 메뉴에서 끄고 여기로 돌아오세요.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': '진단이 켜진 상태: DIAG-ON.TXT 파일과 이미지에 있는 진단의 커널 줄({0}곳과 {1}곳, 각각 8곳이 예상됨). 시스템은 첫 시작 이후부터 진단을 켭니다.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': '진단이 켜진 상태: DIAG-ON.TXT 파일과 8개 항목 모두의 진단 커널 줄(initcall_debug=1 log_buf_len=1M), 첫 시작부터 적용됩니다.',
+        'With them goes everything that LibreELEC Hades saved: its settings and its add-ons.': 'LibreELEC Hades가 저장한 모든 것, 즉 설정과 애드온도 함께 사라집니다.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': '이미지를 USB 드라이브, 메모리 카드 또는 이 시스템이 사용하지 않는 PC 내부의 디스크에 씁니다(전체를 지웁니다). --diagnostics: 진단을 켭니다.',
+        'Writes the system of a drive of LibreELEC Hades again from an image, to repair it or to update it. Its settings stay.': 'LibreELEC Hades 드라이브의 시스템을 이미지에서 다시 기록하여 복구하거나 업데이트합니다. 설정은 남습니다.',
         'Writing failed. The drive is left without a valid system.': '쓰기에 실패했습니다. 드라이브에 유효한 시스템이 없습니다.',
         'Writing. Do not unplug the drive until this says it is done.': '쓰는 중입니다. 완료되었다고 표시될 때까지 드라이브를 빼지 마세요.',
         'Writing: {0}% ({1} / {2})': '쓰는 중: {0}% ({1} / {2})',
@@ -16969,6 +18366,8 @@ TEXTS = {
         'Your settings and add-ons': '내 설정과 애드온',
         'Your settings and add-ons are kept. Type {0} to copy the update to the drive:': '설정과 애드온은 유지됩니다. 업데이트를 드라이브에 복사하려면 {0}을(를) 입력하세요:',
         'Your settings and your add-ons stay as they are': '설정과 애드온은 그대로 유지됩니다',
+        'Your settings are as they were: repair the drive again.': '설정은 예전 그대로입니다. 드라이브를 다시 복구하세요.',
+        'Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.': '설정, 애드온, Hades에 저장한 모든 것은 건드리지 않습니다. 다른 디스크도 건드리지 않습니다.',
         'Your TV': 'TV',
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0}을(를) 드라이브의 LibreELEC Hades 위에 설치할 수 없습니다(드라이브의 것이 너무 오래되었습니다). 대신 그 이미지를 쓰세요(“write”: 드라이브를 지웁니다).',
@@ -16981,6 +18380,7 @@ TEXTS = {
         '{0} cannot be updated. {1}': '{0}을(를) 업데이트할 수 없습니다. {1}',
         '{0} cannot be written. {1}': '{0}에 쓸 수 없습니다. {1}',
         '{0} could not be unmounted: {1}. Unmount it before unplugging the drive.': '{0}을(를) 마운트 해제하지 못했습니다: {1}. 드라이브를 빼기 전에 마운트 해제하세요.',
+        ('{0} file or folder could not be read on the old partition, and is lost.', '{0} files or folders could not be read on the old partition, and are lost.'): ('이전 파티션에서 파일 또는 폴더 {0}개를 읽을 수 없어 사라졌습니다.',),
         ('{0} file or folder could not be read.', '{0} files or folders could not be read.'): ('파일 또는 폴더 {0}개를 읽을 수 없었습니다.',),
         ('{0} file, checked against that of the drive', '{0} files, checked one by one against those of the drive'): ('파일 {0}개, 드라이브의 파일과 하나씩 대조했습니다',),
         ('{0} folder stays on the drive: Hades has not taken the names and the addresses out of it yet. Start it once, and it does.', '{0} folders stay on the drive: Hades has not taken the names and the addresses out of them yet. Start it once, and it does.'): ('폴더 {0}개는 드라이브에 남습니다. Hades가 아직 이름과 주소를 제거하지 않았습니다. 한 번 시작하면 제거합니다.',),
@@ -16995,6 +18395,7 @@ TEXTS = {
         '{0} is not a folder.': '{0}은(는) 폴더가 아닙니다.',
         '{0} is not a name of an update file (letters, digits, ".", "_" and "-", ending in .tar).': '{0}은(는) 업데이트 파일 이름으로 쓸 수 없습니다(영문자, 숫자, “.”, “_”, “-”이며 .tar로 끝나야 함).',
         '{0} is not one of the releases offered.': '{0}은(는) 제공된 릴리스 중 하나가 아닙니다.',
+        '{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the newer one knows.': '{0}은(는) 최신 릴리스({1})가 아닙니다. 더 새로운 버전이 있는 드라이브에서 이전 버전으로 돌아가면 새 버전만 아는 설정이 사라질 수 있습니다.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0}은(는) 최신 릴리스가 아닙니다. 그 버전으로 돌아갈 때 더 새로운 릴리스가 저장한 것이 모두 유지되는지는 확인되지 않았습니다. 새 릴리스만 아는 설정은 사라지거나 무시될 수 있습니다.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0}은(는) 드라이브의 LibreELEC Hades보다 오래된 것입니다. 오래된 릴리스는 직접 둔 파일로는 설치되지 않습니다. 돌아가려면 LibreELEC Hades에서 설정 > LibreELEC > 업데이트 > 사용가능한 버전을 사용하거나, 그 릴리스의 이미지를 쓰세요(“write”: 드라이브를 지웁니다).',
         '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0}은(는) 이미 드라이브에 있는 릴리스입니다. Secure Boot를 사용하는 LibreELEC Hades는 직접 둔 파일로는 더 새로운 릴리스만 설치합니다. 복사하지 않았습니다.',
