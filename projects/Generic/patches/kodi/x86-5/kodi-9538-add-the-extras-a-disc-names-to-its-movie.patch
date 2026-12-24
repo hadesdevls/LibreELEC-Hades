@@ -1,0 +1,553 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 6 Oct 2026 15:20:06 +0100
+Subject: [PATCH] [VideoInfoScanner][Bluray] Add the extras a disc names to its
+ movie.
+
+Once a movie on a bluray is in the library, add the extras its disc
+names, each as a playlist of its own. A bluray in an extras folder (a
+bonus disc) is added the same way, and as a whole only where it names
+none. A movie already in the library had its discs read when it was
+added, so an update of its folder does not read them again.
+
+An extra already on another disc of the movie, as the same movie on
+its 4K and HD discs often has, is not added again, but is moved to the
+disc that holds it in a higher resolution, keeping its name, art and
+play state. Each disc may code a kind of extra differently, so one
+playing all of a kind is told from the others by its length alone.
+
+A refresh adds the movie again before moving its old versions and
+extras to it, so it adds the extras its disc names only once they are
+moved, for those already there to be seen.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d459ef2e120af6ec0740b87d223c8b9d98936519)
+
+Hades: a refresh still looks up as before (its scrapers, its ids and the
+folder of its root).
+---
+ xbmc/video/VideoInfoScanner.cpp               |  18 ++
+ xbmc/video/VideoInfoScanner.h                 |  13 ++
+ xbmc/video/VideoInfoScannerExtras.cpp         | 214 ++++++++++++++++++
+ xbmc/video/VideoInfoScannerExtras.h           |  25 ++
+ xbmc/video/jobs/VideoLibraryRefreshingJob.cpp |   7 +-
+ xbmc/video/test/CMakeLists.txt                |   1 +
+ xbmc/video/test/TestVideoDatabase.cpp         |  26 +++
+ .../video/test/TestVideoInfoScannerExtras.cpp |  52 +++++
+ 8 files changed, 355 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/video/test/TestVideoInfoScannerExtras.cpp
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 4aed4e9aca008a13fc9bfdbb1f7f844f97eff057..22f877b5fa3b5cbef66a330d654d7b0999c3f665 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -941,11 +941,16 @@ CVideoInfoScanner::~CVideoInfoScanner()
+         type = ScanSummary::Type::TV_SHOW;
+       else if (info2->Content() == ContentType::MUSICVIDEOS)
+         type = ScanSummary::Type::MUSIC_VIDEO;
++      // A movie already in the library had its discs read when added, or by a refresh
++      bool knownMovie{false};
+       InfoRet ret = InfoRet::CANCELLED;
+       if (info2->Content() == ContentType::TVSHOWS)
+         ret = RetrieveInfoForTvShow(pItem.get(), bDirNames, info2, useLocal, pURL, fetchEpisodes, pDlgProgress);
+       else if (info2->Content() == ContentType::MOVIES)
++      {
++        knownMovie = m_database.HasMovieInfo(pItem->GetDynPath());
+         ret = RetrieveInfoForMovie(pItem.get(), bDirNames, info2, useLocal, pURL, pDlgProgress);
++      }
+       else if (info2->Content() == ContentType::MUSICVIDEOS)
+         ret = RetrieveInfoForMusicVideo(pItem.get(), bDirNames, info2, useLocal, pURL, pDlgProgress);
+       else
+@@ -987,6 +992,9 @@ CVideoInfoScanner::~CVideoInfoScanner()
+           }
+           m_summary.existing.push_back({type, pItem->GetPath(), {}});
+         }
++        if (info2->Content() == ContentType::MOVIES && !m_ignoreVideoExtras &&
++            !m_deferMovieExtras && !knownMovie)
++          m_extras.AddMovieDiscExtras(*pItem);
+       }
+       else if (ret == InfoRet::NOT_FOUND)
+       {
+@@ -1022,6 +1030,16 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     return FoundSomeInfo;
+   }
+ 
++  void CVideoInfoScanner::AddMovieDiscExtras(const CFileItem& item)
++  {
++    if (m_ignoreVideoExtras)
++      return;
++
++    m_database.Open();
++    m_extras.AddMovieDiscExtras(item);
++    m_database.Close();
++  }
++
+   CInfoScanner::InfoRet CVideoInfoScanner::RetrieveInfoForTvShow(CFileItem* pItem,
+                                                                  bool bDirNames,
+                                                                  ScraperPtr& info2,
+diff --git a/xbmc/video/VideoInfoScanner.h b/xbmc/video/VideoInfoScanner.h
+index 6cd6b79d16a0b208aced8862fd7a4304d278d76e..4edf07e949bd3139aed1f177745d269e5e41861a 100644
+--- a/xbmc/video/VideoInfoScanner.h
++++ b/xbmc/video/VideoInfoScanner.h
+@@ -143,6 +143,17 @@ typedef struct SScanSettings
+      */
+     void LookUpBy(const ADDON::CScraper::UniqueIDs& uniqueIDs) { m_uniqueIDs = uniqueIDs; }
+ 
++    /*! \brief Leave adding the extras of the movies RetrieveVideoInfo() adds to
++     AddMovieDiscExtras(). A refresh adds a movie again before moving its old versions and extras
++     to it, and they must be its own for those already there to be seen.
++     */
++    void DeferMovieExtras() { m_deferMovieExtras = true; }
++
++    /*! \brief Add the extras the discs of a movie name, as a scan does once it has added the movie.
++     \param item the movie's file or disc, as given to RetrieveVideoInfo()
++     */
++    void AddMovieDiscExtras(const CFileItem& item);
++
+     /*! \brief Whether to carry on after a lookup failed. A lookup with a progress dialog shows an
+      error and stops; a scan in the background carries on without asking, as the failure is counted
+      and its folder looked up again by the next scan.
+@@ -415,6 +426,8 @@ typedef struct SScanSettings
+ 
+     //! The ids RetrieveVideoInfo() looks movies and tv shows up by, where it would otherwise search
+     ADDON::CScraper::UniqueIDs m_uniqueIDs;
++    //! Whether RetrieveVideoInfo() leaves a movie's extras to AddMovieDiscExtras()
++    bool m_deferMovieExtras{false};
+ 
+     //! Whether the folder a movie is in names it (the scraper's "movies are in separate folders")
+     bool m_useFolderNames{false};
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index 69bbddb21f573992b987eb2e96f746c1b59405e1..ded77daf9b44a254830abf1bc97257b2e69df055 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -16,21 +16,58 @@
+ #include "addons/Scraper.h"
+ #include "cores/VideoPlayer/DVDFileInfo.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/DiscDirectoryHelper.h"
++#include "filesystem/StackDirectory.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/DiscsUtils.h"
+ #include "utils/FileExtensionProvider.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
+ #include "utils/log.h"
++#include "video/Bookmark.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoInfoScannerArt.h"
++#include "video/VideoInfoTag.h"
+ #include "video/VideoManagerTypes.h"
+ #include "video/dialogs/GUIDialogVideoManagerExtras.h"
+ 
++#include <algorithm>
++#include <cstdlib>
+ #include <memory>
++#include <vector>
+ 
+ using namespace XFILE;
+ 
+ namespace KODI::VIDEO
+ {
++namespace
++{
++bool IsBluray(const std::string& path)
++{
++  return ::UTILS::DISCS::IsBlurayDiscImage(path) || URIUtils::IsBDFile(path);
++}
++
++//! Whether a movie already has an extra on a bluray, either the whole disc or one of its playlists
++bool HasExtraOnDisc(CVideoDatabase& db, const std::string& disc, int dbId)
++{
++  if (const VideoAssetInfo whole{db.GetVideoVersionInfo(disc)};
++      whole.m_assetType == VideoAssetType::EXTRA && whole.m_idMedia == dbId)
++    return true;
++
++  return std::ranges::any_of(db.GetPlaylistsByPath(URIUtils::GetBlurayPlaylistPath(disc)),
++                             [dbId](const CVideoDatabase::PlaylistInfo& playlist)
++                             {
++                               return playlist.mediaType == VideoDbContentType::MOVIES &&
++                                      playlist.idMedia == dbId &&
++                                      playlist.itemType == VideoAssetType::EXTRA;
++                             });
++}
++} // namespace
++
+ CVideoInfoScannerExtras::CVideoInfoScannerExtras(CVideoDatabase& database,
+                                                  const CVideoInfoScannerArt& art)
+   : m_database(database),
+@@ -76,6 +113,12 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+       path,
+       [this, dbId, path](const std::shared_ptr<CFileItem>& item)
+       {
++        // A bluray is added as the extras it names, or failing that as a whole. One already
++        // there may since have been given a playlist, so it is not added as a whole again.
++        if (IsBluray(item->GetPath()) && (HasExtraOnDisc(m_database, item->GetPath(), dbId) ||
++                                          AddDiscExtras(item->GetPath(), dbId)))
++          return;
++
+         const std::string extraTypeName =
+             CGUIDialogVideoManagerExtras::GenerateVideoExtra(path, item->GetPath());
+ 
+@@ -119,4 +162,175 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+       { return !CInfoScanner::HasNoMedia(dirItem->GetPath()); }, true,
+       CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(), DIR_FLAG_DEFAULTS);
+ }
++
++void CVideoInfoScannerExtras::AddMovieDiscExtras(const CFileItem& item)
++{
++  std::vector<std::string> paths{item.GetDynPath()};
++  if (URIUtils::IsStack(paths.front()))
++  {
++    const std::string stack{paths.front()};
++    paths.clear();
++    CStackDirectory::GetPaths(stack, paths);
++  }
++
++  for (const std::string& path : paths)
++  {
++    if (!IsBluray(path) && !URIUtils::IsBlurayPath(path))
++      continue;
++
++    const int dbId{m_database.GetMovieId(path)};
++    if (dbId < 0)
++    {
++      CLog::LogF(LOGDEBUG, "No movie found for {} to add its extras to", CURL::GetRedacted(path));
++      continue;
++    }
++
++    // A disc already giving the movie its extras is not read again on every scan
++    if (HasExtraOnDisc(m_database, path, dbId))
++      continue;
++
++    AddDiscExtras(path, dbId);
++  }
++}
++
++const CFileItem* FindExtraOnAnotherDisc(const CFileItemList& existing, const CFileItem& extra)
++{
++  const auto letters{[](const std::string& name)
++                     {
++                       std::string title{StringUtils::ToLower(name)};
++                       std::erase_if(title,
++                                     [](char c) { return !StringUtils::isasciialphanum(c); });
++                       return title;
++                     }};
++
++  // What one playing all of a kind is called, as GetExtraTitle() names it
++  const CLocalizeStrings& strings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
++  const std::string playAll{strings.Get(40508)};
++  const std::string playAllOf{strings.Get(40708)};
++  const size_t name{playAllOf.find("{0:s}")};
++  const auto isPlayAll{[&playAll, &playAllOf, name](const std::string& title)
++                       {
++                         if (title == playAll)
++                           return true;
++                         if (name == std::string::npos)
++                           return false;
++                         const std::string before{playAllOf.substr(0, name)};
++                         const std::string after{playAllOf.substr(name + 5)};
++                         return title.size() > before.size() + after.size() &&
++                                title.starts_with(before) && title.ends_with(after);
++                       }};
++
++  const CVideoInfoTag& tag{*extra.GetVideoInfoTag()};
++  const std::string title{letters(tag.GetAssetInfo().GetTitle())};
++  const bool playsAll{isPlayAll(tag.GetAssetInfo().GetTitle())};
++  const auto same{std::ranges::find_if(
++      existing,
++      [&tag, &title, playsAll, &letters, &isPlayAll](const auto& other)
++      {
++        const CVideoInfoTag& otherTag{*other->GetVideoInfoTag()};
++        if (std::abs(static_cast<int>(otherTag.GetDuration()) -
++                     static_cast<int>(tag.GetDuration())) > 2)
++          return false;
++
++        // Each disc may code a kind differently, so playing all of a kind is told by its length
++        if (playsAll && isPlayAll(otherTag.GetAssetInfo().GetTitle()))
++          return true;
++
++        const std::string otherTitle{letters(otherTag.GetAssetInfo().GetTitle())};
++        return !title.empty() && !otherTitle.empty() &&
++               (otherTitle.find(title) != std::string::npos ||
++                title.find(otherTitle) != std::string::npos);
++      })};
++  return same != existing.end() ? same->get() : nullptr;
++}
++
++bool CVideoInfoScannerExtras::AddDiscExtras(const std::string& disc, int dbId)
++{
++  // Only a disc's project names its extras
++  if (!CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_parseBlurayProjectFile)
++    return false;
++
++  CFileItem item{disc, false};
++  item.GetVideoInfoTag()->GetAssetInfo().SetType(VideoAssetType::EXTRA);
++
++  CFileItemList extras;
++  if (!CDiscDirectoryHelper::GetOrShowPlaylistSelection(item, extras, MenuDecision::SILENT) ||
++      extras.IsEmpty())
++  {
++    CLog::LogF(LOGDEBUG, "No extras named on {}", CURL::GetRedacted(disc));
++    return false;
++  }
++
++  // Those of this disc are already told apart, so only those of other discs are compared
++  CFileItemList existing;
++  m_database.GetVideoVersions(VideoDbContentType::MOVIES, dbId, existing, VideoAssetType::EXTRA);
++
++  for (const auto& extra : extras)
++  {
++    const std::string& path{extra->GetDynPath()};
++    const std::string& title{extra->GetVideoInfoTag()->GetAssetInfo().GetTitle()};
++    if (m_database.GetVideoVersionInfo(path).m_assetTypeId != -1)
++    {
++      CLog::LogF(LOGDEBUG, "Extra '{}' ({}) is already in the library", title,
++                 CURL::GetRedacted(path));
++      continue;
++    }
++    if (const auto* repeat{FindExtraOnAnotherDisc(existing, *extra)})
++    {
++      // The extra is kept in its better copy, as a 4K disc's may be in 4K
++      const CVideoInfoTag& other{*repeat->GetVideoInfoTag()};
++      if (extra->GetVideoInfoTag()->m_streamDetails.GetVideoHeight() <=
++          other.m_streamDetails.GetVideoHeight())
++      {
++        CLog::LogF(LOGDEBUG, "Extra '{}' ({}) is on another disc of the movie", title,
++                   CURL::GetRedacted(path));
++        continue;
++      }
++
++      m_database.BeginTransaction();
++
++      // Deleting the old file deletes its bookmarks, so they are carried over
++      VECBOOKMARKS bookmarks;
++      m_database.GetBookMarksForFile(other.m_strFileNameAndPath, bookmarks);
++      m_database.GetBookMarksForFile(other.m_strFileNameAndPath, bookmarks, CBookmark::RESUME,
++                                     true);
++      const int idFile{
++          m_database.SetFileForMedia(path, VideoDbContentType::MOVIES, dbId,
++                                     CVideoDatabase::FileRecord{.m_idFile = other.m_iFileId,
++                                                                .m_playCount = other.GetPlayCount(),
++                                                                .m_lastPlayed = other.m_lastPlayed,
++                                                                .m_dateAdded = other.m_dateAdded})};
++      if (idFile > 0 &&
++          m_database.SetStreamDetailsForFileId(extra->GetVideoInfoTag()->m_streamDetails, idFile) &&
++          std::ranges::all_of(bookmarks,
++                              [this, &path](const CBookmark& bookmark) {
++                                return m_database.AddBookMarkToFile(path, bookmark, bookmark.type);
++                              }))
++      {
++        m_database.CommitTransaction();
++        CLog::LogF(LOGDEBUG, "Extra '{}' moved to its better copy on this disc ({})",
++                   other.GetAssetInfo().GetTitle(), CURL::GetRedacted(path));
++      }
++      else
++      {
++        m_database.RollbackTransaction();
++        CLog::LogF(LOGERROR, "Failed to move extra '{}' to its better copy ({})",
++                   other.GetAssetInfo().GetTitle(), CURL::GetRedacted(path));
++      }
++      continue;
++    }
++
++    const int idType{
++        m_database.AddVideoVersionType(title, VideoAssetTypeOwner::AUTO, VideoAssetType::EXTRA)};
++    if (idType < 0 || !m_database.AddVideoAsset(VideoDbContentType::MOVIES, dbId, idType,
++                                                VideoAssetType::EXTRA, *extra))
++    {
++      CLog::LogF(LOGERROR, "Failed to add extra '{}' ({})", title, CURL::GetRedacted(path));
++      continue;
++    }
++
++    CLog::LogF(LOGDEBUG, "Added extra '{}' ({})", title, CURL::GetRedacted(path));
++  }
++  return true;
++}
+ } // namespace KODI::VIDEO
+diff --git a/xbmc/video/VideoInfoScannerExtras.h b/xbmc/video/VideoInfoScannerExtras.h
+index e7a08e3909be2061b9b84337192228dd2e56dd6e..fd7c668673f170b440f38bd10d6fa2503724955e 100644
+--- a/xbmc/video/VideoInfoScannerExtras.h
++++ b/xbmc/video/VideoInfoScannerExtras.h
+@@ -10,6 +10,7 @@
+ 
+ #include <string>
+ 
++class CFileItem;
+ class CFileItemList;
+ class CVideoDatabase;
+ 
+@@ -17,6 +18,16 @@ namespace KODI::VIDEO
+ {
+ class CVideoInfoScannerArt;
+ 
++/*!
++ \brief The extra a movie already has that is the same as one of a disc of it. A movie on more than
++ one disc (eg. its 4K and HD editions) may have the same extras on each, named a little differently
++ (eg. Gag Reel and Gagreel), and playing all of a kind of extra under a different code.
++ \param existing the extras the movie has
++ \param extra one of the extras a disc names
++ \return the same extra, one of existing, or nullptr where the movie has none
++ */
++const CFileItem* FindExtraOnAnotherDisc(const CFileItemList& existing, const CFileItem& extra);
++
+ /*!
+  \brief Adds the video extras a scan finds to the movies they belong to.
+ 
+@@ -43,7 +54,21 @@ public:
+    */
+   void AddVideoExtras(int dbId, const std::string& path);
+ 
++  /*!
++   \brief Add the extras each bluray of a movie names, once the movie is in the library.
++   \param item the movie, which may be a stack of discs
++   */
++  void AddMovieDiscExtras(const CFileItem& item);
++
+ private:
++  /*!
++   \brief Add the extras a bluray names as extras of a movie.
++   \param disc path of the disc (index.bdmv, an .iso, or one of its bluray:// playlists)
++   \param dbId the movie
++   \return true if the disc names extras, whether or not they were already in the library
++   */
++  bool AddDiscExtras(const std::string& disc, int dbId);
++
+   CVideoDatabase& m_database;
+   const CVideoInfoScannerArt& m_art;
+ };
+diff --git a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+index 064280defc569f90880d965e7b23f4e340b539d9..b2bce4713c9159866d91a24c11c5dc162cd9cf46 100644
+--- a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
++++ b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+@@ -739,10 +739,12 @@ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
+       }
+     }
+ 
+-    // finally download the information for the item
++    // finally download the information for the item. A movie's extras are added once its old
++    // versions and extras are its own again, so that those already there are seen.
+     VIDEO::CVideoInfoScanner scanner;
+     scanner.UseScrapers(scrapers);
+     scanner.LookUpBy(uniqueIDs);
++    scanner.DeferMovieExtras();
+     if (!scanner.RetrieveVideoInfo(items, scanSettings.parent_name_root, scraper->Content(),
+                                    !ignoreNfo, scraperUrl.HasUrls() ? &scraperUrl : nullptr,
+                                    m_refreshAll, GetProgressDialog()))
+@@ -878,6 +880,9 @@ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
+       }
+     }
+ 
++    if (scraper->Content() == ADDON::ContentType::MOVIES)
++      scanner.AddMovieDiscExtras(*items[0]);
++
+     // we're finally done
+     MarkFinished();
+     break;
+diff --git a/xbmc/video/test/CMakeLists.txt b/xbmc/video/test/CMakeLists.txt
+index 83c9533f8ed437e255d30ce3584360b540fcfda7..643667a4cba96b10d5f3901b20fc4bc69bf18321 100644
+--- a/xbmc/video/test/CMakeLists.txt
++++ b/xbmc/video/test/CMakeLists.txt
+@@ -10,6 +10,7 @@ set(SOURCES TestBookmark.cpp
+             TestVideoFileItemClassify.cpp
+             TestVideoInfoScanner.cpp
+             TestVideoInfoScannerArt.cpp
++            TestVideoInfoScannerExtras.cpp
+             TestVideoInfoTag.cpp
+             TestVideoItemArtworkHandler.cpp
+             TestVideoStreamSelect.cpp
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index a5fc832eaff154b284e9aabec04c7b52c7b131c4..940aa5ca4696ddcc4fa226bd0f51b1882bab7122 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -2052,3 +2052,29 @@ TEST_F(TestVideoDatabase, KindsOfExtraOfALibraryOfBefore)
+ 
+   strings.Clear();
+ }
++
++// A file can be only one asset, so each extra on a disc is a playlist of its own
++TEST_F(TestVideoDatabase, ExtrasOnADiscAreItsPlaylists)
++{
++  const std::string disc{"/movies/Nope (2022)/NOPE.iso"};
++  const int idMovie{AddMovie(URIUtils::GetBlurayPlaylistPath(disc, 800))};
++  ASSERT_GT(idMovie, 0);
++
++  for (const auto& [playlist, name] : {std::pair{1244, "Gag Reel"}, std::pair{1245, "Making Of"}})
++  {
++    const int idType{
++        m_db.AddVideoVersionType(name, VideoAssetTypeOwner::AUTO, VideoAssetType::EXTRA)};
++    CFileItem extra{URIUtils::GetBlurayPlaylistPath(disc, playlist), false};
++    ASSERT_TRUE(m_db.AddVideoAsset(VideoDbContentType::MOVIES, idMovie, idType,
++                                   VideoAssetType::EXTRA, extra));
++  }
++
++  std::set<int> extras;
++  for (const auto& playlist : m_db.GetPlaylistsByPath(URIUtils::GetBlurayPlaylistPath(disc)))
++  {
++    EXPECT_EQ(idMovie, playlist.idMedia);
++    if (playlist.itemType == VideoAssetType::EXTRA)
++      extras.emplace(playlist.playlist);
++  }
++  EXPECT_EQ(extras, (std::set<int>{1244, 1245}));
++}
+diff --git a/xbmc/video/test/TestVideoInfoScannerExtras.cpp b/xbmc/video/test/TestVideoInfoScannerExtras.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6483b22d61e545e8e92c6972332879827b742404
+--- /dev/null
++++ b/xbmc/video/test/TestVideoInfoScannerExtras.cpp
+@@ -0,0 +1,52 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "ServiceBroker.h"
++#include "LangInfo.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "video/VideoInfoScannerExtras.h"
++#include "video/VideoInfoTag.h"
++
++#include <memory>
++#include <string>
++
++#include <gtest/gtest.h>
++
++using KODI::VIDEO::FindExtraOnAnotherDisc;
++
++// The same extra on two discs of a movie is found by its name and length, and one playing all of a
++// kind by its length alone, as each disc may code the kind differently
++TEST(TestVideoInfoScannerExtras, AnExtraOnAnotherDiscIsFound)
++{
++  auto& strings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
++  ASSERT_TRUE(strings.Load(g_langInfo.GetLanguagePath(), "resource.language.en_gb"));
++
++  const auto extra{[](const std::string& title, int seconds)
++                   {
++                     auto item{std::make_shared<CFileItem>("extra.mkv", false)};
++                     item->GetVideoInfoTag()->GetAssetInfo().SetTitle(title);
++                     item->GetVideoInfoTag()->SetDuration(seconds);
++                     return item;
++                   }};
++  CFileItemList existing;
++  existing.Add(extra("Gag Reel", 300));
++  existing.Add(extra("DA (play all)", 1200));
++
++  EXPECT_EQ(existing[0].get(), FindExtraOnAnotherDisc(existing, *extra("Gagreel", 301)));
++  EXPECT_EQ(nullptr, FindExtraOnAnotherDisc(existing, *extra("Gag Reel", 310)));
++  EXPECT_EQ(nullptr, FindExtraOnAnotherDisc(existing, *extra("Making Of", 300)));
++  EXPECT_EQ(existing[1].get(), FindExtraOnAnotherDisc(existing, *extra("SE (play all)", 1201)));
++  EXPECT_EQ(existing[1].get(), FindExtraOnAnotherDisc(existing, *extra("Play all", 1200)));
++  EXPECT_EQ(nullptr, FindExtraOnAnotherDisc(existing, *extra("SE (play all)", 900)));
++  EXPECT_EQ(nullptr, FindExtraOnAnotherDisc(existing, *extra("Deleted scenes", 1200)));
++
++  strings.Clear();
++}
