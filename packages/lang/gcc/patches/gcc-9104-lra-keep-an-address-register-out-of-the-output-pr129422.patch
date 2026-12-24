@@ -1,0 +1,107 @@
+From 5f41c4059e24adf272aa9b740ae9ada6daeb17c0 Mon Sep 17 00:00:00 2001
+From: Uros Bizjak <ubizjak@gmail.com>
+Date: Thu, 10 Dec 2026 08:08:10 +0100
+Subject: [PATCH] lra: Do not share hard reg with input used in output address
+ [PR129422]
+
+When match_reload processes a matching constraint where the input
+operand dies in the insn, it calls lra_assign_reg_val to let the
+input pseudo and the new reload pseudo share a hard register.
+However, the REG_DEAD note is valid only for the original insn.  When
+the output operand is a MEM whose address uses the input pseudo, the
+output reload moves the store after the insn and the input pseudo
+stays live until that store.  The cmov result then overwrites the
+address register and the store goes to the wrong address:
+
+  218: r184:DI=zero_extend({(geu(flags:CC,0))?r107:SI:r184:DI#0})
+      REG_DEAD r121:DI
+  343: r184:DI#0=r121:DI#0
+  344: [r121:DI*0x8+`a']=r184:DI
+
+with r121 and r184 both allocated to %rax.
+
+The equal-mode path already checks this with regno_val_use_in on
+OUT_RTX.  Add the same check to the paths where the input is
+narrower or wider than the output.
+
+Assisted-by: Claude Opus 5.5
+
+	PR rtl-optimization/129422
+
+gcc/ChangeLog:
+
+	* lra-constraints.cc (match_reload): Do not assign the same
+	value to the input pseudo and the reload pseudo when the input
+	pseudo is used in the output operand.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.target/i386/pr129422.c: New test.
+
+(cherry picked from commit b16a3266933d01655c33634a541fac949b9aae26)
+(cherry picked from commit 5f41c4059e24adf272aa9b740ae9ada6daeb17c0)
+---
+ gcc/lra-constraints.cc                   |  5 ++++
+ gcc/testsuite/gcc.target/i386/pr129422.c | 32 ++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+)
+ create mode 100644 gcc/testsuite/gcc.target/i386/pr129422.c
+
+diff --git a/gcc/lra-constraints.cc b/gcc/lra-constraints.cc
+--- a/gcc/lra-constraints.cc
++++ b/gcc/lra-constraints.cc
+@@ -1163,6 +1163,8 @@ match_reload (signed char out, signed char *ins, signed char *outs,
+ 	     pseudos still live where reload pseudos dies.  */
+ 	  if (REG_P (in_rtx) && (int) REGNO (in_rtx) < lra_new_regno_start
+ 	      && find_regno_note (curr_insn, REG_DEAD, REGNO (in_rtx))
++	      && (out < 0
++		  || regno_val_use_in (REGNO (in_rtx), out_rtx) == NULL_RTX)
+ 	      && (!early_clobber_p
+ 		  || check_conflict_input_operands(REGNO (in_rtx), ins)))
+ 	    lra_assign_reg_val (REGNO (in_rtx), REGNO (reg));
+@@ -1194,6 +1196,9 @@ match_reload (signed char out, signed char *ins, signed char *outs,
+ 		  && GET_MODE (subreg_reg) == outmode
+ 		  && known_eq (SUBREG_BYTE (in_rtx), SUBREG_BYTE (new_in_reg))
+ 		  && find_regno_note (curr_insn, REG_DEAD, REGNO (subreg_reg))
++		  && (out < 0
++		      || (regno_val_use_in (REGNO (subreg_reg), out_rtx)
++			  == NULL_RTX))
+ 		  && (! early_clobber_p
+ 		      || check_conflict_input_operands (REGNO (subreg_reg),
+ 							ins)))
+diff --git a/gcc/testsuite/gcc.target/i386/pr129422.c b/gcc/testsuite/gcc.target/i386/pr129422.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/pr129422.c
+@@ -0,0 +1,32 @@
++/* PR rtl-optimization/129422 */
++/* { dg-do run { target { ! ia32 } } } */
++/* { dg-options "-O1 -funroll-loops" } */
++
++unsigned long long a[64];
++unsigned char b[64];
++
++__attribute__((noipa)) void
++f (unsigned int n, unsigned int x)
++{
++  for (unsigned int i = 0; i < n; i++)
++    a[i] = i > b[i] ? i : x;
++}
++
++int
++main ()
++{
++  unsigned long long s = 0;
++
++  for (int i = 0; i < 64; i++)
++    b[i] = 63;
++
++  f (24, 255);
++
++  for (int i = 0; i < 64; i++)
++    s += a[i];
++
++  if (s != 24 * 255)
++    __builtin_abort ();
++
++  return 0;
++}
