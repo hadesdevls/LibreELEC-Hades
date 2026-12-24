@@ -276,6 +276,14 @@ def scan_py(path):
     tree = ast.parse(src)
     uses = []
 
+    def written(node):
+        '''The source of an expression (ast.get_source_segment cuts the whole file into lines for each one).'''
+        first, last = node.lineno - 1, node.end_lineno - 1
+        cut = [x.encode() for x in lines[first:last + 1]]
+        cut[-1] = cut[-1][:node.end_col_offset]
+        cut[0] = cut[0][node.col_offset:]
+        return b'\n'.join(cut).decode()
+
     def walk(node, function):
         for child in ast.iter_child_nodes(node):
             name = child.name if isinstance(child, (ast.FunctionDef, ast.ClassDef)) else function
@@ -291,7 +299,7 @@ def scan_py(path):
                 if kind == 'T' and len(a) != 1:
                     raise Problem(where + ': T with more than its text')
                 given = len(a) - 1
-                exprs = [ast.get_source_segment(src, x) for x in a]
+                exprs = [written(x) for x in a]
                 markers = exprs[1:] if kind == 'F' else (['the number'] + exprs[3:] if kind == 'P' else [])
                 uses.append(Use(kind, [k.value for k in keys], where, 'linux', given, markers, function,
                                 code_line(lines, child.lineno), translators(lines, child.lineno, '#')))
