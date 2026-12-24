@@ -1,0 +1,588 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:27:22 +0000
+Subject: [PATCH] hades-seal: the TPM of the PC, for the init alone
+
+The kernel had no driver of a TPM. The init can now keep the Secure Boot
+key of the PC in its TPM (an option, off by default: hades-tpm), and needs
+one for as long as it runs. Nothing else of LibreELEC Hades uses a TPM, and
+the TPM is of the PC: Windows and other systems keep things in it.
+
+So the drivers of the two interfaces of a TPM 2.0 (tpm_crb, tpm_tis) are
+built in, but they look for a TPM only when the init writes "open" to
+/sys/kernel/security/hades/tpm, in a worker, so that a TPM that is slow or
+never answers holds nobody. A start that does not use the option has no
+driver, no device and not one command sent, as before. "close", which the
+init writes before it hands over to systemd, before it runs anything that
+is not verified, and which taking the seal does too, ends it until a
+restart: no program, root included, sends the TPM a command any more, a
+command that is not answered is given up after two seconds, and the
+drivers are taken away.
+
+While it is open, a program can send only the fourteen commands that leave
+nothing behind in the TPM: none that clears it, changes who owns it or a
+password, keeps an object or an index in it, or touches its count of failed
+tries. The interface by which a system asks the firmware to clear the TPM
+at the next start (ppi) is not made, and the devices of a TPM 1.2 are not
+looked for.
+---
+ drivers/char/tpm/tpm-chip.c       |   4 +-
+ drivers/char/tpm/tpm-dev-common.c |   4 +
+ drivers/char/tpm/tpm-interface.c  |   3 +-
+ drivers/char/tpm/tpm_crb.c        |  13 +-
+ drivers/char/tpm/tpm_tis.c        |  14 +-
+ include/linux/hades_tpm.h         |  64 +++++++++
+ security/hades/Kconfig            |  15 +++
+ security/hades/Makefile           |   1 +
+ security/hades/seal.c             |   5 +
+ security/hades/tpm.c              | 265 ++++++++++++++++++++++++++++++++++++++
+ 10 files changed, 379 insertions(+), 9 deletions(-)
+ create mode 100644 include/linux/hades_tpm.h
+ create mode 100644 security/hades/tpm.c
+
+diff --git a/drivers/char/tpm/tpm-chip.c b/drivers/char/tpm/tpm-chip.c
+index 0be5dbf..ca67b77 100644
+--- a/drivers/char/tpm/tpm-chip.c
++++ b/drivers/char/tpm/tpm-chip.c
+@@ -572,7 +572,9 @@ int tpm_chip_register(struct tpm_chip *chip)
+ 
+ 	tpm_bios_log_setup(chip);
+ 
+-	tpm_add_ppi(chip);
++	/* (the interface that asks the firmware to clear the TPM: security/hades/tpm.c) */
++	if (!IS_ENABLED(CONFIG_SECURITY_HADES_TPM))
++		tpm_add_ppi(chip);
+ 
+ 	rc = tpm_add_hwrng(chip);
+ 	if (rc)
+diff --git a/drivers/char/tpm/tpm-dev-common.c b/drivers/char/tpm/tpm-dev-common.c
+index ee91f45..57278d3 100644
+--- a/drivers/char/tpm/tpm-dev-common.c
++++ b/drivers/char/tpm/tpm-dev-common.c
+@@ -16,6 +16,7 @@
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ #include <linux/workqueue.h>
++#include <linux/hades_tpm.h>
+ #include "tpm.h"
+ #include "tpm-dev.h"
+ 
+@@ -27,6 +28,9 @@ static ssize_t tpm_dev_transmit(struct tpm_chip *chip, struct tpm_space *space,
+ 	struct tpm_header *header = (void *)buf;
+ 	ssize_t ret, len;
+ 
++	if (hades_tpm_refused(be32_to_cpu(header->ordinal)))
++		return -EPERM;
++
+ 	if (chip->flags & TPM_CHIP_FLAG_TPM2)
+ 		tpm2_end_auth_session(chip);
+ 
+diff --git a/drivers/char/tpm/tpm-interface.c b/drivers/char/tpm/tpm-interface.c
+index e0385b1..53aa7c6 100644
+--- a/drivers/char/tpm/tpm-interface.c
++++ b/drivers/char/tpm/tpm-interface.c
+@@ -27,6 +27,7 @@
+ #include <linux/suspend.h>
+ #include <linux/freezer.h>
+ #include <linux/tpm_eventlog.h>
++#include <linux/hades_tpm.h>
+ 
+ #include "tpm.h"
+ 
+@@ -179,7 +180,7 @@ static ssize_t tpm_try_transmit(struct tpm_chip *chip, void *buf, size_t bufsiz)
+ 
+ 		tpm_msleep(TPM_TIMEOUT_POLL);
+ 		rmb();
+-	} while (time_before(jiffies, stop));
++	} while (time_before(jiffies, stop) && !hades_tpm_given_up());
+ 
+ 	/*
+ 	 * Check for completion one more time, just in case the device reported
+diff --git a/drivers/char/tpm/tpm_crb.c b/drivers/char/tpm/tpm_crb.c
+index 46cd753..da5f8d4 100644
+--- a/drivers/char/tpm/tpm_crb.c
++++ b/drivers/char/tpm/tpm_crb.c
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include <linux/acpi.h>
++#include <linux/hades_tpm.h>
+ #include <linux/highmem.h>
+ #include <linux/rculist.h>
+ #include <linux/module.h>
+@@ -932,7 +933,17 @@ static struct platform_driver crb_acpi_driver = {
+ 	},
+ };
+ 
+-module_platform_driver(crb_acpi_driver);
++static int __hades_tpm_init crb_acpi_init(void)
++{
++	return platform_driver_register(&crb_acpi_driver);
++}
++
++static void __hades_tpm_exit crb_acpi_exit(void)
++{
++	platform_driver_unregister(&crb_acpi_driver);
++}
++
++hades_tpm_module_init(crb_acpi_init, crb_acpi_exit);
+ MODULE_AUTHOR("Jarkko Sakkinen <jarkko.sakkinen@linux.intel.com>");
+ MODULE_DESCRIPTION("TPM2 Driver");
+ MODULE_VERSION("0.1");
+diff --git a/drivers/char/tpm/tpm_tis.c b/drivers/char/tpm/tpm_tis.c
+index 6f83448..0d72616 100644
+--- a/drivers/char/tpm/tpm_tis.c
++++ b/drivers/char/tpm/tpm_tis.c
+@@ -25,6 +25,7 @@
+ #include <linux/acpi.h>
+ #include <linux/freezer.h>
+ #include <linux/of.h>
++#include <linux/hades_tpm.h>
+ #include <linux/kernel.h>
+ #include "tpm.h"
+ #include "tpm_tis_core.h"
+@@ -388,7 +389,7 @@ static int tpm_tis_force_device(void)
+ 	return 0;
+ }
+ 
+-static int __init init_tis(void)
++static int __hades_tpm_init init_tis(void)
+ {
+ 	int rc;
+ 
+@@ -401,7 +402,8 @@ static int __init init_tis(void)
+ 		goto err_platform;
+ 
+ 
+-	if (IS_ENABLED(CONFIG_PNP)) {
++	/* (the devices of a TPM 1.2, which LibreELEC Hades has no use for: security/hades/tpm.c) */
++	if (IS_ENABLED(CONFIG_PNP) && !IS_ENABLED(CONFIG_SECURITY_HADES_TPM)) {
+ 		rc = pnp_register_driver(&tis_pnp_driver);
+ 		if (rc)
+ 			goto err_pnp;
+@@ -418,17 +420,17 @@ err_force:
+ 	return rc;
+ }
+ 
+-static void __exit cleanup_tis(void)
++static void __hades_tpm_exit cleanup_tis(void)
+ {
+-	pnp_unregister_driver(&tis_pnp_driver);
++	if (!IS_ENABLED(CONFIG_SECURITY_HADES_TPM))
++		pnp_unregister_driver(&tis_pnp_driver);
+ 	platform_driver_unregister(&tis_drv);
+ 
+ 	if (force_pdev)
+ 		platform_device_unregister(force_pdev);
+ }
+ 
+-module_init(init_tis);
+-module_exit(cleanup_tis);
++hades_tpm_module_init(init_tis, cleanup_tis);
+ MODULE_AUTHOR("Leendert van Doorn <leendert@watson.ibm.com>");
+ MODULE_DESCRIPTION("TPM Driver");
+ MODULE_VERSION("2.0");
+diff --git a/include/linux/hades_tpm.h b/include/linux/hades_tpm.h
+new file mode 100644
+index 0000000..548e21f
+--- /dev/null
++++ b/include/linux/hades_tpm.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Hades seal: the TPM of the PC, for the init alone (security/hades/tpm.c).
++ */
++#ifndef _LINUX_HADES_TPM_H
++#define _LINUX_HADES_TPM_H
++
++#include <linux/init.h>
++#include <linux/types.h>
++
++struct dentry;
++
++/**
++ * struct hades_tpm_driver - a driver of a TPM that waits for the init
++ * @start: what its module_init() does
++ * @stop: what its module_exit() does
++ */
++struct hades_tpm_driver {
++	int (*start)(void);
++	void (*stop)(void);
++};
++
++#ifdef CONFIG_SECURITY_HADES_TPM
++
++int hades_tpm_later(const struct hades_tpm_driver *driver);
++bool hades_tpm_closed(void);
++bool hades_tpm_given_up(void);
++bool hades_tpm_refused(u32 ordinal);
++void hades_tpm_close(void);
++void hades_tpm_securityfs(struct dentry *dir);
++
++/* the functions of a driver that waits are used after the memory of __init is given back */
++#define __hades_tpm_init
++#define __hades_tpm_exit
++
++#define hades_tpm_module_init(start_fn, stop_fn)			\
++static const struct hades_tpm_driver __hades_tpm_driver = {		\
++	.start = start_fn,						\
++	.stop = stop_fn,						\
++};									\
++static int __init __hades_tpm_later(void)				\
++{									\
++	return hades_tpm_later(&__hades_tpm_driver);			\
++}									\
++device_initcall(__hades_tpm_later)
++
++#else
++
++static inline bool hades_tpm_closed(void) { return false; }
++static inline bool hades_tpm_given_up(void) { return false; }
++static inline bool hades_tpm_refused(u32 ordinal) { return false; }
++static inline void hades_tpm_close(void) { }
++static inline void hades_tpm_securityfs(struct dentry *dir) { }
++
++#define __hades_tpm_init	__init
++#define __hades_tpm_exit	__exit
++
++#define hades_tpm_module_init(start_fn, stop_fn)			\
++	module_init(start_fn);						\
++	module_exit(stop_fn)
++
++#endif
++
++#endif /* _LINUX_HADES_TPM_H */
+diff --git a/security/hades/Kconfig b/security/hades/Kconfig
+index 2a04f8a..44c031d 100644
+--- a/security/hades/Kconfig
++++ b/security/hades/Kconfig
+@@ -1,4 +1,19 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++config SECURITY_HADES_TPM
++	bool "Hades seal: the TPM of the PC for the init alone"
++	depends on SECURITY_HADES_SEAL && TCG_TPM=y && ACPI
++	help
++	  The drivers of a TPM look for one only when the init of LibreELEC
++	  Hades writes "open" to /sys/kernel/security/hades/tpm, which it does
++	  where the person keeps the Secure Boot key of the PC in its TPM, and
++	  "close" takes them away until a restart: a start that does not use
++	  the option never touches the TPM, and in the others no program of
++	  the system, root included, sends it a command. A program can send
++	  only the commands that leave nothing behind in the TPM, and only a
++	  TPM 2.0 is looked for.
++
++	  If unsure, say N.
++
+ config SECURITY_HADES_SEAL
+ 	bool "Hades seal: a one-way lock on the disk of the system"
+ 	depends on SECURITY && SECURITYFS && BLOCK && EFI && SECURITY_LOCKDOWN_LSM
+diff --git a/security/hades/Makefile b/security/hades/Makefile
+index c14ffbe..0b3fe14 100644
+--- a/security/hades/Makefile
++++ b/security/hades/Makefile
+@@ -1 +1,2 @@
+ obj-y := seal.o
++obj-$(CONFIG_SECURITY_HADES_TPM) += tpm.o
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index c6817a3..721bcd4 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -33,6 +33,7 @@
+ #include <linux/fs.h>
+ #include <linux/hades_seal.h>
+ #include <linux/hades_seal_rules.h>
++#include <linux/hades_tpm.h>
+ #include <linux/lsm_hooks.h>
+ #include <linux/mount.h>
+ #include <linux/namei.h>
+@@ -1087,6 +1088,9 @@ static int do_seal(char *line, bool dry)
+ 		goto out;
+ 	}
+ 
++	/* (closed by the init already: a start that is sealed never has it open) */
++	hades_tpm_close();
++
+ 	/*
+ 	 * The disks are looked at before the gates open, so that none of those
+ 	 * there are is ever unchecked, and again after, for one that came
+@@ -1253,6 +1257,7 @@ static int __init seal_securityfs_init(void)
+ 	dir = securityfs_create_dir("hades", NULL);
+ 	if (IS_ERR(dir))
+ 		return PTR_ERR(dir);
++	hades_tpm_securityfs(dir);
+ 	f = securityfs_create_file("seal", 0600, dir, NULL, &seal_ops);
+ 	if (IS_ERR(f))
+ 		return PTR_ERR(f);
+diff --git a/security/hades/tpm.c b/security/hades/tpm.c
+new file mode 100644
+index 0000000..44626fc
+--- /dev/null
++++ b/security/hades/tpm.c
+@@ -0,0 +1,265 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Hades seal: the TPM of the PC, for the init alone.
++ *
++ * The init can keep the Secure Boot key of the PC in its TPM (an option, off
++ * by default), and nothing else of LibreELEC Hades uses a TPM. So the drivers
++ * of a TPM are in the kernel but look for one only when the init says so: a
++ * start that does not use the option has no driver, no device and not one
++ * command sent, as when the kernel had no such drivers. And once the init is
++ * done, before it hands over to systemd, it closes the TPM: from then on, and
++ * until a restart, no program of the system can send it a command, root
++ * included, whatever the TPM would have answered.
++ *
++ * /sys/kernel/security/hades/tpm, root only, one word per write:
++ *   open    the drivers look for the TPM, in a worker: the write returns at
++ *           once, and a TPM that is slow, or that never answers, holds nobody.
++ *           EPERM once it is closed, EBUSY where it was opened already
++ *   close   nothing is sent to the TPM for a program any more, from the moment
++ *           that the write returns; the worker then says goodbye to it
++ *           (TPM2_Shutdown, so that its next start is an orderly one) and takes
++ *           the drivers away. A TPM that does not answer is given up after
++ *           GIVE_UP. Closed already: nothing. Taking the seal closes it too
++ * and read back: "waiting" (never opened), "opening", "open" (the drivers have
++ * looked: whether there is a TPM is what /sys/class/tpm says), "closing" or
++ * "closed".
++ *
++ * The TPM is of the PC, and other systems keep things in it. Of the commands of
++ * a program, only those that leave nothing behind are sent (allowed[]): none
++ * that clears it, changes who owns it or a password, keeps an object or an
++ * index in it, or resets its count of failed tries. No physical presence
++ * interface is made for it either (/sys/class/tpm/tpm0/ppi, by which a system
++ * asks the firmware to clear the TPM at the next start). And only a TPM 2.0 is
++ * looked for: the devices of a TPM 1.2 are not known to the drivers of this
++ * build (drivers/char/tpm/tpm_tis.c), so nothing is ever sent to one.
++ *
++ * Copyright (C) 2026-present Hades
++ */
++#define pr_fmt(fmt) "hades-tpm: " fmt
++
++#include <linux/capability.h>
++#include <linux/fs.h>
++#include <linux/hades_seal.h>
++#include <linux/hades_tpm.h>
++#include <linux/jiffies.h>
++#include <linux/mutex.h>
++#include <linux/security.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#define DRIVERS		4
++/* (how long after the close a command that is not answered is still waited for) */
++#define GIVE_UP		(2 * HZ)
++
++enum tpm_state { TPM_WAITING, TPM_OPENING, TPM_OPEN, TPM_CLOSING, TPM_CLOSED };
++
++static const char * const state_names[] = {
++	[TPM_WAITING] = "waiting",
++	[TPM_OPENING] = "opening",
++	[TPM_OPEN] = "open",
++	[TPM_CLOSING] = "closing",
++	[TPM_CLOSED] = "closed",
++};
++
++static const struct hades_tpm_driver *drivers[DRIVERS];
++static int ndrivers;
++
++/* (tpm_mutex: the state, and what the init has asked for; never held while a driver works) */
++static DEFINE_MUTEX(tpm_mutex);
++static enum tpm_state tpm_state;
++static unsigned long closed_at;
++/* (set once, never cleared: read without the mutex before each command that is sent) */
++static bool closed;
++
++/*
++ * TPM 2.0 Library, Part 2, 6.5.2 (TPM_CC). An object that a program makes is a
++ * transient one, which the TPM forgets when the program is done or at a
++ * restart; the value of a PCR is of the start as well.
++ */
++static const u32 allowed[] = {
++	0x131,	/* TPM2_CreatePrimary */
++	0x143,	/* TPM2_SelfTest */
++	0x153,	/* TPM2_Create */
++	0x157,	/* TPM2_Load */
++	0x15e,	/* TPM2_Unseal */
++	0x165,	/* TPM2_FlushContext */
++	0x173,	/* TPM2_ReadPublic */
++	0x176,	/* TPM2_StartAuthSession */
++	0x17a,	/* TPM2_GetCapability */
++	0x17b,	/* TPM2_GetRandom */
++	0x17e,	/* TPM2_PCR_Read */
++	0x17f,	/* TPM2_PolicyPCR */
++	0x182,	/* TPM2_PCR_Extend */
++	0x189,	/* TPM2_PolicyGetDigest */
++};
++
++static void tpm_work_fn(struct work_struct *work);
++static DECLARE_WORK(tpm_work, tpm_work_fn);
++
++/**
++ * hades_tpm_later() - a driver of a TPM is there, and waits for the init
++ * @driver: the driver
++ */
++int __init hades_tpm_later(const struct hades_tpm_driver *driver)
++{
++	if (WARN_ON(ndrivers == DRIVERS))
++		return -ENOSPC;
++	drivers[ndrivers++] = driver;
++	return 0;
++}
++
++/**
++ * hades_tpm_closed() - whether no program may send a command to the TPM
++ */
++bool hades_tpm_closed(void)
++{
++	return smp_load_acquire(&closed);
++}
++
++/**
++ * hades_tpm_given_up() - whether the TPM was closed long enough ago for a
++ * command that it has not answered not to be waited for
++ */
++bool hades_tpm_given_up(void)
++{
++	return hades_tpm_closed() && time_after(jiffies, READ_ONCE(closed_at) + GIVE_UP);
++}
++
++/**
++ * hades_tpm_refused() - whether a command of a program is not sent to the TPM
++ * @ordinal: its TPM_CC
++ */
++bool hades_tpm_refused(u32 ordinal)
++{
++	int i;
++
++	if (hades_tpm_closed())
++		return true;
++	for (i = 0; i < ARRAY_SIZE(allowed); i++)
++		if (ordinal == allowed[i])
++			return false;
++	pr_warn("the command %#x is not sent to the TPM: it is not one that leaves nothing behind\n",
++		ordinal);
++	return true;
++}
++
++static void tpm_work_fn(struct work_struct *work)
++{
++	static bool started[DRIVERS];
++	bool opening;
++	int i;
++
++	/* (the only one that starts and stops the drivers: a work item never runs twice at the same time) */
++	mutex_lock(&tpm_mutex);
++	opening = tpm_state == TPM_OPENING;
++	mutex_unlock(&tpm_mutex);
++	if (opening) {
++		for (i = 0; i < ndrivers && !hades_tpm_closed(); i++)
++			started[i] = !drivers[i]->start();
++		mutex_lock(&tpm_mutex);
++		if (tpm_state == TPM_OPENING)
++			tpm_state = TPM_OPEN;
++		mutex_unlock(&tpm_mutex);
++	}
++	if (hades_tpm_closed()) {
++		for (i = ndrivers - 1; i >= 0; i--) {
++			if (started[i])
++				drivers[i]->stop();
++			started[i] = false;
++		}
++		mutex_lock(&tpm_mutex);
++		tpm_state = TPM_CLOSED;
++		mutex_unlock(&tpm_mutex);
++	}
++}
++
++static int tpm_open(void)
++{
++	int err = 0;
++
++	mutex_lock(&tpm_mutex);
++	if (hades_tpm_closed() || hades_sealed()) {
++		err = -EPERM;
++	} else if (tpm_state != TPM_WAITING) {
++		err = -EBUSY;
++	} else {
++		tpm_state = TPM_OPENING;
++		queue_work(system_dfl_wq, &tpm_work);
++	}
++	mutex_unlock(&tpm_mutex);
++	return err;
++}
++
++/**
++ * hades_tpm_close() - no command of a program reaches the TPM from now on
++ */
++void hades_tpm_close(void)
++{
++	mutex_lock(&tpm_mutex);
++	if (!hades_tpm_closed()) {
++		WRITE_ONCE(closed_at, jiffies);
++		smp_store_release(&closed, true);
++		if (tpm_state == TPM_WAITING) {
++			tpm_state = TPM_CLOSED;
++		} else {
++			/* (while the worker is still opening it, this is its next run) */
++			tpm_state = TPM_CLOSING;
++			queue_work(system_dfl_wq, &tpm_work);
++			pr_info("closed: no program can send it a command until a restart\n");
++		}
++	}
++	mutex_unlock(&tpm_mutex);
++}
++
++static ssize_t tpm_write(struct file *file, const char __user *buf, size_t n, loff_t *ppos)
++{
++	char word[8];
++	int err;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (n >= sizeof(word))
++		return -EINVAL;
++	if (copy_from_user(word, buf, n))
++		return -EFAULT;
++	word[n] = 0;
++	if (sysfs_streq(word, "close")) {
++		hades_tpm_close();
++		return n;
++	}
++	if (!sysfs_streq(word, "open"))
++		return -EINVAL;
++	err = tpm_open();
++	return err ? err : n;
++}
++
++static ssize_t tpm_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	char line[12];
++	int len;
++
++	mutex_lock(&tpm_mutex);
++	len = scnprintf(line, sizeof(line), "%s\n", state_names[tpm_state]);
++	mutex_unlock(&tpm_mutex);
++	return simple_read_from_buffer(buf, count, ppos, line, len);
++}
++
++static const struct file_operations tpm_ops = {
++	.write = tpm_write,
++	.read = tpm_read,
++	.llseek = generic_file_llseek,
++};
++
++/**
++ * hades_tpm_securityfs() - the file by which the init asks for the TPM
++ * @dir: the folder of the seal
++ *
++ * Without it nothing opens the TPM, and the init goes on as in a PC that has
++ * none: the seal does not depend on it.
++ */
++void __init hades_tpm_securityfs(struct dentry *dir)
++{
++	if (IS_ERR(securityfs_create_file("tpm", 0600, dir, NULL, &tpm_ops)))
++		pr_warn("no file for it: it stays closed\n");
++}
+-- 
+2.51.0
