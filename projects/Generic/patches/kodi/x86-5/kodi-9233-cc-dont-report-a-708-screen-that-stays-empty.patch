@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 11 Dec 2026 11:34:35 +0000
+Subject: [PATCH] [VideoPlayer] CC: Don't report a 708 screen that stays empty
+
+updateScreen() reported the screen every time it ran, also when it was
+empty and had been before. CDVDDemuxCC adds a stream for a service on
+its first report, and stops decoding 608 once a 708 service has one, so
+a 708 service with nothing on the screen replaced the 608 captions with
+a stream that shows nothing. One sample's 708 data, which master's
+caption parser garbles, does that a second into the video. Report an
+empty screen only when something was on the screen before, which
+clears it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 3e647395f9d24a441dedfa3aaae6abddd1036c95)
+---
+ .../Overlay/contrib/cc_decoder708.cpp         |   7 ++
+ .../DVDCodecs/Overlay/test/CMakeLists.txt     |   3 +-
+ .../Overlay/test/TestCCDecoder708.cpp         | 115 ++++++++++++++++++
+ 3 files changed, 124 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+index 4d198d82c3b9feb907c158816dd90769b3b817f0..9ee187a7832c79aa08a84a36166c5ac39877b4c6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+@@ -313,7 +313,13 @@ void updateScreen (cc708_service_decoder *decoder)
+       memcpy (decoder->tv.chars[top+j],wnd[i]->rows[j],copycols);
+     }
+   }
++
++  // CDVDDemuxCC adds a stream for a service on its first report, and stops decoding 608 once a
++  // 708 service has one
++  const bool wasEmpty = decoder->textlen == 0;
+   printTVtoBuf(decoder);
++  if (wasEmpty && decoder->textlen == 0)
++    return;
+   decoder->callback(decoder->service, decoder->userdata);
+ }
+ 
+@@ -1161,6 +1167,7 @@ void ccx_decoders_708_init(cc708_service_decoder *decoders, void (*handler)(int
+     decoders[i].callback = handler;
+     decoders[i].userdata = userdata;
+     decoders[i].parent = parent;
++    decoders[i].textlen = 0;
+   }
+   decoders[0].parent->m_cc608decoder->callback = handler;
+   decoders[0].parent->m_cc608decoder->userdata = userdata;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/CMakeLists.txt
+index 2a342854291f820c4195b9efe8a0e489cfded75f..4e0fb9dc312c1441e71ca3411f71cbc21cbdac8d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestDVDOverlayCodecFFmpegUtils.cpp
++set(SOURCES TestCCDecoder708.cpp
++            TestDVDOverlayCodecFFmpegUtils.cpp
+             TestDVDOverlayStereoUtils.cpp)
+ 
+ core_add_test_library(dvdoverlaycodecs_test)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc902f65d3f23c9499152049dba63adc18798bfd
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+@@ -0,0 +1,115 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.h"
++
++#include <cstdint>
++#include <initializer_list>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using Bytes = std::vector<uint8_t>;
++
++constexpr uint8_t BOTTOM{74};
++
++Bytes DefineWindow(COMMANDS_C1_CODES command,
++                   bool visible,
++                   eAnchorPoints anchorPoint,
++                   uint8_t anchorVertical,
++                   int rows,
++                   uint8_t anchorHorizontal = 0,
++                   int columns = 32)
++{
++  return {static_cast<uint8_t>(command),
++          static_cast<uint8_t>((visible ? 0x20 : 0x00) | 0x18),
++          anchorVertical,
++          anchorHorizontal,
++          static_cast<uint8_t>(anchorPoint << 4 | (rows - 1)),
++          static_cast<uint8_t>(columns - 1),
++          0x00};
++}
++
++Bytes Command(COMMANDS_C1_CODES command, std::initializer_list<uint8_t> parameters)
++{
++  Bytes bytes{static_cast<uint8_t>(command)};
++  bytes.insert(bytes.end(), parameters);
++  return bytes;
++}
++
++const Bytes CarriageReturn{CR};
++
++Bytes Text(const std::string& text)
++{
++  return {text.begin(), text.end()};
++}
++
++Bytes Concat(std::initializer_list<Bytes> parts)
++{
++  Bytes all;
++  for (const Bytes& part : parts)
++    all.insert(all.end(), part.begin(), part.end());
++  return all;
++}
++
++class CService1
++{
++public:
++  CService1() { m_decoder.Init(OnScreen, this); }
++
++  void Send(const Bytes& block)
++  {
++    ASSERT_LE(block.size(), 31u);
++    Bytes packet{0x00, static_cast<uint8_t>(1 << 5 | block.size())};
++    packet.insert(packet.end(), block.begin(), block.end());
++    if (packet.size() % 2)
++      packet.push_back(0x00);
++    packet[0] = static_cast<uint8_t>(m_sequence << 6 | packet.size() / 2);
++    m_sequence = (m_sequence + 1) % 4;
++
++    Bytes ccData;
++    for (size_t i = 0; i < packet.size(); i += 2)
++      ccData.insert(ccData.end(),
++                    {static_cast<uint8_t>(i == 0 ? 0xFF : 0xFE), packet[i], packet[i + 1]});
++    ccData.insert(ccData.end(), {0xFA, 0x00, 0x00}); // ends the packet
++    m_decoder.Decode(ccData.data(), static_cast<int>(ccData.size()));
++  }
++
++  std::vector<std::string> m_reports;
++  // What the overlay shows: a report with the same text only keeps the caption up
++  std::vector<std::string> m_screens;
++
++private:
++  static void OnScreen(int service, void* userdata)
++  {
++    auto* self = static_cast<CService1*>(userdata);
++    if (service != 1)
++      return;
++    const std::string text{self->m_decoder.m_cc708decoders[1].text};
++    if (text != self->m_last)
++      self->m_screens.push_back(text);
++    self->m_last = text;
++    self->m_reports.push_back(text);
++  }
++
++  CDecoderCC708 m_decoder;
++  int m_sequence{0};
++  std::string m_last;
++};
++} // namespace
++
++TEST(TestCCDecoder708, AScreenThatStaysEmptyIsNotReported)
++{
++  CService1 service;
++  service.Send(DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 1));
++  service.Send(Command(SPL, {0x00, 0x00}));
++  EXPECT_EQ(service.m_reports, std::vector<std::string>{});
++}
