@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 8 Oct 2026 13:28:03 +0100
+Subject: [PATCH] [VideoInfoScanner] Restore a file extra from its nfo.
+
+An export writes each extra in a file of its own an nfo beside it,
+holding the name the extra was given and its play state, but the
+scanner never read it, so the extra came back named after its file and
+unplayed. Where such an nfo marks the video as an extra, take its name,
+date added and, as advancedsettings.xml asks of an nfo, its play state.
+Where it marks the video as a version of the movie, add it as a version
+in the same way.
+
+While a scan restores a movie from its nfos, a video in its extras
+folder without such an nfo was not an extra of the movie exported, so
+is left out. A later scan adds it as usual.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit fcccec1704386e71673ee222fdfc2be5a1a3b381)
+---
+ xbmc/video/VideoInfoScannerExtras.cpp | 57 +++++++++++++++++++++++----
+ xbmc/video/test/TestVideoDatabase.cpp | 32 +++++++++++++++
+ 2 files changed, 81 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index b97ff0389bb8960ad22cfb523f2a6974f2333ff5..dee344cd4bb90d290199fdf64028b61caf22a7e1 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -98,6 +98,17 @@ bool IsExportedAsset(const CVideoInfoTag& tag)
+          !tag.GetAssetInfo().GetTitle().empty();
+ }
+ 
++//! A version or an extra an export wrote beside it, or false where there is none
++bool GetExportedAsset(CVideoDatabase& db,
++                      const std::string& video,
++                      const std::string& folder,
++                      CVideoInfoTag& tag)
++{
++  const CFileItem item{video, false};
++  const std::unique_ptr<IVideoInfoTagLoader> loader{CreateExportLoader(db, item, folder)};
++  return loader && loader->Load(tag, false) == CInfoScanner::InfoType::FULL && IsExportedAsset(tag);
++}
++
+ //! Whether a movie already has an extra on a bluray, either the whole disc or one of its playlists
+ bool HasExtraOnDisc(CVideoDatabase& db, const std::string& disc, int dbId)
+ {
+@@ -177,11 +188,38 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+             asset.m_assetType != VideoAssetType::UNKNOWN && asset.m_idMedia == dbId)
+           return;
+ 
+-        const std::string extraTypeName =
+-            CGUIDialogVideoManagerExtras::GenerateVideoExtra(path, item->GetPath());
++        // An export keeps the extra's name and play state in an nfo beside it, and whether it is
++        // a version of the movie instead
++        std::string extraTypeName;
++        VideoAssetType assetType{VideoAssetType::EXTRA};
++        if (CVideoInfoTag exported; GetExportedAsset(m_database, item->GetPath(), path, exported))
++        {
++          extraTypeName = exported.GetAssetInfo().GetTitle();
++          assetType = exported.GetAssetInfo().GetType();
++          CVideoInfoTag& tag{*item->GetVideoInfoTag()};
++          tag.m_dateAdded = exported.m_dateAdded;
++          const std::shared_ptr<CAdvancedSettings> advancedSettings{
++              CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
++          if (advancedSettings->m_bVideoLibraryImportWatchedState)
++          {
++            tag.SetPlayCount(exported.GetPlayCount());
++            tag.m_lastPlayed = exported.m_lastPlayed;
++          }
++          if (advancedSettings->m_bVideoLibraryImportResumePoint)
++            tag.SetResumePoint(exported.GetResumePoint());
++        }
++        else if (restored)
++        {
++          CLog::LogF(LOGDEBUG, "Extra {} is not in the nfos of its movie",
++                     CURL::GetRedacted(item->GetPath()));
++          return;
++        }
++        else
++          extraTypeName = CGUIDialogVideoManagerExtras::GenerateVideoExtra(path, item->GetPath());
+ 
+-        const int idVideoAssetType = m_database.AddVideoVersionType(
+-            extraTypeName, VideoAssetTypeOwner::AUTO, VideoAssetType::EXTRA);
++        const int idVideoAssetType{
++            m_database.AddOrValidateVideoVersionType(extraTypeName, assetType)};
++        const std::string_view kind{assetType == VideoAssetType::VERSION ? "version" : "extra"};
+ 
+         // the video may have been added to the library as a movie earlier (different settings)
+         const int idMovie{m_database.GetMovieId(item->GetPath())};
+@@ -199,21 +237,24 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+           m_art.GetArtwork(item.get(), ADDON::ContentType::MOVIES, true, true, "");
+ 
+           if (m_database.AddVideoAsset(VideoDbContentType::MOVIES, dbId, idVideoAssetType,
+-                                       VideoAssetType::EXTRA, *item.get()))
++                                       assetType, *item.get()))
+           {
+-            CLog::Log(LOGDEBUG, "VideoInfoScanner: Added video extra {}",
++            CLog::Log(LOGDEBUG, "VideoInfoScanner: Added video {} {}", kind,
+                       CURL::GetRedacted(item->GetPath()));
++            const CBookmark& resume{item->GetVideoInfoTag()->GetResumePoint()};
++            if (resume.IsSet())
++              m_database.AddBookMarkToFile(item->GetPath(), resume, CBookmark::RESUME);
+           }
+           else
+           {
+-            CLog::Log(LOGERROR, "VideoInfoScanner: Failed to add video extra {}",
++            CLog::Log(LOGERROR, "VideoInfoScanner: Failed to add video {} {}", kind,
+                       CURL::GetRedacted(item->GetPath()));
+           }
+         }
+         else
+         {
+           m_database.ConvertVideoToVersion(VideoDbContentType::MOVIES, idMovie, dbId,
+-                                           idVideoAssetType, VideoAssetType::EXTRA);
++                                           idVideoAssetType, assetType);
+         }
+       });
+ }
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 3eb7a3c225528e532ea708738088466dd2e5afc6..548a184e987fc2d520ca3ca3c3b7439f781365af 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -2183,6 +2183,38 @@ TEST_F(TestVideoDatabase, SetFileForMediaRepointsAnExtra)
+   EXPECT_EQ(art["thumb"], "thumb.jpg");
+ }
+ 
++// A movie restored from its nfos has only the extras they record, so a video without an nfo in its
++// extras folder is left out during that scan, and added by a later one
++TEST_F(TestVideoDatabase, ARestoredMovieHasOnlyTheExtrasOfItsNfos)
++{
++  const std::string root{CSpecialProtocol::TranslatePath("special://temp/RestoredExtras/")};
++  const std::string folder{URIUtils::AddFileToFolder(root, "Extras/")};
++  XFILE::CDirectory::RemoveRecursive(root);
++  ASSERT_TRUE(CUtil::CreateDirectoryEx(folder));
++  const std::string video{URIUtils::AddFileToFolder(folder, "Interview.mkv")};
++  {
++    XFILE::CFile file;
++    ASSERT_TRUE(file.OpenForWrite(video));
++    file.Close();
++  }
++
++  const int idMovie{AddMovie(URIUtils::AddFileToFolder(root, "Movie.mkv"))};
++  ASSERT_GT(idMovie, 0);
++  KODI::VIDEO::CVideoInfoScannerArt art;
++  {
++    KODI::VIDEO::CVideoInfoScannerExtras restoringScan{m_db, art};
++    restoringScan.SetRestoredFromNfo(idMovie);
++    restoringScan.AddVideoExtras(idMovie, folder);
++    EXPECT_EQ(m_db.GetVideoVersionInfo(video).m_assetTypeId, -1);
++  }
++
++  KODI::VIDEO::CVideoInfoScannerExtras laterScan{m_db, art};
++  laterScan.AddVideoExtras(idMovie, folder);
++  EXPECT_EQ(m_db.GetVideoVersionInfo(video).m_assetType, VideoAssetType::EXTRA);
++
++  XFILE::CDirectory::RemoveRecursive(root);
++}
++
+ TEST_F(TestVideoDatabase, ExtrasBesideADiscNoticeANewVideo)
+ {
+   const std::string root{CSpecialProtocol::TranslatePath("special://temp/ScannerExtras/")};
