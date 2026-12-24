@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+#
+# The other direction of each check of run-hades-meter.sh: one exact edit that takes out what a check protects, the test
+# that must fail then, and the failed checks that it may have (an ERE; SANITIZER: a report of one).
+#   mutants.py list <test>            the names of the mutants of a test
+#   mutants.py own <name>             the ERE
+#   mutants.py apply <name> <tree>    makes the edit in a tree with package/ and argyll/ (patched)
+import sys
+
+P = 'package/sources/'
+M = 'kodi/measure/'
+MUTANTS = {
+    # name: (test, file, text, in its place, failed checks)
+    'another-file': ('lists', 'package/package.mk', 'HADES_METER_DRIVERS="i1d3 ', 'HADES_METER_DRIVERS="i1disp i1d3 ',
+                     '^FAIL: (the files of ArgyllCMS are|spectro/i1disp)'),
+    'number-of-the-table': ('lists', P + 'observer.h', '0.2718079, ', '0.2781079, ', '^FAIL: and each of its values'),
+    'meter-not-allowed': ('lists', 'package/udev.d/70-hades-meter.rules', 'ATTR{idProduct}=="0a0b"', 'ATTR{idProduct}=="0a0c"',
+                          '^FAIL: its user may open the meters'),
+    'for-everybody': ('lists', 'package/system.d/hades-meter.socket', 'SocketMode=0600', 'SocketMode=0666', '^FAIL: only its socket'),
+
+    # (the first three, and command-for-answer: without the patches of ArgyllCMS)
+    'no-room': ('meters', 'argyll/spectro/spydX2.h', 'cinfo[SPYD2024_NOCALIBS]', 'cinfo[SPYDX2_NOCALIBS]', 'SANITIZER'),
+    'black-of-red': ('meters', 'argyll/spectro/i1d3.c', 'p->black[i] = (double)t1/6e6;', 'p->black[0] = (double)t1/6e6;',
+                     '^FAIL: (i1d3|colormunki)'),
+    'by-itself': ('meters', 'argyll/spectro/spydX2.c', '\t\tp->usehl = 1;\n', '\t\tp->usehl = 0;\n', '^FAIL: spyder2024'),
+    'covers-nothing': ('meters', P + 'hades-meter.c', '    return BLACK_MUST;', '    return BLACK_NO;', '^FAIL: spyderx'),
+
+    'command-for-answer': ('faults', 'argyll/spectro/colorhug.c', '\tif (se != ICOM_OK && se != ICOM_SHORT)\n', '\tif (0)\n', '^FAIL: colorhug'),
+    'any-reading': ('faults', P + 'hades-meter.c', '!value.XYZ_v || !possible(xyz)', '!value.XYZ_v', '^FAIL: '),
+    'any-memory': ('faults', P + 'hades-meter.c', '  if (g_meter.id->driver != METER_I1D3)\n    return true;\n  i1d3* p',
+                   '  if (g_meter.id)\n    return true;\n  i1d3* p', '^FAIL: an i1Display whose memory has'),
+    'stays': ('faults', P + 'hades-meter.c', '500) > 0 && one.revents)', '500) > 0 && false)', '^FAIL: .*ends when the player goes away'),
+
+    'matrix-of-another': ('corrections', P + 'hades-meter.c', '      return strstr(instrument, "SpyderX2") != NULL;', '      return true;',
+                          '^FAIL: spyderx2: a matrix of a '),
+    'one-colour': ('corrections', P + 'correction.c', '  return best > 0.01 ? true :', '  return best >= 0.0 ? true :', '^FAIL: .*: refused'),
+    'cut-short': ('corrections', P + 'correction.c', '  if (!next(&t, &word) || !is(&word, "END_DATA"))\n    return fail(why, "it has more',
+                  '  if (next(&t, &word) && false)\n    return fail(why, "it has more', '^FAIL: .*: refused'),
+
+    'a-line': ('corrections', P + 'drivers.c', '> 5.01 * (s->spec_n - 1)', '> 5000.0 * (s->spec_n - 1)', '^FAIL: ccss of every 10 nm'),
+
+    'other-light': ('lights', P + 'hades-meter.c', '    known_light_spectra(g_types[which].light, spectra);',
+                    '    known_light_spectra((g_types[which].light + 3) % KNOWN_LIGHTS_COUNT, spectra);', '^FAIL: '),
+
+    'beyond': ('fuzz', P + 'correction.c', '    if (size - at < SET + (size_t)bands * 8)', '    if (size - at < SET)', 'SANITIZER'),
+
+    'opens': ('filter', P + 'hades-meter.c', '      SCMP_SYS(exit_group),\n', '      SCMP_SYS(exit_group), SCMP_SYS(openat),\n',
+              '^FAIL: (open|make) a file'),
+    'runs': ('filter', P + 'hades-meter.c', '      SCMP_SYS(exit_group),\n', '      SCMP_SYS(exit_group), SCMP_SYS(execve),\n',
+             '^FAIL: run a program'),
+    'splits': ('filter', P + 'hades-meter.c', 'SCMP_SYS(clone), 1,\n                                  SCMP_A0(SCMP_CMP_MASKED_EQ, CLONE_THREAD | CLONE_VM, CLONE_THREAD | CLONE_VM)',
+               'SCMP_SYS(clone), 0', '^FAIL: another process'),
+    'any-request': ('filter', P + 'hades-meter.c', 'SCMP_SYS(ioctl), 1, SCMP_A1(SCMP_CMP_EQ, USB_REQUESTS[i], 0)', 'SCMP_SYS(ioctl), 0',
+                    '^FAIL: (write in a terminal|any other request|take another part|change the driver)'),
+
+    'any-number': ('link', M + 'MeterLink.cpp', ' ||\n      !(value >= least && value <= most))', ')', '^FAIL: (one that is|a reading that is not|sixty kinds|1500 programs)'),
+    'any-letter': ('link', M + 'MeterLink.cpp', 'return c >= 0x20 && c < 0x7f;', 'return true;', '^FAIL: a name with a letter'),
+    'waits-on': ('link', M + 'MeterLink.cpp', '    if (m_cancelled)\n    {\n      // (the', '    if (false)\n    {\n      // (the', '^FAIL: somebody ends it'),
+    'forgets': ('link', M + 'MeterLink.cpp', 'wrong.empty() && !file.empty()', 'wrong.empty() && file.empty()', '^FAIL: (it went away|[.]{3} with its kind|and once it is)'),
+    'loses-it-waiting': ('link', M + 'MeterLink.cpp', '    m_meter = meter;\n', '', '^FAIL: (it is not there yet|and once it is)'),
+    'keeps-the-last': ('link', M + 'MeterLink.cpp', '  m_chosen.clear();\n  m_file.clear();\n  return Connect();', '  return Connect();', '^FAIL: opened anew'),
+
+    'cold': ('calibration', M + 'Calibration.cpp', 'facts.fade = std::max(Settle(Grey(1.0), {}), facts.rise);', 'facts.fade = 0.2;', '^FAIL: '),
+    'same-light': ('calibration', M + 'Calibration.cpp', 'm_references.back().light[c] - 1.0) < 0.12', 'm_references.back().light[c] - 1.0) < 12.0',
+                   '^FAIL: the (meter falls|brightness is changed)'),
+    'always-better': ('calibration', M + 'Calibration.cpp', '  return after.mean < before.mean - ', '  return true || after.mean < before.mean - ',
+                      '^FAIL: a display that is right'),
+    'not-proved': ('calibration', M + 'Calibration.cpp', '  if (!m_result.greys)\n    m_result.correction.greys = Greys{};\n', '', '^FAIL: '),
+    'the-first-light': ('calibration', M + 'Calibration.cpp', 'light[c] *= now[c] / then[c];', 'light[c] *= 1.0;',
+                        '^FAIL: a display that warms up'),
+
+    'any-kind': ('player', M + 'MeterLink.cpp', 'auto one = has(kind);', 'auto one = has("any");', '^FAIL: (i1d3 on a display of laser, told that it is laser|saying what)'),
+
+    'open-to-all': ('vm', 'package/udev.d/70-hades-meter.rules', 'ATTR{idProduct}=="5020", GROUP="hadesmeter", MODE="0660"',
+                    'ATTR{idProduct}=="5020", GROUP="hadesmeter", MODE="0666"', '^FAIL: (i1d3-b: is given to its user|its unit lets it reach nothing)'),
+    'sees-the-storage': ('vm', 'package/system.d/hades-meter@.service', 'TemporaryFileSystem=/storage:ro /flash:ro ',
+                         'TemporaryFileSystem=/flash:ro ', '^FAIL: its unit lets it reach nothing'),
+    'any-device': ('vm', 'package/system.d/hades-meter@.service', 'DevicePolicy=closed\nDeviceAllow=char-usb_device rw\n', '',
+                   '^FAIL: its unit lets it reach nothing'),
+}
+
+if __name__ == '__main__':
+    what, name = sys.argv[1:3]
+    if what == 'list':
+        print('\n'.join(m for m, about in MUTANTS.items() if about[0] == name))
+    elif what == 'own':
+        print(MUTANTS[name][4])
+    else:
+        path = sys.argv[3] + '/' + MUTANTS[name][1]
+        source = open(path, encoding='utf-8').read()
+        if source.count(MUTANTS[name][2]) != 1:
+            sys.exit('%s: the text of the mutant is there %d times' % (name, source.count(MUTANTS[name][2])))
+        open(path, 'w', encoding='utf-8').write(source.replace(MUTANTS[name][2], MUTANTS[name][3]))
