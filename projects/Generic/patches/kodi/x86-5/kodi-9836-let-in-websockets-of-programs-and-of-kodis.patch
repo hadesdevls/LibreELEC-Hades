@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:48:49 +0000
+Subject: [PATCH] [Hades][Network] Let in WebSockets of programs and of Kodi's
+ pages
+
+A browser says of which page a WebSocket is (Origin). With none, as
+programs do, and with that of an extension or of an application of the
+same device, it is let in as before. With that of a page, the page has
+to be of the host that the WebSocket is opened to, and that host has to
+be an address, this PC or a name of a local network. "null" and files
+are not let in. The web interface is, as it opens it to the host that it
+came from.
+
+Other pages can be let in, one by one, in advancedsettings.xml:
+
+  <jsonrpc>
+    <alloworigin>https://kodi.example.com</alloworigin>
+  </jsonrpc>
+
+The log says which one was refused and how to let it in, once a minute
+at most.
+---
+ xbmc/network/CMakeLists.txt                 |   2 +
+ xbmc/network/WebOrigin.cpp                  |  91 ++++++++++++
+ xbmc/network/WebOrigin.h                    | 151 ++++++++++++++++++++
+ xbmc/network/websocket/WebSocketManager.cpp |  20 +++
+ xbmc/settings/AdvancedSettings.cpp          |   9 ++
+ xbmc/settings/AdvancedSettings.h            |   1 +
+ 6 files changed, 274 insertions(+)
+ create mode 100644 xbmc/network/WebOrigin.cpp
+ create mode 100644 xbmc/network/WebOrigin.h
+
+diff --git a/xbmc/network/CMakeLists.txt b/xbmc/network/CMakeLists.txt
+index b003b5706670b616902f89bbbfb4b31cda0cece0..578ffdb9756a85bfbcaa7500cf20b4a68fa55f51 100644
+--- a/xbmc/network/CMakeLists.txt
++++ b/xbmc/network/CMakeLists.txt
+@@ -16,6 +16,7 @@ set(SOURCES DNSNameCache.cpp
+             TCPServer.cpp
+             UdpClient.cpp
+             WakeOnAccess.cpp
++            WebOrigin.cpp
+             ZeroconfBrowser.cpp
+             Zeroconf.cpp)
+ 
+@@ -39,6 +40,7 @@ set(HEADERS DNSNameCache.h
+             TCPServer.h
+             UdpClient.h
+             WakeOnAccess.h
++            WebOrigin.h
+             Zeroconf.h
+             ZeroconfBrowser.h)
+ 
+diff --git a/xbmc/network/WebOrigin.cpp b/xbmc/network/WebOrigin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..32415d976d69fadfd48f7cd1991dce8275e44924
+--- /dev/null
++++ b/xbmc/network/WebOrigin.cpp
+@@ -0,0 +1,91 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WebOrigin.h"
++
++#include "ServiceBroker.h"
++#include "network/Network.h"
++#include "settings/AdvancedSettings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/log.h"
++
++#include <chrono>
++#include <mutex>
++
++#if defined(TARGET_LINUX)
++#include <resolv.h>
++#endif
++
++namespace KODI::NETWORK
++{
++namespace
++{
++constexpr auto SAID_EACH = std::chrono::minutes(1);
++
++//! This PC as others may call it: its name, and with the domain of the network
++std::vector<std::string> OwnNames()
++{
++  std::string name;
++  if (!CServiceBroker::GetNetwork().GetHostName(name) || name.empty())
++    return {};
++  std::vector<std::string> names{ORIGIN::Lower(name)};
++#if defined(TARGET_LINUX)
++  struct __res_state network = {};
++  if (res_ninit(&network) == 0)
++  {
++    for (int i = 0; i < MAXDNSRCH && network.dnsrch[i]; ++i)
++      names.push_back(names.front() + "." + ORIGIN::Lower(network.dnsrch[i]));
++    res_nclose(&network);
++  }
++#endif
++  return names;
++}
++
++//! (what a page says is of whoever made the page)
++std::string Clean(std::string_view said)
++{
++  std::string clean(said.substr(0, 100));
++  for (char& c : clean)
++    if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
++        std::string_view("-._:/[]").find(c) == std::string_view::npos)
++      c = '?';
++  return clean;
++}
++
++void SayRefused(const ORIGIN::Asks& asks)
++{
++  static std::mutex mutex;
++  static std::chrono::steady_clock::time_point next;
++  static unsigned int since = 0;
++  const auto now = std::chrono::steady_clock::now();
++  std::lock_guard lock(mutex);
++  ++since;
++  if (now < next)
++    return;
++  next = now + SAID_EACH;
++  const std::string page = asks.origin ? Clean(*asks.origin) : "http://" + Clean(asks.host);
++  CLog::Log(LOGWARNING, "Remote control: refused what the origin \"{}\" asked of \"{}\" ({} refused since this was last said). If it is "
++                        "yours, <jsonrpc><alloworigin>{}</alloworigin></jsonrpc> in advancedsettings.xml lets it in{}",
++            page, Clean(asks.host), since, page, page == "null" ? " (and every page that does not say which it is)" : "");
++  since = 0;
++}
++} // namespace
++
++bool MayAsk(const ORIGIN::Asks& asks)
++{
++  if (!asks.origin && !asks.browser)
++    return true;
++  const std::vector<std::string>& allowed = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_jsonAllowOrigins;
++  // (what this PC is called is looked for only where it matters)
++  if (ORIGIN::MayAsk(asks, {}, allowed) || ORIGIN::MayAsk(asks, OwnNames(), allowed))
++    return true;
++  SayRefused(asks);
++  return false;
++}
++
++} // namespace KODI::NETWORK
+diff --git a/xbmc/network/WebOrigin.h b/xbmc/network/WebOrigin.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ba8cd62a8ba5657c8f9285e303ecac8eefd5759
+--- /dev/null
++++ b/xbmc/network/WebOrigin.h
+@@ -0,0 +1,151 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <arpa/inet.h>
++
++/*!
++ * \file
++ * \brief Hades: who may use the remote control of Kodi (JSON-RPC) from a browser.
++ *
++ * Any page that is open in a browser of the house can make it send something to an address of the house. The browser says
++ * then of which page it is (Origin), and no page can change that. A program, which is what most remote controls are, says
++ * nothing of the kind: it is not a page, and is let in as ever.
++ *
++ * What a page of this Kodi asks for (the web interface) has the same name in Origin as in Host. That is not enough where
++ * Kodi asks for no password: a page can make its own name be the address of this PC for a while, and have both the same.
++ * So the name has to be one that no page of the Internet can have.
++ */
++namespace KODI::NETWORK::ORIGIN
++{
++
++inline std::string Lower(std::string_view text)
++{
++  std::string lower(text);
++  std::ranges::transform(lower, lower.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; });
++  return lower;
++}
++
++//! The name or the address in "name:port", in lower case; "" where it is nothing of the kind
++inline std::string HostOf(std::string_view authority)
++{
++  std::string host = Lower(authority);
++  const size_t port = host.starts_with('[') ? host.find(']') + 1 : std::min(host.find(':'), host.size());
++  if (!port || (port < host.size() && (host[port] != ':' || host.find_first_not_of("0123456789", port + 1) != std::string::npos)))
++    return "";
++  host.resize(port);
++  if (host.ends_with('.'))
++    host.pop_back();
++  if (!host.starts_with('[') && host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.") != std::string::npos)
++    return "";
++  return host;
++}
++
++inline bool IsAddress(const std::string& host)
++{
++  std::array<unsigned char, sizeof(in6_addr)> address{};
++  if (host.starts_with('['))
++    return inet_pton(AF_INET6, host.substr(1, host.size() - 2).c_str(), address.data()) == 1;
++  return inet_pton(AF_INET, host.c_str(), address.data()) == 1;
++}
++
++/*!
++ * \brief Whether no page of the Internet can have this name.
++ * \param own the names of this PC, in lower case
++ */
++inline bool IsOfTheHouse(const std::string& host, const std::vector<std::string>& own)
++{
++  if (host.empty())
++    return false;
++  if (IsAddress(host) || std::ranges::find(own, host) != own.end())
++    return true;
++  if (host.find('.') == std::string::npos)
++    return !host.starts_with('[');
++  // (those kept for this, and those that routers give and the Internet does not have)
++  constexpr std::array<std::string_view, 10> ENDS{".local", ".localhost", ".lan", ".home", ".home.arpa",
++                                                  ".internal", ".intranet", ".private", ".corp", ".localdomain"};
++  return std::ranges::any_of(ENDS, [&host](std::string_view end) { return host.ends_with(end); });
++}
++
++struct Asks
++{
++  std::optional<std::string> origin; //!< as the browser says it, if it does
++  std::string host; //!< to which name it was sent
++  std::string forwarded; //!< ... to begin with, as says what is in front of Kodi, if anything is
++  bool browser{false}; //!< it is one, for what else it says
++  bool password{false}; //!< it gave the one that Kodi asks for
++};
++
++//! (whoever writes one down may end it with a "/", which browsers do not)
++inline std::string Bare(std::string origin)
++{
++  origin.erase(origin.find_last_not_of('/') + 1);
++  return origin;
++}
++
++//! "https://name:port" of an address of a page
++inline std::string OriginOf(std::string_view url)
++{
++  const size_t name = url.find("://");
++  return std::string(name == std::string_view::npos ? url : url.substr(0, url.find('/', name + 3)));
++}
++
++/*!
++ * \brief Whether it is asked for by a program, or by a page that may.
++ * \param allowed the pages that whoever has this Kodi lets in, as "https://name:port"
++ */
++inline bool MayAsk(const Asks& asks, const std::vector<std::string>& own, const std::vector<std::string>& allowed)
++{
++  const auto hostOf = [](std::string_view origin)
++  {
++    const size_t name = origin.find("://");
++    return name == std::string_view::npos ? std::string() : HostOf(origin.substr(name + 3));
++  };
++  const std::string host = HostOf(asks.host);
++  const bool ours = asks.password || IsOfTheHouse(host, own);
++  if (!asks.origin)
++  {
++    // (a page that has its own name be this address needs to say nothing to read)
++    return !asks.browser || ours ||
++           (!host.empty() && std::ranges::any_of(allowed, [&](const std::string& one) { return hostOf(one) == host; }));
++  }
++  const std::string origin = Lower(*asks.origin);
++  if (std::ranges::any_of(allowed, [&origin](const std::string& one) { return Bare(Lower(one)) == Bare(origin); }))
++    return true;
++  // ("null": a page that does not say which it is. And one that somebody has as a file)
++  const size_t scheme = origin.find("://");
++  if (!scheme || scheme == std::string::npos || origin.starts_with("file:"))
++    return false;
++  // (of an extension of the browser or of a program that is a page inside: no page has one of those)
++  if (!origin.starts_with("http://") && !origin.starts_with("https://"))
++    return true;
++  const std::string page = hostOf(origin);
++  // (a program again: of the same phone or PC that the browser is in)
++  if (page == "localhost")
++    return ours;
++  // (with no password, what a page says of who is in front of Kodi may be of the page)
++  return ours && !page.empty() && (page == host || (asks.password && page == HostOf(asks.forwarded)));
++}
++
++} // namespace KODI::NETWORK::ORIGIN
++
++namespace KODI::NETWORK
++{
++
++//! Hades: ... with the names of this PC and the pages of advancedsettings.xml. What is refused is in the log.
++bool MayAsk(const ORIGIN::Asks& asks);
++
++} // namespace KODI::NETWORK
+diff --git a/xbmc/network/websocket/WebSocketManager.cpp b/xbmc/network/websocket/WebSocketManager.cpp
+index b3e77280ebdbba18e353e558a5aa7315ff1aa38d..ac0c893c5fa16c33a79308afa766ba9b6d6383fc 100644
+--- a/xbmc/network/websocket/WebSocketManager.cpp
++++ b/xbmc/network/websocket/WebSocketManager.cpp
+@@ -11,11 +11,14 @@
+ #include "WebSocket.h"
+ #include "WebSocketV13.h"
+ #include "WebSocketV8.h"
++#include "network/WebOrigin.h"
+ #include "utils/HttpParser.h"
+ #include "utils/HttpResponse.h"
+ #include "utils/log.h"
+ 
++#include <optional>
+ #include <string>
++#include <utility>
+ 
+ #define WS_HTTP_METHOD          "GET"
+ #define WS_HTTP_TAG             "HTTP/"
+@@ -54,6 +57,23 @@ CWebSocket* CWebSocketManager::Handle(const char* data, unsigned int length, std
+     return NULL;
+   }
+ 
++  // Hades: a browser lets any page open one of these to any address, and says of which page it is
++  const auto said = [&header](const char* name)
++  {
++    const char* text = header.getValue(name);
++    return text ? std::optional<std::string>(text) : std::nullopt;
++  };
++  std::optional<std::string> origin = said("origin");
++  if (!origin)
++    origin = said("sec-websocket-origin"); // (version 8)
++  if (!KODI::NETWORK::MayAsk({.origin = std::move(origin), .host = said("host").value_or(""), .forwarded = {}}))
++  {
++    CHttpResponse httpResponse(HTTP::Get, HTTP::Forbidden, HTTP::Version1_1);
++    response = httpResponse.Create();
++
++    return NULL;
++  }
++
+   CWebSocket *websocket = NULL;
+   if (strncmp(value, "8", 1) == 0)
+     websocket = new CWebSocketV8();
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index ec179175f03ba214f581eea49c901c90ded5301e..ec9fbdefe1dc949aa8de3d1bc5105b32db31a0fb 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -608,6 +608,7 @@ void CAdvancedSettings::Initialize()
+ 
+   m_jsonOutputCompact = true;
+   m_jsonTcpPort = 9090;
++  m_jsonAllowOrigins.clear();
+ 
+   m_enableMultimediaKeys = false;
+ 
+@@ -1158,6 +1159,14 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
+   {
+     XMLUtils::GetBoolean(pElement, "compactoutput", m_jsonOutputCompact);
+     XMLUtils::GetUInt(pElement, "tcpport", m_jsonTcpPort);
++    // Hades: as browsers say it, "https://name:port"
++    for (auto* one = pElement->FirstChildElement("alloworigin"); one; one = one->NextSiblingElement("alloworigin"))
++      if (const char* text = one->GetText())
++      {
++        std::string origin(text);
++        if (!StringUtils::Trim(origin).empty())
++          m_jsonAllowOrigins.push_back(std::move(origin));
++      }
+   }
+ 
+   pElement = pRootElement->FirstChildElement("samba");
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index 59bbf8c13e9596ad9ac4781c77629e1bd2c9c3d7..5979709d1e77a5f93c76354ce18d2896d49b1e80 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -560,6 +560,7 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+ 
+     bool m_jsonOutputCompact;
+     unsigned int m_jsonTcpPort;
++    std::vector<std::string> m_jsonAllowOrigins; //!< Hades: pages of other sites that may use JSON-RPC (WebOrigin.h)
+ 
+     bool m_enableMultimediaKeys;
+     std::vector<std::string> m_settingsFiles;
