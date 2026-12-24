@@ -41,6 +41,7 @@ extern "C"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -869,6 +870,7 @@ static void Pacing()
       CHECK(late.GivenUp() == (i == 239), "playback at %.3f fps, picture %u", fps, i);
     }
     CHECK(late.Slow() && std::strcmp(late.Reason(), delay) == 0, "%.3f fps: %s", fps, late.Reason());
+    CHECK(late.SlowMs() == 0.0, "no times: slow by %.2f ms", late.SlowMs());
 
     CMultiviewPacker busy(BaseEye::LEFT, true);
     for (unsigned int i = 0; i < 56; ++i)
@@ -886,10 +888,17 @@ static void Pacing()
                     "decoder wait exceeded the limit in 2 consecutive windows of 48 pictures "
                     "(last window 55.00 ms per picture, video %.3f fps)", fps);
       CHECK(busy.Slow() && std::strcmp(busy.Reason(), expected) == 0, "wait: %s", busy.Reason());
+      CHECK(std::fabs(busy.SlowMs() - 55.0) < 0.01, "slow by %.2f ms, not 55", busy.SlowMs());
     }
     else
       CHECK(!busy.Slow(), "decoder work judged without a frame rate");
   }
+  // ... and by the pace, the wait of the last window that the decoder held back
+  CMultiviewPacker behind(BaseEye::LEFT, true);
+  for (int i = 0; i < 400 && !behind.Slow(); i++)
+    behind.Paced(true, true, PairTimes{19.0, 1.0, 21.0}, 0.0);
+  CHECK(behind.Slow() && std::fabs(behind.SlowMs() - 19.0) < 0.01, "slow %d by %.2f ms, not 19", behind.Slow(),
+        behind.SlowMs());
   // after a seek the pace starts anew, and a seek alone gives nothing up
   CMultiviewPacker again(BaseEye::LEFT, true);
   for (unsigned int i = 0; i < PACE_GRACE + PACE_WINDOW; ++i)

@@ -19,9 +19,9 @@
 //     the layer of the second view, or nothing;
 //   - the parameter sets of the second view looked for in packets (LookInPacket(), HvccWithSets()), the choice of
 //     NVIDIA's decoder (NvidiaDriverSeries(), NvdecForTwoViews()) and the disparity adjustment (LeftEyeShift());
-//   - the graphics card's decoder for the base view (HybridBaseForTwoViews(), HybridInsteadOf2D(): by default only
-//     where the processor alone does not keep up, the processor's path of 1.2.2 everywhere else) and what Kodi does
-//     with what each picture of the decoder says of its base view (HybridSaw()).
+//   - the graphics card's decoder for the base view (HybridBaseForTwoViews(), by default only where the
+//     processor alone does not keep up, the processor's path of 1.2.2 everywhere else), how a stream that does not keep
+//     up goes on by what a pair took with it and without (AfterSlow()), and what Kodi does with what each picture of the decoder says of its base view (HybridSaw()).
 // usage: mvhevc_choice_test <folder of MVHEVCS_*.bit> [<private data file> <layer|none>]...
 // Prints FAIL lines and "N checks, M failed".
 #include "MultiviewChoice.h"
@@ -687,8 +687,8 @@ static void HybridChoice()
 {
   using H = KODI::MULTIVIEW::HybridBase;
   const auto f = [](int setting, bool slow, bool device = true, bool nvdec = false, bool allowed = true,
-                    bool failed = false, bool software = false, bool hevc = true) {
-    return HybridBaseForTwoViews(hevc, software, allowed, failed, nvdec, setting, slow, device);
+                    bool failed = false, bool software = false, bool hevc = true, bool slower = false) {
+    return HybridBaseForTwoViews(hevc, software, allowed, failed, nvdec, setting, slow, device, slower);
   };
   // by default the processor decodes both views of a stream it keeps up with, as before the card's decoder came
   CHECK(HYBRID_DEFAULT == HYBRID_WHERE_SLOW, "the default is not where the processor does not keep up");
@@ -703,18 +703,59 @@ static void HybridChoice()
   CHECK(f(HYBRID_ALWAYS, true, true, false, true, false, true) == H::SOFTWARE, "software asked: asked");
   CHECK(f(HYBRID_ALWAYS, true, true, false, true, false, false, false) == H::NOT_HEVC, "MVC: asked");
   CHECK(f(HYBRID_ALWAYS, true, false) == H::NO_DEVICE, "no device: asked");
+  CHECK(f(HYBRID_ALWAYS, true, true, false, true, false, false, true, true) == H::SLOWER, "slower before: asked");
   // the first reason that holds is the one said
   CHECK(f(HYBRID_NEVER, false, false, false, false, true) == H::NOT_ALLOWED, "order of the reasons");
   CHECK(f(HYBRID_DEFAULT, false, false) == H::PROCESSOR_KEEPS_UP, "order of the reasons");
-  for (H h : {H::ASKED, H::NOT_HEVC, H::SOFTWARE, H::NOT_ALLOWED, H::FAILED_BEFORE, H::NVDEC, H::TURNED_OFF,
+  for (H h : {H::ASKED, H::NOT_HEVC, H::SOFTWARE, H::NOT_ALLOWED, H::FAILED_BEFORE, H::SLOWER, H::NVDEC, H::TURNED_OFF,
               H::PROCESSOR_KEEPS_UP, H::NO_DEVICE})
     CHECK(HybridBaseWhyNot(h)[0] != '\0', "a reason without words");
-  // the processor did not keep up: the card for the base view once, then 2D
-  CHECK(HybridInsteadOf2D(false, false, H::ASKED), "slow: 2D before the card");
-  CHECK(!HybridInsteadOf2D(true, false, H::ASKED), "slow with the card: the card again, not 2D");
-  CHECK(!HybridInsteadOf2D(false, true, H::ASKED), "slow after the card was tried: the card again");
-  CHECK(!HybridInsteadOf2D(false, false, H::TURNED_OFF) && !HybridInsteadOf2D(false, false, H::NO_DEVICE),
-        "slow, the card not to be asked: asked");
+  // not in time with the processor alone: the card for the base view once; not in time with it either: what a pair
+  // took with each decides, and each is taken up again once at most
+  using W = KODI::MULTIVIEW::WhenSlow;
+  {
+    HybridTimes t; // the card helps, not enough: 2D
+    CHECK(AfterSlow(t, false, 31.0, H::ASKED) == W::WITH_CARD && t.tried && !t.slower, "slow: not the card");
+    CHECK(AfterSlow(t, true, 24.0, H::FAILED_BEFORE) == W::BASE_VIEW && !t.slower, "less with the card: not 2D");
+    CHECK(t.processorMs == 31.0 && t.cardMs == 24.0, "the times: %.1f, %.1f", t.processorMs, t.cardMs);
+  }
+  {
+    HybridTimes t; // the card takes longer: the processor alone again, never the card again, then 2D
+    CHECK(AfterSlow(t, false, 21.5, H::ASKED) == W::WITH_CARD, "slow: not the card");
+    CHECK(AfterSlow(t, true, 38.0, H::FAILED_BEFORE) == W::WITHOUT_CARD && t.slower, "more with the card: kept, or 2D");
+    CHECK(f(HYBRID_WHERE_SLOW, t.tried, true, false, true, false, false, true, t.slower) == H::SLOWER,
+          "opened with the card again");
+    CHECK(AfterSlow(t, false, 21.5, H::ASKED) == W::BASE_VIEW, "slow a third time: not 2D");
+  }
+  {
+    HybridTimes t; // the setting has the card asked from the start: the processor was never measured
+    CHECK(AfterSlow(t, true, 30.0, H::FAILED_BEFORE) == W::WITHOUT_CARD && t.slower && !t.tried,
+          "always, slow: the processor alone not tried");
+    CHECK(AfterSlow(t, false, 33.0, H::ASKED) == W::BASE_VIEW, "slow without the card too: not 2D");
+  }
+  for (H h : {H::TURNED_OFF, H::NO_DEVICE, H::FAILED_BEFORE, H::SLOWER, H::NOT_ALLOWED})
+  {
+    HybridTimes t;
+    CHECK(AfterSlow(t, false, 31.0, h) == W::BASE_VIEW && !t.tried, "slow, the card not to be asked: asked");
+  }
+  // whatever the times, no stream is opened again more than twice before 2D
+  for (int always = 0; always < 2; always++)
+    for (double processor : {0.0, 20.0, 40.0})
+      for (double card : {0.0, 20.0, 40.0})
+      {
+        HybridTimes t;
+        bool with = always;
+        int again = 0;
+        for (W w = W::WITH_CARD; again < 9; again++)
+        {
+          w = AfterSlow(t, with, with ? card : processor, with || t.tried ? H::FAILED_BEFORE : H::ASKED);
+          if (w == W::BASE_VIEW)
+            break;
+          CHECK(with != (w == W::WITH_CARD), "opened again as it was");
+          with = w == W::WITH_CARD;
+        }
+        CHECK(again <= 2, "%.0f and %.0f ms: opened again %d times", processor, card, again);
+      }
 
   using S = KODI::MULTIVIEW::HybridStep;
   // checked, then used, then given up: the stream is opened again, once
