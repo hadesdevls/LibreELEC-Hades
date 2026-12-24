@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:46:18 +0000
+Subject: [PATCH] [Hades][SMB] Call the client busy only when a call would wait
+
+CSMB::IsBusy() tells the interface to read a folder in a job, and the
+library to not read the date of a file, when a server that does not answer
+would hold them. It was true while any thread held any context. With
+several contexts to a server, one is held most of the time that a film
+plays or the library is scanned while another is free.
+
+It is true when a call has held a context for more than 200 ms, as one that
+waits for a server that is gone, or when every context of a server that
+gets no more is held, as CNfsConnection::IsBusy() is.
+---
+ .../posix/filesystem/SMBContextPool.cpp       |  64 +++++++++-
+ .../posix/filesystem/SMBContextPool.h         |  21 +++-
+ xbmc/platform/posix/filesystem/SMBFile.cpp    |   4 +-
+ .../filesystem/test/TestSMBContextPool.cpp    | 117 ++++++++++++++++++
+ 4 files changed, 197 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/platform/posix/filesystem/SMBContextPool.cpp b/xbmc/platform/posix/filesystem/SMBContextPool.cpp
+index d397430664847d5815274aa53c63dd2086fc95d9..059b858992fda69d58dfe5ff6b759b6af6c26136 100644
+--- a/xbmc/platform/posix/filesystem/SMBContextPool.cpp
++++ b/xbmc/platform/posix/filesystem/SMBContextPool.cpp
+@@ -13,6 +13,14 @@
+ #include <mutex>
+ #include <utility>
+ 
++using namespace std::chrono_literals;
++
++namespace
++{
++// Hades: a call that takes longer waits for a server that doesn't answer
++constexpr auto STALLED_CALL_TIME = 200ms;
++} // namespace
++
+ CSmbContext::CSmbContext(std::string key, SMBCCTX* context, Free free)
+   : m_key(std::move(key)),
+     m_context(context),
+@@ -27,6 +35,36 @@ CSmbContext::~CSmbContext()
+     m_free(m_context);
+ }
+ 
++void CSmbContext::lock()
++{
++  CCriticalSection::lock();
++  if (++m_holds == 1)
++    m_heldSince = std::chrono::steady_clock::now().time_since_epoch().count();
++}
++
++bool CSmbContext::try_lock()
++{
++  if (!CCriticalSection::try_lock())
++    return false;
++  if (++m_holds == 1)
++    m_heldSince = std::chrono::steady_clock::now().time_since_epoch().count();
++  return true;
++}
++
++void CSmbContext::unlock()
++{
++  if (--m_holds == 0)
++    m_heldSince = 0;
++  CCriticalSection::unlock();
++}
++
++bool CSmbContext::IsStalled(std::chrono::steady_clock::time_point now) const
++{
++  const auto since = m_heldSince.load();
++  return since != 0 && now.time_since_epoch() - std::chrono::steady_clock::duration(since) >
++                           STALLED_CALL_TIME;
++}
++
+ CSmbContextLease::CSmbContextLease(CSmbContextPool& pool, std::shared_ptr<CSmbContext> context)
+   : m_pool(&pool),
+     m_context(std::move(context))
+@@ -385,16 +423,32 @@ std::vector<std::shared_ptr<CSmbContext>> CSmbContextPool::TakeUnused(TimePoint
+   return unused;
+ }
+ 
+-bool CSmbContextPool::IsHeld() const
++bool CSmbContextPool::WouldWait(unsigned int maxContexts) const
+ {
+-  std::unique_lock lock(m_lock);
++  std::unique_lock lock(m_lock, std::try_to_lock);
++  if (!lock.owns_lock())
++    return true;
+ 
++  const auto stalled = [now = std::chrono::steady_clock::now()](const auto& context)
++  { return context->IsStalled(now); };
+   const auto held = [](const std::shared_ptr<CSmbContext>& context)
+   {
+     std::unique_lock attempt(*context, std::try_to_lock);
+     return !attempt.owns_lock();
+   };
+-  return std::ranges::any_of(m_contexts, [&held](const auto& entry)
+-                             { return std::ranges::any_of(entry.second, held); }) ||
+-         std::ranges::any_of(m_retired, held);
++  return std::ranges::any_of(m_contexts,
++                             [&](const auto& entry)
++                             {
++                               const auto& [key, contexts] = entry;
++                               if (std::ranges::any_of(contexts, stalled))
++                                 return true;
++
++                               const auto limit = m_limits.find(key);
++                               const unsigned int most =
++                                   limit == m_limits.end() ? maxContexts
++                                                           : std::min(maxContexts, limit->second);
++                               return !contexts.empty() && contexts.size() >= most &&
++                                      std::ranges::all_of(contexts, held);
++                             }) ||
++         std::ranges::any_of(m_retired, stalled);
+ }
+diff --git a/xbmc/platform/posix/filesystem/SMBContextPool.h b/xbmc/platform/posix/filesystem/SMBContextPool.h
+index 0b49bae38a2d2aad8b01622f2dde980baec09543..d847929e21e7c7fdcbca312e021ac6fdb1852ec4 100644
+--- a/xbmc/platform/posix/filesystem/SMBContextPool.h
++++ b/xbmc/platform/posix/filesystem/SMBContextPool.h
+@@ -39,6 +39,11 @@ public:
+   CSmbContext(const CSmbContext&) = delete;
+   CSmbContext& operator=(const CSmbContext&) = delete;
+ 
++  // Hades: they note since when a thread has held the context
++  void lock();
++  bool try_lock();
++  void unlock();
++
+   SMBCCTX* Get() const { return m_context; }
+   //! The server it is for, as CSmbContextPool knows it
+   const std::string& GetKey() const { return m_key; }
+@@ -50,10 +55,16 @@ public:
+ private:
+   friend class CSmbContextPool;
+ 
++  // Hades: a call on the context has waited for the server for longer than one that answers takes
++  bool IsStalled(std::chrono::steady_clock::time_point now) const;
++
+   const std::string m_key;
+   SMBCCTX* const m_context;
+   const Free m_free;
+ 
++  int m_holds = 0; // Hades: of the thread that holds the context
++  std::atomic<std::chrono::steady_clock::rep> m_heldSince{0}; // Hades: 0 while no thread does
++
+   // guarded by the pool's lock
+   unsigned int m_users = 0;
+   std::chrono::steady_clock::time_point m_lastUsed;
+@@ -182,8 +193,14 @@ public:
+    */
+   bool HasExpired(TimePoint now) const;
+ 
+-  //! Hades: another thread holds one of the contexts, retired ones included
+-  bool IsHeld() const;
++  /*!
++   \brief Hades: whether a call may have to wait: one is waiting for a server that doesn't answer, on
++   any context, retired ones included, or other threads hold every context of a server that gets
++   no more than it has, of maxContexts at most. It doesn't wait for the pool's lock, which a
++   checkout holds while it makes a context, and says yes while that is held, as a checkout would
++   wait for it.
++   */
++  bool WouldWait(unsigned int maxContexts) const;
+ 
+ private:
+   friend class CSmbContextLease;
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.cpp b/xbmc/platform/posix/filesystem/SMBFile.cpp
+index f152b34fbfd4d776e18c7319cd08e3779953a286..08168ba4f1e6bf7df3d4d28fa21a69ce89fff53e 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/SMBFile.cpp
+@@ -1649,10 +1649,10 @@ std::string CSMB::URLEncode(const std::string& value)
+   return CURL::Encode(value);
+ }
+ 
+-// Hades: whether a call made now would wait for one of another thread
++// Hades: whether a call made now may wait for a server that doesn't answer, or for other calls
+ bool CSMB::IsBusy()
+ {
+-  return m_pool.IsHeld();
++  return m_pool.WouldWait(MaxContextsPerServer());
+ }
+ 
+ CURL CSMB::GetResolvedUrl(const CURL& url)
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp b/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp
+index 354b087b774fbd88fc782ddd8b67fb8826776c08..a940d715ee63d38590923cab8a69401593241327 100644
+--- a/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp
++++ b/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp
+@@ -14,6 +14,8 @@
+ #include <future>
+ #include <map>
+ #include <memory>
++#include <mutex>
++#include <optional>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -75,6 +77,33 @@ protected:
+   CSmbContextPool m_pool;
+   std::atomic<unsigned int> m_created{0};
+ };
++
++// Hades: another thread's call on a context, until it is destroyed
++class CCallOf
++{
++public:
++  explicit CCallOf(CSmbContext& context)
++    : m_thread(
++          [this, &context]
++          {
++            const std::unique_lock lock(context);
++            m_begun.set_value();
++            m_ends.get_future().wait();
++          })
++  {
++    m_begun.get_future().wait();
++  }
++  ~CCallOf()
++  {
++    m_ends.set_value();
++    m_thread.join();
++  }
++
++private:
++  std::promise<void> m_begun;
++  std::promise<void> m_ends;
++  std::thread m_thread;
++};
+ } // namespace
+ 
+ TEST_F(TestSmbContextPool, ReusesContextWithoutUsers)
+@@ -611,3 +640,91 @@ TEST_F(TestSmbContextPool, ARefusedContextLimitsOnlyItsServer)
+     leases.push_back(Checkout("other"));
+   EXPECT_EQ(MAX_CONTEXTS, CountUsers(leases).size());
+ }
++
++// Hades: as a film that plays holds one most of the time
++TEST_F(TestSmbContextPool, ACallThatHasJustBegunKeepsNoOneWaitingWhereAnotherContextCanBeHad)
++{
++  EXPECT_FALSE(m_pool.WouldWait(MAX_CONTEXTS));
++  const CSmbContextLease first = Checkout();
++  EXPECT_FALSE(m_pool.WouldWait(1));
++
++  // one more can be made, and once made is free
++  std::optional<CCallOf> call{std::in_place, *first};
++  EXPECT_FALSE(m_pool.WouldWait(MAX_CONTEXTS));
++  EXPECT_TRUE(m_pool.WouldWait(1));
++  const CSmbContextLease second = Checkout(KEY, 2);
++  EXPECT_FALSE(m_pool.WouldWait(2));
++
++  const CCallOf other(*second);
++  EXPECT_TRUE(m_pool.WouldWait(2));
++  EXPECT_FALSE(m_pool.WouldWait(MAX_CONTEXTS));
++  call.reset();
++  EXPECT_FALSE(m_pool.WouldWait(2));
++}
++
++TEST_F(TestSmbContextPool, ACallWouldWaitWhereAServerThatTookNoMoreContextsHasNoneFree)
++{
++  const CSmbContextLease first = Checkout();
++  CSmbContextLease refused = Checkout();
++  m_pool.Refused(*refused);
++  refused.Reset();
++
++  const CCallOf call(*first);
++  EXPECT_TRUE(m_pool.WouldWait(MAX_CONTEXTS));
++}
++
++TEST_F(TestSmbContextPool, ACallWouldWaitWhileAServerDoesntAnswer)
++{
++  const CSmbContextLease first = Checkout();
++  const CSmbContextLease second = Checkout();
++  {
++    const CCallOf call(*first);
++    std::this_thread::sleep_for(400ms);
++    EXPECT_TRUE(m_pool.WouldWait(MAX_CONTEXTS));
++    // retired, it may still be waited for, as where every context is closed
++    m_pool.RetireAll();
++    EXPECT_TRUE(m_pool.WouldWait(MAX_CONTEXTS));
++  }
++  EXPECT_FALSE(m_pool.WouldWait(MAX_CONTEXTS));
++}
++
++// As a context is made once the calls of others are done, which one to a server that is gone holds up
++TEST_F(TestSmbContextPool, ItIsToldAtOnceThatACallWouldWaitWhileAContextIsMade)
++{
++  std::promise<void> making;
++  std::promise<void> made;
++  std::thread checkout(
++      [&]
++      {
++        m_pool.Checkout(KEY, MAX_CONTEXTS,
++                        [&]
++                        {
++                          making.set_value();
++                          made.get_future().wait();
++                          return std::make_shared<CSmbContext>(KEY, nullptr);
++                        });
++      });
++  making.get_future().wait();
++  auto wait =
++      std::async(std::launch::async, [this] { return m_pool.WouldWait(MAX_CONTEXTS); });
++  EXPECT_EQ(std::future_status::ready, wait.wait_for(5s));
++  made.set_value();
++  EXPECT_TRUE(wait.get());
++  checkout.join();
++  EXPECT_FALSE(m_pool.WouldWait(MAX_CONTEXTS));
++}
++
++TEST_F(TestSmbContextPool, TheLocksOfOneThreadOnAContextCountFromTheFirstToTheLast)
++{
++  const CSmbContextLease lease = Checkout();
++  {
++    const std::unique_lock outer(*lease);
++    std::this_thread::sleep_for(400ms);
++    {
++      const std::unique_lock inner(*lease);
++      EXPECT_TRUE(m_pool.WouldWait(MAX_CONTEXTS));
++    }
++    EXPECT_TRUE(m_pool.WouldWait(MAX_CONTEXTS));
++  }
++  EXPECT_FALSE(m_pool.WouldWait(MAX_CONTEXTS));
++}
