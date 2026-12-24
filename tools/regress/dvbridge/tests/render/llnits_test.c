@@ -39,12 +39,15 @@
 #include <GLES3/gl32.h>
 #include <libavutil/dovi_meta.h>
 #include <libplacebo/opengl.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "dvbridge_gl_frame.h"
+#include "dvbridge_gl_pack.h"
+#include "pack_sources.h"
 #include "dvbridge_placebo.h"
 #include "dvbridge_render.h"
 
@@ -285,6 +288,59 @@ static void* MakeRpu(const void* in, size_t bytes, const struct the_case* c)
   return m;
 }
 
+// Inspect the transport as well as the RGB texture. Read just the rows of
+// the bands and fine ramp, plus the very first row where Standard would
+// carry metadata. Low-Latency must send the chroma codes unmodified.
+static const int kRows[] = {H / 4, 3 * H / 4, 0};
+static int ReadTransport(struct dvbridge_renderer* d, struct dvbridge_gl_packer* packer,
+                         GLuint target, uint8_t rows[3][W * 4])
+{
+  if (!dvbridge_render_low_latency(d) ||
+      !dvbridge_render_pack(d, packer, target, W, H, true, DVBRIDGE_COVER_NONE))
+    return 0;
+  glBindFramebuffer(GL_FRAMEBUFFER, target);
+  for (int i = 0; i < 3; ++i)
+    glReadPixels(0, H - 1 - kRows[i], W, 1, GL_RGBA, GL_UNSIGNED_BYTE, rows[i]);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  return glGetError() == GL_NO_ERROR;
+}
+
+static int Luma(const uint8_t* px) { return 16 * px[1] + (px[2] & 15); }
+static int Chroma(const uint8_t* px) { return 16 * px[0] + (px[2] >> 4); }
+
+// The GLSL works in single precision. An integer code must round to
+// the same side as the double reference unless it is on a half step.
+static int OnCode(int word, double value)
+{
+  return fabs(word - value) <= 0.5 + 8.0 * FLT_EPSILON * 4096.0;
+}
+
+static int CheckRows(uint8_t rows[3][W * 4], const float* fl)
+{
+  int bad = 0;
+  for (int i = 0; i < 3; ++i)
+  {
+    for (int x = 0; x < W; ++x)
+    {
+      const float* p = fl + ((size_t)i * W + x) * 4;
+      const uint8_t* px = rows[i] + 4 * x;
+      const float* e = (x & 1) ? p - 4 : p;
+      const double y = 0.2627 * p[0] + 0.6780 * p[1] + 0.0593 * p[2];
+      const double ye = 0.2627 * e[0] + 0.6780 * e[1] + 0.0593 * e[2];
+      const double chroma = (x & 1) ? (e[0] - ye) / 1.4746 : (e[2] - ye) / 1.8814;
+      if (!OnCode(Luma(px), 256.0 + 3504.0 * y) || !OnCode(Chroma(px), 2048.0 + 3584.0 * chroma) ||
+          px[3] != 255)
+      {
+        if (!bad)
+          printf("row %d col %d: Y %d C %d alpha %u, reference %.6f %.6f\n", kRows[i], x, Luma(px),
+                 Chroma(px), px[3], 256.0 + 3504.0 * y, 2048.0 + 3584.0 * chroma);
+        ++bad;
+      }
+    }
+  }
+  return bad;
+}
+
 int main(int argc, char** argv)
 {
   if (argc != 2)
@@ -342,6 +398,8 @@ int main(int argc, char** argv)
   const int bw = W / NB;
   uint16_t* y = malloc(N * 2);
   uint16_t* uv = malloc(N);
+  if (!y || !uv)
+    return 1;
   for (int r = 0; r < H; ++r)
     for (int x = 0; x < W; ++x)
     {
@@ -366,6 +424,8 @@ int main(int argc, char** argv)
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glBindTexture(GL_TEXTURE_2D, 0);
+  free(y);
+  free(uv);
   const struct dvbridge_gl_plane planes[3] = {{tex[0], W, H}, {tex[1], W / 2, H / 2}, {0, 0, 0}};
   struct dvbridge_gl_frame b = {0};
   Check(glGetError() == GL_NO_ERROR &&
@@ -417,14 +477,34 @@ int main(int argc, char** argv)
   double top[sizeof(cases) / sizeof(*cases)][2][2];
   memset(top, 0, sizeof top);
 
-  float* fl = malloc(N * 16);
+  struct dvbridge_gl_packer* packer = dvbridge_gl_packer_create(PACK_VERTEX, PACK_FRAGMENT);
+  GLuint target = 0, color = 0;
+  glGenTextures(1, &color);
+  glBindTexture(GL_TEXTURE_2D, color);
+  glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glGenFramebuffers(1, &target);
+  glBindFramebuffer(GL_FRAMEBUFFER, target);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+  if (!packer || !target || glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+      glGetError() != GL_NO_ERROR)
+    return 1;
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  unsigned packed = 0;
+
+  float* fl = calloc((size_t)3 * W * 4, sizeof(*fl));
+  if (!fl)
+    return 1;
+  int flip = 0;
   for (size_t k = 0; k < sizeof(cases) / sizeof(*cases); ++k)
   {
     const struct the_case* c = &cases[k];
+    const int transport = c->ll && c->l1_max == 4000 && !c->nol1 && !c->expand;
     void* rpu = MakeRpu(meta0, metaBytes, c);
     struct dvbridge_renderer* d = dvbridge_renderer_create(gl->gpu, log);
     if (!d)
     {
+      free(rpu);
       Check(0, "renderer");
       continue;
     }
@@ -454,9 +534,24 @@ int main(int argc, char** argv)
       glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gt, 0);
       GLenum before;
       while ((before = glGetError()) != GL_NO_ERROR)
-        printf("a GL error before the read: 0x%x\n", before);
+      {
+        printf("FAIL: %s: GL error before the read: 0x%x\n", c->name, before);
+        ++g_failures;
+      }
       glPixelStorei(GL_PACK_ALIGNMENT, 4);
-      glReadPixels(0, 0, W, H, GL_RGBA, GL_FLOAT, fl);
+      // Only two RGB rows enter the curve comparison. The first case
+      // is native: the ramp reaches code 940, the bands stop at 855.
+      // Determine row order there, before any tone mapping.
+      if (!k)
+      {
+        glReadPixels(0, H / 4, W, 1, GL_RGBA, GL_FLOAT, fl);
+        flip = fl[(W - 1) * 4] > 0.99f;
+      }
+      for (int i = !k && !flip ? 1 : 0; i < (transport ? 3 : 2); ++i)
+      {
+        const int row = flip ? H - 1 - kRows[i] : kRows[i];
+        glReadPixels(0, row, W, 1, GL_RGBA, GL_FLOAT, fl + (size_t)i * W * 4);
+      }
       const GLenum e = glGetError();
 
       drawn = e == GL_NO_ERROR;
@@ -484,20 +579,13 @@ int main(int argc, char** argv)
     int most_code10 = 0, most_luma = 0;
     long differ = 0, total = 0, down = 0;
     int lo = 4096, hi = -1, last = 0;
-    // the fine ramp ends at code 940 (luma 3760 natively), the bands at 4000 cd/m2 (code 855): which half is which
-    const int flipped = fl[((size_t)(H / 4) * W + (W - 1)) * 4] > 0.99f;
     if (!k)
-      printf("framebuffer rows: %s\n", flipped ? "raster upside down" : "raster order");
-    static int g_flip = -1;
-    if (g_flip < 0)
-      g_flip = flipped;
+      printf("framebuffer rows: %s\n", flip ? "raster upside down" : "raster order");
     for (int pass = 0; pass < 2; ++pass)
     {
-      const int row = pass == 0 ? H / 4 : 3 * H / 4;
-      const int fbrow = g_flip ? H - 1 - row : row;
       for (int x = 0; x < W; ++x)
       {
-        const float* p = fl + ((size_t)fbrow * W + x) * 4;
+        const float* p = fl + ((size_t)pass * W + x) * 4;
         const int luma = (int)floor(256.0 + 3504.0 * (0.2627 * p[0] + 0.6780 * p[1] + 0.0593 * p[2]) + 0.5);
         int code10;
         if (pass == 0)
@@ -589,9 +677,32 @@ int main(int argc, char** argv)
                c->name, down);
       Check(down == 0, what);
     }
+    if (transport)
+    {
+      uint8_t rows[3][W * 4];
+      const int read = ReadTransport(d, packer, target, rows);
+      const int errors = read ? CheckRows(rows, fl) : -1;
+      snprintf(what, sizeof what, "%s: packed luma and chroma on three rows (%d errors)", c->name, errors);
+      Check(read && !errors, what);
+      if (read)
+      {
+        ++packed;
+        int y[NB];
+        for (int j = 0; j < NB; ++j)
+          y[j] = Luma(rows[0] + 4 * (j * bw + bw / 2));
+        const int a = y[NB - 2], b = y[NB - 1];
+        printf("transport %s: black %d, 10 %d, 100 %d, 203 %d, 3000 %d, 4000 %d, spread %.3f cd/m2\n",
+               c->name, y[0], y[8], y[11], y[13], a, b,
+               nits_of((b - 256) / 3504.0) - nits_of((a - 256) / 3504.0));
+      }
+    }
     dvbridge_renderer_destroy(d);
     free(rpu);
   }
+  Check(packed == 6, "three curves at both display peaks read back from the transport");
+  glDeleteFramebuffers(1, &target);
+  glDeleteTextures(1, &color);
+  dvbridge_gl_packer_destroy(packer);
   // how far apart the scene's top 1000 cd/m2 come out (the bands of 3000 and 4000), each curve on the same display
   for (size_t k = 0; k < sizeof(cases) / sizeof(*cases); ++k)
     if (cases[k].ll && cases[k].l1_max >= 4000)
@@ -608,6 +719,9 @@ int main(int argc, char** argv)
                  "BT.2390 (%s)", cases[k].name, s, b, cases[j].name);
         Check(s > 4.0 * b && s > 20.0, what);
       }
+  dvbridge_gl_frame_release(&b);
+  glDeleteTextures(2, tex);
+  free(meta0);
   free(fl);
   printf("%s: %d failed\n", g_failures ? "FAILED" : "PASSED", g_failures);
   return g_failures ? 1 : 0;
