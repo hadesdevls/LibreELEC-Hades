@@ -20,10 +20,9 @@
 #        input device (why it may wake the PC or not), and the remotes' receivers that the setting would arm and that
 #        cannot wake a PC (no remote wakeup in their USB configuration); the paired Bluetooth input devices that may
 #        wake it at this sleep (allowed, and their adapter armed) and those that may not, with why.
-# post:  whether the sleep was carried out or failed (at which step, on which device), how long the system was away,
-#        the interrupt that woke it (pm_wakeup_irq, with its name in /proc/interrupts), each source of wakeups of the
-#        kernel whose count of wakeups grew while it slept (a USB controller, a USB device, a network card, the power
-#        button), and how long the hardware stayed in a low-power state where the platform measures it.
+# post:  changes to the kernel's success and failure counts, the last failure details if failures increased, and
+#        the elapsed time. Also report the wakeup interrupt (pm_wakeup_irq, with its name in /proc/interrupts), each
+#        source whose wakeup count grew, and the last hardware sleep time where the platform measures it.
 # state: the lines of pre that describe the firmware and the devices, on its standard output; nothing is noted.
 # Only reads, and the note in /run; a sleep never fails because of it (exit 0).
 #
@@ -138,7 +137,8 @@ firmware() {
     say "kinds of sleep: ${kinds} (no deep: the firmware offers no suspend to RAM, S3, in its ACPI tables)"
   fi
   say "low-power S0 idle: ${fadt}; a device for it (LPS0): ${lps0:-none}; an AMD power management controller (amd_pmc): ${pmc:-none}"
-  if [ ${deep} = 0 ] && [ -z "${lps0}" ]; then
+  # Some ACPI systems offer standby (shallow, S1) even without deep (S3).
+  if [ "${kinds}" = "[s2idle]" ] && [ -z "${lps0}" ]; then
     say "so a sleep here is s2idle with no low-power state of the platform: the power supply, the fans and the chipset stay on and the PC can draw nearly as much as when idle; only the power button and the devices armed for it wake it"
   fi
 }
@@ -207,38 +207,67 @@ counts() {
   done
 }
 st() { one "${SYSFS}/power/suspend_stats/$1"; }
-used() { one "${SYSFS}/power/mem_sleep" | sed -n 's/.*\[\([a-z0-9]*\)\].*/\1/p'; }
+
+# The brackets describe what a write of "mem" would select. A write of "freeze" always requests s2idle.
+# The hooks get the operation (e.g. suspend), not the list of states systemd will try between them.
+mem_setting() {
+  local modes mode
+  IFS= read -r modes 2>/dev/null < "${SYSFS}/power/mem_sleep" || modes=""
+  case "${modes}" in
+    *'['*']'*) mode=${modes#*\[}; mode=${mode%%\]*} ;;
+    *) mode="" ;;
+  esac
+  echo "${mode:-unknown}"
+}
+
+# Linux exports both counters as unsigned int in decimal. A missing or reset counter tells us nothing
+# about its own change. The other counter may still give a useful result.
+increase() {
+  local now n
+  IFS= read -r now 2>/dev/null < "${SYSFS}/power/suspend_stats/$1" || return 0
+  for n in "$2" "${now}"; do
+    case "${n}" in ''|*[!0-9]*|0?*|???????????*) return 0 ;; esac
+    [ "${n}" -le 4294967295 ] || return 0
+  done
+  [ "${now}" -ge "$2" ] || return 0
+  echo $(( now - $2 ))
+}
 
 pre() {
-  say "before ${1} ($(used)):"
+  say "before ${1} (mem setting: $(mem_setting)):"
   firmware
   devices
   mkdir -p "${NOTE}" 2>/dev/null || return 0
   counts > "${NOTE}/counts" 2>/dev/null
-  echo "$(tenths) $(st success) $(st fail)" > "${NOTE}/before" 2>/dev/null
+  # Keep empty fields in place even if one counter cannot be read.
+  echo "$(tenths):$(st success):$(st fail)" > "${NOTE}/before" 2>/dev/null
 }
 
 post() {
-  local t0 s0 f0 t1 s1 f1 away irq name grew c n old hw
-  t1=$(tenths); s1=$(st success); f1=$(st fail)
-  if read -r t0 s0 f0 < "${NOTE}/before" 2>/dev/null; then
-    away=" after $(s $(( t1 - t0 )))"
-  else
-    t0=""; s0=""; f0=""; away=""
-  fi
-  if [ -n "${f0}" ] && [ -n "${f1}" ] && [ "${f1}" -gt "${f0}" ] 2>/dev/null; then
-    say "back from ${1}${away}: the sleep failed at $(st last_failed_step) ($(st last_failed_dev), error $(st last_failed_errno))"
-  elif [ -n "${s0}" ] && [ -n "${s1}" ] && [ "${s1}" -gt "${s0}" ] 2>/dev/null; then
-    say "back from ${1} ($(used))${away}"
-  elif [ -n "${s0}" ]; then
-    say "back from ${1}${away}: the kernel counted no sleep (it was refused or given up before the system slept)"
+  local t0 s0 f0 t1 successes failures away irq name grew c n old hw
+  t1=$(tenths)
+  if IFS=: read -r t0 s0 f0 2>/dev/null < "${NOTE}/before"; then
+    away=""
+    case "${t0}" in
+      ''|*[!0-9]*|0?*) ;;
+      *) [ "${t0}" -le "${t1}" ] 2>/dev/null && away=" after $(s $(( t1 - t0 )))" ;;
+    esac
+    successes=$(increase success "${s0}")
+    failures=$(increase fail "${f0}")
+    say "back from ${1}${away} (mem setting: $(mem_setting)). Kernel counts for this interval: success=${successes:-unknown}, fail=${failures:-unknown}"
+    if [ "${failures:-0}" -gt 0 ]; then
+      # The kernel tracks the last step, device and error independently.
+      say "last failure records: step=$(st last_failed_step), device=$(st last_failed_dev), error=$(st last_failed_errno)"
+    elif [ "${successes}" = 0 ] && [ "${failures}" = 0 ]; then
+      say "the kernel counted no sleep"
+    fi
   else
     say "back from ${1} (nothing was noted before it: not said how long, nor what grew)"
   fi
   irq=$(one "${SYSFS}/power/pm_wakeup_irq")
   if [ -n "${irq}" ]; then
     name=$(awk -v n="${irq}:" '$1 == n { for (i = 2; i <= NF; i++) if ($i ~ /-(edge|level|fasteoi)$/) { s = ""; for (j = i + 1; j <= NF; j++) s = s (s == "" ? "" : " ") $j; print s; exit } }' "${PROC}/interrupts" 2>/dev/null)
-    say "woken by interrupt ${irq}${name:+ (${name})}"
+    say "last wakeup interrupt: ${irq}${name:+ (${name})}"
   fi
   if [ -r "${NOTE}/counts" ]; then
     grew=""
@@ -247,11 +276,11 @@ post() {
       [ -n "${c}" ] && [ "${c}" -gt "${old:-0}" ] 2>/dev/null && echo "$(describe "${n}")"
     done > "${NOTE}/grew" 2>/dev/null
     grew=$(sed ':a;N;$!ba;s/\n/; /g' "${NOTE}/grew" 2>/dev/null)
-    say "sources of wakeups that counted one while it slept: ${grew:-none}"
+    say "sources that counted a wakeup during this interval: ${grew:-none}"
   fi
   hw=$(st last_hw_sleep)
   if [ -n "${hw}" ] && [ "${hw}" -gt 0 ] 2>/dev/null; then
-    say "the hardware stayed in a low-power state for $(s $(( hw / 100000 )))"
+    say "last hardware sleep time reported by the kernel: $(s $(( hw / 100000 )))"
   fi
   rm -rf "${NOTE}"
 }

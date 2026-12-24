@@ -615,9 +615,9 @@ snapshot() {
     "amdgpu.dvbridge_pcon=$(cat /sys/module/amdgpu/parameters/dvbridge_pcon 2>&1)"
   dmesg | grep -E 'DVBRIDGE: (a DisplayPort to HDMI converter is behind this port|the tunnel goes through a DisplayPort to HDMI converter|port . sends HDMI through an LSPCON)' |
     tail -16
-  # Hades: sleep (issue 32): the kinds the kernel can use on this firmware (the one in brackets is used; "deep" only where
-  # the firmware offers S3), how the last ones went, what woke the PC, what may wake it, and what the NVIDIA driver keeps
-  echo "== sleep: the kinds the kernel can use ([the one used]), how the last ones went, what may wake the PC"
+  # The brackets in mem_sleep show which mode a request for mem would select. The kernel logs each
+  # mode it tries, including requests for freeze or standby that ignore this setting.
+  echo "== sleep: available modes ([current selection for mem]). See PM: suspend entry for each attempted mode."
   echo "mem_sleep: $(cat /sys/power/mem_sleep 2>&1); state: $(cat /sys/power/state 2>&1); pm_wakeup_irq: $(cat /sys/power/pm_wakeup_irq 2>/dev/null)"
   for f in success fail failed_freeze failed_prepare failed_suspend failed_suspend_late failed_suspend_noirq failed_resume \
            failed_resume_early failed_resume_noirq last_failed_dev last_failed_errno last_failed_step last_hw_sleep \
