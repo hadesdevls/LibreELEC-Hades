@@ -43,6 +43,18 @@ need(re.search(r'facts\.nativeDV \? ReadScdcTwiceOf : ReadScdcOf', body('RelinkW
 look = body('LookForRelink()')
 need('facts.lossConfirmed = read.confirmed;' in look and 'facts.readInNative = m_relinkFacts.nativeDV;' in look,
      'the decision does not have what the two reads said')
+# (3.0) the display in use read first, the outputs probed only where that does not end the look: never first on nvidia-drm
+first = look.find('switch (HOTPLUG_RELINK::FirstLook(facts, canRead))')
+need(look.count('RelinkProbe(') == 3 and 'OutputsOfDevice(fd, true)' not in look and
+     0 <= look.find('if (first && !HOTPLUG_RELINK::ReadIsEnough(read.sink))') < look.find('RelinkProbe(m_relinkFacts, false);') and
+     0 <= look.find('HOTPLUG_RELINK::OutputsRefreshed(true,') < look.find('RelinkProbe({}, true);') < first <
+     look.rfind('RelinkProbe(facts, false);'), 'the outputs are probed before the display in use is read')
+case = look[look.find('case HOTPLUG_RELINK::First::NOTHING:', first):look.find('case HOTPLUG_RELINK::First::READ:', first)]
+need('RelinkDecide(' in case and case.rstrip().endswith('return;') and 'RelinkProbe(' not in case,
+     'a look that can change nothing probes the outputs')
+need(look.count('m_relinkNotProbed = true;') == 2 and look.count('m_relinkNotProbed = false;') == 1 and
+     'if (std::exchange(m_relinkProbeOnly, false))' in look and 'm_relinkProbeOnly = only;' in body('RelinkProbe('),
+     'the outputs are not known again for the next event')
 decide = body('RelinkDecide(')
 native = decide.find('Verdict::RELINK_NATIVE')
 end = decide.find('return;', native)

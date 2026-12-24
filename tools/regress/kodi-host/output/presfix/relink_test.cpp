@@ -215,6 +215,67 @@ int main()
     Check(!r.Leaves() && r.Holds(60000, false) && !r.Holds(60000 + REENTER_MS, false),
           "... given back later: enters again REENTER_MS after that");
   }
+  // ---- FirstLook(): the display in use asked first, and the outputs probed only where that does not end it (3.0:
+  // the probe held the frames of a film up for about 260 ms after each change of mode)
+  {
+    Facts f = Back(Sink::UNKNOWN);
+    f.connected = false; // (not known without a probe)
+    Check(FirstLook(f, true) == First::READ, "a scrambled link: the display is read first, nothing is probed");
+    Check(FirstLook(f, false) == First::PROBE, "a display that cannot be read (no DDC port, no EDID): probed, as before");
+    f.nativeDV = true;
+    Check(FirstLook(f, true) == First::READ, "native Dolby Vision on a scrambled link: read first");
+    f.nativeDV = false;
+    f.link = Link::TMDS;
+    f.tmdsKHz = 297000;
+    Check(FirstLook(f, true) == First::NOTHING, "2160p24 on a link that is not scrambled: nothing written to keep, no look");
+    f.link = Link::UNKNOWN;
+    f.tmdsKHz = 0;
+    Check(FirstLook(f, true) == First::NOTHING || FirstLook(f, true) == First::READ, "a mode not known: never probed first");
+    f = Back(Sink::UNKNOWN);
+    f.sinceRelinkMs = 4000;
+    Check(FirstLook(f, true) == First::NOTHING, "the display's answer to the last time: nothing is done, no look");
+    f = Back(Sink::UNKNOWN);
+    f.on = false;
+    Check(FirstLook(f, true) == First::NOTHING, "the output off: nothing is done, no look");
+    f = Back(Sink::UNKNOWN);
+    f.setting = false;
+    Check(FirstLook(f, true) == First::NOTHING, "video/hotplugrelink off: no look");
+    // what a look that ends without a probe says is what the verdict was with one, whatever that would have found
+    for (const Link link : {Link::TMDS, Link::TMDS_SCRAMBLED, Link::FRL, Link::UNKNOWN})
+      for (const bool native : {false, true})
+        for (const int64_t since : {int64_t{-1}, int64_t{4000}, int64_t{20000}, int64_t{31000}})
+          for (const int khz : {0, 148500, 297000, 594000})
+          {
+            Facts g = Back(Sink::UNKNOWN);
+            g.link = link;
+            g.nativeDV = native;
+            g.sinceRelinkMs = since;
+            g.tmdsKHz = khz;
+            const First first = FirstLook(g, true);
+            for (const bool other : {false, true})
+              for (const bool connected : {false, true})
+                for (const Sink sink : {Sink::KEPT, Sink::LOST, Sink::NOT_LOCKED, Sink::UNKNOWN})
+                {
+                  Facts h = g;
+                  h.otherOutputChanged = other;
+                  h.connected = connected;
+                  h.sink = sink;
+                  h.lossConfirmed = SinkLost(sink);
+                  const Verdict v = Decide(h);
+                  const bool does = v == Verdict::RELINK || v == Verdict::RELINK_NATIVE;
+                  if (first == First::NOTHING)
+                    Check(!does, "NOTHING where a probe would have led to the output set up again");
+                  if (first == First::READ && ReadIsEnough(sink))
+                    Check(!does, "KEPT where a probe would have led to the output set up again");
+                }
+          }
+    Check(ReadIsEnough(Sink::KEPT) && !ReadIsEnough(Sink::LOST) && !ReadIsEnough(Sink::NOT_LOCKED) &&
+              !ReadIsEnough(Sink::UNKNOWN),
+          "only a display that kept the link ends the look: any other answer has the outputs probed");
+    Check(OutputsRefreshed(true, false, IDLE_MS) && !OutputsRefreshed(true, true, 60000) &&
+              !OutputsRefreshed(true, false, IDLE_MS - 1) && !OutputsRefreshed(false, false, 60000),
+          "the outputs known again once nothing plays and nobody uses the remote, once");
+  }
   Check(SinkLost(Sink::LOST) && SinkLost(Sink::NOT_LOCKED) && !SinkLost(Sink::KEPT) && !SinkLost(Sink::UNKNOWN),
         "SinkLost(): LOST and NOT_LOCKED only");
   Check(ScdcWanted(Decide(Back(Sink::UNKNOWN))), "the SCDC is read where it can change the verdict");

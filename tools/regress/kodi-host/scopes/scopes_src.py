@@ -133,7 +133,7 @@ for fn, after in (('int CWinSystemGbmGLESContext::RenderPlainMapping(', '  if (!
          fn.split('::')[1] + ' measures its input' + (' right before its passes' if after else ''))
 ALLOWED = {
     'RenderManager.cpp': {'IsActive', 'TapOutput'},
-    'WinSystemGbmGLESContext.cpp': {'IsActive', 'TapInput', 'TapAside', 'AsideAsk', 'AsidePicture', 'Compare',
+    'WinSystemGbmGLESContext.cpp': {'IsActive', 'TapInput', 'NeedsPicture', 'TapAside', 'AsideAsk', 'AsidePicture', 'Compare',
                                     'Signal', 'Transfer', 'Primaries', 'CurveLight'},
     'LinuxRendererGLES.cpp': {'IsActive', 'TapKodiInput', 'InputSource'},
 }
@@ -460,13 +460,36 @@ ll = re.search(r'  if \(HADES_SCOPES::IsActive\(\) && m_dvBridge->LowLatency\(\)
                r'    const auto asideStart = std::chrono::steady_clock::now\(\);\n(.*?)\n  \}\n', dvb, re.S)
 need(ll is not None and
      'if (ScopesAside(*m_dvBridge, layer, layerWithoutResidual ? nullptr : enhancement, &metadata, nullptr,\n'
-     '                    view, m_dvLowLatencyMapping, m_dvLowLatencyWithout, true, false))' in ll.group(1) and
+     '                    view, m_dvLowLatencyMapping, m_dvLowLatencyWithout, true, analyserAsked))' in ll.group(1) and
      re.search(r'extraMs \+= std::chrono::duration<double, std::milli>\(std::chrono::steady_clock::now\(\) -\s+'
                r'asideStart\)', ll.group(1)) is not None and 'm_dvExtraWork = true;' in ll.group(1) and
      ll.start() < dvb.find('  DVGpuTimerMark(true);\n'),
      'Low-Latency draws its picture aside behind IsActive(), within the time of the frame\'s extra work (before '
      'DVGpuTimerMark(true))')
 need(len(re.findall(r'\bScopesAside\(\*', WS)) == 3, 'the pictures drawn aside in those three places alone')
+# (3.0) with nothing over the film a frame of native output exists as the transport only: one that the analyser reads is
+# composed as one that a screenshot waits for is, and no other frame is asked
+NEEDS = code(WS)
+need(NEEDS.count('HADES_SCOPES::NeedsPicture(') == 2 and
+     '  const bool photographed = FrameCaptured();\n  const bool alone = PictureAlone(photographed);\n'
+     '  const bool analyserAsked = alone && HADES_SCOPES::IsActive() && layer.stereo == 0;\n'
+     '  const bool analysed = analyserAsked && HADES_SCOPES::NeedsPicture(false);\n'
+     '  const bool captured = photographed || analysed;\n  const bool overlayFree = alone && !analysed;\n' in code(dvb),
+     'native Dolby Vision: a frame that the analyser reads is composed as a screenshot, only where nothing is over it')
+tunnel = code(body(WS, 'int CWinSystemGbmGLESContext::RenderHdr10Tunnel('))
+need(0 <= tunnel.find('HADES_SCOPES::TapInput(') < tunnel.find('HADES_SCOPES::NeedsPicture(true)') and
+     'm_hdr10TunnelAtOnce.Takes(serial, alone && !analysed, m_hdr10TunnelGuard.KeepsUp())' in tunnel and
+     '!reused && !analysed,' in tunnel,
+     'HDR10 over the tunnel: such a frame is not packed as it is drawn, and its time is not one of the guard\'s')
+needs = body(SERVICE, 'bool NeedsPicture(bool afterInput)')
+need(re.search(r'\{\n  if \(!IsActive\(\)\)\n    return false;\n  Service& s = Get\(\);\n'
+               r'  if \(!s\.open \|\| !s\.engine \|\| s\.failed\)\n    return false;\n', needs) is not None and
+     '  return Decide(s);' in needs, 'NeedsPicture(): nothing while it is closed; else what the cadence says')
+decides = body(SERVICE, 'bool Decide(Service& s)')
+need(re.search(r's\.cadence\.Frame\(now, PeriodUs\(\), Paused\(\), s\.engine->Busy\(\), s\.engine->Ready\(\),\s+'
+               r's\.drawer\.m_for == AFAR \? AFAR_EVERY_US : 0\);', decides) is not None and
+     'AFAR_EVERY_US)\n    return false;' not in decides,
+     'every frame told to the cadence, whoever looks: one that is not is taken for a late one')
 aside = body(SERVICE, 'bool TapAside(')
 need(re.search(r'\)\n\{\n  if \(!IsActive\(\)\)\n    return false;\n  Service& s = Get\(\);\n'
                r'  if \(!s\.open \|\| !s\.engine \|\| s\.failed\)\n    return false;\n', aside) is not None,

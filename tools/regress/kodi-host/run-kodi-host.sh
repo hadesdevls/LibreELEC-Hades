@@ -898,6 +898,7 @@ build() {
       limited_range_src) cp $S/output/limited_range_src.py $D/t ;;
       linkbad_src) cp $S/output/presfix/linkbad_src.py $D/t ;;
       relink_src) cp $S/output/presfix/relink_src.py $D/t ;;
+      othersoff_src) cp $S/output/presfix/othersoff_src.py $D/t ;;
       hotplug_src) cp $S/modes/hotplug_src.py $D/t ;;
       artcnn_src) cp $S/upscalers/artcnn_src.py $D/t ;;
       upscaler_src) cp $S/upscalers/upscaler_src.py $D/t ;;
@@ -1754,7 +1755,7 @@ run() {
     ui3d_src) $RG_PY $D/t $K $H/../../../packages/mediacenter ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|panel_facts_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|hdr10plusdp_src|dvtrydisplay_src|dvprofile20_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|othersoff_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|hdr10plusdp_src|dvtrydisplay_src|dvprofile20_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     udf-lifetime|udf-lifetime-tsan)
       TSAN_OPTIONS=halt_on_error=1 timeout 60 "$D/t" \
         "$K/xbmc/video/test/testdata/moviestack_blurayiso/Movie_(2001)/Movie_(2001)_part1.iso" ;;
@@ -1893,6 +1894,7 @@ pass_re() {
     timeline) echo '^TIMELINE PASSED' ;;
     linkbad_src) echo '^LINKBAD-SRC PASSED$' ;;
     relink_src) echo '^RELINK-SRC PASSED$' ;;
+    othersoff_src) echo '^OTHERSOFF-SRC PASSED$' ;;
     limited_range_src) echo '^LIMITED-RANGE-SRC PASSED$' ;;
     hdr_type_src) echo '^HDR-TYPE-SRC PASSED$' ;;
     hotplug_src) echo '^HOTPLUG-SRC PASSED$' ;;
@@ -2652,7 +2654,7 @@ for line in open(sys.argv[1], encoding="utf-8"):
   done
   check dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
-    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test relink_src outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
+    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test relink_src othersoff_src outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
     linkbad_test linkend_test linkbad_src \
     sdrcontainer_gl limited_range limited_range_src convstep_test
   must_fail dvframetest-old-rule 4
@@ -2661,7 +2663,7 @@ for line in open(sys.argv[1], encoding="utf-8"):
   must_fail limited_range-old-rule 13
   mutants dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
-    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test relink_src outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
+    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test relink_src othersoff_src outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
     linkbad_test linkend_test linkbad_src \
     sdrcontainer_gl limited_range limited_range_src convstep_test hdr_frame hdr_tunnel dv_signal first_draw
   hdr_frame_inventory "$RG_W/mutants-dvahead.txt" hdr_frame || rg_fail "HDR frame test list"

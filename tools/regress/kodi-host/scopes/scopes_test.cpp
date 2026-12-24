@@ -929,6 +929,46 @@ static void TheCadence()
                                    "for a second");
   }
   {
+    // (3.0) somebody who looks from a phone alone: a pass every 480 ms at most, each frame told to the cadence all the
+    // same. One told only every 480 ms took each of them for a late one, and rested for the film's sake after 10 s
+    for (const double hz : {23.976, 24.0, 25.0, 50.0, 59.94, 60.0})
+    {
+      const double each = 1e6 / hz;
+      Cadence c;
+      int passes = 0;
+      int64_t last = -1;
+      int64_t nearest = INT64_MAX;
+      for (int f = 0; f < static_cast<int>(60 * hz); ++f)
+      {
+        const int64_t t = static_cast<int64_t>(f * each);
+        if (c.Frame(t, each, false, false, true, 480000) != Cadence::Skip::NONE)
+          continue;
+        ++passes;
+        if (last >= 0)
+          nearest = std::min(nearest, t - last);
+        last = t;
+      }
+      expect(passes >= 115 && passes <= 126 && nearest >= 480000 && c.Lates() == 0 && !c.Stopped(),
+             "from afar: a pass every 480 ms or a little more for a minute, no frame taken for a late one");
+    }
+    Cadence slow;
+    slow.Cost(0, 0.2 * period, 0.0, period);
+    slow.Cost(0, 0.2 * period, 0.0, period);
+    slow.Cost(0, 0.2 * period, 0.0, period);
+    slow.Cost(0, 0.2 * period, 0.0, period);
+    slow.Cost(0, 0.2 * period, 0.0, period);
+    expect(slow.Interval() == 4 * Cadence::BASE_US, "a GPU that has little time: rarer still");
+    int passes = 0;
+    for (int f = 0; f < 300; ++f)
+      passes += slow.Frame(static_cast<int64_t>(f * period), period, false, false, true, 480000) == Cadence::Skip::NONE;
+    expect(passes == 5, "... and what is asked for from afar never makes it more often (one a second)");
+    Cadence paused;
+    passes = 0;
+    for (int f = 0; f < 600; ++f)
+      passes += paused.Frame(static_cast<int64_t>(f * period), period, true, false, true, 480000) == Cadence::Skip::NONE;
+    expect(passes == 10, "from afar in pause: one a second, as before");
+  }
+  {
     Cadence c;
     expect(c.Frame(0, 16667, false, true, true) == Cadence::Skip::BUSY, "busy: no pass");
     expect(c.Frame(16667, 16667, false, false, false) == Cadence::Skip::NOT_READY, "not ready: no pass");
