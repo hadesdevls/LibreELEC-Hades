@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 8 Dec 2026 16:49:23 +0000
+Subject: [PATCH] [Bluray] Take no HDR type from HDR10+ metadata alone, as for
+ a file
+
+A playlist's video stream that is neither PQ nor HLG and has no mastering
+display metadata took HDR10 from HDR10+ metadata alone, and so became
+HDR10+. The scan of the same stream in a file gives it no HDR type:
+CDVDDemuxFFmpeg::DetermineHdrType() looks at Dolby Vision, the transfer
+function and the mastering display metadata, and
+CDVDFileInfo::SetPictureHdrDetails() makes only an HDR10 stream HDR10+.
+A playlist's stream now gets the same. A PQ stream with HDR10+ metadata
+is HDR10+ as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2220250c50303da1d4546b91af2c864a60419f59)
+---
+ xbmc/filesystem/bluray/StreamParser.cpp   | 5 +++--
+ xbmc/filesystem/test/TestStreamParser.cpp | 8 +++++---
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/filesystem/bluray/StreamParser.cpp b/xbmc/filesystem/bluray/StreamParser.cpp
+index 4ee12f1e51785276023fbf27121c0590e1ec18e3..e1c7a53704fe731e5934f688546e98d7f464bf95 100644
+--- a/xbmc/filesystem/bluray/StreamParser.cpp
++++ b/xbmc/filesystem/bluray/StreamParser.cpp
+@@ -47,14 +47,15 @@ VideoStreamInfo PopulateVideoStreamInfo(const StreamInformation& stream,
+     vsi.width = static_cast<int>(bsvi->width);
+ 
+     // In the order the scan of the same stream in a file takes them
+-    // (CDVDDemuxFFmpeg::DetermineHdrType): Dolby Vision, the transfer function, then HDR metadata
++    // (CDVDDemuxFFmpeg::DetermineHdrType): Dolby Vision, the transfer function, then mastering
++    // display metadata. HDR10+ metadata alone makes no HDR type there.
+     if (bsvi->dolbyVision)
+       vsi.hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
+     else if (bsvi->transferCharacteristics == TRANSFER_PQ)
+       vsi.hdrType = StreamHdrType::HDR_TYPE_HDR10;
+     else if (bsvi->transferCharacteristics == TRANSFER_HLG)
+       vsi.hdrType = StreamHdrType::HDR_TYPE_HLG;
+-    else if (bsvi->hdr10 || bsvi->hdr10Plus)
++    else if (bsvi->hdr10)
+       vsi.hdrType = StreamHdrType::HDR_TYPE_HDR10;
+     else
+       vsi.hdrType = StreamHdrType::HDR_TYPE_NONE;
+diff --git a/xbmc/filesystem/test/TestStreamParser.cpp b/xbmc/filesystem/test/TestStreamParser.cpp
+index c822d564b7f43f172079bb872f52075310727271..eeebb2a17ae77f733a05bce43624c6d1f58b3a99 100644
+--- a/xbmc/filesystem/test/TestStreamParser.cpp
++++ b/xbmc/filesystem/test/TestStreamParser.cpp
+@@ -356,9 +356,9 @@ TEST(TestStreamParser, Hdr10PlusIsReportedAsForAFile)
+   EXPECT_EQ(HdrTypes(AnalysedVideo(true, true, true)),
+             std::pair(HDR_TYPE_DOLBYVISION, HDR_TYPE_HDR10PLUS));
+ 
+-  // HDR10+ metadata alone made the stream HDR10 before, and makes it HDR10+ now
+-  EXPECT_EQ(HdrTypes(AnalysedVideo(false, true, false)),
+-            std::pair(HDR_TYPE_HDR10PLUS, HDR_TYPE_NONE));
++  // HDR10+ metadata alone, of a stream neither PQ nor with mastering display metadata, is no HDR
++  // type, as for a file (it made the stream HDR10 before)
++  EXPECT_EQ(HdrTypes(AnalysedVideo(false, true, false)), std::pair(HDR_TYPE_NONE, HDR_TYPE_NONE));
+ 
+   // Without it nothing changes
+   EXPECT_EQ(HdrTypes(AnalysedVideo(true, false, false)), std::pair(HDR_TYPE_HDR10, HDR_TYPE_NONE));
+@@ -395,6 +395,8 @@ TEST(TestStreamParser, TheTransferFunctionTellsTheHdrTypeAsForAFile)
+             std::pair(HDR_TYPE_NONE, HDR_TYPE_NONE));
+   EXPECT_EQ(HdrTypes(AnalysedVideo(true, false, false, 1)),
+             std::pair(HDR_TYPE_HDR10, HDR_TYPE_NONE));
++  EXPECT_EQ(HdrTypes(AnalysedVideo(false, true, false, 1)),
++            std::pair(HDR_TYPE_NONE, HDR_TYPE_NONE));
+ }
+ 
+ TEST(TestStreamParser, StreamDetailsKeepTheSecondHdrType)
