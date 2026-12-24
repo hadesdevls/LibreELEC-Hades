@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:10:10 +0000
+Subject: [PATCH] [Hades][GBM] Turn the other outputs off apart from the frame
+ on NVIDIA
+
+Ten seconds after the start Kodi turns off the outputs that it does not
+use. It asked for that in the commit of a frame. nvidia-modeset does a
+whole mode set of a commit in which one head needs one, and takes every
+head that the commit names as changed, so the output of Kodi was set up
+again too: an LG C5 trained its link again and went black a second time,
+just after its picture had come.
+
+On nvidia-drm they now go off in a request and a commit of their own,
+which name neither the CRTC nor the connector of Kodi. The request of
+the frame is put back as it was. A commit that is refused is told and
+tried again as before. The other drivers decide for each CRTC whether it
+needs a mode set, and go on as they were.
+---
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp | 46 +++++++++++++++++++++++++++-
+ xbmc/windowing/gbm/drm/DRMAtomic.h   |  3 ++
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index 2248f462839ddd34d71172eb8f2e99553aa450a9..00ee0069f6de0991cd61619ea62469901c0fbc9b 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -38,6 +38,7 @@
+ #include <string.h>
+ #include <thread>
+ #include <tuple>
++#include <utility>
+ 
+ #include <drm_fourcc.h>
+ #include <drm_mode.h>
+@@ -186,7 +187,10 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+     {
+       // (the outputs of the graphics devices that Kodi does not use: not part of this commit)
+       DisableOtherDevices();
+-      if (DisableOtherOutputs(flags))
++      // (Hades: nvidia-drm: in a commit of its own, which does not name Kodi's CRTC)
++      if (DriverName() == "nvidia-drm")
++        CommitOtherOutputsOff();
++      else if (DisableOtherOutputs(flags))
+       {
+         tells = false;
+         othersOff = true;
+@@ -1143,6 +1147,46 @@ void CDRMAtomic::LogKeptOutputs(const OtherOutputsOff& done,
+   CLog::LogF(done.keptOff.empty() && done.leftOff.empty() ? LOGINFO : LOGWARNING, "{}", text);
+ }
+ 
++// Hades: the outputs that Kodi does not use turned off on nvidia-drm, in a request and a commit of
++// their own that name neither Kodi's CRTC nor its connector. Asked for with the frame, as the other
++// drivers are (they decide for each CRTC whether it needs a mode set), the output of Kodi was set
++// up again with them: nvidia-modeset does a whole mode set of a commit in which one head needs it,
++// and takes every head that the commit names as changed (ApplyModeSetConfig(),
++// AssignProposedModeSetHwState()). On an LG C5 the link was trained again ten seconds after the
++// start of Kodi, with the picture that had just come black for a second time.
++void CDRMAtomic::CommitOtherOutputsOff()
++{
++  CDRMAtomicRequest off;
++  int flags = 0;
++  bool changes = false;
++  {
++    // (AddProperty() adds to the request in use: this one, and then the frame's again as it was)
++    CDRMAtomicRequest* const frame = std::exchange(m_req, &off);
++    const bool frameFailure = m_propertyFailure;
++    changes = DisableOtherOutputs(flags);
++    m_propertyFailure = frameFailure;
++    m_req = frame;
++  }
++  if (!changes)
++    return;
++  const auto start = std::chrono::steady_clock::now();
++  const int ret = drmModeAtomicCommit(m_fd, off.Get(), flags, nullptr);
++  const int error = errno;
++  CModeChangeTime::Add(start);
++  if (ret != 0)
++  {
++    OtherOutputsOffRefused(error);
++    return;
++  }
++  off.CacheProperties();
++  CLog::LogF(LOGINFO,
++             "the outputs not used by Kodi went off in a commit of their own, in {:.0f} ms: the "
++             "output of {} is not set up again with them",
++             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
++                 .count(),
++             m_connector ? m_connector->GetName() : "Kodi");
++}
++
+ void CDRMAtomic::OtherOutputsOffRefused(int error)
+ {
+   using Next = KEEP_OUTPUTS::COutputsOffRetry::Next;
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index 88b3d17a09bb49e12c2d87be69bd06c89f7389a7..cbd1cd895ebff0f78993856d76d842cd36045f99 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -239,6 +239,9 @@ private:
+   //! the one that TestOutputMove() found, in the commit of a move; none otherwise, and it is then
+   //! asked of the driver first, in a request of its own
+   bool DisableOtherOutputs(int& flags, std::optional<KEEP_OUTPUTS::KeepMode> mode = std::nullopt);
++  //! Hades: ... in a commit of its own, on nvidia-drm: asked for in the commit of a frame, it sets
++  //! the output of Kodi up again too, and the display goes black for a moment
++  void CommitOtherOutputsOff();
+   //! Hades: what turning off the outputs that Kodi does not use asks for (AddOtherOutputsOff())
+   struct OtherOutputsOff
+   {
