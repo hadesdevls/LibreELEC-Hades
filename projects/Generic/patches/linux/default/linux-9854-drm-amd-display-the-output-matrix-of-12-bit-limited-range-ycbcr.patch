@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:54:47 +0000
+Subject: [PATCH] drm/amd/display: the output matrix of 12-bit limited range
+ YCbCr
+
+find_color_matrix() has one YCbCr matrix for every depth. Its offsets are
+64/1023 and 512/1023 and its gains are of 1023 codes too: it is right
+where 1.0 is code 1023, at 10 bits. At 12 bits 1.0 is code 4095, by the
+denormalisation of the output (dce_transform.c: "4095/4096 for 12 bit
+output color depth"; dcn20_mpc.c has a mode for each depth), or 4096
+where that is left at unity, as it is on DCN. With either, the 10-bit
+matrix puts white 3 to 4 codes of 12 bits too high and every grey 1.5 to
+2 codes off neutral.
+
+A 12-bit stream in limited range YCbCr BT.709 or BT.2020 now takes a
+matrix of its own, find_color_matrix_for_depth(), on DCN 2.0 and later,
+in the full programming sequence (dcn20_program_output_csc()) and in the
+fast one (hwss_build_fast_sequence()). Black, white and grey are codes
+256, 3760 and 2048 whether the pipe rounds to 12 bits or truncates, and
+the chroma rows add up to exactly 0. Worst error in codes of 12 bits with
+1.0 at 4095, before and now:
+
+           luma            chroma        grey (chroma)
+  BT.2020  +3.08 -> +0.60  3.06 -> 0.73  +1.50 -> +0.50 (code 2048)
+  BT.709   +2.63 -> +0.44  3.06 -> 0.77  +1.50 -> +0.50 (code 2048)
+
+Nothing else changes: RGB, other depths, the csc adjustment of a stream,
+DCN 1.x (whose matrix is in the pipe, before the blender) and DCE. At 8
+bits nothing says whether 1.0 is code 255 or 256, and the matrix of today
+is the better one with 256: it stays.
+---
+ .../drm/amd/display/dc/core/dc_hw_sequencer.c | 46 +++++++++++++++++++
+ .../amd/display/dc/hwss/dcn20/dcn20_hwseq.c   |  7 +++
+ .../drm/amd/display/dc/hwss/hw_sequencer.h    |  4 ++
+ 3 files changed, 57 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c b/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c
+index 55823bc..da91276 100644
+--- a/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c
+@@ -280,6 +280,41 @@ static enum dc_color_space_type get_color_space_type(enum dc_color_space color_s
+ 	return type;
+ }
+ 
++/*
++ * Hades: the limited range YCbCr matrices of a 12-bit output. The offsets of those above are 64/1023
++ * and 512/1023, and their gains are of 1023 codes too: right where 1.0 is code 1023, 10 bits. At 12
++ * bits 1.0 is code 4095 (denormalisation, dce_transform.c: 4095/4096) or 4096 where it is left at
++ * unity, and with them white is 3 codes high and grey 1.5 codes off neutral. These are of least error
++ * over the RGB cube with chroma rows that add up to exactly 0, and with black (256), white (3760) and
++ * grey (2048) on their codes whether the pipe rounds to 12 bits or truncates.
++ */
++static const struct out_csc_color_matrix_type output_csc_matrix_12bpc[] = {
++	{ COLOR_SPACE_YCBCR709_TYPE,
++		{ 0x0E01, 0xF348, 0xFEB7, 0x1002,
++		  0x05D2, 0x1395, 0x01FA, 0x0201,
++		  0xFCCA, 0xF535, 0x0E01, 0x1002} },
++	{ COLOR_SPACE_YCBCR2020_LIMITED_TYPE,
++		{ 0x0E01, 0xF31F, 0xFEE0, 0x1002,
++		  0x0731, 0x1290, 0x01A0, 0x0201,
++		  0xFC17, 0xF5E8, 0x0E01, 0x1002} },
++};
++
++/* Hades: the output matrix that is written for the depth of a stream, or NULL: the default one is right */
++const uint16_t *find_color_matrix_for_depth(enum dc_color_space color_space,
++					    enum dc_color_depth depth)
++{
++	enum dc_color_space_type type = get_color_space_type(color_space);
++	int i;
++
++	if (depth != COLOR_DEPTH_121212)
++		return NULL;
++	for (i = 0; i < ARRAY_SIZE(output_csc_matrix_12bpc); i++)
++		if (output_csc_matrix_12bpc[i].color_space_type == type)
++			return output_csc_matrix_12bpc[i].regval;
++
++	return NULL;
++}
++
+ const uint16_t *find_color_matrix(enum dc_color_space color_space,
+ 							uint32_t *array_size)
+ {
+@@ -1634,6 +1669,10 @@ void hwss_build_fast_sequence(struct dc *dc,
+ 				(*num_steps)++;
+ 			}
+ 			if (current_mpc_pipe->stream->update_flags.bits.out_csc) {
++				const uint16_t *depth_matrix = find_color_matrix_for_depth(
++						current_mpc_pipe->stream->output_color_space,
++						current_mpc_pipe->stream->timing.display_color_depth);
++
+ 				block_sequence[*num_steps].params.power_on_mpc_mem_pwr_params.mpc = dc->res_pool->mpc;
+ 				block_sequence[*num_steps].params.power_on_mpc_mem_pwr_params.mpcc_id = current_mpc_pipe->plane_res.mpcc_inst;
+ 				block_sequence[*num_steps].params.power_on_mpc_mem_pwr_params.power_on = true;
+@@ -1647,6 +1686,13 @@ void hwss_build_fast_sequence(struct dc *dc,
+ 					block_sequence[*num_steps].params.set_output_csc_params.ocsc_mode = MPC_OUTPUT_CSC_COEF_A;
+ 					block_sequence[*num_steps].func = MPC_SET_OUTPUT_CSC;
+ 					(*num_steps)++;
++				} else if (depth_matrix) {
++					block_sequence[*num_steps].params.set_output_csc_params.mpc = dc->res_pool->mpc;
++					block_sequence[*num_steps].params.set_output_csc_params.opp_id = current_mpc_pipe->stream_res.opp->inst;
++					block_sequence[*num_steps].params.set_output_csc_params.regval = depth_matrix;
++					block_sequence[*num_steps].params.set_output_csc_params.ocsc_mode = MPC_OUTPUT_CSC_COEF_A;
++					block_sequence[*num_steps].func = MPC_SET_OUTPUT_CSC;
++					(*num_steps)++;
+ 				} else {
+ 					block_sequence[*num_steps].params.set_ocsc_default_params.mpc = dc->res_pool->mpc;
+ 					block_sequence[*num_steps].params.set_ocsc_default_params.opp_id = current_mpc_pipe->stream_res.opp->inst;
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dcn20/dcn20_hwseq.c b/drivers/gpu/drm/amd/display/dc/hwss/dcn20/dcn20_hwseq.c
+index e8b9495..60d9f7d 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dcn20/dcn20_hwseq.c
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dcn20/dcn20_hwseq.c
+@@ -1022,6 +1022,8 @@ void dcn20_program_output_csc(struct dc *dc,
+ 	struct mpc *mpc = dc->res_pool->mpc;
+ 	enum mpc_output_csc_mode ocsc_mode = MPC_OUTPUT_CSC_COEF_A;
+ 	int mpcc_id = pipe_ctx->plane_res.hubp->inst;
++	const uint16_t *depth_matrix = find_color_matrix_for_depth(colorspace,
++			pipe_ctx->stream->timing.display_color_depth);
+ 
+ 	if (mpc->funcs->power_on_mpc_mem_pwr)
+ 		mpc->funcs->power_on_mpc_mem_pwr(mpc, mpcc_id, true);
+@@ -1032,6 +1034,11 @@ void dcn20_program_output_csc(struct dc *dc,
+ 					opp_id,
+ 					matrix,
+ 					ocsc_mode);
++	} else if (depth_matrix && mpc->funcs->set_output_csc != NULL) {
++		mpc->funcs->set_output_csc(mpc,
++				opp_id,
++				depth_matrix,
++				ocsc_mode);
+ 	} else {
+ 		if (mpc->funcs->set_ocsc_default != NULL)
+ 			mpc->funcs->set_ocsc_default(mpc,
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/hw_sequencer.h b/drivers/gpu/drm/amd/display/dc/hwss/hw_sequencer.h
+index b413d17..4c8ebdc 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/hw_sequencer.h
++++ b/drivers/gpu/drm/amd/display/dc/hwss/hw_sequencer.h
+@@ -1736,6 +1736,10 @@ void color_space_to_black_color(
+ bool hwss_wait_for_blank_complete(
+ 		struct timing_generator *tg);
+ 
++const uint16_t *find_color_matrix_for_depth(
++		enum dc_color_space color_space,
++		enum dc_color_depth depth);
++
+ const uint16_t *find_color_matrix(
+ 		enum dc_color_space color_space,
+ 		uint32_t *array_size);
