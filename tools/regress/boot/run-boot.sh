@@ -122,6 +122,9 @@
 #   firstsetup   (3.0) what was answered in the installer (language, time zone, name, Wi-Fi, file sharing), put in place
 #                before the wizard of the first start, which asks the rest (hades_setup.py of LibreELEC-settings-9945, with
 #                stand-ins for Kodi and ConnMan: first_setup_test.py), without 9945 and with 12 copies that do it wrong
+#   firstlanguage (3.0) the language chosen in that wizard, put in Kodi as soon as its repository can be read, and what
+#                the page of the network says while there is none (hades_language.py of LibreELEC-settings-9989, and 9990,
+#                with stand-ins for Kodi: first_language_test.py), without 9989 and with 13 copies that do it wrong
 #   settingscopy (3.0) a copy of the settings with a password, as the installers make it, opened by System > Restore
 #                Backup (hades_copy.py of LibreELEC-settings-9946: settings_copy_test.py), and the commands of
 #                docs/settings-copy.md, without 9946 and with 7 copies that do it wrong; and what the two installers leave
@@ -429,7 +432,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              screens installerscreens scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan
+#                                                              servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan
 #                                                              internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
@@ -1336,6 +1339,27 @@ clean-start~service.py~        elif not is_clean():~        else:
 file-stays~resources/lib/oeWindows.py~                    self.setup.end()~                    pass
 page-asked-again~resources/lib/oeWindows.py~if self.setup is not None and strModule in self.setup.skip:~if False:
 back-on-the-first-page~resources/lib/oeWindows.py~strModule == "system" or self.wizards == []~strModule == "system"
+EOF
+}
+
+# (3.0) the language chosen in the wizard, put in Kodi as soon as it can be had, and the page of the network while there
+# is none (first_language_test.py)
+stage_firstlanguage() {
+  local X=resources/skins/Default/1080i/service-LibreELEC-Settings
+  addon_part firstlanguage first_language_test.py 9989 <<EOF
+any-question~resources/lib/hades_language.py~!= xbmc.getLocalizedString(TITLE):~== 'no title':
+over-a-video~resources/lib/hades_language.py~xbmc.Player().isPlaying() or~False or
+over-another-window~resources/lib/hades_language.py~xbmcgui.getCurrentWindowId() != hades_skin.HOME or~False or
+over-the-choice-of-kodi~resources/lib/hades_language.py~        if now != ENGLISH:~        if False:
+one-press~resources/lib/hades_language.py~            xbmc.executebuiltin(f'SendClick({DIALOG},{YES})')~            asked or xbmc.executebuiltin(f'SendClick({DIALOG},{YES})')
+without-a-network~resources/lib/hades_language.py~xbmc.getIPAddress() in ('', '127.0.0.1', '0.0.0.0')~False
+repository-not-read~resources/lib/hades_language.py~                xbmc.executebuiltin('UpdateAddonRepos')~                pass
+all-day~resources/lib/hades_language.py~            if _tries >= TRIES:~            if False:
+forgotten-too-early~resources/lib/hades_language.py~                    return 'not there yet'~                    return want('') or 'not there yet'
+only-after-the-wizard~service.py~    put_language()~    pass
+after-the-looks~service.py~    put_language(first=True)~    pass
+the-wizard-does-not-say~resources/lib/oeWindows.py~hades_language.want(lang_new)~pass
+over-the-networks~$X-wizard.xml~<visible>Integer.IsEqual(Container(1200).NumItems,0)</visible>~
 EOF
 }
 
@@ -2556,4 +2580,4 @@ stage_cryptplaces() {
   rg_rm "$T"
 }
 
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"
