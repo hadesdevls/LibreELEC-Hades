@@ -22,8 +22,10 @@
 #      and the exit status is not 0
 #   5  the names that nothing in their form tells, in the lines that Kodi, sshd, the kernel, systemd, iwd and add-ons
 #      write: a computer, a profile, a user, a share of the network that is mounted, a title in the data of an add-on,
-#      the serial number in the name of a disk, a place on the map. None is left, what the line says is, lines that only
-#      look like them stay as they were, and a second pass changes nothing
+#      the serial number in the name of a disk, a place on the map, who an account is of; and the names of the profiles
+#      of Kodi wherever they stand (a plain word only beside "profile"), with the marker of the folder of the profile.
+#      None is left, what the line says is, lines that only look like them stay as they were, and a second pass changes
+#      nothing
 #
 # Usage: diag_filter_test.sh <system tree of an image> <folder of redact.sh, redact-ids.awk, redact.sed> <pastekodi>
 # One line per check, "  ok   <n> ..." or "  FAIL <n> ...", and "DIAGFILTER: <n> checks passed, <f> failed". Exit 0
@@ -42,7 +44,7 @@ printf '%s\n' 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef >
 PASS=0 FAILS=0
 # (the status is taken before the message is made: a command substitution in the message would set $? to its own)
 check() { if [ "$2" = 0 ]; then echo "  ok   $1"; PASS=$((PASS + 1)); else echo "  FAIL $1"; FAILS=$((FAILS + 1)); fi; }
-rf() { PATH="$T/bb" HADES_REDACT_KEY="$T/key" HADES_REDACT_HOST=myhtpc HADES_REDACT_BT="$T/bt" /usr/bin/timeout 120 "$T/bb/sh" "$SD/redact.sh" "$@"; }
+rf() { PATH="$T/bb" HADES_REDACT_KEY="$T/key" HADES_REDACT_HOST=myhtpc HADES_REDACT_BT="$T/bt" HADES_REDACT_PROFILES="$T/profiles.xml" /usr/bin/timeout 120 "$T/bb/sh" "$SD/redact.sh" "$@"; }
 SECRETS='hunter2|s3cr3t-psk|tok123x|pw9z|bobpw77'
 kept() { grep -q 'iommu\.passthrough=1' "$1" && grep -q 'module\.sig_enforce=1' "$1" && grep -q 'sig_key=1A2B3C4D' "$1"; }
 
@@ -216,6 +218,17 @@ ana|"accountName":"|{"user_id": "ana4455", "accountName":"ana"}
 43\.36\|5\.84|weather|weather: lat=43.36029&lon=-5.84476
 ana|nvalid user [user-|sshd[99]: Invalid user ana from 192.168.77.9 port 4001
 ana|port 4001 [preauth]|sshd[99]: Connection closed by invalid user ana 192.168.77.9 port 4001 [preauth]
+Eva\|Norte\|Zaragoza|"user":{"name":"[user-|[ trakt ] {"private":false,"user":{"name":"Eva Norte","location":"Zaragoza"}}
+7741\|ana99|'points': 1200|[ POV ] account: {'id': 7741, 'username': 'ana99', 'points': 1200}
+Ana\|ana|\"vip\":true,\"ids\":{\"slug\":\"[user-|{\"user\":{\"username\":\"ana99\",\"name\":\"Ana\",\"vip\":true,\"ids\":{\"slug\":\"ana-99\"}}}
+nas-ana\|Familia|is not available|2026-12-23 02:00:00.000 T:1 warning <general>: //nas-ana.local/Familia is not available
+NAS-ANA\|Familia|is not available|2026-12-23 02:00:00.000 T:1 warning <general>: \\NAS-ANA\Familia is not available
+ana99|user=[redacted]|copy.sh: user=ana99 started
+NAS-ANA\|Familia|VideoPlayer::OpenFile: smb://USERNAME:|VideoPlayer::OpenFile: smb://USERNAME:PASSWORD@NAS-ANA/Familia/A Film.mkv
+Ana\|Zubiria|] from special://masterprofile/profiles/[name-|script.x: Loading profile Ana Zubiria from special://masterprofile/profiles/Ana Zubiria/
+Zubiria|good evening, [name-|service.x: good evening, Ana Zubiria
+Juan|], welcome|service.x: Juan & Ana, welcome
+Ana|switching to the profile [name-|script.x: switching to the profile Ana
 ana\|clave|curl -u [redacted] https://|curl -u ana:clave https://nas.example/x
 Ana|of type '_http._tcp'|CZeroconfBrowserAvahi::resolveCallback Failed to resolve service 'PC of Ana' of type '_http._tcp' in domain 'local': Timeout reached
 C
@@ -227,6 +240,32 @@ the output: lat=12.5 lon=3.25 title: "Dolby Vision", label: none
 kernel: Command line: BOOT_IMAGE=/KERNEL boot=LABEL=LIBREELEC disk=LABEL=STORAGE quiet
 2026-12-23 02:00:00.000 T:1   info <general>: CSubtitleSeekSearch: 3 track(s), cues for 2 of them; read in 12 ms
 {"title":"","label":"","query":""}
+script.x: Python runs //usr/share/kodi/addons/script.x/default.py
+login[7]: user=root uid=0
+{"id":7741,"name":"Dolby Vision","type":"movie","user":false}
+the profile of this video is Main 10, by Anabel
+Ana is a plain word, and this line is of something else
+C
+# (the profiles of Kodi, as it writes its list of them)
+cat > "$T/profiles.xml" <<'C'
+<profiles>
+    <profile>
+        <id>0</id>
+        <name>Master user</name>
+        <directory pathversion="1">special://masterprofile/</directory>
+    </profile>
+    <profile>
+        <id>1</id>
+        <name>Ana Zubiria</name>
+        <directory pathversion="1">profiles/Ana Zubiria/</directory>
+    </profile>
+    <profile>
+        <name>Juan &amp; Ana</name>
+    </profile>
+    <profile>
+        <name>Ana</name>
+    </profile>
+</profiles>
 C
 for m in log ids; do
   cut -d'|' -f1- "$T/names.tsv" | python3 -I -c '
@@ -255,9 +294,13 @@ PY
   check "$n: the names of $(tail -n 1 "$T/names.said") lines gone, what they say kept" $st
 done
 rf < "$T/plain.txt" > "$T/plain.log" && rf ids < "$T/plain.txt" > "$T/plain.ids" && cmp -s "$T/plain.txt" "$T/plain.log" && cmp -s "$T/plain.txt" "$T/plain.ids"
-check "5c lines that only look like them: as they were" $?
+st=$?; [ $st = 0 ] || diff "$T/plain.txt" "$T/plain.log" | sed 's/^/       /'
+check "5c lines that only look like them: as they were" $st
 rf < "$T/names.log" > "$T/names.again" && cmp -s "$T/names.log" "$T/names.again"
 check "5d what went through the filter goes through it again and stays the same" $?
+m=$(sed -n 's/^script\.x: Loading profile \(\[name-[0-9a-f]*\]\) from .*\/profiles\/\1\/$/\1/p' "$T/names.log")
+[ -n "$m" ] && grep -q -x -F "service.x: good evening, $m" "$T/names.log"
+check "5e the name of a profile and its folder have the same marker" $?
 
 echo "DIAGFILTER: $PASS checks passed, $FAILS failed"
 [ $FAILS = 0 ]

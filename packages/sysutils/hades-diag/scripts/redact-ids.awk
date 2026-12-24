@@ -32,6 +32,9 @@
 #     that would take ordinary words of the logs with it (shorter than 6 bytes, or one word of the letters A to
 #     Z alone, such as "TV", "K" or "Keyboard"), or that a marker could hold, is taken only where a line names
 #     an input device (btctx()).
+#   - The names of the profiles of Kodi (NAMES too, each after a byte 001), which people give after themselves:
+#     found as those are, with the marker that the folder of the profile has, [name-...]; one that is short, or one
+#     plain word, only where the line says "profile".
 #   - Each name in a path of a drive, of a media folder of /storage and of a share of the network, and the
 #     labels of drives: [volume-...], [share-...] and [name-...], with the extension of a file kept. A drive
 #     is often named after its owner, and the folder of a film after the film (mpaths()). So are the share of
@@ -39,14 +42,16 @@
 #     of a profile of Kodi (profiles/<name>, profiles()).
 #   - Names that nothing in their form tells, by the words around them (said()): a computer that is not found, a
 #     client of the event server, a profile of Kodi, who tried to come in over SSH, a path of an NFS share with no
-#     address; the title of a film and a search in the JSON or the Python of an add-on (titles()); a share that is
-#     mounted, with its user and domain (netmount(), [user-...]); the serial number of a disk in /dev/disk/by-id
-#     (byid()); and the user of an account, a torrent and a place on the map (rest()).
+#     address; the title of a film and a search in the JSON or the Python of an add-on, and who somebody is and where
+#     in the data of an account (titles(), account()); a share that is mounted, with its user and domain (netmount(),
+#     [user-...]), or written with no kind of address, "//NAS/Films" (netpath()); the serial number of a disk in
+#     /dev/disk/by-id (byid()); and the user of an account, a torrent and a place on the map (rest()).
 # What stays, because it says what the machine is and not whose: makes and models, the names that devices
 # and drivers give themselves, public server names, ports, prefix lengths, and the time zone.
 # Variables: KEYFILE (its first line is the secret; without it a marker has no second part), TMP (a file
 # for the hashing, that nobody else writes), HOST (this system's network name), NAMES (a file with the names
-# of the Bluetooth devices, one a line, as MODE "btlist" prints them), MODE ("edid": the input is an EDID as
+# of the Bluetooth devices, one a line, as MODE "btlist" prints them, and those of the profiles of Kodi, each
+# after a byte 001), MODE ("edid": the input is an EDID as
 # `od -An -v -tx1` prints it, and what comes out is that EDID without its serial numbers, as octal escapes
 # for printf; "btlist": the input is files of BlueZ, and what comes out is the names in them, one a line;
 # "btmark": the same, as "Name: <marker>" and "Alias: <marker>").
@@ -103,7 +108,7 @@ BEGIN {
 	DEFER = (MODE == "log" || MODE == ""); NQ = 0; NBUF = 0; PHN = 0; NDP = 0
 	if (DGFILE != "" && KEY != "") dgload()
 	# (the names of Bluetooth devices: 256 at most, of which 64 are looked for in every line)
-	NBC = 0; NBS = 0; NBW = 0
+	NBC = 0; NBS = 0; NBW = 0; NPW = 0
 	if (NAMES != "") {
 		while (NBC < 256 && (getline v < NAMES) > 0) btadd(v)
 		close(NAMES)
@@ -672,8 +677,9 @@ function lannames(s,   out, m, h, i) {
 		i = match(m, /\/[^\/]*$/)
 		h = substr(m, i + 1)
 		if ((i = index(h, "@")) > 0) h = substr(h, i + 1)
-		# (not the user of an address whose host is a marker already: "smb://user:pw@[lan-ip-...]")
-		if (lanname(h) && substr(s, 1, 1) != "@" && s !~ /^:[^\/ ]*@/) out = out substr(m, 1, length(m) - length(h)) mark("lan-name", tolower(h), 6)
+		# (not the user of an address whose host is a marker already: "smb://user:pw@[lan-ip-...]", nor the word that Kodi
+		# writes in place of a user, "smb://USERNAME:PASSWORD@...", when its password was taken out before)
+		if (h != "USERNAME" && lanname(h) && substr(s, 1, 1) != "@" && s !~ /^:[^\/ ]*@/) out = out substr(m, 1, length(m) - length(h)) mark("lan-name", tolower(h), 6)
 		else out = out m
 	}
 	return out s
@@ -1148,19 +1154,23 @@ function alnum(c) { return c ~ /[A-Za-z0-9]/ || ORD[c] >= 128 }
 # A name of the list (NAMES): BTN[k] is the name, and its marker the one of that name. The kernel gives a
 # Bluetooth input device the first 127 bytes of its name (BlueZ hands it over in a field of 128): those are
 # looked for as well, with the marker of the whole name.
-function btadd(v) {
+function btadd(v,   c) {
+	c = "bt-name"
+	if (substr(v, 1, 1) == "\001") { c = "name"; v = substr(v, 2) }
 	v = bttrim(v)
 	if (v == "" || (v in BTK) || length(v) > 1024) return
-	BTK[v] = ++NBC; BTN[NBC] = v
+	BTK[v] = ++NBC; BTN[NBC] = v; BTC[NBC] = c
 	btvar(v, NBC)
 	if (length(v) > 127) btvar(substr(v, 1, 127), NBC)
 }
 # BS[1..NBS]: what is looked for in every line (64 at most; the rest goes to BW). BW[1..NBW]: what is taken
-# where a line names an input device. BSK and BWK: the number of the name of each.
+# where a line names an input device. BSK and BWK: the number of the name of each. PW[1..NPW] and PWK: the same for
+# the names of profiles, where a line says "profile".
 function btvar(x, k) {
 	if (x in BTV) return
 	BTV[x] = k
 	if (btfree(x) && NBS < 64) { BS[++NBS] = x; BSK[NBS] = k }
+	else if (BTC[k] == "name") { PW[++NPW] = x; PWK[NPW] = k }
 	else { BW[++NBW] = x; BWK[NBW] = k }
 }
 # The longest first (a name that holds another one is taken whole), and at each end whether the name starts or
@@ -1182,24 +1192,27 @@ function btsort(   i, j, x, k) {
 # The names in a line. Each one that is found becomes "\n<its number>\n" first, and its marker at the end: no
 # line has a line end in it and no name has one, so that a shorter name is never found inside the marker of a
 # longer one, nor across two of them. Each look goes on from where the last one ended, as in the other rules.
-function btnames(s,   j, v, L, out, i, pre) {
+function btnames(s,   j) {
 	# (a line that the filter left out, and says so, as a second pass gets it)
 	if (substr(s, 1, 10) == "[left out,") return s
-	for (j = 1; j <= NBS; j++) {
-		v = BS[j]
-		if (!index(s, v)) continue
-		L = length(v); out = ""
-		while (more() && (i = index(s, v)) > 0) {
-			pre = out substr(s, 1, i - 1)
-			# (a part of a longer word: the look goes on from its next byte)
-			if ((BSL[j] && wordc(lastc(pre))) || (BSR[j] && wordc(substr(s, i + L, 1)))) { out = pre substr(s, i, 1); s = substr(s, i + 1) }
-			else { out = pre "\n" BSK[j] "\n"; s = substr(s, i + L) }
-		}
-		s = out s
-	}
+	for (j = 1; j <= NBS; j++) if (index(s, BS[j])) s = btword(s, BS[j], BSK[j], BSL[j], BSR[j])
+	if (NPW && index(s, "rofile"))
+		for (j = 1; j <= NPW; j++) if (index(s, PW[j])) s = btword(s, PW[j], PWK[j], wordc(substr(PW[j], 1, 1)), wordc(lastc(PW[j])))
 	if (NBW) s = btctx(s)
 	if (index(s, "\n")) s = btmarks(s)
 	return s
+}
+# v, the name k, wherever it stands in s as a word of its own (l and r: whether it starts and ends with a byte of a
+# word). Nor right after "[", or before "]" or "-", in the place of a word of a marker ("[name-1a2b3c]")
+function btword(s, v, k, l, r,   L, out, i, pre, a, z) {
+	L = length(v); out = ""
+	while (more() && (i = index(s, v)) > 0) {
+		pre = out substr(s, 1, i - 1); a = lastc(pre); z = substr(s, i + L, 1)
+		# (a part of a longer word: the look goes on from its next byte)
+		if ((l && wordc(a)) || (r && wordc(z)) || (a == "[" && (z == "]" || z == "-") && ismarker("[" v substr(s, i + L, index(substr(s, i + L), "]"))))) { out = pre substr(s, i, 1); s = substr(s, i + 1) }
+		else { out = pre "\n" k "\n"; s = substr(s, i + L) }
+	}
+	return out s
 }
 # The other names, where a line names an input device by them: the kernel's "input: NAME as /devices/..." and
 # "... HID v1.11 Keyboard [NAME] on ...", systemd-logind's "Watching system buttons on /dev/input/event5
@@ -1229,13 +1242,14 @@ function btput(s, a, x,   m, v) {
 	}
 	return s
 }
-function btmarks(s,   out, k) {
+function btmarks(s,   out, k, b, n) {
 	out = ""
 	while (match(s, /\n[0-9]+\n/)) {
-		k = substr(s, RSTART + 1, RLENGTH - 2) + 0
-		if (!(k in BTM)) BTM[k] = mark("bt-name", BTN[k], 6)
-		out = out substr(s, 1, RSTART - 1) BTM[k]
-		s = substr(s, RSTART + RLENGTH)
+		b = RSTART; n = RLENGTH   # (what makes a marker matches too)
+		k = substr(s, b + 1, n - 2) + 0
+		if (!(k in BTM)) BTM[k] = (BTC[k] == "name") ? pnamec(BTN[k], "name", "") : mark("bt-name", BTN[k], 6)
+		out = out substr(s, 1, b - 1) BTM[k]
+		s = substr(s, b + n)
 	}
 	return out s
 }
@@ -1324,24 +1338,54 @@ function relpath(p,   out, i, c) {
 
 # ---- Hades: what somebody plays or looks for, in the JSON and the Python that add-ons and Kodi write in the log
 # ("title":"...", 'query': '...', \"label\":\"...\"): a path has the marker of the name of its film, and here is that
-# name in clear. The value up to the quote that closes it, the one that opened it (with its "\" where it had one)
-function titles(s,   out, m, q, i, k, v, t) {
+# name in clear. The value up to the quote that closes it, the one that opened it (with its "\" where it had one).
+# So are the names of people, the place where they live, their telephone and their birthday, under the keys that say so
+# (a "location" that is an address of a server keeps it: "location": "https://...")
+function titles(s,   out, m, v) {
 	out = ""
-	while (more() && match(s, /["'](title|label|label2|originaltitle|original_title|sorttitle|showtitle|show_title|tvshowtitle|media_title|query|searchquery|search_query|searchstring|plot|plotoutline|overview)\\?["'][ \t]*:[ \t]*u?\\?["']/)) {
+	while (more() && match(s, /["'](title|label|label2|originaltitle|original_title|sorttitle|showtitle|show_title|tvshowtitle|media_title|query|searchquery|search_query|searchstring|plot|plotoutline|overview|(full|first|last|given|family|display|real|nick)_?[Nn]ame|surname|location|city|street|postal_?[Cc]ode|zip_?[Cc]ode|phone|phone_?[Nn]umber|birth_?([Dd]ay|[Dd]ate)|date_of_birth)\\?["'][ \t]*:[ \t]*u?\\?["']/)) {
 		m = substr(s, RSTART, RLENGTH)
 		out = out substr(s, 1, RSTART - 1) m
 		s = substr(s, RSTART + RLENGTH)
-		q = lastc(m); t = (substr(m, length(m) - 1, 1) == "\\") ? "\\" q : q
-		# (a quote of the value itself is written with one "\" more than the one that closes it)
-		k = 0
-		while (more() && (i = index(substr(s, k + 1), t)) > 0) {
-			k += i
-			if (k == 1 || substr(s, k - 1, 1) != "\\") break
-		}
-		v = i > 0 ? substr(s, 1, k - 1) : s
-		if (v == "" || ismarker(v)) continue
+		v = quoted(s, m)
+		if (v == "" || ismarker(v) || (index(m, "location") && index(v, ":"))) continue
 		out = out mark("name", v, 6)
 		s = substr(s, length(v) + 1)
+	}
+	return out s
+}
+# What s starts with, up to the quote that closes it, the one that m ends with
+function quoted(s, m,   q, i, k, t) {
+	q = lastc(m); t = (substr(m, length(m) - 1, 1) == "\\") ? "\\" q : q
+	# (a quote of the value itself is written with one "\" more than the one that closes it)
+	k = 0
+	while (more() && (i = index(substr(s, k + 1), t)) > 0) {
+		k += i
+		if (k == 1 || substr(s, k - 1, 1) != "\\") break
+	}
+	return i > 0 ? substr(s, 1, k - 1) : s
+}
+# Who an account is of, in the data of an add-on: its name, its number and the word that stands for it in the addresses
+# of the service, inside "user": {...}, account: {...} and the like, where "name" alone would be that of anything
+function account(s,   out, o, m, v, n) {
+	out = ""
+	while (more() && match(s, /(user|account|profile|owner|member|customer|subscriber)\\?["']?[ \t]*[:=][ \t]*\{[^}]*/)) {
+		out = out substr(s, 1, RSTART - 1)
+		o = substr(s, RSTART, RLENGTH)
+		s = substr(s, RSTART + RLENGTH)
+		while (more() && match(o, /["'](name|id|slug)\\?["'][ \t]*:[ \t]*(u?\\?["']|[0-9])/)) {
+			n = RSTART + RLENGTH
+			if (substr(o, n - 1, 1) ~ /[0-9]/) n--
+			m = substr(o, RSTART, n - RSTART)
+			out = out substr(o, 1, n - 1)
+			o = substr(o, n)
+			if (lastc(m) ~ /["']/) v = quoted(o, m)
+			else { match(o, /^[0-9]+/); v = substr(o, 1, RLENGTH) }
+			if (v == "" || ismarker(v)) continue
+			out = out mark("user", v, 6)
+			o = substr(o, length(v) + 1)
+		}
+		out = out o
 	}
 	return out s
 }
@@ -1383,6 +1427,27 @@ function netmount(s,   out, m, i, h, p, c) {
 	return out s
 }
 
+# ---- Hades: a share of the network that a line writes with no kind of address before it ("//NAS/Films is not available",
+# "\\NAS\Films"): the computer and what is in it, where its name is one of the home network and none of the first
+# folders of a system ("//usr/share/...", a path with a slash too many)
+function netpath(s,   out, m, i, h, p, c) {
+	out = ""
+	while (more() && match(s, /(^|[ \t"'=(,])(\/\/|\\\\)[A-Za-z0-9[][^\/\\ \t"']*[\/\\][^ \t"',)]*/)) {
+		m = substr(s, RSTART, RLENGTH)
+		out = out substr(s, 1, RSTART - 1)
+		s = substr(s, RSTART + RLENGTH)
+		if (m !~ /^[\/\\]/) { out = out substr(m, 1, 1); m = substr(m, 2) }
+		c = substr(m, 1, 1)
+		h = substr(m, 3); i = index(h, c); p = substr(h, i + 1); h = substr(h, 1, i - 1)
+		if (!i || ismarker(h) || h !~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/ || h ~ /^(usr|etc|storage|flash|dev|sys|proc|run|tmp|var|media|mnt|lib|lib64|bin|sbin|home|opt|root|srv|boot)$/ || !lanname(h)) { out = out m; continue }
+		if (c == "\\") gsub(/\\/, "/", p)
+		p = relpath(p)
+		if (c == "\\") gsub(/\//, "\\", p)
+		out = out c c mark("lan-name", tolower(h), 6) c p
+	}
+	return out s
+}
+
 # ---- Hades: the names that udev gives a disk by its model and its serial number (/dev/disk/by-id/ata-<model>_<serial>,
 # with -part<n>; in a unit of systemd, by\x2did-...): the serial number, what follows the last "_"; of a name with no
 # model (wwn-0x..., nvme-eui...., nvme-nguid...), all that follows its first "-" or "."
@@ -1409,7 +1474,8 @@ function byid(s,   out, m, i, v, e) {
 
 # ---- Hades: the rest: the file of iwd of a network ("/iwd/<SSID>.psk", with "=" and its hex where the name has other
 # characters), the names of network cards made of their address (enx00e04c680123), a torrent (its name goes with it), the
-# user and the password after -u of curl, the user of an account by a name or a number, and a place on the map (to four
+# user and the password after -u of curl, the user of an account by a name or a number (after "user=" and "login=" too,
+# but the users that the system itself has), and a place on the map (to four
 # decimals or more: a latency in ms has fewer). What it takes is left for no other rule: "[redacted]", as redact.sed writes
 function rest(s,   out, m, i, v, e) {
 	if (index(s, "/iwd/") && match(s, /\/iwd\/[^\/"']+\.(psk|open|8021x)/)) {
@@ -1437,6 +1503,16 @@ function rest(s,   out, m, i, v, e) {
 		out = out "[redacted]"
 		s = substr(s, RLENGTH + 1)
 	}
+	s = out s; out = ""
+	while (more() && match(s, /(^|[^A-Za-z0-9_])r?([Uu]ser|USER|[Ll]ogin|logname)=["']?[A-Za-z0-9][^] \t"'\\&,;<>[)]*/)) {
+		m = substr(s, RSTART, RLENGTH); i = index(m, "=")
+		out = out substr(s, 1, RSTART - 1)
+		s = substr(s, RSTART + RLENGTH)
+		if (substr(m, i + 1, 1) ~ /["']/) i++
+		v = substr(m, i + 1)
+		if (v ~ /^([0-9]+|root|nobody|avahi|dbus|messagebus|kodi|pulse|sshd|rpc|ftp|guest|anonymous|systemd-[a-z-]+|none|null|true|false|yes|no)$/) out = out m
+		else out = out substr(m, 1, i) "[redacted]"
+	}
 	return out s
 }
 
@@ -1444,7 +1520,11 @@ function rest(s,   out, m, i, v, e) {
 # seldom has any, and each look costs)
 function named(s) {
 	if (s ~ /lookup host|hostname |service '|ES: |WakeOnAccess|bring up|for host '|HostName|upnp_map|for profile|nfs: server|nvalid user|SubtitleSpeechSync|nfs share|NFS|Unable to open file ?:|Failed to (open|create|remove) '|Failed to (close|pwrite)\(|overwriting enabled/) s = said(s)
-	if (index(s, ":") && s ~ /title|label|query|search|plot|overview/) s = titles(s)
+	if (index(s, ":") && s ~ /title|label|query|search|plot|overview|[Nn]ame|location|city|street|[Cc]ode|phone|birth/) {
+		s = titles(s)
+		if (index(s, "{")) s = account(s)
+	}
+	if (index(s, "//") || index(s, "\\\\")) s = netpath(s)
 	if (index(s, "cifs") || index(s, "CIFS") || index(s, "smb3") || index(s, " nfs")) s = netmount(s)
 	if (index(s, "by-id") || index(s, "by\\x2did")) s = byid(s)
 	return rest(s)
@@ -1452,7 +1532,7 @@ function named(s) {
 function ids(s,   some) {
 	# (Hades: whether the line has something for the rules of names (named()), or for those of UUIDs, volumes and serial
 	# numbers below: one look for all, where each of them had its own)
-	some = s ~ /lookup host|hostname |service '|ES: |WakeOnAccess|bring up|for host '|HostName|upnp_map|for profile|nfs|NFS|nvalid user|SubtitleSpeechSync|Unable to open file|Failed to (open|create|remove|close|pwrite)|overwriting enabled|title|label|query|search|plot|overview|cifs|CIFS|smb3|by-id|x2did|\/iwd\/|[nlw]x[0-9a-f]{12}|magnet:|curl |wget |([Uu][Ss][Ee][Rr]|[Nn]ick|[Aa]ccount|[Cc]ustomer)[_ -]?([Nn][Aa][Mm][Ee]|[Ii][Dd])|l(at|on|ng)["'\\ ]*[=:]|itude|[Uu][Uu][Ii][Dd][=\/]| (vfat|exfat|ntfs3?|fuseblk) |[Ss][Ee][Rr][Ii][Aa][Ll]|PDI/
+	some = s ~ /lookup host|hostname |service '|ES: |WakeOnAccess|bring up|for host '|HostName|upnp_map|for profile|nfs|NFS|nvalid user|SubtitleSpeechSync|Unable to open file|Failed to (open|create|remove|close|pwrite)|overwriting enabled|title|label|query|search|plot|overview|[Nn]ame\\?["']|"id|'id|"slug|'slug|location|"city|'city|street|(postal|zip)_?[Cc]ode|phone|birth|[Uu]ser=|USER=|ogin=|logname=|(^|[ \t"'=(,])(\/\/|\\\\)[A-Za-z0-9]|cifs|CIFS|smb3|by-id|x2did|\/iwd\/|[nlw]x[0-9a-f]{12}|magnet:|curl |wget |([Uu][Ss][Ee][Rr]|[Nn]ick|[Aa]ccount|[Cc]ustomer)[_ -]?([Nn][Aa][Mm][Ee]|[Ii][Dd])|l(at|on|ng)["'\\ ]*[=:]|itude|[Uu][Uu][Ii][Dd][=\/]| (vfat|exfat|ntfs3?|fuseblk) |[Ss][Ee][Rr][Ii][Aa][Ll]|PDI/
 	# (the names first: a name may hold what another rule takes, a part of it then)
 	if (NBC) s = btnames(s)
 	NETSTAT = s ~ /^(tcp|udp|raw|udpl)6? +[0-9]+ +[0-9]+ /

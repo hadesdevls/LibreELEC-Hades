@@ -166,8 +166,9 @@ PRIVACY
       the server stays), the names of films, songs and searches (only the extension stays, as in
       [redacted].mkv), e-mail addresses, and what looks like a token, a key or a password are removed.
     - So are the title of a film or a search that an add-on writes with its data, the user of an
-      account, a profile of the media centre, the computers and shares of your network that a line names
-      with no address, and a place on the map.
+      account with what the service knows of them (their name, where they live), a profile of the media
+      centre, the computers and shares of your network that a line names with no address, and a place on
+      the map.
     - From the other files (what the system says of itself, such as the kernel's command line in
       results.txt and the kernel log), the value of an option named as a password, a passphrase, a
       token, a secret or a key of a network or a service, and the password in an address, are removed.
@@ -183,7 +184,7 @@ PRIVACY
     - your time zone.
   And a name of a Bluetooth device that is short or one plain word, such as "TV", "K" or "Keyboard",
   stays where it stands as an ordinary word: it becomes a marker only where a line names an input device
-  by it.
+  by it. So does the name of a profile of the media centre: only where a line says "profile".
 
   Nothing is sent anywhere: the files stay on this drive.
 

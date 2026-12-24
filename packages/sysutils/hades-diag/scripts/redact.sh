@@ -6,8 +6,8 @@
 #   redact.sh                  a log, from standard input to standard output: the identifiers of the
 #                              machine, its network and its people (redact-ids.awk: addresses, serial
 #                              numbers, UUIDs, SSH keys, network names, the name of this system, the names
-#                              of Bluetooth devices), then the credentials and the paths of addresses
-#                              (redact.sed)
+#                              of Bluetooth devices and of the profiles of Kodi), then the credentials and the
+#                              paths of addresses (redact.sed)
 #   redact.sh ids              what the system says of itself (the kernel log, the network, the outputs and
 #                              their properties): the identifiers only. redact.sed would take an EDID or a
 #                              key ID printed in hex for a token, and a line of them for a blob
@@ -41,6 +41,7 @@
 # (<adapter>/cache/<device>; the 64 files of it written last). Where they cannot be read, the rest of the filter
 # works as it does without them: BlueZ connects a paired device from that same file, and the kernel, logind and
 # Kodi name only the input devices that are connected.
+# The names of the profiles of Kodi are those of its list of them, profiles.xml ("Master user" is Kodi's own).
 # A marker is the same for the same value on this system: the secret it is made with is kept in
 # /storage/.cache/hades-diag/key, made at the first use, readable by root only, and never copied into the
 # diagnostics. Where it cannot be kept (no storage), a secret of this run only is used, so that the markers
@@ -63,15 +64,23 @@ key=$K
 [ -s "$key" ] || { key=$W/key; secret > "$key"; }
 host=${HADES_REDACT_HOST-$(cat /proc/sys/kernel/hostname 2>/dev/null)}
 BTS=${HADES_REDACT_BT:-/storage/.cache/bluetooth}
-# The names of the Bluetooth devices, one a line, into $W/names (readable by root only, and gone with $W). The
+PRF=${HADES_REDACT_PROFILES:-/storage/.kodi/userdata/profiles.xml}
+# The names of the profiles of Kodi, each after a byte 001, and those of the Bluetooth devices, one a line, into $W/names
+# (readable by root only, and gone with $W). The
 # files of BlueZ are named by their addresses: no space in them. They are read one by one, each after a line of a
 # part of its own, so that one that cannot be read leaves out its names only.
 btnames() {
+  : > "$W/names"
+  [ ! -f "$PRF" ] || awk 'match($0, /<name>[^<]*<\/name>/) {
+    v = substr($0, RSTART + 6, RLENGTH - 13)
+    gsub(/&lt;/, "<", v); gsub(/&gt;/, ">", v); gsub(/&quot;/, "\"", v); gsub(/&apos;/, "\047", v); gsub(/&amp;/, "\\&", v)
+    if (v != "" && v != "Master user" && n++ < 64) printf "\001%s\n", v
+  }' "$PRF" >> "$W/names" 2>/dev/null
   set --
   for f in "$BTS"/*/*/info; do [ -f "$f" ] && set -- "$@" "$f"; done
   for f in $(ls -td "$BTS"/*/cache/* 2>/dev/null | head -n 64); do [ -f "$f" ] && set -- "$@" "$f"; done
   [ $# -gt 0 ] || return 0
-  for f in "$@"; do echo '[hades-file]'; cat "$f" 2>/dev/null; echo; done | awk -v MODE=btlist -f "$L/redact-ids.awk" > "$W/names" 2>/dev/null
+  for f in "$@"; do echo '[hades-file]'; cat "$f" 2>/dev/null; echo; done | awk -v MODE=btlist -f "$L/redact-ids.awk" >> "$W/names" 2>/dev/null
   return 0
 }
 

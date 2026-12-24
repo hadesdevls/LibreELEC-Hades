@@ -386,9 +386,11 @@ stage_diagfilter() {
   before "$P" $SD $PK || { rg_item diagfilter.before FAILED "no hades-diag or pastekodi at $BEFORE"; return 1; }
   L=$RG_W/logs/diagfilter.before.log
   rg_log "$L" bash "$HERE/diag_filter_test.sh" "$SYS" "$P/$SD" "$P/$PK"
-  v=$(rg_fails "$L" 11 '^  FAIL ' '^  FAIL (1a|1b|2a|2b|3b|3c|4a|4b|4d|5a|5b) ')
+  v=$(rg_fails "$L" 12 '^  FAIL ' '^  FAIL (1a|1b|2a|2b|3b|3c|4a|4b|4d|5a|5b|5e) ')
   rg_item diagfilter.before "$(rg_say "$v")" "$(rg_rest "$v") (the filter and pastekodi of $BEFORE)"
-  # the filter without its look for the names of 5, and with one that takes a title for what it is not
+  # the filter without its look for the names of 5, for the profiles that are a plain word, for who an account is of and
+  # for a share with no kind of address, and with one that takes a title, a folder of the system or its own users for
+  # what they are not
   while IFS=@ read -r m old new n ids; do
     rm -rf -- "${P:?}"; cp -r "$T" "$P"
     python3 -I - "$P/$SD/redact-ids.awk" "$old" "$new" <<'PY' || { rg_item "diagfilter.$m" FAILED "its line is not in the filter"; continue; }
@@ -404,7 +406,12 @@ PY
     rg_item "diagfilter.$m" "$(rg_say "$v")" "$(rg_rest "$v")"
   done <<'MUT'
 nonames@	if (some) s = named(s)@	;@2@5a|5b
-emptytitle@		if (v == "" || ismarker(v)) continue@		if (ismarker(v)) continue@1@5c
+noprofiles@	if (NPW && index(s, "rofile"))@	if (0)@2@5a|5b
+noaccount@		if (index(s, "{")) s = account(s)@		;@2@5a|5b
+nonetpath@	if (index(s, "//") || index(s, "\\\\")) s = netpath(s)@	;@2@5a|5b
+emptytitle@		if (v == "" || ismarker(v) || (index(m@		if (ismarker(v) || (index(m@1@5c
+systempath@ || h ~ /^(usr|etc|@ || h ~ /^(@1@5c
+systemuser@([0-9]+|root|nobody|@([0-9]+|nobody|@1@5c
 twice@		if (v ~ /^ *$/ || ismarker(v) || tolower(v) == "localhost") continue@		if (v ~ /^ *$/) continue@1@5d
 MUT
   rg_rm "$RG_W/diagfilter"
