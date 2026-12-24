@@ -135,6 +135,8 @@
 #                fail a check. And the setting of the LibreELEC settings add-on (LibreELEC-settings-9442, with
 #                stand-ins for Kodi: wifi_power_save_settings_test.py) on the add-on of the recipe, and the same with
 #                9442 reversed, which must fail
+#   settingshelp (3.0) the explanation under the list of the settings of LibreELEC is that of the row that is chosen,
+#                whatever moved the list, and no key stops on a heading (settings_help_test.py); and the same without 9969
 #   wakeonlan    (3.0) turning the computer on over the network: wake-on-lan of packages/network/ethtool/scripts, which
 #                the rule of udev runs for each wired adapter, with the busybox of the image and a stand-in for ethtool:
 #                on for every one without a choice, as the rule had it before, and off only for the adapter of the
@@ -385,7 +387,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              screens installerscreens scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan internalwrite
+#                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp wakeonlan internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed
@@ -1412,6 +1414,25 @@ stage_wakeonlan() {
   rg_rm $S/without
 }
 
+# (3.0) the explanation of the row that is chosen in the settings add-on (settings_help_test.py, with stand-ins for Kodi),
+# and the same without 9969
+stage_settingshelp() {
+  local L v S=$RG_W/settingshelp
+  rg_fresh $S/src
+  addon_of_recipe $S/src settings-help || return 1
+  L=$RG_W/logs/settings-help.log
+  rg_log "$L" python3 -IB "$HERE/settings_help_test.py" $S/src
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item settings-help "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9969 $S/without; then
+    L=$RG_W/logs/settings-help.without-9969.log
+    rg_log "$L" python3 -IB "$HERE/settings_help_test.py" $S/without
+    v=$(rg_fails "$L" 12 '^FAIL: ')
+    rg_item settings-help.without-9969 "$(rg_say "$v")" "$(rg_rest "$v")"
+  else rg_item settings-help.without-9969 FAILED "it does not reverse"; fi
+  rg_rm $S/without
+}
+
 # (2.0) the firewall of the settings add-on when its service failed (firewall_settings_test.py, with stand-ins for
 # Kodi), and the same without 9881
 stage_firewallsettings() {
@@ -2309,4 +2330,4 @@ stage_growstorage() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
