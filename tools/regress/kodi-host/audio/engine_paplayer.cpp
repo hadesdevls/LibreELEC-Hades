@@ -51,6 +51,7 @@ public:
     return READ_SUCCESS;
   }
   bool CanInit() override { return true; }
+  float packet[OUTPUT_SAMPLES]{};
   long next = 0;
   int polarity = 1;
   bool alternate{false};
@@ -263,21 +264,29 @@ unsigned int CAudioDecoder::GetChannels()
 {
   return 2;
 }
-unsigned int CAudioDecoder::GetDataSize(bool)
+unsigned int CAudioDecoder::GetDataSize()
 {
   return m_codec ? OUTPUT_SAMPLES : 0;
 }
-void* CAudioDecoder::GetData(unsigned int samples)
+const uint8_t* CAudioDecoder::PeekData(unsigned int samples)
 {
   if (!m_codec || samples > OUTPUT_SAMPLES)
     return nullptr;
   auto* codec = static_cast<TestCodec*>(m_codec);
-  for (unsigned int i = 0; i + 1 < samples; i += 2, ++codec->next)
+  for (unsigned int i = 0; i + 1 < samples; i += 2)
   {
-    m_outputBuffer[i] = static_cast<float>(codec->polarity * (codec->next + 1) / SCALE);
-    m_outputBuffer[i + 1] = 0.5f;
+    const long frame = codec->next + i / 2;
+    codec->packet[i] = static_cast<float>(codec->polarity * (frame + 1) / SCALE);
+    codec->packet[i + 1] = 0.5f;
   }
-  return m_outputBuffer;
+  return reinterpret_cast<const uint8_t*>(codec->packet);
+}
+bool CAudioDecoder::ConsumeData(unsigned int samples)
+{
+  if (!m_codec || samples > OUTPUT_SAMPLES || samples % 2)
+    return false;
+  static_cast<TestCodec*>(m_codec)->next += samples / 2;
+  return true;
 }
 uint8_t* CAudioDecoder::GetRawData(int& size)
 {
