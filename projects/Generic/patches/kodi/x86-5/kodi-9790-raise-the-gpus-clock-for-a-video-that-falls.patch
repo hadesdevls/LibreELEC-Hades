@@ -1,0 +1,1316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:45:49 +0000
+Subject: [PATCH] [Hades][GBM] Raise the GPU's clock for a video that falls
+ behind
+
+A Radeon 780M stayed at 800 of its 2700 MHz while a 3D video of 4K per
+eye at 48 pictures a second lost half of them, and Dolby Vision was drawn
+at its lowest fidelity: the power management follows the sustained work,
+and a video is a burst for each picture.
+
+When it is measured that the pictures do not keep up and that the clock
+is low, the clock is raised for that video: the level "high" where the
+driver has no power profiles, the profile COMPUTE where it has them. What
+comes a few seconds later is compared with what came before. It stays so
+until the video ends only if that is better, and is undone if it is not
+or if more pictures are late: graphics and processor share their power,
+and the decoder may need it. The fidelity of Dolby Vision waits for this
+before it goes down, for as long as a try lasts and no more.
+
+It is for every video, also those that Kodi's own shaders draw. Pictures
+skipped with none waiting to be drawn are the decoder's, and raise
+nothing. A video that keeps up costs no more than before: nothing is
+read or written for it. The guarantees are those that the profile of
+the bridge had: nothing over a choice of somebody else, a record that
+the next start undoes, and nothing more after a write that the driver
+refused. "Raise the clock of the graphics card when a video falls
+behind" (Settings > Player > Videos, on by default) turns it off.
+---
+ .../resources/strings.po                      |  12 +
+ .../resource.language.es_ar/strings.po        |   8 +
+ .../resource.language.es_es/strings.po        |   8 +
+ .../resource.language.es_mx/strings.po        |   8 +
+ system/settings/settings.xml                  |   6 +
+ .../VideoRenderers/RenderManager.cpp          |  16 +-
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/Settings.h                      |   2 +
+ xbmc/windowing/gbm/DVConvertStep.h            |   7 +-
+ xbmc/windowing/gbm/DVStepDown.h               |  30 +-
+ xbmc/windowing/gbm/GPUClockRaise.h            | 267 ++++++++++++++
+ xbmc/windowing/gbm/GPUPowerProfile.h          | 346 ++++++++++++++++--
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  55 ++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  14 +
+ 14 files changed, 727 insertions(+), 53 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/GPUClockRaise.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index c681058ad7cfe94a7a6e9f16f2e009058151d408..747285f089bf522ef2ffb4acf3f647dcde00e718 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -34492,3 +34492,15 @@ msgstr ""
+ msgctxt "#66930"
+ msgid "What few people change: it is there from the beginning where your settings are at the level Advanced or Expert."
+ msgstr ""
++
++#. Hades: label of setting "videoplayer.hadesgpuclock"
++#: system/settings/settings.xml
++msgctxt "#66950"
++msgid "Raise the clock of the graphics card when a video falls behind"
++msgstr ""
++
++#. Hades: help of setting "videoplayer.hadesgpuclock"
++#: system/settings/settings.xml
++msgctxt "#66951"
++msgid "Only for AMD graphics. Some of them, above all those that are part of the processor, stay at a low clock while a demanding video plays, and pictures are lost. When Hades measures that, it raises the clock for that video, checks that it helps, and undoes it if it does not. The clock goes back to what it was when the video ends or is paused. The pictures are the same; the PC uses more power meanwhile. Nothing changes for a video that plays well."
++msgstr ""
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index ae8522ba256ab4bf9be9180585f888e2c7ac5e9b..6d1cbdf918161013dec5f96cf84b1db15fa0f59f 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -7838,3 +7838,11 @@ msgstr "Al apagarse, se enfría durante un rato antes de poder encenderse otra v
+ msgctxt "#66930"
+ msgid "What few people change: it is there from the beginning where your settings are at the level Advanced or Expert."
+ msgstr "Lo que poca gente cambia: está desde el principio si tus ajustes están en el nivel Avanzado o Experto."
++
++msgctxt "#66950"
++msgid "Raise the clock of the graphics card when a video falls behind"
++msgstr "Subir el reloj de la tarjeta gráfica cuando un video se retrasa"
++
++msgctxt "#66951"
++msgid "Only for AMD graphics. Some of them, above all those that are part of the processor, stay at a low clock while a demanding video plays, and pictures are lost. When Hades measures that, it raises the clock for that video, checks that it helps, and undoes it if it does not. The clock goes back to what it was when the video ends or is paused. The pictures are the same; the PC uses more power meanwhile. Nothing changes for a video that plays well."
++msgstr "Solo para gráficas de AMD. Algunas, sobre todo las que forman parte del procesador, se quedan con el reloj bajo mientras se reproduce un video exigente, y se pierden imágenes. Cuando Hades lo mide, sube el reloj para ese video, comprueba que ayuda y lo deshace si no es así. El reloj vuelve a lo que era cuando el video termina o se pone en pausa. Las imágenes son las mismas; mientras tanto, el PC gasta más energía. Nada cambia para un video que se reproduce bien."
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 2fddc2478ca905b93737e2f130791c6545d187b2..4b794777b0745ae546240e59896a2d8e81d27e94 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -2610,3 +2610,11 @@ msgstr "Al apagarse, se enfría durante un rato antes de poder encenderse otra v
+ msgctxt "#66930"
+ msgid "What few people change: it is there from the beginning where your settings are at the level Advanced or Expert."
+ msgstr "Lo que poca gente cambia: está desde el principio si tus ajustes están en el nivel Avanzado o Experto."
++
++msgctxt "#66950"
++msgid "Raise the clock of the graphics card when a video falls behind"
++msgstr "Subir el reloj de la tarjeta gráfica cuando un vídeo se retrasa"
++
++msgctxt "#66951"
++msgid "Only for AMD graphics. Some of them, above all those that are part of the processor, stay at a low clock while a demanding video plays, and pictures are lost. When Hades measures that, it raises the clock for that video, checks that it helps, and undoes it if it does not. The clock goes back to what it was when the video ends or is paused. The pictures are the same; the PC uses more power meanwhile. Nothing changes for a video that plays well."
++msgstr "Solo para gráficas de AMD. Algunas, sobre todo las que forman parte del procesador, se quedan con el reloj bajo mientras se reproduce un vídeo exigente, y se pierden imágenes. Cuando Hades lo mide, sube el reloj para ese vídeo, comprueba que ayuda y lo deshace si no es así. El reloj vuelve a lo que era cuando el vídeo termina o se pone en pausa. Las imágenes son las mismas; mientras tanto, el PC gasta más energía. Nada cambia para un vídeo que se reproduce bien."
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index 3e5c25a90df753382114ed1a00bc34ff424b2cbd..7970930c7477875afa14ceaafabf5de0caa58521 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -3454,3 +3454,11 @@ msgstr "Al apagarse, se enfría durante un rato antes de poder encenderse otra v
+ msgctxt "#66930"
+ msgid "What few people change: it is there from the beginning where your settings are at the level Advanced or Expert."
+ msgstr "Lo que poca gente cambia: está desde el principio si tus ajustes están en el nivel Avanzado o Experto."
++
++msgctxt "#66950"
++msgid "Raise the clock of the graphics card when a video falls behind"
++msgstr "Subir el reloj de la tarjeta gráfica cuando un video se retrasa"
++
++msgctxt "#66951"
++msgid "Only for AMD graphics. Some of them, above all those that are part of the processor, stay at a low clock while a demanding video plays, and pictures are lost. When Hades measures that, it raises the clock for that video, checks that it helps, and undoes it if it does not. The clock goes back to what it was when the video ends or is paused. The pictures are the same; the PC uses more power meanwhile. Nothing changes for a video that plays well."
++msgstr "Solo para gráficas de AMD. Algunas, sobre todo las que forman parte del procesador, se quedan con el reloj bajo mientras se reproduce un video exigente, y se pierden imágenes. Cuando Hades lo mide, sube el reloj para ese video, comprueba que ayuda y lo deshace si no es así. El reloj vuelve a lo que era cuando el video termina o se pone en pausa. Las imágenes son las mismas; mientras tanto, el PC gasta más energía. Nada cambia para un video que se reproduce bien."
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index c6f621cf502138662ed8bdef49a76363f0315815..69f363e201fbeb4d2467b1016533f4340e4a9132 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -441,6 +441,12 @@
+           <default>true</default>
+           <control type="toggle" />
+         </setting>
++        <!-- Hades: only for an AMD GPU, and only for a video that does not keep up (GPUClockRaise.h) -->
++        <setting id="videoplayer.hadesgpuclock" type="boolean" label="66950" help="66951">
++          <level>2</level>
++          <default>true</default>
++          <control type="toggle" />
++        </setting>
+         <setting id="videoplayer.usesuperresolution" type="boolean" label="13417" help="39194">
+           <requirement>HAS_DX</requirement>
+           <dependencies>
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 8701d649c1bd06efca5ab8c31d4048d562279603..9db87c212257f7fb8a84f70bed910bd2e411ee24 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -678,6 +678,13 @@ void CRenderManager::UnInit()
+   m_overlays.UnInit();
+   m_debugRenderer.Dispose();
+ 
++#ifdef HAVE_DVBRIDGE
++  // (Hades: the video ended: what was raised of the clock of the GPU for it goes back)
++  if (auto* const window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
++          CServiceBroker::GetWinSystem()))
++    window->VideoPicturesEnded();
++#endif
++
+   m_captureBlit.reset();
+   m_stereoDepth.Release();
+   m_overlays.SetMeasuredSubtitleDepth(std::nullopt);
+@@ -747,6 +754,7 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+               CServiceBroker::GetWinSystem()))
+       {
+         dvWindow->DVBridgeFlushed();
++        dvWindow->VideoPicturesFlushed();
+         // (Hades: ... and a seek takes what was measured of the display latency until it, where
+         // the picture changes anyway: CMeasuredLatency)
+         dvWindow->VideoLatencyCommit(false);
+@@ -2200,13 +2208,15 @@ void CRenderManager::PrepareNextRender()
+   // Hades: when the player's clock calls for the frame chosen, by the steady clock, for the window
+   // system to tell how long after it the frame was flipped (CPresentLag). Only while the clock runs
+   // at the speed of the video: paused, or fast, there is no such time.
+-  const auto chosen = [&](double pts)
++  const auto chosen = [&](double pts, int skipped)
+   {
+     const double speed = m_dvdClock.GetClockSpeed();
+     if (isPaused || pts == DVD_NOPTS_VALUE || speed < 0.9 || speed > 1.1)
+       return;
+     if (auto* dvWindow = gbmWindow)
+     {
++      // (Hades: how the pictures keep up, for the clock of the GPU: GPUPOWER::CPaceWindow)
++      dvWindow->VideoPictureChosen(skipped, static_cast<int>(m_queued.size()));
+       const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+@@ -2307,7 +2317,7 @@ void CRenderManager::PrepareNextRender()
+     m_queued.pop_front();
+     m_presentpts = m_Queue[idx].pts - m_displayLatency;
+ #ifdef HAVE_DVBRIDGE
+-    chosen(m_Queue[idx].pts);
++    chosen(m_Queue[idx].pts, m_QueueSkip - skippedBefore);
+ #endif
+     SeekFrameChosen(idx);
+     m_presentevent.notifyAll();
+@@ -2327,7 +2337,7 @@ void CRenderManager::PrepareNextRender()
+     m_queued.pop_front();
+     m_presentpts = m_Queue[m_presentsource].pts - m_displayLatency - frametime / 2;
+ #ifdef HAVE_DVBRIDGE
+-    chosen(m_Queue[m_presentsource].pts);
++    chosen(m_Queue[m_presentsource].pts, 0);
+ #endif
+     SeekFrameChosen(m_presentsource);
+     m_presentevent.notifyAll();
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index f60ea384f0d77e7fb7b872eac99727c57b054e37..084c05dc564c3cf4c954973839733160e9d635d6 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -332,6 +332,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeschromaedges",
+     "videoscreen.hadessharpness",
+     "videoplayer.hadesfilmfields",
++    "videoplayer.hadesgpuclock",
+     "videoplayer.hades3dmvc",
+     "videoplayer.hades3dmvcbase",
+     // Player > Discs
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 65cc42e4dd8dce11a4c3bba5a8a168ef875440dd..331397a51a9fb7fb4d4188ba0cd8dbe3f2979f89 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -172,6 +172,8 @@ public:
+       "videoplayer.hadesmeasuredlatency";
+   //! Hades: films in the fields of interlaced video are put back together (FieldCadence.h)
+   static constexpr auto SETTING_VIDEOPLAYER_HADESFILMFIELDS = "videoplayer.hadesfilmfields";
++  //! Hades: the clock of an AMD GPU raised for a video that does not keep up (GPUPOWER::CClockRaise)
++  static constexpr auto SETTING_VIDEOPLAYER_HADESGPUCLOCK = "videoplayer.hadesgpuclock";
+   static constexpr auto SETTING_VIDEOPLAYER_CONVERTDOVI = "videoplayer.convertdovi";
+   static constexpr auto SETTING_VIDEOPLAYER_ALLOWEDHDRFORMATS = "videoplayer.allowedhdrformats";
+   static constexpr auto SETTING_VIDEOPLAYER_DOVIZEROLEVEL5 = "videoplayer.dovizerolevel5";
+diff --git a/xbmc/windowing/gbm/DVConvertStep.h b/xbmc/windowing/gbm/DVConvertStep.h
+index d784d4a473701c5280202593f34b882586e5fcbe..86323372db5d86cda0409e0402c7eec2a2ccb5eb 100644
+--- a/xbmc/windowing/gbm/DVConvertStep.h
++++ b/xbmc/windowing/gbm/DVConvertStep.h
+@@ -109,13 +109,14 @@ public:
+     return CDVStepDown::Chosen(m_forced, m_automatic, s.level);
+   }
+ 
+-  //! The GPU time of a new picture; a window that ends with it decides (the step for the log)
+-  Step Timed(const Frame& frame, double ms, double periodMs)
++  //! The GPU time of a new picture; a window that ends with it decides (the step for the log).
++  //! hold: the clock of the GPU may still be raised (CDVStepDown::Measured())
++  Step Timed(const Frame& frame, double ms, double periodMs, bool hold = false)
+   {
+     if (!Measuring() || !frame.valid)
+       return Step();
+     return m_step.Measured(frame.format, frame.level, ms, periodMs, Pace::WAITING, false, true,
+-                           frame.ladder);
++                           frame.ladder, hold);
+   }
+ 
+   //! The commit of this pass carries a new picture (frame), or none (a picture drawn again, or nothing rebuilt)
+diff --git a/xbmc/windowing/gbm/DVStepDown.h b/xbmc/windowing/gbm/DVStepDown.h
+index 82f464742d1316b81409a7576da472b82ecdba81..1615430c7c64874fe527d736c743677ca7b739e5 100644
+--- a/xbmc/windowing/gbm/DVStepDown.h
++++ b/xbmc/windowing/gbm/DVStepDown.h
+@@ -95,6 +95,12 @@ namespace GBM
+  * keep up after all, it goes down again with that measurement, and the wait doubles. A format of
+  * less work is a format of its own, at level 0 until it is found not to keep up.
+  *
++ * Hades: the clock of the GPU before the fidelity. Where a higher clock may still make the frames
++ * keep up (GPUPOWER::CClockRaise, amdgpu alone), Measured() is told to hold: a format that would go
++ * down stays where it is, and the window says so (Step::held), for the clock to be raised. It goes
++ * down with the next window that is behind once nothing more is to be had from the clock, and after
++ * HOLD_WINDOWS of them whatever is said.
++ *
+  * What is known stays from one video to the next, and Known() and Recall() keep it from one
+  * session to the next for the same GPU, driver and build, as the ways of drawing are kept: the
+  * frames of a format that a GPU cannot draw faithfully in time are drawn at the level found before
+@@ -148,6 +154,8 @@ public:
+     double estimateMs = 0; //!< FITS: what the level above would take now
+     std::array<double, LEVELS> knownMs{}; //!< what each level of the format took (0: not known)
+     unsigned int ladder = 1; //!< the levels that change anything for the format
++    bool behind = false; //!< the frames of the window did not keep up
++    bool held = false; //!< ... and the format would have gone down, but was told to hold
+   };
+ 
+   //! A ladder as the renderer gives it (bit n: level n draws another picture than the level of the
+@@ -273,6 +281,7 @@ public:
+    * \param ladder Hades: the levels that changed anything for it, as the renderer told them once it
+    *        was drawn (dvbridge_render_step_levels()): it counts for that ladder of its format, and
+    *        only at the level of that ladder. 0: the ladder its format's frames came with last
++   * \param hold Hades: a higher clock may still make the frames keep up: the format does not go down
+    * \return when a window ends with it: a change of level of its format, or what it found
+    */
+   Step Measured(uint64_t format,
+@@ -282,7 +291,8 @@ public:
+                 Pace pace,
+                 bool comparing,
+                 bool direct,
+-                unsigned int ladder = 0)
++                unsigned int ladder = 0,
++                bool hold = false)
+   {
+     if (format == 0 || !(ms > 0) || !std::isfinite(ms) || !(periodMs > 0) || !std::isfinite(periodMs))
+       return Step();
+@@ -341,7 +351,7 @@ public:
+     w.over += ms > LOADED_WAITING * periodMs ? 1 : 0;
+     if (++w.count < WINDOW)
+       return Step();
+-    return Decide(f);
++    return Decide(f, hold);
+   }
+ 
+   /*!
+@@ -531,6 +541,8 @@ private:
+   //! when the level it went up to did not keep up, up to about an hour of film
+   static constexpr unsigned int RELEASE_WAIT = 1440;
+   static constexpr unsigned int RELEASE_MAX_WAIT = 64 * RELEASE_WAIT;
++  //! Hades: the windows in a row that a format is held at most (CClockRaise tries for 12 s, twice)
++  static constexpr unsigned int HOLD_WINDOWS = 16;
+   //! the most that Known() writes for a time, in hundredths of a millisecond (a second)
+   static constexpr uint64_t MAX_HUNDREDTHS = 100000;
+ 
+@@ -565,6 +577,7 @@ private:
+     Window window;
+     unsigned int skip = CHANGE_SKIP; //!< its next measured frames that are left out
+     unsigned int behind = 0; //!< windows in a row that were behind, at its level
++    unsigned int held = 0; //!< Hades: ... of those, the ones that it was held for
+     //! no level keeps up, at the refresh period and pace of then: it is at the fastest
+     bool exhausted = false;
+     double exhaustedPeriodMs = 0;
+@@ -715,7 +728,7 @@ private:
+   }
+ 
+   //! A window of the format has ended
+-  Step Decide(Format& f)
++  Step Decide(Format& f, bool hold)
+   {
+     const Window w = f.window;
+     f.window = Window();
+@@ -771,6 +784,7 @@ private:
+         (!SamePeriod(f.exhaustedPeriodMs, w.periodMs) || f.exhaustedPace != w.pace))
+       f.exhausted = false;
+ 
++    step.behind = behind;
+     if (behind)
+     {
+       // Frame ahead can still be had: it comes first. (Frames that keep up the way that waits can
+@@ -780,6 +794,15 @@ private:
+       // One window that is behind could have been slow for another reason
+       if (!beyond && ++f.behind < 2)
+         return step;
++      // Hades: a higher clock first (the next window that is behind is enough, once it is known)
++      if (hold && f.held < HOLD_WINDOWS)
++      {
++        ++f.held;
++        f.behind = 1;
++        step.held = true;
++        return step;
++      }
++      f.held = 0;
+       f.behind = 0;
+       // A level it went up to that does not keep up after all: it waits longer before it goes up
+       // again
+@@ -808,6 +831,7 @@ private:
+     }
+ 
+     f.behind = 0;
++    f.held = 0;
+     if (!known)
+       return step;
+     // it keeps up here
+diff --git a/xbmc/windowing/gbm/GPUClockRaise.h b/xbmc/windowing/gbm/GPUClockRaise.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1349e8c60e6e9c06243df665bccc633ad35f1726
+--- /dev/null
++++ b/xbmc/windowing/gbm/GPUClockRaise.h
+@@ -0,0 +1,267 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <optional>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++namespace GPUPOWER
++{
++
++/*!
++ * \brief How a second or two of a video went, from who measured it
++ */
++struct PaceReport
++{
++  enum class From
++  {
++    BRIDGE, //!< a window of the fidelity step-down (CDVStepDown): GPU times and missed refreshes
++    RENDERER, //!< a second of the render queue (CPaceWindow): pictures skipped while others wait
++  };
++  From from{From::RENDERER};
++  bool behind{false}; //!< the pictures did not keep up
++  bool lowers{false}; //!< BRIDGE: the fidelity would be lowered for it now
++  bool lowered{false}; //!< BRIDGE: the pictures are drawn with the fidelity lowered already
++  double late{0.0}; //!< the part of the pictures that were late or skipped
++  double gpuMs{0.0}; //!< the GPU time of a picture; 0: not known
++};
++
++/*!
++ * \brief A second of the render queue: how many of its pictures were skipped, and whether that was
++ * for the drawing
++ *
++ * A picture is skipped when one after it is due already. That is the drawing being slow (the GPU,
++ * or the upload) only while pictures wait to be drawn: with a slow decoder the queue is empty, and
++ * a higher clock of the GPU would take power from the processor that is short of it.
++ */
++class CPaceWindow
++{
++public:
++  static constexpr double WINDOW_S = 1.0;
++  static constexpr double SETTLE_S = 2.0; //!< left out at the start of a video and after a seek
++  static constexpr double GAP_S = 1.0; //!< nothing chosen for this long: paused, the window begins again
++  static constexpr double BEHIND_PART = 0.1; //!< of the pictures skipped, and ...
++  static constexpr double WAITING = 1.0; //!< ... this many waiting on average after each choice
++
++  //! A new video, a seek, or another speed than that of the video
++  void Restart()
++  {
++    m_settled = -1.0;
++    m_start = -1.0;
++  }
++
++  /*!
++   * \brief A picture was chosen to be drawn
++   * \param now the time in seconds, by a clock that does not go back
++   * \param skipped how many were skipped for it
++   * \param waiting how many wait after it
++   * \return what a second gave, when it ends with this picture
++   */
++  std::optional<PaceReport> Chosen(double now, int skipped, int waiting)
++  {
++    if (m_settled < 0.0 || now - m_last > GAP_S || now < m_last)
++    {
++      m_settled = now + SETTLE_S;
++      m_start = -1.0;
++    }
++    m_last = now;
++    if (now < m_settled)
++      return std::nullopt;
++    if (m_start < 0.0)
++    {
++      m_start = now;
++      m_shown = m_skipped = m_waiting = 0;
++      return std::nullopt;
++    }
++    ++m_shown;
++    m_skipped += std::max(skipped, 0);
++    m_waiting += std::max(waiting, 0);
++    if (now - m_start < WINDOW_S)
++      return std::nullopt;
++    PaceReport report;
++    report.from = PaceReport::From::RENDERER;
++    report.late = static_cast<double>(m_skipped) / (m_shown + m_skipped);
++    report.behind = report.late >= BEHIND_PART && m_waiting >= WAITING * m_shown;
++    m_start = now;
++    m_shown = m_skipped = m_waiting = 0;
++    return report;
++  }
++
++private:
++  double m_settled{-1.0};
++  double m_last{0.0};
++  double m_start{-1.0};
++  int m_shown{0};
++  int m_skipped{0};
++  int m_waiting{0};
++};
++
++/*!
++ * \brief Whether the clock of the GPU is raised for a video that does not keep up, and kept so
++ *
++ * The power management of a GPU raises its clock on sustained work. The work of a video is a burst
++ * for each picture, and a GPU can stay near its lowest clock while its pictures are late: a Radeon
++ * 780M at 800 of its 2700 MHz, with 22 ms of drawing for pictures of 20.9 ms. The same pictures at
++ * a higher clock are better than fewer pictures, or than less faithful ones.
++ *
++ * So, once for each video: when it is measured that the pictures do not keep up (or that the
++ * fidelity was lowered for that before) and that the clock is low, the clock is raised, given
++ * SETTLE_MS, and what comes then is compared with what came before. It stays raised, until the video
++ * ends, only where that is better: the pictures keep up, half of those that were late are not, or a
++ * picture takes clearly less time. Where it is not, or more pictures are late than before (graphics
++ * and processor share the power of an APU, and the decoder may be short of what the GPU took), it is
++ * undone, and that video is left at that. A clock that is not low is not what holds the pictures
++ * back: nothing is done, and nobody waits for it.
++ *
++ * While the clock can still be raised, or is being tried, MayHelp() says so: the fidelity is not
++ * lowered meanwhile. It is never so for long: a try ends at TRY_MS whatever comes.
++ *
++ * This class only decides. Who has it reads the clock and sets and undoes it (CGPUPowerProfile).
++ */
++class CClockRaise
++{
++public:
++  enum class Action
++  {
++    NOTHING,
++    RAISE,
++    KEEP, //!< it helped: raised until the video ends
++    UNDO, //!< it did not
++  };
++
++  static constexpr double LOW_PART = 0.85; //!< a clock under this part of the highest is low
++  static constexpr double SETTLE_MS = 1500.0;
++  static constexpr int JUDGED = 2; //!< the reports that are compared with the one of before
++  static constexpr double TRY_MS = 12000.0;
++  static constexpr int TRIES = 2; //!< of a video, where the first ended without reports to judge by
++  static constexpr int IN_A_ROW = 2; //!< RENDERER: seconds behind before the clock is raised
++  static constexpr double FEWER = 0.5; //!< better: this part of the pictures that were late, or less
++  static constexpr double FASTER = 0.8; //!< better: this part of the GPU time, or less
++  static constexpr double MORE_LATE = 0.05; //!< worse: this much more of the pictures late
++
++  //! A new video
++  void Restart() { *this = CClockRaise(); }
++
++  //! Whether a clock is known to be low
++  static bool Low(std::optional<unsigned int> mhz, std::optional<unsigned int> highest)
++  {
++    return mhz && highest && *highest > 0 && *mhz < LOW_PART * *highest;
++  }
++
++  /*!
++   * \brief The clock as last read, between two reports
++   * \param mhz the average of the last readings; none: not known
++   * \param highest that the GPU can have; none: not known
++   */
++  void Clock(std::optional<unsigned int> mhz, std::optional<unsigned int> highest)
++  {
++    m_low = Low(mhz, highest);
++  }
++
++  //! Whether the clock, raised, may make the pictures keep up: not known yet, or being found out
++  bool MayHelp() const { return m_state == State::TRYING || (m_state == State::WATCHING && m_low); }
++  //! Whether it helped in this video: raised again after a pause, without trying again
++  bool Kept() const { return m_state == State::KEPT; }
++  bool Trying() const { return m_state == State::TRYING; }
++
++  //! What was measured of the video, at a time in milliseconds
++  Action Report(const PaceReport& report, double now)
++  {
++    if (m_state == State::WATCHING)
++    {
++      const bool bridge = report.from == PaceReport::From::BRIDGE;
++      if (!bridge)
++        m_behind = report.behind ? m_behind + 1 : 0;
++      const bool wanted = bridge ? report.lowers || report.lowered : m_behind >= IN_A_ROW;
++      if (!wanted || !m_low)
++        return Action::NOTHING;
++      m_state = State::TRYING;
++      m_before = report;
++      m_since = now;
++      m_count = -1;
++      m_after = PaceReport();
++      ++m_tries;
++      return Action::RAISE;
++    }
++    if (m_state != State::TRYING || report.from != m_before.from || now - m_since < SETTLE_MS)
++      return Action::NOTHING;
++    // (the first report after that has pictures of before in it)
++    if (++m_count == 0)
++      return Action::NOTHING;
++    m_after.behind = m_after.behind || report.behind;
++    m_after.late += report.late / JUDGED;
++    m_after.gpuMs += report.gpuMs / JUDGED;
++    if (m_count < JUDGED)
++      return Action::NOTHING;
++    const bool worse = m_after.late > m_before.late + MORE_LATE;
++    const bool better = (m_before.behind && !m_after.behind) ||
++                        (m_before.behind && m_after.late <= FEWER * m_before.late) ||
++                        (m_before.gpuMs > 0.0 && m_after.gpuMs > 0.0 &&
++                         m_after.gpuMs <= FASTER * m_before.gpuMs);
++    m_state = better && !worse ? State::KEPT : State::GIVEN_UP;
++    return m_state == State::KEPT ? Action::KEEP : Action::UNDO;
++  }
++
++  //! Time goes by without a report: a try that nothing came to judge ends
++  Action Tick(double now)
++  {
++    if (m_state != State::TRYING || now - m_since < TRY_MS)
++      return Action::NOTHING;
++    m_state = m_tries < TRIES ? State::WATCHING : State::GIVEN_UP;
++    m_behind = 0;
++    return Action::UNDO;
++  }
++
++  //! The clock could not be raised (the driver, or someone else's choice)
++  void Refused() { m_state = State::GIVEN_UP; }
++
++  //! The pictures stopped (paused) while it was tried: it is found out when they go on
++  void Stopped()
++  {
++    if (m_state == State::TRYING)
++    {
++      m_state = State::WATCHING;
++      --m_tries;
++    }
++    m_behind = 0;
++    m_low = false;
++  }
++
++  //! What was measured before the clock was raised, and after (for the log)
++  const PaceReport& Before() const { return m_before; }
++  const PaceReport& After() const { return m_after; }
++
++private:
++  enum class State
++  {
++    WATCHING,
++    TRYING,
++    KEPT,
++    GIVEN_UP,
++  };
++  State m_state{State::WATCHING};
++  bool m_low{false};
++  int m_behind{0}; //!< RENDERER: seconds behind in a row
++  int m_tries{0};
++  int m_count{0}; //!< the reports of the try judged so far
++  double m_since{0.0};
++  PaceReport m_before;
++  PaceReport m_after;
++};
++
++} // namespace GPUPOWER
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/GPUPowerProfile.h b/xbmc/windowing/gbm/GPUPowerProfile.h
+index a1955ea1bbf95643c883b91fbf437d8a4f55798a..142c7f5028e2148d553a5b66a3441d9c3de46ba1 100644
+--- a/xbmc/windowing/gbm/GPUPowerProfile.h
++++ b/xbmc/windowing/gbm/GPUPowerProfile.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "GPUClockRaise.h"
++
+ #include <algorithm>
+ #include <atomic>
+ #include <cctype>
+@@ -19,6 +21,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <deque>
+ #include <functional>
+ #include <map>
+ #include <mutex>
+@@ -74,6 +77,10 @@ namespace GBM
+  *   smu_v13_0_4, yellow_carp, smu_v14_0_0): only an option of advancedsettings.xml, off by
+  *   default, holds the clock at its highest level ("high") while the bridge draws: more power
+  *   used, which is the user's choice (video/dvgpuforcehigh).
++ * - A video that does not keep up while the clock is low, whoever draws it (the bridge or Kodi's own
++ *   shaders): the clock is raised for that video, "high" where there are no profiles and COMPUTE
++ *   where there are, kept only if it is measured to help, and undone if not (CClockRaise; the
++ *   setting videoplayer.hadesgpuclock). A video that keeps up is never touched for it.
+  * - A Kodi that ends without undoing it (a crash, SIGKILL) leaves a record in /run, which the
+  *   next Kodi reads when it starts: what the record says was set is undone there, if it is still
+  *   so. /run is in memory: a restart of the system starts the GPU again as its driver sets it.
+@@ -168,6 +175,42 @@ inline std::string Trim(const std::string& text)
+   return text.substr(first, last - first + 1);
+ }
+ 
++//! The clock of a line of pp_dpm_sclk ("1: 1200Mhz *"), in MHz; none where it is not one
++inline std::optional<unsigned int> SclkOfLine(const std::string& line)
++{
++  const size_t colon = line.find(':');
++  if (colon == std::string::npos)
++    return std::nullopt;
++  size_t i = line.find_first_not_of(' ', colon + 1);
++  if (i == std::string::npos || !std::isdigit(static_cast<unsigned char>(line[i])))
++    return std::nullopt;
++  unsigned long value = 0;
++  while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i])) && value < 100000)
++    value = value * 10 + static_cast<unsigned long>(line[i++] - '0');
++  if (line.compare(i, 3, "Mhz") != 0 && line.compare(i, 3, "MHz") != 0)
++    return std::nullopt;
++  if (value == 0 || value >= 100000)
++    return std::nullopt;
++  return static_cast<unsigned int>(value);
++}
++
++//! The highest clock that pp_dpm_sclk lists, in MHz: what the GPU can have
++inline std::optional<unsigned int> HighestSclk(const std::string& text)
++{
++  std::optional<unsigned int> highest;
++  size_t at = 0;
++  while (at < text.size())
++  {
++    size_t end = text.find('\n', at);
++    if (end == std::string::npos)
++      end = text.size();
++    if (const auto mhz = SclkOfLine(text.substr(at, end - at)); mhz && mhz > highest)
++      highest = mhz;
++    at = end + 1;
++  }
++  return highest;
++}
++
+ /*!
+  * \brief The clock of the level marked '*' in pp_dpm_sclk ("1: 1200Mhz *", "S: 25Mhz *"), in MHz
+  */
+@@ -183,20 +226,8 @@ inline std::optional<unsigned int> MarkedSclk(const std::string& text)
+     at = end + 1;
+     if (line.empty() || line.back() != '*')
+       continue;
+-    const size_t colon = line.find(':');
+-    if (colon == std::string::npos)
+-      continue;
+-    size_t i = line.find_first_not_of(' ', colon + 1);
+-    if (i == std::string::npos || !std::isdigit(static_cast<unsigned char>(line[i])))
+-      continue;
+-    unsigned long value = 0;
+-    while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i])) && value < 100000)
+-      value = value * 10 + static_cast<unsigned long>(line[i++] - '0');
+-    if (line.compare(i, 3, "Mhz") != 0 && line.compare(i, 3, "MHz") != 0)
+-      continue;
+-    if (value == 0 || value >= 100000)
+-      continue;
+-    return static_cast<unsigned int>(value);
++    if (const auto mhz = SclkOfLine(line))
++      return mhz;
+   }
+   return std::nullopt;
+ }
+@@ -360,6 +391,9 @@ struct Wanted
+ {
+   bool profile{true}; //!< COMPUTE where the driver has profiles (video/dvgpuprofile)
+   bool forceHigh{false}; //!< "high" where it has none (video/dvgpuforcehigh)
++  //! either of them for a video that does not keep up while the clock is low, if it helps
++  //! (videoplayer.hadesgpuclock)
++  bool raise{false};
+ };
+ 
+ //! What was set, to be undone
+@@ -462,12 +496,53 @@ public:
+       BeginHigh(level, lines);
+     else
+       Once(lines, "no-profiles",
+-           "this GPU's driver has no power profiles (no pp_power_profile_mode): its clock is left "
+-           "as the driver sets it; <video><dvgpuforcehigh>true</dvgpuforcehigh></video> holds it "
++           std::string("this GPU's driver has no power profiles (no pp_power_profile_mode): its "
++                       "clock is left as the driver sets it") +
++               (wanted.raise ? ", and raised only for a video that does not keep up "
++                               "(videoplayer.hadesgpuclock)"
++                             : "") +
++               "; <video><dvgpuforcehigh>true</dvgpuforcehigh></video> holds it "
+            "at its highest level while the bridge draws (more power used)");
+     return lines;
+   }
+ 
++  /*!
++   * \brief Whether Raise() may set something: nothing is set, nobody else chose a performance level,
++   * and there is a profile to set or none at all
++   */
++  bool CanRaise(const Wanted& wanted) const
++  {
++    if (!Opened() || m_disabled || m_set != Kind::NONE || !wanted.raise ||
++        (m_files.exists(Path(PROFILE)) && !wanted.profile))
++      return false;
++    const auto level = m_files.read(Path(LEVEL));
++    return level && Trim(*level) == "auto";
++  }
++
++  /*!
++   * \brief A video does not keep up while the clock is low: COMPUTE where the driver has profiles,
++   * "high" where it has none
++   * \param why what was measured, for the log
++   */
++  std::vector<Line> Raise(const Wanted& wanted, const std::string& why)
++  {
++    std::vector<Line> lines;
++    if (!CanRaise(wanted))
++      return lines;
++    if (m_files.exists(Path(PROFILE)))
++      BeginProfile("auto", lines, why);
++    else
++      BeginHigh("auto", lines, why);
++    return lines;
++  }
++
++  //! The highest clock that the driver lists, in MHz
++  std::optional<unsigned int> HighestClock() const
++  {
++    const auto text = Opened() ? m_files.read(Path("pp_dpm_sclk")) : std::nullopt;
++    return text ? HighestSclk(*text) : std::nullopt;
++  }
++
+   //! The session ends: what was set is undone, if it is still so
+   std::vector<Line> End()
+   {
+@@ -606,7 +681,7 @@ private:
+     return found != profiles.listed.end() ? found->second : std::to_string(index);
+   }
+ 
+-  void BeginProfile(const std::string& level, std::vector<Line>& lines)
++  void BeginProfile(const std::string& level, std::vector<Line>& lines, const std::string& why = "")
+   {
+     if (level != "auto")
+     {
+@@ -674,8 +749,10 @@ private:
+       m_set = Kind::SWSMU;
+       m_previous = active;
+       m_since = std::chrono::steady_clock::now();
+-      lines.push_back({false, "DVBridge: GPU power profile COMPUTE on " + m_name +
+-                                  " while the bridge draws (it was " + ProfileText(profiles, active) +
++      lines.push_back({false, (why.empty() ? "DVBridge: " : "GPU clock: " + why + ": ") +
++                                  "GPU power profile COMPUTE on " + m_name + " while " +
++                                  (why.empty() ? "the bridge draws" : "this video plays, if it helps") +
++                                  " (it was " + ProfileText(profiles, active) +
+                                   ", the performance level auto; swsmu): the same pictures, at a "
+                                   "higher clock (video/dvgpuprofile)"});
+       return;
+@@ -720,14 +797,16 @@ private:
+     m_set = Kind::POWERPLAY;
+     m_previous = active;
+     m_since = std::chrono::steady_clock::now();
+-    lines.push_back({false, "DVBridge: GPU power profile COMPUTE on " + m_name +
+-                                " while the bridge draws (it was " + ProfileText(profiles, active) +
++    lines.push_back({false, (why.empty() ? "DVBridge: " : "GPU clock: " + why + ": ") +
++                                "GPU power profile COMPUTE on " + m_name + " while " +
++                                (why.empty() ? "the bridge draws" : "this video plays, if it helps") +
++                                " (it was " + ProfileText(profiles, active) +
+                                 " at the performance level auto, which this driver, powerplay, "
+                                 "chooses from the work that runs; COMPUTE needs the level manual): "
+                                 "the same pictures, at a higher clock (video/dvgpuprofile)"});
+   }
+ 
+-  void BeginHigh(const std::string& level, std::vector<Line>& lines)
++  void BeginHigh(const std::string& level, std::vector<Line>& lines, const std::string& why = "")
+   {
+     if (level != "auto")
+     {
+@@ -758,6 +837,13 @@ private:
+     }
+     m_set = Kind::HIGH;
+     m_since = std::chrono::steady_clock::now();
++    if (!why.empty())
++    {
++      lines.push_back({false, "GPU clock: " + why + ": GPU performance level high on " + m_name +
++                                  " while this video plays, if it helps (it was auto; the same "
++                                  "pictures, more power used: videoplayer.hadesgpuclock)"});
++      return;
++    }
+     lines.push_back({false, "DVBridge: GPU performance level high on " + m_name +
+                                 " while the bridge draws (it was auto; the clock held at its highest "
+                                 "level, more power used, as advancedsettings.xml asks: "
+@@ -837,6 +923,7 @@ enum class Drawing
+   NATIVE, //!< native Dolby Vision output (its line of every 10 s takes the clock: TakeClockText())
+   CONVERSION, //!< Dolby Vision converted to HDR10 or SDR
+   MAPPING, //!< HDR mapped to SDR by the bridge
++  KODI, //!< a video that Kodi's own shaders draw, and that falls behind (Pace())
+ };
+ 
+ /*!
+@@ -845,7 +932,9 @@ enum class Drawing
+  *
+  * Drawn() with each frame that the bridge draws (not a picture kept on the screen or one that
+  * stands still), VideoEnded() when a video's output by the bridge ends, TakeClockText() from the
+- * line of every 10 s. The thread is made with the first frame (or at once, where a record of an
++ * line of every 10 s. Pace() with what was measured of a video, whoever draws it: one that falls
++ * behind has its clock raised if that helps (CClockRaise), and a session of its own where the bridge
++ * does not draw it. The thread is made with the first frame (or at once, where a record of an
+  * earlier Kodi is to be undone) and ends with this object, after undoing what it set.
+  */
+ class CGPUPowerProfile
+@@ -891,25 +980,63 @@ public:
+     m_last.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                  std::memory_order_relaxed);
+     m_drawing.store(static_cast<int>(what), std::memory_order_relaxed);
+-    if (m_inSession.exchange(true))
++    // (a session that began with a video that Kodi drew is the bridge's from now on)
++    if (m_inSession.exchange(true) && !m_own.load(std::memory_order_relaxed))
+       return;
+-    const Wanted wanted = m_config.wanted ? m_config.wanted() : Wanted{};
++    m_own = false;
++    BeginSession();
++  }
++
++  /*!
++   * \brief What was measured of the video that plays (a second or two of it, from the thread that
++   * draws; never waits, but for a moment)
++   */
++  void Pace(const PaceReport& report)
++  {
++    if (m_other.load(std::memory_order_relaxed))
++      return;
++    const bool falls = report.behind || report.lowers || report.lowered;
++    const bool session = m_inSession.load();
++    // a video that keeps up, with nothing raised for it: nothing at all is done
++    if (!session && !falls)
++      return;
++    // (a session of the bridge lasts as long as it draws)
++    if (m_own.load(std::memory_order_relaxed) || !session)
++    {
++      if (falls || m_raised.load(std::memory_order_relaxed))
++        m_last.store(std::chrono::steady_clock::now().time_since_epoch().count(),
++                     std::memory_order_relaxed);
++    }
+     {
+       std::unique_lock lock(m_lock);
+-      m_begin = true;
+-      m_wantedNext = wanted;
++      if (m_reports.size() < 8)
++        m_reports.push_back(report);
++    }
++    if (!m_inSession.exchange(true))
++    {
++      m_own = true;
++      m_drawing.store(static_cast<int>(Drawing::KODI), std::memory_order_relaxed);
++      BeginSession();
++      return;
+     }
+-    Start(false);
+     m_wake.notify_all();
+   }
+ 
+-  //! The output of a video by the bridge ended: the session too, without waiting for the 3 s
++  //! Whether a higher clock may still make the video keep up (CClockRaise::MayHelp()): its fidelity
++  //! is not lowered meanwhile. Never where nothing can be raised
++  bool MayHelp() const { return m_mayHelp.load(std::memory_order_relaxed); }
++  //! Whether the clock is raised for the video that plays
++  bool Raised() const { return m_raised.load(std::memory_order_relaxed); }
++
++  //! The output of a video ended: the session too, without waiting for the 3 s
+   void VideoEnded()
+   {
+-    if (!m_inSession.load())
+-      return;
+     {
+       std::unique_lock lock(m_lock);
++      m_newVideo = true;
++      m_reports.clear();
++      if (!m_inSession.load())
++        return;
+       m_end = true;
+     }
+     m_wake.notify_all();
+@@ -963,6 +1090,19 @@ private:
+     return text + ", " + clock.set;
+   }
+ 
++  //! What is wanted is asked, and the thread told that a session begins
++  void BeginSession()
++  {
++    const Wanted wanted = m_config.wanted ? m_config.wanted() : Wanted{};
++    {
++      std::unique_lock lock(m_lock);
++      m_begin = true;
++      m_wantedNext = wanted;
++    }
++    Start(false);
++    m_wake.notify_all();
++  }
++
+   void Start(bool restore)
+   {
+     std::unique_lock lock(m_lock);
+@@ -1004,11 +1144,86 @@ private:
+     }
+   }
+ 
++  static std::string Percent(double part)
++  {
++    return std::to_string(static_cast<int>(part * 100.0 + 0.5)) + " %";
++  }
++
++  //! What a report says, for the log: "37 % of the pictures late, 22.3 ms of GPU time each"
++  static std::string PaceText(const PaceReport& report)
++  {
++    std::string text = Percent(report.late) + " of the pictures " +
++                       (report.from == PaceReport::From::RENDERER ? "skipped" : "late");
++    if (report.gpuMs > 0.0)
++    {
++      char ms[48];
++      std::snprintf(ms, sizeof(ms), ", %.1f ms of GPU time each", report.gpuMs);
++      text += ms;
++    }
++    return text;
++  }
++
++  //! The average of the last readings of the clock
++  std::optional<unsigned int> RecentClock() const
++  {
++    if (m_recent.empty())
++      return std::nullopt;
++    unsigned long long sum = 0;
++    for (const unsigned int mhz : m_recent)
++      sum += mhz;
++    return static_cast<unsigned int>(sum / m_recent.size());
++  }
++
++  //! The clock is raised for a video that falls behind, kept, or undone (the thread of this object)
++  void Act(CClockRaise::Action action, const Wanted& wanted, std::optional<unsigned int> highest)
++  {
++    using Action = CClockRaise::Action;
++    const auto mhz = RecentClock();
++    const auto clock = [](std::optional<unsigned int> value)
++    { return value ? std::to_string(*value) + " MHz" : std::string("a clock not known"); };
++    switch (action)
++    {
++      case Action::NOTHING:
++        return;
++      case Action::RAISE:
++        m_clockBefore = mhz;
++        Log(m_controller.Raise(wanted, "this video does not keep up (" + PaceText(m_raise.Before()) +
++                                           ") with the clock of the GPU at " + clock(mhz) + " of " +
++                                           clock(highest)));
++        if (m_controller.Set() == Kind::NONE)
++          m_raise.Refused();
++        // (what is read from now on is the clock that was raised)
++        m_recent.clear();
++        break;
++      case Action::KEEP:
++      case Action::UNDO:
++        if (m_config.log)
++          m_config.log(false, std::string("GPU clock: raised, it ") +
++                                  (action == Action::KEEP ? "helps" : "does not help") + " this video: " +
++                                  PaceText(m_raise.Before()) + " at " + clock(m_clockBefore) + ", " +
++                                  PaceText(m_raise.After()) + " at " + clock(mhz) +
++                                  (action == Action::KEEP ? ": it stays so until the video ends"
++                                                          : ": it goes back to what it was"));
++        if (action == Action::UNDO)
++        {
++          Log(m_controller.End());
++          m_recent.clear();
++        }
++        break;
++    }
++    m_raised = m_controller.Set() != Kind::NONE && (m_raise.Trying() || m_raise.Kept());
++    std::unique_lock lock(m_clockLock);
++    m_clock.set = SetText();
++  }
++
+   void Run()
+   {
+     pthread_setname_np(pthread_self(), "GPUPower");
+     bool opened = false;
+     bool session = false;
++    bool canRaise = false;
++    Wanted wantedNow;
++    std::optional<unsigned int> highest;
+     auto lastSample = std::chrono::steady_clock::time_point{};
+     auto windowStart = std::chrono::steady_clock::time_point{};
+     for (;;)
+@@ -1017,10 +1232,13 @@ private:
+       bool begin;
+       bool end;
+       bool restore;
++      bool newVideo;
+       Wanted wanted;
++      std::vector<PaceReport> reports;
+       {
+         std::unique_lock lock(m_lock);
+-        const auto due = [this] { return m_stop || m_begin || m_end || m_restore; };
++        const auto due = [this]
++        { return m_stop || m_begin || m_end || m_restore || !m_reports.empty(); };
+         if (session)
+           m_wake.wait_for(lock, m_config.sample, due);
+         else
+@@ -1029,8 +1247,12 @@ private:
+         begin = std::exchange(m_begin, false);
+         end = std::exchange(m_end, false);
+         restore = std::exchange(m_restore, false);
++        newVideo = std::exchange(m_newVideo, false);
+         wanted = m_wantedNext;
++        reports.swap(m_reports);
+       }
++      if (newVideo)
++        m_raise.Restart();
+       if (restore)
+         Log(m_controller.RestoreRecord());
+       const auto now = std::chrono::steady_clock::now();
+@@ -1056,11 +1278,31 @@ private:
+         end = false;
+         windowStart = now;
+         lastSample = {};
+-        Log(m_controller.Begin(wanted));
++        m_recent.clear();
++        wantedNow = wanted;
++        // (a video that Kodi draws has nothing set for it until it is found to need it)
++        if (!m_own)
++          Log(m_controller.Begin(wanted));
++        highest = wanted.raise ? m_controller.HighestClock() : std::nullopt;
++        canRaise = m_controller.CanRaise(wanted) && highest;
++        // it helped this video before it was paused
++        if (canRaise && m_raise.Kept())
++          Log(m_controller.Raise(wanted, "this video goes on, and a higher clock helped it"));
++        m_raised = m_raise.Kept() && m_controller.Set() != Kind::NONE;
+         std::unique_lock lock(m_clockLock);
+         m_clock.Reset();
+         m_clock.set = SetText();
+       }
++      else if (begin && session && !stop)
++      {
++        // the bridge draws from now on in a session that began without it
++        if (m_controller.Set() == Kind::NONE)
++          Log(m_controller.Begin(wanted));
++        wantedNow = wanted;
++        canRaise = canRaise && (m_raise.Trying() || m_controller.CanRaise(wanted));
++        std::unique_lock lock(m_clockLock);
++        m_clock.set = SetText();
++      }
+       if (!session)
+       {
+         if (stop)
+@@ -1072,6 +1314,11 @@ private:
+         lastSample = now;
+         std::string how;
+         const auto mhz = m_controller.ReadClock(how);
++        if (mhz)
++          m_recent.push_back(*mhz);
++        if (m_recent.size() > 3)
++          m_recent.pop_front();
++        m_raise.Clock(RecentClock(), canRaise ? highest : std::nullopt);
+         std::unique_lock lock(m_clockLock);
+         m_clock.how = how;
+         if (mhz)
+@@ -1084,6 +1331,15 @@ private:
+         else
+           m_clock.unread++;
+       }
++      // Hades: what was measured of the video since, and whether its clock is raised for it
++      const double nowMs = std::chrono::duration<double, std::milli>(now.time_since_epoch()).count();
++      if (!stop && !end && canRaise)
++      {
++        for (const PaceReport& report : reports)
++          Act(m_raise.Report(report, nowMs), wantedNow, highest);
++        Act(m_raise.Tick(nowMs), wantedNow, highest);
++      }
++      m_mayHelp = !stop && !end && canRaise && m_raise.MayHelp();
+       const auto last = std::chrono::steady_clock::time_point(
+           std::chrono::steady_clock::duration(m_last.load(std::memory_order_relaxed)));
+       // Native output has a line of its own every 10 s, which takes the clock (TakeClockText(),
+@@ -1092,6 +1348,7 @@ private:
+       const bool native = drawing == static_cast<int>(Drawing::NATIVE);
+       const char* what = drawing == static_cast<int>(Drawing::CONVERSION) ? "Dolby Vision converted"
+                                                                          : "HDR mapped to SDR";
++      const bool kodi = drawing == static_cast<int>(Drawing::KODI);
+       if (stop || end || now - last >= m_config.linger)
+       {
+         std::string clock;
+@@ -1102,9 +1359,14 @@ private:
+           m_clock.Reset();
+         }
+         if (!clock.empty() && m_config.log)
+-          m_config.log(false, std::string("DVBridge: the last pictures drawn by the bridge (") +
+-                                  what + "): " + clock);
++          m_config.log(false, kodi ? "GPU clock: the last pictures of a video that fell behind: " + clock
++                                   : std::string("DVBridge: the last pictures drawn by the bridge (") +
++                                         what + "): " + clock);
+         Log(m_controller.End());
++        m_raise.Stopped();
++        m_raised = false;
++        m_mayHelp = false;
++        canRaise = false;
+         session = false;
+         m_inSession = false;
+         if (stop)
+@@ -1122,8 +1384,9 @@ private:
+           m_clock.Reset();
+         }
+         if (!clock.empty() && m_config.log)
+-          m_config.log(false, std::string("DVBridge: last 10 s of pictures drawn by the bridge (") +
+-                                  what + "): " + clock);
++          m_config.log(false, kodi ? "GPU clock: last 10 s of a video that fell behind: " + clock
++                                   : std::string("DVBridge: last 10 s of pictures drawn by the bridge (") +
++                                         what + "): " + clock);
+       }
+     }
+   }
+@@ -1139,13 +1402,22 @@ private:
+   bool m_begin{false};
+   bool m_end{false};
+   bool m_restore{false};
++  bool m_newVideo{false}; //!< another video from now on: what was found of the clock is of the one before
++  std::vector<PaceReport> m_reports; //!< what was measured since the thread last looked
+   Wanted m_wantedNext;
+   std::atomic<bool> m_inSession{false};
+   std::atomic<bool> m_other{false}; //!< not amdgpu, or no thread: nothing to do
++  std::atomic<bool> m_own{false}; //!< the session is of a video that Kodi draws, not the bridge
++  std::atomic<bool> m_mayHelp{false};
++  std::atomic<bool> m_raised{false};
+   std::atomic<std::chrono::steady_clock::rep> m_last{0};
+   std::atomic<int> m_drawing{0};
+   std::mutex m_clockLock;
+   Clock m_clock;
++  // of the thread alone
++  CClockRaise m_raise;
++  std::deque<unsigned int> m_recent; //!< the last readings of the clock, in MHz
++  std::optional<unsigned int> m_clockBefore; //!< the clock when it was raised
+ };
+ } // namespace GPUPOWER
+ } // namespace GBM
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 3e3effac90f8904417abcc5ecee77efd60ca1061..427ec4f7862770c57b112f0bd2ea0dc830bbb446 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -435,6 +435,9 @@ bool CWinSystemGbmGLESContext::InitWindowSystem()
+       {
+         wanted.profile = component->GetAdvancedSettings()->m_videoDVGpuProfile;
+         wanted.forceHigh = component->GetAdvancedSettings()->m_videoDVGpuForceHigh;
++        const auto settings = component->GetSettings();
++        wanted.raise = settings && settings->GetSetting(CSettings::SETTING_VIDEOPLAYER_HADESGPUCLOCK) &&
++                       settings->GetBool(CSettings::SETTING_VIDEOPLAYER_HADESGPUCLOCK);
+       }
+       return wanted;
+     };
+@@ -15863,9 +15866,11 @@ void CWinSystemGbmGLESContext::ConvTimerCollect()
+     m_glGetQueryObjectui64vEXT(timer.end, GL_QUERY_RESULT_EXT, &finish);
+     if (finish <= start)
+       continue;
+-    ConvStepReport(
+-        m_convStep.Timed(timer.frame, static_cast<double>(finish - start) / 1e6, periodMs),
+-        timer.frame.format);
++    // (Hades: a higher clock of the GPU first, where it may help: GPUPOWER::CClockRaise)
++    const auto step = m_convStep.Timed(timer.frame, static_cast<double>(finish - start) / 1e6,
++                                       periodMs, m_gpuPower && m_gpuPower->MayHelp());
++    GpuPowerPace(step);
++    ConvStepReport(step, timer.frame.format);
+   }
+ }
+ 
+@@ -16397,10 +16402,14 @@ void CWinSystemGbmGLESContext::DVGpuTimerCollect()
+       m_dvPath.Now()[timer.layered].Interrupted();
+     // Hades: the fidelity step-down level of its format, where Kodi chooses it
+     if (m_dvStepForced < 0 && m_dvStepAuto)
+-      DVStepReport(m_dvStep.Now()[timer.layered].Measured(timer.load, timer.step, ms, periodMs,
+-                                                          DVStepPace(), comparing, timer.direct,
+-                                                          timer.ladder),
+-                   timer.layered, timer.load);
++    {
++      // (Hades: a higher clock of the GPU first, where it may help: GPUPOWER::CClockRaise)
++      const auto step = m_dvStep.Now()[timer.layered].Measured(
++          timer.load, timer.step, ms, periodMs, DVStepPace(), comparing, timer.direct, timer.ladder,
++          m_gpuPower && m_gpuPower->MayHelp());
++      GpuPowerPace(step);
++      DVStepReport(step, timer.layered, timer.load);
++    }
+   }
+ }
+ 
+@@ -16673,6 +16682,38 @@ const std::string& CWinSystemGbmGLESContext::LatencyMemory()
+   return m_latencyMemory;
+ }
+ 
++void CWinSystemGbmGLESContext::VideoPictureChosen(int skipped, int waiting)
++{
++  if (!m_gpuPower)
++    return;
++  const double now =
++      std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  if (const auto report = m_paceWindow.Chosen(now, skipped, waiting))
++    m_gpuPower->Pace(*report);
++}
++
++void CWinSystemGbmGLESContext::VideoPicturesEnded()
++{
++  m_paceWindow.Restart();
++  if (m_gpuPower)
++    m_gpuPower->VideoEnded();
++}
++
++void CWinSystemGbmGLESContext::GpuPowerPace(const CDVStepDown::Step& step)
++{
++  // (only a window that ended has something to say)
++  if (!m_gpuPower || step.frames == 0)
++    return;
++  GPUPOWER::PaceReport report;
++  report.from = GPUPOWER::PaceReport::From::BRIDGE;
++  report.behind = step.behind;
++  report.lowers = step.held;
++  report.lowered = step.from > 0;
++  report.late = step.presented ? static_cast<double>(step.lost) / step.presented : 0.0;
++  report.gpuMs = step.averageMs;
++  m_gpuPower->Pace(report);
++}
++
+ double CWinSystemGbmGLESContext::MeasuredLatencyMs(bool clockSync)
+ {
+   const auto way = MeasuredWay();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index b59cdc50340e21b0c4e08a9f1e5ffd34e3ac8373..f64607740f9561e738a89b2eebbc36a296d6f7de 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -60,6 +60,7 @@
+ #include "DVStartSignal.h"
+ #include "DVStepDown.h"
+ #include "cores/VideoPlayer/VideoRenderers/ChromaStepDown.h"
++#include "GPUClockRaise.h"
+ #include "GpuDisjoint.h"
+ #include "DVVerify.h"
+ #include "HDR10Adapt.h"
+@@ -780,6 +781,15 @@ public:
+   //! the clock sync, half a period less (CMeasuredLatency::Later()). Nothing where nothing was
+   //! measured. Told in the log once a video, and when it changes. Main thread.
+   double MeasuredLatencyMs(bool clockSync);
++  /*!
++   * \brief Hades: the render manager chose a picture of a video that plays at its own speed: how
++   * many it skipped for it, and how many wait after it. Where the drawing does not keep up and the
++   * clock of the GPU is low, it is raised for that video if it helps (GPUPOWER::CClockRaise).
++   */
++  void VideoPictureChosen(int skipped, int waiting);
++  //! ... the queue was emptied (a seek), or the video ended
++  void VideoPicturesFlushed() { m_paceWindow.Restart(); }
++  void VideoPicturesEnded();
+   //! The display latency that Kodi takes now, in ms (as CRenderManager::PrepareNextRender())
+   double LagLatencyMs();
+   //! Hades: the render manager configured a stream (newVideo) or flushed for a seek: what was
+@@ -1172,6 +1182,10 @@ private:
+   std::unique_ptr<GPUPOWER::CGPUPowerProfile> m_gpuPower;
+   unsigned int m_gpuPowerSerial{0}; //!< the last converted picture told to it as drawn
+ #ifdef HAVE_DVBRIDGE
++  //! Hades: how the pictures of the video keep up, second by second (VideoPictureChosen())
++  GPUPOWER::CPaceWindow m_paceWindow;
++  //! A window of the fidelity step-down, for the clock of the GPU
++  void GpuPowerPace(const CDVStepDown::Step& step);
+   std::unique_ptr<CDVBridgeGLES> m_dvBridge;
+   //! Hades: HDR10 measured as Dolby Vision (DVMeasurePicture(), DVMeasuredMetadata()): the
+   //! measurement on the GPU and the decisions made of it, the epoch that tells the measurements of
