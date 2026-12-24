@@ -1,0 +1,123 @@
+From 6f85eef91a8655a3df8958a286fb367a52dd8357 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:12:27 +0000
+Subject: [PATCH 9124/9125] bluray: tell and select the subtitles of the
+ secondary video
+
+PSR2 has two streams of subtitles: that of the film, and that of a
+picture-in-picture commentary, shown in its place while bit 30 is set. A
+player was only told of the first.
+
+BD_EVENT_PIP_PG_TEXTST and BD_EVENT_PIP_PG_TEXTST_STREAM, which were
+declared and never sent, are sent when their part of PSR2 changes and with
+the first events of a title. bd_select_stream() takes the second one too,
+BLURAY_PIP_PG_TEXTST_STREAM, for a player that turns a commentary on by
+itself.
+---
+ src/libbluray/bluray.c | 29 ++++++++++++++++++++---------
+ src/libbluray/bluray.h |  3 +++
+ 2 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index c5de749..9d85f19 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -4127,8 +4127,12 @@ static int _select_audio_stream(BLURAY *bd, uint32_t stream_id, int is_checked_u
+     return 1;
+ }
+ 
+-static int _select_pg_textst_stream(BLURAY *bd, uint32_t stream_id, uint32_t enable_flag, int is_checked_uo_mask)
++static int _select_pg_textst_stream(BLURAY *bd, uint32_t stream_type, uint32_t stream_id, uint32_t enable_flag,
++                                    int is_checked_uo_mask)
+ {
++    const int      is_pip      = (stream_type == BLURAY_PIP_PG_TEXTST_STREAM);
++    const int      shift       = is_pip ? 16 : 0;
++    const uint32_t enable_mask = is_pip ? 0x40000000 : 0x80000000;
+     uint32_t psr_initial_value = 0x0;
+     uint32_t psr_update_value = 0x0;
+     uint32_t psr_update_mask = 0x0;
+@@ -4137,7 +4141,7 @@ static int _select_pg_textst_stream(BLURAY *bd, uint32_t stream_id, uint32_t ena
+     psr_initial_value = bd_psr_read(bd->regs, PSR_PG_STREAM);
+ 
+     /* Check PG textST Enable Disable UO */
+-    if (!enable_flag != !(psr_initial_value & 0x80000000)) {
++    if (!enable_flag != !(psr_initial_value & enable_mask)) {
+         const bd_uo_mask_index_e uo_mask_idx = UO_MASK_PG_TEXTST_ENABLE_DISABLE_MASK_INDEX;
+ 
+         if (is_checked_uo_mask && _is_uo_masked(bd, uo_mask_idx)) {
+@@ -4146,22 +4150,23 @@ static int _select_pg_textst_stream(BLURAY *bd, uint32_t stream_id, uint32_t ena
+             _bdj_event(bd, BDJ_EVENT_UO_MASKED, uo_mask_idx);
+         } else {
+             // Enable/Disable PSR value
+-            psr_update_value |= (!!enable_flag) << 31;
+-            psr_update_mask  |= 0x80000000;
++            psr_update_value |= enable_flag ? enable_mask : 0;
++            psr_update_mask  |= enable_mask;
+         }
+     }
+ 
+     /* Check PG textST Stream Number Change UO */
+-    if (stream_id != (psr_initial_value & 0xfff)) {
+-        const bd_uo_mask_index_e uo_mask_idx = UO_MASK_PG_TEXTST_CHANGE_MASK_INDEX;
++    if (stream_id != ((psr_initial_value >> shift) & 0xfff)) {
++        const bd_uo_mask_index_e uo_mask_idx = is_pip ? UO_MASK_PIP_PG_TEXTST_CHANGE_MASK_INDEX
++                                                      : UO_MASK_PG_TEXTST_CHANGE_MASK_INDEX;
+ 
+         if (is_checked_uo_mask && _is_uo_masked(bd, uo_mask_idx)) {
+             BD_DEBUG(DBG_BLURAY | DBG_CRIT, "_select_pg_textst_stream(%" PRIu32 ", %" PRIu32 ") UO %d restricted\n",
+                 stream_id, enable_flag, uo_mask_idx);
+             _bdj_event(bd, BDJ_EVENT_UO_MASKED, uo_mask_idx);
+         } else {
+-            psr_update_value |= stream_id & 0xfff;
+-            psr_update_mask  |= 0xfff;
++            psr_update_value |= (stream_id & 0xfff) << shift;
++            psr_update_mask  |= UINT32_C(0xfff) << shift;
+         }
+     }
+ 
+@@ -4233,7 +4238,8 @@ int bd_select_stream(BLURAY *bd, uint32_t stream_type, uint32_t stream_id, uint3
+             ret = _select_audio_stream(bd, stream_id, is_checked_uo_mask);
+             break;
+         case BLURAY_PG_TEXTST_STREAM:
+-            ret = _select_pg_textst_stream(bd, stream_id, enable_flag, is_checked_uo_mask);
++        case BLURAY_PIP_PG_TEXTST_STREAM:
++            ret = _select_pg_textst_stream(bd, stream_type, stream_id, enable_flag, is_checked_uo_mask);
+             break;
+         case BLURAY_SECONDARY_VIDEO_STREAM:
+         case BLURAY_SECONDARY_AUDIO_STREAM:
+@@ -4439,6 +4445,11 @@ static void _process_psr_change_event(BLURAY *bd, const BD_PSR_EVENT *ev)
+                 _queue_event(bd, BD_EVENT_PG_TEXTST,        !!(ev->new_val & 0x80000000));
+                 _queue_event(bd, BD_EVENT_PG_TEXTST_STREAM,    ev->new_val & 0xfff);
+             }
++            /* those of the secondary video */
++            if ((ev->new_val & 0x4fff0000) != (ev->old_val & 0x4fff0000)) {
++                _queue_event(bd, BD_EVENT_PIP_PG_TEXTST,        !!(ev->new_val & 0x40000000));
++                _queue_event(bd, BD_EVENT_PIP_PG_TEXTST_STREAM,   (ev->new_val >> 16) & 0xfff);
++            }
+ 
+             bd_mutex_lock(&bd->mutex);
+             if (bd->st0.clip) {
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index 90ca857..dc55c2f 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -671,6 +671,8 @@ BD_PUBLIC void bd_seamless_angle_change(BLURAY *bd, unsigned angle);
+  *    - UO_MASK_SECONDARY_VIDEO_CHANGE_MASK_INDEX (BLURAY_SECONDARY_VIDEO_STREAM);
+  *    - UO_MASK_SECONDARY_AUDIO_ENABLE_DISABLE_MASK_INDEX (BLURAY_SECONDARY_AUDIO_STREAM);
+  *    - UO_MASK_SECONDARY_AUDIO_CHANGE_MASK_INDEX (BLURAY_SECONDARY_AUDIO_STREAM);
++ *    - UO_MASK_PG_TEXTST_ENABLE_DISABLE_MASK_INDEX (BLURAY_PIP_PG_TEXTST_STREAM);
++ *    - UO_MASK_PIP_PG_TEXTST_CHANGE_MASK_INDEX (BLURAY_PIP_PG_TEXTST_STREAM);
+  *  or if the requested stream number is out of range. If multiple changes are
+  *  made (e.g. enable and change PG/TextST track), the non-masked UOs are
+  *  applied (but this function might still return 0 if at least one change was
+@@ -688,6 +690,7 @@ BD_PUBLIC int bd_select_stream(BLURAY *bd, uint32_t stream_type, uint32_t stream
+ #define BLURAY_PG_TEXTST_STREAM  1   /**< Select subtitle stream  */
+ #define BLURAY_SECONDARY_VIDEO_STREAM  2   /**< Select secondary video stream (picture-in-picture) */
+ #define BLURAY_SECONDARY_AUDIO_STREAM  3   /**< Select secondary audio stream */
++#define BLURAY_PIP_PG_TEXTST_STREAM    4   /**< Select the subtitles of the secondary video, shown instead of the others */
+ 
+ 
+ /*
+-- 
+2.53.0
+

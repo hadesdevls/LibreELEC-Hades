@@ -13,8 +13,9 @@
 #           jar without the patch that does it (found by its content, not by its number) must fail the test.
 #   pip     PipTest.java, with the natives of pip_natives.c: what an application asks of the picture-in-picture
 #           (which streams, their switches, the size, a part of the picture, how loud) gets to the register PSR14 and
-#           to the player, each without a change of the others (libbluray-9121, -9122). And the other way: the jar
-#           without those patches (found by their content) must fail it.
+#           to the player, each without a change of the others, and what it does with one that has a clock of its own
+#           (libbluray-9121 to -9123). And the other way: the jar without those patches (found by their content) must
+#           fail it.
 # The C side, built for the host with the sanitizers:
 #   imagecache  imagecache_test.c: the cache of an image that the application reads (BLURAY_PLAYER_SETTING_IMAGE_CACHE)
 #           and its read ahead of a clip read in order, udf_fs.c of the tree against udf_fs.c of the tree without the
@@ -180,9 +181,9 @@ stage_pip() {
   else
     rg_item pip FAILED "$(grep -a -m1 -E 'error|^FAIL' "$RG_W/logs/pip.build.log" "$L" 2> /dev/null | cut -c1-180)"
   fi
-  # the other way: without the patches that write the size and the switch, and that tell the player
+  # the other way: without the patches that write the size and the switch, and that tell the player, and those on them
   rg_le_tree "$RG_W/le-list" $P/patches
-  skip=$(grep -l -E 'the size of the secondary video: 0xf|native void setPiPClipN' "$RG_W/le-list/$P/patches"/*.patch |
+  skip=$(grep -l -E 'the size of the secondary video: 0xf|native void setPiPClipN|native void controlPiPN|BLURAY_PIP_PG_TEXTST_STREAM' "$RG_W/le-list/$P/patches"/*.patch |
     xargs -r -n 1 basename | sed 's/[.]/[.]/g' | paste -sd'|')
   rg_rm "$RG_W/le-list"
   if [ -z "$skip" ]; then rg_item pip.without FAILED "no patch of $P is of the picture-in-picture"; return 1; fi

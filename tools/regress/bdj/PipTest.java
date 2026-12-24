@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 LibreELEC Hades
 //
-// Hades, host test of the picture-in-picture of BD-J (libbluray-9121 and -9122): what an application asks of its
+// Hades, host test of the picture-in-picture of BD-J (libbluray-9121 to -9123): what an application asks of its
 // controls gets to the registers of the player and to its events. The natives of org.videolan.Libbluray are those of
 // pip_natives.c, which keeps what they are given; the controls and the handler are the jar's.
 package org.videolan.media.content.playlist;
@@ -16,7 +16,7 @@ import org.videolan.media.content.BDHandler;
 public class PipTest {
     static final java.io.PrintStream OUT =
         new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true);
-    static final int PIP = 14, CLIP = 100, GAIN = 110;
+    static final int PIP = 14, CLIP = 100, GAIN = 110, CONTROL = 120, TIME = 122, TRICK = 123;
     static int checks = 0, failures = 0;
 
     static void is(String what, int got, int wanted) {
@@ -37,6 +37,15 @@ public class PipTest {
         is(what + ": y", Libbluray.readPSR(CLIP + 2), y);
         is(what + ": width", Libbluray.readPSR(CLIP + 3), w);
         is(what + ": height", Libbluray.readPSR(CLIP + 4), h);
+    }
+
+    static void control(String what, int calls, int last) {
+        is(what + ": told so many times", Libbluray.readPSR(CONTROL), calls);
+        is(what, Libbluray.readPSR(CONTROL + 1), last);
+    }
+
+    static void elapsed(String what, javax.media.Time time, int milliseconds) {
+        is(what, time == null ? -1 : (int)(time.getNanoseconds() / 1000000), milliseconds);
     }
 
     static Object bare(Class c) throws Exception {
@@ -103,6 +112,28 @@ public class PipTest {
         is("both muted", Libbluray.readPSR(GAIN + 2), 0xffff);
         handler.setGain(BDHandler.GAIN_PRIMARY, false, 0.0f);
         is("the film at 0", Libbluray.readPSR(GAIN + 2), 0xffff);
+
+        // one with a clock of its own, which the player has: 1 it starts, 2 stops, 3 waits, 4 goes on
+        window.start();
+        control("started", 1, 1);
+        is("started: that it goes on is not asked", window.resume() ? 1 : 0, 0);
+        control("not paused", 1, 1);
+        window.pause();
+        control("paused", 2, 3);
+        is("paused: goes on", window.resume() ? 1 : 0, 1);
+        control("resumed", 3, 4);
+        is("resumed once", window.resume() ? 1 : 0, 0);
+        window.pause();
+        window.stop();
+        control("stopped", 5, 2);
+        is("stopped: nothing goes on", window.resume() ? 1 : 0, 0);
+        Libbluray.writePSR(TIME, 90000 * 3 / 2);
+        elapsed("after a second and a half", window.getElapsedTime(), 1500);
+        Libbluray.writePSR(TIME, -1);
+        elapsed("it does not play", window.getElapsedTime(), 0);
+        is("not at another speed of the film", window.getIsSyncedDuringTrickPlay() ? 1 : 0, 0);
+        Libbluray.writePSR(TRICK, 1);
+        is("at another speed of the film", window.getIsSyncedDuringTrickPlay() ? 1 : 0, 1);
 
         OUT.println("PIP " + checks + " checks, " + failures + " failed");
         if (failures == 0)

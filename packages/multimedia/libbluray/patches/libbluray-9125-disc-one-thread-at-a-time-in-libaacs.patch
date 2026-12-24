@@ -1,0 +1,100 @@
+From 786ad4b6b636600823c54fa2c3596de8708c0249 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:36:01 +0000
+Subject: [PATCH 9125/9125] disc: one thread at a time in libaacs
+
+A player that shows a picture-in-picture commentary that has a file of its
+own reads it beside the film, on another thread, through bd_open_file_dec().
+Both streams have the same handle of libaacs, which keeps in it which of the
+keys of the disc is in use: opening a stream forgets it, and the next unit
+of any stream looks for it again. The film could be decrypted with a wrong
+key in between.
+
+The three calls of libaacs that read or change it take a mutex of the
+decrypter. libbdplus has one of its own for what its streams share.
+---
+ src/libbluray/disc/dec.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/libbluray/disc/dec.c b/src/libbluray/disc/dec.c
+index 5ab59ad..a595711 100644
+--- a/src/libbluray/disc/dec.c
++++ b/src/libbluray/disc/dec.c
+@@ -30,6 +30,7 @@
+ #include "file/file.h"
+ #include "util/logging.h"
+ #include "util/macro.h"
++#include "util/mutex.h"
+ #include "util/strutl.h"
+ 
+ #include <string.h>
+@@ -38,6 +39,7 @@ struct bd_dec {
+     int        use_menus;
+     BD_AACS   *aacs;
+     BD_BDPLUS *bdplus;
++    BD_MUTEX   aacs_mutex;  /* libaacs keeps which key it uses: one thread at a time */
+ };
+ 
+ /*
+@@ -47,6 +49,7 @@ struct bd_dec {
+ typedef struct {
+     BD_FILE_H    *fp;
+     BD_AACS      *aacs;
++    BD_MUTEX     *aacs_mutex;
+     BD_BDPLUS_ST *bdplus;
+ } DEC_STREAM;
+ 
+@@ -66,9 +69,11 @@ static int64_t _stream_read(BD_FILE_H *fp, uint8_t *buf, int64_t size)
+     }
+ 
+     if (st->aacs) {
++        bd_mutex_lock(st->aacs_mutex);
+         if (bdpriv_aacs_decrypt_unit(st->aacs, buf)) {
+             /* failure is detected from TP header */
+         }
++        bd_mutex_unlock(st->aacs_mutex);
+     }
+ 
+     if (st->bdplus) {
+@@ -128,9 +133,12 @@ BD_FILE_H *bdpriv_dec_open_stream(BD_DEC *dec, BD_FILE_H *fp, uint32_t clip_id)
+ 
+     if (dec->aacs) {
+         st->aacs = dec->aacs;
++        st->aacs_mutex = &dec->aacs_mutex;
+         if (!dec->use_menus) {
+             /* There won't be title events --> need to manually reset AACS CPS */
++            bd_mutex_lock(&dec->aacs_mutex);
+             bdpriv_aacs_select_title(dec->aacs, 0xffff);
++            bd_mutex_unlock(&dec->aacs_mutex);
+         }
+     }
+ 
+@@ -301,6 +309,7 @@ BD_DEC *bdpriv_dec_init(struct dec_dev *dev, BD_ENC_INFO *enc_info,
+     if (!dec) {
+         return NULL;
+     }
++    bd_mutex_init(&dec->aacs_mutex);
+ 
+     /* load compatible libraries */
+     _dec_load(dec, enc_info);
+@@ -329,6 +338,7 @@ void bdpriv_dec_close(BD_DEC **pp)
+         BD_DEC *p = *pp;
+         bdpriv_aacs_unload(&p->aacs);
+         bdpriv_bdplus_unload(&p->bdplus);
++        bd_mutex_destroy(&p->aacs_mutex);
+         X_FREE(*pp);
+     }
+ }
+@@ -378,7 +388,9 @@ void bdpriv_dec_start(BD_DEC *dec, uint32_t num_titles)
+ void bdpriv_dec_title(BD_DEC *dec, uint32_t title)
+ {
+     if (dec->aacs) {
++        bd_mutex_lock(&dec->aacs_mutex);
+         bdpriv_aacs_select_title(dec->aacs, title);
++        bd_mutex_unlock(&dec->aacs_mutex);
+     }
+     if (dec->bdplus) {
+         bdpriv_bdplus_event(dec->bdplus, 0x110, title, 0);
+-- 
+2.53.0
+

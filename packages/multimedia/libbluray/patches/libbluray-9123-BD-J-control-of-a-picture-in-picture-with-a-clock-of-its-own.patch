@@ -1,0 +1,397 @@
+From 61ff776c735d7780a7d924e160222f0eeac3a0e7 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:12:27 +0000
+Subject: [PATCH 9123/9125] BD-J: control of a picture-in-picture with a clock
+ of its own
+
+A secondary video of a sub-path of type 6 does not follow the film: a
+BD-J application starts, stops and pauses it, and asks where it is, with
+org.bluray.media.AsynchronousPiPControl. All of that ended in
+Logger.unimplemented(), and getElapsedTime() gave null, which an
+application may use without a look.
+
+What is asked for is an event of the player now, as it is the player that
+has that clock, BD_EVENT_SECONDARY_VIDEO_CONTROL, and the player tells
+where it is with bd_set_secondary_video_time(). Both pass to and from the
+isolated host. An application that asks for the time does not wait for the
+lock of the reader.
+
+PiPControl.getIsSyncedDuringTrickPlay() gives what the metadata of the
+playlist say of the stream that is chosen.
+---
+ .../bdj/java/org/videolan/Libbluray.java      | 22 ++++++++
+ .../content/playlist/PiPControlImpl.java      | 28 ++++++----
+ .../bdj/native/org_videolan_Libbluray.c       | 35 +++++++++++++
+ src/libbluray/bluray.c                        | 51 +++++++++++++++++++
+ src/libbluray/bluray.h                        | 22 +++++++-
+ src/libbluray/bluray_internal.h               |  3 ++
+ src/libbluray/remote/bdr_client.c             |  7 ++-
+ src/libbluray/remote/bdr_client.h             |  1 +
+ src/libbluray/remote/bdr_protocol.h           |  3 +-
+ src/libbluray/remote/bdr_server.c             |  1 +
+ 10 files changed, 161 insertions(+), 12 deletions(-)
+
+diff --git a/src/libbluray/bdj/java/org/videolan/Libbluray.java b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+index 57ccb41..1bbdc08 100644
+--- a/src/libbluray/bdj/java/org/videolan/Libbluray.java
++++ b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+@@ -519,6 +519,25 @@ public class Libbluray {
+             setPiPClipN(nativePointer, clip.x, clip.y, clip.width, clip.height);
+     }
+ 
++    /** What is done with a secondary video that has a clock of its own */
++    public static final int PIP_START  = 1;
++    public static final int PIP_STOP   = 2;
++    public static final int PIP_PAUSE  = 3;
++    public static final int PIP_RESUME = 4;
++
++    public static void controlPiP(int control) {
++        controlPiPN(nativePointer, control);
++    }
++
++    /** @return the time since its beginning, in 1/90000 s, or -1 when it does not play */
++    public static long tellPiPTime() {
++        return tellPiPTimeN(nativePointer);
++    }
++
++    public static boolean isPiPInTrickPlay() {
++        return isPiPInTrickPlayN(nativePointer);
++    }
++
+     /** @param gain BDHandler.GAIN_* @param attenuation in 1/100 dB, 0xffff: mute */
+     public static void setAudioGain(int gain, int attenuation) {
+         setAudioGainN(nativePointer, gain, attenuation);
+@@ -945,6 +964,9 @@ public class Libbluray {
+     private static native void setKeyInterestN(long np, int mask);
+     private static native void setPiPClipN(long np, int x, int y, int width, int height);
+     private static native void setAudioGainN(long np, int gain, int attenuation);
++    private static native void controlPiPN(long np, int control);
++    private static native long tellPiPTimeN(long np);
++    private static native boolean isPiPInTrickPlayN(long np);
+     private static native long tellTimeN(long np);
+     private static native int selectRateN(long np, float rate, int reason);
+     private static native int writeRegN(long np, int is_psr, int num, int value, int psr_value_mask);
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java
+index f69f30c..940bea0 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java
+@@ -88,8 +88,7 @@ public class PiPControlImpl extends VideoControl implements PiPControl, Asynchro
+     }
+ 
+     public boolean getIsSyncedDuringTrickPlay() {
+-        org.videolan.Logger.unimplemented("PiPControlImpl", "getIsSyncedDuringTrickPlay");
+-        return false;
++        return Libbluray.isPiPInTrickPlay();
+     }
+ 
+     protected void onPiPStatusChange(boolean enable) {
+@@ -104,28 +103,39 @@ public class PiPControlImpl extends VideoControl implements PiPControl, Asynchro
+         listeners.remove(listener);
+     }
+ 
++    /* these are of a secondary video that has a clock of its own: the player has it */
++
+     public void start() {
+-        org.videolan.Logger.unimplemented("PiPControlImpl", "start");
++        control(Libbluray.PIP_START);
+     }
+ 
+     public void stop() {
+-        org.videolan.Logger.unimplemented("PiPControlImpl", "stop");
++        control(Libbluray.PIP_STOP);
+     }
+ 
+     public void pause() {
+-        org.videolan.Logger.unimplemented("PiPControlImpl", "pause");
++        control(Libbluray.PIP_PAUSE);
+     }
+ 
+-    public boolean resume() {
+-        org.videolan.Logger.unimplemented("PiPControlImpl", "resume");
++    /* false: it was not paused */
++    public synchronized boolean resume() {
++        if (!paused)
++            return false;
++        control(Libbluray.PIP_RESUME);
+         return true;
+     }
+ 
++    private synchronized void control(int control) {
++        paused = control == Libbluray.PIP_PAUSE;
++        Libbluray.controlPiP(control);
++    }
++
+     public Time getElapsedTime() {
+-        org.videolan.Logger.unimplemented("PiPControlImpl", "getElapsedTime");
+-        return null;
++        long time = Libbluray.tellPiPTime();
++        return new Time(time < 0 ? 0 : time * 100000 / 9);
+     }
+ 
+     private Handler player;
++    private boolean paused = false;
+     private BDJListeners listeners = new BDJListeners();
+ }
+diff --git a/src/libbluray/bdj/native/org_videolan_Libbluray.c b/src/libbluray/bdj/native/org_videolan_Libbluray.c
+index 575a1b3..f5f6402 100644
+--- a/src/libbluray/bdj/native/org_videolan_Libbluray.c
++++ b/src/libbluray/bdj/native/org_videolan_Libbluray.c
+@@ -283,6 +283,26 @@ JNIEXPORT void JNICALL Java_org_videolan_Libbluray_setAudioGainN(JNIEnv * env,
+     bdpriv_set_audio_gain(bd, gain, attenuation);
+ }
+ 
++JNIEXPORT void JNICALL Java_org_videolan_Libbluray_controlPiPN(JNIEnv * env,
++        jclass cls, jlong np, jint control) {
++    BLURAY* bd = (BLURAY*)(intptr_t)np;
++
++    BD_DEBUG(DBG_JNI, "controlPiPN(%d)\n", (int)control);
++    bdpriv_control_pip(bd, control);
++}
++
++JNIEXPORT jlong JNICALL Java_org_videolan_Libbluray_tellPiPTimeN(JNIEnv * env,
++        jclass cls, jlong np) {
++    BLURAY* bd = (BLURAY*)(intptr_t)np;
++    return bdpriv_tell_pip_time(bd);
++}
++
++JNIEXPORT jboolean JNICALL Java_org_videolan_Libbluray_isPiPInTrickPlayN(JNIEnv * env,
++        jclass cls, jlong np) {
++    BLURAY* bd = (BLURAY*)(intptr_t)np;
++    return bdpriv_is_pip_in_trick_play(bd) ? JNI_TRUE : JNI_FALSE;
++}
++
+ JNIEXPORT jint JNICALL Java_org_videolan_Libbluray_setVirtualPackageN(JNIEnv * env,
+         jclass cls, jlong np, jstring vpPath, jboolean psr_init_backup) {
+     BLURAY* bd = (BLURAY*)(intptr_t)np;
+@@ -720,6 +740,21 @@ Java_org_videolan_Libbluray_methods[] =
+         CC("(JII)V"),
+         VC(Java_org_videolan_Libbluray_setAudioGainN),
+     },
++    {
++        CC("controlPiPN"),
++        CC("(JI)V"),
++        VC(Java_org_videolan_Libbluray_controlPiPN),
++    },
++    {
++        CC("tellPiPTimeN"),
++        CC("(J)J"),
++        VC(Java_org_videolan_Libbluray_tellPiPTimeN),
++    },
++    {
++        CC("isPiPInTrickPlayN"),
++        CC("(J)Z"),
++        VC(Java_org_videolan_Libbluray_isPiPInTrickPlayN),
++    },
+     {
+         CC("getTitleInfosN"),
+         CC("(J)[Lorg/videolan/TitleInfo;"),
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index d8fbe9a..c5de749 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -200,6 +200,7 @@ struct bluray {
+         uint32_t playitem, chapter;
+         uint64_t time;             /* title time, 1/90000 s */
+     } bdj_pt_view;
++    int64_t         pip_time;        /* bd_set_secondary_video_time(), under bdj_pt_view_mutex; -1: none */
+     uint8_t         uo_restriction_level; /* 0 to ignore UO restrictions */
+ 
+     /* HDMV */
+@@ -299,6 +300,7 @@ const char *bd_event_name(uint32_t event)
+         EVENT_ENTRY(BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION);
+         EVENT_ENTRY(BD_EVENT_SECONDARY_VIDEO_CLIP_SIZE);
+         EVENT_ENTRY(BD_EVENT_AUDIO_GAIN);
++        EVENT_ENTRY(BD_EVENT_SECONDARY_VIDEO_CONTROL);
+         EVENT_ENTRY(BD_EVENT_PLAYLIST_STOP);
+         EVENT_ENTRY(BD_EVENT_DISCONTINUITY);
+         EVENT_ENTRY(BD_EVENT_SEEK);
+@@ -1639,6 +1641,54 @@ void bdpriv_set_audio_gain(BLURAY *bd, int gain, int attenuation)
+     _queue_event(bd, BD_EVENT_AUDIO_GAIN, (uint32_t)gain << 16 | (uint32_t)attenuation);
+ }
+ 
++void bdpriv_control_pip(BLURAY *bd, int control)
++{
++    if (control < BLURAY_PIP_START || control > BLURAY_PIP_RESUME) {
++        return;
++    }
++    _queue_event(bd, BD_EVENT_SECONDARY_VIDEO_CONTROL, (uint32_t)control);
++}
++
++int64_t bdpriv_tell_pip_time(BLURAY *bd)
++{
++    int64_t time;
++    bd_mutex_lock(&bd->bdj_pt_view_mutex);
++    time = bd->pip_time;
++    bd_mutex_unlock(&bd->bdj_pt_view_mutex);
++    return time;
++}
++
++void bd_set_secondary_video_time(BLURAY *bd, int64_t time)
++{
++    BDR_FORWARD_VOID(bd, bdr_set_secondary_video_time(bd->remote, time));
++    bd_mutex_lock(&bd->bdj_pt_view_mutex);
++    bd->pip_time = time < 0 ? -1 : time;
++    bd_mutex_unlock(&bd->bdj_pt_view_mutex);
++}
++
++/* whether the secondary video that is chosen goes on when the primary one plays at another speed (its metadata) */
++int bdpriv_is_pip_in_trick_play(BLURAY *bd)
++{
++    const uint32_t item   = bd_psr_read(bd->regs, PSR_PLAYITEM);
++    const uint32_t stream = (bd_psr_read(bd->regs, PSR_SECONDARY_AUDIO_VIDEO) >> 8) & 0xff;
++    int result = 0;
++    unsigned ii;
++
++    bd_mutex_lock(&bd->mutex);
++    if (bd->title && bd->title->pl) {
++        const MPLS_PL *pl = bd->title->pl;
++        for (ii = 0; ii < pl->ext_pip_data_count; ii++) {
++            const MPLS_PIP_METADATA *data = &pl->ext_pip_data[ii];
++            if (data->clip_ref == item && data->secondary_video_ref == stream) {
++                result = data->trick_play_flag;
++                break;
++            }
++        }
++    }
++    bd_mutex_unlock(&bd->mutex);
++    return result;
++}
++
+ void bdpriv_set_bdj_kit(BLURAY *bd, int mask)
+ {
+     _queue_event(bd, BD_EVENT_KEY_INTEREST_TABLE, mask);
+@@ -2143,6 +2193,7 @@ BLURAY *bd_init(void)
+     }
+ 
+     bd->uo_restriction_level = BLURAY_PLAYER_SETTING_UO_RESTRICTION_RELAXED;
++    bd->pip_time = -1;
+ 
+     bd_mutex_init(&bd->mutex);
+     bd_mutex_init(&bd->argb_buffer_mutex);
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index 7745811..90ca857 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -938,7 +938,11 @@ typedef enum {
+     /** How loud a BD-J application wants the audio */
+     BD_EVENT_AUDIO_GAIN             = 36,  /**< BLURAY_GAIN_* << 16 | attenuation in 1/100 dB, 0xffff = mute */
+ 
+-    /*BD_EVENT_LAST = 36, */
++    /** What a BD-J application does with a secondary video that has a clock of its own (sub-path of
++     *  type 6). Whether it is shown is BD_EVENT_SECONDARY_VIDEO, as with the others */
++    BD_EVENT_SECONDARY_VIDEO_CONTROL = 37, /**< BLURAY_PIP_* */
++
++    /*BD_EVENT_LAST = 37, */
+ 
+ } bd_event_e;
+ 
+@@ -978,6 +982,12 @@ typedef struct {
+ #define BLURAY_GAIN_PRIMARY      2        /**< the primary audio, while the secondary audio is mixed with it */
+ #define BLURAY_GAIN_SECONDARY    3        /**< the secondary audio */
+ 
++/* BD_EVENT_SECONDARY_VIDEO_CONTROL */
++#define BLURAY_PIP_START         1        /**< it plays from its beginning */
++#define BLURAY_PIP_STOP          2        /**< it ends */
++#define BLURAY_PIP_PAUSE         3        /**< it stays where it is */
++#define BLURAY_PIP_RESUME        4        /**< it goes on from there */
++
+ /* BD_EVENT_UO_MASK_CHANGED flags */
+ #define BLURAY_UO_MENU_CALL                           0x1        /**< "Menu Call" masked (not allowed)                            */
+ #define BLURAY_UO_TITLE_SEARCH                        0x2        /**< "Title Search" masked (not allowed)                         */
+@@ -1193,6 +1203,16 @@ BD_PUBLIC int bd_get_sound_effect(BLURAY *bd, unsigned sound_id, struct bd_sound
+  */
+ BD_PUBLIC void bd_set_scr(BLURAY *bd, int64_t pts);
+ 
++/**
++ *
++ *  Update where the secondary video is, for one that has a clock of its own
++ *  (sub-path of type 6). A BD-J application may ask for it.
++ *
++ * @param bd  BLURAY object
++ * @param time  time since its beginning (1/90000s) or -1 when it does not play
++ */
++BD_PUBLIC void bd_set_secondary_video_time(BLURAY *bd, int64_t time);
++
+ /*
+  * BD-J presentation timing.
+  *
+diff --git a/src/libbluray/bluray_internal.h b/src/libbluray/bluray_internal.h
+index 8e8d435..68fc00f 100644
+--- a/src/libbluray/bluray_internal.h
++++ b/src/libbluray/bluray_internal.h
+@@ -46,6 +46,9 @@ BD_PRIVATE uint64_t bdpriv_get_uo_mask(struct bluray *bd);
+ BD_PRIVATE void     bdpriv_set_bdj_uo_mask(struct bluray *bd, unsigned mask);
+ BD_PRIVATE void     bdpriv_set_pip_clip(struct bluray *bd, int x, int y, int width, int height);
+ BD_PRIVATE void     bdpriv_set_audio_gain(struct bluray *bd, int gain, int attenuation);
++BD_PRIVATE void     bdpriv_control_pip(struct bluray *bd, int control);
++BD_PRIVATE int64_t  bdpriv_tell_pip_time(struct bluray *bd);
++BD_PRIVATE int      bdpriv_is_pip_in_trick_play(struct bluray *bd);
+ BD_PRIVATE void     bdpriv_set_bdj_kit(struct bluray *bd, int mask);
+ 
+ /*
+diff --git a/src/libbluray/remote/bdr_client.c b/src/libbluray/remote/bdr_client.c
+index 9968717..5bc58cb 100644
+--- a/src/libbluray/remote/bdr_client.c
++++ b/src/libbluray/remote/bdr_client.c
+@@ -104,7 +104,7 @@
+ #define BDR_SOCKET_DEFAULT  "/run/hades-bdj/bdj.sock"
+ 
+ /* the last event of bluray.h a host may report */
+-#define BDR_EVENT_MAX       BD_EVENT_AUDIO_GAIN
++#define BDR_EVENT_MAX       BD_EVENT_SECONDARY_VIDEO_CONTROL
+ 
+ #define START_TIMEOUT_MS    120000  /* opening a disc can read many files over a network */
+ #define CALL_TIMEOUT_MS      60000  /* a call: nothing at all from the host for that long */
+@@ -2231,6 +2231,11 @@ void bdr_set_scr(BDR_CLIENT *c, int64_t pts)
+     _call0(c, BDR_OP_SET_SCR, pts, 0, 0, 0);
+ }
+ 
++void bdr_set_secondary_video_time(BDR_CLIENT *c, int64_t time)
++{
++    _call0(c, BDR_OP_SET_SECONDARY_VIDEO_TIME, time, 0, 0, 0);
++}
++
+ int bdr_set_rate(BDR_CLIENT *c, uint32_t rate)
+ {
+     return (int)_call0(c, BDR_OP_SET_RATE, rate, 0, 0, -1);
+diff --git a/src/libbluray/remote/bdr_client.h b/src/libbluray/remote/bdr_client.h
+index 2404cd8..2566595 100644
+--- a/src/libbluray/remote/bdr_client.h
++++ b/src/libbluray/remote/bdr_client.h
+@@ -124,6 +124,7 @@ BD_PRIVATE int      bdr_menu_call(BDR_CLIENT *c, int64_t pts);
+ BD_PRIVATE int      bdr_read_ext(BDR_CLIENT *c, unsigned char *buf, int len, BD_EVENT *event);
+ BD_PRIVATE int      bdr_read_skip_still(BDR_CLIENT *c);
+ BD_PRIVATE void     bdr_set_scr(BDR_CLIENT *c, int64_t pts);
++BD_PRIVATE void     bdr_set_secondary_video_time(BDR_CLIENT *c, int64_t time);
+ BD_PRIVATE int      bdr_set_rate(BDR_CLIENT *c, uint32_t rate);
+ BD_PRIVATE int      bdr_user_input(BDR_CLIENT *c, int64_t pts, uint32_t key);
+ BD_PRIVATE int      bdr_mouse_select(BDR_CLIENT *c, int64_t pts, uint16_t x, uint16_t y);
+diff --git a/src/libbluray/remote/bdr_protocol.h b/src/libbluray/remote/bdr_protocol.h
+index db102ef..1702d60 100644
+--- a/src/libbluray/remote/bdr_protocol.h
++++ b/src/libbluray/remote/bdr_protocol.h
+@@ -146,7 +146,8 @@ enum {
+     BDR_OP_BDJ_PENDING_SEQ,
+     BDR_OP_BDJ_RELEASE,             /* a0 seq */
+     BDR_OP_BDJ_RELEASE_ALL,
+-    BDR_OP_LAST = BDR_OP_BDJ_RELEASE_ALL
++    BDR_OP_SET_SECONDARY_VIDEO_TIME, /* a0 time */
++    BDR_OP_LAST = BDR_OP_SET_SECONDARY_VIDEO_TIME
+ };
+ 
+ typedef struct {
+diff --git a/src/libbluray/remote/bdr_server.c b/src/libbluray/remote/bdr_server.c
+index cd670a0..0d094fe 100644
+--- a/src/libbluray/remote/bdr_server.c
++++ b/src/libbluray/remote/bdr_server.c
+@@ -852,6 +852,7 @@ static void _do_call(BDR_SERVER *s, const SRV_MSG *msg, uint8_t *buf)
+         break;
+     case BDR_OP_READ_SKIP_STILL:   ret = bd_read_skip_still(bd); break;
+     case BDR_OP_SET_SCR:           bd_set_scr(bd, m.a[0]); break;
++    case BDR_OP_SET_SECONDARY_VIDEO_TIME: bd_set_secondary_video_time(bd, m.a[0]); break;
+     case BDR_OP_SET_RATE:          ret = bd_set_rate(bd, (uint32_t)m.a[0]); break;
+     case BDR_OP_USER_INPUT:        ret = bd_user_input(bd, m.a[0], (uint32_t)m.a[1]); break;
+     case BDR_OP_MOUSE_SELECT:
+-- 
+2.53.0
+
