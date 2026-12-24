@@ -17,3 +17,10 @@ PKG_MESON_OPTS_TARGET="-Ddefault_library=static \
                        -Dprefer_static=true \
                        -Dtests=disabled \
                        -Dutils=false"
+
+# Hades: it is linked into Kodi, and the MIT license asks for its notice to go with it
+post_makeinstall_target() {
+  [ -f ${PKG_BUILD}/LICENSE ] || die "lcms2: no LICENSE"
+  mkdir -p ${INSTALL}/usr/share/licenses/${PKG_NAME}
+    cp -p ${PKG_BUILD}/LICENSE ${INSTALL}/usr/share/licenses/${PKG_NAME}
+}
