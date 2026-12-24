@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:29:10 +0000
+Subject: [PATCH] [Hades][Audio] The files of the sound menus open where you
+ were
+
+The equalizer and the room correction asked for a file from the list of
+drives each time, so to compare the filters of one folder was to go into it
+again for each. They open now on the last file that was taken from there,
+of the same user. If it has gone, as with a drive that was pulled out, the
+list of drives opens as before.
+
+The two menus had the same lines for it: they share them.
+---
+ xbmc/settings/HadesEqualizer.cpp | 11 +----------
+ xbmc/settings/HadesPcmMenu.cpp   | 19 +++++++++++++++++++
+ xbmc/settings/HadesPcmMenu.h     |  3 +++
+ xbmc/settings/HadesRoom.cpp      | 11 +----------
+ 4 files changed, 24 insertions(+), 20 deletions(-)
+
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index b58169d8eb8e2269d572e7d4c528b5ae54dae552..e10a9ad2fcb900369760f077251321eb8f9a1b82 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -12,9 +12,6 @@
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/AudioEngine/Utils/AEPeqStore.h"
+-#include "dialogs/GUIDialogFileBrowser.h"
+-#include "filesystem/SpecialProtocol.h"
+-#include "storage/MediaManager.h"
+ 
+ #include <algorithm>
+ #include <iterator>
+@@ -85,16 +82,10 @@ struct Dialog
+ 
+   static std::string Pick(Action action, const Control::State& state)
+   {
+-    std::vector<CMediaSource> drives;
+-    CServiceBroker::GetMediaManager().GetLocalDrives(drives);
+-    CServiceBroker::GetMediaManager().GetRemovableDrives(drives);
+     // (which output they are for, where that can be asked)
+     const auto title =
+         action == Action::SEPARATE || state.own ? Label(66656, state.place.name) : Label(65840);
+-    std::string path;
+-    if (!CGUIDialogFileBrowser::ShowAndGetFile(drives, ".txt", title, path))
+-      return {};
+-    return CSpecialProtocol::TranslatePath(path);
++    return PickFile(title, ".txt");
+   }
+ 
+   static std::optional<ImportResult> Load(const std::string& path, const Control::State&)
+diff --git a/xbmc/settings/HadesPcmMenu.cpp b/xbmc/settings/HadesPcmMenu.cpp
+index 41debaf67eb96ae4856a1d559c8027a59d7073f4..e13afbb80949d7f1a482571e1541bffb536a3865 100644
+--- a/xbmc/settings/HadesPcmMenu.cpp
++++ b/xbmc/settings/HadesPcmMenu.cpp
+@@ -12,6 +12,7 @@
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/AudioEngine/Utils/AEChannelInfo.h"
++#include "dialogs/GUIDialogFileBrowser.h"
+ #include "dialogs/GUIDialogSelect.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "guilib/GUIComponent.h"
+@@ -24,10 +25,12 @@
+ #include "resources/ResourcesComponent.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "storage/MediaManager.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <utility>
+ 
+ namespace AE::SOUND::MENU
+ {
+@@ -129,6 +132,22 @@ int Pick(const std::string& title, const std::vector<std::string>& names, int in
+   return Open(*list, names.size());
+ }
+ 
++std::string PickFile(const std::string& title, const std::string& mask)
++{
++  static std::pair<Session, std::string> last;
++  const auto session = SessionNow();
++  if (last.first != session)
++    last = {session, {}};
++  std::vector<CMediaSource> drives;
++  CServiceBroker::GetMediaManager().GetLocalDrives(drives);
++  CServiceBroker::GetMediaManager().GetRemovableDrives(drives);
++  auto path = last.second;
++  if (!CGUIDialogFileBrowser::ShowAndGetFile(drives, mask, title, path))
++    return {};
++  last = {session, path};
++  return CSpecialProtocol::TranslatePath(path);
++}
++
+ Session SessionNow()
+ {
+   auto* gui = CServiceBroker::GetGUI();
+diff --git a/xbmc/settings/HadesPcmMenu.h b/xbmc/settings/HadesPcmMenu.h
+index 94ce165512326408e9a062ce8ca2e7f7290d500d..9749aada296a7d347a8ee0dcc703f4e871b0f9cc 100644
+--- a/xbmc/settings/HadesPcmMenu.h
++++ b/xbmc/settings/HadesPcmMenu.h
+@@ -57,6 +57,9 @@ struct Row
+ // are things to do. In Pick() one of them is what is in use, and has the mark.
+ [[nodiscard]] int Select(const std::string& title, const std::vector<Row>& rows, int focus = 0);
+ [[nodiscard]] int Pick(const std::string& title, const std::vector<std::string>& names, int inUse);
++// A file of this PC or of a drive on it, or none. It starts at the last one of this user, to
++// try another of the same folder.
++[[nodiscard]] std::string PickFile(const std::string& title, const std::string& mask);
+ 
+ // Whose menu it is. Another one after each sign out, also of the same user. None: nobody's.
+ using Session = std::shared_ptr<const std::string>;
+diff --git a/xbmc/settings/HadesRoom.cpp b/xbmc/settings/HadesRoom.cpp
+index ae5c17aed7ce821fff6c221c4890372d9163c183..d7906899ca770d5ef2a239efa00a5dd33259d9fc 100644
+--- a/xbmc/settings/HadesRoom.cpp
++++ b/xbmc/settings/HadesRoom.cpp
+@@ -11,9 +11,6 @@
+ #include "HadesPcmMenu.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+-#include "dialogs/GUIDialogFileBrowser.h"
+-#include "filesystem/SpecialProtocol.h"
+-#include "storage/MediaManager.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -141,13 +138,7 @@ struct Dialog
+ 
+   static std::string Pick(Action, const Control::State& state)
+   {
+-    std::vector<CMediaSource> drives;
+-    CServiceBroker::GetMediaManager().GetLocalDrives(drives);
+-    CServiceBroker::GetMediaManager().GetRemovableDrives(drives);
+-    std::string path;
+-    if (!CGUIDialogFileBrowser::ShowAndGetFile(drives, ".wav|.cfg|.txt", Name(state), path))
+-      return {};
+-    return CSpecialProtocol::TranslatePath(path);
++    return PickFile(Name(state), ".wav|.cfg|.txt");
+   }
+ 
+   std::optional<Loaded> Load(const std::string& path, const Control::State& state)
