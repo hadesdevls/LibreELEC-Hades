@@ -143,6 +143,7 @@ MUTANTS = {
     'level': ('channel', H + 'Channel.cpp', 'if (!phone || !May(phone->level, order->op))', 'if (!phone)',
               '^FAIL: (orders: what a phone may not do|table: with level)'),
     'told': ('channel', H + 'Channel.cpp', 'if (phone->level < section.least)', 'if (false)', '^FAIL: told: '),
+    'number-of-a-session': ('fuzz', H + 'Channel.cpp', 'const PhoneId id = which;', 'const PhoneId& id = which;', 'SANITIZER'),
     'one-budget': ('channel', H + 'Channel.cpp', 'HandshakeAllowed(m_hellos[id], now)', 'HandshakeAllowed(m_numbers, now)',
                    '^FAIL: '),
     'code-waits': ('channel', H + 'Channel.cpp', '!scanned && !HandshakeAllowed(m_numbers, now)', '!HandshakeAllowed(m_numbers, now)', '^FAIL: '),
