@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 22 Dec 2026 21:07:43 +0000
+Subject: [PATCH] [VideoPlayer] Don't deadlock when playback is stopped as it
+ goes full screen
+
+While Kodi is in a window, a video that opens full screen has the
+VideoPlayer thread send TMSG_SETVIDEORESOLUTION to the app thread and wait
+for it. If the app thread handles a stop first, it waits in CloseFile() for
+the VideoPlayer thread, and Kodi hangs. That takes a stop in about the first
+100 ms, as d027212c69 describes for the refresh rate switch.
+
+Give up on this one too when StopThread() sets the thread's stop event.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+(cherry picked from commit 2925fc5a74e8e24a5d60834a5f799db80c1aee6d)
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 3 ++-
+ xbmc/windowing/GraphicContext.cpp      | 8 ++++----
+ xbmc/windowing/GraphicContext.h        | 6 +++++-
+ 3 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index be125b7e73b9393fab0626c4d2ee58fe1fad2508..bdf83ee220d3f48b921c938d9231c39c96957d9e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -7027,7 +7027,8 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
+           !CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo())
+       {
+         auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+-        gfx.SetFullScreenVideo(true);
++        // Not waited for past CloseFile(), as in OpenVideoStream()
++        gfx.SetFullScreenVideo(true, &GetStopEvent());
+         const CRect view = gfx.GetViewWindow();
+         CLog::Log(LOGDEBUG,
+                   "CVideoPlayer::OpenStream: m_bFullScreenVideo set pre-Configure, "
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index b531f51e329d5e2b116bf0b1584bba94d208ba6d..873f779b93afa3aaa0a47b25d6f76fbd08f7d152 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -353,7 +353,7 @@ void CGraphicContext::SetViewWindow(float left, float top, float right, float bo
+   m_videoRect.y2 = ScaleFinalYCoord(right, bottom);
+ }
+ 
+-void CGraphicContext::SetFullScreenVideo(bool bOnOff)
++void CGraphicContext::SetFullScreenVideo(bool bOnOff, CEvent* abortEvent)
+ {
+   std::unique_lock lock(*this);
+ 
+@@ -425,16 +425,16 @@ void CGraphicContext::SetFullScreenVideo(bool bOnOff)
+         // often the one the video played in, 2160p60 for a film of 48 frames a second, which a
+         // change that is not forced leaves as it is: the menus were drawn into the left half,
+         // stretched by a display still in 3D, the left eye alone)
+-        SetVideoResolution(targetResolutionOnStop, true);
++        SetVideoResolution(targetResolutionOnStop, true, abortEvent);
+         CServiceBroker::GetGUI()->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0,
+                                                                  GUI_MSG_RENDERER_RESET);
+       }
+       else
+-        SetVideoResolution(targetResolutionOnStop, false);
++        SetVideoResolution(targetResolutionOnStop, false, abortEvent);
+     }
+   }
+   else
+-    SetVideoResolution(RES_WINDOW, false);
++    SetVideoResolution(RES_WINDOW, false, abortEvent);
+ }
+ 
+ bool CGraphicContext::IsFullScreenVideo() const
+diff --git a/xbmc/windowing/GraphicContext.h b/xbmc/windowing/GraphicContext.h
+index d9fe127e19a1f925da1819c3be812ef7d38f8cb8..5a1b49ca6e5eb24524c55c1c0d4d0e41b8a2e2cc 100644
+--- a/xbmc/windowing/GraphicContext.h
++++ b/xbmc/windowing/GraphicContext.h
+@@ -78,7 +78,11 @@ public:
+   float GetDisplayLatency() const;
+   bool IsFullScreenRoot() const;
+   void ToggleFullScreen();
+-  void SetFullScreenVideo(bool bOnOff);
++  /*!
++   * \brief Enter or leave full screen video, switching the video resolution if needed
++   * \param abortEvent see SetVideoResolution()
++   */
++  void SetFullScreenVideo(bool bOnOff, CEvent* abortEvent = nullptr);
+   bool IsFullScreenVideo() const;
+   bool IsValidResolution(RESOLUTION res);
+   /*!
