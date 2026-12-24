@@ -18,6 +18,9 @@
 - (issue #61) on a DisplayPort output of i915 or xe, the look turns the output of a display that went off
   (ReleaseGoneOutput()), looks again on its own, and turns it on again once the display is back, after its new modes
   are taken (TakeOutputBack());
+- (issue #61) a dialog that is open holds that look back only while the display may still show it (DialogStillSeen():
+  MODELIST::DialogSeen() with what a probe finds), and no question is put on a display that went;
+- (issue #61) the moves that nobody asked for are counted anew once someone has used Kodi (UsedSince());
 - (issue #61) the display watch is told of a display that went and of its return (InUseGone()), starts Kodi again on
   the panel of the machine only through its rule (GoneToPanel(): WhenInUseGone(), RoomToPanelAndBack(); MoveToPanel()
   notes the display down before it spends the count and restarts, and never under something that plays), and goes
@@ -102,7 +105,7 @@ need('MODELIST::SameResolution(current, res)' in mres,
      'MakeResolutions() does not find the desktop resolution by MODELIST::SameResolution()')
 
 # (issue #61) the 2D modes of AR glasses taken while they are in 3D
-way = body(wsg, 'const char* CWinSystemGbm::ModesInTheWay()')
+way = body(wsg, 'const char* CWinSystemGbm::ModesInTheWay(bool* onlyDialog)')
 need('busy.twoPictures = ShowsTwoPictures();' in way,
      'ModesInTheWay() does not say when the display shows two pictures by itself')
 
@@ -110,8 +113,25 @@ need('busy.twoPictures = ShowsTwoPictures();' in way,
 look = body(wsg, 'void CWinSystemGbm::LookAtModes()')
 need(re.search(r'if \(hotplugs == m_modesHotplugs && !GoneLookDue\(\)\)\s*return;', look),
      'LookAtModes() does not look again at a display that went')
-need(re.search(r'if \(\(hotplugs == m_modesHotplugs && !GoneLookDue\(\)\) \|\| ModesInTheWay\(\)\)\s*return;', refresh),
-     'RefreshModes() does not look again at a display that went')
+need(re.search(r'const char\* inTheWay = ModesInTheWay\(&onlyDialog\);\s*'
+               r'if \(\(hotplugs == m_modesHotplugs && !GoneLookDue\(\)\) \|\| \(inTheWay && !onlyDialog\)\)\s*return;',
+               refresh),
+     'RefreshModes() does not look again at a display that went, or looks with something in the way')
+# (issue #61) a dialog that the display no longer shows does not hold the look back
+need('*onlyDialog = MODELIST::OnlyDialogInTheWay(busy);' in way and
+     re.search(r'busy\.dark = [^;]*;\s*if \(onlyDialog\)', way),
+     'ModesInTheWay() does not say whether a dialog is all that is in the way, with all that it knows')
+need('onlyDialog && (hotplugs != m_modesDialogHotplugs || GoneLookDue());' in look and
+     'underDialog ? nullptr : inTheWay)' in look, 'LookAtModes() waits for a dialog without a look under it')
+under = re.search(r'if \(onlyDialog\)\s*\{\s*m_modesDialogHotplugs = hotplugs;\s*if \(DialogStillSeen\(\)\)\s*return;', refresh)
+need(under and under.start() < counted, 'RefreshModes() does not ask whether the display still shows a dialog that is '
+                                        'open, before it counts the event as looked for')
+seen = body(wsg, 'bool CWinSystemGbm::DialogStillSeen()')
+need(re.search(r'if \(m_goneReleased\)\s*return false;', seen) and 'drmModeGetConnector(' in seen and
+     'edid == m_modesEdid' in seen and
+     re.search(r'MODELIST::HoldsGonePort\(drm->DriverName\(\), connector->GetType\(\) == "DP"\) && drm->IsActive\(\)', seen)
+     and 'MODELIST::PlaceOf(modes, *screen) != -1' in seen,
+     'DialogStillSeen() does not ask MODELIST::DialogSeen() with what a probe finds')
 need('MODELIST::LookAgainMs(++m_goneLooks)' in refresh, 'RefreshModes() does not count the looks at a display that went')
 nc = refresh.find('case MODELIST::Found::NOT_CONNECTED:')
 nd = refresh.find('case MODELIST::Found::NO_EDID:')
@@ -140,13 +160,16 @@ gtp = body(watch, 'bool CDRMDisplayWatch::GoneToPanel()')
 need(gtp.count('WhenInUseGone(facts, why)') == 2 and
      'RoomToPanelAndBack(MovesMade(), UNASKED_MOVES,' in gtp and
      'facts.playing = (state & (STATE_PLAYING | STATE_VIDEO)) != 0;' in gtp and
+     'facts.dialog = (state & STATE_MODAL) != 0;' in gtp and
+     'facts.spent = MovesMade().size() + 2 > UNASKED_MOVES;' in gtp and
      'm_videoSeen.load(' in gtp, 'GoneToPanel() does not decide by WhenInUseGone() with what plays and the count')
-mtp = body(watch, 'int MoveToPanel(const DRMGoneNote& note)')
+mtp = body(watch, 'int MoveToPanel(const DRMGoneNote& note, bool dialog)')
 noted = mtp.find('file << GoneNoteText(note);')
 spent = mtp.find('SpendUnaskedMove(note.panel)')
 restart = mtp.find('PostMsg(TMSG_RESTARTAPP)')
 need(0 <= noted < spent < restart, 'MoveToPanel() does not note the display down before it spends the count and restarts')
-need('(state & (STATE_PLAYING | STATE_VIDEO | STATE_MODAL | STATE_BUSY | STATE_DARK))' in mtp and
+need('(state & (STATE_PLAYING | STATE_VIDEO | STATE_BUSY | STATE_DARK))' in mtp and
+     '(!dialog && (state & STATE_MODAL))' in mtp and
      'RoomToPanelAndBack(MovesMade(), UNASKED_MOVES, note.panel, note.gone)' in mtp,
      'MoveToPanel() restarts under something that plays, or without room for the way back')
 offer = body(watch, 'int CDRMDisplayWatch::Offer(')
@@ -157,6 +180,20 @@ ret = body(watch, 'int ReturnUnasked(')
 need('(state & (STATE_PLAYING | STATE_VIDEO | STATE_MODAL | STATE_BUSY))' in ret and
      ret.find('SpendUnaskedMove(qualified)') < ret.find('TakeDisplay(') and 'SpendUnaskedMove(qualified)' in ret,
      'ReturnUnasked() goes back under something that plays, or outside the count')
+# (issue #61) nobody sees a question, nor a dialog, on a display that went
+ques = body(watch, 'int PutQuestion(')
+need(re.search(r'if \(unseen\)\s*state = \(state & ~STATE_MODAL\) \| STATE_DARK;', ques) and
+     offer.find('const bool unseen = m_goneAt.load(') < offer.find('PutQuestion(plain, name, take, mover, unseen)') and
+     'PutQuestion(plain, name, take, mover, unseen)' in offer, 'Offer() puts a question on a display that went')
+need('((state & STATE_MODAL) && !unseen)' in wloop, 'the display watch waits for a dialog on a display that went')
+# (issue #61) the moves that nobody asked for are counted anew once Kodi was used
+used = body(watch, 'void ForgetMovesOnceUsed()')
+need('UsedSince(now, power->GlobalIdleTime() * int64_t{1000}, movesSince.load())' in used and
+     'unlink(MOVES_FILE)' in used and 'ForgetMovesOnceUsed();' in body(watch, 'int StateNow()'),
+     'the moves unasked are not counted anew once Kodi was used')
+need('movesSince.store(NowMs());' in body(watch, 'bool SpendUnaskedMove(') and
+     'movesSince.store(Now());' in body(watch, 'CDRMDisplayWatch::CDRMDisplayWatch('),
+     'a key pressed before a move, or before Kodi started, counts as a use of it')
 desc = body(utils, 'DRMOutput Describe(')
 need('output.edid = EdidSum(edid);' in desc, 'Describe() does not read what tells a display from another')
 

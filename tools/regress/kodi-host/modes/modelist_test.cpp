@@ -555,6 +555,46 @@ void TestInTheWay()
 }
 
 // (issue #61) the output of a display that went, on a port that its driver holds while the output is on
+// (issue #61) a dialog that was open as the display went, or took other modes: waited for only while the display may
+// show it
+void TestDialog()
+{
+  MODELIST::Busy none;
+  Check(!MODELIST::OnlyDialogInTheWay(none), "dialog: none open, it is not what is in the way");
+  MODELIST::Busy dialog;
+  dialog.dialog = true;
+  Check(MODELIST::OnlyDialogInTheWay(dialog), "dialog: one open and nothing else: only the dialog is in the way");
+  MODELIST::Busy glasses = dialog;
+  glasses.stereo = glasses.twoPictures = true;
+  Check(MODELIST::OnlyDialogInTheWay(glasses), "dialog: ... also on AR glasses in 3D");
+  bool MODELIST::Busy::*fields[] = {
+      &MODELIST::Busy::stopping,   &MODELIST::Busy::noInterface, &MODELIST::Busy::playing,
+      &MODELIST::Busy::output,     &MODELIST::Busy::modeChange,  &MODELIST::Busy::calibrating,
+      &MODELIST::Busy::slideshow,  &MODELIST::Busy::stereo,      &MODELIST::Busy::dark};
+  for (const auto field : fields)
+  {
+    MODELIST::Busy b = dialog;
+    b.*field = true;
+    Check(!MODELIST::OnlyDialogInTheWay(b), "dialog: something else is in the way too: that is waited for");
+  }
+
+  // released, connected, edidRead, sameEdid, holdsPort, modeListed
+  Check(!MODELIST::DialogSeen(false, false, false, false, true, false),
+        "dialog: the display went and its port is held (i915, DisplayPort): nobody sees it");
+  Check(MODELIST::DialogSeen(false, false, false, false, false, false),
+        "dialog: the display went on another output, for which a look does nothing: waited for");
+  Check(!MODELIST::DialogSeen(true, true, true, true, true, true),
+        "dialog: the output is off for a display that went: nobody sees it");
+  Check(!MODELIST::DialogSeen(false, true, true, false, true, false),
+        "dialog: another display, not in the mode of the output (AR glasses, 3D to 2D): nobody sees it");
+  Check(MODELIST::DialogSeen(false, true, true, false, true, true),
+        "dialog: another display that takes the mode of the output: it shows it, waited for");
+  Check(MODELIST::DialogSeen(false, true, true, true, true, false),
+        "dialog: the same display with other modes (the link assessed again): waited for");
+  Check(MODELIST::DialogSeen(false, true, false, false, true, false),
+        "dialog: no EDID that can be read (a display that wakes up): waited for");
+}
+
 void TestGone()
 {
   Check(MODELIST::HoldsGonePort("i915", true) && MODELIST::HoldsGonePort("xe", true),
@@ -887,7 +927,15 @@ void TestGoneToPanel()
   Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: Kodi's display sleeps: not now");
   facts = GoneReady();
   facts.busy = true;
-  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: a dialog waits for the user: not now");
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: a library is updated, or a recording runs: not now");
+  // (a dialog that is open waits for an answer on a display that is not there)
+  facts = GoneReady();
+  facts.dialog = true;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: away 10 s with a dialog open: not yet");
+  facts.quietMs = OC::GONE_PANEL_DIALOG_MS - 1;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: away just under 30 s with a dialog open: not yet");
+  facts.quietMs = OC::GONE_PANEL_DIALOG_MS;
+  Check(GoneStep(facts) == DRMGoneStep::PANEL, "panel: away 30 s with a dialog open: Kodi on the panel");
   facts = GoneReady();
   facts.quietMs = OC::GONE_PANEL_MS - 1;
   Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: away for less than 10 s: not yet");
@@ -901,6 +949,11 @@ void TestGoneToPanel()
   facts = GoneReady();
   facts.budget = false;
   Check(GoneStep(facts) == DRMGoneStep::STAY, "panel: the count of starts unasked spent: Kodi stays");
+  facts = GoneReady();
+  facts.spent = true;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: the count spent and nobody there since: not until a key");
+  facts.looked = false;
+  Check(GoneStep(facts) == DRMGoneStep::WAIT, "panel: ... and the outputs are not looked at meanwhile");
   facts = GoneReady();
   facts.panel = false;
   Check(GoneStep(facts) == DRMGoneStep::STAY, "panel: no panel with its display on the device: Kodi stays");
@@ -930,6 +983,14 @@ void TestGoneToPanel()
   Check(OC::RoomToPanelAndBack({"HDMI-A-1 (i915)"}, 3, edp, dp), "count: three, one made: room");
   Check(!OC::RoomToPanelAndBack({edp}, 3, edp, dp), "count: the panel made already");
   Check(!OC::RoomToPanelAndBack({dp}, 3, edp, dp), "count: the display made already");
+
+  // ... which starts anew once someone has used Kodi after the last of them
+  constexpr int64_t started = 1000000;
+  Check(!OC::UsedSince(started + 60000, 60000, started), "count: no key since Kodi started: as it was");
+  Check(!OC::UsedSince(started + 60000, 70000, started), "count: the last key before Kodi started: as it was");
+  Check(!OC::UsedSince(started + 60000, 58000, started), "count: a key within 5 s of the start: as it was");
+  Check(OC::UsedSince(started + 60000, 0, started), "count: a key now: anew");
+  Check(OC::UsedSince(started + 60000, 30000, started), "count: a key half a minute after the start: anew");
 
   // The display, by its EDID
   const std::vector<uint8_t> edidA = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x10, 0x20};
@@ -1095,6 +1156,7 @@ int main(int argc, char** argv)
   TestLinkAssessedAgain();
   TestParts();
   TestStartMode();
+  TestDialog();
   TestGone();
   TestGoneToPanel();
 
