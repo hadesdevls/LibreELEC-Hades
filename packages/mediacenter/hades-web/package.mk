@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+
+# "Hades in your browser": the TV controlled from a page in a phone's browser. The page (page/), and the program that
+# gives it to browsers of the home network and hands what they send to the player (sources/hades-web.c), as a user of
+# its own that can do nothing else. The keys, the permissions and the orders are the player's (Kodi's
+# xbmc/network/hadesweb).
+#
+# Off by default: no unit is enabled here. The player starts hades-web.socket when its setting is on
+# (services.hadesweb) and stops it when it is off.
+
+PKG_NAME="hades-web"
+PKG_VERSION="1.0"
+PKG_LICENSE="GPL-2.0-or-later"
+PKG_SITE=""
+PKG_URL=""
+PKG_DEPENDS_TARGET="toolchain libmicrohttpd libseccomp"
+# libseccomp is not installed to the sysroot (its recipe): its library and headers are found here
+PKG_DEPENDS_CONFIG="libseccomp"
+PKG_SECTION="mediacenter"
+PKG_LONGDESC="The page to control the TV from a phone's browser, and the isolated program that gives it."
+PKG_TOOLCHAIN="manual"
+
+make_target() {
+  ${CC} ${CPPFLAGS} ${CFLAGS} -std=gnu17 -D_GNU_SOURCE -Wall -Wextra -Wshadow -Wformat=2 -Werror \
+    ${PKG_DIR}/sources/hades-web.c ${LDFLAGS} -lmicrohttpd $(${PKG_CONFIG} --cflags --libs libseccomp) -o ${PKG_BUILD}/hades-web
+}
+
+makeinstall_target() {
+  # system.d/ and tmpfiles.d/ of this package are installed by the build system
+  mkdir -p ${INSTALL}/usr/lib/hades-web ${INSTALL}/usr/share/hades-web/lang
+    install -m 0755 ${PKG_BUILD}/hades-web ${INSTALL}/usr/lib/hades-web/
+    install -m 0644 ${PKG_DIR}/page/*.* ${INSTALL}/usr/share/hades-web/
+    install -m 0644 ${PKG_DIR}/page/lang/* ${INSTALL}/usr/share/hades-web/lang/
+    # the letters of the page are those of Hades everywhere else (Jost, OFL-1.1)
+    install -m 0644 $(get_pkg_directory kodi)/brand/src/Jost-VariableFont_wght.ttf ${INSTALL}/usr/share/hades-web/jost.ttf
+}
+
+post_install() {
+  # a user of its own: nothing else runs as it, and it owns nothing
+  add_group hadesweb 974
+  add_user hadesweb x 974 974 "The page for a phone" "/run/hades-web" "/bin/false"
+}

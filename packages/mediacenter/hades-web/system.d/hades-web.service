@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+#
+# The porter of the page for a phone (sources/hades-web.c): it gives browsers of the home network the page, and hands
+# what the page sends to the player through /run/hades-web/kodi.sock. It cannot read what it hands on: the keys are the
+# player's and the phones'.
+#
+# What can be reached from here if somebody takes the program over: the files of the image (read only), the socket of
+# the player, which takes closed boxes, and the connections that browsers open to it. Not the player's files
+# (/storage), the boot partition, other processes, devices, or any address outside the home (IPAddressDeny=). LibreELEC
+# builds systemd without seccomp, so SystemCallFilter= and the like would do nothing: the program applies a filter of
+# its own before it answers the first browser. From then on it cannot open a file, a socket or a connection, nor start
+# a program, not even those that this unit would let it.
+
+[Unit]
+Description=The page for a phone
+Requires=hades-web.socket
+After=hades-web.socket
+BindsTo=hades-web.socket
+StartLimitIntervalSec=0
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/hades-web/hades-web
+# (a player that is not there, or a network that is not: a second between one try and the next)
+ExecStopPost=-/bin/sleep 1
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+User=hadesweb
+Group=hadesweb
+UMask=0077
+TimeoutStopSec=5s
+
+# no privileges, no other users
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SecureBits=noroot-locked
+RemoveIPC=yes
+KeyringMode=private
+
+# no other processes, no devices, and of the network only the home: what a private network can have
+PrivatePIDs=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+IPAddressDeny=any
+IPAddressAllow=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16
+
+# files: the image read only and nothing of the player's but its socket
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=disconnected
+TemporaryFileSystem=/storage:ro /flash:ro /var:ro /run:ro /media:ro
+BindReadOnlyPaths=/run/hades-web
+InaccessiblePaths=-/sys/firmware
+NoExecPaths=/
+ExecPaths=/usr
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+
+# it takes nothing from the video
+MemoryMax=48M
+MemorySwapMax=0
+TasksMax=4
+LimitNOFILE=128
+LimitCORE=0
+OOMScoreAdjust=800
+Nice=10
+CPUWeight=20
+CPUQuota=50%
+IOWeight=20
