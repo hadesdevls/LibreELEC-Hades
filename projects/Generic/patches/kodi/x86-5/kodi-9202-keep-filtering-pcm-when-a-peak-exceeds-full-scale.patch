@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:23:21 +0000
+Subject: [PATCH] [AE] Keep filtering PCM when a decoded peak exceeds full
+ scale
+
+A lossy decoder can give samples slightly above 1.0, and so can the
+gain of ReplayGain. With an integer output nothing limits the lead
+stream before the equalizer, whose range check then rejected the whole
+block. That period played without its filters and its preamp, and the
+history of every filter was cleared. A track with one such peak in each
+period played as if the equalizer were off.
+
+Filter those samples as well. The path never amplifies a peak, and the
+output limits the result as it already does with the original. A sample
+that is not finite still rejects its block.
+
+Fixes: e6bc92f8c437 ("[AE] Preserve original PCM through per-speaker filtering")
+---
+ .../AudioEngine/Utils/AEPeqProcessor.cpp      |  9 ++---
+ .../Utils/test/TestAEPeqProcessor.cpp         | 40 ++++++++++++++++---
+ 2 files changed, 38 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+index f058c04880096b5d6452222d1269e64bf950167c..a879940e5cbfaec07c00bdfb46403fe0deb03959 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+@@ -121,7 +121,7 @@ Stamp Processor::RenderProgram(const Output& current,
+     for (size_t frame = 0, i = first; frame < programFrames; ++frame, i += stride)
+     {
+       const float original = plane.original[i];
+-      if (!(std::abs(original) <= 1.0f))
++      if (!std::isfinite(original))
+       {
+         Discontinuity();
+         return {};
+@@ -136,11 +136,8 @@ Stamp Processor::RenderProgram(const Output& current,
+         state.y = b.b2 * value - b.a2 * filtered;
+         value = filtered;
+       }
+-      if (!(std::abs(value) <= 1.0))
+-      {
+-        Discontinuity();
+-        return {};
+-      }
++      // The path never amplifies a peak, but a lossy decoder can already give
++      // one above full scale. Leave it to the output, like in the original.
+       plane.processed[i] = static_cast<float>(value);
+     }
+     // Let tails below the range of float samples settle without changing
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+index 0a5b3d29260bf0da65168c06529fba6b50121e40..dc6e84981ca5fafcf217dff71338553dff418917 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "cores/AudioEngine/Utils/AEPeqProcessor.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <bit>
+ #include <limits>
+@@ -125,11 +126,8 @@ TEST(TestAEPeqProcessor, NeverTagsPartialOutputOrCarriesItIntoTheNextBlock)
+   EXPECT_FALSE(effect->Render(OUTPUT, pair, SIZE_MAX).Matches(0, 17));
+   EXPECT_FALSE(effect->Render(OUTPUT, pair, 3).Matches(0, 17));
+   EXPECT_EQ(1.f, src.front());
+-  // This invalid input would fit after attenuation. It is still outside
+-  // the domain used for the peak estimate and must reject the whole block.
+-  src[0] = 1.1f;
+-  EXPECT_FALSE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
+-  for (float value : {1.1f, std::numeric_limits<float>::infinity(),
++  for (float value : {std::numeric_limits<float>::infinity(),
++                      -std::numeric_limits<float>::infinity(),
+                       std::numeric_limits<float>::quiet_NaN()})
+   {
+     src[0] = 1.f;
+@@ -147,6 +145,38 @@ TEST(TestAEPeqProcessor, NeverTagsPartialOutputOrCarriesItIntoTheNextBlock)
+   EXPECT_EQ(src, dst);
+ }
+ 
++// A lossy decoder can go above full scale for a few samples. The filter must
++// give the same as for a quieter copy of the sound, during and after the peak.
++TEST(TestAEPeqProcessor, PeaksAboveFullScaleStayFiltered)
++{
++  constexpr size_t count = 256;
++  auto loud = Start();
++  auto quiet = Start();
++  ASSERT_TRUE(loud && quiet);
++  size_t above = 0;
++  for (size_t block = 0; block < 4; ++block)
++  {
++    std::array<float, 2 * count> src{}, half{}, dst{}, expected{};
++    for (size_t i = 0; i < count; ++i)
++    {
++      src[2 * i] = static_cast<float>(1.4 * std::sin(0.05 * (block * count + i)));
++      src[2 * i + 1] = i % 100 == 7 ? -1.25f : 0.5f;
++      above += std::abs(src[2 * i]) > 1.f;
++    }
++    std::transform(src.begin(), src.end(), half.begin(), [](float value) { return value / 2; });
++    const Plane planes[]{{src, dst}};
++    const Plane reference[]{{half, expected}};
++    ASSERT_TRUE(quiet->Render(OUTPUT, reference, count).Matches(0, 17));
++    ASSERT_TRUE(loud->Render(OUTPUT, planes, count).Matches(0, 17)) << "block " << block;
++    for (size_t i = 0; i < count; ++i)
++    {
++      ASSERT_NEAR(2 * expected[2 * i], dst[2 * i], 1.e-6);
++      ASSERT_EQ(src[2 * i + 1], dst[2 * i + 1]);
++    }
++  }
++  EXPECT_GT(above, count);
++}
++
+ TEST(TestAEPeqProcessor, AStaleRendererCannotRestartItself)
+ {
+   const std::array<float, 2> src{1.f, 0.f};
