@@ -276,6 +276,10 @@ if (menu and re.findall(r'strings\.Get\((\d+)\)', menu[1]) == ['65803', '13000',
 # against the English source in every language. It must never hide a missing skin mapping.
 audio = {65800, 65801, 65804, 65805, 65806, 65807, 65808}
 bitmap = set(range(65820, 65830))
+# The equalizer, the wait for a slow display and the badges of a video that starts are core strings as well.
+others = {65838, 65839, 65900, 65901, 65910, 65911}
+check(others.issubset(hades) and not others.intersection(mapped),
+      'the equalizer, the wait for the display and the start badges use core strings in every skin')
 check(bitmap.issubset(hades) and not bitmap.intersection(mapped),
       'bitmap subtitle choices use core strings in every skin')
 switch = root.find(".//setting[@id='subtitles.bitmapposition']")
@@ -314,7 +318,7 @@ problems = []
 for language in sorted(languages):
     f = overlay / language / 'strings.po'
     po = f.read_text(encoding='utf-8') if f.is_file() else ''
-    for i in sorted(audio | bitmap | {65802, 65803}):
+    for i in sorted(audio | bitmap | others | {65802, 65803}):
         en, tr = entry(core, i), entry(po, i)
         if not en or not tr or not tr[1].strip() or en[0] != tr[0] or po.count(f'msgctxt "#{i}"') != 1:
             problems.append(f'{language} #{i}')
@@ -343,7 +347,7 @@ for lang in sorted(languages):
         if not en or not tr or en[0] != tr[0] or not all(token in tr[1] for token in ('AMD', 'HDMI', 'VRR', 'HDR10+')):
             amd_bad.append(f'{lang} #{i}')
 check(not amd_bad, f'AMD HDMI label and help in all languages {amd_bad[:8]}')
-unmapped = [i for i in hades if i not in mapped and not (overlay_ok and i in (audio | bitmap))]
+unmapped = [i for i in hades if i not in mapped and not (overlay_ok and i in (audio | bitmap | others))]
 check(not unmapped, f'every Hades setting string is mapped to Estuary or checked in the core overlay '
                     f'({len(hades)} strings){": not #" + ", #".join(map(str, unmapped)) if unmapped else ""}')
 bad = []

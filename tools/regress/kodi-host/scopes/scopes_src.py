@@ -247,10 +247,13 @@ need(re.search(r'#define WINDOW_DIALOG_HADES_SCOPES 10198\n', ids) is not None a
 need('{"hadesscopes", WINDOW_DIALOG_HADES_SCOPES},' in read('xbmc/input/WindowTranslator.cpp'),
      'its window named hadesscopes')
 gwm = read('xbmc/guilib/GUIWindowManager.cpp')
-need('#ifdef HAVE_DVBRIDGE\n  Add(new CGUIDialogHadesScopes);\n#endif\n' in gwm and
-     '#ifdef HAVE_DVBRIDGE\n    DestroyWindow(WINDOW_DIALOG_HADES_SCOPES);\n#endif\n' in gwm,
+need(re.search(r'#ifdef HAVE_DVBRIDGE\n(?:  Add\(new CGUIDialogHades\w+\);\n)*  Add\(new CGUIDialogHadesScopes\);\n'
+               r'(?:  Add\(new CGUIDialogHades\w+\);\n)*#endif\n', gwm) is not None and
+     re.search(r'#ifdef HAVE_DVBRIDGE\n(?:    DestroyWindow\(WINDOW_DIALOG_HADES_\w+\);\n)*'
+               r'    DestroyWindow\(WINDOW_DIALOG_HADES_SCOPES\);\n(?:    DestroyWindow\(WINDOW_DIALOG_HADES_\w+\);\n)*'
+               r'#endif\n', gwm) is not None,
      'its window made and let go with the others, with the bridge')
-need(re.search(r'if\(ENABLE_DVBRIDGE\)\n  list\(APPEND SOURCES GUIDialogHadesScopes\.cpp\)',
+need(re.search(r'if\(ENABLE_DVBRIDGE\)\n  list\(APPEND SOURCES [\w.\s]*GUIDialogHadesScopes\.cpp\)',
                read('xbmc/dialogs/CMakeLists.txt')) is not None and
      'list(APPEND SOURCES HadesScopesGL.cpp HadesScopesService.cpp)' in read(VR + 'CMakeLists.txt'),
      'built with the bridge')

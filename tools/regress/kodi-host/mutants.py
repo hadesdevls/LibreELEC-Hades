@@ -64,6 +64,8 @@ FTTF = 'xbmc/guilib/GUIFontTTF.cpp'
 FPO, OWN = G + 'FramePackedOwn.h', G + 'OwnScanout.cpp'
 HWMON = 'xbmc/platform/linux/HwmonSensors.h'
 DWAIT = 'xbmc/windowing/gbm/DisplayWait.h'
+BADGES = 'xbmc/utils/StartBadges.h'
+BADGESD = 'xbmc/dialogs/GUIDialogHadesBadges'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
 LS, WSG, EGLES = G + 'drm/LinkStatus.h', G + 'WinSystemGbm.cpp', G + 'WinSystemGbmGLESContext.cpp'
 FPO_GATE = '  return framePackedByOffsets && gles && window == Asked::REFUSED;'
@@ -9646,6 +9648,25 @@ MUTANTS += [
       {'display_wait': 1}),
     m('dwait-every-signal', DWAIT, [('return std::exchange(m_video, video) != video;', 'return m_video = video, true;')],
       {'display_wait': 2}),
+    # the badges of a video that starts (StartBadges.h, GUIDialogHadesBadges)
+    m('badges-source', EGLES, [('        m_outputSent, value("hades.dv.state") == "native"', '        value("hades.src.hdrtype"), value("hades.dv.state") == "native"')],
+      {'start_badges_src': 1}),
+    m('badges-missing-layer', BADGES, [('native && (layers == "FEL" || layers == "MEL") ? layers : ""', 'native ? layers : ""')],
+      {'start_badges': 3}),
+    m('badges-sdr-always', BADGES, [('output == "sdr" && !source.empty() && source != "sdr"', 'output == "sdr"')],
+      {'start_badges': 2}),
+    m('badges-atmos-of-the-file', BADGES, [('  if (sent == "ac3")\n    return {"Dolby Digital", ""};',
+                                            '  if (sent == "ac3")\n    return {codec == "truehd_atmos" ? "Dolby Atmos" : "Dolby Digital", ""};')],
+      {'start_badges': 1}),
+    m('badges-early', EGLES, [('step.state == SUM::State::READY, badges);', 'true, badges);')], {'start_badges_src': 1}),
+    m('badges-stay', BADGES, [('m_shownMs >= SHOWN_MS || ', '')], {'start_badges': 4}),
+    m('badges-over-controls', BADGES, [('!m_done && free && ', '!m_done && ')], {'start_badges': 2}),
+    m('badges-no-limit', BADGES, [(' || now - *m_settled >= GIVE_UP_MS', '')], {'start_badges': 1}),
+    m('badges-old-video', BADGES, [('m_ready = video && ready;', 'm_ready = ready;')], {'start_badges': 1}),
+    m('badges-takes-keys', BADGESD + '.h', [('  bool OnAction(const CAction& /*action*/) override { return false; }\n', '')],
+      {'start_badges_src': 1}),
+    m('badges-word-unset', BADGESD + '.cpp', [('hades.badges.sounddetail', 'hades.badges.detail')],
+      {'start_badges_src': 1}),
     m('dwait-not-after-stall', EGLES, [('    StartDisplayReset();\n', '')], {'display_wait_src': 1}),
     m('dwait-takes-ok-of-question', 'xbmc/application/Application.cpp',
       [('      !CServiceBroker::GetGUI()->GetWindowManager().HasModalDialog(true) &&\n'

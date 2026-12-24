@@ -50,6 +50,7 @@ def fixture(root):
 '''
     yield between(output, '  const bool page = force ?', '  // Hades: the kind of signal, for')
     yield '  namespace SUM = KODI::UTILS::PLAYBACK_SUMMARY;\n  auto& facts = film;\n'
+    yield '  const int badges = 0; // what they say: viewing/start_badges_test.cpp\n'
     yield between(summary, '  const auto nowMs =', '    if (step.state == SUM::State::READY)')
     yield '  }\n}\n'
     yield 'void Output::PublishPlayerInfo(bool summary, std::optional<bool> visible)\n{\n'

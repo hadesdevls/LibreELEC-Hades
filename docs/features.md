@@ -79,6 +79,12 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **Where.** *Settings > Player > Videos > Show the playback mode when a video starts*. Off by default.
 
+### Badges with the formats that go out
+
+**What it does.** When a video starts, two badges appear in the upper left corner for six seconds: the format of the picture and that of the sound, for example "Dolby Vision FEL" and "Dolby Atmos TrueHD". They say what your display and your sound system are sent, not what the file has: if a Dolby Vision film goes out as HDR10, the badge says HDR10, and if Dolby Atmos is decoded in the PC, it says PCM.
+
+**Where.** *Settings > Player > Videos > Show badges when a video starts*. Off by default.
+
 ### Dolby Vision for the menus
 
 **What it does.** Keeps the TV in Dolby Vision while you browse, so that a Dolby Vision film starts without the TV changing its picture mode. The menus look as the TV shows Dolby Vision, which can differ from its SDR look.

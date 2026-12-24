@@ -315,6 +315,10 @@ stage_settings() {
   # (2.0: the reset of Hades; a setting of Hades in neither of its lists)
   st_mutant reset-list xbmc/settings/DisplaySettings.cpp "t = t.replace('    \"videoscreen.hadestwopictures\",\n', '', 1)" \
     "a copy where Two pictures is in neither list of Reset the settings of LibreELEC Hades"
+  # (2.1: a setting whose strings are only in the core and its overlays)
+  st_mutant overlay system/language-overlay/resource.language.de_de/strings.po \
+    "import re; t = re.sub(r'(msgctxt \"#65911\"\nmsgid \"[^\"\n]*\"\nmsgstr \")[^\"\n]*\"', r'\1\"', t, count=1)" \
+    "a copy whose German overlay does not translate the help of the start badges"
   cat > "$RG_W/override-old-place.xml" <<'XML'
 <?xml version="1.0" encoding="utf-8" ?>
 <settings version="1">

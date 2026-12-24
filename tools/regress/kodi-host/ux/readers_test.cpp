@@ -214,6 +214,10 @@ struct Sensors
     on = true;
   }
 };
+struct CGUIDialogHadesBadges
+{
+  static void Update(std::optional<unsigned int>, bool, int) {}
+};
 struct Output
 {
   struct Comparison

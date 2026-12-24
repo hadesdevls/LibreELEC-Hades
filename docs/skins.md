@@ -116,6 +116,17 @@ Since 2.0 these are published with the player information closed too: once the p
 
 `hades.src.*`, `hades.dv.*`, `hades.out.hdrtype` (`dolbyvision`, `hdr10plus`, `hdr10`, `hlg` or `sdr`, from what the driver holds) and `hades.out.eotf` are published as before 2.0.
 
+## The badges of a video that starts
+
+*Show badges when a video starts* (off by default) shows the formats that go out over the video for six seconds. A skin can draw them itself with a window `DialogHadesBadges.xml`; without it, they are drawn by the window in `system/hades/overlays`, in every skin. Kodi opens and closes the window. It takes no action, so its controls get no focus.
+
+| Property of the window | What it holds |
+| --- | --- |
+| `hades.badges.picture` | `Dolby Vision`, `HDR10+`, `HDR10`, `HLG` or `SDR` (only for a video that is not SDR), or empty |
+| `hades.badges.picturedetail` | `FEL` or `MEL`, while that layer is in the picture, or empty |
+| `hades.badges.sound` | `Dolby Atmos`, `Dolby TrueHD`, `Dolby Digital+`, `Dolby Digital`, `DTS:X`, `DTS-HD MA`, `DTS-HD`, `DTS` or `MLP`, passed through; `PCM`, decoded; or empty |
+| `hades.badges.sounddetail` | What carries the objects, such as `TrueHD`, or the channels of PCM, such as `7.1`, or empty |
+
 ## What the display declares
 
 Published when Kodi starts, after each hot-plug event and each new output, and when the display is another one; every key is set, empty where it does not apply, and all are empty where no EDID could be read.
