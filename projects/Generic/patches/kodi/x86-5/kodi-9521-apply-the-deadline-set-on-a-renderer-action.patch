@@ -1,0 +1,483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Sat, 10 Oct 2026 20:20:06 +0100
+Subject: [PATCH] [UPnP][CUPnPPlayer] Apply the deadline set on a renderer
+ action (#29155)
+
+CUPnPPlayer resets a ten second deadline before each action it waits
+on, but the wait it hands the deadline to never reads it. A renderer
+that stops answering is waited on until Platinum's own sixty second
+HTTP timeout fails the request, twice over when Neptune retries a
+request on a pooled connection.
+
+CGUIDialogBusy::WaitOnEventFor waits for at most a given time and
+reports whether the event arrived, the user cancelled or the time ran
+out. With no busy dialog to show, it waits out the deadline rather than
+reporting the event once displaytime has passed. WaitOnEvent is
+unchanged for its other callers.
+
+The player passes what is left of its deadline. A timeout in the wait
+for PLAYING ends that loop, as the loop condition already did, so a
+renderer that accepts Play and then stops answering is reported as
+started at the deadline, where it used to fail once Platinum gave up.
+A cancel fails the open, at any time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 730298886ecff81436bd7516d47d6e7fb81a3950)
+
+Hades: the wait lets the other threads into the interface until the
+dialog shows, as here.
+---
+ xbmc/dialogs/GUIDialogBusy.cpp           |  52 +++++-
+ xbmc/dialogs/GUIDialogBusy.h             |  30 +++-
+ xbmc/dialogs/test/CMakeLists.txt         |   3 +-
+ xbmc/dialogs/test/TestGUIDialogBusy.cpp  | 220 +++++++++++++++++++++++
+ xbmc/network/upnp/UPnPPlayer.cpp         |   6 +-
+ xbmc/network/upnp/UPnPPlayerController.h |  14 +-
+ 6 files changed, 315 insertions(+), 10 deletions(-)
+ create mode 100644 xbmc/dialogs/test/TestGUIDialogBusy.cpp
+
+diff --git a/xbmc/dialogs/GUIDialogBusy.cpp b/xbmc/dialogs/GUIDialogBusy.cpp
+index 7fdc19d77dc6950792d4fd7706080acc2a24aa78..8a8a17022efd1d8213c5224487974abc56f0dcce 100644
+--- a/xbmc/dialogs/GUIDialogBusy.cpp
++++ b/xbmc/dialogs/GUIDialogBusy.cpp
+@@ -16,6 +16,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "threads/Event.h"
+ #include "threads/IRunnable.h"
++#include "threads/SystemClock.h"
+ #include "threads/Thread.h"
+ #include "utils/log.h"
+ 
+@@ -24,6 +25,7 @@
+ #include <condition_variable>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <system_error>
+ #include <thread>
+ #include <utility>
+@@ -84,19 +86,51 @@ bool CGUIDialogBusy::Wait(IRunnable *runnable, unsigned int displaytime, bool al
+   return true;
+ }
+ 
+-bool CGUIDialogBusy::WaitOnEvent(CEvent &event, unsigned int displaytime /* = 100 */, bool allowCancel /* = true */)
++bool CGUIDialogBusy::WaitOnEvent(CEvent& event,
++                                 unsigned int displaytime /* = 100 */,
++                                 bool allowCancel /* = true */)
+ {
++  return DoWaitOnEvent(event, displaytime, allowCancel, {}) == WaitResult::COMPLETED;
++}
++
++CGUIDialogBusy::WaitResult CGUIDialogBusy::WaitOnEventFor(CEvent& event,
++                                                          std::chrono::milliseconds timeout,
++                                                          unsigned int displaytime /* = 100 */,
++                                                          bool allowCancel /* = true */)
++{
++  return DoWaitOnEvent(event, displaytime, allowCancel, timeout);
++}
++
++CGUIDialogBusy::WaitResult CGUIDialogBusy::DoWaitOnEvent(
++    CEvent& event,
++    unsigned int displaytime,
++    bool allowCancel,
++    std::optional<std::chrono::milliseconds> timeout)
++{
++  XbmcThreads::EndTime<> deadline;
++  if (timeout)
++    deadline.Set(*timeout);
++
++  const auto initialWait{timeout ? std::min(std::chrono::milliseconds(displaytime), *timeout)
++                                 : std::chrono::milliseconds(displaytime)};
++
+   bool cancelled = false;
++  bool timedout = false;
+   bool done;
+   {
+     // Until the dialog shows, the application's thread lets the other threads into the interface
+     // while it waits, as its frames do once it shows (ProcessRenderLoop()): the event may be set
+     // by a thread that needs the interface first, such as a script that reads a window's label.
+     const CFrameMoveGuardExit letOthersIn;
+-    done = event.Wait(std::chrono::milliseconds(displaytime));
++    done = event.Wait(initialWait);
+   }
+   if (!done)
+   {
++    // Nothing below can change the answer once the deadline has passed, and the dialog is not
++    // worth looking up to abandon it.
++    if (timeout && deadline.IsTimePast())
++      return WaitResult::TIMED_OUT;
++
+     auto* dialog = static_cast<CGUIDialogBusy*>(
+         CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_DIALOG_BUSY));
+     if (dialog)
+@@ -116,6 +150,11 @@ bool CGUIDialogBusy::WaitOnEvent(CEvent &event, unsigned int displaytime /* = 10
+           cancelled = true;
+           break;
+         }
++        if (timeout && deadline.IsTimePast())
++        {
++          timedout = true;
++          break;
++        }
+       }
+ 
+       if (--dialog->m_waiters == 0)
+@@ -124,8 +163,15 @@ bool CGUIDialogBusy::WaitOnEvent(CEvent &event, unsigned int displaytime /* = 10
+         dialog->ProcessRenderLoop(false); // Force repaint.
+       }
+     }
++    else if (timeout)
++    {
++      const CFrameMoveGuardExit letOthersIn;
++      timedout = !event.Wait(deadline.GetTimeLeft());
++    }
+   }
+-  return !cancelled;
++  if (cancelled)
++    return WaitResult::CANCELLED;
++  return timedout ? WaitResult::TIMED_OUT : WaitResult::COMPLETED;
+ }
+ 
+ namespace
+diff --git a/xbmc/dialogs/GUIDialogBusy.h b/xbmc/dialogs/GUIDialogBusy.h
+index 26ca55274073ce3027610ddf042ed7bae01ab970..44a795678f6add73672046bc5534f7d33bea0ac6 100644
+--- a/xbmc/dialogs/GUIDialogBusy.h
++++ b/xbmc/dialogs/GUIDialogBusy.h
+@@ -11,8 +11,10 @@
+ #include "guilib/GUIDialog.h"
+ 
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <functional>
++#include <optional>
+ 
+ class IRunnable;
+ class CEvent;
+@@ -39,7 +41,28 @@ public:
+    \param allowCancel whether the user can cancel the wait, defaults to true.
+    \return true if the event completed, false if cancelled.
+    */
+-  static bool WaitOnEvent(CEvent &event, unsigned int displaytime = 100, bool allowCancel = true);
++  static bool WaitOnEvent(CEvent& event, unsigned int displaytime = 100, bool allowCancel = true);
++
++  //! \brief How a wait on an event ended.
++  enum class WaitResult
++  {
++    COMPLETED, //!< the event was set
++    CANCELLED, //!< the user cancelled the wait
++    TIMED_OUT, //!< the timeout passed first
++  };
++
++  /*! \brief Wait on an event for at most \p timeout, displaying the busy dialog as WaitOnEvent
++   does.
++   \param event the CEvent to wait on.
++   \param timeout how long to wait for the event.
++   \param displaytime the time in ms to wait prior to showing the busy dialog (defaults to 100ms)
++   \param allowCancel whether the user can cancel the wait, defaults to true.
++   \return how the wait ended.
++   */
++  static WaitResult WaitOnEventFor(CEvent& event,
++                                   std::chrono::milliseconds timeout,
++                                   unsigned int displaytime = 100,
++                                   bool allowCancel = true);
+ 
+   /*! \brief Hades: run work on a thread of its own while the calling thread waits as
+    WaitOnEvent() does (the interface drawn and taking input, the busy dialog after displaytime ms).
+@@ -64,6 +87,11 @@ public:
+   static void FinishDetached();
+ 
+ private:
++  static WaitResult DoWaitOnEvent(CEvent& event,
++                                  unsigned int displaytime,
++                                  bool allowCancel,
++                                  std::optional<std::chrono::milliseconds> timeout);
++
+   CGUIDialogBusy();
+   ~CGUIDialogBusy() override;
+ 
+diff --git a/xbmc/dialogs/test/CMakeLists.txt b/xbmc/dialogs/test/CMakeLists.txt
+index fb22c63b3c216dd057cb7e0323a31bf9377db7c7..998b84a9943da3bff3125ba7f997465ca4413ad0 100644
+--- a/xbmc/dialogs/test/CMakeLists.txt
++++ b/xbmc/dialogs/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestGUIDialogExtendedProgressBar.cpp)
++set(SOURCES TestGUIDialogBusy.cpp
++            TestGUIDialogExtendedProgressBar.cpp)
+ set(HEADERS)
+ 
+ core_add_test_library(dialogs_test)
+diff --git a/xbmc/dialogs/test/TestGUIDialogBusy.cpp b/xbmc/dialogs/test/TestGUIDialogBusy.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e8c9008feff5495b8f47a728c5597eba680b202
+--- /dev/null
++++ b/xbmc/dialogs/test/TestGUIDialogBusy.cpp
+@@ -0,0 +1,220 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "ServiceBroker.h"
++#include "dialogs/GUIDialogBusy.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIWindowManager.h"
++#include "rendering/RenderSystem.h"
++#include "threads/Event.h"
++#include "windowing/WinSystem.h"
++
++#include <chrono>
++#include <memory>
++#include <thread>
++
++#include <gtest/gtest.h>
++
++using namespace std::chrono_literals;
++using WaitResult = CGUIDialogBusy::WaitResult;
++
++namespace
++{
++// Every test here keeps the timeout at or under displaytime, so the wait is answered before the
++// busy dialog is looked up. That lookup needs a GUI component and a windowing system, and the test
++// environment registers neither. Raising the timeout past this would crash rather than fail.
++constexpr unsigned int DISPLAY_TIME{5000};
++
++// The deadline is held in whole milliseconds, so a wait can end up to one short of it.
++constexpr std::chrono::milliseconds DEADLINE_RESOLUTION{1};
++
++std::chrono::milliseconds Elapsed(const std::chrono::steady_clock::time_point start)
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
++                                                               start);
++}
++
++// Enough of a windowing system for CGUIWindowManager::GetWindow, which takes the graphics context
++// lock. Duplicated from xbmc/guilib/test/TestGUIWindowOnAction.cpp rather than shared, to keep this
++// change to the files it already touches.
++class CTestRenderSystem : public CRenderSystemBase
++{
++public:
++  bool InitRenderSystem() override { return true; }
++  bool DestroyRenderSystem() override { return true; }
++  bool ResetRenderSystem(int width, int height) override { return true; }
++  bool BeginRender() override { return true; }
++  bool EndRender() override { return true; }
++  void PresentRender(bool rendered, bool videoLayer) override {}
++  bool ClearBuffers(KODI::UTILS::COLOR::Color color) override { return true; }
++  bool IsExtSupported(const char* extension) const override { return false; }
++  void SetViewPort(const CRect& viewPort) override {}
++  void GetViewPort(CRect& viewPort) override {}
++  void SetScissors(const CRect& rect) override {}
++  void ResetScissors() override {}
++  void CaptureStateBlock() override {}
++  void ApplyStateBlock() override {}
++  void SetCameraPosition(const CPoint& camera,
++                         int screenWidth,
++                         int screenHeight,
++                         float stereoFactor) override
++  {
++  }
++};
++
++class CTestWinSystem : public CWinSystemBase
++{
++public:
++  CRenderSystemBase* GetRenderSystem() override { return &m_renderSystem; }
++  bool CreateNewWindow(const std::string& name, bool fullScreen, RESOLUTION_INFO& res) override
++  {
++    return true;
++  }
++  bool ResizeWindow(int newWidth, int newHeight, int newLeft, int newTop) override { return true; }
++  bool SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool blankOtherDisplays) override
++  {
++    return true;
++  }
++  void Register(IDispResource* resource) override {}
++  void Unregister(IDispResource* resource) override {}
++
++private:
++  CTestRenderSystem m_renderSystem;
++};
++
++// A GUI carrying nothing but an empty window manager, so the busy dialog is looked up and not
++// found - the branch a caller reaches when the dialog is unavailable.
++class CTestGUIComponent : public CGUIComponent
++{
++public:
++  CTestGUIComponent() : CGUIComponent(false)
++  {
++    m_pWindowManager = std::make_unique<CGUIWindowManager>();
++    CServiceBroker::RegisterGUI(this);
++  }
++};
++} // unnamed namespace
++
++TEST(TestGUIDialogBusy, ATimeoutEndsTheWait)
++{
++  CEvent event;
++  const auto start{std::chrono::steady_clock::now()};
++
++  EXPECT_EQ(WaitResult::TIMED_OUT,
++            CGUIDialogBusy::WaitOnEventFor(event, 200ms, DISPLAY_TIME, true));
++
++  // the wait ends on its own deadline rather than running on to displaytime
++  const auto elapsed{Elapsed(start)};
++  EXPECT_GE(elapsed, 200ms - DEADLINE_RESOLUTION);
++  EXPECT_LT(elapsed, 1000ms);
++}
++
++TEST(TestGUIDialogBusy, AZeroTimeoutEndsTheWaitAtOnce)
++{
++  CEvent event;
++  const auto start{std::chrono::steady_clock::now()};
++
++  EXPECT_EQ(WaitResult::TIMED_OUT, CGUIDialogBusy::WaitOnEventFor(event, 0ms, DISPLAY_TIME, true));
++
++  EXPECT_LT(Elapsed(start), 200ms);
++}
++
++TEST(TestGUIDialogBusy, AnEventArrivingBeforeTheTimeoutIsNotATimeout)
++{
++  CEvent event;
++  std::thread setter(
++      [&event]()
++      {
++        std::this_thread::sleep_for(30ms);
++        event.Set();
++      });
++
++  const auto start{std::chrono::steady_clock::now()};
++
++  // the deadline is armed and must not be what ends this wait
++  EXPECT_EQ(WaitResult::COMPLETED,
++            CGUIDialogBusy::WaitOnEventFor(event, 500ms, DISPLAY_TIME, true));
++  EXPECT_LT(Elapsed(start), 500ms);
++
++  setter.join();
++}
++
++TEST(TestGUIDialogBusy, AnEventAlreadySetNeverWaits)
++{
++  CEvent event;
++  event.Set();
++
++  const auto start{std::chrono::steady_clock::now()};
++  EXPECT_EQ(WaitResult::COMPLETED,
++            CGUIDialogBusy::WaitOnEventFor(event, 200ms, DISPLAY_TIME, true));
++  EXPECT_LT(Elapsed(start), 200ms);
++}
++
++TEST(TestGUIDialogBusy, AZeroTimeoutStillSeesAnEventAlreadySet)
++{
++  CEvent event;
++  event.Set();
++
++  EXPECT_EQ(WaitResult::COMPLETED, CGUIDialogBusy::WaitOnEventFor(event, 0ms, DISPLAY_TIME, true));
++}
++
++TEST(TestGUIDialogBusy, AnUnsetTimeoutIsNotEndedByADeadline)
++{
++  CEvent event;
++  std::thread setter(
++      [&event]()
++      {
++        std::this_thread::sleep_for(50ms);
++        event.Set();
++      });
++
++  // the three argument form every other caller uses
++  EXPECT_TRUE(CGUIDialogBusy::WaitOnEvent(event, DISPLAY_TIME, true));
++
++  setter.join();
++}
++
++TEST(TestGUIDialogBusy, ATimeoutEndsTheWaitWithNoBusyDialogToShow)
++{
++  CTestWinSystem winSystem;
++  CServiceBroker::RegisterWinSystem(&winSystem);
++  {
++    CTestGUIComponent gui;
++
++    CEvent event;
++    const auto start{std::chrono::steady_clock::now()};
++
++    // longer than displaytime, so the dialog is looked up: without one, master returned at once
++    // and reported the event had arrived
++    EXPECT_EQ(WaitResult::TIMED_OUT, CGUIDialogBusy::WaitOnEventFor(event, 400ms, 100, true));
++    EXPECT_GE(Elapsed(start), 400ms - DEADLINE_RESOLUTION);
++  }
++  CServiceBroker::UnregisterWinSystem();
++}
++
++TEST(TestGUIDialogBusy, AnEventArrivesWithNoBusyDialogToShow)
++{
++  CTestWinSystem winSystem;
++  CServiceBroker::RegisterWinSystem(&winSystem);
++  {
++    CTestGUIComponent gui;
++
++    CEvent event;
++    std::thread setter(
++        [&event]()
++        {
++          std::this_thread::sleep_for(150ms);
++          event.Set();
++        });
++
++    EXPECT_EQ(WaitResult::COMPLETED, CGUIDialogBusy::WaitOnEventFor(event, 2000ms, 100, true));
++
++    setter.join();
++  }
++  CServiceBroker::UnregisterWinSystem();
++}
+diff --git a/xbmc/network/upnp/UPnPPlayer.cpp b/xbmc/network/upnp/UPnPPlayer.cpp
+index 59b6648eb2af48a5f51e5bc564644e2a6f62e6b5..9918d0198784cc4dd882c565b6bd7a9f3c7c2252 100644
+--- a/xbmc/network/upnp/UPnPPlayer.cpp
++++ b/xbmc/network/upnp/UPnPPlayer.cpp
+@@ -202,7 +202,11 @@ int CUPnPPlayer::PlayFile(const CFileItem& file,
+   {
+     // Wait for the reply before reading the state, or the first pass sees the old file's state.
+     NPT_CHECK_LABEL_SEVERE(m_delegate->SendGetTransportInfo(action), failed_waitplaying);
+-    NPT_CHECK_LABEL_SEVERE(m_delegate->WaitForReply(*action, timeout), failed_waitplaying);
++    const NPT_Result waited = m_delegate->WaitForReply(*action, timeout);
++    // The deadline ends this loop, as the loop condition does, rather than failing the open
++    if (waited == NPT_ERROR_TIMEOUT)
++      break;
++    NPT_CHECK_LABEL_SEVERE(waited, failed_waitplaying);
+ 
+     const NPT_String transportStatus = action->GetTransportStatus();
+     const NPT_String transportState = action->GetTransportState();
+diff --git a/xbmc/network/upnp/UPnPPlayerController.h b/xbmc/network/upnp/UPnPPlayerController.h
+index 10a56746baf6fdf0a9487b21c949cebd20fb0c6e..0a02435992fc4a43a591943c9316dd1214975607 100644
+--- a/xbmc/network/upnp/UPnPPlayerController.h
++++ b/xbmc/network/upnp/UPnPPlayerController.h
+@@ -29,15 +29,21 @@
+ namespace UPNP
+ {
+ 
++//! NPT_ERROR_TIMEOUT when the deadline passes, NPT_FAILURE when the user cancels.
+ inline NPT_Result WaitOnEvent(CEvent& event, XbmcThreads::EndTime<>& timeout)
+ {
+   if (event.Wait(std::chrono::milliseconds(0)))
+     return NPT_SUCCESS;
+ 
+-  if (!CGUIDialogBusy::WaitOnEvent(event))
+-    return NPT_FAILURE;
+-
+-  return NPT_SUCCESS;
++  switch (CGUIDialogBusy::WaitOnEventFor(event, timeout.GetTimeLeft()))
++  {
++    case CGUIDialogBusy::WaitResult::COMPLETED:
++      return NPT_SUCCESS;
++    case CGUIDialogBusy::WaitResult::TIMED_OUT:
++      return NPT_ERROR_TIMEOUT;
++    default:
++      return NPT_FAILURE;
++  }
+ }
+ 
+ class CUPnPPlayerController : public PLT_MediaControllerDelegate
