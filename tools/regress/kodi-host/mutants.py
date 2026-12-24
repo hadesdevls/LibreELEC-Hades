@@ -2798,6 +2798,25 @@ MUTANTS = [
     m('dirtyeyes-caller-ages-every-call', 'xbmc/guilib/GUIWindowManager.cpp',
       [('  if (KODI::GUILIB::DIRTY_REGION_AGING::StartsFrame(\n          CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView()))',
         '  if (true)')], {'dirtyeyes': 1}),
+    # (3.0: the eyes of a 3D output swapped, and those of a film inverted; swapeyes_test.cpp)
+    m('swapeyes-place-stays', 'xbmc/windowing/GraphicContext.cpp',
+      [('PlaceOf(m_stereoView, m_eyesSwapped) ==', 'PlaceOf(m_stereoView, false) ==')], {'swapeyes': 60}),
+    m('swapeyes-colours-stay', 'xbmc/windowing/GraphicContext.cpp',
+      [('PlaceOf(m_stereoView, m_eyesSwapped));', 'PlaceOf(m_stereoView, false));')], {'swapeyes': 18}),
+    m('swapeyes-moves-without-an-eye', 'xbmc/guilib/StereoOutputChoice.h',
+      [('  if (!swapped || view == RenderStereoView::OFF)', '  if (!swapped)')], {'swapeyes': 3}),
+    m('swapeyes-frame-not-drawn-again', 'xbmc/guilib/StereoscopicsManager.cpp',
+      [('      gui->GetWindowManager().MarkDirty();\n', '      (void)gui;\n')], {'swapeyes': 12}),
+    m('swapeyes-in-2d', 'xbmc/guilib/StereoOutputChoice.h',
+      [('mode != RenderStereoMode::OFF && mode != RenderStereoMode::MONO &&\n         mode', 'mode != RenderStereoMode::OFF &&\n         mode')],
+      {'swapeyes': 2}),
+    m('swapeyes-held-for-the-other-eye', EGLES_B, [(' &&\n                     base.view == m_convertAskedEye;', ';', 2)],
+      {'swapeyes': 2}),
+    m('swapeyes-view-not-given', G + 'WinSystemGbmGLESStereo.cpp', [('    part.view = parts[i].view + 1;\n', '')],
+      {'swapeyes': 1}),
+    m('swapeyes-invert-by-hand-only-before', 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp',
+      [('    if (m_processInfo.GetVideoSettings().m_StereoInvert)\n', '    if (m_processInfo.GetVideoSettings().m_StereoInvert &&\n        m_processInfo.GetVideoSettings().m_StereoMode != 0)\n')],
+      {'swapeyes': 18}),
     # ---- 1.2.2: the subtitles of a 3D output, the Atmos badge, holding Start, a 3D Dolby Vision video in the player
     # information (pc3d_test.cpp)
     # (1.2.3: the rule of 1.2.2, the ratio as it is: four times as wide side by side)

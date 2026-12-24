@@ -538,6 +538,12 @@ Nothing gets louder than it was. A change is heard without a click, and can be u
 
 **Where.** The same settings as 3D Blu-ray. Seen in frame packing on a JVC projector with a Radeon RX 7600, both views decoded on the processor: a commercial film and a Dolby Vision profile 20 file, and HDR10 in 3D (issue #34); and on XGIMI projectors with a Ryzen 7 H 255 (Radeon 780M), a Dolby Vision profile 20 film in frame packing, also decoded on the processor. On the same Radeon RX 7600, the graphics card has decoded the first view of two films from start to end. On Intel graphics, that part is checked with the ITU-T test streams.
 
+### The eyes of a 3D picture, swapped
+
+**What it does.** Some active glasses (DLP-Link) take one eye for the other at random each time they are turned on: depth looks wrong, and what is near seems far. One key gives each eye the picture of the other one: the film, its subtitles and the menus together, in every 3D output (frame packing, side by side, top and bottom, interlaced and anaglyph) and for every kind of 3D video. It says so on the screen, lasts until it is pressed again or Kodi is closed, and is not kept with the film.
+
+**Where.** Ctrl+Shift+E on a keyboard, or the blue key of a remote held down, while the video is on the screen; *Swap the eyes* in the 3D menu of the player and in its video settings; or the action `StereoSwapEyes` on any key of a keymap. For a film whose own two pictures are the wrong way round, use *Invert stereoscopic 3D mode (flip eyes)* in the player's video settings instead: it changes only the film, is kept with it, and works for every 3D video, also for 3D Blu-ray and MV-HEVC.
+
 ### Subtitles and menus over 3D
 
 **What it does.** A 3D Blu-ray tells the player how far in front of the screen to put each subtitle. Where a 3D video does not (MV-HEVC, side by side, top and bottom, a remux without it), Hades measures how near the picture comes where the subtitle goes and puts the subtitle just in front, gliding forward when it has to and never jumping while it is shown, within a comfortable limit. The menus and the player information open in front of the picture too.
