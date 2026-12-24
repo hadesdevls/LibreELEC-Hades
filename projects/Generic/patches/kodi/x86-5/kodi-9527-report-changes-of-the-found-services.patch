@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 12 Dec 2026 23:33:28 +0000
+Subject: [PATCH] [Zeroconf] Report changes of the found services
+
+The platform browsers send a path update for zeroconf:// when they find
+or lose a service, which only refreshes an open "Zeroconf browser" list.
+Let other code follow those changes too: SetServicesChangedCallback()
+sets a function that each platform browser calls after it found or lost
+services. It runs on the browser's thread, outside the lock that guards
+it, so it can set another one.
+
+A later commit uses it to update smb:// when SMB servers are announced
+after it was listed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 36887c18cb9f8f16e25cbadf80ca1ceafcb1c255)
+---
+ xbmc/network/ZeroconfBrowser.cpp              | 18 ++++++++++
+ xbmc/network/ZeroconfBrowser.h                | 16 +++++++--
+ xbmc/network/mdns/ZeroconfBrowserMDNS.cpp     |  1 +
+ xbmc/network/test/TestZeroconfBrowser.cpp     | 35 +++++++++++++++++++
+ .../network/ZeroconfBrowserAndroid.cpp        |  1 +
+ .../darwin/network/ZeroconfBrowserDarwin.cpp  |  1 +
+ .../network/zeroconf/ZeroconfBrowserAvahi.cpp |  2 ++
+ 7 files changed, 72 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/network/ZeroconfBrowser.cpp b/xbmc/network/ZeroconfBrowser.cpp
+index 353c3270ffa98b362ce463bcdf6bf6df2d01adc3..ee3c6f0de264c9988772e14b5e41da8d6cfaaaaf 100644
+--- a/xbmc/network/ZeroconfBrowser.cpp
++++ b/xbmc/network/ZeroconfBrowser.cpp
+@@ -111,6 +111,24 @@ bool CZeroconfBrowser::RemoveServiceType(const std::string& fcr_service_type)
+   return true;
+ }
+ 
++void CZeroconfBrowser::SetServicesChangedCallback(std::function<void()> callback)
++{
++  std::unique_lock lock(m_servicesChangedMutex);
++  m_servicesChanged = std::move(callback);
++}
++
++void CZeroconfBrowser::ServicesChanged()
++{
++  std::function<void()> callback;
++  {
++    std::unique_lock lock(m_servicesChangedMutex);
++    callback = m_servicesChanged;
++  }
++  // Outside the lock, so the callback can set another one
++  if (callback)
++    callback();
++}
++
+ std::vector<CZeroconfBrowser::ZeroconfService> CZeroconfBrowser::GetFoundServices()
+ {
+   std::unique_lock lock(*mp_crit_sec);
+diff --git a/xbmc/network/ZeroconfBrowser.h b/xbmc/network/ZeroconfBrowser.h
+index 8fa67fd44f05b7cafeea68578195c40b063c3e79..9d66771cd94776e831d9d7ce9b106d9f9187d77c 100644
+--- a/xbmc/network/ZeroconfBrowser.h
++++ b/xbmc/network/ZeroconfBrowser.h
+@@ -8,10 +8,12 @@
+ 
+ #pragma once
+ 
+-#include <string>
++#include <functional>
++#include <map>
++#include <mutex>
+ #include <set>
++#include <string>
+ #include <vector>
+-#include <map>
+ 
+ #ifdef TARGET_WINDOWS
+ #undef SetPort // WIN32INCLUDES this is defined as SetPortA in WinSpool.h which is being included _somewhere_
+@@ -126,6 +128,10 @@ public:
+   /// @return false if it was not found
+   bool RemoveServiceType(const std::string& fcr_service_type);
+ 
++  /// set the function to call when the found services change, replacing an earlier one
++  /// @param callback called on the thread of the platform browser, so it must not block
++  void SetServicesChangedCallback(std::function<void()> callback);
++
+ protected:
+   //singleton: we don't want to get instantiated nor copied or deleted from outside
+   CZeroconfBrowser();
+@@ -139,6 +145,9 @@ protected:
+   virtual std::vector<ZeroconfService> doGetFoundServices() = 0;
+   virtual bool doResolveService(ZeroconfService& fr_service, double f_timeout) = 0;
+ 
++  // for the platform browsers: call after services were found or lost
++  void ServicesChanged();
++
+ private:
+   struct ServiceInfo
+   {
+@@ -151,6 +160,9 @@ private:
+   tServices m_services;
+   bool m_started = false;
+ 
++  std::mutex m_servicesChangedMutex;
++  std::function<void()> m_servicesChanged;
++
+   static CZeroconfBrowser* smp_instance;
+ };
+ #include <iostream>
+diff --git a/xbmc/network/mdns/ZeroconfBrowserMDNS.cpp b/xbmc/network/mdns/ZeroconfBrowserMDNS.cpp
+index d3ce83aecd132c5464319fe4ec76a7ebb15a768b..48d23297e797666312feab3ff643557ebc6ab2c4 100644
+--- a/xbmc/network/mdns/ZeroconfBrowserMDNS.cpp
++++ b/xbmc/network/mdns/ZeroconfBrowserMDNS.cpp
+@@ -89,6 +89,7 @@ void DNSSD_API CZeroconfBrowserMDNS::BrowserCallback(DNSServiceRef browser,
+       CLog::Log(
+           LOGDEBUG,
+           "ZeroconfBrowserMDNS::BrowserCallback sent source update announce for path zeroconf://");
++      p_this->ServicesChanged();
+     }
+   }
+   else
+diff --git a/xbmc/network/test/TestZeroconfBrowser.cpp b/xbmc/network/test/TestZeroconfBrowser.cpp
+index 376acba7abea8e7260241f40596ed8cda90562dd..44458cfd20a0dea0585e8f63d57b3a34a7eb06ef 100644
+--- a/xbmc/network/test/TestZeroconfBrowser.cpp
++++ b/xbmc/network/test/TestZeroconfBrowser.cpp
+@@ -25,6 +25,9 @@ public:
+   std::set<std::string> m_browsing;
+   bool m_failAdd = false;
+ 
++  // What a platform browser does when it finds or loses a service
++  void FindService() { ServicesChanged(); }
++
+ protected:
+   bool doAddServiceType(const std::string& type) override
+   {
+@@ -84,3 +87,35 @@ TEST(TestZeroconfBrowser, RestartBrowsesTypesAgain)
+   browser.Start();
+   EXPECT_TRUE(browser.m_browsing.contains(TEST_TYPE));
+ }
++
++TEST(TestZeroconfBrowser, ServicesChangedCallsCallback)
++{
++  CTestZeroconfBrowser browser;
++  browser.FindService(); // no callback set
++
++  int first = 0;
++  browser.SetServicesChangedCallback([&first] { ++first; });
++  browser.FindService();
++  EXPECT_EQ(1, first);
++
++  int second = 0;
++  browser.SetServicesChangedCallback([&second] { ++second; });
++  browser.FindService();
++  EXPECT_EQ(1, first);
++  EXPECT_EQ(1, second);
++}
++
++TEST(TestZeroconfBrowser, CallbackCanReplaceItself)
++{
++  CTestZeroconfBrowser browser;
++  int calls = 0;
++  browser.SetServicesChangedCallback(
++      [&]
++      {
++        ++calls;
++        browser.SetServicesChangedCallback({});
++      });
++  browser.FindService();
++  browser.FindService();
++  EXPECT_EQ(1, calls);
++}
+diff --git a/xbmc/platform/android/network/ZeroconfBrowserAndroid.cpp b/xbmc/platform/android/network/ZeroconfBrowserAndroid.cpp
+index 4df8df3e0016a250248a4e289efa30984b093df0..e662c4690deb8d36ec35b5fd3ec923b0ea0e0e5d 100644
+--- a/xbmc/platform/android/network/ZeroconfBrowserAndroid.cpp
++++ b/xbmc/platform/android/network/ZeroconfBrowserAndroid.cpp
+@@ -242,6 +242,7 @@ void CZeroconfBrowserAndroidDiscover::onServiceFound(const jni::CJNINsdServiceIn
+                                                      CVariant{"zeroconf://"});
+   CLog::Log(LOGDEBUG, "CZeroconfBrowserAndroidDiscover::onServiceFound sent source update announce "
+                       "for path zeroconf://");
++  m_browser->ServicesChanged();
+ }
+ 
+ void CZeroconfBrowserAndroidDiscover::onServiceLost(const jni::CJNINsdServiceInfo& serviceInfo)
+diff --git a/xbmc/platform/darwin/network/ZeroconfBrowserDarwin.cpp b/xbmc/platform/darwin/network/ZeroconfBrowserDarwin.cpp
+index f33efaaf6a4371b0253fff75627019d0a666ef2c..cabc0a7daa393fd2a68b428420a1e23c2cd632f3 100644
+--- a/xbmc/platform/darwin/network/ZeroconfBrowserDarwin.cpp
++++ b/xbmc/platform/darwin/network/ZeroconfBrowserDarwin.cpp
+@@ -169,6 +169,7 @@ void CZeroconfBrowserDarwin::BrowserCallback(CFNetServiceBrowserRef browser, CFO
+                                                          CVariant{"zeroconf://"});
+       CLog::Log(LOGDEBUG, "CZeroconfBrowserDarwin::BrowserCallback sent sources update "
+                           "announcement for path zeroconf://");
++      p_this->ServicesChanged();
+     }
+   } else
+   {
+diff --git a/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.cpp b/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.cpp
+index ff1c2d8b517775077fc68373f4bb78a3086b8de4..3f24b4e9ad612840f55a4d9eccca4329b2d442b0 100644
+--- a/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.cpp
++++ b/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.cpp
+@@ -226,6 +226,7 @@ void CZeroconfBrowserAvahi::clientCallback ( AvahiClient* fp_client, AvahiClient
+       CGUIMessage message ( GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_PATH );
+       message.SetStringParam ( "zeroconf://" );
+       CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage ( message );
++      p_instance->ServicesChanged();
+       p_instance->createClient();
+       break;
+     }
+@@ -305,6 +306,7 @@ void CZeroconfBrowserAvahi::browseCallback (
+     message.SetStringParam ( "zeroconf://" );
+     CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage ( message );
+     CLog::Log ( LOGDEBUG, "CZeroconfBrowserAvahi::browseCallback sent gui update for path zeroconf://" );
++    p_instance->ServicesChanged();
+   }
+ }
+ 
