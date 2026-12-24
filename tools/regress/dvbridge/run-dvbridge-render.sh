@@ -608,7 +608,7 @@ stage_gui() {
 # the geometry of a part of the picture drawn natively (zoom, shifts): the level 5 margins through the view, Kodi's
 # ViewGeometry, and the bridge's transports against the CPU reference and the CCM 001 reader
 stage_geom() {
-  local K L F O G gc rd wh c1 x
+  local K L F O G gc rd wh c1 x m e
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
   rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
   O=$RG_W/geom; rg_fresh "$O" "$O/out"
@@ -654,6 +654,26 @@ stage_geom() {
     gb gbo f3-whole "X=1" "fid:$DATA/p3"
     for x in direct.rgba composed.rgba; do cmp -s "$O/out/f3-whole-$x" "$O/out/f3-whole-view-$x" && echo "WHOLE $x: the same bytes as without a view" || echo "WHOLE $x: DIFFERS"; done
     [ -x "$O/gbo-noview" ] && { gb gbo-noview noview-chart-zoom "GB_CHECK=1 GB_VIEW=240,135,1680,945" "$CHART"; gb gbo-noview noview-f3-zoom "GB_CHECK=1 GB_VIEW=480,270,3360,1890" "fid:$DATA/p3"; }
+    # the passes of a picture made larger that fetch less, and the rows of the chroma (pass 2), each with an error
+    while read -r m e; do
+      if mutant "$m" "$TS/mut-geom-$m.py" dvbridge_source.c; then
+        EXTRA_CF=-DGB_ORACLE=1 rg_bridge "$RG_W/mut/$m" "$L" "$F" "$SRC/geom_bench.c" "$O/gbo-$m" "$SRC" || { echo "BUILD FAILED $m"; tail -n 10 "$O/gbo-$m.build.log"; }
+      else echo "$m: THE MUTANT NO LONGER APPLIES"; fi
+      rg_rm "$RG_W/mut/$m"
+      [ -x "$O/gbo-$m" ] || continue
+      if [ "$m" = rows-weight ]; then
+        gb "gbo-$m" "$m-whole" "$e" "fid:$DATA/p3"
+        [ -s "$O/out/$m-whole-direct.rgba" ] && ! cmp -s "$O/out/f3-whole-direct.rgba" "$O/out/$m-whole-direct.rgba" && echo "mutant $m: caught"
+      else
+        gb "gbo-$m" "$m-scaled" "$e" "$CHART"
+        grep -a -q 'FAIL: GB_CHECK: the transport is not the reference' "$O/$m-scaled.log" && echo "mutant $m: caught"
+      fi
+    done <<'M'
+few-edge GB_CHECK=1
+few-luma GB_CHECK=1
+few-chroma GB_CHECK=1 GB_VIEW=240.5,135.25,1680.5,945.25
+rows-weight X=1
+M
     rg_rm "$O/out" "$O/chart-1080.yuv" "$O/f960-1080.yuv"; } > "$G" 2>&1
   gc=$(grep -E '^(chart-scaled|f960-scaled|chart-zoom|chart-zoom-off|f3-zoom|f3-up|f3-down|f960-zoom-half):' "$G" | grep -c 'exit 0.*both transports are the CPU reference')
   rd=$(grep -E '^(chart-zoom|chart-zoom-off|f3-zoom|f3-up|f3-down|f960-zoom-half|f3-zoom-converted|f3-whole-view|f3-whole):' "$G" | grep -c 'reader: as the clause says.*reader: as the clause says')
@@ -663,6 +683,9 @@ stage_geom() {
   c1=$(grep -E '^noview-(chart|f3)-zoom:' "$G" | grep -c 'exit [1-9].*FAIL: GB_CHECK')
   if [ "$c1" = 2 ]; then rg_item geom-bench-before PASSED "the bridge whose geometries never have a view (mutant) fails the view's reference in 2 of 2"
   else rg_item geom-bench-before FAILED "the mutant failed the reference in $c1 of 2: $(grep -E '^noview|MUTANT' "$G" | cut -c1-100 | tr '\n' ';')"; fi
+  c1=$(grep -c -E '^mutant (few-edge|few-luma|few-chroma|rows-weight): caught$' "$G")
+  if [ "$c1" = 4 ]; then rg_item geom-passes-mutants PASSED "caught: weights past the edge left out, the luma's and the chroma's rows read from another one (a picture made larger), the odd rows of the chroma likewise (pass 2)"
+  else rg_item geom-passes-mutants FAILED "$c1 of 4 caught: $(grep -E '^(few|rows)-|BUILD' "$G" | cut -c1-120 | tr '\n' ';')"; fi
 }
 
 # R8 (libplacebo-9960): the composed planes in R16/RG16 give the same bytes as in R32F/RG32F, in the fidelity bench
