@@ -3,11 +3,11 @@
 # Copyright (C) 2026-present Hades
 """system_start_test.py <tree> <build folder> <folder of uml_kernels.sh> <work folder> [<group or mutation>...]
 
-(3.0) What a start does with a system that it can check and with one that it cannot, and with the scripts of the boot
-partition: the init of the tree, whole, in User-Mode Linux (uml_pc.py), with two releases that are two builds, each with
-the key of its own kernel, and keys of a computer made here. The firmware, the seal of the kernel and who is at the
-computer are the test's (lab_init.sh, and lab_press.c: real input devices of that kernel); the rest is what an image
-has. The groups:
+(3.0) What a start does with a system that it can check and with one that it cannot, with the scripts of the boot
+partition, and with what was decided at the computer: the init of the tree, whole, in User-Mode Linux (uml_pc.py), with
+two releases that are two builds, each with the key of its own kernel, and keys of a computer made here. The firmware,
+the seal of the kernel and who is at the computer are the test's (lab_init.sh, and lab_press.c: real input devices of
+that kernel); the rest is what an image has. The groups:
   build      the system of the build of the kernel: checked, nothing asked, with Secure Boot and without; so is the one
              of another build, with another key, started by its own kernel
   other      the system of another build with this kernel, with Secure Boot: asked about before anything of it runs,
@@ -23,6 +23,11 @@ has. The groups:
   scripts    post-flash.sh, post-sysroot.sh and mount-storage.sh: as always without Secure Boot; with it, each asked
              about once for each content, a "no" kept too
   forged     a list of allowed scripts written from another system, and one whose two copies are damaged
+  unseal     every start without the seal: allowed, signed in two copies, one of them damaged, both, taken back
+  before     the same as a release before 3.0 kept it, or written without the signature
+  full       the same with no room to keep it
+  key        that this computer has a key: said in two copies, and what happens where the key is gone
+  renewed    the decisions, and a system allowed always, when the key of the computer is changed
 Then each mutation of the init, of hades-verity.c and of hades-ask.c (MUTANTS) must fail a check of its group. With
 names, only those groups, and only those mutations (all of the groups named, where none is). The last line: ALL PASSED,
 or N FAILED."""
@@ -43,10 +48,12 @@ LATE = '''[ -f /usr/blob ] && busybox.lab md5sum /usr/blob
 hades-verity state hades-system
 echo "SEAL $(cat /dev/.hades_seal)"
 echo "SCRIPTS $(cat /dev/.hades_scripts 2>/dev/null | busybox.lab tr '\\n' ' ')"
+[ -f /storage/.hades-requests/result ] && busybox.lab sed 's/^/RESULT /' /storage/.hades-requests/result
 '''
 BLOB = random.Random(30).randbytes(2 << 20)   # (kept as it is in the system: it does not compress)
 SCRIPTS = {n: f'echo "SCRIPT {n}" >/dev/console\n'.encode() + more for n, more in (
     ('post-flash.sh', b''), ('post-sysroot.sh', b''), ('mount-storage.sh', b'mount_part "$disk" "/storage" "rw,noatime"\n'))}
+UNSEALED = 'every start of LibreELEC Hades without the seal, allowed at the computer\n'
 OTHER_BUILD, NOTHING = 'it is not of the same build as the kernel', 'it has nothing to be checked with'
 
 
@@ -243,7 +250,95 @@ def forged(g):
         g.check(f'the list {what}: none runs, asked, and it starts', ('started A', 'none', 3), (pc.start(), ran(pc), questions(pc)))
 
 
-GROUPS = {f.__name__: f for f in (build, other, mine, plain, block, torn, keep, scripts, forged)}
+def unseal(g):
+    w, names = g.w, ('hades-unsealed', 'hades-unsealed.2')
+    pc = g.pc(w.a, sb=True, storage={'.hades-requests/unseal': 'always\n'})
+    g.check('asked for, nobody there: sealed', ('started A', 'sealed', 1), (pc.start(), sealed(pc), questions(pc)))
+    pc.store('.hades-requests/unseal', b'always\n')
+    g.check('with a yes', ('started A', 'not sealed', 1), (pc.start('power'), sealed(pc), questions(pc)))
+    kept = {n: pc.read(n) for n in names}
+    g.check('... in two copies, signed', [True, True], [bool(d) and b'\nsig -\n' not in d for d in kept.values()])
+    g.check('... and the next starts do not ask', ('started A', 'not sealed', 0), (pc.start(), sealed(pc), questions(pc)))
+    pc.write('SYSTEM', w.b.system)
+    g.check('... nor about a system that cannot be checked, which is said', ('started B', f'unsealed: {OTHER_BUILD} | asked nothing'), (pc.start(), where(pc)))
+    pc.write('SYSTEM', w.a.system)
+    pc.write(names[0], kept[names[0]][:100])
+    g.check('one copy damaged: the other says it', ('started A', 'not sealed', 0), (pc.start(), sealed(pc), questions(pc)))
+    pc.write(names[1], b'')
+    g.check('both damaged: it starts, sealed, and nothing is asked', ('started A', 'sealed', 0), (pc.start(), sealed(pc), questions(pc)))
+    pc = g.pc(w.a, sb=True, flash=kept, storage={'.hades-requests/seal': 'always\n'})
+    g.check('taken back: without a question', ('started A', 'sealed', 0), (pc.start(), sealed(pc), questions(pc)))
+    g.check('... and no copy is left', [], [n for n in pc.names() if n in names])
+
+
+def before(g):
+    old = {'hades-unsealed': UNSEALED.encode()}
+    bare = {n: decision('hades-unsealed', UNSEALED) for n in ('hades-unsealed', 'hades-unsealed.2')}
+    for what, files in ('chosen before 3.0', old), ('written without the signature', bare):
+        pc = g.pc(g.w.a, flash=files)
+        g.check(f'no Secure Boot, {what}: as it was', ('started A', 'not sealed', 0), (pc.start(), sealed(pc), questions(pc)))
+        pc = g.pc(g.w.a, sb=True, flash=files)
+        yes = g.pc(g.w.a, sb=True, flash=files)
+        g.check(f'Secure Boot, {what}: asked, nobody there: sealed', ('started A', 'sealed', 1), (pc.start(), sealed(pc), questions(pc)))
+        g.check('... and not asked again', ('started A', 'sealed', 0), (pc.start(), sealed(pc), questions(pc)))
+        g.check(f'Secure Boot, {what}: asked, a yes', ('started A', 'not sealed', 1), (yes.start('power'), sealed(yes), questions(yes)))
+        g.check('... and not asked again', ('started A', 'not sealed', 0), (yes.start(), sealed(yes), questions(yes)))
+    for n in bare:
+        bare[n] = bare[n].replace(b'end ', b'end 0')[:-2] + b'\n'
+    pc = g.pc(g.w.a, flash=bare)
+    g.check('both copies with a sum that is not theirs: sealed', ('started A', 'sealed', 0), (pc.start(), sealed(pc), questions(pc)))
+    pc = g.pc(g.w.a, flash={'hades-unsealed': b'something else\n'})
+    g.check('a file of that name that says something else: sealed', ('started A', 'sealed', 0), (pc.start(), sealed(pc), questions(pc)))
+
+
+def full(g):
+    pc = g.pc(g.w.a, sb=True, storage={'.hades-requests/unseal': 'always\n'})
+    pc.write('full', b'x' * pc.room())
+    g.check('no room to keep it: not in force, said, and it starts', ('started A', 'sealed', True),
+            (pc.start('power'), sealed(pc), 'RESULT unseal always: failed' in pc.log))
+
+
+def key(g):
+    lab, names = g.w.lab, ['hades-sb-key', 'hades-sb-key.2']
+    pc = g.pc(g.w.a, sb=True)
+    pc.start()
+    g.check('said in two copies', names, [n for n in pc.names() if n in names])
+    said = pc.read(names[0])
+    pc.store('.hades-secureboot/key', get(lab.path('empty.slot')))
+    g.check('the key is gone, nobody there: it stops', ('stopped', 1), (pc.start(), questions(pc)))
+    for n in names:
+        pc.write(n, said[:40])
+    g.check('... also with both copies damaged', ('stopped', 1), (pc.start(), questions(pc)))
+    g.check('... with a yes it starts', ('started A', 1), (pc.start('power'), questions(pc)))
+    g.check('... and it is not asked again', ('started A', 0), (pc.start(), questions(pc)))
+    pc = g.pc(g.w.a, sb=True, flash={names[0]: hashlib.md5(get(lab.path('pc.cer'))).hexdigest().encode() + b'\n'})
+    pc.store('.hades-secureboot/key', get(lab.path('empty.slot')))
+    g.check('as a release before 3.0 said it: it stops too', ('stopped', 1), (pc.start(), questions(pc)))
+
+
+def renewed(g):
+    lab, w = g.w.lab, g.w
+    pc = g.pc(w.a, sb=True, flash=SCRIPTS)
+    pc.write('SYSTEM', w.mine[0])
+    pc.start('always')
+    g.check('a system allowed always, and scripts allowed', ('started of mine 1', 'owner | asked nothing', 'restarts'),
+            (pc.start(), where(pc), again(pc)))
+    # the start that changes the key: hades-sb-renew has the new key and certificate in their places, which is all that
+    # hades_decisions_again looks at
+    got = pc.start(extra=(('lab.renew', 0o100644, b''), ('lab.new.cer', 0o100644, get(lab.path('other.cer'))),
+                          ('lab.new.slot', 0o100600, get(lab.path('other.slot')))))
+    g.check('the start in which the key of the computer is changed', 'started of mine 1', got)
+    pc.write('KERNEL', lab.sign(w.a.kernel, 'other'))
+    g.check('the next one, with the new certificate alone: nothing is asked', ('started of mine 1', 'owner | asked nothing', ' '.join(SCRIPTS), 0),
+            (pc.start(efi='other', who='other'), where(pc), ran(pc), questions(pc)))
+
+
+def again(pc):
+    pc.store('.hades-requests/scripts', b'ask\n')
+    return pc.start('power')
+
+
+GROUPS = {f.__name__: f for f in (build, other, mine, plain, block, torn, keep, scripts, forged, unseal, before, full, key, renewed)}
 I, V, A = 'init', 'hades-verity', 'hades-ask'
 # (its name, the file, the group that must fail, what is wrong, the text and what is in its place)
 MUTANTS = (
@@ -253,13 +348,23 @@ MUTANTS = (
     ('I4', I, 'plain', 'asked without Secure Boot', '    if [ "$HADES_DRIVE_SB" != yes ]; then\n      HADES_SYSTEM_IS="unchecked', '    if false; then\n      HADES_SYSTEM_IS="unchecked'),
     ('I5', I, 'mine', 'always is not kept', '[ "$HADES_SYSTEM_KEEP" = yes ] || return 0', 'return 0'),
     ('I6', I, 'keep', 'a yes that could not be kept says always', '    HADES_SYSTEM_IS=once\n    echo "$HADES_SYSTEM_IS" >/dev/.hades_system\n', ''),
+    ('I7', I, 'unseal', 'asked with the starts without the seal chosen', '    elif hades_unsealed_always; then\n      HADES_SYSTEM_IS="unsealed', '    elif false; then\n      HADES_SYSTEM_IS="unsealed'),
     ('I8', I, 'scripts', 'the scripts are never asked about', '  hades_drive_setup\n  [ "$HADES_DRIVE_SB" = yes ] || return 0\n  if [ -z "$HADES_SCRIPTS_READ" ]', '  return 0\n  if [ -z "$HADES_SCRIPTS_READ" ]'),
     ('I9', I, 'scripts', 'a script is allowed by its name', 'grep -qxF "run $sum $1"', 'grep -q "^run .* $1\\$"'),
     ('I10', I, 'scripts', 'a "no" is not kept', 'grep -qxF "no $sum $1"', 'grep -qxF "no"'),
     ('I11', I, 'forged', 'the signature of a decision is not asked for', '    hades_with_efivars hades-verity get "$d" "$1"', '    hades-verity get "$d" "$1"'),
+    ('I12', I, 'before', 'a file of before 3.0 is taken with Secure Boot', '[ $rc != 4 ] || [ "$HADES_DRIVE_SB" != yes ] || rc=3', ':'),
+    ('I13', I, 'before', 'one that was not allowed again stays', '    hades_decision_drop hades-unsealed\n    hades_seal_say "every start', '    hades_seal_say "every start'),
+    ('I14', I, 'before', 'any file of that name counts', '[ "$t" = "$HADES_UNSEALED_TEXT" ] && HADES_UNSEALED_IS=yes', 'HADES_UNSEALED_IS=yes'),
+    ('I15', I, 'full', 'in force though it was not kept', '  [ $rc = 0 ] || [ $rc = 5 ]\n}\n\n# The lines', '  true\n}\n\n# The lines'),
+    ('I16', I, 'key', 'both copies damaged say that there is no key', '    2) echo damaged ;;', '    2) ;;'),
+    ('I17', I, 'renewed', 'the scripts keep the signature of the old key', '  HADES_AGAIN_SCRIPTS=$(hades_decision_lines hades-scripts)\n', ''),
+    ('I18', I, 'renewed', 'the system keeps the signature of the old key', '    hades_flash_open hades-verity seal "/sysroot/flash/$IMAGE_SYSTEM"', '    : "/sysroot/flash/$IMAGE_SYSTEM"'),
     ('V1', V, 'other', 'the kernel is not given the signature', 'i = (ignore ? 1 : 0) + (f.owner ? 0 : 2);', 'i = ignore ? 1 : 0; f.owner = true;'),
     ('V2', V, 'mine', 'a list that a program can write is believed', 'memcmp(b, "\\x06\\0\\0\\0", 4)', 'false'),
     ('V3', V, 'mine', 'the certificate need not be of this computer', 'cert && enrolled(efivars, cert, cn)', 'cert && efivars'),
+    ('V4', V, 'unseal', 'one copy is kept', '\tdone += copy_write(dir, name, !first, out, at);\n', '\tdone++;\n'),
+    ('V5', V, 'before', 'a damaged copy is read', 'memcmp(d->raw + at + d->n, "end ", 4) ||', 'false &&'),
     ('V6', V, 'mine', 'only the first part of the list is read', 'k < 64; k++) {\n\t\tif (k)', 'k < 1; k++) {\n\t\tif (k)'),
     ('A1', A, 'other', 'the power key of a keyboard counts', 'd->power = bus == BUS_HOST && bit(keys, KEY_POWER) &&', 'd->power = bit(keys, KEY_POWER) || 0 &&'),
     ('A2', A, 'other', 'the place alone makes a power button', 'd->power = bus == BUS_HOST && ', 'd->power = '),

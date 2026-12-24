@@ -177,8 +177,8 @@
 #                (LibreELEC-settings-9613), each of its 35 mutations must fail a check, and so must the add-on
 #                with 9613 reversed, and with 9798 reversed (the settings that send a person to that screen say what
 #                it asks); and what the init counts of the attempts on the boot partition (3 in a start, 10
-#                until a person says yes: confirm_init_test.sh, with the busybox of the initramfs, which runs the init),
-#                each of its 15 mutations must fail a check
+#                until a person says yes, in two copies: confirm_init_test.sh, with the busybox of the initramfs, which
+#                runs the init), each of its 17 mutations must fail a check
 #   sealinit     (2.0) what the init decides before the seal from the boot partition and the storage (seal_init_test.sh,
 #                with the busybox of the initramfs): whether the kernel line is a line of the boot menus, and the one of
 #                the entry that they start by themselves (the menus of scripts/mkimage of the tree and of older images,
@@ -189,7 +189,8 @@
 #                start gives the drive one, a file that the seal cannot keep never given to it, and what of it goes to
 #                fs-resize in a first start; the hard reset made before the seal (the key slot carried across, the file
 #                of the drive's secrets written over before mke2fs, what failed told to Kodi), and the file of the drive's
-#                secrets that scripts/mkimage puts in the image; each of its 64 mutations must fail a check
+#                secrets that scripts/mkimage puts in the image; (3.0) with what is decided kept by the hades-verity of
+#                the tree; each of its 72 mutations must fail a check
 #   bootfonts    (2.0) the fonts of the theme of GRUB (packages/tools/grub/theme/hades/fonts) are what
 #                make-boot-theme.py makes of Jost and of Liberation Mono (the archive of liberation-fonts-ttf, checked
 #                against its PKG_SHA256): the theme made again and its fonts compared byte for byte, both ways
@@ -220,8 +221,9 @@
 #                does with the key (sb_init_test.sh, with the busybox of the initramfs, in a user and mount namespace of
 #                its own): the signatures of an update made in a file system in memory, never in the storage, with the
 #                memory it needs or not at all; the request of the settings for a new key, read once, only in a start
-#                that is to be sealed, with the boot partition and the EFI variables writable only while it runs; each of
-#                its 20 mutations must fail a check
+#                that is to be sealed, with the boot partition and the EFI variables writable only while it runs, and
+#                what was decided at the computer signed again when the certificate is another one; each of its 24
+#                mutations must fail a check
 #   sbkeysettings (2.0) the Secure Boot key in the LibreELEC settings add-on (LibreELEC-settings-9795, with stand-ins
 #                for Kodi: sbkey_settings_test.py, which also reads the words of the request in the init of the tree and
 #                the results and the status of its hades-sb-renew): System > Seal > Secure Boot key, hidden where there
@@ -263,7 +265,7 @@
 #                the requests to the seal or the restart: who is asked about what, the name coming from the firmware
 #                and never run by a shell; what is kept on the boot partition, and what the settings are told; only an
 #                entry that is still the one that was allowed goes to the seal, 10 at most; the restart goes where the
-#                person chose, and every other variable stays as it was; taking a system away; each of its 14 mutations
+#                person chose, and every other variable stays as it was; taking a system away; each of its 15 mutations
 #                must fail
 #   systemsmenu  the menu of the systems of this computer (hades-systems-menu of projects/Generic/filesystem), on a boot
 #                partition that is a folder, with the menus of today and the theme of the tree (systems_menu_test.py):
@@ -274,12 +276,12 @@
 #   grubpatches  two changes of GRUB, compiled for this computer with stand-ins for the firmware (grub_patches_test.py):
 #                the output that the boot menu is drawn on (grub-9028), on lists of outputs, and the picture that the
 #                selected entry has of its own (grub-9029); each of its 9 mutations must fail
-#   systemstart  (3.0) what a start does with a system that it can check and with one that it cannot, and with the scripts
-#                of the boot partition (system_start_test.py): the init of the
+#   systemstart  (3.0) what a start does with a system that it can check and with one that it cannot, with the scripts of
+#                the boot partition and with what was decided at the computer (system_start_test.py): the init of the
 #                tree, whole, in User-Mode Linux (a kernel that runs as a program of the host: no virtual machine and no
 #                right of root), with the programs of the system tree of the build folder, on a boot partition and a
 #                storage in files, with two releases that are two builds with a key each; who is at the computer is an
-#                input device of that kernel; each of its 20 mutations (of the init, of hades-verity and of hades-ask)
+#                input device of that kernel; each of its 30 mutations (of the init, of hades-verity and of hades-ask)
 #                must fail a check
 #   systemcut    (3.0) the power cut at every step of an update between releases that check their system, and from and
 #                to 2.0.1, with Secure Boot and without it, in the same lab (system_cut_test.py): after each cut a
@@ -1171,14 +1173,16 @@ stage_internalwrite() {
 stage_sealsettings() {
   local L v n f m T=$RG_W/le-sealsettings S=$RG_W/sealsettings I=packages/sysutils/busybox/scripts/init
   local K=projects/Generic/patches/linux/x86
-  rg_le_tree "$T" $I $K
+  rg_le_tree "$T" $I $K $HADES_VERITY
   rg_fresh $S/src
   if [ ! -f "$T/$I" ] || [ ! -d "$T/$K" ]; then
     rg_item seal-settings FAILED "no init or no patches of Linux at $REGRESS_LE_REF"; return 1
   fi
+  L=$RG_W/logs/seal-settings.log
+  verity_here "$T" "$T/hades-verity" || { rg_item seal-settings FAILED "hades-verity does not compile"; return 1; }
   addon_of_recipe $S/src seal-settings || return 1
   L=$RG_W/logs/seal-settings.log
-  rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/src "$T/$I" "$T/$K"
+  rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/src "$T/$I" "$T/$K" "$T/hades-verity"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item seal-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
   for m in O1 O2 O3 O4 O5 O6 O7 O8 O9 O10 O11 O12 O13; do
@@ -1187,7 +1191,7 @@ stage_sealsettings() {
   done
   if addon_without $S/src 9911 $S/without; then
     L=$RG_W/logs/seal-settings.without-9911.log
-    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K" "$T/hades-verity"
     n=$(grep -c '^FAIL: ' $L); f=$(grep -c '^FAIL: others: ' $L)
     [ "$(rg_exit $L)" != 0 ] && [ "$n" -gt 0 ] && [ "$f" = "$n" ] &&
       rg_item seal-settings.without-9911 PASSED "it fails without 9911, in the checks of the other systems only: $n" ||
@@ -1196,7 +1200,7 @@ stage_sealsettings() {
   rg_rm $S/without
   if addon_without $S/src 9791 $S/without; then
     L=$RG_W/logs/seal-settings.without-9791.log
-    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K" "$T/hades-verity"
     n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (reset|others): ' $L); v=$(grep -c '^FAIL: reset: ' $L)
     [ "$(rg_exit $L)" != 0 ] && [ "$v" -gt 0 ] && [ "$f" = "$n" ] &&
       rg_item seal-settings.without-9791 PASSED "it fails without 9791, in the checks of the reset ($v) and of what came after it only: $n" ||
@@ -1205,7 +1209,7 @@ stage_sealsettings() {
   rg_rm $S/without
   if addon_without $S/src 9790 $S/without; then
     L=$RG_W/logs/seal-settings.without-9790.log
-    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K" "$T/hades-verity"
     n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (copies|reset|others): ' $L); v=$(grep -c '^FAIL: copies: ' $L)
     [ "$(rg_exit $L)" != 0 ] && [ "$v" -gt 0 ] && [ "$f" = "$n" ] &&
       rg_item seal-settings.without-9790 PASSED "it fails without 9790, in the checks of the copies ($v) and of what came after them only: $n" ||
@@ -1214,7 +1218,7 @@ stage_sealsettings() {
   rg_rm $S/without
   if addon_without $S/src 9740 $S/without; then
     L=$RG_W/logs/seal-settings.without-9740.log
-    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K" "$T/hades-verity"
     n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (firmware|copies|reset|others): ' $L); v=$(grep -c '^FAIL: firmware: ' $L)
     [ "$(rg_exit $L)" != 0 ] && [ "$v" -gt 0 ] && [ "$f" = "$n" ] &&
       rg_item seal-settings.without-9740 PASSED "it fails without 9740, in the checks of the firmware ($v) and of what came after them only: $n" ||
@@ -1223,7 +1227,7 @@ stage_sealsettings() {
   rg_rm $S/without
   if addon_without $S/src 9611 $S/without; then
     L=$RG_W/logs/seal-settings.without-9611.log
-    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K" "$T/hades-verity"
     [ "$(rg_exit $L)" != 0 ] && rg_item seal-settings.without-9611 PASSED "it fails without 9611: $(rg_last $L | cut -c1-120)" ||
       rg_item seal-settings.without-9611 FAILED "it passes without 9611"
   else rg_item seal-settings.without-9611 FAILED "it does not reverse"; fi
@@ -1348,7 +1352,7 @@ stage_confirm() {
   local C=projects/Generic/filesystem/usr/lib/libreelec/hades-confirm
   # (the busybox of the initramfs, which runs the init: it has fewer applets and options than the system's)
   bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox
-  rg_le_tree "$T" $C $I
+  rg_le_tree "$T" $C $I $HADES_VERITY
   if [ ! -x "$bb" ] || [ ! -f "$T/$C" ] || [ ! -f "$T/$I" ]; then
     rg_item confirm FAILED "no busybox of the initramfs, or no hades-confirm or init at $REGRESS_LE_REF"; return 1
   fi
@@ -1375,10 +1379,11 @@ stage_confirm() {
       rg_item confirm.without-9798 FAILED "it passes without 9798"
   else rg_item confirm.without-9798 FAILED "it does not reverse"; fi
   L=$RG_W/logs/confirm-init.log
-  rg_log "$L" bash "$HERE/confirm_init_test.sh" "$bb" "$T/$I" $S/init
+  verity_here "$T" $S/hades-verity || { rg_item confirm-init FAILED "hades-verity does not compile"; return 1; }
+  rg_log "$L" bash "$HERE/confirm_init_test.sh" "$bb" "$T/$I" $S/init $S/hades-verity
   v=$(rg_pass "$L" '^confirm-init: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item confirm-init "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15; do
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item confirm-init.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
     else rg_item confirm-init.mut.$m FAILED "$(grep -a -m1 "MUTATION $m " "$L" || echo 'no line of it')"; fi
   done
@@ -1391,22 +1396,23 @@ stage_sealinit() {
   local bb L v m kl S=$RG_W/sealinit T=$RG_W/le-sealinit I=packages/sysutils/busybox/scripts/init
   local LT=$RG_W/le-sealinit
   bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox
-  rg_le_tree "$T" $I scripts/mkimage projects/Generic/linux/linux.x86_64.conf
+  rg_le_tree "$T" $I scripts/mkimage projects/Generic/linux/linux.x86_64.conf $HADES_VERITY
   kl=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$T/projects/Generic/linux/linux.x86_64.conf")
   if [ ! -x "$bb" ] || [ ! -f "$T/$I" ] || [ -z "$kl" ]; then
     rg_item sealinit FAILED "no busybox of the initramfs, or no init or CONFIG_CMDLINE at $REGRESS_LE_REF"; return 1
   fi
   rg_fresh $S/menus
+  verity_here "$T" $S/hades-verity || { rg_item sealinit FAILED "hades-verity does not compile"; return 1; }
   if ! menus_of_mkimage $S/menus/today > $S/menus.log 2>&1; then
     rg_item sealinit FAILED "the menus of scripts/mkimage: $(tail -n 1 $S/menus.log)"; return 1
   fi
   cp -a "$HERE/ref/menus-older-look" "$HERE/ref/menus-older-text" $S/menus/
   L=$RG_W/logs/sealinit.log
-  rg_log "$L" bash "$HERE/seal_init_test.sh" "$bb" "$T/$I" $S/work "$kl" $S/menus/today $S/menus/menus-older-look \
+  rg_log "$L" bash "$HERE/seal_init_test.sh" "$bb" "$T/$I" $S/work $S/hades-verity "$kl" $S/menus/today $S/menus/menus-older-look \
     $S/menus/menus-older-text
   v=$(rg_pass "$L" '^seal-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item sealinit "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 69); do
+  for m in $(seq 1 72); do
     if grep -a -q "^mutation M$m caught" "$L"; then rg_item sealinit.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
     else rg_item sealinit.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1501,7 +1507,7 @@ stage_sbrenew() {
   rg_log "$L" bash "$HERE/sb_init_test.sh" "$bb" "$T/$I" "$T/$P/hades-sb-sign" $S/init
   v=$(rg_pass "$L" '^sb-init: [1-9][0-9]* checks passed, 0 failed$' '^  FAIL |^MUTATION ')
   rg_item sb-init "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 21); do
+  for m in $(seq 1 24); do
     if grep -a -q "^mutation I$m caught" "$L"; then rg_item sb-init.mut.I$m PASSED "$(grep -a -m1 "^mutation I$m caught" "$L" | cut -c1-150)"
     else rg_item sb-init.mut.I$m FAILED "$(grep -a -m1 "MUTATION I$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1513,14 +1519,16 @@ stage_sbrenew() {
 stage_sbkeysettings() {
   local L v m S=$RG_W/sbkeysettings T=$RG_W/le-sbkeysettings I=packages/sysutils/busybox/scripts/init
   local P=packages/sysutils/hades-secureboot/scripts/hades-sb-renew
-  rg_le_tree "$T" $I $P
+  rg_le_tree "$T" $I $P $HADES_VERITY
   rg_fresh $S/src
   if [ ! -f "$T/$I" ] || [ ! -f "$T/$P" ]; then
     rg_item sbkey-settings FAILED "no init or no hades-sb-renew at $REGRESS_LE_REF"; return 1
   fi
+  L=$RG_W/logs/sbkey-settings.log
+  verity_here "$T" "$T/hades-verity" || { rg_item sbkey-settings FAILED "hades-verity does not compile"; return 1; }
   addon_of_recipe $S/src sbkey-settings || return 1
   L=$RG_W/logs/sbkey-settings.log
-  rg_log "$L" python3 -I -B "$HERE/sbkey_settings_test.py" $S/src "$T/$I" "$T/$P"
+  rg_log "$L" python3 -I -B "$HERE/sbkey_settings_test.py" $S/src "$T/$I" "$T/$P" "$T/hades-verity"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item sbkey-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
   for m in M1 M2 M3 M4 M5 M6 M7; do
@@ -1529,7 +1537,7 @@ stage_sbkeysettings() {
   done
   if addon_without $S/src 9795 $S/without; then
     L=$RG_W/logs/sbkey-settings.without-9795.log
-    rg_log "$L" python3 -I -B "$HERE/sbkey_settings_test.py" $S/without "$T/$I" "$T/$P"
+    rg_log "$L" python3 -I -B "$HERE/sbkey_settings_test.py" $S/without "$T/$I" "$T/$P" "$T/hades-verity"
     [ "$(rg_exit $L)" != 0 ] && rg_item sbkey-settings.without-9795 PASSED "it fails without 9795: $(rg_last $L | cut -c1-120)" ||
       rg_item sbkey-settings.without-9795 FAILED "it passes without 9795"
   else rg_item sbkey-settings.without-9795 FAILED "it does not reverse"; fi
@@ -1622,16 +1630,17 @@ stage_bootallow() {
   local I=packages/sysutils/busybox/scripts/init
   # (the busybox of the initramfs runs the init, and the one of the image hades-bootnext, as in a start)
   bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox rb=$(busybox_of_image)
-  rg_le_tree "$T" $S $I
+  rg_le_tree "$T" $S $I $HADES_VERITY
   if [ ! -x "$bb" ] || [ -z "$rb" ] || [ ! -f "$T/$S" ] || [ ! -f "$T/$I" ]; then
     rg_item boot-allow FAILED "no busybox of the initramfs or of the image, or no hades-bootnext or init at $REGRESS_LE_REF"
     return 1
   fi
   L=$RG_W/logs/boot-allow.log
-  rg_log "$L" python3 -I "$HERE/boot_allow_test.py" "$bb" "$rb" "$T/$I" "$T/$S" "$RG_W/boot-allow"
+  verity_here "$T" "$T/hades-verity" || { rg_item boot-allow FAILED "hades-verity does not compile"; return 1; }
+  rg_log "$L" python3 -I "$HERE/boot_allow_test.py" "$bb" "$rb" "$T/$I" "$T/$S" "$T/hades-verity" "$RG_W/boot-allow"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item boot-allow "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq 1 14); do
+  for m in $(seq 1 15); do
     if grep -a -q "^ok: mutation A$m caught" "$L"; then rg_item boot-allow.mut.A$m PASSED "$(grep -a -m1 "^ok: mutation A$m caught" "$L" | cut -c5-150)"
     else rg_item boot-allow.mut.A$m FAILED "$(grep -a -m1 "mutation A$m " "$L" || echo 'no line of it')"; fi
   done

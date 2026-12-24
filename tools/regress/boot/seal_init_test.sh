@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# seal_init_test.sh <busybox> <init> <work folder> <kernel line> <menus folder>...
+# seal_init_test.sh <busybox> <init> <work folder> <hades-verity> <kernel line> <menus folder>...
 #
 # (2.0) What the init of the initramfs (packages/sysutils/busybox/scripts/init) decides before the seal from the boot
 # partition and the storage, run by the busybox given (the one of the initramfs, which runs the init):
@@ -23,10 +23,11 @@
 #   writable  hades_writable_partitions: the partitions of the list of the storage ("writable ... part=<PARTUUID>") that
 #             are there and alone with their PARTUUID, with a file system that can be checked, and not the EFI system
 #             partition, a recovery or a Microsoft reserved one (GPT or MBR), asked for at the computer when they are
-#             new, kept on the boot partition once allowed, and taken away from it without a question when the list no
-#             longer names them; a list that is a link is not read.
+#             new, kept on the boot partition once allowed (the decision hades-writable, in two copies), and taken away
+#             from it without a question when the list no longer names them; a list that is a link is not read. What a
+#             release before 3.0 kept (one plain file) counts without Secure Boot; with it, it is asked for again.
 #   shell     hades_shell_allowed: a console of root before the seal only where starts without the seal were allowed
-#             (hades-unsealed), or after a yes at the computer (shell, or rescue at an error), asked once in a start;
+#             (hades-unsealed, the same way), or after a yes at the computer (shell, or rescue at an error), asked once in a start;
 #             none while hades-confirm cannot run.
 #   drive     hades_drive_keep: the secret of the drive (linux-9930) made where the start gives the drive one (a drive
 #             taken as before, or allowed at the computer; a proven one whose file is gone), never in Live, never
@@ -56,15 +57,17 @@
 #             a block of zeros out of the file: a hole, and the seal does not keep a file with one). The same lines with
 #             places of zeros, and with a map of the version 2, must fail. Checked once, not for each mutation.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone), with their variables; their
-# absolute paths are moved under a folder of the case. mount, sync, hades_system (blkid), hades_confirm, hades_flash_rw
-# and hades_seal_say are stand-ins. Then each mutation of the init (below) must fail a check: "mutation Mn caught", or
+# absolute paths are moved under a folder of the case. hades-verity is the program of the tree, built for this machine
+# (its decisions, without a key: those with one are the matter of system_start_test.py). mount, sync, hades_system
+# (blkid), hades_confirm, hades_drive_setup (whether Secure Boot is on) and hades_seal_say are stand-ins. Then each
+# mutation of the init (below) must fail a check: "mutation Mn caught", or
 # "MUTATION Mn ... not caught". The last line: "seal-init: N checks passed, M failed".
 set -u
 export LC_ALL=C
-BB=${1:-} INIT=${2:-} W=${3:-} KL=${4:-}
-[ $# -ge 5 ] && [ -x "$BB" ] && [ -f "$INIT" ] && [ -n "$KL" ] ||
-  { echo "usage: $0 <busybox> <init> <work folder> <kernel line> <menus folder>..."; exit 2; }
-shift 4
+BB=${1:-} INIT=${2:-} W=${3:-} VERITY=${4:-} KL=${5:-}
+[ $# -ge 6 ] && [ -x "$BB" ] && [ -f "$INIT" ] && [ -x "$VERITY" ] && [ -n "$KL" ] ||
+  { echo "usage: $0 <busybox> <init> <work folder> <hades-verity> <kernel line> <menus folder>..."; exit 2; }
+shift 5
 MENUS="$*"
 case "$W" in /*/*) ;; *) echo "FAIL 0 the work folder must be an absolute path: $W"; exit 1 ;; esac
 for m in $MENUS; do
@@ -78,20 +81,22 @@ check() { if [ "$2" = "$3" ]; then ok "$1: $3"; else fail "$1: \"$3\" (must be \
 rm -rf -- "$W"
 mkdir -p "$W/bin" || exit 1
 for a in $("$BB" --list); do ln -s "$BB" "$W/bin/$a"; done
+cp "$VERITY" "$W/bin/hades-verity" || exit 1
 R=$W/root
 FN=$W/functions.sh
-FNS="hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_unsealed_always hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
+FNS="hades_confirm_flash hades_with_efivars hades_decision hades_flash_open hades_decision_keep hades_decision_lines
+  hades_decision_drop hades_unsealed_always hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
 
 # the functions of the init $1 into $FN, their absolute paths under $R; 1 when one is missing or a path is left
 extract() {
   local fn
   {
-    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_WRITABLE|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE|HADES_SB_SLOT_DIR|HADES_SB_SLOT|HADES_SB_MAGIC|HADES_RESET_MARK|HADES_RESET_DONE|HADES_RESET_RESULT)=' "$1"
+    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_EFIVARS|HADES_UNSEALED_TEXT|HADES_UNSEALED_IS|HADES_UNSEALED_OLD|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE|HADES_SB_SLOT_DIR|HADES_SB_SLOT|HADES_SB_MAGIC|HADES_RESET_MARK|HADES_RESET_DONE|HADES_RESET_RESULT)=' "$1"
     for fn in $FNS; do
       awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
     done
   } | sed -e 's|/proc/cmdline|$R/proc/cmdline|g' -e 's|/proc/mounts|$R/proc/mounts|g' -e 's|/sys/class/block/|$R/sys/class/block/|g' \
-          -e 's|\([ ="]\)/tmp/|\1$R/tmp/|g' -e 's|>/dev/kmsg|>>$R/kmsg|g' \
+          -e 's|\([ =">]\)/tmp/|\1$R/tmp/|g' -e 's|^HADES_EFIVARS=/|HADES_EFIVARS=$R/|' -e 's|>/dev/kmsg|>>$R/kmsg|g' \
           -e 's|/sysroot/|$R/sysroot/|g' -e 's|\([ ="]\)/flash|\1$R/flash|g' -e 's|\([ ="]\)/storage|\1$R/storage|g' \
           -e 's|>/dev/console|>$R/console|g' -e 's|=/dev/\.hades_drive_how$|=$R/dev/.hades_drive_how|' > "$FN"
   for fn in $FNS; do
@@ -108,7 +113,7 @@ setup() {
 }
 # one start: the stand-ins, the functions, then $1
 start() {
-  rm -f "$R/kmsg" "$R/asked" "$R/mounts.log" "$R/system.log" "$R/flash-rw.log" "$R/orders"
+  rm -f "$R/kmsg" "$R/asked" "$R/mounts.log" "$R/system.log" "$R/orders"
   cat > "$R/run.sh" << EOF
 R=$R
 LIVE=no
@@ -136,10 +141,7 @@ hades_confirm() {
   echo "\$*" >> \$R/asked
   return \$(cat \$R/confirm-rc 2>/dev/null || echo 1)
 }
-hades_flash_rw() {
-  echo "\$1" >> \$R/flash-rw.log
-  eval "\$1"
-}
+hades_drive_setup() { HADES_DRIVE_SB=\$(cat \$R/secureboot 2>/dev/null || echo no); }
 hades_drive_order() {
   echo "\$1" >> \$R/orders
   case "\$1" in
@@ -304,10 +306,16 @@ checks() { # the checks, on the init $1
   }
   list() { printf '%s\n' "$@" > "$R/sysroot/storage/.config/hades-internal-partitions.conf"; }
   wr() { start 'echo "writable=$(hades_writable_partitions)"'; out writable= | sed 's/^writable=//'; }
-  held() { if [ -f "$R/sysroot/flash/hades-writable" ]; then tr '\n' ' ' < "$R/sysroot/flash/hades-writable" | sed 's/ $//'; else echo none; fi; }
+  # what the boot partition keeps, and how many copies of it there are
+  held() {
+    if [ -e "$R/sysroot/flash/hades-writable" ]; then
+      echo "$("$VERITY" get "$R/sysroot/flash" hades-writable 2>&1 | tr '\n' ' ' | sed 's/ $//') $(ls "$R/sysroot/flash" | grep -c '^hades-writable')"
+    else echo none; fi
+  }
   D1=1a2b3c4d-0000-4000-8000-000000000001 D2=1a2b3c4d-0000-4000-8000-000000000002
   EFI=1a2b3c4d-0000-4000-8000-0000000000e1 MSR=1a2b3c4d-0000-4000-8000-0000000000e2 REC=1a2b3c4d-0000-4000-8000-0000000000e3
   setup
+  echo "/dev/sda1 $R/sysroot/flash vfat ro,noatime 0 0" > "$R/proc/mounts"
   part nvme0n1p1 $EFI vfat c12a7328-f81f-11d2-ba4b-00a0c93ec93b
   # (a reserved partition has no file system: this one is given one, so that its type alone keeps it out)
   part nvme0n1p2 $MSR ntfs e3c9e316-0b5c-4db8-817d-f92df00215ae
@@ -324,14 +332,16 @@ checks() { # the checks, on the init $1
   echo 0 > "$R/confirm-rc"
   check "writable 1 only the data partition of the list, its PARTUUID in either case, once" "$D1" "$(wr)"
   check "writable 1 asked at the computer, with it" "writable $D1" "$(asked)"
-  check "writable 1 kept on the boot partition" "$D1" "$(held)"
+  check "writable 1 kept on the boot partition, in two copies" "$D1 2" "$(held)"
+  check "writable 1 the boot partition writable for that alone" \
+    "mount -o remount,rw $R/sysroot/flash|mount -o remount,ro $R/sysroot/flash" "$(tr '\n' '|' < "$R/mounts.log" | sed 's/|$//')"
   check "writable 2 asked once: the next start" "$D1 none" "$(wr) $(asked)"
-  check "writable 2 nothing written again" "" "$(cat "$R/flash-rw.log" 2>/dev/null)"
+  check "writable 2 nothing written again" "" "$(cat "$R/mounts.log" 2>/dev/null)"
   list "writable nvme0n1p3 part=$D1" "writable sda3 part=d1e2f3a4-03"
   echo 1 > "$R/confirm-rc"
   check "writable 3 a new one not allowed: the one allowed before alone" "$D1" "$(wr)"
   check "writable 3 asked for the new one alone, said" "writable d1e2f3a4-03|partitions made writable in the settings, not allowed at the computer: they stay read-only: d1e2f3a4-03" "$(asked)|$(cat "$R/kmsg")"
-  check "writable 3 the boot partition as it was" "$D1" "$(held)"
+  check "writable 3 the boot partition as it was" "$D1 2" "$(held)"
   list "readonly sda3 part=d1e2f3a4-03"
   check "writable 4 one no longer in the list: taken away without a question" " none none" "$(wr) $(asked) $(held)"
   part sdc1 $D1 ntfs ebd0a0a2-b9e5-4433-87c0-68b6b72699c7
@@ -344,14 +354,30 @@ checks() { # the checks, on the init $1
   check "writable 6 a list that is a link is not read" " none none" "$(wr) $(asked) $(held)"
   rm "$R/sysroot/storage/.config/hades-internal-partitions.conf"
   list "writable nvme0n1p3 part=$(echo $D1 | tr 'a-f' 'A-F')"
-  check "writable 7 a PARTUUID listed in capitals alone" "$D1 writable $D1 $D1" "$(wr) $(asked) $(held)"
+  check "writable 7 a PARTUUID listed in capitals alone" "$D1 writable $D1 $D1 2" "$(wr) $(asked) $(held)"
+  head -c 60 "$R/sysroot/flash/hades-writable" > "$R/part"; cat "$R/part" > "$R/sysroot/flash/hades-writable"
+  check "writable 8 one copy damaged: the other says it" "$D1 none" "$(wr) $(asked)"
+  cat "$R/part" > "$R/sysroot/flash/hades-writable.2"; cat "$R/part" > "$R/sysroot/flash/hades-writable"
+  check "writable 9 both damaged: asked again" "$D1 writable $D1 $D1 2" "$(wr) $(asked) $(held)"
+  rm "$R/sysroot/flash/hades-writable.2"; echo "$D1" > "$R/sysroot/flash/hades-writable"; echo 1 > "$R/confirm-rc"
+  check "writable 10 what a release before 3.0 kept: as it was" "$D1 none" "$(wr) $(asked)"
+  echo yes > "$R/secureboot"
+  check "writable 11 the same with Secure Boot: asked" " writable $D1" "$(wr) $(asked | sed 's/|.*//')"
+  echo 0 > "$R/confirm-rc"
+  check "writable 12 with Secure Boot and no key to sign it with: not in force, said" " writable $D1 yes" \
+    "$(wr) $(asked | sed 's/|.*//') $(grep -q 'this computer has no key to sign it with' "$R/kmsg" && echo yes)"
+  rm "$R/secureboot"
 
   # shell
   sh_ok() { start 'hades_shell_allowed '"${1:-}"'; echo "shell=$?"; hades_shell_allowed; echo "again=$?"'; echo "$(out shell=) $(out again=) $(asked)"; }
-  setup; : > "$R/flash/hades-unsealed"; echo 1 > "$R/confirm-rc"
+  y=$(sed -n 's/^HADES_UNSEALED_TEXT="\(.*\)"$/\1/p' "$FN")
+  setup; echo "$y" | "$VERITY" put "$R/flash" hades-unsealed; echo 1 > "$R/confirm-rc"
   check "shell 1 starts without the seal allowed (hades-unsealed on /flash)" "shell=0 again=0 none" "$(sh_ok)"
-  setup; : > "$R/sysroot/flash/hades-unsealed"; echo 1 > "$R/confirm-rc"
-  check "shell 2 ... or in /sysroot/flash" "shell=0 again=0 none" "$(sh_ok)"
+  setup; echo "/dev/sda1 $R/sysroot/flash vfat ro,noatime 0 0" > "$R/proc/mounts"
+  echo "$y" > "$R/sysroot/flash/hades-unsealed"; echo 1 > "$R/confirm-rc"
+  check "shell 2 ... or in /sysroot/flash, as a release before 3.0 kept it" "shell=0 again=0 none" "$(sh_ok)"
+  echo yes > "$R/secureboot"
+  check "shell 2 ... which is not enough with Secure Boot" "shell=1 again=1 none" "$(sh_ok)"
   setup; echo 0 > "$R/confirm-rc"
   check "shell 3 hades-confirm cannot run (no system image yet): no console" "shell=1 again=1 none" "$(sh_ok)"
   setup; : > "$R/sysroot/usr/bin/python3"; chmod 755 "$R/sysroot/usr/bin/python3"; : > "$R/sysroot/usr/lib/libreelec/hades-confirm"
@@ -559,7 +585,7 @@ EOF
   check "reset 12 the step right after hades_first_start" yes \
     "$(grep -A1 '^    hades_first_start \\$' "$init" | tail -n 1 | grep -qx '    hades_hard_reset \\' && echo yes)"
   check "reset 12 hades_seal_prepare: the disks hidden after the requests, what failed told after them" "yes yes" \
-    "$(echo "$x" | grep -A1 '^    hades_requests$' | tail -n 1 | grep -qx '    \[ "$HADES_RESET_DONE" = yes \] && hades_reset_hide' && echo yes) $(echo "$x" | grep -qx '  \[ -n "$HADES_RESET_RESULT" \] && hades_request_result "$HADES_RESET_RESULT"' && echo yes)"
+    "$(echo "$x" | grep -A2 '^    hades_requests$' | tail -n 1 | grep -qx '    \[ "$HADES_RESET_DONE" = yes \] && hades_reset_hide' && echo yes) $(echo "$x" | grep -qx '  \[ -n "$HADES_RESET_RESULT" \] && hades_request_result "$HADES_RESET_RESULT"' && echo yes)"
   setup; : > "$R/sysroot/usr/lib/libreelec/internal-disks"
   start "hades_reset_hide"
   check "reset 13 the internal disks hidden again by internal-disks, said" "/usr/lib/libreelec/internal-disks off 1" \
@@ -685,6 +711,9 @@ M66|s/^      hades_drive_wipe "\$f" || why="the file of the drive's secrets coul
 M67|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null || return 1$/  dd if=\/dev\/zero of="$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null/
 M68|s/^    \[ -n "\$why" \] || umount \/storage || why=/    umount \/storage || why=/
 M69|s/^        if hades_drive_wipe "\$f"; then$/        if hades_drive_wipe "$f" || true; then/
+M70|s/^    4) \[ "\$HADES_DRIVE_SB" != yes \] || return 0 ;;$/    4) ;;/
+M71|s/^    elif ! echo \$kept | tr ' ' '\\n' | hades_decision_keep hades-writable; then$/    elif echo $kept | tr ' ' '\\n' | hades_decision_keep hades-writable; then :; elif false; then/
+M72|s/^    \[ \$rc != 4 \] || \[ "\$HADES_DRIVE_SB" != yes \] || rc=3$/    :/
 MUT
 echo "seal-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]

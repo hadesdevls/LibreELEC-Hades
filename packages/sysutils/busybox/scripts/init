@@ -303,6 +303,22 @@ hades_decision_keep() {
   [ $rc = 0 ] || [ $rc = 5 ]
 }
 
+# The lines of a decision that lowers the protection: nothing where it is not there, cannot be read, or cannot be taken
+# for a person's. A file of before 3.0 counts only without Secure Boot
+hades_decision_lines() {
+  local t rc
+  t=$(hades_decision "$1")
+  rc=$?
+  # (hades_drive_setup, in a subshell above, did not leave its answer here)
+  hades_drive_setup
+  case $rc in
+    0) ;;
+    4) [ "$HADES_DRIVE_SB" != yes ] || return 0 ;;
+    *) return 0 ;;
+  esac
+  [ -z "$t" ] || echo "$t"
+}
+
 hades_decision_drop() {
   hades_flash_open hades-verity drop "$(hades_confirm_flash)" "$1"
 }
@@ -5002,6 +5018,11 @@ hades_iommu_report() {
 #     over the network;
 #   - for one start, or for every start (/flash/hades-unsealed, sealed itself), when a person asked for it in the
 #     settings and allowed it here.
+# What was allowed is kept on the boot partition as hades_decision says: in two copies and, where this computer has a key,
+# signed with it. What goes wrong with one of these files never keeps the system from starting: one that lowers the
+# protection and cannot be read, or not be taken for a person's, is as if it were not there; one that raises it and
+# cannot be read is taken at its strictest; one that cannot be written is said, and holds for this start only if it
+# raises the protection.
 # What a start did is in the kernel log, on lines that start with "hades-seal:", and in /dev/.hades_seal for the
 # settings: "sealed", or "not sealed: <why>".
 HADES_SEAL_SKIP=""
@@ -5009,7 +5030,6 @@ HADES_SEAL_LINE=""
 HADES_SEAL_LOCK=""
 HADES_SYS_UP=""
 HADES_REQ=/sysroot/storage/.hades-requests
-HADES_UNSEALED=/sysroot/flash/hades-unsealed
 
 hades_seal_say() {
   echo "hades-seal: $1" >/dev/kmsg 2>/dev/null
@@ -5107,9 +5127,44 @@ hades_line_check() {
 # ask: no console then.
 HADES_SHELL_OK=""
 
-# Whether a person chose, at the computer, that every start goes without the seal (/flash/hades-unsealed)
+# Whether a person chose, at the computer, that every start goes without the seal (the decision hades-unsealed, read once
+# in a start). One that this start cannot take for that person's (its two copies are damaged; or, with Secure Boot, it is
+# not signed for this computer, as those of before 3.0) is as if it were not there, and the start is sealed. Where it is
+# only not signed, it is asked about once (hades_unsealed_renew): HADES_UNSEALED_OLD.
+HADES_UNSEALED_TEXT="every start of LibreELEC Hades without the seal, allowed at the computer"
+HADES_UNSEALED_IS=""
+HADES_UNSEALED_OLD=""
 hades_unsealed_always() {
-  [ -f /flash/hades-unsealed ] || [ -f /sysroot/flash/hades-unsealed ]
+  local t rc
+  if [ -z "$HADES_UNSEALED_IS" ]; then
+    t=$(hades_decision hades-unsealed)
+    rc=$?
+    HADES_UNSEALED_IS=no
+    hades_drive_setup
+    [ $rc != 4 ] || [ "$HADES_DRIVE_SB" != yes ] || rc=3
+    case $rc in
+      0 | 4)
+        [ "$t" = "$HADES_UNSEALED_TEXT" ] && HADES_UNSEALED_IS=yes
+        ;;
+      3) HADES_UNSEALED_OLD=yes ;;
+      2) hades_seal_say "the choice of every start without the seal is damaged in both of its copies: this start is sealed" ;;
+    esac
+  fi
+  [ "$HADES_UNSEALED_IS" = yes ]
+}
+
+# The choice of every start without the seal that is not signed for this computer: asked once more, and signed with a
+# yes; without it the choice goes, and the starts are sealed
+hades_unsealed_renew() {
+  [ "$HADES_UNSEALED_OLD" = yes ] || return 0
+  HADES_UNSEALED_OLD=""
+  if hades_confirm always && echo "$HADES_UNSEALED_TEXT" | hades_decision_keep hades-unsealed; then
+    HADES_UNSEALED_IS=yes
+    hades_seal_say "every start without the seal, chosen before, was allowed again at the computer, and is signed for it"
+  else
+    hades_decision_drop hades-unsealed
+    hades_seal_say "every start without the seal, chosen before, was not signed for this computer nor allowed again at it: the starts are sealed"
+  fi
 }
 
 hades_shell_allowed() {
@@ -5164,11 +5219,10 @@ hades_live_storage() {
 # internal-partitions says), and only once a person at the computer allowed it: what was allowed is kept on the boot
 # partition (hades-writable), which nothing writes while the system is sealed; a partition that the list no longer
 # names goes from it without a question.
-HADES_WRITABLE=/sysroot/flash/hades-writable
 HADES_PARTS_LIST=/sysroot/storage/.config/hades-internal-partitions.conf
 hades_writable_partitions() {
-  local want u d p t pt n ok="" new="" kept="" before=""
-  [ -f $HADES_WRITABLE ] && before=$(cat $HADES_WRITABLE 2>/dev/null)
+  local want u d p t pt n ok="" new="" kept="" before="" good=""
+  before=$(hades_decision_lines hades-writable)
   if [ -f "$HADES_PARTS_LIST" ] && [ ! -L "$HADES_PARTS_LIST" ]; then
     # (each once; the busybox of the initramfs has no sort)
     want=$(awk '$1 == "writable" { for (i = 2; i <= NF; i++) if ($i ~ /^part=[0-9A-Fa-f-]+$/) {
@@ -5202,10 +5256,14 @@ hades_writable_partitions() {
     hades_seal_say "partitions made writable in the settings, not allowed at the computer: they stay read-only:$new"
   fi
   if [ "$(echo $kept)" != "$(echo $before)" ]; then
-    if [ -n "$kept" ]; then
-      hades_flash_rw "echo '$(echo $kept | tr ' ' '\n')' >$HADES_WRITABLE"
-    else
-      hades_flash_rw "rm -f $HADES_WRITABLE"
+    if [ -z "$kept" ]; then
+      hades_decision_drop hades-writable
+    elif ! echo $kept | tr ' ' '\n' | hades_decision_keep hades-writable; then
+      # (what could not be kept is not in force: only what was allowed before)
+      for u in $kept; do
+        echo "$before" | grep -qxF "$u" && good="$good $u"
+      done
+      kept=$good
     fi
   fi
   echo $kept | tr ' ' ','
@@ -5215,11 +5273,13 @@ hades_writable_partitions() {
 # approved, older, installer, line, nokey, sealfail, writable, shell, rescue, internal, boot, script; $2: what it is
 # about), on the screen and in the language of Kodi, for 60 seconds: the power button of the computer, or a code of
 # arrows drawn for it and shown only on the screen, typed with a keyboard or a remote and then OK. A wrong code takes an
-# attempt: 3 in a start, and 10 since a person last said yes here, counted on the boot partition (hades-confirm-wrong)
-# before the question is asked, so that a start cut off while it asks keeps them taken; a yes sets them back to 0.
-# Without an attempt left, or where they cannot be counted, only the power button. 0: allowed.
+# attempt: 3 in a start, and 10 since a person last said yes here, counted on the boot partition (hades-tries) before
+# the question is asked, so that a start cut off while it asks keeps them taken; a yes sets them back to 0. Without an
+# attempt left, or where they cannot be counted, only the power button. 0: allowed.
 HADES_CONFIRM_START=0
-HADES_CONFIRM_COUNT=hades-confirm-wrong
+HADES_CONFIRM_COUNT=hades-tries
+# (as releases before 3.0 kept it: a digit, in one file)
+HADES_CONFIRM_COUNT_OLD=hades-confirm-wrong
 
 # (the boot partition: /flash at an update, /sysroot/flash once prepare_sysroot has moved it)
 hades_confirm_flash() {
@@ -5233,13 +5293,19 @@ hades_confirm_flash() {
 # the wrong codes since the last yes: 0 without the file, and 10 (none left) where it does not say how many. (Its
 # first 8 bytes: the busybox of the initramfs has no head -c.)
 hades_confirm_wrong() {
-  local f n
-  f=$(hades_confirm_flash)/$HADES_CONFIRM_COUNT
-  if [ ! -e "$f" ] && [ ! -L "$f" ]; then
-    echo 0
-    return
+  local d f n
+  d=$(hades_confirm_flash)
+  if [ -e "$d/$HADES_CONFIRM_COUNT" ] || [ -e "$d/$HADES_CONFIRM_COUNT.2" ]; then
+    # (not signed, as it only takes attempts away: one that is not whole in either copy leaves none)
+    n=$(hades-verity get "$d" $HADES_CONFIRM_COUNT) || n=""
+  else
+    f=$d/$HADES_CONFIRM_COUNT_OLD
+    if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+      echo 0
+      return
+    fi
+    n=$(dd if="$f" bs=8 count=1 2>/dev/null)
   fi
-  n=$(dd if="$f" bs=8 count=1 2>/dev/null)
   case "$n" in
     [0-9] | 10) echo "$n" ;;
     *) echo 10 ;;
@@ -5249,21 +5315,23 @@ hades_confirm_wrong() {
 # the wrong codes since the last yes set to $1 (0: the file goes), the boot partition writable for that alone; 1 where
 # it could not be written
 hades_confirm_count() {
-  local d rc ro=""
+  local d rc
   d=$(hades_confirm_flash)
-  if grep -q " $d [^ ]* ro[, ]" /proc/mounts; then
-    mount -o remount,rw "$d" || return 1
-    ro=yes
-  fi
   if [ "$1" = 0 ]; then
-    rm -f "$d/$HADES_CONFIRM_COUNT"
+    hades_decision_drop $HADES_CONFIRM_COUNT && hades_confirm_count_old
   else
-    echo "$1" >"$d/$HADES_CONFIRM_COUNT"
+    echo "$1" | hades_flash_open hades-verity put "$d" $HADES_CONFIRM_COUNT 2>/dev/null
+    rc=$?
+    [ $rc = 0 ] || [ $rc = 5 ] && hades_confirm_count_old
   fi
-  rc=$?
-  sync
-  [ -z "$ro" ] || mount -o remount,ro "$d"
-  return $rc
+}
+
+# the count of before 3.0 goes once the one of now says it
+hades_confirm_count_old() {
+  local f
+  f=$(hades_confirm_flash)/$HADES_CONFIRM_COUNT_OLD
+  [ -e "$f" ] || [ -L "$f" ] || return 0
+  hades_flash_open rm -f "$f"
 }
 
 # the language of Kodi (locale.language of its settings), for the screen; en_gb where it says none. (Only a regular
@@ -5354,7 +5422,7 @@ hades_flash_rw() {
 # the last 8, since the seal takes 10 entries and this system and Windows are two. An entry that is no longer byte for
 # byte the one that was allowed, or that hades-bootnext no longer takes for another system's, is not given to the seal:
 # a person is asked again.
-HADES_BOOT_ALLOWED=/sysroot/flash/hades-boot-allowed
+HADES_BOOT_ALLOWED=hades-boot-allowed
 HADES_BOOT_CHOSEN=""
 
 hades_bootnext() {
@@ -5363,21 +5431,16 @@ hades_bootnext() {
 
 # the lines of the systems that are allowed
 hades_boot_kept() {
-  sed -n '/^[0-9a-f]\{64\} ./p' "$HADES_BOOT_ALLOWED" 2>/dev/null | tail -n 8
+  hades_decision_lines $HADES_BOOT_ALLOWED | sed -n '/^[0-9a-f]\{64\} ./p' | tail -n 8
 }
 
-# the lines $1 in place of those, or none: 1 when the boot partition could not be written. (The names come from the
-# firmware: they go through a file, never into a command.)
+# the lines $1 in place of those, or none: 1 when the boot partition could not be written
 hades_boot_keep() {
-  local rc
   if [ -n "$1" ]; then
-    echo "$1" >/tmp/hades-boot-allowed && hades_flash_rw "cp /tmp/hades-boot-allowed $HADES_BOOT_ALLOWED"
+    echo "$1" | hades_decision_keep $HADES_BOOT_ALLOWED
   else
-    hades_flash_rw "rm -f $HADES_BOOT_ALLOWED"
+    hades_decision_drop $HADES_BOOT_ALLOWED
   fi
-  rc=$?
-  rm -f /tmp/hades-boot-allowed
-  return $rc
 }
 
 # the numbers of the entries that are allowed, of those that the firmware has now ($1: what hades-bootnext status
@@ -5448,7 +5511,6 @@ hades_boot_request() {
 hades_boot_forget() {
   local d=$HADES_REQ drop="" s x
   hades_request_file "$d/noboot" && drop=$(head -n 32 "$d/noboot" 2>/dev/null | sed -n '/^[0-9a-f]\{64\}$/p')
-  rm -f /sysroot/storage/.hades-requests/noboot
   if [ -z "$drop" ]; then
     hades_request_result "noboot: not a request (taken as nothing)"
   elif hades_boot_keep "$(hades_boot_kept | while read -r s x; do
@@ -5458,6 +5520,8 @@ hades_boot_forget() {
   else
     hades_request_result "noboot: failed (the boot partition could not be written)"
   fi
+  # (gone only once it is done: see "seal")
+  rm -f /sysroot/storage/.hades-requests/noboot
   return 0
 }
 
@@ -5530,7 +5594,8 @@ hades_requests() {
         ;;
       always)
         if hades_confirm always; then
-          if hades_flash_rw "echo 'every start of LibreELEC Hades without the seal, allowed at the computer' >$HADES_UNSEALED"; then
+          if echo "$HADES_UNSEALED_TEXT" | hades_decision_keep hades-unsealed; then
+            HADES_UNSEALED_IS=yes HADES_UNSEALED_OLD=""
             hades_request_result "unseal always: done"
           else
             hades_request_result "unseal always: failed (the boot partition could not be written)"
@@ -5547,9 +5612,9 @@ hades_requests() {
   if [ -e "$d/seal" ] || [ -L "$d/seal" ]; then
     what=""
     hades_request_file "$d/seal" && what=$(head -n 1 "$d/seal" 2>/dev/null)
-    rm -f "$d/seal"
     if [ "$what" = always ]; then
-      if [ ! -e "$HADES_UNSEALED" ] || hades_flash_rw "rm -f $HADES_UNSEALED"; then
+      HADES_UNSEALED_IS=no HADES_UNSEALED_OLD=""
+      if hades_decision_drop hades-unsealed; then
         hades_request_result "seal always: done"
       else
         hades_request_result "seal always: failed (the boot partition could not be written)"
@@ -5557,6 +5622,8 @@ hades_requests() {
     else
       hades_request_result "seal: not a request (taken as nothing)"
     fi
+    # (it raises the protection: gone only once it is done, so that a power cut in between has it done at the next start)
+    rm -f "$d/seal"
   fi
   if [ -e "$d/menu" ] || [ -L "$d/menu" ]; then
     if hades_request_file "$d/menu"; then
@@ -5792,18 +5859,19 @@ hades_drive_first() {
 }
 
 # A new Secure Boot key for this computer in place of one made before LibreELEC Hades 2.0, asked for in the settings:
-# /storage/.hades-requests/sbkey, "renew CODE", "retry CODE", "cancel" or "keep" (CODE: four digits, what the person
-# types at the firmware). hades-sb-renew of the system that runs makes it in steps, one start each, while the boot
-# partition and the EFI variables can still be written, and keeps where it is on the boot partition (hades-sb-renew),
-# which the seal keeps from everything but the init: only in a start that is to be sealed, never in Live, nor in one that
-# restarts into another system (HADES_BOOT_CHOSEN): its steps are starts of this one. Where the firmware has to ask something (shim's MokManager, where the person says yes and types the code), what to do is said on
-# the screen and the system starts again at once (HADES_REQ_RESTART). A renewal left as it is ("keep") is not looked at
-# again until it is asked for, but for its record in the storage, made again where it is gone.
+# /storage/.hades-requests/sbkey, "renew CODE", "retry CODE", "cancel" or "keep" (CODE: four digits,
+# what the person types at the firmware). hades-sb-renew of the system that runs makes it in steps, one start each,
+# while the boot partition and the EFI variables can still be written, and keeps where it is on the boot partition
+# (hades-sb-renew), which the seal keeps from everything but the init: only in a start that is to be sealed, never in
+# Live, nor in one that restarts into another system (HADES_BOOT_CHOSEN): its steps are starts of this one. Where the
+# firmware has to ask something (shim's MokManager, where the person says yes and types the code), what to do is said
+# on the screen and the system starts again at once (HADES_REQ_RESTART). A renewal left as it is ("keep") is not
+# looked at again until it is asked for, but for its record in the storage, made again where it is gone.
 HADES_RESTART_SAY=""
 hades_sb_renew() {
   local d=$HADES_REQ req="" st=/sysroot/flash/hades-sb-renew prog=/usr/lib/hades-secureboot/hades-sb-renew out rc line
-  local rec=/sysroot/storage/.hades-secureboot/renew
-  [ -z "$HADES_SEAL_SKIP" ] && [ ! -f "$HADES_UNSEALED" ] && [ "$LIVE" != yes ] || return 0
+  local rec=/sysroot/storage/.hades-secureboot/renew cer
+  [ -z "$HADES_SEAL_SKIP" ] && ! hades_unsealed_always && [ "$LIVE" != yes ] || return 0
   [ -z "$HADES_BOOT_CHOSEN" ] || return 0
   if [ -e "$d/sbkey" ] || [ -L "$d/sbkey" ]; then
     hades_request_file "$d/sbkey" && req=$(head -n 1 "$d/sbkey" 2>/dev/null)
@@ -5830,6 +5898,8 @@ hades_sb_renew() {
       return 0
       ;;
   esac
+  hades_decisions_read
+  cer=$(md5sum </sysroot/flash/HADES-SB.CER 2>/dev/null)
   if ! mount -o remount,rw /sysroot/flash; then
     hades_request_result "sbkey: not done (the boot partition cannot be written)"
     return 0
@@ -5844,6 +5914,7 @@ hades_sb_renew() {
   sync
   mount -o remount,ro /sysroot/sys/firmware/efi/efivars
   mount -o remount,ro /sysroot/flash
+  [ "$(md5sum </sysroot/flash/HADES-SB.CER 2>/dev/null)" = "$cer" ] || hades_decisions_again
   echo "$out" | while IFS= read -r line; do
     case "$line" in
       "say: "*) echo "${line#say: }" ;;
@@ -5860,6 +5931,38 @@ hades_sb_renew() {
   return 0
 }
 
+# The certificate (its MD5) whose key the boot partition says that this computer has; "damaged" where neither of its two
+# copies is whole. (It raises the protection, so it counts signed or not, and as releases before 3.0 wrote it)
+hades_sb_key_said() {
+  local t rc
+  t=$(hades-verity get /sysroot/flash hades-sb-key)
+  rc=$?
+  case $rc in
+    0 | 4) echo "$t" ;;
+    2) echo damaged ;;
+  esac
+}
+
+# What was allowed at this computer, signed again: its key was changed in this start (hades-sb-renew), and what the old one
+# signed counts no more. What each decision said, in HADES_AGAIN_*, is read before that
+hades_decisions_read() {
+  HADES_AGAIN_UNSEALED=$(hades_decision_lines hades-unsealed)
+  HADES_AGAIN_WRITABLE=$(hades_decision_lines hades-writable)
+  HADES_AGAIN_BOOT=$(hades_decision_lines $HADES_BOOT_ALLOWED)
+  HADES_AGAIN_SCRIPTS=$(hades_decision_lines hades-scripts)
+}
+
+hades_decisions_again() {
+  [ -z "$HADES_AGAIN_UNSEALED" ] || echo "$HADES_AGAIN_UNSEALED" | hades_decision_keep hades-unsealed
+  [ -z "$HADES_AGAIN_WRITABLE" ] || echo "$HADES_AGAIN_WRITABLE" | hades_decision_keep hades-writable
+  [ -z "$HADES_AGAIN_BOOT" ] || echo "$HADES_AGAIN_BOOT" | hades_decision_keep $HADES_BOOT_ALLOWED
+  [ -z "$HADES_AGAIN_SCRIPTS" ] || echo "$HADES_AGAIN_SCRIPTS" | hades_decision_keep hades-scripts
+  if [ "$HADES_SYSTEM_IS" = owner ] || [ "$HADES_SYSTEM_IS" = always ]; then
+    hades_flash_open hades-verity seal "/sysroot/flash/$IMAGE_SYSTEM" "/sysroot$HADES_SB_SLOT" /sysroot/flash/HADES-SB.CER ||
+      hades_system_say "that this system starts always could not be signed with the new key: the next start asks again"
+  fi
+}
+
 # Whether this start is sealed, and the line of the seal (HADES_SEAL_LINE, HADES_SEAL_LOCK), made while the system can
 # still be read and the computer asked; hades_seal_now writes it at the last moment. A start goes without the seal only
 # as a person at the computer allowed it (the entry Installer, every start without it, a refusal of the kernel), or
@@ -5867,11 +5970,11 @@ hades_sb_renew() {
 # start (hades_stop), never a start without the seal that nobody asked for.
 hades_seal_prepare() {
   local f=/sys/kernel/security st cur win list others slot="" lock=confidentiality writable="" keep_slot keep_dir state why
-  local storage=/sysroot/storage rec=/sysroot/flash/hades-sb-key fp=""
+  local storage=/sysroot/storage rec=hades-sb-key fp="" said
   if [ "$HADES_INSTALLER" = yes ]; then
     # (the installer writes any disk of this computer, and its line gives a console of root: allowed at the computer,
     # or the computer turns off)
-    if [ -f "$HADES_UNSEALED" ] || hades_confirm installer; then
+    if hades_unsealed_always || hades_confirm installer; then
       HADES_SEAL_SKIP="the entry Installer, allowed at the computer"
       HADES_SHELL_OK=yes
     else
@@ -5888,6 +5991,7 @@ hades_seal_prepare() {
     hades_system_up || hades_stop "the system could not be made ready for the seal (its folders could not be bound)"
     hades_seal_chores
     hades_requests
+    [ -n "$HADES_BOOT_CHOSEN" ] || { hades_unsealed_always; hades_unsealed_renew; }
     [ "$HADES_RESET_DONE" = yes ] && hades_reset_hide
     hades_sb_renew
     [ -n "$HADES_REQ_RESTART" ] || [ -n "$HADES_BOOT_CHOSEN" ] || hades_scripts_ask
@@ -5896,8 +6000,8 @@ hades_seal_prepare() {
       HADES_REQ_RESTART=yes
     fi
     hades_menu_label
-    if [ -z "$HADES_SEAL_SKIP" ] && [ -f "$HADES_UNSEALED" ]; then
-      HADES_SEAL_SKIP="chosen in the settings for every start, and allowed at the computer ($HADES_UNSEALED)"
+    if [ -z "$HADES_SEAL_SKIP" ] && hades_unsealed_always; then
+      HADES_SEAL_SKIP="chosen in the settings for every start, and allowed at the computer (hades-unsealed)"
     fi
   fi
   # (a hard reset that could not be made in this start: told when Kodi starts, with the results of the requests)
@@ -5934,13 +6038,13 @@ hades_seal_prepare() {
       [ "$LIVE" = yes ] || hades_key_copies
       # (this computer has a key: said on the boot partition, which the seal keeps, so that a start that does not find
       # it in its slot asks before it goes on without it)
-      if [ -n "$fp" ] && [ "$(cat $rec 2>/dev/null)" != "$fp" ] && hades_flash_rw "echo $fp >$rec"; then
+      if [ -n "$fp" ] && [ "$(hades_sb_key_said)" != "$fp" ] && echo "$fp" | hades_decision_keep $rec; then
         hades_sb_say "the key of this computer is in its slot: said on the boot partition (hades-sb-key)"
       fi
-    elif [ -n "$fp" ] && [ "$(cat $rec 2>/dev/null)" = "$fp" ]; then
+    elif [ -n "$fp" ] && { said=$(hades_sb_key_said); [ "$said" = "$fp" ] || [ "$said" = damaged ]; }; then
       if hades_confirm nokey; then
         # (in Live the storage may only not have been found: the boot partition keeps saying it)
-        [ "$LIVE" = yes ] || hades_flash_rw "rm -f $rec"
+        [ "$LIVE" = yes ] || hades_decision_drop $rec
         hades_sb_say "the key of this computer is not in its slot ($state): the start without it was allowed at the computer, and the boot partition no longer says that there is one"
       else
         hades_stop "the Secure Boot key of this computer is not in its slot in the storage"

@@ -19,8 +19,10 @@
 #     has no state but the storage has a record of a renewal (a file, never through a link); nothing without the EFI
 #     variables; the boot partition and the EFI variables writable only while hades-sb-renew runs, and made read-only
 #     again; what it prints shown, logged and given to the settings; "restart" starts the computer again, with its line;
-#     hades_seal_prepare calls it right after the requests (and the internal disks hidden after a hard reset), and its
-#     restart says that line.
+#     hades_seal_prepare calls it right after the requests (whether the starts go without the seal then read, and the
+#     internal disks hidden after a hard reset), and its restart says that line; what was decided at the computer, signed
+#     with the key of before, read before it and signed again after it where the certificate of the boot partition is
+#     another one (hades_decisions_read and hades_decisions_again: system_start_test.py has what they do).
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths moved
 # under a folder of the test; chroot is a stand-in that runs the command with the paths of the root it is given (the
 # Python and openssl of the host), and the signer is <hades-sb-sign>. A key, its certificate, and PE files are made here.
@@ -148,7 +150,9 @@ UPDATE_ROOT=\$R/storage/.update
 UPDATE_DIR=\$UPDATE_ROOT/.tmp/upd/target
 UPDATE_KERNEL=KERNEL
 HADES_REQ=\$R/storage/.hades-requests
-HADES_UNSEALED=\$R/flash/hades-unsealed
+hades_unsealed_always() { [ -f \$R/unsealed ]; }
+hades_decisions_read() { echo "read \$(md5sum < \$R/sysroot/flash/HADES-SB.CER)" >> \$R/decisions; }
+hades_decisions_again() { echo "again \$(md5sum < \$R/sysroot/flash/HADES-SB.CER)" >> \$R/decisions; }
 HADES_SEAL_SKIP=\$(cat \$R/skip 2>/dev/null)
 HADES_BOOT_CHOSEN=\$(cat \$R/chosen 2>/dev/null)
 LIVE=\$(cat \$R/live 2>/dev/null)
@@ -164,7 +168,12 @@ chroot() { /usr/bin/python3 -I $W/chroot.py \$R "\$@"; }
 EOF
   if [ "${2:-}" = renew ]; then
     cat >> "$W/run.sh" << EOF
-hades_system() { echo "\$*" >> \$R/calls; cat \$R/answer; return \$(cat \$R/rc); }
+hades_system() {
+  echo "\$*" >> \$R/calls
+  [ ! -f \$R/new.cer ] || cp \$R/new.cer \$R/sysroot/flash/HADES-SB.CER
+  cat \$R/answer
+  return \$(cat \$R/rc)
+}
 mount() { echo "\$*" >> \$R/mounts; ! grep -qxF -- "\$*" \$R/mountfail; }
 EOF
   fi
@@ -239,10 +248,11 @@ checks() { # the checks, on the init $1
            END {print (drops == 1 && calls == 1 && d < t && removes == 1) ? 0 : 1}' "$1")
   ok "$v" 'do_cleanup drops the signing mount before hades_update_leftovers removes the temporary update folder'
   v=$(awk '/^hades_seal_prepare\(\) \{$/ {on = 1} on && /^    hades_requests$/ {q = NR} on && /^    hades_sb_renew$/ {s = NR}
+           on && /^    \[ -n "\$HADES_BOOT_CHOSEN" \] \|\| \{ hades_unsealed_always; hades_unsealed_renew; \}$/ {u = NR}
            on && /^    \[ "\$HADES_RESET_DONE" = yes \] && hades_reset_hide$/ {r = NR}
            on && /\$\{HADES_RESTART_SAY:-/ {n++} on && /^}$/ {exit}
-           END {print (q && (s == q + 1 || (r == q + 1 && s == q + 2)) && n == 2) ? 0 : 1}' "$1")
-  ok "$v" 'hades_seal_prepare: hades_sb_renew right after the requests (and the internal disks hidden after a hard reset); its restart says its line (screen and log)'
+           END {print (q && u == q + 1 && r == q + 2 && s == q + 3 && n == 2) ? 0 : 1}' "$1")
+  ok "$v" 'hades_seal_prepare: hades_sb_renew after the requests, the choice of the starts without the seal and the internal disks hidden after a hard reset; its restart says its line (screen and log)'
 
   # ---- hades_sb_renew
   local prog="/usr/bin/python3 -I /usr/lib/hades-secureboot/hades-sb-renew run"
@@ -257,7 +267,7 @@ checks() { # the checks, on the init $1
 -o remount,rw $R/sysroot/sys/firmware/efi/efivars
 -o remount,ro $R/sysroot/sys/firmware/efi/efivars
 -o remount,ro $R/sysroot/flash"
-  renew_setup "renew 1234"
+  renew_setup "renew 1234"; echo one > "$R/sysroot/flash/HADES-SB.CER"
   printf 'say: At the next start a blue screen asks.\nlog: MokNew: 928 bytes\nresult: sbkey renew: asked\nrestart\n' > "$R/answer"
   harness hades_sb_renew renew
   ok $([ "$(cat "$R/calls")" = "$prog --request renew 1234" ] && [ ! -e "$R/storage/.hades-requests/sbkey" ]; echo $?) \
@@ -268,6 +278,11 @@ checks() { # the checks, on the init $1
   ok $(has out '^progress: countdown Restart in 30s' &&
        has out 'HADES_REQ_RESTART=\[yes\] HADES_RESTART_SAY=\[LibreELEC Hades starts again: the firmware asks what is said above.\]'; echo $?) \
      'renew: restart: the computer starts again, with its line'
+  ok $([ "$(cut -d' ' -f1 "$R/decisions")" = read ]; echo $?) 'renew: the same certificate: what was decided is not signed again'
+  renew_setup "renew 1234"; echo another > "$R/new.cer"; echo one > "$R/sysroot/flash/HADES-SB.CER"
+  harness hades_sb_renew renew
+  ok $([ "$(cat "$R/decisions")" = "read $(echo one | md5sum)
+again $(echo another | md5sum)" ]; echo $?) 'renew: another certificate: what was decided read before it, and signed again after it'
   renew_setup "retry 0042"; harness hades_sb_renew renew
   ok $([ "$(cat "$R/calls")" = "$prog --request retry 0042" ] && has out 'HADES_REQ_RESTART=\[\]'; echo $?) \
      'retry with four digits: passed on; no restart where it does not print one'
@@ -286,7 +301,7 @@ checks() { # the checks, on the init $1
        [ -f "$R/elsewhere" ]; echo $?) 'a request that is a link: not followed, removed, nothing run'
   renew_setup "renew 1234"; echo "the entry Installer" > "$R/skip"; harness hades_sb_renew renew
   ok $([ ! -s "$R/calls" ] && [ -e "$R/storage/.hades-requests/sbkey" ]; echo $?) 'a start without the seal: nothing (the request waits)'
-  renew_setup "renew 1234"; : > "$R/flash/hades-unsealed"; harness hades_sb_renew renew
+  renew_setup "renew 1234"; : > "$R/unsealed"; harness hades_sb_renew renew
   ok $([ ! -s "$R/calls" ] && [ -e "$R/storage/.hades-requests/sbkey" ]; echo $?) 'every start without the seal: nothing'
   renew_setup "renew 1234"; echo yes > "$R/live"; harness hades_sb_renew renew
   ok $([ ! -s "$R/calls" ]; echo $?) 'Live: nothing'
@@ -364,7 +379,7 @@ I6a|/^do_cleanup() {$/,/^}$/{/^  hades_update_leftovers$/d}
 I6b|/^do_cleanup() {$/,/^}$/{s/^  hades_sb_drop$/  hades_update_leftovers/;t;s/^  hades_update_leftovers$/  hades_sb_drop/;}
 I7|s#^    umount "\$HADES_SB_WORK" 2>/dev/null$#    :#
 I8|s#hades_request_file "\$d/sbkey" && req=#req=#
-I9|s#^  \[ -z "\$HADES_SEAL_SKIP" \] && \[ ! -f "\$HADES_UNSEALED" \] && \[ "\$LIVE" != yes \] || return 0$#  :#
+I9|s#^  \[ -z "\$HADES_SEAL_SKIP" \] && ! hades_unsealed_always && \[ "\$LIVE" != yes \] || return 0$#  :#
 I10|/^  \[ -z "\$req" \] && grep -qx 'phase kept'/d
 I11|/^  mount -o remount,ro \/sysroot\/sys\/firmware\/efi\/efivars$/d
 I12|/^hades_sb_renew() {$/,/^}$/s#^    HADES_REQ_RESTART=yes$#    :#
@@ -377,6 +392,9 @@ I18|s#^  \[ -n "\$req" \] || \[ -f "\$st" \] || { \[ -f "\$rec" \] && \[ ! -L "\
 I19|s#^  \[ -n "\$req" \] || \[ -f "\$st" \] || { \[ -f "\$rec" \] && \[ ! -L "\$rec" \]; } || return 0$#  [ -n "$req" ] || [ -f "$st" ] || [ -f "$rec" ] || return 0#
 I20|s#'phase kept' "\$st" 2>/dev/null && \[ -f "\$rec" \] && \[ ! -L "\$rec" \] && return 0$#'phase kept' "$st" 2>/dev/null \&\& return 0#
 I21|/^hades_sb_renew() {$/,/^}$/{/^  \[ -z "\$HADES_BOOT_CHOSEN" \] || return 0$/d}
+I22|/^hades_sb_renew() {$/,/^}$/s#^  hades_decisions_read$#  :#
+I23|s#= "\$cer" \] || hades_decisions_again$#= "$cer" ] || :#
+I24|s#= "\$cer" \] || hades_decisions_again$#= "" ] || hades_decisions_again#
 MUT
 echo "$CAUGHT of $M mutations caught"
 echo "$VERDICT"

@@ -13,6 +13,7 @@
 # modules/system.py of the add-on is imported with stand-ins for Kodi (xbmc, xbmcgui, oe, log, hostname, timezone,
 # os_tools). Then each of its mutations (MUTANTS: a copy of the add-on with one rule of system.py changed) must fail.
 # usage: sbkey_settings_test.py <the add-on: its folder with resources/> <the init of the tree> <hades-sb-renew>
+#                               <hades-verity, which writes and reads what the init keeps on the boot partition>
 import json
 import os
 import re
@@ -23,7 +24,7 @@ import sys
 import tempfile
 import types
 
-ADDON, INIT, RENEW = sys.argv[1], sys.argv[2], sys.argv[3]
+ADDON, INIT, RENEW, VERITY = sys.argv[1:5]
 LIB = os.path.join(ADDON, 'resources', 'lib')
 fails = 0
 
@@ -164,6 +165,7 @@ try:
     s.SEAL_UNSEALED = os.path.join(work, 'hades-unsealed')
     s.SB_CERT = os.path.join(work, 'HADES-SB.CER')
     s.SB_RENEW = os.path.join(work, 'hades-sb-renew')
+    s.VERITY = VERITY
     R = s.SEAL_REQUESTS
 
     def put(path, data):
@@ -232,12 +234,12 @@ try:
     check(req() is None and Dialog.calls[0][0] == 'yesno' and Dialog.calls[0][2] == 10 and NOTIFY == [text(31812)],
           'asked: the request can be taken back (no preselected)')
     # ---- every start without the seal: the init replaces nothing, and the settings say so
-    put(s.SEAL_UNSEALED, 'x\n')
+    subprocess.run([VERITY, 'put', *os.path.split(s.SEAL_UNSEALED)], input=b'x\n', check=True)
     Dialog.calls.clear()
     s.sbkey_menu()
     check(req() is None and Dialog.calls == [('ok', text(31807) % text(31605))],
           'every start without the seal: nothing asked, and said what to turn off first')
-    os.remove(s.SEAL_UNSEALED)
+    subprocess.run([VERITY, 'drop', *os.path.split(s.SEAL_UNSEALED)], check=True)
 
     # ---- a replacement under way: a list with nothing preselected; closed, nothing
     for phase, items, pick, want, said in (
@@ -328,7 +330,7 @@ MUTANTS = [
     ('M1', "                if line.startswith('sbkey'):", "                if False:"),
     ('M2', "            if xbmcDialog.yesno(title, oe._(31809) % code, defaultbutton=xbmcgui.DLG_YESNO_NO_BTN):",
      "            if xbmcDialog.yesno(title, oe._(31809) % code):"),
-    ('M3', "        elif state in ('offer', 'new', 'old', 'kept') and os.path.exists(self.SEAL_UNSEALED):",
+    ('M3', "        elif state in ('offer', 'new', 'old', 'kept') and self.seal_never():",
      "        elif False:"),
     ('M4', "                if oe.read_setting('hades', 'sbkeyoffer') == told:\n                    return\n", ""),
     ('M5', "            index = xbmcDialog.select(title, [oe._(n) for _, n in choices])",
@@ -348,7 +350,7 @@ if os.environ.get('SBKEY_SETTINGS_MUTANT') != '1' and not fails:
             shutil.copytree(os.path.join(ADDON, 'resources'), os.path.join(tmp, 'resources'))
             with open(os.path.join(tmp, 'resources', 'lib', 'modules', 'system.py'), 'w', encoding='utf-8') as f:
                 f.write(src.replace(old, new))
-            run = subprocess.run([sys.executable, '-I', '-B', os.path.abspath(__file__), tmp, INIT, RENEW],
+            run = subprocess.run([sys.executable, '-I', '-B', os.path.abspath(__file__), tmp, INIT, RENEW, VERITY],
                                  env=dict(os.environ, SBKEY_SETTINGS_MUTANT='1'), stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT)
             first = next((l for l in run.stdout.decode('utf-8', 'replace').splitlines() if l.startswith('FAIL')), '')

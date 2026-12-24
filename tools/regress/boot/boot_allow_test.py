@@ -10,9 +10,12 @@ do_reboot, and hades-bootnext by the busybox of the image, as in a start, on the
 test and folders for the boot partition and the storage; the rest of the start is stand-ins. Each case is one start:
 what a person was asked, what is kept on the boot partition, what the settings are told, which entries go to the seal
 (bootnext=), whether the computer restarts, and every variable of the firmware byte by byte. The boot partition can only
-be written while the init has it writable.
+be written while the init has it writable. What is allowed is the decision hades-boot-allowed, in two copies
+(hades-verity of the tree, built for this machine; with Secure Boot it has to be signed with the key of the computer,
+which system_start_test.py has); before 3.0 it was one plain file.
 
-usage: boot_allow_test.py <busybox of the initramfs> <busybox of the image> <init> <hades-bootnext> <work folder>
+usage: boot_allow_test.py <busybox of the initramfs> <busybox of the image> <init> <hades-bootnext> <hades-verity>
+                          <work folder>
 """
 import hashlib
 import os
@@ -26,12 +29,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 INITRAMFS, IMAGE = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
-INIT, BOOTNEXT, WORK = Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]).resolve()
+INIT, BOOTNEXT, VERITY, WORK = Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]).resolve(), Path(sys.argv[6]).resolve()
 GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
-FUNCTIONS = ("keep_this_start do_reboot hades_request_result hades_flash_rw hades_bootnext hades_boot_kept "
+FUNCTIONS = ("keep_this_start do_reboot hades_request_result hades_confirm_flash hades_decision "
+             "hades_flash_open hades_decision_keep hades_decision_lines hades_decision_drop hades_unsealed_always "
+             "hades_unsealed_renew hades_bootnext hades_boot_kept "
              "hades_boot_keep hades_boot_entries hades_boot_request hades_boot_forget hades_request_file hades_requests "
              "hades_seal_prepare").split()
-VARIABLES = "HADES_REQ HADES_UNSEALED HADES_BOOT_ALLOWED HADES_BOOT_CHOSEN".split()
+VARIABLES = "HADES_REQ HADES_EFIVARS HADES_UNSEALED_TEXT HADES_UNSEALED_IS HADES_UNSEALED_OLD HADES_BOOT_ALLOWED HADES_BOOT_CHOSEN".split()
 
 ESP = {name: str(uuid.UUID(int=0xa1b2c3d4e5f64789abcdef0123456000 + i))
        for i, name in enumerate(("hades", "windows", "steam", "linux"))}
@@ -87,13 +92,13 @@ class Case:
 
     def __init__(self, name, requests=None, before="", yes=False, options=BASE, order=None, asked=(), seal="0003,0000",
                  allowed=None, results=(), next_=None, left=(), log=None, flash_fails=False, frozen=False, uefi=True,
-                 menus="same", link=False):
+                 menus="same", link=False, old=False, sb=False):
         self.name, self.requests, self.before, self.yes, self.options = name, requests or {}, before, yes, options
         self.order = sorted(options) if order is None else order
         self.asked, self.seal, self.results, self.next, self.left = list(asked), seal, list(results), next_, set(left)
         self.allowed = before if allowed is None else allowed
         self.log, self.flash_fails, self.frozen, self.uefi, self.menus = log, flash_fails, frozen, uefi, menus
-        self.link = link
+        self.link, self.old, self.sb = link, old, sb
 
 
 CASES = [
@@ -163,7 +168,14 @@ CASES = [
          allowed=STEAM_KEPT, seal=None, next_=1, left=("unseal", "seal")),
     Case("a no: the other requests are made", {"boot": allow(1, STEAM), "unseal": "once\n"},
          asked=["boot SteamOS", "once"], results=[NOT_ALLOWED, "unseal once: not allowed (nobody allowed it at the computer)"]),
-    Case("the file of the boot partition damaged: only whole lines count",
+    Case("what a release before 3.0 kept", before=STEAM_KEPT, old=True, seal="0003,0000,0001"),
+    Case("what a release before 3.0 kept, with Secure Boot: not to the seal", before=STEAM_KEPT, old=True, sb=True),
+    Case("the same, asked for: asked again", {"boot": allow(1, STEAM)}, before=STEAM_KEPT, old=True, sb=True,
+         asked=["boot SteamOS"], results=[NOT_ALLOWED]),
+    Case("a yes with Secure Boot, and no key to sign it with: this once", {"boot": allow(1, STEAM)}, yes=True, sb=True,
+         asked=["boot SteamOS"], allowed="", seal=None, next_=1,
+         log="hades-seal: hades-boot-allowed on the boot partition: this computer has no key to sign it with"),
+    Case("the file of the boot partition damaged: only whole lines count", old=True,
          before=STEAM_KEPT + "\n" + sum_of(FEDORA) + "\n" + sum_of(FEDORA)[:40] + " Fedora\nx " + FEDORA_KEPT,
          seal="0003,0000,0001"),
     Case("a restart for the menus comes back to this system", before=STEAM_KEPT, menus="changed", seal=None, next_=3),
@@ -176,10 +188,10 @@ MUTATIONS = [
      '  [ -z "$HADES_BOOT_CHOSEN" ] || return 0\n  [ -d "$v" ]', '  [ -d "$v" ]',
      {c.name for c in CASES if c.next not in (None, 3)}),
     ("A3", "an entry that changed goes to the seal", "      if (f[2] in kept) out", "      if (1) out", None),
-    ("A4", "the name of an entry in a command", '    echo "$1" >/tmp/hades-boot-allowed && hades_flash_rw "cp '
-     '/tmp/hades-boot-allowed $HADES_BOOT_ALLOWED"', '    hades_flash_rw "echo \\"$1\\" >$HADES_BOOT_ALLOWED"', None),
-    ("A5", "more than the seal takes", "\"$HADES_BOOT_ALLOWED\" 2>/dev/null | tail -n 8", "\"$HADES_BOOT_ALLOWED\" 2>/dev/null",
-     {"as many as the seal takes"}),
+    ("A4", "the name of an entry in a command", '    echo "$1" | hades_decision_keep $HADES_BOOT_ALLOWED',
+     '    eval "echo \\"$1\\"" | hades_decision_keep $HADES_BOOT_ALLOWED', None),
+    ("A5", "more than the seal takes", "hades_decision_lines $HADES_BOOT_ALLOWED | sed -n '/^[0-9a-f]\\{64\\} ./p' | tail -n 8",
+     "hades_decision_lines $HADES_BOOT_ALLOWED | sed -n '/^[0-9a-f]\\{64\\} ./p'", {"as many as the seal takes"}),
     ("A6", "a link is read", '  hades_request_file "$d/boot" && req=', "  req=", {"a link in the place of the request"}),
     ("A7", "the variables are left writable", "        mount -o remount,ro $v\n", "", None),
     ("A8", "the record of before is not taken away", '[ "$x" = "$name" ] && ! echo', "false && ! echo",
@@ -196,6 +208,8 @@ MUTATIONS = [
      "  n=$(echo \"$req\" | awk '{ print $2 }')\n  sum=$(echo \"$req\" | awk '{ print $3 }')\n", None),
     ("A13", "a failure is not told", '    hades_request_result "boot: failed (BootNext', '    : "boot: failed (BootNext',
      {"a yes, the firmware does not take it: the start goes on"}),
+    ("A15", "with Secure Boot, what a release before 3.0 kept counts", '    4) [ "$HADES_DRIVE_SB" != yes ] || return 0 ;;\n',
+     "    4) ;;\n", {"what a release before 3.0 kept, with Secure Boot: not to the seal", "the same, asked for: asked again"}),
     ("A14", "a request that stays", "  rm -f /sysroot/storage/.hades-requests/boot\n", "", None),
 ]
 
@@ -246,6 +260,8 @@ hades_sb_say() { :; }
 hades_seal_chores() { :; }
 hades_reset_hide() { :; }
 hades_scripts_ask() { :; }
+hades_drive_setup() { HADES_DRIVE_SB=$SECURE_BOOT; }
+hades_with_efivars() { "$@" @/vars; }
 hades_sb_renew() { :; }
 hades_menus_sum() { cat @/menus; }
 hades_menu_label() { :; }
@@ -277,7 +293,7 @@ def extract(source):
         sys.exit("boot_allow_test: the owner of a request is not looked at as before")
     text = text.replace(owner, owner.replace("= 0 ]", "= %d ]" % os.getuid()))
     text = text.replace("/usr/bin/busybox ", "the_busybox ")
-    text = re.sub(r"(?<![\w$}/.@-])/(sysroot|sys|proc|tmp|dev|flash|storage)(?=[/\s\"';)]|$)(?!/null)", r"@/\1", text)
+    text = re.sub(r"(?<![\w$}/.@%-])/(sysroot|sys|proc|tmp|dev|flash|storage)(?=[/\s\"';)]|$)(?!/null)", r"@/\1", text)
     # (what is a path of the system that runs, not of the init)
     return text.replace("${HADES_SB_SLOT#@/storage}", "${HADES_SB_SLOT#/storage}")
 
@@ -296,7 +312,7 @@ def run(case, functions, script, where):
     folder = WORK / where / ("run-%d" % CASES.index(case))
     variables, flash = folder / "vars", folder / "sysroot/flash"
     requests = folder / "sysroot/storage/.hades-requests"
-    for d in (variables, flash, requests, folder / "tmp", folder / "dev", folder / "sys/firmware/efi",
+    for d in (variables, flash, requests, folder / "tmp", folder / "proc", folder / "dev", folder / "sys/firmware/efi",
               folder / "sys/kernel/security/hades", folder / "sysroot/sys/firmware/efi"):
         d.mkdir(parents=True)
     for d in (folder / "sys/firmware/efi/efivars", folder / "sysroot/sys/firmware/efi/efivars"):
@@ -323,8 +339,11 @@ def run(case, functions, script, where):
         else:
             (requests / name).write_text(text)
     allowed = flash / "hades-boot-allowed"
-    if case.before:
+    if case.before and case.old:
         allowed.write_text(case.before)
+    elif case.before:
+        subprocess.run([VERITY, "put", flash, allowed.name], input=case.before, text=True, check=True)
+    (folder / "proc/mounts").write_text("/dev/sdx1 %s vfat ro,noatime 0 0\n" % flash)
     if case.flash_fails:
         (folder / "flash-fails").write_text("")
     (folder / "answer").write_text("0" if case.yes else "1")
@@ -341,7 +360,7 @@ def run(case, functions, script, where):
     try:
         done = subprocess.run([str(INITRAMFS), "sh", str(folder / "start")], cwd=folder,
                               env={"PATH": str(WORK / "bin-initramfs"), "LC_ALL": "C",
-                                   "SYSTEM_UP": "efivars" if case.uefi else ""},
+                                   "SECURE_BOOT": "yes" if case.sb else "no", "SYSTEM_UP": "efivars" if case.uefi else ""},
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     finally:
         mode = flash.stat().st_mode & 0o777
@@ -358,8 +377,13 @@ def run(case, functions, script, where):
         wrong.append("; ".join(lines(folder / "unexpected")))
     if lines(folder / "asked") != case.asked:
         wrong.append("asked: %r" % lines(folder / "asked"))
-    if (allowed.read_text() if allowed.exists() else "") != case.allowed or allowed.exists() != bool(case.allowed):
-        wrong.append("allowed: %r" % (allowed.read_text() if allowed.exists() else None))
+    there = sorted(p.name for p in flash.iterdir())
+    text = allowed.read_text() if there else ""
+    if text.startswith("hades-decision "):
+        text = subprocess.run([VERITY, "get", flash, allowed.name], capture_output=True, text=True).stdout
+    copies = [] if not case.allowed else [allowed.name] if case.old else [allowed.name, allowed.name + ".2"]
+    if text != case.allowed or there != copies:
+        wrong.append("allowed: %r in %r" % (text, there))
     if lines(requests / "result") != case.results:
         wrong.append("the settings are told %r" % lines(requests / "result"))
     if {p.name for p in requests.iterdir()} - {"result"} != case.left:
@@ -383,7 +407,7 @@ def run(case, functions, script, where):
         wrong.append("the kernel log does not say it: %r" % lines(folder / "kmsg"))
     if [p for p in folder.rglob("pwned")]:
         wrong.append("the name of an entry was run by a shell")
-    if [p for p in (folder / "tmp").iterdir() if p.name != "bootnext"]:
+    if [p for p in (folder / "tmp").iterdir() if p.name not in ("bootnext", "hades-verity.log")]:
         wrong.append("it leaves %r" % [p.name for p in (folder / "tmp").iterdir()])
     return wrong
 
@@ -396,6 +420,7 @@ def main():
         (WORK / name).mkdir(parents=True)
         for applet in subprocess.run([str(busybox), "--list"], capture_output=True, text=True, check=True).stdout.split():
             (WORK / name / applet).symlink_to(busybox)
+    (WORK / "bin-initramfs/hades-verity").symlink_to(VERITY)
     # (chmod is of the stand-ins, not of the init: the busybox of the initramfs has none)
     if not (WORK / "bin-initramfs/chmod").exists():
         (WORK / "bin-initramfs/chmod").symlink_to("/usr/bin/chmod")

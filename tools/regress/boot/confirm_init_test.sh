@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# confirm_init_test.sh <busybox> <init> <work folder>
+# confirm_init_test.sh <busybox> <init> <work folder> <hades-verity>
 #
 # (2.0) What the init counts of the attempts at the code of hades-confirm: hades_confirm and its helpers in
 # packages/sysutils/busybox/scripts/init, with the busybox given: the one of the initramfs, which runs the init (it has
@@ -10,28 +10,31 @@
 # "<name>() {" to its first "}" alone) with their absolute paths (/proc/mounts, /sysroot, /flash, /storage, /tmp) moved
 # under a folder of the case; mount, umount, clear, sync, hades_system (which runs hades-confirm) and hades_seal_say are
 # stand-ins: hades_system notes what it was given and what the boot partition held then, and answers as the case says.
-# A case is one start (a run of the busybox sh), one or more questions in a row.
+# A case is one start (a run of the busybox sh), one or more questions in a row. The count is the decision hades-tries, in
+# two copies (hades-verity of the tree, built for this machine); before 3.0, the file hades-confirm-wrong.
 #   1  nothing counted yet: 3 attempts, counted on the boot partition before the question, which is writable for that
 #      alone; a yes sets the count back (the file goes); what the program said is kept in the kernel log
 #   2  wrong codes and no yes, three questions of one start: 3, then what is left of the 3 of the start, then none
 #      ("start"), and the count is what was taken
 #   3  9 counted: 1 attempt ("all" ends them), 10 after a wrong one; the next start none ("all"), only the power button,
 #      and its yes sets the count back
-#   4  a count that does not say a number of 0 to 10 (letters, 11, two lines, empty): none ("all"); 6 counted: 3
-#      ("start"); 7 counted: 3, and "all", since the two limits end together
+#   4  a count that does not say a number of 0 to 10 (letters, 11, two lines, empty), in either form, or that is damaged
+#      in both of its copies: none ("all"); in one, the other says it; 6 counted: 3 ("start"); 7 counted: 3, and "all",
+#      since the two limits end together
 #   5  the program says nothing of the attempts, or more than it had: all that it had stay taken
 #   6  the boot partition cannot be made writable: none ("count"), nothing written
 #   7  at an update (the boot partition in /flash, not yet in /sysroot); one that was writable already stays writable
 #   8  the language of Kodi from its settings (in /sysroot/storage, or in /storage at an update); a value that is not a
 #      language, settings that are a link, or none: en_gb
 #   9  a yes after wrong codes: the count of the boot partition and the start's own back to 0
+#  11  the count of a release before 3.0: read, and gone once the one of now says it, or at a yes
 #  10  what the program is given: 60 seconds, the name of what is asked, and the release
 # Then each mutation of the init (MUTATIONS) must fail a check: "mutation Mn caught", or "MUTATION Mn not caught". The
 # last line: "confirm-init: N checks passed, M failed".
 set -u
 export LC_ALL=C
-BB=${1:-} INIT=${2:-} W=${3:-}
-[ -x "$BB" ] && [ -f "$INIT" ] || { echo "usage: $0 <busybox> <init> <work folder>"; exit 2; }
+BB=${1:-} INIT=${2:-} W=${3:-} VERITY=${4:-}
+[ -x "$BB" ] && [ -f "$INIT" ] && [ -x "$VERITY" ] || { echo "usage: $0 <busybox> <init> <work folder> <hades-verity>"; exit 2; }
 case "$W" in /*/*) ;; *) echo "FAIL 0 the work folder must be an absolute path: $W"; exit 1 ;; esac
 PASS=0 FAILS=0 QUIET=0
 ok() { PASS=$((PASS + 1)); [ $QUIET = 1 ] || echo "ok   $1"; }
@@ -42,15 +45,17 @@ yes_if() { if eval "$2"; then ok "$1"; else fail "$1"; fi; }
 rm -rf -- "$W"
 mkdir -p "$W/bin" || exit 1
 for a in $("$BB" --list); do ln -s "$BB" "$W/bin/$a"; done
+cp "$VERITY" "$W/bin/hades-verity" || exit 1
 R=$W/root
 FN=$W/functions.sh
-FNS="hades_confirm_flash hades_confirm_wrong hades_confirm_count hades_confirm_lang hades_confirm"
+FNS="hades_confirm_flash hades_flash_open hades_decision_drop hades_confirm_wrong hades_confirm_count hades_confirm_count_old
+  hades_confirm_lang hades_confirm"
 
 # the functions of the init $1 into $FN, their absolute paths under $R; 1 when one is missing or a path is left
 extract() {
   local fn
   {
-    grep -E '^HADES_CONFIRM_(START|COUNT)=' "$1"
+    grep -E '^HADES_CONFIRM_(START|COUNT|COUNT_OLD)=' "$1"
     for fn in $FNS; do
       awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
     done
@@ -64,12 +69,13 @@ extract() {
 
 # a case: the boot partition in /sysroot (after prepare_sysroot) or in /flash (at an update), read-only or writable,
 # and the count it holds (none when not given)
-setup() { # sysroot|flash ro|rw [<count>]
+setup() { # sysroot|flash ro|rw [<count> [before 3.0]]
   rm -rf -- "$R"
   mkdir -p "$R/proc" "$R/tmp" "$R/sysroot/flash" "$R/flash" "$R/sysroot/storage" "$R/storage"
   if [ "$1" = sysroot ]; then F=$R/sysroot/flash; else F=$R/flash; fi
   echo "/dev/sda1 $F vfat $2,relatime,fmask=0022 0 0" > "$R/proc/mounts"
-  [ $# -lt 3 ] || printf '%b' "$3" > "$F/hades-confirm-wrong"
+  if [ $# = 3 ]; then printf '%b' "$3" | "$VERITY" put "$F" hades-tries
+  elif [ $# = 4 ]; then printf '%b' "$3" > "$F/hades-confirm-wrong"; fi
 }
 answer() { # <n> <status> <lines that the program writes>...
   local n=$1 rc=$2
@@ -100,7 +106,7 @@ hades_system() {
   n=\$(cat \$R/n 2>/dev/null || echo 0)
   n=\$((n + 1))
   echo \$n > \$R/n
-  echo "\$(cat \$(hades_confirm_flash)/hades-confirm-wrong 2>/dev/null || echo none) \$(awk '{print substr(\$4, 1, 2)}' \$R/proc/mounts)" >> \$R/seen
+  echo "\$(hades-verity get \$(hades_confirm_flash) hades-tries 2>/dev/null || echo none) \$(awk '{print substr(\$4, 1, 2)}' \$R/proc/mounts)" >> \$R/seen
   cat \$R/answer.\$n 2>/dev/null
   return \$(cat \$R/rc.\$n 2>/dev/null || echo 1)
 }
@@ -110,7 +116,8 @@ echo "start=\$HADES_CONFIRM_START"
 EOF
   ( cd "$R" && PATH=$W/bin "$W/bin/sh" "$R/run.sh" ) > "$R/out" 2>&1
 }
-count() { if [ -e "$F/hades-confirm-wrong" ]; then cat "$F/hades-confirm-wrong"; else echo none; fi; }
+count() { "$VERITY" get "$F" hades-tries 2>/dev/null || echo none; }
+damage() { local d; d=$(head -c 40 "$F/$1"); echo "$d" > "$F/$1"; }
 arg() { sed -n "${1}p" "$R/args" 2>/dev/null; }
 seen() { sed -n "${1}p" "$R/seen" 2>/dev/null; }
 out() { grep "^$1" "$R/out" | tail -n 1; }
@@ -155,7 +162,13 @@ checks() { # the checks, on the init $1
   for c in abc 11 '3\n4' '' ' 3' 03; do
     setup sysroot ro "$c"; answer 1 1 'wrong 0' "$NOTYET"; start 'hades_confirm once'
     check "4 a count of \"$c\": none" "--tries 0 --locked all" "$(arg 1 | grep -o -- '--tries [0-9]* --locked [a-z]*')"
+    setup sysroot ro "$c" old; answer 1 1 'wrong 0' "$NOTYET"; start 'hades_confirm once'
+    check "4 a count of \"$c\" of before 3.0: none" "--tries 0 --locked all" "$(arg 1 | grep -o -- '--tries [0-9]* --locked [a-z]*')"
   done
+  setup sysroot ro 8; damage hades-tries; answer 1 1 'wrong 0' "$NOTYET"; start 'hades_confirm once'
+  check "4 one copy damaged: the other says it" "--tries 2 --locked all" "$(arg 1 | grep -o -- '--tries [0-9]* --locked [a-z]*')"
+  setup sysroot ro 8; damage hades-tries; damage hades-tries.2; answer 1 1 'wrong 0' "$NOTYET"; start 'hades_confirm once'
+  check "4 both damaged: none" "--tries 0 --locked all" "$(arg 1 | grep -o -- '--tries [0-9]* --locked [a-z]*')"
   setup sysroot ro 6; answer 1 1 'wrong 0' "$NOTYET"; start 'hades_confirm once'
   check "4 a count of 6: 3 attempts, the start's limit" "--tries 3 --locked start" "$(arg 1 | grep -o -- '--tries [0-9]* --locked [a-z]*')"
   # (both limits end together: "all", since the next start has none either)
@@ -211,6 +224,12 @@ checks() { # the checks, on the init $1
     "$(arg 2 | grep -o -- '--tries [0-9]* --locked [a-z]*')|$(arg 3 | grep -o -- '--tries [0-9]* --locked [a-z]*')"
   check "9 the count after the third question" none "$(count)"
   check "9 the start's own count" start=0 "$(out start=)"
+  # 11
+  setup sysroot ro 8 old; answer 1 1 'wrong 1' "$NOTYET (1 wrong code)"; answer 2 0 'wrong 0' "$POWERED"; start 'hades_confirm once'
+  check "11 what a release before 3.0 counted" "--tries 2 --locked all|10 ro" "$(arg 1 | grep -o -- '--tries [0-9]* --locked [a-z]*')|$(seen 1)"
+  check "11 kept as one of now, the file of before gone" "9 none" "$(count) $([ -e "$F/hades-confirm-wrong" ] && echo there || echo none)"
+  setup sysroot ro 8 old; answer 1 0 'wrong 0' "$ALLOWED"; start 'hades_confirm once'
+  check "11 a yes: no count of either" "none none" "$(count) $([ -e "$F/hades-confirm-wrong" ] && echo there || echo none)"
   # 10
   setup sysroot ro; answer 1 1 'wrong 0' "$NOTYET"; start 'hades_confirm older "LibreELEC-Hades-2.0.1.tar"'
   check "10 what the program is given" "/usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 60 --what older --detail LibreELEC-Hades-2.0.1.tar --lang en_gb --tries 3 --locked start" "$(arg 1)"
@@ -247,8 +266,10 @@ M10|s/^  \[ -z "\$ro" \] || mount -o remount,ro "\$d"$/  :/
 M11|s/^    HADES_CONFIRM_START=0$/    :/
 M12|s/hades-confirm 60 --what/hades-confirm 30 --what/
 M13|s/^  if \[ \$((10 - total)) -le \$tries \]; then$/  if [ $((10 - total)) -lt $tries ]; then/
-M14|s/^  n=\$(dd if="\$f" bs=8 count=1 2>\/dev\/null)$/  n=$(head -c 8 "$f" 2>\/dev\/null)/
+M14|s/^    n=\$(dd if="\$f" bs=8 count=1 2>\/dev\/null)$/    n=$(head -c 8 "$f" 2>\/dev\/null)/
 M15|s/^    if \[ -f "\$f" \] && \[ ! -L "\$f" \]; then$/    if [ -f "$f" ]; then/
+M16|s/^    n=\$(hades-verity get "\$d" \$HADES_CONFIRM_COUNT) || n=""$/    n=$(hades-verity get "$d" $HADES_CONFIRM_COUNT) || n=0/
+M17|s/^  hades_flash_open rm -f "\$f"$/  :/
 MUT
 echo "confirm-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]

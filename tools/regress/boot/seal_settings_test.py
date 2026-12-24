@@ -27,6 +27,7 @@
 # os_tools).
 # usage: seal_settings_test.py <the add-on: its folder with resources/> <the init of the tree>
 #                              <the folder of the patches of Linux of the tree (projects/Generic/patches/linux/x86)>
+#                              <hades-verity, which writes and reads what the init keeps on the boot partition>
 import glob
 import inspect
 import os
@@ -38,7 +39,7 @@ import sys
 import tempfile
 import types
 
-ADDON, INIT, LINUX = sys.argv[1], sys.argv[2], sys.argv[3]
+ADDON, INIT, LINUX, VERITY = sys.argv[1:5]
 LIB = os.path.join(ADDON, 'resources', 'lib')
 fails = 0
 
@@ -152,8 +153,8 @@ if fails:
 
 # ---- the contract with the init: the requests it takes, the results it leaves, what it says of a start
 init = open(INIT, encoding='utf-8').read()
-check('HADES_REQ=/sysroot/storage/.hades-requests' in init and 'HADES_UNSEALED=/sysroot/flash/hades-unsealed' in init,
-      'the init reads the requests and the mark where the add-on leaves them')
+check('HADES_REQ=/sysroot/storage/.hades-requests' in init and 'hades_decision_keep hades-unsealed; then' in init and
+      '    t=$(hades_decision hades-unsealed)\n' in init, 'the init reads the requests and the mark where the add-on leaves them')
 check(re.search(r'"\$d/unseal".*\n(?:.*\n){0,8}\s+once\)', init) is not None and '      always)' in init and
       '[ "$what" = always ]' in init, 'the init takes unseal once|always and seal always')
 for line in ('unseal once: done', 'unseal once: not allowed', 'unseal always: done', 'unseal always: not allowed',
@@ -173,7 +174,15 @@ try:
     s.SEAL_START = os.path.join(work, 'hades_seal')
     s.SEAL_REQUESTS = os.path.join(work, 'requests')
     s.SEAL_UNSEALED = os.path.join(work, 'hades-unsealed')
+    s.VERITY = VERITY
     R = s.SEAL_REQUESTS
+
+    def keep(path, text):
+        '''what the init keeps on the boot partition: two copies with a check'''
+        subprocess.run([VERITY, 'put', *os.path.split(path)], input=text.encode(), check=True)
+
+    def drop(path):
+        subprocess.run([VERITY, 'drop', *os.path.split(path)], check=True)
 
     def put(path, text):
         with open(path, 'w') as f:
@@ -203,10 +212,10 @@ try:
     check('hidden' not in s.struct['seal'] and st['seal_state']['name'] == 31607 and st['seal_never']['value'] == '0',
           'sealed: "on in this start", every start sealed')
     put(s.SEAL_STATE, 'unsealed\n')
-    put(s.SEAL_UNSEALED, 'x\n')
+    keep(s.SEAL_UNSEALED, 'x\n')
     s.load_seal()
     check(st['seal_state']['name'] == 31608 and st['seal_never']['value'] == '1', 'the mark: "off at every start"')
-    os.remove(s.SEAL_UNSEALED)
+    drop(s.SEAL_UNSEALED)
     s.load_seal()
     check(st['seal_state']['name'] == 31609, 'not sealed, without the mark: "off in this start"')
     put(s.SEAL_START, 'not sealed: the entry Installer\n')
@@ -250,11 +259,11 @@ try:
     s.set_seal_never(item)
     check(req('unseal') is None and req('seal') is None and not Dialog.calls and st['seal_never']['value'] == '0',
           'off again before the next start: the request goes, nothing asked')
-    put(s.SEAL_UNSEALED, 'x\n')
+    keep(s.SEAL_UNSEALED, 'x\n')
     s.set_seal_never(Item('0'))
     check(req('seal') == 'always\n' and NOTIFY[-1:] == [text(31629)] and not Dialog.calls,
           'off with the mark: "seal always" left, no question (it raises the protection)')
-    os.remove(s.SEAL_UNSEALED)
+    drop(s.SEAL_UNSEALED)
     shutil.rmtree(R)
     os.symlink(work, R)
     Dialog.calls.clear()
@@ -506,8 +515,8 @@ try:
     check(all(n in english for n in OT_IDS) and langs >= 71 and not wrong,
           f'others: its strings (31841 to 31847) in English and {langs} languages, once each, translated with the same %s '
           f'({", ".join(wrong[:4])})')
-    check('HADES_BOOT_ALLOWED=/sysroot/flash/hades-boot-allowed' in init and
-          "sed -n '/^[0-9a-f]\\{64\\} ./p' \"$HADES_BOOT_ALLOWED\" 2>/dev/null | tail -n 8" in init and
+    check('HADES_BOOT_ALLOWED=hades-boot-allowed\n' in init and
+          "hades_decision_lines $HADES_BOOT_ALLOWED | sed -n '/^[0-9a-f]\\{64\\} ./p' | tail -n 8" in init and
           d.get('SEAL_OTHERS') == '/flash/hades-boot-allowed',
           'others: the init keeps them where the add-on reads them, a line for each, the last eight')
     check("head -n 32 \"$d/noboot\" 2>/dev/null | sed -n '/^[0-9a-f]\\{64\\}$/p'" in init and
@@ -545,9 +554,9 @@ try:
             return [c for c in Dialog.calls if c[0] == 'select'], [c for c in Dialog.calls if c[0] != 'select'], left
 
         check(not shown() and text(31847)[:20] not in state(), 'others: none allowed: not shown, nothing said of them')
-        put(s.SEAL_OTHERS, f'{A[:-1]} SteamOS\n{A}\nx{A} SteamOS\n')
+        keep(s.SEAL_OTHERS, f'{A[:-1]} SteamOS\n{A}\nx{A} SteamOS\n')
         check(not shown(), 'others: lines that are not one of the init: none allowed')
-        put(s.SEAL_OTHERS, f'{A} SteamOS\n{B} Fedora [B]\n{C} SteamOS\n')
+        keep(s.SEAL_OTHERS, f'{A} SteamOS\n{B} Fedora [B]\n{C} SteamOS\n')
         check(shown(), 'others: one that is allowed: shown')
         said = state()
         check(text(31847) % 'SteamOS, Fedora (B)' in said and text(31612) in said and text(31611) in said,
@@ -574,7 +583,7 @@ try:
               'others: chosen again: the request is taken back for that one alone')
         lists, other, left = menu(1)
         check(req('noboot') is None and lists[-1][1] == ['SteamOS', 'Fedora (B)'], 'others: and for the last one: none is left')
-        put(s.SEAL_OTHERS, ''.join(f'{n:064x} System {n}\n' for n in range(1, 10)))
+        keep(s.SEAL_OTHERS, ''.join(f'{n:064x} System {n}\n' for n in range(1, 10)))
         lists, other, left = menu(8, 0, True)
         check(lists[0][1] == [f'System {n}' for n in range(2, 10)] and other == [] and left == [0, True],
               f'others: the last eight count, as in the init; an answer that is not in the list chooses nothing ({lists[0][1]})')
@@ -587,11 +596,11 @@ try:
         os.makedirs(R)
         put(os.path.join(work, 'elsewhere'), f'{A}\n')
         os.symlink(os.path.join(work, 'elsewhere'), os.path.join(R, 'noboot'))
-        put(s.SEAL_OTHERS, f'{A} SteamOS\n')
+        keep(s.SEAL_OTHERS, f'{A} SteamOS\n')
         lists, other, left = menu()
         check(lists[0][1] == ['SteamOS'], 'others: a request that is a link is not one')
         os.remove(os.path.join(R, 'noboot'))
-        os.remove(s.SEAL_OTHERS)
+        drop(s.SEAL_OTHERS)
         check(not shown(), 'others: none is left: hidden again')
         # the results of the init
         for line, want in (('boot: not allowed (nobody allowed it at the computer)', 31841), ('noboot: done', 31842),
@@ -608,7 +617,7 @@ finally:
 MUTANTS = [
     ('O1', "            settings['seal_others']['hidden'] = 'true'\n", "            pass\n"),
     ('O2', "            others.setdefault(name.replace('[', '(').replace(']', ')'), [])", "            others.setdefault(name, [])"),
-    ('O3', ", f.read(4096), re.M)[-8:]\n", ", f.read(4096), re.M)\n"),
+    ('O3', "[:4096], re.M)[-8:]\n", "[:4096], re.M)\n"),
     ('O4', "else n for n in names])\n", "else n for n in names], preselect=0)\n"),
     ('O5', "oe._(31845) % name, defaultbutton=xbmcgui.DLG_YESNO_NO_BTN)", "oe._(31845) % name)"),
     ('O6', "            if not isinstance(index, int) or not 0 <= index < len(names):\n",
@@ -633,7 +642,7 @@ if os.environ.get('SEAL_SETTINGS_MUTANT') != '1' and not fails:
             shutil.copytree(os.path.join(ADDON, 'resources'), os.path.join(tmp, 'resources'))
             with open(os.path.join(tmp, 'resources', 'lib', 'modules', 'system.py'), 'w', encoding='utf-8') as f:
                 f.write(src.replace(old, new))
-            run = subprocess.run([sys.executable, '-I', '-B', os.path.abspath(__file__), tmp, INIT, LINUX],
+            run = subprocess.run([sys.executable, '-I', '-B', os.path.abspath(__file__), tmp, INIT, LINUX, VERITY],
                                  env=dict(os.environ, SEAL_SETTINGS_MUTANT='1'), stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT)
             out = run.stdout.decode('utf-8', 'replace').splitlines()

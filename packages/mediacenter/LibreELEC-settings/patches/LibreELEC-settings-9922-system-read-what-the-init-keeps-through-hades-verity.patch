@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:27:19 +0000
+Subject: [PATCH] system: read what the init keeps through hades-verity
+
+The files of the boot partition that only the init writes, the choice of
+the starts without the seal and the other systems that are allowed, are
+kept in two copies since 3.0, each with its checksum, and signed with the
+key of the computer where it starts with Secure Boot. Their text was read
+as it was, and the presence of the first one was the answer.
+
+Read them with hades-verity, which the init uses too, so that the settings
+say what the init does: a damaged copy counts for nothing while the other
+one is whole, and with Secure Boot only what was signed at this computer
+counts. What a release before 3.0 left is taken as it was without it.
+---
+ resources/lib/defaults.py       |  4 +++
+ resources/lib/hades_update.py   | 12 ++++-----
+ resources/lib/modules/system.py | 48 ++++++++++++++++++++++++++-------
+ 3 files changed, 49 insertions(+), 15 deletions(-)
+
+diff --git a/resources/lib/defaults.py b/resources/lib/defaults.py
+index 7143a19..f279fa7 100644
+--- a/resources/lib/defaults.py
++++ b/resources/lib/defaults.py
+@@ -126,6 +126,10 @@ system = {
+     'SEAL_REQUESTS': '/storage/.hades-requests',
+     'SEAL_UNSEALED': '/flash/hades-unsealed',
+     'SEAL_OTHERS': '/flash/hades-boot-allowed',
++    # Hades (3.0): the program that reads the files of the two lines above (each in two copies, and signed with the key
++    # of the computer where it starts with Secure Boot), and the variables of the firmware, which have the key
++    'VERITY': '/usr/bin/hades-verity',
++    'EFIVARS': '/sys/firmware/efi/efivars',
+     # Hades: what the seal refused in this start, counted by gate, and the kernel log, which names each refusal
+     'SEAL_REFUSED': '/sys/kernel/security/hades/refused',
+     'KERNEL_LOG': '/dev/kmsg',
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index c32ec42..3df32f0 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -940,12 +940,12 @@ def keep_policy(policy, trust_dir=None, roots=None):
+ 
+ def anchor(anchor_in, anchor_out, channel_dir=None, trust_dir=None):
+     '''For the init, at every start whose policy kept differs from its copy in the boot partition, which only the init
+-    writes, before the seal (/flash/hades-update-anchor.json; anchor_in: what the init copied of it, anchor_out: where a
+-    new copy for the boot partition goes). The policy kept counts only when it holds together from the root keys of the
+-    image (chain_policy) and does not go back from the copy: not an older serial, another policy with its serial, a
+-    lower floor or a revocation taken back. Otherwise the copy is put back in its place, byte for byte, and a program
+-    that wrote the storage cannot make this system trust less than the channel last said. Returns what was done, for
+-    the kernel log. Raises OSError when a file cannot be written.'''
++    writes, before the seal (hades-update-anchor, in two copies that hades-verity reads and writes; anchor_in: what the
++    init read of it, anchor_out: where a new one goes). The policy kept counts only when it holds together from the root
++    keys of the image (chain_policy) and does not go back from the copy: not an older serial, another policy with its
++    serial, a lower floor or a revocation taken back. Otherwise the copy is put back in its place, byte for byte, and a
++    program that wrote the storage cannot make this system trust less than the channel last said. Returns what was done,
++    for the kernel log. Raises OSError when a file cannot be written.'''
+     channel = read_channel(channel_dir or CHANNEL_DIR)
+     if channel is None or not channel.roots:
+         return 'nothing to anchor: this system has no root keys of an update channel'
+diff --git a/resources/lib/modules/system.py b/resources/lib/modules/system.py
+index dc247da..6fdc5e9 100644
+--- a/resources/lib/modules/system.py
++++ b/resources/lib/modules/system.py
+@@ -503,6 +503,8 @@ class system(modules.Module):
+     SEAL_REQUESTS = None
+     SEAL_UNSEALED = None
+     SEAL_OTHERS = None
++    VERITY = None
++    EFIVARS = None
+     SEAL_REFUSED = None
+     SB_CERT = None
+     SB_RENEW = None
+@@ -2571,6 +2573,38 @@ MaxRetentionSec=0
+             log.log(f'seal: request {name} {value}: {e}', log.ERROR)
+             return False
+ 
++    def seal_kept(self, path):
++        '''(3.0) The text of a file of the boot partition that only the init writes, as the init of this start takes it
++        (VERITY): "" where there is none, where both of its copies are damaged and, with Secure Boot, where it is not
++        signed with the key of this computer (one of a release before 3.0 is not).'''
++        if not path or not (os.path.lexists(path) or os.path.lexists(f'{path}.2')):
++            return ''
++        secure = self.secure_boot() is True
++        try:
++            run = subprocess.run([self.VERITY, 'get', *os.path.split(path)] + ([self.EFIVARS] if secure else []),
++                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
++        except (OSError, subprocess.SubprocessError) as e:
++            log.log(f'seal: {path}: {e}', log.ERROR)
++            return ''
++        # (4: a file of a release before 3.0, as it is)
++        if run.returncode == 0 or run.returncode == 4 and not secure:
++            return run.stdout.decode('ascii', 'replace')
++        log.log(f'seal: {path}: {run.returncode}: {run.stderr.decode("utf-8", "replace").strip()[-300:]}', log.WARNING)
++        return ''
++
++    def seal_never(self):
++        '''Whether every start without the seal is chosen'''
++        return bool(self.seal_kept(self.SEAL_UNSEALED))
++
++    def secure_boot(self):
++        '''(3.0) Whether this start is one of Secure Boot, as the kernel says it; None where it does not'''
++        try:
++            with open(self.SEAL_STATE, encoding='utf-8') as f:
++                return {'secureboot=yes': True, 'secureboot=no': False}.get(
++                    next((line.strip() for line in f if line.startswith('secureboot=')), None))
++        except (OSError, TypeError):
++            return None
++
+     @log.log_function()
+     def load_seal(self):
+         group = self.struct['seal']
+@@ -2580,7 +2614,7 @@ MaxRetentionSec=0
+             return
+         group.pop('hidden', None)
+         settings = group['settings']
+-        never = os.path.exists(self.SEAL_UNSEALED)
++        never = self.seal_never()
+         if self.is_sealed():
+             settings['seal_state']['name'] = 31607
+         elif never:
+@@ -2651,7 +2685,7 @@ MaxRetentionSec=0
+         else:
+             # (raising the protection asks nothing, and needs no press)
+             ok = (self.seal_pending('unseal') != 'always' or self.seal_request('unseal', None)) and \
+-                (not os.path.exists(self.SEAL_UNSEALED) or self.seal_request('seal', 'always'))
++                (not self.seal_never() or self.seal_request('seal', 'always'))
+             if ok:
+                 oe.notify(oe._(31600), oe._(31629))
+         if not ok:
+@@ -2662,15 +2696,11 @@ MaxRetentionSec=0
+     # Hades: the other systems of this computer (SteamOS, another Linux) that the next start may be, besides this one and
+     # Windows. The power menu of Kodi asks for each, and the init allows it before the seal with the yes of a person at
+     # the computer: a line of SEAL_OTHERS, on the boot partition ("<SHA-256 of its boot entry> <its name>", the last
+-    # eight count). What takes the permission away is a request too ("noboot", the SHA-256 of each on a line of its
+-    # own), which the init makes at the next start and asks nobody about: it raises the protection.
++    # eight count; seal_kept). What takes the permission away is a request too ("noboot", the SHA-256 of each on a line
++    # of its own), which the init makes at the next start and asks nobody about: it raises the protection.
+     def seal_others(self):
+         '''The other systems that are allowed: {name: [the SHA-256 of its boot entry, or of each with that name]}'''
+-        try:
+-            with open(self.SEAL_OTHERS, encoding='ascii', errors='replace') as f:
+-                found = re.findall('^([0-9a-f]{64}) (.+)$', f.read(4096), re.M)[-8:]
+-        except OSError:
+-            return {}
++        found = re.findall('^([0-9a-f]{64}) (.+)$', self.seal_kept(self.SEAL_OTHERS)[:4096], re.M)[-8:]
+         others = {}
+         for entry, name in found:
+             # (a name of the firmware is not markup for the labels of Kodi)
