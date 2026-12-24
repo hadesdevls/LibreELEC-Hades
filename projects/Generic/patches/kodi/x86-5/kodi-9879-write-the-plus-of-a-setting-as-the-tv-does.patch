@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:20:36 +0000
+Subject: [PATCH] [Hades][Web] Write the plus of a setting as the TV does
+
+The page learns how a setting is written from the text of the TV. One
+with a plus, as "+25 %", was taken for a text without a number, and the
+page showed the bare figure.
+---
+ xbmc/network/hadesweb/WebSettings.cpp | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/WebSettings.cpp b/xbmc/network/hadesweb/WebSettings.cpp
+index 58fa6297e50e5ef07af1acfc51e40e985d8f910d..46adf18c19e99d419602e0056f9d4c31f10fee2f 100644
+--- a/xbmc/network/hadesweb/WebSettings.cpp
++++ b/xbmc/network/hadesweb/WebSettings.cpp
+@@ -326,12 +326,19 @@ CVariant Pattern(const std::shared_ptr<CSetting>& setting, double low, double hi
+     const auto of = [whole](double n) { return whole ? CVariant{static_cast<int>(n)} : CVariant{n}; };
+     return CGUIControlSliderSetting::GetText(setting, of(v), of(low), of(step), of(high), nullptr);
+   };
++  // (a value of both signs may be written with its plus: "+25 %", and "-25 %")
++  bool plus = false;
+   const auto parts = [&](double v) -> std::optional<std::tuple<std::string, std::string, int>>
+   {
+-    const std::string text = say(v);
+-    const size_t from = text.find_first_of("-0123456789");
++    std::string text = say(v);
++    size_t from = text.find_first_of("-0123456789");
+     if (from == std::string::npos)
+       return std::nullopt;
++    if (low < 0 && from && text[from - 1] == '+')
++    {
++      text.erase(--from, 1);
++      plus = true;
++    }
+     size_t to = from + 1;
+     while (to < text.size() && (std::isdigit(static_cast<unsigned char>(text[to])) || text[to] == '.'))
+       ++to;
+@@ -349,6 +356,8 @@ CVariant Pattern(const std::shared_ptr<CSetting>& setting, double low, double hi
+   out.push_back(std::get<0>(*a));
+   out.push_back(std::get<1>(*a));
+   out.push_back(std::get<2>(*a));
++  if (plus)
++    out.push_back(true);
+   return out;
+ }
+ 
