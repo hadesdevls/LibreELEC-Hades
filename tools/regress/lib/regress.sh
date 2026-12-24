@@ -29,6 +29,7 @@ RG_REGRESS=$(dirname "$RG_LIB")
 REGRESS_LE_GIT=${REGRESS_LE_GIT:-$(cd "$RG_REGRESS/../.." && pwd)}
 REGRESS_LE_REF=${REGRESS_LE_REF:-HEAD}
 REGRESS_KODI_REF=${REGRESS_KODI_REF:-HEAD}
+unset RG_RUN_PART
 RG_JOBS=${REGRESS_JOBS:-8}
 REGRESS_INPUTS=${REGRESS_INPUTS:-}
 RG_SHARED=$REGRESS_WORK/_shared
@@ -59,7 +60,7 @@ rg_main() {
     all)
       LOG=$RG_W/logs/run.log
       : > "$LOG"
-      echo "$(basename "$0") all, $(date -u +%FT%TZ); LibreELEC $REGRESS_LE_REF $(git -C "$REGRESS_LE_GIT" rev-parse "$REGRESS_LE_REF" 2> /dev/null)${REGRESS_KODI_GIT:+; Kodi $REGRESS_KODI_REF $(rg_kodi_commit)}" | tee -a "$LOG"
+      echo "$(basename "$0") ${RG_RUN_PART:+part-}${RG_RUN_PART:-all}, $(date -u +%FT%TZ); LibreELEC $REGRESS_LE_REF $(git -C "$REGRESS_LE_GIT" rev-parse "$REGRESS_LE_REF" 2> /dev/null)${REGRESS_KODI_GIT:+; Kodi $REGRESS_KODI_REF $(rg_kodi_commit)}" | tee -a "$LOG"
       for s in $all; do
         t0=$(date +%s)
         echo "REGRESS-STAGE $s START" | tee -a "$LOG"
@@ -264,10 +265,18 @@ rg_le_tree() {
 # own (never the sysroot's whole include folder): echoes it
 rg_glinc() {
   : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"
-  local s=$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include d=$RG_SHARED/glinc x
+  local s=$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include d key x
   for x in GLES2 GLES3 EGL KHR; do [ -d "$s/$x" ] || { echo "no $s/$x" >&2; return 1; }; done
-  mkdir -p "$d"
-  for x in GLES2 GLES3 EGL KHR; do ln -sfn "$s/$x" "$d/$x"; done
+  # A compiler in another group can be reading these links. Give each sysroot its own directory
+  # and never unlink a header path, even when two groups set it up for the first time.
+  key=$(printf '%s' "$s" | sha256sum) || return 1
+  d=$RG_SHARED/glinc-${key%% *}
+  mkdir -p "$d" || return 1
+  for x in GLES2 GLES3 EGL KHR; do
+    [ -L "$d/$x" ] && [ "$d/$x" -ef "$s/$x" ] && continue
+    ln -sT "$s/$x" "$d/$x" 2>/dev/null && continue
+    [ -L "$d/$x" ] && [ "$d/$x" -ef "$s/$x" ] || { echo "cannot link $d/$x to $s/$x" >&2; return 1; }
+  done
   echo "$d"
 }
 # rg_vkinc: the Vulkan headers of the build folder

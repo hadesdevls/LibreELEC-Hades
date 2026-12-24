@@ -3193,4 +3193,5 @@ stage_addoncache() {
 }
 STAGES="$STAGES addoncache"
 
-rg_main "$STAGES" "$@"
+. "$RG_LIB/run_parts.sh"
+rg_parts_main audio mode48 "$STAGES" "$@"

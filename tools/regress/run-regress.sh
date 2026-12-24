@@ -26,46 +26,79 @@ MEM=${REGRESS_MEM:-5G}
 S=$REGRESS_WORK/summary.txt
 
 summary() {
-  local g v
-  for g in $GROUPS_RUN; do cat "$REGRESS_WORK/$g/logs/lane.txt" 2> /dev/null || echo "$g: no result"; done
-  v=PASSED
+  local g v=PASSED d line verdict count
   for g in $GROUPS_RUN; do
-    grep -q '^REGRESS-VERDICT PASSED$' "$REGRESS_WORK/$g/logs/verdict.txt" 2> /dev/null &&
-      [ "$(cat "$REGRESS_WORK/$g/logs/lane.rc" 2> /dev/null)" = 0 ] || v=FAILED
+    d=$REGRESS_WORK/$g/logs
+    line=$(cat "$d/lane.txt" 2> /dev/null) || line="$g: no result"
+    printf '%s\n' "$line"
+    verdict=$(cat "$d/verdict.txt" 2> /dev/null) || verdict=
+    count=$(sed -nE 's/^REGRESS-DONE ([1-9][0-9]*) items, \1 passed, 0 failed, 0 not run$/\1/p' <<< "$verdict")
+    [[ $count =~ ^[1-9][0-9]*$ ]] &&
+      [ "$verdict" = "REGRESS-DONE $count items, $count passed, 0 failed, 0 not run
+REGRESS-VERDICT PASSED" ] &&
+      [[ $line != *$'\n'* && $line = "$g: REGRESS-VERDICT PASSED; $count items, $count passed, 0 failed, 0 not run; exit 0 after "* ]] &&
+      [ "$(cat "$d/lane.rc" 2> /dev/null)" = 0 ] || v=FAILED
   done
   echo "REGRESS-ALL $v ($(echo $GROUPS_RUN | wc -w) groups)"
+  [ "$v" = PASSED ]
 }
 # groups_ok <group>...: a list to run, each group once
 groups_ok() {
-  local twice
+  local twice g
+  for g in "$@"; do
+    [[ $g =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || { echo "invalid group: $g"; return 1; }
+  done
   [ $# -gt 0 ] || { echo "no group to run"; return 1; }
   twice=$(printf '%s\n' "$@" | sort | uniq -d | tr '\n' ' ')
   [ -z "$twice" ] || { echo "a group named twice: $twice"; return 1; }
 }
 
 if [ "${1:-}" = summary ]; then
-  GROUPS_RUN=${REGRESS_LAST_GROUPS:-$REGRESS_GROUPS}
+  if [ -f "$S.lock" ]; then
+    exec 7<"$S.lock" || exit 2
+    flock -sn 7 || { echo "run still in progress"; exit 1; }
+  fi
+  # Rebuild every verdict from completed lanes. A cached PASSED line is never enough.
+  GROUPS_RUN=${REGRESS_LAST_GROUPS:-}
+  if [ -z "$GROUPS_RUN" ]; then
+    if [ -f "$S.groups" ]; then
+      GROUPS_RUN=$(cat "$S.groups") || exit 2
+    elif [ -f "$S" ]; then
+      GROUPS_RUN=$(sed -nE 's/^([a-zA-Z0-9_-]+): .*/\1/p' "$S") || exit 2
+    else
+      GROUPS_RUN=$REGRESS_GROUPS
+    fi
+  fi
+  set -f
   # shellcheck disable=SC2086
   groups_ok $GROUPS_RUN || exit 2
-  out=$(cat "$S" 2> /dev/null || summary)
-  echo "$out"
-  grep -q '^REGRESS-ALL PASSED' <<< "$out"
-  exit $?
+  rc=0
+  out=$(summary) || rc=$?
+  if [ -f "$S.groups" ] && [ ! -f "$S" ]; then echo "missing final summary"; exit 1; fi
+  if [ -f "$S" ] && ! cmp -s "$S" - <<< "$out"; then echo "summary does not match the lanes"; exit 1; fi
+  printf '%s\n' "$out"
+  exit "$rc"
 fi
+[[ $LANES =~ ^[1-9][0-9]{0,3}$ ]] || { echo "invalid REGRESS_LANES: $LANES"; exit 2; }
+set -f
 GROUPS_RUN=${*:-$REGRESS_GROUPS}
 # shellcheck disable=SC2086
 groups_ok $GROUPS_RUN || exit 2
+set +f
 # a group's runner: <folder>/run-<group>.sh (a folder may hold the runners of several groups)
 runner() { ls "$HERE"/*/run-"$1".sh 2> /dev/null | head -n 1; }
 for g in $GROUPS_RUN; do
   [ -n "$(runner "$g")" ] || { echo "no group $g (no $HERE/*/run-$g.sh)"; exit 2; }
 done
-mkdir -p "$REGRESS_WORK"
+mkdir -p "$REGRESS_WORK" || exit 2
+exec 7>"$S.lock" || exit 2
+flock -n 7 || { echo "another run is using $REGRESS_WORK"; exit 2; }
 # what an earlier run left of the result of each group, and its summary: never read as this run's
-rm -f "$S"
+printf '%s\n' "$GROUPS_RUN" > "$S.groups" || exit 2
+rm -f "$S" || exit 2
 for g in $GROUPS_RUN; do
   rm -f "$REGRESS_WORK/$g/logs/verdict.txt" "$REGRESS_WORK/$g/logs/lane.txt" "$REGRESS_WORK/$g/logs/lane.rc" \
-    "$REGRESS_WORK/$g/logs/memory-peak.txt"
+    "$REGRESS_WORK/$g/logs/memory-peak.txt" || exit 2
 done
 CAP=1
 systemd-run --user --scope -q -p MemoryMax="$MEM" -p MemorySwapMax=0 true 2> /dev/null || CAP=0
@@ -95,4 +128,3 @@ for g in $GROUPS_RUN; do
 done
 wait
 summary | tee "$S"
-grep -q '^REGRESS-ALL PASSED' "$S"

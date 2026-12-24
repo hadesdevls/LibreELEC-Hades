@@ -73,6 +73,45 @@ The runners of `dvbridge`, `playerinfo`, `kodi-host`, `fel`, `ffmpeg`, `boot`, `
 | `REGRESS_INPUTS` | folders of the inputs, named by their SHA256 (required by the groups that have inputs; a folder of hard links, one per input, named by SHA256 and extension, is enough) |
 | `REGRESS_JOBS` | compile jobs (default 8) |
 | `REGRESS_LANES`, `REGRESS_MEM` | for `run-regress.sh`: groups at once (default 3) and the memory scope of each (default 5G) |
+| `REGRESS_AUDIO_CCACHE` | Set to 1 to reuse identical audio engine objects within this run (default off). Requires ccache from the build folder. |
+| `REGRESS_AUDIO_PIPELINE` | Set to 1 to prepare the next audio tests during playback. Only one test plays at a time. |
+| `REGRESS_MODE48_CCACHE` | Set to 1 to reuse display test objects, schedule longer sweeps first and compile the reference separately. |
+| `REGRESS_JOBS_CCACHE`, `REGRESS_FILE_CCACHE` | Set to 1 for the job manager and large texture tests, or the file cache and read turn tests, respectively. |
+| `REGRESS_DCE_CCACHE` | Set to 1 to cache individual display engine objects for the Linux controls. |
+| `REGRESS_LINUX_SUBSET`, `REGRESS_LINUX_PARALLEL` | Set to 1 to unpack selected sources once in the full Linux group, or to run independent probes in parallel. |
+| `REGRESS_NV_TREE` | Set to 1 to share a checked, fully patched tree within the NVIDIA group. Controls that omit patches still build their own trees. |
+
+## Scheduling a batch of host tests
+
+Use `python3 -I -B tools/regress/run_partitions.py PLAN INVENTORY` to check a batch and print its queue.
+The plan lists both Git revisions, the groups outside the batch and the tasks in each lane.
+Each task has a case count and a previous duration in seconds. The inventory lists every case in order
+within each stage of each selected group. Check both files against the source before starting a new batch.
+
+Add `--run NEW_DIRECTORY` to run the batch under the current user's systemd instance. Use a fresh directory
+and the exact Git revisions in the plan. Each task has its own build area. Above 5 GiB per task, the kernel
+tries to reclaim memory. The hard limit is 6 GiB per task with no swap.
+The default is four lanes and six jobs per task. Use `--lanes` and `--jobs` for a smaller batch or up to
+eight jobs per task. The launcher checks available memory and logical CPUs before it starts.
+
+Use `--reuse-builds` to enable the nine options above, including `REGRESS_AUDIO_CCACHE`, for that run.
+Object caches start empty and require ccache from the build folder. The compiler preprocesses each input.
+All tests run and the report follows inventory order even when the tasks finish in a different order.
+The launcher checks only the selected host tests. Image checks and tests on the device are separate.
+
+When preparing a plan, add `--split-cache` to put the entire Kodi file cache stage in a worker of
+its own. Provide separate duration estimates for `kodi-host.cache` and the remaining `kodi-host.core`.
+Keep the same case inventory. The launcher reads the choice from the saved plan. For an independent
+check of a split run, pass `--split-cache` to `lib/partition_logs.py` as well. The normal runner and
+plans without that choice keep the file cache stage in the main worker.
+
+For a supervised run, add `--capacity-file PATH` to `--run`. A separate observer running as the
+same user must atomically replace a regular file with mode 0600, at most 1024 bytes. Supply a JSON
+object with the absolute work directory (`work`), Linux boot ID (`boot`), observer process ID (`pid`),
+a CLOCK_BOOTTIME timestamp in seconds (`stamp`), a lifetime of 1 to 90 whole seconds (`ttl`) and
+`state`. Set `state` to `ready` to admit work, `hold` to pause new workers for up to three minutes or
+`stop` to close admission. Existing workers finish normally. Missing or expired data fails the batch
+at the next admission check or the final check. Keep the observer running until the launcher exits.
 
 ## Running every group
 
