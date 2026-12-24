@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:33 +0000
+Subject: [PATCH] [Hades][Web] Tell the phones in as many messages as it takes
+
+What changed since a phone was told went in one message, whatever its
+size, and one that did not go in a packet of the porter was not sent:
+the phone that had just come, which is told everything, was left with
+nothing. Each message is now closed before it is too long, and the next
+one goes on.
+
+One part that alone does not go in a packet, or that is empty, is told
+as null, so that it does not take the others with it.
+
+Fixes: 5d2ae05c30f8 ("[Hades][Web] Add the channel for a page in a phone's browser")
+---
+ xbmc/network/hadesweb/Channel.cpp | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+index 2d40c5c7fc2388c4d8db982dabafce1f7aeb535f..04f402f445cb1d99c97cf85a5d1cf579fec372c0 100644
+--- a/xbmc/network/hadesweb/Channel.cpp
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -34,6 +34,7 @@ constexpr uint8_t PARTS = 0, ANSWERS = 1;
+ constexpr size_t SID = 16;
+ constexpr size_t HEAD = 1 + SID; // what is sealed too: the type and the session
+ constexpr size_t FILL = 64;
++constexpr size_t MOST_SAID = CChannel::MOST_PACKET - 2 * FILL; // of JSON in a part, before it is filled
+ constexpr size_t MOST_NAME = 256;
+ constexpr size_t MOST_MEETINGS = 4;
+ constexpr int MOST_WAITING = 4;
+@@ -576,22 +577,26 @@ void CChannel::Tell(std::string_view section, Level least, std::string json)
+   Section& s = m_sections[std::string(section)];
+   if (s.revision && s.json == json && s.least == least)
+     return;
+-  s.json = std::move(json);
++  // (one that does not go in a packet, or is nothing, would take the rest with it: nobody is told that one)
++  s.json = json.empty() || json.size() > MOST_SAID - MOST_NAME ? "null" : std::move(json);
+   s.least = least;
+   s.revision = ++m_revision;
+ }
+ 
+-//! What changed since this session was told, in one message
++//! What changed since this session was told: in one message, or as many as it takes
+ void CChannel::Update(Session& session, int64_t now)
+ {
+   const Phone* phone = m_phones.Find(session.phone);
+   if (session.stream == NO_EXCHANGE || session.stranger || !phone)
+     return;
+   std::string out;
+-  const auto add = [&out](std::string_view name, std::string_view json)
++  const auto add = [&](std::string_view name, std::string_view json)
+   {
++    const std::string key = JsonString(name);
++    if (!out.empty() && out.size() + key.size() + json.size() + 3 > MOST_SAID)
++      Say(session, std::exchange(out, {}) + "}", now);
+     out += out.empty() ? "{" : ",";
+-    out += JsonString(name);
++    out += key;
+     out += ':';
+     out += json;
+   };
