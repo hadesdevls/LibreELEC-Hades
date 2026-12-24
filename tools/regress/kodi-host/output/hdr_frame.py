@@ -217,7 +217,8 @@ struct CWinSystemGbm
   Eotf m_eotf{Eotf::PQ};
   std::mutex m_outputHdrLock, m_sourceColourLock;
   struct { int maxCll = -1, maxFall = -1; std::string mastering; } m_sourceColour;
-  std::atomic<bool> m_liveHdrMetadata{true};
+  std::atomic<bool> m_liveHdrMetadata{true}, m_masteringKept{false};
+  bool TakeHDRMetadataKept() { return m_masteringKept.exchange(false); }
   void MasteringKept();
   void ReadOutputEotfOf(std::optional<uint64_t>) {}
   void SetHDRFrame(const HDRFrame& frame);
@@ -233,6 +234,7 @@ print(r'''
   void Begin(HDRLight start = L(1000, 400), uint16_t limit = UINT16_MAX)
   {
     m_frameLight = {};
+    m_masteringKept = false;
     m_outputHdr.emplace();
     m_frameLight.limit = limit;
     m_frameLight.source = start;
@@ -594,8 +596,10 @@ struct Output
 {
   int frames = 0, packets = 0;
   bool live = true;
+  CWinSystemGbm* window = nullptr;
   HDRFrame current;
   bool SupportsLiveHDRMetadata() const { return live; }
+  bool TakeHDRMetadataKept() { return window && window->TakeHDRMetadataKept(); }
   bool UseLimitedColor() const { return true; }
   int GetOutputCodeBits() const { return 10; }
   void SetHDR10Plus(const std::optional<Packet>& plus) { ++packets; current.plus = plus; }
@@ -1042,6 +1046,7 @@ struct Player : CWinSystemGbm
   void Configure(const VideoPicture& picture)
   {
     output.live = m_liveHdrMetadata;
+    output.window = this;
     const int orientation = 0, buffers = 4, lookAhead = 0;
 ''')
 print(between(manager, '    if (m_pRenderer != nullptr &&\n        m_picture.IsSameParams(', '\n    {'))
@@ -1059,7 +1064,12 @@ print(r'''
       m_DRM->FallBack(taken ? 0 : -1, 0);
     Flip();
   }
-  const hdr_metadata_infoframe& Told() const { return live.at(*m_DRM->display.id).hdmi_metadata_type1; }
+  const hdr_metadata_infoframe& Told() const // all zero for none
+  {
+    static const hdr_output_metadata none{};
+    const auto it = m_DRM->display.id ? live.find(*m_DRM->display.id) : live.end();
+    return (it == live.end() ? none : it->second).hdmi_metadata_type1;
+  }
 };
 
 void Mastering()
@@ -1141,6 +1151,7 @@ void Mastering()
     Check(v.made == 1, what);
   }
   output.live = true;
+  output.window = nullptr;
   CLinuxRendererGLES sdr;
   sdr.m_passthroughHDR = false;
   CRendererDRMPRIMEGLES prime;
@@ -1153,6 +1164,46 @@ void Mastering()
   odd.displayMetadata.min_luminance.den = 0;
   const auto m = HDRMastering::Of(odd);
   Check(!m.max && !m.min && !m.xy[0] && m.xy[6] == 15635, "values out of range are not given");
+  // Taken by the output while the video plays, and that of before refused then: the renderer was made for it
+  {
+    Player v(a);
+    v.Show(b);
+    Check(!v.made && v.Told().max_display_mastering_luminance == 4000, "one that was taken");
+    v.Show(a, false);
+    Check(!v.made && v.Told().max_display_mastering_luminance == 4000, "and that of before refused");
+    v.Show(a);
+    Check(v.made == 1 && v.Told().max_display_mastering_luminance == 1000,
+          "the output is set up for it, though the renderer was made for the same");
+    for (int i = 0; i < 48; ++i)
+      v.Show(a);
+    Check(v.made == 1, "and only once");
+  }
+  {
+    Player v(a);
+    v.Show(b);
+    canMake = false;
+    v.Show(a);
+    canMake = true;
+    Check(v.Told().max_display_mastering_luminance == 4000, "no blob for that of before");
+    v.Show(a);
+    v.Show(a);
+    Check(v.made == 1 && v.Told().max_display_mastering_luminance == 1000, "the same then");
+  }
+  {
+    Player v(a);
+    v.Show(b, false);
+    v.Show(a);
+    Check(!v.made && v.Told().max_display_mastering_luminance == 1000, "nothing for one that the output never left");
+  }
+  {
+    Player v(a);
+    v.Show(b);
+    v.Show(a, false);
+    v.Show(b);
+    v.Show(b);
+    Check(v.made == 1 && v.Told().max_display_mastering_luminance == 4000, "and the other one again, once too");
+  }
+  output.window = nullptr;
 }
 
 int main()
