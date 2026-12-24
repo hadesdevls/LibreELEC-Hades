@@ -4,16 +4,17 @@
 // What the picture has in it, measured by Hades as it leaves for the screen (WebPicture.cpp): the picture itself, small,
 // and its figures drawn here. Nothing is asked for while nobody looks, and the player stops measuring by itself then.
 import {el, set, fill, hide, button} from './dom.js';
-import {state, pull, position} from './link.js';
+import {state, pull, position, picture} from './link.js';
+import {act} from './act.js';
 import {clamp, num, some, drawing, line, bytes, every, kept, keep, INK} from './kit.js';
-import {hms} from './now.js';
+import {hms, plays} from './now.js';
 import {pq, nits, lightOf} from './shape.js';
 import {along, columns, lights, Reach} from './measured.js';
 import {t, has} from './text.js';
 
-// (a PC short of time with this film: what is measured gives way to it)
-const why = now => t({none: 'screen.none', nogl: 'screen.nogl', plane: 'screen.plane', stop: 'screen.stop'}[now?.late ? 'stop' : now?.state] ||
-  'screen.wait');
+// (a PC short of time with this film: what is measured gives way to it, until it is paused)
+const why = (now, rests) => ({none: 'screen.none', nogl: 'screen.nogl', plane: 'screen.plane', stop: 'screen.stop'})[
+  now?.late ? 'stop' : now?.state] || (rests ? 'screen.stop' : 'screen.wait');
 
 const NUMBERS = 0x7FFFFF; // the number of what was measured, as it is told (WebPicture.cpp)
 /**
@@ -101,15 +102,20 @@ const COLUMNS = 128, ROWS = 72; // the cells of where it is at its limit (HadesS
  */
 export function screen({cut = false, meters, spot = null}) {
   const canvas = el('canvas', {width: 480, height: 201, role: 'img', 'aria-label': t('screen')});
-  const word = el('p', {class: 'why', role: 'status'}), left = el('span', {class: 'tag a'}),
+  // (with no picture of a film that goes on: the last one that there was of it, or its cover, dim, with why and how to see it)
+  const still = el('img', {class: 'still', alt: '', hidden: true}), word = el('p', {role: 'status'});
+  const halt = button({name: t('pause'), icon: 'pause', class: 'btn', run: () => act('playpause')});
+  const left = el('span', {class: 'tag a'}),
     right = el('span', {class: 'tag b', text: t('screen.now')});
   const handle = el('div', {class: 'cut', role: 'slider', tabindex: 0, 'aria-label': t('screen.cut'), 'aria-valuemin': 0,
     'aria-valuemax': 100, hidden: true});
   const ring = el('div', {class: 'spot', role: 'button', tabindex: 0, 'aria-label': t('spot'), hidden: true});
   const over = el('canvas', {class: 'limits', 'aria-hidden': 'true', hidden: true});
-  const node = el('div', {class: 'screen', dir: 'ltr'}, canvas, over, word, left, right, spot && ring, handle);
+  const node = el('div', {class: 'screen', dir: 'ltr'}, canvas, still, over, el('div', {class: 'why'}, word, halt),
+    left, right, spot && ring, handle);
   let there = null, marked = null, cells = null;
-  let at = .5, number = 0, now = null, was = null, wasNumber = 0, quiet = 0;
+  let at = .5, number = 0, now = null, was = null, wasNumber = 0, quiet = 0, last = null;
+  const film = () => JSON.stringify([state.now?.title, state.now?.d]);
   const tried = () => cut && !state.pic?.held && Object.keys(state.pic?.try || {}).length > 0;
   const paint = () => {
     if (!now)
@@ -216,10 +222,12 @@ export function screen({cut = false, meters, spot = null}) {
   const use = one => {
     now?.close();
     now = one.image;
+    last = film();
     number = one.n;
     cells = one.cells;
     quiet = 0;
   };
+  const shows = () => {}; // (the cover came: it is there the next time round)
   meters.seen(async () => {
     const one = await get(0, false, true).catch(() => null);
     if (!one?.image)
@@ -247,10 +255,17 @@ export function screen({cut = false, meters, spot = null}) {
         }
       }
     } catch { /* (a picture cut short: the next one) */ }
-    if (none || (quiet > 12 && state.now?.s === 'play'))
+    const goes = state.now?.s === 'play', rests = quiet > 12 && goes, reason = why(meters.now(), rests), on = plays();
+    if (none || rests) {
+      now?.close();
       now = null;
-    set(node, {'data-empty': now ? null : 'yes'});
-    set(word, {text: now ? '' : why(meters.now()), hidden: !!now});
+    }
+    const url = !now && on && last !== film() ? picture(shows) : null;
+    set(node, {'data-empty': now ? null : 'yes', 'data-still': now || !on ? null : last === film() ? 'last' : url ? 'cover' : null});
+    set(still, {src: url, hidden: !url});
+    set(word, {text: now ? '' : t(reason)});
+    hide(word.parentNode, now);
+    hide(halt, !goes || reason !== 'screen.stop');
     hide(left, !now);
     if (!now) {
       [right, handle, ring].forEach(one => hide(one, true));

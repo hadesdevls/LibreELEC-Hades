@@ -27,6 +27,7 @@ function look(shell, node, told) {
   // (for who looks for it; and for everybody, once something of it is in use)
   const byHand = row({icon: 'tune', name: t('hand'), help: t('hand.short'), run: () => shell.open('hand')});
   const fine = el('div', {class: 'group'}, byHand.node);
+  const held = el('div', {}, el('div', {class: 'acts'}, hold()), cap(t('look.hold.why')));
   const open = button({name: '', class: 'btn wide', 'aria-expanded': String(advanced.on()), run: () => {
     advanced.use(!advanced.on());
     show();
@@ -40,7 +41,7 @@ function look(shell, node, told) {
   };
   show();
   node.append(el('div', {class: 'wide2 look'},
-    el('div', {}, stage(view), el('div', {class: 'acts'}, hold()), cap(t('look.hold.why')), part(t('profile'), some.node)),
+    el('div', {}, stage(view), held, part(t('profile'), some.node)),
     el('div', {}, part(t('curve.title'), way, bend.node, words), el('section', {}, none, first.node, open, fine)), deep,
     el('div', {}, el('section', {class: 'group'}, row({icon: 'link', name: t('signal'), help: t('signal.short'), run: shell.signal}).node,
         beam.node, row({icon: 'timer', name: t('moments'), help: t('moments.short'), run: shell.moments}).node,
@@ -60,6 +61,7 @@ function look(shell, node, told) {
     [others.node.previousSibling, others.node.nextSibling].forEach(one => hide(one, others.node.hidden));
   }, update() {
     set(way, {text: route(), hidden: !route()});
+    hide(held, !plays());
     hide(beam.node, !state.projector?.brand);
     byHand.set({help: inUse() || t('hand.short')});
     hide(fine, !advanced.on() && !inUse());
