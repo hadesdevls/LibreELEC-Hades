@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:19:58 +0000
+Subject: [PATCH] [Hades][DVBridge] Tell the tone curve of a mapped picture
+
+dvbridge_render_curve() says, for any greys of a film, the light that
+each one has on the display in the picture that was mapped last: with
+its scene, its shape and the curve that somebody drew, and with the
+lift of the black. Nothing of a picture is read back: the same steps
+are worked out with the functions that the mapping has. It can also say
+the one of a film of another peak, which is not drawn.
+
+The parameters of the tone mapping, which were worked out inside the
+placebo part, are in dvbridge_tone_params() for both.
+---
+ tools/dvbridge/dvbridge_placebo.c |  33 +------
+ tools/dvbridge/dvbridge_render.c  |  91 +++++++++++++++---
+ tools/dvbridge/dvbridge_render.h  |  20 ++++
+ tools/dvbridge/dvbridge_shape.c   | 153 +++++++++++++++++++++++++++---
+ tools/dvbridge/dvbridge_shape.h   |  17 ++++
+ 5 files changed, 261 insertions(+), 53 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 2555843f23c1e7f20bc246dd9cec68c1fcf45055..50ed0968c0df6611814c37edbffb069cc09b5da1 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -1401,12 +1401,6 @@ static bool sdr_tone_mastering_space(const struct pl_color_space *csp, pl_matrix
+     return true;
+ }
+ 
+-/* (libplacebo's pl_signal_black(), private to it: a black at the sentinel of an infinite contrast is 0) */
+-static float sdr_tone_black(float min)
+-{
+-    return min <= pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, PL_COLOR_HDR_BLACK) ? 0.0f : min;
+-}
+-
+ struct dvbridge_sdr_tone *dvbridge_sdr_tone_new(float max_luma, float max_cll, float max_fall, const float *source_xy)
+ {
+     /* the mapping of the SDR output to the reference (dvbridge_sdr_mapping()), with the parameters the renderer
+@@ -1426,31 +1420,8 @@ struct dvbridge_sdr_tone *dvbridge_sdr_tone_new(float max_luma, float max_cll, f
+ 
+     /* the curve as pl_shader_color_map_ex() sets it up for a picture without dynamic metadata, without a
+      * dynamic target (the renderer does not ask for one) and without inverse tone mapping */
+-    struct pl_tone_map_params tone = {
+-        .function = params.tone_mapping_function ? params.tone_mapping_function : &pl_tone_map_clip,
+-        .constants = params.tone_constants,
+-        .input_scaling = PL_HDR_PQ,
+-        .output_scaling = PL_HDR_PQ,
+-        .lut_size = params.lut_size ? params.lut_size : pl_color_map_default_params.lut_size,
+-        .hdr = source.hdr,
+-    };
+-    pl_color_space_nominal_luma_ex(pl_nominal_luma_params(.color = &source, .metadata = params.metadata,
+-                                                          .scaling = tone.input_scaling,
+-                                                          .out_min = &tone.input_min,
+-                                                          .out_max = &tone.input_max,
+-                                                          .out_avg = &tone.input_avg));
+-    pl_color_space_nominal_luma_ex(pl_nominal_luma_params(.color = &target, .metadata = PL_HDR_METADATA_HDR10,
+-                                                          .scaling = tone.output_scaling,
+-                                                          .out_min = &tone.output_min,
+-                                                          .out_max = &tone.output_max));
+-    pl_tone_map_params_infer(&tone);
+-    if (fabsf(tone.input_max - tone.output_max) < 1e-6f)
+-        tone.output_max = tone.input_max;
+-    if (fabsf(tone.input_min - tone.output_min) < 1e-6f)
+-        tone.output_min = tone.input_min;
+-    tone.input_min = sdr_tone_black(tone.input_min);
+-    tone.output_min = sdr_tone_black(tone.output_min);
+-    tone.input_max = fmaxf(tone.input_max, tone.output_max);
++    struct pl_tone_map_params tone;
++    dvbridge_tone_params(&source, &target, &params, &tone);
+     if (!(tone.lut_size > 1) || tone.input_max <= tone.input_min)
+         return NULL;
+ 
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 6f6d23f7e1b09b293d3ac7aeeba04d1badfc5111..7d754b5fddf3a9848d1d9dfbc5899281122bad18 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -183,6 +183,14 @@ struct dvbridge_renderer {
+     pl_tex hdr10[2];
+     int hdr10_shown;
+     struct dvbridge_picture_info picture_info[2];
++    /* Hades: what the last picture that was mapped to a display was mapped from (dvbridge_render_curve()) */
++    struct mapped_from {
++        bool set, leveled, plain, trims;
++        struct dvbridge_hdr10_mapping mapping;
++        struct pl_color_space source;
++        struct dvbridge_level1 level1;
++        struct dvbridge_plain picture; /* its HDR10+ metadata and its scene; of a plain picture, all of it */
++    } from;
+     bool hdr10_ready, hdr10_whole;
+     /* Hades: the pictures are kept as 10-bit codes (dvbridge_render_hdr10_store()) */
+     bool hdr10_codes;
+@@ -1096,6 +1104,7 @@ void dvbridge_renderer_reset(struct dvbridge_renderer *r)
+     /* Hades: (a new stream: no HDR10+ metadata until they are given, and the curve is tried again) */
+     r->ll_hdr10plus = (struct dvbridge_plain_hdr10plus){0};
+     r->ll_curve_failed = false;
++    r->from.set = false;
+ }
+ 
+ void dvbridge_render_set_frame_period(struct dvbridge_renderer *r, double period)
+@@ -2578,16 +2587,22 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+          * metadata,
+          * measured for the display of 1000 cd/m2, is not used to guide a mapping that has nothing
+          * to map. */
+-        map_to_display(r, &r->ll_mapping, &image.color, &target.color, &ll_color,
+-                       r->base_transfer == DVBRIDGE_BASE_HLG_TO_PQ
+-                           ? NULL
+-                           : level1_noted(r, &r->ll_mapping, metadata, bytes, &level1));
++        const bool leveled = r->base_transfer != DVBRIDGE_BASE_HLG_TO_PQ &&
++                             level1_noted(r, &r->ll_mapping, metadata, bytes, &level1);
++        const struct pl_color_space unmapped = image.color;
++        map_to_display(r, &r->ll_mapping, &image.color, &target.color, &ll_color, leveled ? &level1 : NULL);
+         /* Hades: HDR10+ sent as Dolby Vision: a picture whose HDR10+ metadata carry a tone curve that can be used
+          * is mapped by it, as an HDR10+ picture adapted to the display is (dvbridge_render_set_hdr10plus()); its
+          * level 1, made from the same metadata, is then not what the curve maps from. Anything else as before. */
+         const bool curve = ll_curve_usable(r);
+         r->ll_curve_tried = curve && !r->ll_curve_failed;
+         r->ll_curve_held = curve && r->ll_curve_failed;
++        r->from = (struct mapped_from){.set = true, .leveled = leveled, .mapping = r->ll_mapping, .source = unmapped,
++                                       .picture = {.hlg = unmapped.transfer == PL_COLOR_TRC_HLG}};
++        if (leveled)
++            r->from.level1 = level1;
++        if (r->ll_curve_tried)
++            r->from.picture.hdr10plus = r->ll_hdr10plus;
+         if (r->ll_curve_tried)
+             map_hdr10plus(r, &r->ll_mapping, &image.color, &ll_color, &r->ll_hdr10plus, true);
+         dvbridge_shape_apply(&r->ll_mapping.shape, &image.color, &target.color, &ll_color);
+@@ -2599,7 +2614,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+                          ? pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, r->ll_mapping.black) / mask.peak
+                          : 0.0f;
+         mask.pattern = r->ll_pattern;
+-        trim_prepare(r, &r->ll_mapping, metadata, bytes, &trim);
++        r->from.trims = trim_prepare(r, &r->ll_mapping, metadata, bytes, &trim);
+     }
+     /* Hades: the 3D LUT of the display (dvbridge_render_set_lut()): Low-Latency only, the picture that is mapped
+      * to the display; never the pictures that the display maps itself (the tunnel of Dolby Vision is bit-exact),
+@@ -3519,7 +3534,8 @@ bool dvbridge_render_gamut_made(const struct dvbridge_renderer *r, struct dvbrid
+  * again only where the metadata change, once a scene, not for each frame (pl_tone_map_params_equal()); the gamut
+  * table does not depend on them. Hades: the same for a picture of Dolby Vision Low-Latency made from its HDR10+
+  * metadata (low_latency: the notes say so), where the caller asks for it (one with a tone curve that can be used:
+- * ll_curve_usable()); the source is then the picture that its identity mapping reconstructs, BT.2020 PQ. */
++ * ll_curve_usable()); the source is then the picture that its identity mapping reconstructs, BT.2020 PQ. r NULL: no
++ * picture is drawn with it, and there is nothing to note (dvbridge_render_curve()). */
+ static void map_hdr10plus(struct dvbridge_renderer *r, const struct dvbridge_hdr10_mapping *m,
+                           struct pl_color_space *source, struct pl_color_map_params *params,
+                           const struct dvbridge_plain_hdr10plus *h, bool low_latency)
+@@ -3544,7 +3560,8 @@ static void map_hdr10plus(struct dvbridge_renderer *r, const struct dvbridge_hdr
+     params->metadata = PL_HDR_METADATA_HDR10PLUS;
+     const bool curve = h->curve && h->anchors >= 1 && h->anchors <= DVBRIDGE_HDR10PLUS_ANCHORS_MAX;
+     /* Hades: (whether libplacebo maps by it is read from its passes: pass_info()) */
+-    r->curve_given = r->curve_given || curve;
++    if (r)
++        r->curve_given = r->curve_given || curve;
+     if (curve) {
+         source->hdr.ootf = (struct pl_hdr_bezier){
+             .target_luma = h->target, .knee_x = h->knee_x, .knee_y = h->knee_y,
+@@ -3562,7 +3579,7 @@ static void map_hdr10plus(struct dvbridge_renderer *r, const struct dvbridge_hdr
+          * the mean 0.01 to 0.02 either way. The table is made once a scene; a frame costs the same. */
+         params->lut_size = 1024;
+     }
+-    if (note(r, curve ? NOTE_HDR10PLUS_CURVE : NOTE_HDR10PLUS_STATISTICS)) {
++    if (r && note(r, curve ? NOTE_HDR10PLUS_CURVE : NOTE_HDR10PLUS_STATISTICS)) {
+         r->notes.hdr10plus = *h;
+         r->notes.hdr10plus.curve = curve;
+         r->notes.hdr10plus_peak = m->peak;
+@@ -3645,6 +3662,50 @@ static void map_trades(const struct dvbridge_hdr10_mapping *m, const struct dvbr
+         params->contrast_recovery = m->highlight_detail;
+ }
+ 
++bool dvbridge_render_curve(const struct dvbridge_renderer *r, const struct dvbridge_hdr10_mapping *mapping,
++                           float of_peak, const float *film, float *shown, int count, struct dvbridge_curve *told)
++{
++    if (!r || !r->from.set || !film || !shown || count < 1)
++        return false;
++    const struct mapped_from *from = &r->from;
++    const struct dvbridge_hdr10_mapping *m = mapping ? mapping : &from->mapping;
++    if (!m->enabled || !dvbridge_hdr10_mapping_valid(m))
++        return false;
++    /* the same steps as render_hdr10() and, for Low-Latency, render() */
++    struct pl_color_space source = from->source, target;
++    struct pl_color_map_params params;
++    struct dvbridge_plain picture = from->picture;
++    const bool as_film = of_peak > 0.0f && !picture.hlg;
++    if (as_film) {
++        source.hdr = (struct pl_hdr_metadata){.min_luma = source.hdr.min_luma, .max_luma = of_peak,
++                                              .prim = source.hdr.prim};
++        picture.hdr10plus.present = false;
++        picture.scene.present = false;
++    }
++    dvbridge_display_mapping(m, GAMUT_STANDARD, &source, &target, &params,
++                             from->leveled && !as_film ? &from->level1 : NULL);
++    if (!picture.hlg) {
++        map_hdr10plus(NULL, m, &source, &params, &picture.hdr10plus, false);
++        if (from->plain && !picture.hdr10plus.present)
++            map_scene(&source, &picture, &params);
++        if (from->plain)
++            map_trades(m, &picture, &source, &params);
++    }
++    const bool sdr = m->target == DVBRIDGE_HDR10_TARGET_SDR;
++    const float black = sdr ? 0.0f : m->black;
++    float brightest = 0.0f, film_peak = 0.0f;
++    if (!dvbridge_shape_curve(&m->shape, &source, &target, &params, black, film, shown, count, &brightest, &film_peak))
++        return false;
++    if (told)
++        *told = (struct dvbridge_curve){
++            .peak = m->peak, .black = black, .sdr = sdr, .hlg = picture.hlg, .brightest = brightest,
++            .film_peak = film_peak, .trims = from->trims,
++            .scene = (from->leveled && !as_film) || picture.hdr10plus.present ||
++                     (from->plain && picture.scene.present && !picture.scene.at_peak),
++            .own_curve = params.tone_mapping_function == &pl_tone_map_st2094_40};
++    return true;
++}
++
+ void dvbridge_render_set_upscaler(struct dvbridge_renderer *r, const struct dvbridge_upscaler *u)
+ {
+     if (!r)
+@@ -4368,8 +4429,16 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     struct trim_pass trim = {0};
+     if (r->hdr10_mapping.enabled) {
+         struct dvbridge_level1 level1;
+-        map_to_display(r, &r->hdr10_mapping, &image.color, &target.color, &mapping,
+-                       level1_noted(r, &r->hdr10_mapping, metadata, bytes, &level1));
++        const bool leveled = level1_noted(r, &r->hdr10_mapping, metadata, bytes, &level1);
++        r->from = (struct mapped_from){.set = true, .leveled = leveled, .plain = plain != NULL,
++                                       .mapping = r->hdr10_mapping, .source = image.color};
++        if (leveled)
++            r->from.level1 = level1;
++        if (plain)
++            r->from.picture = *plain;
++        else
++            r->from.picture.hlg = image.color.transfer == PL_COLOR_TRC_HLG;
++        map_to_display(r, &r->hdr10_mapping, &image.color, &target.color, &mapping, leveled ? &level1 : NULL);
+         /* Hades: a plain PQ picture with HDR10+ metadata: guided by them (dvbridge_hdr10plus_map.h) */
+         if (plain && !plain->hlg)
+             map_hdr10plus(r, &r->hdr10_mapping, &image.color, &mapping, &plain->hdr10plus, false);
+@@ -4384,7 +4453,7 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         dvbridge_shape_apply(&r->hdr10_mapping.shape, &image.color, &target.color, &mapping);
+         params.color_map_params = &mapping;
+         if (!plain)
+-            trim_prepare(r, &r->hdr10_mapping, metadata, bytes, &trim);
++            r->from.trims = trim_prepare(r, &r->hdr10_mapping, metadata, bytes, &trim);
+     }
+     if (peak_hook) {
+         to_display.peak = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, r->hdr10_mapping.peak);
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 477489263b8a3329e7900d757a3ae94f5a7a3c63..18542d90385d25dcf0414c78f8f13e8855b31205 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -257,6 +257,26 @@ struct dvbridge_picture_info {
+     float sdr_white, sdr_gamma;
+ };
+ const struct dvbridge_picture_info *dvbridge_render_picture_info(const struct dvbridge_renderer *renderer);
++/* Hades: the tone curve that the last picture mapped to a display was mapped with, in numbers, for whoever sets it by
++ * hand to see it. Every picture that is mapped leaves what it was mapped from (its colour, its level 1, its HDR10+
++ * metadata or its scene as measured), and this makes the mapping again as the renderer does, on the CPU. */
++struct dvbridge_curve {
++    float peak, black;   /* of the display, cd/m2 (SDR: its white) */
++    bool sdr;
++    bool hlg;
++    float brightest;     /* the most that the scene of that picture, or else the film, is said to have, cd/m2 */
++    float film_peak;     /* the display that a picture of HLG is taken to be made for, cd/m2 */
++    bool scene;          /* it changes with each scene: brightest is of this one */
++    bool own_curve;      /* it is that of the HDR10+ metadata */
++    bool trims;          /* the picture has a trim pass of its metadata after it */
++};
++struct dvbridge_hdr10_mapping;
++/* mapping: NULL, the one that it was mapped with; else another one of the same display. of_peak: 0, the picture as it
++ * is; else, cd/m2, as one of a film whose HDR10 metadata say that peak, and nothing of its scenes. film: the light of
++ * count greys, cd/m2; shown: the one that each has on the display. told: or NULL. false: nothing was mapped. */
++#define DVBRIDGE_RENDER_CURVE 1
++bool dvbridge_render_curve(const struct dvbridge_renderer *renderer, const struct dvbridge_hdr10_mapping *mapping,
++                           float of_peak, const float *film, float *shown, int count, struct dvbridge_curve *told);
+ /* Hades: a render with the upscaler's shaders failed on this GPU (libplacebo turned one of them off, or the render
+  * failed with them and drew without them): the pictures are drawn without them until another upscaler is set */
+ bool dvbridge_render_upscaler_failed(const struct dvbridge_renderer *renderer);
+diff --git a/tools/dvbridge/dvbridge_shape.c b/tools/dvbridge/dvbridge_shape.c
+index 3747ac70eab044d823677d976fde8b7fdfec360d..12d0247fb5b3284c5fb51e4dbac1b7fe94a5cbf3 100644
+--- a/tools/dvbridge/dvbridge_shape.c
++++ b/tools/dvbridge/dvbridge_shape.c
+@@ -200,6 +200,18 @@ static void shaped_inverse(float *lut, const struct pl_tone_map_params *params)
+     shaped_run(lut, params, true);
+ }
+ 
++static struct shaped shaped_make(const struct pl_tone_map_function *under, bool whole, const struct dvbridge_shape *shape)
++{
++    return (struct shaped){.function = {.name = "hades-by-hand",
++                                        .description = "The curve by hand (LibreELEC Hades)",
++                                        .scaling = under->scaling,
++                                        .map = shaped_map,
++                                        .map_inverse = under->map_inverse ? shaped_inverse : NULL},
++                           .under = under,
++                           .whole = whole,
++                           .shape = *shape};
++}
++
+ static const struct pl_tone_map_function *shaped_of(const struct pl_tone_map_function *under, bool whole,
+                                                     const struct dvbridge_shape *shape)
+ {
+@@ -210,14 +222,7 @@ static const struct pl_tone_map_function *shaped_of(const struct pl_tone_map_fun
+             found = &kept[i];
+     if (!found) {
+         struct shaped *e = &kept[kept_next++ % KEPT];
+-        *e = (struct shaped){.function = {.name = "hades-by-hand",
+-                                          .description = "The curve by hand (LibreELEC Hades)",
+-                                          .scaling = under->scaling,
+-                                          .map = shaped_map,
+-                                          .map_inverse = under->map_inverse ? shaped_inverse : NULL},
+-                             .under = under,
+-                             .whole = whole,
+-                             .shape = *shape};
++        *e = shaped_make(under, whole, shape);
+         found = e;
+     }
+     pthread_mutex_unlock(&kept_lock);
+@@ -231,8 +236,9 @@ static float past_of(float nits)
+     return nits + 0.02f + 2e-4f * nits;
+ }
+ 
+-void dvbridge_shape_apply(const struct dvbridge_shape *shape, struct pl_color_space *source,
+-                          struct pl_color_space *target, struct pl_color_map_params *params)
++/* own: the place for the function of a curve that is not for a renderer (NULL: one of those kept) */
++static void shape_apply(const struct dvbridge_shape *shape, struct pl_color_space *source,
++                        struct pl_color_space *target, struct pl_color_map_params *params, struct shaped *own)
+ {
+     if (dvbridge_shape_neutral(shape) || !dvbridge_shape_valid(shape))
+         return;
+@@ -279,7 +285,132 @@ void dvbridge_shape_apply(const struct dvbridge_shape *shape, struct pl_color_sp
+         source->hdr.avg_pq_y = params->tone_constants.knee_default * source->hdr.max_pq_y;
+         params->metadata = PL_HDR_METADATA_CIE_Y;
+     }
+-    params->tone_mapping_function = shaped_of(under, whole, &s);
++    if (own)
++        *own = shaped_make(under, whole, &s);
++    params->tone_mapping_function = own ? &own->function : shaped_of(under, whole, &s);
+     /* (four times libplacebo's table: the bumps bend more than its own curves near the black) */
+     params->lut_size = 1024;
+ }
++
++void dvbridge_shape_apply(const struct dvbridge_shape *shape, struct pl_color_space *source,
++                          struct pl_color_space *target, struct pl_color_map_params *params)
++{
++    shape_apply(shape, source, target, params, NULL);
++}
++
++/* (libplacebo's pl_signal_black(), private to it: a black at the sentinel of an infinite contrast is 0) */
++static float signal_black(float min)
++{
++    return min <= pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, PL_COLOR_HDR_BLACK) ? 0.0f : min;
++}
++
++static float greatest(const float v[3])
++{
++    return fmaxf(v[0], fmaxf(v[1], v[2]));
++}
++
++float dvbridge_tone_params(const struct pl_color_space *source, const struct pl_color_space *target,
++                           const struct pl_color_map_params *params, struct pl_tone_map_params *tone)
++{
++    *tone = (struct pl_tone_map_params){
++        .function = params->tone_mapping_function ? params->tone_mapping_function : &pl_tone_map_clip,
++        .constants = params->tone_constants,
++        .input_scaling = PL_HDR_PQ,
++        .output_scaling = PL_HDR_PQ,
++        .lut_size = params->lut_size ? params->lut_size : pl_color_map_default_params.lut_size,
++        .hdr = source->hdr,
++    };
++    pl_color_space_nominal_luma_ex(pl_nominal_luma_params(.color = source, .metadata = params->metadata,
++                                                          .scaling = tone->input_scaling,
++                                                          .out_min = &tone->input_min,
++                                                          .out_max = &tone->input_max,
++                                                          .out_avg = &tone->input_avg));
++    pl_color_space_nominal_luma_ex(pl_nominal_luma_params(.color = target, .metadata = PL_HDR_METADATA_HDR10,
++                                                          .scaling = tone->output_scaling,
++                                                          .out_min = &tone->output_min,
++                                                          .out_max = &tone->output_max));
++    pl_tone_map_params_infer(tone);
++    if (fabsf(tone->input_max - tone->output_max) < 1e-6f)
++        tone->output_max = tone->input_max;
++    if (fabsf(tone->input_min - tone->output_min) < 1e-6f)
++        tone->output_min = tone->input_min;
++    tone->input_min = signal_black(tone->input_min);
++    tone->output_min = signal_black(tone->output_min);
++    if (params->inverse_tone_mapping)
++        return 1.0f;
++    const float scene = greatest(source->hdr.scene_max);
++    float own = tone->input_max;
++    if (scene > 0.0f)
++        own = fmaxf(own, pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, scene));
++    tone->input_max = fmaxf(own, tone->output_max);
++    /* the dynamic target: a scene brighter than the display on average is mapped to a peak between both, and all of it
++     * is then taken down by what that is past the display's */
++    float exposure = 1.0f;
++    float average = source->hdr.scene_avg;
++    if (!(average > 0.0f) && source->hdr.avg_pq_y > 0.0f)
++        average = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, source->hdr.avg_pq_y);
++    if (params->dynamic_target && average > 0.0f && tone->input_max > tone->output_max + 1e-4f) {
++        const float to = tone->output_max, below = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, average) - 0.09f;
++        const float into = fminf(fmaxf(0.5f * (to + below) + hypotf(0.5f * (to - below), 0.04f), to), tone->input_max);
++        if (into > to + 1e-4f && into < tone->input_max - 1e-4f) {
++            exposure = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, to) / pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, into);
++            tone->output_max = into;
++            tone->output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
++                                              pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone->output_min) / exposure);
++        }
++    }
++    /* the gain: mapped to the peak divided by it, and raised by it */
++    if (params->target_gain > 1.0f && params->target_gain < 100.0f) {
++        const float gain = params->target_gain;
++        tone->output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
++                                          pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone->output_max) / gain);
++        tone->output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
++                                          pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone->output_min) / gain);
++        tone->input_max = fmaxf(own, tone->output_max);
++        exposure *= gain;
++    }
++    return exposure;
++}
++
++bool dvbridge_shape_curve(const struct dvbridge_shape *shape, const struct pl_color_space *source,
++                          const struct pl_color_space *target, const struct pl_color_map_params *params, float black,
++                          const float *film, float *shown, int count, float *brightest, float *film_peak)
++{
++    struct pl_color_space from = *source, to = *target;
++    struct pl_color_map_params how = *params;
++    struct shaped own;
++    pl_color_space_infer_map(&from, &to);
++    float most = 0.0f;
++    pl_color_space_nominal_luma_ex(pl_nominal_luma_params(.color = &from, .metadata = params->metadata,
++                                                          .scaling = PL_HDR_NITS, .out_max = &most));
++    const float said = fmaxf(most, greatest(from.hdr.scene_max)), taken_for = from.hdr.max_luma;
++    from = *source;
++    to = *target;
++    shape_apply(shape, &from, &to, &how, &own);
++    pl_color_space_infer_map(&from, &to);
++    struct pl_tone_map_params tone;
++    const float exposure = dvbridge_tone_params(&from, &to, &how, &tone);
++    if (!(tone.input_max > tone.input_min))
++        return false;
++    const bool maps = !pl_tone_map_params_noop(&tone) || exposure != 1.0f;
++    const float peak = target->hdr.max_luma, top = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, peak);
++    const float lift = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, black) / top;
++    for (int i = 0; i < count; ++i) {
++        float out = film[i];
++        if (maps)
++            out = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS,
++                                 pl_tone_map_sample(pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, film[i]), &tone)) * exposure;
++        out = fminf(out, peak);
++        if (black > 0.0f) {
++            /* (as the picture has it: DISPLAY_BLACK_LIFT, dvbridge_render.c) */
++            const float e = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, out) / top, f = 1.0f - e;
++            out = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, (e + lift * powf(f, lift > 0.25f ? 1.0f / lift : 4.0f)) * top);
++        }
++        shown[i] = out;
++    }
++    if (brightest)
++        *brightest = said;
++    if (film_peak)
++        *film_peak = taken_for;
++    return true;
++}
+diff --git a/tools/dvbridge/dvbridge_shape.h b/tools/dvbridge/dvbridge_shape.h
+index 5d942c5a8afffb48c9f0a495a491b3be019480f4..b3a7aabe544a175f29a3d6c6f0a23fe9a11265eb 100644
+--- a/tools/dvbridge/dvbridge_shape.h
++++ b/tools/dvbridge/dvbridge_shape.h
+@@ -41,6 +41,7 @@
+ 
+ struct pl_color_space;
+ struct pl_color_map_params;
++struct pl_tone_map_params;
+ 
+ #define DVBRIDGE_SHAPE_POINTS 16
+ enum {
+@@ -75,4 +76,20 @@ double dvbridge_shape_before(const struct dvbridge_shape *shape, double x, doubl
+ double dvbridge_shape_at(const struct dvbridge_shape *shape, double x, double base, double most, double black,
+                          double peak);
+ 
++/* The curve that libplacebo is asked for by the parameters of a colour mapping (pl_shader_color_map_ex(), of the
++ * libplacebo that this is built with), once pl_color_space_infer_map() went over the source and the target: the
++ * parameters of its table, in PQ. \return what the light that comes out of it is multiplied by: 1, but for a dynamic
++ * target and a gain (pl_color_map_params::dynamic_target and target_gain) */
++float dvbridge_tone_params(const struct pl_color_space *source, const struct pl_color_space *target,
++                           const struct pl_color_map_params *params, struct pl_tone_map_params *tone);
++
++/* What a mapping makes of the greys of a film, with a shape over its curve (NULL: none), in cd/m2: the light that each
++ * has in the film, and the one that it has on the display, whose black is lifted to black (0: it is not). It is worked
++ * out as the picture is drawn, from the same tables, and changes nothing of it. brightest (or NULL): the most that the
++ * scene, or the film, is said to have; film_peak (or NULL): the peak that a film of HLG is taken for. false: it cannot
++ * be made, and nothing is written. */
++bool dvbridge_shape_curve(const struct dvbridge_shape *shape, const struct pl_color_space *source,
++                          const struct pl_color_space *target, const struct pl_color_map_params *params, float black,
++                          const float *film, float *shown, int count, float *brightest, float *film_peak);
++
+ #endif
