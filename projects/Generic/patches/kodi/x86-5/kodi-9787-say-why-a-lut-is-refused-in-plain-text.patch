@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:30:53 +0000
+Subject: [PATCH] [Hades][DVBridge] Say why a LUT is refused in plain text
+
+The reason that a .cube or a .clf is not read quotes the part of the file
+that is wrong: a keyword, an element, a value. The file may be in any
+encoding, and a long part is cut, also in the middle of a letter. Bytes that
+are no UTF-8 then went to the player information and to the log, and the
+answer to the page in the browser could not be written at all, as JSON takes
+UTF-8 only: the page waited for it.
+
+The reason is now plain ASCII, with a '?' for every other byte.
+---
+ tools/dvbridge/dvbridge_clf.c | 1 +
+ tools/dvbridge/dvbridge_lut.c | 1 +
+ tools/dvbridge/dvbridge_lut.h | 8 ++++++++
+ 3 files changed, 10 insertions(+)
+
+diff --git a/tools/dvbridge/dvbridge_clf.c b/tools/dvbridge/dvbridge_clf.c
+index 6d199c8ab641fb5f454915387570bc84e165a70a..e7d3058f911a014e1bf21792aff327ef2219af8e 100644
+--- a/tools/dvbridge/dvbridge_clf.c
++++ b/tools/dvbridge/dvbridge_clf.c
+@@ -201,6 +201,7 @@ static bool fail(struct xml *x, const char *fmt, ...)
+         va_start(ap, fmt);
+         vsnprintf(x->why, x->why_size, fmt, ap);
+         va_end(ap);
++        dvbridge_lut_plain(x->why);
+     }
+     x->failed = true;
+     return false;
+diff --git a/tools/dvbridge/dvbridge_lut.c b/tools/dvbridge/dvbridge_lut.c
+index c68f881639ff766e20c84122ca06b468e1452140..2eb836b9c9e9a8c303c5bd6b4bc719c8cbe25c37 100644
+--- a/tools/dvbridge/dvbridge_lut.c
++++ b/tools/dvbridge/dvbridge_lut.c
+@@ -30,6 +30,7 @@ static void say(char *why, size_t why_size, const char *fmt, ...)
+     va_start(ap, fmt);
+     vsnprintf(why, why_size, fmt, ap);
+     va_end(ap);
++    dvbridge_lut_plain(why);
+ }
+ 
+ static bool blank(char c)
+diff --git a/tools/dvbridge/dvbridge_lut.h b/tools/dvbridge/dvbridge_lut.h
+index b747ab834b8d84a0081686a3433d9c384e979989..9400a409d9e67c2e953403b60b3bd390a48c9e04 100644
+--- a/tools/dvbridge/dvbridge_lut.h
++++ b/tools/dvbridge/dvbridge_lut.h
+@@ -222,6 +222,14 @@ struct dvbridge_lut *dvbridge_lut_step_table(int size);
+ /* a number between at and end, as the C locale writes it, and nothing else */
+ bool dvbridge_lut_number(const char *at, const char *end, double *out);
+ void dvbridge_lut_step_sign(struct dvbridge_lut *lut);
++/* What is said of a file quotes parts of it, which may be in any encoding or be cut in the middle of a letter: in plain
++ * ASCII, a '?' for each byte that is not. It goes to a screen, to a log and to a phone, which take no other text */
++static inline void dvbridge_lut_plain(char *text)
++{
++    for (; *text; ++text)
++        if (*text < 0x20 || *text > 0x7e)
++            *text = '?';
++}
+ /* ... and one that is arithmetic (dvbridge_lut::math; the text stays the caller's, for as long as the step is used),
+  * signed: its values are not part of the signature, which is that of the shader */
+ struct dvbridge_lut *dvbridge_lut_step_math(const char *math, void (*at)(const float (*values)[4], double c[3]),
