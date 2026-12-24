@@ -127,6 +127,7 @@ SAMPLES = {
     "hades.out.hdr10plus.anchors": ["15", "0"],
     # the Dolby Vision output (W: the presented detail and PublishLevelValues)
     "hades.dv.l1": "0.0050 / 1000 / 10000",  # "{:.4f} / {:.0f} / {:.0f}"
+    "hades.dv.l1trimmed": "0.0050 / 1000 / 10000",  # the same, after the trims of level 3
     "hades.dv.l1pq": "4095 / 4095 / 4095",
     "hades.dv.l2": "5",  # the L2 trims (the targets below are five); 0 is the variable's own "none"
     "hades.dv.l2targets": "100" + D + "600" + D + "1000" + D + "2000" + D + "4000",  # "{}{:.0f}" with ", "
