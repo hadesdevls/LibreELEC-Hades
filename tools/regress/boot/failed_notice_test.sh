@@ -72,7 +72,7 @@ start 706; stop 708 exit-code 1
 check "a Kodi that ran for a minute or more starts the count again too" "$(shown)" no
 start 710; stop 712 exit-code 1
 check "and the third quick one after it shows the notice" "$(grep -c "3 times in a row" "$T/tty1")" 1
-: > "$T/tty1"; rm -f "$T/run/"*
+: > "$T/tty1"; rm -rf "$T/run/"*
 ARG=stop; at 800; run SERVICE_RESULT=exit-code EXIT_CODE=exited EXIT_STATUS=1
 ARG=stop; at 801; run SERVICE_RESULT=exit-code EXIT_CODE=exited EXIT_STATUS=1
 ARG=stop; at 802; run SERVICE_RESULT=exit-code EXIT_CODE=exited EXIT_STATUS=1
@@ -82,7 +82,7 @@ check "with the drive there, Kodi is left to systemd" "$(ls "$T/systemctl.log" 2
 # the drive that the system runs from goes away
 gone() { printf '%s/%s/%s/%s' "$(grep -c "runs from (SanDisk 3.2Gen1) stopped answering" "$T/tty1" 2>/dev/null)" \
   "$(grep -c "Hades (SanDisk 3.2Gen1) ha dejado de responder" "$T/tty1" 2>/dev/null)" "$(cat "$T/systemctl.log" 2>/dev/null)" "$(cat "$T/run/kodi-failed-notice.shown" 2>/dev/null)"; }
-fresh() { rm -f "$T/run/"* "$T/systemctl.log"; : > "$T/tty1"; }
+fresh() { rm -rf "$T/run/"* "$T/systemctl.log"; : > "$T/tty1"; }
 yes="1/1/systemctl --no-block stop kodi.service/text"
 fresh; start 1000; rm "$T/sys/8:1" "$T/sys/8:2" "$T/sys/7:0"; stop 5000 signal 6
 check "the drive is gone, after a long session: said at once, by its name, and Kodi is not started again" "$(gone)" "$yes"
