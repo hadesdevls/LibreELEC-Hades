@@ -780,6 +780,8 @@ build() {
                   /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       profiles) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/profiles_test.cpp -o $D/t ;;
       profilevideo) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/video_test.cpp -o $D/t ;;
+      profilecompare)
+        $CXX ${WERR:-} -Wshadow $SAN -fno-omit-frame-pointer -I"$X" "$S/profiles/comparison_test.cpp" -o "$D/t" ;;
       profileeditor)
         $RG_PY "$S/profiles/editor_gen.py" "$K" "$D/editor.cpp" &&
           $CXX ${WERR:-} -Wshadow $SAN -fno-omit-frame-pointer -no-pie -I"$X" "$D/editor.cpp" -o "$D/t" ;;
@@ -1522,7 +1524,7 @@ run() {
     jobmanager-tsan|largetexture-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 600 $D/t ;;
     jobmanager|largetexture) timeout 600 $D/t ;;
     # (its files in a folder of its own under the test's)
-    profilesio|profilevideo|profileundo|profileeditor) TMPDIR=$D timeout 120 $D/t ;;
+    profilesio|profilevideo|profileundo|profileeditor|profilecompare) TMPDIR=$D timeout 120 $D/t ;;
     linebreak) $D/t $D/ref.txt ;;
     # (its files in a folder of its own under the test's)
     lang-overlay) timeout 120 $D/t $D/work ;;
@@ -1942,6 +1944,8 @@ check_built() {
     v=$(rg_exact_checks "$L" 48 0 "ALL PASSED: 48 of 48")
   elif [ "$t" = chosen_src ]; then
     v=$(rg_exact_checks "$L" 20 0 "CHOSEN-SRC PASSED")
+  elif [ "$t" = profilecompare ]; then
+    v=$(rg_exact_checks "$L" 108 0 "ALL PASSED: 108 of 108")
   elif [ "$t" = profileeditor ]; then
     v=$(rg_exact_checks "$L" 72 0 "ALL PASSED: 72 of 72")
   elif [ "$t" = filmfiles ]; then
@@ -2128,6 +2132,9 @@ mutant_item() { # <mutant> <test> <expected>
       elif [ "$t" = chosen_src ]; then
         v=$(rg_exact_checks "$D/run.log" 20 "$want" "CHOSEN-SRC FAILED ($want)" \
               "$H/profiles/chosen.tsv" "$name")
+      elif [ "$t" = profilecompare ]; then
+        v=$(rg_exact_checks "$D/run.log" 108 "$want" "NOT ALL PASSED: $want of 108 failed" \
+              "$H/profiles/comparison.tsv" "$name")
       elif [ "$t" = profileeditor ]; then
         v=$(rg_exact_checks "$D/run.log" 72 "$want" "NOT ALL PASSED: $want of 72 failed" \
               "$H/profiles/editor.tsv" "$name")
@@ -3474,8 +3481,8 @@ STAGES="$STAGES deeprgb"
 # (profiles/filmfiles_test.cpp), editor ownership across dialogs and imports (profiles/editor_test.cpp),
 # and their mutants
 stage_profiles() {
-  check profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor
-  mutants profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor
+  check profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare
+  mutants profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare
   mutants_clean
 }
 STAGES="$STAGES profiles"
