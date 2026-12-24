@@ -136,6 +136,7 @@ mount() {
   return 0
 }
 sync() { :; }
+dd() { echo "\$*" >> \$R/dd.log; $W/bin/dd "\$@"; }
 hades_seal_say() { echo "\$1" >> \$R/kmsg; }
 hades_system() {
   local d x
@@ -485,6 +486,8 @@ checks() { # the checks, on the init $1
   setup
   check "drive 1 a drive taken as before, no file: made, the kernel asked to write the secret" \
     "file=$D/drive orders=make $D/drive" "$(keep chosen)"
+  check "drive 1 written at once, so that its blocks are one run (the seal keeps a file of a few)" "bs=69632 count=1 conv=fsync" \
+    "$(sed -n 's/^.* of=[^ ]*drive.new //p' "$R/dd.log")"
   check "drive 1 a file of 69632 zeros (a map and 16 places), the folder root's only, nothing left beside it" "zeros 700 600 drive" \
     "$(zeros "$D/drive") $(stat -c %a "$D") $(stat -c %a "$D/drive") $(ls -A "$D" | tr '\n' ' ' | sed 's/ $//')"
   check "drive 1 said" "the drive has a new secret in its storage, and its entry in the list of this computer (PARTUUID 1a2b3c4d-0002-4000-8000-00000000aa02)" "$(cat "$R/kmsg")"
@@ -781,7 +784,7 @@ M45|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\
 M46|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null || return 1$/  dd if=\/dev\/zero of="$1" bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null || return 1/
 M47|s/^      if \[ "\$LIVE" != yes \]; then$/      if true; then/
 M48|s/^    \[ "\$a" = "unusable file" \] \&\& \[ \$try = 1 \] || break$/    break/
-M49|s/of="\$f.new" bs=4096 count=17 conv=fsync/of="$f.new" bs=4096 count=1 conv=fsync/
+M49|s/of="\$f.new" bs=69632 count=1 conv=fsync/of="$f.new" bs=4096 count=1 conv=fsync/
 M50|s/^  \[ -n "\$ok" \] \&\& \[ -f "\$f" \] \&\& \[ ! -L "\$f" \] \&\& HADES_DRIVE_FILE=\$f$/  [ -f "$f" ] \&\& [ ! -L "$f" ] \&\& HADES_DRIVE_FILE=$f/
 M51|/^hades_hard_reset() {$/,/^}$/s/^  \[ "\$LIVE" = yes \] \&\& return 0$/  :/
 M52|/^hades_hard_reset() {$/,/^}$/s/^  \[ "\$HADES_FIRST_START" = yes \] \&\& return 0$/  :/
@@ -816,6 +819,7 @@ M80|/^hades_films_partition() {$/,/^}$/s/^  for p in "\$HADES_BOOT_SYS\/block\/\
 M81|/^hades_films_partition() {$/,/^}$/s/^  \[ \$n = 1 \] || return 0$/  [ $n -gt 0 ] || return 0/
 M82|s/^  \[ "\$(sed -n 's\/^PARTNAME=\/\/p' \(.*\))" = "\$HADES_FILMS_NAME" \]$/  sed -n 's\/^PARTNAME=\/\/p' \1 | grep -q "$HADES_FILMS_NAME"/
 M83|s/^  echo "\$films" 2>\/dev\/null >\/dev\/.hades_films$/  :/
+M84|s/of="\$f.new" bs=69632 count=1 /of="$f.new" bs=4096 count=17 /
 MUT
 echo "seal-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]

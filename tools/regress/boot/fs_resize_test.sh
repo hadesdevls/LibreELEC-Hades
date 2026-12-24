@@ -12,7 +12,7 @@
 #   1  a file of the drive's secrets there (the installer for Windows made it: a map and 16 places), the drive proven:
 #      all of it written over with zeros before mke2fs, and a new one in the new file system, a file of 69632 zeros
 #      that the kernel is asked to write the secret in, after mke2fs and e2fsck, in a folder of root's only; said in
-#      fs-resize.log
+#      fs-resize.log; the file in one write, as the seal takes one of few runs of blocks
 #   2  no secret there, the drive taken as before: a new one; 3 allowed at the computer: a new one
 #   4  a start that cannot be proven, and 5 one without a list (no /dev/.hades_drive_how): the secret there written over,
 #      no new one
@@ -95,7 +95,7 @@ cp() { ! cut_here || { head -c 2048 "$1" > "$2"; gone; }; command cp "$@"; }
 mkdir() { ! cut_here || gone; command mkdir "$@"; }
 mv() { ! cut_here || gone; command mv "$@"; }
 rm() { ! cut_here || gone; command rm "$@"; }
-dd() { ! cut_here || gone; command dd "$@"; }
+dd() { ! cut_here || gone; echo "$*" >> $TC/dd.log; command dd "$@"; }
 md5sum() { ! cut_here || gone; command md5sum "$@"; }
 reboot() { exit 0; }
 date() { echo 2026-12-15T00:00:00+00:00; }
@@ -167,6 +167,8 @@ checks() { # <fs-resize> <hades-first-setup>
   x=$TC/newfs/.hades-secureboot
   check "1 the file the kernel was asked to write in: 69632 zeros, its folder and it root's only" "69632 zeros 700 600" \
     "$(stat -c %s "$x/drive" 2>/dev/null) $([ -z "$(tr -d '\000' < "$x/drive" 2>/dev/null)" ] && echo zeros) $(stat -c '%a' "$x" "$x/drive" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+  check "1 written at once, so that its blocks are one run" "bs=69632 count=1 conv=fsync" \
+    "$(sed -n 's/^.* of=[^ ]*hades-drive-mnt[^ ]* //p' "$TC/dd.log")"
   check "1 said, the file system left unmounted" "1 1 0" \
     "$(says "the secret of the drive is written over with zeros") $(says "the drive has a new secret in the new file system, and its entry in the list of this computer (PARTUUID 1a2b3c4d-0002-4000-8000-00000000aa02)") $([ -L "$TC/run/hades-drive-mnt" ] && echo 1 || echo 0)"
 
@@ -278,9 +280,10 @@ F5|s/^          if ( umask 077 \&\& mkdir -p \$DRIVE_MNT/          if ( mkdir -p
 F6|s/^      proven | chosen | confirmed)$/      proven | confirmed)/
 F7|s/^  DRIVE_HOW=\$(cat \/dev\/.hades_drive_how 2>\/dev\/null)$/  DRIVE_HOW=proven/
 F8|s/^      dd if=\/dev\/zero of=\$DRIVE_SLOT bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null$/      dd if=\/dev\/zero of=$DRIVE_SLOT bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null/
-F9|s/^               dd if=\/dev\/zero of=\$DRIVE_NEW bs=4096 count=17 conv=fsync 2>\/dev\/null ) \&\& sync; then$/               dd if=\/dev\/zero of=$DRIVE_NEW bs=4096 count=1 conv=fsync 2>\/dev\/null ) \&\& sync; then/
+F9|s/^               dd if=\/dev\/zero of=\$DRIVE_NEW bs=69632 count=1 conv=fsync 2>\/dev\/null ) \&\& sync; then$/               dd if=\/dev\/zero of=$DRIVE_NEW bs=4096 count=1 conv=fsync 2>\/dev\/null ) \&\& sync; then/
 F10|/hades-first-setup take$/d
 F11|/hades-first-setup put \$PART$/d
+F12|s/of=\$DRIVE_NEW bs=69632 count=1 /of=$DRIVE_NEW bs=4096 count=17 /
 S1|s/^      wipe \$SLOT$/      :/
 S2|s/ \&\& \[ ! -L \$SLOT \]//
 S3|s/ \&\& \[ ! -L \/storage\/.hades-setup \]//
