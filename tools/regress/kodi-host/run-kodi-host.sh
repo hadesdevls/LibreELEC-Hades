@@ -2107,7 +2107,7 @@ check_built() {
   elif [ "$t" = replacement ]; then
     v=$(rg_exact_checks "$L" 65 0 "REPLACEMENT PASSED (0 failed)")
   elif [ "$t" = install ]; then
-    v=$(rg_exact_checks "$L" 60 0 "INSTALL PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 65 0 "INSTALL PASSED (0 failed)")
   elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
     v=$(bitmap_result "$L" 0 reference "$t")
   elif [[ $t = crop_src || $t = crop_gl ]]; then
@@ -2307,7 +2307,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 65 "$want" "REPLACEMENT FAILED ($want failed)" \
               "$H/addoncache/replacement.tsv" "$name")
       elif [ "$t" = install ]; then
-        v=$(rg_exact_checks "$D/run.log" 60 "$want" "INSTALL FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 65 "$want" "INSTALL FAILED ($want failed)" \
               "$H/addoncache/install.tsv" "$name")
       elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
         v=$(bitmap_result "$D/run.log" "$want" "$name" "$t")

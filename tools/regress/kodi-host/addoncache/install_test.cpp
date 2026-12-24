@@ -806,12 +806,50 @@ void shapes()
   {
     World w;
     Prepare(w);
-    w.Offered(THIRD, {"plugin.optional", 1, {{"module.off", 1, true}, {"module.new", 1, true}}});
+    Put(w.root + "/home/addons/module.never", {"module.never", 1, {}});
+    std::ofstream(w.root + "/profile0/addons", std::ios::app) << "module.never 0 0 " << OFFICIAL << '\n';
+    w.Offered(THIRD, {"plugin.optional", 1,
+                      {{"module.never", 1, true}, {"module.off2", 1, true}, {"module.new", 1, true}}});
     w.Start();
     auto job = w.Job("plugin.optional", THIRD);
     check("an optional one is enabled if it is there, and not brought if not, as always",
-          job.DoWork() && !w.manager->IsAddonDisabled("module.off") &&
+          job.DoWork() && !w.manager->IsAddonDisabled("module.never") &&
+              !w.manager->IsAddonDisabled("module.off2") &&
               !w.manager->m_installedAddons.contains("module.new"));
+  }
+  {
+    // (3.0) what a person has turned off: module.off, and module.old, which is too old too
+    World w;
+    Prepare(w);
+    w.Offered(THIRD, {"plugin.optional", 1, {{"module.off", 1, true}, {"module.old", 2, true}}});
+    w.Start();
+    auto job = w.Job("plugin.optional", THIRD);
+    const bool done = job.DoWork();
+    check("an optional one that somebody has turned off doesn't stop it", done && job.error.empty(),
+          job.error);
+    check("it stays off, and what it needs is left as it was",
+          w.manager->GetDisabledReason("module.off") == AddonDisabledReason::USER &&
+              w.manager->GetDisabledReason("module.off2") == AddonDisabledReason::INCOMPATIBLE,
+          w.Memory());
+    check("nor is it updated",
+          w.manager->GetDisabledReason("module.old") == AddonDisabledReason::USER &&
+              w.manager->m_installedAddons.at("module.old")->m.version == 1,
+          w.Memory());
+    w.Start();
+    check("and it is off at the next start",
+          w.manager->GetDisabledReason("module.off") == AddonDisabledReason::USER &&
+              w.manager->m_installedAddons.contains("plugin.optional"),
+          w.Memory());
+  }
+  {
+    World w;
+    Prepare(w);
+    w.Offered(THIRD, {"plugin.both", 1, {{"module.off", 1, true}, {"module.uses", 1}}});
+    w.Offered(THIRD, {"module.uses", 1, {{"module.off", 1}}});
+    w.Start();
+    auto job = w.Job("plugin.both", THIRD);
+    check("one that another add-on of the same installation can't do without is turned on for it",
+          job.DoWork() && !w.manager->IsAddonDisabled("module.off"), job.error);
   }
 }
 
