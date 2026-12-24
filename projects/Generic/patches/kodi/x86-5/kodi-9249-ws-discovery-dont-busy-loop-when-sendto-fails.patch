@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Keith Herrington <keith@kodi.tv>
+Date: Sun, 29 Nov 2026 10:09:30 -0800
+Subject: [PATCH] [posix] WS-Discovery: don't busy-loop when sendto fails
+
+DispatchCommand retried sendto without delay for as long as it returned
+-1. A persistent error, such as EHOSTUNREACH on iOS while local network
+access has not been granted, made the listener thread spin at 100% CPU.
+Wait a second before retrying anything other than EINTR.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+(cherry picked from commit d19441a5ace357690f86650c7e94e9d592ed05e6)
+---
+ xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp b/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp
+index 642b3ed8d2cf02d8403e4bbe125767aa412c6417..b143341674f735703a9bb59c1be89b652e23431a 100644
+--- a/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cerrno>
+ #include <chrono>
+ #include <mutex>
+ #include <stdio.h>
+@@ -345,6 +346,9 @@ bool CWSDiscoveryListenerUDP::DispatchCommand()
+     {
+       ret = sendto(fd, sendCommand.commandMsg.c_str(), sendCommand.commandMsg.size(), 0,
+                    (struct sockaddr*)&sendCommand.address, sizeof(sendCommand.address));
++      // Persistent failure, e.g. no local network access yet
++      if (ret == -1 && errno != EINTR)
++        CThread::Sleep(std::chrono::seconds(1));
+     } while (ret == -1 && !m_bStop);
+     std::chrono::seconds sec(1);
+     CThread::Sleep(sec);
