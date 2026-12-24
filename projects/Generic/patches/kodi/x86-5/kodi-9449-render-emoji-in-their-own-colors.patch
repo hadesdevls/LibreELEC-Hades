@@ -1,0 +1,1093 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ksooo <kai.sommerfeld@gmx.com>
+Date: Wed, 21 Oct 2026 12:11:25 +0200
+Subject: [PATCH] [guilib] Render emoji in their own colors
+
+Glyph atlases become RGBA so that the color glyphs of the emoji font
+keep their colors. Other glyphs are stored white and get the vertex
+color as before. Shadows use a white silhouette of color glyphs, border
+fonts one grown by the border width, and the shadow pass gets its own
+vertex cache entries.
+
+The subtitle overlay renderers use the font shader with alpha-only
+textures, so GUI fonts get separate RGBA font shader methods.
+
+(cherry picked from commit 981b5cbe516ee1e83bc5c582484dd548469eabeb)
+
+Hades: over the fallback faces of Hades: which glyphs are emoji is asked
+of the face that a glyph index names, and a font with borders never
+keeps an emoji in its own colors, not even when it only measures a text.
+The set-up of the shader and texture of each batch at LastEnd() (Hades)
+uses the RGBA shaders too.
+---
+ .../shaders/GL/1.2/gl_shader_frag_fonts.glsl  |   6 +-
+ .../shaders/GL/1.5/gl_shader_frag_fonts.glsl  |   6 +-
+ .../shaders/GLES/2.0/gles_shader_fonts.frag   |   4 +
+ xbmc/guilib/D3DResource.h                     |   2 +
+ xbmc/guilib/GUIFont.cpp                       |   7 +-
+ xbmc/guilib/GUIFontCache.cpp                  |  12 +-
+ xbmc/guilib/GUIFontCache.h                    |   6 +
+ xbmc/guilib/GUIFontTTF.cpp                    | 138 ++++++++++++++----
+ xbmc/guilib/GUIFontTTF.h                      |  19 ++-
+ xbmc/guilib/GUIFontTTFDX.cpp                  |  32 ++--
+ xbmc/guilib/GUIFontTTFDX.h                    |   3 +-
+ xbmc/guilib/GUIFontTTFGL.cpp                  |  35 ++---
+ xbmc/guilib/GUIFontTTFGL.h                    |   3 +-
+ xbmc/guilib/GUIFontTTFGLES.cpp                |  33 +++--
+ xbmc/guilib/GUIFontTTFGLES.h                  |   3 +-
+ xbmc/guilib/GUIShaderDX.cpp                   |  11 +-
+ xbmc/rendering/gl/RenderSystemGL.cpp          |  31 ++++
+ xbmc/rendering/gl/RenderSystemGL.h            |   4 +
+ xbmc/rendering/gles/RenderSystemGLES.cpp      |  30 ++++
+ xbmc/rendering/gles/RenderSystemGLES.h        |   4 +
+ 20 files changed, 289 insertions(+), 100 deletions(-)
+
+diff --git a/system/shaders/GL/1.2/gl_shader_frag_fonts.glsl b/system/shaders/GL/1.2/gl_shader_frag_fonts.glsl
+index 451a95fdd477618cfc378c73a0e2f71a591ed349..8026fc648aaf51d69074725e5c78ef2ae5d6aeec 100644
+--- a/system/shaders/GL/1.2/gl_shader_frag_fonts.glsl
++++ b/system/shaders/GL/1.2/gl_shader_frag_fonts.glsl
+@@ -12,9 +12,13 @@ uniform sampler2D m_samp0;
+ varying vec2 m_cord0;
+ varying vec4 m_colour;
+ 
+-// SM_FONTS shader
++// SM_FONTS and SM_FONTS_RGBA shader
+ void main()
+ {
++#if defined(KODI_FONTS_RGBA)
++  gl_FragColor = m_colour * texture2D(m_samp0, m_cord0);
++#else
+   gl_FragColor = m_colour;
+   gl_FragColor.a *= texture2D(m_samp0, m_cord0).r;
++#endif
+ }
+diff --git a/system/shaders/GL/1.5/gl_shader_frag_fonts.glsl b/system/shaders/GL/1.5/gl_shader_frag_fonts.glsl
+index 99bdd6e6e7b9b3a168c244e1a0e268edb7a467b7..88557d7af9408065da83a464e609a84b60127c2f 100644
+--- a/system/shaders/GL/1.5/gl_shader_frag_fonts.glsl
++++ b/system/shaders/GL/1.5/gl_shader_frag_fonts.glsl
+@@ -13,11 +13,15 @@ in vec2 m_cord0;
+ in vec4 m_colour;
+ out vec4 fragColor;
+ 
+-// SM_FONTS shader
++// SM_FONTS and SM_FONTS_RGBA shader
+ void main()
+ {
++#if defined(KODI_FONTS_RGBA)
++  fragColor = m_colour * texture(m_samp0, m_cord0);
++#else
+   fragColor = m_colour;
+   fragColor.a *= texture(m_samp0, m_cord0).r;
++#endif
+ #if defined(KODI_LIMITED_RANGE)
+   fragColor.rgb *= (235.0-16.0) / 255.0;
+   fragColor.rgb += 16.0 / 255.0;
+diff --git a/system/shaders/GLES/2.0/gles_shader_fonts.frag b/system/shaders/GLES/2.0/gles_shader_fonts.frag
+index e8bbf9a670cb4824210cc8a689aa0f7b8d353ea8..46b1b357863c971352c0e471c58e91ca31b2a4ac 100644
+--- a/system/shaders/GLES/2.0/gles_shader_fonts.frag
++++ b/system/shaders/GLES/2.0/gles_shader_fonts.frag
+@@ -28,10 +28,14 @@ uniform float m_sdrPeak;
+ 
+ void main ()
+ {
++#if defined(KODI_FONTS_RGBA)
++  vec4 rgb = m_colour * texture2D(m_samp0, m_cord0.xy);
++#else
+   vec4 rgb;
+ 
+   rgb.rgb = m_colour.rgb;
+   rgb.a = m_colour.a * texture2D(m_samp0, m_cord0.xy).a;
++#endif
+ 
+ #if defined(KODI_LIMITED_RANGE)
+   rgb.rgb *= KODI_LIMITED_SCALE;
+diff --git a/xbmc/guilib/D3DResource.h b/xbmc/guilib/D3DResource.h
+index 712fbaaf92fe545b7772809c1ec48eb5ee4d6826..781029256ea41f99805470cc2fc7ff49060e699f 100644
+--- a/xbmc/guilib/D3DResource.h
++++ b/xbmc/guilib/D3DResource.h
+@@ -36,6 +36,8 @@ typedef enum SHADER_METHOD
+   SHADER_METHOD_RENDER_STEREO_INTERLACED_RIGHT,
+   SHADER_METHOD_RENDER_STEREO_CHECKERBOARD_LEFT,
+   SHADER_METHOD_RENDER_STEREO_CHECKERBOARD_RIGHT,
++  SHADER_METHOD_RENDER_FONT_RGBA,
++  SHADER_METHOD_RENDER_FONT_RGBA_SHADER_CLIP,
+   SHADER_METHOD_RENDER_COUNT
+ } _SHADER_METHOD;
+ 
+diff --git a/xbmc/guilib/GUIFont.cpp b/xbmc/guilib/GUIFont.cpp
+index 0253b0d5a4673370ace9c6829a311a6644885809..5e0aad00b1c0f84fc70421caa26a1e7add464f5b 100644
+--- a/xbmc/guilib/GUIFont.cpp
++++ b/xbmc/guilib/GUIFont.cpp
+@@ -121,7 +121,7 @@ void CGUIFont::DrawTextInternal(float x,
+     for (const auto& renderColor : renderColors)
+       shadowColors.emplace_back((renderColor & 0xff000000) != 0 ? shadowColor : 0);
+     m_font->DrawTextInternal(context, x + 1, y + 1, shadowColors, text, alignment, maxPixelWidth,
+-                             false, isVScrolling);
++                             false, isVScrolling, 0.0f, 0.0f, true);
+   }
+   m_font->DrawTextInternal(context, x, y, renderColors, text, alignment, maxPixelWidth, false,
+                            isVScrolling);
+@@ -237,9 +237,10 @@ void CGUIFont::DrawScrollingText(float x,
+     for (float dx = -offset; dx < maxWidth; dx += scrollInfo.m_totalWidth)
+     {
+       m_font->DrawTextInternal(context, x + 1, y + 1, shadowColors, text, alignment, textPixelWidth,
+-                               scroll, false, dx);
++                               scroll, false, dx, 0.0f, true);
+       m_font->DrawTextInternal(context, x + scrollInfo.m_textWidth + 1, y + 1, shadowColors,
+-                               scrollInfo.m_suffix, alignment, suffixPixelWidth, scroll, false, dx);
++                               scrollInfo.m_suffix, alignment, suffixPixelWidth, scroll, false, dx,
++                               0.0f, true);
+     }
+   }
+   for (float dx = -offset; dx < maxWidth; dx += scrollInfo.m_totalWidth)
+diff --git a/xbmc/guilib/GUIFontCache.cpp b/xbmc/guilib/GUIFontCache.cpp
+index eaf731edfb105def91b099f5084b4a7d826a5b5f..d2a65391550b0afdb6ff2b62851f43ee68684718 100644
+--- a/xbmc/guilib/GUIFontCache.cpp
++++ b/xbmc/guilib/GUIFontCache.cpp
+@@ -92,6 +92,7 @@ public:
+                 uint32_t alignment,
+                 float maxPixelWidth,
+                 bool scrolling,
++                bool shadow,
+                 std::chrono::steady_clock::time_point now,
+                 bool& dirtyCache);
+   void Flush();
+@@ -115,6 +116,7 @@ void CGUIFontCacheEntry<Position, Value>::Assign(const CGUIFontCacheKey<Position
+   m_key.m_alignment = key.m_alignment;
+   m_key.m_maxPixelWidth = key.m_maxPixelWidth;
+   m_key.m_scrolling = key.m_scrolling;
++  m_key.m_shadow = key.m_shadow;
+   m_matrix = key.m_matrix;
+   m_key.m_scaleX = key.m_scaleX;
+   m_key.m_scaleY = key.m_scaleY;
+@@ -139,14 +141,15 @@ Value& CGUIFontCache<Position, Value>::Lookup(const CGraphicContext& context,
+                                               uint32_t alignment,
+                                               float maxPixelWidth,
+                                               bool scrolling,
++                                              bool shadow,
+                                               std::chrono::steady_clock::time_point now,
+                                               bool& dirtyCache)
+ {
+   if (!m_impl)
+     m_impl = std::make_unique<CGUIFontCacheImpl<Position, Value>>(this);
+ 
+-  return m_impl->Lookup(context, pos, colors, text, alignment, maxPixelWidth, scrolling, now,
+-                        dirtyCache);
++  return m_impl->Lookup(context, pos, colors, text, alignment, maxPixelWidth, scrolling, shadow,
++                        now, dirtyCache);
+ }
+ 
+ template<class Position, class Value>
+@@ -157,11 +160,12 @@ Value& CGUIFontCacheImpl<Position, Value>::Lookup(const CGraphicContext& context
+                                                   uint32_t alignment,
+                                                   float maxPixelWidth,
+                                                   bool scrolling,
++                                                  bool shadow,
+                                                   std::chrono::steady_clock::time_point now,
+                                                   bool& dirtyCache)
+ {
+   const CGUIFontCacheKey<Position> key(pos, colors, text, alignment, maxPixelWidth, scrolling,
+-                                       context.GetGUIMatrix(), context.GetGUIScaleX(),
++                                       shadow, context.GetGUIMatrix(), context.GetGUIScaleX(),
+                                        context.GetGUIScaleY());
+ 
+   auto i = m_list.FindKey(key);
+@@ -233,6 +237,7 @@ template CGUIFontCacheStaticValue& CGUIFontCache<
+                                       uint32_t,
+                                       float,
+                                       bool,
++                                      bool,
+                                       std::chrono::steady_clock::time_point,
+                                       bool&);
+ template void CGUIFontCache<CGUIFontCacheStaticPosition, CGUIFontCacheStaticValue>::Flush();
+@@ -251,6 +256,7 @@ template CGUIFontCacheDynamicValue& CGUIFontCache<
+                                        uint32_t,
+                                        float,
+                                        bool,
++                                       bool,
+                                        std::chrono::steady_clock::time_point,
+                                        bool&);
+ template void CGUIFontCache<CGUIFontCacheDynamicPosition, CGUIFontCacheDynamicValue>::Flush();
+diff --git a/xbmc/guilib/GUIFontCache.h b/xbmc/guilib/GUIFontCache.h
+index af8eeb2f24e22a4e1120ea16134660d6b07d5e36..b5f69bb94917c39b75f415794d0559aad15b4e3e 100644
+--- a/xbmc/guilib/GUIFontCache.h
++++ b/xbmc/guilib/GUIFontCache.h
+@@ -46,6 +46,7 @@ struct CGUIFontCacheKey
+   uint32_t m_alignment;
+   float m_maxPixelWidth;
+   bool m_scrolling;
++  bool m_shadow;
+   const TransformMatrix& m_matrix;
+   float m_scaleX;
+   float m_scaleY;
+@@ -56,6 +57,7 @@ struct CGUIFontCacheKey
+                    uint32_t alignment,
+                    float maxPixelWidth,
+                    bool scrolling,
++                   bool shadow,
+                    const TransformMatrix& matrix,
+                    float scaleX,
+                    float scaleY)
+@@ -65,6 +67,7 @@ struct CGUIFontCacheKey
+       m_alignment(alignment),
+       m_maxPixelWidth(maxPixelWidth),
+       m_scrolling(scrolling),
++      m_shadow(shadow),
+       m_matrix(matrix),
+       m_scaleX(scaleX),
+       m_scaleY(scaleY)
+@@ -96,6 +99,7 @@ struct CGUIFontCacheEntry
+             key.m_alignment,
+             key.m_maxPixelWidth,
+             key.m_scrolling,
++            key.m_shadow,
+             m_matrix,
+             key.m_scaleX,
+             key.m_scaleY),
+@@ -134,6 +138,7 @@ struct CGUIFontCacheKeysMatch
+            std::ranges::equal(a.m_colors, b.m_colors) &&
+            a.m_alignment == b.m_alignment &&
+            a.m_scrolling == b.m_scrolling &&
++           a.m_shadow == b.m_shadow &&
+            a.m_maxPixelWidth == b.m_maxPixelWidth &&
+            Match(a.m_pos, a.m_matrix, b.m_pos, b.m_matrix, a.m_scrolling) &&
+            a.m_scaleX == b.m_scaleX &&
+@@ -165,6 +170,7 @@ public:
+                 uint32_t alignment,
+                 float maxPixelWidth,
+                 bool scrolling,
++                bool shadow,
+                 std::chrono::steady_clock::time_point now,
+                 bool& dirtyCache);
+   void Flush();
+diff --git a/xbmc/guilib/GUIFontTTF.cpp b/xbmc/guilib/GUIFontTTF.cpp
+index 935bd241f9ffde6871be656c5a7c32de72b480d2..b8f59730d64b9b8d76cc4467fa267bff8c048c48 100644
+--- a/xbmc/guilib/GUIFontTTF.cpp
++++ b/xbmc/guilib/GUIFontTTF.cpp
+@@ -69,6 +69,9 @@ constexpr int GLYPH_STRENGTH_BOLD = 24;
+ constexpr int GLYPH_STRENGTH_LIGHT = -48;
+ constexpr int TAB_SPACE_LENGTH = 4;
+ constexpr const char* EMOJI_FONT = "special://xbmc/media/Fonts/fallback/TwemojiMozilla.ttf";
++// set in Character::m_glyphAndStyle for glyphs cached in their own colors: the bit between the style (16 to 18) and the
++// number of the face of the glyph (from FALLBACK_FACE_SHIFT)
++constexpr character_t COLOR_GLYPH = 1 << 19;
+ 
+ // Code points displayed as emoji by default (Emoji_Presentation in Unicode 18.0 emoji-data.txt)
+ // clang-format off
+@@ -135,19 +138,67 @@ bool ShownAsEmoji(std::span<const character_t> text)
+          (next != TEXT_SELECTOR && IsEmojiByItself(codepoint));
+ }
+ 
+-// Reduces a BGRA bitmap in place to its alpha channel, packed without row padding
+-void ConvertToAlpha(FT_Bitmap& bitmap)
++// Converts a gray or premultiplied BGRA glyph bitmap to straight RGBA. Without color, pixels are
++// white with the coverage as alpha, so that the vertex color determines the color.
++std::vector<uint8_t> ToRGBA(const FT_Bitmap& bitmap, bool color)
+ {
+-  unsigned char* target = bitmap.buffer;
++  std::vector<uint8_t> rgba(static_cast<size_t>(bitmap.width) * bitmap.rows * 4, 255);
++  uint8_t* target = rgba.data();
+   for (unsigned int y = 0; y < bitmap.rows; ++y)
+   {
+-    const unsigned char* source = bitmap.buffer + y * bitmap.pitch;
+-    for (unsigned int x = 0; x < bitmap.width; ++x)
+-      *target++ = source[4 * x + 3];
++    const uint8_t* source = bitmap.buffer + y * bitmap.pitch;
++    for (unsigned int x = 0; x < bitmap.width; ++x, target += 4)
++    {
++      if (bitmap.pixel_mode != FT_PIXEL_MODE_BGRA)
++      {
++        target[3] = source[x];
++        continue;
++      }
++
++      const uint8_t* pixel = source + 4 * x;
++      const uint8_t alpha = pixel[3];
++      if (color && alpha)
++      {
++        target[0] = static_cast<uint8_t>(pixel[2] * 255 / alpha);
++        target[1] = static_cast<uint8_t>(pixel[1] * 255 / alpha);
++        target[2] = static_cast<uint8_t>(pixel[0] * 255 / alpha);
++      }
++      target[3] = alpha;
++    }
++  }
++  return rgba;
++}
++
++// Grows white RGBA coverage by radius pixels on every side, to border glyphs without outlines
++std::vector<uint8_t> GrowSilhouette(const std::vector<uint8_t>& rgba,
++                                    int width,
++                                    int height,
++                                    int radius)
++{
++  const int grownWidth = width + 2 * radius;
++  const int grownHeight = height + 2 * radius;
++  std::vector<uint8_t> grown(static_cast<size_t>(grownWidth) * grownHeight * 4, 255);
++  for (int y = 0; y < grownHeight; ++y)
++  {
++    for (int x = 0; x < grownWidth; ++x)
++    {
++      uint8_t alpha = 0;
++      for (int dy = -radius; dy <= radius; ++dy)
++      {
++        for (int dx = -radius; dx <= radius; ++dx)
++        {
++          const int sourceX = x - radius + dx;
++          const int sourceY = y - radius + dy;
++          if (dx * dx + dy * dy > radius * radius || sourceX < 0 || sourceY < 0 ||
++              sourceX >= width || sourceY >= height)
++            continue;
++          alpha = std::max(alpha, rgba[(static_cast<size_t>(sourceY) * width + sourceX) * 4 + 3]);
++        }
++      }
++      grown[(static_cast<size_t>(y) * grownWidth + x) * 4 + 3] = alpha;
++    }
+   }
+-  bitmap.pitch = static_cast<int>(bitmap.width);
+-  bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+-  bitmap.num_grays = 256;
++  return grown;
+ }
+ 
+ // \brief Check for conflicting alignments
+@@ -587,6 +638,7 @@ bool CGUIFontTTF::Load(const std::string& strFilename,
+     m_stroker = g_freeTypeLibrary.GetStroker();
+     if (m_stroker)
+       FT_Stroker_Set(m_stroker, strength, FT_STROKER_LINECAP_ROUND, FT_STROKER_LINEJOIN_ROUND, 0);
++    m_borderRadius = static_cast<int>((strength + 32) / 64);
+   }
+ 
+   // scale to pixel sizing, rounding so that maximal extent is obtained
+@@ -651,7 +703,8 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+                                    bool hScrolling,
+                                    bool vScrolling,
+                                    float dx,
+-                                   float dy)
++                                   float dy,
++                                   bool shadow)
+ {
+   if (text.empty())
+   {
+@@ -682,14 +735,14 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+   CVertexBuffer& vertexBuffer =
+       hardwareClipping
+           ? m_dynamicCache.Lookup(context, dynamicPos, colors, text, alignment, maxPixelWidth,
+-                                  hScrolling, std::chrono::steady_clock::now(), dirtyCache)
++                                  hScrolling, shadow, std::chrono::steady_clock::now(), dirtyCache)
+           : unusedVertexBuffer;
+   std::shared_ptr<std::vector<SVertex>> tempVertices = std::make_shared<std::vector<SVertex>>();
+   std::shared_ptr<std::vector<SVertex>>& vertices =
+       hardwareClipping ? tempVertices
+                        : static_cast<std::shared_ptr<std::vector<SVertex>>&>(m_staticCache.Lookup(
+                              context, staticPos, colors, text, alignment, maxPixelWidth, hScrolling,
+-                             std::chrono::steady_clock::now(), dirtyCache));
++                             shadow, std::chrono::steady_clock::now(), dirtyCache));
+ 
+   // reserves vertex vector capacity, only the ones that are going to be used
+   if (hardwareClipping)
+@@ -763,7 +816,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+       for (auto itRGlyph = glyphs.crbegin(); itRGlyph != glyphs.crend(); ++itRGlyph)
+       {
+         const character_t ch = text[itRGlyph->m_glyphInfo.cluster];
+-        Character* c = GetCharacter(ch, itRGlyph->m_glyphInfo.codepoint);
++        Character* c = GetCharacter(ch, itRGlyph->m_glyphInfo.codepoint, shadow);
+         if (!c)
+           continue;
+ 
+@@ -791,7 +844,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+       for (const Glyph& glyph : glyphs)
+       {
+         const character_t ch = text[glyph.m_glyphInfo.cluster];
+-        Character* c = GetCharacter(ch, glyph.m_glyphInfo.codepoint);
++        Character* c = GetCharacter(ch, glyph.m_glyphInfo.codepoint, shadow);
+         if (!c)
+           continue;
+ 
+@@ -827,7 +880,8 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+       float linePixels = 0;
+       for (const auto& glyph : glyphs)
+       {
+-        Character* ch = GetCharacter(text[glyph.m_glyphInfo.cluster], glyph.m_glyphInfo.codepoint);
++        Character* ch =
++            GetCharacter(text[glyph.m_glyphInfo.cluster], glyph.m_glyphInfo.codepoint, shadow);
+         if (ch)
+         {
+           if ((text[glyph.m_glyphInfo.cluster] & 0xffffffff) == L' ')
+@@ -856,7 +910,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+     for (auto itGlyph = glyphBegin; itGlyph != glyphs.cend(); ++itGlyph)
+     {
+       Character* ch =
+-          GetCharacter(text[itGlyph->m_glyphInfo.cluster], itGlyph->m_glyphInfo.codepoint);
++          GetCharacter(text[itGlyph->m_glyphInfo.cluster], itGlyph->m_glyphInfo.codepoint, shadow);
+       if (!ch)
+       {
+         Character null = {};
+@@ -966,7 +1020,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+     {
+       CVertexBuffer& vertexBuffer =
+           m_dynamicCache.Lookup(context, dynamicPos, colors, text, rawAlignment, maxPixelWidth,
+-                                hScrolling, std::chrono::steady_clock::now(), dirtyCache);
++                                hScrolling, shadow, std::chrono::steady_clock::now(), dirtyCache);
+       CVertexBuffer newVertexBuffer = CreateVertexBuffer(*tempVertices);
+       vertexBuffer = newVertexBuffer;
+       m_vertexTrans.emplace_back(x, y, 0.0f, &vertexBuffer, context.GetClipRegion(), dx, dy);
+@@ -974,7 +1028,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+     else
+     {
+       m_staticCache.Lookup(context, staticPos, colors, text, rawAlignment, maxPixelWidth,
+-                           hScrolling, std::chrono::steady_clock::now(), dirtyCache) =
++                           hScrolling, shadow, std::chrono::steady_clock::now(), dirtyCache) =
+           *static_cast<CGUIFontCacheStaticValue*>(&tempVertices);
+       /* Append the new vertices to the set collected since the first Begin() call */
+       m_vertex.insert(m_vertex.end(), tempVertices->begin(), tempVertices->end());
+@@ -1315,7 +1369,9 @@ CGUIFontTTF::FallbackFace* CGUIFontTTF::GetFallbackFace(unsigned int face)
+   return fallback.m_face ? &fallback : nullptr;
+ }
+ 
+-CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr, FT_UInt glyphIndex)
++CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr,
++                                                  FT_UInt glyphIndex,
++                                                  bool shadow /* = false */)
+ {
+   const char32_t letter = static_cast<char32_t>(chr & 0xffffffff);
+ 
+@@ -1335,8 +1391,11 @@ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr, FT_UInt glyph
+     if (fallback)
+       glyphIndex = (face << FALLBACK_FACE_SHIFT) | FT_Get_Char_Index(fallback->m_face, letter);
+   }
+-  // (an emoji is a picture: it has no styles)
+-  if (IsEmojiGlyph(glyphIndex))
++  // (an emoji is a picture: it has no styles, and it is in its own colors but for shadows and borders, which are drawn in
++  // a single one)
++  const bool emoji = IsEmojiGlyph(glyphIndex);
++  const bool color = emoji && !shadow && !m_stroker;
++  if (emoji)
+     style = 0;
+ 
+   // quick access to the most frequently used glyphs
+@@ -1349,7 +1408,7 @@ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr, FT_UInt glyph
+   }
+ 
+   // letters are stored based on style and glyph
+-  character_t ch = (style << 16) | glyphIndex;
++  character_t ch = (color ? COLOR_GLYPH : 0) | (style << 16) | glyphIndex;
+ 
+   // perform binary search on sorted array by m_glyphAndStyle and
+   // if not found obtains position to insert the new m_char to keep sorted
+@@ -1384,7 +1443,7 @@ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr, FT_UInt glyph
+     End();
+ 
+   m_char.emplace(m_char.begin() + low);
+-  if (!CacheCharacter(glyphIndex, style, m_char.data() + low))
++  if (!CacheCharacter(glyphIndex, style, color, m_char.data() + low))
+   { // unable to cache character - try clearing them all out and starting over
+     CLog::LogF(LOGDEBUG, "Unable to cache character. Clearing character cache of {} characters",
+                m_char.size());
+@@ -1392,7 +1451,7 @@ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr, FT_UInt glyph
+     low = 0;
+     startIndex = 0;
+     m_char.emplace(m_char.begin());
+-    if (!CacheCharacter(glyphIndex, style, m_char.data()))
++    if (!CacheCharacter(glyphIndex, style, color, m_char.data()))
+     {
+       CLog::LogF(LOGERROR, "Unable to cache character (out of memory?)");
+       if (nestedBeginCount)
+@@ -1422,7 +1481,7 @@ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr, FT_UInt glyph
+   return m_char.data() + low;
+ }
+ 
+-bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, Character* ch)
++bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, bool color, Character* ch)
+ {
+   // (the face of the glyph: the font's own, or a fallback face, by the number above FALLBACK_FACE_SHIFT)
+   const FallbackFace* fallback = GetFallbackFace(glyphIndex >> FALLBACK_FACE_SHIFT);
+@@ -1475,11 +1534,20 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, Character*
+   }
+ 
+   FT_BitmapGlyph bitGlyph = (FT_BitmapGlyph)glyph;
+-  if (bitGlyph->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA)
+-    ConvertToAlpha(bitGlyph->bitmap);
+   FT_Bitmap bitmap = bitGlyph->bitmap;
+   bool isEmptyGlyph = (bitmap.width == 0 || bitmap.rows == 0);
+ 
++  std::vector<uint8_t> pixels = ToRGBA(bitmap, color);
++  if (emoji && m_stroker && !isEmptyGlyph)
++  {
++    pixels = GrowSilhouette(pixels, static_cast<int>(bitmap.width), static_cast<int>(bitmap.rows),
++                            m_borderRadius);
++    bitmap.width += 2 * m_borderRadius;
++    bitmap.rows += 2 * m_borderRadius;
++    bitGlyph->left -= m_borderRadius;
++    bitGlyph->top += m_borderRadius;
++  }
++
+   if (!isEmptyGlyph)
+   {
+     if (bitGlyph->left < 0)
+@@ -1548,7 +1616,7 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, Character*
+   }
+ 
+   // set the character in our table
+-  ch->m_glyphAndStyle = (style << 16) | glyphIndex;
++  ch->m_glyphAndStyle = (color ? COLOR_GLYPH : 0) | (style << 16) | glyphIndex;
+   ch->m_glyphIndex = glyphIndex;
+   ch->m_offsetX = static_cast<short>(bitGlyph->left);
+   ch->m_offsetY = static_cast<short>(m_cellBaseLine - bitGlyph->top);
+@@ -1569,7 +1637,7 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, Character*
+     unsigned int y2 = std::min(y1 + bitmap.rows, m_textureHeight);
+     m_maxFontHeight = std::max(m_maxFontHeight, y2);
+     m_glyphsBottom = std::max(m_glyphsBottom, static_cast<int>(y2));
+-    CopyCharToTexture(bitGlyph, x1, y1, x2, y2);
++    CopyCharToTexture(pixels.data(), bitmap.width * 4, x1, y1, x2, y2);
+ 
+     m_posX += SPACING_BETWEEN_CHARACTERS_IN_TEXTURE +
+               static_cast<unsigned short>(ch->m_right - ch->m_left);
+@@ -1581,6 +1649,15 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, Character*
+   return true;
+ }
+ 
++void CGUIFontTTF::ClearTexturePixels(uint8_t* pixels, size_t size)
++{
++  for (size_t i = 0; i + 3 < size; i += 4)
++  {
++    pixels[i] = pixels[i + 1] = pixels[i + 2] = 255;
++    pixels[i + 3] = 0;
++  }
++}
++
+ void CGUIFontTTF::RenderCharacter(CGraphicContext& context,
+                                   float posX,
+                                   float posY,
+@@ -1614,6 +1691,9 @@ void CGUIFontTTF::RenderCharacter(CGraphicContext& context,
+ 
+   vertices.resize(vertices.size() + VERTEX_PER_GLYPH);
+   SVertex* v = &vertices[vertices.size() - VERTEX_PER_GLYPH];
++  // keep the own colors of color glyphs, only apply the alpha
++  if (ch->m_glyphAndStyle & COLOR_GLYPH)
++    color |= 0x00ffffff;
+   m_color = color;
+ 
+ #if !defined(HAS_DX)
+diff --git a/xbmc/guilib/GUIFontTTF.h b/xbmc/guilib/GUIFontTTF.h
+index be747cf77426b3e822c782bdd2bdc37bde45f3c2..8158107fd35b16b22ddfd5d54e39d60af75df1f6 100644
+--- a/xbmc/guilib/GUIFontTTF.h
++++ b/xbmc/guilib/GUIFontTTF.h
+@@ -172,13 +172,15 @@ protected:
+                         bool hScrolling,
+                         bool vScrolling,
+                         float dx = 0.0f,
+-                        float dy = 0.0f);
++                        float dy = 0.0f,
++                        bool shadow = false);
+ 
+   float m_height{0.0f};
+ 
+   // Stuff for pre-rendering for speed
+-  Character* GetCharacter(character_t letter, FT_UInt glyphIndex);
+-  bool CacheCharacter(FT_UInt glyphIndex, uint32_t style, Character* ch);
++  // shadow: get emoji in the vertex color instead of their own colors
++  Character* GetCharacter(character_t letter, FT_UInt glyphIndex, bool shadow = false);
++  bool CacheCharacter(FT_UInt glyphIndex, uint32_t style, bool color, Character* ch);
+   void RenderCharacter(CGraphicContext& context,
+                        float posX,
+                        float posY,
+@@ -189,19 +191,23 @@ protected:
+   void ClearCharacterCache();
+ 
+   virtual std::unique_ptr<CTexture> ReallocTexture(unsigned int& newHeight) = 0;
+-  virtual bool CopyCharToTexture(FT_BitmapGlyph bitGlyph,
++  // pixels: RGBA, starting at (x1, y1)
++  virtual bool CopyCharToTexture(const uint8_t* pixels,
++                                 unsigned int pitch,
+                                  unsigned int x1,
+                                  unsigned int y1,
+                                  unsigned int x2,
+                                  unsigned int y2) = 0;
+   virtual void DeleteHardwareTexture() = 0;
+ 
++  // Fills RGBA pixels with transparent white, so that filtering at glyph edges keeps the color
++  static void ClearTexturePixels(uint8_t* pixels, size_t size);
++
+   // modifying glyphs
+   void SetGlyphStrength(FT_GlyphSlot slot, int glyphStrength);
+   static void ObliqueGlyph(FT_GlyphSlot slot);
+ 
+-  std::unique_ptr<CTexture>
+-      m_texture; // texture that holds our rendered characters (8bit alpha only)
++  std::unique_ptr<CTexture> m_texture; // texture that holds our rendered characters (RGBA)
+ 
+   unsigned int m_textureWidth{0}; // width of our texture
+   unsigned int m_textureHeight{0}; // height of our texture
+@@ -233,6 +239,7 @@ protected:
+   // freetype stuff
+   FT_Face m_face{nullptr};
+   FT_Stroker m_stroker{nullptr};
++  int m_borderRadius{0}; // in pixels, for glyphs without outlines to stroke
+ 
+   hb_font_t* m_hbFont{nullptr};
+ 
+diff --git a/xbmc/guilib/GUIFontTTFDX.cpp b/xbmc/guilib/GUIFontTTFDX.cpp
+index b72dfd1c95eb59901d509714d2bb48d7094aadd9..494456e8cd071b876e13cf45f261184cf7f60970 100644
+--- a/xbmc/guilib/GUIFontTTFDX.cpp
++++ b/xbmc/guilib/GUIFontTTFDX.cpp
+@@ -62,18 +62,18 @@ bool CGUIFontTTFDX::FirstBegin()
+   // Set a shader first to trigger the internal clipping recalculations. The cached clipping data
+   // contains stale information from the previous draw otherwise.
+   // Mirrors the GL/GLES workaround
+-  pGUIShader->Begin(SHADER_METHOD_RENDER_FONT);
++  pGUIShader->Begin(SHADER_METHOD_RENDER_FONT_RGBA);
+ 
+   if (DX::Windowing()->ScissorsCanEffectClipping())
+   {
+     m_scissorClip = true;
+-    // SHADER_METHOD_RENDER_FONT already activated
++    // SHADER_METHOD_RENDER_FONT_RGBA already activated
+   }
+   else
+   {
+     m_scissorClip = false;
+     DX::Windowing()->ResetScissors();
+-    pGUIShader->Begin(SHADER_METHOD_RENDER_FONT_SHADER_CLIP);
++    pGUIShader->Begin(SHADER_METHOD_RENDER_FONT_RGBA_SHADER_CLIP);
+   }
+ 
+   return true;
+@@ -314,7 +314,7 @@ std::unique_ptr<CTexture> CGUIFontTTFDX::ReallocTexture(unsigned int& newHeight)
+       std::make_unique<CDXTexture>(m_textureWidth, newHeight, XB_FMT_A8);
+   std::unique_ptr<CD3DTexture> newSpeedupTexture = std::make_unique<CD3DTexture>();
+   if (!newSpeedupTexture->Create(m_textureWidth, newHeight, 1, D3D11_USAGE_DEFAULT,
+-                                 DXGI_FORMAT_R8_UNORM))
++                                 DXGI_FORMAT_R8G8B8A8_UNORM))
+   {
+     return nullptr;
+   }
+@@ -331,15 +331,16 @@ std::unique_ptr<CTexture> CGUIFontTTFDX::ReallocTexture(unsigned int& newHeight)
+                                     0, &rect);
+   }
+ 
+-  // Zero the previously unused part of the resource
++  // Clear the previously unused part of the resource
+   //! @todo avoid the CPU/GPU synchronization with a GPU clear
+   if (newHeight > m_textureHeight)
+   {
+     const unsigned int startRow = m_speedupTexture ? m_textureHeight : 0;
+     CD3D11_BOX rect(0, startRow, 0, m_textureWidth, newHeight, 1);
+-    std::vector<uint8_t> black(m_textureWidth * (newHeight - startRow), 0);
+-    pContext->UpdateSubresource(newSpeedupTexture->Get(), 0, &rect, black.data(), m_textureWidth,
+-                                0);
++    std::vector<uint8_t> clear(m_textureWidth * 4 * (newHeight - startRow));
++    ClearTexturePixels(clear.data(), clear.size());
++    pContext->UpdateSubresource(newSpeedupTexture->Get(), 0, &rect, clear.data(),
++                                m_textureWidth * 4, 0);
+   }
+   m_texture.reset();
+ 
+@@ -350,17 +351,18 @@ std::unique_ptr<CTexture> CGUIFontTTFDX::ReallocTexture(unsigned int& newHeight)
+   return pNewTexture;
+ }
+ 
+-bool CGUIFontTTFDX::CopyCharToTexture(
+-    FT_BitmapGlyph bitGlyph, unsigned int x1, unsigned int y1, unsigned int x2, unsigned int y2)
++bool CGUIFontTTFDX::CopyCharToTexture(const uint8_t* pixels,
++                                      unsigned int pitch,
++                                      unsigned int x1,
++                                      unsigned int y1,
++                                      unsigned int x2,
++                                      unsigned int y2)
+ {
+-  FT_Bitmap bitmap = bitGlyph->bitmap;
+-
+   ComPtr<ID3D11DeviceContext> pContext = DX::DeviceResources::Get()->GetImmediateContext();
+-  if (m_speedupTexture && m_speedupTexture->Get() && pContext && bitmap.buffer)
++  if (m_speedupTexture && m_speedupTexture->Get() && pContext && pixels)
+   {
+     CD3D11_BOX dstBox(x1, y1, 0, x2, y2, 1);
+-    pContext->UpdateSubresource(m_speedupTexture->Get(), 0, &dstBox, bitmap.buffer, bitmap.pitch,
+-                                0);
++    pContext->UpdateSubresource(m_speedupTexture->Get(), 0, &dstBox, pixels, pitch, 0);
+     return true;
+   }
+ 
+diff --git a/xbmc/guilib/GUIFontTTFDX.h b/xbmc/guilib/GUIFontTTFDX.h
+index 6d7e0daac5a3113e67c5ed754ea36b6f2fe1f0a5..a14ebe00cd14a8de5ff3853bc0557989faf667a8 100644
+--- a/xbmc/guilib/GUIFontTTFDX.h
++++ b/xbmc/guilib/GUIFontTTFDX.h
+@@ -47,7 +47,8 @@ public:
+ 
+ protected:
+   std::unique_ptr<CTexture> ReallocTexture(unsigned int& newHeight) override;
+-  bool CopyCharToTexture(FT_BitmapGlyph bitGlyph,
++  bool CopyCharToTexture(const uint8_t* pixels,
++                         unsigned int pitch,
+                          unsigned int x1,
+                          unsigned int y1,
+                          unsigned int x2,
+diff --git a/xbmc/guilib/GUIFontTTFGL.cpp b/xbmc/guilib/GUIFontTTFGL.cpp
+index ce07206922105fb8e9339b0df1c4bf0b6c958d7b..08e2de11f2fabc7f866ea1837f79e42ee59ba631 100644
+--- a/xbmc/guilib/GUIFontTTFGL.cpp
++++ b/xbmc/guilib/GUIFontTTFGL.cpp
+@@ -58,17 +58,11 @@ CGUIFontTTFGL::~CGUIFontTTFGL(void)
+ 
+ bool CGUIFontTTFGL::FirstBegin()
+ {
+-  GLenum pixformat = GL_RED;
+-  GLenum internalFormat;
+-  unsigned int major, minor;
++  GLenum pixformat = GL_RGBA;
++  GLenum internalFormat = GL_RGBA8;
+   CRenderSystemGL* renderSystem = dynamic_cast<CRenderSystemGL*>(CServiceBroker::GetRenderSystem());
+-  renderSystem->GetRenderVersion(major, minor);
+-  if (major >= 3)
+-    internalFormat = GL_R8;
+-  else
+-    internalFormat = GL_LUMINANCE;
+ 
+-  renderSystem->EnableShader(ShaderMethodGL::SM_FONTS);
++  renderSystem->EnableShader(ShaderMethodGL::SM_FONTS_RGBA);
+   if (renderSystem->ScissorsCanEffectClipping())
+   {
+     m_scissorClip = true;
+@@ -77,7 +71,7 @@ bool CGUIFontTTFGL::FirstBegin()
+   {
+     m_scissorClip = false;
+     renderSystem->ResetScissors();
+-    renderSystem->EnableShader(ShaderMethodGL::SM_FONTS_SHADER_CLIP);
++    renderSystem->EnableShader(ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP);
+   }
+ 
+   if (m_textureStatus == TEXTURE_REALLOCATED)
+@@ -340,7 +334,7 @@ std::unique_ptr<CTexture> CGUIFontTTFGL::ReallocTexture(unsigned int& newHeight)
+   newHeight = CTexture::PadPow2(newHeight);
+ 
+   std::unique_ptr<CTexture> newTexture =
+-      CTexture::CreateTexture(m_textureWidth, newHeight, XB_FMT_A8);
++      CTexture::CreateTexture(m_textureWidth, newHeight, XB_FMT_RGBA8);
+ 
+   if (!newTexture || !newTexture->GetPixels())
+   {
+@@ -358,7 +352,7 @@ std::unique_ptr<CTexture> CGUIFontTTFGL::ReallocTexture(unsigned int& newHeight)
+   m_staticCache.Flush();
+   m_dynamicCache.Flush();
+ 
+-  memset(newTexture->GetPixels(), 0, m_textureHeight * newTexture->GetPitch());
++  ClearTexturePixels(newTexture->GetPixels(), m_textureHeight * newTexture->GetPitch());
+   if (m_texture)
+   {
+     m_updateY1 = 0;
+@@ -379,18 +373,19 @@ std::unique_ptr<CTexture> CGUIFontTTFGL::ReallocTexture(unsigned int& newHeight)
+   return newTexture;
+ }
+ 
+-bool CGUIFontTTFGL::CopyCharToTexture(
+-    FT_BitmapGlyph bitGlyph, unsigned int x1, unsigned int y1, unsigned int x2, unsigned int y2)
++bool CGUIFontTTFGL::CopyCharToTexture(const uint8_t* pixels,
++                                      unsigned int pitch,
++                                      unsigned int x1,
++                                      unsigned int y1,
++                                      unsigned int x2,
++                                      unsigned int y2)
+ {
+-  FT_Bitmap bitmap = bitGlyph->bitmap;
+-
+-  unsigned char* source = bitmap.buffer;
+-  unsigned char* target = m_texture->GetPixels() + y1 * m_texture->GetPitch() + x1;
++  unsigned char* target = m_texture->GetPixels() + y1 * m_texture->GetPitch() + x1 * 4;
+ 
+   for (unsigned int y = y1; y < y2; y++)
+   {
+-    memcpy(target, source, x2 - x1);
+-    source += bitmap.width;
++    memcpy(target, pixels, (x2 - x1) * 4);
++    pixels += pitch;
+     target += m_texture->GetPitch();
+   }
+ 
+diff --git a/xbmc/guilib/GUIFontTTFGL.h b/xbmc/guilib/GUIFontTTFGL.h
+index e59a54a23c0666317146292cff680c6cd7ee63b6..49d96ee3b01889c7bb0cc376a4ade52c0afa7208 100644
+--- a/xbmc/guilib/GUIFontTTFGL.h
++++ b/xbmc/guilib/GUIFontTTFGL.h
+@@ -31,7 +31,8 @@ public:
+ 
+ protected:
+   std::unique_ptr<CTexture> ReallocTexture(unsigned int& newHeight) override;
+-  bool CopyCharToTexture(FT_BitmapGlyph bitGlyph,
++  bool CopyCharToTexture(const uint8_t* pixels,
++                         unsigned int pitch,
+                          unsigned int x1,
+                          unsigned int y1,
+                          unsigned int x2,
+diff --git a/xbmc/guilib/GUIFontTTFGLES.cpp b/xbmc/guilib/GUIFontTTFGLES.cpp
+index db8c5a4b0664ac0d88faa323fb01c2ac0e669853..d9c3e8cb22aa4b8acd4c06eb97005223f8fa7f59 100644
+--- a/xbmc/guilib/GUIFontTTFGLES.cpp
++++ b/xbmc/guilib/GUIFontTTFGLES.cpp
+@@ -61,9 +61,9 @@ bool CGUIFontTTFGLES::FirstBegin()
+ {
+   CRenderSystemGLES* renderSystem =
+       dynamic_cast<CRenderSystemGLES*>(CServiceBroker::GetRenderSystem());
+-  renderSystem->EnableGUIShader(ShaderMethodGLES::SM_FONTS);
+-  GLenum pixformat = GL_ALPHA; // deprecated
+-  GLenum internalFormat = GL_ALPHA;
++  renderSystem->EnableGUIShader(ShaderMethodGLES::SM_FONTS_RGBA);
++  GLenum pixformat = GL_RGBA;
++  GLenum internalFormat = GL_RGBA;
+ 
+   if (renderSystem->ScissorsCanEffectClipping())
+   {
+@@ -72,7 +72,7 @@ bool CGUIFontTTFGLES::FirstBegin()
+   else
+   {
+     m_scissorClip = false;
+-    renderSystem->EnableGUIShader(ShaderMethodGLES::SM_FONTS_SHADER_CLIP);
++    renderSystem->EnableGUIShader(ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP);
+   }
+ 
+   if (m_textureStatus == TEXTURE_REALLOCATED)
+@@ -145,8 +145,8 @@ void CGUIFontTTFGLES::LastEnd()
+   // yet, and other draws may have run since, so set up the batch's shader, texture and blending.
+   // (The attribute locations below were otherwise those of whatever shader was current: the
+   // default one after a texture, which has no colour or texture coordinate inputs.)
+-  renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS
+-                                              : ShaderMethodGLES::SM_FONTS_SHADER_CLIP);
++  renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS_RGBA
++                                              : ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP);
+ 
+   // Accumulate coverage; the HDR composite shader squares it to compensate for blending in PQ/HLG.
+   glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_ONE);
+@@ -342,7 +342,7 @@ std::unique_ptr<CTexture> CGUIFontTTFGLES::ReallocTexture(unsigned int& newHeigh
+   newHeight = CTexture::PadPow2(newHeight);
+ 
+   std::unique_ptr<CTexture> newTexture =
+-      CTexture::CreateTexture(m_textureWidth, newHeight, XB_FMT_A8);
++      CTexture::CreateTexture(m_textureWidth, newHeight, XB_FMT_RGBA8);
+ 
+   if (!newTexture || !newTexture->GetPixels())
+   {
+@@ -360,7 +360,7 @@ std::unique_ptr<CTexture> CGUIFontTTFGLES::ReallocTexture(unsigned int& newHeigh
+   m_staticCache.Flush();
+   m_dynamicCache.Flush();
+ 
+-  memset(newTexture->GetPixels(), 0, m_textureHeight * newTexture->GetPitch());
++  ClearTexturePixels(newTexture->GetPixels(), m_textureHeight * newTexture->GetPitch());
+   if (m_texture)
+   {
+     m_updateY1 = 0;
+@@ -381,18 +381,19 @@ std::unique_ptr<CTexture> CGUIFontTTFGLES::ReallocTexture(unsigned int& newHeigh
+   return newTexture;
+ }
+ 
+-bool CGUIFontTTFGLES::CopyCharToTexture(
+-    FT_BitmapGlyph bitGlyph, unsigned int x1, unsigned int y1, unsigned int x2, unsigned int y2)
++bool CGUIFontTTFGLES::CopyCharToTexture(const uint8_t* pixels,
++                                        unsigned int pitch,
++                                        unsigned int x1,
++                                        unsigned int y1,
++                                        unsigned int x2,
++                                        unsigned int y2)
+ {
+-  FT_Bitmap bitmap = bitGlyph->bitmap;
+-
+-  unsigned char* source = bitmap.buffer;
+-  unsigned char* target = m_texture->GetPixels() + y1 * m_texture->GetPitch() + x1;
++  unsigned char* target = m_texture->GetPixels() + y1 * m_texture->GetPitch() + x1 * 4;
+ 
+   for (unsigned int y = y1; y < y2; y++)
+   {
+-    memcpy(target, source, x2 - x1);
+-    source += bitmap.width;
++    memcpy(target, pixels, (x2 - x1) * 4);
++    pixels += pitch;
+     target += m_texture->GetPitch();
+   }
+ 
+diff --git a/xbmc/guilib/GUIFontTTFGLES.h b/xbmc/guilib/GUIFontTTFGLES.h
+index 264d1a7611fa79cdc2261c01a84accafcda76388..0400f4fd928d5faaea8a27dbe9e843d15728b75b 100644
+--- a/xbmc/guilib/GUIFontTTFGLES.h
++++ b/xbmc/guilib/GUIFontTTFGLES.h
+@@ -31,7 +31,8 @@ public:
+ 
+ protected:
+   std::unique_ptr<CTexture> ReallocTexture(unsigned int& newHeight) override;
+-  bool CopyCharToTexture(FT_BitmapGlyph bitGlyph,
++  bool CopyCharToTexture(const uint8_t* pixels,
++                         unsigned int pitch,
+                          unsigned int x1,
+                          unsigned int y1,
+                          unsigned int x2,
+diff --git a/xbmc/guilib/GUIShaderDX.cpp b/xbmc/guilib/GUIShaderDX.cpp
+index 5dba1adf0963755a8df253342d10d2d830a434c5..b8d278530f8ed16231789033c1fdd7b56d6d0a62 100644
+--- a/xbmc/guilib/GUIShaderDX.cpp
++++ b/xbmc/guilib/GUIShaderDX.cpp
+@@ -51,6 +51,8 @@ constexpr std::array<D3D_SHADER_DATA, SHADER_METHOD_RENDER_COUNT> shaderCode =
+   { guishader_interlaced_right, sizeof(guishader_interlaced_right) }, // SHADER_METHOD_RENDER_STEREO_INTERLACED_RIGHT
+   { guishader_checkerboard_left, sizeof(guishader_checkerboard_left) }, // SHADER_METHOD_RENDER_STEREO_CHECKERBOARD_LEFT
+   { guishader_checkerboard_right, sizeof(guishader_checkerboard_right) }, // SHADER_METHOD_RENDER_STEREO_CHECKERBOARD_RIGHT
++  { guishader_texture, sizeof(guishader_texture) }, // SHADER_METHOD_RENDER_FONT_RGBA
++  { guishader_texture, sizeof(guishader_texture) }, // SHADER_METHOD_RENDER_FONT_RGBA_SHADER_CLIP
+ }};
+ // clang-format on
+ 
+@@ -127,8 +129,9 @@ bool CGUIShaderDX::Initialize()
+ 
+   for (std::size_t i = 0; i < SHADER_METHOD_RENDER_COUNT; i++)
+   {
+-    // All methods except the two font ones share guishader_vert.hlsl
+-    if (i == SHADER_METHOD_RENDER_FONT_SHADER_CLIP)
++    // All methods except the font ones with shader clipping share guishader_vert.hlsl
++    if (i == SHADER_METHOD_RENDER_FONT_SHADER_CLIP ||
++        i == SHADER_METHOD_RENDER_FONT_RGBA_SHADER_CLIP)
+       m_shaders[i].m_vs = &m_vertexShaderClip;
+     else
+       m_shaders[i].m_vs = &m_vertexShader;
+@@ -437,7 +440,9 @@ void CGUIShaderDX::ApplyChanges(void)
+     buffer->wvp = m_cbWorldViewProj.GetWVP();
+ 
+     if (m_currentShader == SHADER_METHOD_RENDER_FONT ||
+-        m_currentShader == SHADER_METHOD_RENDER_FONT_SHADER_CLIP)
++        m_currentShader == SHADER_METHOD_RENDER_FONT_SHADER_CLIP ||
++        m_currentShader == SHADER_METHOD_RENDER_FONT_RGBA ||
++        m_currentShader == SHADER_METHOD_RENDER_FONT_RGBA_SHADER_CLIP)
+     {
+       buffer->m_shaderClip = m_shaderClip;
+       buffer->m_texStep = m_texStep;
+diff --git a/xbmc/rendering/gl/RenderSystemGL.cpp b/xbmc/rendering/gl/RenderSystemGL.cpp
+index 655e8ef05de0727c37b70871ba5f4ad831f7440b..355b53fb1edd738adbea266558054df50530c68c 100644
+--- a/xbmc/rendering/gl/RenderSystemGL.cpp
++++ b/xbmc/rendering/gl/RenderSystemGL.cpp
+@@ -793,6 +793,29 @@ void CRenderSystemGL::InitialiseShaders()
+     m_pShader[ShaderMethodGL::SM_MULTI_BLENDCOLOR].reset();
+     CLog::Log(LOGERROR, "GUI Shader gl_shader_frag_multi_blendcolor.glsl - compile and link failed");
+   }
++
++  const std::string definesFontsRGBA = defines + "#define KODI_FONTS_RGBA 1\n";
++
++  m_pShader[ShaderMethodGL::SM_FONTS_RGBA] = std::make_unique<CGLShader>(
++      "gl_shader_vert_simple.glsl", "gl_shader_frag_fonts.glsl", definesFontsRGBA);
++  if (!m_pShader[ShaderMethodGL::SM_FONTS_RGBA]->CompileAndLink())
++  {
++    m_pShader[ShaderMethodGL::SM_FONTS_RGBA]->Free();
++    m_pShader[ShaderMethodGL::SM_FONTS_RGBA].reset();
++    CLog::Log(LOGERROR,
++              "GUI Shader gl_shader_vert_simple.glsl + gl_shader_frag_fonts.glsl (RGBA) - "
++              "compile and link failed");
++  }
++
++  m_pShader[ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP] = std::make_unique<CGLShader>(
++      "gl_shader_vert_clip.glsl", "gl_shader_frag_fonts.glsl", definesFontsRGBA);
++  if (!m_pShader[ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP]->CompileAndLink())
++  {
++    m_pShader[ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP]->Free();
++    m_pShader[ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP].reset();
++    CLog::Log(LOGERROR, "GUI Shader gl_shader_vert_clip.glsl + gl_shader_frag_fonts.glsl (RGBA) - "
++                        "compile and link failed");
++  }
+ }
+ 
+ void CRenderSystemGL::ReleaseShaders()
+@@ -828,6 +851,14 @@ void CRenderSystemGL::ReleaseShaders()
+   if (m_pShader[ShaderMethodGL::SM_MULTI_BLENDCOLOR])
+     m_pShader[ShaderMethodGL::SM_MULTI_BLENDCOLOR]->Free();
+   m_pShader[ShaderMethodGL::SM_MULTI_BLENDCOLOR].reset();
++
++  if (m_pShader[ShaderMethodGL::SM_FONTS_RGBA])
++    m_pShader[ShaderMethodGL::SM_FONTS_RGBA]->Free();
++  m_pShader[ShaderMethodGL::SM_FONTS_RGBA].reset();
++
++  if (m_pShader[ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP])
++    m_pShader[ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP]->Free();
++  m_pShader[ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP].reset();
+ }
+ 
+ void CRenderSystemGL::EnableShader(ShaderMethodGL method)
+diff --git a/xbmc/rendering/gl/RenderSystemGL.h b/xbmc/rendering/gl/RenderSystemGL.h
+index d51130cbe3f6b64126f6cbd6f4dac2029afdd607..98b7aa9bd9c79419f09bd15305b48137a59bf106 100644
+--- a/xbmc/rendering/gl/RenderSystemGL.h
++++ b/xbmc/rendering/gl/RenderSystemGL.h
+@@ -30,6 +30,8 @@ enum class ShaderMethodGL
+   SM_FONTS_SHADER_CLIP,
+   SM_TEXTURE_NOBLEND,
+   SM_MULTI_BLENDCOLOR,
++  SM_FONTS_RGBA,
++  SM_FONTS_RGBA_SHADER_CLIP,
+   SM_MAX
+ };
+ 
+@@ -56,6 +58,8 @@ private:
+       {ShaderMethodGL::SM_FONTS_SHADER_CLIP, "fonts with vertex shader based clipping"},
+       {ShaderMethodGL::SM_TEXTURE_NOBLEND, "texture no blending"},
+       {ShaderMethodGL::SM_MULTI_BLENDCOLOR, "multi blend colour"},
++      {ShaderMethodGL::SM_FONTS_RGBA, "fonts rgba"},
++      {ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP, "fonts rgba with vertex shader based clipping"},
+   });
+ 
+   static_assert(static_cast<size_t>(ShaderMethodGL::SM_MAX) == ShaderMethodGLMap.size(),
+diff --git a/xbmc/rendering/gles/RenderSystemGLES.cpp b/xbmc/rendering/gles/RenderSystemGLES.cpp
+index f3bc97e8dae4bc541b0caf7aa83a83583c1e6e56..6609db8d6357984bf5af953c1239486b79a09f74 100644
+--- a/xbmc/rendering/gles/RenderSystemGLES.cpp
++++ b/xbmc/rendering/gles/RenderSystemGLES.cpp
+@@ -623,6 +623,28 @@ void CRenderSystemGLES::InitialiseShaders()
+     m_pShader[ShaderMethodGLES::SM_TEXTURE_NOALPHA].reset();
+     CLog::Log(LOGERROR, "GUI Shader gles_shader_texture_noalpha.frag - compile and link failed");
+   }
++
++  const std::string definesFontsRGBA = defines + "#define KODI_FONTS_RGBA 1\n";
++
++  m_pShader[ShaderMethodGLES::SM_FONTS_RGBA] = std::make_unique<CGLESShader>(
++      "gles_shader_simple.vert", "gles_shader_fonts.frag", definesFontsRGBA);
++  if (!m_pShader[ShaderMethodGLES::SM_FONTS_RGBA]->CompileAndLink())
++  {
++    m_pShader[ShaderMethodGLES::SM_FONTS_RGBA]->Free();
++    m_pShader[ShaderMethodGLES::SM_FONTS_RGBA].reset();
++    CLog::Log(LOGERROR, "GUI Shader gles_shader_simple.vert + gles_shader_fonts.frag (RGBA) - "
++                        "compile and link failed");
++  }
++
++  m_pShader[ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP] = std::make_unique<CGLESShader>(
++      "gles_shader_clip.vert", "gles_shader_fonts.frag", definesFontsRGBA);
++  if (!m_pShader[ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP]->CompileAndLink())
++  {
++    m_pShader[ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP]->Free();
++    m_pShader[ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP].reset();
++    CLog::Log(LOGERROR, "GUI Shader gles_shader_clip.vert + gles_shader_fonts.frag (RGBA) - "
++                        "compile and link failed");
++  }
+ }
+ 
+ void CRenderSystemGLES::ReleaseShaders()
+@@ -694,6 +716,14 @@ void CRenderSystemGLES::ReleaseShaders()
+   if (m_pShader[ShaderMethodGLES::SM_TEXTURE_NOALPHA])
+     m_pShader[ShaderMethodGLES::SM_TEXTURE_NOALPHA]->Free();
+   m_pShader[ShaderMethodGLES::SM_TEXTURE_NOALPHA].reset();
++
++  if (m_pShader[ShaderMethodGLES::SM_FONTS_RGBA])
++    m_pShader[ShaderMethodGLES::SM_FONTS_RGBA]->Free();
++  m_pShader[ShaderMethodGLES::SM_FONTS_RGBA].reset();
++
++  if (m_pShader[ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP])
++    m_pShader[ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP]->Free();
++  m_pShader[ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP].reset();
+ }
+ 
+ void CRenderSystemGLES::EnableGUIShader(ShaderMethodGLES method)
+diff --git a/xbmc/rendering/gles/RenderSystemGLES.h b/xbmc/rendering/gles/RenderSystemGLES.h
+index d90d12d6342fc30b74bbe1b2ce4a87285afc4fa7..017f0da8c56a2e2fe89f4469950cdedc618a7d8c 100644
+--- a/xbmc/rendering/gles/RenderSystemGLES.h
++++ b/xbmc/rendering/gles/RenderSystemGLES.h
+@@ -38,6 +38,8 @@ enum class ShaderMethodGLES
+   SM_TEXTURE_RGBA_BOB,
+   SM_TEXTURE_RGBA_BOB_OES,
+   SM_TEXTURE_NOALPHA,
++  SM_FONTS_RGBA,
++  SM_FONTS_RGBA_SHADER_CLIP,
+   SM_MAX
+ };
+ 
+@@ -75,6 +77,8 @@ private:
+       {ShaderMethodGLES::SM_TEXTURE_RGBA_BOB, "texture rgba bob"},
+       {ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES, "texture rgba bob OES"},
+       {ShaderMethodGLES::SM_TEXTURE_NOALPHA, "texture no alpha"},
++      {ShaderMethodGLES::SM_FONTS_RGBA, "fonts rgba"},
++      {ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP, "fonts rgba with vertex shader based clipping"},
+   });
+ 
+   static_assert(static_cast<size_t>(ShaderMethodGLES::SM_MAX) == ShaderMethodGLESMap.size(),
