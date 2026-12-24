@@ -98,6 +98,12 @@ With the diagnostic switch on:
 
 The folder of that start then tells what each socket saw at the start (`1-minute`), when the cable went back in (`4-minutes`) and at the end (`shutdown`).
 
+## The RAID of an AMD motherboard
+
+Linux has no driver for the RAID that AMD motherboards make, so LibreELEC Hades cannot read the files on such disks. To learn how it describes itself there is a small program in the source tree, `tools/hades-raid-info/hades-raid-info.py`. It is not in the image, and it only reads: `python3 hades-raid-info.py` lists the RAID controllers and the disks, and with the names of disks it looks at the first 1 MiB and the last 64 MiB of each one, where a RAID keeps its description.
+
+It writes one text file, `hades-raid-info.txt`: the model and size of each disk (never its serial number), whether there is a partition table, which stretches are empty, and up to 64 sectors near the end that look like a description, with the names that are in them covered. It sends nothing. Read the file before you give it to anybody.
+
 ## What the filter takes out
 
 Everything that is written to `hades-diag` goes through a filter first; without the filter nothing is copied. Submit Log uses the same filter.

@@ -53,7 +53,7 @@ It speaks 15 languages and follows the language of the system; `--language` choo
 | Run (recommended) | The normal start. The PC's internal disks stay hidden, and each device reaches only its own memory. |
 | Run (internal disks read-only) | Shows the internal disks, mounted read-only, and starts devices as LibreELEC does. Since 2.0 it needs a yes at the computer. |
 | Live | Settings and add-ons stay in memory only and are gone at power off. |
-| Installer | Installs LibreELEC Hades on a disk that you choose, erasing it. It asks twice first, it is never the entry that starts by itself, and since 2.0 it needs a yes at the computer. |
+| Installer | Installs LibreELEC Hades on a disk that you choose, erasing it, or, since 3.0, in the free space of a disk that has [another Linux](#beside-another-linux-on-one-disk). It asks twice first, it is never the entry that starts by itself, and since 2.0 it needs a yes at the computer. |
 
 ## A PC for LibreELEC Hades alone
 
@@ -66,6 +66,40 @@ Without Windows: write the image to a USB drive, start the PC from it and choose
 - **Into LibreELEC Hades from Windows:** *Restart into LibreELEC Hades* in the installer (and a shortcut on the desktop, if you want one) starts it once, without the boot menu key. *Restart LibreELEC Hades* in the power menu comes back to it even where Windows comes first. When a restart meant for LibreELEC Hades came back to Windows, the installer says so the next time it is opened, with the key of the boot menu.
 - **Started from USB, LibreELEC Hades changes nothing in Windows.** Of the PC's boot settings it only sets which entry starts next, once. It never adds, removes or reorders the PC's boot entries.
 - **On an internal disk instead of a USB drive:** the installer for Windows explains the two ways, making room without erasing anything, or using a whole secondary disk, never the one Windows starts from.
+
+## Beside another Linux on one disk
+
+Since 3.0 the *Installer* of the boot menu can put LibreELEC Hades in the free space of a disk that already has another Linux, and take it away again. Not tried on hardware yet: make a copy of what you do not want to lose first. A USB drive does the same without touching that disk, and stays the easiest way to have both.
+
+1. **Make room.** The installer uses only space that belongs to no partition, 9.7 GB or more (32 GB is a good size), and never makes that space itself. [How to make room](#how-to-make-room-on-a-disk) is below, and also in the installer.
+2. **Start the PC from the USB drive** of LibreELEC Hades, choose *Installer*, then *Install beside another system*. It lists the disks, and says of each one that it leaves alone why it does.
+3. **Choose the disk and how much to use,** and read what stays and what is added before you say yes. It asks twice.
+
+What it does to the PC:
+
+- It adds two partitions in the free space, after a copy of the partition table on the USB drive (the folder `hades-beside`). The partitions that were there are not changed, moved or made smaller.
+- It adds one entry to the boot menu of the PC, the last of the list, so your other system keeps starting by default. This is the only time that LibreELEC Hades adds an entry, and it says so before you confirm. Some PCs put their entries in another order by themselves: if LibreELEC Hades starts first afterwards, change the order in the firmware settings of the PC.
+- To start it, choose *LibreELEC Hades* in the boot menu of the PC (F8, F11, F12 or Esc on most PCs).
+- If the power goes while it installs, your other system still starts. Start the installer again and choose the disk: it finishes what was begun, or removes it.
+
+**To remove it,** start the PC from the USB drive, choose *Installer*, then *Remove LibreELEC Hades from a disk*. Its two partitions and its entry go away, with its settings and add-ons, and the space is free again. If you have no USB drive of LibreELEC Hades any more, make one again: LibreELEC Hades cannot remove itself from the disk that it runs from.
+
+It leaves alone a disk with Windows on it (the installer for Windows has [its own ways](#windows-and-libreelec-hades-on-one-pc)), a disk that is part of a RAID, a disk with an old partition table (MBR), and a disk whose two copies of the partition table are damaged or do not agree. LibreELEC Hades from a USB drive works on those PCs too.
+
+**With Secure Boot on,** make the USB drive with [Secure Boot](#secure-boot-optional) first and start the PC from it once. LibreELEC Hades then starts from the disk with the same key.
+
+**SteamOS** counts on the layout of its disk, and an update of it may expect to find it as it was. On such a PC the better way is the USB drive.
+
+### How to make room on a disk
+
+1. **Make a copy** of what you do not want to lose, on another drive.
+2. **Make a partition smaller** with the disk tool of your system: Disks (GNOME), KDE Partition Manager, or GParted, which also starts from a USB drive of its own.
+   - ext4 becomes smaller only while it is not in use. For the partition that your system runs from, start GParted from a USB drive.
+   - Btrfs becomes smaller while it is in use.
+   - XFS cannot be made smaller.
+   - An encrypted partition needs more steps: follow the guide of your system.
+3. **Leave the space without a partition.** LibreELEC Hades makes its own.
+4. **Start your system once** to see that all is well, and then start the installer of LibreELEC Hades.
 
 ## Secure Boot (optional)
 

@@ -413,6 +413,12 @@ The reader was tested with files written by hand in those formats. Files exporte
 | Fast name lookups for add-ons (`network.hadesaddonlookup`) | On | On (the default): when the network's DNS server never answers IPv6 queries (AAAA), an add-on gets the IPv4 address of a server at once, instead of waiting about 15 seconds for each new server. An IPv6 answer that comes within 50 ms is used as before, and on a network of IPv6 alone nothing changes. Off: each lookup waits for both answers, as in Python itself. Turn it off if an add-on cannot connect on a network whose IPv4 does not work. A change applies to add-ons as they start. Expert. |
 | Minimal user agent (`network.hadesminimaluseragent`) | Off | Off (the default): a request that does not set its own user agent tells the server, as always, Kodi and its version, the platform, the name and version of the system and the exact version of this build. On: only Kodi, its version and the platform (`Kodi/22.0 (X11; Linux x86_64)`), so that servers learn less about this system. Add-ons that ask Kodi for its user agent get the same; those that send their own keep it. If a server stops answering, turn it off. A change applies from the next request. Expert. |
 
+## System > Power saving
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Ask which system when Hades starts | Off | Since 3.0, for a PC that starts LibreELEC Hades first and also has Windows, SteamOS or another Linux. Hades starts, and then asks on its own screen which system you want, so every controller that works in Hades works there. If nobody chooses within 15 seconds, Hades stays. It does not ask after a restart from Hades. The first time for a system other than Windows, the PC asks on its screen for a yes at the computer, as from [the power menu](install.md#windows-and-libreelec-hades-on-one-pc). It is shown only where the PC has another system, and it changes nothing in the boot order: which system starts first is chosen in the firmware settings of the PC. Not tried on hardware. |
+
 ## Player > Videos
 
 | Setting | Default | What it does |

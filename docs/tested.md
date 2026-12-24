@@ -16,6 +16,9 @@ If you try Hades, please say what you see in the [forum](https://forum.libreelec
 - **AMD HDMI with HDR10+ and VRR** is off by default. Separate packet slots are verified in the driver source. I still need to check scene changes, seeks, pause and the return to the menus on the wire.
 - **Intel HDMI audio** needs a mode change with an active stream on Tiger Lake. The codec tests use a simulated device.
 - **Restarting into another system** (SteamOS or another Linux) from the power menu is checked against a simulated firmware only. I still need to see it on a real PC: the first time, with the press of the power button, the next times without it, and the return to LibreELEC Hades.
+- **LibreELEC Hades beside another Linux on one disk** has been installed, cut in the middle, finished and removed only on virtual disks, with the kernel's own partition code and a simulated firmware. I still need to see it on a real disk, with an entry that a real firmware keeps last.
+- **Asking which system when Hades starts** is checked against a simulated firmware only.
+- **The boot menu on the right screen:** with two outputs, the menu goes to one that has a display. I still need to see it on a graphics card that offers one output for each connector.
 - **DisplayPort converters** have separate checks for the output mode and the exact picture codes. A successful Standard Dolby Vision test does not qualify a converter for Low-Latency Dolby Vision.
 - **Video analyzer and chroma** still need a check on a display, including the time each frame takes on integrated graphics.
 
