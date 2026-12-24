@@ -1,0 +1,1130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:13:55 +0000
+Subject: [PATCH] [Hades][Linux] Write the log from a thread of its own
+
+Each line went to kodi.log from the thread that said it. The write only
+goes to the cache of the kernel, but it can still wait for the disk: the
+time of the file is part of the journal of ext4, and while that is being
+written, on a slow USB drive with other work, one line took 0.7 s. In the
+thread of the sound that is a dropout (issue #75).
+
+Now a line goes to memory, with the time at which it was said and in the
+same order, and a thread writes it. The asynchronous loggers of spdlog
+do not fit: a crash takes away the lines of their queue, which are the
+ones that matter, the queue counts lines and not their size, and the log
+does not say when some are missing.
+
+So the memory is that of a file in /dev/shm. If Kodi crashes, stops
+itself or is killed, the lines stay there, and Finish() puts them at the
+end of the log: Kodi does so when it starts again, before the log gets
+its old name, and kodi-log-finish of LibreELEC as soon as Kodi is gone.
+A write that was cut short is not repeated.
+
+The memory is 4 MiB. When the disk stops for so long that it fills up,
+the log says how many lines are missing, where they are missing. A full
+disk is tried again each second. Kodi waits for the disk for 5 s when it
+ends, and no more. If there is no such memory, or another Kodi writes the
+same log, the file is written as before.
+
+A power cut takes what the kernel had not written yet, as before, and the
+lines that were waiting for the disk at that moment.
+---
+ xbmc/platform/linux/CMakeLists.txt        |   3 +
+ xbmc/platform/linux/LogQueue.cpp          | 343 +++++++++++++++
+ xbmc/platform/linux/LogQueue.h            |  89 ++++
+ xbmc/platform/linux/QueuedLogSink.h       |  55 +++
+ xbmc/platform/linux/test/CMakeLists.txt   |   1 +
+ xbmc/platform/linux/test/TestLogQueue.cpp | 483 ++++++++++++++++++++++
+ xbmc/utils/log.cpp                        |  26 +-
+ 7 files changed, 996 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/platform/linux/LogQueue.cpp
+ create mode 100644 xbmc/platform/linux/LogQueue.h
+ create mode 100644 xbmc/platform/linux/QueuedLogSink.h
+ create mode 100644 xbmc/platform/linux/test/TestLogQueue.cpp
+
+diff --git a/xbmc/platform/linux/CMakeLists.txt b/xbmc/platform/linux/CMakeLists.txt
+index b4de1e9703896e638a99ead811902b98d81180e5..2ad4934b99e1f3fb07f440ca83449978850480b0 100644
+--- a/xbmc/platform/linux/CMakeLists.txt
++++ b/xbmc/platform/linux/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES AppParamParserLinux.cpp
+             GPUInfoLinux.cpp
+             HadesBootState.cpp
+             HadesFirmwareBoot.cpp
++            LogQueue.cpp
+             MemUtils.cpp
+             OptionalsReg.cpp
+             PlatformLinux.cpp
+@@ -15,8 +16,10 @@ set(HEADERS AppParamParserLinux.h
+             HadesBootState.h
+             HadesFirmwareBoot.h
+             HwmonSensors.h
++            LogQueue.h
+             OptionalsReg.h
+             PlatformLinux.h
++            QueuedLogSink.h
+             SysfsPath.h
+             TimeUtils.h)
+ 
+diff --git a/xbmc/platform/linux/LogQueue.cpp b/xbmc/platform/linux/LogQueue.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ce136151d5d1f17fc5b2c07321b56e8fe7ab4de
+--- /dev/null
++++ b/xbmc/platform/linux/LogQueue.cpp
+@@ -0,0 +1,343 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "LogQueue.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <semaphore>
++#include <system_error>
++#include <thread>
++#include <utility>
++
++#include <fcntl.h>
++#include <pthread.h>
++#include <sys/file.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++using namespace std::chrono_literals;
++
++namespace
++{
++constexpr std::array<char, 8> MAGIC{'H', 'a', 'd', 'e', 's', 'L', 'Q', '1'};
++constexpr size_t CHUNK = 64 * 1024; //!< of one write, at most
++constexpr auto LAST_WAIT = 5s; //!< for the disk, when Kodi ends
++constexpr auto RETRY = 1s; //!< after a write that failed (a full disk)
++
++ssize_t WriteFile(int file, const void* data, size_t size)
++{
++  ssize_t done;
++  do
++    done = ::write(file, data, size);
++  while (done < 0 && errno == EINTR);
++  return done;
++}
++
++class CFile
++{
++public:
++  explicit CFile(int fd) : m_fd(fd) {}
++  ~CFile()
++  {
++    if (m_fd >= 0)
++      close(m_fd);
++  }
++  CFile(const CFile&) = delete;
++  CFile& operator=(const CFile&) = delete;
++  explicit operator bool() const { return m_fd >= 0; }
++  int Get() const { return m_fd; }
++
++private:
++  int m_fd;
++};
++
++//! Ours, a real file, and nobody else's name for it
++bool IsOwn(int fd, struct stat& info)
++{
++  return fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == geteuid() &&
++         info.st_nlink == 1;
++}
++
++off_t SizeOf(int fd)
++{
++  struct stat info{};
++  return fstat(fd, &info) == 0 ? info.st_size : 0;
++}
++} // unnamed namespace
++
++//! What the memory holds: positions that only go up, and the lines, in a ring
++struct CLogQueue::Shared
++{
++  std::array<char, 8> magic;
++  uint64_t start; //!< the size of the log before its first line from here
++  std::atomic<uint64_t> said; //!< up to here, there are lines
++  std::atomic<uint64_t> written; //!< up to here, they are in the file
++  std::atomic<uint64_t> missing; //!< lines that did not fit, and the log does not say it yet
++  char lines[SIZE];
++
++  static_assert(std::atomic<uint64_t>::is_always_lock_free);
++};
++
++//! Of the queue and of its thread, which a disk that does not answer can keep for longer
++struct CLogQueue::State
++{
++  ~State()
++  {
++    if (shared)
++      munmap(shared, sizeof(Shared));
++    if (memory >= 0)
++      close(memory);
++    if (file >= 0)
++      close(file);
++  }
++
++  void Run()
++  {
++    for (;;)
++    {
++      const uint64_t written = shared->written.load(std::memory_order_relaxed);
++      const uint64_t said = shared->said.load();
++      if (written == said)
++      {
++        if (stop)
++          break;
++        // (whoever says something after this wakes it up, and before this it is seen here)
++        asleep = true;
++        if (shared->said.load() == said && !stop)
++          wake.acquire();
++        asleep = false;
++        continue;
++      }
++      const size_t at = written % SIZE;
++      const size_t size = std::min({static_cast<size_t>(said - written), SIZE - at, CHUNK});
++      const ssize_t done = write(file, shared->lines + at, size);
++      if (done > 0)
++        shared->written.store(written + done);
++      else if (stop)
++        break; // (there is no time to wait: Finish())
++      else
++        [[maybe_unused]] const bool woken = retry.try_acquire_for(RETRY);
++    }
++    ended.release();
++  }
++
++  Shared* shared{nullptr};
++  int memory{-1}; //!< locked for as long as this process has it
++  int file{-1};
++  Write write;
++  std::string name; //!< of the memory
++  pid_t process{getpid()};
++  std::atomic<bool> stop{false};
++  std::atomic<bool> asleep{false};
++  std::counting_semaphore<> wake{0};
++  std::counting_semaphore<> retry{0};
++  std::counting_semaphore<> ended{0};
++  std::thread thread;
++};
++
++std::string CLogQueue::MemoryFile(const std::string& file)
++{
++  // The same for every way to write the path of the folder
++  const size_t slash = file.rfind('/');
++  std::string path = file;
++  const std::string in = slash == std::string::npos ? "." : file.substr(0, slash + 1);
++  if (char* const folder = realpath(in.c_str(), nullptr))
++  {
++    path = std::string(folder) + '/' + file.substr(slash + 1);
++    free(folder);
++  }
++  uint64_t sum = 0xcbf29ce484222325; // FNV-1a
++  for (const char c : path)
++    sum = (sum ^ static_cast<unsigned char>(c)) * 0x100000001b3;
++  std::array<char, 64> name;
++  std::snprintf(name.data(), name.size(), "/dev/shm/kodi-log-%u-%016llx",
++                static_cast<unsigned int>(geteuid()), static_cast<unsigned long long>(sum));
++  return name.data();
++}
++
++std::unique_ptr<CLogQueue> CLogQueue::Create(const std::string& file, Write write)
++{
++  auto state = std::make_shared<State>();
++  state->write = write ? std::move(write) : Write(WriteFile);
++  state->file = open(file.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
++  if (state->file < 0)
++    return {};
++
++  state->name = MemoryFile(file);
++  state->memory =
++      open(state->name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++  if (state->memory < 0)
++    return {}; // (another Kodi writes the same log, or there is no /dev/shm)
++  // All of it now: a page that is not there when a line needs it would end Kodi
++  void* memory = MAP_FAILED;
++  if (flock(state->memory, LOCK_EX | LOCK_NB) == 0 &&
++      posix_fallocate(state->memory, 0, sizeof(Shared)) == 0)
++    memory = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, state->memory, 0);
++  if (memory == MAP_FAILED)
++  {
++    unlink(state->name.c_str());
++    return {};
++  }
++  // (and it does not go to a swap file, which is on the disk)
++  mlock(memory, sizeof(Shared));
++  state->shared = static_cast<Shared*>(memory);
++  state->shared->start = SizeOf(state->file);
++  state->shared->magic = MAGIC;
++
++  try
++  {
++    state->thread = std::thread([state] { state->Run(); });
++  }
++  catch (const std::system_error&)
++  {
++    unlink(state->name.c_str());
++    return {};
++  }
++  pthread_setname_np(state->thread.native_handle(), "LogWriter");
++  return std::unique_ptr<CLogQueue>(new CLogQueue(std::move(state)));
++}
++
++CLogQueue::~CLogQueue()
++{
++  State& state = *m_state;
++  if (state.process != getpid())
++  {
++    // (a child has no thread, and the lines are its parent's)
++    state.thread.detach();
++    return;
++  }
++  state.stop = true;
++  state.wake.release();
++  state.retry.release();
++  if (!state.ended.try_acquire_for(LAST_WAIT))
++  {
++    state.thread.detach();
++    return;
++  }
++  state.thread.join();
++  const Shared& shared = *state.shared;
++  if (shared.written == shared.said && shared.missing == 0)
++    unlink(state.name.c_str());
++}
++
++void CLogQueue::Push(std::string_view line)
++{
++  State& state = *m_state;
++  Shared& shared = *state.shared;
++  if (state.process != getpid())
++  {
++    // A child between fork() and exec(). The queue is of its parent, who is writing in it.
++    [[maybe_unused]] const ssize_t done = WriteFile(state.file, line.data(), line.size());
++    return;
++  }
++
++  // What is longer than half of the memory is cut: it would push out all the other lines
++  constexpr std::string_view CUT = " [cut here]\n";
++  const bool cut = line.size() > SIZE / 2;
++  if (cut)
++    line = line.substr(0, SIZE / 2 - CUT.size());
++
++  const uint64_t said = shared.said.load(std::memory_order_relaxed);
++  const size_t room = SIZE - static_cast<size_t>(said - shared.written.load());
++  if (shared.missing > 0 || room < line.size() + (cut ? CUT.size() : 0))
++  {
++    ++shared.missing;
++    return;
++  }
++  uint64_t to = said;
++  const auto put = [&shared, &to](std::string_view text)
++  {
++    const size_t at = to % SIZE;
++    const size_t first = std::min(text.size(), SIZE - at);
++    std::memcpy(shared.lines + at, text.data(), first);
++    std::memcpy(shared.lines, text.data() + first, text.size() - first);
++    to += text.size();
++  };
++  put(line);
++  if (cut)
++    put(CUT);
++  shared.said.store(to);
++  if (state.asleep.exchange(false))
++    state.wake.release();
++}
++
++uint64_t CLogQueue::TakeMissing()
++{
++  Shared& shared = *m_state->shared;
++  if (shared.missing == 0 || m_state->process != getpid())
++    return 0;
++  // (a quarter of the memory: enough to say it once and not after each line)
++  if (shared.said - shared.written > SIZE / 4 * 3)
++    return 0;
++  return shared.missing.exchange(0);
++}
++
++bool CLogQueue::Finish(const std::string& file)
++{
++  const std::string name = MemoryFile(file);
++  const CFile memory(open(name.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC));
++  if (!memory)
++    return false;
++  struct stat info{};
++  if (!IsOwn(memory.Get(), info) || flock(memory.Get(), LOCK_EX | LOCK_NB) != 0)
++    return false; // (its Kodi is still there)
++  // Whatever it holds, nobody else will want it
++  unlink(name.c_str());
++  if (info.st_size != static_cast<off_t>(sizeof(Shared)))
++    return false;
++  void* const mapped = mmap(nullptr, sizeof(Shared), PROT_READ, MAP_SHARED, memory.Get(), 0);
++  if (mapped == MAP_FAILED)
++    return false;
++  const Shared& shared = *static_cast<const Shared*>(mapped);
++  std::string lines;
++  const uint64_t said = shared.said, written = shared.written, start = shared.start;
++  const uint64_t missing = shared.missing;
++  if (shared.magic == MAGIC && said >= written && said - written <= SIZE)
++    for (uint64_t at = written; at != said;)
++    {
++      const size_t size = std::min(static_cast<size_t>(said - at), SIZE - at % SIZE);
++      lines.append(shared.lines + at % SIZE, size);
++      at += size;
++    }
++  munmap(mapped, sizeof(Shared));
++  if (missing > 0 && missing < UINT32_MAX)
++    lines += std::string(51, ' ') + std::to_string(missing) + " lines are missing here\n";
++  if (lines.empty())
++    return false;
++
++  const CFile log(open(file.c_str(), O_RDWR | O_APPEND | O_CLOEXEC));
++  if (!log)
++    return false;
++  // The write that was under way when it ended can have left more in the file than was noted
++  std::string_view rest = lines;
++  const off_t size = SizeOf(log.Get());
++  const off_t noted = static_cast<off_t>(start + written);
++  if (size > noted && static_cast<uint64_t>(size - noted) <= rest.size())
++  {
++    std::string there(size - noted, '\0');
++    if (pread(log.Get(), there.data(), there.size(), noted) == static_cast<ssize_t>(there.size()) &&
++        rest.starts_with(there))
++      rest.remove_prefix(there.size());
++  }
++  while (!rest.empty())
++  {
++    const ssize_t done = WriteFile(log.Get(), rest.data(), rest.size());
++    if (done <= 0)
++      break;
++    rest.remove_prefix(done);
++  }
++  return true;
++}
+diff --git a/xbmc/platform/linux/LogQueue.h b/xbmc/platform/linux/LogQueue.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5af4b7e477dcfc557eaf3aec79e858fc20c7ddc
+--- /dev/null
++++ b/xbmc/platform/linux/LogQueue.h
+@@ -0,0 +1,89 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++#include <string_view>
++
++#include <sys/types.h>
++
++/*!
++ * \brief Hades: the lines of the log on their way to its file, so that whoever says something in
++ *        the log never waits for the disk
++ *
++ * A write to a file can wait for the disk even if it only goes to the cache of the kernel: the time
++ * of the file goes into the journal of ext4, and while the journal is being written, on a slow USB
++ * drive with other work, that took 0.7 s. In the thread of the sound that is a dropout (issue #75).
++ *
++ * The lines go to memory, in the order in which they are said, and a thread of its own writes them.
++ * That memory belongs to a file in /dev/shm and not to the process. If Kodi crashes or is killed,
++ * the lines that were still there stay, and Finish() puts them at the end of the log: as soon as
++ * Kodi is gone (kodi-log-finish, LibreELEC), or when it starts again. Only the lines that a power
++ * cut catches there are lost, like those that the kernel had not written to the disk yet.
++ *
++ * The memory is limited. If the disk stops for so long that it fills up, the lines that do not fit
++ * are counted, and the log says how many are missing, and where.
++ *
++ * It uses nothing else of Kodi, as kodi-log-finish is made of it too.
++ */
++class CLogQueue
++{
++public:
++  static constexpr size_t SIZE = 4 * 1024 * 1024; //!< some 28000 lines
++  using Write = std::function<ssize_t(int file, const void* data, size_t size)>;
++
++  /*!
++   * \brief For a file that is there or can be made, whose previous queue is finished (Finish())
++   * \param write how the thread writes, for the tests
++   * \return null when there cannot be one: whoever writes the log has to write to the file
++   */
++  static std::unique_ptr<CLogQueue> Create(const std::string& file, Write write = {});
++
++  //! Waits until everything is in the file, but no longer than a few seconds: what a disk that does
++  //! not answer leaves in memory is for Finish()
++  ~CLogQueue();
++
++  CLogQueue(const CLogQueue&) = delete;
++  CLogQueue& operator=(const CLogQueue&) = delete;
++
++  /*!
++   * \brief One line, with its line break. One thread at a time (the mutex of the log). It never
++   *        waits for the disk.
++   */
++  void Push(std::string_view line);
++
++  /*!
++   * \brief How many lines did not fit, once there is room again
++   *
++   * The caller says so in the log with the next Push(), and until then nothing else goes in: the
++   * place of the note is the place of the lines.
++   */
++  uint64_t TakeMissing();
++
++  /*!
++   * \brief The lines that a Kodi that is gone left in memory for this file go to its end
++   *
++   * Those that it had already written, but had not noted down, are not repeated.
++   * \return whether there were any
++   */
++  static bool Finish(const std::string& file);
++
++  //! Where the lines of a log file wait
++  static std::string MemoryFile(const std::string& file);
++
++private:
++  struct Shared;
++  struct State;
++  explicit CLogQueue(std::shared_ptr<State> state) : m_state(std::move(state)) {}
++  std::shared_ptr<State> m_state;
++};
+diff --git a/xbmc/platform/linux/QueuedLogSink.h b/xbmc/platform/linux/QueuedLogSink.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffb8ba359c4b687293f84dd0890af252c859c770
+--- /dev/null
++++ b/xbmc/platform/linux/QueuedLogSink.h
+@@ -0,0 +1,55 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "LogQueue.h"
++
++#include <memory>
++#include <utility>
++
++#include <spdlog/details/null_mutex.h>
++#include <spdlog/sinks/base_sink.h>
++
++/*!
++ * \brief Hades: the file of the log, written by a thread of its own (CLogQueue)
++ *
++ * Each line is made here, by the thread that says it, with the time at which it said it. The
++ * asynchronous loggers of spdlog keep their messages in the memory of the process, where a crash
++ * takes them away, count them and not their size, and do not say in the log that some are missing.
++ */
++class CQueuedLogSink : public spdlog::sinks::base_sink<spdlog::details::null_mutex>
++{
++public:
++  explicit CQueuedLogSink(std::unique_ptr<CLogQueue> queue) : m_queue(std::move(queue)) {}
++
++protected:
++  void sink_it_(const spdlog::details::log_msg& msg) override
++  {
++    if (const uint64_t missing = m_queue->TakeMissing(); missing > 0)
++    {
++      const std::string text =
++          fmt::format("{} lines are missing here: the disk of the log took too long", missing);
++      Queue({msg.time, {}, msg.logger_name, spdlog::level::warn, text});
++    }
++    Queue(msg);
++  }
++
++  // (nobody waits for the disk: the thread writes each line as soon as it can)
++  void flush_() override {}
++
++private:
++  void Queue(const spdlog::details::log_msg& msg)
++  {
++    spdlog::memory_buf_t line;
++    formatter_->format(msg, line);
++    m_queue->Push({line.data(), line.size()});
++  }
++
++  std::unique_ptr<CLogQueue> m_queue;
++};
+diff --git a/xbmc/platform/linux/test/CMakeLists.txt b/xbmc/platform/linux/test/CMakeLists.txt
+index 84705d3d2a303b8c0bdeaf4e1f283b0331c44771..d0e8826fc46e0ef9957a9538893aeed294a6a283 100644
+--- a/xbmc/platform/linux/test/CMakeLists.txt
++++ b/xbmc/platform/linux/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ list(APPEND SOURCES TestHadesBootState.cpp
++                    TestLogQueue.cpp
+                     TestSysfsPath.cpp)
+ 
+ core_add_test_library(linux_test)
+diff --git a/xbmc/platform/linux/test/TestLogQueue.cpp b/xbmc/platform/linux/test/TestLogQueue.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6015ca4e7b67bce89f96a88873eb07b6580dc16
+--- /dev/null
++++ b/xbmc/platform/linux/test/TestLogQueue.cpp
+@@ -0,0 +1,483 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "platform/linux/LogQueue.h"
++#include "platform/linux/QueuedLogSink.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <csignal>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <gtest/gtest.h>
++#include <spdlog/logger.h>
++#include <spdlog/sinks/basic_file_sink.h>
++#include <spdlog/sinks/dist_sink.h>
++#include <spdlog/sinks/dup_filter_sink.h>
++#include <stdlib.h>
++#include <sys/resource.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++using namespace std::chrono_literals;
++
++namespace
++{
++using Clock = std::chrono::steady_clock;
++
++double Ms(Clock::duration time)
++{
++  return std::chrono::duration<double, std::milli>(time).count();
++}
++
++std::string Line(int number)
++{
++  return "line " + std::to_string(number) + " of the log\n";
++}
++
++std::string Lines(int from, int to)
++{
++  std::string all;
++  for (int i = from; i < to; ++i)
++    all += Line(i);
++  return all;
++}
++
++struct TestLogQueue : testing::Test
++{
++  void SetUp() override
++  {
++    auto pattern = (std::filesystem::temp_directory_path() / "log-XXXXXX").string();
++    ASSERT_NE(nullptr, mkdtemp(pattern.data()));
++    folder = pattern;
++    file = folder / "kodi.log";
++    std::ofstream(file) << BOM;
++  }
++  void TearDown() override
++  {
++    EXPECT_FALSE(std::filesystem::exists(CLogQueue::MemoryFile(file)));
++    if (!folder.empty())
++      std::filesystem::remove_all(folder);
++  }
++  std::string Content() const
++  {
++    std::ifstream input(file, std::ios::binary);
++    std::string text{std::istreambuf_iterator<char>(input), {}};
++    EXPECT_TRUE(text.starts_with(BOM));
++    return text.substr(std::min(text.size(), BOM.size()));
++  }
++  // What happens to the process of a Kodi, and how it ends
++  static int InAnotherKodi(const std::function<void()>& what)
++  {
++    const pid_t child = fork();
++    if (child == 0)
++    {
++      const rlimit none{0, 0};
++      setrlimit(RLIMIT_CORE, &none);
++      for (const int signal : {SIGSEGV, SIGABRT})
++        std::signal(signal, SIG_DFL);
++      what();
++      _exit(0);
++    }
++    int status = -1;
++    EXPECT_EQ(child, waitpid(child, &status, 0));
++    return status;
++  }
++
++  static inline const std::string BOM{"\xEF\xBB\xBF"};
++  std::filesystem::path folder, file;
++};
++
++// What the log had before, byte by byte: the times, the levels, the lines that are
++// repeated and those that go on below.
++TEST_F(TestLogQueue, WritesTheSameLog)
++{
++  const auto before = folder / "before.log";
++  std::ofstream(before) << BOM;
++  auto queue = CLogQueue::Create(file);
++  ASSERT_TRUE(queue);
++  EXPECT_TRUE(std::filesystem::exists(CLogQueue::MemoryFile(file)));
++  {
++    // (both behind the same filter: its own lines have the time at which it says them)
++    auto same = std::make_shared<spdlog::sinks::dup_filter_sink_st>(10s);
++    same->add_sink(std::make_shared<spdlog::sinks::basic_file_sink_st>(before.string(), false));
++    same->add_sink(std::make_shared<CQueuedLogSink>(std::move(queue)));
++    spdlog::sinks::dist_sink_mt all;
++    all.add_sink(same);
++    all.set_pattern("%Y-%m-%d %T.%e T:%-5t %7l <%n>: %v");
++    const spdlog::log_clock::time_point start{std::chrono::seconds(1766361600)};
++    for (int i = 0; i < 4000; ++i)
++    {
++      const std::string text = i % 7 < 3        ? "the same one"
++                               : i % 11 == 0    ? "two\n                    lines"
++                               : i % 1000 == 13 ? std::string(100000, 'x')
++                                                : "number " + std::to_string(i);
++      all.log({start + std::chrono::milliseconds(17 * i), {}, i % 5 ? "general" : "audio",
++               static_cast<spdlog::level::level_enum>(i % 6), text});
++      all.flush();
++    }
++  }
++  std::ifstream input(before, std::ios::binary);
++  const std::string wanted{std::istreambuf_iterator<char>(input), {}};
++  EXPECT_GT(wanted.size(), 400000u);
++  EXPECT_NE(std::string::npos, wanted.find("Skipped 2 duplicate messages.."));
++  EXPECT_TRUE(wanted == BOM + Content());
++}
++
++// Each write takes 400 ms, as on the drive of issue #75 and worse. The threads that
++// speak meanwhile do not notice, and each one's lines keep their order.
++TEST_F(TestLogQueue, NobodyWaitsForTheDisk)
++{
++  std::atomic<int> writes{0};
++  auto queue = CLogQueue::Create(file,
++                                 [&writes](int fd, const void* data, size_t size)
++                                 {
++                                   ++writes;
++                                   std::this_thread::sleep_for(400ms);
++                                   return ::write(fd, data, size);
++                                 });
++  ASSERT_TRUE(queue);
++  constexpr int THREADS = 4, EACH = 200;
++  std::mutex log;
++  std::vector<double> worst(THREADS);
++  {
++    std::vector<std::jthread> threads;
++    for (int t = 0; t < THREADS; ++t)
++      threads.emplace_back(
++          [&, t]
++          {
++            for (int i = 0; i < EACH; ++i)
++            {
++              const auto start = Clock::now();
++              {
++                std::lock_guard lock(log);
++                queue->Push(std::to_string(t) + ' ' + std::to_string(i) + '\n');
++              }
++              worst[t] = std::max(worst[t], Ms(Clock::now() - start));
++              std::this_thread::sleep_for(5ms);
++            }
++          });
++  }
++  for (const double ms : worst)
++    EXPECT_LT(ms, 250);
++  queue.reset();
++  EXPECT_GE(writes, 2);
++  std::vector<int> next(THREADS, 0);
++  std::ifstream input(file);
++  input.ignore(BOM.size());
++  for (int t, i; input >> t >> i;)
++  {
++    ASSERT_TRUE(t >= 0 && t < THREADS);
++    EXPECT_EQ(next[t]++, i);
++  }
++  EXPECT_EQ(std::vector<int>(THREADS, EACH), next);
++}
++
++// A line is in the file at once when the disk is quick, with nobody saying another.
++TEST_F(TestLogQueue, ALineAloneIsWritten)
++{
++  auto queue = CLogQueue::Create(file);
++  ASSERT_TRUE(queue);
++  for (int i = 0; i < 50; ++i)
++  {
++    queue->Push(Line(i));
++    const auto start = Clock::now();
++    while (Content() != Lines(0, i + 1) && Ms(Clock::now() - start) < 5000)
++      std::this_thread::sleep_for(200us);
++    ASSERT_EQ(Lines(0, i + 1), Content());
++  }
++}
++
++// Nor is one that is said just when the thread goes to sleep, at any moment of
++// it, left for the next one.
++TEST_F(TestLogQueue, ALineWakesTheThreadThatGoesToSleep)
++{
++  std::atomic<int> written{0}, delay{0};
++  auto queue = CLogQueue::Create(file,
++                                 [&written, &delay](int, const void*, size_t size)
++                                 {
++                                   const int turns = delay;
++                                   written += static_cast<int>(size);
++                                   for (volatile int turn = 0; turn < turns; turn = turn + 1)
++                                     ;
++                                   return static_cast<ssize_t>(size);
++                                 });
++  ASSERT_TRUE(queue);
++  for (int i = 0; i < 100000; ++i)
++  {
++    delay = i % 500;
++    queue->Push("\n");
++    long looks = 0;
++    const auto start = Clock::now();
++    while (written <= i && (++looks % 1000 != 0 || Ms(Clock::now() - start) < 5000))
++      ;
++    ASSERT_EQ(i + 1, written);
++  }
++}
++
++// Kodi crashes, stops itself or is killed, with a disk that has written nothing of
++// 500 lines, or a part that it did not get to note down.
++TEST_F(TestLogQueue, WhatWasSaidOutlivesKodi)
++{
++  for (const int signal : {SIGSEGV, SIGABRT, SIGKILL})
++    for (const size_t caught : {0u, 3000u})
++    {
++      SCOPED_TRACE(std::to_string(signal) + ' ' + std::to_string(caught));
++      std::ofstream(file) << BOM;
++      const int status = InAnotherKodi(
++          [&]
++          {
++            std::atomic<bool> writing{false};
++            auto queue = CLogQueue::Create(file,
++                                           [&](int fd, const void* data, size_t size) -> ssize_t
++                                           {
++                                             if (size < 6000)
++                                               return ::write(fd, data, size);
++                                             if (caught)
++                                               (void)!::write(fd, data, caught);
++                                             writing = true;
++                                             for (;;)
++                                               pause();
++                                           });
++            queue->Push(Line(0));
++            while (std::filesystem::file_size(file) == BOM.size())
++              std::this_thread::sleep_for(1ms);
++            queue->Push(Lines(1, 400));
++            while (!writing)
++              std::this_thread::sleep_for(1ms);
++            for (int i = 400; i < 500; ++i)
++              queue->Push(Line(i));
++            kill(getpid(), signal);
++            for (;;)
++              pause();
++          });
++      EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == signal);
++      EXPECT_EQ(Line(0).size() + caught, Content().size());
++      EXPECT_TRUE(CLogQueue::Finish(file));
++      EXPECT_EQ(Lines(0, 500), Content());
++      EXPECT_FALSE(CLogQueue::Finish(file));
++      EXPECT_EQ(Lines(0, 500), Content());
++      // The next Kodi has a queue of its own.
++      auto next = CLogQueue::Create(file);
++      ASSERT_TRUE(next);
++      next->Push(Line(500));
++      next.reset();
++      EXPECT_EQ(Lines(0, 501), Content());
++    }
++}
++
++// Kodi ends well, and the disk does not answer: it does not wait for ever.
++TEST_F(TestLogQueue, ADiskThatDoesNotAnswerDoesNotKeepKodi)
++{
++  const auto start = Clock::now();
++  const int status = InAnotherKodi(
++      [&]
++      {
++        auto queue = CLogQueue::Create(file,
++                                       [](int, const void*, size_t) -> ssize_t
++                                       {
++                                         for (;;)
++                                           pause();
++                                       });
++        for (int i = 0; i < 20; ++i)
++          queue->Push(Line(i));
++        queue.reset();
++      });
++  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++  EXPECT_LT(Ms(Clock::now() - start), 12000);
++  EXPECT_EQ("", Content());
++  EXPECT_TRUE(CLogQueue::Finish(file));
++  EXPECT_EQ(Lines(0, 20), Content());
++}
++
++// The disk stops for so long that the memory fills up. The log says how many lines
++// are missing, once, and where.
++TEST_F(TestLogQueue, SaysHowManyLinesAreMissing)
++{
++  std::atomic<bool> stuck{true};
++  auto queue = CLogQueue::Create(file,
++                                 [&stuck](int fd, const void* data, size_t size)
++                                 {
++                                   while (stuck)
++                                     std::this_thread::sleep_for(1ms);
++                                   return ::write(fd, data, size);
++                                 });
++  ASSERT_TRUE(queue);
++  CQueuedLogSink sink(std::move(queue));
++  sink.set_pattern("%l %v");
++  const std::string text(1000, 'x');
++  const auto say = [&sink](const std::string& what)
++  { sink.log({spdlog::log_clock::now(), {}, "general", spdlog::level::info, what}); };
++  const int fit = CLogQueue::SIZE / (text.size() + 6);
++  for (int i = 0; i < fit + 123; ++i)
++    say(text);
++  // (it says nothing while there is no room, and what comes meanwhile is missing too)
++  stuck = false;
++  const auto start = Clock::now();
++  int after = 0;
++  std::string content;
++  do
++  {
++    say("after " + std::to_string(after++));
++    std::this_thread::sleep_for(20ms);
++    content = Content();
++  } while (content.find("after") == std::string::npos && Ms(Clock::now() - start) < 20000);
++  EXPECT_EQ(fit, std::count(content.begin(), content.end(), 'x') / 1000);
++  const auto note = content.find("warning ");
++  ASSERT_NE(std::string::npos, note);
++  EXPECT_EQ(fit * (text.size() + 6), note);
++  const int missing = std::stoi(content.substr(note + 8));
++  const auto first = content.find("after ");
++  EXPECT_EQ(123 + std::stoi(content.substr(first + 6)), missing);
++  EXPECT_EQ("warning " + std::to_string(missing) +
++                " lines are missing here: the disk of the log took too long\ninfo ",
++            content.substr(note, first - note));
++  EXPECT_EQ(std::string::npos, content.find("missing", note + 40));
++}
++
++// They are still missing if Kodi ends before it can say so.
++TEST_F(TestLogQueue, SaysItAlsoWhenKodiIsGone)
++{
++  const std::string line = std::string(999, 'x') + '\n';
++  const int fit = CLogQueue::SIZE / line.size();
++  InAnotherKodi(
++      [&]
++      {
++        auto queue = CLogQueue::Create(file,
++                                       [](int, const void*, size_t) -> ssize_t
++                                       {
++                                         for (;;)
++                                           pause();
++                                       });
++        for (int i = 0; i < fit + 45; ++i)
++          queue->Push(line);
++        kill(getpid(), SIGKILL);
++      });
++  EXPECT_TRUE(CLogQueue::Finish(file));
++  const auto content = Content();
++  EXPECT_EQ(fit * line.size(), content.find(' '));
++  EXPECT_TRUE(content.ends_with(" 45 lines are missing here\n"));
++}
++
++// A full disk keeps the lines waiting, and they go in when there is room again.
++TEST_F(TestLogQueue, AFullDiskIsTriedAgain)
++{
++  std::atomic<int> room{40};
++  auto queue = CLogQueue::Create(file,
++                                 [&room](int fd, const void* data, size_t size) -> ssize_t
++                                 {
++                                   const auto part = std::min(size, static_cast<size_t>(room));
++                                   if (part == 0)
++                                   {
++                                     errno = ENOSPC;
++                                     return -1;
++                                   }
++                                   room -= static_cast<int>(part);
++                                   return ::write(fd, data, part);
++                                 });
++  ASSERT_TRUE(queue);
++  for (int i = 0; i < 100; ++i)
++    queue->Push(Line(i));
++  std::this_thread::sleep_for(300ms);
++  EXPECT_EQ(Lines(0, 100).substr(0, 40), Content());
++  room = 1000000;
++  const auto start = Clock::now();
++  while (Content() != Lines(0, 100) && Ms(Clock::now() - start) < 10000)
++    std::this_thread::sleep_for(20ms);
++  EXPECT_EQ(Lines(0, 100), Content());
++}
++
++TEST_F(TestLogQueue, KeepsMoreThanItsMemoryInOrder)
++{
++  auto queue = CLogQueue::Create(file);
++  ASSERT_TRUE(queue);
++  // (sizes that do not divide the memory: the lines go round its end)
++  constexpr int COUNT = 300000;
++  for (int i = 0; i < COUNT; ++i)
++  {
++    queue->Push(Line(i));
++    if (i % 1000 == 999)
++      while (std::filesystem::file_size(file) + CLogQueue::SIZE / 2 < Lines(0, 1).size() * i)
++        std::this_thread::sleep_for(1ms);
++  }
++  EXPECT_EQ(0u, queue->TakeMissing());
++  queue.reset();
++  EXPECT_TRUE(Lines(0, COUNT) == Content());
++}
++
++TEST_F(TestLogQueue, CutsWhatWouldPushOutTheRest)
++{
++  auto queue = CLogQueue::Create(file);
++  ASSERT_TRUE(queue);
++  queue->Push(Line(0));
++  queue->Push(std::string(CLogQueue::SIZE * 2, 'x') + '\n');
++  queue->Push(Line(1));
++  queue.reset();
++  const auto content = Content();
++  EXPECT_EQ(Line(0).size() + CLogQueue::SIZE / 2 + Line(1).size(), content.size());
++  EXPECT_TRUE(content.ends_with("x [cut here]\n" + Line(1)));
++}
++
++// Kodi forks to start a program, and says in the log that it could not.
++TEST_F(TestLogQueue, AChildDoesNotTouchTheQueueOfItsParent)
++{
++  auto queue = CLogQueue::Create(file);
++  ASSERT_TRUE(queue);
++  for (int i = 0; i < 20; ++i)
++  {
++    const int status = InAnotherKodi([&] { queue->Push("child\n"); });
++    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++  }
++  std::string wanted;
++  for (int i = 0; i < 20; ++i)
++    wanted += "child\n";
++  EXPECT_EQ(wanted, Content());
++  queue->Push(Line(0));
++  queue.reset();
++  EXPECT_EQ(wanted + Line(0), Content());
++}
++
++TEST_F(TestLogQueue, IsOfOneKodi)
++{
++  auto queue = CLogQueue::Create(file);
++  ASSERT_TRUE(queue);
++  queue->Push(Line(0));
++  // A second Kodi with the same log writes to the file itself, and does not take
++  // the lines of this one.
++  EXPECT_FALSE(CLogQueue::Create(file));
++  EXPECT_FALSE(CLogQueue::Finish(file));
++  EXPECT_TRUE(std::filesystem::exists(CLogQueue::MemoryFile(file)));
++  // Another log has another one, however its folder is written.
++  EXPECT_NE(CLogQueue::MemoryFile(file), CLogQueue::MemoryFile(folder / "other.log"));
++  EXPECT_EQ(CLogQueue::MemoryFile(file), CLogQueue::MemoryFile(folder / "." / "kodi.log"));
++  queue.reset();
++  EXPECT_EQ(Line(0), Content());
++  EXPECT_FALSE(CLogQueue::Create(folder / "nothing" / "kodi.log"));
++
++  // What is not one of ours is not read as lines, and is not in the way either.
++  const auto memory = CLogQueue::MemoryFile(file);
++  std::ofstream(memory) << "something else";
++  EXPECT_FALSE(CLogQueue::Finish(file));
++  EXPECT_EQ(Line(0), Content());
++  const auto other = folder / "other";
++  std::ofstream(other) << "of another program";
++  std::filesystem::create_symlink(other, memory);
++  EXPECT_FALSE(CLogQueue::Finish(file));
++  EXPECT_FALSE(CLogQueue::Create(file));
++  EXPECT_EQ(18u, std::filesystem::file_size(other));
++  std::filesystem::remove(memory);
++}
++} // unnamed namespace
+diff --git a/xbmc/utils/log.cpp b/xbmc/utils/log.cpp
+index 5aa33fdce0bcb6e9e8de0bdd75b34fe7add39af9..ebca44ed64796c94a05a0423705087ad3fc8cc75 100644
+--- a/xbmc/utils/log.cpp
++++ b/xbmc/utils/log.cpp
+@@ -31,6 +31,10 @@
+ #include <spdlog/sinks/dist_sink.h>
+ #include <spdlog/sinks/dup_filter_sink.h>
+ 
++#if defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
++#include "platform/linux/QueuedLogSink.h"
++#endif
++
+ namespace
+ {
+ constexpr unsigned char Utf8Bom[3] = {0xEF, 0xBB, 0xBF};
+@@ -83,6 +87,16 @@ constexpr auto componentMap = make_map<int, ComponentInfo>({
+ });
+ // clang-format on
+ 
++// Hades: on Linux a thread of its own writes the file, so that a slow disk never stops the one that says
++// something, such as the one of the sound (QueuedLogSink.h)
++spdlog::sink_ptr CreateFileSink(const spdlog_filename_t& file)
++{
++#if defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
++  if (auto queue = CLogQueue::Create(file))
++    return std::make_shared<CQueuedLogSink>(std::move(queue));
++#endif
++  return std::make_shared<spdlog::sinks::basic_file_sink_st>(file, false);
++}
+ } // unnamed namespace
+ 
+ CLog::CLog()
+@@ -155,6 +169,11 @@ void CLog::Initialize(const std::string& path)
+   const std::string filePath = filePathBase + LogFileExtension;
+   const std::string oldFilePath = filePathBase + ".old" + LogFileExtension;
+ 
++#if defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
++  // Hades: the last lines of a Kodi that crashed or was killed, if they are not in its log yet
++  CLogQueue::Finish(filePath);
++#endif
++
+   // handle old.log by deleting an existing old.log and renaming the last log to old.log
+   XFILE::CFile::Delete(oldFilePath);
+   XFILE::CFile::Rename(filePath, oldFilePath);
+@@ -169,10 +188,9 @@ void CLog::Initialize(const std::string& path)
+   // create the file sink within a duplicate filter sink
+   auto duplicateFilterSink =
+       std::make_shared<spdlog::sinks::dup_filter_sink_st>(std::chrono::seconds(10));
+-  auto basicFileSink = std::make_shared<spdlog::sinks::basic_file_sink_st>(
+-      m_platform->GetLogFilename(filePath), false);
+-  basicFileSink->set_pattern(LogPattern);
+-  duplicateFilterSink->add_sink(basicFileSink);
++  auto fileSink = CreateFileSink(m_platform->GetLogFilename(filePath));
++  fileSink->set_pattern(LogPattern);
++  duplicateFilterSink->add_sink(fileSink);
+   m_fileSink = duplicateFilterSink;
+ 
+   // add it to the existing sinks
