@@ -450,6 +450,8 @@ void TheWay()
     for (int i = 0; i < 2000 && p.Now().report.empty(); ++i)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Say(p.Now().report == "a report.txt" && w.report.find("Kind of display chosen: oled") != std::string::npos, "the report is written, with the kind of display");
+    const auto again = SheetOf(p.Now(), [](unsigned int) { return std::string(); }).choices;
+    Say(std::ranges::none_of(again, [](const Choice& one) { return one.does.what == Press::REPORT; }), "... once: it is not offered again");
     Say(p.Then(Press::KEEP, 0, Step::KEPT) && w.keeps == 1 && w.keptKind == "oled", "it is kept");
     const double was = Far(w, {}, w.bench.Truth({1, 1, 1})[1]), is = Far(w, w.kept.correction, w.kept.white);
     Say(is < 0.35 * was, "and by the display itself, how far it is from what it should be went from " + std::to_string(was) + " to " + std::to_string(is));
@@ -923,7 +925,8 @@ void AtRandom(int many)
 
 std::map<unsigned int, std::string> g_words; // the English ones
 
-bool ReadWords(const char* path)
+// \param says "msgid \"" of the English ones; "msgstr \"" of another language, over them
+bool ReadWords(const char* path, std::string_view says = "msgid \"")
 {
   std::ifstream file(path);
   std::string line;
@@ -932,9 +935,9 @@ bool ReadWords(const char* path)
   {
     if (line.starts_with("msgctxt \"#"))
       id = static_cast<unsigned int>(std::stoul(line.substr(10)));
-    else if (id && line.starts_with("msgid \""))
+    else if (id && line.starts_with(says) && line.size() > says.size() + 1)
     {
-      g_words[id] = line.substr(7, line.size() - 8);
+      g_words[id] = line.substr(says.size(), line.size() - says.size() - 1);
       id = 0;
     }
   }
@@ -1008,9 +1011,6 @@ void Offered(int many)
       // (on: whoever goes back all the time sees little of it)
       if (!one.can || ((one.does.what == Press::BACK || one.does.what == Press::UNDO) && dice(4)))
         continue;
-      // (a report that was written before says the same)
-      if (one.does.what == Press::REPORT && !now.report.empty())
-        continue;
       offered[step].insert(one.label + one.value);
       ++times[step + one.label];
       ++pressed, ++i;
@@ -1068,6 +1068,86 @@ void Offered(int many)
         }
   Say(!scares, "and none of it makes anybody think that their computer is no good");
 }
+// Some of its screens, as a phone is told them (WebMeter.cpp), in JSON: the test of the page has them for Kodi's
+// (hades-web/tests/page/sheets.json)
+bool g_tight = false;
+void Sheets()
+{
+  const auto words = [](unsigned int id) { return g_words[id]; };
+  const auto quoted = [](const std::string& text)
+  {
+    std::string out = "\"";
+    for (const char c : text)
+      out += c == '"' || c == '\\' ? std::string("\\") + c : c == '\n' ? "\\n" : std::string(1, c);
+    return out + '"';
+  };
+  const auto put = [&](const char* name, const State& s, const char* more = "")
+  {
+    const Sheet sheet = SheetOf(s, words);
+    // (what the window of the TV has room for: a button, 36 letters; two lines over the numbers, 76)
+    const auto letters = [](const std::string& text) { return std::count_if(text.begin(), text.end(), [](char c) { return (c & 0xc0) != 0x80; }); };
+    const auto fits = [&](const std::string& text, int most)
+    {
+      if (letters(text) > most)
+        std::fprintf(stderr, "FAIL: of \"%s\", \"%s\" has no room\n", name, text.c_str()), g_tight = true;
+    };
+    for (const Choice& one : sheet.choices)
+      fits(one.label, 36);
+    if (!sheet.numbers.empty())
+      fits(sheet.text, 76);
+    std::string out = "  \"" + std::string(name) + "\": {\"n\": " + std::to_string(sheet.screen) + ", \"title\": " + quoted(sheet.title) + ",\n   \"text\": " +
+                      quoted(sheet.text) + ",\n   \"note\": " + quoted(sheet.note) + ", \"first\": " + std::to_string(sheet.first);
+    if (sheet.part >= 0)
+      out += ", \"part\": " + std::to_string(sheet.part);
+    out += ", \"numbers\": [";
+    for (const Reached& one : sheet.numbers)
+      out += (&one == sheet.numbers.data() ? "" : ", ") + ('[' + quoted(one.name) + ", " + quoted(one.before) + ", " + quoted(one.after) + ']');
+    out += "],\n   \"choices\": [";
+    for (const Choice& one : sheet.choices)
+    {
+      out += &one == sheet.choices.data() ? "" : ",\n    ";
+      out += "{\"d\": " + quoted(NameOf(one.does)) + (one.does.text.empty() ? "" : ", \"f\": " + quoted(one.does.text)) + ", \"n\": " + quoted(one.label);
+      out += (one.note.empty() ? "" : ", \"h\": " + quoted(one.note)) + (one.value.empty() ? "" : ", \"v\": " + quoted(one.value));
+      out += std::string(", \"can\": ") + (one.can ? "true" : "false") + ", \"is\": " + (one.is ? "true" : "false") + '}';
+    }
+    std::printf("%s]%s}%s\n", out.c_str(), more, std::string_view(name) == "kept" ? "" : ",");
+  };
+  std::printf(" {\n");
+  State s;
+  s.step = Step::WELCOME;
+  put("none", s);
+  s.plugged = {"i1Display, ColorChecker Display, ColorMunki Display"};
+  s.undo[0] = {true, "12/22/2026"};
+  put("offer", s);
+  s.screen = 7;
+  put("welcome", s);
+  s.step = Step::FILM, ++s.screen;
+  put("film", s);
+  s.step = Step::CODES, ++s.screen;
+  put("codes", s, ", \"wants\": \"codes\"");
+  s.step = Step::BUSY, ++s.screen;
+  put("busy", s);
+  s.step = Step::AIM, s.light = 24.6, s.steady = true, ++s.screen;
+  put("aim", s);
+  s.step = Step::KIND, s.files = {"LG C5.ccss"}, ++s.screen;
+  put("kind", s, ", \"wants\": \"correction\"");
+  s.step = Step::SIGNAL, s.display.hdr = "none", ++s.screen;
+  put("signal", s);
+  s.step = Step::AMOUNT, s.minutes = {2.1, 6.4, 11.8}, s.advanced = true, ++s.screen;
+  put("amount", s);
+  s.step = Step::MEASURING, s.stage = Stage::COLOURS, s.done = 44, s.of = 120, s.left = 310.0, ++s.screen;
+  put("measuring", s);
+  s.step = Step::RESULT, ++s.screen;
+  s.result.before.mean = 16.8, s.result.after.mean = 0.6, s.result.greysBefore.mean = 10.1, s.result.greysAfter.mean = 0.3;
+  s.result.white = 129.0, s.facts.white = 142.5, s.facts.gamma = 2.21, s.facts.black[1] = 0.02;
+  s.result.greys = s.result.cube = true;
+  put("result", s);
+  s.result.greys = s.result.cube = false, ++s.screen;
+  put("same", s);
+  s.step = Step::KEPT, s.undoAfter = true, s.report = "Calibration report 2026-12-23.txt", ++s.screen;
+  put("kept", s, ", \"report\": \"Calibration report 2026-12-23.txt\"");
+  std::printf(" }");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -1076,6 +1156,19 @@ int main(int argc, char** argv)
   {
     std::printf("FAIL: no texts\n");
     return 2;
+  }
+  if (argc > 3 && std::string_view(argv[2]) == "sheets")
+  {
+    std::printf("{\n \"en_gb\":\n");
+    Sheets();
+    const bool there = ReadWords(argv[3], "msgstr \"");
+    // (Kodi's own, whose translations are not in its sources)
+    for (const auto& [id, text] : {std::pair{107u, "Sí"}, {190u, "Guardar"}, {335u, "Iniciar"}, {353u, "Negro"}, {15067u, "Cerrar"}, {63206u, "Volver"}})
+      g_words[id] = text;
+    std::printf(",\n \"es_es\":\n");
+    Sheets();
+    std::printf("\n}\n");
+    return g_tight ? 1 : there ? 0 : 2;
   }
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   if (const int many = argc > 2 ? std::atoi(argv[2]) : 0)

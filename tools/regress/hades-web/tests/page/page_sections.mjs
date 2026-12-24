@@ -8,7 +8,7 @@ import {readFileSync, readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {KEYED, NAME, sleep} from './browser.mjs';
 import {pq} from '../../../../../packages/mediacenter/hades-web/page/shape.js';
-import {CORRECTION, answers, byHand, lines, measured, pixels, told} from './kodi.mjs';
+import {CORRECTION, answers, byHand, guided, lines, measured, pixels, told} from './kodi.mjs';
 
 export function sections({LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
   const words = code => JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8')), T = words('en_gb');
@@ -79,6 +79,12 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     i.dispatchEvent(new Event('input', {bubbles: true})); i.dispatchEvent(new Event('change', {bubbles: true})); })()`);
   const pic = (more = {}) => ({...told(0).find(p => p[0] === 'pic')[2], ...more});
   const later = (far, ms) => orders(far, ms, true);
+  /** Presses what asks for a file, and gives it one of so many bytes: the page's own way, and not the browser's window */
+  const chooses = async (page, what, name, bytes) => {
+    await page.run(`{ const was = HTMLInputElement.prototype.click; HTMLInputElement.prototype.click = function () { HTMLInputElement.prototype.click = was;
+      const d = new DataTransfer(); d.items.add(new File([new Uint8Array(${bytes})], ${JSON.stringify(name)})); this.files = d.files; this.dispatchEvent(new Event('change', {bubbles: true})); }; }`);
+    return press(page, what);
+  };
   const DESK = {width: 1440, height: 900, touch: false, scale: 1};
 
   /** [name of the capture, section, what is pressed: the key of its text, its text, or a selector]; _ all of the page */
@@ -2339,6 +2345,167 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       return [page];
     },
 
+    /** The guide of a colour meter: its first screen, each kind of screen as the TV has it, what is given to it, and its files */
+    async meter(far, browser) {
+      const page = await enters(far, await browser.page(), 3), name = 'i1Display, ColorChecker Display, ColorMunki Display';
+      film(far);
+      const all = await house(far, browser, 0, a => a, told(0).filter(p => p[0] !== 'meter')), sheet = guided(0);
+      const plugged = [name], is = (n, more = {}) => far.tell('meter', 3, {n, plugged, ...more});
+      const on = (n, which, more) => is(n, {sheet: {...sheet[which], ...more}}), first = (which, more) => gives(far, '200', {...all[200], sheet: sheet[which], ...more});
+      const title = which => page.until(`document.querySelector('.meter h2')?.textContent === ${JSON.stringify(sheet[which].title)}`, 3000);
+      const shows = (which, words) => title(which).then(there => there && reads(page, '.meter p', words ?? sheet[which].text.split('\n')[0].slice(0, 60), 3000));
+      const row = what => page.run(`[...document.querySelectorAll('main button.row')].find(b => b.checkVisibility() && b.textContent.startsWith(${JSON.stringify(T.meter)}))${what}`);
+      const drop = (name, body, times = 1) => page.run(`(() => { const d = new DataTransfer();
+        d.items.add(new File([${JSON.stringify(body)}.repeat(${times})], ${JSON.stringify(name)}));
+        for (const type of ['dragenter', 'dragover', 'drop']) document.body.dispatchEvent(new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: d})); })()`);
+      await section(page, 'picture');
+      await press(page, 'tests');
+      check(await row('') === undefined, 'meter: a TV that cannot does not offer it');
+      first('none');
+      far.tell('meter', 3, {n: 1, plugged: []});
+      check(await page.until(`[...document.querySelectorAll('main button.row')].some(b => b.checkVisibility() && b.textContent.startsWith(${JSON.stringify(T.meter)}))`), 'meter: and one that can, does');
+      check((await row('?.textContent')).includes(T['meter.short']), 'meter: with what it is');
+      // with no meter: what it is, which ones, and nothing to press but to close it here
+      await press(page, 'meter');
+      check(await shows('none', 'ColorHug2'), 'meter: with none plugged in it says which ones there are');
+      await page.shot(join(pictures, '390-meter-none-en_gb.png'));
+      await does(far, 'meter: closed on the page alone', [], () => press(page, 'Close'), 400);
+      check(await page.until(`!document.querySelector('.veil')`), 'meter: it is closed');
+      // one is plugged in while a film plays: it is said, and nothing opens
+      first('offer');
+      is(2);
+      check(await says(page, 'meter.plugged', {name, place: `${T.picture} › ${T.tests}`}), 'meter: one that is plugged in is said');
+      check(await page.until(`${`[...document.querySelectorAll('main button.row')]`}.some(b => b.checkVisibility() && b.textContent.includes(${JSON.stringify(name)}))`), 'meter: and its row names it');
+      await page.shot(join(pictures, '390-meter-row-en_gb.png'), {whole: true});
+      check(!await page.run(`!!document.querySelector('.veil')`), 'meter: and nothing opens by itself where the TV only says so');
+      await press(page, 'meter');
+      check(await shows('offer', name), 'meter: the same first screen as the TV');
+      await does(far, 'meter: what there was before, with nothing on the TV', [['meterdo', '0.undo.0', '']], () => press(page, 'Put back what there was'));
+      check(await says(page, 'meter.undone'), 'meter: and it says that it is so');
+      await does(far, 'meter: it begins from here', [['meterdo', '0.next.0', '']], () => press(page, 'Start'));
+      // each screen of the TV is here, and what is pressed goes with the number of that screen
+      on(3, 'film');
+      check(await shows('film'), 'meter: a film is asked about before it is stopped');
+      await does(far, 'meter: no', [['meterdo', `${sheet.film.n}.back.0`, '']], () => press(page, 'No'));
+      on(4, 'codes');
+      check(await shows('codes') && await page.until(`document.querySelector('.meter a.far')?.getAttribute('href') === ${JSON.stringify(all[200].codes.from)}`), 'meter: where the file of the codes is, for a PC with no internet');
+      check(await page.run(`(a => a.target === '_blank' && /noreferrer/.test(a.rel))(document.querySelector('.meter a.far'))`) && !page.network?.length, 'meter: a link that somebody presses, and nothing else');
+      await page.shot(join(pictures, '390-meter-codes-en_gb.png'));
+      await does(far, 'meter: that file, whole', o => same(o.at(-1), ['metergive', 'codes', '', '3000000 bytes']) && o.slice(0, -1).every(q => q[0] === 'upload'), async () => {
+        await chooses(page, 'meter.codes.give', 'argyll.tar.xz', 3000000);
+      }, 3000);
+      check(await says(page, 'meter.codes.there'), 'meter: it has its codes');
+      gives(far, '202', {ok: false, why: 'bad'});
+      await chooses(page, 'meter.codes.give', 'other.tar.xz', 4000);
+      check(await says(page, 'meter.codes.not'), 'meter: another file is not that one, and it says so');
+      on(5, 'busy');
+      check(await shows('busy') && await page.until(`document.querySelector('.meter progress')?.position === -1`), 'meter: where it waits, that is seen');
+      on(6, 'aim');
+      check(await shows('aim') && await reads(page, '.meter .cap', '24.6 cd/m²'), 'meter: what it reads, as it reads it');
+      on(7, 'aim', {note: 'It reads 24.9 cd/m²'});
+      check(await reads(page, '.meter .cap', '24.9 cd/m²'), 'meter: and it goes on');
+      // (the TV went on, and this one was pressed on what there was: nothing, and it is not an error)
+      far.kodi('comes 201 nothing');
+      await far.sure();
+      await does(far, 'meter: two at once', [['meterdo', `${sheet.aim.n}.next.0`, '']], () => press(page, 'Check the meter'));
+      check(!await page.run(`!!document.querySelector('#say.on')`) || !await reads(page, '#say.on', T['no.level'], 200), 'meter: what comes late is no error');
+      far.kodi('comes 201 done');
+      on(8, 'kind');
+      check(await shows('kind') && await page.run(`[...document.querySelectorAll('.meter section .group .row')].filter(r => r.checkVisibility()).length`) === 14, 'meter: the kinds of display, a line each');
+      await page.shot(join(pictures, '390-meter-kind-en_gb.png'), {whole: true});
+      await does(far, 'meter: one of them', [['meterdo', `${sheet.kind.n}.pick.6`, '']], () => press(page, 'OLED LG'));
+      await does(far, 'meter: a file of somebody', [['meterdo', `${sheet.kind.n}.file.0`, 'LG C5.ccss']], () => press(page, 'LG C5.ccss'));
+      gives(far, '202', {ok: true, f: 'My TV.ccss'});
+      await does(far, 'meter: a correction from here', o => same(o.at(-1), ['metergive', 'correction', 'My TV.ccss', '3000 bytes']), () => chooses(page, 'meter.file', 'My TV.ccss', 3000), 700);
+      check(await says(page, 'meter.file.there', {name: 'My TV.ccss'}), 'meter: it is there');
+      gives(far, '202', {ok: false, why: 'read'});
+      await chooses(page, 'meter.file', 'photo.ccss', 3000);
+      check(await says(page, 'meter.file.not'), 'meter: what is no correction is not taken, and it says so');
+      on(9, 'signal');
+      check(await shows('signal', undefined) !== undefined && await page.run(`[...document.querySelectorAll('.meter .row')].find(r => r.textContent.startsWith('HDR')).disabled`), 'meter: what cannot be now is seen, with why, and is not pressed');
+      on(10, 'amount');
+      await does(far, 'meter: an advanced value goes to its next one', [['meterdo', `${sheet.amount.n}.colours.240`, '']], async () => {
+        await title('amount');
+        await press(page, 'Colours that are measured');
+      });
+      on(11, 'measuring');
+      check(await page.until(`document.querySelector('.meter progress')?.value === 36`), 'meter: how much of it is done');
+      await does(far, 'meter: a pause', [['meterdo', `${sheet.measuring.n}.back.0`, '']], () => press(page, 'Pause'));
+      check(await page.until(`!!document.querySelector('.veil')`), 'meter: and the panel stays with it');
+      on(12, 'result');
+      check(await title('result') && await reads(page, '.meter .row', '16.8 → 0.6') && await reads(page, '.meter .row', '142 → 129 cd/m²'), 'meter: before and after, in numbers');
+      await page.shot(join(pictures, '390-meter-result-en_gb.png'), {whole: true});
+      await does(far, 'meter: half and half on the TV', [['meterdo', `${sheet.result.n}.compare.0`, '']], () => press(page, 'See it, half and half'));
+      on(13, 'kept');
+      await title('kept');
+      gives(far, '204', 'LibreELEC Hades: a report\n');
+      await page.run(`window.kept = []; window.was = [URL.createObjectURL, HTMLAnchorElement.prototype.click]; URL.createObjectURL = b => (kept.push(b.size), 'blob:none'); HTMLAnchorElement.prototype.click = function() { kept.push(this.download); }`);
+      await press(page, 'meter.report.keep');
+      check(await page.until(`kept.length === 2`) && same(await page.run('kept'), [26, sheet.kept.report]), `meter: its report, kept here: ${await page.run('JSON.stringify(kept)')}`);
+      await page.run(`[URL.createObjectURL, HTMLAnchorElement.prototype.click] = was`);
+      await does(far, 'meter: closed from here, on the TV too', [['meterdo', `${sheet.kept.n}.back.0`, '']], () => press(page, 'Close'));
+      is(14);
+      check(await page.until(`!document.querySelector('.veil')`), 'meter: and here');
+      // it opens by itself when the TV opens it, once; closed here, the TV goes on
+      on(15, 'welcome');
+      check(await shows('welcome', name), 'meter: opened on the TV, it is here by itself');
+      await does(far, 'meter: closed with a key, and it goes on there', [], () => page.key('Escape'), 400);
+      on(16, 'aim');
+      await sleep(400);
+      check(!await page.run(`!!document.querySelector('.veil')`), 'meter: and it does not come back by itself');
+      check((await row('?.textContent')).includes(T['meter.on']), 'meter: its row says that it is under way');
+      is(17);
+      // its files, with the guide closed: a report and a correction, each out with two presses
+      await press(page, 'meter');
+      check(await reads(page, '.meter .opener b', all[200].reports[0]) && await reads(page, '.meter .opener b', 'LG C5.ccss'), 'meter: its files');
+      await does(far, 'meter: one is deleted, asked twice', [['meterout', 'LG C5.ccss']], async () => {
+        await page.run(`[...document.querySelectorAll('.meter .opener > .row')].find(r => r.textContent.startsWith('LG C5.ccss')).click()`);
+        await press(page, 'lut.out');
+        check((await later(far, 200)).every(o => o[0] !== 'meterout'), 'meter: not with one press');
+        await press(page, 'lut.out');
+      });
+      await page.key('Escape');
+      // a correction that is let go over the page
+      gives(far, '202', {ok: true, f: 'My TV.ccmx'});
+      await does(far, 'meter: a correction let go here', o => same(o.at(-1), ['metergive', 'correction', 'My TV.ccmx', '4 bytes']), () => drop('My TV.ccmx', 'CCMX'), 900);
+      check(await title('offer'), 'meter: and its panel opens');
+      await does(far, 'meter: one that is too large is not even sent', [], () => drop('huge.ccss', 'CCSS', 300000), 600);
+      return [page];
+    },
+    /** ... as it is seen: on a phone and on a computer, in the two languages */
+    async metertour(far, browser) {
+      const pages = [];
+      for (const [l, code] of [[0, 'en_gb'], [1, 'es_es']]) {
+        const page = await enters(far, await browser.page(), 4, 'Start');
+        idle(far);
+        await house(far, browser, l);
+        await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
+        for (const [width, height, touch] of [[390, 844, true], [1440, 900, false]]) {
+          await page.size(width, height, touch, touch ? 2 : 1);
+          await page.go(URL_);
+          await phase(page, 'in');
+          let n = 100 + width;
+          for (const [name, one] of Object.entries(guided(l)).filter(([name]) => name !== 'none' && name !== 'offer')) {
+            far.tell('meter', 3, {n: ++n, plugged: ['i1Display Pro'], sheet: one});
+            check(await page.until(`document.querySelector('.meter h2')?.textContent === ${JSON.stringify(one.title)}`, 5000), `${width} ${code}: ${name}`);
+            await sleep(450);
+            const bad = (await page.run(LAYOUT)).concat(await page.run(`(() => { const s = document.querySelector('.meter .sheet');
+              return s.scrollWidth > s.clientWidth + 1 ? ['the panel is ' + s.scrollWidth + ' wide'] : []; })()`));
+            check(!bad.length, `${width} ${code}: ${name}: ${bad.slice(0, 3)}`);
+            await page.shot(join(pictures, `${width}-meter-${name}-${code}.png`));
+          }
+          far.tell('meter', 3, {n: ++n, plugged: ['i1Display Pro']});
+          await far.sure();
+          for (let i = 0; i < 3 && await page.run("!!document.querySelector('.veil')"); ++i) {
+            await page.key('Escape');
+            await sleep(120);
+          }
+        }
+        pages.push(page);
+      }
+      return pages;
+    },
+
     /** A file of the page that does not come: it is asked for again; and if it does not either, that is what is said */
     async missing(far, browser) {
       const page = await enters(far, await browser.page(), 3), block = (...urls) => page.ask('Network.setBlockedURLs', {urls});
@@ -2443,6 +2610,13 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'room-too-late': ['room', 'room.js', `    if (came === 'nothing' && state.room?.place === place && mine === tray)\n      return go(true);\n`, ``, /used too late, they go again/],
     'room-for-nobody': ['room', 'room.js', `c.told.fits && button(`, `button(`, /for no speaker of here is not offered/],
     'room-out-at-once': ['room', 'room.js', `question(sure, t('room.out.sure'), t('room.out.yes'), () => ask('out'))`, `ask('out')`, /removed, not with one press/],
+    'meter-any-screen': ['meter', 'meter.js', '`${now.n}.${one.d}`', '`0.${one.d}`', /meter: no|meter: one of them/],
+    'meter-late-shouts': ['meter', 'meter.js', `lost: 'lost'};`, `lost: 'lost', nothing: 'no.level'};`, /comes late is no error/],
+    'meter-closes-tv': ['meter', 'meter.js', `if (!state.meter?.sheet && one.d === 'back.0')`, `if (false)`, /closed on the page alone/],
+    'meter-opens-always': ['meter', 'plugged.js', `now && !open && !covered()`, `now && !covered()`, /does not come back by itself/],
+    'meter-out-at-once': ['meter', 'meter.js', `question(ask, t('lut.out.sure'), t('lut.out'), async () => {`, `(async run => run())(async () => {`, /not with one press/],
+    'meter-any-size': ['meter', 'meter.js', `const MOST = 1 << 20`, `const MOST = 1 << 30`, /too large is not even sent/],
+    'meter-cannot-pressed': ['meter', 'meter.js', `value: c.v, disabled: !c.can,`, `value: c.v,`, /is not pressed/],
     'lut-no-clf': ['calibration', 'calibration.js', `.3dlut,.clf'`, `.3dlut'`, /the button offers them/],
     'lut-clf-nowhere': ['calibration', 'drop.js', `|cal|clf)$/i`, `|cal)$/i`, /also a \.clf/],
     'hand-on-unsaid': ['hand', 'look.js', `Object.keys(PARTS).filter(of => state.lut?.hand?.[of])`, `[]`, /with something of it on/],

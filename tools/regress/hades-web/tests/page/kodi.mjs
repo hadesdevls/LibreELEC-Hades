@@ -4,6 +4,7 @@
 // What Kodi would answer to the page, for page_test.mjs: a house with a film on, a library, some profiles, an equalizer
 // and three phones. In the shapes of xbmc/network/hadesweb (WebLibrary, WebSettings, WebPicture, WebSound, WebPc,
 // Moments, Actions), in English or in Spanish: the names of the settings and their help are those of Kodi.
+import {readFileSync} from 'node:fs';
 import {before, fixedOn, nits, pq as inPq} from '../../../../../packages/mediacenter/hades-web/page/shape.js';
 
 export const FILM = {s: 'play', title: 'First light', more: '2025', kind: 'video', t: 4679760, at: '@NOW', speed: 1, d: 7548000, seek: true,
@@ -164,6 +165,10 @@ export function lines(curve = null, of = 0, ...beside) {
 }
 
 /** language: 0 English, 1 Spanish */
+/** The screens of the guide of a colour meter, as Kodi says them (hades-meter/guide_test.cpp writes them): by their names */
+const GUIDED = JSON.parse(readFileSync(new URL('./sheets.json', import.meta.url), 'utf8'));
+export const guided = (l = 0) => GUIDED[l ? 'es_es' : 'en_gb'];
+
 export function answers(l = 0) {
   const w = (...both) => both[l] ?? both[0];
   const brief = (id, en, es, more = {}) => ({id, t: w(en, es), dir: false, art: true, show: '', ep: '', y: 2024, at: 0, of: 6900, seen: false, ...more});
@@ -311,6 +316,9 @@ export function answers(l = 0) {
       own(S.detail, 'normal', false), own(S.edges, 'normal', false), own(S.bands, 'normal', false), own(S.sharp, 'normal', false),
       ...FILM24.map(s => own(s, 'normal', !/scene|filmpeak/.test(s.id)))], film: {peak: 1000, w: 3840, h: 2160, r: 23.976, s: false, f: 'dv', dn: 'LG TV SSCR2'}},
     128: measured().told,
+    200: {sheet: guided(l).offer, corrections: ['LG C5.ccss'], reports: ['Calibration report 2026-12-23.txt'],
+      codes: {from: 'https://example.org/argyll.tar.xz', size: 6622868}},
+    202: {ok: true}, 204: 'LibreELEC Hades: a report\n',
     210: byHand(l), 212: {id: 800}, 213: lines(),
     142: {facts, plays: true, edid: '00ffffffffffff001e6d0100010101010122010380a05a780aee91a3544c9926'},
     143: {p: Array.from({length: 78}, (_, i) => [i * 60, 220 + 500 * Math.abs(Math.sin(i / 7)) * (i % 9 ? .6 : 1), 14 + 30 * Math.abs(Math.sin(i / 11)), 1000, 20, i === 40 ? 2 : 0]), d: 7548},
@@ -345,5 +353,6 @@ export const told = (l = 0) => [
   ['moments', 3, {v: 1, last: 0, all: [{id: 1, name: l ? 'Noche' : 'Night', at: '23:00'}]}],
   ['projector', 3, {brand: 'JVC'}],
   ['lut', 3, {sdr: {f: 'C5 Cinema 2.4.cube'}, hdr: {f: ''}, on: true, now: {k: 'hdr', s: 'tvled', f: '', d: ''}, half: false, n: 1}],
+  ['meter', 3, {n: 1, plugged: ['i1Display Pro']}],
   ['pc', 4, {report: {state: 'none'}, update: {state: 'current', version: '3.0'}, asking: false}],
 ];
