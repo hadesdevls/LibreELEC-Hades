@@ -86,6 +86,11 @@ dd if="$W/img" of="$W/part2" bs=512 skip=139264 count=65536 status=none 2> /dev/
 PATH=$TPATH debugfs -R 'ls -l /' "$W/part2" 2> /dev/null | grep -q '\.please_resize_me' &&
   [ "$(PATH=$TPATH debugfs -R 'cat /.hades-secureboot/key' "$W/part2" 2> /dev/null | wc -c)" = 4096 ]
 check "1f its storage: the mark of the first start and the key slot of 4096 bytes" $?
+PATH=$TPATH debugfs -R 'cat /.hades-setup/answers' "$W/part2" 2> /dev/null > "$W/answers"
+[ "$(wc -c < "$W/answers")" = 4096 ] && [ "$(tr -s '\n' < "$W/answers")" = "hades-setup-slot 1" ] &&
+  [ "$(PATH=$TPATH debugfs -R 'stat /.hades-setup/answers' "$W/part2" 2> /dev/null | grep -c 'Mode:  0600')" = 1 ] &&
+  [ "$(PATH=$TPATH debugfs -R 'stat /.hades-setup' "$W/part2" 2> /dev/null | grep -c 'Mode:  0700')" = 1 ]
+check "1j the file of what is answered in the installer: empty, 4096 bytes, its folder and it root's only" $?
 [ "$(tar -tf "$G/$NAME.ova" 2> /dev/null | sort | tr '\n' ' ')" = "$NAME.ovf $NAME.vmdk " ] && [ "$(made "$G")" = "$NAME.img.gz $NAME.img.gz.sha256 $NAME.ova $NAME.ova.sha256" ]
 st=$? m=$(made "$G")
 # (the status is taken before the message: a command substitution in it would set $? to its own)
@@ -126,6 +131,7 @@ fails 2f "the image not compressed, over an earlier run" pigz '[ "$1" = --best ]
 fails 2g "an archive cut short, over an earlier run" pigz \
   'if [ "$1" = --best ]; then "$real" "$@" || exit; truncate -s 65536 "${@: -1}.gz"; exit 0; fi' stale
 fails 2h "no checksum of the image" sha256sum 'case "$*" in *".img.gz"*) exit 1 ;; esac' stale
+fails 2i "the file of the answers of a wrong size" stat 'case "$*" in *".hades-setup/answers"*) echo 4095; exit 0 ;; esac'
 
 echo "MKIMAGE: $PASS checks passed, $FAILS failed"
 [ $FAILS = 0 ]

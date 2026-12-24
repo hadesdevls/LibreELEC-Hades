@@ -120,6 +120,9 @@ makeinstall_target() {
     cp ${PKG_DIR}/scripts/fs-resize ${INSTALL}/usr/lib/libreelec
     sed -e "s/@DISTRONAME@/${DISTRONAME}/g" \
         -i ${INSTALL}/usr/lib/libreelec/fs-resize
+    # Hades: what was answered in the installer, which fs-resize carries into the storage that it makes
+    cp ${PKG_DIR}/scripts/hades-first-setup ${INSTALL}/usr/lib/libreelec
+    chmod 0755 ${INSTALL}/usr/lib/libreelec/hades-first-setup
     # Hades: the setting "show the internal disks", which is the default entry of the boot menus of a
     # PC (syslinux.cfg, grub.cfg): see hades_bootmenu_default in scripts/init
     if [ ${TARGET_ARCH} = x86_64 ]; then

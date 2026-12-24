@@ -10,7 +10,8 @@
 #              (named_selftest), and the scheduler of run_partitions.py (test_partitions.py)
 #   mkimage    scripts/mkimage (mkimage_test.sh): an image made from stand-ins with the tools of REGRESS_LE_BUILD is whole
 #              and what it says, and a run where a step fails ends with an error and leaves nothing made under the
-#              image's name; the mkimage of REGRESS_SYSTEM_BEFORE must fail exactly the 8 checks of a step that fails
+#              image's name; the mkimage of REGRESS_SYSTEM_BEFORE must fail exactly the 9 checks of a step that fails,
+#              the one of VERSION.TXT and the one of the file for what is answered in the installer
 #   serial     the serial number of the boot partition that scripts/image makes (serial_test.sh): new for every image,
 #              also for two of a day at the same minute and second of two hours, and as blkid prints it; the
 #              scripts/image of REGRESS_SYSTEM_BEFORE must fail exactly those 2 checks
@@ -222,7 +223,7 @@ stage_mkimage() {
   before "$P" scripts/mkimage || { rg_item mkimage.before FAILED "no scripts/mkimage at $BEFORE"; return 1; }
   L=$RG_W/logs/mkimage.before.log
   rg_log "$L" bash "$HERE/mkimage_test.sh" "$REGRESS_LE_BUILD" "$P/scripts/mkimage" "$T"
-  v=$(rg_fails "$L" 9 '^  FAIL ' '^  FAIL (1h|2[a-h]) ')
+  v=$(rg_fails "$L" 11 '^  FAIL ' '^  FAIL (1[hj]|2[a-i]) ')
   rg_item mkimage.before "$(rg_say "$v")" "$(rg_rest "$v") (the mkimage of $BEFORE)"
   rg_rm "$RG_W/mkimage"
 }

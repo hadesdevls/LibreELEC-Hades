@@ -423,7 +423,7 @@ namespace Hades.Installer
                     form.Go(Page.Tools);
                     form.Go(Page.Diag);
                     Save(form, Path.Combine(directory, "49-diagnostics.png"));
-                    data.Diag.Where = "C:\\Users\\Hades\\Desktop\\hades-diag-2026-12-22-05.06.07";
+                    data.Diag.Where = "E:\\Diagnostics\\hades-diag-2026-12-22-05.06.07";
                     form.Go(Page.Tools);
                     form.Go(Page.Diag);
                     Save(form, Path.Combine(directory, "50-diagnostics-copied.png"));

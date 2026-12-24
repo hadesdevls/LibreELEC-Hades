@@ -1,0 +1,69 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present LibreELEC Hades
+
+# (3.0) What a person answered in the installer (the language, the time zone, the name, the Wi-Fi and the file sharing) is
+# in the storage of the image, in /storage/.hades-setup/answers: a file of 4096 bytes that every image has, empty
+# (scripts/mkimage). The first start makes the file system of the storage again (fs-resize), and this carries the answers
+# across it. Nothing of them is looked at here but the first line: the settings add-on reads them at the next start, as
+# data that comes from outside (its hades_setup.py).
+#
+#   take          before the file system is made: the file into RAM, root only, where something was answered; and in every
+#                 case written over with zeros where it is (mke2fs does not clear the blocks that it does not use, and the
+#                 password of the Wi-Fi would stay in them)
+#   put <device>  after it: the file into the new storage and read back, and the one in RAM overwritten and removed. Where
+#                 nothing was answered there is nothing to put: that storage is as it always was
+#
+# What goes wrong is said in the kernel log, and the wizard of the first start asks everything, as always. A power cut
+# between the two loses the answers and nothing else; one in the middle of put can leave a file that is not whole, which
+# the settings add-on does not take, and removes with its wizard.
+
+SLOT=/storage/.hades-setup/answers
+KEPT=/run/hades-setup-answers
+MNT=/run/hades-setup-mnt
+
+say() {
+  echo "hades-first-setup: $1" 2>/dev/null >/dev/kmsg
+}
+
+# a file of answers: of its size, and with its first line
+answers() {
+  [ "$(stat -t "$1" 2>/dev/null | awk '{ print $2 }')" = 4096 ] && [ "$(head -n 1 "$1" 2>/dev/null)" = "hades-setup-slot 1" ]
+}
+
+wipe() {
+  dd if=/dev/zero of="$1" bs=4096 count=1 conv=notrunc 2>/dev/null
+}
+
+case "$1" in
+  take)
+    # (a link in the place of the file, or of its folder, is neither read nor written through)
+    if [ -f $SLOT ] && [ ! -L $SLOT ] && [ ! -L /storage/.hades-setup ]; then
+      if answers $SLOT && [ -n "$(tail -n +2 $SLOT | tr -d '\n')" ]; then
+        ( umask 077 && cp $SLOT $KEPT ) || say "the answers of the installer could not be kept"
+      fi
+      wipe $SLOT
+      sync
+    fi
+    ;;
+  put)
+    [ -f $KEPT ] || exit 0
+    new=$MNT/.hades-setup/answers
+    said="the answers of the installer could not be put in the new storage"
+    if answers $KEPT && mkdir -p $MNT && mount -t ext4 "$2" $MNT; then
+      if ( umask 077 && mkdir -p $MNT/.hades-setup && cp $KEPT $new ) && sync &&
+         [ "$(md5sum <$new)" = "$(md5sum <$KEPT)" ]; then
+        said="the answers of the installer are in the new storage"
+      else
+        [ -f $new ] && wipe $new
+        rm -f $new
+      fi
+      umount $MNT
+    fi
+    say "$said"
+    wipe $KEPT
+    rm -f $KEPT
+    ;;
+esac
+exit 0

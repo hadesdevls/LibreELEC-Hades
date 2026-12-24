@@ -22,12 +22,24 @@
 #   8  the kernel could not write the list: said in fs-resize.log and in the kernel log
 #   9  the key slot of Secure Boot there too: carried across as before, and the drive gets its new secret beside it
 #   10 a storage already used (Kodi's folder in it): nothing made again, the secret as it was
-# Then each mutation of the script (below) must fail a check: "mutation Fn caught", or "MUTATION Fn ... not caught".
+# (3.0) And with what was answered in the installer (/storage/.hades-setup/answers), which hades-first-setup, from the
+# folder of fs-resize, carries across:
+#   11 answers there: the same file in the new file system, its folder and it root's only, the old one written over with
+#      zeros before mke2fs, nothing left in RAM; said in the kernel log
+#   12 an empty one: written over, and no file, no mount and no word in the new storage: it is as before 3.0
+#   13 a link in the place of the file, and 14 in the place of its folder: neither read nor written through
+#   15 a file of another size, and 16 of another first line: written over, not carried
+#   17 a new file system that cannot be mounted: said, nothing left in RAM
+#   18 a storage already used: the answers as they were
+#   19 the power cut at each command from mke2fs on (a copy leaves half of its file): the answers whole, or a file that the
+#      settings add-on does not take, and never another one beside it, which nobody would remove
+# Then each mutation of the scripts (below) must fail a check: "mutation Fn caught", or "MUTATION Fn ... not caught".
 # The last line: "fs-resize: N checks passed, M failed".
 set -u
 export LC_ALL=C
 BB=${1:-} SRC=${2:-} W=${3:-}
-[ -x "$BB" ] && [ -f "$SRC" ] && [ -n "$W" ] || { echo "usage: $0 <busybox> <fs-resize> <work folder>"; exit 2; }
+SETUP=$(dirname "$SRC")/hades-first-setup
+[ -x "$BB" ] && [ -f "$SRC" ] && [ -f "$SETUP" ] && [ -n "$W" ] || { echo "usage: $0 <busybox> <fs-resize> <work folder>"; exit 2; }
 case "$W" in /tmp/* | /home/*) ;; *) echo "FAIL 0 work folder not under /tmp or /home: $W"; exit 1 ;; esac
 PASS=0 FAILS=0 QUIET=0
 check() {
@@ -44,7 +56,10 @@ copy() {
     cat << 'EOF'
 mount() {
   case "$1" in
-    -t) echo "mount $*" >> $TC/events; rm -rf "$4"; ln -s $TC/newfs "$4" ;;
+    -t)
+      echo "mount $*" >> $TC/events
+      [ ! -e $TC/no-mount ] || return 1
+      rm -rf "$4"; ln -s $TC/newfs "$4" ;;
   esac
   return 0
 }
@@ -57,16 +72,31 @@ umount() {
 }
 parted() { echo "parted" >> $TC/events; }
 mke2fs() {
-  local f=$TC/oldfs/.hades-secureboot/drive
+  local f=$TC/oldfs/.hades-secureboot/drive g=$TC/oldfs/.hades-setup/answers
   echo "mke2fs" >> $TC/events
+  if [ -L "$g" ]; then echo link; elif [ ! -f "$g" ]; then echo none
+  elif [ -z "$(head -c 4096 "$g" | tr -d '\000')" ]; then echo zeros; else echo answers; fi > $TC/setup-at-mke2fs
   # (what of the secret is left in the blocks that the new file system does not use)
   if [ -L "$f" ]; then echo link; elif [ ! -f "$f" ]; then echo none
   elif [ -z "$(tr -d '\000' < "$f")" ]; then echo zeros; else echo secret; fi > $TC/at-mke2fs
   rm -rf $TC/newfs; mkdir $TC/newfs
 }
-e2fsck() { echo "e2fsck" >> $TC/events; }
+e2fsck() { echo "e2fsck" >> $TC/events; ls -l $TC/run/hades-setup-answers 2>/dev/null | cut -c1-10 > $TC/kept-mode; }
 blkid() { case "$*" in *LABEL*) echo STORAGE ;; *UUID*) echo 0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d ;; esac; }
-sync() { :; }
+# the power goes at the command number $TC/cut of those that come after mke2fs
+cut_here() {
+  [ -s $TC/cut ] && [ -e $TC/newfs ] || return 1
+  echo x >> $TC/steps
+  [ "$(wc -l < $TC/steps)" -eq "$(cat $TC/cut)" ]
+}
+gone() { kill -9 $$; exit 1; }
+sync() { ! cut_here || gone; }
+cp() { ! cut_here || { head -c 2048 "$1" > "$2"; gone; }; command cp "$@"; }
+mkdir() { ! cut_here || gone; command mkdir "$@"; }
+mv() { ! cut_here || gone; command mv "$@"; }
+rm() { ! cut_here || gone; command rm "$@"; }
+dd() { ! cut_here || gone; command dd "$@"; }
+md5sum() { ! cut_here || gone; command md5sum "$@"; }
 reboot() { exit 0; }
 date() { echo 2026-12-15T00:00:00+00:00; }
 drive_order_stand_in() {
@@ -85,6 +115,7 @@ EOF
 # a new case: the storage of a first start (/dev/sdc2, the 2nd partition of sdc) with what $2 says the drive got
 case_new() { # <name> <how>
   TC=$W/$1
+  rm -rf -- "$TC"  # (nothing of the run before this one, of which the mutations are the later ones)
   mkdir -p "$TC/storage" "$TC/flash" "$TC/proc" "$TC/sys/devices/sdc/sdc2" "$TC/sys/class/block" "$TC/sys/kernel/security/hades" \
     "$TC/run" "$TC/dev" "$TC/lib"
   : > "$TC/storage/.please_resize_me"
@@ -95,12 +126,21 @@ case_new() { # <name> <how>
   echo "/dev/sdc2 $TC/storage ext4 rw,noatime 0 0" > "$TC/proc/mounts"
   printf '%s\n' 'hidecursor() { :; }' 'StartProgress() { [ "$1" = spinner ] && [ -n "${3:-}" ] && eval "$3"; return 0; }' > "$TC/lib/functions"
   : > "$TC/lib/hades-bootnext"
+  cp "$W/first-setup" "$TC/lib/hades-first-setup"
   [ -n "$2" ] && echo "$2" > "$TC/dev/.hades_drive_how"
   : > "$TC/events"
 }
 secret() { # a secret of the drive in the storage of the case
   mkdir -p "$TC/storage/.hades-secureboot"
   head -c 69632 /dev/zero | tr '\000' s > "$TC/storage/.hades-secureboot/drive"
+}
+answers() { # answers of the installer in the storage of the case, with <text> after the first line, of <bytes>
+  mkdir -p "$TC/storage/.hades-setup"
+  { printf 'hades-setup-slot 1\n%s' "$1"; head -c 4096 /dev/zero | tr '\000' '\n'; } | head -c "${2:-4096}" > "$TC/storage/.hades-setup/answers"
+}
+setup_now() { # what is in the new storage, what was in the old one when mke2fs ran, what is left in RAM, the kernel log
+  local f=$TC/newfs/.hades-setup/answers
+  echo "$([ -e "${f%/*}" ] && echo new || echo none) $(cat "$TC/setup-at-mke2fs" 2>/dev/null) $(ls "$TC/run" | grep -c setup-answers) $(sed -n 's/^hades-first-setup: the answers of the installer //p' "$TC/kmsg" 2>/dev/null)"
 }
 run() {
   ( cd "$TC" && umask 022 && TC=$TC PATH=$W/bin "$W/bin/sh" "$S" ) > "$TC/out" 2>&1
@@ -110,9 +150,9 @@ events() { awk '{ print ($1 == "order" || $1 == "mount" && $2 == "-t") ? $1 " " 
 says() { grep -c -F "$1" "$TC/flash/fs-resize.log" 2>/dev/null || echo 0; }
 new_file() { [ -f "$TC/newfs/.hades-secureboot/drive" ] && echo there || echo none; }
 
-checks() {
+checks() { # <fs-resize> <hades-first-setup>
   S=$W/fs-resize
-  if ! copy "$1" "$S"; then
+  if ! copy "$1" "$S" || ! copy "$2" "$W/first-setup"; then
     check "0 the copy has none of the paths of this computer" yes no
     return
   fi
@@ -145,7 +185,7 @@ checks() {
   case_new c6 proven; mkdir -p "$TC/storage/.hades-secureboot"; head -c 4096 /dev/zero | tr '\000' k > "$TC/victim"
   ln -s ../../victim "$TC/storage/.hades-secureboot/drive"; run
   check "6 a link in the place of the secret: not written through" "link kkkk" "$(cat "$TC/at-mke2fs") $(head -c 4 "$TC/victim")"
-  case_new c7 proven; mkdir -p "$TC/elsewhere"; head -c 4096 /dev/zero | tr '\000' k > "$TC/elsewhere/drive"
+  case_new c7 proven; mkdir -p "$TC/elsewhere"; head -c 69632 /dev/zero | tr '\000' k > "$TC/elsewhere/drive"
   ln -s ../elsewhere "$TC/storage/.hades-secureboot"; run
   check "7 a link in the place of its folder: not written through" "kkkk" "$(head -c 4 "$TC/elsewhere/drive")"
 
@@ -162,17 +202,68 @@ checks() {
   case_new c10 proven; secret; mkdir -p "$TC/storage/.kodi"; run
   check "10 a storage already used: nothing made again, the secret as it was" "0 ssss" \
     "$(grep -c -E '^(mke2fs|order)' "$TC/events") $(head -c 4 "$TC/storage/.hades-secureboot/drive")"
+
+  local a='language=es_es
+wifi-name=Casa
+wifi-key=not a real one
+'
+  case_new c11 ""; answers "$a"; x=$(md5sum < "$TC/storage/.hades-setup/answers"); run
+  check "11 the answers in the new storage, the old ones written over before mke2fs, none in RAM, said" \
+    "new zeros 0 are in the new storage" "$(setup_now)"
+  check "11 the same file, nothing beside it, its folder and it root's only; the new file system left unmounted" "yes answers 700 600 0" \
+    "$([ "$(md5sum < "$TC/newfs/.hades-setup/answers" 2>/dev/null)" = "$x" ] && echo yes) $(ls -A "$TC/newfs/.hades-setup" 2>/dev/null) $(stat -c '%a' "$TC/newfs/.hades-setup" "$TC/newfs/.hades-setup/answers" 2>/dev/null | tr '\n' ' ' | sed 's/ $//') $([ -L "$TC/run/hades-setup-mnt" ] && echo 1 || echo 0)"
+  check "11 in its order" "umount|parted|mke2fs|e2fsck|mount -t|umount" "$(events)"
+  check "11 the copy in RAM was root's only" "-rw-------" "$(cat "$TC/kept-mode" 2>/dev/null)"
+  case_new c12 ""; answers ""; run
+  check "12 nothing answered: written over, the new storage as before 3.0, not mounted, no word" "none zeros 0  umount|parted|mke2fs|e2fsck" \
+    "$(setup_now) $(events)"
+  case_new c13 ""; mkdir -p "$TC/storage/.hades-setup"; answers "$a"; mv "$TC/storage/.hades-setup/answers" "$TC/victim"
+  ln -s ../../victim "$TC/storage/.hades-setup/answers"; run
+  check "13 a link in the place of the file: neither read nor written through" "none link 0  hades" "$(setup_now) $(head -c 5 "$TC/victim")"
+  case_new c14 ""; answers "$a"; mv "$TC/storage/.hades-setup" "$TC/elsewhere"; ln -s ../elsewhere "$TC/storage/.hades-setup"; run
+  check "14 a link in the place of its folder: neither read nor written through" "none 0 hades" \
+    "$(setup_now | cut -d' ' -f1,3) $(head -c 5 "$TC/elsewhere/answers")"
+  case_new c15 ""; answers "$a" 4095; run
+  x=$(setup_now)
+  case_new c16 ""; answers "$a"; sed -i '1s/1$/2/' "$TC/storage/.hades-setup/answers"; run
+  check "15 of another size, 16 of another first line: written over, not carried" "none zeros 0  none zeros 0 " "$x $(setup_now)"
+  case_new c17 ""; answers "$a"; : > "$TC/no-mount"; run
+  check "17 the new storage cannot be mounted: said, nothing left in RAM" "none zeros 0 could not be put in the new storage" "$(setup_now)"
+  case_new c18 ""; answers "$a"; x=$(md5sum < "$TC/storage/.hades-setup/answers"); mkdir -p "$TC/storage/.kodi"; run
+  check "18 a storage already used: the answers as they were" yes "$([ "$(md5sum < "$TC/storage/.hades-setup/answers")" = "$x" ] && echo yes)"
+
+  local n=0 bad="" half=no f
+  while [ $n -lt 60 ]; do
+    n=$((n + 1))
+    case_new c19 ""; answers "$a"; x=$(md5sum < "$TC/storage/.hades-setup/answers"); echo $n > "$TC/cut"; run
+    f=$TC/newfs/.hades-setup
+    [ -z "$(ls -A "$f" 2>/dev/null | grep -v '^answers$')" ] || bad="$bad $n:beside"
+    if [ -e "$f/answers" ]; then
+      if [ "$(stat -c %s "$f/answers")" != 4096 ]; then half=yes
+      elif [ "$(md5sum < "$f/answers")" != "$x" ]; then bad="$bad $n:another"; fi
+    fi
+    [ "$(wc -l < "$TC/steps")" -ge $n ] || break
+  done
+  check "19 the power cut at each command: the answers whole or not taken, nothing beside them; one in the copy; whole with no cut" \
+    "none yes yes yes" "${bad:-none} $half $([ $n -gt 6 ] && [ $n -lt 60 ] && echo yes) $([ "$(md5sum < "$f/answers" 2>/dev/null)" = "$x" ] && echo yes)"
 }
 
-checks "$SRC"
+checks "$SRC" "$SETUP"
 TOTAL_PASS=$PASS TOTAL_FAILS=$FAILS
 QUIET=1
+# (the same scripts once more, as the mutations are run: nothing fails by itself there)
+PASS=0 FAILS=0
+checks "$SRC" "$SETUP" > "$W/mut.log" 2>&1
+[ $FAILS = 0 ] || { echo "MUTATION none: $FAILS checks fail without one"; TOTAL_FAILS=$((TOTAL_FAILS + 1)); }
 while IFS='|' read -r m prog; do
   [ -n "$m" ] || continue
-  sed -e "$prog" "$SRC" > "$W/fs-resize.$m"
-  if cmp -s "$W/fs-resize.$m" "$SRC"; then echo "MUTATION $m (its text is no longer in the script) not caught"; TOTAL_FAILS=$((TOTAL_FAILS + 1)); continue; fi
+  # (a mutation S is of hades-first-setup, the others are of fs-resize)
+  a=$SRC b=$SETUP
+  case $m in S*) b=$W/first-setup.$m; sed -e "$prog" "$SETUP" > "$b"; same=$SETUP mut=$b ;;
+    *) a=$W/fs-resize.$m; sed -e "$prog" "$SRC" > "$a"; same=$SRC mut=$a ;; esac
+  if cmp -s "$mut" "$same"; then echo "MUTATION $m (its text is no longer in the script) not caught"; TOTAL_FAILS=$((TOTAL_FAILS + 1)); continue; fi
   PASS=0 FAILS=0
-  checks "$W/fs-resize.$m" > "$W/mut.log" 2>&1
+  checks "$a" "$b" > "$W/mut.log" 2>&1
   if [ $FAILS -gt 0 ]; then
     echo "mutation $m caught ($FAILS checks)"
   else
@@ -188,6 +279,17 @@ F6|s/^      proven | chosen | confirmed)$/      proven | confirmed)/
 F7|s/^  DRIVE_HOW=\$(cat \/dev\/.hades_drive_how 2>\/dev\/null)$/  DRIVE_HOW=proven/
 F8|s/^      dd if=\/dev\/zero of=\$DRIVE_SLOT bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null$/      dd if=\/dev\/zero of=$DRIVE_SLOT bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null/
 F9|s/^               dd if=\/dev\/zero of=\$DRIVE_NEW bs=4096 count=17 conv=fsync 2>\/dev\/null ) \&\& sync; then$/               dd if=\/dev\/zero of=$DRIVE_NEW bs=4096 count=1 conv=fsync 2>\/dev\/null ) \&\& sync; then/
+F10|/hades-first-setup take$/d
+F11|/hades-first-setup put \$PART$/d
+S1|s/^      wipe \$SLOT$/      :/
+S2|s/ \&\& \[ ! -L \$SLOT \]//
+S3|s/ \&\& \[ ! -L \/storage\/.hades-setup \]//
+S4|s/^      if answers \$SLOT \&\& \[ -n .*; then$/      if answers $SLOT; then/
+S5|s/^      if answers \$SLOT \&\& /      if /
+S6|s/^        ( umask 077 \&\& cp \$SLOT \$KEPT )/        ( umask 022 \&\& cp $SLOT $KEPT )/
+S7|s/^      if ( umask 077 \&\& mkdir/      if ( mkdir/
+S8|s/^    rm -f \$KEPT$/    :/
+S9|s/cp \$KEPT \$new )/cp $KEPT $new.new \&\& mv $new.new $new )/
 MUT
 echo "fs-resize: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]

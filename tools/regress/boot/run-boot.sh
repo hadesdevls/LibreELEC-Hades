@@ -212,8 +212,9 @@
 #                stand-ins for the tools that make the file system and for the kernel's file of the drive): the secret
 #                there written over with zeros before mke2fs, never through a link, and a new one in the new file system
 #                where the init said the drive gets one (the file of the drive's secrets: a map and 16 places, all of
-#                it written over); the key slot of Secure Boot carried as before; each of its 9 mutations must fail a
-#                check
+#                it written over); the key slot of Secure Boot carried as before; and (3.0) what was answered in the
+#                installer carried by hades-first-setup, or nothing at all where nothing was answered; each of its 19
+#                mutations must fail a check
 #   sbrenew      (2.0) a new Secure Boot key for a computer whose key was made before 2.0: hades-sb-renew and the signer
 #                hades-sb-sign (packages/sysutils/hades-secureboot/scripts) with a stand-in for shim 16.1 and MokManager
 #                (sb_renew_test.py): enrolled, used, the old key deleted in each copy and each certificate of it; each
@@ -1566,7 +1567,7 @@ stage_factoryreset() {
 stage_fsresize() {
   local bb L v m F=packages/sysutils/busybox/scripts/fs-resize
   bb=$(busybox_of_image)
-  rg_le_tree "$RG_W/le-fsresize" "$F"
+  rg_le_tree "$RG_W/le-fsresize" "$F" "${F%/*}/hades-first-setup"
   if [ -z "$bb" ] || [ ! -f "$RG_W/le-fsresize/$F" ]; then
     rg_item fs-resize FAILED "no busybox of the image, or no fs-resize at $REGRESS_LE_REF"; return 1
   fi
@@ -1574,9 +1575,9 @@ stage_fsresize() {
   rg_log "$L" bash "$HERE/fs_resize_test.sh" "$bb" "$RG_W/le-fsresize/$F" "$RG_W/fs-resize"
   v=$(rg_pass "$L" '^fs-resize: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item fs-resize "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 9); do
-    if grep -a -q "^mutation F$m caught" "$L"; then rg_item fs-resize.mut.F$m PASSED "$(grep -a -m1 "^mutation F$m caught" "$L" | cut -c1-150)"
-    else rg_item fs-resize.mut.F$m FAILED "$(grep -a -m1 "MUTATION F$m " "$L" || echo 'no line of it')"; fi
+  for m in F{1..11} S{1..9}; do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item fs-resize.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item fs-resize.mut.$m FAILED "$(grep -a -m1 "MUTATION $m " "$L" || echo 'no line of it')"; fi
   done
 }
 
