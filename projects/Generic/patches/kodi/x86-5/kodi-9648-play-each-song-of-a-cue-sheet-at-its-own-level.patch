@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:38:35 +0000
+Subject: [PATCH] [Hades][PAPlayer] Play each song of a cue sheet at its own
+ level
+
+The songs of an album in one file share a decoder and its stream, and a
+stream has one ReplayGain. With ReplayGain by track, all of them played
+at the level of the first one, and where the file had a track gain of
+its own, that one took the place of the gains of the sheet.
+
+A song of such a file now takes the track gain of its own entry first. A
+sheet that gives no album gain takes the track gain of the file for it,
+which is that of all its songs, so ReplayGain by album does not change
+from song to song. The next song still shares the decoder where its
+level is the same, and always in passthrough. Otherwise it gets a stream
+of its own, which starts at the next sample and is never faded in.
+---
+ xbmc/cores/paplayer/AudioDecoder.cpp | 114 ++++++++++++---------------
+ xbmc/cores/paplayer/AudioDecoder.h   |   6 ++
+ xbmc/cores/paplayer/PAPlayer.cpp     |  14 +++-
+ xbmc/music/tags/ReplayGain.cpp       |  17 ++++
+ xbmc/music/tags/ReplayGain.h         |   7 ++
+ xbmc/test/TestCueDocument.cpp        |  51 ++++++++++++
+ 6 files changed, 143 insertions(+), 66 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/AudioDecoder.cpp b/xbmc/cores/paplayer/AudioDecoder.cpp
+index 5bd364a2a2b17e333761e53843609f799dfe807c..97f7e5bcf8c49fbe38fbe84f5d9053b1b44d2d4b 100644
+--- a/xbmc/cores/paplayer/AudioDecoder.cpp
++++ b/xbmc/cores/paplayer/AudioDecoder.cpp
+@@ -31,6 +31,38 @@
+ 
+ using namespace KODI;
+ 
++namespace
++{
++// The tags of the file and, for a cue sheet, those of the song
++ReplayGain SongReplayGain(const ICodec& codec, const CFileItem& file)
++{
++  const ReplayGain& own = codec.m_tag.GetReplayGain();
++  if (!file.HasMusicInfoTag())
++    return own;
++
++  const bool part = file.GetEndOffset() > 0 || file.GetProperty("item_start").asInteger(0) > 0;
++  return ReplayGain::OfSong(own, file.GetMusicInfoTag()->GetReplayGain(), part);
++}
++
++// What the settings ask for, in dB, and the peak that goes with it
++float ReplayGainDecibels(const ReplayGain& info, float& peak)
++{
++  peak = 1.0f;
++  const auto volume = CServiceBroker::GetAppComponents().GetComponent<CApplicationVolumeHandling>();
++  const auto& settings = volume->GetReplayGainSettings();
++  if (settings.m_type != ReplayGain::ALBUM && settings.m_type != ReplayGain::TRACK)
++    return settings.m_type == ReplayGain::NONE ? 0.0f : settings.m_noGainPreAmp;
++
++  const auto& chosen = info.GetOrOther(settings.m_type);
++  if (!chosen.HasGain())
++    return settings.m_noGainPreAmp;
++
++  if (chosen.HasPeak())
++    peak = chosen.Peak();
++  return settings.m_preAmp + chosen.Gain();
++}
++} // namespace
++
+ CAudioDecoder::CAudioDecoder()
+ {
+   m_codec = NULL;
+@@ -119,25 +151,8 @@ bool CAudioDecoder::Create(const CFileItem& file,
+     // set total time from the given tag
+     if (file.GetMusicInfoTag()->GetDuration())
+       m_codec->SetTotalTime(file.GetMusicInfoTag()->GetDuration());
+-
+-    // update ReplayGain from the given tag if it's better then original (cuesheet)
+-    ReplayGain rgInfo = m_codec->m_tag.GetReplayGain();
+-    bool anySet = false;
+-    if (!rgInfo.Get(ReplayGain::ALBUM).Valid()
+-      && file.GetMusicInfoTag()->GetReplayGain().Get(ReplayGain::ALBUM).Valid())
+-    {
+-      rgInfo.Set(ReplayGain::ALBUM, file.GetMusicInfoTag()->GetReplayGain().Get(ReplayGain::ALBUM));
+-      anySet = true;
+-    }
+-    if (!rgInfo.Get(ReplayGain::TRACK).Valid()
+-      && file.GetMusicInfoTag()->GetReplayGain().Get(ReplayGain::TRACK).Valid())
+-    {
+-      rgInfo.Set(ReplayGain::TRACK, file.GetMusicInfoTag()->GetReplayGain().Get(ReplayGain::TRACK));
+-      anySet = true;
+-    }
+-    if (anySet)
+-      m_codec->m_tag.SetReplayGain(rgInfo);
+   }
++  m_replayGain = SongReplayGain(*m_codec, file);
+ 
+   // Selecting a stream probes it, which consumes packets, so seek back
+   if (seekOffset || streamIndex > 0)
+@@ -236,6 +251,10 @@ void CAudioDecoder::PrepareCue(const CFileItem& file, int64_t position)
+ void CAudioDecoder::ContinueCue(const CFileItem& file, int64_t& remaining)
+ {
+   m_cue.Continue(CCueDocument::GetTrackIndices(file), file.GetEndOffset(), remaining);
++
++  std::unique_lock lock(m_critSection);
++  if (m_codec)
++    m_replayGain = SongReplayGain(*m_codec, file);
+ }
+ 
+ int64_t CAudioDecoder::Seek(int64_t time)
+@@ -461,59 +480,30 @@ bool CAudioDecoder::CanSeek()
+ 
+ float CAudioDecoder::GetReplayGain(float &peakVal)
+ {
+-  auto& components = CServiceBroker::GetAppComponents();
+-  const auto appVolume = components.GetComponent<CApplicationVolumeHandling>();
+-
+-  const auto& replayGainSettings = appVolume->GetReplayGainSettings();
+-  if (replayGainSettings.m_type == ReplayGain::NONE)
+-    return 1.0f;
+-
+-  // Compute amount of gain
+-  float replaydB = replayGainSettings.m_noGainPreAmp;
+-  float peak = 1.0f;
+-  const ReplayGain& rgInfo = m_codec->m_tag.GetReplayGain();
+-  if (replayGainSettings.m_type == ReplayGain::ALBUM)
+-  {
+-    if (rgInfo.Get(ReplayGain::ALBUM).HasGain())
+-    {
+-      replaydB = replayGainSettings.m_preAmp + rgInfo.Get(ReplayGain::ALBUM).Gain();
+-      if (rgInfo.Get(ReplayGain::ALBUM).HasPeak())
+-        peak = rgInfo.Get(ReplayGain::ALBUM).Peak();
+-    }
+-    else if (rgInfo.Get(ReplayGain::TRACK).HasGain())
+-    {
+-      replaydB = replayGainSettings.m_preAmp + rgInfo.Get(ReplayGain::TRACK).Gain();
+-      if (rgInfo.Get(ReplayGain::TRACK).HasPeak())
+-        peak = rgInfo.Get(ReplayGain::TRACK).Peak();
+-    }
+-  }
+-  else if (replayGainSettings.m_type == ReplayGain::TRACK)
+-  {
+-    if (rgInfo.Get(ReplayGain::TRACK).HasGain())
+-    {
+-      replaydB = replayGainSettings.m_preAmp + rgInfo.Get(ReplayGain::TRACK).Gain();
+-      if (rgInfo.Get(ReplayGain::TRACK).HasPeak())
+-        peak = rgInfo.Get(ReplayGain::TRACK).Peak();
+-    }
+-    else if (rgInfo.Get(ReplayGain::ALBUM).HasGain())
+-    {
+-      replaydB = replayGainSettings.m_preAmp + rgInfo.Get(ReplayGain::ALBUM).Gain();
+-      if (rgInfo.Get(ReplayGain::ALBUM).HasPeak())
+-        peak = rgInfo.Get(ReplayGain::ALBUM).Peak();
+-    }
+-  }
++  const float replaydB = ReplayGainDecibels(m_replayGain, peakVal);
+   // convert to a gain type
+-  float replaygain = std::pow(10.0f, replaydB * 0.05f);
++  const float replaygain = std::pow(10.0f, replaydB * 0.05f);
+ 
+   CLog::Log(LOGDEBUG,
+             "AudioDecoder::GetReplayGain - Final Replaygain applied: {:f} ({:.2f} dB), "
+             "Peak {:f}",
+-            replaygain, replaydB, peak);
++            replaygain, replaydB, peakVal);
+ 
+-  peakVal = peak;
+   return replaygain;
+ }
+ 
++bool CAudioDecoder::HasSameReplayGain(const CFileItem& file) const
++{
++  std::unique_lock lock(m_critSection);
++  if (!m_codec)
++    return false;
++
++  float peak;
++  float nextPeak;
++  const float gain = ReplayGainDecibels(m_replayGain, peak);
++  return gain == ReplayGainDecibels(SongReplayGain(*m_codec, file), nextPeak) && peak == nextPeak;
++}
++
+ int CAudioDecoder::GetStreamCount() const
+ {
+   std::unique_lock lock(m_critSection);
+diff --git a/xbmc/cores/paplayer/AudioDecoder.h b/xbmc/cores/paplayer/AudioDecoder.h
+index 92d2fed2bd5d6408cea706c16fc8fc5ac1c24a15..669dcce6fd859808f9a201a4d1a48fed876d4b91 100644
+--- a/xbmc/cores/paplayer/AudioDecoder.h
++++ b/xbmc/cores/paplayer/AudioDecoder.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "music/tags/ReplayGain.h"
+ #include "threads/CriticalSection.h"
+ #include "utils/AudioCueCut.h"
+ #include "utils/RingBuffer.h"
+@@ -82,6 +83,8 @@ public:
+   uint8_t* GetRawData(int &size);
+   ICodec *GetCodec() const { return m_codec; }
+   float GetReplayGain(float &peakVal);
++  //! whether this song of the same file (a cue sheet) plays with the gain of the current one
++  bool HasSameReplayGain(const CFileItem& file) const;
+ 
+   int GetStreamCount() const;
+   int GetStreamIndex() const;
+@@ -123,6 +126,9 @@ private:
+   // the codec we're using
+   ICodec* m_codec;
+ 
++  // the gain of the current song, which the tags of its file or its own entry give
++  ReplayGain m_replayGain;
++
+   // current stream
+   int m_streamIndex = 0;
+ 
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 63fb482cea975319e9133c321a0e52b4d2ad27c6..25537d44337d0149b26f73a07dff5306d3f7af13 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -382,6 +382,7 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+ 
+   // The player can hand off or retire this decoder while a playlist job
+   // runs. Decide whether to share it under the same lock as ProcessStreams.
++  bool follows = false; // it goes on in the same file, without a fade
+   {
+     std::unique_lock lock(m_streamsLock);
+     if (reopenCue && (m_abortReads || m_bStop || !m_streams.empty()))
+@@ -391,10 +392,13 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+       // Consecutive songs can share a decoder only for the same source. The file name
+       // alone omits the server, while a library path can differ for songs in one file.
+       const auto& nextPath = file.GetDynPath();
+-      if (!(cuePercent && percent > 0) && m_currentStream->m_prepareTriggered &&
+-          !m_currentStream->m_playNextTriggered && file.GetStartOffset() &&
+-          file.GetStartOffset() == m_currentStream->m_fileItem->GetEndOffset() &&
+-          !nextPath.empty() && nextPath == m_currentStream->m_fileItem->GetDynPath())
++      follows = !(cuePercent && percent > 0) && m_currentStream->m_prepareTriggered &&
++                !m_currentStream->m_playNextTriggered && file.GetStartOffset() &&
++                file.GetStartOffset() == m_currentStream->m_fileItem->GetEndOffset() &&
++                !nextPath.empty() && nextPath == m_currentStream->m_fileItem->GetDynPath();
++      // A stream has one ReplayGain. A song with another one needs a stream of its own.
++      if (follows && (m_currentStream->m_audioFormat.m_dataFormat == AE_FMT_RAW ||
++                      m_currentStream->m_decoder.HasSameReplayGain(file)))
+       {
+         m_currentStream->m_nextFileItem = std::make_unique<CFileItem>(file);
+         m_upcomingCrossfadeMS = 0;
+@@ -485,6 +489,8 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+ 
+   // set m_upcomingCrossfadeMS depending on type of file and user settings
+   UpdateCrossfadeTime(*si->m_fileItem);
++  if (follows)
++    m_upcomingCrossfadeMS = 0;
+ 
+   /* init the streaminfo struct */
+   si->m_audioStream = si->m_decoder.GetStreamIndex();
+diff --git a/xbmc/music/tags/ReplayGain.cpp b/xbmc/music/tags/ReplayGain.cpp
+index c9947f47e4f8f5581d86df5207f8d7a1a2d4b366..73e9d48cfa0045017e383227ff079bec9295e867 100644
+--- a/xbmc/music/tags/ReplayGain.cpp
++++ b/xbmc/music/tags/ReplayGain.cpp
+@@ -35,6 +35,11 @@ const ReplayGain::Info& ReplayGain::Get(Type aType) const
+   return invalid;
+ }
+ 
++const ReplayGain::Info& ReplayGain::GetOrOther(Type type) const
++{
++  return Get(type).HasGain() ? Get(type) : Get(type == ALBUM ? TRACK : ALBUM);
++}
++
+ void ReplayGain::Set(Type aType, const Info& aInfo)
+ {
+   if (TypeIsValid(aType))
+@@ -94,6 +99,18 @@ void ReplayGain::Set(const std::string& strReplayGain)
+   }
+ }
+ 
++ReplayGain ReplayGain::OfSong(const ReplayGain& file, const ReplayGain& song, bool part)
++{
++  ReplayGain gain = file;
++  if (song.Get(ALBUM).Valid() && !file.Get(ALBUM).Valid())
++    gain.Set(ALBUM, song.Get(ALBUM));
++  else if (part && !file.Get(ALBUM).HasGain())
++    gain.Set(ALBUM, file.Get(TRACK));
++  if (song.Get(TRACK).Valid() && (part || !file.Get(TRACK).Valid()))
++    gain.Set(TRACK, song.Get(TRACK));
++  return gain;
++}
++
+ ///////////////////////////////////////////////////////////////
+ // class ReplayGain::Info
+ ///////////////////////////////////////////////////////////////
+diff --git a/xbmc/music/tags/ReplayGain.h b/xbmc/music/tags/ReplayGain.h
+index efcd78479cc5690c3bf003fd9e48a331b3087a4c..3b2feac2469aa3bcb5c610585af06a78fdc70956 100644
+--- a/xbmc/music/tags/ReplayGain.h
++++ b/xbmc/music/tags/ReplayGain.h
+@@ -39,6 +39,8 @@ public:
+     float m_peak = REPLAY_GAIN_NO_PEAK;   // 1.0 == full digital scale
+   };
+   const Info& Get(Type aType) const;
++  //! the gain of the album or of the track, or the other one where there is only that
++  const Info& GetOrOther(Type type) const;
+   void Set(Type aType, const Info& aInfo);
+   void ParseGain(Type aType, const std::string& aStrGain);
+   void SetGain(Type aType, float aGain);
+@@ -46,6 +48,11 @@ public:
+   void SetPeak(Type aType, float aPeak);
+   std::string Get() const;
+   void Set(const std::string& strReplayGain);
++  /*!
++   * \brief The gain of a song: what the tags of its file say, or else its own entry (a cue sheet)
++   * \param part the song is one of several in the file, whose track gain is then of them all
++   */
++  static ReplayGain OfSong(const ReplayGain& file, const ReplayGain& song, bool part);
+ private:
+   Info m_data[TRACK];
+ };
+diff --git a/xbmc/test/TestCueDocument.cpp b/xbmc/test/TestCueDocument.cpp
+index 70c44837f03a1d8c17285c7a99c7a049e8e74c5c..6d766650a7d65d6eb808ed3a74beb4b8c4fb4edb 100644
+--- a/xbmc/test/TestCueDocument.cpp
++++ b/xbmc/test/TestCueDocument.cpp
+@@ -430,3 +430,54 @@ TEST(TestCueDocument, RejectAmbiguousClocksWithoutDroppingTracks)
+     EXPECT_EQ(CCueDocument::GetTrackIndices(*tracks[1]).start, -1);
+   }
+ }
++
++TEST(TestCueDocument, KeepTheGainOfEachTrack)
++{
++  CCueDocument doc;
++  ASSERT_TRUE(doc.ParseTag(R"(REM REPLAYGAIN_ALBUM_GAIN -6.00 dB
++REM REPLAYGAIN_ALBUM_PEAK 0.950000
++FILE "disc.flac" WAVE
++  TRACK 01 AUDIO
++    REM REPLAYGAIN_TRACK_GAIN -3.50 dB
++    REM REPLAYGAIN_TRACK_PEAK 0.750000
++    INDEX 01 00:00:00
++  TRACK 02 AUDIO
++    REM REPLAYGAIN_TRACK_GAIN -8.25 dB
++    REM REPLAYGAIN_TRACK_PEAK 0.950000
++    INDEX 01 01:00:00
++  TRACK 03 AUDIO
++    INDEX 01 02:00:00)"));
++  CFileItemList tracks;
++  ASSERT_TRUE(doc.LoadTracks(tracks, CFileItem("disc.flac", false)));
++  ASSERT_EQ(tracks.Size(), 3U);
++
++  // The file has a gain of its own, as a single track an hour long.
++  ReplayGain file;
++  file.SetGain(ReplayGain::TRACK, -9.0f);
++  file.SetPeak(ReplayGain::TRACK, 1.0f);
++  const auto gain = [&](int track, bool part = true)
++  {
++    const auto& song = tracks[track]->GetMusicInfoTag()->GetReplayGain();
++    return ReplayGain::OfSong(file, song, part);
++  };
++  EXPECT_FLOAT_EQ(gain(0).Get(ReplayGain::TRACK).Gain(), -3.5f);
++  EXPECT_FLOAT_EQ(gain(0).Get(ReplayGain::TRACK).Peak(), 0.75f);
++  EXPECT_FLOAT_EQ(gain(1).Get(ReplayGain::TRACK).Gain(), -8.25f);
++  EXPECT_FLOAT_EQ(gain(2).Get(ReplayGain::TRACK).Gain(), -9.0f);
++  EXPECT_FLOAT_EQ(gain(0, false).Get(ReplayGain::TRACK).Gain(), -9.0f);
++  for (const int track : {0, 1, 2})
++    EXPECT_FLOAT_EQ(gain(track).Get(ReplayGain::ALBUM).Gain(), -6.0f);
++  EXPECT_FLOAT_EQ(gain(0).GetOrOther(ReplayGain::TRACK).Gain(), -3.5f);
++  EXPECT_FLOAT_EQ(gain(0).GetOrOther(ReplayGain::ALBUM).Gain(), -6.0f);
++  EXPECT_FLOAT_EQ(file.GetOrOther(ReplayGain::ALBUM).Gain(), -9.0f);
++
++  // A sheet without the gain of the album: that of the file, not one of each song.
++  ReplayGain song;
++  song.SetGain(ReplayGain::TRACK, -3.5f);
++  song.SetPeak(ReplayGain::TRACK, 0.75f);
++  EXPECT_FLOAT_EQ(ReplayGain::OfSong(file, song, true).GetOrOther(ReplayGain::ALBUM).Gain(), -9.0f);
++
++  file.SetGain(ReplayGain::ALBUM, -7.0f);
++  file.SetPeak(ReplayGain::ALBUM, 1.0f);
++  EXPECT_FLOAT_EQ(gain(0).Get(ReplayGain::ALBUM).Gain(), -7.0f);
++}
