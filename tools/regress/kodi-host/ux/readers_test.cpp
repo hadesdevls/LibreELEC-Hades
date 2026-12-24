@@ -95,9 +95,9 @@ struct CGUIWindow : CCriticalSection
   uint64_t PlayerInfoEpoch() const;
   uint64_t BeginPlayerInfo();
   uint64_t PausePlayerInfo();
-  void FinishPlayerInfo(uint64_t epoch,
-                        bool settled,
-                        const KODI::UTILS::PLAYERINFO::PresentedProfile* profile = nullptr);
+  uint64_t FinishPlayerInfo(uint64_t epoch,
+                            bool settled,
+                            const KODI::UTILS::PLAYERINFO::PresentedProfile* profile = nullptr);
   KODI::UTILS::PLAYERINFO::PresentedProfile PresentedPlayerProfile(uint64_t revision);
   std::map<String, CVariant, icompare> m_mapProperties;
   void SetProperty(const String&, const CVariant&);
@@ -216,6 +216,15 @@ struct Sensors
 };
 struct Output
 {
+  struct Comparison
+  {
+    bool Open() const { std::abort(); }
+    void Interrupt() { std::abort(); }
+    void CancelOnTV() { std::abort(); }
+    void Check(unsigned int, unsigned int, uint64_t) { std::abort(); }
+    void Receive(const info::PresentedProfile&, uint64_t) { std::abort(); }
+  };
+  Comparison* m_profileOwner{};
   int reads{}, flashes{};
   bool interrupt{};
   String level;

@@ -39,7 +39,7 @@ insert('OUTPUT_STORE', output.replace('void DVBRIDGE::', 'void '))
 insert('OPEN_STORES', 'const auto directory = CSpecialProtocol::ProfileDirectory();\n'
        '  D::FileOpened(key, directory);\n  P::FileOpened(key, directory, parent);')
 if len(sys.argv) == 4:
-    assert sys.argv[3] in ('preview', 'frame')
+    assert sys.argv[3] in ('preview', 'frame', 'owner')
     assert src.count('int main()') == 1
     src = src.replace('int main()', 'int FileChecks()')
     src += Path(__file__).with_name('preview_test.cpp').read_text(encoding='utf-8')
@@ -56,7 +56,7 @@ if len(sys.argv) == 4:
         cue = ws.partition(head)[2].partition('{')[2].partition('  //')[0]
         insert(name, cue.rstrip())
 
-    if sys.argv[3] == 'frame':
+    if sys.argv[3] in ('frame', 'owner'):
         assert src.count('int main()') == 1
         src = src.replace('int main()', 'int PreviewChecks()')
         src += Path(__file__).with_name('frame_test.cpp').read_text(encoding='utf-8')
@@ -85,4 +85,13 @@ if len(sys.argv) == 4:
                                           'if (verdict == CDVPresentStall::Verdict::STALLED)'))
         insert('PROFILE_WAIT', section('WaitDVBridgeFlip', '  if (!m_dvAheadPending)\n    return;', None))
         insert('PROFILE_OBSERVE', section('PublishPlayerInfo', 'modeHz, decision.get());', '\n#endif'))
+        if sys.argv[3] == 'owner':
+            assert src.count('int main()') == 1
+            src = src.replace('int main()', 'int FrameChecks()')
+            src += Path(__file__).with_name('owner_test.cpp').read_text(encoding='utf-8')
+            insert('OWNER_INTERRUPT', section('PublishDVInfo', '      published = value;\n    }\n  }',
+                                              '// Details use the source and output just published.'))
+            insert('OWNER_RECEIVE', section('PublishPlayerInfo',
+                                            'const bool settled = m_playSummary.GetState() == KODI::UTILS::PLAYBACK_SUMMARY::State::READY;',
+                                            '\n  }'))
 Path(sys.argv[2]).write_text(src, encoding='utf-8')

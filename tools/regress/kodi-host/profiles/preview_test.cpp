@@ -3,6 +3,8 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include "settings/HadesProfileOwner.h"
+
 // Compiled with the in-memory film stores. Time and the display are synthetic.
 // The profile selection, reads, output clock and callbacks come from Kodi.
 namespace KODI::SETTINGS::PROFILES
@@ -35,6 +37,7 @@ using State = KODI::UTILS::PLAYBACK_SUMMARY::State;
 
 struct Output
 {
+  V::CProfileOwner* m_profileOwner{};
   bool m_dvSignalling{true};
   bool m_dvMenus{};
   bool m_displayAsleep{};
