@@ -479,6 +479,8 @@ struct Page
   bool ok{true};
   std::string then{}; //!< opens this folder with the text at its end, instead of listing
   std::function<void()> during{};
+  Asks again{NOTHING}; //!< after the first request
+  Asks late{NOTHING}; //!< once the folder is done, which a script can outlive
 };
 struct Addons
 {
@@ -500,14 +502,21 @@ struct Addons
       page.during();
     std::string written;
     bool answered = true;
-    if (page.asks != Page::NOTHING)
+    const auto ask = [&](Page::Asks what, std::string& reply)
     {
-      const auto reply = CScriptText::Answer(id, script, page.asks == Page::PASSWORD, written);
-      answered = reply == CScriptText::Reply::TEXT;
-      given.push_back(reply == CScriptText::Reply::KEYBOARD ? "(keyboard)" : written);
-    }
+      const auto how = CScriptText::Answer(id, script, what == Page::PASSWORD, reply);
+      given.push_back(how == CScriptText::Reply::KEYBOARD ? "(keyboard)" : reply);
+      return how == CScriptText::Reply::TEXT;
+    };
+    std::string other;
+    if (page.asks != Page::NOTHING)
+      answered = ask(page.asks, written);
+    if (page.again != Page::NOTHING)
+      ask(page.again, other);
     if (text)
       text->End();
+    if (page.late != Page::NOTHING)
+      ask(page.late, other);
     if (next && answered && !page.then.empty())
       *next = page.then + written;
     if (!page.ok || !answered || !page.then.empty())
@@ -542,11 +551,14 @@ struct CPluginDirectory
 };
 
 // The files of each profile, in memory.
+constexpr unsigned int READ_TRUNCATED = 1;
 struct CFile
 {
   inline static std::map<std::string, std::string> disk;
   inline static bool full{};
+  inline static size_t read{};
   std::string open;
+  size_t at{};
   static std::string Real(const std::string& path)
   {
     ++trace.files;
@@ -554,7 +566,7 @@ struct CFile
       std::abort();
     return std::to_string(state.profile.id) + ":" + path;
   }
-  static bool Exists(const std::string& path) { return disk.contains(Real(path)); }
+  static bool Exists(const std::string& path, bool = true) { return disk.contains(Real(path)); }
   static bool Delete(const std::string& path) { return disk.erase(Real(path)) == 1; }
   static bool Rename(const std::string& from, const std::string& to)
   {
@@ -564,11 +576,20 @@ struct CFile
     disk[Real(to)] = file.mapped();
     return true;
   }
-  ssize_t LoadFile(const std::string& path, std::vector<uint8_t>& data)
+  bool Open(const std::string& path, unsigned int)
   {
-    const auto& text = disk[Real(path)];
-    data.assign(text.begin(), text.end());
-    return data.size();
+    open = Real(path);
+    at = 0;
+    return disk.contains(open);
+  }
+  int64_t GetLength() const { return disk[open].size(); }
+  ssize_t Read(void* data, size_t size)
+  {
+    // A read gives what it has at hand, which can be less than what was asked for.
+    const size_t got = disk[open].copy(static_cast<char*>(data), std::min<size_t>(size, 700), at);
+    at += got;
+    read += got;
+    return got;
   }
   bool OpenForWrite(const std::string& path, bool)
   {
@@ -869,6 +890,7 @@ struct IJobCallback { virtual void OnJobComplete(unsigned int, bool, CJob*) = 0;
     CGUIMessage msg(GUI_MSG_SETFOCUS, GetID(), control, param); \
     OnMessage(msg); \
   } while (0)
+#include "SmallFile.h"
 #include "HomeSources.cpp"
 #include "HomeEditor.cpp"
 #include "GUIWindowHadesSearch.cpp"
@@ -1708,6 +1730,21 @@ void NoteFile()
     notes("a bad line is left out", Notes::Parse(std::string(Notes::HEADER) + bad + "n\t" + folder +
                                                  "\t\tKept\t\n").All().size() ==
           (bad.ends_with('\n') ? 1U : 0U));
+  {
+    // Any add-on can write in the profile: the size is looked at first, and the file read whole.
+    auto& disk = XFILE::CFile::disk;
+    std::string& text = disk["7:special://profile/hades-home.txt"];
+    text = std::string(Notes::HEADER) + "n\t" + folder + "\t\tKept\t\n";
+    text.insert(text.size(), MAX_NOTES_FILE - text.size(), 'x');
+    XFILE::CFile::read = 0;
+    notes("a file as large as it can be", ReadNotes().All().size() == 1 &&
+          XFILE::CFile::read == MAX_NOTES_FILE);
+    text += 'x';
+    XFILE::CFile::read = 0;
+    notes("one that is larger is not read", ReadNotes().All().empty() && !XFILE::CFile::read);
+    disk.clear();
+    notes("nor one that is not there", ReadNotes().All().empty() && disk.empty());
+  }
   notes("another version", Notes::Parse("hades-home 2\nn\t" + folder + "\t\tName\t\n").All().empty());
   std::string many(Notes::HEADER);
   for (int i = 0; i < 100; ++i)
@@ -1792,8 +1829,93 @@ void Words()
   ticket = make(std::nullopt);
   CScriptText::Starting("a", ticket);
   ticket->Started(0);
-  words("only find out", CScriptText::Answer("a", 0, false, text) == Reply::DECLINED && text.empty() &&
-        ticket->Asked());
+  words("only find out", !ticket->HasText() && CScriptText::Answer("a", 0, false, text) == Reply::DECLINED &&
+        text.empty() && ticket->Asked());
+  words("a script that insists", CScriptText::Answer("a", 0, false, text) == Reply::DECLINED &&
+        CScriptText::Answer("a", 0, true, text) == Reply::DECLINED);
+  ticket->End();
+  CScriptText::Starting("a", nullptr);
+  words("nothing left of it", !CScriptText::Waiting());
+
+  // Whether a run asked for nothing is only known when it is over, and not where its text was lost.
+  for (const int way : {0, 1, 2, 3, 4, 5})
+  {
+    ticket = make();
+    CScriptText::Starting("a", ticket);
+    ticket->Started(5);
+    const bool before = ticket->NeverAsked();
+    if (way == 1)
+      CScriptText::Answer("a", 5, false, text);
+    else if (way == 2)
+      CScriptText::Answer("a", 5, true, text);
+    else if (way == 3)
+      CScriptText::Starting("a", nullptr);
+    else if (way == 4)
+      TestClock::Pass(61s);
+    if (way == 4)
+      CScriptText::Answer("a", 5, false, text);
+    else if (way == 5)
+      ticket->Leave();
+    ticket->End();
+    words("never asked", !before && ticket->NeverAsked() == (way == 0));
+  }
+  CScriptText::Starting("a", nullptr);
+
+  // A run in the background never opens a keyboard, with words or without them.
+  const auto quiet = [](std::optional<std::string> value)
+  { return std::make_shared<CScriptText>(std::move(value), 60s, CScriptText::Run::BACKGROUND); };
+  for (const bool given : {true, false})
+  {
+    text.clear();
+    ticket = quiet(given ? std::optional<std::string>{"matrix"} : std::nullopt);
+    CScriptText::Starting("a", ticket);
+    ticket->Started(5);
+    words("behind the user", CScriptText::Answer("a", 5, false, text) ==
+          (given ? Reply::TEXT : Reply::DECLINED) && text == (given ? "matrix" : "") && ticket->Asked());
+    text.clear();
+    words("nothing more behind the user", CScriptText::Answer("a", 5, false, text) == Reply::DECLINED &&
+          CScriptText::Answer("a", 5, true, text) == Reply::DECLINED && text.empty());
+    // The user goes to the same add-on meanwhile: that run has its own words and its own keyboard.
+    auto window = make("dune");
+    CScriptText::Starting("a", window);
+    window->Started(6);
+    words("two runs at a time", CScriptText::Answer("a", 5, false, text) == Reply::DECLINED &&
+          CScriptText::Answer("a", 6, false, text) == Reply::TEXT && text == "dune" &&
+          CScriptText::Answer("a", 6, false, text) == Reply::KEYBOARD);
+    window->End();
+    ticket->End();
+    words("gone after both", !CScriptText::Waiting() &&
+          CScriptText::Answer("a", 5, false, text) == Reply::KEYBOARD);
+  }
+  ticket = quiet("matrix");
+  CScriptText::Starting("a", ticket);
+  ticket->Started(5);
+  words("a password behind the user", CScriptText::Answer("a", 5, true, text) == Reply::DECLINED &&
+        !ticket->Asked() && CScriptText::Answer("a", 5, false, text) == Reply::DECLINED);
+  TestClock::Pass(61s);
+  CScriptText::Starting("b", nullptr);
+  words("late behind the user", CScriptText::Answer("a", 5, false, text) == Reply::DECLINED);
+  ticket->End();
+  words("a script that goes on after its folder", CScriptText::Answer("a", 5, false, text) == Reply::DECLINED);
+  CScriptText::Starting("a", nullptr);
+  words("until the next run, which can have its id", !CScriptText::Waiting() &&
+        CScriptText::Answer("a", 5, false, text) == Reply::KEYBOARD);
+
+  // Nobody wants it any more, before it starts or while it runs.
+  for (const bool early : {true, false})
+    for (const auto& left : {make(), quiet("matrix")})
+    {
+      text.clear();
+      if (early)
+        left->Leave();
+      CScriptText::Starting("a", left);
+      left->Started(5);
+      left->Leave();
+      words("left", CScriptText::Answer("a", 5, false, text) == Reply::DECLINED &&
+            CScriptText::Answer("a", 5, true, text) == Reply::DECLINED && text.empty());
+      left->End();
+    }
+  CScriptText::Starting("a", nullptr);
 
   // A script can ask before its id is known here.
   ticket = make();
@@ -1810,8 +1932,9 @@ void Words()
   words("offered to one address", !CScriptText::Take("y") && CScriptText::Take("x") == ticket &&
         !CScriptText::Take("x"));
   CScriptText::Offer("x", ticket);
-  ticket->End();
+  ticket->Leave();
   words("withdrawn", !CScriptText::Take("x"));
+  ticket = make();
   CScriptText::Offer("x", ticket);
   TestClock::Pass(61s);
   words("offered too long ago", !CScriptText::Take("x"));
@@ -1871,6 +1994,39 @@ void Folders()
   pages[lookup].asks = Page::PASSWORD;
   h.Act("edit", {{"15019"}, {"66006"}, {"Alpha"}, {"Search"}, {"Films"}, {"66015"}, {""}, {""}, {""}});
   browse("a password field is not a search", addons.given.back() == "(keyboard)" && trace.writes == 3);
+
+  // Nor by the ways that do not walk through the add-on: the editor of what is there already, and a
+  // favourite. No keyboard opens to find out. It can be a shortcut, and one that fails now a row.
+  pages[lookup].asks = Page::TEXT;
+  pages[lookup].again = Page::TEXT;
+  auto placed = Saved();
+  auto keyboards = std::ranges::count(addons.given, "(keyboard)");
+  trace.scripts = 0;
+  h.Act("edit", {{"Alpha / Films / 137"}, {"66007"}, {"66018"}});
+  browse("a search does not become a row", Saved() == placed && trace.scripts == 1 &&
+         dialog.entries == Strings{"66018"});
+  h.Act("edit", {{"Alpha / Films / 137"}, {"66008"}});
+  browse("a shortcut needs no look at it", Saved() != placed && trace.scripts == 1);
+  placed = Saved();
+  h.Act("edit", {{"Alpha / Films / 66008"}, {"66007"}, {"66018"}});
+  browse("nor does its shortcut", Saved() == placed && trace.scripts == 2);
+  h.Act("edit", {{"Alpha / Films / 66008"}, {"66002"}});
+  placed = Saved();
+  pages[folder].asks = Page::TEXT;
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha / Find"}, {"66007"}, {"66018"}});
+  browse("nor a favourite that asks", Saved() == placed && trace.scripts == 3);
+  browse("no keyboard to find out", std::ranges::count(addons.given, "(keyboard)") == keyboards);
+  CGUIDialogBusy::cancel = true;
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha / Find"}, {"66007"}});
+  browse("stopped before it is known", Saved() == placed);
+  pages[folder] = {};
+  pages[folder].ok = false;
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha / Find"}, {"66007"}});
+  browse("a folder that fails now", Saved() == placed + "r" + Key(folder));
+  h.Act("edit", {{"Alpha / Find / 66007"}, {"1210"}});
+  pages[folder] = {};
+  pages[lookup].again = Page::NOTHING;
+  trace.writes = 3;
 
   // Names
   h.Act("edit", {{"Alpha / Trend ing / 66007"}, {"118"}, {""}}, {{" [B]Tonight[/B] "}});
@@ -1985,6 +2141,58 @@ void RowStates()
   h.FrameMove();
   h.Act("next");
   rows("forgotten with a changed add-on", h.row.items.empty());
+
+  // A row that asks for text, as one placed before could: no keyboard, and it says what to do.
+  const auto run = [&h](CFileItemList* items = nullptr)
+  {
+    CFileItemList none;
+    auto& request = *h.row.provider->request;
+    const bool ok = addons.Run(h.row.provider->url, request.text, items ? items : &none);
+    request.state = !ok ? CPluginRequest::State::FAILED
+                        : (items ? CPluginRequest::State::READY : CPluginRequest::State::EMPTY);
+    h.FrameMove();
+  };
+  h.Act("clear");
+  h.Act("next");
+  auto& page = addons.pages[folder];
+  page = {{}, Page::TEXT};
+  run();
+  rows("a row that asks", h.Prop("State") == "empty" && h.Prop("Message") == "66018" &&
+       addons.given == Strings{""});
+  page = {};
+  page.late = Page::TEXT;
+  h.Act("retry");
+  rows("asked again", h.Prop("State") == "loading" && h.Prop("Message").empty());
+  auto late = h.row.provider->request->text;
+  run();
+  rows("one that asks once its folder is done", addons.given == Strings{"", ""} && late->Asked() &&
+       h.Prop("Message") == "66018");
+  page = {{}, Page::PASSWORD};
+  page.again = Page::PASSWORD;
+  h.Act("retry");
+  run();
+  rows("one that asks for a password", h.Prop("State") == "failed" && h.Prop("Message") == "66010" &&
+       addons.given.size() == 4 && !std::ranges::count(addons.given, "(keyboard)"));
+  h.Act("retry");
+  late = h.row.provider->request->text;
+  CScriptText::Starting("plugin.video.alpha", late);
+  late->Started(77);
+  h.Act("next");
+  std::string typed;
+  rows("one that is left while it works", CScriptText::Answer("plugin.video.alpha", 77, false, typed) ==
+       CScriptText::Reply::DECLINED);
+  late->End();
+  h.Act("previous");
+  page = {{Item(first, "One")}};
+  CFileItemList items;
+  h.Act("retry");
+  run(&items);
+  TestClock::Pass(11min);
+  h.Act("clear");
+  h.Act("next");
+  page = {{}, Page::TEXT};
+  run();
+  rows("the answer of before stays", h.Prop("State") == "ready" && h.Prop("Message").empty());
   h.Act("clear");
   rows("clean", h.Prop("State").empty() && h.Prop("Message").empty() && h.Prop("Label").empty());
 }
@@ -2073,6 +2281,31 @@ void Answers()
     Videos();
     searches("no words for a folder", Opened(folder, true) && CGUIKeyboardFactory::shown == 1 &&
              trace.notices.size() == 1);
+  }
+  for (const int way : {0, 1, 2, 3, 4})
+  {
+    // The words were lost, so that the folder opened as if it asked for nothing. It is not noted.
+    Home h;
+    h.OnInitWindow();
+    SearchIn(lookup);
+    auto& page = pages[lookup];
+    page = {{Movie(first, "The Matrix")}, way == 1 ? Page::PASSWORD : Page::TEXT};
+    if (way == 0)
+      page.during = [] { CScriptText::Starting("plugin.video.alpha", nullptr); };
+    else if (way == 2)
+      page.during = [] { TestClock::Pass(61s); };
+    h.Act("search", {}, {{"matrix"}});
+    if (way < 3)
+      addons.Run(lookup, CScriptText::Take(lookup), nullptr); // The user typed them there.
+    else if (way == 4)
+      CScriptText::Starting("plugin.video.alpha", CScriptText::Take(lookup)); // It goes on.
+    Listed(lookup, 1);
+    searches("not known without its words", Answer(lookup).empty() && trace.notices.empty());
+    trace.opened.clear();
+    page = {{Movie(first, "The Matrix")}, Page::TEXT};
+    h.Act("search", {}, {{"dune"}});
+    Videos();
+    searches("and learned the next time", addons.given.back() == "dune" && Answer(lookup) == "*");
   }
   for (const int way : {0, 1, 2, 3})
   {
@@ -2173,6 +2406,25 @@ void SearchPage()
     page("no more than two at once", p.States() == "loading loading waiting");
     p.Leave(WINDOW_HOME);
   }
+  {
+    // The address of the results asks for the words again. Here it is a search already.
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    SearchIn(lookup, "", blank);
+    SearchIn(mix, "", "*");
+    h.Act("search", {}, {{"matrix"}});
+    p.Open();
+    addons.pages[alpha + "?q=matrix"] = {{}, Page::TEXT};
+    auto& request = *p.lists[28201].provider->request;
+    addons.Run(alpha + "?q=matrix", request.text, nullptr);
+    request.state = CPluginRequest::State::FAILED;
+    p.FrameMove();
+    page("results that ask", p.Get("1.State") == "empty" && p.Get("1.Message") == "284" &&
+         p.Get("1.Action") == "66013" && addons.given == Strings{""});
+    p.Leave(WINDOW_HOME);
+  }
   Home h;
   Results p;
   state.gui.skin->page = true;
@@ -2198,11 +2450,14 @@ void SearchPage()
   std::string text;
   page("the words of the search", CScriptText::Answer("plugin.video.alpha", 3, false, text) ==
        CScriptText::Reply::TEXT && text == "matrix");
+  page("no keyboard over the page", CScriptText::Answer("plugin.video.alpha", 3, false, text) ==
+       CScriptText::Reply::DECLINED);
+  p.lists[28201].provider->request->text->End();
   p.lists[28201].Fetch({}, false);
   p.FrameMove();
   page("next in turn", p.States() == "empty loading loading open open waiting" &&
        p.lists[28202].provider->url == alpha + "?q=matrix" &&
-       !p.lists[28202].provider->request->text && p.Get("1.Message") == "284" &&
+       !p.lists[28202].provider->request->text->HasText() && p.Get("1.Message") == "284" &&
        p.focused == 28200);
   p.lists[28202].Fetch({first, second}, false);
   p.FrameMove();
@@ -2210,9 +2465,14 @@ void SearchPage()
   p.lists[28202].canFocus = true;
   p.FrameMove();
   page("focus on the first results", p.focused == 28202);
+  // The add-on took the words, so that it is no keyboard that is missing.
+  CScriptText::Starting("plugin.video.mix", p.lists[28203].provider->request->text);
+  p.lists[28203].provider->request->text->Started(4);
+  const bool taken = CScriptText::Answer("plugin.video.mix", 4, false, text) == CScriptText::Reply::TEXT;
+  p.lists[28203].provider->request->text->End();
   p.lists[28203].Fail();
   p.FrameMove();
-  page("failed", p.Get("3.State") == "failed" && p.Get("3.Message") == "66010" &&
+  page("failed", taken && p.Get("3.State") == "failed" && p.Get("3.Message") == "66010" &&
        p.Get("3.Action") == "66015" && p.Get("6.State") == "waiting");
   p.focused = 28223;
   p.Click(28223);
@@ -2232,6 +2492,7 @@ void SearchPage()
   p.FrameMove();
   page("the focus goes to the words", p.focused == 28200);
   p.group.shown = true;
+  CScriptText::Starting("plugin.video.mix", {}); // the run before is over
   page("retry", p.Get("3.State") == "loading" && trace.asked == 4);
   p.lists[28203].Fail();
   p.FrameMove();
@@ -2354,7 +2615,8 @@ void Menu()
   dialog.plan = {{"66007"}};
   TogglePlace(item, alpha, Place::HOME);
   place("on Home", IsPlaced(item, Place::HOME) && !IsPlaced(item, Place::SEARCH) &&
-        trace.notices.back() == "Alpha / Trending: 66021" && h.Prop("Count") == "1" && !trace.scripts);
+        trace.notices.back() == "Alpha / Trending: 66021" && h.Prop("Count") == "1" &&
+        trace.scripts == 1 && addons.given.empty());
   h.Act("next");
   h.row.Fetch({first, second});
   h.row.selected = 1;
@@ -2366,7 +2628,17 @@ void Menu()
   place("off Home", !IsPlaced(item, Place::HOME) && h.Prop("Count") == "1" && !h.row.provider &&
         h.Prop("Index").empty() && trace.notices.back() == "Trending: 66012");
 
+  // A folder that asks what to search is told so, and does not become a row that says it later.
   pages[lookup].asks = Page::TEXT;
+  auto writes = trace.writes;
+  dialog.plan = {{"66007"}, {"66018"}};
+  TogglePlace(Item(lookup, "Films"), alpha, Place::HOME);
+  place("not a row", !IsPlaced(Item(lookup, "Films"), Place::HOME) && trace.writes == writes &&
+        dialog.entries == Strings{"66018"} && addons.given == Strings{""});
+  dialog.plan = {{"66008"}};
+  TogglePlace(Item(lookup, "Films"), alpha, Place::HOME);
+  place("but a shortcut", IsPlaced(Item(lookup, "Films"), Place::HOME) && addons.given.size() == 1);
+  TogglePlace(Item(lookup, "Films"), alpha, Place::HOME);
   TogglePlace(Item(lookup, "Films"), alpha, Place::SEARCH);
   place("a folder that asks", IsPlaced(Item(lookup, "Films"), Place::SEARCH) &&
         h.Prop("Search") == "1" && trace.notices.back() == "Alpha / Films: 66022");
@@ -2379,7 +2651,7 @@ void Menu()
   TogglePlace(Item(lookup, "Films"), alpha, Place::SEARCH);
   place("no more searches", h.Prop("Search").empty() && Saved() == "v1:s" + Key(alpha + "movies"));
   g_passwordManager.allowEdit = false;
-  const auto writes = trace.writes;
+  writes = trace.writes;
   TogglePlace(item, alpha, Place::HOME);
   place("the lock of the settings", trace.writes == writes);
   g_passwordManager.allowEdit = true;

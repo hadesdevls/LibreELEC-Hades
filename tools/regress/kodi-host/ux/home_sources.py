@@ -44,7 +44,8 @@ def build(windows, work, edits={}):
              'windows/GUIWindowHome.h', 'windows/GUIWindowHadesSearch.h',
              'windows/HomeSources.cpp', 'windows/HomeEditor.cpp',
              'windows/GUIWindowHadesSearch.cpp', 'interfaces/generic/ScriptText.h',
-             'interfaces/generic/ScriptText.cpp', 'filesystem/PluginRequest.h')
+             'interfaces/generic/ScriptText.cpp', 'filesystem/PluginRequest.h',
+             'utils/SmallFile.h')
     kept = '|'.join(re.escape(Path(name).name) for name in names if name.endswith('.h'))
     for name in names:
         source = (root / name).read_text()

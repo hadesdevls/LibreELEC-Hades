@@ -822,7 +822,7 @@ void Answers()
   {
     trace = {};
     request = std::make_shared<CPluginRequest>();
-    request->text = std::make_shared<CScriptText>("matrix", 60s);
+    request->text = std::make_shared<CScriptText>("matrix", 60s, CScriptText::Run::BACKGROUND);
     Row row(path, home, request, {});
     row.Update(false);
     std::string text;
@@ -840,12 +840,45 @@ void Answers()
     };
     finish(row);
     answers(hidden ? "nothing for a hidden field" : "words for this script",
-            first == (hidden ? CScriptText::Reply::KEYBOARD : CScriptText::Reply::TEXT) &&
-            text == (hidden ? "" : "matrix") && request->text->Asked() == !hidden);
-    answers("once, and only this script", second == CScriptText::Reply::KEYBOARD &&
-            stranger == CScriptText::Reply::KEYBOARD && !CScriptText::Waiting());
+            first == (hidden ? CScriptText::Reply::DECLINED : CScriptText::Reply::TEXT) &&
+            text == (hidden ? "" : "matrix") && request->text->Asked());
+    answers("once, and only this script", second == CScriptText::Reply::DECLINED &&
+            stranger == CScriptText::Reply::KEYBOARD);
     answers("no full list without its words", Fetch(row).size() == 15);
+    // The script can go on once its folder is done.
+    answers("nor a keyboard after its list", CScriptText::Answer("plugin.video.test", trace.script, false,
+            text) == CScriptText::Reply::DECLINED);
   }
+
+  // A row of Home has no words, and opens no keyboard. Its folder can still be opened whole, there
+  // the user is before the add-on.
+  for (const bool given : {false, true})
+  {
+    trace = {};
+    request = std::make_shared<CPluginRequest>();
+    if (given)
+      request->text = std::make_shared<CScriptText>(std::nullopt, 60s, CScriptText::Run::BACKGROUND);
+    Row row(path, home, request, {});
+    row.Update(false);
+    std::string text;
+    CScriptText::Reply first{}, second{};
+    trace.onScript = [&]
+    {
+      first = CScriptText::Answer("plugin.video.test", trace.script, false, text);
+      second = CScriptText::Answer("plugin.video.test", trace.script, true, text);
+      for (int i = 0; i < 16; ++i)
+      {
+        const auto item = Entry(std::to_string(i));
+        CPluginDirectory::AddItem(1, &item, 16);
+      }
+    };
+    finish(row);
+    answers("no keyboard over Home", first == CScriptText::Reply::DECLINED &&
+            second == CScriptText::Reply::DECLINED && text.empty());
+    answers("the full list of a row of Home", Fetch(row).size() == 16 &&
+            Fetch(row).back()->GetPath() == path);
+  }
+  trace = {};
 
   // A window that opens the same address gets the words, a row does not.
   trace = {};
@@ -857,7 +890,7 @@ void Answers()
   trace.onScript = [&]
   { reply = CScriptText::Answer("plugin.video.test", trace.script, false, text); };
   CPluginDirectory(std::make_shared<CPluginRequest>()).GetDirectory(CURL{path}, items);
-  answers("a row does not take what is for a window", reply == CScriptText::Reply::KEYBOARD);
+  answers("a row does not take what is for a window", reply == CScriptText::Reply::DECLINED);
   CPluginDirectory().GetDirectory(CURL{path + "&page=2"}, items);
   answers("another address", reply == CScriptText::Reply::KEYBOARD);
   CPluginDirectory().GetDirectory(CURL{path}, items);
