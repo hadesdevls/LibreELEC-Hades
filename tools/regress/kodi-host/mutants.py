@@ -5281,6 +5281,20 @@ MUTANTS = [
     # (2.0) the size drawn for the choice: the last one drawn (two sizes in a frame flip the choice), the larger one
     # kept for ever; the renderer taking the size of its last draw; a picture still interlaced upscaled; an interlaced
     # video at its frame rate (deinterlaced at full rate, it would take the setting for 30 fps or less)
+    # ... and an upscaler that is clearly too slow, known from its pictures in a row (SlowRun)
+    m('upscaler-slow-run-not-read', EGLES, [('  if (!end && !slow.TooSlow() && now - s.start', '  if (!end && now - s.start')],
+      {'scaling_time': 16}),
+    m('upscaler-slow-run-sooner', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('PERIODS = 1.5;', 'PERIODS = 1.4;')], {'scaling_time': 14}),
+    m('upscaler-slow-run-of-any', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('    else\n      *this = {};\n', '')], {'scaling_time': 1}),
+    m('upscaler-slow-run-one-picture', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('PICTURES = 8;', 'PICTURES = 1;')], {'scaling_time': 1}),
+    m('upscaler-slow-run-cut-by-window', EGLES,
+      [('  if (m_upscaleMethod.load(std::memory_order_relaxed) != 0)\n    s.slow = slow; // (pictures in a row go on)\n', '')],
+      {'scaling_time': 1}),
+    m('upscaler-slow-run-native-not-counted', EGLES, [('      m_upscaleStats.slow.Add(ms, DVRefreshPeriodMs());\n', '')],
+      {'upscaledv_src': 1}),
     m('upscaler-drawn-last-size', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
       [('    if (same || width * height > m_width * m_height || nowMs - m_atMs > HOLD_MS)\n',
         '    if (true || same || width * height > m_width * m_height || nowMs - m_atMs > HOLD_MS)\n')],

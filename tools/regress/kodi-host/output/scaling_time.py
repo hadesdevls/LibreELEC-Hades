@@ -166,7 +166,7 @@ int main(){
   for(bool adapted:{false,true}){
     for(int m=0;m<=7;++m){
       bool ok=true;
-      for(int hz:{24,50,60,120})for(double fraction:{0.3,0.84,0.86,1.7}){
+      for(int hz:{24,50,60,120})for(double fraction:{0.3,0.84,0.86,1.45}){
         Window w;w.period=1000.0/hz;w.select(m);
         for(int i=0;i<=250;++i){
           w.advance();w.t=std::chrono::steady_clock::time_point(1000s)+40ms*i;
@@ -179,6 +179,41 @@ int main(){
       check(ok,((adapted?std::string("HDR10 adapted "):std::string("mapped SDR "))+
         "method "+std::to_string(m)+" 4 rates x 4 costs, one timer per draw").c_str());
     }
+  }
+  // A GPU that is clearly too slow is known from its pictures in a row: the video loses pictures until then. The
+  // pictures drawn and the seconds until the scaler stops, a new one every 1/24 s, or when the GPU is done with it.
+  for(int hz:{24,60,120}) {
+    for(double fraction:{1.5,1.7,2.5,4.0,12.0}) {
+      Window w;w.period=1000.0/hz;w.select(3);
+      const auto from=w.t;const double cost=w.period*fraction;
+      unsigned drawn=0;
+      while(!w.warnings && w.t-from<30s) {
+        w.advance();w.draw(cost,false);++drawn;
+        w.t+=std::chrono::microseconds(static_cast<int64_t>(1000*std::max(cost,1000.0/24)));
+      }
+      const double seconds=std::chrono::duration<double>(w.t-from).count();
+      std::cout<<"too slow: "<<hz<<" Hz, "<<cost<<" ms a picture: "<<(w.warnings?"stopped":"still on")<<" after "
+               <<drawn<<" pictures, "<<seconds<<" s\n";
+      check(w.warnings==1&&!w.waits&&seconds<8,("stopped early at "+std::to_string(hz)+" Hz, "+
+        std::to_string(cost)+" ms").c_str());
+    }
+  }
+  {
+    auto draws=[](Window& w,int n,double ms){
+      for(int i=0;i<n;++i){w.advance();w.draw(ms,false);w.t+=40ms;}
+    };
+    Window recovers;recovers.select(3);recovers.period=1000.0/24;
+    draws(recovers,26,recovers.period*1.8);draws(recovers,474,recovers.period*0.3);
+    check(!recovers.warnings,"a GPU slow for its first 1.9 s of work and fast after it keeps the scaler");
+    Window spikes;spikes.select(3);spikes.period=1000.0/60;
+    for(int i=0;i<60;++i){draws(spikes,7,40);draws(spikes,60,4);}
+    check(!spikes.warnings,"7 slow pictures in a row, again and again, keep the scaler");
+    Window twice;twice.select(3);twice.period=20;
+    draws(twice,3,900);draws(twice,1,4);draws(twice,4,900);draws(twice,200,4);
+    check(!twice.warnings,"long pictures apart are no run");
+    Window crosses;crosses.select(3);crosses.period=1000.0/24;
+    draws(crosses,230,4);draws(crosses,28,75);
+    check(crosses.warnings==1,"a run goes on over the end of a window of 10 s");
   }
   for(unsigned count:{23u,24u}) {
     Window w;w.select(1);w.m_upscaleStats.start=w.t;

@@ -1739,7 +1739,7 @@ pass_re() {
     aviunderscan_src) echo '^AVIUNDERSCAN-SRC PASSED$' ;;
     playback_controls) echo '^PLAYBACK CONTROLS PASSED$' ;;
     sdr_panel) echo '^SDR selection: three signals, 29 exclusions, three failed starts, next video, hotplug and double press passed$' ;;
-    scaling_time) echo '^checks=45 failures=0$' ;;
+    scaling_time) echo '^checks=64 failures=0$' ;;
     video_clocks) echo '^VIDEO CLOCKS PASSED$' ;;
     hdr10menus_src) echo '^HDR10MENUS-SRC PASSED$' ;;
     edidreturn_src) echo '^EDIDRETURN-SRC PASSED$' ;;
@@ -3421,7 +3421,8 @@ STAGES="$STAGES libcec"
 # HDR10 or SDR with the upscalers (upscaledv_src.py), and their mutants
 stage_upscalers() {
   check artcnn_src upscaler_choice upscaler_src upscaledv_src
-  mutants artcnn_src upscaler_choice upscaler_src upscaledv_src
+  # (scaling_time runs in stage output)
+  mutants artcnn_src upscaler_choice upscaler_src upscaledv_src scaling_time
   mutants_clean
 }
 STAGES="$STAGES upscalers"

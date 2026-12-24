@@ -155,7 +155,8 @@ need('const bool measured = overlayFree && !still && !upscaling;' in rd and
 need('upscaling && m_dvFrame);' in rd and
      re.search(r'\+\+\(m_dvFrame \? m_upscaleStats\.mapped : m_upscaleStats\.notMapped\);\n\s*UpscaleStatsLog\(false\);',
                rd) is not None and
-     re.search(r'if \(timer\.upscaled\)\n\s*\{\n\s*\+\+m_upscaleStats\.timed;',
+     re.search(r'if \(timer\.upscaled\)\n\s*\{\n\s*\+\+m_upscaleStats\.timed;[^}]*'
+               r'm_upscaleStats\.slow\.Add\(ms, DVRefreshPeriodMs\(\)\);\n\s*\}',
                body(w, 'void CWinSystemGbmGLESContext::DVGpuTimerCollect(')) is not None,
      'native: its frames timed as the upscaler\'s, which is turned off where they take too long')
 
