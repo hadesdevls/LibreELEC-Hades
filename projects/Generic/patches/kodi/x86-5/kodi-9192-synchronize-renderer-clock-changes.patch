@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:08:01 +0000
+Subject: [PATCH] [VideoPlayer] Synchronize timing changes with frame selection
+
+When only the rate changes, reset the clock and late frame count
+under the same locks as the two consumers. Take a snapshot for the
+debug overlay before formatting its offset. Leave picture selection
+and rendering on their existing locks.
+---
+ .../cores/VideoPlayer/VideoRenderers/RenderManager.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 825072d7982e9af3a243fb09781267b0dfc28c23..677de05e2240968cca16a6073f25566e7dc9bc42 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -164,6 +164,8 @@ bool CRenderManager::Configure(const VideoPicture& picture,
+       {
+         CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",
+                   m_fps.load(), fps);
++        // Serialize the rate change and timing reset with picture selection and queue resets.
++        std::unique_lock lock2(m_presentlock);
+         m_fps = fps;
+         m_pRenderer->SetFps(fps);
+         // Clear stale vsync/late-frame state from the old framerate; CheckEnableClockSync() will recalibrate on the next FrameMove on the main thread.
+@@ -1293,8 +1295,14 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+ 
+         double refreshrate, clockspeed;
+         int missedvblanks;
++        // Configure() can reset the offset from the video thread.
++        double syncOffset;
++        {
++          std::unique_lock lock(m_statelock);
++          syncOffset = m_clockSync.m_syncOffset;
++        }
+         info.vsync = StringUtils::Format("VSyncOff: {:.1f} latency: {:.3f}  ",
+-                                         m_clockSync.m_syncOffset / 1000,
++                                         syncOffset / 1000,
+                                          DVD_TIME_TO_MSEC(m_displayLatency) / 1000.0f);
+         if (m_dvdClock.GetClockInfo(missedvblanks, clockspeed, refreshrate))
+         {
