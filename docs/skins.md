@@ -132,6 +132,19 @@ Read `Window(hadesscopes).Property(hades.scopes.measurement)` before showing any
 | `no-compute` | The graphics driver could not start the measurement. |
 | `stopped` | The analyzer stopped measuring to protect playback. |
 
+## Subtitles above your controls
+
+Since 3.0 Hades draws the subtitles above the controls of the player while they are over the video, if the skin says where they begin. Define the variable `HadesSubtitlesAbove` with the highest line of your controls, on a screen 1080 high, for as long as they are shown:
+
+```xml
+<variable name="HadesSubtitlesAbove">
+	<value condition="Window.IsVisible(playerprocessinfo)">-</value>
+	<value condition="Window.IsVisible(videoosd)">828</value>
+</variable>
+```
+
+Only the lines that the controls would cover go up, and they come back by themselves. A sign or a line higher on the screen stays where it is. Anything that is not a whole number between 361 and 1079 means that nothing is in the way, and a skin without the variable changes nothing. If the controls go inside the picture of a scope film (`hades.osd.inset`), give the line without that: Hades adds it.
+
 ## The playback summary
 
 Since 2.0 these are published with the player information closed too: once the playback has settled (1.5 seconds after what they say last changed, or 8 seconds after the video began or changed, whichever comes first) and again after each change, never at every frame. With no video, they are all empty.
