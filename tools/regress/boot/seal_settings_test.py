@@ -18,6 +18,11 @@
 # A factory reset that could not be made (LibreELEC-settings-9791): the line "reset: failed (...)" that the init (its hard
 # reset of an ext4 storage) and factory-reset leave in the results is told with a string of its own, once, and not as a
 # request that could not be made. Every check of that part starts "reset:".
+# The other systems that a person allowed as the next start (LibreELEC-settings-9911): shown only where there is one, with
+# what takes the permission away (a list with nothing chosen beforehand, then a question with no as its answer), and the
+# results of the init for them; the contract with the init: the file of the boot partition and the words of the request
+# "noboot". Every check of that part starts "others:". Then each of its mutations (MUTANTS: a copy of the add-on with one
+# rule of system.py changed) must fail a check of that part, and no other.
 # modules/system.py of the add-on is imported with stand-ins for Kodi (xbmc, xbmcgui, oe, log, hostname, timezone,
 # os_tools).
 # usage: seal_settings_test.py <the add-on: its folder with resources/> <the init of the tree>
@@ -28,6 +33,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import types
@@ -94,13 +100,17 @@ class Dialog:
 
     def yesno(self, heading, text, **kw):
         Dialog.calls.append(('yesno', text, kw.get('defaultbutton')))
-        return Dialog.answers.pop(0)
+        return Dialog.answers.pop(0) if Dialog.answers else False
 
     def ok(self, heading, text):
         Dialog.calls.append(('ok', text))
 
     def textviewer(self, heading, text):
         Dialog.calls.append(('textviewer', text))
+
+    def select(self, heading, items, **kw):
+        Dialog.calls.append(('select', list(items), kw.get('preselect', -1)))
+        return Dialog.answers.pop(0) if Dialog.answers else -1
 
 
 NOTIFY = []
@@ -477,6 +487,159 @@ try:
     got = Dialog.calls[0][1] if Dialog.calls and Dialog.calls[0][0] == 'ok' else ''
     check(text(31641) in got and text(RS) in got and text(31649) not in got and not NOTIFY,
           f'reset: with another result: together, and not as a request that could not be made ({got!r})')
+
+    # ---- the other systems that a person allowed as the next start (9911)
+    OT_IDS = range(31841, 31848)
+    folders = sorted(glob.glob(os.path.join(ADDON, 'resources', 'language', 'resource.language.*', 'strings.po')))
+    wrong, langs = [], 0
+    english.update({n: unescape(v[0][0]) for p in folders if '.en_gb/' in p for n, v in po_entries(p).items()
+                    if n in OT_IDS and len(v) == 1 and v[0][1] == ''})
+    for p in folders:
+        e = po_entries(p)
+        if '.en_gb/' in p or not e.get(31641):
+            continue
+        langs += 1
+        wrong += [f'{p.split(".")[-2].split("/")[0]} {n}' for n in OT_IDS if len(e.get(n, [])) != 1 or
+                  unescape(e[n][0][0]) != english.get(n) or not e[n][0][1] or
+                  unescape(e[n][0][1]).count('%s') != unescape(e[n][0][0]).count('%s') or
+                  unescape(e[n][0][1]).count('%') != unescape(e[n][0][1]).count('%s')]
+    check(all(n in english for n in OT_IDS) and langs >= 71 and not wrong,
+          f'others: its strings (31841 to 31847) in English and {langs} languages, once each, translated with the same %s '
+          f'({", ".join(wrong[:4])})')
+    check('HADES_BOOT_ALLOWED=/sysroot/flash/hades-boot-allowed' in init and
+          "sed -n '/^[0-9a-f]\\{64\\} ./p' \"$HADES_BOOT_ALLOWED\" 2>/dev/null | tail -n 8" in init and
+          d.get('SEAL_OTHERS') == '/flash/hades-boot-allowed',
+          'others: the init keeps them where the add-on reads them, a line for each, the last eight')
+    check("head -n 32 \"$d/noboot\" 2>/dev/null | sed -n '/^[0-9a-f]\\{64\\}$/p'" in init and
+          all(f'hades_request_result "{x}' in init for x in ('boot: not allowed', 'noboot: done', 'noboot: failed')),
+          'others: the init takes the request "noboot", a line for each, and leaves the results that are told')
+    has = all(hasattr(S, m) for m in ('seal_others', 'seal_others_menu')) and 'seal_others' in st
+    check(has, 'others: system.py has what 9911 adds')
+    if has and all(n in english for n in OT_IDS):
+        orders = [v['order'] for v in st.values()]
+        check(len(set(orders)) == len(orders) and st['seal_others']['action'] == 'seal_others_menu' and
+              st['seal_others']['name'] == 31843 and st['seal_others']['InfoText'] == 31844,
+              'others: a place of its own in System > Seal')
+        s.SEAL_OTHERS = os.path.join(work, 'hades-boot-allowed')
+        put(s.SEAL_STATE, 'sealed\nflash=/flash\n')
+        put(s.SEAL_START, 'sealed\n')
+        A, B, C, D = ('%x' % n * 64 for n in (10, 11, 12, 13))
+
+        def shown():
+            s.load_seal()
+            return 'hidden' not in st['seal_others']
+
+        def state():
+            Dialog.calls.clear()
+            s.show_seal()
+            return Dialog.calls[0][1]
+
+        def menu(*answers):
+            '''the answers to the lists and the questions, in order; then the list is closed'''
+            Dialog.calls.clear()
+            NOTIFY.clear()
+            Dialog.answers[:] = answers
+            s.seal_others_menu()
+            left = list(Dialog.answers)
+            Dialog.answers[:] = []
+            return [c for c in Dialog.calls if c[0] == 'select'], [c for c in Dialog.calls if c[0] != 'select'], left
+
+        check(not shown() and text(31847)[:20] not in state(), 'others: none allowed: not shown, nothing said of them')
+        put(s.SEAL_OTHERS, f'{A[:-1]} SteamOS\n{A}\nx{A} SteamOS\n')
+        check(not shown(), 'others: lines that are not one of the init: none allowed')
+        put(s.SEAL_OTHERS, f'{A} SteamOS\n{B} Fedora [B]\n{C} SteamOS\n')
+        check(shown(), 'others: one that is allowed: shown')
+        said = state()
+        check(text(31847) % 'SteamOS, Fedora (B)' in said and text(31612) in said and text(31611) in said,
+              'others: what this start is names them, each name once, never as markup')
+        put(s.SEAL_STATE, 'unsealed\n')
+        check(text(31847)[:20] not in state(), 'others: a start without the seal: not said (any system can be chosen)')
+        put(s.SEAL_STATE, 'sealed\nflash=/flash\n')
+        lists, other, left = menu()
+        check(lists == [('select', ['SteamOS', 'Fedora (B)'], -1)] and not other and req('noboot') is None,
+              f'others: the list, nothing chosen beforehand; closed: nothing asked for ({lists})')
+        lists, other, left = menu(0, False)
+        check(other == [('yesno', text(31845) % 'SteamOS', 10)] and req('noboot') is None and len(lists) == 2,
+              f'others: one chosen: the question, with no preselected; no: nothing asked for ({other})')
+        lists, other, left = menu(0, True, 1, True)
+        m = os.stat(os.path.join(R, 'noboot')) if req('noboot') is not None else None
+        check(req('noboot') == f'{A}\n{C}\n{B}\n' and m and stat.S_IMODE(m.st_mode) == 0o600,
+              f'others: yes: the request of the init, a line for each entry of that name ({req("noboot")!r})')
+        check(len(lists) == 3 and lists[1][1] == [text(31846) % 'SteamOS', 'Fedora (B)'] and
+              lists[2][1] == [text(31846) % 'SteamOS', text(31846) % 'Fedora (B)'] and not NOTIFY,
+              f'others: the list again, which says until when it is allowed ({lists[1:]})')
+        lists, other, left = menu(0)
+        check(req('noboot') == f'{B}\n' and not other and NOTIFY == [text(31634)] and
+              lists[-1][1] == ['SteamOS', text(31846) % 'Fedora (B)'],
+              'others: chosen again: the request is taken back for that one alone')
+        lists, other, left = menu(1)
+        check(req('noboot') is None and lists[-1][1] == ['SteamOS', 'Fedora (B)'], 'others: and for the last one: none is left')
+        put(s.SEAL_OTHERS, ''.join(f'{n:064x} System {n}\n' for n in range(1, 10)))
+        lists, other, left = menu(8, 0, True)
+        check(lists[0][1] == [f'System {n}' for n in range(2, 10)] and other == [] and left == [0, True],
+              f'others: the last eight count, as in the init; an answer that is not in the list chooses nothing ({lists[0][1]})')
+        shutil.rmtree(R)
+        os.symlink(work, R)
+        lists, other, left = menu(0, True)
+        check(not os.path.exists(os.path.join(work, 'noboot')) and other[-1:] == [('ok', text(31626))] and len(lists) == 1,
+              'others: a folder of requests that is a link: nothing written through it, said, and no list again')
+        os.remove(R)
+        os.makedirs(R)
+        put(os.path.join(work, 'elsewhere'), f'{A}\n')
+        os.symlink(os.path.join(work, 'elsewhere'), os.path.join(R, 'noboot'))
+        put(s.SEAL_OTHERS, f'{A} SteamOS\n')
+        lists, other, left = menu()
+        check(lists[0][1] == ['SteamOS'], 'others: a request that is a link is not one')
+        os.remove(os.path.join(R, 'noboot'))
+        os.remove(s.SEAL_OTHERS)
+        check(not shown(), 'others: none is left: hidden again')
+        # the results of the init
+        for line, want in (('boot: not allowed (nobody allowed it at the computer)', 31841), ('noboot: done', 31842),
+                           ('boot: failed (the firmware no longer has the entry 0004 as it was)', 31649),
+                           ('noboot: failed (the boot partition could not be written)', 31649)):
+            put(os.path.join(R, 'result'), line + '\n')
+            NOTIFY.clear()
+            s.tell_seal()
+            check(NOTIFY == [text(want)], f'others: the result "{line[:30]}" is told ({NOTIFY})')
 finally:
     shutil.rmtree(work, ignore_errors=True)
+
+# ---- the mutations of system.py: each must fail a check of its part
+MUTANTS = [
+    ('O1', "            settings['seal_others']['hidden'] = 'true'\n", "            pass\n"),
+    ('O2', "            others.setdefault(name.replace('[', '(').replace(']', ')'), [])", "            others.setdefault(name, [])"),
+    ('O3', ", f.read(4096), re.M)[-8:]\n", ", f.read(4096), re.M)\n"),
+    ('O4', "else n for n in names])\n", "else n for n in names], preselect=0)\n"),
+    ('O5', "oe._(31845) % name, defaultbutton=xbmcgui.DLG_YESNO_NO_BTN)", "oe._(31845) % name)"),
+    ('O6', "            if not isinstance(index, int) or not 0 <= index < len(names):\n",
+     "            if index == -1:\n                break\n            index = min(index, len(names) - 1)\n            if False:\n"),
+    ('O7', "                leaving += [x for x in others[name] if x not in leaving]\n", "                leaving = others[name]\n"),
+    ('O8', "                leaving = [x for x in leaving if x not in others[name]]\n", "                leaving = []\n"),
+    ('O9', "        path = os.path.join(self.SEAL_REQUESTS, 'noboot')\n        if os.path.islink(path):\n            return []\n",
+     "        path = os.path.join(self.SEAL_REQUESTS, 'noboot')\n"),
+    ('O10', "        ('boot: not allowed', 31841),\n", ""),
+    ('O11', "        ('noboot: done', 31842),\n", ""),
+    ('O12', "            if others:\n                text += ", "            if False:\n                text += "),
+    ('O13', "[oe._(31846) % n if set(others[n]) <= set(leaving) else n for n in names]", "names"),
+]
+if os.environ.get('SEAL_SETTINGS_MUTANT') != '1' and not fails:
+    src = open(os.path.join(LIB, 'modules', 'system.py'), encoding='utf-8').read()
+    for name, old, new in MUTANTS:
+        if src.count(old) != 1:
+            check(False, f'mutation {name}: its text is not once in system.py')
+            continue
+        tmp = tempfile.mkdtemp(prefix='seal-mut-')
+        try:
+            shutil.copytree(os.path.join(ADDON, 'resources'), os.path.join(tmp, 'resources'))
+            with open(os.path.join(tmp, 'resources', 'lib', 'modules', 'system.py'), 'w', encoding='utf-8') as f:
+                f.write(src.replace(old, new))
+            run = subprocess.run([sys.executable, '-I', '-B', os.path.abspath(__file__), tmp, INIT, LINUX],
+                                 env=dict(os.environ, SEAL_SETTINGS_MUTANT='1'), stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT)
+            out = run.stdout.decode('utf-8', 'replace').splitlines()
+            bad = [x for x in out if x.startswith('FAIL')]
+            check(run.returncode == 1 and bad and all(x.startswith('FAIL: others: ') for x in bad) and
+                  out[-1] == f'{len(bad)} FAILED', f'mutation {name} caught ({(bad or out[-1:] or [""])[0][6:96]})')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 finish()

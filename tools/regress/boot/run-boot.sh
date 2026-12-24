@@ -125,7 +125,10 @@
 #                seal_settings_test.py, which also reads the names and words of the requests and results in the init
 #                of the tree) on the add-on of the recipe, and the same with 9611 reversed, which must fail; the
 #                firmware that the seal refused, told at the start of Kodi (9740, the words of the kernel log read in
-#                linux-9820 and linux-9825 of the tree), and the same with 9740 reversed, where only those checks fail
+#                linux-9820 and linux-9825 of the tree), and the same with 9740 reversed, where only those checks fail;
+#                the other systems that a person allowed as the next start, and what takes the permission away (9911),
+#                the same with 9911 reversed, where only those checks fail, and each of its 13 mutations, which must
+#                fail one of them
 #   menulabel    (2.0, D5) what the entry of the boot menus that shows the internal disks says of itself, read-only or
 #                that the partitions chosen in the settings are writable: internal-disks label on the menus of today
 #                (stage menus), of 1.0 RC6 to RC8 and of 1.0 RC4, with the busybox of the image and stand-ins for mount
@@ -1072,7 +1075,7 @@ stage_internalwrite() {
 # (only those of the copies, and of the reset, which 9791 adds after it), without 9740 (only those of the firmware and
 # of the patches after it) and without 9611
 stage_sealsettings() {
-  local L v n f T=$RG_W/le-sealsettings S=$RG_W/sealsettings I=packages/sysutils/busybox/scripts/init
+  local L v n f m T=$RG_W/le-sealsettings S=$RG_W/sealsettings I=packages/sysutils/busybox/scripts/init
   local K=projects/Generic/patches/linux/x86
   rg_le_tree "$T" $I $K
   rg_fresh $S/src
@@ -1084,31 +1087,44 @@ stage_sealsettings() {
   rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/src "$T/$I" "$T/$K"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item seal-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in O1 O2 O3 O4 O5 O6 O7 O8 O9 O10 O11 O12 O13; do
+    if grep -a -q "^ok:   mutation $m caught" "$L"; then rg_item seal-settings.mut.$m PASSED "it fails as it must"
+    else rg_item seal-settings.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+  if addon_without $S/src 9911 $S/without; then
+    L=$RG_W/logs/seal-settings.without-9911.log
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c '^FAIL: others: ' $L)
+    [ "$(rg_exit $L)" != 0 ] && [ "$n" -gt 0 ] && [ "$f" = "$n" ] &&
+      rg_item seal-settings.without-9911 PASSED "it fails without 9911, in the checks of the other systems only: $n" ||
+      rg_item seal-settings.without-9911 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the other systems"
+  else rg_item seal-settings.without-9911 FAILED "it does not reverse"; fi
+  rg_rm $S/without
   if addon_without $S/src 9791 $S/without; then
     L=$RG_W/logs/seal-settings.without-9791.log
     rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
-    n=$(grep -c '^FAIL: ' $L); f=$(grep -c '^FAIL: reset: ' $L)
-    [ "$(rg_exit $L)" != 0 ] && [ "$n" -gt 0 ] && [ "$f" = "$n" ] &&
-      rg_item seal-settings.without-9791 PASSED "it fails without 9791, in the checks of the reset only: $n" ||
-      rg_item seal-settings.without-9791 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the reset"
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (reset|others): ' $L); v=$(grep -c '^FAIL: reset: ' $L)
+    [ "$(rg_exit $L)" != 0 ] && [ "$v" -gt 0 ] && [ "$f" = "$n" ] &&
+      rg_item seal-settings.without-9791 PASSED "it fails without 9791, in the checks of the reset ($v) and of what came after it only: $n" ||
+      rg_item seal-settings.without-9791 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the reset or later, $v of the reset"
   else rg_item seal-settings.without-9791 FAILED "it does not reverse"; fi
   rg_rm $S/without
   if addon_without $S/src 9790 $S/without; then
     L=$RG_W/logs/seal-settings.without-9790.log
     rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
-    n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (copies|reset): ' $L); v=$(grep -c '^FAIL: copies: ' $L)
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (copies|reset|others): ' $L); v=$(grep -c '^FAIL: copies: ' $L)
     [ "$(rg_exit $L)" != 0 ] && [ "$v" -gt 0 ] && [ "$f" = "$n" ] &&
-      rg_item seal-settings.without-9790 PASSED "it fails without 9790, in the checks of the copies ($v) and of the reset only: $n" ||
-      rg_item seal-settings.without-9790 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the copies or the reset, $v of the copies"
+      rg_item seal-settings.without-9790 PASSED "it fails without 9790, in the checks of the copies ($v) and of what came after them only: $n" ||
+      rg_item seal-settings.without-9790 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the copies or later, $v of the copies"
   else rg_item seal-settings.without-9790 FAILED "it does not reverse"; fi
   rg_rm $S/without
   if addon_without $S/src 9740 $S/without; then
     L=$RG_W/logs/seal-settings.without-9740.log
     rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
-    n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (firmware|copies|reset): ' $L); v=$(grep -c '^FAIL: firmware: ' $L)
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (firmware|copies|reset|others): ' $L); v=$(grep -c '^FAIL: firmware: ' $L)
     [ "$(rg_exit $L)" != 0 ] && [ "$v" -gt 0 ] && [ "$f" = "$n" ] &&
-      rg_item seal-settings.without-9740 PASSED "it fails without 9740, in the checks of the firmware ($v) and of the copies and the reset only: $n" ||
-      rg_item seal-settings.without-9740 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the firmware, the copies or the reset, $v of the firmware"
+      rg_item seal-settings.without-9740 PASSED "it fails without 9740, in the checks of the firmware ($v) and of what came after them only: $n" ||
+      rg_item seal-settings.without-9740 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the firmware or later, $v of the firmware"
   else rg_item seal-settings.without-9740 FAILED "it does not reverse"; fi
   rg_rm $S/without
   if addon_without $S/src 9611 $S/without; then
