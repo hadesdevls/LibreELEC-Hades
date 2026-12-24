@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# run-system.sh: the making of an image and two services of the system, on the build host, and the judges of the
+# run-system.sh: the making of an image and system services, on the build host, and the judges of the
 # harness itself:
 #   harness    regress_verdict.py --selftest, and rg_fails and rg_none on logs made for them: a mutant held to its own
 #              checks fails on another check, a signal or a sanitizer report, and "passed: 0" is a run of nothing
@@ -34,6 +34,9 @@
 #              saved with it is in the report and is something to copy, one of an earlier filter is left out; and four
 #              mutants that must fail exactly their checks: report.sh, and to-usb.sh, with a FILTERED of their own, and
 #              each taking the folders of every filter
+#   nfsdiscovery local UDP replies to an NFS discovery and a unicast request, and both before controls
+#   systemd   the programs and private libraries of a single build, from Meson through install_pkg to the image,
+#              including the units that start Kodi and reset the system. No program from the image runs here.
 # What is tested comes from the tree (REGRESS_LE_REF, by git archive); the tools, from REGRESS_LE_BUILD and the system
 # tree REGRESS_LE_SYSTEM (default: image/system of REGRESS_LE_BUILD), read only. Every mutant's failure is its own: each
 # failed check is one that it takes out (rg_fails with an identity).
@@ -52,6 +55,79 @@ before() {
   shift
   rg_fresh "$d"
   git -C "$REGRESS_LE_GIT" archive "$BEFORE" "$@" | tar -x -C "$d"
+}
+
+# Exercise the FEL and FFmpeg reader with the same counts but different
+# failed checks, missing successful checks, and incomplete runs.
+exact_selftest() {
+  local log="$1/checks.log" table="$1/checks.expected" c want got body end
+  printf 'case\tFAIL: first\ncase\tFAIL: second\n' > "$table" || return 1
+  for c in complete other swapped duplicate lost extra short zero timeout signal missing double \
+           truncated trailing sanitizer summary badline; do
+    want=FAILED
+    body='ok: third\nFAIL: first\nFAIL: second'
+    end='FAILED\n== exit 1 after 2 s'
+    case $c in
+      complete) want=PASSED ;;
+      other) body='ok: third\nFAIL: other\nFAIL: second' ;;
+      swapped) body='ok: third\nFAIL: second\nFAIL: first' ;;
+      duplicate) body='ok: third\nFAIL: first\nFAIL: first' ;;
+      lost) body='ok: third\nFAIL: first' ;;
+      extra) body+='\nFAIL: fourth' ;;
+      short) body='FAIL: first\nFAIL: second' ;;
+      zero) end='FAILED\n== exit 0 after 2 s' ;;
+      timeout) end='FAILED\n== exit 124 after 2 s' ;;
+      signal) end='FAILED\n== exit 134 after 2 s' ;;
+      missing) end='== exit 1 after 2 s' ;;
+      double) body+='\n== exit 0 after 1 s' ;;
+      truncated) end=FAILED ;;
+      trailing) end+='\nmore' ;;
+      sanitizer) body+='\nruntime error: test' ;;
+      summary) body+='\nFAILED' ;;
+      badline) body+='\nFAIL anything' ;;
+    esac
+    printf '%b\n%b\n' "$body" "$end" > "$log" || return 1
+    got=$(rg_exact_checks "$log" 3 2 FAILED "$table" case)
+    if [ "$(rg_say "$got")" != "$want" ]; then echo "$c wanted $want, got $got"; return 1; fi
+  done
+  printf 'ok: first\nALL PASSED\n== exit 0 after 2 s\n' > "$log" || return 1
+  got=$(rg_exact_checks "$log" 1 0 "ALL PASSED")
+  [ "$(rg_say "$got")" = PASSED ] || { echo "$got"; return 1; }
+  got=$(rg_exact_checks "$log" 2 0 "ALL PASSED")
+  [ "$(rg_say "$got")" = FAILED ] || { echo "missed a short reference"; return 1; }
+  echo "both complete runs accepted, all damaged logs rejected"
+}
+
+# A missing expression must never turn the runner's exit record into a test result.
+pass_selftest() {
+  local log="$1/pass.log" c want got body re fail status
+  for c in complete backref no-pattern no-failure-pattern invalid-failure footer footer-only \
+           failed sanitizer no-summary empty zero missing nonzero; do
+    want=FAILED body='ALL PASSED' re='^ALL PASSED$' fail='^FAIL' status=0
+    case $c in
+      complete) want=PASSED ;;
+      backref) body='ALL PASSED: 4 of 4'; re='^ALL PASSED: ([0-9]+) of \1$'; want=PASSED ;;
+      no-pattern) re='' ;;
+      no-failure-pattern) fail='' ;;
+      invalid-failure) fail='[' ;;
+      footer) re='^== exit ' ;;
+      footer-only) re='.*'; body='' ;;
+      failed) body='FAIL: audio\nALL PASSED' ;;
+      sanitizer) body='runtime error: test\nALL PASSED' ;;
+      no-summary) body='just started' ;;
+      empty) body='' ;;
+      zero) body='ALL PASSED: 0 tests'; re='^ALL PASSED:' ;;
+      missing) status='' ;;
+      nonzero) status=1 ;;
+    esac
+    printf '%b' "$body" > "$log" || return 1
+    if [ -n "$body" ]; then printf '\n' >> "$log" || return 1; fi
+    if [ -n "$status" ]; then printf '== exit %s after 2 s\n' "$status" >> "$log" || return 1; fi
+    got=$(rg_pass "$log" "$re" "$fail" 2> "$1/$c.err")
+    if [ "$(rg_say "$got")" != "$want" ]; then echo "$c wanted $want, got $got"; return 1; fi
+    if [ "$c" != invalid-failure ] && [ -s "$1/$c.err" ]; then echo "$c wrote diagnostics"; return 1; fi
+  done
+  echo "accepted 2 summaries and rejected 12 invalid inputs"
 }
 
 stage_harness() {
@@ -76,6 +152,10 @@ stage_harness() {
     c=$(echo "$l" | tr -c 'A-Za-z0-9\n' '-' | cut -c1-24)
     if [ "$got" = "$want" ]; then rg_item rg_none.$c PASSED "'$l': $got"; else rg_item rg_none.$c FAILED "'$l': $got, not $want"; fi
   done
+  if got=$(pass_selftest "$D"); then rg_item rg_pass PASSED "$got"
+  else rg_item rg_pass FAILED "unexpected verdict: $got"; fi
+  if got=$(exact_selftest "$D"); then rg_item rg_exact_checks PASSED "$got"
+  else rg_item rg_exact_checks FAILED "unexpected verdict: $got"; fi
   rg_rm "$D"
 }
 
@@ -257,4 +337,31 @@ MUT
   rg_rm "$RG_W/savedstarts"
 }
 
-rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts" "$@"
+stage_nfsdiscovery() {
+  local D=$RG_W/nfsdiscovery L=$RG_W/logs/nfsdiscovery.log v
+  [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item nfsdiscovery FAILED "no build folder"; return 1; }
+  rg_fresh "$D"
+  rg_le_tree "$D/tree" packages/network/libnfs ||
+    { rg_item nfsdiscovery FAILED "no libnfs recipe"; return 1; }
+  rg_log "$L" $RG_PY "$HERE/nfs_discovery.py" "$REGRESS_LE_BUILD" "$D/tree/packages/network/libnfs" "$D"
+  v=$(rg_pass "$L" '^PASS: 5 local NFS discovery cases$')
+  rg_item nfsdiscovery "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$D"
+  [ "$(rg_say "$v")" = PASSED ]
+}
+
+stage_systemd() {
+  local T=$RG_W/systemd/tree L=$RG_W/logs/systemd.log v
+  [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item systemd FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
+  rg_le_tree "$T" packages/sysutils/systemd/{package.mk,scripts/systemd-machine-id-setup} \
+    packages/sysutils/systemd/config/sleep.conf.d/{README,sleep.conf.sample} \
+    packages/mediacenter/kodi/system.d/kodi.target packages/mediacenter/LibreELEC-settings/system.d/factory-reset.{target,service} ||
+    { rg_item systemd FAILED "cannot read the recipe and units"; return 1; }
+  rg_log "$L" $RG_PY "$HERE/systemd_image_test.py" "$T" "$REGRESS_LE_BUILD" "$SYS"
+  v=$(rg_pass "$L" '^SYSTEMD: [1-9][0-9]* binaries, [1-9][0-9]* entries, 28 controls passed$' '^  FAIL ')
+  rg_item systemd "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$RG_W/systemd"
+  [ "$(rg_say "$v")" = PASSED ]
+}
+
+rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts nfsdiscovery systemd" "$@"
