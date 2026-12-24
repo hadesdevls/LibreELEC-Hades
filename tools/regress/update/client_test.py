@@ -773,8 +773,13 @@ check('backup: in a folder for its owner only', (os.stat(BF).st_mode & 0o777) ==
 check('backup: what it came to, for the add-on (once)', hu.last_backup(os.path.join(SD, 'last-backup')) ==
       ('made', 'LibreELEC-Hades-2.0-20261221T100000Z-before-update.tar.zst')
       and hu.last_backup(os.path.join(SD, 'last-backup')) is None)
-st = os.statvfs(BF)
-what, missing = hu.backup(st.f_bavail * st.f_frsize, BF, '2.0', state_dir=SD, now=hu.parse_time('2026-12-22T10:00:00Z'))
+# (the room of the disk as it was: others may write to it, or free it, while this runs)
+real_statvfs, st = os.statvfs, os.statvfs(BF)
+os.statvfs = lambda path: st
+try:
+    what, missing = hu.backup(st.f_bavail * st.f_frsize, BF, '2.0', state_dir=SD, now=hu.parse_time('2026-12-22T10:00:00Z'))
+finally:
+    os.statvfs = real_statvfs
 check('backup: not made without room for it and for what the update needs next', what == hu.SKIPPED and missing > 0
       and len([n for n in os.listdir(BF) if n.endswith('before-update.tar.zst')]) == 2, (what, missing))
 check('backup: skipped, said', (hu.last_backup(os.path.join(SD, 'last-backup')) or ('',))[0] == 'skipped')
