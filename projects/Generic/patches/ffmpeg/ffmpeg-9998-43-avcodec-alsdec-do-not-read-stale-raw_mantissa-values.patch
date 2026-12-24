@@ -1,0 +1,47 @@
+From 3e8626d5aef1028af7d1e71a1acbbe2f2b0dc4e2 Mon Sep 17 00:00:00 2001
+From: Marvin Scholz <epirat07@gmail.com>
+Date: Tue, 8 Dec 2026 23:52:53 +0000
+Subject: [PATCH] avcodec/alsdec: do not read stale raw_mantissa values
+
+ctx->raw_mantissa is allocated once in decode_init() and is never
+cleared between frames. In read_diff_float_data(), Part A only writes
+raw_mantissa[c][i] for zero samples when partA_flag is set, and Part B
+only writes it for non-zero samples when highest_byte is non-zero.
+
+However, the reconstruction loop read raw_mantissa[c][i]
+unconditionally, leaking stale values from previous frames whenever a
+subsequent frame has partA_flag == 0 or highest_byte == 0.
+
+Only read raw_mantissa[c][i] when the corresponding part was actually
+decoded for the current channel.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit 022a4db5daa330dcfa894a5bf2c72c4117606302)
+---
+ libavcodec/alsdec.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/alsdec.c b/libavcodec/alsdec.c
+index 5378d01d43d75..c9c45d369f89a 100644
+--- a/libavcodec/alsdec.c
++++ b/libavcodec/alsdec.c
+@@ -1628,7 +1628,9 @@ static int read_diff_float_data(ALSDecContext *ctx, unsigned int ra_frame) {
+ 
+                 sign = pcm_sf.sign;
+                 e = pcm_sf.exp;
+-                mantissa = (pcm_sf.mant | 0x800000) + raw_mantissa[c][i];
++                mantissa = pcm_sf.mant | 0x800000;
++                if (highest_byte)
++                    mantissa += raw_mantissa[c][i];
+ 
+                 while(mantissa >= 0x1000000) {
+                     e++;
+@@ -1640,7 +1642,7 @@ static int read_diff_float_data(ALSDecContext *ctx, unsigned int ra_frame) {
+ 
+                 tmp_32 = (sign << 31) | ((e + EXP_BIAS) << 23) | (mantissa);
+                 ctx->raw_samples[c][i] = tmp_32;
+-            } else {
++            } else if (partA_flag) {
+                 ctx->raw_samples[c][i] = raw_mantissa[c][i];
+             }
+         }
