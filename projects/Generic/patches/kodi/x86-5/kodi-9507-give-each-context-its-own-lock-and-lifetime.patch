@@ -1,0 +1,1529 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 10 Nov 2026 22:51:42 +0000
+Subject: [PATCH] [NFS] Give each context its own lock and lifetime
+
+Every libnfs call was made under one process-wide lock, around a
+"current" context that Connect() switched between exports. A thread
+waiting on one export held up every other NFS user, including the
+application thread's keep-alive, and a directory listing or a file's
+position could be read from whichever export another thread had made
+current. Files kept a raw context pointer, which a timeout or an
+expired NFSv4 session could destroy under them.
+
+A context now carries its own lock and is shared by reference count,
+so it lives until its last file or listing lets go of it. The
+connection only maps exports to contexts, and its lock is never held
+across a network call. There is still one context per export.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+(cherry picked from commit 4d75f092fc6eefe98a22b7d08d4ebb88ea51af0c)
+
+Hades: NFSDirectory keeps the check of nfs_rmdir() and the listing read
+each time that this tree already had, as Write() does; IsBusy(), for a
+window that opens on a held share, asks each context. The keep-alive job
+of this tree gives way to the one that a later commit of this series
+brings.
+---
+ xbmc/filesystem/NFSDirectory.cpp |  74 ++--
+ xbmc/filesystem/NFSFile.cpp      | 716 ++++++++++++++-----------------
+ xbmc/filesystem/NFSFile.h        | 139 +++---
+ 3 files changed, 439 insertions(+), 490 deletions(-)
+
+diff --git a/xbmc/filesystem/NFSDirectory.cpp b/xbmc/filesystem/NFSDirectory.cpp
+index 3a80ae2d43bb3e819f436934bd577b07023433d1..6e7e6fad72b5edfcbac6cad8cccafc5de3c6e2e1 100644
+--- a/xbmc/filesystem/NFSDirectory.cpp
++++ b/xbmc/filesystem/NFSDirectory.cpp
+@@ -59,25 +59,29 @@ KODI::TIME::FileTime GetDirEntryTime(const struct nfsdirent* dirent)
+   return localTime;
+ }
+ 
+-bool ResolveSymlink(const std::string& dirName, struct nfsdirent* dirent, std::string& resolvedPath)
++// locks the context for each call made on it
++bool ResolveSymlink(CNfsContext& context,
++                    const std::string& dirName,
++                    struct nfsdirent* dirent,
++                    std::string& resolvedPath)
+ {
+-  std::unique_lock lock(gNfsConnection);
+-
+   bool retVal{true};
+   std::string fullpath{dirName + dirent->name};
+ 
+   char resolvedLink[NFS_MAX_PATH];
+-  int ret{
+-      nfs_readlink(gNfsConnection.GetNfsContext(), fullpath.c_str(), resolvedLink, NFS_MAX_PATH)};
++  std::unique_lock lock(context);
++  int ret{nfs_readlink(context.GetNfsContext(), fullpath.c_str(), resolvedLink, NFS_MAX_PATH)};
+ 
+   if (ret == 0)
+   {
++    lock.unlock();
+     nfs_stat_64 tmpBuffer{};
++    std::string error;
+ 
+     CURL resolvedUrl;
+     resolvedUrl.SetPort(2049);
+     resolvedUrl.SetProtocol("nfs");
+-    resolvedUrl.SetHostName(gNfsConnection.GetConnectedIp());
++    resolvedUrl.SetHostName(context.GetConnectedIp());
+ 
+     // special case - if link target is absolute it could be even another export
+     // intervolume symlinks baby ...
+@@ -94,14 +98,17 @@ bool ResolveSymlink(const std::string& dirName, struct nfsdirent* dirent, std::s
+     else
+     {
+       fullpath = dirName + resolvedLink;
+-      ret = nfs_stat64(gNfsConnection.GetNfsContext(), fullpath.c_str(), &tmpBuffer);
+-      resolvedUrl.SetFileName(gNfsConnection.GetConnectedExport() + fullpath);
++      lock.lock();
++      ret = nfs_stat64(context.GetNfsContext(), fullpath.c_str(), &tmpBuffer);
++      if (ret != 0)
++        error = nfs_get_error(context.GetNfsContext());
++      lock.unlock();
++      resolvedUrl.SetFileName(context.GetConnectedExport() + fullpath);
+     }
+ 
+     if (ret != 0)
+     {
+-      CLog::LogF(LOGERROR, "Failed to stat '{}' on link resolve ({})", fullpath,
+-                 nfs_get_error(gNfsConnection.GetNfsContext()));
++      CLog::LogF(LOGERROR, "Failed to stat '{}' on link resolve ({})", fullpath, error);
+       retVal = false;
+     }
+     else
+@@ -149,7 +156,7 @@ bool ResolveSymlink(const std::string& dirName, struct nfsdirent* dirent, std::s
+   else
+   {
+     CLog::LogF(LOGERROR, "Failed to readlink '{}' ({})", fullpath,
+-               nfs_get_error(gNfsConnection.GetNfsContext()));
++               nfs_get_error(context.GetNfsContext()));
+     retVal = false;
+   }
+   return retVal;
+@@ -218,10 +225,9 @@ std::vector<std::shared_ptr<CFileItem>> CNFSDirectory::GetServerList() const
+ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+ {
+   // We accept nfs://server/path[/file]]]]
+-  std::unique_lock lock(gNfsConnection);
+-
+   std::string strDirName = "";
+-  if (!gNfsConnection.Connect(url, strDirName))
++  const std::shared_ptr<CNfsContext> context = gNfsConnection.GetContext(url, strDirName);
++  if (!context)
+   {
+     //connect has failed - so try to get the exported filesystems if no path is given to the url
+     if (url.GetShareName().empty())
+@@ -236,12 +242,16 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+   }
+ 
+   struct nfsdir* nfsdir = nullptr;
+-  if (nfs_opendir(gNfsConnection.GetNfsContext(), strDirName.c_str(), &nfsdir) != 0)
++  std::unique_lock lock(*context);
++  if (nfs_opendir(context->GetNfsContext(), strDirName.c_str(), &nfsdir) != 0)
+   {
+     CLog::LogF(LOGERROR, "Failed to open '{}' ({})", strDirName,
+-               nfs_get_error(gNfsConnection.GetNfsContext()));
++               nfs_get_error(context->GetNfsContext()));
+     return false;
+   }
++  // nfs_readdir() only walks the entries nfs_opendir() read, in an nfsdir that nothing else on the
++  // context touches until nfs_closedir() returns it to the context's cache. So the context is
++  // locked only for the calls that use it, and other users of a shared context get in between.
+   lock.unlock();
+ 
+   std::string myStrPath(url.Get());
+@@ -251,14 +261,14 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+   std::string resolvedPath;
+   std::vector<std::shared_ptr<CFileItem>> fileItems;
+   struct nfsdirent* dirent = nullptr;
+-  while ((dirent = nfs_readdir(gNfsConnection.GetNfsContext(), nfsdir)) != nullptr)
++  while ((dirent = nfs_readdir(context->GetNfsContext(), nfsdir)) != nullptr)
+   {
+     const std::string& name = dirent->name;
+ 
+     //resolve symlinks
+     //resolve symlink changes dirent and name
+     const bool isSymLink = dirent->type == NF3LNK;
+-    if (isSymLink && !ResolveSymlink(strDirName, dirent, resolvedPath))
++    if (isSymLink && !ResolveSymlink(*context, strDirName, dirent, resolvedPath))
+       continue;
+ 
+     if (name == "." || name == ".." || name == "lost+found")
+@@ -286,8 +296,7 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+   items.AddItems(std::move(fileItems));
+ 
+   lock.lock();
+-  nfs_closedir(gNfsConnection.GetNfsContext(), nfsdir); //close the dir
+-  lock.unlock();
++  nfs_closedir(context->GetNfsContext(), nfsdir); //close the dir
+   return true;
+ }
+ 
+@@ -296,21 +305,22 @@ bool CNFSDirectory::Create(const CURL& url2)
+   int ret = 0;
+   bool success=true;
+ 
+-  std::unique_lock lock(gNfsConnection);
+   std::string folderName(url2.Get());
+   URIUtils::RemoveSlashAtEnd(folderName);//mkdir fails if a slash is at the end!!!
+   CURL url(folderName);
+   folderName = "";
+ 
+-  if(!gNfsConnection.Connect(url,folderName))
++  const std::shared_ptr<CNfsContext> context = gNfsConnection.GetContext(url, folderName);
++  if (!context)
+     return false;
+ 
+-  ret = nfs_mkdir(gNfsConnection.GetNfsContext(), folderName.c_str());
++  std::unique_lock lock(*context);
++  ret = nfs_mkdir(context->GetNfsContext(), folderName.c_str());
+ 
+   success = (ret == 0 || -EEXIST == ret);
+   if (!success)
+     CLog::LogF(LOGERROR, "Failed to create '{}' ({})", folderName,
+-               nfs_get_error(gNfsConnection.GetNfsContext()));
++               nfs_get_error(context->GetNfsContext()));
+   return success;
+ }
+ 
+@@ -318,21 +328,22 @@ bool CNFSDirectory::Remove(const CURL& url2)
+ {
+   int ret = 0;
+ 
+-  std::unique_lock lock(gNfsConnection);
+   std::string folderName(url2.Get());
+   URIUtils::RemoveSlashAtEnd(folderName);//rmdir fails if a slash is at the end!!!
+   CURL url(folderName);
+   folderName = "";
+ 
+-  if(!gNfsConnection.Connect(url,folderName))
++  const std::shared_ptr<CNfsContext> context = gNfsConnection.GetContext(url, folderName);
++  if (!context)
+     return false;
+ 
+-  ret = nfs_rmdir(gNfsConnection.GetNfsContext(), folderName.c_str());
++  std::unique_lock lock(*context);
++  ret = nfs_rmdir(context->GetNfsContext(), folderName.c_str());
+ 
+   if (ret != 0 && ret != -ENOENT)
+   {
+     CLog::LogF(LOGERROR, "Failed to remove '{}' ({})", folderName,
+-               nfs_get_error(gNfsConnection.GetNfsContext()));
++               nfs_get_error(context->GetNfsContext()));
+     return false;
+   }
+   return true;
+@@ -342,17 +353,18 @@ bool CNFSDirectory::Exists(const CURL& url2)
+ {
+   int ret = 0;
+ 
+-  std::unique_lock lock(gNfsConnection);
+   std::string folderName(url2.Get());
+   URIUtils::RemoveSlashAtEnd(folderName);//remove slash at end or URIUtils::GetFileName won't return what we want...
+   CURL url(folderName);
+   folderName = "";
+ 
+-  if(!gNfsConnection.Connect(url,folderName))
++  const std::shared_ptr<CNfsContext> context = gNfsConnection.GetContext(url, folderName);
++  if (!context)
+     return false;
+ 
+   nfs_stat_64 info;
+-  ret = nfs_stat64(gNfsConnection.GetNfsContext(), folderName.c_str(), &info);
++  std::unique_lock lock(*context);
++  ret = nfs_stat64(context->GetNfsContext(), folderName.c_str(), &info);
+ 
+   if (ret != 0)
+   {
+diff --git a/xbmc/filesystem/NFSFile.cpp b/xbmc/filesystem/NFSFile.cpp
+index 4225f59bdcb9a91d62b855ec9f563dc40fd92000..005f1d635df1854108bd9f7b30182d6ba9672300 100644
+--- a/xbmc/filesystem/NFSFile.cpp
++++ b/xbmc/filesystem/NFSFile.cpp
+@@ -13,7 +13,6 @@
+ #include "NFSFile.h"
+ 
+ #include "ServiceBroker.h"
+-#include "jobs/JobManager.h"
+ #include "network/DNSNameCache.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+@@ -22,6 +21,7 @@
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <inttypes.h>
+ #include <mutex>
+ 
+@@ -63,12 +63,7 @@ constexpr auto SETTING_NFS_VERSION = "nfs.version";
+ constexpr auto SETTING_NFS_CHUNKSIZE = "nfs.chunksize";
+ } // unnamed namespace
+ 
+-CNfsConnection::CNfsConnection()
+-  : m_pNfsContext(NULL),
+-    m_exportPath(""),
+-    m_hostName(""),
+-    m_resolvedHostName(""),
+-    m_IdleTimeout(std::chrono::steady_clock::now() + IDLE_TIMEOUT)
++CNfsConnection::CNfsConnection() : m_IdleTimeout(std::chrono::steady_clock::now() + IDLE_TIMEOUT)
+ {
+ }
+ 
+@@ -77,23 +72,25 @@ CNfsConnection::~CNfsConnection()
+   Deinit();
+ }
+ 
+-void CNfsConnection::resolveHost(const CURL& url)
++std::string CNfsConnection::resolveHost(const CURL& url)
+ {
+-  // resolve if hostname has changed
+-  CServiceBroker::GetDNSNameCache()->Lookup(url.GetHostName(), m_resolvedHostName);
++  std::string resolvedHostName;
++  CServiceBroker::GetDNSNameCache()->Lookup(url.GetHostName(), resolvedHostName);
++  return resolvedHostName;
+ }
+ 
+ std::list<std::string> CNfsConnection::GetExportList(const CURL& url)
+ {
+   std::list<std::string> retList;
++  const std::string resolvedHostName = resolveHost(url);
+ 
+   struct exportnode *exportlist, *tmp;
+ #ifdef HAS_NFS_MOUNT_GETEXPORTS_TIMEOUT
+   exportlist = mount_getexports_timeout(
+-      m_resolvedHostName.c_str(),
++      resolvedHostName.c_str(),
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_nfsTimeout * 1000);
+ #else
+-  exportlist = mount_getexports(m_resolvedHostName.c_str());
++  exportlist = mount_getexports(resolvedHostName.c_str());
+ #endif
+ 
+   for (tmp = exportlist; tmp != NULL; tmp = tmp->ex_next)
+@@ -110,124 +107,19 @@ std::list<std::string> CNfsConnection::GetExportList(const CURL& url)
+   return retList;
+ }
+ 
+-void CNfsConnection::clearMembers()
++bool CNfsConnection::splitUrlIntoExportAndPath(const CURL& url,
++                                               std::string& exportPath,
++                                               std::string& relativePath)
+ {
+-    // NOTE - DON'T CLEAR m_exportList HERE!
+-    // splitUrlIntoExportAndPath checks for m_exportList.empty()
+-    // and would query the server in an excessive unwanted fashion
+-    // also don't clear m_KeepAliveTimeouts here because we
+-    // would loose any "paused" file handles during export change
+-    m_exportPath.clear();
+-    m_hostName.clear();
+-    m_writeChunkSize = 0;
+-    m_readChunkSize = 0;
+-    m_pNfsContext = NULL;
+-}
+-
+-void CNfsConnection::destroyOpenContexts()
+-{
+-  std::unique_lock lock(openContextLock);
+-  for (auto& it : m_openContextMap)
+-  {
+-    nfs_destroy_context(it.second.pContext);
+-  }
+-  m_openContextMap.clear();
+-}
+-
+-void CNfsConnection::destroyContext(const std::string &exportName)
+-{
+-  std::unique_lock lock(openContextLock);
+-  tOpenContextMap::iterator it = m_openContextMap.find(exportName.c_str());
+-  if (it != m_openContextMap.end())
+-  {
+-    nfs_destroy_context(it->second.pContext);
+-    m_openContextMap.erase(it);
+-  }
+-}
+-
+-struct nfs_context *CNfsConnection::getContextFromMap(const std::string &exportname, bool forceCacheHit/* = false*/)
+-{
+-  struct nfs_context *pRet = NULL;
+-  std::unique_lock lock(openContextLock);
+-
+-  tOpenContextMap::iterator it = m_openContextMap.find(exportname.c_str());
+-  if (it != m_openContextMap.end())
++  const std::string hostName = StringUtils::ToLower(url.GetHostName());
++  std::list<std::string> exportList;
+   {
+-    //check if context has timed out already
+-    auto now = std::chrono::steady_clock::now();
+-    auto duration =
+-        std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.lastAccessedTime);
+-    if (duration < CONTEXT_TIMEOUT || forceCacheHit)
+-    {
+-      //its not timedout yet or caller wants the cached entry regardless of timeout
+-      //refresh access time of that
+-      //context and return it
+-      if (!forceCacheHit) // only log it if this isn't the resetkeepalive on each read ;)
+-        CLog::Log(LOGDEBUG, "NFS: Refreshing context for {}, old: {}, new: {}", exportname,
+-                  it->second.lastAccessedTime.time_since_epoch().count(),
+-                  now.time_since_epoch().count());
+-      it->second.lastAccessedTime = now;
+-      pRet = it->second.pContext;
+-    }
+-    else
+-    {
+-      //context is timed out
+-      //destroy it and return NULL
+-      CLog::Log(LOGDEBUG, "NFS: Old context timed out - destroying it");
+-      nfs_destroy_context(it->second.pContext);
+-      m_openContextMap.erase(it);
+-    }
++    std::unique_lock lock(m_lock);
++    exportList = m_exportLists[hostName];
+   }
+-  return pRet;
+-}
+-
+-CNfsConnection::ContextStatus CNfsConnection::getContextForExport(const std::string& exportname)
+-{
+-  CNfsConnection::ContextStatus ret = CNfsConnection::ContextStatus::INVALID;
+-
+-  clearMembers();
+-
+-  m_pNfsContext = getContextFromMap(exportname);
+ 
+-  if(!m_pNfsContext)
+-  {
+-    CLog::Log(LOGDEBUG, "NFS: Context for {} not open - get a new context.", exportname);
+-    m_pNfsContext = nfs_init_context();
+-
+-    if(!m_pNfsContext)
+-    {
+-      CLog::Log(LOGERROR,"NFS: Error initcontext in getContextForExport.");
+-    }
+-    else
+-    {
+-      // A folder's listing is read from the server each time. libnfs would serve it from its cache
+-      // for as long as the folder's own time is unchanged, which a file added to one of its
+-      // subfolders, or one of its files growing as it is copied, doesn't change: the cached
+-      // entries' times and sizes would be old.
+-      nfs_set_dircache(m_pNfsContext, 0);
+-      struct contextTimeout tmp;
+-      std::unique_lock lock(openContextLock);
+-      setOptions(m_pNfsContext);
+-      tmp.pContext = m_pNfsContext;
+-      tmp.lastAccessedTime = std::chrono::steady_clock::now();
+-      m_openContextMap[exportname] = tmp; //add context to list of all contexts
+-      ret = CNfsConnection::ContextStatus::NEW;
+-    }
+-  }
+-  else
+-  {
+-    ret = CNfsConnection::ContextStatus::CACHED;
+-    CLog::Log(LOGDEBUG,"NFS: Using cached context.");
+-  }
+-  m_lastAccessedTime = std::chrono::steady_clock::now();
+-
+-  return ret;
+-}
+-
+-bool CNfsConnection::splitUrlIntoExportAndPath(const CURL& url, std::string &exportPath, std::string &relativePath)
+-{
+-  //refresh exportlist if empty or hostname change
+-  if(m_exportList.empty() || !StringUtils::EqualsNoCase(url.GetHostName(), m_hostName))
++  //refresh exportlist if empty
++  if (exportList.empty())
+   {
+     const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+     if (!settingsComponent)
+@@ -240,12 +132,15 @@ bool CNfsConnection::splitUrlIntoExportAndPath(const CURL& url, std::string &exp
+     const int nfsVersion = settings->GetInt(SETTING_NFS_VERSION);
+ 
+     if (nfsVersion == 4)
+-      m_exportList = {"/"};
++      exportList = {"/"};
+     else
+-      m_exportList = GetExportList(url);
++      exportList = GetExportList(url);
++
++    std::unique_lock lock(m_lock);
++    m_exportLists[hostName] = exportList;
+   }
+ 
+-  return splitUrlIntoExportAndPath(url, exportPath, relativePath, m_exportList);
++  return splitUrlIntoExportAndPath(url, exportPath, relativePath, exportList);
+ }
+ 
+ bool CNfsConnection::splitUrlIntoExportAndPath(const CURL& url,std::string &exportPath, std::string &relativePath, std::list<std::string> &exportList)
+@@ -297,225 +192,256 @@ bool CNfsConnection::splitUrlIntoExportAndPath(const CURL& url,std::string &expo
+     return ret;
+ }
+ 
+-bool CNfsConnection::Connect(const CURL& url, std::string &relativePath)
++CNfsContext::CNfsContext(std::string key,
++                         std::string resolvedHostName,
++                         std::string exportPath,
++                         struct nfs_context* pNfsContext)
++  : m_key(std::move(key)),
++    m_resolvedHostName(std::move(resolvedHostName)),
++    m_exportPath(std::move(exportPath)),
++    m_pNfsContext(pNfsContext),
++    m_lastUsed(std::chrono::steady_clock::now())
+ {
+-  std::unique_lock lock(*this);
+-  int nfsRet = 0;
+-  std::string exportPath;
++}
+ 
+-  resolveHost(url);
+-  bool ret = splitUrlIntoExportAndPath(url, exportPath, relativePath);
++CNfsContext::~CNfsContext()
++{
++  nfs_destroy_context(m_pNfsContext);
++}
+ 
+-  auto now = std::chrono::steady_clock::now();
+-  auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastAccessedTime);
++void CNfsContext::Touch(std::chrono::time_point<std::chrono::steady_clock> now)
++{
++  std::unique_lock lock(m_stateLock);
++  m_lastUsed = now;
++}
++
++bool CNfsContext::IsExpired(std::chrono::time_point<std::chrono::steady_clock> now) const
++{
++  std::unique_lock lock(m_stateLock);
++  return m_keepAliveTimeouts.empty() && now - m_lastUsed > CONTEXT_TIMEOUT;
++}
+ 
+-  if ((ret && (exportPath != m_exportPath || url.GetHostName() != m_hostName)) ||
+-      duration > CONTEXT_TIMEOUT)
++std::vector<struct nfsfh*> CNfsContext::GetDueKeepAlives(
++    std::chrono::time_point<std::chrono::steady_clock> now) const
++{
++  std::vector<struct nfsfh*> handles;
++  std::unique_lock lock(m_stateLock);
++  for (const auto& it : m_keepAliveTimeouts)
+   {
+-    CNfsConnection::ContextStatus contextRet = getContextForExport(url.GetHostName() + exportPath);
++    if (it.second < now)
++      handles.push_back(it.first);
++  }
++  return handles;
++}
+ 
+-    // we need a new context because sharename or hostname has changed
+-    if (contextRet == CNfsConnection::ContextStatus::INVALID)
+-    {
+-      return false;
+-    }
++//reset timeouts on read
++void CNfsContext::resetKeepAlive(struct nfsfh* pFileHandle)
++{
++  std::unique_lock lock(m_stateLock);
++  //refresh last access time of the context aswell
++  m_lastUsed = std::chrono::steady_clock::now();
++  //adds new keys - refreshes existing ones
++  m_keepAliveTimeouts[pFileHandle] = m_lastUsed + KEEP_ALIVE_TIMEOUT;
++}
+ 
+-    // new context was created - we need to mount it
+-    if (contextRet == CNfsConnection::ContextStatus::NEW)
+-    {
+-      //we connect to the directory of the path. This will be the "root" path of this connection then.
+-      //So all fileoperations are relative to this mountpoint...
+-      nfsRet = nfs_mount(m_pNfsContext, m_resolvedHostName.c_str(), exportPath.c_str());
++//remove file handle from keep alive list on file close
++void CNfsContext::removeFromKeepAliveList(struct nfsfh* pFileHandle)
++{
++  std::unique_lock lock(m_stateLock);
++  m_keepAliveTimeouts.erase(pFileHandle);
++}
+ 
+-      if(nfsRet != 0)
+-      {
+-        CLog::Log(LOGERROR, "NFS: Failed to mount nfs share: {} ({})", exportPath,
+-                  nfs_get_error(m_pNfsContext));
+-        destroyContext(url.GetHostName() + exportPath);
+-        return false;
+-      }
+-      CLog::Log(LOGDEBUG, "NFS: Connected to server {} and export {}", url.GetHostName(),
+-                exportPath);
+-    }
+-    m_exportPath = exportPath;
+-    m_hostName = url.GetHostName();
++std::shared_ptr<CNfsContext> CNfsConnection::GetContext(const CURL& url, std::string& relativePath)
++{
++  std::string exportPath;
++  if (!splitUrlIntoExportAndPath(url, exportPath, relativePath))
++    return {};
+ 
+-    // read chunksize only works after mount
+-    m_readChunkSize = nfs_get_readmax(m_pNfsContext);
+-    m_writeChunkSize = nfs_get_writemax(m_pNfsContext);
++  const std::string resolvedHostName = resolveHost(url);
++  const std::string key = url.GetHostName() + exportPath;
+ 
+-    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-    const uint64_t chunkSize =
+-        settings ? (settings->GetInt(SETTING_NFS_CHUNKSIZE) * 1024) : (128 * 1024);
++  std::shared_ptr<CNfsContext> context;
++  {
++    std::shared_ptr<CNfsContext> expired; // destroyed after m_lock is released
++    std::unique_lock lock(m_lock);
+ 
+-    if (m_readChunkSize == 0)
+-    {
+-      CLog::Log(LOGDEBUG, "NFS Server did not return max read chunksize - Using setting value {}",
+-                chunkSize);
+-      m_readChunkSize = chunkSize;
+-    }
+-    else if (chunkSize < m_readChunkSize)
++    const auto now = std::chrono::steady_clock::now();
++    auto it = m_contexts.find(key);
++    if (it != m_contexts.end() && it->second->IsExpired(now))
+     {
+-      CLog::Log(LOGDEBUG,
+-                "NFS Server max read chunksize ({}) is bigger than client setting - Using client "
+-                "value {}",
+-                m_readChunkSize, chunkSize);
+-      m_readChunkSize = chunkSize;
++      CLog::Log(LOGDEBUG, "NFS: Old context timed out - destroying it");
++      expired = std::move(it->second);
++      m_contexts.erase(it);
++      it = m_contexts.end();
+     }
+ 
+-    if (m_writeChunkSize == 0)
+-    {
+-      CLog::Log(LOGDEBUG, "NFS Server did not return max write chunksize - Using setting value {}",
+-                chunkSize);
+-      m_writeChunkSize = chunkSize;
+-    }
+-    else if (chunkSize < m_writeChunkSize)
++    if (it != m_contexts.end())
+     {
+-      CLog::Log(LOGDEBUG,
+-                "NFS Server max write chunksize ({}) is bigger than client setting - Using client "
+-                "value {}",
+-                m_writeChunkSize, chunkSize);
+-      m_writeChunkSize = chunkSize;
++      context = it->second;
++      context->Touch(now);
+     }
+-
+-    if (contextRet == CNfsConnection::ContextStatus::NEW)
++    else
+     {
+-      CLog::Log(LOGDEBUG, "NFS: chunks: r/w {}/{}", (int)m_readChunkSize, (int)m_writeChunkSize);
++      CLog::Log(LOGDEBUG, "NFS: Context for {} not open - get a new context.", key);
++      // under m_lock: libnfs seeds rpc xids from an unguarded static in nfs_init_context()
++      struct nfs_context* pNfsContext = nfs_init_context();
++      if (!pNfsContext)
++      {
++        CLog::Log(LOGERROR, "NFS: Error initcontext in GetContext.");
++        return {};
++      }
++      // A folder's listing is read from the server each time. libnfs would serve it from its cache
++      // for as long as the folder's own time is unchanged, which a file added to one of its
++      // subfolders, or one of its files growing as it is copied, doesn't change: the cached
++      // entries' times and sizes would be old.
++      nfs_set_dircache(pNfsContext, 0);
++      context = std::make_shared<CNfsContext>(key, resolvedHostName, exportPath, pNfsContext);
++      m_contexts[key] = context;
+     }
+   }
+-  return ret;
++
++  // Whoever locks a new context first mounts it, later callers wait here for the result.
++  std::unique_lock lock(*context);
++  if (context->m_mountState == CNfsContext::MountState::NONE)
++    mount(*context, url.GetHostName());
++
++  if (context->m_mountState != CNfsContext::MountState::MOUNTED)
++    return {};
++
++  return context;
+ }
+ 
+-void CNfsConnection::Deinit()
++// called with the context lock held
++void CNfsConnection::mount(CNfsContext& context, const std::string& hostName)
+ {
+-  if(m_pNfsContext)
++  struct nfs_context* pNfsContext = context.GetNfsContext();
++  setOptions(pNfsContext);
++
++  //we connect to the directory of the path. This will be the "root" path of this connection then.
++  //So all fileoperations are relative to this mountpoint...
++  const int nfsRet =
++      nfs_mount(pNfsContext, context.m_resolvedHostName.c_str(), context.m_exportPath.c_str());
++
++  if (nfsRet != 0)
+   {
+-    destroyOpenContexts();
+-    m_pNfsContext = NULL;
++    CLog::Log(LOGERROR, "NFS: Failed to mount nfs share: {} ({})", context.m_exportPath,
++              nfs_get_error(pNfsContext));
++    context.m_mountState = CNfsContext::MountState::FAILED;
++    RemoveContext(context);
++    return;
+   }
+-  clearMembers();
+-  // clear any keep alive timeouts on deinit
+-  m_KeepAliveTimeouts.clear();
+-}
++  CLog::Log(LOGDEBUG, "NFS: Connected to server {} and export {}", hostName, context.m_exportPath);
+ 
+-/* This is called from CApplication::ProcessSlow() and is used to tell if nfs have been idle for too long */
+-void CNfsConnection::CheckIfIdle()
+-{
+-  /* We check if there are open connections. This is done without a lock to not halt the mainthread. It should be thread safe as
+-   worst case scenario is that m_OpenConnections could read 0 and then changed to 1 if this happens it will enter the if which will lead to another check, which is locked.  */
+-  if (m_OpenConnections == 0 && m_pNfsContext != NULL)
+-  { /* I've set the the maximum IDLE time to be 1 min and 30 sec. */
+-    // Hades: without waiting (this is the thread of the interface): a client that another thread
+-    // holds is not idle
+-    std::unique_lock lock(*this, std::try_to_lock);
+-    if (lock.owns_lock() && m_OpenConnections == 0 /* check again - when locked */)
+-    {
+-      const auto now = std::chrono::steady_clock::now();
++  // read chunksize only works after mount
++  uint64_t readChunkSize = nfs_get_readmax(pNfsContext);
++  uint64_t writeChunkSize = nfs_get_writemax(pNfsContext);
+ 
+-      if (m_IdleTimeout.load() < now)
+-      {
+-        CLog::Log(LOGINFO, "NFS is idle. Closing the remaining connections.");
+-        gNfsConnection.Deinit();
+-      }
+-    }
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const uint64_t chunkSize =
++      settings ? (settings->GetInt(SETTING_NFS_CHUNKSIZE) * 1024) : (128 * 1024);
++
++  if (readChunkSize == 0)
++  {
++    CLog::Log(LOGDEBUG, "NFS Server did not return max read chunksize - Using setting value {}",
++              chunkSize);
++    readChunkSize = chunkSize;
++  }
++  else if (chunkSize < readChunkSize)
++  {
++    CLog::Log(LOGDEBUG,
++              "NFS Server max read chunksize ({}) is bigger than client setting - Using client "
++              "value {}",
++              readChunkSize, chunkSize);
++    readChunkSize = chunkSize;
+   }
+ 
+-  if( m_pNfsContext != NULL )
++  if (writeChunkSize == 0)
+   {
+-    // Hades: the keep-alives that are due are sent in a job, not here on the thread of the
+-    // interface: a keep-alive is a read from the server, which waits for the client's lock while
+-    // another thread reads (a video that waits for the server) and for the server itself, up to
+-    // the client's timeout. A paused video whose server went away stopped the interface for that
+-    // long every 45 s. Each due file is marked as refreshed now, so it is sent once.
+-    std::vector<std::pair<struct nfsfh*, std::string>> due;
+-    {
+-      std::unique_lock lock(keepAliveLock);
++    CLog::Log(LOGDEBUG, "NFS Server did not return max write chunksize - Using setting value {}",
++              chunkSize);
++    writeChunkSize = chunkSize;
++  }
++  else if (chunkSize < writeChunkSize)
++  {
++    CLog::Log(LOGDEBUG,
++              "NFS Server max write chunksize ({}) is bigger than client setting - Using client "
++              "value {}",
++              writeChunkSize, chunkSize);
++    writeChunkSize = chunkSize;
++  }
+ 
+-      const auto now = std::chrono::steady_clock::now();
++  CLog::Log(LOGDEBUG, "NFS: chunks: r/w {}/{}", (int)readChunkSize, (int)writeChunkSize);
+ 
+-      //handle keep alive on opened files
+-      for (auto& it : m_KeepAliveTimeouts)
+-      {
+-        if (it.second.refreshTime < now)
+-        {
+-          due.emplace_back(it.first, it.second.exportPath);
+-          it.second.refreshTime = now + KEEP_ALIVE_TIMEOUT;
+-        }
+-      }
+-    }
+-    // one job at a time; the flag is cleared when the job ends or is dropped without running
+-    if (!due.empty() && !m_keepAliveRunning.exchange(true))
+-    {
+-      std::shared_ptr<void> turn(nullptr, [this](void*) { m_keepAliveRunning = false; });
+-      CServiceBroker::GetJobManager()->Submit([this, due = std::move(due), turn]()
+-                                              { SendKeepAlives(due); });
+-    }
+-  }
++  context.m_readChunkSize = readChunkSize;
++  context.m_writeChunkSize = writeChunkSize;
++  context.m_mountState = CNfsContext::MountState::MOUNTED;
+ }
+ 
+-void CNfsConnection::SendKeepAlives(const std::vector<std::pair<struct nfsfh*, std::string>>& due)
++void CNfsConnection::RemoveContext(const CNfsContext& context)
+ {
+-  for (const auto& [handle, exportPath] : due)
+-  {
+-    // the client's lock first, as CNFSFile::Close() takes it: a file is taken out of the list
+-    // under it before it is closed, so a file found in the list here is open
+-    std::unique_lock lock(*this);
+-    {
+-      std::unique_lock keepAlives(keepAliveLock);
+-      if (m_KeepAliveTimeouts.find(handle) == m_KeepAliveTimeouts.end())
+-        continue;
+-    }
+-    keepAlive(exportPath, handle);
+-  }
++  std::unique_lock lock(m_lock);
++  const auto it = m_contexts.find(context.m_key);
++  if (it != m_contexts.end() && it->second.get() == &context)
++    m_contexts.erase(it);
+ }
+ 
+-//remove file handle from keep alive list on file close
+-void CNfsConnection::removeFromKeepAliveList(struct nfsfh  *_pFileHandle)
++void CNfsConnection::Deinit()
+ {
+-  std::unique_lock lock(keepAliveLock);
+-  m_KeepAliveTimeouts.erase(_pFileHandle);
++  std::map<std::string, std::shared_ptr<CNfsContext>> contexts; // destroyed after m_lock
++  std::unique_lock lock(m_lock);
++  contexts.swap(m_contexts);
+ }
+ 
+-//reset timeouts on read
+-void CNfsConnection::resetKeepAlive(const std::string& _exportPath, struct nfsfh* _pFileHandle)
++/* This is called from CApplication::ProcessSlow() and is used to tell if nfs have been idle for too long */
++void CNfsConnection::CheckIfIdle()
+ {
+-  std::unique_lock lock(keepAliveLock);
+-  //refresh last access time of the context aswell
+-  struct nfs_context *pContext = getContextFromMap(_exportPath, true);
+-
+-  // if we keep alive using m_pNfsContext we need to mark
+-  // its last access time too here
+-  if (m_pNfsContext == pContext)
++  std::map<std::string, std::shared_ptr<CNfsContext>> idleContexts;
++  std::vector<std::shared_ptr<CNfsContext>> contexts;
+   {
+-    m_lastAccessedTime = std::chrono::steady_clock::now();
++    std::unique_lock lock(m_lock);
++    if (m_OpenConnections == 0 && !m_contexts.empty() &&
++        m_IdleTimeout < std::chrono::steady_clock::now())
++    {
++      CLog::Log(LOGINFO, "NFS is idle. Closing the remaining connections.");
++      idleContexts.swap(m_contexts);
++    }
++
++    for (const auto& it : m_contexts)
++      contexts.push_back(it.second);
+   }
+ 
+-  //adds new keys - refreshes existing ones
+-  m_KeepAliveTimeouts[_pFileHandle].exportPath = _exportPath;
+-  m_KeepAliveTimeouts[_pFileHandle].refreshTime = m_lastAccessedTime + KEEP_ALIVE_TIMEOUT;
++  const auto now = std::chrono::steady_clock::now();
++
++  //handle keep alive on opened files
++  for (const auto& context : contexts)
++  {
++    // never block the application thread, a busy context is alive anyway
++    std::unique_lock lock(*context, std::try_to_lock);
++    if (!lock.owns_lock())
++      continue;
++
++    for (struct nfsfh* pFileHandle : context->GetDueKeepAlives(now))
++    {
++      keepAlive(*context, pFileHandle);
++      //reset timeout
++      context->resetKeepAlive(pFileHandle);
++    }
++  }
+ }
+ 
+ //keep alive the filehandles nfs connection
+ //by blindly doing a read 32bytes - seek back to where
+ //we were before
+-void CNfsConnection::keepAlive(const std::string& _exportPath, struct nfsfh* _pFileHandle)
++// called with the context lock held
++void CNfsConnection::keepAlive(CNfsContext& context, struct nfsfh* _pFileHandle)
+ {
+   uint64_t offset = 0;
+   char buffer[32];
+-  // this also refreshes the last accessed time for the context
+-  // true forces a cachehit regardless the context is timedout
+-  // on this call we are sure its not timedout even if the last accessed
+-  // time suggests it.
+-  struct nfs_context *pContext = getContextFromMap(_exportPath, true);
+-
+-  if (!pContext)// this should normally never happen - paranoia
+-    pContext = m_pNfsContext;
++  struct nfs_context* pContext = context.GetNfsContext();
+ 
+   CLog::LogF(LOGDEBUG, "sending keep alive after {}s.",
+              std::chrono::duration_cast<std::chrono::seconds>(KEEP_ALIVE_TIMEOUT).count());
+ 
+-  std::unique_lock lock(*this);
+-
+   nfs_lseek(pContext, _pFileHandle, 0, SEEK_CUR, &offset);
+ 
+ #ifdef LIBNFS_API_V2
+@@ -534,24 +460,26 @@ void CNfsConnection::keepAlive(const std::string& _exportPath, struct nfsfh* _pF
+ 
+ int CNfsConnection::stat(const CURL& url, nfs_stat_64* statbuff)
+ {
+-  std::unique_lock lock(*this);
+   int nfsRet = 0;
+   std::string exportPath;
+   std::string relativePath;
+   struct nfs_context *pTmpContext = NULL;
+ 
+-  resolveHost(url);
++  const std::string resolvedHostName = resolveHost(url);
+ 
+   if(splitUrlIntoExportAndPath(url, exportPath, relativePath))
+   {
+-    pTmpContext = nfs_init_context();
++    {
++      std::unique_lock lock(m_lock);
++      pTmpContext = nfs_init_context();
++    }
+ 
+     if(pTmpContext)
+     {
+       setOptions(pTmpContext);
+       //we connect to the directory of the path. This will be the "root" path of this connection then.
+       //So all fileoperations are relative to this mountpoint...
+-      nfsRet = nfs_mount(pTmpContext, m_resolvedHostName.c_str(), exportPath.c_str());
++      nfsRet = nfs_mount(pTmpContext, resolvedHostName.c_str(), exportPath.c_str());
+ 
+       if(nfsRet == 0)
+       {
+@@ -560,7 +488,7 @@ int CNfsConnection::stat(const CURL& url, nfs_stat_64* statbuff)
+       else
+       {
+         CLog::Log(LOGERROR, "NFS: Failed to mount nfs share: {} ({})", exportPath,
+-                  nfs_get_error(m_pNfsContext));
++                  nfs_get_error(pTmpContext));
+       }
+ 
+       nfs_destroy_context(pTmpContext);
+@@ -573,32 +501,32 @@ int CNfsConnection::stat(const CURL& url, nfs_stat_64* statbuff)
+ 
+ /* The following two function is used to keep track on how many Opened files/directories there are.
+ needed for unloading the dylib*/
+-// Hades: without the lock. A read holds it for as long as the server takes to answer (up to the
+-// client's timeout), and a file or a folder is made (CNFSFile(), CNFSDirectory()) on the thread of
+-// the interface when a window lists a share: the interface stopped for that long just to count it.
+-// The count is atomic; CheckIfIdle() still looks at it under the lock before it closes the
+-// contexts, and every use of the client takes the lock and connects again if they were closed
+-// (Connect()), so a count that changes in between only makes a closed context be made again, as it
+-// was when the count waited for the lock.
+ void CNfsConnection::AddActiveConnection()
+ {
++  std::unique_lock lock(m_lock);
+   m_OpenConnections++;
+ }
+ 
+ void CNfsConnection::AddIdleConnection()
+ {
++  std::unique_lock lock(m_lock);
++  m_OpenConnections--;
+   /* If we close a file we reset the idle timer so that we don't have any weird behaviours if a user
+    leaves the movie paused for a long while and then press stop */
+-  // Hades: the timer first, so that CheckIfIdle() never sees no connection with an old timer
+   const auto now = std::chrono::steady_clock::now();
+   m_IdleTimeout = now + IDLE_TIMEOUT;
+-  m_OpenConnections--;
+ }
+ 
++
+ bool CNfsConnection::IsBusy()
+ {
+-  std::unique_lock lock(*this, std::try_to_lock);
+-  return !lock.owns_lock();
++  std::unique_lock lock(m_lock);
++  return std::ranges::any_of(m_contexts,
++                             [](const auto& entry)
++                             {
++                               std::unique_lock context(*entry.second, std::try_to_lock);
++                               return !context.owns_lock();
++                             });
+ }
+ 
+ void CNfsConnection::setOptions(struct nfs_context* context)
+@@ -636,9 +564,7 @@ void CNfsConnection::setOptions(struct nfs_context* context)
+ 
+ CNfsConnection gNfsConnection;
+ 
+-CNFSFile::CNFSFile()
+-: m_pFileHandle(NULL)
+-, m_pNfsContext(NULL)
++CNFSFile::CNFSFile() : m_pFileHandle(NULL)
+ {
+   gNfsConnection.AddActiveConnection();
+ }
+@@ -649,19 +575,25 @@ CNFSFile::~CNFSFile()
+   gNfsConnection.AddIdleConnection();
+ }
+ 
++int CNFSFile::GetChunkSize()
++{
++  return m_context ? static_cast<int>(m_context->GetMaxReadChunkSize()) : 0;
++}
++
+ int64_t CNFSFile::GetPosition()
+ {
+   int ret = 0;
+   uint64_t offset = 0;
+-  std::unique_lock lock(gNfsConnection);
+ 
+-  if (gNfsConnection.GetNfsContext() == NULL || m_pFileHandle == NULL) return 0;
++  if (!m_context || m_pFileHandle == NULL)
++    return 0;
+ 
+-  ret = nfs_lseek(gNfsConnection.GetNfsContext(), m_pFileHandle, 0, SEEK_CUR, &offset);
++  std::unique_lock lock(*m_context);
++  ret = nfs_lseek(m_context->GetNfsContext(), m_pFileHandle, 0, SEEK_CUR, &offset);
+ 
+   if (ret < 0)
+   {
+-    CLog::Log(LOGERROR, "NFS: Failed to lseek({})", nfs_get_error(gNfsConnection.GetNfsContext()));
++    CLog::Log(LOGERROR, "NFS: Failed to lseek({})", nfs_get_error(m_context->GetNfsContext()));
+   }
+   return offset;
+ }
+@@ -685,37 +617,39 @@ bool CNFSFile::Open(const CURL& url)
+ 
+   std::string filename;
+ 
+-  std::unique_lock lock(gNfsConnection);
+-
+-  if (!gNfsConnection.Connect(url, filename))
++  m_context = gNfsConnection.GetContext(url, filename);
++  if (!m_context)
+     return false;
+ 
+-  m_pNfsContext = gNfsConnection.GetNfsContext();
+-  m_exportPath = gNfsConnection.GetContextMapId();
+-
+-  int ret = nfs_open(m_pNfsContext, filename.c_str(), O_RDONLY, &m_pFileHandle);
++  std::unique_lock lock(*m_context);
++  int ret = nfs_open(m_context->GetNfsContext(), filename.c_str(), O_RDONLY, &m_pFileHandle);
+ 
+   if (ret == NFS4ERR_EXPIRED) // client session expired due no activity/keep alive
+   {
+     CLog::Log(LOGERROR,
+               "CNFSFile::Open: Unable to open file - trying again with a new context: error: '{}'",
+-              nfs_get_error(m_pNfsContext));
++              nfs_get_error(m_context->GetNfsContext()));
+ 
+-    gNfsConnection.Deinit();
+-    m_pNfsContext = gNfsConnection.GetNfsContext();
+-    m_exportPath = gNfsConnection.GetContextMapId();
+-    ret = nfs_open(m_pNfsContext, filename.c_str(), O_RDONLY, &m_pFileHandle);
++    lock.unlock();
++    gNfsConnection.RemoveContext(*m_context);
++    m_context = gNfsConnection.GetContext(url, filename);
++    if (!m_context)
++      return false;
++
++    lock = std::unique_lock(*m_context);
++    ret = nfs_open(m_context->GetNfsContext(), filename.c_str(), O_RDONLY, &m_pFileHandle);
+   }
+ 
+   if (ret != 0)
+   {
+     CLog::Log(LOGERROR, "CNFSFile::Open: Unable to open file: '{}' error: '{}'", url.GetFileName(),
+-              nfs_get_error(m_pNfsContext));
++              nfs_get_error(m_context->GetNfsContext()));
+ 
+-    m_pNfsContext = nullptr;
+-    m_exportPath.clear();
++    lock.unlock();
++    m_context.reset();
+     return false;
+   }
++  lock.unlock();
+ 
+   CLog::Log(LOGDEBUG, "CNFSFile::Open - opened {}", url.GetFileName());
+   m_url=url;
+@@ -753,21 +687,22 @@ int CNFSFile::Stat(struct __stat64* buffer)
+ int CNFSFile::Stat(const CURL& url, struct __stat64* buffer)
+ {
+   int ret = 0;
+-  std::unique_lock lock(gNfsConnection);
+   std::string filename;
+ 
+-  if(!gNfsConnection.Connect(url,filename))
++  const std::shared_ptr<CNfsContext> context = gNfsConnection.GetContext(url, filename);
++  if (!context)
+     return -1;
+ 
+   nfs_stat_64 tmpBuffer = {};
+ 
+-  ret = nfs_stat64(gNfsConnection.GetNfsContext(), filename.c_str(), &tmpBuffer);
++  std::unique_lock lock(*context);
++  ret = nfs_stat64(context->GetNfsContext(), filename.c_str(), &tmpBuffer);
+ 
+   //if buffer == NULL we where called from Exists - in that case don't spam the log with errors
+   if (ret != 0 && buffer != NULL)
+   {
+     CLog::Log(LOGERROR, "NFS: Failed to stat({}) {}", url.GetFileName(),
+-              nfs_get_error(gNfsConnection.GetNfsContext()));
++              nfs_get_error(context->GetNfsContext()));
+     ret = -1;
+   }
+   else
+@@ -797,24 +732,23 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
+     uiBufSize = SSIZE_MAX;
+ 
+   ssize_t numberOfBytesRead = 0;
+-  std::unique_lock lock(gNfsConnection);
+ 
+-  if (m_pFileHandle == NULL || m_pNfsContext == NULL )
++  if (m_pFileHandle == NULL || !m_context)
+     return -1;
++
++  std::unique_lock lock(*m_context);
+ #ifdef LIBNFS_API_V2
+-  numberOfBytesRead = nfs_read(m_pNfsContext, m_pFileHandle, lpBuf, uiBufSize);
++  numberOfBytesRead = nfs_read(m_context->GetNfsContext(), m_pFileHandle, lpBuf, uiBufSize);
+ #else
+-  numberOfBytesRead = nfs_read(m_pNfsContext, m_pFileHandle, uiBufSize, (char *)lpBuf);
++  numberOfBytesRead = nfs_read(m_context->GetNfsContext(), m_pFileHandle, uiBufSize, (char*)lpBuf);
+ #endif
+ 
+-  lock.unlock(); //no need to keep the connection lock after that
+-
+-  gNfsConnection.resetKeepAlive(m_exportPath, m_pFileHandle);//triggers keep alive timer reset for this filehandle
++  m_context->resetKeepAlive(m_pFileHandle); //triggers keep alive timer reset for this filehandle
+ 
+   //something went wrong ...
+   if (numberOfBytesRead < 0)
+     CLog::Log(LOGERROR, "{} - Error( {}, {} )", __FUNCTION__, (int64_t)numberOfBytesRead,
+-              nfs_get_error(m_pNfsContext));
++              nfs_get_error(m_context->GetNfsContext()));
+ 
+   return numberOfBytesRead;
+ }
+@@ -824,15 +758,15 @@ int64_t CNFSFile::Seek(int64_t iFilePosition, int iWhence)
+   int ret = 0;
+   uint64_t offset = 0;
+ 
+-  std::unique_lock lock(gNfsConnection);
+-  if (m_pFileHandle == NULL || m_pNfsContext == NULL) return -1;
+-
++  if (m_pFileHandle == NULL || !m_context)
++    return -1;
++  std::unique_lock lock(*m_context);
+ 
+-  ret = nfs_lseek(m_pNfsContext, m_pFileHandle, iFilePosition, iWhence, &offset);
++  ret = nfs_lseek(m_context->GetNfsContext(), m_pFileHandle, iFilePosition, iWhence, &offset);
+   if (ret < 0)
+   {
+     CLog::Log(LOGERROR, "{} - Error( seekpos: {}, whence: {}, fsize: {}, {})", __FUNCTION__,
+-              iFilePosition, iWhence, m_fileSize, nfs_get_error(m_pNfsContext));
++              iFilePosition, iWhence, m_fileSize, nfs_get_error(m_context->GetNfsContext()));
+     return -1;
+   }
+   return (int64_t)offset;
+@@ -842,15 +776,15 @@ int CNFSFile::Truncate(int64_t iSize)
+ {
+   int ret = 0;
+ 
+-  std::unique_lock lock(gNfsConnection);
+-  if (m_pFileHandle == NULL || m_pNfsContext == NULL) return -1;
+-
++  if (m_pFileHandle == NULL || !m_context)
++    return -1;
++  std::unique_lock lock(*m_context);
+ 
+-  ret = nfs_ftruncate(m_pNfsContext, m_pFileHandle, iSize);
++  ret = nfs_ftruncate(m_context->GetNfsContext(), m_pFileHandle, iSize);
+   if (ret < 0)
+   {
+     CLog::Log(LOGERROR, "{} - Error( ftruncate: {}, fsize: {}, {})", __FUNCTION__, iSize,
+-              m_fileSize, nfs_get_error(m_pNfsContext));
++              m_fileSize, nfs_get_error(m_context->GetNfsContext()));
+     return -1;
+   }
+   return ret;
+@@ -858,27 +792,25 @@ int CNFSFile::Truncate(int64_t iSize)
+ 
+ void CNFSFile::Close()
+ {
+-  std::unique_lock lock(gNfsConnection);
+-
+-  if (m_pFileHandle != NULL && m_pNfsContext != NULL)
++  if (m_pFileHandle != NULL && m_context)
+   {
++    std::unique_lock lock(*m_context);
+     int ret = 0;
+     CLog::Log(LOGDEBUG, "CNFSFile::Close closing file {}", m_url.GetFileName());
+     // remove it from keep alive list before closing
+     // so keep alive code doesn't process it anymore
+-    gNfsConnection.removeFromKeepAliveList(m_pFileHandle);
+-    ret = nfs_close(m_pNfsContext, m_pFileHandle);
++    m_context->removeFromKeepAliveList(m_pFileHandle);
++    ret = nfs_close(m_context->GetNfsContext(), m_pFileHandle);
+ 
+-	  if (ret < 0)
++    if (ret < 0)
+     {
+       CLog::Log(LOGERROR, "Failed to close({}) - {}", m_url.GetFileName(),
+-                nfs_get_error(m_pNfsContext));
++                nfs_get_error(m_context->GetNfsContext()));
+     }
+     m_pFileHandle = NULL;
+-    m_pNfsContext = NULL;
+     m_fileSize = 0;
+-    m_exportPath.clear();
+   }
++  m_context.reset();
+ }
+ 
+ //this was a bitch!
+@@ -889,12 +821,16 @@ ssize_t CNFSFile::Write(const void* lpBuf, size_t uiBufSize)
+   size_t numberOfBytesWritten = 0;
+   int writtenBytes = 0;
+   size_t leftBytes = uiBufSize;
+-  //clamp max write chunksize to 32kb - fixme - this might be superfluous with future libnfs versions
+-  size_t chunkSize = gNfsConnection.GetMaxWriteChunkSize() > 32768 ? 32768 : (size_t)gNfsConnection.GetMaxWriteChunkSize();
+ 
+-  std::unique_lock lock(gNfsConnection);
++  if (m_pFileHandle == NULL || !m_context)
++    return -1;
++
++  //clamp max write chunksize to 32kb - fixme - this might be superfluous with future libnfs versions
++  size_t chunkSize = m_context->GetMaxWriteChunkSize() > 32768
++                         ? 32768
++                         : static_cast<size_t>(m_context->GetMaxWriteChunkSize());
+ 
+-  if (m_pFileHandle == NULL || m_pNfsContext == NULL) return -1;
++  std::unique_lock lock(*m_context);
+ 
+   //write as long as some bytes are left to be written
+   while( leftBytes )
+@@ -905,21 +841,19 @@ ssize_t CNFSFile::Write(const void* lpBuf, size_t uiBufSize)
+       chunkSize = leftBytes;//write last chunk with correct size
+     }
+ #ifdef LIBNFS_API_V2
+-    writtenBytes = nfs_write(m_pNfsContext, m_pFileHandle,
++    writtenBytes = nfs_write(m_context->GetNfsContext(), m_pFileHandle,
+                              static_cast<const char*>(lpBuf) + numberOfBytesWritten, chunkSize);
+ #else
+     //write chunk
+     //! @bug libnfs < 2.0.0 isn't const correct
+-    writtenBytes = nfs_write(m_pNfsContext,
+-                                  m_pFileHandle,
+-                                  chunkSize,
+-                                  const_cast<char*>((const char *)lpBuf) + numberOfBytesWritten);
++    writtenBytes = nfs_write(m_context->GetNfsContext(), m_pFileHandle, chunkSize,
++                             const_cast<char*>((const char*)lpBuf) + numberOfBytesWritten);
+ #endif
+     //danger - something went wrong
+     if (writtenBytes < 0)
+     {
+       CLog::Log(LOGERROR, "Failed to pwrite({}) {}", m_url.GetFileName(),
+-                nfs_get_error(m_pNfsContext));
++                nfs_get_error(m_context->GetNfsContext()));
+       if (numberOfBytesWritten == 0)
+         return -1;
+ 
+@@ -942,19 +876,18 @@ ssize_t CNFSFile::Write(const void* lpBuf, size_t uiBufSize)
+ bool CNFSFile::Delete(const CURL& url)
+ {
+   int ret = 0;
+-  std::unique_lock lock(gNfsConnection);
+   std::string filename;
+ 
+-  if(!gNfsConnection.Connect(url, filename))
++  const std::shared_ptr<CNfsContext> context = gNfsConnection.GetContext(url, filename);
++  if (!context)
+     return false;
+ 
+-
+-  ret = nfs_unlink(gNfsConnection.GetNfsContext(), filename.c_str());
++  std::unique_lock lock(*context);
++  ret = nfs_unlink(context->GetNfsContext(), filename.c_str());
+ 
+   if(ret != 0)
+   {
+-    CLog::Log(LOGERROR, "{} - Error( {} )", __FUNCTION__,
+-              nfs_get_error(gNfsConnection.GetNfsContext()));
++    CLog::Log(LOGERROR, "{} - Error( {} )", __FUNCTION__, nfs_get_error(context->GetNfsContext()));
+   }
+   return (ret == 0);
+ }
+@@ -962,22 +895,22 @@ bool CNFSFile::Delete(const CURL& url)
+ bool CNFSFile::Rename(const CURL& url, const CURL& urlnew)
+ {
+   int ret = 0;
+-  std::unique_lock lock(gNfsConnection);
+   std::string strFile;
+ 
+-  if(!gNfsConnection.Connect(url,strFile))
++  const std::shared_ptr<CNfsContext> context = gNfsConnection.GetContext(url, strFile);
++  if (!context)
+     return false;
+ 
+   std::string strFileNew;
+   std::string strDummy;
+   gNfsConnection.splitUrlIntoExportAndPath(urlnew, strDummy, strFileNew);
+ 
+-  ret = nfs_rename(gNfsConnection.GetNfsContext() , strFile.c_str(), strFileNew.c_str());
++  std::unique_lock lock(*context);
++  ret = nfs_rename(context->GetNfsContext(), strFile.c_str(), strFileNew.c_str());
+ 
+   if(ret != 0)
+   {
+-    CLog::Log(LOGERROR, "{} - Error( {} )", __FUNCTION__,
+-              nfs_get_error(gNfsConnection.GetNfsContext()));
++    CLog::Log(LOGERROR, "{} - Error( {} )", __FUNCTION__, nfs_get_error(context->GetNfsContext()));
+   }
+   return (ret == 0);
+ }
+@@ -990,15 +923,12 @@ bool CNFSFile::OpenForWrite(const CURL& url, bool bOverWrite)
+   if (!IsValidFile(url.GetFileName())) return false;
+ 
+   Close();
+-  std::unique_lock lock(gNfsConnection);
+   std::string filename;
+ 
+-  if(!gNfsConnection.Connect(url,filename))
++  m_context = gNfsConnection.GetContext(url, filename);
++  if (!m_context)
+     return false;
+ 
+-  m_pNfsContext = gNfsConnection.GetNfsContext();
+-  m_exportPath = gNfsConnection.GetContextMapId();
+-
+   if (bOverWrite)
+   {
+     CLog::Log(LOGWARNING, "FileNFS::OpenForWrite() called with overwriting enabled! - {}",
+@@ -1008,17 +938,19 @@ bool CNFSFile::OpenForWrite(const CURL& url, bool bOverWrite)
+   // nfs_open2 handles both creation and open atomically;
+   const int flags = bOverWrite ? O_CREAT | O_RDWR | O_EXCL : O_RDWR;
+   const int mode = bOverWrite ? S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH : 0;
+-  ret = nfs_open2(m_pNfsContext, filename.c_str(), flags, mode, &m_pFileHandle);
++  std::unique_lock lock(*m_context);
++  ret = nfs_open2(m_context->GetNfsContext(), filename.c_str(), flags, mode, &m_pFileHandle);
+ 
+   if (ret || m_pFileHandle == NULL)
+   {
+     // write error to logfile
+     CLog::Log(LOGERROR, "CNFSFile::Open: Unable to open file : '{}' error : '{}'", filename,
+-              nfs_get_error(gNfsConnection.GetNfsContext()));
+-    m_pNfsContext = NULL;
+-    m_exportPath.clear();
++              nfs_get_error(m_context->GetNfsContext()));
++    lock.unlock();
++    m_context.reset();
+     return false;
+   }
++  lock.unlock();
+   m_url=url;
+ 
+   struct __stat64 tmpBuffer = {};
+diff --git a/xbmc/filesystem/NFSFile.h b/xbmc/filesystem/NFSFile.h
+index b5c1bbd9eff71538b5af5caf9495c0645cd68e73..c237dc6b5313aa45749adafd6ae4ecba64a8ec87 100644
+--- a/xbmc/filesystem/NFSFile.h
++++ b/xbmc/filesystem/NFSFile.h
+@@ -14,40 +14,81 @@
+ #include "URL.h"
+ #include "threads/CriticalSection.h"
+ 
+-#include <atomic>
+ #include <chrono>
+ #include <list>
+ #include <map>
++#include <memory>
+ #include <string>
+-#include <utility>
+ #include <vector>
+ 
++struct nfs_context;
++struct nfsfh;
+ struct nfs_stat_64;
+ 
+-class CNfsConnection : public CCriticalSection
++// One mounted nfs_context. Lock it around every libnfs call on GetNfsContext().
++class CNfsContext : public CCriticalSection
+ {
+ public:
+-  struct keepAliveStruct
+-  {
+-    std::string exportPath;
+-    std::chrono::time_point<std::chrono::steady_clock> refreshTime;
+-  };
+-  typedef std::map<struct nfsfh  *, struct keepAliveStruct> tFileKeepAliveMap;
++  CNfsContext(std::string key,
++              std::string resolvedHostName,
++              std::string exportPath,
++              struct nfs_context* pNfsContext);
++  ~CNfsContext();
++  CNfsContext(const CNfsContext&) = delete;
++  CNfsContext& operator=(const CNfsContext&) = delete;
++
++  struct nfs_context* GetNfsContext() const { return m_pNfsContext; }
++  const std::string& GetConnectedIp() const { return m_resolvedHostName; }
++  const std::string& GetConnectedExport() const { return m_exportPath; }
++  uint64_t GetMaxReadChunkSize() const { return m_readChunkSize; }
++  uint64_t GetMaxWriteChunkSize() const { return m_writeChunkSize; }
++
++  // The keep alive list may only be changed while holding the context lock.
++  //adds the filehandle to the keep alive list or resets
++  //the timeout for this filehandle if already in list
++  void resetKeepAlive(struct nfsfh* pFileHandle);
++  //removes file handle from keep alive list
++  void removeFromKeepAliveList(struct nfsfh* pFileHandle);
+ 
+-  struct contextTimeout
++private:
++  friend class CNfsConnection;
++
++  enum class MountState
+   {
+-    struct nfs_context *pContext;
+-    std::chrono::time_point<std::chrono::steady_clock> lastAccessedTime;
++    NONE,
++    MOUNTED,
++    FAILED
+   };
+ 
+-  typedef std::map<std::string, struct contextTimeout> tOpenContextMap;
++  void Touch(std::chrono::time_point<std::chrono::steady_clock> now);
++  bool IsExpired(std::chrono::time_point<std::chrono::steady_clock> now) const;
++  std::vector<struct nfsfh*> GetDueKeepAlives(
++      std::chrono::time_point<std::chrono::steady_clock> now) const;
++
++  const std::string m_key; // key in CNfsConnection::m_contexts
++  const std::string m_resolvedHostName;
++  const std::string m_exportPath;
++  struct nfs_context* const m_pNfsContext;
++
++  // written while mounting, under the context lock
++  MountState m_mountState = MountState::NONE;
++  uint64_t m_readChunkSize = 0;
++  uint64_t m_writeChunkSize = 0;
++
++  mutable CCriticalSection m_stateLock; // guards the two members below, never held across I/O
++  std::chrono::time_point<std::chrono::steady_clock> m_lastUsed;
++  std::map<struct nfsfh*, std::chrono::time_point<std::chrono::steady_clock>> m_keepAliveTimeouts;
++};
+ 
++class CNfsConnection
++{
++public:
+   CNfsConnection();
+   ~CNfsConnection();
+-  bool Connect(const CURL &url, std::string &relativePath);
+-  struct nfs_context *GetNfsContext() {return m_pNfsContext;}
+-  uint64_t GetMaxReadChunkSize() {return m_readChunkSize;}
+-  uint64_t GetMaxWriteChunkSize() {return m_writeChunkSize;}
++  // returns the mounted context to use for url and the path relative to its export
++  std::shared_ptr<CNfsContext> GetContext(const CURL& url, std::string& relativePath);
++  // drops context from the map, holders keep it alive until they release it
++  void RemoveContext(const CNfsContext& context);
+   std::list<std::string> GetExportList(const CURL &url);
+   //this functions splits the url into the exportpath (feed to mount) and the rest of the path
+   //relative to the mounted export
+@@ -62,59 +103,24 @@ public:
+   void AddIdleConnection();
+   void CheckIfIdle();
+   /*!
+-   * \brief Hades: another thread holds the client (a read that waits for the server holds it for as
++   * \brief Hades: another thread holds a context (a read that waits for the server holds it for as
+    * long as the server takes, up to the client's timeout)
+    */
+   bool IsBusy();
+   void Deinit();
+-  //adds the filehandle to the keep alive list or resets
+-  //the timeout for this filehandle if already in list
+-  void resetKeepAlive(const std::string& _exportPath, struct nfsfh* _pFileHandle);
+-  //removes file handle from keep alive list
+-  void removeFromKeepAliveList(struct nfsfh  *_pFileHandle);
+-
+-  const std::string& GetConnectedIp() const {return m_resolvedHostName;}
+-  const std::string& GetConnectedExport() const {return m_exportPath;}
+-  const std::string GetContextMapId() const {return m_hostName + m_exportPath;}
+ 
+ private:
+-  enum class ContextStatus
+-  {
+-    INVALID,
+-    NEW,
+-    CACHED
+-  };
+-
+-  struct nfs_context *m_pNfsContext;//current nfs context
+-  std::string m_exportPath;//current connected export path
+-  std::string m_hostName;//current connected host
+-  std::string m_resolvedHostName;//current connected host - as ip
+-  uint64_t m_readChunkSize = 0;//current read chunksize of connected server
+-  uint64_t m_writeChunkSize = 0;//current write chunksize of connected server
+-  // Hades: atomic, counted without the lock (AddActiveConnection())
+-  std::atomic<int> m_OpenConnections{0}; //number of open connections
+-  std::atomic<std::chrono::time_point<std::chrono::steady_clock>> m_IdleTimeout;
+-  //! Hades: a job sends the keep-alives that are due (SendKeepAlives())
+-  std::atomic<bool> m_keepAliveRunning{false};
+-  tFileKeepAliveMap m_KeepAliveTimeouts;//mapping filehandles to its idle timeout
+-  tOpenContextMap m_openContextMap;//unique map for tracking all open contexts
+-  std::chrono::time_point<std::chrono::steady_clock>
+-      m_lastAccessedTime; //last access time for m_pNfsContext
+-  std::list<std::string> m_exportList;//list of exported paths of current connected servers
+-  CCriticalSection keepAliveLock;
+-  CCriticalSection openContextLock;
+-
+-  void clearMembers();
+-  struct nfs_context *getContextFromMap(const std::string &exportname, bool forceCacheHit = false);
+-
+-  // get context for given export and add to open contexts map - sets m_pNfsContext (may return an already mounted cached context)
+-  ContextStatus getContextForExport(const std::string& exportname);
+-  void destroyOpenContexts();
+-  void destroyContext(const std::string &exportName);
+-  void resolveHost(const CURL &url);//resolve hostname by dnslookup
+-  void keepAlive(const std::string& _exportPath, struct nfsfh* _pFileHandle);
+-  //! Hades: the keep-alives of these files that are still open, in a job (CheckIfIdle())
+-  void SendKeepAlives(const std::vector<std::pair<struct nfsfh*, std::string>>& due);
++  // Guards the members below. Never held across network I/O or while waiting for a context
++  // lock; it may be taken while holding a context lock.
++  CCriticalSection m_lock;
++  int m_OpenConnections = 0; //number of open connections
++  std::chrono::time_point<std::chrono::steady_clock> m_IdleTimeout;
++  std::map<std::string, std::shared_ptr<CNfsContext>> m_contexts; // host + export -> context
++  std::map<std::string, std::list<std::string>> m_exportLists; // lower case host -> exports
++
++  void mount(CNfsContext& context, const std::string& hostName);
++  static std::string resolveHost(const CURL& url); //resolve hostname by dnslookup
++  static void keepAlive(CNfsContext& context, struct nfsfh* _pFileHandle);
+   static void setOptions(struct nfs_context* context);
+ };
+ 
+@@ -145,7 +151,7 @@ namespace XFILE
+     {
+       return request == IOControl::SEEK_POSSIBLE ? 1 : -1;
+     }
+-    int GetChunkSize() override {return static_cast<int>(gNfsConnection.GetMaxReadChunkSize());}
++    int GetChunkSize() override;
+ 
+     bool OpenForWrite(const CURL& url, bool bOverWrite = false) override;
+     bool Delete(const CURL& url) override;
+@@ -155,8 +161,7 @@ namespace XFILE
+     bool IsValidFile(const std::string& strFileName);
+     int64_t m_fileSize = 0;
+     struct nfsfh *m_pFileHandle;
+-    struct nfs_context *m_pNfsContext;//current nfs context
+-    std::string m_exportPath;
++    std::shared_ptr<CNfsContext> m_context;
+   };
+ }
+ 
