@@ -146,7 +146,8 @@ one() {
     filter) "$3/filter_test" ;;
     link) "$3/link_test" "$3" 1500 ;;
     calibration)
-      "$3/calibration_test" maths && "$3/calibration_test" faults && "$3/fast/calibration_test" random "${FEW:-$DISPLAYS}" ;;
+      "$3/calibration_test" maths && "$3/calibration_test" faults && "$3/fast/calibration_test" own &&
+        "$3/fast/calibration_test" random "${FEW:-$DISPLAYS}" ;;
     guide) "$3/kept_test" && sheets "$2" "$3" && "$3/guide_test" "$2/kodi/strings.po" && "$3/fast/guide_test" "$2/kodi/strings.po" "${FEW:-$PEOPLE}" && [ -z "$STALE" ] ;;
     player) python3 "$HERE/player_test.py" "$3/hades-meter" "$3/player_test" "$3" ${VM_SHORT:-} ;;
     vm)

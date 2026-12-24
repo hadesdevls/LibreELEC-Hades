@@ -5,7 +5,7 @@
 
 // The calibration of the player (xbmc/windowing/gbm/measure) on displays that are not there, judged by what each of
 // them shows and not by what its meter said (displays.h).
-//   calibration_test maths | faults | random HOW-MANY | report
+//   calibration_test maths | faults | random HOW-MANY | own HOW-MANY | report
 
 #include "displays.h"
 
@@ -401,6 +401,135 @@ void Many(int many)
   }
 }
 
+// ------------------------------------------------------------------------ with the display's own white (Wanted::ownWhite)
+
+// A meter that is not told what the light of a display is made of, as a Spyder3 reads: the matrices that spectra of
+// displays give with filters like its own, and those that ArgyllCMS has of five displays, are as far from right as these.
+// It counts, so that the dark takes it 19 s
+Meter Blind(std::mt19937& r)
+{
+  std::normal_distribution<double> normal;
+  std::uniform_real_distribution<double> u;
+  static const Mat mean{{{1.20, -0.06, -0.04}, {0.01, 0.985, -0.005}, {0.0, 0.0, 0.95}}}, by{{{0.13, 0.05, 0.025}, {0.06, 0.04, 0.012}, {0.03, 0.04, 0.05}}};
+  static const Vec white{1.10, 0.98, 0.96}, whiteBy{0.05, 0.04, 0.06};
+  Meter m;
+  m.share = 0.0005 + 0.0025 * u(r);
+  for (size_t i = 0; i < 3; ++i)
+  {
+    for (size_t k = 0; k < 3; ++k)
+      m.wrong[i][k] = mean[i][k] + by[i][k] * std::clamp(normal(r), -2.0, 2.0);
+    m.white[i] = white[i] + whiteBy[i] * std::clamp(normal(r), -2.0, 2.0);
+  }
+  m.hertz = std::pow(10.0, 1.0 + u(r));
+  m.idle = 0.1 * (2.0 * u(r) - 1.0);
+  return m;
+}
+
+// Judged as any other: by what the display shows, against the white that is right, which nobody told that meter
+void Own(int many)
+{
+  struct Sum
+  {
+    int count = 0, done = 0, given = 0, some = 0, wrong = 0;
+    double before = 0, after = 0, greys = 0, greysAfter = 0, most = 0, light = 0, minutes = 0, told = 0, longest = 0;
+  };
+  std::map<bool, Sum> sums;
+  std::atomic<int> next{0};
+  std::vector<std::thread> threads;
+  const unsigned workers = std::max(1, std::atoi(getenv("REGRESS_JOBS") ? getenv("REGRESS_JOBS") : "4"));
+  for (unsigned t = 0; t < workers; ++t)
+    threads.emplace_back(
+        [&]
+        {
+          for (int i; (i = next++) < many;)
+          {
+            std::mt19937 r(90000 + static_cast<unsigned>(i));
+            const bool hdr = i % 2;
+            std::string name;
+            const Display d = Random(r, hdr, name);
+            Wanted w{hdr ? Transfer::PQ : Transfer::BT1886, hdr ? BT2020 : BT709};
+            const Wanted right = w;
+            w.ownWhite = true;
+            Bench bench(d, Blind(r), 700 + static_cast<unsigned>(i));
+            const Result result = CCalibration(bench).Calibrate(w);
+            const double was = bench.Truth({1, 1, 1})[1], is = bench.Truth(result.correction({1, 1, 1}))[1];
+            const Vec black = bench.Truth({0, 0, 0});
+            const Judged before = Judge(bench, right, was, black, {}, 3, 400, false), after = Judge(bench, right, is, black, result.correction, 3, 400, false);
+            const double more = after.all.mean - before.all.mean;
+            std::lock_guard<std::mutex> lock(g_print);
+            Sum& sum = sums[hdr];
+            ++sum.count;
+            sum.done += result.why == Why::DONE;
+            sum.wrong += result.cube || result.correction.cube.side || !bench.ordered;
+            sum.longest = std::max(sum.longest, bench.longest);
+            sum.given += result.Better();
+            sum.some += more > 0.5;
+            sum.most = std::max(sum.most, more);
+            sum.before += before.all.mean;
+            sum.after += after.all.mean;
+            sum.greys += before.greys;
+            sum.greysAfter += after.greys;
+            sum.light += is / was;
+            sum.minutes += result.seconds / 60;
+            sum.told += result.greysAfter.mean;
+          }
+        });
+  for (std::thread& one : threads)
+    one.join();
+  for (const auto& [hdr, sum] : sums)
+  {
+    const double n = sum.count;
+    Check(sum.done == sum.count && !sum.wrong && sum.given > (hdr ? 0.75 : 0.95) * n && sum.after < 0.8 * sum.before && sum.greysAfter < 0.67 * sum.greys && sum.light > 0.95 * n && sum.longest < 60.0,
+          "%s, %d displays and a meter that cannot say which white is right: %d done, %d with more than their greys changed, %d are given a correction; %.2f away before and %.2f after, their greys %.2f and %.2f "
+          "(told: %.2f); %.3f of their light, in %.0f minutes, and nothing bright still for more than %.0f s",
+          hdr ? "HDR" : "SDR", sum.count, sum.done, sum.wrong, sum.given, sum.before / n, sum.after / n, sum.greys / n, sum.greysAfter / n, sum.told / n, sum.light / n, sum.minutes / n, sum.longest);
+    Check(sum.some < 0.04 * n && sum.most < 3.0, "... %d of them are further than they were by more than 0.5, and the one that is the most, by %.2f", sum.some, sum.most);
+  }
+
+  // what it says and what it does with one of them: a white that is far from the right one, and greys that are not of it
+  Display d = Some();
+  d.gain = {1.0, 0.85, 1.0};
+  d.gamma = {2.32, 2.2, 2.12};
+  Meter m;
+  m.wrong = {{{1.2, -0.06, -0.04}, {0.0, 0.98, 0.0}, {0.0, 0.0, 0.95}}};
+  Wanted w{Transfer::BT1886, BT709};
+  w.ownWhite = true;
+  Bench bench(d, m, 5);
+  const Result look = CCalibration(bench).Look(w), made = CCalibration(bench).Calibrate(w);
+  const Xy white = XyOf(bench.Truth({1, 1, 1})), now = XyOf(bench.Truth(made.correction({1, 1, 1})));
+  const auto apart = [&](const std::function<Vec(const Vec&)>& by)
+  {
+    // (from the lightest grey to the darkest, how far the colour of each is from that of the white)
+    double most = 0.0;
+    const Xy own = XyOf(bench.Truth(by({1, 1, 1})));
+    for (const double v : {0.3, 0.45, 0.6, 0.8})
+    {
+      const Xy one = XyOf(bench.Truth(by({v, v, v})));
+      most = std::max(most, std::hypot(one.x - own.x, one.y - own.y));
+    }
+    return most;
+  };
+  const double was = apart([](const Vec& v) { return v; }), is = apart(made.correction);
+  Check(look.why == Why::DONE && !look.Better() && look.greysBefore.mean > 3.0 && look.aim.x > 0.2, "measured alone with that meter: its greys are %.1f from its own white", look.greysBefore.mean);
+  Check(made.greys && !made.cube && is < 0.25 * was && std::hypot(now.x - white.x, now.y - white.y) < 0.6 * was,
+        "its greys are of its own white: up to %.4f from it, and %.4f before; that white went from %.4f %.4f to %.4f %.4f, and D65 is at 0.3127 0.3290", is, was, white.x, white.y, now.x, now.y);
+  const std::string report = CCalibration::Report(made, w, "a meter", "a display"), alone = CCalibration::Report(look, w, "a meter", "a display"), usual = CCalibration::Report(made, {}, "a meter", "a display");
+  Check(report.find("to its own white") != std::string::npos && report.find("a white at x") != std::string::npos && report.find("3D LUT") == std::string::npos && report.find("nan") == std::string::npos &&
+            alone.find("a white at x") != std::string::npos && usual.find("own white") == std::string::npos && usual.find("a white at x") == std::string::npos,
+        "... and its report says what it was measured against");
+
+  // greys that are all of one colour, which is not D65: that meter has nothing to put right in them
+  Display even = Some();
+  even.gain = {1.0, 0.9, 1.0};
+  even.gamma = {2.4, 2.4, 2.4};
+  even.black = 0.0005;
+  Bench other(even, m, 6);
+  w.transfer = Transfer::GAMMA_24;
+  const Result none = CCalibration(other).Calibrate(w);
+  Check(none.why == Why::DONE && !none.Better() && none.correction.greys.at.empty() && other.taken.greys.at.empty() && none.greysBefore.mean < 1.0,
+        "a display whose greys are all of one colour is left as it is, whichever that is (%.2f away)", none.greysBefore.mean);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -412,6 +541,8 @@ int main(int argc, char** argv)
     Faults();
   else if (what == "random")
     Many(argc > 2 ? std::atoi(argv[2]) : 100);
+  else if (what == "own")
+    Own(argc > 2 ? std::atoi(argv[2]) : 600);
   else if (what == "report")
     puts(CCalibration::Report(Run(Some(true), [](Bench&) {}).result, {Transfer::PQ, BT2020, 60, 33, 0.1}, "a meter", "a display").c_str());
   else

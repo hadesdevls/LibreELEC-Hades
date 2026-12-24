@@ -51,7 +51,7 @@ SIM::Display Bad()
 class World : public IWorld, public IMeter
 {
 public:
-  explicit World(const SIM::Display& display = Bad(), uint32_t seed = 1) : bench(display, {}, seed) {}
+  explicit World(const SIM::Display& display = Bad(), uint32_t seed = 1, const SIM::Meter& meter = {}) : bench(display, meter, seed) {}
 
   CGuide* guide = nullptr;
   SIM::Bench bench;
@@ -62,6 +62,7 @@ public:
   std::map<std::string, std::deque<std::string>> says; // what each thing answers, one after another; then, good
   std::atomic<bool> covered{false};
   bool must = false;
+  bool alike = false; // it reads every display in the same way
   bool codes = true;
   int slow = 0; // milliseconds that they take to come
   int forgets = 0;
@@ -266,6 +267,7 @@ public:
     CMeterLink::Meter meter;
     meter.name = "A meter";
     meter.black = must ? CMeterLink::Meter::Black::MUST : CMeterLink::Meter::Black::NO;
+    meter.alike = alike;
     return meter;
   }
   void Cancel() override {}
@@ -877,6 +879,95 @@ void Files()
       "back from what is advanced: the list as it was, with what was chosen, and then the step before");
 }
 
+// A meter that is not told of what display it reads (a Spyder3): the greys and their light, to the white of the display
+SIM::Meter Blind()
+{
+  SIM::Meter meter;
+  meter.wrong = {{{1.22, -0.06, -0.05}, {0.0, 0.98, 0.0}, {0.0, 0.0, 0.93}}};
+  meter.hertz = 30.0;
+  return meter;
+}
+
+void Alike()
+{
+  const auto numbers = [](unsigned int id) { return std::to_string(id); };
+  const auto offers = [&numbers](const State& s, Press what, int number)
+  { return PressedOn(SheetOf(s, numbers), NameOf({what, number, {}}), "").has_value(); };
+  World w(Bad(), 3, Blind());
+  w.alike = true;
+  w.plugged = {"Spyder3"};
+  w.files = {{"mine.ccmx", "what is in it"}};
+  Person p(w);
+  p.Until(Step::WELCOME);
+  Say(SheetOf(p.Now(), numbers).text.find("67284") != std::string::npos, "a Spyder3: what it is for is said from the first moment");
+  p.To(Step::KIND);
+  const Sheet kinds = SheetOf(p.Now(), numbers);
+  Say(kinds.title == "67281" && kinds.text == "67282" && kinds.note == "67283" && kinds.choices.size() == 3 && offers(p.Now(), Press::PICK, 11) && !offers(p.Now(), Press::PICK, 6),
+      "it is not asked which display there is: what is going to be corrected is said, and what would take the rest");
+  p.Do(Press::PICK, 6);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  Say(p.Now().step == Step::KIND && w.kind.empty(), "... and nor is one taken");
+  w.says["correct"] = {"file"};
+  p.Do(Press::FILE, 0, "mine.ccmx");
+  Say(p.Until(Step::TROUBLE) && SheetOf(p.Now(), numbers).text == "67288" && p.Then(Press::AGAIN, 0, Step::KIND), "a file that is not for it: it can go on without one");
+  p.Do(Press::PICK, 11);
+  Say(p.Until(Step::SIGNAL) && w.kind == "any" && p.To(Step::AMOUNT) && p.Now().amount == Amount::GREYS && p.Now().Own(), "the greys are what is chosen for it");
+  Say(offers(p.Now(), Press::PICK, 0) && offers(p.Now(), Press::PICK, 1) && !offers(p.Now(), Press::PICK, 2), "its colours are not offered");
+  const unsigned int screen = p.Now().screen;
+  p.Do(Press::PICK, 2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  Say(p.Now().screen == screen, "... nor taken from who asks for them all the same");
+  p.Do(Press::ADVANCED);
+  Soon(p, [](const State& s) { return s.advanced; });
+  Say(!offers(p.Now(), Press::COLOURS, 240) && offers(p.Now(), Press::WINDOW, 18) && offers(p.Now(), Press::GAMMA, 1), "... and nor is how many of them");
+  p.Do(Press::BACK);
+  Soon(p, [](const State& s) { return !s.advanced; });
+  const std::array<double, 3> minutes = p.Now().minutes;
+  double start = w.bench.Clock();
+  Say(p.To(Step::RESULT, false, Amount::GREYS), "the greys are measured");
+  double took = (w.bench.Clock() - start) / 60.0;
+  Say(took < minutes[1] * 1.35 && took > minutes[1] * 0.6, "... in about the time that it said: " + std::to_string(took) + " of " + std::to_string(minutes[1]) + " minutes");
+  const State better = p.Now();
+  Sheet sheet = SheetOf(better, numbers);
+  Say(better.result.Better() && !better.result.cube && sheet.title == "67159" && sheet.text == "67287" && sheet.numbers.front().name == "67164" &&
+          std::ranges::none_of(sheet.numbers, [](const Reached& one) { return one.name == "67163"; }),
+      "it says how far its greys were and are, against the display's own white, and nothing of the colours");
+  p.Do(Press::REPORT);
+  Soon(p, [](const State& s) { return !s.report.empty(); });
+  Say(w.report.find("to its own white") != std::string::npos && w.report.find("Kind of display chosen: any") != std::string::npos, "... and so does the report");
+  Say(p.Then(Press::KEEP, 0, Step::KEPT) && w.keeps == 1 && w.wanted.ownWhite && !w.wanted.colours && w.keptKind == "any", "it is kept as what it is");
+  const auto greys = [&w](const Correction& with)
+  { return SIM::Judge(w.bench, {}, w.bench.Truth(with({1, 1, 1}))[1], w.bench.Truth({}), with, 9, 300, false).greys; };
+  Say(greys(w.kept.correction) < 0.75 * greys({}), "by the display itself, its greys went from " + std::to_string(greys({})) + " to " + std::to_string(greys(w.kept.correction)));
+  State none = better;
+  none.result.greys = false;
+  none.result.before.mean = none.result.greysBefore.mean = 0.5;
+  Say(SheetOf(none, numbers).title == "67162" && SheetOf(none, numbers).text == "67161", "that a display was right is not said by a meter that sees nothing but its greys");
+
+  Say(p.Then(Press::NEXT, 0, Step::SIGNAL) && p.To(Step::AMOUNT), "once more, only measured");
+  start = w.bench.Clock();
+  p.To(Step::RESULT, false, Amount::LOOK);
+  took = (w.bench.Clock() - start) / 60.0;
+  sheet = SheetOf(p.Now(), numbers);
+  Say(!p.Now().result.Better() && sheet.numbers.front().name == "67164" && sheet.numbers.front().after.empty() && sheet.text == "67287" && took < minutes[0] * 1.35 && took > minutes[0] * 0.6,
+      "... it says how far its greys are, in " + std::to_string(took) + " of " + std::to_string(minutes[0]) + " minutes");
+  // with a matrix for that display, it is a meter like any other
+  p.Then(Press::BACK, 0, Step::AMOUNT);
+  p.Then(Press::BACK, 0, Step::MODE);
+  p.Then(Press::BACK, 0, Step::SIGNAL);
+  p.Then(Press::BACK, 0, Step::KIND);
+  p.Do(Press::FILE, 0, "mine.ccmx");
+  Say(p.Until(Step::SIGNAL) && w.corrected == "what is in it" && !p.Now().Own() && p.To(Step::AMOUNT) && p.Now().amount == Amount::ALL && offers(p.Now(), Press::PICK, 2),
+      "with a correction for it, all of the display is measured");
+  p.To(Step::RESULT, false, Amount::ALL);
+  sheet = SheetOf(p.Now(), numbers);
+  Say(p.Now().result.cube && sheet.numbers.front().name == "67163" && sheet.text.empty(), "... and its colours are corrected too");
+  Say(p.Then(Press::KEEP, 0, Step::KEPT) && !w.wanted.ownWhite && w.keptKind == "mine.ccmx", "... and kept");
+  p.Do(Press::CLOSE);
+  p.Until(Step::CLOSED);
+  Over(w, "a Spyder3", 2);
+}
+
 void AtRandom(int many)
 {
   int bad = 0;
@@ -887,6 +978,7 @@ void AtRandom(int many)
     std::mt19937 random(static_cast<uint32_t>(seed));
     const auto dice = [&random](int of) { return static_cast<int>(random() % static_cast<unsigned int>(of)); };
     World w(Bad(), static_cast<uint32_t>(seed));
+    w.alike = seed % 4 == 1;
     w.must = dice(3) == 0;
     w.codes = dice(3) != 0;
     w.film = dice(2) == 0;
@@ -992,6 +1084,7 @@ void Offered(int many)
     std::mt19937 random(static_cast<uint32_t>(seed) + 1000);
     const auto dice = [&random](int of) { return static_cast<int>(random() % static_cast<unsigned int>(of)); };
     World w(Bad(), static_cast<uint32_t>(seed));
+    w.alike = seed % 4 == 1;
     w.must = dice(4) == 0;
     w.codes = dice(4) != 0;
     w.film = dice(3) == 0;
@@ -1114,7 +1207,7 @@ void Offered(int many)
   Say(marks && counted == 20, "its numbers have the mark of the language before their decimals (" + std::to_string(counted) + " of them looked at)");
   bool scares = false;
   for (const unsigned int id : used)
-    if (id >= 67040 && id < 67200)
+    if ((id >= 67040 && id < 67200) || (id >= 67281 && id < 67289))
       for (const char* bad : {"not compatible", "incompatible", "will not work", "does not work", "error", "failed", "Error", "Warning", "damage"})
         if (g_words[id].find(bad) != std::string::npos)
         {
@@ -1205,7 +1298,25 @@ void Sheets()
   s.step = Step::WELCOME;
   put("none", s);
   s.plugged = {"Spyder5"};
-  room("spyder", SheetOf(s, words)); // (the one that says more)
+  room("spyder", SheetOf(s, words)); // (the ones that say more)
+  s.plugged = {"Spyder3"};
+  room("spyder3", SheetOf(s, words));
+  {
+    State own;
+    own.alike = true;
+    own.files = {"LG C5.ccmx"};
+    own.minutes = {5.0, 14.0, 0.0};
+    own.trouble = "file";
+    own.result.greysBefore.mean = 10.1, own.result.greysAfter.mean = 0.3;
+    own.result.white = 129.0, own.facts.white = 142.5, own.facts.gamma = 2.21, own.facts.black[1] = 0.02;
+    for (const Step step : {Step::KIND, Step::AMOUNT, Step::RESULT, Step::TROUBLE})
+      for (const bool better : {false, true})
+      {
+        own.step = step;
+        own.result.greys = better;
+        room("spyder3", SheetOf(own, words, g_mark));
+      }
+  }
   s.plugged = {"i1Display, ColorChecker Display, ColorMunki Display"};
   s.undo[0] = {true, "12/22/2026"};
   put("offer", s);
@@ -1277,6 +1388,7 @@ int main(int argc, char** argv)
     Pauses();
     Closed();
     Files();
+    Alike();
   }
   std::printf("%s: %d failed of %d checks\n", g_failed ? "FAILED" : "PASSED", g_failed, g_checks);
   return g_failed ? 1 : 0;

@@ -172,6 +172,25 @@ void Written()
   k.facts.black = {0.001, 0.002, 0.001};
   k.white = 5200.0;
   v = SettingsOf(k);
+  {
+    // what is written of a result: the colours of a display are those of its HDR, if it has any
+    Result result;
+    result.greys = true;
+    result.white = 612.0;
+    result.facts = k.facts;
+    Wanted wanted;
+    const auto colours = [&](bool hasHdr) { return Has(SettingsOf(KeepingOf(result, wanted, true, hasHdr)), "videoscreen.hadesdisplaycolours"); };
+    const bool sdr = colours(true) == "(not there)" && colours(false).starts_with("0.6800 ");
+    wanted.transfer = Transfer::PQ;
+    const bool hdr = colours(true).starts_with("0.6800 ");
+    const Values all = SettingsOf(KeepingOf(result, wanted, true, true));
+    Say(sdr && hdr && Has(all, "videoscreen.hadesdvhdr10peak") == "610" && Has(all, "videoscreen.hadeshdr10adapt") == "1", "of a result: its light, and its colours where they are to be written down");
+    wanted.ownWhite = true;
+    const bool none = colours(true) == "(not there)" && colours(false) == "(not there)";
+    wanted.transfer = Transfer::BT1886;
+    Say(none && colours(false) == "(not there)" && Has(SettingsOf(KeepingOf(result, wanted, true, true)), "videoscreen.hadesdvsdrwhite") == "612",
+        "the colours that a Spyder3 sees are never written down as those of the display, and its light is");
+  }
   Say(Has(v, "videoscreen.hadesdvhdr10black") == "0.0000" && Has(v, "videoscreen.hadesdvhdr10peak") == "4000",
       "a black that is not seen over the noise is none, and nothing goes out of what its setting takes");
   for (const bool hdr : {false, true})

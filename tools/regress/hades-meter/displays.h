@@ -54,6 +54,11 @@ struct Meter
   Mat wrong{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}; // how its eyes are from those of the standard observer
   double bright = 0.6; // seconds that it takes for what is bright,
   double dark = 5.0; // and at most
+  Vec white{1, 1, 1}; // of the light of a white pixel, what it sees of each of the three, in the place of `wrong`
+  // it counts the edges of a sensor of light (a Spyder): how many in a second for each cd/m2 (0: it does not), and how
+  // many more in the dark than its matrix knows of
+  double hertz = 0.0;
+  double idle = 0.0;
 };
 
 class Bench : public IBench
@@ -166,7 +171,13 @@ public:
     if (moveAt && reads >= moveAt)
       moved = true;
     const double y = Now()[1];
-    const double seconds = std::clamp(m_m.bright * std::pow(50.0 / std::max(y, 1e-6), 0.4), m_m.bright, m_m.dark);
+    double seconds = std::clamp(m_m.bright * std::pow(50.0 / std::max(y, 1e-6), 0.4), m_m.bright, m_m.dark);
+    if (m_m.hertz > 0.0)
+    {
+      // (two seconds; where it has seen few edges, up to a hundred; where it has seen none to speak of, 16.8 more)
+      const double edges = 2.0 * (m_m.hertz * y + COUNTS_DARK);
+      seconds = 2.0 + (edges <= 6.0 ? 16.8 : edges < 100.0 ? 2.0 * (100.0 / edges - 0.8) : 0.0);
+    }
     // (it sees the light of all that time)
     Vec sum{};
     constexpr int parts = 12;
@@ -178,8 +189,17 @@ public:
     std::normal_distribution<double> normal;
     const double both = normal(m_random) * m_m.share;
     Vec xyz = m_m.wrong * sum;
+    if (m_d.whitePixel > 0.0 && m_m.white != Vec{1, 1, 1})
+    {
+      const Vec white = White() * (sum[1] / std::max(Truth(Over(m_patch))[1], 1e-9)), as = m_m.wrong * white;
+      for (size_t c = 0; c < 3; ++c)
+        xyz[c] += white[c] * m_m.white[c] - as[c];
+    }
     for (double& one : xyz)
-      one = one * (1.0 + both + 0.3 * m_m.share * normal(m_random)) + m_m.floor * normal(m_random);
+      one = one * (1.0 + both + 0.3 * m_m.share * normal(m_random)) + (m_m.hertz > 0.0 ? 0.0 : m_m.floor * normal(m_random));
+    if (m_m.hertz > 0.0)
+      for (double& one : xyz)
+        one = Counted(one, seconds);
     if (stuck)
       xyz = {42.0, 44.0, 48.0};
     if (notANumber && reads == notANumber)
@@ -223,6 +243,36 @@ public:
   void Luck(unsigned seed) { m_luck.seed(seed); }
 
 private:
+  static constexpr double COUNTS_DARK = 0.1; // edges in a second that it has in the dark, which its matrix knows of
+
+  // of what is on the screen, the light that is of the white pixel
+  Vec White() const
+  {
+    Bench none(*this);
+    none.m_d.whitePixel = 0.0;
+    const Vec in = Over(m_patch), all = Truth(in), others = none.Truth(in) * (1.0 - m_d.whitePixel);
+    return {std::max(all[0] - others[0], 0.0), std::max(all[1] - others[1], 0.0), std::max(all[2] - others[2], 0.0)};
+  }
+
+  // the edges from the first to the last of each of its two counts, and the time that there is between them
+  double Counted(double light, double seconds)
+  {
+    std::normal_distribution<double> normal;
+    const double rate = light * m_m.hertz + COUNTS_DARK + m_m.idle;
+    double sum = 0.0, time = 0.0;
+    for (const double part : {2.0, seconds - 2.0})
+      if (part > 0.0 && rate > 0.0)
+      {
+        const double first = std::uniform_real_distribution<double>()(m_random) / rate;
+        if (first < part && static_cast<int>((part - first) * rate) > 0)
+        {
+          sum += rate * part * (1.0 + 0.002 * normal(m_random));
+          time += part;
+        }
+      }
+    return std::max(((time > 0.0 ? sum / time : 0.0) - COUNTS_DARK) / m_m.hertz, 0.0);
+  }
+
   double Bent(double v, size_t c) const
   {
     const double e = std::pow(std::clamp(v, 0.0, 1.0), 1.0 / 2.2);
