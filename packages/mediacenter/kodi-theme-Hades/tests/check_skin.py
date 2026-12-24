@@ -162,7 +162,7 @@ def check_playback(skin):
     for number, command, guard in (
             (70049, "ActivateWindow(playerprocessinfo)", None),
             (70056, "PlayerControl(HadesDVOutput)", "!String.IsEmpty(Player.Process(videodvoutputchoice))"),
-            (70057, "PlayerControl(HadesScopes)", "System.GetBool(videoplayer.hadesscopes)")):
+            (70057, "PlayerControl(HadesScopes)", None)):
         node = widget(osd, number)
         check(actions(node) == [(None, "Dialog.Close(VideoOSD)"), (None, command)] and
               node.findtext("visible") == guard, command)
