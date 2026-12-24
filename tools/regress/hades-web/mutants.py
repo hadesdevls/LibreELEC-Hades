@@ -320,6 +320,7 @@ MUTANTS = {
     'text-unknown': ('page', 'act.js', "t('no.level')", "t('no.such')", '^FAIL: texts: (the page asks for no.such|nobody asks for no.level)'),
     'from-text': ('page', 'dom.js', 'node.textContent = value;', 'node.innerHTML = value;', '^FAIL: policy: innerHTML in dom.js'),
     'ahead': ('page', 'index.html', '<link rel="modulepreload" href="/act.js">\n', '', '^FAIL: files: asked for at once'),
+    'not-taken': ('page', 'homes.js', 'list as listed, some}', 'some}', '^FAIL: files: homes.js calls listed'),
     'inline': ('page', 'index.html', '<body>', '<body onload="begin()">', '^FAIL: policy: something inline'),
     'elsewhere': ('page', 'link.js', "post('/k'", "post('https://example.org/k'", '^FAIL: elsewhere: '),
     'one-side': ('page', 'page.css', '.corner{position:fixed;top:calc(var(--top) + 12px);inset-inline-end:', '.corner{position:fixed;top:0;right:',

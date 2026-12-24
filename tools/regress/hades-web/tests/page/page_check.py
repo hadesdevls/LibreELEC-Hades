@@ -86,6 +86,10 @@ always, ahead = ['page.js'], re.findall(r'<link rel="modulepreload" href="/([^"]
 for name in always:
     always += [f for f in re.findall(r"^\s*import\b[^;(]*?'\./([^']+)'", scripts.get(name, ''), re.M) if f not in always]
 check(sorted(ahead) == sorted(always), 'files: asked for at once, and what is always needed: %s' % sorted(set(ahead) ^ set(always)))
+OF_THE_BROWSER = set('''if for while switch catch return import super function constructor
+    AbortController ArrayBuffer Blob DataView Error Event IntersectionObserver Map Promise ResizeObserver Set String TextDecoder TextEncoder
+    URL Uint8Array WeakMap addEventListener atob btoa clearInterval clearTimeout createImageBitmap fetch matchMedia open queueMicrotask
+    removeEventListener scrollTo setInterval setTimeout'''.split())
 for name, text in scripts.items():
     bare = re.sub(r'(?m)^\s*//.*$', '', text)
     for bad in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function', 'srcdoc', "'style'", '"style"',
@@ -97,6 +101,12 @@ for name, text in scripts.items():
         file = file[0] or file[1]
         check(file.startswith('./') and (file[2:] in files or file[2:] == 'noble.js'), 'files: %s asks for %s' % (name, file))
     check('\r' not in text and all(len(line) <= 150 for line in text.split('\n')), 'files: the lines of %s' % name)
+    # what is called is of the browser or has been taken from the file that has it: a browser says so only when it gets there
+    words = re.sub(r"'(?:\\.|[^'\\\n])*'|/(?![*/ ])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*(?=[,.;)])", '0', re.sub(r'/\*.*?\*/', '', bare, flags=re.S))
+    for called in sorted(set(re.findall(r'(?<![\w$.:`])([A-Za-z_$][\w$]*)\(', words)) - OF_THE_BROWSER):
+        one = re.escape(called)
+        check(re.search(r'(?<![\w$.])%s(?![\w$(])|\bfunction\*? %s\(|(?<![\w$.])%s\((?:[^()]|\([^()]*\))*\) \{' % (one, one, one), words),
+              'files: %s calls %s, and has not taken it from anywhere' % (name, called))
 for name in ('index.html', 'page.css', 'mark.svg'):
     for address in re.findall(r"(?:https?:)?//[^'\"\s)]+", re.sub(r'<!--.*?-->|/\*.*?\*/', '', read(name), flags=re.S)):
         check(address == 'http://www.w3.org/2000/svg', 'elsewhere: %s in %s' % (address, name))
