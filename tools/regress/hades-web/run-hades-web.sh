@@ -30,6 +30,8 @@
 #             picture and names: good ones, ones cut short, ones changed at random (tests/readers_test.cpp)
 #   subtitles the same for subtitles, with Kodi's own readers, that run on the thread of the player: none of them may
 #             end it or keep it waiting (tests/subtitles_test.cpp)
+#   impostor  what Hades asks of a projector, against something else at its address that says whatever it likes: changed,
+#             cut, late, without an end (tests/impostor_test.cpp)
 #   porter    the program that answers the browsers (packages/mediacenter/hades-web) in a network of its own, between
 #             Kodi's service and phones: who is answered, what is served, packed or not, the limits (tests/porter_test.py);
 #             with the sanitizers, and as the product, with its filter
@@ -77,7 +79,7 @@ prepare() {
     xbmc/utils/{Variant,JSONVariantParser,JSONVariantWriter}.{cpp,h} xbmc/interfaces/json-rpc xbmc/interfaces/IAnnouncer.h \
     xbmc/network/{TCPServer,WebServer}.{cpp,h} xbmc/network/{websocket,httprequesthandler} \
     xbmc/utils/{HttpParser,HttpResponse,HttpRangeUtils,Base64,Digest}.{cpp,h} xbmc/utils/{LogPrivacy,LogAddress,EndianSwap}.h \
-    $(git -C "$REGRESS_KODI_GIT" ls-tree --name-only "$REGRESS_KODI_REF" xbmc/network/ | grep '/WebOrigin\.') \
+    $(git -C "$REGRESS_KODI_GIT" ls-tree --name-only "$REGRESS_KODI_REF" xbmc/network/ | grep '/WebOrigin\.\|/Projector') \
     tools/dvbridge/dvbridge_lut.{c,h} xbmc/windowing/gbm/DisplayLutMatrix.h xbmc/settings/HadesProfiles{,File}.h \
     xbmc/cores/AudioEngine/Utils/{AEPeqDesign.cpp,AEPeqImport.cpp,AEPeqImport.h} \
     $SUBTITLES xbmc/cores/VideoPlayer/Interface/TimingConstants.h xbmc/utils/Map.h \
@@ -96,7 +98,7 @@ build() {
            -fsanitize=address,undefined -fno-sanitize-recover=undefined"
   local alone= more=
   # (these are not of the channel: they need nothing of it)
-  [[ "$*" = trial_test || "$*" = numbers_test || "$*" = json_test ]] && alone=1
+  [[ "$*" = trial_test || "$*" = numbers_test || "$*" = json_test || "$*" = impostor_test ]] && alone=1
   # (Kodi's own: their warnings are not ours to read)
   case "$*" in wire_test) build_remote "$T" "$O" "$F"; return ;; remote_test | readers_test | subtitles_test) "build_${1%_test}" "$T" "$O" "$F"; return ;; esac
   if [ "$*" = json_test ]; then
@@ -104,6 +106,11 @@ build() {
     # shellcheck disable=SC2086
     printf '%s\n' Variant JSONVariantParser JSONVariantWriter |
       xargs -P "$RG_JOBS" -I{} g++ $F -w -c "$T/xbmc/utils/{}.cpp" -o "$O/{}.o" || return 1
+  fi
+  if [ "$*" = impostor_test ]; then
+    more="$O/ProjectorLink.o $O/ProjectorPanel.o"
+    # shellcheck disable=SC2086
+    printf '%s\n' ProjectorLink ProjectorPanel | xargs -P "$RG_JOBS" -I{} g++ $F -c "$T/xbmc/network/{}.cpp" -o "$O/{}.o" || return 1
   fi
   [ "$*" = trial_test ] && { $RG_PY "$HERE/tests/trial_gen.py" "$T" "$O/trial_test.cpp" || return 1; }
   [ "$*" = sound_test ] && { build_sound "$T" "$O"; return; }
@@ -213,6 +220,7 @@ one() {
     json) "$2/json_test" $((ROUNDS / 5)) 1 "$3"/xbmc/interfaces/json-rpc/schema/*.json ;;
     trial | numbers | sound) "$2/$1_test" ;;
     readers) "$2/readers_test" $((ROUNDS / 20)) ;;
+    impostor) unshare -rn sh -c 'ip link set lo up; exec "$@"' - "$2/impostor_test" $((ROUNDS / 1000)) ;;
     subtitles) "$2/subtitles_test" $((ROUNDS / 50)) ;;
     remote) unshare -rn python3 -B "$HERE/tests/remote_test.py" "$2/remote_test" ;;
     wire) unshare -rn python3 -B "$HERE/tests/wire_test.py" "$2/remote_test" $((ROUNDS / 20)) ;;
@@ -522,6 +530,7 @@ stage_numbers() { check numbers; }
 stage_sound() { check sound; }
 stage_fuzz() { check fuzz; }
 stage_readers() { check readers; }
+stage_impostor() { check impostor; }
 stage_subtitles() {
   local ver sha tb
   ver=$(rg_pkgvar packages/devel/pcre2 PKG_VERSION)
@@ -547,4 +556,4 @@ stage_wire() {
   check wire
 }
 
-rg_main "core json trial numbers sound channel fuzz remote wire readers subtitles porter confine rescue page units" "$@"
+rg_main "core json trial numbers sound channel fuzz remote wire readers subtitles impostor porter confine rescue page units" "$@"
