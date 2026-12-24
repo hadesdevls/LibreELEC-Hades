@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:38:01 +0000
+Subject: [PATCH] [Hades][GBM] Say the bits that SDR goes out at on Intel and
+ AMD
+
+The player information said "up to 12 bits; the driver chooses" there:
+"max bpc" is only a limit, and the answer that i915 and amdgpu give to a
+TEST_ONLY question (DVBRIDGE_LINK_FORMAT) is for HDR alone.
+
+What the driver chose is in the state of the CRTC, and both display codes
+say it in debugfs, for SDR too: amdgpu_current_bpc and i915_current_bpc,
+which xe has as well. LinkBpc.h reads that file. The kernel takes the
+lock of the CRTC for the answer, and amdgpu that of the mode
+configuration, held while an EDID is read, so it is read on a thread of
+the job manager, never on the one that draws.
+
+It is asked once for each output, and with every beat while the page is
+open. The output is the display, its mode, the limit, whether HDR is
+signalled, the color properties and the transport: the depth of one is
+never given for another, and a reading that a change overtook is thrown
+away. The playback summary has it too.
+
+Where the file cannot be read, the page says the limit, as before. HDR
+keeps the answer that also names the format, and native Dolby Vision its
+own row.
+---
+ addons/skin.estuary/xml/Variables.xml         |   2 +-
+ xbmc/windowing/gbm/CMakeLists.txt             |   1 +
+ xbmc/windowing/gbm/LinkBpc.h                  | 152 ++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  66 +++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   9 ++
+ 5 files changed, 224 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/LinkBpc.h
+
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index d32772e6e03eab67292a92b2f42e99a7c25463d4..bf05fd48bfbc9f468e2a7e2e804503fbba51fbe2 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -965,7 +965,7 @@
+ 		<value condition="!String.IsEmpty(Window(Home).Property(hades.out.fbformat))">$INFO[Window(Home).Property(hades.out.fbformat)]</value>
+ 		<value>$ADDON[skin.estuary 51853]</value>
+ 	</variable>
+-	<!-- (the bits per colour of the link are reported by no driver: "fixed", exactly that many;
++	<!-- (the bits per colour of the link: "reported", as the driver says; "fixed", exactly that many;
+ 	     "upto", at most that many, the driver chooses; "driver", the driver chooses. Hades: "link",
+ 	     exactly that many in that format, as i915 and amdgpu said of HDR output, and at 8 bits why) -->
+ 	<variable name="HadesOutDepthVar">
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index 7dd9374837a709ca794190f5c96af16fe2983118..2b73157b17749fd35e1e1b83f4d5510463065ec1 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -35,6 +35,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+                       StereoRowInterleave.h
+                       WholeBuffer.h
+                       DeepColourLock.h
++                      LinkBpc.h
+                       AviUnderscan.h
+                       Hdr10Menus.h
+                       EdidReturn.h
+diff --git a/xbmc/windowing/gbm/LinkBpc.h b/xbmc/windowing/gbm/LinkBpc.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..274b052cf5afd12e3b8c1925717159cfc93c8fa9
+--- /dev/null
++++ b/xbmc/windowing/gbm/LinkBpc.h
+@@ -0,0 +1,152 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cerrno>
++#include <charconv>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include <fcntl.h>
++#include <unistd.h>
++
++/*!
++ * \brief Hades: the bits per color component that amdgpu, i915 and xe send now, for the player
++ *        information
++ *
++ * "max bpc" of the connector is only a limit: the driver takes the most that the display, the mode
++ * and the link carry up to it. What it took is in the state of the CRTC, and both display codes say
++ * it in debugfs, for SDR as for HDR, also for a mode that another program left:
++ * crtc-<index>/amdgpu_current_bpc (stream->timing.display_color_depth) and
++ * crtc-<index>/i915_current_bpc (pipe_bpp / 3; xe uses the display code of i915). It is the state
++ * that the last commit left, not the answer to a TEST_ONLY question (DVBRIDGE_LINK_FORMAT, which
++ * i915 and amdgpu give for HDR alone, with its format).
++ *
++ * With the kernel locked down, debugfs opens only files that nobody can write
++ * (debugfs_locked_down()): that of i915 is one, and that of amdgpu with linux-9904 of Hades. Where
++ * it cannot be read, nothing is known, and the page says the limit, as before.
++ *
++ * The kernel takes the lock of the CRTC for the answer, and amdgpu that of the mode configuration
++ * too, which is held while the EDID of a display is read: so it is never read on the thread that
++ * draws (CReader).
++ */
++namespace KODI::WINDOWING::GBM::LINK_BPC
++{
++//! The file of the CRTC of that index on that DRM device; empty for a driver that has none
++inline std::string FileOf(std::string_view driver,
++                          unsigned int minor,
++                          unsigned int crtc,
++                          const std::string& root = "/sys/kernel/debug")
++{
++  const char* const name = driver == "amdgpu"                      ? "amdgpu_current_bpc"
++                           : driver == "i915" || driver == "xe" ? "i915_current_bpc"
++                                                                 : nullptr;
++  if (!name)
++    return {};
++  return root + "/dri/" + std::to_string(minor) + "/crtc-" + std::to_string(crtc) + "/" + name;
++}
++
++//! "Current: 8" and the end of its line: the depth; 0 for anything else, and for a number that is
++//! none of the depths of a link (6, 8, 10, 12, 16: a CRTC that is off says 0)
++inline unsigned int Parse(std::string_view text)
++{
++  constexpr std::string_view LABEL{"Current: "};
++  if (text.substr(0, LABEL.size()) != LABEL)
++    return 0;
++  text.remove_prefix(LABEL.size());
++  unsigned int bpc = 0;
++  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), bpc);
++  if (error != std::errc{} || (end != text.data() + text.size() && *end != '\n'))
++    return 0;
++  return bpc == 6 || bpc == 8 || bpc == 10 || bpc == 12 || bpc == 16 ? bpc : 0;
++}
++
++//! What the file says now; 0 where it cannot be read
++inline unsigned int Read(const std::string& file)
++{
++  const int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
++  if (fd < 0)
++    return 0;
++  char text[64];
++  ssize_t length;
++  do
++    length = ::read(fd, text, sizeof(text));
++  while (length < 0 && errno == EINTR);
++  ::close(fd);
++  return length > 0 ? Parse({text, static_cast<size_t>(length)}) : 0;
++}
++
++/*!
++ * \brief The depth of the output in use, read on another thread
++ *
++ * What was read of an output is never given for another one: a change of mode, of depth or of the
++ * HDR signalling is another output, and a reading that such a change overtook is thrown away.
++ */
++class CReader
++{
++public:
++  //! \param run runs a task on another thread, some time later (the job manager)
++  explicit CReader(std::function<void(std::function<void()>)> run) : m_run(std::move(run)) {}
++
++  /*!
++   * \brief The depth of this output, as far as it is known; one thread asks
++   * \param output everything that the depth depends on, in one string
++   * \param file see FileOf(); empty: not known, and nothing is read
++   * \param again read it again although it is known (the page is open)
++   * \return 0: not known, or not yet
++   */
++  unsigned int Of(const std::string& output, const std::string& file, bool again)
++  {
++    std::unique_lock lock(m_state->lock);
++    if (output != m_output)
++    {
++      m_output = output;
++      m_state->change++;
++      m_state->read = false;
++      m_state->bpc = 0;
++    }
++    const unsigned int bpc = m_state->bpc;
++    if (file.empty() || m_state->reading || (m_state->read && !again))
++      return bpc;
++    m_state->reading = true;
++    const unsigned int change = m_state->change;
++    lock.unlock();
++    // (the state is shared: the task may end after the one who asked is gone)
++    m_run(
++        [state = m_state, file, change]
++        {
++          const unsigned int said = Read(file);
++          std::unique_lock stateLock(state->lock);
++          state->reading = false;
++          if (change != state->change)
++            return;
++          state->read = true;
++          state->bpc = said;
++        });
++    return bpc;
++  }
++
++private:
++  struct State
++  {
++    std::mutex lock;
++    unsigned int change = 0; //!< counts the outputs: a reading belongs to one of them
++    bool reading = false;
++    bool read = false;
++    unsigned int bpc = 0;
++  };
++  std::function<void(std::function<void()>)> m_run;
++  std::shared_ptr<State> m_state = std::make_shared<State>();
++  std::string m_output;
++};
++} // namespace KODI::WINDOWING::GBM::LINK_BPC
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index e269138303c1b9b6f3f668d07025c61d893f88b3..a353c016ac8190aceb3892ab9be334d033661312 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -15,6 +15,7 @@
+ #include "GPUSensors.h"
+ #include "HDR10Tunnel.h"
+ #include "LangInfo.h"
++#include "LinkBpc.h"
+ #include "LinkDither.h"
+ #include "OptionalsReg.h"
+ #include "OutputCheckVerdict.h"
+@@ -60,6 +61,7 @@
+ #include "guilib/GUIWindow.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
++#include "jobs/JobManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "messaging/helpers/DialogHelper.h"
+ #include "network/ProjectorControl.h"
+@@ -13928,6 +13930,9 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+   }
+   // Hades: ... and what the display declares, for every skin (hades.tv.*)
+   PublishDisplayDeclares();
++  // Hades: ... and the depth of the output is asked as soon as it is another one, so that it is
++  // known when the page opens and when the playback summary is worked out
++  OutputBpcSaid(false);
+ 
+   // Every key is always set, empty when it does not apply, so that stale values are cleared.
+   // (Hades: HDR over the tunnel is the HDR10 or HLG it carries, not Dolby Vision)
+@@ -17168,6 +17173,52 @@ void CWinSystemGbmGLESContext::PublishDisplayDeclares()
+   m_declaresPublishedDisplay = std::move(display);
+ }
+ 
++unsigned int CWinSystemGbmGLESContext::OutputBpcSaid(bool again)
++{
++  namespace LB = KODI::WINDOWING::GBM::LINK_BPC;
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  const CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
++  const CDRMCrtc* crtc = drm ? drm->GetCrtc() : nullptr;
++  const drmModeModeInfo* mode = drm ? drm->GetSelectedMode() : nullptr;
++  // (a mode that waits for its commit: the output still has the depth of the one before)
++  if (!connector || !crtc || !mode || !drm->SelectedModeOnOutput())
++    return 0;
++  const std::string driver = drm->DriverName();
++  struct stat node = {};
++  std::string file;
++  if (fstat(drm->GetFileDescriptor(), &node) == 0 && S_ISCHR(node.st_mode))
++    file = LB::FileOf(driver, minor(node.st_rdev), crtc->GetOffset());
++  // (nvidia-drm says it in a property of its own, NV_OUTPUT_BPC)
++  if (file.empty())
++    return 0;
++#ifdef HAVE_DVBRIDGE
++  const bool transport = m_outputHandover.HoldsOutput();
++#else
++  const bool transport = false;
++#endif
++  // Everything the drivers look at for the depth: the display (which another EDID makes another
++  // one), the mode, the limit, whether HDR is signalled, the colour format and the tunnel
++  const auto value = [connector](const char* name)
++  { return connector->GetPropertyValue(name).value_or(0); };
++  const std::string output = StringUtils::Format(
++      "{}/{}/{}: {} {} {}x{} {}x{} {:x}, {} {} {} {} {}", *connector->GetConnectorId(),
++      crtc->GetCrtcId(), m_displayDeclaresGen.load(std::memory_order_acquire), driver, mode->clock,
++      mode->hdisplay, mode->vdisplay, mode->htotal, mode->vtotal, mode->flags, value("max bpc"),
++      value("HDR_OUTPUT_METADATA") != 0, value("Colorspace"), value("color format"), transport);
++  if (!m_linkBpcReader)
++    m_linkBpcReader = std::make_unique<LB::CReader>(
++        [](std::function<void()> task)
++        { CServiceBroker::GetJobManager()->Submit([task = std::move(task)]() { task(); }); });
++  const unsigned int bpc = m_linkBpcReader->Of(output, file, again);
++  if (bpc && bpc != m_linkBpcSaid)
++  {
++    m_linkBpcSaid = bpc;
++    CLog::Log(LOGINFO, "Output: {} bits per component in {}x{} at a clock of {} kHz, as {} says ({})",
++              bpc, mode->hdisplay, mode->vdisplay, mode->clock, driver, file);
++  }
++  return bpc;
++}
++
+ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<bool> visible)
+ {
+   auto* gui = CServiceBroker::GetGUI();
+@@ -17526,11 +17577,11 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<boo
+       if (const auto colorspace = value("Colorspace"))
+         info["hades.out.colorspace"] =
+             connector->GetPropertyEnumName("Colorspace", *colorspace).value_or("");
+-      // The bits per colour on the link are not reported by any of the drivers: what is known is
+-      // what they may choose from. "max bpc" is an upper limit on amdgpu, i915 and xe, which
+-      // choose the most that the display and the link take up to it. On nvidia-drm (Hades' own
+-      // property, nvidia-open-kernel-modules-9000) a value below 10 drives the output at exactly
+-      // 8 bpc, and 10 or more leaves it to NVKMS, at most nvidia-modeset's
++      // The bits per colour on the link. "max bpc" is an upper limit on amdgpu, i915 and xe, which
++      // choose the most that the display and the link take up to it, and say in debugfs what they
++      // chose (OutputBpcSaid()); where that cannot be read, the limit is what is known. On
++      // nvidia-drm (Hades' own property, nvidia-open-kernel-modules-9000) a value below 10 drives
++      // the output at exactly 8 bpc, and 10 or more leaves it to NVKMS, at most nvidia-modeset's
+       // max_output_color_depth (10 unless set; 8 on HDMI without hdmi_deepcolor).
+       const auto bpc = value("max bpc");
+       if (m_playerInfoDriver == "nvidia-drm")
+@@ -17555,6 +17606,11 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<boo
+         else
+           info["hades.out.depthkind"] = "driver";
+       }
++      else if (const unsigned int said = OutputBpcSaid(publishing.values))
++      {
++        info["hades.out.depthkind"] = "reported";
++        info["hades.out.depth"] = std::to_string(said);
++      }
+       else if (bpc)
+       {
+         info["hades.out.depthkind"] = "upto";
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 367ecd9daf12a635a3d819bf85c3b3fc09cd568e..1cbb0e4e6db3a9104c1fc22e3303091d4a63a1d9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -117,6 +117,10 @@ namespace GPUPOWER
+ {
+ class CGPUPowerProfile;
+ }
++namespace LINK_BPC
++{
++class CReader;
++}
+ 
+ class CWinSystemGbmGLESContext : public CWinSystemGbmEGLContext, public CRenderSystemGLES
+ {
+@@ -1078,6 +1082,11 @@ private:
+   //! dialog closes)
+   std::unique_ptr<GPUSENSORS::CSampler> m_gpuSensors;
+   std::string m_gpuSensorsHow; //!< where the values came from, as last written to the log
++  //! Hades: the bits per component that amdgpu, i915 or xe sends now, SDR too (LinkBpc.h): asked
++  //! with each publication of what goes out, read on another thread; 0: not known. Render thread.
++  unsigned int OutputBpcSaid(bool again);
++  std::unique_ptr<LINK_BPC::CReader> m_linkBpcReader;
++  unsigned int m_linkBpcSaid{0}; //!< as last written to the log
+   //! Hades: amdgpu's power profile while the Dolby Vision bridge draws, and its clock for the log
+   //! (GPUPOWER::CGPUPowerProfile: made with the window system, for the GPU that Kodi draws with)
+   std::unique_ptr<GPUPOWER::CGPUPowerProfile> m_gpuPower;
