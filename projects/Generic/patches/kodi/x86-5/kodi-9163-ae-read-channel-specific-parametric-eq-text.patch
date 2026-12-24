@@ -1,0 +1,568 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:28:26 +0000
+Subject: [PATCH] [AE] Read parametric EQ text for the selected speaker layout
+
+Keep the line numbers, disabled filters and preamp of each speaker so
+a user can check the whole profile before changing playback. Resolve
+channels by name and reject missing speakers, unsupported instructions
+and out-of-range values even at the end of the input.
+
+This step only reads a bounded subset of Equalizer APO text. It does
+not load files or change the audio path.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   1 +
+ xbmc/cores/AudioEngine/Utils/AEPeqText.h      | 294 ++++++++++++++++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
+ .../AudioEngine/Utils/test/TestAEPeqText.cpp  | 217 +++++++++++++
+ 4 files changed, 513 insertions(+)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqText.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAEPeqText.cpp
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index d4b573de58d3b082c89e8e5efcb7d61a8f6158ec..9a373b1fbcbeea815328a908fe7a598e6fdf9b5b 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -54,6 +54,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AELimiter.h
+             Utils/AEPackIEC61937.h
+             Utils/AEPcmChannels.h
++            Utils/AEPeqText.h
+             Utils/AERingBuffer.h
+             Utils/AEStreamData.h
+             Utils/AEStreamInfo.h
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqText.h b/xbmc/cores/AudioEngine/Utils/AEPeqText.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..072f0656ce21e4d79db16930ebe587239fbdaa8c
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqText.h
+@@ -0,0 +1,294 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEChannelData.h"
++
++#include <algorithm>
++#include <bitset>
++#include <charconv>
++#include <cmath>
++#include <cstddef>
++#include <span>
++#include <string_view>
++#include <system_error>
++#include <utility>
++#include <variant>
++#include <vector>
++
++namespace AE::PEQ
++{
++// Read the entire file, including any final unterminated line. A file reader must detect
++// overflow before handing the text to Read(). Never feed it a truncated prefix.
++constexpr size_t MAX_BYTES = 64 * 1024;
++constexpr size_t MAX_LINE_BYTES = 512;
++
++// The filter designer supplies its own bounds, including the number of slots per speaker.
++struct Limits
++{
++  size_t maxBands;
++  double minFrequency;
++  double minQ;
++  double maxQ;
++  double maxAbsGain;
++  double minPreamp;
++  double maxPreamp;
++};
++
++struct Band
++{
++  double frequency{};
++  double q{};
++  double db{};
++  bool on{};
++  size_t line{};
++  unsigned int number{}; // zero for an unnumbered filter
++};
++
++struct Channel
++{
++  AEChannel speaker;
++  double preDb{};
++  size_t preampLine{}; // zero for the default unity gain
++  std::vector<Band> effects;
++};
++
++struct Profile
++{
++  unsigned int sampleRate;
++  std::vector<Channel> channels;
++};
++
++enum class Code
++{
++  INVALID_SETUP,
++  TOO_LARGE,
++  LINE_TOO_LONG,
++  INVALID_TEXT,
++  EMPTY,
++  UNKNOWN_DIRECTIVE,
++  INVALID_CHANNEL,
++  MISSING_CHANNEL,
++  EMPTY_SECTION,
++  INVALID_PREAMP,
++  DUPLICATE_PREAMP,
++  INVALID_FILTER,
++  UNSUPPORTED_FILTER,
++  DUPLICATE_FILTER,
++  FREQUENCY,
++  GAIN,
++  QUALITY,
++  TOO_MANY_FILTERS
++};
++
++struct Failure
++{
++  Code code;
++  size_t line; // one-based, zero for an invalid configuration
++};
++
++using Result = std::variant<Failure, Profile>;
++
++namespace detail
++{
++inline std::string_view Next(std::string_view& text)
++{
++  text.remove_prefix(std::min(text.find_first_not_of(" \t"), text.size()));
++  const auto word = text.substr(0, text.find_first_of(" \t"));
++  text.remove_prefix(word.size());
++  return word;
++}
++
++// Decimal point only. A comma can be either a decimal or a thousands separator.
++inline bool Decimal(std::string_view word, double& value)
++{
++  const auto digits = word.substr(word.starts_with('+') || word.starts_with('-') ? 1 : 0);
++  if (digits.empty() || digits.front() < '0' || digits.front() > '9' || digits.back() == '.')
++    return false;
++  if (word.starts_with('+'))
++    word.remove_prefix(1);
++  const char* end = word.data() + word.size();
++  const auto parsed = std::from_chars(word.data(), end, value, std::chars_format::fixed);
++  return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(value);
++}
++
++inline AEChannel Speaker(std::string_view name)
++{
++  static constexpr std::pair<std::string_view, AEChannel> names[]{
++      {"L", AE_CH_FL},   {"R", AE_CH_FR},   {"C", AE_CH_FC},   {"SUB", AE_CH_LFE},
++      {"RL", AE_CH_BL},  {"RR", AE_CH_BR},  {"SL", AE_CH_SL},  {"SR", AE_CH_SR},
++      {"FL", AE_CH_FL},  {"FR", AE_CH_FR},  {"FC", AE_CH_FC},  {"LFE", AE_CH_LFE},
++      {"BL", AE_CH_BL},  {"BR", AE_CH_BR},  {"BC", AE_CH_BC}};
++  for (const auto& [label, speaker] : names)
++    if (label == name)
++      return speaker;
++  return AE_CH_NULL;
++}
++} // namespace detail
++
++//! Read a preview for this PCM layout. A successful read still needs filter preparation,
++//! including stability and peak checks, on the confirmed output before it can be applied.
++[[nodiscard]] inline Result Read(std::string_view text,
++                                 std::span<const AEChannel> layout,
++                                 unsigned int sampleRate,
++                                 const Limits& limits)
++{
++  using namespace detail;
++  if (text.size() > MAX_BYTES)
++  {
++    const auto lines = std::count(text.begin(), text.begin() + MAX_BYTES, '\n');
++    return Failure{Code::TOO_LARGE, 1 + static_cast<size_t>(lines)};
++  }
++  if (layout.empty() || !sampleRate || !limits.maxBands || !(limits.minFrequency > 0) ||
++      !(limits.minFrequency < sampleRate * 0.5) || !(limits.minQ > 0) ||
++      !(limits.maxQ >= limits.minQ) || !std::isfinite(limits.maxQ) ||
++      !(limits.maxAbsGain >= 0) || !std::isfinite(limits.maxAbsGain) ||
++      !(limits.minPreamp <= 0) || !std::isfinite(limits.minPreamp) ||
++      !(limits.maxPreamp >= 0) || !std::isfinite(limits.maxPreamp))
++    return Failure{Code::INVALID_SETUP, 0};
++
++  Profile profile{sampleRate, {}};
++  std::bitset<AE_CH_MAX> available;
++  for (AEChannel speaker : layout)
++  {
++    if (speaker < AE_CH_FL || speaker > AE_CH_BROC || available[speaker])
++      return Failure{Code::INVALID_SETUP, 0};
++    available.set(speaker);
++    profile.channels.push_back({speaker, 0, 0, {}});
++  }
++
++  auto selected = available;
++  size_t emptySection = 0;
++  size_t number = 0;
++  bool found = false;
++  if (text.starts_with("\xef\xbb\xbf"))
++    text.remove_prefix(3);
++  while (!text.empty())
++  {
++    ++number;
++    const auto newline = text.find('\n');
++    auto line = text.substr(0, newline);
++    text.remove_prefix(line.size() + (newline != text.npos));
++    if (newline != text.npos && line.ends_with('\r'))
++      line.remove_suffix(1);
++    if (line.size() > MAX_LINE_BYTES)
++      return Failure{Code::LINE_TOO_LONG, number};
++    if (std::any_of(line.begin(), line.end(),
++                    [](unsigned char c) { return (c < ' ' && c != '\t') || c == 127; }))
++      return Failure{Code::INVALID_TEXT, number};
++
++    const auto comment = line.find('#');
++    if (comment != line.npos && comment && line[comment - 1] != ' ' && line[comment - 1] != '\t')
++      return Failure{Code::INVALID_TEXT, number};
++    line = line.substr(0, comment);
++    if (line.find_first_not_of(" \t") == line.npos)
++      continue;
++
++    const auto colon = line.find(':');
++    if (colon == line.npos)
++      return Failure{Code::UNKNOWN_DIRECTIVE, number};
++    auto head = line.substr(0, colon);
++    auto args = line.substr(colon + 1);
++    const auto command = Next(head);
++    const auto id = Next(head);
++    if (command == "Channel" && id.empty())
++    {
++      if (emptySection)
++        return Failure{Code::EMPTY_SECTION, emptySection};
++      emptySection = number;
++      selected.reset();
++      auto name = Next(args);
++      if (name == "ALL" || name == "all")
++      {
++        if (!Next(args).empty())
++          return Failure{Code::INVALID_CHANNEL, number};
++        selected = available;
++        continue;
++      }
++      do
++      {
++        const auto speaker = Speaker(name);
++        if (speaker == AE_CH_NULL || selected[speaker])
++          return Failure{Code::INVALID_CHANNEL, number};
++        if (!available[speaker])
++          return Failure{Code::MISSING_CHANNEL, number};
++        selected.set(speaker);
++        name = Next(args);
++      } while (!name.empty());
++      continue;
++    }
++
++    emptySection = 0;
++    found = true;
++    if (command == "Preamp" && id.empty())
++    {
++      double db;
++      if (!Decimal(Next(args), db) || db < limits.minPreamp || db > limits.maxPreamp ||
++          Next(args) != "dB" || !Next(args).empty())
++        return Failure{Code::INVALID_PREAMP, number};
++      for (auto& channel : profile.channels)
++      {
++        if (!selected[channel.speaker])
++          continue;
++        if (channel.preampLine)
++          return Failure{Code::DUPLICATE_PREAMP, number};
++        channel.preDb = db;
++        channel.preampLine = number;
++      }
++      continue;
++    }
++
++    if (command != "Filter")
++      return Failure{Code::UNKNOWN_DIRECTIVE, number};
++    Band band;
++    band.line = number;
++    if (!id.empty())
++    {
++      const char* end = id.data() + id.size();
++      const auto parsed = std::from_chars(id.data(), end, band.number);
++      if (parsed.ec != std::errc{} || parsed.ptr != end || !band.number || !Next(head).empty())
++        return Failure{Code::INVALID_FILTER, number};
++    }
++    const auto enabled = Next(args);
++    if (enabled != "ON" && enabled != "OFF")
++      return Failure{Code::INVALID_FILTER, number};
++    band.on = enabled == "ON";
++    if (Next(args) != "PK")
++      return Failure{Code::UNSUPPORTED_FILTER, number};
++    if (Next(args) != "Fc" || !Decimal(Next(args), band.frequency) ||
++        band.frequency < limits.minFrequency || band.frequency >= sampleRate * 0.5 ||
++        Next(args) != "Hz")
++      return Failure{Code::FREQUENCY, number};
++    if (Next(args) != "Gain" || !Decimal(Next(args), band.db) ||
++        std::abs(band.db) > limits.maxAbsGain || Next(args) != "dB")
++      return Failure{Code::GAIN, number};
++    if (Next(args) != "Q" || !Decimal(Next(args), band.q) || band.q < limits.minQ ||
++        band.q > limits.maxQ || !Next(args).empty())
++      return Failure{Code::QUALITY, number};
++
++    for (auto& channel : profile.channels)
++    {
++      if (!selected[channel.speaker])
++        continue;
++      if (channel.effects.size() >= limits.maxBands)
++        return Failure{Code::TOO_MANY_FILTERS, number};
++      if (band.number && std::any_of(channel.effects.begin(), channel.effects.end(),
++                                     [&](const Band& b) { return b.number == band.number; }))
++        return Failure{Code::DUPLICATE_FILTER, number};
++      channel.effects.push_back(band);
++    }
++  }
++
++  if (emptySection)
++    return Failure{Code::EMPTY_SECTION, emptySection};
++  if (!found)
++    return Failure{Code::EMPTY, 1};
++  return profile;
++}
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index 0ceaaff667210ad814090d36598c64a1254fd402..70139155fe554abcb2e7bd752cf2f7cede151b47 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEChannelLayout.cpp
+             TestAEPackIEC61937.cpp
+             TestAEPcmChannels.cpp
++            TestAEPeqText.cpp
+             TestAESoftClamp.cpp
+             TestAEStreamParser.cpp
+             TestDTSFirstFrame.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqText.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqText.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd48e9aceca5655e63c69316992470af4b722db5
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqText.cpp
+@@ -0,0 +1,217 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEPeqText.h"
++
++#include <iterator>
++#include <limits>
++#include <string>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace AE::PEQ;
++
++// These are test limits. The reader must honor those of its caller.
++constexpr Limits LIMITS{6, 20, 0.1, 20, 18, -60, 0};
++constexpr AEChannel STEREO[]{AE_CH_FL, AE_CH_FR};
++constexpr auto LEFT_FILTER = "Channel: L\nFilter 1: ON PK Fc 100 Hz Gain -3 dB Q 1\n";
++
++void Reject(std::string_view text, Code code, size_t line)
++{
++  const auto read = Read(text, STEREO, 48000, LIMITS);
++  const auto* failure = std::get_if<Failure>(&read);
++  ASSERT_NE(nullptr, failure);
++  EXPECT_EQ(code, failure->code);
++  EXPECT_EQ(line, failure->line);
++}
++
++TEST(TestAEPeqText, KeepsSectionsInSpeakerOrderAndTheOriginalLineNumbers)
++{
++  constexpr AEChannel layout[]{AE_CH_BR, AE_CH_FR, AE_CH_FL, AE_CH_SR};
++  const auto read = Read("\xef\xbb\xbf# Two front speakers\r\n"
++                         "\tChannel: L\r\n"
++                         "Preamp: -10.25 dB   # left\r\n"
++                         "Filter 1: ON PK Fc 100.5 Hz Gain +2.75 dB Q 0.7\r\n"
++                         "Channel: FR\n"
++                         "Preamp: -12 dB\n"
++                         "Filter 1: OFF PK Fc 50 Hz Gain -2 dB Q 4\n"
++                         "Channel: L R\n"
++                         "Filter 2: ON PK Fc 100.5 Hz Gain -4 dB Q 2\n"
++                         "Channel: RR\n"
++                         "Filter:\tON\tPK\tFc  60 Hz Gain -1 dB Q 1",
++                         layout, 44100, LIMITS);
++  const auto* profile = std::get_if<Profile>(&read);
++  ASSERT_NE(nullptr, profile);
++  EXPECT_EQ(44100u, profile->sampleRate);
++  ASSERT_EQ(4u, profile->channels.size());
++  const auto& back = profile->channels[0];
++  EXPECT_EQ(AE_CH_BR, back.speaker);
++  ASSERT_EQ(1u, back.effects.size());
++  EXPECT_EQ(0u, back.effects[0].number);
++  EXPECT_EQ(11u, back.effects[0].line);
++  EXPECT_EQ(60, back.effects[0].frequency);
++  const auto& right = profile->channels[1];
++  EXPECT_EQ(AE_CH_FR, right.speaker);
++  EXPECT_EQ(-12, right.preDb);
++  EXPECT_EQ(6u, right.preampLine);
++  ASSERT_EQ(2u, right.effects.size());
++  EXPECT_FALSE(right.effects[0].on);
++  EXPECT_EQ(-2, right.effects[0].db);
++  EXPECT_EQ(7u, right.effects[0].line);
++  EXPECT_EQ(-4, right.effects[1].db);
++  const auto& left = profile->channels[2];
++  EXPECT_EQ(AE_CH_FL, left.speaker);
++  EXPECT_EQ(-10.25, left.preDb);
++  EXPECT_EQ(3u, left.preampLine);
++  ASSERT_EQ(2u, left.effects.size());
++  EXPECT_TRUE(left.effects[0].on);
++  EXPECT_EQ(100.5, left.effects[0].frequency);
++  EXPECT_EQ(2.75, left.effects[0].db);
++  EXPECT_EQ(0.7, left.effects[0].q);
++  EXPECT_EQ(1u, left.effects[0].number);
++  EXPECT_EQ(4u, left.effects[0].line);
++  EXPECT_EQ(2u, left.effects[1].number);
++  EXPECT_EQ(-4, left.effects[1].db);
++  const auto& side = profile->channels[3];
++  EXPECT_EQ(AE_CH_SR, side.speaker);
++  EXPECT_EQ(0, side.preDb);
++  EXPECT_EQ(0u, side.preampLine);
++  EXPECT_TRUE(side.effects.empty());
++}
++
++TEST(TestAEPeqText, AllSpeakersAndExplicitGroups)
++{
++  constexpr AEChannel layout[]{AE_CH_SL, AE_CH_FL, AE_CH_BR,  AE_CH_SR, AE_CH_BC,
++                               AE_CH_FR, AE_CH_BL, AE_CH_LFE, AE_CH_FC};
++  const auto read = Read("Filter 1: OFF PK Fc 20 Hz Gain +18 dB Q 0.1\n"
++                         "Channel: C SUB\nPreamp: -1 dB\n"
++                         "Channel: RL RR BC\nPreamp: -2 dB\n"
++                         "Channel: SL SR\nPreamp: -3 dB\n"
++                         "Channel: all\nFilter 2: ON PK Fc 23999.5 Hz Gain -18 dB Q 20",
++                         layout, 48000, LIMITS);
++  const auto* profile = std::get_if<Profile>(&read);
++  ASSERT_NE(nullptr, profile);
++  constexpr double preamps[]{-3, 0, -2, -3, -2, 0, -2, -1, -1};
++  ASSERT_EQ(std::size(preamps), profile->channels.size());
++  for (size_t i = 0; i < std::size(preamps); ++i)
++  {
++    const auto& channel = profile->channels[i];
++    EXPECT_EQ(layout[i], channel.speaker);
++    EXPECT_EQ(preamps[i], channel.preDb);
++    ASSERT_EQ(2u, channel.effects.size());
++    EXPECT_FALSE(channel.effects.front().on);
++    EXPECT_EQ(1u, channel.effects.front().line);
++    EXPECT_TRUE(channel.effects.back().on);
++    EXPECT_EQ(9u, channel.effects.back().line);
++  }
++}
++
++TEST(TestAEPeqText, RejectsAmbiguousOrUnsupportedInstructionsEvenAfterValidOnes)
++{
++  Reject("", Code::EMPTY, 1);
++  Reject("# Title\n \t\r\n", Code::EMPTY, 1);
++  const std::string first = LEFT_FILTER;
++  Reject(first + "Channel: 1", Code::INVALID_CHANNEL, 3);
++  Reject(first + "Channel: L FL", Code::INVALID_CHANNEL, 3);
++  Reject(first + "Channel: ALL R", Code::INVALID_CHANNEL, 3);
++  Reject(first + "Channel: R SR", Code::MISSING_CHANNEL, 3);
++  Reject(first + "Channel:", Code::INVALID_CHANNEL, 3);
++  Reject(first + "Channel: R\n# unfinished", Code::EMPTY_SECTION, 3);
++  Reject(first + "Channel: R\nChannel: L\nPreamp: -6 dB", Code::EMPTY_SECTION, 3);
++  Reject(first + "Include: others.txt", Code::UNKNOWN_DIRECTIVE, 3);
++  Reject(first + "[Preset]", Code::UNKNOWN_DIRECTIVE, 3);
++  Reject(first + "Filter 0: ON PK", Code::INVALID_FILTER, 3);
++  Reject(first + "Filter 1 2: ON PK", Code::INVALID_FILTER, 3);
++  Reject(first + "Filter 4294967296: ON PK", Code::INVALID_FILTER, 3);
++  Reject(first + "Filter 2: AUTO PK", Code::INVALID_FILTER, 3);
++  Reject(first + "Filter 2: OFF LP Fc 120 Hz", Code::UNSUPPORTED_FILTER, 3);
++  Reject(first + "Filter 2: ON PK Fc 100 Hz Gain 0 dB Q 1 BW 2", Code::QUALITY, 3);
++  Reject(first + "Filter 2: ON PK Fc 100 Hz Gain 0 dB BW 2", Code::QUALITY, 3);
++  Reject(first + "Channel: ALL\nFilter 01: OFF PK Fc 100 Hz Gain 0 dB Q 1",
++         Code::DUPLICATE_FILTER, 4);
++  Reject("Preamp: -1 dB\nChannel: R\nPreamp: -2 dB", Code::DUPLICATE_PREAMP, 3);
++  Reject("Preamp: 0 dB\nPreamp: 0 dB", Code::DUPLICATE_PREAMP, 2);
++  Reject("Preamp: -1 dB\n\t# ok\nPreamp", Code::UNKNOWN_DIRECTIVE, 3);
++  Reject("Preamp: -1 dB#extra", Code::INVALID_TEXT, 1);
++  Reject("Preamp: -1 dB\r", Code::INVALID_TEXT, 1);
++  Reject(first + "# " + '\0' + " text", Code::INVALID_TEXT, 3);
++  Reject(first + "\xef\xbb\xbfPreamp: -1 dB", Code::UNKNOWN_DIRECTIVE, 3);
++}
++
++TEST(TestAEPeqText, ChecksTheEntireValueAndItsUnits)
++{
++  for (const auto* word : {"", "+", "-", "++1", "+-1", "--1", "-1,5", "-1e1", "-1.0x", ".",
++                           "-0xA", "-nan", "inf", "1", "-60.01"})
++    Reject(std::string("Preamp: ") + word + " dB", Code::INVALID_PREAMP, 1);
++  Reject("Preamp: -4", Code::INVALID_PREAMP, 1);
++  Reject("Preamp: -4 dB extra", Code::INVALID_PREAMP, 1);
++  Reject("Filter: OFF PK Fc 19.99 Hz Gain 0 dB Q 1", Code::FREQUENCY, 1);
++  Reject("Filter: ON PK Fc 24000 Hz Gain 0 dB Q 1", Code::FREQUENCY, 1);
++  Reject("Filter: ON PK Fc 100 kHz Gain 0 dB Q 1", Code::FREQUENCY, 1);
++  Reject("Filter: ON PK Fc 1,000 Hz Gain 0 dB Q 1", Code::FREQUENCY, 1);
++  Reject("Filter: ON PK Fc 100 Hz Gain -18.01 dB Q 1", Code::GAIN, 1);
++  Reject("Filter: OFF PK Fc 100 Hz Gain 19 dB Q 1", Code::GAIN, 1);
++  Reject("Filter: OFF PK Fc 100 Hz Gain 0 dB Q 0", Code::QUALITY, 1);
++  Reject("Filter: ON PK Fc 100 Hz Gain 0 dB Q 20.01", Code::QUALITY, 1);
++  Reject("Filter: ON PK Fc 100 Hz Gain 0 dB Q 1.1.2", Code::QUALITY, 1);
++  Reject("Filter: ON PK Fc 100 Hz Gain 0 dB Q", Code::QUALITY, 1);
++}
++
++TEST(TestAEPeqText, RevalidatesTheActualOutputAndCallerLimits)
++{
++  constexpr AEChannel twice[]{AE_CH_FL, AE_CH_FL};
++  constexpr AEChannel raw[]{AE_CH_RAW};
++  constexpr AEChannel unknown[]{AE_CH_UNKNOWN1};
++  for (const auto& result : {Read(LEFT_FILTER, {}, 48000, LIMITS),
++                             Read(LEFT_FILTER, raw, 48000, LIMITS),
++                             Read(LEFT_FILTER, twice, 48000, LIMITS),
++                             Read(LEFT_FILTER, unknown, 48000, LIMITS),
++                             Read(LEFT_FILTER, STEREO, 0, LIMITS)})
++  {
++    const auto* fail = std::get_if<Failure>(&result);
++    ASSERT_NE(nullptr, fail);
++    EXPECT_EQ(Code::INVALID_SETUP, fail->code);
++    EXPECT_EQ(0u, fail->line);
++  }
++  constexpr auto edge = "Filter: ON PK Fc 22050 Hz Gain +18 dB Q 1";
++  EXPECT_TRUE(std::holds_alternative<Profile>(Read(edge, STEREO, 48000, LIMITS)));
++  EXPECT_TRUE(std::holds_alternative<Failure>(Read(edge, STEREO, 44100, LIMITS)));
++  auto limits = LIMITS;
++  limits.maxAbsGain = 17;
++  EXPECT_TRUE(std::holds_alternative<Failure>(Read(edge, STEREO, 48000, limits)));
++  limits.maxQ = std::numeric_limits<double>::infinity();
++  EXPECT_TRUE(std::holds_alternative<Failure>(Read(LEFT_FILTER, STEREO, 48000, limits)));
++}
++
++TEST(TestAEPeqText, NeverAcceptsATruncatedProfile)
++{
++  const std::string line = "Filter: OFF PK Fc 100 Hz Gain 1 dB Q 1\n";
++  std::string text;
++  for (size_t i = 0; i < LIMITS.maxBands; ++i)
++    text += line;
++  EXPECT_TRUE(std::holds_alternative<Profile>(Read(text, STEREO, 48000, LIMITS)));
++  Reject(text + line, Code::TOO_MANY_FILTERS, LIMITS.maxBands + 1);
++  Reject(std::string(LEFT_FILTER) + "#" + std::string(MAX_LINE_BYTES, ' '), Code::LINE_TOO_LONG, 3);
++  const std::string comment = "#" + std::string(MAX_LINE_BYTES - 1, ' ') + "\r\n";
++  text.assign(2000, '\n');
++  text += comment;
++  Reject(text + "Device: other", Code::UNKNOWN_DIRECTIVE, 2002);
++  constexpr std::string_view last = "Channel: R\nPreamp: -60 dB";
++  text.append(MAX_BYTES - text.size() - last.size(), '\n');
++  text += last;
++  const auto result = Read(text, STEREO, 48000, LIMITS);
++  const auto* profile = std::get_if<Profile>(&result);
++  ASSERT_NE(nullptr, profile);
++  ASSERT_EQ(2u, profile->channels.size());
++  EXPECT_EQ(0, profile->channels[0].preDb);
++  EXPECT_EQ(-60, profile->channels[1].preDb);
++  Reject(text + "x", Code::TOO_LARGE, profile->channels[1].preampLine);
++}
++} // namespace
