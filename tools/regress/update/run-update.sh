@@ -18,6 +18,10 @@
 #            alone too (9796 and 9797, made on top of it, leave with it), on a check of its own
 #            (9870 to 9873, made on the client as these leave it, leave with them; 9873, made on 9797, with 9730
 #            alone too)
+#   network  what the client takes from a server (network_test.py: an HTTPS server of its own on 127.0.0.1, with a
+#            certificate that the openssl of the host makes for it, in a network namespace without any other): the
+#            redirects, the answers cut, held back or of another file, the download that goes on from where it stopped,
+#            each field of what is signed, and what a manifest gives; and mutations of the client, each caught
 #   ui       Settings > LibreELEC > Updates (modules/updates.py) with ui_test.py, the same way; without 9200, 9201, 9610
 #            and 9612 (and 9613, 9730, 9731 and the patches made on top of them) it must fail
 #   init     what the init of the initramfs adds to an update (init_test.sh, with the busybox of the initramfs of the
@@ -153,6 +157,38 @@ addon_stage() {
 stage_client() { addon_stage client client_test.py 9730 "9796 9797 9873 9893 9907" 'trust folder: '; }
 stage_ui() { addon_stage ui ui_test.py; }
 
+stage_network() {
+  local T=$RG_W/network L v m prog why F=resources/lib/hades_update.py
+  rg_fresh "$T"
+  why=$(settings_tree "$T/addon" "$REGRESS_LE_REF") || { rg_item network FAILED "$why"; rg_rm "$T"; return 1; }
+  network_run() {
+    rg_log "$1" unshare -rn sh -c 'ip link set lo up && exec python3 -I -B "$1" "$2"' sh "$HERE/network_test.py" "$2/resources/lib"
+  }
+  L=$RG_W/logs/network.log
+  network_run "$L" "$T/addon"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item network "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$L") checks"
+  while IFS='|' read -r m prog; do
+    rg_fresh "$T/mut" && cp -a "$T/addon/." "$T/mut/" && sed -i -e "$prog" "$T/mut/$F"
+    if cmp -s "$T/mut/$F" "$T/addon/$F"; then rg_item "network.$m" FAILED "its text is no longer there"; continue; fi
+    L=$RG_W/logs/network-$m.log
+    network_run "$L" "$T/mut"
+    v=$(rg_fails "$L" -)
+    rg_item "network.$m" "$(rg_say "$v")" "$(rg_rest "$v")"
+  done <<'MUT'
+redirect|s/^        if not redirect_allowed(req.full_url, newurl):$/        if False:/
+user|s/^    if p.username is not None or p.password is not None:$/    if False:/
+limit|s/^    if len(data) > limit:$/    if False:/
+range|s/^            if not _content_range_is(.*$/            if False:/
+digest|s/^            if got.digest.hexdigest() == want and .*$/            if True:/
+readback|s/ and _whole(out, size, want):$/:/
+kept|s/^        if (st.st_dev, st.st_ino) != (kept.st_dev, kept.st_ino):$/        if False:/
+link|/PART_NAME), os.O_RDWR/s/ | os.O_NOFOLLOW//
+expired|s/^    if now >= m\['expires_time'\]:$/    if False:/
+MUT
+  rg_rm "$T"
+}
+
 stage_restore() {
   local T=$RG_W/restore kind why v
   rg_fresh "$T"
@@ -262,4 +298,4 @@ stage_compat() {
   rg_rm "$T"
 }
 
-rg_main "client ui init other channel compat restore" "$@"
+rg_main "client network ui init other channel compat restore" "$@"
