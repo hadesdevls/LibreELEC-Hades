@@ -1,0 +1,299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:04:00 +0000
+Subject: [PATCH] [Hades][VideoPlayer] 3D: one pair of every N if the GPU is
+ slow
+
+Where the graphics card does not come to draw every picture of two
+views, the render manager skips those that are late. That catches up a
+playback that fell behind for a moment. When it does not end, what is
+left of 48 pictures a second is some 30 of them at uneven distances: a
+stutter for the whole film.
+
+After sixteen seconds in a row with a quarter or more of the pictures
+skipped while others wait to be drawn, one of every two, or of every
+three, is shown from then on, always at the same distance. The others
+are let go as they leave the decoder, both views of each, before they
+are joined or copied to the graphics card, which so has the time for
+those that it gets. It is done only where that is the better output: at
+least the 24 pictures a second of a film, or three quarters of what was
+drawn. A slow decoder is no reason for it (then nothing waits to be
+drawn), and a video that keeps up is as it was.
+
+It stays until the end of the video. A seek or a pause at least a
+minute later is used to see whether all of them are drawn by then, and
+each time that they are not the wait for the next one doubles. The log
+says what was measured and what is done.
+---
+ xbmc/cores/VideoPlayer/MultiviewChoice.h    | 152 ++++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp |  42 ++++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h   |   5 +
+ 3 files changed, 199 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/MultiviewChoice.h b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+index 0e89239a9ad0c10b3a54eafe8426b79b06157438..036389cb3b9752e5d70cb40929b2694611b02b90 100644
+--- a/xbmc/cores/VideoPlayer/MultiviewChoice.h
++++ b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+@@ -1917,6 +1917,158 @@ inline Pace PaceAfterFlush(const Pace& pace, bool behind)
+   return after;
+ }
+ 
++/*!
++ * \brief Hades: which pictures of two views are shown when the graphics cannot draw them all
++ *
++ * A picture that comes too late for its refresh is skipped by the render manager: the two views of
++ * it together, before they are copied to the graphics card. That is how a playback that fell behind
++ * catches up, and it is enough for a moment. When it does not end, what is left of 48 pictures a
++ * second is 30 or so of them at uneven distances, which is seen as a stutter. Then every second
++ * picture, or every third, always at the same distance, is the better output, and the graphics card
++ * has the time to draw each: that is what is chosen here, after WINDOWS windows in a row of which a
++ * quarter of the pictures were skipped. (A higher clock of the graphics card and a lower fidelity of
++ * Dolby Vision are tried before, and take less than that.)
++ *
++ * Only where it is better: with fewer pictures than the graphics card draws, one of every N has to
++ * give FILM_FPS of them or most of those it draws. Only for the graphics card, never for a slow
++ * decoder: with it no picture waits to be drawn.
++ *
++ * It stays until the end of the video, but a break in it (a seek, a pause) is used to see whether
++ * all of them are drawn by now, as what held the graphics card back may be over: not within
++ * PATIENCE_S of the last time, which is twice as long each time that they are not.
++ */
++class CPairPace
++{
++public:
++  static constexpr double WINDOW_S = 2.0;
++  static constexpr double GAP_S = 1.0; //!< a longer time between two pictures is a break
++  static constexpr double SKIPPED_PART = 0.25; //!< of a window, from which it is behind
++  static constexpr double WAITING = 1.0; //!< the pictures that wait, on average: the decoder keeps up
++  static constexpr int WINDOWS = 8;
++  static constexpr int WINDOWS_AGAIN = 2; //!< ... where it was seen before in this video
++  static constexpr double SKIPPED_STILL = 0.1; //!< of one of every N, the part that may be skipped
++  static constexpr double FILM_FPS = 23.0;
++  static constexpr double MOST_OF_THEM = 0.75;
++  static constexpr int MOST = 12;
++  static constexpr double PATIENCE_S = 60.0;
++
++  /*!
++   * \brief A picture of two views came from the decoder, in steady playback at normal speed
++   * \param now a steady clock, in seconds
++   * \param pts its time, in seconds
++   * \param fps the pictures a second of the video
++   * \param skipped the pictures that the render manager skipped since the start of the video
++   * \param waiting the pictures that wait to be drawn
++   * \return whether it is shown; otherwise it is let go, both views of it
++   */
++  bool Show(double now, double pts, double fps, int skipped, int waiting)
++  {
++    if (!(fps > 0.0))
++      return true;
++    if (m_window.pictures && (now - m_last > GAP_S || now < m_last))
++      Break(now);
++    m_last = now;
++    if (m_window.pictures == 0)
++    {
++      m_window.start = now;
++      m_window.skipped = skipped;
++    }
++    else if (now - m_window.start >= WINDOW_S)
++    {
++      Judge(now, fps, skipped);
++      m_window = {now, 0, 0, skipped, 0};
++    }
++    // (by the time since the last one that was shown, so that a rate that is not quite the video's
++    // moves nothing with time)
++    const double since = pts - m_shown;
++    const bool show = m_every == 1 || since < 0.0 || since * fps > m_every - 0.5;
++    ++m_window.pictures;
++    m_window.waiting += waiting;
++    if (show)
++    {
++      ++m_window.shown;
++      m_shown = pts;
++    }
++    return show;
++  }
++
++  /*!
++   * \brief The pictures before are let go: a seek, or the sound that ran out as the picture was late
++   * \param now a steady clock, in seconds
++   */
++  void Flushed(double now) { Break(now); }
++
++  //! One of every so many is shown; 1: all of them
++  int Every() const { return m_every; }
++  //! ... and the pictures a second that were drawn when that was chosen
++  double Drawn() const { return m_drawn; }
++
++private:
++  struct Window
++  {
++    double start{0.0};
++    int pictures{0};
++    int shown{0};
++    int skipped{0}; //!< of the render manager at its start
++    long waiting{0};
++  };
++
++  void Break(double now)
++  {
++    // (a break of a playback that is behind is the sound that ran out: what was seen stands)
++    m_window = {};
++    if (m_every == 1 || m_row || now < m_retry)
++      return;
++    m_every = 1;
++    m_tried = true;
++  }
++
++  void Judge(double now, double fps, int skipped)
++  {
++    const int lost = skipped - m_window.skipped;
++    if (m_window.shown == 0 || lost < SKIPPED_PART * m_window.shown ||
++        m_window.waiting < WAITING * m_window.pictures)
++    {
++      m_row = 0;
++      m_rowSeconds = 0.0;
++      m_rowDrawn = 0;
++      return;
++    }
++    m_rowSeconds += now - m_window.start;
++    m_rowDrawn += std::max(0, m_window.shown - lost);
++    if (++m_row < (m_known && m_every == 1 ? WINDOWS_AGAIN : WINDOWS))
++      return;
++    const double drawn = m_rowDrawn / m_rowSeconds;
++    m_row = 0;
++    m_rowSeconds = 0.0;
++    m_rowDrawn = 0;
++    int every = m_every + 1;
++    while (every < MOST && drawn < fps / every * (1.0 - SKIPPED_STILL))
++      ++every;
++    if (every > MOST || (fps / every < FILM_FPS && fps / every < MOST_OF_THEM * drawn))
++      return;
++    m_patience = m_tried ? 2.0 * m_patience : m_patience;
++    m_tried = false;
++    m_retry = now + m_patience;
++    m_every = every;
++    m_drawn = drawn;
++    m_known = true;
++  }
++
++  Window m_window;
++  double m_last{0.0};
++  double m_shown{0.0}; //!< the time in the video of the last picture that was shown
++  int m_every{1};
++  double m_drawn{0.0};
++  bool m_known{false}; //!< they were not all drawn in this video
++  int m_row{0}; //!< windows in a row that are behind
++  double m_rowSeconds{0.0};
++  int m_rowDrawn{0};
++  bool m_tried{false}; //!< all of them are shown again since a break
++  double m_retry{0.0};
++  double m_patience{PATIENCE_S};
++};
++
+ /*!
+  * \brief Hades: the frame threads of the decoder of both views that the processor runs, at most
+  *
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 002e82e9f087fe7d39fdda875249993b25a7b807..7171980687645bfb8ed5209fad6bfc607cc92555 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -48,6 +48,15 @@
+ 
+ using namespace std::chrono_literals;
+ 
++namespace
++{
++//! Hades: the time of a steady clock, in seconds
++double SteadySeconds()
++{
++  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++} // namespace
++
+ class CDVDMsgVideoCodecChange : public CDVDMsg
+ {
+ public:
+@@ -284,6 +293,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
+   m_packets.clear();
+   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+   ResetSeekDrop();
++  m_pairPace = {}; // (Hades)
+   m_renderManager.ShowVideo(false);
+ }
+ 
+@@ -588,6 +598,7 @@ void CVideoPlayerVideo::Process()
+       pts = 0;
+       m_rewindStalled = false;
+       ResetSeekDrop();
++      m_pairPace.Flushed(SteadySeconds()); // (Hades)
+ 
+       m_ptsTracker.Flush();
+       m_filmTimer.Reset();
+@@ -1086,6 +1097,11 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+       }
+     }
+ 
++    // Hades: ... and those of two views that the graphics do not come to draw, one of every so many
++    // at the same distance (KODI::MULTIVIEW::CPairPace)
++    if (m_hints.multiview && !(m_picture.iFlags & DVP_FLAG_DROPPED) && !ShowPair())
++      m_picture.iFlags |= DVP_FLAG_DROPPED;
++
+     // Hades: the layer of a Dolby Vision profile 7 stream, for the details that are kept of it
+     if (!m_picture.strDVELType.empty())
+       m_processInfo.NoteVideoDVELType(m_picture.strDVELType);
+@@ -1155,6 +1171,32 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+   return true;
+ }
+ 
++bool CVideoPlayerVideo::ShowPair()
++{
++  if (m_speed != DVD_PLAYSPEED_NORMAL || m_syncState != IDVDStreamPlayer::SYNC_INSYNC ||
++      m_picture.pts == DVD_NOPTS_VALUE ||
++      m_picture.stereoMode == KODI::MULTIVIEW::BASE_ONLY_STEREO_MODE)
++    return true;
++  int late;
++  int queued;
++  int discard;
++  double renderPts;
++  m_renderManager.GetStats(late, renderPts, queued, discard);
++  const int before = m_pairPace.Every();
++  const bool show = m_pairPace.Show(SteadySeconds(), m_picture.pts / DVD_TIME_BASE, m_fFrameRate,
++                                    m_renderManager.GetSkippedFrames(), queued);
++  if (const int every = m_pairPace.Every(); every > before)
++    CLog::Log(LOGWARNING,
++              "CVideoPlayerVideo - 3D: {:.1f} of {:.1f} pictures of two views a second are drawn, "
++              "and the others skipped: from now on one of every {} is shown, at even distances, and "
++              "the others are let go, both views of them, before they are copied to the graphics card",
++              m_pairPace.Drawn(), m_fFrameRate, every);
++  else if (every < before)
++    CLog::Log(LOGINFO, "CVideoPlayerVideo - 3D: all the pictures are shown again, to see whether "
++                       "they are drawn in time now");
++  return show;
++}
++
+ void CVideoPlayerVideo::OnExit()
+ {
+   CLog::Log(LOGINFO, "thread end: video_thread");
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index e7ed1c0888c1e192a0fe0560dbb11be23f9a6370..a426196925cf8c5b7b49965b9d742456932b57da 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -19,6 +19,7 @@
+ #include "FilmTimer.h"
+ #include "IVideoPlayer.h"
+ #include "LiveBitrateGap.h"
++#include "MultiviewChoice.h"
+ #include "PTSTracker.h"
+ #include "PlayFromPicture.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+@@ -158,6 +159,10 @@ protected:
+   bool m_cropAspectSet{false};
+   double m_seekDropBeforePts{DVD_NOPTS_VALUE};
+   int m_seekDroppedPictures{0};
++  //! Hades: one of every so many pictures of two views, where the graphics do not draw them all;
++  //! whether the one that came is shown
++  bool ShowPair();
++  KODI::MULTIVIEW::CPairPace m_pairPace;
+ 
+   BitstreamStats m_videoStats;
+   //! Hades: when the window of the bitrate "now" starts again (LiveBitrateGap.h)
