@@ -15,7 +15,9 @@
 // - low-latency, pattern, lut: Low-Latency drawn directly (a display of 800 cd/m2 whose black is 0.05; its test
 //   pattern; a 3D LUT whose black is not black): the same bytes as the composed way and its packer.
 // The passes are counted by the triangles drawn between two points (GL_PRIMITIVES_GENERATED: libplacebo and the bridge
-// draw one for each pass), against the number written here for each way.
+// draw one for each pass), against the number written here for each way. Since 3.0 the rows of 4:2:2 and the packing of
+// the source transport are drawn in parts, the inside of the picture with a program that asks nothing about edges and
+// what is around it with the whole one: each part is a triangle under the scissor test, and no pixel is of two.
 // Prints "ok:"/"FAIL:" lines ("<way>-bytes", "<way>-passes") and "PASSED: 0 failed" or "FAILED: <n> failed".
 // Usage: passes_test <folder of a picture of ref_dump>
 #include <EGL/egl.h>
@@ -262,16 +264,18 @@ int main(int argc, char** argv)
   }
   if (!Import(g.gpu, p.bl, p.bl_loc, p.el, p.el_loc, &whole) || !Import(g.gpu, bl, p.bl_loc, el, p.el_loc, &part))
     return 1;
-  // the enhancement layer to the rows of the base layer (luma and chroma: two passes), the chroma composed, the rows
-  // of 4:2:2, the packing
-  Way(&g, "native", &whole, &p, 5);
-  // the enhancement layer, the luma and the chroma composed, the columns of each, the rows of the chroma, the packing
-  Way(&g, "scaled", &part, &p, 8);
-  // the enhancement layer, the chroma composed, its rows scaled up, and the picture packed as it is drawn
-  Way(&g, "converted", &whole, &p, 5);
-  Way(&g, "low-latency", &whole, &p, 5);
-  Way(&g, "pattern", &whole, &p, 5);
-  Way(&g, "lut", &whole, &p, 5);
+  // the enhancement layer to the rows of the base layer and then to its columns, four samples to a texel (luma and
+  // chroma: four passes, of a quarter of the samples each), the chroma composed, the rows of 4:2:2 and the packing in
+  // three parts each (the picture has bars: the inside, what is above it and what is below)
+  Way(&g, "native", &whole, &p, 11);
+  // the enhancement layer (four), the luma and the chroma composed, the columns of each, the rows of the chroma, the
+  // packing (three parts)
+  Way(&g, "scaled", &part, &p, 12);
+  // the enhancement layer (four), the chroma composed, its rows scaled up, and the picture packed as it is drawn
+  Way(&g, "converted", &whole, &p, 7);
+  Way(&g, "low-latency", &whole, &p, 7);
+  Way(&g, "pattern", &whole, &p, 7);
+  Way(&g, "lut", &whole, &p, 7);
   printf(g_failures ? "FAILED: %d failed\n" : "PASSED: %d failed\n", g_failures);
   return g_failures != 0;
 }
