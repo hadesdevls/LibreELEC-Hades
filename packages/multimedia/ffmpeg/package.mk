@@ -29,6 +29,8 @@ case "${PROJECT}" in
   Generic)
     PKG_FFMPEG_REQUEST_DISABLE=""
     PKG_FFMPEG_REQUEST_ENABLE=""
+    # Keep the HTTP implementation independent of the build order of curl.
+    PKG_FFMPEG_HTTP="--disable-libcurl"
     ;;
   Rockchip)
     case "${DEVICE}" in
@@ -203,6 +205,7 @@ configure_target() {
               --disable-devices \
               --enable-pthreads \
               --enable-network \
+              ${PKG_FFMPEG_HTTP} \
               --disable-gnutls --enable-openssl \
               --disable-gray \
               --enable-swscale-alpha \
