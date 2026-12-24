@@ -4446,6 +4446,53 @@ stage_disc() {
 }
 STAGES="$STAGES disc"
 
+# (3.0) the key and the entry of the power menu that put the picture on the next display, with the film that plays:
+# WinSystemGbmDisplaySwitch.cpp, DisplaySwitch.h and the functions of VideoPlayer.cpp on a simulated PC with a TV, a
+# projector and a headset (displayswitch/display_switch_test.cpp), also with ThreadSanitizer: the player has its own
+# thread; what is around them in the sources, and the entry of the two skins (displayswitch/display_switch_src.py); and
+# their mutants
+eval "build_before_displayswitch() $(declare -f build | tail -n +2)"
+build() {
+  local san=$SAN
+  case $1 in
+    displayswitch|displayswitch-tsan)
+      [ $1 = displayswitch ] || san=-fsanitize=thread
+      mkdir -p "$3" && {
+        $RG_PY "$H/displayswitch/display_switch_gen.py" "$2" "$3" &&
+          $CXX ${WERR:-} $san -fno-sanitize-recover=all -pthread -DSYS="\"$3/sys/\"" -I "$3" -I "$2/xbmc" \
+            "$H/displayswitch/display_switch_test.cpp" -o "$3/t" &&
+          cp "$2/addons/resource.language.en_gb/resources/strings.po" "$3/strings.po"
+      } > "$3/build.log" 2>&1 < /dev/null ;;
+    displayswitch_src) mkdir -p "$3" && cp "$H/displayswitch/display_switch_src.py" "$3/t" ;;
+    *) build_before_displayswitch "$@" ;;
+  esac
+}
+eval "run_before_displayswitch() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    displayswitch) timeout 120 "$3/t" "$3/strings.po" ;;
+    displayswitch-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 180 "$3/t" "$3/strings.po" ;;
+    displayswitch_src) $RG_PY "$3/t" "$2" "$H/../../../packages/mediacenter/kodi-theme-Hades/overlay" ;;
+    *) run_before_displayswitch "$@" ;;
+  esac
+}
+eval "pass_re_before_displayswitch() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    displayswitch|displayswitch-tsan) echo '^PASSED$' ;;
+    displayswitch_src) echo '^DISPLAY-SWITCH-SRC PASSED$' ;;
+    *) pass_re_before_displayswitch "$@" ;;
+  esac
+}
+eval "fail_re_before_displayswitch() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in displayswitch*) echo '^FAIL: ' ;; *) fail_re_before_displayswitch "$@" ;; esac; }
+stage_displayswitch() {
+  check displayswitch displayswitch-tsan displayswitch_src
+  mutants displayswitch displayswitch_src
+  mutants_clean
+}
+STAGES="$STAGES displayswitch"
+
 # (2.1) a photo with the ICC profile of a wider gamut (Display P3 of telephones) converted to sRGB: the code of
 # CFFmpegImage with lcms2 and FFmpeg's frames against the arithmetic of the two colour spaces
 # (photoicc/photoicc_test.cpp), what building Kodi with lcms2 reaches, which is no video of this renderer

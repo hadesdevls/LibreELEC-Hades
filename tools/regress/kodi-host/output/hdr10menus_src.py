@@ -130,7 +130,7 @@ dvs = body(c, 'CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forSt
 need('  s.busy = (hdr10Menus ? m_modeHold.Holding() != CModeChangeHold::Kind::NONE || NativeDVOutputInUse()\n'
      '                       : CWinSystemGbm::OutputMoveBlocked()) ||\n'
      '           m_dvEndDeferred || m_dvMovePending || m_dvHandOver || m_dvStartWaits || m_flipOutputOff ||\n'
-     '           (m_guiCompositing && !hdr10Menus);\n' in dvs,
+     '           (m_guiCompositing && !hdr10Menus) || DisplaySwitching();\n' in dvs,
      'Dolby Vision for the menus counts as busy what it did, but their HDR signalling and composite')
 
 dvu = body(c, 'void CWinSystemGbmGLESContext::DVMenusUpdate()')
@@ -158,7 +158,8 @@ need('  s.dolbyVision = m_dvMenus || !m_dvMenusLetHdr10;\n' in st,
 need('  s.asSdr = Hdr10MenusAsSdrSetting();\n' in st, '"Play HDR videos as SDR" as it is now')
 need('m_dvRendererNative || g_modeChangeOutput != 0;\n' in st,
      'a video counts from its renderer and its change of mode on')
-need('  s.busy = OutputMoveBlocked() || m_outputHandover.HoldsOutput() || m_dvMenus || ModesLookDue();\n' in st,
+need('  s.busy = OutputMoveBlocked() || m_outputHandover.HoldsOutput() || m_dvMenus || ModesLookDue() ||\n'
+     '           DisplaySwitching();\n' in st,
      'what a video left, native output, and a look at the modes that is due keep them from starting')
 need('  s.display = Hdr10MenusDisplay();\n' in st, 'the display is asked')
 disp = body(c, 'bool CWinSystemGbmGLESContext::Hdr10MenusDisplay()')

@@ -91,6 +91,7 @@ FCACHE = 'xbmc/filesystem/FileCache.cpp'
 CCIRC = 'xbmc/filesystem/CircularCache.cpp'
 BDA = 'xbmc/cores/VideoPlayer/DVDDemuxers/BlurayAnalysis.h'
 BDI = 'xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp'
+DSW, DSC = 'xbmc/windowing/gbm/DisplaySwitch.h', 'xbmc/windowing/gbm/WinSystemGbmDisplaySwitch.cpp'
 FSI = 'xbmc/cores/VideoPlayer/ForcedSubtitleStandIn.h'
 BPL = 'xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPgLanguage.h'
 AP = 'xbmc/utils/ActorProtocol.cpp'
@@ -5400,6 +5401,71 @@ MUTANTS = [
       [('    if (sound)\n      sound->Play();\n    break;\n', '')], {'discsounds-src': 1}),
     m('discsounds-asked-at-each-key', BDI,
       [('  IAE::SoundPtr& sound = m_menuSounds[id];\n', '  static IAE::SoundPtr sound;\n')], {'discsounds-src': 1}),
+    # ---- the picture on the next display with one press (DisplaySwitch.h, WinSystemGbmDisplaySwitch.cpp, VideoPlayer.cpp)
+    # (a headset taken for a display; the output moved under the film, or with a change of mode on its way; nothing asked
+    # on a display that nobody saw yet, or asked each time; no answer taken for a yes; the film not opened again, opened
+    # at its beginning, or on the output that is left; one that was started from a phone left behind; no way back that
+    # ends in a start of Kodi; the choice kept from what follows the displays, or not given back to it; a film that was
+    # given up and closes later; the menu of a disc closed; the kernel asked for its displays while a film plays; the menus
+    # that keep HDR on the way, or take it again)
+    m('displayswitch-headset', DSW, [('        !outputs[static_cast<std::size_t>(at)].nonDesktop)\n', '        true)\n')],
+      {'displayswitch': 6}),
+    m('displayswitch-under-the-film', DSW, [('        if (!facts.outputBusy && !facts.modeChange && m_frames >= END_FRAMES)\n',
+                                             '        if (!facts.modeChange && m_frames >= END_FRAMES)\n')], {'displayswitch': 6}),
+    m('displayswitch-under-a-mode-change', DSW,
+      [('        if (!facts.outputBusy && !facts.modeChange && m_frames >= END_FRAMES)\n',
+        '        if (!facts.outputBusy && m_frames >= END_FRAMES)\n')], {'displayswitch': 2}),
+    # (how many of its checks fail is a matter of what the thread of the player was at)
+    m('displayswitch-nothing-asked', DSW, [('    if (!seen && !m_back)\n', '    if (false)\n')], {'displayswitch': '-'}),
+    m('displayswitch-asked-each-time', DSC,
+      [('m_displaySwitch.HasMoved(moved, DisplaySeen(false), NowMs())', 'm_displaySwitch.HasMoved(moved, false, NowMs())')],
+      {'displayswitch': 3}),
+    m('displayswitch-no-answer-is-a-yes', DSC, [('== CGUIDialogYesNo::DIALOG_RESULT_YES;', '!= CGUIDialogYesNo::DIALOG_RESULT_CANCEL;')],
+      {'displayswitch': 12}),
+    m('displayswitch-film-stays-closed', DSW, [('    return m_video ? Do::OPEN : Do::DONE;\n', '    return Do::WAIT;\n')],
+      {'displayswitch': '-'}),
+    m('displayswitch-film-from-its-beginning', VPL, [('  mode.time = static_cast<double>(time);\n  mode.backward = true;\n',
+                                                      '  mode.time = 0;\n  mode.backward = true;\n')], {'displayswitch': 6}),
+    m('displayswitch-film-opens-at-once', VPL,
+      [('  while (m_displayLeave != DisplayLeave::OPENS && !m_bAbortRequest)\n', '  while (false)\n')], {'displayswitch': '-'}),
+    m('displayswitch-renderer-stays', VPL, [('    m_renderManager.UnInit();\n    m_renderManager.PreInit();\n  }\n  return m_displayLeave',
+                                             '  }\n  return m_displayLeave')], {'displayswitch': '-'}),
+    m('displayswitch-display-not-looked-at', VPL,
+      [('  // (what the demuxer makes Dolby Vision for a display that takes it, or gives back)\n  if (m_pDemuxer)\n',
+        '  if (false)\n')], {'displayswitch': 6}),
+    m('displayswitch-from-a-phone-left', DSC, [('      started = player->LeaveDisplay();\n', '      started = false;\n')],
+      {'displayswitch': 1}),
+    m('displayswitch-no-start-of-kodi', DSC, [('        messenger->PostMsg(TMSG_RESTARTAPP);\n', '        (void)messenger;\n')],
+      {'displayswitch': 1}),
+    m('displayswitch-watch-not-told', DSC, [('          m_displayWatch->SetAsked(m_monitorSetting);\n', '          (void)back;\n')],
+      {'displayswitch': 5}),
+    m('displayswitch-setting-not-given-back', DSC, [('        m_monitorSetting = back ? m_switchAskedBefore : m_switchAsked;\n',
+                                                     '        m_monitorSetting = m_switchAsked;\n')], {'displayswitch': 4}),
+    m('displayswitch-closes-after-it-was-given-up', VPL,
+      [('  if (m_displayLeave.compare_exchange_strong(state, DisplayLeave::NO))\n    return; //', '  if (false)\n    return; //')],
+      {'displayswitch': '-'}),
+    m('displayswitch-in-the-menu-of-a-disc', VPL, [('  if (!m_HasVideo || m_bAbortRequest || IsInMenu() || m_discMenuOnly',
+                                                    '  if (!m_HasVideo || m_bAbortRequest || m_discMenuOnly')], {'displayswitch': 1}),
+    m('displayswitch-kernel-asked-in-a-film', DSC,
+      [('m_DRM->OwnOutputs(!(player && player->IsPlayingVideo()), false);', 'm_DRM->OwnOutputs(true || !player, false);')],
+      {'displayswitch': 1}),
+    m('displayswitch-display-goes-unseen', DSC, [('  facts.displayGone = m_displaySwitch.Asks() &&\n', '  facts.displayGone = false &&\n')],
+      {'displayswitch': 1}),
+    m('displayswitch-menus-keep-hdr', DSC, [('    DVMenusStop("the picture goes to another display");\n', '')],
+      {'displayswitch': 1}),
+    m('displayswitch-menus-take-hdr-again', EGLES,
+      [('ModesLookDue() ||\n           DisplaySwitching();\n', 'ModesLookDue();\n')], {'displayswitch_src': 1}),
+    m('displayswitch-setting-written', DSC,
+      [('        m_moveUndo = nullptr;\n', '        m_moveUndo = nullptr; // SetString(SETTING_VIDEOSCREEN_MONITOR)\n')],
+      {'displayswitch_src': 1}),
+    m('displayswitch-watch-moves-too', 'xbmc/windowing/gbm/WinSystemGbm.cpp',
+      [('  else if (m_displaySwitch.Active())\n    why = "the user has it on its way to another display";\n', '')],
+      {'displayswitch_src': 1}),
+    m('displayswitch-no-steps', EGLES, [('  TickDisplaySwitch();\n', '')], {'displayswitch_src': 1}),
+    m('displayswitch-entry-always', 'addons/skin.estuary/xml/DialogButtonMenu.xml',
+      [('\t\t\t\t\t\t<visible>System.CanSwitchDisplay</visible>\n', '')], {'displayswitch_src': 1}),
+    m('displayswitch-condition-unknown', 'xbmc/GUIInfoManager.cpp',
+      [('    {"canswitchdisplay",        SYSTEM_CAN_SWITCH_DISPLAY}, // Hades\n', '')], {'displayswitch_src': 1}),
     # ---- 48 and 48/1.001 fps are common rates (DVDCodecUtils.cpp, DVDDemuxUtils.cpp)
     # (as before: neither of them in NormalizeFrameduration(), nor in the snap of Matroska rates)
     m('rate48-not-common', CUTIL,
@@ -6897,7 +6963,8 @@ MUTANTS = [
     m('hdr10menus-src-video-unseen', G + 'WinSystemGbmGLESContext.cpp',
       [('  if (picture)\n    Hdr10MenusVideoStarts(*picture);\n', '')], {'hdr10menus_src': 1}),
     m('hdr10menus-src-dv-busy-always', G + 'WinSystemGbmGLESContext.cpp',
-      [('           (m_guiCompositing && !hdr10Menus);\n', '           m_guiCompositing;\n')],
+      [('           (m_guiCompositing && !hdr10Menus) || DisplaySwitching();\n',
+        '           m_guiCompositing || DisplaySwitching();\n')],
       {'hdr10menus_src': 1}),
     m('hdr10menus-src-dv-no-way', G + 'WinSystemGbmGLESContext.cpp',
       [('  if (const auto way = CHdr10Menus::GivesWay(why, m_dvMenusPolicy.Failures()))\n'
@@ -6909,8 +6976,8 @@ MUTANTS = [
       [('    return !m_hdr10MenusSignalling && HdrAsSdr(picture);\n', '    return HdrAsSdr(picture);\n')],
       {'hdr10menus_src': 1}),
     m('hdr10menus-src-no-look-due', G + 'WinSystemGbmGLESContext.cpp',
-      [('  s.busy = OutputMoveBlocked() || m_outputHandover.HoldsOutput() || m_dvMenus || ModesLookDue();\n',
-        '  s.busy = OutputMoveBlocked() || m_outputHandover.HoldsOutput() || m_dvMenus;\n')],
+      [('  s.busy = OutputMoveBlocked() || m_outputHandover.HoldsOutput() || m_dvMenus || ModesLookDue() ||\n',
+        '  s.busy = OutputMoveBlocked() || m_outputHandover.HoldsOutput() || m_dvMenus ||\n')],
       {'hdr10menus_src': 1}),
     m('hdr10menus-src-tunnel-back', G + 'WinSystemGbmGLESContext.cpp',
       [('      hdr10 && !m_dvRendererNative && !KODI::UTILS::STEREO3D::IsStereo(videoPicture->stereoMode);\n',
