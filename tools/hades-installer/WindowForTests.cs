@@ -53,7 +53,7 @@ namespace Hades.Installer
         public bool ChooseInTools(DiskInfo disk) { return tool is ToolsPage && ((ToolsPage)tool).Choose(disk); }
         // (for the tests) the button with those words, in the page of the tool; false: it is not there, or not to be pressed
         public bool PressInTool(string words) { return Press(tool, words); }
-        static bool Press(Control of, string words)
+        internal static bool Press(Control of, string words)
         {
             foreach (Control c in of.Controls)
             {

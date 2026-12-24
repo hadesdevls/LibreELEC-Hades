@@ -321,7 +321,7 @@ namespace Hades.Installer
 
         // Where the copies of the superblock are, from the start of the partition (size bytes): the first block of
         // groups 1, 3, 5, 7, 9, 25, 27, 49... (sparse_super), the two that sparse_super2 names, or every group
-        static List<long> Backups(byte[] sb, long size)
+        internal static List<long> Backups(byte[] sb, long size)
         {
             var found = new List<long>();
             if (!SuperOk(sb)) return found;
@@ -532,15 +532,17 @@ namespace Hades.Installer
         {
             if (!KnowsStorage(plan)) throw new InvalidOperationException("The file system of the storage of this image is not one whose UUID is changed.");
             var patches = new List<Patch>();
-            byte[] u = UuidBytes(uuid);
-            for (int i = 1; i < plan.Id.Supers.Count; ++i)
-            {
-                var sb = (byte[])plan.Id.Supers[i].Clone();
-                Buffer.BlockCopy(u, 0, sb, 0x68, 16);
-                Buffer.BlockCopy(BitConverter.GetBytes(Crc32c(0xFFFFFFFFu, sb, 0, 0x3FC)), 0, sb, 0x3FC, 4);
-                patches.Add(Make(plan.Id.SuperAt[i], sb));
-            }
+            for (int i = 1; i < plan.Id.Supers.Count; ++i) patches.Add(Make(plan.Id.SuperAt[i], WithUuid(plan.Id.Supers[i], uuid)));
             return patches;
+        }
+
+        // A superblock with that UUID, its checksum made again
+        internal static byte[] WithUuid(byte[] super, string uuid)
+        {
+            var sb = (byte[])super.Clone();
+            Buffer.BlockCopy(UuidBytes(uuid), 0, sb, 0x68, 16);
+            Buffer.BlockCopy(BitConverter.GetBytes(Crc32c(0xFFFFFFFFu, sb, 0, 0x3FC)), 0, sb, 0x3FC, 4);
+            return sb;
         }
     }
 }

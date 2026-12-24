@@ -398,9 +398,9 @@ namespace Hades.Installer
             {
                 // (the mutation tests of Secure Boot run only its part: HADES_SELFTEST_ONLY=secureboot; those of the disks and of
                 // the image that is held, and those of what vouches for an image: disks, channel; those of what is written: same; those of the window: look; those of the tools, and those of what is left ready
-                // and of the copy of the settings: tools, setup; those of its tools: tools)
+                // and of the copy of the settings: tools, setup; those of moving to another disk and of the space for films: move)
                 string only = Environment.GetEnvironmentVariable("HADES_SELFTEST_ONLY");
-                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same" || only == "look" || only == "tools" || only == "setup")
+                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same" || only == "look" || only == "tools" || only == "setup" || only == "move")
                 {
                     if (only == "secureboot") SecureBootParts(directory, realImage);
                     if (only == "same") SameAsBefore(directory);
@@ -412,6 +412,12 @@ namespace Hades.Installer
                         AnswersInTheWindow(directory);
                         SetupPages();
                         Copies(directory);
+                    }
+                    if (only == "move")
+                    {
+                        MoveTests();
+                        MoveInTheWindow(directory);
+                        MovePages();
                     }
                     if (only == "disks")
                     {
@@ -435,6 +441,9 @@ namespace Hades.Installer
                 AnswersInTheWindow(directory);
                 SetupPages();
                 Copies(directory);
+                MoveTests();
+                MoveInTheWindow(directory);
+                MovePages();
                 Languages();
                 FitRule(directory);
                 long[] hideAt;
@@ -1985,7 +1994,10 @@ namespace Hades.Installer
             using (ConfirmForm c = MainForm.AskRemove(allGo, true, named, true))
                 asked = c.Said;
             names &= asked.Contains(L.T("The whole disk is erased, with these partitions:")) && asked.Contains(named[0]) &&
-                     asked.Contains(named[2]);
+                     asked.Contains(named[2]) && !asked.Contains(L.T("Your space for films stays, with what it holds."));
+            // (a space for films is another partition of the drive: it is not among those that go, and the question says that it stays)
+            using (ConfirmForm c = MainForm.AskRemove(twoGo, true, new List<string> { "x" }, false, true))
+                names &= c.Said.Contains(L.T("Your space for films stays, with what it holds."));
             bool sameOnly = true;
             foreach (Operations.Removal told in new[] { Operations.Removal.Partitions, Operations.Removal.WholeDisk })
                 foreach (Operations.Removal now in new[] { Operations.Removal.Partitions, Operations.Removal.WholeDisk })
@@ -2440,6 +2452,7 @@ namespace Hades.Installer
             // (HADES_CAPTURE_PART=tools: only the pages of the tools, while they are worked on)
             if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "tools") { CaptureTools(directory, image); return; }
             if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "setup") { CaptureSetup(directory); return; }
+            if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "move") { CaptureMove(directory); return; }
             var data = new MainForm.TestData();
             data.Spare = 700L << 30;
             DiskInfo stick = Make(3, "USB Flash Drive 32GB", 7, 29, 'X');
@@ -2758,6 +2771,7 @@ namespace Hades.Installer
             CaptureSecure(directory, stick, has);
             CaptureTools(directory, image);
             CaptureSetup(directory);
+            CaptureMove(directory);
         }
     }
 }

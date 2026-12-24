@@ -55,6 +55,10 @@ Installing
   not read the ones that Windows keeps. All of it goes only onto the drive, and Hades deletes it once it
   has used it, in its first start. It is for a new installation: an update keeps what your Hades has.
   Films on a USB disk or stick: plug it in. Hades opens USB drives by itself, however it was installed.
+  Films on the same USB drive as Hades: "More options", "Space for films". Part of the drive is for Hades,
+  and the rest is one more drive, named "Films", which Windows, Mac and Hades open. It is for a USB drive
+  of 16 GB or more and for a new installation, and it is off unless you turn it on. How the drive is
+  shared out is chosen once: to change it, the drive is installed from scratch.
 
 Starting Hades
   1. Restart the PC and, as soon as it turns on, press the key of the boot menu several times:
@@ -120,6 +124,16 @@ The tools
     are not copied. To put it back, take the file on a USB drive to Hades, and in the LibreELEC settings
     choose System, "Restore Backup". The file can also be opened with OpenSSL, without any program of
     LibreELEC Hades: docs/settings-copy.md, in the page of the project, says how.
+  - "Move to another disk", for a drive that has Hades: Hades with your settings, your add-ons and their
+    accounts, your library and your space for films, from a USB stick to an SSD, for example, or to a
+    secondary disk inside the PC. Turn Hades off from its menu first. The disk that it goes to is erased,
+    after the same questions as an installation; the drive that it comes from is only read, and stays as
+    it is. What is written is read back. The other disk has no partitions until the very end: if the
+    power goes, it does not start by halves, and you start again. On a larger disk Hades makes its space
+    larger by itself, the first time that it starts there. With Secure Boot there is nothing to accept
+    again on the same PC. Your accounts and the Secure Boot key are then on both drives. Before you give the
+    old one to somebody, take Hades off it ("Remove LibreELEC Hades...") and format it in Windows with
+    "Quick Format" unticked: neither removing Hades nor a quick format overwrites what was there.
   - "Save the diagnostics here": see below.
   - "Remove LibreELEC Hades...": see "Removing it".
 
@@ -209,7 +223,8 @@ Secure Boot (optional)
 
 Removing it
   Open the installer, "Tools", choose the drive or the disk, and "Remove LibreELEC Hades...".
-  - A USB drive is left as a normal USB drive, empty, in exFAT (Windows, Mac and most TVs read it). If
+  - A USB drive with a space for films keeps it, with what it holds; only the two parts of Hades go.
+  - Any other USB drive is left as a normal USB drive, empty, in exFAT (Windows, Mac and most TVs read it). If
     Windows says that a part of the drive has to be formatted when you plug it in, that is the part of
     Hades, which Windows cannot read: do not format it if you want to keep Hades.
   - On an internal disk: if it shared the disk with your files, the partition gets its space back and your

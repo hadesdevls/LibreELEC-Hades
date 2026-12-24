@@ -13,7 +13,7 @@ namespace Hades.Installer
     {
         // The questions before a disk is changed. (Made here, so that the screenshots of the tests show them as they are asked.)
 
-        public static ConfirmForm AskErase(DiskInfo disk, string secureNote = "")
+        public static ConfirmForm AskErase(DiskInfo disk, string secureNote = "", long films = 0)
         {
             var sb = new StringBuilder();
             if (disk.UsedBytes > 0)
@@ -24,7 +24,29 @@ namespace Hades.Installer
             // Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
             string word = L.T("ERASE");
             return new ConfirmForm(L.T("EVERYTHING on this disk will be ERASED"), true, sb.ToString(), word, L.T("Erase and install"),
-                                   disk, new DiskBar(L.T("Now: it is all erased"), DiskMap.Now(disk)), new DiskBar(L.T("After"), DiskMap.Erased(disk)));
+                                   disk, new DiskBar(L.T("Now: it is all erased"), DiskMap.Now(disk)), new DiskBar(L.T("After"), DiskMap.Erased(disk, films)));
+        }
+
+        // The disk that Hades moves to, which is erased. films: its space for films, there
+        public static ConfirmForm AskMove(DiskInfo from, DiskInfo to, long films = 0)
+        {
+            string details = (to.UsedBytes > 0 ? L.F("It holds {0} of files, which will be lost.", Words.Size(to.UsedBytes)) + "\r\n" : "") +
+                             L.F("Hades is copied to it from {0}, which is only read. No other disk is touched.", from.ShownName) + "\r\n" +
+                             L.T("Do not unplug either of them, nor turn the PC off, while it lasts.");
+            return new ConfirmForm(L.T("EVERYTHING on this disk will be ERASED"), true, details, L.T("ERASE"), L.T("Erase and move"),
+                                   to, new DiskBar(L.T("Now: it is all erased"), DiskMap.Now(to)), new DiskBar(L.T("After"), DiskMap.Erased(to, films)));
+        }
+
+        // A program has the drive that Hades moves from open
+        public static ConfirmForm AskHold(DiskInfo from, bool wsl)
+        {
+            string details = L.T("A program has the drive that you move from open, and could write on it while it is copied. Nothing has been written.") + "\r\n\r\n";
+            if (wsl)
+                details += L.T("WSL (Linux on Windows) is running on this PC, and keeps open the drives that were connected when it started: it may well be what " +
+                               "holds this one. Taking the drive from WSL may leave WSL without its Windows drives until WSL is restarted: if you have work in " +
+                               "progress there, finish it first.") + "\r\n\r\n";
+            details += L.T("You can close whatever has it open and start again, or let the installer take it: what those programs have open on it stops working for them.");
+            return new ConfirmForm(L.T("Windows is using that drive"), false, details, null, L.T("Take it and move"), from);
         }
 
         // smaller: how much smaller the partition of that letter will be
@@ -192,8 +214,8 @@ namespace Hades.Installer
         }
 
         // usb: a USB drive, which is then left as a normal drive. deleted: the partitions that go (RemovalLines; null: not named);
-        // whole: the whole disk is erased.
-        public static ConfirmForm AskRemove(DiskInfo disk, bool usb = false, List<string> deleted = null, bool whole = false)
+        // whole: the whole disk is erased. films: it has a space for films, which stays.
+        public static ConfirmForm AskRemove(DiskInfo disk, bool usb = false, List<string> deleted = null, bool whole = false, bool films = false)
         {
             // Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
             string word = L.T("REMOVE");
@@ -202,6 +224,7 @@ namespace Hades.Installer
                 named = (whole ? L.T("The whole disk is erased, with these partitions:")
                                             : L.T("These partitions are deleted:")) +
                         "\r\n" + string.Join("\r\n", deleted.ConvertAll(delegate(string line) { return "•  " + line; }).ToArray()) + "\r\n\r\n";
+            if (films && !whole) named += L.T("Your space for films stays, with what it holds.") + "\r\n\r\n";
             DiskBar now = new DiskBar(L.T("Now"), DiskMap.Now(disk)), after = new DiskBar(L.T("After"), DiskMap.Removed(disk, whole, usb));
             if (usb)
                 return new ConfirmForm(L.T("Remove LibreELEC Hades from this drive"), true,

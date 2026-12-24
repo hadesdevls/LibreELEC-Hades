@@ -27,7 +27,7 @@ namespace Hades.Installer
     }
 
     // What the window shows, one at a time next to the bar at the left; from Tools on, the pages of WindowTools.cs
-    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag, Copy, Setup }
+    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag, Copy, Move, Setup, Films }
 
     sealed partial class MainForm : Form
     {
@@ -101,6 +101,7 @@ namespace Hades.Installer
         readonly ThemedCheck secureBox = new ThemedCheck();
         readonly RowButton ready = new RowButton();      // what the first start finds answered (PageSetup.cs)
         internal readonly Setup Answers = new Setup();
+        readonly RowButton films = new RowButton();      // part of a USB drive for films (PageFilms.cs)
         // ... and at the right, on black, what is going to happen, with the buttons that do it
         readonly Hero hero = new Hero();
         readonly PillButton go = new PillButton();
@@ -148,6 +149,8 @@ namespace Hades.Installer
         bool? secureAsked;       // what the user set the box of Secure Boot to; null: not touched, it follows the disk
         SbJob doneSecure;        // what the last panel says of Secure Boot (null: it was not asked for)
         bool doneSetup;          // whether it was written with answers for its first start
+        bool doneFilms;          // ... and with a space for films
+        Mover.Result doneMoved;  // what came of moving it there; null: it was not moved
         DiskInfo doneDisk;       // what the last panel says (ShowDone), to say it in the other language
         Place donePlace;
         bool doneUpdated;
@@ -155,7 +158,7 @@ namespace Hades.Installer
         DiagKeep doneDiag;       // what became of the folder hades-diag in that update (null: not an update)
 
         // Whether this PC starts by UEFI: an internal disk needs it
-        static bool Uefi { get { return Test != null ? !Test.Bios : Native.Uefi; } }
+        internal static bool Uefi { get { return Test != null ? !Test.Bios : Native.Uefi; } }
 
         Place Where { get { return inside.Checked ? Place.Internal : Place.Usb; } }
 
@@ -225,7 +228,9 @@ namespace Hades.Installer
             optionsBox.Controls.AddRange(new Control[] { secureBox, diagnostics });
             ready.Sign = "ready";
             ready.Click += delegate { Go(Page.Setup); };
-            optionsPage.Controls.AddRange(new Control[] { back, optionsTitle, ready, optionsBox });
+            films.Sign = "film";
+            films.Click += delegate { Go(Page.Films); };
+            optionsPage.Controls.AddRange(new Control[] { back, optionsTitle, ready, films, optionsBox });
 
             go.Click += delegate { Start(); };
             go.OnBlack = true;
@@ -279,7 +284,7 @@ namespace Hades.Installer
             stages.Visible = now == Page.Work;
             donePanel.Visible = now == Page.Done;
             ShowTool(now);
-            railTools.Here = tool != null && now != Page.Setup;
+            railTools.Here = tool != null && now != Page.Setup && now != Page.Films;
             railInstall.Here = !railTools.Here;
         }
 
@@ -337,6 +342,7 @@ namespace Hades.Installer
             back.AccessibleName = L.T("Back");
             tips.SetToolTip(back, back.AccessibleName);
             ready.Text = L.T("Leave it ready");
+            films.Text = L.T("Space for films");
             secureBox.Text = L.T("Start with Secure Boot");
             diagnostics.Text = L.T("Save diagnostics");
             update.Text = L.T("Update");
@@ -1041,11 +1047,19 @@ namespace Hades.Installer
             string[] left = Answers.Said();
             ready.Detail = left.Length == 0 ? L.T("The language, the time zone, the name, the Wi-Fi and the shared folders: Hades does not ask for them on the TV")
                          : takesAnswers ? L.F("Left ready: {0}", L.List(left)) : Setup.TooOld;
+            // the space for films: only on a USB drive, and only in an installation from scratch
+            long filmsHades = FilmsOn(), filmsSize = filmsHades > 0 ? new Films(disk.Size, filmsHades).Size : 0;
+            string noFilms = !FilmsWanted || disk == null || filmsHades > 0 ? null
+                           : internalPlace ? L.T("A disk inside the PC has no space for films: it is only made on a USB drive.")
+                                           : L.F("There is no room for a space for films on this drive: it takes one of {0} or more.", Words.Size(Films.HadesLeast + Films.Least + (1L << 30)));
+            films.Detail = !FilmsWanted ? L.T("Part of the USB drive for your films, which Windows and Hades both see")
+                         : noFilms ?? (disk == null ? L.T("It will be made on the USB drive that you choose") : L.F("{0} GB for Hades, {1} for films", filmsHades >> 30, Words.Size(filmsSize)));
             var on = new List<string>();
             if (left.Length > 0 && takesAnswers) on.Add(ready.Text);
+            if (FilmsWanted && noFilms == null) on.Add(films.Text);
             if (secureBox.Checked) on.Add(secureBox.Text);
             if (diagnostics.Checked) on.Add(diagnostics.Text);
-            moreOptions.Detail = on.Count > 0 ? L.List(on.ToArray()) : L.T("First start, Secure Boot and diagnostics");
+            moreOptions.Detail = on.Count > 0 ? L.List(on.ToArray()) : L.T("First start, space for films, Secure Boot and diagnostics");
             inside.Enabled = !busy && Uefi;
             beside.Enabled = whole.Enabled = volumeBox.Enabled = sizeBox.Enabled = !busy;
             empty.Text = list.Items.Count > 0 ? "" : reading > 0 ? L.T("Looking at the drives of this PC...") : usable ? Disks.NothingToOffer(excluded, Where) : "";
@@ -1079,6 +1093,9 @@ namespace Hades.Installer
             if (able && !blocked && !has && wantAnswers)
                 heroLines.Add(takesAnswers ? new HeroLine("ready", L.F("Left ready: {0}", L.List(left)))
                                            : new HeroLine("note", Setup.TooOld, true));
+            if (able && !blocked && !has && !besideMode && FilmsWanted)
+                heroLines.Add(noFilms != null ? new HeroLine("note", noFilms, true)
+                                              : new HeroLine("film", L.F("{0} GB for Hades, {1} for films", filmsHades >> 30, Words.Size(filmsSize))));
             if (able && !blocked && Pc.SecureBoot == 1)
                 heroLines.Add(wantSecure
                     ? new HeroLine("ok", L.T("Hades will start with Secure Boot: the first time, a blue screen asks you to accept its key, and this " +
@@ -1128,6 +1145,7 @@ namespace Hades.Installer
             public DriveCheck Check;   // what the check of a drive found
             public DiagCopy Diag;      // what its diagnostics saved
             public SettingsCopy Copy;  // its settings, to copy
+            public Mover.Offer Move;   // where it can move to
         }
         public static TestData Test;
 #pragma warning restore 649

@@ -40,7 +40,7 @@ namespace Hades.Installer
         }
 
         // What is said when the disk is no longer the one that was chosen (DiskPin), by how far the work had gone
-        static string ChangedBefore
+        internal static string ChangedBefore
         {
             get { return L.T("The drive changed while it was being prepared. Nothing was written: start again."); }
         }
@@ -90,7 +90,7 @@ namespace Hades.Installer
             return L.F("Checking the image...  {0} of {1}", a, b);
         }
 
-        static Engine.Progress Bar(Report report)
+        internal static Engine.Progress Bar(Report report)
         {
             return delegate(string stage, long done, long total)
             {
@@ -114,27 +114,27 @@ namespace Hades.Installer
         // The whole disk for Hades: everything on it is erased and the image is written as it is (USB), or
         // with its boot menus and its partition table changed for a disk inside the PC. diagnostics: with
         // the switch of its diagnostics turned on, and their kernel line (Engine.DiagnosticsKernelLine). answers: what its first start
-        // finds answered (Setup).
+        // finds answered (Setup). hades: the bytes of a USB drive that are for Hades, and the rest is a space for films (Films); 0: all of it.
         public static WriteResult InstallWhole(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure = null,
-                                               Pace pace = null, Setup answers = null)
+                                               Pace pace = null, Setup answers = null, long hades = 0)
         {
 #if HADES_TESTS
             if (Asked != null)
             {
                 Asked("whole " + place + " disk " + disk.Number + " <- " + System.IO.Path.GetFileName(plan.Path) + ", diagnostics " + diagnostics + ", secure " +
-                      (secure != null) + (answers != null ? ", answers " + answers.Fields() : ""));
+                      (secure != null) + (answers != null ? ", answers " + answers.Fields() : "") + (hades > 0 ? ", " + hades + " bytes for Hades" : ""));
                 return new WriteResult();
             }
 #endif
             try
             {
-                return InstallWholeCore(disk, plan, place, diagnostics, report, secure != null && secure.Enabled ? secure : null, pace, answers);
+                return InstallWholeCore(disk, plan, place, diagnostics, report, secure != null && secure.Enabled ? secure : null, pace, answers, hades);
             }
             finally { if (secure != null) secure.Dispose(); }
         }
 
         static WriteResult InstallWholeCore(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure, Pace pace,
-                                            Setup answers)
+                                            Setup answers, long hades)
         {
             // (an image for a USB drive that has not been read through is, once: for the identifiers of its own that the disk gets
             // (Identity), which are wherever its menus name its partitions; and with them where its kernel line of the diagnostics
@@ -144,15 +144,18 @@ namespace Hades.Installer
             SbBuild build = secure != null ? secure.PrepareInstall(plan) : null;
             Ids ids = Identity.New(plan, true);
             List<Patch> patches = Engine.Patches(plan, place == Place.Internal, true, null, diagnostics, null, build, ids, answers);
+            if (hades > 0 && place != Place.Usb) throw new InvalidOperationException("a space for films inside the PC");
+            Films films = hades > 0 ? new Films(disk.Size, hades) : null;
+            if (films != null) patches = films.Put(plan, patches);
             ImageFile.Confirm(plan.Path);
             DiskInfo now = Current(disk, place, plan.Size, Disks.Keeping(plan.Path), true);
             At("current");
             using (DiskPin pin = DiskPin.Take(now, true, ChangedBefore))
-                return InstallWholeOn(pin, disk, plan, place, diagnostics, report, secure, ids, patches, pace);
+                return InstallWholeOn(pin, disk, plan, place, diagnostics, report, secure, ids, patches, pace, films);
         }
 
-        static WriteResult InstallWholeOn(DiskPin pin, DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report,
-                                          SbJob secure, Ids ids, List<Patch> patches, Pace pace)
+        // A disk that is held and is going to be written whole, erased
+        internal static void Erase(DiskPin pin, DiskInfo disk)
         {
             // Each volume of the disk written out and dismounted first, taken from the programs that have it open: Windows
             // erases a disk whose volume is in use all the same, and what that volume still had to write must not land on
@@ -165,15 +168,22 @@ namespace Hades.Installer
             // erasing leaves a disk without partitions; what identifies it has to be the same
             DiskInfo after = pin.Now();
             if (!after.SameAs(disk) || after.Partitions.Count != 0) throw pin.Changed();
+        }
+
+        static WriteResult InstallWholeOn(DiskPin pin, DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report,
+                                          SbJob secure, Ids ids, List<Patch> patches, Pace pace, Films films)
+        {
+            Erase(pin, disk);
             WriteResult result;
             using (FileStream target = pin.OpenWhole(true))
             {
-                result = Engine.WriteWhole(plan, pace == null ? target : pace.Around(target), disk.Size, patches, Bar(report), null);
+                result = Engine.WriteWhole(plan, pace == null ? target : pace.Around(target), disk.Size, patches, Bar(report), null, films);
                 Sample(pace, target, plan.System.Start, plan.System.Size, result.Verified);
             }
             Disks.Refresh(disk.Number);
             Log.Line("whole " + place + (diagnostics ? ", diagnostics on (" + Engine.DiagnosticsKernelLineSummary(plan) + ")" : "") + ": " +
-                     result.Bytes + " bytes, written " + result.Written + ", read back " + result.ReadBack + "; " + ids.Summary(plan));
+                     result.Bytes + " bytes, written " + result.Written + ", read back " + result.ReadBack + "; " + ids.Summary(plan) +
+                     (films != null ? "; " + films.Summary() : ""));
             if (!result.Verified) throw new IOException(Mismatch);
             // (only now, with everything written and read back: the request to the firmware, and the secret of the drive in its storage,
             // whose PARTUUID is the one that the partition table was given, as Windows reads it from the disk)
@@ -206,7 +216,7 @@ namespace Hades.Installer
 
         // The secret of the drive (SbJob.ProveDrive) in the storage of a disk that was just written: through a handle of the partition,
         // read back through a handle of the whole disk, both on the disk of the pin. Never throws.
-        static void ProveDrive(SbJob secure, DiskPin pin, PartitionInfo storage, Guid partUuid)
+        internal static void ProveDrive(SbJob secure, DiskPin pin, PartitionInfo storage, Guid partUuid)
         {
             try
             {

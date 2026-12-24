@@ -22,7 +22,9 @@ namespace Hades.Installer
                 case Page.Check: return new CheckPage(this);
                 case Page.Diag: return new DiagPage(this);
                 case Page.Copy: return new CopyPage(this);
+                case Page.Move: return new MovePage(this);
                 case Page.Setup: return new SetupPage(this);
+                case Page.Films: return new FilmsPage(this);
                 default: return new ToolsPage(this);
             }
         }
@@ -96,6 +98,27 @@ namespace Hades.Installer
             name = imagePath == null ? "" : ImageTitle(imagePath);
             bool usable = plan != null && (imageState == "ok" || imageState == "unchecked") && (origin == null || origin.Result != Origin.NoMatch);
             return usable ? plan : null;
+        }
+
+        // The space for films (PageFilms.cs): whether one is wanted, and how many GB of the drive are for Hades then (0: what suits it)
+        internal bool FilmsWanted;
+        internal int FilmsHades;
+
+        // The USB drive that is chosen, when it has room for one
+        internal DiskInfo FilmsDrive
+        {
+            get
+            {
+                var disk = list.SelectedItem as DiskInfo;
+                return Where == Place.Usb && disk != null && Films.Most(disk.Size) > 0 ? disk : null;
+            }
+        }
+
+        // The bytes of that drive that are for Hades in an installation from scratch, with a space for films behind them; 0: it has none
+        long FilmsOn()
+        {
+            DiskInfo d = FilmsWanted ? FilmsDrive : null;
+            return d == null ? 0 : (FilmsHades > 0 ? Math.Min(FilmsHades, Films.Most(d.Size)) : Films.Offered(d.Size)) * (1L << 30);
         }
 
         DiskInfo repair;        // the drive that the page of the check sent to be updated, until the disks are read (ShowDisks)

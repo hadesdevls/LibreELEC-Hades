@@ -34,6 +34,16 @@ namespace Hades.Installer
             var said = new List<HeroLine>();
             said.Add(new HeroLine("ok", updated ? L.F("On {0}, with your settings as they were. Checked by reading back what was written.", name)
                                                 : L.T("All that was written was read back, and it is the same")));
+            if (doneMoved != null)
+            {
+                said.Add(new HeroLine("move", L.T("With your settings, your add-ons and their accounts, and your library")));
+                said.Add(new HeroLine("note", L.T("The drive that you moved from is as it was, with your accounts on it: before you give it to somebody, take Hades " +
+                                                  "off it in Tools and format it whole, not with the quick format")));
+                if (doneMoved.Known == false)
+                    said.Add(new HeroLine("shield", L.T("With Secure Boot, the first start may ask whether this drive is yours: press Enter")));
+            }
+            if (doneFilms && doneMoved == null && !updated)
+                said.Add(new HeroLine("film", L.T("Your space for films is the drive “Films”: copy to it what you want to see in Hades")));
             // (what became of the folder of the diagnostics, and of the choices of the old boot menus: BootMenus)
             if (updated && doneDiag != null && doneDiag.Boot != null && doneDiag.Boot.Text().Length > 0) said.Add(new HeroLine("note", doneDiag.Boot.Text()));
             if (updated && doneDiag != null && doneDiag.Chosen != null && doneDiag.Chosen.Text().Length > 0) said.Add(new HeroLine("note", doneDiag.Chosen.Text()));
@@ -117,7 +127,11 @@ namespace Hades.Installer
                           ? L.F("Restart, and as soon as the PC turns on press {0} several times: it is the usual key of this make of PC.", pressed)
                           : L.T("Restart, and as soon as the PC turns on press the key of its boot menu several times (F8, F9, F11, F12 or Esc, by the maker)."),
                                   choose), updated), 0);
-            if (!updated)
+            if (doneMoved != null)
+                ends(step(L.T("It is your Hades, on another disk"),
+                          doneMoved.Grows ? L.T("It starts as it was. In its first start it takes the rest of the disk for itself, while you use it.")
+                                          : L.T("It starts as it was, with everything in its place."), true), 0);
+            else if (!updated)
                 // (an image with hades-bootnext restarts into itself on UEFI; an older one, or a start by BIOS, goes by the boot order)
                 ends(step(L.T("Hades guides you from there"),
                           L.Sentences(L.T("The first time, Hades prepares its space and restarts by itself; if Windows starts, choose Hades again."),
@@ -191,8 +205,10 @@ namespace Hades.Installer
         }
 
         // diag: what became of the folder hades-diag in an update; pace: how fast the drive was
-        public void ShowDone(DiskInfo disk, Place place, bool updated, DiagKeep diag = null, SbJob secure = null, Pace pace = null)
+        // moved: it was moved there from another disk
+        public void ShowDone(DiskInfo disk, Place place, bool updated, DiagKeep diag = null, SbJob secure = null, Pace pace = null, Mover.Result moved = null)
         {
+            doneMoved = moved;
             donePace = pace;
             doneSecure = secure;
             doneDisk = disk;

@@ -52,9 +52,12 @@ namespace Hades.Installer
             return pieces;
         }
 
-        public static List<DiskShare> Erased(DiskInfo d)
+        // films: the bytes that are for films (0: there is no space for them)
+        public static List<DiskShare> Erased(DiskInfo d, long films = 0)
         {
-            return new List<DiskShare> { new DiskShare("Hades", d.Size / 20, true), new DiskShare(Yours, d.Size) };
+            var pieces = new List<DiskShare> { new DiskShare("Hades", d.Size / 20, true), new DiskShare(Yours, d.Size - films) };
+            if (films > 0) pieces.Add(new DiskShare(L.T("Films"), films));
+            return pieces;
         }
 
         // The partition of that letter that much smaller, and the two of Hades after it

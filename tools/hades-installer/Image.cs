@@ -938,6 +938,16 @@ namespace Hades.Installer
             return patches;
         }
 
+        // The entries of the partition table of the image, and where they, those of its copy at the end and the header of that copy are
+        internal static byte[] TableEntries(ImagePlan plan, out long at, out long backupEntriesAt, out long backupAt)
+        {
+            Gpt primary = ReadGpt(plan.Head, Sector);
+            at = primary.EntriesLba * Sector;
+            backupAt = primary.AlternateLba * Sector;
+            backupEntriesAt = ReadGpt(plan.Tail, (int)(backupAt - (plan.Size - TailSize))).EntriesLba * Sector;
+            return Der.Slice(plan.Head, (int)at, (int)at + primary.Count * 128);
+        }
+
         static Patch Make(long offset, byte[] bytes)
         {
             var p = new Patch();
@@ -946,7 +956,7 @@ namespace Hades.Installer
             return p;
         }
 
-        static void Apply(List<Patch> patches, byte[] buffer, long bufferOffset, int count)
+        internal static void Apply(List<Patch> patches, byte[] buffer, long bufferOffset, int count)
         {
             if (patches == null) return;
             foreach (Patch p in patches)
@@ -969,21 +979,22 @@ namespace Hades.Installer
             internal SHA256 Sha = SHA256.Create();
         }
 
-        // The whole image to a disk.
+        // The whole image to a disk. films: what goes behind it, before its first megabyte (Films.Put), or null
         public static WriteResult WriteWhole(ImagePlan plan, Stream target, long capacity, List<Patch> patches,
-                                             Progress progress, Func<bool> cancelled)
+                                             Progress progress, Func<bool> cancelled, Films films = null)
         {
             var t = new Target();
             t.Stream = target;
             t.Capacity = capacity;
             t.From = 0;
             t.Length = plan.Size;
-            Write(plan, new[] { t }, patches, progress, cancelled);
+            Write(plan, new[] { t }, patches, progress, cancelled, films);
             return t.Result;
         }
 
-        // Parts of the image, each to its target, in one pass over the image; then each is read back.
-        public static void Write(ImagePlan plan, Target[] targets, List<Patch> patches, Progress progress, Func<bool> cancelled)
+        // Parts of the image, each to its target, in one pass over the image; then each is read back. films: with the first target,
+        // what goes behind the image.
+        public static void Write(ImagePlan plan, Target[] targets, List<Patch> patches, Progress progress, Func<bool> cancelled, Films films = null)
         {
             long total = 0;
             foreach (Target t in targets)
@@ -1036,6 +1047,7 @@ namespace Hades.Installer
                 }
                 if (offset != plan.Size) throw new InvalidDataException(Incomplete(offset, plan.Size));
             }
+            string behind = films == null ? null : Pieces.Write(null, targets[0].Stream, films.Pieces, films.Behind, null, cancelled);
             foreach (Target t in targets)
             {
                 t.Sha.TransformFinalBlock(new byte[0], 0, 0);
@@ -1054,6 +1066,11 @@ namespace Hades.Installer
                     if (progress != null) progress(Verifying, before + done, total);
                 }, cancelled);
                 checkedBytes += t.Length;
+            }
+            if (behind != null && Pieces.Read(targets[0].Stream, films.Pieces, null, cancelled) != behind)
+            {
+                Log.Line("the space for films is not what was written");
+                targets[0].Result.ReadBack = "";
             }
         }
 

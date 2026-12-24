@@ -42,7 +42,7 @@ namespace Hades.Installer
             worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
             {
                 busy = false;
-                removing = false;
+                removing = moving = false;
                 if (e.Error != null)
                 {
                     Log.Line("failed: " + e.Error);
@@ -60,6 +60,7 @@ namespace Hades.Installer
             worker.RunWorkerAsync();
         }
 
+        bool moving;             // what is done is moving Hades to another disk
         bool removing;           // what is done is removing Hades: its two stages, not those of writing an image
 
         // The stages that are on show while a disk is worked on, and where in the progress each of them starts (the
@@ -80,6 +81,11 @@ namespace Hades.Installer
                                         L.T("Reading it back and comparing it with the image") };
                 stages.Short = new[] { L.T("Prepare"), L.T("Write"), L.T("Check") };
                 stages.Cuts = new[] { 50, 600 };
+                if (moving)
+                {
+                    stages.Stages = new[] { L.T("Preparing the drive"), L.T("Copying Hades to it"), L.T("Reading it back and comparing it") };
+                    stages.Short = new[] { L.T("Prepare"), L.T("Copy"), L.T("Check") };
+                }
             }
             stages.Warning = L.T("Do not unplug the drive or turn the PC off.");
         }
@@ -122,12 +128,13 @@ namespace Hades.Installer
 
             // (the button is off for such a disk, and Operations.InstallWhole looks at the disk again and refuses)
             if (disk.Kept != null) return;
-            using (ConfirmForm confirm = AskErase(disk, notes))
+            long hades = FilmsOn();
+            using (ConfirmForm confirm = AskErase(disk, notes, hades > 0 ? new Films(disk.Size, hades).Size : 0))
                 if (confirm.ShowDialog(this) != DialogResult.OK) return;
             Log.Line("start whole " + place + ": disk " + disk.Number + " " + disk.Name + " <- " + image + (secureJob != null ? ", Secure Boot" : "") +
-                     (answers != null ? ", answers: " + answers.Fields() : ""));
-            Run(delegate { Operations.InstallWhole(disk, chosen, place, diagnose, Report, secureJob, pace, answers); },
-                delegate { doneSetup = answers != null; ShowDone(disk, place, false, null, secureJob, pace); });
+                     (answers != null ? ", answers: " + answers.Fields() : "") + (hades > 0 ? ", with a space for films behind " + hades + " bytes" : ""));
+            Run(delegate { Operations.InstallWhole(disk, chosen, place, diagnose, Report, secureJob, pace, answers, hades); },
+                delegate { doneFilms = hades > 0; doneSetup = answers != null; ShowDone(disk, place, false, null, secureJob, pace); });
         }
 
         void StartUpdate()
@@ -381,6 +388,32 @@ namespace Hades.Installer
             catch (Exception e) { Log.Line("secure boot: the pending request could not be looked at: " + e.Message); }
         }
 
+        // From the page that moves Hades: to the disk "to", with its question. take: the first drive is taken from the programs that have it open
+        internal void MoveTo(DiskInfo from, DiskInfo to, Mover.Offer offer, bool take = false)
+        {
+            if (busy || from == null || to == null) return;
+            if (!take)
+                using (ConfirmForm confirm = AskMove(from, to, offer.Films > 0 ? offer.Films + to.Size - offer.Need : 0))
+                    if (confirm.ShowDialog(this) != DialogResult.OK) return;
+            Log.Line("start move: disk " + from.Number + " " + from.Name + " -> disk " + to.Number + " " + to.Name + (take ? ", taking the first" : ""));
+            moving = true;
+            Run(delegate(object s, DoWorkEventArgs e) { e.Result = Mover.Run(from, to, Report, take); },
+                delegate(object result)
+                {
+                    doneSetup = false;
+                    ShowDone(to, Mover.PlaceOf(to), false, null, null, null, (Mover.Result)result);
+                },
+                delegate(Exception error)
+                {
+                    if (take || !(error is PartitionInUseException)) return false;
+                    bool wsl = Wsl.Running, taken;
+                    using (ConfirmForm ask = AskHold(from, wsl)) taken = ask.ShowDialog(this) == DialogResult.OK;
+                    Log.Line("the drive that it moves from is in use (WSL running: " + wsl + "): the user " + (taken ? "has it taken" : "leaves it as it is"));
+                    if (taken) MoveTo(from, to, offer, true);
+                    return true;
+                });
+        }
+
         // From the page of the tools: the drive that is chosen there
         internal void RemoveFrom(DiskInfo disk)
         {
@@ -411,7 +444,8 @@ namespace Hades.Installer
                 return;
             }
             List<string> deleted = RemovalLines(disk, system, storage, how, storageLabel);
-            using (ConfirmForm confirm = AskRemove(disk, place == Place.Usb, deleted, how == Operations.Removal.WholeDisk))
+            using (ConfirmForm confirm = AskRemove(disk, place == Place.Usb, deleted, how == Operations.Removal.WholeDisk,
+                                                        how == Operations.Removal.Partitions && Films.On(disk)))
                 if (confirm.ShowDialog(this) != DialogResult.OK) return;
             if (Test == null) AskClearPending();
             Log.Line("start uninstall: " + place + " disk " + disk.Number + " " + disk.Name + ", " + how + ": partitions " +

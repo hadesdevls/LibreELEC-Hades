@@ -250,7 +250,7 @@ namespace Hades.Installer
                 return L.T("It is on the list of protected disks of this PC.");
             if (place == Place.Usb)
             {
-                if (!d.Removable) return L.F("It is not connected by USB ({0}).", d.BusName);
+                if (!d.Removable && !(AllowVirtual && d.Virtual)) return L.F("It is not connected by USB ({0}).", d.BusName);
             }
             else if (!(d.Fixed || (AllowVirtual && d.Virtual)))
                 return d.Removable ? L.T("It is connected by USB: choose \"On a USB drive\".")
@@ -1096,6 +1096,51 @@ namespace Hades.Installer
             return f;
         }
 
+        // A partition of a disk that is only read (Mover), through a handle with no right to write: its volume locked, so that no program
+        // writes on it while the handle is open. take: where a program has it open, the volume is taken from it (dismounted, as "format /X"
+        // does); else PartitionInUseException. null where Windows has no volume of it that can be locked (the storage, an ext4).
+        public static FileStream Hold(int disk, PartitionInfo p, bool take, DiskPin pin)
+        {
+            string name = "partition " + disk + "/" + p.Number;
+            FileStream f;
+            try { f = Open(@"\\.\Harddisk" + disk + "Partition" + p.Number, false); }
+            catch (Win32Exception e)
+            {
+                Log.Line(name + ": not opened to be held (" + e.NativeErrorCode + ")");
+                return null;
+            }
+            bool locked = false, dismounted = false;
+            int error = 0;
+            uint returned;
+            try
+            {
+                pin.Owns(f.SafeFileHandle, p.Number);
+                for (int attempt = 0; attempt < 8 && !locked; ++attempt)
+                {
+                    // (one that was just plugged in is often being looked at by the antivirus: that passes)
+                    if (attempt > 0) System.Threading.Thread.Sleep(500);
+                    if (attempt == 4 && !take) break;
+                    if (attempt >= 4) dismounted |= DeviceIoControl(f.SafeFileHandle, FsctlDismountVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero);
+                    locked = DeviceIoControl(f.SafeFileHandle, FsctlLockVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero);
+                    error = locked ? 0 : Marshal.GetLastWin32Error();
+                    if (!locked && error != ErrorAccessDenied) break; // not "in use": waiting does not help
+                }
+                Log.Line(name + (p.Letter != '\0' ? " (" + p.Letter + ":)" : "") + ", only to be read: locked " + locked + (locked ? "" : " (" + error + ")") +
+                         (dismounted ? ", taken from what had it open" : ""));
+                if (locked) return f;
+                if (error == ErrorAccessDenied || p.Letter != '\0')
+                    throw new PartitionInUseException(L.T("Windows is using that drive. Close the File Explorer windows and the programs that have it open (if you " +
+                                                          "have just plugged it in, wait half a minute) and try again. Nothing was written."));
+            }
+            catch
+            {
+                f.Dispose();
+                throw;
+            }
+            f.Dispose();
+            return null;
+        }
+
         // Before a disk is erased whole, for each of its partitions: what its file system still had to write is
         // written out (its cache flushed through a handle of the volume), the volume is locked where Windows grants
         // it (nothing has it open), and dismounted, locked or not, as "format /X" does. A program that has a folder
@@ -1326,6 +1371,13 @@ namespace Hades.Installer
         {
             Check();
             Native.FlushAndDismount(Disk.Number, p, this);
+        }
+
+        // A partition that is going to be read, held so that no program writes on it (Native.Hold); null where Windows has nothing of it
+        public FileStream Hold(PartitionInfo p, bool take)
+        {
+            Check();
+            return Native.Hold(Disk.Number, p, take, this);
         }
 
         // The GUID that the partition table gives the partition that starts at offset (FirmwareBoot.PartitionGuid), when this is

@@ -1168,6 +1168,9 @@ namespace Hades.Installer
                     // ---- Secure Boot: an install with the box ticked, and updates with it and without it, with the request to the firmware going to a firmware
                     // in memory (the real one is never written by a test). Last, with installs of its own.
                     SecureBoot(plan, check, say, ref notRun);
+
+                    // ---- a space for films, and moving to another virtual disk (MoveTests.cs)
+                    Moves(directory, plan, check, say);
                 }
                 catch (Exception e)
                 {
