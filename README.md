@@ -187,7 +187,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 - [Building from source](docs/building.md).
 - [Changelog](CHANGELOG.md), [Credits](CREDITS.md), [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
-Hades 3.0 uses LibreELEC `master` through d6cd2fb6b295 (13.0 in development), Kodi 22 (`Piers` through 6f3170b16c97) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, with later fixes from its development branch, Mesa 26.3.3, libplacebo through aaafef9d3f42 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
+Hades 3.0 uses LibreELEC `master` through b18c00bc493e (13.0 in development), Kodi 22 (`Piers` through 6f3170b16c97) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, with later fixes from its development branch, Mesa 26.3.3, libplacebo through aaafef9d3f42 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
 
 ## Why the screen says "LibreELEC Hades"
 
