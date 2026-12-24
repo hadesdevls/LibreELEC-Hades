@@ -64,7 +64,7 @@
 #           what is let through is checked as well as what is kept out. And the other way: one mutant for each check
 #           marked "seal-check:" in the header (seal_rules.py), built in place of it, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
 # pconcommon and sealrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -111,6 +111,7 @@ kernel_archive() {
     mkdir "$subset/source" &&
       tar -xf "$tb" --strip-components=1 -C "$subset/source" --wildcards \
           '*/drivers/gpu/drm/amd/display/*' '*/drivers/gpu/drm/amd/include/*' '*/include/linux/hdmi.h' \
+          '*/sound/hda/codecs/hdmi/'{hdmi,intelhdmi,eld}.c \
           '*/drivers/gpu/drm/i915/display/intel_'{audio,ddi,dp,hdmi,lspcon,color}.c &&
       tar -cf "$subset/part" -C "$subset" source &&
       tar -df "$subset/part" -C "$subset" &&
@@ -120,6 +121,23 @@ kernel_archive() {
   fi
   sha256sum -c --status "$archive.sha256" || { echo "kernel subset differs"; return 1; }
   echo "$archive"
+}
+
+stage_intelhdmi() {
+  local T=$RG_W/le S=$RG_W/hdmi L=$RG_W/logs/intelhdmi.log tb
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item intelhdmi FAILED "no kernel recipe"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item intelhdmi FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/sound/hda/codecs/hdmi/'{hdmi,intelhdmi,eld}.c ||
+    { rg_item intelhdmi FAILED "unpack $tb"; return 1; }
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/intel_audio.py" "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_last "$L")" = 'PASS: Intel HDMI audio' ] &&
+     ! grep -aq '^FAIL' "$L"; then
+    rg_item intelhdmi PASSED "Intel HDMI audio, hotplug and stream setup"
+  else
+    rg_item intelhdmi FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
+  fi
+  rg_rm "$T" "$S"
 }
 
 stage_dcnhdr10plus() {
@@ -137,6 +155,21 @@ stage_dcnhdr10plus() {
     rg_item dcnhdr10plus PASSED "$(grep -a -m1 'functions of DCN' "$L"); $(grep -a -m1 '^patches' "$L")"
   else
     rg_item dcnhdr10plus FAILED "exit $(rg_exit "$L"); $(grep -a 'functions of DCN' "$L"); $(grep -a '^WITHOUT' "$L" | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # Keep the patched encoders. Compare their slots with the capability of the
+  # connector built from the very same recipe, including its negative cases.
+  L=$RG_W/logs/amdhdmislots.log
+  if tar -xf "$tb" --strip-components=1 -C "$S" --wildcards \
+      '*/drivers/gpu/drm/amd/display/amdgpu_dm/'{amdgpu_dm.c,amdgpu_dm.h,amdgpu_dm_connector.c} \
+      '*/drivers/gpu/drm/amd/display/include/'{dal_types.h,signal_types.h}; then
+    rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/amd_slots.py" "$S"
+    if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_last "$L")" = 'PASS: AMD HDMI slots and admission' ]; then
+      rg_item amdhdmislots PASSED "AMD HDMI slots and admission"
+    else
+      rg_item amdhdmislots FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
+    fi
+  else
+    rg_item amdhdmislots FAILED "unpack display manager"
   fi
   # the other way: DCN 6.0 as it was before the patch covered it
   L=$RG_W/logs/dcnhdr10plus-mutant.log
@@ -592,4 +625,4 @@ stage_sealrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules" "$@"
+rg_main "dcnhdr10plus intelhdmi pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules" "$@"
