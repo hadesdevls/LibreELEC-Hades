@@ -11,7 +11,8 @@
  *
  *   layout ring|side|card|plain   ring: a progress in the middle, its text under it. side: the mark at the left, the
  *                                 text and its cards at the right. card: the picture of the start (splash) with a card
- *                                 over its lower part. plain: black, with one card's worth of text in the middle.
+ *                                 under its name. plain: black, with one card's worth of text in the middle. A card that
+ *                                 is alone in the middle (ring, card) is as wide as what it says.
  *   lang <es_es>                  of the texts, and which way they run
  *   splash <prefix> <fit|stretch> the picture of the layout card (picture.h, picture_choose())
  *   title <text>    line <text>   (as many lines as needed: each its own paragraph)
@@ -22,6 +23,9 @@
  *   step <done|now|next> <text>   the steps of the whole, side by side
  *   card <icon> <plain|on>        a card, which the lines cardtitle and cardline after it fill; "on" is the white one
  *   cardtitle <text>    cardline <text>    cardwarning <text>   (a cardline that is to be seen first)
+ *   carddigits <text>             a code, each digit in a place of its own, from left to right in every language: "." (U+00B7)
+ *                                 is a place that is left, a round dot (U+2022) one whose digit is not shown, [6] the digit
+ *                                 that is being chosen and _ the place where the next one goes; spaces part its groups
  *   bar <kept|free|ours> <n> [<text>]   a part of a bar under the lines of the card, as wide as its share of all of
  *                                 them, and what it is, under the bar
  *   more <up|down>                in the place of a card: there are more of them above, or below
@@ -72,7 +76,7 @@ struct scene_card {
 	bool on, code;
 	char title[S_TEXT];
 	char line[S_LINES][S_TEXT];
-	bool warning[S_LINES]; /* of its lines */
+	bool warning[S_LINES], digits[S_LINES]; /* of its lines */
 	int lines;
 	char keys[S_KEYS]; /* U D L R, k for ok */
 	int nkeys, typed, right; /* the keys pressed, and how many of them, from the first, are the ones shown */

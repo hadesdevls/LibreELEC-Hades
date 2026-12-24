@@ -249,8 +249,10 @@ int scene_read(struct studio *s, const char *text, const char *display, struct s
 			card->on = n > 2 && !strcmp(f[2], "on");
 		} else if (!strcmp(f[0], "cardtitle") && card) {
 			field_text(s, out, f + 1, n - 1, card->title, sizeof(card->title));
-		} else if ((!strcmp(f[0], "cardline") || !strcmp(f[0], "cardwarning")) && card && card->lines < S_LINES) {
+		} else if ((!strcmp(f[0], "cardline") || !strcmp(f[0], "cardwarning") || !strcmp(f[0], "carddigits")) && card &&
+			   card->lines < S_LINES) {
 			card->warning[card->lines] = f[0][4] == 'w';
+			card->digits[card->lines] = f[0][4] == 'd';
 			field_text(s, out, f + 1, n - 1, card->line[card->lines], S_TEXT);
 			card->lines += card->line[card->lines][0] != 0;
 		} else if (!strcmp(f[0], "more") && n > 1 && out->cards < S_CARDS) {
@@ -294,35 +296,55 @@ struct desk {
 	bool rtl;
 };
 
-/* A paragraph at (x, y) in units of the design; how high it is. draw false: only that. */
-static float words(struct desk *d, const char *t, float px, enum weight w, float leading, float x, float y, float wide,
-		   int most, enum align align, uint32_t rgb, bool draw)
+/* the text of the block b again in lines no wider than wide: does it take as many of them? Then it is in b */
+static bool narrower(struct desk *d, const char *t, enum weight w, float leading, float wide, struct block *b)
+{
+	struct block n, old = *b;
+
+	if (type_set(d->s->type, d->sc->lang, t, b->px, w, leading, 0, wide, &n))
+		return false;
+	if (n.nl > b->nl || n.width > wide + 1) {
+		block_free(&n);
+		return false;
+	}
+	*b = n;
+	block_free(&old);
+	return true;
+}
+
+/* A paragraph at (x, y) in units of the design; how high it is. draw false: only that. With width it is in a card that is
+ * as wide as what it says: how wide it has to be at least, and then how wide it is. */
+static float words_wide(struct desk *d, const char *t, float px, enum weight w, float leading, float x, float y, float wide,
+			int most, enum align align, uint32_t rgb, bool draw, float *width)
 {
 	struct block b;
 	float h;
 
-	if (!*t || type_fit(d->s->type, d->sc->lang, t, px * d->k, w, leading, wide * d->k, most, 0.72f, &b))
+	if (!*t || type_fit(d->s->type, d->sc->lang, t, px * d->k, w, leading, wide * d->k, most, 0.72f, &b)) {
+		if (width)
+			*width = 0;
 		return 0;
-	/* (in the middle, lines of much the same length: as narrow as it goes without another line) */
-	if (align == AT_CENTER && b.nl > 1) {
-		float lo = b.width / 2, hi = b.width, sized = b.px;
-		struct block n;
+	}
+	if (b.nl > 1 && !b.cut && (align == AT_CENTER || width)) {
+		/* (lines of much the same length: as narrow as it goes without another line) */
+		float lo = fmaxf(b.width / 2, width ? *width * d->k - 1 : 0), hi = b.width;
 
 		while (hi - lo > 8 * d->k) {
 			float at = (lo + hi) / 2;
 
-			if (type_set(d->s->type, d->sc->lang, t, sized, w, leading, 0, at, &n))
-				break;
-			if (n.nl <= b.nl && n.width <= at + 1) {
-				struct block old = b;
-
-				b = n;
-				n = old;
+			if (narrower(d, t, w, leading, at, &b))
 				hi = at;
-			} else {
+			else
 				lo = at;
-			}
-			block_free(&n);
+		}
+	} else if (b.nl > 1 && !b.cut) {
+		/* (the last line would be a word or two alone: a little narrower, so that it is not) */
+		float at = b.width;
+
+		while (b.l[b.nl - 1].width < 0.25f * b.width && at > 0.7f * b.width) {
+			at -= 12 * d->k;
+			if (at < b.width && !narrower(d, t, w, leading, at, &b))
+				break;
 		}
 	}
 	if (draw)
@@ -330,8 +352,16 @@ static float words(struct desk *d, const char *t, float px, enum weight w, float
 	if (b.cut)
 		d->s->lost = true;
 	h = b.height / d->k;
+	if (width)
+		*width = b.width / d->k;
 	block_free(&b);
 	return h;
+}
+
+static float words(struct desk *d, const char *t, float px, enum weight w, float leading, float x, float y, float wide,
+		   int most, enum align align, uint32_t rgb, bool draw)
+{
+	return words_wide(d, t, px, w, leading, x, y, wide, most, align, rgb, draw, NULL);
 }
 
 /* where something that is w wide goes, x from the side where a line starts */
@@ -346,6 +376,63 @@ static float side(const struct desk *d, float x, float w, float within, float at
 #define BAR 22.0f
 #define LEGEND 24.0f
 #define MORE 30.0f
+
+/* A code (carddigits) at (x, y), in no more than wide; how high it is, and how wide in width. A short one, which somebody
+ * has to remember or type elsewhere, is larger. */
+static float digits(struct desk *d, const char *t, float x, float y, float wide, bool on, bool draw, float *width)
+{
+	uint32_t ink = on ? C_ON_FOCUS : C_TEXT, faint = on ? 0xb4b3ae : 0x5b5e68;
+	float cell, places = 0, h, at = 0;
+	const char *p;
+	int gaps = 0;
+	bool large;
+
+	for (p = t; *p; p++) {
+		if (*p == ' ')
+			gaps += p[1] != ' ';
+		else if (*p != '[' && *p != ']' && (*p & 0xc0) != 0x80)
+			places++;
+	}
+	large = places <= 8 && !gaps;
+	cell = fminf(large ? 50 : 27, wide / fmaxf(1, places + 1.4f * gaps));
+	h = cell * (large ? 1.28f : 1.7f);
+	*width = (places + 1.4f * gaps) * cell;
+	if (!draw)
+		return h;
+	x = side(d, large ? -0.17f * cell : 0, *width, wide, x);
+	for (p = t; *p; p++) {
+		bool chosen = *p == '[' || *p == '_';
+		float cx = x + at + cell / 2, cy = y + h / 2;
+
+		if (*p == ' ') {
+			at += p[1] != ' ' ? 1.4f * cell : 0;
+			continue;
+		}
+		if (chosen)
+			paint_plate(d->c, (cx - cell / 2 - 1) * d->k, (cy - h * 0.46f) * d->k, (cell + 2) * d->k, h * 0.92f * d->k,
+				    cell * 0.34f * d->k, C_WARM, 1, 0, 0);
+		p += *p == '[';
+		if (isdigit((unsigned char)*p)) {
+			char one[2] = { *p, 0 };
+			struct block b;
+
+			if (!type_set(d->s->type, ENGLISH, one, cell * (large ? 1.32f : 1.45f) * d->k, large ? MEDIUM : REGULAR, 1, 0, 0, &b)) {
+				type_draw(d->c, d->s->type, &b, cx * d->k - b.width / 2, cy * d->k - b.height / 2, b.width, AT_CENTER,
+					  chosen ? C_ON_FOCUS : ink, 1);
+				block_free(&b);
+			}
+		} else if (!strncmp(p, "\u2022", 3)) {
+			paint_dot(d->c, cx * d->k, cy * d->k, cell * 0.27f * d->k, ink, 1);
+		} else if (*p != '_') {
+			paint_dot(d->c, cx * d->k, cy * d->k, cell * 0.11f * d->k, faint, 1);
+		}
+		while ((p[1] & 0xc0) == 0x80)
+			p++;
+		p += p[1] == ']';
+		at += cell;
+	}
+	return h;
+}
 
 /* the parts of a disk, side by side, and what each is under them; how high that is */
 static float bar_draw(struct desk *d, const struct scene_card *k, float x, float y, float w, uint32_t soft, bool draw)
@@ -400,23 +487,49 @@ static float bar_draw(struct desk *d, const struct scene_card *k, float x, float
 	return h;
 }
 
-static float card_draw(struct desk *d, const struct scene_card *k, float x, float y, float w, bool draw)
+/* the room over a line of a card */
+static float above(const struct scene_card *k, int i)
+{
+	if (!i && !k->title[0])
+		return 0;
+	return k->digits[i] != (i && k->digits[i - 1]) ? 14 : 4;
+}
+
+/* hug: the card is as wide as what it says, in the middle of w (one with a code of squares, keys or a bar takes all of it) */
+static float card_draw(struct desk *d, const struct scene_card *k, float x, float y, float w, bool hug, bool draw)
 {
 	float code = 264, lead = k->code ? code + 30 : k->icon[0] ? ICON + 28 : 0, tw = w - 2 * PAD - lead, h = 0, th[S_LINES + 1];
 	uint32_t strong = k->on ? C_ON_FOCUS : C_TEXT, soft = k->on ? C_ON_SOFT : C_SOFT, warning = k->on ? C_ON_WARNING : C_WARNING;
-	float tx = side(d, PAD + lead, tw, w, x), all;
+	float tx, all, most = 0, is, *said;
 	int i, per = (int)((tw + 12) / (KEY + 12));
+
+	hug = hug && !k->code && !k->nkeys && !k->bars;
+	said = hug ? &is : NULL;
 
 	if (k->more) {
 		if (draw)
 			paint_icon(d->c, k->more == 'u' ? "up" : "down", (x + (w - MORE) / 2) * d->k, y * d->k, MORE * d->k, C_SOFT, 1);
 		return MORE;
 	}
-	th[0] = words(d, k->title, 34, MEDIUM, 1.22f, 0, 0, tw, 3, AT_START, 0, false);
+	is = 0;
+	if (hug)
+		for (i = 0; i < k->lines; i++)
+			if (k->digits[i]) {
+				digits(d, k->line[i], 0, 0, tw, k->on, false, &is);
+				most = fmaxf(most, is);
+			}
+	is = most;
+	th[0] = words_wide(d, k->title, 34, MEDIUM, 1.22f, 0, 0, tw, 3, AT_START, 0, false, said);
 	h = th[0];
+	most = fmaxf(most, is);
 	for (i = 0; i < k->lines; i++) {
-		th[i + 1] = words(d, k->line[i], 26, REGULAR, 1.30f, 0, 0, tw, 8, AT_START, 0, false);
-		h += th[i + 1] + (i || k->title[0] ? 4 : 0);
+		is = most;
+		if (k->digits[i])
+			th[i + 1] = digits(d, k->line[i], 0, 0, tw, k->on, false, &is);
+		else
+			th[i + 1] = words_wide(d, k->line[i], 26, REGULAR, 1.30f, 0, 0, tw, 8, AT_START, 0, false, said);
+		h += th[i + 1] + above(k, i);
+		most = fmaxf(most, is);
 	}
 	if (k->nkeys)
 		h += 18 + ceilf((float)k->nkeys / per) * (KEY + 12) - 12;
@@ -425,6 +538,18 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 	all = fmaxf(h, k->code ? code : ICON) + 2 * (k->code ? 26 : PAD - 6);
 	if (!draw)
 		return all;
+	if (hug) {
+		/* (the sign at the side has room of its own there already: the words are a little farther from the other) */
+		float wide = fminf(w, most + 2 * PAD + lead + (lead > 0 ? 10 : 0));
+
+		x += (w - wide) / 2;
+		w = wide;
+		tx = side(d, PAD + lead, tw, w, x);
+		if (d->rtl)
+			tx = x + w - PAD - lead - tw;
+	} else {
+		tx = side(d, PAD + lead, tw, w, x);
+	}
 	paint_plate(d->c, x * d->k, y * d->k, w * d->k, all * d->k, PAD * d->k, k->on ? C_TEXT : C_PLATE, 1,
 		    k->on ? 0 : fmaxf(1, 1.6f * d->k), C_EDGE);
 	if (k->code)
@@ -434,11 +559,15 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 		paint_icon(d->c, k->icon, side(d, PAD, ICON, w, x) * d->k, (y + (all - ICON) / 2) * d->k, ICON * d->k,
 			   !strcmp(k->icon, "warn") ? warning : k->on ? C_ON_FOCUS : C_WARM, 1);
 	y += (all - h) / 2;
-	words(d, k->title, 34, MEDIUM, 1.22f, tx, y, tw, 3, AT_START, strong, true);
+	words_wide(d, k->title, 34, MEDIUM, 1.22f, tx, y, tw, 3, AT_START, strong, true, said);
 	y += th[0];
 	for (i = 0; i < k->lines; i++) {
-		y += i || k->title[0] ? 4 : 0;
-		words(d, k->line[i], 26, REGULAR, 1.30f, tx, y, tw, 8, AT_START, k->warning[i] ? warning : soft, true);
+		y += above(k, i);
+		is = most;
+		if (k->digits[i])
+			digits(d, k->line[i], tx, y, tw, k->on, true, &is);
+		else
+			words_wide(d, k->line[i], 26, REGULAR, 1.30f, tx, y, tw, 8, AT_START, k->warning[i] ? warning : soft, true, said);
 		y += th[i + 1];
 	}
 	if (k->bars)
@@ -477,7 +606,7 @@ static float column(struct desk *d, float x, float y, float w, enum align align,
 		y += 28;
 	for (i = 0; i < sc->cards; i++) {
 		y += i ? 18 : 0;
-		y += card_draw(d, &sc->card[i], x, y, w, draw);
+		y += card_draw(d, &sc->card[i], x, y, w, align == AT_CENTER && sc->cards == 1, draw);
 	}
 	return y - from;
 }
@@ -523,6 +652,8 @@ static void steps(struct desk *d, float y)
 #define RING 220.0f
 #define RING_WIDE 1400
 #define EDGE 60.0f
+#define UNDER 0.27f /* the part of the picture of the start that is under its name */
+#define GROWN 1.15f /* a card there is larger than among others */
 
 /* how wide the card over the picture of the start is */
 static float card_wide(const struct desk *d)
@@ -561,7 +692,7 @@ static float over(struct desk *d)
 		return column(d, 0, 0, side_wide(d), AT_START, false) + EDGE - d->H;
 	case L_CARD:
 		/* (the mark and the name of the picture of the start stay as they are) */
-		return column(d, 0, 0, card_wide(d), AT_CENTER, false) + EDGE - 0.27f * d->H;
+		return GROWN * column(d, 0, 0, card_wide(d) / GROWN, AT_CENTER, false) + EDGE - UNDER * d->H;
 	default:
 		return column(d, 0, 0, fminf(d->W - 200, 1100) - (d->sc->cards ? 136 : 0), AT_CENTER, false) + 2 * EDGE - d->H;
 	}
@@ -722,9 +853,13 @@ int scene_draw(struct studio *s, const struct scene *sc, struct canvas *c, struc
 		} else {
 			paint_mark(c, c->w / 2.0f, c->h * 0.42f, 118 * d.k, 0);
 		}
-		w = card_wide(&d);
+		w = card_wide(&d) / GROWN;
+		d.k *= GROWN;
+		d.W /= GROWN;
+		d.H /= GROWN;
 		h = column(&d, 0, 0, w, AT_CENTER, false);
-		column(&d, (d.W - w) / 2, d.H - EDGE - h, w, AT_CENTER, true);
+		/* (in the middle of what is left under the name) */
+		column(&d, (d.W - w) / 2, (1 - UNDER) * d.H + fmaxf(0, UNDER * d.H - h) / 2, w, AT_CENTER, true);
 	}
 	(void)err, (void)errlen;
 	return 0;

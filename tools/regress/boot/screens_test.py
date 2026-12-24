@@ -241,7 +241,7 @@ SCREENS = {
     'system': ['layout\tside', 'title\t34765', 'line\t34766', 'card\tenter\ton', 'cardtitle\t34767', 'cardline\t34738', KEYS,
                'card\tenter\tplain', 'cardline\t34768', KEYS, 'count\t60'],
     'back-ask': ['layout\tside', 'title\t34724', 'line\t34774', 'card\tenter\ton', 'cardline\t34738', KEYS, 'count\t60'],
-    'blue': ['layout\tring', 'title\t34769', 'line\t34770\tEnroll MOK', 'card\tlock\ton', 'cardtitle\t=4821',
+    'blue': ['layout\tring', 'title\t34769', 'line\t34770\tEnroll MOK', 'card\tlock\ton', 'carddigits\t=4821',
              'cardline\t34771', 'count\t30'],
     'renewed': ['layout\tcard', 'card\tlock\tplain', 'cardline\t34772'],
     'menus': ['layout\tring', 'title\t34773', 'line\t34723', 'spin'],
@@ -277,11 +277,11 @@ OPENS, ASKS = ('34820', '34821\t600'), ('34822\t300',)
 
 def typed(title, lines, digits, ends, *said):
     return ['layout\tside', 'title\t%d' % title, *('line\t%d' % n for n in lines), 'card\tenter\ton', *('cardline\t%d' % n for n in said),
-            *('cardline\t=' + d for d in digits), 'cardline\t34816', 'card\tinfo\tplain', *('cardline\t' + e for e in ends),
+            *('carddigits\t=' + d for d in digits), 'cardline\t34816', 'card\tinfo\tplain', *('cardline\t' + e for e in ends),
             'count\t' + ends[-1].split('\t')[1]]
 
 
-GROUPS = ['   '.join(['123456'] * 4), '   '.join(['123456'] * 3 + ['12345[6]'])]
+GROUPS = ['   '.join(['123456'] * 4), '   '.join(['123456', '12[5]···', '······', '······'])]
 SCREENS.update({
     'crypt-open': typed(34812, (34818, 34814, 34813), GROUPS, OPENS, 34817),
     'crypt-pin': typed(34812, (34819, 34815), ['\u2022' * 32], OPENS),
@@ -539,6 +539,40 @@ def main():
             over, there = line_over('line-' + lang, words), line_over('line-' + lang, gap)
             check(f'{lang}: the line of light is not over the words', over < 1.5, f'{over:.1f} of 255 at its most')
             check(f'{lang}: and it is beside the eclipse, where it is seen (spoiled)', there > 3, f'{there:.1f} of 255')
+
+    # -- a card that is alone in the middle, and the digits of a code
+    from PIL import Image
+
+    def near(name, colour, rows=(0, 1)):
+        '''the columns, from the left and from the right, and how many points, that are of that colour in those rows'''
+        with Image.open(os.path.join(WORK, name + '.ppm')) as p:
+            w, h = p.size
+            px, want = p.convert('RGB').crop((0, int(rows[0] * h), w, int(rows[1] * h))).tobytes(), bytes(colour)
+        at = [i // 3 % w for i in range(0, len(px), 3) if px[i:i + 3] == want]
+        return (min(at), w - 1 - max(at), len(at)) if at else (0, 0, 0)
+    plate, warm = (0x17, 0x18, 0x1d), (0xff, 0xde, 0xb3)
+    several = SCREENS['there'] + ['card\tinfo\tplain', 'cardline\t34756']
+    got = draw(KIT, [(f'card-{lang}', SCREENS['there'], lang, 1920, 1080, 0, True) for lang in (ltr, rtl)] +
+               [('cards', several, ltr, 1920, 1080, 0, True)])
+    ok = not isinstance(got, str)
+    check('a card alone and two of them are drawn', ok, str(got)[:300])
+    for lang in (ltr, rtl) if ok else ():
+        left, right, _ = near('card-' + lang, plate, (0.75, 1))
+        check(f'{lang}: a card alone is as wide as what it says, in the middle', left > 480 and abs(left - right) < 4, f'{left} and {right} of 1920 at its sides')
+    if ok:
+        left, right, _ = near('cards', plate, (0.75, 1))
+        check('and two of them are wider, as there is room (spoiled)', 0 < left < near('card-' + ltr, plate, (0.75, 1))[0] - 50, f'{left} and {right}')
+    codes = {'chosen': '12[5]···', 'later': '125[5]··', 'next': '12_···', 'none': '125···'}
+    got = draw(KIT, [(f'digits-{name}-{lang}', ['layout\tring', 'title\t34812', 'card\t-\ton', 'carddigits\t=' + code], lang, 1920, 1080, 0, True)
+                     for lang in (ltr, rtl) for name, code in codes.items()])
+    ok = not isinstance(got, str)
+    check('the digits of a code are drawn', ok, str(got)[:300])
+    for lang in (ltr, rtl) if ok else ():
+        size = {name: near(f'digits-{name}-{lang}', warm) for name in codes}
+        check(f'{lang}: the digit that is being chosen stands on a plate, and so does the place of the next one',
+              size['chosen'][2] > 500 and size['next'][2] > size['chosen'][2], str(size))
+        check(f'{lang}: the one after it is at its right, in every language', size['later'][0] > size['chosen'][0] + 15, f"{size['chosen'][0]}, {size['later'][0]}")
+        check(f'{lang}: and there is no such plate where none is chosen (spoiled)', size['none'][2] == 0, str(size['none']))
 
     # -- the code
     address = re.search(r'^HADES_HELP_ADDRESS="(.*)"$', read('packages/sysutils/hades-picture/package.mk'), re.M)[1]
