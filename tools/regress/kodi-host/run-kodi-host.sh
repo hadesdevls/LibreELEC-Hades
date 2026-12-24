@@ -113,7 +113,9 @@
 #             the short press of each key as before, in Kodi's default keymaps), the sentence of its overview and the
 #             frames that Kodi loses (verdict_test.cpp: CLostFrames of HadesPlayerInfo.h, only sustained loss in
 #             steady playback is said, with its cause; lost_frames_src.py: what the window system samples and when it
-#             starts again; check_verdict_test.py: the sentence as Check this setup says it, LibreELEC-settings-9087,
+#             starts again; 3.0: sound_changes_test.cpp, which settings of the user change the sound,
+#             light_seen_test.cpp, the light of a film as it plays, and panel_facts_src.py, what the window system tells
+#             both; check_verdict_test.py: the sentence as Check this setup says it, LibreELEC-settings-9087,
 #             and the same with 9087 reversed, which must fail; 2.0: every sentence of HadesSumSubVar, also those chosen
 #             by the argument of their code, 9440, and the same with it reversed; 3.0: an HDR10+ video that goes out
 #             as HDR10, why and what would carry the data of its scenes, 9942; what does not keep up with a 3D video, 9943, and the same with each reversed), the settings that change the picture
@@ -1417,7 +1419,10 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # order fail; not with -Werror: guilib/DispResource.h as it is)
       disp_loss_order) $CXX -Wshadow $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I $X $H/disp_loss_order_test.cpp \
                   $X/platform/posix/threads/RecursiveMutex.cpp -o $D/t ;;
-      picture_defaults|subtitle_bars|subtitle_bars_mode|info_refresh|verdict) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/${t}_test.cpp -o $D/t ;;
+      picture_defaults|sound_changes|subtitle_bars|subtitle_bars_mode|info_refresh|verdict) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/${t}_test.cpp -o $D/t ;;
+      # (3.0: the light of a film as it plays, DoviL1Seen.h, and the graph that DoviL1GraphDraw.cpp makes of it)
+      light_seen) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/light_seen_test.cpp \
+                  $X/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp -o $D/t ;;
       # (1.3.2, issue #37: the black adjustment that most likely cannot act, in kodi.log; with the source of the tree)
       dv_black_hold) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/dv_black_hold_test.cpp -o $D/t ;;
       # (Hades 1.2.3: the pictures left out before the first one of a video is shown, StartSkips.h; with the source of
@@ -1457,6 +1462,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # MeasuredLatency.h; with the source of WinSystemGbmGLESContext.cpp and RenderManager.cpp)
       measured_latency) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/measured_latency_test.cpp -o $D/t ;;
       lost_frames_src) cp $S/ux/lost_frames_src.py $D/t ;;
+      panel_facts_src) cp $S/ux/panel_facts_src.py $D/t ;;
       # (1.3: SDR in a wide container, DCI-P3 as well as BT.2020: the composite's flag)
       sdrwide_src) cp $S/ux/sdrwide_src.py $D/t ;;
       # (1.3: the key that opens the player information on its Dolby Vision page)
@@ -1739,7 +1745,7 @@ run() {
     projector_src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
     by_hand_src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
     ui3d_src) $RG_PY $D/t $K $H/../../../packages/mediacenter ;;
-    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
+    lut_src|info_refresh_src|keymap_check|lost_frames_src|panel_facts_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|hdr10plusdp_src|dvtrydisplay_src|dvprofile20_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     udf-lifetime|udf-lifetime-tsan)
@@ -1892,6 +1898,7 @@ pass_re() {
     info_refresh_src) echo '^INFO-REFRESH-SRC PASSED$' ;;
     keymap_check) echo '^KEYMAP-CHECK PASSED$' ;;
     lost_frames_src) echo '^LOST-FRAMES-SRC PASSED$' ;;
+    panel_facts_src) echo '^PANEL-FACTS-SRC PASSED$' ;;
     sdrwide_src) echo '^SDRWIDE-SRC PASSED$' ;;
     dvpage_src) echo '^DVPAGE-SRC PASSED$' ;;
     held_sound_src) echo '^HELD-SOUND-SRC PASSED$' ;;
@@ -1912,7 +1919,7 @@ pass_re() {
     bluray_analysis) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     filecache|cacheturns) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     netcache) echo '^NETCACHE PASSED: [0-9]+ of [0-9]+$' ;;
-    picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
+    picture_defaults|sound_changes|light_seen|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
     vrr_pacer) echo '^interval against the one asked for: ' ;;
     chroma_start) echo '^CHROMA-START PASSED$' ;;
@@ -2777,10 +2784,10 @@ check_summary() {
 stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
-  check fadelabel textbox audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
+  check fadelabel textbox audio-follow audio-kept picture_defaults sound_changes light_seen panel_facts_src start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
     verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
     subtitle_bars_mode subtitle_bars_src settings_default_src
-  mutants fadelabel textbox audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
+  mutants fadelabel textbox audio-follow audio-kept picture_defaults sound_changes light_seen panel_facts_src start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
     verdict lost_frames_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
     subtitle_bars_mode subtitle_bars_src settings_default_src
   mutants_clean

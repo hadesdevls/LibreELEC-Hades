@@ -18,6 +18,8 @@ AAE, AAS = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp', 'xbmc/cores/A
 AAST = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp'
 AAB, AAF = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp'
 PD = 'xbmc/settings/PictureDefaults.h'
+SNDC = 'xbmc/settings/SoundChanges.h'
+L1SEEN = 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Seen.h'
 IR = 'xbmc/dialogs/PlayerInfoRefresh.h'
 SB = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h'
 SG = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp'
@@ -2126,6 +2128,32 @@ MUTANTS = [
       [('      {"videoscreen.hadesdvtrimpasshdr", DV_NATIVE | DV_HDR10, 0, 54439, "no trims in the mapping"},',
         '      {"videoscreen.hadesdvtrimpasshdr", DV_HDR10, 0, 54439, "no trims in the mapping"},')],
       {'picture_defaults': 2}),
+    # ---- which settings of the user change the sound that plays (SoundChanges.h, 3.0)
+    m('sound-changes-passthrough-too', SNDC, [('  if (now.decoded)\n', '  if (now.decoded || now.dialogueSent)\n')],
+      {'sound_changes': 1}),
+    m('sound-changes-centre-with-speaker', SNDC,
+      [('    if (now.centre && now.front && !now.centreSpeaker)', '    if (now.centre && now.front)')],
+      {'sound_changes': 1}),
+    m('sound-changes-mono-centre', SNDC,
+      [('    if (now.centre && now.front && !now.centreSpeaker)', '    if (now.centre && !now.centreSpeaker)')],
+      {'sound_changes': 1}),
+    m('sound-changes-compression-any-codec', SNDC,
+      [('    if (now.dolbyDigital && now.compression != 100)', '    if (now.compression != 100)')], {'sound_changes': 1}),
+    m('sound-changes-delay-the-other-way', SNDC, [('now.delay < 0.0f ? 67421 : 67422', 'now.delay > 0.0f ? 67421 : 67422')],
+      {'sound_changes': 5}),
+    m('sound-changes-line-every-word', SNDC, [('constexpr size_t LINE_WORDS = 3;', 'constexpr size_t LINE_WORDS = 9;')],
+      {'sound_changes': 1}),
+    # ---- the light of a film as it plays (DoviL1Seen.h, 3.0)
+    m('light-seen-over-a-jump', L1SEEN, [('video == m_video && seeks == m_seeks', 'video == m_video')], {'light_seen': 3}),
+    m('light-seen-paused', L1SEEN, [('same && steady && m_count != 0', 'same && m_count != 0')], {'light_seen': 7}),
+    m('light-seen-counted-twice', L1SEEN, [('second != m_second && bucket.count != 0', 'false && bucket.count != 0')],
+      {'light_seen': 3}),
+    m('light-seen-any-clock', L1SEEN, [(' && film < LONGEST)', ')')], {'light_seen': 1}),
+    m('light-seen-kept-for-another-film', L1SEEN, [('      m_series = {};\n', '')], {'light_seen': 2}),
+    m('panel-light-order', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('      m_lightSeen.Picture(l1[2], l1[1]);', '      m_lightSeen.Picture(l1[1], l1[2]);')], {'panel_facts_src': 1}),
+    m('panel-sound-setting-not-told', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('  now.room = on.room;\n', '')], {'panel_facts_src': 1}),
     # ---- the pictures left out before the first one of a video is shown (StartSkips.h, 1.2.3)
     m('startskips-previous-queue-before', PRM,
       [('  m_lateframes = -1;\n  // Hades: the player', '  // Hades: the player'),
