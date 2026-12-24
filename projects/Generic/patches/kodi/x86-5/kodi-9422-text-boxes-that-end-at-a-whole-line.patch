@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:02:57 +0000
+Subject: [PATCH] [Hades][guilib] Text boxes that end at a whole line
+
+A text box draws every line that begins inside it. When its height is not
+a multiple of the height of a line, the last one is cut through its
+letters, and nothing tells that the text goes on. A skin can only avoid it
+for one font: the lines of another alphabet have another height.
+
+With <wholelines>true</wholelines>, a text box at rest draws only the
+lines that fit, and if more text follows the last one ends with an
+ellipsis, at a word. A text of a right-to-left script has it at its left.
+With a page control there is no ellipsis: the next page would begin after
+the words that it takes the place of. While the lines scroll they come
+and go at the edges as before. A box without the option is drawn as it
+was.
+---
+ xbmc/guilib/GUIControlFactory.cpp |  3 +
+ xbmc/guilib/GUITextBox.cpp        | 91 ++++++++++++++++++++++++++++++-
+ xbmc/guilib/GUITextBox.h          | 11 ++++
+ 3 files changed, 103 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/guilib/GUIControlFactory.cpp b/xbmc/guilib/GUIControlFactory.cpp
+index 1b75d0b1e8475feb0b9d24c0b800113fa99a17ff..46e930e66364cd34b07860cfa78cfb35e3ae7e82 100644
+--- a/xbmc/guilib/GUIControlFactory.cpp
++++ b/xbmc/guilib/GUIControlFactory.cpp
+@@ -903,6 +903,7 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+   bool randomized = false;
+   bool loop = true;
+   bool wrapMultiLine = false;
++  bool wholeLines = false;
+   ORIENTATION orientation = VERTICAL;
+   bool showOnePage = true;
+   bool scrollOut = true;
+@@ -1149,6 +1150,7 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+   GetString(pControlNode, "label2", strLabel2);
+ 
+   XMLUtils::GetBoolean(pControlNode, "wrapmultiline", wrapMultiLine);
++  XMLUtils::GetBoolean(pControlNode, "wholelines", wholeLines);
+   XMLUtils::GetInt(pControlNode, "urlset", iUrlSet);
+ 
+   if (XMLUtils::GetString(pControlNode, "orientation", strTmp))
+@@ -1671,6 +1673,7 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+         tcontrol->SetInfo(infoLabels[0]);
+       tcontrol->SetAutoScrolling(pControlNode);
+       tcontrol->SetMinHeight(minHeight);
++      tcontrol->SetWholeLines(wholeLines);
+ 
+       break;
+     }
+diff --git a/xbmc/guilib/GUITextBox.cpp b/xbmc/guilib/GUITextBox.cpp
+index f8573ae3330d55f4501277c6999c63b5357e620e..e8e10eee73a4d5e3a473f51a4c53e2f398263f20 100644
+--- a/xbmc/guilib/GUITextBox.cpp
++++ b/xbmc/guilib/GUITextBox.cpp
+@@ -57,6 +57,7 @@ CGUITextBox::CGUITextBox(const CGUITextBox& from)
+   m_autoScrollDelay = from.m_autoScrollDelay;
+   m_minHeight = from.m_minHeight;
+   m_renderHeight = from.m_renderHeight;
++  m_wholeLines = from.m_wholeLines;
+   m_autoScrollRepeatAnim = NULL;
+   if (from.m_autoScrollRepeatAnim)
+     m_autoScrollRepeatAnim = new CAnimation(*from.m_autoScrollRepeatAnim);
+@@ -106,6 +107,14 @@ void CGUITextBox::UpdateInfo(const CGUIListItem *item)
+   float maxHeight = m_height ? m_height : textHeight;
+   m_renderHeight = m_minHeight ? CLAMP(textHeight, m_minHeight, maxHeight) : m_height;
+   m_itemsPerPage = (unsigned int)(m_renderHeight / m_itemHeight);
++  if (m_wholeLines)
++  {
++    // The height of a line has room for the tallest accents and the deepest tails of its font. Without
++    // the last of it the letters are still whole.
++    constexpr float SPARE = 0.12f;
++    m_itemsPerPage = std::max(1U, static_cast<unsigned int>(m_renderHeight / m_itemHeight + SPARE));
++    m_endedLine = -1;
++  }
+ 
+   UpdatePageControl();
+ }
+@@ -239,6 +248,17 @@ void CGUITextBox::Render()
+       m_font->Begin();
+       int current = offset;
+ 
++      // while the lines move they come and go at the edges, as those of a text without whole lines
++      const bool autoScrolls =
++          m_autoScrollTime &&
++          m_autoScrollDelayTime > static_cast<unsigned int>(m_autoScrollDelay);
++      const bool whole = m_wholeLines && m_scrollSpeed == 0.0f && !autoScrolls;
++      int last = offset + static_cast<int>(m_itemsPerPage) - 1;
++      // the line that tells that more follows is one with text, not the space between two paragraphs
++      while (whole && last > offset && last < static_cast<int>(m_lines.size()) &&
++             m_lines[last].m_text.empty())
++        --last;
++
+       // set the main text color
+       if (!m_colors.empty())
+         m_colors[0] = m_label.textColor;
+@@ -251,8 +271,16 @@ void CGUITextBox::Render()
+         if (!lineString.m_text.empty() && lineString.m_carriageReturn)
+           align &= ~XBFONT_JUSTIFIED; // last line of a paragraph shouldn't be justified
+ 
+-        m_font->DrawVScrollingText(posX, posY, m_colors, m_label.shadowColor, lineString.m_text,
+-                                   align, m_width, m_scrollSpeed != 0.0f);
++        // (a page control tells that more follows, and the next page would begin after the words left out)
++        const bool ends = whole && current == last && !m_pageControl && TextFollows(current);
++        if (ends)
++          align = (align & ~XBFONT_JUSTIFIED) | XBFONT_TRUNCATED;
++
++        m_font->DrawVScrollingText(posX, posY, m_colors, m_label.shadowColor,
++                                   ends ? EndedLine(current) : lineString.m_text, align, m_width,
++                                   m_scrollSpeed != 0.0f);
++        if (whole && current == last)
++          break;
+         posY += m_itemHeight;
+         current++;
+       }
+@@ -308,6 +336,65 @@ bool CGUITextBox::OnMessage(CGUIMessage& message)
+   return CGUIControl::OnMessage(message);
+ }
+ 
++bool CGUITextBox::TextFollows(size_t line) const
++{
++  return std::any_of(m_lines.begin() + std::min(line + 1, m_lines.size()), m_lines.end(),
++                     [](const CGUIString& following) { return !following.m_text.empty(); });
++}
++
++const vecText& CGUITextBox::EndedLine(size_t line)
++{
++  if (m_endedLine == static_cast<int>(line))
++    return m_endedText;
++
++  m_endedLine = static_cast<int>(line);
++  m_endedText = m_lines[line].m_text;
++
++  // The letters are already in the order in which they are drawn, so a text of a right-to-left script
++  // ends at its left.
++  const auto letter = [](character_t c) { return c & 0xffff; };
++  const auto rightToLeft = [letter](character_t c)
++  {
++    const character_t l = letter(c);
++    return (l >= 0x590 && l < 0x900) || (l >= 0xfb1d && l < 0xfe00) || (l >= 0xfe70 && l < 0xff00);
++  };
++  const auto space = [letter](character_t c) { return letter(c) == L' '; };
++  const auto loose = [letter](character_t c)
++  {
++    const character_t l = letter(c);
++    return l == L' ' || l == L'.' || l == L',' || l == L';' || l == L':' || l == L'-' ||
++           l == 0x2026;
++  };
++  const auto letters = m_endedText.end() - m_endedText.begin() -
++                       std::count_if(m_endedText.begin(), m_endedText.end(), space);
++  const bool left =
++      std::count_if(m_endedText.begin(), m_endedText.end(), rightToLeft) * 2 > letters;
++  if (left)
++    std::reverse(m_endedText.begin(), m_endedText.end());
++
++  const float width = std::max(m_width, 0.0f);
++  while (!m_endedText.empty())
++  {
++    while (!m_endedText.empty() && loose(m_endedText.back()))
++      m_endedText.pop_back();
++
++    vecText ended = m_endedText;
++    ended.insert(ended.end(), 3, (ended.empty() ? 0 : ended.back() & 0xffff0000) | L'.');
++    const auto before = std::find_if(m_endedText.rbegin(), m_endedText.rend(), space);
++    if (before == m_endedText.rend() || !m_font || m_font->GetTextWidth(ended) <= width)
++    {
++      // (of a single word wider than the box, the font leaves out what does not fit)
++      m_endedText = std::move(ended);
++      break;
++    }
++    m_endedText.erase(before.base(), m_endedText.end()); // without its last word
++  }
++
++  if (left)
++    std::reverse(m_endedText.begin(), m_endedText.end());
++  return m_endedText;
++}
++
+ float CGUITextBox::GetHeight() const
+ {
+   return m_renderHeight;
+diff --git a/xbmc/guilib/GUITextBox.h b/xbmc/guilib/GUITextBox.h
+index 8bcb66a5193c377f7e76883fd3cc90789d44f2cb..93f71933903994acf06c63661ac815859a33e910 100644
+--- a/xbmc/guilib/GUITextBox.h
++++ b/xbmc/guilib/GUITextBox.h
+@@ -42,6 +42,11 @@ public:
+   float GetHeight() const override;
+   void SetMinHeight(float minHeight);
+ 
++  /*! \brief Hades: whether a text at rest ends at the last line that fits in the box, with an ellipsis if more follows
++
++   A text box draws each line that begins inside it, so the last one can be cut through its letters. */
++  void SetWholeLines(bool wholeLines) { m_wholeLines = wholeLines; }
++
+   void SetPageControl(int pageControl);
+ 
+   bool CanFocus() const override;
+@@ -64,6 +69,8 @@ protected:
+   void UpdatePageControl();
+   void ScrollToOffset(int offset, bool autoScroll = false);
+   unsigned int GetRows() const;
++  bool TextFollows(size_t line) const;
++  const vecText& EndedLine(size_t line);
+   int GetCurrentPage() const;
+   int GetNumPages() const;
+ 
+@@ -71,6 +78,10 @@ protected:
+   float m_minHeight;
+   float m_renderHeight;
+ 
++  bool m_wholeLines{false};
++  int m_endedLine{-1}; // the line that m_endedText ends, -1 for none
++  vecText m_endedText;
++
+   // offset of text in the control for scrolling
+   unsigned int m_offset;
+   float m_scrollOffset;
