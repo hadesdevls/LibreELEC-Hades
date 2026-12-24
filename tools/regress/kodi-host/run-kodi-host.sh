@@ -4563,6 +4563,42 @@ stage_scanend() {
   mutants_clean
 }
 STAGES="$STAGES scanend"
+# (2.1) what the person sees around a video and in System information (viewing/): the fans and temperatures that the
+# kernel gives, on a /sys of files (hwmon_test.cpp: HwmonSensors.h), read away from the thread that draws and without
+# writing anything, in the source (hwmon_src.py); and their mutants
+eval "build_before_viewing() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    hwmon) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -I "$2/xbmc" $H/viewing/hwmon_test.cpp -o "$3/t" \
+             > "$3/build.log" 2>&1 < /dev/null ;;
+    hwmon_src) mkdir -p "$3" && cp $H/viewing/$1.py "$3/t" ;;
+    *) build_before_viewing "$@" ;;
+  esac
+}
+eval "run_before_viewing() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    hwmon) "$3/t" ;;
+    hwmon_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_viewing "$@" ;;
+  esac
+}
+eval "pass_re_before_viewing() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    hwmon) echo '^ALL PASSED$' ;;
+    hwmon_src) echo '^HWMON-SRC PASSED$' ;;
+    *) pass_re_before_viewing "$@" ;;
+  esac
+}
+eval "fail_re_before_viewing() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in hwmon|hwmon_src) echo '^FAIL ' ;; *) fail_re_before_viewing "$@" ;; esac; }
+stage_viewing() {
+  check hwmon hwmon_src
+  mutants hwmon hwmon_src
+  mutants_clean
+}
+STAGES="$STAGES viewing"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

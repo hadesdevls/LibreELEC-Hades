@@ -62,6 +62,7 @@ FIMG = 'xbmc/guilib/FFmpegImage.cpp'
 VISC = 'xbmc/video/VideoInfoScanner.cpp'
 FTTF = 'xbmc/guilib/GUIFontTTF.cpp'
 FPO, OWN = G + 'FramePackedOwn.h', G + 'OwnScanout.cpp'
+HWMON = 'xbmc/platform/linux/HwmonSensors.h'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
 LS, WSG, EGLES = G + 'drm/LinkStatus.h', G + 'WinSystemGbm.cpp', G + 'WinSystemGbmGLESContext.cpp'
 FPO_GATE = '  return framePackedByOffsets && gles && window == Asked::REFUSED;'
@@ -9612,4 +9613,24 @@ MUTANTS += [
     m('scan-tmdb-films-failed-as-nothing-before', 'addons/metadata.themoviedb.org.python/python/scraper.py', [("endOfDirectory(params['handle'], succeeded=succeeded)", "endOfDirectory(params['handle'])")], {'scanscrapers': 3}),
     m('scan-tmdb-unknown-id-as-a-failure', 'addons/metadata.themoviedb.org.python/python/scraper.py', [("return 'notfound' in search_results", 'return False')], {'scanscrapers': 1}),
     m('scan-tmdb-shows-failed-as-nothing-before', 'addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py', [('endOfDirectory(handle, succeeded=bool(results) or not api.failed)', 'endOfDirectory(handle)')], {'scanscrapers': 4}),
+    # ---- the fans and temperatures of System information (HwmonSensors.h)
+    m('hwmon-faults-shown', HWMON,
+      [('    return Number(input + "_fault").value_or(0) != 0 || Number(input + "_enable").value_or(1) == 0;',
+        '    return Number(input + "_none").value_or(0) != 0;')], {'hwmon': 2}),
+    m('hwmon-empty-headers', HWMON,
+      [('      else if (rpm != 0.0 || !(graphics || m_turned.contains(input)))', '      else if (rpm != 0.0)')],
+      {'hwmon': 5}),
+    m('hwmon-never-stands-still', HWMON,
+      [('!(graphics || m_turned.contains(input))', '!graphics')], {'hwmon': 1}),
+    m('hwmon-any-temperature', HWMON,
+      [('    if (celsius <= 0.0 || celsius > TEMPERATURE_MAX)', '    if (celsius <= 0.0)')], {'hwmon': 1}),
+    m('hwmon-any-input', HWMON,
+      [('      if (!label || std::ranges::find(NAMES, *label) == NAMES.end())', '      if (!label)')], {'hwmon': 5}),
+    m('hwmon-order-by-name', HWMON,
+      [('std::atoi(name.c_str() + 5), it->path()', '0, it->path()')], {'hwmon': 3}),
+    m('hwmon-one-line', HWMON,
+      [('    if (together && lines.back().size() + 2 + value.size() <= width)', '    if (together && width)')],
+      {'hwmon': 1}),
+    m('hwmon-gui-waits', 'xbmc/windows/GUIWindowSystemInfo.cpp',
+      [('m_sensors.Get(false)', 'm_sensors.Get(true)')], {'hwmon_src': 1}),
 ]
