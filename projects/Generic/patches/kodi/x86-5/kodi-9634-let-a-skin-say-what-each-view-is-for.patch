@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:35:05 +0000
+Subject: [PATCH] [Hades][GUI] Let a skin say what each view is for
+
+While nobody has chosen a view for a folder, Kodi opens the first list
+that the skin names, whatever the folder holds: a library of films with
+covers opens as a list of names.
+
+A skin can now say which content a view is for, as a condition in its
+viewtype: <viewtype default="Container.Content(movies)">. The first view
+whose condition is met is the one that opens. It is asked only where no
+view was chosen, so whatever a person picks stays, and a skin that says
+nothing, as Estuary, opens what it opened.
+---
+ xbmc/guilib/GUIControlFactory.cpp |  7 +++++++
+ xbmc/guilib/IGUIContainer.h       | 12 ++++++++++++
+ xbmc/view/GUIViewControl.cpp      | 17 ++++++++++++++++-
+ xbmc/view/GUIViewControl.h        |  2 ++
+ 4 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/guilib/GUIControlFactory.cpp b/xbmc/guilib/GUIControlFactory.cpp
+index 46e930e66364cd34b07860cfa78cfb35e3ae7e82..7313934bc26a7b029dfe7198e331aa3a382ff1a3 100644
+--- a/xbmc/guilib/GUIControlFactory.cpp
++++ b/xbmc/guilib/GUIControlFactory.cpp
+@@ -1217,6 +1217,7 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+   // view type
+   VIEW_TYPE viewType = VIEW_TYPE_NONE;
+   std::string viewLabel;
++  std::string viewDefault;
+ 
+   const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
+ 
+@@ -1262,6 +1263,9 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+     const char* label = itemElement->Attribute("label");
+     if (label)
+       viewLabel = GUIINFO::CGUIInfoLabel::GetLabel(FilterLabel(label), INFO::DEFAULT_CONTEXT);
++    // Hades: the content that the view is for while nobody has chosen one
++    if (const char* const wanted = itemElement->Attribute("default"))
++      viewDefault = wanted;
+   }
+ 
+   TiXmlElement* cam = pControlNode->FirstChildElement("camera");
+@@ -1807,6 +1811,9 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+     if (hasCamera)
+       control->SetCamera(camera);
+     control->SetStereoFactor(stereo);
++    if (!viewDefault.empty() && control->IsContainer())
++      static_cast<IGUIContainer*>(control)->SetDefaultCondition(
++          CServiceBroker::GetGUI()->GetInfoManager().Register(viewDefault, parentID));
+   }
+   return control;
+ }
+diff --git a/xbmc/guilib/IGUIContainer.h b/xbmc/guilib/IGUIContainer.h
+index 8e96b8ad45be69417798de0705a9aa465a66344e..40c32f29990c523cadb0b736d4077bcb341173b6 100644
+--- a/xbmc/guilib/IGUIContainer.h
++++ b/xbmc/guilib/IGUIContainer.h
+@@ -9,8 +9,11 @@
+ #pragma once
+ 
+ #include "GUIControl.h"
++#include "interfaces/info/InfoBool.h"
+ 
+ #include <memory>
++#include <string>
++#include <utility>
+ 
+ /*!
+  \ingroup controls
+@@ -22,6 +25,8 @@ class IGUIContainer : public CGUIControl
+ protected:
+   VIEW_TYPE m_type = VIEW_TYPE_NONE;
+   std::string m_label;
++  INFO::InfoPtr m_defaultCondition;
++
+ public:
+   IGUIContainer(int parentID, int controlID, float posX, float posY, float width, float height)
+     : CGUIControl(parentID, controlID, posX, posY, width, height)
+@@ -38,6 +43,13 @@ public:
+     m_label = label;
+   }
+ 
++  /*!
++   * \brief Hades: when the skin wants this view while nobody has chosen one, <viewtype default="...">
++   * \param condition the condition of the skin, registered
++   */
++  void SetDefaultCondition(INFO::InfoPtr condition) { m_defaultCondition = std::move(condition); }
++  const INFO::InfoPtr& GetDefaultCondition() const { return m_defaultCondition; }
++
+   virtual std::shared_ptr<CGUIListItem> GetListItem(int offset, unsigned int flag = 0) const = 0;
+   virtual std::string GetLabel(int info) const                                 = 0;
+ };
+diff --git a/xbmc/view/GUIViewControl.cpp b/xbmc/view/GUIViewControl.cpp
+index 3d7683de41e2c6ca45daabb7ff294fe50340fd83..fb1f562bd91305f64e6e538c59a2d93d4efbd308 100644
+--- a/xbmc/view/GUIViewControl.cpp
++++ b/xbmc/view/GUIViewControl.cpp
+@@ -69,8 +69,11 @@ void CGUIViewControl::SetCurrentView(int viewMode, bool bRefresh /* = false */)
+   VIEW_TYPE type = (VIEW_TYPE)(viewMode >> 16);
+   int id = viewMode & 0xffff;
+ 
++  // Hades: nobody has chosen a view (it would have its id): the one that the skin wants, if any
++  int newView = id == 0 ? GetDefaultView() : -1;
+   // first find a view that matches this view, if possible...
+-  int newView = GetView(type, id);
++  if (newView < 0)
++    newView = GetView(type, id);
+   if (newView < 0) // no suitable view that matches both id and type, so try just type
+     newView = GetView(type, 0);
+   if (newView < 0 && type == VIEW_TYPE_BIG_ICON) // try icon view if they want big icon
+@@ -311,6 +314,18 @@ int CGUIViewControl::GetView(VIEW_TYPE type, int id) const
+   return -1;
+ }
+ 
++int CGUIViewControl::GetDefaultView() const
++{
++  for (int i = 0; i < static_cast<int>(m_visibleViews.size()); ++i)
++  {
++    const auto& condition =
++        static_cast<const IGUIContainer*>(m_visibleViews[i])->GetDefaultCondition();
++    if (condition && condition->Get(m_parentWindow))
++      return i;
++  }
++  return -1;
++}
++
+ void CGUIViewControl::UpdateViewAsControl(const std::string &viewLabel)
+ {
+   // the view as control could be a select/spin/dropdown button
+diff --git a/xbmc/view/GUIViewControl.h b/xbmc/view/GUIViewControl.h
+index 40a70f727dd4a793dbc9dd1a31487ae6cd7adef6..02617fe6dfac7ba8a1f7541c0eaff1de98047c5e 100644
+--- a/xbmc/view/GUIViewControl.h
++++ b/xbmc/view/GUIViewControl.h
+@@ -55,6 +55,8 @@ protected:
+   void UpdateViewAsControl(const std::string &viewLabel);
+   void UpdateViewVisibility();
+   int GetView(VIEW_TYPE type, int id) const;
++  //! Hades: the first visible view that the skin wants for what is shown, -1 if it names none
++  int GetDefaultView() const;
+ 
+   std::vector<CGUIControl*> m_allViews;
+   std::vector<CGUIControl*> m_visibleViews;
