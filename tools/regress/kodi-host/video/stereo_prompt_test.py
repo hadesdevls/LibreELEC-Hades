@@ -47,8 +47,10 @@ public:
 """
 # Stop at the video state itself. Unrelated owner and audio fields can follow it.
 end = "  } m_playerVideoInfo;"
-# What the player knows of its source is a type of its own, which that state holds.
+# What the player knows of its source is a type of its own, which that state holds, and so is
+# what it knows of the commentary of a disc.
 code += section(header, "  struct SSourceRead", "  };") + "  };\n"
+code += section(header, "  struct SDiscCommentary", "  };") + "  };\n"
 code += section(header, "  struct SPlayerVideoInfo", end) + end + "\n"
 code += section(header, "  void SetVideoStereoMode(", "  void SetVideoSecondView(")
 code += "  void Reset()\n  {\n"

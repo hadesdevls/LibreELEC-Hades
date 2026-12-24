@@ -155,6 +155,12 @@ struct StreamPlayer
   double pace = 0; // not known, as before the decoder has shown any
   double GetDecodePace() const { return pace; }
 };
+// the commentary of a disc in its window, which goes at the speed of the film
+struct DiscPip
+{
+  int speed = DVD_PLAYSPEED_NORMAL;
+  void SetSpeed(int s, bool) { speed = s; }
+};
 struct Queue
 {
   std::deque<std::shared_ptr<CDVDMsg>> q;
@@ -170,6 +176,7 @@ public:
   std::shared_ptr<InputStream> m_pInputStream = std::make_shared<InputStream>();
   std::shared_ptr<StreamPlayer> m_VideoPlayerAudio = std::make_shared<StreamPlayer>();
   std::shared_ptr<StreamPlayer> m_VideoPlayerVideo = std::make_shared<StreamPlayer>();
+  std::shared_ptr<DiscPip> m_discPip = std::make_shared<DiscPip>();
   Clock m_clock;
   Queue m_messenger;
   struct { double timestamp = 0, time = 0, time_offset = 0; } m_State;
@@ -274,7 +281,8 @@ struct App
   void Shown(double s) { P().m_VideoPlayerVideo->shown = s * 1e6; P().m_clock.at = (s + .5) * 1e6; }
   double Picture() { return P().m_VideoPlayerVideo->shown / 1e6; }
   float Speed() { return appPlayer->GetPlaySpeed(); }
-  bool All(int s) { return P().m_playSpeed == s && P().m_clock.speed == s && P().m_VideoPlayerAudio->speed == s && P().m_VideoPlayerVideo->speed == s; }
+  bool All(int s) { return P().m_playSpeed == s && P().m_clock.speed == s && P().m_VideoPlayerAudio->speed == s && P().m_VideoPlayerVideo->speed == s &&
+                             P().m_discPip->speed == s; }
 };
 
 static int checks = 0, failed = 0;

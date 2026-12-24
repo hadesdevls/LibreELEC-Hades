@@ -363,6 +363,7 @@ SAMPLES = {
     "Player.Process(audiodialnormgain)": "-31 dB",  # AudioPresentation.h Dialnorm::Text()
     "Player.Process(audiodialnormsent)": "-31 dB",
     "Player.Process(audiodialoguelevel)": "-31 dBFS",
+    "Player.Process(disccommentarystate)": ["$LOCALIZE[%d]" % n for n in range(66669, 66674)],
     "Player.Process(subtitledecoder)": ["hdmv_pgs_subtitle", "dvb_subtitle"],
     # SystemGUIInfo.cpp GetSystemHeatInfo(): a temperature, or Kodi's "Not available" on a PC without a sensor
     "System.CPUTemperature": ["194 °F", "$LOCALIZE[10005]"],

@@ -554,6 +554,8 @@ static void Settings(const char* table)
       {"bluray.hadesbdlive", "it lets a disc reach the Internet: of the network"},
       {"bluray.hadesbdliveclear", "it opens a question on the TV"},
       {"bluray.hadessimulate3d", "of the menus of a disc"},
+      {"disc.secondaryvideo", "of the discs, whose settings are at the TV; what turns a commentary on is there too"},
+      {"disc.secondaryaudiodecode", "of the discs"},
       {"pictures.hadesmotionphotos", "of the photographs"},
       {"network.hadesaddonlookup", "of the network"},
       {"network.hadesminimaluseragent", "of the network"},
@@ -592,7 +594,7 @@ static void Settings(const char* table)
       ++categories[category];
     }
     // (without a text, or of level 4: Kodi's own notes, that the TV does not show either)
-    if (id.find("hades") != std::string::npos && about.label > 0 && about.level < 4)
+    if ((id.find("hades") != std::string::npos || NOT_HERE.contains(id)) && about.label > 0 && about.level < 4)
     {
       ++hades;
       Check(has != NOT_HERE.contains(id), "settings: " + id + " (" + category + ", " + type + ", " + control + ") " +

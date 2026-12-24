@@ -2134,7 +2134,7 @@ MUTANTS = [
       [('area.Union(GetContentRect(*item.overlay, item.state));', 'area = GetContentRect(*item.overlay, item.state);')],
       {'bitmapwhen': 3}),
     m('bitmapwhen-area-menu', 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp',
-      [('if (!item.overlay->m_isDiscMenu)\n        area.Union(', 'if (item.overlay)\n        area.Union(')],
+      [('if (!item.overlay->m_isDiscMenu && !item.overlay->m_isDiscPip)\n        area.Union(', 'if (item.overlay)\n        area.Union(')],
       {'bitmapwhen': 3}),
     m('bitmapwhen-area-right', 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp',
       [('if (stereoView != RenderStereoView::RIGHT)\n  {\n    CRect area{};', 'if (true)\n  {\n    CRect area{};')],
@@ -5901,8 +5901,12 @@ MUTANTS = [
       [('  if (pick.generation != before.generation || pick.delay != before.delay)',
         '  if (pick.generation != before.generation)')], {'pausesubs': 1}),
     m('pause-subs-menus-before', PSEL,
-      [('  std::stable_partition(candidates.begin(), candidates.end(),',
-        '  std::stable_partition(candidates.begin(), candidates.begin(),')], {'pausesubs': 1}),
+      [('  std::stable_partition(candidates.begin(), candidates.end(),\n'
+        '                        [](const std::shared_ptr<CDVDOverlay>& overlay)\n'
+        '                        { return !overlay->IsDiscMenu(); });',
+        '  std::stable_partition(candidates.begin(), candidates.begin(),\n'
+        '                        [](const std::shared_ptr<CDVDOverlay>& overlay)\n'
+        '                        { return !overlay->IsDiscMenu(); });')], {'pausesubs': 1}),
     m('pause-subs-forced-hidden', PSEL, [('    if (!overlay->bForced && !pick.on)', '    if (!pick.on)')],
       {'pausesubs': 4}),
     m('pause-subs-group-member-time', PSEL,
