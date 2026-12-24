@@ -52,6 +52,8 @@
 #           (output_link.py, output_link_test.c): GetHadesOutputLink() of the tree run on heads of SDR, HDR10, HLG, HDR10+
 #           and Dolby Vision, over TMDS, FRL and DisplayPort; and when nvidia-drm asks for it. In the open modules and in
 #           nvidia-legacy-open. And the other way: 15 variants of the code, each caught by a check.
+#   probewait nvidia.ko waits for the probes of its own GPUs, not of every driver of the system (probe_wait_src.py: nv-pci.c
+#           and nv.c). Each rule the other way, the source as NVIDIA has it among them, caught.
 # usage: run-nvkms.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (nvidia-open-kernel-modules/nvidia-open-kernel-modules-<version>.tar.gz, and for contenttype,
 # underscan, cscmatrix and outputlink nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
@@ -770,4 +772,41 @@ stage_outputlink() {
   ol_one packages/graphics/nvidia-legacy-open nvidia-legacy-open outputlink.legacy
 }
 
-rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz cscmatrix outputlink" "$@"
+# (3.0) the wait for the probes, in the open modules alone (driver 580 has none)
+stage_probewait() {
+  local L T n names total=0 caught=0 missed=
+  T=$NV/all-probewait
+  L=$RG_W/logs/tree-probewait.log
+  if ! rg_log "$L" nvtree "$T" '^$'; then
+    rg_item probewait FAILED "no source with the patches: $(rg_last "$L")"
+    rg_item probewait.mutants FAILED "no source with the patches"
+    return 1
+  fi
+  echo "$(grep -a '^NVTREE' "$L")"
+  L=$RG_W/logs/probewait.log
+  rg_log "$L" $RG_PY "$HERE/probe_wait_src.py" "$T"
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^probe wait: [1-9][0-9]* rules, 0 failed$' "$L"; then
+    rg_item probewait PASSED "$(grep -a -m1 '^probe wait:' "$L")"
+  else
+    rg_item probewait FAILED "exit $(rg_exit "$L"); $(grep -a '^FAILED' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  names=$($RG_PY "$HERE/probe_wait_src.py" mutants) || names=
+  for n in $names; do
+    total=$((total + 1))
+    L=$RG_W/logs/probewait-$n.log
+    rg_log "$L" $RG_PY "$HERE/probe_wait_src.py" "$T" "$n"
+    if [ "$(rg_exit "$L")" = 1 ] && grep -a -q "^mutant $n made" "$L" && grep -a -q '^FAILED ' "$L"; then
+      caught=$((caught + 1))
+    else
+      missed="$missed $n"
+    fi
+  done
+  if [ "$total" -ge 4 ] && [ "$caught" = "$total" ]; then
+    rg_item probewait.mutants PASSED "$caught of $total mutants caught by a rule: $(echo $names)"
+  else
+    rg_item probewait.mutants FAILED "caught $caught of $total; not caught:${missed:- none}"
+  fi
+  rg_rm "$T"
+}
+
+rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz cscmatrix outputlink probewait" "$@"

@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:07:17 +0000
+Subject: [PATCH] nvidia: wait for the probes of its own GPUs, not of the
+ system
+
+nv_pci_wait_for_probe_complete() calls wait_for_device_probe() after
+pci_register_driver(). That waits until no driver of the whole system is
+probing a device. The USB sound of a motherboard can take seconds to
+probe: its device does not answer, and snd-usb-audio asks again. In the
+starts where the two came together, nvidia.ko waited 5 s for it, and the
+first picture of the system with it.
+
+The probes of an asynchronous driver are queued before
+pci_register_driver() returns, and async_synchronize_full() waits for
+what is queued. do_init_module() calls it after the init function of any
+module anyway, so nothing more is waited for here than there. Where no
+GPU was probed after it, the wait for the system stays as it was.
+
+Tried with two modules on the kernel of the image in a virtual machine,
+one whose probe takes 4 s and one with two asynchronous devices of
+0.3 s, loaded half a second later: the wait was 3680 ms, and is 310 ms
+with both devices probed in both cases.
+---
+ kernel-open/nvidia/nv-pci.c | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
+index ccc2bcf..e197b9e 100644
+--- a/kernel-open/nvidia/nv-pci.c
++++ b/kernel-open/nvidia/nv-pci.c
+@@ -42,6 +42,7 @@
+ #if defined(NV_VGPU_KVM_BUILD)
+ #include "nv-vgpu-vfio-interface.h"
+ #endif
++#include <linux/async.h>
+ #include <linux/completion.h>
+ #include <linux/iommu.h>
+ #include <linux/kthread.h>
+@@ -2657,10 +2658,22 @@ void nv_pci_wait_for_probe_complete(void)
+      * so that num_probed_nv_devices and num_nv_devices are final before
+      * post-registration validation in nvidia_init_module().
+      *
+-     * wait_for_device_probe() is system-wide (not NVIDIA-specific) but
+-     * is the standard kernel API for this purpose.
++     * Hades: the probes of this driver are waited for on their own first.
++     * wait_for_device_probe() waits until no driver of the system probes
++     * anything, and one of them can take seconds: the USB sound of a
++     * motherboard, whose device snd-usb-audio asks again and again, held this
++     * module for 5 s, and the first picture of the system with it, in the
++     * starts where the two came together. The kernel queues the probe of each
++     * device of an asynchronous driver before pci_register_driver() returns,
++     * and async_synchronize_full() waits for all that is queued, as
++     * do_init_module() does after the init function of every module anyway.
++     * Where no device was probed then, it is waited for as before.
+      */
+-    wait_for_device_probe();
++    async_synchronize_full();
++    if (atomic_read(&num_probed_nv_devices) == 0)
++    {
++        wait_for_device_probe();
++    }
+ #endif
+ }
+ 
