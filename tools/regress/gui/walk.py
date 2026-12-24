@@ -187,6 +187,7 @@ STEPS = [
     ('osdvideosettings', W % 'osdvideosettings', 'osdvideosettings', 'play'),
     ('osdaudiosettings', W % 'osdaudiosettings', 'osdaudiosettings', 'play'),
     ('osdsubtitlesettings', W % 'osdsubtitlesettings', 'osdsubtitlesettings', 'play'),
+    ('hadesprojector', W % 'hadesprojector', 'hadesprojector', 'play'),
     ('dialogselectvideo', W % 'dialogselectvideo', 'dialogselectvideo', 'play'),
     ('dialogselectaudio', W % 'dialogselectaudio', 'dialogselectaudio', 'play'),
     ('dialogselectsubtitle', W % 'dialogselectsubtitle', 'dialogselectsubtitle', 'play'),

@@ -55,6 +55,7 @@ VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
 PRO, PRN = 'xbmc/network/ProjectorCommands.h', 'xbmc/network/ProjectorPanel.cpp'
 PRT = 'xbmc/network/ProjectorControl.cpp'
+PRW = 'xbmc/dialogs/GUIDialogHadesProjector.cpp'
 FM = 'xbmc/cores/VideoPlayer/FilmMemory.cpp'
 CROP = 'xbmc/cores/VideoPlayer/ContainerCrop.h'
 LBRK = 'xbmc/guilib/TextLineBreak.h'
@@ -4263,9 +4264,30 @@ MUTANTS = [
     m('projector-err-as-it-comes-before', PRL, [('    return {Failure::REJECTED, Printable(answer)};\n  return {};\n}\n\n// ------------------------------------------------------------------------------------- Sony SDCP',
                                                  '    return {Failure::REJECTED, answer};\n  return {};\n}\n\n// ------------------------------------------------------------------------------------- Sony SDCP')],
       {'projector_link': 2}),
-    m('projector-off-by-hand-unasked', 'xbmc/network/ProjectorDialog.cpp', [('CVariant{Text(66411)}, CVariant{Text(66412)}',
-                                                                            'CVariant{Text(66411)}, CVariant{Text(66411)}')],
+    # 3.0: its controls at the TV, in a window as that of the video settings (GUIDialogHadesProjector.cpp)
+    m('projector-off-by-hand-unasked', PRW, [('if (!on || Yes(66411, 66412))', 'if (true)')], {'projector_src': 1}),
+    m('projector-lens-by-hand-unasked', PRW,
+      [('return !hand->GetValue() || !FilmPlays() || Yes(66437, 66439);', 'return true;')], {'projector_src': 1}),
+    m('projector-window-rows-made-while-one-runs', PRW, [('  if (m_inside > 0)\n    return;\n', '')], {'projector_src': 1}),
+    m('projector-window-asks-what-it-is-told', PRW,
+      [('  CGUIDialogSettingsManualBase::OnSettingChanged(setting);\n  if (m_following || !setting)',
+        '  CGUIDialogSettingsManualBase::OnSettingChanged(setting);\n  if (!setting)')], {'projector_src': 1}),
+    m('projector-window-counts-from-one-less', PRW, [('  m_touched = false;\n  m_iSetting = 0;\n', '  m_touched = false;\n  m_inside = 0;\n  m_iSetting = 0;\n')],
       {'projector_src': 1}),
+    m('projector-window-help-hidden-before', 'addons/skin.estuary/xml/Includes_SettingsDialog.xml',
+      [('<visible>!Window.IsActive(peripheralsettings)</visible>', '<visible>!Control.IsVisible(100)</visible>')], {'projector_src': 1}),
+    m('projector-window-says-no-reason', PRW, [('        NotTaken(id, done.ask, done.outcome);\n', '        m_notes.erase(id);\n')],
+      {'projector_src': 1}),
+    m('projector-window-past-the-lock', PRW,
+      [('  line.may = [] { return Unlocked(); };\n  line.act = [this, setting, item] { KeepKind(', '  line.act = [this, setting, item] { KeepKind(')],
+      {'projector_src': 1}),
+    m('projector-window-without-projector', 'xbmc/video/dialogs/GUIDialogVideoSettings.cpp',
+      [('  if (PROJECTOR::ChosenBrand() != PROJECTOR::Brand::NONE)\n', '')], {'projector_src': 1}),
+    m('projector-window-over-the-film-before', 'addons/skin.estuary/xml/DialogSettings.xml',
+      [('<include condition="$EXP[HadesProjectorOverFilm]">DialogSettingsAside</include>',
+        '<include condition="$EXP[HadesProjectorOverFilm]">DialogSettingsMiddle</include>')], {'projector_src': 1}),
+    m('projector-window-darkens-the-film', 'addons/skin.estuary/xml/Includes_SettingsDialog.xml',
+      [('<param name="darken_bg" value="false" />', '<param name="darken_bg" value="true" />')], {'projector_src': 1}),
     # (Hades 1.2.3) the menus and SDR in BT.2020 and DCI-P3, each with a picture mode of its own where the user set one
     m('projector-menus-mode-ignored', PRP, [('    return ownMenus ? Signal::MENUS : Signal::SDR;', '    return Signal::SDR;')],
       {'projector_policy': 2}),

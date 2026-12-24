@@ -9,9 +9,11 @@ mode, an address): no English text of its own, which a Spanish interface would s
 and "lens memory" in the notice of a command the projector refused). Hades 1.2.3: the anamorphic mode of a JVC sent
 after its lens memory, the kind of signal refined by whether a video plays and by the gamut the renderer feeds, the band
 of a scope picture told to the renderer and to the skin, the slides of Estuary for each step of it in the windows at
-the top and the bottom of the screen, the subtitles kept in it, and the defaults of the new settings.
+the top and the bottom of the screen, the subtitles kept in it, and the defaults of the new settings. 3.0: the window
+of the projector's own controls (dialogs/GUIDialogHadesProjector.cpp), its texts, where it opens from and its place in
+both skins.
 
-usage: projector_src_check.py <Kodi tree>
+usage: projector_src_check.py <Kodi tree> <overlay/xml of the Hades skin>
 Prints "ok: ..." or "FAIL: ..." for each check and "PROJECTOR-SRC PASSED" or "PROJECTOR-SRC FAILED (n)".
 """
 import pathlib
@@ -142,8 +144,8 @@ for i in ids:
         e = entry(t, 54700 + i - 62700)
         if not c or not e or e[0] != c[0] or (l != 'en_gb' and not e[1]):
             bad.append(f'{i}/{l}')
-dialog = (tree / 'xbmc/network/ProjectorDialog.cpp').read_text(encoding='utf-8')
-bad += [f'{i}/{l}' for i in range(66358, 66428) for l, t in overlays.items()
+dialog = (tree / 'xbmc/dialogs/GUIDialogHadesProjector.cpp').read_text(encoding='utf-8')
+bad += [f'{i}/{l}' for i in (*range(66358, 66450), *range(66900, 66931)) for l, t in overlays.items()
         if not entry(core, i) or not entry(t, i) or entry(t, i)[0] != entry(core, i)[0] or not entry(t, i)[1]]
 check(ids and not bad, f'the {len(ids)} strings of the control are in the core and in Estuary, translated'
                        f'{": not " + ", ".join(bad) if bad else ""}')
@@ -276,13 +278,99 @@ check(len(own) == 6 and all(f'"{n}"' in display for n in own),
 ask = body(src, 'void CProjectorControl::AskAtTheTv(')
 check(re.search(r'ASK_SECONDS \* 1000\) ==\s*KODI::MESSAGING::HELPERS::DialogResponse::CHOICE_YES;', ask) and 'm_answer = yes ? 1 : -1;' in ask,
       'turned off only by a yes')
-# a list marks the value that something has, and never the row where it begins again
-marks = re.findall(r'= Choose\(((?:[^()]|\([^()]*\))*), (true|false)\)', dialog)
-check(len(marks) == 6 and all((m == 'true') == ('list' not in a and 'memories' not in a) for a, m in marks) and
-      'if (selected >= 0 && value)\n    dialog->SetSelected(selected);\n  else\n    dialog->SetFocusedRow(selected);' in dialog,
-      f'only the value of now is marked in a list ({len(marks)})')
-# by hand at the TV: turning it off asks first
-check(re.search(r'ShowYesNoDialogText\([^;]*66412', dialog), 'turning it off by hand asks first')
+# ---- 3.0: its controls at the TV, as the settings of the picture of a video
+D = 'CGUIDialogHadesProjector::'
+check(re.search(r'if \(!on \|\| Yes\(66411, 66412\)\)\s*Ask\(POWER,', body(dialog, D + 'AddPower(')), 'turning it off by hand asks first')
+everything = body(dialog, D + 'AddAll(')
+check('return !hand->GetValue() || !FilmPlays() || Yes(66437, 66439);' in everything,
+      'moving the lens by hand asks first while a film plays')
+parts = [int(x) for x in re.findall(r'(?:Part|items)\((?:category, |)(\d{5})\)', everything)]
+check(parts == [66431, 66432, 66433, 66434, 66407, 66434],
+      f'by parts: light, picture, lens, by the kind of film, and turning it on and off ({parts})')
+check('if (m_more)\n      items(picture, PROJECTOR::Part::MORE);' in everything and
+      'm_more = CViewStateSettings::GetInstance().GetSettingLevel() >= SettingLevel::Advanced;' in body(dialog, D + 'OnInitWindow('),
+      'the advanced ones are in sight from the beginning at that level, and where they are asked for')
+check('MemoryText(' in body(dialog, D + 'AddLens(') and 'SetSelected' not in dialog,
+      'no lens memory is marked as the one of now: the projector does not say which it is')
+# (it never waits for the projector: what is asked goes to the thread of the control)
+check('Request(ask)' in body(dialog, D + 'Ask(') and not re.search(r'CSession|MakeSession|WaitOnEvent|Sleep\(', dialog),
+      'nothing in its window waits for the projector')
+refresh = body(dialog, D + 'Refresh(')
+check(0 <= refresh.find('LookAtIt()') < refresh.find('if (m_inside > 0)\n    return;') < refresh.find('Build();') and
+      'shape != m_shape && !m_delayedSetting' in refresh,
+      'its rows are made again only outside of what one of them runs, and once a change that waits is out')
+check(re.findall(r'(?:\+\+|--)m_inside|m_inside\s*[-+]?=', body(dialog, D + 'OnMessage(')) == ['++m_inside', '--m_inside'] ==
+      re.findall(r'(?:\+\+|--)m_inside|m_inside\s*[-+]?=(?!=)', dialog),
+      'and it knows when one of them runs: counted in a message alone, since the window opens in one')
+check('if (!control->GetControl()->HasFocus())\n    SET_CONTROL_FOCUS(control->GetID(), 0);' in body(dialog, D + 'FocusWanted('),
+      'a row made again has the focus again, though its number is the one of before')
+check('m_wanted = First();' in refresh and 'FocusWanted();' in refresh and 'm_wanted.clear();' in body(dialog, D + 'OnAction('),
+      'the first row has the focus once it is there, until somebody moves')
+check(re.search(r'if \(power && off\)\s*AddPower\([^;]*;\s*AddKinds\([^;]*;\s*if \(power && !off\)\s*AddPower\(', everything),
+      'with the projector off, turning it on goes first')
+check('if (m_following || !setting)\n    return;' in body(dialog, D + 'OnSettingChanged('),
+      'what the projector says is not asked of it again')
+check('NotTaken(id, done.ask, done.outcome);' in refresh and 'OutcomeText(outcome)' in body(dialog, D + 'NotTaken('),
+      'what it does not take says why')
+kept = body(dialog, D + 'AddKept(') + body(dialog, D + 'AddKind(') + body(dialog, D + 'AddKindItem(') + body(dialog, D + 'AddPower(')
+check(kept.count('return Unlocked();') == dialog.count('return Unlocked();') == 5 and dialog.count('Settings()->Set') == 4,
+      f'what is kept in the settings of Kodi asks for their code, where they are locked ({kept.count("return Unlocked();")})')
+ids = sorted({int(x) for x in re.findall(r'(?<![\d.])(6[36]\d{3})(?!\d)', dialog)})
+check(len(ids) > 30 and all(entry(core, i) for i in ids), f'its {len(ids)} texts are those of Kodi')
+# where it opens from
+read = lambda p: (tree / p).read_text(encoding='utf-8')
+manager = read('xbmc/guilib/GUIWindowManager.cpp')
+check('Add(new CGUIDialogHadesProjector);' in manager and 'DestroyWindow(WINDOW_DIALOG_HADES_PROJECTOR);' in manager and
+      '{"hadesprojector", WINDOW_DIALOG_HADES_PROJECTOR}' in read('xbmc/input/WindowTranslator.cpp') and
+      'GUIDialogHadesProjector.cpp' in read('xbmc/dialogs/CMakeLists.txt'), 'its window is one of those of Kodi, with a name for the skins')
+check('ActivateWindow(WINDOW_DIALOG_HADES_PROJECTOR)' in body(read('xbmc/network/ProjectorDialog.cpp'), 'void ShowProjectorControls('),
+      'it opens from Settings > System > Projector')
+menu = read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp')
+check('if (PROJECTOR::ChosenBrand() != PROJECTOR::Brand::NONE)\n    AddButton(groupVideoStream, SETTING_VIDEO_HADES_PROJECTOR, 66405, '
+      'SettingLevel::Basic);' in menu and
+      re.search(r'settingId == SETTING_VIDEO_HADES_PROJECTOR\)\s*\{[^}]*Close\(\);[^}]*WINDOW_DIALOG_HADES_PROJECTOR, 0\);', menu),
+      'and from the video settings of the player, where there is a projector')
+# in both skins, with the film in view; and the player controls make way for it, as for the video settings
+theme = pathlib.Path(sys.argv[2])
+for name, place, layouts in (('Estuary', skin, ('DialogSettingsMiddle', 'DialogSettingsAside')),
+                             ('Hades', theme, ('HadesSettingsMiddle', 'HadesSettingsAside'))):
+    pages = {f: (place / f).read_text(encoding='utf-8') for f in ('DialogSettings.xml', 'Includes_SettingsDialog.xml', 'VideoOSD.xml', 'MusicOSD.xml')}
+    named = dict(re.findall(r'<expression name="(\w+)">([^<]*)</expression>', pages['Includes_SettingsDialog.xml']))
+    aside = re.findall(r'<include condition="\$EXP\[(\w+)\]">%s</include>' % layouts[1], pages['DialogSettings.xml'])
+    middle = re.findall(r'<include condition="!\$EXP\[(\w+)\]">%s</include>' % layouts[0], pages['DialogSettings.xml'])
+    said = named.get(aside[0], '') if len(aside) == 1 else ''
+    check(aside == middle and re.search(r'(^|\| \[)Window\.IsActive\(hadesprojector\) \+ Player\.HasVideo(\]|$)', said),
+          f'{name}: at the side of the film while one plays, and in the middle where none does ({said})')
+    for which in layouts:
+        m = re.search(r'<include name="%s">(.*?)\n\t</include>' % which, pages['Includes_SettingsDialog.xml'], re.S)
+        text = m.group(1) if m else ''
+        # (the list and its rows of the Hades skin are in an include of their own)
+        rows = 'HadesSettingsSheet' if 'content="HadesSettingsSheet"' in text else ''
+        m = re.search(r'<include name="%s">(.*?)\n\t</include>' % rows, pages['Includes_SettingsDialog.xml'], re.S) if rows else None
+        got = {n for n in ('5', '6') if re.search(r'<control type="\w+" id="%s">' % n, text + (m.group(1) if m else ''))}
+        check(got == {'5', '6'} and re.search(r'<param name="header_id"(?: value="2" />|>2<)', text),
+              f'{name}, {which}: its list, its heading and its help ({sorted(got)})')
+        check('!Window.IsVisible(sliderdialog)' in text, f'{name}, {which}: out of sight under a slider')
+    check('Window.IsVisible(osdvideosettings) | Window.IsVisible(hadesprojector)' in pages['VideoOSD.xml'] and
+          '!Window.IsActive(osdvideosettings) + !Window.IsActive(hadesprojector)' in pages['MusicOSD.xml'],
+          f'{name}: the player controls make way for it')
+aside = re.search(r'<include name="DialogSettingsAside">(.*?)\n\t</include>', (skin / 'Includes_SettingsDialog.xml').read_text(encoding='utf-8'), re.S)
+check(aside and '<param name="darken_bg" value="false" />' in aside.group(1) and '<right>40</right>' in aside.group(1),
+      'Estuary: nothing darkens the film')
+# (the drawing of a controller is there without one: it was never out of sight, and the help never in it)
+for name, place in (('Estuary', skin), ('Hades', theme)):
+    helps = re.findall(r'<control type="textbox" id="6">.*?</control>', (place / 'Includes_SettingsDialog.xml').read_text(encoding='utf-8'), re.S)
+    check(len(helps) == 2 and not any('Control.IsVisible(100)' in h for h in helps) and
+          sum('<visible>!Window.IsActive(peripheralsettings)</visible>' in h for h in helps) == 1, f'{name}: the help is in sight ({len(helps)})')
+timers = (skin / 'Timers.xml').read_text(encoding='utf-8')
+check(timers.count('!Window.IsActive(hadesprojector)') == 1 and timers.count('| Window.IsActive(hadesprojector) |') == 1,
+      'Estuary: the player controls do not go by themselves under it')
+# the help of its settings says all that there is
+for l, t in langs.items():
+    said = entry(t, 55705)
+    check(said and said[0] == entry(core, 63705)[0] and all(w in (said[0] if l == 'en_gb' else said[1]) for w in (
+        ('light', 'picture', 'lens', 'turning it on and off') if l == 'en_gb' else ('luz', 'imagen', 'lente', 'encender'))),
+          f'{l}: the help of the settings of the projector says its light, its picture, its lens and its power')
 print(f'{checks} checks')
 print('PROJECTOR-SRC PASSED' if not fails else f'PROJECTOR-SRC FAILED ({fails})')
 sys.exit(1 if fails else 0)

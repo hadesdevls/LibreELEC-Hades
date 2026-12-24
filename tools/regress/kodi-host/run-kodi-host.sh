@@ -1694,7 +1694,7 @@ run() {
     settle_src) $RG_PY $D/t $K ;;
     projector_link|projector_panel|projector_control) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_control-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 600 $RG_PY $D/t $D/cli ;;
-    projector_src) $RG_PY $D/t $K ;;
+    projector_src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|hdr10plusdp_src|dvtrydisplay_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
