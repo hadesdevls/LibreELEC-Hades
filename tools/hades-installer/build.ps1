@@ -18,12 +18,12 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 $product = 'AssemblyInfo.cs', 'Model.cs', 'Image.cs', 'BootMenus.cs', 'Diagnostics.cs', 'Disks.cs', 'SecureBoot.cs', 'Ext4.cs', 'Fat.cs',
            'SecureJob.cs', 'Operations.cs', 'Ui.cs', 'Parts.cs', 'Signature.cs', 'Download.cs', 'Confirm.cs', 'Window.cs', 'WindowLayout.cs',
            'WindowWork.cs', 'WindowAsk.cs', 'WindowDone.cs', 'WindowTools.cs', 'PageTools.cs', 'PcLook.cs', 'PageLook.cs', 'Pace.cs', 'Check.cs', 'PageCheck.cs', 'DiagCopy.cs', 'PageDiag.cs', 'Ext4Tree.cs', 'SettingsCopy.cs', 'Setup.cs', 'Field.cs', 'PageCopy.cs',
-           'PageSetup.cs', 'PageFilms.cs', 'PageMove.cs', 'DiskMap.cs', 'FirmwareBoot.cs', 'Program.cs',
+           'PageSetup.cs', 'PageFilms.cs', 'PageMove.cs', 'Qr.cs', 'PhoneKey.cs', 'PageKey.cs', 'DiskMap.cs', 'FirmwareBoot.cs', 'Program.cs',
            'Texts.cs', 'Ids.cs', 'DriveSecret.cs', 'Pieces.cs', 'ExFat.cs', 'Films.cs', 'Move.cs', 'MoveWork.cs', 'Overwrite.cs'
 $tests = 'TestVectors.cs', 'SecureBootTests.cs', 'SecureBootCapture.cs', 'SecureBootVhd.cs', 'Tests.cs', 'BootTests.cs', 'VhdTest.cs',
          'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs', 'IdsTests.cs', 'DriveVectors.cs', 'DriveTests.cs', 'SameTests.cs', 'WindowTests.cs',
          'WindowForTests.cs', 'ToolTests.cs', 'CheckTests.cs', 'SettingsVectors.cs', 'SetupTests.cs', 'MoveVectors.cs',
-         'MoveTests.cs'
+         'MoveTests.cs', 'KeyVectors.cs', 'KeyTests.cs'
 # The sources are UTF-8 without a byte order mark: /codepage says so, or the accents and quotes of the texts
 # would depend on what the compiler guesses.
 # There is no /deterministic: the compiler that Windows brings is the one of C# 5 (.NET Framework 4), which does
@@ -59,7 +59,7 @@ function Build-Installer([string]$name, [string[]]$files, [string[]]$extra)
 }
 $published = Build-Installer 'LibreELEC-Hades-Installer.exe' $product @()
 $withTests = Build-Installer 'LibreELEC-Hades-Installer-tests.exe' ($product + $tests) @('/define:HADES_TESTS')
-# The published program must carry nothing of the tests: no piece of the data of TestVectors.cs, DriveVectors.cs, SettingsVectors.cs and MoveVectors.cs (40
+# The published program must carry nothing of the tests: no piece of the data of TestVectors.cs, DriveVectors.cs, SettingsVectors.cs, MoveVectors.cs and KeyVectors.cs (40
 # characters of each of their values: the test key, the certificates, the packed images, the hashes), no PEM key (the header followed by
 # its body; the installer itself writes and reads the PEM of the key that it makes for a PC, so the header alone is
 # its own), no packed image (gzip in base64 starts "H4sI"), and no class of the tests. Strings of a .NET program are
@@ -69,8 +69,8 @@ $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
 $wide = [System.Text.Encoding]::Unicode.GetString($bytes, 0, $bytes.Length - ($bytes.Length % 2)) +
         [System.Text.Encoding]::Unicode.GetString($bytes, 1, ($bytes.Length - 1) - (($bytes.Length - 1) % 2))
 $words = @("PRIVATE KEY-----`nMII", 'H4sI', 'SbVectors', 'SelfTest', 'VhdTest', 'FakeFirmware', 'TestKeyPem', 'Ext4Small', 'Ext4Big', 'SignatureVectors',
-           'DriveVectors', 'Ext4Drive4k', 'Ext4Drive1k', 'SettingsVectors', 'MoveVectors')
-foreach ($file in @(@('TestVectors.cs', 9), @('DriveVectors.cs', 2), @('SettingsVectors.cs', 3), @('MoveVectors.cs', 1)))
+           'DriveVectors', 'Ext4Drive4k', 'Ext4Drive1k', 'SettingsVectors', 'MoveVectors', 'KeyVectors')
+foreach ($file in @(@('TestVectors.cs', 9), @('DriveVectors.cs', 2), @('SettingsVectors.cs', 3), @('MoveVectors.cs', 1), @('KeyVectors.cs', 6)))
 {
   $before = $words.Count
   $vectors = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $file[0]))

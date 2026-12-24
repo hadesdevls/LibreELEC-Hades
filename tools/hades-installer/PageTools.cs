@@ -43,6 +43,9 @@ namespace Hades.Installer
         // Where each thing goes, with the colours of now, in a page of that height; how tall it has to be
         public abstract int Arrange(int high);
 
+        // It is writing on a drive: neither another page nor the end of the program until it has done
+        public virtual bool Working { get { return false; } }
+
         // It comes on show; it goes (what it was reading is not wanted any more)
         public virtual void Shown() { }
         public virtual void Gone() { ++asked; }
@@ -90,7 +93,7 @@ namespace Hades.Installer
         readonly Tile look = new Tile();
         readonly Box box = new Box();
         readonly DriveList list = new DriveList();
-        readonly RowButton check = new RowButton(), copy = new RowButton(), move = new RowButton(), diag = new RowButton(), remove = new RowButton();
+        readonly RowButton check = new RowButton(), copy = new RowButton(), move = new RowButton(), diag = new RowButton(), remove = new RowButton(), dark = new RowButton();
         bool reading;
 
         public ToolsPage(MainForm of) : base(of, false)
@@ -107,8 +110,10 @@ namespace Hades.Installer
             diag.Click += delegate { Of.Go(Page.Diag); };
             remove.Sign = "remove";
             remove.Click += delegate { Of.RemoveFrom(Drive); };
+            dark.Sign = "phone";
+            dark.Click += delegate { Of.Go(Page.Key); };
             list.SelectedIndexChanged += delegate { State(); };
-            box.Controls.AddRange(new Control[] { which, list, none, check, copy, move, diag, remove });
+            box.Controls.AddRange(new Control[] { which, list, none, dark, check, copy, move, diag, remove });
             Controls.AddRange(new Control[] { about, look, box });
         }
 
@@ -140,12 +145,14 @@ namespace Hades.Installer
             diag.Detail = L.T("Copies what Hades saved into a folder of this PC, also from a disk inside it");
             remove.Text = L.T("Remove LibreELEC Hades...");
             remove.Detail = L.T("Deletes it and leaves the space to Windows");
+            dark.Text = L.T("The TV shows nothing");
+            dark.Detail = L.T("See why from your phone, and ask Hades for a picture that any TV shows");
             State();
         }
 
         void State()
         {
-            check.Enabled = copy.Enabled = move.Enabled = diag.Enabled = remove.Enabled = Drive != null;
+            check.Enabled = copy.Enabled = move.Enabled = diag.Enabled = remove.Enabled = dark.Enabled = Drive != null;
             none.Text = list.Items.Count > 0 ? "" : reading ? L.T("Looking at the drives of this PC...")
                       : L.T("Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.");
             none.Visible = list.Items.Count == 0;
@@ -202,11 +209,15 @@ namespace Hades.Installer
                 MainForm.R(b, 14 + left + 16, at, right, h);
                 at += h + 10;
             }
-            int most = Math.Max(at + 4, inner + DriveList.Row * 2 + 6), room = Math.Max(most, high - y);
+            // (the one for a TV that shows nothing, under the list: the window does not grow for it)
+            MainForm.R(dark, 14, 0, left, 10);
+            int own = dark.Needed(82);
+            int most = Math.Max(at + 4, inner + DriveList.Row * 2 + 6 + own + 10), room = Math.Max(most, high - y);
             MainForm.R(box, 0, y, Whole, room);
+            MainForm.R(dark, 14, room - 14 - own, left, own);
             // (whole rows, as in the list of the drives where Hades is put)
-            int shown = Math.Min(list.Items.Count, (room - inner - 6) / DriveList.Row);
-            MainForm.R(list, 14, inner, left, list.Items.Count > shown ? room - inner - 14 : Math.Max(1, shown) * DriveList.Row);
+            int free = room - inner - own - 14 - 10, shown = Math.Min(list.Items.Count, (free + 8) / DriveList.Row);
+            MainForm.R(list, 14, inner, left, list.Items.Count > shown ? free : Math.Max(1, shown) * DriveList.Row);
             MainForm.T(none, 18, inner, left - 18);
             return y + most;
         }

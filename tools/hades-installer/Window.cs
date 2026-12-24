@@ -27,7 +27,7 @@ namespace Hades.Installer
     }
 
     // What the window shows, one at a time next to the bar at the left; from Tools on, the pages of WindowTools.cs
-    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag, Copy, Move, Setup, Films }
+    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag, Copy, Move, Key, Setup, Films }
 
     sealed partial class MainForm : Form
     {
@@ -275,7 +275,7 @@ namespace Hades.Installer
         // Another page, from the bar at the left or from a button of this one (not while a disk is worked on: the page of the work stays)
         internal void Go(Page to)
         {
-            if (busy) return;
+            if (busy || tool != null && tool.Working) return;
             if (done) HideDone();
             page = to;
             ShowPage();
@@ -493,7 +493,7 @@ namespace Hades.Installer
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (busy)
+            if (busy || tool != null && tool.Working)
             {
                 Note.Show(this, Text, L.T("The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done."));
                 e.Cancel = true;
@@ -1158,6 +1158,9 @@ namespace Hades.Installer
             public DiagCopy Diag;      // what its diagnostics saved
             public SettingsCopy Copy;  // its settings, to copy
             public Mover.Offer Move;   // where it can move to
+            public KeyDrive Key;       // what the page of the code reads of it
+            public string KeyLetters;  // the code that it makes, always the same one
+            public Action<string, bool> KeyWork; // in the place of what writes it, or takes it off (KeyJob.Do); null: nothing
         }
         public static TestData Test;
 #pragma warning restore 649

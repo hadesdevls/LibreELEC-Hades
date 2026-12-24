@@ -310,7 +310,7 @@ namespace Hades.Installer
             float[] w = DiskBar.Widths(new float[] { 60, 90, 80 }, new long[] { 1, 1000, 100 }, 400);
             Check("the pieces of a disk fill its bar, each with room for its name while there is", Math.Abs(w[0] + w[1] + w[2] - 400) < 0.1f && w[0] >= 60 && w[1] > w[2] && w[2] >= 80 &&
                   Math.Abs(DiskBar.Widths(new float[] { 300, 300 }, new long[] { 1, 1 }, 400)[0] - 200) < 0.1f);
-            foreach (ConfirmForm c in new[] { MainForm.AskErase(stick), MainForm.AskBeside(files, 'Z', 40L << 30), MainForm.AskUpdate(both, "a.img.gz"), MainForm.AskRemove(both), MainForm.AskTake(both, 'H', true) })
+            foreach (ConfirmForm c in new[] { MainForm.AskErase(stick), MainForm.AskBeside(files, 'Z', 40L << 30), MainForm.AskUpdate(both, "a.img.gz"), MainForm.AskRemove(both), MainForm.AskTake(both, 'H', true), MainForm.AskTakeForCode(both, true) })
                 using (c) Check("the question \"" + c.Text + "\" names the disk, what it has and its serial number",
                                 c.Said.Contains(MainForm.SerialLine(c.Said.Contains("USB Flash") ? stick : c.Said.Contains("WD Blue") ? files : both)));
         }

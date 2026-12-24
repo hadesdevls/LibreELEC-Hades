@@ -133,6 +133,15 @@ The tools
     larger by itself, the first time that it starts there. With Secure Boot there is nothing to accept
     again on the same PC. Your accounts and the Secure Boot key are then on both drives. Before you give the
     old one to somebody, remove Hades from it with "Overwrite everything it held too" on: see "Removing it".
+  - "The TV shows nothing", for a drive that has Hades 3.0: a code for the camera of your phone. The phone then
+    says what is happening with the picture, asks Hades for the safe one (1080p, which any TV shows) and
+    saves a report. It is no remote control, and it does not reach your settings, your accounts or your files.
+    1. "Make the code", and read it with the camera. The page does not load yet: leave it open in the phone.
+    2. Start Hades with that drive and wait two minutes; after an installation, five.
+    3. Load the page again in the phone, which has to be on the home network of that PC.
+    One small file (hades-key.txt) goes into the drive, and Hades deletes it when it starts. The code is for
+    one phone, the first that opens it, and for 24 hours of that PC being on: do not leave it where others
+    see it. If nobody used it, "Remove the code" takes it off the drive.
   - "Save the diagnostics here": see below.
   - "Remove LibreELEC Hades...": see "Removing it".
 

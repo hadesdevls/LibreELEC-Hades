@@ -230,6 +230,15 @@ namespace Hades.Installer
         // ... for the boxes that Windows draws itself (a list that drops down, what is typed): it has every letter there
         public static Font Plain(float size) { return F(size, "", false); }
 
+        // ... and for what may be typed letter by letter from the screen: letters of one width, each one different from the others
+        public static Font Letters(float size)
+        {
+            string key = "letters|" + Math.Round(size * Scale, 2).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Font f;
+            if (!fonts.TryGetValue(key, out f)) fonts[key] = f = new Font("Consolas", size * Scale, FontStyle.Regular, GraphicsUnit.Pixel);
+            return f;
+        }
+
         // The font to draw that text with: the one given, or its twin of Windows where the text has a letter that Jost has not. (What it is
         // comes from the font itself: 27 at 100 % and 18 at 150 % are the same one.)
         public static Font For(string text, Font font)

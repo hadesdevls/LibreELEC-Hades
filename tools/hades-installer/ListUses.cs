@@ -27,7 +27,8 @@ static class ListUses
         "System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer", "System.Runtime.InteropServices.Marshal.GetActiveObject",
         "System.Runtime.InteropServices.Marshal.BindToMoniker", "System.Drawing.Graphics.CopyFromScreen", "System.Type.InvokeMember", "System.Type.GetType",
         "System.Type.GetTypeFromProgID", "System.Type.GetTypeFromCLSID", "System.Environment.GetEnvironmentVariables", "System.Environment.SetEnvironmentVariable",
-        "System.IO.File.SetAttributes", "System.Windows.Forms.Application.Restart", "System.Windows.Forms.Application.AddMessageFilter"
+        "System.IO.File.SetAttributes", "System.Windows.Forms.Application.Restart", "System.Windows.Forms.Application.AddMessageFilter",
+        "System.Windows.Forms.TextBoxBase.Copy", "System.Windows.Forms.TextBoxBase.Cut", "System.Windows.Forms.TextBoxBase.Paste"
     };
     // ... and texts: addresses and names of servers, places of the registry and of WMI, and names of programs and of scripts
     static readonly Regex Named = new Regex(@"://|\bSELECT\b.*\bFROM\b|^\\\\\.\\root|^root\\|\w\.(com|net|org|io|dev|app)\b|\b(HKEY_|SOFTWARE\\|SYSTEM\\)", RegexOptions.IgnoreCase);

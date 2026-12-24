@@ -313,7 +313,7 @@ namespace Hades.Installer
             return null;
         }
 
-        static string VersionOf(Fat16 fat, List<DirEnt> root)
+        internal static string VersionOf(Fat16 fat, List<DirEnt> root)
         {
             DirEnt text = SbDir.Find(root, "VERSION.TXT"), system = SbDir.Find(root, "SYSTEM");
             List<int> chain = Chain(fat, system);

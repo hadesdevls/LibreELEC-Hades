@@ -37,15 +37,27 @@ namespace Hades.Installer
                                    to, new DiskBar(L.T("Now: it is all erased"), DiskMap.Now(to)), new DiskBar(L.T("After"), DiskMap.Erased(to, films)));
         }
 
+        static string WslHolds
+        {
+            get
+            {
+                return L.T("WSL (Linux on Windows) is running on this PC, and keeps open the drives that were connected when it started: it may well be what " +
+                           "holds this one. Taking the drive from WSL may leave WSL without its Windows drives until WSL is restarted: if you have work in " +
+                           "progress there, finish it first.");
+            }
+        }
+
+        static string CloseOrTake
+        {
+            get { return L.T("You can close whatever has it open and start again, or let the installer take it: what those programs have open on it stops working for them."); }
+        }
+
         // A program has the drive that Hades moves from open
         public static ConfirmForm AskHold(DiskInfo from, bool wsl)
         {
             string details = L.T("A program has the drive that you move from open, and could write on it while it is copied. Nothing has been written.") + "\r\n\r\n";
-            if (wsl)
-                details += L.T("WSL (Linux on Windows) is running on this PC, and keeps open the drives that were connected when it started: it may well be what " +
-                               "holds this one. Taking the drive from WSL may leave WSL without its Windows drives until WSL is restarted: if you have work in " +
-                               "progress there, finish it first.") + "\r\n\r\n";
-            details += L.T("You can close whatever has it open and start again, or let the installer take it: what those programs have open on it stops working for them.");
+            if (wsl) details += WslHolds + "\r\n\r\n";
+            details += CloseOrTake;
             return new ConfirmForm(L.T("Windows is using that drive"), false, details, null, L.T("Take it and move"), from);
         }
 
@@ -113,6 +125,15 @@ namespace Hades.Installer
                 "If you are copying something from it right now, cancel and wait for the copy to end.");
             return new ConfirmForm(L.T("Windows is using that partition"), false, details, null,
                                    L.T("Take it and update"), disk);
+        }
+
+        // ... and when a code for the phone was going into it (KeyJob): the partition is not replaced, only one small file goes in
+        public static ConfirmForm AskTakeForCode(DiskInfo disk, bool wsl)
+        {
+            string details = L.T("A program has this drive open, and Windows lets nothing be written on it meanwhile. Nothing has been written.") + "\r\n\r\n";
+            if (wsl) details += WslHolds + "\r\n\r\n";
+            details += CloseOrTake + "\r\n\r\n" + L.T("If you are copying something to it right now, cancel and wait for the copy to end.");
+            return new ConfirmForm(L.T("Windows is using that drive"), false, details, null, L.T("Take it and go on"), disk);
         }
 
         // What was found of an image that LibreELEC Hades did not sign, or whose signature does not hold, in one line (the

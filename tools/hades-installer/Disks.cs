@@ -1034,8 +1034,10 @@ namespace Hades.Installer
         // The partition is one that is replaced whole, so what those programs lose is what the update
         // removes anyway.
         // pin: the partition has to be on the disk of that pin (DiskPin.Owns), which is asked before it is locked or dismounted.
+        // keeps: only a part of what the partition has changes (KeyJob): what Windows has of its file system in memory and has not
+        // written yet is written first, so that taking it from a program loses nothing of what is there.
         public static FileStream OpenPartition(int disk, int partition, long offset, long length, bool mustLock = false,
-                                               bool take = false, DiskPin pin = null)
+                                               bool take = false, DiskPin pin = null, bool keeps = false)
         {
             FileStream f = Open(@"\\.\Harddisk" + disk + "Partition" + partition, true);
             if (pin != null)
@@ -1058,6 +1060,16 @@ namespace Hades.Installer
                 }
             }
             finally { Marshal.FreeHGlobal(info); }
+            if (keeps)
+            {
+                try { f.Flush(true); }
+                catch (IOException e)
+                {
+                    Log.Line("partition " + disk + "/" + partition + ": what Windows had of it was not written: " + e.Message);
+                    f.Dispose();
+                    throw;
+                }
+            }
             // The whole partition can be read and written through this handle, whatever size the file system
             // that is on it now says that it has (without this, the FAT driver cuts short, without an error,
             // what goes past the end of that file system). A partition with no file system does not know the
@@ -1377,10 +1389,10 @@ namespace Hades.Installer
         }
 
         // One partition of this disk (Native.OpenPartition)
-        public FileStream OpenPartition(int partition, long offset, long length, bool mustLock = false, bool take = false)
+        public FileStream OpenPartition(int partition, long offset, long length, bool mustLock = false, bool take = false, bool keeps = false)
         {
             Check();
-            return Native.OpenPartition(Disk.Number, partition, offset, length, mustLock, take, this);
+            return Native.OpenPartition(Disk.Number, partition, offset, length, mustLock, take, this, keeps);
         }
 
         public void FlushAndDismount(PartitionInfo p)

@@ -398,9 +398,9 @@ namespace Hades.Installer
             {
                 // (the mutation tests of Secure Boot run only its part: HADES_SELFTEST_ONLY=secureboot; those of the disks and of
                 // the image that is held, and those of what vouches for an image: disks, channel; those of what is written: same; those of the window: look; those of the tools, and those of what is left ready
-                // and of the copy of the settings: tools, setup; those of moving to another disk and of the space for films: move)
+                // and of the copy of the settings: tools, setup; those of moving to another disk and of the space for films: move; those of the code for one phone: key)
                 string only = Environment.GetEnvironmentVariable("HADES_SELFTEST_ONLY");
-                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same" || only == "look" || only == "tools" || only == "setup" || only == "move")
+                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same" || only == "look" || only == "tools" || only == "setup" || only == "move" || only == "key")
                 {
                     if (only == "secureboot") SecureBootParts(directory, realImage);
                     if (only == "same") SameAsBefore(directory);
@@ -419,6 +419,7 @@ namespace Hades.Installer
                         MoveInTheWindow(directory);
                         MovePages();
                     }
+                    if (only == "key") PhoneKeys(directory);
                     if (only == "disks")
                     {
                         Classification(null);
@@ -444,6 +445,7 @@ namespace Hades.Installer
                 MoveTests();
                 MoveInTheWindow(directory);
                 MovePages();
+                PhoneKeys(directory);
                 Languages();
                 FitRule(directory);
                 long[] hideAt;
@@ -2556,6 +2558,7 @@ namespace Hades.Installer
             if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "tools") { CaptureTools(directory, image); return; }
             if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "setup") { CaptureSetup(directory); return; }
             if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "move") { CaptureMove(directory); return; }
+            if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "key") { CaptureKey(directory); return; }
             var data = new MainForm.TestData();
             data.Spare = 700L << 30;
             DiskInfo stick = Make(3, "USB Flash Drive 32GB", 7, 29, 'X');
@@ -2880,6 +2883,7 @@ namespace Hades.Installer
             CaptureTools(directory, image);
             CaptureSetup(directory);
             CaptureMove(directory);
+            CaptureKey(directory);
         }
     }
 }
