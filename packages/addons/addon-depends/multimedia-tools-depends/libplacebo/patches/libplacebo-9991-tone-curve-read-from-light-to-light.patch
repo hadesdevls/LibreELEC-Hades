@@ -1,0 +1,286 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:40:45 +0000
+Subject: [PATCH] colorspace: the tone curve read from light to light
+
+The tone curve is a table of 256 values over PQ, read with linear
+interpolation. Each of the four values that a pixel maps (its three cones
+and its brightest channel) was taken to PQ for it, mapped, and taken back to
+light: four fetches of the tables of PQ (9982) and more for each, and the
+error of a straight line between two of those 256 values.
+
+One table now holds the whole way, tone_light(): light in, light out, 642
+entries of RGBA32F, 16 cells to each of 40 octaves below the peak of the
+input, with a quadratic through the ends and the middle of each cell, made
+in double precision but for the curve itself. The cell is taken from the
+bits of the float. pl_tone_map_points() gives the curve at those inputs.
+The table is made again when the parameters of the curve change, as the one
+of 256 is: with a moving metadata, for each scene.
+
+It is not taken where something else needs the values in PQ: the contrast
+recovery, the display of what clips and the drawing of the curve; nor for
+the curves that need no table (clipping, a line); nor where the GPU cannot
+make the tables of PQ. All of those are drawn as before.
+
+Measured on Mesa's software OpenGL ES (llvmpipe through zink), against the
+same mapping in double precision with the curve itself, on a chart of
+262144 pixels in 35 mappings (stage tonelight of the render tests), the
+mean error in 12-bit codes before and after:
+ - to 1000 cd/m^2, spline: 0.0006 to 0.0032, now 0.0001 to 0.0006;
+ - to 600 cd/m^2, BT.2390: 0.0065 to 0.0082, now 0.0002 to 0.0011;
+ - to 400 cd/m^2, ST 2094-10: 0.0068 to 0.0112, now 0.0063 to 0.0074 (the
+   curve is computed in single precision);
+ - to 150 cd/m^2, spline: 0.0020 to 0.0052, now 0.0001 to 0.0002;
+ - to SDR of 100 and 203 cd/m^2: 0.0035 to 0.0176, now 0.0005 to 0.0017;
+ - to SDR with the table of the gamut mapping: 0.0045 to 0.0167, now
+   0.0014 to 0.0025.
+The furthest value of all: 36.8 codes, now 15.2. Texture fetches of the
+pass that maps a pixel of HDR10: 26 before, now 18; to SDR, 30 and 22.
+Making the table takes 0.08 to 0.14 ms of a processor.
+---
+
+diff --git a/src/colorspace.h b/src/colorspace.h
+index e62922b..5a13103 100644
+--- a/src/colorspace.h
++++ b/src/colorspace.h
+@@ -57,3 +57,9 @@ static const float SLOG_A = 0.432699,
+ // Factor from a texture sample to the integer code it holds, and the depth of
+ // that code. Normalizes `repr->bits` like pl_color_repr_normalize().
+ float pl_color_repr_code_scale(struct pl_color_repr *repr, int *out_depth);
++
++// Hades: the tone curve at num inputs of any order and spacing, in place: from
++// params->input_scaling to params->output_scaling, as pl_tone_map_generate()
++// makes a table of evenly spaced ones
++struct pl_tone_map_params;
++void pl_tone_map_points(float *x, size_t num, const struct pl_tone_map_params *params);
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+index 033e03f..07939bc 100644
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -1426,6 +1426,8 @@ struct sh_color_map_obj {
+         struct pl_tone_map_params params;
+         float exposure;                     // last dynamic-target exposure
+         pl_shader_obj lut;
++        pl_shader_obj light;                // Hades: tone_light()
++        struct pl_tone_map_params light_params;
+     } tone;
+ 
+     // Gamut map state
+@@ -1472,6 +1474,7 @@ static void sh_color_map_uninit(pl_gpu gpu, void *ptr)
+ {
+     struct sh_color_map_obj *obj = ptr;
+     pl_shader_obj_destroy(&obj->tone.lut);
++    pl_shader_obj_destroy(&obj->tone.light);
+     pl_shader_obj_destroy(&obj->gamut.lut);
+     pl_buf_destroy(gpu, &obj->peak.buf);
+     pl_buf_destroy(gpu, &obj->peak.readback);
+@@ -2303,6 +2306,87 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
+     pl_tone_map_generate(data, lut_params);
+ }
+ 
++// Hades: the tone curve from light to light, as one table: what goes into the
++// curve is taken to PQ, through it and back to light. Its cells are of 1/16 of
++// each of the 40 octaves below the input's peak, which is where a cell ends
++// (the curve is flat from there on), and hold the quadratic through their ends
++// and their middle, made in double precision but for the curve itself. Entry 0
++// is what is below those octaves, and the last one the peak.
++enum { TONE_CELLS = 16, TONE_OCTAVES = 40,
++       TONE_ENTRIES = 1 + TONE_CELLS * TONE_OCTAVES + 1 };
++
++// The light at the start of entry i, as a share of the input's peak
++static double tone_light_start(int i)
++{
++    if (i < 1)
++        return 0.0;
++    return ldexp(1.0 + ((i - 1) % TONE_CELLS) / (double) TONE_CELLS,
++                 (i - 1) / TONE_CELLS - TONE_OCTAVES);
++}
++
++static void fill_tone_light(void *data, const struct sh_lut_params *params)
++{
++    const struct pl_tone_map_params *tone = params->priv;
++    const double peak = pq_eotf_d(tone->input_max);
++    float *out = data, pts[2 * TONE_ENTRIES - 1];
++    double y[2 * TONE_ENTRIES - 1];
++    for (int i = 0; i < TONE_ENTRIES; i++) {
++        const double x0 = tone_light_start(i);
++        pts[2 * i] = pq_eotf_inv_d(peak * x0);
++        if (i < TONE_ENTRIES - 1)
++            pts[2 * i + 1] = pq_eotf_inv_d(peak * 0.5 * (x0 + tone_light_start(i + 1)));
++    }
++    pl_tone_map_points(pts, PL_ARRAY_SIZE(pts), tone);
++    for (int i = 0; i < PL_ARRAY_SIZE(pts); i++)
++        y[i] = pq_eotf_d(pts[i]);
++    for (int i = 0; i < TONE_ENTRIES; i++, out += 4) {
++        out[0] = y[2 * i];
++        if (i == TONE_ENTRIES - 1)
++            break;
++        out[1] = 4 * y[2 * i + 1] - 3 * y[2 * i] - y[2 * i + 2];
++        out[2] = 2 * (y[2 * i] + y[2 * i + 2]) - 4 * y[2 * i + 1];
++    }
++}
++
++// Hades: that table as a function of the light (1 = 10000 cd/m^2) of one
++// component, or NULL
++static ident_t tone_light(pl_shader sh, struct sh_color_map_obj *obj,
++                          struct pl_tone_map_params *tone)
++{
++    ident_t lut = sh_lut(sh, sh_lut_params(
++        .object     = &obj->tone.light,
++        .var_type   = PL_VAR_FLOAT,
++        .lut_type   = SH_LUT_TEXTURE,
++        .fmt        = obj->pq_eotf->params.format,
++        .method     = SH_LUT_NONE,
++        .width      = TONE_ENTRIES,
++        .comps      = 4,
++        .update     = !pl_tone_map_params_equal(tone, &obj->tone.light_params),
++        .dynamic    = tone->input_avg > 0, // dynamic metadata
++        .fill       = fill_tone_light,
++        .priv       = tone,
++    ));
++    if (!lut)
++        return NULL_IDENT;
++    obj->tone.light_params = *tone;
++
++    ident_t fun = sh_fresh(sh, "tone_light");
++    GLSLH("float "$"(float y)                                                   \n"
++          "{                                                                     \n"
++          "    float v = clamp("$" * y, 0.0, 1.0);                               \n"
++          "    uint b = floatBitsToUint(v);                                      \n"
++          "    int k = max(int(b >> 19u) - %d, 0);                               \n"
++          "    float t = k == 0 ? v * "$"                                        \n"
++          "                     : float(b & 524287u) * "$";                      \n"
++          "    vec4 q = "$"(k);                                                  \n"
++          "    return q.x + t * (q.y + t * q.z);                                 \n"
++          "}                                                                     \n",
++          fun, SH_FLOAT_DYN(1.0 / pq_eotf_d(tone->input_max)),
++          (127 - TONE_OCTAVES) * TONE_CELLS - 1, SH_FLOAT(ldexp(1.0, TONE_OCTAVES)),
++          SH_FLOAT(ldexp(1.0, -19)), lut);
++    return fun;
++}
++
+ // Hades: a half float of a value within [0, 1], rounded to the nearest one
+ // (ties to even), as the GPU reads a 16-bit float texel
+ static uint16_t gamut_half(float f)
+@@ -2855,8 +2939,24 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+     }
+ 
+     // Full path: convert input from normalized RGB to IPT
++    // Hades: only the light of the cones, where the tone curve is read from its
++    // table in light (tone_light()): the gamut mapping takes the result to IPT
++    bool use_cr = need_tone_map && tone.input_max >= tone.output_max &&
++                  params->contrast_recovery && args->feature_map;
++    const bool fast_curve = can_fast && (tone.function == &pl_tone_map_clip ||
++                                         tone.function == &pl_tone_map_linear);
++    ident_t curve = NULL_IDENT;
++    if (need_tone_map && !fast_curve && !use_cr && !params->show_clipping &&
++        !params->visualize_lut && obj && obj->pq_state > 0)
++        curve = tone_light(sh, obj, &tone);
+     ident_t rgb2lms_i = SH_MAT3(rgb2lms);
+-    ipt_convert(sh, rgb2lms_i, lms2ipt, true);
++    const bool in_light = curve != NULL_IDENT;
++    if (in_light) {
++        GLSL("vec3 lms = "$" * color.rgb; \n"
++             "vec3 lmspq, ipt;            \n", rgb2lms_i);
++    } else {
++        ipt_convert(sh, rgb2lms_i, lms2ipt, true);
++    }
+ 
+     if (params->show_clipping) {
+         const float eps = 1e-6f;
+@@ -2877,7 +2977,11 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+                      pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.input_max),
+                      pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.output_max));
+ 
+-        if (fun == &pl_tone_map_clip && can_fast) {
++        if (in_light) {
++
++            obj->tone.exposure = dt_exposure;
++
++        } else if (fun == &pl_tone_map_clip && can_fast) {
+ 
+             GLSL("#define tone_map(x) clamp((x), "$", "$") \n",
+                  SH_FLOAT(tone.input_min),
+@@ -2933,7 +3037,6 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+ 
+         }
+ 
+-        bool need_recovery = tone.input_max >= tone.output_max;
+         // Tone application in the cone (LMS) stage of the IPT model. The
+         // curve is evaluated per cone channel, and the resulting cone
+         // ratios are blended between the source's (chromaticity
+@@ -2942,8 +3045,6 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+         // plausible paths) by `film_strength`. Below the knee the curve
+         // is linear, so both endpoints coincide and the application is
+         // exact regardless of strength.
+-        const bool use_cr = need_recovery && params->contrast_recovery &&
+-                            args->feature_map;
+         if (use_cr)
+             sample_feature_map(sh, args->feature_map);
+ 
+@@ -2969,6 +3070,10 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+         ident_t pq_eotf1 = sh_pq_eotf(sh, 1);
+         ident_t pq_eotf_inv1 = sh_pq_eotf_inv(sh, 1);
+ #pragma GLSL /* tone mapping */                                             \
++        @if (in_light) {                                                    \
++            vec3 tm_i = ${const float: PL_COLOR_SDR_WHITE / 10000.0} * lms; \
++            vec3 tm_o = vec3($curve(tm_i.x), $curve(tm_i.y), $curve(tm_i.z)); \
++        @} else {                                                           \
+         @if (use_cr) {                                                      \
+             /* Detail-preserving recovery: shift down to the low-frequency  \
+              * level, tone map there, re-add the detail. */                 \
+@@ -2987,13 +3092,18 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+                              tone_map(lmspq.z));                            \
+         @}                                                                  \
+         tm_o = $pq_eotf3(tm_o);                                             \
++        @}                                                                  \
+         /* Chromaticity-preserving endpoint: the maximum RGB channel's      \
+          * gain, so the output channel range is bounded by the curve for    \
+          * any hue */                                                       \
+         float tm_lx = clamp(${const float: PL_COLOR_SDR_WHITE / 10000.0} *  \
+                             max(color.r, max(color.g, color.b)), 0.0, 1.0); \
+-        float tm_vx = $pq_eotf_inv1(tm_lx);                                 \
+-        float tm_ox = $pq_eotf1(tone_map(tm_vx));                           \
++        @if (in_light) {                                                    \
++            float tm_ox = $curve(tm_lx);                                    \
++        @} else {                                                           \
++            float tm_vx = $pq_eotf_inv1(tm_lx);                             \
++            float tm_ox = $pq_eotf1(tone_map(tm_vx));                       \
++        @}                                                                  \
+         float tm_fl = ${dynamic float: flare_frac};                         \
+         float tm_ga = max(tm_ox - tm_fl, 0.0) / max(tm_lx, 1e-9);           \
+         /* The film response weight, per cone channel: proportional to the  \
+diff --git a/src/tone_mapping.c b/src/tone_mapping.c
+index 37b781a..b7c0ab4 100644
+--- a/src/tone_mapping.c
++++ b/src/tone_mapping.c
+@@ -18,6 +18,7 @@
+ #include <math.h>
+ 
+ #include "common.h"
++#include "colorspace.h"
+ 
+ #include <libplacebo/tone_mapping.h>
+ 
+@@ -165,6 +166,22 @@ void pl_tone_map_generate(float *out, const struct pl_tone_map_params *params)
+     }
+ }
+ 
++// Hades: the curve at any inputs, in place (colorspace.h)
++void pl_tone_map_points(float *x, size_t num, const struct pl_tone_map_params *params)
++{
++    struct pl_tone_map_params fixed = fix_params(params);
++    fixed.lut_size = num;
++    for (size_t i = 0; i < num; i++) {
++        x[i] = pl_hdr_rescale(params->input_scaling, fixed.function->scaling,
++                              PL_CLAMP(x[i], params->input_min, params->input_max));
++    }
++    map_lut(x, &fixed);
++    for (size_t i = 0; i < num; i++) {
++        x[i] = pl_hdr_rescale(fixed.function->scaling, params->output_scaling,
++                              PL_CLAMP(x[i], fixed.output_min, fixed.output_max));
++    }
++}
++
+ float pl_tone_map_sample(float x, const struct pl_tone_map_params *params)
+ {
+     struct pl_tone_map_params fixed = fix_params(params);

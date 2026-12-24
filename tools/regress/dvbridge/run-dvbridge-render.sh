@@ -31,8 +31,9 @@
 # mastered in standard output, its pixels and its level 1 block (stage brighter), HDR10 mapped scene by scene and the
 # trades a viewer can ask for (stage dtm), the picture drawn aside for Kodi's video analyser (stage scopeaside), a look
 # at the picture of a frame that goes out natively, composed or drawn aside (stage preview), how many passes draw a
-# frame of Dolby Vision, and that those left out change no byte (stage passes), and Dolby Vision
-# at 1920x1080 for an output that has no 3840x2160 (stage raster1080).
+# frame of Dolby Vision, and that those left out change no byte (stage passes), the mapping to a display against the
+# same mapping in double precision (stage tonelight), and Dolby Vision at 1920x1080 for an output that has no
+# 3840x2160 (stage raster1080).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -55,7 +56,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes plainchroma raster1080"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes plainchroma tonelight raster1080"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -3067,6 +3068,35 @@ dv;Dolby Vision: on, the same bytes
 key;HDR10, upright edges
 lp-crest;HDR10, a sine
 lp-codes;HDR10, upright edges
+M
+}
+
+# The mapping to a display (tone curve, film response, gamut) against the same mapping computed in double precision
+# (tonelight_test.c, libplacebo-9990: the curve read from light to light): the mean distance of each display within its
+# limit. Three mutants must each fail: the curve in PQ from 256 values, as before; the cells of the table as lines; the
+# table of a scene kept for the next ones.
+stage_tonelight() {
+  local K L F O v m text
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/tonelight; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/tonelight_test.c" "$O/t" ||
+    { rg_item tonelight FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/tonelight.log" gpu nice -n 19 timeout 1200 "$O/t"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/tonelight.log" '^PASSED: 0 failed$')
+  rg_item tonelight "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -m1 '^cases:' "$O/tonelight.log"); the furthest mean $(sed -n 's/^ok: .*: \([0-9.]*\) of a 12-bit code from .*/\1/p' "$O/tonelight.log" | sort -g | tail -n 1) of a 12-bit code"
+  while IFS=';' read -r m text; do
+    if ! { v=$(lpvar "tonelight-$m" "$TS/lp-mut-tonelight-$m.py") && rg_bridge "$K" "$v" "$F" "$TS/tonelight_test.c" "$O/$m"; }; then
+      rg_item "tonelight-mutant-$m" FAILED "the mutant no longer applies or does not build"; continue; fi
+    rg_log "$O/$m.log" gpu nice -n 19 timeout 1200 "$O/$m"
+    if grep -a -q '^FAIL: .* from the double precision' "$O/$m.log"; then
+      rg_item "tonelight-mutant-$m" PASSED "$text: caught, $(grep -a -c '^FAIL:' "$O/$m.log") checks fail"
+    else rg_item "tonelight-mutant-$m" FAILED "$text: NOT CAUGHT: $(rg_last "$O/$m.log")"; fi
+    rg_rm "$O/$m" "$RG_W/lp-tonelight-$m"
+  done <<'M'
+pq;the curve in PQ from 256 values, as before
+line;the cells of the table as lines
+stale;the table of a scene kept for the next ones
 M
 }
 
