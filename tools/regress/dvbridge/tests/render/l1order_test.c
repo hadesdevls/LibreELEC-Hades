@@ -9,7 +9,10 @@
 //   trim (level 8) and its minimum not read either: nothing is cut off at a maximum that is not one;
 // - one that a level 3 block puts right is taken, and so is one whose three values are the same, or in order: those
 //   draw another picture than without level 1;
-// - the metadata themselves are not changed.
+// - the metadata themselves are not changed;
+// - in Low-Latency, metadata that Hades made (dvbridge_render_set_own_metadata()) of a video mastered at 1000 cd/m2: a
+//   maximum above that, up to twice it, draws the picture of the maximum of the mastering display, byte for byte
+//   (dvbridge_level1_bound()); one further up, or in an RPU of the video, is taken as it is.
 // Prints "ok:"/"FAIL:" lines and "PASSED|FAILED".
 // Usage: l1order_test
 #include <EGL/egl.h>
@@ -54,6 +57,8 @@ struct Scene
   unsigned min, max, avg;    // level 1 (codes)
   unsigned l3max;            // a level 3 block with this max offset (its code), 0 for none
   unsigned clip;             // a level 8 block for 1000 cd/m2 with this clip trim, 0 for none
+  int peak;                  // the mastering display's (cd/m2), 0 for 4000
+  int own;                   // metadata that Hades made
 };
 
 // the metadata of the scene: an RPU of profile 8.1, its level 1 replaced by the scene's
@@ -62,7 +67,7 @@ static AVDOVIMetadata* Make(const struct Scene* s, size_t* bytes)
   AVMasteringDisplayMetadata md;
   memset(&md, 0, sizeof md);
   md.has_luminance = 1;
-  md.max_luminance = av_make_q(4000, 1);
+  md.max_luminance = av_make_q(s->peak ? s->peak : 4000, 1);
   md.min_luminance = av_make_q(5, 1000);
   AVDOVIMetadata* m = dvbridge_profile81_metadata(62, 3079, 1229, NULL, &md, NULL, true, bytes);
   if (!m)
@@ -153,6 +158,7 @@ static int Draw(struct dvbridge_renderer* hdr10, struct dvbridge_renderer* nativ
   pl_tex tex = NULL;
   if (to == LOW_LATENCY)
   {
+    dvbridge_render_set_own_metadata(native, s->own);
     const struct dvbridge_geometry g = {W, H, 0, 0, W, H};
     ok = dvbridge_render_set_low_latency(native, &map) &&
          dvbridge_render_rgb(native, frame, m, bytes, 0.0, NAN, g);
@@ -279,6 +285,35 @@ int main(void)
                cases[k].taken ? "level 1 is taken" : "as without level 1, byte for byte", most);
       Check(same != cases[k].taken, id, what);
     }
+  }
+  // metadata that Hades made: the scene kept to the source display (1000 cd/m2: code 3079; up to twice it: code 3388)
+  static const struct
+  {
+    struct Scene a, b;
+    int same;
+  } own[] = {
+      {{"own-over-by-83", 0, 12, 3162, 1500, 0, 0, 1000, 1}, {"", 0, 12, 3079, 1500, 0, 0, 1000, 1}, 1},
+      {{"own-over-by-a-stop", 0, 12, 3388, 1500, 0, 0, 1000, 1}, {"", 0, 12, 3079, 1500, 0, 0, 1000, 1}, 1},
+      {{"own-average-over-too", 0, 12, 3162, 3120, 0, 0, 1000, 1}, {"", 0, 12, 3079, 3078, 0, 0, 1000, 1}, 1},
+      {{"own-over-by-more", 0, 12, 3389, 1500, 0, 0, 1000, 1}, {"", 0, 12, 3389, 1500, 0, 0, 1000, 0}, 1},
+      {{"own-under", 0, 12, 2900, 1500, 0, 0, 1000, 1}, {"", 0, 12, 2900, 1500, 0, 0, 1000, 0}, 1},
+      {{"rpu-over-by-83", 0, 12, 3162, 1500, 0, 0, 1000, 0}, {"", 0, 12, 3079, 1500, 0, 0, 1000, 0}, 0},
+  };
+  for (size_t k = 0; k < sizeof own / sizeof *own; ++k)
+  {
+    if (!Draw(hdr10, native, gl->gpu, LOW_LATENCY, &frame.frame, &own[k].a, with) ||
+        !Draw(hdr10, native, gl->gpu, LOW_LATENCY, &frame.frame, &own[k].b, without))
+    {
+      Check(0, own[k].a.name, "the pictures drawn, their metadata as they were");
+      continue;
+    }
+    double most = 0;
+    for (size_t i = 0; i < W * H * 4; ++i)
+      most = fmax(most, fabs((double)with[i] - without[i]));
+    char what[200];
+    snprintf(what, sizeof what, "maximum %u drawn %s with %u (at most %.4f of the signal apart)", own[k].a.max,
+             own[k].same ? "byte for byte as" : "otherwise than", own[k].b.max, most);
+    Check(!memcmp(with, without, sizeof with) == own[k].same, own[k].a.name, what);
   }
   printf(g_failures ? "FAILED: %d failed\n" : "PASSED: %d failed\n", g_failures);
   return g_failures ? 1 : 0;

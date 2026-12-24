@@ -1679,7 +1679,8 @@ stage_dvdefaults() {
 # A level 1 that contradicts itself (a maximum below the average or the minimum) in the mapping to a display
 # (l1order_test.c, 2.1): to HDR10, Low-Latency and SDR it draws the picture of the same metadata without level 1, byte for
 # byte; one that level 3 puts right, or in order, is taken. A mutant with its scene left in the colour space must fail it
-# for every output.
+# for every output. In Low-Latency, the scene of metadata that Hades made is kept to the source display up to twice its
+# peak (dvbridge_level1_bound()); a mutant without that must fail those checks and no other.
 stage_l1order() {
   local K L F O v f n
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -1696,7 +1697,15 @@ stage_l1order() {
     if [ "$f" = 0 ]; then rg_item l1order-mutant-kept PASSED "caught: $(grep -a -c '^FAIL:' "$O/m.log") checks fail"
     else rg_item l1order-mutant-kept FAILED "$f of the 3 outputs that must fail pass"; fi
   else rg_item l1order-mutant-kept FAILED "the mutant no longer applies or does not build"; fi
-  rg_rm "$RG_W/mut/l1order-kept" "$O/m" "$O/t"
+  if mutant l1order-unbounded "$TS/mut-l1order-unbounded.py" dvbridge_render.c &&
+    rg_bridge "$RG_W/mut/l1order-unbounded" "$L" "$F" "$TS/l1order_test.c" "$O/m"; then
+    rg_log "$O/m2.log" gpu nice -n 19 timeout 600 "$O/m"
+    f=$(grep -a '^FAIL:' "$O/m2.log" | cut -d: -f2 | tr -d ' \n')
+    if [ "$f" = own-over-by-83own-over-by-a-stopown-average-over-too ]; then
+      rg_item l1order-mutant-unbounded PASSED "caught: the 3 checks of a maximum up to a stop over fail, and no other"
+    else rg_item l1order-mutant-unbounded FAILED "failing: ${f:-none}"; fi
+  else rg_item l1order-mutant-unbounded FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/l1order-kept" "$RG_W/mut/l1order-unbounded" "$O/m" "$O/t"
 }
 
 # The response of Dolby Vision mapped to SDR to the scene's minimum (l1min_test.c, 2.0: minimum_map() of
