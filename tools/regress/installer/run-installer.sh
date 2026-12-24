@@ -47,12 +47,19 @@
 #            answers-*: what is answered in Leave it ready, its limits, its place in the image and the log; copy-*: the
 #            copy of the settings, its password, its reading back and what a stop leaves; films-*: the space for films;
 #            move-*: Hades moved to another disk, its identifiers, its menus and what a stop leaves; overwrite-*: what it held
-#            written over as it is taken off a drive)
+#            written over as it is taken off a drive; key-*: the code for one phone, its letters, its picture, the order in
+#            which it is written, and the log)
 #   moved    the space for films and the move to another disk, checked with programs of others (moved_test.py: sgdisk,
 #            e2fsprogs, and the exfatprogs of the system tree of REGRESS_LE_BUILD): the partition table, the file systems,
 #            every file, the menus, and the first drive as it was, between USB and a disk inside the PC, with blocks of
 #            1 KiB, with a storage that had grown, and with films in clusters of another size; NOT-RUN without
 #            REGRESS_LE_BUILD
+#   phonekey the code for one phone that the two installers leave in a drive whose TV shows nothing (phone_key_test.py): its
+#            picture against what the encoder of Kodi gives, module by module (29 codes, versions 1 to 25); the same bytes in
+#            the same order as the installer for Windows; and with programs of others, those of the build tree of
+#            REGRESS_LE_BUILD: fsck.fat, every other file as it was, and hades_key_code() of the init with the busybox of the
+#            image, which finds the same letters. NOT-RUN without REGRESS_LE_BUILD. The vectors of the two installers are
+#            made by mk-key-vectors.sh
 #   raidinfo tools/hades-raid-info/hades-raid-info.py, which reads how the RAID of an AMD motherboard describes itself, on
 #            disks that are files (raid_info_test.py): it opens them to read only and reads the three areas that it says; the
 #            marks and numbers of a description come out, and no name, serial number or text of the disks; and it says which
@@ -305,4 +312,18 @@ stage_moved() {
   rg_rm "$T"
 }
 
-rg_main "texts cards host image outside same mutants moved raidinfo beside besideuml" "$@"
+# the code for one phone, against the encoder of Kodi, fsck.fat and the init of the image (phone_key_test.py)
+stage_phonekey() {
+  local T=$RG_W/phonekey L=$RG_W/logs/phonekey.log v
+  if [ -z "${REGRESS_LE_BUILD:-}" ]; then rg_item phonekey NOT-RUN "REGRESS_LE_BUILD is not set"; return 0; fi
+  rg_le_tree "$T/le" $SCRIPT tools/hades-installer/KeyVectors.cs packages/sysutils/busybox/scripts/init ||
+    { rg_item phonekey FAILED "no installers, or no init, at $REGRESS_LE_REF"; return 1; }
+  mkdir -p "$T/le/tools/regress/installer" "$T/work"
+  cp "$HERE/phone_key_test.py" "$T/le/tools/regress/installer/"
+  rg_log "$L" $RG_PY "$T/le/tools/regress/installer/phone_key_test.py" "$T/work"
+  v=$(rg_pass "$L" '^ALL PASSED$' '^FAIL: ')
+  rg_item phonekey "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -a -c '^ok:' "$L") ok)"
+  rg_rm "$T"
+}
+
+rg_main "texts cards host image outside same mutants moved phonekey raidinfo beside besideuml" "$@"
