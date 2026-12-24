@@ -31,6 +31,10 @@
 #      way, sealed: one word with another value is asked for ("requested"), and so is the switch of the diagnostics
 #      turned on, which kernel-line.sh says is asked for the next start, and says nothing more when it is asked for
 #      already
+#  12  (3.0) option dma, the memory protection of the entry that shows the internal disks: off in the menus of today; on,
+#      its two words, those of "Run", at the end of the kernel line of that entry alone, in both menus; off again, the
+#      menus of before byte for byte; with what the entry says changed, the same; one word of the two, put there by hand:
+#      neither on nor off, and off takes it out; sealed, asked for and not written
 # Then each mutation of the script (MUTATIONS below), and of kernel-line.sh (KMUTATIONS), must fail a check: "mutation
 # Mn caught", or "MUTATION Mn not caught". Last line: "menu-label: N checks passed, M failed".
 set -u
@@ -326,6 +330,38 @@ run_cases() {
   kline; rc=$?
   check "11 asked for already: kernel-line.sh says nothing more" "0 0" "$rc $(grep -c '' "$TC/kmsg")"
   yes_if "11 sealed: the menus of today not written" 'cmp -s "$TODAY/syslinux.cfg" "$(S)" && cmp -s "$TODAY/EFI_BOOT_grub.cfg" "$(G)" && [ ! -s "$TC/mount.log" ]'
+
+  # 12: the memory protection of the entry that shows the internal disks
+  local words=" iommu.passthrough=0 intel_iommu=on,igfx_off" f
+  case_new t12 "$TODAY" both
+  check "12 today" "off" "$(idisks option dma)"
+  idisks option dma on > /dev/null; rc=$?
+  check "12 on: exit status, and what it says then" "0 on" "$rc $(idisks option dma)"
+  yes_if "12 Run has those words" 'grep -A9 "^LABEL run" "$(S)" | grep -m1 APPEND | grep -q -F -e "$words"'
+  for f in S G; do
+    [ $f = S ] && cp "$TODAY/syslinux.cfg" "$TC/was" || cp "$TODAY/EFI_BOOT_grub.cfg" "$TC/was"
+    diff "$TC/was" "$($f)" > "$TC/diff"
+    check "12 on, $f: one line changed, that of the entry that shows the internal disks, and only by the words at its end" "1 1 yes" \
+      "$(grep -c '^<' "$TC/diff") $(grep -c '^>' "$TC/diff") $([ "$(sed -n 's/^< //p' "$TC/diff")$words" = "$(sed -n 's/^> //p' "$TC/diff")" ] && ! grep -q 'hades.otherdisks=hide' "$TC/diff" && echo yes)"
+  done
+  idisks option dma off > /dev/null
+  yes_if "12 off again: the menus of today" 'cmp -s "$TODAY/syslinux.cfg" "$(S)" && cmp -s "$TODAY/EFI_BOOT_grub.cfg" "$(G)"'
+  sed -i "s/^$RO_MENU\$/$RW_MENU/" "$(S)"; sed -i "s/^$RO_GRUB\$/$RW_GRUB/" "$(G)"
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
+  idisks option dma on > /dev/null
+  check "12 some partitions writable: on" "on" "$(idisks option dma)"
+  idisks option dma off > /dev/null
+  yes_if "12 ... and off: as it was" 'cmp -s "$TC/s0" "$(S)" && cmp -s "$TC/g0" "$(G)"'
+  cp "$TODAY/syslinux.cfg" "$(S)"; cp "$TODAY/EFI_BOOT_grub.cfg" "$(G)"
+  sed -i '/^menuentry "Run (internal/,/^}/s/^\(\tlinux .*\)$/\1 intel_iommu=on,igfx_off/' "$(G)"
+  check "12 one word of the two in one menu" "other" "$(idisks option dma | head -n 1)"
+  idisks option dma off > /dev/null
+  yes_if "12 ... and off: neither" 'cmp -s "$TODAY/EFI_BOOT_grub.cfg" "$(G)"'
+  : > "$TC/mount.log"
+  echo sealed > "$TC/seal"
+  check "12 sealed: asked for" "on requested" "$(idisks option dma on | tr '\n' ' ' | sed 's/ $//')"
+  check "12 sealed: the request" "option dma on" "$(cat "$TC/requests/menu" 2> /dev/null)"
+  yes_if "12 sealed: the menus not written" 'cmp -s "$TODAY/syslinux.cfg" "$(S)" && cmp -s "$TODAY/EFI_BOOT_grub.cfg" "$(G)" && [ ! -s "$TC/mount.log" ]'
 }
 
 # (what label says of the menus of 1.0 RC4: grub.cfg has none of the lines; syslinux.cfg may)
@@ -352,6 +388,9 @@ M7~s/^    \[ "\$t" = none \] && continue$/    :/~a menu without those lines is w
 M8~s/^  read -r s 2>\/dev\/null <"\$SEAL"$/  read -r s <"$SEAL" 2>\/dev\/null/~a missing seal file is said on the standard error
 M9~s/^      option_possible "\$2" "\$3" || exit 20$/      :/~sealed, an option that the menus cannot be given is asked for
 M10~s/^  t=\$(option_twice "\$1" "\$2" "\$(file_of "\$1")")$/  t=""/~the line and the word to take out are not said
+M11~s/^    dma) echo shows ;;$/    dma) echo use ;;/~the memory protection is changed on every entry
+M12~s/^    dma) echo "iommu.passthrough 0 -" ;;$/    dma) echo "iommu.passthrough 0 1" ;;/~off leaves a word
+M13~s/^    dma) echo "intel_iommu on,igfx_off -" ;;$/    dma) ;;/~Intel is left without it
 '
 KMUTATIONS='
 K1~s/^if \[ \$st -eq 0 \] && echo "\$out" | grep -qx requested; then$/if false; then/~kernel-line.sh says that a change asked for is made

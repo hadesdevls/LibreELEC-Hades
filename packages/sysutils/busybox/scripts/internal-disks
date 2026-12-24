@@ -35,11 +35,14 @@
 #                                "on", "off", "mixed" (on in some of the entries and not in others), "other" (a
 #                                line that has the word twice, or with a value that is not 0 or 1), or
 #                                "unavailable" and why. NAME: i915.hdmi_hdr_gmp, amdgpu.dvbridge_dce,
-#                                i915.pcon_hd_audio or initcall_debug
+#                                i915.pcon_hd_audio, initcall_debug or dma
 #        internal-disks option NAME on|off   the menus start the system with NAME=1, or NAME=0 (the settings of
 #                                Kodi that the kernel offers for the first three, videoscreen.hadeshdrgmp,
 #                                videoscreen.hadesdvdce and audiooutput.hadespconaudio; for initcall_debug, the
 #                                switch of the diagnostics: hades-diag, kernel-line.sh)
+#        internal-disks option dma on|off    the entry that shows the internal disks keeps the memory protection of the
+#                                other entries, or not (off, as it is made: the way out where a device stops working
+#                                with it): the same words, and none (below, at OPTIONS)
 #        internal-disks label    the entry that shows the internal disks says in the menus what a start by it mounts
 #                                (below, after option_change): prints what the menus say then, "read-only",
 #                                "writable", "mixed" (one menu says one and the other the other) or "none" (they have
@@ -1140,20 +1143,33 @@ wait_change() {
 # the same, on the entry that starts the installer as well (installer, Installer), whose start the diagnostics keep too,
 # and with a second word that goes with it: log_buf_len=1M on, log_buf_len=0M off (0 is no size: the kernel keeps its
 # own), so that the lines that initcall_debug adds do not push the first lines of the start out of the kernel's buffer.
-OPTIONS="i915.hdmi_hdr_gmp amdgpu.dvbridge_dce i915.pcon_hd_audio initcall_debug"
+# dma is the memory protection of the entries that hide the internal disks (scripts/mkimage, PROTECT_DMA: a device
+# reaches only the memory that the kernel mapped for it), on the entry that shows them alone: on, its two words at the end
+# of that line; off, neither of them, as scripts/mkimage makes it.
+OPTIONS="i915.hdmi_hdr_gmp amdgpu.dvbridge_dce i915.pcon_hd_audio initcall_debug dma"
 
-# The entries whose kernel line carries the option $1: "all" for the kernel line of the diagnostics, "use" (the entries
-# that start the system for use) for the others
+# The entries whose kernel line carries the option $1: "all" for the kernel line of the diagnostics, "shows" (the entry
+# that shows the internal disks) for the memory protection, "use" (the entries that start the system for use) for the
+# others
 option_scope() {
   case "$1" in
     initcall_debug) echo all ;;
+    dma) echo shows ;;
     *) echo use ;;
+  esac
+}
+# The word of the option $1, and its values on and off ("-": off is a line without the word)
+option_word() {
+  case "$1" in
+    dma) echo "iommu.passthrough 0 -" ;;
+    *) echo "$1 1 0" ;;
   esac
 }
 # The word that goes with the option $1, and its values on and off: "NAME ON OFF", or nothing
 option_partner() {
   case "$1" in
     initcall_debug) echo "log_buf_len 1M 0M" ;;
+    dma) echo "intel_iommu on,igfx_off -" ;;
   esac
 }
 
@@ -1162,7 +1178,9 @@ option_partner() {
 # where it was, or at the end of the line when it is turned on and was not there. With strip: the menu without
 # the word in those lines (what a change of the option must leave the same). scope: option_scope. p, pon, poff: the word
 # that goes with the option and its values (option_partner): a line is on only with both on, off with each off or not
-# there, and other with one on and the other not; set gives both, strip takes both out. With why (1): where set cannot
+# there, and other with one on and the other not; set gives both, strip takes both out. von, voff: the values of the word
+# of the option (option_word). An option whose off is no word ("-") is off only without either, and set takes both out for
+# it. With why (1): where set cannot
 # give a line the option, as it changes a word only where it is there once (a line that has the word, or the word that
 # goes with it, more than once: put there by hand): the first such line, as "line|name|times|words|those of the words
 # whose value is not one that this system writes", and nothing else.
@@ -1176,6 +1194,7 @@ function entry(line,    e) {
   return 0
 }
 function concerned(line) {
+  if (scope == "shows") return (kind == "syslinux") ? cur == "internal" && line ~ /^[ \t]+APPEND / : cur == "Run (internal disks read-only)" && line ~ /^[ \t]+linux /
   if (kind == "syslinux") return (cur == "run" || cur == "internal" || cur == "live" || (scope == "all" && cur == "installer")) && line ~ /^[ \t]+APPEND /
   return (cur == "Run" || cur == "Run (internal disks read-only)" || cur == "Live" || (scope == "all" && cur == "Installer")) && line ~ /^[ \t]+linux /
 }
@@ -1226,20 +1245,22 @@ function twice(line, name, onv, offv,    n, w, i, k, all, odd) {
   if (kind == "grub" && line == "}") cur = ""
   if (!concerned(line)) { emit(line); next }
   lines++
-  count(line, o, "1", "0"); words = cw; one = con; odd = codd
+  count(line, o, von, voff); words = cw; one = con; odd = codd
   pw = 0; pone = 0; podd = 0
   if (p != "") { count(line, p, pon, poff); pw = cw; pone = con; podd = codd }
   if (why) {
-    if (!told && words > 1) { twice(line, o, "1", "0"); told = 1 }
+    if (!told && words > 1) { twice(line, o, von, voff); told = 1 }
     else if (!told && pw > 1) { twice(line, p, pon, poff); told = 1 }
     next
   }
   if (words > 1 || odd || pw > 1 || podd) other = 1
   if (one && (p == "" || pone)) on++
   else if (one || pone) other = 1
-  if (set != "") {
-    if (words == 1) line = rewrite(line, o, set)
-    else if (words == 0 && set == "1") line = line " " o "=1"
+  if (set == "0" && voff == "-") {
+    line = rewrite(rewrite(line, o, ""), p, "")
+  } else if (set != "") {
+    if (words == 1) line = rewrite(line, o, set == "1" ? von : voff)
+    else if (words == 0 && set == "1") line = line " " o "=" von
     if (p != "") {
       pv = set == "1" ? pon : poff
       if (pw == 1) line = rewrite(line, p, pv)
@@ -1270,10 +1291,12 @@ known_option() {
 
 # The awk above on the menu $5 ($1: syslinux or grub) for the option $2, with set $3 and strip $4
 option_awk() {
-  local pt
+  local w pt
+  w=$(option_word "$2")
   pt=$(option_partner "$2")
-  set -- "$@" $pt
-  awk -v kind="$1" -v o="$2" -v set="$3" -v strip="$4" -v scope="$(option_scope "$2")" -v p="$6" -v pon="$7" -v poff="$8" "$OPTION" "$5"
+  set -- "$@" $w $pt
+  awk -v kind="$1" -v o="$6" -v von="$7" -v voff="$8" -v set="$3" -v strip="$4" -v scope="$(option_scope "$2")" \
+    -v p="$9" -v pon="${10}" -v poff="${11}" "$OPTION" "$5"
 }
 
 # The value of the option $3 in the menu $2 ($1: syslinux or grub)
@@ -1327,11 +1350,12 @@ make_option() {
 # Where the option $2 cannot be given to the menu $3 ($1: syslinux or grub) by the one word that a change writes: the
 # awk above with why, "line|name|times|words|words of another value", or nothing
 option_twice() {
-  local pt
+  local w pt
+  w=$(option_word "$2")
   pt=$(option_partner "$2")
-  set -- "$@" $pt
-  awk -v kind="$1" -v o="$2" -v set="" -v strip=0 -v why=1 -v scope="$(option_scope "$2")" -v p="$4" -v pon="$5" \
-    -v poff="$6" "$OPTION" "$3" 2>/dev/null
+  set -- "$@" $w $pt
+  awk -v kind="$1" -v o="$4" -v von="$5" -v voff="$6" -v set="" -v strip=0 -v why=1 -v scope="$(option_scope "$2")" \
+    -v p="$7" -v pon="$8" -v poff="$9" "$OPTION" "$3" 2>/dev/null
 }
 
 # The new menu $1 for the option $2 could not be made: said, and where a line of it has a word more than once (put there
@@ -1931,5 +1955,5 @@ elif [ $# -eq 3 ] && [ "$1" = option ] && known_option "$2"; then
     on|off) option_change "$2" "$3" ;;
   esac
 fi
-echo "usage: internal-disks status|on|off|wait [1-30]|option i915.hdmi_hdr_gmp|amdgpu.dvbridge_dce|i915.pcon_hd_audio|initcall_debug [on|off]|label [status]" >&2
+echo "usage: internal-disks status|on|off|wait [1-30]|option i915.hdmi_hdr_gmp|amdgpu.dvbridge_dce|i915.pcon_hd_audio|initcall_debug|dma [on|off]|label [status]" >&2
 exit 1

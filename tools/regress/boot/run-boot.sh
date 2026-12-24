@@ -1321,7 +1321,7 @@ stage_menulabel() {
     "$RG_W/menu-label" "$T/$KL"
   v=$(rg_pass "$L" '^menu-label: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item menu-label "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 K1 K2 K3; do
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 K1 K2 K3; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item menu-label.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
     else rg_item menu-label.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
   done
