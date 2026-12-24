@@ -435,8 +435,9 @@ for i, (what, a, b) in enumerate(MUTATIONS, 1):
     open(p, 'w', encoding='utf-8').write(SOURCE.replace(a, b))
     try:
         bad = everything(p, quiet=True)
-    except Exception as e:  # noqa: BLE001 (a script that does not even run is caught too)
-        bad = [f'{type(e).__name__}: {e}']
+    except Exception as e:  # noqa: BLE001 (nobody knows then whether the script or this test is wrong)
+        say(False, f'mutation S{i} did not get to a check: {what}: {type(e).__name__}: {e}')
+        continue
     say(bool(bad), f'mutation S{i} ' + (f'caught: {what} -> {bad[0][:90]}' if bad else f'NOT CAUGHT: {what}'))
 print('ALL PASSED' if not failed else f'{failed} FAILED')
 sys.exit(1 if failed else 0)
