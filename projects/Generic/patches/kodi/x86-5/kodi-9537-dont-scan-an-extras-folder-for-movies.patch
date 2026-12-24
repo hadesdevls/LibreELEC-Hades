@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 6 Oct 2026 15:18:53 +0100
+Subject: [PATCH] [VideoInfoScanner] Don't scan an extras folder for movies.
+
+With video extras not ignored, an extras folder was only taken as such
+when the movie folder listing itself held the movie. Where it did not -
+the movie split into Disc 1 and Disc 2 folders beside a Bonus Disc
+folder - the extras folder was scanned as a movie folder, its disc
+scraped as a movie (eg. "American Pie Bonus Disc") and merged as a
+version of others.
+
+An extras folder is now never scanned for movies. Where the movie is
+not in the same listing, its extras are added once the folders beside
+it have been scanned, to the one movie found below the movie folder.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+(cherry picked from commit c2d44e25acc7e93579a5e009b2bdea6f18211196)
+
+Hades: with the names of this branch.
+---
+ xbmc/video/VideoDatabase.cpp          | 46 +++++++++++++++++++++++
+ xbmc/video/VideoDatabase.h            |  8 ++++
+ xbmc/video/VideoInfoScanner.cpp       | 54 ++++++++++++++++++++++++---
+ xbmc/video/VideoInfoScannerExtras.cpp |  8 +++-
+ xbmc/video/VideoInfoScannerExtras.h   |  7 ++++
+ xbmc/video/test/TestVideoDatabase.cpp | 22 +++++++++++
+ 6 files changed, 137 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 103f72da997e10f5f3ea6b5e37aa3f41010b216a..e1a8b6c0f5ec7be81e9147a28507a6891e5de6f4 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -1212,6 +1212,52 @@ int CVideoDatabase::GetMovieId(const std::string& strFilenameAndPath)
+   return -1;
+ }
+ 
++int CVideoDatabase::GetMovieIdInFolder(const std::string& folder, const std::string& excludedFolder)
++{
++  if (!m_pDB || !m_pDS)
++    return -1;
++
++  std::vector<std::pair<int, std::string>> paths;
++  std::vector<std::pair<int, std::string>> excludedPaths;
++  if (!GetSubPaths(folder, paths, false) || !GetSubPaths(excludedFolder, excludedPaths, false))
++    return -1;
++
++  std::vector<std::string> pathIds;
++  for (const auto& [idPath, path] : paths)
++  {
++    if (std::ranges::none_of(excludedPaths,
++                             [id = idPath](const auto& excluded) { return excluded.first == id; }))
++      pathIds.emplace_back(std::to_string(idPath));
++  }
++  if (pathIds.empty())
++    return -1;
++
++  std::string sql;
++  try
++  {
++    sql = PrepareSQL("SELECT DISTINCT videoversion.idMedia FROM videoversion "
++                     "JOIN files ON files.idFile = videoversion.idFile "
++                     "WHERE videoversion.media_type = '%s' AND videoversion.itemType = %i "
++                     "AND files.idPath IN (",
++                     MediaTypeMovie, VideoAssetType::VERSION) +
++          StringUtils::Join(pathIds, ",") + ")";
++    m_pDS->query(sql);
++
++    int idMovie{-1};
++    if (m_pDS->num_rows() == 1)
++      idMovie = m_pDS->fv(0).get_asInt();
++    else
++      CLog::LogF(LOGDEBUG, "{} movies found in {}", m_pDS->num_rows(), CURL::GetRedacted(folder));
++    m_pDS->close();
++    return idMovie;
++  }
++  catch (...)
++  {
++    CLog::LogF(LOGERROR, "error during query: {}", sql);
++  }
++  return -1;
++}
++
+ int CVideoDatabase::GetTvShowId(const std::string& strPath)
+ {
+   try
+diff --git a/xbmc/video/VideoDatabase.h b/xbmc/video/VideoDatabase.h
+index 7cf4b745480cda98e8c8569625259fdf588dc31f..a0e2dc28d36b23dbfc926b77cfd0c1d046f922e7 100644
+--- a/xbmc/video/VideoDatabase.h
++++ b/xbmc/video/VideoDatabase.h
+@@ -1152,6 +1152,14 @@ public:
+   bool UpdateAssetsOwner(const std::string& mediaType, int dbIdSource, int dbIdTarget);
+ 
+   int GetMovieId(const std::string& strFilenameAndPath);
++
++  /*!
++   \brief The movie whose files lie in a folder or below it, other than below excludedFolder.
++   Files on a disc or in an archive in the folder count too.
++   \return the movie, or -1 if there is none or more than one
++   */
++  int GetMovieIdInFolder(const std::string& folder, const std::string& excludedFolder);
++
+   std::string GetMovieTitle(int idMovie);
+ 
+   enum MatchingMask : uint8_t
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 122fe4741abf6f2592d21e0ffab41c72ca32b907..4aed4e9aca008a13fc9bfdbb1f7f844f97eff057 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -668,6 +668,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       OnDirectoryScanned(strDirectory);
+ 
+     bool foundSomethingInArchive = false;
++    std::vector<std::string> extrasFolders;
+     for (int i = 0; i < items.Size(); ++i)
+     {
+       CFileItemPtr pItem = items[i];
+@@ -675,15 +676,38 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       if (m_bStop)
+         break;
+ 
+-      // add video extras to library
+-      if (foundSomething && content == ContentType::MOVIES && settings.parent_name &&
+-          !m_ignoreVideoExtras && IsVideoExtrasFolder(*pItem))
++      // add video extras to library. An extras folder holds no movie of its own, so it is never
++      // scanned for one.
++      bool addAsExtras{content == ContentType::MOVIES && settings.parent_name &&
++                       !m_ignoreVideoExtras && IsVideoExtrasFolder(*pItem)};
++      if (addAsExtras)
+       {
+-        if (m_extras.AddVideoExtras(items, pItem->GetPath()))
++        SScanSettings extrasSettings;
++        bool extrasFoundDirectly{false};
++        m_database.GetScraperForPath(pItem->GetPath(), extrasSettings, extrasFoundDirectly,
++                                     &m_scraperCache);
++        addAsExtras = !extrasFoundDirectly;
++      }
++      if (addAsExtras)
++      {
++        // As Process() does for the folders a scan leaves
++        RemoveSubDirectories(m_pathsToScan, pItem->GetPath(),
++                             [this](const std::string& dir)
++                             {
++                               if (m_bClean)
++                                 m_pathsToClean.insert(m_database.GetPathId(dir));
++                             });
++        if (foundSomething)
+         {
+-          CLog::Log(LOGDEBUG, "VideoInfoScanner: Finished adding video extras from dir {}",
+-                    CURL::GetRedacted(pItem->GetPath()));
++          if (m_extras.AddVideoExtras(items, pItem->GetPath()))
++          {
++            CLog::Log(LOGDEBUG, "VideoInfoScanner: Finished adding video extras from dir {}",
++                      CURL::GetRedacted(pItem->GetPath()));
++          }
+         }
++        // The movie may be in the folders beside it (eg. Disc 1, Disc 2), not yet scanned
++        else if (!bSkip)
++          extrasFolders.emplace_back(pItem->GetPath());
+ 
+         // no further processing required
+         continue;
+@@ -752,6 +776,24 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       }
+     }
+ 
++    for (const std::string& extrasFolder : extrasFolders)
++    {
++      if (m_bStop)
++        break;
++
++      const int dbId{m_database.GetMovieIdInFolder(strDirectory, extrasFolder)};
++      if (dbId < 0)
++      {
++        CLog::Log(LOGDEBUG, "VideoInfoScanner: No single movie found for video extras {}",
++                  CURL::GetRedacted(extrasFolder));
++        continue;
++      }
++
++      m_extras.AddVideoExtras(dbId, extrasFolder);
++      CLog::Log(LOGDEBUG, "VideoInfoScanner: Finished adding video extras from dir {}",
++                CURL::GetRedacted(extrasFolder));
++    }
++
+     // Content found directly or in an archive subfolder is recorded by the hash of the physical
+     // directory, rather than of the archive's (eg. rar://) virtual path, once every lookup of it
+     // has been made
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index 85b214441553697a703c5c35fa0fe675998e266f..69bbddb21f573992b987eb2e96f746c1b59405e1 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -62,6 +62,12 @@ bool CVideoInfoScannerExtras::AddVideoExtras(const CFileItemList& items, const s
+     return false;
+   }
+ 
++  AddVideoExtras(dbId, path);
++  return true;
++}
++
++void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
++{
+   // No need to check for .nomedia in the current directory, the caller already checked and this
+   // function would not have been called if it existed.
+ 
+@@ -112,7 +118,5 @@ bool CVideoInfoScannerExtras::AddVideoExtras(const CFileItemList& items, const s
+       [](const std::shared_ptr<CFileItem>& dirItem)
+       { return !CInfoScanner::HasNoMedia(dirItem->GetPath()); }, true,
+       CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(), DIR_FLAG_DEFAULTS);
+-
+-  return true;
+ }
+ } // namespace KODI::VIDEO
+diff --git a/xbmc/video/VideoInfoScannerExtras.h b/xbmc/video/VideoInfoScannerExtras.h
+index 06ac84cf5c1419bd90f85913238695e5abe9c914..e7a08e3909be2061b9b84337192228dd2e56dd6e 100644
+--- a/xbmc/video/VideoInfoScannerExtras.h
++++ b/xbmc/video/VideoInfoScannerExtras.h
+@@ -36,6 +36,13 @@ public:
+    */
+   bool AddVideoExtras(const CFileItemList& items, const std::string& path);
+ 
++  /*!
++   \brief Add the videos in an extras folder, and in the folders below it, as extras of a movie.
++   \param dbId the movie
++   \param path the extras folder
++   */
++  void AddVideoExtras(int dbId, const std::string& path);
++
+ private:
+   CVideoDatabase& m_database;
+   const CVideoInfoScannerArt& m_art;
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index e6c94afa9444db82c393b5997a3d9fb96c8c48c7..a5fc832eaff154b284e9aabec04c7b52c7b131c4 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -1977,6 +1977,28 @@ TEST_F(TestVideoDatabase, AnExtraFoundBySearchPlaysItsFile)
+   EXPECT_EQ(items[0]->GetDynPath(), playlist);
+ }
+ 
++// A bonus disc's folder sits beside the folders holding the movie's own discs
++TEST_F(TestVideoDatabase, GetMovieIdInFolderFindsTheMovieOnTheDiscsBesideAnExtrasFolder)
++{
++  const std::string folder{"/movies/Aliens (1986)/"};
++  const std::string extras{folder + "Bonus Disc/"};
++
++  const int idMovie{AddMovie(URIUtils::GetBlurayPlaylistPath(folder + "Disc 1/ALIENS.iso", 800))};
++  ASSERT_GT(idMovie, 0);
++  CFileItem version{URIUtils::GetBlurayPlaylistPath(folder + "Disc 2/ALIENS.iso", 800), false};
++  ASSERT_TRUE(m_db.AddVideoAsset(VideoDbContentType::MOVIES, idMovie, VIDEO_VERSION_ID_DEFAULT,
++                                 VideoAssetType::VERSION, version));
++
++  // Scraped as a movie of its own before extras were recognised there
++  ASSERT_GT(AddMovie(URIUtils::GetBlurayPlaylistPath(extras + "ALIENS_BONUS.iso", 800)), 0);
++
++  EXPECT_EQ(idMovie, m_db.GetMovieIdInFolder(folder, extras));
++
++  // Nor is there a single movie where a folder holds two
++  ASSERT_GT(AddMovie(folder + "Aliens (1986) Special Edition.mkv"), 0);
++  EXPECT_EQ(-1, m_db.GetMovieIdInFolder(folder, extras));
++}
++
+ TEST_F(TestVideoDatabase, KindsOfExtraAreBuiltInExtraTypes)
+ {
+   // The types were named when the database was made, before any strings were loaded
