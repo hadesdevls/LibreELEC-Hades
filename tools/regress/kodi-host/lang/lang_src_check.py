@@ -12,7 +12,7 @@
 #     tree, byte for byte. An entry made from another English text is never shown (LocalizeStrings.cpp leaves it
 #     out): here it fails, so that it is translated again rather than carried along unused.
 #   - the sample rate list still accepts the stored values and every core overlay has the new rate, help, PGS label and menu resolution,
-#     plus both bitmap placement lists, their help, profile conditions and TV confirmation.
+#     plus both bitmap placement lists, their help and the picture profile conditions.
 # Before the files of the tree, it shows on entries made up for it that each of those faults is found.
 # Prints "FAIL: ..." for each fault and a last line "ALL PASSED: ..." or "NOT ALL PASSED: ...".
 import os
@@ -75,7 +75,7 @@ def faults(text, en, labels=None):
             out.append('entry %d has no numeric id' % n)
             continue
         i = int(ctxt[1:])
-        if labels is not None and (65800 <= i <= 65808 or 65817 <= i <= 65855):
+        if labels is not None and (65800 <= i <= 65808 or 65817 <= i <= 65849):
             labels[i] = msgstr
         if i in seen:
             out.append('id %d twice' % i)
@@ -136,29 +136,6 @@ def bitmap_labels(labels):
 def picture_labels(labels):
     words = [(labels.get(i) or '').strip() for i in range(65830, 65838)]
     return all(words) and len(set(words)) == len(words)
-
-
-def consent_labels(labels):
-    words = [(labels.get(i) or '').strip() for i in range(65850, 65856)]
-    if not all(words) or len(set(words)) != 6:
-        return False
-    if words[2].count('USB') != 2 or words[2].count('Enter') != 1 or words[2].count('OK') != 1:
-        return False
-    return all(s.count('{0:d}') == (i == 1) and
-               not any(c in s.replace('{0:d}', '') for c in '{}') for i, s in enumerate(words))
-
-
-def consent_menu(core):
-    check(consent_labels(core), 'invalid picture comparison confirmation in English')
-    for key in range(65850, 65856):
-        check(not consent_labels({**core, key: ''}), 'empty confirmation label accepted: #%d' % key)
-        same = core.get(key + 1 if key != 65855 else 65850)
-        check(not consent_labels({**core, key: same}), 'duplicate TV choice accepted: #%d' % key)
-    for broken in ('Profile', '{0}', '{0:d} {0:d}', '{1:d}', '{0:d}}'):
-        check(not consent_labels({**core, 65851: broken}), 'invalid profile number accepted')
-    for key in ('Enter', 'OK', 'USB'):
-        missing = (core.get(65852) or '').replace(key, '', 1)
-        check(not consent_labels({**core, 65852: missing}), 'missing confirmation key accepted')
 
 
 EQUALIZER = [65817, 65818, 65819, *range(65838, 65850)]
@@ -246,7 +223,6 @@ def main():
     self_test(core)
     rate_options(k, core)
     equalizer_menu(k, core)
-    consent_menu(core)
     check(picture_labels(core), 'missing or ambiguous English picture profile conditions')
     for key in range(65830, 65838):
         missing = dict(core)
@@ -307,7 +283,6 @@ def main():
                 check(bool((labels.get(65802) or '').strip()), rel + ': missing PGS observation label')
                 check(bitmap_labels(labels), rel + ': missing or ambiguous bitmap options')
                 check(picture_labels(labels), rel + ': missing or ambiguous picture profile conditions')
-                check(consent_labels(labels), rel + ': missing TV confirmation, profile number or key')
                 check(equalizer_labels(labels), rel + ': missing PCM equalizer labels, line number or dB')
                 check(divided_labels(labels), rel + ': incorrect downsampling translation')
                 resolution = labels.get(65803) or ''

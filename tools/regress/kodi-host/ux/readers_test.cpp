@@ -22,18 +22,7 @@
 #include <utility>
 #include <vector>
 
-#include <cstdlib>
-
 #define HAVE_DVBRIDGE 1
-
-// These tests open readers without a comparison. Any attempted profile
-// update here would mean the playback information reader changed the picture.
-namespace KODI::SETTINGS::PROFILES::PREVIEW
-{
-bool Active() { return false; }
-void CheckOutput(unsigned int, uint64_t, uint64_t) { std::abort(); }
-} // namespace KODI::SETTINGS::PROFILES::PREVIEW
-
 namespace
 {
 namespace info = KODI::UTILS::PLAYERINFO;
@@ -95,10 +84,7 @@ struct CGUIWindow : CCriticalSection
   uint64_t PlayerInfoEpoch() const;
   uint64_t BeginPlayerInfo();
   uint64_t PausePlayerInfo();
-  uint64_t FinishPlayerInfo(uint64_t epoch,
-                            bool settled,
-                            const KODI::UTILS::PLAYERINFO::PresentedProfile* profile = nullptr);
-  KODI::UTILS::PLAYERINFO::PresentedProfile PresentedPlayerProfile(uint64_t revision);
+  void FinishPlayerInfo(uint64_t epoch, bool settled);
   std::map<String, CVariant, icompare> m_mapProperties;
   void SetProperty(const String&, const CVariant&);
   CVariant GetProperty(const String&) const;
@@ -220,16 +206,6 @@ struct CGUIDialogHadesBadges
 };
 struct Output
 {
-  struct Comparison
-  {
-    bool Open() const { std::abort(); }
-    void StartPublication() { std::abort(); }
-    void Interrupt() { std::abort(); }
-    void CancelOnTV() { std::abort(); }
-    void Check(unsigned int, unsigned int, uint64_t) { std::abort(); }
-    void Receive(const info::PresentedProfile&, uint64_t) { std::abort(); }
-  };
-  Comparison* m_profileOwner{};
   int reads{}, flashes{};
   bool interrupt{};
   String level;
@@ -239,13 +215,6 @@ struct Output
   bool m_playerInfoPage{}, m_playerInfoShown{};
   Clock::time_point m_playerInfoTime{}, m_dvPublishTime{};
   playback::CSummary m_playSummary;
-  bool m_dvSignalling{}, m_dvMenus{}, m_displayAsleep{};
-  struct
-  {
-    bool HoldsOutput() const { return false; }
-    bool HeldHdr10Tunnel() const { return false; }
-    bool HeldLowLatency() const { return false; }
-  } m_outputHandover;
   String m_playStatePublished, m_playIdPublished, m_readerPicture;
   uint64_t m_outputHomeEpoch{}, m_detailsHomeEpoch{};
   std::map<String, String> m_dvPublished, m_playerInfoPublished;
@@ -298,8 +267,7 @@ int main()
   CGUIDialogHadesPlayerInfo full;
   const char* api = "hades.info.api";
   verify("Home advertises the API before a request",
-         a.getProperty(api) == "1" && a.getProperty(scope) == "" &&
-             !manager.root->PresentedPlayerProfile(0).read.decision);
+         a.getProperty(api) == "1" && a.getProperty(scope) == "");
   a.setProperty(api, "2");
   verify("the API version is read-only", b.getProperty(api) == "1" && read(api).empty());
   b.clearProperty(api);
