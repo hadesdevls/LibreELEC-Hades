@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 29 Nov 2026 16:05:43 +0000
+Subject: [PATCH] [NFS] Read a folder's listing from the server each time.
+
+libnfs keeps the listings of the last 128 folders a context opened, and
+serves a folder's listing from that cache again while the folder's own
+modified time is unchanged. A file added to one of its subfolders, or one
+of its files growing as it is copied, changes the subfolder's or the
+file's time, not the folder's, so the cached listing keeps its entries'
+old times and sizes for as long as the context lives. A scan that
+decides a folder by the time its parent's listing gives, as an update
+does for a movie's folder that holds no folders, then passes over a
+folder whose content changed.
+
+Each context Kodi makes now has libnfs's directory cache off
+(nfs_set_dircache()), so every listing is read from the server. Only
+NFSv3 listings used the cache; libnfs's NFSv4 ones are read each time
+already. Kodi's own directory cache still keeps what the GUI lists.
+
+TestNfsListing runs against an NFS export where KODI_TEST_NFS_ROOT names
+it and KODI_TEST_NFS_WRITE_ROOT the same folder through a protocol that
+writes to it: a file added to a subfolder moves the subfolder's time in
+its parent's next listing. It fails with libnfs's directory cache on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ab6fd7f9785faf87704da78f41027cad5d7025f1)
+
+Hades: where this tree makes the context that lists folders; the context of
+its own that a link is looked up with (CNfsConnection::stat()) lists none.
+The test needs an NFS server and is not taken.
+---
+ xbmc/filesystem/NFSFile.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/xbmc/filesystem/NFSFile.cpp b/xbmc/filesystem/NFSFile.cpp
+index 54f1f8e37f4c824a525e0a0b9058b9a840cad3ba..4225f59bdcb9a91d62b855ec9f563dc40fd92000 100644
+--- a/xbmc/filesystem/NFSFile.cpp
++++ b/xbmc/filesystem/NFSFile.cpp
+@@ -200,6 +200,11 @@ CNfsConnection::ContextStatus CNfsConnection::getContextForExport(const std::str
+     }
+     else
+     {
++      // A folder's listing is read from the server each time. libnfs would serve it from its cache
++      // for as long as the folder's own time is unchanged, which a file added to one of its
++      // subfolders, or one of its files growing as it is copied, doesn't change: the cached
++      // entries' times and sizes would be old.
++      nfs_set_dircache(m_pNfsContext, 0);
+       struct contextTimeout tmp;
+       std::unique_lock lock(openContextLock);
+       setOptions(m_pNfsContext);
