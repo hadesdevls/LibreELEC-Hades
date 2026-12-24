@@ -907,11 +907,16 @@ syn_run() {
 syn_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && syn_run "$2/m" "$2/syn-m"; }
 stage_synth81() {
   setup
-  local O=$RG_W/synth81 L v m
+  local O=$RG_W/synth81 L v m clips=packages/mediacenter/hades-check/clips
   SPEC=$T/mut_meta.py
   rg_fresh "$O"
   need hdr10_240.mkv || { rg_item synth81 FAILED "no input hdr10_240.mkv (stage inputs)"; return 1; }
-  if ! $RG_PY "$T/synth81_rpu.py" --clips "$HERE/../../../packages/mediacenter/hades-check/clips" --out "$O" \
+  # Use the RPU writer and its color math from the revision under test, even in a standalone test tree.
+  if ! rg_le_tree "$O/le" "$clips/dovi.py" "$clips/card.py"; then
+    rg_item synth81 FAILED "cannot read the RPU writer and card at $REGRESS_LE_REF"
+    return 1
+  fi
+  if ! $RG_PY "$T/synth81_rpu.py" --clips "$O/le/$clips" --out "$O" \
     > "$O/rpu.log" 2>&1; then
     rg_item synth81 FAILED "the RPUs not made: $(tail -n 2 "$O/rpu.log" | tr '\n' ' ')"
     return 1

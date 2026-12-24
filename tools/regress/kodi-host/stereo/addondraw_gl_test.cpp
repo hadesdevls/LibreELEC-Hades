@@ -338,12 +338,21 @@ int main()
   check(end != std::string::npos && count != std::string::npos && base != std::string::npos && end < count &&
             count < base,
         "ApplyStateBlock(): CAddonDraw::End() before Kodi's own, and a frame in which an add-on drew counted as GUI drawn");
-  check(ctxSrc.find("  if (!m_guiFbo.BeginRender())\n    return false;\n  // Hades: the GUI of this frame goes into "
-                    "the FBO from here") != std::string::npos &&
-            ctxSrc.find("  m_guiFboDrawing = true;\n") != std::string::npos &&
-            ctxSrc.find("void CWinSystemGbmGLESContext::EndGuiComposite()\n{\n  m_guiFboDrawing = false;") !=
-                std::string::npos &&
-            ctxSrc.find("  m_guiBackDrawn = false; // (Hades: EndGuiComposite())\n  m_guiFboDrawing = false;") !=
+  // Only a successful bind starts the pass. On failure the wide SDR menu pass must end as well.
+  const auto startGui = ctxSrc.find("bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)\n{");
+  const auto endGui = ctxSrc.find("\n}\n", startGui);
+  const auto guiBody = endGui == std::string::npos ? std::string{} : ctxSrc.substr(startGui, endGui - startGui);
+  const auto reset = guiBody.find("  m_guiBackDrawn = false; // (Hades: EndGuiComposite())\n  m_guiFboDrawing = false;");
+  const auto failure = guiBody.find("  const auto failed = [this]()\n  {\n#ifdef HAVE_DVBRIDGE\n"
+                                    "    SdrMenusEnd(true);\n#endif\n    return false;\n  };");
+  const auto bind = guiBody.find("  if (!m_guiFbo.BeginRender())\n    return failed();\n"
+                                 "  // Hades: the GUI of this frame goes into the FBO from here "
+                                 "(what an add-on draws: CaptureStateBlock())\n  m_guiFboDrawing = true;\n");
+  const auto drawing = guiBody.find("m_guiFboDrawing = true;");
+  const auto ready = guiBody.find("  m_guiPassUncomposited = false;\n  return true;");
+  check(reset < failure && failure < bind && bind < drawing && drawing < ready && ready != std::string::npos &&
+            guiBody.rfind("m_guiFboDrawing = true;") == drawing &&
+            ctxSrc.find("void CWinSystemGbmGLESContext::EndGuiComposite()\n{\n  m_guiFboDrawing = false;", endGui) !=
                 std::string::npos,
         "the GUI pass into the FBO: from BeginGuiComposite() once the FBO is bound, to EndGuiComposite()");
 
