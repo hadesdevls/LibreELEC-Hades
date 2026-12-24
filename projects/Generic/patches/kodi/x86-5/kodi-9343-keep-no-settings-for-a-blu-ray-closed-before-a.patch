@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Wed, 9 Dec 2026 21:47:34 +0000
+Subject: [PATCH] [VideoPlayer] Keep no settings for a Blu-ray closed before a
+ title played
+
+A Blu-ray closed in its menu, before any title played, saved its
+settings under bluray://.../menu, or under the item's own file, where
+settings left at their defaults erased those the item had. What the menu
+would play isn't known, so keep none. A playlist opened on its own still
+keeps its settings, however short it is, and so does a DVD, whose
+settings are always its own file's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2941c2e2460e3cc6e0460f403716ef6a1f477842)
+
+Hades: the same change; the settings remembered for a film (FilmMemory.h)
+go with the file's.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 35 ++++++++++++++++----------
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  4 ++-
+ 2 files changed, 25 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 5e2c22f740f4f5ce395b754861d4ffcf34ebe536..7f6b282fd0c9e7015c124af301845fffb0d01d1c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -4728,8 +4728,9 @@ void CVideoPlayer::SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int
+     player->SendMessage(std::move(pMsg), 0);
+ }
+ 
+-void CVideoPlayer::UpdateClosingItem(CFileItem& item, bool& closed)
++bool CVideoPlayer::UpdateClosingItem(CFileItem& item, bool& closed)
+ {
++  const bool openedOnPlaylist{IsBlurayPlaylist(item.GetDynPath())};
+   UpdateFileItemStreamDetails(item, UpdateStreamDetails::UPDATE_IF_FLAGGED);
+ 
+   // For blurays/DVDs played through the menu, the last stream may not be the main title
+@@ -4766,6 +4767,11 @@ void CVideoPlayer::UpdateClosingItem(CFileItem& item, bool& closed)
+ #endif
+   if (videoOfItem)
+     AttachPlayedVideo(item);
++
++  // A playlist opened on its own is what played, however short, and a DVD's settings are always
++  // its own file's. What a Blu-ray menu would play isn't known.
++  return updateState != CDVDInputStream::UpdateState::NOT_PLAYED || openedOnPlaylist ||
++         m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD);
+ }
+ 
+ void CVideoPlayer::OnExit()
+@@ -4791,7 +4797,7 @@ void CVideoPlayer::OnExit()
+     CLog::Log(LOGINFO, "VideoPlayer: eof, waiting for queues to empty");
+ 
+   CFileItem fileItem(m_item);
+-  UpdateClosingItem(fileItem, m_bCloseRequest);
++  const bool played{UpdateClosingItem(fileItem, m_bCloseRequest)};
+ 
+   CloseStream(m_CurrentAudio, !m_bAbortRequest);
+   // Hades: whether the file has a video stream, for the wait for its last pictures below
+@@ -4837,11 +4843,12 @@ void CVideoPlayer::OnExit()
+   CServiceBroker::GetWinSystem()->UnregisterRenderLoop(this);
+ 
+   IPlayerCallback *cb = &m_callback;
+-  CVideoSettings vs = m_processInfo->GetVideoSettings();
+-  m_outboundEvents->Submit([=]() {
+-    cb->StoreVideoSettings(fileItem, vs);
+-  });
+-  StoreFilmSettings(vs);
++  if (played)
++  {
++    CVideoSettings vs = m_processInfo->GetVideoSettings();
++    m_outboundEvents->Submit([=]() { cb->StoreVideoSettings(fileItem, vs); });
++    StoreFilmSettings(vs);
++  }
+ 
+   CBookmark bookmark;
+   bookmark.totalTimeInSeconds = 0;
+@@ -4921,6 +4928,7 @@ void CVideoPlayer::HandleMessages()
+ 
+       IPlayerCallback *cb = &m_callback;
+       CFileItem fileItem(m_item);
++      bool played{true};
+       // Leaving a playlist here isn't its end, eg. a seek into another part of a disc stack, so it
+       // is saved as opened and not judged stopped or finished
+       if (!m_pInputStream || IsBlurayPlaylist(fileItem.GetDynPath()))
+@@ -4928,13 +4936,14 @@ void CVideoPlayer::HandleMessages()
+       else
+       {
+         bool closed{true};
+-        UpdateClosingItem(fileItem, closed);
++        played = UpdateClosingItem(fileItem, closed);
++      }
++      if (played)
++      {
++        CVideoSettings vs = m_processInfo->GetVideoSettings();
++        m_outboundEvents->Submit([=]() { cb->StoreVideoSettings(fileItem, vs); });
++        StoreFilmSettings(vs);
+       }
+-      CVideoSettings vs = m_processInfo->GetVideoSettings();
+-      m_outboundEvents->Submit([=]() {
+-        cb->StoreVideoSettings(fileItem, vs);
+-      });
+-      StoreFilmSettings(vs);
+ 
+       CBookmark bookmark;
+       bookmark.totalTimeInSeconds = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 6239ff1dc276fa98ea86633d667cf51243c1b0a1..c8fcc21164a4dba744f366b469f792fe5b5e413a 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -739,8 +739,10 @@ protected:
+   /*!
+    * \brief Turns the closing \p item into what is saved for it, for a disc played through its menu
+    * the main title played.
++   * \return false for a Blu-ray closed in its menu before a title played, as no settings belong to
++   * what it would have played
+    */
+-  void UpdateClosingItem(CFileItem& item, bool& closed);
++  bool UpdateClosingItem(CFileItem& item, bool& closed);
+   int GetPreviousChapter();
+   //! Hades: the chapter before, from the one asked for while a step to it is under way
+   //! (m_chapterTarget), else GetPreviousChapter()
