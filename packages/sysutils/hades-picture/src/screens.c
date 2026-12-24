@@ -249,7 +249,8 @@ int scene_read(struct studio *s, const char *text, const char *display, struct s
 			card->on = n > 2 && !strcmp(f[2], "on");
 		} else if (!strcmp(f[0], "cardtitle") && card) {
 			field_text(s, out, f + 1, n - 1, card->title, sizeof(card->title));
-		} else if (!strcmp(f[0], "cardline") && card && card->lines < S_LINES) {
+		} else if ((!strcmp(f[0], "cardline") || !strcmp(f[0], "cardwarning")) && card && card->lines < S_LINES) {
+			card->warning[card->lines] = f[0][4] == 'w';
 			field_text(s, out, f + 1, n - 1, card->line[card->lines], S_TEXT);
 			card->lines += card->line[card->lines][0] != 0;
 		} else if (!strcmp(f[0], "more") && n > 1 && out->cards < S_CARDS) {
@@ -402,7 +403,7 @@ static float bar_draw(struct desk *d, const struct scene_card *k, float x, float
 static float card_draw(struct desk *d, const struct scene_card *k, float x, float y, float w, bool draw)
 {
 	float code = 264, lead = k->code ? code + 30 : k->icon[0] ? ICON + 28 : 0, tw = w - 2 * PAD - lead, h = 0, th[S_LINES + 1];
-	uint32_t strong = k->on ? C_ON_FOCUS : C_TEXT, soft = k->on ? C_ON_SOFT : C_SOFT;
+	uint32_t strong = k->on ? C_ON_FOCUS : C_TEXT, soft = k->on ? C_ON_SOFT : C_SOFT, warning = k->on ? C_ON_WARNING : C_WARNING;
 	float tx = side(d, PAD + lead, tw, w, x), all;
 	int i, per = (int)((tw + 12) / (KEY + 12));
 
@@ -431,13 +432,13 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 			   code * d->k, 16 * d->k);
 	else if (k->icon[0])
 		paint_icon(d->c, k->icon, side(d, PAD, ICON, w, x) * d->k, (y + (all - ICON) / 2) * d->k, ICON * d->k,
-			   k->on ? C_ON_FOCUS : C_WARM, 1);
+			   !strcmp(k->icon, "warn") ? warning : k->on ? C_ON_FOCUS : C_WARM, 1);
 	y += (all - h) / 2;
 	words(d, k->title, 34, MEDIUM, 1.22f, tx, y, tw, 3, AT_START, strong, true);
 	y += th[0];
 	for (i = 0; i < k->lines; i++) {
 		y += i || k->title[0] ? 4 : 0;
-		words(d, k->line[i], 26, REGULAR, 1.30f, tx, y, tw, 8, AT_START, soft, true);
+		words(d, k->line[i], 26, REGULAR, 1.30f, tx, y, tw, 8, AT_START, k->warning[i] ? warning : soft, true);
 		y += th[i + 1];
 	}
 	if (k->bars)

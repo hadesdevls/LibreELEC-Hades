@@ -21,7 +21,7 @@
  *   count <seconds>               from when the scene is first drawn: the number, and the ring that empties
  *   step <done|now|next> <text>   the steps of the whole, side by side
  *   card <icon> <plain|on>        a card, which the lines cardtitle and cardline after it fill; "on" is the white one
- *   cardtitle <text>    cardline <text>
+ *   cardtitle <text>    cardline <text>    cardwarning <text>   (a cardline that is to be seen first)
  *   bar <kept|free|ours> <n> [<text>]   a part of a bar under the lines of the card, as wide as its share of all of
  *                                 them, and what it is, under the bar
  *   more <up|down>                in the place of a card: there are more of them above, or below
@@ -72,6 +72,7 @@ struct scene_card {
 	bool on, code;
 	char title[S_TEXT];
 	char line[S_LINES][S_TEXT];
+	bool warning[S_LINES]; /* of its lines */
 	int lines;
 	char keys[S_KEYS]; /* U D L R, k for ok */
 	int nkeys, typed, right; /* the keys pressed, and how many of them, from the first, are the ones shown */
