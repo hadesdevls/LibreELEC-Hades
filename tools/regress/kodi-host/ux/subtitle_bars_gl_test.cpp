@@ -28,6 +28,7 @@
 using namespace KODI::SUBTITLES::BARS;
 
 static int failed = 0;
+constexpr Rect full{0, 0, 3840, 2160};
 static void expect(bool ok, const char* what)
 {
   if (!ok)
@@ -84,6 +85,8 @@ static bool Measured(CBarsMeasureGLES& m, GLuint t, int tw, int th, int w, int h
         *frames = i;
       return true;
     }
+    if (frames && i == 0)
+      expect(m.Checking({}, {}, full, full, full), "the first read is in flight");
     glFlush();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
@@ -141,11 +144,15 @@ int main()
   Measure out;
   int frames = -1;
 
+  expect(!m.Checking({}, {}, full, full, full), "no pending clipping before a measurement starts");
   // NV12, limited range: a 1920x1080 film of 2.39:1 (138 rows of bars), its picture at code 120
   {
     const GLuint t = Luma(false, 1920, 1088, 1080, 138, 16, 120, 255);
     const bool got = Measured(m, t, 1920, 1088, 1920, 1080, 1.0f, 16.0f / 255.0f, out, &frames);
     expect(got, "8 bits: a measurement read back");
+    const Rect hd{0, 0, 1920, 1080};
+    expect(m.Checking({}, {}, hd, hd, hd) && !m.Checking({}, {1080, 138}, hd, hd, hd),
+           "bottom edge awaiting confirmation until the bar is known");
     expect(got && out.height == 1080 && out.black == 138 && out.across == 138 && out.edge,
            "8 bits: the bar of 138 rows and its edge (the rows below the picture left out)");
     expect(frames >= 1, "read back at a later frame, not in the one it was drawn in");
@@ -194,6 +201,7 @@ int main()
     const GLuint d = Luma(true, 3840, 2160, 2160, 276, 64, 64 + 50, 0);
     const bool gotDark = Measured(m, d, 3840, 2160, 3840, 2160, 1.0f, 16.0f / 255.0f, out);
     expect(gotDark && out.black == 276 && !out.edge, "a dark scene: its black rows, no edge");
+    expect(!m.Checking({}, {}, full, full, full), "dark rows without an edge keep the clipping measurement");
     glDeleteTextures(1, &d);
     std::this_thread::sleep_for(std::chrono::milliseconds(520));
     // (1.3.2) the bar above the picture from the same samples: 200 rows above it, 276 under it, in a surface of
@@ -204,6 +212,13 @@ int main()
     expect(gotTop && out.black == 276 && out.edge && above.height == 2160 && above.black == 200 &&
                above.across == 200 && above.edge,
            "10 bits in 16: the bar of 200 rows above the picture and that of 276 under it, from the same samples");
+    expect(m.Checking({}, {2160, 276}, full, full, full) &&
+               m.Checking({2160, 200}, {}, full, full, full) &&
+               !m.Checking({2160, 200}, {2160, 276}, full, full, full),
+           "both edges must settle for the same pass");
+    const Rect zoom{0, 200, 3840, 1884};
+    expect(!m.Checking({}, {}, zoom, full, full), "both edges are outside the crop");
+    expect(m.Checking({}, {}, {0, 200, 3840, 1900}, full, full), "bottom edge partly visible");
     glDeleteTextures(1, &a);
     std::this_thread::sleep_for(std::chrono::milliseconds(520));
   }
@@ -226,6 +241,7 @@ int main()
   }
 
   m.Release();
+  expect(!m.Checking({}, {}, full, full, full), "release clears a pending measurement");
   expect(glGetError() == GL_NO_ERROR, "no error of GL at the end");
   if (failed)
     std::printf("FAILED (%d)\n", failed);

@@ -2,6 +2,7 @@
  *  Copyright (C) 2026 LibreELEC Hades
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
+#include "HadesScopesBars.h"
 #include "HadesScopesGL.h"
 #include "HadesScopesService.h"
 
@@ -49,6 +50,101 @@ auto Frame(int level)
   frame.outputCounts.resize(WORDS);
   AccumulateSample(frame.outputCounts.data(), frame.output, 0, 0, level, level, level);
   return job;
+}
+
+// Feed the real worker the same scene before, during and after the edge checks.
+// A late result and every redraw use the decision for the measured pass.
+void CheckEdges(CDrawer& drawer, Shown& shown)
+{
+  namespace BARS = KODI::SUBTITLES::BARS;
+  constexpr int height = 2160;
+  constexpr int bars = 276;
+  const BARS::Rect full{0, 0, 3840, height};
+  std::vector<uint8_t> rows(height / 2 * BARS::BANDS * 4);
+  for (int y = bars / 2; y < (height - bars) / 2; ++y)
+    for (int i = 2; i < BARS::BANDS; ++i)
+      rows[(y * BARS::BANDS + i) * 4] = 128;
+  const auto top = BARS::Analyse(rows.data(), height / 2, 2, height, 0, true);
+  const auto bottom = BARS::Analyse(rows.data(), height / 2, 2, height, 0);
+  BARS::CBarsHysteresis upper, lower;
+  BARS::EdgeCheck edges;
+  std::vector<uint32_t> reference;
+  for (int sample = -1; sample <= 4; ++sample)
+  {
+    if (sample >= 0)
+    {
+      edges.Read(&top, bottom);
+      upper.Measured(top, sample * 0.5);
+      lower.Measured(bottom, sample * 0.5);
+    }
+    auto job = std::make_unique<std::pair<Pass, Context>>();
+    auto& c = job->second;
+    c.clippingPending = edges.Pending(upper.Now(), lower.Now(), full, full, full);
+    c.y2 = height;
+    auto& p = job->first.output;
+    p = ParamsOf(c.output, 1, 144, 0.0);
+    ClipPicture(p, c.y1, c.y2, full, full, upper.Now(), lower.Now());
+    auto& counts = job->first.outputCounts;
+    counts.resize(WORDS);
+    for (int y = 0; y < p.height; ++y)
+      for (int x = 0; x < p.width; ++x)
+      {
+        const int code = y < 18 || y >= 126 || x < p.width / 8 ? p.lowCode
+                         : x >= p.width * 15 / 16              ? p.highCode
+                                                               : 512;
+        AccumulateSample(counts.data(), p, x, y, code, code, code);
+      }
+    drawer.Post(std::move(job));
+    Await(idle);
+    Check(drawer.Take(shown, shown.generation) && shown.outStats.valid &&
+              shown.samples == 256 * 144 && !shown.histogram.pixels.empty(),
+          "histogram and statistics on every read");
+    if (sample < 0)
+      reference = shown.histogram.pixels;
+    Check(shown.histogram.pixels == reference, "the clipping area does not change the histogram");
+    if (sample < 4)
+    {
+      Check(shown.clippingPending && !shown.anyMarks && shown.marks.pixels.empty() &&
+                shown.outStats.lowPercent == 34.375,
+            "withhold the provisional percentages and stripes");
+      drawer.Redraw();
+      Await(idle);
+      Check(drawer.Take(shown, shown.generation) && shown.clippingPending && !shown.anyMarks,
+            "redraw keeps the original edge decision");
+    }
+    else
+      Check(!shown.clippingPending && shown.anyMarks && shown.videoY1 == bars &&
+                shown.videoY2 == height - bars && shown.outStats.lowPercent == 12.5 &&
+                shown.outStats.highPercent == 6.25 && shown.marks.Get(3, 36) == 0x902060FF &&
+                shown.marks.Get(64, 0) == 0 && shown.marks.Get(127, 36) == 0x90FF2020,
+            "real shadows and highlights in the confirmed picture");
+  }
+  const BARS::Rect zoomed{0, bars, 3840, height - bars};
+  const BARS::Rect enlarged{0, -500, 3840, 2660};
+  Check(!edges.Pending({}, {}, zoomed, full, full) &&
+            !edges.Pending({}, {}, full, enlarged, full),
+        "crop and display zoom both exclude the candidate edges");
+  Check(edges.Pending({}, {}, {0, bars - 1, 3840, height - bars}, full, full),
+        "one visible source row still matters");
+  BARS::Measure dark{height, height, height, false, false};
+  edges.Read(&dark, dark);
+  Check(!edges.Pending({}, {}, full, full, full), "a fade alone is not a reason to withhold clipping");
+  edges.Read(&top, dark);
+  Check(edges.Pending({}, {}, full, full, full) &&
+            !edges.Pending(upper.Now(), {}, full, full, full), "only a top edge");
+  edges.Read(nullptr, bottom);
+  Check(edges.Pending({}, {}, full, full, full) &&
+            !edges.Pending({}, lower.Now(), full, full, full), "only a bottom edge");
+  const BARS::Measure small{height, 20, 20, true, false};
+  edges.Read(&small, small);
+  Check(!edges.Pending({}, {}, full, full, full), "ignore borders below the detector threshold");
+  edges = {};
+  Check(!edges.Pending(upper.Now(), lower.Now(), full, full, full), "known active area on the first pass");
+  float a = 0.0f, b = height;
+  Params zoom = ParamsOf({}, 1, 144, 0.0);
+  ClipPicture(zoom, a, b, {0, bars, 3840, height - bars}, full, upper.Now(), lower.Now());
+  Check(zoom.clipFirst == 0 && zoom.clipEnd == zoom.height && a == 0 && b == height,
+        "zoom has already taken both bars out");
 }
 } // namespace
 
@@ -139,6 +235,7 @@ int main()
   Await(idle);
   Check(changed() && shown.generation == 0 && shown.state == State::WAITING, "restart clears state");
   Check(run(640) && shown.history.pixels == first, "restart clears history");
+  CheckEdges(drawer, shown);
   drawer.Stop();
   std::printf("SCOPEDRAWER %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;
