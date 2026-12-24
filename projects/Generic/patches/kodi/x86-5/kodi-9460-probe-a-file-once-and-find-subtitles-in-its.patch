@@ -1,0 +1,612 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 7 Nov 2026 01:10:08 +0000
+Subject: [PATCH] [Video][Scanner] Probe a file once and find subtitles in its
+ listing.
+
+Finding a video's external subtitles listed its folder again and
+evicted it from the directory cache, so a flat folder cost a listing
+per video. A file holding several episodes was probed for each of them,
+and a stack's other parts were timed once per video stream.
+
+Let the scanner read a file's folder from the directory cache as it
+looks for the file's subtitles, where it has just listed the folder
+itself. The folders of subtitles in it, archives and the custom folder
+are listed as before, as the scan hasn't listed them, and so is the
+folder of a video the scan didn't list: a disc's, which it finds by
+name, or that of a video it is given to refresh. Probe a multi-episode
+file once, giving each of its episodes the file's streams and its own
+subtitles, and time a stack's parts once. Playback looks for subtitles
+as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 3814d76772f45d71b904840956ae3981ad596168)
+
+Hades: The scanner's own changes of later commits are left out; the stop
+of a probe of Hades is kept as the last argument.
+---
+ xbmc/Util.cpp                            | 13 ++--
+ xbmc/Util.h                              |  9 ++-
+ xbmc/cores/VideoPlayer/DVDFileInfo.cpp   | 50 ++++++++++----
+ xbmc/cores/VideoPlayer/DVDFileInfo.h     | 20 +++++-
+ xbmc/test/TestUtil.cpp                   | 87 ++++++++++++++++++++++++
+ xbmc/video/VideoInfoScanner.cpp          | 40 ++++++++++-
+ xbmc/video/VideoInfoScanner.h            | 14 ++++
+ xbmc/video/VideoThumbLoader.cpp          |  2 +-
+ xbmc/video/test/TestVideoInfoScanner.cpp | 67 ++++++++++++++++++
+ 9 files changed, 277 insertions(+), 25 deletions(-)
+
+diff --git a/xbmc/Util.cpp b/xbmc/Util.cpp
+index 5ae868cf82b784a2876798ea88a93681e6065f74..ce299c7945e9b9fe10e65fae4ce3f201bf28f405 100644
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -1926,12 +1926,15 @@ void CUtil::GetVideoBasePathAndFileName(const std::string& videoPath,
+ void CUtil::GetItemsToScan(const std::string& videoPath,
+                            const std::string& item_exts,
+                            const std::vector<std::string>& sub_dirs,
+-                           CFileItemList& items)
++                           CFileItemList& items,
++                           int listingFlags /* = 0 */)
+ {
+   int flags = DIR_FLAG_NO_FILE_DIRS | DIR_FLAG_NO_FILE_INFO;
+ 
++  // Only the video's folder is listed with the flags given: a scan that has just listed it can read
++  // it from the cache, but hasn't listed the folders of subtitles in it
+   if (!videoPath.empty())
+-    CDirectory::GetDirectory(videoPath, items, item_exts, flags);
++    CDirectory::GetDirectory(videoPath, items, item_exts, flags | listingFlags);
+ 
+   std::vector<std::string> additionalPaths;
+   for (const auto &item : items)
+@@ -2233,7 +2236,8 @@ bool CUtil::IsDiscPlaylistExtra(const std::string& videoPath, const CVideoInfoTa
+ 
+ void CUtil::ScanForExternalSubtitles(const std::string& strMovie,
+                                      std::vector<std::string>& vecSubtitles,
+-                                     const CVideoInfoTag* tag /* = nullptr */)
++                                     const CVideoInfoTag* tag /* = nullptr */,
++                                     int listingFlags /* = 0 */)
+ {
+   auto start = std::chrono::steady_clock::now();
+ 
+@@ -2272,7 +2276,7 @@ void CUtil::ScanForExternalSubtitles(const std::string& strMovie,
+   CFileItemList items;
+   const std::vector<std::string> common_sub_dirs = { "subs", "subtitles", "vobsubs", "sub", "vobsub", "subtitle" };
+   const std::string subtitleExtensions = CServiceBroker::GetFileExtensionProvider().GetSubtitleExtensions();
+-  GetItemsToScan(strBasePath, subtitleExtensions, common_sub_dirs, items);
++  GetItemsToScan(strBasePath, subtitleExtensions, common_sub_dirs, items, listingFlags);
+ 
+   // A version (playlist) of a bluray has subtitles of its own beside the disc, and only there, as
+   // another folder could be shared by many discs
+@@ -2308,6 +2312,7 @@ void CUtil::ScanForExternalSubtitles(const std::string& strMovie,
+     strLookInPaths.push_back(strPath2);
+   }
+ 
++  // Not read from the cache, as a scan lists it nowhere else: what the cache holds may be old
+   int flags = DIR_FLAG_NO_FILE_DIRS | DIR_FLAG_NO_FILE_INFO;
+   for (const std::string& path : strLookInPaths)
+   {
+diff --git a/xbmc/Util.h b/xbmc/Util.h
+index 0c8500d9df0b5e038b0d1f8124dd17486f60ca49..c07ed0986552d3702fda737a3ba8a8f61cd28bc6 100644
+--- a/xbmc/Util.h
++++ b/xbmc/Util.h
+@@ -105,10 +105,14 @@ public:
+   *   \param[in] strMovie The full path of the video file.
+   *   \param[out] vecSubtitles The full paths of the subtitle files found.
+   *   \param[in] tag The video's info, if any, so an episode's own subtitles are found
++  *   \param[in] listingFlags added to the flags the video's folder is listed with, eg.
++  *   DIR_FLAG_READ_CACHE by a scan that has just listed it. The folders of subtitles in it, archives
++  *   and the custom folder are listed as without them.
+   */
+   static void ScanForExternalSubtitles(const std::string& strMovie,
+                                        std::vector<std::string>& vecSubtitles,
+-                                       const CVideoInfoTag* tag = nullptr);
++                                       const CVideoInfoTag* tag = nullptr,
++                                       int listingFlags = 0);
+ 
+   /** \brief Retrieves stream info of external associated files, e.g., subtitles, for a given video.
+   *   \param[in] videoPath The full path of the video file.
+@@ -320,7 +324,8 @@ protected:
+   static void GetItemsToScan(const std::string& videoPath,
+                              const std::string& item_exts,
+                              const std::vector<std::string>& sub_dirs,
+-                             CFileItemList& items);
++                             CFileItemList& items,
++                             int listingFlags = 0);
+ 
+   /** \brief Searches for associated files of a given video.
+     *   \param[in]  videoName The name of the video file.
+diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+index 012a7331696e08ae3711e3a423abdf1556410922..c5510b4aabb095b8db57ab77d3fa0e0325de34c4 100644
+--- a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+@@ -859,7 +859,10 @@ std::string CDVDFileInfo::StrmTarget(const std::string& path)
+  * \brief Open the item pointed to by pItem and extract streamdetails
+  * \return true if the stream details have changed
+  */
+-bool CDVDFileInfo::GetFileStreamDetails(CFileItem* pItem, const std::atomic<bool>* stop)
++bool CDVDFileInfo::GetFileStreamDetails(CFileItem* pItem,
++                                        int listingFlags /* = 0 */,
++                                        CStreamDetails* probed /* = nullptr */,
++                                        const std::atomic<bool>* stop /* = nullptr */)
+ {
+   if (!pItem)
+     return false;
+@@ -914,8 +917,11 @@ bool CDVDFileInfo::GetFileStreamDetails(CFileItem* pItem, const std::atomic<bool
+     return false;
+   }
+ 
++  if (probed)
++    *probed = details;
++
+   if (!pInputStream->IsStreamType(DVDSTREAM_TYPE_PVRMANAGER))
+-    ProcessExternalSubtitles(*pItem, details);
++    ProcessExternalSubtitles(*pItem, details, listingFlags);
+ 
+   pItem->GetVideoInfoTag()->m_streamDetails = details;
+ 
+@@ -1131,6 +1137,8 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
+   details.Reset();
+ 
+   const CURL pathToUrl(path);
++  // How long the parts of a stack after the first last, which every video stream lasts too
++  std::optional<int> otherPartsDuration;
+   for (CDemuxStream* stream : pDemux->GetStreams())
+   {
+     if (stream->type == StreamType::VIDEO && !(stream->flags & AV_DISPOSITION_ATTACHED_PIC))
+@@ -1176,17 +1184,22 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
+       // stack handling
+       if (URIUtils::IsStack(path))
+       {
+-        CFileItemList files;
+-        XFILE::CStackDirectory stack;
+-        stack.GetDirectory(pathToUrl, files);
+-
+-        // skip first path as we already know the duration
+-        for (int i = 1; i < files.Size() && !ReadingsStopped(stop); i++)
++        if (!otherPartsDuration)
+         {
+-           int duration = 0;
+-           if (CDVDFileInfo::GetFileDuration(files[i]->GetDynPath(), duration, stop))
+-             p->m_iDuration = p->m_iDuration + duration;
++          CFileItemList files;
++          XFILE::CStackDirectory stack;
++          stack.GetDirectory(pathToUrl, files);
++
++          // skip first path as we already know the duration
++          otherPartsDuration = 0;
++          for (int i = 1; i < files.Size() && !ReadingsStopped(stop); i++)
++          {
++            int duration = 0;
++            if (CDVDFileInfo::GetFileDuration(files[i]->GetDynPath(), duration, stop))
++              *otherPartsDuration += duration;
++          }
+         }
++        p->m_iDuration = p->m_iDuration + *otherPartsDuration;
+       }
+ 
+       // finally, calculate seconds
+@@ -1252,13 +1265,24 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
+   return retVal;
+ }
+ 
+-void CDVDFileInfo::ProcessExternalSubtitles(const CFileItem& item, CStreamDetails& details)
++void CDVDFileInfo::AddExternalSubtitles(CFileItem& item,
++                                        CStreamDetails streams,
++                                        int listingFlags /* = 0 */)
++{
++  ProcessExternalSubtitles(item, streams, listingFlags);
++  item.GetVideoInfoTag()->m_streamDetails = streams;
++}
++
++void CDVDFileInfo::ProcessExternalSubtitles(const CFileItem& item,
++                                            CStreamDetails& details,
++                                            int listingFlags /* = 0 */)
+ {
+   std::vector<std::string> externalSubtitles;
+   const std::string videoPath = item.GetSubtitleAnchorPath();
+ 
+   CUtil::ScanForExternalSubtitles(videoPath, externalSubtitles,
+-                                  item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr);
++                                  item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr,
++                                  listingFlags);
+ 
+   for (const auto& externalSubtitle : externalSubtitles)
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.h b/xbmc/cores/VideoPlayer/DVDFileInfo.h
+index 2d8b8b22b59997a28e34e42e50f62cb3db470a3a..3354678cc4d1f7e3387effa590e8247bc4b3d0ec 100644
+--- a/xbmc/cores/VideoPlayer/DVDFileInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDFileInfo.h
+@@ -64,13 +64,25 @@ public:
+   static std::string StrmTarget(const std::string& path);
+ 
+   /*!
+-   * @brief Probe the files streams and store the info in the VideoInfoTag
++   * @brief Probe the file's streams, look for its external subtitles, and store them in its tag
++   * @param listingFlags added to the flags the video's folder is listed with to look for subtitles
++   * @param[out] probed if given, the file's own streams, without the external subtitles, which
++   * another video of the same file (eg. another episode of it) can be given by AddExternalSubtitles()
+    * @param stop Hades: when it becomes true, from any thread, the open, the seek and the reads of
+    *        the probe return at once, nothing is stored in the item, and the answer is false. It has
+    *        to outlive the call. Null: nothing stops the probe but StopReadings()
+    * @return true if the stream details have changed
+    */
+-  static bool GetFileStreamDetails(CFileItem* pItem, const std::atomic<bool>* stop = nullptr);
++  static bool GetFileStreamDetails(CFileItem* pItem,
++                                   int listingFlags = 0,
++                                   CStreamDetails* probed = nullptr,
++                                   const std::atomic<bool>* stop = nullptr);
++
++  /*!
++   * @brief Store streams probed already in an item's tag, with the item's own external subtitles
++   * @param streams the streams of the item's file, as GetFileStreamDetails() probed them
++   */
++  static void AddExternalSubtitles(CFileItem& item, CStreamDetails streams, int listingFlags = 0);
+ 
+   //! @param stop as of GetFileStreamDetails()
+   static bool GetFileDuration(const std::string& path,
+@@ -110,5 +122,7 @@ private:
+   *   \param[out] details The stream details to add the subtitles to
+   *   \sa AddExternalSubtitleToDetails
+   */
+-  static void ProcessExternalSubtitles(const CFileItem& item, CStreamDetails& details);
++  static void ProcessExternalSubtitles(const CFileItem& item,
++                                       CStreamDetails& details,
++                                       int listingFlags = 0);
+ };
+diff --git a/xbmc/test/TestUtil.cpp b/xbmc/test/TestUtil.cpp
+index 6fa0e2b3ae642ed6c3e5fd3bbbe7b17e85660497..aa05c0f6d78bdf3ef082a40cf77b2d163260d474 100644
+--- a/xbmc/test/TestUtil.cpp
++++ b/xbmc/test/TestUtil.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "DatabaseManager.h"
++#include "FileItemList.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
+@@ -30,6 +31,8 @@
+ #include "video/VideoManagerTypes.h"
+ 
+ #include <algorithm>
++#include <filesystem>
++#include <fstream>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -1013,6 +1016,90 @@ TEST_F(TestCustomSubtitleFolder, AFolderThatExistsIsSearched)
+   EXPECT_EQ(1U, found.size());
+ }
+ 
++// A scan that has just listed the video's folder looks for its subtitles in that listing
++TEST_F(TestCustomSubtitleFolder, SubtitlesAreFoundInTheListingsAScanTook)
++{
++  XFILE::CFile file;
++  ASSERT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(m_folder, "Film.en.srt"), true));
++  file.Close();
++  std::string subs{URIUtils::AddFileToFolder(m_folder, "Subs")};
++  URIUtils::AddSlashAtEnd(subs);
++  ASSERT_TRUE(XFILE::CDirectory::Create(subs));
++  ASSERT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(subs, "Film.fr.srt"), true));
++  file.Close();
++
++  std::vector<std::string> listed;
++  CUtil::ScanForExternalSubtitles(m_video, listed);
++  CFileItemList items;
++  ASSERT_TRUE(XFILE::CDirectory::GetDirectory(
++      m_folder, items, "", XFILE::DIR_FLAG_GET_HIDDEN | XFILE::DIR_FLAG_NO_FILE_DIRS));
++  std::vector<std::string> cached;
++  CUtil::ScanForExternalSubtitles(m_video, cached, nullptr, XFILE::DIR_FLAG_READ_CACHE);
++
++  std::ranges::sort(listed);
++  std::ranges::sort(cached);
++  EXPECT_EQ(2U, listed.size());
++  EXPECT_EQ(listed, cached);
++}
++
++// A folder of subtitles in the video's folder, which the scan hasn't listed, is listed afresh,
++// though the cache holds an older listing of it
++TEST_F(TestCustomSubtitleFolder, AFolderOfSubtitlesBesideTheVideoIsListedAfresh)
++{
++  std::string subs{URIUtils::AddFileToFolder(m_folder, "Subs")};
++  URIUtils::AddSlashAtEnd(subs);
++  ASSERT_TRUE(XFILE::CDirectory::Create(subs));
++  // As a scan does, the video's folder is listed before its subtitles are looked for
++  const auto listFolder{[this]
++                        {
++                          CFileItemList items;
++                          return XFILE::CDirectory::GetDirectory(m_folder, items, "",
++                                                                 XFILE::DIR_FLAG_GET_HIDDEN |
++                                                                     XFILE::DIR_FLAG_NO_FILE_DIRS);
++                        }};
++  ASSERT_TRUE(listFolder());
++  std::vector<std::string> before;
++  CUtil::ScanForExternalSubtitles(m_video, before, nullptr, XFILE::DIR_FLAG_READ_CACHE);
++  // Added as another program adds it, unseen by the directory cache
++  const std::string subtitle{URIUtils::AddFileToFolder(subs, "Film.fr.srt")};
++  {
++    const std::ofstream file{std::filesystem::path{
++        std::u8string{reinterpret_cast<const char8_t*>(subtitle.data()), subtitle.size()}}};
++    ASSERT_TRUE(file.is_open());
++  }
++  // The next scan lists the video's folder again, but not the folder of subtitles in it
++  ASSERT_TRUE(listFolder());
++
++  std::vector<std::string> found;
++  CUtil::ScanForExternalSubtitles(m_video, found, nullptr, XFILE::DIR_FLAG_READ_CACHE);
++
++  EXPECT_TRUE(before.empty());
++  EXPECT_EQ(1U, found.size());
++}
++
++// A scan reads what it has just listed from the directory cache, but lists the custom folder afresh
++TEST_F(TestCustomSubtitleFolder, AScanListsTheFolderAfresh)
++{
++  const std::string subtitles{URIUtils::AddFileToFolder(m_folder, "AlternateCaptions\\")};
++  ASSERT_TRUE(XFILE::CDirectory::Create(subtitles));
++  ASSERT_TRUE(Settings()->SetString(CSettings::SETTING_SUBTITLES_CUSTOMPATH, subtitles));
++  std::vector<std::string> before;
++  CUtil::ScanForExternalSubtitles(m_video, before);
++  // Added as another program adds it, unseen by the directory cache
++  const std::string subtitle{URIUtils::AddFileToFolder(subtitles, "Film.en.srt")};
++  {
++    const std::ofstream file{std::filesystem::path{
++        std::u8string{reinterpret_cast<const char8_t*>(subtitle.data()), subtitle.size()}}};
++    ASSERT_TRUE(file.is_open());
++  }
++
++  std::vector<std::string> found;
++  CUtil::ScanForExternalSubtitles(m_video, found, nullptr, XFILE::DIR_FLAG_READ_CACHE);
++
++  EXPECT_TRUE(before.empty());
++  EXPECT_EQ(1U, found.size());
++}
++
+ //! A movie folder, M3GAN, holding a bluray of several versions (playlists)
+ class TestVersionSubtitles : public Test
+ {
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 7f2bf21f7326d4e64d77e97991caba913bf1f854..927a83ec191ecb0a22542279feb47ff0e6e67938 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -456,6 +456,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       { // need to fetch the folder
+         CDirectory::GetDirectory(strDirectory, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
+                                  DIR_FLAG_DEFAULTS);
++        NoteListed(items);
+ 
+         // mark subfolders whose stored fast hash matches the listing mtime digest;
+         // the disc structure probes in Stack() and the recursion loop (which also
+@@ -561,6 +562,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       {
+         CDirectory::GetDirectory(strDirectory, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
+                                  DIR_FLAG_DEFAULTS);
++        NoteListed(items);
+         items.SetPath(strDirectory);
+ 
+         // force sorting consistency to avoid hash mismatch between platforms
+@@ -1984,7 +1986,12 @@ CVideoInfoScanner::~CVideoInfoScanner()
+ 
+         // Listing that ignores files inside and below folders containing .nomedia files.
+         CDirectory::EnumerateDirectory(
+-            item->GetPath(), [&items](const std::shared_ptr<CFileItem>& item) { items.Add(item); },
++            item->GetPath(),
++            [this, &items](const std::shared_ptr<CFileItem>& item)
++            {
++              items.Add(item);
++              m_listedFolders.insert(URIUtils::GetDirectory(item->GetPath()));
++            },
+             [](const std::shared_ptr<CFileItem>& folder) { return !HasNoMedia(folder->GetPath()); },
+             true, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(), flags);
+ 
+@@ -2327,9 +2334,29 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       // EXTERNAL - Plugin content (CVideoTagLoaderPlugin)
+       if (!movieDetails.HasStreamDetails())
+       {
+-        if (CDVDFileInfo::GetFileStreamDetails(pItem))
++        // The folder the subtitles are looked for in is read from the cache where the scan has
++        // just listed it, but not that of a disc, which it finds by name, nor that of a video it is
++        // given, as a refresh is. The episodes of a file are added one after the other, and the file
++        // is probed for the first of them only: each still has its own external subtitles.
++        std::string subtitleFolder;
++        std::string videoName;
++        CUtil::GetVideoBasePathAndFileName(pItem->GetSubtitleAnchorPath(), subtitleFolder,
++                                           videoName);
++        const int listingFlags{m_listedFolders.contains(subtitleFolder) ? DIR_FLAG_READ_CACHE
++                                                                        : DIR_FLAG_DEFAULTS};
++        if (m_lastProbed && m_lastProbed->first == path)
++        {
++          CDVDFileInfo::AddExternalSubtitles(*pItem, m_lastProbed->second, listingFlags);
++          CLog::LogF(LOGDEBUG, "Filestream details of video file {} already extracted",
++                     CURL::GetRedacted(path));
++        }
++        else if (CStreamDetails probed;
++                 CDVDFileInfo::GetFileStreamDetails(pItem, listingFlags, &probed))
++        {
++          m_lastProbed.emplace(path, std::move(probed));
+           CLog::LogF(LOGDEBUG, "Extracted filestream details from video file {}",
+                      CURL::GetRedacted(path));
++        }
+         else
+           CLog::LogF(LOGDEBUG, "No filestream details extracted from video file {}",
+                      CURL::GetRedacted(path));
+@@ -2583,6 +2610,15 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     return CDirectory::Exists(path) ? path : "";
+   }
+ 
++  void CVideoInfoScanner::NoteListed(const CFileItemList& items)
++  {
++    for (const auto& item : items)
++    {
++      if (!item->IsFolder())
++        m_listedFolders.insert(URIUtils::GetDirectory(item->GetPath()));
++    }
++  }
++
+   CInfoScanner::InfoRet CVideoInfoScanner::OnProcessSeriesFolder(
+       EPISODELIST& files,
+       const ADDON::ScraperPtr& scraper,
+diff --git a/xbmc/video/VideoInfoScanner.h b/xbmc/video/VideoInfoScanner.h
+index 9059db28e4fe64a48c92afc979ed26f97a106558..3a7d22eba04fb63bcbfa62889ec01f28b9e57b7a 100644
+--- a/xbmc/video/VideoInfoScanner.h
++++ b/xbmc/video/VideoInfoScanner.h
+@@ -14,11 +14,13 @@
+ #include "addons/Scraper.h"
+ #include "settings/VideoVersionsSettings.h"
+ #include "utils/RegExp.h"
++#include "utils/StreamDetails.h"
+ #include "video/VideoInfoScannerArt.h"
+ 
+ #include <atomic>
+ #include <cstdint>
+ #include <functional>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <string_view>
+@@ -391,7 +393,19 @@ typedef struct SScanSettings
+     //! The artwork side of the scan
+     CVideoInfoScannerArt m_art;
+ 
++    //! The file probed last, and its own streams, which its other episodes have too
++    std::optional<std::pair<std::string, CStreamDetails>> m_lastProbed;
++    //! The folders of the files the scan has listed itself, whose listings the directory cache holds
++    //! as they were then \sa NoteListed()
++    std::set<std::string, std::less<>> m_listedFolders;
++
+   private:
++    /*!
++     * \brief Note the folders of the files a listing the scan has just taken holds, so that the
++     * subtitles of a video in one are looked for in that listing, from the directory cache
++     */
++    void NoteListed(const CFileItemList& items);
++
+     /*!
+      * \brief Remove paths that share missing ancestors with \p directory from the list of paths
+      *        to scan
+diff --git a/xbmc/video/VideoThumbLoader.cpp b/xbmc/video/VideoThumbLoader.cpp
+index 7e6de6f43e4bdb11962d2ab89cc1ae0553ad5e2d..ce12c717b7e22cf8f19d8ad927957093bffe085e 100644
+--- a/xbmc/video/VideoThumbLoader.cpp
++++ b/xbmc/video/VideoThumbLoader.cpp
+@@ -381,7 +381,7 @@ bool CVideoThumbLoader::LoadItemLookup(CFileItem* pItem)
+       // Hades: a read of the file that does not come back is stopped, with the item, when the
+       // loader is (m_stopReads), and nothing of it is stored; the item is probed again when it is
+       // next loaded
+-      if (CDVDFileInfo::GetFileStreamDetails(pItem, &m_stopReads))
++      if (CDVDFileInfo::GetFileStreamDetails(pItem, 0, nullptr, &m_stopReads))
+       {
+         CVideoInfoTag* info = pItem->GetVideoInfoTag();
+         m_videoDatabase->BeginTransaction();
+diff --git a/xbmc/video/test/TestVideoInfoScanner.cpp b/xbmc/video/test/TestVideoInfoScanner.cpp
+index 4f95a079a50163a851334af7d640ef108c04a5fb..6cbb7e49b31d3d4234870c85c8db46e0a9344f90 100644
+--- a/xbmc/video/test/TestVideoInfoScanner.cpp
++++ b/xbmc/video/test/TestVideoInfoScanner.cpp
+@@ -31,6 +31,7 @@
+ #include "settings/MediaSourceSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "test/TestUtils.h"
+ #include "utils/Artwork.h"
+ #include "utils/URIUtils.h"
+ #include "video/FilenameAttributes.h"
+@@ -45,6 +46,7 @@
+ 
+ #include <chrono>
+ #include <filesystem>
++#include <fstream>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -294,6 +296,8 @@ protected:
+         m_fastHash;
+     CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors =
+         m_ignoreErrors;
++    CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
++        CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS, m_extractFlags);
+     if (!m_installedScraper.empty())
+     {
+       CServiceBroker::GetAddonMgr().UnloadAddon(SCRAPER_ID);
+@@ -654,6 +658,8 @@ protected:
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoLibraryUseFastHash};
+   const bool m_ignoreErrors{
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors};
++  const bool m_extractFlags{CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++      CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS)};
+   ADDON::AddonInfoPtr m_scraperInfo;
+   ADDON::AddonType m_scraperType{ADDON::AddonType::SCRAPER_MOVIES};
+   bool m_eventLog{false};
+@@ -1301,6 +1307,40 @@ TEST_F(TestVideoInfoScanner, ARefreshKeepsTheHashesOfTheMoviesFolders)
+   EXPECT_EQ(root, hash);
+ }
+ 
++// A refresh, which hasn't listed the movie's folder itself, lists it afresh to find the movie's
++// subtitles, though the cache holds the listing the scan took. The movie has an nfo, which is found
++// by its name: without one, a listing of the folder is taken to look for any nfo in it.
++TEST_F(TestVideoInfoScanner, ARefreshFindsASubtitleAddedSinceTheScan)
++{
++  CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
++      CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS, true);
++  const std::string folder{Folder(m_root, "Afilm")};
++  Nfo(folder, "movie.nfo", "Afilm");
++  const std::string film{URIUtils::AddFileToFolder(folder, "Afilm.mkv")};
++  ASSERT_TRUE(XFILE::CFile::Copy(
++      XBMC_REF_FILE_PATH("xbmc/cores/VideoPlayer/test/testdata/h264_8bit_320x240.mkv"), film));
++  Scan();
++  CVideoInfoTag tag;
++  ASSERT_TRUE(m_db.GetMovieInfo({}, tag, m_db.GetMovieId(film)));
++  ASSERT_TRUE(m_db.GetStreamDetails(tag));
++  ASSERT_EQ(0, tag.m_streamDetails.GetSubtitleStreamCount());
++  // Added as another program adds it, unseen by the directory cache
++  const std::string subtitle{URIUtils::AddFileToFolder(folder, "Afilm.en.srt")};
++  {
++    std::ofstream file{std::filesystem::path{
++        std::u8string{reinterpret_cast<const char8_t*>(subtitle.data()), subtitle.size()}}};
++    file << "1\n00:00:00,000 --> 00:00:01,000\nHello\n";
++    ASSERT_TRUE(file.good());
++  }
++
++  ASSERT_TRUE(Refresh(tag));
++
++  CVideoInfoTag refreshed;
++  ASSERT_TRUE(m_db.GetMovieInfo({}, refreshed, m_db.GetMovieId(film)));
++  ASSERT_TRUE(m_db.GetStreamDetails(refreshed));
++  EXPECT_EQ(1, refreshed.m_streamDetails.GetSubtitleStreamCount());
++}
++
+ // A refresh adds a disc of a movie again, which is titled with its disc, and gives it back the
+ // movie's other disc
+ TEST_F(TestVideoInfoScanner, ARefreshOfADiscGivesTheMovieBackItsOtherDisc)
+@@ -1632,6 +1672,33 @@ TEST_F(TestVideoInfoScannerTvShows, AFileOfTwoEpisodesIsTwoEpisodes)
+   EXPECT_EQ(1, m_db.GetSingleValueInt("SELECT COUNT(DISTINCT idFile) FROM episode"));
+ }
+ 
++// The file is probed for its first episode only; the second has the same streams, and its subtitles
++// are still looked for
++TEST_F(TestVideoInfoScannerTvShows, TheEpisodesOfAFileHaveItsStreamsAndSubtitles)
++{
++  Settings()->SetBool(CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS, true);
++  const std::string season{Folder(Show("Show"), "Season 1")};
++  const std::string episodes{URIUtils::AddFileToFolder(season, "Show S01E01E02.mkv")};
++  ASSERT_TRUE(XFILE::CFile::Copy(
++      XBMC_REF_FILE_PATH("xbmc/cores/VideoPlayer/test/testdata/h264_8bit_320x240.mkv"), episodes));
++  // Each episode of a file of several has an nfo of its own, named by its season and episode
++  File(season, "Show S01E01E02-S01E01.nfo", "<episodedetails><title>1</title></episodedetails>");
++  File(season, "Show S01E01E02-S01E02.nfo", "<episodedetails><title>2</title></episodedetails>");
++  File(season, "Show S01E01E02.en.srt", "1\n00:00:00,000 --> 00:00:01,000\nHello\n");
++
++  Scan();
++
++  for (const int episode : {1, 2})
++  {
++    CVideoInfoTag tag;
++    ASSERT_TRUE(m_db.GetEpisodeInfo(episodes, tag, m_db.GetEpisodeId(episodes, episode, 1)));
++    EXPECT_EQ(std::to_string(episode), tag.m_strTitle);
++    ASSERT_TRUE(m_db.GetStreamDetails(tag));
++    EXPECT_EQ(320, tag.m_streamDetails.GetVideoWidth()) << episode;
++    EXPECT_EQ(1, tag.m_streamDetails.GetSubtitleStreamCount()) << episode;
++  }
++}
++
+ TEST_F(TestVideoInfoScannerTvShows, ASpecialIsInSeasonZero)
+ {
+   const std::string special{Episode(Folder(Show("Show"), "Specials"), "Show S00E01.mkv")};
