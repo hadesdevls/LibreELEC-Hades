@@ -15,7 +15,8 @@
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), the response of Dolby Vision mapped to SDR to the
-# scene's minimum (stage l1min), a level 1 that contradicts itself (stage l1order),
+# scene's minimum (stage l1min), a level 1 that contradicts itself (stage l1order), how far the spline takes a bright
+# scene (stage scenebright),
 # the clip trim of level 8 in the mapping to a display (stage cliptrim), the HDR10
 # metadata told of Dolby Vision for each kind of level 6 block (stage
 # l6static), where brighter than mastered starts and how much of its rise it gives where Hades maps Dolby Vision to the
@@ -49,7 +50,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l1order cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1706,6 +1707,37 @@ stage_l1order() {
     else rg_item l1order-mutant-unbounded FAILED "failing: ${f:-none}"; fi
   else rg_item l1order-mutant-unbounded FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/l1order-kept" "$RG_W/mut/l1order-unbounded" "$O/m" "$O/t"
+}
+
+# How far the spline takes the average of a scene towards its place in the display's range (scenebright_test.c, 2.1:
+# scene_adaptation() of dvbridge_placebo.c), on libplacebo's own table of the tone curve: SDR, the other curves, a
+# display under 1000 cd/m2, a picture without level 1 and one brighter than mastered keep libplacebo's value; a scene of
+# level 1 takes 0.4, and up to 0.8 where it is bright; every curve rises and ends at the peak, and a brighter average
+# never comes out lower. Two mutants: libplacebo's value for every scene (the checks of the averages must fail and no
+# other), and the scene's given to SDR too (its check and no other).
+stage_scenebright() {
+  local K L F O v n f
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/scenebright; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/scenebright_test.c" "$O/t" ||
+    { rg_item scenebright FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/scenebright.log" nice -n 19 timeout 600 "$O/t"
+  v=$(rg_pass "$O/scenebright.log" '^PASSED: 0 failed, [0-9]+ checks$')
+  rg_item scenebright "$(rg_say "$v")" "$(rg_rest "$v")"
+  for n in off sdr; do
+    if mutant "scenebright-$n" "$TS/mut-scenebright-$n.py" dvbridge_placebo.c &&
+      rg_bridge "$RG_W/mut/scenebright-$n" "$L" "$F" "$TS/scenebright_test.c" "$O/m"; then
+      rg_log "$O/m-$n.log" nice -n 19 timeout 600 "$O/m"
+      f=$(grep -a '^FAIL:' "$O/m-$n.log" | cut -d: -f2 | tr -d ' ' | tr '\n' ' ')
+      case "$n:$f" in
+        "off:average-1 average-819 average-1227 average-1600 average-2081 average-2500 average-3600 " | "sdr:sdr ")
+          rg_item "scenebright-mutant-$n" PASSED "caught: ${f% }" ;;
+        *) rg_item "scenebright-mutant-$n" FAILED "failing: ${f:-none}" ;;
+      esac
+    else rg_item "scenebright-mutant-$n" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/scenebright-$n" "$O/m"
+  done
+  rg_rm "$O/t"
 }
 
 # The response of Dolby Vision mapped to SDR to the scene's minimum (l1min_test.c, 2.0: minimum_map() of
