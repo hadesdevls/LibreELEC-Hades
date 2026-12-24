@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 18:16:09 +0000
+Subject: [PATCH] [Video][Scanner] Look up a version's art by the types
+ versions have.
+
+A scan looks up a video's art by the art types of its media type.
+ContentToMediaType() had no case for a movie's versions and extras, so
+they were looked up as no media type at all. Its defaults are a
+version's, poster, fanart, banner and thumb, so this went unnoticed at
+the other artwork levels, but at the Custom level a version or extra
+got none of the types the movie whitelist adds. With clearlogo in the
+whitelist, a disc rip with 00800-clearlogo.png and 00801-clearlogo.png
+beside BDMV gave the movie its clear logo and its extended version
+none.
+
+A version or extra is now looked up as a video version, whose art types
+are those defaults plus the movie whitelist at the Custom level: the
+types the thumb loader and the library export already give a version.
+Nothing changes at the other levels.
+
+A version already in the library keeps the art it has until its movie
+is refreshed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 274b5cada9b636dc8f144c2d9bc47413d141a154)
+
+Hades: the same change; the media type is named as in this tree. Of its
+tests, only that of this change is taken.
+---
+ xbmc/video/VideoInfoScannerArt.cpp          |  2 ++
+ xbmc/video/test/TestVideoInfoScannerArt.cpp | 32 +++++++++++++++++++++
+ 2 files changed, 34 insertions(+)
+
+diff --git a/xbmc/video/VideoInfoScannerArt.cpp b/xbmc/video/VideoInfoScannerArt.cpp
+index cb1b905bee6bafbe1edc75ec87b46cd9a74258cf..1e3136f1141885ef7ab1d2e116f41bc1827a9f14 100644
+--- a/xbmc/video/VideoInfoScannerArt.cpp
++++ b/xbmc/video/VideoInfoScannerArt.cpp
+@@ -114,6 +114,8 @@ std::string ContentToMediaType(ContentType content, bool folder)
+     using enum ContentType;
+     case MOVIES:
+       return MediaTypeMovie;
++    case MOVIE_VERSIONS:
++      return MediaTypeVideoVersion;
+     case MUSICVIDEOS:
+       return MediaTypeMusicVideo;
+     case TVSHOWS:
+diff --git a/xbmc/video/test/TestVideoInfoScannerArt.cpp b/xbmc/video/test/TestVideoInfoScannerArt.cpp
+index 5b1684effc06668c7c7df19920df0457115941eb..36887cabf2bb55a0c8acec3827e86213a3750460 100644
+--- a/xbmc/video/test/TestVideoInfoScannerArt.cpp
++++ b/xbmc/video/test/TestVideoInfoScannerArt.cpp
+@@ -21,6 +21,7 @@
+ #include "utils/Artwork.h"
+ #include "utils/RegExp.h"
+ #include "utils/URIUtils.h"
++#include "utils/Variant.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoInfoScanner.h"
+ #include "video/VideoInfoTag.h"
+@@ -108,6 +109,8 @@ protected:
+     std::erase_if(*CMediaSourceSettings::GetInstance().GetSources("video"),
+                   [this](const CMediaSource& source) { return source.strPath == m_root; });
+     Settings()->SetBool(CSettings::SETTING_MYVIDEOS_EXTRACTTHUMB, m_extractThumb);
++    Settings()->SetInt(CSettings::SETTING_VIDEOLIBRARY_ARTWORK_LEVEL, m_artworkLevel);
++    Settings()->SetList(CSettings::SETTING_VIDEOLIBRARY_MOVIEART_WHITELIST, m_movieArtWhitelist);
+ 
+     // First, as its jobs are cancelled with the job manager
+     CServiceBroker::UnregisterTextureCache();
+@@ -131,6 +134,15 @@ protected:
+     return CServiceBroker::GetSettingsComponent()->GetSettings();
+   }
+ 
++  //! Art of the types the CUSTOM artwork level adds for movies, versions and sets
++  static void SetMovieArtWhitelist(const std::vector<std::string>& artTypes)
++  {
++    Settings()->SetInt(CSettings::SETTING_VIDEOLIBRARY_ARTWORK_LEVEL,
++                       CSettings::VIDEOLIBRARY_ARTWORK_LEVEL_CUSTOM);
++    Settings()->SetList(CSettings::SETTING_VIDEOLIBRARY_MOVIEART_WHITELIST,
++                        {artTypes.begin(), artTypes.end()});
++  }
++
+   static std::string Folder(const std::string& parent, const std::string& name)
+   {
+     std::string folder{URIUtils::AddFileToFolder(parent, name)};
+@@ -230,6 +242,9 @@ protected:
+   std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> m_previousAnnouncementManager;
+   std::shared_ptr<CJobManager> m_previousJobManager;
+   const bool m_extractThumb{Settings()->GetBool(CSettings::SETTING_MYVIDEOS_EXTRACTTHUMB)};
++  const int m_artworkLevel{Settings()->GetInt(CSettings::SETTING_VIDEOLIBRARY_ARTWORK_LEVEL)};
++  const std::vector<CVariant> m_movieArtWhitelist{
++      Settings()->GetList(CSettings::SETTING_VIDEOLIBRARY_MOVIEART_WHITELIST)};
+ };
+ } // namespace
+ 
+@@ -429,6 +444,23 @@ TEST_F(TestVideoInfoScannerArt, AVersionWithoutArtOfItsOwnHasThePlainArtBesideBD
+   EXPECT_EQ(fanart, VersionArt("fanart"));
+ }
+ 
++// At the CUSTOM artwork level, a version has the types the movie whitelist adds, as its movie has
++TEST_F(TestVideoInfoScannerArt, AVersionHasTheArtTheMovieWhitelistAdds)
++{
++  SetMovieArtWhitelist({"clearlogo"});
++  const std::string folder{BlurayRipWithTwoVersions()};
++  const std::string clearlogo800{File(folder, "00800-clearlogo.png")};
++  const std::string clearlogo801{File(folder, "00801-clearlogo.png")};
++  File(folder, "00801-discart.png");
++
++  Scan();
++
++  ASSERT_EQ(1, m_db.GetSingleValueInt("SELECT COUNT(*) FROM movie"));
++  EXPECT_EQ(clearlogo800, MovieArt("clearlogo"));
++  EXPECT_EQ(clearlogo801, VersionArt("clearlogo"));
++  EXPECT_EQ("", VersionArt("discart"));
++}
++
+ namespace
+ {
+ class TestVideoInfoScannerArtTvShows : public TestVideoInfoScannerArt
