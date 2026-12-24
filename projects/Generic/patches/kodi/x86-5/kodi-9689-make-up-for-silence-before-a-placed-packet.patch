@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:49:56 +0000
+Subject: [PATCH] [Hades][ActiveAE] Make up for silence before a placed packet
+
+An output that is kept open is fed silence, a period after another. A
+placed start measures its packet and holds that silence until the packet
+comes. The device must not run dry, though, and after a pause for lack
+of data it holds little: an engine switched out for some ms between the
+measure and the packet was enough for a period to go out, which nothing
+counted. The sound was told to be in place and was 50 or 100 ms late,
+which the player lets pass: for the rest of the film. Passthrough had
+it as well, by 80 to 96 ms. Any packet also ended the hold, one from
+before the measure too.
+
+Keep count of the silence that goes out after the measure, and make up
+for it as the packet that was measured comes. PCM takes it back from the
+device, and leaves out of the sound what has played by then, to the
+frame. Passthrough shortens the pause before the packet, or leaves
+packets out until it is late no more, with a pause for what that was too
+much. The hold lasts until a packet that is not late goes out: not one
+from before the measure, nor one that is left out for that silence. The
+sink waits for the packet until 50 ms are left, not two periods of 50.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 101 ++++++++++++---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  32 ++++-
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 117 +++++++++++++++---
+ .../Engines/ActiveAE/ActiveAESink.h           |   8 +-
+ 4 files changed, 215 insertions(+), 43 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 0983434e293639de2249e8e51a2845a336d5baf9..701764686d11b9c32b1df833370e28f2741f5128 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -75,6 +75,10 @@ constexpr std::chrono::milliseconds RAW_SILENCE_WAIT_MAX{500};
+ // to give back a pause (PlacePcmStart()), before its sync is averaged as Kodi has it
+ constexpr std::chrono::milliseconds PCM_PLACE_WAIT_MAX{2000};
+ 
++// Hades: the longest the sink holds its silence for a packet that was measured, since the measure or
++// the last packet that it took for it (CEngineStats::GetDelayHoldingSilence())
++constexpr std::chrono::milliseconds SILENCE_HELD_MAX{1000};
++
+ // Hades: in the error state, the longest wait for a lost display to be back (DISPLAYRESET) before
+ // the sink is tried again all the same. The longest change of mode measured on Hades' hardware took
+ // 6.2 s (NVIDIA, leaving native Dolby Vision for a mode on FRL).
+@@ -290,10 +294,12 @@ void CEngineStats::Reset(unsigned int sampleRate, bool pcm, bool sinkAnswered)
+     m_sinkDelay.SetDelay(0.0);
+     m_sinkOwnPending = 0.0;
+     m_silenceHeld = false;
++    m_sinkSlipped = 0.0;
+   }
+   m_sinkSampleRate = sampleRate;
+   m_bufferedSamples = 0;
+   m_rawShort.clear();
++  m_beforeMeasured = 0;
+   // Hades: not m_suspended: a reset of the figures of the output is no end of a suspension. A flush
+   // of the only stream resets them (FlushEngine()), and the player flushes its audio as it closes a
+   // video: while the display was lost for the end of native Dolby Vision, the engine stayed
+@@ -318,12 +324,15 @@ void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples, dou
+     RetireSamples(samples);
+ }
+ 
+-void CEngineStats::SinkGap(const AEDelayStatus& status, double ownPending)
++void CEngineStats::SinkGap(const AEDelayStatus& status, double ownPending, double lateBy)
+ {
+   std::unique_lock lock(m_lock);
+   m_sinkDelay = status;
+   m_sinkOwnPending = ownPending;
+   m_sinkPrimes = 0.0;
++  // (Hades: the gap was reckoned to a time, whatever the device held by then: a silence that slipped
++  // in before a packet measured behind it is made up for, but for what the gap itself is late by)
++  m_sinkSlipped = m_silenceHeld ? lateBy : 0.0;
+ }
+ 
+ void CEngineStats::SinkFailed(int samples)
+@@ -332,6 +341,7 @@ void CEngineStats::SinkFailed(int samples)
+   m_sinkDelay.SetDelay(0);
+   m_sinkOwnPending = 0.0;
+   m_sinkPrimes = 0.0;
++  m_sinkSlipped = 0.0;
+   m_sinkStopped = true;
+   if (samples > m_bufferedSamples)
+     CLog::Log(LOGERROR, "CEngineStats::SinkFailed - inconsistency in buffer time");
+@@ -395,6 +405,7 @@ void CEngineStats::SinkFlushed()
+   m_sinkDelay.SetDelay(0.0);
+   m_sinkOwnPending = 0.0;
+   m_silenceHeld = false; // (what was measured is gone)
++  m_sinkSlipped = 0.0;
+   if (m_sinkStopped)
+     return;
+   m_sinkStopped = true;
+@@ -437,6 +448,7 @@ void CEngineStats::RetireSamples(int samples)
+ {
+   // (m_lock held)
+   m_bufferedSamples -= samples;
++  m_beforeMeasured = std::max(0, m_beforeMeasured - samples);
+   if (!m_pcmOutput)
+     m_rawShort.erase(m_rawShort.begin(),
+                      m_rawShort.begin() + std::min<size_t>(samples, m_rawShort.size()));
+@@ -469,39 +481,98 @@ void CEngineStats::GetDelay(AEDelayStatus& status)
+ // going to the sink). The measure and the sink's choice to start a period are made under this lock:
+ // a period that started before the measure is in it, and none starts after it until the sink takes
+ // the next packet (SinkSilenceMayStart(), SinkTakes()) or the engine sends none (ReleaseSilence()).
+-void CEngineStats::GetDelayHoldingSilence(AEDelayStatus& status)
++//
++// The sink cannot hold it for good: the device must not run dry. After a pause of the player for
++// lack of data it holds little (PassthroughPause.h, LowSilenceWaitMs()), and an engine switched out
++// for some ms between the measure and the packet was enough: the period went out, and nothing said
++// so. The start was told as in place, and was a period late from there on, 50 ms, which is what the
++// player lets pass: for the whole film (1 resume of 24 on the simulated device, on a loaded host;
++// 100 ms in some). Such a period is kept count of (SinkSilenceSlips()), and the sink makes up for it
++// as it takes the packet that was measured (SinkTakes()): it takes the silence back from the device,
++// and leaves out of the sound what the device has played of it. A packet that was on its way before
++// the measure is not that one, and ends nothing.
++bool CEngineStats::GetDelayHoldingSilence(AEDelayStatus& status)
+ {
+   std::unique_lock lock(m_lock);
++  const bool anew = !m_silenceHeld || m_sinkSlipped != 0.0;
++  // (what slipped in before counts as any other sound that the output has)
++  m_sinkSlipped = 0.0;
+   GetDelayLocked(status);
+   m_silenceHeld = true;
++  m_silenceHeldAt = std::chrono::steady_clock::now();
++  m_beforeMeasured = m_bufferedSamples;
++  return anew;
+ }
+ 
+ void CEngineStats::ReleaseSilence()
+ {
+   std::unique_lock lock(m_lock);
+   m_silenceHeld = false;
++  m_sinkSlipped = 0.0;
+ }
+ 
+ bool CEngineStats::SinkSilenceMayStart(double ownPending)
+ {
+   std::unique_lock lock(m_lock);
+-  if (m_silenceHeld)
++  // (a packet that has not come for as long as that is not the one that was measured any more)
++  if (m_silenceHeld && std::chrono::steady_clock::now() - m_silenceHeldAt > SILENCE_HELD_MAX)
++  {
++    m_silenceHeld = false;
++    m_sinkSlipped = 0.0;
++  }
++  // (what a stopped output puts first is in the measure: SinkStops())
++  if (m_silenceHeld && m_sinkPrimes <= 0.0)
+     return false;
+   m_sinkOwnPending = ownPending;
+   m_sinkPrimes = 0.0; // (as SinkWrites())
+   return true;
+ }
+ 
+-void CEngineStats::SinkTakes()
++void CEngineStats::SinkSilenceSlips(double ownPending)
+ {
+   std::unique_lock lock(m_lock);
+-  m_silenceHeld = false;
++  m_sinkOwnPending = ownPending;
++  if (m_silenceHeld)
++    m_sinkSlipped += ownPending;
++}
++
++void CEngineStats::SinkSilenceStopped(double unwritten)
++{
++  std::unique_lock lock(m_lock);
++  m_sinkSlipped = std::max(0.0, m_sinkSlipped - unwritten);
++}
++
++double CEngineStats::SinkTakes(bool sound)
++{
++  std::unique_lock lock(m_lock);
++  if (m_silenceHeld)
++  {
++    m_silenceHeldAt = std::chrono::steady_clock::now();
++    if (m_beforeMeasured > 0)
++      return 0.0;
++    // (not by a packet that makes up for silence: little or nothing of it goes out, the device is
++    // about to run dry, and the silence that goes out before the next would be in no count)
++    if (sound && m_sinkSlipped == 0.0)
++      m_silenceHeld = false;
++  }
++  return m_sinkSlipped;
++}
++
++void CEngineStats::SinkMadeUp(double seconds, const AEDelayStatus& status)
++{
++  std::unique_lock lock(m_lock);
++  m_sinkDelay = status;
++  m_sinkSlipped -= seconds;
++  // (what is left of the reckoning)
++  if (fabs(m_sinkSlipped) < 1e-6)
++    m_sinkSlipped = 0.0;
+ }
+ 
+ void CEngineStats::GetDelayLocked(AEDelayStatus& status)
+ {
+   status = m_sinkDelay;
+   status.delay += m_sinkOwnPending + m_sinkPrimes; // (Hades: SinkWrites(), SinkStops())
++  status.delay -= m_sinkSlipped; // (Hades: SinkSilenceSlips())
+   if (m_pcmOutput)
+     status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
+   else
+@@ -521,6 +592,7 @@ void CEngineStats::AddStream(unsigned int streamid)
+ 
+ void CEngineStats::RemoveStream(unsigned int streamid)
+ {
++  ReleaseSilence(); // (Hades: a packet measured of a stream that ends does not come)
+   for (auto it = m_streamStats.begin(); it != m_streamStats.end(); ++it)
+   {
+     if (it->m_streamId == streamid)
+@@ -576,13 +648,8 @@ void CEngineStats::UpdateStream(CActiveAEStream *stream)
+ void CEngineStats::GetDelay(AEDelayStatus& status, CActiveAEStream *stream)
+ {
+   std::unique_lock lock(m_lock);
+-  status = m_sinkDelay;
+-  status.delay += m_sinkOwnPending + m_sinkPrimes; // (Hades: SinkWrites(), SinkStops())
++  GetDelayLocked(status);
+   status.delay += static_cast<double>(m_sinkLatency);
+-  if (m_pcmOutput)
+-    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
+-  else
+-    status.delay += RawBuffered();
+ 
+   for (auto &str : m_streamStats)
+   {
+@@ -630,13 +697,7 @@ void CEngineStats::GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream)
+ {
+   std::unique_lock lock(m_lock);
+   AEDelayStatus status;
+-  status = m_sinkDelay;
+-  status.delay += m_sinkOwnPending + m_sinkPrimes; // (Hades: SinkWrites(), SinkStops())
+-  if (m_pcmOutput)
+-    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
+-  else
+-    status.delay += RawBuffered();
+-
++  GetDelayLocked(status);
+   status.delay += static_cast<double>(m_sinkLatency);
+ 
+   for (auto &str : m_streamStats)
+@@ -4767,7 +4828,9 @@ std::optional<double> CActiveAE::StartError(CActiveAEStream* stream)
+     const int64_t asked = CurrentHostCounter();
+     // (no period of the sink's own silence goes before the packet after this measure)
+     AEDelayStatus status;
+-    m_stats.GetDelayHoldingSilence(status);
++    // (one that went out since the measure before this one is only in this one)
++    if (m_stats.GetDelayHoldingSilence(status))
++      error.reset();
+     const int64_t before = CurrentHostCounter();
+     const double clock = stream->m_pClock->GetClock();
+     const int64_t after = CurrentHostCounter();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 607538d6f433b1c33fb29812f847a937e80aa597..87b6ec3a7c03634d86eae2476cc79d400533b49a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -226,7 +226,9 @@ public:
+   //! Hades: the sink is writing this much (s) of its own sound (m_sinkOwnPending)
+   void SinkWrites(double ownPending);
+   //! The device delay and the gap yet to write. Measuring the gap does not start a stopped device.
+-  void SinkGap(const AEDelayStatus& status, double ownPending);
++  //! Hades: lateBy: how much later (s) than reckoned what comes after the gap plays, where the device
++  //! did not give back enough of the silence that it held
++  void SinkGap(const AEDelayStatus& status, double ownPending, double lateBy = 0.0);
+   //! A failed write stops the output. Retire only the engine samples that will not be retried.
+   void SinkFailed(int samples);
+   //! Hades: the output stopped (idle) or closed (suspended, not configured): the sink puts this
+@@ -245,16 +247,28 @@ public:
+   void AddSamples(int samples, const std::list<CActiveAEStream*>& streams, double shortBy = 0.0);
+   void GetDelay(AEDelayStatus& status);
+   //! Hades: GetDelay() for the start of a placed stream (CActiveAE::StartError()). From then until
+-  //! the sink takes its next packet, the sink holds the silence of its own that it would put before
+-  //! that packet (SinkSilenceMayStart()), which this delay has not got.
+-  void GetDelayHoldingSilence(AEDelayStatus& status);
++  //! the sink takes the packet that was measured (SinkTakes()), the sink holds the silence of its
++  //! own that it would put before that packet (SinkSilenceMayStart()), which this delay has not got.
++  //! \return whether silence went out since the measure before this one, or it was held no more: what
++  //!         was measured then does not count
++  bool GetDelayHoldingSilence(AEDelayStatus& status);
+   //! Hades: the packet measured with GetDelayHoldingSilence() does not go out now
+   void ReleaseSilence();
+   //! Hades: whether the sink may start a period of its own silence, this much (s), which is
+   //! counted at once (as SinkWrites()); false, and nothing counted, while a placed start holds it
+   bool SinkSilenceMayStart(double ownPending);
+-  //! Hades: the sink takes a packet of the engine: a silence that a placed start held is free
+-  void SinkTakes();
++  //! Hades: the device ran low before the measured packet came, and the sink starts a period of its
++  //! own silence, this much (s): the packet is late by it until the sink makes up for it
++  void SinkSilenceSlips(double ownPending);
++  //! Hades: an order stopped the write of the sink's own silence with this much (s) not written
++  void SinkSilenceStopped(double unwritten);
++  //! Hades: the sink takes a packet of the engine that lasts some time
++  //! \param sound false: a pause of passthrough, which goes before the packet that was measured
++  //! \return how late (s) it is by the silence that slipped in before it (SinkSilenceSlips());
++  //!         negative: what was left out for that was more than that much
++  double SinkTakes(bool sound);
++  //! Hades: the sink made up for this much (s) of what SinkTakes() said, the device now as status says
++  void SinkMadeUp(double seconds, const AEDelayStatus& status);
+   void AddStream(unsigned int streamid);
+   void RemoveStream(unsigned int streamid);
+   void UpdateStream(CActiveAEStream *stream);
+@@ -311,6 +325,12 @@ protected:
+   //! Hades: GetDelayHoldingSilence(), with m_lock held
+   void GetDelayLocked(AEDelayStatus& status);
+   bool m_silenceHeld{false};
++  std::chrono::steady_clock::time_point m_silenceHeldAt{};
++  //! Hades: what the sink had not taken yet of what goes before the packet that was measured (samples)
++  int m_beforeMeasured{0};
++  //! Hades: SinkSilenceSlips(), less what the sink made up for (s): it is taken back from the device
++  //! or left out of the packets that are counted, and in no delay
++  double m_sinkSlipped{0.0};
+   //! whether the engine is suspended (AE_TOP_CONFIGURED_SUSPEND: it reads no message of its streams
+   //! until it is back). Hades: set and cleared by the engine as it suspends and as it is configured
+   //! again, not by Reset(), see there
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index b99fd40ea34a6ab1d1579ab020797baa17a9e9dd..30a016f1a5b66ccd700417d0ae8e9577f0b9b9d9 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -747,7 +747,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             }
+             m_resumeGap.reset();
+           }
+-          delay = OutputSamples(samples);
++          delay = OutputSamples(samples, MakeUpForSilence(*samples)); // (Hades)
+           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+           if (m_extError)
+           {
+@@ -1963,9 +1963,10 @@ std::optional<std::chrono::milliseconds> CActiveAESink::HeldSilenceWait()
+ // Hades: a placed start measured the packet that is about to go out against what the sink has
+ // (CEngineStats::GetDelayHoldingSilence()): a period of the sink's own silence that started now
+ // would go before that packet, in no measure. The sink waits for the packet while the device holds
+-// more than two periods; then the period goes out, counted, so that the device does not run dry
+-// (the engine stalled for that long: the start is a period late, and the sync after it puts it
+-// right as Kodi has it). The choice and the count are one step under the lock of the measure.
++// more than two periods, or LEAST_SILENCE_MS where that is less; then the period goes out, counted,
++// so that the device does not run dry (the engine stalled for that long), and the packet makes up for
++// it as it comes (MakeUpForSilence()). The choice and the count are one step under the lock of the
++// measure.
+ std::optional<std::chrono::milliseconds> CActiveAESink::PlacedStartWait()
+ {
+   if (!m_stats || !m_sink || !m_sampleOfSilence.pkt || m_sinkFormat.m_sampleRate == 0)
+@@ -1983,16 +1984,83 @@ std::optional<std::chrono::milliseconds> CActiveAESink::PlacedStartWait()
+     return std::nullopt;
+   AEDelayStatus status;
+   m_sink->GetDelay(status);
+-  const double waitMs{(status.GetDelay() - 2 * seconds) * 1000};
++  const double waitMs{status.GetDelay() * 1000 -
++                      std::min(2 * seconds * 1000, AE::PTPAUSE::LEAST_SILENCE_MS)};
+   if (waitMs >= 1)
+     return std::chrono::milliseconds(static_cast<int>(waitMs));
+-  CLog::Log(LOGWARNING, "CActiveAESink - the packet of a placed start did not come before the "
+-                        "device ran low: a period of silence goes before it");
+-  m_stats->ReleaseSilence();
+-  m_stats->SinkSilenceMayStart(seconds + m_ownAfter);
++  CLog::Log(LOGINFO,
++            "CActiveAESink - the packet of a placed start did not come before the device ran low "
++            "({:.1f} ms left): {:.1f} ms of silence go before it, and it makes up for them",
++            status.GetDelay() * 1000, seconds * 1000);
++  m_stats->SinkSilenceSlips(seconds + m_ownAfter);
+   return std::nullopt;
+ }
+ 
++// Hades: the packet that a placed start measured is here, and silence of the sink's own went before
++// it after the measure (PlacedStartWait()): it would play that much later than where it was put, and
++// nothing after it would say so but the average of the sync, which lets it be. PCM takes back from
++// the device what it has not played of that silence, and leaves out of the sound what it has, or
++// all of it where the output gives nothing back: the frames that would be late, as at any placed
++// start. Passthrough shortens the pause that goes before the packet, or leaves packets out until the
++// stream is late no more, with a pause for what that was too much (as RawLeaveOut()).
++double CActiveAESink::MakeUpForSilence(const CSampleBuffer& samples)
++{
++  if (!m_stats || !m_sink || m_sinkFormat.m_sampleRate == 0)
++    return 0.0;
++  const bool raw = m_requestedFormat.m_dataFormat == AE_FMT_RAW;
++  const bool sound = samples.pkt->nb_samples > 0;
++  const double rate = m_sinkFormat.m_sampleRate;
++  double lasts = samples.pkt->nb_samples / rate;
++  if (raw)
++    lasts = (sound ? m_sinkFormat.m_streamInfo.GetDuration() : samples.pkt->pause_burst_ms) / 1000;
++  // (an empty one, left out for the sync, is not the packet)
++  if (lasts <= 0.0)
++    return 0.0;
++  const double late = m_stats->SinkTakes(!raw || sound);
++  if (late == 0.0)
++    return 0.0;
++
++  AEDelayStatus status;
++  double leaveOut = 0.0;
++  if (raw)
++  {
++    // (within a millisecond, as any correction of passthrough: ActiveAESyncLanding.h)
++    constexpr double LANDED = 0.001;
++    if (late > LANDED)
++      leaveOut = sound ? lasts : std::min(late, lasts);
++    else if (sound && late < -LANDED)
++    {
++      m_sink->GetDelay(status);
++      m_stats->SinkMadeUp(late, status);
++      const double silence = m_sampleOfSilence.pkt->pause_burst_ms;
++      m_sampleOfSilence.pkt->pause_burst_ms = -late * 1000;
++      OutputSamples(&m_sampleOfSilence);
++      m_sampleOfSilence.pkt->pause_burst_ms = silence;
++      return 0.0;
++    }
++    m_sink->GetDelay(status);
++    m_stats->SinkMadeUp(sound && leaveOut == 0.0 ? late : leaveOut, status);
++  }
++  else
++  {
++    const auto frames = static_cast<unsigned int>(std::max(0L, std::lround(late * rate)));
++    const unsigned int own = m_canTakeBack ? std::min(frames, m_written.OwnAtEnd()) : 0;
++    const unsigned int tookBack = own > 0 ? m_sink->TakeBack(own) : 0;
++    m_written.TakeBack(tookBack);
++    const unsigned int left =
++        std::min(frames - tookBack, static_cast<unsigned int>(samples.pkt->nb_samples));
++    leaveOut = left / rate;
++    m_sink->GetDelay(status);
++    m_stats->SinkMadeUp(tookBack / rate + leaveOut, status);
++  }
++  CLog::Log(LOGINFO,
++            "CActiveAESink - the packet of a placed start was {:.2f} ms late by the silence that "
++            "went before it: {:.2f} ms of the packet are left out for it{}",
++            late * 1000, leaveOut * 1000,
++            raw ? "" : ", and the rest of the silence is taken back from the device");
++  return leaveOut;
++}
++
+ void CActiveAESink::OutputResumeGap()
+ {
+   const SinkResumeGap& gap = *m_resumeGap;
+@@ -2006,6 +2074,7 @@ void CActiveAESink::OutputResumeGap()
+   const double deviceMs = status.GetDelay() * 1000;
+   const double sinceMs =
+       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gap.at).count();
++  const double lateMs = std::max(0.0, deviceMs - (gap.aheadMs - sinceMs));
+   double leftMs = AE::PTPAUSE::GapMs(gap.aheadMs, sinceMs, deviceMs);
+   CLog::LogF(LOGINFO,
+              "the passthrough stream resumes after a pause of {:.0f} ms (the sound played with the "
+@@ -2031,7 +2100,7 @@ void CActiveAESink::OutputResumeGap()
+   // here, the device as it is and the whole gap that is still to be written. Each piece is taken
+   // off as the device holds it (OutputSamples()), and the gap is all counted while it is written.
+   m_ownAfter = gapMs / 1000.0;
+-  m_stats->SinkGap(status, m_ownAfter);
++  m_stats->SinkGap(status, m_ownAfter, lateMs / 1000);
+   for (size_t i = 0; i < pieces.size() && !m_extError; ++i)
+   {
+     m_ownAfter -= pieces[i] / 1000.0;
+@@ -2188,7 +2257,7 @@ void CActiveAESink::OutputResumeGapPcm()
+   else
+   {
+     m_sink->GetDelay(status);
+-    m_stats->SinkGap(status, 0.0);
++    m_stats->SinkGap(status, 0.0, lateMs / 1000);
+   }
+ }
+ 
+@@ -2219,11 +2288,12 @@ bool CActiveAESink::WaitForRoom(unsigned int frames, bool own)
+   }
+ }
+ 
+-unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
++unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double leaveOut)
+ {
+   uint8_t **buffer = samples->pkt->data;
+   uint8_t *packBuffer;
+   unsigned int frames = samples->pkt->nb_samples;
++  double pauseMs = samples->pkt->pause_burst_ms;
+   unsigned int totalFrames = frames;
+   unsigned int maxFrames;
+   int retry = 0;
+@@ -2233,6 +2303,11 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+   if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+   {
+     bool skipSwap = false;
++    if (leaveOut > 0) // (Hades)
++    {
++      frames = 0;
++      pauseMs = samples->pkt->nb_samples > 0 ? 0.0 : std::max(0.0, pauseMs - leaveOut * 1000);
++    }
+     if (m_needIecPack)
+     {
+       if (frames > 0)
+@@ -2240,7 +2315,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+         m_packer->Reset();
+         m_packer->Pack(m_sinkFormat.m_streamInfo, buffer[0], frames);
+       }
+-      else if (samples->pkt->pause_burst_ms > 0)
++      else if (pauseMs > 0)
+       {
+         // construct a pause burst if we have already output valid audio
+         // (Hades: also while a pause keeps the sound of the stream, or while the stream waits
+@@ -2248,7 +2323,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+         // on an output just opened, PassthroughPause.h)
+         bool burst = AE::PTPAUSE::AsBursts(m_extStreaming, m_extHeldPause || m_extPlaceWait,
+                                            m_packer->HasPackedAudio(), m_wakeReceiver);
+-        if (!m_packer->PackPause(m_sinkFormat.m_streamInfo, samples->pkt->pause_burst_ms, burst))
++        if (!m_packer->PackPause(m_sinkFormat.m_streamInfo, pauseMs, burst))
+           skipSwap = true;
+       }
+       else
+@@ -2307,12 +2382,18 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+   if (own)
+     m_stats->SinkWrites(ownLeft(totalFrames));
+   else
+-  {
+-    m_stats->SinkTakes(); // (Hades: CEngineStats::SinkSilenceMayStart())
+     m_streamWrote |= totalFrames > 0;
+-  }
+   if (totalFrames > 0)
+     m_silenceAfter = own;
++  // Hades: frames of PCM left out (MakeUpForSilence()): done with, and not written
++  if (leaveOut > 0 && m_requestedFormat.m_dataFormat != AE_FMT_RAW)
++  {
++    const unsigned int skipped = std::min(
++        frames, static_cast<unsigned int>(std::lround(leaveOut * m_sinkFormat.m_sampleRate)));
++    frames -= skipped;
++    m_sink->GetDelay(status);
++    m_stats->UpdateSinkDelay(status, samples->pool ? skipped : 0, m_ownAfter);
++  }
+ 
+   int framesOrPackets;
+ 
+@@ -2378,6 +2459,8 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+ 
+   if (stopped)
+   {
++    if (own) // (Hades)
++      m_stats->SinkSilenceStopped(static_cast<double>(frames) / m_sinkFormat.m_sampleRate);
+     m_sink->GetDelay(status);
+     m_stats->UpdateSinkDelay(status, 0, ownLeft(0));
+   }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index cc29a38195539e4f0f1f1b8e314a9dbbb2e4a370..cbfb5e01842fa9491a97550af88e5c0f588975ae 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -292,10 +292,16 @@ protected:
+   //! Hades: while a placed start waits for its packet, how long the period of the sink's own
+   //! silence waits (CEngineStats::SinkSilenceMayStart()); nullopt: now, counted
+   std::optional<std::chrono::milliseconds> PlacedStartWait();
++  //! Hades: where some of that silence had to go out before the packet that was measured, takes it
++  //! back from the device
++  //! \return what of this packet of the engine is left out for the rest of it, s
++  double MakeUpForSilence(const CSampleBuffer& samples);
+   void SetSilenceTimer();
+   bool NeedIECPacking();
+ 
+-  unsigned int OutputSamples(CSampleBuffer* samples);
++  //! \param leaveOut Hades: what of the packet is not written, s, from its start: of PCM, frames; of
++  //!        passthrough, some of a pause, or the packet (MakeUpForSilence())
++  unsigned int OutputSamples(CSampleBuffer* samples, double leaveOut = 0.0);
+   void SwapInit(CSampleBuffer* samples);
+ 
+   void GenerateNoise();
