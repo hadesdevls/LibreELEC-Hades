@@ -654,7 +654,7 @@ cefix_ae_cases() {
     /^\[  PASSED  \] / { if ($4 != total || ++summaries != 1) bad=1 }
     END {
       for (test in expected) if (passed[test] != 1) bad=1
-      exit (bad || total < 79 || summaries != 1)
+      exit (bad || total < 80 || summaries != 1)
     }
   ' report="$1" "$a"/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor}.cpp "$1"
 }
@@ -1893,6 +1893,7 @@ mix_cases() {
     audio-mix-wrong-layout) failed=OnlyAUsablePcmRouteAcceptsAChoice ;;
     audio-mix-keep-revoked)
       failed='PausePreservesTheSelectedSignal SwitchingProfilesRevokesQueuedSound' ;;
+    audio-mix-peak-original) failed=DecodedPeaksKeepTheFilter ;;
     audio-mix-same-login) failed=LoginCannotReuseAnUnfinishedImport ;;
     audio-mix-review-skipped) failed=EqualizerRequiresCurrentPreview ;;
     audio-mix-review-stale) failed=EqualizerRejectsLateResults ;;
@@ -1929,7 +1930,7 @@ mix_cases() {
       else exit 1
     }
     END {
-      if (count!=22) exit 1
+      if (count!=23) exit 1
       n=split(bad, names, " ")
       for (i=1; i<=n; ++i) {
         if (!(names[i] in tests) || expected[names[i]]++) exit 1

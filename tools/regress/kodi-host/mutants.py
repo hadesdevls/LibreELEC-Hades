@@ -4141,6 +4141,10 @@ MUTANTS = [
       [('opening->channels != route->device.m_channelLayout ||', '')], {'audio-mix': 2}),
     m('audio-mix-keep-revoked', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
       [('m_allowed->store(false, std::memory_order_release);', '(void)m_allowed;')], {'audio-mix': 4}),
+    # One decoded peak above full scale must not return its whole period to the original.
+    m('audio-mix-peak-original', AEU + 'AEPeqProcessor.cpp',
+      [('if (!std::isfinite(original))', 'if (!(std::abs(original) <= 1.0f))')],
+      {'cefix-ae': 2, 'audio-mix': 2}),
     m('audio-mix-reopen', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
       [('m_route == m_bound && m_sink.MatchesPcmOpening(m_output->opening);', 'm_route == m_bound;')],
       {'audio-mix': 2}),

@@ -1470,6 +1470,49 @@ TEST(AudioMix, SwitchingProfilesRevokesQueuedSound)
   current->Return();
 }
 
+// The integer output limits a decoded peak above full scale. It must not
+// return the rest of the period to the level before the preamp.
+TEST(AudioMix, DecodedPeaksKeepTheFilter)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    auto format = Stereo(layout);
+    auto sink = Stereo(AE_FMT_S16NE);
+    sink.m_frameSize = 4;
+    Mixer mixer;
+    CActiveAEBufferPool pool(format);
+    Input first(format, 1, mixer);
+    Input second(format, 2, mixer);
+    ASSERT_TRUE(pool.Create(10));
+    ASSERT_TRUE(mixer.Prepare(format, first, second));
+    ASSERT_TRUE(mixer.Device(sink));
+    second.Park();
+    auto effect = Profile(format, sink);
+    ASSERT_TRUE(effect);
+    mixer.Effect(std::move(effect));
+    for (const float peak : {FIRST, 1.25f, 2.5f})
+    {
+      auto* src = pool.GetFreeBuffer();
+      ASSERT_TRUE(first.Queue(src, FIRST));
+      auto& packet = *src->pkt;
+      for (int ch = 0; ch < 2; ++ch)
+        reinterpret_cast<float*>(packet.data[ch % packet.planes])[(2 * 40 + ch) / packet.planes] =
+            peak;
+      auto* out = mixer.Step();
+      ASSERT_TRUE(out);
+      ASSERT_TRUE(out->HasPcmPair()) << "peak " << peak;
+      const auto* samples = reinterpret_cast<const int16_t*>(out->ForPcmWrite(17).data[0]);
+      for (int i = 0; i < FRAMES; ++i)
+      {
+        const double value = i == 40 ? peak : FIRST;
+        ASSERT_NEAR(std::min(32767.0, 32768 * value * std::pow(10.0, -0.3)), samples[2 * i], 1);
+        ASSERT_NEAR(std::min(32767.0, 32768 * value), samples[2 * i + 1], 1);
+      }
+      out->Return();
+    }
+  }
+}
+
 extern IAE* g_testActiveAE;
 
 TEST(AudioMix, LoginCannotReuseAnUnfinishedImport)
