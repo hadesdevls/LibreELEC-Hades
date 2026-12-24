@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:45:56 +0000
+Subject: [PATCH] [Hades][ActiveAE] Lock the latency and the cache of the
+ output
+
+The engine wrote both as it opened the output, without the lock that the
+threads of the streams read them under (GetSyncInfo(), GetDelay()) or
+with none on either side (GetMaxDelay()). An output that is opened again
+while a film plays does it with the player asking. ThreadSanitizer
+reports it.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp    |  1 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h      | 16 +++++++++++++---
+ 2 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 2a09191378fdf945eb7f7ee3590829e148dc1717..79994c4ac1914aa4549e6d4e62074540bb074840 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -670,6 +670,7 @@ float CEngineStats::GetCacheTotal()
+ 
+ float CEngineStats::GetMaxDelay() const
+ {
++  std::unique_lock lock(m_lock);
+   return MAX_CACHE_LEVEL + MAX_WATER_LEVEL + m_sinkCacheTotal;
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 41b8b5b314b2872063b73fbb086d8015030ddbf6..c1e5560ca09eabb368d5a9fdcc9bcc885192137a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -26,6 +26,7 @@
+ #include <list>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <queue>
+ #include <string>
+ #include <utility>
+@@ -269,8 +270,17 @@ public:
+   float GetWaterLevel();
+   void SetSuspended(bool state);
+   void SetCurrentSinkFormat(const AEAudioFormat& SinkFormat);
+-  void SetSinkCacheTotal(float time) { m_sinkCacheTotal = time; }
+-  void SetSinkLatency(float time) { m_sinkLatency = time; }
++  // (Hades: under the lock: the threads of the streams ask for both, GetSyncInfo(), GetMaxDelay())
++  void SetSinkCacheTotal(float time)
++  {
++    std::unique_lock lock(m_lock);
++    m_sinkCacheTotal = time;
++  }
++  void SetSinkLatency(float time)
++  {
++    std::unique_lock lock(m_lock);
++    m_sinkLatency = time;
++  }
+   void SetSinkNeedIec(bool needIEC) { m_sinkNeedIecPack = needIEC; }
+   //! Hades: the sink packs passthrough into IEC 61937 itself (set and read on the engine's thread)
+   bool SinkNeedsIecPack() const { return m_sinkNeedIecPack; }
+@@ -306,7 +316,7 @@ protected:
+   AEAudioFormat m_sinkFormat;
+   bool m_pcmOutput;
+   bool m_sinkNeedIecPack{false};
+-  CCriticalSection m_lock;
++  mutable CCriticalSection m_lock;
+   struct StreamStats
+   {
+     unsigned int m_streamId;
