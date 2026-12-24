@@ -135,14 +135,14 @@ MUTANTS = {
 
     'as-any-other': ('guide', M + 'Guide.cpp', '  wanted.ownWhite = now.Own();\n', '',
                      '^FAIL: ([.]{3} and so does the report|it is kept as what it is|it says how far its greys|by the display itself)'),
-    'its-colours-too': ('guide', M + 'Guide.cpp', ' && !(pressed.number == 2 && Now().Own())', '', '^FAIL: [.]{3} (nor taken from who asks|and nor is how many)'),
+    'its-colours-too': ('guide', M + 'Guide.cpp', ' &&\n        !(pressed.number == 2 && Now().Own())', '', '^FAIL: [.]{3} (nor taken from who asks|and nor is how many)'),
     'told-all-the-same': ('guide', M + 'Guide.cpp', '(Now().alike ? unknown : 0)', '0',
                           '^FAIL: ([.]{3} |a file that is not for it|the greys are what is chosen|it is kept as what it is|'
                           'with a correction for it|a Spyder3: the picture is)'),
     'written-as-its-own': ('guide', M + 'Kept.cpp', '!wanted.ownWhite && (keeping.hdr', '(keeping.hdr', '^FAIL: the colours that a Spyder3 sees'),
     'written-late': ('guide', M + 'Kept.cpp', "  if (!shelf.Write(records.Text()))\n    return false;\n  bool good = true;\n  for (const Value& value : after)",
                      '  bool good = true;\n  for (const Value& value : after)', '^FAIL: '),
-    'long-and-black': ('guide', M + 'GuideWords.cpp', 'IsSlow(s.meter) ? 67289 : 67058', '67058', '^FAIL: a Spyder[345]: that its check takes minutes'),
+    'long-and-black': ('guide', M + 'GuideWords.cpp', 'IsSlow(s.meter) ? 67289\n' + ' ' * 59 + ': 67058', '67058', '^FAIL: a Spyder[345]: that its check takes minutes'),
     'another-one': ('guide', M + 'GuideWords.cpp', 's.trouble == "another"', 's.trouble != "absent"',
                     r'^FAIL: (that it is another meter is said|hades-web/tests/page/sheets\.json)'),
     'none-at-first': ('guide', M + 'Guide.cpp', '  Clean();\n  for (bool there = false;; there = true)', '  Clean();\n  Enter(Step::WELCOME);\n  for (bool there = false;; there = true)',
