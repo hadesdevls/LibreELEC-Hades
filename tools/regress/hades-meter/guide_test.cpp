@@ -1057,6 +1057,15 @@ void Offered(int many)
       Say(false, std::string("\"") + word + "\" has nothing to say");
   }
   Say(texts.size() >= 16, "what stops it is told in " + std::to_string(texts.size()) + " ways");
+  State s;
+  s.step = Step::RESULT;
+  s.amount = Amount::GREYS;
+  const auto title = [&s](double away)
+  {
+    s.result.before.mean = away;
+    return SheetOf(s, [](unsigned int id) { return std::to_string(id); }).title;
+  };
+  Say(title(0.8) == "67160" && title(14.0) == "67162", "that a display was right already is said of one that is, and not of one that nothing made better");
   bool scares = false;
   for (const unsigned int id : used)
     if (id >= 67040 && id < 67200)

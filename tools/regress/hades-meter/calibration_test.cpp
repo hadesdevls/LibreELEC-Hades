@@ -277,6 +277,26 @@ void Faults()
     Check(run.result.why == Why::DONE && !run.result.Better() && run.Clean() && is.all.mean < 0.4, "a display that is right is left as it is (%.2f away)", is.all.mean);
   }
   {
+    // the greys alone, on displays that show everything with their own colours, which are too strong: the greys are put right,
+    // and the strong ones, that were far off, are no reason to leave them all as they were
+    int put = 0;
+    double before = 0.0, after = 0.0, all = 0.0, allAfter = 0.0;
+    for (const double gamma : {2.0, 2.1, 2.2, 2.3})
+    {
+      Display d = Some();
+      d.gamma = {gamma + 0.08, gamma, gamma - 0.08};
+      const Run run(d, [](Bench&) {}, true, {}, 0);
+      const Judged was = Judge(run.bench, {Transfer::BT1886}, run.result.facts.white, FromXy(D65, d.black), {}, 9, 600, false),
+                   is = Judge(run.bench, {Transfer::BT1886}, run.result.white, FromXy(D65, d.black), run.result.correction, 9, 600, false);
+      put += run.result.greys && !run.result.cube && run.result.greysAfter.mean < 2.0;
+      before += was.greys / 4.0;
+      after += is.greys / 4.0;
+      all += was.all.mean / 4.0;
+      allAfter += is.all.mean / 4.0;
+    }
+    Check(put == 4 && after < 1.2 && allAfter < all, "the greys alone, on displays with colours of their own: %d of 4 are put right, their greys from %.1f to %.2f, and all of their colours from %.1f to %.1f", put, before, after, all, allAfter);
+  }
+  {
     // (without a reference every few readings: 2.4 and 3.9)
     Display warms = Some();
     warms.warm = -0.12;
