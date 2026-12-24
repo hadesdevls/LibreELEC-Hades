@@ -2953,14 +2953,19 @@ queued_checks() {
     mutants "${negative[@]}"
   fi
 }
-# Check the real decoder and ring, including writes that stop between two tracks.
-pcm_queue_result() {
-  local log=$1
-  local expected='PCM failures: packets 0/80, short 0/120, writes 0/400, seeks 0/40'
-  local footer
-  footer=$(tail -n 1 "$log") || return 1
-  [[ $footer =~ ^==\ exit\ 0\ after\ [0-9]+\ s$ ]] &&
-    printf '%s\n%s\n' "$expected" "$footer" | cmp -s - "$log"
+# Each of these programs writes one exact summary. Require it and the exit record,
+# including their final newlines. A truncated run or extra diagnostics cannot pass.
+check_summary() {
+  local name=$1 script=$2 summary=$3 expected=$4 footer
+  local log=$RG_W/logs/$name.log
+  if rg_log "$log" $RG_PY "$H/$script.py" "$KT" &&
+    footer=$(tail -n 1 "$log" | LC_ALL=C grep -aEx '== exit 0 after [0-9]+ s') &&
+    printf '%s\n%s\n' "$expected" "$footer" | cmp -s - "$log"; then
+    rg_item "$name" PASSED "$summary"
+  else
+    rg_item "$name" FAILED "see $log"
+    return 1
+  fi
 }
 
 stage_audio() {
@@ -2983,13 +2988,12 @@ stage_audio() {
                      audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   mutants_clean
-  local pcm_log=$RG_W/logs/pcm-queue.log
-  if rg_log "$pcm_log" $RG_PY "$H/audio/music/pcm.py" "$KT" && pcm_queue_result "$pcm_log"; then
-    rg_item pcm-queue PASSED "80 packets, 120 short tracks, 400 partial writes and 40 seeks"
-  else
-    rg_item pcm-queue FAILED "see $pcm_log"
-    return 1
-  fi
+  check_summary pcm-queue audio/music/pcm '80 packets, 120 short tracks, 400 partial writes and 40 seeks' \
+    'PCM failures: packets 0/80, short 0/120, writes 0/400, seeks 0/40' || return 1
+  check_summary audio-position audio/position '74 clock, cache and pause checks' \
+    'Audio position failures: 0/74' || return 1
+  check_summary music-factory audio/music/factory '18 music decoder and tag reader choices' \
+    'Music factory failures: WAV 0/6, MIME 0/4, tags 0/4, extension 0/4' || return 1
 }
 
 pulse_monitor_result() {
