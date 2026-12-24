@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 LibreELEC Hades
 //
-// The optical disc and its tray off the threads that draw the menus and run the application, on Linux: the code of
-// CMediaManager and of CDetectDVDMedia (disc_reads_gen.py takes it from the tree) over a drive, a storage provider and
-// a video database made here. The drive answers when the test says so, so what waits for it is seen to wait.
+// The optical disc, its tray and the unmounting of a removable drive off the threads that draw the menus and run the
+// application, on Linux: the code of CMediaManager and of CDetectDVDMedia (disc_reads_gen.py takes it from the tree)
+// over a drive, a storage provider and a video database made here. The drive answers when the test says so, so what
+// waits for it is seen to wait.
 
 #include <atomic>
 #include <chrono>
@@ -234,6 +235,28 @@ struct Application
 } g_application;
 
 const std::thread::id mainThread{std::this_thread::get_id()};
+struct CGUIDialogBusy
+{
+  static bool WaitDetached(const std::function<void(const std::atomic<bool>&)>& work, unsigned int, bool allowCancel)
+  {
+    cancellable = allowCancel;
+    const std::atomic<bool> stop{false};
+    std::atomic<bool> done{false};
+    std::jthread worker{[&]
+                        {
+                          work(stop);
+                          done = true;
+                        }};
+    while (!done)
+    {
+      ++frames;
+      std::this_thread::sleep_for(2ms);
+    }
+    return true;
+  }
+  static inline std::atomic<int> frames{0};
+  static inline bool cancellable{false};
+};
 std::string chosenPlaylist; // what the video database has for the disc
 std::mutex databaseSection;
 struct CVideoDatabase
@@ -296,6 +319,8 @@ struct Storage
   {
     ++unmounts;
     unmounting.Pass();
+    if (used)
+      return false;
     Mount("");
     return true;
   }
@@ -312,6 +337,7 @@ struct Storage
   }
   std::mutex section;
   std::string mount, device;
+  std::atomic<bool> used{false}; // by somebody that has a file of it open
   Gate unmounting;
   std::atomic<int> unmounts{0}, pumps{0};
 };
@@ -329,6 +355,7 @@ public:
   std::string GetDiskUniqueId(const std::string& devicePath = "", bool polling = false);
   bool HasMediaBlurayPlaylist(const std::string& devicePath = "");
   void ResetBlurayPlaylistStatus();
+  bool Eject(const std::string& mountpath);
   void DiscArrived();
   void DiscGone();
   void ProcessEvents();
@@ -647,6 +674,31 @@ void Tray()
         "a drive that keeps its disc has not lost it");
 }
 
+void Removable()
+{
+  // What was copied to a USB drive is written as it is unmounted
+  Fresh();
+  CGUIDialogBusy::frames = 0;
+  media->m_platformStorage->Mount("/media/STICK");
+  media->m_platformStorage->unmounting.Close();
+  std::jthread written{[]
+                       {
+                         Until([] { return CGUIDialogBusy::frames >= 50; }, 1s);
+                         media->m_platformStorage->unmounting.Open();
+                       }};
+  const bool removed{media->Eject("/media/STICK/")};
+  Check(removed && CGUIDialogBusy::frames >= 50, "the interface goes on while the drive is written to");
+  Check(!CGUIDialogBusy::cancellable, "and there is no leaving it half way");
+  Check(sourceUpdates == 1, "and it is not listed any more");
+  written.join();
+
+  Fresh();
+  media->m_platformStorage->Mount("/media/STICK");
+  media->m_platformStorage->used = true;
+  Check(!media->Eject("/media/STICK"), "a drive that is still in use is not removed");
+  Check(sourceUpdates == 0, "and it stays in the list");
+}
+
 void Drive()
 {
   Fresh();
@@ -686,6 +738,7 @@ int main(int, char** argv)
   Playlist();
   Arrival();
   Tray();
+  Removable();
   Drive();
   jobs.reset();
   if (failed == 0)

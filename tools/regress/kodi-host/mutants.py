@@ -9532,6 +9532,8 @@ MUTANTS += [
     m('disc-tray-moves-once', MMGR, [('        m_trayBusy.erase(trayDevicePath);\n', '')], {'discreads': '-'}),
     m('disc-tray-opens-while-it-plays', MMGR, [('    g_application.StopPlaying();\n', '')], {'discreads': 1}),
     m('disc-kept-counted-as-gone', MMGR, [('        if (operation(*handler, trayDevicePath))\n', '        if (operation(*handler, trayDevicePath) || true)\n')], {'discreads': 1}),
+    m('disc-unmounted-by-the-interface-before', MMGR, [('  CGUIDialogBusy::WaitDetached(\n      [this, mountpath', '  [](auto&& work, unsigned int, bool) { work(std::atomic<bool>{}); }(\n      [this, mountpath')], {'discreads': 1}),
+    m('disc-drive-still-listed-before', MMGR, [('    SendSourcesUpdate();\n  return ejected;\n', '    ;\n  return ejected;\n')], {'discreads': 1}),
     m('disc-waited-for-after-it-left', MMGR, [('            if (change != m_discChanges)\n              return;\n', '')], {'discreads': 1}),
     m('disc-waited-for-to-close-before', MMGR, [('              !jobManager || !jobManager->IsRunning())\n            return;', '              !jobManager)\n            return;')], {'discreads': 1}),
     m('disc-of-audio-waited-for-before', MMGR, [('  if (IsAudio())\n    return; //', '  //')], {'discreads': 1}),

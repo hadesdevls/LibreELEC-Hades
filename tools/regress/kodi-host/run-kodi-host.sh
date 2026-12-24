@@ -4409,7 +4409,7 @@ build() {
 eval "run_before_disc() $(declare -f run | tail -n +2)"
 run() { case $1 in discreads) timeout 60 "$3/t" ;; *) run_before_disc "$@" ;; esac; }
 eval "pass_re_before_disc() $(declare -f pass_re | tail -n +2)"
-pass_re() { case $1 in discreads) echo '^ALL PASSED: 46 of 46$' ;; *) pass_re_before_disc "$@" ;; esac; }
+pass_re() { case $1 in discreads) echo '^ALL PASSED: 51 of 51$' ;; *) pass_re_before_disc "$@" ;; esac; }
 eval "fail_re_before_disc() $(declare -f fail_re | tail -n +2)"
 fail_re() { case $1 in discreads) echo '^FAIL: ' ;; *) fail_re_before_disc "$@" ;; esac; }
 stage_disc() {

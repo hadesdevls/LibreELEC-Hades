@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""Extract from Kodi what reads an optical disc, works its tray and asks the drive for its state.
+"""Extract from Kodi what reads an optical disc, works its tray, asks the drive for its state
+and unmounts a removable drive.
 
 usage: disc_reads_gen.py <tree> <folder>"""
 
@@ -41,6 +42,7 @@ def main(tree, output):
                 'void CMediaManager::SendSourcesUpdate()',
                 'void CMediaManager::ResetBlurayPlaylistStatus()',
                 'std::vector<std::string> CMediaManager::GetDiscMountPoints(',
+                'bool CMediaManager::Eject(',
                 'void CMediaManager::OperateTray(\n',
                 'void CMediaManager::ProcessEvents()',
                 'uint64_t CMediaManager::BumpDiscGeneration(',
