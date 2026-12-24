@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:44:37 +0000
+Subject: [PATCH] [Hades][DVBridge] Bring the middle tones of a bright scene
+ down
+
+Dolby Vision adapted to an HDR display, as HDR10 or in Low-Latency, is
+mapped by libplacebo's spline from the average of each scene. libplacebo
+has since lowered how far the curve takes that average towards its place
+in the display's range, from 0.4 to 0.3, and no longer goes further for a
+scene whose average is high. The middle tones of a bright scene then
+stayed nearly as mastered, flat against highlights that were compressed.
+
+Take 0.4 for a scene of level 1 again, and more where its average is above
+29 cd/m2, up to 0.8 at 100. Only for HDR displays of 1000 cd/m2
+or more, where it was measured; SDR, dimmer displays, the other curves and
+a picture without level 1 keep their bytes.
+
+Measured on 45 pictures of an open film mastered at 4000 cd/m2 against the
+version for 1000 cd/m2 that its studio delivers: 8.87 Delta E ITP before,
+7.78 now; 22 came nearer by more than 0.3, up to 8.5, and 6 went further,
+by 1.9 at most.
+---
+ tools/dvbridge/dvbridge_placebo.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 87fe680d08b70e05dfb7e0905383be3053d04b7e..9096e489e454e9f0a7cf090af940713147de5269 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -1089,6 +1089,30 @@ static const struct pl_tone_map_function *minimum_function(float min)
+     return &minimum_functions[c >= 4095.0f ? 4095 : (int)c];
+ }
+ 
++/* Hades: how much of the way from its own brightness to its place in the display's range libplacebo's spline takes
++ * the average of a scene (knee_adaptation: 0 leaves the average as mastered, 1 keeps its place). libplacebo lowered
++ * its default from 0.4 to 0.3, and no longer raises it for a scene whose average is far from the middle of its range:
++ * the middle tones of a bright scene then stay nearly as mastered, flat against highlights that are compressed. The
++ * scenes of level 1 take 0.4 again, and more where their average is above DVBRIDGE_SCENE_BRIGHT, up to
++ * DVBRIDGE_SCENE_ADAPTATION_MOST at 100 cd/m2 (code 2081). Measured on 45 pictures of an open test film mastered at
++ * 4000 cd/m2 (CC BY 4.0) against the version for 1000 cd/m2 that its studio delivers, the trims taken: the best value
++ * was 0.4 in the middle for averages up to 1600, and 0.6 to 0.9 above; 22 pictures came nearer to that version
++ * by more than 0.3 Delta E ITP and 6 went further, by 1.9 at most. An average that rises still comes out higher
++ * (scenebright_test.c). For HDR displays of 1000 cd/m2 or more, where it was measured: a dimmer one keeps libplacebo's
++ * value, and so does SDR, where the best one followed no average (0 to 1 over 117 pictures), and a picture without
++ * level 1. */
++#define DVBRIDGE_SCENE_ADAPTATION 0.4f
++#define DVBRIDGE_SCENE_ADAPTATION_MOST 0.8f
++#define DVBRIDGE_SCENE_BRIGHT (1600.0f / 4095.0f)
++#define DVBRIDGE_SCENE_BRIGHT_FULL (2081.0f / 4095.0f)
++#define DVBRIDGE_SCENE_ADAPTATION_PEAK 1000.0f
++static float scene_adaptation(float average)
++{
++    const float way = (average - DVBRIDGE_SCENE_BRIGHT) / (DVBRIDGE_SCENE_BRIGHT_FULL - DVBRIDGE_SCENE_BRIGHT);
++    return DVBRIDGE_SCENE_ADAPTATION + (DVBRIDGE_SCENE_ADAPTATION_MOST - DVBRIDGE_SCENE_ADAPTATION) *
++                                           (!(way > 0.0f) ? 0.0f : way < 1.0f ? way : 1.0f);
++}
++
+ /* Hades: map_to_display() of dvbridge_render.c without the renderer (moved here from there
+  * unchanged, for dvbridge_sdr_tone_new()): the sizes of its gamut mapping table given (size).
+  * gamut_ahead_start() takes the same, so that the table it makes ahead is the one the mapping
+@@ -1213,6 +1237,11 @@ void dvbridge_display_mapping(const struct dvbridge_hdr10_mapping *m, const int
+             params->inverse_tone_mapping = true;
+         }
+     }
++    /* Hades: a scene of level 1 compressed by the spline (scene_adaptation()), where libplacebo takes its average:
++     * with a brightest (pl_color_space_nominal_luma_ex()) */
++    if (!sdr && !params->inverse_tone_mapping && params->tone_mapping_function == &pl_tone_map_spline &&
++        m->peak >= DVBRIDGE_SCENE_ADAPTATION_PEAK && source->hdr.max_pq_y > 0.0f && source->hdr.avg_pq_y > 0.0f)
++        params->tone_constants.knee_adaptation = scene_adaptation(source->hdr.avg_pq_y);
+ }
+ 
+ /* Hades: dvbridge_sdr_tone_new() and dvbridge_sdr_tone_pq(), the tone mapping step of libplacebo's colour
