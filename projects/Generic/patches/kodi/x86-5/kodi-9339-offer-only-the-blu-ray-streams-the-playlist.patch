@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Wed, 2 Dec 2026 00:29:56 +0000
+Subject: [PATCH] [VideoPlayer] Offer only the Blu-ray streams the playlist
+ presents
+
+A clip can carry audio and subtitle streams that only another playlist
+sharing it presents, eg. the tracks of another cut of a seamless
+branching disc. The demuxer offered them all and, since 58be5c78d2,
+named them from the clip information, so a language preference could
+select one that plays the wrong audio in the parts of the playlist it
+was not authored for.
+
+Offer only the streams that a stream number table of the playlist
+lists, as a player does and as the library already lists them. Every
+play item's table counts, as a seamless connection to the next does not
+reopen the demuxer. As in the library, a playlist whose longest play
+item has no table keeps every stream.
+
+Secondary audio is left alone. It is commonly the commentary of a
+picture-in-picture playlist sharing the feature's clips, which the
+library replaces with the feature, so the feature playlist is the only
+way to play it.
+
+Fixes #30943
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 387913a35d400a77e0b5956c46bc1f08658103cb)
+
+Hades: the same change; the stream is looked for with a small helper of its
+own, as stream_number() is not in this tree.
+---
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  15 +-
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  51 +++++-
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  18 ++
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |   4 +
+ .../test/TestDVDInputStreamBluray.cpp         | 155 ++++++++++++++++++
+ 5 files changed, 237 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 121543bf4a3e70f7e2cea7e4e53d08d235649073..c073e15f691bf52f5ccfa40fa0b4a6c7817adc55 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -5028,6 +5028,20 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+         delete stream;
+         return nullptr;
+       }
++
++      // A clip can carry streams that only another playlist sharing it presents, eg. the audio of
++      // another cut of a seamless branching disc, which is wrong in the parts of this one
++      const auto bluray{std::static_pointer_cast<CDVDInputStreamBluray>(m_pInput)};
++      if (!bluray->IsPresentedStream(pStream->id))
++      {
++        CLog::Log(LOGDEBUG,
++                  "CDVDDemuxFFmpeg::AddStream - discarding bluray stream 0x{:04x} not presented by "
++                  "the playlist",
++                  pStream->id);
++        pStream->discard = AVDISCARD_ALL;
++        delete stream;
++        return nullptr;
++      }
+       stream->dvdNavId = pStream->id;
+ 
+       auto it = std::find_if(m_streams.begin(), m_streams.end(),
+@@ -5053,7 +5067,6 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+                   "CDVDDemuxFFmpeg::AddStream - PID 0x{:x} is a picture-in-picture {} stream of "
+                   "the disc: the player does not open it by itself, it can be chosen",
+                   pStream->id, stream->type == StreamType::VIDEO ? "video" : "audio");
+-      const auto bluray{std::static_pointer_cast<CDVDInputStreamBluray>(m_pInput)};
+       std::string blurayLanguage;
+       bluray->GetStreamInfo(pStream->id, blurayLanguage);
+       stream->language = CLanguageTag::Parse(blurayLanguage);
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 5c8e94666d88f9ee363f59fb47167fca816e1d53..2077dd871f1dcfc0fec66e9fe0475706d84fa4f9 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -46,6 +46,7 @@
+ #include <memory>
+ #include <optional>
+ #include <ranges>
++#include <span>
+ #include <string>
+ #include <vector>
+ 
+@@ -2197,11 +2198,9 @@ void CDVDInputStreamBluray::GetStreamInfo(int pid, std::string &language)
+   if (GetPlaylistStreamLanguage(pid, language))
+     return;
+ 
+-  // The playlist's stream number table lists only the streams it presents, whereas the m2ts of its
+-  // clip commonly carries more - two playlists sharing a clip each present their own selection of
+-  // them. The demuxer exposes every stream of the transport stream, so the language of one the
+-  // playlist does not present comes from the clip information, leaving it named rather than
+-  // unknown. Which stream the playlist starts on is unaffected (see IsDefaultStream).
++  // The demuxer drops the audio and subtitle streams the playlist does not present (see
++  // IsPresentedStream), so this names the others its clip carries, eg. secondary audio or a stream
++  // only another play item presents.
+   if (!GetClipStreamLanguage(pid, language))
+     CLog::Log(LOGDEBUG,
+               "CDVDInputStreamBluray::GetStreamInfo - no language for pid {} in the playlist or "
+@@ -2269,6 +2268,48 @@ bool CDVDInputStreamBluray::IsDefaultStream(int pid) const
+   return false;
+ }
+ 
++static bool lists_stream(int pid, const BLURAY_STREAM_INFO* info, int count)
++{
++  return std::any_of(info, info + count, [pid](const BLURAY_STREAM_INFO& stream)
++                     { return stream.pid == static_cast<uint16_t>(pid); });
++}
++
++bool CDVDInputStreamBluray::IsPresentedStream(int pid) const
++{
++  return !m_titleInfo || IsPresentedStream(*m_titleInfo, pid);
++}
++
++bool CDVDInputStreamBluray::IsPresentedStream(const BLURAY_TITLE_INFO& title, int pid)
++{
++  const bool audio{HDMV_PID_AUDIO_FIRST <= pid && pid <= HDMV_PID_AUDIO_LAST};
++  const bool pg{(HDMV_PID_PG_FIRST <= pid && pid <= HDMV_PID_PG_LAST) ||
++                (HDMV_PID_PG_HDR_FIRST <= pid && pid <= HDMV_PID_PG_HDR_LAST)};
++  // Not secondary audio, commonly the commentary of a picture-in-picture playlist sharing the clip,
++  // which the library does not offer beside a feature, nor text subtitles, played from a sub path
++  if (!audio && !pg)
++    return true;
++
++  // As in the library, a playlist whose longest play item has no stream number table presents what
++  // its clip carries (see CStreamParser), the play item times read as the library reads them, each
++  // truncated to milliseconds (see CMPLSParser)
++  const std::span<const BLURAY_CLIP_INFO> clips{title.clips, title.clip_count};
++  const auto longest{std::ranges::max_element(clips, {}, [](const BLURAY_CLIP_INFO& clip)
++                                              { return clip.out_time / 90 - clip.in_time / 90; })};
++  if (longest == clips.end() || (longest->video_stream_count == 0 &&
++                                 longest->audio_stream_count == 0 && longest->pg_stream_count == 0))
++    return true;
++
++  // Any play item of the playlist, as a seamless connection to the next does not reopen the
++  // demuxer, and as the library records the streams the playlist presents
++  return std::ranges::any_of(
++      clips,
++      [audio, pid](const BLURAY_CLIP_INFO& clip)
++      {
++        return audio ? lists_stream(pid, clip.audio_streams, clip.audio_stream_count)
++                     : lists_stream(pid, clip.pg_streams, clip.pg_stream_count);
++      });
++}
++
+ void CDVDInputStreamBluray::UpdatePlaylistInformation()
+ {
+   // Hades: only for a disc whose second view is to be read. For any other disc nothing is
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index dedd49d8030bfc9294fce73dedac0950cdd8d55c..22c6121a19ff00500017696cd45504beda8ca703 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -162,6 +162,24 @@ public:
+    */
+   bool IsDefaultStream(int pid) const;
+ 
++  /*!
++   * \brief Check whether the playlist being played presents a stream, ie. whether the stream
++   *        number table of any of its play items lists it.
++   * \param pid The packet identifier of the stream
++   * \return False for an audio or subtitle stream the playlist does not present, true otherwise
++   */
++  bool IsPresentedStream(int pid) const;
++
++  /*!
++   * \brief Check whether a playlist presents a stream (see IsPresentedStream(int)). A playlist
++   *        whose longest play item has no stream number table presents every stream its clip
++   *        carries.
++   * \param title The playlist
++   * \param pid The packet identifier of the stream
++   * \return False for an audio or subtitle stream the playlist does not present, true otherwise
++   */
++  static bool IsPresentedStream(const BLURAY_TITLE_INFO& title, int pid);
++
+   /*!
+    * \brief Hades: the audio stream that the player plays from now on (the user's choice, or the one
+    *        Kodi opened for a playlist played directly) is told to the disc, as a player's own menu
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index fb4eb6f8409826e0e6ee3a6120db6b5e71bd8c57..536334bb77be680c38fcc60d24319d4a919d7e27 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -12,4 +12,8 @@ if(ENABLE_DVBRIDGE)
+   list(APPEND SOURCES TestDVPlaybackPolicyAv1.cpp)
+ endif()
+ 
++if(TARGET ${APP_NAME_LC}::Bluray)
++  list(APPEND SOURCES TestDVDInputStreamBluray.cpp)
++endif()
++
+ core_add_test_library(videoplayer_test)
+diff --git a/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3db47a4bd2ff03731ffbb7cff15a184a03abe428
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
+@@ -0,0 +1,155 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <initializer_list>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++// A playlist as libbluray describes it, each clip being a play item and its stream number table
++class TestPlaylist
++{
++public:
++  struct PlayItem
++  {
++    std::vector<uint16_t> video;
++    std::vector<uint16_t> audio;
++    std::vector<uint16_t> pg;
++    // In and out times in the clip, at 90 kHz as libbluray gives them
++    uint64_t inTime{0};
++    uint64_t outTime{90000};
++  };
++
++  explicit TestPlaylist(std::initializer_list<PlayItem> playItems)
++  {
++    for (const PlayItem& playItem : playItems)
++    {
++      m_streams.push_back(
++          {MakeStreams(playItem.video), MakeStreams(playItem.audio), MakeStreams(playItem.pg)});
++      BLURAY_CLIP_INFO& clip{m_clips.emplace_back()};
++      clip.in_time = playItem.inTime;
++      clip.out_time = playItem.outTime;
++    }
++
++    for (size_t i = 0; i < m_clips.size(); ++i)
++    {
++      Streams& streams{m_streams[i]};
++      m_clips[i].video_stream_count = static_cast<uint8_t>(streams.video.size());
++      m_clips[i].video_streams = streams.video.data();
++      m_clips[i].audio_stream_count = static_cast<uint8_t>(streams.audio.size());
++      m_clips[i].audio_streams = streams.audio.data();
++      m_clips[i].pg_stream_count = static_cast<uint8_t>(streams.pg.size());
++      m_clips[i].pg_streams = streams.pg.data();
++    }
++    m_title.clip_count = static_cast<uint32_t>(m_clips.size());
++    m_title.clips = m_clips.data();
++  }
++
++  bool Presents(int pid) const { return CDVDInputStreamBluray::IsPresentedStream(m_title, pid); }
++
++private:
++  struct Streams
++  {
++    std::vector<BLURAY_STREAM_INFO> video;
++    std::vector<BLURAY_STREAM_INFO> audio;
++    std::vector<BLURAY_STREAM_INFO> pg;
++  };
++
++  static std::vector<BLURAY_STREAM_INFO> MakeStreams(const std::vector<uint16_t>& pids)
++  {
++    std::vector<BLURAY_STREAM_INFO> streams(pids.size());
++    for (size_t i = 0; i < pids.size(); ++i)
++      streams[i].pid = pids[i];
++    return streams;
++  }
++
++  std::vector<Streams> m_streams;
++  std::vector<BLURAY_CLIP_INFO> m_clips;
++  BLURAY_TITLE_INFO m_title{};
++};
++} // namespace
++
++TEST(TestDVDInputStreamBluray, StreamTheStreamNumberTableDoesNotListIsNotPresented)
++{
++  // The clip of a seamless branching disc carries the audio and subtitles of both cuts
++  const TestPlaylist playlist{{{0x1011}, {0x1100, 0x1101}, {0x1200, 0x12a0}}};
++
++  EXPECT_TRUE(playlist.Presents(0x1100));
++  EXPECT_TRUE(playlist.Presents(0x1101));
++  EXPECT_TRUE(playlist.Presents(0x1200));
++  EXPECT_TRUE(playlist.Presents(0x12a0));
++  EXPECT_FALSE(playlist.Presents(0x1102));
++  EXPECT_FALSE(playlist.Presents(0x1201));
++  EXPECT_FALSE(playlist.Presents(0x12a1));
++}
++
++TEST(TestDVDInputStreamBluray, StreamAnyPlayItemListsIsPresented)
++{
++  // A seamless connection does not reopen the demuxer, so a stream only a later play item lists
++  // must already be offered, and one only an earlier play item lists must not be dropped
++  const TestPlaylist playlist{{{0x1011}, {0x1100}, {0x1200}},
++                              {{0x1011}, {0x1100, 0x1101}, {0x1201}}};
++
++  EXPECT_TRUE(playlist.Presents(0x1100));
++  EXPECT_TRUE(playlist.Presents(0x1101));
++  EXPECT_TRUE(playlist.Presents(0x1200));
++  EXPECT_TRUE(playlist.Presents(0x1201));
++  EXPECT_FALSE(playlist.Presents(0x1102));
++  EXPECT_FALSE(playlist.Presents(0x1202));
++}
++
++TEST(TestDVDInputStreamBluray, PlaylistWithoutAStreamNumberTablePresentsEveryStream)
++{
++  // As the library falls back to the clip's streams for such a playlist (see CStreamParser)
++  const TestPlaylist playlist{{{}, {}, {}}};
++
++  EXPECT_TRUE(playlist.Presents(0x1100));
++  EXPECT_TRUE(playlist.Presents(0x1200));
++  EXPECT_TRUE(playlist.Presents(0x12a0));
++}
++
++TEST(TestDVDInputStreamBluray, LongestPlayItemDecidesWhetherThePlaylistHasAStreamNumberTable)
++{
++  // As in the library, which describes the playlist by its longest play item (see CStreamParser)
++  const TestPlaylist longestWithout{{{}, {}, {}, 0, 900000},
++                                    {{0x1011}, {0x1100}, {0x1200}, 0, 90000}};
++  EXPECT_TRUE(longestWithout.Presents(0x1101));
++  EXPECT_TRUE(longestWithout.Presents(0x1201));
++
++  const TestPlaylist shorterWithout{{{0x1011}, {0x1100}, {0x1200}, 0, 900000},
++                                    {{}, {}, {}, 0, 90000}};
++  EXPECT_TRUE(shorterWithout.Presents(0x1100));
++  EXPECT_FALSE(shorterWithout.Presents(0x1101));
++  EXPECT_FALSE(shorterWithout.Presents(0x1201));
++}
++
++TEST(TestDVDInputStreamBluray, LongestPlayItemIsMeasuredAsInTheLibrary)
++{
++  // The library truncates each play item time to milliseconds (see CMPLSParser), so of these two
++  // play items of the same length the second is the longer, at 1042 ms against 1041 ms
++  const TestPlaylist playlist{{{}, {}, {}, 0, 93750}, {{0x1011}, {0x1100}, {0x1200}, 3750, 97500}};
++
++  EXPECT_TRUE(playlist.Presents(0x1100));
++  EXPECT_FALSE(playlist.Presents(0x1101));
++}
++
++TEST(TestDVDInputStreamBluray, OnlyAudioAndSubtitleStreamsAreChecked)
++{
++  const TestPlaylist playlist{{{0x1011}, {0x1100}, {0x1200}}};
++
++  EXPECT_TRUE(playlist.Presents(0x1015)); // Dolby Vision enhancement layer
++  EXPECT_TRUE(playlist.Presents(0x1400)); // interactive graphics
++  EXPECT_TRUE(playlist.Presents(0x1800)); // text subtitles
++  EXPECT_TRUE(playlist.Presents(0x1a00)); // secondary audio
++}
