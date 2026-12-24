@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ksooo <kai.sommerfeld@gmx.com>
+Date: Sun, 20 Dec 2026 10:40:03 +0100
+Subject: [PATCH] [Music] Count a cue sheet track's play by its start offset
+
+Without a song tag, CMusicDatabase::IncrementPlayCount() looked the song
+up by its file only, so a play of any track of a cue sheet was counted
+for its first track. Look it up with its start offset like
+CFileItem::LoadMusicTag().
+(cherry picked from commit adcd02c0c7d1973a5e4f9469ba418cdcdfe574a4)
+
+Hades: with the lookup by the tag of 57f086d, which this tree does not have
+either. Its test is not taken.
+---
+ xbmc/music/MusicDatabase.cpp | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/music/MusicDatabase.cpp b/xbmc/music/MusicDatabase.cpp
+index 64856168f92baa392c9d819f2dc6a48b96c98baa..6ba4b089eb87e609740ff81d5c4af48e6c1ed152 100644
+--- a/xbmc/music/MusicDatabase.cpp
++++ b/xbmc/music/MusicDatabase.cpp
+@@ -4097,7 +4097,21 @@ void CMusicDatabase::IncrementPlayCount(const CFileItem& item)
+     if (nullptr == m_pDS)
+       return;
+ 
+-    int idSong = GetSongIDFromPath(item.GetPath());
++    // The tracks of a cue sheet share their file as their path, so only their tag or their start
++    // offset tells them apart
++    const CMusicInfoTag* tag{item.HasMusicInfoTag() ? item.GetMusicInfoTag() : nullptr};
++    int idSong{-1};
++    if (tag && tag->GetType() == MediaTypeSong && tag->GetDatabaseId() > 0)
++    {
++      idSong = tag->GetDatabaseId();
++    }
++    else
++    {
++      CSong song;
++      if (!GetSongByFileName(item.GetPath(), song, item.GetStartOffset()))
++        return;
++      idSong = song.idSong;
++    }
+     std::string strDateNow = CDateTime::GetCurrentDateTime().GetAsDBDateTime();
+     std::string sql = PrepareSQL("UPDATE song SET iTimesPlayed = iTimesPlayed+1, lastplayed ='%s' "
+                                  "WHERE idSong=%i",
