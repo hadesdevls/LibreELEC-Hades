@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mykyta Bozhenko <21245729+cheeeee@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:20:13 -0500
+Subject: [PATCH] [NFS] Resolve absolute symlinks on the pooled contexts
+
+CNfsConnection::stat() mounted a new context for every absolute symlink
+and destroyed it after one stat. It also returned 0, with statbuff
+unset, when the export could not be found or a context could not be
+created. Stat through GetContext() instead, which shares the pooled
+context of the target's export and reports failures as -1.
+
+(cherry picked from commit 811e673e3d65e1acfef7c13250646713976f1653)
+---
+ xbmc/filesystem/NFSDirectory.cpp |  4 ++--
+ xbmc/filesystem/NFSFile.cpp      | 37 +++++---------------------------
+ 2 files changed, 7 insertions(+), 34 deletions(-)
+
+diff --git a/xbmc/filesystem/NFSDirectory.cpp b/xbmc/filesystem/NFSDirectory.cpp
+index 1d67df0f7970b54d0b08d1b7babf08cfec22fc24..8641fa897592d53492f27729efe99afc76909484 100644
+--- a/xbmc/filesystem/NFSDirectory.cpp
++++ b/xbmc/filesystem/NFSDirectory.cpp
+@@ -101,8 +101,8 @@ void SetDirentFromStat(struct nfsdirent& dirent, const nfs_stat_64& targetStat)
+ 
+ // Gives a symlink's dirent the type, size and times of its target. libnfs follows a relative link
+ // from the link's folder, anywhere in a path, so such a link keeps its own path, as in
+-// CPosixDirectory. An absolute link is stat'ed by its target's URL, on a context of its own, as it
+-// can point into another export, and targetUrl gets that URL to list it under. It keeps its own
++// CPosixDirectory. An absolute link is stat'ed by its target's URL, on the pooled context of the
++// export it points into, and targetUrl gets that URL to list it under. It keeps its own
+ // path only if it is a file that libnfs resolves by that path to the same file: libnfs resolves an
+ // absolute link from the link's folder on NFSv4, and on NFSv3 drops the rest of a path that goes
+ // through one, so a file inside a linked folder couldn't be opened.
+diff --git a/xbmc/filesystem/NFSFile.cpp b/xbmc/filesystem/NFSFile.cpp
+index f17f511c982380cc5f95b4bbb94527d809bde6e7..f54d98991293cfe1e11a5cbcaebb2a66b0844632 100644
+--- a/xbmc/filesystem/NFSFile.cpp
++++ b/xbmc/filesystem/NFSFile.cpp
+@@ -765,40 +765,13 @@ void CNfsConnection::keepAlive(CNfsContext& context, struct nfsfh* _pFileHandle)
+ 
+ int CNfsConnection::stat(const CURL& url, nfs_stat_64* statbuff)
+ {
+-  int nfsRet = 0;
+-  std::string exportPath;
+   std::string relativePath;
+-  struct nfs_context *pTmpContext = NULL;
+-
+-  const std::string resolvedHostName = resolveHost(url);
+-
+-  if(splitUrlIntoExportAndPath(url, exportPath, relativePath))
+-  {
+-    pTmpContext = InitNfsContext();
+-
+-    if(pTmpContext)
+-    {
+-      setOptions(pTmpContext);
+-      //we connect to the directory of the path. This will be the "root" path of this connection then.
+-      //So all fileoperations are relative to this mountpoint...
+-      nfsRet = nfs_mount(pTmpContext, resolvedHostName.c_str(), exportPath.c_str());
+-
+-      if(nfsRet == 0)
+-      {
+-        nfsRet = nfs_stat64(pTmpContext, relativePath.c_str(), statbuff);
+-      }
+-      else
+-      {
+-        CLog::Log(LOGERROR, "NFS: Failed to mount nfs share: {} ({})", exportPath,
+-                  nfs_get_error(pTmpContext));
+-      }
++  const CNfsContextLease context = GetContext(url, relativePath);
++  if (!context)
++    return -1;
+ 
+-      nfs_destroy_context(pTmpContext);
+-      CLog::Log(LOGDEBUG, "NFS: Connected to server {} and export {} in tmpContext",
+-                url.GetHostName(), exportPath);
+-    }
+-  }
+-  return nfsRet;
++  std::unique_lock lock(*context);
++  return nfs_stat64(context->GetNfsContext(), relativePath.c_str(), statbuff);
+ }
+ 
+ /* The following two function is used to keep track on how many Opened files/directories there are.
