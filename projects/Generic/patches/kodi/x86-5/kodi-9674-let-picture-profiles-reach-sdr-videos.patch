@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:51:56 +0000
+Subject: [PATCH] [Hades][Settings] Let picture profiles reach SDR videos
+
+A profile could only be for HDR videos, and set none of what a picture
+is given besides being drawn as it is. Its format can now be "SDR", and
+it can set the clean edges of the chroma, the bands, the sharpness and
+how a 4:3 video fills the screen. "Any HDR video" stays what it was: no
+profile made before takes an SDR video.
+
+Comparing two profiles knows which of them reach the picture of each
+way out: none but the place of a 4:3 video in native Dolby Vision and in
+HDR over its transport, which has now a route of its own.
+---
+ xbmc/settings/HadesProfileCompare.h           | 15 +++++++++----
+ xbmc/settings/HadesProfiles.h                 | 22 ++++++++++++++-----
+ xbmc/settings/HadesProfilesKodi.cpp           |  2 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  2 +-
+ 4 files changed, 30 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/settings/HadesProfileCompare.h b/xbmc/settings/HadesProfileCompare.h
+index 28be228786ab100e9d97c7c804d33d46945c6122..391ec2e5998deab0dfe68a7c6c6552c09c1a1cd2 100644
+--- a/xbmc/settings/HadesProfileCompare.h
++++ b/xbmc/settings/HadesProfileCompare.h
+@@ -32,6 +32,7 @@ enum class Route
+ {
+   UNKNOWN, //!< not known yet: any setting may
+   AS_IT_IS, //!< Kodi or the bridge draws it as it is: the display maps it
++  HDR_TUNNEL, //!< HDR as it is in the transport of Dolby Vision, bit for bit
+   DV_STANDARD, //!< native Dolby Vision that the TV maps
+   DV_LOW_LATENCY, //!< native Dolby Vision that Hades maps
+   DV_AS_HDR10, //!< rebuilt and mapped to an HDR10 display
+@@ -48,6 +49,9 @@ enum class Route
+  */
+ inline bool Reaches(Route route, std::string_view setting)
+ {
++  // (how a 4:3 video fills the screen is the place of the picture, whatever goes out)
++  if (setting == "videoplayer.stretch43")
++    return true;
+   if (!setting.starts_with("videoscreen."))
+     return false;
+   setting.remove_prefix(12);
+@@ -63,6 +67,8 @@ inline bool Reaches(Route route, std::string_view setting)
+     case Route::UNKNOWN:
+       return true;
+     case Route::AS_IT_IS:
++      return one({"hadeschromaedges", "hadesdeband", "hadessharpness"});
++    case Route::HDR_TUNNEL:
+       return false;
+     case Route::DV_STANDARD:
+       return one({"hadesdvcm40", "hadesdvnotrims", "hadesdvblacklift", "hadesdvbrighter",
+@@ -72,14 +78,15 @@ inline bool Reaches(Route route, std::string_view setting)
+                   "hadesdvbrighterstart", "hadesdvbrighteramount", "hadesdvllcurve"});
+     case Route::DV_AS_HDR10:
+       return one({"hadesdvnotrims", "hadesdvtrimpasshdr", "hadesdvexpand", "hadesdvbrighterstart",
+-                  "hadesdvbrighteramount", "hadesdvhdr10curve"});
++                  "hadesdvbrighteramount", "hadesdvhdr10curve", "hadessharpness"});
+     case Route::DV_AS_SDR:
+-      return one({"hadesdvnotrims", "hadesdvtrimpass", "hadesdvsdrcurve"});
++      return one({"hadesdvnotrims", "hadesdvtrimpass", "hadesdvsdrcurve", "hadessharpness"});
+     case Route::HDR10_ADAPTED:
+       return one({"hadesdvhdr10curve", "hadeshdr10brightness", "hadeshdr10highlights",
+-                  "hadeshdr10specks"});
++                  "hadeshdr10specks", "hadeschromaedges", "hadessharpness"});
+     case Route::HDR_AS_SDR:
+-      return one({"hadeshdr10brightness", "hadeshdr10highlights", "hadeshdr10specks"});
++      return one({"hadeshdr10brightness", "hadeshdr10highlights", "hadeshdr10specks",
++                  "hadeschromaedges", "hadessharpness"});
+   }
+   return true;
+ }
+diff --git a/xbmc/settings/HadesProfiles.h b/xbmc/settings/HadesProfiles.h
+index f2e62b02955b430f3ce9089aa2791ffc30275135..a3f2b6cc6c8346d137bf9a93bdceacccbea1e65b 100644
+--- a/xbmc/settings/HadesProfiles.h
++++ b/xbmc/settings/HadesProfiles.h
+@@ -45,7 +45,7 @@ constexpr std::string_view VERSION = "v1";
+ constexpr std::string_view PICTURE_VERSION = "v2";
+ //! At most this many profiles, settings in a profile, bytes of a name and bytes of the text
+ constexpr size_t MAX_PROFILES = 16;
+-constexpr size_t MAX_SETTINGS = 15; // (every one of Settings(), once)
++constexpr size_t MAX_SETTINGS = 19; // (every one of Settings(), once)
+ constexpr size_t MAX_NAME = 40;
+ constexpr size_t MAX_TEXT = 16384;
+ //! Decide(): no profile for the video, chosen for it by hand ("None" in the video settings of the
+@@ -61,9 +61,12 @@ constexpr int NO_PROFILE = -2;
+  * standard Dolby Vision, which the TV maps), with (2.0) where the curve that takes a scene up starts
+  * and how much of its rise it gives; the curves of Low-Latency, of Dolby Vision as HDR10 (also
+  * of HDR10 adapted to the display) and (2.0) of Dolby Vision as SDR; and the three trades of HDR10
+- * adapted to the display, none of them the most faithful. What carries the picture is not of a profile
+- * (the transport of HDR, its depth, the menus and SDR videos in Dolby Vision): it changes how a video
+- * goes out, not how it looks; nor is what SDR videos alone take, as no profile is for an SDR video.
++ * adapted to the display, none of them the most faithful. (3.0) And what a picture is given besides being
++ * drawn as it is, SDR ones too (VideoRenderers/PictureExtras.h): the edges of its colour cleaned, the bands
++ * of 8-bit SDR smoothed, its sharpness (in %, which the video settings keep for each video; the setting is
++ * only here), and how a 4:3 one fills the screen, more stretched at its sides among others. What carries the
++ * picture is not of a profile (the transport of HDR, its depth, the menus and SDR videos in Dolby Vision): it
++ * changes how a video goes out, not how it looks.
+  */
+ inline const std::vector<std::string>& Settings()
+ {
+@@ -75,7 +78,9 @@ inline const std::vector<std::string>& Settings()
+       "videoscreen.hadesdvbrighteramount", "videoscreen.hadesdvllcurve",
+       "videoscreen.hadesdvhdr10curve",     "videoscreen.hadesdvsdrcurve",
+       "videoscreen.hadeshdr10brightness",  "videoscreen.hadeshdr10highlights",
+-      "videoscreen.hadeshdr10specks",
++      "videoscreen.hadeshdr10specks",      "videoscreen.hadeschromaedges",
++      "videoscreen.hadesdeband",           "videoscreen.hadessharpness",
++      "videoplayer.stretch43",
+   };
+   return settings;
+ }
+@@ -99,6 +104,7 @@ enum class Format
+   HDR10, //!< HDR10 without HDR10+ metadata
+   HDR10PLUS, //!< HDR10+
+   HLG, //!< HLG
++  SDR, //!< not HDR
+ };
+ 
+ //! The formats in the order of the editor, with the key of the text
+@@ -120,6 +126,7 @@ inline const std::vector<FormatKey>& Formats()
+       {Format::HDR10, "hdr10", "HDR10"},
+       {Format::HDR10PLUS, "hdr10plus", "HDR10+"},
+       {Format::HLG, "hlg", "HLG"},
++      {Format::SDR, "sdr", "SDR"},
+   };
+   return formats;
+ }
+@@ -135,7 +142,7 @@ inline const FormatKey& KeyOf(Format format)
+ //! What a video is, as a profile's format is matched against it
+ enum class Kind
+ {
+-  SDR, //!< not HDR: no profile is for it
++  SDR, //!< not HDR
+   DV5,
+   DV7,
+   DV8,
+@@ -165,6 +172,8 @@ inline bool FormatMatches(Format format, Kind kind)
+       return kind == Kind::HDR10PLUS;
+     case Format::HLG:
+       return kind == Kind::HLG;
++    case Format::SDR:
++      return kind == Kind::SDR;
+   }
+   return false;
+ }
+@@ -867,6 +876,7 @@ inline std::string ProfileReason(const Decision& d, const Word& word)
+     case Format::HDR10: text += " · HDR10"; break;
+     case Format::HDR10PLUS: text += " · HDR10+"; break;
+     case Format::HLG: text += " · HLG"; break;
++    case Format::SDR: text += " · SDR"; break;
+   }
+   const VideoSpec& v = d.matched;
+   if (v.width || v.height)
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index b5193e705a91c8f8bcd0bf9633cab728e04cd8c4..2000c1f8031022e2ad14a018bd5deeacc2061ed4 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -614,6 +614,8 @@ std::string FormatName(Format format)
+       {Format::ANY_HDR, 60586}, {Format::DV, 60587},    {Format::DV5, 60588},
+       {Format::DV7, 60589},     {Format::DV8, 60636},   {Format::HDR10, 60637},
+       {Format::HDR10PLUS, 60638}, {Format::HLG, 60639}};
++  if (format == Format::SDR)
++    return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66527);
+   for (const auto& [f, id] : names)
+     if (f == format)
+       return Text(id);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 94a6c0ab1f8adfa16137bd3b0322341dd8c38ab4..136fda6ddf7a8b181ad0794029a1a362264fc5e1 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -9554,7 +9554,7 @@ KODI::SETTINGS::PROFILES::COMPARE::Route CWinSystemGbmGLESContext::PictureProfil
+   if (m_playSummary.GetState() != KODI::UTILS::PLAYBACK_SUMMARY::State::READY)
+     return Route::UNKNOWN;
+   if (m_outputHandover.HeldHdr10Tunnel())
+-    return Route::AS_IT_IS;
++    return Route::HDR_TUNNEL;
+   if (m_dvSignalling && !m_dvMenus)
+     return m_outputHandover.HeldLowLatency() ? Route::DV_LOW_LATENCY : Route::DV_STANDARD;
+   // (the bridge that draws into the window ends with its renderer: without it, Kodi draws the pictures)
