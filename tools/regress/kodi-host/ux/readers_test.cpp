@@ -219,6 +219,7 @@ struct Output
   struct Comparison
   {
     bool Open() const { std::abort(); }
+    void StartPublication() { std::abort(); }
     void Interrupt() { std::abort(); }
     void CancelOnTV() { std::abort(); }
     void Check(unsigned int, unsigned int, uint64_t) { std::abort(); }

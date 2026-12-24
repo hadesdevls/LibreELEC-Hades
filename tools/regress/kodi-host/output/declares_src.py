@@ -53,7 +53,7 @@ KEYS = ['hades.tv.hdr', 'hades.tv.dv', 'hades.tv.dvversion', 'hades.tv.vrrmin', 
 # ---- the publication (WinSystemGbmGLESContext.cpp)
 gc = read(G + 'WinSystemGbmGLESContext.cpp')
 pv = body(gc, 'void CWinSystemGbmGLESContext::PublishDVInfo(bool force)')
-home = pv.find('  if (!home)\n  {\n    if (!force)\n      PublishPlayerInfo();\n    return;\n  }\n')
+home = pv.find('  if (!home)\n  {\n    if (m_profileOwner)\n      m_profileOwner->CancelOnTV();\n    if (!force)\n      PublishPlayerInfo();\n    return;\n  }\n')
 call = pv.find('\n  PublishDisplayDeclares();\n')
 first = pv.find('SetProperty(')
 need(home >= 0 and call > home and first > call,
