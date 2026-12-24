@@ -1,0 +1,572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:50 +0000
+Subject: [PATCH] [Hades][DVBridge] Let the curve and the display's colours be
+ set by hand
+
+The mapping takes where the highlights start to be compressed, the
+highlights, the midtones, the shadows and the colour of the highlights,
+and a curve drawn with points: over the automatic one, or in its place.
+Whatever is asked for, the curve always rises and never goes past the
+maximum of the display. And it takes the primaries that the user
+measured, so that no colour goes past what the display can show; a
+gamut that no display can have is refused, saying why. With nothing set
+the mapping is the one of before.
+---
+ tools/dvbridge/CMakeLists.txt     |   2 +-
+ tools/dvbridge/dvbridge_placebo.c |  56 ++++++
+ tools/dvbridge/dvbridge_placebo.h |  24 ++-
+ tools/dvbridge/dvbridge_render.c  |   3 +
+ tools/dvbridge/dvbridge_shape.c   | 279 ++++++++++++++++++++++++++++++
+ tools/dvbridge/dvbridge_shape.h   |  75 ++++++++
+ 6 files changed, 436 insertions(+), 3 deletions(-)
+ create mode 100644 tools/dvbridge/dvbridge_shape.c
+ create mode 100644 tools/dvbridge/dvbridge_shape.h
+
+diff --git a/tools/dvbridge/CMakeLists.txt b/tools/dvbridge/CMakeLists.txt
+index d50d89ae091a61a3eef503c86930638c7a32bf03..ffc6eb4069033757eb12a6f8e9a3e60efed1c5e3 100644
+--- a/tools/dvbridge/CMakeLists.txt
++++ b/tools/dvbridge/CMakeLists.txt
+@@ -22,7 +22,7 @@ add_library(dvbridge_core STATIC dvbridge_core.c dvbridge_placebo.c dvbridge_ren
+                                 dvbridge_upscale.c dvbridge_scene_map.c dvbridge_l5area.c
+                                 dvbridge_lut.c dvbridge_lut_atlas.c dvbridge_gl_part.c
+                                 dvbridge_gl_widen.c dvbridge_gl_deband.c
+-                                dvbridge_fine.c dvbridge_colour.c dvbridge_clf.c
++                                dvbridge_fine.c dvbridge_colour.c dvbridge_clf.c dvbridge_shape.c
+                                 dvbridge_lut_glsl.c)
+ set_target_properties(dvbridge_core PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11)
+ target_include_directories(dvbridge_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 9b00eb703de5cffd84af6e56efc382615333dac5..2555843f23c1e7f20bc246dd9cec68c1fcf45055 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -348,6 +348,50 @@ bool dvbridge_hdr10_custom_xy(const struct dvbridge_hdr10_mapping *m, float xy[8
+     return pl_primaries_valid(&p);
+ }
+ 
++bool dvbridge_hdr10_mapping_set_own(struct dvbridge_hdr10_mapping *m, const float xy[8], const char **why)
++{
++    float own[6];
++    memcpy(own, xy, sizeof(own));
++    if (dvbridge_ll_gamut_of(xy, own, why) == DVBRIDGE_LL_GAMUT_REFUSED)
++        return false;
++    const float triangle[6] = {xy[0], xy[1], xy[2], xy[3], xy[4], xy[5]};
++    if (!(xy[6] > 0.0f && xy[6] < 1.0f && xy[7] > 0.0f && xy[7] < 1.0f) ||
++        outside_triangle(triangle, xy[6], xy[7]) > 0.0f) {
++        *why = "a white that is not inside the triangle of its primaries";
++        return false;
++    }
++    /* (primaries within BT.2020 are as they were given: dvbridge_ll_gamut_of() says so of them alone) */
++    const struct pl_raw_primaries *bt = pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020);
++    const struct pl_raw_primaries d = {.red = {own[0], own[1]}, .green = {own[2], own[3]}, .blue = {own[4], own[5]},
++                                       .white = {0.3127f, 0.3290f}};
++    if (!pl_primaries_valid(&d) || !pl_primaries_compatible(&d, bt)) {
++        *why = "primaries that are not a triangle of red, green and blue with D65 inside it";
++        return false;
++    }
++    if (m->target == DVBRIDGE_HDR10_TARGET_HDR10) {
++        m->gamut = DVBRIDGE_HDR10_GAMUT_CUSTOM;
++        memcpy(m->target_xy, own, sizeof(own));
++        m->target_xy[6] = 0.3127f;
++        m->target_xy[7] = 0.3290f;
++        return true;
++    }
++    const struct pl_raw_primaries *c = pl_raw_primaries_get(dvbridge_sdr_primaries(m));
++    const float container[6] = {c->red.x, c->red.y, c->green.x, c->green.y, c->blue.x, c->blue.y};
++    bool all = true;
++    for (int i = 0; i < 3; ++i)
++        all = all && outside_triangle(own, container[2 * i], container[2 * i + 1]) <= 0.001f;
++    m->sdr_own = !all;
++    if (all)
++        return true;
++    for (int i = 0; i < 3; ++i)
++        if (outside_triangle(container, own[2 * i], own[2 * i + 1]) > 0.0f)
++            nearest_on_edges(container, own[2 * i], own[2 * i + 1], &own[2 * i], &own[2 * i + 1]);
++    memcpy(m->sdr_xy, own, sizeof(own));
++    m->sdr_xy[6] = 0.3127f;
++    m->sdr_xy[7] = 0.3290f;
++    return true;
++}
++
+ bool dvbridge_hdr10_mapping_valid(const struct dvbridge_hdr10_mapping *m)
+ {
+     if (!m)
+@@ -390,6 +434,15 @@ bool dvbridge_hdr10_mapping_valid(const struct dvbridge_hdr10_mapping *m)
+     if (m->brightness < DVBRIDGE_HDR10_BRIGHTNESS_MASTERED || m->brightness > DVBRIDGE_HDR10_BRIGHTNESS_STOP ||
+         !(m->highlight_detail >= 0.0f && m->highlight_detail <= DVBRIDGE_HDR10_DETAIL_MAX))
+         return false;
++    /* Hades: a curve by hand that rises; and the display's own primaries, of an SDR target, a triangle */
++    if (!dvbridge_shape_valid(&m->shape))
++        return false;
++    if (m->sdr_own) {
++        const struct pl_raw_primaries own = {.red = {m->sdr_xy[0], m->sdr_xy[1]}, .green = {m->sdr_xy[2], m->sdr_xy[3]},
++                                             .blue = {m->sdr_xy[4], m->sdr_xy[5]}, .white = {m->sdr_xy[6], m->sdr_xy[7]}};
++        if (m->target != DVBRIDGE_HDR10_TARGET_SDR || !pl_primaries_valid(&own))
++            return false;
++    }
+     if (m->source_known) {
+         for (int i = 0; i < 8; ++i)
+             if (!(m->source_xy[i] > 0.0f && m->source_xy[i] < 1.0f))
+@@ -1219,6 +1272,9 @@ void dvbridge_display_mapping(const struct dvbridge_hdr10_mapping *m, const int
+     else
+         dvbridge_hdr10_gamut_xy(m->gamut, xy);
+     const bool sdr = m->target == DVBRIDGE_HDR10_TARGET_SDR;
++    /* Hades: what the display shows of the container of an SDR signal, where the user measured it */
++    if (sdr && m->sdr_own)
++        memcpy(xy, m->sdr_xy, sizeof(xy));
+     *target = (struct pl_color_space){
+         .primaries = sdr ? dvbridge_sdr_primaries(m) : PL_COLOR_PRIM_BT_2020,
+         .transfer = sdr ? dvbridge_sdr_transfer(m) : PL_COLOR_TRC_PQ,
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index 5c920f5e99ab0a4b0f2ae72308725dfca0ac5863..0655cf88866cb2068eb928b340a2c63757580f4c 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -12,9 +12,11 @@
+ #define DVBRIDGE_PLACEBO_H
+ #include <stdbool.h>
+ #include <stddef.h>
++#include <string.h>
+ #include <libplacebo/colorspace.h>
+ #include <libplacebo/shaders/colorspace.h>
+ #include "dvbridge_core.h"
++#include "dvbridge_shape.h"
+ #include "dvbridge_trims.h"
+ #include "dvbridge_gl_pack.h" /* (Hades: dvbridge_brighter_start_step(); no GL in it) */
+ 
+@@ -252,6 +254,14 @@ struct dvbridge_hdr10_mapping {
+      * of the highlights that the curve compresses, 0 to DVBRIDGE_HDR10_DETAIL_MAX. 0 where nothing sets it: none,
+      * as before, bit for bit. */
+     float highlight_detail;
++    /* Hades: the curve of the mapping touched up by hand (dvbridge_shape.h). All zero where nothing sets it: as
++     * before, bit for bit. */
++    struct dvbridge_shape shape;
++    /* Hades: the primaries that the user measured of the display (CIE 1931 xy of red, green, blue and white), of an SDR
++     * target: what the display shows of its container. Of an HDR10 target they are DVBRIDGE_HDR10_GAMUT_CUSTOM and
++     * target_xy. false where nothing sets it: the display shows all of the container, as before, bit for bit. */
++    bool sdr_own;
++    float sdr_xy[8];
+ };
+ /* Hades: dvbridge_hdr10_mapping::expand */
+ enum {
+@@ -299,7 +309,8 @@ static inline bool dvbridge_hdr10_mapping_same(const struct dvbridge_hdr10_mappi
+         a->target != b->target || a->source_known != b->source_known || a->black != b->black ||
+         a->gamma22 != b->gamma22 || a->gamma != b->gamma || a->trims != b->trims ||
+         a->trims_off != b->trims_off || a->expand != b->expand || a->brightness != b->brightness ||
+-        a->highlight_detail != b->highlight_detail)
++        a->highlight_detail != b->highlight_detail || a->sdr_own != b->sdr_own ||
++        memcmp(&a->shape, &b->shape, sizeof(a->shape)))
+         return false;
+     /* (the shape of brighter than mastered, by its steps, where it is on) */
+     if ((a->expand == DVBRIDGE_EXPAND_HIGHLIGHTS || a->expand == DVBRIDGE_EXPAND_MIDTONES) &&
+@@ -308,7 +319,8 @@ static inline bool dvbridge_hdr10_mapping_same(const struct dvbridge_hdr10_mappi
+         return false;
+     for (int i = 0; i < 8; ++i)
+         if ((a->source_known && a->source_xy[i] != b->source_xy[i]) ||
+-            (a->gamut == DVBRIDGE_HDR10_GAMUT_CUSTOM && a->target_xy[i] != b->target_xy[i]))
++            (a->gamut == DVBRIDGE_HDR10_GAMUT_CUSTOM && a->target_xy[i] != b->target_xy[i]) ||
++            (a->sdr_own && a->sdr_xy[i] != b->sdr_xy[i]))
+             return false;
+     return true;
+ }
+@@ -446,6 +458,14 @@ enum dvbridge_ll_gamut {
+  * the least) */
+ #define DVBRIDGE_LL_MIN_AREA 0.40f
+ enum dvbridge_ll_gamut dvbridge_ll_gamut_of(const float given[6], float out[6], const char **why);
++/* Hades: the primaries that the user measured of the display (red, green, blue and white, CIE 1931 xy) taken into the
++ * mapping: no colour that it maps goes outside of them. Of an HDR10 target they are its gamut, as the primaries of a
++ * Dolby VSVDB are (dvbridge_ll_gamut_of()); of an SDR one, the part of its container that the display shows (nothing
++ * changes for a display that shows all of it). The white is only asked to be one, inside the triangle: the picture's stays
++ * D65, which the fine adjustment (dvbridge_fine.h) is for. false: they are no gamut that a display can have, the
++ * mapping is as it was, and *why says why (a fixed text) */
++#define DVBRIDGE_OWN_COLOURS 1
++bool dvbridge_hdr10_mapping_set_own(struct dvbridge_hdr10_mapping *m, const float xy[8], const char **why);
+ /* Hades: how far the point is outside the spectral locus of the CIE 1931 standard observer (0 inside) */
+ float dvbridge_xy_outside_locus(float x, float y);
+ /* Hades: the primaries xy (red, green, blue) that are outside BT.2020, each taken onto the nearest point of BT.2020's
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index ff609c0e6b38af18dabe92add6749db87476d090..f0c122342af8cb6ca545a9a6d0a9e230e3a1233c 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -2580,6 +2580,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+         r->ll_curve_held = curve && r->ll_curve_failed;
+         if (r->ll_curve_tried)
+             map_hdr10plus(r, &r->ll_mapping, &image.color, &ll_color, &r->ll_hdr10plus, true);
++        dvbridge_shape_apply(&r->ll_mapping.shape, &image.color, &target.color, &ll_color);
+         params.color_map_params = &ll_color;
+         mask.low_latency = true;
+         mask.peak = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, r->ll_mapping.peak);
+@@ -4362,6 +4363,8 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         /* Hades: ... and with the trades of its mapping that the user asked for (map_trades()) */
+         if (plain && !plain->hlg)
+             map_trades(&r->hdr10_mapping, plain, &image.color, &mapping);
++        /* Hades: ... and the curve that all of that makes touched up by hand (dvbridge_shape.h) */
++        dvbridge_shape_apply(&r->hdr10_mapping.shape, &image.color, &target.color, &mapping);
+         params.color_map_params = &mapping;
+         if (!plain)
+             trim_prepare(r, &r->hdr10_mapping, metadata, bytes, &trim);
+diff --git a/tools/dvbridge/dvbridge_shape.c b/tools/dvbridge/dvbridge_shape.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..98232fd964cfb1aabc02686ad052e35a78f79ef6
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_shape.c
+@@ -0,0 +1,279 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#include "dvbridge_shape.h"
++
++#include "dvbridge_colorimetry.h"
++
++#include <libplacebo/colorspace.h>
++#include <libplacebo/shaders/colorspace.h>
++#include <libplacebo/tone_mapping.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <string.h>
++
++/* how much of each bump there is at the ends of its value: the slope of the sum stays at 0.3 or more */
++#define SHADOWS_MOST 0.5
++#define MIDTONES_MOST 0.8
++#define SHOULDER_MOST 0.55
++/* where the curve starts to compress at the ends of start, as a share of the display's peak */
++#define START_EARLY 0.25
++#define START_LATE 0.92
++/* ... and that of what a curve of the user's own takes past where it may go: a fixed one on a display dimmer than its own,
++ * and one over the automatic past the brightest of the scene */
++#define POINTS_KNEE 0.75
++
++static bool one(float v)
++{
++    return v >= -1.0f && v <= 1.0f;
++}
++
++bool dvbridge_shape_neutral(const struct dvbridge_shape *s)
++{
++    return !s || (s->start == 0.0f && s->shoulder == 0.0f && s->midtones == 0.0f && s->shadows == 0.0f &&
++                  s->colour == 0.0f && s->curve == DVBRIDGE_SHAPE_NO_CURVE);
++}
++
++bool dvbridge_shape_valid(const struct dvbridge_shape *s)
++{
++    if (!one(s->start) || !one(s->shoulder) || !one(s->midtones) || !one(s->shadows) || !one(s->colour))
++        return false;
++    if (s->curve == DVBRIDGE_SHAPE_NO_CURVE)
++        return true;
++    if ((s->curve != DVBRIDGE_SHAPE_OVER && s->curve != DVBRIDGE_SHAPE_FIXED) || s->points < 1 ||
++        s->points > DVBRIDGE_SHAPE_POINTS || (s->curve == DVBRIDGE_SHAPE_FIXED && !(s->made_for >= 10.0f && s->made_for <= 10000.0f)))
++        return false;
++    for (int i = 0; i < s->points; ++i) {
++        const float *p = s->point[i];
++        if (!(p[0] > 0.0f && p[0] <= 10000.0f && p[1] >= 0.0f && p[1] <= 10000.0f))
++            return false;
++        if (i > 0 && (!(p[0] > s->point[i - 1][0]) || p[1] < s->point[i - 1][1]))
++            return false;
++    }
++    return true;
++}
++
++/* The curve of the points, in PQ: from (0, 0) to (1, end), a cubic between each two whose slopes are the weighted
++ * harmonic mean of those at its sides (Fritsch and Butland): it never turns back, nor passes a point */
++static double through_points(const struct dvbridge_shape *s, double x)
++{
++    enum { MOST = DVBRIDGE_SHAPE_POINTS + 2 };
++    double px[MOST] = {0.0}, py[MOST] = {0.0}, wide[MOST], rise[MOST], slope[MOST];
++    int n = 1;
++    for (int i = 0; i < s->points; ++i, ++n) {
++        px[n] = dvbridge_pq_of((double)s->point[i][0]);
++        py[n] = s->point[i][1] > 0.0f ? dvbridge_pq_of((double)s->point[i][1]) : 0.0;
++    }
++    if (px[n - 1] < 1.0) {
++        const double end = s->curve == DVBRIDGE_SHAPE_FIXED ? dvbridge_pq_of((double)s->made_for) : 1.0;
++        px[n] = 1.0;
++        py[n] = fmax(end, py[n - 1]);
++        ++n;
++    }
++    if (x <= 0.0)
++        return py[0];
++    if (x >= 1.0)
++        return py[n - 1];
++    int at = 0;
++    for (int i = 0; i + 1 < n; ++i) {
++        wide[i] = px[i + 1] - px[i];
++        rise[i] = (py[i + 1] - py[i]) / wide[i];
++        if (x >= px[i])
++            at = i;
++    }
++    slope[0] = rise[0];
++    slope[n - 1] = rise[n - 2];
++    for (int i = 1; i + 1 < n; ++i) {
++        const double w1 = 2.0 * wide[i] + wide[i - 1], w2 = wide[i] + 2.0 * wide[i - 1];
++        slope[i] = rise[i - 1] > 0.0 && rise[i] > 0.0 ? (w1 + w2) / (w1 / rise[i - 1] + w2 / rise[i]) : 0.0;
++    }
++    const double w = wide[at], t = (x - px[at]) / w, u = 1.0 - t;
++    return py[at] * (1.0 + 2.0 * t) * u * u + slope[at] * w * t * u * u + py[at + 1] * t * t * (3.0 - 2.0 * t) -
++           slope[at + 1] * w * t * t * u;
++}
++
++/* x as it is up to the knee, and from it to most a hyperbola that leaves it with its slope and ends at peak */
++static double rolled_off(double x, double knee, double most, double peak)
++{
++    if (x <= knee || most <= peak)
++        return fmin(x, peak);
++    const double t = fmin((x - knee) / (most - knee), 1.0), c = (most - knee) / (peak - knee) - 1.0;
++    return knee + (peak - knee) * (1.0 + c) * t / (1.0 + c * t);
++}
++
++double dvbridge_shape_before(const struct dvbridge_shape *s, double x, double most)
++{
++    return s->curve == DVBRIDGE_SHAPE_OVER ? rolled_off(through_points(s, x), POINTS_KNEE * most, through_points(s, most), most)
++                                           : x;
++}
++
++/* the black of the display, added as BT.2390 does: all of it at black, and none at the peak */
++static double lifted(double y, double black, double peak)
++{
++    const double v = 1.0 - y / peak;
++    return y + black * v * v * v * v;
++}
++
++double dvbridge_shape_at(const struct dvbridge_shape *s, double x, double base, double most, double black, double peak)
++{
++    double y = fmin(fmax(base, black), peak);
++    if (s->curve == DVBRIDGE_SHAPE_FIXED) {
++        const double drawn = dvbridge_pq_of((double)s->made_for);
++        y = lifted(rolled_off(fmin(through_points(s, x), fmax(drawn, peak)), POINTS_KNEE * peak, drawn, peak), black, peak);
++    } else if (s->start != 0.0f && most > peak) {
++        const double knee = (s->start < 0.0f ? START_EARLY : START_LATE) * peak, k = fabs((double)s->start);
++        y += k * (lifted(rolled_off(dvbridge_shape_before(s, x, most), knee, most, peak), black, peak) - y);
++    }
++    const double u = (y - black) / (peak - black), v = 1.0 - u;
++    const double bumps = SHADOWS_MOST * (double)s->shadows * u * v * v * v * v +
++                         MIDTONES_MOST * (double)s->midtones * u * u * v * v +
++                         SHOULDER_MOST * (double)s->shoulder * u * u * u * u * v;
++    return fmin(fmax(y + (peak - black) * bumps, black), peak);
++}
++
++/* The functions that libplacebo is given. It makes the table of a curve again only where its function or its parameters
++ * change (pl_tone_map_params_equal(), which compares functions by their address), so each shape over each curve has a function of its
++ * own, of which the last KEPT are kept: a renderer holds the one that it drew with last. */
++enum { KEPT = 256 };
++static struct shaped {
++    struct pl_tone_map_function function; /* (the first: shaped_run() finds the rest by it) */
++    const struct pl_tone_map_function *under;
++    bool whole; /* the display shows the scene whole: libplacebo gives the picture as it is, but for its black */
++    struct dvbridge_shape shape;
++} kept[KEPT];
++static unsigned kept_next;
++static pthread_mutex_t kept_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void shaped_run(float *lut, const struct pl_tone_map_params *params, bool inverse)
++{
++    struct shaped e;
++    pthread_mutex_lock(&kept_lock);
++    e = *(const struct shaped *)params->function;
++    pthread_mutex_unlock(&kept_lock);
++    const enum pl_hdr_scaling sc = e.function.scaling;
++    struct pl_tone_map_params under = *params;
++    under.function = e.under;
++    const double most = (double)pl_hdr_rescale(sc, PL_HDR_PQ, params->input_max);
++    const double black = (double)pl_hdr_rescale(sc, PL_HDR_PQ, params->output_min);
++    const double peak = (double)pl_hdr_rescale(sc, PL_HDR_PQ, params->output_max);
++    /* (as pl_tone_map_params_noop() says: a scene that the display shows whole has a curve only for its black) */
++    if (e.whole)
++        under.input_max = params->output_max;
++    const bool as_it_is = e.whole && fabsf(pl_hdr_rescale(sc, PL_HDR_NITS, params->input_min) -
++                                           pl_hdr_rescale(sc, PL_HDR_NITS, params->output_min)) < 1e-4f;
++    enum { PART = 64 };
++    for (size_t at = 0; at < params->lut_size; at += under.lut_size) {
++        float in[PART], *out = lut + at;
++        under.lut_size = params->lut_size - at < PART ? params->lut_size - at : PART;
++        for (size_t i = 0; i < under.lut_size; ++i) {
++            in[i] = pl_hdr_rescale(sc, PL_HDR_PQ, out[i]);
++            if (e.shape.curve == DVBRIDGE_SHAPE_OVER)
++                out[i] = pl_hdr_rescale(PL_HDR_PQ, sc, (float)dvbridge_shape_before(&e.shape, (double)in[i], most));
++        }
++        if (!as_it_is)
++            (inverse ? e.under->map_inverse : e.under->map)(out, &under);
++        for (size_t i = 0; i < under.lut_size; ++i)
++            out[i] = pl_hdr_rescale(PL_HDR_PQ, sc,
++                                    (float)dvbridge_shape_at(&e.shape, (double)in[i],
++                                                             (double)pl_hdr_rescale(sc, PL_HDR_PQ, out[i]),
++                                                             e.whole || inverse ? peak : most, black, peak));
++    }
++}
++
++static void shaped_map(float *lut, const struct pl_tone_map_params *params)
++{
++    shaped_run(lut, params, false);
++}
++
++static void shaped_inverse(float *lut, const struct pl_tone_map_params *params)
++{
++    shaped_run(lut, params, true);
++}
++
++static const struct pl_tone_map_function *shaped_of(const struct pl_tone_map_function *under, bool whole,
++                                                    const struct dvbridge_shape *shape)
++{
++    const struct shaped *found = NULL;
++    pthread_mutex_lock(&kept_lock);
++    for (int i = 0; i < KEPT && !found; ++i)
++        if (kept[i].under == under && kept[i].whole == whole && !memcmp(&kept[i].shape, shape, sizeof(*shape)))
++            found = &kept[i];
++    if (!found) {
++        struct shaped *e = &kept[kept_next++ % KEPT];
++        *e = (struct shaped){.function = {.name = "hades-by-hand",
++                                          .description = "The curve by hand (LibreELEC Hades)",
++                                          .scaling = under->scaling,
++                                          .map = shaped_map,
++                                          .map_inverse = under->map_inverse ? shaped_inverse : NULL},
++                             .under = under,
++                             .whole = whole,
++                             .shape = *shape};
++        found = e;
++    }
++    pthread_mutex_unlock(&kept_lock);
++    return &found->function;
++}
++
++/* cd/m2 apart enough for libplacebo to make a curve between two peaks: it takes 0.01 cd/m2 and 1e-6 of PQ as nothing, and
++ * its floats are out by up to 3e-5 of the light */
++static float past_of(float nits)
++{
++    return nits + 0.02f + 2e-4f * nits;
++}
++
++void dvbridge_shape_apply(const struct dvbridge_shape *shape, struct pl_color_space *source,
++                          struct pl_color_space *target, struct pl_color_map_params *params)
++{
++    if (dvbridge_shape_neutral(shape) || !dvbridge_shape_valid(shape))
++        return;
++    /* (from what the mapping has, 0.3, down to none, and up to five times that) */
++    if (shape->colour > 0.0f)
++        params->film_strength *= 1.0f - shape->colour;
++    else if (shape->colour < 0.0f)
++        params->film_strength *= 1.0f - 4.0f * shape->colour;
++    struct dvbridge_shape s = *shape;
++    s.colour = 0.0f;
++    if (dvbridge_shape_neutral(&s))
++        return;
++    const struct pl_tone_map_function *under = params->tone_mapping_function;
++    if (under->scaling != PL_HDR_PQ && under->scaling != PL_HDR_NITS)
++        return;
++    /* The scene's brightest, as libplacebo takes it. A scene that the display shows whole goes out as it is, without a
++     * curve, and libplacebo makes none for it: the shape is then drawn over the whole range of the display, over a
++     * source said to be just past it. A picture that is raised (target_gain) always has one: libplacebo maps it into
++     * the peak of the display, or its own where that is less, divided by the gain. */
++    float brightest = 0.0f;
++    pl_color_space_nominal_luma_ex(pl_nominal_luma_params(.color = source, .metadata = params->metadata,
++                                                           .scaling = PL_HDR_PQ, .out_max = &brightest));
++    const float *most = source->hdr.scene_max;
++    if (!params->inverse_tone_mapping)
++        for (int i = 0; i < 3; ++i)
++            brightest = fmaxf(brightest, pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, most[i]));
++    /* (HLG on an HDR display has no curve: libplacebo makes the picture for the peak of the display, BT.2100) */
++    if (source->transfer == PL_COLOR_TRC_HLG && target->transfer == PL_COLOR_TRC_PQ)
++        brightest = 0.0f;
++    if (s.curve == DVBRIDGE_SHAPE_FIXED) {
++        /* (what the display shows of all that a film may have, whatever the scene) */
++        params->inverse_tone_mapping = false;
++        params->dynamic_target = false;
++        params->target_gain = 1.0f;
++    }
++    const float past = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, past_of(target->hdr.max_luma));
++    const bool whole = s.curve == DVBRIDGE_SHAPE_FIXED ||
++                       (!params->inverse_tone_mapping && !(params->target_gain > 1.0f) && brightest < past);
++    if (whole) {
++        /* (nothing is past 10000 cd/m2: a display said to reach them ends just under) */
++        if (past > 1.0f)
++            target->hdr.max_luma = 9997.0f;
++        source->hdr.max_pq_y = s.curve == DVBRIDGE_SHAPE_FIXED ? 1.0f : fminf(past, 1.0f);
++        source->hdr.avg_pq_y = params->tone_constants.knee_default * source->hdr.max_pq_y;
++        params->metadata = PL_HDR_METADATA_CIE_Y;
++    }
++    params->tone_mapping_function = shaped_of(under, whole, &s);
++    /* (four times libplacebo's table: the bumps bend more than its own curves near the black) */
++    params->lut_size = 1024;
++}
+diff --git a/tools/dvbridge/dvbridge_shape.h b/tools/dvbridge/dvbridge_shape.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f7a7fc80c82a7c60a41b4c39902992a62e95866
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_shape.h
+@@ -0,0 +1,75 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_SHAPE_H
++#define DVBRIDGE_SHAPE_H
++
++/*
++ * Hades: the tone curve of a mapping to a display, touched up by hand. The curve that the mapping makes for each scene
++ * stays (BT.2390, the spline, ST 2094-10, that of HDR10+, brighter than mastered...), and what is asked for goes over
++ * it, in PQ:
++ *
++ *   start:     where it starts to compress. Under zero, earlier, which leaves more room for the highlights; over zero,
++ *              later, which keeps more of the picture as it was mastered. Only for a scene that the display cannot show
++ *              whole. At the ends the curve is that of a knee at a quarter or at 92 % of the display's peak (in PQ).
++ *   shoulder, midtones, shadows: with u a value of the curve as a share of what is between the display's black and
++ *              its peak, three bumps added to it: u^4 (1 - u), u^2 (1 - u)^2 and u (1 - u)^4. None moves the black or
++ *              the peak, and together, at the ends of all three, the curve still rises by 0.3 of what it did or more,
++ *              everywhere.
++ *   colour:    how much of their colour the highlights that the curve compresses keep: under zero they go to white
++ *              earlier, over zero they keep their own colour. It is the film response of libplacebo's mapping.
++ *   points:    a curve of the user's own, of up to DVBRIDGE_SHAPE_POINTS points "light of the film: light of the display"
++ *              in cd/m2, joined by a cubic that never turns back.
++ *              DVBRIDGE_SHAPE_OVER: what the film has at the first is mapped as if it had the second, by the curve of
++ *              the mapping: 100:120 gives what the film has at 100 the light that the mapping gives to 120. What would
++ *              pass the brightest of the scene rolls off to it.
++ *              DVBRIDGE_SHAPE_FIXED: the display shows the second, whatever the scene: the automatic curve is out, and
++ *              so is start. A display dimmer than the one that it was drawn for rolls its end off to its own peak, and
++ *              the black of a display that has one is added as BT.2390 does.
++ *
++ * The curve always rises, and never passes the display's peak. With all of it in the centre, nothing is changed: the
++ * mapping's own function is used, not a copy of it (dvbridge_shape_apply()).
++ */
++
++#include <stdbool.h>
++
++struct pl_color_space;
++struct pl_color_map_params;
++
++#define DVBRIDGE_SHAPE_POINTS 16
++enum {
++    DVBRIDGE_SHAPE_NO_CURVE = 0,
++    DVBRIDGE_SHAPE_OVER = 1,
++    DVBRIDGE_SHAPE_FIXED = 2,
++};
++
++/* (all zero: the centre) */
++struct dvbridge_shape {
++    float start, shoulder, midtones, shadows, colour; /* -1 to 1 */
++    int curve;                                        /* DVBRIDGE_SHAPE_* */
++    int points;
++    float made_for;                                   /* the peak of the display that a fixed curve was drawn for */
++    float point[DVBRIDGE_SHAPE_POINTS][2];
++};
++
++bool dvbridge_shape_neutral(const struct dvbridge_shape *shape);
++/* within its limits, and its points a curve that rises (the first of each strictly) */
++bool dvbridge_shape_valid(const struct dvbridge_shape *shape);
++
++/* The mapping (made already: the source, the target and the parameters that libplacebo is to be given) with the shape
++ * over its curve. A neutral shape leaves all of it as it is. */
++void dvbridge_shape_apply(const struct dvbridge_shape *shape, struct pl_color_space *source,
++                          struct pl_color_space *target, struct pl_color_map_params *params);
++
++/* What a value in PQ comes out as, in double precision: base is what the curve of the mapping gives for it (or for
++ * dvbridge_shape_before() of it, where there are points over it), most the brightest of the scene, and black and peak
++ * the display's, all in PQ */
++double dvbridge_shape_before(const struct dvbridge_shape *shape, double x, double most);
++double dvbridge_shape_at(const struct dvbridge_shape *shape, double x, double base, double most, double black,
++                         double peak);
++
++#endif
