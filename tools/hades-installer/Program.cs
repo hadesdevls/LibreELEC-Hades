@@ -77,6 +77,8 @@ namespace Hades.Installer
             }
             if (args.Length == 4 && test == "--simulate-update-secureboot") return SelfTest.SimulateUpdateSecureBoot(args[1], args[2], args[3]);
             if (args.Length >= 2 && test == "--make-test-image") return SelfTest.MakeTestImage(args[1]);
+            // (the changes that each way of installing and updating makes to an image, to compare two builds of this program: only reads it)
+            if (args.Length >= 3 && test == "--same-plan") return SelfTest.SamePlan(args[1], args[2]);
 #else
             // In the program that is published, the words of the tests say where the tests are, and nothing is done.
             if (Array.IndexOf(TestWords, test) >= 0)
@@ -127,7 +129,7 @@ namespace Hades.Installer
         // The words of the tests, which only LibreELEC-Hades-Installer-tests.exe takes
         static readonly string[] TestWords = { "--selftest", "--autoprueba", "--capture", "--captura", "--capture-restart",
                                                "--vhd-test", "--prueba-vhd", "--vhd-swap-test", "--simulate-update", "--simular-actualizar",
-                                               "--simulate-secureboot", "--simulate-update-secureboot", "--make-test-image" };
+                                               "--simulate-secureboot", "--simulate-update-secureboot", "--make-test-image", "--same-plan" };
 #endif
     }
 }

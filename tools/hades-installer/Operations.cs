@@ -70,6 +70,8 @@ namespace Hades.Installer
 #if HADES_TESTS
         // Tests only (VhdTest): called at the named steps of the work on a disk, where a test changes what the PC has
         public static Action<string> Step;
+        // Tests only (SelfTest.SameAsBefore): what the window asks for is given to it, in words, and nothing is done
+        public static Action<string> Asked;
 #endif
 
         internal static void At(string step)
@@ -114,6 +116,14 @@ namespace Hades.Installer
         // the switch of its diagnostics turned on, and their kernel line (Engine.DiagnosticsKernelLine).
         public static WriteResult InstallWhole(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure = null)
         {
+#if HADES_TESTS
+            if (Asked != null)
+            {
+                Asked("whole " + place + " disk " + disk.Number + " <- " + System.IO.Path.GetFileName(plan.Path) + ", diagnostics " + diagnostics + ", secure " +
+                      (secure != null));
+                return new WriteResult();
+            }
+#endif
             try
             {
                 return InstallWholeCore(disk, plan, place, diagnostics, report, secure != null && secure.Enabled ? secure : null);
@@ -265,6 +275,14 @@ namespace Hades.Installer
         public static void InstallBeside(DiskInfo disk, PartitionInfo volume, long storageSize, ImagePlan plan, bool diagnostics,
                                          Report report, SbJob secure = null)
         {
+#if HADES_TESTS
+            if (Asked != null)
+            {
+                Asked("beside disk " + disk.Number + " volume " + volume.Letter + " storage " + storageSize + " <- " + System.IO.Path.GetFileName(plan.Path) +
+                      ", diagnostics " + diagnostics + ", secure " + (secure != null));
+                return;
+            }
+#endif
             try
             {
                 InstallBesideCore(disk, volume, storageSize, plan, diagnostics, report, secure != null && secure.Enabled ? secure : null);
@@ -429,6 +447,14 @@ namespace Hades.Installer
         public static DiagKeep Update(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, bool take = false,
                                       SbJob secure = null, Twin twin = null)
         {
+#if HADES_TESTS
+            if (Asked != null)
+            {
+                Asked("update " + place + " disk " + disk.Number + " <- " + System.IO.Path.GetFileName(plan.Path) + ", diagnostics " + diagnostics + ", take " + take +
+                      ", secure " + (secure != null) + ", twin " + (twin != null));
+                return null;
+            }
+#endif
             try
             {
                 return UpdateCore(disk, plan, place, diagnostics, report, take, secure != null && secure.Enabled ? secure : null, twin);

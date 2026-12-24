@@ -397,11 +397,12 @@ namespace Hades.Installer
             try
             {
                 // (the mutation tests of Secure Boot run only its part: HADES_SELFTEST_ONLY=secureboot; those of the disks and of
-                // the image that is held, and those of what vouches for an image: disks, channel)
+                // the image that is held, and those of what vouches for an image: disks, channel; those of what is written: same)
                 string only = Environment.GetEnvironmentVariable("HADES_SELFTEST_ONLY");
-                if (only == "secureboot" || only == "disks" || only == "channel")
+                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same")
                 {
                     if (only == "secureboot") SecureBootParts(directory, realImage);
+                    if (only == "same") SameAsBefore(directory);
                     if (only == "disks")
                     {
                         Classification(null);
@@ -417,6 +418,7 @@ namespace Hades.Installer
                     output.Close();
                     return failures;
                 }
+                SameAsBefore(directory);
                 Languages();
                 FitRule(directory);
                 long[] hideAt;

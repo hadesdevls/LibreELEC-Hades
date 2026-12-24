@@ -18,7 +18,7 @@ namespace Hades.Installer
         readonly PillButton ok = new PillButton(), cancel = new PillButton();
         readonly Label what = new Label();
         readonly Panel top = new Panel();
-        readonly string banner;
+        readonly string banner, word;
         readonly bool danger;
 
         // word: what has to be typed before the button of the action can be pressed. null: nothing is typed
@@ -28,6 +28,7 @@ namespace Hades.Installer
         {
             bool typed = word != null;
             this.banner = banner;
+            this.word = word;
             this.danger = danger;
             Text = L.T("Confirm");
             Font = Ui.F(13f);
@@ -133,6 +134,15 @@ namespace Hades.Installer
         public bool EnterActs { get { return AcceptButton == ok && ActiveControl != cancel; } }
         public bool EnterCancels { get { return AcceptButton == cancel && ActiveControl == cancel; } }
         public string Said { get { return what.Text; } }
+#if HADES_TESTS
+        // ... and the answer of a person who wants it: the word is typed and the button pressed. What was typed.
+        public string AnswerYes()
+        {
+            if (word != null) box.Text = word;
+            ok.PerformClick();
+            return word ?? "(nothing)";
+        }
+#endif
     }
 
     sealed class VolumeChoice
@@ -2385,6 +2395,10 @@ namespace Hades.Installer
         public Rectangle CloseBounds { get { return close.Bounds; } }
         public bool ListShows { get { return listFrame.Visible && list.Items.Count > 0; } }
         public bool GoReady { get { return go.Enabled; } }
+#if HADES_TESTS
+        public void PressGo() { go.PerformClick(); }
+        public void PressUpdate() { update.PerformClick(); }
+#endif
         // the box of the diagnostics: what it shows, whether it can be set, and a click of the user on it
         public bool DiagnosticsTicked { get { return diagnostics.Checked; } }
         public bool DiagnosticsCanBeSet { get { return diagnostics.Enabled; } }
