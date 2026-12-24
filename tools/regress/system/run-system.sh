@@ -32,8 +32,9 @@
 #              exactly the 13 checks of what is new, and each mutant of the tree's exactly its own
 #   diagfilter the filter of the diagnostics and pastekodi (diag_filter_test.sh): a password on the kernel's command
 #              line in the files that are not logs, the shares of drives that Samba renamed, a DisplayID block cut
-#              short or longer than its section, and what pastekodi uploads; those of REGRESS_SYSTEM_BEFORE must fail
-#              exactly those 9 checks
+#              short or longer than its section, what pastekodi uploads, and the names that nothing in their form
+#              tells (a computer, a user, a share, a title); those of REGRESS_SYSTEM_BEFORE must fail exactly those 11
+#              checks, and three mutants of the filter exactly theirs
 #   savedstarts the folders of the starts that the diagnostics saved, as the report of the settings and the copy to a
 #              USB drive read them (saved_starts_test.sh): the filter of this version is set in folder.sh only, a start
 #              saved with it is in the report and is something to copy, one of an earlier filter is left out; and four
@@ -382,8 +383,27 @@ stage_diagfilter() {
   before "$P" $SD $PK || { rg_item diagfilter.before FAILED "no hades-diag or pastekodi at $BEFORE"; return 1; }
   L=$RG_W/logs/diagfilter.before.log
   rg_log "$L" bash "$HERE/diag_filter_test.sh" "$SYS" "$P/$SD" "$P/$PK"
-  v=$(rg_fails "$L" 9 '^  FAIL ' '^  FAIL (1a|1b|2a|2b|3b|3c|4a|4b|4d) ')
+  v=$(rg_fails "$L" 11 '^  FAIL ' '^  FAIL (1a|1b|2a|2b|3b|3c|4a|4b|4d|5a|5b) ')
   rg_item diagfilter.before "$(rg_say "$v")" "$(rg_rest "$v") (the filter and pastekodi of $BEFORE)"
+  # the filter without its look for the names of 5, and with one that takes a title for what it is not
+  while IFS='|' read -r m old new n ids; do
+    rm -rf -- "${P:?}"; cp -r "$T" "$P"
+    python3 -I - "$P/$SD/redact-ids.awk" "$old" "$new" <<'PY' || { rg_item "diagfilter.$m" FAILED "its line is not in the filter"; continue; }
+import sys
+p, old, new = sys.argv[1:]
+s = open(p, encoding='utf-8').read()
+if s.count(old) != 1: sys.exit(1)
+open(p, 'w', encoding='utf-8').write(s.replace(old, new))
+PY
+    L=$RG_W/logs/diagfilter.$m.log
+    rg_log "$L" bash "$HERE/diag_filter_test.sh" "$SYS" "$P/$SD" "$P/$PK"
+    v=$(rg_fails "$L" "$n" '^  FAIL ' "^  FAIL ($ids) ")
+    rg_item "diagfilter.$m" "$(rg_say "$v")" "$(rg_rest "$v")"
+  done <<'MUT'
+nonames|	if (some) s = named(s)|	;|2|5a|5b
+emptytitle|		if (v == "" || ismarker(v)) continue|		if (ismarker(v)) continue|1|5c
+twice|		if (v ~ /^ *$/ || ismarker(v) || tolower(v) == "localhost") continue|		if (v ~ /^ *$/) continue|1|5d
+MUT
   rg_rm "$RG_W/diagfilter"
 }
 

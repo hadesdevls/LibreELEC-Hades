@@ -20,6 +20,10 @@
 #   4  pastekodi: what it uploads has been through the filter (no password, no name of a drive); "-u" uploads it as it
 #      is and "-c" prints it as it is (what Submit Log reads and filters itself); without the filter nothing is uploaded
 #      and the exit status is not 0
+#   5  the names that nothing in their form tells, in the lines that Kodi, sshd, the kernel, systemd, iwd and add-ons
+#      write: a computer, a profile, a user, a share of the network that is mounted, a title in the data of an add-on,
+#      the serial number in the name of a disk, a place on the map. None is left, what the line says is, lines that only
+#      look like them stay as they were, and a second pass changes nothing
 #
 # Usage: diag_filter_test.sh <system tree of an image> <folder of redact.sh, redact-ids.awk, redact.sed> <pastekodi>
 # One line per check, "  ok   <n> ..." or "  FAIL <n> ...", and "DIAGFILTER: <n> checks passed, <f> failed". Exit 0
@@ -176,6 +180,84 @@ check "4c pastekodi -c prints it as it is, and uploads nothing" $?
 [ "$(cat "$O/nf.rc")" != 0 ] && [ "$(cat "$O/nf.n")" = 0 ] && grep -q 'nothing was uploaded' "$O/nf.stderr"
 st=$? rc=$(cat "$O/nf.rc")
 check "4d without the filter: nothing uploaded, exit $rc, and it says why" $st
+
+echo "5. names that nothing in their form tells"
+# <what must not be left, a regular expression>|<what must stay, as it is>|<the line>: the lines are the ones that Kodi,
+# sshd, the kernel, systemd, iwd and add-ons write
+cat > "$T/names.tsv" <<'C'
+nas-ana|Unable to lookup host: '[lan-name-|2026-12-23 02:00:00.000 T:1  error <general>: Unable to lookup host: 'nas-ana'
+Ana|ES: Incoming connection from [name-|2026-12-23 02:00:00.000 T:1   info <general>: ES: Incoming connection from Phone of Ana
+Ana|] from [lan-ip-|2026-12-23 02:00:00.000 T:1   info <general>: ES: Client Phone of Ana from 192.168.77.45 timed out
+NAS-ANA|there may be trouble ahead|2026-12-23 02:00:00.000 T:1 warning <general>: WakeOnAccess failed to bring up [NAS-ANA] - there may be trouble ahead !
+NAS-ANA|triggered by accessing : [lan-name-|2026-12-23 02:00:00.000 T:1   info <general>: WakeOnAccess [NAS-ANA] triggered by accessing : NAS-ANA
+Ana|for profile "[name-|2026-12-23 02:00:00.000 T:1  fatal <general>: CProfileManager: unable to load settings for profile "Ana"
+Ana|(mount denied)|2026-12-23 02:00:00.000 T:1  error <general>: NFS: Failed to mount nfs share: /volume1/Ana (mount denied)
+Ana|.mkv' error: 'nfs_open call failed'|2026-12-23 02:00:00.000 T:1  error <general>: CNFSFile::Open: Unable to open file: 'volume1/Ana/Film of Ana (1972).mkv' error: 'nfs_open call failed'
+Ana|.mkv) stat failed|2026-12-23 02:00:00.000 T:1  error <general>: NFS: Failed to stat(volume1/Ana/Film (1972).mkv) stat failed
+Ana|(denied)|2026-12-23 02:00:00.000 T:1  error <general>: GetDirectory: Failed to open '/volume1/Ana' (denied)
+nas-ana|not responding, timed out|kernel: nfs: server nas-ana not responding, timed out
+ANA|Attempting to mount //[lan-name-|kernel: CIFS: Attempting to mount //NAS-ANA/Films_ANA
+ANA|BAD_NETWORK_NAME|kernel: CIFS: VFS: \\NAS-ANA\Films_ANA BAD_NETWORK_NAME: \\NAS-ANA\Films_ANA
+ana\|ANA|vers=3.1.1|//NAS-ANA/Films_ANA /storage/nas cifs rw,relatime,vers=3.1.1,username=ana,domain=ANAHOME,uid=0 0 0
+ana\|Ana|vers=4.2|nas-ana:/volume1/Ana /storage/nas nfs4 rw,relatime,vers=4.2 0 0
+Ana\|II|"type":"movie","year":1974|2026-12-23 02:00:00.000 T:1   info <general>: script.x: Notification: xbmc Player.OnAVChange {"item":{"title":"Film of Ana, Part \"II\" End","type":"movie","year":1974}}
+Ana|'page': 1|plugin.video.x: {'query': 'Film of Ana', 'page': 1}
+Ana|\"id\":3|request {\"label\":\"Film of Ana\",\"id\":3}
+Ana|.es.srt" to match to the speech|2026-12-23 02:00:00.000 T:1   info <general>: CSubtitleSpeechSync: 812 lines of "Film of Ana (1972).es.srt" to match to the speech
+Ana|.psk|iwd[501]: Could not read /storage/.cache/iwd/WiFi-Ana.psk
+00e04c680123|flags=4163|enx00e04c680123: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500
+ANA0007F|usb-HIKSEMI_[serial-|lrwxrwxrwx 1 root root 9 /dev/disk/by-id/usb-HIKSEMI_2015ANA0007F-0:0 -> ../../sda
+ANA901234|nvme-Samsung_SSD_990_PRO_2TB_[serial-|lrwxrwxrwx 1 root root 9 /dev/disk/by-id/nvme-Samsung_SSD_990_PRO_2TB_S7KANA901234-part2 -> ../../nvme0n1p2
+0123456789ABCDEF|nvme-eui.[serial-|lrwxrwxrwx 1 root root 9 /dev/disk/by-id/nvme-eui.0123456789ABCDEF -> ../../nvme0n1
+WCCANA12345|Job timed out|systemd[1]: dev-disk-by\x2did-ata\x2dWDC_WD40EFRX_WD\x2dWCCANA12345\x2dpart1.device: Job timed out.
+Ana\|0123456789abcdef|magnet:?|plugin.video.x: magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Film+of+Ana
+ana99|premium until 2027-01-01|Real-Debrid username: ana99, premium until 2027-01-01
+ana|"accountName":"|{"user_id": "ana4455", "accountName":"ana"}
+43\.36\|5\.84|weather|weather: lat=43.36029&lon=-5.84476
+ana|nvalid user [user-|sshd[99]: Invalid user ana from 192.168.77.9 port 4001
+ana|port 4001 [preauth]|sshd[99]: Connection closed by invalid user ana 192.168.77.9 port 4001 [preauth]
+ana\|clave|curl -u [redacted] https://|curl -u ana:clave https://nas.example/x
+Ana|of type '_http._tcp'|CZeroconfBrowserAvahi::resolveCallback Failed to resolve service 'PC of Ana' of type '_http._tcp' in domain 'local': Timeout reached
+C
+# (lines that look like those and say nothing of anybody: each stays as it is)
+cat > "$T/plain.txt" <<'C'
+2026-12-23 02:00:00.000 T:1  error <general>: Unable to open file: '/usr/share/kodi/media/x.png' error: 'x'
+systemd[1]: Failed to open '/etc/passwd' (denied)
+the output: lat=12.5 lon=3.25 title: "Dolby Vision", label: none
+kernel: Command line: BOOT_IMAGE=/KERNEL boot=LABEL=LIBREELEC disk=LABEL=STORAGE quiet
+2026-12-23 02:00:00.000 T:1   info <general>: CSubtitleSeekSearch: 3 track(s), cues for 2 of them; read in 12 ms
+{"title":"","label":"","query":""}
+C
+for m in log ids; do
+  cut -d'|' -f1- "$T/names.tsv" | python3 -I -c '
+import re, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    print(re.split(r"(?<!\\)\|", line.rstrip("\n"), maxsplit=2)[2])' "$T/names.tsv" > "$T/names.in"
+  if [ $m = log ]; then rf < "$T/names.in" > "$T/names.$m"; else rf ids < "$T/names.in" > "$T/names.$m"; fi
+  rc=$?
+  python3 -I - "$T/names.tsv" "$T/names.$m" > "$T/names.said" <<'PY'
+import re, sys
+rows = [re.split(r'(?<!\\)\|', x.rstrip('\n'), maxsplit=2) for x in open(sys.argv[1], encoding='utf-8')]
+out = open(sys.argv[2], encoding='utf-8').read().splitlines()
+bad = 0 if len(rows) == len(out) else 1
+for (gone, stays, line), o in zip(rows, out):
+    if re.search(gone.replace(r'\|', '|'), o) or stays not in o:
+        bad += 1
+        print('       left, or taken with it:', o[:200])
+print(len(rows))
+sys.exit(bad != 0)
+PY
+  st=$?
+  grep -a 'left, or' "$T/names.said"
+  [ $rc = 0 ] && [ $st = 0 ]
+  st=$?
+  if [ $m = log ]; then n="5a through the filter for logs"; else n='5b through the filter for "ids"'; fi
+  check "$n: the names of $(tail -n 1 "$T/names.said") lines gone, what they say kept" $st
+done
+rf < "$T/plain.txt" > "$T/plain.log" && rf ids < "$T/plain.txt" > "$T/plain.ids" && cmp -s "$T/plain.txt" "$T/plain.log" && cmp -s "$T/plain.txt" "$T/plain.ids"
+check "5c lines that only look like them: as they were" $?
+rf < "$T/names.log" > "$T/names.again" && cmp -s "$T/names.log" "$T/names.again"
+check "5d what went through the filter goes through it again and stays the same" $?
 
 echo "DIAGFILTER: $PASS checks passed, $FAILS failed"
 [ $FAILS = 0 ]
