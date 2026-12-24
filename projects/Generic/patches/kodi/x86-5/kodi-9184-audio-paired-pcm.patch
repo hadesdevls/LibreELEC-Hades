@@ -1,0 +1,602 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 08:48:00 +0000
+Subject: [PATCH] [AE] Keep original PCM alongside a prepared equalized mix
+
+Keep the time of the program separate from sync padding. Process
+only that prefix before mixing notifications and master volume into
+both versions. Prepare storage and device conversion outside the mix.
+
+Carry the optional second version through a one-to-one conversion.
+Check the opening again at every device write and return to the
+original after a change or revocation. Keep the pause history free of
+device-specific processing. Release both versions before their pools.
+
+No selection is installed at startup. This adds the audio path for
+a future local choice, without changing passthrough or encoding.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   2 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  63 +++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |   5 +-
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |  40 ++++
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |  10 +
+ .../Engines/ActiveAE/ActiveAEPcmMix.cpp       | 201 ++++++++++++++++++
+ .../Engines/ActiveAE/ActiveAEPcmMix.h         |  49 +++++
+ .../Engines/ActiveAE/ActiveAESink.cpp         |   7 +
+ xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h |   1 +
+ 9 files changed, 372 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index c078c8c53d8e670c06e09ed027419f032390fc27..d98fe345aac3539a08ab37753f8de347979d6874 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES AEResampleFactory.cpp
+             Encoders/AEEncoderFFmpeg.cpp
+             Engines/ActiveAE/ActiveAE.cpp
+             Engines/ActiveAE/ActiveAEBuffer.cpp
++            Engines/ActiveAE/ActiveAEPcmMix.cpp
+             Engines/ActiveAE/ActiveAEFilter.cpp
+             Engines/ActiveAE/ActiveAESink.cpp
+             Engines/ActiveAE/ActiveAEStream.cpp
+@@ -26,6 +27,7 @@ set(HEADERS AEResampleFactory.h
+             Encoders/AEEncoderFFmpeg.h
+             Engines/ActiveAE/ActiveAE.h
+             Engines/ActiveAE/ActiveAEBuffer.h
++            Engines/ActiveAE/ActiveAEPcmMix.h
+             Engines/ActiveAE/ActiveAEDeviceChange.h
+             Engines/ActiveAE/ActiveAEFollowDisplay.h
+             Engines/ActiveAE/ActiveAEKeptOutputs.h
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 16be653e42bb5c7f34deeb2a63a065a367c6c0a3..ea44b42a9e98fef14a2103b31e0f5f3878f09921 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -13,6 +13,7 @@
+ #include "ActiveAEFollowDisplay.h"
+ #include "ActiveAEKeptOutputs.h"
+ #include "ActiveAESettings.h"
++#include "ActiveAEPcmMix.h"
+ #include "ActiveAESound.h"
+ #include "ActiveAEStream.h"
+ #include "ActiveAESyncLanding.h"
+@@ -637,6 +638,16 @@ CActiveAE::~CActiveAE()
+   m_settingsHandler.reset();
+ 
+   Dispose();
++
++  // The output queue may still own both versions of a PCM packet. Release
++  // them while the source pool and any retired selection are still alive.
++  m_sinkBuffers.reset();
++  for (auto& pool : m_discardBufferPools)
++  {
++    auto* stage = dynamic_cast<CActiveAEBufferPoolResample*>(pool.get());
++    if (stage && (!stage->m_inputSamples.empty() || !stage->m_outputSamples.empty()))
++      stage->Flush();
++  }
+ }
+ 
+ void CActiveAE::Dispose()
+@@ -2413,6 +2424,8 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+ 
+ void CActiveAE::FlushEngine(bool discardOutput)
+ {
++  if (m_pcmMix)
++    m_pcmMix->Discontinuity();
+   if (m_sinkBuffers)
+     m_sinkBuffers->Flush();
+   if (m_vizBuffers)
+@@ -3859,6 +3872,7 @@ bool CActiveAE::RunStages()
+       }
+ 
+       bool needClamp = false;
++      int programFrames = 0;
+       for (it = m_streams.begin(); it != m_streams.end() && allStreamsReady; ++it)
+       {
+         if ((*it)->m_paused || !(*it)->m_processingBuffers)
+@@ -3901,6 +3915,12 @@ bool CActiveAE::RunStages()
+             for (int plane = 0; plane < packet.planes; ++plane)
+               std::memset(packet.data[plane], 0, frames * stride);
+           }
++          else if (m_pcmMix)
++          {
++            // Contributions start at frame zero. A real zero in a recording
++            // advances the filter. Padding for sync and GUI sounds do not.
++            programFrames = std::max(programFrames, queue.front()->pkt->nb_samples);
++          }
+ 
+           if (!out)
+           {
+@@ -4150,10 +4170,22 @@ bool CActiveAE::RunStages()
+             m_vizBuffers->Flush();
+         }
+ 
+-        // mix gui sounds
+-        MixSounds(*(out->pkt));
++        CSoundPacket* alternate = nullptr;
++        if (m_pcmMix && m_mode == MODE_PCM)
++          alternate = m_pcmMix->Render(*out->pkt, std::min(programFrames, out->pkt->nb_samples),
++                                       m_internalFormat, m_sinkFormat);
++
++        // Consume each GUI sound once. Both versions include the same
++        // notifications, volume and mute, even when the output reopens.
++        MixSounds(*out->pkt, alternate);
+         if (!m_sinkHasVolume || m_muted)
+-          Deamplify(*(out->pkt));
++        {
++          Deamplify(*out->pkt);
++          if (alternate)
++            Deamplify(*alternate);
++        }
++        if (alternate)
++          m_pcmMix->Finish(*out);
+ 
+         if (m_mode == MODE_TRANSCODE && m_encoder)
+         {
+@@ -4978,7 +5010,19 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+   return sync;
+ }
+ 
+-void CActiveAE::MixSounds(CSoundPacket &dstSample)
++void CActiveAE::ReplacePcmMix(std::unique_ptr<CPcmMix> next)
++{
++  // Engine thread only. A sink can still have a reference to a queued
++  // version. It must stop using it before the pool can be collected.
++  if (m_pcmMix)
++  {
++    m_pcmMix->Revoke();
++    m_discardBufferPools.push_back(std::move(m_pcmMix));
++  }
++  m_pcmMix = std::move(next);
++}
++
++void CActiveAE::MixSounds(CSoundPacket& dstSample, CSoundPacket* alternate)
+ {
+   if (m_sounds_playing.empty())
+     return;
+@@ -5041,9 +5085,18 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+       int nb_floats = mix_samples * dstSample.config.channels / dstSample.planes;
+ #if defined(HAVE_SSE) && defined(__SSE__)
+       CAEUtil::SSEMulAddArray(out, sample_buffer, volume, nb_floats);
++      if (alternate)
++        CAEUtil::SSEMulAddArray(reinterpret_cast<float*>(alternate->data[j]), sample_buffer,
++                                volume, nb_floats);
+ #else
+       for (int k = 0; k < nb_floats; ++k)
+-        *out++ += *sample_buffer++ * volume;
++        out[k] += sample_buffer[k] * volume;
++      if (alternate)
++      {
++        auto* other = reinterpret_cast<float*>(alternate->data[j]);
++        for (int k = 0; k < nb_floats; ++k)
++          other[k] += sample_buffer[k] * volume;
++      }
+ #endif
+     }
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index f87523dd8e33d39d5f8a014e7d39fa60a5833acf..4557db570d29d446ecf59a3f84ed73435647bedb 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -43,6 +43,7 @@ namespace ActiveAE
+ {
+ 
+ class CActiveAESound;
++class CPcmMix;
+ class CActiveAEStream;
+ class CActiveAESettings;
+ 
+@@ -565,7 +566,8 @@ protected:
+ 
+   void ResampleSounds();
+   bool ResampleSound(CActiveAESound *sound);
+-  void MixSounds(CSoundPacket &dstSample);
++  void ReplacePcmMix(std::unique_ptr<CPcmMix> next);
++  void MixSounds(CSoundPacket& dstSample, CSoundPacket* alternate);
+   void Deamplify(CSoundPacket &dstSample);
+ 
+   bool CompareFormat(const AEAudioFormat& lhs, const AEAudioFormat& rhs);
+@@ -683,6 +685,7 @@ protected:
+ 
+   // buffers
+   std::unique_ptr<CActiveAEBufferPoolResample> m_sinkBuffers;
++  std::unique_ptr<CPcmMix> m_pcmMix;
+   std::unique_ptr<CActiveAEBufferPoolResample> m_vizBuffers;
+   std::unique_ptr<CActiveAEBufferPool> m_vizBuffersInput;
+   std::unique_ptr<CActiveAEBufferPool>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 4e48bb76930a14ffe690200eb3abb6e2b31c3321..482efaab46b478b4625192ca3da24a9c42e5fd43 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -17,6 +17,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <cassert>
+ #include <memory>
+ #include <string>
+ 
+@@ -53,9 +54,42 @@ CSampleBuffer* CSampleBuffer::Acquire()
+   return this;
+ }
+ 
++void CSampleBuffer::PairPcm(CSampleBuffer& alternative)
++{
++  assert(!m_alternative && this != &alternative && !alternative.m_alternative);
++  m_alternative = &alternative;
++}
++
++void CSampleBuffer::TransferPcm(CSampleBuffer& to)
++{
++  assert(!to.m_alternative);
++  to.m_alternative = m_alternative;
++  m_alternative = nullptr;
++}
++
++CSoundPacket& CSampleBuffer::ForPcmWrite(uint64_t opening) const
++{
++  if (m_alternative && opening && m_alternative->pool->AllowsPcm(opening))
++  {
++    auto& other = *m_alternative->pkt;
++    if (pkt->nb_samples == other.nb_samples && pkt->planes == other.planes &&
++        pkt->config.fmt == other.config.fmt && pkt->config.sample_rate == other.config.sample_rate &&
++        pkt->config.channels == other.config.channels &&
++        pkt->config.channel_layout == other.config.channel_layout &&
++        pkt->config.bits_per_sample == other.config.bits_per_sample)
++      return other;
++  }
++  return *pkt;
++}
++
+ void CSampleBuffer::Return()
+ {
+   refCount--;
++  if (refCount <= 0 && m_alternative)
++  {
++    m_alternative->Return();
++    m_alternative = nullptr;
++  }
+   if (pool && refCount <= 0)
+     pool->ReturnBuffer(this);
+ }
+@@ -375,6 +409,12 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+ 
+       // calculate pts for last sample in m_procSample
+       int bufferedSamples = m_resampler->GetBufferedSamples();
++      // Only a one-to-one format conversion can carry the other version.
++      // Never pair across a delayed, partial, joined or rate-converted packet.
++      if (in && in->HasPcmPair() && !m_fillPackets && !bufferedSamples && start == 0 &&
++          m_resampleRatio == 1.0 && m_inputFormat.m_sampleRate == m_format.m_sampleRate &&
++          out_samples > 0 && out_samples == in->pkt->nb_samples)
++        in->TransferPcm(*m_procSample);
+       m_procSample->pkt_start_offset = m_procSample->pkt->nb_samples;
+       m_procSample->timestamp.reset();
+       if (m_lastSamplePts)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index a00ca5438993f61d596d98c83d767106a64d8bca..6887ca17482cd9eea984f842499204d3eee42005 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -52,6 +52,12 @@ class CSampleBuffer
+ public:
+   CSampleBuffer() = default;
+   ~CSampleBuffer() = default;
++  // An optional second version, already in the device format. It travels
++  // with the original and is returned to its pool with the last reference.
++  void PairPcm(CSampleBuffer& alternative);
++  void TransferPcm(CSampleBuffer& to);
++  CSoundPacket& ForPcmWrite(uint64_t opening) const;
++  bool HasPcmPair() const { return m_alternative != nullptr; }
+   CSampleBuffer *Acquire();
+   void Return();
+   std::unique_ptr<CSoundPacket> pkt;
+@@ -64,6 +70,9 @@ public:
+   bool mixTail{false}; //!< Unmixed PCM suffix at the head of a stream queue.
+   double centerMixLevel;
+   double surroundMixLevel; //!< Hades: of the surround channels in a downmix
++
++private:
++  CSampleBuffer* m_alternative{nullptr};
+ };
+ 
+ class CActiveAEBufferPool
+@@ -80,6 +89,7 @@ public:
+     return format.m_frames != 0 && HasPeriod(format);
+   }
+   virtual bool Create(unsigned int totaltime);
++  virtual bool AllowsPcm(uint64_t) const { return false; }
+   CSampleBuffer *GetFreeBuffer();
+   void ReturnBuffer(CSampleBuffer *buffer);
+   AEAudioFormat m_format;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0cc75164299abd2c111a04370998147a30ff47b
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+@@ -0,0 +1,201 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "ActiveAEPcmMix.h"
++
++#include "cores/AudioEngine/AEResampleFactory.h"
++#include "cores/AudioEngine/Utils/AEUtil.h"
++
++#include <algorithm>
++#include <array>
++#include <cstring>
++
++namespace ActiveAE
++{
++namespace
++{
++constexpr size_t MAX_PLANES = 16;
++
++bool Fits(const CSoundPacket& packet, int frames, int planes, size_t bytes)
++{
++  if (!packet.data || frames <= 0 || frames > packet.max_nb_samples || packet.planes != planes ||
++      packet.linesize <= 0 || bytes > static_cast<size_t>(packet.linesize))
++    return false;
++  for (int i = 0; i < planes; ++i)
++    if (!packet.data[i])
++      return false;
++  return true;
++}
++} // namespace
++
++CPcmMix::CPcmMix(std::unique_ptr<AE::PEQ::Processor> processor,
++                 const AEAudioFormat& input,
++                 const AEAudioFormat& device)
++  : CActiveAEBufferPool(device), m_input(input), m_processor(std::move(processor))
++{
++}
++
++CPcmMix::~CPcmMix() = default;
++
++std::unique_ptr<CPcmMix> CPcmMix::Prepare(const AE::PEQ::Selection& selection,
++                                         const AEAudioFormat& input,
++                                         const AEAudioFormat& device,
++                                         AEQuality quality,
++                                         unsigned int durationMs)
++{
++  auto effect = AE::PEQ::Processor::Create(selection);
++  if (!effect || (input.m_dataFormat != AE_FMT_FLOAT && input.m_dataFormat != AE_FMT_FLOATP) ||
++      device.m_dataFormat == AE_FMT_RAW || device.m_dataFormat == AE_FMT_INVALID ||
++      !input.m_frames || input.m_frames != device.m_frames || input.m_frames > 65536 ||
++      input.m_sampleRate != device.m_sampleRate || !durationMs)
++    return {};
++
++  const auto& target = effect->Destination();
++  const auto channels = input.m_channelLayout.Count();
++  const auto outChannels = device.m_channelLayout.Count();
++  if (!channels || channels > MAX_PLANES || !outChannels || outChannels > MAX_PLANES ||
++      target.sampleRate != input.m_sampleRate || target.layout.size() != channels ||
++      !target.opening || target.account < 0)
++    return {};
++  for (unsigned int i = 0; i < channels; ++i)
++    if (target.layout[i] != input.m_channelLayout[i] ||
++        !device.m_channelLayout.HasChannel(target.layout[i]))
++      return {};
++
++  // Bound the extra reservation separately. A rejected format leaves the
++  // original stream and the device's own buffer limits alone.
++  const uint64_t count = BufferCount(device, durationMs);
++  if (!count || count > 8192 || count * device.m_frames * outChannels > 4 * 1024 * 1024)
++    return {};
++  auto mix = std::unique_ptr<CPcmMix>(new CPcmMix(std::move(effect), input, device));
++  if (!mix->CActiveAEBufferPool::Create(durationMs))
++    return {};
++  for (const auto* entry : mix->m_allSamples)
++  {
++    const auto& packet = *entry->pkt;
++    if (packet.bytes_per_sample <= 0 || packet.planes <= 0 ||
++        !Fits(packet, device.m_frames, packet.planes,
++              size_t{device.m_frames} * outChannels * packet.bytes_per_sample / packet.planes))
++      return {};
++  }
++
++  SampleConfig src{};
++  src.fmt = CAEUtil::GetAVSampleFormat(input.m_dataFormat);
++  src.channel_layout = CAEUtil::GetAVChannelLayout(input.m_channelLayout);
++  src.channels = channels;
++  src.sample_rate = input.m_sampleRate;
++  src.bits_per_sample = CAEUtil::DataFormatToUsedBits(input.m_dataFormat);
++  src.dither_bits = CAEUtil::DataFormatToDitherBits(input.m_dataFormat);
++  mix->m_work = std::make_unique<CSoundPacket>(src, input.m_frames);
++  const int planes = input.m_dataFormat == AE_FMT_FLOAT ? 1 : channels;
++  if (!Fits(*mix->m_work, input.m_frames, planes,
++            size_t{input.m_frames} * channels * sizeof(float) / planes))
++    return {};
++  if (input.m_channelLayout != device.m_channelLayout || input.m_dataFormat != device.m_dataFormat)
++  {
++    mix->m_convert = CAEResampleFactory::Create();
++    const auto& dst = mix->m_allSamples.front()->pkt->config;
++    if (!mix->m_convert ||
++        !mix->m_convert->Init(dst, src, false, true, M_SQRT1_2, M_SQRT1_2,
++                              &mix->m_format.m_channelLayout, quality, false, 0.0f))
++      return {};
++  }
++  return mix;
++}
++
++bool CPcmMix::AllowsPcm(uint64_t opening) const
++{
++  return opening == Opening() && m_active.load(std::memory_order_acquire);
++}
++
++CSoundPacket* CPcmMix::Render(const CSoundPacket& original,
++                              int programFrames,
++                              const AEAudioFormat& input,
++                              const AEAudioFormat& device)
++{
++  if (!AllowsPcm(Opening()))
++    return nullptr;
++  if (input.m_sampleRate != m_input.m_sampleRate || input.m_dataFormat != m_input.m_dataFormat ||
++      input.m_channelLayout != m_input.m_channelLayout || input.m_frames != m_input.m_frames ||
++      device.m_dataFormat != m_format.m_dataFormat || device.m_sampleRate != m_format.m_sampleRate ||
++      device.m_channelLayout != m_format.m_channelLayout || device.m_frames != m_format.m_frames)
++  {
++    Revoke();
++    return nullptr;
++  }
++  if (!programFrames)
++    return nullptr;
++
++  auto& work = *m_work;
++  const int n = original.nb_samples;
++  if (n <= 0 || programFrames < 0 || programFrames > n || n > work.max_nb_samples ||
++      m_freeSamples.empty() || original.config.fmt != work.config.fmt ||
++      original.config.channels != work.config.channels ||
++      original.config.sample_rate != work.config.sample_rate ||
++      original.config.channel_layout != work.config.channel_layout)
++  {
++    Discontinuity();
++    return nullptr;
++  }
++  const size_t length = static_cast<size_t>(n) * work.config.channels / work.planes;
++  if (!Fits(original, n, work.planes, length * sizeof(float)))
++  {
++    Discontinuity();
++    return nullptr;
++  }
++  std::array<AE::PEQ::Plane, MAX_PLANES> planes;
++  for (int i = 0; i < work.planes; ++i)
++  {
++    planes[i].original = {reinterpret_cast<const float*>(original.data[i]), length};
++    planes[i].processed = {reinterpret_cast<float*>(work.data[i]), length};
++  }
++  const auto& target = m_processor->Destination();
++  auto stamp = m_processor->RenderProgram(target, std::span(planes).first(work.planes), n,
++                                          programFrames);
++  if (!stamp.Matches(target.account, target.opening))
++    return nullptr;
++  work.nb_samples = n;
++  return &work;
++}
++
++void CPcmMix::Finish(CSampleBuffer& original)
++{
++  auto& work = *m_work;
++  const int frames = work.nb_samples;
++  work.nb_samples = 0;
++  if (frames <= 0 || frames != original.pkt->nb_samples || original.HasPcmPair() ||
++      !AllowsPcm(Opening()))
++    return;
++  auto* next = GetFreeBuffer();
++  if (!next)
++  {
++    Discontinuity();
++    return;
++  }
++  auto& packet = *next->pkt;
++  if (m_convert)
++  {
++    if (m_convert->Resample(packet.data, packet.max_nb_samples, work.data, frames, 1.0) != frames ||
++        m_convert->GetBufferedSamples() != 0)
++    {
++      next->Return();
++      Revoke();
++      return;
++    }
++  }
++  else
++  {
++    const size_t bytes = static_cast<size_t>(frames) * work.config.channels * sizeof(float) /
++                         work.planes;
++    for (int p = 0; p < work.planes; ++p)
++      std::memcpy(packet.data[p], work.data[p], bytes);
++  }
++  packet.nb_samples = frames;
++  original.PairPcm(*next);
++}
++} // namespace ActiveAE
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd33ca4edf453523de94a61cf56273ebc576df20
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+@@ -0,0 +1,49 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "ActiveAEBuffer.h"
++#include "cores/AudioEngine/Utils/AEPeqProcessor.h"
++
++#include <atomic>
++
++namespace ActiveAE
++{
++// Prepared away from playback. Only the mixer owns the filter history. The
++// sink sees completed samples and a revocable permission for this opening.
++class CPcmMix final : public CActiveAEBufferPool
++{
++public:
++  static std::unique_ptr<CPcmMix> Prepare(const AE::PEQ::Selection& selection,
++                                         const AEAudioFormat& input,
++                                         const AEAudioFormat& device,
++                                         AEQuality quality,
++                                         unsigned int durationMs);
++  ~CPcmMix() override;
++  bool AllowsPcm(uint64_t opening) const override;
++  void Revoke() { m_active.store(false, std::memory_order_release); }
++  void Discontinuity() { m_processor->Discontinuity(); }
++  CSoundPacket* Render(const CSoundPacket& original,
++                       int programFrames,
++                       const AEAudioFormat& input,
++                       const AEAudioFormat& device);
++  void Finish(CSampleBuffer& original);
++  uint64_t Opening() const { return m_processor->Destination().opening; }
++
++private:
++  CPcmMix(std::unique_ptr<AE::PEQ::Processor> processor,
++          const AEAudioFormat& input,
++          const AEAudioFormat& device);
++  const AEAudioFormat m_input;
++  std::unique_ptr<AE::PEQ::Processor> m_processor;
++  std::unique_ptr<IAEResample> m_convert;
++  std::unique_ptr<CSoundPacket> m_work;
++  std::atomic<bool> m_active{true};
++};
++} // namespace ActiveAE
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 536aa9b0886b08ec9acf9086ec5bb100ed7c4e71..f82410f07a74b8c0c48c0a523a9da6b12fcf9a2d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -2253,7 +2253,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+       stopped = true;
+       break;
+     }
++    // A reopen may select a different output without notifying the mixer.
++    // Recheck after waiting for room, including retries and short writes.
++    uint8_t** const original = buffer;
++    if (samples->HasPcmPair() && m_requestedFormat.m_dataFormat != AE_FMT_RAW)
++      buffer = samples->ForPcmWrite(m_pcmGeneration.load(std::memory_order_acquire)).data;
+     written = m_sink->AddPackets(buffer, maxFrames, totalFrames - frames);
++    // The pause history must never replay an effect on a different device.
++    buffer = original;
+     if (written == 0)
+     {
+       CThread::Sleep(
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+index 180576171b8d96751b3ce64f15f5dd5339dc7f4e..9d5da0c175bd56bad771be298042b5d97917d693 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+@@ -54,6 +54,7 @@ public:
+                                     std::span<const Plane> planes,
+                                     size_t frames,
+                                     size_t programFrames);
++  const Output& Destination() const { return m_output; }
+   void Discontinuity();
+ 
+ private:
