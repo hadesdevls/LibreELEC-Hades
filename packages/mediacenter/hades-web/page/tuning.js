@@ -8,6 +8,7 @@ import {el, set, fill, hide, button} from './dom.js';
 import {state} from './link.js';
 import {seg, cap, some, row, opener, kept, keep} from './kit.js';
 import {analyser, screen, stage, curve, curveWords, stats, past} from './meters.js';
+import {recent} from './light.js';
 import {views, freezer, own} from './views.js';
 import {profiles, controls, chips, hold, tries, saving, route} from './look.js';
 import {hands, bend as byPoints} from './bend.js';
@@ -40,11 +41,11 @@ export default function tuning(shell) {
     [bend.node, words].forEach(one => hide(one, to));
     eyes.again();
   };
-  const shape = knobs([...SHAPE, ...SCENE]), colours = knobs(['saturation', 'hue']), around = wheel();
-  eyes.add(around, numbers);
+  const shape = knobs(SHAPE), scene = knobs(SCENE), last = recent(.5), colours = knobs(['saturation', 'hue']), around = wheel();
+  eyes.add(around, numbers, last);
   const [film, display] = [['film', 'hand.title.film'], ['screen', 'hand.title.screen']].map(([which, name]) =>
     el('div', {class: 'group'}, row({icon: 'tune', name: t(name), help: t('hand'), run: () => shell.open('hand', which)}).node));
-  const taste = opener(t('hand.shape'), t('hand.shape.why'), shape.node);
+  const taste = [opener(t('hand.shape'), t('hand.shape.why'), shape.node), opener(t('hand.scene'), t('last'), scene.node, last.node)];
   const others = controls((main, here) => !here, true), here = controls((main, h) => h, true), bar = saving(() => told.now());
   const side = tries(), way = el('p', {class: 'lead'}), right = el('div', {class: 'st-in'});
   const files = el('div', {class: 'group'}, row({icon: 'picture', name: t('lut.title'), help: t('lut.anywhere'),
@@ -53,7 +54,7 @@ export default function tuning(shell) {
   const open = which => {
     shown = which === 'light' ? [] : which === 'colour' ? COLOUR.map(name => category(name))
       : [category(which === 'detail' ? 'player.videoplayer' : 'player.subtitles')];
-    right.replaceChildren(...which === 'light' ? [here.node, el('div', {class: 'group'}, taste), film,
+    right.replaceChildren(...which === 'light' ? [here.node, el('div', {class: 'group'}, ...taste), film,
       el('h3', {text: t('look.others')}), others.node, cap(t('look.others.why'))]
       : [which === 'colour' && el('div', {}, colours.node, around.node, cap(t('wheel.why')), display, files),
         ...shown.flatMap(one => one.nodes)].filter(Boolean));
@@ -81,6 +82,7 @@ export default function tuning(shell) {
     here.set(now);
     others.set(now);
     shape.set(now);
+    scene.set(now);
     colours.set(now);
     around.set(now.controls);
   };

@@ -2,7 +2,7 @@
 // Copyright (C) 2026-present Hades
 //
 // The numbers of the analyser, without anything of a page: the light that each step of a histogram is, how far up the
-// drawings go, and what the light of the film became in words that can be said of it.
+// drawings go, what the light of the film became in words that can be said of it, and the last pictures, one by one.
 import {pq, nits} from './shape.js';
 
 const HLG = v => 1000 * (v <= .5 ? v * v / 3 : (Math.exp((v - .55991073) / .17883277) + .28466892) / 12) ** 1.2;
@@ -114,3 +114,37 @@ export function became(curve) {
 }
 /** A light as it is said: two figures of it */
 export const about = n => n <= 0 ? 0 : +n.toPrecision(2);
+
+const KEEP = 12, GAP = 1, light = v => v === 65535 ? -1 : nits(v / 65534);
+const joined = (all, came, gap) => {
+  if (!came.length)
+    return all;
+  const last = all.at(-1)?.[0] ?? -1e9, first = came[0][0], end = came.at(-1)[0];
+  // (another place of the film: what was before it is not beside it)
+  return [...end < last - .001 || first > last + gap ? [] : all.filter(p => p[0] < first - 1e-4), ...came].filter(p => p[0] >= end - KEEP);
+};
+/**
+ * The light of the last seconds, joined from the pieces that come: pictures, one by one, and reads, those that the
+ * analyser read: [seconds, film, shown, counted], in nits, or -1
+ */
+export class LastPictures {
+  pictures = [];
+  reads = [];
+
+  /** piece: {s: the seconds of the first, f: 8 bytes of each}, as HadesScopesFrames.h codes them */
+  add(piece, bytes) {
+    const told = new DataView(bytes.buffer, bytes.byteOffset, bytes.length), came = [];
+    for (let i = 0; i + 8 <= bytes.length; i += 8)
+      came.push([piece.s + told.getUint16(i, true) / 1000, ...[2, 4, 6].map(k => light(told.getUint16(i + k, true)))]);
+    this.pictures = joined(this.pictures, came, GAP);
+  }
+  read(seconds, film, shown) {
+    this.reads = joined(this.reads, [[seconds, film ?? -1, shown ?? -1, -1]], 3 * GAP);
+  }
+  /** Whether the player knows the light of the film picture by picture; else it is that of the reads */
+  known = () => this.pictures.some(p => p[1] >= 0);
+  clear() {
+    this.pictures = [];
+    this.reads = [];
+  }
+}

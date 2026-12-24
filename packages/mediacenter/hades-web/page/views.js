@@ -6,7 +6,7 @@
 import {el, set, hide, button} from './dom.js';
 import {seg, cap} from './kit.js';
 import {analyser, screen, stage, graph, stats, past, apart} from './meters.js';
-import {flow, key, says, zones} from './light.js';
+import {flow, key, says, zones, recent} from './light.js';
 import {t} from './text.js';
 
 /** Stops the drawings and the picture at one picture of the film, or lets them go on */
@@ -71,10 +71,11 @@ export function views(eyes, {whole = false, ratio = w => w < 520 ? .78 : .6, cha
 export function own() {
   return apart(`${t('meters')} - LibreELEC Hades`, () => {
     const node = el('div', {class: 'apart-in'}), eyes = analyser(node), view = screen({meters: eyes}), numbers = stats(() => true, view);
-    const drawn = views(eyes, {whole: true, ratio: 0});
-    eyes.add(numbers);
+    const drawn = views(eyes, {whole: true, ratio: 0}), last = recent(0);
+    last.node.prepend(el('h3', {text: t('last')}));
+    eyes.add(numbers, last);
     node.append(el('div', {class: 'bar2'}, drawn.pick, freezer(eyes)),
-      el('div', {class: 'apart-two'}, el('div', {class: 'apart-seen'}, stage(view), numbers.node), drawn.node));
+      el('div', {class: 'apart-two'}, el('div', {class: 'apart-seen'}, stage(view), numbers.node, last.node), drawn.node));
     return node;
   });
 }

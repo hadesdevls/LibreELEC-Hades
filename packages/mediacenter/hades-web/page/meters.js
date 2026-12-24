@@ -58,7 +58,7 @@ export function analyser(node) {
       g = came.g;
     else if (came !== 'nothing' && !came?.g)
       return;
-    show(came === 'nothing' ? none : came.state ? came : now);
+    show(came === 'nothing' ? none : came.state ? came : {...now, last: came.last});
   });
   return {
     add(...some) {

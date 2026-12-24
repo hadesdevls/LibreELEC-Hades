@@ -8,6 +8,7 @@ import {el, set, fill, hide, button} from './dom.js';
 import {state} from './link.js';
 import {seg, part, row, note, cap, some} from './kit.js';
 import {analyser, screen, stage} from './meters.js';
+import {recent} from './light.js';
 import {profiles, hold, tries, saving, put, route, SOURCE} from './look.js';
 import {control, help} from './setting.js';
 import {steps} from './settings.js';
@@ -65,7 +66,8 @@ function film(shell, node, have) {
     set(open.node, {'aria-expanded': String(numbers.hidden)});
     hide(numbers, !numbers.hidden);
   }});
-  eyes.add(around);
+  const last = recent(w => w < 520 ? .5 : .3);
+  eyes.add(around, last);
   set(words, {text: t('hand.spot.how')});
   node.append(el('div', {class: 'wide2'},
     el('div', {}, stage(view), words, el('div', {class: 'acts'}, point, hold()), el('section', {}, el('h2', {text: t('hand.curve')}), says.curve, way,
@@ -73,7 +75,7 @@ function film(shell, node, have) {
     part(t('tuning.tries'), side.node, cap(t('tuning.tries.why')))),
     el('div', {}, part(t('hand.shape'), cap(t('hand.shape.why')), shape.node), part(t('hand.colour'), says.colour, whole.node, cap(t('wheel.why')),
       around.node, el('div', {class: 'group'}, el('div', {class: 'opener'}, open.node, numbers))),
-    part(t('hand.scene'), says.scene, scene.node), part(t('hand.black'), says.black, dark.node))), bar.node);
+    part(t('hand.scene'), says.scene, scene.node, el('h3', {text: t('last')}), last.node), part(t('hand.black'), says.black, dark.node))), bar.node);
   const paint = now => {
     shape.set(now);
     scene.set(now);

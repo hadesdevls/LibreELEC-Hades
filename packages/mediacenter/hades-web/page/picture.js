@@ -6,6 +6,7 @@ import {el, set, fill, button, hide} from './dom.js';
 import {state} from './link.js';
 import {page, part, seg, toggle, row, note, cap} from './kit.js';
 import {analyser, screen, stage, curve, curveWords, stats} from './meters.js';
+import {recent} from './light.js';
 import {views, freezer, own} from './views.js';
 import {profiles, controls, isFirst, chips, hold, saving, route, advanced, inUse} from './look.js';
 import {rules} from './rules.js';
@@ -65,10 +66,10 @@ function look(shell, node, told) {
 }
 
 function meters(shell, node) {
-  const eyes = analyser(node), view = screen({meters: eyes}), numbers = stats(advanced.on, view);
+  const eyes = analyser(node), view = screen({meters: eyes}), numbers = stats(advanced.on, view), last = recent(w => w < 520 ? .5 : .3);
   const two = el('div', {class: 'wide2'}), changed = which => set(two, {class: which === 'all' ? 'wide2 all' : 'wide2'});
   const drawn = views(eyes, {whole: true, changed});
-  eyes.add(numbers);
+  eyes.add(numbers, last);
   const wide = matchMedia('(min-width: 1180px)').matches, same = toggle({name: t('meter.fixed'), help: t('meter.fixed.why'), run: on => {
     eyes.fix(on);
     same.set({on});
@@ -87,7 +88,7 @@ function meters(shell, node) {
   two.append(el('div', {}, stage(view), el('div', {class: 'acts'}, freezer(eyes),
     wide && button({name: t('meter.window'), icon: 'window', bare: true, class: 'round', run: own})), numbers.node,
     el('div', {class: 'group'}, more.node, same.node)),
-    el('div', {}, el('section', {}, drawn.pick, drawn.node)));
+    el('div', {}, el('section', {}, drawn.pick, drawn.node), part(t('last'), last.node)));
   node.append(two);
   return {update() {}};
 }

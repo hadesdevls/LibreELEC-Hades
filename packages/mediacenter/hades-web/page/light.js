@@ -2,12 +2,13 @@
 // Copyright (C) 2026-present Hades
 //
 // The light of a scene as the analyser of the TV draws it too: that of the film above and that of the screen below, on one
-// scale, with where each light goes between them. What the player does not know is not drawn.
+// scale, with where each light goes between them; and the light of the last seconds, picture by picture. What the player
+// does not know is not drawn.
 import {el, set, fill, hide} from './dom.js';
 import {state} from './link.js';
 import {clamp, num, some, drawing, line, bytes, INK} from './kit.js';
 import {pq, nits} from './shape.js';
-import {lights, inNits, share, columns, smooth, became, about} from './measured.js';
+import {lights, inNits, share, columns, smooth, became, about, LastPictures} from './measured.js';
 import {t} from './text.js';
 
 const COLUMNS = 220, LINES = 46, LEAST = .03, TICKS = [.1, 1, 10, 100, 500, 1000, 2000, 4000, 10000];
@@ -150,5 +151,101 @@ export function zones() {
     hide(node, !all.length);
     fill(node, all.length, () => all.map((_, i) => el('div', {}, el('dt', {text: t(NAMES[i])}), el('dd'))));
     all.forEach((v, i) => set(node.children[i].lastChild, {text: `${num(v)} %`}));
+  }};
+}
+
+const SECONDS = 12;
+/**
+ * The last seconds: the light of the film, what the screen has of it, and the light that the curve counts with, that
+ * goes after the film as fast as the scenes are told to. Picture by picture where the player knows it, and else each
+ * time that the analyser reads one.
+ */
+export function recent(ratio) {
+  const last = new LastPictures(), counts = el('span', {}, el('i', {class: 'counted'}), t('last.counted'));
+  const legend = key(), why = el('p', {class: 'cap', text: t('last.why')});
+  let reach = 100, film = '';
+  legend.append(counts);
+  const place = drawing(t('last'), ratio, (x, w, h) => {
+    const all = last.pictures, read = last.known() ? all : last.reads;
+    const end = Math.max(all.at(-1)?.[0] ?? -1, read.at(-1)?.[0] ?? -1);
+    if (end < 0)
+      return;
+    const most = Math.max(100, ...all.map(p => p[3]), ...read.map(p => Math.max(p[1], p[2])));
+    const top = pq(Math.max(reach, most)), lo = pq(.05), b = {l: 60, r: w - 14, t: 12, b: h - 28};
+    const X = s => b.r - (end - s) / SECONDS * (b.r - b.l), Y = n => b.b - (pq(Math.max(n, .05)) - lo) / (top - lo) * (b.b - b.t);
+    x.fillStyle = INK.ash;
+    x.textAlign = 'right';
+    for (const n of [1, 10, 100, 1000, 10000].filter(n => pq(n) <= top)) {
+      line(x, [[b.l, Y(n)], [b.r, Y(n)]], INK.grid, 1);
+      x.fillText(some(n), b.l - 8, Y(n) + 5);
+    }
+    x.textAlign = 'center';
+    x.fillText(t('last.ago', {n: 10}), X(end - 10), h - 8);
+    x.fillText(t('last.ago', {n: 5}), X(end - 5), h - 8);
+    x.textAlign = 'right';
+    x.fillText(t('last.now'), b.r, h - 8);
+    // (a light that is not known, or a while with nothing, is a gap)
+    const runs = (of, k) => {
+      const out = [];
+      let before = -1e9;
+      for (const p of of.filter(p => p[0] >= end - SECONDS)) {
+        if (p[k] >= 0) {
+          if (p[0] - before > 1.6)
+            out.push([]);
+          out.at(-1).push([X(p[0]), Y(p[k])]);
+          before = p[0];
+        } else
+          before = -1e9;
+      }
+      return out;
+    };
+    // (one that was read alone, as while it is paused: a dot)
+    const draws = (run, ink, wide, dash) => {
+      if (run.length > 1)
+        return line(x, run, ink, wide, dash);
+      x.beginPath();
+      x.arc(...run[0], wide + 1, 0, 7);
+      x.fillStyle = ink;
+      x.fill();
+    };
+    for (const run of runs(read, 1)) {
+      x.beginPath();
+      x.moveTo(run[0][0], b.b);
+      run.forEach(p => x.lineTo(...p));
+      x.lineTo(run.at(-1)[0], b.b);
+      x.fillStyle = '#A9B4C830';
+      x.fill();
+      draws(run, FILM, 2);
+    }
+    runs(read, 2).forEach(run => draws(run, INK.paper, 2.4));
+    runs(all, 3).forEach(run => draws(run, INK.light, 1.8, [6, 4]));
+  });
+  const node = el('div', {class: 'recent'}, legend, place.node, why);
+  // (they are asked for only while somebody has them in sight, in the window that they are in)
+  const seen = () => {
+    const at = place.node.getBoundingClientRect();
+    return at.width > 0 && at.bottom > 0 && at.top < node.ownerDocument.defaultView?.innerHeight;
+  };
+  return {node, wants: () => seen() ? 16 : 0, show(next) {
+    const mine = `${state.now?.title} ${state.now?.d}`;
+    // (the player knows the light of its pictures also while the analyser rests, so that no frame is late)
+    const rests = (next.state === 'stop' || next.late) && next.last;
+    if (next.state !== 'on' && !rests || mine !== film)
+      last.clear();
+    film = mine;
+    reach = next.reach || reach;
+    if (next.state === 'on') {
+      const film = next.tvmaps ? next.out : next.in, shown = next.tvmaps ? null : next.out;
+      if (next.sec >= 0)
+        last.read(next.sec, inNits(film, 'peak'), inNits(shown, 'peak'));
+    }
+    if (next.last)
+      last.add(next.last, bytes(next.last.f));
+    const read = (last.known() ? last.pictures : last.reads).at(-1), counted = last.pictures.at(-1)?.[3] ?? -1;
+    hide(counts, counted < 0);
+    set(why, {text: counted < 0 ? t('last.read') : t('last.why')});
+    place.tell([t('last'), ...[[read?.[1], 'light.film'], [read?.[2], 'light.shown'], [counted, 'last.counted']].filter(([n]) => n >= 0)
+      .map(([n, name]) => `${t(name)}: ${some(n)} nits`)].join('. '));
+    place.paint();
   }};
 }
