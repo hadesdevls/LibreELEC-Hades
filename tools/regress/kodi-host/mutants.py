@@ -4549,7 +4549,7 @@ MUTANTS = [
       {'projector_commands': 1, 'projector_panel': 3}),
     m('projector-unknown-model-as-any', PRO, [('  return model == MODEL::JVC_OTHER ? (models & MODEL::JVC) == MODEL::JVC : ',
                                                '  return model == MODEL::JVC_OTHER ? (models & MODEL::JVC) != 0 : ')],
-      {'projector_commands': 3, 'projector_panel': 6}),
+      {'projector_commands': 4, 'projector_panel': 6}),
     # ... by hand: what is not in the list goes out, the lens is never locked, more waits than it should, off is on
     m('projector-any-value-goes', PRN, [('      if (!row || !Takes(*row, m_told.is, ask.value))\n        return Outcome::NOT_THAT;',
                                          '      if (!row)\n        return Outcome::NOT_THAT;')], {'projector_panel': 4}),
@@ -4579,7 +4579,7 @@ MUTANTS = [
     m('projector-the-pc-waits-for-the-lens', PRT, [('  m_stopTalk = true;\n  m_goes = message;', '  m_goes = message;')],
       {'projector_control': 1}),
     m('projector-on-at-every-start', PRT, [('  if (boot.empty() || boot == m_memory.boot)', '  if (boot.empty())')],
-      {'projector_control': 7}),
+      {'projector_control': 8}),
     m('projector-restart-forgotten', PRT, [('  m_memory.mine = m_memory.mine && m_memory.restarts;', '  m_memory.mine = false;')],
       {'projector_control': 1}),
     m('projector-refused-each-film', PRT, [('    if (m_refusedExtras.contains(refusal))', '    if (false)')],
