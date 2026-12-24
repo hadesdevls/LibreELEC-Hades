@@ -59,7 +59,9 @@ for (one, other), (less, more) in PAIRS.items():
 for name in ('hades-web', 'hades-rescue', 'hades-key-web', 'hades-key-rescue'):
     hides = [y for x in lines(name + '.service') if x.startswith('TemporaryFileSystem=') for y in x.split('=', 1)[1].split()]
     check(set(hides) == {'/storage:ro', '/flash:ro', '/var:ro', '/run:ro', '/media:ro'}, 'files: %s does not hide %s' % (name, hides))
-    check('InaccessiblePaths=-/sys/firmware' in lines(name + '.service'), 'files: %s sees the variables of the firmware' % name)
+    # (NoExecPaths=/ is of what is mounted when it is applied: the /dev/shm that PrivateDevices= makes, and a /tmp of its own, are apart)
+    check('InaccessiblePaths=-/sys/firmware -/dev/shm -/dev/mqueue' in lines(name + '.service'), 'files: %s sees the variables of the firmware or the shared memory' % name)
+    check({'NoExecPaths=/ /tmp -/var/tmp', 'ExecPaths=/usr'} <= set(lines(name + '.service')), 'files: %s could run what it writes' % name)
 
 
 def part(name, section):
