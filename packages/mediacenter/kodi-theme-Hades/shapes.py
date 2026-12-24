@@ -17,6 +17,7 @@ over.png               the ground above the rows, once they move under the menu
 fade.png               the darkness below the name on a picture
 guide-veil.png         the darkness on the picture behind the guide: the left side and all below the words
 bar.png                a thin line with round ends, border="5"
+stripe.png             a line that stands, with round ends, for the kind of a programme, border="3"
 now.png, now-down.png  the moment on the guide, border="4,48,20,20" and "156,4,20,20"
 switch-*.png           the switch of a setting, also as it looks on the light plate of the focus"""
 import sys
@@ -89,6 +90,7 @@ save("over.png", np.repeat(1 - np.clip((y - 150) / 80, 0, 1) ** 0.8, 8, 1))
 wide = cover(edge(1520 + 80, 732, 40))[:, 80:]
 save("mask-continue.png", wide * np.clip((np.arange(1520)[None, :] + 0.5) / 420, 0, 1) ** 1.5)
 save("bar.png", cover(edge(16, 10, 5)))
+save("stripe.png", cover(edge(6, 16, 3)))
 # a key has its own room around it: the rows of the keyboard have none between them
 save("key-face.png", np.pad(cover(edge(56, 56, 18)), 4))
 

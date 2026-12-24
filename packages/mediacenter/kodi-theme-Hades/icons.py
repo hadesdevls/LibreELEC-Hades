@@ -287,7 +287,7 @@ for name, icon in {
     "record": Icon(MARK).ring(60, 60, 48).coloured(60, 60, 25, RED),
     "recorded": Icon(MARK).box(10, 20, 110, 100, 14).solid((49, 44), (49, 76), (76, 60), round_by=4),
     "archive": restart(MARK).solid((55, 46), (55, 74), (78, 60), round_by=3),
-    "new": Icon(MARK).line((60, 22), (60, 98)).line((27, 41), (93, 79)).line((93, 41), (27, 79)),
+    "new": Icon(MARK).dot(60, 60, 33),
     "timer": clock(MARK),
     "timer-off": clock(MARK).slash(),
     "timer-error": clock(MARK).badge("x", RED),
