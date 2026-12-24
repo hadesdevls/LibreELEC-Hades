@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * The colour matching functions of the CIE 1931 standard observer (2 degrees), from 360 to 830 nm every nm: the values
- * of ISO/CIE 11664-1, as ArgyllCMS 3.5.0 has them (xicc/xspect.c, Copyright 2000 - 2013 Graeme W. Gill).
+ * of ISO/CIE 11664-1, as ArgyllCMS 3.5.0 has them (xicc/xspect.c, Copyright 2000 - 2006 Graeme W. Gill).
  */
 #ifndef HADES_METER_OBSERVER_H
 #define HADES_METER_OBSERVER_H
