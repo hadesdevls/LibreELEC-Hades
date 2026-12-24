@@ -35,9 +35,9 @@
 #            sb-update-device: the drive that was confirmed; sector-*: a disk of sectors of 4096 bytes; policy-half*:
 #            a policy published in part)
 #   raidinfo tools/hades-raid-info/hades-raid-info.py, which reads how the RAID of an AMD motherboard describes itself, on
-#            disks that are files (raid_info_test.py): it opens them to read only and reads the two areas that it says; the
-#            marks and numbers of a description come out, and no name, serial number or text of the disks; each of its 7
-#            mutations must fail
+#            disks that are files (raid_info_test.py): it opens them to read only and reads the three areas that it says; the
+#            marks and numbers of a description come out, and no name, serial number or text of the disks; and it says which
+#            disks LibreELEC Hades leaves alone; each of its 10 mutations must fail
 #   beside   packages/tools/installer/scripts/hades-beside, which puts LibreELEC Hades in the free space of a disk that has
 #            another system and takes it away again, on disks that are files and a firmware that is a folder
 #            (beside_test.py): what is refused (Windows, RAID, a table that is not whole twice...), that nothing of the
@@ -174,7 +174,7 @@ stage_raidinfo() {
   rg_log "$L" $RG_PY "$HERE/raid_info_test.py" "$T/$S" "$RG_W/raid-info"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item raid-info "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  mutations raid-info "$L" R 7
+  mutations raid-info "$L" R 10
   rg_rm "$T"
 }
 

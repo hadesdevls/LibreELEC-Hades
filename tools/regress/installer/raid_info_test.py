@@ -4,7 +4,7 @@
 """What tools/hades-raid-info/hades-raid-info.py reads of a disk and what it writes down of it, on files made here: disks
 with a RAID description made up for the test between things that must not come out (names, a serial number, a document, the
 file names of a Windows file system). Every read and every open of the program is seen: it opens to read only, and reads
-nothing but the two areas that it says. No disk of this PC is opened.
+nothing but the three areas that it says. No disk of this PC is opened.
 
 usage: raid_info_test.py <hades-raid-info.py> <work folder>
 """
@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 sys.dont_write_bytecode = True
 PROGRAM, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 S = 512
-SECTORS = 140000
+SECTORS = 160000
 SECRETS = ('S6PNNX0T123456', 'Family photos', 'passport-scan.pdf', 'holiday in Rome', 'MyRaidVolume')
 failed = 0
 
@@ -47,6 +47,17 @@ def disk(member):
     # files between the areas that are read, and into the last one: a document, noise, and file names as NTFS writes them
     b[5000 * S:5010 * S] = b'ZQXJ holiday in Rome ' * 243 + bytes(17)
     b[4000 * S:4001 * S] = rnd.randbytes(S)
+    # another made up at 10 MiB, with things that must not come out in it, and a document after it
+    e = bytearray(S)
+    e[:8] = b'TESTTEN!'
+    struct.pack_into('<IIQ', e, 16, 7, member, 0x0102030405060708)
+    e[64:64 + 34] = 'passport-scan.pdf'.encode('utf-16-le')
+    e[110:124] = b'S6PNNX0T123456'
+    b[20480 * S:20481 * S] = e
+    b[20490 * S:20500 * S] = b'ZQXJ holiday in Rome ' * 243 + bytes(17)
+    # and one just before and one just after what is read, which stay unread
+    for at in (16383, 24576):
+        b[at * S:at * S + 8] = b'OUTSIDE!'
     at = (SECTORS - 5000) * S
     b[at:at + 40 * S] = rnd.randbytes(40 * S)
     b[at + 40 * S:at + 41 * S] = (b'holiday in Rome, all of it. ' * 19)[:S]
@@ -134,7 +145,8 @@ def everything(path, quiet=False):
     ok(rc == 0 and text and [open(p, 'rb').read() for p in paths] == RAW, 'two disks are read, and are the same afterwards')
     ok(all(f & 3 == os.O_RDONLY for p, f in opens if p in paths) and [p for p, f in opens if f & 3 != os.O_RDONLY] == ['hades-raid-info.txt'] and
        sum(p in paths for p, _ in opens) == 2, 'the disks are opened to be read only; the one file that is written is the text')
-    ok(reads and all(at + n <= 2048 * S or at >= (SECTORS - 131072) * S for at, n in reads), 'nothing is read but the first 2048 sectors and the last 131072')
+    ok(reads and all(at + n <= 2048 * S or (at >= 16384 * S and at + n <= 24576 * S) or at >= (SECTORS - 131072) * S for at, n in reads),
+       'nothing is read but the first 2048 sectors, those from 8 to 12 MiB and the last 131072')
     ok(os.path.exists(out) and os.stat(out).st_mode & 0o777 == 0o600, 'only who runs it can read the text file')
     low = text.lower()
     hexed = [w.encode().hex(' ') for w in SECRETS] + [' '.join(f'{c:02x}' for c in w.encode('utf-16-le')) for w in SECRETS]
@@ -142,6 +154,8 @@ def everything(path, quiet=False):
        not any(h[:11] in low for h in hexed if h[:11] != '46 61 6d 69'), 'no name, serial number, file name or text of the disks comes out, not even as bytes')
     ok('54 45 53 54 52 41 49 44' in low and '02 00 00 00 00 00 00 00 00 01 00 00 00 08' in low and '02 00 00 00 01 00 00 00 00 01 00 00 00 08' in low,
        'the mark and the numbers of the description are there, for both disks')
+    ok(low.count('54 45 53 54 54 45 4e 21') == 2 and '07 00 00 00 01 00 00 00 08 07 06 05 04 03 02 01' in low and '10.000 MiB from the start (sector 20480)' in text and
+       '4f 55 54 53 49 44 45' not in low, 'and those of the one at 10 MiB; nothing of what is beside the part that is read there')
     ok('3 sectors from the end' in text and f'made for a disk of {2 * (SECTORS - 4096)} sectors' in text and '1 in use' in text and
        'larger or smaller than this disk' in text, 'where it is, and that the partition table is of a larger disk')
     ok('a known form' not in text, 'no known form is said where there is none')
@@ -181,6 +195,25 @@ def everything(path, quiet=False):
     lines, unseen = m.show_pc(sys_root)
     ok(unseen and len(lines) == 3 and '1022:43bd  class 010401  no driver' in lines[1] and '1022:7905  class 010400  driver ahci' in lines[2],
        'the controller without a driver is said, and one that is not RAID is not')
+    d = os.path.join(sys_root, 'bus/pci/devices/0000:02:00.1')
+    os.symlink(os.path.join(sys_root, 'bus/pci/drivers/ahci'), os.path.join(d, 'driver'))
+    lines, unseen = m.show_pc(sys_root)
+    ok(not unseen, 'nothing is missing where each controller has its driver')
+    open(os.path.join(d, 'hades_raid_disks'), 'w').write('ata7.00 hidden other-size 500107862016 Samsung SSD 860\nata8.00 shown own 1000204886016 WDC WD10\n')
+    lines, unseen = m.show_pc(sys_root)
+    ok(unseen and lines[2] == '    left alone (other-size): Samsung SSD 860, 500.1 GB' and lines[3] == '    shown (own): WDC WD10, 1.00 TB',
+       'what LibreELEC Hades leaves alone is said, by the model')
+
+    # disks that are so small that the end begins before 12 MiB, or before 8: read once, and inside
+    for sectors in (131072 + 20000, 131072 + 5000, 131072, 2048):
+        asked = []
+
+        def small(at, n):
+            asked.append((at, n))
+            return bytes(n)
+        m.look(small, sectors, 'x')
+        spans = sorted((at, at + n) for at, n in asked if n)
+        ok(all(a[1] <= b[0] for a, b in zip(spans, spans[1:])) and spans[-1][1] <= sectors * S, f'a disk of {sectors} sectors is read inside, and nothing twice')
 
 
 MUTATIONS = (
@@ -188,6 +221,9 @@ MUTATIONS = (
     ('texts of Windows are not covered', 'for step in (1, 2):', 'for step in (1,):'),
     ('the disks are opened to be written', 'os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK', 'os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK'),
     ('more of the disk is read', 'HEAD, TAIL = 2048, 131072', 'HEAD, TAIL = 4096, 131072'),
+    ('more is read around 10 MiB', 'MIDDLE = 16384, 24576', 'MIDDLE = 16383, 24577'),
+    ('the part around 10 MiB is not described', "    lines += [f'  the {count} sectors nearest to 10 MiB", "    bytes_of = []\n    lines += [f'  the {count} sectors nearest to 10 MiB"),
+    ('the disks left alone are not said', "'left alone') + f' ({x[2]})", "'shown') + f' ({x[2]})"),
     ('sectors of files come out', "        return 'description'\n    return 'data'", "        return 'description'\n    return 'description'"),
     ('anybody can read the text', '0o600', '0o644'),
     ('a text that is there is replaced', 'os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW', 'os.O_CREAT | os.O_TRUNC'),

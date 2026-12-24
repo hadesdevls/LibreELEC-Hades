@@ -100,9 +100,24 @@ The folder of that start then tells what each socket saw at the start (`1-minute
 
 ## The RAID of an AMD motherboard
 
-Linux has no driver for the RAID that AMD motherboards make, so LibreELEC Hades cannot read the files on such disks. To learn how it describes itself there is a small program in the source tree, `tools/hades-raid-info/hades-raid-info.py`. It is not in the image, and it only reads: `python3 hades-raid-info.py` lists the RAID controllers and the disks, and with the names of disks it looks at the first 1 MiB and the last 64 MiB of each one, where a RAID keeps its description.
+A motherboard with an AMD chipset can have its SATA ports in RAID mode. Since 3.0, with the internal disks shown, LibreELEC Hades shows a disk of such a PC when it is certain that it is a disk on its own, and only to be read: nothing is ever written to it. The other disks are left exactly as they are. *Settings > LibreELEC > System > Internal disks > Internal disks that are shown* says which ones and why, and so does the kernel log, on the lines with `controller in RAID mode`:
 
-It writes one text file, `hades-raid-info.txt`: the model and size of each disk (never its serial number), whether there is a partition table, which stretches are empty, and up to 64 sectors near the end that look like a description, with the names that are in them covered. It sends nothing. Read the file before you give it to anybody.
+| In the kernel log | What it means |
+| --- | --- |
+| on its own, shown read only | The disk has a GPT partition table whole at its start and again at its very end, both equal, with everything inside the disk |
+| its table is that of a disk of another size | It holds the start of a volume that is larger or smaller than the disk: it is part of a RAID |
+| another disk has the same table, as in a mirror | One of the disks of a mirror (RAID 1) |
+| it has no table of partitions | A part of a RAID, or an empty disk: nothing on it says which |
+| the two copies of its GPT are not both whole and equal, or its table does not follow the rules of a GPT | It may be part of a RAID, so it is left alone |
+| an MBR has no copy that shows that the disk is on its own | The older kind of partition table is at the start of the disk only, and a disk of a RAID can start the same way. Nothing is wrong with the disk |
+| a volume here lacks disks, and this may be one of them | Another disk starts a volume that is larger than all the parts found, so a disk that looks whole may be one of its parts |
+| it could not be read | The disk gave an error, or did not answer in 15 seconds |
+
+If the disks of the PC are not used as a RAID, its firmware settings may offer AHCI instead of RAID for the SATA ports, and LibreELEC Hades then sees them as it does on any PC. Do not change it only for this: a Windows that was installed in RAID mode may not start until it is changed back, and a RAID needs that mode.
+
+The files on the RAID itself cannot be read: AMD does not publish how it is written on the disks, and Linux has no driver for it. To learn how it describes itself there is a small program in the source tree, `tools/hades-raid-info/hades-raid-info.py`. It is not in the image, and it only reads: `python3 hades-raid-info.py` lists the RAID controllers and the disks, and with the names of disks it looks at three parts of each one: the first 1 MiB, the 4 MiB around 10 MiB, and the last 64 MiB. AMD does not say where the description is; these are the places to look at first. A disk that LibreELEC Hades leaves alone can be read by it in another PC or in a USB adapter: do not mount it, repair it or format it there, whatever that system offers.
+
+It writes one text file, `hades-raid-info.txt`: the model and size of each disk (never its serial number), whether there is a partition table, which stretches are empty, and up to 64 sectors near the end and 64 around 10 MiB that look like a description, with the names that are in them covered. It sends nothing. Read the file before you give it to anybody.
 
 ## What the filter takes out
 

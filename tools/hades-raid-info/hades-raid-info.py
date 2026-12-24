@@ -13,14 +13,15 @@ you can read whole before you give it to anybody.
   sudo python3 hades-raid-info.py /dev/sdX [/dev/sdY]    reads those disks and writes hades-raid-info.txt here
   python3 hades-raid-info.py image.bin                   the same from a file with the whole contents of a disk
 
-What it reads of a disk, and nothing else: its first 2048 sectors (1 MiB) and its last 131072 (64 MiB).
+What it reads of a disk, and nothing else: its first 2048 sectors (1 MiB), the 8192 (4 MiB) from 8 to 12 MiB after its
+start, and its last 131072 (64 MiB). AMD does not say where the description is: these are the places to look at.
 What it writes down:
   - the model and the size of the disk, never its serial number;
   - whether it starts with a partition table, and for what size of disk that table was made: no names, no identifiers;
-  - which stretches of those two areas are empty, and which are not;
-  - the bytes of up to 64 sectors near the end that look like the description of a RAID (many zeros, few text). Every
-    text of 4 letters or more in them is covered with "..", after the first 8 bytes: names, serial numbers and paths do not
-    come out. Files, photos and the like look nothing like that, and are only counted.
+  - which stretches of those three areas are empty, and which are not;
+  - the bytes of up to 64 sectors near the end, and of up to 64 around 10 MiB, that look like the description of a RAID
+    (many zeros, few text). Every text of 4 letters or more in them is covered with "..", after the first 8 bytes: names,
+    serial numbers and paths do not come out. Files, photos and the like look nothing like that, and are only counted.
 What it never does: write to a disk, mount one, load or change a driver, or send anything. Disks are opened to be read
 only. The text file is new (it does not replace one that is there) and only you can read it.
 '''
@@ -35,7 +36,8 @@ import sys
 
 SECTOR = 512
 HEAD, TAIL = 2048, 131072   # the sectors that are read at the start and at the end
-SHOWN = 64                  # the sectors whose bytes are written down, at most
+MIDDLE = 16384, 24576       # the first sector that is read around 10 MiB, and the one after the last
+SHOWN = 64                  # the sectors whose bytes are written down, at most, at the end and around 10 MiB
 BLKGETSIZE64 = 0x80081272
 OUT = 'hades-raid-info.txt'
 
@@ -165,6 +167,16 @@ def runs(data, first):
     return out
 
 
+def described(data, first, order, name):
+    '''The bytes of the sectors of data that look like a description, SHOWN of them at most, taken in this order.'''
+    shown = [i for i in order if kind(data[i * SECTOR:(i + 1) * SECTOR]) == 'description'][:SHOWN]
+    lines = []
+    for i in shown:
+        lines.append(f'    {name(i)} (sector {first + i}):')
+        lines += covered(data[i * SECTOR:(i + 1) * SECTOR])
+    return len(shown), lines
+
+
 def look(read, sectors, name):
     '''The lines that say what a disk of so many sectors, read through read(first byte, bytes), has.'''
     lines = [f'== {name}: {sectors} sectors ({human(sectors * SECTOR)})']
@@ -174,14 +186,17 @@ def look(read, sectors, name):
     m = min(TAIL, sectors - n)
     start = sectors - m
     tail = read(start * SECTOR, m * SECTOR)
-    if len(head) != n * SECTOR or len(tail) != m * SECTOR:
+    # (on a disk that is so small that the end begins before 12 MiB, what is left between the two)
+    place = min(MIDDLE[0], start)
+    middle = read(place * SECTOR, (min(MIDDLE[1], start) - place) * SECTOR) if place < start else b''
+    if len(head) != n * SECTOR or len(tail) != m * SECTOR or len(middle) != max(min(MIDDLE[1], start) - place, 0) * SECTOR:
         raise OSError(errno.EIO, 'the disk gave less than it is long')
     for what, mark, places in KNOWN:
         for back, at in places:
             o = (m - back) * SECTOR + at
             if 0 <= o and tail[o:o + len(mark)] == mark:
                 lines.append(f'  the description of a RAID of a known form: {what}, {back} sectors from the end')
-    for title, data, first in (('start', head, 0), ('end', tail, start)):
+    for title, data, first in (('start', head, 0), ('part around 10 MiB', middle, place), ('end', tail, start)):
         found = runs(data, first)
         lines.append(f'  the {title} of the disk, by stretches of sectors' + (' (counted from the end)' if title == 'end' else '') + ':')
         # (a disk full of files has thousands: the ones nearest to the end of the disk, or to its start, say what is wanted)
@@ -190,11 +205,12 @@ def look(read, sectors, name):
             lines.append(f'    ({len(found) - len(few)} more stretches, not listed)')
         for a, b, k in few:
             lines.append(f'    {sectors - a:>7} to {sectors - b:>7}  {k}' if title == 'end' else f'    {a:>7} to {b:>7}  {k}')
-    shown = [i for i in range(m - 1, -1, -1) if kind(tail[i * SECTOR:(i + 1) * SECTOR]) == 'description'][:SHOWN]
-    lines.append(f'  the {len(shown)} sectors nearest to the end that look like a description, without their texts:')
-    for i in shown:
-        lines.append(f'    {m - i} sectors from the end (sector {start + i}):')
-        lines += covered(tail[i * SECTOR:(i + 1) * SECTOR])
+    count, bytes_of = described(tail, start, range(m - 1, -1, -1), lambda i: f'{m - i} sectors from the end')
+    lines += [f'  the {count} sectors nearest to the end that look like a description, without their texts:'] + bytes_of
+    ten = 10 * 1048576 // SECTOR
+    count, bytes_of = described(middle, place, sorted(range(len(middle) // SECTOR), key=lambda i: abs(place + i - ten)),
+                                lambda i: f'{(place + i) * SECTOR / 1048576:.3f} MiB from the start')
+    lines += [f'  the {count} sectors nearest to 10 MiB that look like a description, without their texts:'] + bytes_of
     return lines
 
 
@@ -215,9 +231,21 @@ def show_pc(sys_root='/sys'):
     found = controllers(sys_root)
     for address, ids, cls, driver in found:
         lines.append(f'  {address}  {ids}  class {cls}  ' + (f'driver {driver}' if driver else 'no driver: Linux does not see the disks on it'))
+        lines += ['    ' + x for x in hades(address, sys_root)]
     if not found:
         lines.append('  none that says so')
-    return lines, any(d is None for _, _, _, d in found)
+    return lines, any(d is None or any(x.startswith('left alone') for x in hades(a, sys_root)) for a, _, _, d in found)
+
+
+def hades(address, sys_root='/sys'):
+    '''What LibreELEC Hades says of the disks of a controller in RAID mode: which it shows and which it leaves alone.'''
+    try:
+        with open(os.path.join(sys_root, 'bus/pci/devices', address, 'hades_raid_disks'), errors='replace') as f:
+            rows = [x.split(None, 4) for x in f.read().splitlines()]
+    except OSError:
+        return []
+    return [('shown' if x[1] == 'shown' else 'left alone') + f' ({x[2]}): {x[4] if len(x) > 4 else "no model"}, {human(int(x[3]))}'
+            for x in rows if len(x) > 3 and x[3].isdigit()]
 
 
 def main(argv):
@@ -234,7 +262,8 @@ def main(argv):
         for name, model, size in disks():
             print(f'  /dev/{name}  {model or "(no model)"}  {human(size)}')
         if unseen:
-            print('The disks of a controller without a driver are not in that list, and this program does not touch the controller.\n'
+            print('The disks of a controller without a driver, and those that LibreELEC Hades leaves alone, are not in that list,\n'
+                  'and this program does not touch the controller.\n'
                   'A disk of that RAID can be read in a USB adapter, one at a time, with the PC off when you take it out:\n'
                   'do not mount it, repair it or format it, whatever the system offers, and put it back where it was.')
         print('Name the disks of the RAID to read them: sudo python3 hades-raid-info.py /dev/sdX /dev/sdY')
