@@ -151,7 +151,7 @@ CASES = ('ab', 'ob', 'bo', 'ab-sb', 'ob-sb', 'bo-sb')
 # (its name, the case that must fail, the steps that are cut, what is wrong, the text and what is in its place)
 MUTANTS = (
     ('C1', 'ab', r'KERNEL', 'an update cut short is not taken back',
-     '  [ -f "$HADES_FLASH_JOURNAL" ] || return 0\n  hades_update_tell', '  return 0\n  hades_update_tell'),
+     '  [ -f "$HADES_FLASH_JOURNAL" ] || return 0\n  hades_screen_busy', '  return 0\n  hades_screen_busy'),
     ('C2', 'ab', r'KERNEL', 'the new system is written with no journal',
      '  # (the system of before runs from SYSTEM: not any more', '  rm -f "$HADES_FLASH_JOURNAL"\n  # (the system of before runs from SYSTEM: not any more'),
     ('C3', 'ab-sb', r'^nothing$', 'the system in use keeps the file of the one of before, and there is no room for the new one',

@@ -74,6 +74,7 @@ debug_shell() {
     echo "### No debugging shell for boot step $BOOT_STEP: it needs a yes at the computer ###"
     return 1
   fi
+  screen_off text
   echo "### Starting debugging shell for boot step: $BOOT_STEP... type  exit  to quit ###"
   hades_tpm_end
 
@@ -109,10 +110,152 @@ hades_stop() {
   echo "*** LibreELEC Hades stops here: $1 ***" >&2
   echo "Press Enter to turn the computer off (it turns off by itself in ten minutes)." >&2
   { echo "hades: stopped in $BOOT_STEP: $1" >/dev/kmsg || echo "hades: stopped in $BOOT_STEP: $1" >/sysroot/dev/kmsg; } 2>/dev/null
+  hades_screen_stop "$1"
   read -t 600 HADES_STOP_KEY
   /usr/bin/busybox sync
   /usr/bin/busybox poweroff -f
   while :; do /usr/bin/busybox sleep 60; done
+}
+
+# Hades: the screens of the init, over the text that it writes all the same (screen_new and the others: /functions). The
+# picture of the start is what they come from and go back to: HADES_SPLASH, as load_splash chose it.
+HADES_SPLASH="fit /splash/splash"
+HADES_CARDS=""
+HADES_SCREEN_WAS=""
+
+# what a screen that stops the start offers: help on the phone
+hades_screen_help() {
+  screen_line card - plain
+  screen_line code
+  screen_line cardtitle 34744
+  screen_line cardline 34745
+}
+
+# the start stops, and the computer turns off (hades_stop: $1, why, in the words of the log)
+hades_screen_stop() {
+  screen_off next
+  screen_new side "$(screen_lang)"
+  screen_line title 34740
+  case "$1" in
+    *"allowed at the computer"*) screen_line line 34741 ;;
+    # (both were asked about as well)
+    "the kernel refused the seal: "* | "the Secure Boot key of this computer is not"*)
+      screen_line line 34741
+      screen_line line "$(screen_text "$1")"
+      ;;
+    *) screen_line line "$(screen_text "$1")" ;;
+  esac
+  screen_line card off on
+  screen_line cardtitle 34742
+  screen_line cardline 34743
+  hades_screen_help
+  screen_on count 600
+}
+
+# something goes on, and how long it takes is not known: its title, and the line under it
+hades_screen_busy() {
+  screen_new ring "$(screen_lang)"
+  screen_line title $1
+  [ -z "$2" ] || screen_line line $2
+  screen_on spin
+}
+
+# The picture of the start again, over whatever a screen left, with the cards of this start on it (hades_screen_card).
+# The system draws the same once its graphics driver is there (/usr/lib/hades-picture/boot-picture), from the scene in
+# /dev/.hades_picture, which says too that the console took the screen only for a moment. 1: not drawn
+hades_screen_back() {
+  local how="${HADES_SPLASH%% *}" here="${HADES_SPLASH#* }" there keep=/dev/.hades_picture
+  screen_can || return 1
+  # (where the picture is for the system; and here, once the boot partition is mounted in it)
+  there=$here
+  [ "$there" != /splash/splash ] || there=/usr/share/splash/splash
+  case "$here" in
+    /flash/*) [ ! -f "/sysroot/flash/$IMAGE_SYSTEM" ] || here=/sysroot$here ;;
+  esac
+  rm -f $keep
+  if [ -n "$HADES_CARDS" ]; then
+    screen_new card "$(screen_lang)"
+    ( umask 077 && echo "${SCREEN_HEAD}splash$SCREEN_TAB$there$SCREEN_TAB$how$HADES_CARDS" >$keep )
+    echo "${SCREEN_HEAD}splash$SCREEN_TAB$here$SCREEN_TAB$how$HADES_CARDS" | hades-picture init scene >/dev/null 2>&1
+  else
+    ( umask 077 && : >$keep )
+    hades-picture init $how $here >/dev/null 2>&1
+  fi
+}
+
+# a card over the picture of the start: its picture, its title ("-": none), its line and what that says. 1: not drawn
+hades_screen_card() {
+  HADES_CARDS="$HADES_CARDS
+card$SCREEN_TAB$1${SCREEN_TAB}plain"
+  [ "$2" = - ] || HADES_CARDS="$HADES_CARDS
+cardtitle$SCREEN_TAB$2"
+  HADES_CARDS="$HADES_CARDS
+cardline$SCREEN_TAB$3${4:+$SCREEN_TAB$(screen_word "$4")}"
+  hades_screen_back
+}
+
+# a question comes, with a screen of its own; and after it, the screen that was there, or the picture of the start
+hades_screen_ask() {
+  HADES_SCREEN_WAS=""
+  [ -z "$SCREEN" ] || HADES_SCREEN_WAS=$SCREEN_HEAD
+  screen_off next
+}
+
+hades_screen_answered() {
+  if [ -n "$HADES_SCREEN_WAS" ]; then
+    SCREEN_HEAD=$HADES_SCREEN_WAS HADES_SCREEN_WAS=""
+    screen_on spin
+  else
+    hades_screen_back
+  fi
+}
+
+# The screens of an update: what it is doing, in four steps; and why it is not installed ($1 the reason of
+# hades_update_result, or a text; $2 the MB missing), over the countdown that follows
+hades_screen_update() {
+  local from="" to=""
+  screen_new ring "$(screen_lang)"
+  screen_line title 34715
+  from=$(hades_version_of /sysroot)
+  to=$(hades_version_of /update)
+  if [ -n "$from" ] && [ -n "$to" ] && [ "$from" != "$to" ]; then
+    screen_line line 34716 "$from" "$to"
+  else
+    screen_line line 34717
+  fi
+  screen_steps 34718 34719 34720 34721
+  screen_on spin
+}
+
+hades_screen_update_not() {
+  local n=$1
+  case "$1" in
+    storage-room) n=34031 ;;
+    flash-room) n=34032 ;;
+    restored) n=34033 ;;
+    not-restored) n=34034 ;;
+    cut-short) n=34035 ;;
+    damaged) n=34036 ;;
+    unpack-room) n=34037 ;;
+    incompatible) n=34038 ;;
+    other) n=34039 ;;
+  esac
+  screen_new ring "$(screen_lang)"
+  screen_line title 34722
+  screen_line line $n "${2:-0}"
+  screen_on spin
+}
+
+# the version of LibreELEC Hades of the system in $1, as its os-release names it; nothing where it names none
+hades_version_of() {
+  [ -f "$1/etc/os-release" ] && [ ! -L "$1/etc/os-release" ] &&
+    sed -n 's/^PRETTY_NAME="LibreELEC (Hades \([0-9][0-9A-Za-z.-]\{0,15\}\)).*/\1/p' "$1/etc/os-release" | head -n 1
+}
+
+# (a step of the start: whatever screen is still there makes room for the picture of the start)
+hades_screen_end() {
+  screen_off start $HADES_SPLASH
+  return 0
 }
 
 break_after() {
@@ -802,6 +945,7 @@ HADES_UPDATE_RESULT=""
 hades_update_result() { # reason, MB, the line of the screen
   HADES_UPDATE_RESULT="hades-update-result-1 $1 ${2:-0}"
   HADES_UPDATE_RESULT_LINE="$3"
+  hades_screen_update_not "$1" "$2"
   hades_update_result_keep
 }
 
@@ -894,6 +1038,8 @@ hades_update_done() {
   if [ "${disk%%=*}" != "FILE" ]; then
     mount -o remount,ro /flash
   fi
+  screen_step 4
+  screen_put spin
   hades_update_say "KERNEL and SYSTEM are the new ones, read back from the disk"
 }
 
@@ -1193,6 +1339,7 @@ hades_update_flash() {
     /sysroot/etc/os-release 2>/dev/null)
   rm -rf "$HADES_FLASH_OLD"
   mkdir -p "$HADES_FLASH_OLD"
+  screen_step 2
   StartProgress spinner "Keeping a copy of the system of before... "
   if hades_sb_installed && ! hades_roll_plain "$k"; then
     copy_k=$(hades_roll_strip "$k" "$HADES_FLASH_OLD/KERNEL")
@@ -1220,6 +1367,7 @@ hades_update_flash() {
     return 1
   fi
 
+  screen_step 3
   # (the system of before runs from SYSTEM: not any more from here on. Where something still holds its file, the boot
   # partition has no room for the new one: nothing was touched yet, and the system starts again as it was)
   if ! hades_system_umount; then
@@ -1244,6 +1392,7 @@ hades_update_flash() {
   fi
 
   rm -f "$k.new"
+  hades_screen_busy 34724 34717
   hades_update_restore
   case $? in
     0)
@@ -1265,6 +1414,7 @@ hades_update_flash() {
 hades_update_recover() {
   local dev="${disk%%,*}" mounted=0 rc=1
   [ -f "$HADES_FLASH_JOURNAL" ] || return 0
+  hades_screen_busy 34724 34725
   hades_update_tell "hades-update: an update was cut short while it changed the boot partition"
   case "$dev" in
     UUID=* | LABEL=* | /dev/*)
@@ -1303,6 +1453,7 @@ hades_update_recover() {
     hades_update_tell "hades-update: the system of before starts again, from its own kernel"
     do_reboot
   fi
+  screen_off next
   return 0
 }
 
@@ -1376,6 +1527,10 @@ load_splash() {
               /flash/oemsplash*.png) hp="stretch /flash/oemsplash" ;;
             esac
             ;;
+        esac
+        # (what the screens of the init go back to: hades_screen_back)
+        case "$SPLASHIMAGE" in
+          /flash/oemsplash*.png) HADES_SPLASH="stretch /flash/oemsplash" ;;
         esac
         if [ -n "$hp" ] && [ -x /usr/bin/hades-picture ] && splash_said="$(hades-picture init $hp 2>&1)"; then
           splash_said="hades-picture: $splash_said"
@@ -1470,6 +1625,11 @@ do_reboot() {
 }
 
 force_fsck() {
+  screen_new side "$(screen_lang)"
+  screen_line title 34746
+  screen_line line 34747
+  hades_screen_help
+  screen_on count 120
   echo "Filesystem corruption has been detected!"
   echo "To prevent an automatic repair attempt continuing,"
   echo "press any key or power off your system within the next 120 seconds"
@@ -1480,6 +1640,7 @@ force_fsck() {
   if [ $? -ne 0 -o $? -gt 128 ]; then
     echo "Repairing filesystem..."
     echo ""
+    hades_screen_busy 34748 34749
     /usr/sbin/fsck -T -M -y $RUN_FSCK_DISKS
     FSCK_RET=$?
     if [ $(( $FSCK_RET & 8 )) -eq 8 ]; then
@@ -1489,12 +1650,21 @@ force_fsck() {
       echo ""
       echo "Press enter to shutdown now"
       echo ""
+      screen_new side "$(screen_lang)"
+      screen_line title 34750
+      screen_line line 34751
+      screen_line card off on
+      screen_line cardtitle 34742
+      screen_line cardline 34776
+      hades_screen_help
+      screen_on
       read fubar
       poweroff
     fi
     do_reboot
   else
     echo "Shutting down..."
+    screen_put
     sleep 5
     sync
     poweroff
@@ -2693,6 +2863,7 @@ hades_hard_reset() {
   rm -f "$m"
   hades_seal_say "a hard reset was asked for in the settings: the storage $part is made again"
   echo "Resetting to factory defaults: the storage is made again..."
+  hades_screen_busy 34730 34731
   uuid=$(blkid "$part" 2>/dev/null | sed -n 's/.* UUID="\([^"]*\)".*/\1/p')
   label=$(blkid "$part" 2>/dev/null | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p')
   [ -n "$uuid" ] || why="the UUID of its file system could not be read"
@@ -3358,6 +3529,7 @@ hades_update_gate() {
   echo "and it was not approved on this system. It is left in the update folder:"
   echo "LibreELEC Hades asks about it once it has started."
   echo ""
+  hades_screen_update_not 34777
   hades_update_say "not installed, left in the update folder: $(tail -n 1 "$log" 2>/dev/null | sed -e 's/^hades_update: //' -e 's/^not installed: //')"
   return 1
 }
@@ -3869,6 +4041,7 @@ hades_other_prepare() {
   local folder=/storage/.hades-other log=/tmp/hades-other.log detail rc facts=""
   [ ! -L "$folder" ] && [ -d "$folder" ] && [ ! -L "$folder/ready" ] && [ -f "$folder/ready" ] || return 1
   [ -x /sysroot/usr/bin/python3 ] && [ -f "/sysroot$HADES_OTHER_CLIENT" ] || return 1
+  hades_screen_update
   StartProgress spinner "Checking the selected build... "
   rm -f "$log"
   hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_OTHER_CLIENT" take
@@ -4020,6 +4193,8 @@ check_update() {
       # Hades: an update cut short at its very end whose new system stayed (hades_update_recover): its files go
       echo "The update was cut short at its very end, and its new system stays: its files are removed."
       echo ""
+      hades_screen_update
+      screen_step 4
     else
       echo "Failed update detected - performing recovery."
       echo ""
@@ -4034,6 +4209,7 @@ check_update() {
   # on this system (hades_update_gate); otherwise it is left as it is, for the question of the settings add-on (which
   # asks as soon as Kodi has started: a short wait here, at each start while it is not answered, and the kernel log has
   # the reason too)
+  hades_screen_update
   if ! hades_update_gate; then
     StartProgress countdown "Normal startup in 5s... " 5 "NOW"
     return 0
@@ -4231,6 +4407,8 @@ check_update() {
   fi
 
   mount_part "$UPDATE_DIR/$UPDATE_SYSTEM" "/update" "ro,loop"
+  # (the two versions are known now)
+  hades_screen_update
 
   # Verify that the new update is compatible with the current system - this should avoid creating
   # non-booting systems after (for example) an RPi tar is incorrectly applied to an RPi2 system.
@@ -7273,6 +7451,7 @@ hades_seal_prepare() {
   hades_system_down
   if [ -n "$HADES_REQ_RESTART" ]; then
     hades_seal_say "${HADES_RESTART_SAY:-the boot menus were changed (as asked in the settings, or by the switch of the diagnostics): the system starts again, from them}"
+    [ -n "$HADES_RESTART_SAY" ] || hades_screen_busy 34773 34723
     echo "${HADES_RESTART_SAY:-The boot menus were changed as asked: LibreELEC Hades starts again.}"
     hades_back
     sync
@@ -7465,6 +7644,7 @@ for BOOT_STEP in \
     hades_update_anchor \
     check_update \
     hades_update_result_keep \
+    hades_screen_end \
     prepare_sysroot; do
   # (Hades: the step, for the copies of the kernel log: hades_diag_early_log)
   [ -n "$HADES_EARLY_PID" ] && echo "$BOOT_STEP" >/.hades-early-step

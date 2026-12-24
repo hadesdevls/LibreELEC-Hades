@@ -477,6 +477,9 @@ hades_writable_partitions() { echo "$OTHERS_MADE"; }
 hades_films_partition() { echo "$FILMS_SPACE"; }
 hades_key_copies() { :; }
 hades_live_storage() { return 1; }
+hades_menu_lang() { :; }
+hades_screen_busy() { :; }
+screen_lang() { echo en_gb; }
 '''
 
 

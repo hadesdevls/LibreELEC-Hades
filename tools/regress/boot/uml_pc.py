@@ -30,6 +30,7 @@ import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INIT = 'packages/sysutils/busybox/scripts/init'
+FUNCTIONS = 'packages/sysutils/busybox/scripts/functions'
 MARK = '# Do init tasks to bring up system\n'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'HOME': '/', 'MTOOLS_SKIP_CHECK': '1'}
 MOK = 'MokListRT-605dab50-e046-4300-abb6-3dd810dd8b23'
@@ -244,7 +245,11 @@ class Lab:
             c.tree(os.path.join(base, top), top + '/')
         for link, to in (('bin', 'usr/bin'), ('sbin', 'usr/bin'), ('lib', 'usr/lib'), ('lib64', 'usr/lib')):
             c.add(link, 0o120777, to.encode())
-        c.add('functions', 0o100755, get(os.path.join(base, 'functions')).replace(b'read -r -s -t1 &&', b'false &&'))
+        # (the functions of the tree for its init; those of the build folder, 2.0.1, for the init of then)
+        functions = get(os.path.join(self.tree, FUNCTIONS) if verity else os.path.join(base, 'functions')).replace(b'@DISTRONAME@', b'LibreELEC')
+        if functions.count(b'read -r -s -t1 &&') != 1:
+            raise RuntimeError('the functions are not as the test knows them')
+        c.add('functions', 0o100755, functions.replace(b'read -r -s -t1 &&', b'false &&'))
         c.add('init', 0o100755, text.encode())
         c.add('lab_init.sh', 0o100644, get(os.path.join(HERE, 'lab_init.sh')))
         c.add('usr/bin/lab_press', 0o100755, get(self.path('lab_press')))
