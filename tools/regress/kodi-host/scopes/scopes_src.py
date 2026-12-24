@@ -282,6 +282,17 @@ need('texture->UploadFromMemory(' in DLG and 'CGUITexture::DrawQuad(' in DLG and
 render = body(DLG, 'void CGUIDialogHadesScopes::Render()')
 need(0 <= render.find('m_marks.Draw(m_video,') < render.find('CGUIDialog::Render();') < render.find('DrawLight('),
      'the marks on the picture go under the window, and the graphs over it')
+light = ' '.join(body(DLG, 'void CGUIDialogHadesScopes::DrawLight(').split())
+drawer = ' '.join(body(SERVICE, 'void Draw(const std::pair<Pass, Context>& item').split())
+need('if (!BothLights()) { m_film.Draw(where, Faded(FILM, alpha)); m_display.Draw(where, Faded(SCREEN, alpha)); return; }' in light and
+     'return m_film.texture && m_display.texture;' in read('xbmc/dialogs/GUIDialogHadesScopes.h') and
+     'RowsOfLight(h, in != nullptr);' in drawer and 'DrawShape(made->display, ShapeOf(out, c.output, s.scale, w), !in,' in drawer and
+     'BothLights() ? static_cast<float>(LIGHT_SIDE) : 1.0f' in body(DLG, 'void CGUIDialogHadesScopes::DrawTicks('),
+     '(3.0) a light that is alone stands on the foot of its graph, and has all of it')
+heads = re.findall(r'<control type="label">((?:(?!</control>).)*?INFO\[Window\.Property\(hades\.scopes\.(?:brightest|averages)\)\](?:(?!</control>).)*?)</control>',
+                   read('system/hades/scopes/DialogHadesScopes.xml'), re.S)
+need(sum('<itemgap>' not in h and 'IsEmpty(Window.Property(hades.scopes.figures))' in h for h in heads) == 2 and
+     'filmPeak >= 0.0' in body(DLG, 'void CGUIDialogHadesScopes::Numbers()'), '(3.0) no heading without its figure')
 need('player->GetSubtitleVisible()' in body(DLG, 'bool CGUIDialogHadesScopes::MakesRoom() const'),
      'it leaves the place of the subtitles free')
 

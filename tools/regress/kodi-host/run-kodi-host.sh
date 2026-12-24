@@ -2800,6 +2800,8 @@ stage_ux() {
     $'Bar place failures: 0/27\nChanges caught: 6/6' || return 1
   check_summary partial-row ux/partial_row 'a row of which only a part fits in a list of settings' \
     $'Partial row failures: 0/20\nChanges caught: 8/8' || return 1
+  check_summary plain-zero ux/plain_zero 'the value beside a slider: no sign where it is nothing' \
+    $'Values with the wrong sign: 0/11\nChanges caught: 4/4' || return 1
   check_summary pointer-focus ux/pointer_focus 'the arrows of a remote after its pointer went over a button that they cannot reach' \
     $'Pointer focus failures: 0/20\nChanges caught: 7/7' || return 1
   check_summary home-sources-mutants ux/home_sources_mutants '76 changes of the code that those checks must catch' \

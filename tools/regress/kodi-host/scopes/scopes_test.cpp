@@ -590,6 +590,18 @@ static void TheLightOfAScene()
       stands = stands && up.At(x, 49) == 255;
     expect(!drawn && stands && same, "the silhouette drawn: standing on its foot, or hanging from it, and nothing past its end");
   }
+  // the rows of the graph: shared by two lights, with room for the lines between them; or all of one that is alone
+  {
+    bool shared = true, whole = true;
+    for (int rows = 3; rows <= 600; ++rows)
+    {
+      const LightRows two = RowsOfLight(rows, true), one = RowsOfLight(rows, false);
+      shared = shared && two.side > 0 && two.between > 0 && 2 * two.side + two.between == rows;
+      whole = whole && one.side == rows && one.between == 0;
+    }
+    expect(shared && RowsOfLight(200, true).side == 75, "two lights: the same height each, and what is left between them");
+    expect(whole, "a light that is alone has the whole height");
+  }
   // SDR on the scale of an HDR film: its white is not the end of the scale, and nothing of it is past it
   {
     const Signal sdr;
