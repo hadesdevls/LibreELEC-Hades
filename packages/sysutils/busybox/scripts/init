@@ -330,12 +330,13 @@ hades_decision_drop() {
 # checks, asks or tells, as in LibreELEC: hades_off is what each of them looks at.
 # A file that is not signed for this computer (with Secure Boot: its key was changed) only adds, until a person says yes to
 # it again (hades_protection_renew); one that is damaged in both of its copies may have said to ask, so what is new waits
-# for a yes.
+# for a yes. HADES_ASK_NEW: "ask on" was chosen in this start.
 HADES_PROTECTION_READ=""
 HADES_PROTECTION_OLD=""
 HADES_LEVEL=""
 HADES_NOTICES=yes
 HADES_ASK=no
+HADES_ASK_NEW=""
 hades_protection() {
   local t rc
   [ -z "$HADES_PROTECTION_READ" ] || return 0
@@ -5693,8 +5694,8 @@ hades_confirm() {
     HADES_CONFIRM_START=$((HADES_CONFIRM_START + wrong))
     [ $wrong = $tries ] || hades_confirm_count $((total + wrong))
   fi
-  # The selected filename belongs on the screen, not in a shared diagnostic.
-  case "$1" in other | othersb) set -- "$1" ;; esac
+  # The selected filename belongs on the screen, not in a shared diagnostic (nor the names of what a person installed).
+  case "$1" in other | othersb | autorun) set -- "$1" ;; esac
   hades_seal_say "asked: $1${2:+ ($2)}; $(tail -n 1 $log 2>/dev/null)"
   rm -f $log
   clear
@@ -5843,6 +5844,8 @@ hades_boot_forget() {
 #            to be, "seal=on notices=on ask=off dma=off" (those that it does not name stay). What lowers the protection is
 #            asked for here, once for all of it, and without a yes nothing of the request is done; what raises it is not.
 #   clean    "once": this start with nothing of the person's (hades_clean_start). Nothing asked: it lowers nothing.
+#   autorun  "look": an add-on was turned on in Kodi, so what starts by itself is looked at in this start (hades_autorun).
+#            Nothing asked.
 hades_request_file() {
   [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -t "$1" 2>/dev/null | awk '{ print $5 }')" = 0 ]
 }
@@ -5925,6 +5928,8 @@ hades_protect_request() {
       off) echo "$HADES_UNSEALED_TEXT" | hades_decision_keep hades-unsealed && HADES_UNSEALED_IS=yes HADES_UNSEALED_OLD="" ||
              bad="the boot partition could not keep it" ;;
     esac
+    # (one that is on while every protection is off is as if it were chosen now)
+    [ "$ask" != on ] || [ "$HADES_ASK" = yes ] || HADES_ASK_NEW=yes
     HADES_LEVEL=""
     case "$notices" in on) HADES_NOTICES=yes ;; off) HADES_NOTICES=no ;; esac
     case "$ask" in on) HADES_ASK=yes ;; off) HADES_ASK=no ;; esac
@@ -5958,6 +5963,112 @@ hades_protection_say() {
   [ "$HADES_NOTICES" = yes ] && notices=on
   [ "$HADES_ASK" = yes ] && ask=on
   echo "level=$level seal=$seal notices=$notices ask=$ask" >/dev/.hades_protection
+}
+
+# What of the storage starts by itself, and is new or changed since the last start (hades-autorun of the system that
+# runs, whose table names every place): said on this screen, without waiting, and once in Kodi (/dev/.hades_autorun: how
+# it went, and what it is, as JSON), with its name and where it is turned off. With "ask on" it waits for a yes here:
+# without one it is turned off, nothing of it deleted, and not asked about again until it changes or is turned on again.
+# What was seen is a list on the boot partition (the decision hades-autorun), which nothing of the system can write once
+# it is sealed. A storage without one (the first start with this, or a boot partition written anew) counts as seen as it
+# is, but where a person chose to be asked: then what cannot be told from before is asked about, once for all of it. A
+# start in which nothing changed only adds up what is there (hades-autorun-sum, which reads in the list what else counts),
+# and Python is not run. Where it cannot be looked at, that is said once, and up to three starts try again while all of it
+# is as it was ("failed" in the list, with the sum and how many starts); with "ask on" every start says so and tries again.
+hades_autorun() {
+  local prog=/usr/lib/libreelec/hades-autorun d=/tmp/hades-autorun f=$HADES_STORE/.hades-starts sum kept rc how="" look="" said=told n=0
+  rm -f /dev/.hades_autorun
+  if [ -e "$HADES_REQ/autorun" ] || [ -L "$HADES_REQ/autorun" ]; then
+    look=yes
+    rm -f "$HADES_REQ/autorun"
+  fi
+  [ "$LIVE" != yes ] && [ -x /sysroot$prog ] && [ -x /sysroot/usr/bin/python3 ] || return 0
+  hades_protection
+  if [ "$HADES_NOTICES" != yes ] && [ "$HADES_ASK" != yes ]; then
+    # (nothing is told: once it is again, what is there then counts as seen)
+    [ ! -e /sysroot/flash/hades-autorun ] && [ ! -e /sysroot/flash/hades-autorun.2 ] || hades_decision_drop hades-autorun
+    return 0
+  fi
+  kept=$(hades_decision hades-autorun)
+  rc=$?
+  if [ $rc = 3 ] && [ "$HADES_ASK" != yes ]; then
+    # (the key of this computer was changed: who changed the list would have taken it away as well)
+    kept=$(hades-verity get /sysroot/flash hades-autorun 2>/dev/null)
+    rc=0 look=yes
+  fi
+  sum=$(echo "$kept" | hades_system $prog-sum 2>/dev/null)
+  # (the sum only saves the time of looking at each thing)
+  [ ${#sum} = 64 ] || sum=none look=yes
+  if [ $rc = 0 ]; then
+    # (what was told in a start whose interface never came up, as one cut off, nobody has read: it is told again)
+    if [ "$HADES_ASK" != yes ] && [ -f "$f" ] && [ ! -L "$f" ] && echo "$kept" | grep -q ' t '; then
+      case "$(dd if="$f" bs=8 count=1 2>/dev/null)" in 2 | 3 | asked) how=again look=yes ;; esac
+    fi
+    if [ "$HADES_ASK" != yes ]; then
+      n=$(echo "$kept" | sed -n "s/^failed $sum \\([1-3]\\)\$/\\1/p" | head -n 1)
+      # (without its sum, nobody knows whether something changed since: it is looked at in each start)
+      [ "$n" != 3 ] || [ "$sum" = none ] || return 0
+    fi
+    # (no look ended yet: hades-autorun counts what is there as seen, but for who chose to be asked, as below)
+    if [ "$HADES_ASK" = yes ] && [ -z "$HADES_ASK_NEW" ] && ! echo "$kept" | grep -q '^table '; then
+      how=damaged look=yes
+    fi
+    [ -n "$look" ] || [ "$(echo "$kept" | head -n 1)" != "sum $sum" ] || return 0
+  elif [ "$HADES_ASK" = yes ] && [ -z "$HADES_ASK_NEW" ]; then
+    how=damaged kept=""
+  else
+    how=first kept=""
+  fi
+  rm -rf $d
+  ( umask 077 && mkdir $d && echo "$kept" >$d/kept ) || return 0
+  if ! hades_system /usr/bin/python3 -I $prog check $d "$sum" $how </dev/null 2>$d/log || [ ! -s $d/list ]; then
+    hades_seal_say "what starts by itself could not be looked at: $(tail -n 1 $d/log 2>/dev/null)"
+    if [ "$HADES_ASK" = yes ]; then
+      # (who chose to be asked is told that nothing was)
+      printf 'failed\n[]\n' >/dev/.hades_autorun
+    else
+      # (what was seen before stays: once it can be looked at, what is new since then is told)
+      { echo "sum none"; echo "failed $sum $((${n:-0} < 3 ? ${n:-0} + 1 : 3))"
+        grep -v '^sum \|^failed ' $d/kept; } >$d/list
+      if [ -z "$n" ] || [ "$n" = 0 ]; then
+        printf 'unseen\n[]\n' >/dev/.hades_autorun
+        echo
+        hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm say 34691 --lang "$(hades_confirm_lang)" 2>/dev/null
+        echo
+      fi
+      hades_decision_keep hades-autorun <$d/list
+    fi
+    rm -rf $d
+    return 0
+  fi
+  if [ -s $d/new ] && [ "$HADES_ASK" = yes ]; then
+    said=allowed
+    if ! hades_confirm autorun "$(cat $d/names)"; then
+      said=refused
+      hades_system /usr/bin/python3 -I $prog refuse $d </dev/null 2>$d/log ||
+        hades_seal_say "something that starts by itself and was not allowed could not all be turned off: $(tail -n 1 $d/log 2>/dev/null)"
+      sync
+    fi
+  fi
+  # (the list says now what else the sum looks at)
+  sum=$(hades_system $prog-sum <$d/list 2>/dev/null)
+  [ ${#sum} = 64 ] || sum=none
+  sed "1s/.*/sum $sum/" $d/list >$d/list.now && mv $d/list.now $d/list
+  # (said here before it is kept, so that a power cut in between has it said again; where it cannot be kept, too)
+  if [ -s $d/new ] && [ $said = told ]; then
+    echo
+    hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm say 34662 --detail "$(cat $d/names)" \
+      --lang "$(hades_confirm_lang)" 2>/dev/null
+    echo
+  fi
+  # (the count of the starts first, which says whether this one was read)
+  [ ! -s $d/new ] || sync
+  hades_decision_keep hades-autorun <$d/list
+  if [ -s $d/new ]; then
+    { echo "$said"; cat $d/new; } >/dev/.hades_autorun
+    hades_seal_say "new or changed since the last start, and it starts by itself: $said; in the settings, Things that start by themselves"
+  fi
+  rm -rf $d
 }
 
 # This start with nothing of the person's: the storage of the system is a new one in memory, as in Live, and the storage of
@@ -6473,6 +6584,7 @@ hades_decisions_read() {
   HADES_AGAIN_BOOT=$(hades_decision_lines $HADES_BOOT_ALLOWED)
   HADES_AGAIN_SCRIPTS=$(hades_decision_lines hades-scripts)
   HADES_AGAIN_PROTECTION=$(hades_decision_lines hades-protection)
+  HADES_AGAIN_AUTORUN=$(hades_decision_lines hades-autorun)
   HADES_AGAIN_COPIES=$(hades_decision_lines hades-copies)
 }
 
@@ -6482,6 +6594,7 @@ hades_decisions_again() {
   [ -z "$HADES_AGAIN_BOOT" ] || echo "$HADES_AGAIN_BOOT" | hades_decision_keep $HADES_BOOT_ALLOWED
   [ -z "$HADES_AGAIN_SCRIPTS" ] || echo "$HADES_AGAIN_SCRIPTS" | hades_decision_keep hades-scripts
   [ -z "$HADES_AGAIN_PROTECTION" ] || echo "$HADES_AGAIN_PROTECTION" | hades_decision_keep hades-protection
+  [ -z "$HADES_AGAIN_AUTORUN" ] || echo "$HADES_AGAIN_AUTORUN" | hades_decision_keep hades-autorun
   [ -z "$HADES_AGAIN_COPIES" ] || echo "$HADES_AGAIN_COPIES" | hades_decision_keep hades-copies
   if [ "$HADES_SYSTEM_IS" = owner ] || [ "$HADES_SYSTEM_IS" = always ]; then
     hades_flash_open hades-verity seal "/sysroot/flash/$IMAGE_SYSTEM" "/sysroot$HADES_SB_SLOT" /sysroot/flash/HADES-SB.CER ||
@@ -6534,8 +6647,14 @@ hades_seal_prepare() {
       hades_drive_setup
       [ -n "$HADES_REQ_RESTART" ] || [ "$LIVE" = yes ] || [ "$HADES_DRIVE_SB" != yes ] || hades_drive_keep "$HADES_STORE"
     fi
+    if [ -n "$HADES_ASK_NEW" ] && [ -n "$HADES_REQ_RESTART" ] && [ ! -e /sysroot/flash/hades-autorun ] &&
+       [ ! -e /sysroot/flash/hades-autorun.2 ]; then
+      # (what is there on the day that asking is turned on counts as seen: the next start would not know that day)
+      hades_autorun
+    fi
     if [ -z "$HADES_REQ_RESTART" ] && [ -z "$HADES_BOOT_CHOSEN" ]; then
       hades_clean_start
+      [ -n "$HADES_CLEAN" ] || hades_autorun
     fi
   fi
   hades_protection_say

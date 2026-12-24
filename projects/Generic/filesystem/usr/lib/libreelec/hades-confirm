@@ -28,14 +28,16 @@ wide, where the font is shorter and the screen holds the question in it; after i
 it was. Where any of that fails, the question is shown in the font that is there.
 
 usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--facts N,N...] [--lang LANG] [--tries N] [--locked WHY]
+       hades-confirm say N [--detail TEXT] [--lang LANG]      one text of the screen in that language, on the standard
+                                                              output (for the lines that the init only says)
   WHAT    what is asked: once, always, menu, any, approved, older, installer, line, nokey, sealfail, writable, shell,
-          rescue, internal, other, othersb, boot, script, protect, none, clean. Where the init turns the
+          rescue, internal, other, othersb, boot, script, autorun, protect, none, clean. Where the init turns the
           computer off at a "no" (installer, line, nokey, sealfail, rescue, internal), the screen says so instead of
           "nothing changes"
   TEXT    what it is about: the release (approved, older), the build (other, othersb), the kernel line (line), why the
           seal was refused (sealfail), the partitions (writable), the step of the init (shell, rescue), the name that
           another system of the computer has in the firmware (boot), the name of a script of the boot partition
-          (script), how many starts (clean)
+          (script), what is new (autorun), how many starts (clean)
   N,N...  more of what the person should know, by the number of each text (FACTS)
   LANG    the language of Kodi (es_es...)
   N       the attempts that this question may take (3 when not given; 0: only the power button)
@@ -74,16 +76,17 @@ CODE_LENGTH = 12
 TRIES = 3
 WHAT = {'once': 31661, 'always': 31662, 'menu': 31663, 'any': 31664, 'approved': 31665, 'older': 31666,
         'installer': 31770, 'line': 31771, 'nokey': 31772, 'sealfail': 31773, 'writable': 31774, 'shell': 31775,
-        'rescue': 31776, 'internal': 31777, 'other': 31914, 'boot': 31840, 'script': 34600,
+        'rescue': 31776, 'internal': 31777, 'other': 31914, 'boot': 31840, 'script': 34600, 'autorun': 34664,
         'protect': 34633, 'none': 34634, 'clean': 34672, 'othersb': 34678}
 # (their text says --detail)
-DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',
+DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script', 'autorun',
             'clean', 'othersb'}
-# (a kernel line, the kernel's reason, PARTUUIDs, a name with its file: up to 300 characters; else 100)
-LONG = {'other', 'line', 'sealfail', 'writable', 'boot', 'othersb'}
+# (a kernel line, the kernel's reason, PARTUUIDs, a name with its file, several names: up to 300 characters; else 100)
+LONG = {'other', 'line', 'sealfail', 'writable', 'boot', 'autorun', 'othersb'}
 # what may be said besides (--facts): the settings that are turned off, each on a line of its own (protect), and what
 # another build does with Secure Boot (other, othersb)
 FACTS = {31600, 34639, 34641, 34643, 34677, 34679, 34680, 34681}
+SAID = {34662: 300, 34691: 0}  # (say: how much of a name each one takes)
 # what the init does not let start at a "no": the computer turns off, and the end of the question says so
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
 ENDS = {False: (31668, 31673), True: (31778, 31779)}  # (the code, the power button only)
@@ -151,6 +154,9 @@ TEXTS = {
     34639: 'Say when something new starts by itself',
     34641: 'Ask before something new starts by itself',
     34643: 'Keep the memory protection when the internal disks are shown',
+    34662: 'New or changed since the last start, and it starts by itself: %s',
+    34664: 'This starts by itself from now on, and is new or changed: %s. Without a yes it stays turned off, and nothing '
+           'is deleted: it can be turned on again in the settings.',
     34672: 'The interface of LibreELEC Hades did not come up in the last %s starts. Start this one time with nothing of '
            'yours (no add-ons, scripts or settings)? Nothing is deleted, and the start after it is as always.',
     34677: 'This drive can start with Secure Boot too, which is off now. The build is installed without a signature, so it '
@@ -163,6 +169,7 @@ TEXTS = {
     34680: 'This build signs its own updates, so the key of this computer stays on the drive, where the build can use it.',
     34681: 'The kernel of this build does not say that it stays closed with Secure Boot on: what runs on it may load any '
            'code into it.',
+    34691: 'What is new and starts by itself could not be looked at in this start. The next start looks again.',
 }
 
 
@@ -596,6 +603,18 @@ def arguments(argv):
     return got
 
 
+def say(argv, out, folder=LANGUAGES):
+    """one text of the screen, for a line that the init only says: 0, or 1 where that is not one of them"""
+    if not argv or not argv[0].isdigit() or int(argv[0]) not in SAID or len(argv) % 2 == 0:
+        return 1
+    more = dict(zip(argv[1::2], argv[2::2]))
+    if set(more) - {'--detail', '--lang'}:
+        return 1
+    text, most = int(argv[0]), SAID[int(argv[0])]
+    out.write(Texts(more.get('--lang', ''), folder)(text, *([clean(more.get('--detail', ''), most)] if most else [])) + '\n')
+    return 0
+
+
 def confirm(args, console, devices, out, clock=time.monotonic, draw=new_code, folder=LANGUAGES, font=None):
     """the question that the arguments say, on the console, answered by the devices"""
     q = Question(args['tries'], draw)
@@ -609,6 +628,9 @@ def confirm(args, console, devices, out, clock=time.monotonic, draw=new_code, fo
 
 
 def main():
+    if sys.argv[1:2] == ['say']:
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.exit(say(sys.argv[2:], sys.stdout))
     args = arguments(sys.argv[1:])
     if not args:
         sys.exit(__doc__)

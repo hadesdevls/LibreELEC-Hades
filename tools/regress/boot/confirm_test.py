@@ -25,10 +25,11 @@ the clock and the console:
     a language that the screen does not have has none of its texts there, not even those that the settings have too;
   - (3.0) the facts that a question says besides what it asks (--facts): each part of the protection on a line of its
     own, what another build does with Secure Boot as sentences; only those that the program knows;
+  - (3.0) say: the one line that a start only says, and nothing else;
   - (3.0) the devices, each looked at once: one that is gone is forgotten, and what comes under its name is looked at;
   - the arguments, and the requests of evdev (EVIOCGID, EVIOCGPHYS, EVIOCGBIT, EVIOCGKEY) as linux/input.h makes them;
   - the init asks only what the program knows (once, always, menu, any, approved, older, installer, line, nokey,
-    sealfail, writable, shell, rescue, internal, boot, script, protect, none, clean, othersb), for 60 seconds; each question says what it is about (the release, the
+    sealfail, writable, shell, rescue, internal, boot, script, autorun, protect, none, clean, othersb), for 60 seconds; each question says what it is about (the release, the
     kernel line, why the seal was refused, the partitions, the step), and those whose "no" turns the computer off
     (installer, line, nokey, sealfail, rescue, internal) say so instead of "nothing changes", with the code and with
     the power button only;
@@ -79,16 +80,16 @@ DEV = {
     'vbutton': (0x06, 'LNXPWRBN/button/input0', {POWER}),
     'vkeyboard': (0x06, 'py-evdev-uinput', {ENTER, POWER} | ARROWS),
 }
-# (the names of settings that a question of 3.0 says are in every language of the settings; the rest, only in those of the
-# screen)
-NAMES = [31600, 34639, 34641, 34643]
+# (the names of settings that a question of 3.0 says, and what the settings say too, are in every language of the settings;
+# the rest, only in those of the screen)
+NAMES = [31600, 34639, 34641, 34643, 34691]
 IDS = (list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600] + NAMES +
-       [34633, 34634, 34672, 34677, 34678, 34679, 34680, 34681])
+       [34633, 34634, 34662, 34664, 34672, 34677, 34678, 34679, 34680, 34681])
 # (the texts of the settings that send a person to that screen)
 ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
-DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',
+DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script', 'autorun',
             'clean', 'othersb'}
 SPANISH = ('es_es', 'es_ar', 'es_mx')
 
@@ -424,7 +425,7 @@ def font_checks(mod, say):
                           if what == 'other' else 'W' * 40 + ' (' + 'W' * 58 + ') Boot0001' if what == 'boot' else
                           'LibreELEC-Hades-2.0')
                 facts = {'protect': [31600, 34639, 34641, 34643], 'other': [34677], 'othersb': [34679, 34681]}.get(what, [])
-                if what == 'line':
+                if what in ('autorun', 'line'):
                     detail = 'w ' * 150
                 s = mod.Screen(io.StringIO(), t, what, detail, locked, facts)
                 tall = 0
@@ -576,7 +577,7 @@ def checks(mod, say):
     # (the questions of the seal: what each is about, and what a "no" does)
     for what, n in (('installer', 31770), ('line', 31771), ('nokey', 31772), ('sealfail', 31773), ('writable', 31774),
                     ('shell', 31775), ('rescue', 31776), ('internal', 31777), ('other', 31914),
-                    ('boot', 31840), ('script', 34600), ('protect', 34633), ('none', 34634),
+                    ('boot', 31840), ('script', 34600), ('autorun', 34664), ('protect', 34633), ('none', 34634),
                     ('clean', 34672), ('othersb', 34678)):
         detail = 'DETAIL-%s' % what
         for tries in (3, 0):
@@ -610,6 +611,18 @@ def checks(mod, say):
     ru = po(os.path.join(LANGUAGES, 'resource.language.ru_ru', 'strings.po')).get(34639, [('', '')])[0][1]
     say(ru and ru not in r.console and f'    - {tx(34639)}' in r.console.split('\n'),
         f'a language whose letters the console does not have: the name of a setting in English too ({ru[:20]!r})')
+    # --- (3.0) the one line of a start that asks nothing
+    def said(*argv):
+        out = io.StringIO()
+        return mod.say(list(argv), out, LANGUAGES), out.getvalue()
+    say(said('34662', '--detail', 'a, b', '--lang', 'es_es') == (0, sp.get(34662, [('', '')])[0][1] % 'a, b' + '\n'),
+        'say: the line, in the language of Kodi')
+    say(said('34662', '--detail', 'a\x1b[2J\n' + 'x' * 400)[1] == tx(34662) % ('a[2J' + 'x' * 296) + '\n',
+        'say: one line, without what acts on the screen, and not long')
+    say(said('34691', '--lang', 'es_es') == (0, sp.get(34691, [('', '')])[0][1] + '\n') and said('34691')[1] == tx(34691) + '\n',
+        'say: that nothing could be looked at')
+    say(all(said(*a) == (1, '') for a in ((), ('31661',), ('34662', '--detail'), ('34662', '--what', 'once'), ('x',))),
+        'say: nothing but the lines that a start says')
     # --- (3.0) the devices: gone, and back under the same name
     class Dev(mod.Devices):
         pass
@@ -815,13 +828,14 @@ MUTANTS = {
     'P19 every question says that the computer turns off': (
         'ENDS = {False: (31668, 31673), True: (31778, 31779)}', 'ENDS = {False: (31778, 31779), True: (31778, 31779)}'),
     'P20 the kernel line and the step not shown': (
-        "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',\n"
+        "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script', 'autorun',\n"
         "            'clean', 'othersb'}", "DETAILED = {'approved', 'older'}"),
     'P23 the parts of the protection not said': (
         "args['locked'], args['facts'])\n    font = ", "args['locked'])\n    font = "),
     'P24 any text of the screen as a fact': (
         "            if not all(n.isdigit() and int(n) in FACTS for n in value.split(',') if n):\n",
         "            if not all(n.isdigit() for n in value.split(',') if n):\n"),
+    'P25 any text of the screen said': (' or int(argv[0]) not in SAID', ''),
     'P26 a device that comes back under its name is not looked at': (
         "            except OSError:\n                self.forget(p)\n", "            except OSError:\n                self.seen[p] = None\n"),
     'P27 a device whose name is gone stays': (

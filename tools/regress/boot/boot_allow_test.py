@@ -39,7 +39,7 @@ FUNCTIONS = ("keep_this_start do_reboot hades_request_result hades_confirm_flash
              "hades_seal_prepare").split()
 VARIABLES = ("HADES_REQ HADES_EFIVARS HADES_UNSEALED_TEXT HADES_UNSEALED_IS HADES_UNSEALED_OLD HADES_BOOT_ALLOWED "
              "HADES_BOOT_CHOSEN HADES_PROTECTION_READ HADES_PROTECTION_OLD HADES_LEVEL HADES_NOTICES HADES_ASK "
-             "HADES_STORE HADES_CLEAN").split()
+             "HADES_ASK_NEW HADES_STORE HADES_CLEAN").split()
 
 ESP = {name: str(uuid.UUID(int=0xa1b2c3d4e5f64789abcdef0123456000 + i))
        for i, name in enumerate(("hades", "windows", "steam", "linux"))}

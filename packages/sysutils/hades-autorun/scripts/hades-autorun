@@ -1,0 +1,1005 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+
+"""Hades: what of the storage starts by itself (hades-autorun.table says where it can be): scripts, units and timers of
+systemd, rules of the system, tasks of cron, settings that name a command, keys that let someone in, and the add-ons of
+Kodi that run without being opened. Nothing here judges it or takes it for bad, and nothing of it leaves the computer:
+it says what is new since the last start, so that whoever uses the computer knows what runs on it, and turns one of them
+off and on again, without deleting anything.
+
+What was seen is a list that the init keeps on the boot partition, where nothing of the system can change it
+(hades_autorun in the init). One line for each thing: what it is (a short sum of its key), what it holds (a sum), its
+state and the day it was first seen. Its first line is the sum of hades-autorun-sum, which lets a start in which nothing
+changed do without this program, and its second one the version of the table. The lines after them say what else that sum
+has to look at: the files that the things of the storage name, and what the settings of Kodi choose.
+
+An add-on counts by its name alone: the add-ons that already started by themselves are updated without a word. One that
+is turned off in Kodi does not start by itself, and is told once it is turned on. One that runs because it is chosen in
+the settings of Kodi (the skin, the weather, a screensaver...) counts while it is chosen there, in any of its profiles.
+
+What is turned off stays where it is, with ".off" after its name; an add-on is turned off as Kodi does it, and what of it
+starts without Kodi (system.d, profile.d, sleep.d, lib) gets the ".off" too.
+
+usage (the storage is /storage, or the one of --root):
+  hades-autorun check DIR SUM [first|damaged|again]
+          for the init: DIR/kept is the list of the last start (none with "first": then everything counts as seen; with
+          "damaged" the list cannot be read, and everything is told as new; with "again" what the last start told is
+          told once more, as its interface never came up). Writes DIR/list, the list of now; DIR/new, what is new, as
+          JSON; and DIR/names, the same on one line, for the screen. Without anything new, only the list
+  hades-autorun refuse DIR
+          for the init: nobody allowed what DIR/new says. It is turned off, and the list says so
+  hades-autorun list
+          for the settings: all of it as JSON, what is turned off too (the list on the standard input, if any)
+  hades-autorun off KEY [DATABASES] | on KEY
+          for the settings: that one turned off, or on again. An add-on is turned on or off by Kodi, which runs, in the
+          profile that it has open (its databases are in the folder DATABASES); here it is turned off in the others, and
+          what starts of it without Kodi is turned on or off. With --root, the storage is not the one of the Kodi that
+          runs (a clean start), and the add-on is turned on or off here
+Exit status: 0; 1 it could not be done (said on the standard error)
+"""
+
+import contextlib
+import glob
+import hashlib
+import html
+import json
+import os
+import re
+import signal
+import sqlite3
+import stat
+import sys
+import time
+import urllib.parse
+import xml.etree.ElementTree as ElementTree
+
+TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hades-autorun.table')
+FILE_MAX = 4 << 20       # (what is read of a file; one that is larger is summed by its size and its first part)
+LIST_MAX = 60000         # (the init keeps 64 KiB of a decision)
+TIME_MAX = 40            # (s: a start never waits longer for this, whatever the storage has in it)
+ADDONS_DB = 33           # (CAddonDatabase::GetSchemaVersion of Kodi: one with a higher number is not read by it)
+OFF = '.off'
+# the points of Kodi that start an add-on without anyone opening it: with Kodi, or for whatever file is opened
+POINTS = re.compile(r'xbmc\.service|(kodi|xbmc)\.pvrclient|kodi\.(peripheral|vfs|audiodecoder|imagedecoder)')
+# (this one too, where it says which files or addresses it takes)
+INPUT = 'kodi.inputstream'
+# the settings of Kodi that choose an add-on, which then runs without anyone opening it: what they are where nothing is
+# chosen, its point, and another setting that has to be so
+CHOOSE = {
+    'lookandfeel.skin': ('skin.estuary', 'xbmc.gui.skin', None),
+    'screensaver.mode': ('default', 'xbmc.ui.screensaver', None),
+    'weather.addon': ('', 'xbmc.python.weather', None),
+    'musicplayer.visualisation': ('', 'xbmc.player.musicviz', None),
+    'services.webskin': ('webinterface.default', 'xbmc.webinterface', ('services.webserver', 'true')),
+    'audiocds.encoder': ('audioencoder.kodi.builtin.aac', 'kodi.audioencoder', ('audiocds.autoaction', '2')),
+}
+# the settings of Kodi that look for new videos or music at every start, and the points that this runs
+LIBRARY = {
+    'videolibrary.updateonstartup': ['xbmc.metadata.scraper.' + s for s in ('movies', 'tvshows', 'musicvideos')],
+    'musiclibrary.updateonstartup': ['xbmc.metadata.scraper.' + s for s in ('albums', 'artists')],
+}
+# the command that Kodi runs when it turns the computer off, and the one that the image has there
+WAKEUP, WAKEUP_ON, WAKEUP_OURS = 'pvrpowermanagement.setwakeupcmd', 'pvrpowermanagement.enabled', '/usr/bin/setwakeup.sh'
+USERDATA = '.kodi/userdata'
+# the folders of an add-on that run without Kodi
+PARTS = ('system.d', 'profile.d', 'sleep.d', 'lib')
+# a line of a file that the system writes itself: NAME=value, and nothing that a shell would run or a program take for one
+PLAIN = re.compile(r'\s*(#.*|(export\s+)?[A-Za-z_][A-Za-z0-9_]*=("[^"$`\\]*"|\'[^\']*\'|[^\s"\'$`\\;&|<>()]*)\s*)?')
+NOT_PLAIN = re.compile(r'/storage|[Cc]ommand|LD_|/media|/tmp|/var|/run')
+# the commands that Kodi runs from its advanced settings, the ones that it takes only in a part of them, and the part that
+# has it read its own files from another place
+COMMANDS = ('cputempcommand', 'gputempcommand')
+POWER, POWER_COMMANDS = 'powermanagement', ('powerdown', 'reboot', 'suspend', 'hibernate')
+PLACES, OWN = 'pathsubstitution', ('special://', '/storage/.kodi', '/usr/share/kodi', '/usr/lib/kodi')
+ELEMENT = r'<\s*(%s)\b[^<>]*>%s</\s*\1\s*>'
+COMMAND, POWER_COMMAND = (re.compile((ELEMENT % ('|'.join(n), '[^<]*')).encode(), re.I) for n in (COMMANDS, POWER_COMMANDS))
+POWER_PART, PLACES_PART = (re.compile((ELEMENT % (n, '.*?')).encode(), re.I | re.S) for n in (POWER, PLACES))
+# what a key runs that is no part of Kodi, in a keymap
+KEY = re.compile(r'run(script|addon|plugin)|system\.exec|(plugin|script)://|(enable|install)addon', re.I)
+# a path of the storage, in a file that runs or that names what runs: whole or from the home folder, which is the storage
+HOME = r'(?:/storage|~|%h|\$HOME|\$\{HOME\})/'
+NAMED = re.compile(r'"(' + HOME + r'[^"\n]*)"|\'(' + HOME + r'[^\'\n]*)\'|(?<![\w/.~])(' + HOME +
+                   r'(?:\\[^\n]|[^\s\\"\'`$;|&<>(){}=,:*?\[\]])+)')
+# what is before a file that is run, or read as a part of this one; and before one that is only written
+READ = re.compile(r'(?:(?:^|[\s;&|({"\'`/=@:+!-])(?:\.|source|include|(?:ba|da|a|z)?sh|python[\d.]*|perl|lua|exec|env|nohup|nice|setsid|'
+                  r'busybox|chroot)(?:\s+-\S+)*\s+|^\s*(?:Exec\w+|EnvironmentFile)\s*=\s*[-@:+!|]*)["\']?$')
+WRITTEN = re.compile(r'>\s*["\']?$|\b(logs?|logfile|log-append|status|state|pid|pidfile|writepid|lock\w*|cache\w*|history|persist[\w-]*|'
+                     r'output|append)\b[^\n]{0,20}$', re.I)
+# (in a file of settings, another one that is a part of it)
+INCLUDED = re.compile(r'(?:\binclude|\bconfig(?: file)?|script-file|\bfiles)\s*=?\s*\[?\s*["\'<]?$|<$', re.I)
+RUNS = ('.sh', '.py', '.pyc', '.pl', '.so', '.lua')
+NAMED_MAX = 2000         # (the files that are looked at because another one names them)
+WATCH_MAX = 12000        # (the room in the list for what the sum has to look at)
+SEEN, TOLD, REFUSED, IMAGE, GONE, IDLE = 's', 't', 'n', 'i', 'g', 'd'
+
+
+class Failed(Exception):
+    pass
+
+
+def table(path=TABLE):
+    """[(how, kind, since, pattern)]"""
+    rows = []
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            if line.strip() and not line.startswith('#'):
+                how, kind, since, pattern = line.split()
+                rows.append((how, kind, int(since), pattern))
+    return rows
+
+
+def digest(*parts):
+    h = hashlib.sha256()
+    for p in parts:
+        p = p if isinstance(p, bytes) else p.encode('utf-8', 'surrogateescape')
+        h.update(b'%d:' % len(p) + p)
+    return h.hexdigest()[:32]
+
+
+def content(path, most=FILE_MAX):
+    """the bytes of a regular file, or None (a link, a pipe, a file that is not there)"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            data = f.read(most)
+        return data if st.st_size <= most else data + b'%d %d' % (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return b'cannot be read'
+    finally:
+        os.close(fd)
+
+
+def document(data):
+    """the XML of a file of Kodi, or None: one that is not whole, or that could say here something else than in Kodi, which
+    is less strict and takes no entities of its own (an encoding cannot: expat takes none that changes the letters)"""
+    if b'<!ENTITY' in data:
+        return None
+    try:
+        return ElementTree.fromstring(data)
+    except (ElementTree.ParseError, ValueError, LookupError, RecursionError):
+        return None
+
+
+def tag(element):
+    """its name as Kodi reads it, which knows no namespaces"""
+    return element.tag.rpartition('}')[2]
+
+
+@contextlib.contextmanager
+def database(path, how):
+    """the database of the add-ons. It is a file of the storage as any other: nothing in it is waited for (a pipe in its
+    place or in the one of its journal, a query without an end), and what is too large for a name is not read"""
+    for name in path, *(path + e for e in ('-journal', '-wal', '-shm')):
+        if os.path.lexists(name) and not stat.S_ISREG(os.lstat(name).st_mode):
+            raise sqlite3.Error(f'{name} is no file')
+    con = sqlite3.connect('file:' + urllib.parse.quote(os.fsencode(path)) + how, uri=True, timeout=2)
+    try:
+        con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 16384)
+        end = time.monotonic() + 3
+        con.set_progress_handler(lambda: time.monotonic() > end, 10000)
+        yield con
+    finally:
+        con.close()
+
+
+def printable(text, most=60):
+    """a name as a screen may show it, whatever is in it: what is not printable goes (a line feed, half of a letter), and
+    so do the brackets of the labels of Kodi"""
+    text = ''.join(c for c in text if c.isprintable()).replace('[', '(').replace(']', ')').strip() or '?'
+    return text if len(text) <= most else text[:most - 3] + '...'
+
+
+class Item:
+    def __init__(self, key, kind, how, since, name, what, members=(), idle=False, on=True, switch=True):
+        self.key, self.kind, self.how, self.since, self.name = key, kind, how, since, name
+        self.what, self.members, self.idle, self.on, self.switch = what, list(members), idle, on, switch
+        self.image = False
+        self.sure = True   # (False: whether an add-on is turned on cannot be told)
+        self.text = None   # (what of a file may name others: all of it where nothing says less)
+        self.skin = False  # (a skin that is chosen: Kodi does not turn off the one that it shows)
+
+    @property
+    def id(self):
+        return digest(self.key)[:16]
+
+
+class Storage:
+    """what of a storage starts by itself. usr: the /usr of the image, whose defaults are copied into the storage"""
+
+    def __init__(self, root='/storage', rows=None, usr='/usr'):
+        self.root, self.usr = root, usr
+        self.rows = rows if rows is not None else table()
+        self.version = max(r[2] for r in self.rows)
+        self.watch = {}     # (what the sum of the next starts has to look at besides the table: {name: how})
+        self.look = False   # (more than that can say: every start looks)
+        self.profiles = self.find_profiles()
+        self.more_rows()
+        self.find_chosen()
+
+    def at(self, name):
+        return os.path.join(self.root, name)
+
+    def names(self, pattern, more=''):
+        return sorted(os.path.relpath(p, self.root)
+                      for p in glob.glob(os.path.join(glob.escape(self.root), pattern + more)))
+
+    def what(self, name):
+        """what a file holds, or where a link points: a sum of it"""
+        path = self.at(name)
+        try:
+            if os.path.islink(path):
+                return digest('link', os.readlink(path))
+        except OSError:
+            return digest('link')
+        data = content(path)
+        return digest('other') if data is None else digest('file', data)
+
+    # Kodi: its profiles, and what its settings choose
+
+    def find_profiles(self):
+        """the folder of each profile: the first one, the ones in the folder where Kodi makes them, and where its list
+        says that others are"""
+        found = [USERDATA] + [n for n in self.names(USERDATA + '/profiles/*') if os.path.isdir(self.at(n))]
+        top = document(content(self.at(USERDATA + '/profiles.xml')) or b'')
+        for e in top.iter() if top is not None else ():
+            # (each from the folder of the first one, whatever it says)
+            if tag(e) == 'directory' and (e.text or '').strip() not in ('', 'special://masterprofile/'):
+                name = os.path.normpath(USERDATA + '/' + e.text.strip())
+                if name not in found and name != '.' and name.split('/')[0] != '..' and '\0' not in name:
+                    found.append(name)
+        return found
+
+    def more_rows(self):
+        """the rows of the table for a profile, for the ones that are in none of the folders that the table has: the sum
+        knows only the table"""
+        base = USERDATA + '/profiles/*/'
+        for folder in self.profiles[1:]:
+            if os.path.dirname(folder) != USERDATA + '/profiles':
+                self.rows = self.rows + [(how, kind, since, glob.escape(folder) + '/' + pattern[len(base):])
+                                         for how, kind, since, pattern in self.rows if pattern.startswith(base)]
+                self.look = True
+
+    def settings_file(self, folder):
+        """the settings of a profile, from the storage on: where a link has them, if that is in the storage"""
+        name = folder + '/guisettings.xml'
+        real, here = os.path.realpath(self.at(name)), os.path.realpath(self.root) + '/'
+        if os.path.islink(self.at(name)) and real.startswith(here):
+            name = real[len(here):]
+            self.watch[name] = 'some'
+        return name
+
+    def settings(self, folder):
+        """{setting: [its values that may count]} of the settings of a profile, or None where they cannot be read here"""
+        name = self.settings_file(folder)
+        data = content(self.at(name))
+        if data is None:
+            return None if os.path.lexists(self.at(name)) else {}
+        top = document(data)
+        if top is None:
+            return None
+        found = {}
+        for e in top:
+            if tag(e) == 'setting' and e.get('id'):
+                found.setdefault(e.get('id'), e)
+        for e in top:
+            # (as Kodi wrote them long ago, which it still reads)
+            for sub in e if tag(e) != 'setting' else ():
+                found.setdefault(f'{tag(e)}.{tag(sub)}', sub)
+        # (one that says that it is the default is that, whatever is written there)
+        return {k: [(e.text or '').strip()] + ([None] if (e.get('default') or '').lower() == 'true' else [])
+                for k, e in found.items()}
+
+    def find_chosen(self):
+        """the add-ons that the settings choose, {add-on: points}, and the points of which every add-on counts"""
+        self.chosen, self.points = {}, set()
+        for folder in self.profiles:
+            settings = self.settings(folder)
+            if settings is None:
+                # (nothing can be told from them: then all that they could choose counts)
+                self.points |= {point for _, point, _ in CHOOSE.values()} | {p for points in LIBRARY.values() for p in points}
+                continue
+            for name, (default, point, needs) in CHOOSE.items():
+                if needs and needs[1] not in [(v or '').lower() for v in settings.get(needs[0], [])]:
+                    continue
+                for value in settings.get(name, [None]):
+                    self.chosen.setdefault(default if value is None else value, set()).add(point)
+            for name, points in LIBRARY.items():
+                if 'true' in [(v or '').lower() for v in settings.get(name, [])]:
+                    self.points |= set(points)
+
+    def wakeup(self, folder):
+        """(whether it runs, the command) that Kodi runs when it turns the computer off, or None: none, or the one of the
+        image"""
+        settings = self.settings(folder)
+        if settings is None:
+            data = content(self.at(self.settings_file(folder))) or b''
+            return (True, data.decode('utf-8', 'replace')) if WAKEUP.encode() in data else None
+        command = settings.get(WAKEUP, [''])[0]
+        if command in ('', WAKEUP_OURS):
+            return None
+        return 'true' in [(v or '').lower() for v in settings.get(WAKEUP_ON, [])], command
+
+    def wakeup_switch(self, name, on):
+        """turned off, or on again, while the Kodi of that profile does not run"""
+        name = self.settings_file(os.path.dirname(name))
+        top = document(content(self.at(name)) or b'')
+        if top is None:
+            if on:
+                raise Failed(f'{name}: cannot be read')
+            self.renamed(name, name + OFF)
+            return
+        section, _, last = WAKEUP_ON.partition('.')
+        for e in [e for e in top if e.get('id') == WAKEUP_ON] + [s for e in top if tag(e) == section for s in e if tag(s) == last]:
+            e.text = 'true' if on else 'false'
+            e.attrib.pop('default', None)
+        self.rewritten(name, ElementTree.tostring(top, encoding='utf-8'))
+
+    def default(self, name):
+        """whether it is a file that the image puts there, as the image has it"""
+        first, _, rest = name.partition('/')
+        ours = {'.config': 'config', '.cache': 'cache'}.get(first)
+        if not ours or os.path.islink(self.at(name)):
+            return False
+        theirs = content(os.path.join(self.usr, ours, rest))
+        return theirs is not None and theirs == content(self.at(name))
+
+    # The add-ons
+
+    def addons_dbs(self, running=None):
+        """the database of the add-ons of each profile that has one, but the one in the folder that the Kodi that runs has
+        open"""
+        found = []
+        for folder in self.profiles:
+            folder = self.at(folder + '/Database')
+            files = [(int(m[1]), p) for p in glob.glob(glob.escape(folder) + '/Addons*.db')
+                     if (m := re.fullmatch(r'Addons(\d+)\.db', os.path.basename(p))) and int(m[1]) <= ADDONS_DB]
+            if files and not (running and os.path.realpath(folder) == os.path.realpath(running)):
+                found.append(max(files)[1])
+        return found
+
+    def turned_on(self):
+        """the add-ons that Kodi has turned on in any of its profiles (none before its first start, which finds them
+        turned off), or None where it cannot be told"""
+        found = set()
+        for path in self.addons_dbs():
+            on = self.turned_on_in(path)
+            if on is None:
+                return None
+            found |= on
+        return found
+
+    @staticmethod
+    def turned_on_in(path):
+        # (a Kodi that was cut off may have left a journal, which only a program that writes can play back: read then as
+        # it is)
+        for how in '?mode=ro', '?immutable=1':
+            try:
+                with database(path, how) as con:
+                    rows = con.execute('SELECT addonID FROM installed WHERE enabled=1').fetchmany(5000)
+                    return {row[0] for row in rows} if len(rows) < 5000 else None
+            except (sqlite3.Error, OSError):
+                continue
+        return None
+
+    def addon(self, ident, on):
+        """(its name, whether Kodi starts it by itself, the parts that run without Kodi), of an add-on's folder"""
+        folder = '.kodi/addons/' + ident
+        parts = [p for p in PARTS if self.part(folder, p)]
+        if os.path.islink(self.at(folder)):
+            return ident, True, parts   # (what is there is not on this storage: it cannot be told)
+        data = content(self.at(folder + '/addon.xml'))
+        if data is None and on is None:
+            data = content(self.at(folder + '/addon.xml' + OFF))   # (turned off here: what it would do)
+        if data is None:
+            return ident, False, parts
+        top = document(data)
+        if top is not None:
+            points = [(e.get('point') or '', e) for e in top.iter() if tag(e) == 'extension']
+            name = top.get('name') or ident
+        else:
+            # (Kodi reads files that this does not: what it says is enough to tell)
+            points = [(html.unescape(p), None)
+                      for p in re.findall(r'point\s*=\s*["\']([^"\']*)', data.decode('utf-8', 'replace'))]
+            name = ident
+        starts = any(self.starts(ident, point, e) for point, e in points)
+        return name, starts and (on is None or ident in on), parts
+
+    def starts(self, ident, point, e):
+        """whether Kodi runs an add-on for this point without anyone opening it. e: what its addon.xml says of it"""
+        if point == INPUT:
+            return e is None or bool(e.get('extension') or e.get('protocols'))
+        if point == 'xbmc.webinterface' and e is not None and (e.get('type') or '').lower() != 'wsgi':
+            return False   # (pages, which the computer that asks for them runs)
+        return bool(POINTS.fullmatch(point)) or point in self.points or point in self.chosen.get(ident, ())
+
+    def part(self, folder, part):
+        want = {'system.d': '*', 'profile.d': '*.profile', 'sleep.d': '*.power', 'lib': '*.so*'}[part]
+        return bool(self.names(f'{glob.escape(folder)}/{part}/{want}'))
+
+    def addons(self, off):
+        rows = [r for r in self.rows if r[0] == 'addon']
+        on = self.turned_on()
+        found = []
+        for how, kind, since, pattern in rows:
+            put_away = [p for p in self.names(pattern, OFF) if off and not os.path.lexists(self.at(p[:-len(OFF)]))]
+            for path in self.names(pattern) + put_away + [p for p in self.names('.kodi/addons/*') if os.path.islink(self.at(p))]:
+                ident = path.split('/')[2]
+                name, starts, parts = self.addon(ident, on)
+                name = self.addon(ident, None)[0] if path in put_away else name
+                # (its units run once Kodi has turned them on, with a link in .config/system.d)
+                links = [n for n in self.units() if self.unit_of(n) == ident]
+                runs = starts or bool(set(parts) - {'system.d'}) or bool(links and 'system.d' in parts)
+                put_off = [p for p in PARTS if self.part('.kodi/addons/' + ident, p) is False and
+                           os.path.isdir(self.at(f'.kodi/addons/{ident}/{p}{OFF}'))]
+                could = self.addon(ident, None)[1] or parts or put_off
+                if not could:
+                    continue
+                label = printable(name)
+                label = label if name == ident else f'{label} ({printable(ident)})'
+                it = Item('addon:' + ident, kind, how, since, label, digest('addon'),
+                          [f'.kodi/addons/{ident}/{p}' for p in parts] + links, idle=not runs, on=runs)
+                it.sure = on is not None or not starts or bool(set(parts) - {'system.d'} or links)
+                it.skin = 'xbmc.gui.skin' in self.chosen.get(ident, ())
+                found.append(it)
+        return found
+
+    def units(self, off=False):
+        more = OFF + '*' if off else ''
+        return [n for p in ('.config/system.d/*', '.config/system.d/*/*') for n in self.names(p, more)
+                if os.path.islink(self.at(n)) or not os.path.isdir(self.at(n))]
+
+    def unit_of(self, name):
+        """the add-on whose own unit a link of .config/system.d is, as Kodi's wrapper makes it; else None"""
+        try:
+            to = os.readlink(self.at(name))
+        except OSError:
+            return None
+        base = os.path.basename(name)
+        m = re.fullmatch(r'/storage/\.kodi/addons/([^/]+)/system\.d/([^/]+)', to)
+        return m[1] if m and m[2] == base and os.path.isfile(self.at(f'.kodi/addons/{m[1]}/system.d/{base}')) else None
+
+    # Everything else
+
+    def odd(self, name):
+        data = content(self.at(name))
+        if data is None:
+            return True
+        return any(not PLAIN.fullmatch(line) or NOT_PLAIN.search(line) and not line.lstrip().startswith('#')
+                   for line in data.decode('utf-8', 'replace').splitlines())
+
+    def commands(self, name):
+        """the commands of the advanced settings of Kodi, or None: the rest of that file starts nothing"""
+        data = content(self.at(name))
+        if data is None:
+            return b'link' if os.path.islink(self.at(name)) else None
+        return self.commands_of(data)
+
+    def commands_of(self, data):
+        if not re.search(rb'<\s*(%s)\b' % '|'.join((*COMMANDS, POWER, PLACES)).encode(), data, re.I):
+            return None
+        top = document(data)
+        if top is None:
+            return data
+        # (without the comments, which start nothing)
+        found = []
+        for e in top.iter():
+            name = tag(e).lower()
+            if name in COMMANDS:
+                found.append(e)
+            elif name == POWER:
+                found += [c for c in e.iter() if tag(c).lower() in POWER_COMMANDS]
+            elif name == PLACES and any(self.own(''.join(c.itertext())) for c in e.iter() if tag(c).lower() == 'from'):
+                found.append(e)
+        found = [(tag(e).lower(), ''.join(e.itertext()).strip()) for e in found]
+        return '\n'.join(f'{a} {b}' for a, b in found if b).encode() or None
+
+    @staticmethod
+    def own(place):
+        """whether what begins so may be a file of Kodi: its add-ons, its settings, itself"""
+        place = place.strip().rstrip('/')
+        return any(p.startswith(place) or place.startswith(p) for p in OWN)
+
+    def keys(self, name):
+        """what the keys of a keymap run that is no part of Kodi, or None"""
+        data = content(self.at(name))
+        if data is None:
+            return b'link' if os.path.islink(self.at(name)) else None
+        top = document(data)
+        if top is None:
+            return data if KEY.search(html.unescape(data.decode('utf-8', 'replace'))) else None
+        found = [(e.text or '').strip() for e in top.iter() if KEY.search(e.text or '')]
+        return '\n'.join(found).encode() or None
+
+    def folders(self):
+        """the folders of the table that are links: what is there is somewhere else, whatever it is now"""
+        out, files = {}, {r[3] for r in self.rows}   # (a link in the place of a file is told as that file)
+        for how, kind, since, pattern in self.rows:
+            parts = pattern.split('/')
+            for n in range(1, len(parts)) if how in ('tell', 'odd', 'module', 'addon') else ():
+                if how == 'addon' and '*' in parts[n - 1]:
+                    break   # (each add-on says itself where it is)
+                folder = '/'.join(parts[:n])
+                for name in self.names(folder) if folder not in files else ():
+                    if os.path.islink(self.at(name)) and name not in out:
+                        out[name] = Item(name, kind, 'tell', since, printable(name, 100), self.what(name), switch=False)
+        return list(out.values())
+
+    def modules(self, off):
+        """what the Python of the system takes before its own modules, by its name: a folder by that alone"""
+        out = []
+        for how, kind, since, pattern in self.rows:
+            if how != 'module':
+                continue
+            for name in sorted({*self.names(pattern), *(self.names(pattern, OFF + '*') if off else ())}):
+                base = re.sub(r'\.off(\.\d+)?$', '', os.path.basename(name))
+                if base != os.path.basename(name) and not off:
+                    continue
+                folder = os.path.isdir(self.at(name)) and not os.path.islink(self.at(name))
+                if re.search(r'\.(dist|egg)-info$|^__pycache__$', base) if folder else (
+                        not os.path.islink(self.at(name)) and not re.search(r'\.(pyc?|so|pth)$', base)):
+                    continue
+                out.append(Item(name, kind, 'tell', since, printable(name, 100), digest('folder') if folder else self.what(name),
+                                on=base == os.path.basename(name)))
+        return out
+
+    # What names another file
+
+    def inside(self, path):
+        """a path that a file of the storage has written, from the storage on, or None: it is somewhere else"""
+        name = os.path.normpath(re.sub('^' + HOME, '', path))
+        return None if name in ('', '.', '..') or name.startswith(('/', '../')) or '\0' in name else name
+
+    def paths_in(self, item, name):
+        """(path, whether it is run or read as a part of this file, whether it is only written) for each one in a file, or
+        the one that a link points to"""
+        path = self.at(name)
+        if item.text == b'' and name == item.key:
+            return
+        if os.path.islink(path):
+            to = os.path.join('/storage', os.path.dirname(name), os.readlink(path))
+            if re.match(HOME, to):
+                yield self.inside(to), True, False
+            return
+        data = item.text if item.text is not None and name == item.key else content(path)
+        if not data or b'\0' in data[:4096]:
+            return
+        text = data.decode('utf-8', 'surrogateescape')
+        text = html.unescape(text) if name.endswith('.xml') else text
+        for m in NAMED.finditer(text):
+            before = text[max(text.rfind('\n', 0, m.start()) + 1, m.start() - 200):m.start()]
+            # (a tag of Kodi's files ends as a command that writes a file begins)
+            written = not name.endswith('.xml') and bool(WRITTEN.search(before))
+            whole = m[1] or m[2]
+            words = [whole, *(w[3] for w in NAMED.finditer(whole) if w[3])] if whole else [m[3]]
+            for n, word in enumerate(words):
+                word = word if whole and not n else re.sub(r'\\(.)', r'\1', word)
+                read = READ.search(before) or item.kind == 'setting' and INCLUDED.search(before)
+                yield self.inside(word), bool(read) and n < 2, written
+
+    def runs(self, name, read, written):
+        """whether a file that another one names runs, or is a part of it: then it counts by what it holds"""
+        path, here = self.at(name), os.path.realpath(self.root) + '/'
+        try:
+            if os.path.islink(path):
+                path = os.path.realpath(path)
+                if not path.startswith(here):
+                    return read or name.endswith(RUNS)   # (somewhere else: where it leads is what can be told)
+            st = os.lstat(path)
+        except OSError:
+            return False
+        # (nothing is read of another drive)
+        if not stat.S_ISREG(st.st_mode) or not os.path.realpath(path).startswith(here):
+            return False
+        head = (content(path, 4) or b'')[:4]
+        return head[:2] == b'#!' or head == b'\x7fELF' or name.endswith(RUNS) or read or bool(st.st_mode & 0o111) and not written
+
+    def named(self, items, off):
+        """the files of the storage that these things run, or read as a part of them, and the ones that those name: each
+        of them is one thing more, called by its path and by what names it. The sum of the next starts looks at them all,
+        and at whether something that is named and does not run now could"""
+        known = {n for i in items for n in (i.key, *i.members)}
+        known |= {n for how, _, _, pattern in self.rows if how == 'odd' for n in self.names(pattern)}
+        found, seen = {}, set()
+        todo = [(i, n) for i in items if i.on and not i.image and i.kind not in ('addon', 'key') for n in (i.key, *i.members)]
+        while todo:
+            item, by = todo.pop(0)
+            queue, links = list(self.paths_in(item, by)), set()
+            while queue:
+                name, read, written = queue.pop(0)
+                if not name or name in known or name in found or name in links or name.startswith('.kodi/addons/'):
+                    continue
+                seen.add(name)
+                if len(seen) > NAMED_MAX:
+                    raise Failed(f'{by}: more files are named than can be looked at')
+                if self.runs(name, read, written):
+                    self.watch[name] = 'file'
+                    kind = 'setting' if item.kind == 'setting' and not self.runs(name, False, False) else 'script'
+                    found[name] = Item(name, kind, 'tell', item.since, f'{printable(name)} ({printable(by)})', self.what(name))
+                    todo.append((found[name], name))
+                    continue
+                self.watch.setdefault(name, 'name')
+                if os.path.islink(self.at(name)):
+                    links.add(name)
+                    queue += [(to, read, written) for to, _, _ in self.paths_in(item, name)]
+                if off and not os.path.lexists(self.at(name)):
+                    for n in self.names(glob.escape(name), OFF + '*'):
+                        if re.fullmatch(r'\.off(\.\d+)?', n[len(name):]) and n not in found:
+                            found[n] = Item(n, 'script', 'tell', item.since, f'{printable(n)} ({printable(by)})', self.what(n), on=False)
+        return list(found.values())
+
+    def items(self, off=False):
+        """all of it; with off, what is turned off too, and what is only listed"""
+        out = []
+        for how, kind, since, pattern in self.rows:
+            if how not in ('tell', 'odd') and not (off and how == 'list'):
+                continue
+            for name in sorted({*self.names(pattern), *(self.names(pattern, OFF + '*') if off else ())}):
+                path = self.at(name)
+                on = not re.search(r'\.off(\.\d+)?$', name)
+                if not on and (not off or how == 'list') or not os.path.islink(path) and os.path.isdir(path):
+                    continue
+                if kind == 'service' and self.unit_of(name):
+                    continue   # (the add-on itself says it)
+                what = self.what(name)
+                switch = how != 'list'
+                if how == 'odd' and not self.odd(name):
+                    continue
+                if os.path.basename(name) == 'README' or name.endswith('.sample'):
+                    continue
+                text = None
+                if name.endswith('/advancedsettings.xml'):
+                    text = self.commands(name)
+                    if text is None and off and b'<!--hades-off ' in (content(path) or b''):
+                        on = False
+                    elif text is None:
+                        continue
+                    what = digest('commands', text or b'')
+                elif '/keymaps/' in name:
+                    text = self.keys(name) if re.search(r'\.xml(\.off(\.\d+)?)?$', name, re.I) else None
+                    if text is None:
+                        continue
+                    what = digest('commands', text)
+                elif name == '.config/modprobe.d/hades-drivers-off.conf' and self.only_blacklist(name):
+                    continue   # (Drivers that do not start, in the settings: it only leaves drivers out)
+                elif name == '.cache/shadow':
+                    # (only root has a password here, and what a start changes of the rest is not one)
+                    data = content(path) or b''
+                    word = next((line.split(b':')[1] for line in data.splitlines()
+                                 if line.startswith(b'root:') and line.count(b':') > 1), b'')
+                    what, switch = digest('password', word), False
+                shown = 'root (.cache/shadow)' if name == '.cache/shadow' else printable(name, 100)
+                it = Item(name, kind, how, since, shown, what, on=on, switch=switch)
+                it.image, it.text = self.default(name), text
+                if name == '.cache/shadow':
+                    theirs = content(os.path.join(self.usr, 'cache/shadow')) or b''
+                    it.image = any(line.startswith(b'root:') and digest('password', line.split(b':')[1]) == what
+                                   for line in theirs.splitlines())
+                if not (it.image and how == 'list'):
+                    out.append(it)
+        for name in (folder + '/guisettings.xml' for folder in self.profiles):
+            if os.path.islink(self.at(name)):
+                out.append(Item(name, 'setting', 'tell', 1, printable(name, 100), self.what(name), switch=False))
+                out[-1].text = b''   # (what it points to changes at almost every use)
+            on, command = self.wakeup(name.rpartition('/')[0]) or (False, None)
+            if command and (on or off):
+                it = Item(name, 'setting', 'tell', 1, f'{WAKEUP} ({printable(name, 100)})', digest('commands', command), on=on)
+                it.text = command.encode()
+                out.append(it)
+        keys = {i.key for i in out}
+        out += [i for i in self.modules(off) + self.folders() if i.key not in keys] + self.addons(off)
+        # (the links that turn a unit on, and the pieces of a unit, go with it)
+        out = self.grouped(out)
+        return out + self.named(out, off)
+
+    def grouped(self, items):
+        units = {i.key: i for i in items if i.kind == 'service' and i.key.count('/') == 2}
+        out = []
+        for i in items:
+            m = re.fullmatch(r'\.config/system\.d/([^/]+)\.(wants|requires|upholds)/([^/]+)', i.key)
+            d = re.fullmatch(r'\.config/system\.d/([^/]+)\.d/([^/]+)', i.key)
+            # (turned off, the pieces of a unit are in the folder of the name that it had)
+            unit = units.get('.config/system.d/' + (m[3] if m else d[1] + ('' if i.on else OFF))) if m or d else None
+            if unit is not None and unit is not i and unit.on == i.on:
+                unit.members.append(i.key)
+                unit.what = digest(unit.what, i.key, i.what)
+            else:
+                out.append(i)
+        return out
+
+    def only_blacklist(self, name):
+        data = content(self.at(name))
+        return data is not None and all(re.fullmatch(r'\s*(#.*|blacklist\s+[A-Za-z0-9_-]+\s*)?', line)
+                                        for line in data.decode('utf-8', 'replace').splitlines())
+
+    # Off and on
+
+    def renamed(self, name, to):
+        os.rename(self.at(name), self.at(to))
+
+    def off(self, item):
+        """turned off, and nothing deleted: the names of its files get ".off" """
+        if not item.switch or item.how == 'list':
+            raise Failed(f'{item.key}: not one that can be turned off here')
+        if item.kind == 'addon':
+            names = item.members
+        elif item.key.endswith('/guisettings.xml'):
+            return self.wakeup_switch(item.key, False)
+        elif item.key.endswith('/advancedsettings.xml'):
+            if self.comment(item.key):
+                return
+            names = [item.key]
+        else:
+            names = [item.key] + item.members
+        for name in names:
+            to, n = name + OFF, 0
+            while os.path.lexists(self.at(to)):
+                n += 1
+                to = f'{name}{OFF}.{n}'
+            self.renamed(name, to)
+
+    def on(self, item):
+        if item.kind == 'addon':
+            ident = item.key.partition(':')[2]
+            names = [n for p in ('addon.xml', *PARTS) for n in self.names(f'.kodi/addons/{glob.escape(ident)}/{p}', OFF + '*')]
+            names += [n for n in self.units(True) if self.was_unit_of(n) == ident]
+        elif item.key.endswith('/guisettings.xml'):
+            return self.wakeup_switch(item.key, True)
+        elif item.key.endswith('/advancedsettings.xml'):
+            return self.uncomment(item.key)
+        else:
+            names = [item.key] + item.members
+        for name in names:
+            to = re.sub(r'\.off(\.\d+)?$', '', name)
+            if to == name:
+                continue
+            if os.path.lexists(self.at(to)):
+                raise Failed(f'{to} is there already')
+            self.renamed(name, to)
+
+    def was_unit_of(self, name):
+        try:
+            m = re.fullmatch(r'/storage/\.kodi/addons/([^/]+)/system\.d/([^/]+)', os.readlink(self.at(name)))
+        except OSError:
+            return None
+        return m[1] if m and m[2] == re.sub(r'\.off(\.\d+)?$', '', os.path.basename(name)) else None
+
+    def rewritten(self, name, data):
+        """a file with other bytes, whole or as it was"""
+        path = self.at(name)
+        st = os.stat(path, follow_symlinks=False)
+        with open(path + '.hades-new', 'wb') as f:
+            os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + '.hades-new', path)
+
+    # (the rest of the advanced settings is the person's, and stays in force: only the commands go into a comment. False
+    # where that is not enough, or could not be undone: then the whole file is turned off)
+    def comment(self, name):
+        data = content(self.at(name))
+        if data is None or len(data) >= FILE_MAX or b'-&#45;' in data or b'hades-off' in data:
+            return False
+        def away(m):
+            return b'<!--hades-off ' + m[0].replace(b'--', b'-&#45;') + b' hades-off-->'
+        new = COMMAND.sub(away, data)
+        new = POWER_PART.sub(lambda m: POWER_COMMAND.sub(away, m[0]), new)
+        new = PLACES_PART.sub(lambda m: away(m) if self.commands_of(m[0]) is not None else m[0], new)
+        if document(new) is None or self.commands_of(new) is not None:
+            return False
+        self.rewritten(name, new)
+        return True
+
+    def uncomment(self, name):
+        data = content(self.at(name)) or b''
+        new, n = re.subn(rb'<!--hades-off (.*?) hades-off-->', lambda m: m[1].replace(b'-&#45;', b'--'), data, flags=re.S)
+        if not n:
+            raise Failed(f'{name}: nothing of it was turned off here')
+        self.rewritten(name, new)
+
+    def addon_on(self, ident):
+        """an add-on turned on again while the Kodi of this storage does not run"""
+        # (in the first profile: in another one it may be off because somebody wanted it so)
+        for path in self.addons_dbs()[:1]:
+            try:
+                with database(path, '?mode=rw') as con, con:
+                    con.execute('UPDATE installed SET enabled=1, disabledReason=0 WHERE addonID=?', (ident,))
+            except (sqlite3.Error, OSError, ValueError) as e:
+                raise Failed(f'{ident}: {e}') from None
+
+    def addon_off(self, ident, running=None):
+        """an add-on turned off in every profile while Kodi does not run, as Kodi writes it; where a database cannot be
+        written, Kodi does not find the add-on until its addon.xml has its name again. running: the databases that the
+        Kodi that runs has open, which it writes itself"""
+        paths = self.addons_dbs(running)
+        try:
+            if not paths and not running:
+                raise sqlite3.Error('no database')
+            for path in paths:
+                with database(path, '?mode=rw') as con:
+                    with con:
+                        con.execute('UPDATE installed SET enabled=0, disabledReason=1 WHERE addonID=?', (ident,))
+                    # (one that Kodi has not seen yet is turned off when it finds it)
+                    if con.execute('SELECT enabled FROM installed WHERE addonID=?', (ident,)).fetchone() not in (None, (0,)):
+                        raise sqlite3.Error('it is still on')
+        except (sqlite3.Error, OSError, ValueError) as e:
+            if running:
+                raise Failed(f'{ident}: {e}') from None
+            name = f'.kodi/addons/{ident}/addon.xml'
+            if os.path.lexists(self.at(name)):
+                self.renamed(name, name + OFF)
+
+
+# The list
+
+def read_list(text):
+    """({id: (what, state, day)}, version of the table)"""
+    kept, version = {}, 0
+    for line in text.splitlines():
+        if m := re.fullmatch(r'table (\d+)', line):
+            version = int(m[1])
+        elif m := re.fullmatch(r'([0-9a-f]{16}) ([0-9a-f]{32}) ([stnigd]) (\d{6}|-)', line):
+            kept[m[1]] = (m[2], m[3], m[4])
+    return kept, version
+
+
+def write_list(path, total, version, kept, watch, look=False):
+    lines = [f'{k} {what} {state} {day}' for k, (what, state, day) in kept.items()]
+    more = ''.join(f'{how} {urllib.parse.quote(os.fsencode(name))}\n' for name, how in sorted(watch.items()))
+    # (too much for the list: every start looks)
+    more = more if len(more) <= WATCH_MAX and not look else 'look\n'
+    # (what is no longer there gives way first, from the oldest on)
+    room = (LIST_MAX - 100 - len(more)) // 60
+    if len(lines) > room:
+        lines.sort(key=lambda line: (line[50] == GONE, line.rpartition(' ')[2] == '-'))
+        lines = lines[:room]
+    with open(path, 'w') as f:
+        f.write(f'sum {total}\ntable {version}\n' + more + ''.join(line + '\n' for line in lines))
+
+
+def today():
+    t = time.localtime()
+    return time.strftime('%y%m%d', t) if t.tm_year >= 2026 else '-'
+
+
+def check(store, kept, version, first=False, damaged=False, again=False):
+    """(the list of now, [(what happened, item)])"""
+    now, told, day = {}, [], today()
+    for i in store.items():
+        old = kept.get(i.id)
+        since = old[2] if old else day
+        if i.idle or not i.sure and old and old[1] == IDLE:
+            # (turned off in Kodi: told when it is turned on)
+            now[i.id] = (i.what, IDLE, since)
+        elif old is None and i.image:
+            now[i.id] = (i.what, IMAGE, since)
+        elif first or not damaged and i.since > version:
+            now[i.id] = (i.what, SEEN, since)
+        elif old is None or old[1] in (REFUSED, IDLE):
+            told.append(('new', i))
+            now[i.id] = (i.what, TOLD, day)
+        elif old[0] != i.what:
+            if not i.image:
+                told.append(('changed', i))
+            now[i.id] = (i.what, IMAGE if i.image else TOLD, day)
+        elif again and old[1] == TOLD:
+            told.append(('new', i))
+            now[i.id] = old
+        else:
+            now[i.id] = (i.what, IMAGE if old[1] == IMAGE else SEEN, since)
+    for k, (what, state, day_) in kept.items():
+        if k not in now:
+            now[k] = (what, state if state in (REFUSED, IDLE) else GONE, day_)
+    return now, told
+
+
+def names(told, most=3):
+    # (the font of the console has the characters of code page 437: where a name has others, what it is called in the
+    # storage says more)
+    said = [i.name if i.name.encode('cp437', 'ignore').decode('cp437') == i.name else printable(i.key, 100)
+            for _, i in told[:most]]
+    return ', '.join(said) + (f' (+{len(told) - most})' if len(told) > most else '')
+
+
+def init_check(store, folder, total, how):
+    kept, version = {}, 0
+    if how != 'first':
+        with open(os.path.join(folder, 'kept'), encoding='ascii', errors='replace') as f:
+            kept, version = read_list(f.read())
+    now, told = check(store, kept, version, how == 'first', how == 'damaged', how == 'again')
+    write_list(os.path.join(folder, 'list'), total, store.version, now, store.watch, store.look)
+    if told:
+        with open(os.path.join(folder, 'new'), 'w') as f:
+            json.dump([{'key': i.key, 'kind': i.kind, 'name': i.name, 'what': i.what, 'is': happened}
+                       for happened, i in told], f)
+        with open(os.path.join(folder, 'names'), 'w', encoding='utf-8') as f:
+            f.write(names(told) + '\n')
+
+
+def init_refuse(store, folder):
+    with open(os.path.join(folder, 'new')) as f:
+        refused = {n['key'] for n in json.load(f)}
+    with open(os.path.join(folder, 'list')) as f:
+        text = f.read()
+    now, version = read_list(text)
+    failed = []
+    for i in store.items():
+        if i.key not in refused:
+            continue
+        try:
+            if i.switch:
+                store.off(i)
+            if i.kind == 'addon':
+                store.addon_off(i.key.partition(':')[2])
+        except (OSError, ValueError, Failed) as e:
+            failed.append(f'{i.key}: {e}')
+        now[i.id] = (i.what, REFUSED, now.get(i.id, (0, 0, '-'))[2])
+        if not i.switch:
+            # (a password, or a folder that is a link: only told)
+            now[i.id] = (i.what, SEEN, now[i.id][2])
+    os.sync()
+    write_list(os.path.join(folder, 'list'), 'x', version, now, store.watch, store.look)
+    if failed:
+        raise Failed('; '.join(failed))
+
+
+def listed(store, kept, live=True):
+    """live: it is the storage of the Kodi that runs"""
+    out = []
+    for i in store.items(off=True):
+        state = kept.get(i.id)
+        # (new: what the next start tells, or asks about)
+        new = i.how != 'list' and i.on and not i.idle and not i.image and (
+            state is None or state[1] in (REFUSED, IDLE) or state[0] != i.what)
+        out.append({'key': i.key, 'kind': i.kind, 'name': i.name, 'told': i.how != 'list', 'on': i.on,
+                    'switch': i.switch and not (live and i.skin and i.on), 'image': i.image,
+                    'day': state[2] if state else '-', 'new': new})
+    return out
+
+
+def find(store, key):
+    for i in store.items(off=True):
+        if i.key == key:
+            return i
+    raise Failed(f'{key}: not here')
+
+
+def main(argv):
+    root = '/storage'
+    if argv[:1] == ['--root'] and len(argv) > 2:
+        root, argv = argv[1], argv[2:]
+    store = Storage(root)
+    if argv[:1] == ['check'] and len(argv) in (3, 4) and argv[3:] in ([], ['first'], ['damaged'], ['again']):
+        init_check(store, argv[1], argv[2], argv[3] if len(argv) == 4 else '')
+    elif argv[:1] == ['refuse'] and len(argv) == 2:
+        init_refuse(store, argv[1])
+    elif argv == ['list']:
+        json.dump(listed(store, read_list(sys.stdin.read())[0], root == '/storage'), sys.stdout)
+    elif argv[:1] == ['off'] and len(argv) in (2, 3) or argv[:1] == ['on'] and len(argv) == 2:
+        item, turn, running = find(store, argv[1]), argv[0], argv[2] if len(argv) == 3 else None
+        (store.off if turn == 'off' else store.on)(item)
+        # (in a clean start, the Kodi that has this add-on is not the one that runs)
+        if item.kind == 'addon' and turn == 'off' and (running or root != '/storage'):
+            store.addon_off(item.key.partition(':')[2], running)
+        elif item.kind == 'addon' and root != '/storage':
+            store.addon_on(item.key.partition(':')[2])
+        os.sync()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    if 'check' in sys.argv[1:4]:
+        signal.alarm(TIME_MAX)
+    try:
+        main(sys.argv[1:])
+    except (Failed, OSError, ValueError) as e:
+        print(f'hades-autorun: {e}', file=sys.stderr)
+        sys.exit(1)

@@ -38,6 +38,12 @@
 #              saved with it is in the report and is something to copy, one of an earlier filter is left out; and four
 #              mutants that must fail exactly their checks: report.sh, and to-usb.sh, with a FILTERED of their own, and
 #              each taking the folders of every filter
+#   autorun    what of the storage starts by itself (autorun_test.py: hades-autorun, its sum and its table): every path of
+#              the storage that a file of the image, or a recipe, a script or a patch of Generic, names has a line in the
+#              table; every place of the source of Kodi that runs a program, chooses an add-on or names a command is known
+#              to it, so that a new one cannot go by unseen; each line tells what is new and what changes, once, and what the system itself writes never; each one
+#              is turned off and on again with nothing deleted; and files made to hide something from it, or to make a
+#              start wait. Each altered program, sum and table (its MUTANTS) must fail a check of its group
 #   nfsdiscovery local UDP replies to an NFS discovery and a unicast request, and both before controls
 #   systemd   the programs and private libraries of a single build, from Meson through install_pkg to the image,
 #              including the units that start Kodi and reset the system. No program from the image runs here.
@@ -394,6 +400,21 @@ MUT
   rg_rm "$RG_W/savedstarts"
 }
 
+stage_autorun() {
+  local T=$RG_W/autorun/tree D=packages/sysutils/hades-autorun L=$RG_W/logs/autorun.log v m
+  [ -d "$SYS/usr/share/kodi" ] || { rg_item autorun FAILED "no system tree at $SYS"; return 1; }
+  rg_le_tree "$T" packages projects
+  [ -f "$T/$D/scripts/hades-autorun" ] || { rg_item autorun FAILED "no hades-autorun at $REGRESS_LE_REF"; return 1; }
+  rg_log "$L" $RG_PY "$HERE/autorun_test.py" "$T/$D" "$SYS" "$T"
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
+  rg_item autorun "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' "$L") ok)"
+  for m in $(sed -n "s/^    ('\([PST][0-9]*\)', .*/\1/p" "$HERE/autorun_test.py"); do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item autorun.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item autorun.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/autorun"
+}
+
 stage_nfsdiscovery() {
   local D=$RG_W/nfsdiscovery L=$RG_W/logs/nfsdiscovery.log v
   [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item nfsdiscovery FAILED "no build folder"; return 1; }
@@ -421,4 +442,4 @@ stage_systemd() {
   [ "$(rg_say "$v")" = PASSED ]
 }
 
-rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts nfsdiscovery systemd" "$@"
+rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts autorun nfsdiscovery systemd" "$@"
