@@ -26,6 +26,11 @@
 #            its own; NOT-RUN without REGRESS_LE_BUILD
 #   outside  installer_test.py: OpenSSL both ways, its keys against those of the tree and of the installer for Windows,
 #            and Python 3.8 (its grammar, and no call of the standard library that is newer)
+#   same     same_test.py: the commands of before (write, update, forget, boot-next, download, verify, list, keys and the
+#            help) against the installer of 2.0.1 (REGRESS_INSTALLER_BEFORE, a commit), in English, Spanish and German: every
+#            byte that they print, what they ask, what they give back, the files and the EFI variables that they leave and
+#            the lines of their log; and each mutant of same-mutants/ (a word more, a question more, another number given
+#            back) must fail it
 #   mutants  each mutant of mutants/ (a check taken out of the installer) must fail the self-test, with the number of
 #            failed checks written in it (sb-*: the signature as sbsign writes it, the order of the secret of the drive,
 #            the form of MokNew, the immutable flag put back; inside-*: a check of a disk inside the PC, or of what is
@@ -150,6 +155,28 @@ stage_outside() {
   rg_rm "$T"
 }
 
+stage_same() {
+  local T=$RG_W/same m n v
+  local before=${REGRESS_INSTALLER_BEFORE:-221ceeda886a}
+  rg_fresh "$T"
+  take "$T" && git -C "$REGRESS_LE_GIT" show "$before:$SCRIPT" > "$T/before.py" ||
+    { rg_item same FAILED "no installer, or no commit $before"; return 1; }
+  rg_log "$RG_W/logs/same.log" $RG_PY "$HERE/same_test.py" "$T/inst.py" "$T/before.py" "$T/work"
+  v=$(rg_pass "$RG_W/logs/same.log" '^ALL PASSED$')
+  rg_item same "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$RG_W/logs/same.log") scenes as in $before"
+  for m in "$HERE"/same-mutants/*.py; do
+    n=$(basename "$m" .py)
+    mkdir -p "$T/$n"
+    cp "$T/inst.py" "$T/$n/inst.py"
+    rg_edit "$T/$n/inst.py" "$m" > "$RG_W/logs/same-mutant-$n.log" 2>&1 ||
+      { rg_item "same-mutant.$n" FAILED "the mutant does not apply: $(tail -n 1 "$RG_W/logs/same-mutant-$n.log")"; continue; }
+    rg_log "$RG_W/logs/same-mutant-$n.log" $RG_PY "$HERE/same_test.py" "$T/$n/inst.py" "$T/before.py" "$T/$n/work" en
+    v=$(rg_fails "$RG_W/logs/same-mutant-$n.log" "$(sed -n 's/^# fails: //p' "$m" | head -n 1)" '^FAIL: ')
+    rg_item "same-mutant.$n" "$(rg_say "$v")" "$(sed -n 's/^# //p' "$m" | head -n 1): $(rg_rest "$v"); $(grep -a -m1 '^FAIL: ' "$RG_W/logs/same-mutant-$n.log" | cut -c1-120)"
+  done
+  rg_rm "$T"
+}
+
 stage_mutants() {
   local T=$RG_W/mutants m n v
   rg_fresh "$T"
@@ -224,4 +251,4 @@ stage_besideuml() {
   rg_rm "$T"
 }
 
-rg_main "texts host image outside mutants raidinfo beside besideuml" "$@"
+rg_main "texts host image outside same mutants raidinfo beside besideuml" "$@"
