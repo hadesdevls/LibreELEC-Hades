@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexander Golovanov <sasha_spb_ru@yahoo.com>
+Date: Sun, 15 Nov 2026 18:39:25 +0300
+Subject: [PATCH] [VideoPlayer] Count only video packets in the probe budget
+
+The budget of the frame probe counts the video packets and the reads that
+returned nothing, not every packet the demuxer returns. As the packets
+of the other streams no longer count, the amount read is limited instead.
+(cherry picked from commit 8091ebb03cbb991bea81e8ac56d20f54242b2636)
+
+Hades: this tree has no VideoDecodeSession.cpp: the change is made where
+the thumbnail and the HDR details of a file are read (DVDFileInfo.cpp).
+---
+ xbmc/cores/VideoPlayer/DVDFileInfo.cpp | 38 +++++++++++++++++++++-----
+ 1 file changed, 31 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+index 87f086e9acae5cc6578c8674d51dd4a0696c15a8..ba7caf0838ad2ef2d6692821dc557124d2f2a057 100644
+--- a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+@@ -132,6 +132,14 @@ int DegreeToOrientation(int degrees)
+   }
+ }
+ 
++namespace
++{
++// The packets of the other streams are dropped, so only the video packets count against the
++// budget: lossless audio alone brings dozens per video frame. The amount read is limited too.
++constexpr int MAX_VIDEO_PACKETS = 640;
++constexpr int64_t MAX_READ_BYTES = 64 * 1024 * 1024;
++} // unnamed namespace
++
+ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+                                              CDVDVideoCodec& codec,
+                                              int videoStream,
+@@ -144,8 +152,9 @@ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+ 
+   CDVDVideoCodec::VCReturn iDecoderState = CDVDVideoCodec::VC_NONE;
+ 
+-  // num streams * 160 frames, should get a valid frame, if not abort.
+-  for (int attemptsLeft = demuxer.GetNrOfStreams() * 160; attemptsLeft >= 0; attemptsLeft--)
++  int videoPacketsLeft = MAX_VIDEO_PACKETS;
++  int64_t bytesLeft = MAX_READ_BYTES;
++  while (videoPacketsLeft > 0 && bytesLeft > 0)
+   {
+     DemuxPacket* pPacket = demuxer.Read();
+     packetsTried++;
+@@ -153,12 +162,20 @@ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+     if (!pPacket)
+       break;
+ 
++    bytesLeft -= pPacket->iSize;
++
+     if (pPacket->iStreamId != videoStream)
+     {
++      // A read that returned nothing counts like a video packet, so that a stalled source ends too
++      if (pPacket->iSize == 0)
++        --videoPacketsLeft;
++
+       CDVDDemuxUtils::FreeDemuxPacket(pPacket);
+       continue;
+     }
+ 
++    --videoPacketsLeft;
++
+     codec.AddData(*pPacket);
+     CDVDDemuxUtils::FreeDemuxPacket(pPacket);
+ 
+@@ -954,8 +971,8 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+ 
+   VideoPicture picture = {};
+ 
+-  // num streams * 160 frames, should get a valid frame, if not abort.
+-  int abort_index = demuxer->GetNrOfStreams() * 160;
++  int videoPacketsLeft = MAX_VIDEO_PACKETS;
++  int64_t bytesLeft = MAX_READ_BYTES;
+ 
+   // Hades: of a profile 7 stream, the RPU of each access unit read is read as the bridge reads it
+   // before it decodes the enhancement layer (KODI::UTILS::DOLBYVISION::StreamElType())
+@@ -969,7 +986,7 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+       &dvbridge_residual_probe_destroy);
+ #endif
+ 
+-  do
++  while (videoPacketsLeft > 0 && bytesLeft > 0)
+   {
+     // (Hades: the demuxer stops by itself where it reads; this is for what it has in its buffers)
+     if (ReadingsStopped(stop))
+@@ -980,12 +997,20 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+     if (!packet)
+       break;
+ 
++    bytesLeft -= packet->iSize;
++
+     if (packet->iStreamId != stream->uniqueId)
+     {
++      // As in SeekAndDecodeFirstPicture()
++      if (packet->iSize == 0)
++        --videoPacketsLeft;
++
+       CDVDDemuxUtils::FreeDemuxPacket(packet);
+       continue;
+     }
+ 
++    --videoPacketsLeft;
++
+ #ifdef HAVE_DVBRIDGE
+     if (probe)
+       dvbridge_residual_probe_packet(probe.get(), packet->pData,
+@@ -1007,8 +1032,7 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
+       if (!(picture.iFlags & DVP_FLAG_DROPPED))
+         break;
+     }
+-
+-  } while (abort_index--);
++  }
+ 
+   // Hades: stopped in the last read: the details are not going to be kept, and what the next
+   // lines would say of the picture is not true
