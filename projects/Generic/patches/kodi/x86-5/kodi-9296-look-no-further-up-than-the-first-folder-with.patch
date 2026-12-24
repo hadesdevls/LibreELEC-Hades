@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 17:41:43 +0000
+Subject: [PATCH] [Video][Database] Look no further up than the first folder
+ with content.
+
+GetScraperForPath() climbs from a path without content of its own to
+the folders above it. A path whose own row names a scraper that isn't
+installed, or is disabled, has no scraper, but a folder above it doing
+the same didn't stop the climb. With /movies/ set to metadata.local and
+/movies/Foreign/ to a scraper since uninstalled, /movies/Foreign/ had
+no scraper while /movies/Foreign/Film/ had metadata.local, with the
+recursion depth of /movies/ less two levels. A scan of /movies/ skips
+the folder, but a scan of /movies/Foreign/Film/ alone, the info dialog
+on a film in it, or a refresh looked the film up with a scraper set for
+other folders.
+
+The climb now stops at the first folder with content, as GetSourcePath()
+already does, and that folder's scraper decides: if it can't be loaded,
+the path has none, as when the path's own row names it. Excluded
+folders, "exclude from updates" and the recursion depth are read as
+before. A scraper add-on that can't be loaded is logged as a warning,
+for a path's own row as for a folder above it. Every folder a scan or a
+listing looks at asks again, so each add-on is logged once.
+
+A subfolder set to "None" still takes the scraper from above, as before:
+"None" is stored as an empty content, the same as a folder never set,
+and telling the two apart needs a value of its own.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 3e607207de2997f5368c0504a5395cd668548659)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/video/VideoDatabase.cpp          | 20 +++++++++++++++++++-
+ xbmc/video/test/TestVideoDatabase.cpp | 18 ++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index bb337c1be62ae59b85adf2530112561a45e96d25..b09031a2f6111b689cb559b72e2bca804952bb29 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -75,6 +75,7 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <mutex>
+ #include <ranges>
+ #include <set>
+ #include <string>
+@@ -170,6 +171,19 @@ std::string GetFileToCheck(std::string file)
+ 
+   return file;
+ }
++
++// Each folder below a path looks its scraper up again, so a missing one is logged only once
++void LogMissingScraper(const std::string& scraperID)
++{
++  static std::mutex mutex;
++  static std::set<std::string, std::less<>> logged;
++  std::unique_lock lock{mutex};
++  if (logged.insert(scraperID).second)
++    CLog::Log(LOGWARNING,
++              "Scraper add-on '{}' isn't installed or is disabled, so the paths set to it have no "
++              "scraper",
++              scraperID);
++}
+ } // unnamed namespace
+ 
+ CVideoDatabase::FileInformation::FileInformation(std::string&& newPath,
+@@ -9150,6 +9164,8 @@ ScraperPtr CVideoDatabase::GetScraperForPath(const std::string& strPath,
+     AddonPtr addon;
+     const bool found =
+         CServiceBroker::GetAddonMgr().GetAddon(scraperID, addon, ADDON::OnlyEnabled::CHOICE_YES);
++    if (!found)
++      LogMissingScraper(scraperID);
+     auto scraper = found ? std::dynamic_pointer_cast<CScraper>(addon) : nullptr;
+ 
+     if (scraper)
+@@ -9278,8 +9294,10 @@ ScraperPtr CVideoDatabase::GetScraperForPath(const std::string& strPath,
+               settings.recurse = m_pDS->fv("path.scanRecursive").get_asInt();
+               settings.noupdate = m_pDS->fv("path.noUpdate").get_asBool();
+               settings.exclude = false;
+-              break;
+             }
++            // The first folder up with content decides, as the path's own row does. Without its
++            // scraper there is none, rather than one set further up for other folders.
++            break;
+           }
+         }
+         strPath1 = strParent;
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 1747ae4e7c3e5722f2ba6e2ef9a0664cfb505338..2ca5c7a672a795a9a32c571856ec3adaae432b6e 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -870,6 +870,24 @@ TEST_F(TestVideoDatabase, GetSourcePathReadsTheSettingsOfTheSourceOfASubFolder)
+   EXPECT_EQ(0, settings.recurse);
+ }
+ 
++TEST_F(TestVideoDatabase, APathBelowAFolderWhoseScraperIsNotInstalledHasNoScraper)
++{
++  const auto setScraper{[this](const std::string& path, const std::string& scraper)
++                        {
++                          return m_db.ExecuteQuery(m_db.PrepareSQL(
++                              "UPDATE path SET strContent='movies', strScraper='%s', "
++                              "scanRecursive=2147483647 WHERE idPath=%i",
++                              scraper.c_str(), m_db.AddPath(path)));
++                        }};
++  ASSERT_TRUE(setScraper("/movies/", "metadata.local"));
++  ASSERT_TRUE(setScraper("/movies/Foreign/", "metadata.not.installed"));
++
++  EXPECT_FALSE(m_db.GetScraperForPath("/movies/Foreign/"));
++  EXPECT_FALSE(m_db.GetScraperForPath("/movies/Foreign/Film/"));
++  // Where no folder between has content, the source's scraper is found
++  EXPECT_TRUE(m_db.GetScraperForPath("/movies/Other/Film/"));
++}
++
+ TEST_F(TestVideoDatabase, RemoveContentForPathRemovesDiscRips)
+ {
+   ASSERT_GT(m_db.AddPath("/movies/"), 0);
