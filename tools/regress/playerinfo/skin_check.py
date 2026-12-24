@@ -88,6 +88,7 @@ def finish():
 # $LOCALIZE[n] where the code puts one of Kodi's strings in the value.
 D = ", "
 X = "x"
+ESTUARY = "$ADDON[skin.estuary %d]"
 SAMPLES = {
     # the output (W PublishPlayerInfo)
     "hades.out.display": "SONY TV  *00",  # G DisplayModel(): the monitor name of the EDID, up to 13 characters
@@ -231,6 +232,35 @@ SAMPLES = {
                                   "$ADDON[skin.estuary 60005]"],
     "hades.video.upscaler": ["$ADDON[skin.estuary 54066]", "$ADDON[skin.estuary 54067]", "$ADDON[skin.estuary 54068]",
                              "$ADDON[skin.estuary 54069]", "$ADDON[skin.estuary 54070]"],
+    # what arrives and what the video takes (xbmc/utils/PlaybackWatch.cpp Publish(): megabits a second, a film in 4K
+    # and the fastest that a home network of 10 Gb/s gives; times as h:mm:ss)
+    "hades.conn.from": ["$LOCALIZE[66100]", "$LOCALIZE[66101]", "$LOCALIZE[443]"],
+    "hades.conn.state": ["$LOCALIZE[%d]" % n for n in (66102, 66103, 66104, 66105, 15107)],
+    "hades.conn.arriving": "9400.0 Mb/s",
+    "hades.conn.fastest": "9400.0 Mb/s",
+    "hades.conn.takes": "128.0 Mb/s",
+    "hades.conn.ahead": "02:20:00",
+    "hades.conn.least": [("$LOCALIZE[66112]", "02:20:00", "02:20:00")],
+    "hades.conn.emptyin": "02:20:00",
+    "hades.conn.out": [("$LOCALIZE[66116]", "02:20:00"), ("$LOCALIZE[66115]", "02:20:00", "100"), "$LOCALIZE[13170]"],
+    "hades.conn.note": "$LOCALIZE[66118]",
+    "hades.ev.lost": [("$LOCALIZE[66121]", "9999")],
+    # what happened (PlaybackWatch.cpp EventText(); the output as WatchPlayback() says it)
+    **{"hades.ev.%d.time" % n: "09:20:00" for n in range(1, 9)},
+    **{"hades.ev.%d.text" % n: [("$LOCALIZE[66121]", "9999"), "$LOCALIZE[66122]", "$LOCALIZE[66123]",
+                                "$LOCALIZE[66124]", "Dolby Vision  3840x2160  119.880 Hz"] for n in range(1, 9)},
+    # the setting that holds the video back, or the output of this video, or its upscaler (xbmc/utils/PlaybackRemedy.h
+    # For(); xbmc/dialogs/HadesPanelActions.cpp LabelsOf(), in the words of Settings,
+    # CGUIDialogSettingsBase::SettingText()), and its value
+    "hades.fix.name": [ESTUARY % n for n in (51770, 51920, 51923, 52900, 52970, 52590, 52096, 51762, 53942, 54076,
+                                             54077, 54078, 60005)] +
+                      ["$LOCALIZE[%d]" % n for n in (170, 13510, 348, 364, 448, 349, 347, 254)],
+    "hades.fix.value": ["$LOCALIZE[%d]" % n for n in (351, 16041, 20422, 36035, 36036, 36050)] +
+                       [ESTUARY % n for n in (52902, 52903, 52904, 52592, 52593, 52594, 54968, 54066, 54067, 54068,
+                                              54069, 54070)],
+    "hades.mini.corner": ["$LOCALIZE[%d]" % n for n in (351, 66130, 66131, 66132, 66133)],
+    # HadesPanelActions.cpp Share(): the folder of the reports of hades-diag, and the moment in the name
+    "hades.share.file": "/storage/logfiles/[CR]hades-playback-20261231-235959.txt",
     # the system
     "hades.sys.cpu": "100",
     "hades.sys.gpu": "100",
@@ -611,6 +641,8 @@ def load_po(path):
 
 
 CORE = load_po(ROOT / "addons/resource.language.en_gb/resources/strings.po") or {}
+# (the strings of Hades in Kodi's core in the other languages, which go over the language add-ons)
+OVERLAY = {l: load_po(ROOT / ("system/language-overlay/resource.language.%s/strings.po" % l)) or {} for l in LANGS}
 SKINPO = {l: load_po(SKIN / ("language/resource.language.%s/strings.po" % l)) or {} for l in LANGS}
 print("strings: core %d, the skin's %s" % (len(CORE), ", ".join("%s %d" % (l, len(SKINPO[l])) for l in LANGS)))
 used_strings = set()
@@ -622,14 +654,14 @@ def skin_string(n, lang):
     return SKINPO["en_gb"].get(n, ("", ""))[0] if lang == "en_gb" else (msgstr or msgid)
 
 
-def core_string(n):
+def core_string(n, lang):
     used_strings.add(("core", n))
-    return CORE.get(n, ("", ""))[0]
+    return OVERLAY[lang].get(n, ("", ""))[1] or CORE.get(n, ("", ""))[0]
 
 
 def localize(text, lang):
     text = re.sub(r"\$LOCALIZE\[(\d+)\]", lambda m: skin_string(int(m.group(1)), lang) if 31000 <= int(m.group(1)) <= 31999
-                  else core_string(int(m.group(1))), text)
+                  else core_string(int(m.group(1)), lang), text)
     text = re.sub(r"\$ADDON\[skin\.estuary (\d+)\]", lambda m: skin_string(int(m.group(1)), lang), text)
     # (a number written as itself, GUIInfoLabel.cpp NumberReplacer: the scale of the graph of the brightness)
     return re.sub(r"\$NUMBER\[(\d+)\]", lambda m: m.group(1), text)
@@ -672,6 +704,13 @@ def expand(parent, depth=0):
     new = []
     for c in list(parent):
         if c.tag == "include":
+            # (an include that its caller takes or leaves by a parameter, "true" or "false": CGUIIncludes leaves out
+            # the ones whose condition is false. No other condition is read here)
+            taken = (c.get("condition") or "true").strip()
+            if taken not in ("true", "false"):
+                fail("an include with a condition that this check cannot read: %s" % taken)
+            if taken == "false":
+                continue
             name = c.get("content") or (c.text or "").strip()
             parts = instantiate(name, c if c.get("content") else None)
             for p in parts:
@@ -1136,6 +1175,11 @@ def is_auto(gl):
 def row_height(k):
     """A row of automatic height (a grouplist): as high as what it shows, at least its min; its text boxes (of which
     one is shown at a time) as high as their lines at most"""
+    if k.get("type") == "textbox" and is_auto(k):
+        # (a text of its own in the column, as high as its lines)
+        font = default(k, "font", "font13")
+        return max(float(k.find("height").get("min") or 0),
+                   kodi_cell(font) + (NEED.get(id(k), 1) - 1) * line_height(font))
     if not (k.get("type") == "grouplist" and is_auto(k)):
         return height_of(k)
     lo = float(k.find("height").get("min") or 0)
@@ -1436,7 +1480,7 @@ for n in sorted(in_args):
     ts = [SKINPO[l].get(n, ("", ""))[1] or SKINPO[l].get(n, ("", ""))[0] for l in LANGS] if 31000 <= n else [CORE.get(n, ("", ""))[0]]
     if any("," in t for t in ts):
         fail("#%d has a comma and is in the arguments of an $INFO, $VAR or $MAP: %s" % (n, ts))
-print("strings used: %d of the skin, %d of Kodi's core (in Spanish, the core ones measured in English); in arguments: %d" % (
+print("strings used: %d of the skin, %d of Kodi's core (those of Kodi itself measured in English); in arguments: %d" % (
     sum(1 for k, _ in used_strings if k == "skin"), sum(1 for k, _ in used_strings if k == "core"), len(in_args)))
 for k in sorted(missing_samples):
     fail("no sample of %s: its widest real value is not known to this check" % k)

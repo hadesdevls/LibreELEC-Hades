@@ -248,7 +248,8 @@ check(re.search(r'if \(labelId >= 62500 && labelId <= 62502\)\s*return CGUIUtils
                 base) is not None, 'GetLocalizedString() maps #62500-#62502 to Estuary')
 # every string of Hades that a settings file uses: mapped by GetLocalizedString() to its Estuary string, which has the
 # same English and is translated
-start = base.index('std::string CGUIDialogSettingsBase::GetLocalizedString(')
+# (2.1: in SettingText(), which GetLocalizedString() returns)
+start = base.index('std::string CGUIDialogSettingsBase::SettingText(')
 body = base[start:base.index('\n}\n', start)]
 mapped = {}
 for m in re.finditer(r'if \(([^{;]*?labelId[^{;]*?)\)\s*return CGUIUtils::GetHadesString\(([^;]*)\);', body):
@@ -347,6 +348,13 @@ for lang in sorted(languages):
         if not en or not tr or en[0] != tr[0] or not all(token in tr[1] for token in ('AMD', 'HDMI', 'VRR', 'HDR10+')):
             amd_bad.append(f'{lang} #{i}')
 check(not amd_bad, f'AMD HDMI label and help in all languages {amd_bad[:8]}')
+# the settings of the player information (66100 to 66199): Kodi's own strings, in every language
+panel = sorted(i for i in used if 66100 <= i < 66200)
+panel_bad = [f'{lang} #{i}' for lang in sorted(languages) for i in panel
+             if (lambda en, tr: not en or not tr or en[0] != tr[0] or not tr[1].strip())(
+                 entry(core, i), entry((overlay / lang / 'strings.po').read_text(encoding='utf-8'), i))]
+check(len(panel) == 8 and not panel_bad,
+      f'the line over the video and the pages of Hades first: {len(panel)} strings, in every language {panel_bad[:8]}')
 unmapped = [i for i in hades if i not in mapped and not (overlay_ok and i in (audio | bitmap | others))]
 check(not unmapped, f'every Hades setting string is mapped to Estuary or checked in the core overlay '
                     f'({len(hades)} strings){": not #" + ", #".join(map(str, unmapped)) if unmapped else ""}')

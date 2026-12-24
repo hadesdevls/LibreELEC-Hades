@@ -16,6 +16,10 @@
 #   skinpasses  the row of the GPU time of the passes (hades.dv.passes) in the generated dialog and in Estuary's file,
 #               and every text of the panel fits its label as Kodi measures it, in en_gb, es_es, es_ar and es_mx
 #               (skin_check.py: FreeType through ctypes, the fonts of the tree)
+#   focus       the way of the focus in the pages of Estuary, of system/hades and of the Hades skin of this tree, as
+#               Kodi moves it (focus_check.py): what closes the panel, "?" and the rows that it leads to, the buttons,
+#               and the words of each term; and tools/hades-playerinfo/explain-rows.py --check (each row with the term
+#               and the directions that the script gives it); with broken copies
 #   settings    the layout of the settings (settings_layout_check.py): every setting id of 1.1 still there (a value set
 #               in 1.1 is kept, and 1.1 reads it back), the groups and their order, levels, parents, the override files
 #               of the build, the strings of the layout in four languages; with its broken copies
@@ -266,6 +270,72 @@ PY
   else rg_item skin-passes FAILED "the row of the pass times: $r1 in the generated dialog, $i1 in Estuary's file; the copy without it: $r2"; fi
 }
 
+# --------------------------------------------------------------------------------------------------- focus
+# focus_mutant <item> <python: s2 made of s, Estuary's DialogPlayerProcessInfo.xml> <what> <ERE of a FAIL line>:
+# focus_check.py must fail the copy
+focus_mutant() {
+  local item=$1 code=$2 what=$3 re=$4 M=$RG_W/focus-$1 X=addons/skin.estuary/xml L n
+  copy "$M" $X/DialogPlayerProcessInfo.xml $X/Includes_HadesPlayerInfo.xml $X/Variables.xml || rg_fail "copy"
+  if ! $RG_PY -c "import re, sys; p = sys.argv[1]; s = open(p, encoding='utf-8').read(); $code; assert s2 != s, 'the change does not apply'; open(p, 'w', encoding='utf-8').write(s2)" \
+      "$M/$X/DialogPlayerProcessInfo.xml"; then
+    rg_item "$item" FAILED "the mutant does not apply: $what"; rg_rm "$M"; return
+  fi
+  L=$RG_W/logs/$item.log
+  rg_log "$L" $RG_PY "$HERE/focus_check.py" "$M/$X/DialogPlayerProcessInfo.xml" "$M/$X/Includes_HadesPlayerInfo.xml" "$M/$X/Variables.xml"
+  n=$(grep -a -c -E "^FAIL.*${re}" "$L")
+  rg_item "$item" "$([ "$(rg_exit "$L")" = 1 ] && [ "$n" -gt 0 ] && echo PASSED || echo FAILED)" \
+    "$what: exit $(rg_exit "$L"), $n such checks failed; $(grep -a -m1 -E "^FAIL.*${re}" "$L" | cut -c1-120)"
+  rg_rm "$M"
+}
+stage_focus() {
+  setup
+  local L v M X S name E=$K/tools/hades-playerinfo/explain-rows.py
+  if [ ! -f "$E" ]; then
+    rg_item focus-check NOT-RUN "the panel of this tree has no row that explains its term"
+    return
+  fi
+  S=$(cd "$HERE/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml" && pwd) || rg_fail "no Hades skin in this tree"
+  for name in estuary generated hades; do
+    L=$RG_W/logs/focus-$name.log
+    case $name in
+      estuary) X=$K/addons/skin.estuary/xml
+               rg_log "$L" $RG_PY "$HERE/focus_check.py" "$X/DialogPlayerProcessInfo.xml" "$X/Includes_HadesPlayerInfo.xml" "$X/Variables.xml" ;;
+      generated) rg_log "$L" $RG_PY "$HERE/focus_check.py" "$K/system/hades/DialogHadesPlayerInfo.xml" "$K/system/hades/HadesIncludes.xml" ;;
+      hades) rg_log "$L" $RG_PY "$HERE/focus_check.py" "$S/DialogPlayerProcessInfo.xml" "$S/Includes_HadesPlayerInfo.xml" "$S/Variables.xml" ;;
+    esac
+    v=$(rg_pass "$L" '^FOCUS-CHECK ALL PASSED$')
+    rg_item focus-$name "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^focus:' "$L")"
+  done
+  L=$RG_W/logs/explain-rows.log
+  rg_log "$L" $RG_PY "$E" --check "$K/addons/skin.estuary/xml" "$S"
+  v=$(rg_exit "$L")
+  rg_item explain-rows "$([ "$v" = 0 ] && echo PASSED || echo FAILED)" "--check of Estuary and of the Hades skin: exit $v; $(rg_last "$L" | cut -c1-120)"
+  # a copy with the term of one row changed is not what the script writes
+  M=$RG_W/explain-mut
+  copy "$M" addons/skin.estuary/xml || rg_fail "copy"
+  $RG_PY - "$M/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding='utf-8').read()
+s2 = re.sub(r'(<param name="term" value=")\w+(")', r'\g<1>other\g<2>', s, count=1)
+assert s2 != s
+open(p, 'w', encoding='utf-8').write(s2)
+PY
+  L=$RG_W/logs/explain-rows-changed.log
+  rg_log "$L" $RG_PY "$E" --check "$M/addons/skin.estuary/xml"
+  v=$(rg_exit "$L")
+  rg_item explain-rows-changed "$([ "$v" = 1 ] && echo PASSED || echo FAILED)" "a copy with the term of one row changed: --check exit $v (1: not up to date)"
+  rg_rm "$M"
+  focus_mutant focus-term-unsaid 's2 = re.sub(r"(<param name=\"term\" value=\")\w+(\")", r"\g<1>other\g<2>", s, count=1)' \
+    "a row whose term has no words" 'terms without words'
+  focus_mutant focus-help-left-out 's2 = s.replace(" + Control.IsVisible(5600) + ", " + false + Control.IsVisible(5600) + ")' \
+    'the tabs that no longer lead to "?"' 'neither down nor right'
+  focus_mutant focus-change-unreached 's2 = re.sub(r"\t*<ondown condition=\"Control.IsVisible\(5564\)\">5564</ondown>\n", "", s)' \
+    "the button of the advice that nothing leads to" '5564'
+  focus_mutant focus-row-lost 's2 = re.sub(r"(<param name=\"before\" value=\")\d+(\")", r"\g<1>5550\g<2>", s)' \
+    "rows whose left leaves for the tabs" 'leaves the rows'
+}
+
 # --------------------------------------------------------------------------------------------------- settings
 # st_mutant <name> <file of the tree> <python: t changed> <what> [<extra override file>]: a tree of links with that file
 # changed (the change must apply); settings_layout_check.py must fail it
@@ -341,4 +411,4 @@ XML
   rm -f "$RG_W/override-old-place.xml"
 }
 
-rg_main "pocheck picheck skinpasses settings" "$@"
+rg_main "pocheck picheck skinpasses focus settings" "$@"

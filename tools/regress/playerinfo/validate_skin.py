@@ -143,7 +143,10 @@ cpp = open(ROOT + 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', encoding='ut
 cpp_all = cpp + open(ROOT + 'xbmc/windowing/gbm/WinSystemGbm.cpp', encoding='utf-8').read()
 # (1.3: and the page the dialog opens on, hades.info.open, by the dialog; the brightness of a whole Dolby Vision
 # film, hades.l1graph*, by its reader)
-for f in ('xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp'):
+# (2.1: what arrives and what has happened, hades.conn.* and hades.ev.*, by what watches the playback; the report of it,
+# hades.share.*, by what writes it)
+for f in ('xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp',
+          'xbmc/utils/PlaybackWatch.cpp', 'xbmc/dialogs/HadesPanelActions.cpp'):
     cpp_all += open(ROOT + f, encoding='utf-8').read()
 prefixes = re.search(r'static const char\* const prefixes\[\] = \{(.*?)\};', cpp, re.S).group(1)
 prefixes = re.findall(r'"([^"]+)"', prefixes)
@@ -174,16 +177,16 @@ if dup:
 # alone draws its alternative texture for the page shown: GUIControlFactory.cpp, usealttexture)
 tabs = {c.get('id'): c for c in dialog.iter('control') if c.get('type') in ('button', 'togglebutton') and c.get('id', '').startswith('55')}
 pages = set(re.findall(r'PlayerInfoDialogFocus\),(\d+)\)</visible>', open(SKIN + 'xml/DialogPlayerProcessInfo.xml', encoding='utf-8').read()))
-for tid in ('5556', '5551', '5557', '5555', '5558', '5559'):
+for tid in ('5556', '5551', '5557', '5555', '5558', '5559', '5554'):
     if tid not in tabs:
         fail('no tab %s' % tid)
     if tid not in pages:
         fail('no page for tab %s' % tid)
 for p in pages:
-    if p not in tabs and p not in ('5560', '5561', '5562', '5563'):
+    if p not in tabs and p not in ('5560', '5561', '5562', '5563', '5564'):
         fail('page %s has no tab' % p)
 for tid, c in tabs.items():
-    if tid in ('5560', '5561', '5562', '5563'):
+    if tid in ('5560', '5561', '5562', '5563', '5564'):
         continue
     if 'SetProperty(PlayerInfoDialogFocus,%s,Home)' % tid not in alltext(c):
         fail('tab %s does not set its page' % tid)

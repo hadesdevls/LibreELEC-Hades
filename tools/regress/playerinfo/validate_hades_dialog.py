@@ -58,8 +58,8 @@ if 'PlayerInfoDialogFocus' in text:
     fails.append('the page property of Estuary is still in the generated files')
 if '$INCLUDE' in text or '<include content=' in dialog:
     fails.append('an include is left unexpanded in the dialog')
-# the tab of live TV and its page are not here; the five tabs are
-for tid in ('5556', '5557', '5555', '5558', '5559'):
+# the tab of live TV and its page are not here; the six tabs are
+for tid in ('5556', '5557', '5555', '5558', '5559', '5554'):
     if 'id="%s"' % tid not in dialog:
         fails.append('tab %s is missing' % tid)
 if 'id="5551"' in dialog:

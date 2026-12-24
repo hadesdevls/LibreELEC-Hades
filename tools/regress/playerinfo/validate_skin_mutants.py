@@ -11,7 +11,8 @@ FILES = ['addons/skin.estuary/xml/DialogPlayerProcessInfo.xml', 'addons/skin.est
          'addons/skin.estuary/xml/Variables.xml', 'addons/skin.estuary/xml/Includes_Maps.xml',
          'addons/resource.language.en_gb/resources/strings.po',
          'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', 'xbmc/windowing/gbm/WinSystem' + 'Gbm.cpp',
-         'xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp'] + \
+         'xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp',
+         'xbmc/utils/PlaybackWatch.cpp', 'xbmc/dialogs/HadesPanelActions.cpp'] + \
         ['addons/skin.estuary/language/resource.language.%s/strings.po' % l for l in ('en_gb', 'es_es', 'es_ar', 'es_mx')]
 
 
@@ -95,6 +96,9 @@ mutants = [
     ('the page the dialog opens on, no longer published',
      lambda: edit('xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', '"hades.info.open"', '"hades.info.opened"'),
      'hades.info.open is read by the skin and published by no one'),
+    ('a value of the connection that no one publishes',
+     lambda: edit('xbmc/utils/PlaybackWatch.cpp', '"hades.conn.takes"', '"hades.conn.taken"', 100),
+     'hades.conn.takes is read by the skin and published by no one'),
     ('a flash key that is not lit', lambda: edit(D, '<param name="flash" value="dv.l1"/>', '<param name="flash" value="sys.cpu"/>')),
     ('a flash key that is not published', lambda: edit(D, '<param name="flash" value="dv.l1"/>', '<param name="flash" value="dv.l1nothing"/>')),
     ('a duplicate control id', lambda: edit(D, 'id="5559"', 'id="5558"')),
