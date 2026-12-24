@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:27:34 +0000
+Subject: [PATCH] [Hades][MVC] Say how often the second eye of a film was
+ missing
+
+A picture whose second view does not come out of the decoder shows its base
+view to both eyes: flat for that moment. The count was there, and was said only
+where the decoder of both views was given up. The first such picture is in the
+log now, then the 10th and the 100th, and the counts of the whole stream once
+it is done with.
+---
+ .../DVDCodecs/Video/MultiviewPacker.cpp        | 18 ++++++++++++++++--
+ .../DVDCodecs/Video/MultiviewPacker.h          |  1 +
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+index 355fbc961db65189013aebac5332c9ca07d6cb59..2a25a01685a81e18e2981cdfa4d9f7105f4f790a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+@@ -378,6 +378,13 @@ CMultiviewPacker::CMultiviewPacker(BaseEye baseEye, bool eyeFromPictures)
+ 
+ CMultiviewPacker::~CMultiviewPacker()
+ {
++  // Hades: how often an eye was missing, said once the stream is done with
++  if (m_paired + m_alone + m_unshown > 0)
++    CLog::Log(m_alone + m_unshown > 0 ? LOGWARNING : LOGINFO,
++              "CMultiviewPacker: {} pictures went out with both of their views, {} with the base view "
++              "for both eyes (the other one did not come), and {} second views came without their "
++              "base view and were left out",
++              m_paired, m_alone, m_unshown);
+   av_frame_free(&m_waiting);
+   av_frame_free(&m_packed);
+ }
+@@ -639,8 +646,15 @@ CMultiviewPacker::Result CMultiviewPacker::Out(AVFrame* frame, bool packed, bool
+   av_frame_move_ref(frame, m_packed);
+   if (paired)
+     ++m_paired;
+-  else
+-    ++m_alone;
++  // (the 1st, the 10th, the 100th...: a stream that loses one now and then does not fill the log)
++  else if (++m_alone == m_aloneTold)
++  {
++    m_aloneTold *= 10;
++    CLog::Log(LOGWARNING,
++              "CMultiviewPacker: the second view of a picture did not come: its base view is shown to "
++              "both eyes ({} so far, {} pictures with both views)",
++              m_alone, m_paired);
++  }
+   m_withoutPicture = 0;
+   return Result::PICTURE;
+ }
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+index 8e2a24e2b131b450150170ac567a93bda6a86c09..08b48425351e98fc3353db2d54d0e34cfab7b428 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+@@ -256,6 +256,7 @@ private:
+   std::optional<int> m_baseId; //!< the view that is the base view, once a picture named its view
+   uint64_t m_paired{0}; //!< pictures of two views gone out
+   uint64_t m_alone{0}; //!< base views gone out alone
++  uint64_t m_aloneTold{1}; //!< the count of pictures without their second view that is said next
+   uint64_t m_unshown{0}; //!< second views that came without their base view
+   unsigned int m_refused{0}; //!< packets in a row that the decoder refused
+   unsigned int m_unnamed{0}; //!< pictures in a row that came without the name of their view
