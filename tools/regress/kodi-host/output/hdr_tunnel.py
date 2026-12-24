@@ -256,6 +256,10 @@ struct CWinSystemGbmGLESContext : CWinSystemGbm
   double m_dvFramePts = DVD_NOPTS_VALUE, m_dvLastShownPts = DVD_NOPTS_VALUE;
   double m_dvLastFailedPts = DVD_NOPTS_VALUE;
   bool m_dvFrame = false, m_dvWorked = false, disabled = false, dvOff = false;
+  // (native output is never left for the link here: relink_test.cpp)
+  struct { bool Holds(int64_t, bool) const { return false; } } m_dvNativeRelink;
+  bool m_dispReset = false;
+  static int64_t SteadyNowNs() { return 0; }
   unsigned m_dvFailedFrames = 0, misses = 0, endings = 0, dvSuccesses = 0;
   unsigned m_tunnelSerial = 0, m_tunnelLastFailed = 0;
   Payload m_tunnelPacket;
@@ -540,6 +544,7 @@ struct dvbridge_renderer
   uint64_t picture = 0, tunnel_picture = 0;
   int reuse_kind = REUSE_NONE;
   struct reuse_key reuse_key;
+  bool reuse_ccm = false;
   unsigned metadata = 0;
   unsigned* reuse_meta = &metadata;
   size_t reuse_meta_size = sizeof(metadata);
@@ -564,6 +569,7 @@ static bool Reuse(dvbridge_renderer* r, uint64_t picture, unsigned texture = 1,
   const auto left = std::exchange(r->reuse_kind, static_cast<int>(REUSE_NONE));
   const unsigned* blob = &color;
   constexpr auto blob_bytes = sizeof(color);
+  const bool ccm_composed = true;
   const reuse_key inputs{texture};
   const auto* key = allow ? &inputs : nullptr;
   const bool reused = false;

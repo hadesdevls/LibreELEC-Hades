@@ -36,6 +36,7 @@ def method(source, signature):
 
 
 print(r'''
+#include "utils/LimitedRange.h"
 #include "windowing/HDRFrame.h"
 #include "windowing/gbm/HDRSignal.h"
 #include "windowing/gbm/HDR10PlusOutput.h"
