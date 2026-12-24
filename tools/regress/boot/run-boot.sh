@@ -283,8 +283,11 @@
 #                firmware with quotes and orders; which entry starts in each case, by the menus themselves; a failure at
 #                each write; the pictures for the 16 screens; internal-disks and installer-bootmenus on the same menu;
 #                a system that cannot start asked for twice and no more, with a clock that is right, goes back, stands
-#                still or is not there; only the systems that the firmware has as they were; each of its 26 mutations
-#                must fail
+#                still or is not there; only the systems that the firmware has as they were; an update in place keeps
+#                it; each of its 27 mutations, and the 2 of the update, must fail
+#   systemssettings (3.0) that menu in the LibreELEC settings (systems_settings_test.py, with stand-ins for Kodi): its
+#                texts in every language, what is shown in each start, the requests that the init takes and what it
+#                answers; each of its 13 mutations must fail
 #   grubpatches  the changes of Hades to GRUB, compiled for this computer with stand-ins for the firmware
 #                (grub_patches_test.py): the output that the boot menu is drawn on (grub-9028), on lists of outputs, the
 #                picture that the selected entry has of its own (grub-9029), and what the menu of the systems needs to
@@ -348,8 +351,8 @@
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll sbclosed
-#                                                              powercut bootnext bootallow systemsmenu grubpatches protectionsettings
-#                                                              protectionlevels systemstart ownstart systemcut owncut raiddisks
+#                                                              powercut bootnext bootallow systemsmenu systemssettings grubpatches
+#                                                              protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks
 #                                                              installerdisk versionfile
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -1786,6 +1789,33 @@ stage_systemsmenu() {
   rg_rm "$RG_W/systems-menu" "$T"
 }
 
+# (3.0) that menu in the settings add-on (systems_settings_test.py, with stand-ins for Kodi and the init of the tree for
+# the contract), and its mutations; and the add-on without it
+stage_systemssettings() {
+  local L v m T=$RG_W/le-systemssettings S=$RG_W/systemssettings I=packages/sysutils/busybox/scripts/init
+  rg_le_tree "$T" $I $HADES_VERITY
+  rg_fresh $S/src
+  [ -f "$T/$I" ] || { rg_item systems-settings FAILED "no init at $REGRESS_LE_REF"; return 1; }
+  verity_here "$T" "$T/hades-verity" || { rg_item systems-settings FAILED "hades-verity does not compile"; return 1; }
+  addon_of_recipe $S/src systems-settings || return 1
+  L=$RG_W/logs/systems-settings.log
+  rg_log "$L" python3 -I -B "$HERE/systems_settings_test.py" $S/src "$T/$I" "$T/hades-verity"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item systems-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(seq 1 13); do
+    if grep -a -q "^ok:   mutation Y$m caught" "$L"; then rg_item systems-settings.mut.Y$m PASSED "$(grep -a -m1 "^ok:   mutation Y$m caught" "$L" | cut -c7-150)"
+    else rg_item systems-settings.mut.Y$m FAILED "$(grep -a -m1 "mutation Y$m " "$L" || echo 'no line of it')"; fi
+  done
+  if addon_without $S/src 9933 $S/without; then
+    L=$RG_W/logs/systems-settings.without-9933.log
+    rg_log "$L" python3 -I -B "$HERE/systems_settings_test.py" $S/without "$T/$I" "$T/hades-verity"
+    [ "$(rg_exit $L)" != 0 ] && [ "$(grep -c '^FAIL: ' $L)" -gt 0 ] &&
+      rg_item systems-settings.without-9933 PASSED "it fails without 9933: $(grep -c '^FAIL: ' $L) checks" ||
+      rg_item systems-settings.without-9933 FAILED "it passes without 9933"
+  else rg_item systems-settings.without-9933 FAILED "it does not reverse"; fi
+  rg_rm "$S" "$T"
+}
+
 # two changes of GRUB, compiled for this computer: the output that the boot menu is drawn on (grub-9028) and the picture
 # that the selected entry has of its own (grub-9029); the sources are the ones of the build
 stage_grubpatches() {
@@ -2036,4 +2066,4 @@ stage_owncut() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile" "$@"
