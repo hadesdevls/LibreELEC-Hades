@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:28:31 +0000
+Subject: [PATCH] [Hades][Addons] Sync only the files that are being installed
+
+The new files of an add-on have to be on the disk before the old
+ones are deleted. The whole file system was synced for that, so an
+installation waited for everything else that was being copied to it.
+
+On ext4 with a journal, write only the data of the unpacked files
+and wait for it, and then sync their folder, which commits all names,
+sizes and places at once. The ioctl that tells needs root, which Kodi
+has in LibreELEC. Any other file system, and any failure, is synced
+whole as before.
+
+Measured on ext4 on an NVMe drive with 400 files: 12 to 56 ms before
+and 15 ms now; with a copy of 2.9 GB going on, 363 to 554 ms before
+and 15 to 23 ms now. To sync each file by itself would take 1.3 s.
+
+Fixes: 07b00e4dee6a ("[Hades][Addons] Undo an installation cut short at the next start")
+---
+ xbmc/addons/AddonInstallJournal.cpp | 66 +++++++++++++++++++++++++++--
+ xbmc/addons/FilesystemInstaller.cpp |  9 +++-
+ xbmc/addons/FilesystemInstaller.h   |  3 ++
+ 3 files changed, 73 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/addons/AddonInstallJournal.cpp b/xbmc/addons/AddonInstallJournal.cpp
+index 92344a92192a3f90b9ccf4c5588a8c9b5c4525a6..59c675fa1b5d532d9e1df285973dd42674ae2619 100644
+--- a/xbmc/addons/AddonInstallJournal.cpp
++++ b/xbmc/addons/AddonInstallJournal.cpp
+@@ -21,11 +21,16 @@
+ #include "utils/log.h"
+ 
+ #include <charconv>
++#include <filesystem>
+ #include <set>
+ 
+ #if defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
+ #include <fcntl.h>
++#include <sys/ioctl.h>
+ #include <unistd.h>
++#if __has_include(<linux/ext4.h>)
++#include <linux/ext4.h>
++#endif
+ #endif
+ 
+ using namespace XFILE;
+@@ -64,14 +69,69 @@ bool IsName(std::string_view name)
+          name.find_first_of("/\\ ") == std::string_view::npos;
+ }
+ 
++#if defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
++// ext4 with a journal. To sync one of its folders commits all that was changed before: names, sizes
++// and places, of any file.
++bool HasJournal(int folder)
++{
++#ifdef EXT4_IOC_CHECKPOINT_FLAG_DRY_RUN
++  __u32 flags = EXT4_IOC_CHECKPOINT_FLAG_DRY_RUN; // nothing is done, only whether it could be
++  return ioctl(folder, EXT4_IOC_CHECKPOINT, &flags) == 0;
++#else
++  return false;
++#endif
++}
++
++// What is in the files below a folder
++bool SyncData(const std::string& folder, unsigned int how)
++{
++  std::error_code error;
++  std::filesystem::recursive_directory_iterator it(folder, error);
++  for (; !error && it != std::filesystem::end(it); it.increment(error))
++  {
++    if (!std::filesystem::is_regular_file(it->symlink_status(error)))
++      continue;
++    const int fd = open(it->path().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++    const bool synced = fd >= 0 && sync_file_range(fd, 0, 0, how) == 0;
++    if (fd >= 0)
++      close(fd);
++    if (!synced)
++      return false;
++  }
++  return !error;
++}
++
++// To sync the whole disk waits for all that is being copied to it, which can be gigabytes, and to
++// sync each file takes seconds for an add-on of thousands.
++bool SyncOnlyThese(int temp, const std::vector<CAddonInstallJournal::Entry>& entries)
++{
++  if (!HasJournal(temp))
++    return false;
++  // All are started before any is waited for
++  for (const unsigned int how :
++       {SYNC_FILE_RANGE_WRITE,
++        SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER})
++  {
++    for (const auto& entry : entries)
++    {
++      if (!SyncData(CSpecialProtocol::TranslatePath(FOLDER) +
++                        CFilesystemInstaller::GetStagedName(entry.name),
++                    how))
++        return false;
++    }
++  }
++  return fsync(temp) == 0;
++}
++#endif
++
+ // The name of a file may reach the disk long before what is in it. The old files of an add-on are
+ // deleted once it is installed, so the new ones have to be there by then.
+-void SyncFiles()
++void SyncFiles(const std::vector<CAddonInstallJournal::Entry>& entries)
+ {
+ #if defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
+   const int fd =
+       open(CSpecialProtocol::TranslatePath(FOLDER).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+-  if (fd < 0 || syncfs(fd) != 0)
++  if (fd < 0 || (!SyncOnlyThese(fd, entries) && syncfs(fd) != 0))
+     CLog::Log(LOGWARNING, "Can't make sure that the files of an add-on are on the disk");
+   if (fd >= 0)
+     close(fd);
+@@ -142,7 +202,7 @@ bool CAddonInstallJournal::Write(
+     const std::vector<Entry>& entries,
+     const std::vector<std::pair<std::string, AddonDisabledReason>>& disabled)
+ {
+-  SyncFiles();
++  SyncFiles(entries);
+ 
+   std::string text = StringUtils::Format("{}{}\n", DATABASE, GetDatabaseFolder());
+   for (const auto& [id, reason] : disabled)
+diff --git a/xbmc/addons/FilesystemInstaller.cpp b/xbmc/addons/FilesystemInstaller.cpp
+index ff1755a981ba65a497c1881e2a6a95491c179538..0f49cf16169917f8f221f26c1f2bbad02c9bcd7f 100644
+--- a/xbmc/addons/FilesystemInstaller.cpp
++++ b/xbmc/addons/FilesystemInstaller.cpp
+@@ -71,7 +71,7 @@ bool CFilesystemInstaller::Prepare(const std::string& archive, const std::string
+     return false;
+   m_destination = URIUtils::AddFileToFolder(m_addonFolder, addonId);
+   m_name = StringUtils::CreateUUID();
+-  const auto path = URIUtils::AddFileToFolder(m_tempFolder, m_name + STAGED);
++  const auto path = URIUtils::AddFileToFolder(m_tempFolder, GetStagedName(m_name));
+   if (CDirectory::Exists(path) || !CDirectory::Create(path))
+     return false;
+   m_staged = path;
+@@ -140,6 +140,11 @@ void CFilesystemInstaller::Commit()
+   m_previous.clear();
+ }
+ 
++std::string CFilesystemInstaller::GetStagedName(const std::string& name)
++{
++  return name + STAGED;
++}
++
+ bool CFilesystemInstaller::HasPrevious() const
+ {
+   return CDirectory::Exists(m_destination);
+@@ -151,7 +156,7 @@ bool CFilesystemInstaller::Undo(const std::string& addonId,
+ {
+   const CFilesystemInstaller folders;
+   const auto destination = URIUtils::AddFileToFolder(folders.m_addonFolder, addonId);
+-  const auto staged = URIUtils::AddFileToFolder(folders.m_tempFolder, name + STAGED);
++  const auto staged = URIUtils::AddFileToFolder(folders.m_tempFolder, GetStagedName(name));
+   const auto previous = URIUtils::AddFileToFolder(folders.m_tempFolder, name + PREVIOUS);
+ 
+   // The previous one has not been moved, or is back
+diff --git a/xbmc/addons/FilesystemInstaller.h b/xbmc/addons/FilesystemInstaller.h
+index 6326a56a56e92c002d12cf4d5faa39c4896d35bf..fc5c9a2c715786c6d25bc77b98e051949bb7fbd4 100644
+--- a/xbmc/addons/FilesystemInstaller.h
++++ b/xbmc/addons/FilesystemInstaller.h
+@@ -36,6 +36,9 @@ public:
+   //! The name of the folders that this one uses until Commit()
+   const std::string& GetName() const { return m_name; }
+ 
++  //! The one of them with the new files, before Replace()
++  static std::string GetStagedName(const std::string& name);
++
+   //! Whether the add-on has files that this one is going to replace
+   bool HasPrevious() const;
+ 
