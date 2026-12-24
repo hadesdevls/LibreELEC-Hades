@@ -20181,7 +20181,8 @@ def selftest_overwrite(t):
         t.check('... with bytes that are not the same twice, nor another time', len(set(blocks)) == len(blocks) and
                 bytes(Overwrite(1).piece(0, 4096)) != bytes(over.piece(0, 4096)))
         good = over.holds(fd, *storage)
-        os.pwrite(fd, bytes(1), storage[0] + storage[1] - 1)
+        at = storage[0] + storage[1] - 1
+        os.pwrite(fd, bytes([os.pread(fd, 1, at)[0] ^ 1]), at)
         t.check('... and read back: one byte that is not what was written is told', good and not over.holds(fd, *storage))
         os.close(fd)
 
