@@ -442,7 +442,7 @@ namespace Hades.Installer
 
     // What LibreELEC Hades keeps in files beside its boot menus because a person chose it: the other systems of the PC that they
     // allowed (hades-boot-allowed) and the menu of the systems of the PC (hades-systems), each in two copies of which one is enough
-    // (packages/tools/hades-verity), and the boot menus as plain text (hades-text). An update writes the partition whole, so they go
+    // (packages/sysutils/hades-verity), and the boot menus as plain text (hades-text). An update writes the partition whole, so they go
     // from the old one into the new one as hades-diag does, and Hades makes the menu from them again at its next start. What they say
     // is not looked at here: Hades takes one for a choice only where it is whole, and with Secure Boot signed, as at every start.
     sealed class BootFiles
