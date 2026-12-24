@@ -422,7 +422,7 @@ It changes only together with a change of the display mode that happens anyway (
 
 ### PCM equalizer
 
-**What it does.** Applies your own filters to each speaker, for all the sound that goes out as PCM. You bring them in a text file as REW, AutoEq, Peace or Equalizer APO write it, see which filters go to which speaker before you accept them, and can turn them off, on again, or undo the last change while a film plays. With the equalizer off, the sound is the same, byte for byte. Sound that is passed through is never changed.
+**What it does.** Applies your own filters to each speaker, for all the sound that goes out as PCM. You bring them in a text file as REW, AutoEq, Peace or Equalizer APO write it, see which filters go to which speaker before you accept them, and can turn them off, on again, or undo the last change while a film plays. One equalizer serves every output, and an output such as your headphones can have its own: the menu says which one you are hearing. With the equalizer off, the sound is the same, byte for byte. Sound that is passed through is never changed.
 
 **Where.** *Settings > System > Audio > PCM equalizer*, Advanced, off; also in the audio settings of a video. [PCM equalizer](settings.md#pcm-equalizer) says what the file can have. Not tried on hardware yet.
 

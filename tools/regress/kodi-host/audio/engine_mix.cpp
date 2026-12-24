@@ -986,6 +986,9 @@ struct LocalPicker
   bool offered{false};
   bool disk{true};
   Choice saved;
+  std::string whose{"nobody"};
+  bool give{false};
+  int gives{0}, menus{0};
   int loads{0}, reviews{0}, reports{0}, neutral{0}, saves{0}, unsaved{0};
 
   explicit LocalPicker(Control& owner) : control(owner) {}
@@ -993,7 +996,8 @@ struct LocalPicker
   std::optional<Action> Choose(const std::vector<Action>& items, const Control::State&)
   {
     actions = items;
-    return choice;
+    // (a menu that opens again and again is closed)
+    return ++menus % 100 ? std::optional(choice) : std::nullopt;
   }
   std::string Pick() const { return "/local.txt"; }
   std::optional<ImportResult> Load(const std::string&)
@@ -1006,12 +1010,20 @@ struct LocalPicker
   void Report(const ImportResult&) { ++reports; }
   void Neutral() { ++neutral; }
   void NotSaved() { ++unsaved; }
-  bool Save(const Choice& now)
+  bool Save(const Control::Change& now)
   {
     ++saves;
     if (disk)
-      saved = now;
+    {
+      saved = now.choice;
+      whose = now.whose;
+    }
     return disk;
+  }
+  bool Give(const Control::State&)
+  {
+    ++gives;
+    return give;
   }
   bool Review(const Filters&, const Control::State&, bool offer)
   {
@@ -1095,6 +1107,98 @@ TEST(AudioMix, EqualizerAsksBeforeItApplies)
   EXPECT_EQ(first, edit(Action::ENABLE));
   EXPECT_EQ(1, ui.unsaved);
   EXPECT_EQ(off, ui.saved);
+}
+
+// One output with its own: from the general one or from a file, kept apart, and back.
+TEST(AudioMix, EqualizerOfOneOutput)
+{
+  Mixer mixer;
+  auto& control = mixer.Equalizer();
+  LocalPicker ui(control);
+  const auto edit = [&](Action action) {
+    ui.choice = action;
+    EDITOR::Edit(ui);
+    return control.Get();
+  };
+  const Place tv{"tv", "TV"}, phones{"phones", "Headphones"};
+  // Nothing to have apart where the output is not known.
+  control.Move({});
+  EXPECT_EQ(Choice{}, edit(Action::SEPARATE).choice);
+  EXPECT_EQ(std::vector<Action>{Action::IMPORT}, ui.actions);
+  EXPECT_EQ(0, ui.loads);
+  control.Move(phones);
+  EXPECT_EQ(Choice{}, edit(Action::GENERAL).choice);
+  EXPECT_EQ((std::vector<Action>{Action::IMPORT, Action::SEPARATE}), ui.actions);
+
+  // Without a general one, with a file; and only once it is accepted.
+  ui.apply = false;
+  EXPECT_FALSE(edit(Action::SEPARATE).own);
+  EXPECT_EQ(0, ui.saves);
+  ui.apply = true;
+  auto state = edit(Action::SEPARATE);
+  EXPECT_TRUE(state.own && state.choice.on);
+  EXPECT_EQ(phones.key, ui.whose);
+  EXPECT_EQ(state.choice, ui.saved);
+  EXPECT_EQ(2, ui.loads);
+  const auto own = state.choice;
+  // The other outputs have none.
+  control.Move(tv);
+  EXPECT_EQ(Choice{}, control.Get().choice);
+  // Each menu changes the filters that it showed.
+  ui.contents = "Preamp: -9 dB";
+  const auto general = edit(Action::IMPORT).choice;
+  ASSERT_TRUE(general.filters);
+  EXPECT_EQ("", ui.whose);
+  control.Move(phones);
+  EXPECT_EQ(own, control.Get().choice);
+
+  // Back to the general one, asked first, and with a way back.
+  state = edit(Action::GENERAL);
+  EXPECT_EQ((std::vector<Action>{Action::IMPORT, Action::VIEW, Action::DISABLE, Action::UNDO,
+                                 Action::GENERAL}),
+            ui.actions);
+  EXPECT_EQ(1, ui.gives);
+  EXPECT_EQ(own, state.choice);
+  ui.give = true;
+  state = edit(Action::GENERAL);
+  EXPECT_FALSE(state.own);
+  EXPECT_EQ(general, state.choice);
+  EXPECT_EQ(phones.key, ui.whose);
+  EXPECT_EQ(Choice{}, ui.saved); // No filters: its file goes.
+  EXPECT_EQ(own, edit(Action::UNDO).choice);
+  EXPECT_EQ(phones.key, ui.whose);
+  EXPECT_EQ(own, ui.saved);
+  edit(Action::GENERAL);
+
+  // With a general one, a copy, and the menu again to change it.
+  const int loads = ui.loads, saves = ui.saves;
+  state = edit(Action::SEPARATE);
+  EXPECT_TRUE(state.own);
+  EXPECT_EQ(general, state.choice);
+  EXPECT_EQ(Action::GENERAL, ui.actions.back());
+  EXPECT_EQ(loads, ui.loads);
+  EXPECT_EQ(saves + 1, ui.saves);
+  EXPECT_FALSE(edit(Action::DISABLE).choice.on);
+  EXPECT_EQ(phones.key, ui.whose);
+  control.Move(tv);
+  EXPECT_TRUE(control.Get().choice.on);
+  // A copy that could not be saved is said.
+  ui.disk = false;
+  EXPECT_TRUE(edit(Action::SEPARATE).own);
+  EXPECT_EQ(1, ui.unsaved);
+  ui.disk = true;
+  edit(Action::GENERAL);
+
+  // The sound goes to another output while a file is reviewed: the change is
+  // still for the one that the menu showed.
+  control.Move(phones);
+  ui.interrupt = [&] { control.Move(tv); };
+  ui.contents = "Preamp: -12 dB";
+  state = edit(Action::IMPORT);
+  EXPECT_EQ(phones.key, ui.whose);
+  EXPECT_EQ(general, state.choice);
+  control.Move(phones);
+  EXPECT_DOUBLE_EQ(-12, control.Get().choice.filters->profile.For(AE_CH_FL).preDb);
 }
 
 TEST(AudioMix, EqualizerRejectsLateResults)

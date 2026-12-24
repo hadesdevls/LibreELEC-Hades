@@ -2,9 +2,11 @@
 // Copyright (C) 2026 LibreELEC Hades
 // The filters that the user chose, in the whole engine: what the device gets each time that it opens
 #include "engine.h"
+#include "cores/AudioEngine/Utils/AEPeqOutput.h"
 #include "cores/AudioEngine/Utils/AEPeqStore.h"
 
 #include <algorithm>
+#include <map>
 
 struct Equalizer : EngineTest
 {
@@ -264,4 +266,242 @@ TEST_F(Equalizer, PassthroughKeepsItsBytes)
       EXPECT_EQ(0, payload % 1792);
     }
   EXPECT_GT(bursts, 1u);
+}
+
+// Two outputs, a television on HDMI and a USB sound card, and a third one that is
+// only "the default one" and that says who plays, as PulseAudio.
+namespace
+{
+const KODI::UTILS::DisplayIdentity LG{0x1E6D, 0xC0A0, "LG TV SSCR2", ""};
+std::atomic<bool> g_tvOn{true};
+std::mutex g_lock;
+AEPlayedOutput g_played;
+std::map<std::string, double> g_opened; // when each one last opened
+
+struct SinkOfOutputs : FakeSink
+{
+  bool Initialize(AEAudioFormat& format, std::string& device) override
+  {
+    const std::string name = device;
+    if (!FakeSink::Initialize(format, device))
+      return false;
+    std::lock_guard<std::mutex> l(g_lock);
+    g_opened[name] = NowMs();
+    m_played = name == "Default" ? g_played : AEPlayedOutput{};
+    return true;
+  }
+  AEPlayedOutput GetPlayedOutput() const override { return m_played; }
+  AEPlayedOutput m_played;
+};
+
+void ListOutputs(AEDeviceInfoList& list, bool force)
+{
+  for (const std::string name : {"hdmi", "usb", "Default"})
+  {
+    AEDeviceInfoList one;
+    FillDevice(one, force);
+    one[0].m_deviceName = name;
+    one[0].m_displayName = name == "Default" ? name : name + " sound";
+    one[0].m_displayNameExtra = "Bluetooth Audio";
+    if (name == "hdmi")
+    {
+      one[0].m_deviceType = AE_DEVTYPE_HDMI;
+      one[0].m_display = g_tvOn ? CAEDeviceInfo::Display::PRESENT : CAEDeviceInfo::Display::ABSENT;
+      if (g_tvOn)
+        one[0].m_displayIdentity = LG;
+    }
+    list.push_back(one[0]);
+  }
+}
+} // namespace
+
+struct EqualizerOutputs : Equalizer
+{
+  void SetUp() override
+  {
+    EngineTest::SetUp();
+    m_ae->Shutdown();
+    g_tvOn = true;
+    g_played = {};
+    g_opened.clear();
+    Use("hdmi");
+    AE::CAESinkFactory::ClearSinks();
+    AE::AESinkRegEntry entry;
+    entry.sinkName = "FAKE";
+    entry.createFunc = [](std::string& device, AEAudioFormat& format) -> std::unique_ptr<IAESink>
+    {
+      auto sink = std::make_unique<SinkOfOutputs>();
+      if (!sink->Initialize(format, device))
+        return nullptr;
+      return sink;
+    };
+    entry.enumerateFunc = ListOutputs;
+    AE::CAESinkFactory::RegisterSink(entry);
+  }
+  // (an output is chosen before the engine starts, or with a change of the settings)
+  void Start()
+  {
+    m_ae = std::make_unique<ActiveAE::CActiveAE>();
+    m_ae->Start();
+  }
+  static void Use(const std::string& name)
+  {
+    auto s = CServiceBroker::GetSettingsComponent()->GetSettings();
+    s->SetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE, "FAKE:" + name);
+    s->SetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE, "FAKE:" + name);
+  }
+  void Restore(AE::PEQ::Control::Own own)
+  {
+    auto& control = Engine().Equalizer();
+    ASSERT_TRUE(control.Restore(control.Get().session, Lower(6), std::move(own)));
+  }
+  static AE::PEQ::Choice Lower(int db)
+  {
+    using namespace AE::PEQ;
+    return {std::make_shared<const Filters>(
+                std::get<Filters>(Import("Preamp: -" + std::to_string(db) + " dB"))),
+            true};
+  }
+  // The loudest sample that an output was given since a time.
+  static float Loudest(double since)
+  {
+    float loudest = 0;
+    for (const Piece& p : Device::Get().Pieces())
+      if (!p.raw && p.writtenAt >= since)
+        for (size_t i = 0; i + 4 <= p.data.size(); i += 4)
+        {
+          float value;
+          memcpy(&value, &p.data[i], 4);
+          loudest = std::max(loudest, std::abs(value));
+        }
+    return loudest;
+  }
+  static double Opened(const std::string& name)
+  {
+    std::lock_guard<std::mutex> l(g_lock);
+    const auto at = g_opened.find(name);
+    return at == g_opened.end() ? 0 : at->second;
+  }
+  static AE::PEQ::Place Tv() { return AE::PEQ::PlaceOf("FAKE:hdmi", "", LG); }
+};
+
+// A film goes from the television to the sound card and back. No output gets a
+// single sample with the filters of the other one, which are the loud ones here.
+TEST_F(EqualizerOutputs, EachOutputPlaysItsOwnWhileAFilmChangesOutput)
+{
+  Start();
+  const auto usb = AE::PEQ::PlaceOf("FAKE:usb", "", {});
+  ASSERT_NO_FATAL_FAILURE(Restore({{usb.key, Lower(20)}}));
+  MakePcm(false);
+  FeedPcm(400);
+  auto& control = Engine().Equalizer();
+  EXPECT_EQ("LG TV SSCR2", control.Get().place.name);
+  EXPECT_FALSE(control.Get().own);
+  EXPECT_NEAR(LOWERED, Loudest(0), 0.001);
+
+  for (const std::string name : {"usb", "hdmi", "usb"})
+  {
+    SCOPED_TRACE(name);
+    const double before = NowMs();
+    Use(name);
+    m_ae->DeviceChange();
+    FeedPcm(900);
+    const double opened = Opened(name);
+    ASSERT_GT(opened, before);
+    EXPECT_NEAR(name == "usb" ? 0.05f : LOWERED, Loudest(opened), 0.001);
+    EXPECT_EQ(name == "usb", control.Get().own);
+  }
+  EXPECT_EQ("usb sound", control.Get().place.name);
+}
+
+// The television turns on, or says who it is, with the output already open and a
+// tone playing: it stays open, and the filters change in a short fade.
+TEST_F(EqualizerOutputs, ADisplayThatIsKnownLaterGetsItsOwnWithoutAClick)
+{
+  g_tvOn = false;
+  Start();
+  ASSERT_NO_FATAL_FAILURE(Restore({{Tv().key, Lower(20)}}));
+  MakePcm(false);
+  size_t frame = 0;
+  std::vector<float> data(480 * 2);
+  const double start = NowMs();
+  bool on = false;
+  int opens = 0;
+  while (NowMs() < start + 1400)
+  {
+    if (!on && NowMs() >= start + 500)
+    {
+      on = true;
+      opens = Device::Get().Opens();
+      EXPECT_FALSE(Engine().Equalizer().Get().own);
+      g_tvOn = true;
+      m_ae->DeviceCountChange("FAKE");
+    }
+    if (m_stream->GetSpace() < data.size() * sizeof(float))
+    {
+      std::this_thread::sleep_for(5ms);
+      continue;
+    }
+    for (size_t i = 0; i < 480; ++i, ++frame)
+      data[2 * i] = data[2 * i + 1] =
+          static_cast<float>(0.25 * std::sin(2 * M_PI * 101 * static_cast<double>(frame) / 48000));
+    const uint8_t* planes[1] = {reinterpret_cast<uint8_t*>(data.data())};
+    m_stream->AddData(planes, 0, 480, nullptr);
+  }
+  EXPECT_EQ(opens, Device::Get().Opens());
+  EXPECT_TRUE(Engine().Equalizer().Get().own);
+  EXPECT_NEAR(0.25f * 0.501187f, Loudest(0), 0.001);
+  EXPECT_NEAR(0.025f, Loudest(start + 1200), 0.001);
+  // (the largest step of the tone at -6 dB is 0.00166)
+  EXPECT_LT(LargestStep(), 0.0018);
+}
+
+// Bluetooth is always the same device: the filters are of the headphones that play.
+TEST_F(EqualizerOutputs, TheDefaultOneIsWhoeverPlays)
+{
+  Use("Default");
+  g_played = {"sink.phones", "Headphones"};
+  Start();
+  const auto phones = AE::PEQ::PlaceOf("FAKE:Default", "", {}, "sink.phones", "Headphones");
+  ASSERT_NO_FATAL_FAILURE(Restore({{phones.key, Lower(20)}}));
+  MakePcm(false);
+  FeedPcm(400);
+  auto& control = Engine().Equalizer();
+  EXPECT_EQ(phones, control.Get().place);
+  EXPECT_NEAR(0.05f, Loudest(0), 0.001);
+  {
+    std::lock_guard<std::mutex> l(g_lock);
+    g_played = {"sink.speaker", "Speaker"};
+  }
+  m_ae->DeviceChange();
+  FeedPcm(900);
+  EXPECT_EQ("Speaker", control.Get().place.name);
+  EXPECT_FALSE(control.Get().own);
+  EXPECT_NEAR(LOWERED, Loudest(Opened("Default")), 0.001);
+}
+
+// During passthrough the menu still shows the filters of the output for PCM, also
+// where the bursts go to another one.
+TEST_F(EqualizerOutputs, PassthroughOnAnotherOutputDoesNotChangeWhoseTheyAre)
+{
+  CServiceBroker::GetSettingsComponent()->GetSettings()->SetString(
+      CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE, "FAKE:usb");
+  Start();
+  ASSERT_NO_FATAL_FAILURE(Restore({{Tv().key, Lower(20)}}));
+  AEAudioFormat f;
+  f.m_dataFormat = AE_FMT_RAW;
+  f.m_sampleRate = 48000;
+  f.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
+  f.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
+  f.m_streamInfo.m_sampleRate = 48000;
+  f.m_streamInfo.m_channels = 6;
+  f.m_streamInfo.m_repeat = 1;
+  m_stream = m_ae->MakeStream(f, 0);
+  ASSERT_TRUE(m_stream);
+  ASSERT_TRUE(WaitFor([] { return Opened("usb") > 0; }, 2500));
+  std::this_thread::sleep_for(100ms);
+  const auto state = Engine().Equalizer().Get();
+  EXPECT_FALSE(state.output);
+  EXPECT_EQ(Tv(), state.place);
+  EXPECT_TRUE(state.own);
 }

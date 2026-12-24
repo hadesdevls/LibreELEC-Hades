@@ -75,7 +75,8 @@ def faults(text, en, labels=None):
             out.append('entry %d has no numeric id' % n)
             continue
         i = int(ctxt[1:])
-        if labels is not None and (65800 <= i <= 65808 or 65817 <= i <= 65848):
+        if labels is not None and (65800 <= i <= 65808 or 65817 <= i <= 65848 or
+                                   i in OWN_EQUALIZER):
             labels[i] = msgstr
         if i in seen:
             out.append('id %d twice' % i)
@@ -151,6 +152,18 @@ def equalizer_labels(labels):
                 not any(c in s.replace('{0}', '') for c in '{}')) for i, s in words.items())
 
 
+# The equalizer of one output: its name goes in those that speak of it. A language can still lack them all.
+OWN_EQUALIZER = {66650: 1, 66651: 0, 66652: 1, 66653: 0, 66654: 1}
+
+
+def own_equalizer_labels(labels):
+    words = [(labels.get(i) or '').strip() for i in OWN_EQUALIZER]
+    if not all(words) or len(set(words)) != len(words):
+        return False
+    return all(s.count('{0}') == n and not any(c in s.replace('{0}', '') for c in '{}')
+               for s, n in zip(words, OWN_EQUALIZER.values()))
+
+
 def equalizer_menu(k, core):
     menu = ET.parse(os.path.join(k, 'system/settings/settings.xml'))
     entries = menu.findall('.//setting[@id="audiooutput.hadesequalizer"]')
@@ -160,6 +173,10 @@ def equalizer_menu(k, core):
           entries[0].find('control[@type="button"][@format="action"]') is not None,
           'PCM equalizer must be an explicit action')
     check(equalizer_labels(core), 'missing PCM equalizer labels in English')
+    check(own_equalizer_labels(core), 'missing labels of the equalizer of one output in English')
+    for key, names in OWN_EQUALIZER.items():
+        for broken in ('', 'a {1}', 'a {0} {0}', 'a' if names else 'a {0}'):
+            check(not own_equalizer_labels({**core, key: broken}), 'invalid label of one output accepted: #%d' % key)
     for n, key in enumerate(EQUALIZER):
         missing = dict(core)
         missing.pop(key, None)
@@ -284,6 +301,8 @@ def main():
                 check(bitmap_labels(labels), rel + ': missing or ambiguous bitmap options')
                 check(picture_labels(labels), rel + ': missing or ambiguous picture profile conditions')
                 check(equalizer_labels(labels), rel + ': missing PCM equalizer labels, line number or dB')
+                check(own_equalizer_labels(labels) or not any(labels.get(i) for i in OWN_EQUALIZER),
+                      rel + ': missing labels of the equalizer of one output, or its name')
                 check(divided_labels(labels), rel + ': incorrect downsampling translation')
                 resolution = labels.get(65803) or ''
                 check(resolution.count("3840×2160") == 1 and "Dolby Vision" in resolution,

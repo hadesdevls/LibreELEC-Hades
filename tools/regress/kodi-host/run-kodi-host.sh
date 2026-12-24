@@ -2079,7 +2079,7 @@ mix_cases() {
       else exit 1
     }
     END {
-      if (count!=17) exit 1
+      if (count!=18) exit 1
       n=split(bad, names, " ")
       for (i=1; i<=n; ++i) {
         if (!(names[i] in tests) || expected[names[i]]++) exit 1
