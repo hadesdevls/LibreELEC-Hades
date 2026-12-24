@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Tue, 8 Dec 2026 12:36:31 -0600
+Subject: [PATCH] [filesystem][FileCache] Reject no-op seeks on an invalid
+ cache cursor
+
+A failed forward seek can overwrite the old read position. Only take
+the same-position shortcut if the active cache cursor is still valid;
+otherwise let the normal seek path handle recovery or failure.
+
+(cherry picked from commit f524076539dfed98449c5fa5359caf5316fffcb9)
+---
+ xbmc/filesystem/CacheStrategy.cpp | 5 +++++
+ xbmc/filesystem/CacheStrategy.h   | 2 ++
+ xbmc/filesystem/CircularCache.cpp | 6 ++++++
+ xbmc/filesystem/CircularCache.h   | 1 +
+ xbmc/filesystem/FileCache.cpp     | 2 +-
+ 5 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/filesystem/CacheStrategy.cpp b/xbmc/filesystem/CacheStrategy.cpp
+index df3a700fbc807315c654ad660717d68d96bba5b2..3af82a6513d53f99605cb2775ed14723339a6bd5 100644
+--- a/xbmc/filesystem/CacheStrategy.cpp
++++ b/xbmc/filesystem/CacheStrategy.cpp
+@@ -458,6 +458,11 @@ int64_t CDoubleCache::WaitForData(uint32_t iMinAvail, std::chrono::milliseconds
+   return avail;
+ }
+ 
++bool CDoubleCache::IsReadPositionValid()
++{
++  return Reading()->IsReadPositionValid(); // (Hades: the zone the reader reads)
++}
++
+ int64_t CDoubleCache::Seek(int64_t iFilePosition)
+ {
+   // Hades: by turns, the reader goes by itself to the zone that holds the position: the cache thread
+diff --git a/xbmc/filesystem/CacheStrategy.h b/xbmc/filesystem/CacheStrategy.h
+index ec0be21e917da6fe0f8a7866b5d05cc434e1db24..71c668651ba7729df8b7ba936d67b721fdd7c525 100644
+--- a/xbmc/filesystem/CacheStrategy.h
++++ b/xbmc/filesystem/CacheStrategy.h
+@@ -41,6 +41,7 @@ public:
+   virtual int64_t WaitForData(uint32_t iMinAvail, std::chrono::milliseconds timeout) = 0;
+ 
+   virtual int64_t Seek(int64_t iFilePosition) = 0;
++  virtual bool IsReadPositionValid() { return true; }
+ 
+   /*!
+    \brief Reset cache position
+@@ -139,6 +140,7 @@ public:
+   int64_t WaitForData(uint32_t iMinAvail, std::chrono::milliseconds timeout) override;
+ 
+   int64_t Seek(int64_t iFilePosition) override;
++  bool IsReadPositionValid() override;
+   bool Reset(int64_t iSourcePosition) override;
+   void EndOfInput() override;
+   bool IsEndOfInput() override;
+diff --git a/xbmc/filesystem/CircularCache.cpp b/xbmc/filesystem/CircularCache.cpp
+index 8d444c2f57a021a5239e6c77e3ba5d191fd9a283..28f2cdeafc6ac23e6ca6b4b15f499d2d69ab8c57 100644
+--- a/xbmc/filesystem/CircularCache.cpp
++++ b/xbmc/filesystem/CircularCache.cpp
+@@ -214,6 +214,12 @@ int64_t CCircularCache::WaitForData(uint32_t minimum, std::chrono::milliseconds
+   return avail;
+ }
+ 
++bool CCircularCache::IsReadPositionValid()
++{
++  std::unique_lock lock(m_sync);
++  return m_curValid;
++}
++
+ int64_t CCircularCache::Seek(int64_t pos)
+ {
+   std::unique_lock lock(m_sync);
+diff --git a/xbmc/filesystem/CircularCache.h b/xbmc/filesystem/CircularCache.h
+index e3ee6be34076168b8f0e29164be3325fa69ecb1b..0275f888c90c4929222f6a63713191f1d1e46ed1 100644
+--- a/xbmc/filesystem/CircularCache.h
++++ b/xbmc/filesystem/CircularCache.h
+@@ -29,6 +29,7 @@ public:
+     int64_t WaitForData(uint32_t minimum, std::chrono::milliseconds timeout) override;
+ 
+     int64_t Seek(int64_t pos) override;
++    bool IsReadPositionValid() override;
+     bool Reset(int64_t pos) override;
+ 
+     int64_t CachedDataEndPosIfSeekTo(int64_t iFilePosition) override;
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index af0f00f77b7e137cfd18d75201ac099218396c84..4aca683e31791b1fa9a3091ac9101111d2be73cc 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -903,7 +903,7 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
+   else if (iWhence != SEEK_SET)
+     return -1;
+ 
+-  if (iTarget == m_readPos && m_sourcePositionValid)
++  if (iTarget == m_readPos && m_sourcePositionValid && m_pCache->IsReadPositionValid())
+     return m_readPos;
+ 
+   const bool sourcePositionInvalid = !m_sourcePositionValid;
