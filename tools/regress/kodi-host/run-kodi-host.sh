@@ -2294,6 +2294,21 @@ stage_own() {
     done
   fi
 }
+# Each of these programs writes one exact summary. Require it and the exit record,
+# including their final newlines. A truncated run or extra diagnostics cannot pass.
+check_summary() {
+  local name=$1 script=$2 summary=$3 expected=$4 footer
+  local log=$RG_W/logs/$name.log
+  if rg_log "$log" $RG_PY "$H/$script.py" "$KT" &&
+    footer=$(tail -n 1 "$log" | LC_ALL=C grep -aEx '== exit 0 after [0-9]+ s') &&
+    printf '%s\n%s\n' "$expected" "$footer" | cmp -s - "$log"; then
+    rg_item "$name" PASSED "$summary"
+  else
+    rg_item "$name" FAILED "see $log"
+    return 1
+  fi
+}
+
 stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
@@ -2304,6 +2319,12 @@ stage_ux() {
     verdict lost_frames_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
     subtitle_bars_mode subtitle_bars_src settings_default_src
   mutants_clean
+  check_summary home-pins ux/home_pins '82807 profile setting checks' \
+    'Home pin failures: 0/82807' || return 1
+  check_summary home-sources ux/home_sources '84 source, profile, search and focus checks' \
+    'Home source failures: editor 0/16, profiles 0/20, availability 0/27, search 0/11, focus 0/10' || return 1
+  check_summary home-video-row ux/home_video_row '59 selection, navigation, lifetime and cancellation checks' \
+    'Video row failures: sources 0/8, rows 0/15, cancellation 0/8, regular 0/10, clicks 0/18' || return 1
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed
   local P=packages/mediacenter/LibreELEC-settings ver sha tb S=$RG_W/settings L p
@@ -2953,21 +2974,6 @@ queued_checks() {
     mutants "${negative[@]}"
   fi
 }
-# Each of these programs writes one exact summary. Require it and the exit record,
-# including their final newlines. A truncated run or extra diagnostics cannot pass.
-check_summary() {
-  local name=$1 script=$2 summary=$3 expected=$4 footer
-  local log=$RG_W/logs/$name.log
-  if rg_log "$log" $RG_PY "$H/$script.py" "$KT" &&
-    footer=$(tail -n 1 "$log" | LC_ALL=C grep -aEx '== exit 0 after [0-9]+ s') &&
-    printf '%s\n%s\n' "$expected" "$footer" | cmp -s - "$log"; then
-    rg_item "$name" PASSED "$summary"
-  else
-    rg_item "$name" FAILED "see $log"
-    return 1
-  fi
-}
-
 stage_audio() {
   # One private, empty cache per stage. Mutants of this engine run one at a time.
   unset REGRESS_AUDIO_CACHE
