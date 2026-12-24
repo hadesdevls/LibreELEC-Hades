@@ -157,6 +157,16 @@ def write(words):
     return True
 
 
+def ask():
+    """The search, as from its button on Home: the keyboard, or, where something was searched before, the page with
+    those words, whose field is where one arrives and opens the keyboard."""
+    do('Skin.HadesHome(search)', 0.5)
+    until(lambda: true('Window.IsActive(virtualkeyboard)') or true('Window.IsActive(hadessearch)'), 10)
+    if not true('Window.IsActive(virtualkeyboard)'):
+        until(lambda: true('Control.HasFocus(28200)'), 4)
+        key('Select', 0.8)
+
+
 def add(*path, kind='Row of titles', addon='Test Catalogue'):
     do('Skin.HadesHome(edit)', 0.8)
     pick('Add')
@@ -298,8 +308,13 @@ def search():
     key('Back', 1.5)
     check('back to Home', true('Window.IsActive(home)'))
 
-    # The next one is a row of the page.
+    # The next one is a row of the page, that opens first with what was searched before.
+    runs = len(log())
     do('Skin.HadesHome(search)', 0.5)
+    check('what was searched before', until(lambda: true('Window.IsActive(hadessearch)'), 5) and
+          until(lambda: info(PAGE % 'Last.1') == 'matrix', 4) and not info(PAGE % 'Last.2') and
+          true('Control.HasFocus(28200)') and not true('Window.IsActive(virtualkeyboard)') and log()[runs:] == [])
+    key('Select', 0.8)
     write('dune')
     check('the page', until(lambda: true('Window.IsActive(hadessearch)'), 5) and
           until(lambda: info(PAGE % '1.State') == 'ready', 10) and
@@ -315,7 +330,7 @@ def search():
     add('Search with a dialog', kind=None, addon='Other Catalogue')
     runs, other = len(log()), len(log(OTHER))
     check('an entry is not run to choose it', 'run new' not in log())
-    do('Skin.HadesHome(search)', 0.5)
+    ask()
     write('alien')
     until(lambda: info(PAGE % '1.State') == 'ready', 10)
     check('first the known one', info(PAGE % 'Count') == '4' and
@@ -351,6 +366,26 @@ def search():
           'up & away 1' and log()[runs:].count("words 'up & away'") == 2 and
           log(OTHER)[-1] == "words 'up & away'" and 'run new' not in log()[runs:])
     shot('08-other-words')
+    home()
+
+    # One of the words of before, by itself; then none of them is kept.
+    runs = len(log())
+    do('Skin.HadesHome(search)', 0.5)
+    check('the last ones first', until(lambda: [info(PAGE % f'Last.{n}') for n in range(1, 6)] ==
+                                       ['up & away', 'alien', 'dune', 'matrix', ''], 5))
+    shot('10-searched-before')
+    do('SetFocus(28263)', 0.4)
+    key('Select', 0.8)
+    check('one of them is searched again', until(lambda: info(PAGE % '1.State') == 'ready', 12) and
+          info('Container(28201).ListItem.Label') == 'dune 1' and "words 'dune'" in log()[runs:] and
+          not true('Window.IsActive(virtualkeyboard)'))
+    home()
+    do('Skin.HadesHome(search)', 0.5)
+    until(lambda: info(PAGE % 'Last.1') == 'dune', 5)
+    first = info(PAGE % 'Last.1')
+    do('SetFocus(28260)', 0.4)
+    key('Select', 1)
+    check('and they can be cleared', first == 'dune' and until(lambda: not info(PAGE % 'Last.1'), 4))
     home()
 
     # What must not get the words
