@@ -221,12 +221,19 @@ stage_choice() {
   try_choice held-copy-as-draw '  const double elsewhere = times.elapsedMs - times.decoderMs - times.copyMs;' '  const double elsewhere = times.elapsedMs - times.decoderMs;'
   try_choice held-copy-as-decoder '  return times.decoderMs >= HELD_BY_DECODER_SHARE * times.elapsedMs ? HeldBy::DECODER' '  return true ? HeldBy::DECODER'
   try_choice pace-pause-counts '  if (times.elapsedMs > 0.0 && times.elapsedMs < PAIR_GAP_MS)' '  if (times.elapsedMs > 0.0)'
-  try_choice pace-jump-forgets '  if (behind)
-    after.slowWindows = pace.slowWindows;' '  if (behind && false)
-    after.slowWindows = pace.slowWindows;'
-  try_choice pace-seek-remembers '  if (behind)
-    after.slowWindows = pace.slowWindows;' '  if (behind || true)
-    after.slowWindows = pace.slowWindows;'
+  try_choice pace-jump-forgets '  if (!behind)
+    return {};
+  Pace after = pace;' '  if (!behind || pace.seen)
+    return {};
+  Pace after = pace;'
+  try_choice pace-jump-forgets-the-window '  Pace after = pace;' '  Pace after;
+  after.slowWindows = pace.slowWindows;'
+  try_choice pace-jump-counts-the-first '  after.seen = 0;' '  after.seen = pace.seen;'
+  try_choice pace-seek-remembers '  if (!behind)
+    return {};
+  Pace after = pace;' '  if (!behind && !pace.seen)
+    return {};
+  Pace after = pace;'
   try_choice pace-judged-ignored '  if (!judged)
     return false;' '  if (!judged && false)
     return false;'
@@ -250,6 +257,19 @@ stage_choice() {
   try_choice work-never '  return work.slowWindows >= WORK_SLOW_WINDOWS;' '  return false;'
   try_choice work-no-margin '  work.slowWindows = work.rate < WORK_MARGIN * fps ? work.slowWindows + 1 : 0;' '  work.slowWindows = work.rate < 1.1 * fps ? work.slowWindows + 1 : 0;'
   try_choice work-not-in-a-row '  work.slowWindows = work.rate < WORK_MARGIN * fps ? work.slowWindows + 1 : 0;' '  work.slowWindows = work.rate < WORK_MARGIN * fps ? work.slowWindows + 1 : work.slowWindows;'
+  try_choice work-flush-forgets '  if (!behind)
+    return {};
+  Work after = work;' '  if (!behind || work.skipped)
+    return {};
+  Work after = work;'
+  try_choice work-flush-forgets-the-window '  Work after = work;' '  Work after;
+  after.slowWindows = work.slowWindows;'
+  try_choice work-flush-counts-the-first '  after.skipped = 0;' '  after.skipped = work.skipped;'
+  try_choice work-seek-remembers '  if (!behind)
+    return {};
+  Work after = work;' '  if (!behind && !work.skipped)
+    return {};
+  Work after = work;'
   try_choice work-no-skip '  if (work.skipped < WORK_SKIP)' '  if (false)'
   try_choice work-judged-ignored '  if (!judged || !(fps > 0.0))' '  if ((!judged && false) || !(fps > 0.0))'
   try_choice slow-any-file '  return !file.empty() && slow.file == file && slow.width == width && slow.height == height;' '  return !file.empty() && slow.width == width && slow.height == height;'
@@ -305,6 +325,7 @@ stage_pack() {
   }
   try_pack eye-of-picture-ignored '    eye = EyeOfBaseView(m_baseEye, EyeOf(base));' '    eye = EyeOf(base) == PictureEye::LEFT ? m_baseEye : m_baseEye;'
   try_pack stereo3d-left '  av_frame_remove_side_data(m_packed, AV_FRAME_DATA_STEREO3D);' ''
+  try_pack flush-forgets-the-work '  m_work = KODI::MULTIVIEW::WorkAfterFlush(m_work, behind);' '  m_work = {};'
   try_pack slow-work-not-measured '      m_slowMs = said.waitedMs;' ''
   try_pack slow-pace-not-measured '  m_slowMs = m_pace.said.decoderMs;' '  m_slowMs = m_pace.said.elapsedMs;'
   try_pack pace-not-reset '  m_pace = PaceAfterFlush(m_pace, behind);' '  (void)behind;'

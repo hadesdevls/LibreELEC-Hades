@@ -913,6 +913,18 @@ static void Pacing()
   for (unsigned int i = 0; i < PACE_GRACE + PACE_WINDOW; ++i)
     again.Paced(true, true);
   CHECK(again.GivenUp() && again.Slow(), "a jump of the sound forgot the slow window before it");
+  // ... as the slow window of the decoder's work does
+  for (const bool behind : {true, false})
+  {
+    CMultiviewPacker work(BaseEye::LEFT, true);
+    for (int jump = 0; jump < 3; ++jump)
+    {
+      for (unsigned int i = 0; i < WORK_SKIP + WORK_WINDOW * 3 / 2; ++i)
+        work.Paced(true, true, PairTimes{50.0, 0.0, 52.0}, 48000.0 / 1001);
+      work.Reset(behind);
+    }
+    CHECK(work.Slow() == behind, "a slow decoder between %s: slow %d", behind ? "jumps of the sound" : "seeks", work.Slow());
+  }
   // the drawing holds the playback back: the decoder stays, and it is said
   CMultiviewPacker drawn(BaseEye::LEFT, true);
   for (unsigned int i = 0; i < 5000; ++i)

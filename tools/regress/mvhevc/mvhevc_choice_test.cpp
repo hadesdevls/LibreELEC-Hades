@@ -12,7 +12,7 @@
 //     TwoViews() as a whole, and Paced(): the processor that does not keep up; Worked(): the same, found sooner by
 //     the work of the decoder (two windows in a row under nine tenths of the rate of the video, after a skip);
 //     WhoHoldsBack(): whether it is the decoder, the copies or the drawing that a playback waits for, and only the
-//     decoder is left for it; PaceAfterFlush(): found also where the sound jumps before two whole windows;
+//     decoder is left for it; PaceAfterFlush(): found also where the sound jumps before two whole windows, as WorkAfterFlush();
 //     CPairPace: one of every so many pictures, always at the same distance, where the graphics card does not come to
 //     draw them all, and every one of them wherever else;
 //   - the private data of files that FFmpeg wrote and read back (an MP4 with 'lhvC', a Matroska file made of it):
@@ -465,32 +465,37 @@ static void HeldBack()
       gave = gave || Paced(p, true, true, i / PACE_WINDOW % 2 ? PairTimes{24.0, 0.0, 25.0} : PairTimes{0.1, 0.0, 28.0});
     CHECK(!gave, "held by the decoder in one window of two: given up");
   }
-  // the sound jumps every 190 pictures (one window and a half), as on that Radeon: found at the second jump where
-  // the player was behind, never where it was not (a user who moves about in a video that keeps up between)
+  // the sound jumps every 190 pictures (one window and a half), as on that Radeon: found after the first jump where
+  // the player was behind, never where it was not (a user who moves about in a video that keeps up between); and
+  // every 60, of which 12 count: found all the same, when there are two windows of them
+  for (const int every : {190, 60})
   for (const bool behind : {true, false})
   {
+    const int counted = every - static_cast<int>(PACE_GRACE), all = 2 * static_cast<int>(PACE_WINDOW);
+    const int jumps = (all - 1) / counted;
     Pace p;
     int at = -1;
     for (int i = 0; i < 20000 && at < 0; ++i)
     {
-      if (i && i % 190 == 0)
+      if (i && i % every == 0)
         p = PaceAfterFlush(p, behind);
       if (Paced(p, true, true, {24.0, 0.0, 25.0}))
         at = i;
     }
     if (behind)
-      CHECK(at == static_cast<int>(190 + PACE_GRACE + PACE_WINDOW - 1), "jumps of the sound: given up at %d", at);
+      CHECK(at == jumps * every + static_cast<int>(PACE_GRACE) + all - jumps * counted - 1,
+            "jumps of the sound every %d: given up at %d", every, at);
     else
       CHECK(at < 0, "seeks: given up at %d", at);
   }
-  // nothing else goes through a flush
+  // what was found goes through a flush, and the first pictures after it are left out as after any other
   {
     Pace p;
     for (unsigned int i = 0; i < PACE_GRACE + PACE_WINDOW + 20; ++i)
       Paced(p, true, true, {24.0, 0.0, 25.0});
     const Pace after = PaceAfterFlush(p, true);
-    CHECK(after.slowWindows == 1 && after.seen == 0 && after.inWindow == 0 && after.lateInWindow == 0 &&
-              after.timed == 0 && after.heldBy == HeldBy::NOTHING,
+    CHECK(after.slowWindows == 1 && after.seen == 0 && after.inWindow == 20 && after.lateInWindow == 20 &&
+              after.timed == 20 && after.window.elapsedMs == 20 * 25.0 && after.heldBy == HeldBy::DECODER,
           "after a flush: %u windows, %u seen, %u in the window, %u late", after.slowWindows, after.seen,
           after.inWindow, after.lateInWindow);
   }
@@ -538,6 +543,33 @@ static void Working()
     for (unsigned int i = 0; i < 20000; ++i)
       gave = gave || Worked(w, (i < WORK_SKIP ? 100.0 : 0.8) * frameMs, fps, true);
     CHECK(!gave, "the skipped pictures counted");
+  }
+  // the sound jumps every window and a half, for a processor that needs 50 ms for a picture of 48 a second: found
+  // after the first jump; and every half a window, after the third. A decoder that keeps up and is slow only for a
+  // while before each jump, never; and where the user moves in a video that keeps up, all starts again
+  {
+    const double fast = 48000.0 / 1001.0;
+    const auto play = [fast](unsigned int pictures, double first, double rest, bool behind)
+    {
+      Work w;
+      for (int jump = 0; jump < 50; ++jump)
+      {
+        for (unsigned int i = 0; i < WORK_SKIP + pictures; ++i)
+          if (Worked(w, i < WORK_SKIP ? 500.0 : i < WORK_SKIP + WORK_WINDOW ? first : rest, fast, true))
+            return jump;
+        const Work before = w;
+        w = WorkAfterFlush(w, behind);
+        if (w.skipped || w.inWindow != (behind ? before.inWindow : 0) || w.busyMs != (behind ? before.busyMs : 0.0) ||
+            w.slowWindows != (behind ? before.slowWindows : 0))
+          return -2;
+      }
+      return -1;
+    };
+    constexpr unsigned int more = WORK_WINDOW * 3 / 2, half = WORK_WINDOW / 2;
+    CHECK(play(more, 50.0, 50.0, true) == 1, "a slow decoder between jumps: %d", play(more, 50.0, 50.0, true));
+    CHECK(play(half, 150.0, 150.0, true) == 3, "a very slow one: %d", play(half, 150.0, 150.0, true));
+    CHECK(play(more, 0.2, 30.0, true) == -1, "a decoder that keeps up: %d", play(more, 0.2, 30.0, true));
+    CHECK(play(more, 50.0, 50.0, false) == -1 && play(half, 150.0, 150.0, false) == -1, "seeks of the user: given up");
   }
   // not judged (another speed, before the target of a seek), or the rate of the video not known: never
   {
