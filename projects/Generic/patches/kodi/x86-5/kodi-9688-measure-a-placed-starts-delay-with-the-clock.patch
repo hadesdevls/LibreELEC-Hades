@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:49:56 +0000
+Subject: [PATCH] [Hades][ActiveAE] Measure a placed start's delay with the
+ clock
+
+A placed start is put right from one measure: the delay of the output,
+and then the clock of the player, read again when the reading took long.
+The delay stayed the one of the first time, less the time since. That
+holds only for as long as the device had sound: a delay is told down to
+nothing and no further. After a pause for lack of data the output holds
+less than 100 ms, and with the engine switched out for 120 ms in the
+middle of the measure TrueHD went on 80 to 120 ms late, and nothing
+measures it again: that is for the rest of the film.
+
+Take the delay anew with each reading of the clock, and count the time
+that the delay took too when choosing the closest pair.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp   | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 858aa4f229e8c32acba98998216e7232ab56c2bc..0983434e293639de2249e8e51a2845a336d5baf9 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -4744,9 +4744,6 @@ std::optional<double> CActiveAE::StartError(CActiveAEStream* stream)
+   const CSampleBuffer* buf = stream->m_processingBuffers->m_outputSamples.front();
+   if (!buf->timestamp)
+     return std::nullopt;
+-  AEDelayStatus status;
+-  // (Hades: no period of the sink's own silence goes before the packet after this measure)
+-  m_stats.GetDelayHoldingSilence(status);
+   const double speed = stream->GetSyncSpeed();
+   const double pts = *buf->timestamp - static_cast<double>(buf->pkt_start_offset) * 1000 /
+                                            buf->pkt->config.sample_rate * buf->mediaSpeed;
+@@ -4758,18 +4755,26 @@ std::optional<double> CActiveAE::StartError(CActiveAEStream* stream)
+   // late by that much, and 16 frames were left out that were not late, the sound ahead by them for
+   // the whole film. A read that took more than half a sample is taken again, a few times at most,
+   // and the closest is used.
++  // The delay is taken again with it: it is told down to nothing and no further, so one from before
++  // a stop of the thread that is longer than what the device held then is no delay any more. After
++  // a pause for lack of data the device holds little, and a stop of 120 ms there put passthrough
++  // 20 ms and more off, with nothing after it that measures it again.
+   const int64_t halfSample = CurrentHostFrequency() / (2 * buf->pkt->config.sample_rate);
+   std::optional<double> error;
+   int64_t closest = 0;
+   for (int i = 0; i < START_CLOCK_READS_MAX; ++i)
+   {
++    const int64_t asked = CurrentHostCounter();
++    // (no period of the sink's own silence goes before the packet after this measure)
++    AEDelayStatus status;
++    m_stats.GetDelayHoldingSilence(status);
+     const int64_t before = CurrentHostCounter();
+     const double clock = stream->m_pClock->GetClock();
+     const int64_t after = CurrentHostCounter();
+-    if (!error || after - before < closest)
++    if (!error || after - asked < closest)
+     {
+-      closest = after - before;
+-      error = pts - DelayAt(status, before + closest / 2) * 1000 * speed - clock;
++      closest = after - asked;
++      error = pts - DelayAt(status, before + (after - before) / 2) * 1000 * speed - clock;
+     }
+     if (closest <= halfSample)
+       break;
