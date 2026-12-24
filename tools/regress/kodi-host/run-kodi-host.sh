@@ -513,6 +513,8 @@
 #   skins     (3.0) what a skin may ask for: the view that each content opens with, the first real item of a folder,
 #             System information in two columns, the letters of the windows of Hades; the mosaic of a folder of photos;
 #             the dialog of a script that a new skin has deleted (skins/), with their mutants
+#   cuedocument (2.1) Kodi's TestCueDocument with its real items, tags and archives (audio/music/document_build.py): the
+#             songs of a cue sheet inside a file or beside it, and what an item that is copied or replaced keeps of it
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, TinyXML, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -5037,6 +5039,29 @@ stage_skins() {
   mutants_clean
 }
 STAGES="$STAGES skins"
+
+# ---- (2.1) Kodi's own test of its cue sheets, with its real items and tags
+eval "build_before_cuedocument() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    cuedocument) mkdir -p "$3" && $RG_PY "$H/audio/music/document_build.py" "$2" "$3" "$KT" "$RG_W/cuedocument" "$RG_JOBS" \
+                     > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_cuedocument "$@" ;;
+  esac
+}
+eval "run_before_cuedocument() $(declare -f run | tail -n +2)"
+run() { case $1 in cuedocument) TMPDIR="$RG_W/tmp" timeout 60 "$3/t" ;; *) run_before_cuedocument "$@" ;; esac; }
+eval "pass_re_before_cuedocument() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in cuedocument) echo '^\[  PASSED  \] 14 tests\.$' ;; *) pass_re_before_cuedocument "$@" ;; esac; }
+eval "fail_re_before_cuedocument() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in cuedocument) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+ \(' ;; *) fail_re_before_cuedocument "$@" ;; esac; }
+stage_cuedocument() {
+  rm -rf "$RG_W/cuedocument" # (the objects that its mutants share)
+  check cuedocument
+  mutants cuedocument
+  mutants_clean
+}
+STAGES="$STAGES cuedocument"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

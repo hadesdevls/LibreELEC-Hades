@@ -37,6 +37,8 @@ CB = 'system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag'
 C31 = 'system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag'
 AEU = 'xbmc/cores/AudioEngine/Utils/'
 PAP = 'xbmc/cores/paplayer/PAPlayer.cpp'
+CUED = 'xbmc/CueDocument.cpp'
+CITEM = 'xbmc/FileItem.cpp'
 DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
 DRO = 'xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h'
 AAZ = 'xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp'
@@ -4399,6 +4401,24 @@ MUTANTS = [
       [('!nextPath.empty() && nextPath == m_currentStream->m_fileItem->GetDynPath())',
         '!nextPath.empty() && file.GetPath() == m_currentStream->m_fileItem->GetPath())')],
       {'audio-paplayer': '-'}),
+    # Kodi's items and cue sheets: one FILE for each track, all of them this recording; the end of a track in another
+    # file; what a copy, a song or a cached item keeps of the sheet; the CD clock only where it is certain.
+    m('cue-title-of-the-file', CUED, [('IsOneFilePerTrack() && tracks.size() == 1 &&', 'IsOneFilePerTrack() &&')],
+      {'cuedocument': 2}),
+    m('cue-end-from-another-file', CUED,
+      [('totalTracks > 0 && m_tracks[totalTracks - 1].strFile == strCurrentFile)', 'totalTracks > 0)')],
+      {'cuedocument': 1}),
+    m('cue-clock-of-two-files', CUED,
+      [('                       std::ranges::adjacent_find(ticks, std::greater_equal{}) == ticks.end() &&\n', '')],
+      {'cuedocument': 1}),
+    m('cue-lost-in-a-copy', CITEM, [('  m_cueDocument = item.m_cueDocument;\n', '')], {'cuedocument': 2}),
+    m('cue-kept-by-a-song', CITEM,
+      [('void CFileItem::SetFromSong(const CSong &song)\n{\n  m_cueDocument.reset();\n',
+        'void CFileItem::SetFromSong(const CSong &song)\n{\n')], {'cuedocument': 1}),
+    m('cue-kept-by-a-cached-item', CITEM,
+      [('    // A pending sheet is not part of the archived item.\n    m_cueDocument.reset();\n', '')], {'cuedocument': 1}),
+    m('cue-clock-of-another-address', 'xbmc/music/tags/MusicInfoTag.cpp',
+      [('  if (m_strURL != strURL)\n    m_cueIndices = {};\n', '')], {'cuedocument': 1}),
     # A correction can leave the second input shorter than the first, or replace
     # it with a pause while the first input already supplies the output packet.
     # The file with the filters: what it cannot mean is refused, and what changes nothing is not.
