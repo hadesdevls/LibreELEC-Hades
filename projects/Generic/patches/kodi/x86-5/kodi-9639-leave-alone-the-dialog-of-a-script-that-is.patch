@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:07:33 +0000
+Subject: [PATCH] [Hades][GUI] Leave alone the dialog of a script that is gone
+
+A script that lets go of its dialog while it still fades out asks for it
+to be closed, and waits. When a skin was loaded before that message was
+read, all windows had been closed and that dialog deleted, and Kodi
+stopped with it: an add-on that asks something and then changes the skin
+was enough. The message says now which window it is about, and nothing
+is done if it is not there any more.
+---
+ xbmc/guilib/GUIWindowManager.cpp             | 8 +++++++-
+ xbmc/interfaces/legacy/WindowDialogMixin.cpp | 6 ++++--
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index c367e78b6a6933975d1796f0d936073ccceedbb8..dba7cc0d30c30b020603f2ca89fae4ae0573177d 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -1243,7 +1243,13 @@ void CGUIWindowManager::OnApplicationMessage(ThreadMessage* pMsg)
+     // This hack is not much better but at least I don't need to make ApplicationMessenger
+     //  know about Addon (Python) specific classes.
+     CAction caction(pMsg->param1);
+-    static_cast<CGUIWindow*>(pMsg->lpVoid)->OnAction(caction);
++    // Hades: a script that lets go of its dialog while it fades out asks for it to be closed, and
++    // waits. A skin that is loaded before that is read has closed and deleted the dialog already
++    const auto it = m_mapWindows.find(pMsg->param2);
++    if (it == m_mapWindows.end() || it->second.get() != static_cast<CGUIWindow*>(pMsg->lpVoid))
++      break;
++    const std::shared_ptr<CGUIWindow> window = it->second;
++    window->OnAction(caction);
+   }
+   break;
+ #endif
+diff --git a/xbmc/interfaces/legacy/WindowDialogMixin.cpp b/xbmc/interfaces/legacy/WindowDialogMixin.cpp
+index a0a7a8a0c0fcc3aa8f1585ba7f2140cc1a05c5fa..b8e9ab71245253c44a95f314ebe3af42bdab9d79 100644
+--- a/xbmc/interfaces/legacy/WindowDialogMixin.cpp
++++ b/xbmc/interfaces/legacy/WindowDialogMixin.cpp
+@@ -25,7 +25,8 @@ namespace XBMCAddon
+       XBMC_TRACE;
+       w->EnableCallbacks();
+       CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_PYTHON_DIALOG, HACK_CUSTOM_ACTION_OPENING,
+-                                                 0, static_cast<void*>(w->window->get()));
++                                                 w->iWindowId,
++                                                 static_cast<void*>(w->window->get()));
+     }
+ 
+     void WindowDialogMixin::close()
+@@ -35,7 +36,8 @@ namespace XBMCAddon
+       w->PulseActionEvent();
+ 
+       CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_PYTHON_DIALOG, HACK_CUSTOM_ACTION_CLOSING,
+-                                                 0, static_cast<void*>(w->window->get()));
++                                                 w->iWindowId,
++                                                 static_cast<void*>(w->window->get()));
+ 
+       w->iOldWindowId = 0;
+     }
