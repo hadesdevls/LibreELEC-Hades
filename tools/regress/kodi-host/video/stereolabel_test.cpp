@@ -378,10 +378,10 @@ int main()
                 "    case AutomaticName::MOVIE_FRAME_PACKING_IF_TAKEN:\n"
                 "      return GetLabelForStereoMode(movie) + \"; \" + CGUIUtils::GetHadesString(63847, 55847);\n"),
         "LabelOfAutomatic(): the names of NameOfAutomatic()");
-  check(Has(sm, "        preferredLabel += \"; \" + CGUIUtils::GetHadesString(63847, 55847);\n") &&
-            Has(sm, "          + \" (\" + preferredLabel + \")\");") &&
-            Has(sm, "            LabelOfAutomatic(playing, false, mode) + \")\");"),
-        "OnStreamChange(): the choice when a 3D video starts names the automatic mode so");
+  check(Has(sm, "    preferredLabel += \"; \" + CGUIUtils::GetHadesString(63847, 55847);\n") &&
+            Has(sm, "      + \" (\" + preferredLabel + \")\");") &&
+            Has(sm, "        LabelOfAutomatic(playing, false, mode) + \")\");"),
+        "AskStereoMode(): the choice when a 3D video starts names the automatic mode so");
   const std::string po = Read("addons/resource.language.en_gb/resources/strings.po");
   check(Has(po, "msgctxt \"#63846\"\nmsgid \"sent to the display as frame packing\"\n") &&
             Has(po, "msgctxt \"#63847\"\nmsgid \"sent as frame packing if the display takes it\"\n"),

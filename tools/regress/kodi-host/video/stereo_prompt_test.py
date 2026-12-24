@@ -114,7 +114,7 @@ int main()
 
 # The automatic prompt is the only consumer. Manual selection, the other
 # playback policies and explicit user choices must remain independent.
-case = section(manager, "case STEREOSCOPIC_PLAYBACK_MODE_ASK:", "case STEREOSCOPIC_PLAYBACK_MODE_PREFERRED:")
+case = section(manager, "void CStereoscopicsManager::AskStereoMode()", "void CStereoscopicsManager::OnPlaybackStopped(")
 guard = "if (!CServiceBroker::GetDataCacheCore().ConsumeVideoStereoModeChange(playerMode))"
 pos = case.index(guard)
 if (manager.count("ConsumeVideoStereoModeChange(") != 1 or
@@ -122,6 +122,33 @@ if (manager.count("ConsumeVideoStereoModeChange(") != 1 or
         not pos < case.index("TMSG_MEDIA_PAUSE") < case.index("pDlgSelect->Open()") <
         case.index("TMSG_MEDIA_UNPAUSE")):
     raise SystemExit("The automatic prompt must check the layout before pausing")
+
+# The player's end waits for the thread of its events, on which a change of the stream is told: the question waits for
+# its answer on the GUI thread, and goes with the video that it is about.
+def waits(source):
+    event = section(source, "case STEREOSCOPIC_PLAYBACK_MODE_ASK:", "case STEREOSCOPIC_PLAYBACK_MODE_PREFERRED:")
+    told = section(source, "bool CStereoscopicsManager::OnMessage(", "bool CStereoscopicsManager::OnAction(")
+    asks = section(source, "void CStereoscopicsManager::AskStereoMode()", "void CStereoscopicsManager::OnPlaybackStopped(")
+    if "CGUIMessage(GUI_MSG_HADES_STEREO, 0, 0, STEREO_STEP_ASK)" not in event or "Open()" in event or "AskStereoMode" in event:
+        return "The automatic prompt must not be asked on the thread of the player's events"
+    if "message.GetParam1() == STEREO_STEP_ASK)\n      AskStereoMode();" not in told:
+        return "The automatic prompt must be asked on the GUI thread"
+    places = [told.find(part) for part in ("if (m_asking)", "m_askedOfOver = true;", "dialog->Close(true);")]
+    if -1 in places or places != sorted(places) or "if (!m_askedOfOver)\n      SetStereoModeByUser(mode);" not in asks:
+        return "The automatic prompt must go with the video that it is about"
+    return None
+
+
+if waits(manager):
+    raise SystemExit(waits(manager))
+# ... and each of these, altered, is found
+for old, new in (("    if (CGUIComponent* gui = CServiceBroker::GetGUI())\n      gui->GetWindowManager().SendThreadMessage(\n"
+                  "          CGUIMessage(GUI_MSG_HADES_STEREO, 0, 0, STEREO_STEP_ASK));\n", "    AskStereoMode();\n"),
+                 ("== STEREO_STEP_ASK)\n      AskStereoMode();", "== STEREO_STEP_ASK)\n      OnStreamChange();"),
+                 ("          dialog->Close(true);\n", "          dialog->Reset();\n"),
+                 ("    if (!m_askedOfOver)\n", "    if (true)\n")):
+    if manager.count(old) != 1 or not waits(manager.replace(old, new)):
+        raise SystemExit("An altered prompt is not found: " + new.strip())
 with tempfile.TemporaryDirectory() as directory:
     exe = Path(directory) / "stereo_prompt"
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O2", "-pthread",
