@@ -9,6 +9,8 @@
 #  - every text that a script or a program of the start names is in the catalogs, and every text of the screens is used
 #  - every screen in every language, with the longest names, on four sizes of display: no text is cut
 #  - the light is where the progress says, and goes round where how much is left is not known
+#  - the line of light of the eclipse is gone before the words that are beside it, at either side: over them it would be
+#    as a line through what they say
 #  - the code leads to the address of the recipe, read here by a decoder of its own, with a tenth of it hidden too; and
 #    that address is a guide of this tree
 #  - what an update says of its two versions, by the init itself: from one to the other, and nothing where they are not
@@ -291,6 +293,25 @@ def lost(kit, languages, sizes):
     return [got] if isinstance(got, str) else [k for k, v in got.items() if v['lost']], got
 
 
+def line_over(name, columns):
+    '''by how much the line of light stands out in those columns of a picture that was drawn (its row and the two next to
+    it, over what is ten rows from it), at its most: the mean of each forty pixels'''
+    from PIL import Image
+    with Image.open(os.path.join(WORK, name + '.ppm')) as p:
+        grey = p.convert('L')
+        w, h = grey.size
+        px = grey.load()
+    # (side_edge() of screens.c, and where the light breaks through)
+    edge = min(400, 0.24 * w * 1080 / h) * h / 1080
+    angle = -float(re.search(r'#define FIRST_LIGHT (-[0-9.]+)f', read('packages/sysutils/hades-picture/src/paint.c'))[1])
+    y = round(h / 2 - min(250 * h / 1080, edge * 0.62) * math.sin(angle))
+    most = 0
+    for x in range(columns[0], columns[1] - 40, 40):
+        rows = {d: sum(px[x + i, y + d] for i in range(40)) / 40 for d in (-10, -1, 0, 1, 10)}
+        most = max(most, max(rows[-1], rows[0], rows[1]) - (rows[-10] + rows[10]) / 2)
+    return most
+
+
 def angle(v):
     '''where on its ring the light is, from the top, as part of a round'''
     (cx, cy, _), (x, y) = v['ring'], v['light']
@@ -467,6 +488,17 @@ def main():
             check(f'the light of {name} is at {want:.2f} of the ring', off < 0.02, f'{angle(got[name]):.3f}')
         off = abs((angle(got['p25']) - .5 + .5) % 1 - .5)
         check('a light a quarter further is seen (spoiled)', off > 0.02)
+
+    # -- the line of light
+    ltr, rtl = 'en_gb', next((x for x in ('he_il', 'ar_sa', 'fa_ir') if x in languages), None)
+    beside = ['layout\tside', 'title\t34765']
+    got = draw(KIT, [(f'line-{lang}', beside, lang, 1920, 1080, 0, True) for lang in (ltr, rtl) if lang])
+    check('a screen with its words beside the eclipse is drawn, at the right and at the left', rtl and not isinstance(got, str), str(got)[:300])
+    if rtl and not isinstance(got, str):
+        for lang, words, gap in ((ltr, (858, 1810), (650, 730)), (rtl, (110, 1062), (1190, 1270))):
+            over, there = line_over('line-' + lang, words), line_over('line-' + lang, gap)
+            check(f'{lang}: the line of light is not over the words', over < 1.5, f'{over:.1f} of 255 at its most')
+            check(f'{lang}: and it is beside the eclipse, where it is seen (spoiled)', there > 3, f'{there:.1f} of 255')
 
     # -- the code
     address = re.search(r'^HADES_HELP_ADDRESS="(.*)"$', read('packages/sysutils/hades-picture/package.mk'), re.M)[1]

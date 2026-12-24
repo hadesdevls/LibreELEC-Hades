@@ -644,7 +644,7 @@ int scene_draw(struct studio *s, const struct scene *sc, struct canvas *c, struc
 		w = fminf(d.W - 160, RING_WIDE);
 		x = (d.W - w) / 2;
 		if (sc->how == H_NONE)
-			paint_mark(c, c->w / 2.0f, cy * d.k, r * d.k, true);
+			paint_mark(c, c->w / 2.0f, cy * d.k, r * d.k, 0);
 		else
 			paint_corona(c, c->w / 2.0f, cy * d.k, r * d.k);
 		h = column(&d, x, y - 26, w, AT_CENTER, true);
@@ -659,7 +659,7 @@ int scene_draw(struct studio *s, const struct scene *sc, struct canvas *c, struc
 		w = side_wide(&d);
 		x = d.rtl ? d.W - at - w : at;
 		if (sc->how == H_NONE)
-			paint_mark(c, cx, c->h / 2.0f, r * d.k, true);
+			paint_mark(c, cx, c->h / 2.0f, r * d.k, (at - edge - 24) * d.k);
 		else
 			paint_corona(c, cx, c->h / 2.0f, r * d.k);
 		h = column(&d, x, 0, w, AT_START, false);
@@ -719,7 +719,7 @@ int scene_draw(struct studio *s, const struct scene *sc, struct canvas *c, struc
 				     (size_t)c->w * 4, 0xff000000);
 			picture_free(&p);
 		} else {
-			paint_mark(c, c->w / 2.0f, c->h * 0.42f, 118 * d.k, true);
+			paint_mark(c, c->w / 2.0f, c->h * 0.42f, 118 * d.k, 0);
 		}
 		w = card_wide(&d);
 		h = column(&d, 0, 0, w, AT_CENTER, false);

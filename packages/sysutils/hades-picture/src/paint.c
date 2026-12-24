@@ -109,8 +109,8 @@ void paint_dot(struct canvas *c, float cx, float cy, float r, uint32_t rgb, floa
 /* ---------------------------------------------------------------- the mark */
 
 struct light {
-	float R, edge_in, edge_out, bead, halo, thin, lx, ly;
-	bool streak, side;
+	float R, edge_in, edge_out, bead, halo, thin, lx, ly, room;
+	bool side;
 };
 
 static float fade(float a, float b, float x)
@@ -137,9 +137,9 @@ static void light_at(const struct light *m, float x, float y, float rgb[3])
 		float behind = d >= 0 ? 1 : expf(-b * b);
 
 		light += (2.8f * expf(-(q / m->bead) * (q / m->bead)) + 0.75f * expf(-q / m->halo)) * behind;
-		if (m->streak)
-			light += 0.40f * expf(-(py / m->thin) * (py / m->thin)) * expf(-fabsf(px) / (0.85f * m->R)) *
-				 (1 - fade(1.8f * m->R, 3.2f * m->R, fabsf(px))) * behind;
+		light += 0.40f * expf(-(py / m->thin) * (py / m->thin)) * expf(-fabsf(px) / (0.85f * m->R)) *
+			 (1 - fade(1.8f * m->R, 3.2f * m->R, fabsf(px))) * (m->room > 0 ? 1 - fade(0.72f * m->room, m->room, fabsf(x)) : 1) *
+			 behind;
 		warm = 0.8f * expf(-q / (0.6f * m->R));
 	}
 	for (i = 0; i < 3; i++)
@@ -180,7 +180,7 @@ static void paint_light_of(struct canvas *c, float cx, float cy, const struct li
 			float q = hypotf(mx - m->lx, my - m->ly);
 			bool fine = (r > -half - 3 * m->edge_in - 0.07f * m->R * m->side && r < half + 3 * m->edge_out) ||
 				    (m->side && q < half + 3 * m->bead) ||
-				    (m->streak && r > -half && fabsf(my - m->ly) < half + 3 * m->thin);
+				    (m->side && r > -half && fabsf(my - m->ly) < half + 3 * m->thin);
 
 			if (!fine && r < 0)
 				continue; /* the disc: dark */
@@ -220,9 +220,9 @@ static void paint_light_of(struct canvas *c, float cx, float cy, const struct li
 		}
 }
 
-void paint_mark(struct canvas *c, float cx, float cy, float radius, bool streak)
+void paint_mark(struct canvas *c, float cx, float cy, float radius, float room)
 {
-	struct light m = { .R = radius, .side = true, .streak = streak };
+	struct light m = { .R = radius, .side = true, .room = room };
 
 	m.edge_in = fmaxf(0.006f * radius, 0.55f);
 	m.edge_out = fmaxf(0.020f * radius, 0.90f);

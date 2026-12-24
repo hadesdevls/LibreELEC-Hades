@@ -29,9 +29,9 @@ void paint_plate(struct canvas *c, float x, float y, float w, float h, float rad
 		 uint32_t edge_rgb);
 void paint_dot(struct canvas *c, float cx, float cy, float r, uint32_t rgb, float a);
 
-/* The mark: the dark disc with the light behind it, its centre at (cx, cy). With streak, the thin line of light through
- * the point where the light breaks through. */
-void paint_mark(struct canvas *c, float cx, float cy, float radius, bool streak);
+/* The mark: the dark disc with the light behind it, its centre at (cx, cy), and the thin line of light through the point
+ * where the light breaks through. The line is gone at room from the centre, where there is a text (0: nothing is there). */
+void paint_mark(struct canvas *c, float cx, float cy, float radius, float room);
 /* The same light without its bright side: what a progress runs round. */
 void paint_corona(struct canvas *c, float cx, float cy, float radius);
 /* The progress round it: a line of thick pixels from the top on, clockwise, from one part of the turn to another (0 to
