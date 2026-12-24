@@ -1,0 +1,610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:11:43 +0000
+Subject: [PATCH] [Hades][Calibration] Write a calibration whole, and take it
+ back
+
+What the readings of a colour meter give goes to some ten settings: the
+3D LUT, the greys, the light and the black of the display. A cut in the
+middle would leave some of them of the correction and the rest of before.
+
+What there was is written first, in a file of its own. Until all of it is
+in its place, the next start puts it back. Whoever takes a calibration
+off gets what there was before it, also when both kinds of picture have
+one and the older one goes first. A 3D LUT that was there and turned off
+does not come back to life with the switch of the new one.
+---
+ xbmc/windowing/gbm/measure/CMakeLists.txt |   2 +
+ xbmc/windowing/gbm/measure/Kept.cpp       | 423 ++++++++++++++++++++++
+ xbmc/windowing/gbm/measure/Kept.h         | 133 +++++++
+ 3 files changed, 558 insertions(+)
+ create mode 100644 xbmc/windowing/gbm/measure/Kept.cpp
+ create mode 100644 xbmc/windowing/gbm/measure/Kept.h
+
+diff --git a/xbmc/windowing/gbm/measure/CMakeLists.txt b/xbmc/windowing/gbm/measure/CMakeLists.txt
+index 350149607a0a31af28a78c6a33efef53821a7a36..51eb21f77e2710862faf278c690f29a78db1c837 100644
+--- a/xbmc/windowing/gbm/measure/CMakeLists.txt
++++ b/xbmc/windowing/gbm/measure/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES Calibration.cpp
+             DisplayModel.cpp
++            Kept.cpp
+             MeterLink.cpp)
+ 
+ set(HEADERS Calibration.h
+@@ -7,6 +8,7 @@ set(HEADERS Calibration.h
+             Correction.h
+             Curve.h
+             DisplayModel.h
++            Kept.h
+             MeterLink.h)
+ 
+ core_add_library(windowing_gbm_measure)
+diff --git a/xbmc/windowing/gbm/measure/Kept.cpp b/xbmc/windowing/gbm/measure/Kept.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..512dd8bc3ed01836a4ee3667666735a6ebb71d50
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Kept.cpp
+@@ -0,0 +1,423 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Kept.h"
++
++#include <algorithm>
++#include <charconv>
++#include <cmath>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++namespace
++{
++constexpr std::string_view LUT_ON = "videoscreen.hadeslut3d";
++constexpr std::string_view LUT_GAMUT = "videoscreen.hadeslut3dsdrgamut";
++constexpr std::string_view COLOURS = "videoscreen.hadesdisplaycolours";
++
++std::string_view LutOf(bool hdr)
++{
++  return hdr ? "videoscreen.hadeslut3dhdr" : "videoscreen.hadeslut3dsdr";
++}
++
++std::string_view GreysOf(bool hdr)
++{
++  return hdr ? "videoscreen.hadesgreyhdr" : "videoscreen.hadesgreysdr";
++}
++
++std::string Number(double value, int places)
++{
++  std::array<char, 40> text{};
++  const auto end = std::to_chars(text.data(), text.data() + text.size(), value, std::chars_format::fixed, places);
++  return {text.data(), end.ptr};
++}
++
++//! The nearest step of a setting that has them, within what it takes
++double Step(double value, double least, double most, double step)
++{
++  return std::clamp(least + std::round((value - least) / step) * step, least, most);
++}
++
++bool IsPlain(std::string_view text)
++{
++  return std::ranges::none_of(text, [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; });
++}
++
++//! (a number is the same however it is written: 2.4 and 2.400000)
++bool Same(std::string_view a, std::string_view b)
++{
++  if (a == b)
++    return true;
++  double x = 0.0, y = 0.0;
++  const auto one = std::from_chars(a.data(), a.data() + a.size(), x), other = std::from_chars(b.data(), b.data() + b.size(), y);
++  return one.ec == std::errc{} && one.ptr == a.data() + a.size() && other.ec == std::errc{} &&
++         other.ptr == b.data() + b.size() && std::abs(x - y) < 1e-6;
++}
++
++const Value* Find(const Values& values, std::string_view id)
++{
++  const auto one = std::ranges::find(values, id, &Value::id);
++  return one == values.end() ? nullptr : &*one;
++}
++} // namespace
++
++const std::vector<std::string_view>& SettingsFor(bool hdr)
++{
++  static const std::vector<std::string_view> sdr{LUT_ON,
++                                                 LutOf(false),
++                                                 LutOf(true),
++                                                 LUT_GAMUT,
++                                                 GreysOf(false),
++                                                 "videoscreen.hadesfinesdr",
++                                                 "videoscreen.hadesdvsdrtarget",
++                                                 "videoscreen.hadesdvsdrwhite",
++                                                 "videoscreen.hadesdvsdrgamma",
++                                                 COLOURS};
++  static const std::vector<std::string_view> high{LUT_ON,
++                                                  LutOf(true),
++                                                  LutOf(false),
++                                                  GreysOf(true),
++                                                  "videoscreen.hadesfinehdr",
++                                                  "videoscreen.hadeshdr10adapt",
++                                                  "videoscreen.hadesdvhdr10map",
++                                                  "videoscreen.hadesdvhdr10peak",
++                                                  "videoscreen.hadesdvhdr10black",
++                                                  COLOURS};
++  return hdr ? high : sdr;
++}
++
++Values SettingsOf(const Keeping& k)
++{
++  Values out;
++  const auto put = [&out](std::string_view id, std::string value) { out.push_back({std::string(id), std::move(value)}); };
++  // (it was measured with none of what was there: neither the user's LUT, nor their greys, nor their fine adjustment)
++  if (k.corrected)
++  {
++    put(LutOf(k.hdr), k.cube);
++    put(GreysOf(k.hdr), k.greys);
++    put(k.hdr ? "videoscreen.hadesfinehdr" : "videoscreen.hadesfinesdr", "");
++    if (!k.cube.empty())
++    {
++      // (one that the user has turned off does not come back with the switch)
++      if (k.asleep)
++        put(LutOf(!k.hdr), "");
++      put(LUT_ON, "true");
++      if (!k.hdr)
++        put(LUT_GAMUT, "0"); // (BT.709: what the clip of the measurement is)
++    }
++  }
++  // (a black that is not seen over what the readings dance is none)
++  const double black = k.facts.black[1] > 3.0 * k.facts.noise.floor ? k.facts.black[1] : 0.0;
++  if (k.hdr)
++  {
++    if (k.adapts)
++    {
++      put("videoscreen.hadeshdr10adapt", "1");
++      put("videoscreen.hadesdvhdr10map", "1");
++    }
++    // (never more than what it gives)
++    put("videoscreen.hadesdvhdr10peak", Number(std::clamp(std::floor(k.white / 10.0) * 10.0, 40.0, 4000.0), 0));
++    put("videoscreen.hadesdvhdr10black", Number(Step(black, 0.0, 0.5, 0.0005), 4));
++  }
++  else
++  {
++    put("videoscreen.hadesdvsdrtarget", "3"); // (custom: the two that follow)
++    put("videoscreen.hadesdvsdrwhite", Number(std::clamp(std::round(k.white), 20.0, 1500.0), 0));
++    const double gamma = k.corrected ? (k.transfer == Transfer::GAMMA_22 ? 2.2 : 2.4) : k.facts.gamma;
++    if (gamma > 0.0)
++      put("videoscreen.hadesdvsdrgamma", Number(Step(gamma, 1.8, 2.8, 0.2), 1));
++  }
++  if (k.colours)
++  {
++    std::string text;
++    for (const Xy& one : {k.facts.red, k.facts.green, k.facts.blue, k.facts.whiteAt})
++      text += (text.empty() ? "" : " ") + Number(one.x, 4) + ' ' + Number(one.y, 4);
++    put(COLOURS, text);
++  }
++  return out;
++}
++
++void CRecords::Parse(std::string_view text)
++{
++  m_records.clear();
++  if (text.size() > MOST_BYTES)
++    return;
++  Record one;
++  bool open = false, bad = false;
++  while (!text.empty())
++  {
++    const size_t end = text.find('\n');
++    // (a last line without its end is one that was being written)
++    if (end == std::string_view::npos)
++      break;
++    const std::string_view line = text.substr(0, end);
++    text.remove_prefix(end + 1);
++    const size_t space = line.find(' ');
++    const std::string_view word = line.substr(0, space);
++    const std::string_view rest = space == std::string_view::npos ? std::string_view{} : line.substr(space + 1);
++    if (word == "calibration")
++    {
++      one = {};
++      one.hdr = rest == "hdr";
++      open = true;
++      bad = !one.hdr && rest != "sdr";
++      continue;
++    }
++    if (!open)
++      continue;
++    if (!IsPlain(line))
++      bad = true;
++    if (word == "display")
++      one.display = rest;
++    else if (word == "when")
++      one.when = rest;
++    else if (word == "meter")
++      one.meter = rest;
++    else if (word == "kind")
++      one.kind = rest;
++    else if (word == "before" || word == "after")
++    {
++      const size_t at = rest.find(' ');
++      const std::string_view id = rest.substr(0, at);
++      // (never a setting that is not one of a calibration)
++      if (at == std::string_view::npos || std::ranges::find(SettingsFor(one.hdr), id) == SettingsFor(one.hdr).end())
++        bad = true;
++      else
++        (word == "before" ? one.before : one.after).push_back({std::string(id), std::string(rest.substr(at + 1))});
++    }
++    else if (word == "written" || word == "done")
++    {
++      // (as many as it says: what is whole)
++      size_t many = 0;
++      const auto got = std::from_chars(rest.data(), rest.data() + rest.size(), many);
++      if (!bad && got.ec == std::errc{} && got.ptr == rest.data() + rest.size() && many == one.before.size() &&
++          many == one.after.size() && many && !one.display.empty())
++      {
++        one.done = word == "done";
++        Add(one);
++      }
++      open = false;
++    }
++    else
++      bad = true;
++  }
++}
++
++std::string CRecords::Text() const
++{
++  std::string out;
++  const auto put = [&out](std::string_view word, std::string_view rest)
++  {
++    out.append(word) += ' ';
++    out.append(rest) += '\n';
++  };
++  for (const Record& one : m_records)
++  {
++    put("calibration", one.hdr ? "hdr" : "sdr");
++    put("display", one.display);
++    put("when", one.when);
++    put("meter", one.meter);
++    put("kind", one.kind);
++    for (const Value& value : one.before)
++      put("before", value.id + ' ' + value.value);
++    for (const Value& value : one.after)
++      put("after", value.id + ' ' + value.value);
++    put(one.done ? "done" : "written", std::to_string(one.before.size()));
++  }
++  return out;
++}
++
++void CRecords::Add(Record record)
++{
++  m_records.push_back(std::move(record));
++  if (m_records.size() > MOST)
++    m_records.erase(m_records.begin());
++}
++
++const Record* CRecords::Last(std::string_view display, bool hdr) const
++{
++  for (auto one = m_records.rbegin(); one != m_records.rend(); ++one)
++    if (one->hdr == hdr && one->display == display)
++      return &*one;
++  return nullptr;
++}
++
++const Record* CRecords::Unfinished(std::string_view display) const
++{
++  for (auto one = m_records.rbegin(); one != m_records.rend(); ++one)
++    if (!one->done && one->display == display)
++      return &*one;
++  return nullptr;
++}
++
++void CRecords::Finish(std::string_view display, bool hdr)
++{
++  if (const Record* last = Last(display, hdr))
++    m_records[static_cast<size_t>(last - m_records.data())].done = true;
++}
++
++Values CRecords::Back(std::string_view display, bool hdr, const std::function<std::string(std::string_view)>& now)
++{
++  Values out;
++  const Record* last = Last(display, hdr);
++  if (!last)
++    return out;
++  const auto at = static_cast<size_t>(last - m_records.data());
++  m_records[at].done = false;
++  const Record record = m_records[at];
++  Record* switches = nullptr; // (the first one after it that wrote the switch of the 3D LUTs)
++  bool on = false, own = false;
++  for (const Value& value : record.before)
++  {
++    const Value* after = Find(record.after, value.id);
++    Value* later = nullptr;
++    for (size_t i = at + 1; i < m_records.size() && !later; ++i)
++      if (m_records[i].display == display)
++        if (const auto one = std::ranges::find(m_records[i].before, value.id, &Value::id); one != m_records[i].before.end())
++        {
++          later = &*one;
++          if (value.id == LUT_ON)
++            switches = &m_records[i];
++        }
++    if (later)
++    {
++      if (after && Same(later->value, after->value))
++        later->value = value.value;
++      on = on || value.id == LUT_ON;
++      continue;
++    }
++    // (what is of both kinds of picture, and is another since then: the user put it)
++    const std::string is = now(value.id);
++    if ((value.id == COLOURS || value.id == LutOf(!hdr)) && !Same(is, value.value) && (!after || !Same(is, after->value)))
++      continue;
++    if (value.id == LUT_ON && value.value != "true")
++    {
++      const Value* other = Find(record.before, LutOf(!hdr));
++      if (const std::string lut = now(LutOf(!hdr)); !lut.empty() && (!other || lut != other->value))
++      {
++        on = true;
++        continue;
++      }
++    }
++    own = own || value.id == LutOf(hdr);
++    out.push_back(value);
++  }
++  // (a 3D LUT that was there, turned off, while the other kind of picture has one that needs the switch: it stays asleep,
++  // and comes back with the other)
++  const Value* was = Find(record.before, LUT_ON);
++  if (on && own && was && was->value != "true")
++    for (Value& value : out)
++      if (value.id == LutOf(hdr) && !value.value.empty())
++      {
++        if (switches && !Find(switches->before, value.id))
++        {
++          switches->before.push_back(value);
++          switches->after.push_back({value.id, ""});
++        }
++        value.value.clear();
++      }
++  return out;
++}
++
++void CRecords::Drop(std::string_view display, bool hdr)
++{
++  if (const Record* last = Last(display, hdr))
++    m_records.erase(m_records.begin() + (last - m_records.data()));
++}
++
++bool IsInUse(const Record& record, const std::function<std::string(std::string_view)>& now)
++{
++  return record.done &&
++         std::ranges::any_of(record.after,
++                             [&](const Value& value)
++                             {
++                               const Value* before = Find(record.before, value.id);
++                               return value.id != LUT_ON && value.id != COLOURS && value.id != LutOf(!record.hdr) && before &&
++                                      !Same(before->value, value.value) && Same(now(value.id), value.value);
++                             });
++}
++
++namespace
++{
++//! The settings of before; then, that they are no longer to be put back. false: some could not be
++bool PutBack(IShelf& shelf, CRecords& records, std::string_view display, bool hdr)
++{
++  const Values before = records.Back(display, hdr, [&shelf](std::string_view id) { return shelf.Get(id); });
++  // (it is written that it is on its way: cut in the middle, the next start finishes it)
++  if (!shelf.Write(records.Text()))
++    return false;
++  bool good = true;
++  for (const Value& value : before)
++    good = shelf.Set(value.id, value.value) && good;
++  if (!shelf.Save() || !good)
++    return false;
++  const Record gone = *records.Last(display, hdr);
++  records.Drop(display, hdr);
++  if (!shelf.Write(records.Text()))
++    return false;
++  // (its corrections, where no other calibration knows of them)
++  for (const Value& value : gone.after)
++  {
++    if (value.value.empty() || (value.id != LutOf(hdr) && value.id != GreysOf(hdr)))
++      continue;
++    const auto has = [&value](const Values& values)
++    { return std::ranges::any_of(values, [&value](const Value& one) { return one.value == value.value; }); };
++    if (!has(gone.before) && std::ranges::none_of(records.All(), [&has](const Record& one)
++                                                  { return has(one.before) || has(one.after); }))
++      shelf.Remove(value.value);
++  }
++  return true;
++}
++} // namespace
++
++bool Keep(IShelf& shelf, Record record, Keeping keeping)
++{
++  keeping.asleep = shelf.Get(LUT_ON) != "true" && !shelf.Get(LutOf(!keeping.hdr)).empty();
++  record.hdr = keeping.hdr;
++  const Values after = SettingsOf(keeping);
++  CRecords records;
++  records.Parse(shelf.Read());
++  record.before.clear();
++  record.after = after;
++  record.done = false;
++  for (const Value& value : after)
++    record.before.push_back({value.id, shelf.Get(value.id)});
++  const std::string display = record.display;
++  const bool hdr = record.hdr;
++  records.Add(std::move(record));
++  if (!shelf.Write(records.Text()))
++    return false;
++  bool good = true;
++  for (const Value& value : after)
++    good = good && shelf.Set(value.id, value.value);
++  if (good && shelf.Save())
++  {
++    records.Finish(display, hdr);
++    if (shelf.Write(records.Text()))
++      return true;
++  }
++  PutBack(shelf, records, display, hdr);
++  return false;
++}
++
++bool GoBack(IShelf& shelf, std::string_view display, bool hdr)
++{
++  CRecords records;
++  records.Parse(shelf.Read());
++  return records.Last(display, hdr) && PutBack(shelf, records, display, hdr);
++}
++
++bool Recover(IShelf& shelf, std::string_view display)
++{
++  CRecords records;
++  records.Parse(shelf.Read());
++  const Record* one = records.Unfinished(display);
++  return one && PutBack(shelf, records, display, one->hdr);
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Kept.h b/xbmc/windowing/gbm/measure/Kept.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebcb77e6574b06811368d3e64e9a1caf765c54d1
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Kept.h
+@@ -0,0 +1,133 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Calibration.h"
++
++#include <array>
++#include <functional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: what a calibration leaves in the settings, and what was there before it.
++ *
++ * What was there is written down, whole, before the first of them changes, and the record says so until the last one has
++ * changed. So whatever happens in the middle (the power goes, the player ends), the next start finds a record that is not
++ * finished and puts it all back: a display is as it was or as it was measured, and never in between. And one that is
++ * finished is what "as it was before" goes back to.
++ *
++ * Pure logic: a host test runs it (tools/regress of LibreELEC, hades-meter).
++ */
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++//! A setting and its value, as the file of the settings has it
++struct Value
++{
++  std::string id;
++  std::string value;
++  bool operator==(const Value&) const = default;
++};
++using Values = std::vector<Value>;
++
++//! What is to be kept of a measurement
++struct Keeping
++{
++  bool hdr = false;
++  Facts facts;
++  double white = 0.0; //!< with what is kept, cd/m2
++  Transfer transfer = Transfer::BT1886;
++  std::string greys; //!< the paths of the corrections; empty: none
++  std::string cube;
++  //! nothing was corrected: the settings of the user's own corrections stay as they are
++  bool corrected = false;
++  //! the 3D LUTs are turned off, and there is one for the other kind of picture (Keep() sees to it)
++  bool asleep = false;
++  //! HDR: Hades adapts it to the display (a correction is only drawn then)
++  bool adapts = false;
++  //! the colours of the display are written down: those of HDR, or those of SDR where the display has no HDR
++  bool colours = false;
++};
++
++//! The settings of it: those that are written, and nothing else is
++Values SettingsOf(const Keeping& keeping);
++//! ... all those that it may write, for a kind of picture
++const std::vector<std::string_view>& SettingsFor(bool hdr);
++
++//! What there was before a calibration, and what it wrote
++struct Record
++{
++  std::string display; //!< which one (CWinSystemGbm::DisplayLutKey())
++  bool hdr = false;
++  bool done = false; //!< all of it was written
++  std::string when; //!< for people: a date
++  std::string meter; //!< ... the name of the meter
++  std::string kind; //!< the kind of display that was chosen (a word of CMeterLink::KINDS, or a file)
++  Values before;
++  Values after;
++};
++
++class CRecords
++{
++public:
++  static constexpr size_t MOST = 24; //!< the oldest ones go first
++  static constexpr size_t MOST_BYTES = 256 * 1024; //!< of the file
++
++  //! What cannot be read whole is left out, record by record: a file gone wrong never writes a setting
++  void Parse(std::string_view text);
++  std::string Text() const;
++
++  void Add(Record record);
++  //! The last one of a display and a kind of picture; null: none
++  const Record* Last(std::string_view display, bool hdr) const;
++  //! ... that is not finished, of a display
++  const Record* Unfinished(std::string_view display) const;
++  void Finish(std::string_view display, bool hdr);
++  /*!
++   * \brief What to write to go back to before the last one of a display and a kind of picture, which is not finished from
++   *        here on
++   *
++   * now: the value of a setting. What a later calibration, or the user, wrote over it stays; and that later one goes back
++   * to before this one too when its turn comes, so the two kinds of picture may be taken back in any order.
++   */
++  Values Back(std::string_view display, bool hdr, const std::function<std::string(std::string_view)>& now);
++  void Drop(std::string_view display, bool hdr); //!< the last one
++  const std::vector<Record>& All() const { return m_records; }
++
++private:
++  std::vector<Record> m_records;
++};
++
++//! Whether anything of what it changed is still there: there is something to go back from
++bool IsInUse(const Record& record, const std::function<std::string(std::string_view)>& now);
++
++//! Where the settings and the records are
++class IShelf
++{
++public:
++  virtual ~IShelf() = default;
++  virtual std::string Get(std::string_view id) = 0;
++  virtual bool Set(std::string_view id, const std::string& value) = 0;
++  virtual bool Save() = 0; //!< the settings are on the disk when it returns
++  virtual std::string Read() = 0; //!< the records
++  virtual bool Write(const std::string& text) = 0; //!< ... whole or not at all, and on the disk
++  virtual void Remove(const std::string& path) = 0; //!< a correction that nothing uses any more
++};
++
++//! Writes the settings of it, with what there was in its record. false: nothing of it is there
++bool Keep(IShelf& shelf, Record record, Keeping keeping);
++//! Back to before the last calibration of a display, and its corrections go. false: there is none, or it is still there
++bool GoBack(IShelf& shelf, std::string_view display, bool hdr);
++//! What was left in the middle, back to before it. true: there was something
++bool Recover(IShelf& shelf, std::string_view display);
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
