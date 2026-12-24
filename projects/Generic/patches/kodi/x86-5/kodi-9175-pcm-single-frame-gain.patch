@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:42:10 +0000
+Subject: [PATCH] [AE] Apply PCM gain to a single remaining lead frame
+
+A sync adjustment can leave a single frame. The number of loop
+iterations then looks like a bulk operation even when the limiter
+is responsible for the stream's gain. Use the per-frame decision
+for that last frame too.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 376a344e21b0e9bee5ded672008ee3dbc869d56c..efc7c1b415a1f951fa37dab0549f75a83e32bcdf 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3911,8 +3911,10 @@ bool CActiveAE::RunStages()
+             // turned off downmix normalization,
+             // or if sink format is float (in order to prevent from clipping)
+             // we need to run on a per sample basis
+-            if ((*it)->m_amplify != 1.0f || !(*it)->m_processingBuffers->DoesNormalize() ||
+-                (m_sinkFormat.m_dataFormat == AE_FMT_FLOAT))
++            const bool limit =
++                (*it)->m_amplify != 1.0f || !(*it)->m_processingBuffers->DoesNormalize() ||
++                m_sinkFormat.m_dataFormat == AE_FMT_FLOAT;
++            if (limit)
+             {
+               nb_floats = out->pkt->config.channels / out->pkt->planes;
+               nb_loops = out->pkt->nb_samples;
+@@ -3938,7 +3940,8 @@ bool CActiveAE::RunStages()
+ 
+               // volume for stream
+               float volume = (*it)->m_volume * (*it)->m_rgain;
+-              if(nb_loops > 1)
++              // A sync correction can leave exactly one frame in the lead stream.
++              if (nb_loops > 1 || (m_mode == MODE_PCM && limit))
+                 volume *= (*it)->m_limiter.Run((float**)out->pkt->data, out->pkt->config.channels, i*nb_floats, out->pkt->planes > 1);
+ 
+               for(int j=0; j<out->pkt->planes; j++)
