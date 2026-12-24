@@ -1,0 +1,962 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:39:57 +0000
+Subject: [PATCH] [Hades][AudioEngine] Play room corrections and the speakers
+ in step
+
+A room correction can hold the sound for more than half a second. What
+the chain holds is added in one place, CEngineStats::GetDelayLocked(),
+and everybody reads it there: the clock of the video, the start, the
+time of the music. It changes in the same step as the sound that leaves
+the chain.
+
+- A start or a seek does not wait for it: the chain takes in what it needs
+  ahead of time, and leaves out sound whose moment has passed. While its
+  sync is measured, a start is heard from its first sample. One that is
+  far off is silent until it is placed, within a millisecond.
+- A pause fades what leaves the chain, and the resume goes on from there.
+- At the end, or if the program runs dry, what the chain holds is played,
+  and what comes next does not wait behind the silence. A flush empties
+  it.
+- An output that has nothing does not start with a few frames: it would
+  be at their end before the next ones came.
+- If this computer falls behind, the room correction turns itself off with
+  the same fade, before the sound breaks up, and says so.
+- With small speakers, stereo opens the output with a subwoofer where the
+  settings of Kodi have one.
+
+Passthrough and what is encoded for a receiver do not go through it. With
+nothing on, the samples and every delay are those of before.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 483 ++++++++++++++++--
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  54 +-
+ .../Engines/ActiveAE/ActiveAEStream.h         |  20 +
+ 3 files changed, 508 insertions(+), 49 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 12e46fe2a71b9a0f1ccc44f3e47470930ad48c3b..d8b1ca9d8bedeb7242bc9ba8a57b2a71be1ae5d2 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -55,6 +55,12 @@ namespace
+ {
+ constexpr float MAX_CACHE_LEVEL = 0.4f; // total cache time of stream in seconds;
+ constexpr float MAX_WATER_LEVEL = 0.2f; // buffered time after stream stages in seconds;
++// Hades: how long a stream that is about to start keeps the end of the last one waiting (ChainTails())
++constexpr std::chrono::milliseconds CHAIN_WAIT{100};
++// how long a stream that plays can go without giving any sound before it has run dry (ChainStarves()), and what the
++// sink has by then, in seconds
++constexpr std::chrono::milliseconds CHAIN_DRY{30};
++constexpr float CHAIN_LOW{0.06f};
+ constexpr float MIN_WATER_LEVEL = 0.02f; // min buffer time to prevent underrun
+ constexpr float MIN_WATER_LEVEL_RESAMPLE = 0.1f; // min buffer time in resample mode
+ constexpr float BUFFER_LEVEL_INCREMENT = 0.0001f; // increment step for ramp-up
+@@ -431,10 +437,13 @@ bool CEngineStats::SinkRunning(std::chrono::steady_clock::time_point& startedAt)
+ 
+ void CEngineStats::AddSamples(int samples,
+                               const std::list<CActiveAEStream*>& streams,
+-                              double shortBy)
++                              double shortBy,
++                              std::optional<double> chainDelay)
+ {
+   std::unique_lock lock(m_lock);
+   m_bufferedSamples += samples;
++  if (chainDelay)
++    m_chainDelay = *chainDelay;
+   if (!m_pcmOutput)
+     m_rawShort.insert(m_rawShort.end(), samples, shortBy);
+ 
+@@ -579,11 +588,18 @@ void CEngineStats::GetDelayLocked(AEDelayStatus& status)
+   status.delay += m_sinkOwnPending + m_sinkPrimes; // (Hades: SinkWrites(), SinkStops())
+   status.delay -= m_sinkSlipped; // (Hades: SinkSilenceSlips())
+   if (m_pcmOutput)
+-    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
++    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate +
++                    m_chainDelay; // (Hades: SetChainDelay())
+   else
+     status.delay += RawBuffered();
+ }
+ 
++void CEngineStats::SetChainDelay(double delay)
++{
++  std::unique_lock lock(m_lock);
++  m_chainDelay = delay;
++}
++
+ void CEngineStats::AddStream(unsigned int streamid)
+ {
+   StreamStats stream;
+@@ -757,7 +773,8 @@ float CEngineStats::GetCacheTotal()
+ float CEngineStats::GetMaxDelay() const
+ {
+   std::unique_lock lock(m_lock);
+-  return MAX_CACHE_LEVEL + MAX_WATER_LEVEL + m_sinkCacheTotal;
++  // (Hades: with what the chain holds: a live input starts its clock this far behind)
++  return MAX_CACHE_LEVEL + MAX_WATER_LEVEL + m_sinkCacheTotal + static_cast<float>(m_chainDelay);
+ }
+ 
+ float CEngineStats::GetWaterLevel()
+@@ -995,6 +1012,8 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         case CActiveAEControlProtocol::STREAMFADE:
+           MsgStreamFade* fade;
+           fade = reinterpret_cast<MsgStreamFade*>(msg->data);
++          if (StartChainFade(*fade)) // (Hades)
++            return;
+           fade->stream->m_fadingBase = fade->from;
+           fade->stream->m_fadingTarget = fade->target;
+           fade->stream->m_fadingTime = fade->millis;
+@@ -1568,6 +1587,10 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             {
+               AEDelayStatus status;
+               m_stats.GetDelay(status);
++              // (Hades: and until the end of what it left in the chain has been heard)
++              if (const size_t rest = m_chain.Rest(); rest > m_chain.Latency())
++                status.delay +=
++                    static_cast<double>(rest - m_chain.Latency()) / m_internalFormat.m_sampleRate;
+               if (msgStreamFree->finish)
+                 m_extDrainTimer.Set(
+                     std::chrono::milliseconds(static_cast<int>(status.GetDelay() * 1000)));
+@@ -2388,23 +2411,33 @@ void CActiveAE::ConfigureEqualizer()
+     for (unsigned int i = 0; i < layout.Count(); ++i)
+       output->speakers.push_back(layout[i]);
+   }
+-  m_equalizer.Open(std::move(output), m_filters, EqualizerPlace());
++  m_chain.Open(std::move(output), EqualizerPlace());
++  m_stats.SetChainDelay(ChainDelay());
+   SayEqualizer();
+ }
+ 
+ AE::PEQ::Place CActiveAE::EqualizerPlace() const
+ {
+-  std::string key = m_openedDriver + ':' + m_openedDevice;
+   if (m_mode != MODE_PCM || m_openedDevice.empty())
+-  {
+-    AESinkDevice dev = CAESinkFactory::ParseDevice(m_settings.device);
+-    // (a value that names no driver, Kodi's "Default", as PublishSoundOutputs())
+-    if (dev.driver.empty() || dev.name.empty())
+-      dev = CAESinkFactory::ParseDevice(m_sink.FallbackOutput(false));
+-    if (dev.driver.empty() || dev.name.empty())
+-      return {};
+-    key = dev.driver + ':' + dev.name;
+-  }
++    return PlaceOfOutput(KeyOfOutput(m_settings.device));
++  return PlaceOfOutput(m_openedDriver + ':' + m_openedDevice);
++}
++
++std::string CActiveAE::KeyOfOutput(const std::string& device) const
++{
++  AESinkDevice dev = CAESinkFactory::ParseDevice(device);
++  // (a value that names no driver, Kodi's "Default", as PublishSoundOutputs())
++  if (dev.driver.empty() || dev.name.empty())
++    dev = CAESinkFactory::ParseDevice(m_sink.FallbackOutput(false));
++  if (dev.driver.empty() || dev.name.empty())
++    return {};
++  return dev.driver + ':' + dev.name;
++}
++
++AE::PEQ::Place CActiveAE::PlaceOfOutput(const std::string& key) const
++{
++  if (key.empty())
++    return {};
+ 
+   // Its display, or the last one that it had: one in standby can say nothing of itself
+   std::string title;
+@@ -2427,7 +2460,7 @@ AE::PEQ::Place CActiveAE::EqualizerPlace() const
+ // (by its key, as its file: the name of some headphones can be that of a person)
+ void CActiveAE::SayEqualizer()
+ {
+-  const std::string whose = m_equalizer.Get().Whose();
++  const std::string whose = m_chain.Equalizer().Get().Whose();
+   if (whose == m_equalizerTold)
+     return;
+   m_equalizerTold = whose;
+@@ -2505,6 +2538,8 @@ CActiveAEStream* CActiveAE::CreateStream(MsgStreamNew *streamMsg)
+   if (streamMsg->clock)
+     stream->m_pClock = std::make_unique<CActiveAEStreamClock>(streamMsg->clock);
+ 
++  // Hades: what the user changed while nothing played is in the delay that the stream tells at once
++  UpdateChain();
+   m_streams.push_back(stream);
+   m_stats.AddStream(stream->m_id);
+ 
+@@ -2539,6 +2574,11 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
+         if (other->m_streamSlave == stream)
+           other->m_streamSlave = nullptr;
+       }
++      // Hades: what a stream left in the chain goes on to be heard, but not after a pause
++      if ((*it)->m_paused && (*it)->m_started && m_streams.size() == 1)
++      {
++        RestartChain();
++      }
+       CLog::Log(LOGDEBUG, "CActiveAE::DiscardStream - audio stream deleted");
+       m_stats.RemoveStream((*it)->m_id);
+       delete (*it);
+@@ -2622,6 +2662,9 @@ void CActiveAE::ResumeWithoutOutput(CActiveAEStream* stream)
+   // (Hades: one held at its pause goes on where it was)
+   if (stream->m_paused && !ResumeRawStream(stream))
+     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
++  // (Hades: it has not run dry (ChainStarves()): it has to have the time to give more)
++  if (stream->m_paused && stream->m_started)
++    m_chainFed = std::chrono::steady_clock::now();
+   stream->m_paused = false;
+ }
+ 
+@@ -2677,6 +2720,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+   stream->m_streamPort->Purge();
+   stream->m_bufferedTime = 0.0;
+   stream->m_fadeToPause = false;
++  stream->m_chainFade = {}; // (Hades: nothing of it is left in the chain)
+   stream->m_paused = false;
+   stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+   stream->m_syncError.Flush();
+@@ -2706,8 +2750,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+ 
+ void CActiveAE::FlushEngine(bool discardOutput)
+ {
+-  if (m_filters)
+-    m_filters->Discontinuity();
++  RestartChain();
+   if (m_sinkBuffers)
+     m_sinkBuffers->Flush();
+   if (m_vizBuffers)
+@@ -3297,8 +3340,10 @@ bool CActiveAE::SinkHoldPcm(SinkHeldPcm& held,
+ 
+ bool CActiveAE::PlaysOutPcmStream(const CActiveAEStream* stream) const
+ {
++  const auto& behind = stream->m_chainFade;
+   if (!PCMPAUSE::PlaysOutAtPause(m_mode == MODE_PCM, stream->m_pClock != nullptr,
+-                                 stream->m_fadingSamples != 0, stream->m_volume))
++                                 behind.on ? behind.left != 0 : stream->m_fadingSamples != 0,
++                                 behind.on ? behind.volume : stream->m_volume))
+     return false;
+   CLog::Log(LOGINFO, "ActiveAE - the PCM stream faded itself out before its pause: what was mixed "
+                      "of it plays out, and none of it is flushed");
+@@ -3539,8 +3584,13 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+     AEDelayStatus output;
+     m_stats.GetDelay(output);
+     soonestMs = output.GetDelay() * 1000;
++    // (Hades: the sound that was kept has gone through the chain already)
++    soonestMs -= 1000.0 * m_chain.Latency() / m_internalFormat.m_sampleRate;
+   }
+-  const double passedMs = LeaveOutPassed(hold.packets, gap.aheadMs - soonestMs, 0, true);
++  double passedMs = LeaveOutPassed(hold.packets, gap.aheadMs - soonestMs, 0, true);
++  // (Hades: and then of what comes after it, which is in the chain)
++  if (hold.packets.empty() && passedMs < 0)
++    passedMs += SkipChain(-passedMs);
+   const double leftOutMs = passedMs - (gap.aheadMs - soonestMs);
+   const double behindMs = hold.packets.empty() ? std::max(0.0, -passedMs) : 0.0;
+   gap.aheadMs += leftOutMs + behindMs;
+@@ -3593,7 +3643,11 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+             std::max<std::chrono::milliseconds>(hold.averageLeft, std::chrono::milliseconds(100)));
+       break;
+   }
+-  PlaceAfterThinResume(stream, leftMs);
++  // (Hades: where the picture is past all of it and the chain has to take in more before any comes
++  // out, the sink has the place of what comes, as when frames of the stream are left out. Not where
++  // it had run dry.)
++  if (m_chainDry || m_chain.Needs() == 0)
++    PlaceAfterThinResume(stream, leftMs);
+   stream->m_rawClockRead = PTPAUSE::ClockRead{now, clockMs};
+ 
+   CLog::Log(
+@@ -3839,6 +3893,8 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+                 format.m_sampleRate);
+     }
+ 
++    AddSubwoofer(format.m_channelLayout, settings); // (Hades)
++
+     // Use one LPCM profile for the resolved layout. Mono is sent as stereo.
+     const unsigned int channels = std::max(2u, format.m_channelLayout.Count());
+     const auto pcm = settings.pcmProfiles.ForChannels(channels, settings.pcmOutput);
+@@ -3902,6 +3958,24 @@ void CActiveAE::SayBackCentre(AE::PCM::BackCentre why,
+               std::string(sent));
+ }
+ 
++void CActiveAE::AddSubwoofer(CAEChannelInfo& layout, const AudioSettings& settings)
++{
++  // The speakers that the user has, by the setting (as in ApplySettingsToFormat())
++  constexpr int WITH_SUBWOOFER[]{AE_CH_LAYOUT_2_1, AE_CH_LAYOUT_3_1, AE_CH_LAYOUT_4_1,
++                                 AE_CH_LAYOUT_5_1, AE_CH_LAYOUT_7_1};
++  if (layout.HasChannel(AE_CH_LFE) || layout.HasChannel(AE_CH_RAW) ||
++      std::ranges::find(WITH_SUBWOOFER, settings.channels) == std::end(WITH_SUBWOOFER) ||
++      m_sink.GetDeviceType(settings.device) == AE_DEVTYPE_IEC958)
++    return;
++  const auto speakers = m_chain.Speakers().For(PlaceOfOutput(KeyOfOutput(settings.device)).key);
++  if (!speakers.on || !speakers.filters || !speakers.filters->MovesBass())
++    return;
++  if (layout.Count() == 1)
++    layout = AE_CH_LAYOUT_2_0;
++  layout += AE_CH_LFE;
++  layout = CAEUtil::GetAEChannelLayout(CAEUtil::GetAVChannelLayout(layout));
++}
++
+ bool CActiveAE::NeedReconfigureBuffers()
+ {
+   AEAudioFormat newFormat = GetInputFormat();
+@@ -4017,7 +4091,8 @@ void CActiveAE::DrainSink()
+ 
+ void CActiveAE::UnconfigureSink()
+ {
+-  m_equalizer.Open({}, m_filters);
++  m_chain.Open({});
++  RestartChain();
+   // send message to sink
+   Message *reply;
+   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::UNCONFIGURE, &reply, 2s))
+@@ -4056,13 +4131,15 @@ bool CActiveAE::LimitPauseFade(CActiveAEStream* stream)
+ 
+   // Do not consume a second packet at zero gain while the player
+   // waits for the fade to end and sends the pause request.
+-  if (stream->m_fadingSamples == 0)
++  const bool behind = stream->m_chainFade.pause; // (Hades: StartChainFade())
++  if ((behind ? stream->m_chainFade.left : stream->m_fadingSamples) == 0)
+     return false;
+ 
+   auto& queue = stream->m_processingBuffers->m_outputSamples;
+   CSampleBuffer* current = queue.front();
+   CSoundPacket& packet = *current->pkt;
+-  const int frames = stream->m_fadingSamples < 0
++  const int frames = behind ? stream->m_chainFade.left
++                     : stream->m_fadingSamples < 0
+                          ? static_cast<int>(m_internalFormat.m_sampleRate *
+                                             static_cast<float>(stream->m_fadingTime) / 1000.0f)
+                          : stream->m_fadingSamples;
+@@ -4114,9 +4191,7 @@ bool CActiveAE::LimitPauseFade(CActiveAEStream* stream)
+ 
+ bool CActiveAE::RunStages()
+ {
+-  if (m_equalizer.Pending())
+-    m_equalizer.Exchange(m_filters, std::any_of(m_streams.begin(), m_streams.end(),
+-                                               [](const auto* stream) { return stream->m_started; }));
++  UpdateChain();
+ 
+   bool busy = false;
+ 
+@@ -4321,7 +4396,11 @@ bool CActiveAE::RunStages()
+ 
+       // if we deal with more than a single stream, all streams
+       // must provide samples for mixing
+-      bool allStreamsReady = true;
++      // Hades: nor when there is sound in the chain that goes first
++      ChainInput chain = ChainHolds() ? ChainInput::HELD : ChainInput::NONE;
++      const bool starves = chain == ChainInput::NONE && ChainStarves();
++      bool silent = false;
++      bool allStreamsReady = chain != ChainInput::HELD;
+       for (it = m_streams.begin(); it != m_streams.end(); ++it)
+       {
+         if ((*it)->m_paused || !(*it)->m_started || !(*it)->m_processingBuffers)
+@@ -4343,11 +4422,21 @@ bool CActiveAE::RunStages()
+           auto& queue = (*it)->m_processingBuffers->m_outputSamples;
+           if (m_mode == MODE_PCM && queue.front()->mixTail)
+             FillMixTail(queue);
++          // Hades: where it ran dry, what comes next does not wait behind the silence that went in
++          if (m_chainDry && *m_chainDry == 0)
++            RestartChain();
++          else if (m_chainDry)
++          {
++            m_chainDry.reset();
++            m_stats.SetChainDelay(ChainDelay());
++          }
+           const auto sync = SyncStream(*it);
+           CSampleBuffer* tmp = sync.replacement;
+           m_stats.UpdateStream(*it);
+           if (tmp)
+           {
++            if (!sync.before) // (Hades: time of the program, for the chain)
++              chain = ChainInput::PROGRAM;
+             if (!out)
+               out = tmp;
+             else
+@@ -4359,14 +4448,22 @@ bool CActiveAE::RunStages()
+           if ((*it)->m_rawSilenceWait)
+             continue;
+ 
+-          if ((*it)->m_fadeToPause && !LimitPauseFade(*it))
++          if (((*it)->m_fadeToPause || (*it)->m_chainFade.pause) && !LimitPauseFade(*it))
+             continue;
+           (*it)->m_started = true;
++          chain = (*it)->m_placingPcm ? ChainInput::START : ChainInput::PROGRAM;
+ 
+           // Apply a sync mute only after splitting off any pause fade. With
+           // several inputs, the leading packet also limits this contribution.
+           // The remainder has not played and may be audible on the next step.
+-          if (sync.silence)
++          // (Hades: a filter that has its sound for a while has some of before too, which nobody
++          // must hear either: all that comes out is silent)
++          if (sync.silence && AheadOfTheChain(*it))
++          {
++            silent = true;
++            programFrames = queue.front()->pkt->nb_samples;
++          }
++          else if (sync.silence)
+           {
+             auto& packet = *queue.front()->pkt;
+             const int frames = out ? std::min(out->pkt->nb_samples, packet.nb_samples)
+@@ -4380,6 +4477,7 @@ bool CActiveAE::RunStages()
+             // Contributions start at frame zero. A real zero in a recording
+             // advances the filters. Padding for sync and GUI sounds do not.
+             programFrames = std::max(programFrames, queue.front()->pkt->nb_samples);
++            (*it)->m_unheard &= chain == ChainInput::START || programFrames == 0; // (Hades)
+           }
+ 
+           if (!out)
+@@ -4572,10 +4670,35 @@ bool CActiveAE::RunStages()
+         }
+       }
+ 
++      // Hades: what the chain still has goes out with a silent buffer: before anything new, and
++      // after the end of the program
++      if (chain == ChainInput::NONE && (starves || ChainTails()))
++      {
++        chain = ChainInput::TAIL;
++        if (starves && !m_chainDry)
++          m_chainDry = m_chain.Latency();
++      }
++      if (!out && (chain == ChainInput::HELD || chain == ChainInput::TAIL) && m_silenceBuffers)
++      {
++        out = m_silenceBuffers->GetFreeBuffer();
++        if (out)
++        {
++          for (int i = 0; i < out->pkt->planes; ++i)
++            std::memset(out->pkt->data[i], 0, out->pkt->linesize);
++          out->pkt->nb_samples = out->pkt->max_nb_samples;
++          // (a little at a time: its next sound can still come)
++          if (starves)
++            out->pkt->nb_samples =
++                std::min(out->pkt->nb_samples, out->pkt->config.sample_rate / 100);
++        }
++      }
++
+       // process output buffer, gui sounds, encode, viz
+       if (out)
+       {
+         // viz
++        // (Hades: it has seen what the chain held)
++        if (chain != ChainInput::HELD)
+         {
+           std::unique_lock lock(m_vizLock);
+           if (!m_audioCallback.empty() && !m_streams.empty())
+@@ -4630,13 +4753,15 @@ bool CActiveAE::RunStages()
+             m_vizBuffers->Flush();
+         }
+ 
+-        // Hades: the filters of the user (none by default) are for the program alone
+-        if (m_filters)
+-          m_filters->Process({reinterpret_cast<float* const*>(out->pkt->data),
+-                              static_cast<size_t>(out->pkt->planes)},
+-                             out->pkt->config.channels,
+-                             std::min(programFrames, out->pkt->nb_samples));
+-
++        // Hades: what the user does to the sound (nothing by default) is for the program alone
++        RunChain(out, chain, programFrames, silent);
++        if (out && silent)
++          for (int i = 0; i < out->pkt->planes; ++i)
++            std::memset(out->pkt->data[i], 0, out->pkt->linesize);
++        busy = true;
++      }
++      if (out)
++      {
+         // mix gui sounds
+         MixSounds(*(out->pkt));
+         if (!m_sinkHasVolume || m_muted)
+@@ -4666,7 +4791,9 @@ bool CActiveAE::RunStages()
+       if(out)
+       {
+         int samples = (m_mode == MODE_TRANSCODE) ? 1 : out->pkt->nb_samples;
+-        m_stats.AddSamples(samples, m_streams);
++        // (Hades: in one step with what the chain has of them, or a player that asks meanwhile would
++        // count them in both, or in none)
++        m_stats.AddSamples(samples, m_streams, 0.0, ChainDelay());
+         m_sinkBuffers->m_inputSamples.push_back(out);
+       }
+     }
+@@ -4736,7 +4863,239 @@ bool CActiveAE::HasWork()
+       return true;
+   }
+ 
+-  return false;
++  return ChainTails(); // (Hades)
++}
++
++// Hades: sound that a change of the room correction left before what comes next, for the program
++// that plays. A pause keeps it.
++// (Not a few frames for an output that has nothing. It would be at the end of them before the next
++// ones came, and put silence of its own there: they go out together.)
++bool CActiveAE::ChainHolds() const
++{
++  if (m_mode != MODE_PCM || m_chain.Surplus() == 0 ||
++      (m_chainShort && std::chrono::steady_clock::now() - m_chainFed < CHAIN_DRY))
++    return false;
++  bool plays = false;
++  for (const CActiveAEStream* stream : m_streams)
++  {
++    if (stream->m_paused || !stream->m_started || !stream->m_processingBuffers)
++      continue;
++    if (!stream->GoesOn())
++      return false;
++    plays = true;
++  }
++  return plays;
++}
++
++// Hades: a stream that plays has run dry, and the sink is about to put silence after what it has. The
++// sound that is still in the chain goes out first, as it would have without a filter that keeps it.
++// (Not where a filter still has to take sound in: none would come out for the silence that goes in,
++// and all of that would be heard before what the stream gives next.)
++bool CActiveAE::ChainStarves()
++{
++  if (m_mode != MODE_PCM || (m_chain.Rest() == 0 && ChainFrames() == 0) ||
++      m_chain.Needs() > 0 || m_stats.GetWaterLevel() >= CHAIN_LOW ||
++      std::chrono::steady_clock::now() - m_chainFed < CHAIN_DRY)
++    return false;
++  bool plays = false;
++  for (const CActiveAEStream* stream : m_streams)
++  {
++    if (stream->m_paused || !stream->m_started || !stream->m_processingBuffers)
++      continue;
++    if (!stream->GoesOn() || stream->m_placeResume || stream->m_unheard ||
++        stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START ||
++        !stream->m_processingBuffers->m_inputSamples.empty() ||
++        !stream->m_processingBuffers->m_outputSamples.empty())
++      return false;
++    plays = true;
++  }
++  return plays;
++}
++
++// Hades: every program is at its end. One that is paused, or late with its sound, is not. A stream
++// that is about to start goes on right after the last one if it can (albums without gaps): only one
++// that takes its time does not hold back the end of the other.
++bool CActiveAE::ChainEnded() const
++{
++  const bool waited = std::chrono::steady_clock::now() - m_chainFed > CHAIN_WAIT;
++  return std::none_of(m_streams.begin(), m_streams.end(),
++                      [waited](CActiveAEStream* stream)
++                      {
++                        if (stream->IsDrained())
++                          return false;
++                        return stream->m_started ||
++                               (!stream->m_paused && stream->m_processingBuffers &&
++                                (!waited || !stream->m_processingBuffers->m_outputSamples.empty()));
++                      });
++}
++
++// Hades: the end of a program is still in the chain, and nothing comes to push it out.
++bool CActiveAE::ChainTails() const
++{
++  return m_mode == MODE_PCM && m_chain.Rest() > 0 && ChainEnded();
++}
++
++void CActiveAE::UpdateChain()
++{
++  m_chain.Exchange(std::any_of(m_streams.begin(), m_streams.end(),
++                               [](const auto* stream) { return stream->m_started; }));
++  m_stats.SetChainDelay(ChainDelay());
++}
++
++// Hades: of the program, in the chain. The silence that goes in where it has run dry is none of it.
++size_t CActiveAE::ChainFrames() const
++{
++  return m_chainDry.value_or(m_chain.Latency());
++}
++
++double CActiveAE::ChainDelay() const
++{
++  return m_internalFormat.m_sampleRate > 0
++             ? static_cast<double>(ChainFrames()) / m_internalFormat.m_sampleRate
++             : 0.0;
++}
++
++// Hades: what comes next is a start for the chain, with nothing of before.
++void CActiveAE::RestartChain()
++{
++  m_chain.Discontinuity();
++  m_chainDry.reset();
++  m_stats.SetChainDelay(ChainDelay());
++}
++
++// Hades: nothing of the only stream has been heard yet, and a filter has its first sound, or needs it.
++bool CActiveAE::AheadOfTheChain(const CActiveAEStream* stream) const
++{
++  return m_mode == MODE_PCM && stream->m_unheard && m_streams.size() == 1 && m_chain.Delays();
++}
++
++double CActiveAE::SkipChain(double ms)
++{
++  const double rate = m_internalFormat.m_sampleRate;
++  const size_t frames =
++      std::min(static_cast<size_t>(std::lround(ms / 1000 * rate)), ChainFrames());
++  if (frames == 0)
++    return 0;
++  m_chain.Skip(frames);
++  if (m_chainDry)
++    *m_chainDry -= frames;
++  m_stats.SetChainDelay(ChainDelay());
++  return 1000.0 * static_cast<double>(frames) / rate;
++}
++
++void CActiveAE::RunChain(CSampleBuffer*& out, ChainInput input, int programFrames, bool silent)
++{
++  if (input == ChainInput::NONE)
++    return;
++  CSoundPacket& packet = *out->pkt;
++  const std::span<float* const> planes(reinterpret_cast<float* const*>(packet.data),
++                                       static_cast<size_t>(packet.planes));
++  const size_t frames = packet.nb_samples;
++  const float volume = m_muted ? 0.0f : m_sinkHasVolume ? 1.0f : m_volumeScaled;
++  const auto fading = std::find_if(m_streams.begin(), m_streams.end(), [](const auto* stream)
++                                   { return stream->m_chainFade.on && !stream->m_paused; });
++  const size_t heard = std::min<size_t>(std::max(programFrames, 0), frames);
++  size_t given = 0;
++  if (input == ChainInput::START)
++    m_chain.Take(planes, heard, frames);
++  else if (input == ChainInput::HELD || (input == ChainInput::TAIL && m_chain.Surplus() > 0))
++  {
++    // (as LimitPauseFade(): nothing goes out after the end of a fade to a pause)
++    size_t most = frames;
++    if (fading != m_streams.end() && (*fading)->m_chainFade.pause)
++      most = std::min(most, static_cast<size_t>((*fading)->m_chainFade.left));
++    given = m_chain.Release(planes, most, volume);
++  }
++  else
++  {
++    if (input == ChainInput::PROGRAM)
++      m_chainFed = std::chrono::steady_clock::now();
++    // (what is left of the packet that completes what a filter needs can be a few frames)
++    const size_t needs = m_chain.Needs();
++    m_chainShort = input == ChainInput::PROGRAM && !silent && needs > frames / 2 &&
++                   needs < frames && m_stats.GetWaterLevel() <= 0;
++    if (m_chainShort)
++      m_chain.Take(planes, heard, frames);
++    else
++      given = m_chain.Process(planes, heard, frames, volume);
++  }
++  if (input == ChainInput::TAIL)
++  {
++    if (m_chainDry)
++      *m_chainDry -= std::min(given, *m_chainDry);
++    // (all of it has been heard: what comes next is a start)
++    if (m_chain.Rest() == 0 && m_chainDry.value_or(0) == 0)
++      m_chain.Discontinuity();
++  }
++  packet.nb_samples = static_cast<int>(given);
++  if (given == 0 && frames > 0)
++  {
++    // It took all of it in, for a filter that needs to know what comes next.
++    out->Return();
++    out = nullptr;
++    m_stats.AddSamples(0, m_streams, 0.0, ChainDelay());
++    return;
++  }
++  if (fading != m_streams.end())
++    PlayChainFade(*fading, packet);
++}
++
++bool CActiveAE::StartChainFade(const MsgStreamFade& fade)
++{
++  CActiveAEStream* const stream = fade.stream;
++  auto& behind = stream->m_chainFade;
++  if (fade.pause)
++  {
++    // (the chain has one sound for all: not while another stream goes on)
++    if (m_mode != MODE_PCM || stream->m_pClock || !stream->m_started || m_chain.Latency() == 0 ||
++        std::any_of(m_streams.begin(), m_streams.end(),
++                    [stream](const auto* other)
++                    {
++                      return other != stream && !other->m_paused && !other->m_fadeToPause &&
++                             !other->m_chainFade.pause;
++                    }))
++      return false;
++  }
++  else if (!behind.on || fade.target != 1.0f)
++    return false;
++  behind.on = true;
++  behind.pause = fade.pause;
++  behind.base = behind.volume; // (one that has not ended goes on from where it is)
++  behind.target = fade.target;
++  behind.length = behind.left = static_cast<int>(static_cast<float>(m_internalFormat.m_sampleRate) *
++                                                 static_cast<float>(fade.millis) / 1000.0f);
++  return true;
++}
++
++void CActiveAE::PlayChainFade(CActiveAEStream* stream, CSoundPacket& packet)
++{
++  auto& fade = stream->m_chainFade;
++  const bool planar = packet.planes > 1;
++  const int channels = packet.config.channels;
++  for (int i = 0; i < packet.nb_samples; ++i)
++  {
++    if (fade.left > 0)
++      --fade.left;
++    fade.volume = fade.target;
++    if (fade.left > 0)
++      fade.volume += static_cast<float>(fade.left) / static_cast<float>(fade.length) *
++                     (fade.base - fade.target);
++    for (int channel = 0; channel < channels; ++channel)
++    {
++      float* const samples = reinterpret_cast<float*>(packet.data[planar ? channel : 0]);
++      samples[planar ? i : i * channels + channel] *= fade.volume;
++    }
++  }
++  if (fade.left > 0)
++    return;
++  {
++    // set variables being polled via stream interface
++    std::unique_lock lock(stream->m_streamLock);
++    stream->m_streamFading = false;
++  }
++  // After a pause it waits for the resume, which goes on from here.
++  if (!fade.pause)
++    fade = {};
+ }
+ 
+ bool CActiveAE::IsTrueHDPassthrough() const
+@@ -4943,9 +5302,14 @@ CSampleBuffer* CActiveAE::PlacePcmStart(CActiveAEStream* stream)
+         return silence;
+       }
+     }
+-    stream->m_rawSilenceWait = true;
++    // (Hades: the chain takes in what it needs meanwhile)
++    stream->m_rawSilenceWait = m_chain.Needs() == 0;
+     return nullptr;
+   }
++  // Hades: a filter needs sound of after the one that comes out. It goes in first, and the start is
++  // measured and placed with all of it at hand: what goes before it goes round the chain.
++  if (m_chain.Needs() > 0)
++    return nullptr;
+ 
+   const std::optional<double> measured = StartError(stream);
+   if (!measured)
+@@ -5003,6 +5367,17 @@ CSampleBuffer* CActiveAE::PlacePcmStart(CActiveAEStream* stream)
+   }
+ 
+   // the frames that would be late are left out, before any of the stream sounds
++  // (Hades: first those that a filter has)
++  if (m_chain.Latency() > 0)
++  {
++    const double skipped = SkipChain(-error / frameMs * sampleMs) / sampleMs;
++    stream->m_rawDropped += static_cast<int>(std::lround(skipped));
++    if (m_chain.Needs() == 0)
++      inPlace(error + skipped * frameMs, false);
++    else
++      m_stats.ReleaseSilence();
++    return nullptr;
++  }
+   const int frames = static_cast<int>(std::lround(-error / frameMs));
+   if (frames < buf->pkt->nb_samples)
+   {
+@@ -5063,6 +5438,7 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+     stream->m_rawMuted = 0; // (Hades)
+     stream->m_rawLandedAt.reset(); // (Hades)
+     stream->m_placingPcm = false; // (Hades)
++    stream->m_unheard = true; // (Hades)
+     CLog::Log(LOGDEBUG,"ActiveAE - start sync of audio stream");
+     placeNow = PlacesStart(stream); // (Hades: below)
+     stream->m_placeResume &= placeNow; // (Hades)
+@@ -5080,7 +5456,7 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+   }
+ 
+   if (stream->m_placingPcm) // (Hades)
+-    return {PlacePcmStart(stream)};
++    return {PlacePcmStart(stream), false, true};
+ 
+   double error;
+   double threshold = 100;
+@@ -5135,10 +5511,12 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+   // (RawLeaveOut()). Up to 1.2.3 it stopped at 30 ms either way, and the stream kept that offset,
+   // different for each start, seek and resume, until the next correction (at 100 ms); the 1.2.3 test
+   // builds kept up to half a packet behind (TrueHD 10 ms, E-AC-3 16 ms, DTS 5 ms) for the whole film.
++  // Decoded sound stops at 30 ms as ever, or at one where a filter delays it: a start is further off
++  // with one, and a pause is no longer than a buffer.
+   const auto landed = [&](double e)
+   {
+     if (m_mode != MODE_RAW)
+-      return fabs(e) < 30 * scale;
++      return fabs(e) < (m_chain.Delays() ? 1 : 30 * scale);
+     return AE::SYNC::RawLanded(e, scale);
+   };
+ 
+@@ -5327,6 +5705,19 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+     // The error is media time. Silence holds audio back while the clock moves on at its speed,
+     // skipped samples cover media at the speed they were produced at.
+     const double speed = stream->GetSyncSpeed();
++    // Hades: nobody has heard anything of it yet, and a filter has its first sound. That one is
++    // put right too, instead of what comes after it.
++    if (AheadOfTheChain(stream))
++    {
++      sync.before = true;
++      if (error < 0)
++      {
++        const double skipped = SkipChain(-error / speed) * speed;
++        stream->m_syncError.Correction(skipped);
++        stream->m_syncError.MoveReadings(skipped);
++        error += skipped;
++      }
++    }
+     if (error > 0)
+     {
+       auto*& ret = sync.replacement;
+@@ -5365,8 +5756,12 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+         }
+         else
+         {
+-          // (Hades: in whole ms, as ever, so that nothing changes at normal speed)
+-          const double delayed = framesToDelay * 1000 / ret->pkt->config.sample_rate * speed;
++          // (Hades: in whole ms, as ever, so that nothing changes at normal speed; to the frame
++          // where it lands within one)
++          const int rate = ret->pkt->config.sample_rate;
++          const double delayed =
++              (m_chain.Delays() ? framesToDelay * 1000.0 / rate : framesToDelay * 1000 / rate) *
++              speed;
+           stream->m_syncError.Correction(-delayed);
+           stream->m_syncError.MoveReadings(-delayed); // (Hades: as above)
+           error -= delayed;
+@@ -6938,7 +7333,7 @@ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultD
+   if (!INTERNAL::ShouldReconfigure(decision))
+   {
+     // Hades: the output stays open, and its display can be known only now or be another one
+-    m_equalizer.Move(EqualizerPlace());
++    m_chain.Move(EqualizerPlace());
+     SayEqualizer();
+     return;
+   }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 37d6a0f103c16bc81c55d0bd6efc381572168ed2..c31ebdc8ef424c509eb80d1a1b9bdd505d565d7c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -15,7 +15,7 @@
+ #include "cores/AudioEngine/Interfaces/AESound.h"
+ #include "cores/AudioEngine/Interfaces/AEStream.h"
+ #include "cores/AudioEngine/Utils/AEBackCentre.h"
+-#include "cores/AudioEngine/Utils/AEPeqControl.h"
++#include "cores/AudioEngine/Utils/AEPcmChain.h"
+ #include "guilib/DispResource.h"
+ #include "threads/SystemClock.h"
+ #include "threads/Thread.h"
+@@ -244,8 +244,15 @@ public:
+   //! Hades: whether the output runs, and when it last started after it stopped (SinkStops())
+   bool SinkRunning(std::chrono::steady_clock::time_point& startedAt);
+   //! \param shortBy Hades: how much less than a packet (s) each of them lasts (RawBuffered())
+-  void AddSamples(int samples, const std::list<CActiveAEStream*>& streams, double shortBy = 0.0);
++  //! \param chainDelay Hades: SetChainDelay(), once these samples have come out of it
++  void AddSamples(int samples,
++                  const std::list<CActiveAEStream*>& streams,
++                  double shortBy = 0.0,
++                  std::optional<double> chainDelay = {});
+   void GetDelay(AEDelayStatus& status);
++  //! Hades: how long (s) decoded sound takes to go through what the user does to it. It is in every
++  //! delay that the players are told, and in no level of a buffer.
++  void SetChainDelay(double delay);
+   //! Hades: GetDelay() for the start of a placed stream (CActiveAE::StartError()). From then until
+   //! the sink takes the packet that was measured (SinkTakes()), the sink holds the silence of its
+   //! own that it would put before that packet (SinkSilenceMayStart()), which this delay has not got.
+@@ -327,6 +334,7 @@ protected:
+   //! Hades: GetDelayHoldingSilence(), with m_lock held
+   void HoldSilence();
+   void GetDelayLocked(AEDelayStatus& status);
++  double m_chainDelay{0.0}; //!< SetChainDelay()
+   bool m_silenceHeld{false};
+   std::chrono::steady_clock::time_point m_silenceHeldAt{};
+   //! Hades: what the sink had not taken yet of what goes before the packet that was measured (samples)
+@@ -375,7 +383,11 @@ public:
+   bool YieldDevice() override;
+   bool ReclaimDevice() override;
+   void OnSettingsChange();
+-  AE::PEQ::Control& Equalizer() { return m_equalizer; }
++  AE::PEQ::Control& Equalizer() { return m_chain.Equalizer(); }
++  AE::ROOM::Control& Room() { return m_chain.Room(); }
++  AE::SPEAKERS::Control& Speakers() { return m_chain.Speakers(); }
++  //! Hades: who hears that the computer cannot keep up with a room correction
++  void OnChainTrouble(AE::SOUND::Chain::Tell tell) { m_chain.OnTrouble(tell); }
+ 
+   float GetVolume() override;
+   void SetVolume(const float volume) override;
+@@ -555,7 +567,36 @@ protected:
+   void ConfigureEqualizer();
+   //! Hades: the output whose own filters are for its PCM, which passthrough can leave for another
+   AE::PEQ::Place EqualizerPlace() const;
++  //! Hades: the output with this key ("ALSA:hdmi:CARD=NVidia,DEV=0"), and the one of a setting
++  AE::PEQ::Place PlaceOfOutput(const std::string& key) const;
++  std::string KeyOfOutput(const std::string& device) const;
++  //! Hades: a program without a channel for the subwoofer gets one, for the bass of small speakers
++  void AddSubwoofer(CAEChannelInfo& layout, const AudioSettings& settings);
+   void SayEqualizer();
++  //! Hades: what goes into the chain next (RunChain())
++  enum class ChainInput
++  {
++    NONE, //!< only sounds of the interface, which go round it
++    PROGRAM,
++    START, //!< of the program, which waits for its place: none of it comes out yet
++    HELD, //!< nothing new: it has sound that goes first (AE::SOUND::Chain::Surplus())
++    TAIL //!< silence, until all that the program gave has been heard
++  };
++  bool ChainHolds() const;
++  bool ChainEnded() const;
++  bool ChainTails() const;
++  bool ChainStarves();
++  void RunChain(CSampleBuffer*& out, ChainInput input, int programFrames, bool silent);
++  void UpdateChain(); //!< with what the user changed since the last time
++  size_t ChainFrames() const;
++  double ChainDelay() const;
++  void RestartChain();
++  bool AheadOfTheChain(const CActiveAEStream* stream) const;
++  double SkipChain(double ms); //!< what it left out, in ms
++  //! Hades: a pause of music fades what comes out of the chain, not what goes in: what it holds goes
++  //! on after the resume as if there had been no pause
++  bool StartChainFade(const MsgStreamFade& fade);
++  void PlayChainFade(CActiveAEStream* stream, CSoundPacket& packet);
+   AEAudioFormat GetInputFormat(AEAudioFormat *desiredFmt = NULL);
+   CActiveAEStream* CreateStream(MsgStreamNew *streamMsg);
+   void DiscardStream(CActiveAEStream *stream);
+@@ -618,6 +659,7 @@ protected:
+   {
+     CSampleBuffer* replacement{nullptr};
+     bool silence{false};
++    bool before{false}; //!< Hades: the replacement goes before what the chain has of the stream
+   };
+   SyncResult SyncStream(CActiveAEStream* stream);
+   bool IsTrueHDPassthrough() const;
+@@ -757,9 +799,11 @@ protected:
+ 
+   // buffers
+   std::unique_ptr<CActiveAEBufferPoolResample> m_sinkBuffers;
+-  AE::PEQ::Control m_equalizer; //!< Hades: the filters that the user chose, and off by default
++  AE::SOUND::Chain m_chain; //!< Hades: what the user does to decoded sound: nothing by default
+   std::string m_equalizerTold; //!< whose they were in the log
+-  std::unique_ptr<AE::PEQ::Processor> m_filters; //!< those that play, of the engine thread
++  std::chrono::steady_clock::time_point m_chainFed{}; //!< the last time that the program went in
++  std::optional<size_t> m_chainDry; //!< ChainFrames() where silence goes in after it (ChainStarves())
++  bool m_chainShort{false}; //!< what can come out waits for what comes next (ChainHolds())
+   std::unique_ptr<CActiveAEBufferPoolResample> m_vizBuffers;
+   std::unique_ptr<CActiveAEBufferPool> m_vizBuffersInput;
+   std::unique_ptr<CActiveAEBufferPool>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index a4e23e9ba55cbbca7941ac2b4049735796dc4286..d8e04efe0010398906537ec9528b747bf98a1e61 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -386,6 +386,26 @@ protected:
+   float m_bufferedTime;
+   int m_fadingSamples;
+   bool m_fadeToPause{false};
++  //! Hades: a fade of what comes out of the chain instead of what goes in (CActiveAE::StartChainFade())
++  struct ChainFade
++  {
++    bool on{false};
++    bool pause{false};
++    float volume{1.0f};
++    float base{1.0f};
++    float target{1.0f};
++    int length{0};
++    int left{0};
++    bool Paused() const { return on && pause && left == 0; }
++  } m_chainFade;
++  bool m_unheard{false}; //!< Hades: since its sync started, nothing of it has gone out to be heard
++  //! Hades: its sound goes on as it comes: not while a start or a resume is being placed, nor after
++  //! the end of a fade to a pause
++  bool GoesOn() const
++  {
++    return !m_rawSilenceWait && !m_placingPcm && !m_chainFade.Paused() &&
++           !(m_fadeToPause && m_fadingSamples == 0);
++  }
+   float m_fadingBase;
+   float m_fadingTarget;
+   int m_fadingTime;
