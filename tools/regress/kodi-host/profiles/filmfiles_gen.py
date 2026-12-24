@@ -37,6 +37,9 @@ insert('PICTURE_STORE', extract(kh, 'void FileOpened(', 'void DecideFor(')
        + '\n' + extract(pk, 'static void DecideProfile(', 'std::shared_ptr<const Decision> DecisionOf('))
 output = extract(ws, 'std::mutex g_dvMemoryLock;', '// Hades: the demuxer found HDR10+ metadata')
 output += '\n' + extract(ws, 'void DVBRIDGE::FileOpened(', 'DVBRIDGE::ChoiceSource DVBRIDGE::ChoiceSourceNow(')
+policy = (root / 'cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h').read_text(encoding='utf-8')
+choice = policy[policy.index('enum class OutputChoice\n'):]
+insert('OUTPUT_CHOICE', choice[:choice.index('\n};') + 3])
 insert('OUTPUT_STORE', output.replace('void DVBRIDGE::', 'void '))
 insert('OPEN_STORES', 'const auto directory = CSpecialProtocol::ProfileDirectory();\n'
        '  D::FileOpened(key, directory);\n  P::FileOpened(key, directory, parent);')

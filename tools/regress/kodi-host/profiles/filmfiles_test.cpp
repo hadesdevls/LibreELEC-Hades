@@ -194,6 +194,7 @@ std::optional<int> CurrentOf(const CSettings&, const std::string&)
 
 namespace DVBRIDGE
 {
+// OUTPUT_CHOICE
 std::atomic<int> g_dvOutputChoice = 0;
 int GetOutputChoice() { return g_dvOutputChoice.load(); }
 std::string DVChoiceName(int) { return {}; }
@@ -719,13 +720,24 @@ int main()
   const auto resetWrites = writes;
   Open(other);
   Check(!P::ChooseForFile(cool, menu) && writes == resetWrites, "a reopened file needs a fresh dialog");
-  if (checks != 65)
+  // The clip of a moving photo is SDR while the slideshow plays it, and not when it is opened on its own.
+  constexpr int SDR = static_cast<int>(D::OutputChoice::SDR);
+  D::g_dvOutputChoice = 4;
+  D::KeepOutputChoice();
+  const auto kept = files;
+  Open(other);
+  D::PlayFileAsSdr();
+  Check(D::GetOutputChoice() == SDR && D::g_dvChoiceKept && files == kept,
+        "a photo's clip is SDR without changing what was kept for the file");
+  Open(other);
+  Check(D::GetOutputChoice() == 4, "the same clip opened as a video has its own output again");
+  if (checks != 67)
     return 2;
   TestFolders();
-  if (checks != 120)
+  if (checks != 122)
     return 2;
   TestCompare();
-  if (checks != 137)
+  if (checks != 139)
     return 2;
   std::printf("FILM CHOICES %s (%d failed)\n", failed ? "FAILED" : "PASSED", failed);
   return failed ? 1 : 0;
