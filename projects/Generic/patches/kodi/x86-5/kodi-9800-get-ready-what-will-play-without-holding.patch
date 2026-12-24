@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:02:40 +0000
+Subject: [PATCH] [Hades][Audio] Get ready what will play without holding
+ anybody
+
+The filters of the equalizer, of the room and of the speakers are made
+for the output when somebody chooses them. It was done with the lock of
+that part taken, and the correction of a room can take half a second:
+whoever asked meanwhile how things are waited for it, and one of those
+who ask is the thread that draws the picture.
+
+They are made now with the lock free. The last ones asked for are the
+ones that are heard, in whatever order they end, and none of an output
+that closed or of a user who left. Whoever cannot wait at all takes the
+work with it, to do it on another thread: a correction of the room that
+is chosen from elsewhere than the TV does that, and is heard a moment
+later.
+---
+ xbmc/cores/AudioEngine/Utils/AEPcmControl.h   | 108 ++++++++++----
+ .../Utils/test/TestAEPeqControl.cpp           | 134 ++++++++++++++++++
+ xbmc/settings/HadesPcmMenu.h                  |  26 +++-
+ xbmc/settings/HadesRoom.cpp                   |  10 +-
+ xbmc/settings/HadesRoom.h                     |   1 +
+ 5 files changed, 243 insertions(+), 36 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmControl.h b/xbmc/cores/AudioEngine/Utils/AEPcmControl.h
+index 700b9813d2746b827d1d7c4e52c4d47ae02162b0..c48550dd099390ec4ac878866a453984a9b1a6ab 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPcmControl.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmControl.h
+@@ -83,6 +83,23 @@ public:
+     std::string whose;
+     Choice choice;
+   };
++  // What is left to do until a change is heard. The correction of a room can take half a
++  // second, and whoever draws the picture asks how things are meanwhile: nothing waits for it.
++  struct Work
++  {
++    uint64_t number; // The last one is the one that is heard.
++    Choice choice;
++    Output output;
++    std::unique_ptr<Processor> Make() const
++    {
++      return Kind::Make(choice.on ? choice.filters.get() : nullptr, output);
++    }
++  };
++  // Of whoever cannot wait: with a place for it, a change leaves it there, and is heard after
++  // Offer() on another thread.
++  using Later = std::optional<Work>;
++  void Offer(const Later& work);
++
+   // Nothing, and nothing changes, if that session has ended. Without a name, it is
+   // for whichever plays at that moment. A dialog says whose filters it showed.
+   std::optional<Change> Set(uint64_t session, Choice choice);
+@@ -91,10 +108,11 @@ public:
+   std::optional<Change> Set(uint64_t session,
+                             const std::string& whose,
+                             Choice choice,
+-                            bool further = false);
++                            bool further = false,
++                            Later* later = nullptr);
+   // The last change of what the output with this key plays, or of this output.
+   std::optional<Change> Undo(uint64_t session);
+-  std::optional<Change> Undo(uint64_t session, const std::string& key);
++  std::optional<Change> Undo(uint64_t session, const std::string& key, Later* later = nullptr);
+   // What the user chose another day. There is nothing to undo.
+   bool Restore(uint64_t session, Choice general, Own own = {});
+   // The user has gone. Nothing that was started for this one can be set later.
+@@ -130,10 +148,17 @@ private:
+   // Whose last change Undo() takes back for that output. Nothing: there is none.
+   std::optional<std::string> Newest(const std::string& key) const;
+   Change Keep(const std::string& whose, Choice choice, bool further = false);
+-  void Offer();
++  // Without an output there is nothing to play. Opening one makes its own.
++  std::optional<Work> Wanted()
++  {
++    ++m_work;
++    return m_output ? std::optional(Work{m_work, Played(), *m_output}) : std::nullopt;
++  }
++
+   mutable std::mutex m_lock;
+   uint64_t m_session{1};
+   uint64_t m_turn{0};
++  uint64_t m_work{0}; // The number of the last one. Those before it are for nobody.
+   Kept m_general;
+   std::map<std::string, Kept> m_own;
+   Place m_place;
+@@ -186,13 +211,15 @@ typename Control<Kind>::State Control<Kind>::Get() const
+ }
+ 
+ template<class Kind>
+-void Control<Kind>::Offer()
++void Control<Kind>::Offer(const Later& work)
+ {
+-  // Without an output there is nothing to play. Opening one makes its own.
+-  if (!m_output)
++  if (!work)
+     return;
+-  const Choice played = Played();
+-  m_next = Kind::Make(played.on ? played.filters.get() : nullptr, *m_output);
++  auto made = work->Make();
++  std::lock_guard lock(m_lock);
++  if (work->number != m_work)
++    return;
++  std::swap(m_next, made);
+   m_pending.store(true, std::memory_order_release);
+ }
+ 
+@@ -215,11 +242,13 @@ typename Control<Kind>::Change Control<Kind>::Keep(const std::string& whose,
+ template<class Kind>
+ std::optional<typename Control<Kind>::Change> Control<Kind>::Set(uint64_t session, Choice choice)
+ {
+-  std::lock_guard lock(m_lock);
++  std::unique_lock lock(m_lock);
+   if (session != m_session)
+     return {};
+   auto change = Keep(Owns(m_place.key) ? m_place.key : std::string(), std::move(choice));
+-  Offer();
++  const auto work = Wanted();
++  lock.unlock();
++  Offer(work);
+   return change;
+ }
+ 
+@@ -227,16 +256,21 @@ template<class Kind>
+ std::optional<typename Control<Kind>::Change> Control<Kind>::Set(uint64_t session,
+                                                                  const std::string& whose,
+                                                                  Choice choice,
+-                                                                 bool further)
++                                                                 bool further,
++                                                                 Later* later)
+ {
+-  std::lock_guard lock(m_lock);
++  std::unique_lock lock(m_lock);
+   if (session != m_session)
+     return {};
+   const auto before = Played();
+   auto change = Keep(whose, std::move(choice), further);
+-  // The filters of an output that is not open now, or that this one does not play.
+-  if (Played() != before)
+-    Offer();
++  // Or the filters are of an output that is not open now, or that this one does not play.
++  auto work = Played() != before ? Wanted() : std::nullopt;
++  lock.unlock();
++  if (later)
++    *later = std::move(work);
++  else
++    Offer(work);
+   return change;
+ }
+ 
+@@ -248,42 +282,52 @@ std::optional<typename Control<Kind>::Change> Control<Kind>::Undo(uint64_t sessi
+ 
+ template<class Kind>
+ std::optional<typename Control<Kind>::Change> Control<Kind>::Undo(uint64_t session,
+-                                                                  const std::string& key)
++                                                                  const std::string& key,
++                                                                  Later* later)
+ {
+-  std::lock_guard lock(m_lock);
++  std::unique_lock lock(m_lock);
+   const auto whose = Newest(key);
+   if (session != m_session || !whose)
+     return {};
+   const auto before = Played();
+   Kept& kept = whose->empty() ? m_general : m_own.at(*whose);
+   kept.choice = *std::exchange(kept.previous, std::nullopt);
+-  if (Played() != before)
+-    Offer();
+-  return Change{*whose, kept.choice};
++  const Change change{*whose, kept.choice};
++  auto work = Played() != before ? Wanted() : std::nullopt;
++  lock.unlock();
++  if (later)
++    *later = std::move(work);
++  else
++    Offer(work);
++  return change;
+ }
+ 
+ template<class Kind>
+ bool Control<Kind>::Restore(uint64_t session, Choice general, Own own)
+ {
+-  std::lock_guard lock(m_lock);
++  std::unique_lock lock(m_lock);
+   if (session != m_session)
+     return false;
+   m_general = {std::move(general), {}, 0};
+   m_own.clear();
+   for (auto& [key, choice] : own)
+     m_own[key] = {std::move(choice), {}, 0};
+-  Offer();
++  const auto work = Wanted();
++  lock.unlock();
++  Offer(work);
+   return true;
+ }
+ 
+ template<class Kind>
+ void Control<Kind>::Leave()
+ {
+-  std::lock_guard lock(m_lock);
++  std::unique_lock lock(m_lock);
+   ++m_session;
+   m_general = {};
+   m_own.clear();
+-  Offer();
++  const auto work = Wanted();
++  lock.unlock();
++  Offer(work);
+ }
+ 
+ template<class Kind>
+@@ -291,7 +335,7 @@ void Control<Kind>::Open(std::optional<Output> output,
+                          std::unique_ptr<Processor>& active,
+                          std::optional<Place> place)
+ {
+-  std::lock_guard lock(m_lock);
++  std::unique_lock lock(m_lock);
+   const auto before = Played();
+   if (place)
+     m_place = std::move(*place);
+@@ -300,19 +344,23 @@ void Control<Kind>::Open(std::optional<Output> output,
+   m_output = std::move(output);
+   m_next.reset();
+   m_pending.store(false, std::memory_order_release);
++  const auto work = Wanted();
++  lock.unlock();
++  // (what somebody chooses from here on waits for the next block, as always)
+   active.reset();
+-  if (const Choice played = Played(); m_output && played.on && played.filters)
+-    active = Kind::Make(played.filters.get(), *m_output);
++  if (work && work->choice.on && work->choice.filters)
++    active = work->Make();
+ }
+ 
+ template<class Kind>
+ void Control<Kind>::Move(Place place)
+ {
+-  std::lock_guard lock(m_lock);
++  std::unique_lock lock(m_lock);
+   const auto before = Played();
+   m_place = std::move(place);
+-  if (Played() != before)
+-    Offer();
++  const auto work = Played() != before ? Wanted() : std::nullopt;
++  lock.unlock();
++  Offer(work);
+ }
+ 
+ template<class Kind>
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+index 5c71512999aadfe3d487a42b8c5f6a3587f0940f..4e4b8307e5ee9f265a6a41195f60d3812aa579b9 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+@@ -9,8 +9,12 @@
+ #include "cores/AudioEngine/Utils/AEPeqControl.h"
+ #include "cores/AudioEngine/Utils/AEPeqOutput.h"
+ 
++#include <chrono>
+ #include <cmath>
++#include <future>
++#include <semaphore>
+ #include <string>
++#include <thread>
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -336,6 +340,136 @@ TEST_F(TestAEPeqControl, TheOutputsOfOneUserAreNotOfTheNext)
+   EXPECT_EQ(Lowered(-6), Play());
+ }
+ 
++// Something that takes long to get ready, as the correction of a room does.
++struct Slow
++{
++  struct Content
++  {
++    int value;
++    std::binary_semaphore* started{nullptr};
++    std::binary_semaphore* go{nullptr};
++  };
++  struct Processor
++  {
++    int value;
++    bool Fading() const { return false; }
++    std::unique_ptr<Processor> Follow(std::unique_ptr<Processor> previous, bool)
++    {
++      return previous;
++    }
++  };
++  static std::unique_ptr<Processor> Make(const Content* content, const Output&)
++  {
++    if (content && content->go)
++    {
++      content->started->release();
++      // (never for good: what is wrong fails, and does not hang)
++      EXPECT_TRUE(content->go->try_acquire_for(std::chrono::seconds(10)));
++    }
++    return std::make_unique<Processor>(content ? content->value : 0);
++  }
++};
++
++struct TestAEPcmControlSlow : testing::Test
++{
++  using Control = AE::SOUND::Control<Slow>;
++  static Control::Choice Quick(int value)
++  {
++    return {std::make_shared<const Slow::Content>(value), true};
++  }
++  Control::Choice Long(int value)
++  {
++    return {std::make_shared<const Slow::Content>(value, &started, &go), true};
++  }
++  int Play()
++  {
++    if (control.Pending())
++      control.Exchange(active, false);
++    return active ? active->value : 0;
++  }
++  // Nobody waits for `go` here: true if it comes back by itself.
++  bool Answers()
++  {
++    auto asked = std::async(std::launch::async, [this] { return control.Get().choice.on; });
++    const bool ready = asked.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
++    go.release();
++    return ready && asked.get();
++  }
++
++  void Starts() { EXPECT_TRUE(started.try_acquire_for(std::chrono::seconds(10))); }
++
++  std::binary_semaphore started{0}, go{0};
++  Control control;
++  std::unique_ptr<Slow::Processor> active;
++};
++
++TEST_F(TestAEPcmControlSlow, NobodyWaitsForItToBeReady)
++{
++  control.Open(STEREO, active);
++  std::thread chosen([&] { EXPECT_TRUE(control.Set(1, "", Long(7))); });
++  Starts();
++  EXPECT_FALSE(control.Pending());
++  EXPECT_TRUE(Answers());
++  chosen.join();
++  EXPECT_EQ(7, Play());
++
++  // The same for an output that opens with it.
++  std::thread opened([&] { control.Open(Output{96000, STEREO.speakers}, active); });
++  Starts();
++  EXPECT_TRUE(Answers());
++  opened.join();
++  EXPECT_FALSE(control.Pending());
++  EXPECT_EQ(7, Play());
++}
++
++TEST_F(TestAEPcmControlSlow, AnOldOneThatEndsLateIsNotHeard)
++{
++  control.Open(STEREO, active);
++  std::thread old([&] { EXPECT_TRUE(control.Set(1, "", Long(7))); });
++  Starts();
++  // The user goes on meanwhile.
++  EXPECT_TRUE(control.Set(1, "", Quick(8)));
++  EXPECT_EQ(8, Play());
++  go.release();
++  old.join();
++  EXPECT_FALSE(control.Pending());
++  EXPECT_EQ(8, Play());
++
++  // Or the output closes, and another user comes.
++  std::thread gone([&] { EXPECT_TRUE(control.Set(1, "", Long(9))); });
++  Starts();
++  control.Open({}, active);
++  control.Leave();
++  control.Open(STEREO, active);
++  go.release();
++  gone.join();
++  EXPECT_FALSE(control.Pending());
++  EXPECT_EQ(0, Play());
++}
++
++TEST_F(TestAEPcmControlSlow, WhoeverCannotWaitLeavesItForLater)
++{
++  control.Open(STEREO, active);
++  Control::Later later;
++  ASSERT_TRUE(control.Set(1, "", Quick(7), false, &later));
++  EXPECT_EQ(7, control.Get().choice.filters->value);
++  EXPECT_FALSE(control.Pending());
++  ASSERT_TRUE(later);
++  control.Offer(later);
++  EXPECT_EQ(7, Play());
++
++  Control::Later back;
++  ASSERT_TRUE(control.Set(1, "", Quick(8), false, &later));
++  ASSERT_TRUE(control.Undo(1, "", &back));
++  control.Offer(back);
++  control.Offer(later); // In whichever order they end.
++  EXPECT_EQ(7, Play());
++  // Of an output that is closed there is nothing to do.
++  control.Open({}, active);
++  ASSERT_TRUE(control.Set(1, "", Quick(9), false, &later));
++  EXPECT_FALSE(later);
++}
++
+ TEST(TestAEPeqOutput, KnowsAnOutputAgain)
+ {
+   using KODI::UTILS::DisplayIdentity;
+diff --git a/xbmc/settings/HadesPcmMenu.h b/xbmc/settings/HadesPcmMenu.h
+index 9749aada296a7d347a8ee0dcc703f4e871b0f9cc..920852cf915a611481a56df87992781eb2a24849 100644
+--- a/xbmc/settings/HadesPcmMenu.h
++++ b/xbmc/settings/HadesPcmMenu.h
+@@ -158,7 +158,10 @@ template<class Kind>
+ // one by now, nothing changes, and false.
+ template<class Kind>
+ [[nodiscard]] std::optional<typename Control<Kind>::Change> SetHere(
+-    const std::string& name, typename Control<Kind>::Choice choice, bool further = false)
++    const std::string& name,
++    typename Control<Kind>::Choice choice,
++    bool further = false,
++    typename Control<Kind>::Later* later = nullptr)
+ {
+   auto* control = Of<Kind>(UserNow());
+   if (!control)
+@@ -166,16 +169,31 @@ template<class Kind>
+   const auto state = control->Get();
+   if (state.place.key.empty() || state.place.name != name)
+     return {};
+-  return control->Set(state.session, state.place.key, std::move(choice), further);
++  return control->Set(state.session, state.place.key, std::move(choice), further, later);
+ }
+ template<class Kind>
+-[[nodiscard]] std::optional<typename Control<Kind>::Change> UndoHere(const std::string& name)
++[[nodiscard]] std::optional<typename Control<Kind>::Change> UndoHere(
++    const std::string& name, typename Control<Kind>::Later* later = nullptr)
+ {
+   auto* control = Of<Kind>(UserNow());
+   if (!control)
+     return {};
+   const auto state = control->Get();
+-  return state.place.name == name ? control->Undo(state.session, state.place.key) : std::nullopt;
++  return state.place.name == name ? control->Undo(state.session, state.place.key, later)
++                                  : std::nullopt;
++}
++// What takes long to get ready, on another thread.
++template<class Kind>
++void OfferSoon(typename Control<Kind>::Later later)
++{
++  if (later)
++    CServiceBroker::GetJobManager()->Submit(
++        [session = UserNow(), later = std::move(later)]
++        {
++          if (auto* control = Of<Kind>(session))
++            control->Offer(later);
++        },
++        CJob::PRIORITY_NORMAL);
+ }
+ 
+ // Each one stays open until the user goes back.
+diff --git a/xbmc/settings/HadesRoom.cpp b/xbmc/settings/HadesRoom.cpp
+index d7906899ca770d5ef2a239efa00a5dd33259d9fc..c2676b5feab3f68b99144ba12008f146b850a80e 100644
+--- a/xbmc/settings/HadesRoom.cpp
++++ b/xbmc/settings/HadesRoom.cpp
+@@ -251,12 +251,18 @@ std::optional<Control::State> StateNow()
+ 
+ bool Choose(const std::string& name, Choice choice)
+ {
+-  return SaveSoon<Correction>(SetHere<Correction>(name, std::move(choice)));
++  Control::Later later;
++  const auto change = SetHere<Correction>(name, std::move(choice), false, &later);
++  OfferSoon<Correction>(std::move(later));
++  return SaveSoon<Correction>(change);
+ }
+ 
+ bool Undo(const std::string& name)
+ {
+-  return SaveSoon<Correction>(UndoHere<Correction>(name));
++  Control::Later later;
++  const auto change = UndoHere<Correction>(name, &later);
++  OfferSoon<Correction>(std::move(later));
++  return SaveSoon<Correction>(change);
+ }
+ } // namespace AE::ROOM
+ 
+diff --git a/xbmc/settings/HadesRoom.h b/xbmc/settings/HadesRoom.h
+index ca689a5f46cc262ae5eeb7a28c0cecf635d81059..72dc42ee797f3d8facdd2be2416bb6f62311c641 100644
+--- a/xbmc/settings/HadesRoom.h
++++ b/xbmc/settings/HadesRoom.h
+@@ -18,6 +18,7 @@ namespace AE::ROOM
+ /*!
+  * As those of HadesEqualizer.h, without the menu. A correction is always of one output, the one with this name: false,
+  * and nothing changes, if the sound goes to another one by now. LoadRoom() reads one; a choice without one takes it away.
++ * It is heard a moment later, when it is ready.
+  */
+ std::optional<Control::State> StateNow();
+ bool Choose(const std::string& name, Choice choice);
