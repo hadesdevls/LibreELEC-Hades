@@ -55,7 +55,7 @@ hdr = read(D + 'LinuxRendererGLES.h')
 render = body(cpp, 'bool CLinuxRendererGLES::Render(unsigned int flags, int index)')
 key = body(cpp, 'bool CLinuxRendererGLES::RepeatKeyOf(int index, KODI::REPEAT::RepeatKey& key)')
 
-check('header-built', re.search(r'list\(APPEND HEADERS LinuxRendererGLES\.h\s[^()]*\s'
+check('header-built', re.search(r'list\(APPEND HEADERS (?=[^()]*\bLinuxRendererGLES\.h\s)[^()]*\b'
                                 r'RepeatedPictureGLES\.h\s', read(D + 'CMakeLists.txt')) is not None,
       'RepeatedPictureGLES.h is not among the headers of the GLES renderer')
 check('members', '#include "RepeatedPictureGLES.h"' in hdr and 'uint64_t repeatSerial{0};' in hdr and
