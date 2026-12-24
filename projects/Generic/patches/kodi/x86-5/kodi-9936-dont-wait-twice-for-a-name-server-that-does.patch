@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:35:16 +0000
+Subject: [PATCH] [posix][smb] Don't wait twice for a name server that does not
+ answer
+
+While the name server does not answer, because the router is off or the
+line is down, every look for the address of a server waits some 10 s.
+Opening a film asked for it before each step, and libsmbclient, which
+gets the name when there is no address, asked again on its own.
+
+A name that waited in vain for 3 s or more is now left as it is for a
+minute, unless its address becomes known meanwhile. Nothing is lost by
+it: libsmbclient looks for the name in its own ways, NetBIOS first. A
+name that the network answers that it does not know is asked for each
+time, as before, so a server that has just been turned on is found.
+---
+ xbmc/platform/posix/filesystem/CMakeLists.txt |  3 +-
+ xbmc/platform/posix/filesystem/SMBFile.cpp    | 18 ++++-
+ .../posix/filesystem/UnansweredNames.h        | 66 +++++++++++++++++++
+ 3 files changed, 85 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/platform/posix/filesystem/UnansweredNames.h
+
+diff --git a/xbmc/platform/posix/filesystem/CMakeLists.txt b/xbmc/platform/posix/filesystem/CMakeLists.txt
+index 8d1a5b2f8d1e3edca652b2668528597116f203a4..0dc4646284e9038d88202a903d1b1b11d364c6d2 100644
+--- a/xbmc/platform/posix/filesystem/CMakeLists.txt
++++ b/xbmc/platform/posix/filesystem/CMakeLists.txt
+@@ -19,7 +19,8 @@ if(TARGET ${APP_NAME_LC}::SmbClient)
+                       SMBWSDiscovery.h
+                       SMBWSDiscoveryListener.h
+                       SMBWSDiscoveryUtils.h
+-                      SMBZeroconfServers.h)
++                      SMBZeroconfServers.h
++                      UnansweredNames.h)
+ endif()
+ 
+ core_add_library(platform_posix_filesystem)
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.cpp b/xbmc/platform/posix/filesystem/SMBFile.cpp
+index 08168ba4f1e6bf7df3d4d28fa21a69ce89fff53e..b5e9102e2323a8211596898a80dcfbf3bcfd7668 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/SMBFile.cpp
+@@ -15,6 +15,7 @@
+ #include "PasswordManager.h"
+ #include "SMBDirectory.h"
+ #include "ServiceBroker.h"
++#include "UnansweredNames.h"
+ #include "Util.h"
+ #include "commons/Exception.h"
+ #include "filesystem/SpecialProtocol.h"
+@@ -1657,12 +1658,27 @@ bool CSMB::IsBusy()
+ 
+ CURL CSMB::GetResolvedUrl(const CURL& url)
+ {
++  static CUnansweredNames unanswered; // (Hades)
++
+   CURL tmpUrl(url);
++  const std::string name = tmpUrl.GetHostName();
+   std::string resolvedHostName;
+ 
+   // a name is left as it is where no name cache is registered, as in kodi-test
+   const std::shared_ptr<CDNSNameCache> names = CServiceBroker::GetDNSNameCache();
+-  if (names && names->Lookup(tmpUrl.GetHostName(), resolvedHostName))
++  if (!names)
++    return tmpUrl;
++
++  bool found = false;
++  const auto from = CUnansweredNames::Clock::now();
++  if (unanswered.Has(name, from))
++    found = names->GetCached(name, resolvedHostName);
++  else
++  {
++    found = names->Lookup(name, resolvedHostName);
++    unanswered.Ended(name, found, from, CUnansweredNames::Clock::now());
++  }
++  if (found)
+     tmpUrl.SetHostName(resolvedHostName);
+ 
+   return tmpUrl;
+diff --git a/xbmc/platform/posix/filesystem/UnansweredNames.h b/xbmc/platform/posix/filesystem/UnansweredNames.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a17431ec6f9da2f765ef19c5fa9ce4e4f2a2164f
+--- /dev/null
++++ b/xbmc/platform/posix/filesystem/UnansweredNames.h
+@@ -0,0 +1,66 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <chrono>
++#include <map>
++#include <mutex>
++#include <string>
++
++namespace XFILE
++{
++
++/*!
++ * \brief Hades: The names of servers that the network left without an answer
++ *
++ * While the name server does not answer (the router is off, or the line is down), each look for the
++ * address of a name waits some 10 s, and a film that opens asks for its server's several times. A
++ * name that waited in vain is not asked for again for a minute. libsmbclient then gets the name as
++ * it is, and looks for it in its own ways, as it does with any name that has no address.
++ *
++ * A name that the network says it does not know is not kept: that answer comes at once, and may be
++ * another one as soon as the server is on.
++ */
++class CUnansweredNames
++{
++public:
++  using Clock = std::chrono::steady_clock;
++
++  //! \return true while the name is not to be asked for again
++  bool Has(const std::string& name, Clock::time_point now)
++  {
++    std::lock_guard lock(m_section);
++    const auto it = m_until.find(name);
++    if (it == m_until.end())
++      return false;
++    if (now < it->second)
++      return true;
++    m_until.erase(it);
++    return false;
++  }
++
++  //! A look for the name has ended
++  void Ended(const std::string& name, bool found, Clock::time_point from, Clock::time_point to)
++  {
++    std::lock_guard lock(m_section);
++    if (!found && to - from >= WAITED)
++      m_until[name] = to + LEFT;
++    else
++      m_until.erase(name);
++  }
++
++private:
++  static constexpr std::chrono::seconds WAITED{3}; //!< (glibc's first wait is of 5 s)
++  static constexpr std::chrono::seconds LEFT{60};
++
++  std::mutex m_section;
++  std::map<std::string, Clock::time_point> m_until;
++};
++
++} // namespace XFILE
