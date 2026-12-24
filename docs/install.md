@@ -4,13 +4,14 @@ How to write LibreELEC Hades to a drive and start it, from Windows or from Linux
 
 ## What to download
 
-From the [releases](https://github.com/hadesdevls/LibreELEC-Hades/releases/latest):
+**The image is all you need:** `LibreELEC-Hades-<version>-Generic.x86_64.img.gz`, from the [releases](https://github.com/hadesdevls/LibreELEC-Hades/releases/latest). Any program that writes disk images can put it on a USB drive.
 
-- the image, `LibreELEC-Hades-<version>-Generic.x86_64.img.gz`;
-- `SHA256SUMS` and `SHA256SUMS.sig`, the signed list of the files of the release: keep them in the same folder as the image, and the installer checks that the image is the one that I published ([how](updates.md#the-list-of-a-release-sha256sumssig));
-- an installer: `LibreELEC-Hades-Installer.exe` for Windows, which comes with its own README, or `LibreELEC-Hades-Installer.py` for Linux.
+The rest is for whoever wants the image checked, or an easier way:
 
-Any other program that writes disk images works too, without the check of the signed list. A USB drive of 8 GB or more is enough; a USB SSD runs more smoothly than a stick.
+- **An installer:** `LibreELEC-Hades-Installer.exe` for Windows, which comes with its own README, or `LibreELEC-Hades-Installer.py` for Linux. It offers only the drives that it may write and reads back what it wrote.
+- **`SHA256SUMS` and `SHA256SUMS.sig`,** the signed list of the files of the release. Keep them in the same folder as the image, and the installer checks that the image is the one that I published ([how](updates.md#the-list-of-a-release-sha256sumssig)). *Download...* in the installer brings the three files by itself.
+
+A USB drive of 8 GB or more is enough; a USB SSD runs more smoothly than a stick.
 
 ## With Windows
 
@@ -69,7 +70,7 @@ A drive made so starts with Secure Boot turned off. For Secure Boot, use the ins
 
 ## A space for films
 
-*Since 3.0, optional, not tried on hardware yet.* In *More options > Space for films* of both installers, or with `--films` in a terminal, part of the USB drive or the memory card is for LibreELEC Hades and the rest is one more drive, named *Films*, that you fill from your computer. Without it the whole drive is for LibreELEC Hades, and what the installers write is what they have always written.
+*Since 3.0, optional.* In *More options > Space for films* of both installers, or with `--films` in a terminal, part of the USB drive or the memory card is for LibreELEC Hades and the rest is one more drive, named *Films*, that you fill from your computer. Without it the whole drive is for LibreELEC Hades, and what the installers write is what they have always written.
 
 - **Where you see it:** Windows, macOS and Linux open it as any other drive (it is exFAT, so a film of more than 4 GB fits). In LibreELEC Hades it is among the drives when you add a folder with your videos, and it can be written there too.
 - **The sizes:** it takes a drive of 16 GB or more. The installers offer a quarter of the drive for LibreELEC Hades, from 16 to 64 GB, and you choose. The library, the thumbnails and the add-ons are in the part of LibreELEC Hades.
@@ -122,14 +123,26 @@ If your screen cannot show drawings, the same questions come in windows of text.
 
 - **Back to Windows:** shut LibreELEC Hades down and start the PC normally, or choose *Restart into Windows* in the power menu.
 - **Into another system** (since 3.0), such as SteamOS or another Linux installed on the same PC: the power menu has *Restart into SteamOS*, with the name that your PC's firmware gives it, or *Restart into another system* with a list where there are several. It starts that system once, and the start after that goes by the PC's boot order again. The first time for each system, the PC restarts and asks on its screen for a press of its power button, or for a code typed with the arrows of a keyboard or remote. From then on it goes there directly, as it does from the start where the seal is off. The entry is there only if the other system has a boot entry of its own in the firmware, as installed systems have. *System > Seal* in the LibreELEC settings takes the permission away.
-- **A menu at every start** (since 3.0, off by default): *System > Boot menu > Choose the system at startup* in the LibreELEC settings shows LibreELEC Hades and the other systems of the PC each time the PC starts LibreELEC Hades. You choose which one starts when nobody does, and if that one cannot start, LibreELEC Hades does. To see the menu every time, LibreELEC Hades has to be first in the BIOS: the setting says how to put it there, and LibreELEC Hades never does it for you. Not tried on hardware.
+- **A menu at every start** (since 3.0, off by default): *System > Boot menu > Choose the system at startup* in the LibreELEC settings shows LibreELEC Hades and the other systems of the PC each time the PC starts LibreELEC Hades. You choose which one starts when nobody does, and if that one cannot start, LibreELEC Hades does. To see the menu every time, LibreELEC Hades has to be first in the BIOS: the setting says how to put it there, and LibreELEC Hades never does it for you.
 - **Into LibreELEC Hades from Windows:** *Restart into LibreELEC Hades* in the installer (and a shortcut on the desktop, if you want one) starts it once, without the boot menu key. *Restart LibreELEC Hades* in the power menu comes back to it even where Windows comes first. When a restart meant for LibreELEC Hades came back to Windows, the installer says so the next time it is opened, with the key of the boot menu.
 - **Started from USB, LibreELEC Hades changes nothing in Windows.** Of the PC's boot settings it only sets which entry starts next, once. It never adds, removes or reorders the PC's boot entries.
 - **On an internal disk instead of a USB drive:** the installer for Windows explains the two ways, making room without erasing anything, or using a whole secondary disk, never the one Windows starts from.
+- **From the GRUB of another Linux:** let that GRUB hand over to the loader of LibreELEC Hades, with the entry below, instead of starting its kernel with a line of your own. The seal knows the lines of its own boot menu, and asks at the PC, at every start, about any other.
+
+```
+menuentry "LibreELEC Hades" {
+  insmod part_gpt
+  insmod fat
+  search --no-floppy --fs-uuid --set=root XXXX-XXXX
+  chainloader /EFI/BOOT/bootx64.efi
+}
+```
+
+`XXXX-XXXX` is the UUID of the first partition of the drive, the one named `LIBREELEC` in `lsblk -o NAME,LABEL,UUID`. In most distributions the entry goes at the end of `/etc/grub.d/40_custom`, and `update-grub` or `grub2-mkconfig` adds it to the menu.
 
 ## Beside another Linux on one disk
 
-Since 3.0 the entry *Install on a disk* of the boot menu can put LibreELEC Hades in the free space of a disk that already has another Linux, and take it away again. Not tried on hardware yet: make a copy of what you do not want to lose first. A USB drive does the same without touching that disk, and stays the easiest way to have both.
+Since 3.0 the entry *Install on a disk* of the boot menu can put LibreELEC Hades in the free space of a disk that already has another Linux, and take it away again. Make a copy of what you do not want to lose first. A USB drive does the same without touching that disk, and stays the easiest way to have both.
 
 1. **Make room.** The installer uses only space that belongs to no partition, 9.7 GB or more (32 GB is a good size), and never makes that space itself. [How to make room](#how-to-make-room-on-a-disk) is below, and also in the installer.
 2. **Start the PC from the USB drive** of LibreELEC Hades, choose *Install on a disk*, then *Install beside another system*. It lists the disks, and says of each one that it leaves alone why it does.
@@ -197,7 +210,7 @@ Good to know before you choose it:
 
 ## Move to another disk
 
-*Since 3.0, not tried on hardware yet.* *Tools > Move to another disk* of both installers, or `move` in a terminal, takes LibreELEC Hades with everything it has to another disk: from a USB stick to an SSD, to a larger drive, or to a disk inside the PC that no other system uses, and back.
+*Since 3.0.* *Tools > Move to another disk* of both installers, or `move` in a terminal, takes LibreELEC Hades with everything it has to another disk: from a USB stick to an SSD, to a larger drive, or to a disk inside the PC that no other system uses, and back.
 
 1. Turn LibreELEC Hades off from its menu, so that everything is saved, and connect both drives.
 2. Choose the disk that it goes to. It is erased, after the same questions as for an installation. The installer says how much it needs, and why it leaves a disk alone.
@@ -215,7 +228,7 @@ Good to know before you choose it:
 
 ## Before you give a drive away
 
-*Since 3.0, not tried on hardware yet.* Removing LibreELEC Hades, or a quick format, leaves the bytes of a drive where they were, and a recovery program could find your accounts and the Secure Boot key. If you are giving the drive away or selling it, turn on *Overwrite everything it held too* in the question of *Remove LibreELEC Hades*, in *Tools* of both installers. In a terminal it asks, or takes `--overwrite`.
+*Since 3.0.* Removing LibreELEC Hades, or a quick format, leaves the bytes of a drive where they were, and a recovery program could find your accounts and the Secure Boot key. If you are giving the drive away or selling it, turn on *Overwrite everything it held too* in the question of *Remove LibreELEC Hades*, in *Tools* of both installers. In a terminal it asks, or takes `--overwrite`.
 
 - **What is overwritten:** everything in the two partitions of LibreELEC Hades, also what had been deleted there. On a drive that has LibreELEC Hades alone, the whole drive (its two ends, with the partition tables, are filled with zeros). Another partition, or a space for films, is not touched.
 - **How:** once, with random data, and part of it is read back. If the drive does not take it, the installer says so.

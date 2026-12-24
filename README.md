@@ -42,6 +42,7 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 - **For every kind of TV input:** Low-Latency Dolby Vision for an input in game mode, the older signaling that some TVs of 2016 ask for, and Dolby Vision for the menus, so the TV does not switch its picture mode when a film starts or ends.
 - **Where Dolby Vision cannot go out natively,** it plays as HDR10 rebuilt from the Dolby Vision data, or as SDR, and the player information says why in one sentence.
 - **HDR10, HDR10+ and HLG as Dolby Vision,** if you choose, for a TV without HDR10+ or whose Dolby Vision picture you prefer.
+- **Native Dolby Vision in the shape of your screen,** if you choose: a film made smaller for a scope screen or a painted frame, with the metadata of every picture.
 - **The light of a whole film** drawn as a graph, and **picture profiles** that give some films settings of their own.
 
 ### HDR and the picture
@@ -50,12 +51,15 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 - **For projectors and displays that map HDR poorly,** LibreELEC Hades maps HDR10, HDR10+ and Dolby Vision to the peak, the colors and the black of your display, Dolby Vision with the studio's trims and HDR10, if you choose, scene by scene (dynamic tone mapping). A display without HDR gets HDR mapped to SDR with the reference method of ITU-R BT.2390.
 - **Upscalers** for videos smaller than the screen: RAVU, FSRCNNX and AiUpscale, and ArtCNN and ACNet for animation.
 - **Sharper color edges and smooth gradients** in what Kodi draws: the color of the video is put where the video places it, and fades show no steps.
-- **Calibration:** a 3D LUT for each display (from Calman, ColourSpace, DisplayCAL or madVR), test patterns in SDR, HDR10 and Dolby Vision that play the way your films do, and a video analyzer with a histogram, waveforms and the colors on the CIE chart.
+- **The picture by hand:** white, greys, tone, gamma, saturation and color, adjusted with the film in front of you, kept for each display and each kind of video, and compared with the original while you hold a button.
+- **Calibration:** a guide that measures the display with a USB color meter and makes the correction, on the TV or on your phone; a 3D LUT for each display (from Calman, ColourSpace, DisplayCAL or madVR); and test patterns in SDR, HDR10 and Dolby Vision that play the way your films do.
+- **A video analyzer:** the light of the film and what the screen can show of it, waveforms, and the colors on the CIE chart, opened from the player information.
+- **The film fitted to a screen of its own shape,** a film whose black is grey put right, and burnt-in subtitles that do not change the light of a scene.
 - **The frame of a film saved alone,** without menus or subtitles, and **HDR photos** shown in HDR.
 
 ### Motion and timing
 
-- **The refresh rate of each video:** progressive video at its exact rate (25 fps at 25 Hz, 29.97 fps at 29.97 Hz), and Dolby Vision never changes it. On a display with variable refresh rate (VRR), an SDR or HDR10 video can play at its own rate without a change of mode.
+- **The refresh rate of each video:** progressive video at its exact rate (25 fps at 25 Hz, 29.97 fps at 29.97 Hz), and Dolby Vision never changes it. Films at 48 frames a second can play at 48 Hz on displays that take it and do not say so. On a display with variable refresh rate (VRR), an SDR or HDR10 video can play at its own rate without a change of mode.
 - **Picture in step with its sound:** each frame is measured as it reaches the screen and shown with its sound.
 - **Filmmaker Mode by itself:** the TV is told that a film is a film, so a TV with an automatic Filmmaker Mode switches to it.
 - **DVDs and films stored as interlaced video** play at the rate of the film, each picture once.
@@ -72,6 +76,7 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 ### 3D
 
 - **Blu-ray 3D (MVC) and MV-HEVC,** the spatial videos of an iPhone or a Vision Pro and Dolby Vision 3D films (profile 20) included, in frame packing, side by side or top and bottom, on 3D TVs and projectors, passive 3D TVs and AR glasses, with subtitles and menus placed in front of the picture.
+- **The 3D picture as you like it:** nearer or farther, brighter, or with the eyes swapped, and a picture profile for 3D films alone.
 
 ### Subtitles, discs and streams
 
@@ -88,13 +93,15 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 
 ### A home cinema
 
-- **A projector on your network** (JVC, Sony or Epson): its lens memory follows the shape of the picture, its picture mode follows the kind of signal, and the player controls stay inside the picture of a scope film.
+- **A projector on your network** (JVC, Sony or Epson): its lens memory follows the shape of the picture, its picture mode follows the kind of signal, and the player controls stay inside the picture of a scope film. Its own controls (light, laser, aperture, gamma, lens) are on the TV beside the film, it can turn on and off with the PC, and it can say when its lamp or laser is due.
 
 ### Safe on a PC that also runs Windows
 
 - **Safe defaults:** the internal disks hidden when it runs from USB, file sharing off until you turn it on and then with a password, SSH that takes only keys while root has its default password, and updates only from LibreELEC Hades, signed. Each one can be turned back on.
 - **Sealed while it runs:** until a restart, nothing on the system, root and add-ons included, can change how the computer starts, the system disk or the firmware of its devices.
-- **Installers for Windows and for Linux** that list only the drives they may write, ask you to type a confirmation, and read back what they wrote. Secure Boot if you want it.
+- **You choose how much protection:** the system file is checked as it is read, one setting turns all of the protection on or off, each part can be chosen by itself, and your own changes and builds are welcome.
+- **Installers for Windows and for Linux** that list only the drives they may write, ask you to type a confirmation, and read back what they wrote. They can leave the language and the Wi-Fi ready, copy your settings, and move everything to a larger disk. Secure Boot if you want it.
+- **Beside your other systems:** a menu that asks which one to start, if you want it, restarts into each from the power menu, and room on the same disk as another Linux.
 - **Windows keeps its clock:** LibreELEC Hades never writes the clock of the PC.
 - **Kodi starts on the TV,** on a PC with several graphics chips or a laptop, and the picture can move from the power menu to another display on the same graphics card.
 
@@ -103,6 +110,7 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 - **Your display** asks at the first start only what your display cannot say of itself.
 - **The player information** (press O) says in one sentence whether the video plays as intended and, if not, why and what to do.
 - **Check this setup** plays test pictures and sounds, asks what you saw or heard, and switches on the sound formats that you heard.
+- **If the TV shows nothing,** a phone with a key that the installer makes says what is happening and asks for a picture that any TV shows.
 - **One button makes a diagnostic report,** filtered of what is private, and *Share my results* makes one line to paste in the forum.
 - **For skins and add-ons:** what a video is and what goes out to the display is published for skins, and the Dolby Vision and HDR data of the picture for add-ons.
 
@@ -121,9 +129,9 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 
 ## Installing and starting
 
-Download from the [releases](https://github.com/hadesdevls/LibreELEC-Hades/releases/latest) the image (`LibreELEC-Hades-...img.gz`) with `SHA256SUMS` and `SHA256SUMS.sig`, and an installer: with them the installer checks that the image is the one I published.
+All you need is the image (`LibreELEC-Hades-...img.gz`), from the [releases](https://github.com/hadesdevls/LibreELEC-Hades/releases/latest). Any program that writes disk images can put it on a USB drive. The installers make it easier, and with `SHA256SUMS` and `SHA256SUMS.sig` beside the image they also check that it is the one that I published.
 
-1. **Write the image to a USB drive.** On Windows, run `LibreELEC-Hades-Installer.exe`; on Linux, `python3 LibreELEC-Hades-Installer.py`. Both open a window; on Linux without one, a menu in the terminal. Each lists only the drives that it may write, asks you to type a confirmation before it touches anything, and reads back what it wrote. The drive is erased.
+1. **Write the image to a USB drive.** With the installer: on Windows, run `LibreELEC-Hades-Installer.exe`; on Linux, `python3 LibreELEC-Hades-Installer.py`. Both open a window; on Linux without one, a menu in the terminal. Each lists only the drives that it may write, asks you to type a confirmation before it touches anything, and reads back what it wrote. The drive is erased.
 2. **Start the PC from the drive.** Restart the PC, open its boot menu (F8, F11, F12 or Esc on most PCs) and choose the USB drive.
 3. **Choose "Start LibreELEC Hades"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
 4. **Answer the first-run wizard:** the language, the network and the services, and *Your display*, which says what LibreELEC Hades found and asks only whether it is a projector and whether you want HDR videos as HDR or SDR.
@@ -144,7 +152,7 @@ LibreELEC Hades tells you when a new version is out ("New version: Settings > Li
 
 ## Safety and defaults
 
-LibreELEC is made for a box that does nothing else; a PC that also holds your other disks and your Windows needs more care. LibreELEC Hades removes nothing of LibreELEC, but it starts with safe values for what is unsafe by default, and each one can be turned back on: the internal disks are hidden when it runs from USB, file sharing is off until you turn it on and then has a password (without one, only the media shares open), SSH takes only keys while root has the default password, and updates come only from LibreELEC Hades, signed. Since 2.0 the system is sealed while it runs: until a restart, nothing on it can change how the computer starts, the system disk or the firmware of its devices, and what lowers the protection waits at the next start for a person at the computer. Since 3.0 the system file is also checked as it is read, and you can still change it or use a build of your own. [Security and defaults](docs/security-and-defaults.md) lists each default with its reason; [SECURITY.md](SECURITY.md) says how to report a security problem.
+LibreELEC is made for a box that does nothing else; a PC that also holds your other disks and your Windows needs more care. LibreELEC Hades removes nothing of LibreELEC, but it starts with safe values for what is unsafe by default, and each one can be turned back on: the internal disks are hidden when it runs from USB, file sharing is off until you turn it on and then has a password (without one, only the media shares open), SSH takes only keys while root has the default password, and updates come only from LibreELEC Hades, signed. Since 2.0 the system is sealed while it runs: until a restart, nothing on it can change how the computer starts, the system disk or the firmware of its devices, and what lowers the protection waits at the next start for a person at the computer. Since 3.0 the system file is also checked as it is read, you can still change it or use a build of your own, and one setting turns all of the protection on or off. [Security and defaults](docs/security-and-defaults.md) lists each default with its reason; [SECURITY.md](SECURITY.md) says how to report a security problem.
 
 ## Known limits
 
@@ -179,7 +187,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 - [Building from source](docs/building.md).
 - [Changelog](CHANGELOG.md), [Credits](CREDITS.md), [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
-Hades 3.0 uses LibreELEC `master` through 6175c11 (13.0 in development), Kodi 22 (`Piers` through c045261a53b2) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, Mesa 26.3.2, libplacebo through aaafef9d3f42 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
+Hades 3.0 uses LibreELEC `master` through d6cd2fb6b295 (13.0 in development), Kodi 22 (`Piers` through 6f3170b16c97) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, with later fixes from its development branch, Mesa 26.3.3, libplacebo through aaafef9d3f42 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
 
 ## Why the screen says "LibreELEC Hades"
 
