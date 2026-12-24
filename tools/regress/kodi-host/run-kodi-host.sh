@@ -54,6 +54,10 @@
 #             (linkbad_test.cpp: drm/LinkStatus.h against a model of the kernel's atomic commit; linkbad_src.py: its
 #             callers, CDRMAtomic::DrmAtomicCommit() and CWinSystemGbm::LookAtLinkStatus()), and native output that
 #             the driver no longer takes on such a link ended at once for the ordinary output (linkend_test.cpp, 2.0)
+#             HDR light levels and the dynamic packet of the picture actually drawn (output/hdr_frame.py)
+#             and the HDR tunnel on a retry or a repeated picture (output/hdr_tunnel.py)
+#             Dolby Vision start and end frames and their diagnostics (output/dv_signal.py)
+#             First visible picture, retries and texture reuse on the three paths (output/first_draw.py)
 #   linkdepth the depth of the link (LinkDepth.h) and what in the sources writes "max bpc" (src_check.py)
 #   fix       a render that libplacebo failed (dvbridge_render.c on the software GPU, a real profile 7 stream as
 #             input), the reads of the connector (DRMConnector.cpp), what a replacement retires (RetiredKept.h),
@@ -64,7 +68,7 @@
 #             the immutable properties of a DRM object, told by their flag (drmimmutable_test.cpp: DRMObject.cpp over
 #             a libdrm made there, and the plane moved under an immutable one only where it went down), the VA-API
 #             decoder kept for a new sequence only where it decodes to the same depth and chroma (vaapireuse_test.cpp:
-#             VAAPIStreamFormat.h with libavutil, and in the source Reuse() and Open()), the dialogue
+#             VAAPIStreamFormat.h with libavutil, Reuse() and Open(), the layout and return of VA surfaces), the dialogue
 #             normalisation of passed-through DTS at 0 dB, from VERNUM 6 and 7 alike (dialnorm_test.cpp:
 #             DialnormOverride.h on core frames made there, read again by AudioPresentation.h),
 #             what Kodi tells FFmpeg of the streams of a Blu-ray clip before its analysis, the plane of the PG streams
@@ -88,7 +92,8 @@
 #             (LibreELEC-settings-9073, 9074, with stand-ins for Kodi; 1.3: its test pictures held for a projector,
 #             check_hold_test.py, 9115; a result or a report without a USB drive, check_nousb_test.py, 9116), how often the player information is processed
 #             (PlayerInfoRefresh.h; and in the source, info_refresh_src.py: every frame while a control of it animates,
-#             in both dialogs), the keys that open it while a video plays (keymap_check.py: a long press of Menu, and
+#             in both dialogs), navigation on the second press and temperature labels in the prepared skin
+#             (panel_test.cpp with TinyXML), the keys that open it while a video plays (keymap_check.py: a long press of Menu, and
 #             the short press of each key as before, in Kodi's default keymaps), the sentence of its overview and the
 #             frames that Kodi loses (verdict_test.cpp: CLostFrames of HadesPlayerInfo.h, only sustained loss in
 #             steady playback is said, with its cause; lost_frames_src.py: what the window system samples and when it
@@ -270,11 +275,16 @@
 #   audio     the audio engine of the tree (CActiveAE, its sink, streams, buffers and threads) on a simulated device
 #             (audio/engine.h): the tests of the audio fronts of 1.3 and Kodi's own tests of the engine that no other
 #             stage runs, with address and undefined, and with thread sanitizers (audio/engine_build.sh, with FFmpeg of
-#             the recipe built for the host with each), the player's side (AudioSinkAE.cpp, DVDClock.cpp), the music
+#             the recipe built for the host with each). The sink tests drive the real state machine through
+#             successful, short and failed writes, a paused stream and a closed device. Also covered here are
+#             the player's side (AudioSinkAE.cpp, DVDClock.cpp), the music
 #             player of the tree on that engine (PAPlayer.cpp: its pause, audio/engine_paplayer.cpp), and the
 #             mutants of the engine's fixes (mutants.py), each caught by its file of tests; and in the source, the
 #             audio thread of the video player while its stream is paused for the speed, and the player that closes
-#             its audio for another stream (audio/vpaudio_src_check.py)
+#             its audio for another stream (audio/vpaudio_src_check.py). DTS transport, timing and track ends
+#             use generated cores and extensions, plus a sample comparison with decoded tones (audio/dts).
+#             TrueHD checks MAT bursts and decoded tones at six rates (audio/mat).
+#             ALSA checks partial writes and recovery with a simulated device (audio/alsa).
 #   libcec    the logical address of libCEC on a kernel CEC adapter (issue #24): libCEC of the recipe (its archive
 #             and its patches, with --fuzz=0) built for the host with the toolchain's CMake, with every patch and
 #             again without libcec-9017, and a client set up as Kodi's (libcec/libcec_claim_test.cpp) on a simulated
@@ -371,7 +381,9 @@
 #             credentials_test.cpp, credentials_src_check.py)
 #   discimage (2.0) a disc image that an address of the internet led to, opened by the stream factory as one on a
 #             disk: the factory once more with where the address leads, whose own branch of a disc image takes it
-#             (fix/discimage_src_check.py), with its mutants
+#             (fix/discimage_src_check.py), UDF inputs closed on shutdown (fix/udf_lifetime_test.cpp),
+#             and returning to a video folder after a failure to reach its SMB server
+#             (fix/gen_video_share.py and fix/video_share_test.cpp), with their mutants
 #   converter (2.0) Dolby Vision through a DisplayPort to HDMI converter or a passive dual-mode adaptor (issue #57):
 #             what Automatic, On and Off offer for each verdict of the kernel and each result of the user's test, what
 #             the log and the skins are told, who the converter is (DVBRIDGE_DV_CONVERTER_ID of linux-9830), the tests
@@ -424,7 +436,8 @@
 #             the test whose fetches wait as on a slow server: the cached images shown while the fetches wait, no
 #             more fetches at once than before, each image fetched once, a release cancelling its fetch, a cached
 #             copy that does not load fetched as before), each with address and undefined and with thread
-#             sanitizers (jobs/jobs_build.sh), with their mutants
+#             sanitizers (jobs/jobs_build.sh), with their mutants. The shutdown reporter runs on a test clock
+#             with the same two sanitizers (jobs/stop_steps_test.cpp).
 #   kept      (2.0) in the source, what an update took away and Hades keeps (fix/kept_src.py): with the
 #             protocol option verifypeer=false, curl's host name check off together with the peer check, and
 #             only then (curl 8.24.0 no longer takes the name from the common name of a certificate); on x86, the
@@ -439,7 +452,7 @@
 #             two views: a frame of MVC or MV-HEVC packed side by side has stereo flags, its base view alone in 2D has
 #             none, and any stereo flag keeps Kodi's own place, in the source), with their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
-# Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
+# Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, TinyXML, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
 # The windows of output/dvahead_test.cpp: one row per "last 10 s" line of DVBridge in a kodi.log: the set of logs,
 # the log, GL_RENDERER, the native output it is in, the time, "last", frames shown, kept, not shown, with GUI
@@ -586,9 +599,21 @@ build() {
       dualmode|dualmode-table) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB -I $K/$GB/drm $S/output/dualmode_test.cpp -o $D/t ;;
       dvconverter) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/dvconverter_test.cpp -o $D/t ;;
       display) ff=$(ffinc) && printf "%s\n" "$ff" > "$D/ffmpeg" ;;
+      converter_precision)
+        gles=$(glesinc) && $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -isystem "$gles" \
+          "$S/output/converter_precision_test.cpp" /usr/lib/x86_64-linux-gnu/libEGL.so.1 \
+          /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o "$D/t" ;;
+      converter_paths)
+        $RG_PY "$S/output/converter_paths.py" "$K/$GB/drm" > "$D/converter_paths.inc" &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$D" -I "$X" -I "$K/$GB/drm" \
+            "$S/output/converter_paths_test.cpp" -o "$D/t" ;;
       declares_src) cp $S/output/declares_src.py $D/t ;;
       aviunderscan_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/aviunderscan_test.cpp -o $D/t ;;
       aviunderscan_src) cp $S/output/aviunderscan_src.py $D/t ;;
+      hdr_frame|hdr_tunnel|dv_signal|first_draw)
+        $RG_PY "$S/output/$t.py" "$K" > "$D/source.cpp" &&
+          $CXX ${WERR:-} -Wno-unused-parameter $SAN -fno-sanitize-recover=all -I "$X" \
+            "$D/source.cpp" -o "$D/t" ;;
       playback_controls|sdr_panel|scaling_time|video_clocks)
         $RG_PY "$S/output/$t.py" "$K" > "$D/source.cpp" &&
           $CXX ${WERR:-} $SAN -pthread -I "$K" -I "$X" "$D/source.cpp" -o "$D/t" ;;
@@ -650,6 +675,10 @@ build() {
                    $S/scopes/scopes_gl_test.cpp -o $D/t \
                    /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 ;;
       scopes_src) cp $S/scopes/scopes_src.py $D/t ;;
+      scopeactions|scopepercentiles|scopedrawer|scopesdr)
+        $RG_PY "$S/scopes/${t}_gen.py" "$K" "$D" &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -pthread -I "$D" \
+            -I "$X/cores/VideoPlayer/VideoRenderers" "$S/scopes/${t}_test.cpp" -o "$D/t" ;;
       profilesio) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/scopes/profilesio_test.cpp -o $D/t ;;
       chosen) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/chosen_test.cpp -o $D/t ;;
       chosen_src) cp $S/profiles/chosen_src.py $D/t ;;
@@ -673,9 +702,21 @@ build() {
       power_src) cp $S/fix/power_src_check.py $D/t ;;
       drmimmutable) $CXX $SAN -fno-sanitize-recover=all -DKODI_TREE="\"$K\"" -I $S/fix/stubs -I $K/$GB/drm -I $X \
                       -isystem $DRM -isystem $DRM/libdrm $K/$GB/drm/DRMObject.cpp $S/fix/drmimmutable_test.cpp -o $D/t ;;
-      vaapireuse) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -DKODI_TREE="\"$K\"" -I $X -isystem $FF/include \
+      vaapi_pool) $RG_PY "$S/fix/vaapi_pool_gen.py" "$K" "$D" &&
+                    $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$D" -I "$X" \
+                    "$S/fix/vaapi_pool_test.cpp" -o "$D/t" ;;
+      vaapi_sync) $RG_PY "$S/fix/vaapi_sync_gen.py" "$K" "$D" &&
+                    gcc -std=c11 -O1 -g -Wall -Wextra ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all \
+                    -I "$D" -I "$S/../lib/stub" -c "$S/fix/vaapi_sync_fel_test.c" -o "$D/fel.o" &&
+                    $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$D" -I "$S/../lib/stub" \
+                    "$S/fix/vaapi_sync_test.cpp" "$D/fel.o" -o "$D/t" ;;
+      vaapireuse) $RG_PY "$S/fix/vaapi_output_gen.py" "$K" "$D" &&
+                    $CXX ${WERR:-} -I "$D" -Wshadow $SAN -fno-sanitize-recover=all -DKODI_TREE="\"$K\"" -I $X -isystem $FF/include \
                     $S/fix/vaapireuse_test.cpp $FF/lib/libavutil.a -lm -o $D/t ;;
       dialnorm) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I $X $S/fix/dialnorm_test.cpp -o $D/t ;;
+      video-share)
+        $RG_PY "$S/fix/gen_video_share.py" "$K" > "$D/share.cpp" &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$X" "$D/share.cpp" -o "$D/t" ;;
       # (no -Werror: Kodi's headers of the file system have parameters that they do not use)
       filecache|cacheturns) file_test "$t" "$X" "$D" ;;
       # (2.0) the translations that the build brings over Kodi's language add-ons and the strings of Hades read
@@ -709,6 +750,20 @@ build() {
                      -I $S/fix/netstubs -I $X $X/filesystem/HttpSourceMemory.cpp $S/fix/credentials_test.cpp \
                      -o $D/t ;;
       credentials_src) cp $S/fix/credentials_src_check.py $D/t ;;
+      udf-lifetime|udf-lifetime-tsan)
+        local sdk="$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr" inc="$D/inc"
+        local flags="$SAN" stub
+        if [ "$t" = udf-lifetime-tsan ]; then flags=-fsanitize=thread; fi
+        mkdir -p "$inc"/{application,filesystem,threads,resources,settings,utils,udfread} &&
+          cp "$sdk"/include/udfread/*.h "$inc/udfread/" &&
+          cp "$X"/application/AppEnvironment.{cpp,h} "$inc/application/" &&
+          cp "$X"/filesystem/{UDFBlockInput,UDFContext}.{cpp,h} "$inc/filesystem/" &&
+          for stub in ServiceBroker resources/ResourcesComponent settings/SettingsComponent utils/log \
+                      utils/URIUtils URL threads/CriticalSection filesystem/File filesystem/HttpSourceMemory; do
+            : >"$inc/$stub.h" || return 1
+          done &&
+          $CXX ${WERR:-} -Wno-unused-parameter $flags -fno-sanitize-recover=all -DHAS_UDFREAD -I "$inc" \
+            -Wl,--wrap=udfread_open_input -pthread "$S/fix/udf_lifetime_test.cpp" "$sdk/lib/libudfread.a" -o "$D/t" ;;
       discimage_src) cp $S/fix/discimage_src_check.py $D/t ;;
       httpaddress) $CXX ${WERR:-} -Wall -Wextra -Wshadow $SAN -fno-sanitize-recover=all -I $S/fix/credstubs \
                      -I $S/fix/netstubs -I $X $X/filesystem/HttpSourceMemory.cpp $S/fix/httpaddress_test.cpp \
@@ -968,6 +1023,9 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # reads it. "None" on a Blu-ray: the language of the audio libbluray will play as its subtitle language,
       # BlurayPgLanguage.h with libbluray's headers of the sysroot; -DOLD_RULE, the language given before, must
       # fail; bdpglang_src.py: where CDVDInputStreamBluray gives it)
+      pgsobjects|streamindex)
+        $RG_PY "$S/video/${t}_gen.py" "$K" "$D" &&
+          $CXX ${WERR:-} -Wshadow $SAN -I "$D" "$S/video/${t}_test.cpp" -o "$D/t" ;;
       forcedstandin|forcedstandin-old-rule) $CXX $([ $t = forcedstandin ] && echo "${WERR:-}" || echo -DOLD_RULE) \
         -Wshadow $SAN -I $X $S/video/forcedstandin_test.cpp -o $D/t ;;
       bdpglang|bdpglang-old-rule)
@@ -1057,8 +1115,11 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # and in the source, where CInputManager takes it)
       held_sound) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/held_sound_test.cpp -o $D/t ;;
       # (Kodi's ConversionMatrix.cpp as it is, without -Wshadow: three of its locals shadow one, upstream)
-      sdr_gamut) ff=$(ffinc) && $CXX $SAN -isystem $ff -c $X/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp \
-                   -o $D/cm.o && $CXX ${WERR:-} -Wshadow $SAN -I $X -isystem $ff $S/ux/sdr_gamut_test.cpp $D/cm.o -o $D/t ;;
+      sdr_gamut) ff=$(ffinc) &&
+                   sed -n '/^enum EShaderFormat$/,/^};/p' "$X/cores/VideoPlayer/VideoRenderers/VideoShaders/ShaderFormats.h" >"$D/shader_format.h" &&
+                   sed -n '/^void BaseYUV2RGBGLSLShader::SetColParams(/,/^}/p' "$X/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp" >"$D/set_col_params.h" &&
+                   $CXX $SAN -isystem $ff -c $X/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp \
+                   -o $D/cm.o && $CXX ${WERR:-} -Wshadow $SAN -I $D -I $X -isystem $ff $S/ux/sdr_gamut_test.cpp $D/cm.o -o $D/t ;;
       sdr_gamut_src) cp $S/ux/sdr_gamut_src.py $D/t ;;
       subtitle_bars_src) cp $S/ux/subtitle_bars_src.py $D/t ;;
       # (2.0) the help of a setting of Hades that is not at its default says its default (GUIDialogSettingsBase.cpp)
@@ -1078,6 +1139,20 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       sdrwide_src) cp $S/ux/sdrwide_src.py $D/t ;;
       # (1.3: the key that opens the player information on its Dolby Vision page)
       dvpage_src) cp $S/ux/dvpage_src.py $D/t ;;
+      bitmapwhen)
+        $RG_PY "$S/ux/bitmap_gen.py" "$K" "$D" &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$D" -I "$X" \
+            "$S/ux/bitmapwhen_test.cpp" -o "$D/t" ;;
+      readers|bitmap|bitmaplive)
+        $RG_PY "$S/ux/${t}_gen.py" "$K" "$D" &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$D" -I "$X" \
+            "$S/ux/${t}_test.cpp" -o "$D/t" ;;
+      panel)
+        local xml="$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr"
+        mkdir "$D/inc" && ln -s "$xml/include/tinyxml.h" "$D/inc/tinyxml.h" &&
+          $RG_PY "$S/ux/panel_gen.py" "$K" "$D" &&
+          $CXX ${WERR:-} -Wshadow $SAN -isystem "$D/inc" -I "$D" "$S/ux/panel_test.cpp" \
+            "$xml/lib/libtinyxml.a" -o "$D/t" ;;
       info_refresh_src) cp $S/ux/info_refresh_src.py $D/t ;;
       keymap_check) cp $S/ux/keymap_check.py $D/t ;;
       # (Kodi's file with stubs of its system_gl.h and utils/log.h, and the GLES headers of the build folder)
@@ -1114,6 +1189,12 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # asks the frame whether it begins a set of six blocks)
       eac3burst) $CXX -DNDEBUG $SAN -pthread -I $X -I $GT $X/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp \
                    $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
+      alsawrites) bash "$S/audio/alsa/build.sh" "$X" "$D" "$REGRESS_LE_BUILD" ;;
+      matpackets) bash "$S/audio/dts/build.sh" "$X" "$D" "$RG_W/t/matpackets" \
+                       "$RG_SHARED/ff-audio-asan/prefix" "$FMT" "$RG_W/t/dtspackets" ;;
+      dtspackets) bash "$S/audio/dts/build.sh" "$X" "$D" "$RG_W/t/dtspackets" \
+                       "$RG_SHARED/ff-audio-asan/prefix" "$FMT" ;;
+      eac3packets) bash "$S/cefix/packets/build.sh" "$X" "$D" "$RG_W/t/eac3packets" "$FF" "$GT" "$RG_SHARED/gtest" ;;
       eac3set_src) cp $S/cefix/eac3set_src.py $D/t ;;
       # (Kodi's own files and tests as they are, as a release build compiles them: NDEBUG; Kodi pull request 29331)
       ae-actor) $CXX -DNDEBUG $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I $X -I $X/platform/posix -I $GT \
@@ -1138,7 +1219,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       audio-sinkae-asan|audio-sinkae-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-sinkae-} \
                     "$(ff_audio ${t#audio-sinkae-})" "$GT" -DHADES_ABORT_FOR_CLOSE engine_sinkae.cpp \
                     cores/VideoPlayer/AudioSinkAE.cpp cores/VideoPlayer/DVDClock.cpp ;;
-      audio-sync|audio-remap|audio-sink|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+      audio-sync|audio-remap|audio-sink|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
@@ -1160,7 +1241,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
           $S/setup/dvpathprior_test.cpp -o $D/t ;;
       # (a measure of time: no sanitizer, optimised as the image is)
       vrr_pacer) $CXX ${WERR:-} -O2 -I $X $H/vrr_pacer_bench.cpp -o $D/t ;;
-      chroma_step) $CXX ${WERR:-} -Wshadow $SAN -I $X/cores/VideoPlayer/VideoRenderers $S/chroma/chroma_step_test.cpp -o $D/t ;;
+      chroma_step|chroma_start) $CXX ${WERR:-} -Wshadow $SAN -I $X/cores/VideoPlayer/VideoRenderers $S/chroma/${t}_test.cpp -o $D/t ;;
       chroma_src) cp $S/chroma/chroma_src_check.py $D/t ;;
       gpu_disjoint) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/chroma/gpu_disjoint_test.cpp -o $D/t ;;
       disjoint_src) cp $S/chroma/disjoint_src_check.py $D/t ;;
@@ -1180,6 +1261,14 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                    $CXX ${WERR:-} -Wshadow $SAN -DHAS_GBM_MODIFIERS $flag -I $S/surface/stub -I $D -I $X -I $fp \
                      -I $dr -I $dr/libdrm $S/surface/gbm_surface_test.cpp $X/windowing/gbm/GBMUtils.cpp -o $D/t ;;
       # (2.0: the job manager of the tree and the loader of the GUI's large images, jobs/jobs_build.sh)
+      stopsteps|stopsteps-tsan)
+        local flags=$SAN
+        if [ "$t" = stopsteps-tsan ]; then flags=-fsanitize=thread; fi
+        sed -n '/^class CStopSteps$/,/^};$/p' "$X/application/Application.cpp" |
+          sed -e 's/std::chrono::steady_clock/TestClock/g' -e 's/std::mutex/StepMutex/g' \
+              -e 's/std::condition_variable/Alarm/g' -e 's/^        LogThreads();$/        CLog::Snapshot();/' \
+          > "$D/stop_steps.h" &&
+          $CXX ${WERR:-} $flags -pthread -I "$D" "$S/jobs/stop_steps_test.cpp" -o "$D/t" ;;
       jobmanager|jobmanager-tsan|largetexture|largetexture-tsan)
         GTO=$RG_SHARED/gtest bash $S/jobs/jobs_build.sh "$K" $t "$D" ;;
       *) echo "no test $t"; false ;;
@@ -1190,6 +1279,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
 run() {
   local t=$1 K=$2 D=$3 e
   case $t in
+    alsawrites) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:quarantine_size_mb=24" timeout 60 "$D/t" ;;
+    eac3packets|dtspackets|matpackets) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" timeout 35 "$D/t" ;;
     display) $RG_PY "$H/output/display_test.py" "$K" "$(cat "$D/ffmpeg")" "$D" ;;
     modelist) if [ "$K" = "$KT" ]; then $D/t 20000; else $D/t 4000; fi ;;
     reslist-address|reslist-thread) e=0
@@ -1222,6 +1313,17 @@ run() {
         grep -q 'WARNING: ThreadSanitizer\|ERROR: AddressSanitizer' $D/race-$san.log && e=1
       done
       return $e ;;
+    # The engine can drop queued releases at shutdown or lose messages as
+    # streams drain. Check their lifetimes in a fresh process and run every
+    # other address-sanitized case in the same binary exactly once.
+    audio-asan)
+      local lifetime=Orders.DrainQueuedBuffers:Sounds_.ReleasesOnShutdown
+      ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" \
+        timeout 60 "$D/t" --gtest_color=no --gtest_filter="$lifetime" > "$D/lifetime.log" 2>&1
+      e=$?
+      sed 's/^/audio lifetime: /' "$D/lifetime.log" || return 1
+      [ "$e" = 0 ] && grep -Fxq '[  PASSED  ] 2 tests.' "$D/lifetime.log" || return 1
+      timeout 3600 "$D/t" --gtest_filter="-$lifetime" ;;
     # (1.3: the audio engine runs in real time; a report of ThreadSanitizer stops it)
     audio-*) TSAN_OPTIONS="halt_on_error=1 report_signal_unsafe=0" timeout 3600 $D/t ;;
     swig) $RG_PY $D/t $K "$REGRESS_LE_BUILD" $D/out > $D/out.txt 2>&1; e=$?; cat $D/out.txt
@@ -1247,13 +1349,19 @@ run() {
     # (the CGBMDevice of the test is never freed, as Kodi's lives until the end: the deleter of the device)
     gbm_surface) printf 'leak:CGBMUtils::CreateDevice\n' > $D/lsan.supp &&
                  LSAN_OPTIONS=suppressions=$D/lsan.supp timeout 60 $D/t ;;
+    hdr_frame|hdr_tunnel|dv_signal|first_draw) timeout 35 "$D/t" ;;
     settle_src) $RG_PY $D/t $K ;;
     projector_link) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
+    udf-lifetime|udf-lifetime-tsan)
+      TSAN_OPTIONS=halt_on_error=1 timeout 60 "$D/t" \
+        "$K/xbmc/video/test/testdata/moviestack_blurayiso/Movie_(2001)/Movie_(2001)_part1.iso" ;;
     bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
+    readers|bitmap|bitmapwhen|bitmaplive|video-share) timeout 35 "$D/t" ;;
+    panel) "$D/t" "$K" ;;
     guiinfo_src) $RG_PY $D/t $K ;;
     aviunderscan_src) $RG_PY $D/t $K ;;
     hdr10menus_src) $RG_PY $D/t $K ;;
@@ -1266,6 +1374,8 @@ run() {
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     scopes_gl) timeout 900 $D/t ;;
+    scopeactions|scopepercentiles|scopedrawer|scopesdr) timeout 35 "$D/t" ;;
+    stopsteps|stopsteps-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 30 "$D/t" ;;
     jobmanager-tsan|largetexture-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 600 $D/t ;;
     jobmanager|largetexture) timeout 600 $D/t ;;
     # (its files in a folder of its own under the test's)
@@ -1389,6 +1499,7 @@ pass_re() {
     power_src) echo '^POWER-SRC PASSED$' ;;
     filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
     credentials_src) echo '^CREDENTIALS-SRC PASSED$' ;;
+    udf-lifetime|udf-lifetime-tsan) echo '^UDF LIFETIME PASSED$' ;;
     discimage_src) echo '^DISCIMAGE-SRC PASSED$' ;;
     onecon_src) echo '^ONECON-SRC PASSED$' ;;
     knownredirect_src) echo '^KNOWNREDIRECT-SRC PASSED$' ;;
@@ -1400,6 +1511,7 @@ pass_re() {
     picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
     vrr_pacer) echo '^interval against the one asked for: ' ;;
+    chroma_start) echo '^CHROMA-START PASSED$' ;;
     chroma_step) echo '^CHROMA-STEP PASSED$' ;;
     chroma_src) echo '^CHROMA-SRC PASSED$' ;;
     gpu_disjoint) echo '^GPU-DISJOINT PASSED$' ;;
@@ -1418,6 +1530,8 @@ pass_re() {
     upscaler_src) echo '^UPSCALER-SRC PASSED$' ;;
     upscaledv_src) echo '^UPSCALEDV-SRC PASSED$' ;;
     display) echo '^DISPLAY PASSED$' ;;
+    converter_precision) echo '^CONVERTER-PRECISION PASSED$' ;;
+    converter_paths) echo '^CONVERTER-PATHS PASSED$' ;;
     declares_src) echo '^DECLARES-SRC PASSED$' ;;
     aviunderscan_src) echo '^AVIUNDERSCAN-SRC PASSED$' ;;
     playback_controls) echo '^PLAYBACK CONTROLS PASSED$' ;;
@@ -1447,12 +1561,14 @@ pass_re() {
     summary) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     summary_src) echo '^SUMMARY-SRC PASSED$' ;;
     jobmanager|jobmanager-tsan) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
+    stopsteps|stopsteps-tsan) echo '^SHUTDOWN REPORT PASSED$' ;;
     largetexture|largetexture-tsan) echo '^PASSED$' ;;
     *) echo '^ALL PASSED' ;;
   esac
 }
 fail_re() {
   case $1 in
+    converter_precision|converter_paths) echo '^FAIL: ' ;;
     audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     audio-*) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     jobmanager|jobmanager-tsan) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
@@ -1478,10 +1594,141 @@ check() {
     check_built "$t" "$D" "$L"
   done
 }
+# Compare the complete packet suite, including each failure, with this tree's expected cases.
+packet_result() {
+  local log=$1 name=$2 count=$3 result
+  if [ "$(rg_san "$log")" = 0 ] &&
+     result=$($RG_PY "$H/cefix/packets/check.py" "$log" "$name" "$count") &&
+     [ "$result" = "PASSED 10 packet tests, $count expected failures" ]; then
+    echo "$result"
+  else
+    echo "FAILED packet tests $name, see the log"
+  fi
+}
+dts_result() {
+  local log=$1 name=$2 count=$3 result
+  if [ "$(rg_san "$log")" = 0 ] &&
+     result=$($RG_PY "$H/audio/dts/check.py" "$log" "$name" "$count") &&
+     [ "$result" = "PASSED 73 DTS groups, $count expected failures" ]; then
+    echo "$result"
+  else
+    echo "FAILED DTS packet tests $name, see the log"
+  fi
+}
+mat_result() {
+  local log=$1 name=$2 count=$3 result
+  if [ "$(rg_san "$log")" = 0 ] &&
+     result=$($RG_PY "$H/audio/mat/check.py" "$log" "$name" "$count") &&
+     [ "$result" = "PASSED 87 MAT groups, $count expected failures" ]; then
+    echo "$result"
+  else
+    echo "FAILED MAT packet tests $name, see the log"
+  fi
+}
+alsa_result() {
+  local log=$1 name=$2 count=$3 result
+  if [ "$(rg_san "$log")" = 0 ] &&
+     result=$($RG_PY "$H/audio/alsa/check.py" "$log" "$name" "$count") &&
+     [ "$result" = "PASSED 45 ALSA groups, $count expected failures" ]; then
+    echo "$result"
+  else
+    echo "FAILED ALSA write tests $name, see the log"
+  fi
+}
+# GoogleTest prints a failure once per case and once in the summary. Check all case names,
+# including the passing controls, before counting those lines. The two identical sets of
+# failures for a missing debit and an unbounded retry must have different causes.
+recovery_cases() {
+  local bad='' loop=0
+  case "$2" in
+    positive) ;;
+    audio-recovery-gap) bad='PcmGap BurstGap MidGap SecondGapFailed Stopped' ;;
+    audio-recovery-prime)
+      bad='Idle Reopened NeverStarted ReopenFailed ChangedFormat SyncDrop CountPauseButNotSyncDrop PauseWhilePriming' ;;
+    audio-recovery-counter|audio-recovery-unbounded)
+      bad='NeverStarted Stopped SecondGapFailed ReopenFailed ChangedFormat CountPauseButNotSyncDrop'
+      if [ "$2" = audio-recovery-unbounded ]; then loop=1; fi ;;
+    audio-recovery-clock) bad='PcmGap BurstGap' ;;
+    audio-recovery-replay) bad='NoReplayAfterShortWrite NoReplayOfShortBurst' ;;
+    audio-recovery-format) bad='ChangedFormat' ;;
+    audio-recovery-time) bad='PcmGap BurstGap MidGap SecondGapFailed' ;;
+    audio-recovery-start) bad='NeverStarted Stopped ReopenFailed ChangedFormat' ;;
+    *) return 1 ;;
+  esac
+  awk -v bad="$bad" -v loop="$loop" -v want="$3" '
+    BEGIN {n=split(bad,a); for(i=1;i<=n;i++) reject[a[i]]=1}
+    NR==FNR {
+      if ($1=="TEST_F(BeforeSample,") {sub(/\)$/, "", $2); tests[$2]++; count++}
+      next
+    }
+    /^unbounded self-trigger$/ {limited=1}
+    $1=="[" && $3=="]" && $4~/^BeforeSample\./ {
+      sub(/^BeforeSample\./, "", $4)
+      if (!($4 in tests)) exit 1
+      if ($2=="RUN") run[$4]++
+      else if ($2=="OK") ok[$4]++
+      else if ($2=="FAILED") failed[$4]++
+      else exit 1
+    }
+    END {
+      if (count!=17 || n*2!=want || limited+0!=loop) exit 1
+      for (t in reject) if (!(t in tests)) exit 1
+      for (t in tests)
+        if (tests[t]!=1 || run[t]!=1 || failed[t]+0!=2*reject[t] || ok[t]+0!=1-reject[t]) exit 1
+    }
+  ' "$H/audio/engine_recovery.cpp" "$1"
+}
 check_built() {
   local t=$1 D=$2 L=$3 v
   rg_log "$L" run "$t" "$KT" "$D"
-  v=$(rg_pass "$L" "$(pass_re "$t")" "$(fail_re "$t")")
+  if [ "$t" = eac3packets ]; then
+    v=$(packet_result "$L" positive 0)
+  elif [ "$t" = dtspackets ]; then
+    v=$(dts_result "$L" positive 0)
+  elif [ "$t" = matpackets ]; then
+    v=$(mat_result "$L" positive 0)
+  elif [ "$t" = alsawrites ]; then
+    v=$(alsa_result "$L" positive 0)
+  elif [[ $t = audio-asan || $t = audio-tsan ]]; then
+    v=$(rg_pass "$L" "$(pass_re "$t")" "$(fail_re "$t")")
+    recovery_cases "$L" positive 0 || v="FAILED incomplete output recovery suite"
+  elif [[ $t = vaapi_pool || $t = vaapi_sync ]]; then
+    v=$(vaapi_result "$L" 0 reference "$t")
+  elif [ "$t" = converter_precision ]; then
+    v=$(rg_pass "$L" '^CONVERTER-PRECISION PASSED$' '^FAIL')
+    [ "$(grep -ac '^28 checks, 0 failed$' "$L")" = 1 ] || v="FAILED precision coverage"
+  elif [ "$t" = converter_paths ]; then
+    v=$(rg_pass "$L" '^CONVERTER-PATHS PASSED$' '^FAIL')
+    [ "$(grep -ac '^575 checks, 0 failed$' "$L")" = 1 ] || v="FAILED converter coverage"
+  elif [[ $t = hdr_frame || $t = hdr_tunnel || $t = dv_signal || $t = first_draw ]]; then
+    v=$(hdr_frame_result "$L" 0 reference "$t")
+  elif [ "$t" = scopeactions ]; then
+    v=$(rg_exact_checks "$L" 51 0 "SCOPEACTIONS PASSED (0 failed)")
+  elif [ "$t" = scopepercentiles ]; then
+    v=$(rg_exact_checks "$L" 39 0 "SCOPEPERCENTILES PASSED (0 failed)")
+  elif [ "$t" = scopedrawer ]; then
+    v=$(rg_exact_checks "$L" 20 0 "SCOPEDRAWER PASSED (0 failed)")
+  elif [ "$t" = scopesdr ]; then
+    v=$(rg_exact_checks "$L" 36 0 "SCOPESDR PASSED (0 failed)")
+  elif [ "$t" = replacement ]; then
+    v=$(rg_exact_checks "$L" 48 0 "REPLACEMENT PASSED (0 failed)")
+  elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
+    v=$(bitmap_result "$L" 0 reference "$t")
+  elif [[ $t = crop_src || $t = crop_gl ]]; then
+    v=$(crop_result "$L" "$t" 0 reference)
+  elif [ "$t" = video-share ]; then
+    v=$(rg_exact_checks "$L" 149 0 "ALL PASSED: 149 of 149")
+  elif [ "$t" = readers ]; then
+    v=$(rg_exact_checks "$L" 72 0 "READERS PASSED (0 failed)")
+  elif [ "$t" = panel ]; then
+    v=$(rg_exact_checks "$L" 31 0 "PANEL PASSED (0 failed)")
+  elif [ "$t" = streamindex ]; then
+    v=$(rg_exact_checks "$L" 24 0 "STREAMINDEX PASSED (0 failed)")
+  elif [ "$t" = pgsobjects ]; then
+    v=$(rg_exact_checks "$L" 11 0 "PGSOBJECTS PASSED (0 failed)")
+  else
+    v=$(rg_pass "$L" "$(pass_re "$t")" "$(fail_re "$t")")
+  fi
   rg_item "$t" "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 # must_fail <test> <expected>: a test built with the rule before it carries (-DOLD_RULE and the like) must fail
@@ -1561,7 +1808,7 @@ audio_race() {
     grep -qF "ActiveAE::$first(" "$log" && grep -qF "ActiveAE::$second(" "$log"
 }
 mutant_item() { # <mutant> <test> <expected>
-  local name=$1 t=$2 want=$3 M=$RG_W/m/$1 D v e
+  local name=$1 t=$2 want=$3 M=$RG_W/m/$1 D v e own
   D=$M/run-$t
   case "$(cat $D/state 2> /dev/null)" in
     "no tree") v="FAILED the mutant no longer applies: $(grep -a -m1 -E 'NOT APPLIED|no mutant|exists' $M/make.log | cut -c1-200)" ;;
@@ -1577,6 +1824,92 @@ mutant_item() { # <mutant> <test> <expected>
       elif [ "$want" = exit ]; then
         if [ -n "$e" ] && [ "$e" != 0 ]; then v="PASSED it fails as it must: exit $e; $(grep -a -m1 -E 'ERROR: [A-Za-z]+Sanitizer|WARNING: ThreadSanitizer|^FAIL' $D/run.log | cut -c1-120)"
         else v="FAILED nothing fails on the mutant: exit $e"; fi
+      elif [ "$t" = eac3packets ]; then
+        v=$(packet_result "$D/run.log" "$name" "$want")
+      elif [ "$t" = dtspackets ]; then
+        v=$(dts_result "$D/run.log" "$name" "$want")
+      elif [ "$t" = matpackets ]; then
+        v=$(mat_result "$D/run.log" "$name" "$want")
+      elif [ "$t" = alsawrites ]; then
+        v=$(alsa_result "$D/run.log" "$name" "$want")
+      elif [ "$t" = audio-recovery ]; then
+        if [ "$e" = 1 ] && [ "$(rg_san "$D/run.log")" = 0 ] &&
+           recovery_cases "$D/run.log" "$name" "$want"; then
+          v=$(rg_fails "$D/run.log" "$want" "$(fail_re "$t")")
+        else v="FAILED unexpected recovery result for $name, exit $e"; fi
+      elif [[ $t = vaapi_pool || $t = vaapi_sync ]]; then
+        v=$(vaapi_result "$D/run.log" "$want" "$name" "$t")
+      elif [ "$t" = pgsobjects ]; then
+        v=$(rg_exact_checks "$D/run.log" 11 "$want" "PGSOBJECTS FAILED ($want failed)" \
+              "$H/video/pgsobjects.tsv" "$name")
+      elif [[ $t = hdr_frame || $t = hdr_tunnel || $t = dv_signal || $t = first_draw ]]; then
+        v=$(hdr_frame_result "$D/run.log" "$want" "$name" "$t")
+      elif [ "$t" = scopes_src ]; then
+        case "$name" in
+          scopes-missing-status|scopes-extra-word|scopes-close-stale|scopes-late-plane|scopes-lost-context|scopes-lost-stop|scopes-src-word-not-shown)
+            local expected
+            expected=$(awk -F '\t' -v k="$name" '$1 == k {print $2}' "$H/scopes/scopes_src.tsv")
+            if [ "$want" = 1 ] && [ "$e" = 1 ] && [ "$(rg_san "$D/run.log")" = 0 ] &&
+               [[ "$expected" == "FAIL: "* ]] && [[ "$expected" != *$'\n'* ]] &&
+               [ "$(grep -a '^FAIL' "$D/run.log")" = "$expected" ] &&
+               [ "$(rg_last "$D/run.log")" = "SCOPES-SRC FAILED (1)" ]; then
+              v="PASSED rejected the intended change: $expected"
+            else v="FAILED unexpected result for $name, exit $e"; fi ;;
+          *) v=$(rg_fails "$D/run.log" "$want" "$(fail_re "$t")") ;;
+        esac
+      elif [ "$t" = scopeactions ]; then
+        v=$(rg_exact_checks "$D/run.log" 51 "$want" "SCOPEACTIONS FAILED ($want failed)" \
+              "$H/scopes/scopeactions.tsv" "$name")
+      elif [ "$t" = scopepercentiles ]; then
+        v=$(rg_exact_checks "$D/run.log" 39 "$want" "SCOPEPERCENTILES FAILED ($want failed)" \
+              "$H/scopes/scopepercentiles.tsv" "$name")
+      elif [ "$t" = scopedrawer ]; then
+        v=$(rg_exact_checks "$D/run.log" 20 "$want" "SCOPEDRAWER FAILED ($want failed)" \
+              "$H/scopes/scopedrawer.tsv" "$name")
+      elif [ "$t" = scopesdr ]; then
+        v=$(rg_exact_checks "$D/run.log" 36 "$want" "SCOPESDR FAILED ($want failed)" \
+              "$H/scopes/scopesdr.tsv" "$name")
+      elif [ "$t" = replacement ]; then
+        v=$(rg_exact_checks "$D/run.log" 48 "$want" "REPLACEMENT FAILED ($want failed)" \
+              "$H/addoncache/replacement.tsv" "$name")
+      elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
+        v=$(bitmap_result "$D/run.log" "$want" "$name" "$t")
+      elif [ "$t" = readers ]; then
+        v=$(rg_exact_checks "$D/run.log" 72 "$want" "READERS FAILED ($want failed)" \
+              "$H/ux/readers.tsv" "$name")
+      elif [ "$t" = panel ]; then
+        v=$(rg_exact_checks "$D/run.log" 31 "$want" "PANEL FAILED ($want failed)" \
+              "$H/ux/panel.tsv" "$name")
+      elif [ "$t" = streamindex ]; then
+        v=$(rg_exact_checks "$D/run.log" 24 "$want" "STREAMINDEX FAILED ($want failed)" \
+              "$H/video/streamindex.tsv" "$name")
+      elif [ "$t" = stopsteps ]; then
+        case "$name" in
+          stopsteps-no-wake) own='missing wake' ;;
+          stopsteps-held) own='report held the step lock' ;;
+          stopsteps-extra-snapshot) own='not one thread snapshot per slow step' ;;
+          *) own='' ;;
+        esac
+        if [ "$e" = 1 ] && [ "$want" = 1 ] && [ -n "$own" ] &&
+           [ "$(wc -l < "$D/run.log")" = 2 ] &&
+           tail -n 1 "$D/run.log" | grep -Eq '^== exit 1 after [0-9]+ s$'; then
+          v=$(rg_fails "$D/run.log" "$want" '^FAIL' "^FAIL: $own$")
+        else v="FAILED expected exactly one shutdown rejection, exit $e"; fi
+      elif [[ $t = crop_src || $t = crop_gl ]]; then
+        v=$(crop_result "$D/run.log" "$t" "$want" "$name")
+      elif [ "$t" = video-share ]; then
+        v=$(rg_exact_checks "$D/run.log" 149 "$want" "CHECKS FAILED: $((149 - want)) of 149" \
+              "$H/fix/video_share.tsv" "$name")
+      elif [ "$t" = udf-lifetime ]; then
+        case "$name" in
+          udf-shutdown-before) own='idle volume was not closed with the application' ;;
+          udf-live-input) own='live input not retired' ;;
+          udf-stale-cache) own='expired volume reused' ;;
+          *) own='unknown UDF mutation' ;;
+        esac
+        if [ "$e" = 1 ]; then
+          v=$(rg_fails "$D/run.log" "$want" '^FAIL' "^FAIL: $own$")
+        else v="FAILED expected UDF rejection, exit $e"; fi
       elif [ "$t" = mode48_choice ]; then
         if [ "$e" = 1 ] && [ "$(rg_san "$D/run.log")" = 0 ] &&
            [ "$(grep -c '^MODE48-REJECT ' "$D/run.log")" = 1 ] &&
@@ -1650,9 +1983,74 @@ stage_modes() {
   mutants modelist reslist-address reslist-thread hotplug_src
   mutants_clean
 }
+# Some checks exercise the same condition on both the GUI and video passes.
+# Their numbers distinguish those decisions even when they share a description.
+hdr_frame_result() {
+  local log=$1 want=$2 name=$3 task=$4 n label
+  case $task in
+    hdr_frame) n=149; label="HDR frame" ;;
+    hdr_tunnel) n=62; label="HDR tunnel" ;;
+    dv_signal) n=14; label="DV signal" ;;
+    first_draw) n=160; label="First draw" ;;
+    *) echo "FAILED unknown output test $task"; return ;;
+  esac
+  if [[ ( $name = reference && $want != 0 ) || ( $name != reference && ! $want =~ ^[1-9][0-9]*$ ) ]] ||
+     ! LC_ALL=C awk -v n="$n" 'NR <= n && ($0 !~ /^(ok|FAIL): [1-9][0-9]* .+/ || $2 != NR) {exit 1}
+                    END {if (NR != n + 2) exit 1}' "$log"; then
+    echo "FAILED incomplete $label results for $name"
+    return
+  fi
+  rg_exact_checks "$log" "$n" "$want" "$label: $n checks, $want failed" "$H/output/$task.tsv" "$name"
+}
+
+# Each position has its own descriptive label. An extra copy of one check
+# must not stand in for a missing placement, even in an all-green log.
+bitmap_result() {
+  local log=$1 want=$2 name=$3 task=$4 verdict=FAILED n label
+  case $task in
+    bitmap) n=74 label=BITMAP ;;
+    bitmapwhen) n=106 label=CONDITION ;;
+    bitmaplive) n=25 label=BITMAPLIVE ;;
+    *) echo "FAILED unknown bitmap test $task"; return ;;
+  esac
+  if [[ $name = reference && $want = 0 ]]; then
+    verdict=PASSED
+  elif [[ $name = reference || ! $want =~ ^[1-9][0-9]*$ ]]; then
+    echo "FAILED invalid bitmap expectation"
+    return
+  fi
+  if ! LC_ALL=C awk -v n="$n" 'NR <= n {
+      if (!sub(/^(ok|FAIL): /, "") || !length || seen[$0]++) exit 1
+    }
+    END {if (NR != n + 2) exit 1}' "$log"; then
+    echo "FAILED incomplete bitmap checks"
+    return
+  fi
+  rg_exact_checks "$log" "$n" "$want" "$label $verdict ($want failed)" "$H/ux/$task.tsv" "$name"
+}
+# No silently dropped negative test, even if its expectations were also dropped.
+hdr_frame_inventory() {
+  local task=$2 total
+  case $task in
+    hdr_frame) total=21 ;;
+    hdr_tunnel) total=24 ;;
+    dv_signal) total=4 ;;
+    first_draw) total=30 ;;
+    *) return 1 ;;
+  esac
+  LC_ALL=C awk -v task="$task" -v total="$total" '
+    FILENAME == ARGV[1] { ++failures[$1]; next }
+    $2 == task {
+      if (NF != 3 || $3 !~ /^[1-9][0-9]*$/ || $3 != failures[$1]) exit 1
+      delete failures[$1]
+      ++n
+    }
+    END {if (n != total || length(failures)) exit 1}
+  ' "$H/output/$task.tsv" "$1"
+}
 stage_output() {
   inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
-  check playback_controls sdr_panel scaling_time video_clocks
+  check playback_controls sdr_panel scaling_time video_clocks hdr_frame hdr_tunnel dv_signal first_draw
   # (the sets of logs by the SHA256 of their names: see the head of this file)
   local f
   for f in windows windows-new; do
@@ -1673,7 +2071,11 @@ for line in open(sys.argv[1], encoding="utf-8"):
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
     dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
     linkbad_test linkend_test linkbad_src \
-    sdrcontainer_gl convstep_test
+    sdrcontainer_gl convstep_test hdr_frame hdr_tunnel dv_signal first_draw
+  hdr_frame_inventory "$RG_W/mutants-dvahead.txt" hdr_frame || rg_fail "HDR frame test list"
+  hdr_frame_inventory "$RG_W/mutants-dvahead.txt" hdr_tunnel || rg_fail "HDR tunnel test list"
+  hdr_frame_inventory "$RG_W/mutants-dvahead.txt" dv_signal || rg_fail "DV signal test list"
+  hdr_frame_inventory "$RG_W/mutants-dvahead.txt" first_draw || rg_fail "First draw test list"
   mutants_clean
 }
 stage_linkdepth() {
@@ -1690,6 +2092,36 @@ ff_bluray() { # echoes the prefix
     || { cat "$RG_SHARED/ff-bluray.log" >&2; return 1; }
   echo "$RG_SHARED/ff-bluray/prefix"
 }
+# Both surface checks print one distinct line per observation, followed by the summary and exit.
+vaapi_result() {
+  local log=$1 want=$2 name=$3 task=$4 label
+  case $task in
+    vaapi_pool) label="VA pool" ;;
+    vaapi_sync) label="VA sync" ;;
+    *) echo "FAILED unknown surface test $task"; return ;;
+  esac
+  if [[ ( $name = reference && $want != 0 ) || ( $name != reference && ! $want =~ ^[1-9][0-9]*$ ) ]] ||
+     ! LC_ALL=C awk 'NR <= 35 && ($0 !~ /^(ok|FAIL): [1-9][0-9]* .+/ || $2 != NR) {exit 1}
+                     END {if (NR != 37) exit 1}' "$log"; then
+    echo "FAILED incomplete $label results for $name"
+    return
+  fi
+  rg_exact_checks "$log" 35 "$want" "$label: 35 checks, $want failed" "$H/fix/$task.tsv" "$name"
+}
+
+vaapi_inventory() {
+  local list=$1 task=$2 total=$3
+  LC_ALL=C awk -v task="$task" -v total="$total" '
+    FILENAME == ARGV[1] { ++failures[$1]; next }
+    $2 == task {
+      if (NF != 3 || $3 !~ /^[1-9][0-9]*$/ || $3 != failures[$1]) exit 1
+      delete failures[$1]
+      ++n
+    }
+    END {if (n != total || length(failures)) exit 1}
+  ' "$H/fix/$task.tsv" "$list"
+}
+
 stage_fix() {
   inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
   LP=$(rg_lp_shared) && FF=$(rg_ff_bridge) || rg_fail "libplacebo or FFmpeg not built"
@@ -1700,12 +2132,14 @@ stage_fix() {
   # ("bounded" waits a minute: it runs beside the others)
   check drmconnector-bounded &
   check render_refused drmconnector-connected drmconnector-never drmconnector-kept drmconnector-failed retiredkept \
-    pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
+    pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse vaapi_pool vaapi_sync \
     dialnorm bluray_analysis bluray_analysis_src
   wait
   mutants render_refused drmconnector-never drmconnector-kept drmconnector-failed drmconnector-bounded retiredkept \
-    pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
+    pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse vaapi_pool vaapi_sync \
     dialnorm bluray_analysis bluray_analysis_src
+  vaapi_inventory "$RG_W/mutants-render_refused.txt" vaapi_pool 8 || rg_fail "VA pool test list"
+  vaapi_inventory "$RG_W/mutants-render_refused.txt" vaapi_sync 12 || rg_fail "VA sync test list"
   mutants_clean
 }
 stage_own() {
@@ -1733,10 +2167,10 @@ stage_own() {
 stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
-  check fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
+  check fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
     verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
     subtitle_bars_mode subtitle_bars_src settings_default_src
-  mutants fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
+  mutants fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
     verdict lost_frames_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
     subtitle_bars_mode subtitle_bars_src settings_default_src
   mutants_clean
@@ -1780,6 +2214,36 @@ PY
       [ "$n" -gt "$1" ] && echo "$p"
     done
   }
+  # Check this setup may share the detail publisher with a dialog or a periodic reader.
+  local reader_cases="$RG_W/reader-cases" reader_case reader_lib reader_result reader_want
+  if rg_fresh "$reader_cases" &&
+     $RG_PY "$H/ux/check_readers_variants.py" "$S/src/resources/lib" "$reader_cases"; then
+    for reader_case in reference echo stale shared mixed empty stop; do
+      case "$reader_case" in
+        reference) reader_want=0 ;;
+        echo) reader_want=4 ;;
+        stale) reader_want=6 ;;
+        shared) reader_want=2 ;;
+        mixed) reader_want=7 ;;
+        empty) reader_want=5 ;;
+        stop) reader_want=1 ;;
+      esac
+      reader_lib="$reader_cases/$reader_case"
+      [ "$reader_case" != reference ] || reader_lib="$S/src/resources/lib"
+      L="$RG_W/logs/check-readers.$reader_case.log"
+      rg_log "$L" $RG_PY "$H/ux/check_readers_test.py" "$reader_lib"
+      if [ "$reader_want" = 0 ]; then
+        reader_result=$(rg_exact_checks "$L" 29 0 "CHECK-READERS PASSED (0 failed)")
+      else
+        reader_result=$(rg_exact_checks "$L" 29 "$reader_want" "CHECK-READERS FAILED ($reader_want failed)" \
+                        "$H/ux/check_readers.tsv" "$reader_case")
+      fi
+      rg_item "check-readers.$reader_case" "$(rg_say "$reader_result")" "$(rg_rest "$reader_result")"
+    done
+  else
+    rg_item check-readers FAILED "cannot prepare the settings client variants"
+  fi
+  rg_rm "$reader_cases"
   # Hades: the A/B comparison of native Dolby Vision of Check this setup (hades_check.py and hades_check_ui.py of
   # LibreELEC-settings-9073, with stand-ins for Kodi), and the same with 9073 reversed, which must fail
   L=$RG_W/logs/check-ab.log
@@ -1898,6 +2362,16 @@ PY
   L=$RG_W/logs/check-verdict.log
   rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/src/resources/lib "$K"
   rg_item check-verdict "$(rg_say "$(rg_pass "$L" '^ALL PASSED$')")" "$(rg_rest "$(rg_pass "$L" '^ALL PASSED$')") ($(grep -c '^ok:' $L) ok)"
+  # Reversing one change also removes later fixes. Require the failures that
+  # belong to this change and a complete test report, even on a negative run.
+  verdict_failed_for() {
+    local log=$1 prefix
+    shift
+    [ "$(rg_exit "$log")" = 1 ] && [[ $(rg_last "$log") =~ ^FAILED\ \([1-9][0-9]*\)$ ]] || return 1
+    for prefix in "$@"; do
+      grep -a -q "^FAIL: $prefix" "$log" || return 1
+    done
+  }
   rg_fresh $S/without-9087 && cp -a $S/src/. $S/without-9087/
   L=$RG_W/logs/check-verdict.without-9087.log
   for later in $(settings_after 9087); do
@@ -1905,8 +2379,12 @@ PY
   done
   if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9087 < "$(ls $S/le/$P/patches/LibreELEC-settings-9087-*.patch)"; then
     rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/without-9087/resources/lib "$K"
-    [ "$(rg_exit $L)" != 0 ] && rg_item check-verdict.without-9087 PASSED "it fails without 9087: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
-      rg_item check-verdict.without-9087 FAILED "it passes without 9087"
+    if verdict_failed_for "$L" 'frames_dropped: the number' 'frames_skipped: the number' \
+        'frames_gpu: its sentence' 'frames_buffering: its sentence'; then
+      rg_item check-verdict.without-9087 PASSED "confirmed the expected failures without 9087"
+    else
+      rg_item check-verdict.without-9087 FAILED "expected failures missing or test incomplete without 9087"
+    fi
   else rg_item check-verdict.without-9087 FAILED "9087 does not reverse"; fi
   rg_rm $S/without-9087
   # (2.0) ... and with 9250 reversed, which must fail: what to do of the player information that its table of what to
@@ -1918,8 +2396,11 @@ PY
   done
   if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9250 < "$(ls $S/le/$P/patches/LibreELEC-settings-9250-*.patch)"; then
     rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/without-9250/resources/lib "$K"
-    [ "$(rg_exit $L)" != 0 ] && rg_item check-verdict.without-9250 PASSED "it fails without 9250: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
-      rg_item check-verdict.without-9250 FAILED "it passes without 9250"
+    if verdict_failed_for "$L" 'what to do, hdrgmp:' 'what to do, dvthisvideo:'; then
+      rg_item check-verdict.without-9250 PASSED "confirmed the expected failures without 9250"
+    else
+      rg_item check-verdict.without-9250 FAILED "expected failures missing or test incomplete without 9250"
+    fi
   else rg_item check-verdict.without-9250 FAILED "9250 does not reverse"; fi
   rg_rm $S/without-9250
   # (2.0) ... and with 9440 reversed, which must fail: the sentences that Estuary chooses by the argument of their
@@ -1931,8 +2412,13 @@ PY
   done
   if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9440 < "$(ls $S/le/$P/patches/LibreELEC-settings-9440-*.patch)"; then
     rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/without-9440/resources/lib "$K"
-    [ "$(rg_exit $L)" != 0 ] && rg_item check-verdict.without-9440 PASSED "it fails without 9440: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
-      rg_item check-verdict.without-9440 FAILED "it passes without 9440"
+    if verdict_failed_for "$L" 'second_view/slow: Check this setup' 'second_view/dvipt: Check this setup' \
+        'hdr10plus_not_dv/hdr10plus: Check this setup' 'hdr10plus_not_dv/choice: Check this setup' \
+        'hdr10plus_not_dv/nodv: Check this setup'; then
+      rg_item check-verdict.without-9440 PASSED "confirmed the expected failures without 9440"
+    else
+      rg_item check-verdict.without-9440 FAILED "expected failures missing or test incomplete without 9440"
+    fi
   else rg_item check-verdict.without-9440 FAILED "9440 does not reverse"; fi
   rg_rm $S/without-9440
   # (2.0, issue #14) "Drivers that do not start" (system.py of LibreELEC-settings-9251, with stand-ins for Kodi and a
@@ -2065,18 +2551,20 @@ stage_video() {
 # (2.0) the forced lines of a film where its subtitles are off: the picture stream in the language of the audio read
 # hidden in place of the one chosen (forcedstandin), and "None" on a Blu-ray, the language of the audio libbluray will
 # play given as its subtitle language (bdpglang). Each rule before must fail ("exit": its test exits with an error)
+# A mixed PGS track gets a note only for its own objects (pgsobjects). Refreshing the list keeps
+# the chosen track, including selections still in the player queue (streamindex).
 stage_forcedsubs() {
-  check forcedstandin forcedstandin-src bdpglang bdpglang-src
+  check forcedstandin forcedstandin-src bdpglang bdpglang-src pgsobjects streamindex
   must_fail forcedstandin-old-rule exit
   must_fail bdpglang-old-rule exit
-  mutants forcedstandin forcedstandin-src bdpglang bdpglang-src
+  mutants forcedstandin forcedstandin-src bdpglang bdpglang-src pgsobjects streamindex
   mutants_clean
 }
 STAGES="$STAGES forcedsubs"
 stage_chroma() {
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
-  check chroma_step chroma_src chroma_shader copy_dither copy_moved gpu_disjoint disjoint_src precision_src
-  mutants chroma_step chroma_src chroma_shader copy_dither copy_moved gpu_disjoint disjoint_src precision_src
+  check chroma_step chroma_start chroma_src chroma_shader copy_dither copy_moved gpu_disjoint disjoint_src precision_src
+  mutants chroma_step chroma_start chroma_src chroma_shader copy_dither copy_moved gpu_disjoint disjoint_src precision_src
   mutants_clean
 }
 
@@ -2103,13 +2591,14 @@ stage_capture() {
   mutants_clean
 }
 
+# eac3packets checks split packets, their timestamps, priority, seek and drain through IEC 61937.
 stage_cefix() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   FF=$(rg_ff_bridge) || rg_fail "FFmpeg not built"
   # FreeType: the headers of its source in the build folder, the library of the host
   FTINC=$(ls -d "$REGRESS_LE_BUILD"/build/freetype-*/include 2> /dev/null | sort | tail -n 1)
   FTLIB=$(ls /usr/lib/x86_64-linux-gnu/libfreetype.so.6 2> /dev/null | head -n 1)
-  local t="cefix-ae delay_accounting stereo-eye stereo-names font cefix-src eac3burst eac3set_src"
+  local t="cefix-ae delay_accounting stereo-eye stereo-names font cefix-src eac3burst eac3set_src eac3packets"
   if [ -z "$FTINC" ] || [ -z "$FTLIB" ]; then
     rg_item font FAILED "no FreeType: headers '${FTINC:-none}', library '${FTLIB:-none}'"; t=${t/ font/}
   fi
@@ -2237,7 +2726,8 @@ stage_permemory() {
 # (audio/engine.h: when each frame plays, what the engine says of it), and Kodi's tests of the engine that no other
 # stage runs, with address and undefined, and with thread sanitizers; the mutants put back a rule that a fix of the
 # engine replaced, each one caught by the file of tests named there
-AUDIO_TESTS="engine_start.cpp engine_orders.cpp engine_more.cpp engine_sink.cpp engine_sounds.cpp engine_close.cpp
+AUDIO_TESTS="engine_start.cpp engine_orders.cpp engine_more.cpp engine_sink.cpp engine_recovery.cpp
+  engine_sounds.cpp engine_close.cpp
   engine_after_raw.cpp engine_rates.cpp engine_beyond.cpp engine_follow.cpp engine_races.cpp engine_remap.cpp
   engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp engine_sync_raw.cpp"
 AUDIO_KODI="cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
@@ -2348,18 +2838,39 @@ stage_audio() {
   # (2.0: audio-pause_long, a pause longer than the time the output is kept alive, three minutes: alone, not in the
   # whole of audio-asan and audio-tsan)
   local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
-                     audio-pause_long keepalive-src)
-  local -a negative=(audio-sync audio-races audio-remap audio-sink audio-seek_raw audio-pause_pcm audio-sync_raw
-                     audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src)
+                     audio-pause_long keepalive-src dtspackets matpackets alsawrites)
+  local -a negative=(audio-sync audio-races audio-remap audio-sink audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
+                     audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets alsawrites)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   mutants_clean
 }
 
+pulse_monitor_result() {
+  local log=$1 verdict
+  verdict=$(rg_pass "$log" '^PASS operations and startup, sink lists in both orders, no device, cancellation, server errors$')
+  if [ "$(rg_say "$verdict")" = PASSED ]; then
+    verdict=$(rg_pass "$log" '^PASS 32 subscriptions, 64 device changes, 32 late notifications ignored$')
+  fi
+  rg_item pulse-monitor "$(rg_say "$verdict")" "$(rg_rest "$verdict")"
+  [ "$(rg_say "$verdict")" = PASSED ]
+}
+
 stage_devchange() {
+  local pulse_tree result rc=0 pulse_log=$RG_W/logs/pulse-monitor.log
   GT=$(gtest) || rg_fail "googletest of the build folder"
   check ae-actor ae-devchange devchange-src
   mutants ae-actor ae-devchange devchange-src
   mutants_clean
+  pulse_tree=$(kodi) || rg_fail "Kodi source for the PulseAudio monitor"
+  rg_log "$pulse_log" $RG_PY "$H/guiinfo/pulse_monitor_test.py" "$pulse_tree"
+  pulse_monitor_result "$pulse_log" || rc=1
+
+  pulse_log=$RG_W/logs/pulse-write.log
+  rg_log "$pulse_log" $RG_PY "$H/devchange/pulse_write_test.py" "$pulse_tree"
+  result=$(rg_pass "$pulse_log" '^PASS pending writes, packet boundaries, deadlines, terminal states and teardown$')
+  rg_item pulse-write "$(rg_say "$result")" "$(rg_rest "$result")"
+  [ "$(rg_say "$result")" = PASSED ] || rc=1
+  return "$rc"
 }
 
 # libcec <name> <folder of the recipe's tree> <patch left out, or none>: libCEC of the recipe built for the host into
@@ -2621,8 +3132,9 @@ STAGES="$STAGES profiles"
 # the source (scopes/scopes_src.py); the picture profiles in a file (scopes/profilesio_test.cpp); and their mutants
 stage_scopes() {
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
-  check scopes scopes_gl scopes_src profilesio
-  mutants scopes scopes_gl scopes_src profilesio
+  # Exercise the controls and the plotting thread without starting Kodi or using a display.
+  check scopes scopes_gl scopes_src profilesio scopeactions scopepercentiles scopedrawer scopesdr
+  mutants scopes scopes_gl scopes_src profilesio scopeactions scopepercentiles scopedrawer scopesdr
   mutants_clean
 }
 STAGES="$STAGES scopes"
@@ -2641,8 +3153,8 @@ STAGES="$STAGES summary"
 # a converter, in the source (output/declares_src.py); and their mutants
 stage_converter() {
   # Test the converter dialog, SDR menus and per-picture processing with their negative controls.
-  check dvconverter declares_src display
-  mutants dvconverter declares_src
+  check dvconverter converter_paths converter_precision declares_src display
+  mutants dvconverter converter_paths converter_precision declares_src
   mutants_clean
 }
 STAGES="$STAGES converter"
@@ -2749,10 +3261,11 @@ stage_cache() {
 STAGES="$STAGES cache"
 
 # (2.0) a disc image that an address of the internet led to, opened by the stream factory as one on a disk
-# (fix/discimage_src_check.py), with its mutants
+# (fix/discimage_src_check.py), and UDF volumes retired before the application log closes
+# (fix/udf_lifetime_test.cpp), and a return to an SMB video folder (fix/video_share_test.cpp)
 stage_discimage() {
-  check discimage_src
-  mutants discimage_src
+  check discimage_src udf-lifetime udf-lifetime-tsan video-share
+  mutants discimage_src udf-lifetime video-share
   mutants_clean
 }
 STAGES="$STAGES discimage"
@@ -2772,8 +3285,8 @@ stage_jobs() {
     REGRESS_JOBS_CACHE=$(mktemp -d "$RG_W/tmp/jobs.XXXXXXXX") || rg_fail "job manager cache"
     export REGRESS_JOBS_CACHE RG_JOBS
   fi
-  local -a positive=(jobmanager jobmanager-tsan largetexture largetexture-tsan)
-  local -a negative=(jobmanager largetexture)
+  local -a positive=(jobmanager jobmanager-tsan largetexture largetexture-tsan stopsteps stopsteps-tsan)
+  local -a negative=(jobmanager largetexture stopsteps)
   queued_checks "${REGRESS_JOBS_CCACHE:-0}"
   mutants_clean
 }
@@ -2875,6 +3388,56 @@ stage_lipsync() {
 }
 STAGES="$STAGES lipsync"
 
+# For each crop check all eight paths. Retaining a wrong sampling step and
+# leaving the last sample unwritten break the same three pictures for different reasons.
+crop_result() {
+  local log=$1 test=$2 want=$3 name=$4 count final
+  case "$test" in
+    crop_src) count=8; final="CROP-SRC 8 cases, $want failed" ;;
+    crop_gl) count=17; final="CROP-GL 17 cases, 8 paths each, $want failed" ;;
+    *) echo "FAILED unknown crop test"; return ;;
+  esac
+  if ! LC_ALL=C awk -v name="$name" -v count="$count" '
+    /^detail / {
+      if (NF!=13 || count!=17 || $3!~/^(4|6)$/ || $4!~/^(8|10)$/ || $5!~/^[01]$/ ||
+          seen[$3,$4,$5,$6]++ || $7!~/^drawn=[1-9][0-9]*x[1-9][0-9]*$/ ||
+          $8!~/^guard=[0-9]+\/[0-9]+$/ || $9!~/^border=[0-9]+\/[0-9]+$/ ||
+          $11!~/^missing=[0-9]+$/ || $12!~/^phase=[0-9]+$/ || $10!="interior=0" || $13!="reuse=1") bad=1
+      ++rows[$6]
+      ++details
+      guard=($8!="guard=0/0"); border=($9!="border=0/0")
+      missing=($11!="missing=0"); phase=($12!="phase=0")
+      if ($2=="ok") {
+        if (guard || border || missing || phase) bad=1
+      } else if ($2=="FAIL") {
+        ++rejected[$6]
+        if (name=="bounds-four" || name=="bounds-six") {
+          if ($3!=(name=="bounds-four" ? 4 : 6) || !guard || !border || missing || phase) bad=1
+        } else if (name=="bounds-round") {
+          if (!missing || !guard || border) bad=1
+        } else if (name=="bounds-phase") {
+          if (!phase || missing || guard || border) bad=1
+        } else if (name=="bounds-narrow") {
+          if (!border || guard || missing || phase) bad=1
+        } else bad=1
+      } else bad=1
+    }
+    /^(ok|FAIL): / {
+      label=$0; sub(/^[^ ]+ [^ ]+ /, "", label)
+      ++n
+      if ($2!=n || labels[label]++) bad=1
+      loss=(name=="bounds-four" || name=="bounds-six" ? 4 : 8)
+      if (count==17 && (rows[label]!=8 || rejected[label]+0!=($1=="ok:" ? 0 : loss))) bad=1
+    }
+    END {exit (bad || n!=count || details+0!=(count==17 ? 136 : 0))}
+  ' "$log"; then
+    echo "FAILED crop coverage or rejection cause for $name"
+    return
+  fi
+  rg_exact_checks "$log" "$count" "$want" "$final" "$H/repeat/crop.tsv" "$name"
+}
+
+# (2.1) Check the last row and column of the part of the picture drawn by the first pass.
 # (2.0) A picture of the two passes of Kodi's GLES renderer shown again with nothing changed, copied from its last
 # showing (RepeatedPictureGLES.h): each presentation against the same one drawn again, byte for byte, with Kodi's
 # scaler of the tree (Lanczos3, its kernel and its dither) on the software GPU, in each cadence and after each change,
@@ -2884,13 +3447,15 @@ STAGES="$STAGES lipsync"
 eval "build_before_repeat() $(declare -f build | tail -n +2)"
 build() {
   case $1 in
-    repeat_gl|repeat_bench)
+    repeat_gl|repeat_bench|crop_gl)
+      local sample=repeat_gl
+      if [ "$1" = crop_gl ]; then sample=crop_gl; fi
       mkdir -p "$3" && gles=$(glesinc) && $CXX ${WERR:-} -Wshadow $SAN -DHAS_GLES=3 -DFMT_HEADER_ONLY -isystem "$FMT" \
         -I $H/stereo/glstub -I "$2/xbmc" -I "$2/xbmc/cores/VideoPlayer/VideoRenderers" -isystem "$gles" \
-        $H/repeat/repeat_gl_test.cpp "$2/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConvolutionKernels.cpp" \
+        $H/repeat/${sample}_test.cpp "$2/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConvolutionKernels.cpp" \
         /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o "$3/t" \
         > "$3/build.log" 2>&1 < /dev/null ;;
-    repeat_src) mkdir -p "$3" && cp $H/repeat/repeat_src.py "$3/t" ;;
+    repeat_src|crop_src) mkdir -p "$3" && cp "$H/repeat/$1.py" "$3/t" ;;
     *) build_before_repeat "$@" ;;
   esac
 }
@@ -2899,18 +3464,19 @@ run() {
   case $1 in
     repeat_gl) env $RG_GPU_ENV timeout 600 "$3/t" "$2" ;;
     repeat_bench) env $RG_GPU_ENV timeout 900 "$3/t" "$2" bench ;;
-    repeat_src) $RG_PY "$3/t" "$2" ;;
+    repeat_src|crop_src) $RG_PY "$3/t" "$2" ;;
+    crop_gl) env $RG_GPU_ENV timeout 90 "$3/t" "$2" ;;
     *) run_before_repeat "$@" ;;
   esac
 }
 eval "heavy_before_repeat() $(declare -f heavy | tail -n +2)"
-heavy() { case $1 in repeat_gl|repeat_bench) return 0 ;; *) heavy_before_repeat "$1" ;; esac; }
+heavy() { case $1 in repeat_gl|repeat_bench|crop_gl) return 0 ;; *) heavy_before_repeat "$1" ;; esac; }
 stage_repeat() {
   FMT=$(ls -d "$REGRESS_LE_BUILD"/build/libfmt-*/include 2> /dev/null | sort | tail -n 1)
   [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
-  check repeat_gl repeat_src repeat_bench
+  check repeat_gl repeat_src repeat_bench crop_src crop_gl
   grep -a '^BENCH ' $RG_W/logs/repeat_bench.log || true
-  mutants repeat_gl repeat_src
+  mutants repeat_gl repeat_src crop_src crop_gl
   mutants_clean
 }
 STAGES="$STAGES repeat"
@@ -3159,12 +3725,20 @@ STAGES="$STAGES eldparse"
 # (addoncache/package_cache_test.cpp); where CAddonInstallJob asks it, fetches again, refuses a package of another add-on
 # or version before it touches the one installed, and keeps the mark, in the source (addoncache/package_cache_src.py);
 # and their mutants
+# Also exercise directory rescans overlapping a file replacement or removal,
+# including interrupted updates. The fixtures use no real packages.
 eval "build_before_addoncache() $(declare -f build | tail -n +2)"
 build() {
   case $1 in
     addoncache) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$2/xbmc" \
                   $H/addoncache/package_cache_test.cpp -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
     addoncache_src) mkdir -p "$3" && cp $H/addoncache/package_cache_src.py "$3/t" ;;
+    replacement)
+      mkdir -p "$3" && {
+        $RG_PY "$H/addoncache/replacement_gen.py" "$2" "$3" &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -pthread -I "$3" -I "$2/xbmc/addons" \
+            "$H/addoncache/replacement_test.cpp" -o "$3/t"
+      } > "$3/build.log" 2>&1 < /dev/null ;;
     *) build_before_addoncache "$@" ;;
   esac
 }
@@ -3173,6 +3747,7 @@ run() {
   case $1 in
     addoncache) "$3/t" ;;
     addoncache_src) $RG_PY "$3/t" "$2" ;;
+    replacement) timeout 30 "$3/t" ;;
     *) run_before_addoncache "$@" ;;
   esac
 }
@@ -3187,8 +3762,8 @@ pass_re() {
 eval "fail_re_before_addoncache() $(declare -f fail_re | tail -n +2)"
 fail_re() { case $1 in addoncache|addoncache_src) echo '^FAIL: ' ;; *) fail_re_before_addoncache "$@" ;; esac; }
 stage_addoncache() {
-  check addoncache addoncache_src
-  mutants addoncache addoncache_src
+  check addoncache addoncache_src replacement
+  mutants addoncache addoncache_src replacement
   mutants_clean
 }
 STAGES="$STAGES addoncache"

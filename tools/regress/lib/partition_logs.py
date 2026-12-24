@@ -120,15 +120,34 @@ def merge(inventory, parts, split_cache=False):
     return {group: "".join(blocks[group][s] for s in stages) for group, stages in inventory.items()}
 
 
-def accounting(root):
+def accounting(root, jobs=None):
     require((root / "status").read_text() == "0\n", f"worker exit: {root.name}")
-    require(int((root / "memory.peak").read_text()) > 0, "missing memory measurement")
+    peak = int((root / "memory.peak").read_text())
+    require(0 < peak <= 6 * 1024**3, f"invalid peak memory for {root.name}")
+    if jobs is not None:
+        quota, period = map(int, (root / "cpu.max").read_text().split())
+        require(period > 0 and quota == jobs * period, f"wrong CPU quota for {root.name}")
+        high = 5888 if root.name in ("fel", "dvbridge-render") else 5120
+        for file, limit in (("memory.high", high * 1024**2), ("memory.max", 6 * 1024**3),
+                            ("memory.swap.max", 0)):
+            require(int((root / file).read_text()) == limit, f"wrong {file} for {root.name}")
     require(int((root / "memory.swap.peak").read_text()) == 0, "worker swapped")
     for file, keys in (("memory.events", ("oom", "oom_kill", "max")), ("cpu.stat", ("usage_usec",))):
         data = unique([line.split() for line in (root / file).read_text().splitlines()])
         for key in keys:
             require((int(data[key]) > 0) if key == "usage_usec" else (int(data[key]) == 0),
                     f"unexpected {key} in {root.name}")
+
+
+def read_worker(root, task, stages, source, sample=False):
+    group = task.split(".")[0]
+    logs = root / group / "logs"
+    text = (logs / "run.log").read_text()
+    runner = "sample.sh" if sample and group == "kodi-host" else None
+    chunk = parse(text, task, stages, source, runner)
+    ok, verdict = assess(text, stages)
+    require(ok and verdict == (logs / "verdict.txt").read_text(), f"mismatched or failed verdict: {task}")
+    return chunk
 
 
 def collect(folder, inventory, source, sample=False, split_cache=False):
@@ -144,13 +163,7 @@ def collect(folder, inventory, source, sample=False, split_cache=False):
         scope = (root / "cgroup").read_text().strip()
         require(scope and scope not in scopes, "missing or reused cgroup")
         scopes.add(scope)
-        group = task.split(".")[0]
-        logs = root / group / "logs"
-        text = (logs / "run.log").read_text()
-        runner = "sample.sh" if sample and group == "kodi-host" else None
-        chunks[task] = parse(text, task, stages, source, runner)
-        ok, verdict = assess(text, stages)
-        require(ok and verdict == (logs / "verdict.txt").read_text(), f"mismatched or failed verdict: {task}")
+        chunks[task] = read_worker(root, task, stages, source, sample)
     merged = merge(inventory, chunks, split_cache)
     for group, text in merged.items():
         ok, verdict = assess(text, inventory[group])

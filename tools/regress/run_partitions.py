@@ -10,10 +10,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
-from threading import Lock
+from threading import Event, Lock
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -110,15 +111,55 @@ def queue(plan, inventory, catalogue, workers=4):
     require(times.keys() == tasks.keys(), "missing task")
     require(len(plan["source"]) == 2 and all(re.fullmatch(r"[a-f0-9]{40}", v) for v in plan["source"]),
             "two full commit IDs required")
+    for group, stages in inventory.items():
+        check_stages(group, stages)
     return order_queue(times, workers)
+
+
+def runner_path(group):
+    matches = list(HERE.glob(f"*/run-{group}.sh"))
+    require(len(matches) == 1, "missing or ambiguous runner: " + group)
+    script = matches[0]
+    require(not script.is_symlink() and script.resolve().parent.parent == HERE, "unexpected runner path")
+    return script
+
+
+def check_stages(group, expected):
+    """Check the runner's declarations as data, without starting a shell."""
+    script = runner_path(group)
+    init, entries, stages, functions = [], [], [], []
+    for line in script.read_text().splitlines():
+        # Runners declare their list inline or append literal names to STAGES.
+        # Reject new forms explicitly instead of guessing which tests would run.
+        if line.startswith("stage_"):
+            match = re.match(r"^stage_([A-Za-z0-9_+-]+)\s*\(\s*\)", line)
+            if match:
+                functions.append(match[1])
+        if not re.match(r"^(?:rg_init\s|rg_(?:parts_)?main\s|STAGES=)", line):
+            continue
+        words = shlex.split(line, comments=True)
+        if words[0] == "rg_init":
+            init.append(words[1:])
+        elif words[0].startswith("STAGES="):
+            names = words[0].removeprefix("STAGES=").split()
+            require(len(words) == 1 and names and not entries, f"invalid STAGES in {script.name}")
+            if stages:
+                require(names.pop(0) == "$STAGES" and names, f"expected STAGES append in {script.name}")
+            stages.extend(names)
+        else:
+            parts = {"boot": ["wake", "flash"], "kodi-host": ["audio", "mode48"]}.get(group)
+            prefix = ["rg_parts_main", *parts] if parts else ["rg_main"]
+            require(words[:-2] == prefix and words[-1] == "$@", f"unexpected runner arguments in {script.name}")
+            names = stages if words[-2] == "$STAGES" else words[-2].split()
+            entries.append(names)
+    require(init == [[group]] and len(entries) == 1, f"unexpected runner declaration in {script.name}")
+    require(entries[0] == list(expected), f"stage inventory or order changed in {group}")
+    require(sorted(functions) == sorted(expected), f"missing, extra or duplicate stage function in {group}")
 
 
 def command(task, split_cache=False):
     group, _, part = task.partition(".")
-    matches = list(HERE.glob(f"*/run-{group}.sh"))
-    require(len(matches) == 1, "missing or ambiguous runner: " + task)
-    script = matches[0]
-    require(not script.is_symlink() and script.resolve().parent.parent == HERE, "unexpected runner path")
+    script = runner_path(group)
     require(task != "kodi-host.cache" or split_cache, "no cache worker in this plan")
     if task == "kodi-host.core" and split_cache:
         return [str(script), "part", "core", "--separate-cache"]
@@ -153,7 +194,7 @@ def launch(root, task, args, jobs):
     (folder/"time").write_text(f"wall={seconds:.3f} exit={result.returncode}\n")
     (folder/"status").write_text(str(result.returncode)+"\n")
     progress("done", task, result.returncode, round(seconds, 2))
-    logs.accounting(folder)
+    logs.accounting(folder, jobs)
 
 
 class CapacityGate:
@@ -191,7 +232,7 @@ class CapacityGate:
             self.epoch, self.admitted = stamp, 0
         return data["state"]
 
-    def wait(self, reserve=True, timeout=180):
+    def wait(self, reserve=True, timeout=180, stop=None):
         # Serialize admission, never the workers. Account for jobs launched since the last sample.
         with self.lock:
             require(not self.failed, "capacity check already failed")
@@ -199,6 +240,8 @@ class CapacityGate:
             end = time.monotonic() + timeout
             waiting = False
             while True:
+                if stop is not None and stop.is_set():
+                    return
                 state = self.read()
                 if state == "ready" and (not reserve or available_kib() >= (3 + 6*(self.admitted + 1))*1024**2):
                     if reserve:
@@ -211,7 +254,10 @@ class CapacityGate:
                     progress("waiting for capacity")
                     waiting = True
                 require(time.monotonic() < end, "capacity hold timed out")
-                time.sleep(1)
+                if stop is None:
+                    time.sleep(1)
+                else:
+                    stop.wait(1)
 
 
 def available_kib():
@@ -219,28 +265,46 @@ def available_kib():
                 if v.startswith("MemAvailable:"))
 
 
-def dispatch(root, cmds, slots, jobs, capacity_file=None):
+def dispatch(root, cmds, slots, jobs, capacity_file=None, verify=None):
     limits(slots, jobs, available_kib(), len(os.sched_getaffinity(0)))
     require(not root.exists() and not root.with_name(root.name+"-checked").exists(), "use a new directory")
     gate = CapacityGate(capacity_file, root) if capacity_file is not None else None
     if gate:
         gate.wait(reserve=False)
 
-    def start(task, args):
-        if gate:
-            gate.wait()
-        launch(root, task, args, jobs)
+    # A thread claims only one task at a time. A failed worker closes admission
+    # before returning to the pool, even if a peer is waiting for capacity.
+    stop = Event()
+    claim = Lock()
+    pending = iter(cmds.items())
+
+    def worker():
+        while True:
+            with claim:
+                if stop.is_set():
+                    return
+                item = next(pending, None)
+                if item is None:
+                    return
+            task, args = item
+            try:
+                if gate:
+                    gate.wait(stop=stop)
+                if stop.is_set():
+                    return
+                launch(root, task, args, jobs)
+                if verify is not None:
+                    verify(task)
+            except Exception as exc:
+                stop.set()
+                progress("failed", task, str(exc))
+                raise
 
     root.mkdir(mode=0o700)
-    errors = []
     with ThreadPoolExecutor(max_workers=slots) as pool:
-        work = {pool.submit(start, task, args):task for task, args in cmds.items()}
-        for result in as_completed(work):
-            try:
-                result.result()
-            except (ValueError, KeyError, OSError) as exc:
-                errors.append((work[result], str(exc)))
-    require(not errors, f"failed workers: {errors}")
+        workers = [pool.submit(worker) for _ in range(min(slots, len(cmds)))]
+        for result in as_completed(workers):
+            result.result()
     if gate:
         gate.read()
 
@@ -304,7 +368,14 @@ def main():
         enable_reuse()
     os.umask(0o077)
     root = opts.run.resolve()
-    dispatch(root, cmds, opts.lanes, opts.jobs, opts.capacity_file)
+    stages = logs.partition(inventory, split_cache)
+
+    def verify(task):
+        # Catch a bad inventory or verdict before starting more work. The
+        # complete report still checks every file and the combined coverage.
+        logs.read_worker(root / task, task, stages[task], plan["source"])
+
+    dispatch(root, cmds, opts.lanes, opts.jobs, opts.capacity_file, verify)
     logs.report(root, inventory, plan["source"], split_cache=split_cache)
     print("Verified the selected batch only.")
 
