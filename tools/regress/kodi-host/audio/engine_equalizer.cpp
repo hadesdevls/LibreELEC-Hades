@@ -45,21 +45,53 @@ struct Equalizer : EngineTest
     m_stream.reset();
     Device::Get().Clear();
   }
-  // The loudest sample that the device was given, and its last one that sounds.
-  std::pair<float, float> Level(unsigned int rate)
+  struct Levels
   {
-    float loudest = 0, last = 0;
+    float loudest{0}, first{0}, last{0}; // the first and the last sample that sound
+  };
+  static Levels Level(unsigned int rate)
+  {
+    Levels heard;
     for (const Piece& p : Device::Get().Pieces())
       if (!p.raw && p.rate == rate)
         for (size_t i = 0; i + 4 <= p.data.size(); i += 4)
         {
           float value;
           memcpy(&value, &p.data[i], 4);
-          loudest = std::max(loudest, std::abs(value));
-          if (std::abs(value) > 0.01f)
-            last = value;
+          heard.loudest = std::max(heard.loudest, std::abs(value));
+          if (std::abs(value) <= 0.01f)
+            continue;
+          if (heard.first == 0)
+            heard.first = value;
+          heard.last = value;
         }
-    return {loudest, last};
+    return heard;
+  }
+  // The largest step between two samples of the first speaker, where the sound
+  // is continuous. The engine can add silence on a loaded computer.
+  static double LargestStep()
+  {
+    double largest = 0;
+    bool joined = false;
+    float last = 0;
+    for (const Piece& p : Device::Get().Pieces())
+    {
+      if (!Sounds(p))
+      {
+        joined = false;
+        continue;
+      }
+      for (size_t i = 0; i + 4 <= p.data.size(); i += p.frameSize)
+      {
+        float value;
+        memcpy(&value, &p.data[i], 4);
+        if (joined)
+          largest = std::max(largest, std::abs(static_cast<double>(value) - last));
+        joined = true;
+        last = value;
+      }
+    }
+    return largest;
   }
   static constexpr float LOWERED = 0.250594f; // 0.5 at -6 dB
 };
@@ -76,7 +108,7 @@ TEST_F(Equalizer, EveryOpeningPlaysTheFilters)
   {
     SCOPED_TRACE(rate);
     ASSERT_NO_FATAL_FAILURE(Play(rate, layout, 400));
-    EXPECT_NEAR(LOWERED, Level(rate).second, 0.001);
+    EXPECT_NEAR(LOWERED, Level(rate).last, 0.001);
     const auto state = control.Get();
     ASSERT_TRUE(state.output);
     EXPECT_EQ(rate, state.output->sampleRate);
@@ -91,8 +123,8 @@ TEST_F(Equalizer, EveryOpeningPlaysTheFilters)
   m_ae->Resume();
   Device::Get().Clear();
   FeedPcm(600);
-  EXPECT_NEAR(LOWERED, Level(48000).second, 0.001);
-  EXPECT_LT(Level(48000).first, 0.3f);
+  EXPECT_NEAR(LOWERED, Level(48000).last, 0.001);
+  EXPECT_LT(Level(48000).loudest, 0.3f);
 }
 
 // The sink opens the device again by itself after a pause that closed it.
@@ -111,8 +143,52 @@ TEST_F(Equalizer, ADeviceClosedWhileIdleComesBackWithTheFilters)
   m_stream->Resume();
   ASSERT_TRUE(WaitFor([&] { return Heard(); }, 2500));
   FeedPcm(300);
-  EXPECT_LT(Level(48000).first, 0.3f);
-  EXPECT_NEAR(LOWERED, Level(48000).second, 0.001);
+  EXPECT_LT(Level(48000).loudest, 0.3f);
+  EXPECT_NEAR(LOWERED, Level(48000).last, 0.001);
+}
+
+// On, another file, off and undo, one after another, in the middle of a tone of
+// 101 Hz. Its own largest step is 0.0033, and such a change at once is 0.1.
+TEST_F(Equalizer, ChangesWhileItPlaysDoNotClick)
+{
+  MakePcm(false);
+  auto& control = Engine().Equalizer();
+  const auto session = control.Get().session;
+  size_t frame = 0;
+  std::vector<float> data(480 * 2);
+  const double end = NowMs() + 1500;
+  int changes = 0;
+  double next = NowMs() + 200;
+  while (NowMs() < end)
+  {
+    if (NowMs() >= next && changes < 4)
+    {
+      next += 200;
+      if (changes == 0)
+        ASSERT_NO_FATAL_FAILURE(Apply("Preamp: -6 dB\nFilter: ON LSC Fc 105 Hz Gain -3 dB Q 0.7"));
+      else if (changes == 1)
+        ASSERT_NO_FATAL_FAILURE(Apply("Preamp: -20 dB"));
+      else if (changes == 2)
+        ASSERT_TRUE(control.Set(session, {control.Get().choice.filters, false}));
+      else
+        ASSERT_TRUE(control.Undo(session));
+      ++changes;
+    }
+    if (m_stream->GetSpace() < data.size() * sizeof(float))
+    {
+      std::this_thread::sleep_for(5ms);
+      continue;
+    }
+    for (size_t i = 0; i < 480; ++i, ++frame)
+      data[2 * i] = data[2 * i + 1] =
+          static_cast<float>(0.25 * std::sin(2 * M_PI * 101 * static_cast<double>(frame) / 48000));
+    const uint8_t* planes[1] = {reinterpret_cast<uint8_t*>(data.data())};
+    m_stream->AddData(planes, 0, 480, nullptr);
+  }
+  EXPECT_EQ(4, changes);
+  const double step = LargestStep();
+  EXPECT_GT(step, 0.0032);
+  EXPECT_LT(step, 0.0034);
 }
 
 // A user who signs out takes the filters along.
@@ -120,11 +196,12 @@ TEST_F(Equalizer, TheNextUserStartsWithoutFilters)
 {
   ASSERT_NO_FATAL_FAILURE(Apply("Preamp: -6 dB"));
   ASSERT_NO_FATAL_FAILURE(Play(48000, AE_CH_LAYOUT_2_0, 400));
-  EXPECT_NEAR(LOWERED, Level(48000).second, 0.001);
+  EXPECT_NEAR(LOWERED, Level(48000).last, 0.001);
   Stop();
   Engine().Equalizer().Leave();
   ASSERT_NO_FATAL_FAILURE(Play(48000, AE_CH_LAYOUT_2_0, 400));
-  EXPECT_NEAR(0.5f, Level(48000).second, 0.001);
+  EXPECT_NEAR(0.5f, Level(48000).first, 0.001);
+  EXPECT_NEAR(0.5f, Level(48000).last, 0.001);
 }
 
 TEST_F(Equalizer, PassthroughKeepsItsBytes)

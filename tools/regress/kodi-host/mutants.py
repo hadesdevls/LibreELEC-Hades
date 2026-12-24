@@ -4277,6 +4277,18 @@ MUTANTS = [
     m('peq-seek-keeps-tail', AEU + 'AEPeqProcessor.cpp',
       [('    std::fill(speaker.states.begin(), speaker.states.end(), State{});', '    (void)speaker;')],
       {'cefix-ae': 2}),
+    # A change while it plays: a passage of 20 ms, which the next change and a new program respect.
+    m('peq-change-at-once', AEU + 'AEPeqProcessor.cpp', [('  m_fadeLeft = m_fadeFrames;\n', '')],
+      {'cefix-ae': 6, 'audio-equalizer': 2}),
+    m('peq-change-in-1-ms', AEU + 'AEPeqProcessor.h', [('FADE_SECONDS = 0.02;', 'FADE_SECONDS = 0.001;')],
+      {'cefix-ae': 6}),
+    m('peq-change-with-corners', AEU + 'AEPeqProcessor.cpp', [('t * t * (3 - 2 * t)', '1')],
+      {'cefix-ae': 6}),
+    m('peq-change-cuts-another', AEU + 'AEPeqControl.cpp',
+      [('  if (playing && active && active->Fading())\n    return;\n', '')], {'cefix-ae': 2}),
+    m('audio-equalizer-fades-into-a-new-program', AAE,
+      [('[](const auto* stream) { return stream->m_started; }', '[](const auto*) { return true; }')],
+      {'audio-equalizer': 4}),
     # One choice for every output: another rate, other speakers, a device that closed.
     m('audio-equalizer-one-output', AEU + 'AEPeqControl.cpp',
       [('  m_state.output = std::move(output);\n', '  m_state.output = std::move(output);\n  if (!m_state.output)\n    m_state.choice = {};\n')],

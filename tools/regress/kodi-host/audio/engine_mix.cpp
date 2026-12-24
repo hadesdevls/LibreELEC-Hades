@@ -145,15 +145,19 @@ public:
 
   size_t Available() const { return m_silenceBuffers->m_freeSamples.size(); }
 
-  // As when the user applies the filters of a file.
-  bool Equalize(const std::string& text)
+  // As when the user applies the filters of a file, before or while it plays.
+  bool Equalize(const std::string& text, bool playing = false)
   {
     using namespace AE::PEQ;
     ConfigureEqualizer();
     auto file = Import(text);
     auto* filters = std::get_if<Filters>(&file);
-    return filters && Equalizer().Set(Equalizer().Get().session,
-                                      {std::make_shared<const Filters>(std::move(*filters)), true});
+    if (!filters || !Equalizer().Set(Equalizer().Get().session,
+                                     {std::make_shared<const Filters>(std::move(*filters)), true}))
+      return false;
+    if (!playing)
+      Equalizer().Exchange(m_filters, false);
+    return true;
   }
 
   // Without an encoder, what it would be given goes on to the device.
@@ -804,6 +808,9 @@ TEST(AudioMix, OnlyPcmWithTheEqualizerOnIsFiltered)
   ASSERT_TRUE(mixer.Encode(false));
   EXPECT_EQ(filtered, left(FIRST));
   ASSERT_TRUE(control.Set(control.Get().session, {control.Get().choice.filters, false}));
+  EXPECT_LT(left(FIRST), filtered + 0.001f);
+  for (int block = 1; block < 10; ++block)
+    left(FIRST);
   EXPECT_EQ(FIRST, left(FIRST));
 }
 
@@ -936,20 +943,25 @@ TEST(AudioMix, APauseKeepsTheSoundAsItWasMade)
       if (leave)
         mixer.Equalizer().Leave();
       else
-        ASSERT_TRUE(mixer.Equalize("Preamp: -12 dB"));
+        ASSERT_TRUE(mixer.Equalize("Preamp: -12 dB", true));
       ASSERT_TRUE(mixer.Resume(first));
       while (auto* buffer = mixer.Copy())
         writer.Play(buffer);
       EXPECT_EQ(mixed, device.heard);
 
-      auto* next = step(FIRST);
-      ASSERT_TRUE(next);
-      const double level = FIRST * (leave ? 1 : std::pow(10.0, -0.6));
-      if (type == AE_FMT_FLOAT)
-        EXPECT_NEAR(level, Sample(*next->pkt, 0, 0), 1.e-7);
-      else
-        EXPECT_NEAR(32768 * level, reinterpret_cast<const int16_t*>(next->pkt->data[0])[0], 1);
-      next->Return();
+      // The pause took nothing from the passage to the new level.
+      for (int block = 0; block <= 10; ++block)
+      {
+        auto* next = step(FIRST);
+        ASSERT_TRUE(next);
+        const double level = FIRST * (block ? leave ? 1 : std::pow(10.0, -0.6) : std::pow(10.0, -0.3));
+        if (block == 0 || block == 10)
+          EXPECT_NEAR(level, type == AE_FMT_FLOAT
+                                 ? Sample(*next->pkt, 0, 0)
+                                 : reinterpret_cast<const int16_t*>(next->pkt->data[0])[0] / 32768.0,
+                      type == AE_FMT_FLOAT ? 1.e-7 : 1 / 32768.0);
+        next->Return();
+      }
     }
 }
 
