@@ -140,13 +140,14 @@ need('!window->LutHalf()' in body(dialog, 'void CGUIDialogHadesPicture::FrameMov
      'Aside(false);\n        return true;' in body(dialog, 'bool CGUIDialogHadesPicture::OnAction('),
      'the window does not come back after the comparison')
 
-# with a film playing it is at the side of it, in both skins, and the player controls make way for it
+# it is at the side, in both skins, with a film playing and without one (the window that a viewer knows, whichever way
+# it was opened), and the player controls make way for it
 need('{"hadespicture", WINDOW_DIALOG_HADES_PICTURE}' in read('xbmc/input/WindowTranslator.cpp'), 'the window has no name for the skins')
 for name, place, layout in (('Estuary', os.path.join(K, 'addons/skin.estuary/xml'), 'DialogSettingsAside'), ('Hades', THEME, 'HadesSettingsAside')):
     pages = {f: open(os.path.join(place, f), encoding='utf-8').read() for f in ('DialogSettings.xml', 'Includes_SettingsDialog.xml', 'VideoOSD.xml')}
     named = dict(re.findall(r'<expression name="(\w+)">([^<]*)</expression>', pages['Includes_SettingsDialog.xml']))
     aside = re.findall(r'<include condition="\$EXP\[(\w+)\]">%s</include>' % layout, pages['DialogSettings.xml'])
-    need(len(aside) == 1 and '[Window.IsActive(hadespicture) + Player.HasVideo]' in named.get(aside[0], ''), f'{name}: the window is over the film')
+    need(len(aside) == 1 and 'Window.IsActive(hadespicture)' in named.get(aside[0], '').split(' | '), f'{name}: the window is not always at the side')
     need('| Window.IsVisible(hadespicture) |' in pages['VideoOSD.xml'], f'{name}: the player controls stay over the window')
 timers = read('addons/skin.estuary/xml/Timers.xml')
 need(timers.count('!Window.IsActive(hadespicture)') == 1 and timers.count('| Window.IsActive(hadespicture) |') == 1, 'the player controls go by themselves under it')
