@@ -3,6 +3,7 @@
 // The player's audio sink (CAudioSinkAE) on the real engine: a packet that waits for room while
 // the engine is suspended (the display reset as a video closes), and the close of the stream
 #include "engine.h"
+#include "engine_source.h"
 
 #include "cores/AudioEngine/Utils/TrueHDTimes.h"
 #include "cores/VideoPlayer/AudioSinkAE.h"
@@ -47,6 +48,41 @@ DVDAudioFrame Frame(std::vector<float>& data)
   return frame;
 }
 } // namespace
+
+using HighRateVideo = SourceOutput<SinkAE>;
+
+TEST_F(HighRateVideo, SamePcmFormatFromDifferentDecoders)
+{
+  CDVDClock clock;
+  CAudioSinkAE sink(&clock);
+  std::vector<float> data;
+  DVDAudioFrame frame = Frame(data);
+  frame.format.m_sampleRate = 352800;
+  frame.nb_frames = 35280;
+  data.assign(frame.nb_frames * 2, 0.5f);
+  frame.data[0] = reinterpret_cast<uint8_t*>(data.data());
+  auto play = [&](AVCodecID codec, unsigned int expected)
+  {
+    frame.format.m_streamInfo.m_pcmSource = PcmSourceForRate(codec, frame.format.m_sampleRate);
+    ASSERT_FALSE(sink.IsValidFormat(frame));
+    sink.Destroy(false);
+    ASSERT_TRUE(sink.Create(frame, codec, false));
+    ASSERT_TRUE(sink.IsValidFormat(frame));
+    // The first packet of each new timeline has a presentation time of zero.
+    clock.Discontinuity(0);
+    sink.Resume();
+    for (int i = 0; i < 7; ++i)
+    {
+      frame.pts = i * frame.duration;
+      ASSERT_EQ(frame.nb_frames, sink.AddPackets(frame));
+    }
+    RequireSound(expected);
+    sink.Drain();
+  };
+  ASSERT_NO_FATAL_FAILURE(play(AV_CODEC_ID_DSD_LSBF_PLANAR, 176400));
+  ASSERT_NO_FATAL_FAILURE(play(AV_CODEC_ID_PCM_F32LE, 192000));
+  sink.Destroy(true);
+}
 
 // The audio thread gives packets as the player has it; the stream is closed as
 // CVideoPlayerAudio::CloseStream() closes it when the end is not played out

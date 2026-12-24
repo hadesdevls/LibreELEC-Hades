@@ -4,6 +4,7 @@
 // is the test's: the methods of CAudioDecoder, of the tree's header, give numbered frames at once. The services that
 // it asks for and that are not under test are in pstubs/ (run-kodi-host.sh, audio-paplayer).
 #include "engine.h"
+#include "engine_source.h"
 
 #include "FileItem.h"
 #include "ServiceBroker.h"
@@ -179,11 +180,17 @@ CAudioDecoder::~CAudioDecoder()
 {
   Destroy();
 }
-bool CAudioDecoder::Create(const CFileItem&, int64_t seekOffset, int, const std::atomic<bool>*)
+bool CAudioDecoder::Create(const CFileItem& item, int64_t seekOffset, int, const std::atomic<bool>*)
 {
   auto* codec = new TestCodec;
   codec->m_format.m_dataFormat = AE_FMT_FLOAT;
   codec->m_format.m_sampleRate = RATE;
+  if (item.GetPath() == "high-dsd.test" || item.GetPath() == "high-pcm.test")
+  {
+    codec->m_format.m_sampleRate = 352800;
+    const auto id = item.GetPath() == "high-dsd.test" ? AV_CODEC_ID_DSD_LSBF : AV_CODEC_ID_PCM_F32LE;
+    codec->m_format.m_streamInfo.m_pcmSource = PcmSourceForRate(id, 352800);
+  }
   codec->m_format.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
   codec->m_bitsPerSample = 32;
   codec->m_TotalTime = 600000;
@@ -301,6 +308,26 @@ struct MusicPlayerTest : EngineTest
   }
   std::unique_ptr<RecordingAE> m_recording;
 };
+
+using HighRateMusic = SourceOutput<MusicPlayerTest>;
+
+TEST_F(HighRateMusic, MusicUsesTheDecoderSource)
+{
+  Callback callback;
+  PAPlayer player(callback);
+  ASSERT_TRUE(player.OpenFile(CFileItem("high-dsd.test"), CPlayerOptions{}));
+  RequireSound(176400);
+  player.CloseFile();
+}
+
+TEST_F(HighRateMusic, SamePcmRateFromANativeTrack)
+{
+  Callback callback;
+  PAPlayer player(callback);
+  ASSERT_TRUE(player.OpenFile(CFileItem("high-pcm.test"), CPlayerOptions{}));
+  RequireSound(192000);
+  player.CloseFile();
+}
 
 // A pause of the music player while its stream holds less than the fade: from when the engine takes a period of it
 // until the player's thread has caught up. The thread is held there, as on a loaded host, until the pause sets the
