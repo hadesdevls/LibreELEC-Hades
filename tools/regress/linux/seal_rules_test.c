@@ -665,7 +665,7 @@ int main(void)
   CHECK(!hades_seal_usb_driver_ok("ftdi_sio"));
   CHECK(!hades_seal_usb_driver_ok("um"));
 
-  // EFI: BootNext to this entry or to Windows, deleted; DUMMY; the rest only as it is already, never nonblocking
+  // EFI: BootNext to an entry that the seal names, deleted; DUMMY; the rest only as it is already, never nonblocking
   CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_this, allowed, 2, false, false) == ALLOW);
   CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_windows, allowed, 2, false, false) == ALLOW);
   CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_this, allowed, 2, true, false) == ALLOW);
@@ -678,6 +678,27 @@ int main(void)
   CHECK(hades_seal_efi_rule(ucs2("BootNext"), SHIM, 7, 2, to_other, allowed, 2, false, false) == IF_SAME); // not the global one
   CHECK(hades_seal_efi_rule(ucs2("BootNex"), GLOBAL, 7, 2, to_other, allowed, 2, false, false) == IF_SAME);
   CHECK(hades_seal_efi_rule(ucs2("BootNextX"), GLOBAL, 7, 2, to_other, allowed, 2, false, false) == IF_SAME);
+  // its list, as the init writes it: up to 10 entries of 4 hexadecimal digits each, or none of it is taken
+  {
+    u16 out[16];
+    memset(out, 0, sizeof(out));
+    CHECK(hades_seal_bootnext_list("0003", out) == 1 && out[0] == 3);
+    CHECK(hades_seal_bootnext_list("0003,0a2F", out) == 2 && out[0] == 3 && out[1] == 0x0a2f);
+    CHECK(hades_seal_bootnext_list("0000,0001,0002,0003,0004,0005,0006,0007,0008,FFFF", out) == 10 && out[0] == 0 &&
+          out[8] == 8 && out[9] == 0xffff);
+    CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, "\xff\xff", out, 10, false, false) == ALLOW); // the last
+    CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, "\xff\xff", out, 9, false, false) == REFUSE);
+    CHECK(hades_seal_bootnext_list("0000,0001,0002,0003,0004,0005,0006,0007,0008,0009,000A", out) == -EINVAL); // 11
+    CHECK(hades_seal_bootnext_list("", out) == -EINVAL);
+    CHECK(hades_seal_bootnext_list("3\0\0\0", out) == -EINVAL);     // not 4 digits
+    CHECK(hades_seal_bootnext_list("0x03", out) == -EINVAL);
+    CHECK(hades_seal_bootnext_list("000G", out) == -EINVAL);
+    CHECK(hades_seal_bootnext_list("0003,\0\0\0\0", out) == -EINVAL); // a comma, and nothing after it
+    CHECK(hades_seal_bootnext_list("0003,,0004", out) == -EINVAL);
+    CHECK(hades_seal_bootnext_list("00030004", out) == -EINVAL);     // no comma
+    CHECK(hades_seal_bootnext_list("0003 0004", out) == -EINVAL);
+    CHECK(hades_seal_bootnext_list("0003\n", out) == -EINVAL);
+  }
   // DUMMY: only from the kernel's own collection of garbage (arch/x86/platform/efi/quirks.c), with its attributes
   CHECK(hades_seal_efi_rule(ucs2("DUMMY"), DUMMY, 7, 4, four, allowed, 2, false, true) == ALLOW);
   CHECK(hades_seal_efi_rule(ucs2("DUMMY"), DUMMY, 7, 0, NULL, allowed, 2, false, true) == ALLOW); // deleted by it

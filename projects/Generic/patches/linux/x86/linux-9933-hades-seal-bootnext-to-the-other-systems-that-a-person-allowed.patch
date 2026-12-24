@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:46:27 +0000
+Subject: [PATCH] hades-seal: BootNext to the other systems that a person
+ allowed
+
+Once sealed, BootNext may name the entry of this system or the one of
+Windows, and the seal had room for those two. A person may now allow a
+restart into another system of the PC (SteamOS, another Linux) with a yes
+at the computer, and the init names those entries as well.
+
+The list of the line of the init, bootnext=, takes up to 10 entries. It is
+read by a rule of its own (hades_seal_bootnext_list), tested on the build
+host as the others are: 4 hexadecimal digits each, as the firmware numbers
+them, with a comma in between. A list of any other form, or a longer one,
+is refused whole, and the kernel log says so. (Before, a number of another
+form was taken as well, and a refused list was not told.)
+
+What the kernel lets through does not change: BootNext, to an entry of the
+list, and nothing else of the firmware.
+---
+ arch/x86/platform/efi/efi_64.c          |  2 +-
+ drivers/firmware/efi/runtime-wrappers.c |  2 +-
+ include/linux/hades_seal.h              |  3 +-
+ include/linux/hades_seal_rules.h        | 51 ++++++++++++++++++++++++-
+ security/hades/Kconfig                  |  3 +-
+ security/hades/seal.c                   | 19 ++++-----
+ 6 files changed, 65 insertions(+), 15 deletions(-)
+
+diff --git a/arch/x86/platform/efi/efi_64.c b/arch/x86/platform/efi/efi_64.c
+index 72d2b5a..05fcdd5 100644
+--- a/arch/x86/platform/efi/efi_64.c
++++ b/arch/x86/platform/efi/efi_64.c
+@@ -636,7 +636,7 @@ efi_thunk_set_variable(efi_char16_t *name, efi_guid_t *vendor,
+ 	efi_status_t status;
+ 	unsigned long flags;
+ 
+-	/* Hades: once sealed, BootNext to this entry or to Windows, and nothing else */
++	/* Hades: once sealed, BootNext to an entry that the seal names, and nothing else */
+ 	status = hades_seal_efi_set_variable(name, vendor, attr, data_size, data,
+ 					     false);
+ 	if (status != EFI_SUCCESS)
+diff --git a/drivers/firmware/efi/runtime-wrappers.c b/drivers/firmware/efi/runtime-wrappers.c
+index f530350..d358144 100644
+--- a/drivers/firmware/efi/runtime-wrappers.c
++++ b/drivers/firmware/efi/runtime-wrappers.c
+@@ -504,7 +504,7 @@ static efi_status_t virt_efi_set_variable(efi_char16_t *name,
+ {
+ 	efi_status_t status;
+ 
+-	/* Hades: once sealed, BootNext to this entry or to Windows, and nothing else */
++	/* Hades: once sealed, BootNext to an entry that the seal names, and nothing else */
+ 	status = hades_seal_efi_set_variable(name, vendor, attr, data_size, data,
+ 					     false);
+ 	if (status != EFI_SUCCESS)
+diff --git a/include/linux/hades_seal.h b/include/linux/hades_seal.h
+index d293334..8f7a318 100644
+--- a/include/linux/hades_seal.h
++++ b/include/linux/hades_seal.h
+@@ -11,7 +11,8 @@
+  *     partitions, no command that writes or reads its sectors through SCSI,
+  *     ATA, NVMe or MMC pass-through, no other driver for its USB device;
+  *   - nothing on /flash changes but the diagnostics (hades-diag);
+- *   - no EFI variable is written but BootNext, to this entry or to Windows;
++ *   - no EFI variable is written but BootNext, to this entry, to Windows or
++ *     to a system that a person allowed at the computer;
+  *   - the key of the PC (its slot in /storage), when there is one, is not
+  *     opened, changed or read from the disk;
+  *   - a device gets firmware only from the system image, the image's own
+diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
+index 775b974..54309ee 100644
+--- a/include/linux/hades_seal_rules.h
++++ b/include/linux/hades_seal_rules.h
+@@ -306,6 +306,53 @@ enum hades_seal_efi_verdict {
+ 	HADES_SEAL_EFI_IF_SAME,
+ };
+ 
++/*
++ * The boot entries that BootNext may name once sealed: the one of this
++ * system, the one of Windows, and up to 8 of other systems, each allowed by a
++ * person at the computer. The init names them (bootnext= of its line) as the
++ * firmware numbers them: 4 hexadecimal digits each, with a comma in between.
++ * Returns how many there are in @list, written to @out, or -EINVAL when it is
++ * not such a list or names more than HADES_SEAL_BOOTNEXT_MAX: nothing is
++ * taken from a list that is not understood whole.
++ */
++#define HADES_SEAL_BOOTNEXT_MAX	10
++
++static inline int hades_seal_hex_digit(char c)
++{
++	if (c >= '0' && c <= '9')
++		return c - '0';
++	if (c >= 'a' && c <= 'f')
++		return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F')
++		return c - 'A' + 10;
++	return -1;
++}
++
++static inline int hades_seal_bootnext_list(const char *list, u16 *out)
++{
++	int n = 0;
++
++	for (;;) {
++		u16 entry = 0;
++		int i;
++
++		if (n == HADES_SEAL_BOOTNEXT_MAX) /* seal-check: bootnext-list-max */
++			return -EINVAL;
++		for (i = 0; i < 4; i++) {
++			int digit = hades_seal_hex_digit(*list++);
++
++			if (digit < 0) /* seal-check: bootnext-list-digit */
++				return -EINVAL;
++			entry = entry << 4 | digit;
++		}
++		out[n++] = entry;
++		if (!*list)
++			return n;
++		if (*list++ != ',') /* seal-check: bootnext-list-comma */
++			return -EINVAL;
++	}
++}
++
+ static inline bool hades_seal_ucs2_is(const u16 *name, const char *ascii)
+ {
+ 	while (*ascii) {
+@@ -341,8 +388,8 @@ static inline bool hades_seal_guid_is_hades(const u8 *guid)
+  * efivarfs, a driver, the kernel). Refused: one of Hades' own GUID, and any
+  * append. Let through:
+  *   - BootNext, non-volatile and seen by the firmware and the system (7),
+- *     with one of the entries that the init named when it sealed (this one
+- *     and the one of Windows), or deleted;
++ *     with one of the entries that the init named when it sealed (@allowed:
++ *     hades_seal_bootnext_list), or deleted;
+  *   - the variable "DUMMY" with which the kernel makes the firmware collect
+  *     its garbage (arch/x86/platform/efi/quirks.c), only from there
+  *     (@kernel_dummy) and with the attributes that it gives it: not from
+diff --git a/security/hades/Kconfig b/security/hades/Kconfig
+index 0bb7b76..ef89853 100644
+--- a/security/hades/Kconfig
++++ b/security/hades/Kconfig
+@@ -12,7 +12,8 @@ config SECURITY_HADES_SEAL
+ 	  slot of the key, sends it a pass-through command that is not on a
+ 	  list of those that only read what the disk says of itself, changes
+ 	  the boot partition but for the diagnostics, or writes an EFI
+-	  variable but BootNext to this entry or to Windows; a device gets
++	  variable but BootNext to this entry, to Windows or to a system that
++	  a person allowed at the computer; a device gets
+ 	  firmware only from the system image, and none is sent new firmware
+ 	  of its own. A disk that comes
+ 	  back after the seal is guarded until its partitions say what it is.
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index 7e5b80f..df0349f 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -6,7 +6,7 @@
+  *
+  * The init seals by writing one line to /sys/kernel/security/hades/seal:
+  *   flash=<path> firmware=<path> [storage=<path>] [slot=<path>] [drive=<path>]
+- *   [bootnext=<hex>[,<hex>]] [writable=<PARTUUID>[,<PARTUUID>...]]
++ *   [bootnext=<hex>[,<hex>...]] [writable=<PARTUUID>[,<PARTUUID>...]]
+  * flash and storage are where the boot partition and the storage are
+  * mounted (their partitions are told by their PARTUUID from then on),
+  * firmware the folder of the firmware of the system image (its file system,
+@@ -14,7 +14,8 @@
+  * then on, and that folder is where the image's own is looked for), slot
+  * the file of the key of the PC, drive the file of the secret of the drive
+  * (security/hades/drive.c), both kept as slots, bootnext the boot entries that BootNext may
+- * name (this one, and the one of Windows), writable the partitions, other
++ * name (this one, the one of Windows, and those of other systems that a
++ * person allowed at the computer), writable the partitions, other
+  * than those two, that may still be written: the ones that the person made
+  * writable, in the entries that show the internal disks. Nothing else of the
+  * sealed disk, nor of a disk of the PC, is written. The kernel must be locked
+@@ -65,7 +66,7 @@ static struct {
+ 	int nwritable;
+ 	char writable[WRITABLE_MAX][PARTITION_META_INFO_UUIDLTH];
+ 	int nbootnext;
+-	u16 bootnext[2];
++	u16 bootnext[HADES_SEAL_BOOTNEXT_MAX];
+ 	/* the slots: the key of the PC (0) and the secret of the drive (1) */
+ 	struct seal_slot {
+ 		bool on;
+@@ -1137,14 +1138,14 @@ static int do_seal(char *line, bool dry)
+ 		seal.writable[seal.nwritable++][j] = 0;
+ 	}
+ 	seal.nbootnext = 0;
+-	while (bootnext && (tok = strsep(&bootnext, ",")) != NULL) {
+-		u16 n;
+-
+-		if (seal.nbootnext == ARRAY_SIZE(seal.bootnext) || kstrtou16(tok, 16, &n)) {
+-			err = -EINVAL;
++	if (bootnext) {
++		err = hades_seal_bootnext_list(bootnext, seal.bootnext);
++		if (err < 0) {
++			pr_err("not sealed: \"%s\" is not a list of up to %d boot entries\n",
++			       bootnext, HADES_SEAL_BOOTNEXT_MAX);
+ 			goto out;
+ 		}
+-		seal.bootnext[seal.nbootnext++] = n;
++		seal.nbootnext = err;
+ 	}
+ 	if (slot) {
+ 		if (!have_storage) {
