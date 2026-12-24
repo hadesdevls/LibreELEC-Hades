@@ -571,6 +571,7 @@ struct Output
   int frames = 0, packets = 0;
   HDRFrame current;
   bool UseLimitedColor() const { return true; }
+  int GetOutputCodeBits() const { return 10; }
   void SetHDR10Plus(const std::optional<Packet>& plus) { ++packets; current.plus = plus; }
   void SetHDRFrame(const HDRFrame& frame) { ++frames; current = frame; }
 };

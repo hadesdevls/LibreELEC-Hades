@@ -558,6 +558,8 @@ print(r'''
   int m_convertCodes=-1;
   unsigned int& m_convertSerial=texture.m_convertSerial;
   int dvbridge_gl_copy_levels(unsigned target) { return target==6 ? 1023 : 0; }
+  int m_copier=0;
+  void dvbridge_gl_copier_code_bits(int, int) {}
 ''')
 target=function(bridge,'void CDVBridgeGLES::SetConversionTarget(')
 print(between(target,'void CDVBridgeGLES::SetConversionTarget(', '  CLog::Log(')
@@ -567,7 +569,7 @@ print(r'''
   void target(unsigned surface, bool limited=false)
   {
     graphics.hdr10_whole=texture.whole;
-    SetConversionTarget(surface,limited);
+    SetConversionTarget(surface,limited,10);
     texture.whole=graphics.hdr10_whole;
   }
 };

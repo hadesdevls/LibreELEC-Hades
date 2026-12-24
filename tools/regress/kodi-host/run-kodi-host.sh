@@ -56,7 +56,10 @@
 #   output    the output of native Dolby Vision: frames ahead (DVAhead.h, with the 10 s windows of real logs, an
 #             input), dual-mode connectors, the frame tests, the wake, the pictures kept, the lag, the
 #             presentation fixes of 1.0 RC3, the link set up again after a hot-plug (HotplugRelink.h; relink_src.py:
-#             native Dolby Vision left and entered again for it), and the
+#             native Dolby Vision left and entered again for it), the limited range that Kodi makes itself, in the
+#             codes of the depth of the output (utils/LimitedRange.h; limited_range_test.cpp: the shaders of the
+#             video, of the 3D LUT and of the GUI and the copy of the bridge on Mesa's software GL ES 3;
+#             limited_range_src.py: that all that makes one takes them), and the
 #             change of mode from TMDS to HDMI FRL with the way back from its hang (FrlModeChange.h), and a link that
 #             the kernel marks Bad set up again by a commit of link-status Good alone, the output as it is
 #             (linkbad_test.cpp: drm/LinkStatus.h against a model of the kernel's atomic commit; linkbad_src.py: its
@@ -751,6 +754,20 @@ build() {
       sdrcontainer_gl) gles=$(glesinc) && ff=$(ffinc) && $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X \
                          -isystem $gles -isystem $ff $S/output/sdrcontainer_gl_test.cpp \
                          /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
+      # (the limited range at the depth of the output; the rule before, the codes of 10 bits for the video and of 8 for
+      # the GUI at every depth, must fail)
+      limited_range|limited_range-old-rule)
+                   gles=$(glesinc) && ff=$(ffinc) &&
+                   sed -n '/^  \/\/ black..white of the limited range/,/^  }$/p' $X/rendering/capture/CaptureConvert.cpp \
+                     >"$D/expand_range.inc" && [ -s "$D/expand_range.inc" ] &&
+                   gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -isystem $gles -I $K/tools/dvbridge \
+                     -c $K/tools/dvbridge/dvbridge_gl_pack.c -o $D/pack.o &&
+                   $CXX $SAN -isystem $ff -I $X -c $X/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp \
+                     -o $D/cm.o &&
+                   $CXX $([ $t = limited_range ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -DKODI_TREE="\"$K\"" -I $D \
+                     -I $X -I $K/tools/dvbridge -isystem $gles -isystem $ff $S/output/limited_range_test.cpp $D/cm.o \
+                     $D/pack.o /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm -o $D/t ;;
+      limited_range_src) cp $S/output/limited_range_src.py $D/t ;;
       linkbad_src) cp $S/output/presfix/linkbad_src.py $D/t ;;
       relink_src) cp $S/output/presfix/relink_src.py $D/t ;;
       hotplug_src) cp $S/modes/hotplug_src.py $D/t ;;
@@ -1532,12 +1549,13 @@ run() {
     gbm_surface) printf 'leak:CGBMUtils::CreateDevice\n' > $D/lsan.supp &&
                  LSAN_OPTIONS=suppressions=$D/lsan.supp timeout 60 $D/t ;;
     hdr_frame|hdr_tunnel|dv_signal|first_draw) timeout 35 "$D/t" ;;
+    limited_range|limited_range-old-rule) env $RG_GPU_ENV timeout 300 $D/t ;;
     settle_src) $RG_PY $D/t $K ;;
     projector_link) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     udf-lifetime|udf-lifetime-tsan)
       TSAN_OPTIONS=halt_on_error=1 timeout 60 "$D/t" \
         "$K/xbmc/video/test/testdata/moviestack_blurayiso/Movie_(2001)/Movie_(2001)_part1.iso" ;;
@@ -1626,7 +1644,7 @@ pass_re() {
     devchange-src) echo '^DEVCHANGE-SRC PASSED$' ;;
     vpaudio-src) echo '^VPAUDIO-SRC PASSED$' ;;
     keepalive-src) echo '^KEEPALIVE-SRC PASSED$' ;;
-    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|fontbatch_gl*|osdgui_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
+    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|limited_range|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|fontbatch_gl*|osdgui_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
     fpown_src) echo '^FPOWN-SRC PASSED$' ;;
     bdimage*) echo '^BD-IMAGE PASSED' ;;
     bdpalette*) echo '^BD-PALETTE PASSED' ;;
@@ -1663,6 +1681,7 @@ pass_re() {
     timeline) echo '^TIMELINE PASSED' ;;
     linkbad_src) echo '^LINKBAD-SRC PASSED$' ;;
     relink_src) echo '^RELINK-SRC PASSED$' ;;
+    limited_range_src) echo '^LIMITED-RANGE-SRC PASSED$' ;;
     hdr_type_src) echo '^HDR-TYPE-SRC PASSED$' ;;
     hotplug_src) echo '^HOTPLUG-SRC PASSED$' ;;
     settings_resize*) echo '^[1-9][0-9]* checks, 0 failed' ;;
@@ -2436,14 +2455,16 @@ for line in open(sys.argv[1], encoding="utf-8"):
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
     dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test relink_src outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
     linkbad_test linkend_test linkbad_src \
-    sdrcontainer_gl convstep_test
+    sdrcontainer_gl limited_range limited_range_src convstep_test
   must_fail dvframetest-old-rule 4
   must_fail presentlag-old-rule 5
+  # (the rule before: 13 of its 33 checks)
+  must_fail limited_range-old-rule 13
   mutants dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
     dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test relink_src outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
     linkbad_test linkend_test linkbad_src \
-    sdrcontainer_gl convstep_test hdr_frame hdr_tunnel dv_signal first_draw
+    sdrcontainer_gl limited_range limited_range_src convstep_test hdr_frame hdr_tunnel dv_signal first_draw
   hdr_frame_inventory "$RG_W/mutants-dvahead.txt" hdr_frame || rg_fail "HDR frame test list"
   hdr_frame_inventory "$RG_W/mutants-dvahead.txt" hdr_tunnel || rg_fail "HDR tunnel test list"
   hdr_frame_inventory "$RG_W/mutants-dvahead.txt" dv_signal || rg_fail "DV signal test list"

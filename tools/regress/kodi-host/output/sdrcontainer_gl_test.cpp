@@ -16,6 +16,7 @@
 //     u_sdrWide 1's picture.
 //
 // Built with -DKODI_TREE="<tree>" (the shaders are read from it). Prints "ok:"/"FAIL:" lines and "<n> failed".
+#include "utils/LimitedRange.h"
 #include "utils/SdrWide.h"
 
 #include <EGL/egl.h>
@@ -367,7 +368,7 @@ int main()
     std::printf("renderer: %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
     for (int limited = 0; limited < 2; ++limited)
     {
-      const GLuint prog = Program(limited ? "#define KODI_LIMITED_RANGE 1\n" : "");
+      const GLuint prog = Program(limited ? KODI::UTILS::LIMITED_RANGE::Defines(8) : "");
       check(prog != 0, std::string("the tree's composite shader built") + (limited ? " (limited range)" : ""));
       if (!prog)
         continue;
