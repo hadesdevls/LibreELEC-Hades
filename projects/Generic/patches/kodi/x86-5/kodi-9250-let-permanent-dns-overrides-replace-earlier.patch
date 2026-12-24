@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Fri, 20 Nov 2026 16:23:15 -0600
+Subject: [PATCH] [network] Let permanent DNS overrides replace earlier entries
+
+AddPermanent used emplace, so the first permanent entry for a
+hostname won forever: reloading advanced settings or switching
+profiles kept the previous <hosts> address. insert_or_assign
+replaces the entry instead. Temporary entries from lookups keep
+their first-wins emplace semantics.
+
+(cherry picked from commit 13d29f9eb14e59f52a5c93d4b25471cae0e48b9f)
+---
+ xbmc/network/DNSNameCache.cpp          |  3 +--
+ xbmc/network/test/TestDNSNameCache.cpp | 11 +++++++++++
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/network/DNSNameCache.cpp b/xbmc/network/DNSNameCache.cpp
+index dd4afbd3e3fc96db025a95a7e81aea2a4501a2b4..86de22a92e8783879a09c6694070fc7c39753ac6 100644
+--- a/xbmc/network/DNSNameCache.cpp
++++ b/xbmc/network/DNSNameCache.cpp
+@@ -301,8 +301,7 @@ void CDNSNameCache::Add(const std::string& strHostName, const std::string& strIp
+ void CDNSNameCache::AddPermanent(const std::string& strHostName, const std::string& strIpAddress)
+ {
+   std::lock_guard lock(m_critical);
+-  m_hostToIp.emplace(std::piecewise_construct, std::forward_as_tuple(strHostName),
+-                     std::forward_as_tuple(strIpAddress, std::nullopt));
++  m_hostToIp.insert_or_assign(strHostName, CacheEntry(strIpAddress, std::nullopt));
+ }
+ 
+ CDNSNameCache::CacheEntry::CacheEntry(
+diff --git a/xbmc/network/test/TestDNSNameCache.cpp b/xbmc/network/test/TestDNSNameCache.cpp
+index 18a5dba3eada6a5b9c944fee8cbc4b61c7f81c2f..e5cbba1ae9289572dc9f574f15ec3f4594cbbfdf 100644
+--- a/xbmc/network/test/TestDNSNameCache.cpp
++++ b/xbmc/network/test/TestDNSNameCache.cpp
+@@ -30,6 +30,17 @@ TEST(TestDNSNameCache, LocalhostIsResolvedAndCached)
+   EXPECT_EQ(address, cached);
+ }
+ 
++TEST(TestDNSNameCache, PermanentEntriesReplaceEarlierOnes)
++{
++  CDNSNameCache cache;
++  cache.AddPermanent("example.com", "192.0.2.1");
++  cache.AddPermanent("example.com", "192.0.2.2");
++
++  std::string address;
++  ASSERT_TRUE(cache.GetCached("example.com", address));
++  EXPECT_EQ(address, "192.0.2.2");
++}
++
+ namespace
+ {
+ struct AddressSelectionTest
