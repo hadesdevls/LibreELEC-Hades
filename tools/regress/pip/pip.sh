@@ -6,7 +6,7 @@
 # Kodi takes minutes). Kodi whole, with a window and a sound card made of memory (hostmain.cpp), plays discs that
 # are made here (pipdisc.py: nothing of a published disc) and what it showed and played is measured.
 #
-#   pip.sh unit                    TestBlurayPip.cpp and TestDiscPip.cpp with sanitizers and against broken headers
+#   pip.sh unit                    TestBlurayPip.cpp, TestBlurayPipClip.cpp and TestDiscPip.cpp with sanitizers and against broken headers
 #   pip.sh discs <ffmpeg>          the discs, with an FFmpeg of the host that has mpeg2video, ac3 and eac3
 #   pip.sh build <name> [commit]   Kodi of the working tree, or of a commit, linked as bin/<name>
 #   pip.sh play <name> <run> <on|off> <disc> <plan> [VARIABLE=value ...]

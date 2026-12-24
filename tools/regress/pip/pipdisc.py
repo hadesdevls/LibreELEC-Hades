@@ -27,6 +27,12 @@
 #            fields, with a bar that moves with each field, and a second sound (2 kHz) that says how loud the film is to
 #            be with it (-12 dB; from second 25, -20 dB and itself -6 dB); 3, H.264 of 352x240; 4, VC-1 of 720x480 at half
 #            its size; 5, 576i of 50 fields. H.264 and VC-1 are made by pipcodec.py
+#   apart    as window, with the commentary in a file of its own (a sub-path of type 5), whose clock begins elsewhere
+#   parts    as apart, in two parts: 8 seconds of one file and, 4 seconds later, 12 of another, from the middle of it
+#   own      as apart, with a clock of its own (type 6): 6 seconds that repeat, at (800,80) and, from its second 3, at
+#            (80,400), with subtitles in its file. The disc does not turn it on
+#   text     as apart, with subtitles (pippgs.py): of the film, English and Spanish; of the commentary, English in its file and
+#            Spanish in the film's. The disc turns on the English ones of the commentary
 import os
 import struct
 import subprocess
@@ -35,6 +41,7 @@ import sys
 import numpy as np
 
 import pipcodec
+import pippgs
 from PIL import Image, ImageDraw, ImageFont
 
 FF, OUT = sys.argv[1], sys.argv[2]
@@ -175,19 +182,22 @@ def first_time(path):
     return min(times[:8]) / 90000
 
 
-def mux(work, name, videos, sounds, late=0, sound='film.ac3'):
-    """The m2ts of ffmpeg, the stream types of its second sounds those of a disc; (bytes, entry points, first pts, last pts)"""
+def mux(work, name, videos, sounds, late=0, sound='film.ac3', alone=None):
+    """The m2ts of ffmpeg, the stream types of its second sounds those of a disc; (bytes, entry points, first pts, last pts).
+    alone: only the commentary, from that second on"""
     raw = os.path.join(work, name + '.raw.m2ts')
     # the pictures were given times by a transport stream of ffmpeg, which does not begin at 0; the sounds begin with them
     start = first_time(work + '/film.m2v.ts')
     a = ['-i', work + '/film.m2v.ts', '-itsoffset', '%.6f' % start, '-i', work + '/' + sound]
-    off = (FIRST + late) * DEN / NUM
+    off = (FIRST + late) * DEN / NUM if alone is None else alone
     for v in videos:
         a += ['-itsoffset', '%.9f' % (off + start - first_time(work + '/' + v)), '-i', work + '/' + v]
     for s in sounds:
         a += ['-itsoffset', '%.6f' % (off + start), '-i', work + '/' + s]
     order = [(0, 0x1011)] + [(2 + i, 0x1B00 + i) for i in range(len(videos))]
     order += [(1, 0x1100)] + [(2 + len(videos) + i, 0x1A00 + i) for i in range(len(sounds))]
+    if alone is not None:
+        order = [x for x in order if x[0] > 1]
     m = [x for i, _ in order for x in ('-map', '%d:0' % i)]
     ids = [pid for _, pid in order]
     m += [x for i, pid in enumerate(ids) for x in ('-streamid', '%d:%d' % (i, pid))]
@@ -218,7 +228,7 @@ def mux(work, name, videos, sounds, late=0, sound='film.ac3'):
                 for _ in range(8):
                     crc = (crc << 1 ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else crc << 1
             d[end:end + 4] = struct.pack('>I', crc)
-        elif pid == 0x1011 and start:
+        elif pid == ids[0] and start:
             h = d[at + 9:at + 14]
             pts = (h[0] >> 1 & 7) << 30 | h[1] << 22 | (h[2] >> 1) << 15 | h[3] << 7 | h[4] >> 1
             pts0 = pts if pts0 is None else min(pts0, pts)
@@ -242,10 +252,11 @@ def stream_attr(coding, a, b=None, lang=b''):
     return body
 
 
-def clpi(eps, packets, t0, t1, pip):
-    streams = [(0x1011, u(1, 2) + u(1, 0x51) + u(1, 0x30) + b'\0\0'), (0x1100, u(1, 0x81) + u(1, 0x61) + b'eng')]
+def clpi(eps, packets, t0, t1, pip, film=True, texts=()):
+    streams = [(0x1011, u(1, 2) + u(1, 0x51) + u(1, 0x30) + b'\0\0'), (0x1100, u(1, 0x81) + u(1, 0x61) + b'eng')] if film else []
     streams += [(0x1B00 + i, bytes([coding, form]) + u(1, 0x30) + b'\0\0') for i, (coding, form, _) in enumerate(pip)]
     streams += [(0x1A00 + i, u(1, 0xA1) + u(1, 0x31) + b'eng') for i in range(max((a for _, _, a in pip), default=0))]
+    streams += [(pid, u(1, 0x90) + lang) for pid, lang in texts]
     seq = b'\0' + u(1, 1) + u(4, 0) + u(1, 1) + u(1, 0) + u(2, 0x1001) + u(4, 0) + u(4, t0) + u(4, t1)
     prog = b'\0' + u(1, 1) + u(4, 0) + u(2, 0x0100) + u(1, len(streams)) + u(1, 0)
     for pid, attr in streams:
@@ -260,7 +271,7 @@ def clpi(eps, packets, t0, t1, pip):
             last = key
         fine.append(u(4, 1 << 28 | (pts >> 9 & 0x7FF) << 17 | spn & 0x1FFFF))
     ep = u(4, 4 + 8 * len(coarse)) + b''.join(coarse) + b''.join(fine)
-    entry = 0x1011 << 80 | 1 << 66 | len(coarse) << 50 | len(fine) << 32 | (2 + 12)
+    entry = streams[0][0] << 80 | 1 << 66 | len(coarse) << 50 | len(fine) << 32 | (2 + 12)
     head = b'\0' + u(1, 1) + u(12, entry)
     cpi = u(2, 1) + head + ep
     info = u(2, 0) + u(1, 1) + u(1, 1) + u(4, 0) + u(4, 6000000) + u(4, packets) + bytes(128)
@@ -278,23 +289,31 @@ def entry(stream, attr):
     return u(1, len(stream)) + stream + u(1, len(attr)) + attr
 
 
-def playlist(t0, t1, pip, blocks, masked):
+def playlist(t0, t1, pip, blocks, masked, apart=None, texts=((), ())):
     sounds = max((a for _, _, a in pip), default=0)
     video = entry((u(1, 1) + u(2, 0x1011)).ljust(9, b'\0'), (u(1, 2) + u(1, 0x51)).ljust(5, b'\0'))
     audio = entry((u(1, 1) + u(2, 0x1100)).ljust(9, b'\0'), u(1, 0x81) + u(1, 0x61) + b'eng')
     sec = b''
+    where = u(1, 2) + u(2, 0) if apart else u(1, 3) + u(1, 0)  # its sub-path, and which of the clips of that
     for i in range(sounds):  # each goes with the film's first sound
-        sec += entry((u(1, 3) + u(1, 0) + u(2, 0x1A00 + i)).ljust(9, b'\0'), u(1, 0xA1) + u(1, 0x31) + b'eng') + u(2, 0x0100) + u(2, 0x0100)
+        sec += entry((where + u(2, 0x1A00 + i)).ljust(9, b'\0'), u(1, 0xA1) + u(1, 0x31) + b'eng') + u(2, 0x0100) + u(2, 0x0100)
     for i, (coding, form, sound) in enumerate(pip):  # ... and each video with one of them
-        sec += entry((u(1, 3) + u(1, 0) + u(2, 0x1B00 + i)).ljust(9, b'\0'), bytes([coding, form]).ljust(5, b'\0'))
-        sec += u(2, 0x0100) + bytes([sound, 0]) + u(2, 0)
-    stn = u(2, 0) + bytes([1, 1, 0, 0, sounds, len(pip), 0, 0]) + bytes(4) + video + audio + sec
+        sec += entry((where + u(2, 0x1B00 + i)).ljust(9, b'\0'), bytes([coding, form]).ljust(5, b'\0'))
+        refs = bytes(range(len(texts[0]) + 1, len(texts[0]) + len(texts[1]) + 1))  # ... and all of its subtitles
+        sec += u(2, 0x0100) + bytes([sound, 0]) + bytes([len(refs), 0]) + refs + bytes(len(refs) % 2)
+    text = b''
+    for own, pid, lang in [(False, *v) for v in texts[0]] + list(texts[1]):
+        text += entry(((u(1, 2) + u(2, 0) if own else u(1, 1)) + u(2, pid)).ljust(9, b'\0'), (u(1, 0x90) + lang).ljust(5, b'\0'))
+    stn = u(2, 0) + bytes([1, 1, len(texts[0]), 0, sounds, len(pip), len(texts[1]), 0]) + bytes(4) + video + audio + text + sec
     item = b'00001M2TS' + u(2, 1) + u(1, 0) + u(4, t0) + u(4, t1) + u(8, 0xF << 32 if masked else 0) + u(1, 0) + u(1, 0) + u(2, 0) + u(2, len(stn)) + stn
     subs = b''
     if pip:
         a, b = t0 + FIRST * 45000 * DEN // NUM, t0 + (FIRST + PIPS) * 45000 * DEN // NUM
-        si = b'00001M2TS' + u(4, 1 << 1) + u(1, 0) + u(4, a) + u(4, b) + u(2, 0) + u(4, a)
-        body = b'\0' + u(1, 7) + u(2, 0) + b'\0' + u(1, 1) + u(2, len(si)) + si
+        kind, repeat, parts = (apart['type'], apart['repeat'], apart['parts']) if apart else (7, 0, [('00001', a, b, a - t0)])
+        body = b'\0' + u(1, kind) + u(2, repeat) + b'\0' + u(1, len(parts))
+        for clip, a, b, at in parts:
+            si = clip.encode() + b'M2TS' + u(4, 1 << 1) + u(1, 0) + u(4, a) + u(4, b) + u(2, 0) + u(4, t0 + at)
+            body += u(2, len(si)) + si
         subs = u(4, len(body)) + body
     pl = u(2, 0) + u(2, 1) + u(2, 1 if pip else 0) + u(2, len(item)) + item + subs
     pl = u(4, len(pl)) + pl
@@ -311,7 +330,8 @@ def playlist(t0, t1, pip, blocks, masked):
             heads += u(2, 0) + u(1, b.get('video', 1)) + b'\0' + u(2, flags) + u(1, 0) + u(1, b['luma'] or 0) + u(2, 0) + u(4, base + len(datas))
             datas += u(2, len(b['data']))
             for s, x, y, scale in b['data']:
-                datas += u(4, t0 + FIRST * 45000 * DEN // NUM + (s - PIP_FROM) * 45000) + u(4, x << 20 | y << 8 | scale << 4)
+                at = t0 + FIRST * 45000 * DEN // NUM + (s - PIP_FROM) * 45000 if b['timeline'] == 1 else b['from'] + s * 45000
+                datas += u(4, at) + u(4, x << 20 | y << 8 | scale << 4)
         meta = u(2, len(blocks)) + heads + datas
         meta = u(4, len(meta)) + meta
         ext = u(4, 24) + u(3, 0) + u(1, 1) + u(2, 1) + u(2, 1) + u(4, 24) + u(4, len(meta)) + meta
@@ -328,7 +348,8 @@ def objects(on):
     prog = []
     if on:
         # SetSecondaryStream: video 1 shown, audio 1 heard
-        prog.append(cmd(2, 2, 1, 1, 1, setopt=6, dst=0xC0000001, src=0xC0010000))
+        # (on: a number, of the subtitles that it turns on too)
+        prog.append(cmd(2, 2, 1, 1, 1, setopt=6, dst=0xC0000001, src=0xC0010000 | (0 if on is True else 0xE000 | on)))
     prog.append(cmd(1, 0, 2, 1, 0, dst=1))      # PlayPL 1
     body = u(4, 0) + u(2, 1) + u(2, 0x8000) + u(2, len(prog)) + b''.join(prog)
     return b'MOBJ0200' + bytes(32) + u(4, len(body)) + body
@@ -342,18 +363,22 @@ def index():
     return b'INDX0200' + u(4, 40 + len(app)) + u(4, 0) + bytes(24) + app + u(4, len(body)) + body
 
 
-def disc(name, clip, eps, pts0, pts1, pip, blocks, on, masked=False):
+def disc(name, clip, eps, pts0, pts1, pip, blocks, on, masked=False, apart=None, texts=((), ())):
+    """texts: the subtitles of the film, (PID, language), and those of the commentary, (whether they are in its file, PID, language)"""
     root = os.path.join(OUT, name)
     for sub in ('STREAM', 'CLIPINF', 'PLAYLIST', 'BACKUP'):
         os.makedirs(os.path.join(root, 'BDMV', sub), exist_ok=True)
-    m2ts = os.path.join(root, 'BDMV/STREAM/00001.m2ts')
-    if os.path.exists(m2ts):
-        os.unlink(m2ts)
-    os.link(clip, m2ts)
-    t0, t1 = pts0 // 2, pts1 // 2
-    for path, data in (('CLIPINF/00001.clpi', clpi(eps, os.path.getsize(clip) // 192, t0, t1, pip)),
-                       ('PLAYLIST/00001.mpls', playlist(t0, t1, pip, blocks, masked)), ('index.bdmv', index()),
-                       ('MovieObject.bdmv', objects(on))):
+    clips = {'00001': (clip, eps, pts0, pts1)} | (apart['clips'] if apart else {})
+    for number, (clip, *_) in clips.items():
+        m2ts = os.path.join(root, 'BDMV/STREAM/%s.m2ts' % number)
+        if os.path.exists(m2ts):
+            os.unlink(m2ts)
+        os.link(clip, m2ts)
+    inside = {n == '00001': [v[-2:] for v in ([] if n != '00001' else list(texts[0])) + [v for v in texts[1] if v[0] == (n != '00001')]] for n in clips}
+    files = [('CLIPINF/%s.clpi' % number, clpi(e, os.path.getsize(c) // 192, a // 2, b // 2, [] if apart and number == '00001' else pip,
+                                               number == '00001', inside[number == '00001'])) for number, (c, e, a, b) in clips.items()]
+    for path, data in files + [('PLAYLIST/00001.mpls', playlist(pts0 // 2, pts1 // 2, pip, blocks, masked, apart, texts)), ('index.bdmv', index()),
+                               ('MovieObject.bdmv', objects(on))]:
         with open(os.path.join(root, 'BDMV', path), 'wb') as f:
             f.write(data)
 
@@ -414,16 +439,28 @@ def discs(work):
         f.write(parts)
     one, five = ['pip.m2v.ts'], ['pip.m2v.ts', 'pip480i.ts', 'pip.h264.ts', 'pip.vc1.ts', 'pip576i.ts']
     clips = {}
-    for name, videos, sounds, late, film in (('both', one, ['pip.eac3'], 0, 'film.ac3'), ('alone', [], [], 0, 'film.ac3'),
-                                             ('late', one, ['pip.eac3'], 1, 'film.ac3'), ('change', [], [], 0, 'change.ac3'),
-                                             ('mono', one, ['pip.eac3'], 0, 'mono.ac3'),
-                                             ('several', five, ['pip.eac3', 'pip2.eac3'], 0, 'film.ac3')):
-        data, eps, pts0, pts1 = mux(work, name, videos, sounds, late, film)
+    for name, videos, sounds, late, film, alone in (('both', one, ['pip.eac3'], 0, 'film.ac3', None), ('alone', [], [], 0, 'film.ac3', None),
+                                                    ('late', one, ['pip.eac3'], 1, 'film.ac3', None), ('change', [], [], 0, 'change.ac3', None),
+                                                    ('mono', one, ['pip.eac3'], 0, 'mono.ac3', None),
+                                                    ('several', five, ['pip.eac3', 'pip2.eac3'], 0, 'film.ac3', None),
+                                                    ('apart', one, ['pip.eac3'], 0, 'film.ac3', 600)):
+        data, eps, pts0, pts1 = mux(work, name, videos, sounds, late, film, alone)
         path = os.path.join(work, name + '.m2ts')
         with open(path, 'wb') as f:
             f.write(data)
         clips[name] = (path, eps, pts0, pts1)
         print('clip %s: %d bytes, %d entry points, %.3f s to %.3f s' % (name, len(data), len(eps), pts0 / 90000, pts1 / 90000))
+    # the numbers of the subtitles say of which they are
+    for name, of, streams, zero in (
+            ('filmtext', 'alone', [(0x12A0, 0x2000, 384, 560, range(1, SECS - 1)), (0x12A1, 0x3000, 384, 560, range(1, SECS - 1)),
+                                   (0x12A2, 0x5000, 384, 610, range(PIP_FROM + 1, PIP_TO))], 0),
+            ('aparttext', 'apart', [(0x12A0, 0x4000, 384, 610, range(PIP_FROM + 1, PIP_TO))], -FIRST * 90000 * DEN // NUM)):
+        path, eps, pts0, pts1 = clips[of]
+        data, eps = pippgs.add(open(path, 'rb').read(), eps, streams, pts0 + zero, W, H)
+        path = os.path.join(work, name + '.m2ts')
+        with open(path, 'wb') as f:
+            f.write(data)
+        clips[name] = (path, eps, pts0, pts1)
     window = [dict(timeline=1, luma=None, data=[(10, 800, 80, 2), (20, 80, 400, 2), (30, 520, 130, 1)])]
     luma = [dict(timeline=1, luma=32, data=[(10, 40, 220, 1)])]
     # (coding, format and rate, its sound)
@@ -439,6 +476,17 @@ def discs(work):
     several = window + [dict(timeline=1, luma=None, video=v, data=[(10, x, y, scale)])
                         for v, x, y, scale in ((2, 520, 130, 1), (3, 800, 80, 1), (4, 80, 400, 2), (5, 500, 100, 1))]
     disc('several', *clips['several'], [(2, 0x31, 1), (2, 0x14, 2), (0x1B, 0x31, 1), (0xEA, 0x31, 1), (2, 0x23, 1)], several, False)
+    first, c0 = FIRST * 45000 * DEN // NUM, clips['apart'][2] // 2
+    whole = dict(type=5, repeat=0, clips={'00002': clips['apart']}, parts=[('00002', c0, c0 + PIPS * 45000 * DEN // NUM, first)])
+    disc('apart', *clips['alone'], pip, window, True, apart=whole)
+    disc('parts', *clips['alone'], pip, window, True,
+         apart=dict(type=5, repeat=0, clips={'00002': clips['apart'], '00003': clips['apart']},
+                    parts=[('00002', c0, c0 + 8 * 45000, first), ('00003', c0 + 12 * 45000, c0 + 24 * 45000, first + 12 * 45000)]))
+    texts = [(0x12A0, b'eng'), (0x12A1, b'spa')], [(True, 0x12A0, b'eng'), (False, 0x12A2, b'spa')]
+    disc('text', *clips['filmtext'], pip, window, 3, apart=whole | dict(clips={'00002': clips['aparttext']}), texts=texts)
+    disc('own', *clips['filmtext'], pip, [dict(timeline=2, luma=None, **{'from': c0}, data=[(0, 800, 80, 2), (3, 80, 400, 2)])], False,
+         apart=dict(type=6, repeat=1, clips={'00002': clips['aparttext']}, parts=[('00002', c0, c0 + 6 * 45000, 0)]),
+         texts=(texts[0], texts[1][:1]))
     print('film: %d pictures; commentary: %d pictures from picture %d' % (FILM, PIPS, FIRST))
 
 

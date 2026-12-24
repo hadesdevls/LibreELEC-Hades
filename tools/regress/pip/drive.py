@@ -3,6 +3,7 @@
  pause play speed=N seek=S stop                       step=N    N pictures forward in pause
  shot=NAME  the screen of the next picture            mark=NAME threads, memory, time of processor, bytes read
  action=X   an action of Kodi, as a button does       say=NAME  the info labels of the commentary
+ subtitle=N the Nth subtitle stream, on, off
  open=DISC  another disc of the bench (or this one), while this one plays"""
 import collections, ctypes, json, os, socket, struct, sys, threading, time
 pid, out, disc, plan = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
@@ -130,6 +131,9 @@ for word in plan.split(','):
             f.write(v)
         os.rename(out + '/shot.tmp', out + '/shot.want')
         note('shot', v, seconds()); time.sleep(0.4)
+    elif k == 'subtitle':
+        note('subtitle', v, seconds(), call('Player.SetSubtitle', playerid=player(), subtitle=v if v in ('on', 'off') else int(v)),
+             call('Player.GetProperties', playerid=player(), properties=['currentsubtitle', 'subtitleenabled', 'subtitles']))
     elif k == 'open':
         note('open', v, seconds(), call('Player.Open', item={'file': os.path.dirname(disc) + '/' + v + '/BDMV/index.bdmv'}))
         t0 = time.time()

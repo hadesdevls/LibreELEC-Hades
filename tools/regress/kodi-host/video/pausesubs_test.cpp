@@ -18,7 +18,10 @@
 //  - a line that comes late for the picture on screen: drawn; the lines of later pictures read in the pause: no
 //    picture drawn anew;
 //  - the menus of a disc after the subtitles;
-//  - while it plays: no picture picks again (a change shows from the next picture decoded, as before).
+//  - while it plays: no picture picks again (a change shows from the next picture decoded, as before);
+//  - the subtitles of a commentary (CDiscPip) while they are on: in the place of the film's, with the menus; with
+//    subtitles hidden, nothing but the forced lines of the film; held through a seek, the one on screen until the next;
+//    its window under everything, and in a pause a picture of it that was over is not kept.
 // And the source of the tree: the player picks with the render manager's choice and hands the pick over; the render
 // manager picks again only while the clock stands, before the overlays are prepared, only for the pictures still held
 // in the same slot, replaces what they draw and lets the picks go with their slots; the container counts its changes
@@ -393,6 +396,124 @@ std::string Body(const std::string& text, const std::string& head)
   return "";
 }
 
+void Commentary()
+{
+  // the film: a forced line, a line and a menu; the commentary: two lines, the second one ends the first
+  const auto F = Line(1.0, 30.0, true);
+  const auto A = Line(1.0, 30.0);
+  const auto M = Line(1.0, 30.0, true, true);
+  const auto C = Line(9.0, 0.0);
+  const auto D = Line(12.0, 14.0);
+  const auto film = [&](CDVDOverlayContainer& c) {
+    for (const auto& o : {F, A, M})
+      c.ProcessAndAddOverlayIfValid(o);
+  };
+  std::vector<std::pair<std::string, std::shared_ptr<CDVDOverlay>>> names{
+      {"F", F}, {"A", A}, {"M", M}, {"C", C}, {"D", D}};
+  const auto at = [&names](CDVDOverlayContainer& c, double seconds, bool on = true) {
+    const double pts{seconds * S};
+    return Describe(Shown(PickOverlays(c, pts, FRAME, {on, 0.0, 1})), names, pts);
+  };
+  const auto all = std::string{"{F@+0.000 A@+0.000 M@+0.000}"};
+  {
+    CDVDOverlayContainer c;
+    film(c);
+    c.AddPipText(C);
+    const std::string before{at(c, 10.0)};
+    c.ShowPipText(true);
+    const std::string none{at(c, 10.0)};
+    c.AddPipText(C);
+    c.AddPipText(D);
+    check(before == all && none == "{M@+0.000}" && at(c, 8.0) == none && at(c, 10.0) == "{C@+0.000 M@+0.000}" &&
+              at(c, 13.0) == "{D@+0.000 M@+0.000}" && at(c, 15.0) == none,
+          "the commentary's subtitles in the place of the film's, one after another, with the menu (" + at(c, 10.0) +
+              ", " + at(c, 13.0) + ")");
+    check(at(c, 10.0, false) == "{F@+0.000 M@+0.000}",
+          "subtitles hidden: the forced line of the film (" + at(c, 10.0, false) + ")");
+    // a part of the title, whose time is two seconds less than the player's
+    c.SetTitleShift(-2.0 * S);
+    c.SetPipTextParts({{8.0 * S, 9.0 * S}, {11.0 * S, 12.0 * S}});
+    const std::string parts{at(c, 10.5) + at(c, 11.5) + at(c, 13.5) + at(c, 14.5)};
+    c.SetPipTextParts({});
+    const std::string nowhere{at(c, 10.5)};
+    c.SetPipTextParts({{0.0, 99.0 * S}});
+    check(parts == "{C@+0.000 M@+0.000}" + all + "{D@+0.000 M@+0.000}" + all && nowhere == all,
+          "where the commentary is not, the film has its own (" + parts + ")");
+    c.HoldPipText(13.0 * S);
+    const std::string held{at(c, 13.0) + at(c, 2.0) + at(c, 20.0)};
+    const auto E = Line(3.0, 4.0);
+    names.emplace_back("E", E);
+    c.AddPipText(E);
+    check(held == "{D@+0.000 M@+0.000}{D@+0.000 M@+0.000}{D@+0.000 M@+0.000}" && at(c, 2.0) == "{D@+0.000 M@+0.000}" &&
+              at(c, 3.5) == "{E@+0.000 M@+0.000}" && at(c, 5.0) == none,
+          "held: the one on screen, wherever the clock goes, until the next one begins (" + held + ", " + at(c, 3.5) +
+              ")");
+    c.FlushPipText();
+    const std::string flushed{at(c, 3.5)};
+    c.ShowPipText(false);
+    check(flushed == none && at(c, 10.0) == all, "off: the film's again (" + at(c, 10.0) + ")");
+  }
+  {
+    // in a pause on the picture of 11.875 s: A of the film was taken out by a later picture
+    Film f;
+    f.Screen();
+    const auto T = Line(11.0, 12.6);
+    f.Name("T", T);
+    f.p.container.ShowPipText(true);
+    f.p.container.AddPipText(T);
+    const std::string on{f.Screen()};
+    f.p.choice.Shown(false);
+    const std::string hidden{f.Screen()};
+    f.p.choice.Shown(true);
+    const std::string again{f.Screen()};
+    f.p.container.ShowPipText(false);
+    check(on == "{T@+0.000}" && hidden == "{F@+0.000}" && again == on && f.Screen() == "{F@+0.000}",
+          "turned on in the pause, hidden, shown and turned off (" + on + ", " + hidden + ", " + again + ", " +
+              f.Screen() + ")");
+  }
+  {
+    // hidden while it plays, and shown in a pause where a line of the film was taken out by a later picture
+    Film f(false);
+    const auto T = Line(11.0, 15.0);
+    f.Name("T", T);
+    f.p.container.ShowPipText(true);
+    f.p.container.AddPipText(T);
+    f.p.choice.Shown(false);
+    while (f.p.held.front().pts < 333 * FRAME - 1.0)
+      f.p.Present();
+    f.p.paused = true;
+    const std::string hidden{f.Screen()};
+    f.p.choice.Shown(true);
+    check(hidden == "{F@+0.000}" && !f.p.Holds(f.B) && f.Screen() == "{T@+0.000}",
+          "shown in the pause: the commentary's and none of the film's (" + hidden + ", " + f.Screen() + ")");
+  }
+  {
+    Film f;
+    f.Screen();
+    const auto window = [&f](const std::string& name, double from, double to) {
+      auto o = std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_PIP);
+      o->iPTSStartTime = from * S;
+      o->iPTSStopTime = to * S;
+      o->bForced = true;
+      f.Name(name, o);
+      f.p.container.AddPip(o);
+      return o;
+    };
+    window("W", 11.0, 12.5);
+    const std::string first{f.Screen()};
+    window("X", 11.8, 12.5);
+    check(first == "{W@+0.000 F@+0.000 A@+0.000}" && f.Screen() == "{X@+0.000 F@+0.000 A@+0.000}",
+          "its window under the subtitles, one picture of it at a time (" + first + ", " + f.Screen() + ")");
+    f.p.container.HoldPip(11.9 * S);
+    const std::string held{f.Screen()};
+    f.p.paused = false;
+    for (int i = 0; i < 20; ++i)
+      f.p.Present();
+    check(held == "{X@+0.000 F@+0.000}" && f.Screen() == "{X@+0.000 F@+0.000 B@+0.000}",
+          "held: the last one stays (" + held + ", " + f.Screen() + ")");
+  }
+}
+
 void PgsPlacement()
 {
   namespace F = KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME;
@@ -539,6 +660,7 @@ int main()
 {
   Sweep();
   Paused();
+  Commentary();
   PgsPlacement();
   Source();
   if (failures)
