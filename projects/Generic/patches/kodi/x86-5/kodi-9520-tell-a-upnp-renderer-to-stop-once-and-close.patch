@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Malard <malard@gmail.com>
+Date: Fri, 11 Sep 2026 19:43:40 +0100
+Subject: [PATCH] fixed: tell a UPnP renderer to stop once, and close even when
+ it does not answer
+
+Closing a file on a renderer sent it Stop three times. CUPnPPlayer::CloseFile is called by the
+application, again as the player thread exits, and again from the destructor, and m_stopremote
+stayed set through all three, so each sent Stop and waited up to ten seconds for its reply.
+
+When the renderer did not answer, CloseFile gave up after that wait without reporting playback
+stopped or ending the player thread, and the next call tried again. Against a mock renderer that
+accepts Stop and never replies, Player.Stop produced no Player.OnStop within a minute, with the
+application thread held throughout.
+
+The renderer is now told once per opened file, and the player closes whether or not it answers: a
+failed Stop is logged and returned, and playback is still reported stopped and the thread ended.
+Against the same mock, Player.OnStop arrives after the single ten-second wait.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+(cherry picked from commit fe7c69a29e0ea3c2013daa1c2eff4eeb19841a6b)
+
+Hades: the data cache is reset for this player alone, as here.
+---
+ xbmc/network/upnp/UPnPPlayer.cpp | 21 ++++++++++-----------
+ xbmc/network/upnp/UPnPPlayer.h   |  3 ++-
+ 2 files changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/network/upnp/UPnPPlayer.cpp b/xbmc/network/upnp/UPnPPlayer.cpp
+index a2774169596293efe50c92d262100c84ef6a9327..59b6648eb2af48a5f51e5bc564644e2a6f62e6b5 100644
+--- a/xbmc/network/upnp/UPnPPlayer.cpp
++++ b/xbmc/network/upnp/UPnPPlayer.cpp
+@@ -348,14 +348,17 @@ failed:
+ bool CUPnPPlayer::CloseFile(bool reopen)
+ {
+   CUPnPPlayerController::CAction* action = nullptr;
++  bool stopped = true;
+ 
+-  NPT_CHECK_POINTER_LABEL_SEVERE(m_delegate, failed);
+-  if (m_stopremote)
++  // Also reached from the player thread's exit and the destructor; the renderer is told once.
++  if (m_delegate && m_stopremote.exchange(false))
+   {
+-    NPT_CHECK_LABEL(m_delegate->SendStop(action), failed);
+-    if (!m_delegate->WaitForReplyFor(*action, 10000ms))
+-      goto failed;
+-    NPT_CHECK_LABEL(action->GetStatus(), failed);
++    if (NPT_FAILED(m_delegate->SendStop(action)) ||
++        !m_delegate->WaitForReplyFor(*action, 10000ms) || NPT_FAILED(action->GetStatus()))
++    {
++      m_logger->error("CloseFile - unable to stop playback");
++      stopped = false;
++    }
+   }
+ 
+   if (m_started)
+@@ -366,11 +369,7 @@ bool CUPnPPlayer::CloseFile(bool reopen)
+ 
+   StopThread(true);
+   CServiceBroker::GetDataCacheCore().ResetForPlayer(this);
+-  return true;
+-failed:
+-  m_logger->error("CloseFile - unable to stop playback");
+-  CServiceBroker::GetDataCacheCore().ResetForPlayer(this);
+-  return false;
++  return stopped;
+ }
+ 
+ void CUPnPPlayer::Pause()
+diff --git a/xbmc/network/upnp/UPnPPlayer.h b/xbmc/network/upnp/UPnPPlayer.h
+index a0f90ca5f342b52a73dc83295aaa8b95f191bbad..8a942dabfa6b68742e021afd95ee0b31599d17a8 100644
+--- a/xbmc/network/upnp/UPnPPlayer.h
++++ b/xbmc/network/upnp/UPnPPlayer.h
+@@ -14,6 +14,7 @@
+ #include "threads/Thread.h"
+ #include "utils/logtypes.h"
+ 
++#include <atomic>
+ #include <memory>
+ #include <string>
+ 
+@@ -67,7 +68,7 @@ private:
+   PLT_MediaController* m_control = nullptr;
+   std::unique_ptr<CUPnPPlayerController> m_delegate;
+   bool m_started = false;
+-  bool m_stopremote = false;
++  std::atomic<bool> m_stopremote{false};
+   bool m_hasVideo{false};
+   bool m_hasAudio{false};
+   XbmcThreads::EndTime<> m_updateTimer;
