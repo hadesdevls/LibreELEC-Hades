@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:54:47 +0000
+Subject: [PATCH] drm/i915/color: white, black and grey on their codes in
+ limited YCbCr
+
+The two RGB to limited range YCbCr matrices (BT.709 of upstream, BT.2020
+of Hades) take 1.0 as code 255 of 8 bits: their gains are 219/255 and
+224/255. The limited range RGB matrix of the same file, for the same CSC
+units, takes it as code 256: ILK_CSC_COEFF_LIMITED_RANGE is 219/256 and
+ILK_CSC_POSTOFF_LIMITED_RANGE is 16/256. With 1.0 at 256 the YCbCr
+matrices put white 3.25 (BT.2020) and 3.75 (BT.709) codes of 10 bits too
+high, and their chroma rows do not add up to 0: a white is 0.25 and 1.25
+codes off neutral.
+
+Both tables are now those of 219/256 and 224/256. The coefficients have
+9 bits of mantissa: of the ones around the exact values, the tables take
+those of least error over the RGB cube whose chroma rows add up to
+exactly 0. Worst error in codes of 10 bits, before and now:
+
+           luma            chroma        grey (chroma)
+  BT.2020  +3.25 -> +0.13  2.03 -> 0.11  +0.25 -> 0
+  BT.709   +3.75 -> -0.52  2.25 -> 0.34  -1.25 -> 0
+
+The chroma of a grey does not depend on what 1.0 is, as the offsets are
+exact: it is neutral either way. Not checked against a register manual
+or on a panel. The post offsets and the encoding are as they were.
+---
+ drivers/gpu/drm/i915/display/intel_color.c | 25 +++++++++++++---------
+ 1 file changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_color.c b/drivers/gpu/drm/i915/display/intel_color.c
+index 44b8cb7..321a79a 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -173,13 +173,19 @@ static const struct intel_csc_matrix ilk_csc_matrix_limited_range = {
+ 	},
+ };
+ 
+-/* BT.709 full range RGB -> limited range YCbCr matrix */
++/*
++ * BT.709 full range RGB -> limited range YCbCr matrix
++ *
++ * Hades: 1.0 is code 256 of 8 bits, as in the limited range RGB matrix above (219/256 and 16/256),
++ * so that black, white and grey land on their codes. Of the coefficients around the exact ones, those
++ * of least error over the RGB cube whose chroma rows add up to exactly 0: every grey is neutral.
++ */
+ static const struct intel_csc_matrix ilk_csc_matrix_rgb_to_ycbcr = {
+ 	.preoff = {},
+ 	.coeff = {
+-		0x1e08, 0x9cc0, 0xb528,
+-		0x2ba8, 0x09d8, 0x37e8,
+-		0xbce8, 0x9ad8, 0x1e08,
++		0x1e00, 0x9cb8, 0xb520,
++		0x2ba8, 0x09c8, 0x37f0,
++		0xbce0, 0x9ac8, 0x1e00,
+ 	},
+ 	.postoff = {
+ 		0x0800, 0x0100, 0x0800,
+@@ -190,16 +196,15 @@ static const struct intel_csc_matrix ilk_csc_matrix_rgb_to_ycbcr = {
+  * Hades: BT.2020 (non-constant luminance) full range RGB -> limited range YCbCr matrix, for a
+  * YCbCr output whose HDMI AVI InfoFrame tells the sink BT.2020 (HDR10 and HLG). The coefficients
+  * are those of the BT.709 matrix above with Kr 0.2627 and Kb 0.0593, in the same encoding (sign,
+- * exponent, 9-bit mantissa), each row the one of least error among the nearest values and their
+- * neighbours: within 0.42 of a 10-bit code of the exact matrix over the whole RGB cube, a grey
+- * within 0.25 of a code of neutral (the table above: 1.25 codes and 1.25).
++ * exponent, 9-bit mantissa), chosen in the same way: within 0.13 of a 10-bit code of the exact matrix
++ * over the whole RGB cube, and a grey neutral at every level.
+  */
+ static const struct intel_csc_matrix ilk_csc_matrix_rgb_to_ycbcr_bt2020 = {
+ 	.preoff = {},
+ 	.coeff = {
+-		0x1e10, 0x9cf0, 0xb480,
+-		0x2e70, 0x0950, 0x3688,
+-		0xbfb8, 0x9a20, 0x1e10,
++		0x1e00, 0x9ce0, 0xb480,
++		0x2e60, 0x0948, 0x3680,
++		0xbfa0, 0x9a18, 0x1e00,
+ 	},
+ 	.postoff = {
+ 		0x0800, 0x0100, 0x0800,
