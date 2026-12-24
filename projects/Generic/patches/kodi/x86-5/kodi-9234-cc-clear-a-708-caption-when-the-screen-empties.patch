@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 11 Dec 2026 11:34:36 +0000
+Subject: [PATCH] [VideoPlayer] CC: Clear a 708 caption when the screen empties
+
+printTVtoBuf() returned early on an empty screen and left the text of
+the last caption in the buffer. So deleting, clearing or hiding the
+last window sent that caption again instead of clearing it, and it
+stayed up until the next one replaced it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 47547834b456401dfd25a0184527495e0eb99c36)
+---
+ .../DVDCodecs/Overlay/contrib/cc_decoder708.cpp          | 3 +++
+ .../DVDCodecs/Overlay/test/TestCCDecoder708.cpp          | 9 +++++++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+index 9ee187a7832c79aa08a84a36166c5ac39877b4c6..4d83bcec52ce157a1bbd1f2641d05de9e3c44e60 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+@@ -198,7 +198,10 @@ void printTVtoBuf (cc708_service_decoder *decoder)
+       break;
+   }
+   if (empty)
++  {
++    decoder->text[0] = '\0';
+     return; // Nothing to write
++  }
+ 
+   for (unsigned char(&row)[I708_SCREENGRID_COLUMNS + 1] : decoder->tv.chars)
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+index bc902f65d3f23c9499152049dba63adc18798bfd..1699c2b5f0174095a5c2d029b7604b0f5f366319 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+@@ -113,3 +113,12 @@ TEST(TestCCDecoder708, AScreenThatStaysEmptyIsNotReported)
+   service.Send(Command(SPL, {0x00, 0x00}));
+   EXPECT_EQ(service.m_reports, std::vector<std::string>{});
+ }
++
++TEST(TestCCDecoder708, AnEmptyScreenIsReportedWithoutText)
++{
++  CService1 service;
++  service.Send(
++      Concat({DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 1), Text("HELLO")}));
++  service.Send(Command(DLW, {0x01}));
++  EXPECT_EQ(service.m_screens, (std::vector<std::string>{"HELLO\r\n", ""}));
++}
