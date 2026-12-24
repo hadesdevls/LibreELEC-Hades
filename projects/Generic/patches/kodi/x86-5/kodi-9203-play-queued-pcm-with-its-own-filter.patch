@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:23:35 +0000
+Subject: [PATCH] [AE] Play queued PCM with its own filter when another
+ replaces it
+
+Choosing another file, or undoing back to one, withdrew the version in
+use before the new one had reached the device. The packets still queued,
+some 200 ms, returned to the original without any preamp. Going from
+-20 dB to -21 dB played a quarter of a second 20 dB louder.
+
+Let those packets keep the version they were mixed with. The control
+remembers its permission, so that signing out, turning the equalizer off
+or losing the output still withdraws both versions at once.
+
+Fixes: 6330a33b56c1 ("[AE] Bind PCM filter changes to one account and output opening")
+---
+ .../Engines/ActiveAE/ActiveAEPcmMix.cpp         | 17 ++++++++++++++++-
+ .../Engines/ActiveAE/ActiveAEPcmMix.h           |  2 ++
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+index 84cbc2c4c1d4eab5ed72836fbcd28c5a6501c184..64b02e630d6cd481709be3092605eccc0d32932f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+@@ -223,6 +223,9 @@ void CPcmControl::RevokeLocked()
+   if (m_allowed)
+     m_allowed->store(false, std::memory_order_release);
+   m_allowed.reset();
++  if (m_outgoing)
++    m_outgoing->store(false, std::memory_order_release);
++  m_outgoing.reset();
+ }
+ 
+ void CPcmControl::LeaveProfile()
+@@ -362,9 +365,21 @@ bool CPcmControl::Queue(const Selection& next)
+   if (m_session != m_boundSession || m_bound != m_route ||
+       !m_sink.MatchesPcmOpening(m_output->opening))
+     return false;
+-  RevokeLocked();
+   if (ready)
++  {
++    // The packets already queued were made with the previous version. Without
++    // its preamp the original can be much louder, so let them play until this
++    // version reaches the device. One the mixer never took has no packets.
++    if (!Pending())
++    {
++      if (m_outgoing)
++        m_outgoing->store(false, std::memory_order_release);
++      m_outgoing = std::move(m_allowed);
++    }
+     m_allowed = ready->m_active;
++  }
++  else
++    RevokeLocked();
+   m_exchange.swap(ready);
+   m_pending.store(true, std::memory_order_release);
+   return true;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+index 8988ffe3363c73c38ef98d2a9665cfe942b7bd40..edce3cb200fdfea8d54b842d71c9c60c1ea897b3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+@@ -137,6 +137,8 @@ private:
+   std::shared_ptr<const Route> m_route;
+   uint64_t m_session{1};
+   std::shared_ptr<std::atomic<bool>> m_allowed;
++  // The version it replaced, for the packets that still wait for the device.
++  std::shared_ptr<std::atomic<bool>> m_outgoing;
+   std::unique_ptr<CPcmMix> m_exchange;
+   std::atomic<bool> m_pending{false};
+   // Engine only. Keep a previous pool alive until the last write returns.
