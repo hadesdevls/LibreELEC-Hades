@@ -1,0 +1,531 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:28:17 +0000
+Subject: [PATCH] [AE] Preserve the selected PCM signal through a video pause
+
+The sink can return part of a write and leave the rest in two queues.
+Keep both versions of those frames without running the filter twice.
+Copies share the original permission so a later logout, change of
+choice or reopen still restores the unprocessed samples on retry.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 48 +++++++++++--
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  1 +
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |  8 ++-
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |  6 +-
+ .../Engines/ActiveAE/ActiveAEPcmMix.cpp       | 30 ++++++--
+ .../Engines/ActiveAE/ActiveAEPcmMix.h         | 35 ++++++++--
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 70 ++++++++++++++++---
+ .../Engines/ActiveAE/ActiveAESink.h           | 15 +++-
+ xbmc/cores/AudioEngine/Utils/PcmPause.h       |  1 +
+ 9 files changed, 184 insertions(+), 30 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 03d4e64e69305e1da461f56e7593563d37566b60..2539197f9803ea25181b30cdf6e7378bf90312c4 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2876,13 +2876,19 @@ void CActiveAE::DropRawHold(CActiveAEStream* stream, const char* why)
+ // Hades: a PCM stream of the video player paused with its sound kept (PcmPause.h)
+ bool CActiveAE::SinkHoldPcm(SinkHeldPcm& held,
+                             std::vector<uint8_t>& frames,
++                            std::vector<uint8_t>& processed,
+                             std::deque<CSampleBuffer*>& unwritten)
+ {
+   Message* reply;
+   bool ok = false;
+   // (the sink stops waiting for room in the device, and writes nothing more of the engine's)
++  std::shared_ptr<SinkPcmReplay> replay;
++  if (m_pcmMix && m_pcmMix->AllowsPcm(m_pcmMix->Opening()))
++    replay = std::make_shared<SinkPcmReplay>(m_pcmMix->History());
+   m_sink.WantHold();
+-  if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::HOLDPCM, &reply, 2s))
++  if (m_sink.m_controlPort.SendOutMessageSync(
++          CSinkControlProtocol::HOLDPCM, &reply, 2s,
++          replay ? new SinkPcmRequest(replay) : nullptr))
+   {
+     ok = reply->signal == CSinkControlProtocol::ACC && reply->data;
+     if (ok)
+@@ -2890,6 +2896,8 @@ bool CActiveAE::SinkHoldPcm(SinkHeldPcm& held,
+       memcpy(&held, reply->data, sizeof(held));
+       const uint8_t* data = reply->data + sizeof(held);
+       frames.assign(data, data + static_cast<size_t>(held.frames) * held.frameSize);
++      if (replay && replay->bytes.size() == frames.size())
++        processed = std::move(replay->bytes);
+     }
+     reply->Release();
+   }
+@@ -2979,7 +2987,8 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+   SinkHeldPcm held;
+   std::vector<uint8_t> frames;
+   std::deque<CSampleBuffer*> unwritten;
+-  const bool sinkHeld = SinkHoldPcm(held, frames, unwritten);
++  std::vector<uint8_t> processed;
++  const bool sinkHeld = SinkHoldPcm(held, frames, processed, unwritten);
+   const unsigned int frameSize = m_sinkFormat.m_frameSize;
+   bool unknown = sinkHeld && held.frameSize != frameSize;
+   const auto keep = [&](CSampleBuffer* buffer)
+@@ -2992,8 +3001,18 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+           pkt.config.sample_rate != static_cast<int>(m_sinkFormat.m_sampleRate))
+         unknown = true;
+       else if (pkt.nb_samples > 0)
+-        frames.insert(frames.end(), pkt.data[0],
+-                      pkt.data[0] + static_cast<size_t>(pkt.nb_samples) * frameSize);
++      {
++        const size_t bytes = static_cast<size_t>(pkt.nb_samples) * frameSize;
++        if (m_pcmMix)
++        {
++          const auto& next = buffer->ForPcmWrite(m_pcmMix->Opening());
++          if (&next != &pkt && processed.empty())
++            processed = frames;
++          if (&next != &pkt || !processed.empty())
++            processed.insert(processed.end(), next.data[0], next.data[0] + bytes);
++        }
++        frames.insert(frames.end(), pkt.data[0], pkt.data[0] + bytes);
++      }
+     }
+     buffer->Return();
+   };
+@@ -3037,7 +3056,16 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+     const unsigned int per = m_sinkFormat.m_frames;
+     const unsigned int count = (total + per - 1) / per;
+     auto copies = std::make_unique<CActiveAEBufferPool>(m_sinkFormat);
+-    copies->Create(count * (per * 1000 / m_sinkFormat.m_sampleRate));
++    const auto duration = count * (per * 1000 / m_sinkFormat.m_sampleRate);
++    copies->Create(duration);
++    std::unique_ptr<CPcmCopyPool> pairs;
++    if (m_pcmMix && processed.size() == frames.size() &&
++        m_pcmMix->AllowsPcm(m_pcmMix->Opening()))
++    {
++      pairs = std::make_unique<CPcmCopyPool>(m_sinkFormat, m_pcmMix->History());
++      if (!pairs->Create(duration) || pairs->m_freeSamples.size() < count)
++        pairs.reset();
++    }
+     for (unsigned int done = 0; done < total;)
+     {
+       CSampleBuffer* copy = copies->GetFreeBuffer();
+@@ -3046,10 +3074,20 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+              static_cast<size_t>(n) * frameSize);
+       copy->pkt->nb_samples = static_cast<int>(n);
+       copy->timestamp.reset();
++      if (pairs)
++      {
++        auto* pair = pairs->GetFreeBuffer();
++        memcpy(pair->pkt->data[0], processed.data() + static_cast<size_t>(done) * frameSize,
++               static_cast<size_t>(n) * frameSize);
++        pair->pkt->nb_samples = static_cast<int>(n);
++        copy->PairPcm(*pair);
++      }
+       hold.packets.push_back(copy);
+       done += n;
+     }
+     stream->m_rawCopyPools.push_back(std::move(copies));
++    if (pairs)
++      stream->m_rawCopyPools.push_back(std::move(pairs));
+   }
+   // (the pools of copies that all came back are let go)
+   std::erase_if(stream->m_rawCopyPools, [](const auto& copies)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 4aaa32d604a975707d61b42aadded8c465c9c6ea..4b4403124075984940c88306ca7b87dfe5c663b5 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -539,6 +539,7 @@ protected:
+   //! (HOLDPCM), in order; false when it did not
+   bool SinkHoldPcm(SinkHeldPcm& held,
+                    std::vector<uint8_t>& frames,
++                   std::vector<uint8_t>& processed,
+                    std::deque<CSampleBuffer*>& unwritten);
+   void ClearDiscardedBuffers();
+   void SStopSound(CActiveAESound *sound);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 482efaab46b478b4625192ca3da24a9c42e5fd43..71d88b6b4ca40c0d66a963cfe257c30b24e93298 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -67,16 +67,18 @@ void CSampleBuffer::TransferPcm(CSampleBuffer& to)
+   m_alternative = nullptr;
+ }
+ 
+-CSoundPacket& CSampleBuffer::ForPcmWrite(uint64_t opening) const
++CSoundPacket& CSampleBuffer::ForPcmWrite(uint64_t opening,
++                                           std::shared_ptr<PcmHistory>* remember) const
+ {
+-  if (m_alternative && opening && m_alternative->pool->AllowsPcm(opening))
++  if (m_alternative && opening)
+   {
+     auto& other = *m_alternative->pkt;
+     if (pkt->nb_samples == other.nb_samples && pkt->planes == other.planes &&
+         pkt->config.fmt == other.config.fmt && pkt->config.sample_rate == other.config.sample_rate &&
+         pkt->config.channels == other.config.channels &&
+         pkt->config.channel_layout == other.config.channel_layout &&
+-        pkt->config.bits_per_sample == other.config.bits_per_sample)
++        pkt->config.bits_per_sample == other.config.bits_per_sample &&
++        m_alternative->pool->AllowsPcm(opening, remember))
+       return other;
+   }
+   return *pkt;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 6887ca17482cd9eea984f842499204d3eee42005..49b48abc4e2c26f0d6c037490a4ccf0601a5d72d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -46,6 +46,7 @@ public:
+ };
+ 
+ class CActiveAEBufferPool;
++struct PcmHistory;
+ 
+ class CSampleBuffer
+ {
+@@ -56,7 +57,8 @@ public:
+   // with the original and is returned to its pool with the last reference.
+   void PairPcm(CSampleBuffer& alternative);
+   void TransferPcm(CSampleBuffer& to);
+-  CSoundPacket& ForPcmWrite(uint64_t opening) const;
++  CSoundPacket& ForPcmWrite(uint64_t opening,
++                            std::shared_ptr<PcmHistory>* remember = nullptr) const;
+   bool HasPcmPair() const { return m_alternative != nullptr; }
+   CSampleBuffer *Acquire();
+   void Return();
+@@ -89,7 +91,7 @@ public:
+     return format.m_frames != 0 && HasPeriod(format);
+   }
+   virtual bool Create(unsigned int totaltime);
+-  virtual bool AllowsPcm(uint64_t) const { return false; }
++  virtual bool AllowsPcm(uint64_t, std::shared_ptr<PcmHistory>* = nullptr) const { return false; }
+   CSampleBuffer *GetFreeBuffer();
+   void ReturnBuffer(CSampleBuffer *buffer);
+   AEAudioFormat m_format;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+index c945be8e5b86a82c5571673c560aefb254aa1741..84cbc2c4c1d4eab5ed72836fbcd28c5a6501c184 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+@@ -38,7 +38,9 @@ bool Fits(const CSoundPacket& packet, int frames, int planes, size_t bytes)
+ CPcmMix::CPcmMix(std::unique_ptr<AE::PEQ::Processor> processor,
+                  const AEAudioFormat& input,
+                  const AEAudioFormat& device)
+-  : CActiveAEBufferPool(device), m_input(input), m_processor(std::move(processor))
++  : CPcmCopyPool(device, std::make_shared<PcmHistory>(processor->Destination().opening)),
++    m_input(input),
++    m_processor(std::move(processor))
+ {
+ }
+ 
+@@ -48,7 +50,8 @@ std::unique_ptr<CPcmMix> CPcmMix::Prepare(const AE::PEQ::Selection& selection,
+                                          const AEAudioFormat& input,
+                                          const AEAudioFormat& device,
+                                          AEQuality quality,
+-                                         unsigned int durationMs)
++                                         unsigned int durationMs,
++                                         unsigned int rewindFrames)
+ {
+   auto effect = AE::PEQ::Processor::Create(selection);
+   if (!effect || (input.m_dataFormat != AE_FMT_FLOAT && input.m_dataFormat != AE_FMT_FLOATP) ||
+@@ -86,6 +89,16 @@ std::unique_ptr<CPcmMix> CPcmMix::Prepare(const AE::PEQ::Selection& selection,
+       return {};
+   }
+ 
++  if (rewindFrames)
++  {
++    const auto& packet = *mix->m_allSamples.front()->pkt;
++    if (packet.planes != 1 || device.m_frameSize != outChannels * packet.bytes_per_sample ||
++        uint64_t{rewindFrames} * outChannels > 4 * 1024 * 1024)
++      return {};
++    mix->m_history->tail.Reset(device.m_frameSize, rewindFrames);
++    mix->m_history->interrupted.reserve(static_cast<size_t>(device.m_frames) * device.m_frameSize);
++  }
++
+   SampleConfig src{};
+   src.fmt = CAEUtil::GetAVSampleFormat(input.m_dataFormat);
+   src.channel_layout = CAEUtil::GetAVChannelLayout(input.m_channelLayout);
+@@ -110,9 +123,13 @@ std::unique_ptr<CPcmMix> CPcmMix::Prepare(const AE::PEQ::Selection& selection,
+   return mix;
+ }
+ 
+-bool CPcmMix::AllowsPcm(uint64_t opening) const
++bool CPcmCopyPool::AllowsPcm(uint64_t opening, std::shared_ptr<PcmHistory>* remember) const
+ {
+-  return opening == Opening() && m_active->load(std::memory_order_acquire);
++  if (opening != m_history->opening || !m_history->active->load(std::memory_order_acquire))
++    return false;
++  if (remember && *remember != m_history)
++    *remember = m_history;
++  return true;
+ }
+ 
+ CSoundPacket* CPcmMix::Render(const CSoundPacket& original,
+@@ -328,8 +345,11 @@ bool CPcmControl::Queue(const Selection& next)
+   {
+     try
+     {
++      const auto opening = m_sink.PcmOpening();
++      if (!opening || opening->generation != m_output->opening)
++        return false;
+       ready = CPcmMix::Prepare(next, m_bound->input, m_bound->device, m_bound->quality,
+-                               m_bound->durationMs);
++                               m_bound->durationMs, opening->rewindFrames);
+     }
+     catch (const std::bad_alloc&)
+     {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+index bb7487bfedc2b77d6aec4efb54d68e18ab9719b3..60b3a68811bcc934c5a3b04e69fc8ac51f482c12 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+@@ -10,24 +10,51 @@
+ 
+ #include "ActiveAEBuffer.h"
+ #include "cores/AudioEngine/Utils/AEPeqProcessor.h"
++#include "cores/AudioEngine/Utils/PcmPause.h"
+ 
+ #include <atomic>
+ #include <mutex>
+ 
+ namespace ActiveAE
+ {
++// Only the sink accesses the tail. It contains device bytes, never filter state.
++// A replacement on the same device gets its own history and permission.
++struct PcmHistory
++{
++  const uint64_t opening;
++  const std::shared_ptr<std::atomic<bool>> active{std::make_shared<std::atomic<bool>>(true)};
++  AE::PCMPAUSE::CWrittenTail tail;
++  std::vector<uint8_t> interrupted;
++};
++
++// Copies kept for a resume share the permission, but have their own packets.
++// They cannot take packets away from the mixer while the player is paused.
++class CPcmCopyPool : public CActiveAEBufferPool
++{
++public:
++  CPcmCopyPool(const AEAudioFormat& device, std::shared_ptr<PcmHistory> history)
++    : CActiveAEBufferPool(device), m_history(std::move(history))
++  {
++  }
++  bool AllowsPcm(uint64_t opening, std::shared_ptr<PcmHistory>* remember = nullptr) const override;
++  const std::shared_ptr<PcmHistory>& History() const { return m_history; }
++
++protected:
++  const std::shared_ptr<PcmHistory> m_history;
++};
++
+ // Prepared away from playback. Only the mixer owns the filter history. The
+ // sink sees completed samples and a revocable permission for this opening.
+-class CPcmMix final : public CActiveAEBufferPool
++class CPcmMix final : public CPcmCopyPool
+ {
+ public:
+   static std::unique_ptr<CPcmMix> Prepare(const AE::PEQ::Selection& selection,
+                                          const AEAudioFormat& input,
+                                          const AEAudioFormat& device,
+                                          AEQuality quality,
+-                                         unsigned int durationMs);
++                                         unsigned int durationMs,
++                                         unsigned int rewindFrames = 0);
+   ~CPcmMix() override;
+-  bool AllowsPcm(uint64_t opening) const override;
+   void Revoke() { m_active->store(false, std::memory_order_release); }
+   void Discontinuity() { m_processor->Discontinuity(); }
+   CSoundPacket* Render(const CSoundPacket& original,
+@@ -46,7 +73,7 @@ private:
+   std::unique_ptr<IAEResample> m_convert;
+   std::unique_ptr<CSoundPacket> m_work;
+   friend class CPcmControl;
+-  const std::shared_ptr<std::atomic<bool>> m_active{std::make_shared<std::atomic<bool>>(true)};
++  const std::shared_ptr<std::atomic<bool>> m_active{m_history->active};
+ };
+ 
+ class CActiveAESink;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index f82410f07a74b8c0c48c0a523a9da6b12fcf9a2d..e5bc7b6ca798858f2690a73e19af2ca4226b16ca 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "ActiveAE.h"
+ #include "ActiveAEFollowDisplay.h"
++#include "ActiveAEPcmMix.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/AEResampleFactory.h"
+ #include "cores/AudioEngine/Sinks/AESinkNULL.h"
+@@ -1746,7 +1747,8 @@ void CActiveAESink::PublishPcmOpening(const std::string& opened)
+ 
+   try
+   {
+-    auto opening = std::make_shared<const SinkPcmOpening>(id + 1, m_device, opened, m_sinkFormat);
++    auto opening = std::make_shared<const SinkPcmOpening>(id + 1, m_device, opened, m_sinkFormat,
++                                                          m_written.Capacity());
+     m_pcmOpening.store(std::move(opening), std::memory_order_release);
+     m_pcmGeneration.store(id + 1, std::memory_order_release);
+   }
+@@ -1764,6 +1766,7 @@ void CActiveAESink::CloseSink(const bool drain)
+   // Revoke before draining or releasing the handle, including on an idle timeout or a write error.
+   m_pcmGeneration.store(0, std::memory_order_release);
+   m_pcmOpening.store(nullptr, std::memory_order_release);
++  m_pcmHistory.reset();
+ 
+   // Hades: played out only where it may hold a sound; the silence that the sink writes itself is
+   // let go of at once (CSinkSound)
+@@ -1988,6 +1991,8 @@ void CActiveAESink::WakeForOrder()
+ void CActiveAESink::LetHeldPcmGo()
+ {
+   m_unwrittenHead.clear();
++  if (m_pcmHistory)
++    m_pcmHistory->interrupted.clear();
+   m_heldPcmMs.reset();
+ }
+ 
+@@ -2007,6 +2012,8 @@ void CActiveAESink::HoldPcm(Message* msg)
+       m_sinkFormat.m_sampleRate == 0 || !m_sampleOfSilence.pkt)
+   {
+     m_unwrittenHead.clear();
++    if (m_pcmHistory)
++      m_pcmHistory->interrupted.clear();
+     msg->Reply(CSinkControlProtocol::ERR);
+     return;
+   }
+@@ -2030,6 +2037,28 @@ void CActiveAESink::HoldPcm(Message* msg)
+   }
+   held.at = std::chrono::steady_clock::now();
+   held.device = status;
++  if (m_pcmHistory)
++  {
++    // The original tail already removed the sink's own silence. Match its
++    // remaining frames, including a dry prefix from before the selection.
++    const auto count = static_cast<unsigned int>(frames.size() / held.frameSize);
++    auto tail = m_pcmHistory->tail.TakeBack(count);
++    auto* request = dynamic_cast<SinkPcmRequest*>(msg->payloadObj.get());
++    auto* replay = request ? request->GetPlayload()->get() : nullptr;
++    auto& pending = m_pcmHistory->interrupted;
++    if (replay && replay->history == m_pcmHistory && tail.size() <= frames.size() &&
++        MatchesPcmOpening(m_pcmHistory->opening) &&
++        m_pcmHistory->active->load(std::memory_order_acquire))
++    {
++      auto& bytes = replay->bytes;
++      bytes.reserve(frames.size() + m_unwrittenHead.size());
++      bytes.assign(frames.begin(), frames.end() - tail.size());
++      bytes.insert(bytes.end(), tail.begin(), tail.end());
++      const auto& head = pending.size() == m_unwrittenHead.size() ? pending : m_unwrittenHead;
++      bytes.insert(bytes.end(), head.begin(), head.end());
++    }
++    pending.clear();
++  }
+   frames.insert(frames.end(), m_unwrittenHead.begin(), m_unwrittenHead.end());
+   m_unwrittenHead.clear();
+   held.frames = static_cast<unsigned int>(frames.size() / held.frameSize);
+@@ -2246,10 +2275,21 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+     if (keeps && !WaitForRoom(maxFrames, own))
+     {
+       if (!own)
+-        m_unwrittenHead.insert(
+-            m_unwrittenHead.end(),
+-            buffer[0] + static_cast<size_t>(totalFrames - frames) * m_sinkFormat.m_frameSize,
+-            buffer[0] + static_cast<size_t>(totalFrames) * m_sinkFormat.m_frameSize);
++      {
++        const size_t begin = static_cast<size_t>(totalFrames - frames) * m_sinkFormat.m_frameSize;
++        const size_t end = static_cast<size_t>(totalFrames) * m_sinkFormat.m_frameSize;
++        m_unwrittenHead.insert(m_unwrittenHead.end(), buffer[0] + begin, buffer[0] + end);
++        if (samples->HasPcmPair())
++        {
++          auto& next = samples->ForPcmWrite(m_pcmGeneration.load(std::memory_order_acquire),
++                                            &m_pcmHistory);
++          if (&next != samples->pkt.get() && m_pcmHistory)
++          {
++            auto& pending = m_pcmHistory->interrupted;
++            pending.insert(pending.end(), next.data[0] + begin, next.data[0] + end);
++          }
++        }
++      }
+       stopped = true;
+       break;
+     }
+@@ -2257,9 +2297,11 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+     // Recheck after waiting for room, including retries and short writes.
+     uint8_t** const original = buffer;
+     if (samples->HasPcmPair() && m_requestedFormat.m_dataFormat != AE_FMT_RAW)
+-      buffer = samples->ForPcmWrite(m_pcmGeneration.load(std::memory_order_acquire)).data;
++      buffer = samples->ForPcmWrite(m_pcmGeneration.load(std::memory_order_acquire),
++                                    keeps ? &m_pcmHistory : nullptr).data;
+     written = m_sink->AddPackets(buffer, maxFrames, totalFrames - frames);
+-    // The pause history must never replay an effect on a different device.
++    uint8_t** const played = buffer;
++    // Always keep the original for a withdrawal or a different opening.
+     buffer = original;
+     if (written == 0)
+     {
+@@ -2290,9 +2332,17 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+       return 0;
+     }
+     if (keeps)
+-      m_written.Add(buffer[0] +
+-                        static_cast<size_t>(totalFrames - frames) * m_sinkFormat.m_frameSize,
+-                    written, own);
++    {
++      const size_t offset = static_cast<size_t>(totalFrames - frames) * m_sinkFormat.m_frameSize;
++      m_written.Add(buffer[0] + offset, written, own);
++      if (m_pcmHistory && !own)
++      {
++        if (m_pcmHistory->active->load(std::memory_order_acquire))
++          m_pcmHistory->tail.Add(played[0] + offset, written, false);
++        else
++          m_pcmHistory.reset();
++      }
++    }
+     frames -= written;
+ 
+     m_sink->GetDelay(status);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 0411607b0a06c739671b606b2c58b4dbafd803b7..7c75d8e14763760edc5437fcdf8480620f2a1c22 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -79,6 +79,15 @@ struct SinkHeldPcm
+   bool canTakeBack{false}; //!< whether it can give back (IAESink::TakeBack()); else it plays out
+ };
+ 
++// A synchronous HOLDPCM request may time out. Keep the destination alive
++// until both ends have released it. No raw pointer to a pool crosses threads.
++struct SinkPcmReplay
++{
++  const std::shared_ptr<PcmHistory> history;
++  std::vector<uint8_t> bytes;
++};
++using SinkPcmRequest = CPayloadWrap<std::shared_ptr<SinkPcmReplay>>;
++
+ //! One successful PCM opening. Neither device name proves the physical identity of a display
+ //! or a sound card. Check that separately before binding a saved choice to this generation.
+ class SinkPcmOpening
+@@ -87,8 +96,10 @@ public:
+   SinkPcmOpening(uint64_t id,
+                  const std::string& listed,
+                  const std::string& opened,
+-                 const AEAudioFormat& format)
++                 const AEAudioFormat& format,
++                 unsigned int rewind = 0)
+     : generation(id),
++      rewindFrames(rewind),
+       sampleRate(format.m_sampleRate),
+       channels(format.m_channelLayout),
+       m_listed(listed),
+@@ -102,6 +113,7 @@ public:
+   }
+ 
+   const uint64_t generation;
++  const unsigned int rewindFrames;
+   const unsigned int sampleRate;
+   const CAEChannelInfo channels;
+ 
+@@ -360,6 +372,7 @@ protected:
+   AE::PCMPAUSE::CWrittenTail m_written;
+   bool m_canTakeBack{false};
+   std::vector<uint8_t> m_unwrittenHead;
++  std::shared_ptr<PcmHistory> m_pcmHistory;
+   std::optional<double> m_heldPcmMs;
+   //! Hades: set by the engine (WantHold(), WakeForOrder())
+   std::atomic<bool> m_holdWanted{false};
+diff --git a/xbmc/cores/AudioEngine/Utils/PcmPause.h b/xbmc/cores/AudioEngine/Utils/PcmPause.h
+index a1f1c14259579c06a07f554d6e6c93ec214340bc..3c47961665500e355b0d42bc82a15171e96f17d8 100644
+--- a/xbmc/cores/AudioEngine/Utils/PcmPause.h
++++ b/xbmc/cores/AudioEngine/Utils/PcmPause.h
+@@ -118,6 +118,7 @@ public:
+   }
+ 
+   unsigned int Frames() const { return m_frames; }
++  unsigned int Capacity() const { return m_capacity; }
+ 
+   //! the frames of the sink's own silence that are the newest
+   unsigned int OwnAtEnd() const
