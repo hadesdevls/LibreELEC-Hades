@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 19:17:20 +0000
+Subject: [PATCH] [Video] Read an m4v's tags as an mp4's.
+
+An .m4v is an mp4 by another name, and the check of which files' tags
+a scan reads takes it with mkv, mp4 and avi. But the FFmpeg tag loader
+knew only those three. So with "Use video tags" (myvideos.usetags) on,
+each m4v was opened and probed for nothing: Film.m4v, tagged with a
+title, a description and a poster, was looked up by its file's name,
+and the poster it holds was never found.
+
+Now an m4v is read as an mp4 is. With the setting on, an m4v is looked
+up by the title its tags give, or added from them where they hold a
+description or synopsis, and the poster it holds is used, as an mp4's
+is.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6b6c585543bdd099057f814d1b0768ecbc0a31f8)
+---
+ xbmc/video/tags/VideoTagLoaderFFmpeg.cpp     |  4 +--
+ xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp | 26 +++++++++++++++++---
+ 2 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp b/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp
+index d40f58254fc6dabb760bbccf9b415213f8939963..f26353df9cfd474db527795753911f9c955f482a 100644
+--- a/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp
++++ b/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp
+@@ -132,7 +132,7 @@ bool CVideoTagLoaderFFmpeg::HasInfo() const
+            av_dict_get(m_fctx->metadata, "TMDBURL", nullptr, AV_DICT_IGNORE_SUFFIX) ||
+            av_dict_get(m_fctx->metadata, "TITLE", nullptr, AV_DICT_IGNORE_SUFFIX);
+   }
+-  else if (m_item.IsType(".mp4") || m_item.IsType(".avi"))
++  else if (m_item.IsType(".mp4|.m4v") || m_item.IsType(".avi"))
+     return av_dict_get(m_fctx->metadata, "title", nullptr, AV_DICT_IGNORE_SUFFIX);
+   else
+     return false;
+@@ -148,7 +148,7 @@ CInfoScanner::InfoType CVideoTagLoaderFFmpeg::Load(CVideoInfoTag& tag,
+ 
+   if (m_item.IsType(".mkv"))
+     return LoadMKV(tag, prioritise, art);
+-  else if (m_item.IsType(".mp4"))
++  else if (m_item.IsType(".mp4|.m4v"))
+     return LoadMP4(tag, art);
+   else if (m_item.IsType(".avi"))
+     return LoadAVI(tag, art);
+diff --git a/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp b/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp
+index a3e93d99ecf7f361954df345a8d3e5c2fbe51fb5..128fae5f1b0bf763a3f350df18d32e7513e0259c 100644
+--- a/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp
++++ b/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp
+@@ -83,6 +83,7 @@ protected:
+   {
+     Settings()->SetBool(CSettings::SETTING_MYVIDEOS_USETAGS, m_useTags);
+     XFILE::CFile::Delete(m_path);
++    XFILE::CFile::Delete(m_m4v);
+     XFILE::CFile::Delete(m_nfo);
+     XFILE::CFile::Delete(m_mkv);
+     XFILE::CDirectory::RemoveRecursive(m_scraper);
+@@ -93,10 +94,12 @@ protected:
+     return CServiceBroker::GetSettingsComponent()->GetSettings();
+   }
+ 
+-  bool WriteMp4(const char* track)
++  bool WriteMp4(const char* track) { return WriteMp4(track, m_path); }
++
++  bool WriteMp4(const char* track, const std::string& path)
+   {
+     AVFormatContext* context{nullptr};
+-    if (avformat_alloc_output_context2(&context, nullptr, "mp4", m_path.c_str()) < 0)
++    if (avformat_alloc_output_context2(&context, nullptr, "mp4", path.c_str()) < 0)
+       return false;
+ 
+     AVStream* stream{avformat_new_stream(context, nullptr)};
+@@ -108,7 +111,7 @@ protected:
+ 
+     AVDictionary* options{nullptr};
+     av_dict_set(&options, "movflags", "use_metadata_tags", 0);
+-    const bool written{avio_open(&context->pb, m_path.c_str(), AVIO_FLAG_WRITE) >= 0 &&
++    const bool written{avio_open(&context->pb, path.c_str(), AVIO_FLAG_WRITE) >= 0 &&
+                        avformat_write_header(context, &options) >= 0 &&
+                        av_write_trailer(context) >= 0};
+     av_dict_free(&options);
+@@ -219,6 +222,8 @@ protected:
+ 
+   const std::string m_path{
+       CSpecialProtocol::TranslatePath("special://temp/TestVideoTagLoaderFFmpeg.mp4")};
++  const std::string m_m4v{
++      CSpecialProtocol::TranslatePath("special://temp/TestVideoTagLoaderFFmpeg.m4v")};
+   const std::string m_nfo{
+       CSpecialProtocol::TranslatePath("special://temp/TestVideoTagLoaderFFmpeg.nfo")};
+   const std::string m_mkv{
+@@ -243,6 +248,21 @@ TEST_F(TestVideoTagLoaderFFmpeg, AnMp4TrackTagIsReadAsANumber)
+   EXPECT_EQ(3, tag.m_iTrack);
+ }
+ 
++// An m4v is an mp4 by another name, whose tags are read as an mp4's are
++TEST_F(TestVideoTagLoaderFFmpeg, AnM4vIsReadAsAnMp4)
++{
++  ASSERT_TRUE(WriteMp4("3/12", m_m4v));
++  const CFileItem item{m_m4v, false};
++  CVideoTagLoaderFFmpeg loader{item, nullptr, false};
++  ASSERT_TRUE(loader.HasInfo());
++
++  CVideoInfoTag tag;
++  EXPECT_EQ(CInfoScanner::InfoType::TITLE, loader.Load(tag, false, nullptr));
++
++  EXPECT_EQ("Film", tag.m_strTitle);
++  EXPECT_EQ(3, tag.m_iTrack);
++}
++
+ TEST_F(TestVideoTagLoaderFFmpeg, AnMp4TrackTagThatIsNotANumberIsPassedOver)
+ {
+   ASSERT_TRUE(WriteMp4("Side A"));
