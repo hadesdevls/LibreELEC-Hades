@@ -183,6 +183,37 @@ need(all('int64_t ' + name + ';' in music_h
      'AudioTime::FrameForPosition(time - si->m_startOffset, rate)' in music and
      'AudioTime::FrameForPosition(currentTime - si->m_startOffset,' in pa_switch,
      'music: wide frame counters, signed rewind and track-relative time after a seek or switch')
+opening = body(music, 'bool PAPlayer::QueueNextFileEx(')
+need(0 < opening.find('if (cuePercent)\n    si->m_fileItem->SetStartOffset(cueStart);') <
+     opening.find('AudioTime::CuePosition(cueStart, file.GetEndOffset(), percent)') <
+     opening.find('si->m_decoder.Create(file, initialTime,') <
+     opening.find('AudioTime::CuePosition(cueStart, si->m_decoder.TotalTime(), percent)') <
+     opening.find('si->m_decoder.Start();') <
+     opening.find('AudioTime::FrameForPosition(initialTime - si->m_startOffset,') and
+     '!(cuePercent && percent > 0)' in opening and 'if (!cuePercent)' in opening,
+     'CUE: restore the song offset, prepare at its requested position and skip a second seek')
+direct = pa_start
+need(0 < direct.find('AudioTime::TrackPosition(time - si->m_startOffset,') <
+     direct.find('time = si->m_startOffset + position;') <
+     direct.find('if (si == m_currentStream)\n      {\n        m_playerGUIData.m_time = position;') <
+     direct.find('SetPlayTimes(0, position, 0, m_playerGUIData.m_totalTime)') <
+     direct.find('si->m_decoder.Seek(time);'),
+     'CUE: only publish the current track and keep the decoder in file time')
+relative = body(music, 'void PAPlayer::Seek(bool')
+need(0 < relative.find('std::unique_lock lock(m_streamsLock);') <
+     relative.find('m_playerGUIData.m_totalTime') < relative.find('seek += m_playerGUIData.m_time;') <
+     relative.find('GetPercentage() + percent') and
+     'AudioTime::TrackPosition(iTime, m_playerGUIData.m_totalTime)' in body(music, 'void PAPlayer::SeekTime('),
+     'music: a relative jump reads the position and duration of the same track')
+need('std::atomic<int> m_cacheLevel{0};' in music_h and
+     'std::atomic<bool> m_canSeek{false};' in music_h and
+     'memset(&m_playerGUIData' not in music and
+     music.count('m_playerGUIData.m_cacheLevel.store(') == 2 and
+     music.count('m_playerGUIData.m_canSeek.store(') == 1,
+     'music: seekability and cache level are safe to read without waiting on the audio thread')
+need('si->m_framesSent += AudioTime::PacketFrames(info.GetDuration(), info.m_sampleRate);' in
+     pa_queue,
+     'music: count whole passthrough units before adding them to the track position')
 app = read('xbmc/application/ApplicationPlayer.cpp')
 video = body(read('xbmc/cores/VideoPlayer/VideoPlayer.cpp'), 'bool CVideoPlayer::CloseFile(')
 need('SetPlayerOwner(m_pPlayer.get());' in body(app, 'void CApplicationPlayer::CreatePlayer(') and

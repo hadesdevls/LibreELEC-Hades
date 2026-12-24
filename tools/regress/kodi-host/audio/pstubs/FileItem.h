@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 LibreELEC Hades
 #pragma once
-// host tests of the music player: the item of a file, with what PAPlayer reads of it (no offsets, no tag, no
-// properties)
+// Music player host tests. A song can carry its own start offset within a file.
 #include "URL.h"
 #include "music/tags/MusicInfoTag.h"
 
@@ -28,7 +27,8 @@ public:
   const std::string& GetPath() const { return m_path; }
   const std::string& GetDynPath() const { return m_path; }
   CURL GetDynURL() const { return CURL(m_path); }
-  int64_t GetStartOffset() const { return 0; }
+  int64_t GetStartOffset() const { return m_start; }
+  void SetStartOffset(int64_t value) { m_start = value; }
   int64_t GetEndOffset() const { return 0; }
   bool HasMusicInfoTag() const { return false; }
   MUSIC_INFO::CMusicInfoTag* GetMusicInfoTag() { return &m_tag; }
@@ -42,6 +42,7 @@ public:
 
 private:
   std::string m_path;
+  int64_t m_start{0};
   MUSIC_INFO::CMusicInfoTag m_tag;
   std::map<std::string, CFileItemValue> m_properties;
 };

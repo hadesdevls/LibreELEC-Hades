@@ -90,6 +90,41 @@ int main()
     Need(mismatches == 0, "36,000 playback positions round trip with at most one sample of error");
   }
 
+  {
+    namespace T = KODI::UTILS::AUDIO_TIME;
+    constexpr int64_t origin = 90000;
+    constexpr int64_t length = T::TrackDuration(origin, 150000);
+    const int64_t seek = T::CuePosition(origin, 150000, 50);
+    const int64_t first = T::TrackPosition(seek - origin, length);
+    Need(seek == 120000 && first == 30000 && first * 100 / length == 50 &&
+             origin + T::TrackPosition(first + 10000, length) == 130000,
+         "CUE: expose the song position between two seeks and add the file offset once");
+    Need(T::CuePosition(90111, 150162, 12.5) == 97617 &&
+             T::CuePosition(origin, 410000, 25) == 170000,
+         "CUE: a fraction of the segment and a final song ending at file duration");
+    Need(T::CuePosition(origin, 150000, 0) == origin &&
+             T::CuePosition(origin, 150000, 100) == 150000 &&
+             T::CuePosition(origin, 0, 50) == origin &&
+             T::CuePosition(origin, 150000, std::numeric_limits<double>::quiet_NaN()) == origin,
+         "CUE: handle endpoints and do not invent an unknown end");
+    Need(length == 60000 && T::TrackDuration(origin, 0) == 0 &&
+             T::TrackPosition(-1000, length) == 0 &&
+             T::TrackPosition(65000, length) == length && T::TrackPosition(65000, 0) == 65000,
+         "CUE: stay inside the song and keep streams of unknown duration seekable");
+
+    int errors = 0;
+    for (const unsigned int rate : {44100u, 48000u, 88200u, 96000u, 176400u, 192000u})
+    {
+      const unsigned int carrier = rate % 44100 == 0 ? 176400u : 192000u;
+      const double duration = 3840.0 / carrier * 1000.0;
+      if (T::PacketFrames(duration, rate) != 3840u * rate / carrier)
+        ++errors;
+    }
+    Need(errors == 0 && T::PacketFrames(32.0, 48000) == 1536 &&
+             T::PacketFrames(1024.0 / 44100 * 1000, 44100) == 1024,
+         "one whole TrueHD burst in either family, E-AC-3 and DTS");
+  }
+
   // ---- the keys
   {
     std::set<std::string> keys;
