@@ -1822,9 +1822,9 @@ check_built() {
   elif [ "$t" = chosen ]; then
     v=$(rg_exact_checks "$L" 48 0 "ALL PASSED: 48 of 48")
   elif [ "$t" = chosen_src ]; then
-    v=$(rg_exact_checks "$L" 16 0 "CHOSEN-SRC PASSED")
+    v=$(rg_exact_checks "$L" 20 0 "CHOSEN-SRC PASSED")
   elif [ "$t" = filmfiles ]; then
-    v=$(rg_exact_checks "$L" 65 0 "FILM CHOICES PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 120 0 "FILM CHOICES PASSED (0 failed)")
   elif [ "$t" = libraryselection ]; then
     v=$(rg_exact_checks "$L" 52 0 "LIBRARY SELECTION PASSED (0 failed)")
   elif [ "$t" = picturelayers ]; then
@@ -2000,10 +2000,10 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 48 "$want" "NOT ALL PASSED: $want of 48 failed" \
               "$H/profiles/chosen.tsv" "$name")
       elif [ "$t" = chosen_src ]; then
-        v=$(rg_exact_checks "$D/run.log" 16 "$want" "CHOSEN-SRC FAILED ($want)" \
+        v=$(rg_exact_checks "$D/run.log" 20 "$want" "CHOSEN-SRC FAILED ($want)" \
               "$H/profiles/chosen.tsv" "$name")
       elif [ "$t" = filmfiles ]; then
-        v=$(rg_exact_checks "$D/run.log" 65 "$want" "FILM CHOICES FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 120 "$want" "FILM CHOICES FAILED ($want failed)" \
               "$H/profiles/filmfiles.tsv" "$name")
       elif [ "$t" = libraryselection ]; then
         v=$(rg_exact_checks "$D/run.log" 52 "$want" "LIBRARY SELECTION FAILED ($want failed)" \

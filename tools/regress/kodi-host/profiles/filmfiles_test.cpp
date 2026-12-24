@@ -38,7 +38,7 @@ struct StringUtils
 {
   static std::string Format(const char*, const std::string&) { return {}; }
 };
-std::string folder;
+std::string profileFolder, broken;
 std::map<std::string, std::string> files;
 int loads = 0, writes = 0;
 int64_t bias = 0;
@@ -48,14 +48,14 @@ std::string switchOnClose;
 std::string Resolve(const std::string& name)
 {
   constexpr std::string_view prefix = "special://profile/";
-  return name.starts_with(prefix) ? folder + name.substr(prefix.size()) : name;
+  return name.starts_with(prefix) ? profileFolder + name.substr(prefix.size()) : name;
 }
 } // namespace
 
 struct CSpecialProtocol
 {
-  static void SetPath(const char*, const std::string& value) { folder = value; }
-  static std::string GetPath(const char*) { return folder; }
+  static void SetPath(const char*, const std::string& value) { profileFolder = value; }
+  static std::string GetPath(const char*) { return profileFolder; }
   static std::string TranslatePath(const std::string& name) { return Resolve(name); }
   inline static void* m_profileManager{nullptr};
   static void UnregisterProfileManager();
@@ -83,7 +83,7 @@ public:
   {
     ++loads;
     path = Resolve(name);
-    return !readError && files.contains(path);
+    return !readError && path != broken && files.contains(path);
   }
   int64_t GetLength() const { return static_cast<int64_t>(files.at(path).size()) + bias; }
   ssize_t Read(char* data, size_t size)
@@ -129,7 +129,20 @@ namespace KODI::UTILITY
 struct CDigest
 {
   enum class Type { SHA256 };
-  static std::string Calculate(Type, const std::string& path) { return path; }
+  // The original per-film tests supply keys. Give each distinct synthetic folder and
+  // serialized profile its own valid opaque key without involving a filesystem or TLS.
+  static std::string Calculate(Type, const std::string& path)
+  {
+    if (KODI::SETTINGS::PROFILES::CChosenMemory::ValidKey(path))
+      return path;
+    static std::map<std::string, std::string> ids;
+    if (!ids.contains(path))
+    {
+      const std::string id = std::to_string(ids.size() + 1);
+      ids.emplace(path, std::string(64 - id.size(), '0') + id);
+    }
+    return ids.at(path);
+  }
 };
 } // namespace KODI::UTILITY
 
@@ -141,10 +154,11 @@ namespace KODI::SETTINGS::PROFILES
 {
 constexpr const char* SETTING_ON = "profiles";
 std::string switchDuringDecision;
+bool enabled = true;
 struct CSettings
 {
   bool GetSetting(const char*) const { return true; }
-  bool GetBool(const char*) const { return true; }
+  bool GetBool(const char*) const { return enabled; }
 };
 std::shared_ptr<CSettings> SettingsNow() { return std::make_shared<CSettings>(); }
 std::vector<Profile> Saved(const CSettings&, std::string*)
@@ -182,7 +196,7 @@ const std::string film(64, 'a'), other(64, 'b');
 const std::string picture = "hades-picture-profile.txt", output = "hades-dv-output.txt";
 const std::string a = "/alice/", b = "/bob/", c = "/guest/";
 const P::Chosen warm{false, "Warm"}, cool{false, "Cool"}, none{true, {}};
-void Open(const std::string& key)
+void Open(const std::string& key, const std::string& parent = {})
 {
   D::g_dvOutputChoice = 0;
   D::g_dvChoiceKept = false;
@@ -192,7 +206,7 @@ void Open(const std::string& key)
 std::optional<P::Chosen> Choice()
 {
   uint64_t generation;
-  return P::ChosenForFile(generation);
+  return P::ChosenForFile(generation).video;
 }
 void Choose(const std::optional<P::Chosen>& chosen)
 {
@@ -210,6 +224,221 @@ bool Matches(const std::optional<P::Chosen>& expected, int value)
 {
   return Choice() == expected && D::GetOutputChoice() == value &&
          D::g_dvChoiceKept == (value > 0);
+}
+
+// Use only synthetic paths. No access to a media file, mount, server or real user profile.
+void TestFolders()
+{
+  const auto parent = [](const std::string& path) { return P::PictureFolder(path, path, {}); };
+  const std::string path = "smb://nas:445/Family/West/Film.mkv";
+  const std::string west = "smb://nas:445/Family/West/";
+  const std::string east = "smb://nas:445/Family/East/";
+  const std::string nfs = "nfs://[2001:db8::1]/Family/West/";
+  Check(parent(path) == west && parent(west + "Episode.mkv") == west, "exact SMB directory");
+  Check(parent(nfs + "Film.mkv") == nfs, "NFS server and export stay in the folder key");
+  Check(parent("/storage/Home, $/Film.mkv") == "/storage/Home, $/", "local folder is literal");
+  Check(parent("smb://nas/Share/My%20Films/One") == "smb://nas/Share/My%20Films/",
+        "unambiguous encoded folder");
+  Check(P::PictureFolder("videodb://movies/titles/7", path, {}) == west &&
+            P::PictureFolder(path, path, "videodb://movies/titles/7") == west,
+        "a library movie uses its actual folder");
+  Check(P::PictureFolder("plugin://example/", path, {}).empty() &&
+            P::PictureFolder(path, path, "plugin://example/").empty() &&
+            P::PictureFolder(path, east + "Film.mkv", {}).empty() &&
+            P::PictureFolder(path, path, east + "Film.mkv").empty(),
+        "no inherited setting for resolved add-ons or redirects");
+  Check(parent("https://server/dir/1").empty() && parent("stack:///dir/1 , /dir/2").empty() &&
+            parent("special://temp/1").empty() && parent("plugin://example/1").empty(),
+        "no folder for streams or virtual paths");
+  Check(parent("smb://name@server/share/file").empty() && parent(path + "?id=1").empty() &&
+            parent(path + "|option=2").empty() && parent(path + "#chapter").empty(),
+        "no folder for a session or URL options");
+  Check(parent("smb://nas/film").empty() && parent("nfs:///root/file").empty() &&
+            parent("/film").empty() && parent("dir/film").empty() && parent("").empty() &&
+            parent(west).empty() && parent("/media//dir/file").empty() &&
+            parent(std::string("/a/\0b", 5)).empty(),
+        "no missing parent, root, directory or ambiguous file");
+  Check(parent(west + "../file").empty() && parent(west + "./file").empty() &&
+            parent(west + "%2e%2E/file").empty() && parent(west + "a%2Fb").empty() &&
+            parent(west + "a%5cb").empty() && parent(west + "%252f").empty(),
+        "ambiguous or escaped separators cannot change the folder");
+
+  const std::string directory = "/viewer/";
+  const std::string separate = "/second/";
+  const std::string folders = "hades-picture-folder.txt";
+  const auto digest = [](const std::string& source) {
+    return KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, source);
+  };
+  const auto play = [](const std::string& key, const std::string& source) {
+    Open(key, source);
+    P::Facts facts;
+    facts.kind = P::Kind::HDR10;
+    P::DecideFor(42, facts);
+  };
+  const auto active = [](int expected, bool forced, bool inherited) {
+    const auto& current = P::g_kept[0];
+    return current.video == 42 && current.decision && current.decision->profile == expected &&
+           current.decision->forced == forced && current.decision->byFolder == inherited;
+  };
+  const auto automatic = [&]() { return active(0, false, false); };
+  int video = -3;
+  std::optional<int> row;
+  uint64_t revision = 0;
+  const auto rows = [&](int wanted, std::optional<int> folderRow) {
+    const auto entries = P::ChoicesInUse(video, revision, row);
+    return entries.size() == 2 && video == wanted && row == folderRow;
+  };
+  const auto assign = [&](const std::optional<P::Chosen>& chosen, P::Scope scope) {
+    return P::ChooseForFile(chosen, revision, scope);
+  };
+  using enum P::Scope;
+  CSpecialProtocol::SetProfilePath(directory);
+  const auto clean = files;
+  play(film, parent(path));
+  Check(automatic() && rows(-1, -1) && files == clean, "no folder rule by default");
+  uint64_t stale = revision;
+  Check(assign(cool, FOLDER) && active(1, true, true) && rows(-1, 1),
+        "folder selection takes precedence over account rules");
+  Check(files[directory + folders] == digest(west) + " =Cool\n" &&
+            !files.contains(directory + picture) && !files.contains(directory + output),
+        "only the folder digest and the selected rule are kept in a separate list");
+  const auto explain = []() {
+    const auto& decision = P::g_kept[0].decision;
+    return decision ? P::ProfileReason(*decision, [](int, const std::string& word) {
+      return word;
+    }) : std::string{};
+  };
+  Check(explain().find("this folder") != std::string::npos &&
+            explain().find("Family") == std::string::npos,
+        "playback information explains the source without the path");
+  Check(!P::ChooseForFile(none, stale) && active(1, true, true),
+        "a folder edit retires the other menu's video selection");
+  stale = revision;
+  Check(assign(warm, VIDEO) && active(0, true, false) && rows(0, 1),
+        "a movie wins over its folder");
+  Check(!P::ChooseForFile(none, stale, FOLDER) && rows(0, 1),
+        "a movie edit retires the other menu's folder selection");
+  Check(assign(none, FOLDER) && active(0, true, false) && rows(0, -2),
+        "editing the folder leaves the selected movie unchanged");
+  play(other, west);
+  Check(active(-1, true, true) && rows(-1, -2) && explain().find("None") != std::string::npos,
+        "explicit folder None suppresses automatic matching for the next movie");
+  Check(assign(cool, FOLDER) && assign(none, VIDEO) && active(-1, true, false) &&
+            rows(-2, 1) && explain().find("this folder") == std::string::npos,
+        "explicit movie None suppresses the folder");
+  Check(assign({}, VIDEO) && active(1, true, true) && rows(-1, 1),
+        "clearing just the movie restores the folder");
+  play(film, west);
+  Check(active(0, true, false) && rows(0, 1), "the first movie kept its override");
+  Check(assign({}, VIDEO) && active(1, true, true), "the first movie now inherits again");
+  const auto saved = files;
+  const auto sameLoads = loads;
+  play(other, west);
+  Check(active(1, true, true) && files == saved && loads == sameLoads,
+        "a sibling inherits without new reads or writes");
+  for (const std::string& outside :
+       {west + "Child/", east, std::string("smb://other:445/Family/West/"),
+        std::string("smb://nas:446/Family/West/"), std::string("smb://nas:445/Other/West/"),
+        std::string("smb://nas:445/Family/west/"), std::string("nfs://nas:445/Family/West/")})
+  {
+    play(other, outside);
+    Check(automatic() && rows(-1, -1), "no inheritance for " + outside);
+  }
+  play(other, west);
+  Check(rows(-1, 1), "return to the first source");
+  stale = revision;
+  play(film, east);
+  Check(!P::ChooseForFile(none, stale, FOLDER) && files == saved && automatic(),
+        "opening another movie retires the folder dialog");
+  play(other, {});
+  Check(rows(-1, {}) && !assign(cool, FOLDER) && automatic() && files == saved,
+        "an ineligible source clears and cannot edit the previous folder");
+  play("", west);
+  Check(rows(-1, {}) && !assign(warm, FOLDER) && automatic() && files == saved,
+        "no folder can outlive its file key");
+  play(other, west);
+  Check(active(1, true, true) && rows(-1, 1), "eligible playback resumes inheritance");
+  CSpecialProtocol::SetProfilePath(separate);
+  Check(!assign(none, FOLDER) && files == saved, "a signed-out user cannot edit a folder");
+  play(other, west);
+  Check(automatic() && rows(-1, -1) && assign(none, FOLDER) && active(-1, true, true),
+        "the second account can set a different rule for the same directory");
+  CSpecialProtocol::SetProfilePath(directory);
+  play(other, west);
+  Check(active(1, true, true) && rows(-1, 1), "return to the first account with its own folder rule");
+  const auto separateList = files[separate + folders];
+  switchOnClose = separate;
+  Check(!assign(warm, FOLDER) && files[separate + folders] == separateList &&
+            files[directory + folders] == digest(west) + " =Warm\n",
+        "a switch while closing a folder list cannot redirect publication");
+  switchOnClose.clear();
+  play(other, west);
+  Check(active(-1, true, true) && rows(-1, -2), "the second account retained None");
+  Check(assign({}, FOLDER) && automatic() && rows(-1, -1) && files[separate + folders].empty(),
+        "clearing just the folder restores the original account rules");
+
+  CSpecialProtocol::SetProfilePath("/stored/");
+  const std::string chosenFile = "/stored/" + picture;
+  const std::string folderFile = "/stored/" + folders;
+  files[chosenFile] = film + " =Retired\n";
+  files[folderFile] = digest(west) + " =Cool\n" + digest(east) + " =Retired\n";
+  play(film, west);
+  Check(active(1, true, true) && rows(-1, 1), "a removed movie rule falls back to its folder");
+  play(other, east);
+  Check(automatic() && rows(-1, -1), "a removed folder rule falls back to automatic");
+  play(film, west);
+  Check(rows(-1, 1), "selection before disabling profiles");
+  P::enabled = false;
+  const auto disabled = files;
+  Check(!assign(warm, FOLDER) && files == disabled, "no late folder edit while profiles are off");
+  CSpecialProtocol::SetProfilePath("/stored/");
+  const auto beforeOff = loads;
+  play(other, west);
+  Check(active(-1, false, false) && !P::g_kept[0].decision->on &&
+            P::ChoicesInUse(video, revision, row).empty() && !row &&
+            loads == beforeOff + 1 && files == disabled,
+        "no folder read, override or picker when profiles are off");
+  P::enabled = true;
+  CSpecialProtocol::SetProfilePath("/stored/");
+  broken = folderFile;
+  play(other, west);
+  Check(automatic() && rows(-1, {}) && !assign(warm, FOLDER) && files == disabled,
+        "a failed folder read disables edits without replacing the list");
+  broken.clear();
+  play(other, west);
+  Check(active(1, true, true) && rows(-1, 1), "retry the folder read on the next open");
+  CSpecialProtocol::SetProfilePath("/stored/");
+  files[chosenFile] = film + " -\n";
+  broken = chosenFile;
+  play(film, west);
+  Check(automatic() && rows(-1, {}) && !assign(warm, FOLDER),
+        "an unreadable movie list cannot silently grant precedence to a folder");
+  broken.clear();
+  play(film, west);
+  Check(active(-1, true, false) && rows(-2, 1), "a restored movie list has priority again");
+  play(other, west);
+  const auto beforeRetry = files[folderFile];
+  renameError = true;
+  Check(rows(-1, 1) && assign(warm, FOLDER) && files[folderFile] == beforeRetry,
+        "a failed folder rename leaves the saved list intact");
+  renameError = false;
+  Check(assign(warm, FOLDER) && files[folderFile] == digest(west) + " =Warm\n" +
+                                                     digest(east) + " =Retired\n",
+        "retry the same folder choice without overwriting other entries");
+
+  P::Profile left, right;
+  left.name = right.name = "Night";
+  left.sets.push_back({"brightness", 1});
+  right.sets.push_back({"brightness", 2});
+  const P::Chosen first{false, left.name, P::VariantOf(left)};
+  const P::Chosen second{false, right.name, P::VariantOf(right)};
+  int target = -3;
+  auto options = P::ManualChoices({left, left, right}, first, P::VariantOf, video, second, &target);
+  Check(options.size() == 2 && video == 0 && target == 1 && first.variant != second.variant,
+        "each picker maps its own namesake after identical rules are folded");
+  options = P::ManualChoices({right, left}, first, P::VariantOf, video, second, &target);
+  Check(options.size() == 2 && video == 1 && target == 0,
+        "reordering namesakes preserves both selections");
 }
 } // namespace
 
@@ -360,7 +589,8 @@ int main()
   Open(film);
   uint64_t menu = 0;
   int row = -3;
-  const auto options = P::ChoicesInUse(row, menu);
+  std::optional<int> folderRow;
+  const auto options = P::ChoicesInUse(row, menu, folderRow);
   Check(options.size() == 2 && row == -1, "capture the automatic selection and the menu together");
   const auto clean = files;
   const auto oldWrites = writes;
@@ -371,13 +601,13 @@ int main()
   Check(loads == oldLoads, "switching films does not reload the two lists");
   P::DecideProfile(5, {}, menu);
   Check(!P::g_fileDecided && P::g_kept[0].video != 5, "ignore old picture facts after opening another film");
-  P::ChoicesInUse(row, menu);
+  P::ChoicesInUse(row, menu, folderRow);
   CSpecialProtocol::SetProfilePath("/family/");
   Open(other);
   const auto family = files;
   Check(!P::ChooseForFile(none, menu), "reject the previous account's dialog for the same film");
   Check(files == family && !Choice(), "a late choice cannot write to the next account");
-  P::ChoicesInUse(row, menu);
+  P::ChoicesInUse(row, menu, folderRow);
   uint64_t stale = menu;
   Check(P::ChooseForFile(warm, menu) && Choice() == warm, "the active menu can choose a profile");
   Check(!P::ChooseForFile(none, stale) && Choice() == warm, "an older dialog cannot undo a newer selection");
@@ -387,6 +617,9 @@ int main()
   Open(other);
   Check(!P::ChooseForFile(cool, menu) && writes == resetWrites, "a reopened file needs a fresh dialog");
   if (checks != 65)
+    return 2;
+  TestFolders();
+  if (checks != 120)
     return 2;
   std::printf("FILM CHOICES %s (%d failed)\n", failed ? "FAILED" : "PASSED", failed);
   return failed ? 1 : 0;

@@ -47,11 +47,11 @@ add = body(dlg, 'void CGUIDialogVideoSettings::AddPictureProfile(')
 need(re.search(r'#ifdef HAVE_DVBRIDGE\n(?:.*\n)*?  AddDVOutput\(groupVideoStream\);\n  AddPictureProfile\(groupVideoStream\);\n#endif',
                init) is not None and
      re.search(r'if \(!group \|\| !appPlayer \|\| !appPlayer->IsPlayingVideo\(\)\)\n\s*return;', add) is not None and
-     'm_pictureProfiles =\n      KODI::SETTINGS::PROFILES::ChoicesInUse(m_pictureProfile, m_pictureProfileGeneration);\n  if (m_pictureProfiles.empty())\n    return;'
+     'm_pictureProfiles = KODI::SETTINGS::PROFILES::ChoicesInUse(\n      m_pictureProfile, m_pictureProfileGeneration, m_folderProfile);\n  if (m_pictureProfiles.empty())\n    return;'
      in add and 'AddList(group, SETTING_VIDEO_HADES_PICTURE_PROFILE, 60800, SettingLevel::Basic, m_pictureProfile,' in add,
      'the entry is in the video settings of the player, after the output of the video, only while a video plays with '
      'the profiles used and some kept')
-a = add.find('GetHadesString(60801, 60801), PROFILE_AUTOMATIC')
+a = add.find('GetHadesString(automatic, automatic), PROFILE_AUTOMATIC')
 n = add.find('list.emplace_back(label, static_cast<int>(i));')
 z = add.find('GetHadesString(60802, 60802), PROFILE_NONE')
 need(0 <= a < n < z and 'constexpr int PROFILE_AUTOMATIC = -1;' in dlg and 'constexpr int PROFILE_NONE = -2;' in dlg
@@ -59,17 +59,32 @@ need(0 <= a < n < z and 'constexpr int PROFILE_AUTOMATIC = -1;' in dlg and 'cons
      and 'return !item.variant.empty();' in add and 'number ? std::to_string(i + 1) + ". " + choice.name : choice.name;' in add
      and 'list, 60800);' in add and add.count('ChoicesInUse(') == 1,
      'one list for the labels and choices, numbered for namesakes, automatic first and none last')
+need(0 <= add.find('const int automatic = m_folderProfile ? 60804 : 60801;') < a and
+     0 <= add.find('list, 60800);') < add.find('if (m_folderProfile)') <
+     add.find('list.front().label = CGUIUtils::GetHadesString(60801, 60801);') <
+     add.find('AddList(group, SETTING_VIDEO_HADES_FOLDER_PROFILE, 60803, SettingLevel::Basic, *m_folderProfile,') <
+     add.find('list, 60803);'),
+     'only an eligible source offers a folder picker with a distinct automatic option')
 choose = body(dlg, 'void CGUIDialogVideoSettings::ChoosePictureProfile(')
-c, t = choose.find('if (!KODI::SETTINGS::PROFILES::ChooseForFile(chosen, m_pictureProfileGeneration))'), choose.find('DVBRIDGE::PictureProfileChanged();')
-need(0 <= c < choose.find('Close();\n    return;', c) < choose.find('m_pictureProfile = value;', c) < t and
+c, t = choose.find('if (!KODI::SETTINGS::PROFILES::ChooseForFile(chosen, m_pictureProfileGeneration, scope))'), choose.find('DVBRIDGE::PictureProfileChanged();')
+need(0 <= c < choose.find('Close();\n    return;', c) < choose.find('m_folderProfile = value;', c) <
+     choose.find('m_pictureProfile = value;', c) < t and
      'chosen = Chosen{true, {}};' in choose and
      'chosen = m_pictureProfiles[static_cast<size_t>(value)];' in choose and
      'static_cast<size_t>(value) < m_pictureProfiles.size()' in choose and
      'else if (value != PROFILE_AUTOMATIC)\n    return;' in choose,
      'a choice is kept for the film, by the name of the profile, and native output is told')
-need(re.search(r'else if \(settingId == SETTING_VIDEO_HADES_PICTURE_PROFILE\)\n\s*\{\n(?:.*\n){2}\s*ChoosePictureProfile\(value\);',
+need(re.search(r'else if \(settingId == SETTING_VIDEO_HADES_PICTURE_PROFILE\)\n\s*\{\n(?:.*\n){2}\s*ChoosePictureProfile\(value, KODI::SETTINGS::PROFILES::Scope::VIDEO\);',
                body(dlg, 'void CGUIDialogVideoSettings::OnSettingChanged(')) is not None,
      'the entry, changed, chooses')
+
+need(re.search(r'else if \(settingId == SETTING_VIDEO_HADES_FOLDER_PROFILE && m_folderProfile\)\n\s*\{\n'
+               r'.*\n\s*if \(value != \*m_folderProfile\)\n\s*'
+               r'ChoosePictureProfile\(value, KODI::SETTINGS::PROFILES::Scope::FOLDER\);',
+               body(dlg, 'void CGUIDialogVideoSettings::OnSettingChanged(')) is not None and
+     re.search(r'if \(scope == KODI::SETTINGS::PROFILES::Scope::FOLDER\)\n\s*m_folderProfile = value;\n'
+               r'\s*else\n\s*m_pictureProfile = value;', choose) is not None,
+     'folder changes update only the folder selection')
 
 # ---- the film: by the key of the output chosen for it
 vp = read('xbmc/cores/VideoPlayer/VideoPlayer.cpp')
@@ -77,16 +92,23 @@ need(re.search(r'const std::string keptBy = m_film\.identity \? KODI::FILMMEMORY
                r'\s*: m_item\.GetPath\(\)\.empty\(\) \? m_item\.GetDynPath\(\)\n\s*: m_item\.GetPath\(\);\n'
                r'  const auto directory = CSpecialProtocol::ProfileDirectory\(\);\n'
                r'  DVBRIDGE::FileOpened\(keptBy, directory\);\n(?:  //.*\n)*'
-               r'  KODI::SETTINGS::PROFILES::FileOpened\(keptBy, directory\);\n', vp)
+               r'  const auto pictureFolder =\n(?:.*\n){4}'
+               r'  KODI::SETTINGS::PROFILES::FileOpened\(keptBy, directory, pictureFolder\);\n', vp)
      is not None,
      'a film is kept by the same key as the output chosen for it (its path, or what it is)')
+
+need(re.search(r'const auto pictureFolder =\n\s*m_film.identity \? std::string\{\}\n\s*'
+               r': KODI::SETTINGS::PROFILES::PictureFolder\(\n\s*m_item.GetPath\(\), m_item.GetDynPath\(\),\n'
+               r'\s*m_item.GetProperty\("original_listitem_url"\).asString\(\)\);', vp) is not None,
+     'an add-on identity has no folder and the original item participates in eligibility')
 
 # ---- the memory, the decision again
 pk = read('xbmc/settings/HadesProfilesKodi.cpp')
 options = body(pk, 'std::vector<Chosen> ChoicesInUse(')
 need('!settings->GetSetting(SETTING_ON) || !settings->GetBool(SETTING_ON)' in options and
      0 <= options.find('const auto chosen = ChosenForFile(generation);') < options.find('SettingsNow()') and
-     'ManualChoices(Saved(*settings, nullptr), chosen, VariantOf, current)' in options and
+     'ManualChoices(Saved(*settings, nullptr), chosen.video, VariantOf, current, chosen.folder,' in options and
+     'folderRow ? &*folderRow : nullptr' in options and
      'CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, Serialize({profile}))' in
      body(pk, 'std::string VariantOf('),
      'the menu distinguishes rules with the same name using only the selected rule')
@@ -104,10 +126,17 @@ need('const std::string temporary = m_path + ".new";' in write and
      0 <= write.find('file.OpenForWrite(temporary, true)') < write.find('file.Close();')
      < write.find('XFILE::CFile::Rename(temporary, m_path)'),
      'both names stay in the selected folder and the temporary file is closed before replacing the list')
-ch = body(pk, 'bool ChooseForFile(const std::optional<Chosen>& chosen, uint64_t& generation)')
+need('g_folderMemory{"hades-picture-folder.txt"};' in pk and
+     0 <= opened.find('CDigest::Type::SHA256, folder)') <
+     opened.find('std::unique_lock memoryLock(g_memoryLock);') < opened.find('g_folderMemory.Open(directory);') <
+     opened.find('folderChoice = g_folderMemory.Find(folderKey);') <
+     opened.find('std::unique_lock lock(g_lock);') < opened.find('g_folderKey = std::move(folderKey);'),
+     'the separate list uses the whole folder digest, outside the picture lock')
+ch = body(pk, 'bool ChooseForFile(')
 need('std::unique_lock memoryLock(g_memoryLock);\n    if (!g_chosenMemory.Current())' in ch and
      'if (g_fileDecided && g_kept[0].decision)' in ch and
-     re.search(r'    }\n    g_chosenMemory\.Keep\(key, chosen\);\n  }', ch) is not None and
+     re.search(r'    }\n    if \(forFolder\)\n      g_folderMemory\.Keep\(key, chosen\);\n'
+               r'    else\n      g_chosenMemory\.Keep\(key, chosen\);\n  }', ch) is not None and
      'if (again)\n    DecideProfile(video, facts, generation);' in ch and
      ch.rstrip().endswith('return generation == g_chosenGeneration && g_fileDirectory == CSpecialProtocol::ProfileDirectory();'),
      'save under the storage lock after releasing the picture lock and reconsider the active video')
@@ -144,7 +173,7 @@ need('DVProfileEngineRead(SettingsNow(), read);' in reread and
 # (2.0) what is set up with the video and not read again (the mappings that Hades makes: their curves, trim pass and
 # brighter than mastered) is said to follow the profile from the next video
 choose = body(read('xbmc/settings/HadesProfilesKodi.cpp'), 'bool ChooseForFile(')
-need('"Picture profiles: the user chose for this file: {}; what is read for each picture takes it "' in choose and
+need('"Picture profiles: the user chose for this {}: {}; when applicable, each picture takes it "' in choose and
      re.search(r'"mapping that Hades set up with the video \(Dolby Vision as HDR10 or SDR, Low-Latency, HDR10 "\s*'
                r'"adapted to the display: its curve, trim pass and brighter than mastered\) takes it from the "\s*'
                r'"next video"', choose) is not None and
@@ -168,13 +197,13 @@ def entries(rel):
 core = entries('addons/resource.language.en_gb/resources/strings.po')
 est = {l: entries(f'addons/skin.estuary/language/resource.language.{l}/strings.po') for l in ('en_gb', 'es_es', 'es_ar', 'es_mx')}
 bad = []
-for i in (60800, 60801, 60802):
+for i in (60800, 60801, 60802, 60803, 60804):
     if i not in core or str(i) not in dlg:
         bad.append(f'#{i} core')
     for l, e in est.items():
         if i not in e or e[i][0] != core.get(i, ('',))[0] or (l != 'en_gb' and not e[i][1]):
             bad.append(f'#{i} {l}')
-need(not bad, f'its three strings are used, in the core and in Estuary, translated{": " + ", ".join(bad) if bad else ""}')
+need(not bad, f'its five strings are used, in the core and in Estuary, translated{": " + ", ".join(bad) if bad else ""}')
 
 print('CHOSEN-SRC', 'PASSED' if not fails else f'FAILED ({len(fails)})')
 sys.exit(1 if fails else 0)

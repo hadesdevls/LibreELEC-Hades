@@ -23,17 +23,19 @@ def insert(label, text):
 
 sp = (root / 'filesystem/SpecialProtocol.cpp').read_text(encoding='utf-8')
 pk = (root / 'settings/HadesProfilesKodi.cpp').read_text(encoding='utf-8')
+kh = (root / 'settings/HadesProfilesKodi.h').read_text(encoding='utf-8')
 ws = (root / 'windowing/gbm/WinSystemGbmGLESContext.cpp').read_text(encoding='utf-8')
 directory = extract(sp, 'std::atomic<std::shared_ptr<const std::string>> g_profileDirectory;',
                     'void CSpecialProtocol::SetXBMCPath(')
 insert('PROFILE_DIRECTORY', 'namespace\n{\n' + directory)
 store = (root / 'cores/VideoPlayer/FilmChoiceFile.h').read_text(encoding='utf-8')
 insert('FILE_STORE', store[store.index('namespace KODI::FILMMEMORY'):].rstrip())
-insert('PICTURE_STORE', extract(pk, 'std::mutex g_lock;', 'std::shared_ptr<CSettings> SettingsNow(')
+insert('PICTURE_STORE', extract(kh, 'void FileOpened(', 'void DecideFor(')
+       + '\n' + extract(pk, 'std::mutex g_lock;', 'std::shared_ptr<CSettings> SettingsNow(')
        + '\n' + extract(pk, 'static void DecideProfile(', 'std::shared_ptr<const Decision> DecisionOf('))
 output = extract(ws, 'std::mutex g_dvMemoryLock;', '// Hades: the demuxer found HDR10+ metadata')
 output += '\n' + extract(ws, 'void DVBRIDGE::FileOpened(', 'DVBRIDGE::ChoiceSource DVBRIDGE::ChoiceSourceNow(')
 insert('OUTPUT_STORE', output.replace('void DVBRIDGE::', 'void '))
 insert('OPEN_STORES', 'const auto directory = CSpecialProtocol::ProfileDirectory();\n'
-       '  D::FileOpened(key, directory);\n  P::FileOpened(key, directory);')
+       '  D::FileOpened(key, directory);\n  P::FileOpened(key, directory, parent);')
 Path(sys.argv[2]).write_text(src, encoding='utf-8')
