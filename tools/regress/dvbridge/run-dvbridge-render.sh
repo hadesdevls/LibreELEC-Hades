@@ -15,7 +15,8 @@
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), the response of Dolby Vision mapped to SDR to the
-# scene's minimum (stage l1min), the clip trim of level 8 in the mapping to a display (stage cliptrim), the HDR10
+# scene's minimum (stage l1min), a level 1 that contradicts itself (stage l1order),
+# the clip trim of level 8 in the mapping to a display (stage cliptrim), the HDR10
 # metadata told of Dolby Vision for each kind of level 6 block (stage
 # l6static), where brighter than mastered starts and how much of its rise it gives where Hades maps Dolby Vision to the
 # display (stage expandshape), what the luma hook of an upscaler's shader sees in a
@@ -48,7 +49,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l1order cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1673,6 +1674,29 @@ stage_dvdefaults() {
     else rg_item "dvdefaults-mutant-$name" FAILED "NOT CAUGHT by $want: $n checks fail"; fi
   done
   rg_rm "$O/t"
+}
+
+# A level 1 that contradicts itself (a maximum below the average or the minimum) in the mapping to a display
+# (l1order_test.c, 2.1): to HDR10, Low-Latency and SDR it draws the picture of the same metadata without level 1, byte for
+# byte; one that level 3 puts right, or in order, is taken. A mutant with its scene left in the colour space must fail it
+# for every output.
+stage_l1order() {
+  local K L F O v f n
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/l1order; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/l1order_test.c" "$O/t" ||
+    { rg_item l1order FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/l1order.log" gpu nice -n 19 timeout 600 "$O/t"
+  v=$(rg_pass "$O/l1order.log" '^PASSED: 0 failed$')
+  rg_item l1order "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/l1order.log") checks"
+  if mutant l1order-kept "$TS/mut-l1order-kept.py" dvbridge_placebo.c &&
+    rg_bridge "$RG_W/mut/l1order-kept" "$L" "$F" "$TS/l1order_test.c" "$O/m"; then
+    rg_log "$O/m.log" gpu nice -n 19 timeout 600 "$O/m"
+    f=0; for n in hdr10 low-latency sdr; do grep -a -q "^FAIL: $n-max-below-avg:" "$O/m.log" || f=$((f + 1)); done
+    if [ "$f" = 0 ]; then rg_item l1order-mutant-kept PASSED "caught: $(grep -a -c '^FAIL:' "$O/m.log") checks fail"
+    else rg_item l1order-mutant-kept FAILED "$f of the 3 outputs that must fail pass"; fi
+  else rg_item l1order-mutant-kept FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/l1order-kept" "$O/m" "$O/t"
 }
 
 # The response of Dolby Vision mapped to SDR to the scene's minimum (l1min_test.c, 2.0: minimum_map() of
