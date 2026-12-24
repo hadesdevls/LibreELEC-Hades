@@ -2460,6 +2460,10 @@ MUTANTS = [
         '  (void)twoPictures;\n  return RenderStereoMode::OFF;')], {'twopictures': 5}),
     m('stereo-stop-context-off', 'xbmc/windowing/GraphicContext.cpp',
       [('        m_nextStereoMode = menus;', '        m_nextStereoMode = RenderStereoMode::OFF;')], {'twopictures': 1}),
+    # (what is added to a picture taken for a capture too)
+    m('twopictures-extras-of-a-capture', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))\n    return;\n'
+        '  const auto component =', '  const auto component =')], {'twopictures': 1}),
     m('twopictures-packet-of-a-capture', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
       [('      RenderSinglePass(index, FIELD_FULL);\n', '      DrawFrame(0, index, false);\n')], {'twopictures': 1}),
     m('twopictures-packet-of-the-analyzer', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',

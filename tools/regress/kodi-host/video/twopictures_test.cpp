@@ -488,12 +488,15 @@ void Source()
         "source: the Dolby Vision bridge draws into the framebuffer that goes out, in its three ways");
   const std::string gles = Read("xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp");
   check(!Has(gles, "target != 0)") && !Has(gles, "target == 0)") &&
-            Count(gles, "static_cast<GLint>(KODI::RENDERING::OutputFramebuffer())") == 2 &&
+            Count(gles, "static_cast<GLint>(KODI::RENDERING::OutputFramebuffer())") == 3 &&
             Has(Function(gles, "void CLinuxRendererGLES::Lut3dTake("),
                 "if (!window || m_sdrAsHdr10 || target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))") &&
             Has(Function(gles, "void CLinuxRendererGLES::LinkDitherTake("),
-                "if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))"),
-        "source: the renderer uses the output framebuffer for the 3D LUT and Intel link dither");
+                "if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))") &&
+            Has(Function(gles, "void CLinuxRendererGLES::ExtrasTake("),
+                "if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))\n    return;"),
+        "source: the renderer uses the output framebuffer for the 3D LUT, Intel link dither and what is added to a "
+        "picture");
 
   // HDR10+ moved from the renderer's fallback to the copy of the rebuilt picture.
   const std::string conversion = Function(ctx, "int CWinSystemGbmGLESContext::RenderDVConversion(");
