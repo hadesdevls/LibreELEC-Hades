@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Wed, 11 Nov 2026 21:04:26 +0000
+Subject: [PATCH] [FFmpeg] Check a log message's level before taking the log
+ lock.
+
+FFmpeg calls Kodi's log callback for every av_log() call, whatever its
+level, and its mov and avi demuxers make a trace call for every sample
+or index entry as they read a file's header: around 100,000 calls for a
+half-hour episode. Each call took the global log lock before finding
+that its level isn't logged, so threads opening such files at once,
+such as playback, a library scan's probe and a thumbnail's extraction,
+queued on it. On a Raspberry Pi 4B, four threads probing mp4 and avi
+files at once took about 20 times as long to read their headers as one
+thread alone.
+
+The level is checked first now. The lock guards the per-thread line
+buffers, which a message that isn't logged doesn't use.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a6ddd8ac148df62b8adbc2be544ab2e439d477d4)
+
+Hades: the same change; this tree reads the class of the message earlier,
+for the check of fieldmatch above.
+---
+ xbmc/cores/FFmpeg.cpp | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/FFmpeg.cpp b/xbmc/cores/FFmpeg.cpp
+index 04b5cb5949c2cd3ae0abd817a19a681679e3c3d6..0fbd6dd17a89726efa43f0f21a7a383729c858f3 100644
+--- a/xbmc/cores/FFmpeg.cpp
++++ b/xbmc/cores/FFmpeg.cpp
+@@ -124,10 +124,6 @@ void ff_avutil_log(void* ptr, int level, const char* format, va_list va)
+       std::strstr(format, "is still interlaced") != nullptr)
+     return;
+ 
+-  std::unique_lock lock(m_logSection);
+-  const CThread* threadId = CThread::GetCurrentThread();
+-  std::string &buffer = g_logbuffer[threadId];
+-
+   int maxLevel = AV_LOG_WARNING;
+   if (CFFmpegLog::GetLogLevel() > 0)
+     maxLevel = AV_LOG_INFO;
+@@ -137,6 +133,10 @@ void ff_avutil_log(void* ptr, int level, const char* format, va_list va)
+   else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_logLevel <= LOG_LEVEL_NORMAL)
+     return;
+ 
++  std::unique_lock lock(m_logSection);
++  const CThread* threadId = CThread::GetCurrentThread();
++  std::string& buffer = g_logbuffer[threadId];
++
+   int type;
+   switch (level)
+   {
