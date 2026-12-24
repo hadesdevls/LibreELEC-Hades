@@ -102,6 +102,10 @@ MLH = 'xbmc/windowing/gbm/MeasuredLatency.h'
 PACE = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEDeviceChangePace.h'
 AE_NEW_BLOCK = '        case CActiveAEControlProtocol::DEVICECOUNTCHANGE:\n        case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:\n        {\n          // endpoints report several changes for one event, e.g. display audio during a\n          // display mode switch, and each of them would enumerate all sinks again\n          const bool defaultDeviceChanged =\n              m_controlPort.PurgeOut(CActiveAEControlProtocol::DEFAULTDEVICECHANGE) > 0 ||\n              signal == CActiveAEControlProtocol::DEFAULTDEVICECHANGE;\n\n          std::string driver;\n          if (signal == CActiveAEControlProtocol::DEVICECOUNTCHANGE)\n            driver = reinterpret_cast<const char*>(msg->data);\n\n          bool allDrivers = defaultDeviceChanged;\n          m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECOUNTCHANGE,\n                                 [&driver, &allDrivers](const Message& purged)\n                                 {\n                                   if (driver != reinterpret_cast<const char*>(purged.data))\n                                     allDrivers = true;\n                                 });\n          if (allDrivers)\n            driver.clear();\n\n          HandleDeviceCountChange(driver, defaultDeviceChanged);\n          return;\n        }\n'
 AE_OLD_BLOCK = '        case CActiveAEControlProtocol::DEVICECOUNTCHANGE:\n          HandleDeviceCountChange(reinterpret_cast<const char*>(msg->data), false);\n          return;\n        case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:\n          HandleDeviceCountChange("", true);\n          return;\n'
+NFSF = 'xbmc/filesystem/NFSFile.cpp'
+NFSL = 'xbmc/filesystem/NFSLinkPaths.cpp'
+
+
 MUTANTS = [
     # ---- a 3D video and the Dolby Vision bridge (Stereo3DVideo.h and its callers)
     # (Hades: only the pictures whose base layer is no picture by itself: 3D in Automatic would be tone mapped by Kodi's
@@ -9586,6 +9590,24 @@ MUTANTS += [
     m('filmfiles-compare-told-under-lock', PROFILES_KODI,
       [('  Withdraw compared;\n  std::unique_lock lock(g_lock);\n  if (auto shown = g_compare.Switch())',
         '  std::unique_lock lock(g_lock);\n  Withdraw compared;\n  if (auto shown = g_compare.Switch())')], {'filmfiles': 1}),
+    # ---- Kodi's NFS client: its reads ahead, its connections and the links of a folder (nfs/)
+    m('nfs-nothing-ahead-before', NFSF, [('CHUNKS_PER_READ_AHEAD = 4;', 'CHUNKS_PER_READ_AHEAD = 1u << 30;')], {'nfs': 1}),
+    m('nfs-ahead-at-once', NFSF, [('CHUNKS_PER_READ_AHEAD = 4;', 'CHUNKS_PER_READ_AHEAD = 1;')], {'nfs': 2}),
+    m('nfs-one-connection-before', NFSF,
+      [('advancedSettings ? advancedSettings->m_nfsMaxConnections : 1;', 'advancedSettings ? 1u : 1u;')], {'nfs': 1}),
+    m('nfs-limit-of-the-server', NFSF, [('    if (!m_pool.StopAtPresent(key))\n      return {};', '    return {};')], {'nfs': 8}),
+    m('nfs-extra-gone-when-dropped', NFSF, [('  if (context.m_extra)\n    nfs_set_timeout(pNfsContext, timeout > 0',
+      '  if (context.m_extra)\n    nfs_set_autoreconnect(pNfsContext, 0);\n  if (context.m_extra)\n    nfs_set_timeout(pNfsContext, timeout > 0')],
+      {'nfs': 1}),
+    m('nfs-limit-forgotten', NFSF, [('SERVER_LIMIT_TIMEOUT = 1h;', 'SERVER_LIMIT_TIMEOUT = 0h;')], {'nfs': 1}),
+    m('nfs-busy-while-read-before', NFSF, [('std::ranges::all_of(entry.second, held);', 'std::ranges::any_of(entry.second, held);')],
+      {'nfs': 1}),
+    m('nfs-stalled-not-told', NFSF, [('STALLED_CALL_TIME = 200ms;', 'STALLED_CALL_TIME = 200s;')], {'nfs': 1}),
+    m('nfs-links-always-own', NFSL, [('  return known > 0 && known >= Known(own);', '  return known < 0;')], {'nfs': 5}),
+    m('nfs-links-always-target-before', NFSL, [('  if (!m_anyTarget)\n    return false;\n', '  if (!m_anyTarget)\n    return true;\n'),
+                                              ('  return known > 0 && known >= Known(own);', '  return known >= 0;')], {'nfs': 6}),
+    m('nfs-links-as-well-known', NFSL, [('known >= Known(own)', 'known > Known(own)')], {'nfs': 1}),
+    m('nfs-links-not-asked', NFSL, [('  if (!m_video)\n    return true;', '  if (!m_video)\n    return false;')], {'nfs': 1}),
 ]
 
 # ---- the playback page of the player information (playpage/)

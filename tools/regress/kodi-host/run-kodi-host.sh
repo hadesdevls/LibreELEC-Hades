@@ -486,6 +486,8 @@
 #             (viewing/hwmon_test.cpp, with the hwmon devices of a desktop PC in a folder), the wait for a slow display
 #             (viewing/display_wait_test.cpp) and the badges of a video that starts (viewing/start_badges_test.cpp),
 #             how each one is wired in the source, with their mutants
+#   nfs       (2.1) Kodi's NFS client with the libnfs of the image, over an NFSv3 server made here (nfs/nfs_test.cpp): its
+#             reads ahead, its connections, a server that takes one, and the links of a folder in the libraries
 #   compare   (2.1) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
 #             stand-ins for Kodi's (compare/compare_dialog_test.cpp), the mapping made again when the profile of the
 #             video changes (compare/reread_test.cpp), and where the source starts and ends it, with their mutants
@@ -4666,6 +4668,52 @@ stage_compare() {
   mutants_clean
 }
 STAGES="$STAGES compare"
+
+# (2.1) Kodi's NFS client with the libnfs of the image, over an NFSv3 server of this host in a network of its own
+# (nfs/nfs_test.cpp, nfs/nfsd3.py): the reads ahead of a film, also of one read in several places; a folder listed while
+# a film waits for the server; a server that takes one connection, whichever way it turns the others down, and one that
+# is gone; the links of a folder, listed where the libraries know them; and its mutants
+nfs_host() {
+  local v sha arch d r e=0
+  v=$(rg_pkgvar packages/network/libnfs PKG_VERSION) sha=$(rg_pkgvar packages/network/libnfs PKG_SHA256)
+  [ -n "$v" ] && [ -n "$sha" ] || { echo "no version or hash of libnfs at $REGRESS_LE_REF" >&2; return 1; }
+  arch=$(rg_source libnfs "libnfs-$v.tar.gz") || { echo "no libnfs-$v.tar.gz in REGRESS_SOURCES" >&2; return 1; }
+  [ "$(sha256sum < "$arch" | cut -d' ' -f1)" = "$sha" ] || { echo "$arch: not the PKG_SHA256 of the recipe" >&2; return 1; }
+  r=$(mktemp -d "$RG_W/tmp/libnfs-recipe.XXXXXX") && rg_le_tree "$r" packages/network/libnfs || return 1
+  d=$RG_SHARED/libnfs-${sha:0:12}-$(rg_treesum "$r" | cut -c1-12)
+  rg_locked "libnfs-${sha:0:12}" bash -c '
+    [ ! -f "$1/.regress-done" ] || exit 0
+    rm -rf -- "$1" && mkdir -p "$1/src" && tar -xzf "$2" -C "$1/src" --strip-components=1 || exit 1
+    for p in "$3"/packages/network/libnfs/patches/*.patch; do patch -d "$1/src" -p1 -F0 -s < "$p" || exit 1; done
+    "$4/bin/cmake" -S "$1/src" -B "$1/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$4/bin/ninja" -DBUILD_SHARED_LIBS=OFF \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX="$1/prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_C_FLAGS="-D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined" > "$1/cmake.log" 2>&1 &&
+    "$4/bin/ninja" -C "$1/build" -j"$5" install > "$1/build.log" 2>&1 && touch "$1/.regress-done"
+  ' _ "$d" "$arch" "$r" "$REGRESS_LE_BUILD/toolchain" "$RG_JOBS" || e=1
+  rg_rm "$r"
+  [ $e = 0 ] || { tail -n 20 "$d/cmake.log" "$d/build.log" >&2; return 1; }
+  echo "$d/prefix"
+}
+eval "build_before_nfs() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    nfs) mkdir -p "$3" && { P=$(nfs_host) && "$H/nfs/nfs_build.sh" "$2" "$3" "$P" $CXX ${WERR:-} $SAN; } \
+           > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_nfs "$@" ;;
+  esac
+}
+eval "run_before_nfs() $(declare -f run | tail -n +2)"
+run() { case $1 in nfs) "$H/nfs/nfs_run.sh" "$3" $RG_PY ;; *) run_before_nfs "$@" ;; esac; }
+eval "pass_re_before_nfs() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in nfs) echo '^ALL PASSED: 49 of 49$' ;; *) pass_re_before_nfs "$@" ;; esac; }
+eval "fail_re_before_nfs() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in nfs) echo '^FAIL: ' ;; *) fail_re_before_nfs "$@" ;; esac; }
+stage_nfs() {
+  check nfs
+  mutants nfs
+  mutants_clean
+}
+STAGES="$STAGES nfs"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"
