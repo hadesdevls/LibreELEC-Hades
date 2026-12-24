@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:17:23 +0000
+Subject: [PATCH] [Video] Keep the timed playback bar open in stream dialogs
+
+A mouse-opened bar could close behind a stream picker or playback
+information. Renew its timer before the dialog checks the deadline,
+including the frame on which the child opens. Keep explicit closes
+and the normal timeout after returning to the bar.
+
+Check the filename as well as the custom dialog number, since skins
+can assign the same number to unrelated windows.
+---
+ xbmc/video/dialogs/GUIDialogVideoOSD.cpp | 40 +++++++++++++++---------
+ xbmc/video/dialogs/GUIDialogVideoOSD.h   |  4 ++-
+ 2 files changed, 28 insertions(+), 16 deletions(-)
+
+diff --git a/xbmc/video/dialogs/GUIDialogVideoOSD.cpp b/xbmc/video/dialogs/GUIDialogVideoOSD.cpp
+index 8d8090dd452e01ce55642e8b6dbf9092ef682db0..2f01b55b55a55c2fe5382c96324112d537654b26 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoOSD.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoOSD.cpp
+@@ -32,24 +32,34 @@ CGUIDialogVideoOSD::CGUIDialogVideoOSD(void)
+ 
+ CGUIDialogVideoOSD::~CGUIDialogVideoOSD(void) = default;
+ 
+-void CGUIDialogVideoOSD::FrameMove()
++void CGUIDialogVideoOSD::UpdateVisibility()
+ {
+-  if (m_autoClosing)
++  // A mouse-opened bar must survive a picker even if the picker opens
++  // on the deadline. The dialog checks its timer before FrameMove().
++  if (m_autoClosing && m_active && !m_closing)
+   {
+-    // check for movement of mouse or a submenu open
+-    if (CServiceBroker::GetInputManager().IsMouseActive()
+-                           || CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_DIALOG_AUDIO_OSD_SETTINGS)
+-                           || CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_DIALOG_SUBTITLE_OSD_SETTINGS)
+-                           || CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_DIALOG_VIDEO_OSD_SETTINGS)
+-                           || CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_DIALOG_CMS_OSD_SETTINGS)
+-                           || CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_DIALOG_VIDEO_BOOKMARKS)
+-                           || CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_DIALOG_PVR_OSD_CHANNELS)
+-                           || CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_DIALOG_PVR_CHANNEL_GUIDE)
+-                           || CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_DIALOG_OSD_TELETEXT))
+-      // extend show time by original value
+-      SetAutoClose(m_showDuration);
++    const auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++    if (CServiceBroker::GetInputManager().IsMouseActive() ||
++        windows.IsWindowActive(WINDOW_DIALOG_AUDIO_OSD_SETTINGS) ||
++        windows.IsWindowActive(WINDOW_DIALOG_SUBTITLE_OSD_SETTINGS) ||
++        windows.IsWindowActive(WINDOW_DIALOG_VIDEO_OSD_SETTINGS) ||
++        windows.IsWindowActive(WINDOW_DIALOG_CMS_OSD_SETTINGS) ||
++        windows.IsWindowActive(WINDOW_DIALOG_VIDEO_BOOKMARKS) ||
++        windows.IsWindowActive(WINDOW_DIALOG_PVR_OSD_CHANNELS) ||
++        windows.IsWindowActive(WINDOW_DIALOG_PVR_CHANNEL_GUIDE) ||
++        windows.IsWindowActive(WINDOW_DIALOG_OSD_TELETEXT) ||
++        (windows.GetTopmostModalDialog() != GetID() &&
++         (windows.IsWindowActive(WINDOW_DIALOG_SELECT_AUDIO_STREAM) ||
++          windows.IsWindowActive(WINDOW_DIALOG_SELECT_SUBTITLE_STREAM) ||
++          windows.IsWindowActive(WINDOW_DIALOG_SELECT_VIDEO_STREAM) ||
++          windows.IsWindowActive(WINDOW_DIALOG_PLAYER_PROCESS_INFO) ||
++          windows.IsWindowActive(WINDOW_DIALOG_HADES_PLAYER_INFO) ||
++          // Other skins may assign 1101 to an unrelated dialog.
++          (windows.IsWindowActive(WINDOW_HOME + 1101) &&
++           windows.IsWindowActive("Custom_1101_SettingsDialog.xml")))))
++      ResetAutoClose();
+   }
+-  CGUIDialog::FrameMove();
++  CGUIDialog::UpdateVisibility();
+ }
+ 
+ bool CGUIDialogVideoOSD::OnAction(const CAction &action)
+diff --git a/xbmc/video/dialogs/GUIDialogVideoOSD.h b/xbmc/video/dialogs/GUIDialogVideoOSD.h
+index c60a98d165815539df5bdfedcf9cfee419550ea8..3bf196f260a957e4a0759dfa24ce9f756f3b4bc9 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoOSD.h
++++ b/xbmc/video/dialogs/GUIDialogVideoOSD.h
+@@ -17,9 +17,11 @@ public:
+   CGUIDialogVideoOSD(void);
+   ~CGUIDialogVideoOSD(void) override;
+ 
+-  void FrameMove() override;
+   bool OnMessage(CGUIMessage& message) override;
+   bool OnAction(const CAction &action) override;
++
+ protected:
++  using CGUIDialog::UpdateVisibility;
++  void UpdateVisibility() override;
+   EVENT_RESULT OnMouseEvent(const CPoint& point, const KODI::MOUSE::CMouseEvent& event) override;
+ };
