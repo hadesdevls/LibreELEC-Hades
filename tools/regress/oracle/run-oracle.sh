@@ -290,7 +290,7 @@ stage_luts() {
   done
   # the same comparison sees each kind of fault (the first 50 RPUs of the first clip)
   c=${CLIPS%% *}
-  for m in top-first poly-shift nlq-nosign nlq-shift nlq-noclamp; do
+  for m in top-first poly-shift nlq-nosign nlq-shift nlq-noclamp mmr-sum; do
     $PY $HERE/oracle_luts.py $B/lutcheck $WORK/sets/$c-sets.jsonl luts-proof-$m --limit 50 --mutate $m --expect differ
   done
   echo "STAGE-LUTS-DONE"

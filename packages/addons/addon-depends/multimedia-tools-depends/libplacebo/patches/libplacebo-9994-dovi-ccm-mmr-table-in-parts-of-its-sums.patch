@@ -1,0 +1,586 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:22:24 +0000
+Subject: [PATCH] dovi_ccm: the MMR table holds the sums in parts, not modulo
+ 2^32
+
+With the table of the MMR terms of one sample (libplacebo-9977), the
+chroma pass still made the sum of the terms of two or three samples as it
+makes every term without a table: the low 32 bits of the quotients, two
+sums of the remainders, and an estimate in floats that tells the bits
+above. That is a 32-bit multiply and three more products for each of 12
+terms.
+
+The table now holds the exact sum of its terms cut into digits, and the
+shader adds the terms that are left digit by digit, in one of two
+arithmetics, both exact (dovi_ccm.h has the bounds):
+
+- in floats: the coefficients in three parts of 10 bits, the terms in two,
+  every sum an integer below 2^24;
+- in integers (pl_render_params.dovi_ccm_mmr_ints): the coefficients in
+  digits of 9, 9 and 12 bits, each term as it is: three products of 24
+  bits a term, for a GPU whose compiler makes those at the full rate
+  where it is told the bounds.
+
+pl_dovi_ccm_prepare() says for which coefficients each holds (they add up
+to less than 128, or 64); with others, every term is evaluated in the
+shader as without the table. PL_DOVI_CCM_MMR_TABLE is 2.
+
+The same v, so the same planes: the 84 shapes that a mapping can have, 3
+ways each, and the 14 pictures of a profile 7 FEL stream by every
+transport, the same bytes as without the table; the digits and the entries
+against exact integers for every RPU of the reference streams
+(oracle_luts.py).
+
+Instructions of the chroma pass of a profile 7 FEL picture with MMR of
+order 3, from the compilers of Mesa: radeonsi (ACO) from Polaris to RDNA3,
+616 to 641 without the table, 354 to 359 in floats and 225 to 240 in
+integers; Intel (iris) from Skylake to DG2, 563 to 662 in groups of 8
+pixels without it, 403 to 406 in groups of 16 in floats.
+
+License: LGPL-2.1-or-later, that of libplacebo and of the files changed,
+whose notices stay as they are.
+---
+
+diff --git a/src/dovi_ccm.c b/src/dovi_ccm.c
+index 5a39b9f..cd39cf1 100644
+--- a/src/dovi_ccm.c
++++ b/src/dovi_ccm.c
+@@ -95,33 +95,49 @@ static int nlq_linear_dz(const struct pl_dovi_ccm *ccm, int cmp, int e)
+     return (int) r;
+ }
+ 
++// Hades: the lowest `bits` bits of *v (0 .. 2^bits - 1), taken off it: *v is
++// then floor(*v / 2^bits)
++static int64_t low_bits(int64_t *v, int bits)
++{
++    const int64_t n = (int64_t) 1 << bits, low = ((*v % n) + n) % n;
++    *v = (*v - low) / n;
++    return low;
++}
++
++// ... and to the nearest: -2^(bits - 1) .. 2^(bits - 1) - 1
++static int64_t near_bits(int64_t *v, int bits)
++{
++    const int64_t half = (int64_t) 1 << (bits - 1);
++    *v += half;
++    return low_bits(v, bits) - half;
++}
++
+ // Hades: floor(a b / 2^20), as the shader's dv_mul20() has it (exact)
+ static uint32_t mul20(uint32_t a, uint32_t b)
+ {
+     return (uint32_t) (((uint64_t) a * b) >> 20);
+ }
+ 
+-// Hades: see dovi_ccm.h. Each entry is what the shader adds term by term for
+-// the same sample, so the shader's sums are the same: q modulo 2^32 (sums of
+-// products modulo 2^32 in any grouping), the two r sums as the same integers
+-// (every partial sum of them is an integer below 2^22, exact in floats). The
+-// estimate differs from the shader's by the rounding of a different order of
+-// operations, fewer of them in floats: within the bound that dovi_ccm_prepare()
+-// checks below (S < 2^28 keeps it within 785 of the true value, and 2048
+-// tells the value).
+-void pl_dovi_ccm_mmr_table(const struct pl_dovi_ccm_prep *pp, uint32_t *out)
++// Hades: see dovi_ccm.h. The sum of the terms of one sample (and the constant)
++// is made here in 64 bits and taken apart after it is added up, so that each
++// part that the shader adds to its own is as small as it can be.
++void pl_dovi_ccm_mmr_table(const struct pl_dovi_ccm_prep *pp, bool ints, void *out)
+ {
+     const int w = 1 << pp->bl_depth;
+     const int sh1 = 20 - pp->bl_depth, sh2 = 20 - 2 * pp->bl_depth;
+-    memset(out, 0, (size_t) PL_DOVI_CCM_MMRT_ROWS * w * 4 * sizeof(*out));
++    memset(out, 0, (size_t) PL_DOVI_CCM_MMRT_ROWS * w * 4 * sizeof(uint32_t));
+     for (int ci = 0; ci < 2; ci++) {
+         const struct pl_dovi_ccm_chroma *ch = &pp->chroma[ci];
+         for (int i = 0; i < ch->num_pieces; i++) {
+             if (!(ch->mmr_mask & (1 << i)))
+                 continue;
+             for (int a = 0; a < 3; a++) {
+-                uint32_t *row = out + (size_t) ((ci * 8 + i) * 3 + a) * w * 4;
+-                for (int s = 0; s < w; s++) {
++                const size_t at = (size_t) ((ci * 8 + i) * 3 + a) * w * 4;
++                uint32_t *iout = (uint32_t *) out + at;
++                float *fout = (float *) out + at;
++                const uint32_t b0 = a == 0 ? ch->bias[i][0] : 0;
++                const uint32_t b1 = a == 0 ? ch->bias[i][1] : 0;
++                for (int s = 0; s < w; s++, iout += 4, fout += 4) {
+                     // the terms of this sample as the shader makes them
+                     // (ccm_chroma(): u << sh1, (u * u) << sh2, and their
+                     // product by dv_mul20()), and the constant term
+@@ -129,22 +145,21 @@ void pl_dovi_ccm_mmr_table(const struct pl_dovi_ccm_prep *pp, uint32_t *out)
+                     const uint32_t t2 = ((uint32_t) s * (uint32_t) s) << sh2;
+                     const uint32_t tt[4] = { 1u << 20, t1, t2, mul20(t1, t2) };
+                     const int ks[4] = { a == 0 ? 0 : -1, 1 + a, 8 + a, 15 + a };
+-                    uint32_t q = 0;
+-                    double rh = 0.0, rl = 0.0, est = 0.0;
++                    int64_t sum = 0;
+                     for (int n = 0; n < 4; n++) {
+-                        const int k = ks[n];
+-                        if (k < 0 || k >= ch->terms)
+-                            continue;
+-                        q += ch->q[i][k] * tt[n];
+-                        rh += (double) ch->r[i][k] * (double) (tt[n] >> 10);
+-                        rl += (double) ch->r[i][k] * (double) (tt[n] & 1023);
+-                        est += (double) ch->f[i][k] * (double) tt[n];
++                        if (ks[n] >= 0 && ks[n] < ch->terms)
++                            sum += ch->c[i][ks[n]] * (int64_t) tt[n];
++                    }
++                    if (ints) {
++                        const int64_t s0 = low_bits(&sum, 9), s1 = low_bits(&sum, 9);
++                        iout[0] = (uint32_t) s0 + b0;
++                        iout[1] = (uint32_t) s1 + b1 - (b0 >> 9);
++                        iout[2] = (uint32_t) (uint64_t) sum - (b1 >> 9);
++                    } else {
++                        for (int n = 0; n < 3; n++)
++                            fout[n] = (float) low_bits(&sum, 10);
++                        fout[3] = (float) sum;
+                     }
+-                    const float frh = (float) rh, frl = (float) rl, fest = (float) est;
+-                    row[4 * s + 0] = q;
+-                    memcpy(&row[4 * s + 1], &frh, sizeof(frh));
+-                    memcpy(&row[4 * s + 2], &frl, sizeof(frl));
+-                    memcpy(&row[4 * s + 3], &fest, sizeof(fest));
+                 }
+             }
+         }
+@@ -256,6 +271,7 @@ bool pl_dovi_ccm_prepare(struct pl_dovi_ccm_prep *out,
+     // RPU: S < 2^28 keeps the error below 785, well inside 2048; an RPU that can
+     // reach S >= 2^28 for some sample is not composed here (the caller falls
+     // back to the reshaping of libplacebo for that picture).
++    out->mmr_floats = out->mmr_ints = true;
+     for (int ci = 0; ci < 2; ci++) {
+         const struct pl_dovi_ccm_curve *cv = &ccm->curve[1 + ci];
+         struct pl_dovi_ccm_chroma *ch = &out->chroma[ci];
+@@ -286,10 +302,35 @@ bool pl_dovi_ccm_prepare(struct pl_dovi_ccm_prep *out,
+                 ch->q[i][k] = (uint32_t) (uint64_t) q;
+                 ch->r[i][k] = (float) r;
+                 ch->f[i][k] = (float) ((double) cs / 134217728.0);
++                ch->c[i][k] = cs;
+                 bound += fabs((double) cs) * 1048576.0 / 134217728.0;
+             }
+             if (bound >= 268435456.0)
+                 FAIL("the MMR coefficients exceed what the shader evaluates exactly");
++
++            // Hades: and for the table of the terms of one sample (see
++            // pl_dovi_ccm_mmr_table()): those of two or three, k = 4 .. 7 of
++            // each order, in the parts of either arithmetic
++            int64_t below[2] = {0};
++            for (int k = 4; k < PL_DOVI_CCM_TERMS; k++) {
++                if ((k - 1) % 7 < 3)
++                    continue;
++                int64_t rest = ch->c[i][k];
++                for (int n = 0; n < 2; n++)
++                    ch->part[n][i][k] = (float) near_bits(&rest, 10);
++                ch->part[2][i][k] = (float) rest;
++                rest = ch->c[i][k];
++                const int64_t d0 = near_bits(&rest, 9), d1 = near_bits(&rest, 9);
++                ch->digits[i][k] = (uint32_t) (d0 + 256) | (uint32_t) (d1 + 256) << 9 |
++                                   ((uint32_t) (rest + 2048) & 4095) << 18;
++                below[0] -= PL_MIN(d0, 0);
++                below[1] -= PL_MIN(d1, 0);
++            }
++            ch->bias[i][0] = (uint32_t) below[0] << 20;
++            ch->bias[i][1] = ((uint32_t) below[1] << 20) + ((uint32_t) below[0] << 11);
++            // (bound, the most that the terms add up to: 2^16 is all of v)
++            out->mmr_floats &= bound < 128.0 * 65536.0;
++            out->mmr_ints &= bound < 64.0 * 65536.0;
+         }
+         ch->terms = max_order * 8; // 8, 16, 24 terms (7 per order and the constant, padded)
+     }
+diff --git a/src/dovi_ccm.h b/src/dovi_ccm.h
+index f4385a5..8f39fcf 100644
+--- a/src/dovi_ccm.h
++++ b/src/dovi_ccm.h
+@@ -40,6 +40,8 @@ struct pl_dovi_ccm_prep {
+ 
+     int bl_depth, el_depth, hdr_depth;
+     bool residual;          // the clause adds an inverse-quantized residual
++    // Hades: the coefficients of every MMR piece fit pl_dovi_ccm_mmr_table()
++    bool mmr_floats, mmr_ints;
+ 
+     // rows 0-2: v (5.4.2.3.2) of base layer code s of component c, where the
+     //           piece of s is a polynomial;
+@@ -63,6 +65,14 @@ struct pl_dovi_ccm_prep {
+         uint32_t q[8][PL_DOVI_CCM_TERMS];
+         float r[8][PL_DOVI_CCM_TERMS];
+         float f[8][PL_DOVI_CCM_TERMS];
++        // Hades: C' itself; and what the shader takes of the terms of two or
++        // three samples with the table of the others: c0, c1 and c2, or d0 + 256,
++        // d1 + 256 and d2 + 2048 (9, 9 and 12 bits from the lowest), with B0 and
++        // B1 of each piece (see pl_dovi_ccm_mmr_table())
++        int64_t c[8][PL_DOVI_CCM_TERMS];
++        float part[3][8][PL_DOVI_CCM_TERMS];
++        uint32_t digits[8][PL_DOVI_CCM_TERMS];
++        uint32_t bias[8][2];
+     } chroma[2];
+ };
+ 
+@@ -70,16 +80,38 @@ struct pl_dovi_ccm_prep {
+ // (pl_render_params.dovi_ccm_mmr_table). For chroma component ci, piece i and
+ // axis a (0: the down-sampled luma s0, 1: Cb, 2: Cr), row (ci * 8 + i) * 3 + a
+ // holds, for every code s of the base layer (column s, 2^BL_bit_depth of them),
+-// the terms of the mapping that depend on that sample alone, C'_k tt[k] for tt
+-// the sample, its square and its cube as the shader makes them (and, on axis
+-// 0, the constant), summed as the shader sums every term: q, the low 32 bits
+-// of the sum of floor(C'_k / 2^7) tt[k]; the sums of r_k (tt[k] >> 10) and of
+-// r_k (tt[k] & 1023), exact integers below 2^19, as floats; and the float
+-// estimate, the sum of f_k tt[k] made in doubles. The three floats are held as
+-// their bits. `out` has PL_DOVI_CCM_MMRT_ROWS rows of 2^BL_bit_depth texels of
+-// four uint32_t; the rows of a piece that is not an MMR one are zeros.
++// the sum of the terms of the mapping that depend on that sample alone: C'_k
++// tt[k] for tt the sample, its square and its cube as the shader makes them
++// (and, on axis 0, the constant). The shader adds the terms of two or three
++// samples to the three entries and has, exactly,
++//
++//   v = floor(sum_k C'_k tt[k] / 2^27), tt[k] < 2^20,
++//
++// from parts small enough for its arithmetic (`part` and `digits` above):
++//
++//  - in floats: with C' = c2 2^20 + c1 2^10 + c0, c0 and c1 from -512 to 511, and
++//    tt = h 2^10 + l,
++//      a0 = sum c0 l, a1 = sum (c1 l + c0 h), a2 = sum (c2 l + c1 h), a3 = sum c2 h,
++//      sum C' tt = a3 2^30 + a2 2^20 + a1 2^10 + a0,
++//    products and sums, in any order, of integers below 2^24: the 12 terms at
++//    most bring a0 and a1 to 12 512 1023 each, and coefficients that add up to
++//    less than 128 (mmr_floats) keep a2 and a3 there. An entry is its a0, a1
++//    and a2 (10 bits each) and its a3;
++//  - in integers of 32 bits with factors of 24 (`ints`): with C' = d2 2^18 +
++//    d1 2^9 + d0, d0 and d1 from -256 to 255,
++//      T0 = sum d0 tt, T1 = sum d1 tt, T2 = sum d2 tt,
++//    each of the first two within 2^32 from the least to the most that it can
++//    be. With B0 and B1 (`bias`, multiples of 2^9) that make them never negative,
++//      U0 = T0 + B0, U1 = T1 + B1 - B0 / 2^9 + (U0 >> 9),
++//      T2 - B1 / 2^9 + (U1 >> 9) = floor(sum C' tt / 2^18),
++//    and that is a signed integer of 32 bits where the coefficients add up to
++//    less than 64 (mmr_ints). An entry is what it adds to U0, U1 and T2, axis 0
++//    with the biases.
++//
++// `out` has PL_DOVI_CCM_MMRT_ROWS rows of 2^BL_bit_depth texels of four floats, or
++// of four uint32_t; the rows of a piece that is not an MMR one are zeros.
+ #define PL_DOVI_CCM_MMRT_ROWS 48
+-void pl_dovi_ccm_mmr_table(const struct pl_dovi_ccm_prep *pp, uint32_t *out);
++void pl_dovi_ccm_mmr_table(const struct pl_dovi_ccm_prep *pp, bool ints, void *out);
+ 
+ // Makes `out` for `ccm`, unless `out->signature` says it already is. Returns
+ // false, with `out->reason` set, when the clause cannot compose this picture
+diff --git a/src/include/libplacebo/renderer.h b/src/include/libplacebo/renderer.h
+index 879651c..90a09e5 100644
+--- a/src/include/libplacebo/renderer.h
++++ b/src/include/libplacebo/renderer.h
+@@ -156,8 +156,8 @@ struct pl_render_info {
+ // the result.
+ // Hades: `pl_render_params.dovi_ccm_planes` may be of 16-bit normalized formats
+ #define PL_DOVI_CCM_PLANES_UNORM16 1
+-// Hades: `pl_render_params.dovi_ccm_mmr_table` exists
+-#define PL_DOVI_CCM_MMR_TABLE 1
++// Hades: `pl_render_params.dovi_ccm_mmr_table` exists (2: and `dovi_ccm_mmr_ints`)
++#define PL_DOVI_CCM_MMR_TABLE 2
+ // Hades: `pl_render_params.dovi_ccm_luma_in_reader` and `dovi_ccm_luma` exist
+ #define PL_DOVI_CCM_LUMA_READ 1
+ 
+@@ -565,15 +565,21 @@ struct pl_render_params {
+     // table for each of its three samples. The terms of an MMR mapping that
+     // depend on one sample alone (the constant, and s, s^2, s^3 of each of the
+     // down-sampled luma, Cb and Cr: 10 of the 22 of a mapping of order 3) are
+-    // summed on the CPU for every code of that sample, split as the shader
+-    // sums every term exactly, into a texture of 32-bit unsigned integers that
+-    // the shader reads three times a component; it evaluates only the terms
+-    // of two or three samples. The composed planes are the same, bit for bit.
+-    // Whether that is faster depends on the GPU (three reads of a texture for
+-    // fewer products), so it is off by default. A GPU without a sampleable
+-    // RGBA32UI format, or where the table cannot be made, evaluates every
+-    // term, as without this, and that is logged. Hades extension.
++    // summed on the CPU for every code of that sample into a texture of four
++    // 32-bit components that the shader reads three times a component; it
++    // evaluates only the terms of two or three samples, in parts small enough
++    // for its arithmetic to be exact. The composed planes are the same, bit
++    // for bit. Whether that is faster depends on the GPU (three reads of a
++    // texture for fewer products), so it is off by default. A GPU without such
++    // a format, or where the table cannot be made, evaluates every term, as
++    // without this, and that is logged; so does a mapping whose coefficients
++    // are too large for the parts (none of a film is near it). Hades extension.
++    //
++    // dovi_ccm_mmr_ints: those parts as integers of up to 24 bits instead of
++    // floats, fewer and larger: for a GPU that multiplies such integers as
++    // fast as floats (radeonsi with ACO), not for the others. The same planes.
+     bool dovi_ccm_mmr_table;
++    bool dovi_ccm_mmr_ints;
+ 
+     // The transfer characteristics of the base layer of a Dolby Vision image,
+     // as its stream says them (a Dolby Vision configuration record whose base
+diff --git a/src/renderer.c b/src/renderer.c
+index 2f0ea95..a6eb94a 100644
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -106,11 +106,12 @@ struct dovi_ccm_state {
+     pl_tex lut;
+     uint64_t lut_signature;
+     // Hades: the table of the MMR terms of one sample
+-    // (pl_render_params.dovi_ccm_mmr_table), its data, and whether it was said
+-    // that it could not be made
++    // (pl_render_params.dovi_ccm_mmr_table), its data and its arithmetic
++    // (dovi_ccm_mmr_ints), and whether it was said that it could not be made
+     pl_tex mmrt;
+     uint64_t mmrt_signature;
+-    uint32_t *mmrt_data;
++    void *mmrt_data;
++    bool mmrt_ints;
+     bool mmrt_said;
+     // what was logged since the last pl_renderer_flush_cache() (a stream): each
+     // reason not to compose once, and composing once
+@@ -1999,6 +2000,7 @@ struct ccm_ctx {
+     // Hades: the table of the MMR terms of one sample (see
+     // pl_dovi_ccm_mmr_table()), or NULL: every term in the shader
+     pl_tex mmrt;
++    bool mmrt_ints;
+     bool rows;              // leave rows out (pl_render_params.active_rows)
+     int el_linear;          // pl_render_params.dovi_ccm_el_linear
+     int luma_rows[2], chroma_rows[2];
+@@ -2502,66 +2504,87 @@ static void ccm_mmr(struct pass_state *pass, pl_shader sh,
+ // Hades: the MMR mapping of component ci with the table of the terms of one
+ // sample (pl_render_params.dovi_ccm_mmr_table, pl_dovi_ccm_mmr_table()): the
+ // three entries of its piece at u.x, u.y and u.z (the samples, clamped as for
+-// every term), and the terms of two or three samples, dvc[] of ccm_chroma(),
+-// with their coefficients, four a vec4 for each order. Then the same sums as
+-// ccm_mmr() makes of all of them: the same X modulo 2^32, the same integers in
+-// rh and rl, an estimate within the same bound, so the same v.
++// every term), and the terms of two or three samples, dvh[]/dvl[] or dvc[] of
++// ccm_chroma(), with their coefficients, four a vector for each order.
+ static void ccm_mmr_table(struct pass_state *pass, pl_shader sh,
+                           const struct ccm_ctx *x, int ci, ident_t mmrt)
+ {
+     const struct pl_dovi_ccm_chroma *ch = &x->prep->chroma[ci];
+-    // (at least two of each: an array of one is declared as a vector, which the
+-    // shader cannot index)
+-    const int nq = ch->terms / 8, n = PL_MAX(ch->num_pieces * nq, 2);
+-    uint32_t *q = pl_calloc(pass->tmp, n * 4, sizeof(uint32_t));
+-    float *r = pl_calloc(pass->tmp, n * 4, sizeof(float));
+-    float *f = pl_calloc(pass->tmp, n * 4, sizeof(float));
+-    for (int i = 0; i < ch->num_pieces; i++) {
++    const int nq = ch->terms / 8, n = ch->num_pieces * nq;
++    // the terms of order o + 1 that are of two or three samples: (xy)^n, (xz)^n,
++    // (yz)^n, (xyz)^n, at k = 4 + 7 o .. 7 + 7 o
++    if (x->mmrt_ints) {
++        // (an array of one would be declared as a vector: at least two)
++        const int size = PL_MAX(n, 2);
++        uint32_t *d = pl_calloc(pass->tmp, size * 4, sizeof(uint32_t));
++        for (int i = 0; i < ch->num_pieces; i++) {
++            for (int o = 0; o < nq; o++)
++                memcpy(&d[(i * nq + o) * 4], &ch->digits[i][4 + 7 * o], 4 * sizeof(*d));
++        }
++        ident_t vd = sh_var(sh, (struct pl_shader_var) {
++            .var = { .name = "dv_mmr_d", .type = PL_VAR_UINT, .dim_v = 4, .dim_m = 1, .dim_a = size },
++            .data = d,
++        });
++        // (dvcs, the sum of the terms of this component's orders: the 256 and
++        // 2048 that each digit has too much)
++        GLSL("{                                                                \n"
++             "int row = (%d + idx) * 3;                                        \n"
++             "uvec4 t = texelFetch("$", ivec2(int(u.x), row), 0)               \n"
++             "        + texelFetch("$", ivec2(int(u.y), row + 1), 0)           \n"
++             "        + texelFetch("$", ivec2(int(u.z), row + 2), 0);          \n"
++             "t -= uvec4(dvcs%d << 8u, dvcs%d << 8u, dvcs%d << 11u, 0u);       \n"
++             "uvec4 d;                                                         \n",
++             ci * 8, mmrt, mmrt, mmrt, nq - 1, nq - 1, nq - 1);
+         for (int o = 0; o < nq; o++) {
+-            // the terms of order o + 1 that are of two or three samples:
+-            // (xy)^n, (xz)^n, (yz)^n, (xyz)^n, at k = 4 + 7 o .. 7 + 7 o
++            GLSL("d = "$"[idx * %d + %d]; \n", vd, nq, o);
+             for (int j = 0; j < 4; j++) {
+-                q[(i * nq + o) * 4 + j] = ch->q[i][4 + 7 * o + j];
+-                r[(i * nq + o) * 4 + j] = ch->r[i][4 + 7 * o + j];
+-                f[(i * nq + o) * 4 + j] = ch->f[i][4 + 7 * o + j];
++                const char c = "xyzw"[j];
++                GLSL("t.x += (d.%c & 511u) * dvc%d.%c;         \n"
++                     "t.y += ((d.%c >> 9u) & 511u) * dvc%d.%c; \n"
++                     "t.z += (d.%c >> 18u) * dvc%d.%c;         \n",
++                     c, o, c, c, o, c, c, o, c);
+             }
+         }
++        GLSL("t.y += t.x >> 9u;                                                \n"
++             "t.z += t.y >> 9u;                                                \n"
++             "v[%d] = clamp(int(t.z) >> 9, 0, 65535);                          \n"
++             "}                                                                \n", ci);
++        return;
+     }
+-    ident_t vq = sh_var(sh, (struct pl_shader_var) {
+-        .var = { .name = "dv_mmrc_q", .type = PL_VAR_UINT, .dim_v = 4, .dim_m = 1, .dim_a = n },
+-        .data = q,
+-    });
+-    ident_t vr = sh_var(sh, (struct pl_shader_var) {
+-        .var = { .name = "dv_mmrc_r", .type = PL_VAR_FLOAT, .dim_v = 4, .dim_m = 1, .dim_a = n },
+-        .data = r,
+-    });
+-    ident_t vf = sh_var(sh, (struct pl_shader_var) {
+-        .var = { .name = "dv_mmrc_f", .type = PL_VAR_FLOAT, .dim_v = 4, .dim_m = 1, .dim_a = n },
+-        .data = f,
++
++    float *c = pl_alloc(pass->tmp, 3 * n * 4 * sizeof(float));
++    for (int i = 0; i < ch->num_pieces; i++) {
++        for (int o = 0; o < nq; o++) {
++            for (int k = 0; k < 3; k++) {
++                memcpy(&c[((i * nq + o) * 3 + k) * 4], &ch->part[k][i][4 + 7 * o],
++                       4 * sizeof(*c));
++            }
++        }
++    }
++    ident_t vc = sh_var(sh, (struct pl_shader_var) {
++        .var = { .name = "dv_mmr_c", .type = PL_VAR_FLOAT, .dim_v = 4, .dim_m = 1, .dim_a = 3 * n },
++        .data = c,
+     });
+     GLSL("{                                                                \n"
+-         "int base = idx * %d;                                             \n"
+-         "int row = (%d + idx) * 3;                                        \n"
+-         "uvec4 ta = texelFetch("$", ivec2(int(u.x), row), 0);             \n"
+-         "uvec4 tb = texelFetch("$", ivec2(int(u.y), row + 1), 0);         \n"
+-         "uvec4 tz = texelFetch("$", ivec2(int(u.z), row + 2), 0);         \n"
+-         "uint X = ta.x + tb.x + tz.x;                                     \n"
+-         "float rh = uintBitsToFloat(ta.y) + uintBitsToFloat(tb.y) + uintBitsToFloat(tz.y); \n"
+-         "float rl = uintBitsToFloat(ta.z) + uintBitsToFloat(tb.z) + uintBitsToFloat(tz.z); \n"
+-         "float est = uintBitsToFloat(ta.w) + uintBitsToFloat(tb.w) + uintBitsToFloat(tz.w); \n"
+-         "for (int k = 0; k < %d; k++) {                                   \n"
+-         "    uvec4 a = "$"[base + k] * dvc[k];                            \n"
+-         "    X += a.x + a.y + a.z + a.w;                                  \n"
+-         "    rh += dot("$"[base + k], dvch[k]);                           \n"
+-         "    rl += dot("$"[base + k], dvcl[k]);                           \n"
+-         "    est += dot("$"[base + k], dvcf[k]);                          \n"
+-         "}                                                                \n"
+-         "X += ((uint(rh) << 10u) + uint(rl)) >> 7u;                       \n"
+-         "int m = int(X >> 20u);                                           \n"
+-         "int vv = m + 4096 * int(floor((est - float(m)) * (1.0/4096.0) + 0.5)); \n"
+-         "v[%d] = clamp(vv, 0, 65535);                                     \n"
+-         "}                                                                \n",
+-         nq, ci * 8, mmrt, mmrt, mmrt, nq, vq, vr, vr, vf, ci);
++         "int row = (%d + idx) * 3, base = idx * %d;                       \n"
++         "vec4 a = texelFetch("$", ivec2(int(u.x), row), 0)                \n"
++         "       + texelFetch("$", ivec2(int(u.y), row + 1), 0)            \n"
++         "       + texelFetch("$", ivec2(int(u.z), row + 2), 0);           \n",
++         ci * 8, 3 * nq, mmrt, mmrt, mmrt);
++    for (int o = 0; o < nq; o++) {
++        GLSL("{                                                               \n"
++             "vec4 c0 = "$"[base + %d], c1 = "$"[base + %d], c2 = "$"[base + %d]; \n"
++             "a.x += dot(c0, dvl%d);                                          \n"
++             "a.y += dot(c1, dvl%d); a.y += dot(c0, dvh%d);                   \n"
++             "a.z += dot(c2, dvl%d); a.z += dot(c1, dvh%d);                   \n"
++             "a.w += dot(c2, dvh%d);                                          \n"
++             "}                                                               \n",
++             vc, 3 * o, vc, 3 * o + 1, vc, 3 * o + 2, o, o, o, o, o, o);
++    }
++    GLSL("a.y += floor(a.x * (1.0/1024.0));                                \n"
++         "a.z += floor(a.y * (1.0/1024.0));                                \n"
++         "v[%d] = int(clamp(8.0 * a.w + floor(a.z * (1.0/128.0)), 0.0, 65535.0)); \n"
++         "}                                                                \n", ci);
+ }
+ 
+ static pl_tex ccm_chroma(struct pass_state *pass, const struct ccm_ctx *x,
+@@ -2633,34 +2656,44 @@ static pl_tex ccm_chroma(struct pass_state *pass, const struct ccm_ctx *x,
+         // The same integers.)
+         GLSL("uvec3 u = uvec3(clamp(ivec3(s0, sc), "$", "$")) & %uu;            \n",
+              lo, hi, (1u << pp->bl_depth) - 1u);
+-        if (mmrt) {
++        if (mmrt && x->mmrt_ints) {
+             // Hades: with the table of the terms of one sample
+             // (pl_render_params.dovi_ccm_mmr_table), the terms of two or three
+-            // samples alone, from the expressions that make them in tt[]
+-            // below (tt[1], tt[2].w, tt[3].xyz, tt[4].zw, tt[5].xy): dvc[o] =
+-            // ((xy)^n, (xz)^n, (yz)^n, (xyz)^n) for the order n = o + 1
+-            GLSL("uvec3 t1 = u << %du;                                              \n"
+-                 "uvec4 dvc[%d];                                                    \n"
+-                 "dvc[0] = uvec4(uvec3(u.x*u.y, u.x*u.z, u.y*u.z) << %du, 0u);      \n"
+-                 "dvc[0].w = "$"(dvc[0].x, t1.z);                                   \n",
+-                 sh1, terms / 8, sh2, mul);
+-            if (terms >= 16) {
+-                GLSL("dvc[1] = uvec4("$"(dvc[0].x, dvc[0].x), "$"(dvc[0].y, dvc[0].y), \n"
+-                     "               "$"(dvc[0].z, dvc[0].z), "$"(dvc[0].w, dvc[0].w)); \n",
+-                     mul, mul, mul, mul);
++            // samples alone: dvc[o] = ((xy)^n, (xz)^n, (yz)^n, (xyz)^n) of tt[]
++            // below, for the order n = o + 1. floor(a b / 2^20) is the high word
++            // of (a 2^12) b, for a and b below 2^20
++            GLSL("uvec4 dvc0 = uvec4(uvec3(u.x*u.y, u.x*u.z, u.y*u.z) << %du, 0u);  \n"
++                 "dvc0.w = (dvc0.x * u.z) >> %du;                                   \n"
++                 "uint dvcs0 = dvc0.x + dvc0.y + dvc0.z + dvc0.w;                   \n",
++                 sh2, pp->bl_depth);
++            for (int o = 1; o < terms / 8; o++) {
++                if (o == 1)
++                    GLSL("uvec4 dvcu = dvc0 << 12u, dvcl; \n");
++                GLSL("uvec4 dvc%d;                               \n"
++                     "umulExtended(dvcu, dvc%d, dvc%d, dvcl);    \n"
++                     "dvc%d &= 0xFFFFFu;                         \n"
++                     "uint dvcs%d = dvcs%d + dvc%d.x + dvc%d.y + dvc%d.z + dvc%d.w; \n",
++                     o, o - 1, o, o, o, o - 1, o, o, o, o);
+             }
+-            if (terms >= 24) {
+-                GLSL("dvc[2] = uvec4("$"(dvc[0].x, dvc[1].x), "$"(dvc[0].y, dvc[1].y), \n"
+-                     "               "$"(dvc[0].z, dvc[1].z), "$"(dvc[0].w, dvc[1].w)); \n",
+-                     mul, mul, mul, mul);
++        } else if (mmrt) {
++            // ... or the same terms in two parts, dvc[o] = dvh[o] 2^10 + dvl[o],
++            // in floats: every product and sum here is of integers below 2^22,
++            // or of one of them over a power of 2
++            const float up = 1 << sh2, down = 1.0f / (1 << pp->bl_depth);
++            GLSL("vec3 f = vec3(u);                                                 \n"
++                 "vec4 dvt = vec4(vec3(f.x*f.y, f.x*f.z, f.y*f.z) * "$", 0.0);      \n"
++                 "vec4 dvh0 = floor(dvt * (1.0/1024.0)), dvl0 = dvt - dvh0 * 1024.0; \n"
++                 "dvt.w = dvh0.x * f.z * "$" + floor(dvl0.x * f.z * "$");           \n"
++                 "dvh0.w = floor(dvt.w * (1.0/1024.0));                             \n"
++                 "dvl0.w = dvt.w - dvh0.w * 1024.0;                                 \n",
++                 SH_FLOAT(up), SH_FLOAT(1024.0f * down), SH_FLOAT(down));
++            for (int o = 1; o < terms / 8; o++) {
++                GLSL("dvt = dvh0 * dvl%d + dvl0 * dvh%d;                            \n"
++                     "dvt += floor(dvl0 * dvl%d * (1.0/1024.0));                    \n"
++                     "dvt = dvh0 * dvh%d + floor(dvt * (1.0/1024.0));               \n"
++                     "vec4 dvh%d = floor(dvt * (1.0/1024.0)), dvl%d = dvt - dvh%d * 1024.0; \n",
++                     o - 1, o - 1, o - 1, o - 1, o, o, o);
+             }
+-            GLSL("vec4 dvcf[%d], dvch[%d], dvcl[%d];   \n"
+-                 "for (int k = 0; k < %d; k++) {       \n"
+-                 "    dvcf[k] = vec4(dvc[k]);          \n"
+-                 "    dvch[k] = vec4(dvc[k] >> 10u);   \n"
+-                 "    dvcl[k] = vec4(dvc[k] & 1023u);  \n"
+-                 "}                                    \n",
+-                 terms / 8, terms / 8, terms / 8, terms / 8);
+         } else {
+             GLSL("uvec4 tt[%d];                                                     \n"
+                  "tt[0] = uvec4(1048576u, u << %du);                                \n"
+@@ -3243,17 +3276,25 @@ static bool pass_dovi_ccm(struct pass_state *pass)
+     // (pl_render_params.dovi_ccm_mmr_table) and a chroma component has an MMR
+     // piece. Without a format for it, or where it cannot be made, every term
+     // is evaluated in the shader, as without it: the same planes.
++    // (In the arithmetic that is asked for, dovi_ccm_mmr_ints, or in floats
++    // where the coefficients are too large for the integers of the other.)
+     x.mmrt = NULL;
+-    if (pass->params->dovi_ccm_mmr_table && (pp->chroma[0].terms || pp->chroma[1].terms)) {
+-        pl_fmt fmt = pl_find_fmt(rr->gpu, PL_FMT_UINT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
++    x.mmrt_ints = pass->params->dovi_ccm_mmr_ints && pp->mmr_ints;
++    if (pass->params->dovi_ccm_mmr_table && (pp->chroma[0].terms || pp->chroma[1].terms) &&
++        (x.mmrt_ints || pp->mmr_floats))
++    {
++        pl_fmt fmt = pl_find_fmt(rr->gpu, x.mmrt_ints ? PL_FMT_UINT : PL_FMT_FLOAT, 4, 32, 32,
++                                 PL_FMT_CAP_SAMPLEABLE);
+         bool ok = fmt && fmt->num_components == 4 && fmt->component_depth[0] == 32;
+-        if (ok && (!st->mmrt || st->mmrt_signature != pp->signature)) {
++        if (ok && (!st->mmrt || st->mmrt_signature != pp->signature ||
++                   st->mmrt_ints != x.mmrt_ints))
++        {
+             st->mmrt_signature = 0;
+             if (!st->mmrt_data) {
+                 st->mmrt_data = pl_alloc(st, (size_t) PL_DOVI_CCM_MMRT_ROWS * 1024 * 4 *
+                                              sizeof(uint32_t));
+             }
+-            pl_dovi_ccm_mmr_table(pp, st->mmrt_data);
++            pl_dovi_ccm_mmr_table(pp, x.mmrt_ints, st->mmrt_data);
+             ok = pl_tex_recreate(rr->gpu, &st->mmrt, pl_tex_params(
+                 .w = 1 << pp->bl_depth,
+                 .h = PL_DOVI_CCM_MMRT_ROWS,
+@@ -3266,8 +3307,10 @@ static bool pass_dovi_ccm(struct pass_state *pass)
+                 .tex = st->mmrt,
+                 .ptr = st->mmrt_data,
+             ));
+-            if (ok)
++            if (ok) {
+                 st->mmrt_signature = pp->signature;
++                st->mmrt_ints = x.mmrt_ints;
++            }
+         }
+         if (ok) {
+             x.mmrt = st->mmrt;

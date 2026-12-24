@@ -1432,12 +1432,13 @@ stage_p84gpu() {
   rg_rm "$T/gout" "$T/data" "$T/ref" "$RG_W/lp-p84-nohlg"
 }
 
-# the MMR table of the composer (libplacebo-9977, dvbridge_render_use_mmr_table(), off by default): with it on, the
-# same bytes as without it (source and converted transports); a table one step off (mutant) changes the composed
-# chroma with it on and nothing with it off. And every shape of an MMR mapping composed with it (mmr_shapes_test.c,
-# libplacebo-9993), with its mutant.
+# the MMR table of the composer (libplacebo-9977 and 9994, dvbridge_render_use_mmr_table(), off by default): with it on,
+# in floats or in integers, the same bytes as without it (source and converted transports), the rows of 4:2:2 by the
+# compute pass and by the fragment one; a table one step off (mutant) changes the composed chroma with it on and nothing
+# with it off. And every shape of an MMR mapping composed with it (mmr_shapes_test.c, libplacebo-9993), with its two
+# mutants.
 stage_mmr() {
-  local K L F O c lm n m v=""
+  local K L F O c w lm rows n m v=""
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
   [ -f "$DATA/p3/meta.bin" ] || { rg_item mmr-table FAILED "no pictures (stage data)"; return 1; }
   O=$RG_W/mmr; rg_fresh "$O"
@@ -1445,13 +1446,19 @@ stage_mmr() {
   rg_edit "$O/fidbench-mmr.c" "$TS/fidbench-mmr.py" > "$O/edit.log" 2>&1 || { rg_item mmr-table FAILED "fidbench-mmr.py no longer applies: $(tail -n 1 "$O/edit.log")"; return 1; }
   rg_bridge "$K" "$L" "$F" "$O/fidbench-mmr.c" "$O/fb" "$SRC" || { rg_item mmr-table FAILED "did not build: $(tail -n 3 "$O/fb.build.log" | tr '\n' ' ')"; return 1; }
   n=0
+  # (w: FB_MMRT, FB_ROWS and how many of the 14 native pictures have their rows made by the compute pass)
   for c in src0:FB_SOURCE=1 cnv0:FB_SOURCE=0; do
-    fid_run "$O/fb" "$RG_W/tmp/mmr-${c%%:*}" "${c%%:*}" "$O/on-${c%%:*}.log" "${c#*:}" FB_MMRT=1 -- $PICS
-    grep -a -q '^MMR table: on' "$O/on-${c%%:*}.log" && grep -a -q '^FIDBENCH-OK: 14 of 14' "$O/on-${c%%:*}.log" &&
-      cmp -s "$O/on-${c%%:*}.log.sums" "$REF/f-${c%%:*}.sums" && n=$((n + 1))
-    v="$v ${c%%:*}: $(same "$O/on-${c%%:*}.log.sums" "$REF/f-${c%%:*}.sums");"
+    for w in floats:1:2:0 integers:2:1:14; do
+      IFS=: read -r w m lm rows <<< "$w"
+      fid_run "$O/fb" "$RG_W/tmp/mmr-${c%%:*}" "${c%%:*}" "$O/$w-${c%%:*}.log" "${c#*:}" FB_MMRT="$m" FB_ROWS="$lm" -- $PICS
+      [ "${c%%:*}" = src0 ] || rows=0
+      grep -a -q '^MMR table: on' "$O/$w-${c%%:*}.log" && grep -a -q '^FIDBENCH-OK: 14 of 14' "$O/$w-${c%%:*}.log" &&
+        [ "$(grep -a -c '^picture [0-9]*: rows computed 1$' "$O/$w-${c%%:*}.log")" = "$rows" ] &&
+        cmp -s "$O/$w-${c%%:*}.log.sums" "$REF/f-${c%%:*}.sums" && n=$((n + 1))
+      v="$v $w ${c%%:*}: $(same "$O/$w-${c%%:*}.log.sums" "$REF/f-${c%%:*}.sums"), $(grep -a -c '^picture [0-9]*: rows computed 1$' "$O/$w-${c%%:*}.log") with rows by compute;"
+    done
   done
-  [ "$n" = 2 ] && rg_item mmr-table PASSED "the MMR table on, 14 pictures:$v" || rg_item mmr-table FAILED "$n of 2 as the references with the table on:$v"
+  [ "$n" = 4 ] && rg_item mmr-table PASSED "the MMR table on, 14 pictures:$v" || rg_item mmr-table FAILED "$n of 4 as the references with the table on:$v"
   if lm=$(lpvar mmrmut "$TS/lp-mut-mmr-table.py") && rg_bridge "$K" "$lm" "$F" "$O/fidbench-mmr.c" "$O/fb-mut" "$SRC"; then
     fid_run "$O/fb-mut" "$RG_W/tmp/mmr-mut-on" src0 "$O/mut-on.log" FB_SOURCE=1 FB_MMRT=1 -- $PICS
     fid_run "$O/fb-mut" "$RG_W/tmp/mmr-mut-off" src0 "$O/mut-off.log" FB_SOURCE=1 -- $PICS
@@ -1477,6 +1484,7 @@ stage_mmr() {
     rg_rm "$O/$m" "$RG_W/lp-mmr-$m"
   done <<'M'
 one-piece;5;not composed;an array of one element for a component of one piece of order 1
+orders;69;not the same chroma;the digits of the terms of the first order alone corrected
 M
   rg_rm "$O/shapes"
 }

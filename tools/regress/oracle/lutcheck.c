@@ -14,8 +14,10 @@
  * stdout, for each line: "LUTCHECK <n> <ok> <reason or ->\n", then (binary, little endian) when ok:
  *   float lut[6][2048]; int32 range[3][2];
  *   for each chroma component: int32 num_pieces, pivots[7], mmr_mask, terms;
- *     uint32 q[8][24]; float r[8][24]; float f[8][24];
- *   uint32 mmr table: 48 rows x 2^bl x 4 (pl_dovi_ccm_mmr_table()).
+ *     uint32 q[8][24]; float r[8][24]; float f[8][24]; float part[3][8][24]; uint32 digits[8][24];
+ *     uint32 bias[8][2];
+ *   int32 mmr_floats, mmr_ints; then the MMR table of each arithmetic, 48 rows x 2^bl x 4: floats and
+ *   uint32 (pl_dovi_ccm_mmr_table()).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -140,10 +142,17 @@ int main(void)
                 fwrite(ch->q, sizeof(ch->q), 1, stdout);
                 fwrite(ch->r, sizeof(ch->r), 1, stdout);
                 fwrite(ch->f, sizeof(ch->f), 1, stdout);
+                fwrite(ch->part, sizeof(ch->part), 1, stdout);
+                fwrite(ch->digits, sizeof(ch->digits), 1, stdout);
+                fwrite(ch->bias, sizeof(ch->bias), 1, stdout);
             }
+            const int32_t takes[2] = {prep->mmr_floats, prep->mmr_ints};
+            fwrite(takes, sizeof(takes), 1, stdout);
             const size_t w = (size_t)1 << prep->bl_depth;
-            pl_dovi_ccm_mmr_table(prep, table);
-            fwrite(table, sizeof(uint32_t), PL_DOVI_CCM_MMRT_ROWS * w * 4, stdout);
+            for (int ints = 0; ints < 2; ints++) {
+                pl_dovi_ccm_mmr_table(prep, ints, table);
+                fwrite(table, sizeof(uint32_t), PL_DOVI_CCM_MMRT_ROWS * w * 4, stdout);
+            }
         }
         fflush(stdout);
         av_free(m);

@@ -14,9 +14,10 @@ Checked for each RPU, exactly:
              (q as a signed 32-bit integer, 0 <= r < 128), and f within one float ulp of C'/2^27;
   MMR table  for every MMR piece, axis (s0*, Cb, Cr) and BL code s: the terms of 5.4.2.3.3 that depend
              on that sample alone (tt[1+a] = s << (20-B), tt[8+a] = s^2 << (20-2B),
-             tt[15+a] = (tt[1+a] tt[8+a]) >> 20, and tt[0] = 2^20 on axis 0) summed as the table holds
-             them: sum floor(C'/2^7) tt mod 2^32, sum r (tt >> 10), sum r (tt & 1023) (exact) and the
-             float estimate sum f tt (relative 2^-20).
+             tt[15+a] = (tt[1+a] tt[8+a]) >> 20, and tt[0] = 2^20 on axis 0): the exact sum C' tt, from
+             the entry of the table of either arithmetic (four floats of 10, 10, 10 and the other bits;
+             three integers of 9, 9 and the other bits, with the biases of the piece on axis 0); the parts
+             of the other terms' C' in both; and the biases, which no sum of those terms goes below.
 Prints one ORACLE-ITEM line for the clip.
 """
 import json
@@ -68,7 +69,7 @@ def to_i32(u):
 def check_one(P, res, mut, B):
     """Returns a list of difference descriptions (empty when exact)."""
     errs = []
-    lut, rng, chroma, table = res
+    lut, rng, chroma, takes, tables = res
     expect = O.lut(P, mut)
     codes = 1 << B
     for c in range(3):
@@ -103,7 +104,7 @@ def check_one(P, res, mut, B):
     t[3] = (t[1] * t[2]) >> 20
     for ci in range(2):
         cv = P.curves[1 + ci]
-        num_pieces, pivots, mask, terms, qq, rr, ff = chroma[ci]
+        num_pieces, pivots, mask, terms, qq, rr, ff, part, digits, bias = chroma[ci]
         npc = cv['num_pivots_minus2'] + 1
         want_mask = sum(1 << i for i in range(npc) if cv['mapping_idc'][i] == 1)
         want_terms = 8 * max([cv['MMR_order'][i] for i in range(npc) if cv['mapping_idc'][i] == 1] or [0])
@@ -128,45 +129,60 @@ def check_one(P, res, mut, B):
                 exact = Cs / 134217728.0
                 if abs(f - exact) > abs(np.spacing(np.float32(exact))):
                     errs.append('chroma %d piece %d term %d: f %r, C\'/2^27 %r' % (ci, i, k, f, exact))
+            # the parts that the shader takes of the terms of two or three samples: C' again, and each small
+            # enough (dovi_ccm.h)
+            pt, dg, bi = part[:, i], digits[i], [int(x) for x in bias[i]]
+            low, high = [0, 0], [0, 0]
+            for k in range(TERMS):
+                if k < 4 or (k - 1) % 7 < 3:
+                    continue
+                Cs = C[k] << (23 - D)
+                c0, c1, c2 = (int(x) for x in pt[:, k])
+                w = int(dg[k])
+                d0, d1, d2 = (w & 511) - 256, ((w >> 9) & 511) - 256, (w >> 18) - 2048
+                if (c2 << 20) + (c1 << 10) + c0 != Cs or not (-512 <= c0 < 512 and -512 <= c1 < 512):
+                    errs.append('chroma %d piece %d term %d: parts %d %d %d, C\' %d' % (ci, i, k, c0, c1, c2, Cs))
+                if takes[1] and (d2 << 18) + (d1 << 9) + d0 != Cs:
+                    errs.append('chroma %d piece %d term %d: digits %d %d %d, C\' %d' % (ci, i, k, d0, d1, d2, Cs))
+                low[0] -= min(d0, 0)
+                low[1] -= min(d1, 0)
+                high[0] += max(d0, 0)
+                high[1] += max(d1, 0)
+            # the biases: multiples of 2^9 that no sum of these terms goes below and that leave it within 32 bits, with
+            # the three entries (511 each) and what the digit below carries
+            b1 = bi[1] - (bi[0] >> 9)
+            if takes[1] and (any(x % 512 for x in bi) or bi[0] < low[0] << 20 or b1 < low[1] << 20 or
+                             bi[0] + (high[0] << 20) + 1533 >= 1 << 32 or
+                             b1 + (high[1] << 20) + 1533 + (1 << 23) >= 1 << 32):
+                errs.append('chroma %d piece %d: biases %s, the least %s' % (ci, i, bi, [x << 20 for x in low]))
             for a in range(3):
-                row = table[(ci * 8 + i) * 3 + a][:codes]
                 ks = [(0 if a == 0 else None), 1 + a, 8 + a, 15 + a]
-                qs = np.zeros(codes, dtype=np.int64)
-                rh = np.zeros(codes, dtype=np.int64)
-                rl = np.zeros(codes, dtype=np.int64)
-                est = np.zeros(codes, dtype=np.float64)
-                mag = np.zeros(codes, dtype=np.float64)
+                want = np.zeros(codes, dtype=np.int64)
                 for n, k in enumerate(ks):
-                    if k is None or k >= want_terms:
-                        continue
-                    Cs = C[k] << (23 - D)
-                    qk = Cs >> 7            # floor(C' / 2^7)
-                    rk = Cs - (qk << 7)
-                    qs = (qs + (qk & 0xFFFFFFFF) * t[n]) & 0xFFFFFFFF
-                    rh += rk * (t[n] >> 10)
-                    rl += rk * (t[n] & 1023)
-                    # the estimate: the float f of each coefficient times the term, summed in doubles
-                    fk = float(np.float32(Cs / 134217728.0))
-                    est += fk * t[n].astype(np.float64)
-                    mag += abs(fk) * t[n].astype(np.float64)
-                gq = row[:, 0].astype(np.int64)
-                grh = row[:, 1].view(np.float32).astype(np.float64)
-                grl = row[:, 2].view(np.float32).astype(np.float64)
-                gest = row[:, 3].view(np.float32).astype(np.float64)
-                bad = np.nonzero((gq != qs) | (grh != rh) | (grl != rl))[0]
-                if bad.size:
+                    if k is not None and k < want_terms:
+                        want += (C[k] << (23 - D)) * t[n]
+                if 'mmr-sum' in mut:  # (proof of this check: one more in the last code of the axis of s0)
+                    want[-1] += a == 0
+                at = (ci * 8 + i) * 3 + a
+                g = tables[0][at][:codes].view(np.float32).astype(np.float64)
+                h = g.astype(np.int64)
+                got = h[:, 0] + (h[:, 1] << 10) + (h[:, 2] << 20) + (h[:, 3] << 30)
+                bad = np.nonzero((got != want) | (g != h).any(axis=1) | (h[:, :3] < 0).any(axis=1) |
+                                 (h[:, :3] > 1023).any(axis=1))[0]
+                if takes[0] and bad.size:
                     x = int(bad[0])
-                    errs.append('mmr table chroma %d piece %d axis %d: %d codes differ, first s=%d '
-                                '(q %d/%d rh %r/%d rl %r/%d)' % (ci, i, a, bad.size, x, gq[x], qs[x], grh[x],
-                                                                 rh[x], grl[x], rl[x]))
-                # the table holds the double sum rounded to a float: one float ulp, and the order of
-                # four double additions
-                tol = np.abs(np.spacing(est.astype(np.float32))).astype(np.float64) + mag * 2.0 ** -50
-                bad = np.nonzero(np.abs(gest - est) > tol)[0]
-                if bad.size:
+                    errs.append('mmr table chroma %d piece %d axis %d: %d codes differ, first s=%d (%s, the sum %d)' % (
+                        ci, i, a, bad.size, x, g[x], want[x]))
+                e = tables[1][at][:codes].astype(np.int64)
+                b0, b1 = bi if a == 0 else (0, 0)
+                e0, e1 = e[:, 0] - b0, e[:, 1] - (b1 - (b0 >> 9))
+                e2 = e[:, 2] - ((e[:, 2] >> 31) << 32) + (b1 >> 9)
+                bad = np.nonzero((e0 + (e1 << 9) + (e2 << 18) != want) | (e0 < 0) | (e0 > 511) | (e1 < 0) |
+                                 (e1 > 511))[0]
+                if takes[1] and bad.size:
                     x = int(bad[0])
-                    errs.append('mmr table chroma %d piece %d axis %d: estimate off at %d codes, first s=%d '
-                                '%r vs %r' % (ci, i, a, bad.size, x, gest[x], est[x]))
+                    errs.append('mmr table in integers, chroma %d piece %d axis %d: %d codes differ, first s=%d '
+                                '(%s, the sum %d)' % (ci, i, a, bad.size, x, e[x], want[x]))
     return errs
 
 
@@ -194,6 +210,7 @@ def main():
     n_ok = n_diff = n_refused = 0
     shown = []
     kinds = {}
+    taken = [0, 0]
     for d in sets:
         P = O.Params(d)
         line = out.readline().decode().rstrip('\n')
@@ -215,10 +232,16 @@ def main():
             q = np.frombuffer(read_exact(out, 8 * TERMS * 4), dtype='<u4').reshape(8, TERMS)
             r = np.frombuffer(read_exact(out, 8 * TERMS * 4), dtype='<f4').reshape(8, TERMS)
             f = np.frombuffer(read_exact(out, 8 * TERMS * 4), dtype='<f4').reshape(8, TERMS)
-            chroma.append((hd[0], hd[1:8], hd[8], hd[9], q, r, f))
+            pt = np.frombuffer(read_exact(out, 3 * 8 * TERMS * 4), dtype='<f4').reshape(3, 8, TERMS)
+            dg = np.frombuffer(read_exact(out, 8 * TERMS * 4), dtype='<u4').reshape(8, TERMS)
+            bi = np.frombuffer(read_exact(out, 8 * 2 * 4), dtype='<u4').reshape(8, 2)
+            chroma.append((hd[0], hd[1:8], hd[8], hd[9], q, r, f, pt, dg, bi))
+        takes = struct.unpack('<2i', read_exact(out, 8))
         w = 1 << B
-        table = np.frombuffer(read_exact(out, 48 * w * 4 * 4), dtype='<u4').reshape(48, w, 4)
-        errs = check_one(P, (lut, rng, chroma, table), mut, B)
+        tables = [np.frombuffer(read_exact(out, 48 * w * 4 * 4), dtype='<u4').reshape(48, w, 4) for _ in range(2)]
+        errs = check_one(P, (lut, rng, chroma, takes, tables), mut, B)
+        taken[0] += takes[0]
+        taken[1] += takes[1]
         for c in range(3):
             cv = P.curves[c]
             for k in range(cv['num_pivots_minus2'] + 1):
@@ -239,8 +262,8 @@ def main():
     else:
         ok = n_diff > 0
     print('ORACLE-ITEM %s: %s | %d RPUs: %d exact, %d with differences, %d refused; pieces checked %s; '
-          'expected %s%s%s' % (a.name, 'PASSED' if ok else 'FAILED', total, n_ok, n_diff, n_refused,
-                               json.dumps(kinds, sort_keys=True), a.expect,
+          'MMR tables of %d in floats, %d in integers; expected %s%s%s' % (a.name, 'PASSED' if ok else 'FAILED', total, n_ok, n_diff, n_refused,
+                               json.dumps(kinds, sort_keys=True), taken[0], taken[1], a.expect,
                                ('; mutations ' + ','.join(mut)) if mut else '',
                                ('; ' + ' | '.join(shown)) if shown else ''))
     return 0 if ok else 1
