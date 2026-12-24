@@ -2007,7 +2007,7 @@ fail_re() {
   case $1 in
     converter_precision|converter_paths) echo '^FAIL: ' ;;
     audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
-    audio-speed*) echo '^\[  FAILED  \] [A-Za-z0-9_/]+\.[A-Za-z0-9_]+' ;;
+    audio-speed*|audio-remap) echo '^\[  FAILED  \] [A-Za-z0-9_/]+\.[A-Za-z0-9_]+' ;;
     audio-*) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     jobmanager|jobmanager-tsan) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     largetexture|largetexture-tsan) echo '^FAIL: ' ;;
