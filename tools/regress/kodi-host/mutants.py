@@ -1774,7 +1774,7 @@ MUTANTS = [
       [('  m_fadeDepth = m_cachedTransform.depth;\n  // the matrix that Render() draws with was made in Process(), before the depths of this pass\n'
         '  m_fadeMatrix.depth = m_fadeDepth;\n', '  m_fadeDepth = m_cachedTransform.depth;\n')], {'fadelabel': 6}),
     # ---- the text boxes that end at a whole line (GUITextBox.cpp)
-    m('textbox-cut-line', TEXTBOX, [('        if (whole && current == last)\n          break;\n', '')], {'textbox': 8}),
+    m('textbox-cut-line', TEXTBOX, [('        if (whole && current == last)\n          break;\n', '')], {'textbox': 9}),
     m('textbox-no-ellipsis', TEXTBOX, [('whole && current == last && !m_pageControl && TextFollows(current)', 'false')],
       {'textbox': 14}),
     m('textbox-words-lost', TEXTBOX, [(' && !m_pageControl && TextFollows(current)', ' && TextFollows(current)')], {'textbox': 1}),
