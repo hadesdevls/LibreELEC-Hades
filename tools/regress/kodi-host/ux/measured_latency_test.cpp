@@ -4,7 +4,10 @@
 // measured_latency_test.cpp: the correction of Kodi's display latency that Hades measures (xbmc/windowing/gbm/
 // MeasuredLatency.h of the Kodi tree) where nothing is measured yet for a display mode with this GPU, driver and build
 // (CLatencyMemory::Provisional()), and when what was measured is taken (in the source: a seek takes it, not only the
-// next video).
+// next video). And (2.1) the same without the clock sync of the render manager, where the refresh rate is no whole
+// multiple of the frame rate (24 frames a second at 60 Hz): a simulation of what CRenderManager::PrepareNextRender()
+// chooses at each refresh, with each frame flipped one to three periods after its choice: what is measured, where each
+// frame starts against its sound, and the frames shown and for how many refreshes, which must not change.
 //
 // The owner's 1.2.3 test build 7530675 (start-52): each video that was the first at its rate with a new build played a
 // refresh period before its sound (Avatar, TrueHD at 23.976 Hz: -38 ms; Carrie, E-AC-3 at 24 Hz: -62 ms), and each seek
@@ -14,10 +17,13 @@
 // PASSED or FAILED (n) last.
 #include "windowing/gbm/MeasuredLatency.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 using KODI::WINDOWING::GBM::CLatencyMemory;
 using KODI::WINDOWING::GBM::CMeasuredLatency;
@@ -77,8 +83,94 @@ void Expect(const std::string& all, const std::string& name, From from, int peri
 }
 } // namespace
 
+namespace
+{
+struct Shown
+{
+  std::vector<double> starts; //!< of each frame against its sound, in ms
+  std::vector<int> refreshes; //!< of each frame
+  CMeasuredLatency measured;
+};
+//! fps on a display at hz whose first refresh is at phase of a period, the clock sync off: at each refresh the frame
+//! due by the clock, the latency that Kodi takes (three periods) and what is chosen later is taken, and flips after
+//! flip periods
+Shown Play(double fps, double hz, double phase, int flip, double laterPeriods)
+{
+  const double period = 1000.0 / hz, picture = 1000.0 / fps, wake = 1.5;
+  const double latency = 3 * period - laterPeriods * period;
+  Shown s;
+  double pts = 1000.0;
+  for (int k = 0; s.starts.size() < 1500; ++k)
+  {
+    const double now = (k + phase) * period + wake;
+    if (now + latency < pts)
+    {
+      if (!s.refreshes.empty())
+        s.refreshes.back()++;
+      continue;
+    }
+    const double flipped = now - wake + flip * period;
+    s.starts.push_back(flipped - pts);
+    s.refreshes.push_back(1);
+    // (RenderManager.cpp: the time of the choice and Kodi's latency after it)
+    s.measured.Add(CMeasuredLatency::Way::ORDINARY, flipped - (now + 3 * period), period);
+    pts += picture;
+  }
+  return s;
+}
+
+void Unsynced()
+{
+  const auto way = CMeasuredLatency::Way::ORDINARY;
+  for (const double fps : {24.0, 24.0 / 1.001, 25.0, 50.0})
+    for (const double hz : {60.0, 60.0 / 1.001, 30.0})
+      for (int flip = 1; flip <= 3; ++flip)
+      {
+        if (fps > hz)
+          continue;
+        const double period = 1000.0 / hz;
+        double before = 0.0, after = 0.0, worst = 0.0;
+        bool clear = true, same = true;
+        for (int p = 0; p < 8; ++p)
+        {
+          const Shown kodi = Play(fps, hz, p / 8.0, flip, 0.0);
+          const auto verdict = kodi.measured.Judge(way);
+          clear = clear && verdict.clear && verdict.periods == 3 - flip;
+          const Shown now = Play(fps, hz, p / 8.0, flip, CMeasuredLatency::Later(false, verdict.periods));
+          // (what is taken changes nothing that is measured)
+          clear = clear && now.measured.Judge(way).periods == verdict.periods;
+          for (size_t i = 0; i < now.starts.size(); ++i)
+          {
+            before += kodi.starts[i] / 12000.0;
+            after += now.starts[i] / 12000.0;
+            worst = std::max(worst, std::fabs(now.starts[i]));
+          }
+          std::vector<int> a = kodi.refreshes, b = now.refreshes;
+          a.pop_back(), b.pop_back();
+          std::sort(a.begin(), a.end()), std::sort(b.begin(), b.end());
+          long moved = 0;
+          for (size_t i = 0; i < a.size(); ++i)
+            moved += std::labs(static_cast<long>(a[i]) - b[i]);
+          same = same && a.front() == b.front() && a.back() == b.back() && moved <= 2;
+        }
+        char what[200];
+        std::snprintf(what, sizeof(what),
+                      "%.3f fps at %.3f Hz, %d periods to the flip: from %+.2f to %+.2f ms on average, %.2f at most",
+                      fps, hz, flip, before, after, worst);
+        expect(clear, std::string(what) + ": measured, the same before and after");
+        expect(same, std::string(what) + ": each frame for as many refreshes as before");
+        expect(std::fabs(after) < 0.15 * period, std::string(what) + ": around its sound");
+        expect(worst < 0.62 * period, std::string(what) + ": half a period from it at most");
+        expect(std::fabs(after) < std::fabs(before) - 0.2 * period, std::string(what) + ": nearer than before");
+      }
+  expect(CMeasuredLatency::Later(true, 1) == 1.0 && CMeasuredLatency::Later(true, 0) == 0.0,
+         "with the clock sync, whole periods");
+}
+} // namespace
+
 int main()
 {
+  Unsynced();
   using Way = CMeasuredLatency::Way;
   const Way W = Way::WAITING, O = Way::ORDINARY, A = Way::AHEAD;
   // what the build before measured on the owner's PC
@@ -133,6 +225,13 @@ int main()
              std::string::npos,
          "WinSystemGbmGLESContext.cpp: it is applied, with the setting on, until this mode is measured");
   const std::string rm = Read(K + "/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp");
+  expect(rm.find("              : nowNs + static_cast<int64_t>(dvWindow->LagLatencyMs() * 1e6);") != std::string::npos,
+         "RenderManager.cpp: without the clock sync, a frame is measured from its choice");
+  expect(ws.find("  const bool around =\n      !clockSync && LatencyOn() && (known || from != "
+                 "CLatencyMemory::From::NOTHING);") != std::string::npos &&
+             ws.find("  return clockSync || around ? CMeasuredLatency::Later(clockSync, applied) * period : 0.0;") !=
+                 std::string::npos,
+         "WinSystemGbmGLESContext.cpp: without the clock sync, half a period less, only where it was measured");
   const size_t discard = rm.find("void CRenderManager::DiscardBuffer()");
   const size_t flag = rm.find("  m_latencyDiscarded = true;", discard);
   const size_t next = rm.find("\n}\n", discard);
