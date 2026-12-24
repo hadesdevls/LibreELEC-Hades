@@ -98,6 +98,35 @@ With the diagnostic switch on:
 
 The folder of that start then tells what each socket saw at the start (`1-minute`), when the cable went back in (`4-minutes`) and at the end (`shutdown`).
 
+A phone can say why, and ask for a picture that any display can show: one that was let in before, from [Hades in your browser](features.md#hades-in-your-browser), and any other with a key.
+
+### A key for a phone that was never let in
+
+Since 3.0. A phone is let in at the TV, which is of no use when the TV shows nothing. For that there is a key for one phone, which you make on another computer and leave on the drive. *Hades in your browser* does not have to be on.
+
+1. Turn the PC off, take the USB drive of Hades out and plug it into another computer. The drive shows as LIBREELEC.
+2. At its top, next to the folder `EFI`, make a text file named `hades-key.txt` with one line: `key=` and 22 letters and digits drawn at random (`-` and `_` are letters too). In Windows, this line in PowerShell writes one that is random; copy it whole into the file:
+
+   ```powershell
+   $b = New-Object byte[] 16; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); "key=" + [Convert]::ToBase64String($b).TrimEnd("=").Replace("+","-").Replace("/","_")
+   ```
+
+   In Linux or macOS: `echo "key=$(head -c 16 /dev/urandom | base64 | tr -d = | tr +/ -_)"`. Do not think of the letters yourself: that is the one thing that another person could guess.
+3. Send this address to the phone, for example in a message to yourself, with the 22 letters after the `#`: `http://libreelec.local:8421/#<the 22 letters>`. If you gave the system another name (*Settings > LibreELEC > System > System Name*), it is that name in the place of `libreelec`.
+4. Put the drive back, turn the PC on, wait a minute, and open the address in the phone, which has to be on the same home network as the PC.
+
+If the phone does not find that name, look for the address of the PC in the page of your router (the list of devices that are connected) and open `http://<that address>:8421/#<the 22 letters>`. That happens with older phones, with a VPN or a private DNS turned on in the phone, and with networks that keep their devices apart, such as many for guests. Where two devices of the network have the same name, the PC answers as `libreelec-2.local`.
+
+**What the key opens** is only the page for a TV that shows nothing: what the PC knows of the picture, the safe picture (1080p at 60 Hz, in SDR) and a report with your addresses, names and keys taken out. It is no remote control, and it reaches no settings, files, log or phones. For the whole page, let the phone in at the TV once you see it.
+
+**How long.** It lets one phone in, the first that comes with it, and ends 24 hours of the PC being on later, also for that phone. The file leaves the drive at the start that reads it. When the TV has a picture again, it says which phone came in and asks whether you want to leave it; with *Hades in your browser* on, *Phones that can control this TV* takes it away as well.
+
+- A file that cannot be used, because it has fewer letters or they repeat too much, is left there with the name `hades-key-not-read.txt`, and nobody gets in with it. The kernel log says it too (`hades-key: ...`).
+- The first start of an installation makes its storage again, so it leaves the file for the start after it. A start of the *Installer* entry does not take it either.
+- Windows does not show the boot partition of a system on a disk inside the PC, so there this way needs a computer that does, such as one started with Linux from a USB drive.
+- With the firewall set to Public nobody gets in, with a key or without it.
+- [Known limits](known-limits.md#hades-in-your-browser) says what a key does not protect from.
+
 ## The RAID of an AMD motherboard
 
 A motherboard with an AMD chipset can have its SATA ports in RAID mode. Since 3.0, with the internal disks shown, LibreELEC Hades shows a disk of such a PC when it is certain that it is a disk on its own, and only to be read: nothing is ever written to it. The other disks are left exactly as they are. *Settings > LibreELEC > System > Internal disks > Internal disks that are shown* says which ones and why, and so does the kernel log, on the lines with `controller in RAID mode`:

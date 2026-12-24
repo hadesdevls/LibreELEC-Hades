@@ -17,7 +17,7 @@ Each of these was checked on the host, with the code that the image runs, or in 
 
 - **The Hades look:** the question of the first start, the rows of add-ons on Home and the search in several add-ons, on a TV and with the add-ons that people use.
 - **The player information:** the *Playback* page, the line over the video, the badges when a video starts, and two picture profiles compared on the film that plays, with the time that a real graphics card takes to change from one to the other.
-- **Hades in your browser:** real phones, tablets and computers in a home network, and how a calibration file sent from one looks on a display.
+- **Hades in your browser:** real phones, tablets and computers in a home network, how a calibration file sent from one looks on a display, and whether iPhones and Android phones find the PC by its name (`.local`) for the key of a phone that was never let in.
 - **The equalizer** with real speakers.
 - **Another display:** the picture and the sound moved to a second display, also in the middle of a film; *Wait for this display* with a projector or a receiver that is slow.
 - **Photos:** the clips of Live Photo and Motion Photo, and photos in wide colors on a display.

@@ -58,6 +58,7 @@ Settings that are not in the list are for fixing a problem, for projectors, or f
 | A video that should be Dolby Vision plays as HDR10 | Press O (or the red key of a remote over HDMI-CEC). The first page says why in one sentence. The usual reasons are a TV input in game mode, a converter or receiver that does not carry Dolby Vision, or a video that is not Dolby Vision. |
 | A black or broken picture after turning on *Dolby Vision for the menus* | Wait 15 seconds without pressing anything: the setting goes back to Off by itself. |
 | The TV shows nothing, and a phone was let in before ([Hades in your browser](features.md#hades-in-your-browser)) | On the phone: *Now > The TV shows nothing*. The safe picture needs the permission *Picture and sound* or *Administer*. |
+| The TV shows nothing, and no phone was let in | Make [a key for one phone](diagnostics.md#a-key-for-a-phone-that-was-never-let-in) on another computer. |
 | Wrong colors after turning on *Dolby Vision for older TVs (HDMI 1.4b)* | Turn it off. Hades cannot tell whether the TV accepts that signaling. |
 | A black or broken picture on a 3D film | Turn off *Switch the display to 3D (HDMI)*, in the Display settings. |
 | On Intel or AMD graphics, an HDR video at 3840x2160 and 50 or 60 Hz shows a broken picture, or the TV changing mode twice as it starts bothers you | Turn off *HDR in 4:2:2 at 12 bits over HDMI 2.0*, in the Display settings. |
@@ -685,7 +686,7 @@ New in 3.0, next to Kodi's own settings for remote control apps, which stay as t
 | --- | --- | --- |
 | Hades in your browser (`services.hadesweb`) | Off | Controls this TV from a phone, a tablet or a computer with its browser, with nothing to install. Nobody gets in until you let them in at the TV. While it is on, the system answers on port 8420 of your home network, over IPv4; while it is off, nothing does. With the firewall set to Public, no phone can reach it. Basic. |
 | Let a phone in (`services.hadeswebadd`) | (a button) | Can be used while *Hades in your browser* is on. Shows a code for the camera of the phone, and the address to type for a device without a camera. The phone and the TV then show the same number: if they differ, say no. You choose what that phone may do: guest (for one day), remote control, picture and sound, or administer. Basic. |
-| Phones that can control this TV (`services.hadeswebphones`) | (a list) | What each phone may do, its name and when it was last used. One that you remove can do nothing from that moment. One that is not used for three months has to ask again. Basic. |
+| Phones that can control this TV (`services.hadeswebphones`) | (a list) | What each phone may do, its name and when it was last used. One that you remove can do nothing from that moment. One that is not used for three months has to ask again. The [key for a phone](diagnostics.md#a-key-for-a-phone-that-was-never-let-in) that was made on another computer, or the phone that came in with it, is in the list too while it lasts. Basic. |
 
 If the address of the PC changes, the phone finds nothing at the old one: let it in again, or give the PC a fixed address in your router.
 
