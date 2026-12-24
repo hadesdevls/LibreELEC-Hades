@@ -1,0 +1,828 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 7 Dec 2026 12:04:12 +0000
+Subject: [PATCH] [posix][smb] Make all calls but reads, writes and seeks one
+ at a time
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+libsmbclient isn't thread-safe, even with a context for each thread and
+thread functions given (Samba bug 11413), and the calls Kodi has made at
+once on a server's several contexts since its contexts were pooled crash
+it:
+
+- Since Samba 4.18 every SMB2 create, which opens, stats and listings all
+  make, looks for a "@GMT-" snapshot token in the path with strstr_m(). For
+  a path with a byte outside ASCII, strstr_m() makes its buffers in a
+  talloc context under the process's one iconv handle
+  (talloc_new(get_iconv_handle())) and frees it after. talloc doesn't guard
+  a parent whose children are made and freed on several threads at once,
+  and a later talloc_free() crashes, as in talloc_free_children() under
+  smbc_stat() on a Raspberry Pi probing "In Lockdown꞉ Episode 1" on four
+  contexts. Samba's master does the same.
+- Setting a session up draws on Heimdal's random generator, whose state is
+  the process's and unguarded (krb5_init_context() under
+  cli_credentials_guess()), and opens conversions into that iconv handle
+  without a lock (NTLMSSP's push_ascii_talloc()): sessions set up at once
+  crash in _hc_rijndaelEncrypt(), or fail with EINVAL or ENOMEM
+  ("convert_string_talloc: out of memory").
+
+A test of libsmbclient alone, with Kodi's thread functions and a context a
+thread, crashes within seconds with such names, on Samba 4.19.5 and 4.22.11
+alike, and now and then on sessions set up at once with ASCII names too;
+helgrind finds the threads in talloc under strstr_m() and in the random
+generator. It doesn't crash, no call fails, and helgrind finds no race,
+once every call but the reads, writes and seeks of a file already open is
+made one at a time.
+
+So every call is now made under a lock of the process's besides its
+context's, as is making and freeing a context, but the reads, writes and
+seeks of a file already open (CSMB::CallOnOpenFile()): these use the file's
+connection and nothing of the process's, and run at once as before. A close
+is made one at a time, as libsmbclient lets go of the connection where it
+fails, and an fstat, as it parses and resolves the file's path again.
+
+The close of the connections of a context being freed is made beside
+other calls too, counted with the reads: the context has no users left,
+and closing a connection that died waits for libsmbclient's timeout,
+30 s by Kodi's default, which under the lock would hold up every call
+on every server meanwhile, as where a server went away or a device woke
+from sleep. In the test of libsmbclient alone, two more threads making,
+connecting and freeing contexts, with their connections closed beside
+the locked calls, changed nothing: no crash, no failed call, and no race
+helgrind finds in the closes.
+
+A call waits for its turn without its context's lock, so that one making
+room for a connection, on a server at its budget of connections, can
+still let go of an idle connection of a context whose call waits. As no
+call but a read, write or seek can let a connection go while another has
+its turn, a call making room waits for one only while another context of
+the server is in one of those, and otherwise connects over the budget at
+once, as where every connection has a file open on it. Calls take their
+turn too while all calls are made one at a time, as while Samba logs, so
+that none is made beside another as that starts or stops, and a context
+made to log waits first for the reads, writes and seeks made beside
+other calls until then.
+
+A scan's time on a share is mostly its reads: on a Raspberry Pi 3B, a scan
+of 8,635 episodes on four contexts read for 2,641 s, while its other
+calls, now one at a time, held their turn for 418 s and waited 193 s for
+it, summed over the threads.
+
+A call that waits on a server that doesn't answer, up to libsmbclient's
+timeout, holds up the calls on every other server meanwhile, playback's
+opens and closes among them, which master made on contexts of their own.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ed65e5bab6206409423a4ceca28047a9d57392b7)
+---
+ xbmc/platform/posix/filesystem/SMBFile.cpp    | 136 ++++++++++---
+ xbmc/platform/posix/filesystem/SMBFile.h      |  39 +++-
+ .../posix/filesystem/test/TestSMBFile.cpp     | 128 +++++++++++-
+ .../posix/filesystem/test/TestSMBServer.cpp   | 182 ++++++++++++++++++
+ 4 files changed, 450 insertions(+), 35 deletions(-)
+
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.cpp b/xbmc/platform/posix/filesystem/SMBFile.cpp
+index 94f64d0d132ece2d3fbd091f619fc1e1e65ee972..18b9deb9533c96e69090dec8f206f7ea47e81c32 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/SMBFile.cpp
+@@ -190,11 +190,11 @@ bool TurnOnThreadSupport()
+ // libsmbclient connects, and where the server has none to spare, first
+ // evicts the least recently used connection no file is open on - one
+ // of its own context's, else one of another of the server's contexts
+-// not in a call. Where there is none, it waits for one, for a while,
+-// then connects over the budget, at once where the server has one
+-// context (MakeRoom()). So contexts connecting at once can't take the
+-// server over between them, and none waits for a connection to fail
+-// before another is let go.
++// not in a call. Where there is none, it connects over the budget,
++// after waiting a while only where another context's read, write or
++// seek may leave one idle (MakeRoom()). So contexts connecting at once
++// can't take the server over between them, and none waits for a
++// connection to fail before another is let go.
+ //
+ // Eviction is synchronous, via remove_unused_server(). The call is
+ // made without holding the cache's mutex, because on success the
+@@ -214,8 +214,8 @@ namespace
+ constexpr size_t MAX_CACHED_SERVERS = 15;
+ // SMB over TCP, which libsmbclient tries first where a URL gives no port
+ constexpr int SMB_TCP_PORT = 445;
+-// How long a call waits for room for a connection, where every connection of its server has a file
+-// open on it or is on a context in a call, before it connects all the same
++// How long a call waits for room for a connection, while another of its server's contexts is in a
++// read, write or seek that may leave one idle, before it connects all the same
+ constexpr std::chrono::seconds MAKE_ROOM_TIMEOUT{3};
+ constexpr std::chrono::milliseconds MAKE_ROOM_RETRY{5};
+ constexpr std::array<std::chrono::milliseconds, 3> SMB_RECONNECT_BACKOFF{
+@@ -244,27 +244,29 @@ public:
+   int Close(CSmbContext& context, SMBCFILE* file) override
+   {
+     int result = -1;
++    // made one at a time, as libsmbclient lets go of the file's connection where closing it fails
+     smb.Call(context, [&](SMBCCTX* c) { result = smbc_getFunctionClose(c)(c, file); });
+     return result;
+   }
+   ssize_t Read(CSmbContext& context, SMBCFILE* file, void* buffer, size_t size) override
+   {
+     ssize_t result = -1;
+-    smb.Call(context, [&](SMBCCTX* c) { result = smbc_getFunctionRead(c)(c, file, buffer, size); });
++    smb.CallOnOpenFile(context, [&](SMBCCTX* c)
++                       { result = smbc_getFunctionRead(c)(c, file, buffer, size); });
+     return result;
+   }
+   ssize_t Write(CSmbContext& context, SMBCFILE* file, const void* buffer, size_t size) override
+   {
+     ssize_t result = -1;
+-    smb.Call(context,
+-             [&](SMBCCTX* c) { result = smbc_getFunctionWrite(c)(c, file, buffer, size); });
++    smb.CallOnOpenFile(context, [&](SMBCCTX* c)
++                       { result = smbc_getFunctionWrite(c)(c, file, buffer, size); });
+     return result;
+   }
+   int64_t Seek(CSmbContext& context, SMBCFILE* file, int64_t offset, int whence) override
+   {
+     int64_t result = -1;
+-    smb.Call(context,
+-             [&](SMBCCTX* c) { result = smbc_getFunctionLseek(c)(c, file, offset, whence); });
++    smb.CallOnOpenFile(context, [&](SMBCCTX* c)
++                       { result = smbc_getFunctionLseek(c)(c, file, offset, whence); });
+     return result;
+   }
+   int Stat(CSmbContext& context, const std::string& path, struct stat* buffer) override
+@@ -277,6 +279,7 @@ public:
+   int FStat(CSmbContext& context, SMBCFILE* file, struct stat* buffer) override
+   {
+     int result = -1;
++    // made one at a time, as libsmbclient parses and resolves the file's path again for it
+     smb.Call(context, [&](SMBCCTX* c) { result = smbc_getFunctionFstat(c)(c, file, buffer); });
+     return result;
+   }
+@@ -548,11 +551,12 @@ bool EvictIdle(SMBCCTX* c, bool keepCallUses)
+   return false;
+ }
+ 
+-// Evicts an idle connection of another of the server's contexts than cache's, one not in a call.
++// Evicts an idle connection of another of the server's contexts than cache's, one not in a call,
++// and sets busy where one was in a call, as in a read, write or seek, which may leave one idle.
+ // The budget's lock is let go while the connection closes, a network call, so that a server that
+ // stalls holds up no other context's call, and the context is marked meanwhile so that
+ // FreeContext() waits for it.
+-bool EvictIdleOfAnother(const CServerCache& cache)
++bool EvictIdleOfAnother(const CServerCache& cache, bool& busy)
+ {
+   CServerBudget& budget = *cache.m_budget;
+   std::vector<const CServerCache*> tried;
+@@ -571,7 +575,10 @@ bool EvictIdleOfAnother(const CServerCache& cache)
+         // Tried, never waited for: its call may be waiting for room too
+         std::unique_lock<CCriticalSection> owner(*candidate->m_owner, std::try_to_lock);
+         if (!owner.owns_lock())
++        {
++          busy = true;
+           continue;
++        }
+         other = candidate;
+         call = std::move(owner);
+         ++other->m_evictions;
+@@ -600,10 +607,13 @@ bool EvictIdleOfAnother(const CServerCache& cache)
+ // server's budget. Where the server has none to spare, evicts an idle
+ // connection first, one of the context's own, else one of another of
+ // the server's contexts; where there is none, as where every one has
+-// a file open on it, waits for one, up to MAKE_ROOM_TIMEOUT, then
+-// connects all the same. Only another context can free a connection
+-// while this one waits, holding its lock, so a server with one
+-// context doesn't wait. A call can't be failed from here, and waiting
++// a file open on it, connects all the same. It waits for one, up to
++// MAKE_ROOM_TIMEOUT, only while another of the server's contexts is in
++// a call, which then is a read, write or seek of a file open on it
++// that may leave a connection idle: every other call, a close too,
++// takes its turn after this one (CSMB::Call()), so none can let a
++// connection go meanwhile, and a call waiting for its turn holds no
++// lock of its context. A call can't be failed from here, and waiting
+ // without end could hold up the UI thread. A connection over the
+ // budget so serves a call made while every one the server had was in
+ // use, by a file open on it or by a call under way on its context; the
+@@ -628,13 +638,13 @@ void MakeRoom(CServerCache& cache)
+         break;
+       }
+     }
+-    if (EvictIdle(cache.m_context, true) || EvictIdleOfAnother(cache))
++    bool othersBusy = false;
++    if (EvictIdle(cache.m_context, true) || EvictIdleOfAnother(cache, othersBusy))
+       continue;
+ 
+     {
+       std::lock_guard<std::mutex> lock(budget.m_lock);
+-      if (budget.m_caches.size() < 2 ||
+-          std::chrono::steady_clock::now() - start >= MAKE_ROOM_TIMEOUT)
++      if (!othersBusy || std::chrono::steady_clock::now() - start >= MAKE_ROOM_TIMEOUT)
+       {
+         CLog::LogF(LOGWARNING,
+                    "[SMB_SESSION_LIMIT] No connection could be let go, connecting over the budget "
+@@ -1037,21 +1047,70 @@ bool CSMB::CallsOneAtATime() const
+ 
+ void CSMB::Call(CSmbContext& context, const std::function<void(SMBCCTX*)>& call)
+ {
++  MakeCall(context, call, false);
++}
++
++void CSMB::CallOnOpenFile(CSmbContext& context, const std::function<void(SMBCCTX*)>& call)
++{
++  MakeCall(context, call, true);
++}
++
++void CSMB::MakeCall(CSmbContext& context,
++                    const std::function<void(SMBCCTX*)>& call,
++                    bool onOpenFile)
++{
++  // A read, write or seek of a file already open is made beside other calls, unless all are made
++  // one at a time. It counts itself before it looks, so that a context made to log either sees it,
++  // and waits for it to end before Samba logs (NewContext()), or is seen.
++  bool beside = false;
++  if (onOpenFile)
++  {
++    ++m_callsBeside;
++    beside = !CallsOneAtATime();
++    if (!beside)
++      EndCallBeside();
++  }
+   std::unique_lock serial(*this, std::defer_lock);
+-  if (CallsOneAtATime())
++  if (!beside && CallsOneAtATime())
+     serial.lock();
+-  std::unique_lock lock(context);
++  // Every other call takes its turn under the calls lock, whether or not all are made one at a time,
++  // so that none is made beside another as that changes. The turn is taken after the context's lock,
++  // for the call alone, and waited for without the context's lock, so that a call making room for a
++  // connection may evict from the context of one waiting (MakeRoom()).
++  std::unique_lock lock(context, std::defer_lock);
++  std::unique_lock calls(m_callsLock, std::defer_lock);
++  while (true)
++  {
++    lock.lock();
++    if (beside || calls.try_lock())
++      break;
++    lock.unlock();
++    const std::lock_guard turn(m_callsLock);
++  }
+ 
+   call(context.Get());
+   EndCall(context.Get());
+ 
+   const int error = errno;
++  if (calls.owns_lock())
++    calls.unlock();
+   lock.unlock();
+   if (serial.owns_lock())
+     serial.unlock();
++  if (beside)
++    EndCallBeside();
+   errno = error;
+ }
+ 
++void CSMB::EndCallBeside()
++{
++  if (--m_callsBeside == 0)
++  {
++    const std::lock_guard besideLock(m_besideLock);
++    m_besideEnded.notify_all();
++  }
++}
++
+ void CSMB::WriteConfig(const std::string& home)
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+@@ -1153,6 +1212,8 @@ void CSMB::WriteConfig(const std::string& home)
+ std::shared_ptr<CSmbContext> CSMB::NewContext(const std::string& key)
+ {
+   std::unique_lock lock(*this);
++  // libsmbclient's setup is the process's, so a context isn't made during another's call
++  std::unique_lock calls(m_callsLock);
+ 
+   // Hades: not while the system goes to sleep or sleeps: the shares are closed (Deinit()) as it
+   // goes, and a context made then, by a job or a thread that reads a share, has no network under
+@@ -1194,7 +1255,13 @@ std::shared_ptr<CSmbContext> CSMB::NewContext(const std::string& key)
+   // freed, and a context that logs errors only is made (CallsOneAtATime())
+   const int logLevel = CServiceBroker::GetLogging().CanLogComponent(LOGSAMBA) ? 10 : 0;
+   if (logLevel > 0)
++  {
+     ++m_loggingContexts;
++    // the reads, writes and seeks made beside other calls until now end first: those after take
++    // their turns
++    std::unique_lock besideLock(m_besideLock);
++    m_besideEnded.wait(besideLock, [this] { return m_callsBeside == 0; });
++  }
+   m_sambaLogLevel = logLevel;
+   smbc_setDebug(context, logLevel);
+   smbc_setLogCallback(context, this, xb_smbc_log);
+@@ -1270,14 +1337,29 @@ void CSMB::FreeContext(SMBCCTX* context)
+     std::erase(cache->m_budget->m_caches, cache);
+   }
+ 
+-  // Closing its servers waits on them. Where libsmbclient takes calls on several threads, the lock
+-  // isn't needed for that, as the context has no users left.
++  // Closing its servers waits on them, for libsmbclient's timeout where a connection died. The
++  // context has no users left and a close uses its own connections, so it is made beside other
++  // calls, as a read is, rather than hold up every call meanwhile, and counted as one, so that a
++  // context made to log waits for it (NewContext()). Where all calls are made one at a time, it takes
++  // its turn too. Freeing the context takes its turn, as libsmbclient tears down there what it set up
++  // for the context.
+   std::unique_lock lock(*this, std::defer_lock);
+-  if (CallsOneAtATime())
++  std::unique_lock calls(m_callsLock, std::defer_lock);
++  ++m_callsBeside;
++  const bool beside = !CallsOneAtATime();
++  if (!beside)
++  {
++    EndCallBeside();
+     lock.lock();
++    calls.lock();
++  }
+   ClearServerCache(context);
+-  if (!lock.owns_lock())
++  if (beside)
++  {
++    EndCallBeside();
+     lock.lock();
++    calls.lock();
++  }
+ 
+   CServerCache* cache = GetServerCache(context);
+   const bool logged = smbc_getDebug(context) > 0;
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.h b/xbmc/platform/posix/filesystem/SMBFile.h
+index 0a6c750650b97229439b4245b2747ac61893d4c3..74f70f3713f0e2429b606af46e5b040b873d0fa2 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.h
++++ b/xbmc/platform/posix/filesystem/SMBFile.h
+@@ -22,9 +22,11 @@
+ 
+ #include <atomic>
+ #include <cerrno>
++#include <condition_variable>
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -43,6 +45,14 @@ typedef _SMBCFILE SMBCFILE;
+  \brief Kodi's libsmbclient contexts, one for each server. Its lock is held to set libsmbclient up
+  (smb.conf, and making and freeing contexts, as libsmbclient's configuration is global), and,
+  where calls are made one at a time (CallsOneAtATime()), around every call.
++
++ libsmbclient isn't thread-safe, even with a context for each thread and thread functions given
++ (Samba bug 11413): a call that names a path, or sets up a session, goes through state of the
++ process's that it doesn't guard, such as the talloc parent strstr_m() makes its buffers under for a
++ path with characters outside ASCII, and Heimdal's random generator. So such calls are made one at a
++ time, whatever their contexts (Call()), and only the reads, writes and seeks of a file already
++ open, which use no more than its connection, at once (CallOnOpenFile()).
++
+  Hades: and a CPowerState: while the system sleeps, it makes no context (CPowerManager)
+  */
+ class CSMB : public CCriticalSection, public CPowerState
+@@ -78,11 +88,20 @@ public:
+   size_t GetMostConnections(const CURL& url);
+ 
+   /*!
+-   \brief Runs call on context, with what a call needs held: the context's lock, and where calls
+-   are made one at a time (CallsOneAtATime()), this lock too. errno is as call left it.
++   \brief Runs call on context, with what a call needs held: the context's lock, the lock of the
++   calls made one at a time, as every call but the reads, writes and seeks of a file already open
++   is, and where all calls are (CallsOneAtATime()), this lock too. The call waits for its turn
++   without its context's lock. errno is as call left it.
+    */
+   void Call(CSmbContext& context, const std::function<void(SMBCCTX*)>& call);
+ 
++  /*!
++   \brief Runs a read, write or seek of a file already open on context, as Call() does but beside
++   other calls: it uses the file's connection and nothing of the process's. Where all calls are made
++   one at a time (CallsOneAtATime()), it takes its turn too.
++   */
++  void CallOnOpenFile(CSmbContext& context, const std::function<void(SMBCCTX*)>& call);
++
+   /*!
+    \brief Whether libsmbclient's calls are made one at a time, whatever their context: where it has
+    no thread support, and while Samba logs more than its errors, as Kodi's SMB component logging has
+@@ -105,6 +124,10 @@ public:
+ 
+ private:
+   class CMaintenanceJob;
++  //! Call() and CallOnOpenFile(): the latter is made beside others, unless all are made one at a time
++  void MakeCall(CSmbContext& context, const std::function<void(SMBCCTX*)>& call, bool onOpenFile);
++  //! A read, write or seek made beside other calls has ended
++  void EndCallBeside();
+   void CloseIdleContexts();
+   std::shared_ptr<CSmbContext> NewContext(const std::string& key);
+   //! Whether context's server takes it, as a session of its own, on url's share
+@@ -125,6 +148,18 @@ private:
+   std::atomic<int> m_sambaLogLevel{0};
+   //! A maintenance job, which closes idle contexts, is queued or running
+   std::atomic<bool> m_maintenancePending{false};
++  //! Held around each call made one at a time, every call but a read, write or seek made beside
++  //! others, and as a context is made or freed, but for the close of its connections; taken after
++  //! this lock and the call's context's lock where those are held, and waited for without the
++  //! context's lock
++  std::mutex m_callsLock;
++  //! The reads, writes and seeks being made beside other calls, and the closes of the connections of
++  //! contexts being freed, which a context made to log more than errors waits for (NewContext()), as
++  //! Samba formats what it logs in one buffer of the process's
++  std::atomic<unsigned int> m_callsBeside{0};
++  std::mutex m_besideLock;
++  //! Signalled, under m_besideLock, as the last of those ends
++  std::condition_variable m_besideEnded;
+   static bool IsFirstInit;
+ };
+ 
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp b/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp
+index 80eb54e80fd8e532baa54bd0241026e8e40b0297..d35d8d3af83abbf1ba914c4d2b7b6a18e711e62f 100644
+--- a/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp
+@@ -22,6 +22,7 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <cstring>
++#include <functional>
+ #include <future>
+ #include <thread>
+ #include <unordered_map>
+@@ -1145,8 +1146,20 @@ private:
+   const std::vector<CVariant> m_components;
+ };
+ 
+-//! Whether a call on one context is made while one on another is
+-bool CallsOnTwoContextsAtOnce(CSmbContext& first, CSmbContext& second)
++//! Makes call on context as a call on a file already open (CallOnOpenFile()) or not (Call())
++void MakeCall(CSmbContext& context, bool onOpenFile, const std::function<void(SMBCCTX*)>& call)
++{
++  if (onOpenFile)
++    smb.CallOnOpenFile(context, call);
++  else
++    smb.Call(context, call);
++}
++
++//! Whether a call on one context is made while one on another is, each on a file already open or not
++bool CallsOnTwoContextsAtOnce(CSmbContext& first,
++                              CSmbContext& second,
++                              bool firstOnOpenFile = true,
++                              bool secondOnOpenFile = true)
+ {
+   std::promise<void> firstIn;
+   std::promise<void> secondIn;
+@@ -1154,7 +1167,7 @@ bool CallsOnTwoContextsAtOnce(CSmbContext& first, CSmbContext& second)
+   bool met = false;
+   std::thread other{[&]
+                     {
+-                      smb.Call(first,
++                      MakeCall(first, firstOnOpenFile,
+                                [&](SMBCCTX*)
+                                {
+                                  firstIn.set_value();
+@@ -1163,15 +1176,37 @@ bool CallsOnTwoContextsAtOnce(CSmbContext& first, CSmbContext& second)
+                                });
+                     }};
+   firstIn.get_future().wait();
+-  smb.Call(second, [&](SMBCCTX*) { secondIn.set_value(); });
++  MakeCall(second, secondOnOpenFile, [&](SMBCCTX*) { secondIn.set_value(); });
+   other.join();
+   return met;
+ }
+ } // namespace
+ 
++// libsmbclient isn't thread-safe: a call that names a path or sets up a session goes through state
++// of the process's that it doesn't guard. Those calls are made one at a time, whatever their
++// contexts, and the reads, writes and seeks of files already open at once, beside them too.
++TEST(TestSMBCalls, OnlyTheReadsWritesAndSeeksOfOpenFilesAreMadeAtOnce)
++{
++  smb.Deinit();
++  const CSambaLogging logging{false};
++  {
++    const CSmbContextLease first = smb.GetContext(CURL{"smb://openone/share/"});
++    const CSmbContextLease second = smb.GetContext(CURL{"smb://opentwo/share/"});
++    ASSERT_TRUE(first);
++    ASSERT_TRUE(second);
++    if (!smb.HasThreadSupport())
++      GTEST_SKIP() << "libsmbclient takes one call at a time here";
++    EXPECT_FALSE(CallsOnTwoContextsAtOnce(*first, *second, false, false));
++    EXPECT_TRUE(CallsOnTwoContextsAtOnce(*first, *second, true, true));
++    EXPECT_TRUE(CallsOnTwoContextsAtOnce(*first, *second, true, false));
++    EXPECT_TRUE(CallsOnTwoContextsAtOnce(*first, *second, false, true));
++  }
++  smb.Deinit();
++}
++
+ // Samba formats what it logs in one buffer of the process's, without a lock: while it logs more than
+-// its errors, as Kodi's SMB component logging has it, calls on different contexts are made one at a
+-// time, and at once again once no context logs so
++// its errors, as Kodi's SMB component logging has it, even the reads of files open on different
++// contexts are made one at a time, and at once again once no context logs so
+ TEST(TestSMBCalls, CallsAreMadeOneAtATimeWhileSambaLogs)
+ {
+   smb.Deinit();
+@@ -1200,6 +1235,87 @@ TEST(TestSMBCalls, CallsAreMadeOneAtATimeWhileSambaLogs)
+   smb.Deinit();
+ }
+ 
++// A call waits for its turn without its context's lock, so that a call making room for a connection
++// may evict from that context, rather than wait in vain while every other call waits for it
++TEST(TestSMBCalls, ACallWaitingForItsTurnHoldsNoLockOfItsContext)
++{
++  smb.Deinit();
++  const CSambaLogging logging{false};
++  {
++    const CSmbContextLease first = smb.GetContext(CURL{"smb://turnone/share/"});
++    const CSmbContextLease second = smb.GetContext(CURL{"smb://turntwo/share/"});
++    ASSERT_TRUE(first);
++    ASSERT_TRUE(second);
++    if (!smb.HasThreadSupport())
++      GTEST_SKIP() << "libsmbclient takes one call at a time here";
++    std::promise<void> firstIn;
++    std::promise<void> release;
++    auto released = release.get_future();
++    std::thread holder{[&]
++                       {
++                         smb.Call(*first,
++                                  [&](SMBCCTX*)
++                                  {
++                                    firstIn.set_value();
++                                    released.wait();
++                                  });
++                       }};
++    firstIn.get_future().wait();
++    std::atomic<bool> made{false};
++    std::thread waiter{[&] { smb.Call(*second, [&](SMBCCTX*) { made = true; }); }};
++    // long enough for the second call to be waiting for its turn
++    std::this_thread::sleep_for(std::chrono::milliseconds(200));
++    EXPECT_FALSE(made);
++    {
++      std::unique_lock<CCriticalSection> context(*second, std::try_to_lock);
++      EXPECT_TRUE(context.owns_lock());
++    }
++    release.set_value();
++    holder.join();
++    waiter.join();
++    EXPECT_TRUE(made);
++  }
++  smb.Deinit();
++}
++
++// Samba logs for the whole process once a context is made to log more than its errors: the reads,
++// writes and seeks made beside other calls until then end first, and those that follow take turns
++TEST(TestSMBCalls, ReadsMadeBesideOtherCallsEndBeforeSambaLogs)
++{
++  smb.Deinit();
++  {
++    const CSambaLogging quiet{false};
++    const CSmbContextLease first = smb.GetContext(CURL{"smb://besideone/share/"});
++    ASSERT_TRUE(first);
++    if (!smb.HasThreadSupport())
++      GTEST_SKIP() << "libsmbclient takes one call at a time here";
++    std::promise<void> readIn;
++    std::promise<void> release;
++    auto released = release.get_future();
++    std::thread reader{[&]
++                       {
++                         smb.CallOnOpenFile(*first,
++                                            [&](SMBCCTX*)
++                                            {
++                                              readIn.set_value();
++                                              released.wait();
++                                            });
++                       }};
++    readIn.get_future().wait();
++    const CSambaLogging logging{true};
++    auto made = std::async(std::launch::async,
++                           [] { return smb.GetContext(CURL{"smb://besidetwo/share/"}); });
++    EXPECT_EQ(std::future_status::timeout, made.wait_for(std::chrono::milliseconds(200)));
++    release.set_value();
++    reader.join();
++    const CSmbContextLease second = made.get();
++    ASSERT_TRUE(second);
++    EXPECT_TRUE(smb.CallsOneAtATime());
++    EXPECT_FALSE(CallsOnTwoContextsAtOnce(*first, *second));
++  }
++  smb.Deinit();
++}
++
+ TEST(TestSMBUrlEncode, HostNameIsEncoded)
+ {
+   const CURL url("smb://kodi:secret@MEDIABOX/MEDIA/TEST");
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp b/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp
+index c2675047cf047ac6940d2f1223e94fe9e9bd50a4..1121e7e2e36be5a01de2f21237dec7c2f212e9bf 100644
+--- a/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp
++++ b/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp
+@@ -28,12 +28,17 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <cstdlib>
++#include <fstream>
++#include <functional>
++#include <future>
+ #include <map>
+ #include <memory>
++#include <sstream>
+ #include <string>
+ #include <thread>
+ #include <vector>
+ 
++#include <arpa/inet.h>
+ #include <gtest/gtest.h>
+ #include <libsmbclient.h>
+ #include <unistd.h>
+@@ -255,6 +260,88 @@ TEST_F(TestSMBServer, ManyThreadsListStatAndReadAtOnceWhileSambaLogs)
+   smb.Deinit();
+ }
+ 
++// Since Samba 4.18 an open, a stat or a listing of a path with characters outside ASCII makes buffers
++// under a talloc parent of the process's (strstr_m()), which two such calls at once, on any contexts,
++// corrupt: made on many threads at once, on the server's several contexts, they are made one at a time
++TEST_F(TestSMBServer, ManyThreadsStatOpenAndListNamesOutsideAsciiAtOnce)
++{
++  constexpr int NAMED = 8;
++  // U+A789 as in "In Lockdown꞉", an en dash and e acute
++  const auto path = [this](int file)
++  {
++    return URIUtils::AddFileToFolder(
++        m_folder, StringUtils::Format(
++                      "In Lockdown\xEA\x9E\x89 Episode {} \xE2\x80\x93 Caf\xC3\xA9.bin", file));
++  };
++  const std::vector<uint8_t> content(64 * 1024, 0x5a);
++  // removed however the test ends, before the folder they are in
++  struct CRemove
++  {
++    ~CRemove()
++    {
++      for (int file = 0; file < NAMED; ++file)
++        CSMBFile().Delete(CURL{m_path(file)});
++    }
++    const std::function<std::string(int)> m_path;
++  } const removal{path};
++  for (int file = 0; file < NAMED; ++file)
++  {
++    CSMBFile writer;
++    ASSERT_TRUE(writer.OpenForWrite(CURL{path(file)}, true));
++    size_t written = 0;
++    while (written < content.size())
++    {
++      const ssize_t result = writer.Write(content.data() + written, content.size() - written);
++      ASSERT_GT(result, 0);
++      written += static_cast<size_t>(result);
++    }
++  }
++
++  constexpr int THREADS = 8;
++  constexpr int ROUNDS = 400;
++  std::atomic<int> failures{0};
++  std::vector<std::thread> threads;
++  for (int thread = 0; thread < THREADS; ++thread)
++  {
++    threads.emplace_back(
++        [&, thread]
++        {
++          std::vector<uint8_t> buffer(content.size());
++          for (int round = 0; round < ROUNDS; ++round)
++          {
++            const int file = (thread + round) % NAMED;
++            CSMBFile stat;
++            struct __stat64 info = {};
++            if (stat.Stat(CURL{path(file)}, &info) != 0 ||
++                info.st_size != static_cast<int64_t>(content.size()))
++              ++failures;
++            CSMBFile reader;
++            size_t read = 0;
++            if (reader.Open(CURL{path(file)}))
++            {
++              ssize_t result = 0;
++              while (read < buffer.size() &&
++                     (result = reader.Read(buffer.data() + read, buffer.size() - read)) > 0)
++                read += static_cast<size_t>(result);
++            }
++            if (read != content.size())
++              ++failures;
++            if (round % 10 == 0)
++            {
++              CSMBDirectory directory;
++              CFileItemList items;
++              if (!directory.GetDirectory(CURL{m_folder}, items) ||
++                  items.Size() != static_cast<int>(FILES) + NAMED)
++                ++failures;
++            }
++          }
++        });
++  }
++  for (auto& thread : threads)
++    thread.join();
++  EXPECT_EQ(0, failures.load());
++}
++
+ //! Listings, stats, opens and reads on many threads at once \return the failures
+ int TestSMBServer::ManyThreadsAtOnce()
+ {
+@@ -290,6 +377,82 @@ int TestSMBServer::ManyThreadsAtOnce()
+   return failures;
+ }
+ 
++namespace
++{
++//! This network's established connections to url's server, named by its IPv4 address, on url's
++//! port, else SMB's own, as /proc/net/tcp lists them, or -1 where they can't be told
++int EstablishedTo(const CURL& url)
++{
++  in_addr address{};
++  std::ifstream tcp("/proc/net/tcp");
++  if (inet_pton(AF_INET, url.GetHostName().c_str(), &address) != 1 || !tcp)
++    return -1;
++  // the address as the kernel's 32 bits in memory order, and the port, in hex
++  const std::string remote =
++      StringUtils::Format("{:08X}:{:04X}", address.s_addr, url.HasPort() ? url.GetPort() : 445);
++  int established = 0;
++  std::string line;
++  std::getline(tcp, line); // the heading
++  while (std::getline(tcp, line))
++  {
++    std::istringstream fields(line);
++    std::string slot;
++    std::string local;
++    std::string remoteField;
++    std::string state;
++    fields >> slot >> local >> remoteField >> state;
++    if (remoteField == remote && state == "01")
++      ++established;
++  }
++  return established;
++}
++} // namespace
++
++// A context freed while another call has its turn closes its connections all the same: closing a
++// connection that died waits for libsmbclient's timeout, which would hold up every call meanwhile
++TEST_F(TestSMBServer, AContextsConnectionsCloseWhileAnotherCallHasItsTurn)
++{
++  const CURL server{m_folder};
++  smb.Deinit();
++  if (EstablishedTo(server) != 0)
++    GTEST_SKIP() << "needs the server by its IPv4 address, and its connections in /proc/net/tcp";
++  {
++    CSMBFile stat;
++    struct __stat64 info = {};
++    ASSERT_EQ(0, stat.Stat(CURL{FilePath(0)}, &info));
++  }
++  ASSERT_GE(EstablishedTo(server), 1);
++  const CSmbContextLease other = smb.GetContext(CURL{"smb://turnholder/share/"});
++  ASSERT_TRUE(other);
++  // where they are, as where Samba logs more than errors, the close takes its turn too
++  if (smb.CallsOneAtATime())
++    GTEST_SKIP() << "calls are made one at a time here";
++
++  std::promise<void> in;
++  std::promise<void> release;
++  auto released = release.get_future();
++  std::thread holder{[&]
++                     {
++                       smb.Call(*other,
++                                [&](SMBCCTX*)
++                                {
++                                  in.set_value();
++                                  released.wait();
++                                });
++                     }};
++  in.get_future().wait();
++  // frees the unused context, whose connection then closes while the other call has its turn
++  std::thread closer{[] { smb.Deinit(); }};
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
++  while (EstablishedTo(server) > 0 && std::chrono::steady_clock::now() < deadline)
++    std::this_thread::sleep_for(std::chrono::milliseconds(10));
++  const int left = EstablishedTo(server);
++  release.set_value();
++  holder.join();
++  closer.join();
++  EXPECT_EQ(0, left);
++}
++
+ // A share the server doesn't have says nothing of the sessions it takes
+ TEST_F(TestSMBServer, AMissingShareLimitsNoneOfTheServersContexts)
+ {
+@@ -600,6 +763,25 @@ TEST_F(TestSMBManySharesOnOneContext, ACallEvictsAnIdleConnectionItDoesntUse)
+   EXPECT_EQ(15u, smb.GetCachedServers(CURL{m_server}));
+ }
+ 
++// Where every connection of the server has a file open on it, a call connects over the budget at
++// once rather than wait for one to be let go: no call but a read, write or seek, a close neither, is
++// made while it has its turn
++TEST_F(TestSMBManySharesWithAFile, ACallConnectsOverTheBudgetAtOnceWhereEveryConnectionIsInUse)
++{
++  if (CSMB::MaxContextsPerServer() < 2)
++    GTEST_SKIP() << "needs two contexts a server";
++  // each holds its context, so the files are spread over the server's contexts
++  for (size_t share = 0; share < 15; ++share)
++    ASSERT_TRUE(Open(share));
++  ASSERT_EQ(15u, smb.GetCachedServers(CURL{m_server}));
++  ASSERT_GE(smb.GetContexts(CURL{m_server}), 2u);
++
++  const auto start = std::chrono::steady_clock::now();
++  ASSERT_TRUE(List(m_shares[15]));
++  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
++  EXPECT_EQ(16u, smb.GetMostConnections(CURL{m_server}));
++}
++
+ TEST_F(TestSMBManySharesInUse, ContextsConnectingMakeRoomFirst)
+ {
+   // each of these goes on a context of its own, as every other has a user
