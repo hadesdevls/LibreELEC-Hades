@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Wed, 7 Oct 2026 13:01:19 +0100
+Subject: [PATCH] [Video] Delete only the version or extra chosen, not its
+ movie.
+
+The delete key on a version or an extra in a movie's list of them
+deleted the whole movie, and with file deletion allowed offered to
+delete its file, or for a playlist the whole disc. Remove only that
+version or extra, as Manage versions and Manage extras do, and never
+delete a playlist's disc. The default version is the movie, so
+deleting it still deletes the movie.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2c8e9a5245b8027515627a278625985c8f9a88ee)
+
+Hades: the same change; the media type is named as in this tree.
+---
+ xbmc/video/dialogs/GUIDialogVideoInfo.cpp | 53 ++++++++++++++++++++++-
+ 1 file changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/video/dialogs/GUIDialogVideoInfo.cpp b/xbmc/video/dialogs/GUIDialogVideoInfo.cpp
+index 464b313d98ac32deae0a2b75c1aef0a56d50a57c..462fc59328b62cc9d29ba20ca119afcd1845027d 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoInfo.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoInfo.cpp
+@@ -60,6 +60,7 @@
+ #include "video/VideoInfoTag.h"
+ #include "video/VideoItemArtworkHandler.h"
+ #include "video/VideoLibraryQueue.h"
++#include "video/VideoManagerTypes.h"
+ #include "video/VideoThumbLoader.h"
+ #include "video/VideoUtils.h"
+ #include "video/dialogs/GUIDialogVideoManagerExtras.h"
+@@ -1323,6 +1324,48 @@ bool CGUIDialogVideoInfo::UpdateVideoItemTitle(const std::shared_ptr<CFileItem>&
+   return true;
+ }
+ 
++namespace
++{
++//! A version or an extra listed under its movie, other than the default version, which is the movie
++bool IsRemovableVideoAsset(const CFileItem& item)
++{
++  const CVideoInfoTag& tag{*item.GetVideoInfoTag()};
++  const VideoAssetType type{tag.GetAssetInfo().GetType()};
++  return VIDEO::IsVideoAssetFile(item) && !tag.IsDefaultVideoVersion() &&
++         (type == VideoAssetType::VERSION || type == VideoAssetType::EXTRA);
++}
++
++//! Remove a version or an extra from its movie, as Manage versions and Manage extras do
++bool DeleteVideoAssetFromDatabase(const CFileItem& item, bool unavailable)
++{
++  const CVideoInfoTag& tag{*item.GetVideoInfoTag()};
++  const bool extra{tag.GetAssetInfo().GetType() == VideoAssetType::EXTRA};
++  const CLocalizeStrings& strings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
++  if (!CGUIDialogYesNo::ShowAndGetInput(
++          extra ? 40039 : 40018, unavailable
++                                     ? strings.Get(662)
++                                     : StringUtils::Format(strings.Get(extra ? 40040 : 40020),
++                                                           tag.GetAssetInfo().GetTitle())))
++    return false;
++
++  CVideoDatabase database;
++  if (!database.Open())
++    return false;
++
++  database.BeginTransaction();
++  if (!database.DeleteVideoAsset(tag.m_iFileId) ||
++      (URIUtils::IsBlurayPath(item.GetDynPath()) && !database.DeleteFile(tag.m_iFileId)))
++  {
++    database.RollbackTransaction();
++    return false;
++  }
++  database.CommitTransaction();
++
++  CVideoDatabase::AnnounceUpdate(MediaTypeMovie, tag.m_iDbId);
++  return true;
++}
++} // namespace
++
+ bool CGUIDialogVideoInfo::CanDeleteVideoItem(const std::shared_ptr<CFileItem>& item)
+ {
+   if (item == nullptr || !item->HasVideoInfoTag())
+@@ -1354,6 +1397,9 @@ bool CGUIDialogVideoInfo::DeleteVideoItemFromDatabase(const std::shared_ptr<CFil
+     return false;
+   }
+ 
++  if (IsRemovableVideoAsset(*item))
++    return DeleteVideoAssetFromDatabase(*item, unavailable);
++
+   CGUIDialogYesNo* pDialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogYesNo>(WINDOW_DIALOG_YES_NO);
+   if (pDialog == nullptr)
+     return false;
+@@ -1460,8 +1506,13 @@ bool CGUIDialogVideoInfo::DeleteVideoItem(const std::shared_ptr<CFileItem>& item
+ 
+   const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+ 
++  // A version or an extra that is a playlist shares its disc with the movie and others
++  const bool playlistAsset{IsRemovableVideoAsset(*item) &&
++                           URIUtils::IsBlurayPath(item->GetVideoInfoTag()->GetPath())};
++
+   // check if the user is allowed to delete the actual file as well
+-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++  if (!playlistAsset &&
++      CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+           CSettings::SETTING_FILELISTS_ALLOWFILEDELETION) &&
+       (profileManager->GetCurrentProfile().getLockMode() == LockMode::EVERYONE ||
+        !profileManager->GetCurrentProfile().filesLocked() ||
