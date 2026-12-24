@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:24:46 +0000
+Subject: [PATCH] [Hades][Web] Let a phone use the add-ons without setting them
+ up
+
+A phone that is let in as a remote control plays with the add-ons, moves
+around them, and answers what they ask. What it may not do is install,
+remove, update, turn on or off, or set up one of them, and it does not get
+into the settings. The list of windows of Windows.h covers what has a
+window of its own; this covers what does not: the menu over an add-on, the
+question that installs what another one needs, and the built-in functions
+of a skin.
+
+CInputLevel says of which phone the action being handled is, if it is of
+one. A key of any other remote control is not looked at and does what it
+did.
+
+An add-on can also draw the settings of the system: LibreELEC's does. Its
+windows and questions are told apart by whose they are, not by what is
+written in them, since any add-on can write anything.
+---
+ xbmc/addons/AddonInstaller.cpp             |  8 ++++++-
+ xbmc/addons/ContextMenus.cpp               | 14 +++++++++++
+ xbmc/application/Application.cpp           |  4 ++++
+ xbmc/interfaces/builtins/AddonBuiltins.cpp |  7 +++++-
+ xbmc/interfaces/legacy/Dialog.cpp          | 13 +++++++++++
+ xbmc/interfaces/legacy/Keyboard.cpp        |  2 ++
+ xbmc/interfaces/legacy/SystemAddon.h       | 27 ++++++++++++++++++++++
+ xbmc/interfaces/legacy/Window.cpp          |  9 ++++++--
+ xbmc/interfaces/legacy/Window.h            |  2 ++
+ xbmc/network/hadesweb/HadesWeb.cpp         |  9 +++++---
+ 10 files changed, 88 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/interfaces/legacy/SystemAddon.h
+
+diff --git a/xbmc/addons/AddonInstaller.cpp b/xbmc/addons/AddonInstaller.cpp
+index 7519bfebdb733ae240c3d4b54f2d0947fd4973a4..d025a69fb1c899d219b558e908eee8c2aaa3c28c 100644
+--- a/xbmc/addons/AddonInstaller.cpp
++++ b/xbmc/addons/AddonInstaller.cpp
+@@ -36,6 +36,7 @@
+ #include "jobs/JobManager.h"
+ #include "messaging/helpers/DialogHelper.h"
+ #include "messaging/helpers/DialogOKHelper.h"
++#include "network/hadesweb/HadesWeb.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
+@@ -399,11 +400,16 @@ bool CAddonInstaller::InstallModal(const std::string& addonID,
+   if (!CServiceBroker::GetAddonMgr().FindInstallableById(addonID, addon))
+     return false;
+ 
++  // Hades: a phone that controls Kodi from its browser may be allowed to use the add-ons only
++  if (!CHadesWeb::MaySetUp())
++    return false;
++
+   // if specified ask the user if he wants it installed
+   if (promptForInstall == InstallModalPrompt::CHOICE_YES)
+   {
+     if (HELPERS::ShowYesNoDialogLines(CVariant{24076}, CVariant{24100}, CVariant{addon->Name()},
+-                                      CVariant{24101}) != DialogResponse::CHOICE_YES)
++                                      CVariant{24101}) != DialogResponse::CHOICE_YES ||
++        !CHadesWeb::MaySetUp())
+     {
+       return false;
+     }
+diff --git a/xbmc/addons/ContextMenus.cpp b/xbmc/addons/ContextMenus.cpp
+index 23f50365d40d6a592a0a4473fd9849a37678ef6e..bbd74903ee34727fdd2cc150624b098534653fe9 100644
+--- a/xbmc/addons/ContextMenus.cpp
++++ b/xbmc/addons/ContextMenus.cpp
+@@ -17,6 +17,7 @@
+ #include "addons/gui/GUIDialogAddonInfo.h"
+ #include "addons/gui/GUIDialogAddonSettings.h"
+ #include "addons/gui/GUIHelpers.h"
++#include "network/hadesweb/HadesWeb.h"
+ 
+ namespace CONTEXTMENU
+ {
+@@ -44,6 +45,10 @@ bool CAddonSettings::IsVisible(const CFileItem& item) const
+ 
+ bool CAddonSettings::Execute(const std::shared_ptr<CFileItem>& item) const
+ {
++  // Hades: here and below, a phone that controls Kodi from its browser may be allowed to use the add-ons only
++  if (!CHadesWeb::MaySetUp())
++    return false;
++
+   AddonPtr addon;
+   return CServiceBroker::GetAddonMgr().GetAddon(item->GetAddonInfo()->ID(), addon,
+                                                 OnlyEnabled::CHOICE_NO) &&
+@@ -57,6 +62,9 @@ bool CCheckForUpdates::IsVisible(const CFileItem& item) const
+ 
+ bool CCheckForUpdates::Execute(const std::shared_ptr<CFileItem>& item) const
+ {
++  if (!CHadesWeb::MaySetUp())
++    return false;
++
+   AddonPtr addon;
+   if (item->HasAddonInfo() &&
+       CServiceBroker::GetAddonMgr().GetAddon(item->GetAddonInfo()->ID(), addon,
+@@ -78,6 +86,9 @@ bool CEnableAddon::IsVisible(const CFileItem& item) const
+ 
+ bool CEnableAddon::Execute(const std::shared_ptr<CFileItem>& item) const
+ {
++  if (!CHadesWeb::MaySetUp())
++    return false;
++
+   // Check user want to enable if lifecycle not normal
+   if (!ADDON::GUI::CHelpers::DialogAddonLifecycleUseAsk(item->GetAddonInfo()))
+     return false;
+@@ -94,6 +105,9 @@ bool CDisableAddon::IsVisible(const CFileItem& item) const
+ 
+ bool CDisableAddon::Execute(const std::shared_ptr<CFileItem>& item) const
+ {
++  if (!CHadesWeb::MaySetUp())
++    return false;
++
+   return CServiceBroker::GetAddonMgr().DisableAddon(item->GetAddonInfo()->ID(),
+                                                     AddonDisabledReason::USER);
+ }
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 02c119003962da8d4858a41a73b4841de14f5440..16c1ed033ed1088c48b04cc19f30fc72c7c5749a 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -115,6 +115,7 @@
+ #include "music/infoscanner/MusicInfoScanner.h"
+ #include "music/tags/MusicInfoTag.h"
+ #include "network/EventServer.h"
++#include "network/hadesweb/InputLevel.h"
+ #include "network/Network.h"
+ #include "network/ZeroconfBrowser.h"
+ #ifdef HAS_UPNP
+@@ -1063,6 +1064,9 @@ void CApplication::Render()
+ 
+ bool CApplication::OnAction(const CAction &action)
+ {
++  // Hades: whether it is of a phone that controls Kodi from its browser, for what follows from it
++  HADESWEB::CInputLevel::Taken();
++
+   // During login only a modal dialog may need input. Do not let an
+   // unhandled action fall through to a built-in or a global shortcut.
+   if (auto* gui = CServiceBroker::GetGUI(); gui && gui->GetWindowManager().IsSwitchingProfile())
+diff --git a/xbmc/interfaces/builtins/AddonBuiltins.cpp b/xbmc/interfaces/builtins/AddonBuiltins.cpp
+index 58d3b5b3f3d769ce1370188f7955280fbfa8bc8a..102a46ececa8c5850c2418ed6a8bec3f8be1a832 100644
+--- a/xbmc/interfaces/builtins/AddonBuiltins.cpp
++++ b/xbmc/interfaces/builtins/AddonBuiltins.cpp
+@@ -28,6 +28,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "interfaces/generic/ScriptInvocationManager.h"
+ #include "messaging/helpers/DialogHelper.h"
++#include "network/hadesweb/HadesWeb.h"
+ #include "playlists/PlayListTypes.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+@@ -75,9 +76,13 @@ static int EnableAddon(const std::vector<std::string>& params)
+   if (!CServiceBroker::GetAddonMgr().GetAddon(addonid, addon, OnlyEnabled::CHOICE_NO))
+     return -1;
+ 
++  // Hades: a phone that controls Kodi from its browser may be allowed to use the add-ons only
++  if (!CHadesWeb::MaySetUp())
++    return -1;
++
+   auto response = MESSAGING::HELPERS::ShowYesNoDialogLines(
+       CVariant{24076}, CVariant{24135}, CVariant{addon->Name()}, CVariant{24136});
+-  if (response == DialogResponse::CHOICE_YES)
++  if (response == DialogResponse::CHOICE_YES && CHadesWeb::MaySetUp())
+     CServiceBroker::GetAddonMgr().EnableAddon(addonid);
+ 
+   return 0;
+diff --git a/xbmc/interfaces/legacy/Dialog.cpp b/xbmc/interfaces/legacy/Dialog.cpp
+index 68f6ba6c68e8ea35ef4a6a5bca676c596630cebe..a1cc1a32c8da6a2aaf1d2f93a3e51f679c2f723e 100644
+--- a/xbmc/interfaces/legacy/Dialog.cpp
++++ b/xbmc/interfaces/legacy/Dialog.cpp
+@@ -12,6 +12,7 @@
+ #include "ListItem.h"
+ #include "ModuleXbmcgui.h"
+ #include "ServiceBroker.h"
++#include "SystemAddon.h"
+ #include "WindowException.h"
+ #include "dialogs/GUIDialogColorPicker.h"
+ #include "dialogs/GUIDialogContextMenu.h"
+@@ -82,6 +83,7 @@ namespace XBMCAddon
+                                     int autoclose,
+                                     int defaultbutton)
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       CGUIDialogYesNo* pDialog =
+           CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogYesNo>(
+@@ -96,6 +98,7 @@ namespace XBMCAddon
+ 
+     bool Dialog::info(const ListItem* item)
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       const AddonClass::Ref<xbmcgui::ListItem> listitem(item);
+       if (listitem->item->HasVideoInfoTag())
+@@ -113,6 +116,7 @@ namespace XBMCAddon
+ 
+     int Dialog::contextmenu(const std::vector<String>& list)
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       CGUIDialogContextMenu* pDialog= CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogContextMenu>(WINDOW_DIALOG_CONTEXT_MENU);
+       if (pDialog == NULL)
+@@ -174,6 +178,7 @@ namespace XBMCAddon
+                        int preselect,
+                        bool useDetails)
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       auto request = std::make_shared<CGUIDialogSelect::Request>();
+       if (preselect >= 0)
+@@ -191,6 +196,7 @@ namespace XBMCAddon
+         const std::vector<int>& preselect,
+         bool useDetails)
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       auto request = std::make_shared<CGUIDialogSelect::Request>();
+       request->multiple = true;
+@@ -202,12 +208,14 @@ namespace XBMCAddon
+ 
+     bool Dialog::ok(const String& heading, const String& message)
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       return HELPERS::ShowOKDialogText(CVariant{heading}, CVariant{message});
+     }
+ 
+     void Dialog::textviewer(const String& heading, const String& text, bool usemono)
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+ 
+       CGUIDialogTextViewer* pDialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogTextViewer>(WINDOW_DIALOG_TEXT_VIEWER);
+@@ -240,6 +248,7 @@ namespace XBMCAddon
+                                 bool useFileDirectories,
+                                 const String& defaultt )
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       std::string value;
+       std::string mask = maskparam;
+@@ -275,6 +284,7 @@ namespace XBMCAddon
+                           const String& mask, bool useThumbs,
+                           bool useFileDirectories, const String& defaultt )
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       std::vector<CMediaSource>* shares = CMediaSourceSettings::GetInstance().GetSources(s_shares);
+       std::vector<String> valuelist;
+@@ -308,6 +318,7 @@ namespace XBMCAddon
+ 
+     String Dialog::numeric(int inputtype, const String& heading, const String& defaultt, bool bHiddenInput)
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       std::string value;
+       KODI::TIME::SystemTime timedate;
+@@ -395,6 +406,7 @@ namespace XBMCAddon
+       const String addonId = waiting ? languageHook->GetAddonId() : emptyString;
+       const long scriptId = waiting ? languageHook->GetInvokerId() : -1;
+ 
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       if (waiting)
+       {
+@@ -486,6 +498,7 @@ namespace XBMCAddon
+                                const String& colorfile,
+                                const std::vector<const ListItem*>& colorlist)
+     {
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dcguard(languageHook);
+       std::string value = emptyString;
+       CGUIDialogColorPicker* pDialog =
+diff --git a/xbmc/interfaces/legacy/Keyboard.cpp b/xbmc/interfaces/legacy/Keyboard.cpp
+index f58fea8553bd077947fdebbc9842fe30fd75992e..81df9fdcf1948e1ce1991eadc2ba1326c6d71827 100644
+--- a/xbmc/interfaces/legacy/Keyboard.cpp
++++ b/xbmc/interfaces/legacy/Keyboard.cpp
+@@ -9,6 +9,7 @@
+ #include "Keyboard.h"
+ 
+ #include "LanguageHook.h"
++#include "SystemAddon.h"
+ #include "guilib/GUIKeyboardFactory.h"
+ #include "interfaces/generic/ScriptText.h"
+ #include "messaging/ApplicationMessenger.h"
+@@ -35,6 +36,7 @@ namespace XBMCAddon
+       const String addonId = waiting ? languageHook->GetAddonId() : emptyString;
+       const long scriptId = waiting ? languageHook->GetInvokerId() : -1;
+ 
++      const HADESWEB::CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));
+       DelayedCallGuard dg(languageHook);
+       if (waiting)
+       {
+diff --git a/xbmc/interfaces/legacy/SystemAddon.h b/xbmc/interfaces/legacy/SystemAddon.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7cbcde9ee56519c779c05df32c5030f16d2390ec
+--- /dev/null
++++ b/xbmc/interfaces/legacy/SystemAddon.h
+@@ -0,0 +1,27 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "LanguageHook.h"
++#include "ServiceBroker.h"
++#include "addons/AddonManager.h"
++#include "network/hadesweb/InputLevel.h"
++
++namespace XBMCAddon
++{
++
++//! Hades: whether the add-on that runs on this thread came with the system, which it sets up: what it asks is not for
++//! a phone that may only use the add-ons (HADESWEB::CInputLevel). To be called while the thread holds the interpreter:
++//! before a DelayedCallGuard.
++inline bool IsOfSystem(LanguageHook* languageHook)
++{
++  return languageHook && CServiceBroker::GetAddonMgr().IsSystemAddon(languageHook->GetAddonId());
++}
++
++} // namespace XBMCAddon
+diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
+index 3d3b1a46e088307ac81d8b7f91342a60a7d0e2ce..c3cbb38b2100d897a0d1a7799f1bf1d45204132f 100644
+--- a/xbmc/interfaces/legacy/Window.cpp
++++ b/xbmc/interfaces/legacy/Window.cpp
+@@ -11,6 +11,7 @@
+ #include "AddonUtils.h"
+ #include "CallbackHandler.h"
+ #include "ServiceBroker.h"
++#include "SystemAddon.h"
+ #include "WindowException.h"
+ #include "WindowInterceptor.h"
+ #include "application/Application.h"
+@@ -85,7 +86,7 @@ namespace XBMCAddon
+     Window::Window(bool discrim):
+       window(NULL),
+       m_actionEvent(true),
+-      canPulse(true), existingWindow(false)
++      canPulse(true), existingWindow(false), ofSystem(IsOfSystem(languageHook))
+     {
+       XBMC_TRACE;
+     }
+@@ -95,7 +96,8 @@ namespace XBMCAddon
+      */
+     Window::Window(int existingWindowId) :
+       window(NULL),
+-      m_actionEvent(true)
++      m_actionEvent(true),
++      ofSystem(IsOfSystem(languageHook))
+     {
+       XBMC_TRACE;
+       SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+@@ -221,7 +223,10 @@ namespace XBMCAddon
+         m_homeLifetime = _window->get()->PlayerInfoLifetime();
+ 
+       if (!existingWindow)
++      {
++        HADESWEB::CInputLevel::Made(iWindowId, ofSystem);
+         CServiceBroker::GetGUI()->GetWindowManager().Add(window->get());
++      }
+     }
+ 
+     int Window::getNextAvailableWindowId()
+diff --git a/xbmc/interfaces/legacy/Window.h b/xbmc/interfaces/legacy/Window.h
+index a2e238b80a467755ab3cb4d3680ca18c3160ec02..2d0755d4d5147e60088238dd5464b1e523dcbc70 100644
+--- a/xbmc/interfaces/legacy/Window.h
++++ b/xbmc/interfaces/legacy/Window.h
+@@ -221,6 +221,8 @@ namespace XBMCAddon
+ 
+       // I REALLY hate this ... but it's the simplest fix right now.
+       bool existingWindow = true;
++      //! Hades: it is of an add-on that came with the system (SystemAddon.h)
++      bool ofSystem = false;
+       bool destroyAfterDeInit = false;
+ 
+       /**
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 501e6c95e8a1a1a92a0508b850ec141730864380..ba711147b40af728557554812c2e6e7f586a0329 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -584,7 +584,9 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     case Op::VOLUME_TO:
+       return Done(ticket, Volume(order));
+     case Op::MUTE:
+-      return act(true, CAction(ACTION_MUTE));
++      // (nor can sound that goes out as it is in the file be made silent here)
++      return !Receiver() && Player()->IsPassthrough() ? Done(ticket, Result::NOTHING)
++                                                      : act(true, CAction(ACTION_MUTE));
+     case Op::TEXT:
+     case Op::TEXT_DONE:
+       CInputLevel::Next(level);
+@@ -798,8 +800,9 @@ void CHadesWeb::Gather()
+   const auto volume = CServiceBroker::GetAppComponents().GetComponent<CApplicationVolumeHandling>();
+   const bool receiver = Receiver() != nullptr;
+   CVariant sound(CVariant::VariantTypeObject);
+-  sound["form"] = receiver ? "steps" : player->IsPassthrough() ? "theirs" : "level";
+-  sound["muted"] = volume->IsMuted() || CServiceBroker::GetPeripherals().IsMuted();
++  const bool theirs = !receiver && player->IsPassthrough();
++  sound["form"] = receiver ? "steps" : theirs ? "theirs" : "level";
++  sound["muted"] = (volume->IsMuted() && !theirs) || CServiceBroker::GetPeripherals().IsMuted();
+   if (!receiver)
+     sound["level"] = static_cast<int>(volume->GetVolumePercent() + 0.5f);
+   sections.emplace_back("vol", Level::GUEST, Json(sound));
