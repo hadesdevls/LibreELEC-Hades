@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:53:21 +0000
+Subject: [PATCH] [PAPlayer] Hold both songs of a handoff through a pause
+
+A pause that met the change from one song to the next went wrong in
+several ways. A song that had crossfaded out was paused, so it never
+drained and the player did not end with the playlist. The fade of the
+pause could feed the last samples and start the next song, which was then
+heard during the pause or lost its beginning. A song that the engine still
+held was asked to fade, and the pause blocked for up to a second. Resuming
+could play the next song over the end of the last one, and a song that
+finished opening during the pause started by itself.
+
+Let a song that has faded out drain. Leave the end of a song, and with it
+the start of the next, to playback after the pause. Fade the next song
+only if the engine is about to start it, and pause it again if the engine
+starts it later.
+
+Fixes: 8535a99c0010 ("[PAPlayer] Leave the next song queued across a pause")
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 57 ++++++++++++++++++++++++++------
+ xbmc/cores/paplayer/PAPlayer.h   |  1 +
+ 2 files changed, 47 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index d40cfb082e14be2050928dbedfa6ff7e502e3157..bef3feb40977e36e4282114fe435ecca0c0046a6 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -70,6 +70,10 @@ void PAPlayer::SoftStart(bool wait/* = false */)
+     // gapless handoff or the scheduled crossfade.
+     if (!si->m_started || si->m_fadeOutTriggered)
+       continue;
++    // The engine resumes it when the song before it has drained. Resumed here,
++    // it would be heard over what is left of that one.
++    if (si->m_isSlaved && !si->m_slavedTo->m_stream->IsDrained())
++      continue;
+     if (si->m_pausedSeek >= 0)
+     {
+       if (si->m_seekFrame >= 0)
+@@ -110,6 +114,13 @@ void PAPlayer::SoftStart(bool wait/* = false */)
+   }
+ }
+ 
++// The engine resumes a slaved stream when the one before it has drained,
++// whether or not playback was paused meanwhile.
++bool PAPlayer::StartsAfterDrain(const StreamInfo* si) const
++{
++  return si->m_isSlaved && std::ranges::find(m_finishing, si->m_slavedTo) != m_finishing.end();
++}
++
+ void PAPlayer::SoftStop(bool wait/* = false */, bool close/* = true */)
+ {
+   /* fade all the streams out fast for a nice soft stop */
+@@ -117,8 +128,9 @@ void PAPlayer::SoftStop(bool wait/* = false */, bool close/* = true */)
+   for(StreamList::iterator itt = m_streams.begin(); itt != m_streams.end(); ++itt)
+   {
+     StreamInfo* si = *itt;
+-    // An unstarted stream is paused. Its fade could never finish.
+-    if (si->m_started && si->m_stream)
++    // An unstarted stream is paused. Its fade could never finish. Nor could that of a song
++    // whose predecessor is still in the list, and stays there until the pause ends.
++    if (si->m_started && si->m_stream && (close || !si->m_isSlaved || StartsAfterDrain(si)))
+     {
+       if (close || si->m_fadeOutTriggered)
+         si->m_stream->FadeVolume(1.0f, 0.0f, FAST_XFADE_TIME);
+@@ -152,7 +164,10 @@ void PAPlayer::SoftStop(bool wait/* = false */, bool close/* = true */)
+       for(StreamList::iterator itt = m_streams.begin(); itt != m_streams.end(); ++itt)
+       {
+         StreamInfo* si = *itt;
+-        if (si->m_started && si->m_stream && si->m_stream->IsFading())
++        // The player thread is about to start this song, and fades it out (ProcessStream()).
++        const bool starting =
++            !close && si == m_currentStream && !si->m_started && StartsAfterDrain(si);
++        if (starting || (si->m_started && si->m_stream && si->m_stream->IsFading()))
+         {
+           lock.unlock();
+           wait = true;
+@@ -169,7 +184,9 @@ void PAPlayer::SoftStop(bool wait/* = false */, bool close/* = true */)
+       for(StreamList::iterator itt = m_streams.begin(); itt != m_streams.end(); ++itt)
+       {
+         StreamInfo* si = *itt;
+-        if (si->m_started && si->m_stream)
++        // A song that has faded out into the next one is silent now and drains. Paused, it would
++        // never do so: the player waits for it to end, and the engine for it to go.
++        if (si->m_stream && !si->m_fadeOutTriggered)
+           si->m_stream->Pause();
+       }
+     }
+@@ -778,6 +795,9 @@ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+         {
+           remaining->m_isSlaved = false;
+           remaining->m_slavedTo = nullptr;
++          // The engine has resumed it. SoftStop() still has to wait for its fade before that.
++          if (m_playbackSpeed == 0 && !m_fadingToPause)
++            remaining->m_stream->Pause();
+         }
+       }
+ 
+@@ -823,8 +843,12 @@ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+       if (si->m_audioStream != m_preferredAudioStream)
+         QueueAudioStreamRequest(m_preferredAudioStream);
+     }
++    // A pause keeps the song that it finds playing, also one that has just given way to the next.
++    // Only one that has faded out into the next leaves during it.
++    const bool finished = si->m_playNextTriggered && si->m_stream && !si->m_stream->IsFading() &&
++                          (m_playbackSpeed != 0 || si->m_fadeOutTriggered);
+     /* if the stream is finishing */
+-    if ((si->m_playNextTriggered && si->m_stream && !si->m_stream->IsFading()) || !ProcessStream(si, freeBufferTime))
++    if (finished || !ProcessStream(si, freeBufferTime))
+     {
+       if (!si->m_prepareTriggered)
+       {
+@@ -889,9 +913,10 @@ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+       m_callback.OnQueueNextItem();
+     }
+ 
+-    // it is time to start playing the next stream?
+-    if (si->m_playNextAtFrame > 0 && !si->m_playNextTriggered && !si->m_nextFileItem &&
+-        si->m_framesSent >= si->m_playNextAtFrame && (m_upcomingCrossfadeMS || si->m_pcmFramesLeft <= 0))
++    // it is time to start playing the next stream? (not while a pause fades this one out)
++    if (m_playbackSpeed != 0 && si->m_playNextAtFrame > 0 && !si->m_playNextTriggered &&
++        !si->m_nextFileItem && si->m_framesSent >= si->m_playNextAtFrame &&
++        (m_upcomingCrossfadeMS || si->m_pcmFramesLeft <= 0))
+     {
+       if (!si->m_prepareTriggered)
+       {
+@@ -919,8 +944,13 @@ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+ 
+ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+ {
++  const bool fadingToPause = m_fadingToPause;
++
+   /* if playback needs to start on this stream, do it */
+-  if (si == m_currentStream && !si->m_started)
++  // During a pause it waits for the resume. The engine starts a slaved one regardless, once the
++  // song before it has drained: that one is faded out as the others.
++  if (si == m_currentStream && !si->m_started &&
++      (m_playbackSpeed != 0 || (fadingToPause && StartsAfterDrain(si))))
+   {
+     si->m_started = true;
+     si->m_stream->RegisterAudioCallback(m_audioCallback);
+@@ -928,7 +958,10 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+       si->m_stream->Resume();
+     if (si->m_outputAccepted)
+       CServiceBroker::GetDataCacheCore().SetPlayerAudioStarted(si->m_outputTicket, true);
+-    si->m_stream->FadeVolume(0.0f, 1.0f, m_upcomingCrossfadeMS);
++    if (m_playbackSpeed == 0)
++      si->m_stream->FadeOutForPause(FAST_XFADE_TIME);
++    else
++      si->m_stream->FadeVolume(0.0f, 1.0f, m_upcomingCrossfadeMS);
+     if (m_signalStarted)
+       m_callback.OnPlayBackStartedOf(m_openId, *si->m_fileItem);
+     m_signalStarted = true;
+@@ -949,7 +982,6 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+   // as at normal speed, without the moves of fast forward and rewind (at speed 0 they would go back
+   // a second every half second, and resume playback at the start of the track); a seek asked for
+   // meanwhile waits until the pause is done
+-  const bool fadingToPause = m_fadingToPause;
+   if (!m_playbackSpeed && !fadingToPause)
+     return true;
+ 
+@@ -1078,6 +1110,9 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+     }
+     else
+     {
++      // Its end belongs to playback after the pause, and starts the next song.
++      if (m_playbackSpeed == 0)
++        return true;
+       CLog::Log(LOGINFO, "PAPlayer::ProcessStream - Stream Finished");
+       return false;
+     }
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index e7a67a3b024a1bb12d91e0ed176b2cbafdbd7763..b31e272831c6508aa63ebdbf77353b8c7b224eb0 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -165,6 +165,7 @@ private:
+   bool QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCue = false);
+   void SoftStart(bool wait = false);
+   void SoftStop(bool wait = false, bool close = true);
++  bool StartsAfterDrain(const StreamInfo* si) const;
+   void CloseAllStreams(bool fade = true);
+   void ProcessStreams(double &freeBufferTime);
+   bool PrepareStream(StreamInfo *si);
