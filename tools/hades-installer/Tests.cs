@@ -398,9 +398,11 @@ namespace Hades.Installer
             {
                 // (the mutation tests of Secure Boot run only its part: HADES_SELFTEST_ONLY=secureboot; those of the disks and of
                 // the image that is held, and those of what vouches for an image: disks, channel; those of what is written: same; those of the window: look; those of the tools, and those of what is left ready
-                // and of the copy of the settings: tools, setup; those of moving to another disk and of the space for films: move; those of the code for one phone: key)
+                // and of the copy of the settings: tools, setup; those of moving to another disk and of the space for films: move; those of the code for one phone: key;
+                // and what is written of the image that was given: image)
                 string only = Environment.GetEnvironmentVariable("HADES_SELFTEST_ONLY");
-                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same" || only == "look" || only == "tools" || only == "setup" || only == "move" || only == "key")
+                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same" || only == "look" || only == "tools" || only == "setup" || only == "move" || only == "key" ||
+                    (only == "image" && realImage != null))
                 {
                     if (only == "secureboot") SecureBootParts(directory, realImage);
                     if (only == "same") SameAsBefore(directory);
@@ -420,6 +422,7 @@ namespace Hades.Installer
                         MovePages();
                     }
                     if (only == "key") PhoneKeys(directory);
+                    if (only == "image") Real(directory, realImage);
                     if (only == "disks")
                     {
                         Classification(null);
@@ -1266,7 +1269,7 @@ namespace Hades.Installer
             Check("real image, update: the folder hades-diag of the old system partition is kept, every file of it (48 files in " +
                   "8 folders), and read back from what was written it is the same",
                   keep.State == DiagKeep.Outcome.Kept && keep.Files == 48 && keep.Folders == 8 && keep.Verified && verified);
-            Check("... and so are the files of what a person chose of the other systems", keep.Chosen.Files.Count == 5 && !keep.Chosen.Lost &&
+            Check("... and so are the files of what a person chose of the other systems", keep.Chosen.Files.Count == ChosenItems().Length && !keep.Chosen.Lost &&
                   HasChosen(File.ReadAllBytes(with), ChosenItems()));
             // what is written with the folder is what is written without it, but where its patches are
             long differ = 0, inside = 0;
