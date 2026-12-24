@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 6 Oct 2026 20:44:55 +0100
+Subject: [PATCH] [Video][Bluray] Choose an asset's type before locking the
+ database.
+
+ChoosePlaylist() asked for the version type inside its transaction.
+Adding a new type there writes through another database connection,
+which waited for the transaction's lock forever, so Kodi froze. Ask
+for the type before the transaction starts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a271c4acbaff6bd51948b99b5c45fbfdec89eda0)
+
+Hades: the same change in the dialog of versions, where this tree has the
+function.
+---
+ .../dialogs/GUIDialogVideoManagerVersions.cpp | 21 +++++++++++--------
+ 1 file changed, 12 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp b/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp
+index 50bf5560c45c2a8c522bd428c720a808c5f00425..4ed14353fc062b37376e2c6e5e325c920187bfbc 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp
+@@ -514,6 +514,18 @@ bool CGUIDialogVideoManagerVersions::ChoosePlaylist(const std::shared_ptr<CFileI
+   const CFileItem original{*item};
+   *item = chosen;
+ 
++  // Chosen before the transaction below, whose lock would stop a new version type being added
++  int idVideoVersion{-1};
++  if (replaceExistingFile == ReplaceExistingFile::NO)
++  {
++    idVideoVersion = ChooseVideoAsset(item, VideoAssetType::VERSION, "");
++    if (idVideoVersion < 0)
++    {
++      *item = original;
++      return false;
++    }
++  }
++
+   // Add playlist file as bluray://
+   bool videoDbSuccess{false};
+   try
+@@ -545,15 +557,6 @@ bool CGUIDialogVideoManagerVersions::ChoosePlaylist(const std::shared_ptr<CFileI
+     }
+     else
+     {
+-      // Choose a video version for the video
+-      const int idVideoVersion{ChooseVideoAsset(item, VideoAssetType::VERSION, "")};
+-      if (idVideoVersion < 0)
+-      {
+-        m_database.RollbackTransaction();
+-        *item = original;
+-        return false;
+-      }
+-
+       idFile = m_database.AddFile(item->GetDynPath(), "", item->GetVideoInfoTag()->m_dateAdded);
+       if (idFile > 0)
+       {
