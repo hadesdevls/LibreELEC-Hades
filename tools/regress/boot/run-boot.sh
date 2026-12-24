@@ -846,9 +846,9 @@ stage_servicessettings() {
   # Both Bluetooth workers can receive a stop request before entering run.
   L=$RG_W/logs/bluetooth-workers.log
   rg_log "$L" timeout 30 python3 -IB "$HERE/bluetooth_workers_test.py" "$S/src/resources/lib/modules/bluetooth.py"
-  v=$(rg_pass "$L" '^Ran 15 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
-  if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] || [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 15 ] ||
-     [ "$(grep '^test_.* (.*) \.\.\. ok$' "$L" | cut -d' ' -f1 | sort -u | wc -l)" != 15 ]; then
+  v=$(rg_pass "$L" '^Ran 18 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
+  if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] || [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 18 ] ||
+     [ "$(grep '^test_.* (.*) \.\.\. ok$' "$L" | cut -d' ' -f1 | sort -u | wc -l)" != 18 ]; then
     v="FAILED incomplete Bluetooth worker checks"
   fi
   rg_item bluetooth-workers "$(rg_say "$v")" "$(rg_rest "$v")"

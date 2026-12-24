@@ -171,6 +171,68 @@ class Workers(unittest.TestCase):
         self.listener.on_properties_changed('device', {'Paired': 1}, [], '/keyboard')
         self.window.close.assert_called_once_with()
 
+    def test_scan_refreshes_the_list(self):
+        # Every turn of the scan waits a second. Move the clock there instead.
+        cls = settings['discoveryThread']
+        now, refreshed = [0], []
+        self.bt.discover_devices.side_effect = lambda: refreshed.append((now[0], len(self.order)))
+        worker = cls(self.bt, self.win, 'first', None)
+
+        def wait(seconds):
+            now[0] += seconds
+            return now[0] > 11
+
+        worker._stop_event.wait = wait
+        clock = Mock()
+        clock.monotonic.side_effect = lambda: now[0]
+        with patch.dict(cls.__init__.__globals__, time=clock):
+            worker.run()
+        self.assertEqual(refreshed, [(0, 1), (5, 1), (10, 1)])
+        self.assertEqual(self.order, [('start', 'first'), ('stop', 'first')])
+
+    def test_adapter_removed_and_added(self):
+        self.bt.init_adapter = Mock()
+        self.bt.menu_connections()
+        self.assertTrue(self.started.wait(3))
+        worker = self.bt.discovery_thread
+        with patch.object(self.bt, 'discover_devices') as refresh:
+            self.listener.on_interfaces_removed('/device', ['device'])
+            refresh.assert_not_called()  # the scan does it
+            self.listener.on_interfaces_removed('first', ['adapter'])
+            self.assertIsNone(self.bt.dbusBluezAdapter)
+            refresh.assert_called_once_with()
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+            self.listener.on_interfaces_removed('/device', ['device'])
+            self.assertEqual(refresh.call_count, 2)
+            self.bt.visible = False
+            self.listener.on_interfaces_removed('/device', ['device'])
+            self.assertEqual(refresh.call_count, 2)
+        self.bt.init_adapter.assert_not_called()
+        self.listener.on_interfaces_added('/second', {'adapter': {}})
+        self.assertEqual(self.bt.dbusBluezAdapter, '/second')
+        self.bt.init_adapter.assert_called_once_with()
+
+    def test_change_of_a_device_on_the_list(self):
+        row = Mock()
+        self.bt.listItems = {'/speaker': row}
+
+        def written(changed):
+            row.setProperty.reset_mock()
+            self.listener.on_properties_changed('device', changed, [], '/speaker')
+            return [call.args for call in row.setProperty.call_args_list]
+
+        self.assertEqual(written({'Connected': 1, 'Name': 'Speaker'}), [('Connected', '1')])
+        for signal, strength in ((-120, 0), (-100, 0), (-65, 29), (-30, 100), (-10, 100)):
+            self.assertEqual(written({'RSSI': signal}), [('Strength', str(strength))])
+        self.bt.discover_devices.assert_not_called()
+        self.listener.on_properties_changed('device', {'Connected': 1}, [], '/new')
+        self.bt.discover_devices.assert_called_once_with()
+        self.bt.visible = False
+        self.assertEqual(written({'Connected': 0}), [])
+        self.listener.on_properties_changed('device', {'Connected': 1}, [], '/new')
+        self.bt.discover_devices.assert_called_once_with()
+
     def test_stop_service(self):
         self.bt.menu_connections()
         self.assertTrue(self.started.wait(3))
