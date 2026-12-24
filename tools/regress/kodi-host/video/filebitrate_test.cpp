@@ -138,9 +138,8 @@ int main()
         "GLES: published in Mb/s with one decimal, as the bitrate now, only where known");
   const std::string xml = Read("addons/skin.estuary/xml/DialogPlayerProcessInfo.xml");
   check(Count(xml, "<param name=\"value\" value=\"$INFO[Window(Home).Property(hades.video.bitrate),, Mb/s]"
-                   "$INFO[Window(Home).Property(hades.video.avgbitrate),$COMMA $ADDON[skin.estuary 55533] , "
-                   "Mb/s]\"/>") == 1,
-        "Estuary: the average after the bitrate now, in its row, only where known");
+                   "$INFO[Window(Home).Property(hades.video.avgbitrate),$COMMA $ADDON[skin.estuary 55533] ]\"/>") == 1,
+        "Estuary: the average after the bitrate now, in its row and in its unit, only where known");
   check(Count(xml, "$ADDON[skin.estuary 55533]") == 1, "Estuary: no row of its own");
   for (const char* lang : {"en_gb", "es_es", "es_ar", "es_mx"})
   {
