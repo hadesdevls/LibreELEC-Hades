@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 24 Oct 2026 20:57:05 +0100
+Subject: [PATCH] [Video][Stacks] Show the resume part of a stack from its
+ stack times
+
+The resume label used the part number of the item's in-memory resume
+point. For a disc stack that is the 0-based part index set when the
+bookmark is created, so "Part 2" was shown for part 3, and after a
+reload the part was missing as it isn't stored.
+
+For a stack, take the offset and part from the stack times as the
+play/resume choice does (GetStackResumeOffsetAndPartNumber()). That
+also covers next part bookmarks, so their special case is removed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 521f0fcb4cde8c2357bfe970780f0e92d9ab7967)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/video/VideoUtils.cpp          | 14 +++++++-------
+ xbmc/video/test/TestVideoUtils.cpp | 30 ++++++++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/video/VideoUtils.cpp b/xbmc/video/VideoUtils.cpp
+index 36e44d8500b825754ef59a0e727f627ce0a985e4..fcf62d29abee852aa3ac63a24292f5f7ad861106 100644
+--- a/xbmc/video/VideoUtils.cpp
++++ b/xbmc/video/VideoUtils.cpp
+@@ -415,14 +415,14 @@ ResumeInformation GetItemResumeInformation(const CFileItem& item)
+   if (item.GetCurrentResumeTimeAndPartNumber(startOffset, partNumber) && startOffset > 0)
+   {
+     ResumeInformation resumeInfo;
+-    // A next part bookmark (disc stacks) resumes within that part, or from its start
+-    const CBookmark resumePoint{item.HasVideoInfoTag() ? item.GetVideoInfoTag()->GetResumePoint()
+-                                                       : CBookmark{}};
+-    if (const std::optional<int> nextPart{GetNextPartFromBookmark(resumePoint)}; nextPart)
++    // Take a stack's part from its stack times (or next part bookmark) as the resume choice does
++    if (const auto stackResume{item.IsStack() ? GetStackResumeOffsetAndPartNumber(item)
++                                              : std::nullopt};
++        stackResume)
+     {
+-      if (GetNextPartPlayerStateFromBookmark(resumePoint))
+-        resumeInfo.startOffset = CUtil::ConvertSecsToMilliSecs(resumePoint.timeInSeconds);
+-      resumeInfo.partNumber = *nextPart + 1;
++      const auto& [offset, part] = *stackResume;
++      resumeInfo.startOffset = offset;
++      resumeInfo.partNumber = static_cast<int>(part);
+     }
+     else
+     {
+diff --git a/xbmc/video/test/TestVideoUtils.cpp b/xbmc/video/test/TestVideoUtils.cpp
+index 70e8506897e8e356890b34bf98f49c4bfb18227f..f36be7623bce531e552fff6894e28ecdc6cbfaca 100644
+--- a/xbmc/video/test/TestVideoUtils.cpp
++++ b/xbmc/video/test/TestVideoUtils.cpp
+@@ -847,3 +847,33 @@ TEST(TestVideoUtils, StackPartResumeOffsetOfNextPartBookmark)
+   EXPECT_EQ(VIDEO::UTILS::GetStackPartResumeOffset(item, 3), 0);
+   EXPECT_EQ(VIDEO::UTILS::GetStackPartResumeOffset(item, 1), 0);
+ }
++
++TEST(TestVideoUtils, ItemResumeInformationOfNextPartBookmark)
++{
++  CFileItem item(
++      R"(stack://D:\Movie\Movie cd1.iso , D:\Movie\Movie cd2.iso , D:\Movie\Movie cd3.iso)", false);
++
++  // Resume point within part 3 (0-based part 2), time relative to that part
++  CBookmark bookmark;
++  bookmark.timeInSeconds = 1234.5;
++  bookmark.totalTimeInSeconds = 4106.0;
++  bookmark.playerState = VIDEO::UTILS::MakeNextPartPlayerState(
++      2, R"(<navstate version="2"><title>1</title><pgn>9</pgn></navstate>)");
++  item.GetVideoInfoTag()->SetResumePoint(bookmark);
++
++  VIDEO::UTILS::ResumeInformation info{VIDEO::UTILS::GetItemResumeInformation(item)};
++  EXPECT_TRUE(info.isResumable);
++  EXPECT_EQ(info.startOffset, 1234500);
++  EXPECT_EQ(info.partNumber, 3);
++
++  // Without a player state the part is offered from its start
++  bookmark.timeInSeconds = 2.0;
++  bookmark.totalTimeInSeconds = 3.0;
++  bookmark.playerState = VIDEO::UTILS::MakeNextPartPlayerState(2, "");
++  item.GetVideoInfoTag()->SetResumePoint(bookmark);
++
++  info = VIDEO::UTILS::GetItemResumeInformation(item);
++  EXPECT_TRUE(info.isResumable);
++  EXPECT_EQ(info.startOffset, 0);
++  EXPECT_EQ(info.partNumber, 3);
++}
