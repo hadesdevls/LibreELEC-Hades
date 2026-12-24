@@ -5,6 +5,7 @@
 # takes out of ActiveAESink.cpp of a Kodi tree, as they are written there, what aesink_test.cpp runs: the
 # helpers of its unnamed namespace (IsUsableFor() ... NamesDisplayOutput()), the readers of the list of outputs and
 # EnumerateSinkList(), and SinkInfo() where the tree has it (config.h says which).
+# The rate of a packed stream, which those ask for, comes from AEBitstreamPacker.cpp.
 # Usage: aesink_gen.py <tree> <out dir>
 import pathlib
 import sys
@@ -49,6 +50,8 @@ heads = [
 snapshot = "std::shared_ptr<const CActiveAESink::SinkInfoList> CActiveAESink::SinkInfo() const" in c
 if snapshot:
     heads.insert(0, "std::shared_ptr<const CActiveAESink::SinkInfoList> CActiveAESink::SinkInfo() const")
+packer = (tree / "xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp").read_text()
+pieces.append(function(packer, "unsigned int CAEBitstreamPacker::GetOutputRate(const CAEStreamInfo& info)"))
 pieces += [function(c, h) for h in heads]
 (out / "pieces.inc").write_text("\n\n".join(pieces) + "\n")
 (out / "config.h").write_text("#define HAVE_SNAPSHOT %d\n" % snapshot)

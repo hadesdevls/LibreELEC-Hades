@@ -71,10 +71,15 @@ blt = read('xbmc/interfaces/builtins/SystemBuiltins.cpp')
 for name, post, word in (('Hibernate', 'TMSG_HIBERNATE', 'hibernate'), ('Powerdown', 'TMSG_POWERDOWN', 'power off'),
                          ('Quit', 'TMSG_QUIT', 'quit'), ('Reboot', 'TMSG_RESTART', 'reboot'),
                          ('RestartApp', 'TMSG_RESTARTAPP', 'restart'), ('Shutdown', 'TMSG_SHUTDOWN', 'shutdown'),
-                         ('Suspend', 'TMSG_SUSPEND', 'suspend'), ('RebootToWindows', 'TMSG_RESTART', 'Windows'),
-                         ('RebootToOtherSystem', 'TMSG_RESTART', 'another system')):
+                         ('Suspend', 'TMSG_SUSPEND', 'suspend'), ('RebootToWindows', 'TMSG_RESTART', 'Windows')):
     need(logs_before(body(blt, f'static int {name}('), post, [word, f'builtin {name}()']),
          f'the builtin {name}() does not say itself before it posts {post}')
+into = body(blt, 'static void RestartInto(')
+need(logs_before(into, 'TMSG_RESTART', ['another system', 'builtin {}()']) and re.search(r'builtin \{\}\(\)", builtin\);', into),
+     'a restart into another system does not say, before it is posted, the builtin that asked for it')
+for name in ('RebootToOtherSystem', 'AskWhichSystem'):
+    need(re.search(rf'RestartInto\([^;]*, "{name}"\);', body(blt, f'static int {name}(')),
+         f'the builtin {name}() does not give its own name to the restart')
 ops = read('xbmc/interfaces/json-rpc/SystemOperations.cpp')
 for name, post in (('Shutdown', 'TMSG_POWERDOWN'), ('Suspend', 'TMSG_SUSPEND'), ('Hibernate', 'TMSG_HIBERNATE'),
                    ('Reboot', 'TMSG_RESTART')):

@@ -220,6 +220,11 @@ using namespace AE;
 using namespace ActiveAE;
 using namespace std::chrono_literals;
 
+struct CAEBitstreamPacker
+{
+  static unsigned int GetOutputRate(const CAEStreamInfo& info);
+};
+
 #include "pieces.inc"
 
 namespace
