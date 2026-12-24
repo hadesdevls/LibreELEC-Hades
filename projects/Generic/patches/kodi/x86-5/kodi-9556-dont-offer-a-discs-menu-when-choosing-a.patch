@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 16 Oct 2026 00:11:33 +0100
+Subject: [PATCH] [Video][Bluray] Don't offer a disc's menu when choosing a
+ playlist to store.
+
+The playlist menu that ChoosePlaylist() shows also offered the disc's
+own menu, which was then stored against the version as if it were a
+playlist. The context menu's "Choose playlist" stored it the same way,
+whether it then played the choice or not. The menu is for playback
+only, so it is left out of the list when a playlist is chosen to be
+stored.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 1555909c3317f8194d22d33873dba350cd04aa05)
+---
+ xbmc/filesystem/DiscDirectoryHelper.cpp | 12 +++++++++++-
+ xbmc/filesystem/DiscDirectoryHelper.h   |  4 +++-
+ xbmc/video/guilib/VideoGUIUtils.cpp     |  3 ++-
+ xbmc/video/guilib/VideoGUIUtils.h       |  2 +-
+ 4 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.cpp b/xbmc/filesystem/DiscDirectoryHelper.cpp
+index 2cfa2b66e2d1128f709068324351e8eb8a4cb9b3..f6007f43be47b5bd4c425f7943903789b2d308b6 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/DiscDirectoryHelper.cpp
+@@ -4188,7 +4188,8 @@ void ApplyPlaylistDetails(CFileItem& item,
+ 
+ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
+                                                       CFileItemList& items,
+-                                                      MenuDecision playback)
++                                                      MenuDecision playback,
++                                                      bool forPlayback)
+ {
+   const bool silent{playback == MenuDecision::SILENT};
+   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+@@ -4358,6 +4359,15 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
+             item.GetVideoContentType() == VideoDbContentType::TVSHOWS)
+           sourceItems.Sort(SortBy::TIME, SortOrder::DESCENDING);
+ 
++        if (!forPlayback)
++        {
++          for (int i = sourceItems.Size() - 1; i >= 0; --i)
++          {
++            if (URIUtils::IsBlurayMenuPath(sourceItems[i]->GetDynPath()))
++              sourceItems.Remove(i);
++          }
++        }
++
+         LabelUsedPlaylists(sourceItems, usedPlaylists);
+ 
+         if (!CGUIDialogSimpleMenu::ShowPlaylistSelection(item, selectedItem, sourceItems,
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.h b/xbmc/filesystem/DiscDirectoryHelper.h
+index ea7929ed142d18f751b1beefceaba48e3df87561..d25e266d84a6a64baefb6254951b11da40ef84b8 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.h
++++ b/xbmc/filesystem/DiscDirectoryHelper.h
+@@ -415,11 +415,13 @@ public:
+    * \brief Either shows simple menu to select playlist, chooses main feature (movie/episode) playlists or returns if disc menu will be used later.
+    * \param item FileItem containing details of desired movie/episode.
+    * \param playback Determines if the simple dialog should be shown or the main title selected (if possible).
++   * \param forPlayback false where the playlist is chosen to be stored, so the disc menu is not offered.
+    * \return true if a playlist was selected or if the disc menu will be used later, false if the user cancelled.
+    */
+   static bool GetOrShowPlaylistSelection(const CFileItem& item,
+                                          CFileItemList& items,
+-                                         MenuDecision playback);
++                                         MenuDecision playback,
++                                         bool forPlayback = true);
+ 
+   /*!
+    * \brief Re-read the details the disc holds for an item whose playlist has already been chosen.
+diff --git a/xbmc/video/guilib/VideoGUIUtils.cpp b/xbmc/video/guilib/VideoGUIUtils.cpp
+index a9a6ad6b43b6768421bf80bd34e368244cd5855a..8317977a7bcb25edeb491b0608c10087d98b5e1d 100644
+--- a/xbmc/video/guilib/VideoGUIUtils.cpp
++++ b/xbmc/video/guilib/VideoGUIUtils.cpp
+@@ -746,7 +746,8 @@ bool ChooseDiscPlaylist(CFileItem& item)
+ 
+   CFileItemList items;
+   const bool chosen{XFILE::CDiscDirectoryHelper::GetOrShowPlaylistSelection(
+-                        item, items, XFILE::MenuDecision::SHOW_SIMPLE_MENU) &&
++                        item, items, XFILE::MenuDecision::SHOW_SIMPLE_MENU,
++                        /* forPlayback */ false) &&
+                     !items.IsEmpty()};
+   if (chosen)
+     item = *items[0];
+diff --git a/xbmc/video/guilib/VideoGUIUtils.h b/xbmc/video/guilib/VideoGUIUtils.h
+index ba2bd168e21491cd19231ed3c5888fdcdb91b6f0..6d9c7ab6b117f4c1eab80dfd245b80db3355073e 100644
+--- a/xbmc/video/guilib/VideoGUIUtils.h
++++ b/xbmc/video/guilib/VideoGUIUtils.h
+@@ -87,7 +87,7 @@ std::string GetResumeString(int64_t startOffset, unsigned int partNumber);
+ /*!
+  \brief Prompt the user to choose a playlist from a disc, using the simple menu. The item can be a
+  disc image, a BDMV folder or an already resolved bluray:// playlist, in which case a different
+- playlist can be picked.
++ playlist can be picked. The choice is to be stored, so the disc's menu is not offered.
+  \param item [in,out] The disc item, pointed at the chosen playlist on success
+  \return True if a playlist was chosen, false if the user cancelled or none could be offered
+  */
