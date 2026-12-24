@@ -49,6 +49,10 @@
  *   hades-tpm close [SLOT]       nobody is given the key any more until a restart. Prints before it, for the first place of
  *                                the slot, "given" or "not given CODE: why", as this start would be; and writes over a first
  *                                wrapping that is of no use
+ * and for a storage that a person encrypted (hades-crypt), whose key slots hold a secret of 32 random bytes for each computer that
+ * is to open it by itself. It is kept in the same way, in a token of the LUKS2 header in the place of a slot:
+ *   hades-tpm wrap ID [PCR7]     the 32 bytes in the standard input made into the record of a token: hexadecimal digits, one line
+ *   hades-tpm give ID            the record of a token in the standard input: its 32 bytes, in the standard output
  * CODE: none (no TPM 2.0), slow (it did not answer, or not in time), closed (closed in this start already), start (this
  * start is not of the kind of when it was kept: PCR 7), other (another TPM, or cleared since), damaged, unfit (this TPM
  * cannot keep it, and why), failed (the TPM answered with an error).
@@ -340,7 +344,7 @@ static bool record_get(const uint8_t *p, size_t max, struct record *r)
 	int i;
 
 	memset(r, 0, sizeof(*r));
-	if (max > sizeof(m.b))
+	if (max < sizeof(MAGIC) - 1 || max > sizeof(m.b))
 		return false;
 	memcpy(m.b, p, max);
 	if (memcmp(take(&m, sizeof(MAGIC) - 1), MAGIC, sizeof(MAGIC) - 1))
@@ -1096,6 +1100,77 @@ static int cmd_seal(const char *id, const char *too)
 	return rc;
 }
 
+/* the secret of a storage: what a place of the slot would hold, as text (hades-crypt keeps it in a token of LUKS2) */
+static int cmd_wrap(const char *id, const char *too)
+{
+	struct record *r = &S->p[0].r;
+	struct buf out = { .n = 0 };
+	uint8_t *key = S->p[0].der;
+	size_t i;
+
+	if (!unhex(id, r->id) || (too && !unhex(too, S->pcr7_too)))
+		return 2;
+	S->two = too;
+	if (read(0, key, HASH) != HASH || read(0, key + HASH, 1)) {
+		fail("failed: a secret has 32 bytes");
+		return 1;
+	}
+	if (getrandom(S->secret, HASH, 0) != HASH) {
+		fail("failed: no random numbers");
+		return 1;
+	}
+	if (!with_tpm(do_seal, LIMIT_SEAL))
+		return 1;
+	r->keyn = HASH;
+	crypt_key(S->secret, key, r->key, HASH);
+	check_of(S->secret, r, r->check);
+	if (!record_put(&out, r)) {
+		fail("unfit: what it wraps is too long");
+		return 1;
+	}
+	for (i = 0; i < out.n; i++)
+		printf("%02x", out.b[i]);
+	putchar('\n');
+	return 0;
+}
+
+static int cmd_give(const char *id)
+{
+	static char text[2 * PLACE_MAX + 2];
+	uint8_t want[HASH], b[PLACE_MAX];
+	struct buf again = { .n = 0 };
+	struct place *p = &S->p[0];
+	size_t n = 0, i;
+	ssize_t got;
+
+	if (!unhex(id, want))
+		return 2;
+	while (n < sizeof(text) - 1 && (got = read(0, text + n, sizeof(text) - 1 - n)) > 0)
+		n += got;
+	while (n && text[n - 1] == '\n')
+		text[--n] = 0;
+	if (n % 2 || n / 2 > sizeof(b) || strspn(text, "0123456789abcdef") != n) {
+		fail("damaged: the record is not one");
+		return 1;
+	}
+	for (i = 0; i < n / 2; i++)
+		sscanf(text + 2 * i, "%2hhx", b + i);
+	/* (and nothing after it) */
+	p->there = record_get(b, n / 2, &p->r) && record_put(&again, &p->r) && again.n == n / 2;
+	p->there = p->there && p->r.keyn == HASH && !memcmp(p->r.id, want, HASH);
+	if (!p->there) {
+		fail("damaged: the record is not one of this storage");
+		return 1;
+	}
+	if (!with_tpm(do_open, LIMIT_OPEN))
+		return 1;
+	if (!p->given) {
+		snprintf(S->why, sizeof(S->why), "%s", p->why);
+		return 1;
+	}
+	return write(1, p->der, HASH) == HASH ? 0 : 1;
+}
+
 static int cmd_open(const char *slot, const char *to)
 {
 	static const char *const name[] = { "first", "second" };
@@ -1213,12 +1288,16 @@ int main(int argc, char **argv)
 		rc = cmd_seal(argv[2], argc == 4 ? argv[3] : NULL);
 	else if (!strcmp(what, "open") && argc == 4)
 		rc = cmd_open(argv[2], argv[3]);
+	else if (!strcmp(what, "wrap") && (argc == 3 || argc == 4))
+		rc = cmd_wrap(argv[2], argc == 4 ? argv[3] : NULL);
+	else if (!strcmp(what, "give") && argc == 3)
+		rc = cmd_give(argv[2]);
 	else if (!strcmp(what, "pcr") && argc == 2)
 		rc = cmd_pcr();
 	else if (!strcmp(what, "close") && (argc == 2 || argc == 3))
 		rc = cmd_close(argc == 3 ? argv[2] : NULL);
 	if (rc == 2)
-		fputs("usage: hades-tpm seal ID [PCR7] | open SLOT OUT | pcr | close [SLOT]\n", stderr);
+		fputs("usage: hades-tpm seal ID [PCR7] | open SLOT OUT | wrap ID [PCR7] | give ID | pcr | close [SLOT]\n", stderr);
 	else if (rc && S->why[0])
 		fprintf(stderr, "hades-tpm: %s\n", S->why);
 	wipe(S, sizeof(*S));

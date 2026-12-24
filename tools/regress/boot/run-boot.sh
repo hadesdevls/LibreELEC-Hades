@@ -270,7 +270,7 @@
 #                hades-sb-renew, whose next PCR 7 is worked out from the log of the firmware, with the power cut before
 #                and in the middle of every write (tpm_renew_test.py). And the kernel's gate (security/hades/tpm.c of
 #                linux-9846, compiled for the host: tpm_gate_test.py): no driver looks for a TPM until the init says so,
-#                and nothing is sent to it from the moment that the init closes it. Each of the 15, 14 and 11 mutations
+#                and nothing is sent to it from the moment that the init closes it. Each of the 17, 14 and 11 mutations
 #                must fail a check
 #   sbkeysettings (2.0) the Secure Boot key in the LibreELEC settings add-on (LibreELEC-settings-9795, with stand-ins
 #                for Kodi: sbkey_settings_test.py, which also reads the words of the request in the init of the tree and
@@ -1914,7 +1914,7 @@ stage_tpmkey() {
     if [ $t != gate ] && ! { command -v swtpm && command -v swtpm_setup; } >/dev/null; then rg_item tpm-$t NOT-RUN "no swtpm on the host"; continue; fi
     case $t in
       gate) rg_log "$L" python3 -I -B "$HERE/tpm_gate_test.py" "$K" $S/gate; n=G k=11 ;;
-      key) rg_log "$L" python3 -I -B "$HERE/tpm_test.py" "$T/$C" "$K" $S/key; n=P k=15 ;;
+      key) rg_log "$L" python3 -I -B "$HERE/tpm_test.py" "$T/$C" "$K" $S/key; n=P k=17 ;;
       renew) rg_log "$L" python3 -B "$HERE/tpm_renew_test.py" "$T/$P" "$T/$V" "$T/$C" $S/renew; n=N k=14 ;;
     esac
     v=$(rg_pass "$L" '^ALL PASSED')

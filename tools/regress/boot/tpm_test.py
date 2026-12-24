@@ -67,6 +67,8 @@ MUTANTS = [
     ('P13', 'the second wrapping is not made', '(!S->two || wrap_make(', '(1 || wrap_make('),
     ('P14', 'a root key that another system left with a policy of its own is used', '(attrs & 0x00070452) == 0x00030452', '1'),
     ('P15', 'a TPM that did not answer is taken for none', '	if (!access(TABLE, F_OK))\n', '	if (0)\n'),
+    ('P16', 'the record of another storage is given', ' && p->r.keyn == HASH && !memcmp(p->r.id, want, HASH);', ' && p->r.keyn == HASH;'),
+    ('P17', 'the secret of a storage is kept in the clear', '	crypt_key(S->secret, key, r->key, HASH);\n', '	memcpy(r->key, key, HASH);\n'),
 ]
 
 
@@ -90,7 +92,7 @@ class Tool:
         r.took = time.time() - t
         b.close()
         r.codes = b.codes
-        r.said = r.stdout.decode('utf-8', 'replace') if a[0] != 'seal' else ''
+        r.said = r.stdout.decode('utf-8', 'replace') if a[0] not in ('seal', 'wrap', 'give') else ''
         r.why = r.stderr.decode('utf-8', 'replace')
         ALL_CODES.update(b.codes)
         return r
@@ -583,7 +585,56 @@ def case_drive(tool):
     c.t.stop()
 
 
-CASES = [case_starts, case_two, case_neighbours, case_none, case_unfit, case_wrong, case_drive]
+# ---- the secret of a storage that a person encrypted (hades-crypt keeps its record in the header of the storage)
+
+def case_storage(tool):
+    c = Case('storage', tool)
+    secret, one, two = os.urandom(32), 'ab' * 32, 'cd' * 32
+    c.start()
+    seen = c.t.all()
+    r = c.tool(c.t, 'wrap', one, inp=secret)
+    record = r.stdout
+    check(r.returncode == 0 and re.fullmatch(rb'[0-9a-f]{600,1800}\n', record) and secret.hex().encode() not in record,
+          'the secret of a storage is kept: one line, without it in the clear', (len(record), r.why))
+
+    def give(who=one, what=record, **k):
+        r = c.tool(c.t, 'give', who, inp=what, **k)
+        return r.stdout if r.returncode == 0 else r.why.replace('hades-tpm: ', '').split(':')[0] if not r.stdout else 'something, and an error'
+    check(give() == secret, 'the start that keeps it is given it')
+    c.start()
+    check(give() == secret and give(what=record.strip()) == secret, 'the next one too, the same byte for byte')
+    check(give(two) == 'damaged', 'the record of another storage is not given for this one', give(two))
+    check(c.close().returncode == 0 and give() == 'closed', 'closed: it is not given in the same start')
+    c.start((ON[0], (7, b'dbx of November'), K1))
+    check(give() == 'start', 'a start of another kind: it is not given')
+    c.start()
+    bad = {}
+    for what, b in (('nothing', b''), ('half of it', record[:len(record) // 2]), ('a digit less', record[:-2]), ('text', b'x' + record[1:]),
+                    ('too long', record.strip() * 3), ('a line more', record + b'00\n')):
+        bad[what] = give(what=b)
+    check(set(bad.values()) == {'damaged'}, 'a record that is not whole is not given, and it is said', bad)
+    wrong = []
+    b = bytes.fromhex(record.decode())
+    for at in range(0, len(b), 23):
+        got = give(what=(b[:at] + bytes([b[at] ^ 0x41]) + b[at + 1:]).hex().encode())
+        if isinstance(got, bytes) and got != secret or got == 'something, and an error':
+            wrong.append(at)
+    check(not wrong, 'a byte of it changed: the secret or nothing', wrong)
+    for what, x in (('31 bytes', secret[:31]), ('33', secret + b'x'), ('none', b'')):
+        r = c.tool(c.t, 'wrap', one, inp=x)
+        check(r.returncode == 1 and not r.stdout and not r.codes, 'a secret of %s is not one' % what, r.why)
+    check(c.tool(c.t, 'wrap', 'xyz', inp=secret).returncode == 2 and c.tool(c.t, 'give', 'xyz', inp=record).returncode == 2, 'whose it is has to be said')
+    c.start()
+    check(c.t.all() == seen, 'and everything that can be seen of the TPM is as before all of it')
+    d = Case('storage-other', tool)
+    d.start()
+    r = d.tool(d.t, 'give', one, inp=record)
+    check(r.returncode == 1 and r.why.startswith('hades-tpm: other') and not r.stdout, 'the TPM of another computer does not give it', r.why)
+    d.t.stop()
+    c.t.stop()
+
+
+CASES = [case_starts, case_two, case_neighbours, case_none, case_unfit, case_wrong, case_drive, case_storage]
 
 
 def kernel_list():
