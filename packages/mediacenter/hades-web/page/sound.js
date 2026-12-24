@@ -1,30 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026-present Hades
 //
-// The section Sound: what happens to the sound of this film, lips and voices, the equalizer, and each speaker by itself.
+// The section Sound: what happens to the sound of this film, lips and voices, the equalizer and the speakers
+// (speakers.js).
 // The equalizer is that of Kodi and its file: a band that is moved here writes the file again, and Kodi draws its curve.
 import {el, set, fill, button, sheet, shut, say, hide} from './dom.js';
 import {state, pull, order, send} from './link.js';
-import {page, part, row, slider, pills, note, cap, num, signed, some, clamp, last, drawing, line, pickFile, sure, INK} from './kit.js';
+import {page, part, row, slider, pills, note, cap, num, clamp, last, pickFile, sure} from './kit.js';
+import {response, hz, db, SPAN} from './curve.js';
+import {speakers, speaker} from './speakers.js';
 import {plays, volume} from './now.js';
 import {audio, audioNow, about, tongue, delay} from './tracks.js';
 import {only} from './settings.js';
 import {putSetting} from './setting.js';
-import {act} from './act.js';
 import {t} from './text.js';
-
-const SPEAKERS = {FL: () => t('spk.fl'), FR: () => t('spk.fr'), FC: () => t('spk.fc'), LFE: () => t('spk.lfe'), SL: () => t('spk.sl'),
-  SR: () => t('spk.sr'), BL: () => t('spk.bl'), BR: () => t('spk.br'), BC: () => t('spk.bc')};
-const speaker = name => SPEAKERS[name]?.() || name;
-const PLACES = {FL: [13, 27], FR: [87, 27], FC: [50, 19], LFE: [31, 20], SL: [11, 58], SR: [89, 58], BL: [24, 86], BR: [76, 86], BC: [50, 89]};
-const LETTERS = {FL: 'L', FR: 'R', FC: 'C', LFE: 'SUB', SL: 'SL', SR: 'SR', BL: 'BL', BR: 'BR', BC: 'BC'};
 
 // ------------------------------------------------------------------------------------------- the equalizer
 
 const SHAPES = () => [['peak', t('band.peak')], ['low', t('band.low')], ['high', t('band.high')]];
 const KINDS = {peak: 'PK', low: 'LSC', high: 'HSC'};
-const hz = v => v >= 1000 ? t('khz', {n: some(v / 1000)}) : t('hz', {n: some(v)});
-const db = v => t('db', {n: signed(v, 1)});
 /** The filters as a file of Equalizer APO: what Kodi reads, from anywhere */
 export function written(groups, lowered = 0) {
   const n = (v, digits) => String(+v.toFixed(digits)), lines = [];
@@ -38,68 +32,6 @@ export function written(groups, lowered = 0) {
 const WRONG = {large: () => t('eq.large'), long: () => t('eq.text'), text: () => t('eq.text'), empty: () => t('eq.empty'),
   directive: () => t('eq.directive'), channel: () => t('eq.channel'), preamp: () => t('eq.preamp'), filter: () => t('eq.filter'),
   kind: () => t('eq.kind'), hertz: () => t('eq.hertz'), gain: () => t('eq.gain'), quality: () => t('eq.quality'), many: () => t('eq.many')};
-
-const SPAN = 15; // dB up and down that the drawing has
-/** The curve of a group of speakers, its bands on it; picked(): the group; moved(i, hz, db, done): a band under a finger */
-function response(groups, picked, band, moved) {
-  const X = (w, f) => Math.log(f / 20) / Math.log(1000) * w, Y = (h, v) => h / 2 - clamp(v, -SPAN, SPAN) / SPAN * (h / 2 - 10);
-  const place = drawing(t('eq.curve'), w => w < 520 ? .62 : .42, (x, w, h) => {
-    x.fillStyle = INK.quiet;
-    let free = 0;
-    for (const f of [50, 100, 200, 500, 1000, 2000, 5000, 10000]) {
-      line(x, [[X(w, f), 0], [X(w, f), h]], INK.grid, 1);
-      const name = hz(f), wide = [100, 1000, 10000].includes(f) && x.measureText(name).width;
-      const at = X(w, f) + (X(w, f) + wide + 9 > w ? -wide - 5 : 5);
-      // (in a language of long words, one that would be over the one before is left out)
-      if (wide && at >= free) {
-        x.fillText(name, at, h - 8);
-        free = at + wide + 6;
-      }
-    }
-    for (const v of [-10, 0, 10]) {
-      line(x, [[0, Y(h, v)], [w, Y(h, v)]], v ? INK.grid : INK.quiet, 1);
-      x.fillText(t('db', {n: signed(v)}), 6, Y(h, v) - 5);
-    }
-    groups().forEach((g, i) => i !== picked() && g.curve.length && line(x, g.curve.map((v, k) => [k / (g.curve.length - 1) * w, Y(h, v)]), INK.quiet,
-      1.5));
-    const g = groups()[picked()];
-    if (!g)
-      return;
-    if (g.curve.length)
-      line(x, g.curve.map((v, k) => [k / (g.curve.length - 1) * w, Y(h, v)]), INK.light, 2.5);
-    g.bands.forEach(([, f, gain, , on], i) => {
-      x.beginPath();
-      x.arc(X(w, f), Y(h, gain), i === band() ? 9 : 6, 0, 7);
-      x.fillStyle = i === band() ? INK.light : on ? INK.paper : INK.ash;
-      x.fill();
-    });
-  });
-  const canvas = place.canvas;
-  canvas.addEventListener('pointerdown', e => {
-    const g = groups()[picked()], r = canvas.getBoundingClientRect(), at = q => [q.clientX - r.left, q.clientY - r.top];
-    const [px, py] = at(e), far = (g?.bands || []).map(([, f, gain]) => Math.hypot(X(r.width, f) - px, Y(r.height, gain) - py));
-    const i = far.indexOf(Math.min(...far));
-    if (e.button || !(far[i] < 30))
-      return;
-    e.preventDefault();
-    canvas.setPointerCapture(e.pointerId);
-    const move = (q, done) => {
-      const [mx, my] = at(q);
-      moved(i, Math.round(20 * 1000 ** clamp(mx / r.width, 0, 1)), Math.round(clamp((r.height / 2 - my) / (r.height / 2 - 10), -1,
-        1) * SPAN * 10) / 10, done);
-    };
-    const go = q => move(q, false), end = q => {
-      canvas.removeEventListener('pointermove', go);
-      canvas.removeEventListener('pointerup', end);
-      canvas.removeEventListener('pointercancel', end);
-      move(q, true);
-    };
-    canvas.addEventListener('pointermove', go);
-    canvas.addEventListener('pointerup', end);
-    canvas.addEventListener('pointercancel', end);
-  });
-  return place;
-}
 
 function equalizer() {
   let told = null, groups = [], group = 0, band = 0, v = null, touched = 0;
@@ -191,6 +123,8 @@ function equalizer() {
       wide.set({value: b[3]});
       }
     place.paint();
+    // (off, what it would do rests)
+    set(place.canvas, {class: told?.on ? null : 'rests'});
     place.tell(g ? t('eq.says', {n: g.bands.length}) : t('eq.none'));
     const name = told?.own ? t('eq.of', {name: told.place}) : told?.others ? t('eq.general') : t('equalizer');
     set(title, {text: name});
@@ -239,29 +173,11 @@ export async function bringFilters(file, name) {
   place && !now.own && button({name: t('eq.use.own', {name: place}), class: 'btn wide', run: () => use('own')})]);
 }
 
-// ------------------------------------------------------------------------------------------- the room
-
-function room() {
-  const box = el('div', {class: 'room', dir: 'ltr'}), says = el('p', {class: 'cap', role: 'status'});
-  return {node: el('section', {}, el('h2', {text: t('speakers')}), box, says), update() {
-    const {speakers = [], speaks = -1} = state.sound || {};
-    fill(box, speakers, () => [el('span', {class: 'tv'}), el('span', {class: 'me', text: t('spk.you')}), ...speakers.map((name, i) => {
-      const [x, y] = PLACES[name] || [50, 70];
-      const one = el('button', {type: 'button', class: 'spk', text: LETTERS[name] || name, 'aria-label': speaker(name),
-        on: {click: () => act('speaker', i)}});
-      one.style.left = x + '%';
-      one.style.top = y + '%';
-      return one;
-    })]);
-    box.querySelectorAll('.spk').forEach((one, i) => set(one, {'aria-pressed': String(i === speaks), disabled: plays()}));
-    set(says, {text: plays() ? t('spk.busy') : speaks >= 0 ? t('spk.now', {name: speaker(speakers[speaks])}) : t('spk.tap')});
-  }};
-}
-
 export default function sound(shell) {
   const what = el('p', {class: 'lead'}), loud = volume(), track = row({icon: 'speaker', name: t('track.audio'), run: () => audio(shell)});
   const tracks = el('div', {class: 'group'}, track.node);
-  const late = delay('audio'), lips = part(t('lips.match'), late.node, cap(t('lips.now'))), rest = el('div'), bands = equalizer(), spots = room();
+  const late = delay('audio'), lips = part(t('lips.match'), late.node, cap(t('lips.now'))), rest = el('div'), bands = equalizer();
+  const spots = speakers();
   const more = only('system.audio', {'audiooutput.hadescentrelevel': [t('voices'), t('voices.why')],
     'audiooutput.hadesdrc': [t('night'), t('night.why')],
     'audiooutput.stereoupmix': [t('upmix'), t('upmix.why')]});
@@ -288,7 +204,7 @@ export default function sound(shell) {
     set(bands.node, {class: asis ? 'rests' : null, inert: asis});
     set(more.node, {class: asis ? 'group sets rests' : 'group sets', inert: asis});
     bands.update();
-    spots.update();
+    spots.update(asis);
     more.update();
   }};
 }
