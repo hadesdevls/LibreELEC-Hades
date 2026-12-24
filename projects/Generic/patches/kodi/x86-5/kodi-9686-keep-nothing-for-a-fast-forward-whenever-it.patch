@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:49:55 +0000
+Subject: [PATCH] [Hades][ActiveAE] Keep nothing for a fast forward, whenever
+ it comes
+
+A fast forward pauses the stream while the picture goes on, and nothing
+of the sound that the output had is kept for it: what plays after it is
+not what played before. Whether the clock ran on was told from how far
+it had come since the engine last read it, with a millisecond of slack.
+A pause within a third of a millisecond of such a reading left a clock
+at 4 times the speed within that slack, and 421 ms of the sound from
+before the fast forward were kept to play after it.
+
+The clock says its speed: one that runs at another than 1 while the
+stream is paused is of a picture that goes on, however short a time ago
+it was read.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index bc36850bcfabfc33ef7c71491d9399c8519aa390..3fda3994c3f5981fc2d051ea54f0c7f30f78ebed 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -273,6 +273,10 @@ std::optional<double> CActiveAEStream::ClockFrozenFor(std::chrono::steady_clock:
+   // not one that the sound was played at. Taken for one at 1, it says that nothing is known, and
+   // nothing is kept: what plays after a fast forward is not what played before it.
+   const bool runs = m_pClock && m_pClock->GetClock() != clockMs;
++  // It is its speed that says so: a millisecond after a reading of it, what it has run since is
++  // within the slack that FrozenFor() leaves, at 4 times as well, and the sound was kept.
++  if (runs && fabs(m_pClock->GetClockSpeed() - 1.0) > 0.05)
++    return std::nullopt;
+   return AE::PTPAUSE::FrozenFor(m_rawClockRead, now, clockMs, runs ? 1.0 : GetForwardClockSpeed());
+ }
+ 
