@@ -1,0 +1,1507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:39:57 +0000
+Subject: [PATCH] [Hades][AudioEngine] Keep every choice of PCM sound the same
+ way
+
+What the equalizer already had: a choice for all the outputs or for one,
+undo, a change of output without a click, and a file that is written
+whole or not at all. A room correction and the settings of the speakers
+need exactly that, so it is now a template (AEPcmControl.h for the
+engine, AEPcmStore.h for the files) and the equalizer is its first user.
+Only the newest of several saves is written, whatever it is for.
+
+New for the ones to come: several steps of one change, such as a level
+that moves with the remote, are undone at once, and For() says what
+another output has.
+
+The equalizer sounds, saves and reads its files as before.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   4 +
+ xbmc/cores/AudioEngine/Utils/AEPcmControl.h   | 330 ++++++++++++++++++
+ xbmc/cores/AudioEngine/Utils/AEPcmFile.cpp    | 147 ++++++++
+ xbmc/cores/AudioEngine/Utils/AEPcmFile.h      |  48 +++
+ xbmc/cores/AudioEngine/Utils/AEPcmStore.h     | 139 ++++++++
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp | 170 +--------
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.h   | 120 +------
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp  |  16 +-
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.h    |   9 +-
+ xbmc/cores/AudioEngine/Utils/AEPeqOutput.h    |  22 +-
+ xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp   | 165 +--------
+ xbmc/cores/AudioEngine/Utils/AEPeqStore.h     |  56 +--
+ xbmc/settings/HadesEqualizer.cpp              |  10 +-
+ 13 files changed, 742 insertions(+), 494 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPcmControl.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPcmFile.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPcmFile.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPcmStore.h
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 019ef2df8a398d386d7566f73abb8fde0d5b53f8..254d4839abf5e3b469835f97842f5812b8f1b925 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -14,6 +14,7 @@ set(SOURCES AEResampleFactory.cpp
+             Utils/AEDeviceInfo.cpp
+             Utils/AELimiter.cpp
+             Utils/AEPackIEC61937.cpp
++            Utils/AEPcmFile.cpp
+             Utils/AEPeqControl.cpp
+             Utils/AEPeqDesign.cpp
+             Utils/AEPeqImport.cpp
+@@ -59,6 +60,9 @@ set(HEADERS AEResampleFactory.h
+             Utils/AELimiter.h
+             Utils/AEPackIEC61937.h
+             Utils/AEPcmChannels.h
++            Utils/AEPcmControl.h
++            Utils/AEPcmFile.h
++            Utils/AEPcmStore.h
+             Utils/AEPeqControl.h
+             Utils/AEPeqDesign.h
+             Utils/AEPeqImport.h
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmControl.h b/xbmc/cores/AudioEngine/Utils/AEPcmControl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..700b9813d2746b827d1d7c4e52c4d47ae02162b0
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmControl.h
+@@ -0,0 +1,330 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEChannelData.h"
++
++#include <atomic>
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace AE::SOUND
++{
++template<class Content>
++struct Choice
++{
++  std::shared_ptr<const Content> filters;
++  bool on{false};
++  bool operator==(const Choice&) const = default;
++};
++
++struct Output
++{
++  unsigned int sampleRate;
++  std::vector<AEChannel> speakers;
++  bool operator==(const Output&) const = default;
++};
++
++// Where the sound goes: what makes one output another (OutputKey(), AEPeqOutput.h)
++// and its name for people. No key: it is not known, and it cannot have its own.
++struct Place
++{
++  std::string key;
++  std::string name;
++  bool operator==(const Place&) const = default;
++};
++
++// What one user chose: the general one, which every PCM output plays, and that of
++// an output that has its own. The mixer takes each version ready to play. It never
++// waits for this lock.
++//
++// There is one for each thing that the user can put in the way of the sound, and
++// Kind says which: Content is what is chosen, Processor plays it, and Make() gets
++// the version for an output ready, or the one that leaves the sound as it is.
++template<class Kind>
++class Control
++{
++public:
++  using Choice = SOUND::Choice<typename Kind::Content>;
++  using Processor = typename Kind::Processor;
++  using Own = std::map<std::string, Choice>; // By the key of the output.
++  struct State
++  {
++    uint64_t session{1}; // Another one after each Leave().
++    Choice choice; // What this output plays: its own, or the general one.
++    bool own{false}; // It is its own.
++    bool others{false}; // Some output has its own, this one or another.
++    std::optional<Choice> previous; // What this output plays after Undo().
++    Place place; // The last one known, also without PCM.
++    std::optional<Output> output; // None without PCM, also during passthrough.
++    // Whose the choice is: the key of this output, or nothing for the general one.
++    std::string Whose() const { return own ? place.key : std::string(); }
++  };
++  State Get() const;
++  // What the output with this key plays, or will play when it opens.
++  Choice For(const std::string& key) const;
++
++  // What changed, for whoever saves it. A choice without filters: that one has
++  // none any more, and an output without its own plays the general one.
++  struct Change
++  {
++    std::string whose;
++    Choice choice;
++  };
++  // Nothing, and nothing changes, if that session has ended. Without a name, it is
++  // for whichever plays at that moment. A dialog says whose filters it showed.
++  std::optional<Change> Set(uint64_t session, Choice choice);
++  // Further steps of one change, such as a level that moves with the remote: Undo()
++  // goes back to before the first.
++  std::optional<Change> Set(uint64_t session,
++                            const std::string& whose,
++                            Choice choice,
++                            bool further = false);
++  // The last change of what the output with this key plays, or of this output.
++  std::optional<Change> Undo(uint64_t session);
++  std::optional<Change> Undo(uint64_t session, const std::string& key);
++  // What the user chose another day. There is nothing to undo.
++  bool Restore(uint64_t session, Choice general, Own own = {});
++  // The user has gone. Nothing that was started for this one can be set later.
++  void Leave();
++
++  // Engine thread, while the output is set up and nothing plays. No place: the same.
++  void Open(std::optional<Output> output,
++            std::unique_ptr<Processor>& active,
++            std::optional<Place> place = {});
++  // Engine thread, at any time: the output stays open, and who is there is another
++  // one or is known now (the display of an HDMI output that has just turned on).
++  void Move(Place place);
++  // Engine thread.
++  bool Pending() const { return m_pending.load(std::memory_order_acquire); }
++  // Between two blocks. While a program plays, the change is a short fade, and
++  // the next one waits for its end.
++  void Exchange(std::unique_ptr<Processor>& active, bool playing);
++
++private:
++  // One choice and the one before it. An output without filters here has none of its own.
++  struct Kept
++  {
++    Choice choice;
++    std::optional<Choice> previous;
++    uint64_t turn{0}; // Of the last change, to undo the newest first.
++  };
++  bool Owns(const std::string& key) const;
++  const Choice& Of(const std::string& key) const
++  {
++    return Owns(key) ? m_own.at(key).choice : m_general.choice;
++  }
++  Choice Played() const { return Of(m_place.key); }
++  // Whose last change Undo() takes back for that output. Nothing: there is none.
++  std::optional<std::string> Newest(const std::string& key) const;
++  Change Keep(const std::string& whose, Choice choice, bool further = false);
++  void Offer();
++  mutable std::mutex m_lock;
++  uint64_t m_session{1};
++  uint64_t m_turn{0};
++  Kept m_general;
++  std::map<std::string, Kept> m_own;
++  Place m_place;
++  std::optional<Output> m_output;
++  // The version to play next. After the exchange, the one that is not needed
++  // any more waits here for another thread to destroy it.
++  std::unique_ptr<Processor> m_next;
++  std::atomic<bool> m_pending{false};
++};
++
++template<class Kind>
++bool Control<Kind>::Owns(const std::string& key) const
++{
++  const auto own = m_own.find(key);
++  return own != m_own.end() && own->second.choice.filters;
++}
++
++template<class Kind>
++typename Control<Kind>::Choice Control<Kind>::For(const std::string& key) const
++{
++  std::lock_guard lock(m_lock);
++  return Of(key);
++}
++
++template<class Kind>
++std::optional<std::string> Control<Kind>::Newest(const std::string& key) const
++{
++  const auto own = m_own.find(key);
++  const bool here = own != m_own.end() && own->second.previous;
++  // A change of the general one is not heard here while this output has its own.
++  if (here && (Owns(key) || !m_general.previous || own->second.turn > m_general.turn))
++    return key;
++  return !Owns(key) && m_general.previous ? std::optional<std::string>("") : std::nullopt;
++}
++
++template<class Kind>
++typename Control<Kind>::State Control<Kind>::Get() const
++{
++  std::lock_guard lock(m_lock);
++  State state{m_session, Played(), Owns(m_place.key), false, {}, m_place, m_output};
++  for (const auto& [key, kept] : m_own)
++    state.others |= kept.choice.filters != nullptr;
++  if (const auto whose = Newest(m_place.key))
++  {
++    state.previous = whose->empty() ? m_general.previous : m_own.at(*whose).previous;
++    if (!whose->empty() && !state.previous->filters)
++      state.previous = m_general.choice;
++  }
++  return state;
++}
++
++template<class Kind>
++void Control<Kind>::Offer()
++{
++  // Without an output there is nothing to play. Opening one makes its own.
++  if (!m_output)
++    return;
++  const Choice played = Played();
++  m_next = Kind::Make(played.on ? played.filters.get() : nullptr, *m_output);
++  m_pending.store(true, std::memory_order_release);
++}
++
++template<class Kind>
++typename Control<Kind>::Change Control<Kind>::Keep(const std::string& whose,
++                                                   Choice choice,
++                                                   bool further)
++{
++  // An output cannot have one of its own that is nothing.
++  if (!whose.empty() && !choice.filters)
++    choice.on = false;
++  Kept& kept = whose.empty() ? m_general : m_own[whose];
++  auto previous = std::exchange(kept.choice, choice);
++  if (!further || !kept.previous)
++    kept.previous = std::move(previous);
++  kept.turn = ++m_turn;
++  return {whose, std::move(choice)};
++}
++
++template<class Kind>
++std::optional<typename Control<Kind>::Change> Control<Kind>::Set(uint64_t session, Choice choice)
++{
++  std::lock_guard lock(m_lock);
++  if (session != m_session)
++    return {};
++  auto change = Keep(Owns(m_place.key) ? m_place.key : std::string(), std::move(choice));
++  Offer();
++  return change;
++}
++
++template<class Kind>
++std::optional<typename Control<Kind>::Change> Control<Kind>::Set(uint64_t session,
++                                                                 const std::string& whose,
++                                                                 Choice choice,
++                                                                 bool further)
++{
++  std::lock_guard lock(m_lock);
++  if (session != m_session)
++    return {};
++  const auto before = Played();
++  auto change = Keep(whose, std::move(choice), further);
++  // The filters of an output that is not open now, or that this one does not play.
++  if (Played() != before)
++    Offer();
++  return change;
++}
++
++template<class Kind>
++std::optional<typename Control<Kind>::Change> Control<Kind>::Undo(uint64_t session)
++{
++  return Undo(session, Get().place.key);
++}
++
++template<class Kind>
++std::optional<typename Control<Kind>::Change> Control<Kind>::Undo(uint64_t session,
++                                                                  const std::string& key)
++{
++  std::lock_guard lock(m_lock);
++  const auto whose = Newest(key);
++  if (session != m_session || !whose)
++    return {};
++  const auto before = Played();
++  Kept& kept = whose->empty() ? m_general : m_own.at(*whose);
++  kept.choice = *std::exchange(kept.previous, std::nullopt);
++  if (Played() != before)
++    Offer();
++  return Change{*whose, kept.choice};
++}
++
++template<class Kind>
++bool Control<Kind>::Restore(uint64_t session, Choice general, Own own)
++{
++  std::lock_guard lock(m_lock);
++  if (session != m_session)
++    return false;
++  m_general = {std::move(general), {}, 0};
++  m_own.clear();
++  for (auto& [key, choice] : own)
++    m_own[key] = {std::move(choice), {}, 0};
++  Offer();
++  return true;
++}
++
++template<class Kind>
++void Control<Kind>::Leave()
++{
++  std::lock_guard lock(m_lock);
++  ++m_session;
++  m_general = {};
++  m_own.clear();
++  Offer();
++}
++
++template<class Kind>
++void Control<Kind>::Open(std::optional<Output> output,
++                         std::unique_ptr<Processor>& active,
++                         std::optional<Place> place)
++{
++  std::lock_guard lock(m_lock);
++  const auto before = Played();
++  if (place)
++    m_place = std::move(*place);
++  if (output == m_output && Played() == before)
++    return;
++  m_output = std::move(output);
++  m_next.reset();
++  m_pending.store(false, std::memory_order_release);
++  active.reset();
++  if (const Choice played = Played(); m_output && played.on && played.filters)
++    active = Kind::Make(played.filters.get(), *m_output);
++}
++
++template<class Kind>
++void Control<Kind>::Move(Place place)
++{
++  std::lock_guard lock(m_lock);
++  const auto before = Played();
++  m_place = std::move(place);
++  if (Played() != before)
++    Offer();
++}
++
++template<class Kind>
++void Control<Kind>::Exchange(std::unique_ptr<Processor>& active, bool playing)
++{
++  if (playing && active && active->Fading())
++    return;
++  std::unique_lock lock(m_lock, std::try_to_lock);
++  if (!lock.owns_lock() || !Pending())
++    return;
++  auto previous = std::exchange(active, std::move(m_next));
++  m_next = active->Follow(std::move(previous), playing);
++  m_pending.store(false, std::memory_order_release);
++}
++} // namespace AE::SOUND
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmFile.cpp b/xbmc/cores/AudioEngine/Utils/AEPcmFile.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..71772f3c26f7ad88eb357e23aed79276debe0a82
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmFile.cpp
+@@ -0,0 +1,147 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AEPcmFile.h"
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++
++#if defined(TARGET_LINUX)
++#include "platform/posix/utils/FileHandle.h"
++
++#include <cerrno>
++#include <memory>
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++namespace AE::SOUND
++{
++namespace
++{
++constexpr size_t DIGITS = 16;
++} // namespace
++
++std::string Digits(std::string_view text)
++{
++  uint64_t sum = 0xcbf29ce484222325;
++  for (const char c : text)
++    sum = (sum ^ static_cast<unsigned char>(c)) * 0x100000001b3;
++  std::array<char, DIGITS + 1> digits;
++  std::snprintf(digits.data(), digits.size(), "%016llx", static_cast<unsigned long long>(sum));
++  return digits.data();
++}
++
++#if defined(TARGET_LINUX)
++namespace
++{
++using KODI::UTILS::POSIX::CFileHandle;
++
++bool Write(const std::string& path, std::string_view head, std::string_view text)
++{
++  const CFileHandle file(
++      open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
++  if (!file)
++    return false;
++  for (auto part : {head, text})
++    while (!part.empty())
++    {
++      const auto done = write(file, part.data(), part.size());
++      if (done > 0)
++        part.remove_prefix(done);
++      else if (done == 0 || errno != EINTR)
++        return false;
++    }
++  return fsync(file) == 0;
++}
++} // namespace
++
++Stored LoadFile(const std::string& file, std::string_view title, size_t maxBytes)
++{
++  // Not a link, and never a wait for something that is not a file.
++  const CFileHandle input(open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
++  if (!input)
++    return {{}, errno != ENOENT};
++  struct stat info{};
++  if (fstat(input, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
++      static_cast<size_t>(info.st_size) > maxBytes)
++    return {{}, true};
++  // (one more, to see that it ends there)
++  std::string text(static_cast<size_t>(info.st_size) + 1, '\0');
++  size_t size = 0;
++  while (size < text.size())
++  {
++    const auto done = read(input, text.data() + size, text.size() - size);
++    if (done > 0)
++      size += done;
++    else if (done == 0)
++      break;
++    else if (errno != EINTR)
++      return {{}, true};
++  }
++  const size_t head = title.size() + DIGITS;
++  if (size == text.size() || size < head || !text.starts_with(title))
++    return {{}, true};
++  text.pop_back();
++  // A file that was cut short can still be a valid one, and much louder.
++  if (text.compare(title.size(), DIGITS, Digits(std::string_view(text).substr(head))) != 0)
++    return {{}, true};
++  text.erase(0, head);
++  return {std::move(text), false};
++}
++
++bool SaveFile(const std::string& file,
++              std::string_view title,
++              const std::optional<std::string>& text,
++              bool damaged)
++{
++  const CFileHandle folder(
++      open(file.substr(0, file.rfind('/') + 1).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
++  if (!folder)
++    return false;
++  if (damaged && rename(file.c_str(), (file + ".damaged").c_str()) != 0)
++    return false;
++  if (!text)
++    return (unlink(file.c_str()) == 0 || errno == ENOENT) && fsync(folder) == 0;
++  const auto next = file + ".new";
++  unlink(next.c_str());
++  if (Write(next, std::string(title) + Digits(*text), *text) &&
++      rename(next.c_str(), file.c_str()) == 0)
++    return fsync(folder) == 0;
++  unlink(next.c_str());
++  return false;
++}
++
++std::string OwnFile(const std::string& file, const std::string& key)
++{
++  return key.empty() ? file : std::string(file).insert(file.rfind('.'), '-' + key);
++}
++
++std::map<std::string, std::string> OwnFiles(const std::string& file)
++{
++  std::map<std::string, std::string> files;
++  const auto folder = file.substr(0, file.rfind('/') + 1);
++  const size_t place = file.rfind('.') + 1; // Of the key.
++  const std::unique_ptr<DIR, decltype([](DIR* d) { closedir(d); })> names(opendir(folder.c_str()));
++  while (const auto* entry = names ? readdir(names.get()) : nullptr)
++  {
++    const std::string path = folder + entry->d_name;
++    if (path.size() != file.size() + 1 + DIGITS)
++      continue;
++    const auto key = path.substr(place, DIGITS);
++    if (path == OwnFile(file, key) && key.find_first_not_of("0123456789abcdef") == key.npos)
++      files[key] = path;
++  }
++  return files;
++}
++#endif
++} // namespace AE::SOUND
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmFile.h b/xbmc/cores/AudioEngine/Utils/AEPcmFile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f570a49d373983c3fe1dc8b7d89bb27a0c8bf88
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmFile.h
+@@ -0,0 +1,48 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <map>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace AE::SOUND
++{
++// Sixteen digits for a text (FNV-1a). It finds a file that was cut short, and it
++// names one without saying what it is of: the name that PulseAudio gives to a pair
++// of headphones has their Bluetooth address.
++[[nodiscard]] std::string Digits(std::string_view text);
++
++#if defined(TARGET_LINUX)
++// What one user chose for the sound, in the files of the profile folder. Each starts
++// with a title that says what it is and the digits of all that follows them. None of
++// these functions belongs in the audio thread.
++struct Stored
++{
++  std::optional<std::string> text; // What follows the digits.
++  bool damaged{false}; // There is a file, and nothing in it can be trusted.
++};
++[[nodiscard]] Stored LoadFile(const std::string& file, std::string_view title, size_t maxBytes);
++
++// All of it or nothing: until the new file is on the disk, the last one stays. No text
++// means no file. One that is damaged is kept with another name.
++[[nodiscard]] bool SaveFile(const std::string& file,
++                            std::string_view title,
++                            const std::optional<std::string>& text,
++                            bool damaged);
++
++// An output that has its own has another file beside that one, by its key. No key: the
++// same file.
++[[nodiscard]] std::string OwnFile(const std::string& file, const std::string& key);
++// The key and the file of each one that there is.
++[[nodiscard]] std::map<std::string, std::string> OwnFiles(const std::string& file);
++#endif
++} // namespace AE::SOUND
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmStore.h b/xbmc/cores/AudioEngine/Utils/AEPcmStore.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8233a49c069510ce05f75b2d10e6d813d814dbed
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmStore.h
+@@ -0,0 +1,139 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPcmControl.h"
++#include "AEPcmFile.h"
++
++#include <cstdint>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace AE::SOUND
++{
++#if defined(TARGET_LINUX)
++// The choices of one user in files (AEPcmFile.h). Kind says how each is written: TITLE,
++// MAX_FILE, Write() and Parse(). What the user chose is in them, not the file that it
++// was made from, which can go away with its USB drive.
++template<class Kind>
++struct Saved
++{
++  Choice<typename Kind::Content> choice;
++  bool damaged{false}; // There is a file, and nothing in it can be trusted.
++};
++
++template<class Kind>
++[[nodiscard]] Saved<Kind> LoadChoice(const std::string& file)
++{
++  auto [text, damaged] = LoadFile(file, Kind::TITLE, Kind::MAX_FILE);
++  if (!text)
++    return {{}, damaged};
++  auto choice = Kind::Parse(std::move(*text));
++  return choice ? Saved<Kind>{std::move(*choice)} : Saved<Kind>{{}, true};
++}
++
++// Nothing chosen means no file.
++template<class Kind>
++[[nodiscard]] bool SaveChoice(const std::string& file, const Choice<typename Kind::Content>& choice)
++{
++  std::optional<std::string> text;
++  if (choice.filters)
++    text = Kind::Write(choice);
++  return SaveFile(file, Kind::TITLE, text, LoadChoice<Kind>(file).damaged);
++}
++
++// What each file is to say, of the last one who asked. Whoever saves takes what
++// is wanted at that moment, and there is one at a time: of two changes in a row,
++// the old one is never what stays. The threads that save can be any.
++template<class Kind>
++class SaveNewest
++{
++public:
++  using Choice = SOUND::Choice<typename Kind::Content>;
++  using Save = std::function<bool(const std::string&, const Choice&)>;
++  explicit SaveNewest(Save save = SaveChoice<Kind>) : m_save(std::move(save)) {}
++
++  void Want(const std::string& file, Choice choice)
++  {
++    const std::lock_guard lock(m_lock);
++    m_wanted.insert_or_assign(file, Wanted{std::move(choice), ++m_turn});
++  }
++
++  // Until it is on the disk. True: the file says what was wanted last, also if
++  // somebody else saved it. What fails is still wanted.
++  [[nodiscard]] bool Write(const std::string& file)
++  {
++    const std::lock_guard one(m_writing);
++    std::unique_lock lock(m_lock);
++    const auto found = m_wanted.find(file);
++    if (found == m_wanted.end())
++      return true;
++    const Wanted wanted = found->second;
++    lock.unlock();
++    if (!m_save(file, wanted.choice))
++      return false;
++    lock.lock();
++    // (a newer one that came meanwhile is still to be saved)
++    if (const auto now = m_wanted.find(file);
++        now != m_wanted.end() && now->second.turn == wanted.turn)
++      m_wanted.erase(now);
++    return true;
++  }
++
++  // The same for every file that has something to say.
++  [[nodiscard]] bool Write()
++  {
++    std::vector<std::string> files;
++    {
++      const std::lock_guard lock(m_lock);
++      for (const auto& [file, wanted] : m_wanted)
++        files.push_back(file);
++    }
++    bool all = true;
++    for (const auto& file : files)
++      all = Write(file) && all;
++    return all;
++  }
++
++private:
++  struct Wanted
++  {
++    Choice choice;
++    uint64_t turn;
++  };
++  const Save m_save;
++  std::mutex m_lock; // of m_wanted, for a moment
++  std::mutex m_writing; // one file at a time, for as long as the disk takes
++  std::map<std::string, Wanted> m_wanted;
++  uint64_t m_turn{0};
++};
++
++// Those of the outputs that have their own. The files that cannot be trusted are named,
++// and left out.
++template<class Kind>
++[[nodiscard]] typename Control<Kind>::Own LoadOwn(const std::string& file,
++                                                  std::vector<std::string>& damaged)
++{
++  typename Control<Kind>::Own own;
++  for (const auto& [key, path] : OwnFiles(file))
++  {
++    auto saved = LoadChoice<Kind>(path);
++    if (saved.damaged)
++      damaged.push_back(path);
++    else if (saved.choice.filters)
++      own[key] = std::move(saved.choice);
++  }
++  return own;
++}
++#endif
++} // namespace AE::SOUND
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+index 8162bdaba9004de9dd6afba1ac7bbf8b2baca222..5c4daef2eef89196b1898bbfa62875e7ad701795 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+@@ -10,169 +10,13 @@
+ 
+ namespace AE::PEQ
+ {
+-bool Control::Owns(const std::string& key) const
++std::unique_ptr<Processor> Equalizer::Make(const Filters* filters, const SOUND::Output& output)
+ {
+-  const auto own = m_own.find(key);
+-  return own != m_own.end() && own->second.choice.filters;
+-}
+-
+-std::optional<std::string> Control::Newest(const std::string& key) const
+-{
+-  const auto own = m_own.find(key);
+-  const bool here = own != m_own.end() && own->second.previous;
+-  // A change of the general one is not heard here while this output has its own.
+-  if (here && (Owns(key) || !m_general.previous || own->second.turn > m_general.turn))
+-    return key;
+-  return !Owns(key) && m_general.previous ? std::optional<std::string>("") : std::nullopt;
+-}
+-
+-Control::State Control::Get() const
+-{
+-  std::lock_guard lock(m_lock);
+-  State state{m_session, Played(), Owns(m_place.key), false, {}, m_place, m_output};
+-  for (const auto& [key, kept] : m_own)
+-    state.others |= kept.choice.filters != nullptr;
+-  if (const auto whose = Newest(m_place.key))
+-  {
+-    state.previous = whose->empty() ? m_general.previous : m_own.at(*whose).previous;
+-    if (!whose->empty() && !state.previous->filters)
+-      state.previous = m_general.choice;
+-  }
+-  return state;
+-}
+-
+-std::vector<Path> Control::Paths() const
+-{
+-  const auto [filters, on] = Played();
+-  if (!on || !filters || !m_output)
+-    return {};
+-  return Prepare(filters->profile, filters->loweredDb, m_output->speakers, m_output->sampleRate);
+-}
+-
+-void Control::Offer()
+-{
+-  auto paths = Paths();
+-  // Without an output there is nothing to play. Opening one makes its own.
+-  if (!m_output)
+-    return;
+-  m_next = std::make_unique<Processor>(std::move(paths), m_output->sampleRate);
+-  m_pending.store(true, std::memory_order_release);
+-}
+-
+-Control::Change Control::Keep(const std::string& whose, Choice choice)
+-{
+-  // An output cannot have one of its own that is nothing.
+-  if (!whose.empty() && !choice.filters)
+-    choice.on = false;
+-  Kept& kept = whose.empty() ? m_general : m_own[whose];
+-  kept.previous = std::exchange(kept.choice, choice);
+-  kept.turn = ++m_turn;
+-  return {whose, std::move(choice)};
+-}
+-
+-std::optional<Control::Change> Control::Set(uint64_t session, Choice choice)
+-{
+-  std::lock_guard lock(m_lock);
+-  if (session != m_session)
+-    return {};
+-  auto change = Keep(Owns(m_place.key) ? m_place.key : std::string(), std::move(choice));
+-  Offer();
+-  return change;
+-}
+-
+-std::optional<Control::Change> Control::Set(uint64_t session,
+-                                            const std::string& whose,
+-                                            Choice choice)
+-{
+-  std::lock_guard lock(m_lock);
+-  if (session != m_session)
+-    return {};
+-  const auto before = Played();
+-  auto change = Keep(whose, std::move(choice));
+-  // The filters of an output that is not open now, or that this one does not play.
+-  if (Played() != before)
+-    Offer();
+-  return change;
+-}
+-
+-std::optional<Control::Change> Control::Undo(uint64_t session)
+-{
+-  return Undo(session, Get().place.key);
+-}
+-
+-std::optional<Control::Change> Control::Undo(uint64_t session, const std::string& key)
+-{
+-  std::lock_guard lock(m_lock);
+-  const auto whose = Newest(key);
+-  if (session != m_session || !whose)
+-    return {};
+-  const auto before = Played();
+-  Kept& kept = whose->empty() ? m_general : m_own.at(*whose);
+-  kept.choice = *std::exchange(kept.previous, std::nullopt);
+-  if (Played() != before)
+-    Offer();
+-  return Change{*whose, kept.choice};
+-}
+-
+-bool Control::Restore(uint64_t session, Choice general, Own own)
+-{
+-  std::lock_guard lock(m_lock);
+-  if (session != m_session)
+-    return false;
+-  m_general = {std::move(general), {}, 0};
+-  m_own.clear();
+-  for (auto& [key, choice] : own)
+-    m_own[key] = {std::move(choice), {}, 0};
+-  Offer();
+-  return true;
+-}
+-
+-void Control::Leave()
+-{
+-  std::lock_guard lock(m_lock);
+-  ++m_session;
+-  m_general = {};
+-  m_own.clear();
+-  Offer();
+-}
+-
+-void Control::Open(std::optional<Output> output,
+-                   std::unique_ptr<Processor>& active,
+-                   std::optional<Place> place)
+-{
+-  std::lock_guard lock(m_lock);
+-  const auto before = Played();
+-  if (place)
+-    m_place = std::move(*place);
+-  if (output == m_output && Played() == before)
+-    return;
+-  m_output = std::move(output);
+-  m_next.reset();
+-  m_pending.store(false, std::memory_order_release);
+-  auto paths = Paths();
+-  active.reset();
+-  if (!paths.empty())
+-    active = std::make_unique<Processor>(std::move(paths), m_output->sampleRate);
+-}
+-
+-void Control::Move(Place place)
+-{
+-  std::lock_guard lock(m_lock);
+-  const auto before = Played();
+-  m_place = std::move(place);
+-  if (Played() != before)
+-    Offer();
+-}
+-
+-void Control::Exchange(std::unique_ptr<Processor>& active, bool playing)
+-{
+-  if (playing && active && active->Fading())
+-    return;
+-  std::unique_lock lock(m_lock, std::try_to_lock);
+-  if (!lock.owns_lock() || !Pending())
+-    return;
+-  auto previous = std::exchange(active, std::move(m_next));
+-  m_next = active->Follow(std::move(previous), playing);
+-  m_pending.store(false, std::memory_order_release);
++  std::vector<Path> paths;
++  if (filters)
++    paths = Prepare(filters->profile, filters->loweredDb, output.speakers, output.sampleRate);
++  return std::make_unique<Processor>(std::move(paths), output.sampleRate);
+ }
+ } // namespace AE::PEQ
++
++template class AE::SOUND::Control<AE::PEQ::Equalizer>;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.h b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+index cbd2e131d9b24a9460ea25297380579177a580fa..ca6fad80986540c8ad9de1794c2da8c588fb66e9 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+@@ -8,119 +8,33 @@
+ 
+ #pragma once
+ 
++#include "AEPcmControl.h"
+ #include "AEPeqImport.h"
+ #include "AEPeqProcessor.h"
+ 
+-#include <cstdint>
+-#include <map>
+ #include <memory>
+-#include <mutex>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ 
+ namespace AE::PEQ
+ {
+-struct Choice
++struct Equalizer
+ {
+-  std::shared_ptr<const Filters> filters;
+-  bool on{false};
+-  bool operator==(const Choice&) const = default;
++  using Content = Filters;
++  using Processor = PEQ::Processor;
++  static std::unique_ptr<Processor> Make(const Filters* filters, const SOUND::Output& output);
++
++  static constexpr std::string_view TITLE = "# LibreELEC Hades PCM equalizer 1 ";
++  static constexpr size_t MAX_FILE = MAX_BYTES + 128;
++  static std::string Write(const SOUND::Choice<Filters>& choice);
++  static std::optional<SOUND::Choice<Filters>> Parse(std::string text);
+ };
+ 
+-struct Output
+-{
+-  unsigned int sampleRate;
+-  std::vector<AEChannel> speakers;
+-  bool operator==(const Output&) const = default;
+-};
+-
+-// Where the sound goes: what makes one output another (OutputKey(), AEPeqOutput.h)
+-// and its name for people. No key: it is not known, and it cannot have its own.
+-struct Place
+-{
+-  std::string key;
+-  std::string name;
+-  bool operator==(const Place&) const = default;
+-};
+-
+-// The filters that one user chose: the general ones, which every PCM output plays,
+-// and those of an output that has its own. The mixer takes each version ready to
+-// play. It never waits for this lock.
+-class Control
+-{
+-public:
+-  using Own = std::map<std::string, Choice>; // By the key of the output.
+-  struct State
+-  {
+-    uint64_t session{1}; // Another one after each Leave().
+-    Choice choice; // What this output plays: its own, or the general one.
+-    bool own{false}; // It is its own.
+-    bool others{false}; // Some output has its own, this one or another.
+-    std::optional<Choice> previous; // What this output plays after Undo().
+-    Place place; // The last one known, also without PCM.
+-    std::optional<Output> output; // None without PCM, also during passthrough.
+-    // Whose the choice is: the key of this output, or nothing for the general one.
+-    std::string Whose() const { return own ? place.key : std::string(); }
+-  };
+-  State Get() const;
+-
+-  // What changed, for whoever saves it. A choice without filters: that one has
+-  // none any more, and an output without its own plays the general one.
+-  struct Change
+-  {
+-    std::string whose;
+-    Choice choice;
+-  };
+-  // Nothing, and nothing changes, if that session has ended. Without a name, it is
+-  // for whichever plays at that moment. A dialog says whose filters it showed.
+-  std::optional<Change> Set(uint64_t session, Choice choice);
+-  std::optional<Change> Set(uint64_t session, const std::string& whose, Choice choice);
+-  // The last change of what the output with this key plays, or of this output.
+-  std::optional<Change> Undo(uint64_t session);
+-  std::optional<Change> Undo(uint64_t session, const std::string& key);
+-  // What the user chose another day. There is nothing to undo.
+-  bool Restore(uint64_t session, Choice general, Own own = {});
+-  // The user has gone. Nothing that was started for this one can be set later.
+-  void Leave();
+-
+-  // Engine thread, while the output is set up and nothing plays. No place: the same.
+-  void Open(std::optional<Output> output,
+-            std::unique_ptr<Processor>& active,
+-            std::optional<Place> place = {});
+-  // Engine thread, at any time: the output stays open, and who is there is another
+-  // one or is known now (the display of an HDMI output that has just turned on).
+-  void Move(Place place);
+-  // Engine thread.
+-  bool Pending() const { return m_pending.load(std::memory_order_acquire); }
+-  // Between two blocks. While a program plays, the change is a short fade, and
+-  // the next one waits for its end.
+-  void Exchange(std::unique_ptr<Processor>& active, bool playing);
+-
+-private:
+-  // One choice and the one before it. An output without filters here has none of its own.
+-  struct Kept
+-  {
+-    Choice choice;
+-    std::optional<Choice> previous;
+-    uint64_t turn{0}; // Of the last change, to undo the newest first.
+-  };
+-  bool Owns(const std::string& key) const;
+-  Choice Played() const { return Owns(m_place.key) ? m_own.at(m_place.key).choice : m_general.choice; }
+-  // Whose last change Undo() takes back for that output. Nothing: there is none.
+-  std::optional<std::string> Newest(const std::string& key) const;
+-  Change Keep(const std::string& whose, Choice choice);
+-  std::vector<Path> Paths() const;
+-  void Offer();
+-  mutable std::mutex m_lock;
+-  uint64_t m_session{1};
+-  uint64_t m_turn{0};
+-  Kept m_general;
+-  std::map<std::string, Kept> m_own;
+-  Place m_place;
+-  std::optional<Output> m_output;
+-  // The version to play next. After the exchange, the one that is not needed
+-  // any more waits here for another thread to destroy it.
+-  std::unique_ptr<Processor> m_next;
+-  std::atomic<bool> m_pending{false};
+-};
++using SOUND::Output;
++using SOUND::Place;
++using Choice = SOUND::Choice<Filters>;
++using Control = SOUND::Control<Equalizer>;
+ } // namespace AE::PEQ
++
++extern template class AE::SOUND::Control<AE::PEQ::Equalizer>;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+index 9a367ac7b99c39e43d1a1e5aa2bdbfdaaf878507..2e00756019a01c9ee8e420b9148975fea2d30644 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+@@ -133,7 +133,9 @@ ImportResult Import(std::string text)
+ }
+ 
+ #if defined(TARGET_LINUX)
+-ImportResult LoadLocal(const std::string& path, const std::atomic<bool>& stop)
++std::variant<InputError, std::string> ReadLocal(const std::string& path,
++                                                size_t maxBytes,
++                                                const std::atomic<bool>& stop)
+ {
+   struct stat before{};
+   const auto file = PinFile(path, stop, before);
+@@ -142,7 +144,7 @@ ImportResult LoadLocal(const std::string& path, const std::atomic<bool>& stop)
+   if (!file)
+     return InputError::UNREADABLE;
+   const auto length = static_cast<size_t>(before.st_size);
+-  if (length > MAX_BYTES)
++  if (length > maxBytes)
+     return InputError::TOO_LARGE;
+ 
+   // Only the kernel reference to this regular file can be opened for data.
+@@ -159,7 +161,15 @@ ImportResult LoadLocal(const std::string& path, const std::atomic<bool>& stop)
+     return InputError::CANCELLED;
+   if (!same || !selected || !Unchanged(before, after))
+     return InputError::UNREADABLE;
+-  return Import(*std::move(text));
++  return *std::move(text);
++}
++
++ImportResult LoadLocal(const std::string& path, const std::atomic<bool>& stop)
++{
++  auto read = ReadLocal(path, MAX_BYTES, stop);
++  if (const auto* error = std::get_if<InputError>(&read))
++    return *error;
++  return Import(std::move(std::get<std::string>(read)));
+ }
+ #endif
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+index c61e2e5dc258f733b15cd476f395f8c9f96fa3b2..bd38a4d22de8fa08f0201a0d4dea15e98e0230f6 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+@@ -36,8 +36,13 @@ using ImportResult = std::variant<InputError, Failure, Filters>;
+ [[nodiscard]] ImportResult Import(std::string text);
+ 
+ #if defined(TARGET_LINUX)
+-// Not for the audio or the GUI thread. The path is absolute, on a local disk,
+-// without links. Only the text is kept.
++// All that a file holds. Not for the audio or the GUI thread. The path is absolute, on
++// a local disk, without links.
++[[nodiscard]] std::variant<InputError, std::string> ReadLocal(const std::string& path,
++                                                              size_t maxBytes,
++                                                              const std::atomic<bool>& stop);
++
++// The same for filters. Only the text is kept.
+ [[nodiscard]] ImportResult LoadLocal(const std::string& path, const std::atomic<bool>& stop);
+ #endif
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqOutput.h b/xbmc/cores/AudioEngine/Utils/AEPeqOutput.h
+index 47915f7d4a6e667a28a737773fc76c01d9e52a42..504f5d0f3884701f64ab66be39af87c1822e0e20 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqOutput.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqOutput.h
+@@ -8,29 +8,15 @@
+ 
+ #pragma once
+ 
++#include "AEPcmFile.h"
+ #include "AEPeqControl.h"
+ #include "utils/DisplayIdentity.h"
+ 
+-#include <array>
+-#include <cstdint>
+-#include <cstdio>
+ #include <string>
+-#include <string_view>
+ 
+ namespace AE::PEQ
+ {
+-// Sixteen digits for a text (FNV-1a). It finds a file that was cut short, and it
+-// names one without saying what it is of: the name that PulseAudio gives to a pair
+-// of headphones has their Bluetooth address.
+-inline std::string Digits(std::string_view text)
+-{
+-  uint64_t sum = 0xcbf29ce484222325;
+-  for (const char c : text)
+-    sum = (sum ^ static_cast<unsigned char>(c)) * 0x100000001b3;
+-  std::array<char, 17> digits;
+-  std::snprintf(digits.data(), digits.size(), "%016llx", static_cast<unsigned long long>(sum));
+-  return digits.data();
+-}
++using SOUND::Digits;
+ 
+ // Which output it is, for the filters that only this one plays:
+ // - The display or receiver on an HDMI output, by what it says of itself. The same
+@@ -53,7 +39,9 @@ inline Place PlaceOf(const std::string& device, // "ALSA:hdmi:CARD=NVidia,DEV=0"
+     const auto model = KODI::UTILS::DISPLAY_IDENTITY::Trimmed(display.model);
+     return {Digits("display:" + std::to_string(display.maker) + ':' +
+                    std::to_string(display.product) + ':' + model),
+-            !model.empty() ? model : !title.empty() ? title : device};
++            !model.empty()   ? model
++            : !title.empty() ? title
++                             : device};
+   }
+   if (!playing.empty())
+     return {Digits(device.substr(0, device.find(':') + 1) + playing),
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
+index e397d1553299daa86ff33818fbee775db1ed23bb..6fea57539a3c1cbbe3b538eff9dae3eb300cb328 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
+@@ -8,45 +8,26 @@
+ 
+ #include "AEPeqStore.h"
+ 
+-#if defined(TARGET_LINUX)
+-#include "AEPeqOutput.h"
+-#include "platform/posix/utils/FileHandle.h"
+-
+-#include <cerrno>
+ #include <charconv>
+ #include <cmath>
+-#include <cstdio>
+ #include <memory>
+ #include <string_view>
+ #include <utility>
+ 
+-#include <dirent.h>
+-#include <fcntl.h>
+-#include <sys/stat.h>
+-#include <unistd.h>
+-
+ namespace AE::PEQ
+ {
+-namespace
++// The first line is a comment for whoever opens the file as filters: the title, a
++// checksum of all that follows it, "on" or "off", and the tenths of a dB that the
++// user agreed to lower. The text of the filters is not changed.
++std::string Equalizer::Write(const Choice& choice)
+ {
+-using KODI::UTILS::POSIX::CFileHandle;
+-
+-// The first line is a comment for whoever opens the file as filters: this
+-// title, a checksum of all that follows it, "on" or "off", and the tenths of a
+-// dB that the user agreed to lower. The text of the filters is not changed.
+-constexpr std::string_view TITLE = "# LibreELEC Hades PCM equalizer 1 ";
+-constexpr size_t DIGITS = 16;
+-constexpr size_t MAX_LINE = 128;
++  return (choice.on ? " on " : " off ") +
++         std::to_string(std::lround(choice.filters->loweredDb * 10)) + "\n" + choice.filters->text;
++}
+ 
+-std::optional<Choice> Parse(std::string_view text)
++std::optional<Choice> Equalizer::Parse(std::string file)
+ {
+-  if (!text.starts_with(TITLE))
+-    return {};
+-  text.remove_prefix(TITLE.size());
+-  // A file that was cut short can still be valid filters, and much louder ones.
+-  if (text.size() < DIGITS || text.substr(0, DIGITS) != Digits(text.substr(DIGITS)))
+-    return {};
+-  text.remove_prefix(DIGITS);
++  std::string_view text = file;
+   const bool on = text.starts_with(" on ");
+   if (!on && !text.starts_with(" off "))
+     return {};
+@@ -67,138 +48,20 @@ std::optional<Choice> Parse(std::string_view text)
+                 on};
+ }
+ 
+-bool Write(const std::string& path, std::string_view text)
+-{
+-  const CFileHandle file(
+-      open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
+-  if (!file)
+-    return false;
+-  while (!text.empty())
+-  {
+-    const auto done = write(file, text.data(), text.size());
+-    if (done > 0)
+-      text.remove_prefix(done);
+-    else if (done == 0 || errno != EINTR)
+-      return false;
+-  }
+-  return fsync(file) == 0;
+-}
+-} // namespace
+-
++#if defined(TARGET_LINUX)
+ Saved LoadChoice(const std::string& file)
+ {
+-  // Not a link, and never a wait for something that is not a file.
+-  const CFileHandle input(open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+-  if (!input)
+-    return {{}, errno != ENOENT};
+-  struct stat info{};
+-  if (fstat(input, &info) != 0 || !S_ISREG(info.st_mode))
+-    return {{}, true};
+-  std::string text(MAX_BYTES + MAX_LINE + 1, '\0');
+-  size_t size = 0;
+-  while (size < text.size())
+-  {
+-    const auto done = read(input, text.data() + size, text.size() - size);
+-    if (done > 0)
+-      size += done;
+-    else if (done == 0)
+-      break;
+-    else if (errno != EINTR)
+-      return {{}, true};
+-  }
+-  if (size == text.size())
+-    return {{}, true};
+-  auto choice = Parse(std::string_view(text).substr(0, size));
+-  return choice ? Saved{std::move(*choice)} : Saved{{}, true};
++  return SOUND::LoadChoice<Equalizer>(file);
+ }
+ 
+ bool SaveChoice(const std::string& file, const Choice& choice)
+ {
+-  const CFileHandle folder(
+-      open(file.substr(0, file.rfind('/') + 1).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+-  if (!folder)
+-    return false;
+-  if (LoadChoice(file).damaged && rename(file.c_str(), (file + ".damaged").c_str()) != 0)
+-    return false;
+-  if (!choice.filters)
+-    return (unlink(file.c_str()) == 0 || errno == ENOENT) && fsync(folder) == 0;
+-
+-  const auto body = (choice.on ? " on " : " off ") +
+-                    std::to_string(std::lround(choice.filters->loweredDb * 10)) + "\n" +
+-                    choice.filters->text;
+-  const auto next = file + ".new";
+-  unlink(next.c_str());
+-  if (Write(next, std::string(TITLE) + Digits(body) + body) &&
+-      rename(next.c_str(), file.c_str()) == 0)
+-    return fsync(folder) == 0;
+-  unlink(next.c_str());
+-  return false;
+-}
+-
+-void CSaveNewest::Want(const std::string& file, Choice choice)
+-{
+-  const std::lock_guard lock(m_lock);
+-  m_wanted.insert_or_assign(file, Wanted{std::move(choice), ++m_turn});
+-}
+-
+-bool CSaveNewest::Write(const std::string& file)
+-{
+-  const std::lock_guard one(m_writing);
+-  std::unique_lock lock(m_lock);
+-  const auto found = m_wanted.find(file);
+-  if (found == m_wanted.end())
+-    return true;
+-  const Wanted wanted = found->second;
+-  lock.unlock();
+-  if (!m_save(file, wanted.choice))
+-    return false;
+-  lock.lock();
+-  // (a newer one that came meanwhile is still to be saved)
+-  if (const auto now = m_wanted.find(file); now != m_wanted.end() && now->second.turn == wanted.turn)
+-    m_wanted.erase(now);
+-  return true;
+-}
+-
+-bool CSaveNewest::Write()
+-{
+-  std::vector<std::string> files;
+-  {
+-    const std::lock_guard lock(m_lock);
+-    for (const auto& [file, wanted] : m_wanted)
+-      files.push_back(file);
+-  }
+-  bool all = true;
+-  for (const auto& file : files)
+-    all = Write(file) && all;
+-  return all;
+-}
+-
+-std::string OwnFile(const std::string& file, const std::string& key)
+-{
+-  return key.empty() ? file : file.substr(0, file.rfind('.')) + '-' + key + ".txt";
++  return SOUND::SaveChoice<Equalizer>(file, choice);
+ }
+ 
+ Control::Own LoadOwn(const std::string& file, std::vector<std::string>& damaged)
+ {
+-  Control::Own own;
+-  const auto folder = file.substr(0, file.rfind('/') + 1);
+-  const std::unique_ptr<DIR, decltype([](DIR* d) { closedir(d); })> names(opendir(folder.c_str()));
+-  while (const auto* entry = names ? readdir(names.get()) : nullptr)
+-  {
+-    const std::string path = folder + entry->d_name;
+-    if (path.size() != OwnFile(file, std::string(DIGITS, '0')).size())
+-      continue;
+-    const auto key = path.substr(path.size() - DIGITS - 4, DIGITS);
+-    if (path != OwnFile(file, key) ||
+-        key.find_first_not_of("0123456789abcdef") != std::string::npos)
+-      continue;
+-    auto saved = LoadChoice(path);
+-    if (saved.damaged)
+-      damaged.push_back(path);
+-    else if (saved.choice.filters)
+-      own[key] = std::move(saved.choice);
+-  }
+-  return own;
++  return SOUND::LoadOwn<Equalizer>(file, damaged);
+ }
+-} // namespace AE::PEQ
+ #endif
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqStore.h b/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
+index 477f4fd748e1add74f7be93aba9d2fe3add39fa8..4737e5b99749ceb56df57686eb7ef20a4735d4d3 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
+@@ -8,66 +8,22 @@
+ 
+ #pragma once
+ 
++#include "AEPcmStore.h"
+ #include "AEPeqControl.h"
+ 
+-#include <cstdint>
+-#include <functional>
+-#include <map>
+-#include <mutex>
+ #include <string>
+-#include <utility>
+ #include <vector>
+ 
+ namespace AE::PEQ
+ {
+ #if defined(TARGET_LINUX)
+-// The choice of one user, in one file of the profile folder. It holds the text
+-// of the filters, so that the original file and its USB drive can go away.
+-// Neither function belongs in the audio thread.
+-struct Saved
+-{
+-  Choice choice;
+-  bool damaged{false}; // There is a file, and nothing in it can be trusted.
+-};
++// The filters of one user, in files of the profile folder (AEPcmStore.h). They hold
++// the text of the filters. None of these functions belongs in the audio thread.
++using Saved = SOUND::Saved<Equalizer>;
++using SOUND::OwnFile;
+ [[nodiscard]] Saved LoadChoice(const std::string& file);
+-
+-// All of it or nothing: until the new file is on the disk, the last one stays.
+-// A damaged one is kept with another name. No filters means no file.
+ [[nodiscard]] bool SaveChoice(const std::string& file, const Choice& choice);
+-
+-// What each file is to say, of the last one who asked. Whoever saves takes what
+-// is wanted at that moment, and there is one at a time: of two changes in a row,
+-// the old one is never what stays. The threads that save can be any.
+-class CSaveNewest
+-{
+-public:
+-  using Save = std::function<bool(const std::string&, const Choice&)>;
+-  explicit CSaveNewest(Save save = SaveChoice) : m_save(std::move(save)) {}
+-
+-  void Want(const std::string& file, Choice choice);
+-  // Until it is on the disk. True: the file says what was wanted last, also if
+-  // somebody else saved it. What fails is still wanted.
+-  [[nodiscard]] bool Write(const std::string& file);
+-  // The same for every file that has something to say.
+-  [[nodiscard]] bool Write();
+-
+-private:
+-  struct Wanted
+-  {
+-    Choice choice;
+-    uint64_t turn;
+-  };
+-  const Save m_save;
+-  std::mutex m_lock; // of m_wanted, for a moment
+-  std::mutex m_writing; // one file at a time, for as long as the disk takes
+-  std::map<std::string, Wanted> m_wanted;
+-  uint64_t m_turn{0};
+-};
+-
+-// An output that has its own has another file beside that one, by its key. No key:
+-// the same file.
+-[[nodiscard]] std::string OwnFile(const std::string& file, const std::string& key);
+-// All of them. The files that cannot be trusted are named, and left out.
++using CSaveNewest = SOUND::SaveNewest<Equalizer>;
+ [[nodiscard]] Control::Own LoadOwn(const std::string& file, std::vector<std::string>& damaged);
+ #endif
+ } // namespace AE::PEQ
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index 79feb47be01d425d1c1bf8e9abb17c7a5ce60a8b..86769cf140ec1ae0cfa287f5867d05dd40bd5018 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -84,7 +84,7 @@ int Select(const std::string& title, const std::vector<std::string>& items, int
+   return list->IsConfirmed() && index >= 0 && static_cast<size_t>(index) < items.size() ? index : -1;
+ }
+ 
+-Control* Equalizer()
++Control* Engaged()
+ {
+   auto* engine = dynamic_cast<ActiveAE::CActiveAE*>(CServiceBroker::GetActiveAE());
+   return engine ? &engine->Equalizer() : nullptr;
+@@ -110,7 +110,7 @@ struct Dialog
+ {
+   std::shared_ptr<const std::string> session;
+ 
+-  Control* Engine() const { return session == Session() ? Equalizer() : nullptr; }
++  Control* Engine() const { return session == Session() ? Engaged() : nullptr; }
+ 
+   std::optional<Action> Choose(const std::vector<Action>& actions, const Control::State& state) const
+   {
+@@ -306,7 +306,7 @@ Control* Usable()
+ {
+   const auto settings = CServiceBroker::GetSettingsComponent();
+   const auto profiles = settings ? settings->GetProfileManager() : nullptr;
+-  return Session() && profiles && profiles->GetReadyProfileId() >= 0 ? Equalizer() : nullptr;
++  return Session() && profiles && profiles->GetReadyProfileId() >= 0 ? Engaged() : nullptr;
+ }
+ } // namespace
+ 
+@@ -399,7 +399,7 @@ void ShowEqualizer()
+ void EnterProfile()
+ {
+ #if defined(TARGET_LINUX)
+-  auto* control = Equalizer();
++  auto* control = Engaged();
+   if (!control)
+     return;
+   const auto session = control->Get().session;
+@@ -429,7 +429,7 @@ void EnterProfile()
+ 
+ void LeaveProfile()
+ {
+-  if (auto* control = Equalizer())
++  if (auto* control = Engaged())
+     control->Leave();
+ }
+ } // namespace AE::PEQ
