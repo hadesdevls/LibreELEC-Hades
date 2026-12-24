@@ -17,15 +17,21 @@ namespace Hades.Installer
         // How tall the window is: WindowHeight, or more where a translation needs it (Flow, BuildDone). It stays so for the language
         // and the scale (LayoutAll and SetTexts start it again), so that the window does not jump as the choices change.
         int windowHigh = WindowHeight;
+        bool made;               // the window has its texts and its image: only from then on is it worth laying it out
 
         internal static void R(Control c, int x, int y, int w, int h) { c.SetBounds(Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(h)); }
+
+        // how tall a text is at that width (never less than least)
+        static int Tall(Say text, int w, int least)
+        {
+            return Math.Max(least, (int)Math.Ceiling(Ui.TextHeight(text, Ui.S(w)) / Ui.Scale));
+        }
 
         // a text as tall as it is at that width (never less than least); its foot
         internal static int T(Say text, int x, int y, int w, int least = 0)
         {
-            R(text, x, y, w, Math.Max(1, least));
-            int tall = Math.Max(least, (int)Math.Ceiling(Ui.TextHeight(text) / Ui.Scale));
-            text.Height = Ui.S(tall) + 1;
+            int tall = Tall(text, w, least);
+            text.SetBounds(Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(tall) + 1);
             return y + tall;
         }
 
@@ -105,15 +111,16 @@ namespace Hades.Installer
         // Where the words of the black panel end, over its buttons
         int HeroFoot { get { return 20 + 58 + 18 + (updates ? 48 + 10 : 0); } }
 
-        // Links one after another in a row, and in more rows where they do not fit; the foot of the last (unscaled)
-        static int Links(int x, int y, int width, params LinkLabel[] links)
+        // Links one after another in a row, and in more rows where they do not fit; the foot of the last (unscaled). put: they go there (else
+        // it is only worked out)
+        static int Links(bool put, int x, int y, int width, params LinkLabel[] links)
         {
             int at = Ui.S(x), top = y;
             foreach (LinkLabel link in links)
             {
                 int w = Math.Min(Ui.S(width), Ui.LabelWidth(link) + Ui.S(6));
                 if (at > Ui.S(x) && at + w > Ui.S(x + width)) { at = Ui.S(x); top += 24; }
-                link.SetBounds(at, Ui.S(top), w, Ui.S(24));
+                if (put) link.SetBounds(at, Ui.S(top), w, Ui.S(24));
                 at += w + Ui.S(18);
             }
             return top + 24;
@@ -121,10 +128,11 @@ namespace Hades.Installer
 
         // Where everything goes, and how tall the window is. What a translation makes taller than the English pushes down what is under it
         // (every text is read whole, in every language); the list gives up the room that it does not need, and past that the window grows, and
-        // stays that tall (windowHigh).
+        // stays that tall (windowHigh). It runs each time that something changes, so each thing goes straight to its place: what stays where
+        // it was is not moved, nor drawn, again.
         void Flow()
         {
-            if (done) return;
+            if (done || !made) return;
             var disk = list.SelectedItem as DiskInfo;
             bool internalPlace = Where == Place.Internal, has = disk != null && disk.HasHades;
             bool volumes = internalPlace && beside.Checked && disk != null && !has;
@@ -133,22 +141,18 @@ namespace Hades.Installer
 
             // the image: its name and what is known of it, and at the right the two ways to have another. In a language whose buttons are
             // wide they give part of their sides to the name, which says the version.
-            int words = 0;
+            int words = 0, another = 0, get = 0;
             for (int less = 0; less <= 16; less += 16)
             {
-                int right = Ui.S(Main - 14);
-                foreach (PillButton b in new[] { imageButton, download })
-                {
-                    int w = Math.Max(Ui.S(110), Ui.ButtonWidth(b) - Ui.S(less));
-                    b.SetBounds(right - w, 0, w, Ui.S(44));
-                    right -= w + Ui.S(10);
-                }
-                words = (int)(right / Ui.Scale) - 54;
+                another = Math.Max(Ui.S(110), Ui.ButtonWidth(imageButton) - Ui.S(less));
+                get = Math.Max(Ui.S(110), Ui.ButtonWidth(download) - Ui.S(less));
+                words = (int)((Ui.S(Main - 14) - another - get - 2 * Ui.S(10)) / Ui.Scale) - 54;
                 if (Ui.OneLine(null, imageName.Text, imageName.Font, Installer.Say.Line) <= Ui.S(words)) break;
             }
             R(imageName, 54, 13, words, 26);
             int tall = Math.Max(72, T(imageLabel, 54, 38, words, 20) + 14);
-            foreach (PillButton b in new[] { imageButton, download }) b.Top = (Ui.S(tall) - b.Height) / 2;
+            imageButton.SetBounds(Ui.S(Main - 14) - another, (Ui.S(tall) - Ui.S(44)) / 2, another, Ui.S(44));
+            download.SetBounds(imageButton.Left - Ui.S(10) - get, imageButton.Top, get, Ui.S(44));
             R(imageBox, 0, y, Main, tall);
             imageBox.Invalidate();
             y += tall + 12;
@@ -167,15 +171,14 @@ namespace Hades.Installer
             int under = 0, way = 0, label = 0;
             if (internalPlace)
             {
-                R(beside, 14, 0, 286, 58);
-                R(whole, 310, 0, 286, 58);
+                beside.Width = whole.Width = Ui.S(286);
                 way = Math.Max(beside.Needed(58), whole.Needed(58));
                 under += way + 10;
             }
             if (volumes)
             {
-                R(volumeLabel, 18, 0, 330, 20);
-                R(sizeLabel, 372, 0, 220, 20);
+                volumeLabel.Width = Ui.S(330);
+                sizeLabel.Width = Ui.S(220);
                 label = Math.Max(Ui.Grown(volumeLabel, 20, 200), Ui.Grown(sizeLabel, 20, 200));
                 under += label + 4 + 32 + 10;
             }
@@ -183,10 +186,10 @@ namespace Hades.Installer
             hint.Visible = !Uefi;
             hint.Font = Ui.F(15f);
             hint.ForeColor = Ui.Soft;
-            int hinted = Uefi ? 0 : T(hint, 18, 0, Main - 36, 20);
+            int hinted = Uefi ? 0 : Tall(hint, Main - 36, 20);
             if (hinted > 0) under += hinted + 6;
             LinkLabel[] links = internalPlace ? new[] { missing, details, remove } : has ? new[] { missing, remove } : new[] { missing };
-            int rows = Links(18, 0, Main - 36 - 60, links);
+            int rows = Links(false, 18, 0, Main - 36 - 60, links);
             int foot = Math.Max(40, rows + 4) + 12;
             int least = DriveList.Row * 2 - 8;
             const int options = 66;
@@ -222,7 +225,7 @@ namespace Hades.Installer
                 R(sizeUnit, 476, at + 4, 80, 24);
             }
             if (hinted > 0) R(hint, 18, at, Main - 36, hinted + 1);
-            Links(18, room - foot + 8, Main - 36 - 60, links);
+            Links(true, 18, room - foot + 8, Main - 36 - 60, links);
             R(refresh, Main - 14 - 40, room - 12 - 40, 40, 40);
             y += room + 12;
             R(moreOptions, 0, y, Main, options);
@@ -230,16 +233,14 @@ namespace Hades.Installer
             // the options
             R(back, 0, 0, 44, 44);
             int head = Math.Max(44, T(optionsTitle, 58, 4, Main - 58, 36)) + 14;
-            R(secureBox, 12, 14, Main - 24, 64);
-            int one = secureBox.Needed(64);
-            secureBox.Height = Ui.S(one);
-            R(diagnostics, 12, 14 + one + 8, Main - 24, 64);
-            int two = diagnostics.Needed(64);
-            diagnostics.Height = Ui.S(two);
+            secureBox.Width = diagnostics.Width = Ui.S(Main - 24);
+            int one = secureBox.Needed(64), two = diagnostics.Needed(64);
+            R(secureBox, 12, 14, Main - 24, one);
+            R(diagnostics, 12, 14 + one + 8, Main - 24, two);
             R(optionsBox, 0, head, Main, 14 + one + 8 + two + 14);
 
             // the black panel, as tall as the page; what it says must fit between the eclipse and its buttons
-            R(hero, Left0 + Main + Between, Edge, Side, windowHigh - 2 * Edge);
+            hero.Width = Ui.S(Side);
             int says = (int)Math.Ceiling(hero.WordsHeight(null) / Ui.Scale) + HeroFoot + 24;
             if (says > windowHigh - 2 * Edge) windowHigh = says + 2 * Edge;
             Stand();
@@ -267,12 +268,11 @@ namespace Hades.Installer
             int y = 86;
             foreach (RailButton b in new[] { railInstall, railTools })
             {
-                R(b, 12, y, 100, 68);
-                b.Height = Ui.S(b.Needed(68));
+                b.Width = Ui.S(100);
+                R(b, 12, y, 100, b.Needed(68));
                 y += (int)(b.Height / Ui.Scale) + 6;
             }
-            R(railLanguage, 12, 0, 100, 68);
-            R(railRestart, 12, 0, 100, 68);
+            railLanguage.Width = railRestart.Width = Ui.S(100);
             int below = railLanguage.Needed(68), above = railRestart.Needed(68);
             R(railLanguage, 12, windowHigh - 14 - below, 100, below);
             R(railRestart, 12, windowHigh - 14 - below - 4 - above, 100, above);

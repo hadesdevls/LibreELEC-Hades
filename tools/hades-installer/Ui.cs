@@ -352,11 +352,14 @@ namespace Hades.Installer
         }
 
         // The height that a label needs for its text, wrapped at its width as Windows wraps it in a label, with its padding
-        public static int TextHeight(Label label)
+        public static int TextHeight(Label label) { return TextHeight(label, label.ClientSize.Width); }
+
+        // ... at another width than it has (pixels)
+        public static int TextHeight(Label label, int width)
         {
             TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl |
                                     (label.UseMnemonic ? TextFormatFlags.Default : TextFormatFlags.NoPrefix);
-            return TextRenderer.MeasureText(label.Text, For(label.Text, label.Font), new Size(label.ClientSize.Width - label.Padding.Horizontal, int.MaxValue),
+            return TextRenderer.MeasureText(label.Text, For(label.Text, label.Font), new Size(width - label.Padding.Horizontal, int.MaxValue),
                                             flags).Height + label.Padding.Vertical;
         }
 

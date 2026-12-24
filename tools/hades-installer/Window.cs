@@ -160,6 +160,7 @@ namespace Hades.Installer
         {
             if (!Ui.FixedScale) Ui.Scale = Ui.Fitted(Ui.SystemScale(), Screen.FromPoint(Cursor.Position).WorkingArea);
             Ui.Apply();
+            hero.Prepare(Ui.S(Side), Ui.S(windowHigh - 2 * Edge));
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -247,7 +248,8 @@ namespace Hades.Installer
             LayoutAll();
             SetTexts();
             SetImage(image);
-            LoadDisks();
+            made = true;
+            LoadDisks(); // (which says what is known, and lays the window out)
         }
 
         // Another page, from the bar at the left or from a button of this one (not while a disk is worked on: the page of the work stays)

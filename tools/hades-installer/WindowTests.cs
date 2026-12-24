@@ -55,6 +55,16 @@ namespace Hades.Installer
             return all;
         }
 
+        static void Watch(Control of, EventHandler went)
+        {
+            foreach (Control c in of.Controls)
+            {
+                c.LocationChanged += went;
+                c.SizeChanged += went;
+                Watch(c, went);
+            }
+        }
+
         static void Look(string directory)
         {
             string language = L.Language;
@@ -114,7 +124,9 @@ namespace Hades.Installer
             MainForm.Test = data;
             try
             {
-                // what can be pressed or chosen says what it is, on every page and in every language
+                // what can be pressed or chosen says what it is, on every page and in every language; and the window laid out again with nothing
+                // new moves nothing (each move is drawn, and it is laid out at every change)
+                var moved = new List<string>();
                 var unnamed = new List<string>();
                 int named = 0;
                 foreach (string code in L.Codes)
@@ -135,11 +147,20 @@ namespace Hades.Installer
                                 else ++named;
                             }
                         };
+                        bool still = false;
+                        EventHandler went = delegate(object s, EventArgs e) { if (still) moved.Add(code + ": " + s.GetType().Name + " to " + ((Control)s).Bounds); };
+                        Watch(form, went);
                         look("install");
+                        still = true;
+                        form.ShowInstall();
+                        still = false;
                         form.ShowInternal();
                         Pump(delegate { return !form.Scanning; }, 60);
                         form.SelectFirst();
                         look("internal disk");
+                        still = true;
+                        form.ShowInstall();
+                        still = false;
                         form.ShowOptions();
                         look("options");
                         form.ShowDone(data.Disks[0], Place.Usb, false);
@@ -151,6 +172,9 @@ namespace Hades.Installer
                 L.Language = "en";
                 Check("everything that is pressed or chosen has a name for a screen reader (" + named + " of them, in every language)" +
                       (unnamed.Count > 0 ? "; NOT: " + string.Join("; ", unnamed.ToArray()) : ""), unnamed.Count == 0 && named > 15 * L.Codes.Length);
+
+                Check("the window laid out again with nothing new moves nothing, in every language" + (moved.Count > 0 ? "; MOVED: " + string.Join("; ", moved.ToArray()) : ""),
+                      moved.Count == 0);
 
                 // the disks are read away from the thread of the window: it opens without waiting for them, with nothing to press until they come
                 data.Slowly = true;

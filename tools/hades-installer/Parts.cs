@@ -590,12 +590,28 @@ namespace Hades.Installer
         public float DiscY = 127, DiscRadius = 80; // (unscaled) the eclipse, in the middle of its width
         Bitmap picture;
         string pictureOf;
+        System.Threading.Tasks.Task<Bitmap> coming; // the picture that another thread makes (Prepare), and of what size
+        string comingOf;
         const TextFormatFlags Flags = TextFormatFlags.Left | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
 
         public Hero()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             AccessibleRole = AccessibleRole.StaticText;
+        }
+
+        // How much of its height the picture takes, and what tells one picture from another
+        int High(int height) { return Math.Min(height, Ui.S((int)(DiscY + 3.6f * DiscRadius))); }
+        string Of(int width, int high) { return width + "x" + high + "|" + Ui.Scale + "|" + DiscY + "|" + DiscRadius; }
+
+        // The picture for a panel of that size, made by another thread while the window is made: it is there when the panel is first drawn
+        public void Prepare(int width, int height)
+        {
+            if (Ui.Contrast) return;
+            int high = High(height);
+            float x = width / 2f, y = Ui.Sf(DiscY), radius = Ui.Sf(DiscRadius);
+            comingOf = Of(width, high);
+            coming = System.Threading.Tasks.Task.Factory.StartNew(delegate { return Ui.Eclipse(width, high, x, y, radius); });
         }
 
         // The buttons on it, with the colours of now
@@ -652,14 +668,16 @@ namespace Hades.Installer
             using (GraphicsPath p = Ui.Round(new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), Ui.Sf(28)))
             {
                 using (var b = new SolidBrush(Ui.Hero)) g.FillPath(b, p);
-                int high = Math.Min(Height, Ui.S((int)(DiscY + 3.6f * DiscRadius)));
+                int high = High(Height);
                 if (!Ui.Contrast && Width > 0 && high > 0)
                 {
-                    if (picture == null || picture.Width != Width || picture.Height != high || pictureOf != Ui.Scale + "|" + DiscY + "|" + DiscRadius)
+                    string of = Of(Width, high);
+                    if (picture == null || pictureOf != of)
                     {
                         if (picture != null) picture.Dispose();
-                        picture = Ui.Eclipse(Width, high, Width / 2f, Ui.Sf(DiscY), Ui.Sf(DiscRadius));
-                        pictureOf = Ui.Scale + "|" + DiscY + "|" + DiscRadius;
+                        picture = coming != null && comingOf == of ? coming.Result : Ui.Eclipse(Width, high, Width / 2f, Ui.Sf(DiscY), Ui.Sf(DiscRadius));
+                        pictureOf = of;
+                        coming = null;
                     }
                     using (var b = new TextureBrush(picture, WrapMode.Clamp))
                     {
