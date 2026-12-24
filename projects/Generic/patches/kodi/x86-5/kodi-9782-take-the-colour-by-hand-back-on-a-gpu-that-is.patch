@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:52 +0000
+Subject: [PATCH] [Hades][Video] Take the colour by hand back on a GPU that is
+ too slow
+
+Where the graphics do not keep up with a video, the smoothing of bands
+went first, then the sharpness and then the upscaler. After them now
+goes the colour that the user gave the film, for the rest of that video,
+with a line in kodi.log and its reason in the state. What corrects the
+display is never taken back. Dolby Vision that is rebuilt steps down its
+own fidelity, as before.
+---
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 11 ++++--
+ .../VideoRenderers/PictureExtras.h            | 27 ++++++++-----
+ xbmc/windowing/gbm/PictureByHand.h            |  7 +++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 39 +++++++++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  9 ++++-
+ 5 files changed, 66 insertions(+), 27 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index e70d49e9a1695a2644dcf054558ab4f33f577f43..3d1d9b3fa1a052910b5f721779a198989f2b6da1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -2301,7 +2301,8 @@ void CLinuxRendererGLES::ExtrasTake(int index, bool field)
+   const bool failed = m_extrasGl && m_extrasGl->SharpenFailed();
+   m_sharpness = strength;
+   const bool sharp = ours && strength > 0.0f && !failed && !m_extras.Out(PE::Extra::SHARPNESS);
+-  m_extras.Has(bands && ours, sharp);
++  // (3.0: and the colour that the user gave the film, the last to go)
++  m_extras.Has(bands && ours, sharp, ours && window && window->HandColour() && !m_extras.Out(PE::Extra::COLOUR));
+ 
+   // the shaders made again where it changes what they write: their dither goes where the picture is sharpened, whose
+   // copy puts it, and comes where the bands of one are smoothed into the 8 bits of the window
+@@ -2474,9 +2475,13 @@ bool CLinuxRendererGLES::SharpEnd()
+ void CLinuxRendererGLES::ExtraTaken(KODI::PICTURE_EXTRAS::Extra extra, const std::string& measured) const
+ {
+   CLog::Log(LOGINFO, "Picture: the graphics do not keep up: {} for the rest of this video ({})",
+-            extra == KODI::PICTURE_EXTRAS::Extra::BANDS ? "its bands are not smoothed"
+-                                                        : "it is not sharpened",
++            extra == KODI::PICTURE_EXTRAS::Extra::BANDS       ? "its bands are not smoothed"
++            : extra == KODI::PICTURE_EXTRAS::Extra::SHARPNESS ? "it is not sharpened"
++                                                              : "it goes without the colour set by hand",
+             measured);
++  if (extra == KODI::PICTURE_EXTRAS::Extra::COLOUR)
++    if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
++      window->HandColourTooSlow();
+ }
+ 
+ double CLinuxRendererGLES::StretchNow()
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
+index f692984ad88f66341912105ffa32c52147e6c027..e70488f98d6a6839d950ea3a5552479b481e0f92 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
+@@ -229,6 +229,7 @@ enum class Extra
+ {
+   BANDS,
+   SHARPNESS,
++  COLOUR, //!< (3.0) the colour that the user gives the film (its saturation and its hue: dvbridge_colour.h)
+ };
+ 
+ /*!
+@@ -237,8 +238,8 @@ enum class Extra
+  * Measured as the filter of the chroma is (KODI::CHROMA::CStepDown: the GPU time of whole pictures or, without a
+  * timer, the refreshes that they miss; the same windows and the same marks). While a picture has any of them its
+  * time says nothing about the chroma or the upscaler alone, so these go first, one at a time and measured again after each: the bands,
+- * which nobody asked for by hand, then the sharpness. What is drawn as the video has it never pays for them. A thing taken back
+- * stays so until the video ends.
++ * which nobody asked for by hand, then the sharpness, and last the colour that the user gave the film. What is drawn as the
++ * video has it never pays for them. A thing taken back stays so until the video ends.
+  */
+ class CMeter
+ {
+@@ -249,11 +250,14 @@ public:
+   void Start(Measure measure)
+   {
+     m_measure = measure;
+-    m_bandsOut = m_sharpnessOut = false;
++    m_bandsOut = m_sharpnessOut = m_colourOut = false;
+     Again();
+   }
+ 
+-  bool Out(Extra extra) const { return extra == Extra::BANDS ? m_bandsOut : m_sharpnessOut; }
++  bool Out(Extra extra) const
++  {
++    return extra == Extra::BANDS ? m_bandsOut : extra == Extra::SHARPNESS ? m_sharpnessOut : m_colourOut;
++  }
+   bool Timing() const { return m_steps.Timing(); }
+   bool CountingRefreshes() const { return m_steps.CountingRefreshes(); }
+   //! Counts what is measured since what is measured changed: a result of another generation is of something else
+@@ -261,15 +265,16 @@ public:
+   const KODI::CHROMA::CStepDown::Window& Last() const { return m_steps.Last(); }
+ 
+   //! What the pictures have now: measured from the start where it changed
+-  void Has(bool bands, bool sharpness)
++  void Has(bool bands, bool sharpness, bool colour = false)
+   {
+-    if (bands == m_bands && sharpness == m_sharpness)
++    if (bands == m_bands && sharpness == m_sharpness && colour == m_colour)
+       return;
+     m_bands = bands;
+     m_sharpness = sharpness;
++    m_colour = colour;
+     Again();
+   }
+-  bool Any() const { return m_bands || m_sharpness; }
++  bool Any() const { return m_bands || m_sharpness || m_colour; }
+ 
+   //! A picture timed. \return what was taken back with it
+   std::optional<Extra> Timed(double ms, double periodMs)
+@@ -286,9 +291,9 @@ public:
+   {
+     if (!Any())
+       return std::nullopt;
+-    const Extra extra = m_bands ? Extra::BANDS : Extra::SHARPNESS;
+-    (extra == Extra::BANDS ? m_bandsOut : m_sharpnessOut) = true;
+-    (extra == Extra::BANDS ? m_bands : m_sharpness) = false;
++    const Extra extra = m_bands ? Extra::BANDS : m_sharpness ? Extra::SHARPNESS : Extra::COLOUR;
++    (extra == Extra::BANDS ? m_bandsOut : extra == Extra::SHARPNESS ? m_sharpnessOut : m_colourOut) = true;
++    (extra == Extra::BANDS ? m_bands : extra == Extra::SHARPNESS ? m_sharpness : m_colour) = false;
+     m_last = m_steps.Last();
+     Again();
+     return extra;
+@@ -309,8 +314,10 @@ private:
+   unsigned int m_generation = 0;
+   bool m_bands = false;
+   bool m_sharpness = false;
++  bool m_colour = false;
+   bool m_bandsOut = false;
+   bool m_sharpnessOut = false;
++  bool m_colourOut = false;
+ };
+ 
+ } // namespace KODI::PICTURE_EXTRAS
+diff --git a/xbmc/windowing/gbm/PictureByHand.h b/xbmc/windowing/gbm/PictureByHand.h
+index 1b67e5ec18c0e5c4b7b2db937da77d5e32e8055b..4d5ebbe5f6ebec6bb815d3999cdaa86c75b83660 100644
+--- a/xbmc/windowing/gbm/PictureByHand.h
++++ b/xbmc/windowing/gbm/PictureByHand.h
+@@ -347,13 +347,14 @@ enum class State
+   NOT_USABLE, //!< what is set cannot be used (its detail says why)
+   LOADING,
+   GPU_FAILED, //!< this GPU could not draw it
++  TOO_SLOW, //!< it draws it, and does not keep up with the video
+ };
+ 
+ //! The names that the page and kodi.log use
+ inline const char* StateId(State state)
+ {
+   static constexpr const char* ids[] = {"centre", "applied", "novideo", "tv", "prime", "asitis", "inhdr",
+-                                        "notmeasured", "metadata", "bad", "loading", "gpu"};
++                                        "notmeasured", "metadata", "bad", "loading", "gpu", "slow"};
+   return ids[static_cast<int>(state)];
+ }
+ 
+@@ -366,7 +367,7 @@ inline const char* PartId(Part part)
+ //! The words of a state (strings.po)
+ inline int StateWord(State state)
+ {
+-  static constexpr int words[] = {66820, 66821, 66830, 66822, 66823, 66824, 66730, 66825, 66826, 66827, 66828, 66829};
++  static constexpr int words[] = {66820, 66821, 66830, 66822, 66823, 66824, 66730, 66825, 66826, 66827, 66828, 66829, 66849};
+   return words[static_cast<int>(state)];
+ }
+ 
+@@ -394,6 +395,7 @@ struct Facts
+   std::array<One, PARTS> parts{};
+   bool steps = false; //!< the last picture had the steps that go on it (the fine adjustment, the files and the colour)
+   bool failed = false; //!< ... or this GPU could not draw them
++  bool colourOut = false; //!< ... or not keep up with the colour, which was taken back (KODI::PICTURE_EXTRAS::CMeter)
+   bool hdr10 = false; //!< an HDR10 picture: its light is that of its static metadata, or is measured
+   bool measured = false; //!< ... its scenes are measured
+ };
+@@ -425,6 +427,7 @@ inline State StateOf(Part part, const Facts& facts)
+       [[fallthrough]];
+     case Part::COLOUR:
+       return one.bad          ? State::NOT_USABLE
++             : part == Part::COLOUR && facts.colourOut ? State::TOO_SLOW
+              : one.loading    ? State::LOADING
+              : facts.failed   ? State::GPU_FAILED
+              : !facts.steps   ? State::LOADING
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 67caccda497b0761c027910d118aa3d641e0898e..3e3effac90f8904417abcc5ecee77efd60ca1061 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -5563,16 +5563,22 @@ void CWinSystemGbmGLESContext::PictureExtrasStart()
+                                               : KODI::PICTURE_EXTRAS::CMeter::Measure::NONE);
+   m_bridgeExtrasSerial = 0;
+   m_pictureTold = {};
++  if (m_handColourOut.exchange(false))
++    m_handChanges.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ bool CWinSystemGbmGLESContext::BridgeExtras(bool bands,
+                                              bool lowered,
+-                                             KODI::PICTURE_EXTRAS::Primaries primaries)
++                                             KODI::PICTURE_EXTRAS::Primaries primaries,
++                                             bool colour)
+ {
+   using KODI::PICTURE_EXTRAS::Extra;
+   const float strength =
+       lowered || m_bridgeExtras.Out(Extra::SHARPNESS) ? 0.0f : m_bridgeSharpness;
+-  m_bridgeExtras.Has(bands && !m_bridgeExtras.Out(Extra::BANDS), strength > 0.0f);
++  // (3.0: the colour that the user gave the film goes last, after the upscaler too)
++  m_bridgeExtras.Has(bands && !m_bridgeExtras.Out(Extra::BANDS), strength > 0.0f,
++                     colour && HandColour() && !m_bridgeExtras.Out(Extra::COLOUR) &&
++                         m_upscaleMethod.load(std::memory_order_relaxed) == 0);
+   m_dvConvertBridge->SetSharpness(strength, KODI::PICTURE_EXTRAS::Luma(primaries));
+   // (the edges of the chroma go with the first of them that is taken back: they cost the least)
+   m_dvConvertBridge->SetChromaEdges(m_bridgeChromaEdges && !m_bridgeExtras.Out(Extra::BANDS) &&
+@@ -5593,9 +5599,18 @@ void CWinSystemGbmGLESContext::BridgeExtraTaken(KODI::PICTURE_EXTRAS::Extra extr
+                                                  const std::string& why)
+ {
+   CLog::Log(LOGINFO, "Picture: the graphics do not keep up: {} for the rest of this video ({})",
+-            extra == KODI::PICTURE_EXTRAS::Extra::BANDS ? "its bands are not smoothed"
+-                                                        : "it is not sharpened",
++            extra == KODI::PICTURE_EXTRAS::Extra::BANDS       ? "its bands are not smoothed"
++            : extra == KODI::PICTURE_EXTRAS::Extra::SHARPNESS ? "it is not sharpened"
++                                                              : "it goes without the colour set by hand",
+             why);
++  if (extra == KODI::PICTURE_EXTRAS::Extra::COLOUR)
++    HandColourTooSlow();
++}
++
++void CWinSystemGbmGLESContext::HandColourTooSlow()
++{
++  m_handColourOut = true;
++  m_handChanges.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ bool CWinSystemGbmGLESContext::SdrLinkDropsTo8()
+@@ -7249,8 +7264,8 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+     ProfileMappingsReread();
+   m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
+-  // Hades: sharpened as it is copied, where that is asked for (PictureSharpness())
+-  const bool sharpened = BridgeExtras(false, false, ConversionPrimaries());
++  // Hades: sharpened as it is copied, where that is asked for (PictureSharpness()); and the colour set by hand (3.0)
++  const bool extras = BridgeExtras(false, false, ConversionPrimaries(), true);
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(),
+                                          GetOutputCodeBits());
+   // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
+@@ -7272,10 +7287,10 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   // HDR10 adaptation and the upscaler draw the same picture. Share one timer
+   // so a slow upscaler can be turned off without turning off the mapping.
+   // (Hades: and the sharpening, which goes before the upscaler: m_bridgeExtras)
+-  if (adapted || upscaling || sharpened)
++  if (adapted || upscaling || extras)
+   {
+     Hdr10AdaptTimerCollect();
+-    Hdr10AdaptTimerMark(true, adapted, upscaling, sharpened && BridgeExtrasNew(serial));
++    Hdr10AdaptTimerMark(true, adapted, upscaling, extras && BridgeExtrasNew(serial));
+   }
+   else
+     ConversionTimesDisjoint();
+@@ -7292,7 +7307,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+       (mapped || m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE) &&
+       m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
+                                         m_nHeight, UseLimitedColor(), &area, shiftX, shiftY);
+-  if (adapted || upscaling || sharpened)
++  if (adapted || upscaling || extras)
+     Hdr10AdaptTimerMark(false);
+   // Timestamp the completed picture once for the pass, HDR10 and scaler reports.
+   const auto now = std::chrono::steady_clock::now();
+@@ -7668,7 +7683,8 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+                                    plain.sdr == DVBRIDGE_PLAIN_HDR ||
+                                            plain.sdr_container == DVBRIDGE_PLAIN_PRIM_BT2020
+                                        ? KODI::PICTURE_EXTRAS::Primaries::BT2020
+-                                       : KODI::PICTURE_EXTRAS::Primaries::BT709);
++                                       : KODI::PICTURE_EXTRAS::Primaries::BT709,
++                                   true);
+   m_dvConvertBridge->SetConversionTarget(into, limited, sdrAsHdr10 ? 10 : GetOutputCodeBits());
+   if (!BridgeUpscaler())
+     return -1;
+@@ -7967,7 +7983,7 @@ const dvbridge_lut_chain* CWinSystemGbmGLESContext::LutFor(DISPLAY_LUT::Output o
+     hand.why[static_cast<size_t>(part)] = HandWhy(part, hand, video);
+   if (!take.lut)
+     dvbridge_fine_centre(&fine);
+-  if (!take.lut && output != Output::SDR_IN_HDR)
++  if ((!take.lut && output != Output::SDR_IN_HDR) || m_handColourOut)
+     colour = {};
+   if (!dvbridge_fine_neutral(&fine) || !dvbridge_colour_neutral(&colour) || m_handSteps.Fine() || m_handSteps.Colour())
+   {
+@@ -8043,6 +8059,7 @@ BY_HAND::Facts CWinSystemGbmGLESContext::HandFacts(const LutDecision& file,
+   of(Part::SPEED).set = speeds.rise > 0.0f || speeds.fall > 0.0f;
+   of(Part::PEAK).set = FilmPeak(video) > 0.0f;
+   of(Part::COLOUR).set = hand.colour;
++  facts.colourOut = m_handColourOut;
+   facts.hdr10 = m_handHdr10 == video && video != 0;
+   facts.measured = m_handMeasured == video && video != 0;
+   return facts;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index ddbd0fef63f5b5663ec0dab6975f7416f964eb61..b59cdc50340e21b0c4e08a9f1e5ffd34e3ac8373 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -524,6 +524,10 @@ public:
+   void PictureExtrasTold(const KODI::PICTURE_EXTRAS::Told& told) { m_pictureTold = told; }
+   //! Hades: ... the renderer is configured: what was taken back is tried again
+   void PictureExtrasStart();
++  //! Hades (3.0): whether the picture has the colour that the user gave the film (LutFor()), and that this GPU does not
++  //! keep up with it: the picture goes without it for the rest of the video (render thread)
++  bool HandColour() const { return m_handChain.part[DVBRIDGE_LUT_PART_COLOUR] != nullptr; }
++  void HandColourTooSlow();
+   //! Hades: ... whether it was taken back, where the graphics did not keep up with the pictures of the bridge
+   bool PictureExtraOut(KODI::PICTURE_EXTRAS::Extra extra) const { return m_bridgeExtras.Out(extra); }
+   //! Hades: ... whether an SDR picture leaves an Intel pipe at 8 bits, which drops what the window has between them
+@@ -1385,7 +1389,9 @@ private:
+   unsigned int m_bridgeExtrasSerial = 0; //!< the last picture timed with them
+   //! Sets the sharpness of the bridge's copies for the picture in hand (before SetConversionTarget()). \param lowered the
+   //! fidelity of the picture was lowered to keep up: it is not sharpened. \return the picture has something besides
+-  bool BridgeExtras(bool bands, bool lowered, KODI::PICTURE_EXTRAS::Primaries primaries);
++  //! \param colour the colour that the user gave the film counts among them (3.0): not for Dolby Vision rebuilt, whose
++  //! fidelity steps down with it, as for any other picture of it (CDVConvertStep)
++  bool BridgeExtras(bool bands, bool lowered, KODI::PICTURE_EXTRAS::Primaries primaries, bool colour = false);
+   //! ... whether this picture is a new one, to be timed with them
+   bool BridgeExtrasNew(unsigned int serial);
+   void BridgeExtraTaken(KODI::PICTURE_EXTRAS::Extra extra, const std::string& why);
+@@ -1467,6 +1473,7 @@ private:
+   unsigned int m_handVideo = 0;
+   dvbridge_hdr10_mapping m_handMapping{};
+   std::atomic<unsigned int> m_handChanges{1}; //!< PictureByHandChanged()
++  std::atomic<bool> m_handColourOut{false}; //!< HandColourTooSlow(), until the renderer is configured again
+   unsigned int m_handHdr10 = 0; //!< the video whose light is that of HDR10's static metadata (FilmPeakInto())
+   unsigned int m_handMeasured = 0; //!< ... and the one whose scenes are measured (SceneOf())
+   std::atomic<int64_t> m_lutHalfUntil{0}; //!< ShowLutHalf(): the steady clock's
