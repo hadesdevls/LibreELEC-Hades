@@ -43,12 +43,15 @@ class Monitor:
 
 class Player:
     played = []
+    journal = None    # what hades-check-restore would put back if the PC lost its power while a clip plays
+    at_play = []
 
     def __init__(self):
         self._on = False
 
     def play(self, path, windowed=False):
         Player.played.append((path, dict(SETTINGS)))
+        Player.at_play.append(hc.read_journal(Player.journal))
         self._on = True
         self._left = 3
 
@@ -355,6 +358,7 @@ try:
         SETTINGS.clear()
         SETTINGS.update(user or USER)
         Player.played.clear()
+        Player.at_play.clear()
         Dialog.script = list(script)
         Dialog.shown.clear()
         Window.props.clear()
@@ -366,10 +370,12 @@ try:
         DISPLAYS[:] = [('HDMI-A-1', 'GSM 0x5B9E LG TV SSCR2')] if displays else []
         KODI_NEW[:], KERNEL_NEW[:] = list(kodi), list(kernel)
         c = ui.CheckSetup(clips, os.path.join(work, 'st%d' % len(LOG)))
+        Player.journal = c.journal
         c.frame_packing('title')
         return c
 
     c = run([('select', 0)])
+    check(Player.at_play == [{P: 0, R: 0}], 'while it plays, the journal has what the user had: %r' % Player.at_play)
     check(len(Player.played) == 1 and {k: Player.played[0][1][k] for k in (P, F, R)} == {P: 1, F: 100, R: 2},
           'played in the preferred mode, the same as the video, the rate following it')
     check(SETTINGS == USER, 'every setting as it was after it, nothing else changed')

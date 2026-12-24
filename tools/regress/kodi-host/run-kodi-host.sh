@@ -2823,6 +2823,34 @@ PY
       rg_item check-nousb.without-9116 FAILED "it passes without 9116"
   else rg_item check-nousb.without-9116 FAILED "9116 does not reverse"; fi
   rg_rm $S/without-9116
+  # Hades: the cards of a picture, of the speakers and of passthrough of Check this setup (hades_check_ui.py, with
+  # stand-ins for Kodi), and mutations of it, each of which must fail a check
+  local m prog
+  L=$RG_W/logs/check-cards.log
+  rg_log "$L" $RG_PY $H/ux/check_cards_test.py $S/src/resources/lib
+  rg_item check-cards "$(rg_say "$(rg_pass "$L" '^ALL PASSED$')")" "$(rg_rest "$(rg_pass "$L" '^ALL PASSED$')") ($(grep -c '^ok:' $L) ok)"
+  while IFS='|' read -r m prog; do
+    rg_fresh $S/cards-mut && cp -a $S/src/. $S/cards-mut/
+    sed -i -e "$prog" $S/cards-mut/resources/lib/hades_check_ui.py
+    if cmp -s $S/cards-mut/resources/lib/hades_check_ui.py $S/src/resources/lib/hades_check_ui.py; then
+      rg_item check-cards.$m FAILED "its text is no longer there"; continue
+    fi
+    L=$RG_W/logs/check-cards.$m.log
+    rg_log "$L" $RG_PY $H/ux/check_cards_test.py $S/cards-mut/resources/lib
+    rg_item check-cards.$m "$(rg_say "$(rg_fails "$L" -)")" "$(rg_rest "$(rg_fails "$L" -)")"
+  done <<'MUT'
+journal|s/^        hc.write_journal(self.journal, before)$/        pass/
+format|s/^                       s.get('hades.audio.format') == hc.SINK_FORMAT\[f\] for s in window/                       True for s in window/
+window|s/^            window = \[s for s in snapshots if .*/            window = snapshots/
+decoder|s/ s.get('decoder') == sound.get('kodi_decoder') / True /
+stopped|s/^                return hc.SKIPPED if state\['cancelled'\] else hc.NOT_SENT/                return hc.NOT_SENT/
+again|s/^            if seen != 2:$/            if True:/
+dark|s/^            dark = 4 - n if .*/            dark = n/
+smaller|s/^            if state\['smaller'\] and limited is None:/            if False:/
+first|s/^                if t < first or not values.get/                if not values.get/
+setting|s/^        layout = hc.walk_for_setting(.*/        layout = '7.1'/
+MUT
+  rg_rm $S/cards-mut
   # Hades: the card "3D: HDR" of Check this setup (hades_check.py and hades_check_ui.py of LibreELEC-settings-9097,
   # with stand-ins for Kodi; the file of each display's answer against Kodi's Stereo3DVideo.h), and the same with 9097
   # reversed, which must fail

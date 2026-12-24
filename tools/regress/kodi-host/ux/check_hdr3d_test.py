@@ -43,12 +43,15 @@ class Monitor:
 
 class Player:
     played = []
+    journal = None    # what hades-check-restore would put back if the PC lost its power while the clip plays
+    at_play = []
 
     def __init__(self):
         self._on = False
 
     def play(self, path, windowed=False):
         Player.played.append((path, dict(SETTINGS)))
+        Player.at_play.append(hc.read_journal(Player.journal))
         self._on = True
         self._left = 3
 
@@ -239,6 +242,7 @@ try:
         SETTINGS.clear()
         SETTINGS.update(user or USER)
         Player.played.clear()
+        Player.at_play.clear()
         Dialog.script = list(script)
         Dialog.shown.clear()
         Window.props.clear()
@@ -246,12 +250,15 @@ try:
                              'hades.out.mode': '1920x1080 23.976 Hz', 'hades.sum.head': 'hdr10'})
         DISPLAYS[:] = [('HDMI-A-1', 'GSM 0x5B9E LG TV')] if displays else []
         c = ui.CheckSetup(clips, os.path.join(work, 'st%d' % len(LOG)))
+        Player.journal = c.journal
         c.hdr_3d('title')
         return c
 
     c = run([('select', 0)])
     check(len(Player.played) == 1 and {k: Player.played[0][1][k] for k in (P, F, R, C)} == {P: 1, F: 100, R: 2, C: 1},
           'played in the display\'s 3D layout, with HDR asked for')
+    check(Player.at_play == [{P: 0, R: 0, C: 0}],
+          'while it plays, the journal has what the user had in each setting changed: %r' % Player.at_play)
     check(SETTINGS == USER and not os.path.exists(c.journal), 'every setting as it was after it, the journal gone')
     check(dict(hc.read_hdr3d(hc.HDR3D_MEMORY)) == {'GSM / LG TV': 'hdr'} and
           'kept=hdr' in c.results[-1]['facts'], 'seen in 3D and in HDR: kept as hdr for that display')

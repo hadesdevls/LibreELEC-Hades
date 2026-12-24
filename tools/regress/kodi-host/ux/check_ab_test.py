@@ -40,12 +40,15 @@ class Monitor:
 
 class Player:
     played = []
+    journal = None    # what hades-check-restore would put back if the PC lost its power while a clip plays
+    at_play = []
 
     def __init__(self):
         self._on = False
 
     def play(self, path, windowed=False):
         Player.played.append((path, dict(SETTINGS)))
+        Player.at_play.append(hc.read_journal(Player.journal))
         self._on = True
         self._left = 2
 
@@ -224,6 +227,7 @@ try:
         SETTINGS.update(user or hc.ab_values('hades', avail))
         SETTINGS['other.setting'] = 7
         Player.played.clear()
+        Player.at_play.clear()
         Dialog.script = list(script)
         Dialog.shown.clear()
         Window.props.clear()
@@ -232,6 +236,7 @@ try:
         ui.random.SystemRandom = lambda: types.SimpleNamespace(random=lambda: 0.3 if flip else 0.7)
         state = os.path.join(work, 'st%d' % len(LOG))
         c = ui.CheckSetup(clips, state)
+        Player.journal = c.journal
         c.ab('title')
         return c, state
 
@@ -241,6 +246,7 @@ try:
     check([p[1]['videoscreen.hadesdvl5form'] for p in Player.played] == [2, 0], 'A played as licensed players send, B as Hades')
     check(SETTINGS['videoscreen.hadesdvl5form'] == 2 and SETTINGS['videoscreen.hadesdvtransport'] == 0,
           'yes to the offer: the licensed form set')
+    check(Player.at_play == [before] * 2, 'while each plays, the journal has the settings of the user')
     check(SETTINGS['other.setting'] == 7, 'nothing else changed')
     check(not os.path.exists(c.journal), 'the journal gone')
     a = json.load(open(os.path.join(state, hc.AB_RESULTS_NAME)))['answers'][-1]
