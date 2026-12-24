@@ -237,7 +237,10 @@ namespace Hades.Installer
             int one = secureBox.Needed(64), two = diagnostics.Needed(64);
             R(secureBox, 12, 14, Main - 24, one);
             R(diagnostics, 12, 14 + one + 8, Main - 24, two);
-            R(optionsBox, 0, head, Main, 14 + one + 8 + two + 14);
+            ready.Width = Ui.S(Main);
+            int first = ready.Needed(76);
+            R(ready, 0, head, Main, first);
+            R(optionsBox, 0, head + first + 12, Main, 14 + one + 8 + two + 14);
 
             // the black panel, as tall as the page; what it says must fit between the eclipse and its buttons
             hero.Width = Ui.S(Side);

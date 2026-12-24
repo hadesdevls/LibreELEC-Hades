@@ -174,7 +174,7 @@ def main(installer, work, keys_dir):
         check('the grammar is that of Python 3.8', True)
     except SyntaxError as e:
         check(f'the grammar is that of Python 3.8 ({e})', False)
-    newer = re.findall(r'\.removeprefix\(|\.removesuffix\(|\bzoneinfo\b|\bgraphlib\b|\btomllib\b|itertools\.pairwise|'
+    newer = re.findall(r'\.removeprefix\(|\.removesuffix\(|(?:import|from) zoneinfo\b|\bzoneinfo\.[A-Za-z_]|\bgraphlib\b|\btomllib\b|itertools\.pairwise|'
                        r'\.bit_count\(|functools\.cache\b|\bExceptionGroup\b|\bTypeAlias\b|asyncio\.TaskGroup|'
                        r'\bdatetime\.UTC\b|\bkw_only\b|\bstrict=True\b|\bhashlib\.file_digest\b', text)
     check(f'no call of the standard library that is newer than Python 3.8 ({newer})', not newer)

@@ -66,6 +66,8 @@ namespace Hades.Installer
         // is read through, everything that the change needs (Sb; Sb.Known says whether it is all there and as it has to be).
         public int SecureState;
         public SbSystem Sb;
+        // Where the image takes what is left answered for its first start (Setup): the stretches of a file of its storage; null: it takes none
+        public Ext4File Answers;
         // The identifiers of the image that a disk gets its own of (Identity): what the scan found of them
         public IdScan Id = new IdScan();
     }
@@ -554,6 +556,7 @@ namespace Hades.Installer
                 secure.Finish();
                 plan.Sb = secure.S;
                 plan.SecureState = secure.S.Known || secure.S.HasSecureDir ? 1 : 2;
+                plan.Answers = Setup.Find(secure.S.Storage);
                 plan.Scanned = true;
             }
             return plan;
@@ -847,8 +850,9 @@ namespace Hades.Installer
         // ever did the later patch wins, and the switch is the one that goes later.
         // ids: the identifiers that the disk gets (Identity): the GUIDs of its partition table (table), the serial number of its boot partition
         // and, with no storage that the disk has already, the UUID of its storage; null: those of the image.
+        // answers: what the first start of a new installation finds answered (Setup); null: nothing, as the image has it.
         public static List<Patch> Patches(ImagePlan plan, bool inside, bool table, string storage, bool diagnostics,
-                                          BootChoices boot = null, SbBuild secure = null, Ids ids = null)
+                                          BootChoices boot = null, SbBuild secure = null, Ids ids = null, Setup answers = null)
         {
             var patches = new List<Patch>();
             if (storage != null) patches.AddRange(KeepStorage(plan, storage));
@@ -871,6 +875,7 @@ namespace Hades.Installer
                 patches.AddRange(DiagnosticsKernelLine(plan));
             }
             if (boot != null) patches.AddRange(BootMenus.Keep(plan, boot));
+            if (answers != null && answers.Any) patches.AddRange(answers.Patches(plan));
             return patches;
         }
 

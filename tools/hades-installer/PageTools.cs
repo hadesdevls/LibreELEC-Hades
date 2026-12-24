@@ -28,11 +28,14 @@ namespace Hades.Installer
             {
                 Back.Sign = "back";
                 Back.Outline = true;
-                Back.Click += delegate { Of.Go(Page.Tools); };
+                Back.Click += delegate { Of.Go(From); };
                 Controls.Add(Back);
             }
             Controls.Add(Title);
         }
+
+        // The page that it was opened from: there goes Back
+        protected virtual Page From { get { return Page.Tools; } }
 
         // The texts, in the language of now
         public virtual void Words() { Back.AccessibleName = L.T("Back"); }

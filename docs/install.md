@@ -30,6 +30,7 @@ It also does, as the installer for Windows does:
 - `repair` and an image (since 3.0): the system of a drive is written again from it, of the same release or of another one, keeping its settings, add-ons, boot choices and Secure Boot;
 - `update` and an update file (`.tar`): LibreELEC Hades on a drive is updated at its next start, keeping its settings and add-ons;
 - `remove` (since 3.0): takes LibreELEC Hades off a drive. Where the disk has something else, only its two partitions go;
+- `--leave-ready` with `write` (since 3.0): asks you here for what the first start would ask on the TV ([below](#leave-it-ready));
 - `this-pc`, `check` and `diagnostics` (since 3.0): what you will have with the graphics card and the display of this PC; whether a drive with LibreELEC Hades is whole, and its speed; and a copy of the diagnostics that it saved. None of them writes anything to a drive;
 - `write` to a whole disk inside the PC that your Linux does not use (not the disk it starts from, nor one with anything mounted, a swap, LVM, RAID or an encrypted volume on it): it shows the model, serial number, size and partitions of the disk, and to confirm you type ERASE, a space and the last 4 characters of its serial number;
 - `forget`: this PC forgets a drive that it starts with Secure Boot without asking (the drive keeps everything on it);
@@ -52,11 +53,22 @@ A Mac can still prepare the drive for your PC:
 
 A drive made so starts with Secure Boot turned off. For Secure Boot, use the installer for Windows or for Linux.
 
+## Leave it ready
+
+*Since 3.0, optional.* In *More options > Leave it ready* of both installers, or with `--leave-ready` in a terminal, you answer before you install what the first start would ask on the TV: the language, the time zone, the name on your network, the Wi-Fi and whether its folders are shared. LibreELEC Hades puts it in place in its first start and asks only for what you left empty. *The ones of this PC* fills in the language and the time zone.
+
+- **You type the password of the Wi-Fi.** The installers do not read the networks or the passwords that Windows or your Linux keep.
+- **Where it goes:** only onto the drive, inside its storage. LibreELEC Hades uses it once and overwrites it: the first-run wizard removes what is left. From then on the password of the Wi-Fi is where it would be if you had typed it on the TV.
+- **Who has the drive in hand** before its first start could read those answers or change them. They are data with a closed list: at most, another language, name, network or sharing; they cannot run anything, with Secure Boot or without it.
+- **Shared folders without a password of yours:** LibreELEC Hades makes one and shows it, as the wizard does.
+- **If the power goes** in the first start, at worst the answers are lost and the wizard asks on the TV, as always.
+- It is for a new installation. An update keeps what your LibreELEC Hades has, and an image from before 3.0 has no place for the answers: the installer says so and installs it as it is.
+
 ## The first start
 
 1. **Start the PC from the drive.** Restart the PC, open its boot menu (F8, F11, F12 or Esc on most PCs) and choose the drive.
 2. **Choose "Run"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
-3. **Answer the first-run wizard:** language, the name of the system, the network and the services. If you want to copy files to the system over the network, turn Samba on here; the wizard then shows the address, the user and the password that you need. SSH is a separate switch.
+3. **Answer the first-run wizard** (only what you did not [leave ready](#leave-it-ready)): language, the name of the system, the network and the services. If you want to copy files to the system over the network, turn Samba on here; the wizard then shows the address, the user and the password that you need. SSH is a separate switch.
 4. **Tell LibreELEC Hades about your display.** *Your display* says what it found (the display, what it takes, a sound bar or receiver in between, the TV remote over HDMI-CEC) and asks only whether it is a projector (and how bright) and whether you want HDR videos as HDR or SDR. Going on without an answer changes nothing.
 
 <p align="center">

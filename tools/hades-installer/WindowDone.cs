@@ -120,7 +120,8 @@ namespace Hades.Installer
             if (!updated)
                 // (an image with hades-bootnext restarts into itself on UEFI; an older one, or a start by BIOS, goes by the boot order)
                 ends(step(L.T("Hades guides you from there"),
-                          L.T("The first time, Hades prepares its space and restarts by itself; if Windows starts, choose Hades again."), true), 0);
+                          L.Sentences(L.T("The first time, Hades prepares its space and restarts by itself; if Windows starts, choose Hades again."),
+                                      doneSetup ? L.T("Then it puts in place what you left ready and asks only the rest.") : ""), true), 0);
 
             // and the rest, for whoever wants it
             var more = new RowButton();

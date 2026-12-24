@@ -43,6 +43,10 @@ namespace Hades.Installer
         // (for the screenshots) the page of the options, and back
         public void ShowOptions() { Go(Page.Options); }
         public void ShowInstall() { Go(Page.Install); }
+        // (for the tests) whether a page was made, the image was read through, and which place of the bar is the one of now
+        public bool WasOpened(Page p) { return tools.ContainsKey(p); }
+        public bool ImageRead { get { return plan != null && plan.Scanned; } }
+        public bool InstallIsHere { get { return railInstall.Here && !railTools.Here; } }
         // (for the tests) "Look again", or the button of the page of a tool that reads
         public void LookAgain() { tool.Shown(); }
         public Control ToolShown { get { return tool; } }

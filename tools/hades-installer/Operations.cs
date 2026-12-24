@@ -113,26 +113,28 @@ namespace Hades.Installer
 
         // The whole disk for Hades: everything on it is erased and the image is written as it is (USB), or
         // with its boot menus and its partition table changed for a disk inside the PC. diagnostics: with
-        // the switch of its diagnostics turned on, and their kernel line (Engine.DiagnosticsKernelLine).
+        // the switch of its diagnostics turned on, and their kernel line (Engine.DiagnosticsKernelLine). answers: what its first start
+        // finds answered (Setup).
         public static WriteResult InstallWhole(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure = null,
-                                               Pace pace = null)
+                                               Pace pace = null, Setup answers = null)
         {
 #if HADES_TESTS
             if (Asked != null)
             {
                 Asked("whole " + place + " disk " + disk.Number + " <- " + System.IO.Path.GetFileName(plan.Path) + ", diagnostics " + diagnostics + ", secure " +
-                      (secure != null));
+                      (secure != null) + (answers != null ? ", answers " + answers.Fields() : ""));
                 return new WriteResult();
             }
 #endif
             try
             {
-                return InstallWholeCore(disk, plan, place, diagnostics, report, secure != null && secure.Enabled ? secure : null, pace);
+                return InstallWholeCore(disk, plan, place, diagnostics, report, secure != null && secure.Enabled ? secure : null, pace, answers);
             }
             finally { if (secure != null) secure.Dispose(); }
         }
 
-        static WriteResult InstallWholeCore(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure, Pace pace)
+        static WriteResult InstallWholeCore(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure, Pace pace,
+                                            Setup answers)
         {
             // (an image for a USB drive that has not been read through is, once: for the identifiers of its own that the disk gets
             // (Identity), which are wherever its menus name its partitions; and with them where its kernel line of the diagnostics
@@ -141,7 +143,7 @@ namespace Hades.Installer
             report(0, L.T("Preparing the disk..."));
             SbBuild build = secure != null ? secure.PrepareInstall(plan) : null;
             Ids ids = Identity.New(plan, true);
-            List<Patch> patches = Engine.Patches(plan, place == Place.Internal, true, null, diagnostics, null, build, ids);
+            List<Patch> patches = Engine.Patches(plan, place == Place.Internal, true, null, diagnostics, null, build, ids, answers);
             ImageFile.Confirm(plan.Path);
             DiskInfo now = Current(disk, place, plan.Size, Disks.Keeping(plan.Path), true);
             At("current");
@@ -285,25 +287,25 @@ namespace Hades.Installer
         // Hades next to what a disk already has: one of its volumes is made smaller, and two partitions
         // are added in the room that leaves. No file of the disk is touched.
         public static void InstallBeside(DiskInfo disk, PartitionInfo volume, long storageSize, ImagePlan plan, bool diagnostics,
-                                         Report report, SbJob secure = null, Pace pace = null)
+                                         Report report, SbJob secure = null, Pace pace = null, Setup answers = null)
         {
 #if HADES_TESTS
             if (Asked != null)
             {
                 Asked("beside disk " + disk.Number + " volume " + volume.Letter + " storage " + storageSize + " <- " + System.IO.Path.GetFileName(plan.Path) +
-                      ", diagnostics " + diagnostics + ", secure " + (secure != null));
+                      ", diagnostics " + diagnostics + ", secure " + (secure != null) + (answers != null ? ", answers " + answers.Fields() : ""));
                 return;
             }
 #endif
             try
             {
-                InstallBesideCore(disk, volume, storageSize, plan, diagnostics, report, secure != null && secure.Enabled ? secure : null, pace);
+                InstallBesideCore(disk, volume, storageSize, plan, diagnostics, report, secure != null && secure.Enabled ? secure : null, pace, answers);
             }
             finally { if (secure != null) secure.Dispose(); }
         }
 
         static void InstallBesideCore(DiskInfo disk, PartitionInfo volume, long storageSize, ImagePlan plan, bool diagnostics,
-                                      Report report, SbJob secure, Pace pace)
+                                      Report report, SbJob secure, Pace pace, Setup answers)
         {
             if (!plan.Scanned || !plan.StorageAnywhere)
                 throw new InvalidOperationException(L.T(
@@ -313,7 +315,7 @@ namespace Hades.Installer
             SbBuild build = secure != null ? secure.PrepareInstall(plan) : null;
             // (the GUIDs of the two partitions are Windows', which makes them)
             Ids ids = Identity.New(plan, false);
-            List<Patch> patches = Engine.Patches(plan, true, false, null, diagnostics, null, build, ids);
+            List<Patch> patches = Engine.Patches(plan, true, false, null, diagnostics, null, build, ids, answers);
             // (nothing is erased: the disk may be the one that this program or the image is on)
             ImageFile.Confirm(plan.Path);
             Keep keep = Disks.Keeping(plan.Path);

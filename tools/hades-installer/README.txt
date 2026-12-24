@@ -49,6 +49,11 @@ Installing
      what that drive holds now and what it will hold, to be sure it is the right one. At the end, the
      window tells you how to start Hades and how fast the drive is; "Good to know" says what each entry
      of its menu does.
+  To leave it ready: "More options", "Leave it ready". There you choose the language of Hades, the time
+  zone, its name on your network, the Wi-Fi and whether it shares its folders, and Hades does not ask for
+  them on the TV: what you leave empty, it asks. You type the password of the Wi-Fi: the installer does
+  not read the ones that Windows keeps. All of it goes only onto the drive, and Hades deletes it once it
+  has used it, in its first start. It is for a new installation: an update keeps what your Hades has.
   Films on a USB disk or stick: plug it in. Hades opens USB drives by itself, however it was installed.
 
 Starting Hades

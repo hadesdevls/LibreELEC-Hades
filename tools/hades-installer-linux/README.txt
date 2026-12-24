@@ -9,6 +9,8 @@ One Python program (Python 3.8 or newer, nothing else to install) that:
   - updates LibreELEC Hades on a drive, or repairs it, from the image of a release (repair), or leaves the update file
     of a release (.tar) on it for its next start (update); your settings and add-ons stay;
   - removes LibreELEC Hades from a drive (remove);
+  - leaves it ready, if you like: the language, the time zone, the name, the Wi-Fi and the shared folders are answered
+    here, and LibreELEC Hades does not ask for them on the TV (write --leave-ready);
   - says what you will have on this PC (this-pc), checks a drive (check) and copies the diagnostics that it saved
     (diagnostics), without writing anything to it;
   - downloads a release from GitHub, checked against its signature before it is kept;
@@ -54,6 +56,12 @@ Write a USB drive
      drive (for example sdb). Everything on it is erased.
 
   3. Start the PC from the drive (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker).
+
+With --leave-ready the program first asks you for the language of LibreELEC Hades, the time zone, its name on your
+network, the Wi-Fi and whether it shares its folders (in the window: More options, Leave it ready). LibreELEC Hades puts
+that in place in its first start and asks on the TV only for what you left empty. You type the password of the Wi-Fi: the
+program does not read the ones that your system keeps. All of it goes only onto the drive, and LibreELEC Hades deletes it
+once it has used it.
 
 
 Install on a disk inside the PC

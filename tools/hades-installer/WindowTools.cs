@@ -21,6 +21,7 @@ namespace Hades.Installer
                 case Page.Look: return new LookPage(this);
                 case Page.Check: return new CheckPage(this);
                 case Page.Diag: return new DiagPage(this);
+                case Page.Setup: return new SetupPage(this);
                 default: return new ToolsPage(this);
             }
         }
@@ -71,6 +72,11 @@ namespace Hades.Installer
         {
             foreach (ToolPage p in tools.Values) p.Words();
         }
+
+        // The page of what is left ready came, or goes: what was typed in it counts from then on
+        internal void AnswersChanged() { if (!busy) UpdateState(); }
+        // Whether the image that is chosen takes it (null: it is not known yet)
+        internal bool? TakesAnswers { get { return plan == null || !plan.Scanned ? (bool?)null : plan.Answers != null; } }
 
         // The drive that was chosen in the page of the tools
         internal DiskInfo ToolDrive

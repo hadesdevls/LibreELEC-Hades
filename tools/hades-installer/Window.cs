@@ -27,7 +27,7 @@ namespace Hades.Installer
     }
 
     // What the window shows, one at a time next to the bar at the left; from Tools on, the pages of WindowTools.cs
-    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag }
+    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag, Setup }
 
     sealed partial class MainForm : Form
     {
@@ -99,6 +99,8 @@ namespace Hades.Installer
         readonly Box optionsBox = new Box();
         readonly ThemedCheck diagnostics = new ThemedCheck();
         readonly ThemedCheck secureBox = new ThemedCheck();
+        readonly RowButton ready = new RowButton();      // what the first start finds answered (PageSetup.cs)
+        internal readonly Setup Answers = new Setup();
         // ... and at the right, on black, what is going to happen, with the buttons that do it
         readonly Hero hero = new Hero();
         readonly PillButton go = new PillButton();
@@ -145,6 +147,7 @@ namespace Hades.Installer
         bool diskSecure;         // the Hades of the chosen disk has its certificate of Secure Boot (HADES-SB.CER on its system partition)
         bool? secureAsked;       // what the user set the box of Secure Boot to; null: not touched, it follows the disk
         SbJob doneSecure;        // what the last panel says of Secure Boot (null: it was not asked for)
+        bool doneSetup;          // whether it was written with answers for its first start
         DiskInfo doneDisk;       // what the last panel says (ShowDone), to say it in the other language
         Place donePlace;
         bool doneUpdated;
@@ -220,7 +223,9 @@ namespace Hades.Installer
             diagnostics.Click += delegate { diagnosticsAsked = diagnostics.Checked; UpdateState(); };
             secureBox.Click += delegate { SecureClicked(); };
             optionsBox.Controls.AddRange(new Control[] { secureBox, diagnostics });
-            optionsPage.Controls.AddRange(new Control[] { back, optionsTitle, optionsBox });
+            ready.Sign = "ready";
+            ready.Click += delegate { Go(Page.Setup); };
+            optionsPage.Controls.AddRange(new Control[] { back, optionsTitle, ready, optionsBox });
 
             go.Click += delegate { Start(); };
             go.OnBlack = true;
@@ -274,8 +279,8 @@ namespace Hades.Installer
             stages.Visible = now == Page.Work;
             donePanel.Visible = now == Page.Done;
             ShowTool(now);
-            railInstall.Here = tool == null;
-            railTools.Here = tool != null;
+            railTools.Here = tool != null && now != Page.Setup;
+            railInstall.Here = !railTools.Here;
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -331,6 +336,7 @@ namespace Hades.Installer
             moreOptions.Text = optionsTitle.Text = L.T("More options");
             back.AccessibleName = L.T("Back");
             tips.SetToolTip(back, back.AccessibleName);
+            ready.Text = L.T("Leave it ready");
             secureBox.Text = L.T("Start with Secure Boot");
             diagnostics.Text = L.T("Save diagnostics");
             update.Text = L.T("Update");
@@ -951,6 +957,10 @@ namespace Hades.Installer
             bool canSecure = plan != null && plan.SecureState == 1;
             bool wantSecure = canSecure && (secureAsked ?? diskSecure);
 
+            // what the first start finds answered: the image is read through for it, to know where it takes it. The page of it asks for that
+            // too, so that it can say whether the image takes it
+            bool wantAnswers = Answers.Any, takesAnswers = plan == null || !plan.Scanned || plan.Answers != null;
+
             string problem = null;
             if (busy) problem = null;
             else if (noMatch) problem = OriginText(origin);
@@ -965,6 +975,10 @@ namespace Hades.Installer
             else if (internalPlace && (plan == null || !plan.Scanned)) problem = "";
             else if (wantSecure && (scanning || plan == null || !plan.Scanned))
                 problem = L.T("Reading the image to prepare Secure Boot...");
+            else if (wantAnswers && (scanning || plan == null || !plan.Scanned))
+                problem = L.T("Reading the image to leave it ready...");
+            else if (Answers.Any && !Answers.Fits)
+                problem = L.T("Something in “Leave it ready” is not complete: look at it in More options.");
             else if (internalPlace && !besideMode && disk.Kept != null)
             {
                 problem = disk.Kept.Length > 0
@@ -1024,19 +1038,23 @@ namespace Hades.Installer
                 ? L.T("Checking the image...")
                 : canSecure ? L.T("Only if this PC keeps Secure Boot turned on.")
                 : L.T("This image cannot: a more recent one is needed.");
+            string[] left = Answers.Said();
+            ready.Detail = left.Length == 0 ? L.T("The language, the time zone, the name, the Wi-Fi and the shared folders: Hades does not ask for them on the TV")
+                         : takesAnswers ? L.F("Left ready: {0}", L.List(left)) : Setup.TooOld;
             var on = new List<string>();
+            if (left.Length > 0 && takesAnswers) on.Add(ready.Text);
             if (secureBox.Checked) on.Add(secureBox.Text);
             if (diagnostics.Checked) on.Add(diagnostics.Text);
-            moreOptions.Detail = on.Count > 0 ? L.List(on.ToArray()) : L.T("Secure Boot and diagnostics");
+            moreOptions.Detail = on.Count > 0 ? L.List(on.ToArray()) : L.T("First start, Secure Boot and diagnostics");
             inside.Enabled = !busy && Uefi;
             beside.Enabled = whole.Enabled = volumeBox.Enabled = sizeBox.Enabled = !busy;
             empty.Text = list.Items.Count > 0 ? "" : reading > 0 ? L.T("Looking at the drives of this PC...") : usable ? Disks.NothingToOffer(excluded, Where) : "";
 
             // what is going to happen, on the black panel
             // (what cannot be done yet is all that it says then)
-            bool ready = usable && !noMatch && disk != null, blocked = problem != null && !has;
+            bool able = usable && !noMatch && disk != null, blocked = problem != null && !has;
             heroLines = new List<HeroLine>();
-            if (!ready) heroTitle = "LibreELEC Hades";
+            if (!able) heroTitle = "LibreELEC Hades";
             else if (has)
             {
                 heroTitle = L.T("Update this Hades");
@@ -1058,7 +1076,10 @@ namespace Hades.Installer
                 heroLines.Add(new HeroLine("shield", L.T("Windows and the other disks of this PC are not touched")));
             }
             if (blocked) heroLines.Clear();
-            else if (ready && Pc.SecureBoot == 1)
+            if (able && !blocked && !has && wantAnswers)
+                heroLines.Add(takesAnswers ? new HeroLine("ready", L.F("Left ready: {0}", L.List(left)))
+                                           : new HeroLine("note", Setup.TooOld, true));
+            if (able && !blocked && Pc.SecureBoot == 1)
                 heroLines.Add(wantSecure
                     ? new HeroLine("ok", L.T("Hades will start with Secure Boot: the first time, a blue screen asks you to accept its key, and this " +
                                              "program tells you how"))
@@ -1069,8 +1090,8 @@ namespace Hades.Installer
             ShowPage();
             if (tool != null) ArrangeTool();
             else Flow();
-            // Secure Boot needs the image read through, once (where the boot loader and the kernel are)
-            if (wantSecure && usable && !busy && plan != null && !plan.Scanned && !scanning) Scan();
+            // Secure Boot and what is left ready need the image read through, once (where the boot loader, the kernel and the answers are)
+            if ((wantSecure || wantAnswers || page == Page.Setup) && usable && !busy && plan != null && !plan.Scanned && !scanning) Scan();
         }
 
         // Why the image cannot be used, when it cannot.

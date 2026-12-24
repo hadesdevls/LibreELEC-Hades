@@ -102,6 +102,8 @@ namespace Hades.Installer
             ImagePlan chosen = plan;
             bool diagnose = diagnostics.Checked && chosen.SwitchOffset >= 0;
             SbJob secureJob = NewSecureJob(chosen);
+            Setup answers = NewAnswers(chosen);
+            string notes = L.Paragraphs(SecureNote(false), AnswersNote(answers));
             var pace = new Pace();
             if (!OriginAccepted(secureJob != null)) return;
 
@@ -109,22 +111,23 @@ namespace Hades.Installer
             {
                 if (choice == null || choice.Spare <= 0) return;
                 long storage = (long)sizeBox.Value * 1073741824L;
-                using (ConfirmForm confirm = AskBeside(disk, choice.Partition.Letter, storage + chosen.System.Size, SecureNote(false)))
+                using (ConfirmForm confirm = AskBeside(disk, choice.Partition.Letter, storage + chosen.System.Size, notes))
                     if (confirm.ShowDialog(this) != DialogResult.OK) return;
                 Log.Line("start beside: disk " + disk.Number + " " + disk.Name + ", volume " + choice.Partition.Letter + ", storage " + storage +
-                         (secureJob != null ? ", Secure Boot" : ""));
-                Run(delegate { Operations.InstallBeside(disk, choice.Partition, storage, chosen, diagnose, Report, secureJob, pace); },
-                    delegate { ShowDone(disk, place, false, null, secureJob, pace); });
+                         (secureJob != null ? ", Secure Boot" : "") + (answers != null ? ", answers: " + answers.Fields() : ""));
+                Run(delegate { Operations.InstallBeside(disk, choice.Partition, storage, chosen, diagnose, Report, secureJob, pace, answers); },
+                    delegate { doneSetup = answers != null; ShowDone(disk, place, false, null, secureJob, pace); });
                 return;
             }
 
             // (the button is off for such a disk, and Operations.InstallWhole looks at the disk again and refuses)
             if (disk.Kept != null) return;
-            using (ConfirmForm confirm = AskErase(disk, SecureNote(false)))
+            using (ConfirmForm confirm = AskErase(disk, notes))
                 if (confirm.ShowDialog(this) != DialogResult.OK) return;
-            Log.Line("start whole " + place + ": disk " + disk.Number + " " + disk.Name + " <- " + image + (secureJob != null ? ", Secure Boot" : ""));
-            Run(delegate { Operations.InstallWhole(disk, chosen, place, diagnose, Report, secureJob, pace); },
-                delegate { ShowDone(disk, place, false, null, secureJob, pace); });
+            Log.Line("start whole " + place + ": disk " + disk.Number + " " + disk.Name + " <- " + image + (secureJob != null ? ", Secure Boot" : "") +
+                     (answers != null ? ", answers: " + answers.Fields() : ""));
+            Run(delegate { Operations.InstallWhole(disk, chosen, place, diagnose, Report, secureJob, pace, answers); },
+                delegate { doneSetup = answers != null; ShowDone(disk, place, false, null, secureJob, pace); });
         }
 
         void StartUpdate()
@@ -183,6 +186,16 @@ namespace Hades.Installer
             return job;
         }
 
+        // What the first start of this install finds answered (null: nothing was answered, or the image is older than that, and nothing changes in
+        // what is written)
+        Setup NewAnswers(ImagePlan chosen) { return Answers.Any && Answers.Fits && chosen != null && chosen.Answers != null ? Answers.Copy() : null; }
+
+        // ... and what the questions before writing say of it
+        static string AnswersNote(Setup answers)
+        {
+            return answers == null ? "" : L.F("Left ready for its first start: {0}.", L.List(answers.Said()));
+        }
+
         // What the questions before writing say of Secure Boot ("" when the box is off and the Hades of the disk had none)
         string SecureNote(bool updating)
         {
@@ -210,7 +223,7 @@ namespace Hades.Installer
             Log.Line("start update " + place + (take ? ", taking the partition" : "") + ": disk " + disk.Number + " " + disk.Name +
                      " <- " + image + (secureJob != null ? ", Secure Boot" + (newKey ? " with a new key" : "") : ""));
             Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Update(disk, chosen, place, diagnose, Report, take, secureJob, twin, pace); },
-                delegate(object result) { ShowDone(disk, place, true, result as DiagKeep, secureJob, pace); },
+                delegate(object result) { doneSetup = false; ShowDone(disk, place, true, result as DiagKeep, secureJob, pace); },
                 delegate(Exception error)
                 {
                     var key = error as SecureKeyException;

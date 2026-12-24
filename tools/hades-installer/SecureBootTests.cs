@@ -603,7 +603,7 @@ namespace Hades.Installer
         // storage partition with the key slot. dirsLast: the folders are put after the files in the partition (so that the scan meets a cluster
         // before the entry that names it). longNames: the names carry long names. fragmented: the kernel is in two pieces.
         static SbSynth MakeSbImage(string directory, string name, bool dirsLast, bool longNames, bool fragmented, bool bigStorage, bool withSecureboot = true,
-                                   string extra = null, bool full = false)
+                                   string extra = null, bool full = false, byte[] storage = null)
         {
             var s = new SbSynth();
             s.Shim = MakePe(new[] { 0x9000, 0x3000, 0x400 }, 24, 21);
@@ -654,7 +654,7 @@ namespace Hades.Installer
             fat.Seal(rootDir);
             s.System = fat.P;
             Buffer.BlockCopy(fat.P, 0, img, (int)(P1 * S), fat.P.Length);
-            byte[] ext = Gunzip(bigStorage ? SbVectors.Ext4Big : SbVectors.Ext4Small);
+            byte[] ext = storage ?? Gunzip(bigStorage ? SbVectors.Ext4Big : SbVectors.Ext4Small);
             Array.Clear(img, (int)(P2 * S), (int)(P2Size * S));
             Buffer.BlockCopy(ext, 0, img, (int)(P2 * S), ext.Length);
             s.Image = img;
