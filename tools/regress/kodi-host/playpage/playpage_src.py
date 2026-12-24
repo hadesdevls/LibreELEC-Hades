@@ -109,7 +109,7 @@ published = set(re.findall(r'"(hades\.(?:conn|ev)\.[a-z0-9.]+)"', WATCH))
 drawn = set()
 for f in glob.glob(os.path.join(K, 'addons/skin.estuary/xml/*.xml')) + glob.glob(os.path.join(K, 'system/hades/*.xml')):
     drawn |= set(re.findall(r'Property\((hades\.(?:conn|ev)\.[a-z0-9.]+)\)', open(f, encoding='utf-8').read()))
-need(len(declared) == 30 and declared == published == drawn,
+need(len(declared) == 31 and declared == published == drawn,
      'the %d keys that are declared are those published and those drawn%s' % (
          len(declared), ''.join(' ' + k for k in sorted(declared ^ published | declared ^ drawn))))
 
