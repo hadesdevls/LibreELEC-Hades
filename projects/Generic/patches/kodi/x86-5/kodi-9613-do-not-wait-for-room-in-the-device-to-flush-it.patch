@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:51:15 +0000
+Subject: [PATCH] [Hades][ActiveAE] Do not wait for room in the device to flush
+ it
+
+At a seek the engine asks the sink to throw away what it holds. The
+sink only hears that between two writes, and before each write of PCM
+it waits for the device to have room, up to a period of 50 ms. The
+sound of the old place went on for that long after the seek, and the
+seek waited for it.
+
+Stop that wait, as a pause already does. On the simulated device the
+old place went on for up to 50 ms after a seek, and now for 0.1 ms.
+Passthrough waits in the write of the device itself, as before.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp     | 4 ++++
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp | 2 ++
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h   | 6 +++---
+ 3 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index d8636d286d051b7f3d7cacb6901d1fd70481f341..6a78162d7cd180c7b861f90aa5844b82f88c20f1 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2502,6 +2502,10 @@ void CActiveAE::FlushEngine(bool discardOutput)
+   // send message to sink
+   Message *reply;
+   bool flushed{false}; // (Hades)
++  // Hades: decoded sound that is thrown away does not wait for room in the device first (a period,
++  // 50 ms, of the place that a seek leaves)
++  if (discardOutput && m_mode == MODE_PCM)
++    m_sink.WantHold();
+   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::FLUSH, &reply, 2s,
+                                               &discardOutput, sizeof(discardOutput)))
+   {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index f04c83971172cde0836409761d96c77a43ae9718..f474380903ce9e172839fa8a5cc597d641403aee 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -406,6 +406,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         case CSinkControlProtocol::FLUSH:
+           m_extHeldPause = false; // (Hades)
+           m_extPlaceWait = false; // (Hades)
++          m_holdWanted = false; // (Hades: CActiveAE::FlushEngine())
++          m_orderWake.Reset();
+           m_resumeGap.reset();
+           LetHeldPcmGo(); // (Hades)
+           ReturnBuffers();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 7cf2d0ea87b006fb33bc35f233eb66d18e564fde..5a83dbe62c7f96f7927026e940fdea80f238f203 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -228,9 +228,9 @@ public:
+   bool SupportsFormat(const std::string &device, AEAudioFormat &format);
+   bool DeviceExist(std::string driver, const std::string& device);
+   bool NeedIecPack() const { return m_needIecPack; }
+-  //! Hades: the engine is about to pause a PCM stream with its sound kept (HOLDPCM): the sink stops
+-  //! waiting for room in the device, and writes nothing more of the engine's until then (any
+-  //! thread; PcmPause.h)
++  //! Hades: the engine is about to pause a PCM stream with its sound kept (HOLDPCM), or to throw its
++  //! sound away (FLUSH): the sink stops waiting for room in the device, and writes nothing more of
++  //! the engine's until then (any thread; PcmPause.h)
+   void WantHold();
+   //! Hades: the engine is about to give an order (RESUMEGAP): the sink stops waiting for room to
+   //! write its own silence (any thread)
