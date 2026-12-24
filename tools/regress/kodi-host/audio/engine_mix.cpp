@@ -3,11 +3,9 @@
 // Step the mixer with prepared stream buffers. No worker or wall clock chooses
 // which packets are in the same mix, or how many frames the correction removes.
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
-#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAESound.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h"
 #include "cores/AudioEngine/Interfaces/AEResample.h"
-#include "cores/AudioEngine/Utils/AEPeqProfile.h"
 #include "settings/HadesPcmEditor.h"
 
 #include <algorithm>
@@ -16,7 +14,6 @@
 #include <cstring>
 #include <functional>
 #include <memory>
-#include <sstream>
 #include <thread>
 #include <utility>
 
@@ -148,12 +145,24 @@ public:
 
   size_t Available() const { return m_silenceBuffers->m_freeSamples.size(); }
 
-  void Effect(std::unique_ptr<CPcmMix> processor) { ReplacePcmMix(std::move(processor)); }
-
-  CPcmControl& Controls(const CActiveAESink& sink)
+  // As when the user applies the filters of a file.
+  bool Equalize(const std::string& text)
   {
-    m_pcmControl = std::make_unique<CPcmControl>(sink);
-    return PcmControl();
+    using namespace AE::PEQ;
+    ConfigureEqualizer();
+    auto file = Import(text);
+    auto* filters = std::get_if<Filters>(&file);
+    return filters && Equalizer().Set(Equalizer().Get().session,
+                                      {std::make_shared<const Filters>(std::move(*filters)), true});
+  }
+
+  // Without an encoder, what it would be given goes on to the device.
+  bool Encode(bool on)
+  {
+    m_mode = on ? MODE_TRANSCODE : MODE_PCM;
+    m_encoderBuffers = std::make_unique<CActiveAEBufferPool>(m_internalFormat);
+    ConfigureEqualizer();
+    return m_encoderBuffers->Create(10);
   }
 
   bool Device(const AEAudioFormat& device)
@@ -252,20 +261,6 @@ void ExpectSamples(const CSampleBuffer& buffer, int begin, int end, float value)
     for (int i = begin * 2 / packet.planes; i < end * 2 / packet.planes; ++i)
       ASSERT_FLOAT_EQ(value, samples[i]);
   }
-}
-std::unique_ptr<CPcmMix> Profile(const AEAudioFormat& input,
-                                 const AEAudioFormat& device,
-                                 const std::string& text = "Channel: L\nPreamp: -6 dB")
-{
-  using namespace AE::PEQ;
-  Selection choice;
-  choice.Bind(Output{0, 17, 48000, {AE_CH_FL, AE_CH_FR}});
-  std::istringstream file(text);
-  const auto parsed = choice.Begin()->Load(file, text.size());
-  auto* candidate = std::get_if<Import::Candidate>(&parsed);
-  if (!candidate || !choice.Confirm(*candidate))
-    return {};
-  return CPcmMix::Prepare(choice, input, device, AE_QUALITY_MID, 10);
 }
 
 float Sample(const CSoundPacket& packet, int frame, int channel)
@@ -609,89 +604,7 @@ TEST(AudioMix, SyncMuteLeavesTheFramesKeptForResume)
   }
 }
 
-namespace
-{
-class TwoWrites final : public IAESink
-{
-public:
-  explicit TwoWrites(std::atomic<uint64_t>& opening) : m_opening(opening) {}
-  const char* GetName() override { return "TwoWrites"; }
-  bool Initialize(AEAudioFormat&, std::string&) override { return true; }
-  void Deinitialize() override {}
-  double GetCacheTotal() override { return 0.1; }
-  void GetDelay(AEDelayStatus& delay) override { delay.SetDelay(0); }
-
-  unsigned int AddPackets(uint8_t** data, unsigned int frames, unsigned int offset) override
-  {
-    if (!frames)
-      return 0;
-    const unsigned int count = offset ? frames : frames / 2;
-    if (offset + count > FRAMES || offset != heard.size())
-      return frames + 1;
-    for (unsigned int i = 0; i < count; ++i)
-      heard.push_back(reinterpret_cast<float*>(data[0])[2 * (offset + i)]);
-    m_opening.store(18);
-    return count;
-  }
-
-  std::vector<float> heard;
-
-private:
-  std::atomic<uint64_t>& m_opening;
-};
-
-class Writer final : public CActiveAESink
-{
-public:
-  Writer() : CActiveAESink(nullptr) {}
-
-  void Check(CSampleBuffer* packet, const AEAudioFormat& format)
-  {
-    m_stats = &m_testStats;
-    m_stats->Reset(48000, true);
-    m_stats->SetCurrentSinkFormat(format);
-    m_stats->AddSamples(FRAMES, {});
-    m_sinkFormat = m_requestedFormat = format;
-    m_pcmGeneration.store(17);
-    auto device = std::make_unique<TwoWrites>(m_pcmGeneration);
-    auto* capture = device.get();
-    m_sink = std::move(device);
-    OutputSamples(packet);
-    ASSERT_EQ(FRAMES, capture->heard.size());
-    for (int frame = 0; frame < FRAMES; ++frame)
-      ASSERT_NEAR(FIRST * (frame < FRAMES / 2 ? std::pow(10.0, -0.3) : 1.0),
-                  capture->heard[frame], 1.e-7);
-  }
-
-private:
-  CEngineStats m_testStats;
-};
-} // namespace
-
-TEST(AudioMix, OpeningIsCheckedAgainAfterAShortWrite)
-{
-  auto format = Stereo(AE_FMT_FLOAT);
-  Mixer mixer;
-  CActiveAEBufferPool pool(format);
-  Input first(format, 1, mixer);
-  Input second(format, 2, mixer);
-  ASSERT_TRUE(pool.Create(10));
-  ASSERT_TRUE(mixer.Prepare(format, first, second));
-  second.Park();
-  auto effect = Profile(format, format);
-  ASSERT_TRUE(effect);
-  mixer.Effect(std::move(effect));
-  ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
-  auto* out = mixer.Step();
-  ASSERT_TRUE(out);
-  ASSERT_TRUE(out->HasPcmPair());
-  Writer writer;
-  writer.Check(out, format);
-  ExpectSamples(*out, 0, FRAMES, FIRST);
-  out->Return();
-}
-
-TEST(AudioMix, DeviceChangeAndDisableRecoverTheOriginal)
+TEST(AudioMix, NotificationsAndMasterVolumeFollowTheFilters)
 {
   for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
   {
@@ -703,53 +616,7 @@ TEST(AudioMix, DeviceChangeAndDisableRecoverTheOriginal)
     ASSERT_TRUE(pool.Create(10));
     ASSERT_TRUE(mixer.Prepare(format, first, second));
     second.Park();
-    auto effect = Profile(format, format);
-    ASSERT_TRUE(effect);
-    auto& owned = *effect;
-    const auto count = owned.m_freeSamples.size();
-    mixer.Effect(std::move(effect));
-    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
-    auto* out = mixer.Step();
-    ASSERT_TRUE(out);
-    ASSERT_TRUE(out->HasPcmPair());
-    ASSERT_EQ(count - 1, owned.m_freeSamples.size());
-    const auto& processed = out->ForPcmWrite(17);
-    EXPECT_NEAR(FIRST * std::pow(10.0, -0.3), Sample(processed, 0, 0), 1.e-7);
-    EXPECT_EQ(FIRST, Sample(processed, 0, 1));
-    EXPECT_EQ(out->pkt.get(), &out->ForPcmWrite(18));
-    EXPECT_EQ(out->pkt.get(), &out->ForPcmWrite(0));
-    ExpectSamples(*out, 0, FRAMES, FIRST);
-    auto* held = out->Acquire();
-    out->Return();
-    EXPECT_EQ(count - 1, owned.m_freeSamples.size());
-    mixer.Effect({});
-    EXPECT_EQ(held->pkt.get(), &held->ForPcmWrite(17));
-    held->Return();
-    EXPECT_EQ(count, owned.m_freeSamples.size());
-    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), SECOND));
-    out = mixer.Step();
-    ASSERT_TRUE(out);
-    EXPECT_FALSE(out->HasPcmPair());
-    ExpectSamples(*out, 0, FRAMES, SECOND);
-    out->Return();
-  }
-}
-
-TEST(AudioMix, BothVersionsShareNotificationsAndMasterVolume)
-{
-  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
-  {
-    auto format = Stereo(layout);
-    Mixer mixer;
-    CActiveAEBufferPool pool(format);
-    Input first(format, 1, mixer);
-    Input second(format, 2, mixer);
-    ASSERT_TRUE(pool.Create(10));
-    ASSERT_TRUE(mixer.Prepare(format, first, second));
-    second.Park();
-    auto effect = Profile(format, format);
-    ASSERT_TRUE(effect);
-    mixer.Effect(std::move(effect));
+    ASSERT_TRUE(mixer.Equalize("Channel: L\nPreamp: -6 dB"));
     CActiveAESound sound("", &mixer);
     const auto config = pool.m_allSamples.front()->pkt->config;
     sound.InitSound(false, config, FRAMES * 2);
@@ -767,17 +634,13 @@ TEST(AudioMix, BothVersionsShareNotificationsAndMasterVolume)
       ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
       auto* out = mixer.Step();
       ASSERT_TRUE(out);
-      ASSERT_TRUE(out->HasPcmPair());
       EXPECT_EQ(muted ? -1 : FRAMES, mixer.Notified());
       const float level = muted ? 0.0f : 0.5f;
-      const float expected = level * (FIRST + SECOND / 2);
-      ExpectSamples(*out, 0, FRAMES, expected);
-      const auto& other = out->ForPcmWrite(17);
       for (int i = 0; i < FRAMES; ++i)
       {
         ASSERT_NEAR(level * (FIRST * std::pow(10.0, -0.3) + SECOND / 2),
-                    Sample(other, i, 0), 1.e-7);
-        ASSERT_EQ(expected, Sample(other, i, 1));
+                    Sample(*out->pkt, i, 0), 1.e-7);
+        ASSERT_EQ(level * (FIRST + SECOND / 2), Sample(*out->pkt, i, 1));
       }
       out->Return();
     }
@@ -795,9 +658,7 @@ TEST(AudioMix, ProgramEndsBeforeSyncPadding)
     Input second(format, 2, mixer);
     ASSERT_TRUE(pool.Create(10));
     ASSERT_TRUE(mixer.Prepare(format, first, second));
-    auto effect = Profile(format, format, "Preamp: -12 dB\nFilter: ON PK Fc 1500 Hz Gain 3 dB Q 1");
-    ASSERT_TRUE(effect);
-    mixer.Effect(std::move(effect));
+    ASSERT_TRUE(mixer.Equalize("Preamp: -12 dB\nFilter: ON PK Fc 1500 Hz Gain 3 dB Q 1"));
     ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
     first.Adjust(2.0);
     auto* one = pool.GetFreeBuffer();
@@ -806,32 +667,31 @@ TEST(AudioMix, ProgramEndsBeforeSyncPadding)
     auto* out = mixer.Step();
     ASSERT_TRUE(out);
     ASSERT_EQ(FRAMES, out->pkt->nb_samples);
-    ASSERT_TRUE(out->HasPcmPair());
-    const auto& other = out->ForPcmWrite(17);
-    EXPECT_GT(Sample(other, 0, 0), 0.f);
+    EXPECT_GT(Sample(*out->pkt, 0, 0), 0.f);
+    EXPECT_LT(Sample(*out->pkt, 0, 0), SECOND);
     for (int i = 1; i < FRAMES; ++i)
-      ASSERT_EQ(0.f, Sample(other, i, 0));
+      ASSERT_EQ(0.f, Sample(*out->pkt, i, 0));
     out->Return();
     first.Park();
     ASSERT_TRUE(second.Queue(pool.GetFreeBuffer(), SECOND));
     second.Measure();
     out = mixer.Step();
     ASSERT_TRUE(out);
-    EXPECT_FALSE(out->HasPcmPair());
     ExpectSamples(*out, 0, FRAMES, 0.f);
     out->Return();
     second.Ready();
+    // A zero in the recording itself carries the response of the filter.
     ASSERT_TRUE(second.Queue(pool.GetFreeBuffer(), 0.f));
     out = mixer.Step();
     ASSERT_TRUE(out);
-    ASSERT_TRUE(out->HasPcmPair());
-    EXPECT_GT(std::abs(Sample(out->ForPcmWrite(17), 0, 0)), 0.0001f);
-    ExpectSamples(*out, 0, FRAMES, 0.f);
+    EXPECT_GT(std::abs(Sample(*out->pkt, 0, 0)), 0.0001f);
     out->Return();
   }
 }
 
-TEST(AudioMix, PairedDeviceFormatKeepsFramePositions)
+// The device limits a decoded peak above full scale. The filters stay on for
+// it and for the rest of the packet, however short.
+TEST(AudioMix, PeaksAndShortPacketsKeepTheFilters)
 {
   for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
   {
@@ -846,106 +706,111 @@ TEST(AudioMix, PairedDeviceFormatKeepsFramePositions)
     ASSERT_TRUE(mixer.Prepare(format, first, second));
     ASSERT_TRUE(mixer.Device(sink));
     second.Park();
-    auto effect = Profile(format, sink);
-    ASSERT_TRUE(effect);
-    mixer.Effect(std::move(effect));
-    for (int length : {1, 95, 96})
-    {
-      auto* src = pool.GetFreeBuffer();
-      ASSERT_TRUE(first.Queue(src, FIRST));
-      src->pkt->nb_samples = length;
-      auto* out = mixer.Step();
-      ASSERT_TRUE(out);
-      ASSERT_EQ(length, out->pkt->nb_samples);
-      ASSERT_TRUE(out->HasPcmPair());
-      const auto& other = out->ForPcmWrite(17);
-      ASSERT_EQ(AV_SAMPLE_FMT_S16, other.config.fmt);
-      ASSERT_EQ(length, other.nb_samples);
-      auto* regular = reinterpret_cast<const int16_t*>(out->pkt->data[0]);
-      auto* filtered = reinterpret_cast<const int16_t*>(other.data[0]);
-      for (int i = 0; i < length; ++i)
+    ASSERT_TRUE(mixer.Equalize("Channel: L\nPreamp: -6 dB"));
+    for (const int length : {1, 95, FRAMES})
+      for (const float peak : {FIRST, 1.25f, 2.5f, -2.5f})
       {
-        ASSERT_NEAR(4096, regular[2 * i], 1);
-        ASSERT_NEAR(2053, filtered[2 * i], 1);
-        ASSERT_EQ(regular[2 * i + 1], filtered[2 * i + 1]);
+        auto* src = pool.GetFreeBuffer();
+        ASSERT_TRUE(first.Queue(src, FIRST));
+        auto& packet = *src->pkt;
+        packet.nb_samples = length;
+        const int at = length / 2;
+        for (int ch = 0; ch < 2; ++ch)
+          reinterpret_cast<float*>(packet.data[ch % packet.planes])[(2 * at + ch) / packet.planes] =
+              peak;
+        auto* out = mixer.Step();
+        ASSERT_TRUE(out);
+        ASSERT_EQ(length, out->pkt->nb_samples);
+        ASSERT_EQ(AV_SAMPLE_FMT_S16, out->pkt->config.fmt);
+        const auto* samples = reinterpret_cast<const int16_t*>(out->pkt->data[0]);
+        for (int i = 0; i < length; ++i)
+        {
+          const double value = 32768 * (i == at ? peak : FIRST);
+          ASSERT_NEAR(std::clamp(value * std::pow(10.0, -0.3), -32768.0, 32767.0), samples[2 * i], 1);
+          ASSERT_NEAR(std::clamp(value, -32768.0, 32767.0), samples[2 * i + 1], 1);
+        }
+        out->Return();
       }
+  }
+}
+
+// Where the preamp is not enough, the choice carries the volume that the user
+// agreed to lower. The loudest tone then reaches full scale and no more.
+TEST(AudioMix, ABoostPlaysWithTheVolumeLowered)
+{
+  auto format = Stereo(AE_FMT_FLOAT);
+  Mixer mixer;
+  CActiveAEBufferPool pool(format);
+  Input first(format, 1, mixer);
+  Input second(format, 2, mixer);
+  ASSERT_TRUE(pool.Create(10));
+  ASSERT_TRUE(mixer.Prepare(format, first, second));
+  second.Park();
+  ASSERT_TRUE(mixer.Equalize("Filter: ON PK Fc 1000 Hz Gain 6 dB Q 1"));
+  float loudest = 0;
+  for (int block = 0; block < 40; ++block)
+  {
+    auto* in = pool.GetFreeBuffer();
+    ASSERT_TRUE(first.Queue(in, 0));
+    for (int i = 0; i < FRAMES; ++i)
+      for (int ch = 0; ch < 2; ++ch)
+        reinterpret_cast<float*>(in->pkt->data[0])[2 * i + ch] =
+            std::sin(2 * M_PI * 1000 * (block * FRAMES + i) / 48000);
+    auto* out = mixer.Step();
+    ASSERT_TRUE(out);
+    for (int i = 0; i < FRAMES && block >= 20; ++i)
+      loudest = std::max(loudest, std::abs(Sample(*out->pkt, i, 0)));
+    out->Return();
+  }
+  EXPECT_NEAR(1, loudest, 0.005);
+}
+
+// Sound that is encoded for the receiver goes out as it does without an
+// equalizer, and so does PCM once the user turns it off.
+TEST(AudioMix, OnlyPcmWithTheEqualizerOnIsFiltered)
+{
+  auto format = Stereo(AE_FMT_FLOAT);
+  Mixer mixer;
+  CActiveAEBufferPool pool(format);
+  Input first(format, 1, mixer);
+  Input second(format, 2, mixer);
+  ASSERT_TRUE(pool.Create(10));
+  ASSERT_TRUE(mixer.Prepare(format, first, second));
+  second.Park();
+  const auto left = [&](float value) {
+    float sample = 0;
+    EXPECT_TRUE(first.Queue(pool.GetFreeBuffer(), value));
+    auto* out = mixer.Step();
+    EXPECT_TRUE(out);
+    if (out)
+    {
+      sample = Sample(*out->pkt, FRAMES / 2, 0);
       out->Return();
     }
-    sink.m_sampleRate = 44100;
-    EXPECT_FALSE(Profile(format, sink));
-    sink.m_sampleRate = 48000;
-    sink.m_dataFormat = AE_FMT_RAW;
-    EXPECT_FALSE(Profile(format, sink));
-    EXPECT_FALSE(Profile(format, format, "Preamp: 0 dB"));
-  }
-}
+    return sample;
+  };
+  auto& control = mixer.Equalizer();
+  EXPECT_EQ(FIRST, left(FIRST));
+  ASSERT_TRUE(mixer.Equalize("Preamp: -6 dB"));
+  const float filtered = left(FIRST);
+  EXPECT_NEAR(FIRST * std::pow(10.0, -0.3), filtered, 1.e-7);
+  ASSERT_TRUE(control.Get().output);
+  EXPECT_EQ(48000u, control.Get().output->sampleRate);
+  EXPECT_EQ((std::vector<AEChannel>{AE_CH_FL, AE_CH_FR}), control.Get().output->speakers);
 
-TEST(AudioMix, PendingPcmReturnsBeforeItsPoolCloses)
-{
-  for (bool replaced : {false, true})
-  {
-    auto format = Stereo(AE_FMT_FLOAT);
-    CActiveAEBufferPool pool(format);
-    ASSERT_TRUE(pool.Create(10));
-    const auto available = pool.m_freeSamples.size();
-    {
-      Mixer mixer;
-      Input first(format, 1, mixer);
-      Input second(format, 2, mixer);
-      ASSERT_TRUE(mixer.Prepare(format, first, second));
-      second.Park();
-      auto effect = Profile(format, format);
-      ASSERT_TRUE(effect);
-      mixer.Effect(std::move(effect));
-      ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
-      auto* out = mixer.Step();
-      ASSERT_TRUE(out);
-      ASSERT_TRUE(out->HasPcmPair());
-      mixer.KeepForShutdown(out);
-      if (replaced)
-        mixer.Effect({});
-    }
-    EXPECT_EQ(available, pool.m_freeSamples.size());
-  }
+  ASSERT_TRUE(mixer.Encode(true));
+  EXPECT_FALSE(control.Get().output);
+  EXPECT_EQ(SECOND, left(SECOND));
+  ASSERT_TRUE(mixer.Encode(false));
+  EXPECT_EQ(filtered, left(FIRST));
+  ASSERT_TRUE(control.Set(control.Get().session, {control.Get().choice.filters, false}));
+  EXPECT_EQ(FIRST, left(FIRST));
 }
 
 namespace
 {
-class Opening final : public CActiveAESink
-{
-public:
-  Opening() : CActiveAESink(nullptr) {}
-  void Set(uint64_t number, const AEAudioFormat& format)
-  {
-    m_pcmGeneration.store(0);
-    m_pcmOpening.store(std::make_shared<const SinkPcmOpening>(number, "PCM", "PCM", format));
-    m_pcmGeneration.store(number);
-  }
-};
-
-AE::PEQ::Import::Result ReadChoice(const CPcmControl::Ticket& ticket,
-                                  const std::string& text = "Channel: L\nPreamp: -6 dB")
-{
-  if (!ticket)
-    return AE::PEQ::InputError::UNREADABLE;
-  std::istringstream input(text);
-  return ticket->Load(input, text.size());
-}
-
-bool ApplyChoice(CPcmControl& owner, int account = 0,
-                 const std::string& text = "Channel: L\nPreamp: -6 dB")
-{
-  auto ticket = owner.Begin(account);
-  const auto result = ReadChoice(ticket, text);
-  auto* candidate = std::get_if<AE::PEQ::Import::Candidate>(&result);
-  return candidate && owner.Confirm(account, ticket, *candidate);
-}
-} // namespace
-
-namespace
-{
-// Stop after a short write, take back part of it and leave another whole
-// packet queued. Capture only the frames the device actually consumes.
+// Stop after a short write and take back part of it. Capture only the frames
+// that the device actually plays.
 class PartialDevice final : public IAESink
 {
 public:
@@ -962,7 +827,7 @@ public:
   bool CanTakeBack() override { return true; }
   unsigned int TakeBack(unsigned int frames) override
   {
-    const unsigned int n = std::min(frames, rewind);
+    const unsigned int n = std::min(frames, 31u);
     if (heard.size() < n * stride)
       return 0;
     heard.resize(heard.size() - n * stride);
@@ -980,7 +845,6 @@ public:
   }
 
   const unsigned int stride;
-  unsigned int rewind{31};
   bool full{false};
   std::vector<uint8_t> heard;
   std::function<void()> afterWrite;
@@ -999,20 +863,10 @@ public:
     m_device = "PCM";
     m_canTakeBack = true;
     m_written.Reset(format.m_frameSize, 2 * FRAMES);
-    PublishPcmOpening(m_device);
     m_sink = std::make_unique<PartialDevice>(format.m_frameSize);
   }
 
   PartialDevice& Device() { return static_cast<PartialDevice&>(*m_sink); }
-  void Reopen() { PublishPcmOpening(m_device); }
-
-  void Silence()
-  {
-    m_sampleOfSilence.pkt->nb_samples = 24;
-    std::memset(m_sampleOfSilence.pkt->data[0], 0, 24 * Device().stride);
-    OutputSamples(&m_sampleOfSilence);
-    m_sampleOfSilence.pkt->nb_samples = FRAMES;
-  }
 
   void Play(CSampleBuffer* buffer)
   {
@@ -1032,19 +886,14 @@ private:
 };
 } // namespace
 
-TEST(AudioMix, PausePreservesTheSelectedSignal)
+// What a pause keeps was already filtered. It plays to its end as it was made,
+// and what the user changed meanwhile starts with the next sound.
+TEST(AudioMix, APauseKeepsTheSoundAsItWasMade)
 {
-  enum class Change
-  {
-    NONE, DISABLE, REOPEN, REPLACE, LOGOUT, OFF, NO_REWIND, MID_REOPEN, MID_DISABLE, PREFIX, QUEUED
-  };
   for (const auto type : {AE_FMT_FLOAT, AE_FMT_S16NE})
-    for (const auto change : {Change::NONE, Change::DISABLE, Change::REOPEN, Change::REPLACE,
-                              Change::LOGOUT, Change::OFF, Change::NO_REWIND, Change::MID_REOPEN,
-                              Change::MID_DISABLE, Change::PREFIX, Change::QUEUED})
+    for (const bool leave : {false, true})
     {
-      SCOPED_TRACE(static_cast<int>(change));
-      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(testing::Message() << "type " << type << ", another user " << leave);
       auto format = Stereo(AE_FMT_FLOAT);
       auto sink = Stereo(type);
       if (type == AE_FMT_S16NE)
@@ -1060,165 +909,91 @@ TEST(AudioMix, PausePreservesTheSelectedSignal)
       if (type != AE_FMT_FLOAT)
         ASSERT_TRUE(mixer.Device(sink));
       second.Park();
-      auto& owner = mixer.Controls(writer);
-      owner.Publish(format, sink, AE_QUALITY_MID, 10);
-      const auto output = owner.Bind(0);
-      ASSERT_TRUE(output);
-      std::vector<uint8_t> original, processed;
-      if (change == Change::PREFIX)
-      {
-        // Wrap the tail. Of the 73 frames returned, 12 precede the choice,
-        // 24 are the device's own silence and the last 37 are processed.
-        for (int i = 0; i < 2; ++i)
-        {
-          ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), -FIRST));
-          auto* dry = mixer.Step();
-          ASSERT_NE(nullptr, dry);
-          writer.Play(dry);
-        }
-        original = processed = device.heard;
-        writer.Silence();
-        device.rewind = 73;
-      }
-      if (change != Change::OFF)
-        ASSERT_TRUE(ApplyChoice(owner));
-      if (change == Change::NO_REWIND)
-        device.rewind = 0;
-      for (int block = 0; block < 2; ++block)
-      {
-        auto* in = pool.GetFreeBuffer();
-        ASSERT_TRUE(first.Queue(in, 0));
-        for (int frame = 0; frame < FRAMES; ++frame)
-        {
-          const float value = (block * FRAMES + frame + 1) / 1024.f;
-          reinterpret_cast<float*>(in->pkt->data[0])[2 * frame] = value;
-          reinterpret_cast<float*>(in->pkt->data[0])[2 * frame + 1] = -value;
-        }
-        auto* out = mixer.Step();
-        ASSERT_NE(nullptr, out);
-        ASSERT_EQ(change != Change::OFF, out->HasPcmPair());
-        const auto bytes = FRAMES * device.stride;
-        const auto* dry = out->pkt->data[0];
-        const auto* wet = out->ForPcmWrite(output->opening).data[0];
-        original.insert(original.end(), dry, dry + bytes);
-        processed.insert(processed.end(), wet, wet + bytes);
-        if (!block && change == Change::QUEUED)
-          writer.Play(out);
-        else if (!block)
-        {
-          const auto previous = device.heard.size();
-          device.afterWrite = [&] {
-            device.full = true;
-            writer.WantHold();
-          };
-          writer.Play(out);
-          ASSERT_EQ(previous + 37 * device.stride, device.heard.size());
-        }
-        else
-          mixer.KeepForShutdown(out);
-      }
-      ASSERT_EQ(change == Change::OFF, original == processed);
+      ASSERT_TRUE(mixer.Equalize("Preamp: -6 dB"));
+      const auto step = [&](float value) {
+        EXPECT_TRUE(first.Queue(pool.GetFreeBuffer(), value));
+        return mixer.Step();
+      };
+      const auto bytes = [&](const CSampleBuffer& buffer) {
+        const auto* data = buffer.pkt->data[0];
+        return std::vector<uint8_t>(data, data + buffer.pkt->nb_samples * device.stride);
+      };
+      auto* played = step(FIRST);
+      auto* queued = step(SECOND);
+      ASSERT_TRUE(played && queued);
+      auto mixed = bytes(*played);
+      const auto rest = bytes(*queued);
+      mixed.insert(mixed.end(), rest.begin(), rest.end());
+      device.afterWrite = [&] {
+        device.full = true;
+        writer.WantHold();
+      };
+      writer.Play(played);
+      mixer.KeepForShutdown(queued);
       ASSERT_TRUE(mixer.Pause(first, [&](Actor::Message* request) { writer.Reply(request); }));
-      const auto alreadyPlayed = change == Change::PREFIX ? 2 * FRAMES - 12
-                                 : change == Change::QUEUED ? FRAMES
-                                                            : 37 - device.rewind;
-      ASSERT_EQ(alreadyPlayed * device.stride, device.heard.size());
-      unsigned int selected = alreadyPlayed;
-      switch (change)
-      {
-        case Change::REPLACE:
-          // What was kept has the version it was made with to its end.
-          ASSERT_TRUE(ApplyChoice(owner, 0, "Channel: R\nPreamp: -12 dB"));
-          selected = processed.size() / device.stride;
-          break;
-        case Change::DISABLE:
-          ASSERT_TRUE(owner.Disable(0));
-          break;
-        case Change::LOGOUT:
-          owner.LeaveProfile();
-          break;
-        case Change::REOPEN:
-          writer.Reopen();
-          break;
-        case Change::MID_REOPEN:
-          device.afterWrite = [&] { writer.Reopen(); };
-          selected += 37;
-          break;
-        case Change::MID_DISABLE:
-          device.afterWrite = [&] { EXPECT_TRUE(owner.Disable(0)); };
-          selected += 37;
-          break;
-        default:
-          selected = processed.size() / device.stride;
-          break;
-      }
+      ASSERT_EQ((37 - 31) * device.stride, device.heard.size());
+
+      if (leave)
+        mixer.Equalizer().Leave();
+      else
+        ASSERT_TRUE(mixer.Equalize("Preamp: -12 dB"));
       ASSERT_TRUE(mixer.Resume(first));
       while (auto* buffer = mixer.Copy())
         writer.Play(buffer);
-      ASSERT_EQ(processed.size(), device.heard.size());
-      for (size_t frame = 0; frame < processed.size() / device.stride; ++frame)
-      {
-        const auto& expected = frame < selected ? processed : original;
-        const auto at = frame * device.stride;
-        ASSERT_EQ(0, std::memcmp(device.heard.data() + at, expected.data() + at, device.stride))
-            << "frame " << frame;
-      }
+      EXPECT_EQ(mixed, device.heard);
+
+      auto* next = step(FIRST);
+      ASSERT_TRUE(next);
+      const double level = FIRST * (leave ? 1 : std::pow(10.0, -0.6));
+      if (type == AE_FMT_FLOAT)
+        EXPECT_NEAR(level, Sample(*next->pkt, 0, 0), 1.e-7);
+      else
+        EXPECT_NEAR(32768 * level, reinterpret_cast<const int16_t*>(next->pkt->data[0])[0], 1);
+      next->Return();
     }
 }
 
 namespace
 {
-using AE::PEQ::EDITOR::Action;
+using namespace AE::PEQ;
+using EDITOR::Action;
 
+// The dialogs of the equalizer, answered by a test.
 struct LocalPicker
 {
-  CPcmControl& control;
+  Control& control;
   Action choice{Action::IMPORT};
-  std::vector<Action> actions;
   std::string contents{"Channel: L\nPreamp: -6 dB\nFilter 1: ON PK Fc 500 Hz Gain -3 dB Q 1"};
   std::function<void()> interrupt;
+  bool present{true};
   bool cancelRead{false};
   bool apply{true};
-  bool current{true};
-  bool inspect{false};
-  int changed{0};
-  int reports{0};
-  int neutral{0};
-  int previews{0};
-  int loads{0};
-  CPcmControl::Ticket last;
+  std::vector<Action> actions;
+  bool offered{false};
+  int loads{0}, reviews{0}, reports{0}, neutral{0}, unusable{0};
 
-  explicit LocalPicker(CPcmControl& owner) : control(owner) {}
-  bool SameOwner() const { return true; }
-  CPcmControl* Current(const AE::PEQ::Output& output) const
-  {
-    return current && control.IsCurrent(output) ? &control : nullptr;
-  }
-  std::optional<Action> Choose(const std::vector<Action>& items, const AE::PEQ::Output&, bool enabled)
+  explicit LocalPicker(Control& owner) : control(owner) {}
+  Control* Engine() const { return present ? &control : nullptr; }
+  std::optional<Action> Choose(const std::vector<Action>& items, const Control::State&)
   {
     actions = items;
-    EXPECT_EQ(enabled, std::find(items.begin(), items.end(), Action::INSPECT) != items.end());
     return choice;
   }
   std::string Pick() const { return "/local.txt"; }
-  void Changed() { ++changed; }
-  void Report(const AE::PEQ::Import::Result&) { ++reports; }
-  void Neutral() { ++neutral; }
-  std::optional<AE::PEQ::Import::Result> Load(CPcmControl::Ticket ticket, const std::string&)
+  std::optional<ImportResult> Load(const std::string&)
   {
-    last = ticket;
     ++loads;
     if (cancelRead)
       return {};
-    return ReadChoice(ticket, contents);
+    return Import(contents);
   }
-  bool Review(const AE::PEQ::Output& output, const AE::PEQ::Preview& view, bool offer)
+  void Report(const ImportResult&) { ++reports; }
+  void Neutral() { ++neutral; }
+  void Unusable() { ++unusable; }
+  bool Review(const Filters&, const Control::State&, bool offer)
   {
-    ++previews;
-    inspect = !offer;
-    EXPECT_EQ(output.layout.size(), view.profile.channels.size());
-    for (size_t i = 0; i < std::min(output.layout.size(), view.profile.channels.size()); ++i)
-      EXPECT_EQ(output.layout[i], view.profile.channels[i].speaker);
+    ++reviews;
+    offered = offer;
     if (interrupt)
       interrupt();
     return apply;
@@ -1226,408 +1001,120 @@ struct LocalPicker
 };
 } // namespace
 
-TEST(AudioMix, EqualizerRequiresCurrentPreview)
+TEST(AudioMix, EqualizerAsksBeforeItApplies)
 {
-  Opening sink;
-  CPcmControl control(sink);
-  auto format = Stereo(AE_FMT_FLOAT);
-  sink.Set(1, format);
-  control.Publish(format, format, AE_QUALITY_MID, 10);
-  const auto output = control.Bind(0);
-  ASSERT_TRUE(output);
+  Mixer mixer;
+  auto& control = mixer.Equalizer();
   LocalPicker ui(control);
-  const auto edit = [&] { AE::PEQ::EDITOR::Edit(ui, *output); };
-  ui.choice = Action::UNDO;
-  edit();
+  const auto edit = [&](Action action) {
+    ui.choice = action;
+    EDITOR::Edit(ui);
+    return control.Get().choice;
+  };
+  // Only what makes sense is offered, and nothing else is accepted.
+  for (const auto action : {Action::UNDO, Action::VIEW, Action::ENABLE, Action::DISABLE})
+    EXPECT_EQ(Choice{}, edit(action));
   EXPECT_EQ(std::vector<Action>{Action::IMPORT}, ui.actions);
-  EXPECT_EQ(0, ui.changed);
   EXPECT_EQ(0, ui.loads);
 
-  ui.choice = Action::IMPORT;
   ui.cancelRead = true;
-  edit();
-  ASSERT_TRUE(ui.last);
-  EXPECT_FALSE(control.Cancel(ui.last));
-  EXPECT_FALSE(control.Pending());
-  EXPECT_EQ(0, ui.previews);
+  EXPECT_EQ(Choice{}, edit(Action::IMPORT));
+  EXPECT_EQ(0, ui.reviews);
   ui.cancelRead = false;
   ui.apply = false;
-  edit();
-  EXPECT_EQ(1, ui.previews);
-  EXPECT_FALSE(control.Selected(0));
+  EXPECT_EQ(Choice{}, edit(Action::IMPORT));
+  EXPECT_EQ(1, ui.reviews);
   EXPECT_FALSE(control.Pending());
-  EXPECT_FALSE(control.Cancel(ui.last));
   ui.apply = true;
-  edit();
-  ASSERT_EQ(2, ui.previews);
-  const auto first = control.Selected(0);
-  ASSERT_TRUE(first);
-  EXPECT_DOUBLE_EQ(-6, first->profile.channels.at(0).preDb);
-  EXPECT_EQ(1u, first->profile.channels.at(0).effects.size());
-  EXPECT_EQ(0u, first->profile.channels.at(1).effects.size());
+  const auto first = edit(Action::IMPORT);
+  EXPECT_TRUE(ui.offered);
+  ASSERT_TRUE(first.on && first.filters);
+  EXPECT_EQ(ui.contents, first.filters->text);
+  EXPECT_DOUBLE_EQ(-6, first.filters->profile.For(AE_CH_FL).preDb);
+  EXPECT_DOUBLE_EQ(0, first.filters->profile.For(AE_CH_FR).preDb);
 
-  ui.choice = Action::INSPECT;
-  edit();
-  EXPECT_TRUE(ui.inspect);
-  EXPECT_EQ(first, control.Selected(0));
+  EXPECT_EQ(first, edit(Action::VIEW));
+  EXPECT_FALSE(ui.offered);
+  EXPECT_EQ((std::vector<Action>{Action::IMPORT, Action::VIEW, Action::DISABLE, Action::UNDO}),
+            ui.actions);
   EXPECT_EQ(3, ui.loads);
-  ui.choice = Action::IMPORT;
   ui.contents = "Channel: R\nPreamp: -9 dB";
-  edit();
-  auto second = control.Selected(0);
-  ASSERT_TRUE(second);
-  EXPECT_NE(first, second);
-  EXPECT_DOUBLE_EQ(-9, second->profile.channels.at(1).preDb);
-  ui.contents = "Channel: R\nPreamp: -9 dB\nBogus";
-  edit();
+  const auto second = edit(Action::IMPORT);
+  ASSERT_TRUE(second.filters);
+  EXPECT_NE(first.filters, second.filters);
+  ui.contents += "\nBogus";
+  EXPECT_EQ(second, edit(Action::IMPORT));
   EXPECT_EQ(1, ui.reports);
-  EXPECT_EQ(second, control.Selected(0));
-  EXPECT_FALSE(control.Cancel(ui.last));
   // A file that changes nothing is neither applied nor taken for a failure.
-  const int previews = ui.previews;
+  const int reviews = ui.reviews;
   ui.contents = "Preamp: 0 dB\nFilter: OFF PK Fc 100 Hz Gain 3 dB Q 1";
-  edit();
+  EXPECT_EQ(second, edit(Action::IMPORT));
   EXPECT_EQ(1, ui.neutral);
-  EXPECT_EQ(previews, ui.previews);
+  EXPECT_EQ(reviews, ui.reviews);
   EXPECT_EQ(1, ui.reports);
-  EXPECT_EQ(second, control.Selected(0));
-  ui.choice = Action::UNDO;
-  edit();
-  EXPECT_EQ(first, control.Selected(0));
-  ui.choice = Action::DISABLE;
-  edit();
-  EXPECT_FALSE(control.Selected(0));
-  ui.choice = Action::UNDO;
-  edit();
-  EXPECT_EQ((std::vector<Action>{Action::IMPORT, Action::UNDO}), ui.actions);
-  EXPECT_EQ(first, control.Selected(0));
-  EXPECT_EQ(0, ui.changed);
+
+  EXPECT_EQ(first, edit(Action::UNDO));
+  const Choice off{first.filters, false};
+  EXPECT_EQ(off, edit(Action::DISABLE));
+  EXPECT_EQ(first, edit(Action::ENABLE));
+  EXPECT_EQ((std::vector<Action>{Action::IMPORT, Action::VIEW, Action::ENABLE, Action::UNDO}),
+            ui.actions);
+  EXPECT_EQ(off, edit(Action::UNDO));
+  EXPECT_EQ(0, ui.unusable);
+
+  // The rate of this output cannot carry a filter at 23 kHz.
+  auto format = Stereo(AE_FMT_FLOAT);
+  format.m_sampleRate = 44100;
+  Input one(format, 1, mixer), two(format, 2, mixer);
+  ASSERT_TRUE(mixer.Prepare(format, one, two));
+  ASSERT_TRUE(mixer.Encode(false));
+  ui.contents = "Filter: ON PK Fc 23000 Hz Gain -3 dB Q 1";
+  EXPECT_TRUE(edit(Action::IMPORT).on);
+  EXPECT_EQ(1, ui.unusable);
+  edit(Action::VIEW);
+  EXPECT_EQ(2, ui.unusable);
 }
 
 TEST(AudioMix, EqualizerRejectsLateResults)
 {
-  for (int change = 0; change < 3; ++change)
-  {
-    SCOPED_TRACE(change);
-    Opening sink;
-    CPcmControl control(sink);
-    auto format = Stereo(AE_FMT_FLOAT);
-    sink.Set(101, format);
-    control.Publish(format, format, AE_QUALITY_MID, 10);
-    const auto output = control.Bind(0);
-    ASSERT_TRUE(output);
-    LocalPicker ui(control);
-    ui.interrupt = [&] {
-      if (!change)
-        ui.current = false; // A different profile directory even with the same account.
-      else if (change == 1)
-        control.LeaveProfile();
-      else
-        sink.Set(102, format);
-    };
-    AE::PEQ::EDITOR::Edit(ui, *output);
-    EXPECT_EQ(1, ui.previews);
-    EXPECT_EQ(1, ui.changed);
-    EXPECT_EQ(0, ui.reports);
-    EXPECT_FALSE(control.Selected(0));
-    EXPECT_FALSE(control.Cancel(ui.last));
-    ASSERT_TRUE(control.Bind(0));
-    EXPECT_FALSE(control.Selected(0));
-    EXPECT_FALSE(control.CanUndo(0));
-  }
-}
-
-TEST(AudioMix, ImportBelongsToOneAccountAndOpening)
-{
-  Opening sink;
-  CPcmControl owner(sink);
-  auto format = Stereo(AE_FMT_FLOAT);
-  sink.Set(1, format);
-  EXPECT_FALSE(owner.Bind(0));
-  owner.Publish(format, format, AE_QUALITY_MID, 10);
-  EXPECT_FALSE(owner.Bind(-1));
-  const auto route = owner.Bind(0);
-  ASSERT_TRUE(route);
-  EXPECT_EQ(1u, route->opening);
-  EXPECT_EQ(48000u, route->sampleRate);
-  EXPECT_EQ((std::vector<AEChannel>{AE_CH_FL, AE_CH_FR}), route->layout);
-  const auto ticket = owner.Begin(0);
-  const auto file = ReadChoice(ticket);
-  auto* preview = std::get_if<AE::PEQ::Import::Candidate>(&file);
-  ASSERT_TRUE(preview);
-  EXPECT_FALSE(owner.Confirm(1, ticket, *preview));
-  EXPECT_FALSE(owner.Pending());
-  ASSERT_TRUE(owner.Bind(1));
-  EXPECT_FALSE(owner.Confirm(1, ticket, *preview));
-  ASSERT_TRUE(owner.Bind(0));
-  EXPECT_FALSE(owner.Confirm(0, ticket, *preview));
-  auto queued = owner.Begin(0);
-  auto old = ReadChoice(queued);
-  auto* prior = std::get_if<AE::PEQ::Import::Candidate>(&old);
-  ASSERT_TRUE(prior);
-  sink.Set(2, format);
-  EXPECT_FALSE(owner.Confirm(0, queued, *prior));
-  EXPECT_FALSE(owner.Begin(0));
-  ASSERT_TRUE(owner.Bind(0));
-  EXPECT_FALSE(owner.Confirm(0, queued, *prior));
-  ASSERT_TRUE(ApplyChoice(owner));
-  EXPECT_FALSE(owner.Selected(1));
-  EXPECT_FALSE(owner.Disable(1));
-  EXPECT_FALSE(owner.Undo(1));
-  EXPECT_TRUE(owner.Selected(0));
-  EXPECT_TRUE(owner.CanUndo(0));
-  owner.Unbind();
-  EXPECT_FALSE(owner.Selected(0));
-  EXPECT_FALSE(owner.CanUndo(0));
-  ASSERT_TRUE(owner.Bind(0));
-  EXPECT_FALSE(owner.Undo(0));
-  EXPECT_FALSE(owner.Selected(0));
-}
-
-TEST(AudioMix, OnlyAUsablePcmRouteAcceptsAChoice)
-{
-  Opening sink;
-  CPcmControl owner(sink);
-  const auto format = Stereo(AE_FMT_FLOATP);
-  owner.Publish(format, format, AE_QUALITY_MID, 10);
-  EXPECT_FALSE(owner.Bind(0));
-  auto other = format;
-  other.m_sampleRate = 44100;
-  sink.Set(3, other);
-  EXPECT_FALSE(owner.Bind(0));
-  other = format;
-  other.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_5_1);
-  sink.Set(4, other);
-  EXPECT_FALSE(owner.Bind(0));
-  sink.Set(5, format);
-  ASSERT_TRUE(owner.Bind(0));
-  ASSERT_TRUE(ApplyChoice(owner));
-  const auto original = owner.Selected(0);
-  ASSERT_TRUE(original);
-  owner.Publish(format, format, AE_QUALITY_MID, 10);
-  EXPECT_EQ(original, owner.Selected(0));
-  EXPECT_FALSE(ApplyChoice(owner, 0, "Preamp: 0 dB"));
-  EXPECT_EQ(original, owner.Selected(0));
-  ASSERT_TRUE(owner.Disable(0));
-  EXPECT_FALSE(owner.Selected(0));
-  ASSERT_TRUE(owner.Undo(0));
-  EXPECT_EQ(original, owner.Selected(0));
-  EXPECT_FALSE(owner.Undo(0));
-  auto raw = format;
-  raw.m_dataFormat = AE_FMT_RAW;
-  owner.Publish(format, raw, AE_QUALITY_MID, 10);
-  EXPECT_FALSE(owner.Selected(0));
-  EXPECT_FALSE(owner.Bind(0));
-  owner.Publish(format, format, AE_QUALITY_MID, 10);
-  EXPECT_FALSE(owner.Selected(0));
-  ASSERT_TRUE(owner.Bind(0));
-  EXPECT_FALSE(owner.CanUndo(0));
-  owner.Withdraw();
-  EXPECT_FALSE(owner.Begin(0));
-}
-
-TEST(AudioMix, SwitchingProfilesRevokesQueuedSound)
-{
-  auto format = Stereo(AE_FMT_FLOAT);
-  Opening sink;
-  sink.Set(7, format);
-  Mixer mixer;
-  CActiveAEBufferPool pool(format);
-  Input first(format, 1, mixer);
-  Input second(format, 2, mixer);
-  ASSERT_TRUE(pool.Create(10));
-  ASSERT_TRUE(mixer.Prepare(format, first, second));
-  second.Park();
-  auto& owner = mixer.Controls(sink);
-  owner.Publish(format, format, AE_QUALITY_MID, 10);
-  ASSERT_TRUE(owner.Bind(0));
-  ASSERT_TRUE(ApplyChoice(owner));
-  ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
-  auto* out = mixer.Step();
-  ASSERT_TRUE(out);
-  EXPECT_NEAR(FIRST * std::pow(10.0, -0.3), Sample(out->ForPcmWrite(7), 0, 0), 1.e-7);
-  EXPECT_FALSE(owner.Pending());
-  ASSERT_TRUE(owner.Bind(9));
-  EXPECT_EQ(out->pkt.get(), &out->ForPcmWrite(7));
-  ASSERT_TRUE(ApplyChoice(owner, 9, "Channel: R\nPreamp: -12 dB"));
-  ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), SECOND));
-  auto* other = mixer.Step();
-  ASSERT_TRUE(other);
-  EXPECT_EQ(SECOND, Sample(other->ForPcmWrite(7), 0, 0));
-  EXPECT_NEAR(SECOND * std::pow(10.0, -0.6), Sample(other->ForPcmWrite(7), 0, 1), 1.e-7);
-  ASSERT_TRUE(owner.Disable(9));
-  EXPECT_EQ(other->pkt.get(), &other->ForPcmWrite(7));
-  for (int i = 0; i < 8; ++i)
-  {
-    ASSERT_TRUE(ApplyChoice(owner, 9));
-    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
-    auto* dry = mixer.Step();
-    ASSERT_TRUE(dry);
-    EXPECT_EQ(dry->pkt.get(), &dry->ForPcmWrite(7));
-    dry->Return();
-  }
-  EXPECT_TRUE(owner.Pending());
-  out->Return();
-  other->Return();
-  ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
-  auto* current = mixer.Step();
-  ASSERT_TRUE(current);
-  EXPECT_NEAR(FIRST * std::pow(10.0, -0.3), Sample(current->ForPcmWrite(7), 0, 0), 1.e-7);
-  EXPECT_FALSE(owner.Pending());
-  owner.Unbind();
-  EXPECT_EQ(current->pkt.get(), &current->ForPcmWrite(7));
-  current->Return();
-}
-
-// The device still has to play what was mixed with the version in use. The
-// original of those packets can be much louder than both versions.
-TEST(AudioMix, ReplacingAFilterKeepsWhatIsQueued)
-{
-  for (const bool twice : {false, true})
-  {
-    auto format = Stereo(AE_FMT_FLOAT);
-    Opening sink;
-    sink.Set(7, format);
-    Mixer mixer;
-    CActiveAEBufferPool pool(format);
-    Input first(format, 1, mixer);
-    Input second(format, 2, mixer);
-    ASSERT_TRUE(pool.Create(10));
-    ASSERT_TRUE(mixer.Prepare(format, first, second));
-    second.Park();
-    auto& owner = mixer.Controls(sink);
-    owner.Publish(format, format, AE_QUALITY_MID, 10);
-    ASSERT_TRUE(owner.Bind(0));
-    ASSERT_TRUE(ApplyChoice(owner, 0, "Preamp: -20 dB"));
-    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
-    auto* queued = mixer.Step();
-    ASSERT_TRUE(queued);
-    // An answer that the mixer never took does not count as the version in use.
-    if (twice)
-      ASSERT_TRUE(ApplyChoice(owner, 0, "Preamp: -3 dB"));
-    ASSERT_TRUE(ApplyChoice(owner, 0, "Preamp: -26 dB"));
-    EXPECT_NEAR(FIRST * std::pow(10.0, -1.0), Sample(queued->ForPcmWrite(7), 0, 0), 1.e-7);
-    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
-    auto* next = mixer.Step();
-    ASSERT_TRUE(next);
-    EXPECT_NEAR(FIRST * std::pow(10.0, -1.3), Sample(next->ForPcmWrite(7), 0, 0), 1.e-7);
-    EXPECT_NEAR(FIRST * std::pow(10.0, -1.0), Sample(queued->ForPcmWrite(7), 0, 0), 1.e-7);
-    // Turning the equalizer off or signing out withdraws both at once.
-    if (twice)
-      ASSERT_TRUE(owner.Disable(0));
-    else
-      owner.LeaveProfile();
-    EXPECT_EQ(queued->pkt.get(), &queued->ForPcmWrite(7));
-    EXPECT_EQ(next->pkt.get(), &next->ForPcmWrite(7));
-    queued->Return();
-    next->Return();
-  }
-}
-
-// The integer output limits a decoded peak above full scale. It must not
-// return the rest of the period to the level before the preamp.
-TEST(AudioMix, DecodedPeaksKeepTheFilter)
-{
-  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
-  {
-    auto format = Stereo(layout);
-    auto sink = Stereo(AE_FMT_S16NE);
-    sink.m_frameSize = 4;
-    Mixer mixer;
-    CActiveAEBufferPool pool(format);
-    Input first(format, 1, mixer);
-    Input second(format, 2, mixer);
-    ASSERT_TRUE(pool.Create(10));
-    ASSERT_TRUE(mixer.Prepare(format, first, second));
-    ASSERT_TRUE(mixer.Device(sink));
-    second.Park();
-    auto effect = Profile(format, sink);
-    ASSERT_TRUE(effect);
-    mixer.Effect(std::move(effect));
-    for (const float peak : {FIRST, 1.25f, 2.5f})
+  for (const bool sameEngine : {false, true})
+    for (const auto action : {Action::IMPORT, Action::DISABLE, Action::UNDO})
     {
-      auto* src = pool.GetFreeBuffer();
-      ASSERT_TRUE(first.Queue(src, FIRST));
-      auto& packet = *src->pkt;
-      for (int ch = 0; ch < 2; ++ch)
-        reinterpret_cast<float*>(packet.data[ch % packet.planes])[(2 * 40 + ch) / packet.planes] =
-            peak;
-      auto* out = mixer.Step();
-      ASSERT_TRUE(out);
-      ASSERT_TRUE(out->HasPcmPair()) << "peak " << peak;
-      const auto* samples = reinterpret_cast<const int16_t*>(out->ForPcmWrite(17).data[0]);
-      for (int i = 0; i < FRAMES; ++i)
+      Mixer mixer;
+      auto& control = mixer.Equalizer();
+      ASSERT_TRUE(mixer.Equalize("Preamp: -6 dB"));
+      const auto before = control.Get().choice;
+      LocalPicker ui(control);
+      // The user signs out, or Kodi closes, with a question still open.
+      struct Late : LocalPicker
       {
-        const double value = i == 40 ? peak : FIRST;
-        ASSERT_NEAR(std::min(32767.0, 32768 * value * std::pow(10.0, -0.3)), samples[2 * i], 1);
-        ASSERT_NEAR(std::min(32767.0, 32768 * value), samples[2 * i + 1], 1);
-      }
-      out->Return();
+        using LocalPicker::LocalPicker;
+        std::function<void()> leave;
+        std::optional<Action> Choose(const std::vector<Action>& items, const Control::State& state)
+        {
+          leave();
+          return LocalPicker::Choose(items, state);
+        }
+      } late(control);
+      late.choice = action;
+      late.leave = [&] {
+        if (sameEngine)
+          control.Leave();
+        else
+          late.present = false;
+      };
+      EDITOR::Edit(late);
+      EXPECT_EQ(sameEngine ? Choice{} : before, control.Get().choice);
+      EXPECT_EQ(0, late.reports);
+
+      // The same after a file was read, reviewed and accepted.
+      ui.interrupt = [&] {
+        control.Leave();
+        ui.present = sameEngine;
+      };
+      EDITOR::Edit(ui);
+      EXPECT_EQ(1, ui.reviews);
+      EXPECT_EQ(Choice{}, control.Get().choice);
+      EXPECT_FALSE(control.Get().previous);
     }
-  }
-}
-
-// Where the preamp is not enough, the choice carries the volume that the user
-// agreed to lower. The loudest tone then reaches full scale and no more.
-TEST(AudioMix, ABoostPlaysWithTheVolumeLowered)
-{
-  auto format = Stereo(AE_FMT_FLOAT);
-  Mixer mixer;
-  CActiveAEBufferPool pool(format);
-  Input first(format, 1, mixer);
-  Input second(format, 2, mixer);
-  ASSERT_TRUE(pool.Create(10));
-  ASSERT_TRUE(mixer.Prepare(format, first, second));
-  second.Park();
-  auto effect = Profile(format, format, "Filter: ON PK Fc 1000 Hz Gain 6 dB Q 1");
-  ASSERT_TRUE(effect);
-  mixer.Effect(std::move(effect));
-  float loudest = 0;
-  for (int block = 0; block < 40; ++block)
-  {
-    auto* in = pool.GetFreeBuffer();
-    ASSERT_TRUE(first.Queue(in, 0));
-    for (int i = 0; i < FRAMES; ++i)
-      for (int ch = 0; ch < 2; ++ch)
-        reinterpret_cast<float*>(in->pkt->data[0])[2 * i + ch] =
-            std::sin(2 * M_PI * 1000 * (block * FRAMES + i) / 48000);
-    auto* out = mixer.Step();
-    ASSERT_TRUE(out);
-    ASSERT_TRUE(out->HasPcmPair());
-    for (int i = 0; i < FRAMES && block >= 20; ++i)
-      loudest = std::max(loudest, std::abs(Sample(out->ForPcmWrite(17), i, 0)));
-    out->Return();
-  }
-  EXPECT_NEAR(1, loudest, 0.005);
-}
-
-extern IAE* g_testActiveAE;
-
-TEST(AudioMix, LoginCannotReuseAnUnfinishedImport)
-{
-  auto format = Stereo(AE_FMT_FLOAT);
-  Opening sink;
-  sink.Set(31, format);
-  Mixer mixer;
-  auto& owner = mixer.Controls(sink);
-  owner.Publish(format, format, AE_QUALITY_MID, 10);
-  ASSERT_TRUE(owner.Bind(0));
-  ASSERT_TRUE(ApplyChoice(owner));
-  auto ticket = owner.Begin(0);
-  auto file = ReadChoice(ticket);
-  const auto* preview = std::get_if<AE::PEQ::Import::Candidate>(&file);
-  ASSERT_TRUE(preview);
-  auto* previous = g_testActiveAE;
-  g_testActiveAE = &mixer;
-  AE::PEQ::LeaveProfile();
-  g_testActiveAE = previous;
-  EXPECT_FALSE(owner.Selected(0));
-  EXPECT_FALSE(owner.CanUndo(0));
-  EXPECT_FALSE(owner.Confirm(0, ticket, *preview));
-  ASSERT_TRUE(owner.Bind(0));
-  EXPECT_FALSE(owner.Confirm(0, ticket, *preview));
-  EXPECT_FALSE(owner.CanUndo(0));
-  EXPECT_FALSE(owner.Selected(0));
-  EXPECT_TRUE(ApplyChoice(owner));
-  EXPECT_TRUE(owner.Selected(0));
 }

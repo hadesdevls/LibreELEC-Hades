@@ -592,8 +592,8 @@ cefix_ae_build() (
   local -a objects=() cc sources jobs=()
   local FF=$FF GT=$GT RG_SHARED=$RG_SHARED
   local a=xbmc/cores/AudioEngine/Utils
-  sources=("$a"/test/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor}.cpp
-           "$a"/AE{PeqDesign,PeqImport,PeqProcessor,PackIEC61937,StreamInfo,Util,ChannelInfo}.cpp
+  sources=("$a"/test/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor,PeqControl}.cpp
+           "$a"/AE{PeqDesign,PeqImport,PeqProcessor,PeqControl,PackIEC61937,StreamInfo,Util,ChannelInfo}.cpp
            "$H/cefix/ae_clock.cpp")
   [[ $tree = /* ]] || tree=$PWD/$tree
   [[ $ref = /* ]] || ref=$PWD/$ref
@@ -665,7 +665,7 @@ cefix_ae_cases() {
       for (test in expected) if (passed[test] != 1) bad=1
       exit (bad || total < 80 || summaries != 1)
     }
-  ' report="$1" "$a"/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor}.cpp "$1"
+  ' report="$1" "$a"/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor,PeqControl}.cpp "$1"
 }
 
 # build <test> <tree> <dir>: the test against a tree into <dir> (<dir>/t and <dir>/build.log); WERR=-Werror for the
@@ -1413,7 +1413,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       audio-sinkae-asan|audio-sinkae-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-sinkae-} \
                     "$(ff_audio ${t#audio-sinkae-})" "$GT" -DHADES_ABORT_FOR_CLOSE engine_sinkae.cpp \
                     cores/VideoPlayer/AudioSinkAE.cpp cores/VideoPlayer/DVDClock.cpp ;;
-      audio-sync|audio-remap|audio-sink|audio-mix|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long|audio-close) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+      audio-sync|audio-remap|audio-sink|audio-mix|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long|audio-close|audio-equalizer) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
@@ -1929,26 +1929,9 @@ mix_cases() {
   local failed=''
   case "$2" in
     positive) ;;
-    audio-mix-wrong-account|audio-mix-reopen) failed=ImportBelongsToOneAccountAndOpening ;;
-    audio-mix-wrong-layout) failed=OnlyAUsablePcmRouteAcceptsAChoice ;;
-    audio-mix-keep-revoked)
-      failed='PausePreservesTheSelectedSignal SwitchingProfilesRevokesQueuedSound
-              ReplacingAFilterKeepsWhatIsQueued' ;;
-    audio-mix-replace-revokes)
-      failed='PausePreservesTheSelectedSignal ReplacingAFilterKeepsWhatIsQueued' ;;
-    audio-mix-replace-untaken|audio-mix-keep-replaced) failed=ReplacingAFilterKeepsWhatIsQueued ;;
-    audio-mix-peak-original) failed=DecodedPeaksKeepTheFilter ;;
-    audio-mix-same-login) failed=LoginCannotReuseAnUnfinishedImport ;;
-    audio-mix-review-skipped) failed=EqualizerRequiresCurrentPreview ;;
-    audio-mix-review-stale) failed=EqualizerRejectsLateResults ;;
-    audio-mix-review-retained) failed='EqualizerRequiresCurrentPreview EqualizerRejectsLateResults' ;;
-    audio-mix-resume-tail|audio-mix-resume-partial|audio-mix-resume-queue)
-      failed=PausePreservesTheSelectedSignal ;;
-    audio-mix-pair-retry)
-      failed='OpeningIsCheckedAgainAfterAShortWrite PausePreservesTheSelectedSignal' ;;
-    audio-mix-pair-padding) failed=ProgramEndsBeforeSyncPadding ;;
-    audio-mix-pair-volume) failed=BothVersionsShareNotificationsAndMasterVolume ;;
-    audio-mix-pair-retire) failed=DeviceChangeAndDisableRecoverTheOriginal ;;
+    audio-mix-eq-*)
+      failed=$(awk -F '\t' -v k="$2" '$1 == k {print $2}' "$H/audio/engine_mix.tsv")
+      [ -n "$failed" ] || return 1 ;;
     audio-mix-mute-ahead) failed=SyncMuteStopsAtTheEndOfThisMix ;;
     audio-mix-mute-only-secondary)
       failed='SyncMuteLeavesTheFramesKeptForResume ProgramEndsBeforeSyncPadding' ;;
@@ -1974,7 +1957,7 @@ mix_cases() {
       else exit 1
     }
     END {
-      if (count!=25) exit 1
+      if (count!=17) exit 1
       n=split(bad, names, " ")
       for (i=1; i<=n; ++i) {
         if (!(names[i] in tests) || expected[names[i]]++) exit 1
@@ -3186,7 +3169,7 @@ stage_permemory() {
 # stage runs, with address and undefined, and with thread sanitizers; the mutants put back a rule that a fix of the
 # engine replaced, each one caught by the file of tests named there
 AUDIO_TESTS="engine_start.cpp engine_orders.cpp engine_more.cpp engine_sink.cpp engine_recovery.cpp
-  engine_sounds.cpp engine_close.cpp engine_mix.cpp
+  engine_sounds.cpp engine_close.cpp engine_mix.cpp engine_equalizer.cpp
   engine_after_raw.cpp engine_rates.cpp engine_beyond.cpp engine_follow.cpp engine_races.cpp engine_remap.cpp
   engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp engine_sync_raw.cpp"
 AUDIO_KODI="cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
@@ -3299,7 +3282,7 @@ stage_audio() {
   local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
                      audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   local -a negative=(audio-sync audio-races audio-remap audio-sink audio-mix audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
-                     audio-close audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
+                     audio-close audio-equalizer audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   mutants_clean
   check_summary pcm-queue audio/music/pcm '80 packets, 120 short tracks, 400 partial writes, 40 seeks, 360 CUE transitions and 54 buffer checks' \
