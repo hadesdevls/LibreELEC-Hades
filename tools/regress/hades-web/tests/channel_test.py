@@ -467,7 +467,7 @@ refused('unknown', 'off: its hello after it left', leaves.hello)
 NEEDS = {}
 for level, codes in ((1, (16, 32, 33, 34, 64, 65, 112, 113, 114, 117, 121, 123)),
                      (2, (*range(1, 10), 17, 18, 19, 20, 48, 49, *range(96, 102), 103, 104, 115, 116, 118, 119, 120, 122, 187, 189, 192)),
-                     (3, (66, *range(80, 88), 102, *range(128, 157), *range(168, 181), 188, 190, 191, *range(210, 215))),
+                     (3, (66, *range(80, 88), 102, *range(128, 157), *range(168, 181), 188, 190, 191, *range(200, 205), *range(210, 215))),
                      (4, (105, *range(160, 168), 184, 185, 186, 193))):
     NEEDS.update(dict.fromkeys(codes, level))
 rest()
