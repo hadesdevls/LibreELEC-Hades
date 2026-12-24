@@ -30,6 +30,7 @@
 #include "drivers.h"
 
 #include "i1d3.h"
+#include "spyd2.h"
 #include "spydX.h"
 #include "spydX2.h"
 #include "colorhug.h"
@@ -57,6 +58,8 @@
 #ifndef SECONDS_FOR_AN_ANSWER /* (a test does not wait for so long) */
 #define SECONDS_FOR_AN_ANSWER 60
 #endif
+/* The longest that a Spyder 4 or 5 reads for is 19 seconds, in the dark */
+#define SECONDS_TO_END 30
 
 static const struct
 {
@@ -173,6 +176,14 @@ static bool line_of(char out[MOST_LINE])
   _exit(1);
 }
 
+/* Whether it is one that has to end what it is reading: a Spyder 4 or 5 cannot be told to stop, and what it answers to a
+   reading that nobody waited for would be taken for the next one, some twenty seconds later in the dark. */
+static bool has_to_end(void)
+{
+  const struct meter_id* id = __atomic_load_n(&g_meter.id, __ATOMIC_ACQUIRE);
+  return id && id->controlled;
+}
+
 /* The player closing its end while the meter is reading, and a meter that keeps the driver waiting for ever: nobody else
    would see either. */
 static long long g_deadline; /* ms of the clock; 0: nothing is being asked of the meter */
@@ -190,9 +201,12 @@ static void* watch(void* unused)
   for (;;)
   {
     struct pollfd one = {.fd = STDIN_FILENO, .events = POLLRDHUP};
-    if (poll(&one, 1, 500) > 0 && one.revents)
-      _exit(0);
+    const bool left = poll(&one, 1, 500) > 0 && one.revents;
     const long long deadline = __atomic_load_n(&g_deadline, __ATOMIC_RELAXED);
+    if (left && !(deadline && has_to_end()))
+      _exit(0);
+    if (left)
+      msec_sleep(100);
     if (deadline && clock_ms() > deadline)
     {
       refuse("silent");
@@ -259,6 +273,7 @@ static bool there(void)
 static const char* word_of(inst_code code)
 {
   const bool i1 = g_meter.id->driver == METER_I1D3;
+  const bool spyder = has_to_end();
   const bool hug = g_meter.id->driver == METER_COLORHUG || g_meter.id->driver == METER_COLORHUG2;
   const unsigned int why = code & inst_imask;
   if (usb_gone())
@@ -288,7 +303,7 @@ static const char* word_of(inst_code code)
         return g_codes ? "locked" : "codes";
       return "wrong";
     case inst_misread:
-      return i1 && why == I1D3_TOOBRIGHT ? "bright" : "misread";
+      return (i1 && why == I1D3_TOOBRIGHT) || (spyder && why == SPYD2_TOOBRIGHT) ? "bright" : "misread";
     case inst_wrong_config:
       return "position";
     case inst_needs_cal:
@@ -297,7 +312,8 @@ static const char* word_of(inst_code code)
       return "unsupported";
     default:
       /* (no matrix can be worked out of the numbers of its memory) */
-      return i1 && (why == I1D3_INT_MATINV_FAIL || why == I1D3_TOO_FEW_CALIBSAMP) ? "wrong" : "internal";
+      return (i1 && (why == I1D3_INT_MATINV_FAIL || why == I1D3_TOO_FEW_CALIBSAMP)) || (spyder && why == SPYD2_CAL_FAIL) ? "wrong"
+                                                                                                                         : "internal";
   }
 }
 
@@ -349,6 +365,12 @@ static void who(void)
       snprintf(text, sizeof text, "%.12s", p->firm_ver);
       break;
     }
+    case METER_SPYD4:
+    case METER_SPYD5:
+      g_meter.model = g_meter.id->driver == METER_SPYD4 ? "spyder4" : "spyder5";
+      g_meter.name = g_meter.id->driver == METER_SPYD4 ? "Spyder4" : "Spyder5";
+      snprintf(text, sizeof text, "%u.%u", ((const spyd2*)g_meter.it)->hwver, ((const spyd2*)g_meter.it)->fbits);
+      break;
     case METER_SPYDX:
       g_meter.model = "spyderx";
       g_meter.name = "SpyderX";
@@ -378,6 +400,7 @@ static const char* kind(const char* description)
 {
   static const char* const WORDS[][2] = {
       {"Non-Refresh display", "any"}, /* i1Display Pro: for any, by its filters alone */
+      {"Generic Non-Refresh Display", "any"}, /* Spyder 4 and 5 */
       {"General", "lcd-ccfl"},
       {"LCD, CCFL Backlight", "lcd-ccfl"},
       {"Standard LED", "lcd"},
@@ -428,11 +451,49 @@ static bool list_types(void)
   return true;
 }
 
+/* The same of a Spyder 4 or 5, whose seven sensors are read from its memory too: the matrix that they make, and the
+   second one that its maker measured, for how far it is from a straight line. */
+static bool spyder_sees(void)
+{
+  const spyd2* p = (const spyd2*)g_meter.it;
+  for (int j = 0; j < 7; ++j)
+    for (int i = 0; i < p->sens[j].spec_n; ++i)
+      if (!isfinite(p->sens[j].spec[i]) || fabs(p->sens[j].spec[i]) > 1e9)
+        return false;
+  for (int k = 0; k < KNOWN_LIGHTS_COUNT; ++k)
+  {
+    xspect light[KNOWN_LIGHT_SPECTRA];
+    known_light_spectra(k, 0, light);
+    double white[3], first[3] = {0.0};
+    spectrum_to_xyz(&light[3], NULL, white);
+    const double scale = 100.0 / white[1]; /* (cd/m2: what is not straight depends on how much there is) */
+    for (int j = 0; j < 7; ++j)
+    {
+      const double seen = scale * spectrum_through(&light[3], &p->sens[j]);
+      for (int i = 0; i < 3; ++i)
+        first[i] += p->cal_A[1][i][j + 2] * seen;
+    }
+    const double x = first[0], y = first[1], z = first[2];
+    const double powers[9] = {x, y, z, x * y, x * z, y * z, x * x, y * y, z * z};
+    for (int i = 0; i < 3; ++i)
+    {
+      double said = 0.0;
+      for (int j = 0; j < 9; ++j)
+        said += p->cal_B[1][i][j] * powers[j];
+      if (!(fabs(said - white[i] * scale) < 60.0))
+        return false;
+    }
+  }
+  return true;
+}
+
 /* Whether what an i1Display says of itself is a meter: how it sees each wavelength is read from its memory, whose own sum
    some of them have wrong, and every reading is worked out from it. Its sensors must see light, and the white of any kind
    of display must come out of them near what it is. */
 static bool sees(void)
 {
+  if (has_to_end())
+    return spyder_sees();
   if (g_meter.id->driver != METER_I1D3)
     return true;
   i1d3* p = (i1d3*)g_meter.it;
@@ -447,7 +508,7 @@ static bool sees(void)
   {
     xspect light[KNOWN_LIGHT_SPECTRA];
     double white[3], seen[3], said[3];
-    known_light_spectra(k, light);
+    known_light_spectra(k, 0, light);
     spectrum_to_xyz(&light[3], NULL, white);
     spectrum_to_xyz(&light[3], p->sens, seen);
     const double y = white[1];
@@ -548,12 +609,19 @@ static void command_codes(const char* text)
   good ? say("ok") : refuse("codes");
 }
 
+static const char* choose(int which);
+
 static void command_open(void)
 {
   if (g_meter.it)
     _exit(1); /* once: another meter is another connection's */
   const struct meter_id* id = NULL;
-  switch (usb_open(&id))
+  enum usb_opened how;
+  /* (the program of the connection before may still be ending what its meter was reading: has_to_end()) */
+  const long long until = clock_ms() + SECONDS_TO_END * 1000 / SLEEPS_FASTER;
+  while ((how = usb_open(&id)) == USB_BUSY && id && id->controlled && clock_ms() < until)
+    msec_sleep(250);
+  switch (how)
   {
     case USB_OPENED:
       break;
@@ -571,7 +639,7 @@ static void command_open(void)
   }
 
   /* (whatever goes wrong from here on, this program is done: the device is open, and it can open no other) */
-  g_meter.id = id;
+  __atomic_store_n(&g_meter.id, id, __ATOMIC_RELEASE);
   const char* wrong = NULL;
   g_meter.it = driver_new(id);
   if (!g_meter.it)
@@ -594,12 +662,18 @@ static void command_open(void)
   }
   inst_mode modes = inst_mode_none;
   g_meter.it->capabilities(g_meter.it, &modes, &g_meter.can, NULL);
-  g_meter.ambient = IMODETST(modes, inst_mode_emis_ambient);
+  /* (a Spyder 5 Express has no sensor for the room, and says it as any other: what it would read is that it is dark) */
+  g_meter.ambient = IMODETST(modes, inst_mode_emis_ambient) && !has_to_end();
   who();
   if (!list_types())
   {
     refuse("internal");
     _exit(1);
+  }
+  if ((wrong = choose(g_meter.chosen)))
+  {
+    refuse(wrong);
+    _exit(0);
   }
   static const char* const BLACKS[] = {[BLACK_NO] = "no", [BLACK_MAY] = "may", [BLACK_MUST] = "must"};
   say("ok model=%s black=%s ambient=%d lights=%d version=%s name=%s", g_meter.model, BLACKS[black()], g_meter.ambient,
@@ -613,13 +687,66 @@ static void command_types(void)
   say("ok %d", g_meter.chosen);
 }
 
+/* As much light in each of them as in the others: one with lines and one without have not the same area */
+static bool level(xspect* light, int count, double sum)
+{
+  double most = 0.0;
+  for (int k = 0; k < count; ++k)
+  {
+    double xyz[3];
+    spectrum_to_xyz(&light[k], NULL, xyz);
+    most = fmax(most, xyz[0] + xyz[1] + xyz[2]);
+  }
+  for (int k = 0; k < count && most > 0.0; ++k)
+    for (int i = 0; i < light[k].spec_n; ++i)
+      light[k].spec[i] *= sum / most;
+  return most > 0.0;
+}
+
+/* A Spyder 4 or 5 has seven sensors, and three lights of one display say nothing of what to do with the other four:
+   fitted to them alone, a laser 4 nm from where it was expected would be read as another colour, and a display that is
+   not of the kind that somebody chose as anything at all. So it is given several displays of that kind, and those of
+   every other kind for a tenth; all of them for the same when nobody says which it is.
+   light: the one of KNOWN_LIGHTS, or -1. file: the spectra of a file, in the place of that kind. */
+static const char* spyder_choose(int light, const xspect* file, int count)
+{
+  enum { EACH = KNOWN_LIGHT_MOVES * KNOWN_LIGHT_SPECTRA };
+  xspect* spectra = malloc((size_t)(KNOWN_LIGHTS_COUNT * EACH + count) * sizeof *spectra);
+  if (!spectra)
+    return "internal";
+  const bool told = light >= 0 || count;
+  int at = 0;
+  for (int i = 0; i < KNOWN_LIGHTS_COUNT; ++i)
+    for (int move = 0; move < KNOWN_LIGHT_MOVES; ++move)
+    {
+      const int first = at;
+      known_light_spectra(i, move, &spectra[at]);
+      for (at += 3; at > first;)
+        level(&spectra[--at], 1, told && i != light ? 0.1 : 1.0);
+      at += KNOWN_LIGHT_SPECTRA;
+      for (int nm = 0; nm < spectra[first].spec_n; ++nm)
+        spectra[at - 1].spec[nm] = spectra[first].spec[nm] + spectra[first + 1].spec[nm] + spectra[first + 2].spec[nm];
+    }
+  if (count)
+  {
+    /* (three of them for as much as the many of a kind) */
+    memcpy(&spectra[at], file, (size_t)count * sizeof *spectra);
+    level(&spectra[at], count, 3.0 * sqrt((double)EACH / count));
+  }
+  const char* wrong = word_of(g_meter.it->col_cal_spec_set(g_meter.it, disptech_unknown, spectra, at + count));
+  free(spectra);
+  return wrong;
+}
+
 static const char* choose(int which)
 {
   const char* wrong = word_of(g_meter.it->set_disptype(g_meter.it, g_types[which].index));
-  if (!wrong && g_types[which].light >= 0)
+  if (!wrong && has_to_end())
+    wrong = spyder_choose(g_types[which].light, NULL, 0);
+  else if (!wrong && g_types[which].light >= 0)
   {
     xspect spectra[KNOWN_LIGHT_SPECTRA];
-    known_light_spectra(g_types[which].light, spectra);
+    known_light_spectra(g_types[which].light, 0, spectra);
     wrong = word_of(g_meter.it->col_cal_spec_set(g_meter.it, disptech_unknown, spectra, KNOWN_LIGHT_SPECTRA));
   }
   if (!wrong)
@@ -645,6 +772,10 @@ static bool of_this_meter(const char* instrument)
     case METER_I1D3:
       return strstr(instrument, "i1 DisplayPro") || strstr(instrument, "i1 Display Pro") || strstr(instrument, "ColorMunki Display") ||
              strstr(instrument, "i1Display3") || strstr(instrument, "i1d3");
+    case METER_SPYD4:
+      return strstr(instrument, "Spyder4") != NULL;
+    case METER_SPYD5:
+      return strstr(instrument, "Spyder5") != NULL;
     case METER_SPYDX:
       return strstr(instrument, "SpyderX") && !strstr(instrument, "SpyderX2");
     case METER_SPYDX2:
@@ -669,6 +800,8 @@ static const char* correct(struct correction* c, const char** why)
       return "file";
     }
     const char* wrong = word_of(g_meter.it->set_disptype(g_meter.it, g_meter.first));
+    if (!wrong && has_to_end())
+      return spyder_choose(-1, c->spectra, c->count);
     return wrong ? wrong : word_of(g_meter.it->col_cal_spec_set(g_meter.it, disptech_unknown, c->spectra, c->count));
   }
   if (!(g_meter.can & inst2_ccmx))
@@ -736,9 +869,10 @@ static bool possible(const double xyz[3])
   const double sum = xyz[0] + xyz[1] + xyz[2];
   if (sum < 3.0)
     return true; /* (in the dark its noise is of any colour) */
-  /* (a meter without the correction of a display puts a laser's colour a little outside of the ones there are) */
+  /* (a meter without the correction of a display puts a laser's colour a little outside of the ones there are,
+     up to 0.09 away) */
   const double x = xyz[0] / sum, y = xyz[1] / sum;
-  return xyz[1] > 0.0 && x > -0.03 && y > -0.03 && x < 0.80 && y < 0.88 && x + y < 1.05;
+  return xyz[1] > 0.0 && x > -0.06 && y > -0.06 && x < 0.85 && y < 0.95 && x + y < 1.10;
 }
 
 static const char* measure(double xyz[3], long long* took)

@@ -42,8 +42,10 @@ struct known_light
 extern const struct known_light KNOWN_LIGHTS[];
 extern const int KNOWN_LIGHTS_COUNT;
 
-/* The light of its red, green, blue and white, every nm from 380 to 730 */
+/* The light of its red, green, blue and white, every nm from 380 to 730; and, with a move that is not 0, that of another
+   display of the same kind, whose light is some nm from there */
 #define KNOWN_LIGHT_SPECTRA 4
-void known_light_spectra(int which, xspect out[KNOWN_LIGHT_SPECTRA]);
+#define KNOWN_LIGHT_MOVES 9
+void known_light_spectra(int which, int move, xspect out[KNOWN_LIGHT_SPECTRA]);
 
 #endif

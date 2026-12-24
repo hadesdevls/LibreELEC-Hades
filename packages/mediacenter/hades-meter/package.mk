@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present Hades
 
-# What reads a colour meter that is plugged in, for the player to calibrate the display with it: four drivers of
+# What reads a colour meter that is plugged in, for the player to calibrate the display with it: five drivers of
 # ArgyllCMS inside a small program (sources/hades-meter.c) with a user of its own that can open those meters and nothing
 # else, no network and no files.
 #
@@ -18,11 +18,11 @@ PKG_DEPENDS_UNPACK="argyll"
 # libseccomp is not installed to the sysroot (its recipe): its library and headers are found here
 PKG_DEPENDS_CONFIG="libseccomp"
 PKG_SECTION="mediacenter"
-PKG_LONGDESC="The isolated program that reads a USB colour meter (i1Display Pro and ColorMunki Display, SpyderX, SpyderX2, Spyder 2024, ColorHug) for the player's calibration."
+PKG_LONGDESC="The isolated program that reads a USB colour meter (i1Display Pro and ColorMunki Display, Spyder4, Spyder5, SpyderX, SpyderX2, Spyder 2024, ColorHug) for the player's calibration."
 PKG_TOOLCHAIN="manual"
 
-# the four drivers, as they are (argyll's patches apart)
-HADES_METER_DRIVERS="i1d3 spydX spydX2 colorhug"
+# the five drivers, as they are (argyll's patches apart)
+HADES_METER_DRIVERS="i1d3 spyd2 spydX spydX2 colorhug"
 
 make_target() {
   local a=$(get_build_dir argyll) f

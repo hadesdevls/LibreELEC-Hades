@@ -53,7 +53,8 @@ static enum usb_opened take(const char* path, const struct meter_id* id)
   size_t size = 0;
   for (ssize_t more; size < sizeof descriptors && (more = read(fd, descriptors + size, sizeof descriptors - size)) > 0;)
     size += (size_t)more;
-  if (!descriptors_read(descriptors, size, &g_layout) || g_layout.vendor != id->vendor || g_layout.product != id->product)
+  if (!descriptors_read(descriptors, size, &g_layout) || g_layout.vendor != id->vendor || g_layout.product != id->product ||
+      (!g_layout.out_packet && !id->controlled))
   {
     close(fd);
     return USB_WRONG;
@@ -105,10 +106,11 @@ enum usb_opened usb_open(const struct meter_id** id)
         continue;
       snprintf(path, sizeof path, "/dev/bus/usb/%03ld/%03ld", bus, number);
       const enum usb_opened now = take(path, &METERS[i]);
-      if (now == USB_OPENED)
-        *id = &METERS[i];
       if (now != USB_NONE)
+      {
         why = now;
+        *id = &METERS[i];
+      }
     }
   }
   closedir(folder);

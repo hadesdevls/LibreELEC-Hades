@@ -10,11 +10,12 @@
 #include <stdint.h>
 
 /* the meters that there are drivers for here, by what USB says of them */
-enum meter_driver { METER_I1D3, METER_SPYDX, METER_SPYDX2, METER_SPYD2024, METER_COLORHUG, METER_COLORHUG2 };
+enum meter_driver { METER_I1D3, METER_SPYD4, METER_SPYD5, METER_SPYDX, METER_SPYDX2, METER_SPYD2024, METER_COLORHUG, METER_COLORHUG2 };
 struct meter_id
 {
   uint16_t vendor, product;
   enum meter_driver driver;
+  bool controlled; /* it is asked by control requests alone: it has no endpoint that takes anything */
 };
 extern const struct meter_id METERS[];
 extern const int METERS_COUNT;
@@ -26,7 +27,7 @@ enum usb_opened {
   USB_WRONG, /* it says that it is a meter, and has not got what that meter has */
 };
 
-/* Finds the first meter and takes it for this program. */
+/* Finds the first meter and takes it for this program; which one it is, when it is busy too. */
 enum usb_opened usb_open(const struct meter_id** id);
 
 /* The bytes that went, or an errno less than zero. A read may bring fewer than were asked for. */

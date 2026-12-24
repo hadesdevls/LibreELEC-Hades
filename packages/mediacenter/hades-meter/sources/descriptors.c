@@ -10,6 +10,11 @@ static uint16_t word(const unsigned char* at)
   return (uint16_t)(at[0] | at[1] << 8);
 }
 
+static bool both(const struct usb_layout* one)
+{
+  return one->in_packet && one->out_packet;
+}
+
 bool descriptors_read(const unsigned char* data, size_t size, struct usb_layout* out)
 {
   enum { DEVICE = 1, CONFIGURATION = 2, INTERFACE = 4, ENDPOINT = 5 };
@@ -29,6 +34,7 @@ bool descriptors_read(const unsigned char* data, size_t size, struct usb_layout*
   if (total < size)
     size = total;
 
+  struct usb_layout answers = {.interface = -1}; /* the first one that only answers */
   int interface = -1;
   for (size_t at = data[0]; at + 2 <= size && data[at] >= 2 && at + data[at] <= size; at += data[at])
   {
@@ -37,8 +43,10 @@ bool descriptors_read(const unsigned char* data, size_t size, struct usb_layout*
       break;
     if (one[1] == INTERFACE)
     {
-      if (out->in_packet && out->out_packet)
+      if (both(out))
         break;
+      if (out->in_packet && !answers.in_packet)
+        answers = *out;
       /* (another setting of an interface would have to be asked for: no meter here has one) */
       interface = one[0] >= 9 && one[3] == 0 && one[2] < 32 ? one[2] : -1;
       out->in_packet = out->out_packet = 0;
@@ -57,5 +65,7 @@ bool descriptors_read(const unsigned char* data, size_t size, struct usb_layout*
       out->interface = interface;
     }
   }
-  return out->in_packet && out->out_packet;
+  if (!both(out) && answers.in_packet)
+    *out = answers;
+  return out->in_packet != 0;
 }

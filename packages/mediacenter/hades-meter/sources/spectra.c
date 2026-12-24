@@ -52,33 +52,39 @@ struct light
 {
   struct lobe lobes[9]; /* of what is behind the three filters */
   struct filter filters[3];
+  bool lasers; /* its narrow lobes are of lasers: from one display to another they are some nm away, and a phosphor's not */
 };
 
 #define KSF_RED {609, 2.5, 2.5, .09}, {613.5, 2.5, 2.5, .315}, {630.5, 2.5, 2.5, .9}, {634.5, 2.5, 2.5, .495}, {647.5, 2.5, 2.5, .225}
 
 static const struct light LIGHTS[] = {
-    {{{450, 20, 20, 1}, {550, 90, 130, .42}}, {{590, 8, 0, 0, .004}, {495, 10, 588, 9, .02}, {0, 0, 505, 12, .03}}},
-    {{{448, 20, 20, 1}, {540, 55, 55, .36}, KSF_RED}, {{592, 6, 0, 0, .006}, {498, 8, 590, 8, .012}, {0, 0, 508, 11, .02}}},
+    {{{450, 20, 20, 1}, {550, 90, 130, .42}}, {{590, 8, 0, 0, .004}, {495, 10, 588, 9, .02}, {0, 0, 505, 12, .03}}, false},
+    {{{448, 20, 20, 1}, {540, 55, 55, .36}, KSF_RED}, {{592, 6, 0, 0, .006}, {498, 8, 590, 8, .012}, {0, 0, 508, 11, .02}}, false},
     {{{450, 20, 20, 1}, {533, 32, 34, .45}, {632, 28, 30, .55}},
-     {{592, 6, 0, 0, .008}, {498, 8, 590, 8, .015}, {0, 0, 508, 11, .03}}},
+     {{592, 6, 0, 0, .008}, {498, 8, 590, 8, .015}, {0, 0, 508, 11, .03}}, false},
     {{{459, 18, 30, 1}, {530, 40, 45, .46}, {562, 40, 50, .42}, {622, 35, 55, .6}},
-     {{604, 5, 0, 0, .004}, {503, 8, 569, 7, .004}, {0, 0, 496, 9, .012}}},
+     {{604, 5, 0, 0, .004}, {503, 8, 569, 7, .004}, {0, 0, 496, 9, .012}}, false},
     {{{458, 18, 24, 1}, {534, 36, 40, .5}, {633, 34, 38, .6}},
-     {{585, 5, 0, 0, .008}, {495, 5, 585, 5, .008}, {0, 0, 495, 5, .008}}},
-    {{{465, 2, 2, 1}, {525, 2.5, 2.5, .8}, {638, 2, 2, 1.2}}, {{580, 5, 0, 0, 0}, {495, 5, 580, 5, 0}, {0, 0, 495, 5, 0}}},
-    {{{455, 2.5, 2.5, 2.5}, {550, 75, 110, .5}}, {{596, 4, 0, 0, .004}, {503, 5, 588, 5, .004}, {0, 0, 492, 6, .01}}},
+     {{585, 5, 0, 0, .008}, {495, 5, 585, 5, .008}, {0, 0, 495, 5, .008}}, false},
+    {{{465, 2, 2, 1}, {525, 2.5, 2.5, .8}, {638, 2, 2, 1.2}}, {{580, 5, 0, 0, 0}, {495, 5, 580, 5, 0}, {0, 0, 495, 5, 0}}, true},
+    {{{455, 2.5, 2.5, 2.5}, {550, 75, 110, .5}}, {{596, 4, 0, 0, .004}, {503, 5, 588, 5, .004}, {0, 0, 492, 6, .01}}, true},
     {{{436, 4, 4, 1}, {546, 5, 5, 1}, {578, 5, 5, .6}, {560, 200, 200, .2}, {620, 120, 120, .12}},
-     {{596, 4, 0, 0, .004}, {500, 5, 572, 5, .004}, {0, 0, 492, 6, .01}}},
+     {{596, 4, 0, 0, .004}, {500, 5, 572, 5, .004}, {0, 0, 492, 6, .01}}, false},
 };
 _Static_assert(sizeof LIGHTS / sizeof LIGHTS[0] == sizeof KNOWN_LIGHTS / sizeof KNOWN_LIGHTS[0], "a light for each name");
 
-static double source(const struct light* light, double nm)
+/* How many nm away the lobes of another display of the same kind are, in turns: 4 for half of them, one way or the other */
+static const double MOVES[KNOWN_LIGHT_MOVES][3] = {{0, 0, 0},   {4, 4, 4},   {-4, -4, -4}, {4, -4, 4},  {-4, 4, -4},
+                                                   {4, 4, -4}, {-4, -4, 4}, {4, -4, -4},  {-4, 4, 4}};
+
+static double source(const struct light* light, double nm, const double moves[3])
 {
   double sum = 0.0;
   for (size_t i = 0; i < sizeof light->lobes / sizeof light->lobes[0] && light->lobes[i].height > 0.0; ++i)
   {
     const struct lobe* l = &light->lobes[i];
-    const double away = (nm - l->top) / (nm < l->top ? l->left : l->right);
+    const double top = l->top + (l->left > 10.0 || light->lasers ? moves[i % 3] : 0.0);
+    const double away = (nm - top) / (nm < top ? l->left : l->right);
     sum += l->height * exp2(-4.0 * away * away);
   }
   return sum;
@@ -94,7 +100,7 @@ static double through(const struct filter* f, double nm)
   return f->leaks + (1.0 - f->leaks) * open;
 }
 
-void known_light_spectra(int which, xspect out[KNOWN_LIGHT_SPECTRA])
+void known_light_spectra(int which, int move, xspect out[KNOWN_LIGHT_SPECTRA])
 {
   const struct light* light = &LIGHTS[which];
   memset(out, 0, KNOWN_LIGHT_SPECTRA * sizeof *out);
@@ -102,7 +108,7 @@ void known_light_spectra(int which, xspect out[KNOWN_LIGHT_SPECTRA])
     XSPECT_SET_INFO(&out[c], 351, 380.0, 730.0, 1.0);
   for (int i = 0; i < 351; ++i)
   {
-    const double nm = 380.0 + i, all = source(light, nm);
+    const double nm = 380.0 + i, all = source(light, nm, MOVES[move]);
     for (int c = 0; c < 3; ++c)
     {
       out[c].spec[i] = all * through(&light->filters[c], nm);

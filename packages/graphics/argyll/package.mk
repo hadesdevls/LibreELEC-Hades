@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present Hades
 
-# Only a source for hades-meter: the drivers of the colour meters it knows (spectro/i1d3.c, spydX.c, spydX2.c and
-# colorhug.c) and the headers that they include. Nothing else of it is built, and no script of it runs. Those files are
+# Only a source for hades-meter: the drivers of the colour meters it knows (spectro/i1d3.c, spyd2.c, spydX.c,
+# spydX2.c and colorhug.c) and the headers that they include. Nothing else of it is built, and no script of it runs. Those files are
 # GPL-2.0-or-later (cgats/cgats.h, cgats/pars.h and spectro/xdg_bds.h, MIT); most of the rest, and the spectra and
 # tables of ref/, are AGPL-3.0, and nothing of them goes into the image: the test hades-meter (tools/regress) has the
 # list, file by file, of what hades-meter takes, and fails if it takes anything else.

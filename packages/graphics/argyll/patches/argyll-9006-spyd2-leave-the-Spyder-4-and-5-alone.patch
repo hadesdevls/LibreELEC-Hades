@@ -1,0 +1,1762 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:20:00 +0000
+Subject: [PATCH] spyd2: leave the Spyder 4 and 5 alone
+
+This driver is for five meters. The first two do not work without the
+firmware of their maker, and the third says no more than one matrix, for
+the displays of its time. What is only for them goes: the firmware and the
+file that it is looked for in, their commands, their numbers and their
+kinds of display. So does the file of the maker's calibrations for the 4
+and the 5: what is left is the flat spectrum, and the spectra that it is
+given.
+
+A memory that says that it is of another model is refused, where it was
+read as if it had nothing in it.
+---
+ spectro/spyd2.c | 1238 ++++------------------------------------------
+ spectro/spyd2.h |   17 -
+ 2 files changed, 104 insertions(+), 1151 deletions(-)
+
+diff --git a/spectro/spyd2.c b/spectro/spyd2.c
+--- a/spectro/spyd2.c
++++ b/spectro/spyd2.c
+@@ -2,7 +2,7 @@
+ /* 
+  * Argyll Color Management System
+  *
+- * Datacolor/ColorVision Spyder 2/3/4/5 related software.
++ * Datacolor/ColorVision Spyder 4/5 related software.
+  *
+  * Author: Graeme W. Gill
+  * Date:   17/9/2007
+@@ -14,45 +14,22 @@
+  *
+  * This material is licenced under the GNU GENERAL PUBLIC LICENSE Version 2 or later :-
+  * see the License2.txt file for licencing details.
++ *
++ * Changed for Hades, 2026: what was for the Spyder 1, 2 and 3 is not here.
+  */
+ 
+ /*
+ 	IMPORTANT NOTES:
+ 
+-    The Spyder 2 instrument cannot function without the driver software
+-	having access to the vendor supplied PLD firmware pattern for it.
+-    This firmware is not provided with Argyll, since it is not available
+-    under a compatible license.
+-
+-    The purchaser of a Spyder 2 instrument should have received a copy
+-    of this firmware along with their instrument, and should therefore be able to
+-    enable the Argyll driver for this instrument by using the oeminst utility
+-	to create a spyd2PLD.bin file.
+-
+-	[ The Spyder 3, 4 & 5 don't need a PLD firmware file. ]
+-
+-
+     The Spyder 4 & 5 instrument will not have the full range of manufacturer
+ 	calibration settings available without the vendor calibration data.
+     This calibration day is not provided with Argyll, since it is not
+ 	available under a compatible license.
+ 
+-    The purchaser of a Spyder 4 or 5 instrument should have received a copy
+-    of this calibration data along with their instrument, and should therefore
+-	be able to enable the use of the full range of calibration settings
+-	by using the oeminst utility to create a spyd4cal.bin file.
+-
+-	Alternatively, you can use Argyll .ccss files to set a Spyder 4
+-	calibration.
+-
+-	[ The Spyder 2 & 3 don't need a calibration data file. ]
+-
+-	The hwver == 5 code is not fully implemented.
+-	It's not possible to get it going without an instrument to verify on.
+-	(Perhaps it has only 4 sensors ?) 
++	Instead, use Argyll .ccss files to set the calibration.
+ 
+-	The frequency measurement is not very accurate, particularly for
+-	the Spyder 3, 4 & 5, being too low by about 3.5%.
++	The frequency measurement is not very accurate, being too low by
++	about 3.5%.
+ 	
+  */
+ 
+@@ -221,111 +198,12 @@ static unsigned int buf2uint24le(unsigned char *buf) {
+ }
+ 
+ /* Take a 24 bit unsigned sized buffer in little endian */
+-/* nibble swapped format, and return an int */
+-static unsigned int buf2uint24lens(unsigned char *buf) {
+-	unsigned int val;
+-	val =              (0xf &  buf[2]);
+-	val = (val << 4) + (0xf & (buf[2] >> 4));
+-	val = (val << 4) + (0xf &  buf[1]);
+-	val = (val << 4) + (0xf & (buf[1] >> 4));
+-	val = (val << 4) + (0xf &  buf[0]);
+-	val = (val << 4) + (0xf & (buf[0] >> 4));
+-	return val;
+-}
+-
+-/* Take a 64 sized return buffer, and convert it to a ORD64 */
+-static ORD64 buf2ord64(unsigned char *buf) {
+-	ORD64 val;
+-	val = buf[7];
+-	val = ((val << 8) + (0xff & buf[6]));
+-	val = ((val << 8) + (0xff & buf[5]));
+-	val = ((val << 8) + (0xff & buf[4]));
+-	val = ((val << 8) + (0xff & buf[3]));
+-	val = ((val << 8) + (0xff & buf[2]));
+-	val = ((val << 8) + (0xff & buf[1]));
+-	val = ((val << 8) + (0xff & buf[0]));
+-	return val;
+-}
+-
+ /* ============================================================ */
+ /* Low level commands */
+ 
+ 
+ /* USB Instrument commands */
+ 
+-/* Spyder 2: Reset the instrument */
+-static inst_code
+-spyd2_reset(
+-	spyd2 *p
+-) {
+-	int se;
+-	int retr;
+-	inst_code rv = inst_ok;
+-
+-	a1logd(p->log, 3, "spyd2_reset: called\n");
+-
+-	for (retr = 0; ; retr++) {
+-		se = p->icom->usb_control(p->icom,
+-		               IUSB_ENDPOINT_OUT | IUSB_REQ_TYPE_VENDOR | IUSB_REQ_RECIP_DEVICE,
+-	                   0xC7, 0, 0, NULL, 0, NULL, 5.0);
+-
+-		if (se == ICOM_OK) {
+-			a1logd(p->log, 6, "spyd2_reset: complete, ICOM code 0x%x\n",se);
+-			break;
+-		}
+-		if (retr >= RETRIES ) {
+-			a1logd(p->log, 1, "spyd2_reset: failed with ICOM err 0x%x\n",se);
+-			return spyd2_interp_code((inst *)p, icoms2spyd2_err(se));
+-			break;
+-		}
+-		msec_sleep(500);
+-		a1logd(p->log, 1, "spyd2_reset: reset retry with  ICOM err 0x%x\n",se);
+-	}
+-
+-	return rv;
+-}
+-
+-/* Spyder 2: Get status */
+-/* return pointer may be NULL if not needed. */
+-static inst_code
+-spyd2_getstatus(
+-	spyd2 *p,
+-	int *stat	/* Return the 1 byte status code */
+-) {
+-	unsigned char pbuf[8];	/* status bytes read */
+-	int _stat;
+-	int se;
+-	int retr;
+-	inst_code rv = inst_ok;
+-
+-	a1logd(p->log, 3, "spyd2_getstatus: called\n");
+-
+-	for (retr = 0; ; retr++) {
+-		se = p->icom->usb_control(p->icom,
+-		               IUSB_ENDPOINT_IN | IUSB_REQ_TYPE_VENDOR | IUSB_REQ_RECIP_DEVICE,
+-	                   0xC6, 0, 0, pbuf, 8, NULL, 5.0);
+-
+-		if (se == ICOM_OK)
+-			break;
+-		if (retr >= RETRIES ) {
+-			a1logd(p->log, 1, "spyd2_getstatus: failed with ICOM err 0x%x\n",se);
+-			return spyd2_interp_code((inst *)p, icoms2spyd2_err(se));
+-		}
+-		msec_sleep(500);
+-		a1logd(p->log, 1, "spyd2_getstatus: retry with ICOM err 0x%x\n",se);
+-	}
+-	msec_sleep(100);		/* Limit rate status commands can be given */
+-
+-	_stat = pbuf[0];		/* Only the first byte is examined. */
+-							/* Other bytes have information, but SW ignores them */
+-
+-	a1logd(p->log, 3, "spyd2_getstatus: returns %d ICOM err 0x%x\n", _stat, se);
+-
+-	if (stat != NULL) *stat = _stat;
+-
+-	return rv;
+-}
+-
+ /* Read Serial EEProm bytes (implementation) */
+ /* Can't read more than 256 in one go */
+ static inst_code
+@@ -341,9 +219,7 @@ spyd2_readEEProm_imp(
+ 
+ 	a1logd(p->log, 3, "spyd2_readEEProm_imp: addr %d, bytes %d\n",addr,size);
+ 
+-	if (addr < 0
+-	 || (p->hwver < 7 && (addr + size) > 512)
+-	 || (p->hwver >= 7 && (addr + size) > 1024))
++	if (addr < 0 || (addr + size) > 1024)
+ 		return spyd2_interp_code((inst *)p, SPYD2_BAD_EE_ADDRESS);
+ 
+ 	if (size >= 256)
+@@ -379,9 +255,7 @@ spyd2_readEEProm(
+ 	int size	/* Number of bytes to read, 0 - 511 */
+ ) {
+ 
+-	if (addr < 0
+-	 || (p->hwver < 7 && (addr + size) > 512)
+-	 || (p->hwver >= 7 && (addr + size) > 1024))
++	if (addr < 0 || (addr + size) > 1024)
+ 		return spyd2_interp_code((inst *)p, SPYD2_BAD_EE_ADDRESS);
+ 	
+ 	while (size > 255) {		/* Single read is too big */
+@@ -395,39 +269,6 @@ spyd2_readEEProm(
+ 	return spyd2_readEEProm_imp(p, buf, addr, size);
+ }
+ 
+-/* Spyder 2: Download PLD pattern */
+-static inst_code
+-spyd2_loadPLD(
+-	spyd2 *p,
+-	unsigned char *buf,		/* Bytes to download */
+-	int size				/* Number of bytes */
+-) {
+-	int se;
+-	int retr;
+-	inst_code rv = inst_ok;
+-
+-	a1logd(p->log, 6, "spyd2_loadPLD: Load PLD %d bytes\n",size);
+-
+-	for (retr = 0; ; retr++) {
+-		se = p->icom->usb_control(p->icom,
+-		               IUSB_ENDPOINT_OUT | IUSB_REQ_TYPE_VENDOR | IUSB_REQ_RECIP_DEVICE,
+-	                   0xC0, 0, 0, buf, size, NULL, 5.0);
+-
+-		if (se == ICOM_OK)
+-			break;
+-		if (retr >= RETRIES ) {
+-			a1logd(p->log, 1, "spyd2_loadPLD: failed with ICOM err 0x%x\n",se);
+-			return spyd2_interp_code((inst *)p, icoms2spyd2_err(se));
+-		}
+-		msec_sleep(500);
+-		a1logd(p->log, 1, "spyd2_loadPLD: retry with ICOM err 0x%x\n",se);
+-	}
+-
+-	a1logd(p->log, 6, "spyd2_loadPLD: returns ICOM err 0x%x\n", se);
+-
+-	return rv;
+-}
+-
+ /* Get minmax command. */
+ /* Figures out the current minimum and maximum frequency periods */
+ /* so as to be able to set a frame detect threshold. */
+@@ -533,7 +374,6 @@ spyd2_GetRefRate_ll(
+ 	inst_code rv = inst_ok;
+ 	int value;
+ 	int index;
+-	int flag;
+ 	int retr;
+ 	unsigned char buf1[8];	/* send bytes */
+ 	unsigned char buf2[8];	/* return bytes read */
+@@ -604,21 +444,8 @@ spyd2_GetRefRate_ll(
+ 		return spyd2_interp_code((inst *)p, SPYD2_BADREADSIZE);
+ 	}
+ 
+-	flag = buf2[0];
+ 	*clkcnt = buf2uint24(&buf2[1]);
+ 
+-	/* Spyder2 */
+-	if (p->hwver < 4 && flag == 1) {
+-		a1logd(p->log, 1, "spyd2_GetRefRate_ll: got trigger timeout");
+-		return spyd2_interp_code((inst *)p, SPYD2_TRIGTIMEOUT);
+-	}
+-
+-	/* Spyder2 */
+-	if (p->hwver < 4 && flag == 2) {
+-		a1logd(p->log, 1, "spyd2_GetRefRate_ll: got overall timeout");
+-		return spyd2_interp_code((inst *)p, SPYD2_OVERALLTIMEOUT);
+-	}
+-
+ 	a1logd(p->log, 3, "spyd2_GetRefRate_ll: result  %d, returns ICOM err 0x%x\n", *clkcnt, se);
+ 
+ 	return rv;
+@@ -642,7 +469,6 @@ spyd2_GetReading_ll(
+ 	inst_code rv = inst_ok;
+ 	int value;
+ 	int index;
+-	int flag;
+ 	int retr;
+ 	unsigned char buf1[8];		/* send bytes */
+ 	unsigned char buf2[9 * 8];	/* return bytes read */
+@@ -662,9 +488,6 @@ spyd2_GetReading_ll(
+ 	if (*maxfclks > 0x7fff)
+ 		*maxfclks = 0x7fff;
+ 	value = *clocks >> 8;
+-	if (p->hwver == 5) {		/* Hmm. not sure if this is right */
+-		value /= 1000;
+-	}
+ 	value = (value >> 8) | ((value << 8) & 0xff00);		/* Convert to big endian */
+ 	index = (*clocks << 8) & 0xffff;
+ 	index = (index >> 8) | ((index << 8) & 0xff00);		/* Convert to big endian */
+@@ -677,21 +500,6 @@ spyd2_GetReading_ll(
+ 	short2buf(&buf1[4], *minfclks);
+ 	short2buf(&buf1[6], *maxfclks);
+ 
+-	/* If we aborted a read, the prevraw values are now invalid. */
+-	/* We fix it by doing a dumy reading. */
+-	if (p->hwver < 4 && p->prevrawinv) {
+-		int clocks = 500;
+-		int minfclks = 0;
+-		int maxfclks = 0;
+-		p->prevrawinv = 0;
+-		a1logd(p->log, 3, "spyd2_GetReading_ll: doing dummy read to get prevraw\n");
+-		if ((rv = spyd2_GetReading_ll(p, &clocks, 10, 0, &minfclks, &maxfclks, NULL, NULL, NULL)) != inst_ok) {
+-			a1logd(p->log, 1, "spyd2_GetReading_ll: dummy read failed\n");
+-			p->prevrawinv = 1;
+-			return rv;
+-		}
+-	}
+-
+ 	/* The Spyder comms seems especially flakey... */
+ 	for (retr = 0; ; retr++) {
+ 
+@@ -707,7 +515,6 @@ spyd2_GetReading_ll(
+ 			msec_sleep(*clocks/MSECDIV);
+ 			for (i = 0; i < (1+9); i++)
+ 				p->icom->usb_read(p->icom, NULL, 0x81, buf2, 8, &rwbytes, 1.0);
+-			p->prevrawinv = 1;		/* prevraw are now invalid */
+ 
+ 			a1logd(p->log, 1, "spyd2_GetReading_ll: trig failed with ICOM err 0x%x\n",se);
+ 			return spyd2_interp_code((inst *)p, icoms2spyd2_err(se));
+@@ -717,7 +524,6 @@ spyd2_GetReading_ll(
+ 			msec_sleep(*clocks/MSECDIV);
+ 			for (i = 0; i < (1+9); i++)
+ 				p->icom->usb_read(p->icom, NULL, 0x81, buf2, 8, &rwbytes, 1.0);
+-			p->prevrawinv = 1;		/* prevraw are now invalid */
+ 
+ 			msec_sleep(500);
+ 			a1logd(p->log, 1, "spyd2_GetReading_ll: trig retry with ICOM err 0x%x\n",se);
+@@ -736,7 +542,6 @@ spyd2_GetReading_ll(
+ 			/* Complete the operation so as not to leave the instrument in a hung state */
+ 			for (i = 0; i < (1+9); i++)
+ 				p->icom->usb_read(p->icom, NULL, 0x81, buf2, 8, &rwbytes, 0.5);
+-			p->prevrawinv = 1;		/* prevraw are now invalid */
+ 			msec_sleep(500);
+ 
+ 			return spyd2_interp_code((inst *)p, icoms2spyd2_err(se));
+@@ -748,7 +553,6 @@ spyd2_GetReading_ll(
+ 			/* Complete the operation so as not to leave the instrument in a hung state */
+ 			for (i = 0; i < (1+9); i++)
+ 				p->icom->usb_read(p->icom, NULL, 0x81, buf2, 8, &rwbytes, 0.5);
+-			p->prevrawinv = 1;		/* prevraw are now invalid */
+ 			msec_sleep(500);
+ 			continue;		/* Retry the whole command */
+ 		}
+@@ -758,26 +562,11 @@ spyd2_GetReading_ll(
+ 			/* Complete the operation so as not to leave the instrument in a hung state */
+ 			for (i = 0; i < (1+9); i++)
+ 				p->icom->usb_read(p->icom, NULL, 0x81, buf2, 8, &rwbytes, 0.5);
+-			p->prevrawinv = 1;		/* prevraw are now invalid */
+ 			msec_sleep(500);
+ 
+ 			return spyd2_interp_code((inst *)p, SPYD2_BADREADSIZE);
+ 		}
+ 	
+-		flag = buf2[0];
+-
+-		/* Spyder2 */
+-		if (p->hwver < 4 && flag == 1) {
+-			a1logd(p->log, 1, "spyd2_GetReading_ll: read stat is trigger timeout");
+-			return spyd2_interp_code((inst *)p, SPYD2_TRIGTIMEOUT);
+-		}
+-
+-		/* Spyder2 */
+-		if (p->hwver < 4 && flag == 2) {
+-			a1logd(p->log, 1, "spyd2_GetReading_ll: read stat is overall timeout");
+-			return spyd2_interp_code((inst *)p, SPYD2_OVERALLTIMEOUT);
+-		}
+-
+ 		/* Now read the following 9 x 8 bytes of sensor data */
+ 		for (i = 0; i < 9; i++) {
+ 
+@@ -787,7 +576,6 @@ spyd2_GetReading_ll(
+ 				/* Complete the operation so as not to leave the instrument in a hung state */
+ 				for (; ii < (1+9); ii++)
+ 					p->icom->usb_read(p->icom, NULL, 0x81, buf2 + i * 8, 8, &rwbytes, 0.5);
+-				p->prevrawinv = 1;		/* prevraw are now invalid */
+ 
+ 				a1logd(p->log, 1, "spyd2_GetReading_ll: get reading failed with ICOM err 0x%x\n",se);
+ 				return spyd2_interp_code((inst *)p, icoms2spyd2_err(se));
+@@ -797,7 +585,6 @@ spyd2_GetReading_ll(
+ 				/* Complete the operation so as not to leave the instrument in a hung state */
+ 				for (; ii < (1+9); ii++)
+ 					p->icom->usb_read(p->icom, NULL, 0x81, buf2 + i * 8, 8, &rwbytes, 0.5);
+-				p->prevrawinv = 1;		/* prevraw are now invalid */
+ 
+ 				break;
+ 			}
+@@ -808,7 +595,6 @@ spyd2_GetReading_ll(
+ 				/* Complete the operation so as not to leave the instrument in a hung state */
+ 				for (; ii < (1+9); ii++)
+ 					p->icom->usb_read(p->icom, NULL, 0x81, buf2 + i * 8, 8, &rwbytes, 0.5);
+-				p->prevrawinv = 1;		/* prevraw are now invalid */
+ 
+ 				return spyd2_interp_code((inst *)p, SPYD2_BADREADSIZE);
+ 			}
+@@ -838,82 +624,7 @@ spyd2_GetReading_ll(
+ 		}
+ 	}
+ 
+-	/* Spyder 2 decoding */
+-	/* Spyder2 */
+-	if (p->hwver < 4) {
+-		/* Convert the raw buffer readings into 3 groups of 8 integers. */
+-		/* At the start of each reading, the HW starts counting master */
+-		/* (1MHz) clocks. When the first transition after the start of */
+-		/* the reading is received from a light->frequency sensor (TAOS TSL237), */
+-		/* the clock count is recorded, and returned as the second of the three */
+-		/* numbers returned for each sensor. */
+-		/* When the last transition before the end of the reading period is */
+-		/* received, the clock count is recorded, and returned as the first */
+-		/* of the three numbers. The integration period is therefore */
+-		/* the first number minus the second. */
+-		/* The third number is the number of transitions from the sensor */
+-		/* counted during the integration period. Since this 24 bit counter is */
+-		/* not reset between readings, the previous count is recorded (prevraw[]), */
+-		/* and subtracted (modulo 24 bits) from the current value. */
+-		/* The light level is directly proportional to the frequency, */
+-		/* hence the transitions-1 counted. */
+-		/* In the case of a CRT, the total number of clocks is assumed to be */
+-		/* set to an integer number of refresh cycles, and the total transitions */
+-		/* over that period are counted. */
+-		for (i = j = 0; j < 3; j++) {
+-			for (k = 0; k < 8; k++, i += 3) {
+-				rvals[j][k] = buf2uint24lens(buf2 + i);
+-//				a1logd(p->log, 1, "got rvals[%d][%d] = 0x%x\n",j,k,rvals[j][k]);
+-			}
+-		}
+-
+-		/* And convert 3 values per sensor into sensor values */
+-		for (k = 0; k < 8; k++) {
+-			int transcnt, intclks;
+-
+-			/* Compute difference of L2F count to previous value */
+-			/* read, modulo 24 bits */
+-			a1logd(p->log, 5, "%d: transcnt %d, previous %d\n", k,rvals[2][k],p->prevraw[k]);
+-			if (p->prevraw[k] <= rvals[2][k]) {
+-				transcnt = rvals[2][k] - p->prevraw[k];
+-			} else {
+-				transcnt = rvals[2][k] + 0x1000000 - p->prevraw[k];
+-			}
+-
+-			p->prevraw[k] = rvals[2][k];	/* New previuos value */
+-
+-			/* Compute difference of 1MHz clock count of first to second value */
+-			intclks = rvals[0][k] - rvals[1][k];
+-
+-			if (transcnt == 0 || intclks <= 0) {		/* It's too dark ... */
+-				if (sensv != NULL)
+-					sensv[k] = 0.0;
+-				_mintcnt = 0;
+-			} else {			/* We discard 0'th L2F transion to give transitions */
+-								/* over the time period. */
+-				if (sensv != NULL)
+-					sensv[k] = ((double)transcnt - 1.0) * (double)CLKRATE / (double)intclks;
+-				if (transcnt > _maxtcnt)
+-					_maxtcnt = transcnt;
+-				if (transcnt < _mintcnt)
+-					_mintcnt = transcnt;
+-			}
+-			if (sensv != NULL && sensv[k] > maxfreq)
+-				maxfreq = sensv[k];
+-			if (p->log->debug >= 4 && sensv != NULL)
+-				a1logd(p->log, 4, "%d: initial senv %f from transcnt %d and intclls %d\n",
+-				                                              k,sensv[k],transcnt,intclks);
+-
+-#ifdef NEVER	/* This seems to make repeatability worse ??? */
+-			/* If CRT and bright enough */
+-			if (sensv != NULL && sensv[k] > 1.5 && p->refrmode != 0) {
+-				sensv[k] = ((double)transcnt) * (double)p->refrate/(double)nframes;
+-			}
+-#endif
+-		}
+-
+-	/* Spyder 3/4/5 decoding */
+-	} else {
++	{
+ 		/* Convert the raw buffer readings into 3 groups of 8 integers. */
+ 		/* At the start of each reading, the HW starts counting master */
+ 		/* (1MHz) clocks. When the first transition after the start of */
+@@ -931,15 +642,10 @@ spyd2_GetReading_ll(
+ 
+ 		int *map;
+ //		int nat[8]  = { 0,1,2,3,4,5,6,7 };	/* Natural order */
+-		int map3[8] = { 0,0,1,2,5,6,7,4 };	/* Map Sp3 sensors into Spyder 2 order */
+ 		int map4[8] = { 0,0,1,2,5,6,7,4 };	/* Map Sp4 sensors into Spyder 2 order */
+ 		int map5[8] = { 1,1,0,5,2,7,6,4 };	/* Map Sp5 sensors into Spyder 2 order */
+ 
+-		map = map3;
+-		if (p->hwver == 7)
+-			map = map4;
+-		else if (p->hwver == 10)
+-			map = map5;
++		map = p->hwver == 10 ? map5 : map4;
+ 
+ 		for (j = 0; j < 3; j++) {
+ 			for (k = 0; k < 8; k++) {
+@@ -1307,34 +1013,6 @@ spyd2_ReadRegister(
+ }
+ 
+ 
+-/* hwver == 5, set gain */
+-/* Valid gain values 1, 4, 16, 64 */
+-static inst_code
+-spyd2_SetGain(
+-	spyd2 *p,
+-	int gain
+-) {
+-	int gv = 0;
+-
+-	p->gain = (double)gain;
+-
+-	switch (gain) {
+-		case 1:
+-			gv = 0;
+-			break;
+-		case 4:
+-			gv = 16;
+-			break;
+-		case 16:
+-			gv = 32;
+-			break;
+-		case 64:
+-			gv = 48;
+-			break;
+-	}
+-	return spyd2_WriteReg(p, 7, gv); 
+-}
+-
+ /* ============================================================ */
+ /* Medium level commands */
+ 
+@@ -1374,41 +1052,6 @@ spyd2_rd_ee_ushort(
+ 	return inst_ok;
+ }
+ 
+-/* Read a 32 bit word from the EEProm */
+-static inst_code
+-spyd2_rd_ee_int(
+-	spyd2 *p,				/* Object */
+-	int *outp,				/* Where to write value */
+-	int addr				/* EEprom Address, 0 - 508 */
+-) {
+-	inst_code ev;
+-	unsigned char buf[4];
+-
+-	if ((ev = spyd2_readEEProm(p, buf, addr, 4)) != inst_ok)
+-		return ev;
+-
+-	*outp = buf2int(buf);
+-
+-	return inst_ok;
+-}
+-
+-/* Read a float from the EEProm */
+-static inst_code
+-spyd2_rdreg_float(
+-	spyd2 *p,				/* Object */
+-	double *outp,			/* Where to write value */
+-	int addr				/* Register Address, 0 - 508 */
+-) {
+-	inst_code ev;
+-	int val;
+-
+-	if ((ev = spyd2_rd_ee_int(p, &val, addr)) != inst_ok)
+-		return ev;
+-
+-	*outp = IEEE754todouble((unsigned int)val);
+-	return inst_ok;
+-}
+-
+ unsigned int spyd4_crctab[256];
+ 
+ static void spyd4_crc32_init(void) {
+@@ -1702,24 +1345,8 @@ spyd2_GetReading(
+ 	minfclks = frclocks/3;					/* Allow for 180 Hz */
+ 	maxfclks = (frclocks * 5)/2;			/* Allow for 24 Hz */
+ 
+-	if (p->hwver < 7) {
+-		/* Check calibration is valid */
+-		if ((p->icx & 1) == 0 && (p->fbits & 1) == 0) {
+-//			return spyd2_interp_code((inst *)p, SPYD2_NOCRTCAL);
+-			a1logd(p->log, 1, "spyd2_GetReading: instrument appears to have no CRT calibration "
+-			                                                     "table! Proceeding anyway..\n");
+-		}
+-	
+-		if ((p->icx & 1) == 1 && (p->fbits & 2) == 0) {
+-//			return spyd2_interp_code((inst *)p, SPYD2_NOLCDCAL);
+-			a1logd(p->log, 1, "spyd2_GetReading: instrument appears to have no LCD calibration "
+-			                                                     "table! Proceeding anyway..\n");
+-		}
+-	}
+-
+ 	a1logd(p->log, 3, "spyd2_GetReading: Using cal table %d\n",(p->icx & 1));
+-	if (p->hwver >= 7)
+-		a1logd(p->log, 3, "spyd2_GetReading: using spectral cal table %d\n",p->icx >> 1);
++	a1logd(p->log, 3, "spyd2_GetReading: using spectral cal table %d\n",p->icx >> 1);
+ 
+ 	for (k = 0; k < 8; k++) 	/* Zero weighted average */
+ 		a_sensv[k] = a_w[k] = 0.0;
+@@ -1791,31 +1418,11 @@ spyd2_GetReading(
+ 		}
+ 	}
+ 
+-	/* hwver == 5 hasn't been tested... */
+-	if (p->hwver == 5) {
+-		double gainscale = 1.0;
+-		unsigned int v381;
+-
+-		if ((ev = spyd2_rd_ee_uchar(p, &v381, 381)) != inst_ok)
+-			return ev; 
+-
+-		gainscale = (double)v381/p->gain;
+-		a1logd(p->log, 3, "spyd2_GetReading: hwver5 v381 = %d, gain = %f, gainscale = %f\n",
+-		                                                         v381,p->gain,gainscale);
+-		/* Convert sensor readings to XYZ value */
+-		for (j = 0; j < 3; j++) {
+-			XYZ[j] = p->cal_A[p->icx & 1][j][0];		/* First entry is a constant */
+-			for (k = 1; k < 8; k++)
+-				XYZ[j] += a_sensv[k] * p->cal_A[p->icx & 1][j][k+1] * gainscale;
+-		}
+-
+-	} else {
+-		/* Convert sensor readings to XYZ value */
+-		for (j = 0; j < 3; j++) {
+-			XYZ[j] = p->cal_A[p->icx & 1][j][0];		/* First entry is a constant */
+-			for (k = 1; k < 8; k++) {
+-				XYZ[j] += a_sensv[k] * p->cal_A[p->icx & 1][j][k+1];
+-			}
++	/* Convert sensor readings to XYZ value */
++	for (j = 0; j < 3; j++) {
++		XYZ[j] = p->cal_A[p->icx & 1][j][0];		/* First entry is a constant */
++		for (k = 1; k < 8; k++) {
++			XYZ[j] += a_sensv[k] * p->cal_A[p->icx & 1][j][k+1];
+ 		}
+ 	}
+ 
+@@ -1959,8 +1566,7 @@ spyd2_GetAmbientReading(
+ /* ------------------------------------------------------------ */
+ /* Spyder 4/5 manufacturer calibration data */
+ int spyd4_nocals = 0;				/* Number of calibrations */
+-									/* 6 for Spyder 4 */				
+-									/* 7 for Spyder 5 */				
++									/* 1: a flat spectrum */
+ xspect *spyd4_cals = NULL;			/* [nocals] Device spectrum */
+ 
+ /* ------------------------------------------------------------ */
+@@ -2387,25 +1993,20 @@ spyd2_set_cal(spyd2 *p) {
+ 
+ 	} else {
+ 
+-		if (p->hwver >= 7) {
+-			if ((p->icx >> 1) > spyd4_nocals)
+-				return inst_unsupported; 
+-
+-			/* Create the calibration matrix from internal spectral data */
+-			if ((ev = spyd4_set_cal_ix(p, p->icx >> 1)) != inst_ok)
+-				return ev;
+-		}
++		if ((p->icx >> 1) > spyd4_nocals)
++			return inst_unsupported; 
+ 
++		/* Create the calibration matrix from internal spectral data */
++		if ((ev = spyd4_set_cal_ix(p, p->icx >> 1)) != inst_ok)
++			return ev;
+ 	}
+ 
+ 	if (p->log->debug >= 4) {
+ 		int i;
+-		if (p->hwver >= 7) {
+-			a1logd(p->log,4,"Spectral calibration matrix:\n");
+-			for (i = 0; i < 7; i++) {
+-				a1logd(p->log,4,"        %f %f %f\n",
+-			                 p->cal_A[1][0][2+i], p->cal_A[1][1][2+i], p->cal_A[1][2][2+i]);
+-			}
++		a1logd(p->log,4,"Spectral calibration matrix:\n");
++		for (i = 0; i < 7; i++) {
++			a1logd(p->log,4,"        %f %f %f\n",
++		                 p->cal_A[1][0][2+i], p->cal_A[1][1][2+i], p->cal_A[1][2][2+i]);
+ 		}
+ 		a1logd(p->log,4,"\n");
+ 		a1logd(p->log,4,"ccmat = %f %f %f\n",
+@@ -2432,20 +2033,6 @@ spyd2_read_all_regs(
+ 
+ 	a1logd(p->log, 3, "spyd2_read_all_regs: about to read all the EEProm values\n");
+ 
+-	if (p->log->debug >= 8) {
+-		unsigned char buf[1024];
+-		int len = 512;
+-
+-		if (p->hwver == 7
+-		 || p->hwver == 10)
+-			len = 1024;
+-	
+-		if ((ev = spyd2_readEEProm(p, buf, 0, len)) != inst_ok)
+-			return ev;
+-		a1logd(p->log, 8, "EEPROM:\n"); 
+-		adump_bytes(p->log, "  ", buf, 0, len);
+-	}
+-
+ 	/* HW version */
+ 	if ((ev = spyd2_rd_ee_uchar(p, &p->hwver, 5)) != inst_ok)
+ 		return ev;
+@@ -2456,15 +2043,17 @@ spyd2_read_all_regs(
+ 
+ 	a1logd(p->log, 3, "spyd2_read_all_regs: hwver+fbits = 0x%02x%02x\n",p->hwver,p->fbits);
+ 
++	/* 7 is a Spyder 4 and 10 a Spyder 5. Their memories are laid out differently, */
++	/* and that of any other is not known. */
++	if (p->hwver != 7 && p->hwver != 10)
++		return spyd2_interp_code((inst *)p, SPYD2_UNKNOWN_MODEL);
++
+ 	/* Check the EEProm checksum */
+-	if (p->hwver == 7
+-	 || p->hwver == 10) {
+-		if ((ev = spyd2_checkEECRC(p)) != inst_ok) {
+-			a1logd(p->log, 3, "spyd2_read_all_regs: checksum failed\n");
+-			return ev;
+-		}
+-		a1logd(p->log, 6, "spyd2_read_all_regs: checksum OK\n");
++	if ((ev = spyd2_checkEECRC(p)) != inst_ok) {
++		a1logd(p->log, 3, "spyd2_read_all_regs: checksum failed\n");
++		return ev;
+ 	}
++	a1logd(p->log, 6, "spyd2_read_all_regs: checksum OK\n");
+ 
+ 	/* Serial number */
+ 	if ((ev = spyd2_readEEProm(p, (unsigned char *)p->serno, 8, 8)) != inst_ok)
+@@ -2472,105 +2061,7 @@ spyd2_read_all_regs(
+ 	p->serno[8] = '\000';
+ 	a1logd(p->log, 3, "spyd2_read_all_regs: serno = '%s'\n",p->serno);
+ 
+-	if (p->hwver < 7) {
+-
+-		/* Hmm. We deliberately ignore the fbits 0, 1 & 2 here, in case they are faulty */
+-		/* (Not sure if we should look at fbits 1 or not) */
+-
+-		/* Spyde2: CRT calibration values */
+-		/* Spyde3: Unknown calibration values */
+-		if ((ev = spyd2_rdreg_3x9xfloat(p, p->cal_A[0][0], p->cal_A[0][1], p->cal_A[0][2], 16))
+-		                                                                            != inst_ok)
+-			return ev;
+-		if ((ev = spyd2_rdreg_3x9xfloat(p, p->cal_B[0][0], p->cal_B[0][1], p->cal_B[0][2], 128))
+-		                                                                            != inst_ok)
+-			return ev;
+-
+-
+-		/* Hmm. The 0 table seems to sometimes be scaled. Is this a bug ? */
+-		/* (might be gain factor ?) */
+-		/* The spyder 3/4 doesn't use this anyway. */
+-		if (p->hwver >= 4) {
+-			int j, k, i;
+-			double avgmag = 0.0;
+-		
+-			for (i = j = 0; j < 3; j++) {
+-				for (k = 0; k < 9; k++) {
+-					if (p->cal_A[0][j][k] != 0.0) {
+-						avgmag += fabs(p->cal_A[0][j][k]);
+-						i++;
+-					}
+-				}
+-			}
+-			avgmag /= (double)(i);
+-			a1logd(p->log, 4, "spyd2_read_all_regs: Cal_A avgmag = %f\n",avgmag);
+-
+-			if (avgmag < 0.05) {
+-				a1logd(p->log, 5, "spyd2_read_all_regs: Scaling Cal_A by 16\n");
+-				for (j = 0; j < 3; j++) {
+-					for (k = 0; k < 9; k++) {
+-						p->cal_A[0][j][k] *= 16.0;
+-					}
+-				}
+-			}
+-		}
+-
+-		/* Spyder2: LCD calibration values */
+-		/* Spyder3: Normal CRT/LCD calibration values */
+-		if ((ev = spyd2_rdreg_3x9xfloat(p, p->cal_A[1][0], p->cal_A[1][1], p->cal_A[1][2], 256))
+-		                                                                            != inst_ok)
+-			return ev;
+-		if ((ev = spyd2_rdreg_3x9xfloat(p, p->cal_B[1][0], p->cal_B[1][1], p->cal_B[1][2], 384))
+-		                                                                            != inst_ok)
+-			return ev;
+-
+-		/* The monochrome "TOKIOBLUE" calibration */
+-		/* (Not sure if this is fbits 2 and 4 or not) */
+-
+-		/* Luminence only calibration values ??? */
+-		if ((ev = spyd2_rdreg_float(p, &p->cal_F[0], 240)) != inst_ok)
+-			return ev;
+-		if ((ev = spyd2_rdreg_float(p, &p->cal_F[1], 244)) != inst_ok)
+-			return ev;
+-		if ((ev = spyd2_rdreg_float(p, &p->cal_F[2], 248)) != inst_ok)
+-			return ev;
+-		if ((ev = spyd2_rdreg_float(p, &p->cal_F[3], 252)) != inst_ok)
+-			return ev;
+-		if ((ev = spyd2_rdreg_float(p, &p->cal_F[4], 364)) != inst_ok)
+-			return ev;
+-		if ((ev = spyd2_rdreg_float(p, &p->cal_F[5], 368)) != inst_ok)
+-			return ev;
+-		if ((ev = spyd2_rdreg_float(p, &p->cal_F[6], 372)) != inst_ok)
+-			return ev;
+-
+-		if (p->log->debug >= 4) {
+-			int i, j, k;
+-
+-			a1logd(p->log, 4, "Cal_A:\n");
+-			for (i = 0; i < 2;i++) {
+-				for (j = 0; j < 3; j++) {
+-					for (k = 0; k < 9; k++) {
+-						a1logd(p->log, 4, "Cal_A [%d][%d][%d] = %f\n",i,j,k,p->cal_A[i][j][k]);
+-					}
+-				}
+-			}
+-			a1logd(p->log, 4, "\nCal_B:\n");
+-			for (i = 0; i < 2;i++) {
+-				for (j = 0; j < 3; j++) {
+-					for (k = 0; k < 9; k++) {
+-						a1logd(p->log, 4, "Cal_B [%d][%d][%d] = %f\n",i,j,k,p->cal_B[i][j][k]);
+-					}
+-				}
+-			}
+-			a1logd(p->log, 4, "\nCal_F:\n");
+-			for (i = 0; i < 7;i++) {
+-				a1logd(p->log, 4, "Cal_F [%d] = %f\n",i,p->cal_F[i]);
+-			}
+-			a1logd(p->log, 4, "\n");
+-		}
+-
+-	} else if (p->hwver == 7
+-		    || p->hwver == 10) {
++	{
+ 		int i, j;
+ 		unsigned int sscal;
+ 		double tsens[7][41];
+@@ -2663,193 +2154,31 @@ spyd2_read_all_regs(
+ 
+ /* ------------------------------------------------------------ */
+ 
+-/* Spyder 1/2 Colorimeter Xilinx XCS05XL firmware pattern */
+-unsigned int spyder_pld_xsize[2] = { 6817, 6817 };  	/* Expected size */
+-unsigned int spyder_pld_size[2] = { 0, 0 };  			/* Number of bytes to download */
+-unsigned char *spyder_pld_bytes[2] = { NULL, NULL };	/* Bytes to download */
++/* ------------------------------------------------------------ */
++/* Setup Spyder4 native calibrations                            */
+ 
+-/* Spyder 2: Download the PLD if it is available, and check status */
+-static inst_code
+-spyd2_download_pld(
+-	spyd2 *p				/* Object */
+-) {
+-	inst_code ev;
+-	int stat;
+-	int i;
+-	int id;
+-
+-	if (p->dtype == instSpyder1)
+-		id = 0;
+-	else
+-		id = 1;
+-
+-	a1logd(p->log, 2, "spyd2_download_pld: called\n");
+-
+-	if (spyder_pld_size[id] == 0)		/* Try and read PLD pattern */
+-		setup_spyd2(id);
+-
+-	if (spyder_pld_size[id] == 0) {
+-		a1logd(p->log, 1, "spyd2_download_pld: No PLD pattern available! (have you run oeminst ?)\n");
+-		return spyd2_interp_code((inst *)p, SPYD2_NO_PLD_PATTERN) ;
+-	}
+-		
+-	for (i = 0; i < spyder_pld_size[id]; i += 8) {
+-		if ((ev = spyd2_loadPLD(p, spyder_pld_bytes[id] + i, 8)) != inst_ok)
+-			return ev;
+-	}
+-
+-	/* Let the PLD initialize */
+-	msec_sleep(500);
+-		
+-#ifdef DO_RESETEP				/* Do the miscelanous resetep()'s */
+-	/* Reset the coms */
+-	p->icom->usb_resetep(p->icom, 0x81);
+-	msec_sleep(1);			/* Let device recover ? */
+-#endif /*  DO_RESETEP */
+-
+-	/* Check the status */
+-	if ((ev = spyd2_getstatus(p, &stat)) != inst_ok)
+-		return ev;
+-
+-	if (stat != 0) {
+-		a1logd(p->log, 1, "spyd2_download_pld: PLD download failed!\n");
+-		return spyd2_interp_code((inst *)p, SPYD2_PLDLOAD_FAILED);
+-	}
+-
+-	a1logd(p->log, 2, "spyd2_download_pld: PLD download OK\n");
+-
+-	msec_sleep(500);
+-#ifdef DO_RESETEP				/* Do the miscelanous resetep()'s */
+-	p->icom->usb_resetep(p->icom, 0x81);
+-	msec_sleep(1);			/* Let device recover ? */
+-#endif /*  DO_RESETEP */
+-
+-	return inst_ok;
+-}
+-
+-
+-/* ------------------------------------------------------------ */
+-/* Setup Spyder4 native calibrations                            */
+-
+-/* Load the manufacturers Spyder4 calibration data */
++/* The only one that there is here: a flat spectrum. */
++/* (The manufacturers are in a file of theirs, which isn't looked for.) */
+ /* Return a SPYD2_ error value */
+ static int
+ spyd4_load_cal(spyd2 *p) {
+-	char **bin_paths = NULL;
+-	int no_paths = 0;
+-	unsigned int size;
+-	unsigned char *buf = NULL;
+-	FILE *fp = NULL;
+-	int nocals = 0;
+-	int i, j;
++	int j;
+ 
+ 	/* If already loaded */
+ 	if (spyd4_nocals != 0)
+ 		return SPYD2_OK;
+ 
+-	for (;;) {		/* So we can break */
+-		if ((no_paths = xdg_bds(NULL, &bin_paths, xdg_data, xdg_read, xdg_user, xdg_none,
+-			            "ArgyllCMS/spyd4cal.bin" XDG_FUDGE "color/spyd4cal.bin"
+-			)) < 1)
+-			break;
+-
+-		/* open binary file */
+-#if !defined(O_CREAT) && !defined(_O_CREAT)
+-# error "Need to #include fcntl.h!"
+-#endif
+-#if defined(O_BINARY) || defined(_O_BINARY)
+-		if ((fp = fopen(bin_paths[0],"rb")) == NULL)
+-#else
+-		if ((fp = fopen(bin_paths[0],"r")) == NULL)
+-#endif
+-			break;
+-		xdg_free(bin_paths, no_paths);
+-
+-		/* Figure out how big file it is */
+-		if (fseek(fp, 0, SEEK_END)) {
+-			fclose(fp);
+-			break;
+-		}
+-		size = (unsigned long)ftell(fp);
+-
+-		if ((size % (41 * 8)) != 0) {
+-			fclose(fp);
+-			a1logd(p->log, 1, "spyd4_load_cal: calibration file '%s' is unexpected size\n",bin_paths[0]);
+-			break;
+-		}
+-
+-		nocals = size/(41 * 8);
+-		if (nocals != 6
+-		 && nocals != 7) {
+-			fclose(fp);
+-			a1logd(p->log, 1, "spyd4_load_cal: calibration file '%s' is unexpected number of calibrations (%d)\n",bin_paths[0],nocals);
+-			break;
+-		}
+-
+-		if (fseek(fp, 0, SEEK_SET)) {
+-			fclose(fp);
+-			break;
+-		}
+-	
+-		if ((buf = (unsigned char *)calloc(nocals * 41, 8)) == NULL) {
+-			fclose(fp);
+-			return SPYD2_MALLOC;
+-		}
+-
+-		if (fread(buf, 1, size, fp) != size) {
+-			free(buf);
+-			fclose(fp);
+-			break;
+-		}
+-		fclose(fp);
+-		break;
+-	}
+-
+-	if (buf == NULL)
+-		nocals = 1;
+-
+-	if ((spyd4_cals = (xspect *)calloc(nocals, sizeof(xspect))) == NULL) {
+-		if (buf != NULL)
+-			free(buf);
++	if ((spyd4_cals = (xspect *)calloc(1, sizeof(xspect))) == NULL)
+ 		return SPYD2_MALLOC;
+-	}
+-
+-	/* If we have calibrations */
+-	if (buf != NULL) {
+-		unsigned char *bp;
+ 
+-		for (i = 0; i < nocals; i++) {
+-			bp = buf + 41 * 8 * i;
+-
+-			spyd4_cals[i].spec_n = 41;
+-			spyd4_cals[i].spec_wl_short = 380;
+-			spyd4_cals[i].spec_wl_long = 780;
+-			spyd4_cals[i].norm = 1.0;
+-
+-			for (j = 0; j < 41; j++, bp += 8) {
+-				ORD64 val;
+-
+-				val = buf2ord64(bp);
+-				spyd4_cals[i].spec[j] = IEEE754_64todouble(val);
+-//				a1logd(p->log, 3, "cal[%d][%d] = %f\n",i,j,spyd4_cals[i].spec[j]);
+-			}
+-		}
+-
+-	} else {
+-
+-		/* Create a default calibration */
+-		for (j = 0; j < 41; j++)
+-			spyd4_cals[0].spec_n = 41;
+-			spyd4_cals[0].spec_wl_short = 380;
+-			spyd4_cals[0].spec_wl_long = 780;
+-			spyd4_cals[0].norm = 1.0;
+-
+-			for (j = 0; j < 41; j++) {
+-				spyd4_cals[0].spec[j] = 1.0;
+-			}
+-	}
++	spyd4_cals[0].spec_n = 41;
++	spyd4_cals[0].spec_wl_short = 380;
++	spyd4_cals[0].spec_wl_long = 780;
++	spyd4_cals[0].norm = 1.0;
++	for (j = 0; j < 41; j++)
++		spyd4_cals[0].spec[j] = 1.0;
+ 
+-	spyd4_nocals = nocals;
++	spyd4_nocals = 1;
+ 
+ 	return SPYD2_OK;
+ }
+@@ -2875,39 +2204,6 @@ spyd2_init_coms(inst *pp, baud_rate br, flow_control fc, double tout) {
+ 
+ 	a1logd(p->log, 2, "spyd2_init_coms: about to init USB\n");
+ 
+-	/* On MSWindows the Spyder 3 doesn't work reliably unless each */
+-	/* read is preceeded by a reset endpoint. */
+-	/* (!!! This needs checking to see if it's still true. */
+-	/*  Should switch back to libusb0.sys and re-test.) */
+-	/* (and Spyder 2 hangs if a reset ep is done on MSWin.) */
+-	/* The spyder 2 doesn't work well with the winusb driver either, */
+-	/* it needs icomuf_resetep_before_read to work at all, and */
+-	/* gets retries anyway. So we use the libusb-win32 driver for it. */
+-#if defined(NT)
+-	if (p->dtype == instSpyder3) {
+-		usbflags |= icomuf_resetep_before_read;		/* The spyder USB is buggy ? */
+-	}
+-#endif
+-
+-	/* On OS X the Spyder 2 can't close properly */
+-#if defined(UNIX_APPLE)			/* OS X*/
+-	if (p->dtype == instSpyder1
+-	 || p->dtype == instSpyder2) {
+-		usbflags |= icomuf_reset_before_close;		/* The spyder 2 USB is buggy ? */
+-	}
+-#endif
+-
+-#ifdef NEVER	/* Don't want this now that we avoid 2nd set_config on Linux */
+-#if defined(UNIX_X11)		/* Linux*/
+-	/* On Linux the Spyder 2 doesn't work reliably unless each */
+-	/* read is preceeded by a reset endpoint. */
+-	if (p->dtype == instSpyder1
+-	 || p->dtype == instSpyder2) {
+-		usbflags |= icomuf_resetep_before_read;		/* The spyder USB is buggy ? */
+-	}
+-#endif
+-#endif
+-
+ 	/* Set config, interface, write end point, read end point */
+ 	/* ("serial" end points aren't used - the spyd2lay uses USB control messages) */
+ 	if ((se = p->icom->set_usb_port(p->icom, 1, 0x00, 0x00, usbflags, 0, NULL)) != ICOM_OK) { 
+@@ -2929,7 +2225,6 @@ static inst_code
+ spyd2_init_inst(inst *pp) {
+ 	spyd2 *p = (spyd2 *)pp;
+ 	inst_code ev = inst_ok;
+-	int stat;
+ 	int i;
+ 
+ 	a1logd(p->log, 2, "spyd2_init_inst: called\n");
+@@ -2937,40 +2232,14 @@ spyd2_init_inst(inst *pp) {
+ 	if (p->gotcoms == 0) /* Must establish coms before calling init */
+ 		return spyd2_interp_code((inst *)p, SPYD2_NO_COMS);
+ 
+-	if (p->dtype != instSpyder1
+-	 && p->dtype != instSpyder2
+-	 && p->dtype != instSpyder3
+-	 && p->dtype != instSpyder4
++	if (p->dtype != instSpyder4
+ 	 && p->dtype != instSpyder5)
+ 		return spyd2_interp_code((inst *)p, SPYD2_UNKNOWN_MODEL);
+ 
+ 	p->refrate = DEFRRATE;
+-	for (i = 0; i < 8; i++)
+-		p->prevraw[i] = 0;			/* Internal counters will be reset */
+-	p->prevrawinv = 0;				/* prevraw is valid */
+-
+-	/* For Spyder 1 & 2, reset the hardware and wait for it to become ready. */
+-	if (p->dtype != instSpyder3
+-	 && p->dtype != instSpyder4
+-	 && p->dtype != instSpyder5) {
+-
+-		/* Reset the instrument */
+-		if ((ev = spyd2_reset(p)) != inst_ok)
+-			return ev;
+-
+-		/* Fetch status until we get a status = 1 */
+-		for (i = 0; i < 50; i++) {
+-			if ((ev = spyd2_getstatus(p, &stat)) != inst_ok)
+-				return ev;
+-	
+-			if (stat == 1)
+-				break;
+-		}
+-		if (i >= 50)
+-			return spyd2_interp_code((inst *)p, SPYD2_BADSTATUS);
+ 
+-	} else {
+-		/* Because the Spyder 3/4/5 doesn't have a reset command, */
++	{
++		/* Because the Spyder 4/5 doesn't have a reset command, */
+ 		/* it may be left in a borked state if the driver is aborted. */
+ 		/* Make sure there's no old read data hanging around. */
+ 		/* Sometimes it takes a little while for the old data to */
+@@ -2982,7 +2251,7 @@ spyd2_init_inst(inst *pp) {
+ 		int rwbytes;			/* Data bytes read or written */
+ 
+ 		
+-		a1logd(p->log, 3, "spyd3/4/5 flush any stale data:\n");
++		a1logd(p->log, 3, "spyd4/5 flush any stale data:\n");
+ 		for (i = 0; i < 10; i++) {
+ 			if ((p->icom->usb_read(p->icom, NULL, 0x81, buf, 8, &rwbytes, 0.1) & ICOM_TO)
+ 			 && i > 9)
+@@ -2994,25 +2263,12 @@ spyd2_init_inst(inst *pp) {
+ 	if ((ev = spyd2_read_all_regs(p)) != inst_ok)
+ 		return ev;
+ 
+-	/* Spyder 2 */
+-	if (p->hwver < 4) {
+-		/* Download the PLD pattern and check the status */
+-		if ((ev = spyd2_download_pld(p)) != inst_ok)
+-			return ev;
+-	}
+-
+-	p->gain = 1.0;
+-	if (p->hwver == 5) {
+-		if ((ev = spyd2_SetGain(p, 4)) != inst_ok)
+-			return ev;
+-	}
+-
+ 	/* Set a default calibration */
+ 	if ((ev = set_default_disp_type(p)) != inst_ok) {
+ 		return ev;
+ 	}
+ 
+-	/* Do a dumy sensor read. This will set prevraw[] values.  */
++	/* Do a dumy sensor read. */
+ 	{
+ 		int clocks = 500;
+ 		int minfclks = 0;
+@@ -3027,14 +2283,12 @@ spyd2_init_inst(inst *pp) {
+ 	p->inited = 1;
+ 	a1logd(p->log, 2, "spyd2_init_inst: inited OK\n");
+ 
+-	if (p->hwver >= 4) {
+-		/* Flash the LED, just cos we can! */
+-		if ((ev = spyd2_setLED(p, 2, 0.0)) != inst_ok)
+-			return ev;
+-		msec_sleep(200);
+-		if ((ev = spyd2_setLED(p, 0, 0.0)) != inst_ok)
+-			return ev;
+-	}
++	/* Flash the LED, just cos we can! */
++	if ((ev = spyd2_setLED(p, 2, 0.0)) != inst_ok)
++		return ev;
++	msec_sleep(200);
++	if ((ev = spyd2_setLED(p, 0, 0.0)) != inst_ok)
++		return ev;
+ 
+ 	a1logv(p->log, 1, "Instrument Type:   %s\n"
+ 		              "Serial Number:     %s\n"
+@@ -3217,8 +2471,6 @@ int no_sets
+ 		return inst_no_coms;
+ 	if (!p->inited)
+ 		return inst_no_init;
+-	if (p->hwver < 7)
+-		return inst_unsupported;
+ 
+ 	p->dtech = dtech;
+ 
+@@ -3370,7 +2622,7 @@ spyd2_interp_error(inst *pp, int ec) {
+ 		case SPYD2_COMS_FAIL:
+ 			return "Communications failure";
+ 		case SPYD2_UNKNOWN_MODEL:
+-			return "Not a Spyder 2, 3, 4 or 5";
++			return "Not a Spyder 4 or 5";
+ 		case SPYD2_DATA_PARSE_ERROR:
+ 			return "Data from i1 Display didn't parse as expected";
+ 
+@@ -3380,8 +2632,6 @@ spyd2_interp_error(inst *pp, int ec) {
+ 		/* device specific errors */
+ 		case SPYD2_BADSTATUS:
+ 			return "Too many retries waiting for status to come good";
+-		case SPYD2_PLDLOAD_FAILED:
+-			return "Wrong status after download of PLD";
+ 		case SPYD2_BADREADSIZE:
+ 			return "Didn't read expected amount of data";
+ 		case SPYD2_TRIGTIMEOUT:
+@@ -3396,16 +2646,10 @@ spyd2_interp_error(inst *pp, int ec) {
+ 			return "Serial EEProm read is out of range";
+ 		case SPYD2_BAD_EE_SIZE:
+ 			return "Serial EEProm read size > 256";
+-		case SPYD2_NO_PLD_PATTERN:
+-			return "No PLD firmware pattern is available (have you run oeminst ?)";
+ 		case SPYD2_NO_COMS:
+ 			return "Communications hasn't been established";
+ 		case SPYD2_NOT_INITED:
+ 			return "Insrument hasn't been initialised";
+-		case SPYD2_NOCRTCAL:
+-			return "Insrument is missing the CRT calibration table";
+-		case SPYD2_NOLCDCAL:
+-			return "Insrument is missing the Normal or LCD calibration table";
+ 		case SPYD2_MALLOC:
+ 			return "Memory allocation failure";
+ 		case SPYD2_OBS_SELECT:
+@@ -3449,7 +2693,6 @@ spyd2_interp_code(inst *pp, int ec) {
+ 		case SPYD2_NOT_INITED:
+ 		case SPYD2_BAD_EE_ADDRESS:
+ 		case SPYD2_BAD_EE_SIZE:
+-		case SPYD2_NO_PLD_PATTERN:
+ 		case SPYD2_MALLOC:
+ 		case SPYD2_OBS_SELECT:
+ 		case SPYD2_CAL_FAIL:
+@@ -3470,9 +2713,6 @@ spyd2_interp_code(inst *pp, int ec) {
+ 
+ //			return inst_protocol_error | ec;
+ 
+-		case SPYD2_NOCRTCAL:
+-		case SPYD2_NOLCDCAL:
+-		case SPYD2_PLDLOAD_FAILED:
+ 		case SPYD2_BAD_EE_CRC:
+ 			return inst_hardware_fail | ec;
+ 
+@@ -3518,11 +2758,7 @@ inst3_capability *pcap3) {
+ 	/* We don't seem to have a way of detecting the lack */
+ 	/* of ambinent capability, short of doing a read */
+ 	/* and noticing the result is zero. */
+-	if (p->dtype == instSpyder3
+-	 || p->dtype == instSpyder4
+-	 || p->dtype == instSpyder5) {
+-		cap1 |= inst_mode_emis_ambient;
+-	}
++	cap1 |= inst_mode_emis_ambient;
+ 
+ 	cap2 |= inst2_prog_trig
+ 	     |  inst2_user_trig
+@@ -3532,19 +2768,10 @@ inst3_capability *pcap3) {
+ 	     |  inst2_emis_refr_meas
+ 	        ;
+ 
+-	if (p->dtype == instSpyder3
+-	 || p->dtype == instSpyder4
+-	 || p->dtype == instSpyder5) {
+-		cap2 |= inst2_disptype;
+-		cap2 |= inst2_has_leds;
+-		cap2 |= inst2_ambient_mono;
+-	} else {
+-		cap2 |= inst2_disptype;
+-	}
+-
+-	if (p->dtype == instSpyder4
+-	 || p->dtype == instSpyder5)
+-		cap2 |= inst2_ccss;		/* Spyder4 & 5 has spectral sensivities */
++	cap2 |= inst2_disptype;
++	cap2 |= inst2_has_leds;
++	cap2 |= inst2_ambient_mono;
++	cap2 |= inst2_ccss;		/* Spyder4 & 5 has spectral sensivities */
+ 
+ 	if (pcap1 != NULL)
+ 		*pcap1 = cap1;
+@@ -3594,66 +2821,6 @@ static inst_code spyd2_set_mode(inst *pp, inst_mode m) {
+ 	return inst_ok;
+ }
+ 
+-static inst_disptypesel spyd2_disptypesel[3] = {
+-	{
+-		inst_dtflags_default,
+-		1,
+-		"l",
+-		"LCD display",
+-		0,
+-		disptech_lcd,
+-		1
+-	},
+-	{
+-		inst_dtflags_none,			/* flags */
+-		2,							/* cbid */
+-		"c",						/* sel */
+-		"CRT display",				/* desc */
+-		1,							/* refr */
+-		disptech_crt,				/* disptype */
+-		0							/* ix */
+-	},
+-	{
+-		inst_dtflags_end,
+-		0,
+-		"",
+-		"",
+-		0,
+-		disptech_none,
+-		0
+-	}
+-};
+-
+-static inst_disptypesel spyd3_disptypesel[3] = {
+-	{
+-		inst_dtflags_default,
+-		1,
+-		"nl",
+-		"Non-Refresh display",
+-		0,
+-		disptech_lcd,
+-		1
+-	},
+-	{
+-		inst_dtflags_none,			/* flags */
+-		2,							/* cbid */
+-		"rc",						/* sel */
+-		"Refresh display",			/* desc */
+-		1,							/* refr */
+-		disptech_crt,				/* disptype */
+-		1							/* ix */
+-	},
+-	{
+-		inst_dtflags_end,
+-		0,
+-		"",
+-		"",
+-		0,
+-		disptech_unknown,
+-		0
+-	}
+-};
+-
+ static inst_disptypesel spyd4_disptypesel_1[8] = {
+ 	{
+ 		inst_dtflags_default,
+@@ -3684,100 +2851,6 @@ static inst_disptypesel spyd4_disptypesel_1[8] = {
+ 	}
+ };
+ 
+-static inst_disptypesel spyd4_disptypesel[8] = {
+-	{
+-		inst_dtflags_default,
+-		1,
+-		"nl",
+-		"Generic Non-Refresh Display",
+-		0,
+-		disptech_lcd,
+-		1
+-	},
+-	{
+-		inst_dtflags_none,			/* flags */
+-		2,							/* cbid */
+-		"rc",						/* sel */
+-		"Generic Refresh Display",	/* desc */
+-		1,							/* refr */
+-		disptech_crt,				/* disptype */
+-		1							/* ix = hw bit + spec table << 1 */
+-	},
+-	{
+-		inst_dtflags_none,			/* flags */
+-		0,
+-		"f",
+-		"LCD, CCFL Backlight",
+-		0,
+-		disptech_lcd_ccfl,
+-		(1 << 1) | 1
+-	},
+-	{
+-		inst_dtflags_none,			/* flags */
+-		0,
+-		"L",
+-		"Wide Gamut LCD, CCFL Backlight",
+-		0,
+-		disptech_lcd_ccfl_wg,
+-		(2 << 1) | 1
+-	},
+-	{
+-		inst_dtflags_none,			/* flags */
+-		0,
+-		"e",
+-		"LCD, White LED Backlight",
+-		0,
+-		disptech_lcd_wled,
+-		(3 << 1) | 1
+-	},
+-	{
+-		inst_dtflags_none,			/* flags */
+-		0,
+-		"B",
+-		"Wide Gamut LCD, RGB LED Backlight",
+-		0,
+-		disptech_lcd_rgbled,
+-		(4 << 1) | 1
+-	},
+-	{
+-		inst_dtflags_none,			/* flags */
+-		0,
+-		"x",
+-		"LCD, CCFL Backlight (Laptop ?)",
+-		0,
+-		disptech_lcd_ccfl,
+-		(5 << 1) | 1
+-	},
+-	{
+-		inst_dtflags_end,
+-		0,
+-		"",
+-		"",
+-		0,
+-		disptech_none,
+-		0
+-	}
+-};
+-
+-static void set_base_disptype_list(spyd2 *p) {
+-	/* set the base display type list */
+-	if (p->dtype == instSpyder4
+-	 || p->dtype == instSpyder5) {
+-		if (spyd4_nocals <= 1) {
+-			p->_dtlist = spyd4_disptypesel_1;
+-		} else {							/* spyd4_nocals == 6 or 7, Spyder 4 or 5. */
+-			/* Spyder 5 has exactly the same list as the Spyder 4, with an extra */
+-			/* entry at the end that is the same as the first (flat spectrum). */
+-			/* So use the spyder 4 list */
+-			p->_dtlist = spyd4_disptypesel;
+-		}
+-	} else if (p->dtype == instSpyder3) {
+-		p->_dtlist = spyd3_disptypesel;
+-	} else {
+-		p->_dtlist = spyd2_disptypesel;
+-	}
+-}
+-
+ /* Get mode and option details */
+ static inst_code spyd2_get_disptypesel(
+ inst *pp,
+@@ -3792,7 +2865,7 @@ int recreate				/* nz to re-check for new ccmx & ccss files */
+ 	/* Create/Re-create a current list of available display types */
+ 	if (p->dtlist == NULL || recreate) {
+ 		if ((rv = inst_creat_disptype_list(pp, &p->ndtlist, &p->dtlist,
+-		    p->_dtlist, p->hwver >= 7 ? 1 : 0 /* doccss*/, 1 /* doccmx */)) != inst_ok)
++		    p->_dtlist, 1 /* doccss*/, 1 /* doccmx */)) != inst_ok)
+ 			return rv;
+ 	}
+ 
+@@ -3853,7 +2926,7 @@ static inst_code spyd2_set_disptype(inst *pp, int ix) {
+ 
+ 	if (p->dtlist == NULL) {
+ 		if ((ev = inst_creat_disptype_list(pp, &p->ndtlist, &p->dtlist,
+-		    p->_dtlist, p->hwver >= 7 ? 1 : 0 /* doccss*/, 1 /* doccmx */)) != inst_ok)
++		    p->_dtlist, 1 /* doccss*/, 1 /* doccmx */)) != inst_ok)
+ 			return ev;
+ 	}
+ 
+@@ -3876,7 +2949,7 @@ static inst_code set_default_disp_type(spyd2 *p) {
+ 
+ 	if (p->dtlist == NULL) {
+ 		if ((ev = inst_creat_disptype_list((inst *)p, &p->ndtlist, &p->dtlist,
+-		    p->_dtlist, p->hwver >= 7 ? 1 : 0 /* doccss*/, 1 /* doccmx */)) != inst_ok)
++		    p->_dtlist, 1 /* doccss*/, 1 /* doccmx */)) != inst_ok)
+ 			return ev;
+ 	}
+ 
+@@ -3906,7 +2979,7 @@ static inst_code set_base_disp_type(spyd2 *p, int cbid) {
+ 	}
+ 	if (p->dtlist == NULL) {
+ 		if ((ev = inst_creat_disptype_list((inst *)p, &p->ndtlist, &p->dtlist,
+-		    p->_dtlist, p->hwver >= 7 ? 1 : 0 /* doccss*/, 1 /* doccmx */)) != inst_ok)
++		    p->_dtlist, 1 /* doccss*/, 1 /* doccmx */)) != inst_ok)
+ 			return ev;
+ 	}
+ 
+@@ -3995,37 +3068,35 @@ spyd2_get_set_opt(inst *pp, inst_opt_type m, ...) {
+ 	}
+ 
+ 	/* Operate the LED */
+-	if (p->hwver >= 4) {
+-		if (m == inst_opt_get_gen_ledmask) {
+-			va_list args;
+-			int *mask = NULL;
+-	
+-			va_start(args, m);
+-			mask = va_arg(args, int *);
+-			va_end(args);
+-			*mask = 0x1;			/* One general LED */
+-			return inst_ok;
+-		} else if (m == inst_opt_get_led_state) {
+-			va_list args;
+-			int *mask = NULL;
+-	
+-			va_start(args, m);
+-			mask = va_arg(args, int *);
+-			va_end(args);
+-			*mask = p->led_state;
+-			return inst_ok;
+-		} else if (m == inst_opt_set_led_state) {
+-			va_list args;
+-			int mask = 0;
+-	
+-			va_start(args, m);
+-			mask = 1 & va_arg(args, int);
+-			va_end(args);
+-			if ((ev = spyd2_setLED(p, mask & 1 ? 2 : 0, 0.0)) == inst_ok) {
+-				p->led_state = mask;
+-			}
+-			return ev;
++	if (m == inst_opt_get_gen_ledmask) {
++		va_list args;
++		int *mask = NULL;
++
++		va_start(args, m);
++		mask = va_arg(args, int *);
++		va_end(args);
++		*mask = 0x1;			/* One general LED */
++		return inst_ok;
++	} else if (m == inst_opt_get_led_state) {
++		va_list args;
++		int *mask = NULL;
++
++		va_start(args, m);
++		mask = va_arg(args, int *);
++		va_end(args);
++		*mask = p->led_state;
++		return inst_ok;
++	} else if (m == inst_opt_set_led_state) {
++		va_list args;
++		int mask = 0;
++
++		va_start(args, m);
++		mask = 1 & va_arg(args, int);
++		va_end(args);
++		if ((ev = spyd2_setLED(p, mask & 1 ? 2 : 0, 0.0)) == inst_ok) {
++			p->led_state = mask;
+ 		}
++		return ev;
+ 	}
+ 
+ 	if (m == inst_opt_get_pulse_ledmask) {
+@@ -4126,118 +3197,17 @@ extern spyd2 *new_spyd2(icoms *icom, instType dtype) {
+ 	p->icom = icom;
+ 	p->dtype = dtype;
+ 
+-	/* Load manufacturers Spyder4 calibrations */
+-	if (dtype == instSpyder4
+-	 || dtype == instSpyder5) {
+-		int rv;
+-		p->hwver = 7;		/* Set preliminary version */
+-		if ((rv = spyd4_load_cal(p)) != SPYD2_OK)
+-			a1logd(p->log, 1, "Loading Spyder4 calibrations failed with '%s'\n",p->interp_error((inst *)p, rv));
+-		if (spyd4_nocals < 1)
+-			a1logd(p->log, 1, "Spyder4 choice of calibrations not available\n");
+-	}
+-	if (dtype == instSpyder3) {
+-		p->hwver = 4;		/* Set preliminary version */
+-	}
+-	if (dtype == instSpyder1		// ????
+-	 || dtype == instSpyder2) {
+-		p->hwver = 3;		/* Set preliminary version */
++	p->hwver = 7;		/* Set preliminary version */
++	if (spyd4_load_cal(p) != SPYD2_OK) {
++		a1loge(icom->log, 1, "new_spyd2: malloc failed!\n");
++		free(p);
++		return NULL;
+ 	}
+ 
+ 	icmSetUnity3x3(p->ccmat);	/* Set the colorimeter correction matrix to do nothing */
+-	set_base_disptype_list(p);
++	p->_dtlist = spyd4_disptypesel_1;
+ 	p->dtech = disptech_unknown;
+ 
+ 	return p;
+ }
+ 
+-
+-/* This is called by utilities that need to be able to access the Spyder 2 colorimeter. */
+-/* and be able to check if the firmware is available. */
+-
+-/* id = 0 for Spyder 1, 1 for Spyder 2 */
+-/* Return 0 if Spyder firmware is not available */
+-/* Return 1 if Spyder firmware is available */
+-int setup_spyd2(int id) {
+-#ifdef ENABLE_USB
+-	char **bin_paths = NULL;
+-	int no_paths = 0;
+-	unsigned int size, rsize;
+-	char *p1;
+-	FILE *fp;
+-	int i;
+-
+-	id &= 1;
+-
+-	/* If not loaded, try and load it */
+-	if (spyder_pld_size[id] == 0) {
+-		
+-		for (;;) {	/* So we can break out */
+-			if (id == 0)
+-				p1 = "ArgyllCMS/spyd1PLD.bin" XDG_FUDGE "color/spyd1PLD.bin";
+-			else
+-				p1 = "ArgyllCMS/spyd2PLD.bin" XDG_FUDGE "color/spyd2PLD.bin";
+-
+-			if ((no_paths = xdg_bds(NULL, &bin_paths, xdg_data, xdg_read, xdg_user, xdg_none,
+-				                                                                    p1)) < 1) {
+-				a1logd(g_log, 1, "setup_spyd2: failed to find PLD file on path '%s'\n",p1);
+-				break;
+-			}
+-
+-			/* open binary file */
+-#if !defined(O_CREAT) && !defined(_O_CREAT)
+-# error "Need to #include fcntl.h!"
+-#endif
+-#if defined(O_BINARY) || defined(_O_BINARY)
+-			if ((fp = fopen(bin_paths[0],"rb")) == NULL)
+-#else
+-			if ((fp = fopen(bin_paths[0],"r")) == NULL)
+-#endif
+-			{
+-				a1logd(g_log, 1, "setup_spyd2: couldn't find '%s'\n",bin_paths[0]);
+-				break;
+-			}
+-
+-			/* Figure out how file it is */
+-			if (fseek(fp, 0, SEEK_END)) {
+-				fclose(fp);
+-				break;
+-			}
+-			size = (unsigned long)ftell(fp);
+-			rsize = (size + 7) & ~7;		/* Rounded up size */
+-
+-			if ((spyder_pld_bytes[id] = malloc(rsize)) == NULL) {
+-				a1logd(g_log,1,"Spyder pld load malloc failed\n");
+-				fclose(fp);
+-				break;
+-			}
+-
+-			if (fseek(fp, 0, SEEK_SET)) {
+-				fclose(fp);
+-				break;
+-			}
+-		
+-			if (fread(spyder_pld_bytes[id], 1, size, fp) != size) {
+-				fclose(fp);
+-				break;
+-			}
+-
+-			/* Pad out to even 8 bytes */
+-			for (i = size; i < rsize; i++)
+-				spyder_pld_bytes[id][i] = 0xff;
+-
+-			spyder_pld_size[id] = rsize;
+-
+-			a1logd(g_log, 1, "setup_spyd2: loaded '%s' OK\n",bin_paths[0]);
+-
+-			fclose(fp);
+-			break;
+-		}
+-		xdg_free(bin_paths, no_paths);
+-	}
+-
+-	if (spyder_pld_size[id] != 0)
+-		return 1;			/* Available */
+-#endif /* ENABLE_USB */
+-	return 0;				/* Not available */
+-}
+diff --git a/spectro/spyd2.h b/spectro/spyd2.h
+--- a/spectro/spyd2.h
++++ b/spectro/spyd2.h
+@@ -55,7 +55,6 @@
+ 
+ /* Sub codes for device specific reasoning */
+ #define SPYD2_BADSTATUS 			0x01
+-#define SPYD2_PLDLOAD_FAILED	 	0x02
+ #define SPYD2_BADREADSIZE           0x03
+ #define SPYD2_TRIGTIMEOUT           0x04
+ #define SPYD2_OVERALLTIMEOUT        0x05
+@@ -65,11 +64,8 @@
+ /* Internal software errors */
+ #define SPYD2_BAD_EE_ADDRESS	    0x21
+ #define SPYD2_BAD_EE_SIZE		    0x22
+-#define SPYD2_NO_PLD_PATTERN	    0x23
+ #define SPYD2_NO_COMS  		        0x24
+ #define SPYD2_NOT_INITED  		    0x25
+-#define SPYD2_NOCRTCAL  		    0x26		/* No CRT calibration data */
+-#define SPYD2_NOLCDCAL  		    0x27		/* No LCD calibration data */
+ #define SPYD2_MALLOC     		    0x28
+ #define SPYD2_OBS_SELECT   		    0x29		/* Observer */
+ #define SPYD2_CAL_FAIL   		    0x2A
+@@ -136,10 +132,6 @@ struct _spyd2 {
+ 								/* X, Y, Z, X*X, X*Z, Y*Z, X*X, Y*Y, Z*Z */
+ 								/* for each corrected output XYZ */
+ 
+-	double cal_F[7];			/* 240:4, 364:3  F calibration vector */ 
+-								/* This might be Y only weightings for the 7 sensor values, */
+-								/* with no offset value (TOK type ?). */
+-
+ 	/* hwver 7 & 10 (Spyder 4/5) uses computed calibrations */
+ 	xspect sens[7];				/* Sensor sensitivity curves in Hz per mW/nm/m^2 */
+ 
+@@ -157,15 +149,12 @@ struct _spyd2 {
+ 	int     rrset;				/* Flag, nz if the refresh rate has been determined */
+ 	double  refrate;			/* Current refresh rate. Set to DEFREFR if not measurable */
+ 	int     refrvalid;			/* nz if refrate was measured */
+-	double  gain;				/* hwver == 5 gain value (default 4) */
+ 	icxObserverType obType;		/* ccss observer to use */
+ 	xspect custObserver[3];		/* Custom ccss observer to use */
+ 	double ccmat[3][3];			/* Colorimeter correction matrix, unity if none */
+ 	xspect *samples;			/* Copy of current calibration spectral samples, NULL if none */
+ 	int nsamp;					/* Number of samples, 0 if none */
+ 
+-	int prevraw[8];				/* Previous raw reading values */
+-	int prevrawinv;				/* Previous raw readings invalid flag - after an abort */
+ 
+ 	/* Other state */
+ 	int     led_state;			/* Spyder 3: Current LED state */
+@@ -176,12 +165,6 @@ struct _spyd2 {
+ /* Constructor */
+ extern spyd2 *new_spyd2(icoms *icom, instType itype);
+ 
+-/* PLD pattern loader */
+-/* id = 0 for Spyder 1, 1 for Spyder 2 */
+-/* Return 0 if Spyder firmware is not available */
+-/* Return 1 if Spyder firmware is available */
+-extern int setup_spyd2(int id);
+-
+ #ifdef __cplusplus
+ 	}
+ #endif
